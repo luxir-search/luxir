@@ -175,6 +175,9 @@ locations, browse `src/luxir/<area>/`.
      writer epoch (claimed in STATE on every open) and the clock floor is the
      commit's `id_clock_ms`, so no coordination service is involved.
      `ProtoUpdateMessage` applies the collection's `id_mode` per document.
+     - A large update message is split into chunks indexed into separate
+       inverters in parallel (`ProtoUpdateMessage::handle`); every copy of an
+       id stays in one chunk so same-version overwrites resolve in memory
    - `CommitSnapshotRegistry`: Shard-owned current snapshot and commit-ID pins,
      lazy idle expiry, and retained-byte eviction. Publishes into its ReaderManager;
      accepts retirement from a writer or installer independently. Retirement preserves
