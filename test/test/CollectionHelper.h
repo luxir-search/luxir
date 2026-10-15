@@ -257,6 +257,8 @@ public:
     : node_(&node) {
     collection_ = node.getOrCreateCollection(id);
     getIndexWriter()->setMergeFactor(node.getConfig().index.merge_factor);
+    // Tests lay out segments one update message at a time (see LuxirTest.cpp).
+    getIndexWriter()->parallelUpdateChunkDocs = 0;
   }
 
   Collection& collection() { return *collection_; }
