@@ -649,7 +649,8 @@ At each boolean, filter and prohibited weights prepare independently on the
 incoming domain. Required and optional weights prepare on its intersection
 with every filter, minus every exclusion. When one of these weights consumes
 the domain, the folded exclusions share the required domain supplier, so
-each exclusion is materialized once. The same domain rule applies to
+each exclusion is materialized once. Segments materialize that domain
+independently, so they fan out like the scan. The same domain rule applies to
 operation filters, fusion sources and each view of a nested join.
 
 | Boolean spelling | kNN domain |
@@ -818,7 +819,11 @@ distance, then probes the globally best lists until the requested scan
 fraction is reached. List cost is based on that list's live vector count
 divided by the live vector count of the IVF slots actually searched. Flat
 slots and empty filtered segments do not consume that budget. This handles
-uneven list sizes and avoids applying equal work to every segment. For an IVF segment with deletions
+uneven list sizes and avoids applying equal work to every segment. Each
+segment's centroid distances are computed in full but ordered lazily: the
+ranking is extended by partial selection only as far as the allocator's cursor
+reaches, in the same total order (distance, then list id) a full FAISS
+quantizer search produces. For an IVF segment with deletions
 the live count is exact: it rides along with the segment's cached
 rank-liveness bitmap, which is rebuilt per delete generation in time
 proportional to the deleted docs (for a dense single-valued field the bitmap
