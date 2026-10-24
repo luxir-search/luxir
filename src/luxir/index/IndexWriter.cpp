@@ -463,10 +463,11 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       bool dispatchCompletion = true;
-      // Delete passes share this serial node with commits, not their metrics.
-      MetricScope metric(*metrics, metricActivity(msg->applyOnly ? MetricStage::DELETE_PASS : MetricStage::COMMIT));
-      auto started = std::chrono::steady_clock::now();
-      bool applyOnly = msg->applyOnly;
+      // Delete passes and merge layout publications share this serial node
+      // with commits, not their metrics: COMMIT counts whole commits.
+      auto stage = msg->applyOnly ? MetricStage::DELETE_PASS
+          : msg->publishOnly ? MetricStage::MERGE_PUBLISH : MetricStage::COMMIT;
+      MetricScope metric(*metrics, metricActivity(stage));
       // Read before the body: a max_segments commit hands msg to the force
       // merge, which may complete and free it concurrently.
       bool forceIntent = !msg->applyOnly && !msg->publishOnly && msg->maxSegments > 0;
@@ -495,11 +496,13 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
         _requestMergeCheckLocked();
       }
 
-      bool errored = dispatchCompletion && msg->result.errored();
-      metric.finish(errored ? MetricOutcome::ERROR : MetricOutcome::OK);
-      if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
-        LOG_INFO("slow {}: collection='{}' took={:.0f}ms errored={}", applyOnly ? "delete pass" : "commit",
-                 logName, logs::millis(nanos), errored);
+      auto outcome = dispatchCompletion && msg->result.errored() ? MetricOutcome::ERROR : MetricOutcome::OK;
+      auto nanos = metric.finish(outcome);
+      if (stage == MetricStage::COMMIT) collectionMetrics->commit(outcome, nanos);
+      if (logs::slow(logs::settings().slowIndexMs, nanos)) {
+        LOG_INFO("slow {}: collection='{}' took={:.0f}ms errored={}",
+                 stage == MetricStage::DELETE_PASS ? "delete pass" : stage == MetricStage::MERGE_PUBLISH ? "merge publication" : "commit",
+                 logName, logs::millis(nanos), outcome == MetricOutcome::ERROR);
       }
       if (dispatchCompletion) {
         try {
@@ -3908,7 +3911,6 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       currentAuxIndexes_.swap(auxIndexes);
       currentSegmentOverlays_.swap(overlays);
       lastCommitTime = info.commit_time;
-      commitCount.fetch_add(1, std::memory_order_relaxed);
       const auto* oldPolicy = previous && previous->schema ? previous->schema->mergePolicy.get() : nullptr;
       bool sortChanged = previousSchema && previousSchema->indexSort != schema->indexSort &&
           (!previousSchema->indexSort || !schema->indexSort || *previousSchema->indexSort != *schema->indexSort);
@@ -5040,7 +5042,6 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
   {
     const std::lock_guard<std::mutex> lock(indexMutex);
     out.commitTime = lastCommitTime.load(std::memory_order_relaxed);
-    out.commits = commitCount.load(std::memory_order_relaxed);
     out.indexGen = indexGen;
     out.coreGen = coreGen;
     out.updateVersion = updateNumber.load(std::memory_order_relaxed);

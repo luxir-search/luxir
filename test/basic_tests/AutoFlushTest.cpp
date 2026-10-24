@@ -364,7 +364,8 @@ TEST_F(AutoFlushTest, uniqueOverwritesRetireWithoutCommit) {
   auto iw = helper.getIndexWriter();
   auto& budget = node.getIndexRamBudget();
   iw->setMergeFactor(INT32_MAX); // a quiet policy merge can publish a commit
-  const auto initialCommits = iw->stats(false, false).commits;
+  auto commits = [&] { return helper.collection().getMetrics().counts().commits[(size_t)MetricOutcome::OK]; };
+  const auto initialCommits = commits();
   iw->perInverterRamBytes = 1; // every batch flushes
   int64_t peak = 0;
   std::vector<Doc> batch(500, flatdoc("id", std::string()));
@@ -394,7 +395,7 @@ TEST_F(AutoFlushTest, uniqueOverwritesRetireWithoutCommit) {
     ASSERT_EQ((uint64_t)sent, iw->stats(false, false).deletePassNewFacts);
   }
   auto stats = iw->stats(false, false);
-  EXPECT_EQ(initialCommits, stats.commits);
+  EXPECT_EQ(initialCommits, commits());
   EXPECT_GT((int64_t)stats.deletePassRetiredBytes, 8 * peak);
   helper.commit();
 }
