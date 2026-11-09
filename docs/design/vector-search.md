@@ -635,8 +635,14 @@ folding the first round. Predicted rounds are one at initial coverage,
 otherwise `1 + ceil(log2(coverage / initial_coverage))`. The bounded terminal
 allowance is one shared pool capped by eligible vectors; interval terminal
 reads are a dimension-dependent fraction of examined vectors, fitted for
-independent filters (anti-correlated filters read far more, and completion
-bounds that error). Filter placement is assumed
+independent filters and in-distribution queries (anti-correlated filters and
+out-of-distribution queries read far more, and completion bounds that error).
+That prior prices the initial routing; profiles report it as
+`prior_terminal_reads`. After the scan the host reprices terminal reads from
+the surviving records: a record counts if its upper bound reaches the k-th
+best unit estimate less the mean interval half-width of the top k, the
+stand-in for the exact floor the terminal pass will establish, and that count
+is `predicted_terminal_reads`. Filter placement is assumed
 independent of centroid order, and group diversity is not predicted from doc
 counts. RaBitQ extra-bit survival is a fitted function of dimensions until a
 segment has scanned; completion then uses the observed rate.
@@ -672,12 +678,17 @@ FAISS's scanner and its selector interface.
 
 At each joined round boundary, the host previews the next allocation without
 advancing its cursors. If a slot's cumulative IVF cost plus its next-round cost
-exceeds its full-domain exact cost, the slot completes exactly. This is a cost
-rule, not a regret bound. Explicit probe pins disable completion, and idle
+exceeds its full-domain exact cost, the slot completes exactly. Interval slots
+add the expected cost of their surviving records' terminal reads, scaled by
+the next round's entries. When scanning has finished, the same check runs on
+the terminal cost alone: a slot whose survivors would cost more to read than
+an exact scan of it (about 27% of its vectors at 1024 dimensions) completes
+instead. This is a cost rule, not a regret bound. Explicit probe pins disable completion, and idle
 slots never trigger it. Completion removes the slot from allocation,
 recomputes effort over the active IVF slots, and runs one exact top-k pass over
-the slot's full domain without pooled exclusions. Interval records and
-lower-bound witnesses stay valid. In document mode only the completed slot's
+the slot's full domain without pooled exclusions. The slot's interval records
+are dropped, since the exact pass supersedes them, and their lower-bound
+witnesses stay valid. In document mode only the completed slot's
 approximate candidates are retracted: nominees never evict across slots, so the
 active pool continues and deepens only if it falls short. Group admission can
 evict another slot's members, so in group mode the active bounded pool starts
@@ -812,14 +823,17 @@ their actual vector counts, and each chunk is a scan unit. A column-scanned
 segment is one unit, or, when its scan is a sequential single-valued pass,
 splits into rank ranges of at least `flatScanTaskGrainValues` vector values
 (and at least three ranges), so one large merged segment no longer bounds an
-exact search to a single core. The terminal column rescore has one unit per segment candidate
-bucket. Under `max_parallel: 0` (the default) both are exhaustive adaptive
-fan-outs: the caller scans units until it has earned work credit, then
-publishes shares sized by each unit's live vectors (scan) or candidates
-(rescore) when idle cores permit. `max_parallel: -1` publishes every scan unit
-and every rescore bucket that exceeds a small grain (smaller buckets, including
-the common small-`k` single-segment pool, fold inline on the calling thread).
-`1` and `-2` run every unit serially.
+exact search to a single core. The terminal column rescore splits each
+segment's candidate bucket into pieces of about `rescoreTaskGrainCandidates`
+candidates in rank order, so each piece's read-ahead stays sequential; the
+cuts depend only on the bucket size, not on the mode. Under `max_parallel: 0`
+(the default) both are exhaustive adaptive fan-outs: the caller scans units
+until it has earned work credit, then publishes shares sized by each unit's
+live vectors (scan) or candidates (rescore) when idle cores permit.
+`max_parallel: -1` publishes every scan unit and every rescore piece that
+reaches the grain (smaller buckets, including the common small-`k`
+single-segment pool, fold inline on the calling thread). `1` and `-2` run
+every unit serially.
 
 All IVF chunks and segments share a bounded cut per fresh epoch and persistent
 interval witness state for the query. Task-local handlers batch admissions and
