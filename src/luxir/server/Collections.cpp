@@ -421,6 +421,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   if (mergeRateLimiter->enabled()) col->shard->iw->mergeRateLimiter = mergeRateLimiter;
   col->shard->iw->setMergeSlots(mergeSlots);
   col->shard->iw->idFilterOptions = idFilterOptions(config.index);
+  col->shard->iw->startOverlayBuilds();
   if (col->shard->snapshots->snapshot()->id.incarnation != selected) throw std::runtime_error("Snapshot incarnation does not match catalog selection");
   if (creating) storage.activate(name.name, selected);
   retire(name, selected);
