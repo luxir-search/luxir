@@ -34,6 +34,8 @@
 
 namespace luxir {
 
+struct RowVectorReplay;
+
 struct ParsedFilter {
   Query* query;
   std::span<const std::string_view> exceptOps;
@@ -182,7 +184,6 @@ public:
   std::optional<Query::ValueEnvelope> sortValues;
 
   class CalcBase;
-  std::vector<TopDocsReq*> rowOps;
   std::span<ReturnField> emptyRowFields; // Explicit selectors validated without field discovery.
   OnceFlag rowFieldsOnce;
   std::span<ReturnField> rowFields; // Resolved by the first row operation with results.
@@ -221,7 +222,9 @@ public:
   // Check execution traits after materializing a row operation.
   void validateRowExecution() const;
 
-  std::vector<ExtraColumn> rowColumns();
+  // A row operation replaying a named kNN clause (from_match) scores rows
+  // with this instead of its weight's score; see RowVectorReplay.
+  RowVectorReplay* vectorReplay = nullptr;
 
   // Exact COUNT + pruned TOP_100 over the 5M/301-union cohort crossed between
   // glass (0.758%, 1.008 compose/exhaustive) and philadelphia (0.861%, 0.977).

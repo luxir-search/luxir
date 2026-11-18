@@ -3995,6 +3995,7 @@ private:
     return VectorScorer::finiteScore(score);
   }
 
+ private:
   static void sortCandidatesByScore(std::vector<VectorEngineHit>& candidates) {
     std::stable_sort(candidates.begin(), candidates.end(),
         [](const VectorEngineHit& a, const VectorEngineHit& b) {
