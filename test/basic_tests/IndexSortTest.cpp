@@ -66,6 +66,7 @@ public:
     config.store.backend = "fs";
     config.store.data_dir = path.string();
     config.index.merge_factor = 1000;
+    config.search.max_result_window = 0;  // limit -1 reads every doc back
     reopen();
   }
   void reopen() {
@@ -147,8 +148,8 @@ protected:
   }
 
   // A response's NDJSON lines (a limit of -1 streams its docs in batches).
-  std::vector<Json> lines(const std::string& name, const std::string& body) {
-    auto res = httpRequest(server->getPort(), http::verb::post, "/collections/" + name + "/_search", body);
+  std::vector<Json> lines(const std::string& name, const std::string& body, const std::string& params = "") {
+    auto res = httpRequest(server->getPort(), http::verb::post, "/collections/" + name + "/_search" + params, body);
     EXPECT_EQ(200, (int)res.result_int()) << body << "\n" << res.body().substr(0, 500);
     std::vector<Json> out;
     std::string_view rest = res.body();
@@ -212,9 +213,10 @@ protected:
   // The documents of `name` in index order.
   std::vector<Json> indexOrder(const std::string& name, const std::string& fields = R"j(["id","ts_i","ns_is"])j") {
     std::vector<Json> docs;
-    for (Json& line : lines(name, R"j({"query":{"all":true},"sort":"_docid_","limit":-1,"fields":)j" + fields + "}")) {
-      if (!line.contains("docs")) continue;
-      for (auto& doc : line["docs"].get<Json::array_t>()) docs.push_back(std::move(doc));
+    // The docs export is exempt from search.max_result_window: one doc a line.
+    for (Json& line : lines(name, R"j({"query":{"all":true},"sort":"_docid_","limit":-1,"fields":)j" + fields + "}",
+                            "?format=docs")) {
+      if (line.contains("id")) docs.push_back(std::move(line));
     }
     return docs;
   }
