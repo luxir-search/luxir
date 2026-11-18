@@ -366,7 +366,9 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
     if (counting) {
       const auto& error = lastResponse->proto.error;
       auto outcome = !error ? MetricOutcome::OK
-          : error->code == "request_cancelled" ? MetricOutcome::CANCELLED : MetricOutcome::ERROR;
+          : error->code == "request_cancelled" ? MetricOutcome::CANCELLED
+          : error->code == "search_queue_full" || error->code == "search_queue_timeout" ? MetricOutcome::REJECTED
+          : MetricOutcome::ERROR;
       count(outcome, end);
     }
     logIfSlow(end);
@@ -409,6 +411,10 @@ std::optional<ErrorInfo> SearchRequest::setFailure(ErrorKind fallback, const std
   auto info = failureInfo(control, fallback, escape, caught);
   setErrorLocked(info);
   return info;
+}
+
+void SearchRequest::pauseUntilDrained(std::function<void()> resume) {
+  resumeWhenDrained(engine.admitResume(std::move(resume)));
 }
 
 void SearchRequest::setError(const ErrorInfo& info) {

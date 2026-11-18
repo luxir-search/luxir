@@ -248,6 +248,10 @@ public:
                                        -> std::unique_ptr<DirectoryFactory> {
       return std::make_unique<CountingLayer>(std::move(inner));
     });
+    r.storage.addLayer("remote", [](std::unique_ptr<DirectoryFactory> inner, const StorageContext&)
+                                     -> std::unique_ptr<DirectoryFactory> {
+      return std::make_unique<RemoteLayer>(std::move(inner));
+    });
     r.storage.addLayer("strict", [](std::unique_ptr<DirectoryFactory> inner, const StorageContext& ctx)
                                      -> std::unique_ptr<DirectoryFactory> {
       auto mode = ctx.params.getString("whole_segment_files", "count");

@@ -229,7 +229,8 @@ void MemoryPressure::injectSampleForTests(std::optional<Sample> sample) {
 }
 
 int retryAfterSeconds(std::string_view code) {
-  return code == "memory_pressure" || code == "node_request_memory_exceeded" ? 1 : 0;
+  return code == "memory_pressure" || code == "node_request_memory_exceeded"
+      || code == "search_queue_full" || code == "search_queue_timeout" ? 1 : 0;
 }
 
 }  // namespace luxir
