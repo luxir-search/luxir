@@ -2067,6 +2067,8 @@ message ActivityStats {
   uint64 ok = 2;
   uint64 error = 3;
   uint64 cancelled = 4;
+  // Refused by search admission before running (searches only).
+  uint64 rejected = 40;
   HistogramStats duration = 5;
 }
 
@@ -2173,6 +2175,9 @@ message ServiceStats {
   uint64 control_queued = 62;    // tasks waiting for a thread
   uint64 control_completed = 63;
   SearchFanoutStats search_fanout = 26;
+  // Node-wide search admission: limits, load and refusals (see
+  // search.max-running in the operations guide).
+  SearchAdmissionStats search_admission = 50;
 }
 
 // What the adaptive segment fan-out (max_parallel 0) decided, process-wide.
@@ -2207,6 +2212,54 @@ message SearchFanoutStats {
   // The planner found a split at the grain, but the load signal found no idle
   // logical CPU.
   uint64 saturated = 7;
+}
+
+// Search admission: every dispatched search takes a slot before it runs. The
+// rest wait, holding no thread, in per-collection queues served round robin,
+// or are refused with RESOURCE_EXHAUSTED.
+message SearchAdmissionStats {
+  // The resolved limits.
+  uint64 max_running = 1;
+  uint64 max_running_per_collection = 2;
+  uint64 max_running_remote = 3;
+  uint64 max_queued = 4;
+  uint64 max_queue_ms = 5;  // 0: unbounded
+  // Load now. running counts searches and resumed stream bursts holding a
+  // slot; running_remote those of collections on remote storage.
+  uint64 running = 6;
+  uint64 running_remote = 7;
+  uint64 queued = 8;
+  // Resumed stream bursts waiting for a slot; they are served before queued
+  // searches and never refused.
+  uint64 resumes_queued = 9;
+  // Since the node opened: searches started, with or without waiting, and
+  // of those the ones that waited, with their summed queue time.
+  uint64 admitted = 10;
+  uint64 waited = 11;
+  double wait_seconds = 12;
+  // Searches refused because the queue was full, or after waiting
+  // search.max-queue-ms; searches whose request was stopped (a client gone,
+  // a gRPC cancel) while queued; and searches whose request deadline passed
+  // while queued.
+  uint64 rejected_queue_full = 13;
+  uint64 rejected_queue_timeout = 14;
+  uint64 cancelled = 15;
+  uint64 deadline_exceeded = 20;
+  // Resumed stream bursts started, and of those the ones that waited.
+  uint64 resumes = 16;
+  uint64 resumes_waited = 17;
+  // max_parallel=-1 searches that fanned out adaptively because the node was
+  // crowded.
+  uint64 downgraded = 18;
+  // Collections with a search running or queued now.
+  repeated SearchAdmissionCollection collections = 19;
+}
+
+message SearchAdmissionCollection {
+  string tenant = 4;
+  string collection = 1;
+  uint64 running = 2;
+  uint64 queued = 3;
 }
 
 // This process, its data filesystem and its cgroup. Collectors that read their
@@ -2647,6 +2700,8 @@ message OutcomeStats {
   uint64 ok = 1;
   uint64 error = 2;
   uint64 cancelled = 3;
+  // Refused by search admission before running (searches only).
+  uint64 rejected = 40;
   double seconds = 4;
 }
 

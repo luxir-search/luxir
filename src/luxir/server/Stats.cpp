@@ -26,6 +26,7 @@
 #include "luxir/reader/FieldMetadataMemory.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/LiveDocsMemory.h"
+#include "luxir/search/SearchEngine.h"
 
 namespace luxir {
 namespace {
@@ -128,9 +129,10 @@ void fillActivity(api::ActivityStats& dst, const MetricCounts& counts, size_t ac
   dst.ok = src.completed[(size_t)MetricOutcome::OK];
   dst.error = src.completed[(size_t)MetricOutcome::ERROR];
   dst.cancelled = src.completed[(size_t)MetricOutcome::CANCELLED];
+  dst.rejected = src.completed[(size_t)MetricOutcome::REJECTED];
   // Stripes are summed one at a time, so work finishing during the read can
   // briefly count as completed before it counts as started.
-  uint64_t completed = dst.ok + dst.error + dst.cancelled;
+  uint64_t completed = dst.ok + dst.error + dst.cancelled + dst.rejected;
   dst.in_flight = src.started > completed ? (int64_t)(src.started - completed) : 0;
   fillHistogram(dst.duration, src, metricBounds(activity), resource);
 }
@@ -222,6 +224,39 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fanout.capped = outcome(FanoutOutcome::CAPPED);
   fanout.siblings_only = outcome(FanoutOutcome::SIBLINGS_ONLY);
   fanout.saturated = outcome(FanoutOutcome::SATURATED);
+  auto searches = node.getSearchEngine().getAdmission().snapshot();
+  auto& gate = dst.search_admission;
+  gate.max_running = searches.limits.maxRunning;
+  gate.max_running_per_collection = searches.limits.maxRunningPerCollection;
+  gate.max_running_remote = searches.limits.maxRunningRemote;
+  gate.max_queued = searches.limits.maxQueued;
+  gate.max_queue_ms = (uint64_t)searches.limits.maxQueueWait.count();
+  gate.running = searches.running;
+  gate.running_remote = searches.runningRemote;
+  gate.queued = searches.queued;
+  gate.resumes_queued = searches.resumesQueued;
+  gate.admitted = searches.admitted;
+  gate.waited = searches.waited;
+  gate.wait_seconds = (double)searches.waitNanos / 1e9;
+  gate.rejected_queue_full = searches.rejectedFull;
+  gate.rejected_queue_timeout = searches.rejectedTimeout;
+  gate.cancelled = searches.cancelled;
+  gate.deadline_exceeded = searches.deadlineExceeded;
+  gate.resumes = searches.resumes;
+  gate.resumes_waited = searches.resumesWaited;
+  gate.downgraded = searches.downgraded;
+  if (!searches.collections.empty()) {
+    auto* rows = api::build::allocArray(gate.collections, searches.collections.size(), resource);
+    for (size_t i = 0; i < searches.collections.size(); i++) {
+      // Admission keys a collection as tenant/name (SearchEngine::admitThenRun).
+      std::string_view key = searches.collections[i].collection;
+      auto slash = std::min(key.find('/'), key.size());
+      rows[i].tenant = api::build::arenaStr(resource, key.substr(0, slash));
+      rows[i].collection = api::build::arenaStr(resource, key.substr(std::min(slash + 1, key.size())));
+      rows[i].running = searches.collections[i].running;
+      rows[i].queued = searches.collections[i].queued;
+    }
+  }
 }
 
 void fillOutcomes(api::OutcomeStats& dst, const std::array<uint64_t, (size_t)MetricOutcome::COUNT>& outcomes,
@@ -229,6 +264,7 @@ void fillOutcomes(api::OutcomeStats& dst, const std::array<uint64_t, (size_t)Met
   dst.ok = outcomes[(size_t)MetricOutcome::OK];
   dst.error = outcomes[(size_t)MetricOutcome::ERROR];
   dst.cancelled = outcomes[(size_t)MetricOutcome::CANCELLED];
+  dst.rejected = outcomes[(size_t)MetricOutcome::REJECTED];
   dst.seconds = (double)nanos / 1e9;
 }
 
