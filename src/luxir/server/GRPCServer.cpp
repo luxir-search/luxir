@@ -29,6 +29,7 @@
 
 #include "GRPCServer.h"
 #include "LuxirNode.h"
+#include "UpdateSubmission.h"
 #include "luxir/api/padded_input.h"
 #include "luxir/util/luxir_util.h"
 #include "luxir/util/TaggedPtr.h"
@@ -806,11 +807,6 @@ public:
 // carry credentials. Administration requests may name a tenant.
 static constexpr std::string_view kCallerTenant = {};
 
-template <typename Request>
-static std::shared_ptr<Collection> resolveUpdateCollection(GRPCServer& server, const Request& request) {
-  return server.getLuxirNode().getOrCreateCollection(LuxirNode::target(kCallerTenant, request.collection));
-}
-
 static void finishWithError(GenericCallData& call, const ErrorInfo& info) {
   call.finishWithError(info);
 }
@@ -1041,14 +1037,8 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
       node.getCommitWaits().validate(options);
       if (options) call.enableWaitCancellation();
     }
-    auto collection = resolveUpdateCollection(call.server, request->proto);
-    auto shard = collection->getShard();
-    auto iw = shard->requireIndexWriter();
-
-    Update* updateMessage = new Update(std::move(request), &call, startTime);
+    auto updateMessage = std::make_unique<Update>(std::move(request), &call, startTime);
     updateMessage->keepAlive = std::move(keepAlive);
-    updateMessage->target = collection->getId();
-    updateMessage->track(call.server.getLuxirNode(), InflightTransport::GRPC);
     updateMessage->admission = std::move(ticket);
     if (stream) {
       // Counted before submission: the answer can arrive first.
@@ -1056,14 +1046,8 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
       call.updatesInFlight++;
       counted = true;
     }
-    try {
-      if (!iw->submitUpdate(updateMessage)) {
-        throw std::runtime_error("update was not admitted");
-      }
-    } catch (...) {
-      delete updateMessage;  // releases its admission
-      throw;
-    }
+    // A failed submission destroys the message, releasing its admission.
+    submitUpdateMessage(node, kCallerTenant, std::move(updateMessage), InflightTransport::GRPC);
   } catch (const std::exception& e) {
     if (counted) {
       const std::lock_guard<std::mutex> lock(call.mutex);

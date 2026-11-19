@@ -8,6 +8,7 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include "luxir/server/ReplicationFollower.h"
 #include "HttpServer.h"
+#include "UpdateSubmission.h"
 #include "luxir/BuildInfo.h"
 #include "luxir/KernelInfo.h"
 #include "Prometheus.h"
@@ -2473,6 +2474,8 @@ private:
           startTime(startTime) {
     }
 
+    void prepare(IndexWriter& iw) override { captureRawDocs(iw.getSchema()->source.enabled); }
+
     void captureRawDocs(bool keepSource) {
       // Decoded values live in the arena. Keep the body only when we have
       // one original JSON span for every decoded document.
@@ -2515,23 +2518,15 @@ private:
   static void submitBufferedUpdate(const std::shared_ptr<HttpSession>& self, std::shared_ptr<HttpUpdateState> state,
                                    const std::string& tenant, const std::shared_ptr<ShardPin>& shardPin,
                                    std::chrono::steady_clock::time_point startTime) {
-    BufferedUpdate* msg = nullptr;
     ErrorKind fallback = ErrorKind::INVALID_REQUEST;  // the message validates its commit params
     try {
       if (const auto& commit = state->proto.commit) self->node_.getCommitWaits().validate(CommitWaits::Options::from(*commit));
       auto ticket = std::move(state->admission);
-      auto admission = std::make_unique<BufferedUpdate>(self, std::move(state), shardPin, startTime);
-      admission->admission = std::move(ticket);
+      auto message = std::make_unique<BufferedUpdate>(self, std::move(state), shardPin, startTime);
+      message->admission = std::move(ticket);
       fallback = ErrorKind::INTERNAL;
-      auto collection = self->node_.getOrCreateCollection(LuxirNode::target(tenant, admission->req->collection));
-      admission->target = collection->getId();
-      admission->track(self->node_, InflightTransport::HTTP);
-      auto iw = collection->getShard()->requireIndexWriter();
-      admission->captureRawDocs(iw->getSchema()->source.enabled);
-      msg = admission.release();
-      if (!iw->submitUpdate(msg)) throw std::runtime_error("update was not admitted");
+      submitUpdateMessage(self->node_, tenant, std::move(message), InflightTransport::HTTP);
     } catch (...) {
-      delete msg;
       auto failure = currentExceptionInfo(fallback);
       net::post(self->stream_.get_executor(), [self, shardPin, failure] { self->respondError(failure); });
     }
