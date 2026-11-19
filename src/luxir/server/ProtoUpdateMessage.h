@@ -65,6 +65,8 @@ public:
   // The update's slot in the node's in-flight table, from admission until
   // takeCompletion() (or the message's destruction).
   InflightRegistry::Entry inflight;
+  // Called with the target's writer just before submission.
+  virtual void prepare(IndexWriter&) {}
   // The clock NOW-relative date values resolve against; the current time
   // unless the caller supplies one.
   const int64_t dateMathNowEpochMillis;

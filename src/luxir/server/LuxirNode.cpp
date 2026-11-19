@@ -9,6 +9,7 @@
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
 #include "Stats.h"
+#include "UpdateSubmission.h"
 #include "luxir/api/build.h"
 #include "luxir/api/luxir_types.hpp"
 #include <format>
@@ -188,6 +189,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   events = nodeEvents;
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
   updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
+  submissionGate = std::make_shared<UpdateSubmissionGate>(this);
   preWarmTimeZoneDatabase();
   collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
   {
@@ -255,6 +257,10 @@ LuxirNode::~LuxirNode() {
   collections_->stopRefresh();
   control->stop();
   pluginStates.clear();
+  {
+    const std::unique_lock lock(submissionGate->mutex);
+    submissionGate->node = nullptr;
+  }
   scrubber->stop();
   if (follower) follower->stop();
   // The data directory lock goes with the members below.
