@@ -166,7 +166,9 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       // A process-relative steady-clock instant, not a Prometheus wall-clock timestamp.
       "memory.range_cache.switch_time_ns",
       // HTTP only.
-      "service.grpc.connections", "service.grpc.io_threads",
+      "service.grpc.connections", "service.grpc.io_threads", "service.grpc.rejected_connections",
+      "service.grpc.accept_errors", "service.grpc.header_timeouts", "service.grpc.body_timeouts",
+      "service.grpc.idle_timeouts", "service.grpc.buffered_body_bytes", "service.grpc.buffered_body_rejections",
   };
   std::pmr::monotonic_buffer_resource resource;
   api::StatsResponse response;
