@@ -187,16 +187,24 @@ public:
   // Install an immutable file without copying its bytes (same storage backend).
   virtual void linkFile(Directory& source, std::string_view name) = 0;
 
+  // Bytes a copy holds of its source at once.
+  static constexpr uint64_t kCopyChunk = 4ULL << 20;
+
   // Installs a copy of `source`'s file `name` under the same name. The fallback
   // for backends that cannot link; the caller syncs it like any created file.
+  // Holds at most one kCopyChunk range of the source at a time.
   void copyFile(Directory& source, std::string_view name) {
     auto input = source.openFile(name, {.expectSynced = true});
     if (!input) throw std::runtime_error("copy source missing: " + std::string(name));
-    auto hold = input->acquire({0, input->size()});
-    auto data = hold.bytes();
-    auto file = createFile(name);
+    uint64_t size = input->size();
+    auto file = createFile(name, {.expectedSize = size});
+    if (!file) throw FileIOException("copy target not created: " + std::string(name));
     OutputStream out(file.get());
-    out.write(data.data(), data.size());
+    for (uint64_t offset = 0; offset < size;) {
+      auto hold = input->acquire({offset, std::min(kCopyChunk, size - offset)});
+      out.write(hold.getData(), hold.getLength());
+      offset += hold.getLength();
+    }
     out.close();
     finishFile(*file);
   }
