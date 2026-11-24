@@ -94,6 +94,8 @@ private:
       file = dir.createFile(name);
       if (!file) throw FileIOException("Failed to create segment file: " + name);
       out.setFile(file.get());
+      // Every file starts with its header, so no part starts at offset 0 and
+      // the location {0, 0} stays free to mean "no part".
       out.writeBytes(Postings::LUXIR_HEADER);
     }
   };
@@ -206,6 +208,7 @@ private:
   }
 
   static seg_location beginSlice(DataFile& file, size_t bytes) {
+    assert(file.out.size() >= Postings::LUXIR_HEADER.size());
     checkSliceSize(alignedTail(file.out), bytes);
     file.out.align(MAX_ALIGN);
     return {file.fileNum, file.out.size()};
