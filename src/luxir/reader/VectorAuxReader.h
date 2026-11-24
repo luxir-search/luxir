@@ -33,6 +33,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/store/Directory.h"
 #include "luxir/store/InputStream.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
@@ -243,6 +244,19 @@ struct RaBitQAmplitudes {
   }
 };
 
+/// Where a list's runs lie in the overlay file: rows offsets[l] to
+/// offsets[l + 1] of each section.  amplitudes is 0 when the codec has none.
+/// file is null unless the image is read by page faults, where advice helps.
+struct IvfListLayout {
+  InputFile* file = nullptr;
+  size_t fileSize = 0;
+  size_t ids = 0;
+  size_t codes = 0;
+  size_t amplitudes = 0;
+  size_t codeSize = 0;
+  std::span<const size_t> offsets;
+};
+
 /// Read-only faiss::InvertedLists serving codes + ids directly out of the aux
 /// file's memory view (mmap for FSDirectory, owned buffer for RAMDir): FAISS
 /// list scans read zero-copy through Directory instead of from a deserialized
@@ -423,6 +437,12 @@ public:
   const RaBitQAmplitudes& getAmplitudes() const { getFaissIndex(); return amplitudes; }
   /// The file-backed inverted lists behind getFaissIndex().
   const MmapInvertedLists& getLists() const { getFaissIndex(); return *mmapLists; }
+  IvfListLayout getListLayout() const {
+    getFaissIndex();
+    return {ReadAdvice::isDirect(*file) ? file.get() : nullptr, file->size(), footer.idsOffset(),
+            footer.codesOffset(), isRaBitQ() ? footer.amplitudesOffset() : 0, (size_t)footer.codeSize,
+            mmapLists->listOffsets()};
+  }
 
   // Search-time entry point: the IVF index (for ENGINE_IVFRABITQ, the index
   // behind the rotation; see getRotation).  Decode is lazy and once-only;

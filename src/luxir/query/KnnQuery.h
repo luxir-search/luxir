@@ -1366,7 +1366,8 @@ public:
             .ivfEngine = std::make_unique<SegmentIvfScanner<Groups, Owned>>(
                 *ivf, (int32_t)i, v2dPerSeg[i], input.unfiltered ? nullptr : domain, rankLivePerSeg[i],
                 metric, query.groups, PreparedQuery{indexQuery, (uint8_t)rabitqQueryBits},
-                vaux->getLists(), vaux->getAmplitudes(), interval ? &intervals : nullptr),
+                vaux->getLists(), vaux->getAmplitudes(), vaux->getListLayout(),
+                interval ? &intervals : nullptr),
           });
         } else {
           slots.push_back({
@@ -2013,6 +2014,7 @@ public:
     template <bool Groups, bool Owned> class SegmentIvfScanner {
       const CollapsePlan* groupPlan;
       RaBitQAmplitudes amplitudes;
+      IvfListLayout listLayout;
       KnnIntervalCollector<Groups>* intervals;
 
       // Before folding a filtered domain, resolve each list rank to its doc.
@@ -2206,8 +2208,8 @@ public:
                         std::shared_ptr<const RankLiveBitmap> rankLive, int32_t metric,
                         const CollapsePlan* groupPlan, PreparedQuery preparedQuery,
                         const MmapInvertedLists& lists, RaBitQAmplitudes amplitudes,
-                        KnnIntervalCollector<Groups>* intervals)
-          : groupPlan(groupPlan), amplitudes(amplitudes), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
+                        IvfListLayout listLayout, KnnIntervalCollector<Groups>* intervals)
+          : groupPlan(groupPlan), amplitudes(amplitudes), listLayout(listLayout), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
             lists(lists), segOrd(segOrd), v2d(v2d), rankLive(std::move(rankLive)), restrictedDomain(restrictedDomain),
             metric(metric), preparedQuery(preparedQuery) {
         assert(preparedQuery.query != nullptr);
@@ -2272,6 +2274,8 @@ public:
         return selector.withProbe(ivf.ntotal, scan);
       }
 
+      static constexpr size_t LIST_PROBE_INTERVAL = 8;
+
       template <bool Interval, class Probe>
       LUXIR_NOINLINE VectorSearchWork scanListsWithProbe(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
@@ -2304,6 +2308,22 @@ public:
           if (pqScanner) pqCodes.resize(RaBitQScorer::BLOCK_ROWS * ivf.code_size);
         int64_t scanned = 0, extra = 0, rejected = 0, visited = 0, passes = 0;
         bool keepMax = metric != (int32_t)api::VectorMetric::L2;
+        // Cold lists fault page by page, each a blocking device read, so a
+        // round reads its lists ahead.  A round is shorter than the gate's
+        // fault checks, so a sampled page of the codes turns advice on.
+        RowReadAhead::Gate gate;
+        RowReadAhead ahead(gate, listLayout.file, 0, 1, (int64_t)listLayout.fileSize);
+        auto queueList = [&](int64_t k) {
+          if (listIds[(size_t)k] < 0) return;
+          auto section = [&](size_t base, size_t stride) {
+            size_t row = listLayout.offsets[(size_t)listIds[(size_t)k]];
+            size_t end = listLayout.offsets[(size_t)listIds[(size_t)k] + 1];
+            ahead.queueRows((int64_t)(base + row * stride), (int64_t)(base + end * stride));
+          };
+          section(listLayout.ids, sizeof(uint32_t));
+          section(listLayout.codes, listLayout.codeSize);
+          if constexpr (Interval) section(listLayout.amplitudes, sizeof(float));
+        };
         const float* listAmplitudes = nullptr;
         double selectionScale = 0;
         const uint32_t* rowIds = nullptr;
@@ -2323,6 +2343,11 @@ public:
         for (size_t list = 0; list < listIds.size(); list++) {
           auto id = listIds[list];
           if (id < 0) continue;
+          if (list % LIST_PROBE_INTERVAL == 0 && !ahead.active() && listLayout.offsets[(size_t)id + 1] > listLayout.offsets[(size_t)id]) {
+            size_t middle = (listLayout.offsets[(size_t)id] + listLayout.offsets[(size_t)id + 1]) / 2;
+            ahead.probe({(int64_t)(listLayout.codes + middle * listLayout.codeSize)});
+          }
+          ahead.sparseAt((int64_t)list, (int64_t)listIds.size(), queueList);
           auto listRows = lists.ids32((size_t)id);
           const uint32_t* ids = listRows.data();
           const uint8_t* codes = lists.get_codes((size_t)id);
