@@ -7,6 +7,7 @@
 #include "CommitWaits.h"
 #include "luxir/index/IndexWriter.h"
 #include "luxir/index/ObjectFields.h"
+#include "luxir/util/Signal.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/source/SourceFilter.h"
@@ -516,6 +517,7 @@ void ProtoUpdateMessage::track(LuxirNode& node, InflightTransport transport) {
 
 void ProtoUpdateMessage::handle(IndexWriter& iw) {
   inflight.phase(InflightPhase::RUNNING);
+  Signal::emit("protoUpdateHandle", this);
   // Counts the batch for the node and its collection as it leaves, however
   // it leaves. A message with no documents and no delete ids (a commit-only
   // message) is not a batch; its commit counts under the COMMIT stage.

@@ -13,6 +13,7 @@
 
 #include "luxir/index/UpdateMessage.h"
 #include "CommitWaits.h"
+#include "UpdateAdmission.h"
 #include "luxir/api/build.h"
 #include "luxir/util/Clock.h"
 #include "luxir/util/InflightRegistry.h"
@@ -67,6 +68,10 @@ public:
   // The clock NOW-relative date values resolve against; the current time
   // unless the caller supplies one.
   const int64_t dateMathNowEpochMillis;
+  // The transport's node-wide admission slot (UpdateAdmission).  It goes
+  // with the message, so whichever path ends it - done(), or deleting it
+  // after a failed submission - releases the slot exactly once.
+  UpdateAdmission::Ticket admission;
   explicit ProtoUpdateMessage(const RequestProto* req,
                               std::optional<int64_t> forcedDateMathNowEpochMillis = std::nullopt)
     : req(req), dateMathNowEpochMillis(forcedDateMathNowEpochMillis.value_or(currentEpochMillis())) {
