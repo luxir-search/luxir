@@ -72,6 +72,8 @@ struct OrdOptions {
 constexpr uint8_t HAS_END_OFFSETS = 1u << 0;
 // A vector column in an encoding other than f32 carries the encoding byte.
 constexpr uint8_t HAS_VECTOR_ENCODING = 1u << 1;
+// A vector column whose values were unit vectors when written.
+constexpr uint8_t WRITTEN_UNIT = 1u << 2;
 // Sparse norm bytes are indexed by docs-with-field rank.
 constexpr uint8_t SPARSE_NORMS = 1u << 0;
 
@@ -435,8 +437,11 @@ public:
       if (stride <= 0 || vcodec::dimsFromBytes((VectorEncoding)column.vectorEncoding, stride) <= 0) {
         io.invalid("vector stride is not a whole vector in the column's encoding");
       }
-    } else if (column.vectorEncoding) {
-      io.invalid("vector encoding on a non-vector column");
+      if (column.vectorWrittenUnit && column.vectorEncoding == (uint8_t)VectorEncoding::BIT) {
+        io.invalid("bit column recorded as unit vectors");
+      }
+    } else if (column.vectorEncoding || column.vectorWrittenUnit) {
+      io.invalid("vector options on a non-vector column");
     } else if (column.endOffsets) {
       mono(io, column.endOffsets, header.numValues, "end offsets index layout");
     } else if (bytesStride(column, header.numValues) < 0) {
@@ -644,14 +649,16 @@ void readOrdColumn(Reader& in, OrdColumn& column, const FieldRecordHeader& heade
 }
 
 void writePart(Writer& out, const BytesColumn& column) {
-  out.writeByte((column.endOffsets ? HAS_END_OFFSETS : 0) | (column.vectorEncoding ? HAS_VECTOR_ENCODING : 0));
+  out.writeByte((column.endOffsets ? HAS_END_OFFSETS : 0) | (column.vectorEncoding ? HAS_VECTOR_ENCODING : 0)
+                | (column.vectorWrittenUnit ? WRITTEN_UNIT : 0));
   if (column.vectorEncoding) out.writeByte(column.vectorEncoding);
   writeSlice(out, column.values);
   if (column.endOffsets) writeSlice(out, column.endOffsets);
 }
 
 void readPart(Reader& in, BytesColumn& column) {
-  auto options = in.readOptions(HAS_END_OFFSETS | HAS_VECTOR_ENCODING);
+  auto options = in.readOptions(HAS_END_OFFSETS | HAS_VECTOR_ENCODING | WRITTEN_UNIT);
+  column.vectorWrittenUnit = (options & WRITTEN_UNIT) != 0;
   if (options & HAS_VECTOR_ENCODING) {
     // f32 is recorded by leaving the byte out; the shared check validates the rest.
     column.vectorEncoding = in.readByte();

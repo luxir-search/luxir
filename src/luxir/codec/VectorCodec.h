@@ -164,6 +164,47 @@ inline void encode(VectorEncoding e, const float* in, int32_t dims, char* out) {
   }
 }
 
+/// Whether a unit vector written by encodeUnit is still unit length once
+/// stored, to about float32 rounding, so that a dot product with it is its
+/// cosine.
+constexpr bool keepsUnitLength(VectorEncoding e) {
+  return e == VectorEncoding::F32 || e == VectorEncoding::SQ8;
+}
+
+/// Encodes a unit vector, at unit length where the encoding can hold it
+/// (keepsUnitLength).
+///
+/// Rounding changes a vector's length as well as its direction.  The length
+/// error is the same for every query, where the direction error mostly cancels
+/// for a near neighbor, so ranking by a dot product with nearest-rounded
+/// values loses recall against dividing by the stored length.  SQ8 has a scale
+/// per vector to correct: dividing the offset and scale by the norm of the
+/// vector the codes decode to keeps the codes and the direction.
+///
+/// F16 and BF16 have nothing to correct, so they are rounded to nearest and
+/// the scorer divides.  Choosing the second-nearest value for some elements,
+/// so that the squared norm lands on 1, does not work when one element
+/// dominates: the others are too small to make up for its rounding error
+/// without turning the vector.  text-embedding-ada-002 has such an element
+/// (about 0.64), and BF16 lost 0.8 points of recall@10 on it.
+inline void encodeUnit(VectorEncoding e, const float* in, int32_t dims, char* out) {
+  encode(e, in, dims, out);
+  if (e != VectorEncoding::SQ8) return;
+  Sq8Header h = readSq8Header(out);
+  auto* codes = (const uint8_t*)(out + SQ8_HEADER_BYTES);
+  double normSq = 0.0;
+  for (int32_t i = 0; i < dims; i++) {
+    double x = (double)h.offset + (double)h.scale * (double)codes[i];
+    normSq += x * x;
+  }
+  if (!(normSq > 0.0)) return;
+  double inv = 1.0 / std::sqrt(normSq);
+  h.offset = (float)((double)h.offset * inv);
+  h.scale = (float)((double)h.scale * inv);
+  std::memcpy(out, &h.offset, sizeof(float));
+  std::memcpy(out + sizeof(float), &h.scale, sizeof(float));
+}
+
 /// Decodes one stored value (dims elements) into out.
 inline void decode(VectorEncoding e, const char* in, int32_t dims, float* out) {
   switch (e) {

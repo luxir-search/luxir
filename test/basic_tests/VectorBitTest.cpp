@@ -368,6 +368,38 @@ TEST_F(VectorBitTest, mergeNeverConvertsAcrossBit) {
   EXPECT_EQ(0u, failed.suppressed());
 }
 
+// The reverse: batches pinned to a hamming schema stay bit when published
+// under cosine, and a merge does not record them as the unit vectors that
+// the field writes now.
+TEST_F(VectorBitTest, mergeKeepsBitUnderCosine) {
+  CollectionHelper h("main");
+  std::map<std::string, Vec> expected;
+  for (uint32_t bits : {0x00FFu, 0xF0F0u}) {
+    // Installing the schema again gives the next batch a fresh inverter.
+    installField(h.collection(), "emb", api::VectorMetric::HAMMING, 16);
+    std::string id = "b" + std::to_string(bits);
+    h.index(flatdoc("id", id, "emb", signs(bits)));
+    Vec stored(16);
+    for (int i = 0; i < 16; i++) stored[(size_t)i] = (float)((bits >> (15 - i)) & 1);
+    expected[id] = stored;
+  }
+  installField(h.collection(), "emb", api::VectorMetric::COSINE, 16);
+  h.commit();
+  ASSERT_EQ(std::vector(2, VectorEncoding::BIT), segmentEncodings(h, "emb"));
+  {
+    ExpectLog kept("keeping the inputs' bit encoding");
+    ASSERT_TRUE(forceMerge(h).success);
+    EXPECT_EQ(1u, kept.suppressed());
+  }
+  EXPECT_EQ(std::vector{VectorEncoding::BIT}, segmentEncodings(h, "emb"));
+  EXPECT_EQ(expected, retrieved("emb"));
+  auto r = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, r->segments().size());
+  const DecodedFieldRecord* column = r->segments()[0].postingsReader().fieldInfo("emb");
+  ASSERT_NE(nullptr, column);
+  EXPECT_FALSE(VectorReader::writtenUnitOf(*column));
+}
+
 TEST_F(VectorBitTest, mergePrefersMajorityWhenSmallestSegmentIsOnOldSide) {
   CollectionHelper h("main");
   h.index(flatdoc("id", std::string("f"), "emb_v", Vec(16, 0.25f)));

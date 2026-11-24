@@ -727,7 +727,13 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
     reject("vec", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::BIT + 1; },
            "unknown vector encoding");
     reject("bytes", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::F16; },
-           "vector encoding on a non-vector column");
+           "vector options on a non-vector column");
+    reject("bytes", [](auto& record) { record.field.bytes.vectorWrittenUnit = true; },
+           "vector options on a non-vector column");
+    reject("vec", [](auto& record) {
+      record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::BIT;
+      record.field.bytes.vectorWrittenUnit = true;
+    }, "bit column recorded as unit vectors");
     reject("vec", [](auto& record) {
       record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::F16;
       record.field.bytes.values.bytes = 7;
