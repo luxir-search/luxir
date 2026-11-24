@@ -22,10 +22,10 @@ namespace {
 
 constexpr std::string_view payload = "0123456789abcdefghijklmnopqrstuvwxyz";
 
-FileDescriptor put(Directory& dir, std::string_view name) {
+FileDescriptor put(Directory& dir, std::string_view name, std::string_view bytes = payload) {
   auto file = dir.createFile(name);
   OutputStream out(file.get());
-  out.writeBytes(payload);
+  out.writeBytes(bytes);
   out.close();
   dir.finishFile(*file);
   return file->descriptor();
@@ -194,6 +194,24 @@ TEST(StrictStorageTest, deniesReadsNoSegmentPartMakes) {
     if (number == 0) EXPECT_NO_THROW(file->acquire({header, size - header}));
     else EXPECT_THROW(file->acquire({header, size - header}), FileIOException);
   }
+}
+
+// A copy holds one chunk of its source at a time, not the whole file.
+TEST(StrictStorageTest, copyHoldsOneChunkOfItsSourceAtATime) {
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory source(std::make_shared<RAMDir>(), counters);
+  RAMDir dest;
+  std::string bytes(Directory::kCopyChunk + 1, 'a');
+  bytes[Directory::kCopyChunk - 1] = 'y';
+  bytes.back() = 'z';
+  put(source, "data", bytes);
+  dest.copyFile(source, "data");
+  auto copied = dest.openFile("data");
+  ASSERT_NE(nullptr, copied);
+  auto hold = copied->acquire({0, copied->size()});
+  EXPECT_TRUE(bytes == contents(hold));
+  EXPECT_LE(counters->liveStats().peakBytes, Directory::kCopyChunk);
+  EXPECT_EQ(1u, counters->liveStats().peakHolds);
 }
 
 TEST(StrictStorageTest, wrapsVerifiedMappingAfterDirectoryCloses) {
