@@ -356,6 +356,7 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
     // reply() may delete *this*, so the lines move to a local first.
     logs::DeferredLog afterReply;
     deferredLogs.moveTo(afterReply);
+    inflight.phase(InflightPhase::REPLYING);
     reply(*lastResponse);  // may delete *this*; nothing after this call
   }
 }

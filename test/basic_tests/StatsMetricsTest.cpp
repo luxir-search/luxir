@@ -169,6 +169,9 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       "service.grpc.connections", "service.grpc.io_threads", "service.grpc.rejected_connections",
       "service.grpc.accept_errors", "service.grpc.header_timeouts", "service.grpc.body_timeouts",
       "service.grpc.idle_timeouts", "service.grpc.buffered_body_bytes", "service.grpc.buffered_body_rejections",
+      // Post-mortem detail; the log line and JSON carry it.
+      "unclean_exit.detected", "unclean_exit.pid", "unclean_exit.requests.max_parallel",
+      "unclean_exit.resident_peak_bytes", "unclean_exit.started", "unclean_exit.untracked",
   };
   std::pmr::monotonic_buffer_resource resource;
   api::StatsResponse response;
@@ -187,7 +190,7 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       {"collections.shards.index.freshness.observation_age_ms", 1e3},
       {"collections.shards.index.freshness.refresh_lag_ms", 1e3},
       {"memory.range_cache.drain_ns", 1e9},
-      {"scrub.last_pass_end", 1e3}};
+      {"scrub.last_pass_end", 1e3}, {"unclean_exit.last_sample", 1e3}};
   auto rendered = renderedNumbers(renderPrometheus(response));
   std::string json;
   ASSERT_TRUE(api::write_json(response, json));

@@ -31,6 +31,7 @@
 #include "luxir/util/Clock.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/log.h"
+#include "luxir/util/InflightRegistry.h"
 #include "luxir/util/proto.h"
 
 namespace luxir {
@@ -147,6 +148,11 @@ public:
   // Every returned document must have a stored _source (an export): one without
   // fails the request instead of coming back null.
   bool requireSource = false;
+  // The transport that received the request, as the in-flight table shows it.
+  InflightTransport transport = InflightTransport::INTERNAL;
+  // The request's slot in the node's in-flight table, claimed by dispatch()
+  // and released with the request.
+  InflightRegistry::Entry inflight;
   SearchEngine& engine;
   const SearchConfig searchConfig;
   RequestMemTracker memoryTracker;

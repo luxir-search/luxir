@@ -162,7 +162,8 @@ public:
     if (mode == Mode::SHARED) {
       checkedPath(StorageRoot::NODE_PRIVATE, node);
       if (node.empty() || node.find('/') != std::string_view::npos || node == "write.lock" || node == "tmp"
-          || node == "replication.json" || node == FSDirectory::kPublicationLock) {
+          || node == "replication.json" || node == "inflight" || node == "crash.txt"
+          || node == FSDirectory::kPublicationLock) {
         throw std::invalid_argument("invalid or reserved shared_fs node id: " + std::string(node));
       }
       privatePath /= node;
@@ -196,6 +197,8 @@ public:
   bool exclusive() const override { return mode == Mode::EXCLUSIVE && lock.has_value(); }
   bool sharedReads() override { return mode == Mode::SHARED; }
   std::string diskPath() const override { return basePath.string(); }
+  // This node's private root, or empty when the factory does not own it.
+  std::string nodePrivatePath() const { return unowned ? std::string() : privatePath.string(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view relative, ViewOptions options = {}) override {
     auto path = pathOf(root, relative);
     ReadIdentity identity{mode == Mode::SHARED ? "shared_fs" : "fs", rootPath(root).string(), checkedPath(root, relative), ""};
