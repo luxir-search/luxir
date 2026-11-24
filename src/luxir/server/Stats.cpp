@@ -186,6 +186,9 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   dst.http.buffered_body_bytes = (uint64_t)std::max<int64_t>(0, metrics.httpBufferedBodyBytes.load(std::memory_order_relaxed));
   dst.http.buffered_body_rejections = metrics.count(MetricHttpEvent::BODY_REJECTED);
   fillTransport(dst.grpc, counts, MetricTransport::GRPC, resource);
+  auto admission = node.getUpdateAdmission().snapshot();
+  dst.update_admission = {admission.updates, admission.bytes, admission.maxUpdates, admission.maxBytes,
+                          admission.rejected, admission.paused};
   fillActivity(dst.search, counts, metricActivity(MetricStage::SEARCH), resource);
   fillHistogram(dst.search_execution, counts.activities[metricActivity(MetricStage::SEARCH_EXECUTION)],
                 requestBounds, resource);

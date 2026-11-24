@@ -187,6 +187,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   auto nodeEvents = std::make_shared<NodeCollectionEvents>(replication, commitWaits);
   events = nodeEvents;
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
+  updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
   preWarmTimeZoneDatabase();
   collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
   {
