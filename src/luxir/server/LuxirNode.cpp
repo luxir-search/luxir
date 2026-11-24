@@ -7,6 +7,7 @@
 #include "BucketSyncer.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
+#include "Stats.h"
 #include "luxir/plugin/Plugin.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/Uuid.h"
@@ -182,6 +183,16 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
   preWarmTimeZoneDatabase();
   collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
+  {
+    // The storage owns the directory now (write lock), so no other process
+    // shares the request file.
+    InflightRegistry::Options inflightOptions;
+    if (auto* fs = collections_->storage().find<FSDirFactory>()) inflightOptions.directory = fs->nodePrivatePath();
+    if (!inflightOptions.directory.empty()) inflightOptions.cgroupDirectory = cgroupDirectoryPath();
+    inflightRegistry = std::make_unique<InflightRegistry>(std::move(inflightOptions));
+    inflightRegistry->holdPrevious();
+    if (const auto& exit = inflightRegistry->previousExit()) LOG_WARN("{}", exit->describe());
+  }
 
   if (collections_->storage().freshness.enabled()) commitWaits->onFloorParked([this] { collections_->refreshSoon(); });
   if (hasBucket) {
@@ -225,6 +236,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   pluginStates.create(*this, PluginRegistry::global());
   collections_->startRefresh(*control, mode == Mode::SERVE);
   if (bucketSyncer) bucketSyncer->start();
+  if (mode == Mode::SERVE) inflightRegistry->served();
 }
 
 LuxirNode::~LuxirNode() {
@@ -238,6 +250,8 @@ LuxirNode::~LuxirNode() {
   pluginStates.clear();
   scrubber->stop();
   if (follower) follower->stop();
+  // The data directory lock goes with the members below.
+  inflightRegistry->markClean();
 }
 
 std::shared_ptr<Collection> LuxirNode::checkLoaded(std::shared_ptr<Collection> collection) {
