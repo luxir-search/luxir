@@ -203,6 +203,7 @@ defaults and constraints are described in the comments and guides.
 - [`RowSpaceStats`](#message-luxir.rowspacestats)
 - [`RrfFusion`](#message-luxir.rrffusion)
 - [`SchemaDef`](#message-luxir.schemadef)
+- [`SchemaDef.AppendOnly`](#message-luxir.schemadef.appendonly)
 - [`SchemaDef.IndexSort`](#message-luxir.schemadef.indexsort)
 - [`SchemaDef.IndexSort.Key`](#message-luxir.schemadef.indexsort.key)
 - [`SchemaRequest`](#message-luxir.schemarequest)
@@ -2523,6 +2524,18 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 | <a id="field-luxir.schemadef.stored_resources"></a>[`stored_resources`](#field-luxir.schemadef.stored_resources) | 4 | map&lt;`string`, [`StoredResourceDef`](#message-luxir.storedresourcedef)&gt; | map | Stored-field groups, keyed by the name fields use as stored\_resource. A name is '\_', ASCII letters, digits, or underscores, and a closing '\_' (for example "\_stored\_body\_"), so it never matches a field or suffix template. A field may name only an entry here or the default "\_stored\_", which uses the defaults without one. mode=set replaces the named entries and keeps the others. The reserved "\_source\_" entry is the document source store; mode=replace\_all keeps the current one unless the replacement names it. |
 | <a id="field-luxir.schemadef.id_mode"></a>[`id_mode`](#field-luxir.schemadef.id_mode) | 9 | [`SchemaDef.IdMode`](#enum-luxir.schemadef.idmode) | optional |  |
 | <a id="field-luxir.schemadef.merge_policy"></a>[`merge_policy`](#field-luxir.schemadef.merge_policy) | 6 | [`MergePolicyDef`](#message-luxir.mergepolicydef) | singular | Selects a registered merge policy and its params. The default is "log" with the node's --indexing.merge-factor. A request that supplies an unknown policy or invalid param fails. A mode=set update that omits merge\_policy keeps it without re-checking it. Stored schemas with invalid policies load with a warning and use the default policy. Changes apply to subsequent merge decisions. |
+| <a id="field-luxir.schemadef.append_only"></a>[`append_only`](#field-luxir.schemadef.append_only) | 8 | [`SchemaDef.AppendOnly`](#message-luxir.schemadef.appendonly) | singular | Makes the collection append-only: documents bring no ids and nothing is deleted, so no write ever looks up existing documents. Absent in a SET request keeps the current setting; present with enabled=false clears it. Documents indexed before it was enabled keep their ids. With id\_mode GENERATE the engine still assigns ids, which needs no lookup; id\_mode REQUIRE cannot be combined with it. |
+
+<a id="message-luxir.schemadef.appendonly"></a>
+
+### luxir.SchemaDef.AppendOnly
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.schemadef.appendonly.enabled"></a>[`enabled`](#field-luxir.schemadef.appendonly.enabled) | 1 | `bool` | singular | true makes the collection append-only; false clears it |
+| <a id="field-luxir.schemadef.appendonly.ids"></a>[`ids`](#field-luxir.schemadef.appendonly.ids) | 2 | [`SchemaDef.AppendOnly.IdPolicy`](#enum-luxir.schemadef.appendonly.idpolicy) | singular | what happens to a document that carries an id |
 
 <a id="message-luxir.schemadef.indexsort"></a>
 
@@ -3380,6 +3393,7 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`ReplicationCollectionStatus.State`](#enum-luxir.replicationcollectionstatus.state)
 - [`RequestFlagBit`](#enum-luxir.requestflagbit)
 - [`ResponseFormat`](#enum-luxir.responseformat)
+- [`SchemaDef.AppendOnly.IdPolicy`](#enum-luxir.schemadef.appendonly.idpolicy)
 - [`SchemaDef.IdMode`](#enum-luxir.schemadef.idmode)
 - [`SchemaDef.IndexSort.Missing`](#enum-luxir.schemadef.indexsort.missing)
 - [`SchemaDef.IndexSort.Order`](#enum-luxir.schemadef.indexsort.order)
@@ -3722,6 +3736,17 @@ Bit positions in the packed request option word, not masks. The two date bits fo
 |---|---|---|
 | <a id="value-luxir.responseformat.envelope"></a>[`ENVELOPE`](#value-luxir.responseformat.envelope) | 0 |  |
 | <a id="value-luxir.responseformat.docs"></a>[`DOCS`](#value-luxir.responseformat.docs) | 1 |  |
+
+<a id="enum-luxir.schemadef.appendonly.idpolicy"></a>
+
+### luxir.SchemaDef.AppendOnly.IdPolicy
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.schemadef.appendonly.idpolicy.reject_ids"></a>[`REJECT_IDS`](#value-luxir.schemadef.appendonly.idpolicy.reject_ids) | 0 | a document with an id is rejected (a document error) |
+| <a id="value-luxir.schemadef.appendonly.idpolicy.drop_ids"></a>[`DROP_IDS`](#value-luxir.schemadef.appendonly.idpolicy.drop_ids) | 1 | the id is dropped and the document indexed without it |
 
 <a id="enum-luxir.schemadef.idmode"></a>
 

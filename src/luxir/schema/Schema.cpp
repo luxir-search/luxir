@@ -1275,6 +1275,16 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     }
     schema->idMode = src.id_mode.value_or(api::SchemaDef::IdMode::ALLOW_MISSING);
     src.merge_policy = def.merge_policy ? def.merge_policy : baseSrc.merge_policy;
+    // A SET without append_only keeps the base setting; enabled=false clears it.
+    auto appendOnly = def.append_only ? def.append_only : baseSrc.append_only;
+    if (appendOnly && appendOnly->enabled) {
+      src.append_only = appendOnly;
+      schema->appendOnly = true;
+      schema->appendOnlyDropIds = appendOnly->ids == api::SchemaDef::AppendOnly::IdPolicy::DROP_IDS;
+      if (schema->idMode == api::SchemaDef::IdMode::REQUIRE) {
+        throw SchemaError("append_only takes no ids, so it cannot be combined with id_mode REQUIRE");
+      }
+    }
     schema->sourceDef_ = serializeSchemaDef(src);
   }
 

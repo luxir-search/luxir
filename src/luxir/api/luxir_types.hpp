@@ -101,6 +101,7 @@ struct ShardCacheControl; struct CollectionCacheControl;
 namespace UpdateResponse_ { struct DocError; }
 namespace KnnQuery_ { struct Ivf; }
 namespace SchemaDef_ { struct IndexSort; namespace IndexSort_ { struct Key; } }
+namespace SchemaDef_ { struct AppendOnly; }
 namespace VectorAnnDef_ { struct RaBitQ; struct Pq; }
 
 // ---- nested enums (Foo_ namespace; matches generated metadata refs) ----
@@ -1041,6 +1042,12 @@ struct KnnQuery {                                                // needs Vector
   std::string_view unit;
 };
 namespace SchemaDef_ {
+namespace AppendOnly_ { enum class IdPolicy { REJECT_IDS = 0, DROP_IDS = 1 }; }
+struct AppendOnly {
+  using IdPolicy = luxir::api::SchemaDef_::AppendOnly_::IdPolicy;
+  IdPolicy ids = IdPolicy::REJECT_IDS;
+  bool enabled = false;
+};
 namespace IndexSort_ {
 enum class Order { ASC = 0, DESC = 1, HILBERT = 2 };
 enum class Missing { LAST = 0, FIRST = 1 };
@@ -1085,12 +1092,14 @@ struct MergePolicyDef {
 struct SchemaDef {                                                // needs StoredResourceDef, MergePolicyDef
   using IdMode = luxir::api::SchemaDef_::IdMode;
   using IndexSort = luxir::api::SchemaDef_::IndexSort;
+  using AppendOnly = luxir::api::SchemaDef_::AppendOnly;
   map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> fields;
   map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> templates;
   std::optional<IndexSort> index_sort;
   map_view<std::string_view, StoredResourceDef> stored_resources;
   std::optional<IdMode> id_mode;                                // align 4 (enum)
   std::optional<MergePolicyDef> merge_policy;
+  std::optional<AppendOnly> append_only;
 };
 struct ColVal { std::span<const Val> v; };                        // span<incomplete Val> OK
 struct ColVector { std::span<const Vector> v; };
@@ -1594,7 +1603,7 @@ LUXIR_TD(AnalyzerComponent) LUXIR_TD(AnalyzerDef) LUXIR_TD(FieldDef) LUXIR_TD(Me
 LUXIR_TD(FieldVariants) LUXIR_TD(FieldDefaults) LUXIR_TD(NormalizerDef) LUXIR_TD(StoredResourceDef)
 LUXIR_TD(VectorAnnDef) LUXIR_TD(VectorAnnDef_::RaBitQ) LUXIR_TD(VectorAnnDef_::Pq)
 LUXIR_TD(SchemaRequest) LUXIR_TD(SchemaResponse) LUXIR_TD(UpdateResponse_::DocError)
-LUXIR_TD(KnnQuery_::Ivf) LUXIR_TD(SchemaDef_::IndexSort) LUXIR_TD(SchemaDef_::IndexSort_::Key)
+LUXIR_TD(KnnQuery_::Ivf) LUXIR_TD(SchemaDef_::IndexSort) LUXIR_TD(SchemaDef_::IndexSort_::Key) LUXIR_TD(SchemaDef_::AppendOnly)
 LUXIR_TD(CreateCollectionRequest) LUXIR_TD(CreateCollectionResponse)
 LUXIR_TD(RenameCollectionRequest) LUXIR_TD(RenameCollectionResponse) LUXIR_TD(SwapCollectionsRequest) LUXIR_TD(SwapCollectionsResponse)
 LUXIR_TD(SplitCollectionRequest) LUXIR_TD(SplitCollectionPart) LUXIR_TD(SplitCollectionResponse)

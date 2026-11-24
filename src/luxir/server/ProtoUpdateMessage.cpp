@@ -102,6 +102,16 @@ static std::string_view docId(const IndexVal* val, std::span<char> buf) {
   }
 }
 
+// Resolves like `map`, but drops the id field (append_only with drop_ids).
+struct WithoutId {
+  const FieldNameMap& map;
+  std::optional<std::string_view> resolve(std::string_view name) const {
+    auto fname = map.resolve(name);
+    if (fname && *fname == "id") return std::nullopt;
+    return fname;
+  }
+};
+
 class SourceCapture {
   const source::SourceFilter* filter;
   std::string json;
@@ -164,6 +174,9 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
   const IdMode idMode = inverter.schema->idMode;
   char idBuf[coerce::TEXT_BUF_SIZE];
   char generatedBuf[IdGenerator::ENCODED_LEN];
+  // An append-only collection takes no ids from the client: one is rejected or dropped.
+  const bool appendOnly = inverter.schema->appendOnly;
+  const bool dropIds = appendOnly && inverter.schema->appendOnlyDropIds;
 
   std::optional<SourceCapture> capture;
   uint8_t sourceFlags = 0;
@@ -184,8 +197,13 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
     std::string_view generatedId;
 
     try {
+      // A dropped id counts as absent everywhere below.
+      if (dropIds) id = nullptr;
       // An array or map id throws its coercion error here.
       missingId = id == nullptr || !coerce::idText(*id, idBuf);
+      if (appendOnly && !missingId) {
+        throw DocumentError("Collection is append-only: documents may not carry an id");
+      }
       if (missingId && idMode == IdMode::REQUIRE) {
         throw DocumentError("Document has no id; the collection's id_mode is REQUIRE", "missing_id");
       }
@@ -198,7 +216,11 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
         if (!rawDocs.empty()) raw = rawDocs[(size_t)docIndex];
         capture->add(inverter, doc, raw, missingId ? generatedId : docId(id, idBuf), updateVersion, sourceFlags);
       }
-      objectFields.index(inverter, doc, fieldMap);
+      if (dropIds) {
+        objectFields.index(inverter, doc, WithoutId{fieldMap});
+      } else {
+        objectFields.index(inverter, doc, fieldMap);
+      }
       if (!generatedId.empty()) inverter.indexGeneratedId(generatedId);
 
       inverter.finishDoc();
@@ -357,7 +379,8 @@ static std::vector<std::vector<int32_t>> partitionDocs(const api::UpdateRequest&
   std::vector<std::vector<int32_t>> chunks((size_t)nChunks);
   for (auto& chunk : chunks) chunk.reserve((size_t)chunkSize);
 
-  const FieldType* idType = schema.getFieldTypePtr("id");
+  // Append-only ids are rejected or dropped, so none overwrites another.
+  const FieldType* idType = schema.appendOnly ? nullptr : schema.getFieldTypePtr("id");
   if (idType == nullptr) {
     for (int32_t i = 0; i < nDocs; i++) chunks[(size_t)(i / chunkSize)].push_back(i);
     return chunks;
@@ -386,9 +409,11 @@ static std::vector<uint64_t> assignIds(const api::UpdateRequest& request, const 
   if (schema.idMode != api::SchemaDef::IdMode::GENERATE) return ids;
   ids.resize(request.docs.size());
   char buf[coerce::TEXT_BUF_SIZE];
+  // An append-only drop_ids document is indexed as if it carried no id.
+  const bool dropIds = schema.appendOnly && schema.appendOnlyDropIds;
   for (size_t i = 0; i < ids.size(); i++) {
     // A rejected id leaves its number unused; the document fails on its own.
-    if (docId(idValue(request.docs[i], fieldMap), buf).empty()) ids[i] = idGenerator.next();
+    if (dropIds || docId(idValue(request.docs[i], fieldMap), buf).empty()) ids[i] = idGenerator.next();
   }
   return ids;
 }
@@ -419,7 +444,8 @@ static void updateSplit(ProtoUpdateMessage& msg, IndexWriter& iw, const std::sha
   for (int32_t c = 0; c < nChunks; c++) {
     Inverter& inverter = iw.obtainInverter(msg.updateVersion, schema);
     guards[(size_t)c].emplace(iw, inverter);
-    inverter.overwrite = true;
+    // As in handle(): append-only takes no client ids, so nothing is looked up.
+    inverter.overwrite = !inverter.schema->appendOnly;
     inverter.coerceContext.dateMathNowEpochMillis = msg.dateMathNowEpochMillis;
     if (!Inverter::rowsFit((uint64_t)inverter.getMaxDoc(), chunkDocs[(size_t)c].size())) {
       guards[(size_t)c]->flushOnRelease = true;
@@ -588,6 +614,10 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
     return;
   }
 
+  if (!req->delete_ids.empty() && (this->schema ? this->schema : iw.getSchema())->appendOnly) {
+    throw RequestError("Collection is append-only: delete_ids are not accepted");
+  }
+
   InHandle inHandle(iw.updatesInHandle);
   if (int32_t nChunks = splitChunks(iw, *req, inHandle.value); nChunks > 1) {
     // One schema for every chunk's inverter.
@@ -599,7 +629,8 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
   ReleaseGuard releaseGuard{iw, inverter};
   // A document with an id replaces the live document with that id. Generated
   // ids skip this (Inverter::indexGeneratedId): they are new by construction.
-  inverter.overwrite = true;
+  // Append-only takes no client ids, so nothing is ever looked up.
+  inverter.overwrite = !inverter.schema->appendOnly;
   inverter.coerceContext.dateMathNowEpochMillis = dateMathNowEpochMillis;
 
   // Captured before deletes are queued so an all_or_none failure rolls them back too.

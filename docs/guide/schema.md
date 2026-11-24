@@ -677,6 +677,40 @@ without re-checking it. Changes apply to subsequent merge decisions. If the
 binary no longer has a policy named in the stored schema, the collection loads
 with a warning and merges with the default policy.
 
+### Append-only collections
+
+The top-level `append_only` makes a collection take only new documents:
+documents bring no `id`, and update requests carry no `delete_ids` (the
+request fails). Nothing is ever overwritten, so a write never looks up older
+documents. A document that has an `id` is rejected with a document error,
+or, with `"ids": "drop_ids"`, indexed without it. With `"id_mode": "generate"`
+the engine still assigns ids; `"id_mode": "require"` cannot be combined with
+`append_only`.
+
+```http
+POST /collections/logs/_schema
+
+{
+  "append_only": {"enabled": true, "ids": "drop_ids"}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `true` makes the collection append-only; `false` clears the setting |
+| `ids` | `reject_ids` (default): a document with an id is rejected. `drop_ids`: its id is dropped |
+
+`mode=set` replaces `append_only` only when the request names it. Documents
+indexed before it was enabled keep their ids. Documents indexed without an
+id cannot be fetched, overwritten or deleted by id later, also after the
+setting is cleared.
+
+Without the setting, a request whose documents all lack an id and that has
+no `delete_ids` looks nothing up either; the option enforces that shape.
+A source stored with `_source_` keeps the document as sent, including a
+dropped `id`.
+
+
 ## Text analysis
 
 A text analyzer applies an ordered list of `char_filters` to the whole value,
