@@ -2122,10 +2122,13 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
         bound.bulkIterator.emplace(*bound.column);
         bool missing = node.source || bound.column->docsWithField() < source.maxDoc();
         const auto* encoded = fieldInfo->scalarBounds();
-        if (!encoded) {
-          bound.bounds = ValueBounds::unbounded(node.type, true, true);
-        } else {
+        if (encoded) {
           bound.bounds = decodeColumnBounds(node, encoded->min, encoded->max, missing, true);
+        } else {
+          // Geo point columns keep geo bounds, not scalar ones: no scalar bounds
+          // means no values only when the column has no docs.
+          bound.bounds = ValueBounds::unbounded(node.type, missing,
+                                                bound.column->docsWithField() == 0);
         }
         if (!valueArray(node.type) && FieldType::isNumericColumn(node.columnType)
             && !bound.column->multiValued() && encoded != nullptr && !node.source) {
