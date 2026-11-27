@@ -74,7 +74,6 @@ class TermsEnum {
   // exactly one ord, so a running cursor replaces a prefix-summed start table.
   const char* suffixCursor = nullptr;
   const char* metadataRuns = nullptr;  // Start of the metadata run lengths.
-  const char* blockEnd = nullptr;  // End of the encoded block.
   uint32_t suffixBytesTotal = 0;
 
   const char* docsSizeRun = nullptr;
@@ -111,7 +110,6 @@ class TermsEnum {
 
   // Dictionary routing data.
   BlockOffsetTable blockOffsets;  // Block starts within termsIS.
-  int64_t dictionaryEnd = 0;  // Offset within termsIS just past the last block.
   const char* trieBase = nullptr;  // Start of the trie bytes.
   int32_t numTermBlocks = 0;
   const field_parts::TermRun* runs = nullptr;
@@ -167,7 +165,6 @@ public:
     auto navigation = segmentCore.slice(routing, ReadClass::METADATA);
     numTermBlocks = fieldInfo.termBlockCount();
     blockOffsets = BlockOffsetTable(navigation.data(), (uint64_t)numTermBlocks, termData->blockOffsetBits);
-    dictionaryEnd = (int64_t)termData->dictionaryBytes;
     trieBase = navigation.data() + (routing.bytes - termData->trieBytes);
     runCount = (int32_t)termData->runs.size();
     runs = termData->runs.data();
@@ -503,42 +500,43 @@ protected:
     // byte-length code and run order.  A zero byte length marks an all-default
     // run for docsSize/packedBlocks/df/ttfCode/posOff; pulsedRun still uses
     // zero length only for the existing empty-payload case.
+    const char* end = blockEnd();
     const char* p = metadataRuns;
-    docsSizeRunLen = readMetadataRunLen(p, blockEnd, &docsSizesWide);
-    packedBlocksRunLen = readMetadataRunLen(p, blockEnd);
-    dfRunLen = readMetadataRunLen(p, blockEnd);
-    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, blockEnd) : 0;
-    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, blockEnd) : 0;
-    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, blockEnd) : 0;
-    pulsedRunLen = readMetadataRunLen(p, blockEnd, &pulsedDeltas);
+    docsSizeRunLen = readMetadataRunLen(p, end, &docsSizesWide);
+    packedBlocksRunLen = readMetadataRunLen(p, end);
+    dfRunLen = readMetadataRunLen(p, end);
+    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
+    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
+    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, end) : 0;
+    pulsedRunLen = readMetadataRunLen(p, end, &pulsedDeltas);
 
     docsSizeRun = p;
     p += docsSizeRunLen;
-    assert(p <= blockEnd);
+    assert(p <= end);
     packedBlocksRun = p;
     p += packedBlocksRunLen;
-    assert(p <= blockEnd);
+    assert(p <= end);
     dfRun = p;
     p += dfRunLen;
-    assert(p <= blockEnd);
+    assert(p <= end);
     if (FieldType::hasFreqs(flags)) {
       ttfCodeRun = p;
       p += ttfCodeRunLen;
-      assert(p <= blockEnd);
+      assert(p <= end);
     } else {
       ttfCodeRun = nullptr;
     }
     if (FieldType::hasPositions(flags)) {
       posOffRun = p;
       p += posOffRunLen;
-      assert(p <= blockEnd);
+      assert(p <= end);
     } else {
       posOffRun = nullptr;
     }
     if (hasTermImpacts()) {
       termImpactRun = p;
       p += termImpactRunLen;
-      assert(p <= blockEnd);
+      assert(p <= end);
     } else {
       termImpactRun = nullptr;
     }
@@ -546,7 +544,7 @@ protected:
     impactCursorOrd = 0;
     pulsedRun = p;
     p += pulsedRunLen;
-    assert(p <= blockEnd);
+    assert(p <= end);
     metadataRunsParsed = true;
   }
 
@@ -753,6 +751,11 @@ protected:
     return (int64_t)blockOffsets[(uint32_t)block];
   }
 
+  // Bound for debug assertions, including the one in InputStream::readVint.
+  const char* blockEnd() const {
+    return termsIS.ptr(termBlockIndex + 1 < numTermBlocks ? blockOffset(termBlockIndex + 1) : termsIS.size());
+  }
+
   PackedTerm firstTermForNextBlock(int32_t nextBlock) const {
     return termsIS.readPackedTerm(blockOffset(nextBlock));
   }
@@ -775,9 +778,6 @@ protected:
     ordInBlock = 0;
     maxOrdInBlock = (int32_t) std::min<int64_t>(Postings::TERMS_BLOCK_SIZE - 1,
                                                 runLastTermOrd - startingOrd);
-    int64_t blockEndOffset = termBlockIndex + 1 < numTermBlocks
-        ? blockOffset(termBlockIndex + 1) : dictionaryEnd;
-    blockEnd = termsIS.ptr(blockEndOffset);
 
     // see TextWriter::flushTerms
     startingTerm = termsIS.readPackedTerm();
@@ -815,7 +815,7 @@ protected:
     suffixCursor = suffixBlob;
     termsIS.skip(suffixBytesTotal);
     metadataRuns = termsIS.ptr();
-    assert(metadataRuns <= blockEnd);
+    assert(metadataRuns <= blockEnd());
 
 #ifndef NDEBUG
     // The cursor walks the blob by suffixLens alone, so the writer's declared
