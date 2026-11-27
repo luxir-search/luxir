@@ -110,7 +110,9 @@ class TermsEnum {
   bool metadataRunsParsed = false;
 
   // Dictionary routing data.
-  BlockOffsetTable blockOffsets;  // Block starts within termsIS.
+  const char* blockOffsets = nullptr;  // Packed block starts within termsIS.
+  uint64_t blockOffsetMask = 0;
+  uint8_t blockOffsetBits = 0;
   const char* trieBase = nullptr;  // Start of the trie bytes.
   int32_t numTermBlocks = 0;
   const field_parts::TermRun* runs = nullptr;
@@ -158,14 +160,16 @@ public:
       : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
         flags(fieldInfo.flags), currTerm(pool.alloc(TERM_BUFFER_BYTES), 0) {
     if (!termData) return;
-    auto routing = fieldInfo.termNavigation();
+    numTermBlocks = fieldInfo.termBlockCount();
+    auto routing = termData->navigation(numTermBlocks);
     // The blocks are data; the offsets and trie that route to them are
     // metadata and follow the blocks, so the 16 bytes past a hold cover the
     // decoders' over-read.
     termsIS = streamThrough(termData->dictionaryBlocks());
     auto navigation = segmentCore.slice(routing, ReadClass::METADATA);
-    numTermBlocks = fieldInfo.termBlockCount();
-    blockOffsets = BlockOffsetTable(navigation.data(), (uint64_t)numTermBlocks, termData->blockOffsetBits);
+    blockOffsets = navigation.data();
+    blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
+    blockOffsetMask = LinearPack::mask64(blockOffsetBits);
     trieBase = navigation.data() + (routing.bytes - termData->trieBytes);
     runCount = (int32_t)termData->runs.size();
     runs = termData->runs.data();
@@ -743,7 +747,7 @@ protected:
   // Offset of a term block within termsIS. Blocks are contiguous across runs.
   int64_t blockOffset(int32_t block) const {
     assert(block >= 0 && block < numTermBlocks);
-    return (int64_t)blockOffsets[(uint32_t)block];
+    return (int64_t) LinearPack::select64(blockOffsets, (uint32_t) block, blockOffsetBits, blockOffsetMask);
   }
 
   // Bound for debug assertions, including the one in InputStream::readVint.

@@ -100,7 +100,7 @@ void checkCorruptRecord(const EncodedFieldRecord& record, std::vector<uint64_t> 
   auto trieLength = record.headerBytes + terms.offset();
   ASSERT_LT(terms.checkedVint(), 128u);
   for (auto [offset, length, reason] : {
-       std::tuple{dictionaryLength, 0, "term run is empty"}, {trieLength, 0, "trie root outside trie"}}) {
+       std::tuple{dictionaryLength, 0, "dictionary size outside term block bounds"}, {trieLength, 0, "trie root outside trie"}}) {
     corrupt = record.bytes;
     corrupt[offset] = (char)length;
     try {
@@ -789,7 +789,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   } else {
     checkSlices(core, {dictionaryBlocks, offsets, trie, run.docs, run.positions});
   }
-  EXPECT_LE(offsets.location.offset() - dictionaryBlocks.end().offset(), field_parts::Terms::OFFSETS_ALIGN - 1);
+  EXPECT_EQ(dictionaryBlocks.end(), offsets.location);
   EXPECT_EQ(0u, offsets.bytes);
   EXPECT_LT(t.trieRootOffset, trie.bytes);
   EXPECT_EQ(t, *textInfo.terms());

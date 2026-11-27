@@ -719,9 +719,6 @@ struct NormSurface {
 
 // Block size bound and the run split test setting for the term dictionary writer.
 class TextWriterSettings {
-protected:
-  // Bound on one encoded term block, which keeps a block offset table group
-  // (BlockOffsetTable::GROUP blocks) within BlockOffsetTable::MAX_BITS.
   // A block of 32 terms uses at most 8,286 bytes for the packed first term,
   // two vlong bases, prefix length, pulse mask code and mask, suffix length vint, hashes,
   // prefix/suffix lengths and 31 full suffixes. Seven run lengths take 35
@@ -731,10 +728,6 @@ protected:
   // Each impact frontier has a two-byte count and up to 256 points of one
   // norm byte and a five-byte TF delta, or 49,216 bytes for the block.
   // The sum is at most 59,041 bytes, even charging all lanes at once.
-  static constexpr uint32_t MAX_TERM_BLOCK_BYTES = 64 * 1024;
-  static_assert((uint64_t)MAX_TERM_BLOCK_BYTES * BlockOffsetTable::GROUP < (uint64_t{1} << BlockOffsetTable::MAX_BITS));
-
-private:
   static constexpr uint32_t TERMS = Postings::TERMS_BLOCK_SIZE;
   static constexpr uint32_t HEADER_BYTES = PackedTerm::MAX_BYTES + 2 * MAX_VLONG_SIZE
       + 1 + 1 + sizeof(uint32_t) + MAX_VINT_SIZE;
@@ -745,7 +738,7 @@ private:
       + TERMS * (2 + NormSurface::NUM_NORMS * (1 + MAX_VINT_SIZE));
   static_assert(NormSurface::NUM_NORMS >= 128 && NormSurface::NUM_NORMS < (1u << 14));
   static_assert(TERMS == std::numeric_limits<uint32_t>::digits);
-  static_assert(MAX_BLOCK_BYTES == 59041 && MAX_BLOCK_BYTES < MAX_TERM_BLOCK_BYTES);
+  static_assert(MAX_BLOCK_BYTES == 59041 && MAX_BLOCK_BYTES < Postings::MAX_TERM_BLOCK_BYTES);
 
 protected:
   // A serial writer starts a new run once the current one passes this many
@@ -766,11 +759,10 @@ public:
   static constexpr int32_t kCheckpointStride = 8;
   static inline int32_t checkpointStrideForTests = kCheckpointStride;
 
-  // A run's start in the partition's three streams, before file placement.
+  // A run's first term, block and postings offsets within the partition.
   struct RunStart {
     int32_t termOrd;  // First term ordinal in the partition.
     int32_t blockOrd;  // First block ordinal in the partition.
-    uint64_t dictionaryStart;  // Byte offset relative to the partition's dictionary.
     uint64_t docsStart;  // Byte offset relative to the partition's docs stream.
     uint64_t positionsStart;  // Byte offset relative to the partition's positions stream.
   };
@@ -792,7 +784,7 @@ public:
     uint8_t segFlags = 0;  // Data facts collected while writing this partition.
 
     void appendRuns(std::vector<field_parts::TermRun>& destination, int32_t termOrd, int32_t blockOrd,
-                    uint64_t dictionaryStart, field_parts::Slice docs, field_parts::Slice positions) const {
+                    field_parts::Slice docs, field_parts::Slice positions) const {
       assert(docs.bytes == docsBytes && positions.bytes == posBytes);
       auto slice = [](field_parts::Slice stream, uint64_t start, uint64_t end) {
         return end == start ? field_parts::Slice{} : stream.subSlice(start, end - start);
@@ -801,7 +793,6 @@ public:
         const auto& run = runs[i];
         const auto* next = i + 1 == runs.size() ? nullptr : &runs[i + 1];
         destination.push_back({termOrd + run.termOrd, blockOrd + run.blockOrd,
-            dictionaryStart + run.dictionaryStart,
             slice(docs, run.docsStart, next ? next->docsStart : docsBytes),
             slice(positions, run.positionsStart, next ? next->positionsStart : posBytes)});
       }
@@ -1757,8 +1748,8 @@ public:
     auto blockStart = termOutput.size();
     auto dictionaryStart = blockStart - termsLoc;
     // The block is nonempty. Its postings bases were captured before its first term.
-    if (runs.empty() || dictionaryStart - runs.back().dictionaryStart > runSplitBytes) {
-      runs.push_back({(int32_t)numTerms, (int32_t)blockOrd, dictionaryStart,
+    if (runs.empty() || dictionaryStart - termBlockOffsets[runs.back().blockOrd] > runSplitBytes) {
+      runs.push_back({(int32_t)numTerms, (int32_t)blockOrd,
           (uint64_t)(locOfDocsForTermBlock - docsLoc), (uint64_t)(locOfPositionsForTermBlock - posLoc)});
     }
     const auto& run = runs.back();
@@ -1911,7 +1902,7 @@ public:
       termOutput.write(termImpactRun.data(), termImpactRun.size());
     }
     termOutput.write(pulsedRun.data(), pulsedRun.size());
-    if (termOutput.size() - blockStart > MAX_TERM_BLOCK_BYTES) {
+    if (termOutput.size() - blockStart > Postings::MAX_TERM_BLOCK_BYTES) {
       throw std::length_error("encoded term block exceeds the block size bound");
     }
 
@@ -2122,29 +2113,28 @@ public:
     return result;
   }
 
-  // Appends the block offset table (see BlockOffsetTable) and trie. The trie
-  // extent includes the slack required by the final dictionary block's SIMD
-  // decoders. Offsets are relative to the first block, at `start`.
+  // Offsets are field-relative. The following trie supplies the packed table's
+  // read slack, and both together supply the last dictionary block's SVB slack.
   static field_parts::Terms finishDictionary(
       PostingsWriter& writer, OutputStreamPtr&& stream, uint64_t start,
-      std::span<const uint64_t> offsets, TrieBuilder& trie) {
+      TrieBuilder& trie, auto&& appendOffsets) {
     auto& out = *stream;
     auto dictionaryBytes = out.size() - start;
+    auto bits = field_parts::Terms::blockOffsetWidth(dictionaryBytes, trie.blockCount());
+    LinearPack::Writer offsets(out, bits);
+    appendOffsets(offsets);
+    auto tableBytes = offsets.finish(false);
+    assert(tableBytes == LinearPack::packedByteSize(trie.blockCount(), bits));
     auto root = trie.finish();
     const auto& bytes = trie.bytes();
-    auto bits = BlockOffsetTable::bitsFor(offsets);
-    std::vector<char> table;
-    BlockOffsetTable::encode(offsets, bits, table);
-    if (!table.empty()) out.align(field_parts::Terms::OFFSETS_ALIGN);
-    out.write(table.data(), table.size());
     out.write(bytes.data(), bytes.size());
-    size_t suffixBytes = table.size() + bytes.size();
+    uint64_t suffixBytes = tableBytes + bytes.size();
     size_t pad = suffixBytes < SVB_OVERREAD_PAD ? SVB_OVERREAD_PAD - suffixBytes : 0;
     static constexpr char zeros[SVB_OVERREAD_PAD] = {};
     if (pad) out.write(zeros, pad);
     assert(suffixBytes + pad >= SVB_OVERREAD_PAD);
     auto slice = writer.finishStream(std::move(stream));
-    return {slice.location.addOffset(start), dictionaryBytes, bytes.size() + pad, root, {}, (uint8_t) bits};
+    return {slice.location.addOffset(start), dictionaryBytes, bytes.size() + pad, root, {}};
   }
 
   // Stores the runs and dictionary bounds after the associated streams have locations.
@@ -2174,13 +2164,15 @@ public:
       return written;
     }
 
-    written.terms = finishDictionary(postingsWriter, std::move(streams[0]), termsLoc,
-                                     result.termBlockOffsets, trieBuilder);
+    written.terms = finishDictionary(postingsWriter, std::move(streams[0]), termsLoc, trieBuilder,
+        [&](LinearPack::Writer& offsets) {
+          for (auto offset : result.termBlockOffsets) offsets.append(offset);
+        });
     auto docs = postingsWriter.finishNonemptyStream(std::move(streams[1]));
     auto positions = postingsWriter.finishNonemptyStream(std::move(streams[2]));
     std::vector<field_parts::TermRun> fieldRuns;
     fieldRuns.reserve(result.runs.size());
-    result.appendRuns(fieldRuns, 0, 0, 0, docs, positions);
+    result.appendRuns(fieldRuns, 0, 0, docs, positions);
     finishTermRuns(postingsWriter, written, fieldRuns, type, flags, result.firstTerm, result.lastTerm);
     if (type == FieldType::ID && space == SpaceOrdinal::ROOT) {
       const auto& bounds = std::get<field_parts::DictionaryBounds>(written.bounds);

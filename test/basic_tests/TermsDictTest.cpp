@@ -369,18 +369,17 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   constexpr uint32_t blocks = Postings::MAX_TERM_BLOCKS;
   constexpr int64_t firstTerm = (int64_t)(blocks - 1) * Postings::TERMS_BLOCK_SIZE - 1;
   constexpr int64_t termCount = firstTerm + Postings::TERMS_BLOCK_SIZE;
-  constexpr uint64_t firstBytes = UINT32_MAX;
-  constexpr uint64_t endOfDictionary = 8 + firstBytes + 512;
-  constexpr uint64_t endOfOffsets = alignUp(endOfDictionary, Terms::OFFSETS_ALIGN)
-      + BlockOffsetTable::bytes(blocks, BlockOffsetTable::MAX_BITS);
+  constexpr uint64_t dictionaryBytes = (uint64_t{1} << 32) + 511;
+  constexpr uint64_t endOfDictionary = 8 + dictionaryBytes;
+  constexpr uint64_t endOfOffsets = endOfDictionary + LinearPack::packedByteSize(blocks, 33);
   constexpr int64_t sumDocFreq = int64_t{1} << 34;
   constexpr uint64_t firstDocsBytes = uint64_t{1} << 35;
   constexpr uint64_t trieBytes = (uint64_t)1 << 33;
 
   const std::array runsOnWrite{
-      TermRun{0, 0, 0, {{1, 8}, firstDocsBytes}, {}},
-      TermRun{(int32_t)firstTerm, (int32_t)blocks - 1, firstBytes, {{1, 8 + firstDocsBytes}, 64}, {}}};
-  Terms terms{{0, 8}, endOfDictionary - 8, trieBytes, trieBytes - 16, runsOnWrite, BlockOffsetTable::MAX_BITS};
+      TermRun{0, 0, {{1, 8}, firstDocsBytes}, {}},
+      TermRun{(int32_t)firstTerm, (int32_t)blocks - 1, {{1, 8 + firstDocsBytes}, 64}, {}}};
+  Terms terms{{0, 8}, dictionaryBytes, trieBytes, trieBytes - 16, runsOnWrite};
   MemPool pool;
   FieldRecordHeader header{.name = PackedTerm(pool, "f"), .type = FieldType::TEXT,
                            .flags = FieldType::INDEX_DOCS, .parts = {}, .docsWithField = 64,
@@ -406,7 +405,7 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   EXPECT_EQ(blocks - 1, runs[1].blockForTerm(firstTerm));
   EXPECT_EQ(blocks - 1, runs[1].blockForTerm(termCount - 1));
   EXPECT_EQ(firstTerm, runs[1].firstTermForBlock(blocks - 1));
-  EXPECT_EQ(firstBytes, runs[1].dictionaryStart);
+  EXPECT_EQ(endOfOffsets, field->termTrie().location.offset());
   EXPECT_EQ(endOfDictionary, field->terms()->dictionaryBlocks().end().offset());
   EXPECT_EQ(trieBytes - 16, field->terms()->trieRootOffset);
   ASSERT_TRUE(runs[1].docs);
@@ -949,7 +948,6 @@ TEST_F(TermsDictTest, PulsedIdHasNoPostingsStreams) {
     // A single block needs no offset table and no alignment padding.
     auto offsets = fieldInfo.termBlockOffsets();
     EXPECT_EQ(0u, offsets.bytes);
-    EXPECT_EQ(0, terms.blockOffsetBits);
     EXPECT_EQ(terms.dictionaryBlocks().end(), offsets.location);
     EXPECT_EQ(offsets.end(), fieldInfo.termTrie().location);
     EXPECT_GE(offsets.bytes + terms.trieBytes, SVB_OVERREAD_PAD);
@@ -1437,9 +1435,8 @@ TEST_F(TermsDictTest, PulsedDocsPickAbsoluteOrBasedPerBlock) {
   }
 }
 
-// Block lookups across anchor groups of the block offset table: seekExact,
-// seekCeil, next and seek by ordinal on every term of a 70-block field.
-TEST_F(TermsDictTest, SeeksAcrossBlockOffsetAnchors) {
+// Exercise every packed block start, including the short final block.
+TEST_F(TermsDictTest, SeeksAcrossPackedBlockOffsets) {
   constexpr int32_t count = 70 * Postings::TERMS_BLOCK_SIZE + 5;
   std::vector<RawTermSpec> terms;
   for (int32_t i = 0; i < count; i++) {
@@ -1451,8 +1448,9 @@ TEST_F(TermsDictTest, SeeksAcrossBlockOffsetAnchors) {
   buildRawField(dir, pool, FieldType::INDEX_DOCS, terms, reader);
   const auto& fieldInfo = *reader->rootReader().fieldInfo("f");
   ASSERT_EQ(71, fieldInfo.termBlockCount());
-  ASSERT_GT(fieldInfo.terms()->blockOffsetBits, 0);
-  EXPECT_EQ(0u, fieldInfo.termBlockOffsets().location.offset() % BlockOffsetTable::ALIGN);
+  auto table = fieldInfo.termBlockOffsets();
+  EXPECT_EQ(fieldInfo.terms()->dictionaryBlocks().end(), table.location);
+  EXPECT_EQ(LinearPack::packedByteSize(71, std::bit_width(fieldInfo.terms()->dictionaryBytes - 1)), table.bytes);
 
   TermsEnum next(pool, reader->rootReader(), fieldInfo);
   TermsEnum exact(pool, reader->rootReader(), fieldInfo);

@@ -1625,7 +1625,7 @@ private:
     struct RangeOutput {
       TermRangePlan plan;
       RAMFile termsFile;
-      // termsFile's bytes from range completion until stitch appends them.
+      // Holds the dictionary bytes until appended and the routing vectors until packed.
       IndexRamBudget::Guard termsGuard;
       TextWriter::RangeResult result;
       field_parts::Slice docs;
@@ -1764,9 +1764,8 @@ private:
 
     void stitch() {
       OutputStream& termsOut = *termsStream;
-      std::vector<uint64_t> blockOffsets;
       std::vector<field_parts::TermRun> runs;
-      std::string_view firstTerm;
+      std::string firstTerm;
       TrieBuilder trieBuilder;
       std::string previousLastTerm;
       int64_t termOrd = 0;
@@ -1779,6 +1778,7 @@ private:
         RangeOutput& output = *outputPtr;
         auto& result = output.result;
         if (result.nTerms == 0) {
+          result = {};
           output.termsGuard.release();
           continue;
         }
@@ -1790,7 +1790,7 @@ private:
           trieBuilder.add(TextWriter::separatorKey(previousLastTerm, result.firstTerm),
                           (uint32_t) blockOrd);
         } else {
-          firstTerm = result.firstTerm;
+          firstTerm = std::move(result.firstTerm);
         }
         assert((uint32_t)result.nBlocks == Postings::termBlockCount(result.nTerms));
         assert(result.separatorKeys.size() == (size_t) result.nBlocks - 1);
@@ -1799,26 +1799,33 @@ private:
         }
 
         assert(result.dictionaryBytes == output.termsFile.size());
-        auto dictionaryStart = termsOut.size();
         termsOut.appendFile(output.termsFile);
-        result.appendRuns(runs, (int32_t)termOrd, blockOrd, dictionaryStart, output.docs, output.positions);
-        for (auto offset : result.termBlockOffsets) blockOffsets.push_back(dictionaryStart + offset);
-        output.termsGuard.release();
+        output.termsGuard.adjustSize(-(int64_t) result.dictionaryBytes);
+        result.appendRuns(runs, (int32_t)termOrd, blockOrd, output.docs, output.positions);
         termOrd += result.nTerms;
         blockOrd += result.nBlocks;
         sumDocFreq += result.sumDocFreq;
         sumTotalTermFreq += result.sumTotalTermFreq;
         segFlags |= result.segFlags;
-        previousLastTerm = result.lastTerm;
+        previousLastTerm = std::move(result.lastTerm);
       }
 
       WrittenTerms written{{termOrd, sumDocFreq, sumTotalTermFreq}, {}, segFlags};
       if (termOrd == 0) {
         merger.postingsWriter.finishNonemptyStream(std::move(termsStream));
       } else {
-        assert(blockOrd == (int32_t) blockOffsets.size());
-        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0,
-                                                     blockOffsets, trieBuilder);
+        assert(blockOrd == (int32_t) trieBuilder.blockCount());
+        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0, trieBuilder,
+            [&](LinearPack::Writer& offsets) {
+              uint64_t start = 0;
+              for (const auto& output : outputs) {
+                auto& result = output->result;
+                for (auto offset : result.termBlockOffsets) offsets.append(start + offset);
+                start += result.dictionaryBytes;
+                result = {};
+                output->termsGuard.release();
+              }
+            });
         TextWriter::finishTermRuns(merger.postingsWriter, written, runs, FieldType::TEXT, flags,
                                    firstTerm, previousLastTerm);
 
