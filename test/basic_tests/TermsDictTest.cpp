@@ -159,7 +159,7 @@ struct IteratedStats {
 };
 
 struct MetadataRunCodes {
-  uint32_t docsEnd = 0;
+  uint32_t docsSize = 0;
   uint32_t packedBlocks = 0;
   uint32_t df = 0;
   uint32_t ttfCode = 0;
@@ -273,7 +273,7 @@ MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const De
   termsIS.skip(nTerms - 1);
   termsIS.skip(suffixBytesTotal);
 
-  codes.docsEnd = termsIS.readVint();
+  codes.docsSize = termsIS.readVint();
   codes.packedBlocks = termsIS.readVint();
   codes.df = termsIS.readVint();
   if (FieldType::hasFreqs(fieldInfo.flags)) {
@@ -551,7 +551,7 @@ TEST_F(TermsDictTest, AllDefaultMetadataRunsPreservePulsedMultiBlockPostings) {
   const auto& fieldInfo = *reader->rootReader().fieldInfo("f");
 
   MetadataRunCodes codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
-  EXPECT_EQ(codes.docsEnd, 0u);
+  EXPECT_EQ(codes.docsSize, 0u);
   EXPECT_EQ(codes.packedBlocks, 0u);
   EXPECT_EQ(codes.df, 0u);
   EXPECT_EQ(codes.ttfCode, 0u);
@@ -595,7 +595,7 @@ TEST_F(TermsDictTest, MixedMetadataRunsKeepNonUniformRowsExplicit) {
   // terms keep their positions in the positions stream.
   MetadataRunCodes codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
   EXPECT_EQ(codes.pulsedMaskCode, Postings::PULSED_MASK_ALL);
-  EXPECT_EQ(codes.docsEnd, 0u);
+  EXPECT_EQ(codes.docsSize, 0u);
   EXPECT_EQ(codes.packedBlocks, 0u);
   EXPECT_EQ(codes.df, 0u);
   EXPECT_NE(codes.ttfCode, 0u);
@@ -1084,7 +1084,7 @@ TEST_F(TermsDictTest, AllPulsedDocsOnlyBlockUsesMaskCode) {
   const auto& fieldInfo = *reader->rootReader().fieldInfo("f");
   MetadataRunCodes codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
   EXPECT_EQ(codes.pulsedMaskCode, Postings::PULSED_MASK_ALL);
-  EXPECT_EQ(codes.docsEnd, 0u);
+  EXPECT_EQ(codes.docsSize, 0u);
 
   TermsEnum tenum(pool, reader->rootReader(), fieldInfo);
   for (const RawTermSpec& term : terms) {
@@ -1407,7 +1407,7 @@ TEST_F(TermsDictTest, PulsedDocsPickAbsoluteOrBasedPerBlock) {
       MetadataRunCodes codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
       EXPECT_EQ(codes.pulsedMaskCode, Postings::PULSED_MASK_EXPLICIT);
       EXPECT_EQ(firstBased, (codes.pulsed & 1u) != 0);
-      EXPECT_EQ(0u, codes.docsEnd & 1u);
+      EXPECT_EQ(0u, codes.docsSize & 1u);
 
       TermsEnum tenum(pool, reader->rootReader(), fieldInfo);
       for (const RawTermSpec& term : terms) {
@@ -1478,35 +1478,4 @@ TEST_F(TermsDictTest, SeeksAcrossPackedBlockOffsets) {
   int64_t sum = 0;
   next.forEachDocFreq([&](int64_t, int32_t df) { sum += df; });
   EXPECT_EQ(count, sum);
-}
-
-// The vlong docs size run, which the writer picks only for a size above 32
-// bits, decodes the same slices as the StreamVByte run.
-TEST_F(TermsDictTest, WideDocsSizesRoundTrip) {
-  std::vector<RawTermSpec> terms;
-  for (int32_t i = 0; i < Postings::TERMS_BLOCK_SIZE + 3; i++) {
-    RawTermSpec term{std::format("t{:03}", i), {{i, 1}}};
-    if (i % 3 != 0) term.docs = {{i, 1}, {i + 40, 2}, {i + 300, 1}};
-    terms.push_back(std::move(term));
-  }
-  TextWriter::wideDocsSizesForTests = true;
-  auto restore = scope_guard([] { TextWriter::wideDocsSizesForTests = false; });
-  RAMDir dir;
-  MemPool pool;
-  std::unique_ptr<SegmentCore> reader;
-  buildRawField(dir, pool, FieldType::INDEX_DOCS_FREQS, terms, reader);
-  const auto& fieldInfo = *reader->rootReader().fieldInfo("f");
-  MetadataRunCodes codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
-  EXPECT_EQ(1u, codes.docsEnd & 1u);
-
-  TermsEnum tenum(pool, reader->rootReader(), fieldInfo);
-  for (const RawTermSpec& term : terms) {
-    ASSERT_TRUE(tenum.nextTerm());
-    DocsFreqEnum docsEnum(tenum);
-    for (const RawDocSpec& doc : term.docs) {
-      ASSERT_EQ(doc.docid, docsEnum.nextDoc()) << term.name;
-      EXPECT_EQ(doc.tf, docsEnum.termFreq()) << term.name;
-    }
-    EXPECT_EQ(DocsEnumMeta::END, docsEnum.nextDoc()) << term.name;
-  }
 }

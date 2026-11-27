@@ -90,7 +90,6 @@ class TermsEnum {
   uint32_t posOffRunLen = 0;
   uint32_t termImpactRunLen = 0;
   uint32_t pulsedRunLen = 0;
-  bool docsSizesWide = false;  // docsSize run holds vlongs, not StreamVByte.
   bool pulsedHasBase = false;  // A vint base precedes the pulsed SVB values.
   uint32_t pulsedBase = 0;
   // Start of term impactCursorOrd's frontier in termImpactRun, so in-order
@@ -99,7 +98,6 @@ class TermsEnum {
   int32_t impactCursorOrd = 0;
 
   std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> docsEnds{};  // Prefix sums of the docs sizes.
-  std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> docsSizes{};
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> packedBlockCounts{};
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> docFreqs{};
   std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> ttfCodes{};
@@ -507,7 +505,7 @@ protected:
     // zero length only for the existing empty-payload case.
     const char* end = blockEnd();
     const char* p = metadataRuns;
-    docsSizeRunLen = readMetadataRunLen(p, end, &docsSizesWide);
+    docsSizeRunLen = readMetadataRunLen(p, end);
     packedBlocksRunLen = readMetadataRunLen(p, end);
     dfRunLen = readMetadataRunLen(p, end);
     ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
@@ -607,7 +605,7 @@ protected:
     if (docsSizeRunLen == 0) {
       assert((pulsedMask & validPulsedMask()) == validPulsedMask());
       std::fill_n(docsEnds.begin(), n, 0);
-    } else if (docsSizesWide) [[unlikely]] {
+    } else {
       const char* p = docsSizeRun;
       const char* end = docsSizeRun + docsSizeRunLen;
       uint64_t docsEnd = 0;
@@ -616,13 +614,6 @@ protected:
         docsEnds[i] = docsEnd;
       }
       assert(p == end);
-    } else {
-      decodeSVBRun(docsSizeRun, docsSizeRunLen, docsSizes.data(), n);
-      uint64_t docsEnd = 0;
-      for (uint32_t i = 0; i < n; i++) {
-        docsEnd += docsSizes[i];
-        docsEnds[i] = docsEnd;
-      }
     }
 
     if (packedBlocksRunLen == 0) {
