@@ -18,17 +18,6 @@ int32_t termBlockCount(const Terms& terms, int64_t numTerms) noexcept {
   return last.firstBlockOrd + (int32_t)Postings::termBlockCount(numTerms - last.firstTermOrd);
 }
 
-uint64_t termBlockOffsetsStart(uint64_t dictionaryEnd, uint64_t tableBytes) noexcept {
-  return tableBytes ? alignUp(dictionaryEnd, Terms::OFFSETS_ALIGN) : dictionaryEnd;
-}
-
-Slice termBlockOffsets(const Terms& terms, int64_t numTerms) {
-  auto end = terms.dictionaryBlocks().end();
-  auto bytes = BlockOffsetTable::bytes((uint64_t)termBlockCount(terms, numTerms), terms.blockOffsetBits);
-  auto padding = termBlockOffsetsStart(end.offset(), bytes) - end.offset();
-  return {end.addOffset(padding), bytes};
-}
-
 Slice termTrie(Slice offsets, uint64_t trieBytes) {
   return {offsets.end(), trieBytes};
 }
@@ -84,7 +73,7 @@ int32_t DecodedFieldRecord::termBlockCount() const noexcept {
 
 Slice DecodedFieldRecord::termBlockOffsets() const {
   const auto* dictionary = terms();
-  return dictionary ? field_parts::termBlockOffsets(*dictionary, indexedTotals().numTerms) : Slice();
+  return dictionary ? dictionary->blockOffsets(termBlockCount()) : Slice();
 }
 
 Slice DecodedFieldRecord::termTrie() const {
@@ -93,11 +82,8 @@ Slice DecodedFieldRecord::termTrie() const {
 }
 
 Slice DecodedFieldRecord::termNavigation() const {
-  auto* dictionary = terms();
-  if (!dictionary) return {};
-  auto offsets = termBlockOffsets();
-  auto trie = field_parts::termTrie(offsets, dictionary->trieBytes);
-  return {offsets.location, trie.end().offset() - offsets.location.offset()};
+  const auto* dictionary = terms();
+  return dictionary ? dictionary->navigation(termBlockCount()) : Slice();
 }
 
 uint64_t DecodedFieldRecord::pointCount() const noexcept {

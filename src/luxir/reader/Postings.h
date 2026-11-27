@@ -18,6 +18,8 @@ namespace luxir {
 class Postings {
 public:
   static constexpr int32_t TERMS_BLOCK_SIZE = 32;
+  static constexpr uint32_t MAX_TERM_BLOCK_BYTES = 64 * 1024;
+  static constexpr unsigned TERM_TRIE_PAD = sizeof(uint64_t);  // After the last trie node.
   static constexpr uint64_t termBlockCount(uint64_t terms) noexcept {
     return terms / TERMS_BLOCK_SIZE + (terms % TERMS_BLOCK_SIZE != 0);
   }
