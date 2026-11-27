@@ -197,8 +197,12 @@ inline uint32_t encode(const int32_t* docs, const int32_t* tfs, uint32_t n, uint
   return (uint32_t) (p - out);
 }
 
+// The decoders below stay out of line: each expands one kernel per bit width,
+// and a tail is decoded once per term, so inlining them would put that code in
+// the per-doc path of every postings iterator.
+
 // Decode the n docs that follow the header into out; prevDoc as in encode().
-inline void decodeDocs(const uint8_t* in, const Header& h, uint32_t n, uint32_t prevDoc,
+LUXIR_NOINLINE inline void decodeDocs(const uint8_t* in, const Header& h, uint32_t n, uint32_t prevDoc,
                        int32_t* out) {
   const uint8_t* stream = in + h.headerBytes;
   uint32_t prev = prevDoc;
@@ -209,7 +213,7 @@ inline void decodeDocs(const uint8_t* in, const Header& h, uint32_t n, uint32_t 
 }
 
 // Decode the n tfs (all 1 when tfBits is 0) into out.
-inline void decodeTfs(const uint8_t* in, const Header& h, uint32_t n, int32_t* out) {
+LUXIR_NOINLINE inline void decodeTfs(const uint8_t* in, const Header& h, uint32_t n, int32_t* out) {
   const uint32_t bitOffset = n * h.docBits;
   const uint8_t* stream = in + h.headerBytes + (bitOffset >> 3);
   detail::unpack(stream, bitOffset & 7, n, h.tfBits, [&](uint32_t i, uint32_t v) {
@@ -218,7 +222,7 @@ inline void decodeTfs(const uint8_t* in, const Header& h, uint32_t n, int32_t* o
 }
 
 // The last of the n docs, without storing any: prevDoc plus the n gaps.
-inline int32_t lastDoc(const uint8_t* in, const Header& h, uint32_t n, uint32_t prevDoc) {
+LUXIR_NOINLINE inline int32_t lastDoc(const uint8_t* in, const Header& h, uint32_t n, uint32_t prevDoc) {
   uint32_t gapSum = 0;
   detail::unpack(in + h.headerBytes, 0, n, h.docBits, [&](uint32_t, uint32_t v) {
     gapSum += v;
