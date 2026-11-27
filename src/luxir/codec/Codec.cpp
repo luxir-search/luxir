@@ -64,6 +64,8 @@ public:
   // be word-aligned: the SIMD packer stores unaligned, and the scalar packer
   // packs into the word-aligned scratch buffer, which is then copied out.
   char* writeLane(char* out, uint32_t lane) {
+    assert(lane < 32);
+    [[assume(lane < 32)]];  // Bounds the copy out of the 32-word scratch buffer.
     const uint32_t k = lane;
     uint32_t j = 0;
     for (; j + 128 <= sizes[k]; j += 128) {
