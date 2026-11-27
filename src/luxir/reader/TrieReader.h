@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "luxir/index/TrieBuilder.h"
+#include "luxir/util/luxir_util.h"
 
 namespace luxir {
 
@@ -256,7 +257,9 @@ public:
     assert(nBlocks <= (int32_t)Postings::MAX_TERM_BLOCKS);
   }
 
-  int32_t floorBlock(std::string_view target) const {
+  // Out of line so every seek shares one copy of this branch-dense walk
+  // whose layout does not depend on the caller it would be inlined into.
+  LUXIR_NOINLINE int32_t floorBlock(std::string_view target) const {
     const char* node = base + rootOff;
     uint64_t nodeFp = rootOff;
     uint8_t header = (uint8_t)node[0];
