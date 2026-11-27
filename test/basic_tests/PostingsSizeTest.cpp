@@ -11,6 +11,7 @@
 #include "luxir/index/IndexWriter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/SegmentCore.h"
+#include "luxir/reader/TermsEnum.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/util/random.h"
 #include "test/LuxirTest.h"
@@ -168,7 +169,7 @@ std::string randomUuid(Rng& rng) {
 
 // Term dictionary bytes for unique random UUIDs, unique time-ordered ids
 // (zero-padded, so term order is doc order), the same ids on shuffled docs
-// and a Zipf text field.
+// and text with capped and open vocabularies.
 TEST_F(PostingsSizeTest, termDictionaryBreakdown) {
   auto schema = std::make_shared<Schema>();
   schema->fieldTypeMap["uuid"] = std::make_shared<StrFieldType>("uuid", FieldType::INDEX_DOCS);
@@ -176,6 +177,8 @@ TEST_F(PostingsSizeTest, termDictionaryBreakdown) {
   schema->fieldTypeMap["shuffled"] = std::make_shared<StrFieldType>("shuffled", FieldType::INDEX_DOCS);
   schema->fieldTypeMap["body"] = std::make_shared<TextFieldType>(
       "body", FieldType::INDEX_DOCS_FREQS_POSITIONS, "whitespace");
+  schema->fieldTypeMap["open"] = std::make_shared<TextFieldType>(
+      "open", FieldType::INDEX_DOCS_FREQS_POSITIONS, "whitespace");
   TestIndex index;
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(index.snapshots, schema);
@@ -183,12 +186,15 @@ TEST_F(PostingsSizeTest, termDictionaryBreakdown) {
   TestField seq(index, "seq");
   TestField shuffled(index, "shuffled");
   TestField body(index, "body");
+  TestField open(index, "open");
+  open.startIndexing();
   uuid.startIndexing();
   seq.startIndexing();
   shuffled.startIndexing();
   body.startIndexing();
 
   Rng rng(7);
+  Rng openRng(19);
   Zipf words(VOCABULARY, 1.07);
   Rng shuffle(13);
   std::vector<int32_t> shuffledIds((size_t) NUM_DOCS);
@@ -211,19 +217,44 @@ TEST_F(PostingsSizeTest, termDictionaryBreakdown) {
       text += "w" + std::to_string(words(rng));
     }
     body.add(doc, text);
+    // An inverse-square rank distribution gives a long tail of single-doc
+    // terms without a vocabulary cutoff. Use the same document lengths as body.
+    text.clear();
+    for (int32_t i = 0; i < len; i++) {
+      uint64_t rank = (uint64_t{256} << 32) / (1 + (openRng() >> 32));
+      if (i > 0) text.push_back(' ');
+      text += "w" + std::to_string(rank);
+    }
+    open.add(doc, text);
   }
   index.flush();
   index.initReader();
   ASSERT_EQ(1u, index.reader->segments().size());
   auto& postings = index.reader->segments()[0].postingsReader();
 
-  for (std::string_view field : {"uuid", "seq", "shuffled", "body"}) {
+  for (std::string_view field : {"uuid", "seq", "shuffled", "body", "open"}) {
     auto bytes = dictionaryBytes(postings, field);
-    std::printf("%-8s terms=%6lld dict=%8llu blocks=%8llu offsets=%6llu trie=%6llu | %.3f B/term\n",
+    MemPool pool;
+    TermsEnum terms(pool, postings, *postings.fieldInfo(field));
+    int64_t pulsed = 0;
+    int32_t mixed = 0;
+    for (int64_t ord = 0; ord < terms.numTerms();) {
+      auto dfs = terms.docFreqBlock(ord).docFreqs;
+      auto singletons = std::ranges::count(dfs, 1u);
+      pulsed += singletons;
+      mixed += singletons > 0 && singletons < (int64_t) dfs.size();
+      ord += (int64_t) dfs.size();
+    }
+    if (field == "open") {
+      EXPECT_GT(pulsed, bytes.terms * 45 / 100);
+      EXPECT_LT(pulsed, bytes.terms * 55 / 100);
+      EXPECT_GT(mixed, terms.numBlocks() / 2);
+    }
+    std::printf("%-8s terms=%6lld dict=%8llu blocks=%8llu offsets=%6llu trie=%6llu | %.3f B/term | pulsed=%lld mixed=%d/%d\n",
                 std::string(field).c_str(), (long long) bytes.terms,
                 (unsigned long long) bytes.total(), (unsigned long long) bytes.blocks,
                 (unsigned long long) bytes.offsets, (unsigned long long) bytes.trie,
-                (double) bytes.total() / (double) bytes.terms);
+                (double) bytes.total() / (double) bytes.terms, (long long) pulsed, mixed, terms.numBlocks());
   }
   EXPECT_EQ(NUM_DOCS, dictionaryBytes(postings, "uuid").terms);
   EXPECT_EQ(NUM_DOCS, dictionaryBytes(postings, "seq").terms);
