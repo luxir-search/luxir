@@ -270,6 +270,38 @@ TEST_F(RescoreQueryTest, grammarExecutionPreservesMembershipAndAllowsNegativeSco
   EXPECT_EQ(resultScores(*baseline), resultScores(*nested));
 }
 
+// A geo point column has geo bounds, not scalar ones; it must still bind as
+// present, so a distance expression is neither refused nor pruned away.
+TEST_F(RescoreQueryTest, geoDistanceOnPointColumnRanksLikeExhaustive) {
+  CollectionHelper helper;
+  for (int i = 0; i < 200; i++) {
+    std::string id = std::to_string(i);
+    if (i % 5 == 0) {
+      helper.index(flatdoc("id_s", id), UpdateMessage::NO_COMMIT);
+    } else {
+      helper.index(flatdoc("id_s", id, "geo_p", std::vector<double>{-74.0 + i * 0.01, 40.7}),
+                   UpdateMessage::NO_COMMIT);
+    }
+  }
+  helper.commit();
+  auto run = [&](const std::string& expr, int limit) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").exprQuery(expr).fields({"id_s"}).getScores().limit(limit);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << expr << ": " << req->errorMsg();
+    return resultIds(*req);
+  };
+  for (std::string expr : {
+           "rescore(geo_p:*, div(50, add(50, geo_distance(geo_p, 40.7, -73.49))))",
+           "rescore(*:*, def(div(50, add(50, geo_distance(geo_p, 40.7, -73.49))), 0))",
+       }) {
+    auto all = run(expr, -1);
+    ASSERT_GE(all.size(), 5u) << expr;
+    EXPECT_EQ(std::vector<std::string>(all.begin(), all.begin() + 5), run(expr, 5)) << expr;
+    EXPECT_EQ("51", all[0]) << expr;
+  }
+}
+
 // A rescore matches whatever its child matched, so over *:* it inherits
 // "matches all docs" - but it reorders what it matched, so TopDocs must not
 // take the match-all shortcut of ranking the domain's first K in doc order.
