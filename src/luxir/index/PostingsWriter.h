@@ -833,8 +833,6 @@ public:
   };
 
   static inline std::atomic<bool> collectDocsFileBytes{false};
-  // Writes every docs size run as vlongs, as for a size above 32 bits.
-  static inline std::atomic<bool> wideDocsSizesForTests{false};
 
   // Per-field totals collected while collectDocsFileBytes is set, keyed by
   // field name (ranged merge writers have none and report under "").
@@ -967,7 +965,6 @@ private:
   std::vector<char> compressed_output;
   std::vector<char> header_output;
   std::vector<char> group_output;
-  std::vector<uint32_t> narrowSizes;  // appendDocsSizeRun scratch
   NormSurface blockSurface;
   std::vector<uint32_t> frontierNorms;
   std::vector<uint32_t> frontierTfs;
@@ -1226,19 +1223,6 @@ private:  // some internal utility methods... not for use by indexers
     assert(byteLen <= (size_t) (UINT32_MAX >> 1));
     assert(!alternate || byteLen != 0);
     termOutput.writeVint((((uint32_t) byteLen) << 1u) | (uint32_t) alternate);
-  }
-
-  // Per-term docs sizes as a StreamVByte run, or as vlongs (returns true)
-  // when a size does not fit 32 bits.
-  bool appendDocsSizeRun(std::vector<char>& out, const std::vector<uint64_t>& sizes) {
-    if (wideDocsSizesForTests.load(std::memory_order_relaxed)
-        || !std::ranges::all_of(sizes, [](uint64_t size) { return size <= UINT32_MAX; })) {
-      appendVlongRun(out, sizes);
-      return true;
-    }
-    narrowSizes.assign(sizes.begin(), sizes.end());
-    appendSVBRun(out, narrowSizes);
-    return false;
   }
 
   // Keys and position slots cost the same in both forms. Compare just the doc
@@ -1687,7 +1671,7 @@ public:
   //   metadata section:
   //     Each sub-run begins with a vint code: (byteLen << 1) | encodingFlag.
   //     Code 0 (byteLen 0, flag 0) is claimed as an all-default run marker.
-  //     Flag 1 selects a run's alternate encoding (docsSize and pulsed only)
+  //     Flag 1 selects the pulsed run's base encoding
   //     and always comes with a nonzero byteLen.  The byte-length vints are
   //     written first for every run, followed by the non-default run bytes in
   //     the same order:
@@ -1695,13 +1679,10 @@ public:
   //     [docsSize lengths/code][packedBlocks lengths/code][df lengths/code]
   //     [ttfCode lengths/code?]
   //     [posOff lengths/code?][termImpact lengths/code?][pulsed lengths/code]
-  //     [docsSize: StreamVByte run, or vlong run with flag 1]
-  //       Bytes of each term's slice of this block's docs region, in term
-  //       order; term i starts at the sum of the sizes before it.  Pulsed
-  //       terms have size 0.  Flag 1 (vlongs) is used only when a size does
-  //       not fit 32 bits.
-  //       Default: every slice is zero-size, which is legal only when every
-  //       term in the block is pulsed.
+  //     [docsSize: vlong run]
+  //       One docs byte length per term. A term starts at the sum of prior
+  //       lengths in this block. Pulsed terms have length zero and an
+  //       all-pulsed block omits the run.
   //     [packedBlocks: StreamVByte run]
   //       Number of full doc blocks encoded with DOC_BLOCK_PACKED for every
   //       term in the block.  Pulsed terms and tail blocks are 0.
@@ -1818,9 +1799,10 @@ public:
       termOutput.writeVlong(locOfPositionsForTermBlock - posLoc - run.positionsStart);
     }
     termOutput.write((char) blockPrefixLen);
+    bool allPulsed = termPulsedMask == termMaskForCount(nTerms);
     if (termPulsedMask == 0) {
       termOutput.write((char) Postings::PULSED_MASK_NONE);
-    } else if (termPulsedMask == termMaskForCount(nTerms)) {
+    } else if (allPulsed) {
       termOutput.write((char) Postings::PULSED_MASK_ALL);
     } else {
       termOutput.write((char) Postings::PULSED_MASK_EXPLICIT);
@@ -1848,7 +1830,7 @@ public:
     std::vector<char> pulsedRun;
     assert(std::accumulate(termDocsSizes.begin(), termDocsSizes.end(), uint64_t{0})
            == (uint64_t) (docOutput.size() - locOfDocsForTermBlock));
-    bool docsSizesWide = appendDocsSizeRun(docsSizeRun, termDocsSizes);
+    if (!allPulsed) appendVlongRun(docsSizeRun, termDocsSizes);
     appendSVBRun(packedBlocksRun, termPackedBlocks);
     appendSVBRun(dfRun, termDocFreqs);
     if (hasFreqs) {
@@ -1860,16 +1842,12 @@ public:
     bool pulsedHasBase = appendPulsedRun(pulsedRun);
     bool hasTermImpacts = hasFreqs && hasNorms;
 
-    bool docsSizeDefault = allUInt64Equal(termDocsSizes, 0);
-    if (docsSizeDefault) {
-      assert(termPulsedMask == termMaskForCount(nTerms));
-    }
     bool packedBlocksDefault = allUInt32Equal(termPackedBlocks, 0);
     bool dfDefault = allUInt32Equal(termDocFreqs, 1);
     bool ttfDefault = allUInt64Equal(termTtfCodes, 0);
     bool posOffDefault = hasPositions && allUInt64Equal(termPosOffsets, 0);
 
-    writeMetadataRunLen(docsSizeDefault ? 0 : docsSizeRun.size(), !docsSizeDefault && docsSizesWide);
+    writeMetadataRunLen(docsSizeRun.size());
     writeMetadataRunLen(packedBlocksDefault ? 0 : packedBlocksRun.size());
     writeMetadataRunLen(dfDefault ? 0 : dfRun.size());
     if (hasFreqs) {
@@ -1883,9 +1861,7 @@ public:
     }
     writeMetadataRunLen(pulsedRun.size(), pulsedHasBase);
 
-    if (!docsSizeDefault) {
-      termOutput.write(docsSizeRun.data(), docsSizeRun.size());
-    }
+    termOutput.write(docsSizeRun.data(), docsSizeRun.size());
     if (!packedBlocksDefault) {
       termOutput.write(packedBlocksRun.data(), packedBlocksRun.size());
     }
