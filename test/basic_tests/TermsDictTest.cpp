@@ -1385,18 +1385,17 @@ TEST_F(TermsDictTest, LowDfKeywordsSearchAcrossDeletesAndMerge) {
   }
 }
 
-// Per block, the pulsed doc ids are stored absolute or as zigzag deltas,
-// whichever is smaller: time-ordered ids pick deltas, random ids absolute.
-// Blocks mix pulsed and docs-stream terms, whose docs sizes are per term.
-TEST_F(TermsDictTest, PulsedDocsPickAbsoluteOrDeltaPerBlock) {
+TEST_F(TermsDictTest, PulsedDocsPickAbsoluteOrBasedPerBlock) {
   for (FieldType::flag_type flags : {FieldType::INDEX_DOCS, FieldType::INDEX_DOCS_FREQS_POSITIONS}) {
-    for (bool sequential : {true, false}) {
-      SCOPED_TRACE(std::format("flags {} sequential {}", flags, sequential));
+    for (bool firstBased : {true, false}) {
+      SCOPED_TRACE(std::format("flags {} firstBased {}", flags, firstBased));
       Rng rng(11);
       std::vector<RawTermSpec> terms;
-      for (int32_t i = 0; i < Postings::TERMS_BLOCK_SIZE; i++) {
-        // Random small docs fit one absolute byte, while their deltas often need two.
-        int32_t doc = sequential ? 100000 + 3 * i : (int32_t) rng.rint(250);
+      for (int32_t i = 0; i < Postings::TERMS_BLOCK_SIZE + 7; i++) {
+        // A narrow window whose minimum comes after the first pulse, then a
+        // short block in the other form to check that the enum resets the base.
+        bool based = (i < Postings::TERMS_BLOCK_SIZE) == firstBased;
+        int32_t doc = based ? 100000 + 3 * ((i + 1) % 7) : rng.rint(250);
         RawTermSpec term{std::format("id{:03}", i), {{doc, 1}}};
         // Every fifth term has postings in the docs stream.
         if (i % 5 == 4) term.docs = {{doc, 1}, {doc + 1, 2}, {doc + 7, 1}};
@@ -1409,7 +1408,7 @@ TEST_F(TermsDictTest, PulsedDocsPickAbsoluteOrDeltaPerBlock) {
       const auto& fieldInfo = *reader->rootReader().fieldInfo("f");
       MetadataRunCodes codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
       EXPECT_EQ(codes.pulsedMaskCode, Postings::PULSED_MASK_EXPLICIT);
-      EXPECT_EQ(sequential, (codes.pulsed & 1u) != 0);
+      EXPECT_EQ(firstBased, (codes.pulsed & 1u) != 0);
       EXPECT_EQ(0u, codes.docsEnd & 1u);
 
       TermsEnum tenum(pool, reader->rootReader(), fieldInfo);
