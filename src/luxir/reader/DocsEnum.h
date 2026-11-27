@@ -1507,9 +1507,11 @@ private:
   // can present a block without consuming its first doc (an abandoning
   // window consumer must leave the cursor off live docs). Returns false at
   // END. Publishing (docid/docOrd/tfreq cursors) stays with
-  // nextDocImpl/consume.
+  // nextDocImpl/consume. Out of line so the per-doc path of its callers
+  // saves no registers and sets up no frame for a refill that runs once per
+  // block.
   template <bool DOCS_ONLY>
-  bool decodeNextDocBlock() {
+  LUXIR_NOINLINE bool decodeNextDocBlock() {
     if constexpr (!DOCS_ONLY) {
       discardPendingPositionRepairAtBlockBoundary();
     }
@@ -3790,7 +3792,7 @@ public:
   // Decode the next docs block into db without publishing a doc: on return
   // docBufIdx == 0 and docOrd is untouched, mirroring
   // DocsEnumImpl::decodeNextDocBlock. Returns false at END.
-  bool decodeNextDocBlock() {
+  LUXIR_NOINLINE bool decodeNextDocBlock() {
     const int32_t leftToRead = docfreq - docOrd;
     if (leftToRead <= 0) {
       assert(leftToRead == 0);
