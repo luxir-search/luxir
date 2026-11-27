@@ -258,7 +258,7 @@ TEST_F(PostingsSizeTest, termDictionaryBreakdown) {
   }
   EXPECT_EQ(NUM_DOCS, dictionaryBytes(postings, "uuid").terms);
   EXPECT_EQ(NUM_DOCS, dictionaryBytes(postings, "seq").terms);
-  // The same terms in doc order delta-code their pulsed docs: at least half
+  // In doc order the pulsed docs fit in a narrow window: at least half
   // a byte per term smaller than on shuffled docs.
   auto seqBytes = dictionaryBytes(postings, "seq");
   auto shuffledBytes = dictionaryBytes(postings, "shuffled");

@@ -91,7 +91,8 @@ class TermsEnum {
   uint32_t termImpactRunLen = 0;
   uint32_t pulsedRunLen = 0;
   bool docsSizesWide = false;  // docsSize run holds vlongs, not StreamVByte.
-  bool pulsedDeltas = false;  // Pulsed docs after the first are zigzag deltas.
+  bool pulsedHasBase = false;  // A vint base precedes the pulsed SVB values.
+  uint32_t pulsedBase = 0;
   // Start of term impactCursorOrd's frontier in termImpactRun, so in-order
   // access skips one frontier per term instead of all earlier ones.
   const char* impactCursor = nullptr;
@@ -443,7 +444,7 @@ public:
       uint32_t pulsedOrd = std::popcount(
           pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
       uint32_t valueIndex = pulsedOrd * (state.hasPositions ? 2u : 1u);
-      state.pulsedDoc = (int32_t) pulsedValues[valueIndex];
+      state.pulsedDoc = (int32_t) (pulsedBase + pulsedValues[valueIndex]);
       if (state.hasPositions && inlinePosition) {
         state.pulsedPos = (int32_t) pulsedValues[valueIndex + 1];
       }
@@ -508,7 +509,7 @@ protected:
     ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
     posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
     termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, end) : 0;
-    pulsedRunLen = readMetadataRunLen(p, end, &pulsedDeltas);
+    pulsedRunLen = readMetadataRunLen(p, end, &pulsedHasBase);
 
     docsSizeRun = p;
     p += docsSizeRunLen;
@@ -643,16 +644,10 @@ protected:
 
     uint32_t pulsedTerms = std::popcount(pulsedMask & validPulsedMask());
     uint32_t pulsedCount = pulsedTerms * (FieldType::hasPositions(flags) ? 2u : 1u);
-    decodeSVBRun(pulsedRun, pulsedRunLen, pulsedValues.data(), pulsedCount);
-    if (pulsedDeltas) {
-      uint32_t stride = FieldType::hasPositions(flags) ? 2u : 1u;
-      uint32_t doc = pulsedValues[0];
-      for (uint32_t i = stride; i < pulsedCount; i += stride) {
-        uint32_t zigzag = pulsedValues[i];
-        doc += (zigzag >> 1) ^ (0u - (zigzag & 1u));
-        pulsedValues[i] = doc;
-      }
-    }
+    const char* data = pulsedRun;
+    const char* end = data + pulsedRunLen;
+    pulsedBase = pulsedHasBase ? InputStream::readVint(data, end) : 0;
+    decodeSVBRun(data, (uint32_t) (end - data), pulsedValues.data(), pulsedCount);
     postingsDecoded = true;
   }
 
@@ -704,7 +699,7 @@ protected:
 
   int32_t pulsedDoc() {
     decodePostings();
-    return (int32_t) pulsedValues[pulsedValueIndex()];
+    return (int32_t) (pulsedBase + pulsedValues[pulsedValueIndex()]);
   }
 
   int32_t pulsedPos() {

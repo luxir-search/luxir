@@ -977,8 +977,6 @@ private:
   std::vector<char> header_output;
   std::vector<char> group_output;
   std::vector<uint32_t> narrowSizes;  // appendDocsSizeRun scratch
-  std::vector<uint32_t> pulsedDeltaValues;  // appendPulsedRun scratch
-  std::vector<char> pulsedDeltaRun;  // appendPulsedRun scratch
   NormSurface blockSurface;
   std::vector<uint32_t> frontierNorms;
   std::vector<uint32_t> frontierTfs;
@@ -1252,23 +1250,33 @@ private:  // some internal utility methods... not for use by indexers
     return false;
   }
 
-  // The pulsed values as a StreamVByte run, with each doc after the first
-  // stored as the zigzag delta from the previous pulsed doc when that is
-  // smaller (returns true).  Position slots stay raw.
-  bool appendPulsedRun(std::vector<char>& out, const std::vector<uint32_t>& values, uint32_t stride) {
+  // Keys and position slots cost the same in both forms. Compare just the doc
+  // bytes and the base vint, then encode the winning form once.
+  bool appendPulsedRun(std::vector<char>& out) {
     assert(out.empty());
-    appendSVBRun(out, values);
-    if (values.size() <= stride) return false;
-    pulsedDeltaValues.assign(values.begin(), values.end());
-    for (size_t i = stride; i < values.size(); i += stride) {
-      int64_t delta = (int64_t) values[i] - (int64_t) values[i - stride];
-      pulsedDeltaValues[i] = (uint32_t) ((uint64_t) (delta << 1) ^ (uint64_t) (delta >> 63));
+    uint32_t stride = hasPositions ? 2 : 1;
+    bool useBase = false;
+    if (pulsed.size() > stride) {
+      uint32_t base = pulsed[0];
+      for (size_t i = stride; i < pulsed.size(); i += stride) base = std::min(base, pulsed[i]);
+
+      auto svbBytes = [](uint32_t value) { return (std::bit_width(value | 1u) + 7) / 8; };
+      uint32_t baseBytes = (uint32_t) vintBytes(base);
+      uint32_t absoluteBytes = 0;
+      uint32_t basedBytes = baseBytes;
+      for (size_t i = 0; i < pulsed.size(); i += stride) {
+        absoluteBytes += svbBytes(pulsed[i]);
+        basedBytes += svbBytes(pulsed[i] - base);
+      }
+      useBase = basedBytes < absoluteBytes;
+      if (useBase) {
+        out.reserve(baseBytes + svbKeyBytes((uint32_t) pulsed.size()) + pulsed.size() * sizeof(uint32_t));
+        appendVint(out, base);
+        for (size_t i = 0; i < pulsed.size(); i += stride) pulsed[i] -= base;
+      }
     }
-    pulsedDeltaRun.clear();
-    appendSVBRun(pulsedDeltaRun, pulsedDeltaValues);
-    if (pulsedDeltaRun.size() >= out.size()) return false;
-    out.swap(pulsedDeltaRun);
-    return true;
+    appendSVBRun(out, pulsed);
+    return useBase;
   }
 
   static uint32_t termMaskForCount(int nTerms) {
@@ -1723,15 +1731,14 @@ public:
   //       Per term, the whole-term (norm, maxTf) Pareto frontier as
   //       [count vint][(norm u8, tf-delta vint)*] - the stored source for a
   //       scorer's global max score.  Never default-coded.
-  //     [pulsed: StreamVByte run]
+  //     [pulsed: optional vint base, then a StreamVByte run]
   //       Values for pulsed terms only, in term order.  Each pulsed term stores
   //       its doc, and also a pos slot when positions are indexed: the
   //       position delta when ttf == 1, else 0 (its positions are in the
   //       positions stream).  The value index for term i is
   //       popcount(pulsedMask below bit i), scaled by the per-term value count.
-  //       With flag 1, every doc but the first is the zigzag delta from the
-  //       previous pulsed doc (pos slots stay raw): the writer keeps the
-  //       smaller of the two encodings, so time-ordered ids take deltas.
+  //       Flag 1 prefixes the minimum pulsed doc as a vint and stores each
+  //       doc minus that base. Position slots stay raw in both forms.
   //
   // The layout is column-stride on purpose.  Term scans, seekCeil, fuzzy
   // enumeration, and most miss paths need only hashes, lengths, and suffix
@@ -1859,7 +1866,7 @@ public:
     if (hasPositions) {
       appendVlongDeltaRun(posOffRun, termPosOffsets);
     }
-    bool pulsedDeltas = appendPulsedRun(pulsedRun, pulsed, hasPositions ? 2u : 1u);
+    bool pulsedHasBase = appendPulsedRun(pulsedRun);
     bool hasTermImpacts = hasFreqs && hasNorms;
 
     bool docsSizeDefault = allUInt64Equal(termDocsSizes, 0);
@@ -1883,7 +1890,7 @@ public:
     if (hasTermImpacts) {
       writeMetadataRunLen(termImpactRun.size());
     }
-    writeMetadataRunLen(pulsedRun.size(), pulsedDeltas);
+    writeMetadataRunLen(pulsedRun.size(), pulsedHasBase);
 
     if (!docsSizeDefault) {
       termOutput.write(docsSizeRun.data(), docsSizeRun.size());
