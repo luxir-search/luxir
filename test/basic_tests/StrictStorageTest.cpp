@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 #include <thread>
 
+#include "luxir/index/PostingsWriter.h"
+#include "luxir/reader/SegmentCore.h"
 #include "luxir/store/AcquireJoin.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/store/VerifiedDirectory.h"
@@ -194,6 +196,23 @@ TEST(StrictStorageTest, deniesReadsNoSegmentPartMakes) {
     if (number == 0) EXPECT_NO_THROW(file->acquire({header, size - header}));
     else EXPECT_THROW(file->acquire({header, size - header}), FileIOException);
   }
+}
+
+// File 0's catalog runs to EOF and can start right after the header, so in
+// file 0 a read from the end of the header to EOF is one a part makes.
+TEST(StrictStorageTest, catalogOnlyPrimaryOpensUnderDeny) {
+  auto ram = std::make_shared<RAMDir>();
+  std::vector<FileDescriptor> files;
+  PostingsWriter writer(*ram, 1, 1, 0);
+  writer.addField(SpaceOrdinal::ROOT, "f");
+  ASSERT_TRUE(writer.finish(nullptr, &files));
+  auto range = writer.catalogRange();
+  ASSERT_EQ(Postings::LUXIR_HEADER.size(), range.offset);
+  ASSERT_EQ(files[0].size, range.offset + range.length);
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(ram, counters, StrictWholeFiles::DENY);
+  EXPECT_NO_THROW(SegmentCore::create(dir, 1, 1, SegmentCore::source(1, 1, range, 0, files)));
+  EXPECT_EQ(0u, counters->fileStats(files[0].name).wholeFileAccesses);
 }
 
 // A copy holds one chunk of its source at a time, not the whole file.
