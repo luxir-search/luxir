@@ -132,6 +132,9 @@ public:
       if (cachedFieldInfo != nullptr) {
         cachedTermInfo = context.getCachedTerminfo(*cachedFieldInfo, query.getTerm());
       }
+      if (cachedTermInfo != nullptr) {
+        context.planRead(PlannedRead::Kind::POSTINGS, *cachedFieldInfo, cachedTermInfo, query.getTerm());
+      }
       // Only set up the BM25 sim scorer when this clause's score is actually
       // read. FuzzyQuery injects blended stats per clause, so those scorers are
       // weight-local; normal term queries keep sharing the cached scorer.

@@ -461,6 +461,10 @@ public:
         }
         idf += similarity.idf(cachedFieldInfo->fieldStats, cachedTermInfos[i]->termStats);
       }
+      for (size_t i = 0; i < cachedTermInfos.size(); i++) {
+        context.planRead(PlannedRead::Kind::POSTINGS, *cachedFieldInfo, cachedTermInfos[i],
+                         query.getTerms()[i], true);
+      }
       if (needScores) {
         simScorer = context.pool.make<Similarity::BM25Scorer>(
             similarity.getScorer(multiplier, cachedFieldInfo->fieldStats, (float) idf));

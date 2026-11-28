@@ -521,9 +521,9 @@ TEST_F(StorageExampleTest, termLookupHoldsItsBlockAndPostings) {
 // A cold scored term query declares what it reads in every segment and waits
 // on a few rounds of batches, issued together across segments, however many
 // segments it reads: routing data (with the dictionary when it is small, or
-// alone, then the block the lookup lands in), the postings of the term found,
-// then the norms its scorer reads. With declares capped away, every part is a
-// round of its own.
+// alone, then the block the lookup lands in), then the postings of the term
+// found with the norms its scorer reads. With declares capped away, every
+// part is a round of its own.
 TEST_F(StorageExampleTest, coldTermQueryWaitsOnRoundsNotSegments) {
   struct Cost {
     uint64_t rounds = 0;   // the request's sequential acquire waits
@@ -585,9 +585,9 @@ TEST_F(StorageExampleTest, coldTermQueryWaitsOnRoundsNotSegments) {
   for (bool large : {false, true}) {
     auto few = measure(2, large, 256ULL << 20);
     auto many = measure(5, large, 256ULL << 20);
-    // Small dictionary: routing data and dictionary, postings, norms.
-    // Large one: routing data, block, postings, norms.
-    uint64_t rounds = large ? 4 : 3;
+    // Small dictionary: routing data and dictionary, postings and norms.
+    // Large one: routing data, block, postings and norms.
+    uint64_t rounds = large ? 3 : 2;
     EXPECT_EQ(rounds, few.rounds) << large;
     EXPECT_EQ(rounds, many.rounds) << large;
     EXPECT_EQ(0u, few.singles) << large;

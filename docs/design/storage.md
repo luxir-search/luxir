@@ -236,13 +236,19 @@ than one acquire per part per segment:
   query-time pruning below): the terms of match, phrase, multi_match, any_of
   and what a simple_query_string parses to, the block of a term range's lower
   bound, and the routing data of the rest. It acquires their parts in up to
-  three rounds: routing data and live docs, blocks, postings (with the
-  positions of the terms of a phrase of two terms or more). A part already
-  held, or
-  declared whole, merges rounds. After planning, the weights' registered reads
-  (the norms of a scored field where its term was found, for terms, phrases
-  and combined fields) go in one more round, except in segments the root
-  query's pruning mask proves empty.
+  three rounds: routing data and live docs, blocks, and the postings of the
+  terms of an any_of. A part already held, or declared whole, merges rounds.
+  The blocks are all a term's statistics need, and they cover the whole
+  view, so they are read in every segment that may hold the term.
+  After planning, the weights' registered reads go in one more round: for
+  terms, phrases and combined fields, the postings of their terms (with the
+  positions of a phrase's terms) and the norms of a scored field, where the
+  term was found, except in segments the root query's pruning mask proves
+  empty. A term of a match, phrase or multi_match that no weight registered
+  gets its postings in that round too. A cold match with a filter that
+  excludes most segments thus waits on routing data, blocks, then postings
+  and norms together, and reads postings and norms only where the filter
+  keeps it.
   Each round is one batch per segment file (`SegmentCore::acquireParts`),
   issued together across segments.
 - No search worker waits for a round on a dispatched request: the request
@@ -455,7 +461,11 @@ segment the weight returns a null supplier or scorer and a zero metadata
 count. Materializing the filter gives an empty domain. An eligible filter
 cache use still probes its slot and can publish raw empty membership.
 Field totals include every segment. A term's statistics omit a dictionary
-seek only where the field record proves that particular term absent.
+seek only where the field record proves that particular term absent. The
+seek reads the term's block and never its postings: a term's docs are
+acquired only by a scorer, in a segment the root does not exclude. A sparse
+filtered top-k estimate skips the segments the root excludes too, so it
+opens no filter reader there.
 
 If every segment of a nonempty reader excludes a root, the planner selects
 the empty weight unless its context may require whole-index preparation.
@@ -492,8 +502,8 @@ its own segment bounds. Three questions remain for multi-collection execution.
 
 Scoring uses term statistics from every segment in the search by default.
 Statistics from only the segments or collections that can match will be an
-option, which keeps a cold query's reads within the segments it did not
-prune.
+option, which keeps a cold query's dictionary reads within the segments it
+did not prune, as its postings and norms reads are already.
 
 ## Open questions
 
