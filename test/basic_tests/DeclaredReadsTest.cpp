@@ -337,3 +337,69 @@ TEST_F(DeclaredReadsTest, boundsExcludingTheTermDeclareNothing) {
   EXPECT_TRUE(routing(1 - fruit));
   EXPECT_FALSE(routing(fruit));
 }
+
+// An any_of over a few terms of a large dictionary reads their blocks and
+// postings, declared ahead as term lookups, and never the whole dictionary.
+TEST_F(DeclaredReadsTest, termSetReadsItsBlocksNotTheDictionary) {
+  LuxirNode node(lazyConfig());
+  CollectionHelper h(node, "main");
+  std::vector<Doc> docs;
+  for (uint64_t i = 0; i < 20000; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "tag_s", std::format("{:016x}", i * 0x9e3779b97f4a7c15ULL)));
+  }
+  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments().front();
+  const auto* record = segment.postingsReader().fieldInfo("tag_s");
+  ASSERT_TRUE(record && record->terms());
+  auto dictionary = record->terms()->dictionaryBlocks();
+  ASSERT_GT(dictionary.bytes, field_parts::WHOLE_READ_BYTES);
+  std::vector<std::string> wanted;
+  for (uint64_t i : {7, 4242, 19999}) wanted.push_back(std::format("{:016x}", i * 0x9e3779b97f4a7c15ULL));
+
+  auto req = localReq(h.getSearchEngine());
+  auto& q = req->collection("main").topDocs().withStats();
+  auto& mr = q.mr();
+  auto& any = q.rawQuery().kind.emplace<api::AnyOfQuery>();
+  any.field = "tag_s";
+  auto* values = (api::Val*)mr.allocate(sizeof(api::Val), alignof(api::Val));
+  auto& list = (new (values) api::Val())->kind.emplace<api::ArrStr>();
+  auto* strings = api::build::allocArray(list.v, wanted.size(), mr);
+  for (size_t i = 0; i < wanted.size(); ++i) strings[i] = api::build::arenaStr(mr, wanted[i]);
+  any.values = values;
+  req->execute();
+  ASSERT_OK(req);
+  EXPECT_EQ(3, req->getMatchCount());
+  EXPECT_FALSE(segment.segmentCore().held(dictionary));
+  MemPool pool;
+  TermsEnum terms(pool, segment.postingsReader(), *record);
+  for (const auto& term : wanted) EXPECT_TRUE(segment.segmentCore().held(terms.seekPart(term))) << term;
+}
+
+// simple_query_string declares what it parses to, as the match it expands
+// to does, and a term range declares its routing data and lower block: each
+// read in rounds, not one acquire at a time.
+TEST_F(DeclaredReadsTest, simpleQueryAndTermRangeAreReadAhead) {
+  auto rounds = [](auto&& setup) {
+    LuxirNode node(lazyConfig());
+    CollectionHelper h(node, "main");
+    index(h, 2);
+    auto req = localReq(h.getSearchEngine());
+    setup(req->collection("main").profile().topDocs().withStats());
+    req->execute();
+    EXPECT_OK(req);
+    return req->responses.back()->proto.profile.value_or(api::ExecutionProfile{}).io_acquire_rounds;
+  };
+  auto match = rounds([](OpCursor& q) { q.matchQuery("body_w", "needle"); });
+  EXPECT_GE(match, 2u);
+  EXPECT_EQ(match, rounds([](OpCursor& q) { q.simpleQuery("needle", {"body_w"}); }));
+  EXPECT_GE(rounds([](OpCursor& q) {
+    auto& mr = q.mr();
+    auto& range = q.rawQuery().kind.emplace<api::RangeQuery>();
+    range.field = "body_w";
+    auto* lower = (api::Val*)mr.allocate(sizeof(api::Val), alignof(api::Val));
+    (new (lower) api::Val())->kind = api::build::arenaStr(mr, "n");
+    range.gte = lower;
+  }), 1u);
+}

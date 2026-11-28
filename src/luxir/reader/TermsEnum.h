@@ -223,6 +223,10 @@ public:
   /// holds the dictionary and run docs whole.
   static constexpr int32_t POINT_READS = 8;
 
+  /// Whether the enum holds the dictionary whole: small, on a file with free
+  /// holds, past POINT_READS, or after a scan.
+  bool holdsDictionary() const noexcept { return dictionary != nullptr; }
+
   /// From now on, hold the dictionary and each run's docs whole, as an enum
   /// does past POINT_READS: for a reader ahead of many lookups.
   void readWhole() noexcept {

@@ -54,6 +54,7 @@ public:
       TERM,   // seeks `term`: routing data, its block, then its postings
       SCAN,   // enumerates terms (prefix, fuzzy, pattern): the whole dictionary
       ROUTE,  // seeks terms the walk does not know: the routing data only
+      BLOCK,  // a term range from `term`: routing data, then that term's block
     };
     Segment* segment;
     const DecodedFieldRecord* record;

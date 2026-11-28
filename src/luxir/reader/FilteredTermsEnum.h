@@ -175,12 +175,16 @@ public:
       includeLower(includeLower), includeUpper(includeUpper) {}
 };
 
-// Accepts an explicit sorted unique term set. Dictionary seeks and candidate
+// Accepts an explicit sorted unique term set. While the enum does not hold
+// the dictionary whole, each term is a point lookup that reads only its
+// block, so a few terms read a few blocks. Once it holds the dictionary (it
+// is small, or past TermsEnum::POINT_READS), dictionary seeks and candidate
 // advancement both move forward; when the dictionary lands past a requested
 // term, galloping skips the corresponding run in the provided set.
 class ExplicitTermsEnum final : public FilteredTermsEnum {
   const std::string_view* candidate;
   const std::string_view* end;
+  bool pointLookups = true;
 
 public:
   ExplicitTermsEnum(TermsEnum& te, std::span<const std::string_view> terms)
@@ -189,12 +193,23 @@ public:
 
   bool next() override {
     if (exhausted) return false;
-    if (started) {
-      candidate++;
+    bool resumed = started;  // te is on the term accepted last
+    if (started) candidate++;
+    started = true;
+    if (pointLookups) {
+      for (; candidate != end && !te.holdsDictionary(); ++candidate) {
+        if (visitedTerms >= sliceEnd) [[unlikely]] {
+          if (!extendSlice()) return finishAtLimit();
+        }
+        visitedTerms++;
+        if (te.probe(*candidate)) return true;
+      }
+      if (candidate == end) return finish();
+      // The dictionary is held: walk forward from the next candidate's ceil.
+      pointLookups = false;
+      if (!te.seekCeil(*candidate)) return finish();
+    } else if (resumed) {
       if (candidate == end || !te.nextTerm()) return finish();
-    } else {
-      started = true;
-      if (candidate == end || !te.seekCeilForward(*candidate)) return finish();
     }
 
     while (candidate != end) {

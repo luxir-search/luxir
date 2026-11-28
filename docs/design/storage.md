@@ -228,12 +228,17 @@ than one acquire per part per segment:
   whole, and so does an enum past eight point reads (`POINT_READS`: blocks
   and term docs), which then holds each run's docs whole too, so looking up
   many terms (an id batch, a term set) stays a bounded number of acquires.
+  A term set looks up each term in its block until then, and walks forward
+  only once it holds the dictionary.
 - Before parse, a search walks its request for the term lookups parsing will
   make, in every segment whose catalog does not prove them empty (dictionary
   bounds that exclude the term, or every term with a prefix, as in
-  query-time pruning below), and acquires their parts in up to three rounds:
-  routing data and live docs, blocks, postings (with the positions of the
-  terms of a phrase of two terms or more). A part already held, or
+  query-time pruning below): the terms of match, phrase, multi_match, any_of
+  and what a simple_query_string parses to, the block of a term range's lower
+  bound, and the routing data of the rest. It acquires their parts in up to
+  three rounds: routing data and live docs, blocks, postings (with the
+  positions of the terms of a phrase of two terms or more). A part already
+  held, or
   declared whole, merges rounds. After planning, the weights' registered reads
   (the norms of a scored field where its term was found) go in one more round.
   Each round is one batch per segment file (`SegmentCore::acquireParts`),
