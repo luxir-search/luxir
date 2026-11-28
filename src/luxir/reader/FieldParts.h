@@ -29,8 +29,9 @@ struct Slice {
   seg_location location;  // File number and offset of the first byte.
   uint64_t bytes = 0;     // Length of the slice.
 
-  // A present slice may have zero bytes.
-  bool has_value() const noexcept { return !location.isNull(); }
+  // A present slice may have zero bytes. Only a null location with zero
+  // bytes is absent, so file 0's header (bytes at offset 0) is present.
+  bool has_value() const noexcept { return bytes != 0 || !location.isNull(); }
   explicit operator bool() const noexcept { return has_value(); }
 
   seg_location end() const { return location.addOffset(bytes); }
