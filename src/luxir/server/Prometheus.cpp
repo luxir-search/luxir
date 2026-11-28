@@ -123,7 +123,7 @@ void memory(Renderer& r, const api::MemoryStats& m) {
                                     {"opened_entry", f.opened_entries, f.opened_entry_bytes},
                                     {"live_view", f.live_views, f.live_view_bytes}}) {
     auto labels = PrometheusText::label("part", part);
-    r.gauge("luxir_field_metadata_objects", "Cached field metadata objects.", (double)count, labels);
+    r.gauge("luxir_field_metadata_objects", "Cached field metadata objects. The live_view part counts child live-doc views and vector rank-liveness views, including those that borrow bitmap words.", (double)count, labels);
     r.gauge("luxir_field_metadata_bytes", "Cached field metadata payload bytes, excluding allocator overhead.", (double)bytes, labels);
   }
   r.gauge("luxir_allocator_stats_available", "Whether jemalloc statistics are available.", m.jemalloc.has_value());
