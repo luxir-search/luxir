@@ -362,6 +362,7 @@ errors. Weight construction checks the fields that execution uses.
 | Query | Proof of absence |
 | --- | --- |
 | term, term set, phrase, combined fields | a term is absent if its field has no record or no indexed terms, or its dictionary bounds exclude the term. One absent term excludes a phrase. Every alternative must be absent for a term set or combined-field query. |
+| stored phrase | an absent term, as for a phrase, or no record for the stored resource it verifies against. A resource without the phrase's field is found only on open and gives no proof. |
 | prefix, term range | no record, no indexed terms, or dictionary bounds disjoint from the prefix or range |
 | fuzzy and other expansions | no record or no indexed terms |
 | numeric range or value set | no record or no admitted value inside the scalar bounds |

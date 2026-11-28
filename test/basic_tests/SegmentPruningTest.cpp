@@ -4,6 +4,7 @@
 // End-to-end checks for weight proofs, segment completion and reporting.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <gtest/gtest.h>
 #include "luxir/index/IndexWriter.h"
@@ -14,6 +15,7 @@
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/QueryPruning.h"
+#include "luxir/query/StoredPhraseQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/IndexReader.h"
@@ -944,4 +946,45 @@ TEST_F(SegmentPruningTest, nestedClausesPrunePerRowSpace) {
   std::string none = R"({"to_parent":{"path":"items","score":"none","query":{"match":{"field":"color","val":"zz"}}}})";
   EXPECT_EQ(3, prunedBy(topDocs(none)));
   expectSameWithAndWithoutPruning(topDocs(none));
+}
+
+// A phrase on a field without positions needs every term and the stored
+// source it verifies against.
+TEST_F(SegmentPruningTest, storedPhraseProvesAbsenceFromItsTerms) {
+  SchemaBuilder schema;
+  auto& msg = schema.field("msg");
+  msg.type = api::FieldDef::FieldClass::TEXT;
+  msg.index_options = api::FieldDef::IndexOptions::DOCS;
+  msg.stored = true;
+  schema.set(helper->collection());
+  indexJson({R"({"id":"a","msg":"aardvark common"})"});
+  indexJson({R"({"id":"k","msg":"common kiwi"})"});
+  indexJson({R"({"id":"z","msg":"common zebra"})", R"({"id":"r","msg":"zebra common"})"});
+  // zebra lies outside the first two segments' term bounds.
+  auto json = topDocs(R"({"phrase":{"field":"msg","text":"common zebra"}})");
+  EXPECT_EQ(2, prunedBy(json));
+  expectSameWithAndWithoutPruning(json);
+  auto req = localReq(helper->getSearchEngine());
+  req->collection("prune").topDocs().exprQuery("msg:\"common zebra\"").fields({"id"}).limit(-1);
+  req->execute();
+  ASSERT_OK(req);
+  ASSERT_EQ(1u, req->getDocs().size());
+  EXPECT_EQ("z", std::get<std::string>(*find(req->getDocs()[0], "id")));
+
+  // Without the stored resource no row can verify.
+  auto reader = currentReader();
+  MemPool pool;
+  Query::PlanningContext planning(pool, *reader);
+  QueryPruning pruning;
+  std::array<std::string_view, 2> terms{"common", "zebra"};
+  std::array<int32_t, 2> positions{0, 1};
+  TermQuery conjunction("msg", "common");
+  StoredPhraseQuery stored(&conjunction, nullptr, "msg", "msg", Postings::STORED_DEFAULT_RESOURCE,
+                           terms, positions, 0);
+  StoredPhraseQuery unstored(&conjunction, nullptr, "msg", "msg", "no_such_resource", terms, positions, 0);
+  std::string reason;
+  CatalogSummaryView view(pruning, planning, 2, &reason);
+  EXPECT_EQ(Query::MatchState::UNKNOWN, stored.mayMatch(view));
+  EXPECT_EQ(Query::MatchState::EMPTY, unstored.mayMatch(view));
+  EXPECT_EQ("stored source absent", reason);
 }

@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "CatalogPredicates.h"
 #include "Query.h"
 #include "QueryPrep.h"
 #include "luxir/analysis/Analyzer.h"
@@ -354,6 +355,22 @@ public:
 
   void validateLogicalImpl(PlanningContext& context, float multiplier = 1.0f) const override {
     conjunction->validateLogical(context, multiplier);
+  }
+
+  // Candidates need every term, and verification needs the stored resource:
+  // one provably absent term, or a segment without that resource, empties
+  // the segment. A resource that lacks this field is found only when the
+  // verifier opens it, so it supplies no proof here.
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    for (std::string_view term : terms) {
+      if (proof::termMatch(view, field, term) == MatchState::EMPTY) return MatchState::EMPTY;
+    }
+    auto resource = view.record(storedResource);
+    if (resource && *resource == nullptr) {
+      view.prove("stored source absent");
+      return MatchState::EMPTY;
+    }
+    return MatchState::UNKNOWN;
   }
 
   // Matches and scores come from the conjunction, so visitors see its terms.
