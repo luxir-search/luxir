@@ -4,8 +4,10 @@
 #pragma once
 
 #include "luxir/reader/SegmentCore.h"
+#include <algorithm>
 #include <string_view>
 #include <optional>
+#include <vector>
 #include "DocsReader.h"
 #include "ReaderErrors.h"
 #include "PostingsReader.h"
@@ -29,6 +31,10 @@ private:
   InputFile* valuesInput;                     // File holding valuesData (for read-ahead)
   size_t valuesFileOffset;                    // Offset of valuesData in valuesInput
   bool deferred = false;                      // valuesData is null: the values are acquired by range
+  size_t valuesBytes = 0;                     // Length of the values part
+  SegmentCore* core = nullptr;                // For a deferred variable-size column's end offsets
+  field_parts::Slice endOffsets;              // Deferred variable-size: the end offsets, read by rank
+  SegmentReadContext endOffsetsContext;
   MonoReader endValueRanks;    // per-doc -> end value rank (multi-valued only)
   MonoReader endOffsetReader;  // per-value -> end byte offset (variable-size only)
   MonoReader owners;           // per-value rank -> owning docId (multi-valued reverse map; vectors only)
@@ -39,8 +45,10 @@ private:
 public:
   /// deferValues: do not acquire the value bytes (valuesData stays null; callers
   /// acquire ranges of valuesFile() themselves). It applies to a column of
-  /// fixed-size, non-empty values on a file whose holds are not free; on a
-  /// resident file the values are mapped as usual and deferred() is false.
+  /// fixed-size, non-empty values or of variable-size values on a file whose
+  /// holds are not free; on a resident file the values are mapped as usual and
+  /// deferred() is false. A deferred variable-size column does not open its end
+  /// offsets either: getValues() and getMultiValues() read them by rank.
   StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, bool deferValues = false)
       : docs(reader, fieldInfo),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0),
@@ -49,7 +57,7 @@ public:
     if (!bytes) missingColumn(fieldInfo, "bytes");
     valuesInput = reader.core().getFile(bytes->values.location.filenum());
     valuesFileOffset = (size_t)bytes->values.location.offset();
-    deferred = deferValues && !bytes->endOffsets && fieldInfo.bytesStride() > 0 && !valuesInput->holdsFree();
+    deferred = deferValues && (bytes->endOffsets || fieldInfo.bytesStride() > 0) && !valuesInput->holdsFree();
     std::span<const char> data;
     if (deferred) {
       valuesData = nullptr;
@@ -57,10 +65,14 @@ public:
       data = reader.core().slice(bytes->values);
       valuesData = data.data();
     }
-    size_t valuesBytes = (size_t)bytes->values.bytes;
+    valuesBytes = (size_t)bytes->values.bytes;
 
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
-    if (bytes->endOffsets) {
+    if (bytes->endOffsets && deferred) {
+      core = &reader.core();
+      endOffsets = bytes->endOffsets;
+      endOffsetsContext = segmentReadContext(reader.core(), fieldInfo, bytes->endOffsets.location.filenum());
+    } else if (bytes->endOffsets) {
       auto context = segmentReadContext(reader.core(), fieldInfo, bytes->endOffsets.location.filenum());
       endOffsetReader = MonoReader(reader.core(), bytes->endOffsets, values, context.field);
       endOffsetReader.requireLast((int64_t)valuesBytes, context, "last end offset differs from the bytes column length");
@@ -104,7 +116,7 @@ public:
   }
 
   bool isFixedSize() const {
-    return !endOffsetReader.has_value();
+    return fixedSize >= 0;
   }
 
   /// For multi-valued fields, returns the endValueRanks which maps per-doc-rank ->
@@ -291,15 +303,16 @@ public:
 
   /// Get string values for a sorted range of docids (single-valued fields).
   /// Calls callback(size_t input_index, int32_t docid, std::string_view value) for each docid that has a value.
-  /// On a file that fetches by range, a fixed-size column acquires only the
-  /// returned values, in one batch; the view is valid during the callback.
+  /// On a file that fetches by range, only the returned values are acquired,
+  /// in one batch (after one batch of their end offsets for a variable-size
+  /// column); the view is valid during the callback.
   static void getValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
     StrColReader strColReader(postingsReader, fieldInfo, true);
     if (strColReader.deferred) {
-      std::vector<FoundDoc> found;
-      auto holds = strColReader.acquireValues(sortedDocIds, found);
-      for (const auto& doc : found) callback(doc.idx, doc.docid, strColReader.heldValue(holds, doc, doc.start));
+      HeldValues held;
+      strColReader.acquireValues(sortedDocIds, held);
+      for (const auto& doc : held.found) callback(doc.idx, doc.docid, strColReader.heldValue(held, doc, doc.start));
       return;
     }
     StrColReader::Iterator iter(strColReader);
@@ -324,17 +337,17 @@ public:
   /// for each value of each docid that has values.  Within-doc value access goes through
   /// DocValues so consecutive values share a block decode.  The endValueRanks is still
   /// accessed sparsely (once per matched doc), appropriate for top-K style callers.
-  /// Deferred fixed-size columns read as getValues() does.
+  /// Deferred columns read as getValues() does.
   static void getMultiValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
     StrColReader strColReader(postingsReader, fieldInfo, true);
     if (strColReader.deferred) {
-      std::vector<FoundDoc> found;
-      auto holds = strColReader.acquireValues(sortedDocIds, found);
-      for (const auto& doc : found) {
+      HeldValues held;
+      strColReader.acquireValues(sortedDocIds, held);
+      for (const auto& doc : held.found) {
         int64_t numValues = doc.end - doc.start;
         for (int64_t v = 0; v < numValues; v++) {
-          callback(doc.idx, doc.docid, strColReader.heldValue(holds, doc, doc.start + v), v, numValues);
+          callback(doc.idx, doc.docid, strColReader.heldValue(held, doc, doc.start + v), v, numValues);
         }
       }
       return;
@@ -363,21 +376,32 @@ public:
 
 private:
   // A doc getValues()/getMultiValues() found: its input index, its value
-  // ranks [start, end), and the hold of their bytes.
+  // ranks [start, end), the hold of their bytes (NO_HOLD when they are empty)
+  // and, for a variable-size column, the index in HeldValues::bounds of its
+  // start offset (its end - start value end offsets follow).
   struct FoundDoc {
     size_t idx;
     int32_t docid;
     int64_t start, end;
     size_t hold;
+    size_t bound;
+  };
+  static constexpr size_t NO_HOLD = SIZE_MAX;
+
+  struct HeldValues {
+    std::vector<FoundDoc> found;
+    std::vector<int64_t> bounds;  // byte offsets in the values part (variable size)
+    std::vector<HeldRange> holds;
   };
 
-  // Deferred fixed-size columns: finds the docs of sortedDocIds that have
-  // values and acquires their values in one batch (one range per doc, in file
-  // order). The values stay readable while the returned holds live.
-  std::vector<HeldRange> acquireValues(std::ranges::input_range auto&& sortedDocIds, std::vector<FoundDoc>& found) const {
-    assert(deferred && fixedSize > 0);
+  // Deferred columns: finds the docs of sortedDocIds that have values and
+  // acquires their values in one batch (one range per doc, in file order). A
+  // variable-size column first reads the end offsets of those values by rank.
+  // The values stay readable while held lives.
+  void acquireValues(std::ranges::input_range auto&& sortedDocIds, HeldValues& held) const {
+    assert(deferred);
     Iterator iter(*this);
-    std::vector<ByteRange> ranges;
+    auto& found = held.found;
     int32_t foundid = -1;
     size_t idx = 0;
     for (int32_t docid : sortedDocIds) {
@@ -386,27 +410,89 @@ private:
       }
       if (foundid == docid) {
         auto [start, end] = multiValued() ? iter.valueRange() : std::pair<int64_t, int64_t>{iter.rank(), iter.rank() + 1};
-        if (start < end) {
-          // A repeated docid reads the hold of its first occurrence.
-          bool repeat = !found.empty() && found.back().docid == docid;
-          if (!repeat) {
-            ranges.push_back({(uint64_t)valuesFileOffset + (uint64_t)start * (uint64_t)fixedSize,
-                              (uint64_t)(end - start) * (uint64_t)fixedSize});
-          }
-          found.push_back({idx, docid, start, end, ranges.size() - 1});
-        }
+        if (start < end) found.push_back({idx, docid, start, end, NO_HOLD, 0});
       } else if (foundid == Iterator::ENDDOC) {
         break;
       }
       idx++;
     }
-    if (ranges.empty()) return {};
-    return valuesInput->acquireAll(ranges);
+    if (found.empty()) return;
+
+    std::vector<ByteRange> ranges;
+    if (fixedSize > 0) {
+      for (size_t i = 0; i < found.size(); i++) {
+        // A repeated docid reads the hold of its first occurrence.
+        if (i > 0 && found[i - 1].docid == found[i].docid) {
+          found[i].hold = found[i - 1].hold;
+          continue;
+        }
+        found[i].hold = ranges.size();
+        ranges.push_back({(uint64_t)valuesFileOffset + (uint64_t)found[i].start * (uint64_t)fixedSize,
+                          (uint64_t)(found[i].end - found[i].start) * (uint64_t)fixedSize});
+      }
+    } else {
+      readBounds(held);
+      for (size_t i = 0; i < found.size(); i++) {
+        if (i > 0 && found[i - 1].docid == found[i].docid) {
+          found[i].hold = found[i - 1].hold;
+          continue;
+        }
+        int64_t first = held.bounds[found[i].bound];
+        int64_t last = held.bounds[found[i].bound + (size_t)(found[i].end - found[i].start)];
+        if (last > first) {
+          found[i].hold = ranges.size();
+          ranges.push_back({(uint64_t)valuesFileOffset + (uint64_t)first, (uint64_t)(last - first)});
+        }
+      }
+    }
+    if (!ranges.empty()) held.holds = valuesInput->acquireAll(ranges);
   }
 
-  std::string_view heldValue(const std::vector<HeldRange>& holds, const FoundDoc& doc, int64_t valueRank) const {
+  // Reads the byte offsets that delimit the found docs' values into
+  // held.bounds, in one pass over the end offsets that fetches only the blocks
+  // holding them, and checks them against the values part. The last end offset
+  // is read along with them and checked, as the resident path does on open.
+  void readBounds(HeldValues& held) const {
+    std::vector<int64_t> ranks;
+    for (const auto& doc : held.found) {
+      for (int64_t rank = std::max<int64_t>(doc.start - 1, 0); rank < doc.end; rank++) ranks.push_back(rank);
+    }
+    ranks.push_back(values - 1);
+    std::ranges::sort(ranks);
+    auto dupes = std::ranges::unique(ranks);
+    ranks.erase(dupes.begin(), dupes.end());
+    std::vector<int64_t> offsets(ranks.size());
+    MonoReader::readRanks(*core, endOffsets, values, endOffsetsContext, ranks, offsets);
+    // Runs only when a requested doc has values: a corrupt column is caught on
+    // the first read that touches its offsets.
+    if (offsets.back() != (int64_t)valuesBytes) {
+      endOffsetsContext.invalid("last end offset differs from the bytes column length");
+    }
+    auto offsetAt = [&](int64_t rank) {
+      if (rank < 0) return (int64_t)0;
+      return offsets[(size_t)(std::ranges::lower_bound(ranks, rank) - ranks.begin())];
+    };
+    for (auto& doc : held.found) {
+      doc.bound = held.bounds.size();
+      for (int64_t rank = doc.start - 1; rank < doc.end; rank++) {
+        int64_t offset = offsetAt(rank);
+        if (offset < (held.bounds.size() > doc.bound ? held.bounds.back() : 0) || offset > (int64_t)valuesBytes) {
+          endOffsetsContext.invalid("end offsets are not monotonic within the bytes column");
+        }
+        held.bounds.push_back(offset);
+      }
+    }
+  }
+
+  std::string_view heldValue(const HeldValues& held, const FoundDoc& doc, int64_t valueRank) const {
     assert(doc.start <= valueRank && valueRank < doc.end);
-    return std::string_view(holds[doc.hold].getData() + (valueRank - doc.start) * fixedSize, (size_t)fixedSize);
+    if (fixedSize > 0) {
+      return std::string_view(held.holds[doc.hold].getData() + (valueRank - doc.start) * fixedSize, (size_t)fixedSize);
+    }
+    const int64_t* bounds = held.bounds.data() + doc.bound;
+    int64_t begin = bounds[valueRank - doc.start], end = bounds[valueRank - doc.start + 1];
+    if (begin == end) return {};
+    return std::string_view(held.holds[doc.hold].getData() + (begin - bounds[0]), (size_t)(end - begin));
   }
 };
 
