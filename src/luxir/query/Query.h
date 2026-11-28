@@ -363,6 +363,16 @@ public:
   }
 };
 
+// The pruning mask of the root weight this thread is building, with the
+// planning context it belongs to (Query::Context::createRootWeight sets it
+// while the root prunes any segment). A weight built on another thread, or
+// for another planning context, sees no mask and plans every segment.
+struct BuildingRoot {
+  const void* planning = nullptr;
+  const SegmentMask* mask = nullptr;
+};
+inline thread_local BuildingRoot buildingRoot;
+
 // NOTE: no virtual destructor, so subclasses of Query should be made trivially destructible
 // Scored TOP_k filter routing crossover, shared by the boolean window-mask
 // gate and the filter cache's scored-route gate: below maxDoc/this the pull
@@ -1369,9 +1379,6 @@ public:
     // Where weights register the parts they will read, when the search
     // acquires them ahead (DeclaredReads); null otherwise.
     PlannedReads* plannedReads = nullptr;
-    // The membership of the root weight being built, while it prunes any
-    // segment: what its weights plan to read is skipped where it is empty.
-    const SegmentMask* rootMask = nullptr;
     // The pinned view's request-owned cache slot, populated by the first Context.
     std::optional<TermFactsCache>* sharedTermFacts = nullptr;
 
@@ -1718,7 +1725,9 @@ public:
 
     // Registers a part the weight being built will read; see PlannedRead.
     void planRead(PlannedRead::Kind kind, CachedFieldInfo& field, const CachedTermInfo* term = nullptr) {
-      if (planning.plannedReads) planning.plannedReads->add({kind, &topReader, &field, term, planning.rootMask});
+      if (!planning.plannedReads) return;
+      const SegmentMask* mask = buildingRoot.planning == &planning ? buildingRoot.mask : nullptr;
+      planning.plannedReads->add({kind, &topReader, &field, term, mask});
     }
 
     // return number of segments

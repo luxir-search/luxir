@@ -31,8 +31,9 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
     weight = pool.make<MatchNoDocsQuery::Weight>(*this, query, flags);
   } else {
     // A nested root's mask applies to its own weights; the outer one's again after.
-    auto outer = std::exchange(planning.rootMask, mask.prunesAny() ? &mask : planning.rootMask);
-    auto restore = scope_guard([&]() noexcept { planning.rootMask = outer; });
+    auto outer = buildingRoot;
+    if (mask.prunesAny()) buildingRoot = {&planning, &mask};
+    auto restore = scope_guard([&]() noexcept { buildingRoot = outer; });
     weight = query.buildWeight(*this, flags, multiplier);
   }
   assert(!weight->needsPrepare() || mayPrepare);
