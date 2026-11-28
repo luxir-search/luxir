@@ -73,6 +73,8 @@ public:
   static uint64_t incarnationNumber(std::string_view id);
 
   std::unique_lock<std::recursive_mutex> transition() { return std::unique_lock(lifecycle); }
+  // Background sweeps skip a tenant whose lifecycle change is still running.
+  std::unique_lock<std::recursive_mutex> tryTransition() { return std::unique_lock(lifecycle, std::try_to_lock); }
   State read();
   std::pair<State, Directory::PublicationVersion> readVersioned();
   // On whole-object stores an exact probe confirms a stable CATALOG without fetching its body again.
