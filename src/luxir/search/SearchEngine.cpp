@@ -13,6 +13,7 @@
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/server/CommitWaits.h"
+#include "luxir/util/BackgroundGate.h"
 #include "ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/reader/SkipStats.h"
@@ -99,6 +100,7 @@ void SearchEngine::submitBody(SearchRequest& req) {
   req.inflight.phase(InflightPhase::RUNNING);
   MetricScope execution(*node.metrics, metricActivity(MetricStage::SEARCH_EXECUTION));
   LoadScope load(LoadKind::REQUEST);
+  SearchActivity::Scope searching;  // narrows background work (BackgroundGate)
   std::optional<FanoutCreditScope> credit;
   {
     ReadFrameBinding binding({&req.readScope, &req.control});
