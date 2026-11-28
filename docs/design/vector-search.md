@@ -597,14 +597,15 @@ Routing uses column and overlay metadata before loading FAISS or rank-liveness
 state. A domain holding every live doc (a range or `exists` matching all of a
 segment) is the live set, since domains are live-filtered, so it routes as
 unfiltered: no selector without deletes, the rank-liveness bitmap with them,
-and unfiltered pricing. Single-valued eligibility counts are exact. Unfiltered multi-valued
-columns use upper bounds without a domain walk; IVF replaces their live-vector
-bound with the cached rank-liveness count. Filtered multi-valued counts sum
-value ranges for array domains or when the domain or its complement has at
-most 1024 docs. Larger bitset domains estimate vectors from eligible docs and
-average multiplicity. AUTO folds these domains in round one, obtaining the
-exact count before IVF sets selectivity and its stopping target. Cheap counts
-and rank-bitmap folds use the same doc-to-rank walk.
+and unfiltered pricing. Single-valued eligibility counts are exact.
+For unfiltered multi-valued columns, planning uses upper bounds from column
+and live-doc metadata. IVF slots use exact live-vector counts during execution.
+Filtered multi-valued counts sum value ranges for array domains or when the
+domain or its complement has at most 1024 docs. Larger bitset domains estimate
+vectors from eligible docs and average multiplicity. AUTO folds these domains in
+round one, obtaining the exact count before IVF sets selectivity and its
+stopping target. Cheap counts and rank-bitmap folds use the same doc-to-rank
+walk.
 
 `KnnPlanner` prices predicted work with one calibrated unit-cost table. Exact
 slots pay per scored dimension, per visited domain doc and per rank mapping.

@@ -5441,6 +5441,49 @@ TEST_F(KnnQueryTest, explicitNprobeUnderfillWarns) {
   EXPECT_EQ("field 'emb_v': returned 0 of k=3 docs; eligible_docs=52; nprobe_pinned=true", warnings[0].message);
 }
 
+TEST_F(KnnQueryTest, pinnedNprobeIgnoresEarlierRankLivenessBuild) {
+  ForceIvfGuard routing;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(32, 2, 2), 4);
+  for (std::string segment : {"a", "b"}) {
+    int count = segment == "a" ? 256 : 32;
+    for (int i = 0; i < count; i++)
+      h.index(flatdoc("id", segment + std::to_string(i), "segment_s", segment,
+          "emb_vs", std::vector<std::vector<float>>{{(float)i + 1, 0, 0, 0}}));
+    if (segment == "b") {
+      std::vector<std::vector<float>> values;
+      for (int i = 0; i < 4096; i++) values.push_back({(float)i + 1, 0, 0, 0});
+      h.index(flatdoc("id", "heavy", "segment_s", segment, "emb_vs", values));
+    }
+    h.commit({"*"});
+  }
+  h.deleteByIds({"heavy"}, UpdateMessage::COMMIT);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+
+  auto search = [&](std::string_view segment) {
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->collection("main").profile().topDocs("q");
+    configKnn(cur, "emb_vs", {0, 0, 0, 0}, 100, 4);
+    cur.limit(-1);
+    addMatchFilter(cur, "segment_s", segment);
+    req->execute(reader, false);
+    EXPECT_OK(req);
+    std::optional<double> reference;
+    if (req->ok() && req->responses.back()->proto.profile) {
+      for (const auto& op : req->responses.back()->proto.profile->ops)
+        for (const auto& piece : op.pieces)
+          if (auto n = profileNumber(piece, "reference_nlist")) reference = n;
+    }
+    EXPECT_TRUE(reference.has_value());
+    return std::pair(resultIds(*req), reference);
+  };
+  auto cold = search("a");
+  EXPECT_FALSE(search("b").first.empty());
+  EXPECT_EQ(cold, search("a"));
+}
+
 TEST_F(KnnQueryTest, profileReportsInitialNprobeAndDistinctLists) {
   ForceIvfGuard forceIvf;
   IvfTestGuard guard(/*minTraining=*/16);
