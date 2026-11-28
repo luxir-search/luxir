@@ -4,6 +4,7 @@
 #include "luxir/query/QueryPruning.h"
 
 #include <format>
+#include <utility>
 #include <stdexcept>
 
 #include "luxir/query/CatalogPredicates.h"
@@ -11,6 +12,7 @@
 #include "luxir/query/CatalogSummaryView.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/util/luxir_util.h"
 
 namespace luxir {
 
@@ -24,8 +26,16 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
 #ifndef NDEBUG
   ReadVerification::RootScope verify(query, planning, flags, multiplier, emptyWeight);
 #endif
-  auto* weight = emptyWeight ? pool.make<MatchNoDocsQuery::Weight>(*this, query, flags)
-                             : query.buildWeight(*this, flags, multiplier);
+  Query::Weight* weight;
+  if (emptyWeight) {
+    weight = pool.make<MatchNoDocsQuery::Weight>(*this, query, flags);
+  } else {
+    // A nested root's mask applies to its own weights; the outer one's again after.
+    auto outer = buildingRoot;
+    if (mask.prunesAny()) buildingRoot = {&planning, &mask};
+    auto restore = scope_guard([&]() noexcept { buildingRoot = outer; });
+    weight = query.buildWeight(*this, flags, multiplier);
+  }
   assert(!weight->needsPrepare() || mayPrepare);
   if (mask.prunesAny()) {
     weight->membership = &mask;

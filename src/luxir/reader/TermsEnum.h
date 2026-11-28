@@ -100,7 +100,7 @@ class TermsEnum {
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> packedBlockCounts{};
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> docFreqs{};
   std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> ttfCodes{};
-  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> posOffsets{};
+  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE + 1> posOffsets{};  // starts, then the block's end
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE * 2> pulsedValues{};
   bool statsDecoded = false;
   bool postingsDecoded = false;
@@ -122,12 +122,11 @@ class TermsEnum {
   // Cached offsets within termsIS for the current run.
   int64_t runTermsBase = 0;
   int64_t runTermsEnd = 0;
-  // The current run's postings streams, held on first use.
+  // The current run's docs, held on first use.
   InputStream runDocs;
-  InputStream runPositions;
   bool runDocsHeld = false;
-  bool runPositionsHeld = false;
   bool runDocsWhole = true;  // see termDocsPart()
+  bool runPositionsWhole = true;  // see positionsPart()
   // Blocks and term docs held one at a time so far. Past POINT_READS the
   // enum is looking up many terms, and holds the dictionary and each run's
   // docs whole instead, so its acquires stay bounded.
@@ -150,9 +149,12 @@ public:
   // seeking the term dictionary again.
   struct PostingsState {
     InputStream docIS;
-    InputStream posIS;
+    // The positions a consumer of them holds (positions()), null for none:
+    // a plain docs or freqs consumer acquires no positions.
+    SegmentCore* core = nullptr;
+    field_parts::Slice positionsPart;
     EncodedImpactFrontier termImpactFrontier;
-    // Offsets are relative to docIS and posIS, respectively.
+    // Offsets are relative to docIS and positionsPart, respectively.
     int64_t docsStart = 0;
     int64_t docsEnd = 0;
     int64_t posStart = 0;
@@ -164,6 +166,16 @@ public:
     int32_t pulsedPos = -1;
     bool hasFreqs = false;
     bool hasPositions = false;
+
+    /// The term's positions, positioned at its first: acquired by the first
+    /// call, held by the segment from then on.
+    InputStream positions() const {
+      if (!positionsPart) return {};
+      auto bytes = core->slice(positionsPart);
+      InputStream in(bytes.data(), bytes.data() + bytes.size());
+      in.seek(posStart);
+      return in;
+    }
   };
 
   // The decoded record and segment core must outlive the enum.
@@ -211,6 +223,10 @@ public:
   /// holds the dictionary and run docs whole.
   static constexpr int32_t POINT_READS = 8;
 
+  /// Whether the enum holds the dictionary whole: small, on a file with free
+  /// holds, past POINT_READS, or after a scan.
+  bool holdsDictionary() const noexcept { return dictionary != nullptr; }
+
   /// From now on, hold the dictionary and each run's docs whole, as an enum
   /// does past POINT_READS: for a reader ahead of many lookups.
   void readWhole() noexcept {
@@ -242,7 +258,8 @@ public:
 
   /// The postings parts postingsState() holds for the current term: none for
   /// a term with inline postings, else its docs (or the run's, when read
-  /// whole) and the run's positions.
+  /// whole). Positions are held only by a consumer of them: see
+  /// positionsPart().
   template <class Out>
   void postingsParts(Out&& out) {
     assert(ordInBlock >= 0);
@@ -251,7 +268,26 @@ public:
     uint64_t end = docsEnds[(size_t)ordInBlock];
     if (start == end) return;  // inline postings
     out(termDocsPart((uint64_t)locOfDocsForTermBlock + start, end - start));
-    if (FieldType::hasPositions(flags) && run->positions) out(run->positions);
+  }
+
+  /// The positions part a consumer of the current term's positions holds
+  /// (PostingsState::positions()): none for a term with inline postings or a
+  /// field without positions, the run's positions when they are read whole
+  /// (readsWhole()) or the segment holds them already, else only the term's
+  /// own range. A run spans up to
+  /// gigabytes of dictionary, so its positions are no part to hold for one
+  /// term; past POINT_READS an enum still holds each term's range alone.
+  field_parts::Slice positionsPart() {
+    assert(ordInBlock >= 0);
+    if (!FieldType::hasPositions(flags) || !run->positions) return {};
+    decodePostings();
+    uint64_t docsStart = ordInBlock == 0 ? 0 : docsEnds[(size_t)ordInBlock - 1];
+    if (docsStart == docsEnds[(size_t)ordInBlock]) return {};  // inline postings
+    if (runPositionsWhole) return run->positions;
+    auto start = (uint64_t)locOfPositionsForTermBlock + posOffsets[(size_t)ordInBlock];
+    auto end = (uint64_t)locOfPositionsForTermBlock + posOffsets[(size_t)ordInBlock + 1];
+    assert(end >= start);
+    return run->positions.subSlice(start, end - start);
   }
 
   /// sumDocFreq is a field-level stat:
@@ -525,13 +561,11 @@ public:
         state.docsStart = 0;
       }
       if (state.hasPositions) {
-        state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
-        if (!runPositionsHeld) {
-          runPositions = run->positions ? streamThrough(run->positions) : InputStream();
-          runPositionsHeld = true;
-        }
-        state.posIS = runPositions;
-        state.posIS.seek(state.posStart);
+        // Only located here: a consumer of positions holds them.
+        state.core = &segmentCore;
+        state.positionsPart = positionsPart();
+        state.posStart = runPositionsWhole
+            ? locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock] : 0;
       }
     }
     return state;
@@ -693,13 +727,14 @@ protected:
     }
 
     if (FieldType::hasPositions(flags)) {
+      // One offset per term, then the end of the block's positions.
       if (posOffRunLen == 0) {
-        std::fill_n(posOffsets.begin(), n, 0);
+        std::fill_n(posOffsets.begin(), n + 1, 0);
       } else {
         const char* p = posOffRun;
         const char* end = posOffRun + posOffRunLen;
         uint64_t posOffset = 0;
-        for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i <= n; i++) {
           posOffset += InputStream::readVlong(p, end);
           posOffsets[i] = posOffset;
         }
@@ -837,8 +872,11 @@ protected:
     runTermsBase = (int64_t)run->dictionaryStart;
     runTermsEnd = (int64_t)(hasNext ? (run + 1)->dictionaryStart : termData->dictionaryBytes);
     runDocsHeld = false;
-    runPositionsHeld = false;
     runDocsWhole = wholeReads || !run->docs || readsWhole(segmentCore, run->docs);
+    // Held already (a scan or another reader holds it), the whole run costs
+    // nothing more; the read-ahead asks the same, so hold keys match.
+    runPositionsWhole = !run->positions || readsWhole(segmentCore, run->positions)
+        || segmentCore.held(run->positions);
   }
 
   PackedTerm firstTermForNextBlock(int32_t nextBlock) const {

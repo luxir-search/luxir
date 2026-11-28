@@ -792,7 +792,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
     const auto state = en.postingsState();
     ASSERT_LT(state.docsStart, state.docsEnd);
     EXPECT_EQ(run.docs.bytes, (uint64_t)state.docIS.size());
-    EXPECT_EQ(run.positions.bytes, (uint64_t)state.posIS.size());
+    EXPECT_EQ(run.positions, state.positionsPart);  // small: read whole
     DocsPosEnum docs(en);
     PosEnum pos(docs);
     ASSERT_EQ(0, docs.nextDoc());

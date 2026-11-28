@@ -34,9 +34,12 @@ namespace api { struct SearchRequest; }
 ///     at most field_parts::WHOLE_READ_BYTES, or one a multi-term query
 ///     scans) goes in this round too.
 ///  2. The term block each lookup lands in.
-///  3. The postings of the terms found.
+///  3. The postings of the terms found: their docs, and the positions of
+///     the terms a phrase reads (only each term's own range, see
+///     TermsEnum::positionsPart()).
 ///  4. After planning: what the weights registered (PlannedRead), such as
-///     the norms of a scored field in the segments holding its term.
+///     the norms of a scored field in the segments holding its term, except
+///     where the root being built proves no match (its pruning mask).
 ///
 /// A round declares only parts the segment does not hold, so a part held
 /// already, or declared whole in an earlier round, merges rounds: a small
@@ -55,6 +58,7 @@ public:
       TERM,   // seeks `term`: routing data, its block, then its postings
       SCAN,   // enumerates terms (prefix, fuzzy, pattern): the whole dictionary
       ROUTE,  // seeks terms the walk does not know: the routing data only
+      BLOCK,  // a term range from `term`: routing data, then that term's block
     };
     Segment* segment;
     const DecodedFieldRecord* record;
@@ -62,6 +66,7 @@ public:
     std::string term;
     TermsEnum* terms = nullptr;  // built once the routing data is held
     bool many = false;  // one of many lookups on the field: holds it whole, as TermsEnum does
+    bool positions = false;  // the query reads the term's positions (a phrase)
     bool done = false;
     std::string_view field;  // the physical field name
   };

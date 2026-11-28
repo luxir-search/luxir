@@ -188,7 +188,7 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
     expectPart({offsets.location, record->termTrie().end().offset() - offsets.location.offset()}, ReadClass::METADATA);
     expectPart(terms.runs.front().docs);
     expectPart(record->normsValues(postings.maxDoc()));
-    if (FieldType::hasPositions(record->flags)) expectPart(terms.runs.front().positions);
+    // A match reads no positions, so it acquires none.
     for (int i = 0; i < 2; ++i) {
       auto req = localReq(h.getSearchEngine());
       req->topDocs().matchQuery(field, "needle").fields({"_score_"}).withStats();

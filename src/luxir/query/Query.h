@@ -337,6 +337,9 @@ struct PlannedRead {
   IndexReader* view;
   CachedFieldInfo* field;
   const CachedTermInfo* term;  // Only the segments holding the term; null for every segment.
+  // The segments the root being built proves empty are skipped: it reads
+  // nothing there. Null when it prunes none.
+  const SegmentMask* mask;
 };
 
 // Where the weights of one request register their PlannedReads. Weights are
@@ -359,6 +362,16 @@ public:
     return std::move(reads);
   }
 };
+
+// The pruning mask of the root weight this thread is building, with the
+// planning context it belongs to (Query::Context::createRootWeight sets it
+// while the root prunes any segment). A weight built on another thread, or
+// for another planning context, sees no mask and plans every segment.
+struct BuildingRoot {
+  const void* planning = nullptr;
+  const SegmentMask* mask = nullptr;
+};
+inline thread_local BuildingRoot buildingRoot;
 
 // NOTE: no virtual destructor, so subclasses of Query should be made trivially destructible
 // Scored TOP_k filter routing crossover, shared by the boolean window-mask
@@ -1714,7 +1727,9 @@ public:
 
     // Registers a part the weight being built will read; see PlannedRead.
     void planRead(PlannedRead::Kind kind, CachedFieldInfo& field, const CachedTermInfo* term = nullptr) {
-      if (planning.plannedReads) planning.plannedReads->add({kind, &topReader, &field, term});
+      if (!planning.plannedReads) return;
+      const SegmentMask* mask = buildingRoot.planning == &planning ? buildingRoot.mask : nullptr;
+      planning.plannedReads->add({kind, &topReader, &field, term, mask});
     }
 
     // return number of segments
