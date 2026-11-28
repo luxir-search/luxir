@@ -191,6 +191,13 @@ TEST(FieldRecordCodecTest, canonicalVlongStopsAtOverflow) {
   EXPECT_EQ(7, input.readByte());
 }
 
+TEST(FieldSliceTest, presence) {
+  auto header = Postings::LUXIR_HEADER.size();
+  EXPECT_FALSE(field_parts::Slice{});
+  EXPECT_TRUE((field_parts::Slice{{0, 0}, header}));  // File 0's header.
+  EXPECT_TRUE((field_parts::Slice{{0, header}, 0}));  // An empty part.
+}
+
 TEST(FieldRecordCodecTest, presentEmptySliceAtFileEnd) {
   RAMDir dir;
   PostingsWriter writer(dir, 1, 1, 1);
