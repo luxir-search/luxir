@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1063,6 +1064,14 @@ struct VectorDataset {
   std::vector<float> query(int32_t q) const { return row(nBase + q); }
 };
 
+std::vector<int32_t> shuffledDocIds(int64_t size, uint64_t seed) {
+  std::vector<int32_t> order((size_t)size);
+  std::iota(order.begin(), order.end(), 0);
+  SplitMix64 rng(seed);
+  for (int64_t i = size - 1; i > 0; i--) std::swap(order[(size_t)i], order[(size_t)rng.rint(i + 1)]);
+  return order;
+}
+
 // Fixed query anchors have exact distance-rank fields. Near/far range
 // filters therefore have real vector-space correlation and exact cardinality;
 // a shuffled rank field supplies the independent control. Rank fields and
@@ -1107,10 +1116,7 @@ struct FilteredVectorCorpus {
       }
     }
     randomRank.resize((size_t)size);
-    std::vector<int32_t> order((size_t)size);
-    for (int32_t i = 0; i < size; i++) order[(size_t)i] = i;
-    SplitMix64 rng(0x2468ace);
-    for (int64_t i = size - 1; i > 0; i--) std::swap(order[(size_t)i], order[(size_t)rng.rint(i + 1)]);
+    auto order = shuffledDocIds(size, 0x2468ace);
     for (int32_t i = 0; i < size; i++) randomRank[(size_t)order[(size_t)i]] = i;
     for (int q = 0; q < nq; q++) {
       queries.push_back(dataset ? dataset->query(q) : makeClusteredQuery(q, dims, clusters));
@@ -1163,13 +1169,13 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
     }
     IvfBenchGuard guard;
     helper.commit({"vec.bench_v"});
-    // Optional deletes, spread independently of vector position, exercise
-    // the rank-liveness paths. Exact truth below sees the same deletes.
+    // A separate permutation keeps deletes independent of the random filter.
     const char* deleteEnv = getenv("LUXIR_FILTERED_DELETE_PERMYRIAD");
     if (int deletes = deleteEnv ? std::stoi(deleteEnv) : 0; deletes > 0) {
       std::vector<std::string> ids;
-      for (int64_t i = 0; i < data.size; i++)
-        if (data.randomRank[(size_t)i] % 10000 < deletes) ids.push_back("d" + std::to_string(i));
+      auto order = shuffledDocIds(data.size, 0x13579bd);
+      for (int64_t rank = 0; rank < data.size; rank++)
+        if (rank % 10000 < deletes) ids.push_back("d" + std::to_string(order[(size_t)rank]));
       helper.deleteByIds(ids, UpdateMessage::COMMIT);
     }
     auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
