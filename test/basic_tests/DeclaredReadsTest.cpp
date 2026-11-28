@@ -7,6 +7,7 @@
 #include <format>
 #include <future>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "luxir/util/IoContext.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/QueryBuild.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -31,6 +33,12 @@ struct Deferral {
   std::condition_variable released;
   bool hold = false;         // batches and single acquires wait for release()
   std::atomic<uint64_t> batchesElsewhere{0};
+  std::set<std::pair<uint64_t, uint64_t>> batched;  // (offset, length) of each range acquired in a batch
+
+  bool wasBatched(field_parts::Slice part) {
+    std::lock_guard lock(mutex);
+    return batched.contains({part.location.offset(), part.bytes});
+  }
 
   void wait() {
     std::unique_lock lock(mutex);
@@ -67,6 +75,10 @@ public:
   }
   void acquireBatch(std::span<const ByteRange> ranges, AcquireDone done) noexcept override {
     deferral.batchesElsewhere.fetch_add(1);
+    {
+      std::lock_guard lock(deferral.mutex);
+      for (auto range : ranges) deferral.batched.emplace(range.offset, range.length);
+    }
     std::lock_guard lock(mutex);
     threads.emplace_back([this, requested = std::vector<ByteRange>(ranges.begin(), ranges.end()), done] {
       deferral.wait();
@@ -122,6 +134,10 @@ public:
 
 class DeclaredReadsTest : public ::testing::Test {
 protected:
+  void SetUp() override {
+    std::lock_guard lock(deferral.mutex);
+    deferral.batched.clear();
+  }
   void TearDown() override { deferral.set(false); }
 
   static void index(CollectionHelper& h, int segments) {
@@ -402,4 +418,32 @@ TEST_F(DeclaredReadsTest, simpleQueryAndTermRangeAreReadAhead) {
     (new (lower) api::Val())->kind = api::build::arenaStr(mr, "n");
     range.gte = lower;
   }), 1u);
+}
+
+// The norms a scorer plans to read are declared only where its root can
+// match: a range filter that prunes a segment declares none there. A phrase
+// plans its norms as a term does.
+TEST_F(DeclaredReadsTest, plannedNormsSkipPrunedSegmentsAndCoverPhrases) {
+  LuxirNode node(lazyConfig());
+  CollectionHelper h(node, "main");
+  ASSERT_TRUE(h.indexAll({flatdoc("id", "1", "n_i", 1, "body_w", "needle hay")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.indexAll({flatdoc("id", "2", "n_i", 100, "body_w", "needle hay")}, UpdateMessage::COMMIT).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  auto normsHeld = [&](size_t i) {
+    auto& segment = reader->segments()[i];
+    return segment.segmentCore().held(segment.postingsReader().fieldInfo("body_w")->normsValues(segment.maxDoc()));
+  };
+  search(h, [](OpCursor& q) {
+    auto& mr = q.withStats().mr();
+    qb::setQuery(q, qb::boolean(mr, {qb::match(mr, "body_w", "needle")}, {}, {},
+                                {qb::range(mr, "n_i", qb::valI64(mr, 50), nullptr, nullptr, nullptr)}));
+  });
+  EXPECT_FALSE(normsHeld(0));  // n_i 1: the filter prunes it
+  EXPECT_TRUE(normsHeld(1));
+
+  // Declared parts are acquired in batches, on-demand ones one at a time.
+  search(h, [](OpCursor& q) { q.phraseQuery("body_w", {"needle", "hay"}).withStats(); });
+  auto& segment = reader->segments()[0];
+  EXPECT_TRUE(deferral.wasBatched(segment.postingsReader().fieldInfo("body_w")->normsValues(segment.maxDoc())));
 }

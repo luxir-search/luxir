@@ -406,7 +406,15 @@ public:
         simScorer = context.pool.make<Similarity::BM25Scorer>(
             multiplier, similarity.k1, similarity.b, idf, avgdl, hasNorms);
       }
-      if (simScorer != nullptr && hasNorms) useNormTables(context);
+      if (simScorer != nullptr && hasNorms) {
+        useNormTables(context);
+        // Each field's norms, where one of its terms is.
+        for (size_t i = 0; i < query.terms.size(); i++) {
+          if (termInfos[i] != nullptr) {
+            context.planRead(PlannedRead::Kind::NORMS, *fieldInfos[query.terms[i].field], termInfos[i]);
+          }
+        }
+      }
     }
 
     const Similarity::TermStats& getTermStats() const { return termStats; }

@@ -370,6 +370,7 @@ void DeclaredReads::declarePlanned(const PlannedRead& read, Round& round) {
   auto segments = read.view->segments();
   for (size_t i = 0; i < segments.size(); ++i) {
     if (read.term && (i >= read.term->postingsStates.size() || !read.term->postingsStates[i])) continue;
+    if (read.mask && !read.mask->test(i)) continue;  // the root reads nothing there
     const auto* record = read.field->segInfos.at(i);
     if (!record) continue;
     switch (read.kind) {

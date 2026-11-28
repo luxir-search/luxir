@@ -35,7 +35,8 @@ namespace api { struct SearchRequest; }
 ///     the terms a phrase reads (only each term's own range, see
 ///     TermsEnum::positionsPart()).
 ///  4. After planning: what the weights registered (PlannedRead), such as
-///     the norms of a scored field in the segments holding its term.
+///     the norms of a scored field in the segments holding its term, except
+///     where the root being built proves no match (its pruning mask).
 ///
 /// A round declares only parts the segment does not hold, so a part held
 /// already, or declared whole in an earlier round, merges rounds: a small

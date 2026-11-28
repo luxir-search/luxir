@@ -240,7 +240,9 @@ than one acquire per part per segment:
   positions of the terms of a phrase of two terms or more). A part already
   held, or
   declared whole, merges rounds. After planning, the weights' registered reads
-  (the norms of a scored field where its term was found) go in one more round.
+  (the norms of a scored field where its term was found, for terms, phrases
+  and combined fields) go in one more round, except in segments the root
+  query's pruning mask proves empty.
   Each round is one batch per segment file (`SegmentCore::acquireParts`),
   issued together across segments.
 - No search worker waits for a round on a dispatched request: the request

@@ -337,6 +337,9 @@ struct PlannedRead {
   IndexReader* view;
   CachedFieldInfo* field;
   const CachedTermInfo* term;  // Only the segments holding the term; null for every segment.
+  // The segments the root being built proves empty are skipped: it reads
+  // nothing there. Null when it prunes none.
+  const SegmentMask* mask;
 };
 
 // Where the weights of one request register their PlannedReads. Weights are
@@ -1366,6 +1369,9 @@ public:
     // Where weights register the parts they will read, when the search
     // acquires them ahead (DeclaredReads); null otherwise.
     PlannedReads* plannedReads = nullptr;
+    // The membership of the root weight being built, while it prunes any
+    // segment: what its weights plan to read is skipped where it is empty.
+    const SegmentMask* rootMask = nullptr;
     // The pinned view's request-owned cache slot, populated by the first Context.
     std::optional<TermFactsCache>* sharedTermFacts = nullptr;
 
@@ -1712,7 +1718,7 @@ public:
 
     // Registers a part the weight being built will read; see PlannedRead.
     void planRead(PlannedRead::Kind kind, CachedFieldInfo& field, const CachedTermInfo* term = nullptr) {
-      if (planning.plannedReads) planning.plannedReads->add({kind, &topReader, &field, term});
+      if (planning.plannedReads) planning.plannedReads->add({kind, &topReader, &field, term, planning.rootMask});
     }
 
     // return number of segments
