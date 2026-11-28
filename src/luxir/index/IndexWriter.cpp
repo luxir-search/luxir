@@ -1842,7 +1842,14 @@ void IndexWriter::deferCommitWithin(int64_t withinMs, uint64_t updateVersion) {
     // after each commit arms the timer and every later one is just this
     // writer-local lock + compare.
     const bool tightened = !autoCommitPending || due < autoCommitDeadline;
-    if (tightened) autoCommitDeadline = due;
+    if (tightened) {
+      autoCommitDeadline = due;
+    } else if (autoCommitDeadline <= now && due < autoCommitLateDeadline) {
+      // The pending deadline already passed: the commit answering it may be
+      // past graph entry and not cover this update.  Keep this window for
+      // when that commit publishes.
+      autoCommitLateDeadline = due;
+    }
     autoCommitPending = true;
     autoCommitMaxVersion = updateVersion;  // monotonic: only the serial entry node calls this
     arm = tightened && !autoCommitInFlight;
@@ -1861,11 +1868,18 @@ void IndexWriter::deferCommitWithin(int64_t withinMs, uint64_t updateVersion) {
 // still covered by its own timer.
 void IndexWriter::deferredCommitPublished(uint64_t highestUpdateVersion) {
   const std::lock_guard<std::mutex> lock(autoCommitMutex);
-  if (autoCommitPending && autoCommitMaxVersion <= highestUpdateVersion) {
+  autoCommitPublished = true;
+  if (!autoCommitPending) return;
+  if (autoCommitMaxVersion <= highestUpdateVersion) {
     autoCommitPending = false;
     // The slot may still fire at the stale deadline; the callback no-ops on
     // !autoCommitPending.
+  } else if (autoCommitLateDeadline != DeadlineScheduler::Clock::time_point::max()) {
+    // Updates after this commit keep their own windows, not the answered
+    // deadline (which autoCommitFinished would take for a failed commit).
+    autoCommitDeadline = autoCommitLateDeadline;
   }
+  autoCommitLateDeadline = DeadlineScheduler::Clock::time_point::max();
 }
 
 // Runs on the DeadlineScheduler thread.
@@ -1878,6 +1892,7 @@ void IndexWriter::autoCommitTimerFired() {
       rearm = autoCommitDeadline;  // spurious early fire (stale tighter arm)
     } else {
       autoCommitInFlight = true;
+      autoCommitPublished = false;
     }
   }
   if (rearm != DeadlineScheduler::Clock::time_point{}) {
@@ -1909,12 +1924,15 @@ void IndexWriter::autoCommitFinished() {
     const std::lock_guard<std::mutex> lock(autoCommitMutex);
     autoCommitInFlight = false;
     // Pending here means either new deadline data arrived while this commit ran
-    // (future deadline - resume its timer exactly), or the commit FAILED and
-    // publication never cleared it (deadline now stale - floor the retry so a
-    // persistently failing commit pipeline is paced, not spun).
+    // (publication moved the deadline to its window, which may already have
+    // passed - resume its timer exactly, firing at once if due), or the commit
+    // FAILED and publication never cleared it (deadline now stale - floor the
+    // retry so a persistently failing commit pipeline is paced, not spun).
     if (autoCommitPending && !isClosed()) {
       const auto now = DeadlineScheduler::Clock::now();
-      if (autoCommitDeadline <= now) autoCommitDeadline = now + std::chrono::seconds(1);
+      if (autoCommitDeadline <= now && !autoCommitPublished) {
+        autoCommitDeadline = now + std::chrono::seconds(1);
+      }
       arm = true;
       due = autoCommitDeadline;
     }
