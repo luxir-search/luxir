@@ -133,6 +133,16 @@ struct IndexConfig {
   int64_t max_ram_mb = -1;
   int64_t pressure_flush_floor_mb = 4;           // min idle-inverter size to shed when over the shared cap
   int merge_factor = 10;
+  // Threads a vector index build or a merge may use while searches are
+  // running (its own thread included); with no search in the last 250 ms it
+  // uses every worker. 0 = auto: half of server.workers, at least 1. -1 =
+  // never narrowed. See BackgroundGate.
+  int background_threads = 0;
+  int resolveBackgroundThreads(int workers) const {
+    if (background_threads < 0) return 0;
+    if (background_threads > 0) return background_threads;
+    return std::max(1, workers / 2);
+  }
   // The membership filter flushes and merges write over each segment's ids
   // (reader/IdFilter.h): none, bloom, fuse8 or fuse16. Each segment records its
   // own choice, so changing it needs no reindex and merges move segments to it.

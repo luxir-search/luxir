@@ -840,6 +840,23 @@ workers.
 ./luxir --server.workers=2
 ```
 
+Searches run ahead of indexing for idle workers, but a vector index build
+(IVF training and encoding) or a merge spreads over every worker, and its tasks
+keep their threads until they finish. While searches are running,
+`--indexing.background-threads` caps the threads such a job uses, its own
+included; helpers past the cap leave at their next unit of work (a slice of
+rows, a merge batch) and hand their workers back to the searches. Once no
+search has run for 250 ms the job widens to every worker again, so an
+ingest-only node builds and merges at full speed. The default (`0`) is half of
+`--server.workers`, at least one; `-1` never narrows. Every job always keeps
+its own thread, so concurrent jobs in several collections can together exceed
+the cap by one thread each. A narrowed build or merge takes longer: it trades
+build time for search latency.
+
+```bash
+./luxir --indexing.background-threads=2
+```
+
 HTTP searches with `max_parallel: 0` (the default) start on the receiving
 connection thread and adaptively use idle cores after earning work credit.
 `1` runs serially on an arena worker, keeping an expensive query off its
