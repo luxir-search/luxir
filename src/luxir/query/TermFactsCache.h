@@ -31,7 +31,10 @@ struct CachedTermInfo {
   // Scored ordinary terms can reuse this view-wide, unit-boost scorer.
   Similarity::BM25Scorer* simScorer = nullptr;
   // Empty for a miss or an unresolved declaration. Nonempty states include
-  // stats, docs and any positions physically present in each segment.
+  // stats, docs and any positions physically present in each segment. They
+  // are captured from the term block: a scorer acquires the docs (and a
+  // positions consumer the positions) when it reads them, so statistics over
+  // the whole view read no postings.
   std::span<const TermsEnum::PostingsState*> postingsStates = {};
   // Requested products remain meaningful even after resolution or a miss.
   uint8_t requested = 0;
@@ -188,14 +191,15 @@ public:
       auto postingsStates = pool.make_span<const TermsEnum::PostingsState*>(numSegs);
       for (size_t i = 0; i < numSegs; ++i) {
         // Statistics cover the whole view. Only a proof about this term's
-        // absence can skip a segment, regardless of the root's other predicates.
+        // absence can skip a segment's seek, regardless of the root's other
+        // predicates; the seek reads the term block, never the postings.
         auto* termsEnum = cachedFieldInfo.termsEnums[i];
         if (!termsEnum || termAbsent(cachedFieldInfo, i, term) || !termsEnum->seek(term)) {
           postingsStates[i] = nullptr;
           continue;
         }
         found = true;
-        auto* state = pool.make<TermsEnum::PostingsState>(termsEnum->postingsState());
+        auto* state = pool.make<TermsEnum::PostingsState>(termsEnum->postingsState(false));
         postingsStates[i] = state;
         result.termStats.docFreq += state->docFreq;
         result.termStats.totalTermFreq += state->totalTermFreq;

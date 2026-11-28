@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "luxir/api/build.h"
+#include "luxir/query/TermFactsCache.h"
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/store/DelegatingDirectory.h"
@@ -603,4 +604,32 @@ TEST_F(DeclaredReadsTest, termSetPointLookupsMatchTheDictionary) {
     if (rng() % 2) candidates.push_back("~~");
     trial(candidates);
   }
+}
+
+// A term's statistics come from its blocks: they hold no postings in any
+// segment, and a docs enum acquires its segment's docs when it is built.
+TEST_F(DeclaredReadsTest, termStatisticsHoldNoPostings) {
+  LuxirNode node(lazyConfig());
+  CollectionHelper h(node, "main");
+  index(h, 2);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  auto docsHeld = [&](IndexReader::Segment& segment) {
+    const auto* record = segment.postingsReader().fieldInfo("body_w");
+    return segment.segmentCore().held(record->terms()->runs.front().docs);
+  };
+  MemPool pool;
+  TermFactsCache cache(pool, *reader);
+  auto* field = cache.getCachedFieldInfo("body_w");
+  ASSERT_NE(nullptr, field);
+  auto* term = cache.getCachedTerminfo(*field, "hay");
+  ASSERT_NE(nullptr, term);
+  EXPECT_EQ(4, term->termStats.docFreq);
+  for (auto& segment : reader->segments()) EXPECT_FALSE(docsHeld(segment)) << segment.ord;
+  auto& segment = reader->segments()[1];
+  auto* docs = term->useDocsEnum<DocsEnumTier::DOCS>(pool, segment);
+  ASSERT_NE(nullptr, docs);
+  EXPECT_NE(DocsOnlyEnum::END, docs->advance(0));
+  EXPECT_TRUE(docsHeld(segment));
+  EXPECT_FALSE(docsHeld(reader->segments()[0]));
 }

@@ -175,13 +175,13 @@ protected:
   }
 
   explicit DocsEnumMeta(const TermsEnum::PostingsState& state)
-      : docIS(state.docIS), hasFreqs(state.hasFreqs),
+      : docIS(state.docs()), hasFreqs(state.hasFreqs),
         hasPositions(state.hasPositions), hasNorms(state.hasPositions),
         docfreq(state.docFreq), ttf(state.totalTermFreq),
-        docsSize(state.docsEnd - state.docsStart), startOfDocs(state.docsStart),
-        endOfDocs(state.docsEnd),
-        termImpactFrontierPtr(state.termImpactFrontier.ptr),
-        termImpactFrontierLen(state.termImpactFrontier.len),
+        docsSize(state.docsEnd - state.docsStart), startOfDocs(state.docsBegin()),
+        endOfDocs(state.docsBegin() + docsSize),
+        termImpactFrontierPtr(state.termImpactFrontierPtr),
+        termImpactFrontierLen(state.termImpactFrontierLen),
         termPackedBlocks(state.packedBlockCount) {
     assert(endOfDocs >= startOfDocs);
     if (docsSize != 0) {
@@ -3629,7 +3629,7 @@ public:
     }
     // One StreamVByte tail: [group header][L0 header][keys][data], docs d1
     // coded from base 0, so the first coded value is the first doc.
-    InputStream is = state.docIS;
+    InputStream is = state.docs();
     auto groupHeaderLen = is.readVint();
     is.skip(groupHeaderLen);
     auto headerLen = is.readVint();
