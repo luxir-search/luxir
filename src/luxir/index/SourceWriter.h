@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -81,21 +82,40 @@ public:
 
   // Bytes held: the compressed blocks plus the writer's pending records and
   // scratch buffers, whose capacity stays after a block is sealed.
-  size_t ramBytes() const { return sink.bytes.capacity() + writer->pendingBytes(); }
+  size_t ramBytes() const { return sink.capacity() + writer->pendingBytes(); }
 
   // Writes the file as the source file `name`.  The writer is spent afterwards.
   source::Header flush(Directory& dir, const std::string& name, FileDescriptor& descriptor) {
     writer->finish();
-    SourceFileSink file(dir, name, sink.bytes.size());
-    file.write(sink.bytes.data(), sink.bytes.size());
+    SourceFileSink file(dir, name, sink.size());
+    for (const auto& block : sink.blocks) file.write(block.data(), block.size());
     descriptor = file.finish();
     return writer->header();
   }
 
 private:
+  // Fixed-size blocks, not one growing string: a segment's compressed sources
+  // reach gigabytes, and doubling a string that large copies all of it and
+  // briefly holds both copies, outside what the inverter has reserved.
   struct BytesSink final : source::Sink {
-    std::string bytes;
-    void write(const char* data, size_t len) override { bytes.append(data, len); }
+    static constexpr size_t BLOCK_BYTES = 4 << 20;
+    std::vector<std::string> blocks;
+    void write(const char* data, size_t len) override {
+      while (len > 0) {
+        if (blocks.empty() || blocks.back().size() == BLOCK_BYTES) {
+          blocks.emplace_back().reserve(BLOCK_BYTES);
+        }
+        auto& block = blocks.back();
+        size_t n = std::min(len, BLOCK_BYTES - block.size());
+        block.append(data, n);
+        data += n;
+        len -= n;
+      }
+    }
+    size_t size() const {
+      return blocks.empty() ? 0 : (blocks.size() - 1) * BLOCK_BYTES + blocks.back().size();
+    }
+    size_t capacity() const { return blocks.size() * BLOCK_BYTES; }
   };
   BytesSink sink;
   std::shared_ptr<const StoredCompressionDictionary> dictionary;  // outlives the writer, which uses its CDict
