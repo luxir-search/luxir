@@ -3,6 +3,7 @@
 
 #include "DeclaredReads.h"
 
+#include <algorithm>
 #include <map>
 #include <memory_resource>
 #include <set>
@@ -153,6 +154,7 @@ class TermWalk {
   // routes those.
   void visit(const api::AnyOfQuery& q) {
     if (!q.values) return;
+    size_t first = out.size();
     bool other = false;
     auto value = [&](const api::Val& v) {
       if (auto* string = std::get_if<std::string_view>(&v.kind)) terms(q.field, *string);
@@ -165,6 +167,10 @@ class TermWalk {
     } else {
       value(*q.values);
     }
+    // The parser looks each distinct term up once, so the many rule counts it once.
+    std::sort(out.begin() + (ptrdiff_t)first, out.end(), [](const Found& a, const Found& b) { return a.term < b.term; });
+    out.erase(std::unique(out.begin() + (ptrdiff_t)first, out.end(),
+                          [](const Found& a, const Found& b) { return a.term == b.term; }), out.end());
     if (other) lookup(q.field, Mode::ROUTE);
   }
   void visit(const api::PrefixQuery& q) {
@@ -198,6 +204,8 @@ class TermWalk {
   void visit(const api::SimpleQuery& q) {
     if (q.fields.empty()) return;
     try {
+      // The parser uses the coerce context only to validate DATE field:value
+      // arms, which look up no dictionary; the default one is enough here.
       SimpleQueryOptions options{CoerceContext{}};
       options.fields = q.fields;
       options.schema = const_cast<Schema*>(&schema);  // read only: the snapshot is immutable
