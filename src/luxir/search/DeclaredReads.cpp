@@ -8,6 +8,8 @@
 #include <tuple>
 
 #include "luxir/analysis/Analyzer.h"
+#include "luxir/query/CatalogPredicates.h"
+#include "luxir/query/QueryPruning.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/ValCoerce.h"
@@ -21,7 +23,8 @@ namespace {
 using Mode = DeclaredReads::Lookup::Mode;
 
 // A lookup the walk found: the field, how it looks up, the term it seeks
-// (TERM), and whether the query reads the term's positions.
+// (TERM) or the prefix it scans (SCAN, empty when unknown), and whether the
+// query reads the term's positions.
 struct Found {
   std::string_view field;
   Mode mode;
@@ -81,12 +84,31 @@ class TermWalk {
     }
   }
 
-  void lookup(std::string_view field, Mode mode) {
+  void lookup(std::string_view field, Mode mode, std::string term = {}) {
     auto* type = schema.getFieldTypePtr(field);
     if (type && (type->type() == FieldType::TEXT || type->type() == FieldType::STRING
                  || type->type() == FieldType::ID)) {
-      out.push_back({field, mode, std::string()});
+      out.push_back({field, mode, std::move(term)});
     }
+  }
+
+  // A literal folded as the parser folds one it does not tokenize
+  // (QueryBuilder::normalizeLiteral): the field's chain normalizes it, ID
+  // keeps it verbatim.
+  std::optional<std::string> literal(std::string_view field, std::string_view text) {
+    auto* type = schema.getFieldTypePtr(field);
+    if (!type) return std::nullopt;
+    std::string folded(text);
+    if (type->type() == FieldType::TEXT) {
+      auto& textType = static_cast<TextFieldType&>(*type);
+      if (!textType.analyzer_) return std::nullopt;
+      textType.analyzer_->createChain()->normalizeTerm(folded);
+    } else if (auto* string = dynamic_cast<StrFieldType*>(type)) {
+      string->normalize(folded);
+    } else if (type->type() != FieldType::ID) {
+      return std::nullopt;
+    }
+    return folded;
   }
 
   static std::optional<std::string_view> text(const api::Val* value) {
@@ -123,7 +145,16 @@ class TermWalk {
     }
   }
   void visit(const api::AnyOfQuery& q) { lookup(q.field, Mode::ROUTE); }
-  void visit(const api::PrefixQuery& q) { lookup(q.field, Mode::SCAN); }
+  void visit(const api::PrefixQuery& q) {
+    // The prefix the query keeps, fitted, bounds the scan by the dictionary
+    // bounds; a case-insensitive prefix expands to variants, so it does not.
+    std::string prefix;
+    auto* type = schema.getFieldTypePtr(q.field);
+    if (auto folded = q.case_insensitive || !type ? std::nullopt : literal(q.field, q.prefix)) {
+      prefix = PackedTerm::fitPrefix(type->longTerms, *folded);
+    }
+    lookup(q.field, Mode::SCAN, std::move(prefix));
+  }
   void visit(const api::FuzzyQuery& q) { lookup(q.field, Mode::SCAN); }
   void visit(const api::WildcardQuery& q) { lookup(q.field, Mode::SCAN); }
   void visit(const api::RegexQuery& q) { lookup(q.field, Mode::SCAN); }
@@ -213,6 +244,13 @@ DeclaredReads::DeclaredReads(IndexReader& reader, const Schema& schema, const ap
     for (size_t i = 0; i < segments.size(); ++i) {
       const auto* record = present.at(i);
       if (!record || !record->terms()) continue;
+      // A segment whose dictionary bounds prove the term (or every term with
+      // the prefix) absent is not read, as TermFactsCache::termAbsent skips it.
+      if (!QueryPruning::disableForTests) {
+        if (lookup.mode == Mode::TERM && proof::recordExcludesTerm(record, lookup.term)) continue;
+        const auto* bounds = record->dictionaryBounds();
+        if (lookup.mode == Mode::SCAN && bounds && proof::boundsExcludePrefix(*bounds, lookup.term)) continue;
+      }
       lookups.push_back({&segments[i], record, lookup.mode, lookup.term});
       lookups.back().positions = lookup.positions;
     }

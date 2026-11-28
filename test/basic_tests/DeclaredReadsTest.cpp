@@ -4,11 +4,13 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <format>
 #include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
 
+#include "luxir/api/build.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/StorageRegistry.h"
@@ -312,4 +314,26 @@ TEST_F(DeclaredReadsTest, positionsHeldOnlyByPhrasesAndOnlyTheTermsRange) {
   EXPECT_TRUE(core.held(alpha));
   EXPECT_TRUE(core.held(beta));
   EXPECT_FALSE(core.held(runPositions));
+}
+
+// A segment whose dictionary bounds exclude the term, or every term with the
+// prefix, is not read ahead: not even its routing data.
+TEST_F(DeclaredReadsTest, boundsExcludingTheTermDeclareNothing) {
+  LuxirNode node(lazyConfig());
+  CollectionHelper h(node, "main");
+  ASSERT_TRUE(h.indexAll({flatdoc("id", "1", "body_w", "apple banana")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.indexAll({flatdoc("id", "2", "body_w", "yak zebra")}, UpdateMessage::COMMIT).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  auto routing = [&](size_t segment) {
+    auto& seg = reader->segments()[segment];
+    return seg.segmentCore().held(TermsEnum::navigationPart(*seg.postingsReader().fieldInfo("body_w")));
+  };
+  const auto* first = reader->segments()[0].postingsReader().fieldInfo("body_w");
+  ASSERT_TRUE(first && first->dictionaryBounds());
+  size_t fruit = std::string_view(first->dictionaryBounds()->lower) == "apple" ? 0 : 1;
+  search(h, [](OpCursor& q) { q.matchQuery("body_w", "zebra").withStats(); });
+  search(h, [](OpCursor& q) { q.prefixQuery("body_w", "ze").withStats(); });
+  EXPECT_TRUE(routing(1 - fruit));
+  EXPECT_FALSE(routing(fruit));
 }

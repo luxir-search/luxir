@@ -229,7 +229,9 @@ than one acquire per part per segment:
   and term docs), which then holds each run's docs whole too, so looking up
   many terms (an id batch, a term set) stays a bounded number of acquires.
 - Before parse, a search walks its request for the term lookups parsing will
-  make, in every segment, and acquires their parts in up to three rounds:
+  make, in every segment whose catalog does not prove them empty (dictionary
+  bounds that exclude the term, or every term with a prefix, as in
+  query-time pruning below), and acquires their parts in up to three rounds:
   routing data and live docs, blocks, postings (with the positions of the
   terms of a phrase of two terms or more). A part already held, or
   declared whole, merges rounds. After planning, the weights' registered reads
