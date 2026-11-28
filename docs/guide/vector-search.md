@@ -993,6 +993,15 @@ exhausted. Widening projects from observed yield instead of adding one list at
 a time. These are effort heuristics; approximate candidate selection can still
 miss neighbors even when every list is scanned.
 
+When a document-mode kNN returns fewer than `k` documents although more
+eligible documents exist, the response includes a warning with code
+`knn_underfill`. Its message reports the field, the returned count, `k`, the
+eligible document count, and `nprobe_pinned`: `true` means an explicit `nprobe`
+capped the breadth and disabled exact completion. Bounded search can still
+rescan covered lists for more candidates. Raise `nprobe` or leave it adaptive
+to search more lists. Hits removed by `similarity` do not trigger the warning.
+When a kNN query serves as a cached filter, cache hits do not repeat the warning.
+
 ### Scoring
 
 L2 scores are `1 / (1 + squared_distance)`. Inner product scores are the dot

@@ -7,7 +7,6 @@
 #include <faiss/IndexIVF.h>
 #include <faiss/impl/ResultHandler.h>
 #include <faiss/MetricType.h>
-#include <faiss/impl/IDSelector.h>
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/RaBitQUtils.h>
 #include <faiss/utils/distances.h>
@@ -95,12 +94,9 @@ namespace luxir {
 /// eligibility predicate: per the PrepareContext contract it is already
 /// live-filtered (liveDocs intersected with any enclosing filter clauses),
 /// and a null domain means no deletes and no filters.  The column engine
-/// checks it directly while scanning docs.  FAISS aux engines pick the
-/// cheapest selector per segment: none when the domain is null, a cached
-/// rank-space liveness
-/// bitmap when the domain is exactly liveDocs (built once per liveDocs
-/// generation, shared across queries), or a resolve-based IDSelector for
-/// per-query filtered domains.
+/// checks it directly while scanning docs. IVF scans use a cached rank-space
+/// liveness bitmap for liveDocs, and either resolve ranks or probe a folded
+/// rank bitmap for a filtered domain. A null domain needs no eligibility test.
 ///
 /// Multi-valued vector fields are supported via the segment's persisted
 /// valueRank->docId column (VectorReader::docForVectorRank).  The exact column
@@ -243,22 +239,20 @@ public:
     const auto& docs = vr.strColReader().docsReader();
     if (docs.noRows()) return {0, 0, unfiltered};
     const auto* bitmap = docs.bitset();
-    if (!vr.multiValued() && (docs.allRows() || domain->type == DocSet::BITSET)) {
-      int64_t count = bitmap
-          ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
-      return {count, count, unfiltered};
+    bool walk = vr.multiValued()
+        ? !unfiltered && (domain->type == DocSet::ARRAY
+            || std::min<int64_t>(domain->card(), maxDoc - domain->card()) <= 1024)
+        : bitmap && domain->type == DocSet::ARRAY;
+    if (walk) {
+      VectorSearchWork work;
+      return walkDomainRanges(vr, *domain, maxDoc, work, [](int64_t, int64_t, bool) {});
     }
-    if (unfiltered) return {std::min<int64_t>(vr.docsWithField(), live->numLive()), vr.numVectors()};
-    if (vr.multiValued() && domain->type != DocSet::ARRAY
-        && std::min<int64_t>(domain->card(), maxDoc - domain->card()) > 1024) {
-      int64_t count = bitmap
-          ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
-      return {count, count * vr.numVectors() / vr.docsWithField(), false, true};
-    }
-    VectorSearchWork work;
-    auto counts = walkDomainRanges(vr, *domain, maxDoc, work, [](int64_t, int64_t, bool) {});
-    counts.unfiltered = unfiltered;
-    return counts;
+
+    int64_t count = bitmap
+        ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
+    if (!vr.multiValued()) return {count, count, unfiltered};
+    if (unfiltered) return {count, vr.numVectors()};
+    return {count, count * vr.numVectors() / vr.docsWithField(), false, true};
   }
 
   // A row in the presence bitmap has at least one vector. The domain is live-filtered.
@@ -266,8 +260,8 @@ public:
     if (!domain) return vr.numVectors() > 0;
     const auto& docs = vr.strColReader().docsReader();
     const auto* bitmap = docs.bitset();
-    // Without a bitmap every row has a vector; assume so for any other shape too.
-    if (!bitmap) return !docs.allRows() || domain->card() > 0;
+    // Without a bitmap either every row has a vector or none does.
+    if (!bitmap) return docs.allRows() && domain->card() > 0;
     if (domain->type == DocSet::BITSET) {
       return bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) > 0;
     }
@@ -1086,10 +1080,19 @@ public:
           binding.owners = query.relation->mapper(i);
         }
       }
-      std::span<DocSet* const> sourceDomain = [&]() -> std::span<DocSet* const> {
-        if constexpr (Owned) return domains;
-        else return ctx.domainPerSeg;
-      }();
+      if constexpr (!Owned) if (!ctx.domainPerSeg.empty()) {
+        // A domain is live-filtered (Query.h), so one holding every live
+        // doc is the live set itself: a filter on a dense field's exists,
+        // a range over every doc. Route it as unfiltered (rank-live bitmap
+        // or no selector, unfiltered pricing) rather than as a filter.
+        domains.assign(ctx.domainPerSeg.begin(), ctx.domainPerSeg.end());
+        for (size_t i = 0; i < numSegs; i++) {
+          auto& seg = reader.segments()[i];
+          DocSet*& domain = domains[i];
+          if (domain && domain != seg.liveDocSet() && domain->card() == seg.numLive()) domain = seg.liveDocSet();
+        }
+      }
+      std::span<DocSet* const> sourceDomain = domains;
       std::vector<int64_t> segVectorCounts(numSegs, 0);
       std::vector<int64_t> segLiveVectorCounts(numSegs, 0);
       std::vector<SegmentEligibility> eligibilityPerSeg(numSegs);
@@ -1174,7 +1177,7 @@ public:
               input.domain = binding.unitDomain != nullptr;
               input.deletes = owner.mayHaveDeletes();
             } else {
-              DocSet* domain = ctx.domainPerSeg.empty() ? nullptr : ctx.domainPerSeg[i];
+              DocSet* domain = sourceDomain.empty() ? nullptr : sourceDomain[i];
               eligible = countEligible(vr, domain, seg.liveDocs(), seg.maxDoc());
               segLiveVectorCounts[i] = eligible.unfiltered && !vr.multiValued()
                   ? eligible.eligibleVectors : liveVectorUpperBound(seg, vr);
@@ -1459,6 +1462,10 @@ public:
       rankEligibility.reserve(numSegs);
       for (size_t i = 0; i < numSegs; i++) rankEligibility.emplace_back(&rankMemory);
       std::vector<std::span<const uint8_t>> eligibleSpans(numSegs);
+      // Completion compares against exact work at the folded count once a
+      // multi-valued estimate is replaced by the exact eligible-vector count.
+      std::vector<double> exactCosts(numSegs);
+      for (size_t i = 0; i < numSegs; i++) exactCosts[i] = plan.prices[i].exactCost;
       auto foldDomainAt = [&](size_t i) {
         auto& ranks = rankEligibility[i];
         if (!ranks.bits.empty()) return;
@@ -1474,6 +1481,12 @@ public:
         } else {
           ranks.original = foldDomain(vr, *domain, seg.maxDoc(), ranks.owned, workBySeg[i]);
           ranks.bits = ranks.owned;
+          if (planSegments[i].vectorsEstimated) {
+            auto exact = planSegments[i];
+            exact.eligibleVectors = ranks.original;
+            exact.vectorsEstimated = false;
+            exactCosts[i] = KnnPlanner::price(exact, planRequest, tuning.plannerCosts).exactCost;
+          }
         }
         ranks.remaining = ranks.original;
         eligibleSpans[i] = ranks.bits;
@@ -1599,7 +1612,7 @@ public:
               && (input.unfiltered || KnnPlanner::borrowDomain(input)))
             marginal += ((input.vectors + 63) / 64) * tuning.plannerCosts.units[KnnPlanner::FOLD_WORD];
           double cumulative = tuning.plannerCosts.price(KnnPlanner::actualWork(input, spent));
-          double exact = plan.prices[i].exactCost;
+          double exact = exactCosts[i];
           if (!force && cumulative + marginal <= exact) continue;
           completions.push_back({(int32_t)i, roundNumber, force ? "forced" : marginal > exact ? "marginal" : "cumulative",
               exact, marginal, cumulative, spent.physicalEntries, spent.ivfRounds});
@@ -1932,6 +1945,11 @@ public:
               "field '{}': returned {} of k={} groups; candidates_exhausted={}",
               query.field, docHits.size(), kDocs, candidatesExhausted));
         }
+      } else if ((int64_t)docHits.size() < std::min(kDocs, allEligibleDocs) && ctx.warnings) {
+        // Check before the similarity threshold, which may drop hits by design.
+        ctx.warnings->warnOnce("knn_underfill", std::format(
+            "field '{}': returned {} of k={} docs; eligible_docs={}; nprobe_pinned={}",
+            query.field, docHits.size(), kDocs, allEligibleDocs, query.getNProbe() > 0));
       }
 
       // The similarity threshold drops hits from the k nearest rather than
@@ -1996,15 +2014,8 @@ public:
       RaBitQAmplitudes amplitudes;
       KnnIntervalCollector<Groups>* intervals;
 
-      /// Resolve-based eligibility selector over the live-filtered query
-      /// domain (the PrepareContext contract: a present domain already
-      /// includes liveDocs, so there is no separate liveness check).  FAISS
-      /// consults the selector per scanned vector, before the distance, so
-      /// this is the slow path - it is only used for per-query (filtered)
-      /// domains; the unfiltered-with-deletes case uses the cached
-      /// rank-space bitmap via faiss::IDSelectorBitmap instead, and the
-      /// no-deletes no-filter case passes no selector.
-      class LocalDomainSelector final : public faiss::IDSelector {
+      // Before folding a filtered domain, resolve each list rank to its doc.
+      class LocalDomainSelector {
         const SegV2D& v2d;
         DocSet* domain;
         mutable int64_t resolves = 0;
@@ -2013,10 +2024,9 @@ public:
         LocalDomainSelector(const SegV2D& v2d, DocSet* domain) noexcept
           : v2d(v2d), domain(domain) {}
 
-        LUXIR_INLINE bool is_member(faiss::idx_t id) const final {
-          if (id < 0) return false;
+        LUXIR_INLINE bool contains(uint32_t rank) const {
           resolves++;
-          return domain->get(v2d.resolve((int64_t)id));
+          return domain->get(v2d.resolve(rank));
         }
         void addWork(VectorSearchWork& work) const {
           (v2d.mono ? work.resolveMono : v2d.sel ? work.resolveSelect : work.resolveIdentity) += resolves;
@@ -2034,10 +2044,8 @@ public:
       int32_t segOrd;
       const Binding<Owned>& v2d;
       LiveDocs* liveDocs;
-      // Rank-space liveness bitmap, present iff the segment has deletes
-      // (shared from the VectorAuxReader's per-liveGen cache).  liveListSize
-      // always reads it; RoundSelector hands it to FAISS as the eligibility
-      // bitmap when the domain is exactly liveDocs (unfiltered query).
+      // LiveDocs caches this view per field and delete generation. The list
+      // allocator and unfiltered scans use the same rank-space liveness bits.
       std::shared_ptr<const RankLiveBitmap> rankLive;
       // The query domain per the live-filtered contract; domainIsLive marks
       // the unfiltered case (domain == the liveDocs docset) where rank-space
@@ -2052,9 +2060,8 @@ public:
       // probe. Before folding, only the filtered round-one path resolves.
       // Own selector storage for the duration of each scan task.
       class RoundSelector {
-        std::optional<faiss::IDSelectorBitmap> bitmap;
+        const uint8_t* bitmap = nullptr;
         std::optional<LocalDomainSelector> domainSel;
-        const faiss::IDSelector* selPtr = nullptr;
 
       public:
         RoundSelector(const SegmentIvfScanner& eng,
@@ -2064,34 +2071,28 @@ public:
               ? request.eligible[(size_t)eng.segOrd]
               : std::span<const uint8_t>{};
           if (!elig.empty()) {
-            bitmap.emplace(elig.size(), elig.data());
-            selPtr = &*bitmap;
+            bitmap = elig.data();
           } else if (eng.domain != nullptr && !eng.domainIsLive) {
             assert(request.round == VectorSearchRound::BREADTH);
             domainSel.emplace(eng.v2d, eng.domain);
-            selPtr = &*domainSel;
           } else if (eng.domainIsLive) {
-            bitmap.emplace(eng.rankLive->numBytes, eng.rankLive->bits);
-            selPtr = &*bitmap;
+            bitmap = eng.rankLive->bits;
           }
         }
 
         RoundSelector(const RoundSelector&) = delete;
         RoundSelector& operator=(const RoundSelector&) = delete;
 
-        const faiss::IDSelector* get() const { return selPtr; }
-
-        // RaBitQ dispatches once per scan, keeping selector kind and virtual
-        // membership calls out of its per-code loop. PQ still uses get().
+        // Dispatch once per scan so the per-code loop can inline the probe.
         template <class Scan>
         VectorSearchWork withProbe(int64_t numVectors, Scan&& scan) const {
-          if (bitmap) return scan([bits = bitmap->bitmap, numVectors](faiss::idx_t id) LUXIR_INLINE {
-            assert(id >= 0 && id < numVectors);
+          if (bitmap) return scan([bits = bitmap, numVectors](uint32_t id) LUXIR_INLINE {
+            assert(id < numVectors);
             unused(numVectors);
             return (bits[(size_t)id >> 3] >> (id & 7)) & 1;
           });
-          if (domainSel) return scan([sel = &*domainSel](faiss::idx_t id) LUXIR_INLINE {
-            return sel->is_member(id);
+          if (domainSel) return scan([sel = &*domainSel](uint32_t id) LUXIR_INLINE {
+            return sel->contains(id);
           });
           return scan(nullptr);
         }
@@ -2143,6 +2144,7 @@ public:
           updateThreshold();
         }
         bool add_result(float distance, faiss::idx_t rank) override {
+          if (rank < 0) return false; // A dense PQ block's non-member.
           float score = scoreFromDist(distance, metric);
           if (score < cut.floorScore()) return false;
           if constexpr (Groups) {
@@ -2273,7 +2275,6 @@ public:
         auto scan = [&](auto probe) {
           return scanListsWithProbe<Interval>(request, listIds, centroidDists, rangeLiveVectors, cut, selector, probe);
         };
-        if (rabitq == nullptr) return scan(nullptr); // Keep FAISS's PQ kernel and selector.
         return selector.withProbe(ivf.ntotal, scan);
       }
 
@@ -2300,10 +2301,14 @@ public:
             oneBitScorer.emplace(ivf.d, preparedQuery.queryBits,
                                  rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query);
         } else {
-          pqScanner.reset(ivf.get_InvertedListScanner(false, selector.get()));
+          // The scan loop selects rows and marks non-members in dense blocks.
+          pqScanner.reset(ivf.get_InvertedListScanner(false, nullptr));
           pqScanner->set_query(preparedQuery.query);
         }
-        int64_t scanned = 0, extra = 0, rejected = 0, visited = 0;
+        std::vector<uint8_t> pqCodes;
+        if constexpr (!std::is_same_v<Probe, std::nullptr_t>)
+          if (pqScanner) pqCodes.resize(RaBitQScorer::BLOCK_ROWS * ivf.code_size);
+        int64_t scanned = 0, extra = 0, rejected = 0, visited = 0, passes = 0;
         bool keepMax = metric != (int32_t)api::VectorMetric::L2;
         const float* listAmplitudes = nullptr;
         double selectionScale = 0;
@@ -2380,9 +2385,37 @@ public:
               if constexpr (!Interval) {
                 // FAISS's PQ scan_codes takes idx_t ids: widen one block.
                 faiss::idx_t wideIds[RaBitQScorer::BLOCK_ROWS];
-                std::copy(ids + begin, ids + end, wideIds);
-                pqScanner->scan_codes(end - begin, codes + begin * ivf.code_size,
-                                      wideIds, handler);
+                if constexpr (std::is_same_v<Probe, std::nullptr_t>) {
+                  std::copy(ids + begin, ids + end, wideIds);
+                  pqScanner->scan_codes(end - begin, codes + begin * ivf.code_size,
+                                        wideIds, handler);
+                } else {
+                  // Select rows with a branch-free probe. A sparse block is
+                  // compacted and scored contiguously; a dense one is scored
+                  // in place, its few non-members carrying id -1, which the
+                  // handler drops, so it pays no copy.
+                  uint16_t selected[RaBitQScorer::BLOCK_ROWS];
+                  size_t rows = 0, size = end - begin;
+                  for (size_t k = begin; k < end; k++) {
+                    selected[rows] = (uint16_t)(k - begin);
+                    wideIds[rows] = ids[k];
+                    rows += probe(ids[k]) ? 1 : 0;
+                  }
+                  passes += (int64_t)rows;
+                  const uint8_t* block = codes + begin * ivf.code_size;
+                  if (rows * 8 >= size * 7) {
+                    for (size_t r = rows; r-- > 0;) wideIds[selected[r]] = wideIds[r];
+                    for (size_t k = 0, r = 0; k < size; k++) {
+                      if (r < rows && selected[r] == k) r++;
+                      else wideIds[k] = -1;
+                    }
+                    pqScanner->scan_codes(size, block, wideIds, handler);
+                  } else if (rows) {
+                    for (size_t r = 0; r < rows; r++)
+                      std::memcpy(pqCodes.data() + r * ivf.code_size, block + selected[r] * ivf.code_size, ivf.code_size);
+                    pqScanner->scan_codes(rows, pqCodes.data(), wideIds, handler);
+                  }
+                }
               }
             } else for (size_t i = begin; i < end; i++) {
               if constexpr (!std::is_same_v<Probe, std::nullptr_t>) {
@@ -2408,8 +2441,14 @@ public:
           }
           handler.flush();
         }
+        // PQ scores what FAISS counted, including dense-block non-members;
+        // selector passes count only members.
+        int64_t pqScores = 0;
         if constexpr (!Interval) {
-          if (rabitq == nullptr) scanned = (int64_t)handler.stats.scan_cnt;
+          if (rabitq == nullptr) {
+            pqScores = (int64_t)handler.stats.scan_cnt;
+            scanned = std::is_same_v<Probe, std::nullptr_t> ? pqScores : passes;
+          }
           cut.finishScan(scanned);
         }
         VectorSearchWork work;
@@ -2421,11 +2460,12 @@ public:
           work.newListSelectorPasses = scanned;
           work.newListLiveVectors = rangeLiveVectors;
         } else work.depthEntries = visited;
-        work.pqScores = rabitq == nullptr ? scanned : 0;
+        work.pqScores = pqScores;
         work.oneBitScores = rabitq != nullptr ? scanned : 0;
         work.extraBitScores = extra;
         work.gateRejections = rejected;
-        work.scoreBytes = (multiBit ? extra : scanned) * (int64_t)ivf.code_size;
+        int64_t scoredCodes = work.pqScores + (multiBit ? extra : work.oneBitScores);
+        work.scoreBytes = scoredCodes * (int64_t)ivf.code_size;
         return work;
       }
     };

@@ -1543,6 +1543,15 @@ DocSet* populateRawFilter(Query::Weight& weight, Query::Weight::PreparedWeight* 
                           IndexReader::Segment& segment, FilterCache::Use& use,
                           FilterCache::Probe& probe);
 
+inline DomainHandle borrowedReaderStableMembership(
+    const PreparedSource& source, IndexReader::Segment& segment,
+    Query::SupplierExecutionMode executionMode = Query::SupplierExecutionMode::ORDINARY) {
+  if (executionMode != Query::SupplierExecutionMode::ORDINARY || !source.cacheUse
+      || source.cacheUse->scope() != FilterKeyScope::READER_STABLE) return {};
+  auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(source.prepared.get());
+  return cached ? DomainHandle::borrowed(cached->docSet(segment)).scoped(segment) : DomainHandle{};
+}
+
 inline DomainHandle materializeEffectiveFilter(
     const PreparedSource& source, IndexReader& reader,
     IndexReader::Segment& segment, DocSet* domain,
@@ -1550,24 +1559,13 @@ inline DomainHandle materializeEffectiveFilter(
   auto& weight = *source.weight;
   auto* prepared = source.prepared.get();
   auto* use = source.cacheUse;
-  if (executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP
-      && use != nullptr && use->scope() == FilterKeyScope::READER_STABLE) use = nullptr;
-  if (source.domainDependence != PreparedDomainDependence::QUERY_CANONICAL
-      && use != nullptr
-      && use->scope() != FilterKeyScope::READER_STABLE) {
-    use = nullptr;
+  if (auto docs = borrowedReaderStableMembership(source, segment, executionMode); docs.get()) {
+    assert(domain == nullptr || domain == segment.liveDocSet());
+    return docs;
   }
-  if (use == nullptr) {
+  if (use == nullptr || use->scope() == FilterKeyScope::READER_STABLE
+      || source.domainDependence != PreparedDomainDependence::QUERY_CANONICAL) {
     return DomainHandle(materialize(weight, prepared, segment, domain, executionMode)).scoped(segment);
-  }
-
-  if (use->scope() == FilterKeyScope::READER_STABLE) {
-    if (auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(prepared)) {
-      [[maybe_unused]] DocSet* canonical = segment.liveDocSet();
-      assert(domain == nullptr || domain == canonical);
-      return DomainHandle::borrowed(cached->docSet(segment)).scoped(segment);
-    }
-    return DomainHandle(materialize(weight, prepared, segment, domain)).scoped(segment);
   }
 
   auto effective = [&]() {
@@ -1665,7 +1663,13 @@ inline DomainHandle materializeEffectiveExclusion(
   excluded.reserve(sources.size());
   ptrs.reserve(sources.size());
   for (auto& source : sources) {
-    DomainHandle set = materializeEffectiveFilter(source, reader, segment, base);
+    // A reader-stable value holds the exclusion's membership in the canonical
+    // live domain it was prepared in, a superset of its restriction to a
+    // filtered base. Subtracting that superset removes exactly the excluded
+    // docs of the base, so it is borrowed whole instead of being handed a
+    // non-canonical domain it cannot honor.
+    DomainHandle set = borrowedReaderStableMembership(source, segment);
+    if (!set.get()) set = materializeEffectiveFilter(source, reader, segment, base);
     if (set.get() == nullptr) {
       set = DomainHandle(materialize(
           source.segmentSource(), segment, base)).scoped(segment);

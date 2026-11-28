@@ -575,9 +575,11 @@ That makes eligibility closed under AND re-association. It never follows an
 optional group (even with min_match) or a prohibited branch, and never extracts
 a domain consumer; extracted exclusions stay prohibited. A nested copy is
 dropped only while its boolean keeps another required clause, so rank-only
-optionals never become requirements, and a retained copy shares the extracted
-one's query-owned filter use, which is request-owned when the shared cache
-rejects admission or is absent. Scoring siblings, including terms and
+optionals never become requirements, and never from a boolean that itself
+contains a domain consumer: that consumer selects inside the domain its own
+constraints fold, and a filter-role boolean never sees its parent's filters.
+A retained copy shares the extracted one's query-owned filter use, which is
+request-owned when the shared cache rejects admission or is absent. Scoring siblings, including terms and
 constraints wrapped in `constant_score(...)`, intersect with the kNN's top-k
 afterwards. Required-clause inlining never moves a domain consumer to a
 different prepare stage.
@@ -592,26 +594,32 @@ The FAISS index bytes are decoded lazily on first kNN use and then cached on
 the segment reader.
 
 Routing uses column and overlay metadata before loading FAISS or rank-liveness
-state. Single-valued eligibility counts are exact. Unfiltered multi-valued
-columns use upper bounds without a domain walk; IVF replaces their live-vector
-bound with the cached rank-liveness count. Filtered multi-valued counts sum
-value ranges for array domains or when the domain or its complement has at
-most 1024 docs. Larger bitset domains estimate vectors from eligible docs and
-average multiplicity. AUTO folds these domains in round one, obtaining the
-exact count before IVF sets selectivity and its stopping target. Cheap counts
-and rank-bitmap folds use the same doc-to-rank walk.
+state. A domain holding every live doc (a range or `exists` matching all of a
+segment) is the live set, since domains are live-filtered, so it routes as
+unfiltered: no selector without deletes, the rank-liveness bitmap with them,
+and unfiltered pricing. Eligible document counts are exact. With deletes, an
+unfiltered segment counts the intersection of live docs and docs with a value.
+For a single-valued column this also counts live vectors. For a multi-valued
+column, planning uses the stored vector count as an upper bound on live
+vectors. IVF slots use exact live-vector counts during execution.
+Filtered multi-valued counts sum value ranges for array domains or when the
+domain or its complement has at most 1024 docs. Larger bitset domains estimate
+vectors from eligible docs and average multiplicity. AUTO folds these domains in
+round one, obtaining the exact count before IVF sets selectivity and its
+stopping target. Cheap counts and rank-bitmap folds use the same doc-to-rank
+walk.
 
 `KnnPlanner` prices predicted work with one calibrated unit-cost table. Exact
 slots pay per scored dimension, per visited domain doc and per rank mapping.
-IVF slots pay per examined entry, with an extra term for PQ (its FAISS scanner
-tests the selector through a virtual call) and a branch-misprediction term
-proportional to `p(1-p)` for selector pass rate `p`, except on 1-bit RaBitQ, whose
-selector test does not branch; per codec score (PQ
-subcodes; RaBitQ one-bit and extra-bit scores, each a constant per code plus
-a term per dimension); per list setup; per coarse
-centroid dimension; per slot-round; and per terminal read plus per terminal
-dimension. RaBitQ re-quantizes the query residual for every list, so its list
-setup scales with dimensions; 1-bit and extended codes have separate unit costs
+IVF slots pay per examined entry. The extra PQ entry cost retains the fit for
+FAISS's old per-code virtual selector call. Only the RaBitQ distance-computer
+loop branches on each membership result and pays the misprediction term
+proportional to `p(1-p)` for selector pass rate `p`. Scoring costs cover PQ
+subcodes and RaBitQ one-bit and extra-bit scores, each RaBitQ score costing a
+constant plus a term per dimension. Other costs cover list setup, coarse
+centroid dimensions, slot-rounds, terminal reads and terminal dimensions.
+RaBitQ re-quantizes the query residual for every list, so its list setup
+scales with dimensions; 1-bit and extended codes have separate unit costs
 for scoring and list setup, since only the former use `RaBitQScorer`. PQ list
 setup is zero for inner product and cosine. Under L2 it scales with subquantizers while the segment keeps FAISS's
 precomputed table; without it, FAISS computes a full distance table per list,
@@ -666,9 +674,13 @@ smaller of members and nonmembers, and multi-valued docs contribute their full
 vector ranges. Every deepen folds filtered domains, including interval-only
 breadth widening, and clears pooled ranks, so later scans use one bitmap probe
 without resolving IDs. Borrowed words are copied on the first pooled clear, and
-owned bitmaps are charged to the request memory tracker. The RaBitQ scan
-dispatches the selector kind once per scan and tests bitmaps inline; PQ uses
-FAISS's scanner and its selector interface.
+owned bitmaps are charged to the request memory tracker. Both codecs dispatch
+the selector kind once per scan and test bitmaps inline.
+PQ compacts passing codes before scoring a sparse 256-row block with FAISS.
+When at least 7/8 pass, FAISS scores the whole block in place and the result
+handler drops non-members marked with id -1. That cut PQ
+filtered scans by about 27% at 10% selectivity (`BM_VectorKnnFiltered`, 500k x
+128, PQ) with no change for near-total pass rates.
 
 At each joined round boundary, the host previews the next allocation without
 advancing its cursors. If a slot's cumulative IVF cost plus its next-round cost

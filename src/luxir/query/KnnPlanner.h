@@ -51,7 +51,8 @@ struct KnnPlanner {
     // extended codes keep. SCORER_* price RaBitQScorer on 1-bit codes. A scored
     // code costs a constant plus its dimensions: popcounts are cheap beside
     // reaching the code, so per-dimension units alone overprice wide vectors.
-    // The scorer's selector test does not branch, so it pays no ENTRY_MISPREDICT.
+    // ENTRY_PQ retains the fit for FAISS's per-code virtual selector call and
+    // has not been refitted for branch-free selection.
     static constexpr double NS_PER_DIM = 0.135;
     Work units{1, 0.338 / NS_PER_DIM, 195 / NS_PER_DIM, 21.6 / NS_PER_DIM, 1, 4, 16, 24,
                1, 0.889 / NS_PER_DIM, 3.02 / NS_PER_DIM, 23.1 / NS_PER_DIM, 0, 16, 24,
@@ -177,8 +178,10 @@ struct KnnPlanner {
     return s.codec != Codec::FLAT && s.liveVectors > 0 && s.eligibleDocs > 0;
   }
   static double predictedChecks(const Segment& s, double fraction) { return fraction * s.vectors; }
-  static double mispredicts(double examined, double passes) {
-    if (examined <= 0) return 0;
+  // Only FAISS's RaBitQ distance-computer loop branches on each membership
+  // result. PQ selection and RaBitQScorer's selector test do not.
+  static double mispredicts(const Segment& s, double examined, double passes) {
+    if (s.codec != Codec::RABITQ || usesScorer(s) || examined <= 0) return 0;
     double p = std::clamp(passes / examined, 0.0, 1.0);
     return examined * p * (1 - p);
   }
@@ -231,13 +234,14 @@ struct KnnPlanner {
       p.resolveExtra = predictedChecks(s, 1) * (resolveCost(s, costs) - costs.units[ENTRY_BITMAP]);
       p.foldCost = costs.price(foldWork(s));
       p.foldThreshold = foldThreshold(s, request.selector, costs);
-      // A borrowed domain stays read-only until bounded pooling clears ranks.
-      if (borrowDomain(s) && s.bounded) p.deepenCopy = ((s.vectors + 63) / 64) * costs.units[FOLD_WORD];
     }
+    // Ranks without an owned fold (borrowed domains, unfiltered live ranks)
+    // are copied or filled when bounded pooling first clears one.
+    if (s.bounded && (s.unfiltered || borrowDomain(s))) p.deepenCopy = ((s.vectors + 63) / 64) * costs.units[FOLD_WORD];
     // Both resolve and folded selectors pay these terms. They cancel in
     // the round-one selector crossover; allocator liveness probes do not.
     if (s.codec == Codec::PQ && (!s.unfiltered || s.deletes)) p.linear[ENTRY_PQ] = (double)s.vectors;
-    p.linear[ENTRY_MISPREDICT] = usesScorer(s) ? 0 : mispredicts((double)s.vectors, (double)s.eligibleVectors);
+    p.linear[ENTRY_MISPREDICT] = mispredicts(s, (double)s.vectors, (double)s.eligibleVectors);
     if (s.deletes) {
       // Allocation probes physical ids for liveness too. Allow one extra
       // head list for nextFraction's lookahead at the round boundary.
@@ -480,7 +484,7 @@ struct KnnPlanner {
     f[ENTRY_NONE] = (double)w.selectorNone; f[ENTRY_BITMAP] = (double)(w.selectorBitmap + w.allocatorEntries);
     if (s.codec == Codec::PQ)
       f[ENTRY_PQ] = (double)(w.selectorBitmap + w.resolveIdentity + w.resolveSelect + w.resolveMono);
-    f[ENTRY_MISPREDICT] = usesScorer(s) ? 0 : mispredicts((double)w.physicalEntries, (double)w.selectorPasses);
+    f[ENTRY_MISPREDICT] = mispredicts(s, (double)w.physicalEntries, (double)w.selectorPasses);
     f[RESOLVE_IDENTITY] = (double)w.resolveIdentity; f[RESOLVE_SELECT] = (double)w.resolveSelect;
     f[RESOLVE_MONO] = (double)w.resolveMono;
     f[BIT_PROBE] = (double)w.bitProbes; f[ARRAY_STEP] = (double)w.arraySteps;
