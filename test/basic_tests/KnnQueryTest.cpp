@@ -745,7 +745,7 @@ TEST_F(KnnQueryTest, routedPreparedFilterUsesParentBaseDomain) {
 // the owning doc (one hit per doc, best score) via the valueRank->docId column.
 // An interleaved no-vector doc ("g") makes identity (valueRank==docId) resolve a
 // vector to the wrong doc, so its absence from the results proves the reverse map
-// is used.  A delete phase then exercises the multi-valued is_member resolve path.
+// is used. The delete phase checks that removing a doc excludes all its vectors.
 TEST_F(KnnQueryTest, multiValuedGrouping) {
   CollectionHelper h("main");
   installMultiVecSchema(h.collection(), api::VectorMetric::L2);
@@ -774,8 +774,7 @@ TEST_F(KnnQueryTest, multiValuedGrouping) {
     EXPECT_NE(id, "g") << "no-vector doc must not appear (reverse map mis-resolved?)";
   req->done();
 
-  // Delete "a" (owns the top vectors): its vectors must be filtered inside FAISS
-  // via the map + liveDocs, leaving only "b".
+  // Deleting "a" excludes both of its vectors, leaving only "b".
   std::vector<std::string> del{"a"};
   h.deleteByIds(del, UpdateMessage::COMMIT);
 
@@ -980,13 +979,8 @@ TEST_F(KnnQueryTest, multiValuedSurvivesMerge) {
   req->done();
 }
 
-// Deletes: deleted docs should not show up, even though FAISS still has
-// their vectors.  liveDocs filtering happens inside FAISS via IDSelector.
-//
-// Mixes in a no-vector doc ("g") so the column is sparse.  Without the
-// valueRank -> docRank lookup, IDSelector::is_member would test the wrong
-// docRank against liveDocs and either filter the wrong doc or fail to filter
-// the deleted one.
+// A no-vector doc makes the column sparse, so a vector rank can differ from
+// the doc ID whose liveness determines eligibility.
 TEST_F(KnnQueryTest, filtersDeletedDocs) {
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2);
@@ -997,10 +991,6 @@ TEST_F(KnnQueryTest, filtersDeletedDocs) {
   //   2 -> b [0.9, 0.1, 0]
   //   3 -> c [0, 1, 0]
   //   4 -> d [0, 0, 1]
-  // Delete docRank 0 (=a).  If IDSelector mistakenly used valueRank as
-  // docRank, deleting "a" would be checked against docRank 0 (correct here
-  // by coincidence), but deleting "b" would check docRank 1 (=g, irrelevant)
-  // instead of docRank 2.  Test for "b" deletion below would surface that.
   h.index(flatdoc("id", std::string("a"), "embedding_v", std::vector<float>{1, 0, 0}));
   h.index(flatdoc("id", std::string("g")));
   h.index(flatdoc("id", std::string("b"), "embedding_v", std::vector<float>{0.9f, 0.1f, 0}));
@@ -1981,8 +1971,7 @@ TEST_F(KnnQueryTest, booleanMinMatchWithRequiredConstrains) {
   req->done();
 }
 
-// Stress the IDSelector path: delete most of the docs and verify we still
-// get k live docs back.
+// Deleting most of the docs still leaves k live neighbors.
 TEST_F(KnnQueryTest, manyDeletes) {
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2);
@@ -1994,8 +1983,7 @@ TEST_F(KnnQueryTest, manyDeletes) {
   }
   h.commit({"*"});
 
-  // Delete the 4 closest - d4 and d5 are the only live docs.  Without
-  // IDSelector this would need overfetchFactor >= 4; with it, k=2 just works.
+  // Delete the four closest docs so only d4 and d5 can fill k.
   std::vector<std::string> dels{"d0", "d1", "d2", "d3"};
   h.deleteByIds(dels, UpdateMessage::COMMIT);
 
@@ -2451,6 +2439,32 @@ TEST_F(KnnQueryTest, exactWitnessesDoNotReplaceFilteredCoverage) {
   }
 }
 
+TEST_F(KnnQueryTest, densePqBlockCountsBytesForEveryScoredCode) {
+  ForceIvfGuard routing;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(1, 2, 2), 4);
+  for (int i = 0; i < 256; i++)
+    h.index(flatdoc("id", std::to_string(i), "keep_s", i % 8 ? "yes" : "no",
+        "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  h.commit({"*"});
+
+  KnnQuery::Stats stats;
+  SearchOverridesGuard saved(KnnQuery::statsForTests);
+  KnnQuery::statsForTests = &stats;
+  auto req = localReq(h.getSearchEngine());
+  auto& cur = req->topDocs("q");
+  configKnn(cur, "emb_v", {0, 0, 0, 0}, 5, 1);
+  addMatchFilter(cur, "keep_s", "yes");
+  req->execute(false);
+  ASSERT_OK(req);
+  const auto& work = stats.work;
+  EXPECT_EQ(224, work.selectorPasses);
+  EXPECT_EQ(256, work.pqScores);
+  // One byte per PQ code and four floats per terminal read.
+  EXPECT_EQ(work.pqScores + (work.seedReads + work.remainingReads) * 16, work.scoreBytes);
+}
+
 TEST_F(KnnQueryTest, filteredBreadthProjectsFromEligibleYield) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
@@ -2820,7 +2834,7 @@ TEST_F(KnnQueryTest, booleanNestedKnnPropagatesParallelism) {
 }
 
 // Unfiltered queries on a segment with deletes use the rank-space liveness
-// bitmap as the whole FAISS selector, built ONCE per liveDocs generation and
+// bitmap as their eligibility set, built once per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit
 // with new deletes must.  Results stay correct against the exact contract in
 // both generations (the bitmap IS the eligibility filtering here - a stale
@@ -3632,8 +3646,8 @@ TEST_F(KnnQueryTest, ivfPqMultiValuedDeletesClearAllRanks) {
 // Forces the widen loop past round 1 on an IVF segment so the seen-fold
 // fires: the pooled-hit set becomes per-segment eligible bitmaps (seeded
 // from the rank-live bitmap, so the deleted near-doc must STAY excluded on
-// deepen rounds) handed to FAISS as the NOT-pooled selector - depth rounds
-// then return only fresh hits.  A 40-vector doc hogs the small first-round
+// deepen rounds). The scanner probes these bitmaps so depth rounds return
+// only fresh hits.  A 40-vector doc hogs the small first-round
 // pool (refine_candidates=8 -> targetDocReq=8 docs, round 1 yields ~1);
 // the loop must still surface the runner-up docs and match exact.
 TEST_F(KnnQueryTest, ivfDeepenExcludesPooledAndDeleted) {

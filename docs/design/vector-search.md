@@ -611,16 +611,15 @@ walk.
 
 `KnnPlanner` prices predicted work with one calibrated unit-cost table. Exact
 slots pay per scored dimension, per visited domain doc and per rank mapping.
-IVF slots pay per examined entry, with an extra term for PQ and a
-branch-misprediction term proportional to `p(1-p)` for selector pass rate `p`,
-except on 1-bit RaBitQ, whose selector test does not branch (both PQ terms
-were fitted when FAISS tested the selector per code through a virtual call;
-the PQ scan now selects branch-free, so they need recalibration); per codec score (PQ
-subcodes; RaBitQ one-bit and extra-bit scores, each a constant per code plus
-a term per dimension); per list setup; per coarse
-centroid dimension; per slot-round; and per terminal read plus per terminal
-dimension. RaBitQ re-quantizes the query residual for every list, so its list
-setup scales with dimensions; 1-bit and extended codes have separate unit costs
+IVF slots pay per examined entry. The extra PQ entry cost retains the fit for
+FAISS's old per-code virtual selector call. Only the RaBitQ distance-computer
+loop branches on each membership result and pays the misprediction term
+proportional to `p(1-p)` for selector pass rate `p`. Scoring costs cover PQ
+subcodes and RaBitQ one-bit and extra-bit scores, each RaBitQ score costing a
+constant plus a term per dimension. Other costs cover list setup, coarse
+centroid dimensions, slot-rounds, terminal reads and terminal dimensions.
+RaBitQ re-quantizes the query residual for every list, so its list setup
+scales with dimensions; 1-bit and extended codes have separate unit costs
 for scoring and list setup, since only the former use `RaBitQScorer`. PQ list
 setup is zero for inner product and cosine. Under L2 it scales with subquantizers while the segment keeps FAISS's
 precomputed table; without it, FAISS computes a full distance table per list,
@@ -676,10 +675,10 @@ vector ranges. Every deepen folds filtered domains, including interval-only
 breadth widening, and clears pooled ranks, so later scans use one bitmap probe
 without resolving IDs. Borrowed words are copied on the first pooled clear, and
 owned bitmaps are charged to the request memory tracker. Both codecs dispatch
-the selector kind once per scan and test bitmaps inline, without branching.
-PQ then hands FAISS's scanner, which never sees a selector, the passing codes
-of each 256-row block: compacted when sparse, or in place when at least 7/8
-pass, the non-members carrying id -1 for the handler to drop. That cut PQ
+the selector kind once per scan and test bitmaps inline.
+PQ compacts passing codes before scoring a sparse 256-row block with FAISS.
+When at least 7/8 pass, FAISS scores the whole block in place and the result
+handler drops non-members marked with id -1. That cut PQ
 filtered scans by about 27% at 10% selectivity (`BM_VectorKnnFiltered`, 500k x
 128, PQ) with no change for near-total pass rates.
 

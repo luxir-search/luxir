@@ -7,7 +7,6 @@
 #include <faiss/IndexIVF.h>
 #include <faiss/impl/ResultHandler.h>
 #include <faiss/MetricType.h>
-#include <faiss/impl/IDSelector.h>
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/RaBitQUtils.h>
 #include <faiss/utils/distances.h>
@@ -95,12 +94,9 @@ namespace luxir {
 /// eligibility predicate: per the PrepareContext contract it is already
 /// live-filtered (liveDocs intersected with any enclosing filter clauses),
 /// and a null domain means no deletes and no filters.  The column engine
-/// checks it directly while scanning docs.  FAISS aux engines pick the
-/// cheapest selector per segment: none when the domain is null, a cached
-/// rank-space liveness
-/// bitmap when the domain is exactly liveDocs (built once per liveDocs
-/// generation, shared across queries), or a resolve-based IDSelector for
-/// per-query filtered domains.
+/// checks it directly while scanning docs. IVF scans use a cached rank-space
+/// liveness bitmap for liveDocs, and either resolve ranks or probe a folded
+/// rank bitmap for a filtered domain. A null domain needs no eligibility test.
 ///
 /// Multi-valued vector fields are supported via the segment's persisted
 /// valueRank->docId column (VectorReader::docForVectorRank).  The exact column
@@ -2018,15 +2014,8 @@ public:
       RaBitQAmplitudes amplitudes;
       KnnIntervalCollector<Groups>* intervals;
 
-      /// Resolve-based eligibility selector over the live-filtered query
-      /// domain (the PrepareContext contract: a present domain already
-      /// includes liveDocs, so there is no separate liveness check).  FAISS
-      /// consults the selector per scanned vector, before the distance, so
-      /// this is the slow path - it is only used for per-query (filtered)
-      /// domains; the unfiltered-with-deletes case uses the cached
-      /// rank-space bitmap via faiss::IDSelectorBitmap instead, and the
-      /// no-deletes no-filter case passes no selector.
-      class LocalDomainSelector final : public faiss::IDSelector {
+      // Before folding a filtered domain, resolve each list rank to its doc.
+      class LocalDomainSelector {
         const SegV2D& v2d;
         DocSet* domain;
         mutable int64_t resolves = 0;
@@ -2035,10 +2024,9 @@ public:
         LocalDomainSelector(const SegV2D& v2d, DocSet* domain) noexcept
           : v2d(v2d), domain(domain) {}
 
-        LUXIR_INLINE bool is_member(faiss::idx_t id) const final {
-          if (id < 0) return false;
+        LUXIR_INLINE bool contains(uint32_t rank) const {
           resolves++;
-          return domain->get(v2d.resolve((int64_t)id));
+          return domain->get(v2d.resolve(rank));
         }
         void addWork(VectorSearchWork& work) const {
           (v2d.mono ? work.resolveMono : v2d.sel ? work.resolveSelect : work.resolveIdentity) += resolves;
@@ -2056,10 +2044,8 @@ public:
       int32_t segOrd;
       const Binding<Owned>& v2d;
       LiveDocs* liveDocs;
-      // Rank-space liveness bitmap, present iff the segment has deletes
-      // (shared from the VectorAuxReader's per-liveGen cache).  liveListSize
-      // always reads it; RoundSelector hands it to FAISS as the eligibility
-      // bitmap when the domain is exactly liveDocs (unfiltered query).
+      // LiveDocs caches this view per field and delete generation. The list
+      // allocator and unfiltered scans use the same rank-space liveness bits.
       std::shared_ptr<const RankLiveBitmap> rankLive;
       // The query domain per the live-filtered contract; domainIsLive marks
       // the unfiltered case (domain == the liveDocs docset) where rank-space
@@ -2074,7 +2060,7 @@ public:
       // probe. Before folding, only the filtered round-one path resolves.
       // Own selector storage for the duration of each scan task.
       class RoundSelector {
-        std::optional<faiss::IDSelectorBitmap> bitmap;
+        const uint8_t* bitmap = nullptr;
         std::optional<LocalDomainSelector> domainSel;
 
       public:
@@ -2085,29 +2071,28 @@ public:
               ? request.eligible[(size_t)eng.segOrd]
               : std::span<const uint8_t>{};
           if (!elig.empty()) {
-            bitmap.emplace(elig.size(), elig.data());
+            bitmap = elig.data();
           } else if (eng.domain != nullptr && !eng.domainIsLive) {
             assert(request.round == VectorSearchRound::BREADTH);
             domainSel.emplace(eng.v2d, eng.domain);
           } else if (eng.domainIsLive) {
-            bitmap.emplace(eng.rankLive->numBytes, eng.rankLive->bits);
+            bitmap = eng.rankLive->bits;
           }
         }
 
         RoundSelector(const RoundSelector&) = delete;
         RoundSelector& operator=(const RoundSelector&) = delete;
 
-        // Both codecs dispatch once per scan, keeping selector kind and
-        // virtual membership calls out of their per-code loops.
+        // Dispatch once per scan so the per-code loop can inline the probe.
         template <class Scan>
         VectorSearchWork withProbe(int64_t numVectors, Scan&& scan) const {
-          if (bitmap) return scan([bits = bitmap->bitmap, numVectors](faiss::idx_t id) LUXIR_INLINE {
-            assert(id >= 0 && id < numVectors);
+          if (bitmap) return scan([bits = bitmap, numVectors](uint32_t id) LUXIR_INLINE {
+            assert(id < numVectors);
             unused(numVectors);
             return (bits[(size_t)id >> 3] >> (id & 7)) & 1;
           });
-          if (domainSel) return scan([sel = &*domainSel](faiss::idx_t id) LUXIR_INLINE {
-            return sel->is_member(id);
+          if (domainSel) return scan([sel = &*domainSel](uint32_t id) LUXIR_INLINE {
+            return sel->contains(id);
           });
           return scan(nullptr);
         }
@@ -2316,8 +2301,7 @@ public:
             oneBitScorer.emplace(ivf.d, preparedQuery.queryBits,
                                  rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query);
         } else {
-          // Selection happens here, before FAISS: its scanner sees only
-          // passing codes and never calls a selector.
+          // The scan loop selects rows and marks non-members in dense blocks.
           pqScanner.reset(ivf.get_InvertedListScanner(false, nullptr));
           pqScanner->set_query(preparedQuery.query);
         }
@@ -2480,7 +2464,8 @@ public:
         work.oneBitScores = rabitq != nullptr ? scanned : 0;
         work.extraBitScores = extra;
         work.gateRejections = rejected;
-        work.scoreBytes = (multiBit ? extra : scanned) * (int64_t)ivf.code_size;
+        int64_t scoredCodes = work.pqScores + (multiBit ? extra : work.oneBitScores);
+        work.scoreBytes = scoredCodes * (int64_t)ivf.code_size;
         return work;
       }
     };
