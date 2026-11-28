@@ -243,22 +243,20 @@ public:
     const auto& docs = vr.strColReader().docsReader();
     if (docs.noRows()) return {0, 0, unfiltered};
     const auto* bitmap = docs.bitset();
-    if (!vr.multiValued() && (docs.allRows() || domain->type == DocSet::BITSET)) {
-      int64_t count = bitmap
-          ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
-      return {count, count, unfiltered};
+    bool walk = vr.multiValued()
+        ? !unfiltered && (domain->type == DocSet::ARRAY
+            || std::min<int64_t>(domain->card(), maxDoc - domain->card()) <= 1024)
+        : bitmap && domain->type == DocSet::ARRAY;
+    if (walk) {
+      VectorSearchWork work;
+      return walkDomainRanges(vr, *domain, maxDoc, work, [](int64_t, int64_t, bool) {});
     }
-    if (unfiltered) return {std::min<int64_t>(vr.docsWithField(), live->numLive()), vr.numVectors()};
-    if (vr.multiValued() && domain->type != DocSet::ARRAY
-        && std::min<int64_t>(domain->card(), maxDoc - domain->card()) > 1024) {
-      int64_t count = bitmap
-          ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
-      return {count, count * vr.numVectors() / vr.docsWithField(), false, true};
-    }
-    VectorSearchWork work;
-    auto counts = walkDomainRanges(vr, *domain, maxDoc, work, [](int64_t, int64_t, bool) {});
-    counts.unfiltered = unfiltered;
-    return counts;
+
+    int64_t count = bitmap
+        ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
+    if (!vr.multiValued()) return {count, count, unfiltered};
+    if (unfiltered) return {count, vr.numVectors()};
+    return {count, count * vr.numVectors() / vr.docsWithField(), false, true};
   }
 
   // A row in the presence bitmap has at least one vector. The domain is live-filtered.
@@ -1952,11 +1950,7 @@ public:
               query.field, docHits.size(), kDocs, candidatesExhausted));
         }
       } else if ((int64_t)docHits.size() < std::min(kDocs, allEligibleDocs) && ctx.warnings) {
-        // Approximate effort stopped short of k while more eligible docs
-        // remain; a pinned nprobe never deepens or completes. Checked before
-        // the similarity threshold, which may drop hits by design. Counted
-        // eligible docs are exact except an unfiltered multi-valued segment
-        // with deletes, whose count is an upper bound.
+        // Check before the similarity threshold, which may drop hits by design.
         ctx.warnings->warnOnce("knn_underfill", std::format(
             "field '{}': returned {} of k={} docs; eligible_docs={}; nprobe_pinned={}",
             query.field, docHits.size(), kDocs, allEligibleDocs, query.getNProbe() > 0));

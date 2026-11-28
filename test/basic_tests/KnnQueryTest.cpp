@@ -4296,13 +4296,8 @@ TEST_F(KnnQueryTest, filteredFlatWalkMatchesCosineOracle) {
           if (deletes && (doc == 13 || doc == 100)) continue;
           liveDocs += !vectors[doc].empty(); liveVectors += (int64_t)vectors[doc].size();
         }
-        if (multi && deletes) {
-          EXPECT_GE(unfiltered.eligibleDocs, liveDocs);
-          EXPECT_EQ(vr.numVectors(), unfiltered.eligibleVectors);
-        } else {
-          EXPECT_EQ(liveDocs, unfiltered.eligibleDocs);
-          EXPECT_EQ(liveVectors, unfiltered.eligibleVectors);
-        }
+        EXPECT_EQ(liveDocs, unfiltered.eligibleDocs);
+        EXPECT_EQ(multi && deletes ? vr.numVectors() : liveVectors, unfiltered.eligibleVectors);
         auto counts = KnnQuery::countEligible(vr, domain, seg.liveDocs(), seg.maxDoc());
         EXPECT_EQ((int64_t)expected.size(), counts.eligibleDocs);
         EXPECT_FALSE(counts.unfiltered);
@@ -5417,9 +5412,25 @@ TEST_F(KnnQueryTest, runtimeCompletionDistinguishesFarAndIndependentFilters) {
   }
 }
 
+TEST_F(KnnQueryTest, deletedMultiValuedDocDoesNotCauseUnderfillWarning) {
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2);
+  for (std::string id : {"a", "b"})
+    h.index(flatdoc("id", id, "emb_vs", std::vector<std::vector<float>>{{1, 0}, {0, 1}}));
+  h.index(flatdoc("id", "c"));
+  h.commit({"*"});
+  h.deleteByIds({"b"}, UpdateMessage::COMMIT);
+
+  auto req = localReq(h.getSearchEngine());
+  configKnn(req->topDocs("q"), "emb_vs", {1, 0}, 2, 0, 0, true);
+  req->execute();
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"a"}), resultIds(*req));
+  EXPECT_TRUE(req->respWarnings().empty());
+}
+
 TEST_F(KnnQueryTest, explicitNprobeUnderfillWarns) {
-  // An explicit nprobe never deepens, so a filter anti-correlated with the
-  // probed lists underfills k; the response says so.
+  // An explicit nprobe caps breadth, and the matching docs are outside the probed lists.
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf;
   CollectionHelper h("main");

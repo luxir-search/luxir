@@ -597,9 +597,11 @@ Routing uses column and overlay metadata before loading FAISS or rank-liveness
 state. A domain holding every live doc (a range or `exists` matching all of a
 segment) is the live set, since domains are live-filtered, so it routes as
 unfiltered: no selector without deletes, the rank-liveness bitmap with them,
-and unfiltered pricing. Single-valued eligibility counts are exact.
-For unfiltered multi-valued columns, planning uses upper bounds from column
-and live-doc metadata. IVF slots use exact live-vector counts during execution.
+and unfiltered pricing. Eligible document counts are exact. With deletes, an
+unfiltered segment counts the intersection of live docs and docs with a value.
+For a single-valued column this also counts live vectors. For a multi-valued
+column, planning uses the stored vector count as an upper bound on live
+vectors. IVF slots use exact live-vector counts during execution.
 Filtered multi-valued counts sum value ranges for array domains or when the
 domain or its complement has at most 1024 docs. Larger bitset domains estimate
 vectors from eligible docs and average multiplicity. AUTO folds these domains in

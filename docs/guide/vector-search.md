@@ -997,9 +997,10 @@ When a document-mode kNN returns fewer than `k` documents although more
 eligible documents exist, the response includes a warning with code
 `knn_underfill`. Its message reports the field, the returned count, `k`, the
 eligible document count, and `nprobe_pinned`: `true` means an explicit `nprobe`
-capped the effort, so the search neither deepened nor completed exactly;
-raise `nprobe` or leave it adaptive. Hits removed by `similarity` do not
-trigger the warning.
+capped the breadth and disabled exact completion. Bounded search can still
+rescan covered lists for more candidates. Raise `nprobe` or leave it adaptive
+to search more lists. Hits removed by `similarity` do not trigger the warning.
+When a kNN query serves as a cached filter, cache hits do not repeat the warning.
 
 ### Scoring
 
