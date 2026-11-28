@@ -43,6 +43,31 @@ void expectRecord(const DecodedBlock& block, uint32_t ordinal) {
   EXPECT_EQ(r.flags, kFlagMinifiedJson);
 }
 
+// Serves openIndex from `file`, logging each read.
+struct RangeLog {
+  std::string_view file;
+  std::vector<std::pair<uint64_t, uint64_t>> reads;
+  FileReader::ReadRange reader() {
+    return [this](uint64_t offset, uint64_t length) {
+      reads.emplace_back(offset, length);
+      return file.substr(offset, length);
+    };
+  }
+};
+
+// Every record of a reader from openIndex, each block read from its extent alone.
+void expectEveryRecordByRange(const FileReader& file, std::string_view bytes, uint32_t count) {
+  Codecs codecs;
+  DecodedBlock decoded;
+  for (uint32_t ordinal = 0; ordinal < count; ordinal++) {
+    auto block = file.blockFor(ordinal);
+    ASSERT_GE(block, 0);
+    auto [offset, length] = file.blockExtent((size_t)block);
+    ASSERT_TRUE(file.readBlock((size_t)block, bytes.substr(offset, length), codecs, decoded));
+    expectRecord(decoded, ordinal);
+  }
+}
+
 }  // namespace
 
 TEST(SourceFormat, RoundTripsEveryRecord) {
@@ -237,6 +262,68 @@ TEST(SourceFormat, OversizedDocumentGetsItsOwnBlock) {
   DecodedBlock decoded;
   ASSERT_TRUE(file->readBlock((size_t)file->blockFor(1), codecs, decoded));
   EXPECT_EQ(decoded.record(1 - (decoded.firstOrdinal)).body, big);
+}
+
+// A footer longer than the tail openIndex reads first is read again whole.
+TEST(SourceFormat, IndexReadsALongFooterByRange) {
+  WriterOptions options;
+  options.maxDocsPerBlock = 1;
+  auto bytes = writeFile(options, 12000);
+  RangeLog log{bytes, {}};
+  auto file = FileReader::openIndex(bytes.size(), log.reader());
+  ASSERT_TRUE(file);
+  EXPECT_TRUE(file->indexOnly());
+  EXPECT_EQ(12000u, file->blocks().size());
+  ASSERT_EQ(3u, log.reads.size());  // head, tail, then the whole footer
+  EXPECT_GT(log.reads[2].second, FileReader::kIndexTailBytes);
+  EXPECT_EQ(bytes.size(), log.reads[2].first + log.reads[2].second);
+  expectEveryRecordByRange(*file, bytes, 12000);
+}
+
+// A dictionary is read by its extent alone, and blocks compressed with it decode.
+TEST(SourceFormat, IndexReadsDictionariesByRange) {
+  std::string dict(2000, 'x');
+  for (int i = 0; i < 2000; i++) dict[i] = (char)('a' + (i * 7) % 26);
+  WriterOptions options;
+  options.blockBytes = 512;
+  StringSink sink;
+  FileWriter writer(sink, options, "dict", 1);
+  writer.addDictionary(9, dict);
+  writer.useDictionary(9);
+  for (uint32_t i = 0; i < 100; i++) {
+    std::string id = "d" + std::to_string(i);
+    std::string body = docBody((int)i);
+    writer.add({id, body, i + 1, kFlagMinifiedJson});
+  }
+  writer.finish();
+  RangeLog log{sink.bytes, {}};
+  auto file = FileReader::openIndex(sink.bytes.size(), log.reader());
+  ASSERT_TRUE(file);
+  ASSERT_NE(file->dictionary(9), nullptr);
+  EXPECT_EQ(*file->dictionary(9), dict);
+  ASSERT_EQ(3u, log.reads.size());  // head, tail, dictionary
+  EXPECT_EQ(writer.header().size, log.reads[2].first);
+  EXPECT_EQ(file->blocks()[0].offset, log.reads[2].first + log.reads[2].second);
+  expectEveryRecordByRange(*file, sink.bytes, 100);
+  auto [offset, length] = file->blockExtent(2);
+  FileReader::RawBlock raw;
+  ASSERT_TRUE(file->rawBlock(2, std::string_view(sink.bytes).substr(offset, length), raw));
+  EXPECT_EQ(9u, raw.dictId);
+}
+
+// A footer that does not verify fails openIndex, so the file is read whole,
+// and open() recovers every block by scanning.
+TEST(SourceFormat, IndexRefusesADamagedFooter) {
+  auto bytes = writeFile();
+  bytes[bytes.size() - 20] ^= 1;  // the footer checksum
+  RangeLog log{bytes, {}};
+  std::string error;
+  EXPECT_FALSE(FileReader::openIndex(bytes.size(), log.reader(), &error));
+  EXPECT_NE(error.find("footer"), std::string::npos);
+  auto file = FileReader::open(bytes);
+  ASSERT_TRUE(file);
+  EXPECT_FALSE(file->footerVerified());
+  EXPECT_EQ(300u, file->docCount());
 }
 
 TEST(SourceJson, MinifyKeepsStringsAndSpelling) {

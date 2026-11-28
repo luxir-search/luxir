@@ -366,19 +366,26 @@ inline void loadSource(SearchRequest& req, IndexReader& reader, std::span<const 
     SourceReader::Cursor cursor;
     source::Record record;
     std::string json;
+    std::vector<int32_t> window;
     // idxSpan is in doc order, so consecutive docs share a decompressed block.
-    for (RowIndex idx : idxSpan) {
-      auto status = source->fetch(segDocs[idx].docId(), cursor, record);
-      if (status != SourceReader::Status::OK) {
-        missing(idx, status == SourceReader::Status::NONE ? "no" : "an unreadable");
-        continue;
+    for (size_t start = 0; start < idxSpan.size(); start += SourceReader::kPrefetchDocs) {
+      auto part = idxSpan.subspan(start, std::min(SourceReader::kPrefetchDocs, idxSpan.size() - start));
+      window.clear();
+      for (RowIndex idx : part) window.push_back(segDocs[idx].docId());
+      source->prefetch(window, cursor);
+      for (RowIndex idx : part) {
+        auto status = source->fetch(segDocs[idx].docId(), cursor, record);
+        if (status != SourceReader::Status::OK) {
+          missing(idx, status == SourceReader::Status::NONE ? "no" : "an unreadable");
+          continue;
+        }
+        if (!SourceReader::renderJson(record, json)) {
+          missing(idx, "an undecodable");
+          continue;
+        }
+        starget[idx] = build::arenaStr(mr, json);
+        present[idx] = 1;
       }
-      if (!SourceReader::renderJson(record, json)) {
-        missing(idx, "an undecodable");
-        continue;
-      }
-      starget[idx] = build::arenaStr(mr, json);
-      present[idx] = 1;
     }
   });
 }
@@ -786,7 +793,19 @@ inline void loadSourceBackedValues(SourceReader* source, std::span<const StoredR
   SourceReader::Cursor cursor;
   SourceReader::Fields fields;
   source::Record record;
-  for (RowIndex idx : idxSpan) {
+  std::vector<int32_t> window;
+  for (size_t i = 0; i < idxSpan.size(); i++) {
+    RowIndex idx = idxSpan[i];
+    if (i % SourceReader::kPrefetchDocs == 0) {
+      // The docs of the next window that lack a value, whose records are read.
+      window.clear();
+      for (size_t j = i; j < std::min(idxSpan.size(), i + SourceReader::kPrefetchDocs); j++) {
+        if (std::ranges::any_of(reqs, [&](const StoredReq* r) { return !hasStoredValue(*r, idxSpan[j]); })) {
+          window.push_back(segDocs[idxSpan[j]].docId());
+        }
+      }
+      source->prefetch(window, cursor);
+    }
     bool parsed = false;
     for (auto* r : reqs) {
       if (hasStoredValue(*r, idx)) continue;

@@ -3499,8 +3499,14 @@ void IndexWriter::seedSourceDictionary(const Schema& schema, IndexReader& reader
     try {
       auto input = dir.openFile(file.name, {.size = file.bytes});
       if (!input) continue;
-      auto hold = input->acquire({0, input->size()});
-      auto source = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+      // Only the dictionaries are needed: a file on remote storage is not read whole.
+      HeldRange hold;  // outlives `source`, which views it when the file is read whole
+      std::optional<source::FileReader> source;
+      if (SourceReader::readsByRange(*input)) source = SourceReader::openByRange(*input, nullptr);
+      if (!source) {
+        hold = input->acquire({0, input->size()});
+        source = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+      }
       if (!source || source->dictionaries().empty()) continue;
       storedDictionaries.publish(Postings::SOURCE_RESOURCE, token->second,
                                  std::make_shared<const StoredDictionary>(source->dictionaries().back().second));

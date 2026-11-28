@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <memory_resource>
@@ -16,6 +17,7 @@
 #include "luxir/source/SourceFormat.h"
 #include "luxir/source/SourceMap.h"
 #include "luxir/store/Directory.h"
+#include "luxir/store/HeldRange.h"
 #include "luxir/util/Once.h"
 
 namespace luxir {
@@ -28,8 +30,12 @@ namespace luxir {
 // file, so neither opening a snapshot nor a search pays for them.  Taking the
 // handles when the snapshot opens, rather than on the first fetch, is what
 // keeps a reader valid after a merge retires the files, and keeps it from
-// holding the directory.  Thread safe once built: any number of threads may
-// fetch, each with its own Cursor.
+// holding the directory.  A file on storage whose holds are not free (remote
+// or cached storage) is read by range: its header, footer and dictionaries
+// once, as metadata, and then only the blocks that hold the documents
+// fetched, which prefetch() acquires in one batch per file.  Other files are
+// read whole.  Thread safe once built: any number of threads may fetch, each
+// with its own Cursor.
 class SourceReader {
 public:
   // A reader's position: the run, file and decompressed block of the last
@@ -40,7 +46,18 @@ public:
     uint32_t file = UINT32_MAX;
     int64_t block = -1;
     source::DecodedBlock decoded;
+    // Blocks prefetch() acquired and fetch() has not read yet.
+    struct Prefetched {
+      uint32_t file = 0;
+      int64_t block = -1;
+      HeldRange hold;
+    };
+    std::vector<Prefetched> prefetched;
   };
+
+  // How many documents a caller prefetches at a time, which bounds the blocks
+  // a cursor holds.
+  static constexpr size_t kPrefetchDocs = 64;
 
   enum class Status {
     OK,
@@ -72,6 +89,25 @@ public:
 
   // The record of `doc`, valid until the next fetch through `cursor`.
   Status fetch(int32_t doc, Cursor& cursor, source::Record& out) const;
+
+  // Acquires the blocks holding `docs` that fetch() would read by range, in
+  // one batch per file and all files at once, so the fetches that follow do
+  // not each wait for a block; it first reads the index of each such file not
+  // read yet, the same way.  Replaces what `cursor` prefetched before.  A
+  // failure is left for the fetch, which acquires the block again.
+  void prefetch(std::span<const int32_t> docs, Cursor& cursor) const;
+
+  // Holds already acquired from a file, at their offsets.
+  using Holds = std::vector<std::pair<uint64_t, HeldRange>>;
+  // Whether a file is read by range rather than whole: its holds are not free
+  // and it is larger than what reading its index takes.
+  static bool readsByRange(InputFile& input);
+  // The index of a source file read by range (source::FileReader::openIndex),
+  // its reads acquired as METADATA unless `seeds` holds them.  nullopt (with
+  // `error`) when the header or footer does not verify: the file must be read whole.
+  static std::optional<source::FileReader> openByRange(InputFile& input, std::string* error, Holds seeds = {});
+  // The ranges openByRange reads first, which a caller may acquire in advance as seeds.
+  static std::array<ByteRange, 2> indexRanges(uint64_t size);
 
   // JSON text of a fetched record: its bytes as submitted, or, for a document
   // received as a serialized Map, the Map rendered as JSON. False for a placeholder.
@@ -114,12 +150,15 @@ public:
 private:
   struct OpenFile {
     std::shared_ptr<InputFile> input;
-    mutable HeldRange hold;  // the whole file, while `reader` views it
+    mutable HeldRange hold;  // the whole file, while `reader` views it; none when read by range
     mutable OnceFlag parsed;
     mutable std::optional<source::FileReader> reader;
+    mutable bool ranged = false;  // `reader` reads blocks by range (set before `parsed`)
+    mutable std::atomic<bool> ready{false};  // get() returned once
 
     // The parsed file, parsing it on the first call; null if it is unreadable.
-    const source::FileReader* get(const std::string& name) const;
+    // `seeds` are holds of indexRanges() a caller acquired for it.
+    const source::FileReader* get(const std::string& name, Holds seeds = {}) const;
   };
 
   // Reads the map and matches each file it names to an open handle, opening

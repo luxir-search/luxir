@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cassert>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -418,17 +419,22 @@ std::optional<Header> FileReader::parseHeader(std::string_view data, std::string
 
 namespace {
 
-// A data block header parsed at `at`; false if it does not verify.
+// The bytes of `data` from `at` on; empty past its end.
+std::string_view from(std::string_view data, uint64_t at) {
+  return at < data.size() ? data.substr((size_t)at) : std::string_view();
+}
+
+// A data block header parsed at the start of `block`; false if it does not verify.
 struct DataHeader {
   Codec codec;
   uint32_t dictId, first, nDocs, rawLen, compLen;
-  size_t payloadAt;
+  size_t payloadAt;  // from the start of the block
 };
 
-bool parseDataHeader(std::string_view data, uint64_t at, const Header& head, DataHeader& out) {
-  if (at > data.size() || data.size() - at < kMinDataHeaderBytes + kChecksumBytes) return false;
-  const char* p = data.data() + at;
-  const char* end = data.data() + data.size();
+bool parseDataHeader(std::string_view block, const Header& head, DataHeader& out) {
+  if (block.size() < kMinDataHeaderBytes + kChecksumBytes) return false;
+  const char* p = block.data();
+  const char* end = p + block.size();
   if (memcmp(p, head.sync.data(), kSyncBytes) != 0) return false;
   const char* h = p + kSyncBytes;
   if ((uint8_t)h[0] != (uint8_t)BlockKind::DATA) return false;
@@ -439,26 +445,27 @@ bool parseDataHeader(std::string_view data, uint64_t at, const Header& head, Dat
     return false;
   }
   if (end - q < 4 || get32(q) != lowChecksum(h, (size_t)(q - h))) return false;
-  out.payloadAt = (size_t)(q + 4 - data.data());
+  out.payloadAt = (size_t)(q + 4 - p);
   if (out.rawLen > kMaxRawBlock || out.nDocs > out.rawLen) return false;
   if ((uint64_t)out.first + out.nDocs > UINT32_MAX) return false;
-  if (data.size() - out.payloadAt < (size_t)out.compLen + kChecksumBytes) return false;
+  if (block.size() - out.payloadAt < (size_t)out.compLen + kChecksumBytes) return false;
   return true;
 }
 
-bool verifyDataBlock(std::string_view data, uint64_t at, const Header& head, DataHeader& dh) {
-  if (!parseDataHeader(data, at, head, dh)) return false;
-  const char* payload = data.data() + dh.payloadAt;
+// `block` starts at offset `at` of the file, which seeds its checksum.
+bool verifyDataBlock(std::string_view block, uint64_t at, const Header& head, DataHeader& dh) {
+  if (!parseDataHeader(block, head, dh)) return false;
+  const char* payload = block.data() + dh.payloadAt;
   return get32(payload + dh.compLen) == payloadChecksum(head.fileId, at, payload, dh.compLen);
 }
 
-// A dictionary block at `at`; false if it does not verify.  `blockEnd` receives
-// the offset just past it.
-bool readDictBlock(std::string_view data, uint64_t at, const Header& head, uint32_t& dictId, std::string& bytes,
-                   size_t* blockEnd = nullptr) {
-  if (at > data.size() || data.size() - at < kSyncBytes + 1 + 2 + kChecksumBytes) return false;
-  const char* p = data.data() + at;
-  const char* end = data.data() + data.size();
+// A dictionary block at the start of `block`, which starts at offset `at` of
+// the file; false if it does not verify.  `blockLen` receives its length.
+bool readDictBlock(std::string_view block, uint64_t at, const Header& head, uint32_t& dictId, std::string& bytes,
+                   size_t* blockLen = nullptr) {
+  if (block.size() < kSyncBytes + 1 + 2 + kChecksumBytes) return false;
+  const char* p = block.data();
+  const char* end = p + block.size();
   if (memcmp(p, head.sync.data(), kSyncBytes) != 0 || (uint8_t)p[kSyncBytes] != (uint8_t)BlockKind::DICT) return false;
   const char* body = p + kSyncBytes + 1;
   const char* q = body;
@@ -468,9 +475,12 @@ bool readDictBlock(std::string_view data, uint64_t at, const Header& head, uint3
   if (get32(q + len) != payloadChecksum(head.fileId, at, body, (size_t)(q - body) + len)) return false;
   dictId = id;
   bytes.assign(q, len);
-  if (blockEnd) *blockEnd = (size_t)(q + len + kChecksumBytes - data.data());
+  if (blockLen) *blockLen = (size_t)(q + len + kChecksumBytes - p);
   return true;
 }
+
+// Counts, checksum, length and magic: the fixed end of the footer.
+constexpr size_t kFooterFixed = 4 + 4 + 4 + 8 + 4 + 8;
 
 }  // namespace
 
@@ -484,18 +494,18 @@ FileReader::ScanResult FileReader::scan(std::string_view data, const Header& hea
       size_t next = pos + 1;
       if (kind == (uint8_t)BlockKind::DATA) {
         DataHeader dh;
-        if (verifyDataBlock(data, pos, head, dh)) {
+        if (verifyDataBlock(from(data, pos), pos, head, dh)) {
           result.blocks.push_back({dh.first, dh.nDocs, pos});
-          pos = dh.payloadAt + dh.compLen + kChecksumBytes;
+          pos += dh.payloadAt + dh.compLen + kChecksumBytes;
           continue;
         }
         result.badBlocks++;
       } else if (kind == (uint8_t)BlockKind::DICT) {
         uint32_t id = 0;
         std::string bytes;
-        size_t after = 0;
-        if (readDictBlock(data, pos, head, id, bytes, &after)) {
-          pos = after;
+        size_t len = 0;
+        if (readDictBlock(from(data, pos), pos, head, id, bytes, &len)) {
+          pos += len;
           result.dictionaries.emplace_back(id, std::move(bytes));
           continue;
         }
@@ -527,6 +537,64 @@ FileReader::ScanResult FileReader::scan(std::string_view data, const Header& hea
   return result;
 }
 
+bool FileReader::parseFooter(std::string_view tail, uint64_t size, std::vector<std::pair<uint32_t, uint64_t>>& dictAt,
+                             uint64_t& footerLen) {
+  footerLen = 0;
+  if (tail.size() < kFooterFixed || tail.substr(tail.size() - kEndMagic.size()) != kEndMagic) return false;
+  uint32_t len = get32(tail.data() + tail.size() - kEndMagic.size() - 4);
+  if (len < kFooterFixed || head.size > size || len > size - head.size) return false;
+  footerLen = len;
+  if (len > tail.size()) return false;  // the caller reads more of the file
+  const char* start = tail.data() + tail.size() - len;
+  const char* counts = tail.data() + tail.size() - kFooterFixed;
+  uint32_t nDicts = get32(counts);
+  uint32_t nBlocks = get32(counts + 4);
+  uint32_t docCount = get32(counts + 8);
+  // Every entry takes at least two bytes, so a count the footer cannot hold
+  // is refused before any allocation sized by it.
+  uint64_t minEntries = (uint64_t)nDicts * 2 + (uint64_t)nBlocks * 2;
+  if (minEntries + kFooterFixed > len || get64(counts + 12) != XXH3_64bits(start, (size_t)(counts + 12 - start))) {
+    return false;
+  }
+  const char* p = start;
+  bool parsed = true;
+  dictAt.clear();
+  for (uint32_t i = 0; i < nDicts && parsed; i++) {
+    uint32_t id = 0;
+    uint64_t at = 0;
+    parsed = getVarint32(p, counts, id) && getVarint(p, counts, at);
+    dictAt.emplace_back(id, at);
+  }
+  index.clear();
+  index.reserve(nBlocks);
+  uint32_t first = 0;
+  uint64_t at = 0;
+  for (uint32_t i = 0; i < nBlocks && parsed; i++) {
+    uint32_t dFirst = 0;
+    uint64_t dAt = 0;
+    parsed = getVarint32(p, counts, dFirst) && getVarint(p, counts, dAt);
+    first += dFirst;
+    at += dAt;
+    index.push_back({first, 0, at});
+  }
+  if (!parsed || p != counts) return false;
+  for (size_t i = 0; i < index.size(); i++) {
+    uint32_t last = i + 1 < index.size() ? index[i + 1].firstOrdinal : docCount;
+    if (last < index[i].firstOrdinal || (i > 0 && index[i].firstOrdinal <= index[i - 1].firstOrdinal)) return false;
+    index[i].nDocs = last - index[i].firstOrdinal;
+  }
+  docs = docCount;
+  return true;
+}
+
+void FileReader::prepareDictionaries() {
+  for (auto& [id, bytes] : dicts) {
+    DecompressDict dict(ZSTD_createDDict(bytes.data(), bytes.size()));
+    if (!dict) throw std::bad_alloc();
+    decompressDicts.emplace_back(id, std::move(dict));
+  }
+}
+
 std::optional<FileReader> FileReader::open(std::string_view data, std::string* error) {
   auto head = parseHeader(data, error);
   if (!head) return std::nullopt;
@@ -535,60 +603,15 @@ std::optional<FileReader> FileReader::open(std::string_view data, std::string* e
   reader.head = std::move(*head);
 
   // The footer is an accelerator: any inconsistency falls back to a scan.
-  bool footerOk = false;
-  if (data.size() >= reader.head.size + 8 + kEndMagic.size() + 4 && data.substr(data.size() - kEndMagic.size()) == kEndMagic) {
-    uint32_t footerLen = get32(data.data() + data.size() - kEndMagic.size() - 4);
-    constexpr size_t tail = 4 + 4 + 4 + 8 + 4 + 8;  // counts, checksum, length, magic
-    if (footerLen >= tail && footerLen <= data.size() - reader.head.size) {
-      const char* start = data.data() + data.size() - footerLen;
-      const char* counts = data.data() + data.size() - tail;
-      uint32_t nDicts = get32(counts);
-      uint32_t nBlocks = get32(counts + 4);
-      uint32_t docCount = get32(counts + 8);
-      // Every entry takes at least two bytes, so a count the footer cannot hold
-      // is refused before any allocation sized by it.
-      uint64_t minEntries = (uint64_t)nDicts * 2 + (uint64_t)nBlocks * 2;
-      if (minEntries + tail <= footerLen &&
-          get64(counts + 12) == XXH3_64bits(start, (size_t)(counts + 12 - start))) {
-        const char* p = start;
-        bool parsed = true;
-        std::vector<std::pair<uint32_t, uint64_t>> dictAt;
-        for (uint32_t i = 0; i < nDicts && parsed; i++) {
-          uint32_t id = 0;
-          uint64_t at = 0;
-          parsed = getVarint32(p, counts, id) && getVarint(p, counts, at);
-          dictAt.emplace_back(id, at);
-        }
-        reader.index.reserve(nBlocks);
-        uint32_t first = 0;
-        uint64_t at = 0;
-        for (uint32_t i = 0; i < nBlocks && parsed; i++) {
-          uint32_t dFirst = 0;
-          uint64_t dAt = 0;
-          parsed = getVarint32(p, counts, dFirst) && getVarint(p, counts, dAt);
-          first += dFirst;
-          at += dAt;
-          reader.index.push_back({first, 0, at});
-        }
-        footerOk = parsed && p == counts;
-        for (size_t i = 0; footerOk && i < reader.index.size(); i++) {
-          uint32_t last = i + 1 < reader.index.size() ? reader.index[i + 1].firstOrdinal : docCount;
-          if (last < reader.index[i].firstOrdinal || (i > 0 && reader.index[i].firstOrdinal <= reader.index[i - 1].firstOrdinal)) {
-            footerOk = false;
-            break;
-          }
-          reader.index[i].nDocs = last - reader.index[i].firstOrdinal;
-        }
-        for (auto [id, at] : dictAt) {
-          if (!footerOk) break;
-          std::string bytes;
-          uint32_t gotId = 0;
-          if (!readDictBlock(data, at, reader.head, gotId, bytes) || gotId != id) { footerOk = false; break; }
-          reader.dicts.emplace_back(id, std::move(bytes));
-        }
-        reader.docs = docCount;
-      }
-    }
+  std::vector<std::pair<uint32_t, uint64_t>> dictAt;
+  uint64_t footerLen = 0;
+  bool footerOk = reader.parseFooter(data, data.size(), dictAt, footerLen);
+  for (auto [id, at] : dictAt) {
+    if (!footerOk) break;
+    std::string bytes;
+    uint32_t gotId = 0;
+    if (!readDictBlock(from(data, at), at, reader.head, gotId, bytes) || gotId != id) { footerOk = false; break; }
+    reader.dicts.emplace_back(id, std::move(bytes));
   }
   reader.footerOk = footerOk;
   if (!footerOk) {
@@ -600,12 +623,62 @@ std::optional<FileReader> FileReader::open(std::string_view data, std::string* e
     reader.docs = 0;
     for (auto& b : reader.index) reader.docs = std::max(reader.docs, b.firstOrdinal + b.nDocs);
   }
-  for (auto& [id, bytes] : reader.dicts) {
-    DecompressDict dict(ZSTD_createDDict(bytes.data(), bytes.size()));
-    if (!dict) throw std::bad_alloc();
-    reader.decompressDicts.emplace_back(id, std::move(dict));
-  }
+  reader.prepareDictionaries();
   return reader;
+}
+
+std::optional<FileReader> FileReader::openIndex(uint64_t size, const ReadRange& read, std::string* error) {
+  auto fail = [&](const char* why) -> std::optional<FileReader> {
+    if (error) *error = why;
+    return std::nullopt;
+  };
+  auto head = parseHeader(read(0, std::min<uint64_t>(size, kIndexHeadBytes)), error);
+  if (!head) return std::nullopt;
+  FileReader reader;
+  reader.head = std::move(*head);
+  std::vector<std::pair<uint32_t, uint64_t>> dictAt;
+  uint64_t footerLen = 0;
+  uint64_t tailLen = std::min<uint64_t>(size, kIndexTailBytes);
+  bool footerOk = reader.parseFooter(read(size - tailLen, tailLen), size, dictAt, footerLen);
+  if (!footerOk && footerLen > tailLen) footerOk = reader.parseFooter(read(size - footerLen, footerLen), size, dictAt, footerLen);
+  if (!footerOk) return fail("source file footer does not verify");
+
+  // Blocks are contiguous, so each one ends where the next block, a
+  // dictionary or the footer starts.
+  uint64_t footerStart = size - footerLen;
+  std::vector<uint64_t> starts;
+  starts.reserve(reader.index.size() + dictAt.size());
+  for (const auto& block : reader.index) starts.push_back(block.offset);
+  for (auto [id, at] : dictAt) starts.push_back(at);
+  std::ranges::sort(starts);
+  auto endOf = [&](uint64_t at) {
+    auto it = std::ranges::upper_bound(starts, at);
+    return it == starts.end() ? footerStart : *it;
+  };
+  auto inBody = [&](uint64_t at) { return at >= reader.head.size && at < footerStart; };
+  reader.ends.reserve(reader.index.size());
+  for (const auto& block : reader.index) {
+    if (!inBody(block.offset)) return fail("source file footer names a block outside the file");
+    reader.ends.push_back(endOf(block.offset));
+  }
+  for (auto [id, at] : dictAt) {
+    if (!inBody(at)) return fail("source file footer names a dictionary outside the file");
+    std::string bytes;
+    uint32_t gotId = 0;
+    if (!readDictBlock(read(at, endOf(at) - at), at, reader.head, gotId, bytes) || gotId != id) {
+      return fail("source file dictionary does not verify");
+    }
+    reader.dicts.emplace_back(id, std::move(bytes));
+  }
+  reader.footerOk = true;
+  reader.byRange = true;
+  reader.prepareDictionaries();
+  return reader;
+}
+
+std::pair<uint64_t, uint64_t> FileReader::blockExtent(size_t i) const {
+  if (i >= ends.size()) return {0, 0};
+  return {index[i].offset, ends[i] - index[i].offset};
 }
 
 int64_t FileReader::blockFor(uint32_t ordinal, int64_t hint) const {
@@ -644,20 +717,31 @@ const ZSTD_DDict_s* FileReader::decompressDict(uint32_t dictId) const {
 }
 
 bool FileReader::rawBlock(size_t i, RawBlock& out) const {
+  assert(!byRange && "a reader from openIndex reads blocks from their bytes");
+  return i < index.size() && rawBlock(i, from(data, index[i].offset), out);
+}
+
+bool FileReader::rawBlock(size_t i, std::string_view block, RawBlock& out) const {
   if (i >= index.size()) return false;
   DataHeader dh;
-  if (!verifyDataBlock(data, index[i].offset, head, dh)) return false;
+  if (!verifyDataBlock(block, index[i].offset, head, dh)) return false;
   out.codec = dh.codec;
   out.dictId = dh.dictId;
   out.nDocs = dh.nDocs;
   out.rawLen = dh.rawLen;
-  out.payload = data.substr(dh.payloadAt, dh.compLen);
+  out.payload = block.substr(dh.payloadAt, dh.compLen);
   return dh.first == index[i].firstOrdinal && dh.nDocs == index[i].nDocs;
 }
 
 bool FileReader::readBlock(size_t i, Codecs& codecs, DecodedBlock& out) const {
+  assert(!byRange && "a reader from openIndex reads blocks from their bytes");
   RawBlock raw;
   return rawBlock(i, raw) && decodeBlock(i, raw, codecs, out);
+}
+
+bool FileReader::readBlock(size_t i, std::string_view block, Codecs& codecs, DecodedBlock& out) const {
+  RawBlock raw;
+  return rawBlock(i, block, raw) && decodeBlock(i, raw, codecs, out);
 }
 
 bool FileReader::decodeBlock(size_t i, const RawBlock& raw, Codecs& codecs, DecodedBlock& out) const {
