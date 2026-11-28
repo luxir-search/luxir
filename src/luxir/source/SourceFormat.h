@@ -45,6 +45,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -237,14 +238,35 @@ private:
   void seal();
 };
 
-// Read side over the bytes of a whole file (mapped or in memory).  The bytes
-// must outlive the reader.
+// Read side over the bytes of a whole file (mapped or in memory), which must
+// outlive the reader, or over a file read by range (openIndex).
 class FileReader {
 public:
   // Verifies the header and builds the block index from the footer, or by
   // scanning when the footer does not verify.  nullopt (with `error`) if the
   // header itself is unusable.
   static std::optional<FileReader> open(std::string_view data, std::string* error = nullptr);
+
+  // `length` bytes at `offset` of the file, valid until the next call.
+  using ReadRange = std::function<std::string_view(uint64_t offset, uint64_t length)>;
+  // The prefix and suffix of the file openIndex reads first; it reads more
+  // only for a longer footer and for the dictionaries.
+  static constexpr uint64_t kIndexHeadBytes = 4096;
+  static constexpr uint64_t kIndexTailBytes = 16384;
+
+  // Builds the index of a file of `size` bytes from its header, footer and
+  // dictionaries alone, read through `read`, so a file on remote storage need
+  // not be read whole.  Its blocks are then read with the block overloads
+  // below, from the bytes at blockExtent().  nullopt (with `error`) when the
+  // header or the footer does not verify: such a file must be read whole and
+  // scanned, with open().
+  static std::optional<FileReader> openIndex(uint64_t size, const ReadRange& read, std::string* error = nullptr);
+
+  // Offset and length of block `i` in the file, from the block's start up to
+  // whatever follows it.  Only a reader from openIndex knows them; {0, 0} otherwise.
+  std::pair<uint64_t, uint64_t> blockExtent(size_t i) const;
+  // Whether the reader came from openIndex, so holds no file bytes.
+  bool indexOnly() const { return byRange; }
 
   const Header& header() const { return head; }
   uint32_t docCount() const { return docs; }
@@ -255,8 +277,13 @@ public:
   // lookup found; it and its successor are tried before the binary search.
   int64_t blockFor(uint32_t ordinal, int64_t hint = -1) const;
 
-  // Verifies and decompresses block `i`.  False if it is damaged.
+  // Verifies and decompresses block `i`.  False if it is damaged.  The
+  // overloads taking `block` read it from those bytes, which start at the
+  // block's offset (blockExtent), instead of from the whole file.  A reader
+  // from openIndex has no file bytes: it must use the overloads taking
+  // `block`, and the others assert.
   bool readBlock(size_t i, Codecs& codecs, DecodedBlock& out) const;
+  bool readBlock(size_t i, std::string_view block, Codecs& codecs, DecodedBlock& out) const;
 
   // The still-compressed payload of block `i` after verifying it, for verbatim copies.
   struct RawBlock {
@@ -267,6 +294,7 @@ public:
     std::string_view payload;
   };
   bool rawBlock(size_t i, RawBlock& out) const;
+  bool rawBlock(size_t i, std::string_view block, RawBlock& out) const;
 
   // Decompresses block `i` from `raw`, which rawBlock() returned for it, without
   // verifying it again.  False if it does not decode.
@@ -293,12 +321,20 @@ private:
   std::string_view data;
   Header head;
   std::vector<BlockRef> index;
+  std::vector<uint64_t> ends;  // where each block's extent ends; openIndex only
   std::vector<std::pair<uint32_t, std::string>> dicts;
   std::vector<std::pair<uint32_t, DecompressDict>> decompressDicts;
   uint32_t docs = 0;
   bool footerOk = false;
+  bool byRange = false;  // from openIndex: `data` is empty
 
   const ZSTD_DDict_s* decompressDict(uint32_t dictId) const;
+  // Parses the footer at the end of `tail`, the last bytes of a file of
+  // `size`, into the index; the dictionary offsets go to `dictAt`.  False if
+  // it does not verify, with `footerLen` set when the footer is longer than `tail`.
+  bool parseFooter(std::string_view tail, uint64_t size, std::vector<std::pair<uint32_t, uint64_t>>& dictAt,
+                   uint64_t& footerLen);
+  void prepareDictionaries();
 };
 
 // Seed for the checksum of a block that starts at `blockOffset` in a file.

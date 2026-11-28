@@ -110,12 +110,23 @@ protected:
     return !fileExists(dir, name);
   }
 
+  // 400 letters and spaces that compress poorly, so source files have some size.
+  static std::string noise(uint64_t& seed) {
+    std::string s;
+    for (int i = 0; i < 400; i++) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      s.push_back("abcdefghijklmnopqrstuvwxyz "[(seed >> 33) % 27]);
+    }
+    return s;
+  }
+
   // Overwrites a file with bytes that are not a source file.
-  static void damage(Directory& dir, const std::string& name) {
+  static void damage(Directory& dir, const std::string& name) { replace(dir, name, std::string(64, 'x')); }
+
+  static void replace(Directory& dir, const std::string& name, const std::string& junk) {
     dir.deleteFile(name);  // files are installed create-only
     auto file = dir.createFile(name);
     OutputStream out(file.get());
-    std::string junk(64, 'x');
     out.write(junk.data(), junk.size());
     out.close();
     dir.finishFile(*file);
@@ -178,6 +189,115 @@ TEST_F(SourceStoreTest, snapshotOpenReadsNoSourceFile) {
   EXPECT_EQ(R"({"id":"a","n_i":42})", json);
   for (const auto& name : names) EXPECT_NE(0u, counters->fileStats(name).acquires) << name;
   EXPECT_TRUE(source->healthy());
+}
+
+// On storage whose holds are not free (remote or cached), returning a few
+// hits' _source reads each source file's index and the blocks holding those
+// records, in batches, never a whole file.
+TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  iw->mergePolicy->setMergeFactor(100);
+  enableSource(helper, [](Resource& r) { r.min_file_bytes = 0; r.max_files = 100; r.chunk_size_bytes = 1024; });
+  constexpr int kFlushes = 3, kDocs = 600, kEvery = 200;
+  uint64_t seed = 1;
+  std::vector<std::string> expected;
+  for (int f = 0; f < kFlushes; f++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < kDocs; i++) {
+      auto id = std::to_string(f * kDocs + i);
+      bool pick = i % kEvery == 7;
+      auto body = noise(seed);
+      docs.push_back(flatdoc("id", id, "pick_s", pick ? "yes" : "no", "body_s", body));
+      if (pick) expected.push_back(R"({"id":")" + id + R"(","pick_s":"yes","body_s":")" + body + R"("})");
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(forceMerge(helper).success);
+  auto info = readDurableIndexInfo(iw->dir);
+  ASSERT_EQ(1u, info->segments.size());
+  std::vector<api::FileDescriptor> files;
+  for (const auto& file : manifestFiles(*info)) {
+    if (isSourceDataFile(file.name)) files.push_back(file);
+  }
+  ASSERT_EQ((size_t)kFlushes, files.size());  // the merged segment references every flush's file
+
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main").topDocs("q").matchQuery("pick_s", "yes").fields({"_source"}).limit(-1);
+  req->execute(std::make_shared<IndexReader>(dir));
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  std::vector<std::string> got;
+  for (const auto& doc : req->getDocs()) {
+    const auto* value = find(doc, "_source");
+    got.push_back(value && std::get_if<std::string>(value) ? std::get<std::string>(*value) : "");
+  }
+  std::ranges::sort(got);
+  std::ranges::sort(expected);
+  EXPECT_EQ(expected, got);
+
+  for (const auto& file : files) {
+    SCOPED_TRACE(file.name);
+    auto stats = counters->fileStats(file.name);
+    EXPECT_EQ(0u, stats.wholeFileAccesses);
+    EXPECT_GE(stats.batches, 1u);
+    uint64_t metadataBytes = 0, dataParts = 0;
+    for (auto [offset, length] : stats.metadataParts) metadataBytes += length;
+    for (auto part : stats.parts) {
+      if (stats.metadataParts.contains(part)) continue;
+      dataParts++;
+      EXPECT_LE(part.second, 4096u);  // one block, not the file
+    }
+    EXPECT_LE(dataParts, (uint64_t)(kDocs / kEvery));
+    EXPECT_LE(metadataBytes, source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes);
+    EXPECT_LT(stats.acquiredBytes * 4, (uint64_t)file.size);
+  }
+}
+
+// On lazy storage a source file whose footer does not verify is read whole and
+// scanned, as on local storage, and still serves every record.
+TEST_F(SourceStoreTest, lazyStorageReadsAFileWithADamagedFooterWhole) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  enableSource(helper, [](Resource& r) { r.chunk_size_bytes = 1024; });
+  uint64_t seed = 2;
+  std::vector<Doc> docs;
+  std::vector<std::string> expected;
+  for (int i = 0; i < 200; i++) {
+    auto body = noise(seed);
+    docs.push_back(flatdoc("id", std::to_string(i), "body_s", body));
+    expected.push_back(R"({"id":")" + std::to_string(i) + R"(","body_s":")" + body + R"("})");
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto files = sourceFileNames(*readDurableIndexInfo(iw->dir));
+  ASSERT_EQ(1u, files.size());
+  auto input = iw->dir.openFile(files[0]);
+  auto hold = input->acquire({0, input->size()});
+  std::string bytes(hold.getData(), hold.getLength());
+  ASSERT_GT(bytes.size(), source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes);
+  bytes[bytes.size() - 20] ^= 1;  // the footer checksum
+  hold = {};
+  input.reset();
+  replace(iw->dir, files[0], bytes);
+
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main").topDocs("q").allQuery().fields({"_source"}).limit(-1);
+  req->execute(std::make_shared<IndexReader>(dir));
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  std::vector<std::string> got;
+  for (const auto& doc : req->getAllDocs()) {
+    const auto* value = find(doc, "_source");
+    got.push_back(value && std::get_if<std::string>(value) ? std::get<std::string>(*value) : "");
+  }
+  std::ranges::sort(got);
+  std::ranges::sort(expected);
+  EXPECT_EQ(expected, got);
+  auto stats = counters->fileStats(files[0]);
+  EXPECT_EQ(1u, stats.wholeFileAccesses);
+  EXPECT_EQ(2u, stats.metadataParts.size());  // the head and tail it tried first
 }
 
 TEST_F(SourceStoreTest, mergeReferencesFilesWorthKeeping) {
