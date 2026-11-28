@@ -331,7 +331,8 @@ public:
 // the field's record.
 struct PlannedRead {
   enum class Kind : uint8_t {
-    NORMS,  // the norms a scorer reads, and the docs bitmap of sparse norms
+    NORMS,     // the norms a scorer reads, and the docs bitmap of sparse norms
+    POSTINGS,  // the term's docs a scorer reads, and its positions with `positions`
   };
   Kind kind;
   IndexReader* view;
@@ -340,6 +341,8 @@ struct PlannedRead {
   // The segments the root being built proves empty are skipped: it reads
   // nothing there. Null when it prunes none.
   const SegmentMask* mask;
+  std::string_view text;   // POSTINGS: the term, as the dictionary holds it
+  bool positions = false;  // POSTINGS: the scorer reads its positions too
 };
 
 // Where the weights of one request register their PlannedReads. Weights are
@@ -1724,10 +1727,11 @@ public:
     }
 
     // Registers a part the weight being built will read; see PlannedRead.
-    void planRead(PlannedRead::Kind kind, CachedFieldInfo& field, const CachedTermInfo* term = nullptr) {
+    void planRead(PlannedRead::Kind kind, CachedFieldInfo& field, const CachedTermInfo* term = nullptr,
+                  std::string_view text = {}, bool positions = false) {
       if (!planning.plannedReads) return;
       const SegmentMask* mask = buildingRoot.planning == &planning ? buildingRoot.mask : nullptr;
-      planning.plannedReads->add({kind, &topReader, &field, term, mask});
+      planning.plannedReads->add({kind, &topReader, &field, term, mask, text, positions});
     }
 
     // return number of segments

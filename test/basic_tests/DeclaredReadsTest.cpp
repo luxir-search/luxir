@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "luxir/api/build.h"
+#include "luxir/query/TermFactsCache.h"
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/store/DelegatingDirectory.h"
@@ -191,9 +192,9 @@ TEST_F(DeclaredReadsTest, dispatchedSearchResumesAfterRounds) {
   auto [hits, profile] = search(h, true);
   EXPECT_EQ(expected, hits);
   EXPECT_GT(deferral.batchesElsewhere.load(), elsewhere);
-  // Routing and a small dictionary, postings, then norms: the stored id
+  // Routing and a small dictionary, then postings and norms: the stored id
   // fields of the hits are read on demand.
-  EXPECT_GE(profile.io_acquire_rounds, 3u);
+  EXPECT_GE(profile.io_acquire_rounds, 2u);
   EXPECT_GT(profile.io_acquire_batches, 3u);
 }
 
@@ -602,5 +603,124 @@ TEST_F(DeclaredReadsTest, termSetPointLookupsMatchTheDictionary) {
     if (rng() % 2) candidates.push_back("!");
     if (rng() % 2) candidates.push_back("~~");
     trial(candidates);
+  }
+}
+
+// A term's statistics come from its blocks: they hold no postings in any
+// segment, and a docs enum acquires its segment's docs when it is built.
+TEST_F(DeclaredReadsTest, termStatisticsHoldNoPostings) {
+  LuxirNode node(lazyConfig());
+  CollectionHelper h(node, "main");
+  index(h, 2);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  auto docsHeld = [&](IndexReader::Segment& segment) {
+    const auto* record = segment.postingsReader().fieldInfo("body_w");
+    return segment.segmentCore().held(record->terms()->runs.front().docs);
+  };
+  MemPool pool;
+  TermFactsCache cache(pool, *reader);
+  auto* field = cache.getCachedFieldInfo("body_w");
+  ASSERT_NE(nullptr, field);
+  auto* term = cache.getCachedTerminfo(*field, "hay");
+  ASSERT_NE(nullptr, term);
+  EXPECT_EQ(4, term->termStats.docFreq);
+  for (auto& segment : reader->segments()) EXPECT_FALSE(docsHeld(segment)) << segment.ord;
+  auto& segment = reader->segments()[1];
+  auto* docs = term->useDocsEnum<DocsEnumTier::DOCS>(pool, segment);
+  ASSERT_NE(nullptr, docs);
+  EXPECT_NE(DocsOnlyEnum::END, docs->advance(0));
+  EXPECT_TRUE(docsHeld(segment));
+  EXPECT_FALSE(docsHeld(reader->segments()[0]));
+}
+
+namespace {
+
+// A segment per day from `first` to `last`; day d has d of its four
+// documents with "needle", so a term's statistics differ by segment.
+void indexDays(CollectionHelper& h, int first, int last) {
+  for (int day = first; day <= last; ++day) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 4; ++i) {
+      docs.push_back(flatdoc("id", std::format("{}-{}", day, i), "when_dt", std::format("2026-01-0{}", day),
+                             "body_w", i < day ? "needle hay" : "hay hay"));
+    }
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+}
+
+enum class DayQuery { BOOLEAN_FILTER, TOP_DOCS_FILTER, PHRASE };
+
+// The hits with their scores, and the rounds the search waited on.
+std::pair<std::vector<std::string>, uint64_t> lastDay(CollectionHelper& h, DayQuery kind) {
+  auto req = localReq(h.getSearchEngine());
+  auto& q = req->collection("main").profile().topDocs().fields({"id", "_score_"}).withStats();
+  auto& mr = q.mr();
+  auto filter = qb::range(mr, "when_dt", qb::valStr(mr, "2026-01-04"), nullptr, nullptr, nullptr);
+  switch (kind) {
+    case DayQuery::BOOLEAN_FILTER:
+      qb::setQuery(q, qb::boolean(mr, {qb::match(mr, "body_w", "needle")}, {}, {}, {filter}));
+      break;
+    case DayQuery::TOP_DOCS_FILTER: q.matchQuery("body_w", "needle").filter(filter); break;
+    case DayQuery::PHRASE: q.phraseQuery("body_w", {"needle", "hay"}).filter(filter); break;
+  }
+  req->execute();
+  EXPECT_OK(req);
+  std::vector<std::string> hits;
+  for (const auto& doc : req->getDocs()) hits.push_back(docToString(doc));
+  return {hits, req->responses.back()->proto.profile.value_or(api::ExecutionProfile{}).io_acquire_rounds};
+}
+
+}  // namespace
+
+// A match or phrase with a date filter that excludes every segment but the
+// last reads postings, positions and norms only there, declared ahead in a
+// batch, whether the filter is a Boolean clause or a TopDocs filter. Its
+// scores equal the resident ones, whose statistics cover every segment, and
+// it waits on no more rounds than over the last segment alone.
+TEST_F(DeclaredReadsTest, prunedSegmentsReadNoPostings) {
+  LuxirConfig ramConfig;
+  LuxirNode ram(ramConfig);
+  CollectionHelper resident(ram, "main");
+  indexDays(resident, 1, 4);
+  for (auto kind : {DayQuery::BOOLEAN_FILTER, DayQuery::TOP_DOCS_FILTER, DayQuery::PHRASE}) {
+    SCOPED_TRACE((int)kind);
+    auto expected = lastDay(resident, kind).first;
+    ASSERT_EQ(4u, expected.size());
+    uint64_t alone;
+    {
+      LuxirNode node(lazyConfig());
+      CollectionHelper h(node, "main");
+      indexDays(h, 4, 4);  // the segment the filter keeps, alone
+      alone = lastDay(h, kind).second;
+    }
+    LuxirNode node(lazyConfig());
+    CollectionHelper h(node, "main");
+    indexDays(h, 1, 4);
+    {
+      std::lock_guard lock(deferral.mutex);
+      deferral.batched.clear();
+    }
+    auto [hits, rounds] = lastDay(h, kind);
+    EXPECT_EQ(expected, hits);
+    EXPECT_LE(rounds, alone);
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(4u, reader->segments().size());
+    for (auto& segment : reader->segments()) {
+      const auto* record = segment.postingsReader().fieldInfo("body_w");
+      const auto& run = record->terms()->runs.front();
+      auto norms = record->normsValues(segment.maxDoc());
+      auto& core = segment.segmentCore();
+      bool kept = std::string_view(segment.postingsReader().fieldInfo("id")->dictionaryBounds()->lower) == "4-0";
+      SCOPED_TRACE(segment.ord);
+      EXPECT_EQ(kept, core.held(run.docs));
+      EXPECT_EQ(kept && kind == DayQuery::PHRASE, core.held(run.positions));
+      EXPECT_EQ(kept, core.held(norms));
+      if (kept) {
+        EXPECT_TRUE(deferral.wasBatched(run.docs));
+        EXPECT_TRUE(deferral.wasBatched(norms));
+        EXPECT_EQ(kind == DayQuery::PHRASE, deferral.wasBatched(run.positions));
+      }
+    }
   }
 }

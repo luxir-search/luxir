@@ -391,6 +391,7 @@ public:
             : context.getCachedTerminfo(*fieldInfo, term.text);
         if (termInfos[i] != nullptr) {
           anyTerm = true;
+          context.planRead(PlannedRead::Kind::POSTINGS, *fieldInfo, termInfos[i], term.text);
           const auto& stats = termInfos[i]->termStats;
           termStats.docFreq = std::max(termStats.docFreq, stats.docFreq);
           termStats.totalTermFreq += stats.totalTermFreq;

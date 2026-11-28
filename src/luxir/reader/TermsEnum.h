@@ -148,24 +148,54 @@ public:
   // to construct independent DocsEnums without retaining this mutable enum or
   // seeking the term dictionary again.
   struct PostingsState {
+    // The term's docs when held at capture; see docs().
     InputStream docIS;
+    // Where docs() and positions() acquire what the state was captured
+    // without: null when it holds its docs and has no positions.
+    SegmentCore* core = nullptr;
     // The positions a consumer of them holds (positions()), null for none:
     // a plain docs or freqs consumer acquires no positions.
-    SegmentCore* core = nullptr;
     field_parts::Slice positionsPart;
-    EncodedImpactFrontier termImpactFrontier;
-    // Offsets are relative to docIS and positionsPart, respectively.
+    // For a state captured without its docs (postingsState(false)), the run
+    // docs they lie in: held whole (docsWhole) or only the term's range.
+    const field_parts::Slice* runDocs = nullptr;
+    const char* termImpactFrontierPtr = nullptr;
+    // Offsets are relative to docIS (see docsBegin()) and positionsPart,
+    // respectively.
     int64_t docsStart = 0;
     int64_t docsEnd = 0;
     int64_t posStart = 0;
     int64_t totalTermFreq = 0;
+    int64_t termOrdinal = -1;
+    uint32_t termImpactFrontierLen = 0;
     int32_t docFreq = 0;
     int32_t packedBlockCount = 0;
-    int64_t termOrdinal = -1;
     int32_t pulsedDoc = -1;
     int32_t pulsedPos = -1;
     bool hasFreqs = false;
     bool hasPositions = false;
+    bool docsWhole = false;
+
+    /// The docs part docs() acquires: null for a state that holds its docs,
+    /// and for inline postings.
+    field_parts::Slice docsPart() const {
+      if (!runDocs) return {};
+      return docsWhole ? *runDocs : runDocs->subSlice((uint64_t)docsStart, (uint64_t)(docsEnd - docsStart));
+    }
+
+    /// Where the term's docs start in docs(): a stream over only the term's
+    /// range starts with them.
+    int64_t docsBegin() const noexcept { return runDocs && !docsWhole ? 0 : docsStart; }
+
+    /// The term's docs, positioned at its first: those held at capture, or
+    /// acquired by the call and held by the segment from then on.
+    InputStream docs() const {
+      if (!runDocs) return docIS;
+      auto bytes = core->slice(docsPart());
+      InputStream in(bytes.data(), bytes.data() + bytes.size());
+      in.seek(docsBegin());
+      return in;
+    }
 
     /// The term's positions, positioned at its first: acquired by the first
     /// call, held by the segment from then on.
@@ -516,7 +546,11 @@ public:
     return {start, (uint32_t) (p - start)};
   }
 
-  PostingsState postingsState() {
+  /// The current term's postings. With holdDocs false, a state on a file
+  /// without free holds is captured from the term block alone, and its docs
+  /// are acquired when a consumer reads them (PostingsState::docs()): its
+  /// statistics then cost no postings read.
+  PostingsState postingsState(bool holdDocs = true) {
     assert(ordInBlock >= 0);
     decodePostings();
 
@@ -527,7 +561,9 @@ public:
     state.docFreq = docFreq();
     state.packedBlockCount = packedBlockCount();
     state.totalTermFreq = totalTermFreq();
-    state.termImpactFrontier = currentTermImpactFrontierSpan();
+    auto frontier = currentTermImpactFrontierSpan();
+    state.termImpactFrontierPtr = frontier.ptr;
+    state.termImpactFrontierLen = frontier.len;
 
     uint64_t startOffset = ordInBlock == 0 ? 0 : docsEnds[(size_t) ordInBlock - 1];
     uint64_t endOffset = docsEnds[(size_t) ordInBlock];
@@ -547,7 +583,12 @@ public:
       }
     } else {
       if (!runDocsWhole && pointRead(run->docs)) runDocsWhole = true;
-      if (runDocsWhole) {
+      if (!holdDocs && !segmentCore.holdsFree(run->docs.location.filenum())) {
+        // Located only: docs() holds them, the same part termDocsPart() names.
+        state.core = &segmentCore;
+        state.runDocs = &run->docs;
+        state.docsWhole = runDocsWhole;
+      } else if (runDocsWhole) {
         if (!runDocsHeld) {
           runDocs = streamThrough(run->docs);
           runDocsHeld = true;

@@ -560,8 +560,13 @@ public:
       return false;
     }
     int64_t filterCost = 0;
+    bool evaluated = false;
     MemPool pool;
     for (auto& segment : reader.segments()) {
+      // A segment the weight proves empty never runs the route, so it adds
+      // no filter cost, and its filters' readers are not opened there.
+      if (weight.provenEmpty(segment)) continue;
+      evaluated = true;
       auto savepoint = pool.getSavePoint();
       int64_t segmentCost =
           weight.sparseFilteredTopKCost(pool, segment);
@@ -571,6 +576,12 @@ public:
         return false;
       }
       filterCost += segmentCost;
+    }
+    // Proven empty everywhere (the empty weight of a root no segment can
+    // match): nothing to reroute, the verdict the weight's cost would give.
+    if (!evaluated) {
+      skipCount(SkipStats::sparseFilteredTopKShapeRejects);
+      return false;
     }
     bool admitted = filterCost <= std::max<int64_t>(
         1, reader.maxDoc() / densityInverse);
