@@ -951,6 +951,10 @@ the node unlimited. The resolved values are logged at startup.
   RAM against it, so a release that finds the budget over its cap flushes the
   idle inverter offering the most relief above the pressure flush floor.
   Retained delete packets count against the budget and are not flush relief.
+  Inverters still flushing count too: while the budget is over its cap and a
+  flush is in flight, new update batches that add documents wait for flushes
+  to finish before they are indexed (requests see a slower reply, not an
+  error), so indexing RAM stays near the cap when flushes fall behind ingest.
   It defaults to half of `--max-ram-mb`, and to none at all on a `--read-only`
   node, which never indexes. `0` leaves it unlimited.
 - `indexing.max-inverter-ram-mb` flushes one inverter to a segment when it grows
