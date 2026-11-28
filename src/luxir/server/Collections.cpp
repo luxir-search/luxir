@@ -262,7 +262,12 @@ void Collections::expireRetirements() {
   }
   for (const auto& [tenant, catalog] : pending) {
     auto& storage = *catalog;
-    auto lock = storage.transition();
+    // A delete holds the transition through its fsyncs and tree removal, which
+    // can take minutes on a slow disk. Waiting here would pin a second control
+    // thread and queue every other control request behind the delete; the
+    // retirement stays pending, so the next tick sweeps it.
+    auto lock = storage.tryTransition();
+    if (!lock.owns_lock()) continue;
     storage.expire([&](const auto& entry) {
       std::lock_guard guard(slotsMutex);
       auto slot = slots.find({tenant, *entry.name});
@@ -802,7 +807,11 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
     throw CollectionUnavailableError("collection '" + key.label() + "' changed while deletion started");
   }
   registered(key, deleting);
+  // Logged up front: the fsyncs and tree removal below can block for minutes.
+  LOG_INFO("Deleting collection: {}", key.label());
+  auto started = std::chrono::steady_clock::now();
   auto fail = [&](std::string reason) {
+    LOG_WARN("Delete of collection '{}' failed: {}", key.label(), reason);
     auto failed = Collection::placeholder(key, "delete failed: " + reason);
     if (map.replace(key, deleting, failed)) registered(key, failed);
   };
@@ -827,6 +836,8 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
     throw std::runtime_error("collection '" + key.label() + "' tombstone disappeared during deletion");
   }
   removed(key);
+  LOG_INFO("Deleted collection: {} in {} ms", key.label(),
+           (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
 }
 
 void Collections::detach(const CollectionId& key, std::string_view target) {
