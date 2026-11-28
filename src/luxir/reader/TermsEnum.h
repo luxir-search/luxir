@@ -273,7 +273,8 @@ public:
   /// The positions part a consumer of the current term's positions holds
   /// (PostingsState::positions()): none for a term with inline postings or a
   /// field without positions, the run's positions when they are read whole
-  /// (readsWhole()), else only the term's own range. A run spans up to
+  /// (readsWhole()) or the segment holds them already, else only the term's
+  /// own range. A run spans up to
   /// gigabytes of dictionary, so its positions are no part to hold for one
   /// term; past POINT_READS an enum still holds each term's range alone.
   field_parts::Slice positionsPart() {
@@ -872,7 +873,10 @@ protected:
     runTermsEnd = (int64_t)(hasNext ? (run + 1)->dictionaryStart : termData->dictionaryBytes);
     runDocsHeld = false;
     runDocsWhole = wholeReads || !run->docs || readsWhole(segmentCore, run->docs);
-    runPositionsWhole = !run->positions || readsWhole(segmentCore, run->positions);
+    // Held already (a scan or another reader holds it), the whole run costs
+    // nothing more; the read-ahead asks the same, so hold keys match.
+    runPositionsWhole = !run->positions || readsWhole(segmentCore, run->positions)
+        || segmentCore.held(run->positions);
   }
 
   PackedTerm firstTermForNextBlock(int32_t nextBlock) const {
