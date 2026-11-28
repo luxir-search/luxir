@@ -113,7 +113,7 @@ Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
         if (++segmentVariants > budget.maxExpansions()) {
           budget.throwTooManyExpansions(describe());
         }
-        segmentPostings += filtered->terms().postingsState().docFreq;
+        segmentPostings += filtered->terms().docFreq();  // stats only: no postings held
         variants.emplace(filtered->termView());
       }
       if (filtered->stoppedAtVisitLimit()) budget.throwTermsExamined(describe());

@@ -1584,9 +1584,10 @@ public:
   //       totalTermFreq - docFreq for every term.
   //       Default: every value is 0.
   //     [posOff: delta vlong run, only when the field indexes positions]
-  //       Position-stream start offsets within this block's positions region.
-  //       Pulsed terms repeat the running value; readers ignore the offset for
-  //       pulsed terms.
+  //       Position-stream start offsets within this block's positions region,
+  //       one per term, then the end of the region, so term i's positions
+  //       are [posOff_i, posOff_(i+1)).  Pulsed terms repeat the running
+  //       value; readers ignore the offset for pulsed terms.
   //       Default: every delta is 0, so every offset is 0.
   //     [termImpact: frontier run, only when the field indexes freqs+norms]
   //       Per term, the whole-term (norm, maxTf) Pareto frontier as
@@ -1711,6 +1712,9 @@ public:
       appendVlongRun(ttfRun, termTtfCodes);
     }
     if (hasPositions) {
+      // One more offset, the end of the block's positions: a reader holds a
+      // term's positions alone, up to the next start.
+      termPosOffsets.push_back((uint64_t)(posOutput.size() - locOfPositionsForTermBlock));
       appendVlongDeltaRun(posOffRun, termPosOffsets);
     }
     appendSVBRun(pulsedRun, pulsed);

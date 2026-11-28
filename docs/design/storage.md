@@ -218,16 +218,20 @@ than one acquire per part per segment:
 
 - A term lookup acquires the term routing data (block offsets and trie), then
   only the block it lands in (`dictionaryStart + offsets[b]`), then the
-  postings of a term it found: that term's docs, and the run's positions. A
-  dictionary or a run's docs of at most 64 KiB (`WHOLE_READ_BYTES`) is
-  acquired whole instead, and so is anything on a file with free holds. A scan
+  postings of a term it found: that term's docs. Its positions are acquired
+  only by a query that reads them (a phrase), and then only the term's own
+  range, from its start in the block to the next term's start (each block
+  records where its positions end). A dictionary, a run's docs or a run's
+  positions of at most 64 KiB (`WHOLE_READ_BYTES`) is acquired whole
+  instead, and so is anything on a file with free holds. A scan
   (enumerating terms, or a forward seek past its block) holds the dictionary
   whole, and so does an enum past eight point reads (`POINT_READS`: blocks
   and term docs), which then holds each run's docs whole too, so looking up
   many terms (an id batch, a term set) stays a bounded number of acquires.
 - Before parse, a search walks its request for the term lookups parsing will
   make, in every segment, and acquires their parts in up to three rounds:
-  routing data and live docs, blocks, postings. A part already held, or
+  routing data and live docs, blocks, postings (with the positions of the
+  terms of a phrase of two terms or more). A part already held, or
   declared whole, merges rounds. After planning, the weights' registered reads
   (the norms of a scored field where its term was found) go in one more round.
   Each round is one batch per segment file (`SegmentCore::acquireParts`),

@@ -257,3 +257,59 @@ TEST_F(DeclaredReadsTest, missingSliceDoesNotBlockHeldParts) {
   EXPECT_EQ(missing.bytes, blocked.get().size());
   EXPECT_TRUE(core.held(missing));
 }
+
+namespace {
+
+LuxirConfig lazyConfig() {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"io_deferred"};
+  return config;
+}
+
+void search(CollectionHelper& h, auto&& setup) {
+  auto req = localReq(h.getSearchEngine());
+  setup(req->collection("main").topDocs());
+  req->execute();
+  EXPECT_OK(req);
+}
+
+}  // namespace
+
+// A term's positions are held only by a query that reads them, and then
+// only the term's own range: a match holds none, a phrase each term's.
+TEST_F(DeclaredReadsTest, positionsHeldOnlyByPhrasesAndOnlyTheTermsRange) {
+  LuxirNode node(lazyConfig());
+  CollectionHelper h(node, "main");
+  std::vector<Doc> docs;
+  for (int i = 0; i < 3000; ++i) {
+    std::string body = "alpha beta";
+    for (int k = 0; k < 40; ++k) body += " f" + std::to_string((i * 7 + k) % 200);
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w", body));
+  }
+  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments().front();
+  auto& core = segment.segmentCore();
+  const auto* record = segment.postingsReader().fieldInfo("body_w");
+  ASSERT_TRUE(record && record->terms() && record->terms()->runs.size() == 1);
+  auto runPositions = record->terms()->runs.front().positions;
+  ASSERT_GT(runPositions.bytes, field_parts::WHOLE_READ_BYTES);
+  MemPool pool;
+  TermsEnum terms(pool, segment.postingsReader(), *record);
+  auto range = [&](std::string_view term) {
+    EXPECT_TRUE(terms.probe(term));
+    return terms.positionsPart();
+  };
+  auto alpha = range("alpha"), beta = range("beta");
+  ASSERT_LT(alpha.bytes + beta.bytes, runPositions.bytes / 4);
+
+  search(h, [](OpCursor& q) { q.matchQuery("body_w", "alpha").withStats(); });
+  EXPECT_FALSE(core.held(alpha));
+  EXPECT_FALSE(core.held(runPositions));
+  search(h, [](OpCursor& q) { q.phraseQuery("body_w", {"alpha", "beta"}).withStats(); });
+  EXPECT_TRUE(core.held(alpha));
+  EXPECT_TRUE(core.held(beta));
+  EXPECT_FALSE(core.held(runPositions));
+}

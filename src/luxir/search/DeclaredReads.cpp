@@ -20,13 +20,30 @@ namespace {
 
 using Mode = DeclaredReads::Lookup::Mode;
 
+// A lookup the walk found: the field, how it looks up, the term it seeks
+// (TERM), and whether the query reads the term's positions.
+struct Found {
+  std::string_view field;
+  Mode mode;
+  std::string term;
+  bool positions = false;
+};
+
 // Walks the term-level queries of a request for the lookups parsing makes:
 // match, phrase and multi_match terms (analyzed as the parser does), and the
 // fields that prefix, fuzzy, pattern and any_of queries look up. Only
 // physical field names are resolved; what the walk misses is read on demand.
+// Positions are declared for the terms of a phrase that stays one (two
+// terms at least: one term is a term query), and for no other query.
 class TermWalk {
   const Schema& schema;
-  std::vector<std::tuple<std::string_view, Mode, std::string>>& out;
+  std::vector<Found>& out;
+
+  // The terms of a phrase over `field`, found since `first`, read positions.
+  void phrase(size_t first) {
+    if (out.size() - first < 2) return;
+    for (size_t i = first; i < out.size(); ++i) out[i].positions = true;
+  }
 
   void terms(std::string_view field, std::string_view text) {
     auto* type = schema.getFieldTypePtr(field);
@@ -41,7 +58,7 @@ class TermWalk {
       chain->reset();
       while (chain->tail->incrementToken()) {
         if (auto fitted = PackedTerm::fitTerm(type->longTerms, token.text, scratch)) {
-          out.emplace_back(field, Mode::TERM, std::string(*fitted));
+          out.push_back({field, Mode::TERM, std::string(*fitted)});
         }
       }
     } else if (type->type() == FieldType::STRING || type->type() == FieldType::ID) {
@@ -49,8 +66,18 @@ class TermWalk {
       if (auto* string = dynamic_cast<StrFieldType*>(type)) string->normalize(term);
       PackedTerm::TermBuffer scratch;
       if (auto fitted = PackedTerm::fitTerm(type->longTerms, term, scratch)) {
-        out.emplace_back(field, Mode::TERM, std::string(*fitted));
+        out.push_back({field, Mode::TERM, std::string(*fitted)});
       }
+    }
+  }
+
+  // A term given analyzed: only fitted, as the parser does.
+  void analyzed(std::string_view field, std::string_view term) {
+    auto* type = schema.getFieldTypePtr(field);
+    if (!type || type->type() != FieldType::TEXT) return;
+    PackedTerm::TermBuffer scratch;
+    if (auto fitted = PackedTerm::fitTerm(type->longTerms, term, scratch)) {
+      out.push_back({field, Mode::TERM, std::string(*fitted)});
     }
   }
 
@@ -58,7 +85,7 @@ class TermWalk {
     auto* type = schema.getFieldTypePtr(field);
     if (type && (type->type() == FieldType::TEXT || type->type() == FieldType::STRING
                  || type->type() == FieldType::ID)) {
-      out.emplace_back(field, mode, std::string());
+      out.push_back({field, mode, std::string()});
     }
   }
 
@@ -82,12 +109,17 @@ class TermWalk {
     else lookup(q.field, Mode::ROUTE);
   }
   void visit(const api::PhraseQuery& q) {
+    size_t first = out.size();
     if (!q.text.empty()) terms(q.field, q.text);
     for (auto word : q.words) terms(q.field, word);
+    for (auto term : q.terms) analyzed(q.field, term);
+    phrase(first);
   }
   void visit(const api::MultiMatchQuery& q) {
     for (const auto& weighted : q.fields) {
+      size_t first = out.size();
       if (!q.text.empty()) terms(weighted.field, q.text);
+      if (q.phrase) phrase(first);  // a phrase on TEXT fields, a match on others
     }
   }
   void visit(const api::AnyOfQuery& q) { lookup(q.field, Mode::ROUTE); }
@@ -114,7 +146,7 @@ class TermWalk {
   }
 
 public:
-  TermWalk(const Schema& schema, std::vector<std::tuple<std::string_view, Mode, std::string>>& out)
+  TermWalk(const Schema& schema, std::vector<Found>& out)
       : schema(schema), out(out) {}
 
   void query(const api::Query& q) {
@@ -172,16 +204,17 @@ struct DeclaredReads::Round {
 DeclaredReads::DeclaredReads(IndexReader& reader, const Schema& schema, const api::SearchRequest& request,
                              uint64_t maxBytes)
     : reader(reader), maxBytes(maxBytes) {
-  std::vector<std::tuple<std::string_view, Mode, std::string>> found;
+  std::vector<Found> found;
   TermWalk(schema, found).request(request);
   auto segments = reader.segments();
-  for (auto& [field, mode, term] : found) {
-    auto present = reader.field(field);
+  for (auto& lookup : found) {
+    auto present = reader.field(lookup.field);
     if (!present.exists()) continue;
     for (size_t i = 0; i < segments.size(); ++i) {
       const auto* record = present.at(i);
       if (!record || !record->terms()) continue;
-      lookups.push_back({&segments[i], record, mode, term});
+      lookups.push_back({&segments[i], record, lookup.mode, lookup.term});
+      lookups.back().positions = lookup.positions;
     }
   }
   // A lookup reads a block and a term's docs: an enum that seeks more terms
@@ -225,10 +258,12 @@ void DeclaredReads::advance(Lookup& lookup, Round& round) {
     case Round::Added::DROPPED: lookup.done = true; return;
     case Round::Added::HELD: break;
   }
-  // Round 3: the postings of a term the segment holds.
+  // Round 3: the postings of a term the segment holds, and its positions
+  // when the query reads them.
   lookup.done = true;
   if (!lookup.terms->probe(lookup.term)) return;
   lookup.terms->postingsParts([&](field_parts::Slice part) { round.add(segment, part, ReadClass::DATA); });
+  if (lookup.positions) round.add(segment, lookup.terms->positionsPart(), ReadClass::DATA);
 }
 
 void DeclaredReads::declarePlanned(const PlannedRead& read, Round& round) {

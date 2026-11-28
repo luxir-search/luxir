@@ -1238,9 +1238,11 @@ private:
 
 public:
 protected:
-  explicit DocsEnumImpl(const TermsEnum::PostingsState& state)
-  : DocsEnumMeta(state), positionInput(state.posIS),
-    posStartLoc(state.posStart), pulsedPosition(state.pulsedPos)
+  // `positions` is the term's positions stream for a cursor that reads
+  // them, positioned at the term's first; empty otherwise.
+  DocsEnumImpl(const TermsEnum::PostingsState& state, InputStream positions)
+  : DocsEnumMeta(state), positionInput(positions),
+    posStartLoc(positions.offset()), pulsedPosition(state.pulsedPos)
   {
     docBuf=db;
     tfreqBuf=tb;
@@ -1263,10 +1265,6 @@ protected:
       assert(endOfDocs - startOfDocs == docsSize);
       docBufEnd = 0;
 
-      if (hasPositions) {
-        assert(positionInput.offset() == posStartLoc);
-      }
-
       assert(docIS.offset() == startOfDocs);
 
       cumulativeTermFreq = 0;
@@ -1281,8 +1279,6 @@ protected:
     }
   }
 
-  explicit DocsEnumImpl(TermsEnum& termsEnum)
-      : DocsEnumImpl(termsEnum.postingsState()) {}
 
 public:
   // Reuse the inline decode buffers. Pulsed postings never decode another
@@ -3925,8 +3921,8 @@ public:
   static constexpr DocsEnumTier TIER = DocsEnumTier::FREQS;
 
   explicit BasicDocsEnum(const TermsEnum::PostingsState& state)
-      : DocsEnumImpl(state) {}
-  explicit BasicDocsEnum(TermsEnum& termsEnum) : DocsEnumImpl(termsEnum) {}
+      : DocsEnumImpl(state, {}) {}
+  explicit BasicDocsEnum(TermsEnum& termsEnum) : BasicDocsEnum(termsEnum.postingsState()) {}
 
   BasicDocsEnum(const BasicDocsEnum&) = delete;
 };
@@ -3944,9 +3940,10 @@ class BasicDocsEnum<DocsEnumTier::POSITIONS> final : public DocsEnumImpl {
 public:
   static constexpr DocsEnumTier TIER = DocsEnumTier::POSITIONS;
 
+  // The only tier that reads positions, so the only one that holds them.
   explicit BasicDocsEnum(const TermsEnum::PostingsState& state)
-      : DocsEnumImpl(state) {}
-  explicit BasicDocsEnum(TermsEnum& termsEnum) : DocsEnumImpl(termsEnum) {}
+      : DocsEnumImpl(state, state.positions()) {}
+  explicit BasicDocsEnum(TermsEnum& termsEnum) : BasicDocsEnum(termsEnum.postingsState()) {}
 
   BasicDocsEnum(const BasicDocsEnum&) = delete;
 };
