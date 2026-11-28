@@ -38,9 +38,9 @@ private:
 
 public:
   /// deferValues: do not acquire the value bytes (valuesData stays null; callers
-  /// acquire ranges of valuesFile() themselves). It applies to a fixed-size column
-  /// on a file whose holds are not free; on a resident file the values are
-  /// mapped as usual and deferred() is false.
+  /// acquire ranges of valuesFile() themselves). It applies to a column of
+  /// fixed-size, non-empty values on a file whose holds are not free; on a
+  /// resident file the values are mapped as usual and deferred() is false.
   StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, bool deferValues = false)
       : docs(reader, fieldInfo),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0),
@@ -49,7 +49,7 @@ public:
     if (!bytes) missingColumn(fieldInfo, "bytes");
     valuesInput = reader.core().getFile(bytes->values.location.filenum());
     valuesFileOffset = (size_t)bytes->values.location.offset();
-    deferred = deferValues && !bytes->endOffsets && !valuesInput->holdsFree();
+    deferred = deferValues && !bytes->endOffsets && fieldInfo.bytesStride() > 0 && !valuesInput->holdsFree();
     std::span<const char> data;
     if (deferred) {
       valuesData = nullptr;
@@ -291,9 +291,17 @@ public:
 
   /// Get string values for a sorted range of docids (single-valued fields).
   /// Calls callback(size_t input_index, int32_t docid, std::string_view value) for each docid that has a value.
+  /// On a file that fetches by range, a fixed-size column acquires only the
+  /// returned values, in one batch; the view is valid during the callback.
   static void getValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo);
+    StrColReader strColReader(postingsReader, fieldInfo, true);
+    if (strColReader.deferred) {
+      std::vector<FoundDoc> found;
+      auto holds = strColReader.acquireValues(sortedDocIds, found);
+      for (const auto& doc : found) callback(doc.idx, doc.docid, strColReader.heldValue(holds, doc, doc.start));
+      return;
+    }
     StrColReader::Iterator iter(strColReader);
 
     int32_t foundid = -1;
@@ -316,9 +324,21 @@ public:
   /// for each value of each docid that has values.  Within-doc value access goes through
   /// DocValues so consecutive values share a block decode.  The endValueRanks is still
   /// accessed sparsely (once per matched doc), appropriate for top-K style callers.
+  /// Deferred fixed-size columns read as getValues() does.
   static void getMultiValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo);
+    StrColReader strColReader(postingsReader, fieldInfo, true);
+    if (strColReader.deferred) {
+      std::vector<FoundDoc> found;
+      auto holds = strColReader.acquireValues(sortedDocIds, found);
+      for (const auto& doc : found) {
+        int64_t numValues = doc.end - doc.start;
+        for (int64_t v = 0; v < numValues; v++) {
+          callback(doc.idx, doc.docid, strColReader.heldValue(holds, doc, doc.start + v), v, numValues);
+        }
+      }
+      return;
+    }
     StrColReader::Iterator iter(strColReader);
     StrColReader::DocValues docValues(strColReader);
 
@@ -341,7 +361,53 @@ public:
     }
   }
 
+private:
+  // A doc getValues()/getMultiValues() found: its input index, its value
+  // ranks [start, end), and the hold of their bytes.
+  struct FoundDoc {
+    size_t idx;
+    int32_t docid;
+    int64_t start, end;
+    size_t hold;
+  };
 
+  // Deferred fixed-size columns: finds the docs of sortedDocIds that have
+  // values and acquires their values in one batch (one range per doc, in file
+  // order). The values stay readable while the returned holds live.
+  std::vector<HeldRange> acquireValues(std::ranges::input_range auto&& sortedDocIds, std::vector<FoundDoc>& found) const {
+    assert(deferred && fixedSize > 0);
+    Iterator iter(*this);
+    std::vector<ByteRange> ranges;
+    int32_t foundid = -1;
+    size_t idx = 0;
+    for (int32_t docid : sortedDocIds) {
+      if (foundid < docid) {
+        foundid = iter.advance(docid);
+      }
+      if (foundid == docid) {
+        auto [start, end] = multiValued() ? iter.valueRange() : std::pair<int64_t, int64_t>{iter.rank(), iter.rank() + 1};
+        if (start < end) {
+          // A repeated docid reads the hold of its first occurrence.
+          bool repeat = !found.empty() && found.back().docid == docid;
+          if (!repeat) {
+            ranges.push_back({(uint64_t)valuesFileOffset + (uint64_t)start * (uint64_t)fixedSize,
+                              (uint64_t)(end - start) * (uint64_t)fixedSize});
+          }
+          found.push_back({idx, docid, start, end, ranges.size() - 1});
+        }
+      } else if (foundid == Iterator::ENDDOC) {
+        break;
+      }
+      idx++;
+    }
+    if (ranges.empty()) return {};
+    return valuesInput->acquireAll(ranges);
+  }
+
+  std::string_view heldValue(const std::vector<HeldRange>& holds, const FoundDoc& doc, int64_t valueRank) const {
+    assert(doc.start <= valueRank && valueRank < doc.end);
+    return std::string_view(holds[doc.hold].getData() + (valueRank - doc.start) * fixedSize, (size_t)fixedSize);
+  }
 };
 
 } // end namespace luxir
