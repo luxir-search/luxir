@@ -203,7 +203,11 @@ than the tail and each dictionary cost one more acquire each, made one after
 the other, once per file. A file at most the size of that first index
 read, a file on local storage and a file whose footer does not verify (it is
 scanned) are read whole. A restarted writer reads the dictionary it seeds from
-the same way.
+the same way. So does a merge: a relocation reads each file's index, then
+verifies and copies one block at a time, acquiring a block again for the copy
+rather than keeping it from the verification, so it holds a block of the file
+rather than the file; dictionary training reads each input file's index and
+only the blocks it samples.
 
 ## Cost when off
 

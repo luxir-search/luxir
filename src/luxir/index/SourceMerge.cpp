@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "SourceWriter.h"
+#include "luxir/reader/SourceReader.h"
 #include "luxir/util/log.h"
 
 namespace luxir {
@@ -179,7 +180,8 @@ public:
         LOG_WARN("source file {} has no block for ordinal {}", file.name, ord);
         return false;
       }
-      if (!verifiedBlock(file, *reader, (size_t)block)) {
+      HeldRange hold;  // the block, when the file is read by range
+      if (!verifiedBlock(file, *reader, (size_t)block, hold)) {
         LOG_WARN("source block {} of {} is damaged", block, file.name);
         return false;
       }
@@ -201,8 +203,11 @@ public:
       const auto& ref = reader->blocks()[(size_t)block];
       uint32_t blockEnd = ref.firstOrdinal + ref.nDocs;
       uint32_t stop = std::min(end, blockEnd);
-      // verify() checked every block a copy reads; its checksum is not computed again.
-      const auto* raw = verifiedBlock(file, *reader, (size_t)block);
+      // verify() checked every block a copy reads. In a file read whole its
+      // checksum is not computed again; a file read by range acquires the
+      // block again, and verifies it again, holding only that block.
+      HeldRange hold;
+      const auto* raw = verifiedBlock(file, *reader, (size_t)block, hold);
       // A full block compressed as the output would be is copied as it is; a
       // partial one (a flush's last block), or one in another codec or
       // dictionary, is repacked record by record so that small blocks fold
@@ -234,10 +239,12 @@ public:
 private:
   struct OpenFile {
     std::shared_ptr<InputFile> input;
-    HeldRange hold;  // the whole file, while `reader` views it
+    HeldRange hold;  // the whole file, while `reader` views it; none when read by range
     std::optional<source::FileReader> reader;
-    // Blocks whose checksum has passed, by index; the payloads point into `input`.
+    // Blocks whose checksum has passed, by index; the payloads point into `hold`.
+    // A file read by range remembers none: it keeps no bytes between blocks.
     boost::unordered_flat_map<size_t, source::FileReader::RawBlock> verified;
+    source::FileReader::RawBlock lastRaw;  // read by range: the block verifiedBlock() returned last
   };
 
   Directory& dir;
@@ -268,10 +275,19 @@ private:
         if (!entry.input) {
           LOG_WARN("source file {} is missing", file.name);
         } else {
+          // As SourceReader reads it: a file whose holds are not free (remote or
+          // cached storage) by range, so a merge holds the block it copies, not
+          // the file. A footer that does not verify falls back to a whole read.
           std::string error;
-          entry.hold = entry.input->acquire({0, entry.input->size()});
-          entry.reader = source::FileReader::open(std::string_view(entry.hold.getData(), entry.hold.getLength()), &error);
-          if (!entry.reader) LOG_WARN("source file {} is unreadable: {}", file.name, error);
+          if (SourceReader::readsByRange(*entry.input)) {
+            entry.reader = SourceReader::openByRange(*entry.input, &error);
+            if (!entry.reader) LOG_WARN("source file {} is read whole: {}", file.name, error);
+          }
+          if (!entry.reader) {
+            entry.hold = entry.input->acquire({0, entry.input->size()});
+            entry.reader = source::FileReader::open(std::string_view(entry.hold.getData(), entry.hold.getLength()), &error);
+            if (!entry.reader) LOG_WARN("source file {} is unreadable: {}", file.name, error);
+          }
         }
       } catch (const std::exception& e) {
         LOG_WARN("source file {} could not be opened: {}", file.name, e.what());
@@ -280,14 +296,28 @@ private:
     return entry.reader ? &*entry.reader : nullptr;
   }
 
-  // Block `block` of an open file, verified once and remembered; null if damaged.
+  // Block `block` of an open file, verified; null if damaged or unreadable.
+  // A file read whole verifies a block once and remembers it. A file read by
+  // range acquires the block into `hold`, which the payload views until the
+  // next call for this file, and verifies it each time.
   const source::FileReader::RawBlock* verifiedBlock(const SourceFileRef& file, const source::FileReader& reader,
-                                                    size_t block) {
-    auto& verified = opened.find(file.name)->second.verified;
-    if (auto it = verified.find(block); it != verified.end()) return &it->second;
+                                                    size_t block, HeldRange& hold) {
+    auto& entry = opened.find(file.name)->second;
+    if (reader.indexOnly()) {
+      auto [offset, length] = reader.blockExtent(block);
+      try {
+        hold = entry.input->acquire({offset, length});
+      } catch (const std::exception& e) {
+        LOG_WARN("source block {} of {} could not be read: {}", block, file.name, e.what());
+        return nullptr;
+      }
+      if (!reader.rawBlock(block, std::string_view(hold.getData(), (size_t)length), entry.lastRaw)) return nullptr;
+      return &entry.lastRaw;
+    }
+    if (auto it = entry.verified.find(block); it != entry.verified.end()) return &it->second;
     source::FileReader::RawBlock raw;
     if (!reader.rawBlock(block, raw)) return nullptr;
-    return &verified.emplace(block, raw).first->second;
+    return &entry.verified.emplace(block, raw).first->second;
   }
 
   bool full(const source::FileReader::RawBlock& raw) const {
@@ -337,7 +367,7 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
   if (fileBytes * 4 < budget) return {};
   struct Open {
     std::shared_ptr<InputFile> input;
-    HeldRange hold;  // the whole file, while `reader` views it
+    HeldRange hold;  // the whole file, while `reader` views it; none when read by range
     source::FileReader reader;
   };
   std::vector<Open> files;
@@ -346,8 +376,15 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
     try {
       auto input = dir.openFile(name, {.size = bytes});
       if (!input) continue;
-      auto hold = input->acquire({0, input->size()});
-      auto reader = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+      // A file whose holds are not free is read by range: its index now, then
+      // only the blocks sampled.
+      HeldRange hold;
+      std::optional<source::FileReader> reader;
+      if (SourceReader::readsByRange(*input)) reader = SourceReader::openByRange(*input, nullptr);
+      if (!reader) {
+        hold = input->acquire({0, input->size()});
+        reader = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+      }
       if (!reader) continue;
       blocks += reader->blocks().size();
       files.push_back({std::move(input), std::move(hold), std::move(*reader)});
@@ -373,7 +410,20 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
           block -= file.reader.blocks().size();
           continue;
         }
-        if (file.reader.readBlock((size_t)block, codecs, decoded)) {
+        bool read = false;
+        if (file.reader.indexOnly()) {
+          try {
+            auto [offset, length] = file.reader.blockExtent((size_t)block);
+            auto held = file.input->acquire({offset, length});
+            read = file.reader.readBlock((size_t)block, std::string_view(held.getData(), (size_t)length), codecs,
+                                         decoded);
+          } catch (const std::exception& e) {
+            LOG_WARN("source block {} could not be read for dictionary training: {}", block, e.what());
+          }
+        } else {
+          read = file.reader.readBlock((size_t)block, codecs, decoded);
+        }
+        if (read) {
           for (uint32_t i = 0; i < decoded.nDocs && samples.size() < budget; i++) {
             auto record = decoded.record(i);
             if (record.body.empty()) continue;

@@ -14,6 +14,7 @@
 
 #include "bench/ScientificText.h"
 #include "luxir/index/IndexWriter.h"
+#include "luxir/index/SourceMerge.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/SourceReader.h"
 #include "luxir/source/SourceFormat.h"
@@ -118,6 +119,54 @@ protected:
       s.push_back("abcdefghijklmnopqrstuvwxyz "[(seed >> 33) % 27]);
     }
     return s;
+  }
+
+  // Three flushed segments of 600 docs, each with one source file of about
+  // 1 KiB blocks, larger than a by-range index read. The maps come back in
+  // segment order.
+  static std::vector<SourceMap> flushThreeSourceFiles(CollectionHelper& helper) {
+    auto iw = helper.getIndexWriter();
+    iw->mergePolicy->setMergeFactor(100);
+    enableSource(helper, [](Resource& r) { r.min_file_bytes = 0; r.max_files = 100; r.chunk_size_bytes = 1024; });
+    uint64_t seed = 3;
+    for (int f = 0; f < 3; f++) {
+      std::vector<Doc> docs;
+      for (int i = 0; i < 600; i++) docs.push_back(flatdoc("id", std::to_string(f * 600 + i), "body_s", noise(seed)));
+      EXPECT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+    auto info = readDurableIndexInfo(iw->dir);
+    std::vector<SourceMap> maps;
+    for (const auto& segment : info->segments) {
+      SourceReader reader(iw->dir, Postings::getSourceMapFileName(
+          Postings::segmentKey(segment.seg_id, segment.creator_epoch), segment.source_gen), segment.max_doc);
+      EXPECT_NE(nullptr, reader.sourceMap());
+      if (reader.sourceMap()) maps.push_back(*reader.sourceMap());
+    }
+    EXPECT_EQ(3u, maps.size());
+    for (const auto& map : maps) {
+      EXPECT_EQ(1u, map.files.size());
+      EXPECT_GT(map.files[0].bytes, 4 * (source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes));
+    }
+    return maps;
+  }
+
+  // Every record body of a source file, in ordinal order.
+  static std::vector<std::string> recordBodies(Directory& dir, const std::string& name) {
+    auto input = dir.openFile(name);
+    EXPECT_NE(nullptr, input);
+    if (!input) return {};
+    auto hold = input->acquire({0, input->size()});
+    auto reader = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+    EXPECT_TRUE(reader.has_value());
+    if (!reader) return {};
+    std::vector<std::string> bodies;
+    source::Codecs codecs;
+    source::DecodedBlock decoded;
+    for (size_t b = 0; b < reader->blocks().size(); b++) {
+      EXPECT_TRUE(reader->readBlock(b, codecs, decoded));
+      for (uint32_t i = 0; i < decoded.nDocs; i++) bodies.emplace_back(decoded.record(i).body);
+    }
+    return bodies;
   }
 
   // Overwrites a file with bytes that are not a source file.
@@ -257,6 +306,80 @@ TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
 
 // On lazy storage a source file whose footer does not verify is read whole and
 // scanned, as on local storage, and still serves every record.
+// A merge that relocates source files on storage whose holds are not free
+// reads each file's index and then one block at a time: never a whole file,
+// and never more than an index read and a block held at once.
+TEST_F(SourceStoreTest, mergeRelocationReadsLazyStorageByRange) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  auto maps = flushThreeSourceFiles(helper);
+  std::vector<const SourceMap*> inputs;
+  std::vector<SourceDocMapping> docMap;
+  std::vector<std::string> expected;
+  int32_t base = 0;
+  for (const auto& map : maps) {
+    inputs.push_back(&map);
+    docMap.push_back({{}, base});
+    base += (int32_t)map.files[0].docs;
+    auto bodies = recordBodies(iw->dir, map.files[0].name);
+    expected.insert(expected.end(), bodies.begin(), bodies.end());
+  }
+  ASSERT_EQ(1800u, expected.size());
+
+  auto settings = iw->getSchema()->source;
+  settings.minLiveRatio = 2.0;  // every file is relocated
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
+  auto relocation = sourceFormatRelocation(dir, settings, [] { return std::string("relocated"); });
+  auto result = mergeSources(settings, inputs, docMap, *relocation);
+  ASSERT_TRUE(result.written.has_value());
+  EXPECT_TRUE(result.unreadable.empty());
+  ASSERT_EQ(1u, result.map.files.size());
+  EXPECT_EQ(expected, recordBodies(iw->dir, result.map.files[0].name));
+
+  for (const auto& map : maps) {
+    SCOPED_TRACE(map.files[0].name);
+    auto stats = counters->fileStats(map.files[0].name);
+    EXPECT_EQ(0u, stats.wholeFileAccesses);
+    for (auto part : stats.parts) {
+      if (stats.metadataParts.contains(part)) continue;
+      EXPECT_LE(part.second, 4096u);  // one block
+    }
+  }
+  EXPECT_LE(counters->liveStats().peakBytes,
+            source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes + 4096);
+}
+
+// Dictionary training on storage whose holds are not free reads the blocks it
+// samples, not the files, and trains the same dictionary as a whole read.
+TEST_F(SourceStoreTest, dictionaryTrainingSamplesLazyStorageByRange) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  auto maps = flushThreeSourceFiles(helper);
+  std::vector<const SourceMap*> inputs;
+  uint64_t fileBytes = 0;
+  for (const auto& map : maps) {
+    inputs.push_back(&map);
+    fileBytes += map.files[0].bytes;
+  }
+  auto settings = iw->getSchema()->source;
+  settings.codec = source::Codec::ZSTD;
+  settings.dictionaryBytes = 1024;  // a 100 KiB sample budget, a fraction of the files
+  auto whole = trainSourceDictionary(iw->dir, settings, inputs);
+  ASSERT_FALSE(whole.empty());
+
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
+  EXPECT_EQ(whole, trainSourceDictionary(dir, settings, inputs));
+  uint64_t acquired = 0;
+  for (const auto& map : maps) {
+    auto stats = counters->fileStats(map.files[0].name);
+    EXPECT_EQ(0u, stats.wholeFileAccesses) << map.files[0].name;
+    acquired += stats.acquiredBytes;
+  }
+  EXPECT_LT(acquired * 2, fileBytes);
+}
+
 TEST_F(SourceStoreTest, lazyStorageReadsAFileWithADamagedFooterWhole) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
