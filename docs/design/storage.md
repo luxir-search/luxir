@@ -94,6 +94,16 @@ RAM sources retain the allocation and pread sources retain the opened file.
 Source operations fill caller-owned destinations and complete independently.
 The cache handles residency, concurrent fill sharing and eviction.
 
+The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
+`--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range
+cache shared by its directory views. It preserves backend ownership and
+freshness policy, and sits inside the checked and read-only wrappers. RAM and
+FS remain direct without it; shared_fs still uses mmap by default. Cached
+views advertise `CACHED` instead of `MEMORY_MAPPED`, preserving `REMOTE` for
+shared_fs. Positional sources and atomic publication reads bypass the cache;
+checksum verification streams from the source and hands its opened handle to
+the later cached image.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or
@@ -108,7 +118,8 @@ consulting a scope. On cached images it requires `currentReadScope`, which
 requests and explicit operations bind and propagate through task fan-out.
 A missing binding is a logic error. `adjacentSlices` asserts catalog adjacency,
 checks one covering extent on direct images and returns a view per part. On
-cached images it keeps each kind and issues all missing parts in one round.
+cached images it pins the covering extent once; if cold, one round keeps the
+individual part kinds for the reads.
 
 ### Held ranges
 
@@ -144,12 +155,22 @@ dense live docs and vector overlays. Sparse live docs release their operation
 pins after decoding. Failed builders publish nothing, and published objects
 never borrow the constructing request's pins.
 
-Allocation accounts charge cache data and bookkeeping; pin accounts charge
-retained coverage separately from request heap memory. A cache hard cap can
+Allocation accounts charge cache data and bookkeeping through `StorageMemory`
+using bounded, non-reclaiming reservations. File allocations belong to their
+incarnation and tenant under the node account; shared engine bookkeeping belongs
+to the node. RAM sources retain their original charged allocation without a
+second charge at open. The cache cap includes its data and bookkeeping, not the
+OS page cache or virtual-memory overhead. Pin accounts charge retained coverage
+separately from request heap memory; `cache.request-pin-bytes` is an optional
+request ceiling, unlimited by default. A cache hard cap can
 reject required work and drop advice. An opened source keeps its immutable
 identity when a name is replaced. Local descriptors normally survive unlink;
 a proved post-open loss, such as NFS ESTALE, is a `ReadExpiredError`, not an
-ordinary missing-name result.
+ordinary missing-name result. At the API it is `UNAVAILABLE` /
+`storage_read_expired`, with identity and cause. Failed cache admission maps to
+`RESOURCE_EXHAUSTED` / `cache_memory_limit`; a request pin ceiling maps to
+`RESOURCE_EXHAUSTED` / `request_pin_limit_exceeded`. Expiry does not substitute
+a snapshot already bound to a request.
 
 The manifest identifies the segment catalog at the end of file 0 by offset,
 length and xxh3, and rejects a segment without that range. Every open from

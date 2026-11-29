@@ -448,7 +448,10 @@ setting `positionLength`.
 ## Storage backends and layers
 
 `Registries::storage` (`src/luxir/store/StorageRegistry.h`) holds named storage
-backends and layers. `ram`, `fs` and `shared_fs` are built in and registered before plugins.
+backends and layers. The `ram`, `fs` and `shared_fs` backends and the `cache`
+layer are built in and registered before plugins. A source backend can use
+`--store.layer=cache --store.option cache.bytes=SIZE`; do not register that name
+again in a plugin.
 
 - A **backend** builds the root `DirectoryFactory` from the node configuration. It
   is selected by `--store.backend NAME`.
@@ -473,11 +476,12 @@ preserves a numeric string (the shell quotes keep the JSON quotes intact).
 as CLI size options, with binary units (`KB` is 1024 bytes).
 
 After the makers return, `Collections` calls `rejectUnknown()` on their readers.
-An unknown key names its component and lists the keys the maker read; `ram` and
-`fs` take no parameters. Options for an unconfigured component fail startup and
-list the configured components. Repeated layers receive the same component's
-options, and each maker call validates them independently. Repeated assignments
-to a component key use the last value. Unknown backend or layer names list the
+An unknown key names its component and lists the keys the maker read; the
+built-in backends take no component parameters. Options for an unconfigured
+component fail startup and list the configured components. Repeated layers receive the same component's
+options, and each maker call validates them independently; the built-in cache
+rejects repeated placement. Repeated assignments to a component key use the last
+value. Unknown backend or layer names list the
 registered names.
 
 ```cpp
@@ -485,8 +489,8 @@ void registerComponents(luxir::Registries& r) override {
   r.storage.addBackend("s3", [](const luxir::StorageContext& ctx) {
     return std::make_unique<S3DirFactory>(std::string(ctx.params.getString("bucket")), ctx.config.read_only);
   });
-  r.storage.addLayer("cache", [](std::unique_ptr<luxir::DirectoryFactory> inner, const luxir::StorageContext& ctx) {
-    return std::make_unique<CacheLayer>(std::move(inner), ctx.params.getBytes("bytes", 1ULL << 30));
+  r.storage.addLayer("counting", [](std::unique_ptr<luxir::DirectoryFactory> inner, const luxir::StorageContext&) {
+    return std::make_unique<CountingLayer>(std::move(inner));
   });
 }
 ```

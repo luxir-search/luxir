@@ -25,6 +25,7 @@ public:
                  std::shared_ptr<StorageMemory> memory = {});
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override;
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override;
+  Capabilities capabilities() const override { return (delegate->capabilities() & ~MEMORY_MAPPED) | CACHED; }
 };
 
 } // namespace luxir

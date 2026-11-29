@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "CountingStorage.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/reader/OwnershipShape.h"
@@ -75,6 +76,26 @@ TEST_F(StorageExampleTest, nodeRunsOnPluginBackendAndLayer) {
   EXPECT_GT(layer->counters->count("create", label), 0u);
   EXPECT_GT(layer->counters->count("open"), 0u);
   EXPECT_NE(node.collections().storage().describe().find("counting(counting_ram)"), std::string::npos);
+}
+
+TEST_F(StorageExampleTest, cacheLayerUsesPluginSourcesThroughTheCheckedWrapper) {
+  LuxirConfig config;
+  config.store.backend = "counting_ram";
+  config.store.layers = {"counting", "cache"};
+  config.store.options = {{"cache", {{"bytes", "32MiB"}}}};
+  config.store.checked_dir.sync = "throw";
+  LuxirNode node(config, LuxirNode::Mode::PULL);
+  CollectionHelper h(node, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "a", "text_w", "needle"), UpdateMessage::COMMIT).success);
+  auto req = localReq(node.getSearchEngine());
+  req->topDocs("q").matchQuery("text_w", "needle").withStats();
+  req->execute(-2);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  EXPECT_GT(req->readPinnedPeak(), 0u);
+  auto& factory = node.collections().storage();
+  EXPECT_GT(factory.find<CountingLayer>()->counters->count("open"), 0u);
+  EXPECT_GT(factory.find<CacheDirFactory>()->cacheStorage()->engine()->stats().fetches, 0u);
+  EXPECT_TRUE(factory.exclusive());
 }
 
 TEST_F(StorageExampleTest, nodeIndexesMergesAndSearchesOnStrictRam) {
@@ -674,7 +695,7 @@ TEST_F(StorageExampleTest, unknownBackendAndLayerNamesListRegistered) {
     LuxirNode node(config);
     FAIL() << "expected an unknown layer error";
   } catch (const std::invalid_argument& e) {
-    EXPECT_NE(std::string(e.what()).find("valid layers: counting"), std::string::npos) << e.what();
+    EXPECT_NE(std::string(e.what()).find("valid layers: cache, counting"), std::string::npos) << e.what();
   }
 }
 

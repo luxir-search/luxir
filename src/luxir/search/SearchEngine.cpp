@@ -8,12 +8,17 @@
 
 #include "SearchEngine.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/server/CommitWaits.h"
 #include "ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/reader/SkipStats.h"
 
 namespace luxir {
+
+SearchEngine::SearchEngine(LuxirNode& node) : node(node) {
+  if (auto* cache = node.collections().storage().find<CacheDirFactory>()) readPinLimit = cache->requestPinBytes();
+}
 
 const SearchConfig& SearchEngine::searchConfig() const {
   return node.getConfig().search;

@@ -11,6 +11,7 @@
 #include "test/CollectionHelper.h"
 #include "test/BenchmarkReadIndex.h"
 #include "test/ReadSources.h"
+#include "test/CacheTestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -30,15 +31,6 @@ cache::CacheOptions options(uint64_t budget = 4ULL << 20) {
 void put(Directory& dir, std::string_view name, std::string_view bytes) {
   auto file = dir.createFile(name);
   OutputStream out(file.get()); out.writeBytes(bytes); out.close(); dir.finishFile(*file);
-}
-
-bool waitFor(auto&& predicate) {
-  auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (!predicate()) {
-    if (std::chrono::steady_clock::now() >= deadline) return false;
-    std::this_thread::sleep_for(1ms);
-  }
-  return true;
 }
 
 class Sources final : public DelegatingDirectory {
@@ -151,9 +143,9 @@ TEST(CacheDirectoryTest, ConcurrentOverlapJoinsARealDelayedFillAndProtectsSlack)
   ReadScope a(ReadRole::REQUEST, {}), b(ReadRole::REQUEST, {});
   auto first = std::async(std::launch::async, [&] { return a.pin(part.subrange(CHUNK - 4, 6)); });
   auto drain = scope_guard([&] { gate->setEnqueueLimit(0); for (auto t : gate->pending()) gate->complete(t); });
-  ASSERT_TRUE(waitFor([&] { return !gate->pending().empty(); }));
+  ASSERT_TRUE(waitForCache([&] { return !gate->pending().empty(); }));
   auto second = std::async(std::launch::async, [&] { return b.pin(part.subrange(CHUNK - 2, 4)); });
-  EXPECT_TRUE(waitFor([&] { return f.cache->engine()->stats().joins != 0; }));
+  EXPECT_TRUE(waitForCache([&] { return f.cache->engine()->stats().joins != 0; }));
   for (auto ticket : gate->pending()) gate->complete(ticket);
   auto av = first.get(), bv = second.get();
   EXPECT_EQ(av.data() + 2, bv.data()); EXPECT_EQ(1u, counted->snapshot().ops);
@@ -194,7 +186,7 @@ TEST(CacheDirectoryTest, SourceFailureRetriesButExpiryIsTerminalAndMappedWithIde
   for (int error : {EIO, 0, ESTALE}) {
     ReadRound round(scope);
     auto slot = round.require(part.subrange(error == ESTALE ? 2 * CHUNK : 0, 1));
-    round.submit(); ASSERT_TRUE(waitFor([&] { return !gate->pending().empty(); }));
+    round.submit(); ASSERT_TRUE(waitForCache([&] { return !gate->pending().empty(); }));
     for (auto ticket : gate->pending()) gate->complete(ticket, error ? readSourceError(gate->identity(), error) : nullptr);
     round.wait();
     if (!error) { ASSERT_TRUE(round.ok(slot)); round.adopt(); continue; }
@@ -275,7 +267,7 @@ TEST(CacheDirectoryTest, QueriesStayCorrectWhileMoreThanTheBudgetCyclesThroughTh
   }
   worker.get();
   EXPECT_GT(cache->engine()->stats().discardedChunks, 0u);
-  EXPECT_TRUE(waitFor([&] { return node->bytes() == cache->engine()->stats().chargedBytes; }));
+  EXPECT_TRUE(waitForCache([&] { return node->bytes() == cache->engine()->stats().chargedBytes; }));
   EXPECT_LE(node->bytes(), 4ULL << 20);
 }
 TEST(CacheDirectoryTest, SourceThrottlingRetriesInsideTheSharedFetch) {

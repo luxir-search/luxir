@@ -148,8 +148,16 @@ int64_t LuxirTest::scaleTestDimension(int64_t atEffortOne, int32_t dimensions) {
 void LuxirTest::clearCollection(std::string_view collectionName) {
   try {
     auto collection = luxirNode->getCollection(collectionName);
-    collection->getShard()->getIndexWriter()->testDeleteAllData();
+    resetCollectionData(*luxirNode, *collection);
   } catch (const CollectionResolutionError&) {
+  }
+}
+
+void LuxirTest::resetCollectionData(LuxirNode& node, Collection& collection) {
+  collection.getShard()->getIndexWriter()->testDeleteAllData();
+  // The reset revoked its observation too; complete a real poll before another test can query it.
+  if (node.collections().storage().freshness.enabled()) {
+    node.collections().refreshSharedStorage(node.getControlExecutor()).get();
   }
 }
 
@@ -178,7 +186,7 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
         bool dirty = !writer->testIsEmpty() || !LuxirTest::isDefaultSchema(collection->getSchema());
         if (dirty) {
           // Tests intentionally leave main populated; reset it silently before the next test.
-          writer->testDeleteAllData();
+          LuxirTest::resetCollectionData(*LuxirTest::luxirNode, *collection);
           if (!LuxirTest::isDefaultSchema(collection->getSchema())) {
             collection->setSchema(Schema::createDefaultSchema());
           }

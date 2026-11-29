@@ -284,7 +284,9 @@ private:
   }
 
 public:
-  Capabilities capabilities() const override { return HARD_LINK | ATOMIC_RENAME | DURABLE_SYNC | MEMORY_MAPPED; }
+  Capabilities capabilities() const override {
+    return HARD_LINK | ATOMIC_RENAME | DURABLE_SYNC | MEMORY_MAPPED | (identity.backend == "shared_fs" ? REMOTE : 0);
+  }
 
   void linkFile(Directory& source, std::string_view name) override {
     std::filesystem::create_directories(basePath_);

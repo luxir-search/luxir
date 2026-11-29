@@ -87,6 +87,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
     std::atomic<uint64_t> highWater = 0;
     uint64_t limit = 0;  // Independent of the heap breaker; zero means unlimited.
   public:
+    explicit ReadPins(uint64_t limit) : limit(limit) {}
     ~ReadPins() override { assert(bytes() == 0); }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {

@@ -106,6 +106,7 @@ public:
   static constexpr Capabilities DURABLE_SYNC = 1u << 2;    // sync() makes the files crash-safe (fsync)
   static constexpr Capabilities MEMORY_MAPPED = 1u << 3;   // openFile returns stable mapped bytes
   static constexpr Capabilities REMOTE = 1u << 4;          // bytes may be fetched over a network
+  static constexpr Capabilities CACHED = 1u << 5;          // openFile returns images requiring scoped pins
 
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }

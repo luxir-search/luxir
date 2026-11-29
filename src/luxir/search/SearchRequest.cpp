@@ -160,6 +160,7 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
       }),
       pruning(std::make_shared<QueryPruning>()),
       proto(proto), arena(arena),
+      readPins(engine.requestPinBytes()),
       readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
       dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),

@@ -193,7 +193,7 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--store.backend", store.backend, "Storage backend name (built in: ram, fs, shared_fs; plugins may add more)")
       ->default_val(store.backend);
   app.add_option("--store.layer", store.layers,
-                 "Storage layer wrapped around the backend (repeatable, innermost first; provided by plugins)")
+                 "Storage layer wrapped around the backend (repeatable, innermost first; built in: cache)")
       ->expected(1)
       ->multi_option_policy(CLI::MultiOptionPolicy::TakeAll);
   app.add_option_function<std::vector<std::string>>("--store.option",
