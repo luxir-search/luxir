@@ -8,6 +8,7 @@
 namespace luxir {
 class ReadSource;
 struct ReadIdentity;
+namespace cache { struct PinFile; }
 
 class InputFile {
   const char* imageBase = nullptr;
@@ -15,6 +16,7 @@ class InputFile {
   bool directImage = false;
   std::shared_ptr<cache::CacheCore> imageCore;
   std::shared_ptr<cache::FileState> imageState;
+  cache::PinFile* pinImage = nullptr; // Borrowed hot fields, retained by imageState; null for other engines.
   friend class ReadPart;
   friend class ReadScope;
   friend class ReadRound;

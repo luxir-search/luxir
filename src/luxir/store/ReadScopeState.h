@@ -8,14 +8,15 @@
 #include "ReadScope.h"
 
 namespace luxir {
+namespace cache { struct PinLedger; }
 
 // Lazily created cached ledgers shared by a scope's callers and its rounds.
 struct ReadScope::Impl {
   struct Entry {
     std::shared_ptr<cache::CacheCore> core;
     std::shared_ptr<cache::Ledger> ledger;
-    Entry(std::shared_ptr<cache::CacheCore> core, ReadRole role, const std::shared_ptr<PinAccount>& account)
-        : core(std::move(core)), ledger(this->core->createLedger(role, account)) {}
+    cache::PinLedger* pin = nullptr; // Borrowed hot fields, retained by ledger; null for other engines.
+    Entry(std::shared_ptr<cache::CacheCore> core, ReadRole role, const std::shared_ptr<PinAccount>& account);
     ~Entry() { core->release(*ledger); }
   };
   ReadRole role;

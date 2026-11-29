@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "luxir/store/ReadAdvice.h"
 #include <future>
+#include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/RowReadAhead.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/VerifiedDirectory.h"
+#include "luxir/store/cache/RangeCache.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -14,6 +16,7 @@
 #include "test/ReferenceCacheCore.h"
 #include "test/StrictStorage.h"
 #include "test/GatedStorage.h"
+#include "test/TestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -60,6 +63,226 @@ struct Cached {
       file(std::make_shared<InputFile>(core, counted, allocations)) {}
   ReadRange range(uint64_t offset, uint64_t length) { return ReadPart(*file, 0, file->size(), PartKind::DOCS).subrange(offset, length); }
 };
+
+// A real core decorator: native ledgers expose its inline path; opaque ones force virtual dispatch.
+class CountedCore final : public cache::CacheCore {
+  struct OpaqueLedger final : cache::Ledger {
+    std::shared_ptr<cache::Ledger> inner;
+    explicit OpaqueLedger(std::shared_ptr<cache::Ledger> inner) : inner(std::move(inner)) {}
+  };
+  std::shared_ptr<cache::CacheCore> inner;
+  bool native;
+public:
+  uint64_t calls = 0;
+private:
+  cache::Ledger& unwrap(cache::Ledger& ledger) const {
+    return native ? ledger : *static_cast<OpaqueLedger&>(ledger).inner;
+  }
+public:
+  CountedCore(std::shared_ptr<cache::CacheCore> inner, bool native) : inner(std::move(inner)), native(native) {}
+  std::shared_ptr<cache::FileState> open(const ReadIdentity& identity, uint64_t size,
+      std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) override {
+    return inner->open(identity, size, std::move(source), std::move(account));
+  }
+  std::shared_ptr<cache::Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
+      std::shared_ptr<cache::Ledger> parent = {}) override {
+    if (parent && !native) parent = static_cast<OpaqueLedger&>(*parent).inner;
+    auto ledger = inner->createLedger(role, std::move(account), std::move(parent));
+    if (!native) return std::make_shared<OpaqueLedger>(std::move(ledger));
+    return ledger;
+  }
+  std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent,
+      PartKind kind) override { ++calls; return inner->tryPin(unwrap(ledger), file, extent, kind); }
+  void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+    inner->submit(unwrap(ledger), required, advisory, std::move(done));
+  }
+  void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(unwrap(parent), unwrap(round)); }
+  void release(cache::Ledger& ledger) noexcept override { inner->release(unwrap(ledger)); }
+};
+
+std::shared_ptr<cache::RangeCache> productionCore(const std::shared_ptr<AllocationAccount>& allocations) {
+  cache::CacheOptions options;
+  options.capacityBytes = 16ULL << 20;
+  options.chunkBytes = CHUNK;
+  options.reclaimReserveBytes = 0;
+  options.evict = false;
+  return std::make_shared<cache::RangeCache>(options, allocations);
+}
+
+class CheckedImage final : public InputFile {
+public:
+  mutable uint64_t checks = 0;
+  bool deny = false;
+  explicit CheckedImage(const InputFile& file) { copyImage(file); }
+protected:
+  void checkRead(ReadExtent, PartKind) const override {
+    ++checks;
+    if (deny) throw std::logic_error("denied image read");
+  }
+};
+
+class ImageDirectory final : public DelegatingDirectory {
+  std::shared_ptr<cache::CacheCore> core;
+  std::shared_ptr<AllocationAccount> allocations;
+public:
+  ImageDirectory(std::shared_ptr<Directory> dir, std::shared_ptr<cache::CacheCore> core,
+                 std::shared_ptr<AllocationAccount> allocations)
+      : DelegatingDirectory(std::move(dir)), core(std::move(core)), allocations(std::move(allocations)) {}
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
+    auto source = delegate->openSource(name, options);
+    return source ? std::make_shared<InputFile>(core, std::move(source), allocations) : nullptr;
+  }
+};
+
+TEST(ReadFacadeTest, ProductionInlineAndVirtualFacadesReturnTheSameViewsAndCharges) {
+  auto allocations = std::make_shared<Allocations>();
+  auto core = productionCore(allocations);
+  auto input = std::make_shared<CountingReadSource>(source());
+  auto fast = std::make_shared<CountedCore>(core, true);
+  auto seam = std::make_shared<CountedCore>(core, false);
+  InputFile original(fast, input, allocations), b(seam, input, allocations);
+  CheckedImage a(original);
+  auto partA = ReadPart::wholeFile(a, PartKind::DOCS), partB = ReadPart::wholeFile(b, PartKind::DOCS);
+  ReadScope warm(ReadRole::OPERATION, {});
+  auto whole = warm.pin(partA.whole());
+  auto ops = input->snapshot().ops;
+  for (auto role : {ReadRole::REQUEST, ReadRole::OPERATION, ReadRole::PERSISTENT}) {
+    auto pinsA = std::make_shared<Pins>(), pinsB = std::make_shared<Pins>();
+    {
+      ReadScope aScope(role, pinsA), bScope(role, pinsB);
+      // First asks supply bookkeeping through the seam. New resident pins and repeats then stay inline.
+      EXPECT_EQ(aScope.pin(partA.subrange(0, 1)).data(), bScope.pin(partB.subrange(0, 1)).data());
+      fast->calls = seam->calls = 0;
+      for (auto [offset, length] : {std::pair<uint64_t, uint64_t>{CHUNK + 3, 5}, {CHUNK + 4, 2},
+           {CHUNK - 4, 2}, {0, a.size()}, {a.size() - 1, 1}, {a.size(), 0}}) {
+        auto av = aScope.tryPin(partA.subrange(offset, length));
+        auto bv = bScope.tryPin(partB.subrange(offset, length));
+        ASSERT_TRUE(av); ASSERT_TRUE(bv);
+        EXPECT_EQ(av->data(), bv->data());
+        EXPECT_EQ(av->size(), bv->size());
+        if (length) { EXPECT_EQ(whole.data() + offset, av->data()); }
+        EXPECT_EQ(av->data(), aScope.pin(partA.subrange(offset, length)).data());
+        EXPECT_EQ(bv->data(), bScope.pin(partB.subrange(offset, length)).data());
+        EXPECT_EQ(pinsA->bytes.load(), pinsB->bytes.load());
+        EXPECT_EQ(pinsA->charges.load(), pinsB->charges.load());
+      }
+      EXPECT_EQ(0u, fast->calls);
+      EXPECT_GT(seam->calls, 0u);
+    }
+    EXPECT_EQ(0u, pinsA->bytes.load()); EXPECT_EQ(0u, pinsB->bytes.load());
+    EXPECT_EQ(pinsA->released.load(), pinsB->released.load());
+  }
+  EXPECT_EQ(ops, input->snapshot().ops);
+  EXPECT_GT(a.checks, 0u);
+  a.deny = true;
+  EXPECT_THROW(warm.tryPin(partA.whole()), std::logic_error);
+  EXPECT_THROW(warm.pin(partA.whole()), std::logic_error);
+}
+
+TEST(ReadFacadeTest, ProductionInlinePinLimitFailurePreservesCoverage) {
+  CollectionHelper helper;
+  auto allocations = std::make_shared<Allocations>();
+  auto core = productionCore(allocations);
+  auto input = std::make_shared<CountingReadSource>(source());
+  auto observed = std::make_shared<CountedCore>(core, true);
+  InputFile file(observed, input, allocations);
+  auto part = ReadPart::wholeFile(file, PartKind::NORMS);
+  ReadScope warm(ReadRole::OPERATION, {});
+  auto whole = warm.pin(part.whole());
+  auto request = localReq(helper.getSearchEngine());
+  request->setReadPinLimit(CHUNK);
+  auto& scope = request->readScope;
+  EXPECT_EQ(whole.data(), scope.pin(part.subrange(0, 1)).data());
+  auto ops = input->snapshot().ops;
+  observed->calls = 0;
+  auto second = part.subrange(CHUNK, 1);
+  EXPECT_THROW(scope.tryPin(second), ResourceExhaustedError);
+  EXPECT_THROW(scope.pin(second), ResourceExhaustedError);
+  EXPECT_EQ(CHUNK, request->readPinnedBytes());
+  EXPECT_EQ(whole.data(), scope.pin(part.subrange(0, 1)).data());
+  auto kept = scope.tryPin(part.subrange(3, 1));
+  ASSERT_TRUE(kept);
+  EXPECT_EQ(whole.data() + 3, kept->data());
+  EXPECT_EQ(CHUNK, request->readPinnedBytes());
+  EXPECT_EQ(ops, input->snapshot().ops);
+  EXPECT_EQ(0u, observed->calls);
+}
+
+TEST(ReadFacadeTest, ProductionFacadePropagatesLedgerAndPinAdmissionFailuresAndRetries) {
+  auto allocations = std::make_shared<Allocations>();
+  auto core = productionCore(allocations);
+  auto input = std::make_shared<CountingReadSource>(source(256 * CHUNK));
+  InputFile file(core, input, allocations);
+  auto part = ReadPart::wholeFile(file, PartKind::DOCS);
+  auto pins = std::make_shared<Pins>();
+  {
+    ReadScope scope(ReadRole::REQUEST, pins);
+    allocations->admit = false;
+    EXPECT_THROW(scope.tryPin(part.subrange(0, 1)), cache::CacheFullError);
+    EXPECT_THROW(scope.pin(part.subrange(0, 1)), cache::CacheFullError);
+    EXPECT_EQ(0u, input->snapshot().ops);
+    EXPECT_EQ(0u, pins->bytes.load());
+    allocations->admit = true;
+    ReadScope warm(ReadRole::OPERATION, {});
+    auto whole = warm.pin(part.whole());
+    EXPECT_EQ(whole.data(), scope.pin(part.subrange(0, 1)).data());
+    auto ops = input->snapshot().ops;
+    allocations->admit = false;
+    uint64_t refused = 0;
+    // Force bookkeeping growth without depending on the current node or index capacities.
+    for (uint64_t offset = CHUNK; offset < file.size(); offset += CHUNK) {
+      auto before = pins->bytes.load();
+      try { ASSERT_TRUE(scope.tryPin(part.subrange(offset, 1))); }
+      catch (const cache::CacheFullError&) {
+        refused = offset;
+        EXPECT_EQ(before, pins->bytes.load());
+        break;
+      }
+    }
+    ASSERT_NE(0u, refused);
+    auto range = part.subrange(refused, 1);
+    EXPECT_THROW(scope.pin(range), cache::CacheFullError);
+    EXPECT_EQ(whole.data(), scope.pin(part.subrange(0, 1)).data());
+    allocations->admit = true;
+    EXPECT_EQ(whole.data() + refused, scope.pin(range).data());
+    auto kept = scope.tryPin(range);
+    ASSERT_TRUE(kept);
+    EXPECT_EQ(whole.data() + refused, kept->data());
+    EXPECT_EQ(ops, input->snapshot().ops);
+  }
+  EXPECT_EQ(0u, pins->bytes.load());
+}
+
+TEST(ReadFacadeTest, CachedSegmentSlicesReachTheInlinePinPath) {
+  auto ram = std::make_shared<RAMDir>();
+  PostingsWriter writer(*ram, 1, 1, 1);
+  auto out = writer.getOutputStream();
+  out->writeBytes(std::string(3 * CHUNK, 'x'));
+  auto part = writer.finishStream(std::move(out));
+  writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  auto allocations = std::make_shared<Allocations>();
+  auto engine = productionCore(allocations);
+  auto observed = std::make_shared<CountedCore>(engine, true);
+  ImageDirectory dir(ram, observed, allocations);
+  auto core = SegmentCore::create(dir, 1, 1);
+  ReadScope warm(ReadRole::OPERATION, {});
+  auto whole = warm.pin(core->part(part, PartKind::COLUMN).whole());
+  auto pins = std::make_shared<Pins>();
+  {
+    ReadScope request(ReadRole::REQUEST, pins);
+    ReadScopeBinding binding(&request);
+    EXPECT_EQ(whole.data(), core->slice(part.subSlice(0, 1), PartKind::COLUMN).data());
+    observed->calls = 0;
+    auto piece = part.subSlice(CHUNK + 3, 5);
+    EXPECT_EQ(whole.data() + CHUNK + 3, core->slice(piece, PartKind::COLUMN).data());
+    EXPECT_EQ(whole.data() + CHUNK + 3, core->slice(piece, PartKind::COLUMN).data());
+    EXPECT_EQ(0u, observed->calls);
+    EXPECT_EQ(2 * CHUNK, pins->bytes.load());
+  }
+  EXPECT_EQ(0u, pins->bytes.load());
+}
 
 void awaitPending(GatedReadSource& gate, size_t count) {
   auto deadline = std::chrono::steady_clock::now() + 5s;
