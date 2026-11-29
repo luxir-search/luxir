@@ -569,7 +569,8 @@ public:
     state->files.emplace(&source->identity(), FileEntry{source, file});
     return file;
   }
-  std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account) override {
+  std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
+                                       std::shared_ptr<Ledger> = {}) override {
     if (!account) throw std::invalid_argument("ledger needs a pin account");
     std::lock_guard lock(state->mutex);
     for (auto it = state->accounts.begin(); it != state->accounts.end();) {

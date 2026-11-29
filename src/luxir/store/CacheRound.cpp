@@ -43,7 +43,7 @@ Round::Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
   completion = [results = results](size_t slot, ReadView view, std::exception_ptr error) noexcept {
     results->complete(slot, view, error);
   };
-  ledger = this->core->createLedger(role, std::move(account));
+  ledger = this->core->createLedger(role, std::move(account), this->parent);
 }
 
 Round::~Round() noexcept {

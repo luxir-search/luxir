@@ -47,7 +47,10 @@ public:
   // Validate identity and size against source; reject conflicting repeated opens.
   virtual std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) = 0;
-  virtual std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account) = 0;
+  // A child shares its parent's entitlement and may rely on coverage the parent already holds. Same
+  // role, account and engine; the parent outlives the child's adoption or release.
+  virtual std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
+      std::shared_ptr<Ledger> parent = {}) = 0;
   // Check extent.fileSize against file, protect slack, charge union before publishing a view.
   virtual std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) = 0;
   // Borrow spans only for this call; advisory work must retain no ledger or callback references.
