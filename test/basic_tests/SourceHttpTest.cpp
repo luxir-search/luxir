@@ -321,7 +321,7 @@ TEST_F(SourceNodeTest, newSourceIsRequiredForFirstCommit) {
   {
     auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
     auto failed = post(server, "/collections/fresh/_update?commit=true", R"({"docs":[{"id":"a"}]})");
-    EXPECT_NE(std::string::npos, failed.find("FSDirectory::sync")) << failed;
+    EXPECT_NE(std::string::npos, failed.find("internal error (ref")) << failed;
   }
   ASSERT_FALSE(source.empty());
   std::filesystem::rename(quarantined, source);

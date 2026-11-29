@@ -1,0 +1,64 @@
+# Fuzzing
+
+Fuzz targets feed arbitrary bytes to the code that parses untrusted input and
+must never crash, hang, leak, or hit undefined behavior on it. A target rejects
+bad input by throwing; that is not a finding.
+
+## Targets
+
+Each target lives in `fuzz/targets/` and registers itself with
+`LUXIR_FUZZ_TARGET(name)`:
+
+| Target | Input | Code under test |
+|---|---|---|
+| `simple_query` | a `simple_query` string | `parseSimpleQuery` |
+| `expr` | an expr query string | `parseExpr` |
+| `regex` | first byte: case-insensitive flag; rest: pattern | `automaton::compileRegex` |
+| `date` | a date, date-math, or numeric date string | `parseDateRange`, `parseDateToEpochMillis` |
+| `json_search_request` | a JSON search request body | `parseQueryRequest` |
+| `ndjson` | an NDJSON update stream, fed in uneven pieces | `NdjsonFramer` |
+| `commit_snapshot` | commit snapshot bytes, as a replication source sends them | `CommitSnapshot::fromBytes` |
+| `segment_directory` | a segment file | `SegmentCatalog::readDirectory` |
+
+`fuzz/corpus/<target>/` holds each target's seeds. Every target needs a
+corpus directory and every corpus directory needs a target.
+
+## Corpus replay in every build
+
+`luxir_test` links the targets and `FuzzCorpusTest` runs every corpus file
+through its target. It runs in every preset, so the sanitizer builds
+(`gcc-debug-asan`, `gcc-debug-ubsan`, `gcc-debug-asan-ubsan`, and the nightly
+`container-asan` and `container-ubsan`) check the whole corpus without a
+fuzzing engine.
+
+```bash
+./build/gcc-debug-ubsan/bin/luxir_test --gtest_filter='FuzzCorpusTest.*' --gtest_brief=1
+```
+
+## libFuzzer
+
+libFuzzer needs clang. The `clang-fuzz` preset builds `bin/fuzz_<target>` with
+libFuzzer, ASan and UBSan, against dependencies that clang built with ASan:
+
+```bash
+sudo apt-get install clang-18 libclang-rt-18-dev
+LUXIR_DEPS_VARIANTS=clang-asan ./deps/make_deps.sh
+cmake --preset clang-fuzz
+cmake --build --preset clang-fuzz
+mkdir -p /tmp/fuzz-expr
+./build/clang-fuzz/bin/fuzz_expr /tmp/fuzz-expr fuzz/corpus/expr -max_total_time=600
+```
+
+The first directory collects new inputs; later ones are read-only seeds. A
+crash writes `crash-<sha1>` to the working directory. Reproduce it by passing
+the file alone, and once it is fixed, add a minimized copy
+(`-minimize_crash=1 -runs=10000`) to `fuzz/corpus/<target>/` so the replay
+keeps checking it.
+
+## Adding a target
+
+1. Add a `LUXIR_FUZZ_TARGET(name)` function to a file in `fuzz/targets/`.
+   Keep it deterministic and quick (well under a millisecond on small input)
+   and give it fixed options: a target explores input, not configuration.
+2. Add `fuzz/corpus/name/` with a few valid and a few malformed inputs.
+3. Run `FuzzCorpusTest` and, with clang, the new `fuzz_name` for a few minutes.

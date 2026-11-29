@@ -212,6 +212,8 @@ public:
     std::string phase;
     std::string exceptionType;
     std::string message;
+    // The failure's own classification when it had one (an ApiError), so a
+    // client-requested merge reports it rather than an internal error.
     bool outputPublished = false;
   };
 

@@ -83,12 +83,21 @@ void setException(ErrorHolder& result, const std::exception_ptr& failure) {
   }
 }
 
+// A classified cause keeps its kind, code and text. Otherwise the client
+// learns that its data commit succeeded and the merge did not publish, and the
+// cause, whose text can name paths, goes to the log only.
 void setForceMergeError(UpdateMessage& origin, std::string_view detail, const ApiError* cause = nullptr) {
   std::string message =
-    "Data commit succeeded, but the merged layout was not durably published: ";
-  message.append(detail);
-  if (cause) setException(origin.result, std::make_exception_ptr(ApiError(cause->kind, cause->code, message)));
-  else setException(origin.result, std::make_exception_ptr(std::runtime_error(message)));
+    "Data commit succeeded, but the merged layout was not durably published";
+  if (cause && !cause->redact) {
+    message.append(": ").append(detail);
+    setException(origin.result, std::make_exception_ptr(ApiError(cause->kind, cause->code, message)));
+    return;
+  }
+  LOG_ERROR("{}: {}", message, detail);
+  message.append(" (see server log)");
+  setException(origin.result,
+               std::make_exception_ptr(ApiError(ErrorKind::INTERNAL, "merge_not_published", message)));
 }
 
 bool mayApplyDeletes(const SegInfo& seg, const SortedDeletes& packet) {

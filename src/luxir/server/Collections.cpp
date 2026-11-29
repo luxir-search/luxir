@@ -12,6 +12,7 @@
 #include "luxir/store/CheckedDirFactory.h"
 #include "luxir/store/CorruptionMarker.h"
 #include "luxir/store/FileVerifier.h"
+#include "luxir/store/IndexFormat.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/store/cache/CacheDirFactory.h"
@@ -54,6 +55,20 @@ void parallelOpens(size_t size, size_t limit, auto&& open) {
   for (auto& thread : threads) thread.join();
   if (failed) std::rethrow_exception(failed);
 }
+// The load failure as clients may see it. Checksum, verification and format
+// failures name only files and versions, and an ApiError names itself unless
+// marked redact; anything else can carry paths or OS errors, so its detail
+// stays in the log.
+std::string loadFailureReason(const std::exception& e) {
+  const auto* api = dynamic_cast<const ApiError*>(&e);
+  bool describable = dynamic_cast<const ChecksumMismatchError*>(&e) != nullptr ||
+                     dynamic_cast<const FileVerifyError*>(&e) != nullptr ||
+                     dynamic_cast<const IndexFormatError*>(&e) != nullptr ||
+                     (api != nullptr && !api->redact);
+  return describable ? "failed to load: " + std::string(e.what())
+                     : std::string("failed to load (see server log)");
+}
+
 } // namespace
 
 std::shared_ptr<Collection> Collection::placeholder(CollectionId id, std::string reason) {
@@ -385,7 +400,10 @@ void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, b
         auto& registry = row.collection->getShard()->getSnapshots();
         row.tip = registry.readSharedTip();
         Signal::emit("sharedSnapshotConfirming", &registry);
-      } catch (const std::exception& e) { row.failure = e.what(); }
+      } catch (const std::exception& e) {
+        LOG_WARN("Shared-store open of '{}' failed: {}", row.id.label(), e.what());
+        row.failure = loadFailureReason(e);
+      }
     });
 
     // Confirm the CATALOG around STATE while the immutable manifests and segments open.
@@ -407,7 +425,10 @@ void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, b
       try {
         row.observation = row.collection->getShard()->getSnapshots().prepareShared(row.started, row.incarnation,
                                                                              row.tip, false, verifyOnOpen);
-      } catch (const std::exception& e) { row.failure = e.what(); }
+      } catch (const std::exception& e) {
+        LOG_WARN("Shared-store open of '{}' failed: {}", row.id.label(), e.what());
+        row.failure = loadFailureReason(e);
+      }
     });
     if (!confirmationRead) {
       missedCatalog();
@@ -442,7 +463,7 @@ void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, b
           if (row.served) continue;
         }
         if (!row.failure.empty()) LOG_WARN("Shared-store observation of '{}' failed: {}", row.id.label(), row.failure);
-        if (!row.served) failed.emplace(row.incarnation, row.failure.empty() ? "shared snapshot was not admitted" : row.failure);
+        if (!row.served) failed.emplace(row.incarnation, row.failure.empty() ? "failed to load: shared snapshot was not admitted" : row.failure);
       }
       if (row.served) row.collection->getReaderManager().observationFailed();
     }
@@ -453,7 +474,7 @@ void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, b
     for (const auto& [name, id] : finalNames) {
       if (next.contains(name)) continue;
       auto failure = failed.find(id);
-      auto reason = failure == failed.end() ? "confirmed incarnation has no reader" : "failed to load: " + failure->second;
+      auto reason = failure == failed.end() ? "confirmed incarnation has no reader" : failure->second;
       auto old = bindings.find(name);
       bool same = old != bindings.end() && old->second->getUnavailableReason() == reason;
       next.emplace(name, same ? old->second : Collection::placeholder({tenant, name}, std::move(reason)));
@@ -892,7 +913,7 @@ void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collecti
     throw;
   } catch (const std::exception& e) {
     LOG_ERROR("Failed to load collection '{}': {}", row.id.label(), e.what());
-    failed("failed to load: " + std::string(e.what()));
+    failed(loadFailureReason(e));
     throw;
   }
 }
@@ -1007,7 +1028,8 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
           storage.removeIncarnation(reserved);
         }
       } catch (const std::exception& e) {
-        failed = Collection::placeholder(key, "create failed and cleanup failed: " + std::string(e.what()));
+        LOG_ERROR("collection '{}': create failed and cleanup failed: {}", key.label(), e.what());
+        failed = Collection::placeholder(key, "create failed and cleanup failed (see server log)");
       } catch (...) {
         failed = Collection::placeholder(key, "create failed and cleanup failed: unknown non-standard exception");
       }
@@ -1064,7 +1086,8 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
     }
     storage.remove(key.name);
   } catch (const std::exception& e) {
-    fail(e.what());
+    LOG_ERROR("collection '{}': delete failed: {}", key.label(), e.what());
+    fail("see server log");
     throw;
   } catch (...) {
     fail("unknown non-standard exception");

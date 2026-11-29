@@ -1469,7 +1469,7 @@ TEST_F(MergeSelectionTest, rejectedQueuedForceCompletesOnceAndResumesPolicy) {
   EXPECT_FALSE(first.result.errored());
   EXPECT_EQ(1, queued.completions.load());
   ASSERT_TRUE(queued.result.errored());
-  EXPECT_NE(std::string::npos, queued.result.what().find("merge graph rejected"));
+  EXPECT_NE(std::string::npos, queued.result.what().find("see server log"));
   ASSERT_TRUE(queued.result.getError()->eptr);
   EXPECT_THROW(std::rethrow_exception(queued.result.getError()->eptr), std::runtime_error);
   EXPECT_TRUE(queued.resultingCommit);
@@ -1511,7 +1511,7 @@ TEST_F(MergeSelectionTest, throwingLayoutSubmissionCompletesForceOnce) {
   w->testDrain();
   EXPECT_EQ(1, force.completions.load());
   ASSERT_TRUE(force.result.errored());
-  EXPECT_NE(std::string::npos, force.result.what().find("injected failure at submitMergePublication"));
+  EXPECT_NE(std::string::npos, force.result.what().find("see server log"));
   ASSERT_TRUE(force.result.getError()->eptr);
   EXPECT_THROW(std::rethrow_exception(force.result.getError()->eptr), std::runtime_error);
   EXPECT_TRUE(force.resultingCommit);

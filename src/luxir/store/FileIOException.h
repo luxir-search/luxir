@@ -10,10 +10,11 @@ namespace luxir {
 // must discard the in-progress segment instead of reusing its streams.
 class FileIOException : public ApiError {
 public:
+  // Internal I/O failures name paths and OS errors: their text stays in the log.
   explicit FileIOException(const std::string& message)
-      : ApiError(ErrorKind::INTERNAL, "internal", message) {}
+      : ApiError(ErrorKind::INTERNAL, "internal", message) { redact = true; }
   FileIOException(ErrorKind kind, std::string code, const std::string& message)
-      : ApiError(kind, std::move(code), message) {}
+      : ApiError(kind, std::move(code), message) { redact = kind == ErrorKind::INTERNAL; }
 };
 
 // The kernel reported EIO: unlike resource or permission failures, this

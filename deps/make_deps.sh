@@ -71,14 +71,26 @@ for variant in ${LUXIR_DEPS_VARIANTS:-native native-asan}; do
     features=(${extra[@]+"${extra[@]}"})
     job_mb=3500
   fi
+  # clang-asan: dependencies for the clang-fuzz preset (libFuzzer targets).
+  # Opt in with LUXIR_DEPS_VARIANTS=clang-asan; needs clang-18.
+  variant_cc=$CC variant_cxx=$CXX
+  if [[ $variant == clang-asan ]]; then
+    [[ $triplet == x64-linux-luxir-native ]] || { echo "clang-asan is x86-64 Linux only" >&2; exit 1; }
+    target_triplet=x64-linux-luxir-clang-asan
+    host_triplet=$triplet-host
+    features=(${extra[@]+"${extra[@]}"})
+    job_mb=3500
+    variant_cc=${CLANG_CC:-clang-18} variant_cxx=${CLANG_CXX:-clang++-18}
+  fi
   if [[ $variant == native-release ]]; then
     [[ $(uname -s) == Darwin ]] || { echo "native-release requires macOS" >&2; exit 1; }
     target_triplet=$triplet-release
     host_triplet=$target_triplet
-  elif [[ $variant != native && $variant != native-asan ]]; then
+  elif [[ $variant != native && $variant != native-asan && $variant != clang-asan ]]; then
     echo "Unknown variant: $variant" >&2; exit 1
   fi
   # Guarded expansions keep empty arrays valid under set -u in bash 3.2.
+  CC=$variant_cc CXX=$variant_cxx \
   VCPKG_MAX_CONCURRENCY=${jobs:-$(../tools/build-jobs "$job_mb")} "$vcpkg_root/vcpkg" install \
     --x-manifest-root="$deps_dir" \
     --x-install-root="$vcpkg_root/installed-$variant" \

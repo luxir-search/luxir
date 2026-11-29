@@ -8,12 +8,17 @@ writes from any node.
 ## Start a writer and a follower
 
 ```sh
-# W1
-luxir --store.backend=fs --store.data-dir=/data/writer
+# W1: followers reach the writer's admin listener (port 9402)
+luxir --server.admin.host 0.0.0.0 --store.backend=fs --store.data-dir=/data/writer
 # R1, on another host
-luxir --replicate-from http://writer:9400 --store.backend=fs --store.data-dir=/data/reader
-curl http://reader:9400/_replication/status
+luxir --replicate-from http://writer:9402 --store.backend=fs --store.data-dir=/data/reader
+curl http://localhost:9402/_replication/status   # on R1
 ```
+
+Replication runs over the admin listeners, which also serve collection deletes
+and raw index files and have no authentication. Bind them only where followers
+can reach them and firewall the rest; use `https://` sources with
+[TLS](security.md#tls) between hosts.
 
 A follower follows every tenant by default. Use
 `--replication.tenants alpha,beta` to follow only those tenants.
@@ -23,7 +28,7 @@ Repointing `--replicate-from` to another
 source reuses files that already match. Followers reject updates, schema changes
 and collection admin, except deleting an [orphan](#diagnose-status).
 
-`--replication.peers http://reader2:9400,http://reader3:9400` lets a follower
+`--replication.peers http://reader2:9402,http://reader3:9402` lets a follower
 fetch files from other nodes before the source, offloading the source's
 bandwidth. Every file is verified against the manifest the source announced,
 and only the source decides which commit is current.
@@ -49,23 +54,23 @@ its incarnation. See
 ## Try it on one machine
 
 Start a writer on port 9400 and a follower on port 9500, each in its own
-terminal:
+terminal. Their admin listeners, which serve replication, are on 9402 and 9502:
 
 ```sh
 luxir -p 9400 --store.backend=fs --store.data-dir=/tmp/luxir/writer
-luxir -p 9500 --replicate-from http://localhost:9400 --store.backend=fs --store.data-dir=/tmp/luxir/reader
+luxir -p 9500 --replicate-from http://localhost:9402 --store.backend=fs --store.data-dir=/tmp/luxir/reader
 ```
 
 The follower picks up the writer's default `main` collection:
 
 ```http
 GET /_replication/status
-Host: localhost:9500
+Host: localhost:9502
 ```
 
 ```json
 {
-  "source": "http://localhost:9400",
+  "source": "http://localhost:9402",
   "follower": "myhost:9500",
   "connected": true,
   "last_contact": 1791237685529,
@@ -214,7 +219,7 @@ monotonic.
 without starting a server:
 
 ```sh
-luxir pull http://localhost:9400 /tmp/luxir/seed
+luxir pull http://localhost:9402 /tmp/luxir/seed
 ```
 
 ```text
@@ -233,7 +238,7 @@ source, or promote it to restore an independent writer:
 
 ```sh
 # Seed a follower:
-luxir -p 9600 --replicate-from http://localhost:9400 --store.backend=fs --store.data-dir=/tmp/luxir/seed
+luxir -p 9600 --replicate-from http://localhost:9402 --store.backend=fs --store.data-dir=/tmp/luxir/seed
 # Or, with no server running on it, restore it as a writer:
 luxir promote /tmp/luxir/seed
 luxir -p 9600 --store.backend=fs --store.data-dir=/tmp/luxir/seed
@@ -258,7 +263,7 @@ The command prints each collection's new incarnation:
 
 ```text
 main 46cc218822c58397
-Promote: 1 promoted, 0 failed; promoted from follower of http://localhost:9400
+Promote: 1 promoted, 0 failed; promoted from follower of http://localhost:9402
 ```
 
 If promotion fails partway, re-run it; the directory will not start as a writer
@@ -274,7 +279,7 @@ luxir promote /tmp/luxir/reader
 luxir -p 9500 --store.backend=fs --store.data-dir=/tmp/luxir/reader
 ```
 
-Restart other followers with `--replicate-from http://localhost:9500` and their
+Restart other followers with `--replicate-from http://localhost:9502` and their
 existing directories.
 
 ## Diagnose status
@@ -329,9 +334,11 @@ All replication settings use `--replication.` (configuration keys use underscore
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `source` | empty | Source HTTP URL; `--replicate-from` is shorthand |
+| `source` | empty | The source's admin listener, `http://` or `https://`; `--replicate-from` is shorthand |
 | `tenants` | empty (all) | Comma-separated tenant subscription |
-| `peers` | empty | Comma-separated nodes serving file copies, tried before the source |
+| `peers` | empty | Comma-separated admin listeners (`http://` or `https://`) serving file copies, tried before the source |
+| `tls.ca` | system trust store | PEM CA bundle that verifies `https://` sources and peers |
+| `tls.cert`, `tls.key` | empty | Client certificate for sources that require mutual TLS |
 | `max-acknowledgments` | 262144 | Node-wide follower/collection acknowledgment budget |
 | `downloads` | 2 | Concurrent collection transfers |
 | `follower-timeout-ms` | 90000 | How long a silent follower still counts as live |
@@ -368,8 +375,10 @@ and
 
 ## Limits
 
-- Luxir has no authentication, authorization or TLS. Restrict both ordinary
-  APIs and replication endpoints to trusted networks.
+- Luxir has no authentication or authorization. Replication endpoints are on
+  the admin listeners; restrict them to the followers' network. TLS (including
+  mutual TLS between followers and the source) is described in
+  [Security](security.md).
 - Failover is manual (`luxir promote`).
 - The tenant subscription is fixed for the life of the process.
 - `luxir pull` does not capture all collections at one instant.

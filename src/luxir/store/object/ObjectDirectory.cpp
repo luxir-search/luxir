@@ -93,7 +93,7 @@ std::optional<Directory::PublicationVersion> ObjectDirectory::publishFile(
       match.admission = ObjectStore::Condition::CONTROL;
       result = store->put(object, bytes, match, stop);
     } catch (...) {
-      throw PublicationNotApplied(currentExceptionInfo(ErrorKind::INTERNAL));
+      throw PublicationNotApplied(rawExceptionInfo(ErrorKind::INTERNAL));
     }
     if (result.outcome == Outcome::APPLIED && !result.version.empty()) return std::move(result.version);
     if (result.outcome != Outcome::REFUSED) {

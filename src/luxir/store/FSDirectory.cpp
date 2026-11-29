@@ -210,8 +210,8 @@ std::optional<Directory::PublicationVersion> FSDirectory::publishFile(std::strin
     syncDirectory();
     return version;
   } catch (...) {
-    if (stage == Stage::PREPARING) throw PublicationNotApplied(currentExceptionInfo(ErrorKind::INTERNAL));
-    if (stage == Stage::SYNCING) throw PublicationNotDurable(currentExceptionInfo(ErrorKind::INTERNAL));
+    if (stage == Stage::PREPARING) throw PublicationNotApplied(rawExceptionInfo(ErrorKind::INTERNAL));
+    if (stage == Stage::SYNCING) throw PublicationNotDurable(rawExceptionInfo(ErrorKind::INTERNAL));
     throw;
   }
 }

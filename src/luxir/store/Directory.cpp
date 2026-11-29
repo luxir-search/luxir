@@ -256,7 +256,7 @@ std::optional<Directory::PublicationVersion> RAMDir::publishFile(std::string_vie
     key = name;
     published = std::to_string(entry.version);
   } catch (...) {
-    throw PublicationNotApplied(currentExceptionInfo(ErrorKind::INTERNAL));
+    throw PublicationNotApplied(rawExceptionInfo(ErrorKind::INTERNAL));
   }
   files[std::move(key)] = std::move(entry);
   materialized.store(true, std::memory_order_release);
