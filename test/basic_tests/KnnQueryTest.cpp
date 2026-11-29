@@ -2820,6 +2820,56 @@ TEST_F(KnnQueryTest, adaptiveFanoutPublishesScanAndRescore) {
   }
 }
 
+// One large flat segment (the usual shape after merges) splits its exact scan
+// into rank ranges at the production grains, so it fans out under 0 and -1
+// instead of running as one unit; ranges return what the serial scan does,
+// with and without deletes (the filtered sequential arm).
+TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
+  FanoutGrainGuard grain(50'000);  // the server default, search.fanout-grain-us 50
+  FanoutLoadGuard load;
+  constexpr int dims = 1024;
+  int docs = 2 * (int)std::max<int64_t>(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues / dims) + 100;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, dims);
+  uint32_t state = 7;
+  auto next = [&] { state = state * 1664525u + 1013904223u; return (float)(state >> 8) / (float)(1u << 24); };
+  std::vector<float> queryVec(dims);
+  for (auto& v : queryVec) v = next();
+  for (int i = 0; i < docs; i++) {
+    std::vector<float> vec(dims);
+    for (auto& v : vec) v = next();
+    h.index(flatdoc("id", std::to_string(i), "embedding_v", vec));
+  }
+  h.commit({"*"});
+  ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+  auto check = [&]() -> std::vector<std::string> {
+    auto run = [&](int32_t maxParallel) {
+      auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, 10, 0, 0, /*exact=*/true);
+      req->execute(maxParallel);
+      auto out = std::make_pair(resultIds(*req), resultScores(*req));
+      req->done();
+      return out;
+    };
+    auto serial = run(1);
+    EXPECT_EQ(serial.first.size(), 10u);
+    for (int32_t maxParallel : {0, -1}) {
+      SCOPED_TRACE(maxParallel);
+      int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
+      EXPECT_EQ(serial, run(maxParallel));
+      EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), scans);
+    }
+    return serial.first;
+  };
+  auto before = check();
+  std::vector<std::string> del{before[0], std::to_string(docs - 1)};
+  h.deleteByIds(del, UpdateMessage::COMMIT);
+  auto after = check();
+  ASSERT_EQ(before.size(), 10u);
+  ASSERT_EQ(after.size(), 10u);
+  EXPECT_EQ(std::vector<std::string>(before.begin() + 1, before.begin() + 10),
+            std::vector<std::string>(after.begin(), after.begin() + 9));
+}
+
 // Unfiltered queries on a segment with deletes use the rank-space liveness
 // bitmap as the whole FAISS selector, built ONCE per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit
