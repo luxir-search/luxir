@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "SegmentCore.h"
+#include "luxir/store/ReadScopeAccess.h"
 
 #include <algorithm>
 #include <cstring>
@@ -111,12 +112,38 @@ SegmentCore::~SegmentCore() = default;
 ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKind kind) {
   auto* scope = currentReadScope;
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
-  return scope->pin(ReadPart(file, part.location.offset(), part.bytes, kind).whole());
+  try {
+    return ReadScopeAccess::pin(*scope, file,
+        ReadScopeAccess::extent(file, part.location.offset(), part.bytes), kind);
+  } catch (...) { rethrowStorageReadError(); }
 }
 
 void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
   auto* scope = currentReadScope;
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
+  // Check kinds separately; one covering resident pin protects all the adjacent views.
+  try {
+    auto begin = parts.front().slice.location.offset();
+    auto end = ReadScopeAccess::extent(file, parts.back().slice.location.offset(), parts.back().slice.bytes).end();
+    auto extent = ReadScopeAccess::extent(file, begin, end - begin);
+    for (const auto& part : parts) {
+      if (part.slice.bytes) ReadScopeAccess::check(file,
+          ReadScopeAccess::extent(file, part.slice.location.offset(), part.slice.bytes), part.kind);
+    }
+    if (!extent.length()) {
+      for (auto& view : views) view = {};
+      return;
+    }
+    auto& owner = ReadScopeAccess::owner(*scope, file);
+    if (auto covering = ReadScopeAccess::tryChecked(owner, file, extent, parts.front().kind)) {
+      for (size_t i = 0; i < parts.size(); ++i) {
+        auto& part = parts[i].slice;
+        views[i] = part.bytes ? covering->subspan(part.location.offset() - begin, part.bytes) : ReadView();
+      }
+      return;
+    }
+  } catch (...) { rethrowStorageReadError(); }
+  // Cold parts retain individual kinds and failure slots; successful slots are still adopted.
   std::optional<ReadRound> round;
   std::vector<std::pair<size_t, size_t>> missing;
   for (size_t i = 0; i < parts.size(); ++i) {

@@ -3,6 +3,8 @@
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/StorageReadError.h"
 #include <future>
+#include <barrier>
+#include <latch>
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/RowReadAhead.h"
 #include "luxir/search/SearchOverrides.h"
@@ -75,6 +77,7 @@ class CountedCore final : public cache::CacheCore {
   bool native;
 public:
   uint64_t calls = 0;
+  std::function<void()> creating; // Gates lazy initialization without replacing the real engine.
 private:
   cache::Ledger& unwrap(cache::Ledger& ledger) const {
     return native ? ledger : *static_cast<OpaqueLedger&>(ledger).inner;
@@ -87,6 +90,7 @@ public:
   }
   std::shared_ptr<cache::Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
       std::shared_ptr<cache::Ledger> parent = {}) override {
+    if (creating) creating();
     if (parent && !native) parent = static_cast<OpaqueLedger&>(*parent).inner;
     auto ledger = inner->createLedger(role, std::move(account), std::move(parent));
     if (!native) return std::make_shared<OpaqueLedger>(std::move(ledger));
@@ -655,4 +659,126 @@ TEST(ReadFacadeTest, CachedRowAdviceSurvivesItsBatchWithoutPinning) {
   ASSERT_TRUE(reads.tryPin(h.range(0, 1)));
   ASSERT_TRUE(reads.tryPin(h.range(2 * CHUNK, 1)));
   EXPECT_EQ(before, h.counted->snapshot().ops);
+}
+
+TEST(ReadFacadeTest, AdjacentResidentPartsTakeOneChargeAndPreserveIdentity) {
+  auto ram = std::make_shared<RAMDir>();
+  PostingsWriter writer(*ram, 1, 1, 1);
+  auto out = writer.getOutputStream();
+  out->writeBytes(std::string(3 * CHUNK, 'x'));
+  auto part = writer.finishStream(std::move(out));
+  writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  auto allocations = std::make_shared<Allocations>();
+  auto engine = productionCore(allocations);
+  auto observed = std::make_shared<CountedCore>(engine, true);
+  ImageDirectory dir(ram, observed, allocations);
+  auto core = SegmentCore::create(dir, 1, 1);
+  ReadScope warm(ReadRole::OPERATION, {});
+  auto whole = warm.pin(core->part(part, PartKind::COLUMN).whole());
+  auto pins = std::make_shared<Pins>();
+  {
+    ReadScope request(ReadRole::REQUEST, pins);
+    ReadScopeBinding binding(&request);
+    std::array parts{
+        SegmentCore::TypedSlice{part.subSlice(0, CHUNK), PartKind::TERM_OFFSETS},
+        SegmentCore::TypedSlice{part.subSlice(CHUNK, CHUNK), PartKind::TERM_TRIE},
+        SegmentCore::TypedSlice{part.subSlice(2 * CHUNK, 0), PartKind::TERM_TRIE}};
+    auto views = core->adjacentSlices(parts);
+    EXPECT_EQ(whole.data(), views[0].data());
+    EXPECT_EQ(whole.data() + CHUNK, views[1].data());
+    EXPECT_TRUE(views[2].empty());
+    EXPECT_EQ(1u, pins->charges.load());
+    auto kept = pins->bytes.load();
+    observed->calls = 0;
+    EXPECT_EQ(views[1].data(), core->adjacentSlices(parts)[1].data());
+    EXPECT_EQ(0u, observed->calls);
+    EXPECT_EQ(1u, pins->charges.load());
+    EXPECT_EQ(kept, pins->bytes.load());
+  }
+  EXPECT_EQ(0u, pins->bytes.load());
+}
+
+TEST(ReadFacadeTest, RequestPeakSurvivesConcurrentRoundReleasesAcrossEngines) {
+  CollectionHelper helper;
+  constexpr int workers = 4;
+  std::array<std::shared_ptr<InputFile>, workers> files;
+  for (auto& file : files) {
+    auto allocations = std::make_shared<Allocations>();
+    file = std::make_shared<InputFile>(productionCore(allocations), source(2 * CHUNK), allocations);
+    ReadScope warm(ReadRole::OPERATION, {});
+    warm.pin(ReadPart::wholeFile(*file, PartKind::DOCS).whole());
+  }
+  auto req = localReq(helper.getSearchEngine());
+  std::barrier barrier(workers);
+  std::vector<std::jthread> threads;
+  std::array<std::exception_ptr, workers> errors;
+  for (int i = 0; i < workers; ++i) threads.emplace_back([&, i] {
+    try {
+      auto part = ReadPart::wholeFile(*files[i], PartKind::DOCS);
+      req->readScope.pin(part.subrange(0, 1));
+      for (int n = 0; n < 16; ++n) {
+        {
+          ReadRound round(req->readScope);
+          round.require(part.subrange(CHUNK, 1));
+          round.submit(); round.wait();
+          if (!round.ok(0)) std::rethrow_exception(round.error(0));
+          barrier.arrive_and_wait();
+        }
+        barrier.arrive_and_wait();
+      }
+    } catch (...) { errors[i] = std::current_exception(); barrier.arrive_and_drop(); }
+  });
+  threads.clear();
+  for (auto error : errors) EXPECT_EQ(nullptr, error);
+  EXPECT_EQ(workers * CHUNK, req->readPinnedBytes());
+  EXPECT_EQ(2 * workers * CHUNK, req->readPinnedPeak());
+  SearchResponse response(*req, req->arena, true);
+  req->profile();
+  req->fillExecutionProfile(response);
+  ASSERT_TRUE(response.proto.profile);
+  EXPECT_EQ(2 * workers * CHUNK, response.proto.profile->pinned_peak_bytes);
+}
+
+TEST(ReadFacadeTest, ConcurrentFirstPinsWaitForOneInitializerAndRetryAfterFailure) {
+  for (bool fail : {false, true}) {
+    auto allocations = std::make_shared<Allocations>();
+    auto core = productionCore(allocations);
+    auto observed = std::make_shared<CountedCore>(core, true);
+    InputFile file(observed, source(), allocations);
+    auto part = ReadPart::wholeFile(file, PartKind::DOCS);
+    { ReadScope warm(ReadRole::OPERATION, {}); warm.pin(part.whole()); }
+    auto pins = std::make_shared<Pins>();
+    ReadScope scope(ReadRole::REQUEST, pins);
+    std::latch entered(1), unblock(1), started(4);
+    std::atomic<int> initializations = 0;
+    observed->creating = [&] {
+      if (++initializations == 1) {
+        entered.count_down();
+        unblock.wait();
+        if (fail) throw std::runtime_error("first ledger initialization failed");
+      }
+    };
+    auto pin = [&] { return scope.pin(part.subrange(0, 1)); };
+    auto first = std::async(std::launch::async, pin);
+    std::vector<std::future<ReadView>> waiters;
+    bool unblocked = false;
+    auto cleanup = scope_guard([&] { if (!unblocked) unblock.count_down(); });
+    entered.wait();
+    for (int i = 0; i < 4; ++i) waiters.push_back(std::async(std::launch::async, [&] {
+      started.count_down();
+      return pin();
+    }));
+    started.wait();
+    for (auto& waiter : waiters) EXPECT_EQ(std::future_status::timeout, waiter.wait_for(1ms));
+    unblock.count_down();
+    unblocked = true;
+    if (fail) { EXPECT_THROW(first.get(), std::runtime_error); }
+    else EXPECT_EQ(1u, first.get().size());
+    auto view = scope.pin(part.subrange(0, 1));
+    for (auto& waiter : waiters) EXPECT_EQ(view.data(), waiter.get().data());
+    EXPECT_EQ(fail ? 2 : 1, initializations.load());
+    EXPECT_EQ(1u, pins->charges.load());
+    EXPECT_EQ(CHUNK, pins->bytes.load());
+  }
 }

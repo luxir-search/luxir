@@ -19,6 +19,7 @@ class InputFile {
   cache::PinFile* pinImage = nullptr; // Borrowed hot fields, retained by imageState; null for other engines.
   friend class ReadPart;
   friend class ReadScope;
+  friend class ReadScopeAccess;
   friend class ReadRound;
   friend class ReadAdvice;
   friend class SegmentCore;

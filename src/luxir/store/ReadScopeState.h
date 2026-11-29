@@ -19,31 +19,25 @@ struct ReadScope::Impl {
     Entry(std::shared_ptr<cache::CacheCore> core, ReadRole role, const std::shared_ptr<PinAccount>& account);
     ~Entry() { core->release(*ledger); }
   };
-  ReadRole role;
-  std::shared_ptr<PinAccount> account;
+  Entry first; // The usual single engine needs neither a list allocation nor a mutex.
 private:
-  std::atomic<Entry*> first = nullptr;  // The usual single-engine lookup needs no lock or reference increment.
   std::mutex mutex;
-  std::list<Entry> engines;  // Stable entries survive concurrent insertion of another engine.
+  std::list<Entry> engines; // Other engines have stable entries through concurrent insertion.
+  static Impl* creating() noexcept { return reinterpret_cast<Impl*>(1); } // No duplicate ledgers during first construction.
+  static Impl* waiting() noexcept { return reinterpret_cast<Impl*>(2); } // Notify only when a contender marked initialization.
+  static Impl& create(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core);
+  Entry& other(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core);
 public:
-  Impl(ReadRole role, std::shared_ptr<PinAccount> account) : role(role), account(std::move(account)) {}
-  Entry& get(const std::shared_ptr<cache::CacheCore>& core) {
-    if (auto entry = first.load(std::memory_order_acquire); entry && entry->core == core) return *entry;
-    std::lock_guard lock(mutex);
-    for (auto& entry : engines) if (entry.core == core) return entry;
-    auto& entry = engines.emplace_back(core, role, account);
-    if (!first.load(std::memory_order_relaxed)) first.store(&entry, std::memory_order_release);
-    return entry;
+  Impl(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core)
+      : first(core, scope.scopeRole, scope.account) {}
+  Entry& get(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
+    if (first.core == core) return first;
+    return other(scope, core);
   }
-  static Impl& ensure(ReadScope& scope) {
+  static Impl& ensure(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
     auto result = scope.impl.load(std::memory_order_acquire);
-    if (!result) {
-      auto fresh = std::make_unique<Impl>(scope.scopeRole, scope.account);
-      if (scope.impl.compare_exchange_strong(result, fresh.get(), std::memory_order_acq_rel, std::memory_order_acquire)) {
-        result = fresh.release();
-      }
-    }
-    return *result;
+    if ((uintptr_t)result > 2) return *result;
+    return create(scope, core);
   }
 };
 

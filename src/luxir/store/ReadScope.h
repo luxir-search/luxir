@@ -18,6 +18,7 @@ class ReadScope {
   ReadRole scopeRole;
   std::shared_ptr<PinAccount> account;
   friend class ReadRound;
+  friend class ReadScopeAccess;
 public:
   using Role = ReadRole;
   ReadScope(Role role, std::shared_ptr<PinAccount> account);

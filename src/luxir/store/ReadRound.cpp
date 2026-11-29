@@ -36,9 +36,9 @@ struct ReadRound::Impl {
   }
   cache::Round& group(InputFile& file) {
     for (auto& group : groups) if (group.core == file.imageCore.get()) return *group.round;
-    auto& state = ReadScope::Impl::ensure(scope);
-    auto& owner = state.get(file.imageCore);
-    auto round = std::make_unique<cache::Round>(owner.core, owner.ledger, state.role, state.account);
+    auto& state = ReadScope::Impl::ensure(scope, file.imageCore);
+    auto& owner = state.get(scope, file.imageCore);
+    auto round = std::make_unique<cache::Round>(owner.core, owner.ledger, scope.scopeRole, scope.account);
     groups.push_back({file.imageCore.get(), std::move(round)});
     return *groups.back().round;
   }

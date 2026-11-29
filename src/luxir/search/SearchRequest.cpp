@@ -133,14 +133,17 @@ void SearchRequest::ReadPins::charge(uint64_t bytes) {
     }
     total = current + bytes;
   } while (!retained.compare_exchange_weak(current, total, std::memory_order_relaxed));
-  auto peak = highWater.load(std::memory_order_relaxed);
-  while (peak < total && !highWater.compare_exchange_weak(peak, total, std::memory_order_relaxed)) {}
 }
 
 void SearchRequest::ReadPins::release(uint64_t bytes) noexcept {
-  auto previous = retained.fetch_sub(bytes, std::memory_order_relaxed);
-  assert(previous >= bytes);
-  unused(previous);
+  auto current = retained.load(std::memory_order_relaxed);
+  do {
+    assert(current >= bytes);
+    auto peak = highWater.load(std::memory_order_relaxed);
+    while (peak < current && !highWater.compare_exchange_weak(peak, current, std::memory_order_relaxed)) {}
+    // Publish this peak before its decrement; retry also captures charges racing the release.
+  } while (!retained.compare_exchange_weak(current, current - bytes,
+      std::memory_order_release, std::memory_order_relaxed));
 }
 
 SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,

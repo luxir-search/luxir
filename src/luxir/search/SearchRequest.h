@@ -89,7 +89,10 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   public:
     ~ReadPins() override { assert(bytes() == 0); }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
-    uint64_t peak() const { return highWater.load(std::memory_order_relaxed); }
+    uint64_t peak() const {
+      auto current = retained.load(std::memory_order_acquire);
+      return std::max(current, highWater.load(std::memory_order_relaxed));
+    }
     void setLimit(uint64_t bytes);
     void charge(uint64_t bytes) override;
     void release(uint64_t bytes) noexcept override;
