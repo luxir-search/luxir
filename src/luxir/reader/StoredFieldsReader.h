@@ -80,13 +80,12 @@ public:
       maxdoc(fieldInfo.docsWithField)
   {
     assert(stored);
-    chunks = reader.core().slice(stored->chunks()).data();
+    chunks = reader.core().slice(stored->chunks(), PartKind::STORED).data();
 
     auto context = segmentReadContext(reader.core(), fieldInfo, stored->chunkOffsets.location.filenum());
     // The chunk index routes a doc to its chunk, so it is metadata.
-    firstDocCol = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, context.field, ReadClass::METADATA);
-    chunkOffsetCol = MonoReader(reader.core(), stored->chunkOffsets, (int64_t)stored->numChunks + 1, context.field,
-                                ReadClass::METADATA);
+    firstDocCol = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, PartKind::STORED_INDEX, context.field);
+    chunkOffsetCol = MonoReader(reader.core(), stored->chunkOffsets, (int64_t)stored->numChunks + 1, PartKind::STORED_INDEX, context.field);
     chunkOffsetCol.requireLast(stored->chunksBytes, context, "last chunk offset differs from the chunks length");
   }
 

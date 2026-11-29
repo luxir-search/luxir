@@ -1693,7 +1693,7 @@ TEST_F(StoredFieldsTest, corruptStoredNamesRejected) {
     const auto* record = postings.fieldInfo("_stored_");
     ASSERT_NE(nullptr, record);
     ASSERT_NE(nullptr, record->stored());
-    auto names = core.slice(record->stored()->names());
+    auto names = core.slice(record->stored()->names(), PartKind::STORED_INDEX);
     ASSERT_GT(names.size(), offset + 1);
     const_cast<char*>(names.data())[offset] = value;
     try {

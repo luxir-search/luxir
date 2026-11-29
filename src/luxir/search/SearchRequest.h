@@ -83,9 +83,14 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   Stage stage = Stage::INACTIVE;
 
   class ReadPins final : public PinAccount {
-    RequestMemTracker& tracker;
+    std::atomic<uint64_t> retained = 0;
+    std::atomic<uint64_t> highWater = 0;
+    uint64_t limit = 0;  // Independent of the heap breaker; zero means unlimited.
   public:
-    explicit ReadPins(RequestMemTracker& tracker) : tracker(tracker) {}
+    ~ReadPins() override { assert(bytes() == 0); }
+    uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
+    uint64_t peak() const { return highWater.load(std::memory_order_relaxed); }
+    void setLimit(uint64_t bytes);
     void charge(uint64_t bytes) override;
     void release(uint64_t bytes) noexcept override;
   };
@@ -200,6 +205,11 @@ public:
                 std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now());
 
   virtual ~SearchRequest();
+
+  uint64_t readPinnedBytes() const { return readPins.bytes(); }
+  uint64_t readPinnedPeak() const { return readPins.peak(); }
+  // Set before submitting the request or pinning any parts; zero means unlimited.
+  void setReadPinLimit(uint64_t bytes) { readPins.setLimit(bytes); }
 
   void addMaterializationStep(SearchOp& op);
 
@@ -373,6 +383,10 @@ inline void SearchRequest::fillExecutionProfile(SearchResponse& response) {
   if (!proto.profile) return;
 
   auto& profile = response.proto.profile.emplace();
+  profile.heap_bytes = memoryTracker.bytes();
+  profile.heap_peak_bytes = memoryTracker.peak();
+  profile.pinned_bytes = readPinnedBytes();
+  profile.pinned_peak_bytes = readPinnedPeak();
   auto* outOps = build::allocArray(profile.ops, executionProfileOps.size(), response.mr);
   for (std::size_t opIndex = 0; opIndex < executionProfileOps.size(); opIndex++) {
     auto& state = *executionProfileOps[opIndex];

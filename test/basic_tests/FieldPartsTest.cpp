@@ -435,7 +435,7 @@ protected:
     Slice previous;
     for (auto slice : slices) {
       ASSERT_FALSE(slice.location.isNull());
-      ASSERT_EQ(slice.bytes, core.slice(slice).size());
+      ASSERT_EQ(slice.bytes, core.part(slice, PartKind::CONTROL).whole().extent().length());
       if (previous) {
         EXPECT_EQ(previous.location.filenum(), slice.location.filenum());
         EXPECT_LE(previous.end().offset(), slice.location.offset());
@@ -444,15 +444,15 @@ protected:
     }
   }
 
-  static void checkMono(SegmentCore& core, Slice slice, std::span<const int64_t> values) {
+  static void checkMono(SegmentCore& core, Slice slice, std::span<const int64_t> values, PartKind kind = PartKind::COLUMN_INDEX) {
     checkSlices(core, {slice});
-    MonoReader reader(core, slice, values.size());
+    MonoReader reader(core, slice, values.size(), kind);
     EXPECT_EQ(slice.bytes, reader.sizeInBytes());
     for (size_t i = 0; i < values.size(); ++i) EXPECT_EQ(values[i], reader.valueAt(i));
   }
 
-  static InputStream openSlice(SegmentCore& core, Slice slice) {
-    auto bytes = core.slice(slice);
+  static InputStream openSlice(SegmentCore& core, Slice slice, PartKind kind) {
+    auto bytes = core.slice(slice, kind);
     return {bytes.data(), bytes.data() + bytes.size()};
   }
 
@@ -466,7 +466,7 @@ protected:
     ASSERT_NE(nullptr, field.points());
     EXPECT_EQ(*field.points(), part);
     ASSERT_EQ(0u, leaves.location.offset() % MAX_ALIGN);
-    auto input = openSlice(core, {leaves.location, leaves.bytes + directory.bytes});
+    auto input = openSlice(core, {leaves.location, leaves.bytes + directory.bytes}, PartKind::POINTS);
     Reader sliced(input, 0, leaves.bytes, directory.bytes);
     Reader current(core.rootReader(), field);
     EXPECT_EQ(count, sliced.leafCount());
@@ -757,7 +757,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   if (alternate) {
     using BitSet = screaming::BitSet;
     ASSERT_TRUE(prepared.presence.bitmap);
-    auto bitmap = core.slice(prepared.presence.bitmap);
+    auto bitmap = core.slice(prepared.presence.bitmap, PartKind::DOCS_BITMAP);
     ASSERT_GE(bitmap.size(), sizeof(uint16_t) + sizeof(BitSet::BucketDescriptor));
     auto* last = const_cast<char*>(bitmap.data()) + bitmap.size()
         - sizeof(uint16_t) - sizeof(BitSet::BucketDescriptor);
@@ -828,8 +828,8 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_EQ(n.index().end().offset() - n.blocks().location.offset(), numericCheckoutBytes);
   ASSERT_TRUE(numInfo.numberColumn());
   EXPECT_EQ(*numInfo.numberColumn(), number.column);
-  auto blocks = core.slice(n.blocks());
-  auto indexBytes = core.slice(n.index());
+  auto blocks = core.slice(n.blocks(), PartKind::COLUMN);
+  auto indexBytes = core.slice(n.index(), PartKind::COLUMN_INDEX);
   EXPECT_FALSE(NumColumnFormat::LeafMeta::decode(indexBytes.first(indexBytes.size() - 1), NUM_DOCS));
   EXPECT_FALSE(numInfo.ordColumn());
   EXPECT_FALSE(numInfo.bytesColumn());
@@ -877,7 +877,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_EQ(bytes.presence.bitmap, bytesInfo.docsBitmap());
   DocsReader bytesDocs(postings, bytesInfo);
   ASSERT_TRUE(bytesDocs.bitset());
-  EXPECT_EQ(openSlice(core, bytes.presence.bitmap).ptr(), bytesDocs.bitset()->start);
+  EXPECT_EQ(openSlice(core, bytes.presence.bitmap, PartKind::DOCS_BITMAP).ptr(), bytesDocs.bitset()->start);
   EXPECT_EQ(1, bytesDocs.rankOf(2));
   EXPECT_EQ(-1, bytesDocs.rankOf(1));
   ASSERT_TRUE(bytesInfo.bytesColumn());
@@ -928,22 +928,22 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   if (s.dictionary()) {
     EXPECT_EQ(s.dictionary().end(), s.names().location);
     checkSlices(core, {s.chunks(), s.dictionary(), s.names()});
-    EXPECT_EQ(dict, std::string_view(openSlice(core, s.dictionary()).ptr(), s.dictionary().bytes));
+    EXPECT_EQ(dict, std::string_view(openSlice(core, s.dictionary(), PartKind::STORED).ptr(), s.dictionary().bytes));
   } else {
     checkSlices(core, {s.chunks(), s.names()});
   }
   EXPECT_EQ(alternate, s.dictionary().has_value());
-  auto names = openSlice(core, s.names());
+  auto names = openSlice(core, s.names(), PartKind::STORED_INDEX);
   EXPECT_EQ(1u, names.checkedVint());
   EXPECT_EQ("original", std::string_view(names.checkedPackedTerm()));
   EXPECT_EQ(0u, names.left());
   const std::array<int64_t, 1> firstDocs{0};
   const std::array<int64_t, 2> chunkOffsets{0, (int64_t)s.chunksBytes};
-  checkMono(core, s.firstDocs, firstDocs);
-  checkMono(core, s.chunkOffsets, chunkOffsets);
+  checkMono(core, s.firstDocs, firstDocs, PartKind::STORED_INDEX);
+  checkMono(core, s.chunkOffsets, chunkOffsets, PartKind::STORED_INDEX);
   auto& storedInfo = *postings.fieldInfo("_stored_");
-  auto rejectLast = [&](Slice slice, auto&& open, std::string_view reason) {
-    auto bytes = core.slice(slice);
+  auto rejectLast = [&](Slice slice, PartKind kind, auto&& open, std::string_view reason) {
+    auto bytes = core.slice(slice, kind);
     auto* last = const_cast<char*>(bytes.data()) + bytes.size() - sizeof(NumBlockInfo);
     auto saved = loadUnaligned<NumBlockInfo>(last);
     NumBlockInfo wrong;  // Represents a constant zero block.
@@ -957,12 +957,12 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
     }
   };
   if (alternate) {
-    rejectLast(b.endOffsets, [&] { StrColReader reader(postings, bytesInfo); },
+    rejectLast(b.endOffsets, PartKind::COLUMN_INDEX, [&] { StrColReader reader(postings, bytesInfo); },
                "last end offset differs");
-    rejectLast(ord.endValueRanks, [&] { OrdColReader reader(postings, ordInfo); },
+    rejectLast(ord.endValueRanks, PartKind::COLUMN_INDEX, [&] { OrdColReader reader(postings, ordInfo); },
                "last end-value rank differs");
   }
-  rejectLast(s.chunkOffsets, [&] { StoredFieldsReader reader(postings, storedInfo); },
+  rejectLast(s.chunkOffsets, PartKind::STORED_INDEX, [&] { StoredFieldsReader reader(postings, storedInfo); },
              "last chunk offset differs");
   EXPECT_EQ(*storedInfo.stored(), s);
   StoredFieldsReader reader(postings, storedInfo);

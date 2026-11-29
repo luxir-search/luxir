@@ -8,15 +8,12 @@
 #include "CatalogRange.h"
 #include "IdFilter.h"
 #include "VersionRuns.h"
-#include <map>
-#include <mutex>
 #include <span>
 #include "luxir/store/Directory.h"
 #include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/SharedLazyCell.h"
 
 namespace luxir {
-class AcquireJoin;
 class OwnershipShape;
 namespace api { struct SegmentInfo; }
 
@@ -39,17 +36,9 @@ private:
   struct BaseFile {
     std::shared_ptr<InputFile> file;
     uint64_t size = 0;  // Read once at open; checked against the manifest when it records one.
-    // RAM and mmap hand out views valid for the file's lifetime, so slice()
-    // retains nothing for them and acquireSlices() requests nothing. Every
-    // other path, the open included, is the same for every backend.
-    bool holdsFree = false;
   };
   std::vector<BaseFile> files;
   ResourceReadScope catalogReads; // Pins only the catalog, never open headers or reader parts.
-  // Holds must outlive the views below and release before files. A part is
-  // held once; each part has one reader path, so its class does not vary.
-  std::mutex holdsMutex;
-  std::map<std::pair<uint64_t, uint64_t>, HeldRange> holds;
   SegmentCatalog catalog;
   CatalogRange range;
   // Built on first use. A build that throws publishes nothing, so the next
@@ -79,7 +68,7 @@ private:
   void finishOpen(const PendingOpen& pending, OpenRound& round);
   bool initializeFromFiles(Directory& dir, bool missingFileOK, bool expectSynced);
   void initializeSpaces();
-  std::span<const char> retain(InputFile& file, field_parts::Slice part, ReadClass readClass);
+  ReadView pinSlice(InputFile& file, field_parts::Slice part, PartKind kind);
   const VersionRuns& buildVersionRuns() const;
   const OwnershipShape* buildOwnership(SpaceOrdinal child) const;
 
@@ -160,29 +149,21 @@ public:
     return files[fnum].file.get();
   }
 
-  // `readClass` tells a cache or backend whether the part is navigation
-  // metadata or data; see ReadClass.
-  std::span<const char> slice(field_parts::Slice part, ReadClass readClass = ReadClass::DATA) {
+  ReadPart part(field_parts::Slice slice, PartKind kind) {
+    return ReadPart(*getFile(slice.location.filenum()), slice.location.offset(), slice.bytes, kind);
+  }
+
+  // Direct images return their address before any scope or thread-local access.
+  ReadView slice(field_parts::Slice part, PartKind kind) {
     auto number = part.location.filenum();
     assert(number < files.size());
     const auto& base = files[number];
     assert(base.file);
-    if (base.holdsFree) {
+    if (base.file->directImage) {
       return base.file->directView(part.location.offset(), part.bytes);
     }
-    return retain(*base.file, part, readClass);
+    return pinSlice(*base.file, part, kind);
   }
-
-  // Acquires the parts in one batch per file, skipping parts already held,
-  // keeps their holds as slice() does, and waits. Afterwards slice() of each
-  // part makes no backend request: it returns the held bytes, or a free view
-  // on a file with free holds, whose acquire costs nothing.
-  void acquireSlices(std::span<const field_parts::Slice> parts, ReadClass readClass = ReadClass::DATA);
-  // Issues the same batches on `join` without waiting, so batches of several
-  // segments go out together; slice() makes no request once join.wait()
-  // returns. A failure goes to `error` when given; see AcquireJoin::acquire.
-  void acquireSlices(std::span<const field_parts::Slice> parts, ReadClass readClass, AcquireJoin& join,
-                     std::exception_ptr* error = nullptr);
 
 };
 

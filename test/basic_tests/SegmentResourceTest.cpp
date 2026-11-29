@@ -10,6 +10,7 @@
 #include "luxir/search/IndexReader.h"
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/OperationReadScope.h"
 #include "test/ReadSources.h"
 #include "test/ReferenceCacheCore.h"
 #include "test/RowSpaceFixture.h"
@@ -124,11 +125,12 @@ public:
     std::shared_ptr<InputFile> file;
   };
   std::shared_ptr<AllocationAccount> allocations = std::make_shared<Allocations>();
-  std::shared_ptr<cache::CacheCore> core = makeReferenceCacheCore(64 << 20, CHUNK, allocations);
+  std::shared_ptr<cache::CacheCore> core;
   std::map<std::string, Entry, std::less<>> entries;
   std::set<std::string, std::less<>> missing;
 
-  SourceDirectory(std::shared_ptr<Directory> dir, bool gated = false) : DelegatingDirectory(std::move(dir)) {
+  SourceDirectory(std::shared_ptr<Directory> dir, bool gated = false, uint64_t budget = 64 << 20)
+      : DelegatingDirectory(std::move(dir)), core(makeReferenceCacheCore(budget, CHUNK, allocations)) {
     std::vector<FileInfo> files;
     delegate->listFiles(files);
     for (const auto& info : files) {
@@ -630,3 +632,61 @@ TEST(SegmentResourceTest, TestOverlayRetainsOpenedIdentityAcrossReplacementAndRe
   EXPECT_TRUE(pins(dir).empty());
 }
 } // namespace
+
+TEST(SegmentResourceTest, ReaderSlicesRequireOnlyTheCallingScope) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeMetadataBundle(*ram);
+  SourceDirectory dir(ram);
+  auto core = SegmentCore::create(dir, bundle.info());
+  auto* field = core->rootReader().fieldInfo("number");
+  auto part = field->numberColumn()->blocks();
+  auto baseline = pins(dir);
+  {
+    ReadScopeBinding missing(nullptr);
+    EXPECT_THROW(core->slice(part, PartKind::COLUMN), std::logic_error);
+    auto direct = SegmentCore::create(*ram, bundle.info());
+    EXPECT_EQ(part.bytes, direct->slice(part, PartKind::COLUMN).size());
+  }
+  auto account = std::make_shared<RequestPins>();
+  std::string copy;
+  {
+    ReadScope scope(ReadRole::REQUEST, account);
+    ReadScopeBinding binding(&scope);
+    auto first = core->slice(part, PartKind::COLUMN);
+    auto repeat = core->slice(part, PartKind::COLUMN);
+    EXPECT_EQ(first.data(), repeat.data());
+    copy.assign(first.data(), first.size());
+    EXPECT_GT(account->bytes.load(), 0u);
+  }
+  EXPECT_EQ(0u, account->bytes.load());
+  EXPECT_EQ(baseline, pins(dir));
+  EXPECT_GT(discardReferenceUnpinned(*dir.core), 0u);
+  {
+    OperationReadScope reads;
+    ReadScopeBinding binding(&reads.scope);
+    auto view = core->slice(part, PartKind::COLUMN);
+    EXPECT_EQ(copy, std::string_view(view.data(), view.size()));
+  }
+  EXPECT_EQ(baseline, pins(dir));
+}
+
+TEST(SegmentResourceTest, WholeReaderPartOverBudgetFails) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeBundle(*ram, 1, true);
+  SourceDirectory dir(ram, false, 1 << 20);
+  auto core = SegmentCore::create(dir, bundle.info());
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
+  bool checked = false;
+  core->forEachBaseFile([&](uint32_t number, uint64_t bytes) {
+    if (bytes <= (1 << 20)) return;
+    checked = true;
+    try {
+      core->slice({{number, 0}, bytes}, PartKind::COLUMN);
+      ADD_FAILURE() << "whole part exceeded the hard cap";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string_view::npos, std::string_view(error.what()).find("cache resource exhausted"));
+    }
+  });
+  EXPECT_TRUE(checked);
+}

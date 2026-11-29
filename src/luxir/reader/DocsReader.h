@@ -21,7 +21,7 @@ public:
     if (every) return;
     auto bitmap = fieldInfo.docsBitmap();
     assert(bitmap);
-    if (!bits.set(reader.core().slice(bitmap)) || bits.empty()) {
+    if (!bits.set(reader.core().slice(bitmap, PartKind::DOCS_BITMAP)) || bits.empty()) {
       segmentReadContext(reader.core(), fieldInfo, bitmap.location.filenum()).invalid("invalid docs bitmap");
     }
   }

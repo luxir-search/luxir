@@ -88,11 +88,6 @@ struct Terms {
     return {dictionaryBlocks().end(), LinearPack::packedByteSize(blocks, width)};
   }
 
-  Slice navigation(int32_t blocks) const {
-    auto offsets = blockOffsets(blocks);
-    return {offsets.location, offsets.bytes + trieBytes};
-  }
-
   bool operator==(const Terms& other) const {
     return location == other.location && dictionaryBytes == other.dictionaryBytes && trieBytes == other.trieBytes
         && trieRootOffset == other.trieRootOffset && std::ranges::equal(runs, other.runs);

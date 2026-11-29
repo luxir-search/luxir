@@ -81,11 +81,6 @@ Slice DecodedFieldRecord::termTrie() const {
   return dictionary ? field_parts::termTrie(termBlockOffsets(), dictionary->trieBytes) : Slice();
 }
 
-Slice DecodedFieldRecord::termNavigation() const {
-  const auto* dictionary = terms();
-  return dictionary ? dictionary->navigation(termBlockCount()) : Slice();
-}
-
 uint64_t DecodedFieldRecord::pointCount() const noexcept {
   return points() ? field_parts::pointCount(type, numValues) : 0;
 }

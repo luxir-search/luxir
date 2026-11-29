@@ -466,7 +466,15 @@ void appendExecutionProfile(std::string& out, const luxir::api::ExecutionProfile
     }
     out += "]}";
   }
-  out += "]}";
+  out += R"(],"heap_bytes":)";
+  appendInt<Int64Str>(out, profile.heap_bytes);
+  out += R"(,"heap_peak_bytes":)";
+  appendInt<Int64Str>(out, profile.heap_peak_bytes);
+  out += R"(,"pinned_bytes":)";
+  appendInt<Int64Str>(out, profile.pinned_bytes);
+  out += R"(,"pinned_peak_bytes":)";
+  appendInt<Int64Str>(out, profile.pinned_peak_bytes);
+  out += '}';
 }
 
 template <bool Int64Str>

@@ -1167,7 +1167,13 @@ struct ExecutionProfileOp {
   std::string_view name;
   std::span<const ExecutionProfilePiece> pieces;
 };
-struct ExecutionProfile { std::span<const ExecutionProfileOp> ops; };
+struct ExecutionProfile {
+  std::span<const ExecutionProfileOp> ops;
+  uint64_t heap_bytes = 0;
+  uint64_t heap_peak_bytes = 0;
+  uint64_t pinned_bytes = 0;
+  uint64_t pinned_peak_bytes = 0;
+};
 struct SearchResponse {
   std::string_view commit;
   std::string_view request_id;

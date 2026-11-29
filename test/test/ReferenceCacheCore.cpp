@@ -608,9 +608,12 @@ public:
     }
     auto found = state->files.find(&identity);
     if (found != state->files.end()) {
-      auto file = found->second.file.lock();
-      if (file->size != size || file->resource->account != account) throw std::invalid_argument("conflicting cache open");
-      return file;
+      if (auto file = found->second.file.lock()) {
+        if (file->size != size || file->resource->account != account) throw std::invalid_argument("conflicting cache open");
+        return file;
+      }
+      // The last owner may disappear after the sweep, independently of this mutex.
+      state->files.erase(found);
     }
     auto resource = allocated<Resource>(state->root, state->root->budget, std::move(account));
     auto file = allocated<File>(resource, state, resource, source, size, state->chunkBytes);

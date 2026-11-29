@@ -117,12 +117,31 @@ void SearchRequest::recordPrunedSegment(ExecutionProfileRun*& run, IndexReader::
   piece.complete = true;
 }
 
-void SearchRequest::ReadPins::charge(uint64_t bytes) {
-  if (bytes > SIZE_MAX) tracker.chargeOverflow("storage pins", "read scope");
-  tracker.charge((size_t)bytes, "storage pins", "read scope");
+void SearchRequest::ReadPins::setLimit(uint64_t bytes) {
+  if (retained.load(std::memory_order_relaxed)) throw std::logic_error("set pin limit before acquiring reads");
+  limit = bytes;
 }
 
-void SearchRequest::ReadPins::release(uint64_t bytes) noexcept { tracker.release((size_t)bytes); }
+void SearchRequest::ReadPins::charge(uint64_t bytes) {
+  auto current = retained.load(std::memory_order_relaxed);
+  uint64_t total;
+  do {
+    if (bytes > UINT64_MAX - current || (limit && (current > limit || bytes > limit - current))) {
+      throw ResourceExhaustedError(std::format(
+          "request pin limit exceeded: retained={} bytes, requested={} bytes, ceiling={} bytes (0 is unlimited)",
+          current, bytes, limit), "request_pin_limit_exceeded");
+    }
+    total = current + bytes;
+  } while (!retained.compare_exchange_weak(current, total, std::memory_order_relaxed));
+  auto peak = highWater.load(std::memory_order_relaxed);
+  while (peak < total && !highWater.compare_exchange_weak(peak, total, std::memory_order_relaxed)) {}
+}
+
+void SearchRequest::ReadPins::release(uint64_t bytes) noexcept {
+  auto previous = retained.fetch_sub(bytes, std::memory_order_relaxed);
+  assert(previous >= bytes);
+  unused(previous);
+}
 
 SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
                              google::protobuf::Arena& arena,
@@ -137,7 +156,7 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
           .maxPostings = searchConfig.multiterm_max_postings,
       }),
       pruning(std::make_shared<QueryPruning>()),
-      proto(proto), arena(arena), readPins(memoryTracker),
+      proto(proto), arena(arena),
       readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
       dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),

@@ -86,6 +86,7 @@ public:
     changed.notify_all();
   }
   uint64_t bytes() const { std::lock_guard lock(mutex); return used; }
+  uint64_t totalAccepted() const { std::lock_guard lock(mutex); return accepted; }
   void limit(uint64_t bytes) { std::lock_guard lock(mutex); ceiling = bytes; }
   void allowLarge(uint64_t bytes) { std::lock_guard lock(mutex); largeAllowance = bytes; }
   void checkDrained() {
@@ -706,6 +707,22 @@ TEST_P(CacheCoreConformance, LivePinKeepsCanonicalIdentityAcrossReopen) {
   EXPECT_EQ(CHUNK, scope.account->bytes());
 }
 
+TEST_P(CacheCoreConformance, LastHandleCloseRacesReopen) {
+  Harness h(GetParam());
+  auto source = h.ram(CHUNK);
+  auto openAndClose = [&] {
+    for (int i = 0; i < 1000; ++i) {
+      auto file = h.open(source);
+      EXPECT_NE(nullptr, file);
+      std::this_thread::yield();
+    }
+  };
+  // Last-handle destruction need not take the cache's identity-map lock.
+  auto other = std::async(std::launch::async, openAndClose);
+  openAndClose();
+  other.get();
+}
+
 TEST_P(CacheCoreConformance, ConcurrentOpensRejectConflictingSizes) {
   Harness h(GetParam());
   auto small = h.ram(CHUNK);
@@ -797,14 +814,14 @@ TEST_P(CacheCoreConformance, ChildLedgerReusesParentCoverageWithoutAllocating) {
   Scope parent(h.core);
   auto saved = parent.pin(range(file, count->size(), 3, 17));
   auto child = h.core->createLedger(parent.role, parent.account, parent.ledger);
-  auto charged = h.allocations->bytes();
+  auto accepted = h.allocations->totalAccepted();
   auto calls = count->snapshot().calls;
   memtrack::AllocScope allocations;
   auto view = h.core->tryPin(*child, *file, ReadExtent(count->size(), 3, 17), PartKind::DOCS);
   auto bytes = allocations.bytes();
   EXPECT_EQ(0, bytes) << "[cache contract] borrowing parent coverage creates no child record";
-  // The fill's own bookkeeping may still be released on the engine's thread, so only growth fails.
-  EXPECT_GE(charged, h.allocations->bytes()) << "[cache contract] borrowing requires no ledger allocation";
+  // Background releases cannot hide a new reservation in this cumulative counter.
+  EXPECT_EQ(accepted, h.allocations->totalAccepted()) << "[cache contract] borrowing requires no ledger allocation";
   EXPECT_EQ(CHUNK, parent.account->bytes());
   EXPECT_EQ(calls, count->snapshot().calls);
   ASSERT_TRUE(view); EXPECT_EQ(saved.data(), view->data());

@@ -3,7 +3,7 @@
 
 #include "luxir/reader/SegmentCore.h"
 #include "IndexWriter.h"
-#include "luxir/store/AcquireJoin.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/store/Manifest.h"
 
 #include <algorithm>
@@ -275,7 +275,8 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       }
     }
     if (!bestCore) continue;
-    auto dictionary = bestCore->slice(bestDictionary);
+    OperationReadScope reads;
+    auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
     if (dictionary.empty()) continue;
     storedDictionaries.publish(name, *token,
         std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
@@ -3752,10 +3753,29 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
       prepareDeletes(work[i]);
     }, perSegment);
 
-    auto round = [&](const char* name, auto issue) {
-      AcquireJoin join;
-      for (auto& target : work) issue(target, join);
-      join.wait();
+    auto frontier = [&](const char* name, auto issue) {
+      std::optional<ReadRound> round;
+      std::vector<std::pair<SegmentDeletes*, size_t>> slots;
+      for (auto& target : work) {
+        auto require = [&](field_parts::Slice slice, PartKind kind) {
+          if (!slice || target.core->getFile(slice.location.filenum())->holdsFree()) return;
+          try {
+            if (!round) round.emplace(reads.scope);
+            auto slot = round->require(target.core->part(slice, kind).whole());
+            slots.emplace_back(&target, slot);
+          } catch (...) {
+            target.error = std::current_exception();
+          }
+        };
+        issue(target, require);
+      }
+      if (round) {
+        round->submit();
+        round->wait();
+        for (auto [target, slot] : slots) if (!round->ok(slot)) target->error = round->error(slot);
+        // Keep successful coverage; failed speculation is retried by the demand pin.
+        round->adopt();
+      }
       for (auto& target : work) {
         if (target.error) {
           LOG_DEBUG("Delete prefetch ({}) failed for segment {}; retrying needed parts on use", name, target.seg.name());
@@ -3763,11 +3783,8 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
         }
       }
     };
-    round("filters", [](SegmentDeletes& target, AcquireJoin& join) {
-      if (!target.field) return;
-      if (auto part = target.field->idFilter()) {
-        target.core->acquireSlices(std::span(&part, 1), ReadClass::METADATA, join, &target.error);
-      }
+    frontier("filters", [](SegmentDeletes& target, auto&& require) {
+      if (target.field) require(target.field->idFilter(), PartKind::ID_FILTER);
     });
     oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
       ReadScopeBinding binding(&reads.scope);
@@ -3782,17 +3799,10 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
       if (target.lookup) Signal::emit("deleteLookupInSegment", (void*)(int64_t)target.seg.segId);
     }, perSegment);
 
-    boost::container::small_vector<field_parts::Slice, 4> metadata, data;
-    round("terms", [&](SegmentDeletes& target, AcquireJoin& join) {
+    frontier("terms", [&](SegmentDeletes& target, auto&& require) {
       if (!target.lookup) return;
-      metadata.clear();
-      data.clear();
-      TermsEnum::wholeReadParts(*target.field, [&](auto part, ReadClass readClass) {
-        (readClass == ReadClass::METADATA ? metadata : data).push_back(part);
-      });
-      if (auto part = target.core->versionRunsPart()) metadata.push_back(part);
-      target.core->acquireSlices(metadata, ReadClass::METADATA, join, &target.error);
-      target.core->acquireSlices(data, ReadClass::DATA, join, &target.error);
+      TermsEnum::wholeReadParts(*target.field, require);
+      require(target.core->versionRunsPart(), PartKind::VERSIONS);
     });
 
     oneapi::tbb::task_group tg;

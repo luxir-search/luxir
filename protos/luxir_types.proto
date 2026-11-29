@@ -1110,6 +1110,10 @@ message Error {
 // provide profiles; other operations may be absent from this list.
 message ExecutionProfile {
   repeated ExecutionProfileOp ops = 1;
+  uint64 heap_bytes = 2; // Tracked execution memory still retained at the profile snapshot.
+  uint64 heap_peak_bytes = 3;
+  uint64 pinned_bytes = 4; // Shared cache bytes retained by this request, separate from heap memory.
+  uint64 pinned_peak_bytes = 5;
 }
 
 message ExecutionProfileOp {

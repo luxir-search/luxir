@@ -3,7 +3,8 @@
 
 #include "StrictStorage.h"
 #include "GatedStorage.h"
-#include "ReferenceStorage.h"
+#include "ReferenceCacheCore.h"
+#include "luxir/store/cache/RangeCache.h"
 
 #include <atomic>
 #include <cstdio>
@@ -18,9 +19,86 @@
 
 namespace luxir::test {
 
-StrictStorageCounters::StrictStorageCounters() : storage(std::make_shared<ReferenceStorage>()) {}
+class StrictReadObserver {
+public:
+  std::atomic<uint64_t> sourceReads = 0;
+  std::mutex mutex;
+  std::function<void(std::span<const cache::CacheRead>)> observe;
+};
+
+namespace {
+class StrictAllocations final : public AllocationAccount {
+public:
+  bool tryReserve(uint64_t) noexcept override { return true; }
+  void release(uint64_t) noexcept override {}
+};
+
+// Observes real rounds and source fills, including resident hits; no storage result is fabricated.
+class ObservedCore final : public cache::CacheCore {
+  std::shared_ptr<cache::CacheCore> inner;
+  std::shared_ptr<StrictReadObserver> observer;
+  class Source final : public ReadSource {
+    std::shared_ptr<ReadSource> inner;
+    std::shared_ptr<StrictReadObserver> observer;
+  public:
+    Source(std::shared_ptr<ReadSource> inner, std::shared_ptr<StrictReadObserver> observer)
+        : inner(std::move(inner)), observer(std::move(observer)) {}
+    uint64_t size() const override { return inner->size(); }
+    const ReadIdentity& identity() const override { return inner->identity(); }
+    Shape shape() const override { return inner->shape(); }
+    void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
+      observer->sourceReads += ops.size();
+      inner->read(ops, std::move(done));
+    }
+  };
+public:
+  ObservedCore(std::shared_ptr<cache::CacheCore> inner, std::shared_ptr<StrictReadObserver> observer)
+      : inner(std::move(inner)), observer(std::move(observer)) {}
+  std::shared_ptr<cache::FileState> open(const ReadIdentity& identity, uint64_t size,
+      std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) override {
+    return inner->open(identity, size, std::make_shared<Source>(std::move(source), observer), std::move(account));
+  }
+  std::shared_ptr<cache::Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
+      std::shared_ptr<cache::Ledger> parent = {}) override {
+    return inner->createLedger(role, std::move(account), std::move(parent));
+  }
+  std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent,
+                                PartKind kind) override { return inner->tryPin(ledger, file, extent, kind); }
+  void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+    try {
+      std::lock_guard lock(observer->mutex);
+      if (observer->observe) observer->observe(required);
+    } catch (...) {
+      auto error = std::current_exception();
+      for (size_t i = 0; i < required.size(); ++i) done(i, {}, error);
+      return;
+    }
+    inner->submit(ledger, required, advisory, std::move(done));
+  }
+  void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
+  void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
+};
+}
+
+StrictStorageCounters::StrictStorageCounters()
+    : allocations(std::make_shared<StrictAllocations>()), observer(std::make_shared<StrictReadObserver>()) {
+  constexpr uint64_t budget = 256ULL << 20;
+  if (productionEngine) {
+    cache::CacheOptions options;
+    options.capacityBytes = budget;
+    options.reclaimReserveBytes = 0;
+    core = std::make_shared<cache::RangeCache>(options, allocations);
+  } else core = makeReferenceCacheCore(budget, 64ULL << 10, allocations);
+  core = std::make_shared<ObservedCore>(std::move(core), observer);
+}
 std::shared_ptr<InputFile> StrictStorageCounters::image(std::shared_ptr<ReadSource> source) {
-  return storage->open(std::move(source));
+  return std::make_shared<InputFile>(core, std::move(source), allocations);
+}
+uint64_t StrictStorageCounters::sourceReads() const { return observer->sourceReads.load(); }
+void StrictStorageCounters::observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe) {
+  std::lock_guard lock(observer->mutex);
+  observer->observe = std::move(observe);
 }
 
 StrictStorageCounters::FileStats StrictStorageCounters::fileStats(std::string_view name) const {

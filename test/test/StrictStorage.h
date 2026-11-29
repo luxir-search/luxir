@@ -13,7 +13,7 @@
 namespace luxir::test {
 
 class BatchGate;
-class ReferenceStorage;
+class StrictReadObserver;
 
 enum class StrictWholeFiles { COUNT, DENY };
 
@@ -46,7 +46,9 @@ public:
   };
 
 private:
-  std::shared_ptr<ReferenceStorage> storage;
+  std::shared_ptr<AllocationAccount> allocations;
+  std::shared_ptr<cache::CacheCore> core;
+  std::shared_ptr<StrictReadObserver> observer;
   mutable std::mutex mutex;
   std::map<std::string, FileStats, std::less<>> files;
   std::map<std::string, std::shared_ptr<BatchGate>, std::less<>> batchGates;
@@ -56,7 +58,11 @@ private:
   std::atomic<uint64_t> injectedFailures{0};
 
 public:
+  // Selected before creating test nodes; explicit reference fixtures are unaffected.
+  static inline bool productionEngine = false;
   StrictStorageCounters();
+  uint64_t sourceReads() const;
+  void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
   LiveStats liveStats() const;

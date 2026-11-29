@@ -1,10 +1,14 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include <future>
+#include "luxir/reader/RowReadAhead.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/VerifiedDirectory.h"
 #include "test/LuxirTest.h"
+#include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
 #include "test/ReadSources.h"
 #include "test/ReferenceCacheCore.h"
 #include "test/StrictStorage.h"
@@ -142,6 +146,58 @@ TEST(ReadFacadeTest, CachedRolesStableCoverageAndScopedRelease) {
     EXPECT_EQ(0u, h.pins->bytes.load());
     EXPECT_GT(h.pins->released.load(), 0u);
   }
+}
+
+TEST(ReadFacadeTest, RequestPinsDoNotUseTheHeapBreaker) {
+  CollectionHelper helper;
+  auto guard = SearchOverridesGuard(forcedRequestMemoryMaxBytes);
+  forcedRequestMemoryMaxBytes = 1;
+  auto ram = std::make_shared<RAMDir>();
+  ram->publishFile("f", std::as_bytes(std::span("whole-part", 10)), Directory::PublishMode::CREATE_ONLY);
+  StrictDirectory dir(ram, std::make_shared<StrictStorageCounters>());
+  auto file = dir.openFile("f");
+  auto req = localReq(helper.getSearchEngine());
+  req->profile();
+  auto range = ReadPart::wholeFile(*file, PartKind::COLUMN).whole();
+  auto view = req->readScope.pin(range);
+  EXPECT_EQ("whole-part", std::string_view(view));
+  auto pinned = req->readPinnedBytes();
+  EXPECT_GE(pinned, file->size());
+  EXPECT_EQ(view.data(), req->readScope.pin(range).data());
+  EXPECT_EQ(pinned, req->readPinnedBytes());
+  EXPECT_EQ(pinned, req->readPinnedPeak());
+  EXPECT_EQ(1, req->memoryTracker.ceiling());
+  EXPECT_EQ(0, req->memoryTracker.bytes());
+  EXPECT_EQ(0, req->memoryTracker.peak());
+  SearchResponse response(*req, req->arena, true);
+  req->fillExecutionProfile(response);
+  ASSERT_TRUE(response.proto.profile);
+  EXPECT_EQ(0, response.proto.profile->heap_bytes);
+  EXPECT_EQ(0, response.proto.profile->heap_peak_bytes);
+  EXPECT_EQ(pinned, response.proto.profile->pinned_bytes);
+  EXPECT_EQ(pinned, response.proto.profile->pinned_peak_bytes);
+}
+
+TEST(ReadFacadeTest, RequestPinCeilingNamesThePinLimit) {
+  CollectionHelper helper;
+  auto ram = std::make_shared<RAMDir>();
+  ram->publishFile("f", std::as_bytes(std::span("whole-part", 10)), Directory::PublishMode::CREATE_ONLY);
+  StrictDirectory dir(ram, std::make_shared<StrictStorageCounters>());
+  auto file = dir.openFile("f");
+  auto req = localReq(helper.getSearchEngine());
+  req->setReadPinLimit(1);
+  try {
+    req->readScope.pin(ReadPart::wholeFile(*file, PartKind::COLUMN).whole());
+    FAIL() << "whole-part pin exceeded the request's pin ceiling";
+  } catch (const ResourceExhaustedError& error) {
+    EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, error.kind);
+    EXPECT_EQ("request_pin_limit_exceeded", error.code);
+    EXPECT_NE(std::string_view::npos, std::string_view(error.what()).find("pin limit"));
+    EXPECT_EQ(std::string_view::npos, std::string_view(error.what()).find("heap"));
+  }
+  EXPECT_EQ(0, req->readPinnedBytes());
+  EXPECT_EQ(0, req->readPinnedPeak());
+  EXPECT_EQ(0, req->memoryTracker.bytes());
 }
 
 TEST(ReadFacadeTest, EmptyCachedExtentsDoNotConstructALedger) {
@@ -352,3 +408,26 @@ TEST(ReadFacadeTest, GatedDirectDelegateAndVerifiedOpenBecomeReferenceImages) {
 }
 
 } // namespace
+
+TEST(ReadFacadeTest, CachedRowAdviceSurvivesItsBatchWithoutPinning) {
+  auto gate = std::make_shared<GatedReadSource>(source());
+  Cached h(gate);
+  Drain drain{gate};
+  {
+    RowReadAhead::Gate policy;
+    RowReadAhead ahead(policy, h.file.get(), 0, 1, h.file->size());
+    ahead.sparseAt(0, 2, [&](int64_t k) { ahead.queueRows(k * 2 * CHUNK, k * 2 * CHUNK + 1); });
+  }
+  // The batch has returned and its scope is gone while every source completion is held.
+  // The page-rounded windows protect their 16-byte overread into the following chunks.
+  for (int i = 0; i < 4; ++i) {
+    awaitPending(*gate, 1);
+    gate->complete(gate->pending().front());
+  }
+  for (const auto& chunk : referenceResidentChunks(*h.core)) EXPECT_EQ(0u, chunk.pins);
+  ReadScope reads(ReadRole::OPERATION, h.pins);
+  auto before = h.counted->snapshot().ops;
+  ASSERT_TRUE(reads.tryPin(h.range(0, 1)));
+  ASSERT_TRUE(reads.tryPin(h.range(2 * CHUNK, 1)));
+  EXPECT_EQ(before, h.counted->snapshot().ops);
+}

@@ -12,7 +12,8 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include "StrColReader.h"
-#include "luxir/store/OutputStream.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -94,6 +95,9 @@ private:
   size_t runStart = 0;
   size_t runEnd = 0;
   size_t batchBytes = 0;
+  bool cached;
+  PartKind kind;
+  ReadRound* advisory = nullptr;  // Non-owning, only during a cached advice batch.
 
   static size_t pageSize() {
     static const size_t size = (size_t)sysconf(_SC_PAGESIZE);
@@ -131,6 +135,18 @@ private:
   // Issues the advice that queue() adds and returns the pages it read.
   template <class Queue>
   int64_t adviseBatch(Queue&& queue) {
+    if (cached) {
+      try {
+        OperationReadScope reads;
+        ReadRound round(reads.scope);
+        advisory = &round;
+        auto reset = scope_guard([&] { advisory = nullptr; runStart = runEnd = 0; });
+        queue();
+        flush();
+        round.submit();
+      } catch (...) { /* Speculative reads never fail the consumer. */ }
+      return 0;
+    }
     long faults, before, after;
     sample(faults, before);
     queue();
@@ -145,11 +161,20 @@ private:
   // On: turn off when a batch of `units` units read fewer than 1/OFF_RATIO
   // of their worth of pages.
   void checkCold(int64_t coldPages, int64_t units) {
-    if (!gate.blind && coldPages * OFF_RATIO < units) gate.on = false;
+    if (!cached && !gate.blind && coldPages * OFF_RATIO < units) gate.on = false;
   }
 
   void flush() {
-    if (runEnd > runStart) file->prefetch(runStart, runEnd - runStart);
+    if (runEnd > runStart) {
+      if (!cached) file->prefetch(runStart, runEnd - runStart);
+      else if (advisory) {
+        // Physical page rounding must not turn a column ask into a whole-file ask.
+        auto part = ReadPart(*file, base, (uint64_t)rows * stride, kind);
+        auto start = std::max(runStart, base);
+        auto end = std::min(runEnd, base + (size_t)rows * stride);
+        if (end > start) advisory->advise(part.subrange(start - base, end - start));
+      }
+    }
     runStart = runEnd = 0;
   }
 
@@ -157,18 +182,20 @@ private:
   void scanStep(int64_t rank, Eligible& eligible);
 
 public:
-  RowReadAhead(Gate& gate, InputFile* file, size_t base, size_t stride, int64_t rows)
-    : gate(gate), file(file), base(base), stride(stride), rows(rows) {
+  RowReadAhead(Gate& gate, InputFile* file, size_t base, size_t stride, int64_t rows, PartKind kind = PartKind::COLUMN)
+    : gate(gate), file(file), base(base), stride(stride), rows(rows),
+      cached(file && !file->holdsFree()), kind(kind) {
 #ifndef RUSAGE_THREAD
-    due = NEVER;
+    if (!cached) due = NEVER;
 #endif
+    if (cached) gate.on = true;  // Source I/O runs elsewhere and does not register as this thread's faults.
     if (!enabled || file == nullptr || stride == 0 || rows <= 0) due = NEVER;
   }
 
   /// A fixed-size column's values.
   RowReadAhead(Gate& gate, StrColReader& col)
     : RowReadAhead(gate, col.valuesFile(), col.valuesOffset(),
-                   col.isFixedSize() ? (size_t)col.fixedValueSize() : 0, col.numValues()) {}
+                   col.isFixedSize() ? (size_t)col.fixedValueSize() : 0, col.numValues(), col.valuesKind()) {}
 
   // A shared gate counts the units consumed after the last step.
   ~RowReadAhead() { gate.units += std::max<int64_t>(0, count - last); }

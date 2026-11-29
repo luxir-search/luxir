@@ -17,7 +17,7 @@ OwnershipShape::OwnershipShape(SegmentCore& core, const OwnershipDescriptor& des
     if (!parts[i]) continue;
     const auto& base = core.files[parts[i].location.filenum()];
     files[i] = base.file;
-    cached |= !base.holdsFree;
+    cached |= !base.file->holdsFree();
   }
   std::array<ReadView, 2> views;
   auto part = [&](size_t i) {

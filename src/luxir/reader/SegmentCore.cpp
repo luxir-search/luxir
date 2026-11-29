@@ -11,7 +11,7 @@
 #include "Postings.h"
 #include "ReaderErrors.h"
 #include "OwnershipShape.h"
-#include "luxir/store/AcquireJoin.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/api/luxir_index.hpp"
@@ -73,14 +73,14 @@ struct SegmentCore::OpenRound {
 
   void require(SegmentCore& core, field_parts::Slice part, PartKind kind) {
     auto& base = core.files[part.location.filenum()];
-    if (base.holdsFree) return;
+    if (base.file->directImage) return;
     if (!round) round.emplace(reads.scope);
     round->require(ReadPart(*base.file, part.location.offset(), part.bytes, kind).whole());
     ++slots;
   }
   ReadView view(SegmentCore& core, field_parts::Slice part, size_t& slot) {
     auto& base = core.files[part.location.filenum()];
-    if (base.holdsFree) return base.file->directView(part.location.offset(), part.bytes);
+    if (base.file->directImage) return base.file->directView(part.location.offset(), part.bytes);
     return round->view(slot++);
   }
   void settle() {
@@ -108,61 +108,10 @@ SegmentCore::SegmentCore(uint64_t segId, uint64_t creatorEpoch)
 
 SegmentCore::~SegmentCore() = default;
 
-void SegmentCore::acquireSlices(std::span<const field_parts::Slice> parts, ReadClass readClass, AcquireJoin& join,
-                                std::exception_ptr* error) {
-  using Key = std::pair<uint64_t, uint64_t>;
-  std::vector<Key> keys;
-  for (auto part : parts) {
-    auto number = part.location.filenum();
-    assert(number < files.size() && files[number].file);
-    if (!files[number].holdsFree) keys.emplace_back(part.location.raw(), part.bytes);  // See BaseFile.
-  }
-  if (keys.empty()) return;
-  // raw() keeps the file number in its high bits, so sorted keys run by file.
-  std::ranges::sort(keys);
-  keys.erase(std::ranges::unique(keys).begin(), keys.end());
-  {
-    std::lock_guard lock(holdsMutex);
-    std::erase_if(keys, [&](const Key& key) { return holds.contains(key); });
-  }
-  auto fileOf = [](const Key& key) { return seg_location::fromRaw(key.first).filenum(); };
-  for (auto begin = keys.begin(); begin != keys.end();) {
-    auto number = fileOf(*begin);
-    auto end = std::find_if(begin, keys.end(), [&](const Key& key) { return fileOf(key) != number; });
-    std::vector<ByteRange> ranges;
-    ranges.reserve((size_t)(end - begin));
-    for (auto key = begin; key != end; ++key) {
-      ranges.push_back({seg_location::fromRaw(key->first).offset(), key->second, readClass});
-    }
-    auto take = [this, batch = std::vector(begin, end)](std::vector<HeldRange>&& acquired) {
-      std::lock_guard lock(holdsMutex);
-      for (size_t i = 0; i < batch.size(); ++i) holds.try_emplace(batch[i], std::move(acquired[i]));
-    };
-    join.acquire(*files[number].file, ranges, std::move(take), error);
-    begin = end;
-  }
-}
-
-void SegmentCore::acquireSlices(std::span<const field_parts::Slice> parts, ReadClass readClass) {
-  AcquireJoin join;
-  acquireSlices(parts, readClass, join);
-  join.wait();
-}
-
-std::span<const char> SegmentCore::retain(InputFile& file, field_parts::Slice part, ReadClass readClass) {
-  auto key = std::pair(part.location.raw(), part.bytes);
-  {
-    std::lock_guard lock(holdsMutex);
-    auto found = holds.find(key);
-    if (found != holds.end()) return found->second.bytes();
-  }
-  // Acquire outside the lock: on a backend where an acquire is a request, a
-  // miss must not hold up other slices of the segment, hits included. Two
-  // threads missing the same part both acquire it; the first to store wins.
-  auto hold = file.acquire({part.location.offset(), part.bytes, readClass});
-  // Declared after `hold`, so it unlocks before a duplicate hold releases.
-  std::lock_guard lock(holdsMutex);
-  return holds.try_emplace(key, std::move(hold)).first->second.bytes();
+ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKind kind) {
+  auto* scope = currentReadScope;
+  if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
+  return scope->pin(ReadPart(file, part.location.offset(), part.bytes, kind).whole());
 }
 
 SegmentCore::VersionResource::VersionResource(const SegmentCore& core) : reads(ReadRole::PERSISTENT) {
@@ -211,7 +160,7 @@ const OwnershipShape* SegmentCore::buildOwnership(SpaceOrdinal child) const {
       for (auto part : {descriptor.ends, descriptor.owners}) {
         if (!part) continue;
         const auto& base = files[part.location.filenum()];
-        if (!base.holdsFree) advisory.emplace_back(*base.file, part.location.offset(), part.bytes, PartKind::COLUMN_INDEX);
+        if (!base.file->directImage) advisory.emplace_back(*base.file, part.location.offset(), part.bytes, PartKind::COLUMN_INDEX);
       }
     }
     return std::make_shared<OwnershipShape>(core, spaces()[(size_t)child].ownership,
@@ -270,9 +219,8 @@ bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_
   if (size <= Postings::LUXIR_HEADER.size()) {
     corruptSegment(segment, "segment file is too short", {}, number);
   }
-  bool holdsFree = file->directImage;
   if (number >= files.size()) files.resize(number + 1);
-  files[number] = {std::move(file), size, holdsFree};
+  files[number] = {std::move(file), size};
   return true;
 }
 
@@ -409,7 +357,7 @@ std::optional<IdFilter> SegmentCore::idFilter() {
   auto part = info ? info->idFilter() : field_parts::Slice();
   if (!part) return std::nullopt;
   // Writers only write filters that parse, so one that does not is damaged.
-  auto filter = IdFilter::parse(slice(part, ReadClass::METADATA));
+  auto filter = IdFilter::parse(slice(part, PartKind::ID_FILTER));
   if (!filter) segmentReadContext(*this, *info, part.location.filenum()).invalid("id filter does not parse");
   return filter;
 }

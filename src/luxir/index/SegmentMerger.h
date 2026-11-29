@@ -2154,7 +2154,7 @@ private:
     auto copyable = [&](Segment& seg, const field_parts::Stored& part) {
       if (seg.hasDeletes() || StoredFieldsWriter::tooDirty(part.numChunks, part.numDirtyChunks)) return false;
       auto slice = part.dictionary();
-      auto dictionary = slice ? std::string_view(seg.postingsReader->core().slice(slice)) : std::string_view();
+      auto dictionary = slice ? std::string_view(reads.scope.pin(seg.postingsReader->core().part(slice, PartKind::STORED).whole())) : std::string_view();
       return writer.canCopyChunks(part.format(), dictionary);
     };
     const StoredFieldsMetadata* bestSource = nullptr;

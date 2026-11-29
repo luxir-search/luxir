@@ -138,9 +138,9 @@ public:
     indexing = ord->indexing;
     width = OrdColumnFormat::width(fieldInfo.indexedTotals().numTerms);
     mask = LinearPack::mask32(width);
-    blocks = reader.core().slice(ord->values()).data();
+    blocks = reader.core().slice(ord->values(), PartKind::COLUMN).data();
     if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
-      blockMeta = reader.core().slice(metadata, ReadClass::METADATA).data();
+      blockMeta = reader.core().slice(metadata, PartKind::COLUMN_INDEX).data();
     }
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }

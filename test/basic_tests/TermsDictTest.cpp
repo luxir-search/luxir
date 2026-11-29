@@ -259,7 +259,7 @@ void buildRawField(RAMDir& dir, MemPool& pool, FieldType::flag_type flags,
 }
 
 MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) {
-  auto bytes = reader.core().slice(fieldInfo.terms()->dictionaryBlocks());
+  auto bytes = reader.core().slice(fieldInfo.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
   InputStream termsIS(bytes.data(), bytes.data() + bytes.size());
   int32_t nTerms = (int32_t)std::min<int64_t>(Postings::TERMS_BLOCK_SIZE,
                                                fieldInfo.indexedTotals().numTerms);

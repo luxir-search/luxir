@@ -162,16 +162,12 @@ public:
         flags(fieldInfo.flags), currTerm(pool.alloc(TERM_BUFFER_BYTES), 0) {
     if (!termData) return;
     numTermBlocks = fieldInfo.termBlockCount();
-    auto routing = termData->navigation(numTermBlocks);
-    // The blocks are data; the offsets and trie that route to them are
-    // metadata and follow the blocks, so the 16 bytes past a hold cover the
-    // decoders' over-read.
-    termsIS = streamThrough(termData->dictionaryBlocks());
-    auto navigation = segmentCore.slice(routing, ReadClass::METADATA);
-    blockOffsets = navigation.data();
+    auto offsets = termData->blockOffsets(numTermBlocks);
+    termsIS = streamThrough(termData->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+    blockOffsets = segmentCore.slice(offsets, PartKind::TERM_OFFSETS).data();
     blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
     blockOffsetMask = LinearPack::mask64(blockOffsetBits);
-    trieBase = navigation.data() + (routing.bytes - termData->trieBytes);
+    trieBase = segmentCore.slice({offsets.end(), termData->trieBytes}, PartKind::TERM_TRIE).data();
     runCount = (int32_t)termData->runs.size();
     runs = termData->runs.data();
     selectRun(runs);
@@ -181,11 +177,12 @@ public:
   static void wholeReadParts(const DecodedFieldRecord& field, auto&& emit) {
     auto* terms = field.terms();
     if (!terms) return;
-    emit(field.termNavigation(), ReadClass::METADATA);
-    emit(terms->dictionaryBlocks(), ReadClass::DATA);
+    emit(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    emit(field.termTrie(), PartKind::TERM_TRIE);
+    emit(terms->dictionaryBlocks(), PartKind::TERM_BLOCKS);
     for (const auto& run : terms->runs) {
-      if (run.docs) emit(run.docs, ReadClass::DATA);
-      if (run.positions) emit(run.positions, ReadClass::DATA);
+      if (run.docs) emit(run.docs, PartKind::DOCS);
+      if (run.positions) emit(run.positions, PartKind::POSITIONS);
     }
   }
 
@@ -465,12 +462,12 @@ public:
         state.pulsedPos = (int32_t) pulsedValues[valueIndex + 1];
       }
     } else {
-      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, runDocsHeld);
+      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, PartKind::DOCS, runDocsHeld);
       state.docIS = runDocs;
       state.docIS.seek(state.docsStart);
     }
     if (state.hasPositions && !inlinePosition) {
-      if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, runPositionsHeld);
+      if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, PartKind::POSITIONS, runPositionsHeld);
       state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
       state.posIS = runPositions;
       state.posIS.seek(state.posStart);
@@ -719,14 +716,14 @@ protected:
     return (int32_t) pulsedValues[pulsedValueIndex() + 1];
   }
 
-  InputStream streamThrough(field_parts::Slice slice) const {
-    auto bytes = segmentCore.slice(slice);
+  InputStream streamThrough(field_parts::Slice slice, PartKind kind) const {
+    auto bytes = segmentCore.slice(slice, kind);
     return {bytes.data(), bytes.data() + bytes.size()};
   }
 
   // Keep first-use acquisition out of the inlined postings-state path.
-  [[gnu::noinline]] void acquireRunStream(InputStream& stream, field_parts::Slice part, bool& held) {
-    stream = part ? streamThrough(part) : InputStream();
+  [[gnu::noinline]] void acquireRunStream(InputStream& stream, field_parts::Slice part, PartKind kind, bool& held) {
+    stream = part ? streamThrough(part, kind) : InputStream();
     held = true;
   }
 

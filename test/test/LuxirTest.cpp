@@ -282,6 +282,8 @@ int main(int argc, char **argv) {
   bool bench = false;
   app.add_flag("-h,--help", help, "Print help message and exit");
   app.add_flag("--bench", bench, "Run benchmarks only (skip unit tests)");
+  app.add_flag("--strict-production-cache", luxir::test::StrictStorageCounters::productionEngine,
+               "Run strict storage images on the production cache instead of the reference engine");
   app.add_option("--effort", luxir::LuxirTest::effort,
                  "Scale test work from the quick effort=1 default")
       ->check(CLI::Range(1, (std::numeric_limits<int32_t>::max)()));
