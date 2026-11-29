@@ -1639,6 +1639,10 @@ public:
             != DomainVariantPlan::Frame::INHERIT) {
           continue;
         }
+        if (!preparedDomainVariants.ready.empty() && preparedDomainVariants.ready[variant]) {
+          result.domains[variant] = std::move(preparedDomainVariants.domains[(size_t)segnum][variant]);
+          continue;
+        }
         DomainHandle base = result.inheritBases[
             op.domainVariants.inheritBase(variant)];
         std::vector<DomainHandle> parts;
@@ -1865,11 +1869,18 @@ public:
           && !requiresWholeIndexPrepare && op.wholeMembershipPlan.canRecordCount(seg, domain);
     }
 
+    void clearPreparedDomainResults(size_t segment) {
+      for (auto* rows : {&preparedDomainExtraSets, &preparedDomainVariants.domains}) {
+        if (!rows->empty()) (*rows)[segment].clear();
+      }
+    }
+
     template <bool Collapsed, bool MetricGroups>
     auto* skipSegment(IndexReader::Segment& seg, DomainHandle& domain, std::vector<std::string> details) {
       auto& op = thisOp();
       auto release = scope_guard([&]() noexcept { releaseSegmentState(seg); });
       size_t ord = (size_t)seg.ord;
+      clearPreparedDomainResults(ord);
       // Drop the inputs that prepareRoutedProduction would consume for this segment.
       if (!preparedRoutedReservations.empty()) {
         for (auto* inputs : {&preparedRoutedFilters, &preparedResetRoutedFilters, &preparedVariantInheritBases}) {
@@ -1929,7 +1940,10 @@ public:
       if (skipped) {
         data.reset(skipSegment<Collapsed, MetricGroups>(seg, domainHandle, std::move(details)));
       } else {
-        auto release = scope_guard([&]() noexcept { releaseSegmentState(seg); });
+        auto release = scope_guard([&]() noexcept {
+          clearPreparedDomainResults((size_t)segnum);
+          releaseSegmentState(seg);
+        });
         auto poolGuard = MemPool::threadLocalPoolGuard();
         if (!op.domainVariants.empty()) {
           routedBaseDomain = domain;

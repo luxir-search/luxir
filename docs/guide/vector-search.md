@@ -499,9 +499,10 @@ nested row view. For example, in `filter: [knnA, knnB]` both searches select
 from the incoming domain and their results intersect. A filter inside a
 required subquery applies only within that subquery.
 
-An inherited `domain.filter` on a child operation has a current limitation.
-A kNN in that filter selects from the whole reader before its result intersects
-with the parent matches.
+Each `domain.filter` clause selects independently from the child's incoming
+domain. For an inheriting child, it contains the routed parent matches. For a
+reset, it contains the structural scope and any reapplied parent filters.
+The reset's `domain.query` runs after the local filters are combined.
 
 ## Hybrid search
 

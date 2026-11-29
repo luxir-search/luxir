@@ -30,6 +30,7 @@
 #include "luxir/reader/VectorAuxReader.h"
 #include "luxir/query/VectorEngine.h"
 #include "luxir/schema/Schema.h"
+#include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/server/LuxirNode.h"
@@ -645,12 +646,17 @@ TEST_F(KnnQueryTest, readerCanonicalDomainSourceRepreparesOutsideLiveFrame) {
   };
   addDomain("all_brands", false);
   addDomain("beta_brands", true);
+  auto& extra = request->facet("extra_brands", "brand_s").limit(-1);
+  auto& extraDomain = extra.rawOp().domain.emplace();
+  auto* filters = build::allocArray(extraDomain.filter, 1, extra.mr());
+  filters[0] = qb::knn(extra.mr(), "embedding_v", {1, 0, 0}, 1);
+
   int64_t prepares = KnnQuery::prepareCallsForTests.load(
       std::memory_order_relaxed);
   auto before = cache->counters();
   request->execute();
   ASSERT_TRUE(request->ok()) << request->errorMsg();
-  // One reader-stable kNN value plus the beta filter artifact.
+  // The canonical reset and extra share one value. Beta prepares separately.
   EXPECT_EQ(before.builds + 2, cache->counters().builds);
   EXPECT_EQ(prepares + 2, KnnQuery::prepareCallsForTests.load(
       std::memory_order_relaxed));
@@ -658,8 +664,10 @@ TEST_F(KnnQueryTest, readerCanonicalDomainSourceRepreparesOutsideLiveFrame) {
       *request->responses[0]->proto.ops.at("all_brands")->facetResult();
   const auto& beta =
       *request->responses[0]->proto.ops.at("beta_brands")->facetResult();
+  const auto& extraResult = *request->responses[0]->proto.ops.at("extra_brands")->facetResult();
   EXPECT_EQ("acme", std::get<api::ColStr>(all.bucket_ids->kind).v[0]);
   EXPECT_EQ("beta", std::get<api::ColStr>(beta.bucket_ids->kind).v[0]);
+  EXPECT_EQ("acme", std::get<api::ColStr>(extraResult.bucket_ids->kind).v[0]);
 }
 
 TEST_F(KnnQueryTest, identicalEffectiveVariantsShareKnnPreparation) {
@@ -1457,6 +1465,216 @@ protected:
     return result;
   }
 };
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterSelectsInsideParentMatches) {
+  cache->resize(0);
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"rank_i:>=2","ops":{"child":{
+    "domain":{"filter":[{"knn":{"field":"body_v","query":[0,0],"k":1,"exact":true}}]},
+    "top_docs":{"fields":["id"],"count_limit":-1}}}})", req->rawRequest(), req->mr);
+  req->execute(false);
+  ASSERT_OK(req);
+  const auto* child = req->docList()->ops.at("child")->docList();
+  ASSERT_EQ(1, *child->found);
+  EXPECT_EQ("2", std::get<api::ColStr>(child->columns.find("id")->kind).v[0]);
+}
+
+namespace {
+std::string exactDomainKnn(int target, int k = 1) {
+  return std::format(R"({{"knn":{{"field":"body_v","query":[{},0],"k":{},"exact":true}}}})", target, k);
+}
+
+const auto nearestDomainFilter = exactDomainKnn(0);
+
+std::string inheritedDomainChild(std::string_view filters) {
+  return R"({"domain":{"filter":[)" + std::string(filters)
+      + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}})";
+}
+
+void expectDomainIds(const api::DocList& child, std::initializer_list<std::string_view> expected) {
+  ASSERT_TRUE(child.found.has_value());
+  ASSERT_EQ(expected.size(), *child.found);
+  if (expected.size() == 0) return;
+  auto ids = std::get<api::ColStr>(child.columns.at("id").kind).v;
+  std::vector<std::string_view> actual(ids.begin(), ids.end());
+  std::ranges::sort(actual);
+  EXPECT_EQ(std::vector<std::string_view>(expected), actual);
+}
+} // namespace
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFiltersUseRoutedBases) {
+  auto near = inheritedDomainChild(nearestDomainFilter);
+  ASSERT_TRUE(helper.index(flatdoc("id", "4", "rank_i", (int64_t)4,
+      "body_v", std::vector<float>{4, 0}), UpdateMessage::COMMIT).success);
+  for (bool deletes : {false, true}) {
+    if (deletes) {
+      ASSERT_TRUE(helper.deleteByIds({"2"}, UpdateMessage::COMMIT).success);
+    }
+    // Warm the reader-stable value for this exact filter before using it
+    // under two different routed bases. Plain extras must stay independent.
+    auto hits = cache->counters().readerStableHits;
+    for (int repeat = 0; repeat < 2; repeat++) {
+      auto warm = localReq(helper.getSearchEngine());
+      parseQueryRequest(R"({"ops":{"warm":)" + near + "}}", warm->rawRequest(), warm->mr);
+      warm->execute(1);
+      ASSERT_OK(warm);
+      expectDomainIds(*warm->docList("warm"), {"0"});
+    }
+    EXPECT_GT(cache->counters().readerStableHits, hits);
+    hits = cache->counters().readerStableHits;
+    auto prepares = KnnQuery::prepareCallsForTests.load();
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":"rank_i:>=2","filter":[{"query":"rank_i:>=4","except_ops":["wide","plain","paired"]},
+        {"query":"*:*","except_ops":["wide"]}],
+        "ops":{"wide":)" + near + R"(,"narrow":)" + near + R"(,"plain":)"
+        + inheritedDomainChild(nearestDomainFilter + R"(,"rank_i:>=4")") + R"(,"paired":)"
+        + inheritedDomainChild(nearestDomainFilter + "," + exactDomainKnn(4)) + "}}",
+        req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    auto& ops = req->docList()->ops;
+    expectDomainIds(*ops.at("wide")->docList(), {deletes ? "3" : "2"});
+    expectDomainIds(*ops.at("narrow")->docList(), {"4"});
+    expectDomainIds(*ops.at("plain")->docList(), {});
+    expectDomainIds(*ops.at("paired")->docList(), {});
+    EXPECT_EQ(prepares + 3, KnnQuery::prepareCallsForTests.load());
+    EXPECT_EQ(hits, cache->counters().readerStableHits);
+  }
+}
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesPreparedParentKnnMatches) {
+  for (int limit : {10, 0}) {
+    SCOPED_TRACE(limit);
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":)" + exactDomainKnn(0, 3) + R"(,"limit":)" + std::to_string(limit)
+        + R"(,"ops":{"child":)" + inheritedDomainChild(exactDomainKnn(3)) + "}}", req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    expectDomainIds(*req->docList()->ops.at("child")->docList(), {"2"});
+  }
+}
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterSelectsGloballyAcrossSegments) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "5", "rank_i", (int64_t)5, "cat_s", "x",
+      "body_v", std::vector<float>{0.5f, 0}), UpdateMessage::COMMIT).success);
+  ASSERT_EQ(2u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+  for (bool all : {false, true}) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":)" + std::string(all ? R"("*:*")" : R"("rank_i:>=2")")
+        + R"(,"ops":{"child":)" + inheritedDomainChild(exactDomainKnn(0, 2)) + "}}", req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    expectDomainIds(*req->docList()->ops.at("child")->docList(), {all ? "0" : "2", "5"});
+  }
+}
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesKnnFilteredParentDomain) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"*:*","ops":{"c":{"domain":{"filter":[)" + exactDomainKnn(3, 3)
+      + R"(]},"top_docs":{"fields":["id"],"count_limit":-1,"ops":{"g":)"
+      + inheritedDomainChild(nearestDomainFilter) + "}}}}}", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  auto& child = *req->docList()->ops.at("c")->docList();
+  expectDomainIds(child, {"1", "2", "3"});
+  expectDomainIds(*child.ops.at("g")->docList(), {"1"});
+}
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFiltersUseBucketAndGroupMatches) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"*:*","ops":{"bucket":{"query_facet":{"buckets":{"x":"cat_s:x"},
+      "ops":{"child":)"
+      + inheritedDomainChild(nearestDomainFilter) + "}}}}}", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  auto& bucket = *req->docList()->ops.at("bucket")->facetResult();
+  const auto& child = std::get<api::ArrVal>(bucket.ops.at("child")->kind).v[0];
+  expectDomainIds(*child.docList(), {"2"});
+
+  auto grouped = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"*:*","sort":"rank_i asc","collapse":{"field":"cat_s","ops":{"child":)"
+      + inheritedDomainChild(exactDomainKnn(3)) + "}}}", grouped->rawRequest(), grouped->mr);
+  grouped->execute(1);
+  ASSERT_OK(grouped);
+  auto& groups = std::get<api::ArrVal>(grouped->docList()->groups->ops.at("child")->kind).v;
+  ASSERT_EQ(2u, groups.size());
+  expectDomainIds(*groups[0].docList(), {"1"});
+  expectDomainIds(*groups[1].docList(), {"3"});
+}
+
+TEST_F(KnnBooleanDomainTest, resetDomainQueryReservesBeforeKnnPreparation) {
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  // Root production needs four set allowances, and the reset needs two more.
+  forcedRequestMemoryMaxBytes = 5 * DomainVariantPlan().estimatedSetBytes(reader->segments().front().maxDoc());
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"ops":{"child":{"domain":{"query":)" + nearestDomainFilter
+      + R"(},"top_docs":{"limit":0,"count_limit":-1}}}})", req->rawRequest(), req->mr);
+  auto prepares = KnnQuery::prepareCallsForTests.load();
+  req->execute(1);
+  EXPECT_NE(std::string::npos, req->errorMsg().find("root domain source segment 0")) << req->errorMsg();
+  EXPECT_EQ(prepares, KnnQuery::prepareCallsForTests.load());
+}
+
+TEST_F(KnnBooleanDomainTest, resetDomainFiltersUseRoutedBaseBeforeQuery) {
+  auto prepares = KnnQuery::prepareCallsForTests.load();
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"id:2","filter":["rank_i:>=3"],"ops":{"child":{
+    "domain":{"query":)" + nearestDomainFilter + R"(,"apply_parent_filters":true,
+    "filter":[)" + nearestDomainFilter + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}}}})",
+    req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  expectDomainIds(*req->docList()->ops.at("child")->docList(), {"3"});
+  EXPECT_EQ(prepares + 1, KnnQuery::prepareCallsForTests.load());
+}
+
+TEST_F(KnnBooleanDomainTest, resetDomainFilterSelectsIndependentlyOfResetQuery) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"id:3","ops":{"child":{
+    "domain":{"query":"rank_i:>=2","filter":[)" + nearestDomainFilter
+    + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}}}})", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  expectDomainIds(*req->docList()->ops.at("child")->docList(), {});
+}
+
+TEST_F(KnnBooleanDomainTest, bucketResetDomainFiltersUseParentFilters) {
+  std::string child = R"("child":{"domain":{"query":"*:*","apply_parent_filters":true,"filter":[)"
+      + nearestDomainFilter
+      + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}})";
+  for (auto body : {
+      R"({"filter":["rank_i:>=3"],"ops":{"bucket":{"query_facet":{"buckets":{"x":"cat_s:x"},"ops":{)"
+          + child + "}}}}}",
+      R"({"filter":["rank_i:>=3"],"collapse":{"field":"cat_s","ops":{)" + child + "}}}",
+      R"({"ops":{"q":{"fusion":{"rrf":{},"filter":["rank_i:>=3"],
+        "sources":{"s":{"limit":4}},"collapse":{"field":"cat_s","ops":{)" + child + "}}}}}}"}) {
+    SCOPED_TRACE(body);
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    auto& list = *req->docList();
+    const auto& ops = list.groups ? list.groups->ops : list.ops.at("bucket")->facetResult()->ops;
+    expectDomainIds(*std::get<api::ArrVal>(ops.at("child")->kind).v[0].docList(), {"3"});
+  }
+}
+
+TEST_F(KnnBooleanDomainTest, structuralTopDocsInheritAndResetExtraDomains) {
+  auto req = localReq(helper.getSearchEngine());
+  std::string near = std::string(R"("filter":[)") + nearestDomainFilter + ']';
+  parseQueryRequest(R"({"ops":{"bucket":{"query_facet":{"buckets":{"x":"cat_s:x"},"ops":{
+    "list":{"top_docs":{"query":"id:3","filter":["rank_i:>=3"],"ops":{
+      "inherit":{"domain":{)" + near + R"(},"top_docs":{"fields":["id"],"count_limit":-1}},
+      "reset":{"domain":{"query":"*:*","apply_parent_filters":true,)" + near
+      + R"(},"top_docs":{"fields":["id"],"count_limit":-1}}}}}}}}}})", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  auto& bucket = *req->responses.back()->proto.ops.at("bucket")->facetResult();
+  auto& ops = std::get<api::ArrVal>(bucket.ops.at("list")->kind).v[0].docList()->ops;
+  expectDomainIds(*ops.at("inherit")->docList(), {"3"});
+  expectDomainIds(*ops.at("reset")->docList(), {"3"});
+}
 
 TEST_F(KnnBooleanDomainTest, fullFiltersReuseReaderStableMembership) {
   TopDocsFilterFoldGuard separateFilters(true);
@@ -5255,6 +5473,17 @@ TEST_F(KnnQueryTest, explicitNprobeUnderfillWarns) {
   ASSERT_EQ(1u, warnings.size());
   EXPECT_EQ("knn_underfill", warnings[0].code);
   EXPECT_EQ("field 'emb_v': returned 0 of k=3 docs; eligible_docs=52; nprobe_pinned=true", warnings[0].message);
+
+  auto scoped = localReq(h.getSearchEngine());
+  std::string knn = R"({"knn":{"field":"emb_v","query":[0,0,0,0],"k":3,"ivf":{"nprobe":1}}})";
+  parseQueryRequest(R"({"query":"far_s:yes","ops":{
+    "a":{"domain":{"filter":[)" + knn + R"(]},"top_docs":{"count_limit":-1}},
+    "b":{"domain":{"filter":[)" + knn + R"(,"far_s:yes"]},"top_docs":{"count_limit":-1}}}})",
+    scoped->rawRequest(), scoped->mr);
+  scoped->execute(1);
+  ASSERT_OK(scoped);
+  ASSERT_EQ(1u, scoped->respWarnings().size());
+  EXPECT_EQ(warnings[0].message, scoped->respWarnings()[0].message);
 }
 
 TEST_F(KnnQueryTest, readerStableFiltersReplayPrepareWarnings) {
@@ -5297,6 +5526,16 @@ TEST_F(KnnQueryTest, readerStableFiltersReplayPrepareWarnings) {
   auto hits = cache->counters().readerStableHits;
   auto prepares = KnnQuery::prepareCallsForTests.load();
   EXPECT_EQ(warnings, run(256));
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  hits = cache->counters().readerStableHits;
+  auto inherited = localReq(h.getSearchEngine());
+  parseQueryRequest(R"({"query":"tag_s:yes","ops":{"a":{"domain":{"filter":[
+    {"knn":{"field":"emb_v","query":[0,0,0,0],"k":256,"ivf":{"nprobe":1}}}]},"top_docs":{}}}})",
+    inherited->rawRequest(), inherited->mr);
+  inherited->execute(1);
+  ASSERT_OK(inherited);
+  ASSERT_EQ(1u, inherited->respWarnings().size());
+  EXPECT_EQ(warnings[0], inherited->respWarnings()[0].message);
   EXPECT_GT(cache->counters().readerStableHits, hits);
 
   // Build the parent from the resident child, then serve the parent's whole count.

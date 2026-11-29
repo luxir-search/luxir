@@ -348,16 +348,18 @@ public:
             filters.push_back(filter.query);
           }
         }
-        for (auto& [key, domain] : domains) {
-          if (domain.applyParentFilters) {
-            domain.filters.insert(domain.filters.end(), filters.begin(), filters.end());
-          }
-          domain.applyParentFilters = false;
-        }
         bucketPlan = luxir::arenaCreate<BucketDomainPlan>(req.arena, req.arena);
         bucketPlan->planning = createPlanningContext(currOp.name);
         validateDomainQueries(domains, *bucketPlan->planning);
         bucketPlan->variants.begin(0);
+        if (std::ranges::any_of(domains, [](const auto& entry) { return entry.second.applyParentFilters; })) {
+          std::vector<DomainVariantPlan::QuerySpec> sources;
+          for (auto* filter : filters) {
+            filter->validateLogical(*bucketPlan->planning);
+            sources.push_back({filter, bucketPlan->planning->structuralFilterKey(*filter)});
+          }
+          bucketPlan->variants.addBucketResetFilters(sources);
+        }
         addDomainVariants(ops, {}, domains, bucketPlan->planning, bucketPlan->variants);
         req.addMaterializationStep<&BucketDomainPlan::materialize>(*bucketPlan);
       }

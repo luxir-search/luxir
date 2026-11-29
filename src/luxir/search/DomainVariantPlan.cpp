@@ -137,183 +137,214 @@ int64_t DomainVariantPlan::SegmentSources::count(
   return QueryPrep::countSegment(guard.pool(), supplier, domain, segment.maxDoc());
 }
 
+std::shared_ptr<DomainVariantPlan::Reservation> DomainVariantPlan::reservePreparedWindow(
+    RequestMemTracker& tracker, const Query::Weight::PreparedWeight& window) {
+  size_t bytes = window.retainedBytes();
+  return bytes ? std::make_shared<Reservation>(tracker, bytes, "domain prepared window") : nullptr;
+}
+
+std::vector<QueryPrep::PreparedSource> DomainVariantPlan::preparePredicates(
+    Query::Weight::PrepareContext& live) const {
+  std::vector<QueryPrep::PreparedSource> result(sourceCount());
+  std::vector<size_t> sources;
+  std::vector<Query::Weight*> weights;
+  std::vector<FilterCache::Use*> uses;
+  for (size_t source = 0; source < sourceCount(); source++) {
+    result[source].weight = sourceWeight(source);
+    result[source].cacheUse = sourceUse(source);
+    // Predicate membership can be prepared once over the live reader, then
+    // restricted to any incoming domain by the segment consumer.
+    if (sourceWeight(source)->needsPrepare() && !sourceWeight(source)->consumesDomain()) {
+      sources.push_back(source);
+      weights.push_back(sourceWeight(source));
+      uses.push_back(sourceUse(source));
+    }
+  }
+  auto prepared = QueryPrep::prepareFilterSources(weights, uses, live);
+  for (size_t i = 0; i < sources.size(); i++) result[sources[i]] = std::move(prepared[i]);
+  return result;
+}
+
+std::span<const DomainHandle> DomainVariantPlan::ScopedSources::resolve(
+    size_t source, std::span<const DomainHandle> base) {
+  auto segments = reader.segments();
+  assert(base.size() == segments.size());
+  for (const auto& group : groups) {
+    if (group.source != source) continue;
+    size_t i = 0;
+    while (i < segments.size()
+           && sameEffectiveDomain(group.base[i].get(), base[i].get(segments[i]), segments[i].maxDoc())) {
+      i++;
+    }
+    if (i == segments.size()) return group.matches;
+  }
+
+  std::vector<DocSet*> views;
+  views.reserve(base.size());
+  bool canonical = true;
+  for (size_t i = 0; i < base.size(); i++) {
+    auto* docs = base[i].get(segments[i]);
+    views.push_back(docs);
+    canonical &= docs == segments[i].liveDocSet();
+  }
+  Query::Weight::PrepareContext context{reader, views, fanout, warnings};
+  std::array weights{plan.sourceWeight(source)};
+  // Only a canonical live base may read or publish reader-stable membership.
+  // Materialization for every other base stays inside this request's group.
+  std::array uses{canonical ? plan.sourceUse(source) : nullptr};
+  // Admit the whole group before prepare, which can allocate across leaves.
+  auto reservations = reserveSegments();
+  std::shared_ptr<Reservation> windowCharge;
+  auto prepared = QueryPrep::prepareFilterSources(weights, uses, context);
+  if (prepared[0].prepared) windowCharge = reservePreparedWindow(tracker, *prepared[0].prepared);
+  // Prepared sources can delegate release to shared query state. The caller
+  // owns its release protocol. This group's window dies here.
+  return groups.emplace_back(Group{source, {base.begin(), base.end()},
+      materialize(prepared[0].segmentSource(), base, reservations)}).matches;
+}
+
+std::vector<std::shared_ptr<DomainVariantPlan::Reservation>> DomainVariantPlan::ScopedSources::reserveSegments() const {
+  auto segments = reader.segments();
+  std::vector<std::shared_ptr<Reservation>> reservations;
+  reservations.reserve(segments.size());
+  for (const auto& segment : segments) reservations.push_back(reserve(segment));
+  return reservations;
+}
+
+std::vector<DomainHandle> DomainVariantPlan::ScopedSources::materialize(
+    Query::SegmentSource& source, std::span<const DomainHandle> base) const {
+  return materialize(source, base, reserveSegments());
+}
+
+std::vector<DomainHandle> DomainVariantPlan::ScopedSources::materialize(
+    Query::SegmentSource& source, std::span<const DomainHandle> base,
+    std::span<const std::shared_ptr<Reservation>> reservations) const {
+  auto segments = reader.segments();
+  assert(base.size() == segments.size());
+  std::vector<DomainHandle> result;
+  result.reserve(base.size());
+  for (size_t i = 0; i < base.size(); i++) {
+    auto docs = QueryPrep::materialize(source, segments[i], base[i].get(segments[i]));
+    auto matches = canonicalLiveDomain(freeze(DomainHandle(std::move(docs)).scoped(segments[i])));
+    const auto& reservation = reservations[i];
+    if (matches.ownsStorage()) reservation->grow(matches.get()->ramBytesUsed());
+    result.push_back(structural ? std::move(matches).chargedWith(reservation)
+                                : std::move(matches).retainedWith(reservation));
+  }
+  return result;
+}
+
+DomainVariantPlan::PreparedResetVariants DomainVariantPlan::prepareResetVariants(
+    const std::vector<QueryPrep::PreparedSource>& preparedSources,
+    const std::vector<std::vector<DomainHandle>>& eligibility,
+    ScopedSources& scoped, const Finish& finish) const {
+  assert(preparedSources.size() == sourceCount());
+  PreparedResetVariants result{
+      std::vector(eligibility.size(), std::vector<DomainHandle>(variantCount())),
+      std::vector<uint8_t>(variantCount())};
+  for (size_t variant = 1; variant < variantCount(); variant++) {
+    if (frame(variant) != Frame::RESET) continue;
+    size_t source = resetSource(variant);
+    bool consumes = sourceWeight(source)->consumesDomain();
+    if (!consumes && !finish && !hasConsumingExtras(variant)) continue;
+
+    std::vector<DomainHandle> base;
+    base.reserve(eligibility.size());
+    for (const auto& row : eligibility) base.push_back(row[variant]);
+    std::vector<DomainHandle> matches;
+    if (consumes) {
+      auto selected = scoped.resolve(source, base);
+      matches.assign(selected.begin(), selected.end());
+    } else {
+      matches = scoped.materialize(preparedSources[source].segmentSource(), base);
+    }
+    if (finish) matches = finish(std::move(matches));
+    for (size_t i = 0; i < matches.size(); i++) result.domains[i][variant] = std::move(matches[i]);
+    result.ready[variant] = 1;
+  }
+  return result;
+}
+
+std::vector<DomainHandle> DomainVariantPlan::ScopedSources::filter(
+    std::span<const size_t> sources, std::span<const DomainHandle> base, Predicate predicate) {
+  if (sources.empty()) return {base.begin(), base.end()};
+  std::vector<std::vector<DomainHandle>> parts;
+  parts.reserve(base.size());
+  for (const auto& domain : base) parts.push_back({domain});
+  for (size_t source : sources) {
+    auto* weight = plan.sourceWeight(source);
+    if (weight->matchesAllDocs()) continue;
+    if (weight->consumesDomain()) {
+      auto selected = resolve(source, base);
+      for (size_t i = 0; i < base.size(); i++) parts[i].push_back(selected[i]);
+    } else {
+      for (size_t i = 0; i < base.size(); i++) parts[i].push_back(predicate(source, i, base[i]));
+    }
+  }
+  std::vector<DomainHandle> result;
+  result.reserve(base.size());
+  for (auto& segment : parts) result.push_back(composeTracked(std::move(segment), tracker));
+  return result;
+}
+
 std::vector<std::vector<DomainHandle>> DomainVariantPlan::produceBucketDomains(
     IndexReader& reader, Query::PlanningContext& planning, std::span<const DomainHandle> inherited,
     std::span<const DomainHandle> resetBase, FanoutScope* fanout, ExecutionWarnings* warnings,
     RequestMemTracker& tracker, const Finish& finish) const {
-  BucketProduction production{tracker};
-  return producePreparedDomains(reader, planning, inherited, resetBase, fanout, warnings, production,
-                                finish);
-}
-
-std::vector<std::vector<DomainHandle>> DomainVariantPlan::producePreparedDomains(
-    IndexReader& reader, Query::PlanningContext& planning, std::span<const DomainHandle> inherited,
-    std::span<const DomainHandle> resetBase, FanoutScope* fanout, ExecutionWarnings* warnings,
-    BucketProduction& production, const Finish& finish) const {
-  assert(inherited.size() == resetBase.size());
-  std::vector<Query::Weight*> weights(this->sourceCount());
-  std::vector<FilterCache::Use*> uses(this->sourceCount());
-  for (size_t source = 0; source < weights.size(); source++) {
-    weights[source] = this->sourceWeight(source);
-    uses[source] = this->sourceUse(source);
+  auto segments = reader.segments();
+  assert(inherited.size() == segments.size() && resetBase.size() == segments.size());
+  std::vector<DocSet*> live;
+  for (auto& segment : segments) live.push_back(segment.liveDocSet());
+  Query::Weight::PrepareContext context{reader, live, fanout, warnings};
+  std::vector<std::shared_ptr<Reservation>> charges;
+  auto prepared = preparePredicates(context);
+  for (const auto& source : prepared) {
+    if (source.prepared) charges.push_back(reservePreparedWindow(tracker, *source.prepared));
   }
-  std::vector<DocSet*> views;
-  auto preparationBase = hasResetVariants() ? resetBase : inherited;
-  for (const auto& domain : preparationBase) views.push_back(domain.get());
-  Query::Weight::PrepareContext prepareContext{reader, std::span<DocSet* const>(views.data(), views.size()),
-                                               fanout, warnings};
-  std::vector<QueryPrep::PreparedSource> prepared(weights.size());
-  std::vector<QueryPrep::PreparedSource> inheritedExtras;
-  auto release = scope_guard([&]() noexcept {
-    for (auto& segment : reader.segments()) {
-      for (const auto& source : prepared) production.release(source, segment);
-      for (const auto& source : inheritedExtras) production.release(source, segment);
-    }
-  });
-  std::vector<size_t> extraSources;
-  std::vector<size_t> resetExtraSources;
-  std::vector<Query::Weight*> extraWeights;
-  std::vector<FilterCache::Use*> extraUses;
-  for (size_t source = 0; source < weights.size(); source++) {
-    prepared[source].weight = weights[source];
-    prepared[source].cacheUse = uses[source];
-    if (this->sourceIsExtra(source)) {
-      extraSources.push_back(source);
-      extraWeights.push_back(weights[source]);
-      extraUses.push_back(uses[source]);
-    }
-    if (this->sourceIsResetExtra(source)) {
-      resetExtraSources.push_back(source);
-    }
+  for (size_t i = 0; i < segments.size(); i++) {
+    planning.filterUses->enableRoutedAccounting(i, tracker, "bucket domain sources");
   }
-  auto preparedExtras = QueryPrep::prepareFilterSources(extraWeights, extraUses, prepareContext);
-  for (size_t i = 0; i < extraSources.size(); i++) {
-    prepared[extraSources[i]] = std::move(preparedExtras[i]);
+  auto predicate = [&](size_t source, size_t segment, const DomainHandle& base) {
+    SegmentSources sources{reader, planning, segments[segment], tracker};
+    return sources.resolve(*sourceWeight(source), segmentSourceUse(source), base, &prepared[source]);
+  };
+  // Predicate results can be shared by all resets, even when a local
+  // selection has to run on a narrower, parent-filtered base.
+  std::vector<std::vector<DomainHandle>> resetPredicates(sourceCount());
+  auto resetPredicate = [&](size_t source, size_t segment, const DomainHandle&) {
+    auto& sets = resetPredicates[source];
+    if (sets.empty()) {
+      sets.reserve(segments.size());
+      for (size_t i = 0; i < segments.size(); i++) sets.push_back(predicate(source, i, resetBase[i]));
+    }
+    return sets[segment];
+  };
+  auto reserve = [&](const IndexReader::Segment& segment) {
+    return std::make_shared<Reservation>(tracker, 0, "bucket domain source segment " + std::to_string(segment.ord));
+  };
+  ScopedSources scoped(*this, reader, fanout, warnings, tracker, reserve, true);
+  std::vector<DomainHandle> parentFiltered;
+  if (!bucketResetFilters.empty()) parentFiltered = scoped.filter(bucketResetFilters, resetBase, resetPredicate);
+  std::vector<std::vector<DomainHandle>> domains(segments.size(), std::vector<DomainHandle>(variantCount()));
+  for (size_t i = 0; i < segments.size(); i++) domains[i][0] = inherited[i];
+  for (size_t variant = 1; variant < variantCount(); variant++) {
+    bool inherit = frame(variant) == Frame::INHERIT;
+    auto base = inherit ? inherited
+        : variants[variant - 1].bucketParentFilters ? std::span<const DomainHandle>(parentFiltered) : resetBase;
+    auto filtered = scoped.filter(extraSources(variant), base,
+        inherit ? ScopedSources::Predicate(predicate) : ScopedSources::Predicate(resetPredicate));
+    for (size_t i = 0; i < segments.size(); i++) domains[i][variant] = std::move(filtered[i]);
   }
 
-  // An extra source may occur in both frames. Input-dependent selections
-  // must prepare against each frame's input, never reuse the wider reset
-  // window for an inheriting sibling. Predicate sources need no extra work.
-  if (hasResetVariants()) {
-    bool different = false;
-    for (size_t segment = 0; segment < inherited.size(); segment++) {
-      different |= !sameEffectiveDomain(inherited[segment].get(), resetBase[segment].get(),
-                                        reader.segments()[segment].maxDoc());
-    }
-    std::vector<size_t> sources;
-    std::vector<Query::Weight*> localWeights;
-    std::vector<FilterCache::Use*> localUses;
-    if (different)
-      for (size_t variant = 1; variant < variantCount(); variant++) {
-        if (frame(variant) != Frame::INHERIT) continue;
-        for (size_t source : this->extraSources(variant)) {
-          if (prepared[source].domainDependence == PreparedDomainDependence::QUERY_CANONICAL ||
-              std::ranges::find(sources, source) != sources.end())
-            continue;
-          sources.push_back(source);
-          localWeights.push_back(weights[source]);
-          localUses.push_back(uses[source]);
-        }
-      }
-    if (!sources.empty()) {
-      std::vector<DocSet*> localViews;
-      for (const auto& domain : inherited) localViews.push_back(domain.get());
-      Query::Weight::PrepareContext context{
-          reader, std::span<DocSet* const>(localViews.data(), localViews.size()), fanout, warnings};
-      auto local = QueryPrep::prepareFilterSources(localWeights, localUses, context);
-      inheritedExtras.resize(weights.size());
-      for (size_t i = 0; i < sources.size(); i++) inheritedExtras[sources[i]] = std::move(local[i]);
+  auto resets = prepareResetVariants(prepared, domains, scoped, finish);
+  for (size_t variant = 1; variant < variantCount(); variant++) {
+    if (frame(variant) != Frame::RESET) continue;
+    for (size_t i = 0; i < segments.size(); i++) {
+      domains[i][variant] = resets.ready[variant] ? std::move(resets.domains[i][variant])
+          : canonicalLiveDomain(predicate(resetSource(variant), i, domains[i][variant]));
     }
   }
-
-  std::vector<std::shared_ptr<Reservation>> preparedCharges;
-  for (const auto* sources : {&prepared, &inheritedExtras}) {
-    for (const auto& source : *sources)
-      if (source.prepared) {
-        if (auto charge = production.chargePrepared(*source.prepared)) {
-          preparedCharges.push_back(std::move(charge));
-        }
-      }
-  }
-
-  std::vector<std::shared_ptr<DomainVariantPlan::Reservation>> reservations(inherited.size());
-  std::vector<std::vector<DomainHandle>> extraSets(inherited.size(),
-                                                   std::vector<DomainHandle>(weights.size()));
-  for (size_t segnum = 0; segnum < inherited.size(); segnum++) {
-    std::string detail = "reset segment " + std::to_string(segnum);
-    reservations[segnum] = production.reserve(segnum, detail);
-    planning.filterUses->enableRoutedAccounting(segnum, production.tracker, detail);
-    SegmentSources sources{reader, planning, reader.segments()[segnum], production.tracker};
-    for (size_t source : resetExtraSources) {
-      if (sourceWeight(source)->matchesAllDocs()) continue;
-      DomainHandle set =
-          sources.resolve(*weights[source], segmentSourceUse(source), resetBase[segnum], &prepared[source]);
-      extraSets[segnum][source] = std::move(set).pinnedWith(planning.filterUses);
-    }
-  }
-
-  size_t variantCount = this->variantCount();
-  std::vector<std::vector<DomainHandle>> eligibility(inherited.size(),
-                                                     std::vector<DomainHandle>(variantCount));
-  for (size_t segnum = 0; segnum < inherited.size(); segnum++) {
-    for (size_t variant = 1; variant < variantCount; variant++) {
-      if (this->frame(variant) != DomainVariantPlan::Frame::RESET) {
-        continue;
-      }
-      std::vector<DomainHandle> parts;
-      for (size_t source : this->extraSources(variant)) {
-        if (!sourceWeight(source)->matchesAllDocs()) parts.push_back(extraSets[segnum][source]);
-      }
-      // Every effective extra is already restricted to resetBase.
-      if (parts.empty()) parts.push_back(resetBase[segnum]);
-      eligibility[segnum][variant] = production.composeResult(std::move(parts));
-    }
-  }
-
-  auto preparedVariants = this->prepareResetVariants(
-      prepared, eligibility, std::span<DocSet* const>(views.data(), views.size()), reader, fanout, warnings,
-      [&](size_t variant, size_t segnum) {
-        std::string detail =
-            "reset variant " + std::to_string(variant) + " segment " + std::to_string(segnum);
-        return production.reserveVariant(segnum, std::move(detail));
-      },
-      PreparedAccounting{production.tracker,
-          [&](auto charge) { preparedCharges.push_back(std::move(charge)); }}, finish);
-
-  std::vector<std::vector<DomainHandle>> produced;
-  produced.reserve(inherited.size());
-  for (size_t segnum = 0; segnum < inherited.size(); segnum++) {
-    auto& segment = reader.segments()[segnum];
-    auto releaseSegment = scope_guard([&]() noexcept {
-      for (const auto& source : prepared) production.release(source, segment);
-    });
-    auto reservation = reservations[segnum];
-    SegmentSources sources{reader, planning, segment, production.tracker};
-
-    auto materialize = [&](size_t source, DomainHandle base, Frame frame) {
-      if (this->sourceIsResetExtra(source) && base.get() == resetBase[segnum].get() &&
-          (frame == Frame::RESET || inheritedExtras.empty() || !inheritedExtras[source].weight)) {
-        return extraSets[segnum][source];
-      }
-      const auto& inputSource =
-          frame == Frame::INHERIT && !inheritedExtras.empty() && inheritedExtras[source].weight
-              ? inheritedExtras[source]
-              : prepared[source];
-      return sources.resolve(*weights[source], segmentSourceUse(source), std::move(base), &inputSource);
-    };
-
-    auto variants = composeVariants(
-        inherited[segnum], resetBase[segnum], materialize,
-        [&](auto parts) { return production.composeResult(std::move(parts)); },
-        preparedVariants.domains[segnum], preparedVariants.ready);
-    for (auto& domain : variants) {
-      domain = domain.isCharged() ? std::move(domain).chargedWith(reservation)
-                                  : std::move(domain).retainedWith(reservation);
-    }
-    produced.push_back(std::move(variants));
-  }
-
-  return produced;
+  return domains;
 }
 
 bool DomainVariantPlan::addChild(std::string_view key, std::function_ref<bool(size_t)> excluded,
@@ -329,6 +360,7 @@ bool DomainVariantPlan::addChild(std::string_view key, std::function_ref<bool(si
 
   Variant candidate;
   candidate.frame = frame;
+  candidate.bucketParentFilters = applyParentFilters && !bucketResetFilters.empty();
   candidate.included = std::move(included);
   if (frame == Frame::INHERIT) {
     candidate.inheritBase = internInheritBase(candidate.included);
@@ -347,7 +379,8 @@ bool DomainVariantPlan::addChild(std::string_view key, std::function_ref<bool(si
 
   auto found = std::find_if(variants.begin(), variants.end(), [&](const Variant& variant) {
     return variant.frame == candidate.frame && variant.included == candidate.included &&
-           variant.resetSource == candidate.resetSource && variant.extraSources == candidate.extraSources;
+           variant.resetSource == candidate.resetSource && variant.bucketParentFilters == candidate.bucketParentFilters &&
+           variant.extraSources == candidate.extraSources;
   });
   size_t variant;
   bool created = found == variants.end();
