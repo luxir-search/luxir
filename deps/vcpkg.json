@@ -17,6 +17,11 @@
       "name": "grpc",
       "features": ["codegen"]
     },
+    "openssl",
+    {
+      "name": "openssl-fips-provider",
+      "platform": "linux"
+    },
     "spdlog",
     "lz4",
     "zstd",

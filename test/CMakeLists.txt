@@ -8,6 +8,8 @@ find_package(benchmark REQUIRED)
 # without a manual reconfigure (otherwise new files link as undefined symbols).
 file(GLOB_RECURSE Test_SOURCES CONFIGURE_DEPENDS *.cpp *.h)
 list(FILTER Test_SOURCES EXCLUDE REGEX "/allocation_tests/")
+# FIPS mode is process-wide and one-way; it gets its own executable.
+list(FILTER Test_SOURCES EXCLUDE REGEX "/fips_tests/")
 # Plugin sources build into their own libraries (luxir_add_plugin), not luxir_test.
 list(FILTER Test_SOURCES EXCLUDE REGEX "/test/plugins/")
 
@@ -74,6 +76,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
   target_link_libraries(response_allocation_failure_test PRIVATE luxir_plugins luxir_lib GTest::gtest_main)
   target_link_options(response_allocation_failure_test PRIVATE
     -Wl,--wrap=_Znwm -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdlPvm)
+endif()
+
+# FIPS mode against the staged, validated provider (CMakeLists.txt,
+# luxir_fips_module). Skips itself where the provider is not built.
+add_executable(fips_mode_test fips_tests/FipsModeTest.cpp)
+target_include_directories(fips_mode_test PRIVATE .)
+target_link_libraries(fips_mode_test PRIVATE luxir_lib GTest::gtest_main)
+target_compile_definitions(fips_mode_test PRIVATE LUXIR_FIPS_STAGE_DIR="${CMAKE_BINARY_DIR}")
+if(TARGET luxir_fips_module)
+  add_dependencies(fips_mode_test luxir_fips_module)
 endif()
 
 set(LUXIR_TEST_X86 OFF)

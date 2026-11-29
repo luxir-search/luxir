@@ -11,6 +11,13 @@ credentials. Administration and snapshot routes may name another tenant under
 
 ## Endpoints
 
+Search, update, `GET /`, `/health`, the collection and tenant lists, and
+schema reads are on the data listener (port 9400). Collection create, rename,
+swap and delete, schema writes, `_stats`, `/metrics`, `_snapshot` and
+`/_replication` routes are on the admin listener (port 9402); the data
+listener answers them with 404 `wrong_listener`. See
+[Network ports and security](operations.md#network-ports-and-security).
+
 | Method and path | Purpose |
 |---|---|
 | `GET /` | Binary version, full source commit hash, and CPU target. |
@@ -299,8 +306,9 @@ warnings declared before a failure ride along with the error.
 
 ## Connection and security boundary
 
-HTTP/1.1 keep-alive and request streaming are supported. A configured nonzero
-HTTP port currently binds all interfaces, and the server has no TLS,
-authentication, authorization, CORS policy, or tenant permission layer. Do not
-expose it directly to an untrusted network. See
-[Operating Luxir](operations.md#network-ports-and-security).
+HTTP/1.1 keep-alive and request streaming are supported, over plain HTTP or
+HTTPS (`--tls.cert` and `--tls.key`; see [Security](security.md)). Listeners
+bind `127.0.0.1` unless `--server.host` and `--server.admin.host` say
+otherwise. The server has no authentication, authorization, CORS policy, or
+tenant permission layer. Do not expose it directly to an untrusted network.
+See [Operating Luxir](operations.md#network-ports-and-security).

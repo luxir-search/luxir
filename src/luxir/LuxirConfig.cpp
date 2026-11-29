@@ -121,11 +121,23 @@ void ReplicationConfig::validate() const {
   if (retry_ms < 1) throw std::invalid_argument("replication.retry-ms must be positive");
 }
 
+void TlsConfig::validate(const std::string& prefix, bool server) const {
+  if (cert.empty() != key.empty()) {
+    throw std::invalid_argument(prefix + ".cert and " + prefix + ".key must be set together");
+  }
+  if (server && cert.empty() && !ca.empty()) {
+    throw std::invalid_argument(prefix + ".client-ca needs " + prefix + ".cert and " + prefix + ".key");
+  }
+  if (min_version != "1.2" && min_version != "1.3") {
+    throw std::invalid_argument(prefix + ".min-version must be 1.2 or 1.3");
+  }
+}
+
 void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--node.id", node.id, "Node identity (default host:port, otherwise a random UUID)");
-  app.add_option("--replicate-from,--replication.source", replication.source, "Follow this HTTP source namespace");
+  app.add_option("--replicate-from,--replication.source", replication.source, "Follow this http:// or https:// source (its admin listener)");
   app.add_option("--replication.tenants", replication.tenants, "Comma-separated tenant subscription (empty follows all)");
-  app.add_option("--replication.peers", replication.peers, "Comma-separated http:// nodes serving file copies, tried before the source");
+  app.add_option("--replication.peers", replication.peers, "Comma-separated http:// or https:// nodes serving file copies, tried before the source");
   app.add_option("--replication.max-acknowledgments", replication.max_acknowledgments,
       "Node-wide follower/collection acknowledgment row budget")->default_val(replication.max_acknowledgments);
   app.add_option("--replication.downloads", replication.downloads, "Concurrent collection downloads per follower")->check(CLI::Range(1, 64));
@@ -155,6 +167,43 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::NonNegativeNumber)
       ->default_str("--indexing.max-request-body");
+
+  app.add_flag("--server.grpc.reflection", server.grpc.reflection,
+               "Serve the gRPC reflection service on the data and admin listeners");
+
+  app.add_option("--server.host", server.host,
+                 "Address the data listeners bind (0.0.0.0 for all interfaces)")
+      ->default_val(server.host);
+  app.add_option("--server.admin.host", server.admin.host,
+                 "Address the admin listeners bind (collection lifecycle, replication, snapshots, stats)")
+      ->default_val(server.admin.host);
+  app.add_option("--server.admin.http.port", server.admin.http_port,
+                 "Admin HTTP/JSON listen port (default: HTTP port + 2)");
+  app.add_option("--server.admin.grpc.port", server.admin.grpc_port,
+                 "Admin gRPC listen port (default: gRPC port + 2)");
+  app.add_flag("--server.admin.combined", server.admin.combined,
+               "Serve the admin surface on the data listeners instead of separate ones (development only)");
+
+  app.add_option("--tls.cert", server.tls.cert, "PEM certificate chain; enables TLS on every listener");
+  app.add_option("--tls.key", server.tls.key, "PEM private key for --tls.cert");
+  app.add_option("--tls.client-ca", server.tls.ca,
+                 "PEM CA bundle; when set, clients must present a certificate it signed (mutual TLS)");
+  app.add_option("--tls.min-version", server.tls.min_version, "Lowest TLS version accepted (1.2 or 1.3)")
+      ->default_val(server.tls.min_version);
+  app.add_option("--tls.ciphers", server.tls.ciphers, "TLS 1.2 cipher list (OpenSSL syntax)")
+      ->default_val(server.tls.ciphers);
+  app.add_option("--tls.ciphersuites", server.tls.ciphersuites, "TLS 1.3 cipher suites")
+      ->default_val(server.tls.ciphersuites);
+  app.add_option("--replication.tls.ca", replication.tls.ca,
+                 "PEM CA bundle that verifies https:// sources and peers (default: system trust store)");
+  app.add_option("--replication.tls.cert", replication.tls.cert, "PEM client certificate for https:// sources and peers");
+  app.add_option("--replication.tls.key", replication.tls.key, "PEM private key for --replication.tls.cert");
+
+  app.add_flag("--fips", fips.enabled,
+               "Load the OpenSSL FIPS provider and allow only FIPS-approved algorithms; fails startup if it cannot");
+  app.add_option("--fips.module-dir", fips.module_dir, "Directory holding the FIPS provider (fips.so)");
+  app.add_option("--fips.config", fips.config,
+                 "fipsmodule.cnf written by `openssl fipsinstall` for this host (default: <module-dir>/fipsmodule.cnf)");
 
   app.add_flag("--server.http.enabled,!--no-http", server.http.enabled, "Enable the HTTP/JSON server")
       ->default_val(server.http.enabled);
@@ -388,6 +437,12 @@ void LuxirConfig::normalize() {
 
   // Default the gRPC port to one past the HTTP port unless it was set explicitly.
   if (server.grpc.port < 0) server.grpc.port = server.http.port + 1;
+  // Each admin port sits two above its data port (9402, 9403 by default); an
+  // OS-assigned data port (0) makes its admin port OS-assigned too.
+  if (server.admin.http_port < 0) server.admin.http_port = server.http.port ? server.http.port + 2 : 0;
+  if (server.admin.grpc_port < 0) server.admin.grpc_port = server.grpc.port ? server.grpc.port + 2 : 0;
+  server.tls.validate("tls", true);
+  replication.tls.validate("replication.tls", false);
 
   if (store.backend == "ram" && store.data_dir != "luxir_data") {
     spdlog::warn("store.data-dir is ignored when store.backend=ram");

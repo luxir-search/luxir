@@ -36,12 +36,21 @@ namespace luxir {
 
 namespace {
 
-void setForceMergeError(UpdateMessage& origin, std::string_view detail) {
+// A classified cause keeps its kind, code and text. Otherwise the client
+// learns that its data commit succeeded and the merge did not publish, and the
+// cause, whose text can name paths, goes to the log only.
+void setForceMergeError(UpdateMessage& origin, std::string_view detail,
+                        const ErrorInfo* classified = nullptr) {
   std::string message =
-    "Data commit succeeded, but the merged layout was not durably published: ";
-  message.append(detail);
-  std::runtime_error error(message);
-  origin.result.setException(error);
+    "Data commit succeeded, but the merged layout was not durably published";
+  if (classified) {
+    message.append(": ").append(detail);
+    origin.result.setException(ApiError(classified->kind, classified->code, message));
+    return;
+  }
+  LOG_ERROR("{}: {}", message, detail);
+  message.append(" (see server log)");
+  origin.result.setException(ApiError(ErrorKind::INTERNAL, "merge_not_published", message));
 }
 
 void setException(ErrorHolder& result, const std::exception_ptr& failure) {
@@ -3224,6 +3233,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     failure.phase = phase;
     failure.exceptionType = typeid(e).name();
     failure.message = e.what();
+    if (const auto* api = dynamic_cast<const ApiError*>(&e); api && !api->redact) failure.classified = api->info();
     failure.outputPublished = outputPublished;
   } catch (...) {
     mergeFailed = true;
@@ -3292,7 +3302,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       detail.append(failure.phase);
       detail.append(": ");
       detail.append(failure.message);
-      setForceMergeError(*msg.forcedBy, detail);
+      setForceMergeError(*msg.forcedBy, detail, failure.classified ? &*failure.classified : nullptr);
     }
   } else if (!outputPublished) {
     try {
@@ -3326,7 +3336,9 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       detail.append(phase);
       detail.append(": ");
       detail.append(e.what());
-      setForceMergeError(*msg.forcedBy, detail);
+      std::optional<ErrorInfo> classified;
+      if (const auto* api = dynamic_cast<const ApiError*>(&e); api && !api->redact) classified = api->info();
+      setForceMergeError(*msg.forcedBy, detail, classified ? &*classified : nullptr);
     } else {
       msg.result.setException(e);
     }

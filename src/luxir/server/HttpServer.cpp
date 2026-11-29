@@ -65,6 +65,8 @@
 #include "luxir/util/Signal.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/util/ApiError.h"
+#include "luxir/server/Tls.h"
+#include "luxir/util/Fips.h"
 
 namespace luxir {
 
@@ -467,8 +469,10 @@ public:
   uint64_t waitDisconnectEpoch_ = 0;
 
   HttpSession(std::shared_ptr<HttpIoShard> shard, tcp::socket&& sock, LuxirNode& node,
-              std::shared_ptr<HttpSessionRegistry> registry, int64_t streamBufferBytes)
-    : shard_(std::move(shard)), stream_(std::move(sock)), node_(node), metrics(node.metrics), registry_(std::move(registry)),
+              std::shared_ptr<HttpSessionRegistry> registry, int64_t streamBufferBytes,
+              ListenerRole role = ListenerRole::ALL, std::shared_ptr<net::ssl::context> tls = {})
+    : shard_(std::move(shard)), tls_(std::move(tls)), stream_(std::move(sock), tls_.get()), role_(role),
+      node_(node), metrics(node.metrics), registry_(std::move(registry)),
       highWater_(streamBufferBytes), lowWater_(streamBufferBytes / 2) {
       metrics->httpConnections.fetch_add(1, std::memory_order_relaxed);
     }
@@ -672,6 +676,8 @@ private:
     // is a malformed URL, not a request for the default collection (which is the
     // omitted body field), so dispatch rejects it before any handler resolves it.
     bool emptyCollection = false;
+    // The path is a route of the other listener (data vs admin); answered 404.
+    bool otherListener = false;
     bool prettyDefault = false;
     // Route::PLUGIN: the registered routes for the path and its captures.
     std::optional<HttpRouteRegistry::Match> plugin;
@@ -708,7 +714,10 @@ private:
   // The last session ref can drop on an arena or control thread after shutdown has
   // joined. Declared first so the shard is destroyed after stream_.
   std::shared_ptr<HttpIoShard> shard_;
-  beast::tcp_stream stream_;
+  // The listener's TLS context, if any; outlives the stream that uses it.
+  std::shared_ptr<net::ssl::context> tls_;
+  HttpStream stream_;
+  ListenerRole role_;
   LuxirNode& node_;
   // Session destruction can lag server shutdown on an arena or control thread.
   std::shared_ptr<Metrics> metrics;
@@ -945,6 +954,10 @@ private:
     if (const std::string* id = findParam(params, "request_id")) requestId_ = *id;
 
     route_ = matchRoute(target);
+    if (!listenerServes(route_, parser_->get().method())) {
+      route_ = RouteMatch{};
+      route_.otherListener = true;
+    }
     startRequestMetric();
     // The request's scope is settled with its route, before the buffered and
     // streaming paths split; nothing carries over from an earlier request.
@@ -992,7 +1005,7 @@ private:
       const RouteMatch& match = route_;
       keepAlive_ = false;
       if (match.route == Route::NONE) {
-        respondError(ErrorInfo::of(ErrorKind::NOT_FOUND, "no such route: " + std::string(target)));
+        respondError(noRouteError(target));
       } else if (match.emptyCollection) {
         respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, "collection name is empty"));
       } else if (!methodAllowed(match.allow, parser_->get().method())) {
@@ -1535,6 +1548,44 @@ private:
     return m;
   }
 
+  // Whether this connection's listener serves the matched route for `method`.
+  // Lifecycle, schema writes, stats, metrics, replication and snapshots are
+  // admin routes; search and update are data routes; the read-only listings
+  // and health are on both.
+  bool listenerServes(const RouteMatch& m, http::verb method) const {
+    if (role_ == ListenerRole::ALL) return true;
+    bool admin = true;
+    switch (m.route) {
+      case Route::NONE: case Route::BUILD_INFO: case Route::HEALTH:
+      case Route::TENANT_LIST: case Route::COLLECTION_LIST:
+        return true;
+      case Route::SEARCH: case Route::UPDATE:
+        admin = false;
+        break;
+      case Route::SCHEMA:
+        if (method == http::verb::get || method == http::verb::head) return true;
+        break;
+      case Route::PLUGIN:
+        admin = false;
+        for (const auto* candidate : m.plugin->routes) {
+          if (candidate->method == http::to_string(method)) admin = candidate->admin;
+        }
+        break;
+      default:
+        break;
+    }
+    return admin ? servesAdmin(role_) : servesData(role_);
+  }
+
+  ErrorInfo noRouteError(std::string_view target) const {
+    if (route_.otherListener) {
+      return {ErrorKind::NOT_FOUND, "wrong_listener",
+              std::string(target) + " is served on the " +
+                  (role_ == ListenerRole::DATA ? "admin" : "data") + " listener"};
+    }
+    return ErrorInfo::of(ErrorKind::NOT_FOUND, "no such route: " + std::string(target));
+  }
+
   static bool methodAllowed(std::string_view allow, http::verb method) {
     std::string_view name = http::to_string(method);
     while (!allow.empty()) {
@@ -1557,7 +1608,7 @@ private:
 
     const RouteMatch& match = route_;
     if (match.route == Route::NONE) {
-      respondError(ErrorInfo::of(ErrorKind::NOT_FOUND, "no such route: " + std::string(target)));
+      respondError(noRouteError(target));
       return;
     }
     if (match.emptyCollection) {
@@ -1599,6 +1650,7 @@ private:
         json.string("cpu_target", build.cpuTarget);
         json.string("faiss_simd", kernelInfo().faissSimd);
         json.string("blas_core", kernelInfo().blasCore);
+        json.raw("fips", fipsEnabled() ? "true" : "false");
         respondJson(http::status::ok, json.finish());
         break;
       }
@@ -4187,8 +4239,26 @@ void HttpSession::run() {
       reg->sessions.erase(it);
     };
   }
-  net::post(stream_.get_executor(),
-      beast::bind_front_handler(&HttpSession::doRead, shared_from_this()));
+  if (!stream_.isTls()) {
+    net::post(stream_.get_executor(),
+        beast::bind_front_handler(&HttpSession::doRead, shared_from_this()));
+    return;
+  }
+  // A client that connects and never finishes the handshake must not hold the
+  // connection open; the request reads that follow set no deadline of their own.
+  stream_.expires_after(std::chrono::seconds(30));
+  net::post(stream_.get_executor(), [self = shared_from_this()] {
+    self->stream_.async_server_handshake([self](beast::error_code ec) {
+      self->stream_.expires_never();
+      if (ec) {
+        LOG_DEBUG("http TLS handshake failed: {}", ec.message());
+        beast::error_code ignored;
+        self->stream_.socket().close(ignored);
+        return;
+      }
+      self->doRead();
+    });
+  });
 }
 
 SearchRequest::ReplyStatus HttpSearchRequest::reply(SearchResponse& response) {
@@ -4341,7 +4411,6 @@ void HttpServer::start() {
   if (started) return;
   shutdownRequested.store(false, std::memory_order_release);
 
-  std::string host = requestedPort == 0 ? "127.0.0.1" : "0.0.0.0";
   tcp::endpoint ep(net::ip::make_address(host), (unsigned short)requestedPort);
 
   registry = std::make_shared<HttpSessionRegistry>();
@@ -4358,8 +4427,12 @@ void HttpServer::start() {
   port_ = acceptor->local_endpoint().port();
 
   doAccept();
-  replicationTimer.emplace(acceptIoc);
-  armReplicationExpiry();
+  // Snapshot pins are taken through the replication routes, so only a listener
+  // that serves them expires them.
+  if (servesAdmin(role)) {
+    replicationTimer.emplace(acceptIoc);
+    armReplicationExpiry();
+  }
 
   // Shard threads spawn on first connection assignment. Shard 0 stays warm
   // after that first use; other shards exit after their independent idle
@@ -4369,7 +4442,7 @@ void HttpServer::start() {
     acceptIoc.run();
   });
   started = true;
-  LOG_INFO("HTTP server listening on {}:{}", host, port_);
+  LOG_INFO("HTTP server listening on {}:{} ({}{})", host, port_, listenerRoleName(role), tls ? ", TLS" : "");
 }
 
 void HttpServer::armReplicationExpiry() {
@@ -4482,7 +4555,7 @@ void HttpServer::doAccept() {
           beast::error_code nde;
           sock.set_option(tcp::no_delay(true), nde);
           std::make_shared<HttpSession>(shard, std::move(sock), node, registry,
-                                        streamBufferBytes_)->run();
+                                        streamBufferBytes_, role, tls)->run();
         }
         if (acceptor && acceptor->is_open()) doAccept();
       });

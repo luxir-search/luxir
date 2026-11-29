@@ -1631,7 +1631,9 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
   boost::unordered_flat_set<std::string_view, PackedTermHash, PackedTermEqual> extraNames;
   for (const auto& extra : extraColumns) {
     if (!extraNames.insert(extra.name).second) {
-      throw std::logic_error("Duplicate extra column '" + std::string(extra.name) + "'; extra column names must be unique");
+      // A plugin's columns collide: a server-side bug, not the client's.
+      throw ApiError(ErrorKind::INTERNAL, "internal",
+                     "Duplicate extra column '" + std::string(extra.name) + "'; extra column names must be unique");
     }
   }
   // The emitter synthesizes scores; retrieval also exposes virtual versions.

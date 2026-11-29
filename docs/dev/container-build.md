@@ -67,6 +67,10 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
 ./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 build/container-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+
+./tools/dev-container cmake --preset container-ubsan
+./tools/dev-container cmake --build --preset container-ubsan
+./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 build/container-ubsan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
 ```
 
 The compile job limit accounts for physical cores, container CPU and memory

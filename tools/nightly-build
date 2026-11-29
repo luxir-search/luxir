@@ -16,7 +16,7 @@ case "$(uname -s)/$(uname -m)/$preset" in
     ;;
   Linux/*/container-*)
     case "$preset" in
-      container-release|container-release-v3|container-release-v4|container-debug|container-asan) ;;
+      container-release|container-release-v3|container-release-v4|container-debug|container-asan|container-ubsan) ;;
       *) exit 2 ;;
     esac
     case "$(uname -m)" in

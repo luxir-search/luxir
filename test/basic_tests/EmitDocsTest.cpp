@@ -185,7 +185,7 @@ TEST_F(EmitDocsTest, invalidExtraNamesFailBeforeEmission) {
   };
   ExtraColumn extra{"_rank", [](int64_t, api::Val& out, std::pmr::memory_resource&) { out.kind = (int64_t)1; }};
   ExtraColumn duplicates[] = {extra, extra};
-  EXPECT_THROW(emit(duplicates), std::logic_error);
+  EXPECT_THROW(emit(duplicates), ApiError);
   for (auto name : {"_score_", "_version_"}) {
     extra.name = name;
     EXPECT_THROW(emit(std::span<const ExtraColumn>(&extra, 1)), RequestError);

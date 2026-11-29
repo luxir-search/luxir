@@ -9,6 +9,7 @@
 #include "luxir/store/CheckedDirFactory.h"
 #include "luxir/store/CorruptionMarker.h"
 #include "luxir/store/FileVerifier.h"
+#include "luxir/store/IndexFormat.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/util/Signal.h"
@@ -492,8 +493,18 @@ void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collecti
     failed(e.what());
     throw;
   } catch (const std::exception& e) {
+    // The reason is client-visible. Checksum, verification and format
+    // failures name only files and versions, and an ApiError names itself
+    // unless marked redact; anything else can carry paths or OS errors, so
+    // its detail stays in the log.
     LOG_ERROR("Failed to load collection '{}': {}", row.id.label(), e.what());
-    failed("failed to load: " + std::string(e.what()));
+    const auto* api = dynamic_cast<const ApiError*>(&e);
+    bool describable = dynamic_cast<const ChecksumMismatchError*>(&e) != nullptr ||
+                       dynamic_cast<const FileVerifyError*>(&e) != nullptr ||
+                       dynamic_cast<const IndexFormatError*>(&e) != nullptr ||
+                       (api != nullptr && !api->redact);
+    failed(describable ? "failed to load: " + std::string(e.what())
+                       : std::string("failed to load (see server log)"));
     throw;
   }
 }
@@ -602,7 +613,8 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
           storage.removeIncarnation(reserved);
         }
       } catch (const std::exception& e) {
-        failed = Collection::placeholder(key, "create failed and cleanup failed: " + std::string(e.what()));
+        LOG_ERROR("collection '{}': create failed and cleanup failed: {}", key.label(), e.what());
+        failed = Collection::placeholder(key, "create failed and cleanup failed (see server log)");
       } catch (...) {
         failed = Collection::placeholder(key, "create failed and cleanup failed: unknown non-standard exception");
       }
@@ -655,7 +667,8 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
     }
     storage.remove(key.name);
   } catch (const std::exception& e) {
-    fail(e.what());
+    LOG_ERROR("collection '{}': delete failed: {}", key.label(), e.what());
+    fail("see server log");
     throw;
   } catch (...) {
     fail("unknown non-standard exception");

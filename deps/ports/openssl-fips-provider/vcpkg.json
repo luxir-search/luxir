@@ -1,0 +1,8 @@
+{
+  "name": "openssl-fips-provider",
+  "version": "3.5.9",
+  "description": "The OpenSSL FIPS provider (fips.so) built from the FIPS 140-3 validated OpenSSL 3.5.9 source release, plus that release's openssl app for fipsinstall",
+  "homepage": "https://openssl-library.org/source/",
+  "license": "Apache-2.0",
+  "supports": "linux"
+}

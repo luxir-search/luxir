@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/store/FileVerifier.h"
+#include "luxir/util/log.h"
 #include <format>
 #include <oneapi/tbb/parallel_for.h>
 
@@ -21,8 +22,16 @@ void FileVerification::open(Directory& dir, std::span<const FileDescriptor> file
     if (!full && !direct) continue;
     std::shared_ptr<ChecksumReader> reader;
     try { reader = dir.openChecksum(file.name, direct); }
-    catch (const FileEIOError& e) { throw ChecksumMismatchError("unreadable file: " + file.name + ": " + e.what()); }
-    catch (const std::exception& e) { throw std::runtime_error("could not verify file: " + file.name + ": " + e.what()); }
+    catch (const FileEIOError& e) {
+      // The problem names the file only: it becomes a client-visible reason,
+      // and the I/O error's text carries the full path.
+      LOG_WARN("unreadable file {}: {}", file.name, e.what());
+      throw ChecksumMismatchError("unreadable file: " + file.name);
+    }
+    catch (const std::exception& e) {
+      LOG_WARN("could not verify file {}: {}", file.name, e.what());
+      throw FileVerifyError("could not verify file: " + file.name);
+    }
     if (!reader) throw ChecksumMismatchError("missing file: " + file.name);
     items.push_back({file, std::move(reader), {}, false});
   }
@@ -37,7 +46,8 @@ void FileVerification::run() {
       item.problem = checksumMismatch(item.file, item.reader->checksum());
       item.corrupt = !item.problem.empty();
     } catch (const FileEIOError& e) {
-      item.problem = "unreadable file: " + item.file.name + ": " + e.what();
+      LOG_WARN("unreadable file {}: {}", item.file.name, e.what());
+      item.problem = "unreadable file: " + item.file.name;
       item.corrupt = true;
     } catch (const std::exception& e) {
       item.problem = "could not verify file: " + item.file.name + ": " + e.what();

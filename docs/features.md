@@ -426,14 +426,17 @@ Anywhere a query goes, it can be a structured object or an expression string.
   state, and opt-in collection state (documents, segments, bytes, merges,
   inverters, cache counters, per-collection search and ingest activity) and
   process, host and cgroup statistics.
-- No built-in authentication or TLS yet: run the server inside your own
-  network boundary.
+- TLS and mutual TLS on every listener and between replication nodes, an
+  optional FIPS mode on the validated OpenSSL FIPS provider, loopback-only
+  listeners by default, and administration on its own ports. There is no
+  built-in authentication: run the server inside your own network boundary.
+  See [Security](guide/security.md).
 
 ## Status
 
 Luxir is pre-1.0 and moving fast; interfaces can change without
-back-compat. It is a single-node engine with no replication, distributed
-query execution, authentication, or TLS. Benchmark results are not yet
+back-compat. It is a single-node engine with no distributed query
+execution or authentication. Benchmark results are not yet
 published. This page lists shipped
 capabilities; the [operations guide](guide/operations.md) states the
 deployment boundary and the current limitations.

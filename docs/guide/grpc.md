@@ -16,8 +16,12 @@ types share one namespace (for example, `luxir.SearchRequest`).
 For how `SearchRequest`, `SearchOp`, and `Query` fit together, see
 [Queries and search operations](searching.md#queries-and-search-operations).
 
-The default gRPC port is one greater than the HTTP port: `9401` when HTTP uses
-`9400`. Override it with `--server.grpc.port`.
+The data listener is one greater than the HTTP port: `9401` when HTTP uses
+`9400`. It serves `Indexer`, `Searcher` and `Admin/GetSchema`. The rest of
+`luxir.Admin` is on the admin listener, `9403` by default; the data listener
+answers it with `UNIMPLEMENTED`. Override the ports with `--server.grpc.port`
+and `--server.admin.grpc.port`. With `--tls.cert` both listeners require TLS;
+see [Security](security.md).
 
 ## Services
 
@@ -32,8 +36,8 @@ The default gRPC port is one greater than the HTTP port: `9401` when HTTP uses
 | [`luxir.Admin/DeleteCollection`](../reference/protobuf.md#method-luxir.admin.deletecollection) | unary | Delete a collection and its stored data. |
 | [`luxir.Admin/Stats`](../reference/protobuf.md#method-luxir.admin.stats) | unary | Read node, tenant or collection statistics (the structured form of HTTP `_stats`). |
 
-The server also registers the standard gRPC health service and descriptor
-reflection. Luxir implements the application services through gRPC's generic
+The server also registers the standard gRPC health service, and descriptor
+reflection when started with `--server.grpc.reflection`. Luxir implements the application services through gRPC's generic
 byte transport, so the stock reflection plugin can resolve known symbols but
 does not currently enumerate those services in `ListServices`. Ask for a known
 symbol directly when using a reflection client.
@@ -55,7 +59,8 @@ protoc -I protos \
 Use the equivalent `grpc_tools.protoc`, Gradle, Go, Rust, or other language
 plugin for your client. Luxir does not yet publish packaged generated clients.
 
-Reflection can inspect a known service without local proto files:
+With `--server.grpc.reflection`, a reflection client can inspect a known
+service without local proto files:
 
 ```bash
 grpcurl -plaintext localhost:9401 describe luxir.Searcher

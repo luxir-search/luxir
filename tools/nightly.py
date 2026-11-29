@@ -56,7 +56,7 @@ def split_leg(leg):
     arch, preset = leg.split("/", 1)
     allowed = {
         "linux-amd64": ("container-release", "container-release-v3", "container-release-v4",
-                        "container-debug", "container-asan"),
+                        "container-debug", "container-asan", "container-ubsan"),
         "linux-arm64": ("container-release",),
         "macos-arm64": ("macos-release",),
     }
@@ -141,6 +141,7 @@ def test(preset, output, builder):
             env = dict(os.environ)
             if architecture(tier).platform == "linux":
                 env["ASAN_OPTIONS"] = "detect_leaks=1:allow_addr2line=1"
+                env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
             else:
                 env.pop("ASAN_OPTIONS", None)
             with logfile.open("w") as stream:

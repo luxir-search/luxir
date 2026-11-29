@@ -10,6 +10,12 @@ locations, browse `src/luxir/<area>/`.
 1. **Server Layer** (`src/luxir/server/`)
    - `GRPCServer`: Manages gRPC services and thread pool
    - `HttpServer`: JSON/HTTP API (Boost.Beast), including NDJSON streaming ingest
+   - `ListenerRole`: which half of the API a listener serves (data, admin, or both);
+     `luxir_main` starts a data and an admin listener per protocol
+   - `Tls`: TLS contexts for the HTTP listeners and the replication client, and
+     `HttpStream`, the plain-or-TLS stream a connection uses; the gRPC
+     listeners build their credentials from the same `TlsConfig`; `util/Fips`
+     loads the validated OpenSSL FIPS provider for `--fips` before anything uses OpenSSL
    - `LuxirNode`: Central coordinator wiring collections and services; owns the search
      arena (`getTaskArena`), the index arena (`getIndexArena`) and the control executor
    - `ControlExecutor`: Dedicated threads, outside the TBB worker pool, for administration,

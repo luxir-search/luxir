@@ -73,6 +73,8 @@ state, and commits are crash-safe on immutable segments.
 
 17. [Index replication](guide/replication.md) - following a source, discovery,
     pinned snapshots, resumable downloads, and installation status.
+18. [Security](guide/security.md) - data and admin listeners, TLS and mutual
+    TLS, replication over TLS, FIPS mode, and error redaction.
 
 ## Reference
 
@@ -93,6 +95,8 @@ state, and commits are crash-safe on immutable segments.
   flow.
 - [Build setup](dev/build-setup.md) covers toolchains, dependencies, presets,
   and runtime time-zone data.
+- [Fuzzing](dev/fuzzing.md) covers the fuzz targets, their corpora, and the
+  libFuzzer preset.
 - [Container build](dev/container-build.md) provides the shared Ubuntu 22.04
   compiler and dependency environment, including ASan.
 - [Vector comparison](dev/vector-comparison.md) explains dependency images and

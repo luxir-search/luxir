@@ -24,8 +24,11 @@ if(DEFINED LUXIR_NATIVE_DEPS AND NOT DEFINED VCPKG_TARGET_TRIPLET)
   elseif(LUXIR_NATIVE_DEPS STREQUAL "native-asan")
     set(_luxir_host_triplet ${_luxir_triplet}-host)
     string(APPEND _luxir_triplet -asan)
+  elseif(LUXIR_NATIVE_DEPS STREQUAL "clang-asan")
+    set(_luxir_host_triplet ${_luxir_triplet}-host)
+    set(_luxir_triplet x64-linux-luxir-clang-asan)
   else()
-    message(FATAL_ERROR "LUXIR_NATIVE_DEPS must be native or native-asan")
+    message(FATAL_ERROR "LUXIR_NATIVE_DEPS must be native, native-asan or clang-asan")
   endif()
   set(VCPKG_TARGET_TRIPLET ${_luxir_triplet} CACHE STRING "")
   set(VCPKG_HOST_TRIPLET ${_luxir_host_triplet} CACHE STRING "")
@@ -350,6 +353,9 @@ endif()
 # luxir_lib now that myproto is gone; they used to arrive transitively via myproto.
 find_package(Protobuf CONFIG REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+# TLS on the HTTP listeners and the replication client, and FIPS mode, use
+# OpenSSL directly (gRPC links the same static libssl/libcrypto).
+find_package(OpenSSL REQUIRED)
 find_package(absl CONFIG REQUIRED)
 if(LUXIR_JEMALLOC)
   # The vcpkg port installs a static archive and pkg-config metadata only.
@@ -511,6 +517,21 @@ target_precompile_headers(luxir_lib PRIVATE
 # hpp luxir::proto is underway (big-bang). protos/ uses hpp_proto_generate().
 include(cmake/hpp_proto.cmake)
 
+# The validated OpenSSL FIPS provider (deps/ports/openssl-fips-provider), laid
+# out beside the binaries the way --fips looks for it by default:
+# bin/luxir, lib/ossl-modules/fips.so, and the same release's openssl program
+# for fipsinstall under tools/openssl-fips-provider.
+set(LUXIR_FIPS_MODULE "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib/ossl-modules/fips.so")
+set(LUXIR_FIPS_TOOLS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/openssl-fips-provider")
+if(EXISTS "${LUXIR_FIPS_MODULE}")
+  add_custom_target(luxir_fips_module ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LUXIR_FIPS_MODULE}"
+            "${CMAKE_BINARY_DIR}/lib/ossl-modules/fips.so"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${LUXIR_FIPS_TOOLS}"
+            "${CMAKE_BINARY_DIR}/tools/openssl-fips-provider"
+    COMMENT "Staging the OpenSSL FIPS provider")
+endif()
+
 add_subdirectory(protos)
 add_subdirectory(test)
 
@@ -592,6 +613,7 @@ target_link_libraries(luxir_lib PRIVATE fastpfor)
 target_link_libraries(luxir_lib PUBLIC luxir_proto_concrete)
 target_link_libraries(luxir_lib PUBLIC protobuf::libprotobuf)
 target_link_libraries(luxir_lib PUBLIC gRPC::grpc++ gRPC::grpc++_reflection)
+target_link_libraries(luxir_lib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 # IANA zones decode from the system's compiled TZif files (DateTime.cpp).
 target_link_libraries(luxir_lib PRIVATE absl::time)
 # log.h is included by tests and other dependents; propagate spdlog's compiled
@@ -615,6 +637,13 @@ target_link_libraries(luxir_lib PRIVATE uni_algo)
 # (cached per build dir, so a bench build dir sets it once). Targets the file
 # adds should be EXCLUDE_FROM_ALL and built by name, so enabling it costs an
 # ordinary build nothing.
+# Fuzz targets (fuzz/).  Every build gets the corpus replay runners
+# (bin/fuzz_*_replay), which need no fuzzing engine and run under any sanitizer
+# preset; LUXIR_FUZZ (the clang-fuzz preset) adds the libFuzzer binaries.
+option(LUXIR_FUZZ "Build libFuzzer targets (clang only)" OFF)
+
+add_subdirectory(fuzz)
+
 option(LUXIR_LOCAL_TARGETS "Include the untracked LocalTargets.cmake" OFF)
 if(LUXIR_LOCAL_TARGETS)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LocalTargets.cmake")
