@@ -644,9 +644,9 @@ TEST_F(TermsDictTest, PostingsStreamsAreAcquiredOnDemand) {
   EXPECT_EQ(1, common.nextDoc());
   EXPECT_EQ(DocsEnumMeta::END, common.nextDoc());
   expectStreams(true, true);
-  auto submissions = counters->totalSubmissions();
+  auto checks = counters->totalChecks();
   terms.postingsState();
-  EXPECT_EQ(submissions, counters->totalSubmissions());
+  EXPECT_EQ(checks, counters->totalChecks());
 }
 
 TEST_F(TermsDictTest, RunChangesLeavePostingsStreamsLazy) {

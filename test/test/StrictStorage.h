@@ -20,28 +20,11 @@ enum class StrictWholeFiles { COUNT, DENY };
 class StrictStorageCounters {
 public:
   struct FileStats {
-    uint64_t acquires = 0;
-    uint64_t metadataAcquires = 0;
-    uint64_t acquiredBytes = 0;
     uint64_t wholeFileAccesses = 0;
     uint64_t sizeRequests = 0;  // InputFile::size() calls on files opened without a size.
     uint64_t checks = 0;  // Logical scope asks, including resident pins and advisory ranges.
-    // A submission is one single acquire or one batch, whatever its size,
-    // numbered in issue order across all files. These legacy counters describe
-    // logical asks, not the reference engine's physical source submissions.
-    uint64_t batches = 0;
-    uint64_t submissions = 0;
-    uint64_t firstSubmission = 0;
-    uint64_t lastSubmission = 0;
     std::set<std::pair<uint64_t, uint64_t>> parts;
     std::set<std::pair<uint64_t, uint64_t>> metadataParts;
-  };
-
-  struct LiveStats {
-    uint64_t holds = 0;
-    uint64_t bytes = 0;
-    uint64_t peakHolds = 0;
-    uint64_t peakBytes = 0;
   };
 
 private:
@@ -50,8 +33,6 @@ private:
   std::shared_ptr<StrictReadObserver> observer;
   mutable std::mutex mutex;
   std::map<std::string, FileStats, std::less<>> files;
-  LiveStats live;
-  uint64_t submissions = 0;
   uint64_t checks = 0;
   std::atomic<uint64_t> injectedFailures{0};
 
@@ -63,12 +44,10 @@ public:
   void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
-  LiveStats liveStats() const;
-  uint64_t totalSubmissions() const;
   uint64_t totalChecks() const;
   void logSummary() const;
 
-  // The next `count` legacy rounds or scope checks throw
+  // The next `count` scope checks throw
   // FileIOException instead of reaching the delegate, as a failed request would.
   void failNextRounds(uint64_t count) { injectedFailures.store(count); }
   bool takeInjectedFailure() noexcept {
@@ -79,10 +58,7 @@ public:
 
   void wholeFile(std::string_view name);
   void sizeRequested(std::string_view name);
-  void submitted(std::string_view name, bool batch);
-  void acquired(std::string_view name, ByteRange range);
   void checked(std::string_view name, ReadExtent extent, bool metadata);
-  void released(uint64_t length) noexcept;
 };
 
 class StrictDirectory : public DelegatingDirectory {

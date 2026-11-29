@@ -53,18 +53,18 @@ locations, browse `src/luxir/<area>/`.
      read source; wildcard discovery returns logical primaries only
 
 3. **Segment Reading** (`src/luxir/reader/`)
-   - `SegmentCore` owns a segment bundle's open files, retained byte ranges, root
+   - `SegmentCore` owns a segment bundle's open files and catalog scope, root
      VersionRuns and ownership shapes, shared across snapshots and with the writer.
-     A manifest open reads only file headers and the catalog; version runs and
-     shapes are built on first use and a failed build is retried by the next use.
-     `slice()` acquires
-     parts from the files, `acquireSlices()` acquires them ahead in one batch per
-     file, and both retain holds that need release until the core closes. File 0's
+     A manifest open reads headers and catalogs in one transient round. Version
+     runs and shapes build on first use with their own persistent scopes; failed
+     builds publish nothing. `slice()` returns direct views or pins typed parts
+     in the bound request/operation scope. `adjacentSlices()` combines adjacent
+     parts in one direct check or one round for cached misses. File 0's
      catalog indexes field records by row-space path (root is the empty path) and
      field name. Each space has a `PostingsReader` with its own row count and
      immutable, on-demand record cache. Records contain counts, bounds and data
      slices. Numeric leaf metadata and stored metadata are opened and cached
-     separately. Codec cursors borrow the space reader and its acquired bytes.
+     separately. Codec cursors borrow the space reader and scoped byte views.
      Opens from a manifest check the catalog against the manifest's xxh3 first;
      invalid segment bytes throw `SegmentCorruptError`, an internal `ApiError`
    - `IdFilter`: the root id field's FILTER part, a membership filter over its
@@ -194,11 +194,11 @@ locations, browse `src/luxir/<area>/`.
 7. **Storage** (`src/luxir/store/`)
    - `Directory`: abstract storage interface. Implementations: `RAMDir` (in-memory, used by tests),
      `FSDirectory` (on-disk, mmap reads), `CheckedDirectory` (validation wrapper)
-   - `InputFile`: acquires file ranges as `HeldRange` objects, one at a time or in a
-     completion-based batch (`acquireBatch`; `AcquireJoin` waits on batches across
-     files). RAM and mmap supply views valid for the file's lifetime. Each `ByteRange`
-     carries a `ReadClass` (`METADATA` or `DATA`), and `Directory::openFile` takes
-     `OpenOptions` (`expectSynced`, and the size a manifest records)
+   - `InputFile`: direct RAM/mmap or cached file image. `ReadPart` names a typed
+     extent; `ReadScope` retains coverage and `ReadRound` batches required and
+     advisory reads across files. `ReadView` is a non-owning span. Backends expose
+     positional `ReadSource` operations through `Directory::openSource`; opening
+     images and sources accepts `OpenOptions` (`expectSynced` and a size hint).
    - `InputStream` / `OutputStream`: codec I/O primitives. The catalog and record
      codecs validate directory entries, field offsets and data slices within their input ranges
    - `IndexFormat`: the on-disk format version, recorded in each manifest and in every data

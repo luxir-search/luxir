@@ -6,11 +6,7 @@
 #include "luxir/store/cache/RangeCache.h"
 
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <format>
-#include <new>
 #include <stdexcept>
 
 #include "LuxirTest.h"
@@ -106,35 +102,22 @@ StrictStorageCounters::FileStats StrictStorageCounters::fileStats(std::string_vi
   return it == files.end() ? FileStats{} : it->second;
 }
 
-uint64_t StrictStorageCounters::totalSubmissions() const {
-  std::lock_guard lock(mutex);
-  return submissions;
-}
-
 uint64_t StrictStorageCounters::totalChecks() const {
   std::lock_guard lock(mutex);
   return checks;
 }
 
-StrictStorageCounters::LiveStats StrictStorageCounters::liveStats() const {
-  std::lock_guard lock(mutex);
-  return live;
-}
-
 void StrictStorageCounters::logSummary() const {
   std::lock_guard lock(mutex);
-  uint64_t acquires = 0, metadata = 0, uniqueParts = 0, wholeFiles = 0, sizes = 0, batches = 0;
+  uint64_t uniqueParts = 0, metadataParts = 0, wholeFiles = 0, sizes = 0;
   for (const auto& [name, file] : files) {
-    acquires += file.acquires;
-    batches += file.batches;
-    metadata += file.metadataAcquires;
     uniqueParts += file.parts.size();
+    metadataParts += file.metadataParts.size();
     wholeFiles += file.wholeFileAccesses;
     sizes += file.sizeRequests;
   }
-  LOG_INFO("strict: acquires={} (metadata={}), submissions={} (batches={}), unique parts={}, peak live holds={}, "
-           "peak live bytes={}, whole-file accesses={}, size requests={}",
-           acquires, metadata, submissions, batches, uniqueParts, live.peakHolds, live.peakBytes, wholeFiles, sizes);
+  LOG_INFO("strict: checks={}, source reads={}, unique parts={} (metadata={}), whole-file accesses={}, size requests={}",
+           checks, sourceReads(), uniqueParts, metadataParts, wholeFiles, sizes);
 }
 
 StrictLayer::~StrictLayer() {
@@ -151,30 +134,6 @@ void StrictStorageCounters::sizeRequested(std::string_view name) {
   ++files[std::string(name)].sizeRequests;
 }
 
-void StrictStorageCounters::submitted(std::string_view name, bool batch) {
-  std::lock_guard lock(mutex);
-  auto& file = files[std::string(name)];
-  file.lastSubmission = ++submissions;
-  if (!file.submissions++) file.firstSubmission = submissions;
-  if (batch) ++file.batches;
-}
-
-void StrictStorageCounters::acquired(std::string_view name, ByteRange range) {
-  std::lock_guard lock(mutex);
-  auto& file = files[std::string(name)];
-  file.parts.emplace(range.offset, range.length);
-  ++file.acquires;
-  if (range.readClass == ReadClass::METADATA) {
-    file.metadataParts.emplace(range.offset, range.length);
-    ++file.metadataAcquires;
-  }
-  file.acquiredBytes += range.length;
-  ++live.holds;
-  live.bytes += range.length;
-  live.peakHolds = std::max(live.peakHolds, live.holds);
-  live.peakBytes = std::max(live.peakBytes, live.bytes);
-}
-
 void StrictStorageCounters::checked(std::string_view name, ReadExtent extent, bool metadata) {
   std::lock_guard lock(mutex);
   auto& file = files[std::string(name)];
@@ -184,24 +143,14 @@ void StrictStorageCounters::checked(std::string_view name, ReadExtent extent, bo
   if (metadata) file.metadataParts.emplace(extent.offset(), extent.length());
 }
 
-void StrictStorageCounters::released(uint64_t length) noexcept {
-  std::lock_guard lock(mutex);
-  --live.holds;
-  live.bytes -= length;
-}
-
 namespace {
 
-class StrictFileState : public HoldOwner {
-  struct Retained {
-    HeldRange hold;  // The bridge owns the scope; this wrapper counts legacy hold lifetimes only.
-  };
+class StrictFileState {
   std::shared_ptr<StrictStorageCounters> counters;
   std::string name;
   std::optional<uint64_t> segmentFile;  // The number of a base segment data file.
   bool denyWhole;
   bool sized;  // Opened with a size, so size() makes no request.
-  std::atomic<uint64_t> liveHolds{0};
   // Each part's class in this open file. Keyed per open file, not by name:
   // names repeat across incarnations, and every reader of one segment shares
   // its open files.
@@ -214,34 +163,21 @@ public:
       : counters(std::move(counters)), name(name), segmentFile(Manifest::segmentDataFileNumber(name)),
         denyWhole(mode == StrictWholeFiles::DENY && segmentFile), sized(sized) {}
 
-  // A hold must not outlive its InputFile: its release would run on freed state.
-  ~StrictFileState() {
-    if (auto live = liveHolds.load()) {
-      std::fprintf(stderr, "strict: %llu holds outlive their InputFile %s\n", (unsigned long long)live, name.c_str());
-      std::abort();
-    }
-  }
-
   void sizeRequested() {
     if (!sized) counters->sizeRequested(name);
   }
-  void submitted(bool batch) {
-    if (counters->takeInjectedFailure()) throw FileIOException("strict: injected acquire failure on " + name);
-    counters->submitted(name, batch);
-  }
-
   void checked(ReadExtent extent, bool metadata) {
     if (counters->takeInjectedFailure()) throw FileIOException("strict: injected scope failure on " + name);
     counters->checked(name, extent, metadata);
   }
 
   // A part's bytes are metadata or data whoever reads them, so a cache hint
-  // must not depend on which reader acquires the part first.
+  // must not depend on which reader pins the part first.
   void checkClass(uint64_t offset, uint64_t length, bool metadata) {
     std::lock_guard lock(classesMutex);
     auto [found, added] = classes.try_emplace({offset, length}, metadata);
     if (!added && found->second != metadata) {
-      throw std::logic_error(std::format("strict: {} [{}, +{}) acquired as both METADATA and DATA", name,
+      throw std::logic_error(std::format("strict: {} [{}, +{}) read as both METADATA and DATA", name,
                                          offset, length));
     }
   }
@@ -260,22 +196,6 @@ public:
     counters->wholeFile(name);
     if (denyWhole) throw FileIOException("strict: whole-file access to segment data file " + name);
   }
-
-  HeldRange retain(HeldRange source, ByteRange range) {
-    if (!range.length) return source;
-    auto retained = std::make_unique<Retained>(std::move(source));
-    counters->acquired(name, range);
-    liveHolds.fetch_add(1, std::memory_order_relaxed);
-    auto data = retained->hold.getData();
-    return {data, range.length, this, (uintptr_t)retained.release()};
-  }
-
-  void release(const HeldRange& hold) noexcept override {
-    delete (Retained*)hold.getToken();
-    counters->released(hold.getLength());
-    liveHolds.fetch_sub(1, std::memory_order_relaxed);
-  }
-
 };
 
 class StrictInputFile : public InputFile {
@@ -305,58 +225,6 @@ public:
     state->sizeRequested();
     return delegate->size();
   }
-  bool holdsFree() const override { return false; }
-
-  HeldRange acquire(ByteRange range) override {
-    auto fileSize = delegate->size();
-    checkRange(range, fileSize);
-    state->checkClass(range.offset, range.length, range.readClass == ReadClass::METADATA);
-    if (state->readsWholeFile(range.offset, range.length, fileSize)) state->wholeFile();
-    state->submitted(false);
-    auto source = delegate->acquire(range);
-    return state->retain(std::move(source), range);
-  }
-
-  // Logical checks precede chunk rounding, even on hits; successful bridge holds keep their scopes.
-  void acquireBatch(std::span<const ByteRange> ranges, AcquireDone done) noexcept override {
-    AcquireDone forward;
-    try {
-      auto fileSize = delegate->size();
-      for (auto range : ranges) {
-        checkRange(range, fileSize);
-        state->checkClass(range.offset, range.length, range.readClass == ReadClass::METADATA);
-        if (state->readsWholeFile(range.offset, range.length, fileSize)) state->wholeFile();
-      }
-      // Copies `done`, so it is still ours to fail if building `forward` throws.
-      forward = [state = state, requested = std::vector(ranges.begin(), ranges.end()), done](
-                    std::vector<HeldRange>&& delivered, std::exception_ptr failure) noexcept {
-        auto sources = std::move(delivered);
-        std::vector<HeldRange> holds;
-        if (!failure) {
-          try {
-            if (sources.size() != requested.size()) {
-              throw FileIOException("strict: batch returned the wrong number of holds");
-            }
-            holds.reserve(sources.size());
-            for (size_t i = 0; i < sources.size(); ++i) {
-              holds.push_back(state->retain(std::move(sources[i]), requested[i]));
-            }
-          } catch (...) {
-            holds.clear();
-            failure = std::current_exception();
-          }
-        }
-        sources.clear();
-        done(std::move(holds), std::move(failure));
-      };
-      state->submitted(true);
-    } catch (...) {
-      done({}, std::current_exception());
-      return;
-    }
-    delegate->acquireBatch(ranges, std::move(forward));
-  }
-
 };
 
 class StrictChecksumReader : public ChecksumReader {

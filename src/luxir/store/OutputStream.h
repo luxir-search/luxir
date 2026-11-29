@@ -11,6 +11,7 @@
 #include <xxhash.h>
 
 #include "InputFile.h"
+#include "InputStream.h"
 
 namespace luxir {
 

@@ -7,11 +7,10 @@
 #include "CacheCore.h"
 #include "ReadScope.h"
 
-namespace luxir::read_detail {
+namespace luxir {
 
-// Shared implementation for public scopes and the temporary legacy bridge's operation scope.
-class ScopeState {
-public:
+// Lazily created cached ledgers shared by a scope's callers and its rounds.
+struct ReadScope::Impl {
   struct Entry {
     std::shared_ptr<cache::CacheCore> core;
     std::shared_ptr<cache::Ledger> ledger;
@@ -26,7 +25,7 @@ private:
   std::mutex mutex;
   std::list<Entry> engines;  // Stable entries survive concurrent insertion of another engine.
 public:
-  ScopeState(ReadRole role, std::shared_ptr<PinAccount> account) : role(role), account(std::move(account)) {}
+  Impl(ReadRole role, std::shared_ptr<PinAccount> account) : role(role), account(std::move(account)) {}
   Entry& get(const std::shared_ptr<cache::CacheCore>& core) {
     if (auto entry = first.load(std::memory_order_acquire); entry && entry->core == core) return *entry;
     std::lock_guard lock(mutex);
@@ -35,14 +34,6 @@ public:
     if (!first.load(std::memory_order_relaxed)) first.store(&entry, std::memory_order_release);
     return entry;
   }
-};
-
-} // namespace luxir::read_detail
-
-namespace luxir {
-
-struct ReadScope::Impl : read_detail::ScopeState {
-  using ScopeState::ScopeState;
   static Impl& ensure(ReadScope& scope) {
     auto result = scope.impl.load(std::memory_order_acquire);
     if (!result) {

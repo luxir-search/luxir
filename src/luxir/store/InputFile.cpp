@@ -1,7 +1,6 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "InputFile.h"
-#include "AcquireJoin.h"
 #include "RAMReadSource.h"
 
 namespace luxir {
@@ -36,21 +35,6 @@ void InputFile::copyImage(const InputFile& file) {
   directImage = file.directImage;
   imageCore = file.imageCore;
   imageState = file.imageState;
-}
-
-HeldRange InputFile::acquireLegacy(ByteRange range) {
-  checkRange(range, imageSize());
-  if (!range.length) return {};
-  auto holds = acquireAll(std::span(&range, 1));
-  return std::move(holds.front());
-}
-
-std::vector<HeldRange> InputFile::acquireAll(std::span<const ByteRange> ranges) {
-  std::vector<HeldRange> result;
-  AcquireJoin join;
-  join.acquire(*this, ranges, [&](std::vector<HeldRange>&& holds) { result = std::move(holds); });
-  join.wait();
-  return result;
 }
 
 std::unique_ptr<char[]> RAMInputFile::allocate(size_t size) {

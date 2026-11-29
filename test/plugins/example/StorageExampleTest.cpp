@@ -46,7 +46,7 @@ protected:
     req->schema = req->reader->schema();
     ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr));
 
-    auto asks = [&] { return counters->totalSubmissions() + counters->totalChecks(); };
+    auto asks = [&] { return counters->totalChecks(); };
     auto before = asks();
     auto* root = ProtobufSearchParser(*req).parse();
     EXPECT_EQ(before, asks());
@@ -180,7 +180,7 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
   // The open acquires the headers and the catalog, nothing it can build later.
   expectPart({{0, range.offset}, range.length}, true);
   check();
-  auto asks = [&] { return counters->totalSubmissions() + counters->totalChecks(); };
+  auto asks = [&] { return counters->totalChecks(); };
 
   for (auto field : {"freqs", "body_w"}) {
     const auto* record = postings.fieldInfo(field);
@@ -287,9 +287,6 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
       SCOPED_TRACE(name);
       auto after = index.counters.fileStats(name);
       auto& was = before.at(name);
-      uint64_t batches = after.batches - was.batches;
-      EXPECT_EQ(batches, after.submissions - was.submissions);
-      EXPECT_LE(batches, 3u);
       int i = std::string_view(field->dictionaryBounds()->lower).front() - '0';
       uint64_t expectedRanges = 0;
       auto expectPart = [&](field_parts::Slice part, bool metadataPart) {
@@ -309,13 +306,12 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
         expectPart(versions.at(name), true);
       }
       EXPECT_EQ(expectedRanges, after.parts.size() - was.parts.size());
-      EXPECT_EQ(0u, after.acquires - was.acquires);
       was = std::move(after);
     }
     updates.clear();
     for (int i = 0; i < targets; ++i) updates.push_back(flatdoc("id", std::to_string(i) + "z"));
     ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT, true).success);
-    for (const auto& [name, was] : before) EXPECT_EQ(was.submissions, index.counters.fileStats(name).submissions);
+    for (const auto& [name, was] : before) EXPECT_EQ(was.parts, index.counters.fileStats(name).parts);
     EXPECT_EQ(2 * count + 1, index.writer->snapshots.readers.getReader()->liveDocs());
   }
 }
@@ -384,7 +380,6 @@ TEST_F(StorageExampleTest, idLookupPrefetchMergedDuplicatePostings) {
   auto after = index.counters.fileStats(name);
   EXPECT_TRUE(after.parts.contains(range));
   EXPECT_FALSE(after.metadataParts.contains(range));
-  EXPECT_EQ(after.batches - before.batches, after.submissions - before.submissions);
   EXPECT_EQ((std::vector<std::string>{"dup", "keep"}), allIds(index.h));
 }
 
@@ -410,9 +405,7 @@ TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {
   ASSERT_TRUE(index.h.deleteById("b", UpdateMessage::COMMIT).success);
   auto after = index.counters.fileStats(live);
   EXPECT_EQ(before.checks + 2, after.checks); // Validate the file, then retain only the dense bitmap.
-  EXPECT_EQ(before.submissions, after.submissions);
-  EXPECT_EQ(before.batches, after.batches);
-  EXPECT_EQ(baseBefore.submissions, index.counters.fileStats(base).submissions);
+  EXPECT_EQ(baseBefore.parts, index.counters.fileStats(base).parts);
   EXPECT_EQ((std::vector<std::string>{"keep"}), allIds(index.h));
 }
 
@@ -448,7 +441,6 @@ TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
   ASSERT_EQ(3u, reader->segments().size());
   for (const auto& name : dataFiles) {
     auto stats = counters->fileStats(name);
-    EXPECT_EQ(0u, stats.batches) << name;
     EXPECT_TRUE(stats.metadataParts.contains({0, Postings::LUXIR_HEADER.size()})) << name;
   }
   for (const auto& segment : info->segments) {
@@ -459,14 +451,12 @@ TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
   // Each catalog is checked in the transient round and again for its persistent owner.
   auto checks = dataFiles.size() + 2 * info->segments.size();
   EXPECT_EQ(checks, counters->totalChecks());
-  EXPECT_EQ(0u, counters->totalSubmissions());
   reader->segments().front().segmentCore().versionRuns();
   EXPECT_EQ(checks + 1, counters->totalChecks());
 
   // A batch keeps its successful coverage in the operation, including overlapping asks.
   auto& core = reader->segments().front().postingsReader().core();
-  auto name = Postings::getIndexFileName(core.segmentName(), 0);
-  auto before = counters->fileStats(name);
+  auto sourceReads = counters->sourceReads();
   field_parts::Slice parts[] = {{{0, 0}, 2}, {{0, 2}, 3}, {{0, 0}, 2}};
   OperationReadScope reads;
   ReadRound round(reads.scope);
@@ -478,7 +468,7 @@ TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
   auto bytes = reads.scope.pin(core.part(parts[1], PartKind::HEADER).whole());
   EXPECT_EQ(Postings::LUXIR_HEADER.substr(2, 3), std::string_view(bytes.data(), bytes.size()));
   EXPECT_EQ(round.view(0).data(), reads.scope.pin(core.part(parts[2], PartKind::HEADER).whole()).data());
-  EXPECT_EQ(before.acquires, counters->fileStats(name).acquires);
+  EXPECT_EQ(sourceReads, counters->sourceReads());
 }
 
 // The canonical query shapes read parts, never whole segment files, need no
@@ -634,7 +624,7 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
   EXPECT_EQ(2, reader->liveDocs());
   EXPECT_EQ(2, leaf.numLive());
   EXPECT_TRUE(leaf.hasDeletes());
-  EXPECT_EQ(0u, counters->fileStats(liveName).acquires);
+  EXPECT_EQ(0u, counters->fileStats(liveName).checks);
   EXPECT_EQ(0u, counters->fileStats(liveName).sizeRequests);
 
   // A failed read fails the request; the next one decodes the bitmap.

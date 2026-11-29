@@ -13,7 +13,7 @@ namespace luxir {
 
 class InputFile;
 
-// Separate names until the legacy HeldRange constants are removed.
+// Nonempty views protect readable slack up to EOF and preserve file-offset alignment.
 inline constexpr size_t kReadViewSlack = 16;
 inline constexpr size_t kReadViewAlign = 16;
 

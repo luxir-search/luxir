@@ -263,8 +263,7 @@ TEST_P(DirectorySourceTest, ReadAllCopiesThroughTheSelectedImageInBoundedChunks)
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory strict(dir, counters, StrictWholeFiles::DENY);
   EXPECT_EQ(std::optional(bytes), strict.readAll("large"));
-  EXPECT_EQ(0u, counters->fileStats("large").acquires); // Scoped copies bypass the legacy hold bridge.
-  EXPECT_EQ(0u, counters->liveStats().holds);
+  EXPECT_EQ(2u, counters->fileStats("large").checks);
   ASSERT_TRUE(dir->deleteFile("large"));
 }
 

@@ -109,7 +109,9 @@ that are not configured fail startup. The built-in backends take no component op
 
 Luxir's own `--store.checked-dir.sync` and `--read-only` wrappers always sit
 outside the layers. The effective stack is logged at startup as
-`storage: ...`. See [plugins](../dev/plugins.md#storage-backends-and-layers).
+`storage: ...`. Storage plugin authors implement `Directory::openSource` and
+positional `ReadSource` operations; the image and scope layer supplies reader
+views and pinning. See [reading files in a storage plugin](../dev/plugins.md#reading-files).
 
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older

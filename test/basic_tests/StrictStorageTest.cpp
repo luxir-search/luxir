@@ -67,8 +67,7 @@ TEST(StrictStorageTest, stableOverlappingViewsAndFileAlignment) {
   ASSERT_EQ(3u, stats.parts.size());
   EXPECT_TRUE(stats.parts.contains({3, 5}));
   EXPECT_TRUE(stats.parts.contains({0, payload.size()}));
-  EXPECT_EQ(0u, counters->fileStats("missing").acquires);
-  EXPECT_EQ(0u, stats.acquires);  // Typed reads never enter the bridge.
+  EXPECT_EQ(0u, counters->fileStats("missing").checks);
 }
 
 TEST(StrictStorageTest, slackStopsAtEof) {
@@ -169,7 +168,7 @@ TEST(StrictStorageTest, catalogOnlyPrimaryOpensUnderDeny) {
 }
 
 // Bounded pin lifetimes are checked against the reference core in DirectorySourceTest.
-TEST(StrictStorageTest, copyUsesScopesWithoutTheLegacyBridge) {
+TEST(StrictStorageTest, copyUsesBoundedScopes) {
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory source(std::make_shared<RAMDir>(), counters);
   RAMDir dest;
@@ -179,8 +178,7 @@ TEST(StrictStorageTest, copyUsesScopesWithoutTheLegacyBridge) {
   put(source, "data", bytes);
   dest.copyFile(source, "data");
   EXPECT_EQ(std::optional(bytes), dest.readAll("data"));
-  EXPECT_EQ(0u, counters->fileStats("data").acquires);
-  EXPECT_EQ(0u, counters->liveStats().holds);
+  EXPECT_EQ(2u, counters->fileStats("data").checks);
 }
 
 TEST(StrictStorageTest, wrapsVerifiedMappingAfterDirectoryCloses) {
@@ -229,7 +227,7 @@ TEST(StrictStorageTest, ramLinkSharesFileFromWrappedSource) {
   auto linked = dest.openFile("data");
   ASSERT_NE(nullptr, linked);
   EXPECT_EQ(ram->openFile("data"), linked);
-  EXPECT_EQ(0u, counters->fileStats("data").acquires);
+  EXPECT_EQ(0u, counters->fileStats("data").checks);
 }
 
 TEST(StrictStorageTest, roundIssuesTogetherAndRejectsInvalidPlansBeforeIssue) {
@@ -255,7 +253,6 @@ TEST(StrictStorageTest, roundIssuesTogetherAndRejectsInvalidPlansBeforeIssue) {
   round.adopt();
   EXPECT_EQ(round.view(first).data(), reads.scope.pin(ReadPart(*file, 3, 5, PartKind::DOCS).whole()).data());
   EXPECT_EQ(1u, submissions);
-  EXPECT_EQ(0u, counters->totalSubmissions());
 }
 
 TEST(StrictStorageTest, sourceGateDrainsSuccessfulAndFailedSlotsBeforeRoundDestruction) {

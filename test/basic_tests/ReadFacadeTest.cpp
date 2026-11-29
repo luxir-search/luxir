@@ -150,6 +150,25 @@ TEST(ReadFacadeTest, CachedRolesStableCoverageAndScopedRelease) {
   }
 }
 
+TEST(ReadFacadeTest, ScopeOwnerCanTransferAndReleaseOnAnotherThread) {
+  Cached h;
+  auto scope = std::make_unique<ReadScope>(ReadRole::OPERATION, h.pins);
+  auto kept = scope->pin(h.range(3, 5));
+  EXPECT_EQ(kept.data(), scope->pin(h.range(3, 5)).data());
+  auto charged = h.pins->bytes.load();
+  EXPECT_GT(charged, 0u);
+  {
+    std::jthread thread([owner = std::move(scope), kept, &h, charged]() mutable {
+      EXPECT_EQ("defgh", std::string_view(kept));
+      owner.reset();
+      EXPECT_EQ(0u, h.pins->bytes.load());
+      EXPECT_EQ(charged, h.pins->released.load());
+    });
+  }
+  EXPECT_EQ(0u, h.pins->bytes.load());
+  EXPECT_EQ(charged, h.pins->released.load());
+}
+
 TEST(ReadFacadeTest, RequestPinsDoNotUseTheHeapBreaker) {
   CollectionHelper helper;
   auto guard = SearchOverridesGuard(forcedRequestMemoryMaxBytes);
@@ -292,42 +311,23 @@ TEST(ReadFacadeTest, AdvisoryLedgerAdmissionDropsWhileRequiredAdmissionFails) {
 }
 
 TEST(ReadFacadeTest, DestroyedRoundDrainsAndReleasesUnadoptedPins) {
-  auto gate = std::make_shared<GatedReadSource>(source());
-  Cached h(gate);
-  ReadScope scope(ReadRole::PERSISTENT, h.pins);
-  auto finished = std::async(std::launch::async, [&] {
-    ReadRound round(scope);
-    round.require(h.range(0, 1)); round.submit();
-  });
-  Drain drain{gate};
-  awaitPending(*gate, 1);
-  EXPECT_EQ(std::future_status::timeout, finished.wait_for(1ms));
-  gate->complete(gate->pending().front());
-  finished.get();
-  EXPECT_EQ(0u, h.pins->bytes.load());
-}
-
-TEST(LegacyReadBridgeTest, BatchSettlesAllSlotsBeforeFailingAndKeepsStableViews) {
-  auto gate = std::make_shared<GatedReadSource>(source());
-  gate->setEnqueueLimit(1);
-  Cached h(gate);
-  ByteRange ranges[] = {{3, 5}, {2 * CHUNK, 3}};
-  auto result = std::make_shared<std::promise<std::exception_ptr>>();
-  auto future = result->get_future();
-  h.file->acquireBatch(ranges, [result](std::vector<HeldRange>&& holds, std::exception_ptr error) noexcept {
-    EXPECT_TRUE(holds.empty()); result->set_value(error);
-  });
-  Drain drain{gate};
-  awaitPending(*gate, 1);
-  EXPECT_EQ(std::future_status::timeout, future.wait_for(1ms));
-  gate->complete(gate->pending().front());
-  awaitPending(*gate, 1);
-  EXPECT_EQ(std::future_status::timeout, future.wait_for(1ms));
-  gate->complete(gate->pending().front(), readSourceError(gate->identity(), EIO));
-  EXPECT_NE(nullptr, future.get());
-  auto first = h.file->acquire({3, 5});
-  auto overlap = h.file->acquire({4, 3});
-  EXPECT_EQ(first.getData() + 1, overlap.getData());
+  for (bool unwind : {false, true}) {
+    auto gate = std::make_shared<GatedReadSource>(source());
+    Cached h(gate);
+    ReadScope scope(ReadRole::PERSISTENT, h.pins);
+    auto finished = std::async(std::launch::async, [&] {
+      ReadRound round(scope);
+      round.require(h.range(0, 1)); round.submit();
+      if (unwind) throw std::runtime_error("consumer failed after submission");
+    });
+    Drain drain{gate};
+    awaitPending(*gate, 1);
+    EXPECT_EQ(std::future_status::timeout, finished.wait_for(1ms));
+    gate->complete(gate->pending().front());
+    if (unwind) { EXPECT_THROW(finished.get(), std::runtime_error); }
+    else finished.get();
+    EXPECT_EQ(0u, h.pins->bytes.load());
+  }
 }
 
 TEST(ReadFacadeTest, StrictChecksApplyToTypedWarmReadsAndVerifiedImages) {
