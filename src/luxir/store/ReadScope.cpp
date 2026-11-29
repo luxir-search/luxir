@@ -3,6 +3,7 @@
 #include "ReadScopeState.h"
 #include "CacheRound.h"
 #include "InputFile.h"
+#include "StorageReadError.h"
 #include "cache/PinPath.h"
 
 namespace luxir {
@@ -19,12 +20,14 @@ std::optional<ReadView> ReadScope::tryPin(ReadRange range) {
   if (!extent.length()) return ReadView();
   auto& file = range.file();
   if (file.directImage) return file.directView(extent.offset(), extent.length());
-  file.checkRead(extent, range.kind());
-  auto& owner = Impl::ensure(*this).get(file.imageCore);
-  if (file.pinImage && owner.pin) {
-    if (auto view = cache::tryPinInline(*owner.pin, *file.pinImage, extent)) return view;
-  }
-  return owner.core->tryPin(*owner.ledger, *file.imageState, extent, range.kind());
+  try {
+    file.checkRead(extent, range.kind());
+    auto& owner = Impl::ensure(*this).get(file.imageCore);
+    if (file.pinImage && owner.pin) {
+      if (auto view = cache::tryPinInline(*owner.pin, *file.pinImage, extent)) return view;
+    }
+    return owner.core->tryPin(*owner.ledger, *file.imageState, extent, range.kind());
+  } catch (...) { rethrowStorageReadError(); }
 }
 
 ReadView ReadScope::pin(ReadRange range) {
@@ -32,21 +35,23 @@ ReadView ReadScope::pin(ReadRange range) {
   if (!extent.length()) return {};
   auto& file = range.file();
   if (file.directImage) return file.directView(extent.offset(), extent.length());
-  file.checkRead(extent, range.kind());
-  auto& state = Impl::ensure(*this);
-  auto& owner = state.get(file.imageCore);
-  if (file.pinImage && owner.pin) {
-    if (auto view = cache::tryPinInline(*owner.pin, *file.pinImage, extent)) return *view;
-  }
-  if (auto view = owner.core->tryPin(*owner.ledger, *file.imageState, extent, range.kind())) return *view;
-  cache::Round round(owner.core, owner.ledger, state.role, state.account);
-  auto slot = round.require({file.imageState, extent, range.kind()});
-  round.submit();
-  round.wait();
-  if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
-  auto view = round.view(slot);
-  round.adopt();
-  return view;
+  try {
+    file.checkRead(extent, range.kind());
+    auto& state = Impl::ensure(*this);
+    auto& owner = state.get(file.imageCore);
+    if (file.pinImage && owner.pin) {
+      if (auto view = cache::tryPinInline(*owner.pin, *file.pinImage, extent)) return *view;
+    }
+    if (auto view = owner.core->tryPin(*owner.ledger, *file.imageState, extent, range.kind())) return *view;
+    cache::Round round(owner.core, owner.ledger, state.role, state.account);
+    auto slot = round.require({file.imageState, extent, range.kind()});
+    round.submit();
+    round.wait();
+    if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
+    auto view = round.view(slot);
+    round.adopt();
+    return view;
+  } catch (...) { rethrowStorageReadError(); }
 }
 
 } // namespace luxir

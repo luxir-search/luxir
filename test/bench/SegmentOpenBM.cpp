@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "test/TestReadScope.h"
+#include "test/BenchmarkReadIndex.h"
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -132,7 +133,9 @@ void BM_TermsEnumConstruct(benchmark::State& state) {
   CollectionHelper helper(node);
   ASSERT_NO_FATAL_FAILURE(addSegments(helper, 1, docs, 1));
   auto writer = helper.getIndexWriter();
-  auto reader = writer->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*writer);
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
   ASSERT_EQ(1u, reader->segments().size());
   auto& postings = reader->segments().front().postingsReader();
   auto* field = postings.fieldInfo("field0_w");
@@ -140,6 +143,7 @@ void BM_TermsEnumConstruct(benchmark::State& state) {
 
   MemPool pool;
   for (auto _ : state) {
+    BenchmarkReadRequest readRequest;
     MemPool::ScopeGuard rewind(pool);
     BenchTimer timer(state);
     TermsEnum terms(pool, postings, *field);

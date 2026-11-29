@@ -42,6 +42,18 @@ public:
   }
   uint64_t limitBytes() const { return limit; }
   uint64_t bytes() const { return used.load(std::memory_order_relaxed); }
+  // Bounded admission under storage locks: never allocates, invokes reclaim or waits for capacity.
+  bool tryReserve(uint64_t bytes) noexcept {
+    if (!bytes) return true;
+    if (parent && !parent->tryReserve(bytes)) return false;
+    auto current = used.load(std::memory_order_relaxed);
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      if (bytes > UINT64_MAX - current || (limit && (current > limit || bytes > limit - current))) break;
+      if (used.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed)) return true;
+    }
+    if (parent) parent->release(bytes);
+    return false;
+  }
   void reserve(uint64_t bytes) {
     if (parent) parent->reserve(bytes);
     auto current = used.load(std::memory_order_relaxed);
@@ -56,7 +68,7 @@ public:
       if (used.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed)) return;
     }
   }
-  void release(uint64_t bytes) {
+  void release(uint64_t bytes) noexcept {
     used.fetch_sub(bytes, std::memory_order_relaxed);
     if (parent) parent->release(bytes);
   }

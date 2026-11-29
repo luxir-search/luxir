@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "luxir/store/ReadAdvice.h"
+#include "luxir/store/StorageReadError.h"
 #include <future>
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/RowReadAhead.h"
@@ -219,8 +220,8 @@ TEST(ReadFacadeTest, ProductionFacadePropagatesLedgerAndPinAdmissionFailuresAndR
   {
     ReadScope scope(ReadRole::REQUEST, pins);
     allocations->admit = false;
-    EXPECT_THROW(scope.tryPin(part.subrange(0, 1)), cache::CacheFullError);
-    EXPECT_THROW(scope.pin(part.subrange(0, 1)), cache::CacheFullError);
+    EXPECT_THROW(scope.tryPin(part.subrange(0, 1)), CacheMemoryLimitError);
+    EXPECT_THROW(scope.pin(part.subrange(0, 1)), CacheMemoryLimitError);
     EXPECT_EQ(0u, input->snapshot().ops);
     EXPECT_EQ(0u, pins->bytes.load());
     allocations->admit = true;
@@ -234,7 +235,7 @@ TEST(ReadFacadeTest, ProductionFacadePropagatesLedgerAndPinAdmissionFailuresAndR
     for (uint64_t offset = CHUNK; offset < file.size(); offset += CHUNK) {
       auto before = pins->bytes.load();
       try { ASSERT_TRUE(scope.tryPin(part.subrange(offset, 1))); }
-      catch (const cache::CacheFullError&) {
+      catch (const CacheMemoryLimitError&) {
         refused = offset;
         EXPECT_EQ(before, pins->bytes.load());
         break;
@@ -242,7 +243,7 @@ TEST(ReadFacadeTest, ProductionFacadePropagatesLedgerAndPinAdmissionFailuresAndR
     }
     ASSERT_NE(0u, refused);
     auto range = part.subrange(refused, 1);
-    EXPECT_THROW(scope.pin(range), cache::CacheFullError);
+    EXPECT_THROW(scope.pin(range), CacheMemoryLimitError);
     EXPECT_EQ(whole.data(), scope.pin(part.subrange(0, 1)).data());
     allocations->admit = true;
     EXPECT_EQ(whole.data() + refused, scope.pin(range).data());

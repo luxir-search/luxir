@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "InputFile.h"
 #include "RAMReadSource.h"
+#include "StorageReadError.h"
 #include "cache/PinPath.h"
 
 namespace luxir {
@@ -20,7 +21,8 @@ InputFile::InputFile(std::shared_ptr<cache::CacheCore> core, std::shared_ptr<Rea
                      std::shared_ptr<AllocationAccount> account) : imageCore(std::move(core)) {
   if (!imageCore || !source || source->size() > SIZE_MAX) throw std::invalid_argument("invalid cached image");
   imageBytes = source->size();
-  imageState = imageCore->open(source->identity(), imageBytes, source, std::move(account));
+  try { imageState = imageCore->open(source->identity(), imageBytes, source, std::move(account)); }
+  catch (...) { rethrowStorageReadError(); }
   pinImage = cache::pinFile(*imageState);
 }
 

@@ -4,6 +4,7 @@
 #include "ReadScopeState.h"
 #include "CacheRound.h"
 #include "InputFile.h"
+#include "StorageReadError.h"
 #include <cassert>
 #include <vector>
 
@@ -46,7 +47,7 @@ struct ReadRound::Impl {
 ReadRound::ReadRound(ReadScope& scope) : impl(std::make_unique<Impl>(scope)) {}
 ReadRound::~ReadRound() noexcept = default;
 
-size_t ReadRound::require(ReadRange range) {
+size_t ReadRound::require(ReadRange range) try {
   impl->building();
   auto& file = range.file();
   auto extent = range.extent();
@@ -64,7 +65,7 @@ size_t ReadRound::require(ReadRange range) {
     catch (...) { impl->slots.pop_back(); throw; }
   }
   return impl->slots.size() - 1;
-}
+} catch (...) { rethrowStorageReadError(); }
 
 void ReadRound::advise(ReadRange range) {
   impl->building();
@@ -101,14 +102,14 @@ bool ReadRound::ok(size_t slot) const {
   auto& result = impl->settled(slot);
   return !result.round || result.round->ok(result.index);
 }
-ReadView ReadRound::view(size_t slot) const {
+ReadView ReadRound::view(size_t slot) const try {
   auto& result = impl->settled(slot);
   return result.round ? result.round->view(result.index) : result.direct;
-}
+} catch (...) { rethrowStorageReadError(); }
 std::exception_ptr ReadRound::error(size_t slot) const {
   auto& result = impl->settled(slot);
   if (!result.round) throw std::logic_error("successful round slot has no error");
-  return result.round->error(result.index);
+  return storageReadError(result.round->error(result.index));
 }
 void ReadRound::adopt() noexcept {
   assert(impl->phase == Impl::Phase::SETTLED);
