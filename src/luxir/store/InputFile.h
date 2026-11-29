@@ -19,6 +19,7 @@ class InputFile {
   friend class ReadPart;
   friend class ReadScope;
   friend class ReadRound;
+  friend class ReadAdvice;
   friend class SegmentCore;
 
   ReadView directView(uint64_t offset, uint64_t length) const {
@@ -34,6 +35,8 @@ protected:
   void copyImage(const InputFile& file);
   // Logical checks run before cached access, including hits; direct images need none.
   virtual void checkRead(ReadExtent extent, PartKind kind) const {}
+  // Kernel advice only; cache-backed advice is submitted through ReadRound.
+  virtual void adviseDirect(ReadExtent extent) {}
   static void checkDelegate(const InputFile& file, ReadExtent extent, PartKind kind) { file.checkRead(extent, kind); }
   static void checkRange(ByteRange range, uint64_t size) {
     if (range.offset > size || range.length > size - range.offset) {
@@ -73,7 +76,9 @@ public:
   virtual bool holdsFree() const { return directImage; }
 
   // Advisory asynchronous readahead; memory-backed inputs need no work.
-  virtual void prefetch(size_t offset, size_t length) {}
+  virtual void prefetch(size_t offset, size_t length) {
+    if (offset < imageBytes && length) adviseDirect(ReadExtent(imageBytes, offset, std::min((uint64_t)length, imageBytes - offset)));
+  }
 };
 
 class RAMInputFile : public InputFile {

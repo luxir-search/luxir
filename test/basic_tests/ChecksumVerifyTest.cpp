@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
@@ -157,8 +158,9 @@ TEST_F(ChecksumVerifyTest, verifiedReaderSurvivesUnlinkAndViewLifetime) {
     std::vector<std::string> names;
     for (const auto& descriptor : snapshot->files) {
       auto input = registry.dir.openFile(descriptor.name);
-      auto hold = input->acquire({0, input->size()});
-      auto bytes = hold.bytes();
+      OperationReadScope holdReads;
+      auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+      auto bytes = hold;
       auto file = dir.createFile(descriptor.name);
       OutputStream out(file.get()); out.write(bytes.data(), bytes.size()); out.close();
       dir.finishFile(*file);
@@ -442,8 +444,9 @@ TEST_F(ChecksumVerifyTest, checksumPrimitiveAndVerification) {
     auto reader = dir->openChecksum("s0_a", true);
     dir->deleteFile("s0_a");
     auto file = reader->map(); // mmap also accepts the O_DIRECT descriptor
-    auto hold = file->acquire({0, file->size()});
-    EXPECT_EQ(bytes, std::string_view(hold.bytes()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ(bytes, std::string_view(hold));
     EXPECT_TRUE(reader->checksum().matches(good));
 
     FileDescriptor missing{"s0_none", 1, 1};

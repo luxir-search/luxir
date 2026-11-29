@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <set>
 
 #include "luxir/reader/SegmentCore.h"
@@ -2030,8 +2031,9 @@ TEST_F(DocsEnumAdvanceTest, wrongSegmentMagicIsRejected) {
   std::string segName = Postings::getIndexFileName(Postings::segmentKey(0, 1), 0);
   auto input = dir.openFile(segName);
   ASSERT_NE(input, nullptr);
-  auto hold = input->acquire({0, input->size()});
-  std::string bytes(hold.getData(), hold.getLength());
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::DOCS).whole());
+  std::string bytes(hold.data(), hold.size());
   ASSERT_GE(bytes.size(), Postings::LUXIR_HEADER.size());
   bytes[Postings::LUXIR_HEADER.size() - 1] ^= 1;
 

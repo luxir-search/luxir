@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "luxir/store/ReadAdvice.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +24,7 @@ namespace luxir {
 ///
 /// Touching a cold mmap page is a synchronous major fault, so a loop over N
 /// cold rows waits for N serial device reads (CPU prefetch never faults).
-/// Advising the rows ahead of the loop (InputFile::prefetch) submits the
+/// Advising the rows ahead of the loop (direct-image advice) submits the
 /// reads early, so the device serves many at once, and reads only the rows'
 /// pages, where a fault on a file mapping reads a read-around window (128 KiB
 /// by default) that a sparse loop mostly never uses.
@@ -166,7 +167,11 @@ private:
 
   void flush() {
     if (runEnd > runStart) {
-      if (!cached) file->prefetch(runStart, runEnd - runStart);
+      if (!cached) {
+        auto part = ReadPart::wholeFile(*file, kind);
+        auto end = std::min((uint64_t)runEnd, part.whole().extent().length());
+        if (end > runStart) ReadAdvice::direct(part.subrange(runStart, end - runStart));
+      }
       else if (advisory) {
         // Physical page rounding must not turn a column ask into a whole-file ask.
         auto part = ReadPart(*file, base, (uint64_t)rows * stride, kind);
@@ -184,7 +189,7 @@ private:
 public:
   RowReadAhead(Gate& gate, InputFile* file, size_t base, size_t stride, int64_t rows, PartKind kind = PartKind::COLUMN)
     : gate(gate), file(file), base(base), stride(stride), rows(rows),
-      cached(file && !file->holdsFree()), kind(kind) {
+      cached(file && !ReadAdvice::isDirect(*file)), kind(kind) {
 #ifndef RUSAGE_THREAD
     if (!cached) due = NEVER;
 #endif

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/reader/SegmentCore.h"
 #include "IndexWriter.h"
 #include "luxir/store/ReadRound.h"
@@ -3758,7 +3759,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
       std::vector<std::pair<SegmentDeletes*, size_t>> slots;
       for (auto& target : work) {
         auto require = [&](field_parts::Slice slice, PartKind kind) {
-          if (!slice || target.core->getFile(slice.location.filenum())->holdsFree()) return;
+          if (!slice || ReadAdvice::isDirect(*target.core->getFile(slice.location.filenum()))) return;
           try {
             if (!round) round.emplace(reads.scope);
             auto slot = round->require(target.core->part(slice, kind).whole());

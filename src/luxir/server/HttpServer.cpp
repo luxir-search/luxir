@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/server/ReplicationSource.h"
 #include "luxir/server/CommitWaits.h"
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -2496,7 +2497,11 @@ private:
       return;
     }
     size_t length = std::min((size_t)256 * 1024, transfer->end - transfer->offset);
-    if (transfer->file) transfer->file->prefetch(transfer->offset, 4 * length);
+    if (transfer->file && ReadAdvice::isDirect(*transfer->file)) {
+      auto part = ReadPart::wholeFile(*transfer->file, PartKind::CONTROL);
+      auto ahead = std::min((uint64_t)4 * length, part.whole().extent().length() - transfer->offset);
+      ReadAdvice::direct(part.subrange(transfer->offset, ahead));
+    }
     startReplicationWrite(*transfer);
     stream_.async_write_some(net::buffer(transfer->data.data() + transfer->offset, length),
         [self = shared_from_this(), transfer](beast::error_code ec, size_t bytes) {

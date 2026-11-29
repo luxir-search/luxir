@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "StrictStorage.h"
-#include "GatedStorage.h"
 #include "ReferenceCacheCore.h"
 #include "luxir/store/cache/RangeCache.h"
 
@@ -152,20 +151,12 @@ void StrictStorageCounters::sizeRequested(std::string_view name) {
   ++files[std::string(name)].sizeRequests;
 }
 
-void StrictStorageCounters::gateBatches(std::string name, std::shared_ptr<BatchGate> gate) {
-  std::lock_guard lock(mutex);
-  batchGates.emplace(std::move(name), std::move(gate));
-}
-
-std::shared_ptr<BatchGate> StrictStorageCounters::submitted(std::string_view name, bool batch) {
+void StrictStorageCounters::submitted(std::string_view name, bool batch) {
   std::lock_guard lock(mutex);
   auto& file = files[std::string(name)];
   file.lastSubmission = ++submissions;
   if (!file.submissions++) file.firstSubmission = submissions;
-  if (!batch) return {};
-  ++file.batches;
-  auto it = batchGates.find(name);
-  return it == batchGates.end() ? nullptr : it->second;
+  if (batch) ++file.batches;
 }
 
 void StrictStorageCounters::acquired(std::string_view name, ByteRange range) {
@@ -184,13 +175,13 @@ void StrictStorageCounters::acquired(std::string_view name, ByteRange range) {
   live.peakBytes = std::max(live.peakBytes, live.bytes);
 }
 
-void StrictStorageCounters::checked(std::string_view name, ByteRange range) {
+void StrictStorageCounters::checked(std::string_view name, ReadExtent extent, bool metadata) {
   std::lock_guard lock(mutex);
   auto& file = files[std::string(name)];
   ++checks;
   ++file.checks;
-  file.parts.emplace(range.offset, range.length);
-  if (range.readClass == ReadClass::METADATA) file.metadataParts.emplace(range.offset, range.length);
+  file.parts.emplace(extent.offset(), extent.length());
+  if (metadata) file.metadataParts.emplace(extent.offset(), extent.length());
 }
 
 void StrictStorageCounters::released(uint64_t length) noexcept {
@@ -215,7 +206,7 @@ class StrictFileState : public HoldOwner {
   // names repeat across incarnations, and every reader of one segment shares
   // its open files.
   std::mutex classesMutex;
-  std::map<std::pair<uint64_t, uint64_t>, ReadClass> classes;
+  std::map<std::pair<uint64_t, uint64_t>, bool> classes;
 
 public:
   StrictFileState(std::shared_ptr<StrictStorageCounters> counters, std::string_view name, StrictWholeFiles mode,
@@ -234,35 +225,35 @@ public:
   void sizeRequested() {
     if (!sized) counters->sizeRequested(name);
   }
-  std::shared_ptr<BatchGate> submitted(bool batch) {
+  void submitted(bool batch) {
     if (counters->takeInjectedFailure()) throw FileIOException("strict: injected acquire failure on " + name);
-    return counters->submitted(name, batch);
+    counters->submitted(name, batch);
   }
 
-  void checked(ByteRange range) {
+  void checked(ReadExtent extent, bool metadata) {
     if (counters->takeInjectedFailure()) throw FileIOException("strict: injected scope failure on " + name);
-    counters->checked(name, range);
+    counters->checked(name, extent, metadata);
   }
 
   // A part's bytes are metadata or data whoever reads them, so a cache hint
   // must not depend on which reader acquires the part first.
-  void checkClass(ByteRange range) {
+  void checkClass(uint64_t offset, uint64_t length, bool metadata) {
     std::lock_guard lock(classesMutex);
-    auto [found, added] = classes.try_emplace({range.offset, range.length}, range.readClass);
-    if (!added && found->second != range.readClass) {
+    auto [found, added] = classes.try_emplace({offset, length}, metadata);
+    if (!added && found->second != metadata) {
       throw std::logic_error(std::format("strict: {} [{}, +{}) acquired as both METADATA and DATA", name,
-                                         range.offset, range.length));
+                                         offset, length));
     }
   }
 
   // A whole-file read, or in a segment data file a read no part makes: one
   // from offset 0 past the header (no part starts at 0), or one to EOF outside
   // file 0 (the writer pads every other file after its last part).
-  bool readsWholeFile(ByteRange range, uint64_t size) const {
-    if (range.offset == 0 && range.length == size) return true;
+  bool readsWholeFile(uint64_t offset, uint64_t length, uint64_t size) const {
+    if (offset == 0 && length == size) return true;
     if (!segmentFile) return false;
-    if (range.offset == 0 && range.length > Postings::LUXIR_HEADER.size()) return true;
-    return *segmentFile != Postings::PRIMARY_FILE && range.length && range.offset + range.length == size;
+    if (offset == 0 && length > Postings::LUXIR_HEADER.size()) return true;
+    return *segmentFile != Postings::PRIMARY_FILE && length && offset + length == size;
   }
 
   void wholeFile() {
@@ -293,18 +284,17 @@ class StrictInputFile : public InputFile {
   std::shared_ptr<StrictFileState> state;
 
   void checkRead(ReadExtent extent, PartKind kind) const override {
-    ReadClass readClass = ReadClass::DATA;
+    bool metadata = false;
     switch (kind) {
       case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL:
       case PartKind::TERM_OFFSETS: case PartKind::TERM_TRIE: case PartKind::COLUMN_INDEX:
       case PartKind::POINTS_INDEX: case PartKind::STORED_INDEX: case PartKind::ID_FILTER:
-      case PartKind::VERSIONS: readClass = ReadClass::METADATA; break;
+      case PartKind::VERSIONS: metadata = true; break;
       default: break;
     }
-    ByteRange range{extent.offset(), extent.length(), readClass};
-    state->checkClass(range);
-    if (state->readsWholeFile(range, extent.fileSize())) state->wholeFile();
-    state->checked(range);
+    state->checkClass(extent.offset(), extent.length(), metadata);
+    if (state->readsWholeFile(extent.offset(), extent.length(), extent.fileSize())) state->wholeFile();
+    state->checked(extent, metadata);
   }
 
 public:
@@ -320,8 +310,8 @@ public:
   HeldRange acquire(ByteRange range) override {
     auto fileSize = delegate->size();
     checkRange(range, fileSize);
-    state->checkClass(range);
-    if (state->readsWholeFile(range, fileSize)) state->wholeFile();
+    state->checkClass(range.offset, range.length, range.readClass == ReadClass::METADATA);
+    if (state->readsWholeFile(range.offset, range.length, fileSize)) state->wholeFile();
     state->submitted(false);
     auto source = delegate->acquire(range);
     return state->retain(std::move(source), range);
@@ -334,8 +324,8 @@ public:
       auto fileSize = delegate->size();
       for (auto range : ranges) {
         checkRange(range, fileSize);
-        state->checkClass(range);
-        if (state->readsWholeFile(range, fileSize)) state->wholeFile();
+        state->checkClass(range.offset, range.length, range.readClass == ReadClass::METADATA);
+        if (state->readsWholeFile(range.offset, range.length, fileSize)) state->wholeFile();
       }
       // Copies `done`, so it is still ours to fail if building `forward` throws.
       forward = [state = state, requested = std::vector(ranges.begin(), ranges.end()), done](
@@ -359,10 +349,7 @@ public:
         sources.clear();
         done(std::move(holds), std::move(failure));
       };
-      if (auto gate = state->submitted(true)) {
-        GatedInputFile(delegate, *gate, false).acquireBatch(ranges, std::move(forward));
-        return;
-      }
+      state->submitted(true);
     } catch (...) {
       done({}, std::current_exception());
       return;
@@ -370,7 +357,6 @@ public:
     delegate->acquireBatch(ranges, std::move(forward));
   }
 
-  void prefetch(size_t offset, size_t length) override { delegate->prefetch(offset, length); }
 };
 
 class StrictChecksumReader : public ChecksumReader {

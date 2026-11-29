@@ -1,5 +1,6 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "luxir/store/ReadAdvice.h"
 #include <future>
 #include "luxir/reader/RowReadAhead.h"
 #include "luxir/search/SearchOverrides.h"
@@ -119,9 +120,10 @@ TEST(ReadFacadeTest, TinyRAMImagesKeepFileAlignment) {
         OutputStream out(file.get()); out.writeBytes(bytes); out.close(); ram.finishFile(*file);
       }
       auto file = ram.openFile("f");
-      auto hold = file->acquire({0, size});
-      EXPECT_EQ(0u, (uintptr_t)hold.getData() % kReadViewAlign);
-      EXPECT_EQ(size, hold.getLength());
+      OperationReadScope reads;
+      auto hold = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+      EXPECT_EQ(0u, (uintptr_t)hold.data() % kReadViewAlign);
+      EXPECT_EQ(size, hold.size());
       ASSERT_TRUE(ram.deleteFile("f"));
     }
   }
@@ -305,7 +307,7 @@ TEST(ReadFacadeTest, DestroyedRoundDrainsAndReleasesUnadoptedPins) {
   EXPECT_EQ(0u, h.pins->bytes.load());
 }
 
-TEST(ReadFacadeTest, LegacyBatchSettlesAllSlotsBeforeFailingAndKeepsStableViews) {
+TEST(LegacyReadBridgeTest, BatchSettlesAllSlotsBeforeFailingAndKeepsStableViews) {
   auto gate = std::make_shared<GatedReadSource>(source());
   gate->setEnqueueLimit(1);
   Cached h(gate);
@@ -350,7 +352,7 @@ TEST(ReadFacadeTest, StrictChecksApplyToTypedWarmReadsAndVerifiedImages) {
   auto held = verified.openFile(name);
   auto same = scope.pin(ReadPart(*held, 3, 5, PartKind::DOCS).whole());
   EXPECT_EQ(scope.pin(piece).data(), same.data());
-  EXPECT_FALSE(held->holdsFree());
+  EXPECT_FALSE(ReadAdvice::isDirect(*held));
 }
 
 TEST(ReadFacadeTest, WorkersShareOneScopeAndOnePinEntitlement) {
@@ -389,21 +391,20 @@ TEST(ReadFacadeTest, GatedDirectDelegateAndVerifiedOpenBecomeReferenceImages) {
   OutputStream out(output.get()); out.writeBytes("bytes"); out.close(); ram->finishFile(*output);
   GatedDirectory gated(ram, 1, 5s);
   auto file = gated.openFile("f");
-  ASSERT_FALSE(file->holdsFree());
-  ByteRange range{1, 3};
-  auto holds = file->acquireAll(std::span(&range, 1));
-  EXPECT_FALSE(gated.gate.timedOut());
+  ASSERT_FALSE(ReadAdvice::isDirect(*file));
   auto pins = std::make_shared<Pins>();
   ReadScope scope(ReadRole::OPERATION, pins);
   auto typed = scope.pin(ReadPart(*file, 1, 3, PartKind::CONTROL).whole());
-  EXPECT_EQ(holds[0].getData(), typed.data());
+  EXPECT_FALSE(gated.gate->timedOut());
+  EXPECT_EQ(1u, gated.gate->deliveries());
+  EXPECT_EQ(typed.data(), scope.pin(ReadPart(*file, 1, 3, PartKind::CONTROL).whole()).data());
   auto descriptor = output->descriptor();
   FileVerification verification;
   verification.open(gated, std::span(&descriptor, 1), true, {}); verification.run();
   VerifiedDirectory verified(gated, verification);
   ASSERT_TRUE(gated.deleteFile("f"));
   auto checked = verified.openFile("f");
-  ASSERT_FALSE(checked->holdsFree());
+  ASSERT_FALSE(ReadAdvice::isDirect(*checked));
   EXPECT_EQ(typed.data(), scope.pin(ReadPart(*checked, 1, 3, PartKind::CONTROL).whole()).data());
 }
 

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 
 #include <faiss/Index.h>
@@ -263,9 +264,7 @@ TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnOpen) {
     auto& dir = h.getIndexWriter()->dir;
     auto durable = readDurableIndexInfo(dir);
     auto info = onlyVectorOverlay(durable.info);
-    auto file = dir.openFile(info.files[0].name, {.expectSynced = true});
-    auto hold = file->acquire({0, file->size()});
-    std::string payload(hold.getData(), hold.getLength());
+    auto payload = dir.readAll(info.files[0].name, {.expectSynced = true}).value();
     auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), info.name);
     EXPECT_EQ(footer.amplitudeCount, 1);
     EXPECT_THROW(VectorAuxListsFooter::fromFileTail(payload.data(), payload.size() - 4, info.name),
@@ -342,9 +341,7 @@ TEST_F(IndexReaderAuxTest, vectorHeaderMustMatchCopiedMetadata) {
     }
     auto healthy = VectorAuxReader::open(dir, original, false);
     EXPECT_NE(healthy->getFaissIndex(), nullptr);
-    auto file = dir.openFile(original.files[0].name, {.expectSynced = true});
-    auto hold = file->acquire({0, file->size()});
-    std::string payload(hold.getData(), hold.getLength());
+    auto payload = dir.readAll(original.files[0].name, {.expectSynced = true}).value();
     auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), original.name);
     EXPECT_EQ(footer.expectedFileBytes(), payload.size());
     for (int corrupt = 0; corrupt < 4; corrupt++) {
@@ -411,8 +408,9 @@ TEST_F(IndexReaderAuxTest, ivfListsAreServedFromFileView) {
   auto durable = readDurableIndexInfo(dir);
   const auto& info = onlyVectorOverlay(durable.info);
   auto file = dir.openFile(info.files[0].name, {.expectSynced = true});
-  auto hold = file->acquire({0, file->size()});
-  auto footer = VectorAuxListsFooter::fromFileTail(hold.getData(), hold.getLength(), info.name);
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+  auto footer = VectorAuxListsFooter::fromFileTail(hold.data(), hold.size(), info.name);
   EXPECT_EQ(footer.ntotal, N);
   EXPECT_EQ(footer.codeSize, 1);
   EXPECT_EQ(footer.codesOffset(), footer.idsOffset() + N * sizeof(uint32_t) + 4);
@@ -900,9 +898,7 @@ void copyWithInvalidOverlay(Directory& dir, RAMDir& copy) {
   std::vector<Directory::FileInfo> files;
   dir.listFiles(files);
   for (const auto& descriptor : files) {
-    auto input = dir.openFile(descriptor.name);
-    auto hold = input->acquire({0, input->size()});
-    std::string bytes(hold.getData(), hold.getLength());
+    auto bytes = dir.readAll(descriptor.name).value();
     if (descriptor.name == overlay) bytes[0] ^= 1;
     auto file = copy.createFile(descriptor.name);
     OutputStream out(file.get());

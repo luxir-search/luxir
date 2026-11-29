@@ -6,7 +6,9 @@
 
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/SegmentCore.h"
-#include "luxir/store/AcquireJoin.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/store/VerifiedDirectory.h"
 #include "test/GatedStorage.h"
@@ -29,30 +31,7 @@ FileDescriptor put(Directory& dir, std::string_view name, std::string_view bytes
   return file->descriptor();
 }
 
-std::string_view contents(const HeldRange& hold) {
-  return {hold.bytes().data(), hold.bytes().size()};
-}
-
-// Completes each batch on its own thread, as a remote backend would.
-class ThreadedInputFile : public InputFile {
-  std::shared_ptr<InputFile> delegate;
-  std::vector<std::jthread> threads;
-
-public:
-  explicit ThreadedInputFile(std::shared_ptr<InputFile> delegate) : delegate(std::move(delegate)) { copyImage(*this->delegate); }
-  ~ThreadedInputFile() override { threads.clear(); }
-  size_t size() override { return delegate->size(); }
-  HeldRange acquire(ByteRange range) override { return delegate->acquire(range); }
-  void acquireBatch(std::span<const ByteRange> ranges, AcquireDone done) noexcept override {
-    try {
-      threads.emplace_back([this, requested = std::vector(ranges.begin(), ranges.end()), done] {
-        delegate->acquireBatch(requested, done);
-      });
-    } catch (...) {
-      done({}, std::current_exception());
-    }
-  }
-};
+std::string_view contents(ReadView view) { return std::string_view(view); }
 
 } // namespace
 
@@ -62,35 +41,34 @@ TEST(StrictStorageTest, stableOverlappingViewsAndFileAlignment) {
   StrictDirectory dir(ram, counters);
   put(dir, "data");
   auto file = dir.openFile("data");
+  auto original = ram->openFile("data");
+  OperationReadScope reads;
   ASSERT_NE(nullptr, file);
-  EXPECT_FALSE(file->holdsFree());
-  auto first = file->acquire({3, 5});
-  auto second = file->acquire({3, 5});
+  EXPECT_FALSE(ReadAdvice::isDirect(*file));
+  auto first = reads.scope.pin(ReadPart(*file, 3, 5, PartKind::DOCS).whole());
+  auto second = reads.scope.pin(ReadPart(*file, 3, 5, PartKind::DOCS).whole());
   EXPECT_EQ("34567", contents(first));
   EXPECT_EQ(contents(first), contents(second));
-  auto original = ram->openFile("data");
-  auto originalPart = original->acquire({3, 5});
-  EXPECT_NE(originalPart.getData(), first.getData());
-  EXPECT_EQ(first.getData(), second.getData());
-  EXPECT_EQ(3u, (uintptr_t)first.getData() % kReadViewAlign);
-  EXPECT_EQ(first.getData()[5 + kReadViewSlack - 1], second.getData()[5 + kReadViewSlack - 1]);
-  auto overlap = file->acquire({4, 3});
-  EXPECT_EQ(first.getData() + 1, overlap.getData());
+  auto originalPart = reads.scope.pin(ReadPart(*original, 3, 5, PartKind::DOCS).whole());
+  EXPECT_NE(originalPart.data(), first.data());
+  EXPECT_EQ(first.data(), second.data());
+  EXPECT_EQ(3u, (uintptr_t)first.data() % kReadViewAlign);
+  EXPECT_EQ(first.data()[5 + kReadViewSlack - 1], second.data()[5 + kReadViewSlack - 1]);
+  auto overlap = reads.scope.pin(ReadPart(*file, 4, 3, PartKind::DOCS).whole());
+  EXPECT_EQ(first.data() + 1, overlap.data());
   overlap = {};
-  EXPECT_THROW(file->acquire({1, UINT64_MAX}), std::out_of_range);
-  auto whole = file->acquire({0, file->size()});
+  EXPECT_THROW(reads.scope.pin(ReadPart(*file, 1, UINT64_MAX, PartKind::DOCS).whole()), std::out_of_range);
+  auto whole = reads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::DOCS).whole());
   EXPECT_EQ(payload, contents(whole));
 
   auto stats = counters->fileStats("data");
-  EXPECT_EQ(4u, stats.acquires);
-  EXPECT_EQ(13 + payload.size(), stats.acquiredBytes);
+  EXPECT_EQ(4u, stats.checks);
   EXPECT_EQ(1u, stats.wholeFileAccesses);
   ASSERT_EQ(3u, stats.parts.size());
   EXPECT_TRUE(stats.parts.contains({3, 5}));
   EXPECT_TRUE(stats.parts.contains({0, payload.size()}));
   EXPECT_EQ(0u, counters->fileStats("missing").acquires);
-  EXPECT_EQ(3u, counters->liveStats().peakHolds);
-  EXPECT_EQ(10 + payload.size(), counters->liveStats().peakBytes);
+  EXPECT_EQ(0u, stats.acquires);  // Typed reads never enter the bridge.
 }
 
 TEST(StrictStorageTest, slackStopsAtEof) {
@@ -98,49 +76,23 @@ TEST(StrictStorageTest, slackStopsAtEof) {
   StrictDirectory dir(std::make_shared<RAMDir>(), counters);
   put(dir, "data");
   auto file = dir.openFile("data");
+  OperationReadScope reads;
   ASSERT_NE(nullptr, file);
   for (size_t slack = 0; slack <= kReadViewSlack; ++slack) {
     size_t offset = file->size() - slack - 1;
-    auto hold = file->acquire({offset, 1});
-    const char* data = hold.getData();
+    auto hold = reads.scope.pin(ReadPart(*file, offset, 1, PartKind::DOCS).whole());
+    const char* data = hold.data();
     EXPECT_EQ(payload[offset], data[0]);
     EXPECT_EQ(offset % kReadViewAlign, (uintptr_t)data % kReadViewAlign);
     // Stable chunk-backed views cannot poison another view's prefix or independently randomize slack.
     // The non-evicting reference engine does not expose release poisoning; its pin accounts verify release.
     for (size_t i = 0; i <= slack; ++i) EXPECT_EQ(payload[offset + i], data[i]);
   }
-  auto empty = file->acquire({file->size(), 0});
-  EXPECT_TRUE(empty.bytes().empty());
-  EXPECT_EQ(0, empty.stream().left());
+  auto empty = reads.scope.pin(ReadPart(*file, file->size(), 0, PartKind::DOCS).whole());
+  EXPECT_TRUE(empty.empty());
+  EXPECT_EQ(nullptr, empty.data());
 }
 
-TEST(StrictStorageTest, movesReleaseOnceAcrossThreads) {
-  auto counters = std::make_shared<StrictStorageCounters>();
-  StrictDirectory dir(std::make_shared<RAMDir>(), counters);
-  put(dir, "data");
-  auto file = dir.openFile("data");
-  ASSERT_NE(nullptr, file);
-  auto kept = file->acquire({0, 2});
-  {
-    auto incoming = file->acquire({2, 3});
-    auto moved = std::move(incoming);
-    kept = std::move(moved);
-    EXPECT_EQ("234", contents(kept));
-    EXPECT_EQ(1u, counters->liveStats().holds);
-    EXPECT_EQ(3u, counters->liveStats().bytes);
-  }
-  EXPECT_EQ(1u, counters->liveStats().holds);
-  {
-    std::jthread thread([incoming = std::move(kept)]() mutable {
-      auto hold = std::move(incoming);
-      EXPECT_EQ("234", contents(hold));
-    });
-  }
-  EXPECT_EQ(0u, counters->liveStats().holds);
-  EXPECT_EQ(0u, counters->liveStats().bytes);
-  EXPECT_EQ(2u, counters->liveStats().peakHolds);
-  EXPECT_EQ(5u, counters->liveStats().peakBytes);
-}
 
 TEST(StrictStorageTest, deniesWholeBaseSegmentFiles) {
   auto counters = std::make_shared<StrictStorageCounters>();
@@ -149,19 +101,21 @@ TEST(StrictStorageTest, deniesWholeBaseSegmentFiles) {
   auto name = Postings::getIndexFileName(key, 0u);
   put(dir, name);
   auto file = dir.openFile(name);
+  OperationReadScope reads;
   ASSERT_NE(nullptr, file);
-  EXPECT_THROW(file->acquire({0, file->size()}), FileIOException);
-  auto part = file->acquire({0, 2});
+  EXPECT_THROW(reads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::DOCS).whole()), FileIOException);
+  auto part = reads.scope.pin(ReadPart(*file, 0, 2, PartKind::DOCS).whole());
   EXPECT_EQ("01", contents(part));
   EXPECT_EQ(1u, counters->fileStats(name).wholeFileAccesses);
-  EXPECT_EQ(1u, counters->fileStats(name).acquires);
+  EXPECT_EQ(1u, counters->fileStats(name).checks);
 
   for (const auto& allowed : {Manifest::name(1, 1), Postings::getLiveDocsFileName(key, 1, 1),
                              Postings::getSegmentOverlayFileName(1, "vec.title", 1, 0, 1, 1), name + ".tmp"}) {
     put(dir, allowed);
     auto other = dir.openFile(allowed);
     ASSERT_NE(nullptr, other);
-    auto whole = other->acquire({0, other->size()});
+    OperationReadScope allowedReads;
+    auto whole = allowedReads.scope.pin(ReadPart(*other, 0, other->size(), PartKind::DOCS).whole());
     EXPECT_EQ(payload, contents(whole));
   }
 }
@@ -170,10 +124,11 @@ TEST(StrictStorageTest, rejectsAPartAcquiredUnderBothClasses) {
   StrictDirectory dir(std::make_shared<RAMDir>(), std::make_shared<StrictStorageCounters>());
   put(dir, "data");
   auto file = dir.openFile("data");
-  EXPECT_NO_THROW(file->acquire({4, 8, ReadClass::METADATA}));
-  EXPECT_NO_THROW(file->acquire({4, 8, ReadClass::METADATA}));
-  EXPECT_NO_THROW(file->acquire({4, 9}));
-  EXPECT_THROW(file->acquire({4, 8}), std::logic_error);
+  OperationReadScope reads;
+  EXPECT_NO_THROW(reads.scope.pin(ReadPart(*file, 4, 8, PartKind::CATALOG).whole()));
+  EXPECT_NO_THROW(reads.scope.pin(ReadPart(*file, 4, 8, PartKind::CATALOG).whole()));
+  EXPECT_NO_THROW(reads.scope.pin(ReadPart(*file, 4, 9, PartKind::DOCS).whole()));
+  EXPECT_THROW(reads.scope.pin(ReadPart(*file, 4, 8, PartKind::DOCS).whole()), std::logic_error);
 }
 
 // Reads no part makes count as whole-file reads: from offset 0 past the
@@ -186,12 +141,13 @@ TEST(StrictStorageTest, deniesReadsNoSegmentPartMakes) {
     auto name = Postings::getIndexFileName(Postings::segmentKey(1, 1), number);
     put(dir, name);
     auto file = dir.openFile(name);
+    OperationReadScope reads;
     auto size = file->size();
-    EXPECT_NO_THROW(file->acquire({0, header}));
-    EXPECT_THROW(file->acquire({0, header + 1}), FileIOException);
-    EXPECT_NO_THROW(file->acquire({header, size - header - 1}));
-    if (number == 0) EXPECT_NO_THROW(file->acquire({header, size - header}));
-    else EXPECT_THROW(file->acquire({header, size - header}), FileIOException);
+    EXPECT_NO_THROW(reads.scope.pin(ReadPart(*file, 0, header, PartKind::DOCS).whole()));
+    EXPECT_THROW(reads.scope.pin(ReadPart(*file, 0, header + 1, PartKind::DOCS).whole()), FileIOException);
+    EXPECT_NO_THROW(reads.scope.pin(ReadPart(*file, header, size - header - 1, PartKind::DOCS).whole()));
+    if (number == 0) EXPECT_NO_THROW(reads.scope.pin(ReadPart(*file, header, size - header, PartKind::DOCS).whole()));
+    else EXPECT_THROW(reads.scope.pin(ReadPart(*file, header, size - header, PartKind::DOCS).whole()), FileIOException);
   }
 }
 
@@ -228,6 +184,7 @@ TEST(StrictStorageTest, copyUsesScopesWithoutTheLegacyBridge) {
 }
 
 TEST(StrictStorageTest, wrapsVerifiedMappingAfterDirectoryCloses) {
+  OperationReadScope reads;
   auto counters = std::make_shared<StrictStorageCounters>();
   std::shared_ptr<InputFile> file;
   {
@@ -241,13 +198,14 @@ TEST(StrictStorageTest, wrapsVerifiedMappingAfterDirectoryCloses) {
     file = verified.openFile(desc.name);
   }
   ASSERT_NE(nullptr, file);
-  EXPECT_FALSE(file->holdsFree());
-  auto hold = file->acquire({0, 2});
+  EXPECT_FALSE(ReadAdvice::isDirect(*file));
+  auto hold = reads.scope.pin(ReadPart(*file, 0, 2, PartKind::DOCS).whole());
   EXPECT_EQ("01", contents(hold));
-  EXPECT_EQ(1u, counters->fileStats("data").acquires);
+  EXPECT_EQ(1u, counters->fileStats("data").checks);
 }
 
 TEST(StrictStorageTest, reuseCopiesWrappedRamFiles) {
+  OperationReadScope reads;
   auto counters = std::make_shared<StrictStorageCounters>();
   auto ram = std::make_shared<RAMDir>();
   StrictDirectory source(std::make_shared<RAMDir>(), counters), dest(ram, counters);
@@ -256,7 +214,7 @@ TEST(StrictStorageTest, reuseCopiesWrappedRamFiles) {
   ASSERT_EQ(std::vector<FileDescriptor>(files.begin(), files.end()), dest.reuseFiles(source, files, files));
   auto copied = ram->openFile("data");
   ASSERT_NE(nullptr, copied);
-  auto hold = copied->acquire({0, copied->size()});
+  auto hold = reads.scope.pin(ReadPart(*copied, 0, copied->size(), PartKind::DOCS).whole());
   EXPECT_EQ(payload, contents(hold));
   EXPECT_EQ(1u, counters->fileStats("data").wholeFileAccesses);
 }
@@ -274,98 +232,54 @@ TEST(StrictStorageTest, ramLinkSharesFileFromWrappedSource) {
   EXPECT_EQ(0u, counters->fileStats("data").acquires);
 }
 
-TEST(StrictStorageTest, batchesForwardAsOneSubmission) {
+TEST(StrictStorageTest, roundIssuesTogetherAndRejectsInvalidPlansBeforeIssue) {
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory dir(std::make_shared<RAMDir>(), counters);
   put(dir, "data");
   auto file = dir.openFile("data");
-  ASSERT_NE(nullptr, file);
-  ByteRange ranges[] = {{3, 5}, {20, 4, ReadClass::METADATA}};
-  auto holds = file->acquireAll(ranges);
-  ASSERT_EQ(2u, holds.size());
-  EXPECT_EQ("34567", contents(holds[0]));
-  EXPECT_EQ("klmn", contents(holds[1]));
-  EXPECT_EQ(20u % kReadViewAlign, (uintptr_t)holds[1].getData() % kReadViewAlign);
-  auto single = file->acquire({0, 2});
-  ByteRange outside[] = {{0, 2}, {1, UINT64_MAX}};
-  EXPECT_THROW(file->acquireAll(outside), std::out_of_range);
-
-  auto stats = counters->fileStats("data");
-  EXPECT_EQ(3u, stats.acquires);
-  EXPECT_EQ(1u, stats.metadataAcquires);
-  EXPECT_EQ(1u, stats.batches);  // the rejected batch never went out
-  EXPECT_EQ(2u, stats.submissions);
-  EXPECT_EQ(1u, stats.firstSubmission);
-  EXPECT_EQ(2u, stats.lastSubmission);
-  EXPECT_EQ(2u, counters->totalSubmissions());
+  OperationReadScope reads;
+  size_t submissions = 0;
+  counters->observeRounds([&](auto required) { ++submissions; EXPECT_EQ(2u, required.size()); });
+  auto reset = scope_guard([&] { counters->observeRounds({}); });
+  ReadRound round(reads.scope);
+  auto first = round.require(ReadPart(*file, 3, 5, PartKind::DOCS).whole());
+  auto second = round.require(ReadPart(*file, 20, 4, PartKind::CATALOG).whole());
+  EXPECT_THROW(round.require(ReadPart(*file, 1, UINT64_MAX, PartKind::DOCS).whole()), std::out_of_range);
+  EXPECT_EQ(0u, submissions);
+  round.submit();
+  round.wait();
+  ASSERT_TRUE(round.ok(first)); ASSERT_TRUE(round.ok(second));
+  EXPECT_EQ("34567", contents(round.view(first)));
+  EXPECT_EQ("klmn", contents(round.view(second)));
+  EXPECT_EQ(20u % kReadViewAlign, (uintptr_t)round.view(second).data() % kReadViewAlign);
+  round.adopt();
+  EXPECT_EQ(round.view(first).data(), reads.scope.pin(ReadPart(*file, 3, 5, PartKind::DOCS).whole()).data());
+  EXPECT_EQ(1u, submissions);
+  EXPECT_EQ(0u, counters->totalSubmissions());
 }
 
-TEST(StrictStorageTest, batchReportsErrorsThroughDone) {
-  auto counters = std::make_shared<StrictStorageCounters>();
-  StrictDirectory dir(std::make_shared<RAMDir>(), counters, StrictWholeFiles::DENY);
-  auto name = Postings::getIndexFileName(Postings::segmentKey(1, 1), 0u);
-  put(dir, name);
-  auto file = dir.openFile(name);
-  ASSERT_NE(nullptr, file);
-  ByteRange outside[] = {{0, 2}, {1, UINT64_MAX}};
-  ByteRange whole[] = {{0, 2}, {0, file->size()}};
-  for (auto ranges : {std::span<const ByteRange>(outside), std::span<const ByteRange>(whole)}) {
-    int calls = 0;
-    std::exception_ptr error;
-    file->acquireBatch(ranges, [&](std::vector<HeldRange>&& holds, std::exception_ptr failure) {
-      ++calls;
-      EXPECT_TRUE(holds.empty());
-      error = failure;
-    });
-    EXPECT_EQ(1, calls);
-    EXPECT_NE(nullptr, error);
-  }
-  EXPECT_EQ(0u, counters->fileStats(name).batches);
-}
-
-TEST(StrictStorageTest, joinWaitsForBatchesCompletingElsewhere) {
-  auto counters = std::make_shared<StrictStorageCounters>();
-  StrictDirectory dir(std::make_shared<RAMDir>(), counters);
-  put(dir, "a");
-  put(dir, "b");
-  ThreadedInputFile a(dir.openFile("a")), b(dir.openFile("b"));
-  std::vector<HeldRange> fromA, fromB;
-  ByteRange ranges[] = {{0, 2}, {10, 1}};
+TEST(StrictStorageTest, sourceGateDrainsSuccessfulAndFailedSlotsBeforeRoundDestruction) {
+  auto ram = std::make_shared<RAMDir>();
+  put(*ram, "a"); put(*ram, "b");
+  auto gated = std::make_shared<GatedDirectory>(ram, 2, std::chrono::seconds(5));
+  gated->failing.insert("b");
+  StrictDirectory dir(gated, std::make_shared<StrictStorageCounters>());
+  auto a = dir.openFile("a"), b = dir.openFile("b");
+  OperationReadScope reads;
   {
-    AcquireJoin join;
-    join.acquire(a, ranges, [&](auto&& holds) { fromA = std::move(holds); });
-    join.acquire(b, std::span(ranges, 1), [&](auto&& holds) { fromB = std::move(holds); });
-    join.wait();
+    ReadRound round(reads.scope);
+    auto first = round.require(ReadPart(*a, 0, 2, PartKind::CONTROL).whole());
+    auto second = round.require(ReadPart(*b, 10, 1, PartKind::CONTROL).whole());
+    round.submit();
+    round.wait();
+    ASSERT_TRUE(round.ok(first)); EXPECT_FALSE(round.ok(second));
+    EXPECT_NE(nullptr, round.error(second));
+    EXPECT_EQ("01", contents(round.view(first)));
+    round.adopt();
   }
-  ASSERT_EQ(2u, fromA.size());
-  ASSERT_EQ(1u, fromB.size());
-  EXPECT_EQ("a", contents(fromA[1]));
-  EXPECT_EQ("01", contents(fromB[0]));
-  EXPECT_EQ(1u, counters->fileStats("a").batches);
-  EXPECT_EQ(1u, counters->fileStats("b").batches);
-
-  AcquireJoin failing;
-  ByteRange outside[] = {{1, UINT64_MAX}};
-  failing.acquire(a, outside, [](auto&&) { FAIL(); });
-  failing.acquire(b, ranges, [](auto&&) { throw FileIOException("take failed"); });
-  EXPECT_ANY_THROW(failing.wait());
-  EXPECT_EQ(3u, counters->liveStats().holds);  // the failed take's holds released before wait() returned
-  fromA.clear();
-  fromB.clear();
-}
-
-TEST(StrictStorageTest, joinDestroyedWithoutWaitWaitsForItsBatches) {
-  auto counters = std::make_shared<StrictStorageCounters>();
-  auto strict = std::make_shared<StrictDirectory>(std::make_shared<RAMDir>(), counters);
-  put(*strict, "a");
-  GatedDirectory dir(strict, 2, std::chrono::milliseconds(50));  // Holds the batch for one that never comes.
-  auto file = dir.openFile("a");
-  std::vector<HeldRange> taken;
-  ByteRange ranges[] = {{0, 2}};
-  {
-    AcquireJoin join;
-    join.acquire(*file, ranges, [&](auto&& holds) { taken = std::move(holds); });
-  }
-  EXPECT_EQ(1u, taken.size());
-  EXPECT_TRUE(dir.gate.timedOut());
+  EXPECT_FALSE(gated->gate->timedOut());
+  EXPECT_EQ(2u, gated->gate->submissions());
+  EXPECT_EQ(2u, gated->gate->deliveries());
+  auto hit = reads.scope.tryPin(ReadPart(*a, 0, 2, PartKind::CONTROL).whole());
+  ASSERT_TRUE(hit); EXPECT_EQ("01", contents(*hit));
 }

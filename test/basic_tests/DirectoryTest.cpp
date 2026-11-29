@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <future>
@@ -49,12 +51,14 @@ protected:
     auto input = dir.openFile(name);
     ASSERT_TRUE(input.get() != nullptr);
     ASSERT_EQ(data.size(), input->size());
-    auto hold = input->acquire({0, input->size()});
-    ASSERT_EQ(std::string_view(data), std::string_view(hold.bytes()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    ASSERT_EQ(std::string_view(data), std::string_view(hold));
 
     auto input2 = dir.openFile(name);  // open again... to test out shared_ptr + resource management
-    auto hold2 = input2->acquire({0, input2->size()});
-    ASSERT_EQ(std::string_view(hold.bytes()), std::string_view(hold2.bytes()));
+    OperationReadScope hold2Reads;
+    auto hold2 = hold2Reads.scope.pin(ReadPart(*input2, 0, input2->size(), PartKind::CONTROL).whole());
+    ASSERT_EQ(std::string_view(hold), std::string_view(hold2));
   }
 
   void doDir(Directory& dir) {
@@ -193,8 +197,9 @@ protected:
     dir.finishFile(*f);
 
     auto input = dir.openFile("f1");
-    auto hold = input->acquire({0, input->size()});
-    auto is = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    auto is = InputStream(hold.data(), hold.data() + hold.size());
 
     r = rng;  // replay same random numbers
     for (int iter=0; iter<iterations; iter++) {
@@ -232,8 +237,9 @@ protected:
 
     auto input = dir.openFile("append");
     ASSERT_NE(nullptr, input);
-    auto hold = input->acquire({0, input->size()});
-    EXPECT_EQ(std::string("before") + middle + "after", std::string_view(hold.bytes()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ(std::string("before") + middle + "after", std::string_view(hold));
   }
 
   std::filesystem::path getTempDir() {
@@ -244,41 +250,44 @@ protected:
     return tmpl;
   }
 
-  void checkAcquires(Directory& dir) {
+  void checkViews(Directory& dir) {
     const std::string data = "0123456789abcdefghijklmnopqrstuvwxyz";
     addFile(dir, "data", data);
     auto input = dir.openFile("data");
     ASSERT_NE(nullptr, input);
-    EXPECT_TRUE(input->holdsFree());
-    auto whole = input->acquire({0, input->size()});
-    auto part = input->acquire({3, 5});
-    EXPECT_EQ(whole.getData() + 3, part.getData());
-    EXPECT_EQ(3u, (uintptr_t)part.getData() % kReadViewAlign);
-    EXPECT_EQ("34567", std::string_view(part.bytes().data(), part.bytes().size()));
-    auto stream = part.stream();
+    EXPECT_TRUE(ReadAdvice::isDirect(*input));
+    OperationReadScope reads;
+    auto whole = reads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    auto part = reads.scope.pin(ReadPart(*input, 3, 5, PartKind::CONTROL).whole());
+    EXPECT_EQ(whole.data() + 3, part.data());
+    EXPECT_EQ(3u, (uintptr_t)part.data() % kReadViewAlign);
+    EXPECT_EQ("34567", std::string_view(part.data(), part.size()));
+    auto stream = InputStream(part.data(), part.data() + part.size());
     EXPECT_EQ(0, stream.offset());
     EXPECT_EQ(5, stream.size());
     EXPECT_EQ('3', stream.readByte());
-    EXPECT_EQ(data[3 + 5 + kReadViewSlack - 1], part.getData()[5 + kReadViewSlack - 1]);
+    EXPECT_EQ(data[3 + 5 + kReadViewSlack - 1], part.data()[5 + kReadViewSlack - 1]);
 
-    auto nearEnd = input->acquire({data.size() - 2, 1});
-    EXPECT_EQ('z', nearEnd.getData()[1]);
-    auto atEnd = input->acquire({data.size(), 0});
+
+    auto nearEnd = reads.scope.pin(ReadPart(*input, data.size() - 2, 1, PartKind::CONTROL).whole());
+    EXPECT_EQ('z', nearEnd.data()[1]);
+    auto atEnd = reads.scope.pin(ReadPart(*input, data.size(), 0, PartKind::CONTROL).whole());
     // Empty views retain no bytes and do not promise an end pointer.
-    EXPECT_TRUE(atEnd.bytes().empty());
-    EXPECT_THROW(input->acquire({data.size(), 1}), std::out_of_range);
-    EXPECT_THROW(input->acquire({1, UINT64_MAX}), std::out_of_range);
-    EXPECT_THROW(input->acquire({UINT64_MAX, 2}), std::out_of_range);
+    EXPECT_TRUE(atEnd.empty());
+    EXPECT_THROW(reads.scope.pin(ReadPart(*input, data.size(), 1, PartKind::CONTROL).whole()), std::out_of_range);
+    EXPECT_THROW(reads.scope.pin(ReadPart(*input, 1, UINT64_MAX, PartKind::CONTROL).whole()), std::out_of_range);
+    EXPECT_THROW(reads.scope.pin(ReadPart(*input, UINT64_MAX, 2, PartKind::CONTROL).whole()), std::out_of_range);
   }
 
-  void checkEmptyAcquire(InputFile& input) {
-    EXPECT_TRUE(input.holdsFree());
-    auto hold = input.acquire({});
-    EXPECT_EQ(nullptr, hold.getData());
-    EXPECT_TRUE(hold.bytes().empty());
-    EXPECT_EQ(0, hold.stream().size());
-    EXPECT_THROW(input.acquire({1, 0}), std::out_of_range);
-    EXPECT_THROW(input.acquire({0, 1}), std::out_of_range);
+  void checkEmptyView(InputFile& input) {
+    EXPECT_TRUE(ReadAdvice::isDirect(input));
+    OperationReadScope reads;
+    auto hold = reads.scope.pin(ReadPart::wholeFile(input, PartKind::CONTROL).whole());
+    EXPECT_EQ(nullptr, hold.data());
+    EXPECT_TRUE(hold.empty());
+    EXPECT_EQ(0, InputStream(hold.data(), hold.data() + hold.size()).size());
+    EXPECT_THROW(reads.scope.pin(ReadPart(input, 1, 0, PartKind::CONTROL).whole()), std::out_of_range);
+    EXPECT_THROW(reads.scope.pin(ReadPart(input, 0, 1, PartKind::CONTROL).whole()), std::out_of_range);
   }
 };
 
@@ -290,9 +299,9 @@ TEST_F(DirectoryTest, ramdir) {
 
 TEST_F(DirectoryTest, ramAcquires) {
   RAMDir dir;
-  checkAcquires(dir);
+  checkViews(dir);
   RAMInputFile empty(nullptr, 0);
-  checkEmptyAcquire(empty);
+  checkEmptyView(empty);
 }
 
 TEST_F(DirectoryTest, ramdirThreads) {
@@ -328,8 +337,9 @@ TEST_F(DirectoryTest, varintBoundaries) {
   dir.finishFile(*f);
 
   auto input = dir.openFile("varints");
-  auto hold = input->acquire({0, input->size()});
-  auto is = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+  auto is = InputStream(hold.data(), hold.data() + hold.size());
   for (uint32_t v : ints) EXPECT_EQ(is.readVint(), v);
   for (uint64_t v : longs) EXPECT_EQ(is.readVlong(), v);
   EXPECT_EQ(is.left(), 0);
@@ -346,11 +356,11 @@ TEST_F(DirectoryTest, mmapAcquires) {
   auto path = getTempDir();
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   FSDirectory dir(path);
-  checkAcquires(dir);
+  checkViews(dir);
   addFile(dir, "empty", "");
   auto empty = dir.openFile("empty");
   ASSERT_NE(nullptr, empty);
-  checkEmptyAcquire(*empty);
+  checkEmptyView(*empty);
 }
 
 TEST_F(DirectoryTest, fsdirThreads) {
@@ -393,8 +403,9 @@ TEST_F(DirectoryTest, fsdirPersistence) {
     for (auto [name, expected] : {std::pair{"persist1", "hello world"}, std::pair{"persist2", "goodbye world"}}) {
       auto file = dir.openFile(name);
       ASSERT_NE(nullptr, file);
-      auto hold = file->acquire({0, file->size()});
-      ASSERT_EQ(expected, std::string_view(hold.bytes()));
+      OperationReadScope holdReads;
+      auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+      ASSERT_EQ(expected, std::string_view(hold));
     }
   }
   std::filesystem::remove_all(path);
@@ -577,8 +588,9 @@ TEST_F(DirectoryTest, manifestCommitKeepsAnExistingRootOnFailure) {
   EXPECT_THROW(Manifest::commit(dir, 3, replacement, 1), std::runtime_error);
   Signal::unlisten("publishWritten");
   auto input = dir.openFile(Manifest::name(3, 1));
-  auto hold = input->acquire({0, 1});
-  EXPECT_EQ(1, hold.bytes().front());
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*input, 0, 1, PartKind::CONTROL).whole());
+  EXPECT_EQ(1, hold.front());
   std::vector<Directory::FileInfo> files;
   dir.listFiles(files);
   ASSERT_EQ(1, files.size());
@@ -613,8 +625,9 @@ TEST_F(DirectoryTest, publicationAndDurableDeletion) {
     EXPECT_THROW(addFile(*dir, "root", "other"), FileIOException);
     {
       auto file = dir->openFile("root", {.expectSynced = true});
-      auto hold = file->acquire({0, file->size()});
-      EXPECT_EQ("first", std::string_view(hold.bytes()));
+      OperationReadScope holdReads;
+      auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+      EXPECT_EQ("first", std::string_view(hold));
     }
     std::array<FileDescriptor, 1> expected{FileDescriptor{"root", 5, 0}};
     EXPECT_NO_THROW(dir->expectSynced(expected));
@@ -626,8 +639,9 @@ TEST_F(DirectoryTest, publicationAndDurableDeletion) {
     ASSERT_TRUE(dir->publishFile("root", next, Directory::PublishMode::REPLACE));
     {
       auto file = dir->openFile("root", {.expectSynced = true});
-      auto hold = file->acquire({0, file->size()});
-      EXPECT_EQ("next", std::string_view(hold.bytes()));
+      OperationReadScope holdReads;
+      auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+      EXPECT_EQ("next", std::string_view(hold));
     }
     EXPECT_NO_THROW(dir->expectSynced(expected));
     dir->deleteFile("root");
@@ -639,8 +653,9 @@ TEST_F(DirectoryTest, publicationAndDurableDeletion) {
     EXPECT_NO_THROW(dir->deleteDurably(names));
     EXPECT_TRUE(dir->publishFile("root", {}, Directory::PublishMode::CREATE_ONLY));
     auto empty = dir->openFile("root");
-    auto hold = empty->acquire({0, empty->size()});
-    EXPECT_TRUE(hold.bytes().empty());
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*empty, 0, empty->size(), PartKind::CONTROL).whole());
+    EXPECT_TRUE(hold.empty());
   }
 }
 
@@ -655,8 +670,9 @@ TEST_F(DirectoryTest, publicationFailureBeforeInstallKeepsOriginal) {
     auto unlisten = scope_guard([&] { Signal::unlisten(signal); });
     EXPECT_THROW(dir.publishFile("root", {}, Directory::PublishMode::REPLACE), FileIOException);
     auto file = dir.openFile("root");
-    auto hold = file->acquire({0, file->size()});
-    EXPECT_EQ("original", std::string_view(hold.bytes()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ("original", std::string_view(hold));
     std::vector<Directory::FileInfo> files;
     dir.listFiles(files);
     ASSERT_EQ(1u, files.size());
@@ -690,8 +706,9 @@ TEST_F(DirectoryTest, concurrentPublicationsHaveOneWinner) {
     bool won = a.get().has_value();
     EXPECT_NE(won, b.get().has_value());
     auto file = first->openFile("root");
-    auto hold = file->acquire({0, file->size()});
-    EXPECT_EQ(won ? "first" : "second", std::string_view(hold.bytes()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ(won ? "first" : "second", std::string_view(hold));
     if (fs) {
       EXPECT_TRUE(std::filesystem::is_empty(path / "node/tmp"));
       std::vector<Directory::FileInfo> files;

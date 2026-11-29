@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -188,9 +189,11 @@ TEST(DelegatingDirectoryTest, reuseFilesLinksOrCopiesByCapability) {
     ASSERT_NE(nullptr, copy);
     auto original = source.openFile(file.name);
     EXPECT_NE(original, copy);  // a distinct buffer with the same bytes
-    auto originalHold = original->acquire({0, original->size()});
-    auto copyHold = copy->acquire({0, copy->size()});
-    EXPECT_EQ(std::string_view(originalHold.bytes()), std::string_view(copyHold.bytes()));
+    OperationReadScope originalHoldReads;
+    auto originalHold = originalHoldReads.scope.pin(ReadPart(*original, 0, original->size(), PartKind::CONTROL).whole());
+    OperationReadScope copyHoldReads;
+    auto copyHold = copyHoldReads.scope.pin(ReadPart(*copy, 0, copy->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ(std::string_view(originalHold), std::string_view(copyHold));
     EXPECT_EQ(file, describe(copied, file.name));
   }
   // Present files are left to the caller to verify, as before.

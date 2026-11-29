@@ -76,7 +76,10 @@ public:
 
   size_t size() override { return sz_; }
 
-  void prefetch(size_t offset, size_t length) override {
+private:
+  void adviseDirect(ReadExtent extent) override {
+    auto offset = extent.offset();
+    auto length = extent.length();
     if (offset >= sz_ || length == 0) return;
     static const size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
     char* start = data_ + offset / pageSize * pageSize;

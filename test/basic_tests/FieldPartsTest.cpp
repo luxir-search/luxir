@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <functional>
 #include <tuple>
 
@@ -328,11 +329,6 @@ public:
   }
   ~ProtectedInputFile() override { munmap(data, bytes); }
   size_t size() override { return bytes; }
-  HeldRange acquire(ByteRange range) override {
-    checkRange(range, bytes);
-    return {data + range.offset, range.length};
-  }
-  bool holdsFree() const override { return true; }
 
   void protect() {
     if (mprotect(data, bytes, PROT_NONE) != 0) throw std::runtime_error("mprotect failed");
@@ -358,8 +354,9 @@ public:
     if (sealed) throw std::runtime_error("unexpected segment file open");
     auto source = delegate->openFile(name, options);
     if (!source) return nullptr;
-    auto hold = source->acquire({0, source->size()});
-    auto file = std::make_shared<ProtectedInputFile>(std::string_view(hold.bytes()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*source, 0, source->size(), PartKind::CONTROL).whole());
+    auto file = std::make_shared<ProtectedInputFile>(std::string_view(hold));
     inputs.emplace(name, file);
     return file;
   }

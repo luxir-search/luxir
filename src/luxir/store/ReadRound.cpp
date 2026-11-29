@@ -24,6 +24,7 @@ struct ReadRound::Impl {
   Phase phase = Phase::BUILDING;
   std::vector<Group> groups;
   std::vector<Slot> slots;
+  std::vector<ReadRange> directAdvice;  // Borrows files through submission, like direct required views.
   explicit Impl(ReadScope& scope) : scope(scope) {}
   void building() const {
     if (phase != Phase::BUILDING) throw std::logic_error("round already submitted");
@@ -68,7 +69,12 @@ size_t ReadRound::require(ReadRange range) {
 void ReadRound::advise(ReadRange range) {
   impl->building();
   auto& file = range.file();
-  if (!range.extent().length() || file.directImage) return;
+  if (!range.extent().length()) return;
+  if (file.directImage) {
+    try { impl->directAdvice.push_back(range); }
+    catch (...) { /* Advice is optional, including its plan allocation. */ }
+    return;
+  }
   file.checkRead(range.extent(), range.kind());
   try { impl->group(file).advise({file.imageState, range.extent(), range.kind()}); }
   catch (...) { /* Advisory admission, including ledger allocation, never fails demand. */ }
@@ -77,6 +83,10 @@ void ReadRound::advise(ReadRange range) {
 void ReadRound::submit() noexcept {
   assert(impl->phase == Impl::Phase::BUILDING);
   impl->phase = Impl::Phase::SUBMITTED;
+  for (auto range : impl->directAdvice) {
+    try { range.file().adviseDirect(range.extent()); }
+    catch (...) { /* A failed hint never fails the round. */ }
+  }
   for (auto& group : impl->groups) group.round->submit();
 }
 

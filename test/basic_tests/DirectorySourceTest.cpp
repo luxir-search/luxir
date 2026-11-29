@@ -1,5 +1,6 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "luxir/store/ReadAdvice.h"
 #include <future>
 #include "luxir/store/CheckedDirFactory.h"
 #include "luxir/store/OperationReadScope.h"
@@ -277,7 +278,7 @@ TEST_P(DirectorySourceTest, CopyPinsReleasePerChunkAndLeaveOwnedBytes) {
     CopyDirectory source(dir, core);
     auto held = source.openFile("large"); // Keep the image alive after both copying operations.
     auto counted = source.lastSource;
-    ASSERT_FALSE(held->holdsFree());
+    ASSERT_FALSE(ReadAdvice::isDirect(*held));
     std::optional<std::string> owned;
     if (copy) {
       RAMDir dest;

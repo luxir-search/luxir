@@ -1,6 +1,5 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
-
 #pragma once
 
 #include <chrono>
@@ -8,170 +7,135 @@
 #include <mutex>
 #include <ranges>
 #include <set>
-#include <stop_token>
 #include <thread>
 #include <vector>
-
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/FileIOException.h"
+#include "luxir/store/ReadSource.h"
 #include "ReferenceStorage.h"
 
 namespace luxir::test {
 
-// Holds back the completions of batched acquires until `expected` batches
-// were submitted, then delivers them in reverse order on its own thread, as
-// a remote backend finishing out of order would. If fewer arrive within
-// `patience` (the caller waited on one before issuing the rest), the gate
-// records the timeout and delivers what it holds, so the caller fails
-// instead of hanging. Once open, completions pass straight through.
-class BatchGate {
+// Holds source completions until every expected op is issued, then releases them in reverse order.
+class SourceGate {
   struct Completion {
-    AcquireDone done;
-    std::vector<HeldRange> holds;
+    ReadDone done;
+    size_t slot;
     std::exception_ptr error;
   };
-
-  mutable std::mutex mutex;
-  std::condition_variable_any reached;
-  const size_t expected;
-  size_t submitted = 0;
-  size_t delivered = 0;
-  bool open = false;
-  bool expired = false;
-  std::vector<Completion> held;
-  std::jthread releaser;  // Last, so it stops and joins before the rest goes.
-
-  // Counts first, so a caller woken by the completion sees it counted.
-  void deliver(Completion& completion) noexcept {
-    {
-      std::lock_guard lock(mutex);
-      ++delivered;
+  struct State {
+    mutable std::mutex mutex;
+    std::condition_variable_any reached;
+    size_t expected;
+    size_t submitted = 0;
+    size_t delivered = 0;
+    bool open = false;
+    bool expired = false;
+    std::vector<Completion> held;
+    explicit State(size_t expected) : expected(expected) { held.reserve(expected); }
+    void deliver(const ReadDone& done, size_t slot, std::exception_ptr error) noexcept {
+      {
+        std::lock_guard lock(mutex);
+        ++delivered;
+      }
+      done(slot, std::move(error));
     }
-    completion.done(std::move(completion.holds), std::move(completion.error));
-  }
-
+  };
+  std::shared_ptr<State> state;
+  std::jthread releaser;  // The worker owns its state even if a completion drops the gate's last owner.
 public:
-  BatchGate(size_t expected, std::chrono::milliseconds patience) : expected(expected) {
-    held.reserve(expected);
-    releaser = std::jthread([this, patience](std::stop_token stop) {
+  SourceGate(size_t expected, std::chrono::milliseconds patience) : state(std::make_shared<State>(expected)) {
+    releaser = std::jthread([state = state, patience](std::stop_token stop) {
       std::vector<Completion> release;
       {
-        std::unique_lock lock(mutex);
-        bool full = reached.wait_for(lock, stop, patience, [&] { return submitted >= this->expected; });
-        expired = !full && !stop.stop_requested();
-        open = true;
-        release = std::move(held);
+        std::unique_lock lock(state->mutex);
+        bool full = state->reached.wait_for(lock, stop, patience, [&] { return state->submitted >= state->expected; });
+        state->expired = !full && !stop.stop_requested();
+        state->open = true;
+        release = std::move(state->held);
       }
-      for (auto& completion : std::views::reverse(release)) deliver(completion);
+      for (auto& completion : std::views::reverse(release)) {
+        state->deliver(completion.done, completion.slot, std::move(completion.error));
+      }
     });
   }
-
-  // After the batch went to the delegate, so an inline completion is held.
-  void submit() noexcept {
-    std::lock_guard lock(mutex);
-    if (++submitted == expected) reached.notify_all();
+  ~SourceGate() {
+    if (releaser.get_id() == std::this_thread::get_id()) releaser.detach();
   }
-
-  void complete(AcquireDone done, std::vector<HeldRange>&& holds, std::exception_ptr error) noexcept {
-    Completion completion{std::move(done), std::move(holds), std::move(error)};
-    {
-      std::lock_guard lock(mutex);
-      if (!open) {
-        held.push_back(std::move(completion));
-        return;
-      }
-    }
-    deliver(completion);
+  void submit(size_t count) noexcept {
+    std::lock_guard lock(state->mutex);
+    state->submitted += count;
+    if (state->submitted >= state->expected) state->reached.notify_all();
   }
-
-  bool timedOut() const {
-    std::lock_guard lock(mutex);
-    return expired;
-  }
-  size_t submissions() const {
-    std::lock_guard lock(mutex);
-    return submitted;
-  }
-  size_t deliveries() const {
-    std::lock_guard lock(mutex);
-    return delivered;
-  }
-};
-
-class GatedInputFile : public InputFile {
-  std::shared_ptr<InputFile> delegate;
-  BatchGate& gate;
-  bool fail;  // Every batch fails, without reaching the delegate.
-
-  void checkRead(ReadExtent extent, PartKind kind) const override { checkDelegate(*delegate, extent, kind); }
-
-public:
-  GatedInputFile(std::shared_ptr<InputFile> delegate, BatchGate& gate, bool fail)
-      : delegate(std::move(delegate)), gate(gate), fail(fail) { copyImage(*this->delegate); }
-
-  size_t size() override { return delegate->size(); }
-  HeldRange acquire(ByteRange range) override { return delegate->acquire(range); }
-  bool holdsFree() const override { return delegate->holdsFree(); }
-  void prefetch(size_t offset, size_t length) override { delegate->prefetch(offset, length); }
-
-  void acquireBatch(std::span<const ByteRange> ranges, AcquireDone done) noexcept override {
-    if (fail) {
-      gate.complete(std::move(done), {}, std::make_exception_ptr(FileIOException("injected batch failure")));
-      gate.submit();
-      return;
-    }
-    AcquireDone toGate;
+  void complete(const ReadDone& done, size_t slot, std::exception_ptr error) noexcept {
     try {
-      toGate = [target = &gate, done](std::vector<HeldRange>&& holds, std::exception_ptr error) mutable noexcept {
-        target->complete(std::move(done), std::move(holds), std::move(error));
+      std::lock_guard lock(state->mutex);
+      if (!state->open) { state->held.push_back({done, slot, error}); return; }
+    } catch (...) { error = std::current_exception(); }
+    state->deliver(done, slot, std::move(error));
+  }
+  bool timedOut() const { std::lock_guard lock(state->mutex); return state->expired; }
+  size_t submissions() const { std::lock_guard lock(state->mutex); return state->submitted; }
+  size_t deliveries() const { std::lock_guard lock(state->mutex); return state->delivered; }
+};
+
+class AutoGatedReadSource final : public ReadSource {
+  std::shared_ptr<ReadSource> inner;
+  std::shared_ptr<SourceGate> gate;
+  bool fail;
+public:
+  AutoGatedReadSource(std::shared_ptr<ReadSource> inner, std::shared_ptr<SourceGate> gate, bool fail)
+      : inner(std::move(inner)), gate(std::move(gate)), fail(fail) {}
+  uint64_t size() const override { return inner->size(); }
+  const ReadIdentity& identity() const override { return inner->identity(); }
+  Shape shape() const override { return inner->shape(); }
+  void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
+    try {
+      ReadDone completion = [gate = gate, done](size_t slot, std::exception_ptr error) noexcept {
+        gate->complete(done, slot, std::move(error));
       };
+      if (fail) {
+        auto error = std::make_exception_ptr(FileIOException("injected source failure"));
+        for (size_t i = 0; i < ops.size(); ++i) completion(i, error);
+      } else inner->read(ops, std::move(completion));
     } catch (...) {
-      done({}, std::current_exception());
-      return;
+      auto error = std::current_exception();
+      for (size_t i = 0; i < ops.size(); ++i) done(i, error);
     }
-    delegate->acquireBatch(ranges, std::move(toGate));
-    gate.submit();
+    gate->submit(ops.size());
   }
 };
 
-// Gates the batches of every file it opens; the gate must outlive them.
-// Batches on the files named in `failing` fail.
+// Source gates sit below the image; logical strict checks belong above this directory.
 class GatedDirectory : public DelegatingDirectory {
   std::shared_ptr<ReferenceStorage> storage = std::make_shared<ReferenceStorage>();
   class Checksum final : public ChecksumReader {
     std::shared_ptr<ChecksumReader> inner;
     std::shared_ptr<ReferenceStorage> storage;
-    BatchGate& gate;
-    bool fail;
+    std::shared_ptr<ReadSource> heldSource;  // Same verified handle, including after replacement or unlink.
   public:
-    Checksum(std::shared_ptr<ChecksumReader> inner, std::shared_ptr<ReferenceStorage> storage, BatchGate& gate, bool fail)
-        : inner(std::move(inner)), storage(std::move(storage)), gate(gate), fail(fail) {}
+    Checksum(std::shared_ptr<ChecksumReader> inner, std::shared_ptr<ReferenceStorage> storage,
+             std::shared_ptr<SourceGate> gate, bool fail)
+        : inner(std::move(inner)), storage(std::move(storage)),
+          heldSource(std::make_shared<AutoGatedReadSource>(this->inner->source(), std::move(gate), fail)) {}
     uint64_t size() const override { return inner->size(); }
-    std::shared_ptr<ReadSource> source() override { return inner->source(); }
+    std::shared_ptr<ReadSource> source() override { return heldSource; }
     FileCheck checksum(const std::function<void(size_t)>& progress) override { return inner->checksum(progress); }
-    std::shared_ptr<InputFile> map() override {
-      auto file = inner->map();
-      if (file->holdsFree()) file = storage->open(inner->source());
-      return std::make_shared<GatedInputFile>(std::move(file), gate, fail);
-    }
+    std::shared_ptr<InputFile> map() override { return storage->open(heldSource); }
   };
 public:
-  BatchGate gate;
+  std::shared_ptr<SourceGate> gate;
   std::set<std::string, std::less<>> failing;
-
   GatedDirectory(std::shared_ptr<Directory> inner, size_t expected, std::chrono::milliseconds patience)
-      : DelegatingDirectory(std::move(inner)), gate(expected, patience) {}
-
+      : DelegatingDirectory(std::move(inner)), gate(std::make_shared<SourceGate>(expected, patience)) {}
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    auto source = delegate->openSource(name, options);
+    if (!source) return {};
+    return std::make_shared<AutoGatedReadSource>(std::move(source), gate, failing.contains(name));
+  }
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
-    auto file = delegate->openFile(name, options);
-    if (!file) return {};
-    // Keep an existing non-free image and its checks; direct delegates need a reference image.
-    if (file->holdsFree()) {
-      auto source = delegate->openSource(name, options);
-      if (!source) return {};
-      file = storage->open(std::move(source));
-    }
-    return std::make_shared<GatedInputFile>(std::move(file), gate, failing.contains(name));
+    auto source = openSource(name, options);
+    return source ? storage->open(std::move(source)) : nullptr;
   }
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
     auto reader = delegate->openChecksum(name, direct);

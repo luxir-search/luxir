@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "OwnershipShape.h"
 #include "SegmentCore.h"
 #include "luxir/store/ReadRound.h"
@@ -17,7 +18,7 @@ OwnershipShape::OwnershipShape(SegmentCore& core, const OwnershipDescriptor& des
     if (!parts[i]) continue;
     const auto& base = core.files[parts[i].location.filenum()];
     files[i] = base.file;
-    cached |= !base.file->holdsFree();
+    cached |= !ReadAdvice::isDirect(*base.file);
   }
   std::array<ReadView, 2> views;
   auto part = [&](size_t i) {

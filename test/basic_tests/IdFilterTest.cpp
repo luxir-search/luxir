@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -251,8 +252,9 @@ TEST_F(IdFilterTest, unparseableFilterIsCorruption) {
   RAMDir copy;
   for (const auto& file : segment.files) {
     auto input = iw->dir.openFile(file.name);
-    auto hold = input->acquire({0, input->size()});
-    std::string bytes(hold.getData(), hold.getLength());
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::ID_FILTER).whole());
+    std::string bytes(hold.data(), hold.size());
     if (file.name == damaged) bytes[part.location.offset()] = 9;  // No such kind.
     auto out = copy.createFile(file.name);
     OutputStream stream(out.get());

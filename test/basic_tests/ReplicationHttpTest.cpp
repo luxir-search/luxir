@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/server/ReplicationSource.h"
 #include <cstring>
 #include <future>
@@ -40,7 +41,7 @@ public:
   void install() {
     Signal::listen("replicationFileOpening", [self = shared_from_this()](void* value, void*, void*) -> void* {
       auto& file = *(std::shared_ptr<InputFile>*)value;
-      if (!file->holdsFree()) throw std::logic_error("transfer fixture needs a direct source mapping");
+      if (!ReadAdvice::isDirect(*file)) throw std::logic_error("transfer fixture needs a direct source mapping");
       OperationReadScope reads;
       auto bytes = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
       auto owner = std::make_shared<Files>();

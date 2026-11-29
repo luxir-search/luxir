@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
@@ -174,9 +175,11 @@ TEST_F(StoredFieldsTest, storedOnlyStringWritesJustTheStoredResource) {
   auto file = Postings::getIndexFileName(Postings::segmentKey(1, 1), 0);
   auto indirect = input.openFile(file);
   auto original = direct.openFile(file);
-  auto indirectHold = indirect->acquire({0, indirect->size()});
-  auto originalHold = original->acquire({0, original->size()});
-  EXPECT_EQ(std::string_view(indirectHold.bytes()), std::string_view(originalHold.bytes()));
+  OperationReadScope indirectHoldReads;
+  auto indirectHold = indirectHoldReads.scope.pin(ReadPart(*indirect, 0, indirect->size(), PartKind::CONTROL).whole());
+  OperationReadScope originalHoldReads;
+  auto originalHold = originalHoldReads.scope.pin(ReadPart(*original, 0, original->size(), PartKind::CONTROL).whole());
+  EXPECT_EQ(std::string_view(indirectHold), std::string_view(originalHold));
   SegmentCore core(input, 1, 1);
   EXPECT_EQ(1, core.rootReader().numFields());
   EXPECT_EQ(nullptr, core.rootReader().fieldInfo("label"));

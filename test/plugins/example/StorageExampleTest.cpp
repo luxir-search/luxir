@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <unistd.h>
@@ -146,20 +147,21 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
   auto range = catalogRangeFromManifest(segment.catalog);
   auto source = SegmentCore::source(segment.seg_id, segment.creator_epoch, range, segment.max_doc, snapshot.files);
   auto primary = writer->dir.openFile(Postings::getIndexFileName(segmentName, 0));
-  auto catalogBytes = primary->acquire({range.offset, range.length});
+  OperationReadScope catalogBytesReads;
+  auto catalogBytes = catalogBytesReads.scope.pin(ReadPart(*primary, range.offset, range.length, PartKind::CATALOG).whole());
   auto catalog = SegmentCatalog::decode(
-      SegmentCatalog::readDirectory(catalogBytes.bytes(), range, primary->size()), source.files, {});
+      SegmentCatalog::readDirectory(catalogBytes, range, primary->size()), source.files, {});
 
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counters, StrictWholeFiles::DENY);
   auto reader = std::make_shared<IndexReader>(dir, snapshot);
   auto& postings = reader->segments().front().postingsReader();
   std::map<uint32_t, std::set<std::pair<uint64_t, uint64_t>>> expected, metadata;
-  auto expectPart = [&](field_parts::Slice slice, ReadClass readClass = ReadClass::DATA) {
+  auto expectPart = [&](field_parts::Slice slice, bool metadataPart = false) {
     if (!slice.bytes) return;
     ASSERT_TRUE(slice);
     expected[slice.location.filenum()].emplace(slice.location.offset(), slice.bytes);
-    if (readClass == ReadClass::METADATA) metadata[slice.location.filenum()].emplace(slice.location.offset(), slice.bytes);
+    if (metadataPart) metadata[slice.location.filenum()].emplace(slice.location.offset(), slice.bytes);
   };
   auto check = [&] {
     postings.core().forEachBaseFile([&](uint32_t number, uint64_t) {
@@ -176,7 +178,7 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
     metadata[number].emplace(0, Postings::LUXIR_HEADER.size());
   });
   // The open acquires the headers and the catalog, nothing it can build later.
-  expectPart({{0, range.offset}, range.length}, ReadClass::METADATA);
+  expectPart({{0, range.offset}, range.length}, true);
   check();
   auto asks = [&] { return counters->totalSubmissions() + counters->totalChecks(); };
 
@@ -187,8 +189,8 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
     ASSERT_EQ(1u, terms.runs.size());
     auto offsets = record->termBlockOffsets();
     expectPart(terms.dictionaryBlocks());
-    expectPart(offsets, ReadClass::METADATA);
-    expectPart(record->termTrie(), ReadClass::METADATA);
+    expectPart(offsets, true);
+    expectPart(record->termTrie(), true);
     expectPart(terms.runs.front().docs);
     expectPart(record->normsValues(postings.maxDoc()));
     if (FieldType::hasPositions(record->flags)) expectPart(terms.runs.front().positions);
@@ -206,7 +208,7 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
   }
 
   // The first query that returns versions acquires the version runs, once.
-  expectPart(catalog.versionRuns().slice, ReadClass::METADATA);
+  expectPart(catalog.versionRuns().slice, true);
   for (int i = 0; i < 2; ++i) {
     auto before = asks();
     auto reads = counters->sourceReads();
@@ -290,21 +292,21 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
       EXPECT_LE(batches, 3u);
       int i = std::string_view(field->dictionaryBounds()->lower).front() - '0';
       uint64_t expectedRanges = 0;
-      auto expectPart = [&](field_parts::Slice part, ReadClass cls) {
+      auto expectPart = [&](field_parts::Slice part, bool metadataPart) {
         if (!part.bytes) return;
         ASSERT_TRUE(part);
         auto key = std::pair(part.location.offset(), part.bytes);
         EXPECT_FALSE(was.parts.contains(key));
         EXPECT_TRUE(after.parts.contains(key));
-        EXPECT_EQ(cls == ReadClass::METADATA, after.metadataParts.contains(key));
+        EXPECT_EQ(metadataPart, after.metadataParts.contains(key));
         ++expectedRanges;
       };
-      if (i < targets || i == count - 1) expectPart(field->idFilter(), ReadClass::METADATA);
+      if (i < targets || i == count - 1) expectPart(field->idFilter(), true);
       if (i < targets) {
-        expectPart(field->termBlockOffsets(), ReadClass::METADATA);
-        expectPart(field->termTrie(), ReadClass::METADATA);
-        expectPart(field->terms()->dictionaryBlocks(), ReadClass::DATA);
-        expectPart(versions.at(name), ReadClass::METADATA);
+        expectPart(field->termBlockOffsets(), true);
+        expectPart(field->termTrie(), true);
+        expectPart(field->terms()->dictionaryBlocks(), false);
+        expectPart(versions.at(name), true);
       }
       EXPECT_EQ(expectedRanges, after.parts.size() - was.parts.size());
       EXPECT_EQ(0u, after.acquires - was.acquires);
