@@ -137,19 +137,22 @@ struct Account {
 struct RefLedger final : Ledger, std::enable_shared_from_this<RefLedger> {
   std::shared_ptr<State> owner;
   std::shared_ptr<Account> account;
+  std::shared_ptr<RefLedger> parent;  // Active children borrow committed coverage and retain its owner.
+  size_t borrowers = 0;  // Children must finish before this ledger is adopted or released.
   ReadRole role;
   std::pmr::map<Key, std::shared_ptr<File>, KeyLess> pins;
   std::shared_ptr<RefLedger> children;  // Intrusive ownership links are prepared at ledger construction.
   std::shared_ptr<RefLedger> next;
   bool closed = false;
   bool adopted = false;
-  RefLedger(std::shared_ptr<State> owner, std::shared_ptr<Account> account, ReadRole role, Resource* resource)
-      : owner(std::move(owner)), account(std::move(account)), role(role), pins(resource) {}
+  RefLedger(std::shared_ptr<State> owner, std::shared_ptr<Account> account, ReadRole role, Resource* resource,
+            std::shared_ptr<RefLedger> parent = {})
+      : owner(std::move(owner)), account(std::move(account)), parent(std::move(parent)), role(role), pins(resource) {}
   ~RefLedger() override;
   bool contains(Key key) const {
     if (pins.contains(key)) return true;
     for (auto child = children.get(); child; child = child->next.get()) if (child->contains(key)) return true;
-    return false;
+    return parent && parent->contains(key);
   }
 };
 
@@ -280,7 +283,16 @@ struct State : std::enable_shared_from_this<State> {
   ReadView pin(RefLedger& ledger, const std::shared_ptr<File>& file, ReadExtent extent);
   void dropPin(RefLedger& ledger, Key key) noexcept;
   void releaseLocked(RefLedger& ledger) noexcept;
-  void release(RefLedger& ledger) noexcept { std::lock_guard lock(mutex); releaseLocked(ledger); }
+  void release(RefLedger& ledger) noexcept {
+    std::shared_ptr<RefLedger> parent;
+    {
+      std::lock_guard lock(mutex);
+      releaseLocked(ledger);
+      parent = std::move(ledger.parent);
+      if (parent) --parent->borrowers;
+    }
+    // Dropping the last parent handle can release that ledger; do it outside the mutex.
+  }
   void prune(RefLedger& round, const RefLedger& parent) noexcept;
   void plan(const std::shared_ptr<File>& file, ReadExtent extent);
   void collect(SlotList& ready) noexcept;
@@ -344,6 +356,7 @@ void State::dropPin(RefLedger& ledger, Key key) noexcept {
 
 void State::releaseLocked(RefLedger& ledger) noexcept {
   if (ledger.closed) return;
+  assert(!ledger.borrowers);
   for (const auto& [key, ignored] : ledger.pins) dropPin(ledger, key);
   ledger.pins.clear();
   while (ledger.children) {
@@ -570,9 +583,18 @@ public:
     return file;
   }
   std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
-                                       std::shared_ptr<Ledger> = {}) override {
+                                       std::shared_ptr<Ledger> parent = {}) override {
     if (!account) throw std::invalid_argument("ledger needs a pin account");
     std::lock_guard lock(state->mutex);
+    if (parent) {
+      auto owner = std::dynamic_pointer_cast<RefLedger>(parent);
+      if (!owner) throw std::invalid_argument("foreign parent ledger");
+      state->check(*owner);
+      if (owner->role != role || owner->account->hook != account) throw std::invalid_argument("parent role or account mismatch");
+      auto child = allocated<RefLedger>(state->root, state, owner->account, role, state->root.get(), owner);
+      ++owner->borrowers;
+      return child;
+    }
     for (auto it = state->accounts.begin(); it != state->accounts.end();) {
       if (it->second.expired()) it = state->accounts.erase(it);
       else ++it;
@@ -639,11 +661,15 @@ public:
   void adopt(Ledger& parent, Ledger& round) noexcept override {
     auto& target = dynamic_cast<RefLedger&>(parent);
     auto& source = dynamic_cast<RefLedger&>(round);
+    std::shared_ptr<RefLedger> keepParent;
     std::lock_guard lock(state->mutex);
     assert(&target != &source && target.owner == state && source.owner == state);
     assert(!target.closed && !target.adopted && !source.closed && !source.adopted);
     assert(target.account == source.account && target.role == source.role);
+    assert(!source.borrowers && (!source.parent || source.parent.get() == &target));
     state->prune(source, target);
+    keepParent = std::move(source.parent);
+    if (keepParent) --keepParent->borrowers;
     source.adopted = true;
     if (!source.pins.empty() || source.children) {
       source.next = std::move(target.children);

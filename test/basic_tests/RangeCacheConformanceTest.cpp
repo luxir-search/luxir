@@ -9,14 +9,12 @@ namespace luxir::test {
 namespace {
 
 std::shared_ptr<cache::CacheCore> makeRangeCache(uint64_t budget, uint64_t chunkBytes,
-                                                 std::shared_ptr<AllocationAccount>) {
+                                                 std::shared_ptr<AllocationAccount> allocations) {
   cache::CacheOptions options;
   options.capacityBytes = budget;
   options.chunkBytes = chunkBytes;
   options.reclaimReserveBytes = 0;  // No background thread: reclaim runs only as an ask's one attempt.
-  // Two cases count one source op per asked chunk, so adjacent chunks must not merge into one read.
-  options.maxReadBytes = chunkBytes;
-  return std::make_shared<cache::RangeCache>(options);
+  return std::make_shared<cache::RangeCache>(options, std::move(allocations));
 }
 
 }  // namespace

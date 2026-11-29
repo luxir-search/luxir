@@ -38,6 +38,8 @@ struct CacheRead {
 };
 
 // Exactly once for every required slot, even on partial scheduling failure; never throws.
+// Publishes storage results only. May reenter tryPin/submit, but must not wait for source I/O,
+// including a cold pin, round wait or draining destruction; hand that work back to the owner.
 using CacheDone = std::function<void(size_t slot, ReadView view, std::exception_ptr error)>;
 
 // Both the independent test engine and the production core implement this protocol-neutral seam.
@@ -48,7 +50,7 @@ public:
   virtual std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) = 0;
   // A child shares its parent's entitlement and may rely on coverage the parent already holds. Same
-  // role, account and engine; the parent outlives the child's adoption or release.
+  // role, account and engine; the parent stays active until the child's adoption or release.
   virtual std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
       std::shared_ptr<Ledger> parent = {}) = 0;
   // Check extent.fileSize against file, protect slack, charge union before publishing a view.
@@ -57,6 +59,7 @@ public:
   virtual void submit(Ledger& round, std::span<const CacheRead> required,
       std::span<const CacheRead> advisory, CacheDone done) noexcept = 0;
   // Transfer stable nodes without allocation or accounting changes; same role/account/engine only.
+  // A child with a declared parent can only be adopted by that parent, after its own children finish.
   virtual void adopt(Ledger& parent, Ledger& round) noexcept = 0;
   // Once, after users and required work join, for an unadopted ledger or an owning parent.
   virtual void release(Ledger& ledger) noexcept = 0;

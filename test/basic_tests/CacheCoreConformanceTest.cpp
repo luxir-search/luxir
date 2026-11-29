@@ -17,10 +17,50 @@
 #include "test/ReadSources.h"
 
 namespace luxir::test {
+
+void CacheCoreConformance::SetUp() {
+  LuxirTest::SetUp();
+  std::string_view name = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+  name = name.substr(0, name.find('/'));
+  for (const auto& entry : GetParam().knownFailures) {
+    if (entry.test != name) continue;
+    known = &entry;
+    reporter = std::make_unique<::testing::ScopedFakeTestPartResultReporter>(
+        ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD, &results);
+    break;
+  }
+}
+
+void CacheCoreConformance::TearDown() {
+  reporter.reset();
+  LuxirTest::TearDown();
+  if (!known) return;
+  std::string failures;
+  bool unexpected = false;
+  for (int i = 0; i < results.size(); ++i) {
+    const auto& part = results.GetTestPartResult(i);
+    if (part.skipped()) { GTEST_SKIP() << part.message(); }
+    if (!part.failed()) continue;
+    if (std::string_view(part.message()).find("[cache contract]") == std::string_view::npos) {
+      ADD_FAILURE_AT(part.file_name(), part.line_number()) << part.message();
+      unexpected = true;
+    } else failures += std::string(part.message()) + '\n';
+  }
+  if (unexpected) return;
+  ASSERT_FALSE(failures.empty()) << "Unexpected pass: remove known failure " << known->test;
+  GTEST_SKIP() << "KNOWN FAILURE " << GetParam().name << '.' << known->test << ": " << known->reason << '\n' << failures;
+}
+
 namespace {
 using namespace cache;
 using namespace std::chrono_literals;
 constexpr uint64_t CHUNK = 64 * 1024;
+
+std::optional<int64_t> threadRetainedBytes() {
+  auto deallocated = threadDeallocatedBytes();
+  if (deallocated) return (int64_t)*threadAllocatedBytes() - (int64_t)*deallocated;
+  return std::nullopt;
+}
 
 class Allocations final : public AllocationAccount {
   mutable std::mutex mutex;
@@ -189,6 +229,59 @@ public:
   }
 };
 
+// Enforces an actual source limit, independently of the cache's physical chunk size.
+class LimitedSource final : public ReadSource {
+  std::shared_ptr<ReadSource> inner;
+  uint64_t maximum;
+  std::exception_ptr tooLarge = std::make_exception_ptr(std::length_error("source op exceeds maximum"));
+public:
+  LimitedSource(std::shared_ptr<ReadSource> inner, uint64_t maximum) : inner(std::move(inner)), maximum(maximum) {}
+  uint64_t size() const override { return inner->size(); }
+  const ReadIdentity& identity() const override { return inner->identity(); }
+  Shape shape() const override {
+    auto shape = inner->shape();
+    shape.maxBytes = shape.maxBytes ? std::min(shape.maxBytes, maximum) : maximum;
+    return shape;
+  }
+  void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
+    for (const auto& op : ops) {
+      if (op.length <= maximum) continue;
+      for (size_t i = 0; i < ops.size(); ++i) done(i, tooLarge);
+      return;
+    }
+    inner->read(ops, std::move(done));
+  }
+};
+
+struct OpenRendezvous {
+  std::mutex mutex;
+  std::condition_variable changed;
+  unsigned arrived = 0;
+  void meet() {
+    std::unique_lock lock(mutex);
+    ++arrived;
+    changed.notify_all();
+    // A core may serialize opens across shape(); that legal ordering must not deadlock this test.
+    changed.wait_for(lock, 250ms, [&] { return arrived == 2; });
+  }
+};
+
+class RacingOpenSource final : public ReadSource {
+  std::shared_ptr<ReadSource> inner;
+  std::shared_ptr<OpenRendezvous> rendezvous;
+  mutable std::atomic<bool> arrived = false;
+public:
+  RacingOpenSource(std::shared_ptr<ReadSource> inner, std::shared_ptr<OpenRendezvous> rendezvous)
+      : inner(std::move(inner)), rendezvous(std::move(rendezvous)) {}
+  uint64_t size() const override { return inner->size(); }
+  const ReadIdentity& identity() const override { return inner->identity(); }
+  Shape shape() const override {
+    if (!arrived.exchange(true)) rendezvous->meet();
+    return inner->shape();
+  }
+  void read(std::span<const ReadOp> ops, ReadDone done) noexcept override { inner->read(ops, std::move(done)); }
+};
+
 } // namespace
 
 TEST_P(CacheCoreConformance, StableOverlappingRepeatedLargerAndWholeViews) {
@@ -248,7 +341,7 @@ TEST_P(CacheCoreConformance, EmptyExtentsNeverReadOrPin) {
 
 TEST_P(CacheCoreConformance, RoundLifecycleAndIndependentOutcomes) {
   Harness h(GetParam());
-  auto gate = std::make_shared<GatedReadSource>(h.pread(2 * CHUNK));
+  auto gate = std::make_shared<GatedReadSource>(std::make_shared<LimitedSource>(h.pread(2 * CHUNK), CHUNK));
   auto count = std::make_shared<CountingReadSource>(gate);
   auto file = h.open(count);
   Scope scope(h.core);
@@ -418,22 +511,29 @@ TEST_P(CacheCoreConformance, RepeatedAdoptionOfTheSameCoverageStaysBounded) {
 }
 
 TEST_P(CacheCoreConformance, AdoptionNeedsNoAllocationAndPinsKeepTheFileAlive) {
+  if (!memtrack::counting_enabled) GTEST_SKIP() << "allocation counter requires jemalloc or a sanitizer";
   Harness h(GetParam());
-  auto source = h.ram(CHUNK);
+  constexpr uint64_t chunks = 128;
+  auto source = h.ram(chunks * CHUNK);
   auto file = h.open(source);
   Scope scope(h.core, std::make_shared<Pins>(), ReadRole::PERSISTENT);
   ReadView saved;
   {
     auto round = scope.round();
-    round.require(range(file, CHUNK, 3, 17)); round.submit(); round.wait();
-    ASSERT_TRUE(round.ok(0));
-    saved = round.view(0);
+    // Enough distinct starts to exercise adoption index growth, not just its inline capacity.
+    for (uint64_t i = 0; i < chunks; ++i) round.require(range(file, source->size(), i * CHUNK + 3, 17));
+    round.submit(); round.wait();
+    for (size_t i = 0; i < chunks; ++i) ASSERT_TRUE(round.ok(i));
+    saved = round.view(chunks - 1);
     h.allocations->limit(0);
+    memtrack::AllocScope allocations;
     round.adopt();
+    auto bytes = allocations.bytes();
+    EXPECT_EQ(0, bytes) << "[cache contract] adoption must not allocate, even without an account reservation";
   }
   file.reset(); source.reset();
-  checkBytes(saved, 3);
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  checkBytes(saved, (chunks - 1) * CHUNK + 3);
+  EXPECT_EQ(chunks * CHUNK, scope.account->bytes());
   scope.close(); scope.account->checkDrained();
 }
 
@@ -506,7 +606,7 @@ TEST_P(CacheCoreConformance, HardCapDropsAdviceAndFailsDemandWithAllDataPinned) 
 
 TEST_P(CacheCoreConformance, PartialSourceEnqueueFailureSettlesEverySlot) {
   Harness h(GetParam());
-  auto gate = std::make_shared<GatedReadSource>(h.pread(2 * CHUNK));
+  auto gate = std::make_shared<GatedReadSource>(std::make_shared<LimitedSource>(h.pread(2 * CHUNK), CHUNK));
   gate->setEnqueueLimit(1);
   auto count = std::make_shared<CountingReadSource>(gate);
   auto file = h.open(count);
@@ -590,6 +690,163 @@ TEST_P(CacheCoreConformance, IdentityConflictsAndExtentValidation) {
   EXPECT_THROW(h.core->tryPin(*scope.ledger, *file, ReadExtent(CHUNK + 1, 0, 1), PartKind::DOCS), std::exception);
 }
 
+TEST_P(CacheCoreConformance, LivePinKeepsCanonicalIdentityAcrossReopen) {
+  Harness h(GetParam());
+  auto count = std::make_shared<CountingReadSource>(h.ram(CHUNK));
+  Scope scope(h.core);
+  auto file = h.open(count);
+  auto saved = scope.pin(range(file, CHUNK, 3, 17));
+  file.reset();
+  auto reopened = h.open(count);
+  auto hit = h.core->tryPin(*scope.ledger, *reopened, ReadExtent(CHUNK, 3, 17), PartKind::DOCS);
+  EXPECT_TRUE(hit) << "[cache contract] a live pin retains canonical residency across reopen";
+  if (hit) { EXPECT_EQ(saved.data(), hit->data()) << "[cache contract] one address per live identity"; }
+  checkBytes(saved, 3);
+  EXPECT_EQ(1, count->snapshot().ops);
+  EXPECT_EQ(CHUNK, scope.account->bytes());
+}
+
+TEST_P(CacheCoreConformance, ConcurrentOpensRejectConflictingSizes) {
+  Harness h(GetParam());
+  auto small = h.ram(CHUNK);
+  auto large = std::make_shared<RAMReadSource>(std::shared_ptr<char[]>(new char[2 * CHUNK]), 2 * CHUNK, small->identity());
+  auto rendezvous = std::make_shared<OpenRendezvous>();
+  auto open = [&](std::shared_ptr<ReadSource> inner) -> std::shared_ptr<FileState> {
+    auto source = std::make_shared<RacingOpenSource>(std::move(inner), rendezvous);
+    try { return h.open(source); }
+    catch (const std::invalid_argument&) { return {}; }
+  };
+  auto first = std::async(std::launch::async, open, small);
+  auto second = std::async(std::launch::async, open, large);
+  // Keep both results alive until both opens have finished, including the losing publication check.
+  auto a = first.get();
+  auto b = second.get();
+  EXPECT_NE((bool)a, (bool)b) << "[cache contract] exactly one conflicting open must succeed";
+}
+
+TEST_P(CacheCoreConformance, MetadataAloneExhaustsTheCacheBudget) {
+  constexpr uint64_t budget = CHUNK;
+  auto allocations = std::make_shared<Allocations>();
+  auto pins = std::make_shared<Pins>();
+  std::shared_ptr<CacheCore> core;
+  std::vector<std::shared_ptr<Ledger>> ledgers;
+  bool refused = false;
+  try {
+    core = GetParam().create(budget, CHUNK, allocations);
+    // Even the opaque Ledger objects exceed the cap at this count; no data file is opened.
+    for (size_t i = 0; i <= budget / sizeof(Ledger); ++i) ledgers.push_back(core->createLedger(ReadRole::REQUEST, pins));
+  } catch (const std::exception&) { refused = true; }
+  EXPECT_TRUE(refused) << "[cache contract] metadata must face the cache cap without any data fills";
+  EXPECT_LE(allocations->bytes(), budget);
+  for (auto& ledger : ledgers) core->release(*ledger);
+  ledgers.clear(); core.reset();
+  allocations->checkDrained(); pins->checkDrained();
+}
+
+TEST_P(CacheCoreConformance, SourceMaximumSmallerThanChunkIsRespected) {
+  Harness h(GetParam());
+  constexpr uint64_t maximum = CHUNK / 3 + 1;
+  auto count = std::make_shared<CountingReadSource>(std::make_shared<LimitedSource>(h.ram(CHUNK + 17), maximum));
+  auto file = h.open(count);
+  Scope scope(h.core);
+  auto round = scope.round();
+  round.require(range(file, count->size(), 0, count->size()));
+  round.submit(); round.wait();
+  EXPECT_TRUE(round.ok(0)) << "[cache contract] a chunk must fill through bounded source ops";
+  if (round.ok(0)) checkBytes(round.view(0), 0);
+  auto counts = count->snapshot();
+  EXPECT_EQ(count->size(), counts.bytes);
+  for (auto op : counts.submissions) {
+    EXPECT_LE(op.length, maximum) << "[cache contract] source maximum is a limit, not a preference";
+  }
+}
+
+TEST_P(CacheCoreConformance, IncreasingOverlapsKeepLedgerMemoryBounded) {
+  if (!threadRetainedBytes()) GTEST_SKIP() << "retained heap counter requires jemalloc";
+  Harness h(GetParam());
+  constexpr uint64_t chunks = 128;
+  constexpr uint64_t allowance = 512 * chunks;
+  auto count = std::make_shared<CountingReadSource>(h.ram(chunks * CHUNK));
+  auto file = h.open(count);
+  Scope scope(h.core);
+  auto whole = scope.pin(range(file, count->size(), 0, count->size()));
+  auto calls = count->snapshot().calls;
+  h.allocations->limit(h.allocations->bytes() + allowance);
+  bool valid = true;
+  auto before = *threadRetainedBytes();
+  for (uint64_t first = 0; first < chunks; ++first) {
+    for (uint64_t last = first; last < chunks; ++last) {
+      auto view = h.core->tryPin(*scope.ledger, *file,
+          ReadExtent(count->size(), first * CHUNK, (last - first + 1) * CHUNK - kReadViewSlack), PartKind::DOCS);
+      valid &= view && view->data() == whole.data() + first * CHUNK;
+    }
+  }
+  auto bytes = *threadRetainedBytes() - before;
+  EXPECT_TRUE(valid);
+  // All coverage is already owned: allow linear indexing space, never one record per interval.
+  EXPECT_LE(bytes, (long)allowance) << "[cache contract] overlapping asks cannot accumulate quadratic ledger metadata";
+  EXPECT_EQ(calls, count->snapshot().calls);
+  EXPECT_EQ(chunks * CHUNK, scope.account->bytes());
+}
+
+TEST_P(CacheCoreConformance, ChildLedgerReusesParentCoverageWithoutAllocating) {
+  if (!memtrack::counting_enabled) GTEST_SKIP() << "allocation counter requires jemalloc or a sanitizer";
+  Harness h(GetParam());
+  auto count = std::make_shared<CountingReadSource>(h.ram(2 * CHUNK));
+  auto file = h.open(count);
+  Scope parent(h.core);
+  auto saved = parent.pin(range(file, count->size(), 3, 17));
+  auto child = h.core->createLedger(parent.role, parent.account, parent.ledger);
+  auto charged = h.allocations->bytes();
+  auto calls = count->snapshot().calls;
+  memtrack::AllocScope allocations;
+  auto view = h.core->tryPin(*child, *file, ReadExtent(count->size(), 3, 17), PartKind::DOCS);
+  auto bytes = allocations.bytes();
+  EXPECT_EQ(0, bytes) << "[cache contract] borrowing parent coverage creates no child record";
+  // The fill's own bookkeeping may still be released on the engine's thread, so only growth fails.
+  EXPECT_GE(charged, h.allocations->bytes()) << "[cache contract] borrowing requires no ledger allocation";
+  EXPECT_EQ(CHUNK, parent.account->bytes());
+  EXPECT_EQ(calls, count->snapshot().calls);
+  ASSERT_TRUE(view); EXPECT_EQ(saved.data(), view->data());
+  h.core->release(*child); child.reset();
+  checkBytes(saved, 3);
+  // A real child frontier may add its own coverage; adoption keeps both inherited and new views.
+  auto round = parent.round();
+  round.require(range(file, count->size(), 3, 17));
+  round.require(range(file, count->size(), CHUNK + 3, 17));
+  round.submit(); round.wait();
+  ASSERT_TRUE(round.ok(0)); ASSERT_TRUE(round.ok(1));
+  auto added = round.view(1);
+  round.adopt();
+  EXPECT_EQ(2 * CHUNK, parent.account->bytes());
+  checkBytes(added, CHUNK + 3);
+}
+
+TEST_P(CacheCoreConformance, ChildLedgerValidatesAndRetainsParent) {
+  Harness h(GetParam()), other(GetParam());
+  auto account = std::make_shared<Pins>();
+  auto parent = h.core->createLedger(ReadRole::REQUEST, account);
+  auto rejected = [&](const std::shared_ptr<CacheCore>& core, ReadRole role, const std::shared_ptr<Pins>& pins) {
+    try {
+      auto child = core->createLedger(role, pins, parent);
+      core->release(*child);
+      return false;
+    } catch (const std::exception&) { return true; }
+  };
+  EXPECT_TRUE(rejected(h.core, ReadRole::OPERATION, account)) << "[cache contract] parent role must agree";
+  EXPECT_TRUE(rejected(h.core, ReadRole::REQUEST, std::make_shared<Pins>())) << "[cache contract] parent account must agree";
+  EXPECT_TRUE(rejected(other.core, ReadRole::REQUEST, account)) << "[cache contract] parent engine must agree";
+  auto child = h.core->createLedger(ReadRole::REQUEST, account, parent);
+  std::weak_ptr<Ledger> retained = parent;
+  parent.reset();
+  EXPECT_FALSE(retained.expired()) << "[cache contract] the child retains its parent's ownership";
+  h.core->release(*child); child.reset();
+  EXPECT_TRUE(retained.expired());
+  parent = h.core->createLedger(ReadRole::REQUEST, account);
+  h.core->release(*parent);
+  EXPECT_TRUE(rejected(h.core, ReadRole::REQUEST, account)) << "[cache contract] a released parent cannot lend coverage";
+}
+
 TEST_P(CacheCoreConformance, CompletionCanReenterTheEngine) {
   Harness h(GetParam());
   auto file = h.open(h.ram(CHUNK));
@@ -604,6 +861,37 @@ TEST_P(CacheCoreConformance, CompletionCanReenterTheEngine) {
     complete.set_value();
   });
   done.get();
+}
+
+TEST_P(CacheCoreConformance, CompletionCanSubmitColdWorkWithoutWaiting) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(h.ram(2 * CHUNK));
+  auto file = h.open(gate);
+  Scope first(h.core), second(h.core);
+  auto a = range(file, gate->size(), 0, 1);
+  auto b = range(file, gate->size(), CHUNK, 1);
+  std::promise<void> returned, complete;
+  auto returnedFuture = returned.get_future();
+  auto completeFuture = complete.get_future();
+  DrainGate drain{gate};
+  h.core->submit(*first.ledger, std::span(&a, 1), {}, [&](size_t, ReadView, std::exception_ptr error) noexcept {
+    EXPECT_FALSE(error);
+    EXPECT_FALSE(h.core->tryPin(*second.ledger, *file, b.extent, b.kind));
+    // Rule 12: publish/submit here, then return; a cold pin or wait here is explicitly unsupported.
+    h.core->submit(*second.ledger, std::span(&b, 1), {}, [&](size_t, ReadView view, std::exception_ptr failure) noexcept {
+      EXPECT_FALSE(failure);
+      if (!failure) { EXPECT_EQ(expected(CHUNK), view[0]); }
+      complete.set_value();
+    });
+    returned.set_value();
+  });
+  await([&] { return !gate->pending().empty(); });
+  gate->complete(gate->pending()[0]);
+  returnedFuture.get();
+  EXPECT_EQ(std::future_status::timeout, completeFuture.wait_for(0ms));
+  await([&] { return !gate->pending().empty(); });
+  gate->complete(gate->pending()[0]);
+  completeFuture.get();
 }
 
 TEST_P(CacheCoreConformance, EvictionReclaimsReleasedDataButProtectsSlack) {
