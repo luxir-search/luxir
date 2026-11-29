@@ -822,7 +822,7 @@ TEST(ReadFacadeTest, SignaledSearchLeavesASharedSinglePinFill) {
         EXPECT_EQ(1u, requests[staying]->responses.size());
         EXPECT_EQ(!failure, requests[staying]->ok());
         if (failure == ESTALE) { EXPECT_EQ("storage_read_expired", requests[staying]->errorCode()); }
-        if (failure == EIO) { EXPECT_TRUE(requests[staying]->errorMsg().starts_with("read source:")); }
+        if (failure == EIO) { EXPECT_TRUE(requests[staying]->errorMsg().find("error (ref") != std::string::npos); }
         EXPECT_EQ(1u, source->snapshot().ops);
       }
     }

@@ -147,7 +147,8 @@ public:
     if (dynamic_cast<const ApiError*>(&e) != nullptr) {
       LOG_WARN("update rejected: {}", err->what());
     } else {
-      LOG_ERROR("update failed: {}\nStack trace:\n{}", err->what(), getStackTrace());
+      // err->what() is the client-facing (redacted) text; log the real one.
+      LOG_ERROR("update failed: {} [{}]\nStack trace:\n{}", e.what(), err->what(), getStackTrace());
     }
     return setLuxirError(std::move(err));
   }

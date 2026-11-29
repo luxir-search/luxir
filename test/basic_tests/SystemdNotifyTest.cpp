@@ -109,10 +109,10 @@ TEST_F(SystemdNotifyTest, ProbeHealthNeedsALiveServer) {
     HttpServer server(node, 1, 0);
     server.start();
     port = server.getPort();
-    EXPECT_TRUE(systemd::probeHealth(port, std::chrono::seconds(5)));
+    EXPECT_TRUE(systemd::probeHealth("127.0.0.1", port, false, std::chrono::seconds(5)));
     server.shutdown();
   }
-  EXPECT_FALSE(systemd::probeHealth(port, std::chrono::seconds(1)));
+  EXPECT_FALSE(systemd::probeHealth("127.0.0.1", port, false, std::chrono::seconds(1)));
 }
 
 } // namespace

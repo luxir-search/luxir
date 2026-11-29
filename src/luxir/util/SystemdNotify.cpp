@@ -4,6 +4,9 @@
 #include "SystemdNotify.h"
 
 #include <arpa/inet.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <memory>
 #include <cerrno>
 #include <cstddef>
 #include <charconv>
@@ -84,19 +87,48 @@ std::chrono::microseconds watchdogTimeout() {
   return std::chrono::microseconds((long long)usec);
 }
 
-bool probeHealth(int port, std::chrono::milliseconds timeout) {
+bool probeHealth(const std::string& host, int port, bool tls, std::chrono::milliseconds timeout) {
   auto deadline = std::chrono::steady_clock::now() + timeout;
-  Fd sock(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-  if (sock.fd < 0) return false;
+  // `host` is the listener's bind address; a wildcard is reached over loopback.
   sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons((uint16_t)port);
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (::connect(sock.fd, (const sockaddr*)&addr, sizeof(addr)) != 0) {
+  sockaddr_in6 addr6{};
+  bool v6 = host.find(':') != std::string::npos;
+  if (v6) {
+    addr6.sin6_family = AF_INET6;
+    addr6.sin6_port = htons((uint16_t)port);
+    if (::inet_pton(AF_INET6, host.c_str(), &addr6.sin6_addr) != 1) return false;
+    if (IN6_IS_ADDR_UNSPECIFIED(&addr6.sin6_addr)) addr6.sin6_addr = in6addr_loopback;
+  } else {
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) return false;
+    if (addr.sin_addr.s_addr == htonl(INADDR_ANY)) addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  }
+  Fd sock(::socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+  if (sock.fd < 0) return false;
+  const sockaddr* target = v6 ? (const sockaddr*)&addr6 : (const sockaddr*)&addr;
+  if (::connect(sock.fd, target, v6 ? sizeof(addr6) : sizeof(addr)) != 0) {
     if (errno != EINPROGRESS || !waitFor(sock.fd, POLLOUT, deadline)) return false;
     int err = 0;
     socklen_t errLen = sizeof(err);
     if (::getsockopt(sock.fd, SOL_SOCKET, SO_ERROR, &err, &errLen) != 0 || err != 0) return false;
+  }
+
+  // Over TLS a completed handshake is the answer: it needs the accept thread and
+  // an I/O shard. A request would need a client certificate under mutual TLS.
+  if (tls) {
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_client_method()), &SSL_CTX_free);
+    if (!ctx) return false;
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(ctx.get()), &SSL_free);
+    if (!ssl || SSL_set_fd(ssl.get(), sock.fd) != 1) return false;
+    for (;;) {
+      ERR_clear_error();
+      int rc = SSL_connect(ssl.get());
+      if (rc == 1) return true;
+      int error = SSL_get_error(ssl.get(), rc);
+      if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) return false;
+      if (!waitFor(sock.fd, error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline)) return false;
+    }
   }
 
   static constexpr std::string_view request =

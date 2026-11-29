@@ -2961,7 +2961,7 @@ TEST_F(IndexWriterTest, failedLiveDocsInstallRetriesTheSameGeneration) {
     ExpectLog quiet("injected live docs install failure");
     auto result = helper.deleteById("b", UpdateMessage::COMMIT);
     ASSERT_FALSE(result.success);
-    EXPECT_NE(std::string::npos, result.error_message.find("injected live docs install failure"));
+    EXPECT_NE(std::string::npos, result.error_message.find("internal error (ref")) << result.error_message;
   }
   auto writer = helper.getIndexWriter();
   ASSERT_EQ(1u, writer->segInfos.size());

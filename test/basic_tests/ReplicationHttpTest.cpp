@@ -421,8 +421,8 @@ TEST_F(ReplicationHttpTest, wholeFileOverCacheCapFailsWithoutBypass) {
   cache->install();
   auto response = get(fileUrl(*first, file.name));
   EXPECT_EQ(500, response.result_int());
-  EXPECT_NE(std::string::npos, response.body().find("cache resource exhausted"));
-  EXPECT_NE(std::string::npos, response.body().find("budget=4194304"));
+  // The cache's diagnostics go to the server log.
+  EXPECT_NE(std::string::npos, response.body().find("internal error (ref")) << response.body();
   EXPECT_TRUE(waitForTransferRelease(*cache));
 }
 

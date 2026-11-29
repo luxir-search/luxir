@@ -26,6 +26,6 @@ std::chrono::microseconds watchdogTimeout();
 
 // GET /health on 127.0.0.1:port; true on a 200 response within `timeout`
 // (connect, send and receive together).
-bool probeHealth(int port, std::chrono::milliseconds timeout);
+bool probeHealth(const std::string& host, int port, bool tls, std::chrono::milliseconds timeout);
 
 } // namespace luxir::systemd

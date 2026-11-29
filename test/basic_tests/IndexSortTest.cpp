@@ -563,7 +563,7 @@ TEST_F(IndexSortTest, finishedRowsVerifyThePrefixBeforeSwap) {
     CollectionHelper::UpdateBuilder force;
     auto result = h->submit(force.commit(true, 1));
     EXPECT_FALSE(result.success);
-    EXPECT_NE(std::string::npos, result.error_message.find("violates planned index sort"));
+    EXPECT_NE(std::string::npos, result.error_message.find("see server log"));
     EXPECT_EQ(original, readDurableIndexInfo(dir)->segments[0].seg_id);
   }
   forceMerge(*h);

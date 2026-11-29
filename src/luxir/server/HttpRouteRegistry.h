@@ -57,6 +57,7 @@ struct HttpRoute {
   std::vector<std::string> segments;  // pattern split on '/', "{name}" for a capture
   HttpHandler handler;
   bool mutating = false;  // refused on a read-only node
+  bool admin = false;     // served only on admin listeners
 };
 
 // Plugin HTTP routes. A pattern is either under /_plugins/ (node level) or
@@ -82,7 +83,9 @@ public:
 
   // Throws std::invalid_argument on a bad method, pattern, duplicate or
   // overlapping pattern, or a null handler, std::logic_error after freeze.
-  void add(std::string method, std::string pattern, HttpHandler handler, bool mutating = false);
+  // admin: served only on admin listeners (see ListenerRole).
+  void add(std::string method, std::string pattern, HttpHandler handler, bool mutating = false,
+           bool admin = false);
   // The routes whose pattern matches `path`, or nullopt.
   std::optional<Match> match(std::string_view path) const;
   const std::vector<HttpRoute>& routes() const { return list; }
