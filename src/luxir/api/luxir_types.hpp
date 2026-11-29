@@ -469,6 +469,7 @@ struct IndexStats {
   uint64_t inverters_flushing = 0;
   uint64_t commits = 0;
   uint64_t retained_delete_bytes = 0;
+  uint64_t vector_overlay_builds_running = 0;
   std::span<const AuxStats> aux_indexes;
   QueryCacheStats query_cache;
   std::span<const SegmentStats> segments;

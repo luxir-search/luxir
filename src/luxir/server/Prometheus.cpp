@@ -217,6 +217,7 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.counter("luxir_snapshot_pin_drops_total", "Snapshot pins dropped before release.", (double)index.pin_idle_drops, labels + ",reason=\"idle\"");
     r.counter("luxir_snapshot_pin_drops_total", "Snapshot pins dropped before release.", (double)index.pin_budget_drops, labels + ",reason=\"budget\"");
     r.gauge("luxir_merge_tasks", "Outstanding merge tasks, including queued work.", (double)index.active_merges, labels);
+    r.gauge("luxir_vector_overlay_builds", "Commits building vector overlays, through publication.", (double)index.vector_overlay_builds_running, labels);
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_busy, labels + ",state=\"busy\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_idle, labels + ",state=\"idle\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_flushing, labels + ",state=\"flushing\"");
