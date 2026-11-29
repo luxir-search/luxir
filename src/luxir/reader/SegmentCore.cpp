@@ -114,6 +114,30 @@ ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKin
   return scope->pin(ReadPart(file, part.location.offset(), part.bytes, kind).whole());
 }
 
+void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
+  auto* scope = currentReadScope;
+  if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
+  std::optional<ReadRound> round;
+  std::vector<std::pair<size_t, size_t>> missing;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const auto& part = parts[i];
+    auto range = ReadPart(file, part.slice.location.offset(), part.slice.bytes, part.kind).whole();
+    if (auto view = scope->tryPin(range)) views[i] = *view;
+    else {
+      if (!round) round.emplace(*scope);
+      missing.emplace_back(i, round->require(range));
+    }
+  }
+  if (!round) return;
+  round->submit();
+  round->wait();
+  round->adopt();
+  for (auto [part, slot] : missing) {
+    if (!round->ok(slot)) std::rethrow_exception(round->error(slot));
+    views[part] = round->view(slot);
+  }
+}
+
 SegmentCore::VersionResource::VersionResource(const SegmentCore& core) : reads(ReadRole::PERSISTENT) {
   const auto& version = core.catalog.versionRuns();
   if (!version.slice) return;

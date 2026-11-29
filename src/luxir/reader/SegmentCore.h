@@ -9,6 +9,7 @@
 #include "IdFilter.h"
 #include "VersionRuns.h"
 #include <span>
+#include <array>
 #include "luxir/store/Directory.h"
 #include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/SharedLazyCell.h"
@@ -21,6 +22,11 @@ namespace api { struct SegmentInfo; }
 // liveness and overlays belong to the snapshot, not these base files.
 class SegmentCore {
 public:
+  struct TypedSlice {
+    field_parts::Slice slice;
+    PartKind kind;
+  };
+
   struct Source {
     CatalogRange range;
     int32_t maxDoc = 0;
@@ -69,6 +75,7 @@ private:
   bool initializeFromFiles(Directory& dir, bool missingFileOK, bool expectSynced);
   void initializeSpaces();
   ReadView pinSlice(InputFile& file, field_parts::Slice part, PartKind kind);
+  void pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views);
   const VersionRuns& buildVersionRuns() const;
   const OwnershipShape* buildOwnership(SpaceOrdinal child) const;
 
@@ -163,6 +170,36 @@ public:
       return base.file->directView(part.location.offset(), part.bytes);
     }
     return pinSlice(*base.file, part, kind);
+  }
+
+  // Catalog layout supplies adjacency; views borrow the same owner as slice().
+  [[gnu::always_inline]] void adjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views) {
+    assert(parts.size() == views.size());
+    if (parts.empty()) return;
+    auto* file = getFile(parts.front().slice.location.filenum());
+#ifndef NDEBUG
+    for (size_t i = 1; i < parts.size(); ++i) {
+      assert(parts[i].slice.location == parts[i - 1].slice.end());
+    }
+#endif
+    if (file->directImage) {
+      const auto& last = parts.back().slice;
+      // Ordered adjacency makes checking the last end sufficient for the covering extent.
+      auto tail = file->directView(last.location.offset(), last.bytes);
+      for (size_t i = 0; i < parts.size(); ++i) {
+        const auto& part = parts[i].slice;
+        views[i] = {tail.data() - (last.location.offset() - part.location.offset()), (size_t)part.bytes};
+      }
+      return;
+    }
+    pinAdjacent(*file, parts, views);
+  }
+
+  template<size_t N>
+  std::array<ReadView, N> adjacentSlices(const std::array<TypedSlice, N>& parts) {
+    std::array<ReadView, N> views;
+    adjacentSlices(parts, views);
+    return views;
   }
 
 };

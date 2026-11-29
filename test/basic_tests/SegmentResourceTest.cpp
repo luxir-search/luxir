@@ -12,6 +12,8 @@
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/OperationReadScope.h"
 #include "test/ReadSources.h"
+#include "test/StrictStorage.h"
+#include "luxir/store/FSDirectory.h"
 #include "test/ReferenceCacheCore.h"
 #include "test/RowSpaceFixture.h"
 
@@ -689,4 +691,113 @@ TEST(SegmentResourceTest, WholeReaderPartOverBudgetFails) {
     }
   });
   EXPECT_TRUE(checked);
+}
+
+TEST(SegmentResourceTest, AdjacentDirectPartsNeedNoScopeOrAllocation) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeMetadataBundle(*ram);
+  std::string path = (std::filesystem::temp_directory_path() / "luxir-adjacent-XXXXXX").string();
+  ASSERT_NE(nullptr, ::mkdtemp(path.data()));
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto fs = std::make_shared<FSDirectory>(path);
+  for (const auto& file : bundle.files) fs->copyFile(*ram, file.name);
+  for (std::shared_ptr<Directory> dir : {std::shared_ptr<Directory>(ram), std::shared_ptr<Directory>(fs)}) {
+    auto core = SegmentCore::create(*dir, bundle.info());
+    auto part = core->rootReader().fieldInfo("number")->numberColumn()->blocks();
+    ASSERT_GE(part.bytes, 2u);
+    std::array parts{
+        SegmentCore::TypedSlice{part.subSlice(0, 1), PartKind::COLUMN},
+        SegmentCore::TypedSlice{part.subSlice(1, 0), PartKind::COLUMN_INDEX},
+        SegmentCore::TypedSlice{part.subSlice(1, part.bytes - 1), PartKind::COLUMN}};
+    ReadScopeBinding missing(nullptr);
+    std::array<ReadView, 3> views;
+    long allocated;
+    {
+      memtrack::AllocScope allocations;
+      views = core->adjacentSlices(parts);
+      allocated = allocations.bytes();
+    }
+    if (memtrack::counting_enabled) { EXPECT_EQ(0, allocated); }
+    auto whole = core->slice(part, PartKind::COLUMN);
+    EXPECT_EQ(whole.data(), views[0].data());
+    EXPECT_TRUE(views[1].empty());
+    EXPECT_EQ(whole.data() + 1, views[2].data());
+    EXPECT_EQ(whole.size() - 1, views[2].size());
+    EXPECT_TRUE(core->adjacentSlices(std::array<SegmentCore::TypedSlice, 0>{}).empty());
+    parts.back().slice.bytes = UINT64_MAX;
+    EXPECT_THROW(core->adjacentSlices(parts), std::out_of_range);
+  }
+}
+
+TEST(SegmentResourceTest, AdjacentCachedPartsShareOneMissRoundAndKeepTheirKinds) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeBundle(*ram, 1, true);
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(ram, counters, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(dir, bundle.info());
+  uint32_t number = 0;
+  constexpr uint64_t chunk = 64 << 10;
+  core->forEachBaseFile([&](uint32_t n, uint64_t bytes) { if (bytes > 5 * chunk) number = n; });
+  std::array parts{
+      SegmentCore::TypedSlice{{{number, chunk}, chunk}, PartKind::TERM_OFFSETS},
+      SegmentCore::TypedSlice{{{number, 2 * chunk}, chunk}, PartKind::TERM_TRIE},
+      SegmentCore::TypedSlice{{{number, 3 * chunk}, chunk}, PartKind::COLUMN}};
+  {
+    ReadScopeBinding missing(nullptr);
+    EXPECT_THROW(core->adjacentSlices(parts), std::logic_error);
+  }
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
+  // The first part becomes a warm hit; the other kinds must still be issued together.
+  auto first = core->slice(parts[0].slice, parts[0].kind);
+  size_t rounds = 0;
+  counters->observeRounds([&](auto required) {
+    ++rounds;
+    ASSERT_EQ(2u, required.size());
+    EXPECT_EQ(PartKind::TERM_TRIE, required[0].kind);
+    EXPECT_EQ(PartKind::COLUMN, required[1].kind);
+  });
+  auto reset = scope_guard([&] { counters->observeRounds({}); });
+  auto views = core->adjacentSlices(parts);
+  EXPECT_EQ(1u, rounds);
+  EXPECT_EQ(first.data(), views[0].data());
+  EXPECT_EQ(first.data() + chunk, views[1].data());
+  EXPECT_EQ(first.data() + 2 * chunk, views[2].data());
+  auto ops = counters->sourceReads();
+  auto again = core->adjacentSlices(parts);
+  for (size_t i = 0; i < views.size(); ++i) EXPECT_EQ(views[i].data(), again[i].data());
+  EXPECT_EQ(1u, rounds);
+  EXPECT_EQ(ops, counters->sourceReads());
+}
+
+TEST(SegmentResourceTest, AdjacentFailedRoundDrainsAndAdoptsSuccessfulParts) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeBundle(*ram, 1, true);
+  SourceDirectory dir(ram, true);
+  auto opened = std::async(std::launch::async, [&] { return SegmentCore::create(dir, bundle.info()); });
+  dir.drain(opened);
+  auto core = opened.get();
+  uint32_t number = 0;
+  core->forEachBaseFile([&](uint32_t n, uint64_t bytes) { if (bytes > 5 * CHUNK) number = n; });
+  auto name = Postings::getIndexFileName(core->segmentName(), number);
+  auto& entry = dir.entries.at(name);
+  std::array parts{
+      SegmentCore::TypedSlice{{{number, CHUNK}, CHUNK}, PartKind::TERM_OFFSETS},
+      SegmentCore::TypedSlice{{{number, 2 * CHUNK}, CHUNK}, PartKind::TERM_TRIE}};
+  OperationReadScope reads;
+  auto task = std::async(std::launch::async, [&] {
+    ReadScopeBinding binding(&reads.scope);
+    try { core->adjacentSlices(parts); return std::exception_ptr{}; }
+    catch (...) { return std::current_exception(); }
+  });
+  auto cleanup = scope_guard([&] { dir.drain(task); });
+  ASSERT_TRUE(waitFor([&] { return !entry.gate->pending().empty(); }));
+  entry.gate->complete(entry.gate->pending().front(), readSourceError(entry.gate->identity(), EIO));
+  EXPECT_EQ(std::future_status::timeout, task.wait_for(1ms));
+  dir.drain(task);
+  EXPECT_NE(nullptr, task.get());
+  EXPECT_FALSE(dir.pending());
+  auto hit = reads.scope.tryPin(core->part(parts[1].slice, parts[1].kind).whole());
+  ASSERT_TRUE(hit);
+  EXPECT_EQ('x', hit->front());
 }

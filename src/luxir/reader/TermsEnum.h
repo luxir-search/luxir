@@ -164,10 +164,13 @@ public:
     numTermBlocks = fieldInfo.termBlockCount();
     auto offsets = termData->blockOffsets(numTermBlocks);
     termsIS = streamThrough(termData->dictionaryBlocks(), PartKind::TERM_BLOCKS);
-    blockOffsets = segmentCore.slice(offsets, PartKind::TERM_OFFSETS).data();
+    auto navigation = segmentCore.adjacentSlices(std::array{
+        SegmentCore::TypedSlice{offsets, PartKind::TERM_OFFSETS},
+        SegmentCore::TypedSlice{{offsets.end(), termData->trieBytes}, PartKind::TERM_TRIE}});
+    blockOffsets = navigation[0].data();
     blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
     blockOffsetMask = LinearPack::mask64(blockOffsetBits);
-    trieBase = segmentCore.slice({offsets.end(), termData->trieBytes}, PartKind::TERM_TRIE).data();
+    trieBase = navigation[1].data();
     runCount = (int32_t)termData->runs.size();
     runs = termData->runs.data();
     selectRun(runs);
