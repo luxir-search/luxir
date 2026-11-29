@@ -149,6 +149,11 @@ can carry facets over the fused set. One request describes the whole page you
 want to render; the engine executes its named operations in parallel over the
 same index view.
 
+An ordinary query's per-segment prepare domain contains only live rows.
+When exact counts establish that a domain covers all live rows, producers use
+null without deletes and the segment's live docset with deletes, leaving
+unresolved child live views lazy.
+
 Execution profiling follows that tree rather than wrapping the engine in a
 black-box timer. Instrumented operations emit per-segment strategy, selection
 inputs, timing, and human-readable decisions on request. Profiling is opt-in;

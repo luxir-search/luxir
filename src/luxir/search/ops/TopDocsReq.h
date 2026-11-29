@@ -760,7 +760,7 @@ public:
         tracker.charge(bytes, "collapse member state", "retained eligibility");
         auto release = scope_guard([&]() noexcept { tracker.release(bytes); });
         auto result = DomainVariantPlan::compose(std::move(parts));
-        size_t retained = result.get()->ramBytesUsed();
+        size_t retained = result.ownsStorage() ? result.get()->ramBytesUsed() : 0;
         assert(retained <= bytes);
         bytes -= retained;
         ownedBytes += retained;
@@ -1351,26 +1351,16 @@ public:
       auto& seg = op.view->segments()[segnum];
 
       std::vector<DomainHandle> filters;
-      std::vector<DocSet*> filterPtrs;
       filters.reserve(op.filters.size());
-      filterPtrs.reserve(op.filters.size());
       size_t source = 0;
       for (size_t i = 0; i < op.filters.size(); i++) {
         filters.push_back(materializeFilter<Structural>(
             i, source, seg, baseDomain, &preparedFilterSources, nullptr,
             Structural ? &inputDomains[(size_t)segnum] : nullptr));
         source += op.filters[i].sourceCount();
-        if (filters.back().get() != nullptr) {
-          filterPtrs.push_back(filters.back().get());
-        }
       }
       assert(source == op.filterWeights.size());
-      if (filterPtrs.empty()) return DomainHandle().scoped(seg);
-      if (filterPtrs.size() == 1) {
-        auto result = std::move(filters[0]);
-        return std::move(result).pinnedWith(op.planning.filterUses);
-      }
-      return DomainHandle(DocSet::intersect(filterPtrs)).scoped(seg);
+      return canonicalLiveDomain(DomainHandle::intersect(filters).pinnedWith(op.planning.filterUses));
     }
 
     void configureDiversify();
@@ -1896,7 +1886,7 @@ public:
             [&](Query::Weight& resolver) { return resolver.scorerSupplier(poolGuard.pool(), seg); });
         if (!Collapsed && canRecordSegmentCount(seg, domain.get())) op.wholeMembershipPlan.recordCount(seg, 0);
       }
-      domain = DomainHandle::empty().scoped(seg);
+      domain = canonicalLiveDomain(DomainHandle::empty().scoped(seg));
       if (!output.empty()) output[ord] = domain;
       if (memberReplay) memberReplay->domains[ord] = domain;
       Signal::emit("searchTopDocsSegmentPruned", this);
@@ -2002,6 +1992,7 @@ public:
           // pruning per segment, restoring the collector's own flag afterward.
           int64_t hitsBeforeSegment = recordCount ? scoreCollector->totalHits() : 0;
           bool prunedBeforeSegment = false;
+          DomainHandle collectedFilter;
           DocSet* estimateFilter = nullptr;
           bool estimatorReady = false;
           if constexpr (!Collapsed) {
@@ -2215,28 +2206,17 @@ public:
             DocSet* filter = wholeFieldSortAvailable
                     && wholeMembershipResult.docs.get() != nullptr
                 ? wholeMembershipResult.docs.get() : domain;
-            std::unique_ptr<DocSet> newDomain;
-            // Keeps owned sets or request-pinned cache borrows alive; `filter`
-            // may alias one directly, so the handles outlive collection below.
-            std::vector<DomainHandle> filters;
             if (!requiresWholeIndexPrepare && op.domainVariants.empty()
-                && !memberReplay && !thisOp().filterWeights.empty()) {
-              std::vector<DocSet*> filterPtrs;
-              for (size_t i = 0; i < thisOp().filterWeights.size(); i++) {
-                filters.push_back(QueryPrep::materializeEffectiveFilter(
-                    *thisOp().filterWeights[i], thisOp().filterUses[i],
-                    *op.view, seg, nullptr));
-                filterPtrs.push_back(filters.back().get());
+                && !memberReplay && !op.filterWeights.empty()) {
+              std::vector<DomainHandle> parts;
+              parts.reserve(op.filterWeights.size() + 1);
+              if (domain) parts.push_back(domainHandle);
+              for (size_t i = 0; i < op.filterWeights.size(); i++) {
+                parts.push_back(QueryPrep::materializeEffectiveFilter(
+                    *op.filterWeights[i], op.filterUses[i], *op.view, seg, nullptr));
               }
-              if (domain) {
-                filterPtrs.emplace_back(domain);
-              }
-              if (filterPtrs.size() == 1) {
-                filter = filterPtrs[0];
-              } else {
-                newDomain = DocSet::intersect(filterPtrs);
-                filter = newDomain.get();
-              }
+              collectedFilter = canonicalLiveDomain(DomainHandle::intersect(parts));
+              filter = collectedFilter.get();
             }
             DocSetBuilder* builderPtr = builder.has_value() ? &*builder : nullptr;
             bool sourcePreparedAgainstFilter =
@@ -2809,6 +2789,9 @@ public:
             output[(size_t)segnum] = std::move(built);
           }
         }
+      }
+      if (!output.empty()) {
+        output[(size_t)segnum] = canonicalLiveDomain(std::move(output[(size_t)segnum]));
       }
       auto childDomain = [&](size_t child) {
         DomainHandle newDomain;

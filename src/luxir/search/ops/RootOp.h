@@ -81,10 +81,7 @@ public:
       const auto& segs = op.view->segments();
       domains.reserve(segs.size());
       for (auto& seg : segs) {
-        // Start with live docs. This establishes the PrepareContext domain
-        // contract (Query.h): a segment's domain, when present, is
-        // live-filtered and is the complete eligibility predicate; null means
-        // no deletes and no filters.
+        // Start each segment in its canonical live domain.
         domains.push_back(DomainHandle::pinned(seg.liveDocSet(), op.view).scoped(seg));
       }
 

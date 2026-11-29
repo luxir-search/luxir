@@ -93,7 +93,7 @@ namespace luxir {
 /// The active query domain is pushed into the engine as the COMPLETE
 /// eligibility predicate: per the PrepareContext contract it is already
 /// live-filtered (liveDocs intersected with any enclosing filter clauses),
-/// and a null domain means no deletes and no filters.  The column engine
+/// and a null domain admits every row of the segment.  The column engine
 /// checks it directly while scanning docs. IVF scans use a cached rank-space
 /// liveness bitmap for liveDocs, and either resolve ranks or probe a folded
 /// rank bitmap for a filtered domain. A null domain needs no eligibility test.
@@ -1080,22 +1080,7 @@ public:
           binding.owners = query.relation->mapper(i);
         }
       }
-      if constexpr (!Owned) if (!ctx.domainPerSeg.empty()) {
-        // A domain is live-filtered (Query.h), so one holding every live
-        // doc is the live set itself: a filter on a dense field's exists,
-        // a range over every doc. Route it as unfiltered (rank-live bitmap
-        // or no selector, unfiltered pricing) rather than as a filter.
-        domains.assign(ctx.domainPerSeg.begin(), ctx.domainPerSeg.end());
-        for (size_t i = 0; i < numSegs; i++) {
-          auto& seg = reader.segments()[i];
-          DocSet*& domain = domains[i];
-          if (domain && domain != seg.liveDocSet() && domain->card() == seg.numLive()) domain = seg.liveDocSet();
-        }
-      }
-      std::span<DocSet* const> sourceDomain = domains;
-      std::vector<int64_t> segVectorCounts(numSegs, 0);
-      std::vector<int64_t> segLiveVectorCounts(numSegs, 0);
-      std::vector<SegmentEligibility> eligibilityPerSeg(numSegs);
+      std::span<DocSet* const> sourceDomain = Owned ? std::span<DocSet* const>(domains) : ctx.domainPerSeg;
       std::vector<KnnPlanner::Segment> planSegments(numSegs);
       std::vector<const char*> reasons(numSegs, nullptr);
       std::vector<VectorAuxReader*> vauxPerSeg(numSegs, nullptr);
@@ -1164,36 +1149,39 @@ public:
             }
             auto& seg = reader.segments()[i];
             auto& input = planSegments[i];
-            auto& eligible = eligibilityPerSeg[i];
+            SegmentEligibility eligible;
             if constexpr (Owned) {
               auto& binding = v2dPerSeg[i];
               auto& owner = ctx.reader.segments()[i];
               eligible = countOwned(vr, binding, seg.postingsReader(), *info, scratch,
                   vauxPerSeg[i], query.resultPath, input.unitsWithValue, input.eligibleUnits);
-              eligible.unfiltered = !binding.unitDomain || binding.unitDomain == owner.liveDocSet();
-              segLiveVectorCounts[i] = eligible.unfiltered ? eligible.eligibleVectors : segCount;
-              // The source domain exists only for segments routed to IVF, after planning.
+              input.ownerVisits = binding.unitDomain ? binding.unitDomain->card() : binding.units;
               input.domainSize = binding.unitDomain ? binding.eligibleRows : seg.maxDoc();
-              input.domain = binding.unitDomain != nullptr;
-              input.deletes = owner.mayHaveDeletes();
+              // Families of live owners contain only live children. Covering the
+              // upper bound proves full coverage even for an unresolved child view.
+              auto [minLive, maxLive] = seg.liveCountBounds();
+              input.unfiltered = input.domainSize == maxLive || Query::isCanonicalCountDomain(owner, binding.unitDomain);
+              input.deletes = input.domainSize < seg.maxDoc() && minLive < seg.maxDoc();
+              input.domain = !input.unfiltered || input.deletes;
+              input.arrayDomain = !input.unfiltered && input.domainSize <= DocSetBuilder::arrayLimitFor(seg.maxDoc());
+              input.liveVectors = input.unfiltered ? eligible.eligibleVectors : liveVectorUpperBound(seg, vr);
             } else {
               DocSet* domain = sourceDomain.empty() ? nullptr : sourceDomain[i];
               eligible = countEligible(vr, domain, seg.liveDocs(), seg.maxDoc());
-              segLiveVectorCounts[i] = eligible.unfiltered && !vr.multiValued()
+              input.unfiltered = eligible.unfiltered;
+              input.liveVectors = input.unfiltered && !vr.multiValued()
                   ? eligible.eligibleVectors : liveVectorUpperBound(seg, vr);
               input.domainSize = domain ? domain->card() : seg.maxDoc();
               input.domain = domain != nullptr;
               input.arrayDomain = domain && domain->type == DocSet::ARRAY;
               input.deletes = seg.hasDeletes();
             }
-            segVectorCounts[i] = segCount;
-            input.vectors = segCount; input.liveVectors = segLiveVectorCounts[i];
+            input.vectors = segCount;
             input.docsWithField = vr.docsWithField(); input.eligibleDocs = eligible.eligibleDocs;
             input.eligibleVectors = eligible.eligibleVectors; input.vectorsEstimated = eligible.vectorsEstimated;
             input.maxDoc = seg.maxDoc();
             input.dims = dims; input.encoding = vr.encoding(); input.l2 = metric == (int32_t)api::VectorMetric::L2;
             input.cosine = metric == (int32_t)api::VectorMetric::COSINE;
-            input.unfiltered = eligible.unfiltered;
             input.sparse = vr.strColReader().docsReader().bitset() != nullptr; input.multi = vr.multiValued();
             if (auto* vaux = vauxPerSeg[i]) {
               if (vaux->getDims() != dims) throw std::runtime_error(std::format(
@@ -1213,7 +1201,7 @@ public:
               input.bounded = !vaux->isRaBitQ() || query.getRefineCandidates() > 0;
               normalizeColumnOnCosineRescore |= vaux->shouldNormalizeColumnOnCosineRescore();
             }
-            if (eligibilityPerSeg[i].eligibleDocs == 0) continue;
+            if (planSegments[i].eligibleDocs == 0) continue;
             anyEligible = true;
             if (vr.multiValued()) {
               // valueRank -> docId comes straight off the column's reverse map.
@@ -1239,16 +1227,12 @@ public:
         }
       }
       if (!anyEligible) return emptyResult();
-      int64_t ntotal = 0;
-      for (int64_t n : segVectorCounts) ntotal += n;
-      if (ntotal == 0) {
-        return emptyResult();
+      int64_t ntotal = 0, liveNTotal = 0;
+      for (const auto& input : planSegments) {
+        ntotal += input.vectors;
+        liveNTotal += input.liveVectors;
       }
-      int64_t liveNTotal = 0;
-      for (int64_t n : segLiveVectorCounts) liveNTotal += n;
-      if (liveNTotal == 0) {
-        return emptyResult();
-      }
+      if (liveNTotal == 0) return emptyResult();
 
       int64_t planCap = std::min(ntotal, std::max((int64_t)1, maxKnnCandidates));
       KnnPlanner::Request planRequest{
@@ -1302,21 +1286,28 @@ public:
       // schema's value applies to every overlay.
       int32_t rabitqQueryBits = query.getFieldType().ann().rabitqQueryBits;
       for (size_t i = 0; i < numSegs; i++) {
-        int64_t segCount = segVectorCounts[i];
-        if (segCount <= 0 || segLiveVectorCounts[i] == 0 || eligibilityPerSeg[i].eligibleDocs == 0) continue;
+        auto& input = planSegments[i];
+        int64_t segCount = input.vectors;
+        if (segCount <= 0 || input.liveVectors == 0 || input.eligibleDocs == 0) continue;
         IndexReader::Segment& seg = reader.segments()[i];
         if constexpr (Owned) if (plan.ivf[i]) {
-          auto& owner = ctx.reader.segments()[i];
-          sourceDomains[i] = query.relation->expand(i,
-              DomainHandle::borrowed(v2dPerSeg[i].unitDomain).scoped(owner));
-          domains[i] = sourceDomains[i].get();
-          planSegments[i].arrayDomain = domains[i] && domains[i]->type == DocSet::ARRAY;
+          auto* live = seg.liveDocSet();
+          if (input.unfiltered) {
+            domains[i] = live;
+          } else {
+            auto& owner = ctx.reader.segments()[i];
+            sourceDomains[i] = query.relation->expand(i,
+                DomainHandle::borrowed(v2dPerSeg[i].unitDomain).scoped(owner));
+            domains[i] = sourceDomains[i].get();
+          }
+          input.unfiltered = domains[i] == live;
+          input.deletes = live != nullptr;
+          input.domain = domains[i] != nullptr;
+          input.arrayDomain = domains[i] && domains[i]->type == DocSet::ARRAY;
+          assert(input.domainSize == (domains[i] ? domains[i]->card() : seg.maxDoc()));
         }
         DocSet* domain = sourceDomain.empty() ? nullptr : sourceDomain[i];
-        // Domain contract (Query.h): a present domain is live-filtered and
-        // is the complete eligibility predicate; null means no deletes and
-        // no filters.  The engines rely on it - they never re-check
-        // liveDocs.
+        // The engines use the complete live-filtered domain from prepare.
         if constexpr (!Owned) assert(domain != nullptr || !seg.hasDeletes());
         VectorAuxReader* vaux = vauxPerSeg[i];
         faiss::IndexIVF* ivf = nullptr;
@@ -1337,7 +1328,7 @@ public:
                 return buildRankLiveBitmap(seg, vr, segCount);
               });
               rankLivePerSeg[i] = std::shared_ptr<const RankLiveBitmap>(std::move(live), &bitmap);
-              segLiveVectorCounts[i] = rankLivePerSeg[i]->liveVectors;
+              input.liveVectors = rankLivePerSeg[i]->liveVectors;
             }
           } else {
             plan.ivf[i] = false;
@@ -1345,10 +1336,12 @@ public:
           }
         }
         if (ivf != nullptr) {
-          if (segLiveVectorCounts[i] == 0) { reasons[i] = "no live vectors"; continue; }
-          if (planSegments[i].bounded) {
+          // Expansion replaced the estimated child-scan facts with the actual ones.
+          if constexpr (Owned) plan.prices[i] = KnnPlanner::price(input, planRequest, tuning.plannerCosts);
+          if (input.liveVectors == 0) { reasons[i] = "no live vectors"; continue; }
+          if (input.bounded) {
             boundedDocsWithValue += planSegments[i].physicalUnits();
-            boundedVectors += segCount; boundedLiveVectors += segLiveVectorCounts[i];
+            boundedVectors += segCount; boundedLiveVectors += input.liveVectors;
             anyMultiValued |= Owned || monoHolders[i].has_value();
             boundedEngine = true;
           }
@@ -1361,9 +1354,9 @@ public:
             .segOrd = (int32_t)i,
             .engine = nullptr,
             .vectorCount = segCount,
-            .liveVectorCount = segLiveVectorCounts[i],
+            .liveVectorCount = input.liveVectors,
             .ivfEngine = std::make_unique<SegmentIvfScanner<Groups, Owned>>(
-                *ivf, (int32_t)i, seg, v2dPerSeg[i], domain, rankLivePerSeg[i],
+                *ivf, (int32_t)i, v2dPerSeg[i], input.unfiltered ? nullptr : domain, rankLivePerSeg[i],
                 metric, query.groups, PreparedQuery{indexQuery, (uint8_t)rabitqQueryBits},
                 vaux->getLists(), vaux->getAmplitudes(), interval ? &intervals : nullptr),
           });
@@ -1374,13 +1367,13 @@ public:
               (int32_t)i, seg, segInfos.at(i), v2dPerSeg[i], domain,
               dims, metric, normalizeColumnOnCosineRescore, query.groups, v2dSpan),
             .vectorCount = segCount,
-            .liveVectorCount = segLiveVectorCounts[i],
+            .liveVectorCount = input.liveVectors,
             .ivfEngine = nullptr,
           });
         }
         int64_t docs = planSegments[i].selectedUnits();
         allEligibleDocs += docs;
-        if (ivf != nullptr && planSegments[i].bounded) boundedEligibleDocs += docs;
+        if (ivf != nullptr && input.bounded) boundedEligibleDocs += docs;
         if (reasons[i] == nullptr) {
           reasons[i] = query.getExact() ? "exact request" : vaux == nullptr ? "no overlay"
               : tuning.routing == Routing::FORCE_EXACT ? "forced exact" : tuning.routing == Routing::FORCE_IVF ? "forced IVF"
@@ -1476,7 +1469,7 @@ public:
         if (KnnPlanner::borrowDomain(planSegments[i])) {
           static_assert(std::endian::native == std::endian::little);
           ranks.bits = {(const uint8_t*)((BitDocSet*)domain)->bits().words,
-                        ((size_t)segVectorCounts[i] + 7) / 8};
+                        ((size_t)planSegments[i].vectors + 7) / 8};
           ranks.original = domain->card();
         } else {
           ranks.original = foldDomain(vr, *domain, seg.maxDoc(), ranks.owned, workBySeg[i]);
@@ -1494,7 +1487,7 @@ public:
       auto activeEligibleVectors = [&](size_t i) {
         if (rankEligibility[i].original >= 0) return rankEligibility[i].original;
         const auto& input = planSegments[i];
-        return input.unfiltered ? segLiveVectorCounts[i] : std::min(input.eligibleVectors, segLiveVectorCounts[i]);
+        return input.unfiltered ? planSegments[i].liveVectors : std::min(input.eligibleVectors, planSegments[i].liveVectors);
       };
       for (size_t i = 0; i < numSegs; i++)
         if (activeIvf[i] && planSegments[i].vectorsEstimated && tuning.selector != KnnPlanner::Selector::RESOLVE)
@@ -1502,13 +1495,14 @@ public:
       ivfEligibleVectors = 0;
       for (size_t i = 0; i < numSegs; i++) if (activeIvf[i]) ivfEligibleVectors += activeEligibleVectors(i);
       double selectivity = ivfLiveTotal > 0 ? (double)ivfEligibleVectors / ivfLiveTotal : 1;
-      liveNTotal = std::accumulate(segLiveVectorCounts.begin(), segLiveVectorCounts.end(), (int64_t)0);
+      liveNTotal = 0;
+      for (const auto& input : planSegments) liveNTotal += input.liveVectors;
       auto executionEffort = planRequest;
       executionEffort.referenceBreadth = defaultIvfNList(liveNTotal);
       double initialFraction = KnnPlanner::initialScanFraction(executionEffort, selectivity);
       const double initialNprobe = initialFraction * executionEffort.referenceBreadth;
       for (size_t i = 0; i < numSegs; i++) {
-        if (activeIvf[i] && !eligibilityPerSeg[i].unfiltered
+        if (activeIvf[i] && !planSegments[i].unfiltered
             && KnnPlanner::foldFirst(planSegments[i], initialFraction, tuning.selector, tuning.plannerCosts)) foldDomainAt(i);
       }
       double maxFraction = query.getNProbe() > 0 ? initialFraction : 1;
@@ -1534,11 +1528,11 @@ public:
       std::vector<CompletionEvent> completions;
 
       auto seedRanks = [&](size_t i) {
-        if (activeIvf[i] && !eligibilityPerSeg[i].unfiltered) foldDomainAt(i);
+        if (activeIvf[i] && !planSegments[i].unfiltered) foldDomainAt(i);
         auto& ranks = rankEligibility[i];
         if (ranks.original < 0) {
           auto& live = rankLivePerSeg[i];
-          ranks.original = live ? live->liveVectors : segVectorCounts[i];
+          ranks.original = live ? live->liveVectors : planSegments[i].vectors;
           if (live) ranks.bits = {live->bits, live->numBytes};
         }
         ranks.remaining = ranks.original;
@@ -1553,7 +1547,7 @@ public:
         for (uint64_t key : seenVectors) {
           size_t i = (size_t)(key >> PACK_RANK_BITS);
           int64_t rank = (int64_t)(key & (((uint64_t)1 << PACK_RANK_BITS) - 1));
-          [[maybe_unused]] bool fresh = rankEligibility[i].clear(rank, segVectorCounts[i], workBySeg[i]);
+          [[maybe_unused]] bool fresh = rankEligibility[i].clear(rank, planSegments[i].vectors, workBySeg[i]);
           assert(fresh);
           eligibleSpans[i] = rankEligibility[i].bits;
         }
@@ -1566,7 +1560,7 @@ public:
           if (fresh && rankEligibility[i].original >= 0) rankEligibility[i].remaining--;
           return fresh;
         }
-        bool fresh = rankEligibility[i].clear(valueRank, segVectorCounts[i], workBySeg[i]);
+        bool fresh = rankEligibility[i].clear(valueRank, planSegments[i].vectors, workBySeg[i]);
         eligibleSpans[i] = rankEligibility[i].bits;
         if (!fresh) staleHitsForTests.fetch_add(1, std::memory_order_relaxed);
         return fresh;
@@ -1635,13 +1629,13 @@ public:
         boundedEngine = anyMultiValued = false;
         for (size_t i = 0; i < numSegs; i++) if (activeIvf[i]) {
           const auto& input = planSegments[i];
-          ivfLiveTotal += segLiveVectorCounts[i];
+          ivfLiveTotal += planSegments[i].liveVectors;
           ivfEligibleVectors += activeEligibleVectors(i);
           eligibleExamined += workBySeg[i].newListSelectorPasses;
           if (input.bounded) {
             boundedEngine = true; anyMultiValued |= Owned || input.multi;
             boundedDocsWithValue += input.physicalUnits(); boundedVectors += input.vectors;
-            boundedLiveVectors += segLiveVectorCounts[i]; boundedEligibleDocs += input.selectedUnits();
+            boundedLiveVectors += planSegments[i].liveVectors; boundedEligibleDocs += input.selectedUnits();
           }
         }
         initialFraction = ivfLiveTotal ? KnnPlanner::initialScanFraction(executionEffort,
@@ -1903,8 +1897,7 @@ public:
             piece.wire.strategy = plan.ivf[i] ? "ivf" : "exact";
             piece.wire.cardinality = input.selectedUnits(); piece.wire.domain_size = input.domainSize;
             if constexpr (Owned) {
-              const auto& binding = v2dPerSeg[i];
-              piece.wire.domain_size = binding.unitDomain ? binding.unitDomain->card() : binding.units;
+              piece.wire.domain_size = input.ownerVisits;
               piece.details.push_back(std::format("source_rows={}; source_domain_size={}", input.eligibleDocs, input.domainSize));
             }
             // Shared query state is reported once, on the first active piece.
@@ -1921,7 +1914,7 @@ public:
                 KnnPlanner::coverage(modeled, planRequest), plan.cost, KnnPlanner::rounds(modeled, planRequest),
                 KnnPlanner::terminalDims(modeled, KnnPlanner::coverage(modeled, planRequest), planRequest.k),
                 KnnPlanner::terminalReads(modeled, KnnPlanner::coverage(modeled, planRequest), planRequest.k), work.rounds,
-                plan.ivf[i] ? (double)work.newListLiveVectors / std::max((int64_t)1, segLiveVectorCounts[i]) : 1,
+                plan.ivf[i] ? (double)work.newListLiveVectors / std::max((int64_t)1, planSegments[i].liveVectors) : 1,
                 work.physicalEntries, work.selectorPasses, work.seedReads + work.remainingReads));
             if (firstIvfPiece)
               piece.details.push_back(std::format("reference_nlist={}; initial_nprobe={:.6g}",
@@ -2043,15 +2036,11 @@ public:
       const MmapInvertedLists& lists;
       int32_t segOrd;
       const Binding<Owned>& v2d;
-      LiveDocs* liveDocs;
       // LiveDocs caches this view per field and delete generation. The list
       // allocator and unfiltered scans use the same rank-space liveness bits.
       std::shared_ptr<const RankLiveBitmap> rankLive;
-      // The query domain per the live-filtered contract; domainIsLive marks
-      // the unfiltered case (domain == the liveDocs docset) where rank-space
-      // bitmaps can stand in for the resolve-based check.
-      DocSet* domain;
-      bool domainIsLive;
+      // Only restricted scans resolve ranks through this child-row predicate.
+      DocSet* restrictedDomain;
       int32_t metric;
       // Owned by prepareUnit(): canonical for PQ, rotated for RaBitQ.
       const PreparedQuery preparedQuery;
@@ -2072,10 +2061,10 @@ public:
               : std::span<const uint8_t>{};
           if (!elig.empty()) {
             bitmap = elig.data();
-          } else if (eng.domain != nullptr && !eng.domainIsLive) {
+          } else if (eng.restrictedDomain) {
             assert(request.round == VectorSearchRound::BREADTH);
-            domainSel.emplace(eng.v2d, eng.domain);
-          } else if (eng.domainIsLive) {
+            domainSel.emplace(eng.v2d, eng.restrictedDomain);
+          } else if (eng.rankLive) {
             bitmap = eng.rankLive->bits;
           }
         }
@@ -2205,18 +2194,15 @@ public:
 
     public:
       SegmentIvfScanner(faiss::IndexIVF& ivf, int32_t segOrd,
-                        IndexReader::Segment& seg, const Binding<Owned>& v2d, DocSet* domain,
+                        const Binding<Owned>& v2d, DocSet* restrictedDomain,
                         std::shared_ptr<const RankLiveBitmap> rankLive, int32_t metric,
                         const CollapsePlan* groupPlan, PreparedQuery preparedQuery,
                         const MmapInvertedLists& lists, RaBitQAmplitudes amplitudes,
                         KnnIntervalCollector<Groups>* intervals)
           : groupPlan(groupPlan), amplitudes(amplitudes), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
-            lists(lists), segOrd(segOrd), v2d(v2d), liveDocs(seg.liveDocs()), rankLive(std::move(rankLive)),
-            domain(domain), domainIsLive(domain != nullptr && liveDocs != nullptr
-                                        && domain == &liveDocs->docset()),
+            lists(lists), segOrd(segOrd), v2d(v2d), rankLive(std::move(rankLive)), restrictedDomain(restrictedDomain),
             metric(metric), preparedQuery(preparedQuery) {
         assert(preparedQuery.query != nullptr);
-        assert((liveDocs != nullptr) == (this->rankLive != nullptr));
         assert(ivf.invlists == &lists);
       }
 
@@ -2247,7 +2233,7 @@ public:
         if (listId < 0 || (size_t)listId >= ivf.nlist) return 0;
         auto listIds = lists.ids32((size_t)listId);
         if (listIds.empty()) return 0;
-        if (liveDocs == nullptr) return (int64_t)listIds.size();
+        if (!rankLive) return (int64_t)listIds.size();
 
         work.allocatorEntries += (int64_t)listIds.size();
         const uint8_t* bits = rankLive->bits;
@@ -3363,10 +3349,9 @@ private:
   /// dense single-valued columns; sparse and multi-valued counts may be high.
   static int64_t liveVectorUpperBound(IndexReader::Segment& segment,
                                       VectorReader& vr) {
-    if (!segment.hasDeletes()) return vr.numVectors();
     if (!vr.multiValued()) {
       // Each live doc holds at most one vector.
-      return std::min<int64_t>(vr.numVectors(), segment.numLive());
+      return std::min<int64_t>(vr.numVectors(), segment.liveCountBounds().second);
     }
     return vr.numVectors();
   }

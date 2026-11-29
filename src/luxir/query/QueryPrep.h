@@ -1606,45 +1606,16 @@ inline DomainHandle materializeEffectiveFilter(
   return materializeEffectiveFilter(source, reader, segment, domain);
 }
 
-inline std::unique_ptr<DocSet> intersectOwned(std::vector<std::unique_ptr<DocSet>>& sets) {
-  if (sets.empty()) return nullptr;
-  if (sets.size() == 1) return std::move(sets[0]);
-
-  std::vector<DocSet*> ptrs;
-  ptrs.reserve(sets.size());
-  for (auto& set : sets) {
-    ptrs.push_back(set.get());
-  }
-  return DocSet::intersect(ptrs);
-}
-
-inline std::unique_ptr<DocSet> materializeIntersection(std::span<const PreparedSource> sources,
-                                                       IndexReader::Segment& segment,
-                                                       DocSet* domain) {
-  std::vector<std::unique_ptr<DocSet>> sets;
-  sets.reserve(sources.size());
-  for (auto& source : sources) {
-    sets.push_back(materialize(source.segmentSource(), segment, domain));
-  }
-  return intersectOwned(sets);
-}
-
 inline DomainHandle materializeEffectiveIntersection(
     std::span<const PreparedSource> sources, IndexReader& reader,
     IndexReader::Segment& segment, DocSet* domain,
     Query::SupplierExecutionMode executionMode = Query::SupplierExecutionMode::ORDINARY) {
   std::vector<DomainHandle> sets;
-  std::vector<DocSet*> ptrs;
   sets.reserve(sources.size());
-  ptrs.reserve(sources.size());
   for (auto& source : sources) {
-    sets.push_back(materializeEffectiveFilter(
-        source, reader, segment, domain, executionMode));
-    ptrs.push_back(sets.back().get());
+    sets.push_back(materializeEffectiveFilter(source, reader, segment, domain, executionMode));
   }
-  if (ptrs.empty()) return {};
-  if (ptrs.size() == 1) return std::move(sets[0]);
-  return DomainHandle(DocSet::intersect(ptrs)).scoped(segment);
+  return DomainHandle::intersect(sets);
 }
 
 // domain AND NOT (union of sources), under the live-filtered domain contract:

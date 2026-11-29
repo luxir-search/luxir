@@ -758,8 +758,9 @@ DomainHandle OwnershipRelation::expand(size_t leaf, DomainHandle domain) {
   domain.assertScope(source);
   const auto& mapper = mappers[leaf];
   if (mapper) {
+    domain = canonicalLiveDomain(std::move(domain));
     if (!domain.get()) return DomainHandle().scoped(destination);
-    if (domain.get() == source.liveDocSet()) {
+    if (Query::isCanonicalCountDomain(source, domain.get())) {
       return DomainHandle::pinned(destination.liveDocSet(), destination.liveDocsShared()).scoped(destination);
     }
   }
@@ -771,7 +772,8 @@ DomainHandle OwnershipRelation::expand(size_t leaf, DomainHandle domain) {
     if ((int64_t)domain.get()->card() * 3 >= (int64_t)source.maxDoc() * 2) addFamilyRuns(*mapper, *domain.get(), builder);
     else addFamilies(*mapper, *domain.get(), builder);
   }
-  return DomainVariantPlan::account(DomainHandle(builder.build()).scoped(destination), memory, "mapped domain");
+  auto result = canonicalLiveDomain(DomainHandle(builder.build()).scoped(destination));
+  return result.ownsStorage() ? DomainVariantPlan::account(std::move(result), memory, "mapped domain") : std::move(result);
 }
 
 DomainHandle OwnershipRelation::project(size_t leaf, DomainHandle domain) {
@@ -800,7 +802,8 @@ DomainHandle OwnershipRelation::project(size_t leaf, DomainHandle domain) {
       }
     }
   }
-  return DomainVariantPlan::account(DomainHandle(builder.build()).scoped(destination), memory, "mapped domain");
+  auto result = canonicalLiveDomain(DomainHandle(builder.build()).scoped(destination));
+  return result.ownsStorage() ? DomainVariantPlan::account(std::move(result), memory, "mapped domain") : std::move(result);
 }
 
 } // namespace luxir

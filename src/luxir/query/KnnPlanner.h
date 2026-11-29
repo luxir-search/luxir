@@ -105,6 +105,7 @@ struct KnnPlanner {
     int64_t vectors = 0, liveVectors = 0, docsWithField = 0;
     int64_t eligibleDocs = 0, eligibleVectors = 0, domainSize = 0, maxDoc = 0;
     int64_t unitsWithValue = -1, eligibleUnits = -1;
+    int64_t ownerVisits = -1; // Owned exact scans iterate owners, including empty families.
     int32_t dims = 0, nlist = 0, pqM = 0, pqBits = 0, rabitqBits = 0, rabitqQueryBits = 4;
     Codec codec = Codec::FLAT;
     VectorEncoding encoding = VectorEncoding::F32;  // of the column exact and terminal scores read
@@ -219,13 +220,17 @@ struct KnnPlanner {
   static Price price(const Segment& s, const Request& request, const Costs& costs) {
     Price p;
     if (s.eligibleDocs <= 0 || s.liveVectors <= 0) return p;
-    bool walk = walkDomain(s.domain, s.sparse, s.multi, s.domainSize, s.docsWithField, request.flatDensity);
     p.exact[EXACT_DIM] = (double)s.eligibleVectors * scoreDims(s);
-    p.exact[DOMAIN_DOC] = walk ? (double)s.domainSize : 0;
-    p.exact[RANK_VISIT] = walk ? 0 : (double)s.vectors;
-    p.exact[FLAT_PROBE] = !walk && s.domain ? (double)s.docsWithField : 0;
-    p.exact[SPARSE_MAP] = s.sparse && (walk || !s.multi) ? (double)(walk ? s.domainSize : s.vectors) : 0;
-    p.exact[MULTI_MAP] = s.multi ? (double)(walk ? s.eligibleDocs : s.vectors) : 0;
+    if (s.ownerVisits >= 0) {
+      p.exact[DOMAIN_DOC] = (double)s.ownerVisits;
+    } else {
+      bool walk = walkDomain(s.domain, s.sparse, s.multi, s.domainSize, s.docsWithField, request.flatDensity);
+      p.exact[DOMAIN_DOC] = walk ? (double)s.domainSize : 0;
+      p.exact[RANK_VISIT] = walk ? 0 : (double)s.vectors;
+      p.exact[FLAT_PROBE] = !walk && s.domain ? (double)s.docsWithField : 0;
+      p.exact[SPARSE_MAP] = s.sparse && (walk || !s.multi) ? (double)(walk ? s.domainSize : s.vectors) : 0;
+      p.exact[MULTI_MAP] = s.multi ? (double)(walk ? s.eligibleDocs : s.vectors) : 0;
+    }
     p.exactCost = costs.price(p.exact);
     if (!canIvf(s)) return p;
     if (s.unfiltered) p.linear[s.deletes ? ENTRY_BITMAP : ENTRY_NONE] = (double)s.vectors;

@@ -13213,7 +13213,8 @@ public:
               segment, std::move(domain));
         }
         filterDomains[segnum] = std::move(domain).pinnedWith(context.filterUses);
-        childDomainPtrs[segnum] = filterDomains[segnum].get();
+        childDomainPtrs[segnum] = ctx.executionMode == Query::SupplierExecutionMode::ORDINARY
+            ? canonicalLiveDomain(filterDomains[segnum]).get() : filterDomains[segnum].get();
       }
     } else {
       for (size_t segnum = 0; segnum < ctx.reader.segments().size(); segnum++) {

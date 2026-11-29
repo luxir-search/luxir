@@ -506,7 +506,8 @@ public:
     for (size_t variant = 0; variant < output.size(); variant++) {
       DomainHandle eligibility = composeBase<Tracked>(variant, base, filters, tracker);
       output[variant] = freeze(producer(eligibility.get()).scopedLike(eligibility));
-      if constexpr (Tracked) {
+      output[variant] = canonicalLiveDomain(std::move(output[variant]));
+      if constexpr (Tracked) if (output[variant].ownsStorage()) {
         output[variant] = account(std::move(output[variant]), *tracker, "independent bucket matches");
       }
       assert(output[variant].isDeliverable());
@@ -521,19 +522,7 @@ public:
   }
 
   static DomainHandle compose(std::vector<DomainHandle> parts) {
-    std::vector<DocSet*> sets;
-    DomainHandle single;
-    const DomainHandle* scope = parts.empty() ? nullptr : &parts[0];
-    sets.reserve(parts.size());
-    for (auto& part : parts) {
-      part.assertSameScope(*scope);
-      if (part.get() == nullptr) continue;
-      sets.push_back(part.get());
-      single = part;
-    }
-    if (sets.empty()) return scope ? DomainHandle().scopedLike(*scope) : DomainHandle();
-    if (sets.size() == 1) return freeze(std::move(single));
-    return freeze(DomainHandle(DocSet::intersect(sets)).scopedLike(*scope));
+    return canonicalLiveDomain(freeze(DomainHandle::intersect(parts)));
   }
 
   // Exact content equality for whole-reader preparation dedupe. Pointer
@@ -868,8 +857,8 @@ public:
           DomainHandle matches(QueryPrep::materialize(
               *sourceWeight(source), variantWeight, segments[segnum],
               eligibility[segnum][variant].get()));
-          matches = std::move(matches).scoped(segments[segnum]);
-          if (matches.get() != nullptr) {
+          matches = canonicalLiveDomain(std::move(matches).scoped(segments[segnum]));
+          if (matches.ownsStorage()) {
             reservation->grow(matches.get()->ramBytesUsed());
           }
           if constexpr (std::is_same_v<PreparedCharge, NoPreparedCharge>) {
@@ -904,8 +893,8 @@ public:
             auto charge = reserve(variant, segment);
             DomainHandle matches(QueryPrep::materialize(preparedSources[source].segmentSource(),
                 segments[segment], eligibility[segment][variant].get()));
-            matches = std::move(matches).scoped(segments[segment]);
-            if (matches.get()) charge->grow(matches.get()->ramBytesUsed());
+            matches = canonicalLiveDomain(std::move(matches).scoped(segments[segment]));
+            if (matches.ownsStorage()) charge->grow(matches.get()->ramBytesUsed());
             domains.push_back(std::move(matches).chargedWith(std::move(charge)));
           }
         }

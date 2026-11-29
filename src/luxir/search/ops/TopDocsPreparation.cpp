@@ -815,8 +815,8 @@ void TopDocsReq::CalcBase::prepareMainVariants(FanoutScope* tg) {
           representative == 0 ? preparedRoutedReservations[segnum] : variantReservations[segnum];
       DomainHandle matches(QueryPrep::materialize(*op.weight, variantWeight, segments[segnum],
                                                   eligibility[segnum][representative].get()));
-      matches = std::move(matches).scoped(segments[segnum]);
-      if (matches.get() != nullptr) {
+      matches = canonicalLiveDomain(std::move(matches).scoped(segments[segnum]));
+      if (matches.ownsStorage()) {
         reservation->grow(matches.get()->ramBytesUsed());
       }
       if constexpr (Structural)

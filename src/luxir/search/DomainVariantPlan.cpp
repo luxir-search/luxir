@@ -32,8 +32,11 @@ DomainHandle DomainVariantPlan::composeTracked(std::vector<DomainHandle> parts, 
     if (std::ranges::any_of(distinct, [&](const auto& old) { return old.get() == part.get(); })) continue;
     distinct.push_back(std::move(part));
   }
-  if (distinct.size() <= 1) return freeze(distinct.empty() ? identity : distinct.front());
-  return account(compose(std::move(distinct)), tracker, "composed segment domain");
+  if (distinct.empty()) return identity;
+  bool intersection = distinct.size() > 1;
+  auto result = compose(std::move(distinct));
+  if (intersection && result.ownsStorage()) return account(std::move(result), tracker, "composed segment domain");
+  return result;
 }
 
 std::vector<DomainHandle> DomainVariantPlan::produceSegment(const SegmentSources& sources,

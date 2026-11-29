@@ -61,6 +61,18 @@ OverlayPolicy overlayPolicyOf(std::string_view kind) {
 
 } // namespace
 
+DomainHandle canonicalLiveDomain(DomainHandle domain) {
+  if (!domain.get()) return domain;
+  assert(domain.scope());
+  const auto& segment = *domain.scope();
+  auto [minimum, maximum] = segment.liveCountBounds();
+  if (minimum != maximum || domain.get()->cachedCard() != minimum) return domain;
+  if (minimum == segment.maxDoc()) return DomainHandle().scoped(segment);
+  auto live = segment.liveDocsShared();
+  if (domain.get() == &live->docset() && domain.isDeliverable()) return domain;
+  return DomainHandle::pinned(&live->docset(), live).scoped(segment);
+}
+
 bool SegmentOverlay::knownKind(std::string_view kind) {
   return kind == VectorAuxReader::KIND || kind == TestOverlayAuxReader::KIND;
 }

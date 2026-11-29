@@ -582,10 +582,9 @@ The FAISS index bytes are decoded lazily on first kNN use and then cached on
 the segment reader.
 
 Routing uses column and overlay metadata before loading FAISS or rank-liveness
-state. A domain holding every live doc (a range or `exists` matching all of a
-segment) is the live set, since domains are live-filtered, so it routes as
-unfiltered: no selector without deletes, the rank-liveness bitmap with them,
-and unfiltered pricing. Eligible document counts are exact. With deletes, an
+state. Filters covering every live row of a segment supply its canonical live
+domain, so kNN uses unfiltered pricing and either no selector (without deletes)
+or the rank-liveness bitmap (with deletes). Eligible document counts are exact. With deletes, an
 unfiltered segment counts the intersection of live docs and docs with a value.
 For a single-valued column this also counts live vectors. For a multi-valued
 column, planning uses the stored vector count as an upper bound on live

@@ -1758,9 +1758,8 @@ public:
     /// Domain contract: a segment's domain, when present, is LIVE-FILTERED -
     /// it is liveDocs intersected with any enclosing filter clauses, and is
     /// the complete eligibility predicate (consumers must not re-check
-    /// liveDocs).  A null domain means the segment has no deletes and no
-    /// enclosing filters; all docs in the segment are eligible.  RootOp
-    /// establishes this, and every domain-deriving path preserves it.
+    /// liveDocs). When the domain covers every live row, its canonical form
+    /// is null without deletes and the segment's live docset with deletes.
     ///
     /// fanout permits internal worker tasks, joined before prepare() returns.
     /// A null scope requires synchronous execution on the calling thread.

@@ -33,6 +33,7 @@
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/server/LuxirNode.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/value/ValueExprParser.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -1456,6 +1457,35 @@ protected:
     return result;
   }
 };
+
+TEST_F(KnnBooleanDomainTest, fullFiltersReuseReaderStableMembership) {
+  TopDocsFilterFoldGuard separateFilters(true);
+  std::string query = R"({"boolean":{"required":["all_s:t"],
+      "filter":[{"knn":{"field":"body_v","query":[0,0],"k":2,"exact":true}}]}})";
+  for (bool deletes : {false, true}) {
+    if (deletes) { ASSERT_TRUE(helper.deleteByIds({"0"}, UpdateMessage::COMMIT).success); }
+    auto expected = deletes ? std::vector<std::string>{"1","2"} : std::vector<std::string>{"0","1"};
+    for (const auto& body : {
+          R"({"ops":{"q":{"domain":{"filter":["rank_i:>=0"]},"top_docs":{"fields":["id"],"query":)" + query + "}}}}",
+          R"({"ops":{"q":{"fusion":{"rrf":{},"fields":["id"],"filter":["rank_i:>=0"],
+              "sources":{"v":{"limit":4,"query":)" + query + "}}}}}}",
+          R"({"ops":{"q":{"top_docs":{"fields":["id"],"filter":["rank_i:>=0"],"query":)" + query + "}}}}"}) {
+      SCOPED_TRACE(::testing::Message() << "deletes=" << deletes << " request=" << body);
+      cache->clear();
+      for (int i = 0; i < 2; i++) {
+        auto before = cache->counters().readerStableHits;
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(body, req->rawRequest(), req->mr);
+        req->execute(1);
+        ASSERT_TRUE(req->ok()) << req->errorMsg();
+        auto ids = resultIds(*req);
+        std::sort(ids.begin(), ids.end());
+        EXPECT_EQ(expected, ids);
+        if (i == 1) { EXPECT_GT(cache->counters().readerStableHits, before); }
+      }
+    }
+  }
+}
 
 TEST_F(KnnBooleanDomainTest, residentRequiredMembershipDoesNotRestrictSiblingSelection) {
   auto collect = [&](bool explicitScore) {
