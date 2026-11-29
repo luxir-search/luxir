@@ -12,6 +12,7 @@
 #include <mutex>
 #include <span>
 #include "luxir/store/Directory.h"
+#include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/SharedLazyCell.h"
 
 namespace luxir {
@@ -31,6 +32,7 @@ public:
 
 private:
   friend class PostingsReader;
+  friend class OwnershipShape;
   // Indexed by physical filenum and intentionally sparse. Segment finalize
   // folds buffered streams without renaming survivors, which keeps already
   // spilled filesystem/object-store keys stable.
@@ -43,6 +45,7 @@ private:
     bool holdsFree = false;
   };
   std::vector<BaseFile> files;
+  ResourceReadScope catalogReads; // Pins only the catalog, never open headers or reader parts.
   // Holds must outlive the views below and release before files. A part is
   // held once; each part has one reader path, so its class does not vary.
   std::mutex holdsMutex;
@@ -51,7 +54,13 @@ private:
   CatalogRange range;
   // Built on first use. A build that throws publishes nothing, so the next
   // use retries it.
-  mutable SharedLazyCell<VersionRuns> versions;
+  struct VersionResource {
+    std::shared_ptr<InputFile> file;
+    ResourceReadScope reads;
+    VersionRuns view;
+    explicit VersionResource(const SegmentCore& core);
+  };
+  mutable SharedLazyCell<VersionResource> versions;
 
   const uint64_t segId;
   const uint64_t creatorEpoch;
@@ -60,17 +69,17 @@ private:
   PostingsReader root;
 
   struct PendingOpen;
+  struct OpenRound;
 
   SegmentCore(uint64_t segId, uint64_t creatorEpoch);
   bool openBaseFile(Directory& dir, std::string_view segment, uint32_t number, uint64_t expected,
-                    bool missingFileOK, bool expectSynced, bool checkHeader);
+                    bool missingFileOK, bool expectSynced);
   static void openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, bool expectSynced);
-  bool beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, bool expectSynced, AcquireJoin& join);
-  void finishOpen(const PendingOpen& pending);
+  bool beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, bool expectSynced, OpenRound& round);
+  void finishOpen(const PendingOpen& pending, OpenRound& round);
   bool initializeFromFiles(Directory& dir, bool missingFileOK, bool expectSynced);
   void initializeSpaces();
   std::span<const char> retain(InputFile& file, field_parts::Slice part, ReadClass readClass);
-  void releaseHold(field_parts::Slice part);
   const VersionRuns& buildVersionRuns() const;
   const OwnershipShape* buildOwnership(SpaceOrdinal child) const;
 
@@ -122,7 +131,7 @@ public:
   // Built on first use, which may acquire the version runs part.
   const VersionRuns& versionRuns() const {
     auto* built = versions.peek();
-    return built ? *built : buildVersionRuns();
+    return built ? built->view : buildVersionRuns();
   }
 
   // The root "id" field's membership filter, or none when the segment wrote no

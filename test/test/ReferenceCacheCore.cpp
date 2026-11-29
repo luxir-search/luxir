@@ -561,6 +561,41 @@ class ReferenceCore final : public CacheCore {
 public:
   explicit ReferenceCore(std::shared_ptr<State> state) : state(std::move(state)) {}
   ~ReferenceCore() override { state->close(); }
+  std::vector<ReferenceChunk> residentChunks() {
+    std::vector<ReferenceChunk> result;
+    std::lock_guard lock(state->mutex);
+    for (const auto& [identity, entry] : state->files) {
+      auto file = entry.file.lock();
+      if (!file) continue;
+      for (size_t i = 0; i < file->chunks.size(); ++i) {
+        const auto& chunk = file->chunks[i];
+        if (chunk.status != Residency::RESIDENT) continue;
+        auto offset = i * file->chunkBytes;
+        result.push_back({*identity, offset, std::min(file->chunkBytes, file->size - offset), chunk.pins});
+      }
+    }
+    return result;
+  }
+  size_t discardUnpinned() {
+    size_t count = 0;
+    std::lock_guard lock(state->mutex);
+    for (const auto& [identity, entry] : state->files) {
+      auto file = entry.file.lock();
+      if (!file) continue;
+      for (size_t i = 0; i < file->chunks.size(); ++i) {
+        auto& chunk = file->chunks[i];
+        if (chunk.status != Residency::RESIDENT || chunk.pins) continue;
+        // Explicit churn erases bytes and releases their pages; automatic eviction remains absent.
+        if (::madvise(file->base + i * file->chunkBytes, (size_t)file->chunkBytes, MADV_DONTNEED)) {
+          throw std::system_error(errno, std::generic_category(), "discard reference chunk");
+        }
+        chunk.status = Residency::ABSENT;
+        chunk.charge.reset();
+        ++count;
+      }
+    }
+    return count;
+  }
   std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) override {
     if (!source || !account || source->identity() != identity || source->size() != size || !source->shape().concurrency) {
@@ -684,6 +719,13 @@ public:
 };
 
 } // namespace
+
+std::vector<ReferenceChunk> referenceResidentChunks(cache::CacheCore& core) {
+  return dynamic_cast<ReferenceCore&>(core).residentChunks();
+}
+size_t discardReferenceUnpinned(cache::CacheCore& core) {
+  return dynamic_cast<ReferenceCore&>(core).discardUnpinned();
+}
 
 std::shared_ptr<CacheCore> makeReferenceCacheCore(uint64_t budget, uint64_t chunkBytes,
                                                 std::shared_ptr<AllocationAccount> account) {

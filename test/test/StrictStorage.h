@@ -26,6 +26,7 @@ public:
     uint64_t acquiredBytes = 0;
     uint64_t wholeFileAccesses = 0;
     uint64_t sizeRequests = 0;  // InputFile::size() calls on files opened without a size.
+    uint64_t checks = 0;  // Logical scope asks, including resident pins and advisory ranges.
     // A submission is one single acquire or one batch, whatever its size,
     // numbered in issue order across all files. These legacy counters describe
     // logical asks, not the reference engine's physical source submissions.
@@ -51,6 +52,7 @@ private:
   std::map<std::string, std::shared_ptr<BatchGate>, std::less<>> batchGates;
   LiveStats live;
   uint64_t submissions = 0;
+  uint64_t checks = 0;
   std::atomic<uint64_t> injectedFailures{0};
 
 public:
@@ -59,9 +61,10 @@ public:
   FileStats fileStats(std::string_view name) const;
   LiveStats liveStats() const;
   uint64_t totalSubmissions() const;
+  uint64_t totalChecks() const;
   void logSummary() const;
 
-  // The next `count` rounds (single acquires or batches) throw
+  // The next `count` legacy rounds or scope checks throw
   // FileIOException instead of reaching the delegate, as a failed request would.
   void failNextRounds(uint64_t count) { injectedFailures.store(count); }
   bool takeInjectedFailure() noexcept {
@@ -76,6 +79,7 @@ public:
   void gateBatches(std::string name, std::shared_ptr<BatchGate> gate);
   std::shared_ptr<BatchGate> submitted(std::string_view name, bool batch);
   void acquired(std::string_view name, ByteRange range);
+  void checked(std::string_view name, ByteRange range);
   void released(uint64_t length) noexcept;
 };
 

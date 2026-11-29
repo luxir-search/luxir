@@ -15,6 +15,16 @@ MonoReader::MonoReader(SegmentCore& core, field_parts::Slice slice, int64_t numV
   values = MonoColumn(bytes.data(), bytes.data() + *split, numValues);
 }
 
+MonoReader::MonoReader(ReadView bytes, int64_t numValues, SegmentReadContext context) {
+  if (bytes.empty()) {
+    if (numValues) context.invalid("missing monotonic index");
+    return;
+  }
+  auto split = NumColumnFormat::monotonicSplit((uintptr_t)bytes.data() % MAX_ALIGN, bytes.size(), numValues);
+  if (!split) context.invalid("invalid monotonic index layout");
+  values = MonoColumn(bytes.data(), bytes.data() + *split, numValues);
+}
+
 MonoReader MonoReader::openEndValueRanks(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) {
   auto slice = fieldInfo.endValueRanks();
   if (!slice) return MonoReader();

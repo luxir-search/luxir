@@ -34,6 +34,11 @@ uint64_t StrictStorageCounters::totalSubmissions() const {
   return submissions;
 }
 
+uint64_t StrictStorageCounters::totalChecks() const {
+  std::lock_guard lock(mutex);
+  return checks;
+}
+
 StrictStorageCounters::LiveStats StrictStorageCounters::liveStats() const {
   std::lock_guard lock(mutex);
   return live;
@@ -101,6 +106,15 @@ void StrictStorageCounters::acquired(std::string_view name, ByteRange range) {
   live.peakBytes = std::max(live.peakBytes, live.bytes);
 }
 
+void StrictStorageCounters::checked(std::string_view name, ByteRange range) {
+  std::lock_guard lock(mutex);
+  auto& file = files[std::string(name)];
+  ++checks;
+  ++file.checks;
+  file.parts.emplace(range.offset, range.length);
+  if (range.readClass == ReadClass::METADATA) file.metadataParts.emplace(range.offset, range.length);
+}
+
 void StrictStorageCounters::released(uint64_t length) noexcept {
   std::lock_guard lock(mutex);
   --live.holds;
@@ -145,6 +159,11 @@ public:
   std::shared_ptr<BatchGate> submitted(bool batch) {
     if (counters->takeInjectedFailure()) throw FileIOException("strict: injected acquire failure on " + name);
     return counters->submitted(name, batch);
+  }
+
+  void checked(ByteRange range) {
+    if (counters->takeInjectedFailure()) throw FileIOException("strict: injected scope failure on " + name);
+    counters->checked(name, range);
   }
 
   // A part's bytes are metadata or data whoever reads them, so a cache hint
@@ -207,6 +226,7 @@ class StrictInputFile : public InputFile {
     ByteRange range{extent.offset(), extent.length(), readClass};
     state->checkClass(range);
     if (state->readsWholeFile(range, extent.fileSize())) state->wholeFile();
+    state->checked(range);
   }
 
 public:
