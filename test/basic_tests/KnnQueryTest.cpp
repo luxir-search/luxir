@@ -2228,25 +2228,32 @@ TEST_F(KnnQueryTest, densePqBlockCountsBytesForEveryScoredCode) {
   IvfTestGuard ivf;
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(1, 2, 2), 4);
-  for (int i = 0; i < 256; i++)
-    h.index(flatdoc("id", std::to_string(i), "keep_s", i % 8 ? "yes" : "no",
+  for (int i = 0; i < 256; i++) {
+    int keep = i % 32 == 0 ? 0 : i == 1 ? 1 : 2;
+    h.index(flatdoc("id", std::to_string(i), "keep_i", (int64_t)keep,
         "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  }
   h.commit({"*"});
 
-  KnnQuery::Stats stats;
-  SearchOverridesGuard saved(KnnQuery::statsForTests);
-  KnnQuery::statsForTests = &stats;
-  auto req = localReq(h.getSearchEngine());
-  auto& cur = req->topDocs("q");
-  configKnn(cur, "emb_v", {0, 0, 0, 0}, 5, 1);
-  addMatchFilter(cur, "keep_s", "yes");
-  req->execute(false);
-  ASSERT_OK(req);
-  const auto& work = stats.work;
-  EXPECT_EQ(224, work.selectorPasses);
-  EXPECT_EQ(256, work.pqScores);
-  // One byte per PQ code and four floats per terminal read.
-  EXPECT_EQ(work.pqScores + (work.seedReads + work.remainingReads) * 16, work.scoreBytes);
+  for (int minimum : {1, 2}) {
+    KnnQuery::Stats stats;
+    SearchOverridesGuard saved(KnnQuery::statsForTests);
+    KnnQuery::statsForTests = &stats;
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->topDocs("q");
+    configKnn(cur, "emb_v", {0, 0, 0, 0}, 5, 1, 256);
+    cur.filter(qb::range(cur.mr(), "keep_i", qb::valI64(cur.mr(), minimum), nullptr, nullptr, nullptr));
+    req->execute(false);
+    ASSERT_OK(req);
+    const auto& work = stats.work;
+    EXPECT_EQ(minimum == 1 ? 248 : 247, work.selectorPasses);
+    EXPECT_EQ(minimum == 1 ? 256 : 247, work.pqScores);
+    // One byte per PQ code and four floats per terminal read.
+    EXPECT_EQ(work.pqScores + (work.seedReads + work.remainingReads) * 16, work.scoreBytes);
+    std::vector<std::string> expected;
+    for (int i = minimum; i < minimum + 5; i++) expected.push_back(std::to_string(i));
+    EXPECT_EQ(expected, resultIds(*req));
+  }
 }
 
 TEST_F(KnnQueryTest, filteredBreadthProjectsFromEligibleYield) {

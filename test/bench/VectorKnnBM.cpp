@@ -1511,6 +1511,23 @@ TUNING_BENCHMARK(BM_VectorKnnFiltered)->UseRealTime()->ArgNames({"codec", "permy
           }
     });
 
+// Forced IVF over an independent filter, by pass rate and by the share of a
+// PQ block that must pass before it is scored in place rather than compacted
+// (33 never scores in place, 32 only when every row passes).
+void BM_VectorKnnPqInPlace(benchmark::State& state) {
+  SearchOverridesGuard saved(KnnQuery::tuning.pqInPlace32nds);
+  KnnQuery::tuning.pqInPlace32nds = (int)state.range(7);
+  BM_VectorKnnFiltered(state);
+}
+
+TUNING_BENCHMARK(BM_VectorKnnPqInPlace)->UseRealTime()
+    ->ArgNames({"codec", "permyriad", "correlation", "alpha100", "mode", "selector", "completion", "in_place_32nds"})
+    ->Apply([](benchmark::Benchmark* b) {
+      for (int codec : {PQ, PQ_D8})
+        for (int selectivity : {1000, 5000, 8750, 9000, 9400, 9600, 9800, 9900, 9990})
+          for (int cutoff : {33, 32, 31, 30, 28, 16}) b->Args({codec, selectivity, 0, FILTERED_ALPHA100, 1, 2, 1, cutoff});
+    });
+
 LUXIR_BENCHMARK(BM_VectorKnnFlatDomain)->ArgNames({"shape", "basis_points", "arm"})
     ->Apply([](benchmark::Benchmark* b) {
       for (int shape : {0, 1, 2}) for (int density : {1, 10, 100, 1000, 5000, 10000})

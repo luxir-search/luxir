@@ -222,6 +222,13 @@ public:
     double filteredCoverageAlpha = 0.25;
     // Both zero select next-list-only growth.
     double breadthHeadroom = 1.25, breadthGrowth = 2.0;
+    // By default, score in place when at least 31/32 of a filtered PQ block
+    // passes. Compact sparser blocks first. Scoring in place
+    // saves the copy and scores the non-members, which breaks even near 96%
+    // passing (Tuning/BM_VectorKnnPqInPlace on munin, 16- and 32-byte codes:
+    // 4-6% slower than compaction at 87.5-90%, equal at 96%, 2-4% faster from
+    // 98%). 33 always compacts.
+    int pqInPlace32nds = 31;
   };
   static Tuning tuning;
   static constexpr double FLAT_RANGE_POINT_DENSITY = 1.0 / 128.0;
@@ -2376,10 +2383,9 @@ public:
                   pqScanner->scan_codes(end - begin, codes + begin * ivf.code_size,
                                         wideIds, handler);
                 } else {
-                  // Select rows with a branch-free probe. A sparse block is
-                  // compacted and scored contiguously; a dense one is scored
-                  // in place, its few non-members carrying id -1, which the
-                  // handler drops, so it pays no copy.
+                  // Select rows with a branch-free probe. A block is compacted
+                  // and scored contiguously below the in-place threshold.
+                  // At or above it the handler drops rows marked with id -1.
                   uint16_t selected[RaBitQScorer::BLOCK_ROWS];
                   size_t rows = 0, size = end - begin;
                   for (size_t k = begin; k < end; k++) {
@@ -2389,7 +2395,7 @@ public:
                   }
                   passes += (int64_t)rows;
                   const uint8_t* block = codes + begin * ivf.code_size;
-                  if (rows * 8 >= size * 7) {
+                  if (rows * 32 >= size * (size_t)tuning.pqInPlace32nds) {
                     for (size_t r = rows; r-- > 0;) wideIds[selected[r]] = wideIds[r];
                     for (size_t k = 0, r = 0; k < size; k++) {
                       if (r < rows && selected[r] == k) r++;

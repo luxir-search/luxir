@@ -663,11 +663,14 @@ breadth widening, and clears pooled ranks, so later scans use one bitmap probe
 without resolving IDs. Borrowed words are copied on the first pooled clear, and
 owned bitmaps are charged to the request memory tracker. Both codecs dispatch
 the selector kind once per scan and test bitmaps inline.
-PQ compacts passing codes before scoring a sparse 256-row block with FAISS.
-When at least 7/8 pass, FAISS scores the whole block in place and the result
-handler drops non-members marked with id -1. That cut PQ
-filtered scans by about 27% at 10% selectivity (`BM_VectorKnnFiltered`, 500k x
-128, PQ) with no change for near-total pass rates.
+PQ compacts the passing codes of each 256-row block before FAISS scores them.
+When at least 31/32 of a block passes, FAISS scores the whole block in place
+and the result handler drops non-members marked with id -1. The measured
+crossover near 96% passing suggests that copying a code costs about 4% of
+scoring it. In-place scoring is 2-4% faster than compaction from 98% and
+4-6% slower at 87.5-90% (`Tuning/BM_VectorKnnPqInPlace`, 500k x 128, 16- and 32-byte codes).
+Against FAISS testing a selector per code, the filtered PQ scan takes about
+28% less time at 10% selectivity (`BM_VectorKnnFiltered`, same corpus).
 
 At each joined round boundary, the host previews the next allocation without
 advancing its cursors. If a slot's cumulative IVF cost plus its next-round cost
