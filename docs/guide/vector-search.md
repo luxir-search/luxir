@@ -476,26 +476,28 @@ results for that segment. If a segment on its index ends up costing more than
 an exact scan would, for example because the filter excludes the vectors
 nearest the query, it switches to an exact scan partway through the query.
 
-The same composition works under a boolean clause, so a vector query can be
-one required clause beside text and range clauses, or the query behind a
-[query facet](faceting.md#query-facets) bucket. A boolean's `filter` and
-`prohibited` clauses both apply inside the vector search of its `required`
-and `optional` kNN clauses: a required kNN beside `prohibited: [X]` returns
-`k` neighbors that do not match `X`. Required clauses that add no score
-(`range`, `prefix`, `wildcard`, `regex`, `exists`, geo, and `any_of`) act like
-`filter` clauses: a required kNN beside them returns `k` neighbors that match
-them, and an `optional` kNN beside them picks its neighbors among their
-matches. Grouping does not matter: the `filter`, `prohibited`, and non-scoring
-required clauses of a boolean nested under `required` or `filter` (also inside
-`boost` or `constant_score`) constrain the kNN the same way. Clauses inside an
-`optional` group do not, even when `min_match` makes the group necessary.
+Each boolean evaluates every `filter` and `prohibited` clause independently
+against its incoming domain. Documents that pass all filters and match no
+exclusion form the domain for every `required` and `optional` clause.
+A kNN selects its neighbors within the domain it receives.
 
-Required clauses that score, including a `match` on one term, intersect with
-the kNN's top `k` after the vector search. Wrapping a constraint itself in
-`constant_score` asks for this post-filter behavior; wrapping a nested boolean
-does not hide the constraints inside it. To constrain the vector search by a
-term, use `any_of` or put it in `filter`. Optional clauses made a constraint
-through `min_match` also intersect afterwards.
+| Boolean spelling | Selection |
+| --- | --- |
+| `required: [knn], filter: [range]` | Pre-filter. Select the nearest `k` within the range. |
+| `required: [knn, range]` | Post-filter. Select the nearest `k`, then intersect with the range. This can return fewer than `k`. |
+
+The same rule applies inside a filter, a fusion source, a query facet, or a
+nested row view. For example, in `filter: [knnA, knnB]` both searches select
+from the incoming domain and their results intersect. A filter inside a
+required subquery applies only within that subquery.
+
+Use `prohibited: [x]` or `filter: [NOT x]` to exclude matches of an ordinary
+predicate before neighbor selection. Keeping that negation in `required` beside
+a required or optional kNN applies it after selection.
+
+An inherited `domain.filter` on a child operation has a current limitation.
+A kNN in that filter selects from the whole reader before its result intersects
+with the parent matches.
 
 ## Hybrid search
 

@@ -7852,7 +7852,6 @@ class BooleanQuery::Weight final : public Query::Weight {
 
   bool foldsProhibitedDomain() const {
     return !prohibitedWeights.empty()
-        && !QueryPrep::disableProhibitedDomainFoldForTests
         && (QueryPrep::anyConsumesDomain(mandatoryWeights)
             || QueryPrep::anyConsumesDomain(optionalWeights));
   }

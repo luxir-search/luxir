@@ -552,37 +552,23 @@ discarded once the merged output publishes.
 `vec.<field>` FAISS overlay when the work model prefers IVF, or scans the
 vector column exactly. Segments without an overlay, and nonempty columns with
 an empty ANN index, use the exact engine. The engines search inside the
-per-segment prepare domain, which is live-filtered and already holds every
-enclosing restriction: a boolean folds its `filter` clauses and, when a
-`required` or `optional` clause selects inside that domain (kNN, directly or
-nested), its `prohibited` (must_not) clauses into the domain it hands its
-children (outer AND filters AND NOT prohibited). The folded domain then
-replaces the boolean's prohibited scorers as its required domain supplier, so
-each exclusion is materialized once, through the same filter cache uses as a
-filter clause.
+live per-segment domain passed to prepare.
 
-Which constraints reach a kNN is decided on the logical query, before Weight
-creation, by one effective-role projection that both normalization and
-membership keys use, so it never depends on score demand or on whether
-required-clause inlining applies. When a boolean has a domain consumer under
-`required` or `optional`, required leaves with an automatic uniform score
-profile (ranges, prefixes, automata, exists, geo, term sets including `any_of`)
-take the filter role, since they add no score. The projection also extracts,
-by reference, the necessary non-scoring constraints of booleans reached through
-chains of `required`/`filter` children (looking through boost, constant-score
-and force-prepare wrappers): their filter, prohibited, and promoted leaves.
-That makes eligibility closed under AND re-association. It never follows an
-optional group (even with min_match) or a prohibited branch, and never extracts
-a domain consumer; extracted exclusions stay prohibited. A nested copy is
-dropped only while its boolean keeps another required clause, so rank-only
-optionals never become requirements, and never from a boolean that itself
-contains a domain consumer: that consumer selects inside the domain its own
-constraints fold, and a filter-role boolean never sees its parent's filters.
-A retained copy shares the extracted one's query-owned filter use, which is
-request-owned when the shared cache rejects admission or is absent. Scoring siblings, including terms and
-constraints wrapped in `constant_score(...)`, intersect with the kNN's top-k
-afterwards. Required-clause inlining never moves a domain consumer to a
-different prepare stage.
+At each boolean, filter and prohibited weights prepare independently on the
+incoming domain. Required and optional weights prepare on its intersection
+with every filter, minus every exclusion. When one of these weights consumes
+the domain, the folded exclusions share the required domain supplier, so
+each exclusion is materialized once. The same domain rule applies to
+operation filters, fusion sources and each view of a nested join.
+
+| Boolean spelling | kNN domain |
+| --- | --- |
+| `required: [knn], filter: [range]` | Incoming domain intersected with the range before selection |
+| `required: [knn, range]` | Incoming domain, with the range intersected after selection |
+
+An exclusion in `prohibited`, or a negation in `filter`, restricts the domain
+before selection. Inlining keeps a required negation grouped beside a required
+or optional consumer, so it applies after selection.
 
 FAISS ids are segment-local vector value ranks, so the query path maps each
 returned value rank back through that segment's vector

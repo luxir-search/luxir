@@ -23,7 +23,6 @@ inline bool disableWholeMembershipPlanForTests = false;
 inline bool disableWholeMembershipBypassReuseForTests = false;
 inline bool disableCanonicalCountFactsForTests = false;
 inline bool disableProhibitedCacheForTests = false;
-inline bool disableProhibitedDomainFoldForTests = false;
 // A/B toggle: restore request-local sparse batch materialization on cache
 // bypass instead of preserving the postings supplier as the gather feed.
 inline bool disableSparseBatchPostingsFeedForTests = false;
