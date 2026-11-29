@@ -1526,7 +1526,7 @@ public:
     }
 
     // code must have static storage duration. Repeats are dropped.
-    void warn(std::string_view code, std::string_view message) {
+    void warnOnce(std::string_view code, std::string_view message) {
       if (warnings != nullptr) addWarning(*warnings, pool, code, message);
     }
 
@@ -1668,7 +1668,7 @@ public:
     }
 
     void warn(std::string_view code, std::string_view message) {
-      planning.warn(code, message);
+      planning.warnOnce(code, message);
     }
 
     // return number of segments
@@ -2461,7 +2461,8 @@ bool sameScoringClause(const Query* a, const Query* b);
 uint64_t scoringClauseHash(const Query* query);
 Query::ScoreProfile scoreProfile(const Query& query);
 bool scoresUniformly(Query& query);
-bool logicalConsumesDomain(const Query& query);
+enum class DomainConsumer { ANY, POSITIVE_KNN };
+bool logicalConsumesDomain(const Query& query, DomainConsumer match = DomainConsumer::ANY);
 bool canOmitWeightForCacheFirstMembership(const Query& query);
 bool exactDomainIdentity(const Query& query);
 bool directCountAvailable(const Query& query, IndexReader& reader);

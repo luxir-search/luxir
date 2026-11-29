@@ -229,9 +229,9 @@ private:
         && query.filter.empty() && query.minShouldMatch <= 1;
   }
 
-  static bool anyLogicalConsumer(std::span<Query* const> clauses) {
-    return std::ranges::any_of(clauses, [](const Query* clause) {
-      return luxir::logicalConsumesDomain(*clause);
+  static bool anyLogicalConsumer(std::span<Query* const> clauses, DomainConsumer match = DomainConsumer::ANY) {
+    return std::ranges::any_of(clauses, [match](const Query* clause) {
+      return luxir::logicalConsumesDomain(*clause, match);
     });
   }
 
@@ -585,6 +585,21 @@ private:
   CompiledBoolean& logicalPlan(PlanningContext& context) const {
     return context.getOrCreateLogicalPlan<CompiledBoolean>(*this, [&]() {
       NormalizedBoolean normalized = normalize(context.pool);
+      if (context.warnings && !normalized.mandatory.empty()
+          && (anyLogicalConsumer(normalized.mandatory, DomainConsumer::POSITIVE_KNN)
+              || anyLogicalConsumer(normalized.optional, DomainConsumer::POSITIVE_KNN))
+          && std::ranges::any_of(normalized.mandatory, [](Query* clause) {
+            auto profile = luxir::scoreProfile(*clause);
+            return (profile.kind == ScoreProfile::Kind::AUTO_UNIFORM
+                    || (profile.kind == ScoreProfile::Kind::EXPLICIT_UNIFORM && profile.value == 0))
+                && !luxir::logicalConsumesDomain(*clause)
+                && !luxir::exactDomainIdentity(*clause);
+          })) {
+        context.warnOnce("knn_required_post_filter",
+            "A membership-only required predicate is applied after nearest neighbor selection. "
+            "In the boolean where it sits beside the clause containing the kNN, move the whole predicate to filter "
+            "for pre-selection, or move its excluded operand to prohibited there for a pure negation.");
+      }
       auto* compiled = context.pool.make<CompiledBoolean>();
       compiled->singleChild = normalized.singleChild;
       compiled->ruleMask = normalized.ruleMask;
@@ -1080,9 +1095,14 @@ public:
     return scope;
   }
 
-  bool shapeConsumesDomain() const {
-    return anyLogicalConsumer(mandatory) || anyLogicalConsumer(optional)
-        || anyLogicalConsumer(prohibited) || anyLogicalConsumer(filter);
+  bool shapeConsumesDomain(DomainConsumer match) const {
+    return anyLogicalConsumer(mandatory, match) || anyLogicalConsumer(optional, match)
+        || anyLogicalConsumer(filter, match) || (match == DomainConsumer::ANY && anyLogicalConsumer(prohibited));
+  }
+
+  bool shapeExactDomainIdentity() const {
+    return mandatory.empty() && filter.empty() && prohibited.empty() && optional.size() == 1
+        && minShouldMatch <= 1 && luxir::exactDomainIdentity(*optional.front());
   }
 
   ScoreProfile shapeScoreProfile() const {

@@ -486,14 +486,18 @@ A kNN selects its neighbors within the domain it receives.
 | `required: [knn], filter: [range]` | Pre-filter. Select the nearest `k` within the range. |
 | `required: [knn, range]` | Post-filter. Select the nearest `k`, then intersect with the range. This can return fewer than `k`. |
 
+When a required membership-only predicate sits beside a required or optional
+clause with a positive path to a kNN, the response includes
+`knn_required_post_filter` once per request. The predicate applies after
+nearest neighbor selection, even when all `k` neighbors pass. To apply it
+before selection, move the whole predicate to `filter` in the boolean where
+it sits beside the clause containing the kNN. For a pure negation,
+`filter: [NOT x]` and `prohibited: [x]` both exclude `x` at that level.
+
 The same rule applies inside a filter, a fusion source, a query facet, or a
 nested row view. For example, in `filter: [knnA, knnB]` both searches select
 from the incoming domain and their results intersect. A filter inside a
 required subquery applies only within that subquery.
-
-Use `prohibited: [x]` or `filter: [NOT x]` to exclude matches of an ordinary
-predicate before neighbor selection. Keeping that negation in `required` beside
-a required or optional kNN applies it after selection.
 
 An inherited `domain.filter` on a child operation has a current limitation.
 A kNN in that filter selects from the whole reader before its result intersects

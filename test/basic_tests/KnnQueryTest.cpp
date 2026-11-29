@@ -1399,6 +1399,7 @@ protected:
     int64_t count;
     std::vector<std::string> ids;
     std::map<std::string, float> scores;
+    std::vector<std::string> warnings;
   };
 
   void SetUp() override {
@@ -1441,7 +1442,10 @@ protected:
     }
     req->execute();
     EXPECT_TRUE(req->ok()) << req->errorMsg();
-    Result result{req->getMatchCount("q"), resultIds(*req), {}};
+    Result result{req->getMatchCount("q"), resultIds(*req), {}, {}};
+    for (const auto& warning : req->responses.back()->proto.warnings) {
+      result.warnings.emplace_back(warning.code);
+    }
     if (caller == Caller::FACET) {
       result.count = req->docList("q")->ops.at("f")->facetResult()->counts[0];
       result.ids.clear();
@@ -1648,6 +1652,55 @@ TEST_F(KnnBooleanDomainTest, requiredComplementPostFiltersWithOrWithoutRanking) 
     if (ranked) { EXPECT_GT(cache->counters().readerStableHits, hits); }
     EXPECT_TRUE(run(make).ids.empty());
   }
+}
+
+TEST_F(KnnBooleanDomainTest, warnsOnceForRequiredPostFilter) {
+  std::vector<std::string> warning{"knn_required_post_filter"};
+  auto filters = [](Clauses& c) {
+    auto a = qb::boolean(c.mr, {c.near, c.range});
+    auto b = qb::boolean(c.mr, {c.far, c.range});
+    return qb::boolean(c.mr, {}, {}, {}, {a, b});
+  };
+  EXPECT_EQ(warning, run(filters, Caller::COUNT).warnings);
+  auto hits = cache->counters().readerStableHits;
+  EXPECT_EQ(warning, run(filters, Caller::COUNT).warnings);
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  EXPECT_EQ(warning, run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.range}, {c.near});
+  }, Caller::COUNT).warnings);
+  for (bool optional : {false, true}) {
+    EXPECT_EQ(warning, run([&](Clauses& c) {
+      auto negative = qb::boolean(c.mr, {}, {}, {c.blocked});
+      return optional ? qb::boolean(c.mr, {negative}, {c.near})
+                      : qb::boolean(c.mr, {c.near, negative});
+    }, Caller::COUNT).warnings);
+  }
+  EXPECT_EQ(warning, run([](Clauses& c) {
+    auto grouped = qb::boolean(c.mr, {}, {}, {c.blocked}, {c.range});
+    auto selects = qb::boolean(c.mr, {c.term}, {}, {}, {c.near});
+    return qb::boolean(c.mr, {grouped, selects});
+  }).warnings);
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.range, qb::boolean(c.mr, {}, {}, {c.near})});
+  }).warnings.empty());
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {qb::boolean(c.mr, {}, {qb::all()})}, {c.near});
+  }).warnings.empty());
+  SchemaBuilder schema;
+  schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+  schema.set(helper.collection());
+  EXPECT_EQ(warning, run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near, qb::toParent(c.mr, "items", qb::all(), "none")});
+  }).warnings);
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near}, {}, {}, {c.range});
+  }).warnings.empty());
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {qb::all()}, {c.near});
+  }).warnings.empty());
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near, qb::constantScore(c.mr, c.range)});
+  }).warnings.empty());
 }
 
 TEST_F(KnnQueryTest, booleanMinMatchWithRequiredConstrains) {

@@ -568,7 +568,9 @@ operation filters, fusion sources and each view of a nested join.
 
 An exclusion in `prohibited`, or a negation in `filter`, restricts the domain
 before selection. Inlining keeps a required negation grouped beside a required
-or optional consumer, so it applies after selection.
+or optional consumer, so it applies after selection. An ordinary required
+negation triggers `knn_required_post_filter` when that sibling contains a
+kNN along a positive path.
 
 FAISS ids are segment-local vector value ranks, so the query path maps each
 returned value rank back through that segment's vector
