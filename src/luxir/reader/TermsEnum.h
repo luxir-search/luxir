@@ -18,6 +18,7 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace luxir {
@@ -101,7 +102,7 @@ class TermsEnum {
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> packedBlockCounts{};
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> docFreqs{};
   std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> ttfCodes{};
-  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> posOffsets{};
+  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE + 1> posOffsets{};  // Block-relative starts and end.
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE * 2> pulsedValues{};
   bool statsDecoded = false;
   bool postingsDecoded = false;
@@ -415,6 +416,17 @@ public:
     return {start, (uint32_t) (p - start)};
   }
 
+  // External positions [start, end) within the run, empty when none are stored.
+  std::pair<int64_t, int64_t> positionsExtent() {
+    assert(ordInBlock >= 0);
+    if (!FieldType::hasPositions(flags)) return {};
+    decodePostings();
+    uint64_t start = posOffsets[(size_t) ordInBlock];
+    uint64_t end = posOffsets[(size_t) ordInBlock + 1];
+    assert(start <= end && (uint64_t) locOfPositionsForTermBlock + end <= run->positions.bytes);
+    return {locOfPositionsForTermBlock + (int64_t) start, locOfPositionsForTermBlock + (int64_t) end};
+  }
+
   PostingsState postingsState() {
     assert(ordInBlock >= 0);
     decodePostings();
@@ -598,7 +610,7 @@ protected:
     }
     // Tier 2 metadata: data needed to construct DocsEnum.  docsSize supplies
     // docs slices, packedBlocks describes their packed codec
-    // blocks, posOff supplies positions starts, and pulsedRun supplies inline
+    // blocks, posOff supplies positions extents, and pulsedRun supplies inline
     // doc/pos payloads for single-occurrence terms.
     parseMetadataRuns();
     uint32_t n = blockTermCount();
@@ -624,12 +636,12 @@ protected:
 
     if (FieldType::hasPositions(flags)) {
       if (posOffRunLen == 0) {
-        std::fill_n(posOffsets.begin(), n, 0);
+        std::fill_n(posOffsets.begin(), n + 1, 0);
       } else {
         const char* p = posOffRun;
         const char* end = posOffRun + posOffRunLen;
         uint64_t posOffset = 0;
-        for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i <= n; i++) {
           posOffset += InputStream::readVlong(p, end);
           posOffsets[i] = posOffset;
         }

@@ -725,23 +725,24 @@ class TextWriterSettings {
   // A block of 32 terms uses at most 8,286 bytes for the packed first term,
   // two vlong bases, prefix length, pulse mask code and mask, suffix length vint, hashes,
   // prefix/suffix lengths and 31 full suffixes. Seven run lengths take 35
-  // bytes. Docs ends, TTF and positions take 960 bytes (three vlongs per
-  // term). Packed-block counts and doc frequencies take 272 bytes (two SVB
-  // runs). Pulsed docs and positions take another 272 (64 SVB values).
+  // bytes. Docs ends, TTF and positions take 970 bytes (three vlongs per
+  // term plus the positions end). Packed-block counts and doc frequencies
+  // take 272 bytes (two SVB runs). Pulsed docs and positions take another
+  // 272 (64 SVB values).
   // Each impact frontier has a two-byte count and up to 256 points of one
   // norm byte and a five-byte TF delta, or 49,216 bytes for the block.
-  // The sum is at most 59,041 bytes, even charging all lanes at once.
+  // The sum is at most 59,051 bytes, even charging all lanes at once.
   static constexpr uint32_t TERMS = Postings::TERMS_BLOCK_SIZE;
   static constexpr uint32_t HEADER_BYTES = PackedTerm::MAX_BYTES + 2 * MAX_VLONG_SIZE
       + 1 + 1 + sizeof(uint32_t) + MAX_VINT_SIZE;
   static constexpr uint32_t TERM_BYTES = TERMS + (TERMS - 1) * (2 + PackedTerm::MAX_LEN);
   static constexpr uint32_t MAX_BLOCK_BYTES = HEADER_BYTES + TERM_BYTES + 7 * MAX_VINT_SIZE
-      + 3 * TERMS * MAX_VLONG_SIZE + 2 * (svbKeyBytes(TERMS) + TERMS * sizeof(uint32_t))
+      + (3 * TERMS + 1) * MAX_VLONG_SIZE + 2 * (svbKeyBytes(TERMS) + TERMS * sizeof(uint32_t))
       + svbKeyBytes(2 * TERMS) + 2 * TERMS * sizeof(uint32_t)
       + TERMS * (2 + NormSurface::NUM_NORMS * (1 + MAX_VINT_SIZE));
   static_assert(NormSurface::NUM_NORMS >= 128 && NormSurface::NUM_NORMS < (1u << 14));
   static_assert(TERMS == std::numeric_limits<uint32_t>::digits);
-  static_assert(MAX_BLOCK_BYTES == 59041 && MAX_BLOCK_BYTES < Postings::MAX_TERM_BLOCK_BYTES);
+  static_assert(MAX_BLOCK_BYTES == 59051 && MAX_BLOCK_BYTES < Postings::MAX_TERM_BLOCK_BYTES);
 
 protected:
   // A serial writer starts a new run once the current one passes this many
@@ -892,7 +893,7 @@ private:
   std::vector<uint32_t> termPackedBlocks;
   std::vector<uint32_t> termDocFreqs;
   std::vector<uint64_t> termTtfCodes;
-  std::vector<uint64_t> termPosOffsets;
+  std::vector<uint64_t> termPosOffsets;  // Block-relative positions starts, plus the end at flush.
   std::vector<uint32_t> pulsed; // pulsed doc/pos values for terms with a single occurrence
   uint32_t termPulsedMask = 0;
 
@@ -1697,11 +1698,11 @@ public:
   //       totalTermFreq - docFreq for every term.
   //       Default: every value is 0.
   //     [posOff: delta vlong run, only when the field indexes positions]
-  //       Position-stream start offsets within this block's positions region.
-  //       Readers ignore the offset of a pulsed term whose single position
-  //       is inlined; a pulsed term with ttf > 1 keeps its positions in the
-  //       positions stream like any other term.
-  //       Default: every delta is 0, so every offset is 0.
+  //       n start offsets within this block's positions region, then its end:
+  //       term i's external positions are [posOff_i, posOff_(i+1)). A pulsed
+  //       term with one inline position has an empty extent; a pulsed term
+  //       with ttf > 1 keeps its positions in the stream like any other term.
+  //       Default: all n + 1 offsets are 0, so the block has no external positions.
   //     [termImpact: frontier run, only when the field indexes freqs+norms]
   //       Per term, the whole-term (norm, maxTf) Pareto frontier as
   //       [count vint][(norm u8, tf-delta vint)*] - the stored source for a
@@ -1747,7 +1748,10 @@ public:
     assert((int)termPackedBlocks.size() == nTerms);
     assert((int)termDocFreqs.size() == nTerms);
     assert((int)termTtfCodes.size() == nTerms);
-    assert(!hasPositions || (int)termPosOffsets.size() == nTerms);
+    if (hasPositions) {
+      termPosOffsets.push_back((uint64_t) (posOutput.size() - locOfPositionsForTermBlock));
+    }
+    assert(!hasPositions || (int)termPosOffsets.size() == nTerms + 1);
 
     TermRef reference = termList[0];
     auto [firstData, firstLen] = reference.unpack();

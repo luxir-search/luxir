@@ -563,6 +563,9 @@ TEST_F(TermsDictTest, AllDefaultMetadataRunsPreservePulsedMultiBlockPostings) {
   for (const RawTermSpec& term : terms) {
     ASSERT_TRUE(tenum.nextTerm()) << term.name;
     ASSERT_EQ((std::string_view) tenum.term(), term.name);
+    auto [start, end] = tenum.positionsExtent();
+    EXPECT_EQ(0, start);
+    EXPECT_EQ(0, end);
     int32_t dictDf = tenum.docFreq();
     int64_t dictTtf = tenum.totalTermFreq();
     DocsPosEnum docsEnum(tenum);
@@ -574,6 +577,66 @@ TEST_F(TermsDictTest, AllDefaultMetadataRunsPreservePulsedMultiBlockPostings) {
     EXPECT_EQ(dictTtf, stats.ttf) << term.name;
   }
   EXPECT_FALSE(tenum.nextTerm());
+}
+
+TEST_F(TermsDictTest, SingleTermPositionsEndControlsDefaultRun) {
+  for (int32_t tf : {1, 2}) {
+    SCOPED_TRACE(tf);
+    RAMDir dir;
+    MemPool pool;
+    std::unique_ptr<SegmentCore> reader;
+    buildRawField(dir, pool, FieldType::INDEX_DOCS_FREQS_POSITIONS, {{"term", {{0, tf}}}}, reader);
+    const auto& fieldInfo = *reader->rootReader().fieldInfo("f");
+    auto codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
+    EXPECT_EQ(tf == 1, codes.posOff == 0);
+    TermsEnum tenum(pool, reader->rootReader(), fieldInfo);
+    ASSERT_TRUE(tenum.nextTerm());
+    auto [start, end] = tenum.positionsExtent();
+    EXPECT_EQ(0, start);
+    EXPECT_EQ(tf == 1 ? 0 : 2, end);
+    EXPECT_EQ(fieldInfo.terms()->runs[0].positions.bytes, (uint64_t) end);
+  }
+}
+
+TEST_F(TermsDictTest, PositionsExtentsCoverBlocksAndRuns) {
+  std::vector<RawTermSpec> terms;
+  for (int32_t i = 0; i < Postings::TERMS_BLOCK_SIZE * 2 + 3; i++) {
+    bool inlineBlock = i / Postings::TERMS_BLOCK_SIZE == 1;
+    terms.push_back({std::format("e{:03}", i), {{i * 3 + 1, inlineBlock || i % 3 == 0 ? 1 : 3}}});
+    if (!inlineBlock && i % 3 == 2) terms.back().docs.push_back({i * 3 + 2, 2});
+  }
+  for (uint64_t splitBytes : {UINT64_MAX, (uint64_t) 0}) {
+    SCOPED_TRACE(splitBytes);
+    auto saved = TextWriter::setRunSplitBytesForTests(splitBytes);
+    auto restore = scope_guard([&] { TextWriter::setRunSplitBytesForTests(saved); });
+    RAMDir dir;
+    MemPool pool;
+    std::unique_ptr<SegmentCore> reader;
+    buildRawField(dir, pool, FieldType::INDEX_DOCS_FREQS_POSITIONS, terms, reader);
+    const auto& fieldInfo = *reader->rootReader().fieldInfo("f");
+    const auto& runs = fieldInfo.terms()->runs;
+    ASSERT_EQ(splitBytes == 0 ? 3u : 1u, runs.size());
+    TermsEnum tenum(pool, reader->rootReader(), fieldInfo);
+    size_t run = 0;
+    int64_t previousEnd = 0;
+    for (size_t i = 0; i < terms.size(); i++) {
+      SCOPED_TRACE(terms[i].name);
+      if (run + 1 < runs.size() && (int64_t) i == runs[run + 1].firstTermOrd) {
+        EXPECT_EQ(runs[run].positions.bytes, (uint64_t) previousEnd);
+        run++;
+        previousEnd = 0;
+      }
+      ASSERT_TRUE(tenum.nextTerm());
+      auto [start, end] = tenum.positionsExtent();
+      EXPECT_EQ(previousEnd, start);
+      ASSERT_LE(start, end);
+      EXPECT_LE((uint64_t) end, runs[run].positions.bytes);
+      EXPECT_EQ(start == end, terms[i].docs.size() == 1 && terms[i].docs[0].tf == 1);
+      previousEnd = end;
+    }
+    EXPECT_EQ(runs.back().positions.bytes, (uint64_t) previousEnd);
+    EXPECT_FALSE(tenum.nextTerm());
+  }
 }
 
 TEST_F(TermsDictTest, MixedMetadataRunsKeepNonUniformRowsExplicit) {
@@ -1040,6 +1103,18 @@ TEST_F(TermsDictTest, SingleDocTermsPulseWithAnyTf) {
       ASSERT_TRUE(tenum.nextTerm());
       auto state = tenum.postingsState();
       EXPECT_EQ(state.docsStart == state.docsEnd, term.docs.size() == 1);
+      auto [start, end] = tenum.positionsExtent();
+      bool externalPositions = hasPositions && !(term.docs.size() == 1 && term.docs[0].tf == 1);
+      EXPECT_EQ(start == end, !externalPositions);
+      if (externalPositions) {
+        EXPECT_EQ(state.posStart, start);
+        ASSERT_LE(end, state.posIS.size());
+        state.posIS = InputStream(state.posIS.ptr(0), state.posIS.ptr(end));
+        state.posIS.seek(start);
+      } else if (!hasPositions) {
+        EXPECT_EQ(0, start);
+        EXPECT_EQ(0, end);
+      }
       if (hasPositions) {
         std::vector<int32_t> norms;
         std::vector<int32_t> tfs;
