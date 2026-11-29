@@ -335,7 +335,7 @@ public:
   // setBottom lifecycle). READY yields the inclusive 1-based segment-ord
   // interval [lo, hi] of terms whose docs could still enter the heap
   // (lo > hi: none can - the segment is done). PENDING means no usable
-  // bound yet (e.g. the bottom is a missing value); UNSUPPORTED means this
+  // bound yet (e.g. missing docs may still enter); UNSUPPORTED means this
   // comparator or segment can never provide intervals.
   //
   // `from` is the collection cursor: every doc still to be collected has
@@ -364,6 +364,45 @@ public:
     unused(out, bottomSlot, bottomDoc, segment, from, soleSort);
     return OrdIntervalStatus::UNSUPPORTED;
   }
+
+protected:
+  // The competitive interval of an ord comparator whose bottom is missing
+  // (no value), over a segment of `nTerms` terms (0 when it holds no
+  // values). Docs without a value tie that bottom, and for a sole-clause
+  // sort lose its segdoc tie-break once every remaining segdoc is past it
+  // (`closable`). Then missing-first, docs with a value sort after it too, so
+  // none is left (lo > hi); missing-last, every doc with a value beats it, so
+  // all terms compete. Before that, missing docs may still enter, and no
+  // term interval holds them.
+  static OrdIntervalStatus missingBottomInterval(CompetitiveOrdState& out,
+                                                 bool missingFirst,
+                                                 bool closable,
+                                                 int64_t nTerms) {
+    if (!closable) return OrdIntervalStatus::PENDING;
+    out.lo = 1;
+    out.hi = missingFirst ? 0 : nTerms;
+    out.nTerms = nTerms;
+    return OrdIntervalStatus::READY;
+  }
+
+  // The competitive interval of a segment without the sort field's terms:
+  // every doc in it is missing. A real bottom beats them all when missing
+  // sorts last, so none is left; missing-first they all beat it.
+  static OrdIntervalStatus valuelessSegmentInterval(CompetitiveOrdState& out,
+                                                    bool missingFirst,
+                                                    bool bottomMissing,
+                                                    bool closable) {
+    if (bottomMissing) {
+      return missingBottomInterval(out, missingFirst, closable, 0);
+    }
+    if (missingFirst) return OrdIntervalStatus::UNSUPPORTED;
+    out.lo = 1;
+    out.hi = 0;
+    out.nTerms = 0;
+    return OrdIntervalStatus::READY;
+  }
+
+public:
 
   // Optional competitive doc source for comparators whose competitive docs
   // come from an index walk rather than an ord interval or key bounds (a
@@ -890,26 +929,44 @@ public:
   // Identity mapping only (ordMap == nullptr, the single-segment selection):
   // slot values are then raw segment ords times the direction, so the bottom
   // slot converts straight back to a segment-ord bound. The multi-segment
-  // global mode has no global-to-segment inverse and stays unsupported.
+  // global mode has no global-to-segment inverse and stays unsupported, but
+  // for the outcomes no later bottom can widen: a segment without values,
+  // and a missing-first missing bottom, which stays the bottom.
   OrdIntervalStatus competitiveOrdInterval(
       CompetitiveOrdState& out, int32_t bottomSlot, segdoc bottomDoc,
       int32_t segment, int32_t from, bool soleSort) override {
-    if (!reader.has_value() || ordMap != nullptr || postingsReader == nullptr
-        || !fieldInfo->terms()) {
+    assert(bottomSlot >= 0 && bottomSlot < (int32_t)globalOrds.size());
+    bool missingFirst = missingOrd == std::numeric_limits<int64_t>::min();
+    bool bottomMissing = globalOrds[(size_t)bottomSlot] == missingOrd;
+    bool pastBottom = soleSort && segdoc(segment, from) >= bottomDoc;
+    if (!reader.has_value()) {
+      return valuelessSegmentInterval(out, missingFirst, bottomMissing,
+                                      pastBottom);
+    }
+    if (ordMap != nullptr) {
+      if (bottomMissing && missingFirst) {
+        return missingBottomInterval(out, missingFirst, pastBottom, 0);
+      }
       return OrdIntervalStatus::UNSUPPORTED;
+    }
+    if (postingsReader == nullptr || !fieldInfo->terms()) {
+      return OrdIntervalStatus::UNSUPPORTED;
+    }
+    if (bottomMissing) {
+      out.descending = sortMultiplier < 0;
+      out.postingsReader = postingsReader;
+      out.fieldInfo = fieldInfo;
+      return missingBottomInterval(out, missingFirst, pastBottom,
+                                   segmentMapping.numOrds);
     }
     // Missing-first: docs without the field beat any real-valued bottom but
     // have no postings, so a term interval can never represent them.
-    if (missingOrd == std::numeric_limits<int64_t>::min()) {
-      return OrdIntervalStatus::PENDING;
-    }
-    assert(bottomSlot >= 0 && bottomSlot < (int32_t)globalOrds.size());
+    if (missingFirst) return OrdIntervalStatus::PENDING;
     int64_t key = globalOrds[(size_t)bottomSlot];
-    if (key == missingOrd) return OrdIntervalStatus::PENDING;
     int64_t ord = sortMultiplier < 0 ? -key : key;
     assert(ord >= 1 && ord <= segmentMapping.numOrds);
     // The bottom ord is always exact here (same-segment slot values).
-    bool closable = soleSort && segdoc(segment, from) >= bottomDoc;
+    bool closable = pastBottom;
     if (sortMultiplier > 0) {
       out.lo = 1;
       out.hi = closable ? ord - 1 : ord;
@@ -1105,15 +1162,22 @@ public:
       CompetitiveOrdState& out, int32_t bottomSlot, segdoc bottomDoc,
       int32_t segment, int32_t from, bool soleSort) override {
     unused(bottomSlot);
+    bool pastBottom = soleSort && segdoc(segment, from) >= bottomDoc;
     if (!termsEnum.has_value() || !reader.has_value()) {
-      return OrdIntervalStatus::UNSUPPORTED;
+      return valuelessSegmentInterval(out, missingFirst, bottomMissing,
+                                      pastBottom);
+    }
+    int64_t nTerms = termsEnum->numTerms();
+    out.descending = sortMultiplier < 0;
+    out.postingsReader = postingsReader;
+    out.fieldInfo = fieldInfo;
+    if (bottomMissing) {
+      return missingBottomInterval(out, missingFirst, pastBottom, nTerms);
     }
     // Missing-first: docs without the field beat any real-valued bottom but
     // have no postings, so a term interval can never represent them.
-    if (missingFirst || bottomMissing) return OrdIntervalStatus::PENDING;
-    int64_t nTerms = termsEnum->numTerms();
-    bool closable = soleSort && bottomExact
-        && segdoc(segment, from) >= bottomDoc;
+    if (missingFirst) return OrdIntervalStatus::PENDING;
+    bool closable = pastBottom && bottomExact;
     if (sortMultiplier > 0) {
       out.lo = 1;
       out.hi = closable ? (int64_t)bottomOrd - 1 : (int64_t)bottomOrd;
@@ -1124,9 +1188,6 @@ public:
       out.hi = nTerms;
     }
     out.nTerms = nTerms;
-    out.descending = sortMultiplier < 0;
-    out.postingsReader = postingsReader;
-    out.fieldInfo = fieldInfo;
     return OrdIntervalStatus::READY;
   }
 
