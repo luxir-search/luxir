@@ -76,7 +76,7 @@ void service(Renderer& r, const api::ServiceStats& s) {
   r.histogram("luxir_search_execution_duration_seconds", "Search body execution, excluding scheduler waits and later streaming drains.",
               s.request_duration_bounds, s.search_execution);
   r.counter("luxir_search_resource_exhausted_total", "Searches rejected by resource limits, including the request memory breaker.", (double)s.search_resource_exhausted);
-  r.counter("luxir_search_warnings_total", "Searches completing with at least one declared degradation warning.", (double)s.search_warnings);
+  r.counter("luxir_search_warnings_total", "Searches that reported at least one warning.", (double)s.search_warnings);
   const auto& f = s.search_fanout;
   r.counter("luxir_search_fanout_parallel_searches_total",
             "Adaptive (max_parallel 0) searches that published at least one fan-out share.", (double)f.parallel_searches);
