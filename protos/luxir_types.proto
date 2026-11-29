@@ -2202,17 +2202,18 @@ message ShardStats {
   IndexStats index = 2;
 }
 
+// Shared stores only: how recently this node confirmed the selected snapshot.
 message SnapshotFreshnessStats {
-  uint64 poll_interval_ms = 1;
-  uint64 admission_margin_ms = 2;
-  uint64 retention_ms = 3;
-  bool observed = 4;
-  bool admissible = 5;
-  uint64 observation_age_ms = 6;
+  uint64 poll_interval_ms = 1;     // effective --store.refresh-poll-ms
+  uint64 admission_margin_ms = 2;  // effective --store.refresh-margin-ms
+  uint64 retention_ms = 3;         // effective --store.retention-ms
+  bool observed = 4;               // at least one observation has succeeded
+  bool admissible = 5;             // requests are admitted now
+  uint64 observation_age_ms = 6;   // time since the last successful observation started
   uint64 refresh_lag_ms = 7; // Age beyond the configured poll interval, not commit age.
-  uint64 observations = 8;
-  uint64 refresh_failures = 9;
-  uint64 rejected_admissions = 10;
+  uint64 observations = 8;         // successful observations, unchanged ones included
+  uint64 refresh_failures = 9;     // observations that failed
+  uint64 rejected_admissions = 10; // requests refused as storage_refresh_stale
 }
 
 message IndexStats {
@@ -2230,7 +2231,7 @@ message IndexStats {
   uint64 pin_retained_bytes = 12; // bytes whose only remaining owners are pins
   uint64 pin_idle_drops = 13;
   uint64 pin_budget_drops = 14;
-  SnapshotFreshnessStats freshness = 20;
+  SnapshotFreshnessStats freshness = 20; // shared stores only
   // Writer only: indexing inverters by state.
   uint64 inverters_busy = 15;
   uint64 inverters_idle = 16;
