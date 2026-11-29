@@ -177,6 +177,11 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       {"collections.shards.index.query_cache.estimated_saved_us", 1e6},
       {"collections.shards.index.query_cache.unpaid_build_us", 1e6},
       {"collections.shards.index.query_cache.outstanding_debt_us", 1e6},
+      {"collections.shards.index.freshness.poll_interval_ms", 1e3},
+      {"collections.shards.index.freshness.admission_margin_ms", 1e3},
+      {"collections.shards.index.freshness.retention_ms", 1e3},
+      {"collections.shards.index.freshness.observation_age_ms", 1e3},
+      {"collections.shards.index.freshness.refresh_lag_ms", 1e3},
       {"scrub.last_pass_end", 1e3}};
   auto rendered = renderedNumbers(renderPrometheus(response));
   std::string json;

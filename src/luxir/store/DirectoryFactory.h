@@ -7,6 +7,7 @@
 #include <mutex>
 #include "Directory.h"
 #include "FileLock.h"
+#include "SnapshotFreshness.h"
 #include "FSDirectory.h"
 
 namespace luxir {
@@ -17,6 +18,9 @@ class DirectoryFactory {
 public:
   // Resolved once on the configured store, shared by catalogs and snapshots.
   std::chrono::milliseconds retention{};
+  SnapshotFreshnessPolicy freshness;
+  // Layers preserve the backend policy; a read-only local filesystem is still local.
+  virtual bool sharedReads() { auto* wrapped = inner(); return wrapped && wrapped->sharedReads(); }
   struct ViewOptions { std::shared_ptr<StorageMemory> account; };
   struct Child { std::string name; bool directory; };
   virtual ~DirectoryFactory() = default;
@@ -188,6 +192,7 @@ public:
   }
   std::string describe() const override { return (mode == Mode::SHARED ? "shared_fs:" : "fs:") + basePath.string(); }
   bool exclusive() const override { return mode == Mode::EXCLUSIVE && lock.has_value(); }
+  bool sharedReads() override { return mode == Mode::SHARED; }
   std::string diskPath() const override { return basePath.string(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view relative, ViewOptions options = {}) override {
     auto path = pathOf(root, relative);

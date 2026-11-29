@@ -122,6 +122,28 @@ retired incarnation trees on delete or replacement; their catalog timestamps
 survive restart. Allow a margin for clock skew between nodes for these wall-time
 deadlines. Follower pins keep their existing limits.
 
+Shared stores poll catalog selection and the selected `STATE` on the control
+executor. `--store.refresh-poll-ms` defaults to `min(1000, retention/4)`;
+`--store.refresh-margin-ms` defaults to `retention/2`. Values must satisfy
+`0 < poll < margin < retention`; shared storage cannot disable retention.
+Use the same retention setting on all nodes sharing a store; readers do not
+negotiate the writer's retention window.
+A successful unchanged observation renews freshness. Observations are dated
+from their start, including time spent opening a reader; commits published
+during that open are followed on a later poll. Requests older than the
+admission margin are refused with `UNAVAILABLE` / `storage_refresh_stale` until
+a poll succeeds. Existing requests keep their bound snapshot. A missing source
+file during a read remains `UNAVAILABLE` / `storage_read_expired`, including its
+file identity; this is separate from replication pin expiry.
+
+Index stats expose effective values and observation age under `freshness`.
+`refresh_lag_ms` is observation age beyond the poll interval, not commit age;
+an idle index can remain fresh indefinitely. Prometheus exposes the matching
+`luxir_storage_*` gauges and observation, failure and rejection counters.
+Local `ram` and `fs` stores have no polling or freshness policy. Shared-store
+read-only nodes follow new commits and catalog selections; writers still need
+explicit assignment and attach for a new collection.
+
 ## Shared filesystem
 
 Use `shared_fs` when several nodes share one filesystem. Set the same data root

@@ -228,6 +228,14 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Keep superseded commits for this many milliseconds (0 disables retention)")
       ->check(CLI::Range((int64_t)0, INT64_MAX / 1000))
       ->default_str("0 on exclusive stores, 300000 on shared stores");
+  app.add_option("--store.refresh-poll-ms", store.refresh_poll_ms,
+                 "Shared-store authoritative observation interval in milliseconds")
+      ->check(CLI::Range((int64_t)1, INT64_MAX / 1000))
+      ->default_str("min(1000, retention/4) on shared stores");
+  app.add_option("--store.refresh-margin-ms", store.refresh_margin_ms,
+                 "Reject shared-store admission past this observation age in milliseconds")
+      ->check(CLI::Range((int64_t)1, INT64_MAX / 1000))
+      ->default_str("retention/2 on shared stores");
   app.add_option("--store.scrub-interval-s", store.scrub_interval_s,
                  "Seconds between background checksum scrubs of published snapshots (0 = off)")
       ->default_val(store.scrub_interval_s);

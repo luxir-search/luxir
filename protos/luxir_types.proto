@@ -2202,6 +2202,19 @@ message ShardStats {
   IndexStats index = 2;
 }
 
+message SnapshotFreshnessStats {
+  uint64 poll_interval_ms = 1;
+  uint64 admission_margin_ms = 2;
+  uint64 retention_ms = 3;
+  bool observed = 4;
+  bool admissible = 5;
+  uint64 observation_age_ms = 6;
+  uint64 refresh_lag_ms = 7; // Age beyond the configured poll interval, not commit age.
+  uint64 observations = 8;
+  uint64 refresh_failures = 9;
+  uint64 rejected_admissions = 10;
+}
+
 message IndexStats {
   StatsTotals totals = 10;   // counts for this index alone
   uint64 commit_time = 1; // microseconds since the Unix epoch
@@ -2217,6 +2230,7 @@ message IndexStats {
   uint64 pin_retained_bytes = 12; // bytes whose only remaining owners are pins
   uint64 pin_idle_drops = 13;
   uint64 pin_budget_drops = 14;
+  SnapshotFreshnessStats freshness = 20;
   // Writer only: indexing inverters by state.
   uint64 inverters_busy = 15;
   uint64 inverters_idle = 16;

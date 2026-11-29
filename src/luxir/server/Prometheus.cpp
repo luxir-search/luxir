@@ -201,6 +201,19 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_collection_storage_ram_bytes", "RAM storage bytes owned by the collection.", (double)c.storage_ram_bytes, labels);
     if (!ok) continue;
     const auto& index = c.shards[0].index;
+    if (index.freshness) {
+      const auto& f = *index.freshness;
+      r.gauge("luxir_storage_observation_known", "An authoritative snapshot observation succeeded.", f.observed, labels);
+      r.gauge("luxir_storage_observation_age_seconds", "Age of the last authoritative snapshot observation.", f.observation_age_ms / 1000.0, labels);
+      r.gauge("luxir_storage_refresh_lag_seconds", "Observation age beyond the configured poll interval.", f.refresh_lag_ms / 1000.0, labels);
+      r.gauge("luxir_storage_freshness_admissible", "Shared-store freshness permits new requests.", f.admissible, labels);
+      r.gauge("luxir_storage_refresh_poll_seconds", "Effective shared-store poll interval.", f.poll_interval_ms / 1000.0, labels);
+      r.gauge("luxir_storage_refresh_margin_seconds", "Effective shared-store admission margin.", f.admission_margin_ms / 1000.0, labels);
+      r.gauge("luxir_storage_retention_seconds", "Configured shared-store retention.", f.retention_ms / 1000.0, labels);
+      r.counter("luxir_storage_observations_total", "Successful authoritative snapshot observations.", (double)f.observations, labels);
+      r.counter("luxir_storage_refresh_failures_total", "Failed authoritative snapshot observations.", (double)f.refresh_failures, labels);
+      r.counter("luxir_storage_stale_admissions_total", "Requests rejected by shared-store freshness admission.", (double)f.rejected_admissions, labels);
+    }
     const auto& t = index.totals;
     constexpr std::string_view documents = "Documents in flushed index segments; excludes documents still in inverters.";
     r.gauge("luxir_index_documents", documents, (double)t.live_docs, labels + ",state=\"live\"");
