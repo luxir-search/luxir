@@ -13,10 +13,6 @@
 #include "test/LuxirTest.h"
 #include "test/StrictStorage.h"
 
-#if defined(LUXIR_ASAN)
-#include <sanitizer/asan_interface.h>
-#endif
-
 using namespace luxir;
 using namespace luxir::test;
 
@@ -43,7 +39,7 @@ class ThreadedInputFile : public InputFile {
   std::vector<std::jthread> threads;
 
 public:
-  explicit ThreadedInputFile(std::shared_ptr<InputFile> delegate) : delegate(std::move(delegate)) {}
+  explicit ThreadedInputFile(std::shared_ptr<InputFile> delegate) : delegate(std::move(delegate)) { copyImage(*this->delegate); }
   ~ThreadedInputFile() override { threads.clear(); }
   size_t size() override { return delegate->size(); }
   HeldRange acquire(ByteRange range) override { return delegate->acquire(range); }
@@ -60,7 +56,7 @@ public:
 
 } // namespace
 
-TEST(StrictStorageTest, copiesWithVaryingGarbageAndFileAlignment) {
+TEST(StrictStorageTest, stableOverlappingViewsAndFileAlignment) {
   auto ram = std::make_shared<RAMDir>();
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory dir(ram, counters);
@@ -75,18 +71,21 @@ TEST(StrictStorageTest, copiesWithVaryingGarbageAndFileAlignment) {
   auto original = ram->openFile("data");
   auto originalPart = original->acquire({3, 5});
   EXPECT_NE(originalPart.getData(), first.getData());
-  EXPECT_NE(first.getData(), second.getData());
-  EXPECT_EQ(3u, (uintptr_t)first.getData() % kHoldAlign);
-  EXPECT_NE(first.getData()[5 + kReadSlack - 1], second.getData()[5 + kReadSlack - 1]);
+  EXPECT_EQ(first.getData(), second.getData());
+  EXPECT_EQ(3u, (uintptr_t)first.getData() % kReadViewAlign);
+  EXPECT_EQ(first.getData()[5 + kReadViewSlack - 1], second.getData()[5 + kReadViewSlack - 1]);
+  auto overlap = file->acquire({4, 3});
+  EXPECT_EQ(first.getData() + 1, overlap.getData());
+  overlap = {};
   EXPECT_THROW(file->acquire({1, UINT64_MAX}), std::out_of_range);
   auto whole = file->acquire({0, file->size()});
   EXPECT_EQ(payload, contents(whole));
 
   auto stats = counters->fileStats("data");
-  EXPECT_EQ(3u, stats.acquires);
-  EXPECT_EQ(10 + payload.size(), stats.acquiredBytes);
+  EXPECT_EQ(4u, stats.acquires);
+  EXPECT_EQ(13 + payload.size(), stats.acquiredBytes);
   EXPECT_EQ(1u, stats.wholeFileAccesses);
-  ASSERT_EQ(2u, stats.parts.size());
+  ASSERT_EQ(3u, stats.parts.size());
   EXPECT_TRUE(stats.parts.contains({3, 5}));
   EXPECT_TRUE(stats.parts.contains({0, payload.size()}));
   EXPECT_EQ(0u, counters->fileStats("missing").acquires);
@@ -100,17 +99,15 @@ TEST(StrictStorageTest, slackStopsAtEof) {
   put(dir, "data");
   auto file = dir.openFile("data");
   ASSERT_NE(nullptr, file);
-  for (size_t slack = 0; slack <= kReadSlack; ++slack) {
+  for (size_t slack = 0; slack <= kReadViewSlack; ++slack) {
     size_t offset = file->size() - slack - 1;
     auto hold = file->acquire({offset, 1});
     const char* data = hold.getData();
     EXPECT_EQ(payload[offset], data[0]);
-    EXPECT_EQ(offset % kHoldAlign, (uintptr_t)data % kHoldAlign);
-#if defined(LUXIR_ASAN)
-    EXPECT_TRUE(__asan_address_is_poisoned(data - 8));
-    EXPECT_FALSE(__asan_address_is_poisoned(data + slack));
-    EXPECT_TRUE(__asan_address_is_poisoned(data + slack + 1));
-#endif
+    EXPECT_EQ(offset % kReadViewAlign, (uintptr_t)data % kReadViewAlign);
+    // Stable chunk-backed views cannot poison another view's prefix or independently randomize slack.
+    // The non-evicting reference engine does not expose release poisoning; its pin accounts verify release.
+    for (size_t i = 0; i <= slack; ++i) EXPECT_EQ(payload[offset + i], data[i]);
   }
   auto empty = file->acquire({file->size(), 0});
   EXPECT_TRUE(empty.bytes().empty());
@@ -291,7 +288,7 @@ TEST(StrictStorageTest, batchesForwardAsOneSubmission) {
   ASSERT_EQ(2u, holds.size());
   EXPECT_EQ("34567", contents(holds[0]));
   EXPECT_EQ("klmn", contents(holds[1]));
-  EXPECT_EQ(20u % kHoldAlign, (uintptr_t)holds[1].getData() % kHoldAlign);
+  EXPECT_EQ(20u % kReadViewAlign, (uintptr_t)holds[1].getData() % kReadViewAlign);
   auto single = file->acquire({0, 2});
   ByteRange outside[] = {{0, 2}, {1, UINT64_MAX}};
   EXPECT_THROW(file->acquireAll(outside), std::out_of_range);

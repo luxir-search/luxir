@@ -252,19 +252,19 @@ protected:
     auto whole = input->acquire({0, input->size()});
     auto part = input->acquire({3, 5});
     EXPECT_EQ(whole.getData() + 3, part.getData());
-    EXPECT_EQ(3u, (uintptr_t)part.getData() % kHoldAlign);
+    EXPECT_EQ(3u, (uintptr_t)part.getData() % kReadViewAlign);
     EXPECT_EQ("34567", std::string_view(part.bytes().data(), part.bytes().size()));
     auto stream = part.stream();
     EXPECT_EQ(0, stream.offset());
     EXPECT_EQ(5, stream.size());
     EXPECT_EQ('3', stream.readByte());
-    EXPECT_EQ(data[3 + 5 + kReadSlack - 1], part.getData()[5 + kReadSlack - 1]);
+    EXPECT_EQ(data[3 + 5 + kReadViewSlack - 1], part.getData()[5 + kReadViewSlack - 1]);
 
     auto nearEnd = input->acquire({data.size() - 2, 1});
     EXPECT_EQ('z', nearEnd.getData()[1]);
     auto atEnd = input->acquire({data.size(), 0});
+    // Empty views retain no bytes and do not promise an end pointer.
     EXPECT_TRUE(atEnd.bytes().empty());
-    EXPECT_EQ(whole.getData() + data.size(), atEnd.getData());
     EXPECT_THROW(input->acquire({data.size(), 1}), std::out_of_range);
     EXPECT_THROW(input->acquire({1, UINT64_MAX}), std::out_of_range);
     EXPECT_THROW(input->acquire({UINT64_MAX, 2}), std::out_of_range);

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "InputStream.h"
+#include "ReadTypes.h"
 
 namespace luxir {
 
@@ -28,9 +29,6 @@ struct ByteRange {
   ReadClass readClass = ReadClass::DATA;
 };
 
-inline constexpr size_t kReadSlack = 16;
-inline constexpr size_t kHoldAlign = 16;
-
 class HeldRange;
 
 class HoldOwner {
@@ -42,9 +40,9 @@ protected:
   ~HoldOwner() = default;
 };
 
-// The next kReadSlack bytes after the range are readable up to EOF, with
+// The next kReadViewSlack bytes after the range are readable up to EOF, with
 // unspecified contents. The data address and file offset agree modulo
-// kHoldAlign. A hold must not outlive its InputFile. Keep the hold alive
+// kReadViewAlign. A hold must not outlive its InputFile. Keep the hold alive
 // while using its views and never take stream() from a temporary hold.
 class HeldRange {
   const char* data = nullptr;

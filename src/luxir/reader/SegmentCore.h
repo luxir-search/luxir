@@ -159,8 +159,7 @@ public:
     const auto& base = files[number];
     assert(base.file);
     if (base.holdsFree) {
-      auto hold = base.file->acquire({part.location.offset(), part.bytes, readClass});
-      return hold.bytes(); // Free views stay valid while the core keeps the file.
+      return base.file->directView(part.location.offset(), part.bytes);
     }
     return retain(*base.file, part, readClass);
   }

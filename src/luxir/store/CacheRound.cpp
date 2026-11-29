@@ -20,20 +20,26 @@ struct Round::Results {
   std::condition_variable changed;
   std::vector<Slot> slots;
   size_t settled = 0;
+  std::function<void()> ready;  // Optional storage completion for the legacy asynchronous bridge.
 
   void complete(size_t slot, ReadView view, std::exception_ptr error) noexcept {
-    std::lock_guard lock(mutex);
-    if (slot >= slots.size() || slots[slot].done) std::terminate();
-    slots[slot] = {view, error, true};
-    ++settled;
-    changed.notify_all();
+    std::function<void()> call;
+    {
+      std::lock_guard lock(mutex);
+      if (slot >= slots.size() || slots[slot].done) std::terminate();
+      slots[slot] = {view, error, true};
+      if (++settled == slots.size()) call = std::move(ready);
+      changed.notify_all();
+    }
+    if (call) call();
   }
 };
 
 Round::Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-             ReadRole role, std::shared_ptr<PinAccount> account)
+             ReadRole role, std::shared_ptr<PinAccount> account, std::function<void()> settled)
     : core(std::move(core)), parent(std::move(parent)), results(std::make_shared<Results>()) {
   if (!this->core || !this->parent) throw std::invalid_argument("round needs an engine and parent ledger");
+  results->ready = std::move(settled);
   completion = [results = results](size_t slot, ReadView view, std::exception_ptr error) noexcept {
     results->complete(slot, view, error);
   };
@@ -62,6 +68,10 @@ void Round::submit() noexcept {
   assert(phase == Phase::BUILDING);
   phase = Phase::SUBMITTED;
   core->submit(*ledger, required, advisory, std::move(completion));
+  if (required.empty() && results->ready) {
+    auto ready = std::move(results->ready);
+    ready();
+  }
 }
 
 void Round::wait() noexcept {

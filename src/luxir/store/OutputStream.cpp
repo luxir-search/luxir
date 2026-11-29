@@ -5,6 +5,9 @@
 
 namespace luxir {
 
+SizedRAMFile::SizedRAMFile(std::string_view name, size_t size, std::shared_ptr<StorageMemory> memory)
+    : File(name), charge(std::move(memory), size), data(RAMInputFile::allocate(size)), expected(size) {}
+
 std::shared_ptr<RAMInputFile> SizedRAMFile::finish() {
   if (!closed || !data) throw FileIOException("RAM output must be closed exactly once before finish");
   return std::make_shared<RAMInputFile>(std::move(data), written, std::move(charge));

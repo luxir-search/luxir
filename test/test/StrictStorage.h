@@ -13,6 +13,7 @@
 namespace luxir::test {
 
 class BatchGate;
+class ReferenceStorage;
 
 enum class StrictWholeFiles { COUNT, DENY };
 
@@ -26,8 +27,8 @@ public:
     uint64_t wholeFileAccesses = 0;
     uint64_t sizeRequests = 0;  // InputFile::size() calls on files opened without a size.
     // A submission is one single acquire or one batch, whatever its size,
-    // numbered in issue order across all files. The layer completes inline,
-    // so the numbers show order only, never which requests waited on others.
+    // numbered in issue order across all files. These legacy counters describe
+    // logical asks, not the reference engine's physical source submissions.
     uint64_t batches = 0;
     uint64_t submissions = 0;
     uint64_t firstSubmission = 0;
@@ -44,15 +45,17 @@ public:
   };
 
 private:
+  std::shared_ptr<ReferenceStorage> storage;
   mutable std::mutex mutex;
   std::map<std::string, FileStats, std::less<>> files;
   std::map<std::string, std::shared_ptr<BatchGate>, std::less<>> batchGates;
   LiveStats live;
   uint64_t submissions = 0;
-  uint8_t pattern = 0;
   std::atomic<uint64_t> injectedFailures{0};
 
 public:
+  StrictStorageCounters();
+  std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
   LiveStats liveStats() const;
   uint64_t totalSubmissions() const;
@@ -72,7 +75,7 @@ public:
   // Gate future batches on a named file, including handles already open.
   void gateBatches(std::string name, std::shared_ptr<BatchGate> gate);
   std::shared_ptr<BatchGate> submitted(std::string_view name, bool batch);
-  uint8_t acquired(std::string_view name, ByteRange range);
+  void acquired(std::string_view name, ByteRange range);
   void released(uint64_t length) noexcept;
 };
 

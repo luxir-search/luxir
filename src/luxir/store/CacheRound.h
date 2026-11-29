@@ -23,7 +23,7 @@ class Round {
   void checkSettled() const;
 public:
   Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-        ReadRole role, std::shared_ptr<PinAccount> account);
+        ReadRole role, std::shared_ptr<PinAccount> account, std::function<void()> settled = {});
   ~Round() noexcept;
   Round(const Round&) = delete;
   Round& operator=(const Round&) = delete;

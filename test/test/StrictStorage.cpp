@@ -3,6 +3,7 @@
 
 #include "StrictStorage.h"
 #include "GatedStorage.h"
+#include "ReferenceStorage.h"
 
 #include <atomic>
 #include <cstdio>
@@ -15,11 +16,12 @@
 #include "LuxirTest.h"
 #include "luxir/store/Manifest.h"
 
-#if defined(LUXIR_ASAN)
-#include <sanitizer/asan_interface.h>
-#endif
-
 namespace luxir::test {
+
+StrictStorageCounters::StrictStorageCounters() : storage(std::make_shared<ReferenceStorage>()) {}
+std::shared_ptr<InputFile> StrictStorageCounters::image(std::shared_ptr<ReadSource> source) {
+  return storage->open(std::move(source));
+}
 
 StrictStorageCounters::FileStats StrictStorageCounters::fileStats(std::string_view name) const {
   std::lock_guard lock(mutex);
@@ -83,7 +85,7 @@ std::shared_ptr<BatchGate> StrictStorageCounters::submitted(std::string_view nam
   return it == batchGates.end() ? nullptr : it->second;
 }
 
-uint8_t StrictStorageCounters::acquired(std::string_view name, ByteRange range) {
+void StrictStorageCounters::acquired(std::string_view name, ByteRange range) {
   std::lock_guard lock(mutex);
   auto& file = files[std::string(name)];
   file.parts.emplace(range.offset, range.length);
@@ -97,7 +99,6 @@ uint8_t StrictStorageCounters::acquired(std::string_view name, ByteRange range) 
   live.bytes += range.length;
   live.peakHolds = std::max(live.peakHolds, live.holds);
   live.peakBytes = std::max(live.peakBytes, live.bytes);
-  return ++pattern;
 }
 
 void StrictStorageCounters::released(uint64_t length) noexcept {
@@ -109,9 +110,9 @@ void StrictStorageCounters::released(uint64_t length) noexcept {
 namespace {
 
 class StrictFileState : public HoldOwner {
-  // One alignment unit before the range, up to one for its offset, and a
-  // guard after the readable slack. Round up to end on a shadow boundary.
-  static constexpr size_t overhead = 3 * kHoldAlign + kReadSlack;
+  struct Retained {
+    HeldRange hold;  // The bridge owns the scope; this wrapper counts legacy hold lifetimes only.
+  };
   std::shared_ptr<StrictStorageCounters> counters;
   std::string name;
   std::optional<uint64_t> segmentFile;  // The number of a base segment data file.
@@ -123,10 +124,6 @@ class StrictFileState : public HoldOwner {
   // its open files.
   std::mutex classesMutex;
   std::map<std::pair<uint64_t, uint64_t>, ReadClass> classes;
-
-  static size_t allocationSize(size_t length) {
-    return (length + overhead + kHoldAlign - 1) & ~(kHoldAlign - 1);
-  }
 
 public:
   StrictFileState(std::shared_ptr<StrictStorageCounters> counters, std::string_view name, StrictWholeFiles mode,
@@ -176,39 +173,21 @@ public:
     if (denyWhole) throw FileIOException("strict: whole-file access to segment data file " + name);
   }
 
-  HeldRange copy(const HeldRange& source, ByteRange range, size_t slack) {
-    if (range.length > SIZE_MAX - overhead - (kHoldAlign - 1)) throw std::bad_array_new_length();
-    size_t total = allocationSize(range.length);
-    static_assert(__STDCPP_DEFAULT_NEW_ALIGNMENT__ >= kHoldAlign);
-    auto buffer = std::make_unique_for_overwrite<char[]>(total);
-    size_t prefix = kHoldAlign + range.offset % kHoldAlign;
-    char* data = buffer.get() + prefix;
-    uint8_t pattern = counters->acquired(name, range);
-    std::memset(buffer.get(), pattern, prefix);
-    if (range.length) std::memcpy(data, source.getData(), range.length);
-    std::memset(data + range.length, pattern, total - prefix - range.length);
-#if defined(LUXIR_ASAN)
-    // ASan cannot poison the beginning of a shadow granule on its own.
-    constexpr size_t granule = 8;
-    ASAN_POISON_MEMORY_REGION(buffer.get(), prefix - prefix % granule);
-    size_t readableEnd = prefix + range.length + slack;
-    ASAN_POISON_MEMORY_REGION(buffer.get() + readableEnd, total - readableEnd);
-#else
-    (void)slack;
-#endif
+  HeldRange retain(HeldRange source, ByteRange range) {
+    if (!range.length) return source;
+    auto retained = std::make_unique<Retained>(std::move(source));
+    counters->acquired(name, range);
     liveHolds.fetch_add(1, std::memory_order_relaxed);
-    return {data, range.length, this, (uintptr_t)buffer.release()};
+    auto data = retained->hold.getData();
+    return {data, range.length, this, (uintptr_t)retained.release()};
   }
 
   void release(const HeldRange& hold) noexcept override {
-    auto* buffer = (char*)hold.getToken();
-#if defined(LUXIR_ASAN)
-    ASAN_UNPOISON_MEMORY_REGION(buffer, allocationSize(hold.getLength()));
-#endif
-    delete[] buffer;
+    delete (Retained*)hold.getToken();
     counters->released(hold.getLength());
     liveHolds.fetch_sub(1, std::memory_order_relaxed);
   }
+
 };
 
 class StrictInputFile : public InputFile {
@@ -216,13 +195,23 @@ class StrictInputFile : public InputFile {
   std::shared_ptr<InputFile> delegate;
   std::shared_ptr<StrictFileState> state;
 
-  static size_t slack(ByteRange range, uint64_t fileSize) {
-    return std::min<uint64_t>(kReadSlack, fileSize - range.offset - range.length);
+  void checkRead(ReadExtent extent, PartKind kind) const override {
+    ReadClass readClass = ReadClass::DATA;
+    switch (kind) {
+      case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL:
+      case PartKind::TERM_OFFSETS: case PartKind::TERM_TRIE: case PartKind::COLUMN_INDEX:
+      case PartKind::POINTS_INDEX: case PartKind::STORED_INDEX: case PartKind::ID_FILTER:
+      case PartKind::VERSIONS: readClass = ReadClass::METADATA; break;
+      default: break;
+    }
+    ByteRange range{extent.offset(), extent.length(), readClass};
+    state->checkClass(range);
+    if (state->readsWholeFile(range, extent.fileSize())) state->wholeFile();
   }
 
 public:
   StrictInputFile(std::shared_ptr<InputFile> inner, std::shared_ptr<StrictFileState> state)
-      : delegate(std::move(inner)), state(std::move(state)) {}
+      : delegate(std::move(inner)), state(std::move(state)) { copyImage(*delegate); }
 
   size_t size() override {
     state->sizeRequested();
@@ -237,12 +226,10 @@ public:
     if (state->readsWholeFile(range, fileSize)) state->wholeFile();
     state->submitted(false);
     auto source = delegate->acquire(range);
-    return state->copy(source, range, slack(range, fileSize));
+    return state->retain(std::move(source), range);
   }
 
-  // Checks every range as a single acquire would, then forwards the batch
-  // whole, so the delegate sees it as one submission. Each hold is copied under
-  // the strict rules and the delegate's holds release before `done` runs.
+  // Logical checks precede chunk rounding, even on hits; successful bridge holds keep their scopes.
   void acquireBatch(std::span<const ByteRange> ranges, AcquireDone done) noexcept override {
     AcquireDone forward;
     try {
@@ -253,7 +240,7 @@ public:
         if (state->readsWholeFile(range, fileSize)) state->wholeFile();
       }
       // Copies `done`, so it is still ours to fail if building `forward` throws.
-      forward = [state = state, fileSize, requested = std::vector(ranges.begin(), ranges.end()), done](
+      forward = [state = state, requested = std::vector(ranges.begin(), ranges.end()), done](
                     std::vector<HeldRange>&& delivered, std::exception_ptr failure) noexcept {
         auto sources = std::move(delivered);
         std::vector<HeldRange> holds;
@@ -264,7 +251,7 @@ public:
             }
             holds.reserve(sources.size());
             for (size_t i = 0; i < sources.size(); ++i) {
-              holds.push_back(state->copy(sources[i], requested[i], slack(requested[i], fileSize)));
+              holds.push_back(state->retain(std::move(sources[i]), requested[i]));
             }
           } catch (...) {
             holds.clear();
@@ -290,18 +277,20 @@ public:
 
 class StrictChecksumReader : public ChecksumReader {
   std::shared_ptr<ChecksumReader> delegate;
+  std::shared_ptr<StrictStorageCounters> counters;
   std::shared_ptr<StrictFileState> state;
 
 public:
-  StrictChecksumReader(std::shared_ptr<ChecksumReader> inner, std::shared_ptr<StrictFileState> state)
-      : delegate(std::move(inner)), state(std::move(state)) {}
+  StrictChecksumReader(std::shared_ptr<ChecksumReader> inner, std::shared_ptr<StrictStorageCounters> counters,
+                       std::shared_ptr<StrictFileState> state)
+      : delegate(std::move(inner)), counters(std::move(counters)), state(std::move(state)) {}
 
   uint64_t size() const override { return delegate->size(); }
 
   std::shared_ptr<ReadSource> source() override { return delegate->source(); }
 
   std::shared_ptr<InputFile> map() override {
-    auto file = delegate->map();
+    auto file = counters->image(delegate->source());
     if (!file) return {};
     return std::make_shared<StrictInputFile>(std::move(file), state);
   }
@@ -314,8 +303,9 @@ public:
 } // namespace
 
 std::shared_ptr<InputFile> StrictDirectory::openFile(std::string_view name, OpenOptions options) {
-  auto file = delegate->openFile(name, options);
-  if (!file) return {};
+  auto source = delegate->openSource(name, options);
+  if (!source) return {};
+  auto file = counters->image(std::move(source));
   if (options.size && options.size != file->size()) {
     throw FileIOException("strict: open size differs from file " + std::string(name));
   }
@@ -327,7 +317,7 @@ std::shared_ptr<ChecksumReader> StrictDirectory::openChecksum(std::string_view n
   auto reader = delegate->openChecksum(name, direct);
   if (!reader) return {};
   auto state = std::make_shared<StrictFileState>(counters, name, mode, false);
-  return std::make_shared<StrictChecksumReader>(std::move(reader), std::move(state));
+  return std::make_shared<StrictChecksumReader>(std::move(reader), counters, std::move(state));
 }
 
 } // namespace luxir::test

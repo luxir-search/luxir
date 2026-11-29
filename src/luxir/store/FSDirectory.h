@@ -63,7 +63,7 @@ public:
   }
 
   MMapInputFile(char* data, size_t size, bool checkResidency = false)
-    : data_(data), sz_(size), checkResidency_(checkResidency) {}
+    : InputFile(data, size), data_(data), sz_(size), checkResidency_(checkResidency) {}
 
   ~MMapInputFile() override {
     if (data_ && sz_ > 0) {
@@ -75,12 +75,6 @@ public:
   MMapInputFile& operator=(const MMapInputFile&) = delete;
 
   size_t size() override { return sz_; }
-
-  HeldRange acquire(ByteRange range) override {
-    checkRange(range, sz_);
-    return {data_ + range.offset, range.length};
-  }
-  bool holdsFree() const override { return true; }
 
   void prefetch(size_t offset, size_t length) override {
     if (offset >= sz_ || length == 0) return;

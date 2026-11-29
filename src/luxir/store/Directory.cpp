@@ -201,7 +201,7 @@ void RAMDir::finishFile(File &file) {
     auto& ramFile = dynamic_cast<OutputFileType&>(file);
     auto sz = ramFile.size();
     StorageCharge charge(memory, sz);
-    auto singleBuffer = std::make_unique_for_overwrite<char[]>(sz);
+    auto singleBuffer = RAMInputFile::allocate(sz);
     ramFile.copyTo(singleBuffer.get());
     inputFile = std::make_shared<RAMInputFile>(std::move(singleBuffer), sz, std::move(charge));
   }
@@ -222,7 +222,7 @@ std::optional<Directory::PublicationVersion> RAMDir::publishFile(std::string_vie
     if (files.contains(name)) return {};
   }
   StorageCharge charge(memory, bytes.size());
-  auto buffer = std::make_unique_for_overwrite<char[]>(bytes.size());
+  auto buffer = RAMInputFile::allocate(bytes.size());
   if (!bytes.empty()) std::memcpy(buffer.get(), bytes.data(), bytes.size());
   auto input = std::make_shared<RAMInputFile>(std::move(buffer), bytes.size(), std::move(charge));
   Signal::emit("publishWritten", this, &name);

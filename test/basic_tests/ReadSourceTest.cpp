@@ -332,8 +332,8 @@ TEST_F(ReadSourceTest, PartsRangesAndSlackAreChecked) {
   EXPECT_EQ(8, ReadExtent(UINT64_MAX, UINT64_MAX - 8, 1).protectedLength());
   EXPECT_THROW(ReadExtent(UINT64_MAX, UINT64_MAX - 8, 9), std::out_of_range);
   EXPECT_THROW(ReadExtent(64, 1, UINT64_MAX), std::out_of_range);
-  EXPECT_EQ(kReadSlack, kReadViewSlack);
-  EXPECT_EQ(kHoldAlign, kReadViewAlign);
+  EXPECT_EQ(16u, kReadViewSlack);
+  EXPECT_EQ(16u, kReadViewAlign);
 }
 
 TEST_F(ReadSourceTest, InvalidPoolAndSourceOptions) {

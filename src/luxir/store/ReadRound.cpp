@@ -1,0 +1,109 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+#include "ReadRound.h"
+#include "ReadScopeState.h"
+#include "CacheRound.h"
+#include "InputFile.h"
+#include <cassert>
+#include <vector>
+
+namespace luxir {
+
+struct ReadRound::Impl {
+  enum class Phase { BUILDING, SUBMITTED, SETTLED, ADOPTED };
+  struct Group {
+    cache::CacheCore* core;
+    std::unique_ptr<cache::Round> round;
+  };
+  struct Slot {
+    cache::Round* round = nullptr;
+    size_t index = 0;
+    ReadView direct;
+  };
+  ReadScope& scope;
+  Phase phase = Phase::BUILDING;
+  std::vector<Group> groups;
+  std::vector<Slot> slots;
+  explicit Impl(ReadScope& scope) : scope(scope) {}
+  void building() const {
+    if (phase != Phase::BUILDING) throw std::logic_error("round already submitted");
+  }
+  const Slot& settled(size_t slot) const {
+    if (phase != Phase::SETTLED && phase != Phase::ADOPTED) throw std::logic_error("round is not settled");
+    return slots.at(slot);
+  }
+  cache::Round& group(InputFile& file) {
+    for (auto& group : groups) if (group.core == file.imageCore.get()) return *group.round;
+    auto& state = ReadScope::Impl::ensure(scope);
+    auto& owner = state.get(file.imageCore);
+    auto round = std::make_unique<cache::Round>(owner.core, owner.ledger, state.role, state.account);
+    groups.push_back({file.imageCore.get(), std::move(round)});
+    return *groups.back().round;
+  }
+};
+
+ReadRound::ReadRound(ReadScope& scope) : impl(std::make_unique<Impl>(scope)) {}
+ReadRound::~ReadRound() noexcept = default;
+
+size_t ReadRound::require(ReadRange range) {
+  impl->building();
+  auto& file = range.file();
+  auto extent = range.extent();
+  Impl::Slot slot;
+  if (extent.length()) {
+    if (file.directImage) slot.direct = file.directView(extent.offset(), extent.length());
+    else {
+      file.checkRead(extent, range.kind());
+      slot.round = &impl->group(file);
+    }
+  }
+  impl->slots.push_back(slot);
+  if (slot.round) {
+    try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind()}); }
+    catch (...) { impl->slots.pop_back(); throw; }
+  }
+  return impl->slots.size() - 1;
+}
+
+void ReadRound::advise(ReadRange range) {
+  impl->building();
+  auto& file = range.file();
+  if (!range.extent().length() || file.directImage) return;
+  file.checkRead(range.extent(), range.kind());
+  try { impl->group(file).advise({file.imageState, range.extent(), range.kind()}); }
+  catch (...) { /* Advisory admission, including ledger allocation, never fails demand. */ }
+}
+
+void ReadRound::submit() noexcept {
+  assert(impl->phase == Impl::Phase::BUILDING);
+  impl->phase = Impl::Phase::SUBMITTED;
+  for (auto& group : impl->groups) group.round->submit();
+}
+
+void ReadRound::wait() noexcept {
+  assert(impl->phase != Impl::Phase::BUILDING);
+  if (impl->phase != Impl::Phase::SUBMITTED) return;
+  for (auto& group : impl->groups) group.round->wait();
+  impl->phase = Impl::Phase::SETTLED;
+}
+
+bool ReadRound::ok(size_t slot) const {
+  auto& result = impl->settled(slot);
+  return !result.round || result.round->ok(result.index);
+}
+ReadView ReadRound::view(size_t slot) const {
+  auto& result = impl->settled(slot);
+  return result.round ? result.round->view(result.index) : result.direct;
+}
+std::exception_ptr ReadRound::error(size_t slot) const {
+  auto& result = impl->settled(slot);
+  if (!result.round) throw std::logic_error("successful round slot has no error");
+  return result.round->error(result.index);
+}
+void ReadRound::adopt() noexcept {
+  assert(impl->phase == Impl::Phase::SETTLED);
+  for (auto& group : impl->groups) group.round->adopt();
+  impl->phase = Impl::Phase::ADOPTED;
+}
+
+} // namespace luxir

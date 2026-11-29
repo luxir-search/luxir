@@ -324,6 +324,7 @@ public:
     if (mapping == MAP_FAILED) throw std::runtime_error("mmap failed");
     data = (char*)mapping;
     memcpy(data, contents.data(), bytes);
+    setDirectImage(data, bytes);
   }
   ~ProtectedInputFile() override { munmap(data, bytes); }
   size_t size() override { return bytes; }

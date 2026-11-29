@@ -47,7 +47,7 @@
 
 namespace luxir {
 
-static_assert(kReadSlack == SVB_OVERREAD_PAD);
+static_assert(kReadViewSlack == SVB_OVERREAD_PAD);
 
 struct WrittenPoints {
   field_parts::Points points;

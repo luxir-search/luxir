@@ -14,6 +14,7 @@
 
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/FileIOException.h"
+#include "ReferenceStorage.h"
 
 namespace luxir::test {
 
@@ -102,9 +103,11 @@ class GatedInputFile : public InputFile {
   BatchGate& gate;
   bool fail;  // Every batch fails, without reaching the delegate.
 
+  void checkRead(ReadExtent extent, PartKind kind) const override { checkDelegate(*delegate, extent, kind); }
+
 public:
   GatedInputFile(std::shared_ptr<InputFile> delegate, BatchGate& gate, bool fail)
-      : delegate(std::move(delegate)), gate(gate), fail(fail) {}
+      : delegate(std::move(delegate)), gate(gate), fail(fail) { copyImage(*this->delegate); }
 
   size_t size() override { return delegate->size(); }
   HeldRange acquire(ByteRange range) override { return delegate->acquire(range); }
@@ -134,6 +137,24 @@ public:
 // Gates the batches of every file it opens; the gate must outlive them.
 // Batches on the files named in `failing` fail.
 class GatedDirectory : public DelegatingDirectory {
+  std::shared_ptr<ReferenceStorage> storage = std::make_shared<ReferenceStorage>();
+  class Checksum final : public ChecksumReader {
+    std::shared_ptr<ChecksumReader> inner;
+    std::shared_ptr<ReferenceStorage> storage;
+    BatchGate& gate;
+    bool fail;
+  public:
+    Checksum(std::shared_ptr<ChecksumReader> inner, std::shared_ptr<ReferenceStorage> storage, BatchGate& gate, bool fail)
+        : inner(std::move(inner)), storage(std::move(storage)), gate(gate), fail(fail) {}
+    uint64_t size() const override { return inner->size(); }
+    std::shared_ptr<ReadSource> source() override { return inner->source(); }
+    FileCheck checksum(const std::function<void(size_t)>& progress) override { return inner->checksum(progress); }
+    std::shared_ptr<InputFile> map() override {
+      auto file = inner->map();
+      if (file->holdsFree()) file = storage->open(inner->source());
+      return std::make_shared<GatedInputFile>(std::move(file), gate, fail);
+    }
+  };
 public:
   BatchGate gate;
   std::set<std::string, std::less<>> failing;
@@ -144,7 +165,18 @@ public:
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     auto file = delegate->openFile(name, options);
     if (!file) return {};
+    // Keep an existing non-free image and its checks; direct delegates need a reference image.
+    if (file->holdsFree()) {
+      auto source = delegate->openSource(name, options);
+      if (!source) return {};
+      file = storage->open(std::move(source));
+    }
     return std::make_shared<GatedInputFile>(std::move(file), gate, failing.contains(name));
+  }
+  std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
+    auto reader = delegate->openChecksum(name, direct);
+    if (!reader) return {};
+    return std::make_shared<Checksum>(std::move(reader), storage, gate, failing.contains(name));
   }
 };
 

@@ -249,7 +249,7 @@ bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_
     auto header = file->acquire({0, Postings::LUXIR_HEADER.size(), ReadClass::METADATA});
     validateSegmentFileHeader(header.bytes(), segment, number);
   }
-  bool holdsFree = file->holdsFree();
+  bool holdsFree = file->directImage;
   if (number >= files.size()) files.resize(number + 1);
   files[number] = {std::move(file), size, holdsFree};
   return true;

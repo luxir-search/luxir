@@ -468,8 +468,7 @@ class SizedRAMFile : public File {
     closed = true;
   }
 public:
-  SizedRAMFile(std::string_view name, size_t size, std::shared_ptr<StorageMemory> memory)
-      : File(name), charge(std::move(memory), size), data(std::make_unique_for_overwrite<char[]>(size)), expected(size) {}
+  SizedRAMFile(std::string_view name, size_t size, std::shared_ptr<StorageMemory> memory);
   size_t size() override { return written; }
   uint64_t digest() const override { return hash; }
   void destructiveAppend(RAMFile&) override { throw FileIOException("appendFile requires chunked RAM output"); }
