@@ -421,6 +421,53 @@ void BM_VectorKnnFlatDomain(benchmark::State& state) {
   state.counters["dims"] = dims;
 }
 
+// Exact kNN over one flat segment. mode is the max_parallel sent: 1 serial,
+// 0 adaptive, -1 every unit; mode 2 is -1 with the segment left as one scan
+// unit. The fingerprint pins identical results across the modes.
+void BM_VectorKnnExactFlat(benchmark::State& state) {
+  int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(1024) : state.range(0);
+  int32_t dims = luxir::unit_tests ? 16 : (int32_t)state.range(1);
+  int mode = (int)state.range(2);
+  CollectionHelper helper("main");
+  static std::pair<int64_t, int32_t> built{0, 0};
+  if (std::exchange(built, std::pair{nDocs, dims}) != std::pair{nDocs, dims}) {
+    helper.clear();
+    installVectorBenchSchema(helper.collection(), dims);
+    indexVectorBatch(helper, 0, nDocs, dims, 1, false);
+    helper.commit();
+  }
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  if (reader->segments().size() != 1) { state.SkipWithError("expected one flat segment"); return; }
+  SearchOverridesGuard saved(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues);
+  if (luxir::unit_tests) {
+    KnnQuery::scanTaskGrainVectors = 64;
+    KnnQuery::flatScanTaskGrainValues = 64;
+  }
+  auto query = makeQueryVector(dims);
+  auto run = [&](int32_t maxParallel) {
+    auto* req = makeKnnBenchReq(helper.getSearchEngine(), "bench_v", query, 10, 0, 0, /*exact=*/true);
+    req->execute(maxParallel);
+    std::string error;
+    uint64_t fp = 0;
+    bool ok = fingerprint(*req, fp, error);
+    req->done();
+    if (!ok) throw std::runtime_error(error);
+    return fp;
+  };
+  uint64_t expected = run(1);
+  if (run(0) != expected || run(-1) != expected) {
+    state.SkipWithError("exact flat fingerprint differs across modes");
+    return;
+  }
+  if (mode == 2) KnnQuery::flatScanTaskGrainValues = KnnQuery::scanTaskGrainVectors = std::numeric_limits<int64_t>::max() / 4;
+  int32_t maxParallel = mode == 2 ? -1 : mode;
+  for (auto _ : state) benchmark::DoNotOptimize(run(maxParallel));
+  state.counters["nDocs"] = (double)nDocs;
+  state.counters["dims"] = dims;
+  state.counters["mode"] = mode;
+  state.counters["rate"] = benchmark::Counter((double)state.iterations(), benchmark::Counter::kIsRate);
+}
+
 // ---------------------------------------------------------------------------
 // IVF+PQ recall benchmark.
 //
@@ -1498,6 +1545,13 @@ LUXIR_BENCHMARK(BM_VectorKnnFlatDomain)->ArgNames({"shape", "basis_points", "arm
     ->Apply([](benchmark::Benchmark* b) {
       for (int shape : {0, 1, 2}) for (int density : {1, 10, 100, 1000, 5000, 10000})
         for (int arm : {0, 1}) b->Args({shape, density, arm});
+    });
+
+LUXIR_BENCHMARK(BM_VectorKnnExactFlat)->ArgNames({"nDocs", "dims", "mode"})
+    ->Apply([](benchmark::Benchmark* b) {
+      // At least two flatScanTaskGrainValues ranges at either width.
+      for (auto [nDocs, dims] : {std::pair{200'000, 128}, std::pair{100'000, 1024}})
+        for (int mode : {1, 0, -1, 2}) b->Args({nDocs, dims, mode});
     });
 
 LUXIR_BENCHMARK_CAPTURE(BM_VectorKnn, single_column, false, false)->Arg(50'000);

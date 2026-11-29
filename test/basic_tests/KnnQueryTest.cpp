@@ -2870,6 +2870,87 @@ TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
             std::vector<std::string>(after.begin(), after.begin() + 9));
 }
 
+// Every flat scan shape splits into ranges and returns what the whole scan
+// does: dense, sparse and multi-valued fields; no filter, a probed filter and
+// a walked filter (member ranges); deletes; ties that cross range boundaries;
+// group collapse; under 0, 1 and -1. Grains of 8 force many ranges per
+// segment, and a multi-valued run never splits.
+TEST_F(KnnQueryTest, flatScanRangesMatchWholeScan) {
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  ScanGrainGuard grains(/*scanGrainVectors=*/8, /*rescoreGrainCandidates=*/1);
+  SearchOverridesGuard saved(KnnQuery::flatScanTaskGrainValues, KnnQuery::tuning.flatDomainDensityThreshold);
+  CollectionHelper h("main");
+  SchemaBuilder b;
+  auto vector = [&](const char* name, bool multi) {
+    auto& f = b.templ(name);
+    f.type = api::FieldDef::FieldClass::VECTOR;
+    f.column = true;
+    f.metric = api::VectorMetric::L2;
+    if (multi) f.multi = api::FieldDef::MultiMode::DEFAULT;
+  };
+  vector("_v", false);
+  vector("_vs", true);
+  b.set(h.collection());
+  // Coordinates repeat every 7 docs so ties cross range boundaries.
+  auto add = [&](int i) {
+    float x = (float)(i % 7);
+    const char* keep = i % 10 < 8 ? "most" : "few";
+    const char* half = i % 2 ? "odd" : "even";
+    if (i % 3 == 0) {
+      h.index(flatdoc("id", std::to_string(i), "dense_v", std::vector<float>{x, 1, 0, 0},
+                      "sparse_v", std::vector<float>{x, 0, 1, 0},
+                      "multi_vs", std::vector<std::vector<float>>{{x, 0, 0, 0}}, "keep_s", keep, "half_s", half));
+    } else {
+      h.index(flatdoc("id", std::to_string(i), "dense_v", std::vector<float>{x, 1, 0, 0},
+                      "multi_vs", std::vector<std::vector<float>>{{x, 0, 0, 0}, {x + 3, 0, 0, 0}, {x, 2, 0, 0}},
+                      "keep_s", keep, "half_s", half));
+    }
+  };
+  for (int i = 0; i < 150; i++) add(i);
+  h.commit();
+  for (int i = 150; i < 260; i++) add(i);
+  h.commit();
+  h.deleteByIds({"4", "11", "155"}, UpdateMessage::COMMIT);
+
+  auto run = [&](std::string_view field, const char* filter, const char* value, bool groups, int32_t maxParallel) {
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    configKnn(cur, field, {1.25f, 0, 0, 0}, 10, 0, 0, /*exact=*/true);
+    if (filter) addMatchFilter(cur, filter, value);
+    api::Collapse collapse;
+    std::array<std::string_view, 1> fields{"half_s"};
+    if (groups) {
+      std::get<api::KnnQuery>(cur.rawQuery().kind).unit = "groups";
+      collapse.field = fields;
+      std::get<api::TopDocs>(cur.rawOp().kind).collapse = &collapse;
+    }
+    req->execute(maxParallel);
+    EXPECT_OK(req);
+    return std::pair{resultIds(*req), resultScores(*req)};
+  };
+  using Filter = std::pair<const char*, const char*>;
+  // -1 never walks a filter's members, INFINITY always does.
+  for (double walk : {-1.0, 0.6, (double)INFINITY}) {
+    KnnQuery::tuning.flatDomainDensityThreshold = walk;
+    for (std::string_view field : {"dense_v", "sparse_v", "multi_vs"}) {
+      for (auto [filter, value] : {Filter{nullptr, nullptr}, Filter{"keep_s", "most"}, Filter{"half_s", "odd"}}) {
+        for (bool groups : {false, true}) {
+          SCOPED_TRACE(::testing::Message() << field << " filter=" << (filter ? filter : "none")
+                       << " groups=" << groups << " walk=" << walk);
+          KnnQuery::flatScanTaskGrainValues = (int64_t)1 << 40;
+          auto whole = run(field, filter, value, groups, 1);
+          EXPECT_EQ(whole.first.size(), groups ? (filter && std::string_view(filter) == "half_s" ? 1u : 2u) : 10u);
+          KnnQuery::flatScanTaskGrainValues = 8;
+          int64_t published = KnnQuery::parallelScanRoundsForTests.load();
+          for (int32_t maxParallel : {1, 0, -1}) EXPECT_EQ(whole, run(field, filter, value, groups, maxParallel)) << maxParallel;
+          EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), published);
+        }
+      }
+    }
+  }
+}
+
 // Unfiltered queries on a segment with deletes use the rank-space liveness
 // bitmap as the whole FAISS selector, built ONCE per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit

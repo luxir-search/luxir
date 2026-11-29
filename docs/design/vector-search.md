@@ -808,11 +808,18 @@ probe pins remain separate policies.
 
 A single query's scan and rescore fan out like the other per-segment work.
 The selected IVF lists are split into contiguous per-segment chunks sized by
-their actual vector counts, and each chunk is a scan unit. A column-scanned
-segment is one unit, or, when its scan is a sequential single-valued pass,
-splits into rank ranges of at least `flatScanTaskGrainValues` vector values
-(and at least three ranges), so one large merged segment no longer bounds an
-exact search to a single core. The terminal column rescore has one unit per segment candidate
+their actual vector counts, and each chunk is a scan unit. A large
+column-scanned segment splits into ranges of at least
+`flatScanTaskGrainValues` vector values (and at least three ranges), so one
+large merged segment no longer bounds an exact search to a single core. A
+sequential scan splits on vector ranks: each range scans the documents whose
+values start in it, so a multi-valued document is never split and its last run
+may read past the range end. A walk of a filter's members splits on member
+ordinals. Each range keeps its own top-k; ranges of a group-collapsed scan are
+cut together per segment before the shared cut, so a group appears once per
+segment. Ranges are cut by position, never by mode, and ties break on the
+total hit order, so results match the whole scan. Owned (nested) families
+scan whole. The terminal column rescore has one unit per segment candidate
 bucket. Under `max_parallel: 0` (the default) both are exhaustive adaptive
 fan-outs: the caller scans units until it has earned work credit, then
 publishes shares sized by each unit's live vectors (scan) or candidates
