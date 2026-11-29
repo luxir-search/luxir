@@ -186,6 +186,8 @@ evict older publications. Payload sweeps free only enough to fit the budget;
 metadata has a separate recency policy and low watermark. The two bounded
 admission histories still track sightings. Cached sets are consumed in bulk
 windows, avoiding repeated postings decoding.
+Whole-reader filter values own the warnings emitted while preparing their
+membership and replay them into each request that uses the value.
 
 ## Vector search, natively integrated
 

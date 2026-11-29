@@ -187,6 +187,8 @@ void TopDocsReq::runSourceSelection() {
       || cacheFirstExactDomain || cacheFirstFieldSort;
   bool cacheFirstVariableRanking = cacheFirstTopKCount
       && scoreProfile.kind == Query::ScoreProfile::Kind::VARIABLE;
+  if (cacheFirstMembershipUse) cacheFirstMembershipUse->replayAcceptedWarnings(req);
+  for (auto* use : residentExactDomainUses) use->replayAcceptedWarnings(req);
   int32_t mainWeightFlags = cacheFirstVariableRanking
       ? Query::rankingWeightFlags(requestFlags)
       : requestFlags;

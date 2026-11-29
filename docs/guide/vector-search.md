@@ -1006,7 +1006,8 @@ eligible document count, and `nprobe_pinned`: `true` means an explicit `nprobe`
 capped the breadth and disabled exact completion. Bounded search can still
 rescan covered lists for more candidates. Raise `nprobe` or leave it adaptive
 to search more lists. Hits removed by `similarity` do not trigger the warning.
-When a kNN query serves as a cached filter, cache hits do not repeat the warning.
+When a kNN filter underfills, requests that reuse its cached membership receive
+the same warning.
 
 ### Scoring
 

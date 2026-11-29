@@ -5250,6 +5250,69 @@ TEST_F(KnnQueryTest, explicitNprobeUnderfillWarns) {
   EXPECT_EQ("field 'emb_v': returned 0 of k=3 docs; eligible_docs=52; nprobe_pinned=true", warnings[0].message);
 }
 
+TEST_F(KnnQueryTest, readerStableFiltersReplayPrepareWarnings) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(16, 4), 4);
+  FilterCacheConfig config;
+  config.minSegmentDocs = 0;
+  config.admissionThreshold = 1;
+  auto cache = std::make_shared<FilterCache>(config);
+  h.getIndexWriter()->snapshots.readers.filterCache = cache;
+  for (int i = 0; i < 512; ++i)
+    h.index(flatdoc("id", std::to_string(i), "tag_s", "yes",
+        "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  h.commit({"*"});
+
+  auto run = [&](int k, bool countParent = false) {
+    auto req = localReq(h.getSearchEngine());
+    auto& top = req->topDocs("q").countLimit();
+    auto& mr = top.mr();
+    auto knn = qb::knn(mr, "emb_v", {0, 0, 0, 0}, k, 1);
+    if (countParent) {
+      top.limit(0).rawQuery() = qb::boolean(mr, {qb::match(mr, "tag_s", "yes")}, {}, {}, {knn});
+    } else {
+      top.allQuery().getScores().filter(knn);
+    }
+    req->execute(false);
+    EXPECT_OK(req);
+    std::vector<std::string> messages;
+    for (const auto& warning : req->respWarnings()) {
+      EXPECT_EQ("knn_underfill", warning.code);
+      messages.emplace_back(warning.message);
+    }
+    return messages;
+  };
+
+  auto warnings = run(256);
+  ASSERT_EQ(1u, warnings.size());
+  auto hits = cache->counters().readerStableHits;
+  auto prepares = KnnQuery::prepareCallsForTests.load();
+  EXPECT_EQ(warnings, run(256));
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+
+  // Build the parent from the resident child, then serve the parent's whole count.
+  auto before = cache->counters();
+  EXPECT_EQ(warnings, run(256, true));
+  EXPECT_GT(cache->counters().builds, before.builds);
+  EXPECT_GT(cache->counters().readerStableHits, before.readerStableHits);
+  hits = cache->counters().readerStableHits;
+  {
+    SkipStatsScope stats;
+    EXPECT_EQ(warnings, run(256, true));
+    EXPECT_EQ(1, SkipStats::cacheFirstMembershipWeightSkips);
+  }
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  EXPECT_EQ(prepares, KnnQuery::prepareCallsForTests.load());
+
+  EXPECT_TRUE(run(1).empty());
+  hits = cache->counters().readerStableHits;
+  EXPECT_TRUE(run(1).empty());
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  EXPECT_NO_THROW(cache->validateForTest());
+}
+
 TEST_F(KnnQueryTest, pinnedNprobeIgnoresEarlierRankLivenessBuild) {
   ForceIvfGuard routing;
   IvfTestGuard ivf;

@@ -791,7 +791,10 @@ inline std::vector<PreparedSource> prepareFilterSources(
       } else if (probe.kind() == FilterCache::ReaderProbe::Kind::BUILD) {
         outcome = ReaderStablePreparedWeight::CacheOutcome::BUILD;
         auto buildStart = std::chrono::steady_clock::now();
-        auto prepared = weight->prepare(ctx);
+        WarningCapture capture(ctx.warnings);
+        auto buildCtx = ctx;
+        buildCtx.warnings = &capture;
+        auto prepared = weight->prepare(buildCtx);
         Query::SegmentSource& segmentSource = prepared != nullptr
             ? static_cast<Query::SegmentSource&>(*prepared)
             : static_cast<Query::SegmentSource&>(*weight);
@@ -806,9 +809,10 @@ inline std::vector<PreparedSource> prepareFilterSources(
         }
         uint64_t buildCostNanos = elapsedBuildNanos(buildStart);
         value = use->publishReaderStable(
-            probe, std::move(liveExact), buildCostNanos);
+            probe, std::move(liveExact), buildCostNanos, std::move(capture).take());
       }
       if (value != nullptr) {
+        value->replayWarnings(ctx.warnings);
         source.setPrepared(std::make_unique<ReaderStablePreparedWeight>(
             std::move(value), outcome));
         out.emplace_back(std::move(source));

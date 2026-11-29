@@ -7474,6 +7474,25 @@ TEST(FilterCacheTest, recursiveRawBuildExceptionReleasesBothClaims) {
   EXPECT_EQ(FilterCache::Probe::Kind::BUILD, innerRetry.kind());
 }
 
+TEST(FilterCacheTest, warningCaptureKeepsDistinctMessagesFromWorkers) {
+  WarningCapture request(nullptr);
+  request.warnOnce("underfill", "left");
+  WarningCapture build(&request);
+  auto warn = [&] {
+    build.warnOnce("underfill", "left");
+    build.warnOnce("underfill", "right");
+  };
+  std::thread worker(warn);
+  warn();
+  worker.join();
+  for (auto* capture : {&build, &request}) {
+    auto warnings = std::move(*capture).take();
+    ASSERT_EQ(2u, warnings.size());
+    EXPECT_EQ("left", warnings[0].message);
+    EXPECT_EQ("right", warnings[1].message);
+  }
+}
+
 TEST(FilterCacheTest, readerStableUseRejectsRawByproductPublication) {
   FilterCacheConfig config = testConfig();
   config.admissionThreshold = 1;
