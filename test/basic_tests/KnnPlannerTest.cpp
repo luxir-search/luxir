@@ -349,7 +349,7 @@ TEST(KnnPlannerTest, selectorMetricAndTerminalFeatures) {
       auto actual = KnnPlanner::actualWork(s, work);
       for (const auto& features : {price.linear, actual}) {
         EXPECT_EQ(codec == KnnPlanner::Codec::PQ && selector ? 100 : 0, features[KnnPlanner::ENTRY_PQ]);
-        EXPECT_DOUBLE_EQ(selector && codec == KnnPlanner::Codec::RABITQ && !KnnPlanner::usesScorer(s) ? 9 : 0, features[KnnPlanner::ENTRY_MISPREDICT]);
+        EXPECT_DOUBLE_EQ(selector && !KnnPlanner::usesScorer(s) ? 9 : 0, features[KnnPlanner::ENTRY_MISPREDICT]);
         EXPECT_EQ(codec == KnnPlanner::Codec::PQ && l2 ? 12 : 0, features[KnnPlanner::PQ_LIST_SETUP]);
         EXPECT_EQ(0, features[KnnPlanner::IVF_REQUEST]); // Shared charge stays out of completion.
       }

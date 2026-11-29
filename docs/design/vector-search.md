@@ -598,16 +598,26 @@ walk.
 
 `KnnPlanner` prices predicted work with one calibrated unit-cost table. Exact
 slots pay per scored dimension, per visited domain doc and per rank mapping.
-IVF slots pay per examined entry. The extra PQ entry cost retains the fit for
-FAISS's old per-code virtual selector call. Only the RaBitQ distance-computer
-loop branches on each membership result and pays the misprediction term
-proportional to `p(1-p)` for selector pass rate `p`. Scoring costs cover PQ
+IVF slots pay per examined entry. The RaBitQ distance-computer path also
+prices selector branches using `p(1-p)` for selector pass rate `p`. This term
+is zero on the branch-free `usesScorer` path (1-bit codes, positive query
+bits, FAISS fallback disabled).
+
+For PQ, the same term is a legacy selectivity correction from the coupled
+fit with `ENTRY_PQ`. The block scan selects without per-code branches.
+Restoring only the correction on the far 10% filter brought exact completion
+from five IVF rounds to four. Query time fell from 3766 to 3378 us without
+deletes and from 4148 to 3582 us with 1% deletes. The independent 10%
+filter stayed at about 252 us (`BM_VectorKnnFiltered`). Keep the two PQ
+terms together until the block scan is refitted.
+
+Scoring costs cover PQ
 subcodes and RaBitQ one-bit and extra-bit scores, each RaBitQ score costing a
 constant plus a term per dimension. Other costs cover list setup, coarse
 centroid dimensions, slot-rounds, terminal reads and terminal dimensions.
 RaBitQ re-quantizes the query residual for every list, so its list setup
 scales with dimensions; 1-bit and extended codes have separate unit costs
-for scoring and list setup, since only the former use `RaBitQScorer`. PQ list
+for scoring and list setup, since only the former can use `RaBitQScorer`. PQ list
 setup is zero for inner product and cosine. Under L2 it scales with subquantizers while the segment keeps FAISS's
 precomputed table; without it, FAISS computes a full distance table per list,
 priced as `2^bits * dims` distance dimensions with an unfitted seed equal to

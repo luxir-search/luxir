@@ -51,8 +51,8 @@ struct KnnPlanner {
     // extended codes keep. SCORER_* price RaBitQScorer on 1-bit codes. A scored
     // code costs a constant plus its dimensions: popcounts are cheap beside
     // reaching the code, so per-dimension units alone overprice wide vectors.
-    // ENTRY_PQ retains the fit for FAISS's per-code virtual selector call and
-    // has not been refitted for branch-free selection.
+    // ENTRY_PQ and PQ's selectivity correction retain the coupled fit for
+    // FAISS's former per-code selector. Refit both against the block scan.
     static constexpr double NS_PER_DIM = 0.135;
     Work units{1, 0.338 / NS_PER_DIM, 195 / NS_PER_DIM, 21.6 / NS_PER_DIM, 1, 4, 16, 24,
                1, 0.889 / NS_PER_DIM, 3.02 / NS_PER_DIM, 23.1 / NS_PER_DIM, 0, 16, 24,
@@ -179,10 +179,14 @@ struct KnnPlanner {
     return s.codec != Codec::FLAT && s.liveVectors > 0 && s.eligibleDocs > 0;
   }
   static double predictedChecks(const Segment& s, double fraction) { return fraction * s.vectors; }
-  // Only FAISS's RaBitQ distance-computer loop branches on each membership
-  // result. PQ selection and RaBitQScorer's selector test do not.
+  // The usesScorer RaBitQ path tests the selector without a branch. Its
+  // fallback distance computer still branches. PQ uses p(1-p) as a legacy
+  // selectivity correction from the coupled ENTRY_PQ fit. Restoring only
+  // this term on the far 10% filter cut 5 rounds to 4: 3766 -> 3378 us
+  // without deletes, 4148 -> 3582 us with 1%. Independent 10% stayed ~252 us
+  // (BM_VectorKnnFiltered, PQ 500k x 128, munin, 2026-11-28).
   static double mispredicts(const Segment& s, double examined, double passes) {
-    if (s.codec != Codec::RABITQ || usesScorer(s) || examined <= 0) return 0;
+    if (usesScorer(s) || examined <= 0) return 0;
     double p = std::clamp(passes / examined, 0.0, 1.0);
     return examined * p * (1 - p);
   }
