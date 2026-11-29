@@ -11,6 +11,7 @@
 #include <oneapi/tbb/task_group.h>
 
 #include "luxir/store/Directory.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/CheckedDirFactory.h"
 #include "luxir/store/Manifest.h"
@@ -138,8 +139,8 @@ protected:
       auto input = dir.openFile("aaa");
       found = dir.deleteFile("aaa");
       ASSERT_EQ(true, found);
-      auto hold = input->acquire({0, input->size()});
-      auto data = hold.bytes();
+      OperationReadScope reads;
+      auto data = reads.scope.pin(ReadPart::wholeFile(*input, PartKind::CONTROL).whole());
       ASSERT_EQ(data.size(), aaa_data.size());
       ASSERT_EQ(0, memcmp(data.data(), aaa_data.data(), data.size()));
     }

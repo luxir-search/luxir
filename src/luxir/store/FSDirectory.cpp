@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "FSDirectory.h"
+#include "OperationReadScope.h"
 #include "PreadReadSource.h"
 
 namespace luxir {
@@ -112,8 +113,9 @@ std::optional<Directory::Publication> FSDirectory::readPublished(std::string_vie
   }
   auto close = scope_guard([&] { ::close(fd); });
   auto file = MMapInputFile::map(fd, path);
-  auto hold = file->acquire({0, file->size()});
-  return Publication{std::string(hold.getData(), hold.getLength()), versionOf(fd, std::as_bytes(hold.bytes()))};
+  OperationReadScope reads;
+  auto view = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+  return Publication{std::string(view.begin(), view.end()), versionOf(fd, std::as_bytes(view))};
 }
 
 std::optional<Directory::PublicationVersion> FSDirectory::publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) {

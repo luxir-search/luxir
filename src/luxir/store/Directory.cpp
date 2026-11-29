@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "Directory.h"
+#include "OperationReadScope.h"
 #include "luxir/util/Uuid.h"
 
 namespace luxir {
@@ -15,8 +16,8 @@ public:
   std::shared_ptr<InputFile> map() override { return file; }
   std::shared_ptr<ReadSource> source() override { return heldSource; }
   FileCheck checksum(const std::function<void(size_t)>& progress) override {
-    auto hold = file->acquire({0, file->size()});
-    auto data = hold.bytes();
+    OperationReadScope reads;
+    auto data = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
     XXH3_state_t state;
     XXH3_64bits_reset(&state);
     constexpr size_t chunk = 1 << 20;
@@ -34,11 +35,12 @@ std::optional<std::string> Directory::readAll(std::string_view name, OpenOptions
   auto file = openFile(name, options);
   if (!file) return {};
   std::string bytes(file->size(), '\0');
+  auto part = ReadPart::wholeFile(*file, PartKind::CONTROL);
   for (size_t offset = 0; offset < bytes.size();) {
-    auto hold = file->acquire({offset, std::min((size_t)kCopyChunk, bytes.size() - offset)});
-    if (hold.getLength() == 0) throw FileIOException("empty hold in readAll");
-    std::memcpy(bytes.data() + offset, hold.getData(), hold.getLength());
-    offset += hold.getLength();
+    OperationReadScope reads;
+    auto view = reads.scope.pin(part.subrange(offset, std::min((size_t)kCopyChunk, bytes.size() - offset)));
+    std::memcpy(bytes.data() + offset, view.data(), view.size());
+    offset += view.size();
   }
   return bytes;
 }
@@ -88,10 +90,12 @@ void Directory::copyFile(Directory& source, std::string_view name) {
   auto file = createFile(name, {.expectedSize = size});
   if (!file) throw FileIOException("copy target not created: " + std::string(name));
   OutputStream out(file.get());
+  auto part = ReadPart::wholeFile(*input, PartKind::CONTROL);
   for (uint64_t offset = 0; offset < size;) {
-    auto hold = input->acquire({offset, std::min(kCopyChunk, size - offset)});
-    out.write(hold.getData(), hold.getLength());
-    offset += hold.getLength();
+    OperationReadScope reads;
+    auto view = reads.scope.pin(part.subrange(offset, std::min(kCopyChunk, size - offset)));
+    out.write(view.data(), view.size());
+    offset += view.size();
   }
   out.close();
   finishFile(*file);
@@ -241,8 +245,9 @@ std::optional<Directory::Publication> RAMDir::readPublished(std::string_view nam
   auto it = files.find(name);
   if (it == files.end()) return {};
   auto& file = it->second.file;
-  auto hold = file->acquire({0, file->size()});
-  return Publication{std::string(hold.getData(), hold.getLength()), std::to_string(it->second.version)};
+  OperationReadScope reads;
+  auto view = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+  return Publication{std::string(view.begin(), view.end()), std::to_string(it->second.version)};
 }
 
 void RAMDir::deleteDurably(std::span<const std::string> names) {

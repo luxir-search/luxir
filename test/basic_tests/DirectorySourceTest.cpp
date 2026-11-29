@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <future>
 #include "luxir/store/CheckedDirFactory.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/VerifiedDirectory.h"
 #include "plugins/example/CountingStorage.h"
 #include "test/GatedStorage.h"
 #include "test/LuxirTest.h"
+#include "test/ReadSources.h"
+#include "test/ReferenceCacheCore.h"
 #include "test/StrictStorage.h"
 
 using namespace luxir;
@@ -32,6 +35,68 @@ std::string read(ReadSource& source) {
   if (auto error = result.get()) std::rethrow_exception(error);
   return bytes;
 }
+
+// Instrument the real engine's operation entitlement without changing its reads or ledgers.
+class CopyCore final : public cache::CacheCore {
+  class Allocations final : public AllocationAccount {
+  public:
+    bool tryReserve(uint64_t) noexcept override { return true; }
+    void release(uint64_t) noexcept override {}
+  };
+  class Pins final : public PinAccount {
+  public:
+    std::atomic<uint64_t> bytes = 0;
+    std::atomic<uint64_t> peak = 0;
+    void charge(uint64_t n) override {
+      auto total = bytes.fetch_add(n) + n;
+      peak.store(std::max(peak.load(), total));
+    }
+    void release(uint64_t n) noexcept override { bytes -= n; }
+  };
+public:
+  static constexpr uint64_t CHUNK = 64 << 10;
+  std::shared_ptr<AllocationAccount> allocations = std::make_shared<Allocations>();
+  std::shared_ptr<Pins> pins = std::make_shared<Pins>();
+  std::shared_ptr<cache::CacheCore> inner = makeReferenceCacheCore(32 << 20, CHUNK, allocations);
+  uint64_t scopes = 0;
+
+  std::shared_ptr<cache::FileState> open(const ReadIdentity& identity, uint64_t size,
+      std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) override {
+    return inner->open(identity, size, std::move(source), std::move(account));
+  }
+  std::shared_ptr<cache::Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount>,
+      std::shared_ptr<cache::Ledger> parent = {}) override {
+    EXPECT_EQ(ReadRole::OPERATION, role);
+    if (!parent) {
+      EXPECT_EQ(0u, pins->bytes.load()); // The preceding chunk's scope must already have released its pins.
+      ++scopes;
+    }
+    return inner->createLedger(role, pins, std::move(parent));
+  }
+  std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent, PartKind kind) override {
+    return inner->tryPin(ledger, file, extent, kind);
+  }
+  void submit(cache::Ledger& round, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+    inner->submit(round, required, advisory, std::move(done));
+  }
+  void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
+  void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
+};
+
+class CopyDirectory final : public DelegatingDirectory {
+  std::shared_ptr<CopyCore> core;
+public:
+  std::shared_ptr<CountingReadSource> lastSource;
+  CopyDirectory(std::shared_ptr<Directory> dir, std::shared_ptr<CopyCore> core)
+      : DelegatingDirectory(std::move(dir)), core(std::move(core)) {}
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
+    auto source = delegate->openSource(name, options);
+    if (!source) return {};
+    lastSource = std::make_shared<CountingReadSource>(std::move(source));
+    return std::make_shared<InputFile>(core, lastSource, core->allocations);
+  }
+};
 
 class DirectorySourceTest : public LuxirTest, public testing::WithParamInterface<int> {
 protected:
@@ -83,8 +148,9 @@ TEST_P(DirectorySourceTest, WrappersPreserveBytesIdentityAndHeldVersion) {
     EXPECT_EQ(expected, source->identity());
     EXPECT_EQ(bytes, read(*source));
     auto file = view->openFile("f", {.expectSynced = true});
-    auto hold = file->acquire({0, file->size()});
-    EXPECT_EQ(bytes, std::string_view(hold.bytes()));
+    OperationReadScope reads;
+    auto image = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+    EXPECT_EQ(bytes, std::string_view(image));
     EXPECT_EQ(std::optional(bytes), view->readAll("f"));
     EXPECT_EQ(std::optional(std::string()), view->readAll("empty"));
     EXPECT_EQ("", read(*view->openSource("empty")));
@@ -157,8 +223,12 @@ TEST_P(DirectorySourceTest, VerifiedSourcesUseTheCheckedHandleAfterReplaceAndUnl
     retained = verified.openSource("f");
     EXPECT_THROW(verified.openSource("f", {.size = descriptor.size + 1}), FileIOException);
     EXPECT_EQ(original, retained->identity());
-    EXPECT_EQ(std::optional(std::string("original")), verified.readAll("f"));
+    auto file = verified.openFile("f");
+    OperationReadScope reads;
+    auto part = ReadPart::wholeFile(*file, PartKind::CONTROL);
+    EXPECT_EQ("original", std::string_view(reads.scope.pin(part.whole())));
     ASSERT_TRUE(dir->deleteFile("f"));
+    EXPECT_EQ("original", std::string_view(reads.scope.pin(part.whole())));
     EXPECT_EQ(original, verified.openSource("f")->identity());
     EXPECT_EQ("original", read(*verified.openSource("f")));
     put(*dir, "other", "unchecked");
@@ -192,10 +262,56 @@ TEST_P(DirectorySourceTest, ReadAllCopiesThroughTheSelectedImageInBoundedChunks)
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory strict(dir, counters, StrictWholeFiles::DENY);
   EXPECT_EQ(std::optional(bytes), strict.readAll("large"));
-  EXPECT_EQ(2u, counters->fileStats("large").acquires);
-  EXPECT_EQ(bytes.size(), counters->fileStats("large").acquiredBytes);
+  EXPECT_EQ(0u, counters->fileStats("large").acquires); // Scoped copies bypass the legacy hold bridge.
   EXPECT_EQ(0u, counters->liveStats().holds);
   ASSERT_TRUE(dir->deleteFile("large"));
+}
+
+TEST_P(DirectorySourceTest, CopyPinsReleasePerChunkAndLeaveOwnedBytes) {
+  std::string bytes(2 * Directory::kCopyChunk + 31, 'x');
+  bytes[Directory::kCopyChunk - 1] = 'y';
+  bytes.back() = '\0';
+  put(*dir, "large", bytes);
+  for (bool copy : {false, true}) {
+    auto core = std::make_shared<CopyCore>();
+    CopyDirectory source(dir, core);
+    auto held = source.openFile("large"); // Keep the image alive after both copying operations.
+    auto counted = source.lastSource;
+    ASSERT_FALSE(held->holdsFree());
+    std::optional<std::string> owned;
+    if (copy) {
+      RAMDir dest;
+      dest.copyFile(source, "large");
+      owned = dest.readAll("large");
+    } else owned = source.readAll("large");
+    EXPECT_EQ(std::optional(bytes), owned);
+    EXPECT_EQ(3u, core->scopes);
+    EXPECT_EQ(bytes.size(), counted->snapshot().bytes);
+    EXPECT_EQ(0u, core->pins->bytes.load());
+    EXPECT_EQ(Directory::kCopyChunk + CopyCore::CHUNK, core->pins->peak.load()); // Protected slack enters the next chunk.
+  }
+}
+
+TEST_P(DirectorySourceTest, PublishedBytesStayPairedWithTheirVersion) {
+  EXPECT_FALSE(dir->readPublished("root"));
+  auto first = dir->publishFile("root", {}, Directory::PublishMode::CREATE_ONLY);
+  ASSERT_TRUE(first);
+  std::map<Directory::PublicationVersion, std::string> versions = {{*first, ""}};
+  auto reader = std::async(std::launch::async, [&] {
+    std::vector<Directory::Publication> seen;
+    for (int i = 0; i < 200; ++i) seen.push_back(dir->readPublished("root").value());
+    return seen;
+  });
+  for (int i = 1; i <= 20; ++i) {
+    std::string bytes(i * 103, (char)('a' + i));
+    auto version = dir->publishFile("root", std::as_bytes(std::span(bytes)), Directory::PublishMode::REPLACE);
+    ASSERT_TRUE(version);
+    versions.emplace(*version, bytes);
+  }
+  for (const auto& publication : reader.get()) {
+    ASSERT_TRUE(versions.contains(publication.version));
+    EXPECT_EQ(versions.at(publication.version), publication.bytes);
+  }
 }
 
 TEST_P(DirectorySourceTest, RootsAndIncarnationsAreDistinct) {

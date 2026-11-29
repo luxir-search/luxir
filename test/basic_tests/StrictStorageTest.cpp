@@ -212,8 +212,8 @@ TEST(StrictStorageTest, catalogOnlyPrimaryOpensUnderDeny) {
   EXPECT_EQ(0u, counters->fileStats(files[0].name).wholeFileAccesses);
 }
 
-// A copy holds one chunk of its source at a time, not the whole file.
-TEST(StrictStorageTest, copyHoldsOneChunkOfItsSourceAtATime) {
+// Bounded pin lifetimes are checked against the reference core in DirectorySourceTest.
+TEST(StrictStorageTest, copyUsesScopesWithoutTheLegacyBridge) {
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory source(std::make_shared<RAMDir>(), counters);
   RAMDir dest;
@@ -222,12 +222,9 @@ TEST(StrictStorageTest, copyHoldsOneChunkOfItsSourceAtATime) {
   bytes.back() = 'z';
   put(source, "data", bytes);
   dest.copyFile(source, "data");
-  auto copied = dest.openFile("data");
-  ASSERT_NE(nullptr, copied);
-  auto hold = copied->acquire({0, copied->size()});
-  EXPECT_TRUE(bytes == contents(hold));
-  EXPECT_LE(counters->liveStats().peakBytes, Directory::kCopyChunk);
-  EXPECT_EQ(1u, counters->liveStats().peakHolds);
+  EXPECT_EQ(std::optional(bytes), dest.readAll("data"));
+  EXPECT_EQ(0u, counters->fileStats("data").acquires);
+  EXPECT_EQ(0u, counters->liveStats().holds);
 }
 
 TEST(StrictStorageTest, wrapsVerifiedMappingAfterDirectoryCloses) {
