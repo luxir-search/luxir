@@ -617,6 +617,11 @@ public:
   // Refills `batch` with the walk's next values; false once none are left.
   LUXIR_NOINLINE bool next(Batch& batch);
 
+  // Moves the walk forward so that later batches need not decode the docs
+  // before `doc`; they may still start somewhat below it. missing() does not
+  // count the documents passed over.
+  void skipTo(int32_t doc);
+
   // In-domain documents without a value, so far.
   int64_t missing() const { return missingCount; }
 
