@@ -1,7 +1,10 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include <future>
+#include <barrier>
 #include <set>
+#include "luxir/reader/FieldMetadataMemory.h"
+#include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "test/ReadSources.h"
@@ -66,6 +69,45 @@ Bundle writeBundle(Directory& dir, uint64_t id, bool spill = false, bool invalid
   padding();
   Bundle result{id, {}, {}, {}};
   if (!writer.finish(nullptr, &result.files)) throw std::runtime_error("empty test segment");
+  result.catalog = writer.catalogRange();
+  for (const auto& file : result.files) result.inventory.push_back({file.name, file.size, file.xxh3});
+  return result;
+}
+
+std::string dictionaryBytes() {
+  std::string bytes;
+  for (int i = 0; i < 512; ++i) bytes += std::format("record {}: stored dictionary content for persistent readers\n", i);
+  return bytes;
+}
+
+Bundle writeMetadataBundle(Directory& dir) {
+  PostingsWriter writer(dir, 1, 1, 3);
+  auto padding = [&] {
+    auto out = writer.getOutputStream();
+    out->writeBytes(std::string(CHUNK, 'x'));
+    writer.finishStream(std::move(out));
+  };
+  padding();
+  auto out = writer.getOutputStream();
+  IntColWriter numbers(*out, true);
+  for (auto value : {4, 11, 29}) numbers.addInt64(value);
+  auto written = numbers.finish(writer, std::move(out));
+  auto& field = writer.addField(SpaceOrdinal::ROOT, "number");
+  field.header.type = FieldType::INT;
+  field.header.flags = FieldType::COLUMN_STORED;
+  field.setColumn(WrittenColumn{written.column, 3, {3, {}}, {}, {}, written.bounds});
+  padding();
+  StoredChunkFormat format{.codec = StoredChunkFormat::ZSTD};
+  auto bytes = std::make_shared<const StoredDictionary>(dictionaryBytes());
+  auto prepared = std::make_shared<const StoredCompressionDictionary>(bytes, format);
+  StoredFieldsWriter stored(writer, format, prepared);
+  for (int doc = 0; doc < 3; ++doc) stored.addValue(doc, "payload", bytes->bytes().substr(doc * 1000, 1000));
+  writer.addStoredField(SpaceOrdinal::ROOT, "_stored_", 3, *stored.finish(3));
+  padding();
+  writeUnversionedRuns(writer);
+  padding();
+  Bundle result{1, {}, {}, {}};
+  if (!writer.finish(nullptr, &result.files)) throw std::runtime_error("empty metadata test segment");
   result.catalog = writer.catalogRange();
   for (const auto& file : result.files) result.inventory.push_back({file.name, file.size, file.xxh3});
   return result;
@@ -346,5 +388,147 @@ TEST(SegmentResourceTest, ConcurrentLazyWaitersShareFailureThenRetryWithoutReque
     core.reset();
     EXPECT_TRUE(pins(dir).empty());
   }
+}
+
+TEST(SegmentResourceTest, FieldResourcesOutliveRequestsAndRawDictionaryDoesNotBuildDecoder) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeMetadataBundle(*ram);
+  SourceDirectory dir(ram);
+  auto before = fieldMetadataMemory.openedEntryBytes.load();
+  auto requestPins = std::make_shared<RequestPins>();
+  std::shared_ptr<SegmentCore> core;
+  const NumColumnFormat::LeafMeta* leaves = nullptr;
+  const StoredFieldsMetadata* metadata = nullptr;
+  std::span<const PackedTerm> names;
+  std::string_view dictionary;
+  {
+    ReadScope request(ReadRole::REQUEST, requestPins);
+    ReadScopeBinding binding(&request);
+    core = SegmentCore::create(dir, bundle.info());
+    request.pin(ReadPart::wholeFile(*core->getFile(0), PartKind::CONTROL).whole());
+    auto& reader = core->rootReader();
+    leaves = reader.openNumericLeafMeta(*reader.fieldInfo("number"));
+    metadata = reader.openStoredMetadata(*reader.fieldInfo("_stored_"));
+    names = metadata->fieldNames();
+    EXPECT_EQ(2u, reader.fieldCacheStats().openedEntries);
+    dictionary = metadata->dictionary();
+    EXPECT_EQ(3u, reader.fieldCacheStats().openedEntries); // Raw backing only, without a prepared DDict.
+  }
+  EXPECT_EQ(0u, requestPins->bytes.load());
+  auto& reader = core->rootReader();
+  auto* number = reader.fieldInfo("number");
+  auto* stored = reader.fieldInfo("_stored_")->stored();
+  Coverage expected;
+  addCoverage(expected, dir, bundle, {catalogPart(bundle)});
+  addCoverage(expected, dir, bundle, {number->numberColumn()->index()});
+  addCoverage(expected, dir, bundle, {stored->names()});
+  addCoverage(expected, dir, bundle, {stored->dictionary()});
+  EXPECT_EQ(expected, pins(dir));
+  EXPECT_GT(discardReferenceUnpinned(*dir.core), 0u);
+
+  const StoredDecompressionDictionary* decoder = nullptr;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (attempt) discardReferenceUnpinned(*dir.core);
+    ReadScope request(ReadRole::REQUEST, requestPins);
+    ReadScopeBinding binding(&request);
+    EXPECT_EQ(leaves, reader.openNumericLeafMeta(*number));
+    EXPECT_EQ(4, leaves->leafZone(0).min);
+    EXPECT_EQ(29, leaves->leafZone(0).max);
+    ASSERT_EQ(1u, names.size());
+    EXPECT_EQ("payload", std::string_view(names[0]));
+    EXPECT_EQ(dictionaryBytes(), dictionary);
+    auto* built = metadata->decompressionDictionary();
+    ASSERT_NE(nullptr, built);
+    if (attempt) { EXPECT_EQ(decoder, built); }
+    decoder = built;
+    EXPECT_EQ(4u, reader.fieldCacheStats().openedEntries);
+    EXPECT_EQ(expected, pins(dir)); // Preparing the decoder shares the raw dictionary's pin.
+    auto part = stored->chunks();
+    auto bytes = request.pin(ReadPart(*core->getFile(part.location.filenum()), part.location.offset(), part.bytes,
+                                      PartKind::STORED).whole());
+    int32_t size;
+    memcpy(&size, bytes.data(), sizeof(size));
+    std::string decoded((size_t)size, '\0');
+    StoredChunkDecompressor decompressor;
+    decompressor.decompress(stored->codec, decoder, bytes.data() + sizeof(size), bytes.size() - sizeof(size),
+                            decoded.data(), decoded.size());
+    EXPECT_NE(std::string::npos, decoded.find(dictionaryBytes().substr(2000, 1000)));
+  }
+  EXPECT_EQ(0u, requestPins->bytes.load());
+  EXPECT_EQ(expected, pins(dir));
+  core.reset();
+  EXPECT_TRUE(pins(dir).empty());
+  EXPECT_EQ(before, fieldMetadataMemory.openedEntryBytes.load());
+}
+
+TEST(SegmentResourceTest, CopyingStoredReaderDoesNotPrepareDictionaryDecoder) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeMetadataBundle(*ram);
+  SourceDirectory dir(ram);
+  auto core = SegmentCore::create(dir, bundle.info());
+  auto& reader = core->rootReader();
+  auto* field = reader.fieldInfo("_stored_");
+  std::string_view dictionary;
+  std::span<const PackedTerm> names;
+  {
+    StoredFieldsReader copying(reader, *field, StoredFieldsReader::Access::COPY_CHUNKS);
+    EXPECT_EQ(1u, reader.fieldCacheStats().openedEntries);
+    dictionary = copying.dictionary();
+    names = copying.fieldNames();
+    EXPECT_EQ(2u, reader.fieldCacheStats().openedEntries); // Names and raw backing, without a DDict.
+  }
+  discardReferenceUnpinned(*dir.core);
+  EXPECT_EQ(dictionaryBytes(), dictionary);
+  EXPECT_EQ("payload", std::string_view(names[0]));
+  EXPECT_EQ(dictionary.data(), reader.openStoredMetadata(*field)->dictionary().data());
+  EXPECT_EQ(2u, reader.fieldCacheStats().openedEntries);
+}
+
+TEST(SegmentResourceTest, ConcurrentFieldResourceCandidatesKeepOnlyPublishedPins) {
+  auto ram = std::make_shared<RAMDir>();
+  auto bundle = writeMetadataBundle(*ram);
+  SourceDirectory dir(ram);
+  auto core = SegmentCore::create(dir, bundle.info());
+  auto& reader = core->rootReader();
+  auto* number = reader.fieldInfo("number");
+  auto* storedField = reader.fieldInfo("_stored_");
+  constexpr size_t THREADS = 8;
+  std::barrier start(THREADS);
+  std::array<const NumColumnFormat::LeafMeta*, THREADS> leaves{};
+  std::array<const StoredFieldsMetadata*, THREADS> metadata{};
+  std::array<const StoredDecompressionDictionary*, THREADS> decoders{};
+  auto requestPins = std::make_shared<RequestPins>();
+  std::vector<std::jthread> threads;
+  for (size_t i = 0; i < THREADS; ++i) {
+    threads.emplace_back([&, i] {
+      ReadScope request(ReadRole::REQUEST, requestPins);
+      ReadScopeBinding binding(&request);
+      start.arrive_and_wait();
+      leaves[i] = reader.openNumericLeafMeta(*number);
+      metadata[i] = reader.openStoredMetadata(*storedField);
+      start.arrive_and_wait();
+      metadata[i]->dictionary();
+      decoders[i] = metadata[i]->decompressionDictionary();
+    });
+  }
+  threads.clear();
+  for (size_t i = 0; i < THREADS; ++i) {
+    EXPECT_EQ(leaves[0], leaves[i]);
+    EXPECT_EQ(metadata[0], metadata[i]);
+    EXPECT_EQ(decoders[0], decoders[i]);
+  }
+  Coverage expected;
+  addCoverage(expected, dir, bundle, {catalogPart(bundle)});
+  addCoverage(expected, dir, bundle, {number->numberColumn()->index()});
+  addCoverage(expected, dir, bundle, {storedField->stored()->names()});
+  addCoverage(expected, dir, bundle, {storedField->stored()->dictionary()});
+  EXPECT_EQ(expected, pins(dir));
+  EXPECT_EQ(0u, requestPins->bytes.load());
+  EXPECT_EQ(4u, reader.fieldCacheStats().openedEntries);
+  discardReferenceUnpinned(*dir.core);
+  EXPECT_EQ(29, leaves[0]->leafZone(0).max);
+  EXPECT_EQ("payload", std::string_view(metadata[0]->fieldNames()[0]));
+  core.reset();
+  EXPECT_TRUE(pins(dir).empty());
 }
 } // namespace

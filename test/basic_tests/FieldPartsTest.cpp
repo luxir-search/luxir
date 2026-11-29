@@ -418,14 +418,14 @@ void checkRecordAcquisitions(std::shared_ptr<Directory> source, const field_part
 
   dir.protect();
   if (auto dictionary = stored.dictionary()) dir.allow(dictionary);
-  const auto* dictionary = postings.openStoredDictionary(*storedInfo->stored(), *metadata);
+  const auto* dictionary = metadata->decompressionDictionary();
   EXPECT_EQ(stored.dictionary().has_value(), dictionary != nullptr);
 
   dir.protect();
   EXPECT_EQ(bounds, numInfo->scalarBounds());
   EXPECT_EQ(leaves, postings.openNumericLeafMeta(*numInfo));
   EXPECT_EQ(metadata, postings.openStoredMetadata(*storedInfo));
-  EXPECT_EQ(dictionary, postings.openStoredDictionary(*storedInfo->stored(), *metadata));
+  EXPECT_EQ(dictionary, metadata->decompressionDictionary());
 }
 #endif
 

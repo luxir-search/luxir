@@ -7,25 +7,33 @@
 #include <vector>
 
 #include "FieldParts.h"
+#include "ReaderErrors.h"
 #include "StoredChunkCodec.h"
+#include "luxir/store/ResourceReadScope.h"
 
 namespace luxir {
 
 class PostingsReader;
-class DecodedFieldRecord;
-
-// An opened stored resource. Member names borrow the segment mapping.
+// An opened stored resource with independent owners for names and dictionary bytes.
 class StoredFieldsMetadata {
   friend class PostingsReader;
-  mutable std::atomic<const StoredDecompressionDictionary*> decoder = nullptr;  // Opened for decompression.
-
+  std::shared_ptr<InputFile> file; // Names and dictionary occupy the same stored stream.
+  ResourceReadScope namesReads;
   std::vector<PackedTerm> names;  // Borrowed names in stored field ID order.
+  field_parts::Slice dictionaryPart;
+  struct StoredDictionaryResource;
+  mutable std::atomic<const StoredDictionaryResource*> dictionaryResource = nullptr; // Built by either raw or decoder access.
+
+  const StoredDictionaryResource* openDictionary() const;
 
 public:
   std::span<const PackedTerm> fieldNames() const noexcept { return names; }
 
-  StoredFieldsMetadata(PostingsReader& reader, const DecodedFieldRecord& fieldInfo);
-  ~StoredFieldsMetadata() { delete decoder.load(std::memory_order_relaxed); }
+  StoredFieldsMetadata(std::shared_ptr<InputFile> file, const field_parts::Stored& stored, SegmentReadContext context);
+  ~StoredFieldsMetadata();
+  // Both views remain valid until this metadata owner is destroyed; raw access does not build a decoder.
+  std::string_view dictionary() const;
+  const StoredDecompressionDictionary* decompressionDictionary() const;
   size_t allocatedBytes() const {
     return sizeof(*this) + names.capacity() * sizeof(names[0]);
   }

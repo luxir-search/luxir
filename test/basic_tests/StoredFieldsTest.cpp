@@ -1733,7 +1733,7 @@ TEST_F(StoredFieldsTest, storedMetadataCacheSharedAndAccounted) {
         start.arrive_and_wait();
         metadata[i] = postings.openStoredMetadata(*field);
         start.arrive_and_wait();
-        dictionaries[i] = postings.openStoredDictionary(*field->stored(), *metadata[i]);
+        dictionaries[i] = metadata[i]->decompressionDictionary();
       });
     }
     threads.clear();
@@ -1745,7 +1745,7 @@ TEST_F(StoredFieldsTest, storedMetadataCacheSharedAndAccounted) {
     EXPECT_EQ(1u, stats.entries);
     EXPECT_EQ(field->allocatedBytes(), stats.entryBytes);
     EXPECT_EQ(0u, stats.openedPages);
-    EXPECT_EQ(2u, stats.openedEntries);
+    EXPECT_EQ(3u, stats.openedEntries); // Names, dictionary backing, and prepared decoder.
     EXPECT_GT(stats.openedEntryBytes, metadata[0]->allocatedBytes() + dictionaries[0]->allocatedBytes());
     EXPECT_GT(stats.bytes, stats.entryBytes + stats.openedEntryBytes);
     EXPECT_EQ(before + stats.entryBytes, fieldMetadataMemory.entryBytes.load());
