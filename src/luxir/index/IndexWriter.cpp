@@ -13,6 +13,8 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_group.h>
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/api/padded_input.h"
 #include "luxir/store/OutputStream.h"
@@ -3715,6 +3717,8 @@ struct IndexWriter::SegmentDeletes {
 // Files with free views issue nothing. A failed batch is logged and the parts
 // it left unheld are acquired on use.
 uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
   std::atomic<uint64_t> applications = 0;
   // Apply deletes to segments in parallel.  Each task writes new liveDocs
   // filenames into its own segment's unsyncedFiles (single owner per task, no
@@ -3743,7 +3747,10 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
     if (work.empty()) return;
     // A core open or filter retry can block. Keep each segment in its own task.
     const oneapi::tbb::simple_partitioner perSegment;
-    oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) { prepareDeletes(work[i]); }, perSegment);
+    oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
+      ReadScopeBinding binding(&reads.scope);
+      prepareDeletes(work[i]);
+    }, perSegment);
 
     auto round = [&](const char* name, auto issue) {
       AcquireJoin join;
@@ -3763,6 +3770,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
       }
     });
     oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
+      ReadScopeBinding binding(&reads.scope);
       auto& target = work[i];
       if (!target.field) return;
       // The id filter proves most absent ids absent: those skip the dictionary,
@@ -3789,7 +3797,8 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
 
     oneapi::tbb::task_group tg;
     for (const auto& target : work) {
-      if (target.lookup) tg.run([this, &target, &applications] {
+      if (target.lookup) tg.run([this, &target, &applications, readScope = &reads.scope] {
+        ReadScopeBinding binding(readScope);
         applications.fetch_add(applyDeletes(target), std::memory_order_relaxed);
       });
     }
@@ -3880,7 +3889,9 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
     newDeletesCount.fetch_add(cleared, std::memory_order_relaxed);
     hits.clear();
   };
+  auto* readScope = currentReadScope;
   auto apply = [&](SortedDeletes::EntrySpan span) {
+    ReadScopeBinding binding(readScope);
     auto guard = MemPool::threadLocalPoolGuard();
     TermsEnum termsEnum(guard.pool(), reader, *target.field);
     std::vector<DeleteCandidate> hits;

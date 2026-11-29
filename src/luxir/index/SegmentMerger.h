@@ -3,6 +3,8 @@
 
 #pragma once
 #include "luxir/reader/SegmentCore.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/reader/OwnershipShape.h"
 #include <map>
 #include <set>
@@ -565,6 +567,7 @@ class SegmentMerger {
       mutable BatchAdmission admission;
 
       void operator()() const {
+        ReadScopeBinding binding(&driver->merger.reads.scope);
         batch.body(*driver, batch, admission);
         Signal::emit("segmentMergeBody");
         admission.completeAndAdmit();
@@ -580,6 +583,7 @@ class SegmentMerger {
   };
 
   std::span<const std::shared_ptr<SegmentCore>> cores;
+  OperationReadScope reads;  // Covers prepared readers retained by follow-on partition batches.
   IndexRamBudget::Guard rowMapsRam;
   Space root;
   std::vector<std::unique_ptr<Space>> children;
@@ -648,6 +652,7 @@ public:
   }
 
   void merge() {
+    ReadScopeBinding binding(&reads.scope);
     auto guard = MemPool::threadLocalPoolGuard();
     prepareSpace(root);
     // Set maxDoc to total number of live documents

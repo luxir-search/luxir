@@ -7,6 +7,7 @@
 #include "luxir/api/padded_input.h"
 
 #include "SearchEngine.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/server/CommitWaits.h"
 #include "ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
@@ -19,6 +20,7 @@ const SearchConfig& SearchEngine::searchConfig() const {
 }
 
 RootOp* SearchEngine::prepare(SearchRequest& req) {
+  Signal::emit("searchPrepare", &req);
   if (!req.timeZone) throw RequestError(req.timeZoneError);
   if (req.maxParallel > 1 || req.maxParallel < -2) {
     throw RequestError(
@@ -54,6 +56,7 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
   req->maxParallel = proto.max_parallel;
   req->tenant = std::move(tenant);
   req->resolvedFields = &notes;
+  ReadScopeBinding binding(&req->readScope);
   prepare(*req);
   return notes;
 }
@@ -61,6 +64,7 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
 Metrics& SearchEngine::metrics() const { return *node.metrics; }
 
 void SearchEngine::submitBody(SearchRequest& req) {
+  ReadScopeBinding binding(&req.readScope);
   MetricScope execution(*node.metrics, metricActivity(MetricStage::SEARCH_EXECUTION));
   LoadScope load(LoadKind::REQUEST);
   std::optional<FanoutCreditScope> credit;
@@ -138,9 +142,10 @@ void SearchEngine::submitBody(SearchRequest& req) {
   // Send back the final response - or, if a flow-controlled emitter is still
   // paused with batches to produce, hand off: the last stream to end sends it.
   // Do not access req after this point as it may be asynchronously deleted.
-  // The request scope is stack-owned; emitters retain only configuration.
+  // The fan-out scope is stack-owned; the read scope belongs to the request.
   req.tg = nullptr;
   execution.finish();
+  binding.restore();
   req.bodyDone();
 }
 

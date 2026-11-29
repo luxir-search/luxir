@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "test/StorageTestUtils.h"
 #include "luxir/reader/FieldCursor.h"
@@ -434,6 +435,7 @@ int64_t countScoredFuzzyMatches(IndexReader& reader, std::string_view q) {
 } // namespace
 
 static void BM_TermSeekExact_hit(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   MemPool pool;
@@ -459,6 +461,7 @@ static void BM_TermSeekExact_hit(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermSeekExact_miss(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   MemPool pool;
@@ -482,6 +485,7 @@ static void BM_TermSeekExact_miss(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermSeekCeil_jump(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   MemPool pool;
@@ -507,6 +511,7 @@ static void BM_TermSeekCeil_jump(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermStats_dict(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   IndexReader& reader = corpus->statsReader();
@@ -535,6 +540,7 @@ static void BM_TermStats_dict(benchmark::State& state, TermSource source) {
 }
 
 static void BM_TermStats_postings(benchmark::State& state, TermSource source) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   IndexReader& reader = corpus->statsReader();
@@ -579,6 +585,7 @@ static void BM_TermStats_postings(benchmark::State& state, TermSource source) {
 // This is the smart-seek enum's end-to-end cost, which seekBlock is only one
 // component of.
 static void BM_FuzzyEnum(benchmark::State& state, TermSource source, int maxEdits) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(source);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
 
@@ -617,6 +624,7 @@ static void BM_FuzzyEnum(benchmark::State& state, TermSource source, int maxEdit
 }
 
 static void BM_FuzzyTopK(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   auto corpus = getTermSeekCorpus(TermSource::WORDS);
   if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
   IndexReader& reader = corpus->statsReader();
@@ -712,6 +720,7 @@ LUXIR_BENCHMARK(BM_FuzzyTopK);
 //
 
 static void BM_TermFind(benchmark::State& state, uint64_t maxId, int hitPercent) {
+  luxir::test::TestReadScope reads;
   int nPosPerDoc=1;
   // int nTerms=1000000;
   int nTerms=1000000;

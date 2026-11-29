@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include <benchmark/benchmark.h>
 
@@ -312,6 +313,7 @@ uint32_t firstLeafEarlyCount(PointsReader &points) {
 
 void BM_PointsMaterialize(benchmark::State &state, PointShape shape,
                           PointsWriter::Options options) {
+  luxir::test::TestReadScope reads;
   int32_t windowPermille = (int32_t)state.range(0);
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf, windowPermille))
     return;
@@ -359,6 +361,7 @@ void BM_PointsMaterialize(benchmark::State &state, PointShape shape,
 void BM_PointsBounds(benchmark::State &state, PointShape shape,
                      PointsWriter::Options options, FenceArm arm,
                      bool reportEarly) {
+  luxir::test::TestReadScope reads;
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf))
     return;
 
@@ -391,6 +394,7 @@ void BM_PointsBounds(benchmark::State &state, PointShape shape,
 
 void BM_PointsSize(benchmark::State &state, PointShape shape,
                    PointsWriter::Options options) {
+  luxir::test::TestReadScope reads;
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf))
     return;
 

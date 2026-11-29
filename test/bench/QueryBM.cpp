@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <algorithm>
 #include <charconv>
 #include <latch>
@@ -156,6 +157,7 @@ void buildBenchIndex(CollectionHelper& helper, int64_t nDocs, std::span<const in
 }
 
 static void BM_QueryBuildIndex(benchmark::State& state, int64_t nDocs, std::string_view shape) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
 
   if (luxir::unit_tests) {
@@ -225,6 +227,7 @@ int64_t scanIntCol(std::string_view field, IndexReader& reader) {
 // TODO: optionally go through grpc for searching to see how much overhead that adds.
 //
 static void BM_Query(benchmark::State& state, int64_t nDocs, std::string_view shape, std::string_view qfield, std::string_view sfield, bool para) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
 
   std::vector<std::string_view> sortFields;
@@ -338,6 +341,7 @@ static void BM_Query(benchmark::State& state, int64_t nDocs, std::string_view sh
 // the collector -- dominates, making the skip-data before/after visible.
 static void BM_QueryConj(benchmark::State& state, int64_t nDocs, std::string_view shape,
                          std::string_view field1, std::string_view field2, bool para) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
 
   if (luxir::unit_tests) {

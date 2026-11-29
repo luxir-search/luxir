@@ -22,6 +22,7 @@
 #include "luxir/index/CommitSnapshot.h"
 #include "FilterCache.h"
 #include "RequestMemTracker.h"
+#include "luxir/store/ReadScope.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ExecutionWarnings.h"
 #include "luxir/query/MultiTermBudget.h"
@@ -81,6 +82,14 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   // INACTIVE permits standalone query planning before any op tree is parsed.
   Stage stage = Stage::INACTIVE;
 
+  class ReadPins final : public PinAccount {
+    RequestMemTracker& tracker;
+  public:
+    explicit ReadPins(RequestMemTracker& tracker) : tracker(tracker) {}
+    void charge(uint64_t bytes) override;
+    void release(uint64_t bytes) noexcept override;
+  };
+
   struct ScopedState {
     std::shared_ptr<IndexReader> reader;
     std::shared_ptr<FilterCache::UseRegistry> uses;
@@ -120,6 +129,10 @@ public:
   const ReqProto& proto;            // borrowed non-owning view over the request bytes
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
+private:
+  ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
+public:
+  ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
   // cache disabled: duplicate filters in separate operation trees share the
   // same borrowed or owned raw value and request-composed sets (admission also

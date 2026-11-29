@@ -117,6 +117,13 @@ void SearchRequest::recordPrunedSegment(ExecutionProfileRun*& run, IndexReader::
   piece.complete = true;
 }
 
+void SearchRequest::ReadPins::charge(uint64_t bytes) {
+  if (bytes > SIZE_MAX) tracker.chargeOverflow("storage pins", "read scope");
+  tracker.charge((size_t)bytes, "storage pins", "read scope");
+}
+
+void SearchRequest::ReadPins::release(uint64_t bytes) noexcept { tracker.release((size_t)bytes); }
+
 SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
                              google::protobuf::Arena& arena,
                              std::chrono::steady_clock::time_point startTime)
@@ -130,7 +137,9 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
           .maxPostings = searchConfig.multiterm_max_postings,
       }),
       pruning(std::make_shared<QueryPruning>()),
-      proto(proto), arena(arena), dateMathNowEpochMillis(
+      proto(proto), arena(arena), readPins(memoryTracker),
+      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
+      dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),
       timeZone(resolveTimeZone(proto.time_zone)) {

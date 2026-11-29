@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <cstdlib>
 
 #include "bench/luxir_bench.h"
@@ -107,6 +108,7 @@ enum class Consumer { COUNT, MATCH, TOP, MAND_OPT, MAX_SCORE, NARROW_MANY };
 void rangeFilterBench(benchmark::State& state, const char* lead,
                       const char* field, int32_t percent, Consumer consumer,
                       const char* tail, int32_t valueCount) {
+  luxir::test::TestReadScope reads;
   RangeFilterIndex index;
   int64_t hi = (int64_t)(valueCount == 0 ? index.size : valueCount) * percent / 100 - 1;
   int64_t lo = 0;
@@ -211,6 +213,7 @@ void rangeFilterBench(benchmark::State& state, const char* lead,
 }
 
 void rangeFilterSortBench(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   RangeFilterIndex index;
   auto run = [&] {
     auto req = localReq(index.helper.getSearchEngine());

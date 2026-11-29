@@ -12,6 +12,7 @@
 #include <thread>
 #include <typeinfo>
 #include "LuxirTest.h"
+#include "TestReadScope.h"
 #include "GrpcLuxirTest.h"
 #include "StrictStorage.h"
 #include "luxir/index/IndexWriter.h"
@@ -153,6 +154,7 @@ void LuxirTest::clearCollection(std::string_view collectionName) {
 }
 
 class LuxirTestListener : public testing::EmptyTestEventListener {
+  std::optional<test::TestReadScope> reads;  // Lives from before fixture construction through fixture destruction.
   uint64_t suiteHash;
   uint64_t rng_seed;
 
@@ -163,6 +165,7 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
   }
 
   void OnTestStart(const testing::TestInfo &test_info) override {
+    reads.emplace();
     // std::cout << "STARTING TEST " << test_info.name() << std::endl;
     // Listeners must be purged before forcing leftover graph work to completion.
     luxir::Signal::clear();
@@ -194,6 +197,7 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
     unused(test_info);
     // std::cout << "ENDING TEST " << test_info.name() << std::endl;
     assert(MemPool::sanityCheck());
+    reads.reset();
   }
 };
 

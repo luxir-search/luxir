@@ -6,6 +6,7 @@
 // /var/tmp), and before every iteration a fixed subset of
 // the column's pages is evicted with MADV_PAGEOUT, which needs no root.
 
+#include "test/TestReadScope.h"
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -225,6 +226,7 @@ long processMajorFaults() {
 // (0/1), domain (0 = none, -1 = 1% deleted docs, k in 1..999 = a clustered
 // filter on k per mille of the docs, 1000 + k = a scattered one).
 void BM_VectorColdColumn(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) {
     state.SkipWithMessage("measurement-only");
     return;

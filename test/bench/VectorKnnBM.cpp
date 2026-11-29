@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -293,6 +294,7 @@ bool fingerprint(LocalReq& req, uint64_t& fp, std::string& error) {
 
 void BM_VectorKnn(benchmark::State& state, bool multiValued, bool faissAux,
                   bool skew = false) {
+  luxir::test::TestReadScope reads;
   ForceIvfGuard forceIvf;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(240)
@@ -352,6 +354,7 @@ void BM_VectorKnn(benchmark::State& state, bool multiValued, bool faissAux,
 // arm: 0 = sequential ranks, 1 = domain members. Corpus reuse keeps the
 // small unit-test sweep cheap and avoids rebuilding between paired arms.
 void BM_VectorKnnFlatDomain(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int shape = (int)state.range(0), basisPoints = (int)state.range(1), arm = (int)state.range(2);
   int nDocs = luxir::unit_tests ? 240 : 200'000;
   int dims = luxir::unit_tests ? 8 : 128;
@@ -566,6 +569,7 @@ void forceIvfBenchmark(benchmark::Benchmark* bench) {
 
 void BM_VectorKnnRecallBody(benchmark::State& state, bool parallelExec,
                             bool exact = false, bool groups = false) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests && state.threads() > 4) {
     state.SkipWithMessage("reduced vector unit-test thread sweep");
     return;
@@ -711,6 +715,7 @@ void BM_VectorKnnRecallBody(benchmark::State& state, bool parallelExec,
 }
 
 void BM_VectorKnnRecall(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/false);
 }
 
@@ -719,6 +724,7 @@ void BM_VectorKnnRecall(benchmark::State& state) {
 // Compare against BM_VectorKnnRecall (serial execution of the same work) for
 // the latency win; recall is identical by construction.
 void BM_VectorKnnRecallParallel(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/true);
 }
 
@@ -727,6 +733,7 @@ void BM_VectorKnnRecallParallel(benchmark::State& state) {
 // as a separate function so the thread sweep does not multiply the full
 // (nprobe, refine, k) grid.
 void BM_VectorKnnRecallThreads(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/false);
 }
 
@@ -735,6 +742,7 @@ void BM_VectorKnnRecallThreads(benchmark::State& state) {
 // this run exists to confirm the scheduling overhead does not SUBTRACT
 // from it relative to BM_VectorKnnRecallThreads.
 void BM_VectorKnnRecallThreadsParallel(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/true);
 }
 
@@ -744,6 +752,7 @@ void BM_VectorKnnRecallThreadsParallel(benchmark::State& state) {
 // reported as a counter for context.  Fixed iteration count: each iteration
 // is a full rebuild, so let it be expensive but bounded.
 void BM_VectorIvfBuild(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(240)
       : state.range(1);
@@ -801,6 +810,7 @@ void BM_VectorIvfBuild(benchmark::State& state) {
 }
 
 void BM_VectorIvfIncrementalBuild(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   bool aboveThresholdFlush = state.range(0) != 0;
   int32_t dims = luxir::unit_tests ? 16 : 64;
   int32_t nClusters = luxir::unit_tests ? 8 : 100;
@@ -888,6 +898,7 @@ void BM_VectorIvfIncrementalBuild(benchmark::State& state) {
 // nearly all their signs), and the serial exact-scan latency (rate = QPS on one
 // thread).
 void BM_VectorEncodingExact(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   auto encoding = (api::VectorEncoding)state.range(0);
   auto metric = (api::VectorMetric)state.range(1);
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(240) : 50'000;
@@ -1144,6 +1155,7 @@ struct FilteredVectorCorpus {
 };
 
 void BM_VectorKnnFiltered(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   static std::optional<FilteredVectorCorpus> corpus;
   if (!corpus) corpus.emplace();
   auto& data = *corpus;
@@ -1311,6 +1323,7 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
 }
 
 void BM_VectorAnnDataset(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   ForceIvfGuard forceIvf;
   SearchOverridesGuard savedKernel(KnnQuery::forceFaissRaBitQ);
   KnnQuery::forceFaissRaBitQ = std::getenv("LUXIR_FORCE_FAISS_RABITQ") != nullptr;

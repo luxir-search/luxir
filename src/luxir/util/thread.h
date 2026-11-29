@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <vector>
 #include "TaskWork.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "LoadSignal.h"
 #include "luxir_util.h"
 #include <pthread.h>
@@ -85,10 +86,12 @@ public:
 
   template <typename F>
   void enter(F&& f) {
+    auto* readScope = currentReadScope;
     if (!arena || currentArena == arena) {
-      std::forward<F>(f)();
+      withReadScope(readScope, std::forward<F>(f));
     } else {
-      arena->execute([&] {
+      arena->execute([&, readScope] {
+        ReadScopeBinding binding(readScope);
         auto previous = std::exchange(currentArena, arena);
         auto restore = scope_guard([&] { currentArena = previous; });
         std::forward<F>(f)();
@@ -109,7 +112,8 @@ public:
       // A scope can be reused after join (the stored-field fallback does so).
       // Shares can also spawn while the owner is joining, hence the atomic.
       joined.store(false, std::memory_order_relaxed);
-      group->run([f = std::forward<F>(f), taskArena = currentArena] {
+      group->run([f = std::forward<F>(f), taskArena = currentArena, readScope = currentReadScope] {
+        ReadScopeBinding binding(readScope);
         auto previous = std::exchange(currentArena, taskArena);
         auto restore = scope_guard([&] { currentArena = previous; });
         f();
@@ -160,10 +164,22 @@ public:
   }
 };
 
+template<class MakeTask>
+auto makeFanoutTask(ReadScope* scope, MakeTask& makeTask, size_t i) {
+  return withReadScope(scope, [&] { return makeTask(i); });
+}
+
+template<class MakeTask>
+void runFanoutTask(ReadScope* scope, MakeTask& makeTask, size_t i) {
+  auto task = makeFanoutTask(scope, makeTask, i);
+  withReadScope(scope, task);
+}
+
 // Construct owned children on the caller before handing the share to TBB.
 template <typename MakeTask>
 void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
                         uint64_t estimatedNs, MakeTask& makeTask) {
+  auto* readScope = currentReadScope;
   using Task = std::decay_t<std::invoke_result_t<MakeTask&, size_t>>;
   auto publish = [&](auto task) {
     tg->spawn([task = std::move(task), publishedNs = TaskClock{}(),
@@ -175,15 +191,15 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
     });
   };
   if (begin + 1 == end) {
-    publish(makeTask(begin));
+    publish(makeFanoutTask(readScope, makeTask, begin));
   } else {
     std::vector<Task> tasks;
     tasks.reserve(end - begin);
-    for (size_t i = begin; i < end; i++) tasks.push_back(makeTask(i));
-    publish([tasks = std::move(tasks), tg] {
+    for (size_t i = begin; i < end; i++) tasks.push_back(makeFanoutTask(readScope, makeTask, i));
+    publish([tasks = std::move(tasks), tg, readScope] {
       for (size_t i = tasks.size(); i-- > 0;) {
         if (tg->canceled()) break;
-        tasks[i]();
+        withReadScope(readScope, tasks[i]);
       }
     });
   }
@@ -224,30 +240,31 @@ inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
 template <typename SizeOf, typename MakeTask>
 size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
                          SizeOf&& sizeOf, MakeTask&& makeTask) {
+  auto* readScope = currentReadScope;
   if (!tg) {
-    for (size_t i = 0; i < n; i++) makeTask(i)();
+    for (size_t i = 0; i < n; i++) detail::runFanoutTask(readScope, makeTask, i);
     return 0;
   }
   if (n < 2) {
-    if (n) makeTask(0)();
+    if (n) detail::runFanoutTask(readScope, makeTask, 0);
     return 0;
   }
   if (tg->publishesEvery()) {
     tg->enter([&] {
       for (size_t i = 0; i + 1 < n; i++) detail::publishFanoutShare(tg, i, i + 1, 0, makeTask);
     });
-    makeTask(n - 1)();
+    detail::runFanoutTask(readScope, makeTask, n - 1);
     return n - 1;
   }
   uint64_t grain = tg->grainNs();
   if (grain == FANOUT_GRAIN_NEVER) {
-    for (size_t i = 0; i < n; i++) makeTask(i)();
+    for (size_t i = 0; i < n; i++) detail::runFanoutTask(readScope, makeTask, i);
     return 0;
   }
   if (n == 2 || kind == FanoutKind::SERIAL) {
     for (size_t i = n; i-- > 0;) {
       if (tg->canceled()) break;
-      makeTask(i)();
+      detail::runFanoutTask(readScope, makeTask, i);
     }
     return 0;
   }
@@ -263,7 +280,7 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
   boost::container::small_vector<TaskWork, 16> costs;
   while (begin < end) {
     if (tg->canceled()) break;
-    makeTask(--end)();
+    detail::runFanoutTask(readScope, makeTask, --end);
     ++ran;
     // Two children left is the last point a share can be published, so it is
     // always checked.
@@ -282,7 +299,7 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
     if (creditElapsed < grain) continue;
     if (sizes.empty()) {
       sizes.reserve(n);
-      for (size_t i = 0; i < n; i++) sizes.push_back(sizeOf(i));
+      for (size_t i = 0; i < n; i++) sizes.push_back(withReadScope(readScope, [&] { return sizeOf(i); }));
     }
     __uint128_t units = 0;
     for (size_t i = end; i < from; i++) units += sizes[i].units;
@@ -342,14 +359,15 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
 /// Unsized sites publish only under EVERY; all others run forward.
 template <typename MakeTask>
 size_t task_group_fanout(FanoutScope* tg, size_t n, MakeTask&& makeTask) {
+  auto* readScope = currentReadScope;
   if (!tg || n < 2 || !tg->publishesEvery()) {
-    for (size_t i = 0; i < n; i++) makeTask(i)();
+    for (size_t i = 0; i < n; i++) detail::runFanoutTask(readScope, makeTask, i);
     return 0;
   }
   tg->enter([&] {
     for (size_t i = 0; i + 1 < n; i++) detail::publishFanoutShare(tg, i, i + 1, 0, makeTask);
   });
-  makeTask(n - 1)();
+  detail::runFanoutTask(readScope, makeTask, n - 1);
   return n - 1;
 }
 
@@ -388,7 +406,7 @@ public:
 // A simple (but heavyweight) class like a latch so that one can block waiting on an async action to complete.
 // When this class waits, it enters the TBB work stealing loop.
 class BlockerAsyncNode {
-  using node_t = tbb::flow::async_node<void*, void*>;
+  using node_t = tbb::flow::async_node<ReadScope*, void*>;
   using gateway_t = node_t::gateway_type;
   tbb::flow::graph g;
   std::function<void()> action;
@@ -400,7 +418,8 @@ class BlockerAsyncNode {
 public:
   BlockerAsyncNode(std::function<void()> action) :
           action(std::move(action)),
-          asyncNode(g, tbb::flow::unlimited, [this](void* input, gateway_t& gateway) {
+          asyncNode(g, tbb::flow::unlimited, [this](ReadScope* scope, gateway_t& gateway) {
+            ReadScopeBinding binding(scope);
             gateway.reserve_wait(); // notifies flow graph that async work has been submitted.  Do this first to avoid race conditions.
             this->action(); // do our action after so there is no possibility of notify() being called first!
           } )
@@ -409,7 +428,7 @@ public:
 
   // call this to kick off the async work and then wait for someone to call notify()
   void wait() {
-    asyncNode.try_put(nullptr);
+    asyncNode.try_put(currentReadScope);
     g.wait_for_all();  // this "blocks" (but enters TBB work stealing loop)
   }
 

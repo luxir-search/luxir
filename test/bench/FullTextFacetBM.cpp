@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "test/StorageTestUtils.h"
 #include <algorithm>
 #include <array>
@@ -1025,6 +1026,7 @@ void buildFullTextBenchIndex(CollectionHelper& helper, int64_t nDocs, std::span<
 //
 static void BM_FullTextFacet(benchmark::State& state, int64_t nDocs, std::string_view shape,
                              std::string_view qterm, bool para) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
 
   if (luxir::unit_tests) {
@@ -1108,6 +1110,7 @@ static void BM_FullTextFacet(benchmark::State& state, int64_t nDocs, std::string
 //
 static void BM_FullTextScoreTopK(benchmark::State& state, int64_t nDocs, std::string_view shape,
                                  std::string_view qterm, bool skip) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
   constexpr int32_t topK = 100;
 
@@ -1167,6 +1170,7 @@ static void BM_FullTextScoreTopKDisjunction(benchmark::State& state, int64_t nDo
                                             std::string_view commonTerm,
                                             std::string_view rareTerm,
                                             bool skip, bool disMax = false) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
   constexpr int32_t topK = 100;
 
@@ -1227,6 +1231,7 @@ static void BM_FullTextScoreTopKDisjunction(benchmark::State& state, int64_t nDo
 //
 static void BM_FullTextScoreTopKDisjunctionClustered(benchmark::State& state,
                                                      DisjunctionMaxScoreMode mode) {
+  luxir::test::TestReadScope reads;
   int64_t clusteredDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
       : 1'000'000;
@@ -1294,6 +1299,7 @@ static bool ensureDisMaxMultiFieldIndex(CollectionHelper& helper, int64_t nDocs)
 // Plain summing disjunctions: collectTopK drives the pull scorer with a rising
 // floor, including its essential/non-essential split and candidate probes.
 static void BM_FullTextScoreTopKPullOr(benchmark::State& state, int clauses) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 10;
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2'000) : 500'000;
   CollectionHelper helper("dismax_multifield_bm");
@@ -1354,6 +1360,7 @@ static void BM_FullTextScoreTopKPullOr(benchmark::State& state, int clauses) {
 //
 static void BM_DisMaxMultiField(benchmark::State& state, float tie, bool forward,
                                 bool headTerms = false, bool singleTerm = false) {
+  luxir::test::TestReadScope reads;
   using DisMaxScorer = BooleanQuery::MaxScoreDisjunctionScorerT<true>;
   constexpr int32_t topK = 10;
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2'000) : 500'000;
@@ -1524,6 +1531,7 @@ static std::string clauseFloorRoute(Query::Scorer* scorer, int64_t& visits) {
 
 static void BM_ClauseFloorForwarding(benchmark::State& state, ClauseFloorQuery shape,
                                      bool forward, bool bulk = false) {
+  luxir::test::TestReadScope reads;
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2'000) : 500'000;
   CollectionHelper helper("dismax_multifield_bm");
   ensureDisMaxMultiFieldIndex(helper, nDocs);
@@ -1602,6 +1610,7 @@ static void BM_ClauseFloorForwarding(benchmark::State& state, ClauseFloorQuery s
 //
 static void BM_FullTextScoreTopKCrossSegmentAccumulator(benchmark::State& state,
                                                         CrossSegmentAccumulatorMode mode) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   std::vector<int32_t> docsPerSeg;
   if (luxir::unit_tests) {
@@ -1667,6 +1676,7 @@ static void BM_FullTextScoreTopKCrossSegmentAccumulator(benchmark::State& state,
 // driving once the top-k threshold rises.
 //
 static void BM_FullTextScoreTopKMsmWand(benchmark::State& state, MsmWandMode mode) {
+  luxir::test::TestReadScope reads;
   int64_t msmDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
       : 1'000'003;
@@ -1722,6 +1732,7 @@ static void BM_FullTextScoreTopKMsmWand(benchmark::State& state, MsmWandMode mod
 // have similar norms, so per-block minNorm should be a useful pruning bound.
 //
 static void BM_FullTextScoreTopKClustered(benchmark::State& state, bool skip) {
+  luxir::test::TestReadScope reads;
   int64_t clusteredDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(1'000)
       : 1'000'000;
@@ -1771,6 +1782,7 @@ static void BM_FullTextScoreTopKClustered(benchmark::State& state, bool skip) {
 //
 static void BM_FullTextScoreTopKMultiTermFrontier(benchmark::State& state,
                                                   FrontierBoundMode mode, bool zipf) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
@@ -1856,6 +1868,7 @@ enum class SkipQueryClass {
 static void BM_SkipEffectiveness(benchmark::State& state,
                                  SkipQueryClass queryClass,
                                  int32_t topK, bool useFrontier) {
+  luxir::test::TestReadScope reads;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
       : 1'000'000;
@@ -2044,6 +2057,7 @@ static ScoreTopKResult exhaustiveTermLadder(IndexReader& reader,
 static void BM_TermLadder(benchmark::State& state, int64_t nDocs, std::string_view shape,
                           LadderOp op, int32_t rungs, int32_t topK, int64_t countLimit,
                           LadderCache cacheMode = LadderCache::Default) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;
   std::vector<int32_t> docsPerSeg;
   if (luxir::unit_tests) {
@@ -2131,6 +2145,7 @@ static void BM_FullTextScoreTopKBulkDisjunction(benchmark::State& state,
                                                 BulkDisjunctionCorpus corpus, bool useBulk,
                                                 int32_t domainStep,
                                                 bool domainArray) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(1'000)
@@ -2218,6 +2233,7 @@ LUXIR_NOINLINE static int64_t observeResultFp(const ScoreTopKResult& r) {
 }
 
 static void BM_FullTextScoreTopKPhraseFilterConjunction(benchmark::State& state, bool twoPhase) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   constexpr int32_t filterStep = 64;
   constexpr int32_t adjacencyStep = 8;
@@ -2299,6 +2315,7 @@ static void BM_FullTextScoreTopKPhraseFilterConjunction(benchmark::State& state,
 static void BM_FullTextScoreTopKFrontierBounds(benchmark::State& state,
                                                FrontierCorpus corpus,
                                                FrontierBoundMode mode) {
+  luxir::test::TestReadScope reads;
   int64_t corpusDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(1'000)
       : 1'000'000;
