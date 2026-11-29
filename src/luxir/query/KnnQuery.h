@@ -375,11 +375,13 @@ public:
     return have > 0 ? covered * (need / have) * tuning.breadthHeadroom : covered * tuning.breadthGrowth;
   }
 
-  // Test observability: counts widen rounds that actually spawned parallel
-  // scan tasks.  Lets tests assert that parallel mode propagates to nested
+  // Test observability: counts widen rounds that published scan units to
+  // other threads.  Lets tests assert that parallel mode propagates to nested
   // query positions (e.g. kNN inside a boolean clause), which is otherwise
   // invisible because results are identical either way.
   static inline std::atomic<int64_t> parallelScanRoundsForTests{0};
+  // Same for terminal rescore stages that published a candidate bucket.
+  static inline std::atomic<int64_t> parallelRescoreStagesForTests{0};
 
   // Test observability: rank-space liveness bitmap builds (cache misses).
   // Lets tests assert the per-liveGen cache reuses across queries and
@@ -3200,14 +3202,16 @@ public:
           // A new cut is a fresh epoch, including DEPTH rounds that exclude
           // the banked hits. Carrying their previous floor would starve it.
           BoundedScanCut<Groups, Owned> cut(request.candidates, groupPlan, groupV2d, request.perKey);
-          bool spawnTasks = fanout && fanout->publishesEvery() && units.size() > 1;
-          if (spawnTasks) parallelScanRoundsForTests.fetch_add(1, std::memory_order_relaxed);
           std::vector<VectorSearchWork> work(units.size());
           FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-          task_group_fanout(spawnTasks ? &runner : nullptr, units.size(), [&](size_t i) {
-            return [&, i]() { work[i] = scanUnit(units[i], request, cut); };
-          });
+          // Units are unranked and share only the cut's floor, which any
+          // order reaches with identical final hits: exhaustive, sized by the
+          // live vectors each unit scans (one field, so dims cancel out).
+          size_t published = task_group_fanout(fanout ? &runner : nullptr, units.size(), FanoutKind::EXHAUSTIVE,
+              [&](size_t i) { return FanoutSize{(uint64_t)std::max<int64_t>(1, units[i].live), 0}; },
+              [&](size_t i) { return [&, i]() { work[i] = scanUnit(units[i], request, cut); }; });
           runner.join();
+          if (published) parallelScanRoundsForTests.fetch_add(1, std::memory_order_relaxed);
           merged = cut.take();
           for (size_t i = 0; i < units.size(); i++) {
             if (i == 0 || units[i].slotOrd != units[i - 1].slotOrd) {
@@ -3607,16 +3611,22 @@ private:
         };
       };
       std::pmr::vector<size_t> tasks(resource), local(resource);
+      // EVERY publishes each bucket above the candidate grain; adaptive sizes
+      // every bucket by its candidates and publishes only what its measured
+      // time earns. Buckets only share per-unit exact maxima, so any order
+      // scores the same candidates exactly.
       for (size_t i = 0; i < buckets.size(); i++) {
-        if (fanout && fanout->publishesEvery() && ((int64_t)(buckets[i].second - buckets[i].first) >= rescoreTaskGrainCandidates
+        if (fanout && (!fanout->publishesEvery() || (int64_t)(buckets[i].second - buckets[i].first) >= rescoreTaskGrainCandidates
                          || i + 1 == buckets.size())) tasks.push_back(i);
         else local.push_back(i);
       }
       FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-      task_group_fanout(tasks.size() > 1 ? &runner : nullptr, tasks.size(),
-                       [&](size_t i) { return readBucket(tasks[i]); });
+      size_t published = task_group_fanout(fanout ? &runner : nullptr, tasks.size(), FanoutKind::EXHAUSTIVE,
+          [&](size_t i) { return FanoutSize{std::max<uint64_t>(1, buckets[tasks[i]].second - buckets[tasks[i]].first), 0}; },
+          [&](size_t i) { return readBucket(tasks[i]); });
       for (size_t i : local) readBucket(i)();
       runner.join();
+      if (published) parallelRescoreStagesForTests.fetch_add(1, std::memory_order_relaxed);
       for (size_t i = 0; i < buckets.size(); i++) {
         int32_t segOrd = records[selected[buckets[i].first]].hit.segOrd;
         auto& work = workBySeg[(size_t)segOrd];

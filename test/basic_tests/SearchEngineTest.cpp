@@ -8488,8 +8488,8 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
   };
   struct Case { std::string_view body; bool adaptive; size_t docs; std::vector<std::string_view> shows; };
   // count_limit 0 keeps score-ranked lists on the shared-bound (PRUNED) path,
-  // independent of the filter cache. Exact counts, field sorts, collapse and
-  // kNN stay serial under 0.
+  // independent of the filter cache. Exact counts, field sorts and collapse
+  // stay serial under 0; kNN scan units fan out.
   FanoutLoadGuard load;
   FanoutGrainGuard grain(1);
   for (const Case& c : std::initializer_list<Case>{
@@ -8506,7 +8506,7 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
       {R"j({"query":"body_w:alpha","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", false, 15, {"\"found\":240"}},
       {R"j({"query":"n_i:[30 TO 350]","sort":"n_i desc","count_limit":-1,"fields":["id","n_i"],"limit":15})j", false, 15, {"\"found\":321"}},
       {R"j({"query":"body_w:gamma","collapse":"key_s","sort":"n_i asc","count_limit":-1,"fields":["id"],"limit":8})j", false, 8, {"\"found\":"}},
-      {R"j({"query":{"knn":{"field":"v_v","query":[3,4],"k":12}},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":12})j", false, 12, {"_score_"}}}) {
+      {R"j({"query":{"knn":{"field":"v_v","query":[3,4],"k":12}},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":12})j", true, 12, {"_score_"}}}) {
     SCOPED_TRACE(c.body);
     auto serial = run(c.body, -2, c.docs);
     EXPECT_EQ(0, serial.spawns);
