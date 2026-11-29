@@ -119,6 +119,8 @@ class TermsEnum {
   int32_t runCount = 0;
   int64_t runLastTermOrd = -1;  // Last term ordinal in the current run.
   int32_t runEndBlockOrd = 0;  // one past the current run's last block ord
+  bool runDocsHeld = false;  // The selected run's docs stream has been acquired.
+  bool runPositionsHeld = false;  // The selected run's positions stream has been acquired.
   InputStream runDocs;
   InputStream runPositions;
 
@@ -175,7 +177,7 @@ public:
     selectRun(runs);
   }
 
-  // Parts a forward walk can hold, including the streams selected on run changes.
+  // Whole parts a postings walk may need, including streams acquired on demand.
   static void wholeReadParts(const DecodedFieldRecord& field, auto&& emit) {
     auto* terms = field.terms();
     if (!terms) return;
@@ -463,10 +465,12 @@ public:
         state.pulsedPos = (int32_t) pulsedValues[valueIndex + 1];
       }
     } else {
+      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, runDocsHeld);
       state.docIS = runDocs;
       state.docIS.seek(state.docsStart);
     }
     if (state.hasPositions && !inlinePosition) {
+      if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, runPositionsHeld);
       state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
       state.posIS = runPositions;
       state.posIS.seek(state.posStart);
@@ -720,6 +724,12 @@ protected:
     return {bytes.data(), bytes.data() + bytes.size()};
   }
 
+  // Keep first-use acquisition out of the inlined postings-state path.
+  [[gnu::noinline]] void acquireRunStream(InputStream& stream, field_parts::Slice part, bool& held) {
+    stream = part ? streamThrough(part) : InputStream();
+    held = true;
+  }
+
   // Kept out of line so switching runs adds nothing to the block decode path.
   [[gnu::noinline]] void reselectRunForBlock(int32_t blockOrd) {
     auto key = blockOrd + 1;
@@ -743,8 +753,8 @@ protected:
     bool hasNext = run + 1 != runs + runCount;
     runLastTermOrd = hasNext ? (run + 1)->firstTermOrd - 1 : totals.numTerms - 1;
     runEndBlockOrd = hasNext ? (run + 1)->firstBlockOrd : numTermBlocks;
-    runDocs = run->docs ? streamThrough(run->docs) : InputStream();
-    runPositions = run->positions ? streamThrough(run->positions) : InputStream();
+    runDocsHeld = false;
+    runPositionsHeld = false;
   }
 
   // Offset of a term block within termsIS. Blocks are contiguous across runs.

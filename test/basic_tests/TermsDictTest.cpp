@@ -32,14 +32,21 @@
 #include "luxir/schema/FieldType.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
+#include "test/DurableIndexInfo.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
+#include "test/StrictStorage.h"
 #include "test/TestIndex.h"
 
 using namespace luxir;
 using namespace luxir::test;
 
 namespace {
+
+bool acquiredPart(const StrictStorageCounters& counters, const SegmentCore& core, field_parts::Slice part) {
+  auto name = Postings::getIndexFileName(core.segmentName(), part.location.filenum());
+  return counters.fileStats(name).parts.contains({part.location.offset(), part.bytes});
+}
 
 void indexTerms(TestIndex& ti, TestField& field, const std::vector<std::string>& terms) {
   field.startIndexing();
@@ -577,6 +584,117 @@ TEST_F(TermsDictTest, AllDefaultMetadataRunsPreservePulsedMultiBlockPostings) {
     EXPECT_EQ(dictTtf, stats.ttf) << term.name;
   }
   EXPECT_FALSE(tenum.nextTerm());
+}
+
+TEST_F(TermsDictTest, PostingsStreamsAreAcquiredOnDemand) {
+  CollectionHelper ch("main");
+  ASSERT_TRUE(ch.indexAll({flatdoc("id", "a", "body_t", "solo repeat repeat common"),
+                           flatdoc("id", "b", "body_t", "common")}, UpdateMessage::COMMIT).success);
+  auto writer = ch.getIndexWriter();
+  auto durable = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(1u, durable->segments.size());
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counters, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(dir, durable->segments[0]);
+  const auto& field = *core->rootReader().fieldInfo("body_t");
+  const auto& run = field.terms()->runs[0];
+  ASSERT_TRUE(run.docs);
+  ASSERT_TRUE(run.positions);
+  auto expectStreams = [&](bool docs, bool positions) {
+    EXPECT_EQ(docs, acquiredPart(*counters, *core, run.docs));
+    EXPECT_EQ(positions, acquiredPart(*counters, *core, run.positions));
+  };
+  MemPool pool;
+  TermsEnum terms(pool, core->rootReader(), field);
+  expectStreams(false, false);
+  ASSERT_FALSE(terms.seek("missing"));
+  expectStreams(false, false);
+  ASSERT_TRUE(terms.seek("common"));
+  EXPECT_EQ(2, terms.docFreq());
+  EXPECT_EQ(2, terms.totalTermFreq());
+  auto [start, end] = terms.positionsExtent();
+  EXPECT_LT(start, end);
+  expectStreams(false, false);
+
+  ASSERT_TRUE(terms.seek("solo"));
+  auto single = terms.postingsState();
+  EXPECT_EQ(0, single.pulsedDoc);
+  DocsPosEnum singleDoc(single);
+  PosEnum singlePosition(singleDoc);
+  ASSERT_EQ(0, singleDoc.nextDoc());
+  singlePosition.startPositions();
+  EXPECT_EQ(0, singlePosition.nextPosition());
+  expectStreams(false, false);
+  ASSERT_TRUE(terms.seek("repeat"));
+  DocsPosEnum repeated(terms.postingsState());
+  PosEnum positions(repeated);
+  ASSERT_EQ(0, repeated.nextDoc());
+  EXPECT_EQ(2, repeated.termFreq());
+  positions.startPositions();
+  EXPECT_EQ(1, positions.nextPosition());
+  EXPECT_EQ(2, positions.nextPosition());
+  expectStreams(false, true);
+
+  ASSERT_TRUE(terms.seek("common"));
+  counters->failNextRounds(1);
+  EXPECT_THROW(terms.postingsState(), FileIOException);
+  expectStreams(false, true);
+  DocsPosEnum common(terms.postingsState());
+  EXPECT_EQ(0, common.nextDoc());
+  EXPECT_EQ(1, common.nextDoc());
+  EXPECT_EQ(DocsEnumMeta::END, common.nextDoc());
+  expectStreams(true, true);
+  auto submissions = counters->totalSubmissions();
+  terms.postingsState();
+  EXPECT_EQ(submissions, counters->totalSubmissions());
+}
+
+TEST_F(TermsDictTest, RunChangesLeavePostingsStreamsLazy) {
+  auto saved = TextWriter::setRunSplitBytesForTests(0);
+  auto restore = scope_guard([&] { TextWriter::setRunSplitBytesForTests(saved); });
+  std::string body;
+  for (int32_t i = 0; i < 2 * Postings::TERMS_BLOCK_SIZE + 3; i++) body += std::format("t{:03} ", i);
+  CollectionHelper ch("main");
+  ASSERT_TRUE(ch.indexAll({flatdoc("id", "a", "body_t", body), flatdoc("id", "b", "body_t", body)},
+                          UpdateMessage::COMMIT).success);
+  auto writer = ch.getIndexWriter();
+  auto durable = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(1u, durable->segments.size());
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counters, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(dir, durable->segments[0]);
+  const auto& field = *core->rootReader().fieldInfo("body_t");
+  ASSERT_EQ(3u, field.terms()->runs.size());
+  MemPool pool;
+  TermsEnum terms(pool, core->rootReader(), field);
+  int64_t count = 0;
+  while (terms.nextTerm()) {
+    EXPECT_EQ(2, terms.docFreq());
+    EXPECT_EQ(2, terms.totalTermFreq());
+    count++;
+  }
+  EXPECT_EQ(field.indexedTotals().numTerms, count);
+  TermsEnum::PostingsState first;
+  for (const auto& run : field.terms()->runs) {
+    SCOPED_TRACE(run.firstTermOrd);
+    terms.seekOrd(run.firstTermOrd);
+    EXPECT_EQ(2u, terms.docFreqBlock(run.firstTermOrd).docFreqs[0]);
+    EXPECT_FALSE(acquiredPart(*counters, *core, run.docs));
+    EXPECT_FALSE(acquiredPart(*counters, *core, run.positions));
+    auto state = terms.postingsState();
+    EXPECT_TRUE(acquiredPart(*counters, *core, run.docs));
+    EXPECT_TRUE(acquiredPart(*counters, *core, run.positions));
+    EXPECT_EQ(run.docs.bytes, (uint64_t) state.docIS.size());
+    EXPECT_EQ(run.positions.bytes, (uint64_t) state.posIS.size());
+    if (run.firstTermOrd == 0) first = state;
+  }
+  DocsPosEnum docs(first);
+  PosEnum positions(docs);
+  for (int32_t doc : {0, 1}) {
+    ASSERT_EQ(doc, docs.nextDoc());
+    positions.startPositions();
+    EXPECT_EQ(0, positions.nextPosition());
+  }
 }
 
 TEST_F(TermsDictTest, SingleTermPositionsEndControlsDefaultRun) {
