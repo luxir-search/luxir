@@ -1,0 +1,3196 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Standalone tests of the production cache core, through the CacheCore seam. Built by build.sh, on its
+// own: it has its own main and is not part of the luxir test binary.
+//
+// The pin and retire orderings are forced, not raced: a test hook runs the asker's step at a named
+// point of the coordinator's pass, on the same thread. The stress tests at the end add real threads.
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include "TestSupport.h"
+#include "luxir/store/cache/CoverSet.h"
+#include "luxir/store/cache/PinPath.h"
+#include "luxir/store/cache/RangeCache.h"
+
+#include <new>
+#include <sys/mman.h>
+
+using namespace luxir;
+using namespace luxir::cache;
+using namespace luxir::cachetest;
+
+// Counts this thread's allocations through operator new while a test asks for it: "allocates
+// nothing" is checked against the allocator, not against an account.
+// (The replacements pair malloc with free, which GCC cannot see through once they are inlined.)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+thread_local bool countingNews = false;
+thread_local size_t newCalls = 0;
+// The same replacements can refuse one allocation, by its number among those counted: every heap
+// allocation of the core goes through operator new, so every one of them can be made to fail.
+thread_local long failNewAt = -1;  // While counting: the allocation with this number fails. Negative: none.
+static bool refuseNew() noexcept {
+  if (!countingNews) return false;
+  return (long)newCalls++ == failNewAt;
+}
+// And they can say how much of what one thread allocated since some moment is still allocated: while
+// that thread tracks, its allocations are kept in a small table by address, with the size asked for.
+// For single-threaded stretches of a test only.
+thread_local bool trackingNews = false;
+struct TrackedNew {
+  void* at;
+  size_t size;
+};
+static TrackedNew trackedNews[512];
+static size_t trackedCount = 0;      // Entries in use.
+static uint64_t trackedBytes = 0;    // Their sizes.
+static bool trackedOverflow = false;
+static void* track(void* memory, std::size_t size) noexcept {
+  if (!trackingNews || !memory) return memory;
+  for (TrackedNew& entry : trackedNews) {
+    if (entry.at) continue;
+    entry = TrackedNew{memory, size};
+    ++trackedCount;
+    trackedBytes += size;
+    return memory;
+  }
+  trackedOverflow = true;
+  return memory;
+}
+static void untrack(void* memory) noexcept {
+  if (!trackedCount || !memory) return;
+  for (TrackedNew& entry : trackedNews) {
+    if (entry.at != memory) continue;
+    trackedBytes -= entry.size;
+    --trackedCount;
+    entry.at = nullptr;
+    return;
+  }
+}
+void* operator new(std::size_t size) {
+  if (refuseNew()) throw std::bad_alloc();
+  if (void* memory = std::malloc(size ? size : 1)) return track(memory, size);
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  if (refuseNew()) return nullptr;
+  return track(std::malloc(size ? size : 1), size);
+}
+void* operator new(std::size_t size, std::align_val_t align) {
+  if (refuseNew()) throw std::bad_alloc();
+  size_t alignment = (size_t)align;
+  if (void* memory = std::aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment)) {
+    return track(memory, size);
+  }
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t size, std::align_val_t align, const std::nothrow_t&) noexcept {
+  if (refuseNew()) return nullptr;
+  size_t alignment = (size_t)align;
+  return track(std::aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment), size);
+}
+static void freeNew(void* memory) noexcept {
+  untrack(memory);
+  std::free(memory);
+}
+// The array forms too: left to the library they reach the functions above, but a sanitizer puts its
+// own in their place, and then an array allocation of the core would be neither counted nor refused.
+void* operator new[](std::size_t size) { return operator new(size); }
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return operator new(size, tag); }
+void* operator new[](std::size_t size, std::align_val_t align) { return operator new(size, align); }
+void* operator new[](std::size_t size, std::align_val_t align, const std::nothrow_t& tag) noexcept {
+  return operator new(size, align, tag);
+}
+void operator delete[](void* memory) noexcept { freeNew(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { freeNew(memory); }
+void operator delete[](void* memory, std::align_val_t) noexcept { freeNew(memory); }
+void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept { freeNew(memory); }
+void operator delete[](void* memory, const std::nothrow_t&) noexcept { freeNew(memory); }
+void operator delete[](void* memory, std::align_val_t, const std::nothrow_t&) noexcept { freeNew(memory); }
+void operator delete(void* memory) noexcept { freeNew(memory); }
+void operator delete(void* memory, std::size_t) noexcept { freeNew(memory); }
+void operator delete(void* memory, std::align_val_t) noexcept { freeNew(memory); }
+void operator delete(void* memory, std::size_t, std::align_val_t) noexcept { freeNew(memory); }
+void operator delete(void* memory, const std::nothrow_t&) noexcept { freeNew(memory); }
+void operator delete(void* memory, std::align_val_t, const std::nothrow_t&) noexcept { freeNew(memory); }
+
+namespace {
+
+std::atomic<int> failures = 0;
+const char* currentTest = "";
+
+void failed(const char* file, int line, const std::string& what) {
+  failures.fetch_add(1);
+  std::fprintf(stderr, "  FAILED %s:%d in %s: %s\n", file, line, currentTest, what.c_str());
+}
+template <class A, class B> std::string versus(const A& a, const B& b) {
+  std::ostringstream out;
+  out << a << " vs " << b;
+  return out.str();
+}
+#define CHECK(cond) do { if (!(cond)) failed(__FILE__, __LINE__, #cond); } while (0)
+#define CHECK_EQ(a, b) do { auto va_ = (a); auto vb_ = (b); \
+  if (!(va_ == vb_)) failed(__FILE__, __LINE__, std::string(#a " == " #b ": ") + versus(va_, vb_)); } while (0)
+
+struct Test {
+  const char* name;
+  void (*run)();
+};
+std::vector<Test>& tests() {
+  static std::vector<Test> all;
+  return all;
+}
+struct Registrar {
+  Registrar(const char* name, void (*run)()) { tests().push_back(Test{name, run}); }
+};
+#define TEST(name) void name(); Registrar registrar_##name(#name, name); void name()
+
+constexpr uint64_t kChunk = 4096;
+
+CacheOptions smallOptions() {
+  CacheOptions options;
+  options.chunkBytes = kChunk;
+  options.reclaimReserveBytes = 0;  // No background thread: every pass in these tests is explicit.
+  return options;
+}
+
+struct Slot {
+  int calls = 0;
+  ReadView view;
+  std::exception_ptr error;
+};
+
+// The slots of one submit() call, filled by its completion callback.
+struct Round {
+  std::vector<Slot> slots;
+  explicit Round(size_t count) : slots(count) {}
+  CacheDone done() {
+    return [this](size_t slot, ReadView view, std::exception_ptr error) {
+      ++slots[slot].calls;
+      slots[slot].view = view;
+      slots[slot].error = error;
+    };
+  }
+};
+
+// The same for rounds whose slots can settle on another thread: wait() returns once all have.
+struct SyncRound {
+  std::vector<Slot> slots;
+  std::atomic<uint32_t> settled = 0;
+  explicit SyncRound(size_t count) : slots(count) {}
+  CacheDone done() {
+    return [this](size_t slot, ReadView view, std::exception_ptr error) {
+      ++slots[slot].calls;
+      slots[slot].view = view;
+      slots[slot].error = error;
+      settled.fetch_add(1);
+      settled.notify_all();
+    };
+  }
+  void wait() {
+    for (uint32_t seen = settled.load(); seen < slots.size(); seen = settled.load()) settled.wait(seen);
+  }
+};
+
+struct Fixture {
+  std::function<void(HookPoint)> onHook;
+  std::shared_ptr<CapAllocation> alloc = std::make_shared<CapAllocation>();   // File data and per-file state.
+  std::shared_ptr<CapAllocation> engine = std::make_shared<CapAllocation>();  // The engine's own bookkeeping.
+  std::unique_ptr<RangeCache> cache;
+
+  explicit Fixture(CacheOptions options = smallOptions(), bool hooked = true) {
+    // With a hook installed every pin that is not a hit goes through the engine's slow path, where the
+    // hook can see it; without one the same pin runs inline.
+    if (hooked) options.testHook = [this](HookPoint point) { if (onHook) onHook(point); };
+#ifdef CACHE_TEST_OLD_CORE
+    cache = std::make_unique<RangeCache>(std::move(options));
+#else
+    cache = std::make_unique<RangeCache>(std::move(options), engine);
+#endif
+  }
+  uint64_t charged() const { return alloc->used.load() + engine->used.load(); }
+  std::shared_ptr<FileState> open(const std::shared_ptr<GateSource>& source) {
+    return cache->open(source->identity(), source->size(), source, alloc);
+  }
+  std::shared_ptr<Ledger> ledger(std::shared_ptr<PinAccount> account = nullptr, ReadRole role = ReadRole::REQUEST) {
+    return cache->createLedger(role, std::move(account));
+  }
+  static CacheRead want(const std::shared_ptr<FileState>& file, const GateSource& source, uint64_t offset, uint64_t length) {
+    return CacheRead{file, ReadExtent(source.size(), offset, length), PartKind::DOCS};
+  }
+  std::optional<ReadView> tryPin(Ledger& ledger, const std::shared_ptr<FileState>& file, const GateSource& source,
+                                 uint64_t offset, uint64_t length) {
+    return cache->tryPin(ledger, *file, ReadExtent(source.size(), offset, length), PartKind::DOCS);
+  }
+  // One required ask against an inline source: it has settled when submit() returns.
+  Slot pin(Ledger& ledger, const std::shared_ptr<FileState>& file, const GateSource& source, uint64_t offset,
+           uint64_t length) {
+    Round round(1);
+    CacheRead read = want(file, source, offset, length);
+    cache->submit(ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    CHECK_EQ(round.slots[0].calls, 1);
+    return round.slots[0];
+  }
+  // One required ask that may join a read another thread started: waits for the slot.
+  Slot pinWait(Ledger& ledger, const std::shared_ptr<FileState>& file, const GateSource& source, uint64_t offset,
+               uint64_t length) {
+    SyncRound round(1);
+    CacheRead read = want(file, source, offset, length);
+    cache->submit(ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    round.wait();
+    if (round.slots[0].calls != 1) failed(__FILE__, __LINE__, "slot did not settle exactly once");
+    return round.slots[0];
+  }
+  // Loads [offset, offset + length) and leaves it resident and unpinned.
+  void warm(const std::shared_ptr<FileState>& file, const GateSource& source, uint64_t offset, uint64_t length) {
+    auto scratch = ledger();
+    Slot slot = pin(*scratch, file, source, offset, length);
+    CHECK(!slot.error);
+    cache->release(*scratch);
+  }
+};
+
+// What an engine with these options charges before any file or ledger exists.
+uint64_t engineOverhead(CacheOptions options) {
+  options.capacityBytes = 0;
+  options.reclaimReserveBytes = 0;
+  RangeCache probe(options);
+  return probe.stats().chargedBytes;
+}
+
+bool viewOk(const Slot& slot, uint64_t offset, uint64_t length) {
+  return !slot.error && slot.view.size() == length && checkPattern(slot.view.data(), offset, length);
+}
+
+template <class E> bool failedWith(const std::exception_ptr& error) {
+  if (!error) return false;
+  try {
+    std::rethrow_exception(error);
+  } catch (const E&) {
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+// ---- Addresses, slack, the basic round trip
+
+TEST(miss_load_hit) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("basic", kChunk * 40 + 100);
+  auto file = fx.open(source);
+  auto pins = std::make_shared<CountingPins>();
+  auto ledger = fx.ledger(pins);
+  CHECK(!fx.tryPin(*ledger, file, *source, 5000, 300));
+  CHECK_EQ(source->ops(), (uint64_t)0);  // tryPin issues no I/O.
+  Slot loaded = fx.pin(*ledger, file, *source, 5000, 300);
+  CHECK(viewOk(loaded, 5000, 300));
+  CHECK_EQ((uintptr_t)loaded.view.data() % 16, (uintptr_t)(5000 % 16));
+  CHECK_EQ(pins->held.load(), kChunk);
+  auto again = fx.tryPin(*ledger, file, *source, 5000, 300);
+  CHECK(again && again->data() == loaded.view.data());
+  CHECK_EQ(pins->held.load(), kChunk);  // Coverage the ledger holds costs nothing more.
+  auto inside = fx.tryPin(*ledger, file, *source, 5010, 20);
+  CHECK(inside && inside->data() == loaded.view.data() + 10);  // One address per file byte.
+  CHECK_EQ(pins->held.load(), kChunk);
+  auto other = fx.ledger();
+  auto shared = fx.tryPin(*other, file, *source, 5000, 300);
+  CHECK(shared && shared->data() == loaded.view.data());
+  CHECK_EQ(source->ops(), (uint64_t)1);
+  auto empty = fx.tryPin(*ledger, file, *source, 9000, 0);
+  CHECK(empty && empty->empty());
+  CHECK_EQ(fx.cache->ledgerRecords(*ledger), (size_t)1);
+  fx.cache->release(*ledger);
+  fx.cache->release(*other);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+TEST(wrong_file_size_is_rejected) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("size", kChunk * 4);
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  bool threw = false;
+  try {
+    fx.cache->tryPin(*ledger, *file, ReadExtent(kChunk * 5, 0, 10), PartKind::DOCS);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw);
+  Round round(2);
+  CacheRead reads[2] = {CacheRead{file, ReadExtent(kChunk * 5, 0, 10), PartKind::DOCS}, fx.want(file, *source, 100, 10)};
+  fx.cache->submit(*ledger, reads, {}, round.done());
+  CHECK_EQ(round.slots[0].calls, 1);
+  CHECK(failedWith<std::invalid_argument>(round.slots[0].error));
+  CHECK_EQ(round.slots[1].calls, 1);
+  CHECK(viewOk(round.slots[1], 100, 10));  // Slots are independent.
+  fx.cache->release(*ledger);
+}
+
+TEST(slack_crosses_a_chunk_boundary) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("slack", kChunk * 16);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 16);
+  auto pins = std::make_shared<CountingPins>();
+  auto ledger = fx.ledger(pins);
+  // Ends 8 bytes before chunk 3: the 16 bytes of slack reach into chunk 3, so it is pinned too.
+  uint64_t offset = kChunk * 3 - 108;
+  auto view = fx.tryPin(*ledger, file, *source, offset, 100);
+  CHECK(view.has_value());
+  CHECK_EQ(pins->held.load(), kChunk * 2);
+  fx.cache->reclaim(kChunk * 16, true);
+  CacheStats stats = fx.cache->stats();
+  CHECK_EQ(stats.restoredChunks, (uint64_t)2);
+  CHECK_EQ(stats.discardedChunks, (uint64_t)14);
+  CHECK(checkPattern(view->data(), offset, 100 + 16));  // The slack is readable file data.
+  auto probe = fx.ledger();
+  CHECK(fx.tryPin(*probe, file, *source, kChunk * 3, 8).has_value());
+  CHECK(!fx.tryPin(*probe, file, *source, kChunk * 4, 8).has_value());
+  CHECK(!fx.tryPin(*probe, file, *source, kChunk, 8).has_value());
+  fx.cache->release(*probe);
+  fx.cache->release(*ledger);
+}
+
+TEST(slack_stops_at_end_of_file) {
+  CacheOptions options = smallOptions();
+  options.chunkBytes = kChunk * 2;
+  Fixture fx(options);
+  uint64_t size = kChunk * 2 * 3 + 100;  // Four chunks; the last holds 100 bytes on one page.
+  auto source = std::make_shared<GateSource>("eof", size);
+  auto file = fx.open(source);
+  uint64_t meta = fx.alloc->used.load();
+  auto pins = std::make_shared<CountingPins>();
+  auto ledger = fx.ledger(pins);
+  Slot tail = fx.pin(*ledger, file, *source, size - 50, 50);
+  CHECK(viewOk(tail, size - 50, 50));
+  CHECK_EQ(pins->held.load(), kChunk);              // The tail chunk is charged for its one page.
+  CHECK_EQ(fx.alloc->used.load() - meta, kChunk);
+  Slot near = fx.pin(*ledger, file, *source, size - 10, 5);  // Five bytes of slack exist, not sixteen.
+  CHECK(viewOk(near, size - 10, 5));
+  CHECK_EQ(source->ops(), (uint64_t)1);
+  CHECK_EQ(source->log()[0].length, (uint64_t)100);  // The read stops at the file's end.
+  Slot whole = fx.pin(*ledger, file, *source, 0, size);
+  CHECK(viewOk(whole, 0, size));
+  CHECK_EQ(pins->held.load(), kChunk * 2 * 3 + kChunk);
+  fx.cache->release(*ledger);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+  file.reset();
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// ---- The pin and retire orderings, each forced
+
+struct Ordering {
+  Fixture fx;
+  std::shared_ptr<GateSource> source = std::make_shared<GateSource>("order", kChunk * 8);
+  std::shared_ptr<FileState> file;
+  std::shared_ptr<Ledger> asker;
+  std::optional<ReadView> seen;
+  bool asked = false;
+  Ordering() {
+    file = fx.open(source);
+    fx.warm(file, *source, 0, kChunk * 8);
+    asker = fx.ledger();
+  }
+  // Runs the ask for chunk 2 at the given point of the first pass.
+  void askAt(HookPoint point) {
+    fx.onHook = [this, point](HookPoint at) {
+      if (at != point || asked) return;
+      asked = true;
+      seen = fx.tryPin(*asker, file, *source, kChunk * 2 + 10, 100);
+    };
+  }
+  bool chunkTwoResident() {
+    auto probe = fx.ledger();
+    bool resident = fx.tryPin(*probe, file, *source, kChunk * 2, 8).has_value();
+    fx.cache->release(*probe);
+    return resident;
+  }
+};
+
+TEST(order_pin_before_retirement_is_restored) {
+  Ordering o;
+  auto view = o.fx.tryPin(*o.asker, o.file, *o.source, kChunk * 2 + 10, 100);
+  CHECK(view.has_value());
+  o.fx.cache->reclaim(kChunk * 8, true);
+  CacheStats stats = o.fx.cache->stats();
+  CHECK_EQ(stats.retiredChunks, (uint64_t)8);
+  CHECK_EQ(stats.restoredChunks, (uint64_t)1);
+  CHECK_EQ(stats.discardedChunks, (uint64_t)7);
+  CHECK(checkPattern(view->data(), kChunk * 2 + 10, 100));
+  CHECK(o.chunkTwoResident());
+  o.fx.cache->release(*o.asker);
+}
+
+TEST(order_pin_after_retirement_before_the_scan) {
+  Ordering o;
+  o.askAt(HookPoint::PASS_RETIRED);
+  o.fx.cache->reclaim(kChunk * 8, true);
+  CHECK(o.asked && o.seen.has_value());  // The asker took the retired chunk back, and the scan saw its record.
+  CacheStats stats = o.fx.cache->stats();
+  CHECK_EQ(stats.rescues, (uint64_t)1);
+  CHECK_EQ(stats.restoredChunks, (uint64_t)1);
+  CHECK_EQ(stats.discardedChunks, (uint64_t)7);
+  CHECK(checkPattern(o.seen->data(), kChunk * 2 + 10, 100));
+  o.fx.cache->release(*o.asker);
+}
+
+TEST(order_pin_after_the_scan_takes_the_chunk_back) {
+  Ordering o;
+  o.askAt(HookPoint::PASS_SCANNED);
+  o.fx.cache->reclaim(kChunk * 8, true);
+  // The scan found no record, but the coordinator's move to FREEING lost to the asker's take-back.
+  CHECK(o.asked && o.seen.has_value());
+  CacheStats stats = o.fx.cache->stats();
+  CHECK_EQ(stats.rescues, (uint64_t)1);
+  CHECK_EQ(stats.restoredChunks, (uint64_t)1);
+  CHECK_EQ(stats.discardedChunks, (uint64_t)7);
+  CHECK(checkPattern(o.seen->data(), kChunk * 2 + 10, 100));
+  CHECK(o.chunkTwoResident());
+  o.fx.cache->release(*o.asker);
+}
+
+TEST(order_pin_while_freeing_is_a_miss) {
+  Ordering o;
+  o.askAt(HookPoint::PASS_FREEING);
+  o.fx.cache->reclaim(kChunk * 8, true);
+  CHECK(o.asked && !o.seen.has_value());
+  CHECK_EQ(o.fx.cache->ledgerRecords(*o.asker), (size_t)0);  // A miss leaves no record behind.
+  CHECK(!o.chunkTwoResident());
+  Slot again = o.fx.pin(*o.asker, o.file, *o.source, kChunk * 2 + 10, 100);
+  CHECK(viewOk(again, kChunk * 2 + 10, 100));  // A fresh load, not the discarded page.
+  o.fx.cache->release(*o.asker);
+}
+
+TEST(order_pin_after_the_discard_is_a_miss) {
+  Ordering o;
+  o.askAt(HookPoint::PASS_DISCARDED);
+  o.fx.cache->reclaim(kChunk * 8, true);
+  CHECK(o.asked && !o.seen.has_value());
+  CHECK_EQ(o.fx.cache->stats().discardedChunks, (uint64_t)8);
+  o.fx.cache->release(*o.asker);
+}
+
+TEST(order_required_ask_waits_out_a_freeing_chunk) {
+  Ordering o;
+  Round round(1);
+  std::thread asker;
+  o.fx.onHook = [&](HookPoint at) {
+    if (at != HookPoint::PASS_FREEING || o.asked) return;
+    o.asked = true;
+    asker = std::thread([&] {
+      CacheRead read = Fixture::want(o.file, *o.source, kChunk * 2 + 10, 100);
+      o.fx.cache->submit(*o.asker, std::span<const CacheRead>(&read, 1), {}, round.done());
+    });
+    // Give the ask time to reach the freeing chunk. Either order is correct; this one is the wait.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(round.slots[0].calls, 0);
+  };
+  uint64_t before = o.source->ops();
+  o.fx.cache->reclaim(kChunk * 8, true);
+  asker.join();
+  CHECK_EQ(round.slots[0].calls, 1);
+  CHECK(viewOk(round.slots[0], kChunk * 2 + 10, 100));
+  CHECK_EQ(o.source->ops(), before + 1);  // Loaded again after the discard, once.
+  o.fx.cache->release(*o.asker);
+}
+
+TEST(order_pass_between_the_ask_and_its_record_is_a_miss) {
+  // Whatever the asker knew before its record was in place is worthless: here a whole pass runs in between.
+  Ordering o;
+  o.fx.onHook = [&](HookPoint at) {
+    if (at != HookPoint::PIN_SLOW || o.asked) return;
+    o.asked = true;
+    o.fx.cache->reclaim(kChunk * 8, true);
+  };
+  auto view = o.fx.tryPin(*o.asker, o.file, *o.source, kChunk * 2 + 10, 100);
+  CHECK(o.asked && !view.has_value());
+  CHECK_EQ(o.fx.cache->stats().discardedChunks, (uint64_t)8);
+  CHECK_EQ(o.fx.cache->ledgerRecords(*o.asker), (size_t)0);
+  o.fx.cache->release(*o.asker);
+}
+
+TEST(order_large_pin_after_retirement_takes_every_chunk_back) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("large", kChunk * 256);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 256);
+  auto asker = fx.ledger();
+  std::optional<ReadView> seen;
+  bool asked = false;
+  fx.onHook = [&](HookPoint at) {
+    if (at != HookPoint::PASS_RETIRED || asked) return;
+    asked = true;
+    seen = fx.tryPin(*asker, file, *source, 0, kChunk * 200);  // Every summary bit is clear by now.
+  };
+  fx.cache->reclaim(kChunk * 256, true);
+  CHECK(asked && seen.has_value());
+  CHECK_EQ(fx.cache->stats().rescues, (uint64_t)201);
+  CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)55);
+  CHECK(seen && checkPattern(seen->data(), 0, kChunk * 200));
+  fx.cache->release(*asker);
+}
+
+TEST(a_discarded_group_is_not_reported_resident) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("summary", kChunk * 256);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 256);
+  auto reader = fx.ledger();
+  auto whole = fx.tryPin(*reader, file, *source, 0, kChunk * 200);  // Answered from the summary.
+  CHECK(whole && checkPattern(whole->data(), 0, kChunk * 200));
+  fx.cache->release(*reader);
+  fx.cache->reclaim(kChunk * 256, true);
+  CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)256);
+  reader = fx.ledger();
+  CHECK(!fx.tryPin(*reader, file, *source, 0, kChunk * 200).has_value());
+  // All but one chunk of a group is not the group.
+  fx.warm(file, *source, 0, kChunk * 70 - 16);  // Chunks 0 to 69: without the 16, slack would bring in 70.
+  fx.warm(file, *source, kChunk * 71, kChunk * 185);
+  CHECK(!fx.tryPin(*reader, file, *source, 0, kChunk * 200).has_value());
+  CHECK(fx.tryPin(*reader, file, *source, kChunk * 71, kChunk * 100).has_value());
+  fx.warm(file, *source, kChunk * 70, 8);
+  whole = fx.tryPin(*reader, file, *source, 0, kChunk * 200);
+  CHECK(whole && checkPattern(whole->data(), 0, kChunk * 200));
+  // One unpinned chunk of a summarized group goes: the large ask must notice.
+  fx.cache->release(*reader);
+  reader = fx.ledger();
+  CHECK(fx.tryPin(*reader, file, *source, 0, kChunk * 100 - 16).has_value());       // Chunks 0 to 99.
+  CHECK(fx.tryPin(*reader, file, *source, kChunk * 101, kChunk * 155 - 16).has_value());  // 101 to 255.
+  fx.cache->reclaim(kChunk * 256, true);
+  auto probe = fx.ledger();
+  CHECK(!fx.tryPin(*probe, file, *source, 0, kChunk * 200).has_value());
+  CHECK(fx.tryPin(*probe, file, *source, 0, kChunk * 100 - 16).has_value());
+  fx.cache->release(*probe);
+  fx.cache->release(*reader);
+}
+
+TEST(restored_chunks_are_skipped_and_keep_their_summary) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("restore", kChunk * 256);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 256);
+  auto holder = fx.ledger();
+  auto view = fx.tryPin(*holder, file, *source, 0, kChunk * 200);
+  CHECK(view.has_value());
+  fx.cache->reclaim(kChunk * 256, true);
+  CacheStats first = fx.cache->stats();
+  CHECK_EQ(first.restoredChunks, (uint64_t)201);  // 200 chunks and the one the slack reaches.
+  CHECK_EQ(first.discardedChunks, (uint64_t)55);
+  auto reader = fx.ledger();
+  auto whole = fx.tryPin(*reader, file, *source, 0, kChunk * 200);
+  CHECK(whole && checkPattern(whole->data(), 0, kChunk * 200));
+  // An ordinary pass now walks past what the scan found pinned.
+  fx.cache->reclaim(kChunk * 256, false);
+  CacheStats second = fx.cache->stats();
+  CHECK_EQ(second.retiredChunks, first.retiredChunks);
+  // After enough sweeps it looks again, and restores again.
+  for (int i = 0; i < 12; ++i) fx.cache->reclaim(kChunk * 256, false);
+  CacheStats third = fx.cache->stats();
+  CHECK(third.retiredChunks > second.retiredChunks);
+  CHECK_EQ(third.discardedChunks, first.discardedChunks);
+  CHECK(checkPattern(view->data(), 0, kChunk * 200));
+  fx.cache->release(*reader);
+  fx.cache->release(*holder);
+}
+
+// ---- Adoption and release against a running pass
+
+TEST(adoption_while_the_coordinator_scans) {
+  for (HookPoint point : {HookPoint::PASS_RETIRED, HookPoint::PASS_SNAPSHOT}) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("adopt", kChunk * 8);
+    auto file = fx.open(source);
+    auto pins = std::make_shared<CountingPins>();
+    auto parent = fx.ledger(pins);
+    auto round = fx.ledger(pins);
+    Slot first = fx.pin(*parent, file, *source, 0, 100);
+    Slot second = fx.pin(*round, file, *source, kChunk * 5, 100);
+    CHECK(!first.error && !second.error);
+    uint64_t charged = pins->held.load();
+    CHECK_EQ(charged, kChunk * 2);
+    bool adopted = false;
+    fx.onHook = [&](HookPoint at) {
+      if (at != point || adopted) return;
+      adopted = true;
+      fx.cache->adopt(*parent, *round);
+    };
+    fx.cache->reclaim(kChunk * 8, true);
+    CHECK(adopted);
+    CHECK_EQ(pins->held.load(), charged);  // Adoption changes no charge.
+    CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)0);
+    CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)2);
+    CHECK(checkPattern(second.view.data(), kChunk * 5, 100));
+    auto again = fx.tryPin(*parent, file, *source, kChunk * 5, 100);  // The parent now holds it.
+    CHECK(again && again->data() == second.view.data());
+    CHECK_EQ(fx.cache->ledgerNodes(*parent), (size_t)2);
+    fx.cache->release(*parent);
+    CHECK_EQ(pins->held.load(), (uint64_t)0);
+    fx.cache->reclaim(kChunk * 8, true);
+    CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)2);
+  }
+}
+
+TEST(adoption_without_an_account_moves_the_node_to_the_parent) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("adopt2", kChunk * 8);
+  auto file = fx.open(source);
+  auto parent = fx.ledger();
+  auto round = fx.ledger();
+  Slot slot = fx.pin(*round, file, *source, kChunk * 3, 100);
+  CHECK(!slot.error);
+  fx.cache->adopt(*parent, *round);
+  round.reset();  // The round's handle may die; the parent owns the node.
+  fx.cache->reclaim(kChunk * 8, true);
+  CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)1);
+  CHECK(checkPattern(slot.view.data(), kChunk * 3, 100));
+  fx.cache->release(*parent);
+  fx.cache->reclaim(kChunk * 8, true);
+  CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)1);
+}
+
+TEST(release_racing_a_scan) {
+  // Released before the scan reads the ledger: the chunk goes. Released after: it was kept, and goes next time.
+  for (HookPoint point : {HookPoint::PASS_SNAPSHOT, HookPoint::PASS_SCANNED}) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("release", kChunk * 8);
+    auto file = fx.open(source);
+    auto pins = std::make_shared<CountingPins>();
+    auto ledger = fx.ledger(pins);
+    CHECK(!fx.pin(*ledger, file, *source, kChunk, 100).error);
+    bool released = false;
+    fx.onHook = [&](HookPoint at) {
+      if (at != point || released) return;
+      released = true;
+      fx.cache->release(*ledger);
+    };
+    fx.cache->reclaim(kChunk * 8, true);
+    CHECK(released);
+    CHECK_EQ(pins->held.load(), (uint64_t)0);
+    bool before = point == HookPoint::PASS_SNAPSHOT;
+    CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)(before ? 1 : 0));
+    CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)(before ? 0 : 1));
+    fx.cache->reclaim(kChunk * 8, true);
+    CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)1);
+  }
+}
+
+// ---- Accounting
+
+TEST(the_request_is_charged_for_the_union) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("union", kChunk * 16);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 16);
+  auto pins = std::make_shared<CountingPins>();
+  auto scope = fx.ledger(pins);
+  auto roundA = fx.ledger(pins);
+  auto roundB = fx.ledger(pins);
+  auto stranger = fx.ledger(std::make_shared<CountingPins>());
+  CHECK(fx.tryPin(*roundA, file, *source, 0, kChunk * 2 - 100).has_value());      // Chunks 0, 1.
+  CHECK_EQ(pins->held.load(), kChunk * 2);
+  CHECK(fx.tryPin(*scope, file, *source, kChunk + 10, 100).has_value());          // Chunk 1: already retained.
+  CHECK_EQ(pins->held.load(), kChunk * 2);
+  CHECK(fx.tryPin(*roundB, file, *source, kChunk + 20, kChunk * 3 - 100).has_value());  // Chunks 1, 2, 3.
+  CHECK_EQ(pins->held.load(), kChunk * 4);
+  CHECK(fx.tryPin(*stranger, file, *source, 0, kChunk * 4).has_value());          // Another request pays for itself.
+  CHECK_EQ(pins->held.load(), kChunk * 4);
+  fx.cache->adopt(*scope, *roundA);
+  CHECK_EQ(pins->held.load(), kChunk * 4);
+  fx.cache->release(*roundB);  // Unadopted: only chunks 2 and 3 were its alone.
+  CHECK_EQ(pins->held.load(), kChunk * 2);
+  // A round that only repeats what the scope holds is absorbed: one record, one count, the same charge.
+  auto roundC = fx.ledger(pins);
+  CHECK(fx.tryPin(*roundC, file, *source, kChunk + 10, 100).has_value());
+  fx.cache->adopt(*scope, *roundC);
+  CHECK_EQ(pins->held.load(), kChunk * 2);
+  auto roundD = fx.ledger(pins);
+  CHECK(fx.tryPin(*roundD, file, *source, kChunk * 9, 100).has_value());
+  CHECK_EQ(pins->held.load(), kChunk * 3);
+  fx.cache->release(*scope);  // Not the account's last ledger: exactly the scope's coverage is credited.
+  CHECK_EQ(pins->held.load(), kChunk);
+  fx.cache->release(*roundD);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+  fx.cache->release(*stranger);
+}
+
+TEST(a_refused_charge_leaves_no_pin) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("refuse", kChunk * 16);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 16);
+  auto pins = std::make_shared<CountingPins>();
+  pins->limit = kChunk * 3;
+  auto ledger = fx.ledger(pins);
+  CHECK(fx.tryPin(*ledger, file, *source, 0, kChunk * 2 - 100).has_value());
+  bool threw = false;
+  try {
+    fx.tryPin(*ledger, file, *source, kChunk * 4, kChunk * 3);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK_EQ(pins->held.load(), kChunk * 2);
+  CHECK_EQ(fx.cache->ledgerRecords(*ledger), (size_t)1);
+  Slot slot = fx.pin(*ledger, file, *source, kChunk * 4, kChunk * 3);  // The same refusal through a round.
+  CHECK(failedWith<std::runtime_error>(slot.error));
+  CHECK_EQ(fx.cache->ledgerRecords(*ledger), (size_t)1);
+  CHECK(fx.tryPin(*ledger, file, *source, kChunk * 2, 100).has_value());  // One more chunk still fits.
+  CHECK_EQ(pins->held.load(), kChunk * 3);
+  fx.cache->reclaim(kChunk * 16, true);
+  CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)3);  // Nothing of the refused pin is held.
+  fx.cache->release(*ledger);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+TEST(ledger_memory_follows_coverage_not_asks) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("bound", kChunk * 4096);
+  source->logging = false;
+  auto file = fx.open(source);
+  auto pins = std::make_shared<CountingPins>();
+  auto scope = fx.ledger(pins);
+  // Many passes over more distinct parts than any fixed-size table would remember.
+  for (int pass = 0; pass < 20; ++pass) {
+    for (uint64_t part = 0; part < 1500; ++part) {
+      uint64_t offset = part * 2 * kChunk + 7;
+      if (pass == 0) CHECK(!fx.pin(*scope, file, *source, offset, 200).error);
+      else CHECK(fx.tryPin(*scope, file, *source, offset, 200).has_value());
+    }
+  }
+  CHECK_EQ(fx.cache->ledgerRecords(*scope), (size_t)1500);
+  CHECK_EQ(pins->held.load(), kChunk * 1500);
+  size_t nodes = fx.cache->ledgerNodes(*scope);
+  uint64_t created = fx.cache->stats().ledgerNodes;
+  // The same part required in many adopted rounds adds nothing.
+  for (int i = 0; i < 200; ++i) {
+    auto round = fx.ledger(pins);
+    CHECK(!fx.pin(*round, file, *source, 7, 200).error);
+    CHECK(!fx.pin(*round, file, *source, 2 * kChunk + 7, 200).error);
+    fx.cache->adopt(*scope, *round);
+  }
+  CHECK_EQ(fx.cache->ledgerNodes(*scope), nodes);
+  CHECK_EQ(fx.cache->ledgerRecords(*scope), (size_t)1500);
+  CHECK(fx.cache->stats().ledgerNodes <= created + 1);  // The rounds reused one recycled node.
+  CHECK_EQ(pins->held.load(), kChunk * 1500);
+  // A round that adds coverage hands its node over.
+  auto round = fx.ledger(pins);
+  CHECK(!fx.pin(*round, file, *source, kChunk * 4000, 200).error);
+  fx.cache->adopt(*scope, *round);
+  CHECK_EQ(fx.cache->ledgerNodes(*scope), nodes + 1);
+  CHECK_EQ(pins->held.load(), kChunk * 1501);
+  fx.cache->release(*scope);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+TEST(pools_hold_the_peak_not_the_traffic) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("pools", kChunk * 512);
+  source->logging = false;
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 512);
+  auto request = [&](std::shared_ptr<PinAccount> pins) {
+    auto ledger = fx.ledger(std::move(pins));
+    for (uint64_t i = 0; i < 200; ++i) CHECK(fx.tryPin(*ledger, file, *source, i * 2 * kChunk, 100).has_value());
+    return ledger;
+  };
+  // One request after another on one thread, with and without an account.
+  for (int i = 0; i < 500; ++i) fx.cache->release(*request(i % 2 ? std::make_shared<CountingPins>() : nullptr));
+  uint64_t afterSerial = fx.cache->stats().ledgerNodes;
+  CHECK(afterSerial <= 6);  // 200 records are three nodes; the two kinds of request pool apart.
+  // Created and pinned on one thread, released on another: nodes drift between pools and must come back.
+  for (int i = 0; i < 300; ++i) {
+    auto ledger = request(nullptr);
+    std::thread other([&] { fx.cache->release(*ledger); });
+    other.join();
+  }
+  CHECK(fx.cache->stats().ledgerNodes <= afterSerial + 3);
+  // Rounds made on other threads and adopted here.
+  auto scope = fx.ledger();
+  for (int i = 0; i < 300; ++i) {
+    std::shared_ptr<Ledger> round;
+    std::thread other([&] {
+      round = fx.ledger();
+      CHECK(fx.tryPin(*round, file, *source, (uint64_t)(i % 7) * 2 * kChunk, 100).has_value());
+    });
+    other.join();
+    fx.cache->adopt(*scope, *round);
+  }
+  CHECK(fx.cache->ledgerNodes(*scope) <= 8);  // Its own, and one for each of the seven distinct records.
+  CHECK(fx.cache->stats().ledgerNodes <= afterSerial + 12);
+  fx.cache->release(*scope);
+}
+
+// The union accounting on its own, against a table of chunk counts: random small and long records
+// over a few files, added, removed in any order, cleared. Every answer must match.
+TEST(cover_set_counts_like_a_table_of_chunks) {
+  std::mt19937_64 random(20261129);
+  struct Record {
+    uint32_t file, first, last;
+  };
+  size_t mismatches = 0;
+  for (int round = 0; round < 400; ++round) {
+    CoverSet cover;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> counts;
+    std::vector<Record> records;
+    auto remove = [&](size_t index) {
+      Record r = records[index];
+      records[index] = records.back();
+      records.pop_back();
+      CoverSet::Delta delta = cover.remove(r.file, r.first, r.last);
+      uint32_t freed = 0;
+      bool lastFreed = false;
+      for (uint32_t c = r.first; c <= r.last; ++c) {
+        if (--counts[{r.file, c}] == 0) {
+          ++freed;
+          lastFreed = lastFreed || c == r.last;
+        }
+      }
+      if (delta.chunks != freed || delta.last != lastFreed) ++mismatches;
+    };
+    int steps = 20 + (int)(random() % 500);
+    for (int step = 0; step < steps; ++step) {
+      uint32_t what = (uint32_t)(random() % 100);
+      if (what < 62 || records.empty()) {
+        // Mostly short records, like pieces; some long, like whole parts; all in a space small enough to collide.
+        Record r;
+        r.file = (uint32_t)(random() % 3);
+        r.first = (uint32_t)(random() % (round % 2 ? 2000 : 150));
+        r.last = r.first + (uint32_t)(random() % 4 ? random() % 4 : random() % 300);
+        CoverSet::Delta delta = cover.add(r.file, r.first, r.last);
+        uint32_t fresh = 0;
+        bool lastFresh = false;
+        for (uint32_t c = r.first; c <= r.last; ++c) {
+          if (counts[{r.file, c}]++ == 0) {
+            ++fresh;
+            lastFresh = lastFresh || c == r.last;
+          }
+        }
+        if (delta.chunks != fresh || delta.last != lastFresh) ++mismatches;
+        records.push_back(r);
+      } else if (what < 98) {
+        remove((size_t)(random() % records.size()));
+      } else {
+        cover.clear();
+        counts.clear();
+        records.clear();
+      }
+    }
+    while (!records.empty()) remove(records.size() - 1);
+    if (!cover.empty()) ++mismatches;
+  }
+  CHECK_EQ(mismatches, (size_t)0);
+}
+
+// ---- Admission
+
+// A cap that leaves room for twenty chunks beyond the engine's fixed bookkeeping and a little slack
+// for the file's state, a ledger and its first node.
+constexpr uint64_t kSlack = 64 * 1024;
+uint64_t capForTwentyChunks(const CacheOptions& options) { return engineOverhead(options) + kSlack + kChunk * 20; }
+
+TEST(admission_under_an_all_pinned_cache) {
+  CacheOptions options = smallOptions();
+  options.capacityBytes = capForTwentyChunks(options);
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("full", kChunk * 64);
+  auto file = fx.open(source);
+  auto holder = fx.ledger();
+  uint64_t loaded = 0;
+  Slot last;
+  for (; loaded < 64; ++loaded) {
+    last = fx.pin(*holder, file, *source, loaded * kChunk, 100);
+    if (last.error) break;
+  }
+  CHECK(loaded >= 20 && loaded <= 20 + kSlack / kChunk);  // Everything else the core holds is under the same cap.
+  bool full = false;
+  try {
+    std::rethrow_exception(last.error);
+  } catch (const CacheFullError& e) {
+    full = true;
+    CHECK(e.needed() >= kChunk && e.needed() < kChunk + 1024);  // A chunk and the bookkeeping of its read.
+    CHECK_EQ(e.budget(), options.capacityBytes);
+    CHECK(e.charged() <= e.budget() && e.charged() + e.needed() > e.budget());
+    CHECK_EQ(e.loading(), (uint64_t)0);
+    CHECK(e.scanned());
+    CHECK_EQ(e.pinnedObserved(), loaded * kChunk);  // The attempt retired everything and found it all pinned.
+  } catch (...) {
+  }
+  CHECK(full);
+  CacheStats stats = fx.cache->stats();
+  CHECK(stats.admissionAttempts >= 1);
+  CHECK(stats.admissionFailures >= 1);
+  CHECK_EQ(stats.discardedChunks, (uint64_t)0);
+  CHECK(stats.peakChargedBytes <= options.capacityBytes);
+  // An advisory ask that cannot be reserved is dropped, without an attempt.
+  CacheRead advice = fx.want(file, *source, 40 * kChunk, 100);
+  auto idle = fx.ledger();
+  uint64_t attempts = fx.cache->stats().admissionAttempts;
+  fx.cache->submit(*idle, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+  CHECK_EQ(fx.cache->stats().advisoryDropped, (uint64_t)1);
+  CHECK_EQ(fx.cache->stats().admissionAttempts, attempts);
+  // What was pinned is intact, and once it is unpinned the same ask fits after one attempt.
+  CHECK(fx.tryPin(*holder, file, *source, 0, 100).has_value());
+  fx.cache->release(*holder);
+  Slot fits = fx.pin(*idle, file, *source, 40 * kChunk, 100);
+  CHECK(viewOk(fits, 40 * kChunk, 100));
+  CHECK(fx.cache->stats().discardedChunks > 0);
+  fx.cache->release(*idle);
+}
+
+TEST(eviction_off_enforces_the_cap_and_evicts_nothing) {
+  CacheOptions options = smallOptions();
+  options.capacityBytes = capForTwentyChunks(options);
+  options.evict = false;
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("bringup", kChunk * 64);
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  uint64_t loaded = 0;
+  Slot last;
+  for (; loaded < 64; ++loaded) {
+    last = fx.pin(*ledger, file, *source, loaded * kChunk, 100);
+    if (last.error) break;
+  }
+  CHECK(loaded >= 20 && loaded <= 20 + kSlack / kChunk);
+  bool full = false;
+  try {
+    std::rethrow_exception(last.error);
+  } catch (const CacheFullError& e) {
+    full = true;
+    CHECK(!e.scanned());
+  } catch (...) {
+  }
+  CHECK(full);
+  fx.cache->release(*ledger);
+  auto later = fx.ledger();
+  CHECK(failedWith<CacheFullError>(fx.pin(*later, file, *source, 40 * kChunk, 100).error));  // Unpinned, still kept.
+  CHECK(fx.tryPin(*later, file, *source, 0, 100).has_value());
+  CHECK_EQ(fx.cache->stats().passes, (uint64_t)0);
+  CHECK_EQ(fx.cache->stats().admissionAttempts, (uint64_t)0);
+  fx.cache->release(*later);
+}
+
+TEST(the_allocation_account_is_a_cap_too) {
+  Fixture fx;
+  fx.alloc->limit = kChunk * 12;
+  auto source = std::make_shared<GateSource>("node", kChunk * 64);
+  auto file = fx.open(source);
+  auto holder = fx.ledger();
+  uint64_t loaded = 0;
+  Slot last;
+  for (; loaded < 64; ++loaded) {
+    last = fx.pin(*holder, file, *source, loaded * kChunk, 100);
+    if (last.error) break;
+  }
+  CHECK(loaded >= 8 && loaded < 12);
+  CHECK(failedWith<CacheFullError>(last.error));
+  CHECK(fx.alloc->peak.load() <= kChunk * 12);
+  CHECK_EQ(fx.charged(), fx.cache->stats().chargedBytes);
+  fx.cache->release(*holder);
+  // Unpinned now: the attempt makes room under the account's limit.
+  auto next = fx.ledger();
+  CHECK(!fx.pin(*next, file, *source, 50 * kChunk, 100).error);
+  CHECK(fx.alloc->peak.load() <= kChunk * 12);
+  fx.cache->release(*next);
+  file.reset();
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// ---- Loading: joins, merges, concurrency, failures
+
+TEST(concurrent_demand_joins_one_read) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("join", kChunk * 16);
+  auto file = fx.open(source);
+  source->gated = true;
+  auto first = fx.ledger();
+  auto second = fx.ledger();
+  auto third = fx.ledger();
+  Round a(1), b(1), c(1);
+  CacheRead read = fx.want(file, *source, kChunk * 3 + 5, 100);
+  // Advice starts the read; two demands meet it in flight.
+  fx.cache->submit(*first, {}, std::span<const CacheRead>(&read, 1), nullptr);
+  fx.cache->submit(*first, std::span<const CacheRead>(&read, 1), {}, a.done());
+  fx.cache->submit(*second, std::span<const CacheRead>(&read, 1), {}, b.done());
+  CHECK_EQ(source->ops(), (uint64_t)1);
+  CHECK_EQ(a.slots[0].calls + b.slots[0].calls, 0);
+  CHECK(!fx.tryPin(*third, file, *source, kChunk * 3 + 5, 100).has_value());  // Loading coverage is a miss.
+  CHECK_EQ(source->release(), (size_t)1);
+  CHECK_EQ(a.slots[0].calls, 1);
+  CHECK_EQ(b.slots[0].calls, 1);
+  CHECK(viewOk(a.slots[0], kChunk * 3 + 5, 100) && viewOk(b.slots[0], kChunk * 3 + 5, 100));
+  CHECK_EQ(fx.cache->stats().joins, (uint64_t)2);
+  CHECK_EQ(fx.cache->stats().fetches, (uint64_t)1);
+  for (auto& ledger : {first, second, third}) fx.cache->release(*ledger);
+}
+
+TEST(runs_merge_only_across_owned_missing_chunks) {
+  CacheOptions options = smallOptions();
+  options.maxReadBytes = kChunk * 16;
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("merge", kChunk * 256);
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  auto ops = [&] {
+    auto log = source->log();
+    source->clearLog();
+    return log;
+  };
+  {  // Neighbouring asks of one round become one op, whatever order they were given in.
+    Round round(3);
+    CacheRead reads[3] = {fx.want(file, *source, kChunk * 2, kChunk - 16), fx.want(file, *source, 0, kChunk - 16),
+                          fx.want(file, *source, kChunk, kChunk - 16)};
+    fx.cache->submit(*ledger, reads, {}, round.done());
+    auto log = ops();
+    CHECK_EQ(log.size(), (size_t)1);
+    CHECK(log.size() == 1 && log[0].offset == 0 && log[0].length == kChunk * 3);
+    for (auto& slot : round.slots) CHECK(slot.calls == 1 && !slot.error);
+  }
+  {  // A one-chunk gap between two four-chunk runs: 9 read for 8 asked is within 1.25.
+    Round round(2);
+    CacheRead reads[2] = {fx.want(file, *source, kChunk * 10, kChunk * 4 - 16), fx.want(file, *source, kChunk * 15, kChunk * 4 - 16)};
+    fx.cache->submit(*ledger, reads, {}, round.done());
+    auto log = ops();
+    CHECK(log.size() == 1 && log[0].offset == kChunk * 10 && log[0].length == kChunk * 9);
+    CHECK_EQ(fx.cache->stats().gapBytes, kChunk);
+    auto probe = fx.ledger();
+    CHECK(fx.tryPin(*probe, file, *source, kChunk * 14, 8).has_value());  // The gap chunk is resident, unpinned.
+    fx.cache->release(*probe);
+  }
+  {  // A wider gap is not read through.
+    Round round(2);
+    CacheRead reads[2] = {fx.want(file, *source, kChunk * 30, kChunk - 16), fx.want(file, *source, kChunk * 33, kChunk - 16)};
+    fx.cache->submit(*ledger, reads, {}, round.done());
+    CHECK_EQ(ops().size(), (size_t)2);
+  }
+  {  // Never through a resident chunk: chunk 45 is already here.
+    fx.warm(file, *source, kChunk * 45, 8);
+    ops();
+    Slot slot = fx.pin(*ledger, file, *source, kChunk * 40, kChunk * 10 - 16);
+    CHECK(viewOk(slot, kChunk * 40, kChunk * 10 - 16));
+    auto log = ops();
+    CHECK(log.size() == 2 && log[0].offset == kChunk * 40 && log[0].length == kChunk * 5
+          && log[1].offset == kChunk * 46 && log[1].length == kChunk * 4);
+  }
+  {  // Never through a loading chunk: the ask waits for the other fetch and reads around it.
+    source->gated = true;
+    CacheRead advice = fx.want(file, *source, kChunk * 65, 8);
+    fx.cache->submit(*ledger, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+    Round round(1);
+    CacheRead read = fx.want(file, *source, kChunk * 60, kChunk * 10 - 16);
+    fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    auto log = ops();
+    CHECK(log.size() == 3 && log[0].offset == kChunk * 65 && log[0].length == kChunk
+          && log[1].offset == kChunk * 60 && log[1].length == kChunk * 5
+          && log[2].offset == kChunk * 66 && log[2].length == kChunk * 4);
+    CHECK_EQ(source->release((size_t)-1, true), (size_t)3);  // Newest first.
+    source->gated = false;
+    CHECK_EQ(round.slots[0].calls, 1);
+    CHECK(viewOk(round.slots[0], kChunk * 60, kChunk * 10 - 16));
+  }
+  {  // A long run is split at the size cap.
+    Slot slot = fx.pin(*ledger, file, *source, kChunk * 100, kChunk * 40 - 16);
+    CHECK(viewOk(slot, kChunk * 100, kChunk * 40 - 16));
+    auto log = ops();
+    CHECK(log.size() == 3 && log[0].length == kChunk * 16 && log[1].length == kChunk * 16 && log[2].length == kChunk * 8);
+  }
+  fx.cache->release(*ledger);
+}
+
+TEST(source_concurrency_is_respected) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("conc", kChunk * 64);
+  source->form = {0, kChunk, 2};  // One chunk per op, two ops in flight.
+  auto file = fx.open(source);
+  source->gated = true;
+  auto ledger = fx.ledger();
+  Round round(1);
+  CacheRead read = fx.want(file, *source, 0, kChunk * 8 - 16);
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+  CHECK_EQ(source->held(), (size_t)2);  // The other six stay queued inside the core.
+  for (int done = 0; done < 8; ++done) {
+    CHECK_EQ(round.slots[0].calls, 0);
+    CHECK_EQ(source->release(1), (size_t)1);
+  }
+  CHECK_EQ(source->held(), (size_t)0);
+  CHECK_EQ(source->ops(), (uint64_t)8);
+  CHECK_EQ(source->peak(), (uint32_t)2);
+  CHECK_EQ(round.slots[0].calls, 1);
+  CHECK(viewOk(round.slots[0], 0, kChunk * 8 - 16));
+  fx.cache->release(*ledger);
+}
+
+TEST(partial_fill_failure) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("fail", kChunk * 64);
+  source->form = {0, kChunk * 2, 8};  // Two chunks per op.
+  auto file = fx.open(source);
+  uint64_t baseline = fx.alloc->used.load();
+  auto pins = std::make_shared<CountingPins>();
+  auto ledger = fx.ledger(pins);
+  // Slot 0 needs three ops and the middle one fails; slot 1 is elsewhere and succeeds.
+  source->fault = [](const ReadOp& op, uint64_t) -> std::exception_ptr {
+    return op.offset == kChunk * 2 ? std::make_exception_ptr(std::runtime_error("injected")) : nullptr;
+  };
+  Round round(2);
+  CacheRead reads[2] = {fx.want(file, *source, 0, kChunk * 6 - 16), fx.want(file, *source, kChunk * 20, 100)};
+  fx.cache->submit(*ledger, reads, {}, round.done());
+  CHECK_EQ(round.slots[0].calls, 1);  // Once, though two of its three reads succeeded.
+  CHECK(failedWith<std::runtime_error>(round.slots[0].error));
+  CHECK_EQ(round.slots[1].calls, 1);
+  CHECK(viewOk(round.slots[1], kChunk * 20, 100));
+  CHECK_EQ(pins->held.load(), kChunk);  // Only the slot that succeeded holds anything.
+  CHECK_EQ(fx.cache->ledgerRecords(*ledger), (size_t)1);
+  // The failed run is absent and uncharged; its neighbours loaded and stay as unpinned bytes.
+  CHECK_EQ(fx.alloc->used.load() - baseline, kChunk * 5);
+  CHECK_EQ(fx.cache->stats().loadingBytes, (uint64_t)0);
+  auto probe = fx.ledger();
+  CHECK(fx.tryPin(*probe, file, *source, 0, kChunk).has_value());
+  CHECK(!fx.tryPin(*probe, file, *source, kChunk * 2, 8).has_value());
+  CHECK(fx.tryPin(*probe, file, *source, kChunk * 4, 8).has_value());
+  fx.cache->release(*probe);
+  // A retry is a fresh acquisition: one read of exactly the missing run, and no trace of the partial write.
+  source->fault = nullptr;
+  source->clearLog();
+  Slot retry = fx.pin(*ledger, file, *source, 0, kChunk * 6 - 16);
+  CHECK(viewOk(retry, 0, kChunk * 6 - 16));
+  auto log = source->log();
+  CHECK(log.size() == 1 && log[0].offset == kChunk * 2 && log[0].length == kChunk * 2);
+  CHECK_EQ(fx.cache->stats().fetchFailures, (uint64_t)1);
+  fx.cache->release(*ledger);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+TEST(failure_reaches_every_waiter_once) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("waiters", kChunk * 16);
+  auto file = fx.open(source);
+  source->gated = true;
+  source->fault = [](const ReadOp&, uint64_t number) -> std::exception_ptr {
+    return number == 0 ? std::make_exception_ptr(std::runtime_error("injected")) : nullptr;
+  };
+  auto first = fx.ledger();
+  auto second = fx.ledger();
+  Round a(1), b(1);
+  CacheRead read = fx.want(file, *source, kChunk, 100);
+  fx.cache->submit(*first, std::span<const CacheRead>(&read, 1), {}, a.done());
+  fx.cache->submit(*second, std::span<const CacheRead>(&read, 1), {}, b.done());
+  CHECK_EQ(source->release(), (size_t)1);
+  CHECK(a.slots[0].calls == 1 && failedWith<std::runtime_error>(a.slots[0].error));
+  CHECK(b.slots[0].calls == 1 && failedWith<std::runtime_error>(b.slots[0].error));
+  CHECK_EQ(fx.cache->ledgerRecords(*first) + fx.cache->ledgerRecords(*second), (size_t)0);
+  source->gated = false;
+  CHECK(viewOk(fx.pin(*first, file, *source, kChunk, 100), kChunk, 100));  // Failures are not cached.
+  fx.cache->release(*first);
+  fx.cache->release(*second);
+}
+
+TEST(a_full_source_queue_is_retried_a_bounded_number_of_times) {
+  CacheOptions options = smallOptions();
+  options.transientRetries = 3;
+  options.retryDelay = std::chrono::microseconds(100);
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("again", kChunk * 16);
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  auto again = [] { return std::make_exception_ptr(std::system_error(EAGAIN, std::generic_category(), "queue full")); };
+  uint64_t refusals = 3;
+  source->fault = [&](const ReadOp&, uint64_t number) -> std::exception_ptr { return number < refusals ? again() : nullptr; };
+  Slot slot = fx.pin(*ledger, file, *source, kChunk, 100);
+  CHECK(viewOk(slot, kChunk, 100));
+  CHECK_EQ(source->ops(), (uint64_t)4);
+  CHECK_EQ(fx.cache->stats().fetchRetries, (uint64_t)3);
+  // One refusal more than the policy allows fails the shared fetch, with the source's error.
+  refusals = source->ops() + 4;
+  Slot refused = fx.pin(*ledger, file, *source, kChunk * 5, 100);
+  CHECK(failedWith<std::system_error>(refused.error));
+  CHECK_EQ(source->ops(), (uint64_t)8);
+  CHECK_EQ(fx.cache->stats().fetchRetries, (uint64_t)6);
+  CHECK(!fx.tryPin(*ledger, file, *source, kChunk * 5, 100).has_value());
+  fx.cache->release(*ledger);
+}
+
+TEST(retries_wait_for_a_completion_when_ops_are_in_flight) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("again2", kChunk * 16);
+  source->form = {0, kChunk, 4};
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  source->gated = true;
+  Round round(1);
+  CacheRead read = fx.want(file, *source, 0, kChunk * 3 - 16);
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+  CHECK_EQ(source->held(), (size_t)3);
+  // The first completion is a refusal: with two ops still in flight it is requeued, not reissued at once.
+  source->fault = [](const ReadOp&, uint64_t number) -> std::exception_ptr {
+    return number == 0 ? std::make_exception_ptr(std::system_error(EAGAIN, std::generic_category(), "queue full")) : nullptr;
+  };
+  CHECK_EQ(source->release(1), (size_t)1);
+  CHECK_EQ(source->held(), (size_t)2);
+  CHECK_EQ(source->release(1), (size_t)1);  // This completion paces the reissue.
+  CHECK_EQ(source->held(), (size_t)2);
+  CHECK_EQ(source->release(), (size_t)2);
+  CHECK_EQ(round.slots[0].calls, 1);
+  CHECK(viewOk(round.slots[0], 0, kChunk * 3 - 16));
+  CHECK_EQ(source->ops(), (uint64_t)4);
+  fx.cache->release(*ledger);
+}
+
+TEST(expiry_is_terminal_for_missing_chunks_only) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("expire", kChunk * 64);
+  source->form = {0, kChunk, 1};  // One op at a time, so later ops wait inside the core.
+  auto file = fx.open(source);
+  auto pins = std::make_shared<CountingPins>();
+  auto ledger = fx.ledger(pins);
+  Slot before = fx.pin(*ledger, file, *source, 0, 100);
+  CHECK(viewOk(before, 0, 100));
+  uint64_t charged = fx.alloc->used.load();
+  source->gated = true;
+  source->fault = [&](const ReadOp&, uint64_t) { return readSourceError(source->identity(), ESTALE); };
+  Round round(2);
+  CacheRead reads[2] = {fx.want(file, *source, kChunk * 4, kChunk * 3 - 16), fx.want(file, *source, kChunk * 20, 100)};
+  fx.cache->submit(*ledger, reads, {}, round.done());
+  CHECK_EQ(source->held(), (size_t)1);
+  uint64_t issued = source->ops();
+  CHECK_EQ(source->release(), (size_t)1);
+  // The first op proved the file gone: the three ops still queued fail without being issued.
+  CHECK_EQ(source->ops(), issued);
+  for (auto& slot : round.slots) {
+    CHECK_EQ(slot.calls, 1);
+    bool expired = false;
+    try {
+      if (slot.error) std::rethrow_exception(slot.error);
+    } catch (const ReadExpiredError& e) {
+      expired = e.identity() == source->identity() && e.code().value() == ESTALE;
+    } catch (...) {
+    }
+    CHECK(expired);
+  }
+  CHECK_EQ(fx.alloc->used.load(), charged);
+  CHECK_EQ(fx.cache->stats().loadingBytes, (uint64_t)0);
+  // Later asks for missing bytes fail at once, with no read.
+  Slot later = fx.pin(*ledger, file, *source, kChunk * 40, 100);
+  CHECK(failedWith<ReadExpiredError>(later.error));
+  CHECK_EQ(source->ops(), issued);
+  // Resident bytes stay served, to this ledger and to new ones.
+  auto fresh = fx.ledger();
+  CHECK(fx.tryPin(*fresh, file, *source, 0, 100).has_value());
+  CHECK(viewOk(fx.pin(*fresh, file, *source, 0, 100), 0, 100));
+  CHECK(checkPattern(before.view.data(), 0, 100));
+  CHECK_EQ(pins->held.load(), kChunk);
+  fx.cache->release(*fresh);
+  fx.cache->release(*ledger);
+}
+
+TEST(advisory_work_never_pins_and_outlives_its_round) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("advise", kChunk * 16);
+  auto file = fx.open(source);
+  source->gated = true;
+  {
+    auto round = fx.ledger(std::make_shared<CountingPins>());
+    CacheRead advice = fx.want(file, *source, kChunk * 2, kChunk * 2 - 16);
+    bool called = false;
+    fx.cache->submit(*round, {}, std::span<const CacheRead>(&advice, 1),
+                     [&](size_t, ReadView, std::exception_ptr) { called = true; });
+    CHECK(!called);
+    CHECK_EQ(fx.cache->ledgerRecords(*round), (size_t)0);
+    fx.cache->release(*round);
+  }  // The ledger and the callback are gone before the read completes.
+  CHECK_EQ(source->release(), (size_t)1);
+  auto reader = fx.ledger();
+  CHECK(fx.tryPin(*reader, file, *source, kChunk * 2, kChunk * 2 - 16).has_value());
+  fx.cache->release(*reader);
+  fx.cache->reclaim(kChunk * 16, true);
+  CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)2);  // Nothing held it.
+  // A failed advisory read fails nothing.
+  source->fault = [](const ReadOp&, uint64_t) { return std::make_exception_ptr(std::runtime_error("injected")); };
+  CacheRead advice = fx.want(file, *source, kChunk * 9, 100);
+  auto round = fx.ledger();
+  fx.cache->submit(*round, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+  CHECK_EQ(source->release(), (size_t)1);
+  CHECK(!fx.tryPin(*round, file, *source, kChunk * 9, 100).has_value());
+  fx.cache->release(*round);
+}
+
+// ---- Files
+
+TEST(repeated_opens_share_one_state) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("same", kChunk * 16);
+  auto first = fx.open(source);
+  auto twin = std::make_shared<GateSource>("same", kChunk * 16);  // Another handle of the same immutable file.
+  auto second = fx.open(twin);
+  CHECK(first.get() == second.get());
+  fx.warm(first, *source, 0, kChunk);
+  auto ledger = fx.ledger();
+  CHECK(fx.tryPin(*ledger, second, *twin, 0, 100).has_value());
+  CHECK_EQ(twin->ops(), (uint64_t)0);
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  // The same identity with another size is an error, as is a source that disagrees with what is opened.
+  auto liar = std::make_shared<GateSource>("same", kChunk * 17);
+  bool conflict = false;
+  try {
+    fx.open(liar);
+  } catch (const std::invalid_argument&) {
+    conflict = true;
+  }
+  CHECK(conflict);
+  bool mismatch = false;
+  try {
+    fx.cache->open(source->identity(), kChunk * 15, source, fx.alloc);
+  } catch (const std::invalid_argument&) {
+    mismatch = true;
+  }
+  CHECK(mismatch);
+  fx.cache->release(*ledger);
+}
+
+TEST(a_reservation_that_fails_fails_the_open) {
+  {
+    // With 1 GiB chunks a file can pass the chunk-count limit and still exceed the address space.
+    CacheOptions options = smallOptions();
+    options.chunkBytes = (uint64_t)1 << 30;
+    Fixture big(options);
+    auto huge = std::make_shared<GateSource>("huge", (uint64_t)1 << 50);
+    huge->dry = true;
+    bool refused = false;
+    try {
+      big.open(huge);
+    } catch (const std::system_error& e) {
+      refused = e.code().value() == ENOMEM;
+    }
+    CHECK(refused);
+    CHECK_EQ(big.cache->stats().files, (uint64_t)0);
+    CHECK_EQ(big.alloc->used.load(), (uint64_t)0);
+    CHECK_EQ(big.cache->stats().chargedBytes, big.engine->used.load());  // Only the engine's own fixed part.
+  }
+  Fixture fx;
+  auto tooMany = std::make_shared<GateSource>("many", (uint64_t)1 << 62);
+  tooMany->dry = true;
+  bool refused = false;
+  try {
+    fx.open(tooMany);
+  } catch (const std::length_error&) {
+    refused = true;
+  }
+  CHECK(refused);
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+  // A large file that fits the address space costs only its chunk state until bytes are read.
+  auto large = std::make_shared<GateSource>("large", (uint64_t)1 << 40);
+  auto file = fx.open(large);
+  auto ledger = fx.ledger();
+  uint64_t offset = ((uint64_t)1 << 40) - 5000;
+  CHECK(viewOk(fx.pin(*ledger, file, *large, offset, 4000), offset, 4000));
+  CHECK(viewOk(fx.pin(*ledger, file, *large, 12345, 100), 12345, 100));
+  fx.cache->reclaim(kChunk * 16, true);
+  CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)3);
+  fx.cache->release(*ledger);
+  fx.cache->reclaim(kChunk * 16, true);
+  CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)3);
+  file.reset();
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+  // An empty file opens and pins nothing.
+  auto none = std::make_shared<GateSource>("none", 0);
+  auto empty = fx.open(none);
+  auto reader = fx.ledger();
+  auto view = fx.tryPin(*reader, empty, *none, 0, 0);
+  CHECK(view && view->empty());
+  fx.cache->release(*reader);
+}
+
+// Review item 3. One image per identity for as long as anything retains it: here only a ledger record
+// does. The first version of this test required the opposite (a second, cold state on reopen).
+TEST(a_ledger_record_keeps_the_one_state_of_its_identity) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("alive", kChunk * 16);
+  auto file = fx.open(source);
+  auto pins = std::make_shared<CountingPins>();
+  auto ledger = fx.ledger(pins);
+  Slot slot = fx.pin(*ledger, file, *source, kChunk * 3, 500);
+  CHECK(viewOk(slot, kChunk * 3, 500));
+  fx.warm(file, *source, kChunk * 8, 100);
+  FileState* old = file.get();
+  uint64_t charged = fx.alloc->used.load();
+  file.reset();  // The last handle. The view must stay valid: the ledger's record names the file.
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  CHECK_EQ(fx.alloc->used.load(), charged);
+  CHECK(checkPattern(slot.view.data(), kChunk * 3, 500));
+  // A conflicting size is still a conflict, though no handle is left to notice.
+  auto liar = std::make_shared<GateSource>("alive", kChunk * 17);
+  bool conflict = false;
+  try {
+    fx.open(liar);
+  } catch (const std::invalid_argument&) {
+    conflict = true;
+  }
+  CHECK(conflict);
+  // Opened again, the identity is the same state: same bytes at the same addresses, no second charge.
+  auto reopened = fx.open(source);
+  CHECK(reopened.get() == old);
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  CHECK_EQ(fx.alloc->used.load(), charged);
+  auto other = fx.ledger();
+  uint64_t reads = source->ops();
+  auto shared = fx.tryPin(*other, reopened, *source, kChunk * 3, 500);
+  CHECK(shared && shared->data() == slot.view.data());
+  CHECK(fx.tryPin(*other, reopened, *source, kChunk * 8, 100).has_value());  // The unpinned chunk is still here too.
+  CHECK_EQ(source->ops(), reads);
+  fx.cache->release(*other);
+  // Closed again while the first record still names it, then the record goes: now the state does.
+  reopened.reset();
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  CHECK(checkPattern(slot.view.data(), kChunk * 3, 500));
+  fx.cache->release(*ledger);
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+  // And only now is the identity free for a state of another size.
+  auto resized = fx.open(liar);
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+}
+
+TEST(a_read_in_flight_keeps_the_file_state_alive) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("flight", kChunk * 16);
+  auto file = fx.open(source);
+  source->gated = true;
+  auto ledger = fx.ledger();
+  CacheRead advice = fx.want(file, *source, kChunk, 100);
+  fx.cache->submit(*ledger, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+  advice.file.reset();
+  file.reset();
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  CHECK_EQ(source->release(), (size_t)1);  // Completes into the state, then lets it go.
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+  fx.cache->release(*ledger);
+}
+
+// ---- The fix round: the findings of the review of 2026-11-29, each as a test
+
+std::exception_ptr queueFull() {
+  return std::make_exception_ptr(std::system_error(EAGAIN, std::generic_category(), "queue full"));
+}
+
+// Whether the page at this address holds memory.
+bool inCore(const char* address) {
+  unsigned char state = 0;
+  void* page = (void*)((uintptr_t)address & ~(uintptr_t)4095);
+  return ::mincore(page, 4096, &state) == 0 && (state & 1);
+}
+
+// Review item 1. A fetch that is requeued for a retry can be reissued, completed and deleted by
+// another thread while the retrying thread sleeps; that thread must still have a file to wake up to.
+TEST(a_retry_keeps_the_file_while_it_sleeps) {
+  CacheOptions options = smallOptions();
+  options.retryDelay = std::chrono::milliseconds(300);
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("retrylife", kChunk * 16);
+  source->form = {0, kChunk, 4};
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  source->gated = true;
+  std::atomic<bool> paused = false, resume = false;
+  int calls = 0;
+  CacheRead need = fx.want(file, *source, 0, 100);             // Fails, so it leaves no record.
+  CacheRead advice = fx.want(file, *source, kChunk * 5, 100);  // Advisory, so nothing waits on it.
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&need, 1), std::span<const CacheRead>(&advice, 1),
+                   [&](size_t, ReadView, std::exception_ptr error) {
+    ++calls;
+    CHECK(error != nullptr);
+    paused.store(true);
+    paused.notify_all();
+    resume.wait(false);  // The failed read's completion pauses here, its op already out of the in-flight count.
+  });
+  CHECK_EQ(source->held(), (size_t)2);
+  source->gated = false;  // What is reissued from here on completes inside read().
+  need.file.reset();
+  advice.file.reset();
+  file.reset();           // Only the two fetches keep the state now.
+  source->fault = [](const ReadOp& op, uint64_t number) -> std::exception_ptr {
+    if (op.offset == 0) return std::make_exception_ptr(std::runtime_error("injected"));
+    return number == 1 ? queueFull() : nullptr;  // The advisory read: refused once, fine when reissued.
+  };
+  std::thread failing([&] { source->release(1); });
+  paused.wait(false);
+  std::thread retrying([&] { source->release(1); });  // Refused with nothing in flight: requeues, then sleeps.
+  while (fx.cache->stats().fetchRetries == 0) std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  resume.store(true);
+  resume.notify_all();  // The paused completion goes on: it reissues the requeued fetch, which completes.
+  failing.join();
+  // Both fetches are gone and the retrying thread still sleeps. The state must be there for it.
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  retrying.join();
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(calls, 1);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+  fx.cache->release(*ledger);
+}
+
+#ifndef CACHE_TEST_OLD_CORE
+// Review item 3, second half. Two opens of one identity that both found nothing: the one that
+// publishes second must check the size against the winner, as the first lookup does.
+TEST(opens_that_race_agree_on_size_or_fail) {
+  for (bool sameSize : {true, false}) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("race", kChunk * 16);
+    auto rival = std::make_shared<GateSource>("race", sameSize ? kChunk * 16 : kChunk * 17);
+    std::shared_ptr<FileState> second;
+    bool raced = false;
+    fx.onHook = [&](HookPoint at) {
+      if (at != HookPoint::OPEN_BUILT || raced) return;
+      raced = true;
+      second = fx.open(rival);  // The other open publishes first.
+    };
+    std::shared_ptr<FileState> first;
+    bool conflict = false;
+    try {
+      first = fx.open(source);
+    } catch (const std::invalid_argument&) {
+      conflict = true;
+    }
+    CHECK(raced && second);
+    if (sameSize) CHECK(first && first.get() == second.get());
+    else CHECK(conflict && !first);
+    CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+    CHECK(fx.alloc->used.load() > 0);
+    first.reset();
+    second.reset();
+    CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);  // The loser's state and its charges went when it lost.
+    CHECK_EQ(fx.cache->stats().chargedBytes, fx.engine->used.load());
+  }
+}
+#endif
+
+// Review item 4. Every allocation of the core is under the cap, also the ones that hold no data.
+TEST(ledgers_alone_cannot_exceed_the_cap) {
+  CacheOptions options = smallOptions();
+  options.capacityBytes = engineOverhead(options) + 512 * 1024;
+  Fixture fx(options);
+  std::vector<std::shared_ptr<Ledger>> ledgers;
+  bool refused = false;
+  for (int i = 0; i < 20000 && !refused; ++i) {
+    try {
+      ledgers.push_back(fx.ledger());
+    } catch (const CacheFullError&) {
+      refused = true;
+    }
+  }
+  CHECK(refused);
+  CHECK(ledgers.size() > 100 && ledgers.size() < 4000);
+  CacheStats full = fx.cache->stats();
+  CHECK(full.peakChargedBytes <= options.capacityBytes);
+  // Released and destroyed, the ledgers leave their groups pooled and charged, and their thread's
+  // shard keeps a few of their blocks; the other blocks go back. The same number fits again, exactly.
+  size_t held = ledgers.size();
+  for (auto& ledger : ledgers) fx.cache->release(*ledger);
+  ledgers.clear();
+#ifndef CACHE_TEST_OLD_CORE
+  CHECK(fx.cache->stats().chargedBytes + (held - 64) * 1024 < full.chargedBytes);
+#endif
+  for (size_t i = 0; i < held; ++i) ledgers.push_back(fx.ledger());
+  CacheStats again = fx.cache->stats();
+  CHECK_EQ(again.chargedBytes, full.chargedBytes);
+#ifndef CACHE_TEST_OLD_CORE
+  CHECK_EQ(again.ledgerGroups, full.ledgerGroups);
+  CHECK_EQ(again.ledgerNodes, full.ledgerNodes);
+#endif
+  for (auto& ledger : ledgers) fx.cache->release(*ledger);
+  ledgers.clear();
+#ifndef CACHE_TEST_OLD_CORE
+  // A thread's next requests come out of what its last ones left: not one reservation, not one byte.
+  auto requests = [&] {
+    for (int i = 0; i < 16; ++i) ledgers.push_back(fx.ledger(std::make_shared<CountingPins>()));
+    for (auto& ledger : ledgers) fx.cache->release(*ledger);
+    ledgers.clear();
+  };
+  requests();
+  uint64_t reservations = fx.engine->attempts.load();
+  uint64_t charged = fx.cache->stats().chargedBytes;
+  for (int i = 0; i < 50; ++i) requests();
+  CHECK_EQ(fx.engine->attempts.load(), reservations);
+  CHECK_EQ(fx.cache->stats().chargedBytes, charged);
+#endif
+}
+
+#ifndef CACHE_TEST_OLD_CORE
+// Data that fills the cap stops short of it by the part kept for bookkeeping: new ledgers and pins of
+// resident bytes still fit, here with eviction off, so that nothing could have made room for them.
+TEST(data_at_the_cap_leaves_room_for_bookkeeping) {
+  CacheOptions options = smallOptions();
+  options.evict = false;
+  uint64_t fixed = engineOverhead(options);
+  options.bookkeepingReserveBytes = fixed + 256 * 1024;
+  options.capacityBytes = fixed + 256 * 1024 + 1024 * kChunk + kSlack;
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("floor", kChunk * 2048);
+  source->logging = false;
+  auto file = fx.open(source);
+  uint64_t loaded = 0;
+  for (; loaded < 2048; ++loaded) {
+    auto loader = fx.ledger();
+    Slot slot = fx.pin(*loader, file, *source, loaded * kChunk, 100);
+    fx.cache->release(*loader);
+    if (slot.error) break;
+  }
+  CHECK(loaded >= 1000 && loaded <= 1024 + kSlack / kChunk);  // Data took its share and was refused the rest.
+  CacheStats full = fx.cache->stats();
+  CHECK(full.chargedBytes + 200 * 1024 <= options.capacityBytes);
+  // Sixteen requests arrive, each with an account and pins of resident bytes: none is refused.
+  std::vector<std::shared_ptr<Ledger>> ledgers;
+  bool refused = false;
+  try {
+    for (int i = 0; i < 16; ++i) {
+      ledgers.push_back(fx.ledger(std::make_shared<CountingPins>()));
+      for (uint64_t c = 0; c < 32; ++c) {
+        CHECK(fx.tryPin(*ledgers.back(), file, *source, (c * 31 + (uint64_t)i) * kChunk, 100).has_value());
+      }
+    }
+  } catch (const CacheFullError&) {
+    refused = true;
+  }
+  CHECK(!refused);
+  CHECK(fx.cache->stats().peakChargedBytes <= options.capacityBytes);
+  // And data still cannot have what is left of the reserve.
+  auto late = fx.ledger();
+  CHECK(fx.pin(*late, file, *source, 2047 * kChunk, 100).error != nullptr);
+  fx.cache->release(*late);
+  for (auto& ledger : ledgers) fx.cache->release(*ledger);
+}
+
+TEST(bookkeeping_is_exhausted_without_filling_data) {
+  CacheOptions options = smallOptions();
+  options.evict = false;
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("meta", kChunk * 4096);
+  source->logging = false;
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 4096);
+  auto pins = std::make_shared<CountingPins>();
+  auto ledger = fx.ledger(pins);
+  CHECK(fx.tryPin(*ledger, file, *source, 0, 100).has_value());
+  // Room for a few more nodes, not for the ledger's next index table.
+  fx.engine->limit = fx.engine->used.load() + 6 * 1024;
+  uint64_t data = fx.alloc->used.load();
+  uint64_t pinned = 1;
+  bool refused = false;
+  for (uint64_t i = 1; i < 4096 && !refused; ++i) {
+    try {
+      CHECK(fx.tryPin(*ledger, file, *source, i * kChunk, 100).has_value());
+      ++pinned;
+    } catch (const CacheFullError& full) {
+      refused = true;
+      CHECK(!full.scanned());
+    }
+  }
+  CHECK(refused && pinned > 50 && pinned < 1000);
+  CHECK_EQ(fx.alloc->used.load(), data);          // The data account was not touched.
+  CHECK(fx.engine->peak.load() <= fx.engine->limit);
+  // The refused pin left nothing behind, and refusing it again and again grows nothing.
+  CHECK_EQ(pins->held.load(), pinned * kChunk);
+  CHECK_EQ(fx.cache->ledgerRecords(*ledger), (size_t)pinned);
+  uint64_t used = fx.engine->used.load();
+  for (int k = 0; k < 200; ++k) {
+    bool again = false;
+    try {
+      fx.tryPin(*ledger, file, *source, pinned * kChunk, 100);
+    } catch (const CacheFullError&) {
+      again = true;
+    }
+    CHECK(again);
+  }
+  CHECK_EQ(fx.cache->ledgerRecords(*ledger), (size_t)pinned);
+  CHECK_EQ(fx.engine->used.load(), used);
+  CHECK_EQ(pins->held.load(), pinned * kChunk);
+  CHECK(fx.tryPin(*ledger, file, *source, 0, 100).has_value());  // What it holds, it still finds.
+  // Pool reuse: the next ledger pins as much with the nodes and the cover array the first left.
+  uint64_t nodes = fx.cache->stats().ledgerNodes;
+  fx.cache->release(*ledger);
+  ledger.reset();
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+  auto next = fx.ledger(pins);
+  for (uint64_t i = 0; i < pinned; ++i) CHECK(fx.tryPin(*next, file, *source, i * kChunk, 100).has_value());
+  CHECK_EQ(fx.cache->stats().ledgerNodes, nodes);
+  CHECK(fx.engine->peak.load() <= fx.engine->limit);
+  fx.cache->release(*next);
+  next.reset();
+  file.reset();
+  fx.cache.reset();
+  CHECK_EQ(fx.engine->used.load(), (uint64_t)0);  // The engine gives all of its bookkeeping back.
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+#endif
+
+// Review item 5, first half. Adoption transfers nodes; it must not allocate, whatever it has to index.
+TEST(adoption_allocates_nothing) {
+  for (bool parented : {true, false}) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("adoptalloc", kChunk * 4096);
+    source->logging = false;
+    auto file = fx.open(source);
+    fx.warm(file, *source, 0, kChunk * 4096);
+    auto pins = std::make_shared<CountingPins>();
+    std::shared_ptr<Ledger> scope = fx.ledger(pins);
+    CHECK(fx.tryPin(*scope, file, *source, 0, 100).has_value());
+    for (int rounds = 0; rounds < 3; ++rounds) {
+      auto round = fx.cache->createLedger(ReadRole::REQUEST, pins, parented ? scope : nullptr);
+      // More new entries than the scope's index has room for when the round begins.
+      for (uint64_t i = 0; i < 300; ++i) {
+        CHECK(fx.tryPin(*round, file, *source, (1 + rounds * 300 + i) * 2 * kChunk, 100).has_value());
+      }
+      uint64_t reservations = fx.engine->attempts.load() + fx.alloc->attempts.load();
+      countingNews = true;
+      newCalls = 0;
+      fx.cache->adopt(*scope, *round);
+      countingNews = false;
+      CHECK_EQ(newCalls, (size_t)0);
+      CHECK_EQ(fx.engine->attempts.load() + fx.alloc->attempts.load(), reservations);
+      CHECK_EQ(pins->held.load(), kChunk * (1 + (rounds + 1) * 300));
+    }
+    // Everything adopted is the scope's. Asking for it again takes no charge, and at most one more
+    // record for an entry that an unparented round could not have indexed without allocating.
+    size_t records = fx.cache->ledgerRecords(*scope);
+    CHECK_EQ(records, (size_t)901);
+    for (int pass = 0; pass < 3; ++pass) {
+      for (uint64_t i = 0; i < 900; ++i) CHECK(fx.tryPin(*scope, file, *source, (1 + i) * 2 * kChunk, 100).has_value());
+      if (pass == 0) records = fx.cache->ledgerRecords(*scope);
+    }
+    CHECK(records <= (parented ? (size_t)901 : (size_t)1802));
+    CHECK_EQ(fx.cache->ledgerRecords(*scope), records);
+    CHECK_EQ(pins->held.load(), kChunk * 901);
+    fx.cache->reclaim(kChunk * 4096, true);
+    CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)901);
+    fx.cache->release(*scope);
+    CHECK_EQ(pins->held.load(), (uint64_t)0);
+  }
+}
+
+// Review item 5, second half. Asks [i, j] for every i and growing j: one record per start, not one
+// per ask.
+TEST(records_follow_starts_not_asks) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("starts", kChunk * 64);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 64);
+  auto pins = std::make_shared<CountingPins>();
+  std::shared_ptr<Ledger> scope = fx.ledger(pins);
+  const uint64_t starts = 40;
+  size_t asks = 0;
+  for (uint64_t j = 0; j < starts; ++j) {
+    for (uint64_t i = 0; i <= j; ++i, ++asks) {
+      uint64_t offset = i * kChunk, length = (j - i) * kChunk + 100;  // Chunks i to j.
+      // Half directly, half through a child round that is adopted: both must fold into the same record.
+      if ((i + j) % 2) {
+        auto view = fx.tryPin(*scope, file, *source, offset, length);
+        CHECK(view && checkPattern(view->data(), offset, length));
+      } else {
+        auto round = fx.cache->createLedger(ReadRole::REQUEST, pins, scope);
+        CHECK(viewOk(fx.pin(*round, file, *source, offset, length), offset, length));
+        fx.cache->adopt(*scope, *round);
+      }
+    }
+  }
+  CHECK_EQ(asks, (size_t)820);
+  CHECK(fx.cache->ledgerRecords(*scope) <= starts);
+  CHECK(fx.cache->ledgerNodes(*scope) <= 2);
+  CHECK_EQ(pins->held.load(), kChunk * starts);
+  // The one record per start still holds everything its asks were given.
+  fx.cache->reclaim(kChunk * 64, true);
+  CHECK_EQ(fx.cache->stats().restoredChunks, starts);
+  auto whole = fx.tryPin(*scope, file, *source, 0, kChunk * (starts - 1) + 100);
+  CHECK(whole && checkPattern(whole->data(), 0, kChunk * (starts - 1) + 100));
+  fx.cache->release(*scope);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+// Review item 6. A read that was refused, requeued for its retry and then cancelled by the file's
+// expiry has written to its chunk: that memory has to go before the reservation does.
+TEST(expiry_discards_what_a_retried_read_wrote) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("retryexpire", kChunk * 16);
+  source->form = {0, kChunk, 2};
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  Slot anchor = fx.pin(*ledger, file, *source, 0, 100);
+  CHECK(viewOk(anchor, 0, 100));
+  const char* base = anchor.view.data();
+  CHECK(inCore(base) && !inCore(base + kChunk * 4));
+  uint64_t charged = fx.alloc->used.load();
+  source->gated = true;
+  Round round(2);
+  CacheRead reads[2] = {fx.want(file, *source, kChunk * 4, 100), fx.want(file, *source, kChunk * 9, 100)};
+  fx.cache->submit(*ledger, reads, {}, round.done());
+  CHECK_EQ(source->held(), (size_t)2);
+  uint64_t issued = source->ops();
+  source->fault = [&](const ReadOp& op, uint64_t) -> std::exception_ptr {
+    return op.offset == kChunk * 4 ? queueFull() : readSourceError(source->identity(), ESTALE);
+  };
+  CHECK_EQ(source->release(1), (size_t)1);   // Refused after a partial write; waits for the other completion.
+  CHECK(inCore(base + kChunk * 4));
+  CHECK_EQ(source->release(1), (size_t)1);   // The other read proves the file gone.
+  CHECK_EQ(source->ops(), issued);           // The retry is cancelled, not reissued.
+  CHECK(round.slots[0].calls == 1 && failedWith<ReadExpiredError>(round.slots[0].error));
+  CHECK(round.slots[1].calls == 1 && failedWith<ReadExpiredError>(round.slots[1].error));
+  CHECK(!inCore(base + kChunk * 4));         // What the refused read wrote is discarded,
+  CHECK(!inCore(base + kChunk * 9));
+  CHECK_EQ(fx.alloc->used.load(), charged);  // and only then uncharged.
+  CHECK(inCore(base));
+  fx.cache->release(*ledger);
+}
+
+// Review item 7. A ledger, like a file handle and a read in flight, keeps the engine's state alive.
+TEST(ledgers_and_reads_may_outlive_the_cache_object) {
+  auto options = smallOptions();
+  auto make = [&](const std::shared_ptr<CapAllocation>& engine) {
+#ifdef CACHE_TEST_OLD_CORE
+    (void)engine;
+    return std::make_unique<RangeCache>(options);
+#else
+    return std::make_unique<RangeCache>(options, engine);
+#endif
+  };
+  {  // An empty ledger nobody released.
+    auto engine = std::make_shared<CapAllocation>();
+    auto cache = make(engine);
+    auto ledger = cache->createLedger(ReadRole::REQUEST, nullptr);
+    cache.reset();
+    ledger.reset();
+    CHECK_EQ(engine->used.load(), (uint64_t)0);
+  }
+  {  // A ledger whose record is all that keeps a closed file's state.
+    auto engine = std::make_shared<CapAllocation>();
+    auto alloc = std::make_shared<CapAllocation>();
+    auto cache = make(engine);
+    auto source = std::make_shared<GateSource>("outlive", kChunk * 8);
+    auto file = cache->open(source->identity(), source->size(), source, alloc);
+    auto pins = std::make_shared<CountingPins>();
+    auto ledger = cache->createLedger(ReadRole::REQUEST, pins);
+    Round round(1);
+    CacheRead read = Fixture::want(file, *source, kChunk * 2, 300);
+    cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    CHECK(viewOk(round.slots[0], kChunk * 2, 300));
+    read.file.reset();
+    file.reset();
+    cache.reset();
+    CHECK(checkPattern(round.slots[0].view.data(), kChunk * 2, 300));
+    CHECK(alloc->used.load() > 0);
+    ledger.reset();  // Releases itself, and with its record the file's state and the engine go.
+    CHECK_EQ(pins->held.load(), (uint64_t)0);
+    CHECK_EQ(alloc->used.load(), (uint64_t)0);
+    CHECK_EQ(engine->used.load(), (uint64_t)0);
+  }
+  {  // A read in flight, with a slot waiting on it.
+    auto engine = std::make_shared<CapAllocation>();
+    auto alloc = std::make_shared<CapAllocation>();
+    auto cache = make(engine);
+    auto source = std::make_shared<GateSource>("outlive2", kChunk * 8);
+    auto file = cache->open(source->identity(), source->size(), source, alloc);
+    auto ledger = cache->createLedger(ReadRole::REQUEST, nullptr);
+    source->gated = true;
+    Round round(1);
+    CacheRead read = Fixture::want(file, *source, kChunk * 5, 300);
+    cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    read.file.reset();
+    file.reset();
+    cache.reset();
+    CHECK_EQ(round.slots[0].calls, 0);
+    CHECK_EQ(source->release(), (size_t)1);
+    CHECK_EQ(round.slots[0].calls, 1);
+    CHECK(viewOk(round.slots[0], kChunk * 5, 300));
+    ledger.reset();
+    CHECK_EQ(alloc->used.load(), (uint64_t)0);
+    CHECK_EQ(engine->used.load(), (uint64_t)0);
+  }
+  // Many ledgers, made on several threads, that die together after the cache object: every one of
+  // them may be the engine's last user, and exactly one of them is.
+  for (int round = 0; round < 200; ++round) {
+    auto engine = std::make_shared<CapAllocation>();
+    auto cache = make(engine);
+    constexpr int kThreads = 4;
+    std::vector<std::shared_ptr<Ledger>> ledgers[kThreads];
+    std::atomic<int> ready = 0;
+    std::atomic<bool> go = false;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t] {
+        for (int i = 0; i < 3; ++i) ledgers[t].push_back(cache->createLedger(ReadRole::REQUEST, nullptr));
+        ready.fetch_add(1);
+        while (!go.load()) std::this_thread::yield();
+        ledgers[t].clear();
+      });
+    }
+    while (ready.load() != kThreads) std::this_thread::yield();
+    cache.reset();
+    go.store(true);
+    for (auto& thread : threads) thread.join();
+    CHECK_EQ(engine->used.load(), (uint64_t)0);
+  }
+}
+
+// Review item 8. A source's maximum is a maximum: a chunk larger than it is read in several ops.
+TEST(a_source_maximum_under_a_chunk_is_respected) {
+  for (uint64_t maximum : {(uint64_t)1000, kChunk / 4, kChunk + 1000}) {
+    Fixture fx;
+    uint64_t size = kChunk * 16 + 300;
+    auto source = std::make_shared<GateSource>("maximum", size);
+    source->form = {0, maximum, 2};
+    auto file = fx.open(source);
+    auto ledger = fx.ledger();
+    Slot whole = fx.pin(*ledger, file, *source, 0, size);
+    CHECK(viewOk(whole, 0, size));
+    uint64_t bytes = 0;
+    bool within = true;
+    for (const auto& op : source->log()) {
+      within = within && op.length <= maximum;
+      bytes += op.length;
+    }
+    CHECK(within);
+    CHECK_EQ(bytes, size);
+    CHECK(source->peak() <= 2);
+    // A failure in the middle of a chunk's ops fails the chunk and leaves nothing of it.
+    fx.cache->release(*ledger);
+    fx.cache->reclaim(kChunk * 32, true);
+    ledger = fx.ledger();
+    uint64_t before = fx.alloc->used.load();
+    source->fault = [&](const ReadOp& op, uint64_t) -> std::exception_ptr {
+      return op.offset > kChunk * 3 ? std::make_exception_ptr(std::runtime_error("injected")) : nullptr;
+    };
+    Slot refused = fx.pin(*ledger, file, *source, kChunk * 3, 100);
+    if (maximum < kChunk) {
+      CHECK(failedWith<std::runtime_error>(refused.error));
+      CHECK_EQ(fx.alloc->used.load(), before);
+      CHECK(!fx.tryPin(*ledger, file, *source, kChunk * 3, 100).has_value());
+    }
+    source->fault = nullptr;
+    CHECK(viewOk(fx.pin(*ledger, file, *source, kChunk * 3, 100), kChunk * 3, 100));
+    fx.cache->release(*ledger);
+  }
+}
+
+#ifndef CACHE_TEST_OLD_CORE
+// Review item 9. Memory that would not go stays charged, once, until it does go or is filled again.
+TEST(a_failed_discard_keeps_one_charge) {
+  CacheOptions options = smallOptions();
+  bool failing = false;
+  options.testFailDiscard = [&] { return failing; };
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("stale", kChunk * 16);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 4 - 16);  // Chunks 0 to 3.
+  uint64_t loaded = fx.alloc->used.load();
+  failing = true;
+  CHECK_EQ(fx.cache->reclaim(kChunk * 16, true), (uint64_t)0);
+  CHECK(fx.cache->stats().discardFailures >= 1);
+  CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)4);
+  CHECK_EQ(fx.alloc->used.load(), loaded);  // Still allocated, so still charged.
+  auto probe = fx.ledger();
+  CHECK(!fx.tryPin(*probe, file, *source, kChunk, 100).has_value());  // And not readable.
+  // A fill takes the chunk with the charge it still has: one allocation, one charge.
+  for (int round = 0; round < 5; ++round) {
+    CHECK(viewOk(fx.pin(*probe, file, *source, kChunk, 100), kChunk, 100));
+    CHECK_EQ(fx.alloc->used.load(), loaded);
+    CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)3);
+    fx.cache->release(*probe);
+    probe = fx.ledger();
+    CHECK_EQ(fx.cache->reclaim(kChunk * 16, true), (uint64_t)0);  // Fails again: stale again, charged as before.
+    CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)4);
+    CHECK_EQ(fx.alloc->used.load(), loaded);
+  }
+  // A failed fill whose memory will not go either.
+  source->fault = [](const ReadOp&, uint64_t) { return std::make_exception_ptr(std::runtime_error("injected")); };
+  CHECK(failedWith<std::runtime_error>(fx.pin(*probe, file, *source, kChunk * 8, 100).error));
+  CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)5);
+  CHECK_EQ(fx.alloc->used.load(), loaded + kChunk);
+  source->fault = nullptr;
+  CHECK(viewOk(fx.pin(*probe, file, *source, kChunk * 8, 100), kChunk * 8, 100));
+  CHECK_EQ(fx.alloc->used.load(), loaded + kChunk);
+  fx.cache->release(*probe);
+  // Once the discard works again a pass frees the stale chunks without a scan, and their charge with them.
+  failing = false;
+  CHECK_EQ(fx.cache->reclaim(kChunk * 16, true), kChunk * 5);
+  CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), loaded - kChunk * 4);
+  file.reset();
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+#endif
+
+// Item B of the fix round. A child ledger shares its parent's entitlement and relies on what the
+// parent already holds.
+TEST(a_child_relies_on_what_its_parent_holds) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("child", kChunk * 32);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 32);
+  auto pins = std::make_shared<CountingPins>();
+  std::shared_ptr<Ledger> scope = fx.ledger(pins);
+  auto held = fx.tryPin(*scope, file, *source, 100, kChunk * 2);  // Chunks 0 to 2.
+  CHECK(held.has_value());
+  CHECK_EQ(pins->held.load(), kChunk * 3);
+  auto child = fx.cache->createLedger(ReadRole::REQUEST, pins, scope);
+  auto again = fx.tryPin(*child, file, *source, 100, kChunk * 2);
+  CHECK(again && again->data() == held->data());
+  Slot through = fx.pin(*child, file, *source, 200, kChunk);  // Inside it, through a round's submit.
+  CHECK(viewOk(through, 200, kChunk));
+  CHECK_EQ(fx.cache->ledgerRecords(*child), (size_t)0);  // No record,
+  CHECK_EQ(fx.cache->ledgerNodes(*child), (size_t)0);
+  CHECK_EQ(pins->held.load(), kChunk * 3);               // and no charge.
+  // New coverage is the child's own until it is adopted.
+  CHECK(fx.tryPin(*child, file, *source, kChunk * 8, 100).has_value());
+  CHECK_EQ(fx.cache->ledgerRecords(*child), (size_t)1);
+  CHECK_EQ(pins->held.load(), kChunk * 4);
+  fx.cache->adopt(*scope, *child);
+  CHECK_EQ(pins->held.load(), kChunk * 4);
+  CHECK_EQ(fx.cache->ledgerRecords(*scope), (size_t)2);
+  // A child that is released instead gives back what was its alone.
+  auto dropped = fx.cache->createLedger(ReadRole::REQUEST, pins, scope);
+  CHECK(fx.tryPin(*dropped, file, *source, kChunk * 12, 100).has_value());
+  CHECK(fx.tryPin(*dropped, file, *source, kChunk * 8, 100).has_value());
+  CHECK_EQ(fx.cache->ledgerRecords(*dropped), (size_t)1);
+  CHECK_EQ(pins->held.load(), kChunk * 5);
+  fx.cache->release(*dropped);
+  CHECK_EQ(pins->held.load(), kChunk * 4);
+  fx.cache->reclaim(kChunk * 32, true);
+  CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)4);
+  // A child has its parent's role, account and engine.
+  auto refuses = [&](ReadRole role, std::shared_ptr<PinAccount> account) {
+    try {
+      fx.cache->createLedger(role, std::move(account), scope);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  CHECK(refuses(ReadRole::OPERATION, pins));
+  CHECK(refuses(ReadRole::REQUEST, std::make_shared<CountingPins>()));
+  CHECK(refuses(ReadRole::REQUEST, nullptr));
+  fx.cache->release(*scope);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+// Item C of the fix round. A slot can fall due while the core is issuing reads: here the read it
+// waited for completes inside read(), issued by another read's completion. Its callback must still be
+// able to read the same file again, cold, and see that read complete before it returns.
+TEST(a_completion_can_read_the_same_file_again) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("reenter", kChunk * 16);
+  source->form = {0, kChunk, 1};  // One op at a time: the second slot's read waits inside the core.
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  source->gated = true;
+  CacheRead reads[2] = {fx.want(file, *source, kChunk * 2, 100), fx.want(file, *source, kChunk * 9, 100)};
+  CacheRead inner = fx.want(file, *source, kChunk * 12, 100);
+  Round nested(1);
+  bool completedInside = false;
+  int calls = 0;
+  fx.cache->submit(*ledger, reads, {}, [&](size_t slot, ReadView, std::exception_ptr error) {
+    ++calls;
+    CHECK(!error);
+    if (slot != 1) return;
+    fx.cache->submit(*ledger, std::span<const CacheRead>(&inner, 1), {}, nested.done());
+    completedInside = nested.slots[0].calls == 1;
+  });
+  CHECK_EQ(source->held(), (size_t)1);
+  source->gated = false;                   // The queued read will complete inside read().
+  CHECK_EQ(source->release(1), (size_t)1); // Completing the first issues the second.
+  CHECK_EQ(calls, 2);
+  CHECK(completedInside);
+  CHECK(viewOk(nested.slots[0], kChunk * 12, 100));
+  fx.cache->release(*ledger);
+}
+
+#ifndef CACHE_TEST_OLD_CORE
+// The review's ordering audit asked for barriers inside the scan. Adoption after each node the scan
+// has read: whichever node holds the round's record then, the scan must find it once it gets there.
+TEST(adoption_between_the_nodes_of_a_scan) {
+  for (int after = 0; after < 5; ++after) {
+    for (bool parented : {true, false}) {
+      Fixture fx;
+      auto source = std::make_shared<GateSource>("scanstep", kChunk * 16);
+      auto file = fx.open(source);
+      auto pins = std::make_shared<CountingPins>();
+      std::shared_ptr<Ledger> parent = fx.ledger(pins);
+      auto filler = fx.ledger();  // So that the two ledgers' nodes are not neighbours in the table.
+      CHECK(!fx.pin(*parent, file, *source, 0, 100).error);
+      CHECK(!fx.pin(*filler, file, *source, kChunk * 2, 100).error);
+      auto round = fx.cache->createLedger(ReadRole::REQUEST, pins, parented ? parent : nullptr);
+      Slot kept = fx.pin(*round, file, *source, kChunk * 5, 100);
+      CHECK(!kept.error);
+      int scanned = 0;
+      bool adopted = false;
+      fx.onHook = [&](HookPoint at) {
+        if (at != HookPoint::SCAN_NODE || adopted || scanned++ != after) return;
+        adopted = true;
+        fx.cache->adopt(*parent, *round);
+      };
+      fx.cache->reclaim(kChunk * 16, true);
+      if (!adopted) fx.cache->adopt(*parent, *round);
+      CHECK_EQ(fx.cache->stats().discardedChunks, (uint64_t)0);
+      CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)3);
+      CHECK(checkPattern(kept.view.data(), kChunk * 5, 100));
+      auto again = fx.tryPin(*parent, file, *source, kChunk * 5, 100);
+      CHECK(again && again->data() == kept.view.data());
+      CHECK_EQ(pins->held.load(), kChunk * 2);
+      fx.cache->release(*filler);
+      fx.cache->release(*parent);
+      CHECK_EQ(pins->held.load(), (uint64_t)0);
+    }
+  }
+}
+#endif
+
+#ifndef CACHE_TEST_OLD_CORE
+// Found by the threaded test below, then pinned down here. A child's record reaches further than its
+// parent's record for the same start; adoption folds it into the parent's, which sits in another node.
+// A pass that has read the parent's node and not yet the child's would find the extra chunks in neither.
+TEST(adopting_an_extension_between_the_nodes_of_a_scan) {
+  for (int after = 0; after < 5; ++after) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("extendscan", kChunk * 512);
+    source->logging = false;
+    auto file = fx.open(source);
+    fx.warm(file, *source, 0, kChunk * 512);
+    auto pins = std::make_shared<CountingPins>();
+    std::shared_ptr<Ledger> parent = fx.ledger(pins);
+    // The parent's record for chunk 0, then enough records to fill that node, so that the child's
+    // record for the same start lands in the next one.
+    CHECK(fx.tryPin(*parent, file, *source, 0, 100).has_value());
+    for (uint64_t i = 1; i < 80; ++i) CHECK(fx.tryPin(*parent, file, *source, (100 + i) * kChunk, 100).has_value());
+    CHECK_EQ(fx.cache->ledgerNodes(*parent), (size_t)1);
+    auto child = fx.cache->createLedger(ReadRole::REQUEST, pins, parent);
+    auto view = fx.tryPin(*child, file, *source, 0, kChunk * 5);  // Chunks 0 to 5.
+    CHECK(view.has_value());
+    CHECK_EQ(fx.cache->ledgerNodes(*parent), (size_t)2);
+    CHECK_EQ(pins->held.load(), kChunk * 85);
+    int scanned = 0;
+    bool adopted = false;
+    fx.onHook = [&](HookPoint at) {
+      if (at != HookPoint::SCAN_NODE || adopted || scanned++ != after) return;
+      adopted = true;
+      fx.cache->adopt(*parent, *child);
+    };
+    fx.cache->reclaim(kChunk * 512, true);
+    if (!adopted) fx.cache->adopt(*parent, *child);
+    CHECK_EQ(fx.cache->stats().restoredChunks, (uint64_t)85);  // Every pinned chunk, the five extra ones included.
+    CHECK(view && checkPattern(view->data(), 0, kChunk * 5));
+    CHECK_EQ(fx.cache->ledgerRecords(*parent), (size_t)80);
+    CHECK_EQ(pins->held.load(), kChunk * 85);
+    fx.cache->release(*parent);
+    CHECK_EQ(pins->held.load(), (uint64_t)0);
+  }
+}
+#endif
+
+// ---- Threads
+
+// Many threads pin through ONE ledger while a coordinator retires everything it can, over and over.
+// Every view is checked when it is taken and again at the end, and the account must hold exactly the union.
+TEST(many_threads_on_one_ledger) {
+  CacheOptions options = smallOptions();
+  options.capacityBytes = kChunk * 3000;
+  Fixture fx(options);
+  const uint64_t chunks = 2048;
+  auto source = std::make_shared<GateSource>("threads", kChunk * chunks);
+  source->logging = false;
+  auto file = fx.open(source);
+  auto pins = std::make_shared<CountingPins>();
+  auto shared = fx.ledger(pins);
+  std::atomic<bool> stop = false;
+  std::atomic<uint64_t> passes = 0;
+  std::thread coordinator([&] {
+    while (!stop.load()) {
+      fx.cache->reclaim(kChunk * chunks, true);
+      passes.fetch_add(1);
+    }
+  });
+  std::thread churn([&] {  // Other requests come and go on the same chunks.
+    std::mt19937_64 random(99);
+    while (!stop.load()) {
+      auto mine = fx.ledger(std::make_shared<CountingPins>());
+      for (int i = 0; i < 20; ++i) {
+        uint64_t offset = (random() % (chunks - 4)) * kChunk + random() % 1000;
+        Slot slot = fx.pinWait(*mine, file, *source, offset, 3000);
+        CHECK(viewOk(slot, offset, 3000));
+      }
+      fx.cache->release(*mine);
+    }
+  });
+  struct Held {
+    const char* data;
+    uint64_t offset;
+    uint64_t length;
+  };
+  const int threads = 8;
+  std::vector<std::vector<Held>> held(threads);
+  std::vector<std::thread> pinners;
+  for (int t = 0; t < threads; ++t) {
+    pinners.emplace_back([&, t] {
+      std::mt19937_64 random(1000 + t);
+      for (int i = 0; i < 4000; ++i) {
+        // A third of the file, so threads overlap heavily and repeat each other's asks.
+        uint64_t offset = (random() % (chunks / 3)) * kChunk + random() % 3000;
+        // Mostly small; some long enough to be answered from the residency summary.
+        uint64_t length = 1 + random() % (i % 50 == 0 ? kChunk * 300 : kChunk * 2);
+        auto view = fx.tryPin(*shared, file, *source, offset, length);
+        const char* data;
+        if (view) {
+          data = view->data();
+        } else {
+          Slot slot = fx.pinWait(*shared, file, *source, offset, length);
+          if (slot.error) {
+            failed(__FILE__, __LINE__, "required ask failed under churn");
+            continue;
+          }
+          data = slot.view.data();
+        }
+        if (!checkPattern(data, offset, length)) failed(__FILE__, __LINE__, "bad bytes at pin time");
+        held[t].push_back(Held{data, offset, length});
+      }
+    });
+  }
+  for (auto& thread : pinners) thread.join();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // A few more passes over the finished set.
+  stop.store(true);
+  coordinator.join();
+  churn.join();
+  std::vector<bool> covered(chunks, false);
+  std::vector<uint64_t> ranges;  // Distinct {first chunk, last chunk} asked.
+  size_t bad = 0, asks = 0;
+  for (auto& list : held) {
+    for (const Held& h : list) {
+      if (!checkPattern(h.data, h.offset, h.length)) ++bad;
+      uint64_t end = std::min(h.offset + h.length + 16, kChunk * chunks);
+      for (uint64_t c = h.offset / kChunk; c <= (end - 1) / kChunk; ++c) covered[c] = true;
+      ranges.push_back((h.offset / kChunk) << 32 | (end - 1) / kChunk);
+      ++asks;
+    }
+  }
+  std::sort(ranges.begin(), ranges.end());
+  ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
+  CHECK_EQ(bad, (size_t)0);  // Nothing pinned was ever discarded.
+  uint64_t unionChunks = 0;
+  for (bool c : covered) unionChunks += c;
+  CHECK_EQ(pins->held.load(), unionChunks * kChunk);
+  CHECK(passes.load() > 10);
+  CHECK(fx.cache->stats().peakChargedBytes <= options.capacityBytes);
+  size_t records = fx.cache->ledgerRecords(*shared);
+  std::vector<uint64_t> starts;
+  for (uint64_t range : ranges) starts.push_back(range >> 32);
+  starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+  CHECK(records <= starts.size());  // One record for each chunk an ask started in, however far the asks reached.
+  std::printf("    (%zu asks, %zu distinct ranges, %zu records, %llu chunks held, %llu passes, %llu rescued)\n", asks,
+              ranges.size(), records, (unsigned long long)unionChunks, (unsigned long long)passes.load(),
+              (unsigned long long)fx.cache->stats().rescues);
+  fx.cache->release(*shared);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+  fx.cache->reclaim(kChunk * chunks, true);
+  file.reset();
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// Rounds on several threads, adopted into one scope, under a background coordinator and a tight cap.
+TEST(rounds_adoption_and_background_reclaim_under_pressure) {
+  CacheOptions options = smallOptions();
+  options.capacityBytes = kChunk * 600;
+  options.reclaimReserveBytes = kChunk * 64;
+  options.reclaimBatchBytes = kChunk * 32;
+  Fixture fx(options);
+  const uint64_t chunks = 4096;
+  std::vector<std::shared_ptr<GateSource>> sources;
+  std::vector<std::shared_ptr<FileState>> files;
+  for (int i = 0; i < 4; ++i) {
+    sources.push_back(std::make_shared<GateSource>("pressure" + std::to_string(i), kChunk * chunks + 77 * i));
+    sources.back()->logging = false;
+    files.push_back(fx.open(sources.back()));
+  }
+  std::atomic<uint64_t> full = 0, pinned = 0;
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 8; ++t) {
+    workers.emplace_back([&, t] {
+      std::mt19937_64 random(7 + t);
+      for (int request = 0; request < 300; ++request) {
+        auto pins = std::make_shared<CountingPins>();
+        // Under a hard cap that covers the core's own bookkeeping, even a ledger can be refused.
+        std::shared_ptr<Ledger> scope;
+        try {
+          scope = fx.ledger(pins);
+        } catch (const CacheFullError&) {
+          full.fetch_add(1);
+          continue;
+        }
+        struct Held {
+          const char* data;
+          uint64_t offset;
+          uint64_t length;
+        };
+        std::vector<Held> held;
+        for (int r = 0; r < 4; ++r) {
+          std::shared_ptr<Ledger> round;
+          try {  // Rounds of both kinds: children of the scope, and independent ledgers of its account.
+            round = fx.cache->createLedger(ReadRole::REQUEST, pins, r % 2 ? scope : nullptr);
+          } catch (const CacheFullError&) {
+            full.fetch_add(1);
+            continue;
+          }
+          SyncRound slots(6);
+          std::vector<CacheRead> reads;
+          std::vector<CacheRead> advice;
+          for (int i = 0; i < 6; ++i) {
+            int f = (int)(random() % 4);
+            uint64_t offset = random() % (kChunk * (chunks - 8));
+            uint64_t length = 1 + random() % (kChunk * 3);
+            reads.push_back(Fixture::want(files[f], *sources[f], offset, length));
+            if (i == 0) advice.push_back(Fixture::want(files[f], *sources[f], offset + kChunk * 4, kChunk));
+          }
+          fx.cache->submit(*round, reads, advice, slots.done());
+          slots.wait();
+          bool keep = random() % 4 != 0;
+          for (int i = 0; i < 6; ++i) {
+            const Slot& slot = slots.slots[i];
+            if (slot.calls != 1) failed(__FILE__, __LINE__, "slot did not settle exactly once");
+            if (slot.error) {
+              if (failedWith<CacheFullError>(slot.error)) full.fetch_add(1);
+              else failed(__FILE__, __LINE__, "unexpected slot error");
+              continue;
+            }
+            uint64_t offset = reads[i].extent.offset(), length = reads[i].extent.length();
+            if (!checkPattern(slot.view.data(), offset, length)) failed(__FILE__, __LINE__, "bad bytes at settle");
+            pinned.fetch_add(1);
+            if (keep) held.push_back(Held{slot.view.data(), offset, length});
+          }
+          if (keep) fx.cache->adopt(*scope, *round);
+          else fx.cache->release(*round);
+        }
+        for (const Held& h : held) {
+          if (!checkPattern(h.data, h.offset, h.length)) failed(__FILE__, __LINE__, "an adopted view lost its bytes");
+        }
+        fx.cache->release(*scope);
+        if (pins->held.load() != 0) failed(__FILE__, __LINE__, "pin account not balanced at release");
+      }
+    });
+  }
+  for (auto& thread : workers) thread.join();
+  CacheStats stats = fx.cache->stats();
+  CHECK(stats.peakChargedBytes <= options.capacityBytes);
+  CHECK(fx.alloc->peak.load() <= options.capacityBytes);
+  CHECK(stats.discardedChunks > 1000);
+  CHECK(pinned.load() > 20000);
+  CHECK_EQ(stats.loadingBytes, (uint64_t)0);
+  std::printf("    (%llu pins, %llu refused at the cap, %llu passes, %llu chunks discarded, %llu rescued)\n",
+              (unsigned long long)pinned.load(), (unsigned long long)full.load(), (unsigned long long)stats.passes,
+              (unsigned long long)stats.discardedChunks, (unsigned long long)stats.rescues);
+  files.clear();
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// Child rounds are adopted into a scope while other threads pin through that scope and a coordinator
+// retires everything it can. The review's ordering audit named this combination as untested.
+TEST(rounds_adopted_while_others_pin_through_the_scope) {
+  CacheOptions options = smallOptions();
+  Fixture fx(options);
+  const uint64_t chunks = 2048;
+  auto source = std::make_shared<GateSource>("adoptthreads", kChunk * chunks);
+  source->logging = false;
+  auto file = fx.open(source);
+  auto pins = std::make_shared<CountingPins>();
+  std::shared_ptr<Ledger> scope = fx.ledger(pins);
+  std::atomic<bool> stop = false;
+  std::atomic<uint64_t> passes = 0;
+  std::thread coordinator([&] {
+    while (!stop.load()) {
+      fx.cache->reclaim(kChunk * chunks, true);
+      passes.fetch_add(1);
+    }
+  });
+  struct Held {
+    const char* data;
+    uint64_t offset;
+    uint64_t length;
+  };
+  const int threads = 6;
+  std::vector<std::vector<Held>> held(threads);
+  std::vector<std::thread> workers;
+  for (int t = 0; t < threads; ++t) {
+    workers.emplace_back([&, t] {
+      std::mt19937_64 random(500 + t);
+      for (int i = 0; i < 1500; ++i) {
+        uint64_t offset = (random() % (chunks / 2)) * kChunk + random() % 3000;
+        uint64_t length = 1 + random() % (i % 40 == 0 ? kChunk * 100 : kChunk * 3);
+        const char* data = nullptr;
+        if (t % 2) {  // Through the scope itself.
+          auto view = fx.tryPin(*scope, file, *source, offset, length);
+          if (view) {
+            data = view->data();
+          } else {
+            Slot slot = fx.pinWait(*scope, file, *source, offset, length);
+            if (!slot.error) data = slot.view.data();
+          }
+        } else {      // Through a child round, adopted or dropped.
+          auto round = fx.cache->createLedger(ReadRole::REQUEST, pins, scope);
+          Slot slot = fx.pinWait(*round, file, *source, offset, length);
+          bool keep = random() % 4 != 0;
+          if (!slot.error && keep) data = slot.view.data();
+          if (!slot.error && !checkPattern(slot.view.data(), offset, length)) failed(__FILE__, __LINE__, "bad bytes in a round");
+          if (keep) fx.cache->adopt(*scope, *round);
+          else fx.cache->release(*round);
+          if (slot.error) failed(__FILE__, __LINE__, "required ask failed");
+        }
+        if (!data) continue;
+        if (!checkPattern(data, offset, length)) failed(__FILE__, __LINE__, "bad bytes at pin time");
+        held[t].push_back(Held{data, offset, length});
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  stop.store(true);
+  coordinator.join();
+  std::vector<bool> covered(chunks, false);
+  std::vector<uint64_t> starts;
+  size_t bad = 0;
+  for (auto& list : held) {
+    for (const Held& h : list) {
+      if (!checkPattern(h.data, h.offset, h.length)) ++bad;
+      uint64_t end = std::min(h.offset + h.length + 16, kChunk * chunks);
+      for (uint64_t c = h.offset / kChunk; c <= (end - 1) / kChunk; ++c) covered[c] = true;
+      starts.push_back(h.offset / kChunk);
+    }
+  }
+  CHECK_EQ(bad, (size_t)0);
+  uint64_t unionChunks = 0;
+  for (bool c : covered) unionChunks += c;
+  CHECK_EQ(pins->held.load(), unionChunks * kChunk);  // Dropped rounds gave back exactly what was theirs alone.
+  std::sort(starts.begin(), starts.end());
+  starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+  size_t records = fx.cache->ledgerRecords(*scope);
+  CHECK(records <= starts.size());
+  CHECK(passes.load() > 10);
+  std::printf("    (%zu starts, %zu records, %zu nodes, %llu chunks held, %llu passes, %llu rescued)\n", starts.size(),
+              records, fx.cache->ledgerNodes(*scope), (unsigned long long)unionChunks,
+              (unsigned long long)passes.load(), (unsigned long long)fx.cache->stats().rescues);
+  fx.cache->release(*scope);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+  fx.cache->reclaim(kChunk * chunks, true);
+  file.reset();
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+
+// ---- Second review: close hand-off
+
+// A state that was closed while pinned, opened again, lost its pins while that handle lived and is
+// then closed again has nothing left to wait for: the close itself frees it. What a scan saw at the
+// first close says nothing about the second.
+TEST(a_state_closed_again_after_its_pins_went_is_freed) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("reclose", kChunk * 16);
+  auto file = fx.open(source);
+  auto ledger = fx.ledger(std::make_shared<CountingPins>());
+  CHECK(viewOk(fx.pin(*ledger, file, *source, kChunk * 3, 100), kChunk * 3, 100));
+  file.reset();  // Closed while pinned: it stays.
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  file = fx.open(source);
+  fx.cache->release(*ledger);  // The pins go while a handle is alive: no closed file to look at.
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  file.reset();
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);  // Without settle().
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// The same state, with another thread draining closed files between the close's mark and the rest
+// of the close. The state was on the closed list since its first close; the drain must not be able
+// to free it under the close that is still looking at it.
+TEST(a_close_cannot_lose_its_state_to_a_drain) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("closerace", kChunk * 16);
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  CHECK(viewOk(fx.pin(*ledger, file, *source, kChunk * 3, 100), kChunk * 3, 100));
+  file.reset();
+  file = fx.open(source);
+  fx.cache->release(*ledger);
+  std::atomic<int> marked = 0;
+  std::atomic<bool> drained = false;
+  bool drainedUnderTheClose = false;
+  std::thread drainer([&] {
+    marked.wait(0);
+    fx.cache->settle();
+    drained.store(true);
+  });
+  fx.onHook = [&](HookPoint point) {
+    if (point != HookPoint::CLOSE_MARKED || marked.load()) return;
+    marked.store(1);
+    marked.notify_all();
+    // Long enough for a drain that is not held back to finish.
+    for (int i = 0; i < 200 && !drained.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    drainedUnderTheClose = drained.load();
+  };
+  file.reset();
+  drainer.join();
+  fx.onHook = nullptr;
+  CHECK_EQ(marked.load(), 1);
+  CHECK(!drainedUnderTheClose);
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// A close that arrives late: its handle's last reference went, then the state was opened again and
+// that newer handle went too, all before the first close took a lock. The state must wait for it,
+// and the second handle's box, alive beside the first, is charged while it is.
+TEST(a_late_close_still_finds_its_state) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("lateclose", kChunk * 16);
+  auto file = fx.open(source);
+  FileState* state = file.get();
+  uint64_t charged = fx.alloc->used.load();
+  std::atomic<int> began = 0;
+  std::atomic<int> resume = 0;
+  std::thread::id late;
+  fx.onHook = [&](HookPoint point) {
+    if (point != HookPoint::CLOSE_BEGIN || std::this_thread::get_id() != late) return;
+    began.store(1);
+    began.notify_all();
+    resume.wait(0);
+  };
+  std::thread closer([&, handle = std::move(file)]() mutable {
+    late = std::this_thread::get_id();
+    handle.reset();  // Stops at the hook, before any lock.
+  });
+  began.wait(0);
+  auto again = fx.open(source);  // The same state: its old handle is gone, its old box is not.
+  CHECK(again.get() == state);
+  CHECK_EQ(fx.alloc->used.load(), charged + 64);  // Two boxes exist.
+  again.reset();
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);  // Closed, but the late close is still to come.
+  CHECK(fx.alloc->used.load() >= charged);
+  resume.store(1);
+  resume.notify_all();
+  closer.join();
+  fx.onHook = nullptr;
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// ---- Second review: completions that fall due on another engine's stack
+
+// One engine's source completes another engine's read from inside its own read(): the other
+// engine's slot falls due while this engine is issuing. It waits for that to return, and then
+// settles through the engine it belongs to: its bookkeeping goes back to its own account, and a
+// slot that extends a record finds that record in its own engine's nodes.
+TEST(a_completion_on_another_engines_stack_settles_through_its_own) {
+  Fixture a(smallOptions(), false);
+  Fixture b(smallOptions(), false);
+  auto sourceA = std::make_shared<GateSource>("mine", kChunk * 32);
+  auto sourceB = std::make_shared<GateSource>("theirs", kChunk * 32);
+  auto fileA = a.open(sourceA);
+  auto fileB = b.open(sourceB);
+  auto ledgerA = a.ledger();
+  auto ledgerB = b.ledger();
+  // Both ledgers get their node and index now, so that what follows reserves only what a read needs.
+  CHECK(viewOk(a.pin(*ledgerA, fileA, *sourceA, 0, 100), 0, 100));
+  CHECK(viewOk(b.pin(*ledgerB, fileB, *sourceB, 0, 100), 0, 100));
+  for (int extending = 0; extending < 2; ++extending) {
+    uint64_t idleA = a.engine->used.load();
+    uint64_t idleB = b.engine->used.load();
+    // B's read is in flight and held. The second time it reaches one chunk past a record B has.
+    sourceB->gated = true;
+    uint64_t offsetB = kChunk * 3;
+    uint64_t lengthB = extending ? kChunk + 100 : 100;
+    Round roundB(1);
+    CacheRead readB = Fixture::want(fileB, *sourceB, offsetB, lengthB);
+    b.cache->submit(*ledgerB, std::span<const CacheRead>(&readB, 1), {}, roundB.done());
+    CHECK_EQ(roundB.slots[0].calls, 0);
+    CHECK(b.engine->used.load() > idleB);
+    int delivered = 0;
+    sourceA->fault = [&](const ReadOp&, uint64_t) {
+      sourceB->gated = false;
+      delivered += (int)sourceB->release();
+      return std::exception_ptr();
+    };
+    Round roundA(1);
+    CacheRead readA = Fixture::want(fileA, *sourceA, kChunk * (5 + 4 * (uint64_t)extending), 100);
+    a.cache->submit(*ledgerA, std::span<const CacheRead>(&readA, 1), {}, roundA.done());
+    sourceA->fault = nullptr;
+    CHECK_EQ(delivered, 1);
+    CHECK(viewOk(roundA.slots[0], kChunk * (5 + 4 * (uint64_t)extending), 100));
+    CHECK(viewOk(roundB.slots[0], offsetB, lengthB));
+    CHECK_EQ(a.engine->used.load(), idleA);
+    CHECK_EQ(b.engine->used.load(), idleB);
+    CHECK_EQ(b.cache->ledgerRecords(*ledgerB), (size_t)2);  // Chunk 0, and one record from chunk 3, grown in place.
+  }
+  a.cache->release(*ledgerA);
+  b.cache->release(*ledgerB);
+}
+
+// ---- Second review: a stale chunk's refill that is cancelled before its first op
+
+TEST(a_cancelled_refill_of_a_stale_chunk_gives_its_memory_back_first) {
+  CacheOptions options = smallOptions();
+  bool failing = false;
+  options.testFailDiscard = [&] { return failing; };
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("stalecancel", kChunk * 16);
+  source->form = {0, kChunk, 1};  // One op at a time: a second read waits in the queue.
+  auto file = fx.open(source);
+  auto first = fx.ledger();
+  Slot warmed = fx.pin(*first, file, *source, 0, 100);
+  CHECK(viewOk(warmed, 0, 100));
+  const char* base = warmed.view.data();
+  fx.cache->release(*first);
+  failing = true;
+  CHECK_EQ(fx.cache->reclaim(kChunk * 16, true), (uint64_t)0);  // The discard fails: stale, charged, still there.
+  CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)1);
+  CHECK(inCore(base));
+  uint64_t charged = fx.alloc->used.load();
+  failing = false;
+  // Another read is in flight and held. The stale chunk's refill takes the chunk over and waits
+  // behind it, without an op of its own yet.
+  source->gated = true;
+  auto ledger = fx.ledger();
+  Round other(1);
+  Round refill(1);
+  CacheRead readOther = fx.want(file, *source, kChunk * 8, 100);
+  CacheRead readRefill = fx.want(file, *source, 0, 100);
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&readOther, 1), {}, other.done());
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&readRefill, 1), {}, refill.done());
+  CHECK_EQ(source->held(), (size_t)1);
+  CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), charged + kChunk);  // The other read's chunk; the refill reserved nothing.
+  // The read in flight learns that the file is gone: everything queued is cancelled.
+  source->fault = [&](const ReadOp&, uint64_t) { return readSourceError(source->identity(), ESTALE); };
+  CHECK_EQ(source->release(), (size_t)1);
+  CHECK(other.slots[0].calls == 1 && failedWith<ReadExpiredError>(other.slots[0].error));
+  CHECK(refill.slots[0].calls == 1 && failedWith<ReadExpiredError>(refill.slots[0].error));
+  // The cancelled refill held pages it had inherited. They go before their charge does.
+  CHECK(!inCore(base));
+  CHECK_EQ(fx.alloc->used.load(), charged - kChunk);
+  CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)0);
+  fx.cache->release(*ledger);
+  readOther.file.reset();
+  readRefill.file.reset();
+  file.reset();
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// ---- Second review: the inline path and the seam are one pin
+
+// The same asks through the seam alone, through the seam of a core that pins inline, and through the
+// inline function with the seam behind it, as the facade will call it: the same answers, the same
+// records, the same charges, ask by ask. The first core has a test hook, which sends every pin that
+// is not an index hit through the engine's slow path.
+TEST(the_seam_and_the_inline_path_pin_alike) {
+  struct Way {
+    Fixture fx;
+    std::shared_ptr<GateSource> source;
+    std::shared_ptr<FileState> file;
+    std::shared_ptr<CountingPins> pins = std::make_shared<CountingPins>();
+    std::shared_ptr<Ledger> scope;
+    std::shared_ptr<Ledger> child;
+    bool direct;
+    Way(bool hooked, bool direct) : fx(smallOptions(), hooked), direct(direct) {
+      source = std::make_shared<GateSource>("alike", kChunk * 512);
+      source->logging = false;
+      file = fx.open(source);
+      fx.warm(file, *source, 0, kChunk * 300);  // The rest stays cold: asks there miss.
+      scope = fx.ledger(pins);
+      child = fx.cache->createLedger(ReadRole::REQUEST, pins, scope);
+    }
+    std::optional<ReadView> ask(Ledger& ledger, uint64_t offset, uint64_t length) {
+      ReadExtent extent(source->size(), offset, length);
+      if (direct) {
+        if (auto view = tryPinInline(*pinLedger(ledger), *pinFile(*file), extent)) return view;
+      }
+      return fx.cache->tryPin(ledger, *file, extent, PartKind::DOCS);
+    }
+  };
+  Way seam(true, false);
+  Way inlined(false, false);
+  Way facade(false, true);
+  Way* ways[3] = {&seam, &inlined, &facade};
+  std::mt19937_64 random(20261130);
+  size_t differences = 0;
+  size_t hits = 0;
+  size_t misses = 0;
+  uint64_t lastStart = 0;
+  for (int i = 0; i < 6000; ++i) {
+    // Short pieces, whole runs, asks that begin where an earlier one began and reach further, repeats,
+    // and asks into the cold part.
+    uint64_t start = random() % 5 == 0 ? lastStart : (random() % 340) * kChunk + (random() % 8) * 512;
+    uint64_t length = random() % 4 == 0 ? 1 + random() % (kChunk * 24) : 1 + random() % 3000;
+    if (start + length > kChunk * 512) length = kChunk * 512 - start;
+    lastStart = start;
+    bool throughChild = random() % 3 == 0;
+    std::optional<ReadView> answers[3];
+    for (int w = 0; w < 3; ++w) {
+      Way& way = *ways[w];
+      answers[w] = way.ask(throughChild ? *way.child : *way.scope, start, length);
+    }
+    if (answers[0]) {
+      ++hits;
+      if (!checkPattern(answers[0]->data(), start, length)) ++differences;
+    } else {
+      ++misses;
+    }
+    for (int w = 1; w < 3; ++w) {
+      Way& way = *ways[w];
+      if (answers[w].has_value() != answers[0].has_value()) ++differences;
+      if (answers[w] && answers[0] && answers[w]->size() != answers[0]->size()) ++differences;
+      if (answers[w] && !checkPattern(answers[w]->data(), start, length)) ++differences;
+      if (way.pins->held.load() != seam.pins->held.load()) ++differences;
+      if (way.pins->charges.load() != seam.pins->charges.load()) ++differences;
+      if (way.fx.cache->ledgerRecords(*way.scope) != seam.fx.cache->ledgerRecords(*seam.scope)) ++differences;
+      if (way.fx.cache->ledgerRecords(*way.child) != seam.fx.cache->ledgerRecords(*seam.child)) ++differences;
+    }
+    if (i % 1500 == 1499) {  // The children are adopted and made anew now and then.
+      for (Way* way : ways) {
+        way->fx.cache->adopt(*way->scope, *way->child);
+        way->child = way->fx.cache->createLedger(ReadRole::REQUEST, way->pins, way->scope);
+      }
+    }
+  }
+  CHECK_EQ(differences, (size_t)0);
+  CHECK(hits > 3000 && misses > 300);
+  CHECK(seam.fx.cache->ledgerRecords(*seam.scope) > 100);
+  for (Way* way : ways) {
+    way->fx.cache->release(*way->child);
+    way->fx.cache->release(*way->scope);
+    CHECK_EQ(way->pins->held.load(), (uint64_t)0);
+  }
+}
+
+// A file state and a ledger of two different caches: the facade must never pair them, and if it
+// does, both paths say so instead of pinning through another engine's tables.
+TEST(a_file_of_another_cache_is_refused) {
+  Fixture a(smallOptions(), false);
+  Fixture b(smallOptions(), false);
+  auto source = std::make_shared<GateSource>("foreign", kChunk * 16);
+  auto file = b.open(source);
+  b.warm(file, *source, 0, kChunk * 4);
+  // The ledger is in use, with a node and an index, and its own cache has a file with the same id.
+  auto own = std::make_shared<GateSource>("own", kChunk * 16);
+  auto ownFile = a.open(own);
+  auto ledger = a.ledger();
+  CHECK(viewOk(a.pin(*ledger, ownFile, *own, 0, 100), 0, 100));
+  ReadExtent extent(source->size(), kChunk * 2, 100);
+  CHECK(!tryPinInline(*pinLedger(*ledger), *pinFile(*file), extent).has_value());
+  bool refused = false;
+  try {
+    a.cache->tryPin(*ledger, *file, extent, PartKind::DOCS);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHECK(refused);
+  CHECK(failedWith<std::invalid_argument>(a.pin(*ledger, file, *source, kChunk * 2, 100).error));
+  CHECK_EQ(a.cache->ledgerRecords(*ledger), (size_t)1);
+  a.cache->release(*ledger);
+}
+
+// ---- Second review: growth reserves the whole new allocation
+
+// The least the engine's account must still allow for `attempt` to succeed. A refused attempt has
+// to leave nothing behind, so it can simply be made again with more.
+template <class Attempt> uint64_t headroomFor(Fixture& fx, Attempt&& attempt) {
+  uint64_t base = fx.engine->used.load();
+  uint64_t found = ~(uint64_t)0;
+  for (uint64_t extra = 0; extra <= 64 * 1024 && found == ~(uint64_t)0; extra += 8) {
+    fx.engine->limit = base + extra;
+    if (attempt()) found = extra;
+    else if (fx.engine->used.load() != base) failed(__FILE__, __LINE__, "a refused attempt left a reservation");
+  }
+  fx.engine->limit = ~(uint64_t)0;
+  return found;
+}
+
+// A bucket of the account table that outgrows its array: while the entries are copied both arrays
+// exist, so both are reserved.
+TEST(an_account_bucket_reserves_its_new_array_whole) {
+  CacheOptions options = smallOptions();
+  options.evict = false;  // A refusal is then a refusal, with no pass in between.
+  Fixture fx(options, false);
+  // Eight accounts that fall in one bucket: three sit in the bucket itself, four fill its first
+  // array, and the eighth makes that array grow from four entries to eight.
+  std::vector<std::shared_ptr<CountingPins>> made;
+  std::vector<std::shared_ptr<CountingPins>> same;
+  for (int i = 0; i < 200000 && same.size() < 8; ++i) {
+    made.push_back(std::make_shared<CountingPins>());
+    size_t bucket = RangeCache::accountBucket(made.back().get());
+    same.clear();
+    for (auto& account : made) {
+      if (RangeCache::accountBucket(account.get()) == bucket) same.push_back(account);
+    }
+    if (made.size() < 8) same.clear();
+  }
+  CHECK_EQ(same.size(), (size_t)8);
+  if (same.size() != 8) return;
+  // Blocks and groups for eight ledgers are in the pools already, so only the bucket needs memory.
+  {
+    std::vector<std::shared_ptr<Ledger>> warm;
+    for (int i = 0; i < 8; ++i) warm.push_back(fx.ledger());
+    for (auto& ledger : warm) fx.cache->release(*ledger);
+  }
+  std::vector<std::shared_ptr<Ledger>> ledgers;
+  for (int i = 0; i < 7; ++i) ledgers.push_back(fx.ledger(same[(size_t)i]));
+  uint64_t before = fx.engine->used.load();
+  uint64_t needed = headroomFor(fx, [&] {
+    try {
+      ledgers.push_back(fx.ledger(same[7]));
+      return true;
+    } catch (const CacheFullError&) {
+      return false;
+    }
+  });
+  const uint64_t entry = 2 * sizeof(void*);
+  CHECK_EQ(needed, 8 * entry);                              // The new array, all of it.
+  CHECK_EQ(fx.engine->used.load(), before + 4 * entry);     // The old one is gone and uncharged.
+  for (auto& ledger : ledgers) fx.cache->release(*ledger);
+}
+
+// A read that more than two slots wait for: the fetch's list of waiters grows, and for a moment the
+// old list and the new one both exist.
+TEST(a_fetch_reserves_its_new_waiter_list_whole) {
+  CacheOptions options = smallOptions();
+  options.evict = false;
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("waiters", kChunk * 16);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, 100);
+  std::vector<std::shared_ptr<Ledger>> ledgers;
+  for (int i = 0; i < 4; ++i) {
+    ledgers.push_back(fx.ledger());
+    CHECK(fx.tryPin(*ledgers.back(), file, *source, 0, 100).has_value());  // Each has its node and index now.
+  }
+  source->gated = true;
+  std::vector<std::unique_ptr<Round>> rounds;
+  auto join = [&](size_t who) {
+    return headroomFor(fx, [&] {
+      rounds.push_back(std::make_unique<Round>(1));
+      CacheRead read = Fixture::want(file, *source, kChunk * 5, 100);
+      fx.cache->submit(*ledgers[who], std::span<const CacheRead>(&read, 1), {}, rounds.back()->done());
+      if (rounds.back()->slots[0].calls == 0) return true;  // Waiting on the read: it joined.
+      CHECK(failedWith<CacheFullError>(rounds.back()->slots[0].error));
+      rounds.pop_back();
+      return false;
+    });
+  };
+  join(0);                      // Starts the read. Its list has room for two.
+  uint64_t second = join(1);    // Joins without growth.
+  uint64_t third = join(2);     // The list grows from two to four.
+  uint64_t fourth = join(3);    // Room again.
+  CHECK_EQ(source->held(), (size_t)1);
+  CHECK_EQ(third - second, 4 * sizeof(void*));  // The new list, all of it, beside what a join always needs.
+  CHECK_EQ(fourth, second);
+  source->gated = false;
+  CHECK_EQ(source->release(), (size_t)1);
+  for (auto& round : rounds) CHECK(viewOk(round->slots[0], kChunk * 5, 100));
+  for (auto& ledger : ledgers) fx.cache->release(*ledger);
+}
+
+// A pass asked for more than a batch wants larger buffers. They are reserved whole before they are
+// allocated, and a refusal, by the account or by the allocator, leaves buffers and reservation alone,
+// however often it happens.
+TEST(pass_buffers_grow_whole_or_not_at_all) {
+  Fixture fx(smallOptions(), false);
+  auto source = std::make_shared<GateSource>("passbuf", kChunk * 64);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 8);
+  const uint64_t slot = sizeof(uint64_t) + 1;
+  const uint64_t have = (smallOptions().reclaimBatchBytes / kChunk + 2) * slot;  // What the engine was built with.
+  const uint64_t target = 4 * smallOptions().reclaimBatchBytes;
+  const uint64_t want = (target / kChunk + 2) * slot;
+  uint64_t before = fx.cache->stats().engineBytes;
+  // Room for the difference is not room for the new buffers while the old ones exist.
+  fx.engine->limit = fx.engine->used.load() + (want - have) + 64;
+  fx.cache->reclaim(target, true);
+  CHECK_EQ(fx.cache->stats().engineBytes, before);
+  fx.engine->limit = ~(uint64_t)0;
+  // The allocator refuses, three times over: nothing is kept for buffers that do not exist.
+  for (int round = 0; round < 3; ++round) {
+    fx.warm(file, *source, 0, kChunk * 8);
+    countingNews = true;
+    newCalls = 0;
+    failNewAt = 0;
+    fx.cache->reclaim(target, true);
+    countingNews = false;
+    failNewAt = -1;
+    CHECK(newCalls >= 1);
+    CHECK_EQ(fx.cache->stats().engineBytes, before);
+  }
+  fx.warm(file, *source, 0, kChunk * 8);
+  fx.cache->reclaim(target, true);
+  CHECK_EQ(fx.cache->stats().engineBytes, before + want - have);
+  CHECK(fx.engine->peak.load() >= fx.engine->used.load());
+  file.reset();
+}
+
+// The rule behind the hard cap at the moment it can break: a reservation goes back only after the
+// memory it stood for is freed. While one of these watches, every allocation the test's thread makes
+// is tracked, and at each release to the engine's account what stays reserved since the watch began
+// must still cover what stays allocated since then. With `files` the file account is watched as
+// well and counts with the engine's: for calls that allocate a file's state. (Not for calls that
+// give back what was reserved before the watch began: those move bytes it did not see allocated.)
+struct ReleaseWatch {
+  static constexpr uint64_t kSlack = 4096;  // Array cookies, a test source's queue: nothing near a buffer.
+  Fixture& fx;
+  bool files;
+  uint64_t base;
+  uint64_t worst = 0;  // The most that was allocated beyond what was still reserved.
+  size_t releases = 0;
+  uint64_t reserved() const { return fx.engine->used.load() + (files ? fx.alloc->used.load() : 0); }
+  explicit ReleaseWatch(Fixture& fx, bool files = false) : fx(fx), files(files), base(reserved()) {
+    trackedBytes = 0;
+    trackedCount = 0;
+    trackedOverflow = false;
+    for (TrackedNew& entry : trackedNews) entry.at = nullptr;
+    auto releasing = [this](uint64_t bytes) {
+      ++releases;
+      uint64_t after = reserved() - bytes;
+      uint64_t held = after > base ? after - base : 0;
+      if (trackedBytes > held + kSlack && trackedBytes - held > worst) worst = trackedBytes - held;
+    };
+    fx.engine->releasing = releasing;
+    if (files) fx.alloc->releasing = releasing;
+    trackingNews = true;
+  }
+  ~ReleaseWatch() {
+    trackingNews = false;
+    fx.engine->releasing = nullptr;
+    fx.alloc->releasing = nullptr;
+    trackedCount = 0;
+  }
+};
+
+TEST(a_reservation_goes_back_only_after_its_memory) {
+  // A pass that wants larger buffers, with the first and then the second of the two allocations
+  // refused: the one that was made is freed before the reservation for both is released.
+  {
+    Fixture fx(smallOptions(), false);
+    auto source = std::make_shared<GateSource>("freefirst", kChunk * 64);
+    auto file = fx.open(source);
+    for (long refused = 0; refused < 2; ++refused) {
+      fx.warm(file, *source, 0, kChunk * 8);
+      ReleaseWatch watch(fx);
+      countingNews = true;
+      newCalls = 0;
+      failNewAt = refused;
+      fx.cache->reclaim(4 * smallOptions().reclaimBatchBytes, true);
+      countingNews = false;
+      failNewAt = -1;
+      CHECK(newCalls >= 2);
+      CHECK(watch.releases >= 1);
+      CHECK_EQ(watch.worst, (uint64_t)0);
+      CHECK(!trackedOverflow);
+    }
+  }
+  // An open that fails after it has built the file's state, at each allocation in turn: the state,
+  // 33 KiB of chunk bookkeeping here, is destroyed before what the two accounts reserved goes back.
+  {
+    Fixture fx(smallOptions(), false);
+    auto source = std::make_shared<GateSource>("freefirst-open", kChunk * 16384);
+    size_t refusedOpens = 0;
+    for (long refused = 0; refused < 64; ++refused) {
+      std::shared_ptr<FileState> file;
+      bool opened = false;
+      {
+        ReleaseWatch watch(fx, true);
+        countingNews = true;
+        newCalls = 0;
+        failNewAt = refused;
+        try {
+          file = fx.open(source);
+          opened = true;
+        } catch (const std::bad_alloc&) {
+          ++refusedOpens;
+        }
+        countingNews = false;
+        failNewAt = -1;
+        CHECK_EQ(watch.worst, (uint64_t)0);
+        CHECK(!trackedOverflow);
+      }
+      if (opened) break;
+      CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+    }
+    CHECK(refusedOpens >= 3);
+  }
+  // A submit of many reads: its list of asks and its slots are large. Ordinary, with the slots'
+  // allocations refused, and with a read that completes later and settles the slots from there.
+  for (int how = 0; how < 4; ++how) {
+    Fixture fx(smallOptions(), false);
+    auto source = std::make_shared<GateSource>("freefirst", kChunk * 64);
+    source->logging = false;
+    auto file = fx.open(source);
+    fx.warm(file, *source, 0, kChunk * 8);
+    auto ledger = fx.ledger();
+    constexpr size_t kReads = 3000;
+    std::vector<CacheRead> reads;
+    bool later = how == 3;
+    // Resident bytes, or for the last case 3000 slots that all wait for one cold chunk.
+    for (size_t i = 0; i < kReads; ++i) {
+      uint64_t offset = later ? kChunk * 20 + (i % 500) * 8 : (i % 8) * kChunk + (i / 8) * 8;
+      reads.push_back(Fixture::want(file, *source, offset, 16));
+    }
+    Round round(kReads);
+    CacheDone done = round.done();
+    if (later) source->gated = true;
+    {
+      ReleaseWatch watch(fx);
+      countingNews = how == 1 || how == 2;
+      newCalls = 0;
+      failNewAt = how;  // 1: the Submission. 2: its slots. Otherwise none (allocation 0 is the list).
+      fx.cache->submit(*ledger, reads, {}, std::move(done));
+      countingNews = false;
+      failNewAt = -1;
+      if (later) {
+        CHECK_EQ(round.slots[0].calls, 0);
+        source->gated = false;
+        CHECK_EQ(source->release(), (size_t)1);  // The last slot to settle frees the submission.
+      }
+      CHECK(watch.releases >= 1);
+      CHECK_EQ(watch.worst, (uint64_t)0);
+      CHECK(!trackedOverflow);
+    }
+    size_t settled = 0;
+    size_t refused = 0;
+    for (const Slot& slot : round.slots) {
+      settled += slot.calls == 1;
+      refused += slot.error != nullptr;
+    }
+    CHECK_EQ(settled, kReads);
+    CHECK_EQ(refused, how == 1 || how == 2 ? kReads : (size_t)0);
+    fx.cache->release(*ledger);
+  }
+}
+
+// Every heap allocation of the core, refused in turn. One request-shaped scenario is run again and
+// again, each time with the next allocation failing: whatever was asked for either works or fails
+// cleanly, nothing is left pinned or charged, and the engine gives back every byte it reserved (its
+// destructor asserts that for its own bookkeeping).
+TEST(any_one_allocation_may_fail) {
+  size_t refused = 0;
+  size_t surfaced = 0;
+  for (long failing = 0;; ++failing) {
+    bool fired;
+    {
+      Fixture fx(smallOptions(), false);
+      auto source = std::make_shared<GateSource>("oom", kChunk * 512);
+      source->logging = false;
+      auto pins = std::make_shared<CountingPins>();
+      std::shared_ptr<FileState> file;
+      std::vector<std::shared_ptr<Ledger>> ledgers;
+      std::vector<std::unique_ptr<Round>> rounds;
+      size_t bad = 0;
+      // The core is entered only through this: allocations are counted, and refused, inside it alone.
+      auto core = [&](auto&& call) {
+        countingNews = true;
+        try {
+          call();
+        } catch (const std::bad_alloc&) {
+          ++surfaced;
+        } catch (const CacheFullError&) {
+          ++surfaced;
+        }
+        countingNews = false;
+      };
+      newCalls = 0;
+      failNewAt = failing;
+      core([&] { file = fx.open(source); });
+      if (file) {
+        auto ledger = [&](std::shared_ptr<Ledger> parent) {
+          std::shared_ptr<Ledger> made;
+          core([&] { made = fx.cache->createLedger(ReadRole::REQUEST, pins, std::move(parent)); });
+          if (made) ledgers.push_back(made);
+          return made;
+        };
+        auto load = [&](Ledger& into, uint64_t offset, uint64_t length) {
+          rounds.push_back(std::make_unique<Round>(1));
+          CacheRead read = Fixture::want(file, *source, offset, length);
+          CacheDone done = rounds.back()->done();
+          core([&] { fx.cache->submit(into, std::span<const CacheRead>(&read, 1), {}, std::move(done)); });
+          Slot& slot = rounds.back()->slots[0];
+          if (slot.calls != 1) ++bad;
+          if (!slot.error && !checkPattern(slot.view.data(), offset, length)) ++bad;
+        };
+        auto pin = [&](Ledger& into, uint64_t offset, uint64_t length) {
+          std::optional<ReadView> view;
+          core([&] { view = fx.cache->tryPin(into, *file, ReadExtent(source->size(), offset, length), PartKind::DOCS); });
+          if (view && !checkPattern(view->data(), offset, length)) ++bad;
+        };
+        if (auto scope = ledger(nullptr)) {
+          load(*scope, 0, kChunk * 200);                                    // One long read.
+          for (uint64_t i = 0; i < 130; ++i) pin(*scope, i * kChunk, 100);  // Past one node and one index table.
+          pin(*scope, kChunk * 3, kChunk * 4);                              // An extension.
+          load(*scope, kChunk * 300, 100);
+          load(*scope, kChunk * 300, kChunk + 100);                         // An extension that loads.
+          if (auto child = ledger(scope)) {
+            for (uint64_t i = 0; i < 40; ++i) pin(*child, (150 + i) * kChunk, 100);
+            load(*child, kChunk * 400, 100);
+            fx.cache->adopt(*scope, *child);
+          }
+          if (auto round = ledger(nullptr)) {  // Not a child: adopted by node.
+            for (uint64_t i = 0; i < 10; ++i) pin(*round, (190 + i) * kChunk, 100);
+            fx.cache->adopt(*scope, *round);
+          }
+          core([&] { fx.cache->reclaim(4 * smallOptions().reclaimBatchBytes, true); });  // Larger pass buffers.
+          std::shared_ptr<FileState> again;
+          core([&] { again = fx.open(source); });
+        }
+      }
+      fired = newCalls > (size_t)failing;
+      failNewAt = -1;
+      for (auto& ledger : ledgers) fx.cache->release(*ledger);
+      ledgers.clear();
+      CHECK_EQ(bad, (size_t)0);
+      CHECK_EQ(pins->held.load(), (uint64_t)0);
+      file.reset();
+      fx.cache->settle();
+      CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+      std::shared_ptr<CapAllocation> engine = fx.engine;
+      fx.cache.reset();
+      CHECK_EQ(engine->used.load(), (uint64_t)0);
+    }
+    if (!fired) break;
+    ++refused;
+  }
+  CHECK(refused > 20);
+  CHECK(surfaced > 5);
+  std::printf("    (%zu allocations refused in turn, %zu refusals surfaced as an exception)\n", refused, surfaced);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  const char* only = argc > 1 ? argv[1] : nullptr;
+  int ran = 0;
+  for (const Test& test : tests()) {
+    if (only && !std::strstr(test.name, only)) continue;
+    currentTest = test.name;
+    int before = failures.load();
+    std::printf("%s\n", test.name);
+    std::fflush(stdout);
+    test.run();
+    if (failures.load() != before) std::printf("  ^ failed\n");
+    ++ran;
+  }
+  std::printf("%d tests, %d failed checks\n", ran, failures.load());
+  return failures.load() ? 1 : 0;
+}
+
