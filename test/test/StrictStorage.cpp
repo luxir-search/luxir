@@ -298,6 +298,8 @@ public:
 
   uint64_t size() const override { return delegate->size(); }
 
+  std::shared_ptr<ReadSource> source() override { return delegate->source(); }
+
   std::shared_ptr<InputFile> map() override {
     auto file = delegate->map();
     if (!file) return {};

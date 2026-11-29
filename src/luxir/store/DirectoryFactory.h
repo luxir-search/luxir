@@ -63,6 +63,7 @@ class RAMDirFactory : public DirectoryFactory {
   std::mutex mutex;
   std::map<std::pair<StorageRoot, std::string>, std::shared_ptr<RAMDir>> views;
   std::shared_ptr<StorageMemory> account;
+  std::string sourceNamespace = newUuid();  // Distinguishes independent in-memory backends.
 public:
   explicit RAMDirFactory(uint64_t limit = 0, std::function<bool()> reclaim = {})
       : account(std::make_shared<StorageMemory>(limit, nullptr, std::move(reclaim))) {}
@@ -73,7 +74,10 @@ public:
     auto key = std::pair(root, checkedPath(root, path));
     std::lock_guard lock(mutex);
     auto& dir = views[key];
-    if (!dir) dir = std::make_shared<RAMDir>(options.account ? std::move(options.account) : account);
+    if (!dir) {
+      ReadIdentity identity{"ram", sourceNamespace + (root == StorageRoot::AUTHORITATIVE ? "/store" : "/node"), key.second, ""};
+      dir = std::make_shared<RAMDir>(options.account ? std::move(options.account) : account, std::move(identity));
+    }
     return dir;
   }
   std::vector<Child> children(StorageRoot root, std::string_view path) override {
@@ -123,6 +127,7 @@ private:
   Mode mode;
   std::mutex mutex;
   std::map<std::filesystem::path, std::shared_ptr<FSDirectory::ParentSync>> parentSync;
+  std::shared_ptr<FSReadContext> reads = std::make_shared<FSReadContext>();
 
   std::shared_ptr<FSDirectory::ParentSync> parentsOf(const std::filesystem::path& path) {
     std::lock_guard guard(mutex);
@@ -186,7 +191,8 @@ public:
   std::string diskPath() const override { return basePath.string(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view relative, ViewOptions options = {}) override {
     auto path = pathOf(root, relative);
-    return std::make_shared<FSDirectory>(path, basePath, parentsOf(path), publishTemps);
+    ReadIdentity identity{mode == Mode::SHARED ? "shared_fs" : "fs", rootPath(root).string(), checkedPath(root, relative), ""};
+    return std::make_shared<FSDirectory>(path, basePath, parentsOf(path), publishTemps, reads, std::move(identity));
   }
   std::vector<Child> children(StorageRoot root, std::string_view relative) override {
     auto path = pathOf(root, relative);

@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "FileIOException.h"
-#include "OutputStream.h"
+#include "InputFile.h"
 
 namespace luxir {
 

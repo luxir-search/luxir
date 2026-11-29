@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <xxhash.h>
 
-#include "HeldRange.h"
+#include "InputFile.h"
 
 namespace luxir {
 
@@ -444,71 +444,6 @@ public:
 };
 
 
-class InputFile {
-protected:
-  static void checkRange(ByteRange range, uint64_t size) {
-    if (range.offset > size || range.length > size - range.offset) {
-      throw std::out_of_range("InputFile range exceeds file size");
-    }
-  }
-
-public:
-  virtual ~InputFile() = default;
-
-  virtual size_t size() = 0;
-
-  virtual HeldRange acquire(ByteRange range) = 0;
-
-  // Acquires a batch of ranges together, so a backend can merge them and
-  // issue them at once. Reports every outcome through `done`, called exactly
-  // once, possibly before returning, from any thread: one hold per range in
-  // the order requested and a null error, or no holds and the error. Never
-  // throws; `done` must not throw either. The holds follow the contract of
-  // single acquires. `ranges` is valid only during the call. The default
-  // acquires each range in turn and completes inline.
-  virtual void acquireBatch(std::span<const ByteRange> ranges, AcquireDone done) noexcept {
-    std::vector<HeldRange> holds;
-    std::exception_ptr failure;
-    try {
-      holds.reserve(ranges.size());
-      for (const auto& range : ranges) holds.push_back(acquire(range));
-    } catch (...) {
-      holds.clear();
-      failure = std::current_exception();
-    }
-    done(std::move(holds), std::move(failure));
-  }
-
-  // Blocks until the batch completes; returns its holds in the order
-  // requested or throws its error.
-  std::vector<HeldRange> acquireAll(std::span<const ByteRange> ranges);
-  // True when all acquisitions return null-owner views valid for the file's lifetime.
-  virtual bool holdsFree() const { return false; }
-
-  // Advisory asynchronous readahead; memory-backed inputs need no work.
-  virtual void prefetch(size_t offset, size_t length) {}
-};
-
-class RAMInputFile : public InputFile {
-  StorageCharge charge;
-  std::unique_ptr<char[]> data;
-  size_t sz;
-public:
-  RAMInputFile(std::unique_ptr<char[]> fileData, size_t size, StorageCharge charge = {})
-      : charge(std::move(charge)), data(std::move(fileData)), sz(size) {}
-
-  size_t size() override {
-    return sz;
-  }
-
-  HeldRange acquire(ByteRange range) override {
-    checkRange(range, sz);
-    return {data.get() + range.offset, range.length};
-  }
-  bool holdsFree() const override { return true; }
-};
-
-
 class SizedRAMFile : public File {
   StorageCharge charge;
   std::unique_ptr<char[]> data;
@@ -538,10 +473,7 @@ public:
   size_t size() override { return written; }
   uint64_t digest() const override { return hash; }
   void destructiveAppend(RAMFile&) override { throw FileIOException("appendFile requires chunked RAM output"); }
-  std::shared_ptr<RAMInputFile> finish() {
-    if (!closed || !data) throw FileIOException("RAM output must be closed exactly once before finish");
-    return std::make_shared<RAMInputFile>(std::move(data), written, std::move(charge));
-  }
+  std::shared_ptr<RAMInputFile> finish();
 };
 
 

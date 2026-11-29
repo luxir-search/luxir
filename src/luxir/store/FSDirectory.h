@@ -17,6 +17,7 @@
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
 #include "Directory.h"
+#include "FSReadHandle.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
@@ -124,96 +125,21 @@ private:
 /// without alignment rules.
 class FSChecksumReader : public ChecksumReader {
   std::filesystem::path path;
-  int fd;
-  uint64_t size_;
-  bool direct;
-
+  std::shared_ptr<FSReadHandle> file;  // Owns the descriptor and identity handed to a positional source.
+  std::shared_ptr<FSReadContext> reads;
   static constexpr size_t kChunk = 1 << 20;
-  static constexpr size_t kAlignment = 4096; // covers every common logical block size
-
-  // Clears direct when the descriptor reads through the page cache after all.
-  static int openPath(const std::filesystem::path& path, bool& direct) {
-#if defined(__APPLE__)
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd >= 0 && direct) direct = fcntl(fd, F_NOCACHE, 1) == 0;
-#else
-    int fd = ::open(path.c_str(), O_RDONLY | (direct ? O_DIRECT : 0));
-    if (fd < 0 && direct && errno == EINVAL) fd = ::open(path.c_str(), O_RDONLY);
-    // fcntl tells whether the direct open stuck (the fallback above cleared it).
-    if (fd >= 0 && direct) {
-      int flags = fcntl(fd, F_GETFL);
-      direct = flags >= 0 && (flags & O_DIRECT);
-    }
-#endif
-    return fd;
-  }
-  [[noreturn]] static void fail(const std::filesystem::path& path, const char* operation, int error) {
-    auto message = "FSChecksumReader: " + std::string(operation) + " failed for " + path.string() + ": " + strerror(error);
-    if (error == EIO) throw FileEIOError(message);
-    throw FileIOException(message);
-  }
-  void useBuffered() {
-#if defined(__APPLE__)
-    if (fcntl(fd, F_NOCACHE, 0) < 0) fail(path, "fcntl", errno);
-#else
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_DIRECT) < 0) fail(path, "fcntl", errno);
-#endif
-    direct = false;
-  }
-
+  static constexpr size_t kAlignment = 4096; // Covers every common logical block size.
+  [[noreturn]] static void fail(const std::filesystem::path& path, const char* operation, int error);
 public:
-  // Null when the file does not exist.
-  static std::shared_ptr<FSChecksumReader> open(const std::filesystem::path& path, bool direct) {
-    int fd = openPath(path, direct);
-    if (fd < 0) {
-      if (errno == ENOENT) return {};
-      fail(path, "open", errno);
-    }
-    struct stat st;
-    if (fstat(fd, &st) < 0) {
-      int error = errno;
-      ::close(fd);
-      fail(path, "fstat", error);
-    }
-    try {
-      return std::make_shared<FSChecksumReader>(path, fd, (uint64_t)st.st_size, direct);
-    } catch (...) { ::close(fd); throw; }
-  }
-  FSChecksumReader(std::filesystem::path path, int fd, uint64_t size, bool direct)
-      : path(std::move(path)), fd(fd), size_(size), direct(direct) {}
-  ~FSChecksumReader() override { ::close(fd); }
-  FSChecksumReader(const FSChecksumReader&) = delete;
-  FSChecksumReader& operator=(const FSChecksumReader&) = delete;
-
-  uint64_t size() const override { return size_; }
-  std::shared_ptr<InputFile> map() override { return MMapInputFile::map(fd, path); }
-  bool isDirect() const { return direct; }
-
-  FileCheck checksum(const std::function<void(size_t)>& progress) override {
-    void* raw = nullptr;
-    if (posix_memalign(&raw, kAlignment, kChunk) != 0) throw std::bad_alloc();
-    std::unique_ptr<void, decltype(&std::free)> buffer(raw, &std::free);
-    auto* data = (char*)raw;
-    XXH3_state_t state;
-    XXH3_64bits_reset(&state);
-    uint64_t total = 0;
-    // Reads past the recorded size too: a file that grew hashes to a mismatch
-    // instead of silently verifying its first bytes.
-    for (;;) {
-      auto n = ::pread(fd, data, kChunk, (off_t)total);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        if (direct && errno == EINVAL) { useBuffered(); continue; }
-        fail(path, "read", errno);
-      }
-      if (n == 0) break;
-      XXH3_64bits_update(&state, data, (size_t)n);
-      total += (uint64_t)n;
-      if (progress) progress((size_t)n);
-    }
-    return {total, XXH3_64bits_digest(&state)};
-  }
+  static std::shared_ptr<FSChecksumReader> open(const std::filesystem::path& path, bool direct,
+      ReadIdentity identity, std::shared_ptr<FSReadContext> reads);
+  FSChecksumReader(std::filesystem::path path, std::shared_ptr<FSReadHandle> file,
+      std::shared_ptr<FSReadContext> reads);
+  uint64_t size() const override;
+  std::shared_ptr<InputFile> map() override;
+  std::shared_ptr<ReadSource> source() override;
+  bool isDirect() const;
+  FileCheck checksum(const std::function<void(size_t)>& progress) override;
 };
 
 
@@ -341,42 +267,17 @@ private:
   std::filesystem::path durabilityRoot;
   std::shared_ptr<ParentSync> parents;
   std::filesystem::path publishTemps;
+  std::shared_ptr<FSReadContext> reads;  // One lazy I/O pool shared by the backend's directory views.
+  ReadIdentity identity;
 
-  static PublicationVersion versionOf(int fd, std::span<const std::byte> bytes) {
-    struct stat info;
-    if (::fstat(fd, &info) < 0) throw FileIOException("Publication fstat failed: " + std::string(strerror(errno)));
-#if defined(__APPLE__)
-    auto modified = info.st_mtimespec;
-#else
-    auto modified = info.st_mtim;
-#endif
-    // Reused metadata must also match the content hash. Identical CAS bytes
-    // are the same logical state: the engine includes its revision and op.
-    return std::format("{}:{}:{}:{}:{}:{:016x}", info.st_dev, info.st_ino,
-        modified.tv_sec, modified.tv_nsec, info.st_size, XXH3_64bits(bytes.data(), bytes.size()));
-  }
+  static PublicationVersion versionOf(int fd, std::span<const std::byte> bytes);
 
   // Callers hold parents->publication: NFS-emulated flock is process-scoped.
   // Deletion shares the lock with publication; fsyncs run outside it.
   // A stall past the NFSv4 lease between Match and rename can lose the lock
   // and overwrite a newer STATE. Files stay intact; acknowledged commits can
   // drop out of STATE. Retention does not close this revocation window.
-  int lockDirectory() const {
-    auto path = basePath_ / kPublicationLock;
-    int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) {
-      if (errno == ENOENT) return -1;
-      throw FileIOException("Cannot open publication lock: " + path.string() + ": " + strerror(errno));
-    }
-    while (::flock(fd, LOCK_EX) < 0) {
-      if (errno != EINTR) {
-        auto message = "Cannot lock publication directory: " + path.string() + ": " + strerror(errno);
-        ::close(fd);
-        throw FileIOException(message);
-      }
-    }
-    return fd;
-  }
+  int lockDirectory() const;
 
   std::filesystem::path filePath(std::string_view name) const {
     if (name.empty() || name == "." || name == ".." || name == kPublicationLock || name.find_first_of("/\\\0", 0, 3) != std::string_view::npos) {
@@ -396,13 +297,8 @@ public:
 
   explicit FSDirectory(const std::filesystem::path& path, std::filesystem::path root = {},
                        std::shared_ptr<ParentSync> parents = std::make_shared<ParentSync>(),
-                       std::filesystem::path publishTemps = {})
-      : basePath_(std::filesystem::absolute(path).lexically_normal()),
-        durabilityRoot(root.empty() ? basePath_ : std::filesystem::absolute(root).lexically_normal()),
-        parents(std::move(parents)),
-        publishTemps(publishTemps.empty() ? durabilityRoot / "node/tmp" : std::move(publishTemps)) {
-    if (root.empty()) while (!std::filesystem::is_directory(durabilityRoot)) durabilityRoot = durabilityRoot.parent_path();
-  }
+                       std::filesystem::path publishTemps = {}, std::shared_ptr<FSReadContext> reads = {},
+                       ReadIdentity identity = {});
 
   void listFiles(std::vector<FileInfo>& target) override {
     if (!std::filesystem::exists(basePath_)) return;
@@ -424,24 +320,11 @@ public:
               [](const FileInfo& a, const FileInfo& b) { return a.name < b.name; });
   }
 
-  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
-    unused(options);
-    auto path = filePath(name);
-    // Only absence is a null result; an unreadable file is an error, never
-    // evidence that the file does not exist.
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-      if (errno == ENOENT) return {};
-      throw FileIOException("FSDirectory::openFile: open failed for " + path.string() + ": " + strerror(errno));
-    }
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override;
 
-    auto close = scope_guard([&] { ::close(fd); });
-    return MMapInputFile::map(fd, path);
-  }
+  std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override;
 
-  std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
-    return FSChecksumReader::open(filePath(name), direct);
-  }
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override;
 
   using Directory::createFile;
 
@@ -492,68 +375,9 @@ public:
     if (::unlink(fsFile.tmpPath_.c_str()) < 0) throw FileIOException("Cannot remove file temp: " + fsFile.tmpPath_.string());
   }
 
-  std::optional<Publication> readPublished(std::string_view name) override {
-    auto path = filePath(name);
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-      if (errno == ENOENT) return {};
-      throw FileIOException("Publication open failed: " + path.string() + ": " + strerror(errno));
-    }
-    auto close = scope_guard([&] { ::close(fd); });
-    auto file = MMapInputFile::map(fd, path);
-    auto hold = file->acquire({0, file->size()});
-    return Publication{std::string(hold.getData(), hold.getLength()), versionOf(fd, std::as_bytes(hold.bytes()))};
-  }
+  std::optional<Publication> readPublished(std::string_view name) override;
 
-  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
-    auto target = filePath(name);
-    std::filesystem::create_directories(basePath_);
-    std::filesystem::create_directories(publishTemps);
-    auto temp = publishTemps / newUuid();
-    int fd = ::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0) throw FileIOException("Cannot create publication temp: " + temp.string() + ": " + strerror(errno));
-    auto cleanup = scope_guard([&] { ::close(fd); ::unlink(temp.c_str()); });
-    // The open hook exposes the fd for real I/O failure injection in tests.
-    Signal::emit("publishOpened", this, &name, &fd);
-    size_t written = 0;
-    while (written < bytes.size()) {
-      auto count = ::write(fd, bytes.data() + written,
-          std::min(bytes.size() - written, (size_t)std::numeric_limits<ssize_t>::max()));
-      if (count < 0 && errno == EINTR) continue;
-      if (count <= 0) throw FileIOException("Publication write failed: " + temp.string() + ": " + (count ? strerror(errno) : "zero write"));
-      written += (size_t)count;
-    }
-    Signal::emit("publishWritten", this, &name);
-    if (::fsync(fd) < 0) throw FileIOException("Publication fsync failed: " + temp.string() + ": " + strerror(errno));
-    std::string syncedName(name);
-    Signal::emit("fsSynced", &basePath_, &syncedName);
-    Signal::emit("publishSynced", this, &name);
-    auto version = versionOf(fd, bytes);
-    {
-      std::lock_guard local(parents->publication);
-      int directoryFd = lockDirectory();
-      if (directoryFd < 0) throw FileIOException("Publication directory was removed: " + basePath_.string());
-      auto unlock = scope_guard([&] { ::close(directoryFd); });
-      if (condition.version) {
-        auto current = readPublished(name);
-        if (!current || current->version != *condition.version) return {};
-        Signal::emit("publishMatched", this, &name);
-      }
-      if (condition.mode == PublishMode::CREATE_ONLY) {
-        if (::link(temp.c_str(), target.c_str()) < 0) {
-          if (errno == EEXIST) return {};
-          throw FileIOException("Publication link failed: " + target.string() + ": " + strerror(errno));
-        }
-      } else if (::rename(temp.c_str(), target.c_str()) < 0) {
-        throw FileIOException("Publication rename failed: " + target.string() + ": " + strerror(errno));
-      }
-    }
-    if (condition.mode == PublishMode::CREATE_ONLY) {
-      if (::unlink(temp.c_str()) < 0) throw FileIOException("Publication temp removal failed: " + temp.string() + ": " + strerror(errno));
-    }
-    syncDirectory();
-    return version;
-  }
+  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override;
 
   // The factory shares parent durability across views of each path. A new
   // owner re-syncs the chain: an earlier mkdir may have lacked its parent sync.
