@@ -818,13 +818,20 @@ probe pins remain separate policies.
 
 ## Parallel Execution
 
-A single query's scan and rescore run in parallel when the request executes in
-parallel mode. The selected IVF lists are split into contiguous per-segment
-chunks sized by their actual vector counts, and each chunk (plus each
-column-scanned segment) is scanned as an independent task; the terminal
-column rescore runs one task per segment whose candidate bucket
-exceeds a small grain (smaller buckets, including the common small-`k`
-single-segment pool, fold inline on the calling thread).
+A single query's scan and rescore fan out like the other per-segment work.
+The selected IVF lists are split into contiguous per-segment chunks sized by
+their actual vector counts, and each chunk is a scan unit. A column-scanned
+segment is one unit, or, when its scan is a sequential single-valued pass,
+splits into rank ranges of at least `flatScanTaskGrainValues` vector values
+(and at least three ranges), so one large merged segment no longer bounds an
+exact search to a single core. The terminal column rescore has one unit per segment candidate
+bucket. Under `max_parallel: 0` (the default) both are exhaustive adaptive
+fan-outs: the caller scans units until it has earned work credit, then
+publishes shares sized by each unit's live vectors (scan) or candidates
+(rescore) when idle cores permit. `max_parallel: -1` publishes every scan unit
+and every rescore bucket that exceeds a small grain (smaller buckets, including
+the common small-`k` single-segment pool, fold inline on the calling thread).
+`1` and `-2` run every unit serially.
 
 All IVF chunks and segments share a bounded cut per fresh epoch and persistent
 interval witness state for the query. Task-local handlers batch admissions and

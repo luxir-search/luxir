@@ -40,6 +40,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/store/AcquireJoin.h"
 #include "luxir/reader/ColumnShape.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/search/OwnershipRelation.h"
@@ -222,6 +223,14 @@ public:
     double filteredCoverageAlpha = 0.25;
     // Both zero select next-list-only growth.
     double breadthHeadroom = 1.25, breadthGrowth = 2.0;
+    // A flat scan that reads most of a lazy (remote) vector file reads it in
+    // windows of scanWindowBytes, rounded down to whole vectors (at least
+    // one), and keeps the windows of the next scanAheadBytes acquired ahead, so
+    // their fetches run together while it scores. Resident files scan their
+    // mapping. Set from knn.scan-window-bytes and knn.scan-ahead-bytes; they
+    // do not change results.
+    int64_t scanWindowBytes = 8 << 20;
+    int64_t scanAheadBytes = 64 << 20;
   };
   static Tuning tuning;
   static constexpr double FLAT_RANGE_POINT_DENSITY = 1.0 / 128.0;
@@ -302,6 +311,10 @@ public:
   // are identical in serial and parallel mode. Shared confidence pruning
   // can change work and rare approximate misses with scheduling. Mutable for tests.
   static inline int64_t scanTaskGrainVectors = 8192;
+  // An exact (flat) single-valued scan splits into rank ranges of at least
+  // this many vector values (vectors times dims, about a millisecond of
+  // scoring), and at least scanTaskGrainVectors vectors. Mutable for tests.
+  static inline int64_t flatScanTaskGrainValues = (int64_t)1 << 23;
   // Scores 1-bit RaBitQ through FAISS's distance computer instead of
   // RaBitQScorer; tests compare the two.
   static inline bool forceFaissRaBitQ = false;
@@ -360,11 +373,13 @@ public:
     return have > 0 ? covered * (need / have) * tuning.breadthHeadroom : covered * tuning.breadthGrowth;
   }
 
-  // Test observability: counts widen rounds that actually spawned parallel
-  // scan tasks.  Lets tests assert that parallel mode propagates to nested
+  // Test observability: counts widen rounds that published scan units to
+  // other threads.  Lets tests assert that parallel mode propagates to nested
   // query positions (e.g. kNN inside a boolean clause), which is otherwise
   // invisible because results are identical either way.
   static inline std::atomic<int64_t> parallelScanRoundsForTests{0};
+  // Same for terminal rescore stages that published a candidate bucket.
+  static inline std::atomic<int64_t> parallelRescoreStagesForTests{0};
 
   // Test observability: rank-space liveness bitmap builds (cache misses).
   // Lets tests assert the per-liveGen cache reuses across queries and
@@ -1139,7 +1154,7 @@ public:
         if (const auto* info = segInfos.at(i); info && info->bytesColumn()) {
           // Fixed-stride vector column. numVectors == #docs-with-field for
           // single-valued, or the total vector count for multi-valued.
-          VectorReader vr(reader.segments()[i].postingsReader(), *info);
+          VectorReader vr(reader.segments()[i].postingsReader(), *info, VectorReader::Values::DEFERRED);
           segCount = vr.numVectors();
           if (segCount > 0) {
             if (!VectorScorer::isScorable(vr.encoding(), metric)) {
@@ -1333,7 +1348,7 @@ public:
               auto live = seg.liveDocsShared();
               const auto& bitmap = live->rankLiveBitmap(query.getField(), [&]() {
                 const auto& info = *segInfos.at(i);
-                VectorReader vr(seg.postingsReader(), info);
+                VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
                 return buildRankLiveBitmap(seg, vr, segCount);
               });
               rankLivePerSeg[i] = std::shared_ptr<const RankLiveBitmap>(std::move(live), &bitmap);
@@ -1472,7 +1487,7 @@ public:
         auto& seg = reader.segments()[i];
         DocSet* domain = sourceDomain[i];
         const auto& info = *segInfos.at(i);
-        VectorReader vr(seg.postingsReader(), info);
+        VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
         if (KnnPlanner::borrowDomain(planSegments[i])) {
           static_assert(std::endian::native == std::endian::little);
           ranks.bits = {(const uint8_t*)((BitDocSet*)domain)->bits().words,
@@ -2470,6 +2485,14 @@ public:
       }
     };
 
+    /// Vector ranks [begin, end) of one flat scan; end < 0 is the whole column.
+    struct RankRange {
+      int64_t begin = 0, end = -1;
+      bool whole() const { return end < 0; }
+    };
+    /// What SegmentFlatColumnVectorEngine::rangeScan() reports.
+    struct RangeScan { int64_t vectors = 0, align = 1; };
+
     template <bool Groups, bool Owned> class SegmentFlatColumnVectorEngine final : public VectorEngine {
       const CollapsePlan* groupPlan;
       std::span<const Binding<Owned>> groupV2d;
@@ -2483,6 +2506,95 @@ public:
       int32_t metric;
       bool normalizeColumnOnCosineRescore;
 
+      // The vectors as a scan reads them. A resident column is one window
+      // over its mapping (RowReadAhead reads its pages ahead). A deferred
+      // column (a lazy file) is read one of two ways. A scan that expects to
+      // read at least half of the vectors reads windows of
+      // tuning.scanWindowBytes, whole vectors, aligned to multiples of the
+      // window: each window is one held range, and the windows of the next
+      // tuning.scanAheadBytes are acquired asynchronously before it is
+      // needed, so their fetches run together and overlap scoring. Ranks may
+      // move anywhere; an ascending scan loads each window once. A sparser
+      // walk reads vector by vector, and RowReadAhead acquires the exact
+      // vectors of each batch ahead (readAhead()), so it fetches only what it
+      // reads rather than windows it mostly skips.
+      class ScanWindows {
+        // The hold is declared before the join, which waits for the batch
+        // in flight on destruction.
+        struct Slot {
+          int64_t window;
+          HeldRange hold;
+          std::unique_ptr<AcquireJoin> join;
+        };
+
+        VectorReader& vr;
+        int64_t stride;
+        int64_t numVals;
+        int64_t rows;
+        int64_t aheadWindows;
+        bool perVector;
+        int64_t begin = 0, end = 0, issued = -1;
+        const char* base = nullptr;
+        std::deque<Slot> slots;
+
+        void issue(int64_t window) {
+          int64_t from = window * rows;
+          ByteRange range = vr.windowRange(from, std::min(numVals, from + rows));
+          auto& slot = slots.emplace_back(Slot{window, {}, std::make_unique<AcquireJoin>()});
+          slot.join->acquire(*vr.file(), std::span<const ByteRange>(&range, 1),
+              [&slot](std::vector<HeldRange>&& holds) { slot.hold = std::move(holds[0]); });
+          issued = window;
+        }
+
+        LUXIR_NOINLINE void load(int64_t rank) {
+          int64_t window = rank / rows, last = (numVals - 1) / rows;
+          while (!slots.empty() && slots.front().window < window) slots.pop_front();
+          if (slots.empty() || slots.front().window != window) {
+            slots.clear();
+            issued = window - 1;
+          }
+          for (int64_t w = issued + 1; w <= std::min(last, window + aheadWindows); w++) issue(w);
+          auto& slot = slots.front();
+          slot.join->wait();
+          begin = window * rows;
+          end = std::min(numVals, begin + rows);
+          base = slot.hold.getData();
+        }
+
+      public:
+        // expectedVectors: how many vectors the scan reads, at most the
+        // ranks in [rankBegin, rankEnd). Windows stay aligned to rank 0 and
+        // never reach past rankEnd (a chunk of a split scan).
+        ScanWindows(VectorReader& vr, int64_t expectedVectors, int64_t rankBegin = 0, int64_t rankEnd = -1)
+          : vr(vr), stride(std::max<int64_t>(1, vr.valueBytes())),
+            numVals(rankEnd < 0 ? vr.numVectors() : std::min(rankEnd, vr.numVectors())),
+            rows(std::max<int64_t>(1, tuning.scanWindowBytes / stride)),
+            aheadWindows(std::max<int64_t>(1, tuning.scanAheadBytes / (rows * stride))),
+            perVector(vr.deferred() && expectedVectors * 2 < numVals - rankBegin) {
+          if (!vr.deferred()) {
+            rows = numVals;
+            end = numVals;
+            if (numVals > 0) base = vr.rowAtRank(0).data();
+          }
+        }
+
+        // How the scan's RowReadAhead works with these reads: unchanged on a
+        // resident column, acquiring each batch's vectors for vector-by-vector
+        // reads, and off for windows (load() acquires them).
+        void readAhead(RowReadAhead& ahead) {
+          if (!vr.deferred()) return;
+          if (perVector) ahead.declareAhead([this](std::span<const ByteRange> ranges) { vr.acquire(ranges); });
+          else ahead.disable();
+        }
+
+        // The view is valid until the next call (a deferred reader's rule).
+        LUXIR_INLINE std::string_view at(int64_t rank) {
+          if (perVector) return vr.rowAtRank(rank);
+          if ((uint64_t)(rank - begin) >= (uint64_t)(end - begin)) [[unlikely]] load(rank);
+          return std::string_view(base + (size_t)(rank - begin) * (size_t)stride, (size_t)stride);
+        }
+      };
+
       // Keep each shape/arm in its own function so read-ahead and domain
       // dispatch cannot consume the sequential loop's inlining budget.
       static LUXIR_INLINE bool pooledInRun(std::span<const uint8_t> elig, int64_t begin, int64_t end) {
@@ -2492,16 +2604,16 @@ public:
         return false;
       }
       template <bool Multi, class Emit>
-      LUXIR_INLINE void scoreRun(VectorReader& vr, const VectorScorer& scorer, Emit& emit,
+      LUXIR_INLINE void scoreRun(ScanWindows& vectors, const VectorScorer& scorer, Emit& emit,
                                 int64_t& scored, int32_t doc, int64_t begin, int64_t end) {
         emit(doc, [&]() LUXIR_INLINE {
           scored += end - begin;
           if constexpr (Multi) {
             auto [rank, score] = bestInRun(begin, end, [&](int64_t r) LUXIR_INLINE {
-              return scorer.score(vr.rowAtRank(r), 0.0f);
+              return scorer.score(vectors.at(r), 0.0f);
             });
             return VectorEngineHit{score, segOrd, rank};
-          } else return VectorEngineHit{scorer.score(vr.rowAtRank(begin), 0.0f), segOrd, begin};
+          } else return VectorEngineHit{scorer.score(vectors.at(begin), 0.0f), segOrd, begin};
         });
       }
       template <bool Multi, bool Sparse, class Emit>
@@ -2511,6 +2623,9 @@ public:
         RowReadAhead::Gate gate;
         int64_t count = domain->card(), vectorsScored = 0, sparseMaps = 0, multiMaps = 0;
         if (!count) return {};
+        // Domain docs with this field hold about this many vectors.
+        ScanWindows vectors(vr, (int64_t)((double)std::min<int64_t>(count, vr.docsWithField())
+            * ((double)vr.numVectors() / std::max(1, vr.docsWithField()))));
         const auto* bits = domain->type == DocSet::BITSET ? &((const BitDocSet*)domain)->bits() : nullptr;
         std::span<const int32_t> docs = domain->type == DocSet::ARRAY
             ? ((const ArrDocSet*)domain)->docs() : std::span<const int32_t>{};
@@ -2541,6 +2656,7 @@ public:
         // its ranges so the end-rank stream is decoded once, in order.
         std::optional<std::deque<QueuedRange>> queuedRanges;
         RowReadAhead ahead(gate, col);
+        vectors.readAhead(ahead);
         // Probe at most two domain members once, then let the gate
         // observe faults. Probing must not move the read-ahead cursor.
         auto probeFieldDocs = col.docsReader().bitmapIterator();
@@ -2600,7 +2716,7 @@ public:
               multiMaps++;
               auto run = queuedRanges->front();
               queuedRanges->pop_front();
-              if (!pooledInRun(elig, run.begin, run.end)) scoreRun<true>(vr, scorer, emit, vectorsScored, doc, run.begin, run.end);
+              if (!pooledInRun(elig, run.begin, run.end)) scoreRun<true>(vectors, scorer, emit, vectorsScored, doc, run.begin, run.end);
               return;
             }
           }
@@ -2608,7 +2724,7 @@ public:
           if (rank < 0) return;
           if constexpr (Multi) multiMaps++;
           auto [begin, end] = valueRange(rank);
-          if (!pooledInRun(elig, begin, end)) scoreRun<Multi>(vr, scorer, emit, vectorsScored, doc, begin, end);
+          if (!pooledInRun(elig, begin, end)) scoreRun<Multi>(vectors, scorer, emit, vectorsScored, doc, begin, end);
         });
         VectorSearchWork work;
         work.domainDocs = count; work.exactVectors = vectorsScored;
@@ -2617,14 +2733,20 @@ public:
       }
       template <bool Filtered, bool Multi, bool Sparse, class Emit>
       LUXIR_NOINLINE VectorSearchWork scanSequential(VectorReader& vr, const VectorSearchRequest& request, const VectorScorer& scorer,
-                                                    std::span<const uint8_t> elig, Emit emit) {
+                                                    std::span<const uint8_t> elig, RankRange ranks, Emit emit) {
         auto& col = vr.strColReader();
         int64_t numVectors = vr.numVectors(), vectorsScored = 0, domainProbes = 0, sparseMaps = 0, multiMaps = 0;
+        // Only single-valued scans take a partial range (rangeScan()).
+        assert(!Multi || ranks.whole());
+        int64_t rankBegin = ranks.whole() ? 0 : ranks.begin;
+        int64_t rankEnd = ranks.whole() ? numVectors : std::min(ranks.end, numVectors);
+        ScanWindows vectors(vr, rankEnd - rankBegin, rankBegin, rankEnd);
         RowReadAhead::Gate gate;
         // The dense arm walks ranks sequentially. Independent forward
         // probes keep array domains linear for both scoring and read-ahead.
         DocSetProbe probe(domain), aheadProbe(domain);
         RowReadAhead ahead(gate, col);
+        vectors.readAhead(ahead);
         std::optional<MonoReader::BulkValues> aheadOwners;
         if (Filtered && Multi) aheadOwners.emplace(*v2d.mono);
         int32_t aheadDoc = -1;
@@ -2658,28 +2780,29 @@ public:
               owners.next();
             } while (end < numVectors && (int32_t)owners.value() == doc);
             readAhead(rank);
-            if (eligibleDoc(doc) && !pooledInRun(elig, rank, end)) scoreRun<true>(vr, scorer, emit, vectorsScored, doc, rank, end);
+            if (eligibleDoc(doc) && !pooledInRun(elig, rank, end)) scoreRun<true>(vectors, scorer, emit, vectorsScored, doc, rank, end);
             rank = end;
           }
         } else {
           // Single-valued ranks are one-vector runs. Exclude pooled ranks
           // before paying for the sparse rank-to-doc select.
-          for (int64_t rank = 0; rank < numVectors; rank++) {
+          for (int64_t rank = rankBegin; rank < rankEnd; rank++) {
             readAhead(rank);
             if (pooledInRun(elig, rank, rank + 1)) continue;
             if constexpr (Sparse) sparseMaps++;
             int32_t doc = Sparse ? v2d.resolve(rank) : (int32_t)rank;
-            if (eligibleDoc(doc)) scoreRun<false>(vr, scorer, emit, vectorsScored, doc, rank, rank + 1);
+            if (eligibleDoc(doc)) scoreRun<false>(vectors, scorer, emit, vectorsScored, doc, rank, rank + 1);
           }
         }
         VectorSearchWork work;
-        work.rankVisits = numVectors; work.exactVectors = vectorsScored; work.domainProbes = domainProbes;
+        work.rankVisits = rankEnd - rankBegin; work.exactVectors = vectorsScored; work.domainProbes = domainProbes;
         work.sparseMaps = sparseMaps; work.multiMaps = multiMaps;
         return work;
       }
       template <bool Multi, bool Sparse, class Emit>
       VectorSearchWork scan(VectorReader& vr, const VectorSearchRequest& request,
-                            const VectorScorer& scorer, std::span<const uint8_t> elig, bool walk, Emit emit) {
+                            const VectorScorer& scorer, std::span<const uint8_t> elig, bool walk,
+                            RankRange ranks, Emit emit) {
         if constexpr (Owned) {
           ColumnShape shape(seg.postingsReader(), *segInfo);
           ColumnShape::Cursor values(shape);
@@ -2687,6 +2810,11 @@ public:
           OwnershipMapper::Cursor families(*v2d.owners, guard.pool());
           RowReadAhead::Gate gate;
           RowReadAhead ahead(gate, vr.strColReader());
+          // A selective walk of families reads few of the vectors: estimate from the unit domain.
+          int64_t expected = v2d.unitDomain && v2d.units > 0
+              ? (int64_t)((double)v2d.unitDomain->card() * ((double)vr.numVectors() / v2d.units)) : vr.numVectors();
+          ScanWindows vectors(vr, expected);
+          vectors.readAhead(ahead);
           int64_t scored = 0, visits = 0;
           auto visit = [&](int32_t unit) {
             visits++;
@@ -2694,7 +2822,7 @@ public:
             auto [begin, end] = values.range(family.first, family.end);
             if (begin == end || pooledInRun(elig, begin, end)) return;
             ahead.scanAt(begin);
-            scoreRun<true>(vr, scorer, emit, scored, unit, begin, end);
+            scoreRun<true>(vectors, scorer, emit, scored, unit, begin, end);
           };
           if (v2d.unitDomain) v2d.unitDomain->forEach(visit);
           else for (int32_t unit = 0; unit < v2d.units; unit++) visit(unit);
@@ -2705,8 +2833,8 @@ public:
         }
         else if (walk) return scanDomain<Multi, Sparse>(vr, request, scorer, elig, emit);
         else {
-          if (domain) return scanSequential<true, Multi, Sparse>(vr, request, scorer, elig, emit);
-          return scanSequential<false, Multi, Sparse>(vr, request, scorer, elig, emit);
+          if (domain) return scanSequential<true, Multi, Sparse>(vr, request, scorer, elig, ranks, emit);
+          return scanSequential<false, Multi, Sparse>(vr, request, scorer, elig, ranks, emit);
         }
       }
 
@@ -2729,7 +2857,32 @@ public:
           metric(metric),
           normalizeColumnOnCosineRescore(normalizeColumnOnCosineRescore) {}
 
-      VectorSearchResult search(const VectorSearchRequest& request) override {
+      VectorSearchResult search(const VectorSearchRequest& request) override { return search(request, RankRange{}); }
+
+      /// Ranks a scan of this engine can split into rank ranges searched
+      /// independently (vectors 0 when it cannot: only a sequential
+      /// single-valued scan takes a range; a domain walk, multi-valued runs,
+      /// owned families and group key walks run whole), and the rank multiple
+      /// a range boundary should fall on: a deferred column's scan window, so
+      /// no window is read by two ranges.
+      RangeScan rangeScan() {
+        if constexpr (Groups || Owned) return {};
+        else {
+          if (!segInfo || !segInfo->bytesColumn()) return {};
+          VectorReader vr(seg.postingsReader(), *segInfo, VectorReader::Values::DEFERRED);
+          if (vr.multiValued()) return {};
+          bool sparse = vr.strColReader().docsReader().bitset() != nullptr;
+          bool walk = KnnPlanner::walkDomain(domain != nullptr, sparse, false,
+              domain ? domain->card() : 0, vr.docsWithField(), tuning.flatDomainDensityThreshold);
+          if (walk) return {};
+          int64_t align = vr.deferred() ? std::max<int64_t>(1, tuning.scanWindowBytes / std::max<int64_t>(1, vr.valueBytes())) : 1;
+          return {vr.numVectors(), align};
+        }
+      }
+
+      /// A partial range must come from rangeScan(): disjoint ranges
+      /// together return what one whole search returns.
+      VectorSearchResult search(const VectorSearchRequest& request, RankRange ranks) {
         assert(request.query != nullptr);
         assert(request.dims == dims);
 
@@ -2746,7 +2899,7 @@ public:
           result.boundedSelection = VectorSelection::COMPLETE;
           return result;
         }
-        VectorReader vr(seg.postingsReader(), *segInfo);
+        VectorReader vr(seg.postingsReader(), *segInfo, VectorReader::Values::DEFERRED);
         int64_t numVectors = vr.numVectors();
         if (numVectors == 0) {
           result.boundedSelection = VectorSelection::COMPLETE;
@@ -2766,13 +2919,14 @@ public:
         bool sparse = vr.strColReader().docsReader().bitset() != nullptr;
         bool walk = KnnPlanner::walkDomain(domain != nullptr, sparse, vr.multiValued(),
             domain ? domain->card() : 0, vr.docsWithField(), tuning.flatDomainDensityThreshold);
+        assert(ranks.whole() || (!walk && !vr.multiValued()));
         auto dispatch = [&](auto emit) {
           if (vr.multiValued()) {
-            if (sparse) return scan<true, true>(vr, request, scorer, elig, walk, emit);
-            return scan<true, false>(vr, request, scorer, elig, walk, emit);
+            if (sparse) return scan<true, true>(vr, request, scorer, elig, walk, ranks, emit);
+            return scan<true, false>(vr, request, scorer, elig, walk, ranks, emit);
           }
-          if (sparse) return scan<false, true>(vr, request, scorer, elig, walk, emit);
-          return scan<false, false>(vr, request, scorer, elig, walk, emit);
+          if (sparse) return scan<false, true>(vr, request, scorer, elig, walk, ranks, emit);
+          return scan<false, false>(vr, request, scorer, elig, walk, ranks, emit);
         };
         if constexpr (Groups) {
           CollapseKeyReader keys(*groupPlan);
@@ -2814,7 +2968,8 @@ public:
     ///     round stopped.  Flat (column / non-IVF) slots ignore breadth.
     ///   - Scheduling: each round's work is a flat worklist of (segment,
     ///     list-range) scan units - IVF tails chunked by live-vector cost to
-    ///     scanTaskGrainVectors, whole slots for non-IVF engines - run on TBB
+    ///     scanTaskGrainVectors, non-IVF slots whole or split into rank
+    ///     ranges of flatScanTaskGrainValues - run on TBB
     ///     tasks when the request is parallel, sharing one bounded cut.
     ///     The unit is deliberately NOT the segment: affinity-driven allocation concentrates budget in one
     ///     segment, so per-segment tasks would serialize exactly the hot
@@ -2971,13 +3126,15 @@ public:
       }
 
       /// One scan task: a contiguous range of one IVF slot's selected lists
-      /// (chunked to at least scanTaskGrainVectors live vectors), or a whole
-      /// non-IVF slot (listBegin == listEnd == 0).
+      /// (chunked to at least scanTaskGrainVectors live vectors), or a
+      /// non-IVF slot (listBegin == listEnd == 0): whole, or a rank range of
+      /// at least flatScanTaskGrainValues vector values when its scan splits.
       struct ScanUnit {
         int32_t slotOrd;
         size_t listBegin;
         size_t listEnd;
         int64_t live;
+        RankRange ranks = {};
       };
 
       VectorSearchWork scanUnit(const ScanUnit& unit, const VectorSearchRequest& request,
@@ -2987,7 +3144,8 @@ public:
           VectorSearchRequest subReq = request;
           subReq.candidates = std::min(kDocs, slot.vectorCount);
           if (slot.completing) subReq.eligible = {}; // Full-domain max-sim, even for previously pooled docs.
-          auto part = slot.engine->search(subReq);
+          // Flat slots only ever hold the column engine.
+          auto part = static_cast<SegmentFlatColumnVectorEngine<Groups, Owned>&>(*slot.engine).search(subReq, unit.ranks);
           if (part.scoresAreExact) {
             UnitKeyReader<Groups> keyReader(groupPlan);
             for (const auto& hit : part.hits) {
@@ -3091,8 +3249,8 @@ public:
         bool depthGrew = request.round == VectorSearchRound::DEPTH;
 
         // Build the round's flat worklist: IVF tails chunked by live-vector
-        // cost (the allocator already priced every selected list), whole
-        // slots for non-IVF engines.  An under-grain remainder folds into the
+        // cost (the allocator already priced every selected list), non-IVF
+        // slots whole or in rank ranges.  An under-grain remainder folds into the
         // previous chunk rather than becoming a trivial task.  Boundaries do
         // not depend on the execution mode.
         std::vector<ScanUnit> units;
@@ -3126,7 +3284,33 @@ public:
             }
           } else if (slot.flatPending) {
             slot.flatPending = false;
-            units.push_back({(int32_t)i, 0, 0, slot.liveVectorCount});
+            // A large flat scan splits into rank ranges, so one big segment
+            // (the usual shape after merges) spreads over cores instead of
+            // bounding the round. Ranges are cut by position, not by mode.
+            int64_t chunk = std::max<int64_t>({1, scanTaskGrainVectors,
+                flatScanTaskGrainValues / std::max<int64_t>(1, request.dims)});
+            // Small slots skip opening their column to ask.
+            RangeScan split;
+            if (slot.vectorCount >= 2 * chunk)
+              split = static_cast<SegmentFlatColumnVectorEngine<Groups, Owned>&>(*slot.engine).rangeScan();
+            auto [ranks, align] = split;
+            chunk = std::max(chunk, align);
+            if (ranks < 2 * chunk) {
+              units.push_back({(int32_t)i, 0, 0, slot.liveVectorCount});
+              continue;
+            }
+            // Three ranges at least: the adaptive fan-out runs the first
+            // child to earn credit and needs two more to split. Interior
+            // boundaries fall on the alignment.
+            int64_t count = std::max<int64_t>(3, ranks / chunk);
+            int64_t begin = 0;
+            for (int64_t c = 1; c <= count; c++) {
+              int64_t end = c == count ? ranks : ranks * c / count / align * align;
+              if (end <= begin) continue;
+              int64_t live = (int64_t)((__int128)slot.liveVectorCount * (end - begin) / ranks);
+              units.push_back({(int32_t)i, 0, 0, std::max<int64_t>(1, live), RankRange{begin, end}});
+              begin = end;
+            }
           }
         }
 
@@ -3134,14 +3318,16 @@ public:
           // A new cut is a fresh epoch, including DEPTH rounds that exclude
           // the banked hits. Carrying their previous floor would starve it.
           BoundedScanCut<Groups, Owned> cut(request.candidates, groupPlan, groupV2d, request.perKey);
-          bool spawnTasks = fanout && fanout->publishesEvery() && units.size() > 1;
-          if (spawnTasks) parallelScanRoundsForTests.fetch_add(1, std::memory_order_relaxed);
           std::vector<VectorSearchWork> work(units.size());
           FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-          task_group_fanout(spawnTasks ? &runner : nullptr, units.size(), [&](size_t i) {
-            return [&, i]() { work[i] = scanUnit(units[i], request, cut); };
-          });
+          // Units are unranked and share only the cut's floor, which any
+          // order reaches with identical final hits: exhaustive, sized by the
+          // live vectors each unit scans (one field, so dims cancel out).
+          size_t published = task_group_fanout(fanout ? &runner : nullptr, units.size(), FanoutKind::EXHAUSTIVE,
+              [&](size_t i) { return FanoutSize{(uint64_t)std::max<int64_t>(1, units[i].live), 0}; },
+              [&](size_t i) { return [&, i]() { work[i] = scanUnit(units[i], request, cut); }; });
           runner.join();
+          if (published) parallelScanRoundsForTests.fetch_add(1, std::memory_order_relaxed);
           merged = cut.take();
           for (size_t i = 0; i < units.size(); i++) {
             if (i == 0 || units[i].slotOrd != units[i - 1].slotOrd) {
@@ -3420,7 +3606,7 @@ private:
       std::optional<VectorReader::Iterator> docs;
       if constexpr (Groups) if (!exact) {
         const auto& info = *segInfos.at((size_t)segOrd);
-        column.emplace(reader.segments()[(size_t)segOrd].postingsReader(), info);
+        column.emplace(reader.segments()[(size_t)segOrd].postingsReader(), info, VectorReader::Values::DEFERRED);
         if (column->multiValued()) docs.emplace(column->strColReader());
       }
       auto guard = MemPool::threadLocalPoolGuard();
@@ -3497,7 +3683,7 @@ private:
           auto [b, e] = buckets[bucket];
           int32_t segOrd = records[selected[b]].hit.segOrd;
           const auto& info = *segInfos.at((size_t)segOrd);
-          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), info);
+          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), info, VectorReader::Values::DEFERRED);
           if (column.dims() != dims) {
             throw std::runtime_error(std::format(
               "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));
@@ -3507,6 +3693,21 @@ private:
           RowReadAhead ahead(gate, column.strColReader());
           auto rankAt = [&](int64_t i) { return records[selected[b + (size_t)i]].hit.valueRank; };
           int64_t count = (int64_t)(e - b), reads = 0;
+          if (column.deferred()) {
+            // A lazy file: acquire the bucket's vectors in one batch (ascending, so
+            // neighbours coalesce); each read below finds its bytes held.
+            // Candidates another value already outranks are skipped below, so they
+            // are left out here too.
+            std::vector<ByteRange> ranges;
+            ranges.reserve((size_t)count);
+            for (int64_t i = 0; i < count; i++) {
+              auto& record = records[selected[b + (size_t)i]];
+              if (!seed && record.upper < record.unit->exact.load(std::memory_order_relaxed)) continue;
+              ranges.push_back(column.windowRange(rankAt(i), rankAt(i) + 1));
+            }
+            column.acquire(ranges);
+            ahead.disable();
+          }
           ahead.probe({rankAt(count / 4), rankAt(count / 2 + count / 4)});
           for (size_t i = b; i < e; i++) {
             auto& record = records[selected[i]];
@@ -3526,16 +3727,22 @@ private:
         };
       };
       std::pmr::vector<size_t> tasks(resource), local(resource);
+      // EVERY publishes each bucket above the candidate grain; adaptive sizes
+      // every bucket by its candidates and publishes only what its measured
+      // time earns. Buckets only share per-unit exact maxima, so any order
+      // scores the same candidates exactly.
       for (size_t i = 0; i < buckets.size(); i++) {
-        if (fanout && fanout->publishesEvery() && ((int64_t)(buckets[i].second - buckets[i].first) >= rescoreTaskGrainCandidates
+        if (fanout && (!fanout->publishesEvery() || (int64_t)(buckets[i].second - buckets[i].first) >= rescoreTaskGrainCandidates
                          || i + 1 == buckets.size())) tasks.push_back(i);
         else local.push_back(i);
       }
       FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-      task_group_fanout(tasks.size() > 1 ? &runner : nullptr, tasks.size(),
-                       [&](size_t i) { return readBucket(tasks[i]); });
+      size_t published = task_group_fanout(fanout ? &runner : nullptr, tasks.size(), FanoutKind::EXHAUSTIVE,
+          [&](size_t i) { return FanoutSize{std::max<uint64_t>(1, buckets[tasks[i]].second - buckets[tasks[i]].first), 0}; },
+          [&](size_t i) { return readBucket(tasks[i]); });
       for (size_t i : local) readBucket(i)();
       runner.join();
+      if (published) parallelRescoreStagesForTests.fetch_add(1, std::memory_order_relaxed);
       for (size_t i = 0; i < buckets.size(); i++) {
         int32_t segOrd = records[selected[buckets[i].first]].hit.segOrd;
         auto& work = workBySeg[(size_t)segOrd];

@@ -2833,6 +2833,110 @@ TEST_F(KnnQueryTest, booleanNestedKnnPropagatesParallelism) {
   req->done();
 }
 
+// max_parallel 0 (the default) fans out kNN scan units and IVF rescore
+// buckets once they earn credit, with the same ids and scores as 1 and -1.
+TEST_F(KnnQueryTest, adaptiveFanoutPublishesScanAndRescore) {
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  ScanGrainGuard grains(/*scanGrainVectors=*/1, /*rescoreGrainCandidates=*/1);
+  CollectionHelper h("main");
+  auto check = [&](bool exact, int32_t nprobe, bool rescores) {
+    std::vector<float> queryVec{40.3f, 0.5f, 0.0f, 0.0f};
+    auto run = [&](int32_t maxParallel) {
+      auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, 10, nprobe, 0, exact);
+      req->execute(maxParallel);
+      auto out = std::make_pair(resultIds(*req), resultScores(*req));
+      req->done();
+      return out;
+    };
+    auto serial = run(1);
+    int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
+    int64_t rescoreStages = KnnQuery::parallelRescoreStagesForTests.load();
+    auto adaptive = run(0);
+    EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), scans);
+    EXPECT_EQ(rescores, KnnQuery::parallelRescoreStagesForTests.load() > rescoreStages);
+    ASSERT_EQ(serial.first.size(), 10u);
+    EXPECT_EQ(serial, adaptive);
+    EXPECT_EQ(serial, run(-1));
+  };
+  auto indexSegments = [&](int docs) {
+    for (int seg = 0; seg < 3; seg++) {
+      for (int i = 0; i < docs; i++) {
+        h.index(flatdoc("id", std::to_string(seg) + "_" + std::to_string(i), "embedding_v",
+                        std::vector<float>{(float)i + 0.25f * (float)seg, (float)seg, 0.0f, 0.0f}));
+      }
+      h.commit({"*"});
+    }
+    ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 3u);
+  };
+  {
+    SCOPED_TRACE("exact over flat segments");
+    installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, 4);
+    indexSegments(60);
+    check(/*exact=*/true, /*nprobe=*/0, /*rescores=*/false);
+  }
+  {
+    SCOPED_TRACE("IVF-PQ scan and rescore");
+    ForceIvfGuard forceIvf;
+    IvfTestGuard guard(/*minTraining=*/16);
+    h.clear();
+    installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(4, 2, 2), 4);
+    indexSegments(160);
+    ASSERT_NE(h.getIndexWriter()->snapshots.readers.getReader()->segments()[0].getAuxReader("vec.embedding_v"), nullptr);
+    check(/*exact=*/false, /*nprobe=*/4, /*rescores=*/true);
+  }
+}
+
+// One large flat segment (the usual shape after merges) splits its exact scan
+// into rank ranges at the production grains, so it fans out under 0 and -1
+// instead of running as one unit; ranges return what the serial scan does,
+// with and without deletes (the filtered sequential arm).
+TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
+  FanoutGrainGuard grain(50'000);  // the server default, search.fanout-grain-us 50
+  FanoutLoadGuard load;
+  constexpr int dims = 1024;
+  int docs = 2 * (int)std::max<int64_t>(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues / dims) + 100;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, dims);
+  uint32_t state = 7;
+  auto next = [&] { state = state * 1664525u + 1013904223u; return (float)(state >> 8) / (float)(1u << 24); };
+  std::vector<float> queryVec(dims);
+  for (auto& v : queryVec) v = next();
+  for (int i = 0; i < docs; i++) {
+    std::vector<float> vec(dims);
+    for (auto& v : vec) v = next();
+    h.index(flatdoc("id", std::to_string(i), "embedding_v", vec));
+  }
+  h.commit({"*"});
+  ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+  auto check = [&]() -> std::vector<std::string> {
+    auto run = [&](int32_t maxParallel) {
+      auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, 10, 0, 0, /*exact=*/true);
+      req->execute(maxParallel);
+      auto out = std::make_pair(resultIds(*req), resultScores(*req));
+      req->done();
+      return out;
+    };
+    auto serial = run(1);
+    EXPECT_EQ(serial.first.size(), 10u);
+    for (int32_t maxParallel : {0, -1}) {
+      SCOPED_TRACE(maxParallel);
+      int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
+      EXPECT_EQ(serial, run(maxParallel));
+      EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), scans);
+    }
+    return serial.first;
+  };
+  auto before = check();
+  std::vector<std::string> del{before[0], std::to_string(docs - 1)};
+  h.deleteByIds(del, UpdateMessage::COMMIT);
+  auto after = check();
+  ASSERT_EQ(before.size(), 10u);
+  ASSERT_EQ(after.size(), 10u);
+  EXPECT_EQ(std::vector<std::string>(before.begin() + 1, before.begin() + 10),
+            std::vector<std::string>(after.begin(), after.begin() + 9));
+}
+
 // Unfiltered queries on a segment with deletes use the rank-space liveness
 // bitmap as their eligibility set, built once per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit
