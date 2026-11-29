@@ -7,8 +7,10 @@
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/MetricType.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
@@ -31,6 +33,9 @@
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
 #include "test/StrictStorage.h"
+#include "test/ReferenceStorage.h"
+#include "test/ReferenceCacheCore.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "test/SchemaBuilder.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
@@ -149,6 +154,99 @@ TEST_F(IndexReaderAuxTest, opensVectorAuxAfterBuild) {
   EXPECT_EQ(idx->d, 4);
   EXPECT_EQ(idx->ntotal, (faiss::idx_t)vecs.size());
   EXPECT_EQ(idx->metric_type, faiss::METRIC_L2);
+}
+
+TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestAndReplacement) {
+  IvfTestGuard guard;
+  for (const auto& ann : {pqAnn(2, 1, 1), rabitqAnn(2), rabitqAnn(2, 4)}) {
+    CollectionHelper h("main");
+    h.clear();
+    enableL2OnVecSuffix(h.collection(), ann, 4);
+    for (int i = 0; i < 80; ++i) {
+      h.index(flatdoc("id", std::to_string(i), "embedding_v",
+          std::vector<float>{(float)(i % 10), (float)(i / 10), 1, 0.5f}));
+    }
+    h.commit({"*"});
+    auto& dir = h.getIndexWriter()->dir;
+    auto durable = readDurableIndexInfo(dir);
+    auto info = onlyVectorOverlay(durable.info);
+    auto bytes = dir.readAll(info.files[0].name);
+    ASSERT_TRUE(bytes);
+    RAMDir copy;
+    auto write = [&] {
+      auto file = copy.createFile("overlay");
+      OutputStream out(file.get());
+      out.write(bytes->data(), bytes->size());
+      out.close();
+      copy.finishFile(*file);
+    };
+    write();
+    ReferenceStorage storage;
+    auto source = copy.openSource("overlay");
+    auto identity = source->identity();
+    auto file = storage.open(std::move(source));
+    std::weak_ptr<InputFile> original = file;
+    std::shared_ptr<VectorAuxReader> aux;
+    std::array<float, 4> query{}, distances{};
+    std::array<faiss::idx_t, 4> labels{};
+    std::vector<uint8_t> codes;
+    std::vector<float> amplitudes;
+    {
+      ResourceReadScope request(ReadRole::REQUEST);
+      ReadScopeBinding binding(&request.scope);
+      aux = VectorAuxReader::open(std::move(file), info);
+      auto* index = dynamic_cast<faiss::IndexIVF*>(aux->getFaissIndex());
+      ASSERT_TRUE(index);
+      EXPECT_FALSE(index->own_invlists);
+      const auto& lists = aux->getLists();
+      for (size_t i = 0; i < lists.nlist; ++i) {
+        const auto* p = lists.get_codes(i);
+        codes.insert(codes.end(), p, p + lists.list_size(i) * lists.code_size);
+        if (aux->isRaBitQ()) {
+          auto values = aux->getAmplitudes().list(i);
+          amplitudes.insert(amplitudes.end(), values.begin(), values.end());
+        }
+      }
+      index->search(1, query.data(), labels.size(), distances.data(), labels.data());
+    }
+    ASSERT_FALSE(original.expired());
+    ASSERT_TRUE(copy.deleteFile("overlay"));
+    write();
+    auto replacement = VectorAuxReader::open(storage.open(copy.openSource("overlay")), info);
+    EXPECT_NE(aux->getFaissIndex(), replacement->getFaissIndex());
+    replacement.reset();
+    auto chunks = referenceResidentChunks(storage.engine());
+    ASSERT_FALSE(chunks.empty());
+    size_t retained = 0;
+    for (const auto& chunk : chunks) {
+      EXPECT_EQ(chunk.identity == identity ? 1u : 0u, chunk.pins);
+      retained += chunk.pins;
+    }
+    EXPECT_GT(retained, 0u);
+    discardReferenceUnpinned(storage.engine());
+    {
+      ResourceReadScope request(ReadRole::REQUEST);
+      ReadScopeBinding binding(&request.scope);
+      const auto& lists = aux->getLists();
+      size_t codeOffset = 0, amplitudeOffset = 0;
+      for (size_t i = 0; i < lists.nlist; ++i) {
+        auto length = lists.list_size(i) * lists.code_size;
+        EXPECT_EQ(0, std::memcmp(codes.data() + codeOffset, lists.get_codes(i), length));
+        codeOffset += length;
+        if (aux->isRaBitQ()) {
+          for (float value : aux->getAmplitudes().list(i)) EXPECT_EQ(amplitudes[amplitudeOffset++], value);
+        }
+      }
+      std::array<float, 4> repeatedDistances{};
+      std::array<faiss::idx_t, 4> repeatedLabels{};
+      aux->getFaissIndex()->search(1, query.data(), repeatedLabels.size(), repeatedDistances.data(), repeatedLabels.data());
+      EXPECT_EQ(labels, repeatedLabels);
+      EXPECT_EQ(distances, repeatedDistances);
+    }
+    aux.reset();
+    EXPECT_TRUE(original.expired());
+    for (const auto& chunk : referenceResidentChunks(storage.engine())) EXPECT_EQ(0u, chunk.pins);
+  }
 }
 
 TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnOpen) {

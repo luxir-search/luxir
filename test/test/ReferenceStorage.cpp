@@ -13,8 +13,8 @@ public:
 };
 }
 
-ReferenceStorage::ReferenceStorage() : allocations(std::make_shared<ReferenceAllocations>()),
-    core(makeReferenceCacheCore(256ULL << 20, 64ULL << 10, allocations)) {}
+ReferenceStorage::ReferenceStorage(uint64_t budget) : allocations(std::make_shared<ReferenceAllocations>()),
+    core(makeReferenceCacheCore(budget, 64ULL << 10, allocations)) {}
 std::shared_ptr<InputFile> ReferenceStorage::open(std::shared_ptr<ReadSource> source) {
   return std::make_shared<InputFile>(core, std::move(source), allocations);
 }

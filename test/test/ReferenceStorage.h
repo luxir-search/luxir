@@ -11,8 +11,9 @@ class ReferenceStorage {
   std::shared_ptr<AllocationAccount> allocations;
   std::shared_ptr<cache::CacheCore> core;
 public:
-  ReferenceStorage();
+  explicit ReferenceStorage(uint64_t budget = 256ULL << 20);
   std::shared_ptr<InputFile> open(std::shared_ptr<ReadSource> source);
+  cache::CacheCore& engine() const { return *core; }
 };
 
 } // namespace luxir::test

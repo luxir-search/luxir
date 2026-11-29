@@ -13,6 +13,7 @@
 #include "luxir/reader/VectorAuxReader.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/SchemaCache.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/log.h"
@@ -118,6 +119,11 @@ std::shared_ptr<AuxReader> SegmentOverlay::get() {
     }
   });
 }
+
+LiveDocs::LiveDocs(std::shared_ptr<InputFile> file, uint64_t bitmapOffset, int32_t maxDoc, int32_t numLive)
+    : deleteFile(std::move(file)),
+      docSet(FixedBitSet((uint64_t*)reads.scope.pin(ReadPart(*deleteFile, bitmapOffset,
+          FixedBitSet::sizeInWords(maxDoc) * sizeof(uint64_t), PartKind::LIVE_DOCS).whole()).data(), maxDoc), numLive) {}
 
 LiveDocs::LiveDocs(std::unique_ptr<uint64_t[]> words, int32_t maxDoc, int32_t numLive, LiveDocsMemory::Counter& counter)
     : ownedWords(std::move(words)), docSet(FixedBitSet(ownedWords.get(), maxDoc), numLive), memory(&counter) {
@@ -236,8 +242,9 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
   };
   constexpr auto headerSize = Postings::LUXIR_HEADER.size() + sizeof(uint64_t) + sizeof(int32_t) + sizeof(int32_t);
   if (size < headerSize) invalid(std::format("too small: {} bytes", size));
-  auto hold = file->acquire({0, size});
-  InputStream in = hold.stream();
+  OperationReadScope operation;
+  auto bytes = operation.scope.pin(ReadPart(*file, 0, size, PartKind::LIVE_DOCS).whole());
+  InputStream in(bytes.data(), bytes.data() + bytes.size());
   if (std::memcmp(in.ptr(), Postings::LUXIR_HEADER.data(), Postings::LUXIR_HEADER.size()) != 0) {
     invalid("invalid magic number");
   }
@@ -264,7 +271,7 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
                 numDeleted, name, segment, numLive);
 
   if (format == LiveDocsWriter::SPARSE) {
-    // Expand the sorted deleted ids into an owned bitmap; the hold is released.
+    // Expand the sorted deleted ids into an owned bitmap; the operation releases all source pins.
     auto words = FixedBitSet::allocate(maxDoc, true);
     const char* ids = in.ptr();
     int64_t prev = -1;
@@ -280,9 +287,8 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
     return std::make_shared<LiveDocs>(std::move(words), maxDoc, numLive, liveDocsMemory.sparseRoots);
   }
 
-  // The bitmap borrows the bytes from the hold.
-  auto* bits = (uint64_t*)in.ptr();
-  return std::make_shared<LiveDocs>(bits, maxDoc, std::move(file), std::move(hold), numLive);
+  // Pin the resident bitmap into its persistent owner before the operation releases it.
+  return std::make_shared<LiveDocs>(std::move(file), in.offset(), maxDoc, numLive);
 }
 
 

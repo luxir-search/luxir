@@ -38,7 +38,7 @@ struct CommitSnapshot;
 class LiveDocs {
 private:
   std::shared_ptr<InputFile> deleteFile;
-  HeldRange deleteHold;
+  ResourceReadScope reads = ResourceReadScope(ReadRole::PERSISTENT);
   std::unique_ptr<uint64_t[]> ownedWords;
   BitDocSet docSet;
   // Charged with heapBytes() while this LiveDocs owns its bitmap; null when mapped.
@@ -49,10 +49,7 @@ private:
 public:
   LiveDocs() : docSet(FixedBitSet(nullptr, 0)) {}
 
-  LiveDocs(uint64_t* bits, int32_t maxDocCount, std::shared_ptr<InputFile> file,
-           HeldRange hold, int32_t numLive)
-      : deleteFile(std::move(file)), deleteHold(std::move(hold)),
-        docSet(FixedBitSet(bits, maxDocCount), numLive) {}
+  LiveDocs(std::shared_ptr<InputFile> file, uint64_t bitmapOffset, int32_t maxDoc, int32_t numLive);
 
   // A heap bitmap, charged to `counter` until destroyed: a child view derived from
   // root deletes, or a root generation expanded from a SPARSE live docs file.
@@ -123,7 +120,7 @@ public:
 };
 
 // A root live-docs generation. The file is opened with the snapshot, which
-// keeps its bytes readable; the bitmap is decoded on first use. The live count
+// keeps its identity until first decode; cold reads remain retention-bounded. The live count
 // is the manifest's, so counting needs no read. A decode that fails publishes
 // nothing, so the next use retries it.
 class SegmentLive {
@@ -164,11 +161,10 @@ public:
   }
 };
 
-// A segment overlay of known kind. Its files are opened with the snapshot,
-// which keeps their bytes readable; its reader is opened on first use, under
-// the kind's OverlayPolicy. A kind opens from these files and never from the
-// directory, so no kind reads before its first use or after its files are
-// retired. A failed open publishes nothing, so the next use retries it,
+// A segment overlay of known kind. Its files retain the snapshot's identities;
+// cold reads remain retention-bounded. Its reader opens on first use under
+// the kind's OverlayPolicy, from these files rather than the directory.
+// A failed open publishes nothing, so the next use retries it,
 // except that an advisory overlay with invalid bytes stays absent.
 class SegmentOverlay {
   AuxInfo info;

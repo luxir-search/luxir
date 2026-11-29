@@ -5,6 +5,9 @@
 #include <set>
 #include "luxir/reader/FieldMetadataMemory.h"
 #include "luxir/reader/StoredFieldsReader.h"
+#include "luxir/reader/TestOverlayAuxReader.h"
+#include "luxir/index/LiveDocsWriter.h"
+#include "luxir/search/IndexReader.h"
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "test/ReadSources.h"
@@ -529,6 +532,101 @@ TEST(SegmentResourceTest, ConcurrentFieldResourceCandidatesKeepOnlyPublishedPins
   EXPECT_EQ(29, leaves[0]->leafZone(0).max);
   EXPECT_EQ("payload", std::string_view(metadata[0]->fieldNames()[0]));
   core.reset();
+  EXPECT_TRUE(pins(dir).empty());
+}
+
+TEST(SegmentResourceTest, LiveDocsKeepIdentityAndOnlyDenseBytesStayPinned) {
+  constexpr int MAX_DOC = 65536;
+  for (bool dense : {false, true}) {
+    auto ram = std::make_shared<RAMDir>();
+    auto write = [&](int first) {
+      auto words = FixedBitSet::allocate(MAX_DOC, true);
+      FixedBitSet bits(words.get(), MAX_DOC);
+      int deleted = dense ? MAX_DOC / 2 : 1;
+      for (int i = 0; i < deleted; ++i) bits.clear(first + i * 2);
+      return LiveDocsWriter::writeLiveDocs(*ram, 1, 1, 1, 1, bits, MAX_DOC, MAX_DOC - deleted);
+    };
+    auto size = write(0);
+    auto name = Postings::getLiveDocsFileName(Postings::segmentKey(1, 1), 1, 1);
+    SourceDirectory dir(ram);
+    auto lazy = SegmentLive::open(dir, 1, 1, 1, 1, MAX_DOC, dense ? MAX_DOC / 2 : MAX_DOC - 1, size, false, false);
+    ASSERT_TRUE(lazy);
+    EXPECT_FALSE(lazy->decoded());
+    EXPECT_EQ(0u, dir.entries.at(name).counted->snapshot().calls);
+    std::weak_ptr<InputFile> file = dir.entries.at(name).file;
+    dir.entries.clear(); // SegmentLive is now the only owner of the unopened image.
+    ASSERT_TRUE(ram->deleteFile(name));
+    EXPECT_EQ(size, write(1)); // A replacement of the same size must not supply first-decode bytes.
+    auto requestPins = std::make_shared<RequestPins>();
+    std::shared_ptr<LiveDocs> docs;
+    {
+      ReadScope request(ReadRole::REQUEST, requestPins);
+      ReadScopeBinding binding(&request);
+      docs = lazy->shared();
+    }
+    lazy.reset();
+    EXPECT_EQ(!dense, file.expired());
+    EXPECT_EQ(!dense, pins(dir).empty());
+    EXPECT_EQ(0u, requestPins->bytes.load());
+    discardReferenceUnpinned(*dir.core);
+    {
+      ReadScope request(ReadRole::REQUEST, requestPins);
+      ReadScopeBinding binding(&request);
+      EXPECT_FALSE(docs->bitset().get(0));
+      EXPECT_TRUE(docs->bitset().get(1));
+      EXPECT_EQ(dense ? MAX_DOC / 2 : MAX_DOC - 1, docs->numLive());
+      EXPECT_EQ(!dense, docs->heapBytes() > 0);
+    }
+    docs.reset();
+    EXPECT_TRUE(file.expired());
+    EXPECT_TRUE(pins(dir).empty());
+  }
+}
+
+TEST(SegmentResourceTest, TestOverlayRetainsOpenedIdentityAcrossReplacementAndRequests) {
+  auto ram = std::make_shared<RAMDir>();
+  auto write = [&](std::string_view bytes) {
+    auto file = ram->createFile("overlay");
+    OutputStream out(file.get());
+    out.writeBytes(bytes);
+    out.close();
+    ram->finishFile(*file);
+  };
+  write(TestOverlayAuxReader::PAYLOAD);
+  SourceDirectory dir(ram);
+  api::FileDescriptor descriptor{"overlay", TestOverlayAuxReader::PAYLOAD.size(), 0};
+  api::AuxIndexInfo info;
+  info.name = TestOverlayAuxReader::NAME;
+  info.kind = TestOverlayAuxReader::KIND;
+  info.files = std::span(&descriptor, 1);
+  auto overlay = SegmentOverlay::open(dir, info, "s1", false);
+  ASSERT_TRUE(overlay);
+  EXPECT_EQ(0u, dir.entries.at("overlay").counted->snapshot().calls);
+  std::weak_ptr<InputFile> file = dir.entries.at("overlay").file;
+  dir.entries.clear();
+  ASSERT_TRUE(ram->deleteFile("overlay"));
+  write(std::string(TestOverlayAuxReader::PAYLOAD.size(), 'x'));
+  auto requestPins = std::make_shared<RequestPins>();
+  std::shared_ptr<AuxReader> published;
+  {
+    ReadScope request(ReadRole::REQUEST, requestPins);
+    ReadScopeBinding binding(&request);
+    published = overlay->get(); // The old handle still contains the valid payload.
+  }
+  overlay.reset();
+  EXPECT_FALSE(file.expired());
+  EXPECT_FALSE(pins(dir).empty());
+  EXPECT_EQ(0u, requestPins->bytes.load());
+  discardReferenceUnpinned(*dir.core);
+  {
+    ReadScope request(ReadRole::REQUEST, requestPins);
+    ReadScopeBinding binding(&request);
+    EXPECT_EQ(TestOverlayAuxReader::PAYLOAD.size(), dynamic_cast<TestOverlayAuxReader&>(*published).size());
+    auto replacement = std::make_shared<InputFile>(dir.core, ram->openSource("overlay"), dir.allocations);
+    EXPECT_THROW(TestOverlayAuxReader::open(replacement, info, "s1"), SegmentCorruptError);
+  }
+  published.reset();
+  EXPECT_TRUE(file.expired());
   EXPECT_TRUE(pins(dir).empty());
 }
 } // namespace

@@ -53,6 +53,7 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/search/SearchEngine.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/store/OperationReadScope.h"
 #include "JsonRequest.h"
 #include "luxir/api/build.h"
 #include "luxir/api/RequestFlags.h"
@@ -684,7 +685,7 @@ private:
   struct ReplicationTransfer {
     std::shared_ptr<Collection> collection;
     std::shared_ptr<InputFile> file;
-    HeldRange hold;
+    OperationReadScope reads; // Retained by every asynchronous write through completion or cancellation.
     CommitSnapshot::Bytes manifest;
     std::string rendered;
     std::stop_token cancellation;
@@ -2594,8 +2595,9 @@ private:
             transfer->pinned = true;
             transfer->file = snapshots.openFile(id, name, &transfer->cancellation);
           }
-          transfer->hold = transfer->file->acquire({0, transfer->file->size()});
-          transfer->data = std::string_view(transfer->hold.bytes());
+          Signal::emit("replicationFileOpening", &transfer->file);
+          transfer->data = std::string_view(transfer->reads.scope.pin(
+              ReadPart::wholeFile(*transfer->file, PartKind::CONTROL).whole()));
           Signal::emit(identity ? "replicationFileOpenedByIdentity" : "replicationFileOpened", &transfer->file);
         }
         transfer->end = transfer->data.size();

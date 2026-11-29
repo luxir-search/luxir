@@ -392,7 +392,8 @@ TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {
   auto baseBefore = index.counters.fileStats(base);
   ASSERT_TRUE(index.h.deleteById("b", UpdateMessage::COMMIT).success);
   auto after = index.counters.fileStats(live);
-  EXPECT_EQ(before.submissions + 1, after.submissions);
+  EXPECT_EQ(before.checks + 2, after.checks); // Validate the file, then retain only the dense bitmap.
+  EXPECT_EQ(before.submissions, after.submissions);
   EXPECT_EQ(before.batches, after.batches);
   EXPECT_EQ(baseBefore.submissions, index.counters.fileStats(base).submissions);
   EXPECT_EQ((std::vector<std::string>{"keep"}), allIds(index.h));
@@ -631,7 +632,7 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
   auto req = search();
   ASSERT_TRUE(req->ok()) << req->errorMsg();
   EXPECT_EQ(2, req->getMatchCount());
-  EXPECT_EQ(1u, counters->fileStats(liveName).acquires);
+  EXPECT_EQ(2u, counters->fileStats(liveName).checks); // Transient validation and the persistent bitmap.
   ASSERT_TRUE(leaf.liveDocs());
   EXPECT_EQ(2, leaf.liveDocs()->numLive());
 }

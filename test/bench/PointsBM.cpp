@@ -24,6 +24,7 @@
 #include "luxir/index/PointsWriter.h"
 #include "luxir/reader/PointsReader.h"
 #include "luxir/store/Directory.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/util/random.h"
 #include "luxir/util/screaming.h"
 
@@ -140,7 +141,7 @@ std::vector<int32_t> shuffledDocs(uint64_t count, PointShape shape) {
 class PointsFixture {
   RAMDir dir;
   std::shared_ptr<InputFile> inputFile;
-  HeldRange hold;
+  OperationReadScope reads;
   InputStream input;
   std::unique_ptr<PointsReader> points;
   PointShape shape;
@@ -198,8 +199,8 @@ public:
     dir.finishFile(*file);
 
     inputFile = dir.openFile("points");
-    hold = inputFile->acquire({0, inputFile->size()});
-    input = hold.stream();
+    auto bytes = reads.scope.pin(ReadPart::wholeFile(*inputFile, PartKind::POINTS).whole());
+    input = InputStream(bytes.data(), bytes.data() + bytes.size());
     points = std::make_unique<PointsReader>(input, data.pointsStart,
                                             data.pointsMetaOff, data.directoryBytes);
     points->validate();

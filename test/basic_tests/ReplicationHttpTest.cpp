@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/server/ReplicationSource.h"
+#include <cstring>
 #include <future>
 #include <format>
 #include <latch>
@@ -10,6 +11,10 @@
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/ReferenceStorage.h"
+#include "test/ReferenceCacheCore.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/RAMReadSource.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
@@ -18,6 +23,63 @@
 namespace luxir::test {
 using namespace std::chrono_literals;
 using Json = glz::generic;
+
+namespace {
+class TransferCache : public std::enable_shared_from_this<TransferCache> {
+  struct Files {
+    std::shared_ptr<InputFile> original; // Preserves the registry's aliased snapshot lease.
+    std::shared_ptr<InputFile> image;
+  };
+  ReferenceStorage storage;
+  std::mutex mutex;
+  std::weak_ptr<InputFile> original;
+  std::weak_ptr<InputFile> image;
+  uint64_t version = 0;
+public:
+  explicit TransferCache(uint64_t budget = 32ULL << 20) : storage(budget) {}
+  void install() {
+    Signal::listen("replicationFileOpening", [self = shared_from_this()](void* value, void*, void*) -> void* {
+      auto& file = *(std::shared_ptr<InputFile>*)value;
+      if (!file->holdsFree()) throw std::logic_error("transfer fixture needs a direct source mapping");
+      OperationReadScope reads;
+      auto bytes = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+      auto owner = std::make_shared<Files>();
+      owner->original = file;
+      // The cache may retain its source after close; only the transfer should retain the registry lease.
+      auto copy = RAMInputFile::allocate(bytes.size());
+      std::memcpy(copy.get(), bytes.data(), bytes.size());
+      auto data = std::shared_ptr<const char[]>(std::move(copy));
+      std::lock_guard lock(self->mutex);
+      auto source = std::make_shared<RAMReadSource>(std::move(data), bytes.size(),
+          ReadIdentity{"transfer-test", "http", "fixture", std::to_string(++self->version)});
+      owner->image = self->storage.open(std::move(source));
+      file = std::shared_ptr<InputFile>(owner, owner->image.get());
+      self->original = owner->original;
+      self->image = file;
+      return nullptr;
+    });
+  }
+  size_t pins() const {
+    size_t result = 0;
+    for (const auto& chunk : referenceResidentChunks(storage.engine())) result += chunk.pins;
+    return result;
+  }
+  bool released() {
+    std::lock_guard lock(mutex);
+    return original.expired() && image.expired() && !pins();
+  }
+  void discard() { discardReferenceUnpinned(storage.engine()); }
+};
+
+bool waitForTransferRelease(TransferCache& cache) {
+  auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (!cache.released()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(1ms);
+  }
+  return true;
+}
+} // namespace
 
 class ReplicationHttpTest : public LuxirTest {
 protected:
@@ -306,6 +368,61 @@ TEST_F(ReplicationHttpTest, slowDownloadSurvivesMerge) {
   EXPECT_EQ(file.xxh3, XXH3_64bits(body.data(), body.size()));
   registry.setPolicy({60s, 0});
   EXPECT_EQ(410, get(fileUrl(*first, file.name)).result_int());
+}
+
+TEST_F(ReplicationHttpTest, pausedCachedTransferKeepsPinsAndOriginalLeaseUntilFinalWrite) {
+  auto first = largeSnapshot();
+  auto file = *std::ranges::max_element(first->files, {}, &FileDescriptor::size);
+  ASSERT_GT(file.size, 4u * 1024 * 1024);
+  auto cache = std::make_shared<TransferCache>();
+  cache->install();
+  net::io_context io;
+  beast::tcp_stream stream(io);
+  stream.expires_after(10s);
+  stream.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)server->getPort()));
+  stream.socket().set_option(net::socket_base::receive_buffer_size(256 * 1024));
+  http::request<http::empty_body> request(http::verb::get, fileUrl(*first, file.name), 11);
+  http::write(stream, request);
+  beast::flat_buffer buffer;
+  http::response_parser<http::string_body> response;
+  response.body_limit(32 * 1024 * 1024);
+  http::read_header(stream, buffer, response);
+  ASSERT_EQ(200, response.get().result_int());
+  EXPECT_GT(cache->pins(), 0u);
+  EXPECT_FALSE(cache->released());
+  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, false, 1).success);
+  cache->discard();
+  EXPECT_GT(cache->pins(), 0u);
+  EXPECT_EQ(200, get("/health").result_int());
+  http::read(stream, buffer, response);
+  const auto& body = response.get().body();
+  EXPECT_EQ(file.size, body.size());
+  EXPECT_EQ(file.xxh3, XXH3_64bits(body.data(), body.size()));
+  EXPECT_TRUE(waitForTransferRelease(*cache));
+}
+
+TEST_F(ReplicationHttpTest, cancelledCachedTransferReleasesPinsAndOriginalLease) {
+  auto cache = std::make_shared<TransferCache>();
+  cache->install();
+  stalledTransfer([&](const auto&) {
+    EXPECT_GT(cache->pins(), 0u);
+    cache->discard();
+    h->collection().getShard()->getSnapshots().testEvictOldest();
+  });
+  EXPECT_TRUE(waitForTransferRelease(*cache));
+}
+
+TEST_F(ReplicationHttpTest, wholeFileOverCacheCapFailsWithoutBypass) {
+  auto first = largeSnapshot();
+  auto file = *std::ranges::max_element(first->files, {}, &FileDescriptor::size);
+  ASSERT_GT(file.size, 4u * 1024 * 1024);
+  auto cache = std::make_shared<TransferCache>(4ULL << 20);
+  cache->install();
+  auto response = get(fileUrl(*first, file.name));
+  EXPECT_EQ(500, response.result_int());
+  EXPECT_NE(std::string::npos, response.body().find("cache resource exhausted"));
+  EXPECT_NE(std::string::npos, response.body().find("budget=4194304"));
+  EXPECT_TRUE(waitForTransferRelease(*cache));
 }
 
 
