@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include "Query.h"
+#include "ScoreBlockBulkScorer.h"
 #include "TermQuery.h"
 #include "luxir/reader/NormsReader.h"
 #include "CatalogPredicates.h"
@@ -280,7 +281,7 @@ public:
         }
         for (int32_t i = 0; i < count; i++) normBuf[i] = encodeLength(lengths[i]);
       }
-      simScorer->scoreFreqBlock(freqs, normBuf, out, count);
+      simScorer->scoreBlock(freqs, normBuf, 1.0f, out, count);
     }
 
     template<class F>
@@ -383,61 +384,6 @@ public:
 
     ScoreBounds getScoreBounds(int32_t upTo) override {
       return ScoreBounds::nonNegative(getMaxScore(upTo));
-    }
-  };
-
-  // Top-level scored windows over the batch fill, as TermQuery's bulk
-  // scorer does for one term: no per-doc virtual calls between the collector
-  // and the postings merge.
-  class WindowBulkScorer final : public luxir::BulkScorer {
-    static constexpr int32_t kWindowSize = DocsEnumMeta::L1_DOCS;
-
-    Scorer* scorer;
-    std::span<int32_t> outDocs;
-    std::span<float> outScores;
-    int32_t maxDoc;
-    float minCompetitiveScore = std::numeric_limits<float>::lowest();
-
-  public:
-    WindowBulkScorer(MemPool& pool, Scorer* scorer, int32_t maxDoc)
-      : scorer(scorer), outDocs(pool.make_span<int32_t>(kWindowSize)),
-        outScores(pool.make_span<float>(kWindowSize)), maxDoc(maxDoc) {}
-
-    int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min, int32_t max,
-                            float minScore) override {
-      max = std::min(max, maxDoc);
-      out.min = min;
-      out.max = min;
-      out.size = 0;
-      out.docs = outDocs;
-      out.scores = outScores;
-      if (min >= max) return PostingsReader::END;
-      if (filter != nullptr && filter->card() == 0) return PostingsReader::END;
-      minCompetitiveScore = std::max(minCompetitiveScore, minScore);
-      int32_t doc = scorer->docId();
-      if (doc < min) doc = scorer->advance(min);
-      if (doc >= max) {
-        out.max = max;
-        return PostingsReader::END;
-      }
-      int32_t windowEnd = std::min(doc + kWindowSize, max);
-      out.min = doc;
-      out.max = windowEnd;
-      int32_t filled = scorer->fillScoreBlock(outDocs.data(), outScores.data(), kWindowSize, windowEnd);
-      if (filter != nullptr || minCompetitiveScore > std::numeric_limits<float>::lowest()) {
-        int32_t write = 0;
-        for (int32_t i = 0; i < filled; i++) {
-          if ((filter == nullptr || filter->get(outDocs[(size_t)i]))
-              && outScores[(size_t)i] >= minCompetitiveScore) {
-            outDocs[(size_t)write] = outDocs[(size_t)i];
-            outScores[(size_t)write] = outScores[(size_t)i];
-            write++;
-          }
-        }
-        filled = write;
-      }
-      out.size = filled;
-      return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
   };
 
@@ -618,22 +564,23 @@ public:
         return planPool.make<Plan>(*this, planContext, describeScorer(planContext), cost());
       }
 
-      // Scored windows only; counts and filters stay with the caller.
+      // Scored windows only. Counts and match windows stay with next(), which
+      // reads no norms and computes no BM25; filters stay with the caller.
       BulkPlan planBulk(BulkUse use, const BulkScorerContext& bulkContext) override {
-        unused(use);
-        if (bulkContext.requireConstantCount || bulkContext.requireFilterConsumption
+        if (use != BulkUse::SCORED_WINDOWS || bulkContext.requireExactRankingScores
+            || bulkContext.requireConstantCount || bulkContext.requireFilterConsumption
             || weight.simScorer == nullptr || cost() == 0) {
           return {};
         }
-        return {BulkAnswer::YES, BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO};
+        return {.available = BulkAnswer::YES};
       }
 
       luxir::BulkScorer* buildBulk(MemPool& targetPool, const BulkPlan& plan) override {
         assert(plan.available == BulkAnswer::YES);
         unused(plan);
-        auto* scorer = static_cast<Scorer*>(weight.createScorer(targetPool, segment));
+        auto* scorer = weight.createScorer(targetPool, segment);
         if (scorer == nullptr) return nullptr;
-        return targetPool.make<WindowBulkScorer>(targetPool, scorer, segment.maxDoc());
+        return targetPool.make<ScoreBlockBulkScorer>(targetPool, scorer, segment.maxDoc());
       }
     };
 
