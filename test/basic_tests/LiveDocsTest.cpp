@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 
 #include <future>
@@ -92,8 +93,9 @@ void writeRaw(Directory& dir, uint64_t kind, int32_t maxDoc, int32_t numLive, st
 
 std::string rawBytes(Directory& dir) {
   auto file = dir.openFile(Postings::getLiveDocsFileName(Postings::segmentKey(1, 1), 1, 1));
-  auto hold = file->acquire({0, file->size()});
-  return std::string(hold.getData(), hold.getLength());
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::LIVE_DOCS).whole());
+  return std::string(hold.data(), hold.size());
 }
 
 } // namespace

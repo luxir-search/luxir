@@ -15,17 +15,19 @@
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/store/Directory.h"
 #include "luxir/store/OutputStream.h"
+#include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/log.h"
 
 namespace luxir {
 
-/// Cheap test-only overlay kind.  It pins its file at IndexReader open so
+/// Cheap test-only overlay kind. It pins its file on first overlay use so
 /// lifecycle and retry tests can exercise the same path as vector overlays
 /// without requiring a vector field or FAISS training.
 class TestOverlayAuxReader : public AuxReader {
   std::string name;
   std::shared_ptr<InputFile> file;
-  HeldRange hold;
+  ResourceReadScope reads = ResourceReadScope(ReadRole::PERSISTENT);
+  ReadView bytes;
 
 public:
   static constexpr std::string_view KIND = "test_overlay";
@@ -43,11 +45,11 @@ public:
   TestOverlayAuxReader(std::string name, uint64_t gen, uint64_t builtCoreGen,
                        std::shared_ptr<InputFile> file)
     : AuxReader(gen, builtCoreGen), name(std::move(name)), file(std::move(file)),
-      hold(this->file->acquire({0, this->file->size()})) {}
+      bytes(reads.scope.pin(ReadPart::wholeFile(*this->file, PartKind::CONTROL).whole())) {}
 
   std::string_view getKind() const override { return KIND; }
   std::string_view getName() const override { return name; }
-  size_t size() const noexcept { return hold.getLength(); }
+  size_t size() const noexcept { return bytes.size(); }
 
   static std::shared_ptr<TestOverlayAuxReader> open(Directory& dir,
                                                     const luxir::api::AuxIndexInfo& info,
@@ -79,7 +81,7 @@ public:
                                                     std::string_view segment = {}) {
     auto reader = std::make_shared<TestOverlayAuxReader>(
       std::string(info.name), info.gen, info.built_core_gen, std::move(file));
-    if (std::string_view(reader->hold.getData(), reader->hold.getLength()) != PAYLOAD) {
+    if (std::string_view(reader->bytes) != PAYLOAD) {
       corruptSegment(segment, std::format("overlay '{}': unexpected payload", info.name));
     }
     return reader;

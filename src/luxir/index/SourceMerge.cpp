@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "SourceWriter.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/util/log.h"
 
 namespace luxir {
@@ -234,7 +235,7 @@ public:
 private:
   struct OpenFile {
     std::shared_ptr<InputFile> input;
-    HeldRange hold;  // the whole file, while `reader` views it
+    std::unique_ptr<OperationReadScope> pins;  // the whole file, while `reader` views it
     std::optional<source::FileReader> reader;
     // Blocks whose checksum has passed, by index; the payloads point into `input`.
     boost::unordered_flat_map<size_t, source::FileReader::RawBlock> verified;
@@ -269,8 +270,9 @@ private:
           LOG_WARN("source file {} is missing", file.name);
         } else {
           std::string error;
-          entry.hold = entry.input->acquire({0, entry.input->size()});
-          entry.reader = source::FileReader::open(std::string_view(entry.hold.getData(), entry.hold.getLength()), &error);
+          entry.pins = std::make_unique<OperationReadScope>();
+          auto view = entry.pins->scope.pin(ReadPart::wholeFile(*entry.input, PartKind::STORED).whole());
+          entry.reader = source::FileReader::open(std::string_view(view.data(), view.size()), &error);
           if (!entry.reader) LOG_WARN("source file {} is unreadable: {}", file.name, error);
         }
       } catch (const std::exception& e) {
@@ -337,7 +339,7 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
   if (fileBytes * 4 < budget) return {};
   struct Open {
     std::shared_ptr<InputFile> input;
-    HeldRange hold;  // the whole file, while `reader` views it
+    std::unique_ptr<OperationReadScope> pins;  // the whole file, while `reader` views it
     source::FileReader reader;
   };
   std::vector<Open> files;
@@ -346,11 +348,12 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
     try {
       auto input = dir.openFile(name, {.size = bytes});
       if (!input) continue;
-      auto hold = input->acquire({0, input->size()});
-      auto reader = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+      auto pins = std::make_unique<OperationReadScope>();
+      auto view = pins->scope.pin(ReadPart::wholeFile(*input, PartKind::STORED).whole());
+      auto reader = source::FileReader::open(std::string_view(view.data(), view.size()));
       if (!reader) continue;
       blocks += reader->blocks().size();
-      files.push_back({std::move(input), std::move(hold), std::move(*reader)});
+      files.push_back({std::move(input), std::move(pins), std::move(*reader)});
     } catch (const std::exception& e) {
       LOG_WARN("source file {} could not be opened for dictionary training: {}", name, e.what());
     }

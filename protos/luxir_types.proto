@@ -1110,6 +1110,10 @@ message Error {
 // provide profiles; other operations may be absent from this list.
 message ExecutionProfile {
   repeated ExecutionProfileOp ops = 1;
+  uint64 heap_bytes = 2; // Tracked execution memory still retained at the profile snapshot.
+  uint64 heap_peak_bytes = 3;
+  uint64 pinned_bytes = 4; // Shared cache bytes retained by this request, separate from heap memory.
+  uint64 pinned_peak_bytes = 5;
 }
 
 message ExecutionProfileOp {
@@ -2152,7 +2156,9 @@ message FieldMetadataStats {
   uint64 opened_entry_bytes = 15;
   uint64 names = 8;
   uint64 name_bytes = 9;
+  // Materialized child live-doc views and cached vector rank-liveness views, including views that borrow the live-doc words.
   uint64 live_views = 10;
+  // Heap bytes for view metadata and owned bitmaps. Borrowed bitmap words add no bytes.
   uint64 live_view_bytes = 11;
 }
 
@@ -2312,6 +2318,20 @@ message ShardStats {
   IndexStats index = 2;
 }
 
+// Shared stores only: how recently this node confirmed the selected snapshot.
+message SnapshotFreshnessStats {
+  uint64 poll_interval_ms = 1;     // effective --store.refresh-poll-ms
+  uint64 admission_margin_ms = 2;  // effective --store.refresh-margin-ms
+  uint64 retention_ms = 3;         // effective --store.retention-ms
+  bool observed = 4;               // at least one observation has succeeded
+  bool admissible = 5;             // requests are admitted now
+  uint64 observation_age_ms = 6;   // time since the last successful observation started
+  uint64 refresh_lag_ms = 7; // Age beyond the configured poll interval, not commit age.
+  uint64 observations = 8;         // successful observations, unchanged ones included
+  uint64 refresh_failures = 9;     // observations that failed
+  uint64 rejected_admissions = 10; // requests refused as storage_refresh_stale
+}
+
 message IndexStats {
   StatsTotals totals = 10;   // counts for this index alone
   uint64 commit_time = 1; // microseconds since the Unix epoch
@@ -2327,6 +2347,7 @@ message IndexStats {
   uint64 pin_retained_bytes = 12; // bytes whose only remaining owners are pins
   uint64 pin_idle_drops = 13;
   uint64 pin_budget_drops = 14;
+  SnapshotFreshnessStats freshness = 20; // shared stores only
   // Writer only: indexing inverters by state.
   uint64 inverters_busy = 15;
   uint64 inverters_idle = 16;

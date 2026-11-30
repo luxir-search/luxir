@@ -196,6 +196,11 @@ status_s:live AND NOT tag_s:beta
 NOT tag_s:beta
 ```
 
+The first expression builds one boolean with a required clause and a
+prohibited clause. Parenthesizing the negation, as in
+`status_s:live AND (NOT tag_s:beta)`, makes the right operand a required
+subquery with a match-all carrier and a prohibited clause.
+
 The other way to combine clauses is the search-box style: clauses separated
 by spaces are optional, `+` makes one required, `-` excludes it. A sign must
 touch its clause.

@@ -121,6 +121,8 @@ public:
   // Only opening failures retry against a newer root, never hash failures.
   // Returns the marker names read by the attempt that published the reader.
   std::vector<std::string> openLocalSnapshot(bool verify = false);
+  // Control executor only: follow the exact STATE tip and confirm catalog selection before publication.
+  bool refreshShared(Clock::time_point started, const std::function<bool()>& selected, bool localWriter);
   void sweepOrphans(Manifest& manifest, uint64_t writerEpoch);
   void sweepOrphans();
   static std::vector<std::string> obsoleteFiles(const CommitSnapshot& previous,

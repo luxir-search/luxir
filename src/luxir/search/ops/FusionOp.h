@@ -273,9 +273,7 @@ public:
       if (op.filterWeights.empty()) return DomainHandle().scoped(op.view->segments()[segnum]);
 
       std::vector<DomainHandle> filterDocSets;
-      std::vector<DocSet*> filterPtrs;
       filterDocSets.reserve(op.filterWeights.size());
-      filterPtrs.reserve(op.filterWeights.size());
       auto& seg = op.view->segments()[segnum];
       auto release = scope_guard([&]() noexcept {
         if (op.segmentStateRetained(seg)) return;
@@ -291,16 +289,9 @@ public:
               *op.filterWeights[i], op.filterUses[i],
               *op.view, seg, domain));
         }
-        filterPtrs.push_back(filterDocSets.back().get());
       }
-      if (filterPtrs.empty()) return DomainHandle().scoped(seg);
-      if (filterPtrs.size() == 1) {
-        auto result = std::move(filterDocSets[0]);
-        assert(!op.sources.empty());
-        return std::move(result).pinnedWith(
-            op.sources.front()->planning.filterUses);
-      }
-      return DomainHandle(DocSet::intersect(filterPtrs)).scoped(seg);
+      return canonicalLiveDomain(DomainHandle::intersect(filterDocSets).pinnedWith(
+          op.sources.front()->planning.filterUses));
     }
 
     void doPrepareDomain(FanoutScope* tg, int32_t segnum,
@@ -492,8 +483,8 @@ public:
             builder.add(doc->docId());
             ++doc;
           }
-          // An empty segment needs an empty set: a null domain means all docs.
-          fusedDomains.push_back(DomainHandle(builder.build()).scoped(op.view->segments()[segnum]));
+          const auto& segment = segments[segnum];
+          fusedDomains.push_back(canonicalLiveDomain(DomainHandle(builder.build()).scoped(segment)));
         }
       }
 

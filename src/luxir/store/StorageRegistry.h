@@ -50,7 +50,7 @@ private:
   bool isFrozen = false;
 
 public:
-  // The process-wide registry, seeded with the built-in backends (ram, fs).
+  // The process-wide registry, seeded with built-in backends and the cache layer.
   static StorageRegistry& global();
 
   // Throw std::invalid_argument on a bad or duplicate name, std::logic_error after freeze.

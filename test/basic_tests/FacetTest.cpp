@@ -3903,9 +3903,9 @@ TEST_F(FacetTest, bucketBlockExecutorBindingAndDomainLifetimes) {
   auto bucketOf = [&](size_t feed) {
     return (int64_t)(feed / children.size() % buckets.size());
   };
-  auto independent = [&](size_t, auto block, FacetBucketFeed feed) {
+  auto independent = [&](size_t segnum, auto block, FacetBucketFeed feed) {
     for (size_t i = 0; i < block.size(); i++) {
-      feed(i, DomainHandle(std::make_unique<ProbeDocSet>(probe)));
+      feed(i, DomainHandle(std::make_unique<ProbeDocSet>(probe)).scoped(req->reader->segments()[segnum]));
     }
   };
 
@@ -3931,7 +3931,7 @@ TEST_F(FacetTest, bucketBlockExecutorBindingAndDomainLifetimes) {
           [&](auto chunk) {
             std::vector<DomainHandle> domains;
             for (size_t i = 0; i < chunk.size(); i++) {
-              domains.emplace_back(std::make_unique<ProbeDocSet>(probe));
+              domains.push_back(DomainHandle(std::make_unique<ProbeDocSet>(probe)).scoped(req->reader->segments()[segnum]));
             }
             return domains;
           });

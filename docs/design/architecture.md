@@ -149,6 +149,11 @@ can carry facets over the fused set. One request describes the whole page you
 want to render; the engine executes its named operations in parallel over the
 same index view.
 
+An ordinary query's per-segment prepare domain contains only live rows.
+When exact counts establish that a domain covers all live rows, producers use
+null without deletes and the segment's live docset with deletes, leaving
+unresolved child live views lazy.
+
 Execution profiling follows that tree rather than wrapping the engine in a
 black-box timer. Instrumented operations emit per-segment strategy, selection
 inputs, timing, and human-readable decisions on request. Profiling is opt-in;
@@ -181,6 +186,8 @@ evict older publications. Payload sweeps free only enough to fit the budget;
 metadata has a separate recency policy and low watermark. The two bounded
 admission histories still track sightings. Cached sets are consumed in bulk
 windows, avoiding repeated postings decoding.
+Whole-reader filter values own the warnings emitted while preparing their
+membership and replay them into each request that uses the value.
 
 ## Vector search, natively integrated
 

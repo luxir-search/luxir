@@ -47,6 +47,10 @@ public:
     counters->add("open", path);
     return delegate->openFile(name, options);
   }
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    counters->add("open", path);
+    return delegate->openSource(name, options);
+  }
   std::unique_ptr<File> createFile(std::string_view name) override {
     counters->add("create", path);
     return delegate->createFile(name);

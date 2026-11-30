@@ -19,6 +19,7 @@
 #include "luxir/util/log.h"
 #include "luxir/util/Signal.h"
 #include "OutputStream.h"
+#include "ReadSource.h"
 
 // redefine DEBUG to TRACE level which shouldn't currently be logged!
 #define DIR_DEBUG LOG_TRACE
@@ -51,10 +52,12 @@ public:
   // Maps this held file, without reopening its name. The InputFile outlives
   // this handle; callers verify before mapping potentially corrupt bytes.
   virtual std::shared_ptr<InputFile> map() = 0;
+  // Hands off the same opened file and its captured immutable identity.
+  virtual std::shared_ptr<ReadSource> source() = 0;
   virtual FileCheck checksum(const std::function<void(size_t)>& progress = {}) = 0;
 };
 
-// How Directory::openFile opens a file. Namespace scope, not nested, so a
+// How Directory::openFile/openSource opens a file. Namespace scope, not nested, so a
 // default argument can value-initialize it inside Directory.
 struct OpenOptions {
   // The caller asserts that this file should have been fsynced (e.g. it was
@@ -103,6 +106,7 @@ public:
   static constexpr Capabilities DURABLE_SYNC = 1u << 2;    // sync() makes the files crash-safe (fsync)
   static constexpr Capabilities MEMORY_MAPPED = 1u << 3;   // openFile returns stable mapped bytes
   static constexpr Capabilities REMOTE = 1u << 4;          // bytes may be fetched over a network
+  static constexpr Capabilities CACHED = 1u << 5;          // openFile returns images requiring scoped pins
 
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }
@@ -117,10 +121,15 @@ public:
   // a backend answers it from that size or from a cached listing. A backend
   // that trusts the given size leaves a mismatch to surface at read time.
   // Wrappers forward the options.
-  // The open file keeps the file's bytes readable until it is released, even
-  // if the file is deleted: a snapshot opens its live docs and overlay files
-  // and reads them on first use, possibly after a newer commit retired them.
+  // Holds the opened version after the name changes or is unlinked. Remote
+  // storage can expire nonresident bytes after retention; a handle is no lease.
   virtual std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) = 0;
+  // Positional source of the held immutable version; missing at open returns null.
+  // A nonzero options.size must agree with the opened source's size.
+  // A later read may expire on remote storage even while the handle remains open.
+  virtual std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) = 0;
+  // Copies through this view's openFile path; absence differs from an empty file.
+  std::optional<std::string> readAll(std::string_view name, OpenOptions options = {});
 
   // The caller asserts that `files` were fsynced: a root about to be published
   // references them (Manifest::commit). CheckedDirectory verifies it.
@@ -142,15 +151,7 @@ public:
   // Removes the named files durably. Missing names are allowed.
   virtual void deleteDurably(std::span<const std::string> names) = 0;
 
-  virtual void deletePrefix(const std::string_view prefix) {
-    std::vector<FileInfo> files;
-    listFiles(files);
-    for (const auto &file : files) {
-      if (file.name.starts_with(prefix)) {
-        deleteFile(file.name);
-      }
-    }
-  }
+  virtual void deletePrefix(const std::string_view prefix);
 
   // Make the file readable to others through the Directory.  Putting this on the Directory class
   // gives more flexibility in implementation without having every File have to point back to it's
@@ -173,56 +174,26 @@ public:
   virtual void clear() = 0;
 
   // Sum of file sizes from a single listFiles snapshot.
-  uint64_t totalBytes() {
-    std::vector<FileInfo> files;
-    listFiles(files);
-    uint64_t total = 0;
-    for (const auto &file : files) {
-      total += file.size;
-    }
-    return total;
-  }
+  uint64_t totalBytes();
 
   virtual Directory& underlying() { return *this; }
   // Install an immutable file without copying its bytes (same storage backend).
   virtual void linkFile(Directory& source, std::string_view name) = 0;
 
+  // Bytes a copy holds of its source at once.
+  static constexpr uint64_t kCopyChunk = 4ULL << 20;
+
   // Installs a copy of `source`'s file `name` under the same name. The fallback
   // for backends that cannot link; the caller syncs it like any created file.
-  void copyFile(Directory& source, std::string_view name) {
-    auto input = source.openFile(name, {.expectSynced = true});
-    if (!input) throw std::runtime_error("copy source missing: " + std::string(name));
-    auto hold = input->acquire({0, input->size()});
-    auto data = hold.bytes();
-    auto file = createFile(name);
-    OutputStream out(file.get());
-    out.write(data.data(), data.size());
-    out.close();
-    finishFile(*file);
-  }
+  // Holds at most one kCopyChunk range of the source at a time.
+  void copyFile(Directory& source, std::string_view name);
 
   // Only descriptors from a published snapshot authorize reuse; filenames alone
   // are not identities across collection incarnations. A hard link cannot
   // change bytes, so this compares descriptors only: whether the source bytes
   // still match them is the at-rest question verify-on-open and the scrub ask.
   std::vector<FileDescriptor> reuseFiles(Directory& source, std::span<const FileDescriptor> available,
-                                        std::span<const FileDescriptor> wanted) {
-    std::map<std::string_view, const FileDescriptor*> byName;
-    for (const auto& file : available) byName.emplace(file.name, &file);
-    std::vector<FileDescriptor> reused;
-    for (const auto& file : wanted) {
-      auto it = byName.find(file.name);
-      if (it == byName.end() || *it->second != file) continue;
-      // An existing (even unreadable) candidate must be verified by its caller.
-      bool present = true;
-      try { present = openFile(file.name) != nullptr; } catch (const std::exception&) {}
-      if (present) continue;
-      if (capabilities() & HARD_LINK) linkFile(source, file.name);
-      else copyFile(source, file.name);
-      reused.push_back(file);
-    }
-    return reused;
-  }
+                                        std::span<const FileDescriptor> wanted);
 
   // A file opened for one sequential checksum, apart from the mmap read path:
   // no page faults on the request threads' address space, no SIGBUS on a bad
@@ -235,11 +206,7 @@ public:
   // `progress` runs after each chunk with its byte count; it may sleep to pace
   // the read or throw to abandon it.
   std::optional<FileCheck> checksum(std::string_view name, const std::function<void(size_t)>& progress = {},
-                                    bool direct = false) {
-    auto reader = openChecksum(name, direct);
-    if (!reader) return std::nullopt;
-    return reader->checksum(progress);
-  }
+                                    bool direct = false);
   virtual ~Directory() = default;
 };
 
@@ -252,6 +219,7 @@ public:
 
 private:
   std::shared_ptr<StorageMemory> memory;
+  ReadIdentity identity;  // Backend and opaque view namespace, independent of file names.
   struct Entry {
     InputReferenceType file;
     uint64_t version;
@@ -262,186 +230,44 @@ private:
   std::mutex mutex;
 
 public:
-  explicit RAMDir(std::shared_ptr<StorageMemory> memory = std::make_shared<StorageMemory>()) : memory(std::move(memory)) {}
+  explicit RAMDir(std::shared_ptr<StorageMemory> memory = std::make_shared<StorageMemory>(), ReadIdentity identity = {});
+
   // linkFile shares the immutable buffer; publication replaces names under the lock.
   Capabilities capabilities() const override { return HARD_LINK | ATOMIC_RENAME | MEMORY_MAPPED; }
   uint64_t storageBytes() const { return memory->bytes(); }
   bool exists() const { return materialized.load(std::memory_order_acquire); }
 
   // Only used by tests to clear (e.g. dir = RAMDir())
-  void operator=(RAMDir&& other) {
-    std::lock_guard<std::mutex> lock(mutex);
-    files = std::move(other.files);
-    materialized.store(other.exists(), std::memory_order_release);
-  }
+  void operator=(RAMDir&& other);
 
-  void listFiles(std::vector<FileInfo>& target) override {
-    std::lock_guard<std::mutex> lock(mutex);
-    target.reserve(target.size() + files.size());
-    for (const auto&[name, ifile] : files) {
-      target.push_back({name, (uint64_t)ifile.file->size()});
-    }
-  }
+  void listFiles(std::vector<FileInfo>& target) override;
 
-  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
-    unused(options);
-    std::lock_guard<std::mutex> lock(mutex);
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override;
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override;
 
-    auto find = files.find(name);
-    if (find != files.end()) {
-      // redefine DEBUG to TRACE level which shouldn't currently be logged!
-      // #define INDEX_DEBUG LOG_TRACE
-      DIR_DEBUG("DIR openFile: found file {} size={}", name, find->second.file->size());
-      return find->second.file;
-    } else {
-      DIR_DEBUG("DIR openFile: file {} not found", name);
-      return {};
-    }
-  }
+  std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override;
 
-  std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
-    unused(direct);
-    auto file = openFile(name);
-    if (!file) return {};
-    // Hashes the shared buffer; the handle keeps it alive after a delete.
-    class RAMChecksumReader : public ChecksumReader {
-      std::shared_ptr<InputFile> file;
-    public:
-      explicit RAMChecksumReader(std::shared_ptr<InputFile> file) : file(std::move(file)) {}
-      uint64_t size() const override { return file->size(); }
-      std::shared_ptr<InputFile> map() override { return file; }
-      FileCheck checksum(const std::function<void(size_t)>& progress) override {
-        auto hold = file->acquire({0, file->size()});
-        auto data = hold.bytes();
-        XXH3_state_t state;
-        XXH3_64bits_reset(&state);
-        constexpr size_t kChunk = 1 << 20;
-        for (size_t offset = 0; offset < data.size(); offset += kChunk) {
-          size_t length = std::min(kChunk, data.size() - offset);
-          XXH3_64bits_update(&state, data.data() + offset, length);
-          if (progress) progress(length);
-        }
-        return {(uint64_t)data.size(), XXH3_64bits_digest(&state)};
-      }
-    };
-    return std::make_shared<RAMChecksumReader>(std::move(file));
-  }
+  bool deleteFile(const std::string_view name) override;
 
-  bool deleteFile(const std::string_view name) override {
-    std::lock_guard<std::mutex> lock(mutex);
+  void deletePrefix(const std::string_view prefix) override;
 
-    bool success = files.erase(name);
-    DIR_DEBUG("DIR deleteFile {} success={}", name, success);
-    return success;
-  }
+  std::unique_ptr<File> createFile(const std::string_view name) override;
 
-  void deletePrefix(const std::string_view prefix) override {
-    std::lock_guard<std::mutex> lock(mutex);
+  std::unique_ptr<File> createFile(std::string_view name, FileCreateOptions options) override;
 
-    // Would erase range be more efficient here?  The number of items
-    // to be erased is relatively small (number of files in a segment)
-    for (auto it = files.lower_bound(prefix); it != files.end(); ) {
-      if (!it->first.starts_with(prefix)) {
-        break;
-      }
-      it = files.erase(it);
-    }
-  }
+  void finishFile(File &file) override;
 
-  std::unique_ptr<File> createFile(const std::string_view name) override {
-    DIR_DEBUG("DIR about to createFile {}", name);
-    return std::make_unique<OutputFileType>(name, memory);
-  }
+  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override;
 
-  std::unique_ptr<File> createFile(std::string_view name, FileCreateOptions options) override {
-    if (options.expectedSize) {
-      if (*options.expectedSize > SIZE_MAX) throw FileIOException("RAM file is too large");
-      return std::make_unique<SizedRAMFile>(name, (size_t)*options.expectedSize, memory);
-    }
-    return createFile(name);
-  }
-
-  void finishFile(File &file) override {
-    DIR_DEBUG("DIR about to finishFile {} size={}", file.name(), file.size());
-
-    std::shared_ptr<RAMInputFile> inputFile;
-    if (auto sized = dynamic_cast<SizedRAMFile*>(&file)) {
-      inputFile = sized->finish();
-    } else {
-      auto& ramFile = dynamic_cast<OutputFileType&>(file);
-      auto sz = ramFile.size();
-      StorageCharge charge(memory, sz);
-      auto singleBuffer = std::make_unique_for_overwrite<char[]>(sz);
-      ramFile.copyTo(singleBuffer.get());
-      inputFile = std::make_shared<RAMInputFile>(std::move(singleBuffer), sz, std::move(charge));
-    }
-
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-
-      if (!files.emplace(file.name(), Entry{std::move(inputFile), ++nextVersion}).second) {
-        throw FileIOException("File already exists: " + std::string(file.name()));
-      }
-      materialized.store(true, std::memory_order_release);
-    }
-  }
-
-  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
-    if (condition.mode == PublishMode::CREATE_ONLY) {
-      std::lock_guard lock(mutex);
-      if (files.contains(name)) return {};
-    }
-    StorageCharge charge(memory, bytes.size());
-    auto buffer = std::make_unique_for_overwrite<char[]>(bytes.size());
-    if (!bytes.empty()) std::memcpy(buffer.get(), bytes.data(), bytes.size());
-    auto input = std::make_shared<RAMInputFile>(std::move(buffer), bytes.size(), std::move(charge));
-    Signal::emit("publishWritten", this, &name);
-    Signal::emit("publishSynced", this, &name);
-    std::lock_guard lock(mutex);
-    if (condition.mode == PublishMode::CREATE_ONLY && files.contains(name)) return {};
-    if (condition.version && (!files.contains(name) || PublicationVersion(std::to_string(files.find(name)->second.version)) != *condition.version)) return {};
-    auto version = ++nextVersion;
-    files[std::string(name)] = {std::move(input), version};
-    materialized.store(true, std::memory_order_release);
-    return std::to_string(version);
-  }
-
-  std::optional<Publication> readPublished(std::string_view name) override {
-    std::lock_guard lock(mutex);
-    auto it = files.find(name);
-    if (it == files.end()) return {};
-    auto& file = it->second.file;
-    auto hold = file->acquire({0, file->size()});
-    return Publication{std::string(hold.getData(), hold.getLength()), std::to_string(it->second.version)};
-  }
+  std::optional<Publication> readPublished(std::string_view name) override;
 
   void sync(std::span<const std::string> names) override { unused(names); }
 
-  void deleteDurably(std::span<const std::string> names) override {
-    std::lock_guard lock(mutex);
-    for (const auto& name : names) files.erase(name);
-  }
+  void deleteDurably(std::span<const std::string> names) override;
 
-  void linkFile(Directory& source, std::string_view name) override {
-    auto* ram = dynamic_cast<RAMDir*>(&source.underlying());
-    if (!ram) throw std::runtime_error("RAM link source is incompatible");
-    InputReferenceType input;
-    {
-      std::lock_guard lock(ram->mutex);
-      auto it = ram->files.find(name);
-      if (it == ram->files.end()) throw std::runtime_error("RAM link source missing");
-      input = it->second.file;
-    }
-    std::lock_guard lock(mutex);
-    files[std::string(name)] = {std::move(input), ++nextVersion};
-    materialized.store(true, std::memory_order_release);
-  }
+  void linkFile(Directory& source, std::string_view name) override;
 
-  void clear() override {
-    DIR_DEBUG("DIR about to clear all files");
-    std::lock_guard<std::mutex> lock(mutex);
-    files.clear();
-  }
+  void clear() override;
 
 };
 

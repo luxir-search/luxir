@@ -300,9 +300,7 @@ public:
     uint64_t rootFp = freezeNode(frontier[0]);
     // See the class comment: readers may use one unaligned 8-byte load at the
     // end of the trie region, so leave initialized zero slack after the root.
-    for (int i = 0; i < 8; i++) {
-      buf.push_back(0);
-    }
+    buf.insert(buf.end(), Postings::TERM_TRIE_PAD, 0);
     done = true;
     return rootFp;
   }

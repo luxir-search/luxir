@@ -8,7 +8,7 @@
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/padded_input.h"
-#include "luxir/store/AcquireJoin.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/store/SourceFiles.h"
 #include "luxir/util/log.h"
 
@@ -100,45 +100,42 @@ const SourceMap* SourceReader::sourceMap() const {
 }
 
 bool SourceReader::readsByRange(InputFile& input) {
-  return !input.holdsFree() && input.size() > source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes;
+  return input.size() > source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes;
 }
 
-std::array<ByteRange, 2> SourceReader::indexRanges(uint64_t size) {
+std::array<std::pair<uint64_t, uint64_t>, 2> SourceReader::indexRanges(uint64_t size) {
   uint64_t head = std::min(size, source::FileReader::kIndexHeadBytes);
   uint64_t tail = std::min(size, source::FileReader::kIndexTailBytes);
-  return {ByteRange{0, head, ReadClass::METADATA}, ByteRange{size - tail, tail, ReadClass::METADATA}};
+  return {std::pair(uint64_t(0), head), std::pair(size - tail, tail)};
 }
 
-std::optional<source::FileReader> SourceReader::openByRange(InputFile& input, std::string* error, Holds seeds) {
+std::optional<source::FileReader> SourceReader::openByRange(InputFile& input, ReadScope& scope, std::string* error) {
   auto read = [&](uint64_t offset, uint64_t length) -> std::string_view {
-    for (const auto& [at, hold] : seeds) {
-      if (offset >= at && offset - at <= hold.getLength() && length <= hold.getLength() - (offset - at)) {
-        return {hold.getData() + (offset - at), (size_t)length};
-      }
-    }
-    const auto& [at, hold] = seeds.emplace_back(offset, input.acquire({offset, length, ReadClass::METADATA}));
-    return {hold.getData(), (size_t)length};
+    auto view = scope.pin(ReadPart(input, offset, length, PartKind::HEADER).whole());
+    return {view.data(), view.size()};
   };
   return source::FileReader::openIndex(input.size(), read, error);
 }
 
-const source::FileReader* SourceReader::OpenFile::get(const std::string& name, Holds seeds) const {
+const source::FileReader* SourceReader::OpenFile::get(const std::string& name, ReadScope* seeds) const {
   callOnce(parsed, [&] {
     if (!input) return;
     std::string error;
     if (readsByRange(*input)) {
-      reader = openByRange(*input, &error, std::move(seeds));
+      OperationReadScope reads;
+      reader = openByRange(*input, seeds ? *seeds : reads.scope, &error);
       if (reader) {
         ranged = true;
         return;
       }
       LOG_WARN("source file {} is read whole: {}", name, error);
     }
-    hold = input->acquire({0, input->size()});
-    reader = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()), &error);
+    whole = std::make_unique<ResourceReadScope>(ReadRole::PERSISTENT);
+    auto view = whole->scope.pin(ReadPart::wholeFile(*input, PartKind::STORED).whole());
+    reader = source::FileReader::open(std::string_view(view.data(), view.size()), &error);
     if (!reader) {
       LOG_WARN("source file {} is unreadable: {}", name, error);
-      hold = {};
+      whole.reset();
     }
   });
   ready.store(true, std::memory_order_relaxed);
@@ -147,6 +144,7 @@ const source::FileReader* SourceReader::OpenFile::get(const std::string& name, H
 
 void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const {
   cursor.prefetched.clear();
+  cursor.pins.reset();
   if (docs.empty() || !sourceMap()) return;
   struct Want {
     uint32_t file, ordinal;
@@ -163,32 +161,35 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
   std::ranges::sort(wants, {}, [](const Want& want) { return std::pair(want.file, want.ordinal); });
 
   // The indexes of the files not read yet, then their blocks: each step one
-  // batch per file, issued together.
+  // round over every file.
   std::vector<uint32_t> touched;
   for (const auto& want : wants) {
     if (touched.empty() || touched.back() != want.file) touched.push_back(want.file);
   }
   {
-    std::vector<std::pair<uint32_t, Holds>> seeds;
+    std::vector<uint32_t> unread;
     for (uint32_t fileIndex : touched) {
-      if (!files[fileIndex]->ready.load(std::memory_order_relaxed)) seeds.emplace_back(fileIndex, Holds{});
+      if (!files[fileIndex]->ready.load(std::memory_order_relaxed)) unread.push_back(fileIndex);
     }
-    if (!seeds.empty()) {
-      std::vector<std::exception_ptr> failures(seeds.size());
-      {
-        AcquireJoin join;
-        for (size_t i = 0; i < seeds.size(); i++) {
-          auto& file = *files[seeds[i].first];
-          auto ranges = indexRanges(file.input->size());
-          join.acquire(*file.input, ranges, [&seeds, i, ranges](std::vector<HeldRange>&& holds) {
-            for (size_t k = 0; k < holds.size(); k++) seeds[i].second.emplace_back(ranges[k].offset, std::move(holds[k]));
-          }, &failures[i]);
+    if (!unread.empty()) {
+      OperationReadScope seeds;
+      try {
+        ReadRound round(seeds.scope);
+        for (uint32_t fileIndex : unread) {
+          auto& input = *files[fileIndex]->input;
+          for (auto [offset, length] : indexRanges(input.size())) {
+            round.require(ReadPart(input, offset, length, PartKind::HEADER).whole());
+          }
         }
-        join.wait();
+        round.submit();
+        round.wait();
+        round.adopt();  // failed slots are read again below
+      } catch (const std::exception&) {
+        // Left for the reads below.
       }
-      for (auto& [fileIndex, holds] : seeds) {
+      for (uint32_t fileIndex : unread) {
         try {
-          files[fileIndex]->get(map->files[fileIndex].name, std::move(holds));
+          files[fileIndex]->get(map->files[fileIndex].name, &seeds.scope);
         } catch (const std::exception&) {
           // Left for the fetch, which reads the index again.
         }
@@ -196,44 +197,48 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
     }
   }
 
-  size_t first = 0;
-  std::vector<std::pair<size_t, std::vector<ByteRange>>> batches;  // first entry in `prefetched`, ranges
-  for (uint32_t fileIndex : touched) {
-    const source::FileReader* reader = nullptr;
-    try {
-      reader = files[fileIndex]->get(map->files[fileIndex].name);
-    } catch (const std::exception&) {
-    }
-    size_t end = first;
-    while (end < wants.size() && wants[end].file == fileIndex) end++;
-    if (reader && files[fileIndex]->ranged) {
-      size_t base = cursor.prefetched.size();
-      std::vector<ByteRange> ranges;
-      int64_t hint = -1;
-      for (size_t i = first; i < end; i++) {
-        auto block = reader->blockFor(wants[i].ordinal, hint);
-        if (block < 0 || block == hint) continue;
-        hint = block;
-        if (fileIndex == cursor.file && block == cursor.block) continue;  // decoded already
-        auto [offset, length] = reader->blockExtent((size_t)block);
-        ranges.push_back({offset, length});
-        cursor.prefetched.push_back({fileIndex, block, {}});
+  auto pins = std::make_unique<OperationReadScope>();
+  std::vector<size_t> slots;  // per entry of cursor.prefetched
+  try {
+    ReadRound round(pins->scope);
+    size_t first = 0;
+    for (uint32_t fileIndex : touched) {
+      const source::FileReader* reader = nullptr;
+      try {
+        reader = files[fileIndex]->get(map->files[fileIndex].name);
+      } catch (const std::exception&) {
       }
-      if (!ranges.empty()) batches.emplace_back(base, std::move(ranges));
+      size_t end = first;
+      while (end < wants.size() && wants[end].file == fileIndex) end++;
+      if (reader && files[fileIndex]->ranged) {
+        int64_t hint = -1;
+        for (size_t i = first; i < end; i++) {
+          auto block = reader->blockFor(wants[i].ordinal, hint);
+          if (block < 0 || block == hint) continue;
+          hint = block;
+          if (fileIndex == cursor.file && block == cursor.block) continue;  // decoded already
+          auto [offset, length] = reader->blockExtent((size_t)block);
+          slots.push_back(round.require(ReadPart(*files[fileIndex]->input, offset, length, PartKind::STORED).whole()));
+          cursor.prefetched.push_back({fileIndex, block, {}});
+        }
+      }
+      first = end;
     }
-    first = end;
+    if (slots.empty()) return;
+    round.submit();
+    round.wait();
+    for (size_t i = 0; i < slots.size(); i++) {
+      if (!round.ok(slots[i])) continue;
+      auto view = round.view(slots[i]);
+      cursor.prefetched[i].bytes = std::string_view(view.data(), view.size());
+    }
+    round.adopt();
+  } catch (const std::exception&) {
+    // Left for the fetches, which read their blocks again.
+    cursor.prefetched.clear();
+    return;
   }
-  if (batches.empty()) return;
-  std::vector<std::exception_ptr> failures(batches.size());
-  AcquireJoin join;
-  for (size_t i = 0; i < batches.size(); i++) {
-    auto& input = *files[cursor.prefetched[batches[i].first].file]->input;
-    // Each batch fills its own entries, so completions on other threads never meet.
-    join.acquire(input, batches[i].second, [&cursor, base = batches[i].first](std::vector<HeldRange>&& holds) {
-      for (size_t k = 0; k < holds.size(); k++) cursor.prefetched[base + k].hold = std::move(holds[k]);
-    }, &failures[i]);
-  }
-  join.wait();
+  cursor.pins = std::move(pins);
 }
 
 SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Record& out) const {
@@ -249,16 +254,19 @@ SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Re
     cursor.file = UINT32_MAX;
     bool read = false;
     if (file.ranged) {
-      // The block alone, as prefetch() acquired it or now.
-      HeldRange hold;
+      // The block alone, as prefetch() pinned it or now.
       auto it = std::ranges::find_if(cursor.prefetched, [&](const Cursor::Prefetched& p) {
-        return p.file == fileIndex && p.block == block && p.hold.getData();
+        return p.file == fileIndex && p.block == block && p.bytes.data();
       });
       auto [offset, length] = reader->blockExtent((size_t)block);
-      if (it != cursor.prefetched.end()) hold = std::move(it->hold);
-      else hold = file.input->acquire({offset, length});
-      read = reader->readBlock((size_t)block, std::string_view(hold.getData(), (size_t)length), cursor.codecs,
-                               cursor.decoded);
+      if (it != cursor.prefetched.end()) {
+        read = reader->readBlock((size_t)block, it->bytes, cursor.codecs, cursor.decoded);
+      } else {
+        OperationReadScope reads;
+        auto view = reads.scope.pin(ReadPart(*file.input, offset, length, PartKind::STORED).whole());
+        read = reader->readBlock((size_t)block, std::string_view(view.data(), view.size()), cursor.codecs,
+                                 cursor.decoded);
+      }
     } else {
       read = reader->readBlock((size_t)block, cursor.codecs, cursor.decoded);
     }

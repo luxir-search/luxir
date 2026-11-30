@@ -51,7 +51,8 @@ struct KnnPlanner {
     // extended codes keep. SCORER_* price RaBitQScorer on 1-bit codes. A scored
     // code costs a constant plus its dimensions: popcounts are cheap beside
     // reaching the code, so per-dimension units alone overprice wide vectors.
-    // The scorer's selector test does not branch, so it pays no ENTRY_MISPREDICT.
+    // ENTRY_PQ and PQ's selectivity correction retain the coupled fit for
+    // FAISS's former per-code selector. Refit both against the block scan.
     static constexpr double NS_PER_DIM = 0.135;
     Work units{1, 0.338 / NS_PER_DIM, 195 / NS_PER_DIM, 21.6 / NS_PER_DIM, 1, 4, 16, 24,
                1, 0.889 / NS_PER_DIM, 3.02 / NS_PER_DIM, 23.1 / NS_PER_DIM, 0, 16, 24,
@@ -104,6 +105,7 @@ struct KnnPlanner {
     int64_t vectors = 0, liveVectors = 0, docsWithField = 0;
     int64_t eligibleDocs = 0, eligibleVectors = 0, domainSize = 0, maxDoc = 0;
     int64_t unitsWithValue = -1, eligibleUnits = -1;
+    int64_t ownerVisits = -1; // Owned exact scans iterate owners, including empty families.
     int32_t dims = 0, nlist = 0, pqM = 0, pqBits = 0, rabitqBits = 0, rabitqQueryBits = 4;
     Codec codec = Codec::FLAT;
     VectorEncoding encoding = VectorEncoding::F32;  // of the column exact and terminal scores read
@@ -177,8 +179,14 @@ struct KnnPlanner {
     return s.codec != Codec::FLAT && s.liveVectors > 0 && s.eligibleDocs > 0;
   }
   static double predictedChecks(const Segment& s, double fraction) { return fraction * s.vectors; }
-  static double mispredicts(double examined, double passes) {
-    if (examined <= 0) return 0;
+  // The usesScorer RaBitQ path tests the selector without a branch. Its
+  // fallback distance computer still branches. PQ uses p(1-p) as a legacy
+  // selectivity correction from the coupled ENTRY_PQ fit. Restoring only
+  // this term on the far 10% filter cut 5 rounds to 4: 3766 -> 3378 us
+  // without deletes, 4148 -> 3582 us with 1%. Independent 10% stayed ~252 us
+  // (BM_VectorKnnFiltered, PQ 500k x 128, munin, 2026-11-28).
+  static double mispredicts(const Segment& s, double examined, double passes) {
+    if (usesScorer(s) || examined <= 0) return 0;
     double p = std::clamp(passes / examined, 0.0, 1.0);
     return examined * p * (1 - p);
   }
@@ -216,13 +224,17 @@ struct KnnPlanner {
   static Price price(const Segment& s, const Request& request, const Costs& costs) {
     Price p;
     if (s.eligibleDocs <= 0 || s.liveVectors <= 0) return p;
-    bool walk = walkDomain(s.domain, s.sparse, s.multi, s.domainSize, s.docsWithField, request.flatDensity);
     p.exact[EXACT_DIM] = (double)s.eligibleVectors * scoreDims(s);
-    p.exact[DOMAIN_DOC] = walk ? (double)s.domainSize : 0;
-    p.exact[RANK_VISIT] = walk ? 0 : (double)s.vectors;
-    p.exact[FLAT_PROBE] = !walk && s.domain ? (double)s.docsWithField : 0;
-    p.exact[SPARSE_MAP] = s.sparse && (walk || !s.multi) ? (double)(walk ? s.domainSize : s.vectors) : 0;
-    p.exact[MULTI_MAP] = s.multi ? (double)(walk ? s.eligibleDocs : s.vectors) : 0;
+    if (s.ownerVisits >= 0) {
+      p.exact[DOMAIN_DOC] = (double)s.ownerVisits;
+    } else {
+      bool walk = walkDomain(s.domain, s.sparse, s.multi, s.domainSize, s.docsWithField, request.flatDensity);
+      p.exact[DOMAIN_DOC] = walk ? (double)s.domainSize : 0;
+      p.exact[RANK_VISIT] = walk ? 0 : (double)s.vectors;
+      p.exact[FLAT_PROBE] = !walk && s.domain ? (double)s.docsWithField : 0;
+      p.exact[SPARSE_MAP] = s.sparse && (walk || !s.multi) ? (double)(walk ? s.domainSize : s.vectors) : 0;
+      p.exact[MULTI_MAP] = s.multi ? (double)(walk ? s.eligibleDocs : s.vectors) : 0;
+    }
     p.exactCost = costs.price(p.exact);
     if (!canIvf(s)) return p;
     if (s.unfiltered) p.linear[s.deletes ? ENTRY_BITMAP : ENTRY_NONE] = (double)s.vectors;
@@ -231,13 +243,14 @@ struct KnnPlanner {
       p.resolveExtra = predictedChecks(s, 1) * (resolveCost(s, costs) - costs.units[ENTRY_BITMAP]);
       p.foldCost = costs.price(foldWork(s));
       p.foldThreshold = foldThreshold(s, request.selector, costs);
-      // A borrowed domain stays read-only until bounded pooling clears ranks.
-      if (borrowDomain(s) && s.bounded) p.deepenCopy = ((s.vectors + 63) / 64) * costs.units[FOLD_WORD];
     }
+    // Ranks without an owned fold (borrowed domains, unfiltered live ranks)
+    // are copied or filled when bounded pooling first clears one.
+    if (s.bounded && (s.unfiltered || borrowDomain(s))) p.deepenCopy = ((s.vectors + 63) / 64) * costs.units[FOLD_WORD];
     // Both resolve and folded selectors pay these terms. They cancel in
     // the round-one selector crossover; allocator liveness probes do not.
     if (s.codec == Codec::PQ && (!s.unfiltered || s.deletes)) p.linear[ENTRY_PQ] = (double)s.vectors;
-    p.linear[ENTRY_MISPREDICT] = usesScorer(s) ? 0 : mispredicts((double)s.vectors, (double)s.eligibleVectors);
+    p.linear[ENTRY_MISPREDICT] = mispredicts(s, (double)s.vectors, (double)s.eligibleVectors);
     if (s.deletes) {
       // Allocation probes physical ids for liveness too. Allow one extra
       // head list for nextFraction's lookahead at the round boundary.
@@ -480,7 +493,7 @@ struct KnnPlanner {
     f[ENTRY_NONE] = (double)w.selectorNone; f[ENTRY_BITMAP] = (double)(w.selectorBitmap + w.allocatorEntries);
     if (s.codec == Codec::PQ)
       f[ENTRY_PQ] = (double)(w.selectorBitmap + w.resolveIdentity + w.resolveSelect + w.resolveMono);
-    f[ENTRY_MISPREDICT] = usesScorer(s) ? 0 : mispredicts((double)w.physicalEntries, (double)w.selectorPasses);
+    f[ENTRY_MISPREDICT] = mispredicts(s, (double)w.physicalEntries, (double)w.selectorPasses);
     f[RESOLVE_IDENTITY] = (double)w.resolveIdentity; f[RESOLVE_SELECT] = (double)w.resolveSelect;
     f[RESOLVE_MONO] = (double)w.resolveMono;
     f[BIT_PROBE] = (double)w.bitProbes; f[ARRAY_STEP] = (double)w.arraySteps;

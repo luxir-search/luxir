@@ -39,6 +39,17 @@ class CheckedDirectory : public Directory {
     }
   }
 
+  void checkOpen(std::string_view name, OpenOptions options, std::string_view operation) {
+    if (options.expectSynced) {
+      std::lock_guard lock(mu_);
+      auto it = unsyncedFiles_.find(std::string(name));
+      if (it != unsyncedFiles_.end()) {
+        reportUnsynced(std::string("expectSynced ") + std::string(operation), *it);
+      }
+    }
+    if (verbose_) LOG_DEBUG("CheckedDirectory: {}({}, expectSynced={})", operation, name, options.expectSynced);
+  }
+
 public:
   CheckedDirectory(std::shared_ptr<Directory> inner, CheckedDirMode mode, bool verbose = false)
       : delegate(std::move(inner)), mode_(mode), verbose_(verbose) {}
@@ -51,15 +62,13 @@ public:
   }
 
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
-    if (options.expectSynced) {
-      std::lock_guard lock(mu_);
-      auto it = unsyncedFiles_.find(std::string(name));
-      if (it != unsyncedFiles_.end()) {
-        reportUnsynced("expectSynced openFile", *it);
-      }
-    }
-    if (verbose_) LOG_DEBUG("CheckedDirectory: openFile({}, expectSynced={})", name, options.expectSynced);
+    checkOpen(name, options, "openFile");
     return delegate->openFile(name, options);
+  }
+
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    checkOpen(name, options, "openSource");
+    return delegate->openSource(name, options);
   }
 
   // Readers share an open segment rather than reopening it, so most reads

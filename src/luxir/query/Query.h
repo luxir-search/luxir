@@ -1428,10 +1428,8 @@ public:
 
     FilterKeyScope filterScope(const Query& query) { return filterIdentity(query).scope; }
 
-    FilterKey structuralFilterKey(const Query& query) const {
-      FilterKeyBuilder builder;
-      FilterKeyScope scope = query.appendFilterKey(builder, filterKeyContext);
-      return std::move(builder).finishStructural(scope, filterKeyContext);
+    const std::optional<FilterKey>& filterKey(const Query& query) {
+      return filterIdentity(query).key;
     }
 
     // Shape-specific consumers can require a cache lifetime without letting a
@@ -1526,7 +1524,7 @@ public:
     }
 
     // code must have static storage duration. Repeats are dropped.
-    void warn(std::string_view code, std::string_view message) {
+    void warnOnce(std::string_view code, std::string_view message) {
       if (warnings != nullptr) addWarning(*warnings, pool, code, message);
     }
 
@@ -1668,7 +1666,7 @@ public:
     }
 
     void warn(std::string_view code, std::string_view message) {
-      planning.warn(code, message);
+      planning.warnOnce(code, message);
     }
 
     // return number of segments
@@ -1758,9 +1756,8 @@ public:
     /// Domain contract: a segment's domain, when present, is LIVE-FILTERED -
     /// it is liveDocs intersected with any enclosing filter clauses, and is
     /// the complete eligibility predicate (consumers must not re-check
-    /// liveDocs).  A null domain means the segment has no deletes and no
-    /// enclosing filters; all docs in the segment are eligible.  RootOp
-    /// establishes this, and every domain-deriving path preserves it.
+    /// liveDocs). When the domain covers every live row, its canonical form
+    /// is null without deletes and the segment's live docset with deletes.
     ///
     /// fanout permits internal worker tasks, joined before prepare() returns.
     /// A null scope requires synchronous execution on the calling thread.
@@ -2073,6 +2070,27 @@ public:
         scores[filled] = score();
         filled++;
         doc = next();
+      }
+      return filled;
+    }
+    /// fillScoreBlock emitting only the docs the probe accepts, up to count of
+    /// them. This default scores every match, then compacts; override it where
+    /// a match can be tested before it is scored.
+    virtual int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count,
+                                           int32_t upTo, DocSetProbe& accepted) {
+      int32_t filled = 0;
+      int32_t n;
+      while (filled < count
+             && (n = fillScoreBlock(docs + filled, scores + filled, count - filled, upTo)) > 0) {
+        int32_t write = filled;
+        for (int32_t i = filled; i < filled + n; i++) {
+          if (accepted.get(docs[i])) {
+            docs[write] = docs[i];
+            scores[write] = scores[i];
+            write++;
+          }
+        }
+        filled = write;
       }
       return filled;
     }
@@ -2461,7 +2479,8 @@ bool sameScoringClause(const Query* a, const Query* b);
 uint64_t scoringClauseHash(const Query* query);
 Query::ScoreProfile scoreProfile(const Query& query);
 bool scoresUniformly(Query& query);
-bool logicalConsumesDomain(const Query& query);
+enum class DomainConsumer { ANY, POSITIVE_KNN };
+bool logicalConsumesDomain(const Query& query, DomainConsumer match = DomainConsumer::ANY);
 bool canOmitWeightForCacheFirstMembership(const Query& query);
 bool exactDomainIdentity(const Query& query);
 bool directCountAvailable(const Query& query, IndexReader& reader);

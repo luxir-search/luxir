@@ -36,7 +36,7 @@ struct ReplicationState {
     return tenant.incarnations.at(tenant.names.at(id.name));
   }
 
-  static ReplicationState read(InputFile& file);
+  static ReplicationState read(std::string text);
   void write(Directory& dir) const;
 };
 }

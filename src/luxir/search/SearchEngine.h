@@ -16,6 +16,7 @@ struct SearchConfig;
 //
 class SearchEngine {
   LuxirNode& node;
+  uint64_t readPinLimit = 0; // Resolved once from the storage stack, independent of request heap memory.
 
   void submitBody(SearchRequest& req);
   // Runs submit() on an arena worker, isolating its waits.
@@ -26,8 +27,8 @@ class SearchEngine {
   void getResources(SearchRequest& req);
 
 public:
-  SearchEngine(LuxirNode& node): node(node) {
-  }
+  explicit SearchEngine(LuxirNode& node);
+  uint64_t requestPinBytes() const { return readPinLimit; }
 
   const SearchConfig& searchConfig() const;
   LuxirNode& getNode() const { return node; }

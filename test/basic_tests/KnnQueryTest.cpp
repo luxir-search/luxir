@@ -30,9 +30,11 @@
 #include "luxir/reader/VectorAuxReader.h"
 #include "luxir/query/VectorEngine.h"
 #include "luxir/schema/Schema.h"
+#include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/server/LuxirNode.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/value/ValueExprParser.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -644,12 +646,17 @@ TEST_F(KnnQueryTest, readerCanonicalDomainSourceRepreparesOutsideLiveFrame) {
   };
   addDomain("all_brands", false);
   addDomain("beta_brands", true);
+  auto& extra = request->facet("extra_brands", "brand_s").limit(-1);
+  auto& extraDomain = extra.rawOp().domain.emplace();
+  auto* filters = build::allocArray(extraDomain.filter, 1, extra.mr());
+  filters[0] = qb::knn(extra.mr(), "embedding_v", {1, 0, 0}, 1);
+
   int64_t prepares = KnnQuery::prepareCallsForTests.load(
       std::memory_order_relaxed);
   auto before = cache->counters();
   request->execute();
   ASSERT_TRUE(request->ok()) << request->errorMsg();
-  // One reader-stable kNN value plus the beta filter artifact.
+  // The canonical reset and extra share one value. Beta prepares separately.
   EXPECT_EQ(before.builds + 2, cache->counters().builds);
   EXPECT_EQ(prepares + 2, KnnQuery::prepareCallsForTests.load(
       std::memory_order_relaxed));
@@ -657,8 +664,10 @@ TEST_F(KnnQueryTest, readerCanonicalDomainSourceRepreparesOutsideLiveFrame) {
       *request->responses[0]->proto.ops.at("all_brands")->facetResult();
   const auto& beta =
       *request->responses[0]->proto.ops.at("beta_brands")->facetResult();
+  const auto& extraResult = *request->responses[0]->proto.ops.at("extra_brands")->facetResult();
   EXPECT_EQ("acme", std::get<api::ColStr>(all.bucket_ids->kind).v[0]);
   EXPECT_EQ("beta", std::get<api::ColStr>(beta.bucket_ids->kind).v[0]);
+  EXPECT_EQ("acme", std::get<api::ColStr>(extraResult.bucket_ids->kind).v[0]);
 }
 
 TEST_F(KnnQueryTest, identicalEffectiveVariantsShareKnnPreparation) {
@@ -745,7 +754,7 @@ TEST_F(KnnQueryTest, routedPreparedFilterUsesParentBaseDomain) {
 // the owning doc (one hit per doc, best score) via the valueRank->docId column.
 // An interleaved no-vector doc ("g") makes identity (valueRank==docId) resolve a
 // vector to the wrong doc, so its absence from the results proves the reverse map
-// is used.  A delete phase then exercises the multi-valued is_member resolve path.
+// is used. The delete phase checks that removing a doc excludes all its vectors.
 TEST_F(KnnQueryTest, multiValuedGrouping) {
   CollectionHelper h("main");
   installMultiVecSchema(h.collection(), api::VectorMetric::L2);
@@ -774,8 +783,7 @@ TEST_F(KnnQueryTest, multiValuedGrouping) {
     EXPECT_NE(id, "g") << "no-vector doc must not appear (reverse map mis-resolved?)";
   req->done();
 
-  // Delete "a" (owns the top vectors): its vectors must be filtered inside FAISS
-  // via the map + liveDocs, leaving only "b".
+  // Deleting "a" excludes both of its vectors, leaving only "b".
   std::vector<std::string> del{"a"};
   h.deleteByIds(del, UpdateMessage::COMMIT);
 
@@ -980,13 +988,8 @@ TEST_F(KnnQueryTest, multiValuedSurvivesMerge) {
   req->done();
 }
 
-// Deletes: deleted docs should not show up, even though FAISS still has
-// their vectors.  liveDocs filtering happens inside FAISS via IDSelector.
-//
-// Mixes in a no-vector doc ("g") so the column is sparse.  Without the
-// valueRank -> docRank lookup, IDSelector::is_member would test the wrong
-// docRank against liveDocs and either filter the wrong doc or fail to filter
-// the deleted one.
+// A no-vector doc makes the column sparse, so a vector rank can differ from
+// the doc ID whose liveness determines eligibility.
 TEST_F(KnnQueryTest, filtersDeletedDocs) {
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2);
@@ -997,10 +1000,6 @@ TEST_F(KnnQueryTest, filtersDeletedDocs) {
   //   2 -> b [0.9, 0.1, 0]
   //   3 -> c [0, 1, 0]
   //   4 -> d [0, 0, 1]
-  // Delete docRank 0 (=a).  If IDSelector mistakenly used valueRank as
-  // docRank, deleting "a" would be checked against docRank 0 (correct here
-  // by coincidence), but deleting "b" would check docRank 1 (=g, irrelevant)
-  // instead of docRank 2.  Test for "b" deletion below would surface that.
   h.index(flatdoc("id", std::string("a"), "embedding_v", std::vector<float>{1, 0, 0}));
   h.index(flatdoc("id", std::string("g")));
   h.index(flatdoc("id", std::string("b"), "embedding_v", std::vector<float>{0.9f, 0.1f, 0}));
@@ -1293,13 +1292,6 @@ TEST_F(KnnQueryTest, booleanProhibitedConstrainsKnnDomain) {
     }
   }
 
-  {
-    // Without the fold, must_not post-filters the kNN top-k.
-    SearchOverridesGuard fold(QueryPrep::disableProhibitedDomainFoldForTests);
-    QueryPrep::disableProhibitedDomainFoldForTests = true;
-    EXPECT_TRUE(run(false, false, false).empty());
-  }
-
   h.deleteById("d5", UpdateMessage::COMMIT);
   for (int wrapper : {0, 1, 2, 3}) {
     EXPECT_EQ(run(false, false, false, wrapper), (Ids{"d6", "d7", "d8"}));
@@ -1401,19 +1393,22 @@ protected:
   CollectionHelper helper;
   std::shared_ptr<FilterCache> cache;
 
-  enum class Shape {
-    RANGE, CONSTANT_RANGE, ANY_OF, TERM, MATCH,
-    NESTED_RANGE, NESTED_CONSTANT_RANGE, CONSUMING_CHILD, CONSTANT_CONSUMING_CHILD,
-    NEGATIVE, NESTED_FILTER, NESTED_REQUIRED, WRAPPED_REQUIRED, BOOSTED_REQUIRED,
-    FILTER_CHAIN, OPTIONAL_GROUP, NESTED_MIN_MATCH,
-    REQUIRED_FILTER_CONSUMER, REQUIRED_PROHIBITED_CONSUMER, FILTER_REQUIRED_CONSUMER,
-    LIFTED_OPTIONAL_CONSUMER, FILTER_NEGATIVE_OPTIONAL_CONSUMER
+  struct Clauses {
+    std::pmr::memory_resource& mr;
+    api::Query near = qb::knn(mr, "body_v", {0, 0}, 2, 0, true);
+    api::Query far = qb::knn(mr, "body_v", {3, 0}, 2, 0, true);
+    api::Query range = qb::range(mr, "rank_i", qb::valI64(mr, 2), nullptr, nullptr, nullptr);
+    api::Query blocked = qb::match(mr, "cat_s", "y");
+    api::Query term = qb::match(mr, "all_s", "t");
+    api::Query rank = qb::match(mr, "id", "2");
   };
+  using MakeQuery = std::function<api::Query(Clauses&)>;
   enum class Caller { SCORED, COUNT, FIELD_SORT, CONSTANT_SCORE, RESCORE, FACET };
   struct Result {
     int64_t count;
     std::vector<std::string> ids;
     std::map<std::string, float> scores;
+    std::vector<std::string> warnings;
   };
 
   void SetUp() override {
@@ -1428,94 +1423,18 @@ protected:
     for (int i = 0; i < 4; i++) {
       helper.index(flatdoc("id", std::to_string(i), "rank_i", (int64_t)i,
           "cat_s", i < 2 ? "y" : "x", "all_s", "t",
-          "foo_w", i < 2 ? "orange" : "apple",
           "body_v", std::vector<float>{(float)i, 0}));
     }
     helper.commit({"*"});
   }
 
-  static api::Query query(std::pmr::memory_resource& mr, Shape shape,
-                          bool optional = false, bool rankOnly = false) {
-    auto constraint = qb::range(mr, "rank_i", qb::valI64(mr, 2), nullptr, nullptr, nullptr);
-    if (shape == Shape::CONSTANT_RANGE || shape == Shape::NESTED_CONSTANT_RANGE) {
-      constraint = qb::constantScore(mr, constraint);
-    } else if (shape == Shape::ANY_OF) {
-      auto& any = constraint.kind.emplace<api::AnyOfQuery>();
-      any.field = "cat_s";
-      auto* values = build::allocMessage<api::Val>(mr);
-      auto& strings = values->kind.emplace<api::ArrStr>();
-      build::allocArray(strings.v, 1, mr)[0] = "x";
-      any.values = values;
-    } else if (shape == Shape::TERM || shape == Shape::MATCH) {
-      constraint = qb::match(mr, shape == Shape::TERM ? "cat_s" : "foo_w",
-                             shape == Shape::TERM ? "x" : "apple");
-    }
-    auto knn = qb::knn(mr, "body_v", {0, 0}, optional ? 1 : 2, 0, true);
-    if (shape == Shape::CONSUMING_CHILD || shape == Shape::CONSTANT_CONSUMING_CHILD) {
-      auto child = qb::boolean(mr, {knn, constraint});
-      if (shape == Shape::CONSTANT_CONSUMING_CHILD) child = qb::constantScore(mr, child);
-      return qb::boolean(mr, {child});
-    }
-    auto term = qb::match(mr, "all_s", "t");
-    if (shape == Shape::REQUIRED_FILTER_CONSUMER) {
-      auto inner = qb::boolean(mr, {term}, {}, {}, {knn});
-      return qb::boolean(mr, {term, inner}, {}, {}, {constraint});
-    }
-    if (shape == Shape::REQUIRED_PROHIBITED_CONSUMER) {
-      auto excluded = qb::knn(mr, "body_v", {0, 0}, 1, 0, true);
-      auto inner = qb::boolean(mr, {}, {}, {excluded});
-      return qb::boolean(mr, {term, inner}, {}, {}, {constraint});
-    }
-    if (shape == Shape::FILTER_REQUIRED_CONSUMER) {
-      auto inner = qb::boolean(mr, {knn}, {}, {}, {constraint});
-      return qb::boolean(mr, {}, {}, {}, {inner});
-    }
-    if (shape == Shape::FILTER_NEGATIVE_OPTIONAL_CONSUMER) {
-      auto selected = qb::knn(mr, "body_v", {0, 0}, 1, 0, true);
-      auto inner = qb::boolean(mr, {}, {}, {selected});
-      return qb::boolean(mr, {}, {selected}, {}, {inner});
-    }
-    if (shape == Shape::LIFTED_OPTIONAL_CONSUMER) {
-      auto ranking = qb::knn(mr, "body_v", {0, 0}, 1, 0, true);
-      auto inner = qb::boolean(mr, {term}, {ranking}, {}, {constraint});
-      return qb::boolean(mr, {inner});
-    }
-    std::vector<api::Query> ranks;
-    if (rankOnly) ranks.push_back(qb::match(mr, "id", "2"));
-    if (shape == Shape::NESTED_RANGE || shape == Shape::NESTED_CONSTANT_RANGE) {
-      constraint = qb::boolean(mr, std::array{constraint}, ranks);
-    } else if (shape == Shape::NEGATIVE) {
-      std::vector<api::Query> carrier;
-      if (rankOnly) carrier.push_back(qb::all());
-      constraint = qb::boolean(mr, carrier, ranks,
-          std::array{qb::match(mr, "cat_s", "y")});
-    } else if (shape == Shape::NESTED_FILTER) {
-      constraint = qb::boolean(mr, std::array{term}, ranks, {}, std::array{constraint});
-    } else if (shape == Shape::NESTED_REQUIRED || shape == Shape::WRAPPED_REQUIRED
-               || shape == Shape::BOOSTED_REQUIRED || shape == Shape::FILTER_CHAIN
-               || shape == Shape::NESTED_MIN_MATCH) {
-      constraint = qb::boolean(mr, std::array{term, constraint}, ranks);
-      if (shape == Shape::WRAPPED_REQUIRED) constraint = qb::constantScore(mr, constraint);
-      if (shape == Shape::BOOSTED_REQUIRED) constraint = qb::boost(mr, constraint, 2);
-      if (shape == Shape::FILTER_CHAIN) constraint = qb::boolean(mr, {}, {}, {}, {constraint});
-      if (shape == Shape::NESTED_MIN_MATCH) {
-        constraint = qb::boolean(mr, {constraint}, {qb::match(mr, "foo_w", "apple")}, {}, {}, 1);
-      }
-    } else if (shape == Shape::OPTIONAL_GROUP) {
-      auto group = qb::boolean(mr, {term, constraint});
-      return qb::boolean(mr, {knn}, {group}, {}, {}, 1);
-    }
-    return optional ? qb::boolean(mr, {constraint}, {knn})
-                    : qb::boolean(mr, {knn, constraint});
-  }
-
-  Result run(Shape shape, Caller caller = Caller::SCORED, bool optional = false,
-             bool rankOnly = false) {
+  Result run(const MakeQuery& make, Caller caller = Caller::SCORED) {
     auto req = localReq(helper.getSearchEngine());
     auto& cur = req->topDocs("q").countLimit().limit(caller == Caller::COUNT ? 0 : 10)
                    .fields({"id"});
     auto& mr = cur.mr();
-    auto q = query(mr, shape, optional, rankOnly);
+    Clauses clauses{mr};
+    auto q = make(clauses);
     if (caller == Caller::SCORED) cur.getScores();
     if (caller == Caller::FIELD_SORT) qb::sort(cur, "rank_i", qb::ASC);
     if (caller == Caller::CONSTANT_SCORE) q = qb::constantScore(mr, q);
@@ -1532,7 +1451,10 @@ protected:
     }
     req->execute();
     EXPECT_TRUE(req->ok()) << req->errorMsg();
-    Result result{req->getMatchCount("q"), resultIds(*req), {}};
+    Result result{req->getMatchCount("q"), resultIds(*req), {}, {}};
+    for (const auto& warning : req->responses.back()->proto.warnings) {
+      result.warnings.emplace_back(warning.code);
+    }
     if (caller == Caller::FACET) {
       result.count = req->docList("q")->ops.at("f")->facetResult()->counts[0];
       result.ids.clear();
@@ -1542,53 +1464,264 @@ protected:
     std::sort(result.ids.begin(), result.ids.end());
     return result;
   }
+};
 
-  void expect(Shape shape, Caller caller, int count, bool rankOnly = false) {
-    SCOPED_TRACE(::testing::Message() << (int)shape << ":" << (int)caller << ":" << rankOnly);
-    auto result = run(shape, caller, false, rankOnly);
-    EXPECT_EQ(count, result.count);
-    if (caller != Caller::COUNT && caller != Caller::FACET) {
-      EXPECT_EQ(count == 0 ? std::vector<std::string>{}
-                           : (std::vector<std::string>{"2", "3"}), result.ids);
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterSelectsInsideParentMatches) {
+  cache->resize(0);
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"rank_i:>=2","ops":{"child":{
+    "domain":{"filter":[{"knn":{"field":"body_v","query":[0,0],"k":1,"exact":true}}]},
+    "top_docs":{"fields":["id"],"count_limit":-1}}}})", req->rawRequest(), req->mr);
+  req->execute(false);
+  ASSERT_OK(req);
+  const auto* child = req->docList()->ops.at("child")->docList();
+  ASSERT_EQ(1, *child->found);
+  EXPECT_EQ("2", std::get<api::ColStr>(child->columns.find("id")->kind).v[0]);
+}
+
+namespace {
+std::string exactDomainKnn(int target, int k = 1) {
+  return std::format(R"({{"knn":{{"field":"body_v","query":[{},0],"k":{},"exact":true}}}})", target, k);
+}
+
+const auto nearestDomainFilter = exactDomainKnn(0);
+
+std::string inheritedDomainChild(std::string_view filters) {
+  return R"({"domain":{"filter":[)" + std::string(filters)
+      + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}})";
+}
+
+void expectDomainIds(const api::DocList& child, std::initializer_list<std::string_view> expected) {
+  ASSERT_TRUE(child.found.has_value());
+  ASSERT_EQ(expected.size(), *child.found);
+  if (expected.size() == 0) return;
+  auto ids = std::get<api::ColStr>(child.columns.at("id").kind).v;
+  std::vector<std::string_view> actual(ids.begin(), ids.end());
+  std::ranges::sort(actual);
+  EXPECT_EQ(std::vector<std::string_view>(expected), actual);
+}
+} // namespace
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFiltersUseRoutedBases) {
+  auto near = inheritedDomainChild(nearestDomainFilter);
+  ASSERT_TRUE(helper.index(flatdoc("id", "4", "rank_i", (int64_t)4,
+      "body_v", std::vector<float>{4, 0}), UpdateMessage::COMMIT).success);
+  for (bool deletes : {false, true}) {
+    if (deletes) {
+      ASSERT_TRUE(helper.deleteByIds({"2"}, UpdateMessage::COMMIT).success);
     }
+    // Warm the reader-stable value for this exact filter before using it
+    // under two different routed bases. Plain extras must stay independent.
+    auto hits = cache->counters().readerStableHits;
+    for (int repeat = 0; repeat < 2; repeat++) {
+      auto warm = localReq(helper.getSearchEngine());
+      parseQueryRequest(R"({"ops":{"warm":)" + near + "}}", warm->rawRequest(), warm->mr);
+      warm->execute(1);
+      ASSERT_OK(warm);
+      expectDomainIds(*warm->docList("warm"), {"0"});
+    }
+    EXPECT_GT(cache->counters().readerStableHits, hits);
+    hits = cache->counters().readerStableHits;
+    auto prepares = KnnQuery::prepareCallsForTests.load();
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":"rank_i:>=2","filter":[{"query":"rank_i:>=4","except_ops":["wide","plain","paired"]},
+        {"query":"*:*","except_ops":["wide"]}],
+        "ops":{"wide":)" + near + R"(,"narrow":)" + near + R"(,"plain":)"
+        + inheritedDomainChild(nearestDomainFilter + R"(,"rank_i:>=4")") + R"(,"paired":)"
+        + inheritedDomainChild(nearestDomainFilter + "," + exactDomainKnn(4)) + "}}",
+        req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    auto& ops = req->docList()->ops;
+    expectDomainIds(*ops.at("wide")->docList(), {deletes ? "3" : "2"});
+    expectDomainIds(*ops.at("narrow")->docList(), {"4"});
+    expectDomainIds(*ops.at("plain")->docList(), {});
+    expectDomainIds(*ops.at("paired")->docList(), {});
+    EXPECT_EQ(prepares + 3, KnnQuery::prepareCallsForTests.load());
+    EXPECT_EQ(hits, cache->counters().readerStableHits);
   }
+}
 
-  void expect(Shape shape, std::initializer_list<std::string> ids) {
-    for (auto caller : {Caller::SCORED, Caller::COUNT, Caller::FIELD_SORT,
-                        Caller::CONSTANT_SCORE, Caller::RESCORE, Caller::FACET}) {
-      SCOPED_TRACE(::testing::Message() << (int)shape << ":" << (int)caller);
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesPreparedParentKnnMatches) {
+  for (int limit : {10, 0}) {
+    SCOPED_TRACE(limit);
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":)" + exactDomainKnn(0, 3) + R"(,"limit":)" + std::to_string(limit)
+        + R"(,"ops":{"child":)" + inheritedDomainChild(exactDomainKnn(3)) + "}}", req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    expectDomainIds(*req->docList()->ops.at("child")->docList(), {"2"});
+  }
+}
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterSelectsGloballyAcrossSegments) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "5", "rank_i", (int64_t)5, "cat_s", "x",
+      "body_v", std::vector<float>{0.5f, 0}), UpdateMessage::COMMIT).success);
+  ASSERT_EQ(2u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+  for (bool all : {false, true}) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":)" + std::string(all ? R"("*:*")" : R"("rank_i:>=2")")
+        + R"(,"ops":{"child":)" + inheritedDomainChild(exactDomainKnn(0, 2)) + "}}", req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    expectDomainIds(*req->docList()->ops.at("child")->docList(), {all ? "0" : "2", "5"});
+  }
+}
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesKnnFilteredParentDomain) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"*:*","ops":{"c":{"domain":{"filter":[)" + exactDomainKnn(3, 3)
+      + R"(]},"top_docs":{"fields":["id"],"count_limit":-1,"ops":{"g":)"
+      + inheritedDomainChild(nearestDomainFilter) + "}}}}}", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  auto& child = *req->docList()->ops.at("c")->docList();
+  expectDomainIds(child, {"1", "2", "3"});
+  expectDomainIds(*child.ops.at("g")->docList(), {"1"});
+}
+
+TEST_F(KnnBooleanDomainTest, inheritedDomainFiltersUseBucketAndGroupMatches) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"*:*","ops":{"bucket":{"query_facet":{"buckets":{"x":"cat_s:x"},
+      "ops":{"child":)"
+      + inheritedDomainChild(nearestDomainFilter) + "}}}}}", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  auto& bucket = *req->docList()->ops.at("bucket")->facetResult();
+  const auto& child = std::get<api::ArrVal>(bucket.ops.at("child")->kind).v[0];
+  expectDomainIds(*child.docList(), {"2"});
+
+  auto grouped = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"*:*","sort":"rank_i asc","collapse":{"field":"cat_s","ops":{"child":)"
+      + inheritedDomainChild(exactDomainKnn(3)) + "}}}", grouped->rawRequest(), grouped->mr);
+  grouped->execute(1);
+  ASSERT_OK(grouped);
+  auto& groups = std::get<api::ArrVal>(grouped->docList()->groups->ops.at("child")->kind).v;
+  ASSERT_EQ(2u, groups.size());
+  expectDomainIds(*groups[0].docList(), {"1"});
+  expectDomainIds(*groups[1].docList(), {"3"});
+}
+
+TEST_F(KnnBooleanDomainTest, resetDomainQueryReservesBeforeKnnPreparation) {
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  // Root production needs four set allowances, and the reset needs two more.
+  forcedRequestMemoryMaxBytes = 5 * DomainVariantPlan().estimatedSetBytes(reader->segments().front().maxDoc());
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"ops":{"child":{"domain":{"query":)" + nearestDomainFilter
+      + R"(},"top_docs":{"limit":0,"count_limit":-1}}}})", req->rawRequest(), req->mr);
+  auto prepares = KnnQuery::prepareCallsForTests.load();
+  req->execute(1);
+  EXPECT_NE(std::string::npos, req->errorMsg().find("root domain source segment 0")) << req->errorMsg();
+  EXPECT_EQ(prepares, KnnQuery::prepareCallsForTests.load());
+}
+
+TEST_F(KnnBooleanDomainTest, resetDomainFiltersUseRoutedBaseBeforeQuery) {
+  auto prepares = KnnQuery::prepareCallsForTests.load();
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"id:2","filter":["rank_i:>=3"],"ops":{"child":{
+    "domain":{"query":)" + nearestDomainFilter + R"(,"apply_parent_filters":true,
+    "filter":[)" + nearestDomainFilter + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}}}})",
+    req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  expectDomainIds(*req->docList()->ops.at("child")->docList(), {"3"});
+  EXPECT_EQ(prepares + 1, KnnQuery::prepareCallsForTests.load());
+}
+
+TEST_F(KnnBooleanDomainTest, resetDomainFilterSelectsIndependentlyOfResetQuery) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"id:3","ops":{"child":{
+    "domain":{"query":"rank_i:>=2","filter":[)" + nearestDomainFilter
+    + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}}}})", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  expectDomainIds(*req->docList()->ops.at("child")->docList(), {});
+}
+
+TEST_F(KnnBooleanDomainTest, bucketResetDomainFiltersUseParentFilters) {
+  std::string child = R"("child":{"domain":{"query":"*:*","apply_parent_filters":true,"filter":[)"
+      + nearestDomainFilter
+      + R"(]},"top_docs":{"fields":["id"],"count_limit":-1}})";
+  for (auto body : {
+      R"({"filter":["rank_i:>=3"],"ops":{"bucket":{"query_facet":{"buckets":{"x":"cat_s:x"},"ops":{)"
+          + child + "}}}}}",
+      R"({"filter":["rank_i:>=3"],"collapse":{"field":"cat_s","ops":{)" + child + "}}}",
+      R"({"ops":{"q":{"fusion":{"rrf":{},"filter":["rank_i:>=3"],
+        "sources":{"s":{"limit":4}},"collapse":{"field":"cat_s","ops":{)" + child + "}}}}}}"}) {
+    SCOPED_TRACE(body);
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->execute(1);
+    ASSERT_OK(req);
+    auto& list = *req->docList();
+    const auto& ops = list.groups ? list.groups->ops : list.ops.at("bucket")->facetResult()->ops;
+    expectDomainIds(*std::get<api::ArrVal>(ops.at("child")->kind).v[0].docList(), {"3"});
+  }
+}
+
+TEST_F(KnnBooleanDomainTest, structuralTopDocsInheritAndResetExtraDomains) {
+  auto req = localReq(helper.getSearchEngine());
+  std::string near = std::string(R"("filter":[)") + nearestDomainFilter + ']';
+  parseQueryRequest(R"({"ops":{"bucket":{"query_facet":{"buckets":{"x":"cat_s:x"},"ops":{
+    "list":{"top_docs":{"query":"id:3","filter":["rank_i:>=3"],"ops":{
+      "inherit":{"domain":{)" + near + R"(},"top_docs":{"fields":["id"],"count_limit":-1}},
+      "reset":{"domain":{"query":"*:*","apply_parent_filters":true,)" + near
+      + R"(},"top_docs":{"fields":["id"],"count_limit":-1}}}}}}}}}})", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  auto& bucket = *req->responses.back()->proto.ops.at("bucket")->facetResult();
+  auto& ops = std::get<api::ArrVal>(bucket.ops.at("list")->kind).v[0].docList()->ops;
+  expectDomainIds(*ops.at("inherit")->docList(), {"3"});
+  expectDomainIds(*ops.at("reset")->docList(), {"3"});
+}
+
+TEST_F(KnnBooleanDomainTest, fullFiltersReuseReaderStableMembership) {
+  TopDocsFilterFoldGuard separateFilters(true);
+  std::string query = R"({"boolean":{"required":["all_s:t"],
+      "filter":[{"knn":{"field":"body_v","query":[0,0],"k":2,"exact":true}}]}})";
+  for (bool deletes : {false, true}) {
+    if (deletes) { ASSERT_TRUE(helper.deleteByIds({"0"}, UpdateMessage::COMMIT).success); }
+    auto expected = deletes ? std::vector<std::string>{"1","2"} : std::vector<std::string>{"0","1"};
+    for (const auto& body : {
+          R"({"ops":{"q":{"domain":{"filter":["rank_i:>=0"]},"top_docs":{"fields":["id"],"query":)" + query + "}}}}",
+          R"({"ops":{"q":{"fusion":{"rrf":{},"fields":["id"],"filter":["rank_i:>=0"],
+              "sources":{"v":{"limit":4,"query":)" + query + "}}}}}}",
+          R"({"ops":{"q":{"top_docs":{"fields":["id"],"filter":["rank_i:>=0"],"query":)" + query + "}}}}"}) {
+      SCOPED_TRACE(::testing::Message() << "deletes=" << deletes << " request=" << body);
       cache->clear();
-      for (int repeat = 0; repeat < 2; repeat++) {
-        auto result = run(shape, caller);
-        EXPECT_EQ(ids.size(), result.count);
-        if (caller != Caller::COUNT && caller != Caller::FACET) {
-          EXPECT_EQ(std::vector<std::string>(ids), result.ids);
-        }
+      for (int i = 0; i < 2; i++) {
+        auto before = cache->counters().readerStableHits;
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(body, req->rawRequest(), req->mr);
+        req->execute(1);
+        ASSERT_TRUE(req->ok()) << req->errorMsg();
+        auto ids = resultIds(*req);
+        std::sort(ids.begin(), ids.end());
+        EXPECT_EQ(expected, ids);
+        if (i == 1) { EXPECT_GT(cache->counters().readerStableHits, before); }
       }
     }
   }
-
-  static FilterKey key(const Query& query) {
-    FilterKeyBuilder builder;
-    FilterKeyScope scope = query.appendFilterKey(builder, {});
-    return std::move(builder).finishStructural(scope, {});
-  }
-};
+}
 
 TEST_F(KnnBooleanDomainTest, residentRequiredMembershipDoesNotRestrictSiblingSelection) {
-  auto collect = [&] {
+  auto collect = [&](bool explicitScore) {
     auto req = localReq(helper.getSearchEngine());
     auto& top = req->topDocs("q").getScores().countLimit().fields({"id"});
     auto& mr = top.mr();
     auto range = qb::range(mr, "rank_i", qb::valI64(mr, 1), nullptr, nullptr, nullptr);
     top.rawQuery() = qb::boolean(mr, {qb::knn(mr, "body_v", {0, 0}, 2, 0, true),
-        qb::constantScore(mr, range, 3.25f)});
+        explicitScore ? qb::constantScore(mr, range, 3.25f) : range});
     req->execute(1); EXPECT_OK(req);
     return std::pair(resultIds(*req), resultScores(*req));
   };
   cache->resize(0);
-  auto ordinary = collect();
-  EXPECT_EQ((std::vector<std::string>{"1"}), ordinary.first);
+  std::array ordinary{collect(false), collect(true)};
+  for (const auto& result : ordinary) EXPECT_EQ((std::vector<std::string>{"1"}), result.first);
+  ASSERT_EQ(1u, ordinary[0].second.size());
+  ASSERT_EQ(1u, ordinary[1].second.size());
+  EXPECT_FLOAT_EQ(ordinary[0].second[0] + 3.25f, ordinary[1].second[0]);
   cache->resize(4 * 1024 * 1024);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   MemPool pool;
@@ -1601,33 +1734,76 @@ TEST_F(KnnBooleanDomainTest, residentRequiredMembershipDoesNotRestrictSiblingSel
   auto* weight = range.createWeight(context, 0);
   use->publishRaw(0, probe, QueryPrep::materializeRawFilter(
       *weight, nullptr, reader->segments()[0]), 1'000'000);
-  auto hits = cache->counters().hits;
-  auto resident = collect();
-  EXPECT_EQ(ordinary, resident);
-  EXPECT_GT(cache->counters().hits, hits);
+  for (bool explicitScore : {false, true}) {
+    auto hits = cache->counters().hits;
+    EXPECT_EQ(ordinary[explicitScore], collect(explicitScore));
+    EXPECT_GT(cache->counters().hits, hits);
+  }
 }
 
-TEST_F(KnnBooleanDomainTest, requiredFilterConsumerKeepsOuterDomain) {
-  expect(Shape::REQUIRED_FILTER_CONSUMER, {"2", "3"});
+TEST_F(KnnBooleanDomainTest, prohibitedConsumerKeepsItsDomainAcrossCallers) {
+  auto make = [](Clauses& c) {
+    auto excluded = qb::knn(c.mr, "body_v", {0, 0}, 1, 0, true);
+    auto inner = qb::boolean(c.mr, {}, {}, {excluded});
+    return qb::boolean(c.mr, {c.term, inner}, {}, {}, {c.range});
+  };
+  for (auto caller : {Caller::SCORED, Caller::COUNT, Caller::FIELD_SORT,
+                      Caller::CONSTANT_SCORE, Caller::RESCORE, Caller::FACET}) {
+    cache->clear();
+    for (int repeat = 0; repeat < 2; repeat++) {
+      SCOPED_TRACE(::testing::Message() << (int)caller << " repeat=" << repeat);
+      auto result = run(make, caller);
+      EXPECT_EQ(1, result.count);
+      if (caller != Caller::COUNT && caller != Caller::FACET) {
+        EXPECT_EQ((std::vector<std::string>{"3"}), result.ids);
+      }
+    }
+  }
 }
 
-TEST_F(KnnBooleanDomainTest, requiredProhibitedConsumerKeepsOuterDomain) {
-  expect(Shape::REQUIRED_PROHIBITED_CONSUMER, {"3"});
+TEST_F(KnnBooleanDomainTest, cachedProhibitedConsumerFoldsIntoFilteredDomain) {
+  // The fixture admits on first sight, so the excluded kNN is a reader-stable
+  // cache build that the fold then reads inside a filtered (non-canonical) domain.
+  auto req = localReq(helper.getSearchEngine());
+  auto& cur = req->topDocs("q").countLimit().fields({"id"});
+  auto& mr = cur.mr();
+  auto range = qb::range(mr, "rank_i", qb::valI64(mr, 1), nullptr, nullptr, nullptr);
+  cur.rawQuery() = qb::boolean(mr, {qb::knn(mr, "body_v", {0, 0}, 2, 0, true)}, {},
+      {qb::knn(mr, "body_v", {1, 0}, 1, 0, true)}, {range});
+  req->execute();
+  ASSERT_OK(req);
+  auto ids = resultIds(*req);
+  std::sort(ids.begin(), ids.end());
+  EXPECT_EQ((std::vector<std::string>{"2", "3"}), ids);
 }
 
-TEST_F(KnnBooleanDomainTest, filterRequiredConsumerKeepsInnerDomain) {
-  expect(Shape::FILTER_REQUIRED_CONSUMER, {"2", "3"});
-}
-
-TEST_F(KnnBooleanDomainTest, negativeMergeKeepsOptionalConsumerOptional) {
-  expect(Shape::FILTER_NEGATIVE_OPTIONAL_CONSUMER, {"1", "2", "3"});
-  auto result = run(Shape::FILTER_NEGATIVE_OPTIONAL_CONSUMER);
+TEST_F(KnnBooleanDomainTest, requiredNegationPreservesOptionalKnnSelection) {
+  auto make = [](Clauses& c) {
+    auto negative = qb::boolean(c.mr, {}, {}, {c.blocked});
+    return qb::boolean(c.mr, {negative}, {qb::knn(c.mr, "body_v", {0, 0}, 1, 0, true)});
+  };
+  auto result = run(make);
+  EXPECT_EQ((std::vector<std::string>{"2", "3"}), result.ids);
+  EXPECT_FLOAT_EQ(0, result.scores.at("2"));
   EXPECT_FLOAT_EQ(0, result.scores.at("3"));
 }
 
+TEST_F(KnnBooleanDomainTest, filterComplementSelectsOnInput) {
+  auto result = run([](Clauses& c) {
+    auto nearest = qb::knn(c.mr, "body_v", {0, 0}, 1, 0, true);
+    auto negative = qb::boolean(c.mr, {}, {}, {nearest});
+    return qb::boolean(c.mr, {}, {nearest}, {}, {negative});
+  });
+  EXPECT_EQ((std::vector<std::string>{"1", "2", "3"}), result.ids);
+}
+
 TEST_F(KnnBooleanDomainTest, optionalConsumerCanStillLift) {
-  expect(Shape::LIFTED_OPTIONAL_CONSUMER, {"2", "3"});
-  auto result = run(Shape::LIFTED_OPTIONAL_CONSUMER);
+  auto make = [](Clauses& c) {
+    auto inner = qb::boolean(c.mr, {c.term}, {qb::knn(c.mr, "body_v", {0, 0}, 1, 0, true)});
+    return qb::boolean(c.mr, {inner}, {}, {}, {c.range});
+  };
+  auto result = run(make);
+  EXPECT_EQ((std::vector<std::string>{"2", "3"}), result.ids);
   EXPECT_GT(result.scores.at("2"), result.scores.at("3"));
 }
 
@@ -1641,271 +1817,138 @@ TEST_F(KnnBooleanDomainTest, inliningKeepsEquivalentPrepareStages) {
   Query* scalar[]{&term};
   Query* consumer[]{&knn};
   Query* filter[]{&range};
-  for (bool filterParent : {false, true}) {
-    for (int role = 0; role < 3; role++) {
-      SCOPED_TRACE(::testing::Message() << filterParent << ":" << role);
-      std::span<Query*> required = role == 0 ? std::span<Query*>(consumer) : scalar;
-      std::span<Query*> prohibited = role == 2 ? std::span<Query*>(consumer) : std::span<Query*>{};
-      std::span<Query*> filters = role == 1 ? std::span<Query*>(consumer) : std::span<Query*>{};
-      BooleanQuery inner(required, {}, prohibited, filters);
-      BoostQuery wrapped(&inner, 2);
-      Query* mandatory[]{&term, &wrapped};
-      Query* parentFilters[]{&range, &wrapped};
-      BooleanQuery query(filterParent ? std::span<Query*>(scalar) : mandatory, {}, {},
-          filterParent ? std::span<Query*>(parentFilters) : filter);
-      MemPool pool;
-      auto view = query.normalizationForTest(pool);
-      bool safe = filterParent ? role != 0 : role == 0;
-      EXPECT_EQ(safe, (view.ruleMask & BooleanQuery::R1_REQUIRED_INLINE) != 0);
-    }
-  }
-  Query* required[]{&term};
-  Query* optional[]{&knn};
-  BooleanQuery inner(required, optional, {}, filter);
-  Query* sole[]{&inner};
-  BooleanQuery query(sole, {}, {}, {});
-  MemPool pool;
-  auto view = query.normalizationForTest(pool);
-  EXPECT_NE(0u, view.ruleMask & BooleanQuery::R1_REQUIRED_INLINE);
-  EXPECT_EQ(1u, view.optionalCount);
-}
-
-TEST_F(KnnBooleanDomainTest, requiredConstraintsSelectMatchingNeighbors) {
-  for (auto shape : {Shape::RANGE, Shape::ANY_OF}) expect(shape, Caller::SCORED, 2);
-  for (auto shape : {Shape::CONSTANT_RANGE, Shape::TERM, Shape::MATCH}) {
-    expect(shape, Caller::SCORED, 0);
-  }
-}
-
-TEST_F(KnnBooleanDomainTest, optionalKnnSelectsInsideRequiredRange) {
-  auto result = run(Shape::RANGE, Caller::SCORED, true);
-  EXPECT_EQ(2, result.count);
-  EXPECT_EQ((std::vector<std::string>{"2", "3"}), result.ids);
-  EXPECT_GT(result.scores.at("2"), 0.0f);
-  EXPECT_FLOAT_EQ(0.0f, result.scores.at("3"));
-}
-
-TEST_F(KnnBooleanDomainTest, membershipIsIndependentOfCallerAndCache) {
-  for (auto shape : {Shape::RANGE, Shape::MATCH}) {
-    int count = shape == Shape::RANGE ? 2 : 0;
-    for (auto caller : {Caller::SCORED, Caller::COUNT, Caller::FIELD_SORT,
-                        Caller::CONSTANT_SCORE, Caller::RESCORE, Caller::FACET}) {
-      cache->clear();
-      for (int repeat = 0; repeat < 2; repeat++) expect(shape, caller, count);
-      expect(shape, Caller::SCORED, count);
-    }
-  }
-}
-
-TEST_F(KnnBooleanDomainTest, membershipKeysSeparateSelectionDomains) {
-  for (auto pair : {std::pair{Shape::RANGE, Shape::CONSTANT_RANGE},
-                    std::pair{Shape::ANY_OF, Shape::TERM},
-                    std::pair{Shape::NESTED_RANGE, Shape::NESTED_CONSTANT_RANGE}}) {
-    for (bool reverse : {false, true}) {
-      cache->clear();
-      auto first = reverse ? pair.second : pair.first;
-      auto second = reverse ? pair.first : pair.second;
-      int firstCount = reverse ? 0 : 2, secondCount = reverse ? 2 : 0;
-      expect(first, Caller::COUNT, firstCount);
-      auto hits = cache->counters().readerStableHits;
-      expect(first, Caller::COUNT, firstCount);
-      EXPECT_GT(cache->counters().readerStableHits, hits);
-      expect(second, Caller::COUNT, secondCount);
-      expect(second, Caller::SCORED, secondCount);
-      expect(first, Caller::SCORED, firstCount);
-    }
-  }
-}
-
-TEST_F(KnnBooleanDomainTest, requiredClosureIsIndependentOfInlining) {
-  for (auto shape : {Shape::NEGATIVE, Shape::NESTED_FILTER, Shape::NESTED_REQUIRED,
-                     Shape::WRAPPED_REQUIRED, Shape::BOOSTED_REQUIRED, Shape::FILTER_CHAIN,
-                     Shape::NESTED_MIN_MATCH, Shape::NESTED_RANGE}) {
-    for (bool rankOnly : {false, true}) {
-      for (auto caller : {Caller::SCORED, Caller::COUNT, Caller::FIELD_SORT,
-                          Caller::CONSTANT_SCORE, Caller::RESCORE, Caller::FACET}) {
-        cache->clear();
-        expect(shape, caller, 2, rankOnly);
-        expect(shape, caller, 2, rankOnly);
-      }
-    }
-  }
-  for (auto shape : {Shape::NESTED_RANGE, Shape::CONSUMING_CHILD,
-                     Shape::CONSTANT_CONSUMING_CHILD}) {
-    expect(shape, Caller::COUNT, 2);
-    expect(shape, Caller::SCORED, 2);
-  }
-  for (auto shape : {Shape::NESTED_CONSTANT_RANGE, Shape::OPTIONAL_GROUP}) {
-    expect(shape, Caller::COUNT, 0);
-    expect(shape, Caller::SCORED, 0);
-  }
-}
-
-TEST_F(KnnBooleanDomainTest, extractedExclusionHonorsFoldOverride) {
-  SearchOverridesGuard guard(QueryPrep::disableProhibitedDomainFoldForTests);
-  QueryPrep::disableProhibitedDomainFoldForTests = true;
-  for (bool rankOnly : {false, true}) {
-    expect(Shape::NEGATIVE, Caller::SCORED, 0, rankOnly);
-  }
-}
-
-TEST_F(KnnBooleanDomainTest, extractedLeafSharesRequestMaterialization) {
-  SearchOverridesGuard guard(SkipStats::enabled);
-  SkipStats::enabled = true;
-  for (bool noCache : {false, true}) for (bool exclusion : {false, true}) {
-    SCOPED_TRACE(::testing::Message() << noCache << ":" << exclusion);
-    FilterCacheConfig config;
-    config.minSegmentDocs = 0;
-    config.admissionThreshold = 1000;
-    auto rejected = noCache ? nullptr : std::make_shared<FilterCache>(config);
-    IndexReader reader(*helper.collection().getShard()->getDirectory(), nullptr, rejected);
-    EXPECT_EQ(rejected.get(), reader.filterCache());
-    const auto& type = (const VectorFieldType&)*reader.schema()->getFieldTypePtr("body_v");
-    std::vector<float> vector{0, 0};
-    KnnQuery knn("body_v", type, vector, 2);
-    NumericPredicateQuery range("rank_i", 2, 3), same("rank_i", 2, 3), blocked("rank_i", 0, 1);
-    BoostQuery boosted(&same, 2);
-    TermQuery rank("id", "2");
-    Query* required[]{&range};
-    Query* optional[]{&rank};
-    Query* prohibited[]{&blocked};
-    if (exclusion) optional[0] = &knn;
-    BooleanQuery inner(exclusion ? std::span<Query*>{} : std::span<Query*>(required),
-        optional, exclusion ? std::span<Query*>(prohibited) : std::span<Query*>{}, {});
-    ForcePrepareQuery forced(&inner);
-    Query* outer[]{&knn, &forced, &boosted};
-    BooleanQuery query(std::span<Query*>(outer, exclusion ? 2 : 3), {}, {}, {});
+  BooleanQuery requiredKnn(consumer, {}, {}, {}), filterKnn(scalar, {}, {}, consumer),
+      prohibitedKnn(scalar, {}, consumer, {}), ranked(scalar, consumer, {}, filter),
+      predicate({}, {}, {}, filter);
+  BoostQuery requiredChild(&requiredKnn, 2), filterChild(&filterKnn, 2), prohibitedChild(&prohibitedKnn, 2);
+  struct Case {
+    std::vector<Query*> required, optional, filters;
+    bool inlines;
+  };
+  Case cases[]{
+      {{&term, &requiredChild}, {}, {&range}, true},
+      {{&term, &filterChild}, {}, {&range}, false},
+      {{&term, &prohibitedChild}, {}, {&range}, false},
+      {{&term}, {}, {&range, &requiredChild}, false},
+      {{&term}, {}, {&range, &filterChild}, true},
+      {{&term}, {}, {&range, &prohibitedChild}, true},
+      {{&ranked}, {}, {&range}, true},
+      {{&predicate, &knn}, {}, {}, false},
+      {{&predicate}, {&knn}, {}, false}};
+  for (auto& row : cases) {
+    SCOPED_TRACE(&row - cases);
     MemPool pool;
-    Query::Context context(pool, reader);
-    auto* weight = query.createWeight(context, Query::NEED_SCORES);
-    SkipStats::reset();
-    Query::Weight::PrepareContext prepare(reader, {}, nullptr, nullptr);
-    auto prepared = weight->prepare(prepare);
-    std::vector<int> docs;
-    for (auto& segment : reader.segments()) {
-      auto* scorer = prepared->createScorer(pool, segment);
-      if (scorer) for (int doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
-        docs.push_back(doc);
-      }
-    }
-    EXPECT_EQ((std::vector<int>{2, 3}), docs);
-    EXPECT_EQ(1, SkipStats::ownedFilterMaterializations);
-    EXPECT_GT(SkipStats::ownedFilterServes, 1);
-    if (rejected) {
-      EXPECT_EQ(0u, rejected->counters().builds);
-      EXPECT_EQ(0u, rejected->entryCountForTest());
-    }
-  }
-  SkipStats::reset();
-}
-
-TEST_F(KnnBooleanDomainTest, projectionKeepsAuthoredQueriesReusable) {
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
-  const auto& type = (const VectorFieldType&)*reader->schema()->getFieldTypePtr("body_v");
-  std::vector<float> vector{0, 0};
-  KnnQuery knn("body_v", type, vector, 2);
-  NumericPredicateQuery range("rank_i", 2, 3);
-  Query* required[]{&range};
-  BooleanQuery inner(required, {}, {}, {});
-  ForcePrepareQuery forced(&inner);
-  Query* outer[]{&knn, &forced};
-  BooleanQuery query(outer, {}, {}, {});
-  MemPool pool;
-  Query::Context context(pool, *reader);
-  auto before = inner.compiledPlanForTest(context);
-  auto originalKey = key(inner);
-  EXPECT_EQ(1u, query.compiledPlanForTest(context).filter.size());
-  auto after = inner.compiledPlanForTest(context);
-  EXPECT_EQ(before.identity, after.identity);
-  EXPECT_EQ(1u, after.mandatory.size());
-  EXPECT_TRUE(after.filter.empty());
-  EXPECT_EQ(originalKey, key(inner));
-
-  Query* consumer[]{&knn};
-  for (bool prohibited : {false, true}) {
-    std::span<Query*> exclusions = prohibited ? consumer : std::span<Query*>{};
-    std::span<Query*> filters = prohibited ? std::span<Query*>{} : consumer;
-    BooleanQuery nested({}, {}, exclusions, filters);
-    ForcePrepareQuery forced(&nested);
-    Query* required[]{&knn, &forced};
-    BooleanQuery query(required, {}, {}, {});
+    BooleanQuery query(row.required, row.optional, {}, row.filters);
     auto view = query.normalizationForTest(pool);
-    EXPECT_EQ(0u, view.filterCount);
-    EXPECT_EQ(0u, view.prohibitedCount);
+    EXPECT_EQ(row.inlines, (view.ruleMask & BooleanQuery::R1_REQUIRED_INLINE) != 0);
+    if (row.required.front() == &ranked) { EXPECT_EQ(1u, view.optionalCount); }
   }
 }
 
-TEST_F(KnnBooleanDomainTest, normalizerAndKeysUseEffectiveRoles) {
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
-  const auto& type = (const VectorFieldType&)*reader->schema()->getFieldTypePtr("body_v");
-  std::vector<float> vector{0, 0};
-  KnnQuery knn("body_v", type, vector, 2);
-  NumericPredicateQuery range("rank_i", 2, 3);
-  BoostQuery boosted(&range, 2);
-  ForcePrepareQuery forced(&range);
-  Query* consumer[]{&knn};
-  Query* leaves[]{&range, &boosted, &forced};
-  for (auto* leaf : leaves) {
-    Query* required[]{&knn, leaf};
-    BooleanQuery query(required, {}, {}, {});
-    MemPool pool;
-    auto view = query.normalizationForTest(pool);
-    ASSERT_EQ(1u, view.mandatoryCount);
-    ASSERT_EQ(1u, view.filterCount);
-    EXPECT_EQ(std::type_index(typeid(KnnQuery)), view.mandatoryTypes[0]);
-    EXPECT_EQ(std::type_index(typeid(*leaf)), view.filterTypes[0]);
-    EXPECT_NE(0u, view.ruleMask & BooleanQuery::R6_REQUIRED_FILTER_PROMOTE);
-    Query* filter[]{leaf};
-    BooleanQuery explicitFilter(consumer, {}, {}, filter);
-    EXPECT_EQ(key(explicitFilter), key(query));
+TEST_F(KnnBooleanDomainTest, selectionUsesTheDomainOfEachRole) {
+  const std::vector<std::string> farIds{"2", "3"};
+  EXPECT_TRUE(run([](Clauses& c) { return qb::boolean(c.mr, {c.near, c.range}); }).ids.empty());
+  EXPECT_EQ(farIds, run([](Clauses& c) { return qb::boolean(c.mr, {c.near}, {}, {}, {c.range}); }).ids);
+
+  auto ranked = run([](Clauses& c) { return qb::boolean(c.mr, {c.range}, {c.near}); });
+  EXPECT_EQ(farIds, ranked.ids);
+  EXPECT_FLOAT_EQ(0, ranked.scores.at("2"));
+  EXPECT_FLOAT_EQ(0, ranked.scores.at("3"));
+
+  EXPECT_TRUE(run([](Clauses& c) { return qb::boolean(c.mr, {}, {}, {}, {c.near, c.far}); }).ids.empty());
+  EXPECT_TRUE(run([](Clauses& c) { return qb::boolean(c.mr, {}, {}, {}, {c.near, c.range}); }).ids.empty());
+  EXPECT_EQ(farIds, run([](Clauses& c) {
+    auto inner = qb::boolean(c.mr, {c.term}, {}, {}, {c.near});
+    return qb::boolean(c.mr, {c.term, inner}, {}, {}, {c.range});
+  }).ids);
+  for (bool exclude : {false, true}) {
+    EXPECT_EQ(farIds, run([&](Clauses& c) {
+      auto inner = exclude ? qb::boolean(c.mr, {c.near}, {}, {c.blocked})
+                           : qb::boolean(c.mr, {c.near}, {}, {}, {c.range});
+      return qb::boolean(c.mr, {c.far}, {}, {}, {inner});
+    }).ids);
   }
-  Query* constraint[]{&range};
-  std::array<std::span<Query*>, 4> roles{};
-  for (int role : {-1, 2, 3}) {
-    roles = {};
-    roles[0] = constraint;
-    if (role >= 0) roles[role] = consumer;
-    BooleanQuery query(roles[0], roles[1], roles[2], roles[3]);
-    MemPool pool;
-    auto view = query.normalizationForTest(pool);
-    EXPECT_EQ(1u, view.mandatoryCount);
-    EXPECT_EQ(0u, view.ruleMask & BooleanQuery::R6_REQUIRED_FILTER_PROMOTE);
+  for (bool rankedChild : {false, true}) {
+    EXPECT_TRUE(run([&](Clauses& c) {
+      auto inner = rankedChild ? qb::boolean(c.mr, {c.term}, {c.rank}, {}, {c.range})
+                               : qb::boolean(c.mr, {c.term}, {}, {}, {c.range});
+      return qb::boolean(c.mr, {c.near, inner});
+    }).ids.empty());
   }
-  BooleanQuery group(constraint, {}, {}, {});
-  BoostQuery boostedGroup(&group, 2);
-  ForcePrepareQuery forcedGroup(&group);
-  Query* groups[]{&group, &boostedGroup, &forcedGroup};
-  for (auto* nested : groups) {
-    Query* required[]{&knn, nested};
-    BooleanQuery query(required, {}, {}, {});
-    MemPool pool;
-    auto view = query.normalizationForTest(pool);
-    EXPECT_EQ(1u, view.filterCount);
-    EXPECT_NE(0u, view.ruleMask & BooleanQuery::R6_REQUIRED_FILTER_PROMOTE);
+  EXPECT_TRUE(run([](Clauses& c) {
+    auto negative = qb::boolean(c.mr, {}, {}, {c.blocked});
+    return qb::boolean(c.mr, {qb::boolean(c.mr, {c.term, negative}), c.near});
+  }).ids.empty());
+  EXPECT_EQ(farIds, run([](Clauses& c) { return qb::boolean(c.mr, {c.near}, {}, {c.blocked}); }).ids);
+  EXPECT_EQ(farIds, run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near}, {}, {}, {qb::boolean(c.mr, {}, {}, {c.blocked})});
+  }).ids);
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near, qb::boolean(c.mr, {}, {}, {c.blocked})});
+  }).ids.empty());
+}
+
+TEST_F(KnnBooleanDomainTest, requiredComplementPostFiltersWithOrWithoutRanking) {
+  for (bool ranked : {false, true}) {
+    auto make = [&](Clauses& c) {
+      auto child = ranked ? qb::boolean(c.mr, {qb::all()}, {c.rank}, {c.blocked})
+                          : qb::boolean(c.mr, {qb::all()}, {}, {c.blocked});
+      return qb::boolean(c.mr, {c.near, child});
+    };
+    auto hits = cache->counters().readerStableHits;
+    EXPECT_EQ(0, run(make, Caller::COUNT).count);
+    if (ranked) { EXPECT_GT(cache->counters().readerStableHits, hits); }
+    EXPECT_TRUE(run(make).ids.empty());
   }
-  AllQuery all;
-  BoostQuery boostedAll(&all, 2);
-  ForcePrepareQuery forcedAll(&all);
-  ConstantScoreQuery automaticAll(&all, Query::ScoreProfile::automatic(1));
-  Query* identities[]{&all, &boostedAll, &forcedAll, &automaticAll};
-  for (auto* identity : identities) {
-    Query* required[]{&knn, identity};
-    BooleanQuery query(required, {}, {}, {});
-    MemPool pool;
-    auto view = query.normalizationForTest(pool);
-    EXPECT_EQ(0u, view.filterCount);
-    EXPECT_EQ(0u, view.ruleMask & BooleanQuery::R6_REQUIRED_FILTER_PROMOTE);
+}
+
+TEST_F(KnnBooleanDomainTest, warnsOnceForRequiredPostFilter) {
+  std::vector<std::string> warning{"knn_required_post_filter"};
+  auto filters = [](Clauses& c) {
+    auto a = qb::boolean(c.mr, {c.near, c.range});
+    auto b = qb::boolean(c.mr, {c.far, c.range});
+    return qb::boolean(c.mr, {}, {}, {}, {a, b});
+  };
+  EXPECT_EQ(warning, run(filters, Caller::COUNT).warnings);
+  auto hits = cache->counters().readerStableHits;
+  EXPECT_EQ(warning, run(filters, Caller::COUNT).warnings);
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  EXPECT_EQ(warning, run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.range}, {c.near});
+  }, Caller::COUNT).warnings);
+  for (bool optional : {false, true}) {
+    EXPECT_EQ(warning, run([&](Clauses& c) {
+      auto negative = qb::boolean(c.mr, {}, {}, {c.blocked});
+      return optional ? qb::boolean(c.mr, {negative}, {c.near})
+                      : qb::boolean(c.mr, {c.near, negative});
+    }, Caller::COUNT).warnings);
   }
-  ConstantScoreQuery scoredRange(&range);
-  Query* unpromoted[]{&knn, &scoredRange};
-  BooleanQuery postFilter(unpromoted, {}, {}, {});
-  Query* promoted[]{&knn, &range};
-  BooleanQuery preFilter(promoted, {}, {}, {});
-  EXPECT_NE(key(preFilter), key(postFilter));
-  Query* rawFilter[]{&range};
-  Query* decoratedFilter[]{&scoredRange};
-  BooleanQuery raw(consumer, {}, {}, rawFilter), decorated(consumer, {}, {}, decoratedFilter);
-  EXPECT_EQ(key(raw), key(decorated));
+  EXPECT_EQ(warning, run([](Clauses& c) {
+    auto grouped = qb::boolean(c.mr, {}, {}, {c.blocked}, {c.range});
+    auto selects = qb::boolean(c.mr, {c.term}, {}, {}, {c.near});
+    return qb::boolean(c.mr, {grouped, selects});
+  }).warnings);
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.range, qb::boolean(c.mr, {}, {}, {c.near})});
+  }).warnings.empty());
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {qb::boolean(c.mr, {}, {qb::all()})}, {c.near});
+  }).warnings.empty());
+  SchemaBuilder schema;
+  schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+  schema.set(helper.collection());
+  EXPECT_EQ(warning, run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near, qb::toParent(c.mr, "items", qb::all(), "none")});
+  }).warnings);
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near}, {}, {}, {c.range});
+  }).warnings.empty());
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {qb::all()}, {c.near});
+  }).warnings.empty());
+  EXPECT_TRUE(run([](Clauses& c) {
+    return qb::boolean(c.mr, {c.near, qb::constantScore(c.mr, c.range)});
+  }).warnings.empty());
 }
 
 TEST_F(KnnQueryTest, booleanMinMatchWithRequiredConstrains) {
@@ -1930,8 +1973,7 @@ TEST_F(KnnQueryTest, booleanMinMatchWithRequiredConstrains) {
   req->done();
 }
 
-// Stress the IDSelector path: delete most of the docs and verify we still
-// get k live docs back.
+// Deleting most of the docs still leaves k live neighbors.
 TEST_F(KnnQueryTest, manyDeletes) {
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2);
@@ -1943,8 +1985,7 @@ TEST_F(KnnQueryTest, manyDeletes) {
   }
   h.commit({"*"});
 
-  // Delete the 4 closest - d4 and d5 are the only live docs.  Without
-  // IDSelector this would need overfetchFactor >= 4; with it, k=2 just works.
+  // Delete the four closest docs so only d4 and d5 can fill k.
   std::vector<std::string> dels{"d0", "d1", "d2", "d3"};
   h.deleteByIds(dels, UpdateMessage::COMMIT);
 
@@ -2400,6 +2441,39 @@ TEST_F(KnnQueryTest, exactWitnessesDoNotReplaceFilteredCoverage) {
   }
 }
 
+TEST_F(KnnQueryTest, densePqBlockCountsBytesForEveryScoredCode) {
+  ForceIvfGuard routing;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(1, 2, 2), 4);
+  for (int i = 0; i < 256; i++) {
+    int keep = i % 32 == 0 ? 0 : i == 1 ? 1 : 2;
+    h.index(flatdoc("id", std::to_string(i), "keep_i", (int64_t)keep,
+        "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  }
+  h.commit({"*"});
+
+  for (int minimum : {1, 2}) {
+    KnnQuery::Stats stats;
+    SearchOverridesGuard saved(KnnQuery::statsForTests);
+    KnnQuery::statsForTests = &stats;
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->topDocs("q");
+    configKnn(cur, "emb_v", {0, 0, 0, 0}, 5, 1, 256);
+    cur.filter(qb::range(cur.mr(), "keep_i", qb::valI64(cur.mr(), minimum), nullptr, nullptr, nullptr));
+    req->execute(false);
+    ASSERT_OK(req);
+    const auto& work = stats.work;
+    EXPECT_EQ(minimum == 1 ? 248 : 247, work.selectorPasses);
+    EXPECT_EQ(minimum == 1 ? 256 : 247, work.pqScores);
+    // One byte per PQ code and four floats per terminal read.
+    EXPECT_EQ(work.pqScores + (work.seedReads + work.remainingReads) * 16, work.scoreBytes);
+    std::vector<std::string> expected;
+    for (int i = minimum; i < minimum + 5; i++) expected.push_back(std::to_string(i));
+    EXPECT_EQ(expected, resultIds(*req));
+  }
+}
+
 TEST_F(KnnQueryTest, filteredBreadthProjectsFromEligibleYield) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
@@ -2458,7 +2532,9 @@ TEST_F(KnnQueryTest, filteredBreadthProjectsFromEligibleYield) {
         EXPECT_EQ(passed, stats.newListSelectorPasses.load());
         EXPECT_EQ(0, stats.depthEntries.load());
         EXPECT_EQ(interval ? passed : 0, stats.oneBitScores.load());
-        EXPECT_EQ(interval ? 0 : passed, stats.pqScores.load());
+        // Dense PQ blocks also score their few non-members in place.
+        if (interval) { EXPECT_EQ(0, stats.pqScores.load()); }
+        else { EXPECT_LE(passed, stats.pqScores.load()); EXPECT_LE(stats.pqScores.load(), visited); }
         if (!interval) { EXPECT_EQ((int64_t)pooled.size(), stats.terminalReads.load()); }
         if (nprobe == 0) {
           EXPECT_TRUE(passed + 1e-9 >= stats.targetExamined.load() || rounds.back().result.breadthExhausted);
@@ -2767,7 +2843,7 @@ TEST_F(KnnQueryTest, booleanNestedKnnPropagatesParallelism) {
 }
 
 // Unfiltered queries on a segment with deletes use the rank-space liveness
-// bitmap as the whole FAISS selector, built ONCE per liveDocs generation and
+// bitmap as their eligibility set, built once per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit
 // with new deletes must.  Results stay correct against the exact contract in
 // both generations (the bitmap IS the eligibility filtering here - a stale
@@ -2829,6 +2905,31 @@ TEST_F(KnnQueryTest, ivfDeletesUseCachedRankLiveBitmap) {
   runAndCheck("d41");
   int64_t builds3 = KnnQuery::rankLiveBitmapBuildsForTests.load(std::memory_order_relaxed);
   EXPECT_EQ(builds3, builds2 + 1) << "new liveGen must rebuild the bitmap";
+}
+
+TEST_F(KnnQueryTest, rankLiveBitmapIsChargedToLiveDocsMemory) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard guard(/*minTraining=*/16);
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(4, 2, 2), 4);
+  for (int i = 0; i < 4096; i++)
+    h.index(flatdoc("id", std::to_string(i), "emb_vs", std::vector<std::vector<float>>{
+        {(float)i + 1, 0, 0, 0}, {(float)i + 1.5f, 0, 0, 0}}));
+  h.commit({"*"});
+  h.deleteByIds({"40"}, UpdateMessage::COMMIT);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto before = liveDocsMemory.views.bytes.load();
+  auto builds = KnnQuery::rankLiveBitmapBuildsForTests.load();
+  auto* req = makeKnnReq(*luxirNode, "emb_vs", {0, 0, 0, 0}, 3);
+  req->execute();
+  ASSERT_OK(req);
+  req->done();
+  ASSERT_EQ(builds + 1, KnnQuery::rankLiveBitmapBuildsForTests.load());
+  // The 8192-vector rank bitmap owns 1024 bytes, charged as a live view.
+  auto charged = liveDocsMemory.views.bytes.load() - before;
+  EXPECT_GE(charged, 1024u);
+  EXPECT_LT(charged, 2048u);
 }
 
 TEST_F(KnnQueryTest, deleteCommitReleasesSupersededLiveDocs) {
@@ -3554,8 +3655,8 @@ TEST_F(KnnQueryTest, ivfPqMultiValuedDeletesClearAllRanks) {
 // Forces the widen loop past round 1 on an IVF segment so the seen-fold
 // fires: the pooled-hit set becomes per-segment eligible bitmaps (seeded
 // from the rank-live bitmap, so the deleted near-doc must STAY excluded on
-// deepen rounds) handed to FAISS as the NOT-pooled selector - depth rounds
-// then return only fresh hits.  A 40-vector doc hogs the small first-round
+// deepen rounds). The scanner probes these bitmaps so depth rounds return
+// only fresh hits.  A 40-vector doc hogs the small first-round
 // pool (refine_candidates=8 -> targetDocReq=8 docs, round 1 yields ~1);
 // the loop must still surface the runner-up docs and match exact.
 TEST_F(KnnQueryTest, ivfDeepenExcludesPooledAndDeleted) {
@@ -4218,13 +4319,8 @@ TEST_F(KnnQueryTest, filteredFlatWalkMatchesCosineOracle) {
           if (deletes && (doc == 13 || doc == 100)) continue;
           liveDocs += !vectors[doc].empty(); liveVectors += (int64_t)vectors[doc].size();
         }
-        if (multi && deletes) {
-          EXPECT_GE(unfiltered.eligibleDocs, liveDocs);
-          EXPECT_EQ(vr.numVectors(), unfiltered.eligibleVectors);
-        } else {
-          EXPECT_EQ(liveDocs, unfiltered.eligibleDocs);
-          EXPECT_EQ(liveVectors, unfiltered.eligibleVectors);
-        }
+        EXPECT_EQ(liveDocs, unfiltered.eligibleDocs);
+        EXPECT_EQ(multi && deletes ? vr.numVectors() : liveVectors, unfiltered.eligibleVectors);
         auto counts = KnnQuery::countEligible(vr, domain, seg.liveDocs(), seg.maxDoc());
         EXPECT_EQ((int64_t)expected.size(), counts.eligibleDocs);
         EXPECT_FALSE(counts.unfiltered);
@@ -4301,6 +4397,39 @@ TEST_F(KnnQueryTest, filteredFlatWorkIgnoresSurroundingColumn) {
   }
 }
 
+TEST_F(KnnQueryTest, filterMatchingEveryLiveDocRunsUnfiltered) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf;
+  SearchOverridesGuard saved(KnnQuery::statsForTests);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(8, 2, 2), 4);
+  for (int i = 0; i < 512; i++)
+    h.index(flatdoc("id", std::to_string(i), "all_s", "yes", "keep_s", i == 7 ? "no" : "yes",
+        "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  h.commit({"*"});
+  auto run = [&](std::string_view filter) {
+    KnnQuery::Stats stats;
+    KnnQuery::statsForTests = &stats;
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->topDocs("q");
+    configKnn(cur, "emb_v", {0, 0, 0, 0}, 5);
+    if (!filter.empty()) addMatchFilter(cur, filter, "yes");
+    req->execute(false);
+    EXPECT_OK(req);
+    KnnQuery::statsForTests = nullptr;
+    return std::tuple{resultIds(*req), stats.work.selectorNone, stats.work.selectorBitmap, stats.targetExamined.load()};
+  };
+  // Without deletes the full filter scans with no selector, like no filter.
+  auto unfiltered = run("");
+  EXPECT_GT(std::get<1>(unfiltered), 0);
+  EXPECT_EQ(unfiltered, run("all_s"));
+  // With deletes, a filter whose only misses are deleted is the live set.
+  h.deleteByIds({"7"}, UpdateMessage::COMMIT);
+  unfiltered = run("");
+  EXPECT_GT(std::get<2>(unfiltered), 0);
+  EXPECT_EQ(unfiltered, run("keep_s"));
+}
+
 TEST_F(KnnQueryTest, filteredFlatExcludesPooledDocumentRun) {
   class ExcludingEngine final : public VectorEngine {
     VectorEngine& inner;
@@ -4321,7 +4450,10 @@ TEST_F(KnnQueryTest, filteredFlatExcludesPooledDocumentRun) {
   h.indexAll({flatdoc("id", "a", "keep_s", "yes", "emb_vs",
                      std::vector<std::vector<float>>{{1, 0}, {0, 0}, {2, 0}}),
               flatdoc("id", "b", "keep_s", "yes", "emb_vs",
-                     std::vector<std::vector<float>>{{3, 0}})}, UpdateMessage::COMMIT);
+                     std::vector<std::vector<float>>{{3, 0}}),
+              // Excluded, so the filter is not the whole live set.
+              flatdoc("id", "c", "keep_s", "no", "emb_vs",
+                     std::vector<std::vector<float>>{{9, 0}})}, UpdateMessage::COMMIT);
   SearchOverridesGuard saved(KnnQuery::tuning.flatDomainDensityThreshold, KnnQuery::statsForTests);
   KnnQuery::tuning.flatDomainDensityThreshold = INFINITY;
   EngineWrapperGuard wrapper([](VectorEngine& engine) { return std::make_unique<ExcludingEngine>(engine); });
@@ -5144,6 +5276,43 @@ TEST_F(KnnQueryTest, completionRecoversUnpooledMaximumBeyondCandidateCap) {
   EXPECT_EQ(1, stats.switches.load());
 }
 
+TEST_F(KnnQueryTest, completionPricesFoldedMultiValuedEligibility) {
+  // Heavy docs hold 8 vectors, light docs 1: a bitset filter on heavy docs is
+  // estimated at the average multiplicity (4.5) until the round-one fold.
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  SearchOverridesGuard saved(KnnQuery::tuning.completion, KnnQuery::statsForTests);
+  KnnQuery::tuning.completion = KnnQuery::Completion::FORCE;
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(4, 2, 2), 4);
+  for (int i = 0; i < 4096; i++) {
+    bool heavy = i % 2 == 0;
+    std::vector<std::vector<float>> vectors;
+    for (int j = 0; j < (heavy ? 8 : 1); j++) vectors.push_back({(float)i + 1 + j * 0.01f, 0, 0, 0});
+    h.index(flatdoc("id", std::to_string(i), "heavy_s", heavy ? "yes" : "no", "emb_vs", vectors));
+  }
+  h.commit({"*"});
+  KnnQuery::Stats stats;
+  KnnQuery::statsForTests = &stats;
+  auto req = localReq(h.getSearchEngine());
+  req->collection("main").profile();
+  auto& cur = req->topDocs("q");
+  configKnn(cur, "emb_vs", {0, 0, 0, 0}, 3);
+  addMatchFilter(cur, "heavy_s", "yes");
+  req->execute(false);
+  ASSERT_OK(req);
+  const auto& piece = req->responses.back()->proto.profile->ops.at(0).pieces.at(0);
+  EXPECT_EQ(9216, profileNumber(piece, "eligible_vectors")); // Actual: 2048 * 8 = 16384.
+  EXPECT_EQ(16384 * 4, profileNumber(piece, "exact_dims")); // Completion scored the actual count.
+  auto planned = profileNumber(piece, "exact_cost");
+  ASSERT_TRUE(planned);
+  ASSERT_EQ(1u, stats.completions.size());
+  // Completion prices exact scoring at the folded count; only that term depends on it.
+  double perVector = 4 * KnnPlanner::Costs::ENCODING_DIM_COST[0][(size_t)VectorEncoding::F32]
+      * KnnQuery::tuning.plannerCosts.units[KnnPlanner::EXACT_DIM];
+  EXPECT_DOUBLE_EQ(*planned + (16384 - 9216) * perVector, stats.completions[0].exact);
+}
+
 TEST_F(KnnQueryTest, forcedCompletionMatchesExactAcrossSegments) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
@@ -5264,6 +5433,173 @@ TEST_F(KnnQueryTest, runtimeCompletionDistinguishesFarAndIndependentFilters) {
       EXPECT_TRUE(diagnosed);
     } else EXPECT_EQ(0, stats.switches.load()) << filter << nprobe;
   }
+}
+
+TEST_F(KnnQueryTest, deletedMultiValuedDocDoesNotCauseUnderfillWarning) {
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2);
+  for (std::string id : {"a", "b"})
+    h.index(flatdoc("id", id, "emb_vs", std::vector<std::vector<float>>{{1, 0}, {0, 1}}));
+  h.index(flatdoc("id", "c"));
+  h.commit({"*"});
+  h.deleteByIds({"b"}, UpdateMessage::COMMIT);
+
+  auto req = localReq(h.getSearchEngine());
+  configKnn(req->topDocs("q"), "emb_vs", {1, 0}, 2, 0, 0, true);
+  req->execute();
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"a"}), resultIds(*req));
+  EXPECT_TRUE(req->respWarnings().empty());
+}
+
+TEST_F(KnnQueryTest, explicitNprobeUnderfillWarns) {
+  // An explicit nprobe caps breadth, and the matching docs are outside the probed lists.
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(16, 4), 4);
+  for (int i = 0; i < 512; i++)
+    h.index(flatdoc("id", std::to_string(i), "far_s", i >= 460 ? "yes" : "no",
+        "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  h.commit({"*"});
+  auto req = localReq(h.getSearchEngine());
+  auto& cur = req->topDocs("q");
+  configKnn(cur, "emb_v", {0, 0, 0, 0}, 3, 1);
+  addMatchFilter(cur, "far_s", "yes");
+  req->execute(false);
+  ASSERT_OK(req);
+  EXPECT_EQ(0u, resultIds(*req).size()); // k=3; 52 docs match the filter.
+  const auto& warnings = req->responses.back()->proto.warnings;
+  ASSERT_EQ(1u, warnings.size());
+  EXPECT_EQ("knn_underfill", warnings[0].code);
+  EXPECT_EQ("field 'emb_v': returned 0 of k=3 docs; eligible_docs=52; nprobe_pinned=true", warnings[0].message);
+
+  auto scoped = localReq(h.getSearchEngine());
+  std::string knn = R"({"knn":{"field":"emb_v","query":[0,0,0,0],"k":3,"ivf":{"nprobe":1}}})";
+  parseQueryRequest(R"({"query":"far_s:yes","ops":{
+    "a":{"domain":{"filter":[)" + knn + R"(]},"top_docs":{"count_limit":-1}},
+    "b":{"domain":{"filter":[)" + knn + R"(,"far_s:yes"]},"top_docs":{"count_limit":-1}}}})",
+    scoped->rawRequest(), scoped->mr);
+  scoped->execute(1);
+  ASSERT_OK(scoped);
+  ASSERT_EQ(1u, scoped->respWarnings().size());
+  EXPECT_EQ(warnings[0].message, scoped->respWarnings()[0].message);
+}
+
+TEST_F(KnnQueryTest, readerStableFiltersReplayPrepareWarnings) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(16, 4), 4);
+  FilterCacheConfig config;
+  config.minSegmentDocs = 0;
+  config.admissionThreshold = 1;
+  auto cache = std::make_shared<FilterCache>(config);
+  h.getIndexWriter()->snapshots.readers.filterCache = cache;
+  for (int i = 0; i < 512; ++i)
+    h.index(flatdoc("id", std::to_string(i), "tag_s", "yes",
+        "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  h.commit({"*"});
+
+  auto run = [&](int k, bool countParent = false) {
+    auto req = localReq(h.getSearchEngine());
+    auto& top = req->topDocs("q").countLimit();
+    auto& mr = top.mr();
+    auto knn = qb::knn(mr, "emb_v", {0, 0, 0, 0}, k, 1);
+    if (countParent) {
+      top.limit(0).rawQuery() = qb::boolean(mr, {qb::match(mr, "tag_s", "yes")}, {}, {}, {knn});
+    } else {
+      top.allQuery().getScores().filter(knn);
+    }
+    req->execute(false);
+    EXPECT_OK(req);
+    std::vector<std::string> messages;
+    for (const auto& warning : req->respWarnings()) {
+      EXPECT_EQ("knn_underfill", warning.code);
+      messages.emplace_back(warning.message);
+    }
+    return messages;
+  };
+
+  auto warnings = run(256);
+  ASSERT_EQ(1u, warnings.size());
+  auto hits = cache->counters().readerStableHits;
+  auto prepares = KnnQuery::prepareCallsForTests.load();
+  EXPECT_EQ(warnings, run(256));
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  hits = cache->counters().readerStableHits;
+  auto inherited = localReq(h.getSearchEngine());
+  parseQueryRequest(R"({"query":"tag_s:yes","ops":{"a":{"domain":{"filter":[
+    {"knn":{"field":"emb_v","query":[0,0,0,0],"k":256,"ivf":{"nprobe":1}}}]},"top_docs":{}}}})",
+    inherited->rawRequest(), inherited->mr);
+  inherited->execute(1);
+  ASSERT_OK(inherited);
+  ASSERT_EQ(1u, inherited->respWarnings().size());
+  EXPECT_EQ(warnings[0], inherited->respWarnings()[0].message);
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+
+  // Build the parent from the resident child, then serve the parent's whole count.
+  auto before = cache->counters();
+  EXPECT_EQ(warnings, run(256, true));
+  EXPECT_GT(cache->counters().builds, before.builds);
+  EXPECT_GT(cache->counters().readerStableHits, before.readerStableHits);
+  hits = cache->counters().readerStableHits;
+  {
+    SkipStatsScope stats;
+    EXPECT_EQ(warnings, run(256, true));
+    EXPECT_EQ(1, SkipStats::cacheFirstMembershipWeightSkips);
+  }
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  EXPECT_EQ(prepares, KnnQuery::prepareCallsForTests.load());
+
+  EXPECT_TRUE(run(1).empty());
+  hits = cache->counters().readerStableHits;
+  EXPECT_TRUE(run(1).empty());
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+  EXPECT_NO_THROW(cache->validateForTest());
+}
+
+TEST_F(KnnQueryTest, pinnedNprobeIgnoresEarlierRankLivenessBuild) {
+  ForceIvfGuard routing;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(32, 2, 2), 4);
+  for (std::string segment : {"a", "b"}) {
+    int count = segment == "a" ? 256 : 32;
+    for (int i = 0; i < count; i++)
+      h.index(flatdoc("id", segment + std::to_string(i), "segment_s", segment,
+          "emb_vs", std::vector<std::vector<float>>{{(float)i + 1, 0, 0, 0}}));
+    if (segment == "b") {
+      std::vector<std::vector<float>> values;
+      for (int i = 0; i < 4096; i++) values.push_back({(float)i + 1, 0, 0, 0});
+      h.index(flatdoc("id", "heavy", "segment_s", segment, "emb_vs", values));
+    }
+    h.commit({"*"});
+  }
+  h.deleteByIds({"heavy"}, UpdateMessage::COMMIT);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+
+  auto search = [&](std::string_view segment) {
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->collection("main").profile().topDocs("q");
+    configKnn(cur, "emb_vs", {0, 0, 0, 0}, 100, 4);
+    cur.limit(-1);
+    addMatchFilter(cur, "segment_s", segment);
+    req->execute(reader, false);
+    EXPECT_OK(req);
+    std::optional<double> reference;
+    if (req->ok() && req->responses.back()->proto.profile) {
+      for (const auto& op : req->responses.back()->proto.profile->ops)
+        for (const auto& piece : op.pieces)
+          if (auto n = profileNumber(piece, "reference_nlist")) reference = n;
+    }
+    EXPECT_TRUE(reference.has_value());
+    return std::pair(resultIds(*req), reference);
+  };
+  auto cold = search("a");
+  EXPECT_FALSE(search("b").first.empty());
+  EXPECT_EQ(cold, search("a"));
 }
 
 TEST_F(KnnQueryTest, profileReportsInitialNprobeAndDistinctLists) {
@@ -5604,7 +5940,7 @@ TEST_F(KnnQueryTest, documentCompletionPreservesSatisfiedPool) {
   installMultiVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(16, 2, 2), 4);
   for (int s = 0; s < 2; s++) {
     for (int i = 0; i < 1024; i++) {
-      bool keep = s || i == 1023;
+      bool keep = s ? i > 0 : i == 1023; // Not every doc: segment 1 stays filtered.
       float value = !s && keep ? 10000 : (float)i * (s ? 1.5f : 1.0f);
       h.index(flatdoc("id", std::to_string(s * 1024 + i), "keep_s", keep ? "yes" : "no",
           "emb_vs", std::vector<std::vector<float>>(i == 1022 ? 2 : 1, {value, 0, 0, 0})));
@@ -5632,7 +5968,7 @@ TEST_F(KnnQueryTest, documentCompletionPreservesSatisfiedPool) {
       EXPECT_EQ(VectorSearchRound::COMPLETION, rounds.back().kind);
       EXPECT_EQ(0, rounds.back().result.work.physicalEntries);
       EXPECT_EQ(1, stats.segmentWork[1].ivfRounds);
-      EXPECT_EQ(0, stats.segmentWork[1].foldDocs); // All docs: the empty complement.
+      EXPECT_EQ(1, stats.segmentWork[1].foldDocs); // The one-doc complement.
       EXPECT_EQ(17, stats.segmentWork[1].foldWords); // One fold, no reopening.
     }
   }

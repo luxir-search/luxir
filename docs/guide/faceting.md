@@ -1183,8 +1183,10 @@ The scalar `missing` count has no bucket row for child operations.
 The owning list's filters are dropped unless `apply_parent_filters: true`
 is set. That option requires `domain.query`, even when its value is false.
 Its filters keep the routing established at the list's child branch.
-Without `domain.query`, `domain.filter` simply adds filters to the existing
-bucket documents and does not widen the domain.
+Without `domain.query`, each `domain.filter` clause sees the existing bucket
+documents. With a reset, each clause sees the reset scope narrowed by any
+reapplied parent filters. The local filters combine before `domain.query`
+runs.
 
 A query-facet bucket containing kNN is re-evaluated inside a child's reset
 scope, so the child can see a different window from the parent's counted

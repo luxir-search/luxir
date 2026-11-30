@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "gtest/gtest.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
@@ -97,8 +98,9 @@ IndexInfoHolder readIndexInfo(Directory& dir) {
 std::unique_ptr<faiss::Index> readFaissIndex(Directory& dir, std::string_view fname) {
   auto file = dir.openFile(fname);
   EXPECT_NE(file, nullptr);
-  auto hold = file->acquire({0, file->size()});
-  auto bytes = hold.bytes();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+  auto bytes = hold;
   faiss::VectorIOReader r;
   r.data.assign((const uint8_t*)bytes.data(), (const uint8_t*)bytes.data() + bytes.size());
   return std::unique_ptr<faiss::Index>(faiss::read_index(&r));
@@ -388,8 +390,9 @@ TEST_F(VectorIndexBuilderTest, ivfListsServeIdenticallyFromFsDirectoryMmap) {
     FSDirectory fsDir(tmp);
     auto src = shardDir.openFile(aux.files[0].name);
     ASSERT_NE(src, nullptr);
-    auto hold = src->acquire({0, src->size()});
-    auto bytes = hold.bytes();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*src, 0, src->size(), PartKind::CONTROL).whole());
+    auto bytes = hold;
     auto dst = fsDir.createFile(aux.files[0].name);
     OutputStream os;
     os.setFile(&*dst);
@@ -708,8 +711,9 @@ TEST_F(VectorIndexBuilderTest, rebuildWithoutReindex) {
   ASSERT_NE(desc, pin->files.end());
   {
     auto file = h.getIndexWriter()->snapshots.openFile(pin->id, firstFile);
-    auto hold = file->acquire({0, file->size()});
-    EXPECT_EQ(desc->xxh3, XXH3_64bits(hold.getData(), hold.getLength()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ(desc->xxh3, XXH3_64bits(hold.data(), hold.size()));
   }
   EXPECT_EQ(desc->size, h.getIndexWriter()->snapshots.stats().retainedBytes);
   h.getIndexWriter()->snapshots.testEvictOldest();

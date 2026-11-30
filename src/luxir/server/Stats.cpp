@@ -401,6 +401,13 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
         shardStats.index.pin_retained_bytes = pins.retainedBytes;
         shardStats.index.pin_idle_drops = pins.idleDrops;
         shardStats.index.pin_budget_drops = pins.budgetDrops;
+        auto freshness = shard->getReaderManager().freshnessStats();
+        if (freshness.policy.enabled()) {
+          shardStats.index.freshness = api::SnapshotFreshnessStats{
+              (uint64_t)freshness.policy.poll.count(), (uint64_t)freshness.policy.margin.count(),
+              (uint64_t)freshness.policy.retention.count(), freshness.observed, freshness.admissible,
+              freshness.ageMs, freshness.lagMs, freshness.observations, freshness.failures, freshness.rejections};
+        }
         auto& indexTotals = shardStats.index.totals;
         if (auto snapshot = shard->getReaderManager().snapshot()) {
           for (const auto& file : snapshot->files) indexTotals.committed_bytes += file.size;

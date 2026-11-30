@@ -70,8 +70,8 @@ TEST_F(CompoundFileTest, SmallAndEmptyCheckoutsUseFileZero) {
     EXPECT_EQ(0u, location.filenum());
     EXPECT_EQ(0u, location.offset() % MAX_ALIGN);
   }
-  EXPECT_EQ("first", std::string_view(core.slice(first).data(), first.bytes));
-  EXPECT_EQ("second", std::string_view(core.slice(second).data(), second.bytes));
+  EXPECT_EQ("first", std::string_view(core.slice(first, PartKind::CONTROL).data(), first.bytes));
+  EXPECT_EQ("second", std::string_view(core.slice(second, PartKind::CONTROL).data(), second.bytes));
 }
 
 TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
@@ -109,7 +109,7 @@ TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
   ASSERT_TRUE(writer.finish(&files));
   ASSERT_EQ(2u, files.size());
   SegmentCore core(dir, 1, 1);
-  auto bytes = core.slice(spill);
+  auto bytes = core.slice(spill, PartKind::CONTROL);
   std::string_view contents(bytes.data(), bytes.size());
   EXPECT_EQ(payload, contents.substr(0, payload.size()));
   EXPECT_EQ("yz", contents.substr(payload.size()));
@@ -140,8 +140,8 @@ TEST_F(CompoundFileTest, FinishedSpillsAreReused) {
   ASSERT_TRUE(writer.finish(&files));
   EXPECT_EQ(2u, files.size());
   SegmentCore core(dir, 1, 1);
-  EXPECT_EQ('x', core.slice(first).front());
-  EXPECT_EQ(payload, std::string_view(core.slice(second).data(), second.bytes));
+  EXPECT_EQ('x', core.slice(first, PartKind::CONTROL).front());
+  EXPECT_EQ(payload, std::string_view(core.slice(second, PartKind::CONTROL).data(), second.bytes));
 }
 
 TEST_F(CompoundFileTest, BusySpillsGetNewFilesAndShortestFinishedFileIsReused) {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 #include <iostream>
 
@@ -102,8 +103,9 @@ TEST_F(OutputStreamTest, randWrite) {
     EXPECT_EQ(f->digest(), XXH3_64bits(start, targetLen));
     auto input = dir.openFile("rdata");
     ASSERT_EQ(targetLen, input->size());
-    auto hold = input->acquire({0, input->size()});
-    auto data = hold.bytes();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    auto data = hold;
     ASSERT_EQ(targetLen, data.size());
     ASSERT_EQ(0, memcmp(start, data.data(), targetLen));
     dir.deleteFile("rdata");
@@ -130,8 +132,9 @@ TEST_F(OutputStreamTest, appendFileContinuesWriting) {
 
   auto input = dir.openFile("target");
   ASSERT_NE(nullptr, input);
-  auto hold = input->acquire({0, input->size()});
-  EXPECT_EQ(std::string("before") + middle + "after", std::string_view(hold.bytes()));
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+  EXPECT_EQ(std::string("before") + middle + "after", std::string_view(hold));
 }
 
 TEST_F(OutputStreamTest, sizedRamOutputTransfersItsAllocation) {
@@ -149,10 +152,11 @@ TEST_F(OutputStreamTest, sizedRamOutputTransfersItsAllocation) {
     dir->finishFile(*file); // Fits an exact-size limit only if there is no flatten copy.
     auto input = dir->openFile("data");
     {
-      auto hold = input->acquire({0, input->size()});
-      EXPECT_EQ(bytes, std::string_view(hold.bytes()));
+      OperationReadScope holdReads;
+      auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+      EXPECT_EQ(bytes, std::string_view(hold));
       if (size) {
-        EXPECT_EQ(buffer, hold.getData());
+        EXPECT_EQ(buffer, hold.data());
       }
     }
     EXPECT_EQ(XXH3_64bits(bytes.data(), bytes.size()), file->digest());

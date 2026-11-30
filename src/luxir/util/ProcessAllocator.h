@@ -114,5 +114,7 @@ void releaseFreeMemory();
 // Bytes allocated by the calling thread; nullopt without jemalloc or a sanitizer.
 // In sanitizer builds, first call before starting threads to install the hook.
 std::optional<uint64_t> threadAllocatedBytes();
+// Bytes freed by this thread, regardless of allocating thread; nullopt without jemalloc.
+std::optional<uint64_t> threadDeallocatedBytes();
 
 } // namespace luxir

@@ -162,10 +162,15 @@ TEST_F(JsonResponseTest, executionProfileShape) {
   op.name = "cats";
   op.pieces = {&piece, 1};
   luxir::api::SearchResponse resp;
-  resp.profile.emplace().ops = {&op, 1};
+  auto& profile = resp.profile.emplace();
+  profile.ops = {&op, 1};
+  profile.heap_bytes = 11;
+  profile.heap_peak_bytes = 29;
+  profile.pinned_bytes = 65536;
+  profile.pinned_peak_bytes = 131072;
 
   EXPECT_EQ(
-      R"({"profile":{"ops":[{"name":"cats","pieces":[{"kind":"segment","segment":2,"max_doc":11,"strategy":"hash","cardinality":64,"domain_size":1,"thread_id":123,"elapsed_us":7,"details":["all-docs domain, bulk column scan","want=hash, found=skinny"]}]}]}})",
+      R"({"profile":{"ops":[{"name":"cats","pieces":[{"kind":"segment","segment":2,"max_doc":11,"strategy":"hash","cardinality":64,"domain_size":1,"thread_id":123,"elapsed_us":7,"details":["all-docs domain, bulk column scan","want=hash, found=skinny"]}]}],"heap_bytes":11,"heap_peak_bytes":29,"pinned_bytes":65536,"pinned_peak_bytes":131072}})",
       renderSearchResponseBody(resp));
 }
 

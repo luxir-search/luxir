@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
 #include <chrono>
@@ -142,8 +143,9 @@ TEST_F(CommitSnapshotTest, slowTransferSurvivesDeletesAndMerge) {
   uint64_t bytes = 0;
   for (const auto& desc : pin->files) {
     auto file = w->snapshots.openFile(pin->id, desc.name);
-    auto hold = file->acquire({0, file->size()});
-    auto data = hold.bytes();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+    auto data = hold;
     EXPECT_EQ(desc.xxh3, XXH3_64bits(data.data(), data.size()));
     EXPECT_TRUE(w->snapshots.touch(pin->id, data.size()));
     bytes += desc.size;
@@ -160,8 +162,9 @@ TEST_F(CommitSnapshotTest, slowTransferSurvivesDeletesAndMerge) {
     bool current = std::ranges::find(w->snapshots.snapshot()->files, file) != w->snapshots.snapshot()->files.end();
     EXPECT_EQ(current, w->dir.openFile(file.name) != nullptr);
   }
-  auto hold = inFlight->acquire({0, inFlight->size()});
-  auto data = hold.bytes();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*inFlight, 0, inFlight->size(), PartKind::CONTROL).whole());
+  auto data = hold;
   EXPECT_EQ(names.front().xxh3, XXH3_64bits(data.data(), data.size()));
   expectValidInventory(w->dir, *readDurableIndexInfo(w->dir));
 }
@@ -190,8 +193,9 @@ TEST_F(CommitSnapshotTest, budgetCountsUniqueRetiredBytesAndEvictsOldest) {
   EXPECT_EQ(1u, w->snapshots.stats().pins);
   EXPECT_FALSE(w->snapshots.touch(first->id, 1));
   EXPECT_THROW(w->snapshots.openFile(second->id, desc.name), SnapshotExpiredError);
-  auto hold = inFlight->acquire({0, inFlight->size()}); // eviction never interrupts an already-open file
-  auto data = hold.bytes();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*inFlight, 0, inFlight->size(), PartKind::CONTROL).whole()); // eviction never interrupts an already-open file
+  auto data = hold;
   EXPECT_EQ(desc.xxh3, XXH3_64bits(data.data(), data.size()));
   EXPECT_NE(nullptr, w->snapshots.openFile(current->id, current->files.front().name));
 }
@@ -260,8 +264,9 @@ TEST_F(CommitSnapshotTest, writerlessManagerInstallsExplicitSnapshots) {
   RAMDir follower;
   for (const auto& desc : pin->files) {
     auto input = w->snapshots.openFile(pin->id, desc.name);
-    auto hold = input->acquire({0, input->size()});
-    auto bytes = hold.bytes();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    auto bytes = hold;
     auto file = follower.createFile(desc.name);
     OutputStream out(file.get());
     out.write(bytes.data(), bytes.size());
@@ -302,8 +307,9 @@ TEST_F(CommitSnapshotTest, restartReclaimsFilesOfLostPins) {
     w->dir.listFiles(files);
     for (const auto& info : files) {
       auto input = w->dir.openFile(info.name);
-      auto hold = input->acquire({0, input->size()});
-      auto bytes = hold.bytes();
+      OperationReadScope holdReads;
+      auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+      auto bytes = hold;
       auto file = persisted.createFile(info.name);
       OutputStream out(file.get());
       out.write(bytes.data(), bytes.size());

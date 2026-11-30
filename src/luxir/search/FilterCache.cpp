@@ -127,16 +127,15 @@ FilterCache::SegmentValue::SegmentValue(std::unique_ptr<DocSet> docs,
 FilterCache::ReaderValue::ReaderValue(
     uint64_t readerVersion, std::span<const SegmentIdentity> identities,
     std::vector<std::unique_ptr<DocSet>> docs,
-    uint64_t buildCostNanos, bool claimedBuild)
-  : readerVersion_(readerVersion), charge(0),
+    uint64_t buildCostNanos, bool claimedBuild, std::vector<ExecutionWarning> warnings)
+  : readerVersion_(readerVersion), warnings(std::move(warnings)), charge(0),
     buildCostNanos(buildCostNanos), claimedBuild(claimedBuild) {
   if (identities.size() != docs.size()) {
     throw std::invalid_argument(
         "reader-stable DocSets must align with reader segments");
   }
   segments.reserve(docs.size());
-  charge = sizeof(ReaderValue)
-      + segments.capacity() * sizeof(ReaderValue::SegmentDocs);
+  charge = metadataBytes();
   for (size_t i = 0; i < docs.size(); i++) {
     if (docs[i] == nullptr) {
       throw std::invalid_argument("reader-stable DocSet must not be null");
@@ -146,6 +145,16 @@ FilterCache::ReaderValue::ReaderValue(
     segments.push_back({identities[i].segId, identities[i].maxDoc,
                         std::move(docs[i]), identities[i].space});
   }
+}
+
+size_t FilterCache::ReaderValue::metadataBytes() const {
+  size_t bytes = sizeof(ReaderValue) + segments.capacity() * sizeof(SegmentDocs)
+      + warnings.capacity() * sizeof(ExecutionWarning);
+  auto heapBytes = [](const std::string& s) {
+    return s.capacity() > std::string{}.capacity() ? s.capacity() + 1 : 0;
+  };
+  for (const auto& warning : warnings) bytes += heapBytes(warning.code) + heapBytes(warning.message);
+  return bytes;
 }
 
 DocSet* FilterCache::ReaderValue::docSet(
@@ -969,10 +978,9 @@ FilterCache::Use::offerRaw(size_t segmentOrd, std::unique_ptr<DocSet> raw,
 std::shared_ptr<const FilterCache::ReaderValue>
 FilterCache::Use::publishReaderStable(
     ReaderProbe& probe, std::vector<std::unique_ptr<DocSet>> liveExact,
-    uint64_t buildCostNanos) {
-  auto value = cache->publishReaderValue(
-      *this, probe, std::move(liveExact), buildCostNanos);
-  return value;
+    uint64_t buildCostNanos, std::vector<ExecutionWarning> warnings) {
+  return cache->publishReaderValue(*this, probe, std::move(liveExact),
+                                   buildCostNanos, std::move(warnings));
 }
 
 DocSet* FilterCache::Use::rawDocSet(size_t segmentOrd) {
@@ -1962,7 +1970,7 @@ std::shared_ptr<const FilterCache::ReaderValue>
 FilterCache::publishReaderValue(
     Use& use, ReaderProbe& probe,
     std::vector<std::unique_ptr<DocSet>> liveExact,
-    uint64_t buildCostNanos) {
+    uint64_t buildCostNanos, std::vector<ExecutionWarning> warnings) {
   if (use.scope_ != FilterKeyScope::READER_STABLE) {
     counter.publishRejects.fetch_add(1, std::memory_order_relaxed);
     throw std::logic_error(
@@ -1974,7 +1982,7 @@ FilterCache::publishReaderValue(
   }
   auto mutableLocal = std::shared_ptr<ReaderValue>(new ReaderValue(
       use.readerVersion, use.readerSegments, std::move(liveExact),
-      buildCostNanos, probe.ownsClaim));
+      buildCostNanos, probe.ownsClaim, std::move(warnings)));
   std::shared_ptr<const ReaderValue> local = mutableLocal;
   auto localEntry = probe.entry;
   bool inserted = false;
@@ -2781,9 +2789,7 @@ void FilterCache::validateForTest() {
           throw std::logic_error(
               "FilterCache validation: reader-stable segment count mismatch");
         }
-        size_t expectedReaderCharge = sizeof(ReaderValue)
-            + readerValue->segments.capacity()
-                * sizeof(ReaderValue::SegmentDocs);
+        size_t expectedReaderCharge = readerValue->metadataBytes();
         for (const auto& segment : readerValue->segments) {
           SegmentIdentity identity{segment.segId, segment.maxDoc, segment.space};
           if (segment.docs == nullptr || !isActive(*active, identity)) {

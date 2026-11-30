@@ -4,6 +4,7 @@
 #include "Collections.h"
 #include "luxir/reader/Postings.h"
 #include "Promotion.h"
+#include "ControlExecutor.h"
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/IdFilter.h"
 #include "luxir/schema/Schema.h"
@@ -107,8 +108,8 @@ void Collections::validate(const CollectionId& id) {
 }
 
 Collections::Collections(const LuxirConfig& config, std::string lifetime, CollectionEvents& events, IndexRamBudget& indexRamBudget,
-                         oneapi::tbb::task_arena& arena, std::shared_ptr<Metrics> metrics)
-    : metrics(std::move(metrics)), config(config), lifetime(std::move(lifetime)), events(events), indexRamBudget(indexRamBudget), arena(arena),
+                         oneapi::tbb::task_arena& arena, std::shared_ptr<Metrics> metrics, CommitSnapshotRegistry::Now now)
+    : now(std::move(now)), metrics(std::move(metrics)), config(config), lifetime(std::move(lifetime)), events(events), indexRamBudget(indexRamBudget), arena(arena),
       verifyOnOpen(config.store.verify_on_open == "full"), cacheDefaultBytes(config.queryCacheBytes) {
   if (!verifyOnOpen && config.store.verify_on_open != "none") throw std::invalid_argument("store.verify-on-open must be none or full");
   // Backend, then plugin layers (innermost first), then the core wrappers below.
@@ -139,11 +140,112 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
   if (!config.read_only && !factory->exclusive() && config.node.random) throw std::invalid_argument("shared storage requires a stable node.id; random UUID fallback is not allowed");
   if (config.store.retention_ms < -1 || config.store.retention_ms > INT64_MAX / 1000) throw std::invalid_argument("store.retention-ms is out of range");
   factory->retention = std::chrono::milliseconds(config.store.retention_ms < 0 ? (factory->exclusive() ? 0 : 300'000) : config.store.retention_ms);
+  if (factory->sharedReads()) {
+    auto retention = factory->retention.count();
+    auto poll = config.store.refresh_poll_ms == -1 ? std::min((int64_t)1000, retention / 4) : config.store.refresh_poll_ms;
+    auto margin = config.store.refresh_margin_ms == -1 ? retention / 2 : config.store.refresh_margin_ms;
+    if (poll <= 0 || poll >= margin || margin >= retention) {
+      throw std::invalid_argument("shared-store freshness requires 0 < store.refresh-poll-ms < store.refresh-margin-ms < store.retention-ms");
+    }
+    factory->freshness = {std::chrono::milliseconds(poll), std::chrono::milliseconds(margin), factory->retention};
+    LOG_INFO("shared-store freshness: poll_ms={} admission_margin_ms={} retention_ms={}", poll, margin, retention);
+  } else if (config.store.refresh_poll_ms != -1 || config.store.refresh_margin_ms != -1) {
+    throw std::invalid_argument("store.refresh-poll-ms and store.refresh-margin-ms require shared storage");
+  }
   TenantCatalog::initialize(*factory, !config.read_only);
   LOG_INFO("storage: {}", factory->describe());
 }
 
-Collections::~Collections() = default;
+Collections::~Collections() { stopRefresh(); }
+
+std::future<void> Collections::refreshSharedStorage(ControlExecutor& control) {
+  auto task = std::packaged_task<void()>([this] { refreshShared(); });
+  auto result = task.get_future();
+  control.enqueue([task = std::move(task)]() mutable { task(); });
+  return result;
+}
+
+void Collections::startRefresh(ControlExecutor& control, bool background) {
+  if (!factory->freshness.enabled()) return;
+  refreshSharedStorage(control).get();
+  if (!background || refreshThread.joinable()) return;
+  refreshThread = std::jthread([this, &control](std::stop_token stop) {
+    nameThisThread("luxir_refresh");
+    while (!stop.stop_requested()) {
+      {
+        std::unique_lock lock(refreshWaitMutex);
+        refreshWake.wait_for(lock, stop, factory->freshness.poll, [] { return false; });
+      }
+      if (stop.stop_requested()) break;
+      try { refreshSharedStorage(control).get(); }
+      catch (const std::exception& e) { LOG_WARN("Shared-store refresh failed: {}", e.what()); }
+    }
+  });
+}
+
+void Collections::stopRefresh() {
+  if (!refreshThread.joinable()) return;
+  refreshThread.request_stop();
+  refreshWake.notify_all();
+  refreshThread.join();
+}
+
+void Collections::refreshShared() {
+  if (!factory->freshness.enabled()) return;
+  std::lock_guard pass(refreshMutex);
+  std::set<CollectionId> names;
+  for (const auto& entry : entries()) names.insert(entry.id);
+  // Read-only nodes also discover new names. Writers still require explicit assignment/attach.
+  if (config.read_only) try {
+    for (const auto& name : TenantCatalog::collections(*factory)) names.insert(name);
+  } catch (const std::exception& e) { LOG_WARN("Shared-store catalog discovery failed: {}", e.what()); }
+  for (const auto& name : names) {
+    auto current = map.get(name);
+    try {
+      auto started = now();
+      auto& storage = catalog(name.tenant);
+      auto transition = storage.transition();
+      current = map.get(name);
+      auto selection = storage.find(name.name);
+      auto shard = current ? current->getShard() : nullptr;
+      if (!selection || selection->state != "active" || (!config.read_only && selection->node != config.node.id)) {
+        if (shard) shard->getReaderManager().close();
+        continue;
+      }
+      auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
+      bool replace = !previous || previous->id.incarnation != selection->id
+          || (config.read_only && shard->getReaderManager().isClosed());
+      if (replace && shard) shard->getReaderManager().close();
+      if (!config.read_only && replace) continue;
+      if (current && current->isFailed() && !replace) continue;
+      // The local transition lock serializes map changes, never authoritative remote writers.
+      auto next = replace ? openCollection(name, Role::READ_ONLY, selection) : current;
+      auto& registry = next->getShard()->getSnapshots();
+      auto selected = [&] {
+        auto confirmed = storage.find(name.name);
+        return confirmed && confirmed->state == "active" && confirmed->id == selection->id
+            && (config.read_only || confirmed->node == config.node.id) && map.get(name) == current;
+      };
+      if (!registry.refreshShared(started, selected, !config.read_only)) {
+        registry.readers.observationFailed();
+        continue;
+      }
+      if (replace) {
+        {
+          std::lock_guard policy(cachePolicyMutex);
+          applyCachePolicy(name, next);
+          bool installed = current ? map.replace(name, current, next) : map.insert(name, next);
+          if (!installed) continue;
+          listCollection(name, next);
+        }
+        events.registered(name, next, revision(name.tenant));
+      }
+    } catch (const std::exception& e) {
+      if (current && current->getShard()) current->getReaderManager().observationFailed();
+      LOG_WARN("Shared-store observation of '{}' failed: {}", name.label(), e.what());
+    }
+  }
+}
 
 void Collections::expireRetirements() {
   if (config.read_only) return;
@@ -346,6 +448,7 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
       FilterCacheConfig{.maxBytes = bytes}, CommitSnapshotRegistry::Clock::now, schemas, name.tenant,
       factory->retention);
   col->shard->getReaderManager().metrics = metrics;
+  if (factory->freshness.enabled()) col->shard->getReaderManager().enableFreshness(factory->freshness, now);
   const auto& policy = config.replication;
   col->shard->snapshots->setPolicy({std::chrono::milliseconds(policy.pin_idle_timeout_ms), policy.pin_retained_bytes});
   return col;
@@ -353,10 +456,22 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
 
 void Collections::observe(const CollectionId& name, Collection& collection) {
   // The registry belongs to this collection, so the hook never outlives it.
-  unused(name);
   collection.getShard()->getSnapshots().onChange = [&events = events, &collection]() noexcept {
     events.updated(collection.getId(), collection);
   };
+  if (factory->freshness.enabled()) {
+    auto started = now();
+    auto& registry = collection.getShard()->getSnapshots();
+    auto snapshot = registry.snapshot();
+    auto selected = [&] {
+      auto entry = catalog(name.tenant).find(name.name);
+      return entry && entry->state == "active" && entry->id == snapshot->id.incarnation
+          && (config.read_only || entry->node == config.node.id);
+    };
+    if (!registry.refreshShared(started, selected, collection.getShard()->getIndexWriter() != nullptr)) {
+      registry.readers.observationFailed();
+    }
+  }
 }
 
 std::string Collections::recoverWriter(const CollectionId& name, TenantCatalog& storage, const std::string& selected,

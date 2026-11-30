@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
+#include "test/BenchmarkReadIndex.h"
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -53,6 +55,7 @@ void addSegments(CollectionHelper& helper, int segments, int docsPerSegment, int
 }
 
 void BM_SegmentOpen(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int segments = (int)state.range(0);
   int fields = (int)state.range(1);
   bool nested = state.range(2) != 0;
@@ -93,6 +96,7 @@ void BM_SegmentOpen(benchmark::State& state) {
 }
 
 void BM_ReaderReopen(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int segments = (int)state.range(0);
   int docsPerSegment = unit_tests ? 2 : 32;
   LuxirConfig config;
@@ -123,12 +127,15 @@ void BM_ReaderReopen(benchmark::State& state) {
 }
 
 void BM_TermsEnumConstruct(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int docs = unit_tests ? 256 : 131072;
   LuxirNode node;
   CollectionHelper helper(node);
   ASSERT_NO_FATAL_FAILURE(addSegments(helper, 1, docs, 1));
   auto writer = helper.getIndexWriter();
-  auto reader = writer->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*writer);
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
   ASSERT_EQ(1u, reader->segments().size());
   auto& postings = reader->segments().front().postingsReader();
   auto* field = postings.fieldInfo("field0_w");
@@ -136,6 +143,7 @@ void BM_TermsEnumConstruct(benchmark::State& state) {
 
   MemPool pool;
   for (auto _ : state) {
+    BenchmarkReadRequest readRequest;
     MemPool::ScopeGuard rewind(pool);
     BenchTimer timer(state);
     TermsEnum terms(pool, postings, *field);

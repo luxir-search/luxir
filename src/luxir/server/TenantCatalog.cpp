@@ -48,7 +48,7 @@ TenantCatalog::TenantCatalog(DirectoryFactory& factory, std::string_view tenant,
 
 void TenantCatalog::initialize(DirectoryFactory& factory, bool writable) {
   auto root = factory.directory(authoritative, "");
-  auto marker = root->openFile("LAYOUT");
+  auto marker = root->readAll("LAYOUT");
   if (!marker) {
     auto children = factory.children(authoritative, "");
     if (!children.empty()) {
@@ -64,10 +64,9 @@ void TenantCatalog::initialize(DirectoryFactory& factory, bool writable) {
     if (!writable) throw ReadOnlyError(std::format("data directory {}: no LAYOUT marker and this node is read-only; "
         "start a writer once to create it", factory.describe()));
     root->publishFile("LAYOUT", std::as_bytes(std::span(layout)), Directory::PublishMode::CREATE_ONLY);
-    marker = root->openFile("LAYOUT");
+    marker = root->readAll("LAYOUT");
   }
-  auto hold = marker ? marker->acquire({0, marker->size()}) : HeldRange{};
-  std::string_view found(hold.bytes());
+  std::string_view found = marker ? std::string_view(*marker) : std::string_view();
   if (found != layout) {
     if (found.ends_with('\n')) found.remove_suffix(1);
     throw std::runtime_error(std::format("data directory {}: unsupported layout \"{}\" (this build reads \"{}\"); "

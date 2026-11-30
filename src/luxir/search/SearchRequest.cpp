@@ -117,6 +117,35 @@ void SearchRequest::recordPrunedSegment(ExecutionProfileRun*& run, IndexReader::
   piece.complete = true;
 }
 
+void SearchRequest::ReadPins::setLimit(uint64_t bytes) {
+  if (retained.load(std::memory_order_relaxed)) throw std::logic_error("set pin limit before acquiring reads");
+  limit = bytes;
+}
+
+void SearchRequest::ReadPins::charge(uint64_t bytes) {
+  auto current = retained.load(std::memory_order_relaxed);
+  uint64_t total;
+  do {
+    if (bytes > UINT64_MAX - current || (limit && (current > limit || bytes > limit - current))) {
+      throw ResourceExhaustedError(std::format(
+          "request pin limit exceeded: retained={} bytes, requested={} bytes, ceiling={} bytes (0 is unlimited)",
+          current, bytes, limit), "request_pin_limit_exceeded");
+    }
+    total = current + bytes;
+  } while (!retained.compare_exchange_weak(current, total, std::memory_order_relaxed));
+}
+
+void SearchRequest::ReadPins::release(uint64_t bytes) noexcept {
+  auto current = retained.load(std::memory_order_relaxed);
+  do {
+    assert(current >= bytes);
+    auto peak = highWater.load(std::memory_order_relaxed);
+    while (peak < current && !highWater.compare_exchange_weak(peak, current, std::memory_order_relaxed)) {}
+    // Publish this peak before its decrement; retry also captures charges racing the release.
+  } while (!retained.compare_exchange_weak(current, current - bytes,
+      std::memory_order_release, std::memory_order_relaxed));
+}
+
 SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
                              google::protobuf::Arena& arena,
                              std::chrono::steady_clock::time_point startTime)
@@ -130,7 +159,10 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
           .maxPostings = searchConfig.multiterm_max_postings,
       }),
       pruning(std::make_shared<QueryPruning>()),
-      proto(proto), arena(arena), dateMathNowEpochMillis(
+      proto(proto), arena(arena),
+      readPins(engine.requestPinBytes()),
+      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
+      dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),
       timeZone(resolveTimeZone(proto.time_zone)) {
