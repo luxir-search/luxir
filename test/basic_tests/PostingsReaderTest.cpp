@@ -565,4 +565,46 @@ TEST_F(FieldMetadataTest, namesStayFoundWhileTheTableGrows) {
   }
 }
 
+TEST_F(PostingsReaderTest, startPositionsClampsWideTermFreq) {
+  RAMDir dir;
+  MemPool pool;
+  PostingsWriter postings(dir, 0, 1, 2);
+  {
+    TextWriter writer(postings);
+    auto& field = postings.addField(SpaceOrdinal::ROOT, "f");
+    field.header.type = FieldType::TEXT;
+    field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+    writer.startField(field.space, field);
+    const std::array<uint8_t, 2> norms{1, 1};
+    writer.setNorms(TextNormsView(norms, nullptr));
+    TermRef term(pool, "wide");
+    writer.startTerm(term);
+    writer.startDoc(0);
+    writer.addPositionDelta(1);
+    writer.endDoc(0);
+    writer.startDoc(1);
+    writer.addPositionDelta(2);
+    for (int32_t i = 2; i < Postings::POSITIONS_BLOCK_SIZE; i++) writer.addPositionDelta(1);
+    // Only the first encoded block is needed to exercise the clamp at slot 1.
+    writer.addDoc(1, INT32_MAX);
+    writer.endTerm(term);
+    field.setPostings(writer.endField());
+    test::writeFieldPresence(postings, field, std::views::iota(0, 2));
+  }
+  test::writeUnversionedRuns(postings);
+  postings.finish();
+  SegmentCore core(dir, 0, 1);
+  auto& reader = core.rootReader();
+  TermsEnum terms(pool, reader, *reader.fieldInfo("f"));
+  ASSERT_TRUE(terms.seek("wide"));
+  DocsPosEnum docs(terms);
+  PosEnum positions(docs);
+  ASSERT_EQ(1, docs.advance(1));
+  ASSERT_EQ(INT32_MAX, docs.termFreq());
+  positions.startPositions();
+  auto first = positions.nextPositionDeltaSpan();
+  ASSERT_EQ(Postings::POSITIONS_BLOCK_SIZE - 1, first.size());
+  EXPECT_EQ(2, first.front());
+}
+
 } // end namespace
