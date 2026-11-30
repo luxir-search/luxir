@@ -15,7 +15,8 @@ namespace luxir {
 // do per doc. No score bound is consulted: this only removes the per-doc
 // virtual calls between the collector and the scorer. An ARRAY filter leads,
 // as it does in the pull collector, and its docs in the window are the
-// candidates. Otherwise the scorer leads and a BITSET filter is probed.
+// candidates. Otherwise the scorer leads, and a BITSET filter is probed
+// before a match is scored.
 class ScoreBlockBulkScorer final : public BulkScorer {
   static constexpr int32_t kWindowSize = DocsEnumMeta::L1_DOCS;
 
@@ -50,7 +51,7 @@ class ScoreBlockBulkScorer final : public BulkScorer {
     return scorer->applyToCandidates(outDocs.data(), outScores.data(), count, true);
   }
 
-  int32_t fillFromScorer(int32_t min, int32_t max, int32_t& end) {
+  int32_t fillFromScorer(DocSet* filter, int32_t min, int32_t max, int32_t& end) {
     int32_t doc = scorer->docId();
     if (doc < min) doc = scorer->advance(min);
     if (doc >= max) {
@@ -58,7 +59,10 @@ class ScoreBlockBulkScorer final : public BulkScorer {
       return 0;
     }
     end = max - doc > kWindowSize ? doc + kWindowSize : max;
-    return scorer->fillScoreBlock(outDocs.data(), outScores.data(), kWindowSize, end);
+    if (filter == nullptr) return scorer->fillScoreBlock(outDocs.data(), outScores.data(), kWindowSize, end);
+    skipCount(SkipStats::scoreBlockProbeWindows);
+    DocSetProbe accepted(filter);
+    return scorer->fillAcceptedScoreBlock(outDocs.data(), outScores.data(), kWindowSize, end, accepted);
   }
 
 public:
@@ -74,19 +78,14 @@ public:
     bool arrayLed = filter != nullptr && filter->type == DocSet::ARRAY;
     int32_t end;
     int32_t size = arrayLed ? fillFromArray(*(ArrDocSet*)filter, min, max, end)
-                            : fillFromScorer(min, max, end);
+                            : fillFromScorer(filter, min, max, end);
     // Without a floor every match is kept, even one whose score is NaN.
-    bool floor = minCompetitiveScore > std::numeric_limits<float>::lowest();
-    if (filter != nullptr && !arrayLed) skipCount(SkipStats::scoreBlockProbeWindows);
-    if (floor || (filter != nullptr && !arrayLed)) {
-      DocSetProbe accepted(arrayLed ? nullptr : filter);
+    if (minCompetitiveScore > std::numeric_limits<float>::lowest()) {
       int32_t write = 0;
       for (int32_t i = 0; i < size; i++) {
-        int32_t doc = outDocs[(size_t)i];
-        float score = outScores[(size_t)i];
-        if (accepted.get(doc) && (!floor || score >= minCompetitiveScore)) {
-          outDocs[(size_t)write] = doc;
-          outScores[(size_t)write] = score;
+        if (outScores[(size_t)i] >= minCompetitiveScore) {
+          outDocs[(size_t)write] = outDocs[(size_t)i];
+          outScores[(size_t)write] = outScores[(size_t)i];
           write++;
         }
       }

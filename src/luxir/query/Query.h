@@ -2088,6 +2088,27 @@ public:
       }
       return filled;
     }
+    /// fillScoreBlock emitting only the docs the probe accepts, up to count of
+    /// them. This default scores every match, then compacts; override it where
+    /// a match can be tested before it is scored.
+    virtual int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count,
+                                           int32_t upTo, DocSetProbe& accepted) {
+      int32_t filled = 0;
+      int32_t n;
+      while (filled < count
+             && (n = fillScoreBlock(docs + filled, scores + filled, count - filled, upTo)) > 0) {
+        int32_t write = filled;
+        for (int32_t i = filled; i < filled + n; i++) {
+          if (accepted.get(docs[i])) {
+            docs[write] = docs[i];
+            scores[write] = scores[i];
+            write++;
+          }
+        }
+        filled = write;
+      }
+      return filled;
+    }
     /// OR this scorer's matches in [windowStart, windowEnd) into windowBits,
     /// bit i for doc windowStart + i; no bit at or past windowEnd - windowStart
     /// is set. Windows arrive forward only but need not be contiguous: a

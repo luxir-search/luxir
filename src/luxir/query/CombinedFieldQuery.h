@@ -318,8 +318,10 @@ public:
       return simScorer->score(freq, combinedNorm());
     }
 
-    LUXIR_NO_STACK_PROTECTOR
-    int32_t fillScoreBlock(int32_t* docs, float* scores, int32_t count, int32_t upTo) override {
+    // Accepted matches are batched and scored; rejected ones are only merged.
+    template<class Accept>
+    LUXIR_INLINE int32_t fillBatches(int32_t* docs, float* scores, int32_t count, int32_t upTo,
+                                     Accept&& accept) {
       assert(count >= 0);
       if (doc < 0) next();
       int32_t filled = 0;
@@ -328,15 +330,29 @@ public:
         int32_t limit = std::min(count - filled, BATCH);
         int32_t n = 0;
         while (n < limit && doc < upTo) {
-          docs[filled + n] = doc;
-          freqs[n] = freq;
-          n++;
+          if (accept(doc)) {
+            docs[filled + n] = doc;
+            freqs[n] = freq;
+            n++;
+          }
           nextExact();
         }
         scoreBatch(docs + filled, freqs, scores + filled, n);
         filled += n;
       }
       return filled;
+    }
+
+    LUXIR_NO_STACK_PROTECTOR
+    int32_t fillScoreBlock(int32_t* docs, float* scores, int32_t count, int32_t upTo) override {
+      return fillBatches(docs, scores, count, upTo, [](int32_t) { return true; });
+    }
+
+    LUXIR_NO_STACK_PROTECTOR
+    int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count, int32_t upTo,
+                                   DocSetProbe& accepted) override {
+      return fillBatches(docs, scores, count, upTo,
+                         [&accepted](int32_t target) LUXIR_INLINE { return accepted.get(target); });
     }
 
     LUXIR_NO_STACK_PROTECTOR

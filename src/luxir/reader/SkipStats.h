@@ -134,7 +134,7 @@ struct SkipStats {
   static inline int64_t minScoreBulkWindows = 0;
   static inline int64_t minScoreChecks = 0;
   // Score-block bulk windows whose candidates came from an ARRAY filter, and
-  // windows filled by the scorer, then probed against a BITSET filter.
+  // windows the scorer led, probing a BITSET filter before scoring.
   static inline int64_t scoreBlockArrayWindows = 0;
   static inline int64_t scoreBlockProbeWindows = 0;
   static inline int64_t countBulkFillCalls = 0;
