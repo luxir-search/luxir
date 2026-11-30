@@ -69,6 +69,10 @@ public:
   // The policy `spec` selects, or the default policy when it is null.
   std::unique_ptr<MergePolicy> make(const MergePolicySpec* spec, int32_t nodeMergeFactor) const;
 
+  // Builds and discards a policy using the built-in default merge factor.
+  // Throws the same exceptions as make.
+  void validate(std::string_view name, const ParamReader::Entries& params) const;
+
   bool contains(std::string_view name) const { return makers.contains(name); }
   // Sorted.
   std::vector<std::string> names() const;

@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <format>
 
-#include "luxir/plugin/Registries.h"
+#include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/index/TieredMergePolicy.h"
+#include "luxir/plugin/Plugin.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
@@ -108,9 +110,12 @@ TEST_F(MergePolicyPluginTest, badMergePolicyFailsTheSchemaRequest) {
   api::SchemaDef def;
   ASSERT_TRUE(api::read_json(def, R"({"merge_policy":{"name":"nope"}})", arena));
   EXPECT_THROW(Schema::fromProto(def), SchemaError);
+}
 
-  // A stored schema whose policy vanished still loads (the writer merges with
-  // the tiered policy); only new or changed settings are rejected.
+TEST_F(MergePolicyPluginTest, updateKeepsInheritedPolicyWithoutRecheck) {
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"merge_policy":{"name":"nope"}})", arena));
   std::vector<std::byte> bytes;
   ASSERT_TRUE(api::encode(def, bytes));
   api::SchemaInfo info;
@@ -120,6 +125,19 @@ TEST_F(MergePolicyPluginTest, badMergePolicyFailsTheSchemaRequest) {
   EXPECT_EQ(1u, warning.suppressed());
   ASSERT_NE(nullptr, loaded->mergePolicy);
   EXPECT_EQ("nope", loaded->mergePolicy->def.name);
+
+  CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_inherited");
+  helper.collection().setSchema(loaded);
+  api::SchemaDef update;
+  ASSERT_TRUE(api::read_json(update, R"({"fields":{"title":{"type":"string"}}})", arena));
+  auto next = helper.collection().updateSchema(update, api::SchemaRequest_::Mode::SET)->schema;
+  EXPECT_NE(nullptr, next->physical("title"));
+  EXPECT_EQ(loaded->mergePolicy, next->mergePolicy);
+
+  api::SchemaDef source;
+  next->toProto(&source, arena);
+  ASSERT_TRUE(source.merge_policy);
+  EXPECT_EQ("nope", source.merge_policy->name);
 }
 
 TEST(MergePolicyRegistryTest, validatesNamesAndFreezes) {

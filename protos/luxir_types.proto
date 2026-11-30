@@ -2828,11 +2828,12 @@ message SchemaDef {
   // the others.
   map<string, StoredResourceDef> stored_resources = 4;
 
-  // How the collection's segments merge: a policy registered under `name`
-  // (built in: "tiered"; plugins add others) and its params. Absent selects
-  // "tiered" with the node's --indexing.merge-factor. An unknown name or a
-  // bad param fails the schema request. mode=set replaces it only when the
-  // request names one; it applies to merge decisions from the next one on.
+  // Selects a registered merge policy and its params. The default is "tiered"
+  // with the node's --indexing.merge-factor. A request that supplies an unknown
+  // policy or invalid param fails. A mode=set update that omits merge_policy
+  // keeps it without re-checking it. Stored schemas with invalid policies load
+  // with a warning and use the default policy. Changes apply to subsequent
+  // merge decisions.
   MergePolicyDef merge_policy = 6;
 }
 

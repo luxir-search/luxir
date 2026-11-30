@@ -5,6 +5,7 @@
 #include "luxir/api/luxir_index.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <memory>
 #include <memory_resource>
 #include <map>
 #include <stdexcept>
@@ -15,9 +16,10 @@
 #include "FieldSignature.h"
 #include "SchemaBinding.h"
 #include "luxir/store/OutputStream.h"
-#include "luxir/index/MergePolicyRegistry.h"
 
 namespace luxir {
+
+class MergePolicySpec;
 
 // A user error in a schema definition (unknown parent, bad analyzer name,
 // reserved-field violation, ...): INVALID_REQUEST / invalid_schema.
@@ -72,8 +74,8 @@ public:
   std::string sourceDef_;     // serialized authored SchemaDef, before inheritance
   // Introduction generations for declared concrete and template representations.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
-  // The authored merge_policy, validated against MergePolicyRegistry; null
-  // selects the default policy. The writer builds its policy from it.
+  // The authored merge_policy selection. Null selects the default policy.
+  // The writer builds its policy from this spec.
   std::shared_ptr<const MergePolicySpec> mergePolicy;
 
 private:

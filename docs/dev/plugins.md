@@ -315,15 +315,17 @@ state creation/destruction order.
 ## Merge policies
 
 `Registries::mergePolicies` (`src/luxir/index/MergePolicyRegistry.h`) maps names to
-merge policy makers. `tiered` (`TieredMergePolicy`) is built in and is the default. A
-collection selects one in its schema, `"merge_policy": {"name": ..., "params": {...}}`;
-the schema request builds the policy once, so an unknown name or a param the maker
-refuses is an `invalid_schema` error. Each collection's writer builds its own instance
-and rebuilds it when the schema's `merge_policy` or the node merge factor changes.
+merge policy makers. `tiered` (`TieredMergePolicy`) is built in and is the default.
+A schema request that supplies `merge_policy` builds it once with the built-in
+default merge factor. An unknown name or a param the maker refuses is an
+`invalid_schema` error. A `mode=set` update that omits `merge_policy` keeps it
+without re-checking it. Stored schemas with invalid policies load with a warning
+and use the default policy. Each writer caches its policy instance by the
+schema's policy spec and the node merge factor.
 
-The maker receives a `MergePolicyContext`: `params` (a `ParamReader`; keys the maker
-does not read are refused afterwards) and `nodeMergeFactor` (the node's
-`--indexing.merge-factor`). It returns a `std::unique_ptr<MergePolicy>`.
+The maker receives a `MergePolicyContext` with `params` (a `ParamReader`) and
+`nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime). It returns
+a `std::unique_ptr<MergePolicy>`. The registry rejects any unread params.
 
 A policy (`src/luxir/index/MergePolicy.h`) implements one call:
 

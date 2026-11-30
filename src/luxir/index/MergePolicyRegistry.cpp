@@ -57,6 +57,10 @@ std::unique_ptr<MergePolicy> MergePolicyRegistry::make(const MergePolicySpec* sp
   return make(spec->def.name, spec->def.params, nodeMergeFactor);
 }
 
+void MergePolicyRegistry::validate(std::string_view name, const ParamReader::Entries& params) const {
+  make(name, params, TieredMergePolicy::DEFAULT_MERGE_FACTOR);
+}
+
 void registerBuiltinMergePolicies(MergePolicyRegistry& registry) {
   registry.add(std::string(TieredMergePolicy::NAME), [](const MergePolicyContext& ctx) {
     int64_t factor = ctx.params.getInt("merge_factor", ctx.nodeMergeFactor);

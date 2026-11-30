@@ -583,12 +583,12 @@ POST /collections/logs/_schema
 
 Plugins can register other policies, for example one that merges only
 segments with overlapping ranges on a timestamp or tenant field, so each
-segment covers a narrow range. An unknown name or an invalid param fails the
-schema request and lists what is valid. `mode=set` replaces `merge_policy`
-only when the request names one; a change applies to merge decisions from the
-next one on and does not rewrite existing segments. A collection whose stored
-schema names a policy the binary no longer has fails to load, like one naming
-an unknown analyzer.
+segment covers a narrow range. A request that supplies an unknown name or an
+invalid param fails and lists what is valid. A `mode=set` update that omits
+`merge_policy` keeps the collection's policy without re-checking it. Changes
+apply to subsequent merge decisions. If the binary no longer has a policy
+named in the stored schema, the collection loads with a warning and merges
+with the default policy.
 
 ## Text analysis
 
