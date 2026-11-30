@@ -3,9 +3,9 @@
 
 #include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
+#include <chrono>
 #include <filesystem>
 #include <future>
-#include <latch>
 #include <unistd.h>
 
 #include "CountingStorage.h"
@@ -673,6 +673,7 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
 
 TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   LuxirConfig config;
+  config.server.workers = 1;
   config.store.backend = "ram";
   config.store.layers = {"strict"};
   config.store.options = {{"strict", {{"whole_segment_files", "deny"}}}};
@@ -711,26 +712,34 @@ TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   expectReadsNoSize(first, 1, 4);
   auto second = liveFiles(2);
 
-  std::latch started(1), release(1);
-  Signal::listen("mergeStart", [&](void*, void*, void*) -> void* {
-    started.count_down();
-    release.wait();
-    return nullptr;
-  });
+  constexpr auto timeout = std::chrono::seconds(10);
   auto unlisten = scope_guard([] { Signal::unlisten("mergeStart"); });
-  auto merge = std::async(std::launch::async, [&] {
-    CollectionHelper::UpdateBuilder update;
-    return h.submit(update.commit(true, 1));
-  });
+  std::future<IndexResult> merge;
   std::vector<std::string> third;
-  {
-    auto releaseMerge = scope_guard([&] { release.count_down(); });
-    started.wait();
+  // A fatal assertion here releases the merge before the completion wait below.
+  auto deleteDuringMerge = [&] {
+    auto started = std::make_shared<std::promise<void>>();
+    auto mergeStarted = started->get_future();
+    // The waiting merge can run the delete on the same indexing worker.
+    auto release = node.getIndexArena().execute([] { return std::make_shared<Blocker>(); });
+    auto releaseMerge = scope_guard([&] { release->notify(); });
+    Signal::listen("mergeStart", [started, release](void*, void*, void*) -> void* {
+      started->set_value();
+      release->wait();
+      return nullptr;
+    });
+    merge = h.submitAsync([](auto& update) { update.commit(true, 1); });
+    ASSERT_EQ(std::future_status::ready, mergeStarted.wait_for(timeout)) << "merge did not start";
     // The third delete switches each 256-doc bitmap from sparse to dense.
-    ASSERT_TRUE(h.deleteByIds({"2", "258"}, UpdateMessage::COMMIT).success);
+    auto deletion = h.submitAsync([](auto& update) { update.remove("2").remove("258").commit(); });
+    ASSERT_EQ(std::future_status::ready, deletion.wait_for(timeout)) << "delete did not commit during merge";
+    ASSERT_TRUE(deletion.get().success);
     third = liveFiles(3);
-  }
+  };
+  deleteDuringMerge();
+  ASSERT_EQ(std::future_status::ready, merge.wait_for(timeout)) << "merge did not finish";
   ASSERT_TRUE(merge.get().success);
+  if (HasFatalFailure()) return;
   expectReadsNoSize(second, 2, 8);
   expectReadsNoSize(third, 1, 32);
   ASSERT_FALSE(writer->snapshots.readers.indexReader.load());
