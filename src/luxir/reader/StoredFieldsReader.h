@@ -49,7 +49,6 @@ namespace luxir {
 ///
 class StoredFieldsReader {
 private:
-  PostingsReader& postings;  // Supplies the raw dictionary bytes on request.
   const StoredFieldsMetadata* metadata;
   const field_parts::Stored* stored;  // Resource descriptor in the cached field record.
   const StoredDecompressionDictionary* dictionaryDecoder;
@@ -74,20 +73,19 @@ public:
 
   StoredFieldsReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
                      Access access = Access::DECOMPRESS)
-    : postings(reader), metadata(reader.openStoredMetadata(fieldInfo)),
+    : metadata(reader.openStoredMetadata(fieldInfo)),
       stored(metadata ? reader.fieldInfo(fieldInfo.ordinal)->stored() : nullptr),
       dictionaryDecoder(access == Access::DECOMPRESS && metadata
-          ? reader.openStoredDictionary(*stored, *metadata) : nullptr),
+          ? metadata->decompressionDictionary() : nullptr),
       maxdoc(fieldInfo.docsWithField)
   {
     assert(stored);
-    chunks = reader.core().slice(stored->chunks()).data();
+    chunks = reader.core().slice(stored->chunks(), PartKind::STORED).data();
 
     auto context = segmentReadContext(reader.core(), fieldInfo, stored->chunkOffsets.location.filenum());
     // The chunk index routes a doc to its chunk, so it is metadata.
-    firstDocCol = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, context.field, ReadClass::METADATA);
-    chunkOffsetCol = MonoReader(reader.core(), stored->chunkOffsets, (int64_t)stored->numChunks + 1, context.field,
-                                ReadClass::METADATA);
+    firstDocCol = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, PartKind::STORED_INDEX, context.field);
+    chunkOffsetCol = MonoReader(reader.core(), stored->chunkOffsets, (int64_t)stored->numChunks + 1, PartKind::STORED_INDEX, context.field);
     chunkOffsetCol.requireLast(stored->chunksBytes, context, "last chunk offset differs from the chunks length");
   }
 
@@ -255,8 +253,7 @@ public:
   // The trained ZSTD dictionary every chunk was compressed with, or empty.
   // The view stays valid for as long as the PostingsReader is alive.
   std::string_view dictionary() const {
-    auto slice = stored->dictionary();
-    return slice ? std::string_view(postings.core().slice(slice)) : std::string_view();
+    return metadata->dictionary();
   }
 
   // Every field name this resource holds, in segment-local field-id order.

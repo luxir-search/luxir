@@ -133,6 +133,10 @@ struct SkipStats {
   // checks are added once per window; pull checks count verifier calls.
   static inline int64_t minScoreBulkWindows = 0;
   static inline int64_t minScoreChecks = 0;
+  // Score-block bulk windows whose candidates came from an ARRAY filter, and
+  // windows the scorer led, probing a BITSET filter before scoring.
+  static inline int64_t scoreBlockArrayWindows = 0;
+  static inline int64_t scoreBlockProbeWindows = 0;
   static inline int64_t countBulkFillCalls = 0;
   static inline int64_t countBulkFillBlocks = 0;
   static inline int64_t countBulkFillDocs = 0;
@@ -501,6 +505,8 @@ struct SkipStats {
     mandOptBulkScalarFillFallbacks = 0;
     minScoreBulkWindows = 0;
     minScoreChecks = 0;
+    scoreBlockArrayWindows = 0;
+    scoreBlockProbeWindows = 0;
     countBulkFillCalls = 0;
     countBulkFillBlocks = 0;
     countBulkFillDocs = 0;

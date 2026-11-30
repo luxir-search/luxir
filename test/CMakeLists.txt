@@ -21,6 +21,8 @@ else()
 endif()
 option(LUXIR_TEST_BENCHMARKS "Compile the benchmarks (test/bench) into luxir_test"
        ${_luxir_bench_default})
+# The cache core's own test and benchmark are standalone programs (test/cache/standalone/build.sh).
+list(FILTER Test_SOURCES EXCLUDE REGEX "/cache/standalone/")
 # blas_lapack_test.cpp is a standalone program with its own main (below).
 list(FILTER Test_SOURCES EXCLUDE REGEX "/blas_lapack_test\\.cpp$")
 if(NOT LUXIR_TEST_BENCHMARKS)

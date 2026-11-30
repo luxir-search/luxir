@@ -1,0 +1,433 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+// Internal to the cache core: the engine behind RangeCache. Nothing outside store/cache includes this.
+//
+// The pin protocol. A chunk is ABSENT, LOADING, RESIDENT, RETIRED, FREEING or STALE. A pin is a
+// record {file, first chunk, last chunk} in a node of the asker's ledger, appended under the lock of
+// the ledger's pin group BEFORE the asker looks at the chunk states. The one reclaim coordinator moves
+// a batch of victims RESIDENT -> RETIRED, THEN reads how many nodes the node table holds, THEN reads
+// every one of them under its group lock. A victim some record covers goes back to RESIDENT; the rest
+// go RETIRED -> FREEING, are discarded, and only then become ABSENT and give their charge back. So an
+// asker whose record the scan missed appended it after the retirement and sees a state that is not
+// RESIDENT: it takes a RETIRED chunk back (the coordinator's move to FREEING then fails and the chunk
+// is kept) and reports a miss for anything else. Passes are serialized, which is what makes the
+// take-back safe. The retirement, the node count, a node's lock pointer and every state read are
+// sequentially consistent operations; the argument needs their single order.
+//
+// Lock order: reclaimMu, then filesMu. A file's loadMu, then a chunk group stripe. An account bucket,
+// then a pin group. A shard's pool lock is taken alone, or under selfMu when the engine is let go.
+// Account calls run under locks and must not call back into the core: PinAccount::charge under the
+// pin group's lock; a file's AllocationAccount under that file's loadMu, under filesMu or under
+// reclaimMu; and the engine's own AllocationAccount, which every piece of bookkeeping is reserved
+// from, under any of the core's locks. No lock is held across a source read, a completion callback or
+// PinAccount::release, nor across a test hook except those the hook points name.
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include "CacheOptions.h"
+#include "PinPath.h"
+
+namespace luxir::cache {
+
+inline constexpr uint32_t kShards = 64;
+inline constexpr uint32_t kStripes = 1024;
+inline constexpr uint32_t kBlockShift = 12;  // Chunks per populated-count block.
+
+class Engine;
+class FileImpl;
+struct Demand;
+
+// Allocated from the engine's pool of ledger blocks, which also counts it: the engine outlives every
+// ledger, whatever happens to the RangeCache object.
+class LedgerImpl final : public Ledger {
+public:
+  Engine* engine;
+  std::shared_ptr<LedgerImpl> parent;  // Outlives this ledger's adoption or release.
+  std::shared_ptr<PinAccount> account;
+  uint32_t shard = 0;     // The creating thread's shard: where its group and nodes are pooled.
+  ReadRole role;
+  bool released = false;  // Released, or adopted by a parent that now owns the nodes.
+  PinLedger pin;
+  LedgerImpl(Engine& engine, ReadRole role, std::shared_ptr<PinAccount> account) noexcept
+      : engine(&engine), account(std::move(account)), role(role) {}
+  ~LedgerImpl() override;  // Releases a ledger its owner forgot, so its pins do not stay forever.
+};
+
+// What one ledger block holds: a LedgerImpl and the control block of its shared_ptr. A shard keeps a
+// few for the requests its thread serves next; the rest are freed, since nothing else points at them.
+inline constexpr size_t kLedgerBlockBytes = (sizeof(LedgerImpl) + 64 + 63) & ~(size_t)63;
+inline constexpr uint32_t kPooledLedgers = 64;
+
+// One source read at a time for a run of chunks this fetch moved to LOADING: it publishes them
+// resident, or gives them back.
+struct Fetch {
+  FileImpl* file;
+  std::shared_ptr<FileState> handle;  // Keeps the file's cache state alive until the fetch is gone.
+  uint32_t first;
+  uint32_t count = 0;
+  uint32_t asked = 0;      // Chunks some ask wanted; the rest were merged across.
+  uint32_t retries = 0;
+  uint64_t done = 0;       // Bytes read so far: a source whose op limit is under a chunk needs several ops.
+  uint64_t issued = 0;     // Bytes of the op in flight.
+  bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
+  uint64_t metaBytes = 0;  // Reserved for this object, its place in the file's map and its waiters.
+  Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
+  std::vector<Demand*> waiters;   // Required slots that settle after this fetch. Under the file's loadMu.
+  Fetch(FileImpl& file, std::shared_ptr<FileState> handle, uint32_t first) noexcept
+      : file(&file), handle(std::move(handle)), first(first) {}
+};
+
+class alignas(64) FileImpl final : public FileState {
+public:
+  PinFile pin;  // Read by every pin; never written after open.
+
+  // Written by fills and evictions from here on, so a new cache line starts.
+  alignas(64) uint32_t* blockPopulated = nullptr;  // Populated chunks per block, for the clock hand.
+  std::atomic<uint64_t> populatedChunks = 0;       // Resident, retired or stale: what holds memory.
+  std::atomic<uint64_t> chargedBytes = 0;          // Data and per-file state charged for this file.
+  std::atomic<uint64_t> residentBytes = 0;         // Its share of the engine's resident count.
+  std::atomic<uint64_t> staleChunks = 0;           // Its share of the engine's stale count.
+
+  // Loading. All under loadMu.
+  std::mutex loadMu;
+  std::map<uint32_t, Fetch*> active;  // Fetches queued or in flight, by first chunk.
+  Fetch* queueHead = nullptr;
+  Fetch* queueTail = nullptr;
+  uint32_t inflight = 0;       // Ops issued and not completed.
+  bool hold = false;           // A queue-full retry waits for the next completion of this file.
+  std::exception_ptr expired;  // Set once the source proves the file gone: missing chunks stay missing.
+
+  // Fixed at open.
+  uint32_t concurrency = 1;
+  uint32_t readChunks = 1;     // Chunks one fetch may span.
+  uint64_t maxOpBytes = 0;     // The source's limit for one op when it is under a chunk; else zero.
+  uint64_t mapBytes = 0;
+  void* meta = nullptr;        // One allocation behind states, ages, summary and blockPopulated.
+  uint64_t metaBytes = 0;
+  bool metaMapped = false;
+  uint64_t stateCharge = 0;    // What open reserved for this object, its state and its identity.
+  ReadIdentity identity;
+  std::shared_ptr<ReadSource> source;
+  std::shared_ptr<AllocationAccount> account;
+
+  // Lifetime. Under the engine's filesMu unless said otherwise. The state is destroyed only under
+  // reclaimMu, when it is closing, no handle box is left and no ledger record names it.
+  std::weak_ptr<FileState> handle;     // What repeated opens share. Empty once the last handle is gone.
+  uint32_t handleGeneration = 0;       // Counts the handles made for this state: only the newest one's close marks it.
+  uint32_t boxes = 0;                  // Handle boxes made whose close has not yet counted itself out.
+  std::atomic<bool> closing = false;   // No handle is alive; ledger records may still name the file.
+  bool listed = false;                 // In the closed list. Under closingMu.
+  bool pinnedSeen = false;             // The last closing scan found a record naming the file. Under reclaimMu.
+  bool pinnedMark = false;             // The running closing scan found one. Under reclaimMu.
+  FileImpl* closeNext = nullptr;
+
+  FileImpl() = default;
+  ~FileImpl() override;
+  // What a file of this size needs for its state, before anything is allocated.
+  static uint64_t stateBytes(uint64_t size, uint32_t shift);
+  // Reserves the address range and the chunk state. Throws, leaving the destructor to clean up.
+  void reserve(const ReadIdentity& identity, uint64_t size, uint32_t shift);
+  Fetch* fetchAt(uint32_t chunk) noexcept;
+};
+
+struct Submission;
+
+// One required slot of a submit() call.
+struct Demand {
+  Submission* owner = nullptr;
+  uint32_t slot = 0;
+  std::shared_ptr<FileState> handle;  // Keeps the file's cache state alive until the slot settles.
+  FileImpl* file = nullptr;
+  uint64_t offset = 0;
+  uint64_t length = 0;
+  uint32_t first = 0;      // The protected chunks, slack included.
+  uint32_t last = 0;
+  Node* node = nullptr;    // Where the slot's pending record sits; null when it needs none.
+  uint32_t rec = 0;
+  bool promised = false;   // The record holds a promise of room in the parent's index.
+  bool attempted = false;  // The one reclaim attempt is spent. Planning thread only.
+  uint64_t observedPinned = 0;  // What that attempt's scan found pinned.
+  std::atomic<uint32_t> outstanding = 1;  // Fetches still awaited, plus one while submit() plans the slot.
+  SpinLock errorMu;
+  std::exception_ptr error;  // The first failure. Under errorMu until outstanding reaches zero.
+  Demand* deferred = nullptr;  // Slots that settled inside a pump wait here until the pump has returned.
+};
+
+// The required slots of one submit() call. Dies when the last slot has settled.
+struct Submission {
+  LedgerImpl* ledger = nullptr;
+  CacheDone done;
+  std::atomic<uint32_t> live = 0;  // Slots not yet settled, plus one while submit() runs.
+  uint64_t metaBytes = 0;          // Reserved for this object and its slots.
+  std::unique_ptr<Demand[]> demands;
+};
+
+struct PassResult {
+  uint64_t retiredBytes = 0;
+  uint64_t restoredBytes = 0;  // Found pinned, or taken back by an asker.
+  uint64_t freedBytes = 0;
+};
+
+// Where the independently created root ledgers of one pin account find the account's group. A bucket
+// is one cache line under its own lock, chosen by the account's address. An account is entered with
+// its first root and removed with its last, one of each per request, and an allocator hands a thread
+// the same few addresses again and again: a thread mostly comes back to lines no other thread writes.
+struct alignas(64) AccountBucket {
+  struct Entry {
+    PinAccount* account;  // Null: free.
+    Group* group;
+  };
+  static constexpr uint32_t kInline = 3;
+  SpinLock mu;
+  uint32_t moreCapacity = 0;  // Entries in `more`. Under mu, as all below.
+  Entry first[kInline] = {};
+  Entry* more = nullptr;      // Where further accounts of the bucket go. Kept until the engine dies.
+
+  Group* find(const PinAccount* account) const noexcept {
+    for (const Entry& entry : first) {
+      if (entry.account == account) return entry.group;
+    }
+    for (uint32_t i = 0; i < moreCapacity; ++i) {
+      if (more[i].account == account) return more[i].group;
+    }
+    return nullptr;
+  }
+  // The account is not present. Throws MetaFull when more room cannot be reserved.
+  void insert(PinAccount* account, Group* group, Budget& budget) {
+    for (Entry& entry : first) {
+      if (!entry.account) {
+        entry = Entry{account, group};
+        return;
+      }
+    }
+    for (uint32_t i = 0; i < moreCapacity; ++i) {
+      if (!more[i].account) {
+        more[i] = Entry{account, group};
+        return;
+      }
+    }
+    // The whole new array is reserved: the old one exists until its entries are copied.
+    uint32_t grown = moreCapacity ? moreCapacity * 2 : 4;
+    uint64_t bytes = (uint64_t)grown * sizeof(Entry);
+    if (!budget.tryReserveMeta(bytes)) throw MetaFull(bytes);
+    Entry* next = new (std::nothrow) Entry[grown]();
+    if (!next) {
+      budget.releaseMeta(bytes);
+      throw std::bad_alloc();
+    }
+    for (uint32_t i = 0; i < moreCapacity; ++i) next[i] = more[i];
+    next[moreCapacity] = Entry{account, group};
+    delete[] more;
+    budget.releaseMeta((uint64_t)moreCapacity * sizeof(Entry));
+    more = next;
+    moreCapacity = grown;
+  }
+  void erase(const PinAccount* account) noexcept {
+    for (Entry& entry : first) {
+      if (entry.account == account) {
+        entry = Entry{nullptr, nullptr};
+        return;
+      }
+    }
+    for (uint32_t i = 0; i < moreCapacity; ++i) {
+      if (more[i].account == account) {
+        more[i] = Entry{nullptr, nullptr};
+        return;
+      }
+    }
+  }
+};
+static_assert(sizeof(AccountBucket) == 64, "an account bucket is one cache line");
+inline constexpr uint32_t kAccountBucketBits = 11;
+
+class Engine {
+  struct alignas(64) Shard {
+    SpinLock mu;
+    std::atomic<Node*> freeNodes = nullptr;    // Pooled nodes. Changed under mu; peeked without it.
+    std::atomic<Group*> freeGroups = nullptr;  // Pooled groups, likewise.
+    std::atomic<uint32_t> lastDonor = 0;       // The shard that last had spare nodes when this one had none.
+    std::atomic<void*> freeLedgers = nullptr;  // Pooled ledger blocks, chained through their first word.
+    uint32_t pooledLedgers = 0;                // How many: at most kPooledLedgers. Under mu.
+    int64_t liveLedgers = 0;                   // Ledgers created here and not yet destroyed. Under mu.
+  };
+  struct alignas(16) Stripe : SpinLock {};
+  // Counters. Relaxed atomics: written on slow paths, read by stats().
+  struct Counters {
+    std::atomic<uint64_t> fetches = 0, fetchBytes = 0, fetchFailures = 0, fetchRetries = 0, joins = 0, gapBytes = 0;
+    std::atomic<uint64_t> advisoryDropped = 0, admissionAttempts = 0, admissionFailures = 0, rescues = 0;
+    std::atomic<uint64_t> passes = 0, passNs = 0, scanNs = 0, discardNs = 0, retiredChunks = 0, restoredChunks = 0;
+    std::atomic<uint64_t> discardedChunks = 0, discardFailures = 0, scannedNodes = 0, scannedRecords = 0;
+    std::atomic<uint64_t> files = 0, ledgerNodes = 0, ledgerGroups = 0, residentBytes = 0, staleChunks = 0;
+  };
+  // Stable tables that grow by whole blocks and are read without a lock: file id -> state, node id -> node.
+  static constexpr uint32_t kSlotBlockBits = 10;
+  static constexpr uint32_t kSlotBlocks = 1024;
+
+  CacheOptions opts;
+  uint32_t shift;
+  uint64_t pageBytes;
+  uint64_t fixedBytes = 0;  // Reserved at construction: this object, the stripes, the account buckets.
+  std::shared_ptr<AllocationAccount> metaAccount;
+
+  Budget budget;
+  std::atomic<uint64_t> loadingBytes = 0;
+
+  // Files.
+  alignas(64) std::mutex filesMu;
+  std::unordered_map<ReadIdentity, FileImpl*, ReadIdentityHash> byIdentity;  // Under filesMu.
+  std::atomic<std::atomic<FileImpl*>*> slotBlocks[kSlotBlocks];  // Blocks are never freed while the engine lives.
+  std::vector<uint32_t> freeSlots;       // Under filesMu.
+  std::atomic<uint32_t> slotCount = 0;   // File ids ever handed out.
+
+  // Ledgers.
+  Shard shards[kShards];
+  std::unique_ptr<AccountBucket[]> accounts;  // 1 << kAccountBucketBits of them.
+  std::unique_ptr<Stripe[]> stripes;     // Serialize summary bits against retirement, by file and chunk group.
+  std::mutex nodesMu;                    // Serializes additions to the two lists below.
+  NodeTable nodes;                       // Every record node, by id; its count is what a pass reads.
+  Group* allGroups = nullptr;            // Every group ever created, chained through allNext. Under nodesMu.
+  std::atomic<uint64_t> ledgerBlocks = 0;  // Ledger blocks that exist; all are pooled when the engine dies.
+
+  // Lifetime. Ledgers keep the engine alive without a reference count that every thread would write:
+  // the engine holds itself until the facade is gone and the shards count no ledger. Once the facade
+  // is gone, whoever may be the last user counts itself as leaving before its ledger stops counting,
+  // and the last of those to pass selfMu with no ledger left lets the engine go.
+  std::mutex selfMu;
+  std::shared_ptr<Engine> selfHold;      // Under selfMu.
+  std::atomic<bool> stopped = false;     // The facade is gone: no ledger is created any more.
+  std::atomic<uint32_t> leaving = 0;     // Callers on their way to letGo().
+
+  // Reclaim. Everything here is under reclaimMu unless it is atomic.
+  std::mutex reclaimMu;                  // The coordinator role: one pass or file teardown at a time.
+  // The running pass's victims, file id << 32 | chunk, sorted, and for each whether a record covers
+  // it. Two arrays of one capacity, replaced together and reserved in full before they are allocated.
+  std::unique_ptr<uint64_t[]> victims;
+  std::unique_ptr<uint8_t[]> covered;
+  size_t victimCount = 0;
+  size_t victimCapacity = 0;             // Victims a pass may hold.
+  uint64_t passBufferBytes = 0;          // Reserved for the two arrays: what they hold now.
+  uint32_t handSlot = 0;                 // The clock hand.
+  uint32_t handChunk = 0;
+  std::mutex closingMu;
+  FileImpl* closedHead = nullptr;        // Files without handles, not yet destroyed. Under closingMu.
+  std::atomic<uint32_t> closedFiles = 0;
+  std::atomic<uint32_t> stateWaiters = 0;  // Threads waiting for a FREEING chunk's outcome.
+  std::atomic<uint32_t> freeSeq = 0;       // Bumped when FREEING chunks change state while someone waits.
+  bool background = false;                 // A coordinator thread keeps the reserve.
+  std::thread reclaimer;
+  std::atomic<uint32_t> kick = 0;
+  std::atomic<bool> sleeping = false;
+  std::atomic<bool> stopping = false;
+
+  Counters counters;
+
+  // Budget and admission.
+  bool reserve(FileImpl& file, uint64_t bytes) noexcept;
+  void unreserve(FileImpl& file, uint64_t bytes) noexcept;
+  void reserveMeta(uint64_t bytes);  // With the one reclaim attempt; throws CacheFullError.
+  void maybeKick() noexcept;
+  PassResult reclaimFor(uint64_t needed) noexcept;
+  [[noreturn]] void throwFull(uint64_t needed, uint64_t observedPinned, bool scanned);
+
+  // Files.
+  FileImpl* fileAt(uint32_t id) const noexcept;
+  std::shared_ptr<FileState> makeHandle(const std::shared_ptr<Engine>& self, FileImpl* file, uint32_t generation);
+  Stripe& stripe(const FileImpl& file, uint32_t group) noexcept {
+    return stripes[(file.pin.id * 0x9E3779B1u + group) & (kStripes - 1)];
+  }
+  void setSummaryLocked(FileImpl& file, uint32_t group) noexcept;
+  void publish(FileImpl& file, uint32_t first, uint32_t end) noexcept;
+  bool discard(FileImpl& file, uint32_t first, uint32_t count) noexcept;
+  void depopulate(FileImpl& file, uint32_t first, uint32_t count) noexcept;
+  void destroyFile(FileImpl* file) noexcept;
+  void drainClosedLocked(bool all) noexcept;
+
+  // Ledgers.
+  static uint32_t threadShard() noexcept;
+  Node* acquireNode(uint32_t home);
+  void recycleNode(Node* node, uint32_t home) noexcept;
+  Group* acquireGroupLocked(Shard& shard) noexcept;
+  Group* acquireGroup(uint32_t home);
+  void recycleGroupLocked(Shard& shard, Group* group) noexcept;
+  void appendPending(LedgerImpl& ledger, Demand& demand);
+  void dropPending(LedgerImpl& ledger, Demand& demand) noexcept;
+  void prepareLedger(LedgerImpl& ledger);
+  void absorbLocked(LedgerImpl& into, Group& group, Node* node, uint32_t slot) noexcept;
+  std::optional<ReadView> pinSlow(LedgerImpl& ledger, FileImpl& file, const ReadExtent& extent);
+
+  // Loading.
+  struct Plan;
+  void planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
+               Demand* demand, const std::shared_ptr<FileState>& handle);
+  void pump(FileImpl& file) noexcept;
+  void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
+  void deleteFetch(Fetch* fetch) noexcept;
+  static void failDemand(Demand& demand, std::exception_ptr error) noexcept;
+  void demandDone(Demand& demand, std::exception_ptr error) noexcept;
+  void settle(Demand& demand) noexcept;
+  void waitFreeing(const uint64_t* states, uint32_t chunk) noexcept;
+  void wakeFreeing() noexcept;
+
+  // Reclaim.
+  PassResult pass(uint64_t targetBytes, bool force) noexcept;
+  void selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& bytes, uint64_t& freed) noexcept;
+  template <class Visit> void scanNode(Node* node, Visit&& visit) noexcept;
+  template <class Visit> void scanNodes(bool hooks, Visit&& visit) noexcept;
+  void reclaimLoop() noexcept;
+  void growPassBuffers(size_t want) noexcept;  // Between passes. Leaves the buffers as they are when it cannot.
+  void hook(HookPoint point) { if (opts.testHook) opts.testHook(point); }
+
+public:
+  Engine(CacheOptions options, std::shared_ptr<AllocationAccount> metaAccount);
+  ~Engine();
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+  void arm(const std::shared_ptr<Engine>& self);  // After construction: lets ledgers keep the engine alive.
+  void stop() noexcept;                           // The facade is going: no new ledgers, no background thread.
+
+  std::shared_ptr<FileState> open(const std::shared_ptr<Engine>& self, const ReadIdentity& identity, uint64_t size,
+      std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account);
+  void closeFile(FileImpl* file, uint32_t generation) noexcept;  // The last handle of that generation is gone.
+  std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
+                                       std::shared_ptr<Ledger> parent);
+  // The seam's pin is the inline path, then whatever that left to the engine. Nothing else.
+  std::optional<ReadView> tryPin(LedgerImpl& ledger, FileImpl& file, const ReadExtent& extent) {
+    if (std::optional<ReadView> view = tryPinInline(ledger.pin, file.pin, extent)) return view;
+    return pinSlow(ledger, file, extent);
+  }
+  [[noreturn]] static void throwSizeMismatch();
+  void submit(LedgerImpl& ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
+              CacheDone done) noexcept;
+  void adopt(LedgerImpl& parent, LedgerImpl& round) noexcept;
+  void release(LedgerImpl& ledger) noexcept;
+  void forgetLedger(LedgerImpl& ledger) noexcept;  // From its destructor: gives back what it reserved.
+  void* newLedgerBlock();
+  // A ledger's block goes back to its pool: the last use of the engine on that ledger's behalf. Static,
+  // because it may be what lets the engine go.
+  static void ledgerGone(Engine* engine, void* block, uint32_t shard) noexcept;
+  static void letGo(Engine* engine) noexcept;
+  AccountBucket& bucketOf(const PinAccount* account) noexcept { return accounts[bucketIndex(account)]; }
+
+  CacheStats stats() const;
+  uint64_t reclaimNow(uint64_t targetBytes, bool force);
+  void settleClosed();
+  static size_t bucketIndex(const PinAccount* account) noexcept {
+    return (size_t)(((uintptr_t)account * 0x9E3779B97F4A7C15ull) >> (64 - kAccountBucketBits));
+  }
+  static size_t ledgerNodes(const LedgerImpl& ledger);
+  static size_t ledgerRecords(const LedgerImpl& ledger);
+};
+
+} // namespace luxir::cache

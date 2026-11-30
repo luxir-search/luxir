@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
@@ -26,11 +27,13 @@
 #include "luxir/search/IndexReader.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/store/Directory.h"
+#include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/StrictStorage.h"
 #include "test/LuxirTest.h"
 
 using namespace luxir;
@@ -172,9 +175,11 @@ TEST_F(StoredFieldsTest, storedOnlyStringWritesJustTheStoredResource) {
   auto file = Postings::getIndexFileName(Postings::segmentKey(1, 1), 0);
   auto indirect = input.openFile(file);
   auto original = direct.openFile(file);
-  auto indirectHold = indirect->acquire({0, indirect->size()});
-  auto originalHold = original->acquire({0, original->size()});
-  EXPECT_EQ(std::string_view(indirectHold.bytes()), std::string_view(originalHold.bytes()));
+  OperationReadScope indirectHoldReads;
+  auto indirectHold = indirectHoldReads.scope.pin(ReadPart(*indirect, 0, indirect->size(), PartKind::CONTROL).whole());
+  OperationReadScope originalHoldReads;
+  auto originalHold = originalHoldReads.scope.pin(ReadPart(*original, 0, original->size(), PartKind::CONTROL).whole());
+  EXPECT_EQ(std::string_view(indirectHold), std::string_view(originalHold));
   SegmentCore core(input, 1, 1);
   EXPECT_EQ(1, core.rootReader().numFields());
   EXPECT_EQ(nullptr, core.rootReader().fieldInfo("label"));
@@ -1549,6 +1554,44 @@ TEST_F(StoredFieldsTest, registryReopenUsesLargestLiveChunkRegionThenLowestId) {
   }
 }
 
+// A writer open picks the seed dictionary from catalog records and reads only
+// the winner's dictionary; plain adds afterwards read no old segment data.
+TEST_F(StoredFieldsTest, writerOpenReadsOnlyTheSeedDictionary) {
+  auto ram = std::make_shared<RAMDir>();
+  auto seed = std::make_shared<const StoredDictionary>(trainStoredDictionary());
+  {
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(*ram));
+    IndexWriter iw(snapshots, dictionarySchema());
+    ASSERT_TRUE(publishStoredDictionary(iw, "_stored_", DICT_FORMAT, seed));
+    addBodySegment(iw, 0, 8);
+    addBodySegment(iw, 8, 64);
+    addBodySegment(iw, 72, 8);
+    ASSERT_EQ(3u, snapshots.readers.getReader()->segments().size());
+  }
+  auto counters = std::make_shared<test::StrictStorageCounters>();
+  auto dir = std::make_shared<test::StrictDirectory>(ram, counters, test::StrictWholeFiles::DENY);
+  std::vector<Directory::FileInfo> old;
+  ram->listFiles(old);
+  auto dataParts = [&] {
+    size_t parts = 0;
+    for (const auto& file : old) {
+      if (!Manifest::segmentDataFile(file.name)) continue;
+      auto stats = counters->fileStats(file.name);
+      EXPECT_EQ(0u, stats.wholeFileAccesses) << file.name;
+      parts += stats.parts.size() - stats.metadataParts.size();
+    }
+    return parts;
+  };
+  CommitSnapshotRegistry snapshots(*dir);
+  IndexWriter iw(snapshots);
+  auto pin = iw.storedDictionaries.lookup("_stored_", DICT_FORMAT);
+  ASSERT_NE(nullptr, pin);
+  EXPECT_EQ(seed->bytes(), pin->bytes());
+  EXPECT_EQ(1u, dataParts());
+  addBodySegment(iw, 80, 8);
+  EXPECT_EQ(1u, dataParts());
+}
+
 TEST_F(StoredFieldsTest, pinnedDictionaryRoundTrip) {
   auto trained = trainStoredDictionary();
   ASSERT_FALSE(trained.empty());
@@ -1653,7 +1696,7 @@ TEST_F(StoredFieldsTest, corruptStoredNamesRejected) {
     const auto* record = postings.fieldInfo("_stored_");
     ASSERT_NE(nullptr, record);
     ASSERT_NE(nullptr, record->stored());
-    auto names = core.slice(record->stored()->names());
+    auto names = core.slice(record->stored()->names(), PartKind::STORED_INDEX);
     ASSERT_GT(names.size(), offset + 1);
     const_cast<char*>(names.data())[offset] = value;
     try {
@@ -1693,7 +1736,7 @@ TEST_F(StoredFieldsTest, storedMetadataCacheSharedAndAccounted) {
         start.arrive_and_wait();
         metadata[i] = postings.openStoredMetadata(*field);
         start.arrive_and_wait();
-        dictionaries[i] = postings.openStoredDictionary(*field->stored(), *metadata[i]);
+        dictionaries[i] = metadata[i]->decompressionDictionary();
       });
     }
     threads.clear();
@@ -1705,7 +1748,7 @@ TEST_F(StoredFieldsTest, storedMetadataCacheSharedAndAccounted) {
     EXPECT_EQ(1u, stats.entries);
     EXPECT_EQ(field->allocatedBytes(), stats.entryBytes);
     EXPECT_EQ(0u, stats.openedPages);
-    EXPECT_EQ(2u, stats.openedEntries);
+    EXPECT_EQ(3u, stats.openedEntries); // Names, dictionary backing, and prepared decoder.
     EXPECT_GT(stats.openedEntryBytes, metadata[0]->allocatedBytes() + dictionaries[0]->allocatedBytes());
     EXPECT_GT(stats.bytes, stats.entryBytes + stats.openedEntryBytes);
     EXPECT_EQ(before + stats.entryBytes, fieldMetadataMemory.entryBytes.load());

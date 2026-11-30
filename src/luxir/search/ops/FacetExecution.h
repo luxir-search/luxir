@@ -331,6 +331,7 @@ public:
             assert(bucket < blockSize);
             assert(domain.isDeliverable());
             assert(input.empty() || !input[segnum].get() || domain.get());
+            domain = canonicalLiveDomain(std::move(domain));
             if (retained && domain.ownsStorage()
                 && (input.empty() || domain.get() != input[segnum].get())) {
               domain = DomainVariantPlan::account(std::move(domain), tracker, "retained bucket inputs");
@@ -380,6 +381,7 @@ public:
         auto deliver = [&](size_t bucket, DomainHandle domain) {
           assert(bucket < blockSize);
           assert(domain.isDeliverable());
+          domain = canonicalLiveDomain(std::move(domain));
           if (first) open(bucket);
           if constexpr (!Structural) {
             for (size_t child = 0; child < children.size(); child++) {

@@ -7,6 +7,8 @@
 #include "luxir/api/padded_input.h"
 
 #include "SearchEngine.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/server/CommitWaits.h"
 #include "ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
@@ -14,11 +16,16 @@
 
 namespace luxir {
 
+SearchEngine::SearchEngine(LuxirNode& node) : node(node) {
+  if (auto* cache = node.collections().storage().find<CacheDirFactory>()) readPinLimit = cache->requestPinBytes();
+}
+
 const SearchConfig& SearchEngine::searchConfig() const {
   return node.getConfig().search;
 }
 
 RootOp* SearchEngine::prepare(SearchRequest& req) {
+  Signal::emit("searchPrepare", &req);
   if (!req.timeZone) throw RequestError(req.timeZoneError);
   if (req.maxParallel > 1 || req.maxParallel < -2) {
     throw RequestError(
@@ -28,8 +35,9 @@ RootOp* SearchEngine::prepare(SearchRequest& req) {
   getResources(req);
   req.lastResponse = SearchResponse::create(req, true);
 
-  ProtobufSearchParser parser(req);
-  return parser.parse();
+  auto* root = ProtobufSearchParser(req).parse();
+  req.materialize();
+  return root;
 }
 
 std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::string tenant) {
@@ -53,6 +61,7 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
   req->maxParallel = proto.max_parallel;
   req->tenant = std::move(tenant);
   req->resolvedFields = &notes;
+  ReadScopeBinding binding(&req->readScope);
   prepare(*req);
   return notes;
 }
@@ -60,6 +69,7 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
 Metrics& SearchEngine::metrics() const { return *node.metrics; }
 
 void SearchEngine::submitBody(SearchRequest& req) {
+  ReadScopeBinding binding(&req.readScope);
   MetricScope execution(*node.metrics, metricActivity(MetricStage::SEARCH_EXECUTION));
   LoadScope load(LoadKind::REQUEST);
   std::optional<FanoutCreditScope> credit;
@@ -69,9 +79,8 @@ void SearchEngine::submitBody(SearchRequest& req) {
   // Once execution is under way it is the engine's.  Throw sites that know
   // better say so with an ApiError, which classifies itself in either phase.
   ErrorKind fallback = ErrorKind::INVALID_REQUEST;
-  RootOp* root = nullptr;
   try {
-    root = prepare(req);
+    auto* root = prepare(req);
     root->init();
     std::unique_ptr<RootOp::Calc> calc(root->createCalculator(nullptr, -1));
     // The request owns the calculator tree: a flow-controlled emitter can
@@ -117,8 +126,8 @@ void SearchEngine::submitBody(SearchRequest& req) {
     req.setError(info);
   }
 
-  if (root != nullptr) {
-    for (auto& segment : req.reader->segments()) root->releaseSegmentState(segment);
+  if (req.logicalRoot != nullptr) {
+    for (auto& segment : req.reader->segments()) req.logicalRoot->releaseSegmentState(segment);
   }
 
   // Profile slots are written only by segment tasks. Materialize the shared
@@ -138,9 +147,10 @@ void SearchEngine::submitBody(SearchRequest& req) {
   // Send back the final response - or, if a flow-controlled emitter is still
   // paused with batches to produce, hand off: the last stream to end sends it.
   // Do not access req after this point as it may be asynchronously deleted.
-  // The request scope is stack-owned; emitters retain only configuration.
+  // The fan-out scope is stack-owned; the read scope belongs to the request.
   req.tg = nullptr;
   execution.finish();
+  binding.restore();
   req.bodyDone();
 }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
@@ -1349,8 +1350,9 @@ TEST_F(IndexWriterTest, requestBirthBlocksRejectCorruption) {
     stream.close();
     dir.finishFile(*file);
     auto input = dir.openFile("runs");
-    auto hold = input->acquire({0, input->size()});
-    auto bytes = hold.bytes();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::CONTROL).whole());
+    auto bytes = hold;
     std::vector<char> corrupt(bytes.begin(), bytes.end());
     auto* header = (VersionRunsHeader*)(corrupt.data() + trailerOff);
     if (directoryDamage) {
@@ -3480,9 +3482,7 @@ TEST_F(IndexWriterTest, recoverySkipsTornCandidatesAndChecksFallbackPresence) {
     uint64_t candidate = before->index_gen + 1;
     std::vector<char> corrupt;
     if (damage == 1) {
-      auto input = dir.openFile(Manifest::name(before->index_gen, before->writer_epoch));
-      auto hold = input->acquire({0, input->size()});
-      auto bytes = hold.bytes();
+      auto bytes = dir.readAll(Manifest::name(before->index_gen, before->writer_epoch)).value();
       corrupt.assign(bytes.begin(), bytes.end());
       corrupt.back() ^= 1;
     }

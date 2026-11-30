@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "bench/luxir_bench.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -59,6 +60,7 @@ static std::unique_ptr<CollectionHelper> groupFacetCorpus(bool scattered) {
 enum class CatalogKey { STRING, TUPLE, NUMERIC };
 static void groupFacetCase(benchmark::State& state, bool scattered,
                           int32_t shape, bool groups, bool parallel, CatalogKey key) {
+  luxir::test::TestReadScope reads;
   std::optional<SearchOverridesGuard<DistinctFacetStats*>> statsGuard;
   DistinctFacetStats stats;
   if (state.threads() == 1 && groups) {
@@ -123,6 +125,7 @@ static void groupFacetCase(benchmark::State& state, bool scattered,
 }
 
 static void BM_GroupFacetCatalog(benchmark::State& state, bool scattered, int32_t shape, bool groups) {
+  luxir::test::TestReadScope reads;
   groupFacetCase(state, scattered, shape, groups, false, CatalogKey::STRING);
 }
 
@@ -160,6 +163,7 @@ LUXIR_BENCHMARK_CAPTURE(BM_GroupFacetCatalog, scattered_brand_groups, true, 3, t
 // is a process-wide test override. The ordinary env-selected cases support 4.
 static void BM_GroupFacetReducerComparison(benchmark::State& state, bool scattered,
                                             int32_t shape, bool groups, DistinctFacetMode mode) {
+  luxir::test::TestReadScope reads;
   SearchOverridesGuard guard(forcedDistinctFacetMode);
   forcedDistinctFacetMode = mode;
   BM_GroupFacetCatalog(state, scattered, shape, groups);
@@ -205,6 +209,7 @@ static void BM_GroupFacetReducerComparison(benchmark::State& state, bool scatter
 // the bulk arm uses the same shared reader as the distinct bindings. Repeated
 // walks model one or five facet bindings, with the selective domain unchanged.
 static void BM_GroupIdentityRead(benchmark::State& state, bool narrow, int32_t walks, bool bulk) {
+  luxir::test::TestReadScope reads;
   auto helper = groupFacetCorpus(true);
   auto reader = helper->getIndexWriter()->snapshots.readers.getReader();
   CollapsePlan key(*reader, api::Collapse_::MissingPolicy::EXPAND, false);

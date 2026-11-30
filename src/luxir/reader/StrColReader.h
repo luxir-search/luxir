@@ -31,6 +31,7 @@ private:
   MonoReader endValueRanks;    // per-doc -> end value rank (multi-valued only)
   MonoReader endOffsetReader;  // per-value -> end byte offset (variable-size only)
   MonoReader owners;           // per-value rank -> owning docId (multi-valued reverse map; vectors only)
+  PartKind valueKind;
   bool arrayMode = false;
   int64_t values = 0;  // Number of values in the column.
   int32_t fixedSize = -1;                     // -1 for variable size, >= 0 for fixed size
@@ -38,11 +39,12 @@ private:
 public:
   StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : docs(reader, fieldInfo),
+        valueKind(fieldInfo.type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0),
         values(fieldInfo.numValues) {
     const auto* bytes = fieldInfo.bytesColumn();
     if (!bytes) missingColumn(fieldInfo, "bytes");
-    auto data = reader.core().slice(bytes->values);
+    auto data = reader.core().slice(bytes->values, valueKind);
     valuesData = data.data();
     valuesInput = reader.core().getFile(bytes->values.location.filenum());
     valuesFileOffset = (size_t)bytes->values.location.offset();
@@ -50,13 +52,15 @@ public:
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
     if (bytes->endOffsets) {
       auto context = segmentReadContext(reader.core(), fieldInfo, bytes->endOffsets.location.filenum());
-      endOffsetReader = MonoReader(reader.core(), bytes->endOffsets, values, context.field);
+      endOffsetReader = MonoReader(reader.core(), bytes->endOffsets, values, PartKind::COLUMN_INDEX, context.field);
       endOffsetReader.requireLast((int64_t)data.size(), context, "last end offset differs from the bytes column length");
     } else {
       fixedSize = fieldInfo.bytesStride();
     }
-    owners = MonoReader(reader.core(), fieldInfo.owners(), values, fieldInfo.name);
+    owners = MonoReader(reader.core(), fieldInfo.owners(), values, PartKind::COLUMN_INDEX, fieldInfo.name);
   }
+
+  PartKind valuesKind() const { return valueKind; }
 
   const DocsReader& docsReader() const noexcept {
     return docs;

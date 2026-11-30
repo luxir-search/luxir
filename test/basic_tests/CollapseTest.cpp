@@ -854,6 +854,22 @@ TEST_F(CollapseTest, memberPagingWireAndRendering) {
   }
 }
 
+TEST_F(CollapseTest, fullFiltersPreserveGroupMemberCounts) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_s", "x", "n_i", (int64_t)1),
+                               flatdoc("id", "b", "key_s", "x", "n_i", (int64_t)2)}, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard separate(disableTopDocsFilterFold);
+  disableTopDocsFilterFold = true;
+  auto req = localReq(helper.getSearchEngine());
+  ASSERT_TRUE(api::read_json(req->rawRequest(), R"({"collection":"main","filter":["key_s:x","n_i:>=1"],
+      "collapse":{"field":"key_s","get_count":true}})", req->mr));
+  req->execute(1);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto counts = req->docList()->groups->counts;
+  ASSERT_EQ(1u, counts.size());
+  EXPECT_EQ(2, counts[0]);
+}
+
 TEST_F(CollapseTest, countOnlyAndAlternateHeadsUseFinalizedFilters) {
   CollectionHelper helper;
   ASSERT_TRUE(helper.indexAll({
@@ -1005,6 +1021,37 @@ std::vector<GroupCard> groupCards(LocalReq& request) {
   }
   return cards;
 }
+}
+
+TEST_F(CollapseTest, identityRecoveryWithAbsentStringKey) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& key = schema.field("key_i");
+  key.type = api::FieldDef::FieldClass::INT;
+  key.index = api::FieldDef::IndexMode::RANGE;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_i", (int64_t)7),
+      flatdoc("id", "b", "key_i", (int64_t)7),
+      flatdoc("id", "c", "key_i", (int64_t)9)}, UpdateMessage::COMMIT).success);
+  constexpr auto collapse = R"json({"field":["key_s","key_i"],"missing":"group","ops":{
+    "members":{"domain":{"query":"*:*"},"top_docs":{"fields":["id"],"sort":"id asc","limit":-1}}
+  }})json";
+  auto memberIds = [](LocalReq& req) {
+    const auto& members = *groupOp(*req.docList()->groups, "members", 0).docList();
+    auto ids = std::get<api::ColStr>(members.columns.at("id").kind).v;
+    return std::vector(ids.begin(), ids.end());
+  };
+  SearchOverridesGuard strategy(collapseMemberStrategy);
+  collapseMemberStrategy = CollapseMemberStrategy::DOMAIN_WALK;
+  auto expected = run("main", "id:a", collapse);
+  ASSERT_TRUE(expected->ok()) << expected->errorMsg();
+  ASSERT_EQ((std::vector<std::string_view>{"a", "b"}), memberIds(*expected));
+
+  collapseMemberStrategy = CollapseMemberStrategy::AUTO;
+  auto actual = run("main", "id:a", collapse);
+  ASSERT_TRUE(actual->ok()) << actual->errorMsg();
+  EXPECT_EQ(rows(*expected, true), rows(*actual, true));
+  EXPECT_EQ(memberIds(*expected), memberIds(*actual));
 }
 
 TEST_F(CollapseTest, groupOpsMemberOracle) {

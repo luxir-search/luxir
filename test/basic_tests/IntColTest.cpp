@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/PostingsReader.h"
@@ -426,8 +427,9 @@ TEST_F(IntColTest, linearPackFormatCorners) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("numeric");
-    auto hold = in->acquire({0, in->size()});
-    InputStream input = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream input = InputStream(hold.data(), hold.data() + hold.size());
     IntColReader reader(input.ptr(data.columnLoc),
                         std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                         data.numValues);
@@ -562,8 +564,9 @@ TEST_F(IntColTest, leafVisitOrders) {
   out.close();
   dir.finishFile(*file);
   auto in = dir.openFile("numeric");
-  auto hold = in->acquire({0, in->size()});
-  InputStream input = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream input = InputStream(hold.data(), hold.data() + hold.size());
   IntColReader reader(input.ptr(data.columnLoc),
                       std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                       data.numValues);
@@ -627,8 +630,9 @@ TEST_F(IntColTest, valueSketchEstimates) {
     out.close();
     dir.finishFile(*file);
     auto in = dir.openFile("numeric");
-    auto hold = in->acquire({0, in->size()});
-    InputStream input = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream input = InputStream(hold.data(), hold.data() + hold.size());
     IntColReader reader(input.ptr(data.columnLoc),
                         std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                         data.numValues);
@@ -940,8 +944,9 @@ TEST_F(IntColTest, testMono) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("mono");
-    auto hold = in->acquire({0, in->size()});
-    InputStream is = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream is = InputStream(hold.data(), hold.data() + hold.size());
     MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
 
     ASSERT_EQ(data.numValues, r.numValues());
@@ -965,8 +970,9 @@ TEST_F(IntColTest, testMono) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("mono");
-    auto hold = in->acquire({0, in->size()});
-    InputStream is = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream is = InputStream(hold.data(), hold.data() + hold.size());
     //   MonoReader(InputStream& columnIS, int64_t loc, int64_t metaOff, int64_t nValues) : nValues(nValues)
 
     MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
@@ -1008,8 +1014,9 @@ TEST_F(IntColTest, testMonoRepeatedValues) {
   dir.finishFile(*file);
   
   auto in = dir.openFile("mono");
-  auto hold = in->acquire({0, in->size()});
-  InputStream is = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream is = InputStream(hold.data(), hold.data() + hold.size());
   MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
   
   ASSERT_EQ(data.numValues, r.numValues());
@@ -1041,8 +1048,9 @@ TEST_F(IntColTest, monoValuesAtSpansBlockBoundaries) {
   dir.finishFile(*file);
 
   auto in = dir.openFile("mono");
-  auto hold = in->acquire({0, in->size()});
-  InputStream input = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream input = InputStream(hold.data(), hold.data() + hold.size());
   MonoReader reader(input, data.columnLoc, data.columnMetaOff, data.numValues);
 
   EXPECT_EQ(reader.valuesAt(0),
@@ -1071,8 +1079,9 @@ TEST_F(IntColTest, monoFractionalSlope) {
   dir.finishFile(*file);
 
   auto in = dir.openFile("mono");
-  auto hold = in->acquire({0, in->size()});
-  InputStream input = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream input = InputStream(hold.data(), hold.data() + hold.size());
   NumBlockInfo info;
   memcpy(&info,
          input.ptr(data.columnLoc + data.columnMetaOff), sizeof(info));
@@ -1123,8 +1132,9 @@ TEST_F(IntColTest, testMonoBig) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("mono");
-    auto hold = in->acquire({0, in->size()});
-    InputStream is = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream is = InputStream(hold.data(), hold.data() + hold.size());
     MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
 
     // confirm stateless value retrieval

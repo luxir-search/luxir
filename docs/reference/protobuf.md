@@ -199,6 +199,7 @@ defaults and constraints are described in the comments and guides.
 - [`ShardCacheControl`](#message-luxir.shardcachecontrol)
 - [`ShardStats`](#message-luxir.shardstats)
 - [`SimpleQuery`](#message-luxir.simplequery)
+- [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats)
 - [`SortSpec`](#message-luxir.sortspec)
 - [`StatsRequest`](#message-luxir.statsrequest)
 - [`StatsResponse`](#message-luxir.statsresponse)
@@ -989,6 +990,10 @@ Execution details for instrumented operations. STRING/ID field facets provide pr
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.executionprofile.ops"></a>[`ops`](#field-luxir.executionprofile.ops) | 1 | [`ExecutionProfileOp`](#message-luxir.executionprofileop) | repeated |  |
+| <a id="field-luxir.executionprofile.heap_bytes"></a>[`heap_bytes`](#field-luxir.executionprofile.heap_bytes) | 2 | `uint64` | singular | Tracked execution memory still retained at the profile snapshot. |
+| <a id="field-luxir.executionprofile.heap_peak_bytes"></a>[`heap_peak_bytes`](#field-luxir.executionprofile.heap_peak_bytes) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.executionprofile.pinned_bytes"></a>[`pinned_bytes`](#field-luxir.executionprofile.pinned_bytes) | 4 | `uint64` | singular | Shared cache bytes retained by this request, separate from heap memory. |
+| <a id="field-luxir.executionprofile.pinned_peak_bytes"></a>[`pinned_peak_bytes`](#field-luxir.executionprofile.pinned_peak_bytes) | 5 | `uint64` | singular |  |
 
 <a id="message-luxir.executionprofileop"></a>
 
@@ -1097,8 +1102,8 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 | <a id="field-luxir.fielddef.defaults"></a>[`defaults`](#field-luxir.fielddef.defaults) | 14 | [`FieldDefaults`](#message-luxir.fielddefaults) | singular | default search and value representations |
 | <a id="field-luxir.fielddef.normalizer"></a>[`normalizer`](#field-luxir.fielddef.normalizer) | 15 | [`NormalizerDef`](#message-luxir.normalizerdef) | singular | whole-value STRING normalization |
 | <a id="field-luxir.fielddef.long_terms"></a>[`long_terms`](#field-luxir.fielddef.long_terms) | 16 | [`FieldDef.LongTerms`](#enum-luxir.fielddef.longterms) | optional | absent: inherit from parent, else hash128 |
-| <a id="field-luxir.fielddef.truncate_dims"></a>[`truncate_dims`](#field-luxir.fielddef.truncate_dims) | 19 | `int32` | optional | VECTOR only. Keep the first truncate\_dims components of every indexed and query vector, for Matryoshka (MRL) embeddings whose prefixes are usable embeddings. Requires dims (the full input dimension, which must be larger) and metric COSINE, which renormalizes the prefix; normalized=true is rejected. Inputs carry dims components, or truncate\_dims for a vector already truncated. The column, ANN overlays and kNN scoring use truncate\_dims. Unset inherits; 0 means no truncation. |
-| <a id="field-luxir.fielddef.encoding"></a>[`encoding`](#field-luxir.fielddef.encoding) | 20 | [`VectorEncoding`](#enum-luxir.vectorencoding) | optional | VECTOR only. Column storage encoding. Unset inherits, falling back to F32. F16 rejects elements with a magnitude above 65504. Applies to newly written segments; merges rewrite older segments in it. |
+| <a id="field-luxir.fielddef.truncate_dims"></a>[`truncate_dims`](#field-luxir.fielddef.truncate_dims) | 19 | `int32` | optional | VECTOR only. Keep the first truncate\_dims components of every indexed and query vector, for Matryoshka (MRL) embeddings whose prefixes are usable embeddings. Requires dims (the full input dimension, which must be larger) and metric COSINE, which renormalizes the prefix, or HAMMING, which needs a multiple of 8. normalized=true is rejected. Inputs carry dims components, or truncate\_dims for a vector already truncated. The column, ANN overlays and kNN scoring use truncate\_dims. Unset inherits. A value of 0 disables truncation. |
+| <a id="field-luxir.fielddef.encoding"></a>[`encoding`](#field-luxir.fielddef.encoding) | 20 | [`VectorEncoding`](#enum-luxir.vectorencoding) | optional | VECTOR only. Column storage encoding. Unset inherits, falling back to BIT for metric HAMMING and F32 otherwise. F16 rejects elements with a magnitude above 65504. Applies to newly written segments; merges rewrite older segments in it. Merges do not convert across the BIT boundary, and a schema change that makes a field resolve across it is rejected if a published segment holds values for the field on the other side. |
 | <a id="field-luxir.fielddef.ann"></a>[`ann`](#field-luxir.fielddef.ann) | 22 | [`VectorAnnDef`](#message-luxir.vectoranndef) | singular | VECTOR only: ANN overlay settings. Absent inherits the parent's whole definition (no per-property merge), else every VectorAnnDef default. |
 | <a id="field-luxir.fielddef.scale"></a>[`scale`](#field-luxir.fielddef.scale) | 25 | `int32` | optional | DECIMAL only, and required there: digits after the decimal point, 0 to 18. Excess fractional digits round half away from zero. |
 | <a id="field-luxir.fielddef.unit"></a>[`unit`](#field-luxir.fielddef.unit) | 24 | [`FieldDef.DateUnit`](#enum-luxir.fielddef.dateunit) | optional |  |
@@ -1164,8 +1169,8 @@ Cached field metadata payload, excluding allocator overhead and unused hash-tabl
 | <a id="field-luxir.fieldmetadatastats.opened_entry_bytes"></a>[`opened_entry_bytes`](#field-luxir.fieldmetadatastats.opened_entry_bytes) | 15 | `uint64` | singular |  |
 | <a id="field-luxir.fieldmetadatastats.names"></a>[`names`](#field-luxir.fieldmetadatastats.names) | 8 | `uint64` | singular |  |
 | <a id="field-luxir.fieldmetadatastats.name_bytes"></a>[`name_bytes`](#field-luxir.fieldmetadatastats.name_bytes) | 9 | `uint64` | singular |  |
-| <a id="field-luxir.fieldmetadatastats.live_views"></a>[`live_views`](#field-luxir.fieldmetadatastats.live_views) | 10 | `uint64` | singular |  |
-| <a id="field-luxir.fieldmetadatastats.live_view_bytes"></a>[`live_view_bytes`](#field-luxir.fieldmetadatastats.live_view_bytes) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.fieldmetadatastats.live_views"></a>[`live_views`](#field-luxir.fieldmetadatastats.live_views) | 10 | `uint64` | singular | Materialized child live-doc views and cached vector rank-liveness views, including views that borrow the live-doc words. |
+| <a id="field-luxir.fieldmetadatastats.live_view_bytes"></a>[`live_view_bytes`](#field-luxir.fieldmetadatastats.live_view_bytes) | 11 | `uint64` | singular | Heap bytes for view metadata and owned bitmaps. Borrowed bitmap words add no bytes. |
 
 <a id="message-luxir.fieldvariants"></a>
 
@@ -1523,6 +1528,7 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexstats.pin_retained_bytes"></a>[`pin_retained_bytes`](#field-luxir.indexstats.pin_retained_bytes) | 12 | `uint64` | singular | bytes whose only remaining owners are pins |
 | <a id="field-luxir.indexstats.pin_idle_drops"></a>[`pin_idle_drops`](#field-luxir.indexstats.pin_idle_drops) | 13 | `uint64` | singular |  |
 | <a id="field-luxir.indexstats.pin_budget_drops"></a>[`pin_budget_drops`](#field-luxir.indexstats.pin_budget_drops) | 14 | `uint64` | singular |  |
+| <a id="field-luxir.indexstats.freshness"></a>[`freshness`](#field-luxir.indexstats.freshness) | 20 | [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats) | singular | shared stores only |
 | <a id="field-luxir.indexstats.inverters_busy"></a>[`inverters_busy`](#field-luxir.indexstats.inverters_busy) | 15 | `uint64` | singular | Writer only: indexing inverters by state. |
 | <a id="field-luxir.indexstats.inverters_idle"></a>[`inverters_idle`](#field-luxir.indexstats.inverters_idle) | 16 | `uint64` | singular |  |
 | <a id="field-luxir.indexstats.inverters_flushing"></a>[`inverters_flushing`](#field-luxir.indexstats.inverters_flushing) | 17 | `uint64` | singular |  |
@@ -1567,7 +1573,7 @@ Nearest-neighbor query against a searchable vector field. Search is exact when n
 | <a id="field-luxir.knnquery.refine_candidates"></a>[`refine_candidates`](#field-luxir.knnquery.refine_candidates) | 5 | `int32` | singular | Candidate-document pool size for full-precision rescoring of ANN results, in both units. Group search caps the number of candidates per group so repeated keys cannot consume the whole pool. Clamped up to k; 0 selects an adaptive default. Larger pools can improve recall at a cost in memory and latency. Fewer candidates may be available. |
 | <a id="field-luxir.knnquery.ivf"></a>[`ivf`](#field-luxir.knnquery.ivf) | 6 | [`KnnQuery.Ivf`](#message-luxir.knnquery.ivf) | singular | ignored for exact search and segments without an IVF index |
 | <a id="field-luxir.knnquery.unit"></a>[`unit`](#field-luxir.knnquery.unit) | 7 | `string` | singular | docs (default): k counts documents. groups: k counts nearest groups under the enclosing top\_docs collapse key and missing policy; requires collapse. The match set contains one best scored witness per selected group. |
-| <a id="field-luxir.knnquery.similarity"></a>[`similarity`](#field-luxir.knnquery.similarity) | 8 | `float` | optional | Minimum vector similarity for a hit, in the metric's own space (not the transformed score): for l2 the maximum L2 distance (not squared), for ip the minimum dot product, for cosine the minimum cosine similarity. Hits beyond it are dropped from the k nearest, so fewer than k may match. Compared before any enclosing boost. Must be finite; l2 requires &gt;= 0. |
+| <a id="field-luxir.knnquery.similarity"></a>[`similarity`](#field-luxir.knnquery.similarity) | 8 | `float` | optional | Threshold for the k nearest hits, applied before any enclosing boost. For l2, the maximum unsquared L2 distance. For ip, the minimum dot product. For cosine, the minimum cosine similarity. For hamming, the minimum score (1 - hamming distance / dims). The threshold must be finite, and l2 requires a nonnegative value. Fewer than k hits may match. |
 
 <a id="message-luxir.knnquery.ivf"></a>
 
@@ -2482,6 +2488,27 @@ Forgiving end-user query for raw search-box input. Malformed query text degrades
 | <a id="field-luxir.simplequery.min_match"></a>[`min_match`](#field-luxir.simplequery.min_match) | 4 | `int32` | singular | Minimum number of top-level optional clauses that must match (mirrors BooleanQuery.min\_match). Silently inapplicable when the parsed top level cannot honor it (a single clause, required clauses from + or the AND operator). |
 | <a id="field-luxir.simplequery.allowed_fields"></a>[`allowed_fields`](#field-luxir.simplequery.allowed_fields) | 5 | `string` | repeated | Narrows which field names the field:value syntax may reach. Empty = every queryable schema field. It can only narrow that set - listing a name the schema cannot query does not make it work. A field: token outside the allowed set is literal text, never an error. |
 
+<a id="message-luxir.snapshotfreshnessstats"></a>
+
+### luxir.SnapshotFreshnessStats
+
+Shared stores only: how recently this node confirmed the selected snapshot.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.snapshotfreshnessstats.poll_interval_ms"></a>[`poll_interval_ms`](#field-luxir.snapshotfreshnessstats.poll_interval_ms) | 1 | `uint64` | singular | effective --store.refresh-poll-ms |
+| <a id="field-luxir.snapshotfreshnessstats.admission_margin_ms"></a>[`admission_margin_ms`](#field-luxir.snapshotfreshnessstats.admission_margin_ms) | 2 | `uint64` | singular | effective --store.refresh-margin-ms |
+| <a id="field-luxir.snapshotfreshnessstats.retention_ms"></a>[`retention_ms`](#field-luxir.snapshotfreshnessstats.retention_ms) | 3 | `uint64` | singular | effective --store.retention-ms |
+| <a id="field-luxir.snapshotfreshnessstats.observed"></a>[`observed`](#field-luxir.snapshotfreshnessstats.observed) | 4 | `bool` | singular | at least one observation has succeeded |
+| <a id="field-luxir.snapshotfreshnessstats.admissible"></a>[`admissible`](#field-luxir.snapshotfreshnessstats.admissible) | 5 | `bool` | singular | requests are admitted now |
+| <a id="field-luxir.snapshotfreshnessstats.observation_age_ms"></a>[`observation_age_ms`](#field-luxir.snapshotfreshnessstats.observation_age_ms) | 6 | `uint64` | singular | time since the last successful observation started |
+| <a id="field-luxir.snapshotfreshnessstats.refresh_lag_ms"></a>[`refresh_lag_ms`](#field-luxir.snapshotfreshnessstats.refresh_lag_ms) | 7 | `uint64` | singular | Age beyond the configured poll interval, not commit age. |
+| <a id="field-luxir.snapshotfreshnessstats.observations"></a>[`observations`](#field-luxir.snapshotfreshnessstats.observations) | 8 | `uint64` | singular | successful observations, unchanged ones included |
+| <a id="field-luxir.snapshotfreshnessstats.refresh_failures"></a>[`refresh_failures`](#field-luxir.snapshotfreshnessstats.refresh_failures) | 9 | `uint64` | singular | observations that failed |
+| <a id="field-luxir.snapshotfreshnessstats.rejected_admissions"></a>[`rejected_admissions`](#field-luxir.snapshotfreshnessstats.rejected_admissions) | 10 | `uint64` | singular | requests refused as storage\_refresh\_stale |
+
 <a id="message-luxir.sortspec"></a>
 
 ### luxir.SortSpec
@@ -3283,12 +3310,13 @@ Storage encoding of a vector field's column. Exact search and the rescoring of A
 | <a id="value-luxir.vectorencoding.f16"></a>[`F16`](#value-luxir.vectorencoding.f16) | 1 | IEEE half precision per element (2 bytes per dimension) |
 | <a id="value-luxir.vectorencoding.bf16"></a>[`BF16`](#value-luxir.vectorencoding.bf16) | 2 | bfloat16 per element (2 bytes per dimension) |
 | <a id="value-luxir.vectorencoding.sq8"></a>[`SQ8`](#value-luxir.vectorencoding.sq8) | 3 | Per-vector scalar quantization: a float offset and scale per vector plus one uint8 code per dimension (8 + dims bytes). |
+| <a id="value-luxir.vectorencoding.bit"></a>[`BIT`](#value-luxir.vectorencoding.bit) | 4 | One bit per dimension, set when the element is &gt; 0 (dims / 8 bytes; dims a multiple of 8). Searchable only with metric HAMMING, whose default encoding it is. |
 
 <a id="enum-luxir.vectormetric"></a>
 
 ### luxir.VectorMetric
 
-Vector similarity metric. NONE = storage-only, not kNN-searchable; L2 / IP / COSINE select the metric for exact column search and any ANN index.
+Vector similarity metric. NONE = storage-only, not kNN-searchable; L2 / IP / COSINE select the metric for exact column search and any ANN index. HAMMING scores BIT-encoded binary vectors by 1 - hamming distance / dims, by exact search only (no ANN index).
 
 [Source](../../protos/luxir_types.proto)
 
@@ -3298,6 +3326,7 @@ Vector similarity metric. NONE = storage-only, not kNN-searchable; L2 / IP / COS
 | <a id="value-luxir.vectormetric.l2"></a>[`L2`](#value-luxir.vectormetric.l2) | 1 |  |
 | <a id="value-luxir.vectormetric.ip"></a>[`IP`](#value-luxir.vectormetric.ip) | 2 |  |
 | <a id="value-luxir.vectormetric.cosine"></a>[`COSINE`](#value-luxir.vectormetric.cosine) | 3 |  |
+| <a id="value-luxir.vectormetric.hamming"></a>[`HAMMING`](#value-luxir.vectormetric.hamming) | 4 |  |
 
 ## Imported types
 

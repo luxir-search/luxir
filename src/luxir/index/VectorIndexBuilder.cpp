@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "VectorIndexBuilder.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "IndexRamBudget.h"
 #include "MergeCostModel.h"
 #include "luxir/util/thread.h"
@@ -188,14 +190,16 @@ int64_t buildMinRowsPerTask(int32_t dims) {
 // pick up an unrelated merge or flush.
 template <typename Fn>
 void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
+  auto* readScope = currentReadScope;
   int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
   int64_t tasks = std::min(n / std::max<int64_t>(1, minRows), width * 4);
   if (tasks <= 1) {
-    fn((int64_t)0, n);
+    withReadScope(readScope, [&] { fn((int64_t)0, n); });
     return;
   }
   oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::parallel_for((int64_t)0, tasks, [&](int64_t task) {
+    oneapi::tbb::parallel_for((int64_t)0, tasks, [&, readScope](int64_t task) {
+      ReadScopeBinding binding(readScope);
       int64_t begin = n * task / tasks;
       int64_t end = n * (task + 1) / tasks;
       fn(begin, end);
@@ -374,7 +378,7 @@ VectorIndexBuilder::collectEligibleFields() {
     auto* ft = schema_.getFieldTypePtr(name);
     if (ft == nullptr || ft->type() != FieldType::VECTOR) continue;
     auto* vft = (const VectorFieldType*)ft;
-    if (!vft->knnSearchable()) continue;
+    if (!vft->annIndexable()) continue;
     // Multi-valued vectors are indexed too: every value is added to FAISS, and the
     // query layer maps each FAISS id back to its owning doc via the valueRank->docId
     // column (StrColReader::ownerIndex).
@@ -390,6 +394,8 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
                           const boost::unordered_flat_set<std::string>& skipNames,
                           std::vector<std::string>& outFilesToSync,
                           BuildSite buildSite) {
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
   std::vector<AuxInfo> result;
   if (selectors.empty()) return result;
   if (!buildFaissAuxIndexes) {
@@ -420,6 +426,8 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
 
 std::vector<std::string>
 VectorIndexBuilder::matchingOverlayNames(const std::vector<std::string>& selectors) {
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
   std::vector<std::string> out;
   if (selectors.empty()) return out;
 

@@ -6,12 +6,21 @@
 
 namespace luxir {
 
-MonoReader::MonoReader(SegmentCore& core, field_parts::Slice slice, int64_t numValues, PackedTerm field,
-                       ReadClass readClass) {
+MonoReader::MonoReader(SegmentCore& core, field_parts::Slice slice, int64_t numValues, PartKind kind, PackedTerm field) {
   if (!slice) return;
   auto split = field_parts::monotonicBlocksBytes(slice, numValues);
   if (!split) SegmentReadContext{&core, field, slice.location.filenum()}.invalid("invalid monotonic index layout");
-  auto bytes = core.slice(slice, readClass);
+  auto bytes = core.slice(slice, kind);
+  values = MonoColumn(bytes.data(), bytes.data() + *split, numValues);
+}
+
+MonoReader::MonoReader(ReadView bytes, int64_t numValues, SegmentReadContext context) {
+  if (bytes.empty()) {
+    if (numValues) context.invalid("missing monotonic index");
+    return;
+  }
+  auto split = NumColumnFormat::monotonicSplit((uintptr_t)bytes.data() % MAX_ALIGN, bytes.size(), numValues);
+  if (!split) context.invalid("invalid monotonic index layout");
   values = MonoColumn(bytes.data(), bytes.data() + *split, numValues);
 }
 
@@ -19,7 +28,7 @@ MonoReader MonoReader::openEndValueRanks(PostingsReader& reader, const DecodedFi
   auto slice = fieldInfo.endValueRanks();
   if (!slice) return MonoReader();
   auto context = segmentReadContext(reader.core(), fieldInfo, slice.location.filenum());
-  MonoReader ranks(reader.core(), slice, fieldInfo.docsWithField, context.field);
+  MonoReader ranks(reader.core(), slice, fieldInfo.docsWithField, PartKind::COLUMN_INDEX, context.field);
   ranks.requireLast(fieldInfo.numValues, context, "last end-value rank differs from the number of values");
   return ranks;
 }

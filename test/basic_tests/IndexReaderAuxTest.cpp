@@ -1,14 +1,17 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 
 #include <faiss/Index.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/MetricType.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
@@ -31,6 +34,9 @@
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
 #include "test/StrictStorage.h"
+#include "test/ReferenceStorage.h"
+#include "test/ReferenceCacheCore.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "test/SchemaBuilder.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
@@ -151,6 +157,99 @@ TEST_F(IndexReaderAuxTest, opensVectorAuxAfterBuild) {
   EXPECT_EQ(idx->metric_type, faiss::METRIC_L2);
 }
 
+TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestAndReplacement) {
+  IvfTestGuard guard;
+  for (const auto& ann : {pqAnn(2, 1, 1), rabitqAnn(2), rabitqAnn(2, 4)}) {
+    CollectionHelper h("main");
+    h.clear();
+    enableL2OnVecSuffix(h.collection(), ann, 4);
+    for (int i = 0; i < 80; ++i) {
+      h.index(flatdoc("id", std::to_string(i), "embedding_v",
+          std::vector<float>{(float)(i % 10), (float)(i / 10), 1, 0.5f}));
+    }
+    h.commit({"*"});
+    auto& dir = h.getIndexWriter()->dir;
+    auto durable = readDurableIndexInfo(dir);
+    auto info = onlyVectorOverlay(durable.info);
+    auto bytes = dir.readAll(info.files[0].name);
+    ASSERT_TRUE(bytes);
+    RAMDir copy;
+    auto write = [&] {
+      auto file = copy.createFile("overlay");
+      OutputStream out(file.get());
+      out.write(bytes->data(), bytes->size());
+      out.close();
+      copy.finishFile(*file);
+    };
+    write();
+    ReferenceStorage storage;
+    auto source = copy.openSource("overlay");
+    auto identity = source->identity();
+    auto file = storage.open(std::move(source));
+    std::weak_ptr<InputFile> original = file;
+    std::shared_ptr<VectorAuxReader> aux;
+    std::array<float, 4> query{}, distances{};
+    std::array<faiss::idx_t, 4> labels{};
+    std::vector<uint8_t> codes;
+    std::vector<float> amplitudes;
+    {
+      ResourceReadScope request(ReadRole::REQUEST);
+      ReadScopeBinding binding(&request.scope);
+      aux = VectorAuxReader::open(std::move(file), info);
+      auto* index = dynamic_cast<faiss::IndexIVF*>(aux->getFaissIndex());
+      ASSERT_TRUE(index);
+      EXPECT_FALSE(index->own_invlists);
+      const auto& lists = aux->getLists();
+      for (size_t i = 0; i < lists.nlist; ++i) {
+        const auto* p = lists.get_codes(i);
+        codes.insert(codes.end(), p, p + lists.list_size(i) * lists.code_size);
+        if (aux->isRaBitQ()) {
+          auto values = aux->getAmplitudes().list(i);
+          amplitudes.insert(amplitudes.end(), values.begin(), values.end());
+        }
+      }
+      index->search(1, query.data(), labels.size(), distances.data(), labels.data());
+    }
+    ASSERT_FALSE(original.expired());
+    ASSERT_TRUE(copy.deleteFile("overlay"));
+    write();
+    auto replacement = VectorAuxReader::open(storage.open(copy.openSource("overlay")), info);
+    EXPECT_NE(aux->getFaissIndex(), replacement->getFaissIndex());
+    replacement.reset();
+    auto chunks = referenceResidentChunks(storage.engine());
+    ASSERT_FALSE(chunks.empty());
+    size_t retained = 0;
+    for (const auto& chunk : chunks) {
+      EXPECT_EQ(chunk.identity == identity ? 1u : 0u, chunk.pins);
+      retained += chunk.pins;
+    }
+    EXPECT_GT(retained, 0u);
+    discardReferenceUnpinned(storage.engine());
+    {
+      ResourceReadScope request(ReadRole::REQUEST);
+      ReadScopeBinding binding(&request.scope);
+      const auto& lists = aux->getLists();
+      size_t codeOffset = 0, amplitudeOffset = 0;
+      for (size_t i = 0; i < lists.nlist; ++i) {
+        auto length = lists.list_size(i) * lists.code_size;
+        EXPECT_EQ(0, std::memcmp(codes.data() + codeOffset, lists.get_codes(i), length));
+        codeOffset += length;
+        if (aux->isRaBitQ()) {
+          for (float value : aux->getAmplitudes().list(i)) EXPECT_EQ(amplitudes[amplitudeOffset++], value);
+        }
+      }
+      std::array<float, 4> repeatedDistances{};
+      std::array<faiss::idx_t, 4> repeatedLabels{};
+      aux->getFaissIndex()->search(1, query.data(), repeatedLabels.size(), repeatedDistances.data(), repeatedLabels.data());
+      EXPECT_EQ(labels, repeatedLabels);
+      EXPECT_EQ(distances, repeatedDistances);
+    }
+    aux.reset();
+    EXPECT_TRUE(original.expired());
+    for (const auto& chunk : referenceResidentChunks(storage.engine())) EXPECT_EQ(0u, chunk.pins);
+  }
+}
+
 TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnOpen) {
   IvfTestGuard guard;
   for (int bits : {1, 4}) {
@@ -165,9 +264,7 @@ TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnOpen) {
     auto& dir = h.getIndexWriter()->dir;
     auto durable = readDurableIndexInfo(dir);
     auto info = onlyVectorOverlay(durable.info);
-    auto file = dir.openFile(info.files[0].name, {.expectSynced = true});
-    auto hold = file->acquire({0, file->size()});
-    std::string payload(hold.getData(), hold.getLength());
+    auto payload = dir.readAll(info.files[0].name, {.expectSynced = true}).value();
     auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), info.name);
     EXPECT_EQ(footer.amplitudeCount, 1);
     EXPECT_THROW(VectorAuxListsFooter::fromFileTail(payload.data(), payload.size() - 4, info.name),
@@ -244,9 +341,7 @@ TEST_F(IndexReaderAuxTest, vectorHeaderMustMatchCopiedMetadata) {
     }
     auto healthy = VectorAuxReader::open(dir, original, false);
     EXPECT_NE(healthy->getFaissIndex(), nullptr);
-    auto file = dir.openFile(original.files[0].name, {.expectSynced = true});
-    auto hold = file->acquire({0, file->size()});
-    std::string payload(hold.getData(), hold.getLength());
+    auto payload = dir.readAll(original.files[0].name, {.expectSynced = true}).value();
     auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), original.name);
     EXPECT_EQ(footer.expectedFileBytes(), payload.size());
     for (int corrupt = 0; corrupt < 4; corrupt++) {
@@ -313,8 +408,9 @@ TEST_F(IndexReaderAuxTest, ivfListsAreServedFromFileView) {
   auto durable = readDurableIndexInfo(dir);
   const auto& info = onlyVectorOverlay(durable.info);
   auto file = dir.openFile(info.files[0].name, {.expectSynced = true});
-  auto hold = file->acquire({0, file->size()});
-  auto footer = VectorAuxListsFooter::fromFileTail(hold.getData(), hold.getLength(), info.name);
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+  auto footer = VectorAuxListsFooter::fromFileTail(hold.data(), hold.size(), info.name);
   EXPECT_EQ(footer.ntotal, N);
   EXPECT_EQ(footer.codeSize, 1);
   EXPECT_EQ(footer.codesOffset(), footer.idsOffset() + N * sizeof(uint32_t) + 4);
@@ -801,9 +897,7 @@ void copyWithInvalidOverlay(Directory& dir, RAMDir& copy) {
   std::vector<Directory::FileInfo> files;
   dir.listFiles(files);
   for (const auto& descriptor : files) {
-    auto input = dir.openFile(descriptor.name);
-    auto hold = input->acquire({0, input->size()});
-    std::string bytes(hold.getData(), hold.getLength());
+    auto bytes = dir.readAll(descriptor.name).value();
     if (descriptor.name == overlay) bytes[0] ^= 1;
     auto file = copy.createFile(descriptor.name);
     OutputStream out(file.get());

@@ -33,6 +33,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/store/Directory.h"
 #include "luxir/store/InputStream.h"
+#include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
 #include "luxir/util/Once.h"
@@ -245,7 +246,7 @@ struct RaBitQAmplitudes {
 /// Read-only faiss::InvertedLists serving codes + ids directly out of the aux
 /// file's memory view (mmap for FSDirectory, owned buffer for RAMDir): FAISS
 /// list scans read zero-copy through Directory instead of from a deserialized
-/// RAM copy.  The owning VectorAuxReader keeps the backing InputFile alive
+/// RAM copy. The owning VectorAuxReader keeps the backing InputFile and pins alive
 /// for the lifetime of the index.  ReadOnlyInvertedLists supplies throwing
 /// add/update/resize.
 ///
@@ -303,14 +304,15 @@ public:
 /// overlay.
 /// Both single- and multi-valued vector fields are supported: every vector is
 /// its own segment-local FAISS id, and KnnQuery maps each id back via the
-/// valueRank->docId column.  The file is opened at IndexReader open time so a
-/// reader can keep serving an unlinked overlay file; faiss::read_index runs on
-/// first kNN use and is cached.
+/// valueRank->docId column. The file identity is captured at IndexReader open;
+/// cold reads remain retention-bounded. First use pins the overlay and lazily
+/// builds the cached FAISS index.
 class VectorAuxReader : public AuxReader {
   std::string name;
   std::string field;
   std::shared_ptr<InputFile> file;
-  HeldRange hold;
+  ResourceReadScope reads = ResourceReadScope(ReadRole::PERSISTENT);
+  ReadView bytes;
   mutable OnceFlag loadOnce;
   // Declared before faissIndex so the index is destroyed first; the index
   // never owns the lists (replace_invlists own=false).
@@ -344,8 +346,8 @@ class VectorAuxReader : public AuxReader {
 
   // Checks the footer, the list sizes and the amplitudes, once on open.
   void checkLayout() {
-    const char* base = hold.getData();
-    footer = VectorAuxListsFooter::fromFileTail(base, hold.getLength(), this->name);
+    const char* base = bytes.data();
+    footer = VectorAuxListsFooter::fromFileTail(base, bytes.size(), this->name);
     if (footer.amplitudeCount != (isRaBitQ() ? 1 : 0)) {
       throw std::runtime_error(std::format(
         "VectorAuxReader: aux '{}' amplitude layout does not match codec", this->name));
@@ -385,7 +387,8 @@ public:
                   const VectorAuxMeta& meta, std::string_view segment = {})
     : AuxReader(gen, builtCoreGen),
       name(std::move(name)), field(std::move(field)),
-      file(std::move(file)), hold(this->file->acquire({0, this->file->size()})), meta(meta), segment(segment) {
+      file(std::move(file)), bytes(reads.scope.pin(ReadPart::wholeFile(*this->file, PartKind::VECTORS).whole())),
+      meta(meta), segment(segment) {
     decoding([this] { checkLayout(); });
   }
   // Physical populations depend on the immutable source column and ownership,
@@ -430,7 +433,7 @@ public:
   // MmapInvertedLists (see VectorAuxListsFooter).
   faiss::Index* getFaissIndex() const {
     auto load = [this]() {
-      const char* base = hold.getData();
+      const char* base = bytes.data();
 
       BufferIOReader io(base, (size_t)footer.faissHeaderBytes);
       std::unique_ptr<faiss::Index> idx(faiss::read_index(&io, faiss::IO_FLAG_SKIP_PRECOMPUTE_TABLE));

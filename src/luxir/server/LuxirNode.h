@@ -48,7 +48,7 @@ public:
 
   LuxirNode() : LuxirNode(LuxirConfig{}) {}
   enum class Mode { SERVE, PULL };
-  // `clock` times replication: commit waits, follower liveness and sync retries.
+  // `clock` times replication waits/retries and authoritative shared-store observation age.
   explicit LuxirNode(LuxirConfig config, Mode mode = Mode::SERVE, Now clock = Clock::now);
   ~LuxirNode();
 

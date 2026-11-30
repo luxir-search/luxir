@@ -18,16 +18,6 @@ int32_t termBlockCount(const Terms& terms, int64_t numTerms) noexcept {
   return last.firstBlockOrd + (int32_t)Postings::termBlockCount(numTerms - last.firstTermOrd);
 }
 
-uint64_t termBlockOffsetsStart(uint64_t dictionaryEnd) noexcept {
-  return alignUp(dictionaryEnd, Terms::OFFSETS_ALIGN);
-}
-
-Slice termBlockOffsets(const Terms& terms, int64_t numTerms) {
-  auto end = terms.dictionaryBlocks().end();
-  auto padding = termBlockOffsetsStart(end.offset()) - end.offset();
-  return {end.addOffset(padding), (uint64_t)termBlockCount(terms, numTerms) * sizeof(Terms::BlockOffset)};
-}
-
 Slice termTrie(Slice offsets, uint64_t trieBytes) {
   return {offsets.end(), trieBytes};
 }
@@ -83,7 +73,7 @@ int32_t DecodedFieldRecord::termBlockCount() const noexcept {
 
 Slice DecodedFieldRecord::termBlockOffsets() const {
   const auto* dictionary = terms();
-  return dictionary ? field_parts::termBlockOffsets(*dictionary, indexedTotals().numTerms) : Slice();
+  return dictionary ? dictionary->blockOffsets(termBlockCount()) : Slice();
 }
 
 Slice DecodedFieldRecord::termTrie() const {

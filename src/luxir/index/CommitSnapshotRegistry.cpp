@@ -126,6 +126,39 @@ std::vector<std::string> CommitSnapshotRegistry::openLocalSnapshot(bool verify) 
   }
 }
 
+bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std::function<bool()>& selected,
+                                           bool localWriter) {
+  auto state = IncarnationState::read(dir);
+  if (!state || state->value.tip.empty()) throw std::runtime_error("shared snapshot has no STATE tip");
+  auto current = snapshot();
+  auto next = current;
+  std::shared_ptr<IndexReader> reader;
+  auto name = std::string(Manifest::kPrefix) + state->value.tip;
+  if (!current || current->manifestName() != name) {
+    // The local publisher owns writer serialization. A poll never rolls it back or takes over publication.
+    if (localWriter) return false;
+    auto [gen, epoch] = Manifest::candidate(name);
+    if (!gen) throw std::runtime_error("invalid shared STATE tip");
+    if (current && gen <= current->id.index_gen) throw std::runtime_error("shared STATE tip regressed");
+    auto bytes = Manifest::read(dir, gen, epoch);
+    if (!bytes) throw std::runtime_error("shared STATE tip is missing or invalid: " + name);
+    next = resolve(std::move(bytes));
+    if (current && next->id.incarnation != current->id.incarnation) throw std::runtime_error("shared snapshot incarnation changed");
+    reader = readers.prepare(*next);
+  }
+  Signal::emit("sharedSnapshotConfirming", this);
+  // Requiring an unchanged tip across reader construction can starve a busy writer's readers.
+  // This tip was authoritative at started; only a superseded catalog selection invalidates it.
+  if (!selected()) return false;
+  Signal::emit("sharedSnapshotObserved", this);
+  if (reader) {
+    // Observers own no remote retirement holds; the writer's retention governs these files.
+    readers.publish(next, std::move(reader));
+    notifyChange();
+  }
+  return readers.observed(next, started);
+}
+
 void CommitSnapshotRegistry::sweepOrphans(Manifest& manifest, uint64_t writerEpoch) {
   if (!manifest.bytes) return;
   if (manifest.generation != manifest.highestGeneration) {

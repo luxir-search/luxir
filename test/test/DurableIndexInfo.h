@@ -64,10 +64,9 @@ inline void expectValidInventory(Directory& dir, const api::IndexInfo& info) {
   for (const auto& seg : info.segments) {
     std::set<std::string> expected;
     auto id = Postings::segmentKey(seg.seg_id, seg.creator_epoch);
-    auto first = dir.openFile(Postings::getIndexFileName(id, 0));
-    ASSERT_NE(nullptr, first);
-    auto hold = first->acquire({0, first->size()});
-    auto bytes = hold.bytes();
+    auto first = dir.readAll(Postings::getIndexFileName(id, 0));
+    ASSERT_TRUE(first);
+    auto bytes = std::span<const char>(*first);
     ASSERT_LE(seg.catalog.offset, bytes.size());
     ASSERT_EQ(seg.catalog.length, bytes.size() - seg.catalog.offset);
     auto tail = bytes.subspan(seg.catalog.offset);
@@ -82,12 +81,10 @@ inline void expectValidInventory(Directory& dir, const api::IndexInfo& info) {
   std::set<std::string> actual;
   for (const auto& descriptor : manifestFiles(info)) {
     EXPECT_TRUE(actual.emplace(descriptor.name).second);
-    auto file = dir.openFile(descriptor.name);
-    ASSERT_NE(nullptr, file);
-    auto hold = file->acquire({0, file->size()});
-    auto bytes = hold.bytes();
-    EXPECT_EQ(descriptor.size, bytes.size());
-    EXPECT_EQ(descriptor.xxh3, XXH3_64bits(bytes.data(), bytes.size()));
+    auto bytes = dir.readAll(descriptor.name);
+    ASSERT_TRUE(bytes);
+    EXPECT_EQ(descriptor.size, bytes->size());
+    EXPECT_EQ(descriptor.xxh3, XXH3_64bits(bytes->data(), bytes->size()));
   }
 }
 

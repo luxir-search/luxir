@@ -202,7 +202,29 @@ public:
 
   // A deliverable handle on DocSet::emptyInstance(), which lives forever.
   static DomainHandle empty();
+
+  // Null pieces are identities. A single restriction retains its storage pin.
+  static DomainHandle intersect(std::span<DomainHandle> parts) {
+    if (parts.empty()) return {};
+    if (parts.size() == 1) return std::move(parts.front());
+    std::vector<DocSet*> sets;
+    sets.reserve(parts.size());
+    DomainHandle* single = nullptr;
+    for (auto& part : parts) {
+      part.assertSameScope(parts.front());
+      if (part.docs) {
+        sets.push_back(part.docs);
+        single = &part;
+      }
+    }
+    if (sets.empty()) return std::move(parts.front());
+    if (sets.size() == 1) return std::move(*single);
+    return DomainHandle(DocSet::intersect(sets)).scopedLike(parts.front());
+  }
 };
+
+// Reduce live-filtered eligibility to the segment identity when both counts are known.
+DomainHandle canonicalLiveDomain(DomainHandle domain);
 
 /// non-owning BitDocSet
 /// Used for segment liveDocs.
@@ -903,11 +925,17 @@ inline std::unique_ptr<DocSet> DocSet::intersect(std::span<DocSet*> sets) {
     auto result = std::make_unique<RAMBitDocSet>(nbits);
     auto& bits = result->mutableBits();
     memcpy(bits.words, firstBits.words, nWords * sizeof(*bits.words));
-    for (size_t i = 1; i < sets.size(); i++) {
+    for (size_t i = 1; i + 1 < sets.size(); i++) {
       for (size_t word = 0; word < nWords; word++) {
         bits.words[word] &= ((BitDocSet*)sets[i])->bits().words[word];
       }
     }
+    const auto& last = ((BitDocSet*)sets.back())->bits();
+    int32_t card = 0;
+    for (size_t word = 0; word < nWords; word++) {
+      card += std::popcount(bits.words[word] &= last.words[word]);
+    }
+    result->setCard(card);
     return result;
   }
 
@@ -1012,6 +1040,7 @@ inline std::unique_ptr<DocSet> DocSet::andNot(
   if ((maxDoc & 63) != 0) {
     bits.words[numWords - 1] &= (1ULL << (maxDoc & 63)) - 1;
   }
+  if (exclusions.empty()) result->setCard(base ? base->cachedCard() : maxDoc);
   return result;
 }
 
@@ -1034,8 +1063,6 @@ inline std::unique_ptr<DocSet> DocSet::union_(std::span<DocSet*> sets) {
     auto nWords = firstBits.sizeInWords(nbits);
     auto result = std::make_unique<RAMBitDocSet>(nbits);
     auto& bits = result->mutableBits();
-    memcpy(bits.words, firstBits.words, nWords * sizeof(*bits.words));
-
     for (size_t i = 0; i < sets.size(); i++) {
       if (i == firstBitset) continue;
       if (sets[i]->type == BITSET) {
@@ -1055,6 +1082,11 @@ inline std::unique_ptr<DocSet> DocSet::union_(std::span<DocSet*> sets) {
         }
       }
     }
+    int32_t card = 0;
+    for (size_t word = 0; word < nWords; word++) {
+      card += std::popcount(bits.words[word] |= firstBits.words[word]);
+    }
+    result->setCard(card);
     return result;
   }
 

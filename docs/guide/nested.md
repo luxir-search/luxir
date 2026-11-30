@@ -379,8 +379,10 @@ reduces them, so it may match fewer than ten documents:
 
 A list with `domain.to: chunks_nested` also counts child rows. At deeper paths,
 `k` counts roots, items or parts according to the view where the clause is
-written. Filters and deletes decide which rows of that view are eligible
-before the search, and an owner with no vectors is never a neighbor.
+written. In each view, filters and exclusions restrict the rows eligible for
+a required or optional kNN. A required sibling intersects after selection.
+Deletes apply before selection, and an owner with no vectors is never a
+neighbor.
 
 An owner is scored like a document of a
 [multi-valued vector field](vector-search.md#define-a-vector-field): by its nearest

@@ -109,10 +109,14 @@ public:
         groups->collect(segment, doc.docId(), score);
       }
       members->segments.emplace_back(begin, cursor);
-      auto domain = builder.build();
-      auto charge = std::make_shared<DomainVariantPlan::DomainCharge>(
-          op.req.memoryTracker, domain->ramBytesUsed(), "fused domain", "fusion collapse");
-      fusedDomains.push_back(DomainHandle(std::move(domain)).scoped(segments[(size_t)segment]).chargedWith(std::move(charge)));
+      const auto& leaf = segments[(size_t)segment];
+      auto domain = canonicalLiveDomain(DomainHandle(builder.build()).scoped(leaf));
+      if (domain.ownsStorage()) {
+        auto charge = std::make_shared<DomainVariantPlan::DomainCharge>(
+            op.req.memoryTracker, domain.get()->ramBytesUsed(), "fused domain", "fusion collapse");
+        domain = std::move(domain).chargedWith(std::move(charge));
+      }
+      fusedDomains.push_back(std::move(domain));
     }
     // Ordinary fusion children retain the entire evidence union, including
     // documents excluded from the returned groups by missing: drop.

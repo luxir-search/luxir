@@ -26,6 +26,7 @@
 #include <boost/unordered/concurrent_flat_map.hpp>
 
 #include "luxir/search/DocSet.h"
+#include "luxir/query/ExecutionWarnings.h"
 #include "luxir/reader/Space.h"
 #include "luxir/search/FilterKey.h"
 #include "luxir/search/RequestMemTracker.h"
@@ -236,6 +237,7 @@ public:
 
     uint64_t readerVersion_;
     std::vector<SegmentDocs> segments;
+    std::vector<ExecutionWarning> warnings;
     size_t charge;
     uint64_t buildCostNanos;
     const bool claimedBuild;
@@ -246,10 +248,18 @@ public:
     ReaderValue(uint64_t readerVersion,
                 std::span<const SegmentIdentity> identities,
                 std::vector<std::unique_ptr<DocSet>> docs,
-                uint64_t buildCostNanos, bool claimedBuild);
+                uint64_t buildCostNanos, bool claimedBuild,
+                std::vector<ExecutionWarning> warnings);
+
+    size_t metadataBytes() const;
 
   public:
     uint64_t readerVersion() const { return readerVersion_; }
+    void replayWarnings(ExecutionWarnings* sink) const {
+      if (!warnings.empty() && sink) {
+        for (const auto& warning : warnings) sink->warnOnce(warning.code, warning.message);
+      }
+    }
     size_t ramBytesUsed() const { return charge; }
     DocSet* docSet(size_t segmentOrd, const SegmentIdentity& identity) const;
   };
@@ -547,7 +557,13 @@ public:
         uint64_t buildCostNanos);
     std::shared_ptr<const ReaderValue> publishReaderStable(
         ReaderProbe& probe, std::vector<std::unique_ptr<DocSet>> liveExact,
-        uint64_t buildCostNanos);
+        uint64_t buildCostNanos, std::vector<ExecutionWarning> warnings = {});
+
+    // Called during serial source selection when this Use replaces a Weight.
+    void replayAcceptedWarnings(ExecutionWarnings& sink) const {
+      assert(existingAccepted);
+      if (readerPin) readerPin->replayWarnings(&sink);
+    }
 
     DocSet* adoptOwnedRaw(size_t segmentOrd, Probe& probe,
                           std::unique_ptr<DocSet> raw);
@@ -942,7 +958,7 @@ private:
   std::shared_ptr<const ReaderValue> publishReaderValue(
       Use& use, ReaderProbe& probe,
       std::vector<std::unique_ptr<DocSet>> liveExact,
-      uint64_t buildCostNanos);
+      uint64_t buildCostNanos, std::vector<ExecutionWarning> warnings);
   size_t budgetBytes() const { return budget.load(std::memory_order_relaxed); }
   size_t maxEntryBytes(size_t bytes) const;
   size_t maxEntryBytes() const { return maxEntryBytes(budgetBytes()); }

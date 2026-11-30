@@ -364,8 +364,7 @@ public:
   }
 
   void clear() {
-    auto writer = collection().getShard()->getIndexWriter();
-    writer->testDeleteAllData();
+    LuxirTest::resetCollectionData(*node_, collection());
     if (!LuxirTest::isDefaultSchema(collection().getSchema())) {
       collection().setSchema(Schema::createDefaultSchema());
     }

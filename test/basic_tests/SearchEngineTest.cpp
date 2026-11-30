@@ -3367,18 +3367,24 @@ TEST_F(SearchEngineTest, uncacheableFieldSortKeepsItsOrdinarySource) {
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   auto run = [&](bool disabled) {
     WholeMembershipPlanGuard guard(disabled);
-    auto req = localReq(helper.getSearchEngine());
-    req->collection("uncacheable_field_sort");
-    auto& top = req->topDocs("q").exprQuery("rescore(body_w:alpha,sort_i,min_score=4)")
-        .countLimit().fields({"id"}).limit(3);
-    qb::sort(top, "sort_i", qb::ASC);
-    req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
-    req->schema = req->reader->schema();
-    auto* root = ProtobufSearchParser(*req).parse();
+    auto makeRequest = [&] {
+      auto req = localReq(helper.getSearchEngine());
+      req->collection("uncacheable_field_sort");
+      auto& top = req->topDocs("q").exprQuery("rescore(body_w:alpha,sort_i,min_score=4)")
+          .countLimit().fields({"id"}).limit(3);
+      qb::sort(top, "sort_i", qb::ASC);
+      req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
+      req->schema = req->reader->schema();
+      return req;
+    };
+    auto inspection = makeRequest();
+    auto* root = ProtobufSearchParser(*inspection).parse();
+    inspection->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     ASSERT_NE(nullptr, op);
     EXPECT_FALSE(op->weight->needsPrepare());
     EXPECT_FALSE(op->wholeMembershipPlan.hasCacheUse());
+    auto req = makeRequest();
     req->execute(false); EXPECT_OK(req);
     EXPECT_EQ(4, req->getMatchCount("q"));
     EXPECT_EQ((std::vector<std::string>{"4", "5", "6"}), resultIds(*req, "q"));
@@ -4778,6 +4784,7 @@ TEST_F(SearchEngineTest, structurallyEqualDomainsShareVariant) {
   req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ProtobufSearchParser parser(*req);
   auto* root = parser.parse();
+  req->materialize();
   auto* parsed = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(nullptr, parsed);
   EXPECT_EQ(2u, parsed->domainVariants.variantCount());
@@ -4786,6 +4793,37 @@ TEST_F(SearchEngineTest, structurallyEqualDomainsShareVariant) {
   ASSERT_EQ(1u, parsed->domainVariants.sourceCount());
   EXPECT_FALSE(parsed->domainVariants.sourceWeight(0)->needsScores());
   EXPECT_FALSE(parsed->domainVariants.sourceWeight(0)->allowsPruning());
+}
+
+TEST_F(SearchEngineTest, uncacheableSiblingDomainsKeepTheirMinScores) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll(std::array{
+    flatdoc("id", "1", "tag_s", "x", "brand_s", "low", "rank_i", 1),
+    flatdoc("id", "2", "tag_s", "x", "brand_s", "high", "rank_i", 3),
+    flatdoc("id", "3", "tag_s", "b", "brand_s", "other", "rank_i", 4),
+  }, UpdateMessage::COMMIT).success);
+
+  for (bool reset : {false, true}) {
+    SCOPED_TRACE(reset);
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").allQuery().limit(0);
+    auto addChild = [&](std::string_view name, float minScore) {
+      auto& child = top.facet(name, "brand_s").limit(-1);
+      auto query = qb::rescore(top.mr(), qb::match(top.mr(), "tag_s", "x"), "rank_i");
+      std::get<api::RescoreQuery>(query.kind).min_score = minScore;
+      if (reset) setResetDomain(child, query);
+      else appendDomainFilter(child, query);
+    };
+    addChild("low", 0.5f);
+    addChild("high", 2.0f);
+    req->execute();
+
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ((std::map<std::string, int64_t>{{"high", 1}, {"low", 1}}),
+              resultFacetMap(*req, "q", "low"));
+    EXPECT_EQ((std::map<std::string, int64_t>{{"high", 1}}),
+              resultFacetMap(*req, "q", "high"));
+  }
 }
 
 TEST_F(SearchEngineTest, topDocsFilters) {
@@ -7879,6 +7917,7 @@ TEST_F(SearchEngineTest, forcedCountCompositionKeepsCanonicalScores) {
   req->schema = helper.collection().getSchema();
   req->topDocs("q").exprQuery("body_w:(+alpha +beta)").countLimit().getScores().limit(10);
   auto* root = ProtobufSearchParser(*req).parse();
+  req->materialize();
   auto* top = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(nullptr, top);
   EXPECT_EQ(nullptr, top->countWeight);
@@ -7979,6 +8018,7 @@ TEST_F(SearchEngineTest, provedDensitySelectsSegmentsBeforeConstructingCompanion
   auto inspect = [&](std::string_view query, bool companions) {
     auto req = make(query);
     auto* root = ProtobufSearchParser(*req).parse();
+    req->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     EXPECT_EQ(companions, op->countWeight != nullptr);
     EXPECT_EQ(companions, op->rankingWeight != nullptr);
@@ -8032,6 +8072,7 @@ TEST_F(SearchEngineTest, provedDensitySelectsSegmentsBeforeConstructingCompanion
     disableTopDocsFilterFold = true;
     auto req = make("+wide -excluded", true);
     auto* root = ProtobufSearchParser(*req).parse();
+    req->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     EXPECT_EQ(nullptr, op->countWeight);
     EXPECT_EQ(nullptr, op->rankingWeight);

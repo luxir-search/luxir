@@ -71,6 +71,7 @@ struct AllocScope {
 
 class LuxirNode;
 class Schema;
+class Collection;
 
 class LuxirTest : public ::testing::Test {
 public:
@@ -118,6 +119,7 @@ public:
   }
 
   void clearCollection(std::string_view collectionName="main");
+  static void resetCollectionData(LuxirNode& node, Collection& collection);
 };
 
 } // end namespace

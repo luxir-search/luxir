@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include <benchmark/benchmark.h>
 
@@ -23,6 +24,7 @@
 #include "luxir/index/PointsWriter.h"
 #include "luxir/reader/PointsReader.h"
 #include "luxir/store/Directory.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/util/random.h"
 #include "luxir/util/screaming.h"
 
@@ -139,7 +141,7 @@ std::vector<int32_t> shuffledDocs(uint64_t count, PointShape shape) {
 class PointsFixture {
   RAMDir dir;
   std::shared_ptr<InputFile> inputFile;
-  HeldRange hold;
+  OperationReadScope reads;
   InputStream input;
   std::unique_ptr<PointsReader> points;
   PointShape shape;
@@ -197,8 +199,8 @@ public:
     dir.finishFile(*file);
 
     inputFile = dir.openFile("points");
-    hold = inputFile->acquire({0, inputFile->size()});
-    input = hold.stream();
+    auto bytes = reads.scope.pin(ReadPart::wholeFile(*inputFile, PartKind::POINTS).whole());
+    input = InputStream(bytes.data(), bytes.data() + bytes.size());
     points = std::make_unique<PointsReader>(input, data.pointsStart,
                                             data.pointsMetaOff, data.directoryBytes);
     points->validate();
@@ -312,6 +314,7 @@ uint32_t firstLeafEarlyCount(PointsReader &points) {
 
 void BM_PointsMaterialize(benchmark::State &state, PointShape shape,
                           PointsWriter::Options options) {
+  luxir::test::TestReadScope reads;
   int32_t windowPermille = (int32_t)state.range(0);
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf, windowPermille))
     return;
@@ -359,6 +362,7 @@ void BM_PointsMaterialize(benchmark::State &state, PointShape shape,
 void BM_PointsBounds(benchmark::State &state, PointShape shape,
                      PointsWriter::Options options, FenceArm arm,
                      bool reportEarly) {
+  luxir::test::TestReadScope reads;
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf))
     return;
 
@@ -391,6 +395,7 @@ void BM_PointsBounds(benchmark::State &state, PointShape shape,
 
 void BM_PointsSize(benchmark::State &state, PointShape shape,
                    PointsWriter::Options options) {
+  luxir::test::TestReadScope reads;
   if (skipReducedUnitCase(state, options.maxPointsPerLeaf))
     return;
 

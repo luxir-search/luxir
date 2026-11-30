@@ -17,7 +17,6 @@
 #include "AllQuery.h"
 #include "BoostQuery.h"
 #include "ConstantScoreQuery.h"
-#include "ForcePrepareQuery.h"
 #include "TermQuery.h"
 #include "QueryPrep.h"
 
@@ -55,7 +54,6 @@ public:
     R3_REQUIRED_DISJUNCTION_HOIST = 1u << 2,
     R4_SINGLE_CLAUSE_UNWRAP = 1u << 3,
     R5_MATCH_ALL_ELIMINATE = 1u << 4,
-    R6_REQUIRED_FILTER_PROMOTE = 1u << 5,
   };
 
   // Snapshot of the normalized query-pointer plan before scoring duplicate
@@ -102,6 +100,30 @@ private:
         minShouldMatch(query.minShouldMatch) {}
   };
 
+  static int32_t filterWeightFlags(int32_t flags) {
+    return flags & ~(NEED_SCORES | ALLOW_PRUNING);
+  }
+
+  static int32_t exclusionWeightFlags(int32_t flags) {
+    return filterWeightFlags(flags) | EXCLUSION_WINDOW_FILL;
+  }
+
+  struct MandatoryWeightMode {
+    int32_t flags;
+    bool contributes;
+  };
+
+  static MandatoryWeightMode mandatoryWeightMode(const Query& query, int32_t flags) {
+    bool contributes = (flags & NEED_SCORES) != 0
+        && luxir::scoreProfile(query).kind != ScoreProfile::Kind::AUTO_UNIFORM;
+    return {contributes ? flags : flags & ~NEED_SCORES, contributes};
+  }
+
+  static bool mandatoryCacheEnabled(const IndexReader& reader) {
+    auto* cache = reader.filterCache();
+    return !disableMandatoryCacheForTests && cache && cache->enabled();
+  }
+
   struct CompiledBoolean {
     std::span<Query*> mandatory;
     std::span<Query*> optional;
@@ -118,6 +140,10 @@ private:
       return !disableUnscoredOptionalDropForTests && !needsScores
           && (!mandatory.empty() || !filter.empty())
           && minShouldMatch < 1;
+    }
+
+    std::span<Query*> optionalForWeight(int32_t flags) const {
+      return dropsOptional((flags & NEED_SCORES) != 0) ? std::span<Query*>{} : optional;
     }
 
     // The one clause that alone determines unscored membership, or null.
@@ -138,30 +164,6 @@ private:
     float boost = 1.0f;
   };
 
-  static bool isImplicitConstraintLeaf(const Query& clause) {
-    if (luxir::scoreProfile(clause).kind != ScoreProfile::Kind::AUTO_UNIFORM
-        || luxir::logicalConsumesDomain(clause)
-        || luxir::exactDomainIdentity(clause)) {
-      return false;
-    }
-    const Query* leaf = &clause;
-    for (;;) {
-      switch (leaf->getKind()) {
-        case QueryKind::BOOST:
-          leaf = static_cast<const BoostQuery*>(leaf)->getChild();
-          break;
-        case QueryKind::CONSTANT_SCORE:
-          leaf = static_cast<const ConstantScoreQuery*>(leaf)->getChild();
-          break;
-        case QueryKind::FORCE_PREPARE:
-          leaf = static_cast<const ForcePrepareQuery*>(leaf)->getChild();
-          break;
-        default:
-          return leaf->getKind() != QueryKind::BOOLEAN;
-      }
-    }
-  }
-
   static void deduplicateMembership(ClauseList& clauses) {
     if (clauses.size() < 2) return;
     boost::unordered_flat_set<Query*> pointers;
@@ -174,120 +176,6 @@ private:
       return !keys.insert(std::move(builder).finishStructural(scope, {})).second;
     });
     clauses.erase(end, clauses.end());
-  }
-
-  static Query* requiredConstraintRoles(Query* clause, MemPool& pool,
-                                        NormalizedBoolean& parent) {
-    Query* child;
-    switch (clause->getKind()) {
-      case QueryKind::BOOST:
-        child = static_cast<BoostQuery*>(clause)->getChild();
-        break;
-      case QueryKind::CONSTANT_SCORE:
-        child = static_cast<ConstantScoreQuery*>(clause)->getChild();
-        break;
-      case QueryKind::FORCE_PREPARE:
-        child = static_cast<ForcePrepareQuery*>(clause)->getChild();
-        break;
-      case QueryKind::BOOLEAN: {
-        const auto& inner = *static_cast<BooleanQuery*>(clause);
-        auto roles = inner.effectiveRoles(pool, /*requiredChain=*/true);
-        auto extractableFilter = [](Query* query) {
-          return !luxir::logicalConsumesDomain(*query)
-              && !luxir::exactDomainIdentity(*query);
-        };
-        auto extractableProhibited = [](Query* query) {
-          return !luxir::logicalConsumesDomain(*query);
-        };
-        for (auto* filter : roles.filter) {
-          if (extractableFilter(filter)) parent.filter.push_back(filter);
-        }
-        for (auto* prohibited : roles.prohibited) {
-          if (extractableProhibited(prohibited)) parent.prohibited.push_back(prohibited);
-        }
-        // Keep a required carrier so optional clauses never become required.
-        size_t required = roles.mandatory.size() + roles.filter.size();
-        auto end = std::remove_if(roles.filter.begin(), roles.filter.end(),
-            [&](Query* query) {
-              if (required <= 1 || !extractableFilter(query)) return false;
-              required--;
-              return true;
-            });
-        roles.filter.erase(end, roles.filter.end());
-        if (required != 0) {
-          auto end = std::remove_if(roles.prohibited.begin(), roles.prohibited.end(),
-              extractableProhibited);
-          roles.prohibited.erase(end, roles.prohibited.end());
-        }
-        parent.ruleMask |= roles.ruleMask;
-        auto same = [](const ClauseList& a, std::span<Query*> b) {
-          return std::ranges::equal(a, b);
-        };
-        if (same(roles.mandatory, inner.mandatory)
-            && same(roles.filter, inner.filter)
-            && same(roles.prohibited, inner.prohibited)) return clause;
-
-        // Preserve boundaries and optional matching while sharing leaf uses.
-        auto* projected = pool.make<BooleanQuery>(
-            persistClauses(pool, roles.mandatory), inner.optional,
-            persistClauses(pool, roles.prohibited),
-            persistClauses(pool, roles.filter), inner.minShouldMatch);
-        projected->markPlannerGenerated();
-        return projected;
-      }
-      default:
-        return clause;
-    }
-    auto* projectedChild = requiredConstraintRoles(child, pool, parent);
-    if (projectedChild == child) return clause;
-    Query* projected;
-    switch (clause->getKind()) {
-      case QueryKind::BOOST:
-        projected = pool.make<BoostQuery>(projectedChild,
-            static_cast<BoostQuery*>(clause)->getBoost());
-        break;
-      case QueryKind::CONSTANT_SCORE:
-        projected = pool.make<ConstantScoreQuery>(projectedChild,
-            static_cast<ConstantScoreQuery*>(clause)->getScoreProfile());
-        break;
-      case QueryKind::FORCE_PREPARE:
-        projected = pool.make<ForcePrepareQuery>(projectedChild);
-        break;
-      default:
-        std::unreachable();
-    }
-    projected->markPlannerGenerated();
-    return projected;
-  }
-
-  NormalizedBoolean effectiveRoles(MemPool& pool, bool requiredChain = false) const {
-    NormalizedBoolean roles(*this);
-    bool consumes = requiredChain;
-    for (auto clauses : {mandatory, optional}) {
-      for (const auto* clause : clauses) {
-        consumes |= luxir::logicalConsumesDomain(*clause);
-      }
-    }
-    if (!consumes) return roles;
-
-    roles.mandatory.clear();
-    roles.filter.clear();
-    // Walk only authored required clauses; extracted references need no walk.
-    for (auto* clause : mandatory) {
-      if (isImplicitConstraintLeaf(*clause)) {
-        roles.filter.push_back(clause);
-        roles.ruleMask |= R6_REQUIRED_FILTER_PROMOTE;
-      } else {
-        roles.mandatory.push_back(requiredConstraintRoles(clause, pool, roles));
-      }
-    }
-    for (auto* clause : filter) {
-      auto* projected = requiredConstraintRoles(clause, pool, roles);
-      roles.filter.push_back(projected);
-    }
-    deduplicateMembership(roles.filter);
-    deduplicateMembership(roles.prohibited);
-    return roles;
   }
 
   static TransparentBoolean transparentBoolean(Query* query,
@@ -341,15 +229,24 @@ private:
         && query.filter.empty() && query.minShouldMatch <= 1;
   }
 
+  static bool anyLogicalConsumer(std::span<Query* const> clauses, DomainConsumer match = DomainConsumer::ANY) {
+    return std::ranges::any_of(clauses, [match](const Query* clause) {
+      return luxir::logicalConsumesDomain(*clause, match);
+    });
+  }
+
   static bool changesConsumerPrepareStage(const BooleanQuery& inner,
+                                          const NormalizedBoolean& plan, size_t slot,
                                           bool parentIsFilter) {
-    auto consumes = [](std::span<Query*> clauses) {
-      return std::ranges::any_of(clauses, [](const Query* clause) {
-        return luxir::logicalConsumesDomain(*clause);
-      });
-    };
-    return parentIsFilter ? consumes(inner.mandatory)
-                          : consumes(inner.filter) || consumes(inner.prohibited);
+    // Filter children read the incoming domain. Inlining moves their required
+    // clauses to that stage, but leaves their filters and exclusions there.
+    if (parentIsFilter) return anyLogicalConsumer(inner.mandatory);
+    if (anyLogicalConsumer(inner.filter) || anyLogicalConsumer(inner.prohibited)) return true;
+    // Hoisting a predicate would narrow the input of a required or optional sibling.
+    if (inner.filter.empty() && inner.prohibited.empty()) return false;
+    std::span<Query* const> required = plan.mandatory;
+    return anyLogicalConsumer(required.first(slot))
+        || anyLogicalConsumer(required.subspan(slot + 1)) || anyLogicalConsumer(plan.optional);
   }
 
   static void normalizeRequiredList(NormalizedBoolean& plan, ClauseList& parents,
@@ -359,8 +256,7 @@ private:
       TransparentBoolean child = transparentBoolean(
         parents[i], /*allowConstantScore=*/parentIsFilter);
       BooleanQuery* inner = child.query;
-      // Moving a selector between incoming and child domains changes its top-k.
-      if (inner == nullptr || changesConsumerPrepareStage(*inner, parentIsFilter)) {
+      if (!inner || changesConsumerPrepareStage(*inner, plan, i, parentIsFilter)) {
         i++;
         continue;
       }
@@ -401,14 +297,12 @@ private:
         continue;
       }
 
-      // Inlining must retain roles already established inside the child.
-      auto innerRoles = inner->effectiveRoles(pool);
       ClauseList replacement;
       if (parentIsFilter) {
-        replacement.insert(replacement.end(), innerRoles.mandatory.begin(), innerRoles.mandatory.end());
-        replacement.insert(replacement.end(), innerRoles.filter.begin(), innerRoles.filter.end());
+        replacement.insert(replacement.end(), inner->mandatory.begin(), inner->mandatory.end());
+        replacement.insert(replacement.end(), inner->filter.begin(), inner->filter.end());
       } else {
-        for (Query* query : innerRoles.mandatory) {
+        for (Query* query : inner->mandatory) {
           replacement.push_back(scoringClause(pool, query, child.boost));
         }
         if (liftRankOnlyOptionals) {
@@ -417,15 +311,15 @@ private:
                 scoringClause(pool, query, child.boost));
           }
         }
-        plan.filter.insert(plan.filter.end(), innerRoles.filter.begin(), innerRoles.filter.end());
+        plan.filter.insert(plan.filter.end(), inner->filter.begin(), inner->filter.end());
       }
-      plan.prohibited.insert(plan.prohibited.end(), innerRoles.prohibited.begin(),
-                             innerRoles.prohibited.end());
+      plan.prohibited.insert(plan.prohibited.end(), inner->prohibited.begin(),
+                             inner->prohibited.end());
 
       parents.erase(parents.begin() + (ptrdiff_t) i);
       parents.insert(parents.begin() + (ptrdiff_t) i,
                      replacement.begin(), replacement.end());
-      plan.ruleMask |= R1_REQUIRED_INLINE | innerRoles.ruleMask;
+      plan.ruleMask |= R1_REQUIRED_INLINE;
       // Re-examine the replacement (or the clause shifted into this slot).
     }
   }
@@ -482,12 +376,10 @@ private:
   }
 
   NormalizedBoolean normalize(MemPool& pool) const {
-    auto plan = effectiveRoles(pool);
+    NormalizedBoolean plan(*this);
 
     normalizeRequiredList(plan, plan.mandatory, /*parentIsFilter=*/false, pool);
     normalizeRequiredList(plan, plan.filter, /*parentIsFilter=*/true, pool);
-    deduplicateMembership(plan.filter);
-    deduplicateMembership(plan.prohibited);
     eliminateMatchAll(plan);
     flattenDisjunctions(plan, pool);
 
@@ -544,6 +436,8 @@ private:
         plan.ruleMask |= R4_SINGLE_CLAUSE_UNWRAP;
       }
     }
+    deduplicateMembership(plan.filter);
+    deduplicateMembership(plan.prohibited);
     return plan;
   }
 
@@ -574,10 +468,15 @@ private:
     boost::container::small_vector<int32_t, 16> byClause;
     boost::container::small_vector<DuplicateSlot, 16> slots;
     int32_t duplicateSlots = 0;
+
+    bool kept(size_t i) const {
+      int32_t group = byClause[i];
+      return group < 0 || slots[(size_t) group].representative == i;
+    }
   };
 
   static DuplicateGroups findDuplicateScoringGroups(
-      MemPool& pool, std::span<Query*> clauses) {
+      MemPool& pool, std::span<Query* const> clauses) {
     DuplicateGroups result;
     result.byClause.resize(clauses.size(), -1);
     if (clauses.size() < 2) return result;
@@ -641,13 +540,13 @@ private:
 
     boost::container::small_vector<Query*, 16> out;
     for (size_t i = 0; i < clauses.size(); i++) {
+      if (!duplicates.kept(i)) continue;
       int32_t group = duplicates.byClause[i];
       if (group < 0) {
         out.push_back(clauses[i]);
         continue;
       }
-      DuplicateSlot& duplicate = duplicates.slots[(size_t) group];
-      if (i != duplicate.representative) continue;
+      const DuplicateSlot& duplicate = duplicates.slots[(size_t) group];
       Query* core = peelScoringClause(clauses[i]).core;
       if (core->getKind() == QueryKind::TERM) {
         auto* term = static_cast<TermQuery*>(core);
@@ -691,6 +590,21 @@ private:
   CompiledBoolean& logicalPlan(PlanningContext& context) const {
     return context.getOrCreateLogicalPlan<CompiledBoolean>(*this, [&]() {
       NormalizedBoolean normalized = normalize(context.pool);
+      if (context.warnings && !normalized.mandatory.empty()
+          && (anyLogicalConsumer(normalized.mandatory, DomainConsumer::POSITIVE_KNN)
+              || anyLogicalConsumer(normalized.optional, DomainConsumer::POSITIVE_KNN))
+          && std::ranges::any_of(normalized.mandatory, [](Query* clause) {
+            auto profile = luxir::scoreProfile(*clause);
+            return (profile.kind == ScoreProfile::Kind::AUTO_UNIFORM
+                    || (profile.kind == ScoreProfile::Kind::EXPLICIT_UNIFORM && profile.value == 0))
+                && !luxir::logicalConsumesDomain(*clause)
+                && !luxir::exactDomainIdentity(*clause);
+          })) {
+        context.warnOnce("knn_required_post_filter",
+            "A membership-only required predicate is applied after nearest neighbor selection. "
+            "In the boolean where it sits beside the clause containing the kNN, move the whole predicate to filter "
+            "for pre-selection, or move its excluded operand to prohibited there for a pure negation.");
+      }
       auto* compiled = context.pool.make<CompiledBoolean>();
       compiled->singleChild = normalized.singleChild;
       compiled->ruleMask = normalized.ruleMask;
@@ -713,6 +627,13 @@ private:
       compiled->filter = persistClauses(context.pool, normalized.filter);
       return compiled;
     });
+  }
+
+  template <class Single, class Composite>
+  decltype(auto) dispatchWeight(PlanningContext& planning, Single&& single, Composite&& composite) const {
+    auto& plan = logicalPlan(planning);
+    if (plan.singleChild != nullptr) return single(*plan.singleChild);
+    return composite(plan);
   }
 
 public:
@@ -1161,36 +1082,44 @@ public:
 
   FilterKeyScope appendFilterKey(FilterKeyBuilder& out,
                                  const FilterKeyContext& ctx) const override {
-    MemPool pool;
-    auto roles = effectiveRoles(pool);
     out.appendKind(kind);
     out.appendInt32(minShouldMatch);
     FilterKeyScope scope = FilterKeyScope::SEGMENT_STABLE;
-    auto appendRole = [&](FilterKeyTag role, std::span<Query*> clauses) {
+    auto appendRole = [&](FilterKeyTag role, std::span<Query* const> clauses) {
       out.appendTag(role);
       out.appendSize(clauses.size());
       for (Query* clause : clauses) {
-        scope = strongestFilterKeyScope(
-            scope, clause->appendFilterKey(out, ctx));
+        scope = strongestFilterKeyScope(scope, clause->appendFilterKey(out, ctx));
       }
     };
-    appendRole(FilterKeyTag::BOOLEAN_MANDATORY, roles.mandatory);
-    bool dropOptional = (!roles.mandatory.empty() || !roles.filter.empty())
-        && minShouldMatch < 1;
-    appendRole(FilterKeyTag::BOOLEAN_OPTIONAL,
-               dropOptional ? std::span<Query*>{} : std::span<Query*>(roles.optional));
-    appendRole(FilterKeyTag::BOOLEAN_PROHIBITED, roles.prohibited);
-    appendRole(FilterKeyTag::BOOLEAN_FILTER, roles.filter);
+    appendRole(FilterKeyTag::BOOLEAN_MANDATORY, mandatory);
+    bool dropOptional = (!mandatory.empty() || !filter.empty()) && minShouldMatch < 1;
+    appendRole(FilterKeyTag::BOOLEAN_OPTIONAL, dropOptional ? std::span<Query* const>{} : optional);
+    if (minShouldMatch > 1 && optional.size() > 1) {
+      // Membership keys are coarser than scoring equality. Record which clauses vote.
+      MemPool pool;
+      auto duplicates = findDuplicateScoringGroups(pool, optional);
+      for (size_t i = 0; i < optional.size();) {
+        uint8_t kept = 0;
+        for (unsigned bit = 0; bit < 8 && i < optional.size(); bit++, i++) {
+          if (duplicates.kept(i)) kept |= (uint8_t) (1U << bit);
+        }
+        out.appendByte(kept);
+      }
+    }
+    appendRole(FilterKeyTag::BOOLEAN_PROHIBITED, prohibited);
+    appendRole(FilterKeyTag::BOOLEAN_FILTER, filter);
     return scope;
   }
 
-  bool shapeConsumesDomain() const {
-    for (auto clauses : {mandatory, optional, prohibited, filter}) {
-      for (const auto* clause : clauses) {
-        if (luxir::logicalConsumesDomain(*clause)) return true;
-      }
-    }
-    return false;
+  bool shapeConsumesDomain(DomainConsumer match) const {
+    return anyLogicalConsumer(mandatory, match) || anyLogicalConsumer(optional, match)
+        || anyLogicalConsumer(filter, match) || (match == DomainConsumer::ANY && anyLogicalConsumer(prohibited));
+  }
+
+  bool shapeExactDomainIdentity() const {
+    return mandatory.empty() && filter.empty() && prohibited.empty() && optional.size() == 1
+        && minShouldMatch <= 1 && luxir::exactDomainIdentity(*optional.front());
   }
 
   ScoreProfile shapeScoreProfile() const {
@@ -1276,6 +1205,8 @@ public:
       .filter = {plan.filter.data(), plan.filter.size()},
     };
   }
+
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
 
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;

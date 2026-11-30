@@ -259,9 +259,11 @@ also set a `domain`:
 
 `domain.query` replaces the incoming document set with that query's matches
 across the operation's view. Without it, the operation inherits its incoming set.
-`domain.filter` adds local constraints in either case. With a replacement
-query, `apply_parent_filters: true` reapplies the owning list's filters,
-including facet selections, while respecting `except_ops`. It defaults to
+`domain.filter` adds local constraints in either case. Each filter sees the
+same incoming set, and a replacement query runs over the documents that pass
+all local filters. With a replacement query, `apply_parent_filters: true`
+reapplies the owning list's filters, including facet selections, before the
+local filters and respects `except_ops`. It defaults to
 false and requires `domain.query`; it does not restore the parent's query or
 ancestor matching query. Beneath buckets, a reset preserves every enclosing
 bucket identity, including group key equality; see

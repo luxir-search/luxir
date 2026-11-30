@@ -15,12 +15,14 @@
 
 namespace luxir {
 
-StoredFieldsMetadata::StoredFieldsMetadata(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) {
-  const auto& stored = *fieldInfo.stored();
-  auto bytes = reader.core().slice(stored.names(), ReadClass::METADATA);
+StoredFieldsMetadata::StoredFieldsMetadata(std::shared_ptr<InputFile> file, const field_parts::Stored& stored,
+                                           SegmentReadContext context)
+    : file(std::move(file)), namesReads(ReadRole::PERSISTENT), dictionaryPart(stored.dictionary()) {
+  auto part = stored.names();
+  auto bytes = namesReads.scope.pin(ReadPart(*this->file, part.location.offset(), part.bytes, PartKind::STORED_INDEX).whole());
   InputStream input(bytes.data(), bytes.data() + bytes.size());
   auto invalid = [&](std::string_view reason) {
-    corruptSegment(reader.core().segmentName(), reason, std::string_view(fieldInfo.name), stored.location.filenum());
+    context.invalid(reason);
   };
   auto count = input.tryVint();
   if (!count) invalid(count.error());
@@ -67,6 +69,53 @@ void addOpenedStats(PostingsReader::FieldCacheStats& stats, size_t bytes) {
 
 } // namespace
 
+struct StoredFieldsMetadata::StoredDictionaryResource {
+  std::shared_ptr<InputFile> file;
+  ResourceReadScope reads;
+  ReadView bytes;
+  mutable std::atomic<const StoredDecompressionDictionary*> decoder = nullptr; // Borrows bytes until destroyed.
+
+  StoredDictionaryResource(std::shared_ptr<InputFile> file, field_parts::Slice part)
+      : file(std::move(file)), reads(ReadRole::PERSISTENT),
+        bytes(reads.scope.pin(ReadPart(*this->file, part.location.offset(), part.bytes, PartKind::STORED).whole())) {}
+  ~StoredDictionaryResource() { delete decoder.load(std::memory_order_relaxed); }
+};
+
+StoredFieldsMetadata::~StoredFieldsMetadata() { delete dictionaryResource.load(std::memory_order_relaxed); }
+
+const StoredFieldsMetadata::StoredDictionaryResource* StoredFieldsMetadata::openDictionary() const {
+  if (!dictionaryPart) return nullptr;
+  return acquire(dictionaryResource, [&] {
+    return std::make_unique<StoredDictionaryResource>(file, dictionaryPart);
+  }, [](const StoredDictionaryResource& entry) { accountOpened(sizeof(entry)); });
+}
+
+std::string_view StoredFieldsMetadata::dictionary() const {
+  auto* resource = openDictionary();
+  return resource ? std::string_view(resource->bytes) : std::string_view();
+}
+
+const StoredDecompressionDictionary* StoredFieldsMetadata::decompressionDictionary() const {
+  auto* resource = openDictionary();
+  if (!resource) return nullptr;
+  return acquire(resource->decoder, [&] {
+    return std::make_unique<StoredDecompressionDictionary>(std::string_view(resource->bytes));
+  }, [](const StoredDecompressionDictionary& entry) { accountOpened(entry.allocatedBytes()); });
+}
+
+struct PostingsReader::LeafResource {
+  std::shared_ptr<InputFile> file;
+  ResourceReadScope reads;
+  NumColumnFormat::LeafMeta view;
+
+  LeafResource(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) : reads(ReadRole::PERSISTENT) {
+    auto part = fieldInfo.numberColumn()->index();
+    file = reader.core().files[part.location.filenum()].file;
+    auto bytes = reads.scope.pin(ReadPart(*file, part.location.offset(), part.bytes, PartKind::COLUMN_INDEX).whole());
+    view = readNumericLeafMeta(bytes, fieldInfo.numValues, segmentReadContext(reader.core(), fieldInfo, part.location.filenum()));
+  }
+};
+
 // One opened resource, linked into the reader's list for this row space.
 struct PostingsReader::StoredResource {
   StoredResource* next = nullptr;  // Next published resource, immutable after insertion.
@@ -74,7 +123,9 @@ struct PostingsReader::StoredResource {
   StoredFieldsMetadata metadata;  // Opened names and optional decompressor dictionary.
 
   StoredResource(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
-      : ordinal(fieldInfo.ordinal), metadata(reader, fieldInfo) {}
+      : ordinal(fieldInfo.ordinal),
+        metadata(reader.core().files[fieldInfo.stored()->location.filenum()].file, *fieldInfo.stored(),
+                 segmentReadContext(reader.core(), fieldInfo, fieldInfo.stored()->location.filenum())) {}
 
   size_t allocatedBytes() const {
     return sizeof(*this) - sizeof(metadata) + metadata.allocatedBytes();
@@ -220,12 +271,10 @@ const NumColumnFormat::LeafMeta* PostingsReader::openNumericLeafMeta(const Decod
   const auto* number = fieldInfo.numberColumn();
   if (!number || !FieldType::isNumericColumn(fieldInfo.type)
       || fieldInfo.docsWithField != maxDoc() || fieldInfo.endValueRanks()) return nullptr;
-  return acquire(openedField(fieldInfo), [&] {
-    auto index = number->index();
-    auto metadata = readNumericLeafMeta(core().slice(index, ReadClass::METADATA), fieldInfo.numValues,
-        segmentReadContext(core(), fieldInfo, index.location.filenum()));
-    return std::make_unique<NumColumnFormat::LeafMeta>(metadata);
-  }, [](const NumColumnFormat::LeafMeta& entry) { accountOpened(sizeof(entry)); });
+  auto* resource = acquire(openedField(fieldInfo), [&] {
+    return std::make_unique<LeafResource>(*this, fieldInfo);
+  }, [](const LeafResource& entry) { accountOpened(sizeof(entry)); });
+  return &resource->view;
 }
 
 const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFieldRecord& fieldInfo) {
@@ -246,15 +295,6 @@ const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFiel
   } while (!publishOnce(storedResources, head, fresh));
   accountOpened(head->allocatedBytes());
   return &head->metadata;
-}
-
-const StoredDecompressionDictionary* PostingsReader::openStoredDictionary(const field_parts::Stored& stored,
-                                                                           const StoredFieldsMetadata& metadata) {
-  auto dictionary = stored.dictionary();
-  if (!dictionary) return nullptr;
-  return acquire(metadata.decoder, [&] {
-    return std::make_unique<StoredDecompressionDictionary>(std::string_view(core().slice(dictionary)));
-  }, [](const StoredDecompressionDictionary& entry) { accountOpened(entry.allocatedBytes()); });
 }
 
 PostingsReader::FieldCacheStats PostingsReader::fieldCacheStats() const noexcept {
@@ -285,8 +325,9 @@ PostingsReader::FieldCacheStats PostingsReader::fieldCacheStats() const noexcept
   }
   for (auto* resource = storedResources.load(std::memory_order_acquire); resource; resource = resource->next) {
     addOpenedStats(stats, resource->allocatedBytes());
-    if (auto* decoder = resource->metadata.decoder.load(std::memory_order_acquire)) {
-      addOpenedStats(stats, decoder->allocatedBytes());
+    if (auto* dictionary = resource->metadata.dictionaryResource.load(std::memory_order_acquire)) {
+      addOpenedStats(stats, sizeof(*dictionary));
+      if (auto* decoder = dictionary->decoder.load(std::memory_order_acquire)) addOpenedStats(stats, decoder->allocatedBytes());
     }
   }
   stats.bytes += stats.pageBytes + stats.entryBytes + stats.openedPageBytes + stats.openedEntryBytes;

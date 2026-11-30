@@ -7474,6 +7474,25 @@ TEST(FilterCacheTest, recursiveRawBuildExceptionReleasesBothClaims) {
   EXPECT_EQ(FilterCache::Probe::Kind::BUILD, innerRetry.kind());
 }
 
+TEST(FilterCacheTest, warningCaptureKeepsDistinctMessagesFromWorkers) {
+  WarningCapture request(nullptr);
+  request.warnOnce("underfill", "left");
+  WarningCapture build(&request);
+  auto warn = [&] {
+    build.warnOnce("underfill", "left");
+    build.warnOnce("underfill", "right");
+  };
+  std::thread worker(warn);
+  warn();
+  worker.join();
+  for (auto* capture : {&build, &request}) {
+    auto warnings = std::move(*capture).take();
+    ASSERT_EQ(2u, warnings.size());
+    EXPECT_EQ("left", warnings[0].message);
+    EXPECT_EQ("right", warnings[1].message);
+  }
+}
+
 TEST(FilterCacheTest, readerStableUseRejectsRawByproductPublication) {
   FilterCacheConfig config = testConfig();
   config.admissionThreshold = 1;
@@ -8541,6 +8560,79 @@ TEST(FilterCacheIntegrationTest, membershipProjectionCachesScoreOnlyAndMembershi
             afterReaderBuild.readerStableHits);
 }
 
+TEST(FilterCacheIntegrationTest, minMatchFilterCachesDistinctDuplicatePatterns) {
+  using namespace luxir::test;
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  constexpr std::string_view collection = "filter_cache_min_match";
+  CollectionHelper helper(node, collection);
+  installVectorSchema(helper.collection());
+  auto cacheConfig = testConfig();
+  cacheConfig.admissionThreshold = 1;
+  auto cache = std::make_shared<FilterCache>(cacheConfig);
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  readers.filterCache = cache;
+  ASSERT_TRUE(helper.indexAll(std::array{
+      flatdoc("id", "x", "tag_w", "x", "embedding_v", std::vector<float>{0, 0}),
+      flatdoc("id", "b", "tag_w", "b", "embedding_v", std::vector<float>{2, 0}),
+      flatdoc("id", "other", "tag_w", "other", "embedding_v", std::vector<float>{4, 0})},
+      UpdateMessage::COMMIT).success);
+  auto reader = readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+
+  // Keep exact collection on the clause cache route.
+  SearchOverridesGuard wholeMembership(QueryPrep::disableWholeMembershipPlanForTests);
+  QueryPrep::disableWholeMembershipPlanForTests = true;
+  auto run = [&](bool knn, bool decorated) {
+    auto request = localReq(node.getSearchEngine());
+    auto& cursor = request->collection(collection)
+                       .topDocs("q").allQuery().fields({"id"}).countLimit().limit(-1);
+    auto& mr = cursor.mr();
+    auto x = knn ? qb::knn(mr, "embedding_v", {0, 0}, 1, 0, /*exact=*/true)
+                 : qb::match(mr, "tag_w", "x");
+    auto second = decorated ? qb::constantScore(mr, x) : x;
+    auto b = qb::match(mr, "tag_w", "b");
+    addFilter(cursor, qb::boolean(mr, {}, {x, second, b}, {}, {}, 2));
+    request->execute();
+    EXPECT_TRUE(request->ok()) << request->toString();
+    std::vector<std::string> ids;
+    for (const auto& doc : request->getDocs("q")) {
+      if (auto* id = find(doc, "id")) ids.push_back(std::get<std::string>(*id));
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+
+  for (bool knn : {false, true}) {
+    for (bool decoratedFirst : {false, true}) {
+      cache->clear();
+      cache->resetAdmission();
+      ASSERT_EQ(0u, cache->entryCountForTest());
+      for (bool decorated : {decoratedFirst, !decoratedFirst}) {
+        SCOPED_TRACE(::testing::Message() << "knn=" << knn << " decorated=" << decorated
+                                          << " decoratedFirst=" << decoratedFirst);
+        auto expected = decorated ? std::vector<std::string>{"x"}
+                                  : std::vector<std::string>{"b", "x"};
+        auto before = cache->counters();
+        EXPECT_EQ(expected, run(knn, decorated));
+        auto built = cache->counters();
+        EXPECT_EQ(before.builds + 1, built.builds);
+        EXPECT_EQ(expected, run(knn, decorated));
+        auto hit = cache->counters();
+        EXPECT_EQ(built.builds, hit.builds);
+        if (knn) {
+          EXPECT_EQ(built.readerStableHits + 1, hit.readerStableHits);
+        } else {
+          EXPECT_EQ(built.hits + 1, hit.hits);
+        }
+      }
+      EXPECT_EQ(2u, cache->entryCountForTest());
+      EXPECT_EQ(reader, readers.getReader());
+    }
+  }
+}
+
 TEST(FilterCacheIntegrationTest, knnRefreshKeepsEntryAndUsesCommitTime) {
   LuxirConfig config;
   config.queryCacheBytes = 0;
@@ -9304,6 +9396,21 @@ TEST(FilterKeyTest, booleanOptionalsEncodeOnlyWhenTheyAffectMembership) {
   EXPECT_NE(keyFor(oneOptional), keyFor(twoOptionals));
 }
 
+TEST(FilterKeyTest, booleanMinMatchEncodesWhichOptionalsMerge) {
+  TermQuery x("f", "x");
+  TermQuery b("f", "b");
+  BoostQuery boostedX(&x, 2.0f);
+  ConstantScoreQuery constantX(&x, 1.0f);
+  ConstantScoreQuery constantB(&b, 1.0f);
+  auto key = [](auto... clauses) {
+    std::array<Query*, sizeof...(clauses)> optional{clauses...};
+    return keyFor(BooleanQuery({}, optional, {}, {}, 2));
+  };
+  EXPECT_NE(key(&x, &x, &b), key(&x, &constantX, &b));
+  EXPECT_NE(key(&x, &x, &b, &constantB), key(&x, &constantX, &b, &b));
+  EXPECT_EQ(key(&x, &x, &b), key(&x, &boostedX, &b));
+}
+
 TEST(FilterKeyTest, termScoreAndExecutionStateStaysOutOfMembershipKey) {
   TermQuery plain("body_w", "alpha");
   TermQuery boosted("body_w", "alpha", 2.5f);
@@ -9330,7 +9437,7 @@ TEST(FilterKeyTest, scoreAndExecutionWrappersPreserveMembershipKey) {
 TEST(FilterKeyTest, requestScopePropagatesSeparatelyFromQueryEquality) {
   NumericPredicateQuery request("when_dt", 1, 2, FilterKeyScope::REQUEST_STABLE);
   NumericPredicateQuery literal("when_dt", 1, 2);
-  // BooleanQuery dedups membership by equals(), independently of cache lifetime.
+  // Scoring equality is independent of cache lifetime.
   EXPECT_TRUE(request.equals(literal));
   EXPECT_EQ(request.hash(), literal.hash());
   EXPECT_NE(keyFor(request), keyFor(literal));
@@ -9338,6 +9445,11 @@ TEST(FilterKeyTest, requestScopePropagatesSeparatelyFromQueryEquality) {
   BooleanQuery compound(clauses, {}, {}, {});
   FilterKeyBuilder out;
   EXPECT_EQ(FilterKeyScope::REQUEST_STABLE, compound.appendFilterKey(out, {}));
+  for (std::array<Query*, 2> optional : {clauses, std::array<Query*, 2>{&request, &literal}}) {
+    BooleanQuery minMatch({}, optional, {}, {}, 2);
+    FilterKeyBuilder key;
+    EXPECT_EQ(FilterKeyScope::REQUEST_STABLE, minMatch.appendFilterKey(key, {}));
+  }
   UncacheableQuery uncacheable(request);
   std::array<Query*, 2> mixed{&request, &uncacheable};
   BooleanQuery rejected(mixed, {}, {}, {});

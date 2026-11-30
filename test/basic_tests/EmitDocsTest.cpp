@@ -18,6 +18,7 @@
 #include "luxir/search/ops/SearchOp.h"
 #include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
+#include "test/TestReadScope.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
@@ -36,6 +37,7 @@ public:
   using LocalReq::LocalReq;
 
   ReplyStatus reply(SearchResponse& response) override {
+    if (response.last) { EXPECT_NE(&readScope, currentReadScope); }
     LocalReq::reply(response);
     if (!response.last && !paused) {
       paused = true;
@@ -337,6 +339,83 @@ TEST_F(EmitDocsTest, resumedLoadsIgnoreUnrelatedContextCancellation) {
   EXPECT_TRUE(req->responses.back()->last);
 }
 
+
+TEST_F(EmitDocsTest, resumedBatchesBindTheRequestAndRestoreTheResumer) {
+  CollectionHelper helper;
+  indexDocs(helper, 5);
+  auto* arena = createArena();
+  auto* paused = arenaCreate<PausingReq>(*arena, helper.getSearchEngine(), *arena);
+  auto req = LocalReqHandle(paused);
+  req->collection(helper.collection().getId().name);
+  addDocsOp(*req.get(), "q", 5);
+  std::atomic<int> loads = 0;
+  Signal::listen("emitDocsColumnsWait", [&](void* request, void*, void*) -> void* {
+    EXPECT_EQ(req.get(), request);
+    EXPECT_EQ(&req->readScope, currentReadScope);
+    ++loads;
+    return nullptr;
+  });
+  helper.getSearchEngine().dispatch(*req.get(), -1, SearchEngine::Receiver::MAY_EXECUTE);
+  int before = loads;
+  auto resume = std::move(paused->resume);
+  ASSERT_TRUE(resume);
+  std::thread resumer([&] {
+    TestReadScope unrelated;
+    auto* previous = currentReadScope;
+    resume();
+    EXPECT_EQ(previous, currentReadScope);
+  });
+  resumer.join();
+  EXPECT_GT(loads, before);
+  ASSERT_EQ(3u, req->responses.size());
+  EXPECT_TRUE(req->responses.back()->last);
+}
+
+TEST_F(EmitDocsTest, inlineResumeCanDestroyTheRequestWithNoBoundPointer) {
+  CollectionHelper helper;
+  indexDocs(helper, 7);
+  auto builder = localReq(helper.getSearchEngine());
+  builder->collection(helper.collection().getId().name);
+  addDocsOp(*builder.get(), "q", 7);
+  struct State {
+    std::function<void()> resume;
+    bool parked = false;
+    bool destroyed = false;
+    int replies = 0;
+  } state;
+  class DeletingRequest final : public SearchRequest {
+    State& state;
+  public:
+    DeletingRequest(SearchEngine& engine, const ReqProto& proto, google::protobuf::Arena& arena, State& state)
+        : SearchRequest(engine, proto, arena), state(state) {}
+    ~DeletingRequest() override {
+      EXPECT_NE(&readScope, currentReadScope);
+      state.destroyed = true;
+    }
+    ReplyStatus reply(SearchResponse& response) override {
+      bool last = response.last;
+      ++state.replies;
+      if (last) { EXPECT_NE(&readScope, currentReadScope); }
+      replyCallback(response);
+      return last ? ReplyStatus::OK : ReplyStatus::PAUSE;
+    }
+    void resumeWhenDrained(std::function<void()> resume) override {
+      if (state.parked) resume();  // A resumed batch immediately resumes again and sends the final reply.
+      else { state.parked = true; state.resume = std::move(resume); }
+    }
+  };
+  auto* arena = createArena();
+  auto* req = arenaCreate<DeletingRequest>(*arena, helper.getSearchEngine(), builder->rawRequest(), *arena, state);
+  helper.getSearchEngine().submit(*req, -2);
+  ASSERT_TRUE(state.resume);
+  EXPECT_FALSE(state.destroyed);
+  auto* previous = currentReadScope;
+  auto resume = std::move(state.resume);
+  resume();
+  EXPECT_TRUE(state.destroyed);
+  EXPECT_EQ(4, state.replies);
+  EXPECT_EQ(previous, currentReadScope);
+}
 
 // A col_val column (a type with no typed arm) follows the same placement as
 // typed columns: an unset slot is missing, ROWS scatters the set values,

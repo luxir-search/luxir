@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "test/StorageTestUtils.h"
 #include <benchmark/benchmark.h>
@@ -470,6 +471,7 @@ void skipReduced(benchmark::State& state) {
 }
 
 void BM_GeoIterate(benchmark::State& state, CorpusShape shape, GeoOp op) {
+  luxir::test::TestReadScope reads;
   BoxCase boxCase = (BoxCase)state.range(0);
   if (!unitTimingCase(shape, boxCase)) {
     skipReduced(state);
@@ -528,6 +530,7 @@ void BM_GeoIterate(benchmark::State& state, CorpusShape shape, GeoOp op) {
 }
 
 void BM_GeoCount(benchmark::State& state, CorpusShape shape) {
+  luxir::test::TestReadScope reads;
   BoxCase boxCase = (BoxCase)state.range(0);
   if (!unitTimingCase(shape, boxCase)) {
     skipReduced(state);
@@ -556,6 +559,7 @@ void BM_GeoCount(benchmark::State& state, CorpusShape shape) {
 }
 
 void BM_GeoEstimate(benchmark::State& state, CorpusShape shape) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) {
     skipReduced(state);
     return;
@@ -581,6 +585,7 @@ void BM_GeoEstimate(benchmark::State& state, CorpusShape shape) {
 
 void BM_GeoDistanceIterate(benchmark::State& state, CorpusShape shape,
                            GeoOp op) {
+  luxir::test::TestReadScope reads;
   DistanceCase distanceCase = (DistanceCase)state.range(0);
   if (!unitTimingCase(shape, distanceCase)) {
     skipReduced(state);
@@ -641,6 +646,7 @@ void BM_GeoDistanceIterate(benchmark::State& state, CorpusShape shape,
 }
 
 void BM_GeoDistanceCount(benchmark::State& state, CorpusShape shape) {
+  luxir::test::TestReadScope reads;
   DistanceCase distanceCase = (DistanceCase)state.range(0);
   if (!unitTimingCase(shape, distanceCase)) {
     skipReduced(state);
@@ -669,6 +675,7 @@ void BM_GeoDistanceCount(benchmark::State& state, CorpusShape shape) {
 }
 
 void BM_GeoDistanceEstimate(benchmark::State& state, CorpusShape shape) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) {
     skipReduced(state);
     return;
@@ -693,6 +700,7 @@ void BM_GeoDistanceEstimate(benchmark::State& state, CorpusShape shape) {
 }
 
 void BM_GeoSize(benchmark::State& state, CorpusShape shape) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) {
     skipReduced(state);
     return;
@@ -710,6 +718,7 @@ void BM_GeoSize(benchmark::State& state, CorpusShape shape) {
 }
 
 void BM_GeoBuild(benchmark::State& state, CorpusShape shape) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) {
     state.SkipWithMessage("geo build benchmark is production-only");
     return;
@@ -744,6 +753,7 @@ void BM_GeoBuild(benchmark::State& state, CorpusShape shape) {
 }
 
 void BM_GeoMerge(benchmark::State& state, CorpusShape shape) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) {
     state.SkipWithMessage("geo merge benchmark is production-only");
     return;
@@ -854,6 +864,7 @@ const PolygonProbes& polygonProbes() {
 
 // Builds the edge trees and grid of one query.
 void BM_GeoPolygonBuild(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int32_t vertices = (int32_t)state.range(0);
   if (!unitPolygonCase(vertices)) return skipReduced(state);
   NoisyCircle circle(vertices);
@@ -871,6 +882,7 @@ void BM_GeoPolygonBuild(benchmark::State& state) {
 // One cell relation, as the BKD walk and its estimate call it, against the
 // linear scan of every edge.
 void BM_GeoPolygonCompare(benchmark::State& state, PolygonImpl impl) {
+  luxir::test::TestReadScope reads;
   int32_t vertices = (int32_t)state.range(0);
   if (!unitPolygonCase(vertices)) return skipReduced(state);
   NoisyCircle circle(vertices);
@@ -900,6 +912,7 @@ void BM_GeoPolygonCompare(benchmark::State& state, PolygonImpl impl) {
 // One point test, as a crossing leaf or a column verifier calls it, against
 // the linear scan; a box over the same points sets the cost scale.
 void BM_GeoPolygonMatches(benchmark::State& state, PolygonImpl impl) {
+  luxir::test::TestReadScope reads;
   int32_t vertices = (int32_t)state.range(0);
   if (!unitPolygonCase(vertices)) return skipReduced(state);
   NoisyCircle circle(vertices);
@@ -929,6 +942,7 @@ void BM_GeoPolygonMatches(benchmark::State& state, PolygonImpl impl) {
 }
 
 void BM_GeoBoxMatches(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   double reach = NoisyCircle::RADIUS;
   BKDBoxRelation box(geo::encodeLatitude(-reach), geo::encodeLatitude(reach),
                      geo::encodeLongitude(-reach), geo::encodeLongitude(reach));
@@ -945,6 +959,7 @@ void BM_GeoBoxMatches(benchmark::State& state) {
 // One polygon query over the uniform corpus through the planned arm, query
 // construction included; the forced scan's count is the expected one.
 void BM_GeoPolygonQuery(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int32_t vertices = (int32_t)state.range(0);
   if (!unitPolygonCase(vertices)) return skipReduced(state);
   GeoFixture& data = fixture(UNIFORM);

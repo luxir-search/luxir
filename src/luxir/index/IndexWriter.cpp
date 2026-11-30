@@ -1,8 +1,10 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/reader/SegmentCore.h"
 #include "IndexWriter.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/store/Manifest.h"
 
 #include <algorithm>
@@ -10,7 +12,10 @@
 #include <typeinfo>
 
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_group.h>
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/api/padded_input.h"
 #include "luxir/store/OutputStream.h"
@@ -244,7 +249,12 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   for (const auto& [name, type] : getSchema()->fieldTypeMap) {
     auto* stored = dynamic_cast<const StoredFieldType*>(type.get());
     if (!stored || !stored->format_.dictionaryBytes) continue;
-    std::string_view bestDictionary;
+    auto token = storedDictionaries.token(name, stored->format_);
+    if (!token) continue;
+    // The winner is chosen from catalog records alone; only its dictionary
+    // is read, so a writer over remote segments fetches one per field.
+    std::shared_ptr<SegmentCore> bestCore;
+    field_parts::Slice bestDictionary;
     int64_t bestBytes = -1;
     uint64_t bestSegId = 0;
     for (const auto& [id, seg] : segInfos) {
@@ -254,20 +264,21 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
         const auto* field = reader->fieldInfo(name);
         const auto* part = field ? field->stored() : nullptr;
         if (!part || !part->dictionaryBytes) continue;
-        auto dictionary = std::string_view(readerCore->slice(part->dictionary()));
         auto bytes = part->chunksBytes;
         if (bytes > bestBytes || (bytes == bestBytes && id < bestSegId)) {
           bestBytes = bytes;
           bestSegId = id;
-          bestDictionary = dictionary;
+          bestCore = readerCore;
+          bestDictionary = part->dictionary();
         }
       }
     }
-    auto token = storedDictionaries.token(name, stored->format_);
-    if (!bestDictionary.empty() && token) {
-      storedDictionaries.publish(name, *token,
-          std::make_shared<const StoredDictionary>(std::string(bestDictionary)));
-    }
+    if (!bestCore) continue;
+    OperationReadScope reads;
+    auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
+    if (dictionary.empty()) continue;
+    storedDictionaries.publish(name, *token,
+        std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
   }
   {
     std::lock_guard<std::mutex> lock(indexMutex);
@@ -834,9 +845,16 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
   auto schema = change(previous.get());
   if (!schema) throw std::invalid_argument("Schema change returned no schema");
   auto before = previous->signatures(true);
-  for (const auto& [name, signature] : schema->signatures(true)) {
+  auto after = schema->signatures(true);
+  bool scanVectorColumns = false;
+  for (const auto& [name, signature] : after) {
     auto old = before.find(name);
+    if (signature.vectorEncoding && (old == before.end() || !old->second.vectorEncoding
+        || !vcodec::convertible(*old->second.vectorEncoding, *signature.vectorEncoding))) {
+      scanVectorColumns = true;
+    }
     if (old == before.end()) continue;
+    auto* type = schema->getFieldTypePtr(name);
     auto oldUnit = old->second.properties.find("unit");
     auto newUnit = signature.properties.find("unit");
     if (oldUnit != old->second.properties.end() && newUnit != signature.properties.end()
@@ -846,7 +864,6 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
     }
     // Existing segments hold only the postings of an indexed string written
     // without a column, and ARRAY sequences cannot be rebuilt from those.
-    auto* type = schema->getFieldTypePtr(name);
     auto oldColumn = old->second.properties.find("column");
     if (type && FieldType::storage(type->type()) == FieldType::Storage::TERMS && type->indexed()
         && type->hasColumn() && oldColumn != old->second.properties.end()
@@ -856,10 +873,61 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
           name));
     }
   }
+  if (!scanVectorColumns) {
+    // Removing a vector definition can expose a different template.
+    scanVectorColumns = std::ranges::any_of(before, [&](const auto& entry) {
+      if (!entry.second.vectorEncoding) return false;
+      auto next = after.find(entry.first);
+      return next == after.end() || !next->second.vectorEncoding;
+    });
+  }
   std::pmr::monotonic_buffer_resource arena;
   api::IndexInfo info;
   if (!api::decode(info, api::copyToPaddedInput(*lastSnapshot.load()->bytes, arena), arena)) {
     throw std::runtime_error("Failed to decode published manifest");
+  }
+  if (scanVectorColumns) {
+    // Unpublished rows may retain their old encoding, and merge admission keeps the two sides apart.
+    std::vector<SegInfo*> published;
+    published.reserve(info.segments.size());
+    {
+      // publicationMutex keeps published segments alive even if a merge
+      // moves them to segmentsToDelete after we release indexMutex.
+      std::lock_guard indexLock(indexMutex);
+      for (const auto& segment : info.segments) {
+        if (auto it = segInfos.find(segment.seg_id); it != segInfos.end()) {
+          published.push_back(it->second.get());
+        } else {
+          auto retired = std::ranges::find_if(segmentsToDelete,
+              [&](const auto& seg) { return seg->segId == segment.seg_id; });
+          if (retired == segmentsToDelete.end()) throw std::logic_error("Published segment has no writer state");
+          published.push_back(retired->get());
+        }
+      }
+    }
+    for (auto* seg : published) {
+      auto core = acquireSegmentCore(*seg);
+      for (const auto& space : core->spaces()) {
+        auto& reader = *core->spaceReader(space.path);
+        for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
+          auto header = reader.fieldHeader(ordinal);
+          if (FieldType::storage(header.type) != FieldType::Storage::VECTOR || header.numValues == 0) continue;
+          std::string_view name(header.name);
+          auto* type = dynamic_cast<const VectorFieldType*>(schema->getFieldTypePtr(name));
+          if (!type) continue;
+          const auto* record = reader.fieldInfo(ordinal);
+          if (!record->bytesColumn()) continue;
+          auto encoding = VectorReader::encodingOf(*record);
+          if (!vcodec::convertible(encoding, type->encoding())) {
+            auto* oldType = dynamic_cast<const VectorFieldType*>(previous->getFieldTypePtr(name));
+            if (oldType && !vcodec::convertible(encoding, oldType->encoding())) continue;
+            throw SchemaError(std::format(
+                "Cannot change encoding of existing vector field '{}' between {} and {}; reindex into a new field",
+                name, vcodec::name(encoding), vcodec::name(type->encoding())));
+          }
+        }
+      }
+    }
   }
   publish(info, arena, std::move(schema));
   auto published = lastSnapshot.load();
@@ -2204,7 +2272,7 @@ bool eligibleVectorOverlayName(const Schema& schema, std::string_view overlayNam
   auto* ft = schema.getFieldTypePtr(overlayName);
   if (ft == nullptr || ft->type() != FieldType::VECTOR) return false;
   auto* vft = (const VectorFieldType*)ft;
-  return vft->knnSearchable();
+  return vft->annIndexable();
 }
 
 std::vector<std::string> collectValidatedExactVectorOverlayNames(
@@ -2228,21 +2296,26 @@ std::vector<std::string> collectValidatedExactVectorOverlayNames(
 
 } // namespace
 
+// Merge admission can acquire a core under indexMutex. The file inventory is
+// immutable, so this needs no writer lock and can also be used by schema checks.
+std::shared_ptr<SegmentCore> IndexWriter::acquireSegmentCore(const SegInfo& seg) {
+  if (auto core = seg.sharedSegmentCore.load()) return core;
+  std::shared_ptr<IndexReader> reader;
+  if (const auto* published = publishedSegment(seg, reader)) {
+    if (auto core = published->segmentCoreShared()) return core;
+  }
+  auto source = SegmentCore::source(seg.segId, seg.creatorEpoch, seg.catalog, seg.maxDoc, seg.baseFiles);
+  return SegmentCore::create(dir, seg.segId, seg.creatorEpoch, source);
+}
+
 // Benign load-then-store race: the commit thread and a merge thread can both
 // miss and each create a SegmentCore for a source segment - both are valid,
 // one is wasted, last store wins.  Deliberately NOT a lock or CAS; do not
-// "fix" this into synchronization. Merge admission calls this with indexMutex
-// held, so nothing here may take it: the base file inventory is immutable.
-//
+// "fix" this into synchronization.
 std::shared_ptr<SegmentCore> IndexWriter::getSegmentCore(SegInfo& seg) {
   auto core = seg.sharedSegmentCore.load();
   if (!core) {
-    std::shared_ptr<IndexReader> reader;
-    if (const auto* published = publishedSegment(seg, reader)) core = published->segmentCoreShared();
-    if (!core) {
-      auto source = SegmentCore::source(seg.segId, seg.creatorEpoch, seg.catalog, seg.maxDoc, seg.baseFiles);
-      core = SegmentCore::create(dir, seg.segId, seg.creatorEpoch, source);
-    }
+    core = acquireSegmentCore(seg);
     seg.sharedSegmentCore.store(core);
   }
   auto& pr = core->rootReader();
@@ -2879,6 +2952,49 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         if (!segs.empty()) mergeLevel = _mergeLevelLocked(*segs.front());
       }
 
+      // Pick a side for each vector field before admission, so an early
+      // minority segment cannot keep the majority from merging.
+      struct EncodingVote {
+        VectorEncoding first;
+        size_t bit = 0;
+        size_t floating = 0;
+        VectorEncoding selected = first;
+      };
+      struct Candidate {
+        std::shared_ptr<SegmentCore> core;
+        std::vector<std::pair<std::string_view, VectorEncoding>> encodings;
+      };
+      boost::unordered_flat_map<std::string_view, EncodingVote> votes;
+      std::vector<Candidate> candidates;
+      candidates.reserve(segs.size());
+      for (auto* seg : segs) {
+        auto& candidate = candidates.emplace_back(getSegmentCore(*seg));
+        for (const auto& space : candidate.core->spaces()) {
+          auto& reader = *candidate.core->spaceReader(space.path);
+          for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
+            auto header = reader.fieldHeader(ordinal);
+            if (FieldType::storage(header.type) != FieldType::Storage::VECTOR) continue;
+            const auto* record = reader.fieldInfo(ordinal);
+            if (!record->bytesColumn()) continue;
+            auto encoding = VectorReader::encodingOf(*record);
+            std::string_view name(record->name);
+            candidate.encodings.emplace_back(name, encoding);
+            auto& vote = votes.try_emplace(name, EncodingVote{encoding}).first->second;
+            if (encoding == VectorEncoding::BIT) ++vote.bit;
+            else ++vote.floating;
+          }
+        }
+      }
+      auto schema = getSchema();
+      for (auto& [name, vote] : votes) {
+        if (vote.bit == 0 || vote.floating == 0) continue;
+        if (vote.bit != vote.floating) {
+          vote.selected = vote.bit > vote.floating ? VectorEncoding::BIT : VectorEncoding::F32;
+        } else if (auto* type = dynamic_cast<const VectorFieldType*>(schema->getFieldTypePtr(name))) {
+          vote.selected = type->encoding();
+        }
+      }
+
       // Segment-local ords are signed int32. Admit only sources whose summed
       // per-field term dictionaries remain below the flush-side limit. Text
       // dictionaries are exempt because they do not produce an ord column.
@@ -2893,14 +3009,23 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       boost::unordered_flat_map<std::string, int64_t> pathRows;
       std::vector<SegInfo*> admitted;
       admitted.reserve(segs.size());
-      for (SegInfo* seg : segs) {
+      for (size_t i = 0; i < segs.size(); ++i) {
+        auto* seg = segs[i];
+        const auto& candidate = candidates[i];
+        auto incompatible = std::ranges::find_if(candidate.encodings, [&](const auto& column) {
+          return !vcodec::convertible(column.second, votes.at(column.first).selected);
+        });
+        if (incompatible != candidate.encodings.end()) {
+          INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because vector field '{}' is outside the selected encoding group",
+                      seg->name(), incompatible->first);
+          continue;
+        }
         if (!MergeCostModel::docsFit(mergedDocs, seg->liveDocs)) {
           INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merged segment would exceed MAX_SEGMENT_DOCS",
                       seg->name());
           continue;
         }
-        auto postingsReaderCore = getSegmentCore(*seg);
-        MemPool metadataPool;
+        const auto& postingsReaderCore = candidate.core;
         boost::unordered_flat_map<std::string, int64_t> additions;
         boost::unordered_flat_map<std::string, int64_t> vectorAdditions;
         auto fieldsFit = [&](PostingsReader& reader) {
@@ -2930,8 +3055,8 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         };
         bool fits = fieldsFit(postingsReaderCore->rootReader());
         std::vector<std::pair<std::string, int64_t>> nextRows;
-        for (size_t i = 1; fits && i < postingsReaderCore->spaces().size(); i++) {
-          const auto& space = postingsReaderCore->spaces()[i];
+        for (size_t j = 1; fits && j < postingsReaderCore->spaces().size(); j++) {
+          const auto& space = postingsReaderCore->spaces()[j];
           // Physical rows bound the merged space from above: rows of deleted
           // roots still count, so a merge that would fit once they are dropped
           // can be skipped.
@@ -3673,11 +3798,42 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
   return out;
 }
 
+// One target's delete spans and reader state, kept through prefetch and application.
+struct IndexWriter::SegmentDeletes {
+  SegInfo& seg;
+  boost::container::small_vector<SortedDeletes::EntrySpan, 8> spans;
+  std::shared_ptr<SegmentCore> core;
+  const DecodedFieldRecord* field = nullptr;
+  std::optional<IdFilter> filter;
+  bool lookup = false;
+  std::exception_ptr error;
+
+  explicit SegmentDeletes(SegInfo& seg) : seg(seg) {}
+
+  void clip(const IdRange& range) {
+    for (auto& span : spans) span = clipDeletes(span, range);
+    auto empty = std::ranges::remove_if(spans, [](auto span) { return span.empty(); });
+    spans.erase(empty.begin(), empty.end());
+  }
+
+  bool mayHold(const SortedDeletes::Entry& entry) const {
+    return entry.val().deleteWatermark != 0 && (!filter || filter->mayContain((std::string_view)entry));
+  }
+};
+
 // This is where seg.liveGen can change. A snapshot segment's personal deletes
 // stay put meanwhile: a merge attaches them to a new output under indexMutex,
 // and the snapshot holds that output whole or not at all. Returns the ids
 // looked up in segment dictionaries, summed over segments.
+// Select spans and prepare cores, prefetch filters, then prefetch lookup parts
+// for surviving segments and apply their deletes. Once the cores are open,
+// base-file reads have at most two potentially nonempty prefetch rounds, each
+// issuing across all segments and waiting once. Every backend runs these stages.
+// Files with free views issue nothing. A failed batch is logged and the parts
+// it left unheld are acquired on use.
 uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
   std::atomic<uint64_t> applications = 0;
   // Apply deletes to segments in parallel.  Each task writes new liveDocs
   // filenames into its own segment's unsyncedFiles (single owner per task, no
@@ -3687,21 +3843,87 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
   // data and overlay files.
   // The waiting commit thread must not execute an unrelated merge or flush.
   oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::task_group tg;
+    std::vector<SegmentDeletes> work;
+    work.reserve(app.targets.size());
     for (SegInfo* seg : app.targets) {
-      tg.run([this, seg, &app, &applications]() {
-        // Packets apply span by span, unmerged: a document goes when any fact for
-        // its id outranks its birth, which is what a merged maximum would decide.
-        boost::container::small_vector<SortedDeletes::EntrySpan, 8> spans;
-        auto add = [&](const SortedDeletes& packet) {
-          if (packet.sourceSegId == seg->segId || !mayApplyDeletes(*seg, packet)) return;
-          for (auto& span : packet.lists()) spans.push_back(span);
+      // Packets apply span by span, unmerged: a document goes when any fact for
+      // its id outranks its birth, which is what a merged maximum would decide.
+      auto& target = work.emplace_back(*seg);
+      auto add = [&](const SortedDeletes& packet) {
+        if (packet.sourceSegId == seg->segId || !mayApplyDeletes(*seg, packet)) return;
+        for (auto span : packet.lists()) target.spans.push_back(span);
+      };
+      for (const auto& packet : app.pending.deletes) add(*packet);
+      for (const auto& packet : seg->personalDeletes.deletes) {
+        if (!app.pending.deletes.contains(packet) && app.selected.deletes.contains(packet)) add(*packet);
+      }
+      if (target.spans.empty()) work.pop_back();
+    }
+    if (work.empty()) return;
+    // A core open or filter retry can block. Keep each segment in its own task.
+    const oneapi::tbb::simple_partitioner perSegment;
+    oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
+      ReadScopeBinding binding(&reads.scope);
+      prepareDeletes(work[i]);
+    }, perSegment);
+
+    auto frontier = [&](const char* name, auto issue) {
+      std::optional<ReadRound> round;
+      std::vector<std::pair<SegmentDeletes*, size_t>> slots;
+      for (auto& target : work) {
+        auto require = [&](field_parts::Slice slice, PartKind kind) {
+          if (!slice || ReadAdvice::isDirect(*target.core->getFile(slice.location.filenum()))) return;
+          try {
+            if (!round) round.emplace(reads.scope);
+            auto slot = round->require(target.core->part(slice, kind).whole());
+            slots.emplace_back(&target, slot);
+          } catch (...) {
+            target.error = std::current_exception();
+          }
         };
-        for (const auto& packet : app.pending.deletes) add(*packet);
-        for (const auto& packet : seg->personalDeletes.deletes) {
-          if (!app.pending.deletes.contains(packet) && app.selected.deletes.contains(packet)) add(*packet);
+        issue(target, require);
+      }
+      if (round) {
+        round->submit();
+        round->wait();
+        for (auto [target, slot] : slots) if (!round->ok(slot)) target->error = round->error(slot);
+        // Keep successful coverage; failed speculation is retried by the demand pin.
+        round->adopt();
+      }
+      for (auto& target : work) {
+        if (target.error) {
+          LOG_DEBUG("Delete prefetch ({}) failed for segment {}; retrying needed parts on use", name, target.seg.name());
+          target.error = nullptr;
         }
-        applications.fetch_add(applyDeletes(*seg, spans), std::memory_order_relaxed);
+      }
+    };
+    frontier("filters", [](SegmentDeletes& target, auto&& require) {
+      if (target.field) require(target.field->idFilter(), PartKind::ID_FILTER);
+    });
+    oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
+      ReadScopeBinding binding(&reads.scope);
+      auto& target = work[i];
+      if (!target.field) return;
+      // The id filter proves most absent ids absent: those skip the dictionary,
+      // and a segment that can hold none of them is not touched further.
+      target.filter = target.core->idFilter();
+      target.lookup = std::ranges::any_of(target.spans, [&](auto span) {
+        return std::ranges::any_of(span, [&](const auto& entry) { return target.mayHold(entry); });
+      });
+      if (target.lookup) Signal::emit("deleteLookupInSegment", (void*)(int64_t)target.seg.segId);
+    }, perSegment);
+
+    frontier("terms", [&](SegmentDeletes& target, auto&& require) {
+      if (!target.lookup) return;
+      TermsEnum::wholeReadParts(*target.field, require);
+      require(target.core->versionRunsPart(), PartKind::VERSIONS);
+    });
+
+    oneapi::tbb::task_group tg;
+    for (const auto& target : work) {
+      if (target.lookup) tg.run([this, &target, &applications, readScope = &reads.scope] {
+        ReadScopeBinding binding(readScope);
+        applications.fetch_add(applyDeletes(target), std::memory_order_relaxed);
       });
     }
     tg.wait();
@@ -3709,54 +3931,29 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
   return applications.load(std::memory_order_relaxed);
 }
 
-uint64_t IndexWriter::applyDeletes(SegInfo& seg, std::span<const SortedDeletes::EntrySpan> spans) {
-  if (spans.empty()) {
-    return 0;
-  }
-
+void IndexWriter::prepareDeletes(SegmentDeletes& target) {
+  auto& seg = target.seg;
   // Test hook: reports each segment selected for delete application this commit.
   // Called in parallel for different segments, so consumers should synchronize when applicable.
-  luxir::Signal::emit("deleteAppliedToSegment", (void*)(int64_t)seg.segId);
-
-  boost::container::small_vector<SortedDeletes::EntrySpan, 8> clipped;
-  auto clip = [&](const IdRange& range) {
-    clipped.clear();
-    for (auto span : spans) {
-      span = clipDeletes(span, range);
-      if (!span.empty()) clipped.push_back(span);
-    }
-  };
+  Signal::emit("deleteAppliedToSegment", (void*)(int64_t)seg.segId);
   auto range = seg.idRange.load();
   if (range) {
-    clip(*range);
-    if (clipped.empty()) return 0;
+    target.clip(*range);
+    if (target.spans.empty()) return;
   }
-
-  // Read the segment to find documents that should be deleted
-  auto core = getSegmentCore(seg);
-  PostingsReader& reader = core->rootReader();
-  int32_t maxDocId = reader.maxDoc();
-
+  target.core = getSegmentCore(seg);
   if (!range) {
-    clip(*seg.idRange.load());
-    if (clipped.empty()) return 0;
+    target.clip(*seg.idRange.load());
+    if (target.spans.empty()) return;
   }
+  target.field = target.core->rootReader().fieldInfo("id");
+  if (!target.field) LOG_WARN("applyDeletes: segment {} has no 'id' field", seg.name());
+}
 
-  // Read the "id" field using TermsEnum
-  auto* idFieldInfo = reader.fieldInfo("id");
-  if (!idFieldInfo) {
-    LOG_WARN("applyDeletes: segment {} has no 'id' field", seg.name());
-    return 0;
-  }
-
-  // The id filter proves most absent ids absent: those skip the dictionary,
-  // and a segment that can hold none of them is not touched further.
-  auto idFilter = core->idFilter();
-  auto mayHold = [&](const auto& entry) {
-    return entry.val().deleteWatermark != 0 && (!idFilter || idFilter->mayContain((std::string_view)entry));
-  };
-  if (std::ranges::none_of(clipped, [&](auto span) { return std::ranges::any_of(span, mayHold); })) return 0;
-  Signal::emit("deleteLookupInSegment", (void*)(int64_t)seg.segId);
+uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
+  auto& seg = target.seg;
+  auto& reader = target.core->rootReader();
+  int32_t maxDocId = reader.maxDoc();
 
   // Load existing LiveDocs if they exist: the published reader's when it
   // holds this generation
@@ -3816,14 +4013,16 @@ uint64_t IndexWriter::applyDeletes(SegInfo& seg, std::span<const SortedDeletes::
     newDeletesCount.fetch_add(cleared, std::memory_order_relaxed);
     hits.clear();
   };
+  auto* readScope = currentReadScope;
   auto apply = [&](SortedDeletes::EntrySpan span) {
+    ReadScopeBinding binding(readScope);
     auto guard = MemPool::threadLocalPoolGuard();
-    TermsEnum termsEnum(guard.pool(), reader, *idFieldInfo);
+    TermsEnum termsEnum(guard.pool(), reader, *target.field);
     std::vector<DeleteCandidate> hits;
     auto scratch = indexRamBudget->forceAcquire(0);
     uint64_t probed = 0;
     for (auto& entry : span) {
-      if (!mayHold(entry)) continue;
+      if (!target.mayHold(entry)) continue;
       probed++;
       uint64_t deleteVersion = entry.val().deleteWatermark;
       std::string_view deleteId = (std::string_view)entry;
@@ -3850,7 +4049,7 @@ uint64_t IndexWriter::applyDeletes(SegInfo& seg, std::span<const SortedDeletes::
   // Split large spans into id-ordered chunks so a few big segments still use every
   // worker; each chunk seeks forward from its own enum.
   boost::container::small_vector<SortedDeletes::EntrySpan, 8> pieces;
-  for (auto span : clipped) {
+  for (auto span : target.spans) {
     for (size_t at = 0; at < span.size(); at += chunk) {
       pieces.push_back(span.subspan(at, std::min(chunk, span.size() - at)));
     }

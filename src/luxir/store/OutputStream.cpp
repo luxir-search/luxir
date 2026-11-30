@@ -3,16 +3,14 @@
 
 #include "luxir/store/OutputStream.h"
 
-#include "luxir/store/AcquireJoin.h"
-
 namespace luxir {
 
-std::vector<HeldRange> InputFile::acquireAll(std::span<const ByteRange> ranges) {
-  std::vector<HeldRange> result;
-  AcquireJoin join;
-  join.acquire(*this, ranges, [&](std::vector<HeldRange>&& holds) { result = std::move(holds); });
-  join.wait();
-  return result;
+SizedRAMFile::SizedRAMFile(std::string_view name, size_t size, std::shared_ptr<StorageMemory> memory)
+    : File(name), charge(std::move(memory), size), data(RAMInputFile::allocate(size)), expected(size) {}
+
+std::shared_ptr<RAMInputFile> SizedRAMFile::finish() {
+  if (!closed || !data) throw FileIOException("RAM output must be closed exactly once before finish");
+  return std::make_shared<RAMInputFile>(std::move(data), written, std::move(charge));
 }
 
 void File::appendFile(OutputStream& out, RAMFile& file) {

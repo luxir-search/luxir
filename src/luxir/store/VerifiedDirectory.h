@@ -26,6 +26,17 @@ public:
     return item.reader->map();
   }
 
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    auto it = held.find(name);
+    if (it == held.end()) return delegate.openSource(name, options);
+    const auto& item = *it->second;
+    if (options.expectSynced) delegate.expectSynced(std::span(&item.file, 1));
+    if (options.size && options.size != item.reader->size()) {
+      throw FileIOException("Source size differs from expected size: " + std::string(name));
+    }
+    return item.reader->source();
+  }
+
   void listFiles(std::vector<FileInfo>& target) override { delegate.listFiles(target); }
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
     return delegate.openChecksum(name, direct);
