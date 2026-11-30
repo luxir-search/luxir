@@ -39,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <latch>
 #include <memory>
 #include <memory_resource>
@@ -585,6 +586,36 @@ TEST_F(VectorIndexBuilderTest, plainCommitDoesNotAutoBuild) {
   resetVectorBuildCounters();
   h.commit({"*"});
   EXPECT_EQ(vectorCommitBuildCount(), 1);
+}
+
+// A client waiting for background work to settle (Elasticsearch's
+// merges.current) must also wait for a running overlay build.
+TEST_F(VectorIndexBuilderTest, statsReportRunningOverlayBuildUntilPublished) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard guard;
+  CollectionHelper h("main");
+  enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
+  for (int i = 0; i < 80; i++) {
+    h.index(flatdoc("id", "a" + std::to_string(i),
+                    "embedding_v", std::vector<float>{(float)i, 0.0f, 1.0f, 0.0f}));
+  }
+  auto iw = h.getIndexWriter();
+  EXPECT_EQ(iw->stats(false).vectorOverlayBuilds, 0u);
+
+  std::latch entered(1), release(1);
+  luxir::Signal::listen("vectorBuildField", [&](void*, void*, void*) -> void* {
+    entered.count_down();
+    release.wait();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { luxir::Signal::unlisten("vectorBuildField"); });
+  auto commit = std::async(std::launch::async, [&] { h.commit({"*"}); });
+  entered.wait();
+  EXPECT_EQ(iw->stats(false).vectorOverlayBuilds, 1u);
+  release.count_down();
+  commit.get();
+  EXPECT_EQ(iw->stats(false).vectorOverlayBuilds, 0u);
+  EXPECT_EQ(vectorOverlays(readIndexInfo(iw->dir)).size(), 1u);
 }
 
 TEST_F(VectorIndexBuilderTest, carryForwardBuildsOnlyNewAboveThresholdSegment) {

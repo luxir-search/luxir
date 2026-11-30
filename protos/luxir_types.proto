@@ -2241,6 +2241,11 @@ message IndexStats {
   // catch-up, deduplicated across owners. Included in the node indexing
   // reservation.
   uint64 retained_delete_bytes = 19;
+  // Writer only: commits running that build vector overlays (0 or 1). Set
+  // from the start of such a commit through its publication, so a client
+  // that waits for this and active_merges to reach 0 searches a snapshot
+  // with the overlays.
+  uint64 vector_overlay_builds_running = 22;
 }
 
 // Ids and generations that appear in filenames are reported in their

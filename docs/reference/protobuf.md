@@ -1533,6 +1533,7 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexstats.inverters_flushing"></a>[`inverters_flushing`](#field-luxir.indexstats.inverters_flushing) | 17 | `uint64` | singular |  |
 | <a id="field-luxir.indexstats.commits"></a>[`commits`](#field-luxir.indexstats.commits) | 18 | `uint64` | singular | writer only: commits since the writer opened |
 | <a id="field-luxir.indexstats.retained_delete_bytes"></a>[`retained_delete_bytes`](#field-luxir.indexstats.retained_delete_bytes) | 19 | `uint64` | singular | Writer only: resident delete packets held by its pending set or merge catch-up, deduplicated across owners. Included in the node indexing reservation. |
+| <a id="field-luxir.indexstats.vector_overlay_builds_running"></a>[`vector_overlay_builds_running`](#field-luxir.indexstats.vector_overlay_builds_running) | 22 | `uint64` | singular | Writer only: commits running that build vector overlays (0 or 1). Set from the start of such a commit through its publication, so a client that waits for this and active\_merges to reach 0 searches a snapshot with the overlays. |
 
 <a id="message-luxir.jemallocstats"></a>
 

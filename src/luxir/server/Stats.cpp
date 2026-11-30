@@ -270,6 +270,7 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
   dst.schema_gen = src.schemaGen;
   if constexpr (requires { src.activeMerges; }) {
     dst.active_merges = src.activeMerges;
+    dst.vector_overlay_builds_running = src.vectorOverlayBuilds;
     dst.inverters_busy = src.indexing;
     dst.inverters_idle = src.idle;
     dst.inverters_flushing = src.flushing;
