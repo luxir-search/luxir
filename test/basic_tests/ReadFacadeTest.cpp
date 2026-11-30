@@ -84,6 +84,12 @@ private:
   }
 public:
   CountedCore(std::shared_ptr<cache::CacheCore> inner, bool native) : inner(std::move(inner)), native(native) {}
+  cache::ScopeOwner* admit(const std::shared_ptr<cache::CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account) override {
+    if (!native) return CacheCore::admit(self, role, account);
+    if (creating) creating();
+    return inner->admit(self, role, account);
+  }
   std::shared_ptr<cache::FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) override {
     return inner->open(identity, size, std::move(source), std::move(account));
@@ -108,6 +114,7 @@ public:
 
 std::shared_ptr<cache::RangeCache> productionCore(const std::shared_ptr<AllocationAccount>& allocations) {
   cache::CacheOptions options;
+  options.headroom = false; // This factory exercises the recording protocol and exact entitlement.
   options.capacityBytes = 16ULL << 20;
   options.chunkBytes = CHUNK;
   options.reclaimReserveBytes = 0;
@@ -139,6 +146,32 @@ public:
     return source ? std::make_shared<InputFile>(core, std::move(source), allocations) : nullptr;
   }
 };
+
+TEST(ReadFacadeTest, TransparentCoreAdmissionKeepsHeadroomAndTheOutermostOwner) {
+  cache::CacheOptions options;
+  options.capacityBytes = 16ULL << 20;
+  options.chunkBytes = CHUNK;
+  options.reclaimReserveBytes = 0;
+  auto engine = std::make_shared<cache::RangeCache>(options);
+  auto observed = std::make_shared<CountedCore>(engine, true);
+  auto file = std::make_unique<InputFile>(observed, source(), nullptr);
+  auto part = ReadPart::wholeFile(*file, PartKind::DOCS);
+  { ReadScope warm(ReadRole::OPERATION, {}); warm.pin(part.whole()); }
+  observed->calls = 0;
+  auto pins = std::make_shared<Pins>();
+  std::weak_ptr<CountedCore> lifetime = observed;
+  {
+    ReadScope request(ReadRole::REQUEST, pins);
+    auto view = request.pin(part.whole());
+    EXPECT_STREQ("headroom", request.protection());
+    EXPECT_EQ(0u, observed->calls);
+    EXPECT_EQ(0u, pins->charges.load());
+    file.reset(); observed.reset(); engine.reset();
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_EQ('a', view[0]);
+  }
+  EXPECT_TRUE(lifetime.expired());
+}
 
 TEST(ReadFacadeTest, ProductionInlineAndVirtualFacadesReturnTheSameViewsAndCharges) {
   auto allocations = std::make_shared<Allocations>();

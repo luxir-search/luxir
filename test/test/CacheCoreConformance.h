@@ -23,6 +23,9 @@ struct CacheCoreFactory {
   std::function<std::shared_ptr<cache::CacheCore>(uint64_t, uint64_t, std::shared_ptr<AllocationAccount>)> create;
   bool evicts = false;
   std::span<const CacheKnownFailure> knownFailures = {};
+  std::function<bool(cache::Ledger&)> records = {}; // An enrolled headroom request has zero charged entitlement.
+  std::function<void(cache::CacheCore&)> startRecording = {}; // Explicit pressure, used by the eviction case.
+
 };
 
 // Instantiate this same suite in another translation unit with a production factory.

@@ -125,8 +125,26 @@ There is no automatic cache selection. The layer cannot be repeated.
 FS sources use a bounded pool of blocking preads on the opened file descriptor;
 RAM sources retain and copy from their immutable allocation. Readers pin cached
 bytes until their request, operation or persistent resource releases them.
-Concurrent reads share fills and resident chunks. File identity, including its
-incarnation and immutable version, prevents a replacement name from reusing old
+Concurrent reads share fills and resident chunks.
+
+`--store.option cache.headroom=true` is the default. Until pressure requires
+reclamation, request reads check residency without recording or charging pins.
+Operations and persistent resources still record their pins. A request chooses
+its mode on its first cached use of each engine and keeps that choice. When
+pressure switches the cache to recording, newer requests record normally; no
+resident data is evicted until all older headroom requests finish. The switch
+is one-way for the engine's lifetime. `cache.headroom=false` always records.
+
+`--store.option cache.headroom-reserve-bytes=0` selects a gap of one eighth of
+`cache.bytes`. A positive byte size overrides that gap and must be below the
+cap. Switching starts at the larger of this gap and the background reclaim
+reserve. This gap stays available to fills during the drain; it is not an
+additional reservation or an allowance to exceed the cap. Long requests can
+delay the drain, and a cold ask that cannot fit during it fails immediately.
+A smaller tenant or node allocation cap can trigger switching before the
+cache's own threshold. Closed files also wait for existing headroom readers,
+without making every new request delay their eventual teardown. File identity,
+including its incarnation and immutable version, prevents a replacement name from reusing old
 bytes. This is a memory cache, not a local disk cache or a write buffer.
 
 The cap includes data, per-file state and engine bookkeeping. Incarnation file
@@ -147,11 +165,28 @@ larger than available capacity fails rather than bypassing the cache.
 
 `--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
 union of retained physical chunks, including readable slack. The default is
-`0` (unlimited). It is separate from the request heap breaker, and bytes shared
+`0` (unlimited). It applies to recording requests only; a headroom request is
+not charged retroactively when the cache switches. It is separate from the
+request heap breaker, and bytes shared
 by several requests count toward each request's entitlement but only once in
 physical storage accounting. Profiles report `pinned_bytes` and
 `pinned_peak_bytes` separately from heap memory. Operation and persistent scopes
-are not subject to this request ceiling.
+are not subject to this request ceiling. A profile's `pin_protection` is `none`,
+`headroom`, `recorded` or `mixed` across the engines it used. Pin bytes mean
+charged eviction entitlement, not bytes accessed: a headroom-only request
+reports zero current and peak pin bytes while physical cache memory remains
+charged to storage.
+
+Node stats expose `memory.range_cache`: `mode`, `draining`,
+`headroom_requests`, `headroom_reserve_bytes` (the effective switch gap),
+`switch_time_ns` (steady-clock timestamp, not Unix time), `switch_reason`
+(`none`, `reserve`, `required_admission`, `explicit_reclaim`), `drain_ns`
+(elapsed during a drain, final afterwards), `drain_admission_failures` and
+`closed_grace_bytes`. Counts are independently sampled. Drain failures and
+long drain durations indicate that the gap or available memory is too small
+for the requests in flight. Prometheus exports these as `luxir_range_cache_*`
+series, with drain duration in seconds; the steady-clock switch timestamp is
+JSON-only. Mode and switch reason are labels on `luxir_range_cache_info`.
 
 Ordinary `openFile`/`readAll` reads, including immutable control files, use the
 cache. Atomic publication reads (`STATE` and catalog observations through
@@ -163,7 +198,9 @@ read-only and checked wrappers remain outside the configured layers.
 - `RESOURCE_EXHAUSTED` / `cache_memory_limit`: required work could not fit after
   bounded reclaim, or a storage allocation account refused it. Diagnostics name
   needed, budget, charged, loading and observed pinned bytes. Advisory work that
-  cannot fit is dropped.
+  cannot fit is dropped. During the headroom drain the message explicitly says
+  `headroom drain`, no reclaim scan is reported, and `drain_admission_failures`
+  increments. Required work never waits for capacity it might itself retain.
 - `RESOURCE_EXHAUSTED` / `request_pin_limit_exceeded`: the request's optional
   pin ceiling was exceeded, independently of its heap limit.
 - `UNAVAILABLE` / `storage_read_expired`: an already opened source lost missing

@@ -163,6 +163,8 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       "memory.field_metadata.bytes",
       // A count beside its rendered bytes gauge.
       "memory.live_docs_heaps",
+      // A process-relative steady-clock instant, not a Prometheus wall-clock timestamp.
+      "memory.range_cache.switch_time_ns",
       // HTTP only.
       "service.grpc.connections", "service.grpc.io_threads",
   };
@@ -182,6 +184,7 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       {"collections.shards.index.freshness.retention_ms", 1e3},
       {"collections.shards.index.freshness.observation_age_ms", 1e3},
       {"collections.shards.index.freshness.refresh_lag_ms", 1e3},
+      {"memory.range_cache.drain_ns", 1e9},
       {"scrub.last_pass_end", 1e3}};
   auto rendered = renderedNumbers(renderPrometheus(response));
   std::string json;

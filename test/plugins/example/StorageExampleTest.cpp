@@ -91,7 +91,8 @@ TEST_F(StorageExampleTest, cacheLayerUsesPluginSourcesThroughTheCheckedWrapper) 
   req->topDocs("q").matchQuery("text_w", "needle").withStats();
   req->execute(-2);
   ASSERT_TRUE(req->ok()) << req->errorMsg();
-  EXPECT_GT(req->readPinnedPeak(), 0u);
+  EXPECT_EQ(req->readPinnedPeak(), 0u);
+  EXPECT_STREQ("headroom", req->readScope.protection());
   auto& factory = node.collections().storage();
   EXPECT_GT(factory.find<CountingLayer>()->counters->count("open"), 0u);
   EXPECT_GT(factory.find<CacheDirFactory>()->cacheStorage()->engine()->stats().fetches, 0u);

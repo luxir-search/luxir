@@ -391,6 +391,7 @@ inline void SearchRequest::fillExecutionProfile(SearchResponse& response) {
   profile.heap_peak_bytes = memoryTracker.peak();
   profile.pinned_bytes = readPinnedBytes();
   profile.pinned_peak_bytes = readPinnedPeak();
+  profile.pin_protection = readScope.protection();
   auto* outOps = build::allocArray(profile.ops, executionProfileOps.size(), response.mr);
   for (std::size_t opIndex = 0; opIndex < executionProfileOps.size(); opIndex++) {
     auto& state = *executionProfileOps[opIndex];

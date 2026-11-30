@@ -25,6 +25,7 @@ public:
   explicit BenchmarkReadIndex(IndexWriter& writer, std::string_view mode = benchmarkReadMode());
   ~BenchmarkReadIndex();
   const std::shared_ptr<IndexReader>& reader() const { return view; }
+  uint64_t ledgerCreations() const { return cache ? cache->engine()->stats().ledgerCreations : 0; }
   bool stayedWarm() const { return !cache || cache->engine()->stats().fetches == warmFetches; }
 };
 

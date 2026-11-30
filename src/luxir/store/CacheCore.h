@@ -11,6 +11,7 @@
 #include "ReadTypes.h"
 
 namespace luxir::cache {
+class ScopeOwner;
 
 // Opaque stable owners; implementations retain sources, accounts and engine state as needed.
 class FileState {
@@ -46,6 +47,11 @@ using CacheDone = std::function<void(size_t slot, ReadView view, std::exception_
 class CacheCore {
 public:
   virtual ~CacheCore() = default;
+  // Construct the selected root ownership once. The caller owns it through joined destruction.
+  // The default uses a recorded ledger; cores with another protection mode may specialize it.
+  // Transparent decorators forward admission with self retaining the outermost decorator.
+  virtual ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account);
   // Validate identity and size against source; reject conflicting repeated opens.
   virtual std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) = 0;
@@ -53,7 +59,8 @@ public:
   // role, account and engine; the parent stays active until the child's adoption or release.
   virtual std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
       std::shared_ptr<Ledger> parent = {}) = 0;
-  // Check extent.fileSize against file, protect slack, charge union before publishing a view.
+  // Check extent.fileSize against file and protect slack. Recorded owners charge their union;
+  // an enrolled headroom request instead prevents eviction until its protection lifetime ends.
   virtual std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) = 0;
   // Borrow spans only for this call; advisory work must retain no ledger or callback references.
   virtual void submit(Ledger& round, std::span<const CacheRead> required,

@@ -4,7 +4,7 @@
 
 // Internal to the cache core: the engine behind RangeCache. Nothing outside store/cache includes this.
 //
-// The pin protocol. A chunk is ABSENT, LOADING, RESIDENT, RETIRED, FREEING or STALE. A pin is a
+// The recording pin protocol. A chunk is ABSENT, LOADING, RESIDENT, RETIRED, FREEING or STALE. A pin is a
 // record {file, first chunk, last chunk} in a node of the asker's ledger, appended under the lock of
 // the ledger's pin group BEFORE the asker looks at the chunk states. The one reclaim coordinator moves
 // a batch of victims RESIDENT -> RETIRED, THEN reads how many nodes the node table holds, THEN reads
@@ -16,8 +16,22 @@
 // take-back safe. The retirement, the node count, a node's lock pointer and every state read are
 // sequentially consistent operations; the argument needs their single order.
 //
+// Headroom REQUEST roots instead enter a striped generation before validating the gate. Their
+// resident checks publish no records: retirement waits for both banks after the one-way switch.
+// Closed files wait for their sealed generation even before the pressure switch. CacheHeadroom.cpp
+// states the entry/scan argument; all retirement and file teardown pass through that same gate.
+// Pin mode is immutable and is distinct from protection ownership: a recording owner may adopt a
+// headroom ticket, and a headroom owner may adopt recorded coverage and its charges. Each owner
+// releases both kinds of protection after all users, required I/O and descendants have joined.
+// Children borrow their active parent's protection, as CacheCore requires; there is no early-parent
+// release or descendant counter. Ordinary ledgers carry no ticket fields; the parent ownership slot
+// carries a ticket control block only after headroom enrollment or adoption. Independent tickets
+// move to the adopting ledger without a gap, including from a child into its parent. No parent may
+// be released before its children. Pin topology always uses pin.host, never the mutable ownership slot.
+//
 // Lock order: reclaimMu, then filesMu. A file's loadMu, then a chunk group stripe. An account bucket,
-// then a pin group. A shard's pool lock is taken alone, or under selfMu when the engine is let go.
+// then a pin group. Cold protection adoption takes protectionMu before any pin group.
+// A shard's pool lock is taken alone, or under selfMu when the engine is let go.
 // Account calls run under locks and must not call back into the core: PinAccount::charge under the
 // pin group's lock; a file's AllocationAccount under that file's loadMu, under filesMu or under
 // reclaimMu; and the engine's own AllocationAccount, which every piece of bookkeeping is reserved
@@ -38,6 +52,7 @@
 #include <vector>
 #include "CacheOptions.h"
 #include "PinPath.h"
+#include "Headroom.h"
 
 namespace luxir::cache {
 
@@ -48,17 +63,20 @@ inline constexpr uint32_t kBlockShift = 12;  // Chunks per populated-count block
 class Engine;
 class FileImpl;
 struct Demand;
+template <class T> struct ProtectionAllocator;
 
 // Allocated from the engine's pool of ledger blocks, which also counts it: the engine outlives every
 // ledger, whatever happens to the RangeCache object.
 class LedgerImpl final : public Ledger {
 public:
   Engine* engine;
-  std::shared_ptr<LedgerImpl> parent;  // Outlives this ledger's adoption or release.
+  // Ownership changes at adoption under protectionMu; its alias names the declared parent. Topology uses pin.host.
+  std::shared_ptr<LedgerImpl> parent;
   std::shared_ptr<PinAccount> account;
   uint32_t shard = 0;     // The creating thread's shard: where its group and nodes are pooled.
   ReadRole role;
   bool released = false;  // Released, or adopted by a parent that now owns the nodes.
+  bool unrecorded = false; // Immutable pin mode; protection may include either kind after adoption.
   PinLedger pin;
   LedgerImpl(Engine& engine, ReadRole role, std::shared_ptr<PinAccount> account) noexcept
       : engine(&engine), account(std::move(account)), role(role) {}
@@ -123,13 +141,14 @@ public:
   std::shared_ptr<AllocationAccount> account;
 
   // Lifetime. Under the engine's filesMu unless said otherwise. The state is destroyed only under
-  // reclaimMu, when it is closing, no handle box is left and no ledger record names it.
+  // reclaimMu, after its close grace, when no handle box is left and no ledger record names it.
   std::weak_ptr<FileState> handle;     // What repeated opens share. Empty once the last handle is gone.
   uint32_t handleGeneration = 0;       // Counts the handles made for this state: only the newest one's close marks it.
   uint32_t boxes = 0;                  // Handle boxes made whose close has not yet counted itself out.
-  std::atomic<bool> closing = false;   // No handle is alive; ledger records may still name the file.
+  std::atomic<bool> closing = false;   // No handle is alive; records or headroom owners may still name it.
   bool listed = false;                 // In the closed list. Under closingMu.
   bool pinnedSeen = false;             // The last closing scan found a record naming the file. Under reclaimMu.
+  uint64_t closeEpoch = 0; // Required close generation plus one; zero after the pressure drain. Under reclaimMu.
   bool pinnedMark = false;             // The running closing scan found one. Under reclaimMu.
   FileImpl* closeNext = nullptr;
 
@@ -158,6 +177,7 @@ struct Demand {
   uint32_t rec = 0;
   bool promised = false;   // The record holds a promise of room in the parent's index.
   bool attempted = false;  // The one reclaim attempt is spent. Planning thread only.
+  bool drainBlocked = false; // The attempt could not scan, even if the drain has since completed.
   uint64_t observedPinned = 0;  // What that attempt's scan found pinned.
   std::atomic<uint32_t> outstanding = 1;  // Fetches still awaited, plus one while submit() plans the slot.
   SpinLock errorMu;
@@ -178,6 +198,7 @@ struct PassResult {
   uint64_t retiredBytes = 0;
   uint64_t restoredBytes = 0;  // Found pinned, or taken back by an asker.
   uint64_t freedBytes = 0;
+  bool drainBlocked = false;
 };
 
 // Where the independently created root ledgers of one pin account find the account's group. A bucket
@@ -253,6 +274,7 @@ static_assert(sizeof(AccountBucket) == 64, "an account bucket is one cache line"
 inline constexpr uint32_t kAccountBucketBits = 11;
 
 class Engine {
+  template <class T> friend struct ProtectionAllocator;
   struct alignas(64) Shard {
     SpinLock mu;
     std::atomic<Node*> freeNodes = nullptr;    // Pooled nodes. Changed under mu; peeked without it.
@@ -260,6 +282,7 @@ class Engine {
     std::atomic<uint32_t> lastDonor = 0;       // The shard that last had spare nodes when this one had none.
     std::atomic<void*> freeLedgers = nullptr;  // Pooled ledger blocks, chained through their first word.
     uint32_t pooledLedgers = 0;                // How many: at most kPooledLedgers. Under mu.
+    std::atomic<uint64_t> ledgerCreations = 0; // Creation attempts, updated under mu without a shared RMW.
     int64_t liveLedgers = 0;                   // Ledgers created here and not yet destroyed. Under mu.
   };
   struct alignas(16) Stripe : SpinLock {};
@@ -309,6 +332,29 @@ class Engine {
   std::atomic<bool> stopped = false;     // The facade is gone: no ledger is created any more.
   std::atomic<uint32_t> leaving = 0;     // Callers on their way to letGo().
 
+  // Gate low bit is recording; upper bits are the full generation. A ticket's bank is generation & 1.
+  struct alignas(64) HeadroomStripe { std::atomic<uint64_t> count = 0; };
+  HeadroomStripe headroomCounts[2][kShards]; // Never reset: full-generation validation rejects delayed entrants.
+  std::atomic<uint64_t> headroomGate = 0; // SC admission/close/switch order; recording is sticky.
+  std::atomic<bool> headroomDrained = false; // Release-publishes the completed two-bank scan; never clears.
+  std::atomic<bool> headroomWaiting = false; // Exit only loads this unless a coordinator is waiting.
+  std::atomic<uint64_t> switchedAt = 0; // Steady time before the successful gate CAS, published with its reason.
+  std::atomic<uint64_t> drainedAt = 0; // Completion time, published before headroomDrained.
+  std::atomic<HeadroomSwitch> switchedWhy = HeadroomSwitch::NONE; // Written only by the successful switcher.
+  std::atomic<uint64_t> drainFailures = 0; // Refusals whose reclaim attempt was prevented by the drain.
+  uint64_t headroomGap = 0; // Immutable effective switch threshold, including the background reserve.
+  uint64_t gracePending = 0; // Generation plus one of the one sealed close batch. Under reclaimMu.
+  uint64_t graceDone = 0; // Highest completed close generation plus one. Under reclaimMu.
+  std::atomic<uint64_t> closedGraceBytes = 0; // Last coordinator observation of closed files awaiting grace.
+  bool drainHookSeen = false; // Coordinator hook runs once per switch, outside source/account locks.
+
+  uint64_t headroomCount(uint32_t bank) const noexcept;
+  bool finishDrain() noexcept; // Under reclaimMu; never waits.
+  void progressGrace() noexcept; // Under reclaimMu; serializes close batches, never waits.
+  SpinLock protectionMu; // Cold ticket transfer and first recorded group on an unrecorded owner.
+  std::shared_ptr<LedgerImpl> adoptTicket(LedgerImpl& parent, LedgerImpl& round) noexcept;
+  void attachTicket(LedgerImpl& ledger, HeadroomTicket& ticket);
+
   // Reclaim. Everything here is under reclaimMu unless it is atomic.
   std::mutex reclaimMu;                  // The coordinator role: one pass or file teardown at a time.
   // The running pass's victims, file id << 32 | chunk, sorted, and for each whether a record covers
@@ -325,10 +371,10 @@ class Engine {
   std::atomic<uint32_t> closedFiles = 0;
   std::atomic<uint32_t> stateWaiters = 0;  // Threads waiting for a FREEING chunk's outcome.
   std::atomic<uint32_t> freeSeq = 0;       // Bumped when FREEING chunks change state while someone waits.
-  bool background = false;                 // A coordinator thread keeps the reserve.
+  bool background = false; // A coordinator handles the reserve or headroom close grace.
   std::thread reclaimer;
-  std::atomic<uint32_t> kick = 0;
-  std::atomic<bool> sleeping = false;
+  std::atomic<uint32_t> kick = 0; // Wait sequence: every delivered event changes it before notifying.
+  std::atomic<bool> sleeping = false; // SC arm for pressure; followed by a budget recheck before wait.
   std::atomic<bool> stopping = false;
 
   Counters counters;
@@ -337,9 +383,13 @@ class Engine {
   bool reserve(FileImpl& file, uint64_t bytes) noexcept;
   void unreserve(FileImpl& file, uint64_t bytes) noexcept;
   void reserveMeta(uint64_t bytes);  // With the one reclaim attempt; throws CacheFullError.
+  bool reserveLow() const noexcept {
+    return opts.evict && opts.capacityBytes && opts.reclaimReserveBytes &&
+        budget.headroom() < (int64_t)opts.reclaimReserveBytes;
+  }
   void maybeKick() noexcept;
   PassResult reclaimFor(uint64_t needed) noexcept;
-  [[noreturn]] void throwFull(uint64_t needed, uint64_t observedPinned, bool scanned);
+  [[noreturn]] void throwFull(uint64_t needed, uint64_t observedPinned, bool attempted, bool drainBlocked = false);
 
   // Files.
   FileImpl* fileAt(uint32_t id) const noexcept;
@@ -386,11 +436,18 @@ class Engine {
   template <class Visit> void scanNode(Node* node, Visit&& visit) noexcept;
   template <class Visit> void scanNodes(bool hooks, Visit&& visit) noexcept;
   void reclaimLoop() noexcept;
+  void wakeCoordinator() noexcept { kick.fetch_add(1); kick.notify_one(); }
   void growPassBuffers(size_t want) noexcept;  // Between passes. Leaves the buffers as they are when it cannot.
   void hook(HookPoint point) { if (opts.testHook) opts.testHook(point); }
 
 public:
   Engine(CacheOptions options, std::shared_ptr<AllocationAccount> metaAccount);
+  bool headroomOpen() const noexcept { return !(headroomGate.load() & 1); }
+  bool enterHeadroom(HeadroomTicket& ticket); // Cold enrollment after the open-gate check.
+  const NodeTable* pinNodes() const noexcept { return &nodes; }
+  void leaveHeadroom(uint64_t generation, uint32_t stripe) noexcept;
+  void switchHeadroom(HeadroomSwitch reason) noexcept;
+
   ~Engine();
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
@@ -400,15 +457,17 @@ public:
   std::shared_ptr<FileState> open(const std::shared_ptr<Engine>& self, const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account);
   void closeFile(FileImpl* file, uint32_t generation) noexcept;  // The last handle of that generation is gone.
+  // Admission is already decided: a supplied active ticket means headroom; children inherit.
   std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
-                                       std::shared_ptr<Ledger> parent);
+                                       std::shared_ptr<Ledger> parent, HeadroomTicket* ticket = nullptr);
   // The seam's pin is the inline path, then whatever that left to the engine. Nothing else.
   std::optional<ReadView> tryPin(LedgerImpl& ledger, FileImpl& file, const ReadExtent& extent) {
+    if (ledger.unrecorded) return pinSlow(ledger, file, extent);
     if (std::optional<ReadView> view = tryPinInline(ledger.pin, file.pin, extent)) return view;
     return pinSlow(ledger, file, extent);
   }
   [[noreturn]] static void throwSizeMismatch();
-  void submit(LedgerImpl& ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
+  void submit(LedgerImpl* ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
               CacheDone done) noexcept;
   void adopt(LedgerImpl& parent, LedgerImpl& round) noexcept;
   void release(LedgerImpl& ledger) noexcept;

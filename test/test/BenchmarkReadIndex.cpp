@@ -40,6 +40,8 @@ BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mod
   if (mode.starts_with("cache-")) {
     cache::CacheOptions options;
     options.capacityBytes = budget;
+    const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
+    options.headroom = !headroom || std::string_view(headroom) != "0";
     options.reclaimReserveBytes = 0; // Capacity fits the corpus; keep the warm measurement free of background passes.
     cache = std::make_shared<CacheStorage>(options, node);
     directory = std::make_shared<CacheDirectory>(directory, cache, node->child("benchmark")->child(snapshot.id.incarnation));

@@ -22,8 +22,8 @@ want() { [ -z "${ONLY:-}" ] || [ "$ONLY" = "$1" ]; }
 
 objects=""
 pids=""
-for file in "$core"/CacheEngine.cpp "$core"/CacheLoad.cpp "$core"/CacheReclaim.cpp "$core"/CoverSet.cpp \
-    "$src"/luxir/store/ReadSource.cpp "$src"/luxir/store/RAMReadSource.cpp \
+for file in "$core"/CacheEngine.cpp "$core"/CacheLoad.cpp "$core"/CacheReclaim.cpp "$core"/CacheHeadroom.cpp "$core"/CoverSet.cpp \
+    "$src"/luxir/store/ScopeOwner.cpp "$src"/luxir/store/ReadSource.cpp "$src"/luxir/store/RAMReadSource.cpp \
     "$src"/luxir/store/PreadReadSource.cpp "$src"/luxir/store/FSReadHandle.cpp "$src"/luxir/store/ReadIOPool.cpp; do
   object="$out/$(basename "$file" .cpp).o"
   $cxx $flags -c "$file" -o "$object" &

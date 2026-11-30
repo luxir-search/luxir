@@ -55,6 +55,13 @@ public:
 #endif
   }
   ~InstructionCounter() { if (fd >= 0) ::close(fd); }
+  uint64_t sample() const {
+    uint64_t count = 0;
+#ifdef __linux__
+    if (fd >= 0 && ::read(fd, &count, sizeof(count)) != (ssize_t)sizeof(count)) return 0;
+#endif
+    return count;
+  }
   void finish(benchmark::State& state) {
 #ifdef __linux__
     if (fd < 0) return;
@@ -64,6 +71,26 @@ public:
       state.counters["instructions/request"] = benchmark::Counter((double)count, benchmark::Counter::kAvgIterations);
     }
 #endif
+  }
+};
+
+// Separate diagnostic cells: samples include the small user-space cost of the counter reads.
+class InstructionPhases {
+  InstructionCounter& counter;
+  uint64_t previous = 0;
+  uint64_t totals[3] = {};
+public:
+  explicit InstructionPhases(InstructionCounter& counter) : counter(counter) {}
+  void begin() { previous = counter.sample(); }
+  void finishPhase(int phase) {
+    uint64_t now = counter.sample();
+    totals[phase] += now - previous;
+    previous = now;
+  }
+  void finish(benchmark::State& state) {
+    const char* names[] = {"instructions/setup", "instructions/lookup", "instructions/destruction"};
+    for (int i = 0; i < 3; ++i) state.counters[names[i]] = benchmark::Counter(
+        (double)totals[i], benchmark::Counter::kAvgIterations);
   }
 };
 
@@ -164,6 +191,7 @@ void BM_ReaderReopen(benchmark::State& state) {
   }
 }
 
+template<bool Phases>
 void BM_TermsEnumConstruct(benchmark::State& state) {
   luxir::test::TestReadScope reads;
   int docs = unit_tests ? 256 : 131072;
@@ -180,26 +208,43 @@ void BM_TermsEnumConstruct(benchmark::State& state) {
   ASSERT_NE(nullptr, field);
 
   MemPool pool;
+  InstructionCounter instructions;
+  InstructionPhases phases(instructions);
+#ifndef NDEBUG
+  auto ledgers = benchmarkReads.ledgerCreations();
+#endif
   for (auto _ : state) {
-    BenchmarkReadRequest readRequest;
-    MemPool::ScopeGuard rewind(pool);
-    BenchTimer timer(state);
-    TermsEnum terms(pool, postings, *field);
-    if (!terms.seek("needle")) {
+    if constexpr (Phases) phases.begin();
+    {
+      BenchmarkReadRequest readRequest;
+      MemPool::ScopeGuard rewind(pool);
+      if constexpr (Phases) phases.finishPhase(0);
+      BenchTimer timer(state);
+      TermsEnum terms(pool, postings, *field);
+      if (!terms.seek("needle")) {
+        timer.stop();
+        state.SkipWithError("Missing term 'needle'");
+        FAIL() << "Missing term 'needle'";
+      }
+      auto postingsState = terms.postingsState();
+      benchmark::DoNotOptimize(postingsState);
       timer.stop();
-      state.SkipWithError("Missing term 'needle'");
-      FAIL() << "Missing term 'needle'";
+      if (unit_tests) {
+        EXPECT_EQ(docs, postingsState.docFreq);
+      }
+      if constexpr (Phases) phases.finishPhase(1);
     }
-    auto postingsState = terms.postingsState();
-    benchmark::DoNotOptimize(postingsState);
-    timer.stop();
-    if (unit_tests) {
-      EXPECT_EQ(docs, postingsState.docFreq);
-    }
+    if constexpr (Phases) phases.finishPhase(2);
   }
+  instructions.finish(state);
+  if constexpr (Phases) phases.finish(state);
+#ifndef NDEBUG
+  state.counters["ledgers/request"] = benchmark::Counter(
+      (double)(benchmarkReads.ledgerCreations() - ledgers), benchmark::Counter::kAvgIterations);
+#endif
 }
 
-template<bool Staged, int Mode>
+template<bool Staged, int Mode, bool Phases = false>
 void BM_ExactTermRead(benchmark::State& state) {
   TestReadScope reads;
   LuxirNode node;
@@ -214,49 +259,64 @@ void BM_ExactTermRead(benchmark::State& state) {
   bool cached = !ReadAdvice::isDirect(*postings.core().getFile(field->terms()->location.filenum()));
   MemPool pool;
   InstructionCounter instructions;
+  InstructionPhases phases(instructions);
+#ifndef NDEBUG
+  auto ledgers = benchmarkReads.ledgerCreations();
+#endif
   for (auto _ : state) {
-    BenchmarkReadRequest request;
-    MemPool::ScopeGuard rewind(pool);
-    BenchTimer timer(state);
-    auto run = [&](TermsEnum& terms, auto&& lookup) {
-      auto first = lookup(terms, Mode == 1 ? "needle!" : "needle");
-      if constexpr (Mode == 1) {
-        benchmark::DoNotOptimize(first);
-        if (unit_tests) { EXPECT_FALSE(first); }
-      } else {
-        benchmark::DoNotOptimize(first);
-        if (unit_tests) { ASSERT_TRUE(first); }
-        if constexpr (Mode == 2) {
-          auto second = lookup(terms, "term123");
-          if (unit_tests) { ASSERT_TRUE(second); }
-          DocsPosEnum a(*first), b(*second);
-          auto doc = b.nextDoc();
-          bool match = a.advance(doc) == doc;
-          PosEnum ap(a), bp(b);
-          ap.startPositions(); bp.startPositions();
-          match = match && ap.nextPosition() + 1 == bp.nextPosition();
-          benchmark::DoNotOptimize(match);
-          if (unit_tests) { EXPECT_TRUE(match); }
+    if constexpr (Phases) phases.begin();
+    {
+      BenchmarkReadRequest request;
+      MemPool::ScopeGuard rewind(pool);
+      if constexpr (Phases) phases.finishPhase(0);
+      BenchTimer timer(state);
+      auto run = [&](TermsEnum& terms, auto&& lookup) {
+        auto first = lookup(terms, Mode == 1 ? "needle!" : "needle");
+        if constexpr (Mode == 1) {
+          benchmark::DoNotOptimize(first);
+          if (unit_tests) { EXPECT_FALSE(first); }
+        } else {
+          benchmark::DoNotOptimize(first);
+          if (unit_tests) { ASSERT_TRUE(first); }
+          if constexpr (Mode == 2) {
+            auto second = lookup(terms, "term123");
+            if (unit_tests) { ASSERT_TRUE(second); }
+            DocsPosEnum a(*first), b(*second);
+            auto doc = b.nextDoc();
+            bool match = a.advance(doc) == doc;
+            PosEnum ap(a), bp(b);
+            ap.startPositions(); bp.startPositions();
+            match = match && ap.nextPosition() + 1 == bp.nextPosition();
+            benchmark::DoNotOptimize(match);
+            if (unit_tests) { EXPECT_TRUE(match); }
+          }
         }
+      };
+      if (Staged && cached) {
+        TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
+        run(terms, [&](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+          auto facts = cursor.lookupExact(term, *currentReadScope, pool);
+          if (!facts) return std::nullopt;
+          return facts->pinPostings(postings.core(), *currentReadScope, true, true);
+        });
+      } else {
+        TermsEnum terms(pool, postings, *field);
+        run(terms, [](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+          if (!cursor.seek(term)) return std::nullopt;
+          return cursor.postingsState();
+        });
       }
-    };
-    if (Staged && cached) {
-      TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
-      run(terms, [&](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
-        auto facts = cursor.lookupExact(term, *currentReadScope, pool);
-        if (!facts) return std::nullopt;
-        return facts->pinPostings(postings.core(), *currentReadScope, true, true);
-      });
-    } else {
-      TermsEnum terms(pool, postings, *field);
-      run(terms, [](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
-        if (!cursor.seek(term)) return std::nullopt;
-        return cursor.postingsState();
-      });
+      timer.stop();
+      if constexpr (Phases) phases.finishPhase(1);
     }
-    timer.stop();
+    if constexpr (Phases) phases.finishPhase(2);
   }
   instructions.finish(state);
+  if constexpr (Phases) phases.finish(state);
+#ifndef NDEBUG
+  state.counters["ledgers/request"] = benchmark::Counter(
+      (double)(benchmarkReads.ledgerCreations() - ledgers), benchmark::Counter::kAvgIterations);
+#endif
 }
 
 BENCHMARK(BM_SegmentOpen)
@@ -264,12 +324,19 @@ BENCHMARK(BM_SegmentOpen)
     ->ArgsProduct({{1, 16, 64}, {8, 64}, {0, 1}, {0, 1}})
     ->UseManualTime();
 BENCHMARK(BM_ReaderReopen)->ArgName("segments")->Arg(16)->Arg(64)->UseManualTime();
-BENCHMARK(BM_TermsEnumConstruct)->UseManualTime();
+BENCHMARK_TEMPLATE(BM_TermsEnumConstruct, false)->Name("BM_TermsEnumConstruct")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_TermsEnumConstruct, true)->Name("BM_ReadInstructionPhases/construct")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 0)->Name("BM_ExactTermRead/whole_hit")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0)->Name("BM_ExactTermRead/staged_hit")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 1)->Name("BM_ExactTermRead/whole_miss")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1)->Name("BM_ExactTermRead/staged_miss")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 2)->Name("BM_ExactTermRead/whole_phrase")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2)->Name("BM_ExactTermRead/staged_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 0, true)->Name("BM_ReadInstructionPhases/whole_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0, true)->Name("BM_ReadInstructionPhases/staged_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 1, true)->Name("BM_ReadInstructionPhases/whole_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1, true)->Name("BM_ReadInstructionPhases/staged_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 2, true)->Name("BM_ReadInstructionPhases/whole_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2, true)->Name("BM_ReadInstructionPhases/staged_phrase")->UseManualTime();
 
 } // namespace

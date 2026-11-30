@@ -50,6 +50,11 @@ class ObservedCore final : public cache::CacheCore {
 public:
   ObservedCore(std::shared_ptr<cache::CacheCore> inner, std::shared_ptr<StrictReadObserver> observer)
       : inner(std::move(inner)), observer(std::move(observer)) {}
+  cache::ScopeOwner* admit(const std::shared_ptr<cache::CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account) override {
+    ++observer->ledgers;
+    return inner->admit(self, role, account);
+  }
   std::shared_ptr<cache::FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) override {
     return inner->open(identity, size, std::make_shared<Source>(std::move(source), observer), std::move(account));
@@ -87,6 +92,7 @@ StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes)
   constexpr uint64_t budget = 256ULL << 20;
   if (productionEngine) {
     cache::CacheOptions options;
+    options.headroom = false; // This oracle exercises exact pin entitlement and forced reclamation.
     options.chunkBytes = chunkBytes;
     options.capacityBytes = budget;
     options.reclaimReserveBytes = 0;
