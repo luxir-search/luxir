@@ -2797,6 +2797,37 @@ TEST_F(IndexWriterTest, liveDocsCreationFailureRetainsDeletesForRetry) {
   expectValidInventory(iw->dir, *readDurableIndexInfo(iw->dir));
 }
 
+TEST_F(IndexWriterTest, failedLiveDocsInstallRetriesTheSameGeneration) {
+  using namespace luxir::test;
+  LuxirNode node;
+  holdDeletePasses(node);
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
+  {
+    Signal::listen("liveDocsInstall", [](void*, void*, void*) -> void* {
+      throw std::runtime_error("injected live docs install failure");
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("liveDocsInstall"); });
+    ExpectLog quiet("injected live docs install failure");
+    auto result = helper.deleteById("b", UpdateMessage::COMMIT);
+    ASSERT_FALSE(result.success);
+    EXPECT_NE(std::string::npos, result.error_message.find("injected live docs install failure"));
+  }
+  auto writer = helper.getIndexWriter();
+  ASSERT_EQ(1u, writer->segInfos.size());
+  const auto& seg = *writer->segInfos.begin()->second;
+  EXPECT_EQ(1u, seg.liveGen);
+  EXPECT_EQ(2, seg.liveDocs);
+  EXPECT_TRUE(seg.unsyncedFiles.empty());
+  CollectionHelper::UpdateBuilder retry;
+  ASSERT_TRUE(helper.submit(retry.commit()).success);
+  auto after = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(1u, after->segments.size());
+  EXPECT_EQ(2u, after->segments[0].live_gen);
+  EXPECT_EQ(1, writer->snapshots.readers.getReader()->liveDocs());
+}
+
 TEST_F(IndexWriterTest, liveDocsCreationFailureAbortsFlush) {
   using namespace luxir::test;
   LuxirConfig config;

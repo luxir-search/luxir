@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <typeinfo>
+#include <utility>
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <oneapi/tbb/parallel_for.h>
@@ -4079,24 +4080,29 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
     auto newLiveGen = seg.liveGen + 1;
     numLiveDocs -= deleted;
 
-    std::string oldLiveFile = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch),
-                                                            seg.liveGen, seg.liveEpochFor(seg.liveGen, writerEpoch));
-    std::vector<FileDescriptor> descriptors;
-    liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(dir, seg.segId, seg.creatorEpoch, newLiveGen, writerEpoch,
-                                                        *liveBits, maxDocId, numLiveDocs, seg.unsyncedFiles, &descriptors);
-    INDEX_DEBUG("Applied {} new deletes to segment {} (new delete generation: {}, total live docs: {})",
-                deleted, seg.name(), newLiveGen, numLiveDocs);
+    auto newLiveFile = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), newLiveGen, writerEpoch);
+    std::optional<FileDescriptor> oldLiveFile;
+    try {
+      std::vector<FileDescriptor> descriptors;
+      liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(dir, seg.segId, seg.creatorEpoch, newLiveGen, writerEpoch,
+                                                           *liveBits, maxDocId, numLiveDocs, seg.unsyncedFiles, &descriptors);
+      Signal::emit("liveDocsInstall", this);
+      INDEX_DEBUG("Applied {} new deletes to segment {} (new delete generation: {}, total live docs: {})",
+                  deleted, seg.name(), newLiveGen, numLiveDocs);
 
-    {
       const std::lock_guard<std::mutex> lock(indexMutex);
       assert(seg.liveGen + 1 == newLiveGen);
       if (seg.liveGen > 0) seg.obsoleteLiveGens.push_back(seg.liveGen);
-      seg.liveFile = std::move(descriptors.front());
+      oldLiveFile = std::exchange(seg.liveFile, std::move(descriptors.front()));
       seg.liveDocs = numLiveDocs;
       seg.liveGen = newLiveGen;
+    } catch (...) {
+      // A retry uses the same generation and must be able to create its file.
+      try { dir.deleteFile(newLiveFile); } catch (...) {}
+      std::erase(seg.unsyncedFiles, newLiveFile);
+      throw;
     }
-    // The superseded generation needs no sync: it is published or never will be.
-    std::erase(seg.unsyncedFiles, oldLiveFile);
+    if (oldLiveFile) std::erase(seg.unsyncedFiles, oldLiveFile->name);
   }
   return lookups.load(std::memory_order_relaxed);
 }
