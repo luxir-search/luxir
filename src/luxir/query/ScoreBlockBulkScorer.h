@@ -51,18 +51,21 @@ class ScoreBlockBulkScorer final : public BulkScorer {
     return scorer->applyToCandidates(outDocs.data(), outScores.data(), count, true);
   }
 
+  // A window holds up to kWindowSize matches rather than a fixed doc range:
+  // with no bound to consult, a rare term needs no near-empty windows. A
+  // full window resumes at the scorer's first unvisited match.
   int32_t fillFromScorer(DocSet* filter, int32_t min, int32_t max, int32_t& end) {
-    int32_t doc = scorer->docId();
-    if (doc < min) doc = scorer->advance(min);
-    if (doc >= max) {
-      end = max;
-      return 0;
+    if (scorer->docId() < min) scorer->advance(min);
+    int32_t size;
+    if (filter == nullptr) {
+      size = scorer->fillScoreBlock(outDocs.data(), outScores.data(), kWindowSize, max);
+    } else {
+      skipCount(SkipStats::scoreBlockProbeWindows);
+      DocSetProbe accepted(filter);
+      size = scorer->fillAcceptedScoreBlock(outDocs.data(), outScores.data(), kWindowSize, max, accepted);
     }
-    end = max - doc > kWindowSize ? doc + kWindowSize : max;
-    if (filter == nullptr) return scorer->fillScoreBlock(outDocs.data(), outScores.data(), kWindowSize, end);
-    skipCount(SkipStats::scoreBlockProbeWindows);
-    DocSetProbe accepted(filter);
-    return scorer->fillAcceptedScoreBlock(outDocs.data(), outScores.data(), kWindowSize, end, accepted);
+    end = size == kWindowSize ? std::min(scorer->docId(), max) : max;
+    return size;
   }
 
 public:
