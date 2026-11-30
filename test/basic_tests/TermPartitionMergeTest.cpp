@@ -550,7 +550,7 @@ TEST(TermPartitionMergeTest, PartitionedMergeRebasesBlockOffsets) {
   auto build = [](TestIndex& index, bool partitioned) {
     test::reserveIncarnation(index.dir);
     index.iw = std::make_unique<IndexWriter>(index.snapshots, textSchema());
-    index.iw->mergePolicy->setMergeFactor(1000);
+    index.iw->setMergeFactor(1000);
     if (partitioned) {
       index.iw->termPartitionMinBytes = 1;
       index.iw->termPartitionMinRangeBytes = 1;
