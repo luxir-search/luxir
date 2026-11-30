@@ -209,25 +209,37 @@ public:
     divideByNorm(scores, finiteMaxAbs(scores));
   }
 
-  // (score - mean) / stddev with the sample standard deviation.  Fewer than
-  // two finite scores or a zero stddev normalizes every finite score to 0
-  // (each sits at the mean).  +inf and -inf take the highest and lowest
-  // finite z-score of the list, or 0 without one.
+  // max(0, (score - mean) / stddev + Z_SCORE_SHIFT) with the sample
+  // standard deviation.  A plain z-score is 0 at the mean, which is where a
+  // document the source did not return lands, so every document a source
+  // returned below its mean would rank under one it missed.  The shift puts
+  // missing documents two standard deviations below the mean instead, the
+  // estimate Montague and Aslam (CIKM 2001) use for unretrieved documents
+  // with zero-mean unit-variance scores; under a weighted sum that is the
+  // same ranking as assigning them -2.  The floor at 0 keeps every result
+  // non-negative and a returned document never below a missing one; it only
+  // reaches scores more than two standard deviations below the mean.  Fewer
+  // than two finite scores or a zero stddev normalizes every finite score to
+  // the shift (each sits at the mean).  +inf takes the list's highest
+  // result (the shift without a finite score) and -inf normalizes to 0.
+  static constexpr double Z_SCORE_SHIFT = 2;
   static void zScoreNormalize(std::span<float> scores) {
     auto [mean, stddev] = finiteMeanStddev(scores);
-    double lo = 0, hi = 0;
+    auto shifted = [&](float score) {
+      double z = stddev > 0 ? ((double)score - mean) / stddev : 0;
+      return std::max(0.0, z + Z_SCORE_SHIFT);
+    };
+    double hi = Z_SCORE_SHIFT;
     bool any = false;
     for (float score : scores) {
       if (!std::isfinite(score)) continue;
-      double z = stddev > 0 ? ((double)score - mean) / stddev : 0;
-      lo = any ? std::min(lo, z) : z;
-      hi = any ? std::max(hi, z) : z;
+      hi = any ? std::max(hi, shifted(score)) : shifted(score);
       any = true;
     }
     for (float& score : scores) {
       if (std::isnan(score)) score = 0;
-      else if (std::isinf(score)) score = (float)(score > 0 ? hi : lo);
-      else score = stddev > 0 ? (float)(((double)score - mean) / stddev) : 0.0f;
+      else if (std::isinf(score)) score = score > 0 ? (float)hi : 0.0f;
+      else score = (float)shifted(score);
     }
   }
 

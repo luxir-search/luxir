@@ -1399,10 +1399,14 @@ TEST_F(LinearFusionTest, normalizers) {
     expectNear({0, 0}, norm(kind, {0, 0}));
     expectNear({}, norm(kind, {}));
   }
-  // z_score: sample stddev; infinities take the extreme finite z-scores.
-  expectNear({-1, 0, 1, 1, -1, 0}, norm(N::Z_SCORE, {1, 2, 3, inf, -inf, nan}));
-  expectNear({0, 0}, norm(N::Z_SCORE, {7, 7}));
-  expectNear({0, 0}, norm(N::Z_SCORE, {5, inf}));
+  // z_score: sample stddev, shifted by 2 and floored at 0; +inf takes the
+  // highest result, -inf 0.
+  expectNear({1, 2, 3, 3, 0, 0}, norm(N::Z_SCORE, {1, 2, 3, inf, -inf, nan}));
+  expectNear({2, 2}, norm(N::Z_SCORE, {7, 7}));
+  expectNear({2, 2, 0}, norm(N::Z_SCORE, {5, inf, -inf}));
+  std::vector<float> low(10, 0.0f);
+  low.push_back(-100);  // z about -3.02: floored
+  EXPECT_EQ(0.0f, norm(N::Z_SCORE, low).back());
   // dbsf: [mean - 3 sd, mean + 3 sd] = [-1, 5] here; clamped beyond.
   expectNear({1.0f / 3, 0.5f, 2.0f / 3, 1, 0, 0}, norm(N::DBSF, {1, 2, 3, inf, -inf, nan}));
   expectNear({0.5f}, norm(N::DBSF, {5}));
@@ -1425,10 +1429,12 @@ TEST_F(LinearFusionTest, normalizationsRankDifferently) {
                {"b", "c", "a", "d"}, {29, 17, 9.5f, -2});
   expectResult(*run(sources, R"("linear":{"normalization":"min_max"})"),
                {"b", "a", "c", "d"}, {1.8f, 1, 0.5f, 0.4f});
-  // z-scores: lex b 1, c 0, a -1; vec's sample stddev puts d above c.
-  auto z = run(sources, R"("linear":{"normalization":"z_score"})");
-  ASSERT_OK(z);
-  EXPECT_EQ((std::vector<std::string>{"b", "a", "d", "c"}), resultIds(*z));
+  // Shifted z-scores: lex b 3, c 2, a 1.  c, below vec's mean, still ranks
+  // above d, which lex did not return (a plain z-score would put d first).
+  double mean = -1.625, sd = std::sqrt(3.6875 / 3);
+  auto z = [&](double x) { return (float)((x - mean) / sd + 2); };
+  expectResult(*run(sources, R"("linear":{"normalization":"z_score"})"),
+               {"b", "a", "c", "d"}, {3 + z(-1), 1 + z(-0.5), 2 + z(-3), z(-2)});
   // Fixed bounds per source: lex over [0, 30], vec over [-4, 0].
   expectResult(*run(sources, R"("linear":{"normalization":"fixed","min":0,"max":30,
                    "per_source":{"vec":{"normalization":"fixed","min":-4,"max":0}}})"),

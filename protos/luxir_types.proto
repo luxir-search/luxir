@@ -334,10 +334,13 @@ message LinearFusion {
     // into [-1, 0). A zero maximum normalizes every document to 0; +inf
     // normalizes to 1 and -inf to -1.
     MAX = 4;
-    // (score - mean) / stddev, with the sample standard deviation (n - 1).
-    // Results are unbounded and negative below the mean. A list with fewer
-    // than two finite scores or a zero stddev normalizes every document to
-    // 0; +inf and -inf take the list's highest and lowest finite z-score.
+    // max(0, (score - mean) / stddev + 2), with the sample standard
+    // deviation (n - 1). The shift ranks a document the source did not
+    // return (which contributes 0) as two standard deviations below the
+    // mean rather than at it, so a returned document never ranks under a
+    // missing one, and results are non-negative. A list with fewer than two
+    // finite scores or a zero stddev normalizes every document to 2; +inf
+    // takes the list's highest result and -inf normalizes to 0.
     Z_SCORE = 5;
     // Distribution-based score fusion: min-max between mean - 3 * stddev and
     // mean + 3 * stddev (sample stddev), clamped to [0, 1]. A list with fewer

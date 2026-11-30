@@ -788,7 +788,7 @@ only to `sigmoid`; any other combination rejects the request.
 | `l2` | `score / sqrt(sum of score^2)` | zero norm: `0` | `1`, `-1` |
 | `l1` | `score / sum of abs(score)` | zero sum: `0` | `1`, `-1` |
 | `max` | `score / max of abs(score)` | zero maximum: `0` | `1`, `-1` |
-| `z_score` | `(score - mean) / stddev` | fewer than two scores, or zero stddev: `0` | the list's highest and lowest z-score |
+| `z_score` | `max(0, (score - mean) / stddev + 2)` | fewer than two scores, or zero stddev: `2` | the list's highest result, `0` |
 | `dbsf` | `(score - (mean - 3 stddev)) / (6 stddev)`, clamped to `[0, 1]` | fewer than two scores, or zero stddev: `0.5` | `1`, `0` |
 | `fixed` | `(score - min) / (max - min)` with the request's bounds, clamped to `[0, 1]` | - | `1`, `0` |
 | `sigmoid` | `1 / (1 + exp(-(score - midpoint) / scale))` | - | `1`, `0` |
@@ -805,11 +805,21 @@ OpenSearch's `z_score` and Qdrant's distribution-based score fusion (DBSF).
   `[-1, 0)`, and a document absent from the source (which contributes `0`)
   then outranks one the source scored. `max` keeps the best positive score at
   `1`; `l2` and `l1` shrink every score as the list grows.
-- `z_score` measures each score in standard deviations from its list's mean.
-  It suits sources whose score spreads differ, but it is unbounded and
-  negative below the mean, so a document below a source's mean ranks under
-  one the source did not return. OpenSearch's `z_score` additionally floors
-  non-positive results at a small positive value; Luxir does not.
+- `z_score` measures each score in standard deviations from its list's
+  mean, which suits sources whose score spreads differ, and adds `2`. A
+  document a source did not return contributes `0`; with a plain z-score
+  that is the source's mean, so every document the source returned below
+  its mean would rank under one it missed, although a source's list is its
+  best matches and a missed document scored lower than all of them. The
+  shift instead places missing documents two standard deviations below the
+  mean, the estimate Montague and Aslam use for unretrieved documents in
+  "Relevance Score Normalization for Metasearch" (CIKM 2001); under a
+  weighted sum this ranks exactly as giving them `-2`. Results are floored
+  at `0`, which only touches scores more than two standard deviations below
+  the mean, so they are never negative and a returned document never ranks
+  under a missing one. OpenSearch's `z_score` differs: it floors every score
+  below the mean to `0.001`, which discards the order of the lower half of
+  each list.
 - `dbsf` is min-max between `mean - 3 stddev` and `mean + 3 stddev`. It
   tolerates outliers better than `min_max`: one extreme score no longer
   compresses the rest of the list. Scores beyond three standard deviations
