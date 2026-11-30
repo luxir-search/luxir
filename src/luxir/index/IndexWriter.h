@@ -52,11 +52,18 @@ public:
 // this is currently outside of the IW class just so we can format it in loggin.
   class SegInfo {
   public:
+    // A live docs generation as the writer recorded it: its live count and its
+    // file's size, so opening the file makes no size request.
+    struct LiveRecord {
+      uint64_t gen;
+      int32_t numLive;
+      uint64_t size;
+    };
+
     uint64_t segId;
     uint64_t creatorEpoch;
     uint64_t initialLiveGen = 0;
     uint64_t initialLiveEpoch;
-    uint64_t liveEpoch;
     int32_t maxDoc;            // one-past-highest-doc (doesn't count deletes)
     int32_t liveDocs = 0;      // number of live documents in latest liveGen.
     int32_t mergeRows;         // largest physical row space, for merge sizing
@@ -112,20 +119,15 @@ public:
 
     uint64_t liveEpochFor(uint64_t gen, uint64_t writerEpoch) const { return gen == initialLiveGen ? initialLiveEpoch : writerEpoch; }
 
-    // A live docs generation as the writer recorded it: its live count and its
-    // file's size (0 when unknown), so opening the file makes no size request.
-    struct LiveRecord {
-      uint64_t gen = 0;
-      int32_t live = -1;
-      uint64_t size = 0;
-    };
     // The latest generation's record. Read under indexMutex, or on the thread
     // that applies this segment's deletes.
-    LiveRecord liveRecord() const { return {liveGen, liveDocs, liveFile ? liveFile->size : 0}; }
-    LiveRecord mergedLive;  // the record of mergedLiveGen when the merge marked this segment
+    LiveRecord liveRecord() const {
+      assert(liveGen == 0 || (liveFile && liveFile->size > 0));
+      return {liveGen, liveDocs, liveGen > 0 ? liveFile->size : 0};
+    }
 
     SegInfo(uint64_t segId, uint64_t creatorEpoch, int nDocs)
-      : segId(segId), creatorEpoch(creatorEpoch), initialLiveEpoch(creatorEpoch), liveEpoch(creatorEpoch),
+      : segId(segId), creatorEpoch(creatorEpoch), initialLiveEpoch(creatorEpoch),
         maxDoc(nDocs), liveDocs(nDocs), mergeRows(nDocs) {}
 
     // Forced selection estimates child survival from the live root fraction.
@@ -790,7 +792,7 @@ private:
   const Segment* publishedSegment(const SegInfo& seg, std::shared_ptr<IndexReader>& reader);
   // Live docs generation `live.gen` of `seg`: the published reader's when it holds
   // that generation, else loaded from its file at its recorded size.
-  std::shared_ptr<LiveDocs> loadLiveDocs(const SegInfo& seg, const SegInfo::LiveRecord& live, uint64_t epoch);
+  std::shared_ptr<LiveDocs> loadLiveDocs(const SegInfo& seg, const SegInfo::LiveRecord& live);
   // The segment's core: its slot's, else the published reader's, else a new one.
   // The slot is left as it was.
   std::shared_ptr<SegmentCore> acquireSegmentCore(const SegInfo& seg);

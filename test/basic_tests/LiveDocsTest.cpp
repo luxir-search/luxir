@@ -13,6 +13,7 @@
 
 #include "luxir/index/IndexWriter.h"
 #include "luxir/index/LiveDocsWriter.h"
+#include "luxir/reader/ReaderErrors.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/LiveDocsMemory.h"
 #include "luxir/server/LuxirNode.h"
@@ -155,6 +156,15 @@ TEST_F(LiveDocsTest, writerRejectsBitsTheHeaderWouldMisstate) {
   // A live bit past maxDoc, which a dense reader would map.
   bits.words[1] |= 1ULL << 40;
   EXPECT_THROW(LiveDocsWriter::writeLiveDocs(dir, 1, 1, 1, 1, bits, 100, 99), std::logic_error);
+}
+
+TEST_F(LiveDocsTest, createRejectsRecordedLiveCountMismatch) {
+  RAMDir dir;
+  RAMFixedBitSet bits(100, true);
+  bits.clear(5);
+  bits.clear(6);
+  auto size = LiveDocsWriter::writeLiveDocs(dir, 1, 1, 1, 1, bits, 100, 98);
+  EXPECT_THROW(LiveDocs::create(dir, 1, 1, 1, 1, 100, 97, size, false), SegmentCorruptError);
 }
 
 TEST_F(LiveDocsTest, corruptSparseFilesThrow) {

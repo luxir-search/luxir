@@ -47,11 +47,14 @@ TEST_F(IncarnationStateTest, laterWritersNameLiveDocsAndOverlaysWithBothEpochs) 
   {
     LuxirNode node(config);
     CollectionHelper h(node);
-    EXPECT_EQ(3u, IncarnationState::read(h.getIndexWriter()->dir)->value.epoch);
-    EXPECT_EQ(2, h.collection().getReaderManager().getReader()->liveDocs());
+    auto writer = h.getIndexWriter();
+    auto& dir = writer->dir;
+    EXPECT_EQ(3u, IncarnationState::read(dir)->value.epoch);
+    EXPECT_EQ(2u, readDurableIndexInfo(dir)->segments.front().live_epoch);
+    ASSERT_FALSE(writer->snapshots.readers.indexReader.load());
     ASSERT_TRUE(h.deleteById("b", UpdateMessage::COMMIT).success);
-    EXPECT_EQ(3u, readDurableIndexInfo(h.getIndexWriter()->dir)->segments[0].live_epoch);
-    EXPECT_EQ(1, IndexReader(h.getIndexWriter()->dir).liveDocs());
+    EXPECT_EQ(3u, readDurableIndexInfo(dir)->segments.front().live_epoch);
+    EXPECT_EQ(1, IndexReader(dir).liveDocs());
   }
 }
 

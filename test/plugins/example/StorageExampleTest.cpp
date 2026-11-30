@@ -4,10 +4,13 @@
 #include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 #include <filesystem>
+#include <future>
+#include <latch>
 #include <unistd.h>
 
 #include "CountingStorage.h"
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/index/LiveDocsWriter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/reader/OwnershipShape.h"
@@ -19,6 +22,7 @@
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/CorruptionMarker.h"
 #include "luxir/store/FileIOException.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
 #include "luxir/store/CheckedDirFactory.h"
 #include "test/CollectionHelper.h"
@@ -420,7 +424,8 @@ TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {
   }
   const auto& seg = *index.writer->segInfos.at(published.segInfo.seg_id);
   ASSERT_GT(seg.liveGen, published.segInfo.live_gen);
-  auto live = Postings::getLiveDocsFileName(published.segmentCore().segmentName(), seg.liveGen, seg.liveEpoch);
+  ASSERT_TRUE(seg.liveFile);
+  auto live = seg.liveFile->name;
   auto before = index.counters.fileStats(live);
   auto base = index.baseFile(published);
   auto baseBefore = index.counters.fileStats(base);
@@ -666,9 +671,7 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
   EXPECT_EQ(2, leaf.liveDocs()->numLive());
 }
 
-// The writer opens a source's live docs at the size it recorded for them, so
-// applying deletes to them and merging them make no size request on their files.
-TEST_F(StorageExampleTest, mergeOpensLiveDocsAtTheirRecordedSize) {
+TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   LuxirConfig config;
   config.store.backend = "ram";
   config.store.layers = {"strict"};
@@ -676,11 +679,15 @@ TEST_F(StorageExampleTest, mergeOpensLiveDocsAtTheirRecordedSize) {
   LuxirNode node(config);
   CollectionHelper h(node, "main");
   auto writer = h.getIndexWriter();
-  ASSERT_TRUE(h.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(h.indexAll({flatdoc("id", "d"), flatdoc("id", "e"), flatdoc("id", "f")}, UpdateMessage::COMMIT).success);
+  for (int first : {0, 256}) {
+    std::vector<Doc> docs;
+    for (int i = first; i < first + 256; i++) docs.push_back(flatdoc("id", std::to_string(i)));
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
   auto liveFiles = [&](uint64_t gen) {
+    auto info = readDurableIndexInfo(writer->dir);
     std::vector<std::string> names;
-    for (const auto& segment : readDurableIndexInfo(writer->dir)->segments) {
+    for (const auto& segment : info->segments) {
       EXPECT_EQ(gen, segment.live_gen);
       names.push_back(Postings::getLiveDocsFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch),
                                                     segment.live_gen, segment.live_epoch));
@@ -689,28 +696,47 @@ TEST_F(StorageExampleTest, mergeOpensLiveDocsAtTheirRecordedSize) {
   };
   auto* layer = node.collections().storage().find<StrictLayer>();
   ASSERT_NE(nullptr, layer);
-  auto expectOneReadNoSize = [&](const std::vector<std::string>& names) {
+  auto expectReadsNoSize = [&](const std::vector<std::string>& names, uint64_t reads, uint64_t payloadBytes) {
     ASSERT_EQ(2u, names.size());
     for (const auto& name : names) {
       auto stats = layer->counters->fileStats(name);
-      EXPECT_EQ(1u, stats.acquires) << name;
+      EXPECT_EQ(reads, stats.acquires) << name;
       EXPECT_EQ(0u, stats.sizeRequests) << name;
+      EXPECT_EQ(reads * (LiveDocsWriter::HEADER_BYTES + payloadBytes), stats.acquiredBytes) << name;
     }
   };
-  ASSERT_TRUE(h.deleteByIds({"a", "d"}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.deleteByIds({"0", "256"}, UpdateMessage::COMMIT).success);
   auto first = liveFiles(1);
-  // No reader opens on these generations, so the delete path and the merge
-  // read their files.
-  ASSERT_TRUE(h.deleteByIds({"b", "e"}, UpdateMessage::COMMIT).success);
-  expectOneReadNoSize(first);
+  ASSERT_TRUE(h.deleteByIds({"1", "257"}, UpdateMessage::COMMIT).success);
+  expectReadsNoSize(first, 1, 4);
   auto second = liveFiles(2);
 
-  CollectionHelper::UpdateBuilder merge;
-  ASSERT_TRUE(h.submit(merge.commit(true, 1)).success);
+  std::latch started(1), release(1);
+  Signal::listen("mergeStart", [&](void*, void*, void*) -> void* {
+    started.count_down();
+    release.wait();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("mergeStart"); });
+  auto merge = std::async(std::launch::async, [&] {
+    CollectionHelper::UpdateBuilder update;
+    return h.submit(update.commit(true, 1));
+  });
+  std::vector<std::string> third;
+  {
+    auto releaseMerge = scope_guard([&] { release.count_down(); });
+    started.wait();
+    // The third delete switches each 256-doc bitmap from sparse to dense.
+    ASSERT_TRUE(h.deleteByIds({"2", "258"}, UpdateMessage::COMMIT).success);
+    third = liveFiles(3);
+  }
+  ASSERT_TRUE(merge.get().success);
+  expectReadsNoSize(second, 2, 8);
+  expectReadsNoSize(third, 1, 32);
+  ASSERT_FALSE(writer->snapshots.readers.indexReader.load());
   auto reader = writer->snapshots.readers.getReader();
   ASSERT_EQ(1u, reader->segments().size());
-  EXPECT_EQ(2, reader->liveDocs());
-  expectOneReadNoSize(second);
+  EXPECT_EQ(506, reader->liveDocs());
 }
 
 TEST_F(StorageExampleTest, aggregateOrdinalsBindAfterLogicalPlanning) {
