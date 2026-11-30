@@ -310,6 +310,27 @@ TEST_F(CombinedFieldScorerTest, batchScoringMatchesPerDocScoring) {
             expectSame(expected, actual);
           }
         }
+
+        // The probed fill, and the protocol default it overrides.
+        for (bool overridden : {true, false}) {
+          Scored expected;
+          for (size_t i = 0; i < oracle.docs.size(); i++) {
+            if (bitset.get(oracle.docs[i])) expected.add(oracle.docs[i], oracle.scores[i]);
+          }
+          Scored actual;
+          scorer = weight->createScorer(pool, segment);
+          DocSetProbe accepted(&bitset);
+          auto fill = [&] {
+            return overridden
+                ? scorer->fillAcceptedScoreBlock(blockDocs, blockScores, 300, END, accepted)
+                : scorer->Query::Scorer::fillAcceptedScoreBlock(blockDocs, blockScores, 300, END, accepted);
+          };
+          for (int32_t n; (n = fill()) > 0;) {
+            for (int32_t i = 0; i < n; i++) actual.add(blockDocs[i], blockScores[i]);
+          }
+          SCOPED_TRACE(overridden ? "probed fill" : "default probed fill");
+          expectSame(expected, actual);
+        }
       }
     }
   }
