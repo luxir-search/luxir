@@ -620,11 +620,179 @@ bool IndexWriter::submitPatchApply(UpdateMessage& msg) {
   return true;
 }
 
+namespace {
+
+// One id's patches (`indexes`, in request order) applied to its base, each
+// to the previous result.
+struct AppliedPatches {
+  std::vector<UpdateMessage::PatchOutcome> outcomes;  // parallel to `indexes`
+  std::optional<std::string> current;
+  bool changed = false;
+  std::vector<uint32_t> patchIndexes;  // the patches that changed it
+};
+
+AppliedPatches applyIdPatches(const UpdateMessage& msg, std::span<const uint32_t> indexes,
+                              const std::optional<std::string>& base, uint64_t baseVersion) {
+  using Status = api::PatchResult::Status;
+  AppliedPatches out;
+  out.current = base;
+  uint64_t currentVersion = base ? baseVersion : 0;
+  out.outcomes.reserve(indexes.size());
+  for (uint32_t i : indexes) {
+    auto applied = source::applyPatch(msg.patches[i], out.current, currentVersion);
+    auto& outcome = out.outcomes.emplace_back();
+    outcome.status = applied.status;
+    outcome.error = std::move(applied.error);
+    switch (applied.status) {
+      case Status::UPDATED:
+      case Status::CREATED:
+        out.current = std::move(applied.body);
+        currentVersion = msg.updateVersion;
+        out.changed = true;
+        out.patchIndexes.push_back(i);
+        break;
+      case Status::DELETED:
+        out.current.reset();
+        currentVersion = 0;
+        out.changed = true;
+        out.patchIndexes.push_back(i);
+        break;
+      default:
+        break;
+    }
+    outcome.version = currentVersion;
+  }
+  return out;
+}
+
+// The JSON of a fetched base record, or an error naming why it cannot be patched.
+std::string baseJson(const source::Record& record, SourceReader::Status status) {
+  if (status == SourceReader::Status::UNREADABLE) throw std::runtime_error("the document's source is unreadable");
+  if (status != SourceReader::Status::OK || (record.flags & source::kFlagMissing)) {
+    throw std::runtime_error("the document has no stored source");
+  }
+  if (record.flags & source::kFlagFiltered) {
+    throw std::runtime_error("the document's source was narrowed by includes or excludes");
+  }
+  if (record.flags & source::kFlagMapped) {
+    throw std::runtime_error("the document's source keys were renamed by a field_map");
+  }
+  std::string json;
+  if (!source::holdsFieldValues(record.flags) || !SourceReader::renderJson(record, json)) {
+    throw std::runtime_error("the document has no stored source");
+  }
+  return json;
+}
+
+// Groups the patches of `msg` by id, ids in first-patch order.
+void patchesById(const UpdateMessage& msg, std::vector<std::string_view>& ids,
+                 boost::unordered_flat_map<std::string_view, std::vector<uint32_t>>& byId) {
+  for (uint32_t i = 0; i < (uint32_t)msg.patches.size(); i++) {
+    auto& indexes = byId[msg.patches[i].id];
+    if (indexes.empty()) ids.push_back(msg.patches[i].id);
+    indexes.push_back(i);
+  }
+}
+
+}  // namespace
+
+void IndexWriter::speculatePatches(UpdateMessage& msg) {
+  msg.patchSpeculations.clear();
+  if (msg.patches.empty()) return;
+  try {
+    speculatePatchesOf(msg);
+  } catch (...) {
+    // The commit resolves every patch itself.
+    msg.patchSpeculations.clear();
+  }
+}
+
+void IndexWriter::speculatePatchesOf(UpdateMessage& msg) {
+  std::shared_ptr<IndexReader> reader = snapshots.readers.indexReader.load(std::memory_order_acquire);
+  if (!reader || reader->incarnation() != lastSnapshot.load()->id.incarnation) return;
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
+  const uint64_t version = msg.updateVersion;
+  std::vector<std::string_view> ids;
+  boost::unordered_flat_map<std::string_view, std::vector<uint32_t>> byId;
+  patchesById(msg, ids, byId);
+  auto segments = reader->segments();
+  std::vector<std::unique_ptr<SourceReader::Cursor>> cursors(segments.size());
+  for (auto id : ids) {
+    const auto& indexes = byId[id];
+    try {
+      const IndexReader::Segment* baseSegment = nullptr;
+      size_t baseOrd = 0;
+      int32_t baseDoc = -1;
+      uint64_t birth = 0;
+      bool superseded = false;
+      for (size_t ord = 0; ord < segments.size() && !superseded; ord++) {
+        const auto& segment = segments[ord];
+        auto& core = segment.segmentCore();
+        const auto* field = core.rootReader().fieldInfo("id");
+        if (!field) continue;
+        if (auto filter = core.idFilter(); filter && !filter->mayContain(id)) continue;
+        auto guard = MemPool::threadLocalPoolGuard();
+        TermsEnum terms(guard.pool(), core.rootReader(), *field);
+        if (!terms.seek(id)) continue;
+        const LiveDocs* live = segment.liveDocs();
+        VersionRuns::Cursor versions(core.versionRuns());
+        DocsOnlyEnum docs(terms);
+        for (int32_t doc = docs.next(); doc != DocsEnumMeta::END; doc = docs.next()) {
+          if (live && !live->bitset().get(doc)) continue;
+          uint64_t docBirth = versions.birth(doc);
+          if (docBirth >= version) {
+            superseded = true;
+            break;
+          }
+          if (!baseSegment || docBirth > birth) {
+            baseSegment = &segment;
+            baseOrd = ord;
+            baseDoc = doc;
+            birth = docBirth;
+          }
+        }
+      }
+      // A newer write of the id: the commit reports it.
+      if (superseded) continue;
+      UpdateMessage::PatchSpeculation speculation;
+      std::optional<std::string> base;
+      if (baseSegment) {
+        auto* source = baseSegment->source();
+        if (!source) continue;
+        speculation.hasBase = true;
+        speculation.birth = speculation.version = birth;
+        auto& cursor = cursors[baseOrd];
+        if (!cursor) cursor = std::make_unique<SourceReader::Cursor>();
+        source::Record record;
+        auto status = source->fetch(baseDoc, *cursor, record);
+        base = baseJson(record, status);
+      }
+      auto applied = applyIdPatches(msg, indexes, base, speculation.version);
+      speculation.outcomes = std::move(applied.outcomes);
+      // A document created and deleted within the request leaves nothing to do.
+      speculation.changed = applied.changed && (applied.current || base);
+      if (speculation.changed) {
+        auto& patched = speculation.patched;
+        patched.id = std::string(id);
+        patched.deleted = !applied.current;
+        if (applied.current) patched.body = std::move(*applied.current);
+        patched.patchIndexes = std::move(applied.patchIndexes);
+      }
+      msg.patchSpeculations.emplace(std::string(id), std::move(speculation));
+    } catch (const std::exception&) {
+      // Left to the commit, which reports what fails.
+    }
+  }
+}
+
 // Each patched id's base is its newest live document born before msg's
 // version, among the segments this commit applied every earlier update to.
 // A live document born after it means a newer write of the id already
 // replaced it. Newer writes still in inverters need no check: the packets that
 // carry them outlive msg's pin and reach the document indexed for the patch.
+// An id whose base is the one speculatePatches found (the same birth) takes
+// the speculation's outcomes and document instead of resolving it again.
 void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
   using Status = api::PatchResult::Status;
   const uint64_t version = msg.updateVersion;
@@ -637,17 +805,31 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
 
   std::vector<std::string_view> ids;
   boost::unordered_flat_map<std::string_view, std::vector<uint32_t>> byId;
-  for (uint32_t i = 0; i < (uint32_t)msg.patches.size(); i++) {
-    auto& indexes = byId[msg.patches[i].id];
-    if (indexes.empty()) ids.push_back(msg.patches[i].id);
-    indexes.push_back(i);
-  }
+  patchesById(msg, ids, byId);
 
   struct Source {
     std::shared_ptr<SourceReader> reader;
     SourceReader::Cursor cursor;
   };
   boost::unordered_flat_map<SegInfo*, std::unique_ptr<Source>> sources;
+  auto sourceOf = [&](SegInfo* seg) -> Source& {
+    auto& slot = sources[seg];
+    if (!slot) {
+      if (seg->sourceGen == 0) throw std::runtime_error("the document has no stored source");
+      slot = std::make_unique<Source>();
+      // The published reader's, when it reads the same map: its map and file
+      // indexes are read already.
+      std::shared_ptr<IndexReader> reader;
+      const auto* published = publishedSegment(*seg, reader);
+      if (published && published->segInfo.source_gen == seg->sourceGen) slot->reader = published->sourceShared();
+      if (!slot->reader) {
+        slot->reader = std::make_shared<SourceReader>(
+            dir, Postings::getSourceMapFileName(Postings::segmentKey(seg->segId, seg->creatorEpoch), seg->sourceGen),
+            seg->maxDoc, seg->baseFiles);
+      }
+    }
+    return *slot;
+  };
   // Live docs as this commit left them, read once per segment.
   boost::unordered_flat_map<SegInfo*, std::shared_ptr<LiveDocs>> liveDocs;
   auto liveOf = [&](SegInfo* seg) -> const LiveDocs* {
@@ -679,14 +861,24 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
     }
     return false;
   };
+  auto keepPatched = [&](UpdateMessage::PatchedDoc&& patched) {
+    {
+      const std::lock_guard lock(indexMutex);
+      unpublishedPatches[patched.id] = {&msg, version,
+                                        patched.deleted ? std::nullopt : std::optional<std::string>(patched.body)};
+    }
+    msg.patchedDocs.push_back(std::move(patched));
+  };
 
   for (auto id : ids) {
     const auto& indexes = byId[id];
     SegInfo* baseSeg = nullptr;
     int32_t baseDoc = -1;
+    uint64_t baseBirth = 0;
     uint64_t baseVersion = 0;
     bool superseded = false;
     std::optional<std::string> base;
+    UpdateMessage::PatchSpeculation* speculation = nullptr;
     std::string failure;
     try {
       for (SegInfo* seg : app.segs) {
@@ -705,13 +897,14 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
           uint64_t birth = versions.birth(doc);
           if (birth >= version) {
             superseded = true;
-          } else if (!baseSeg || birth > baseVersion) {
+          } else if (!baseSeg || birth > baseBirth) {
             baseSeg = seg;
             baseDoc = doc;
-            baseVersion = birth;
+            baseBirth = birth;
           }
         }
       }
+      baseVersion = baseBirth;
       // An earlier message's patched state of the id, resolved but not yet
       // indexed, is newer than any segment document it replaces, unless a
       // write after it ended it.
@@ -730,34 +923,20 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
           }
         }
       }
-      if (baseSeg && !superseded && !fromUnpublished) {
-        auto& slot = sources[baseSeg];
-        if (!slot) slot = std::make_unique<Source>();
-        auto& source = *slot;
-        if (!source.reader) {
-          if (baseSeg->sourceGen == 0) throw std::runtime_error("the document has no stored source");
-          source.reader = std::make_shared<SourceReader>(
-              dir, Postings::getSourceMapFileName(Postings::segmentKey(baseSeg->segId, baseSeg->creatorEpoch),
-                                                  baseSeg->sourceGen),
-              baseSeg->maxDoc, baseSeg->baseFiles);
+      if (!superseded && !fromUnpublished) {
+        if (auto it = msg.patchSpeculations.find(std::string(id)); it != msg.patchSpeculations.end()) {
+          auto& candidate = it->second;
+          if (candidate.hasBase == (baseSeg != nullptr)
+              && (!baseSeg || (candidate.birth == baseBirth && candidate.version == baseVersion))) {
+            speculation = &candidate;
+          }
         }
+      }
+      if (baseSeg && !superseded && !fromUnpublished && !speculation) {
+        auto& source = sourceOf(baseSeg);
         source::Record record;
         auto status = source.reader->fetch(baseDoc, source.cursor, record);
-        if (status == SourceReader::Status::UNREADABLE) throw std::runtime_error("the document's source is unreadable");
-        if (status != SourceReader::Status::OK || (record.flags & source::kFlagMissing)) {
-          throw std::runtime_error("the document has no stored source");
-        }
-        if (record.flags & source::kFlagFiltered) {
-          throw std::runtime_error("the document's source was narrowed by includes or excludes");
-        }
-        if (record.flags & source::kFlagMapped) {
-          throw std::runtime_error("the document's source keys were renamed by a field_map");
-        }
-        std::string json;
-        if (!source::holdsFieldValues(record.flags) || !SourceReader::renderJson(record, json)) {
-          throw std::runtime_error("the document has no stored source");
-        }
-        base = std::move(json);
+        base = baseJson(record, status);
       }
     } catch (const std::exception& e) {
       failure = e.what();
@@ -772,46 +951,24 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
       continue;
     }
 
-    // Patches of one id apply in request order, each to the previous result.
-    std::optional<std::string> current = base;
-    uint64_t currentVersion = base ? baseVersion : 0;
-    bool changed = false;
-    UpdateMessage::PatchedDoc patched;
-    for (uint32_t i : indexes) {
-      auto applied = source::applyPatch(msg.patches[i], current, currentVersion);
-      auto& outcome = msg.patchOutcomes[i];
-      outcome.status = applied.status;
-      outcome.error = std::move(applied.error);
-      switch (applied.status) {
-        case Status::UPDATED:
-        case Status::CREATED:
-          current = std::move(applied.body);
-          currentVersion = version;
-          changed = true;
-          patched.patchIndexes.push_back(i);
-          break;
-        case Status::DELETED:
-          current.reset();
-          currentVersion = 0;
-          changed = true;
-          patched.patchIndexes.push_back(i);
-          break;
-        default:
-          break;
-      }
-      outcome.version = currentVersion;
+    if (speculation) {
+      for (size_t k = 0; k < indexes.size(); k++) msg.patchOutcomes[indexes[k]] = std::move(speculation->outcomes[k]);
+      if (speculation->changed) keepPatched(std::move(speculation->patched));
+      continue;
     }
+
+    auto applied = applyIdPatches(msg, indexes, base, baseVersion);
+    for (size_t k = 0; k < indexes.size(); k++) msg.patchOutcomes[indexes[k]] = std::move(applied.outcomes[k]);
     // A document created and deleted within the request leaves nothing to do.
-    if (!changed || (!current && !base)) continue;
+    if (!applied.changed || (!applied.current && !base)) continue;
+    UpdateMessage::PatchedDoc patched;
     patched.id = std::string(id);
-    patched.deleted = !current;
-    if (current) patched.body = std::move(*current);
-    {
-      const std::lock_guard lock(indexMutex);
-      unpublishedPatches[patched.id] = {&msg, version, current ? std::optional<std::string>(patched.body) : std::nullopt};
-    }
-    msg.patchedDocs.push_back(std::move(patched));
+    patched.deleted = !applied.current;
+    if (applied.current) patched.body = std::move(*applied.current);
+    patched.patchIndexes = std::move(applied.patchIndexes);
+    keepPatched(std::move(patched));
   }
+  msg.patchSpeculations.clear();
 }
 
 // Caller must hold indexMutex.

@@ -355,6 +355,8 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
   } count{*this, *iw.metrics, *iw.collectionMetrics};
   validateFieldMap(*req);
   validatePatches(*req, *schema);
+  // Resolved here, beside other messages, rather than in the serial commit.
+  if (!req->patches.empty()) iw.speculatePatches(*this);
 
   // Check if we need an inverter for either deletes or adds
   bool needInverter = !req->delete_ids.empty() || !req->docs.empty();

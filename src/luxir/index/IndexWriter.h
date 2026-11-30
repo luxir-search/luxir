@@ -769,6 +769,7 @@ private:
   // Resolves msg's patches against the application's segments (after its
   // deletes): fills msg.patchOutcomes and msg.patchedDocs.
   void resolvePatches(UpdateMessage& msg, DeleteApplication& app);
+  void speculatePatchesOf(UpdateMessage& msg);  // speculatePatches without its catch
   // Submits the follow-up message for msg.patchedDocs. False when it could not.
   bool submitPatchApply(UpdateMessage& msg);
 
@@ -980,6 +981,11 @@ public:
   // Recovers the dictionaries trained before the writer opened (once; every
   // merge calls it first). Opening does not, so that it reads no segment data.
   void seedDictionaries();
+  // Resolves msg's patches against the published documents, on the thread
+  // that handles msg, into msg.patchSpeculations: the resolving commit then
+  // only checks that each id's base is still the same document. Never throws;
+  // an id it cannot resolve is left to the commit.
+  void speculatePatches(UpdateMessage& msg);
   /// THIS SECTION ONLY FOR TEST CODE!
 
 
