@@ -36,8 +36,9 @@ namespace luxir {
 //    source s's ranked output.  k defaults to 60.
 //  - Linear: fused_score(d) = sum over sources s of
 //    weight_s * normalized_s(d), where normalized_s rescales source s's
-//    scores over its merged ranked list (see minMaxNormalize).  Sources rank
-//    by relevance score; the parser rejects field-sorted sources.
+//    scores over its merged ranked list with that source's Normalizer (see
+//    normalize).  Sources rank by relevance score; the parser rejects
+//    field-sorted sources.
 // Weights default to 1.  The parser resolves Fusion.weights by name and
 // drops zero-weight sources, so every source here has a weight > 0.
 //
@@ -60,8 +61,15 @@ namespace luxir {
 // canEmitAsBucketChild).
 class FusionOp : public SearchOp {
 public:
-  // LINEAR_* methods name their score normalization.
-  enum class Method { RRF, LINEAR_MIN_MAX };
+  enum class Method { RRF, LINEAR };
+  using Normalization = api::LinearFusion_::Normalization;
+
+  // One source's linear-fusion score normalization, validated by the parser.
+  struct Normalizer {
+    Normalization kind = Normalization::MIN_MAX;
+    double min = 0, max = 1;          // FIXED
+    double scale = 1, midpoint = 0;   // SIGMOID
+  };
 
   const ReqFusion& fusionProto;
   // Each source is a full TopDocsReq parented to this FusionOp.  Their
@@ -69,6 +77,8 @@ public:
   std::vector<TopDocsReq*> sources;
   // Fusion weight per source, parallel to `sources`; every entry is > 0.
   std::vector<double> sourceWeights;
+  // Linear fusion normalizer per source, parallel to `sources`; empty for RRF.
+  std::vector<Normalizer> sourceNormalizers;
   int64_t topCount; // Collection depth (offset + page size, capped by maxDoc).
   std::span<ParsedFilter> filters;  // shared fusion-level filters
   std::span<Query::Weight*> filterWeights;
@@ -103,15 +113,32 @@ public:
         : (flags & RequestFlags::ESTIMATE_COUNT) != 0;
   }
 
-  // Min-max normalize one source's merged ranked scores in place:
-  // (score - min) / (max - min), so the source's best document gets 1 and its
-  // worst gets 0.  min and max cover the finite scores only.  When they are
-  // equal (a constant-score or single-document list) or absent, every finite
-  // score normalizes to 1: each listed document is a top match of its source.
-  // Non-finite scores are mapped before the arithmetic: NaN contributes 0
-  // (the document stays a candidate), +inf normalizes to 1 and -inf to 0.
-  // Callers pass the list after the cross-segment merge, never a per-segment
-  // list, so the result does not depend on how documents are partitioned.
+  // Score normalizations for linear fusion.  Each rewrites one source's
+  // merged ranked scores in place.  Callers pass the list after the
+  // cross-segment merge, never a per-segment list, so the result does not
+  // depend on how documents are partitioned.  Shared rules: list statistics
+  // (min, max, norms, mean, stddev) cover the finite scores only and are
+  // accumulated in double; NaN contributes 0 (the document stays a
+  // candidate); every result is finite.
+  static void normalize(const Normalizer& n, std::span<float> scores) {
+    switch (n.kind) {
+      case Normalization::MIN_MAX: minMaxNormalize(scores); break;
+      case Normalization::NONE: noneNormalize(scores); break;
+      case Normalization::L2: l2Normalize(scores); break;
+      case Normalization::L1: l1Normalize(scores); break;
+      case Normalization::MAX: maxNormalize(scores); break;
+      case Normalization::Z_SCORE: zScoreNormalize(scores); break;
+      case Normalization::DBSF: dbsfNormalize(scores); break;
+      case Normalization::FIXED: fixedNormalize(scores, n.min, n.max); break;
+      case Normalization::SIGMOID: sigmoidNormalize(scores, n.scale, n.midpoint); break;
+    }
+  }
+
+  // (score - min) / (max - min), so the source's best document gets 1 and
+  // its worst gets 0.  When min and max are equal (a constant-score or
+  // single-document list) or absent, every finite score normalizes to 1:
+  // each listed document is a top match of its source.  +inf normalizes to 1
+  // and -inf to 0.
   static void minMaxNormalize(std::span<float> scores) {
     float lo = std::numeric_limits<float>::infinity();
     float hi = -lo;
@@ -134,6 +161,131 @@ public:
         score = 1;
       }
     }
+  }
+
+  // Raw scores pass through; +inf and -inf saturate to the largest finite
+  // float of their sign.
+  static void noneNormalize(std::span<float> scores) {
+    constexpr float big = std::numeric_limits<float>::max();
+    for (float& score : scores) {
+      if (std::isnan(score)) score = 0;
+      else score = std::clamp(score, -big, big);
+    }
+  }
+
+  // score / norm, keeping the sign; norm covers the finite scores.  A zero
+  // (or absent) norm normalizes every finite score to 0; +inf normalizes to 1
+  // and -inf to -1.
+  static void divideByNorm(std::span<float> scores, double norm) {
+    for (float& score : scores) {
+      if (std::isnan(score)) score = 0;
+      else if (std::isinf(score)) score = score > 0 ? 1.0f : -1.0f;
+      else if (norm > 0) score = (float)((double)score / norm);
+      else score = 0;
+    }
+  }
+
+  // score / sqrt(sum of score^2).
+  static void l2Normalize(std::span<float> scores) {
+    // A double holds any finite float squared (at most ~1.2e77).
+    double sum = 0;
+    for (float score : scores) {
+      if (std::isfinite(score)) sum += (double)score * (double)score;
+    }
+    divideByNorm(scores, std::sqrt(sum));
+  }
+
+  // score / sum of |score|.
+  static void l1Normalize(std::span<float> scores) {
+    double sum = 0;
+    for (float score : scores) {
+      if (std::isfinite(score)) sum += std::abs((double)score);
+    }
+    divideByNorm(scores, sum);
+  }
+
+  // score / max |score|.
+  static void maxNormalize(std::span<float> scores) {
+    divideByNorm(scores, finiteMaxAbs(scores));
+  }
+
+  // (score - mean) / stddev with the sample standard deviation.  Fewer than
+  // two finite scores or a zero stddev normalizes every finite score to 0
+  // (each sits at the mean).  +inf and -inf take the highest and lowest
+  // finite z-score of the list, or 0 without one.
+  static void zScoreNormalize(std::span<float> scores) {
+    auto [mean, stddev] = finiteMeanStddev(scores);
+    double lo = 0, hi = 0;
+    bool any = false;
+    for (float score : scores) {
+      if (!std::isfinite(score)) continue;
+      double z = stddev > 0 ? ((double)score - mean) / stddev : 0;
+      lo = any ? std::min(lo, z) : z;
+      hi = any ? std::max(hi, z) : z;
+      any = true;
+    }
+    for (float& score : scores) {
+      if (std::isnan(score)) score = 0;
+      else if (std::isinf(score)) score = (float)(score > 0 ? hi : lo);
+      else score = stddev > 0 ? (float)(((double)score - mean) / stddev) : 0.0f;
+    }
+  }
+
+  // Distribution-based score fusion (Qdrant's DBSF): min-max between
+  // mean - 3 * stddev and mean + 3 * stddev (sample stddev), clamped to
+  // [0, 1].  Fewer than two finite scores or a zero stddev normalizes every
+  // finite score to 0.5.  +inf normalizes to 1 and -inf to 0.
+  static void dbsfNormalize(std::span<float> scores) {
+    auto [mean, stddev] = finiteMeanStddev(scores);
+    double lo = mean - 3 * stddev;
+    double range = 6 * stddev;
+    for (float& score : scores) {
+      if (std::isnan(score)) score = 0;
+      else if (std::isinf(score)) score = score > 0 ? 1.0f : 0.0f;
+      else if (range > 0) score = (float)std::clamp(((double)score - lo) / range, 0.0, 1.0);
+      else score = 0.5f;
+    }
+  }
+
+  // (score - lo) / (hi - lo) clamped to [0, 1], with caller bounds hi > lo.
+  static void fixedNormalize(std::span<float> scores, double lo, double hi) {
+    double range = hi - lo;
+    for (float& score : scores) {
+      if (std::isnan(score)) score = 0;
+      else score = (float)std::clamp(((double)score - lo) / range, 0.0, 1.0);
+    }
+  }
+
+  // 1 / (1 + exp(-(score - midpoint) / scale)), with caller scale > 0.
+  static void sigmoidNormalize(std::span<float> scores, double scale, double midpoint) {
+    for (float& score : scores) {
+      if (std::isnan(score)) score = 0;
+      else score = (float)(1 / (1 + std::exp(-((double)score - midpoint) / scale)));
+    }
+  }
+
+  // Largest finite |score|, 0 without one.
+  static double finiteMaxAbs(std::span<const float> scores) {
+    double peak = 0;
+    for (float score : scores) {
+      if (std::isfinite(score)) peak = std::max(peak, std::abs((double)score));
+    }
+    return peak;
+  }
+
+  // Mean and sample standard deviation of the finite scores (Welford); the
+  // stddev is 0 with fewer than two of them.
+  static std::pair<double, double> finiteMeanStddev(std::span<const float> scores) {
+    double mean = 0, m2 = 0;
+    int64_t n = 0;
+    for (float score : scores) {
+      if (!std::isfinite(score)) continue;
+      n++;
+      double delta = (double)score - mean;
+      mean += delta / (double)n;
+      m2 += delta * ((double)score - mean);
+    }
+    return {mean, n > 1 ? std::sqrt(m2 / (double)(n - 1)) : 0.0};
   }
 
   void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
@@ -417,12 +569,19 @@ public:
         }
       };
       std::vector<float> normalized;
-      auto addScores = [&](const auto& scoreDocs, double weight) {
+      auto addScores = [&](const auto& scoreDocs, size_t source) {
         normalized.clear();
         for (auto& sd : scoreDocs) normalized.push_back(sd.score);
-        minMaxNormalize(normalized);
+        normalize(op.sourceNormalizers[source], normalized);
+        // Saturating float sums: unbounded normalizations (none, z_score)
+        // can carry scores of either sign near the float limits, and an
+        // infinite sum could meet one of the other sign and turn NaN.
+        constexpr double big = std::numeric_limits<float>::max();
+        double weight = op.sourceWeights[source];
         for (size_t i = 0; i < scoreDocs.size(); i++) {
-          fused[scoreDocs[i].doc] += (float)(weight * (double)normalized[i]);
+          float& slot = fused[scoreDocs[i].doc];
+          float add = (float)std::clamp(weight * (double)normalized[i], -big, big);
+          slot = (float)std::clamp((double)slot + (double)add, -big, big);
         }
       };
       [[maybe_unused]] std::vector<RankedHead> heads;
@@ -435,7 +594,7 @@ public:
             heads.clear();
             appendCollapsedSource(*mc, heads);
             if (op.method == Method::RRF) addRanks(heads, (float)weight);
-            else addScores(heads, weight);
+            else addScores(heads, s);
             continue;
           }
         }
@@ -447,8 +606,8 @@ public:
         } else if (op.method == Method::RRF) {
           addRanks(mc->scoreCollector->sort(), (float)weight);
         } else {
-          assert(op.method == Method::LINEAR_MIN_MAX);
-          addScores(mc->scoreCollector->sort(), weight);
+          assert(op.method == Method::LINEAR);
+          addScores(mc->scoreCollector->sort(), s);
         }
       }
 

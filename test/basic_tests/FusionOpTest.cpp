@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1358,16 +1359,107 @@ TEST_F(LinearFusionTest, validation) {
               std::string(e.what()).find("fusion takes exactly one method: rrf or linear"))
         << e.what();
   }
-  EXPECT_ANY_THROW(run(LEX, R"("linear":{"normalization":"l2"})"));
+  EXPECT_ANY_THROW(run(LEX, R"("linear":{"normalization":"l3"})"));
   {
     auto req = localReq(luxirNode->getSearchEngine());
     auto& fusion = req->collection("main").topDocs("f").rawOp().kind.emplace<api::Fusion>();
     fusion.method.emplace<api::LinearFusion>().normalization =
-        (api::LinearFusion::Normalization)7;
+        (api::LinearFusion::Normalization)42;
     setTextSource(addSource(fusion, "lex", req->mr), req->mr, "foo_w", "apple", 5);
     ExpectLog quiet("Search request rejected");
     req->execute();
     EXPECT_NE(std::string::npos, req->errorMsg().find(
-        "fusion 'f': unsupported LinearFusion.normalization 7")) << req->errorMsg();
+        "fusion 'f': linear has unsupported normalization 42")) << req->errorMsg();
   }
+}
+
+// Per-normalization math and edge cases on the static normalizers.
+TEST_F(LinearFusionTest, normalizers) {
+  using N = FusionOp::Normalization;
+  auto norm = [](N kind, std::vector<float> scores, double a = 0, double b = 1) {
+    FusionOp::Normalizer n{kind};
+    if (kind == N::FIXED) n.min = a, n.max = b;
+    if (kind == N::SIGMOID) n.scale = a, n.midpoint = b;
+    FusionOp::normalize(n, scores);
+    return scores;
+  };
+  auto expectNear = [](std::vector<float> want, std::vector<float> got) {
+    ASSERT_EQ(want.size(), got.size());
+    for (size_t i = 0; i < want.size(); i++) EXPECT_FLOAT_EQ(want[i], got[i]) << i;
+  };
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float big = std::numeric_limits<float>::max();
+  expectNear({3, 0, big, -big, -2}, norm(N::NONE, {3, nan, inf, -inf, -2}));
+  expectNear({0.6f, -0.8f, 0, 1, -1}, norm(N::L2, {3, -4, nan, inf, -inf}));
+  expectNear({0.25f, -0.75f, 0, 1}, norm(N::L1, {1, -3, nan, inf}));
+  expectNear({-1, -0.5f}, norm(N::MAX, {-2, -1}));
+  expectNear({0.5f, -1, 0.25f, -1}, norm(N::MAX, {2, -4, 1, -inf}));
+  for (auto kind : {N::L2, N::L1, N::MAX}) {
+    expectNear({0, 0}, norm(kind, {0, 0}));
+    expectNear({}, norm(kind, {}));
+  }
+  // z_score: sample stddev; infinities take the extreme finite z-scores.
+  expectNear({-1, 0, 1, 1, -1, 0}, norm(N::Z_SCORE, {1, 2, 3, inf, -inf, nan}));
+  expectNear({0, 0}, norm(N::Z_SCORE, {7, 7}));
+  expectNear({0, 0}, norm(N::Z_SCORE, {5, inf}));
+  // dbsf: [mean - 3 sd, mean + 3 sd] = [-1, 5] here; clamped beyond.
+  expectNear({1.0f / 3, 0.5f, 2.0f / 3, 1, 0, 0}, norm(N::DBSF, {1, 2, 3, inf, -inf, nan}));
+  expectNear({0.5f}, norm(N::DBSF, {5}));
+  expectNear({0.5f, 0.5f}, norm(N::DBSF, {7, 7}));
+  std::vector<float> outlier(10, 0.0f);
+  outlier.push_back(100);  // past mean + 3 sd
+  EXPECT_EQ(1.0f, norm(N::DBSF, outlier).back());
+  expectNear({0, 0.5f, 1, 1, 0, 0}, norm(N::FIXED, {-5, 5, 15, inf, -inf, nan}, 0, 10));
+  expectNear({0.5f, 1 / (1 + std::exp(-1.0f)), 1, 0, 0},
+             norm(N::SIGMOID, {1, 3, inf, -inf, nan}, 2, 1));
+}
+
+// The same sources rank differently under different normalizations:
+//   lex = b 30, c 20, a 10;  vec = a -0.5, b -1, d -2, c -3.
+TEST_F(LinearFusionTest, normalizationsRankDifferently) {
+  indexCorpus("main", 5);
+  auto sources = join(LEX, VEC);
+  // Raw sums: lex dominates.
+  expectResult(*run(sources, R"("linear":{"normalization":"none"})"),
+               {"b", "c", "a", "d"}, {29, 17, 9.5f, -2});
+  expectResult(*run(sources, R"("linear":{"normalization":"min_max"})"),
+               {"b", "a", "c", "d"}, {1.8f, 1, 0.5f, 0.4f});
+  // z-scores: lex b 1, c 0, a -1; vec's sample stddev puts d above c.
+  auto z = run(sources, R"("linear":{"normalization":"z_score"})");
+  ASSERT_OK(z);
+  EXPECT_EQ((std::vector<std::string>{"b", "a", "d", "c"}), resultIds(*z));
+  // Fixed bounds per source: lex over [0, 30], vec over [-4, 0].
+  expectResult(*run(sources, R"("linear":{"normalization":"fixed","min":0,"max":30,
+                   "per_source":{"vec":{"normalization":"fixed","min":-4,"max":0}}})"),
+               {"b", "a", "c", "d"}, {1.75f, 1.0f / 3 + 0.875f, 2.0f / 3 + 0.25f, 0.5f});
+}
+
+TEST_F(LinearFusionTest, normalizationValidation) {
+  indexCorpus("main", 5);
+  auto expectError = [&](std::string_view linear, std::string_view msg) {
+    ExpectLog quiet("Search request rejected");
+    auto req = run(join(LEX, VEC), linear);
+    EXPECT_NE(std::string::npos, req->errorMsg().find("fusion 'f': " + std::string(msg)))
+        << linear << ": " << req->errorMsg();
+  };
+  expectError(R"("linear":{"normalization":"fixed","min":0})",
+              "linear: fixed normalization requires min and max");
+  expectError(R"("linear":{"normalization":"fixed","min":1,"max":1})",
+              "linear: fixed min and max must be finite, within float range, and max > min");
+  expectError(R"("linear":{"normalization":"fixed","min":0,"max":1e300})",
+              "linear: fixed min and max must be finite, within float range, and max > min");
+  expectError(R"("linear":{"normalization":"sigmoid","scale":0})",
+              "linear: sigmoid scale must be finite and > 0");
+  expectError(R"("linear":{"max":1})", "linear: min and max apply only to fixed normalization");
+  expectError(R"("linear":{"normalization":"l2","midpoint":1})",
+              "linear: scale and midpoint apply only to sigmoid normalization");
+  expectError(R"("linear":{"per_source":{"pear":{}}})",
+              "linear.per_source names unknown source 'pear'");
+  expectError(R"("linear":{"per_source":{"vec":{"normalization":"sigmoid","scale":-1}}})",
+              "linear.per_source 'vec': sigmoid scale must be finite and > 0");
+  // An override replaces the parameters: lex's sigmoid needs no fixed bounds.
+  auto ok = run(join(LEX, VEC), R"("linear":{"normalization":"sigmoid","midpoint":20,"scale":5,
+                   "per_source":{"vec":{"normalization":"l2"}}})");
+  ASSERT_OK(ok);
 }

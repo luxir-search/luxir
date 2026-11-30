@@ -308,16 +308,72 @@ message RrfFusion {
 // scores are normalized over its ranked list after merging across segments.
 // Sources must rank by relevance score: a source with a sort other than
 // score descending (optionally followed by _docid_ ascending) is rejected.
+//
+// normalization and its parameters apply to every source; per_source
+// replaces them for the named sources. In every normalization a NaN score
+// contributes 0 (the document stays a candidate) and statistics cover only
+// finite scores.
 message LinearFusion {
   enum Normalization {
     // (score - min) / (max - min) over the source's ranked list, so its best
     // document gets 1 and its worst gets 0. A list whose scores are all
     // equal (including a single document) normalizes every document to 1.
-    // NaN scores contribute 0 and are left out of min and max; +inf
-    // normalizes to 1 and -inf to 0.
+    // +inf normalizes to 1 and -inf to 0.
     MIN_MAX = 0;
+    // Raw scores, unchanged; +inf and -inf saturate to the largest finite
+    // float of their sign. For a transform of your own, put it in a rescore
+    // expression on the source.
+    NONE = 1;
+    // score / sqrt(sum of score^2). Signs are kept. A zero norm normalizes
+    // every document to 0; +inf normalizes to 1 and -inf to -1.
+    L2 = 2;
+    // score / sum of |score|. Signs are kept. A zero sum normalizes every
+    // document to 0; +inf normalizes to 1 and -inf to -1.
+    L1 = 3;
+    // score / max |score|. Signs are kept, so a list of negative scores maps
+    // into [-1, 0). A zero maximum normalizes every document to 0; +inf
+    // normalizes to 1 and -inf to -1.
+    MAX = 4;
+    // (score - mean) / stddev, with the sample standard deviation (n - 1).
+    // Results are unbounded and negative below the mean. A list with fewer
+    // than two finite scores or a zero stddev normalizes every document to
+    // 0; +inf and -inf take the list's highest and lowest finite z-score.
+    Z_SCORE = 5;
+    // Distribution-based score fusion: min-max between mean - 3 * stddev and
+    // mean + 3 * stddev (sample stddev), clamped to [0, 1]. A list with fewer
+    // than two finite scores or a zero stddev normalizes every document to
+    // 0.5; +inf normalizes to 1 and -inf to 0.
+    DBSF = 6;
+    // (score - min) / (max - min) with the request's min and max, clamped to
+    // [0, 1]. Depends on no other document, so scores are stable across
+    // pages and source limits. +inf normalizes to 1 and -inf to 0.
+    FIXED = 7;
+    // 1 / (1 + exp(-(score - midpoint) / scale)). Depends on no other
+    // document. +inf normalizes to 1 and -inf to 0.
+    SIGMOID = 8;
   }
   Normalization normalization = 1;  // unset selects MIN_MAX
+  // FIXED bounds, both required with FIXED and rejected otherwise: finite,
+  // within float range, and max > min.
+  optional double min = 2;  // FIXED lower bound
+  optional double max = 3;  // FIXED upper bound
+  // SIGMOID parameters, rejected with other normalizations.
+  optional double scale = 4;     // SIGMOID: finite and > 0; unset selects 1
+  optional double midpoint = 5;  // SIGMOID: finite; unset selects 0
+  // Per-source normalization keyed by source name. An entry replaces the
+  // normalization and all of its parameters for that source; every key must
+  // name a source.
+  map<string, SourceNormalization> per_source = 6;
+}
+
+// One source's normalization in LinearFusion.per_source; the fields mean
+// what the LinearFusion fields of the same names mean.
+message SourceNormalization {
+  LinearFusion.Normalization normalization = 1;  // unset selects MIN_MAX
+  optional double min = 2;       // FIXED lower bound
+  optional double max = 3;       // FIXED upper bound
+  optional double scale = 4;     // SIGMOID: finite and > 0; unset selects 1
+  optional double midpoint = 5;  // SIGMOID: finite; unset selects 0
 }
 
 message SortSpec {
