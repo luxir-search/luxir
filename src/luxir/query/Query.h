@@ -1428,10 +1428,8 @@ public:
 
     FilterKeyScope filterScope(const Query& query) { return filterIdentity(query).scope; }
 
-    FilterKey structuralFilterKey(const Query& query) const {
-      FilterKeyBuilder builder;
-      FilterKeyScope scope = query.appendFilterKey(builder, filterKeyContext);
-      return std::move(builder).finishStructural(scope, filterKeyContext);
+    const std::optional<FilterKey>& filterKey(const Query& query) {
+      return filterIdentity(query).key;
     }
 
     // Shape-specific consumers can require a cache lifetime without letting a

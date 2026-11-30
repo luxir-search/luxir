@@ -356,7 +356,7 @@ public:
           std::vector<DomainVariantPlan::QuerySpec> sources;
           for (auto* filter : filters) {
             filter->validateLogical(*bucketPlan->planning);
-            sources.push_back({filter, bucketPlan->planning->structuralFilterKey(*filter)});
+            sources.push_back({filter, bucketPlan->planning->filterKey(*filter)});
           }
           bucketPlan->variants.addBucketResetFilters(sources);
         }
@@ -1327,13 +1327,11 @@ public:
       assert(planning != nullptr);
       if (domain->query != nullptr) {
         reset.emplace(DomainVariantPlan::QuerySpec{
-            domain->query,
-            planning->structuralFilterKey(*domain->query)});
+            domain->query, planning->filterKey(*domain->query)});
       }
       extras.reserve(domain->filters.size());
       for (auto* filter : domain->filters) {
-        extras.push_back({
-            filter, planning->structuralFilterKey(*filter)});
+        extras.push_back({filter, planning->filterKey(*filter)});
       }
     }
     bool created = plan.addChild(

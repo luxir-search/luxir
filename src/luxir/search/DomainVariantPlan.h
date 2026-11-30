@@ -40,13 +40,13 @@ public:
 
   struct QuerySpec {
     Query* query;
-    FilterKey identity;
+    std::optional<FilterKey> key;
   };
 
 private:
   struct QuerySource {
     Query* query;
-    FilterKey identity;
+    std::optional<FilterKey> key;
     Query::Weight* weight = nullptr;
     FilterCache::Use* use = nullptr;
   };
@@ -93,12 +93,14 @@ private:
     auto found = std::find_if(
         querySources.begin(), querySources.end(),
         [&](const QuerySource& source) {
-          return source.identity == spec.identity;
+          // An uncacheable source has only query-object identity.
+          return spec.key ? source.key == spec.key
+                          : !source.key && source.query == spec.query;
         });
     if (found != querySources.end()) {
       return (size_t) (found - querySources.begin());
     }
-    querySources.push_back({spec.query, spec.identity});
+    querySources.push_back({spec.query, spec.key});
     return querySources.size() - 1;
   }
 
