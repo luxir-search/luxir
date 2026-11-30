@@ -630,6 +630,10 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
   const uint64_t version = msg.updateVersion;
   msg.patchOutcomes.assign(msg.patches.size(), {});
   msg.patchedDocs.clear();
+  // Id lookups, version runs and live docs read segment parts, which on
+  // cached storage need a bound scope; the pins last for the resolution.
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
 
   std::vector<std::string_view> ids;
   boost::unordered_flat_map<std::string_view, std::vector<uint32_t>> byId;
