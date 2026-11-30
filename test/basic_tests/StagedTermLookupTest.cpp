@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/PhrasePositionProbe.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
 #include "test/RawTermField.h"
@@ -100,6 +101,44 @@ public:
 bool asked(const StrictStorageCounters& counts, SegmentCore& core, field_parts::Slice slice) {
   return slice.bytes && counts.fileStats(Postings::getIndexFileName(core.segmentName(), slice.location.filenum()))
       .parts.contains({slice.location.offset(), slice.bytes});
+}
+
+TEST_P(StagedTermLookupTest, AdjacentPositionsWithGroupedAndPulsedTerms) {
+  CollectionHelper collection;
+  CollectionHelper::UpdateBuilder update;
+  for (int i = 0; i < 256; ++i) {
+    update.add(flatdoc("id", std::to_string(i), "body_w", std::format("needle term{}", i)));
+  }
+  ASSERT_TRUE(collection.submit(update.commit()).success);
+  CachedIndex index(collection, counters());
+  ASSERT_EQ(1u, index.reader.segments().size());
+  auto& postings = index.reader.segments().front().postingsReader();
+  auto* field = postings.fieldInfo("body_w");
+  ASSERT_NE(nullptr, field);
+
+  TestReadScope reads;
+  MemPool pool;
+  auto check = [](const char* path, auto&& lookup) {
+    SCOPED_TRACE(path);
+    auto first = lookup("needle");
+    auto second = lookup("term123");
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(256, first->docFreq);
+    EXPECT_EQ(1, second->docFreq);
+    EXPECT_TRUE(matchesAdjacentFirstPositions(*first, *second));
+  };
+  TermsEnum exact(pool, postings, *field, TermsEnum::Exact{});
+  check("staged", [&](std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+    auto facts = exact.lookupExact(term, *currentReadScope, pool);
+    if (!facts) return std::nullopt;
+    return facts->pinPostings(postings.core(), *currentReadScope, true, true);
+  });
+  TermsEnum whole(pool, postings, *field);
+  check("whole", [&](std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+    if (!whole.seek(term)) return std::nullopt;
+    return whole.postingsState();
+  });
 }
 
 void indexRoutingTerms(CollectionHelper& collection) {

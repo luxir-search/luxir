@@ -3,6 +3,7 @@
 
 #include "test/TestReadScope.h"
 #include "test/BenchmarkReadIndex.h"
+#include "test/PhrasePositionProbe.h"
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -22,8 +23,6 @@
 #include "luxir/index/IndexWriter.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/TermsEnum.h"
-#include "luxir/reader/DocsEnum.h"
-#include "luxir/reader/PosEnum.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/CombinedFieldQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
@@ -285,12 +284,7 @@ void BM_ExactTermRead(benchmark::State& state) {
           if constexpr (Mode == 2) {
             auto second = lookup(terms, "term123");
             if (unit_tests) { ASSERT_TRUE(second); }
-            DocsPosEnum a(*first), b(*second);
-            auto doc = b.nextDoc();
-            bool match = a.advance(doc) == doc;
-            PosEnum ap(a), bp(b);
-            ap.startPositions(); bp.startPositions();
-            match = match && ap.nextPosition() + 1 == bp.nextPosition();
+            bool match = matchesAdjacentFirstPositions(*first, *second);
             benchmark::DoNotOptimize(match);
             if (unit_tests) { EXPECT_TRUE(match); }
           }
