@@ -187,6 +187,8 @@ void TopDocsReq::runSourceSelection() {
       || cacheFirstExactDomain || cacheFirstFieldSort;
   bool cacheFirstVariableRanking = cacheFirstTopKCount
       && scoreProfile.kind == Query::ScoreProfile::Kind::VARIABLE;
+  if (cacheFirstMembershipUse) cacheFirstMembershipUse->replayAcceptedWarnings(req);
+  for (auto* use : residentExactDomainUses) use->replayAcceptedWarnings(req);
   int32_t mainWeightFlags = cacheFirstVariableRanking
       ? Query::rankingWeightFlags(requestFlags)
       : requestFlags;
@@ -622,9 +624,11 @@ namespace {
 void retainPreparedWindow(RequestMemTracker& tracker,
                           std::pmr::vector<std::shared_ptr<DomainVariantPlan::Reservation>>& charges,
                           const Query::Weight::PreparedWeight* window) {
-  if (window == nullptr || window->retainedBytes() == 0) return;
-  charges.push_back(std::make_shared<DomainVariantPlan::Reservation>(tracker, window->retainedBytes(),
-                                                                     "top_docs prepared reset scope"));
+  if (window) {
+    if (auto charge = DomainVariantPlan::reservePreparedWindow(tracker, *window)) {
+      charges.push_back(std::move(charge));
+    }
+  }
 }
 }  // namespace
 
@@ -651,7 +655,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
   if (routed) {
     size_t segmentCount = op.view->segments().size();
     preparedRoutedReservations.resize(segmentCount);
-    if (mainNeedsPrepare) {
+    if (mainNeedsPrepare || op.domainVariants.hasConsumingInheritExtras()) {
       preparedRoutedFilters.resize(segmentCount);
     }
     for (size_t i = 0; i < segmentCount; i++) {
@@ -669,32 +673,14 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
       retainPreparedWindow(op.req.memoryTracker, structuralReset->preparedCharges, source.prepared.get());
     }
 
-  if (routed && (op.domainVariants.sourceCount() > 0 || op.domainVariants.needsResetParentFilters())) {
-    std::vector<DocSet*> liveDomains;
-    liveDomains.reserve(op.view->segments().size());
-    for (auto& segment : op.view->segments()) {
-      liveDomains.push_back(resetBase<Structural>(segment.ord));
-    }
-    Query::Weight::PrepareContext liveCtx{*op.view,
-                                          std::span<DocSet* const>(liveDomains.data(), liveDomains.size()),
-                                          tg, &op.req};
-    if (op.domainVariants.needsResetParentFilters()) {
-      preparedResetFilterSources = QueryPrep::prepareFilterSources(op.filterWeights, op.filterUses, liveCtx);
-      if constexpr (Structural)
-        for (const auto& source : preparedResetFilterSources) {
-          retainPreparedWindow(op.req.memoryTracker, structuralReset->preparedCharges, source.prepared.get());
-        }
-    }
-    prepareDomainQueryVariants<Structural>(std::span<DocSet* const>(liveDomains.data(), liveDomains.size()),
-                                           tg);
-  }
-
   if (routed) {
+    for (size_t i = 0; i < preparedRoutedFilters.size(); i++) {
+      preparedRoutedFilters[i] =
+          materializeRoutedFilters<Structural>((int32_t)i, baseDomains[i], preparedRoutedReservations[i],
+                                               Structural ? &inputDomains[i] : nullptr);
+    }
     if (mainNeedsPrepare) {
       for (size_t i = 0; i < op.view->segments().size(); i++) {
-        preparedRoutedFilters[i] =
-            materializeRoutedFilters<Structural>((int32_t)i, baseDomains[i], preparedRoutedReservations[i],
-                                                 Structural ? &inputDomains[i] : nullptr);
         effectiveDomains[i] = op.domainVariants.defaultDomain<Structural>(
             inputDomains[i], preparedRoutedFilters[i], Structural ? &op.req.memoryTracker : nullptr);
         assert(effectiveDomains[i].isDeliverable());
@@ -711,10 +697,32 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
       if constexpr (Structural) {
         retainPreparedWindow(op.req.memoryTracker, structuralReset->preparedCharges, preparedWeight.get());
       }
-      prepareMainVariants<Structural>(tg);
+    }
+    prepareMainVariants<Structural>(tg);
+    if (mainNeedsPrepare) {
       effectiveDomainViews.clear();
       effectiveDomains.clear();
     }
+    if (op.domainVariants.sourceCount() > 0 || op.domainVariants.needsResetParentFilters()) {
+      std::vector<DocSet*> liveDomains;
+      liveDomains.reserve(op.view->segments().size());
+      for (auto& segment : op.view->segments()) {
+        liveDomains.push_back(resetBase<Structural>(segment.ord));
+      }
+      Query::Weight::PrepareContext liveCtx{*op.view,
+                                            std::span<DocSet* const>(liveDomains.data(), liveDomains.size()),
+                                            tg, &op.req};
+      if (op.domainVariants.needsResetParentFilters()) {
+        preparedResetFilterSources = QueryPrep::prepareFilterSources(op.filterWeights, op.filterUses, liveCtx);
+        if constexpr (Structural)
+          for (const auto& source : preparedResetFilterSources) {
+            retainPreparedWindow(op.req.memoryTracker, structuralReset->preparedCharges, source.prepared.get());
+          }
+      }
+      prepareDomainQueryVariants<Structural>(std::span<DocSet* const>(liveDomains.data(), liveDomains.size()),
+                                             tg);
+    }
+
     return;
   }
 
@@ -744,12 +752,45 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
 template <bool Structural>
 void TopDocsReq::CalcBase::prepareMainVariants(FanoutScope* tg) {
   auto& op = thisOp();
-  if (preparedWeight == nullptr || !op.domainVariants.needsInheritProduction() ||
-      preparedWeight->domainDependence() == PreparedDomainDependence::QUERY_CANONICAL) {
+  if (!op.domainVariants.needsInheritProduction()) return;
+  auto segments = op.view->segments();
+  if (!preparedWeight || preparedWeight->domainDependence() == PreparedDomainDependence::QUERY_CANONICAL) {
+    if (!op.domainVariants.hasConsumingInheritExtras()) return;
+    // A consuming child filter needs all of M before segment collection.
+    // Replay membership once per leaf and derive each routed match set.
+    preparedVariantInheritBases.resize(segments.size());
+    for (size_t i = 0; i < segments.size(); i++) {
+      const auto& reservation = preparedRoutedReservations[i];
+      auto matches = inputDomains[i];
+      if (!op.weight->matchesAllDocs()) {
+        auto docs = QueryPrep::materialize(variantMembershipSource(), segments[i], matches.get());
+        matches = DomainVariantPlan::compose({DomainHandle(std::move(docs)).scoped(segments[i])});
+        if (matches.ownsStorage()) {
+          if constexpr (Structural) {
+            matches = DomainVariantPlan::account(std::move(matches), op.req.memoryTracker, "inherited query matches");
+          } else {
+            reservation->grow(matches.get()->ramBytesUsed());
+          }
+        }
+      }
+      const auto& filters = preparedRoutedFilters[i];
+      auto& bases = preparedVariantInheritBases[i];
+      bases = op.domainVariants.produceSharedBases<Structural>(
+          matches, filters, Structural ? &op.req.memoryTracker : nullptr);
+      if constexpr (!Structural) {
+        for (auto& base : bases) {
+          // The raw matches and the filter sets already have owners and charges.
+          if (base.ownsStorage() && base.get() != matches.get()
+              && std::ranges::none_of(filters, [&](const auto& filter) { return base.get() == filter.get(); })) {
+            reservation->grow(base.get()->ramBytesUsed());
+          }
+        }
+        op.domainVariants.retainReservation(bases, reservation);
+      }
+    }
     return;
   }
 
-  auto segments = op.view->segments();
   size_t baseCount = op.domainVariants.inheritBaseCount();
   std::vector<std::vector<DomainHandle>> eligibility(segments.size());
   for (size_t segnum = 0; segnum < segments.size(); segnum++) {
@@ -815,8 +856,8 @@ void TopDocsReq::CalcBase::prepareMainVariants(FanoutScope* tg) {
           representative == 0 ? preparedRoutedReservations[segnum] : variantReservations[segnum];
       DomainHandle matches(QueryPrep::materialize(*op.weight, variantWeight, segments[segnum],
                                                   eligibility[segnum][representative].get()));
-      matches = std::move(matches).scoped(segments[segnum]);
-      if (matches.get() != nullptr) {
+      matches = canonicalLiveDomain(std::move(matches).scoped(segments[segnum]));
+      if (matches.ownsStorage()) {
         reservation->grow(matches.get()->ramBytesUsed());
       }
       if constexpr (Structural)
@@ -838,32 +879,21 @@ void TopDocsReq::CalcBase::prepareDomainQueryVariants(std::span<DocSet* const> l
   auto& op = thisOp();
   size_t sourceCount = op.domainVariants.sourceCount();
   size_t segmentCount = op.view->segments().size();
-  preparedDomainSources.resize(sourceCount);
-  std::vector<size_t> extraSources;
+  auto segments = op.view->segments();
+  std::vector<DocSet*> readerLive;
+  for (auto& segment : segments) readerLive.push_back(segment.liveDocSet());
+  Query::Weight::PrepareContext liveContext{*op.view, readerLive, tg, &op.req};
+  preparedDomainSources = op.domainVariants.preparePredicates(liveContext);
   std::vector<size_t> resetExtraSources;
-  std::vector<Query::Weight*> extraWeights;
-  std::vector<FilterCache::Use*> extraUses;
   for (size_t source = 0; source < sourceCount; source++) {
-    preparedDomainSources[source].weight = op.domainVariants.sourceWeight(source);
-    preparedDomainSources[source].cacheUse = op.domainVariants.sourceUse(source);
-    if (op.domainVariants.sourceIsExtra(source)) {
-      extraSources.push_back(source);
-      extraWeights.push_back(op.domainVariants.sourceWeight(source));
-      extraUses.push_back(op.domainVariants.sourceUse(source));
-    }
-    if (op.domainVariants.sourceIsResetExtra(source)) {
+    if (op.domainVariants.sourceIsResetExtra(source) && !op.domainVariants.sourceWeight(source)->consumesDomain()) {
       resetExtraSources.push_back(source);
     }
   }
-  Query::Weight::PrepareContext liveContext{*op.view, liveDomains, tg, &op.req};
-  auto preparedExtras = QueryPrep::prepareFilterSources(extraWeights, extraUses, liveContext);
   if constexpr (Structural)
-    for (const auto& source : preparedExtras) {
+    for (const auto& source : preparedDomainSources) {
       retainPreparedWindow(op.req.memoryTracker, structuralReset->preparedCharges, source.prepared.get());
     }
-  for (size_t i = 0; i < extraSources.size(); i++) {
-    preparedDomainSources[extraSources[i]] = std::move(preparedExtras[i]);
-  }
 
   preparedDomainExtraSets.assign(segmentCount, std::vector<DomainHandle>(sourceCount));
   if (op.domainVariants.needsResetParentFilters()) {
@@ -893,6 +923,10 @@ void TopDocsReq::CalcBase::prepareDomainQueryVariants(std::span<DocSet* const> l
 
   size_t variantCount = op.domainVariants.variantCount();
   std::vector<std::vector<DomainHandle>> eligibility(segmentCount, std::vector<DomainHandle>(variantCount));
+  std::array<bool, DomainVariantPlan::MAX_NON_DEFAULT_VARIANTS + 1> consumingExtras{};
+  for (size_t variant = 1; variant < variantCount; variant++) {
+    consumingExtras[variant] = op.domainVariants.hasConsumingExtras(variant);
+  }
   for (size_t segnum = 0; segnum < segmentCount; segnum++) {
     DomainHandle live = Structural ? resetBaseHandle((int32_t)segnum)
                                    : DomainHandle::pinned(liveDomains[segnum], op.view).scoped(op.view->segments()[segnum]);
@@ -909,37 +943,54 @@ void TopDocsReq::CalcBase::prepareDomainQueryVariants(std::span<DocSet* const> l
           }
         }
       }
-      for (size_t source : op.domainVariants.extraSources(variant)) {
-        parts.push_back(preparedDomainExtraSets[segnum][source]);
+      if (!consumingExtras[variant]) {
+        for (size_t source : op.domainVariants.extraSources(variant)) {
+          parts.push_back(preparedDomainExtraSets[segnum][source]);
+        }
       }
-      eligibility[segnum][variant] =
-          Structural ? DomainVariantPlan::composeTracked(std::move(parts), op.req.memoryTracker)
-                     : DomainVariantPlan::compose(std::move(parts));
+      eligibility[segnum][variant] = Structural || consumingExtras[variant]
+          ? DomainVariantPlan::composeTracked(std::move(parts), op.req.memoryTracker)
+          : DomainVariantPlan::compose(std::move(parts));
     }
   }
 
-  if constexpr (!Structural) {
-    preparedDomainVariants = op.domainVariants.prepareResetVariants(
-        preparedDomainSources, eligibility, liveDomains, *op.view, tg, &op.req,
-        [&](size_t variant, size_t segnum) {
-          auto& segment = op.view->segments()[segnum];
-          return reserveVariantPreparation<Structural>(
-              segment.maxDoc(), "top_docs '" + std::string(op.name) + "' variant " + std::to_string(variant) +
-                                    " segment " + std::to_string(segnum));
+  auto reserve = [&](const IndexReader::Segment& segment) {
+    return reserveVariantPreparation<Structural>(segment.maxDoc(),
+        "top_docs '" + std::string(op.name) + "' domain source segment " + std::to_string(segment.ord));
+  };
+  DomainVariantPlan::ScopedSources scoped(op.domainVariants, *op.view, tg, &op.req, op.req.memoryTracker,
+                                        reserve, Structural);
+  for (size_t variant = 1; variant < variantCount; variant++) {
+    if (!consumingExtras[variant]) continue;
+    bool reset = op.domainVariants.frame(variant) == DomainVariantPlan::Frame::RESET;
+    std::vector<DomainHandle> base;
+    base.reserve(segmentCount);
+    for (size_t i = 0; i < segmentCount; i++) {
+      base.push_back(reset ? eligibility[i][variant]
+                           : preparedVariantInheritBases[i][op.domainVariants.inheritBase(variant)]);
+    }
+    auto filtered = scoped.filter(op.domainVariants.extraSources(variant), base,
+        [&](size_t source, size_t i, const DomainHandle& incoming) {
+          if (reset) return preparedDomainExtraSets[i][source];
+          return materializeDomainSource<Structural>(
+              source, (int32_t)i, incoming.get(), preparedRoutedReservations[i], &incoming);
         });
-  } else {
+    for (size_t i = 0; i < segmentCount; i++) eligibility[i][variant] = std::move(filtered[i]);
+  }
+
+  if constexpr (Structural) {
     preparedDomainVariants = op.domainVariants.prepareResetVariants(
-        preparedDomainSources, eligibility, liveDomains, *op.view, tg, &op.req,
-        [&](size_t variant, size_t segnum) {
-          auto& segment = op.view->segments()[segnum];
-          return reserveVariantPreparation<Structural>(
-              segment.maxDoc(), "top_docs '" + std::string(op.name) + "' variant " + std::to_string(variant) +
-                                    " segment " + std::to_string(segnum));
-        },
-        DomainVariantPlan::PreparedAccounting{
-            op.req.memoryTracker,
-            [&](auto charge) { structuralReset->preparedCharges.push_back(std::move(charge)); }},
-        structuralFinish());
+        preparedDomainSources, eligibility, scoped, structuralFinish());
+  } else {
+    preparedDomainVariants = op.domainVariants.prepareResetVariants(preparedDomainSources, eligibility, scoped);
+  }
+  for (size_t variant = 1; variant < variantCount; variant++) {
+    if (!consumingExtras[variant] || op.domainVariants.frame(variant) != DomainVariantPlan::Frame::INHERIT) continue;
+    preparedDomainVariants.ready[variant] = 1;
+    for (size_t i = 0; i < segmentCount; i++) {
+      preparedDomainVariants.domains[i][variant] =
+          std::move(eligibility[i][variant]).retainedWith(preparedRoutedReservations[i]);
+    }
   }
 }
 

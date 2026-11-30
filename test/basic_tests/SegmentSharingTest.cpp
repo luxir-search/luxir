@@ -33,6 +33,7 @@
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
+#include "test/TestReadScope.h"
 
 namespace luxir::test {
 
@@ -87,6 +88,7 @@ protected:
   // doc has n_i equal to the id, within its leaf's bounds. Returns the live
   // docs seen.
   static int64_t readAll(IndexReader& reader) {
+    TestReadScope reads;
     int64_t live = 0;
     for (auto& segment : reader.segments()) {
       auto& postingsReader = segment.postingsReader();

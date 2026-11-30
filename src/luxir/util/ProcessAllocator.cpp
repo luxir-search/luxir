@@ -423,4 +423,16 @@ std::optional<uint64_t> threadAllocatedBytes() {
 #endif
 }
 
+std::optional<uint64_t> threadDeallocatedBytes() {
+#if LUXIR_JEMALLOC
+  thread_local const uint64_t* counter = [] {
+    const uint64_t* p = nullptr;
+    size_t size = sizeof(p);
+    return mallctl("thread.deallocatedp", &p, &size, nullptr, 0) == 0 ? p : nullptr;
+  }();
+  if (counter) return *counter;
+#endif
+  return std::nullopt;
+}
+
 } // namespace luxir

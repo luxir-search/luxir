@@ -10,6 +10,7 @@
 #include <format>
 #include <thread>
 #include "test/CollectionHelper.h"
+#include "test/TestReadScope.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "luxir/index/IntColWriter.h"
@@ -98,6 +99,7 @@ TEST_F(OrdMapTest, concurrentBuildAndCoreGenerationSharing) {
     std::vector<std::jthread> threads;
     for (size_t i = 0; i < maps.size(); i++) {
       threads.emplace_back([&, i] {
+        test::TestReadScope reads;
         start.arrive_and_wait();
         maps[i] = reader->getOrdMap("field1_s");
       });

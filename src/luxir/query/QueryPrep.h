@@ -23,7 +23,6 @@ inline bool disableWholeMembershipPlanForTests = false;
 inline bool disableWholeMembershipBypassReuseForTests = false;
 inline bool disableCanonicalCountFactsForTests = false;
 inline bool disableProhibitedCacheForTests = false;
-inline bool disableProhibitedDomainFoldForTests = false;
 // A/B toggle: restore request-local sparse batch materialization on cache
 // bypass instead of preserving the postings supplier as the gather feed.
 inline bool disableSparseBatchPostingsFeedForTests = false;
@@ -792,7 +791,10 @@ inline std::vector<PreparedSource> prepareFilterSources(
       } else if (probe.kind() == FilterCache::ReaderProbe::Kind::BUILD) {
         outcome = ReaderStablePreparedWeight::CacheOutcome::BUILD;
         auto buildStart = std::chrono::steady_clock::now();
-        auto prepared = weight->prepare(ctx);
+        WarningCapture capture(ctx.warnings);
+        auto buildCtx = ctx;
+        buildCtx.warnings = &capture;
+        auto prepared = weight->prepare(buildCtx);
         Query::SegmentSource& segmentSource = prepared != nullptr
             ? static_cast<Query::SegmentSource&>(*prepared)
             : static_cast<Query::SegmentSource&>(*weight);
@@ -807,9 +809,10 @@ inline std::vector<PreparedSource> prepareFilterSources(
         }
         uint64_t buildCostNanos = elapsedBuildNanos(buildStart);
         value = use->publishReaderStable(
-            probe, std::move(liveExact), buildCostNanos);
+            probe, std::move(liveExact), buildCostNanos, std::move(capture).take());
       }
       if (value != nullptr) {
+        value->replayWarnings(ctx.warnings);
         source.setPrepared(std::make_unique<ReaderStablePreparedWeight>(
             std::move(value), outcome));
         out.emplace_back(std::move(source));
@@ -1543,6 +1546,15 @@ DocSet* populateRawFilter(Query::Weight& weight, Query::Weight::PreparedWeight* 
                           IndexReader::Segment& segment, FilterCache::Use& use,
                           FilterCache::Probe& probe);
 
+inline DomainHandle borrowedReaderStableMembership(
+    const PreparedSource& source, IndexReader::Segment& segment,
+    Query::SupplierExecutionMode executionMode = Query::SupplierExecutionMode::ORDINARY) {
+  if (executionMode != Query::SupplierExecutionMode::ORDINARY || !source.cacheUse
+      || source.cacheUse->scope() != FilterKeyScope::READER_STABLE) return {};
+  auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(source.prepared.get());
+  return cached ? DomainHandle::borrowed(cached->docSet(segment)).scoped(segment) : DomainHandle{};
+}
+
 inline DomainHandle materializeEffectiveFilter(
     const PreparedSource& source, IndexReader& reader,
     IndexReader::Segment& segment, DocSet* domain,
@@ -1550,24 +1562,13 @@ inline DomainHandle materializeEffectiveFilter(
   auto& weight = *source.weight;
   auto* prepared = source.prepared.get();
   auto* use = source.cacheUse;
-  if (executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP
-      && use != nullptr && use->scope() == FilterKeyScope::READER_STABLE) use = nullptr;
-  if (source.domainDependence != PreparedDomainDependence::QUERY_CANONICAL
-      && use != nullptr
-      && use->scope() != FilterKeyScope::READER_STABLE) {
-    use = nullptr;
+  if (auto docs = borrowedReaderStableMembership(source, segment, executionMode); docs.get()) {
+    assert(domain == nullptr || domain == segment.liveDocSet());
+    return docs;
   }
-  if (use == nullptr) {
+  if (use == nullptr || use->scope() == FilterKeyScope::READER_STABLE
+      || source.domainDependence != PreparedDomainDependence::QUERY_CANONICAL) {
     return DomainHandle(materialize(weight, prepared, segment, domain, executionMode)).scoped(segment);
-  }
-
-  if (use->scope() == FilterKeyScope::READER_STABLE) {
-    if (auto* cached = dynamic_cast<ReaderStablePreparedWeight*>(prepared)) {
-      [[maybe_unused]] DocSet* canonical = segment.liveDocSet();
-      assert(domain == nullptr || domain == canonical);
-      return DomainHandle::borrowed(cached->docSet(segment)).scoped(segment);
-    }
-    return DomainHandle(materialize(weight, prepared, segment, domain)).scoped(segment);
   }
 
   auto effective = [&]() {
@@ -1609,45 +1610,16 @@ inline DomainHandle materializeEffectiveFilter(
   return materializeEffectiveFilter(source, reader, segment, domain);
 }
 
-inline std::unique_ptr<DocSet> intersectOwned(std::vector<std::unique_ptr<DocSet>>& sets) {
-  if (sets.empty()) return nullptr;
-  if (sets.size() == 1) return std::move(sets[0]);
-
-  std::vector<DocSet*> ptrs;
-  ptrs.reserve(sets.size());
-  for (auto& set : sets) {
-    ptrs.push_back(set.get());
-  }
-  return DocSet::intersect(ptrs);
-}
-
-inline std::unique_ptr<DocSet> materializeIntersection(std::span<const PreparedSource> sources,
-                                                       IndexReader::Segment& segment,
-                                                       DocSet* domain) {
-  std::vector<std::unique_ptr<DocSet>> sets;
-  sets.reserve(sources.size());
-  for (auto& source : sources) {
-    sets.push_back(materialize(source.segmentSource(), segment, domain));
-  }
-  return intersectOwned(sets);
-}
-
 inline DomainHandle materializeEffectiveIntersection(
     std::span<const PreparedSource> sources, IndexReader& reader,
     IndexReader::Segment& segment, DocSet* domain,
     Query::SupplierExecutionMode executionMode = Query::SupplierExecutionMode::ORDINARY) {
   std::vector<DomainHandle> sets;
-  std::vector<DocSet*> ptrs;
   sets.reserve(sources.size());
-  ptrs.reserve(sources.size());
   for (auto& source : sources) {
-    sets.push_back(materializeEffectiveFilter(
-        source, reader, segment, domain, executionMode));
-    ptrs.push_back(sets.back().get());
+    sets.push_back(materializeEffectiveFilter(source, reader, segment, domain, executionMode));
   }
-  if (ptrs.empty()) return {};
-  if (ptrs.size() == 1) return std::move(sets[0]);
-  return DomainHandle(DocSet::intersect(ptrs)).scoped(segment);
+  return DomainHandle::intersect(sets);
 }
 
 // domain AND NOT (union of sources), under the live-filtered domain contract:
@@ -1665,7 +1637,13 @@ inline DomainHandle materializeEffectiveExclusion(
   excluded.reserve(sources.size());
   ptrs.reserve(sources.size());
   for (auto& source : sources) {
-    DomainHandle set = materializeEffectiveFilter(source, reader, segment, base);
+    // A reader-stable value holds the exclusion's membership in the canonical
+    // live domain it was prepared in, a superset of its restriction to a
+    // filtered base. Subtracting that superset removes exactly the excluded
+    // docs of the base, so it is borrowed whole instead of being handed a
+    // non-canonical domain it cannot honor.
+    DomainHandle set = borrowedReaderStableMembership(source, segment);
+    if (!set.get()) set = materializeEffectiveFilter(source, reader, segment, base);
     if (set.get() == nullptr) {
       set = DomainHandle(materialize(
           source.segmentSource(), segment, base)).scoped(segment);

@@ -1621,7 +1621,7 @@ public:
   // column; placeBatchColumns settles each batch's placement.  The synthetic
   // _score_ is written per row under ROWS and is a column otherwise.
   luxir::api::DocFormat placement;
-  // Snapshot the configuration, since the request scope ends before resume.
+  // Snapshot configuration, since the stack fan-out scope ends before resume.
   DocLoadFanout fanout;
   size_t colCap;  // response columns map capacity (fields + _score_)
   int64_t batchStart;  // absolute rank cursor, clamped to numCollected
@@ -1647,7 +1647,7 @@ public:
 private:
   // Returns true when the stream is over (all batches produced, or cancelled);
   // false when paused (a resume callback re-enters produce()).  May throw.
-  bool produceBatches();
+  bool produceBatches(ReadScopeBinding& binding);
 };
 
 template <typename GetDocList, typename GetDoc, typename GetScore>
@@ -1658,8 +1658,9 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
   // response unsendable.  Record the error on the final response instead
   // (mirrors submitBody's catch) and end the stream normally.
   bool finished = true;
+  ReadScopeBinding binding(&req.readScope);
   try {
-    finished = produceBatches();
+    finished = produceBatches(binding);
   } catch (...) {
     // Emission is execution: an unclassified failure is the engine's.  The
     // request-authored cases (an unknown returned field, an expression that
@@ -1669,12 +1670,13 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
   if (finished) {
     // The final batch (assembled into req.lastResponse by produceBatches) is
     // sent by the completion protocol; this may delete the request.
+    binding.restore();
     req.streamEnded();
   }
 }
 
 template <typename GetDocList, typename GetDoc, typename GetScore>
-bool DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatches() {
+bool DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatches(ReadScopeBinding& binding) {
   // An empty page still produces exactly one final DocList. Resumption only
   // happens after a non-final batch, with ranked documents left to emit.
   do {
@@ -1735,6 +1737,7 @@ bool DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatches() {
     batchStart = batchEnd;
     if (!lastResponse) {
       batchArenaGuard.arena = nullptr;  // reply() owns the arena release from here
+      binding.restore();
       switch (req.reply(response)) {
         case SearchRequest::ReplyStatus::OK:
           break;
@@ -1746,6 +1749,7 @@ bool DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatches() {
           batchStart = numCollected;  // client is gone; skip the remaining batches
           break;
       }
+      currentReadScope = &req.readScope;
     }
   } while (batchStart < numCollected);
   return true;

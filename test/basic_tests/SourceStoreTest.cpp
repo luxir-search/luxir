@@ -178,7 +178,7 @@ TEST_F(SourceStoreTest, snapshotOpenReadsNoSourceFile) {
   ASSERT_EQ(2u, names.size());  // the map and one source file
   for (const auto& name : names) {
     auto stats = counters->fileStats(name);
-    EXPECT_EQ(0u, stats.acquires) << name;
+    EXPECT_EQ(0u, stats.checks) << name;
     EXPECT_EQ(0u, stats.sizeRequests) << name;
   }
   SourceReader::Cursor cursor;
@@ -187,13 +187,12 @@ TEST_F(SourceStoreTest, snapshotOpenReadsNoSourceFile) {
   std::string json;
   ASSERT_TRUE(SourceReader::renderJson(record, json));
   EXPECT_EQ(R"({"id":"a","n_i":42})", json);
-  for (const auto& name : names) EXPECT_NE(0u, counters->fileStats(name).acquires) << name;
+  for (const auto& name : names) EXPECT_NE(0u, counters->fileStats(name).checks) << name;
   EXPECT_TRUE(source->healthy());
 }
 
-// On storage whose holds are not free (remote or cached), returning a few
-// hits' _source reads each source file's index and the blocks holding those
-// records, in batches, never a whole file.
+// Returning a few hits' _source reads each source file's index and the blocks
+// holding those records, never a whole file.
 TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
@@ -241,7 +240,6 @@ TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
     SCOPED_TRACE(file.name);
     auto stats = counters->fileStats(file.name);
     EXPECT_EQ(0u, stats.wholeFileAccesses);
-    EXPECT_GE(stats.batches, 1u);
     uint64_t metadataBytes = 0, dataParts = 0;
     for (auto [offset, length] : stats.metadataParts) metadataBytes += length;
     for (auto part : stats.parts) {
@@ -251,7 +249,9 @@ TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
     }
     EXPECT_LE(dataParts, (uint64_t)(kDocs / kEvery));
     EXPECT_LE(metadataBytes, source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes);
-    EXPECT_LT(stats.acquiredBytes * 4, (uint64_t)file.size);
+    uint64_t readBytes = 0;
+    for (auto [offset, length] : stats.parts) readBytes += length;
+    EXPECT_LT(readBytes * 4, (uint64_t)file.size);
   }
 }
 
@@ -272,13 +272,9 @@ TEST_F(SourceStoreTest, lazyStorageReadsAFileWithADamagedFooterWhole) {
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   auto files = sourceFileNames(*readDurableIndexInfo(iw->dir));
   ASSERT_EQ(1u, files.size());
-  auto input = iw->dir.openFile(files[0]);
-  auto hold = input->acquire({0, input->size()});
-  std::string bytes(hold.getData(), hold.getLength());
+  std::string bytes = iw->dir.readAll(files[0]).value();
   ASSERT_GT(bytes.size(), source::FileReader::kIndexHeadBytes + source::FileReader::kIndexTailBytes);
   bytes[bytes.size() - 20] ^= 1;  // the footer checksum
-  hold = {};
-  input.reset();
   replace(iw->dir, files[0], bytes);
 
   auto counters = std::make_shared<StrictStorageCounters>();
@@ -339,10 +335,9 @@ TEST_F(SourceStoreTest, relocationRepacksPartialBlocks) {
   ASSERT_TRUE(forceMerge(helper).success);
   auto files = sourceFileNames(*readDurableIndexInfo(iw->dir));
   ASSERT_EQ(1u, files.size());
-  auto input = iw->dir.openFile(files[0]);
-  ASSERT_NE(nullptr, input);
-  auto hold = input->acquire({0, input->size()});
-  auto reader = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+  auto bytes = iw->dir.readAll(files[0]);
+  ASSERT_TRUE(bytes.has_value());
+  auto reader = source::FileReader::open(*bytes);
   ASSERT_TRUE(reader.has_value());
   // Three flushes' partial blocks fold into one block instead of three.
   EXPECT_EQ(1u, reader->blocks().size());
@@ -563,9 +558,9 @@ TEST_F(SourceStoreTest, mergeTrainsADictionaryForLaterFilesAndARestartKeepsIt) {
   auto names = sourceFileNames(*readDurableIndexInfo(iw->dir));
   ASSERT_EQ(2u, names.size());
   for (const auto& name : names) {
-    auto input = iw->dir.openFile(name);
-    auto hold = input->acquire({0, input->size()});
-    auto file = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+    auto bytes = iw->dir.readAll(name);
+    ASSERT_TRUE(bytes.has_value());
+    auto file = source::FileReader::open(*bytes);
     ASSERT_TRUE(file);
     ASSERT_EQ(1u, file->dictionaries().size()) << name;
     EXPECT_EQ(dictionary->bytes(), file->dictionaries()[0].second);

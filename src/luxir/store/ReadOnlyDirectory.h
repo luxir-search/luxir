@@ -38,6 +38,9 @@ public:
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     return delegate->openFile(name, options);
   }
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    return delegate->openSource(name, options);
+  }
   void expectSynced(std::span<const FileDescriptor> files) override { delegate->expectSynced(files); }
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
     return delegate->openChecksum(name, direct);

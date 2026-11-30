@@ -11,6 +11,7 @@
 #include "ReaderErrors.h"
 #include "luxir/store/InputStream.h"
 #include "luxir/store/OutputStream.h"
+#include "luxir/store/ReadTypes.h"
 
 namespace luxir {
 class SegmentCore;
@@ -28,7 +29,9 @@ public:
 
   MonoReader() = default;
   MonoReader(SegmentCore& core, field_parts::Slice slice, int64_t numValues,
-             PackedTerm field = PackedTerm(nullptr), ReadClass readClass = ReadClass::DATA);
+             PartKind kind, PackedTerm field = PackedTerm(nullptr));
+  // The caller keeps the explicitly pinned bytes alive for this reader's lifetime.
+  MonoReader(ReadView bytes, int64_t numValues, SegmentReadContext context);
 
   static MonoReader openEndValueRanks(PostingsReader& reader, const DecodedFieldRecord& fieldInfo);
 

@@ -12,6 +12,7 @@
 #include <thread>
 #include <typeinfo>
 #include "LuxirTest.h"
+#include "TestReadScope.h"
 #include "GrpcLuxirTest.h"
 #include "StrictStorage.h"
 #include "luxir/index/IndexWriter.h"
@@ -149,12 +150,21 @@ int64_t LuxirTest::scaleTestDimension(int64_t atEffortOne, int32_t dimensions) {
 void LuxirTest::clearCollection(std::string_view collectionName) {
   try {
     auto collection = luxirNode->getCollection(collectionName);
-    collection->getShard()->getIndexWriter()->testDeleteAllData();
+    resetCollectionData(*luxirNode, *collection);
   } catch (const CollectionResolutionError&) {
   }
 }
 
+void LuxirTest::resetCollectionData(LuxirNode& node, Collection& collection) {
+  collection.getShard()->getIndexWriter()->testDeleteAllData();
+  // The reset revoked its observation too; complete a real poll before another test can query it.
+  if (node.collections().storage().freshness.enabled()) {
+    node.collections().refreshSharedStorage(node.getControlExecutor()).get();
+  }
+}
+
 class LuxirTestListener : public testing::EmptyTestEventListener {
+  std::optional<test::TestReadScope> reads;  // Lives from before fixture construction through fixture destruction.
   uint64_t suiteHash;
   uint64_t rng_seed;
 
@@ -165,6 +175,7 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
   }
 
   void OnTestStart(const testing::TestInfo &test_info) override {
+    reads.emplace();
     // std::cout << "STARTING TEST " << test_info.name() << std::endl;
     // Listeners must be purged before forcing leftover graph work to completion.
     luxir::Signal::clear();
@@ -177,7 +188,7 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
         bool dirty = !writer->testIsEmpty() || !LuxirTest::isDefaultSchema(collection->getSchema());
         if (dirty) {
           // Tests intentionally leave main populated; reset it silently before the next test.
-          writer->testDeleteAllData();
+          LuxirTest::resetCollectionData(*LuxirTest::luxirNode, *collection);
           if (!LuxirTest::isDefaultSchema(collection->getSchema())) {
             collection->setSchema(Schema::createDefaultSchema());
           }
@@ -196,6 +207,7 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
     unused(test_info);
     // std::cout << "ENDING TEST " << test_info.name() << std::endl;
     assert(MemPool::sanityCheck());
+    reads.reset();
   }
 };
 
@@ -280,6 +292,8 @@ int main(int argc, char **argv) {
   bool bench = false;
   app.add_flag("-h,--help", help, "Print help message and exit");
   app.add_flag("--bench", bench, "Run benchmarks only (skip unit tests)");
+  app.add_flag("--strict-production-cache", luxir::test::StrictStorageCounters::productionEngine,
+               "Run strict storage images on the production cache instead of the reference engine");
   app.add_option("--effort", luxir::LuxirTest::effort,
                  "Scale test work from the quick effort=1 default")
       ->check(CLI::Range(1, (std::numeric_limits<int32_t>::max)()));

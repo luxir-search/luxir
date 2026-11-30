@@ -76,7 +76,7 @@ void service(Renderer& r, const api::ServiceStats& s) {
   r.histogram("luxir_search_execution_duration_seconds", "Search body execution, excluding scheduler waits and later streaming drains.",
               s.request_duration_bounds, s.search_execution);
   r.counter("luxir_search_resource_exhausted_total", "Searches rejected by resource limits, including the request memory breaker.", (double)s.search_resource_exhausted);
-  r.counter("luxir_search_warnings_total", "Searches completing with at least one declared degradation warning.", (double)s.search_warnings);
+  r.counter("luxir_search_warnings_total", "Searches that reported at least one warning.", (double)s.search_warnings);
   const auto& f = s.search_fanout;
   r.counter("luxir_search_fanout_parallel_searches_total",
             "Adaptive (max_parallel 0) searches that published at least one fan-out share.", (double)f.parallel_searches);
@@ -133,7 +133,7 @@ void memory(Renderer& r, const api::MemoryStats& m) {
                                     {"opened_entry", f.opened_entries, f.opened_entry_bytes},
                                     {"live_view", f.live_views, f.live_view_bytes}}) {
     auto labels = PrometheusText::label("part", part);
-    r.gauge("luxir_field_metadata_objects", "Cached field metadata objects.", (double)count, labels);
+    r.gauge("luxir_field_metadata_objects", "Cached field metadata objects. The live_view part counts child live-doc views and vector rank-liveness views, including those that borrow bitmap words.", (double)count, labels);
     r.gauge("luxir_field_metadata_bytes", "Cached field metadata payload bytes, excluding allocator overhead.", (double)bytes, labels);
   }
   r.gauge("luxir_allocator_stats_available", "Whether jemalloc statistics are available.", m.jemalloc.has_value());
@@ -211,6 +211,19 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_collection_storage_ram_bytes", "RAM storage bytes owned by the collection.", (double)c.storage_ram_bytes, labels);
     if (!ok) continue;
     const auto& index = c.shards[0].index;
+    if (index.freshness) {
+      const auto& f = *index.freshness;
+      r.gauge("luxir_storage_observation_known", "An authoritative snapshot observation succeeded.", f.observed, labels);
+      r.gauge("luxir_storage_observation_age_seconds", "Age of the last authoritative snapshot observation.", f.observation_age_ms / 1000.0, labels);
+      r.gauge("luxir_storage_refresh_lag_seconds", "Observation age beyond the configured poll interval.", f.refresh_lag_ms / 1000.0, labels);
+      r.gauge("luxir_storage_freshness_admissible", "Shared-store freshness permits new requests.", f.admissible, labels);
+      r.gauge("luxir_storage_refresh_poll_seconds", "Effective shared-store poll interval.", f.poll_interval_ms / 1000.0, labels);
+      r.gauge("luxir_storage_refresh_margin_seconds", "Effective shared-store admission margin.", f.admission_margin_ms / 1000.0, labels);
+      r.gauge("luxir_storage_retention_seconds", "Configured shared-store retention.", f.retention_ms / 1000.0, labels);
+      r.counter("luxir_storage_observations_total", "Successful authoritative snapshot observations.", (double)f.observations, labels);
+      r.counter("luxir_storage_refresh_failures_total", "Failed authoritative snapshot observations.", (double)f.refresh_failures, labels);
+      r.counter("luxir_storage_stale_admissions_total", "Requests rejected by shared-store freshness admission.", (double)f.rejected_admissions, labels);
+    }
     const auto& t = index.totals;
     constexpr std::string_view documents = "Documents in flushed index segments; excludes documents still in inverters.";
     r.gauge("luxir_index_documents", documents, (double)t.live_docs, labels + ",state=\"live\"");

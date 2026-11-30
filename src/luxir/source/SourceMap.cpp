@@ -10,6 +10,7 @@
 #include <xxhash.h>
 
 #include "luxir/reader/Postings.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/store/OutputStream.h"
 
 namespace luxir {
@@ -208,8 +209,9 @@ SourceMap SourceMap::read(Directory& dir, const std::string& name, int32_t maxDo
 
 SourceMap SourceMap::read(InputFile& file, const std::string& name, int32_t maxDoc) {
   auto bad = [&](const char* why) { return std::runtime_error("source map " + name + ": " + why); };
-  auto hold = file.acquire({0, file.size(), ReadClass::METADATA});
-  std::string_view data(hold.getData(), hold.getLength());
+  OperationReadScope reads;
+  auto view = reads.scope.pin(ReadPart::wholeFile(file, PartKind::CONTROL).whole());
+  std::string_view data(view.data(), view.size());
   constexpr size_t fixed = 8 + 8 + 4 + 4;
   if (data.size() < fixed + 8 || data.substr(0, 8) != Postings::LUXIR_HEADER) throw bad("not a source map");
   if (load<uint64_t>(data.data() + data.size() - 8) != XXH3_64bits(data.data(), data.size() - 8)) {

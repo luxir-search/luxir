@@ -77,9 +77,10 @@ std::vector<DomainHandle> StructuralConstraint::finish(IndexReader& reader, std:
   for (size_t segment = 0; segment < domains.size(); segment++) {
     auto docs =
         QueryPrep::materialize(*weight, prepared.get(), reader.segments()[segment], domains[segment].get());
-    auto charge = std::make_shared<DomainVariantPlan::Reservation>(tracker, docs ? docs->ramBytesUsed() : 0,
-                                                                   "structural selection domain");
-    selected.push_back(DomainHandle(std::move(docs)).scoped(reader.segments()[segment]).chargedWith(std::move(charge)));
+    auto& leaf = reader.segments()[segment];
+    auto domain = canonicalLiveDomain(DomainHandle(std::move(docs)).scoped(leaf));
+    if (domain.ownsStorage()) domain = DomainVariantPlan::account(std::move(domain), tracker, "structural selection domain");
+    selected.push_back(std::move(domain));
   }
   return selected;
 }
@@ -136,6 +137,7 @@ DomainHandle StructuralConstraint::Producer::prefix(int32_t segnum, size_t bucke
                 assert(index < values.size());
                 assert(domain.isDeliverable());
                 assert(!base.get() || domain.get());
+                domain = canonicalLiveDomain(std::move(domain));
                 values[index] = domain.get() == base.get()
                                     ? std::move(domain)
                                     : DomainVariantPlan::account(std::move(domain), req.memoryTracker,
@@ -156,6 +158,7 @@ DomainHandle StructuralConstraint::Producer::recover(int32_t segnum, size_t buck
             assert(index == fed++);
             assert(domain.isDeliverable());
             assert(!eligibility.get() || domain.get());
+            domain = canonicalLiveDomain(std::move(domain));
             result = domain.get() == eligibility.get()
                          ? std::move(domain)
                          : DomainVariantPlan::account(std::move(domain), req.memoryTracker,

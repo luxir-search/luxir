@@ -197,19 +197,21 @@ if any hit has no readable source, so `export | _update` is lossless. A source
 that NDJSON ingest would read as a control record (`{}`, or a lone `_name_`
 object) is emitted wrapped in an inline `_update_`.
 
-On storage whose holds are not free (remote or cached), a fetch does not read
-a source file whole: a merged segment references up to `max_files + 1` files,
-so a few hits could otherwise download several. The file's header, footer and
-dictionaries are read once, as metadata, and each record costs only the block
-holding it, the block's extent running to the next block, dictionary or footer.
-The hits of a response are prefetched in windows (`SourceReader::prefetch`):
-the first index read of each file not read yet (its head and tail), then the
-blocks, each step in one batch per file with all files at once. A footer longer
-than the tail and each dictionary cost one more acquire each, made one after
-the other, once per file. A file at most the size of that first index
-read, a file on local storage and a file whose footer does not verify (it is
-scanned) are read whole. A restarted writer reads the dictionary it seeds from
-the same way.
+A fetch does not read a source file whole: a merged segment references up to
+`max_files + 1` files, so a few hits on remote or cached storage could
+otherwise download several. The file's header, footer and dictionaries are
+read once, and each record costs only the block holding it, the block's extent
+running to the next block, dictionary or footer. Reads are pins in a read
+scope (see the storage design's "Held ranges"), so on local storage they are
+views of the mapping and cost nothing. The hits of a response are prefetched in
+windows (`SourceReader::prefetch`): the first index read of each file not read
+yet (its head and tail), then the blocks, each step in one read round over all
+files; the cursor's scope keeps the blocks until the next window. A footer
+longer than the tail and each dictionary cost one more read each, made one
+after the other, once per file. A file at most the size of that first index
+read and a file whose footer does not verify (it is scanned) are read whole,
+pinned for the reader's lifetime. A restarted writer reads the dictionary it
+seeds from the same way. Merges read their input files whole.
 
 ## Cost when off
 

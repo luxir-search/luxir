@@ -854,6 +854,22 @@ TEST_F(CollapseTest, memberPagingWireAndRendering) {
   }
 }
 
+TEST_F(CollapseTest, fullFiltersPreserveGroupMemberCounts) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_s", "x", "n_i", (int64_t)1),
+                               flatdoc("id", "b", "key_s", "x", "n_i", (int64_t)2)}, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard separate(disableTopDocsFilterFold);
+  disableTopDocsFilterFold = true;
+  auto req = localReq(helper.getSearchEngine());
+  ASSERT_TRUE(api::read_json(req->rawRequest(), R"({"collection":"main","filter":["key_s:x","n_i:>=1"],
+      "collapse":{"field":"key_s","get_count":true}})", req->mr));
+  req->execute(1);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto counts = req->docList()->groups->counts;
+  ASSERT_EQ(1u, counts.size());
+  EXPECT_EQ(2, counts[0]);
+}
+
 TEST_F(CollapseTest, countOnlyAndAlternateHeadsUseFinalizedFilters) {
   CollectionHelper helper;
   ASSERT_TRUE(helper.indexAll({

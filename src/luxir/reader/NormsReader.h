@@ -30,7 +30,7 @@ public:
     maxDoc = reader.maxDoc();
     if (const auto* norms = fieldInfo.norms()) {
       mode = norms->mode;
-      auto slice = reader.core().slice(fieldInfo.normsValues(maxDoc));
+      auto slice = reader.core().slice(fieldInfo.normsValues(maxDoc), PartKind::NORMS);
       values = (const uint8_t*)slice.data();
       assert(mode == field_parts::NormsMode::FLAT || docs.bitset());
     }

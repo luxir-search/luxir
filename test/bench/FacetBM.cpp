@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <charconv>
 #include <latch>
 #include <numeric>
@@ -32,6 +33,7 @@ using namespace luxir::test;
 using TermFilterSetup = void (*)(luxir::api::TermFilter&);
 
 static void BM_Facet(benchmark::State& state, int64_t nDocs, std::string_view shape, std::string_view qfield, std::string_view ffield, bool para, int64_t topLimit = 10, TermFilterSetup termFilter = nullptr) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
 
   if (luxir::unit_tests) {
@@ -172,6 +174,7 @@ static void buildRangeFacetBenchIndex(CollectionHelper& helper,
 static void BM_RangeFacet(benchmark::State& state, int64_t nDocs,
                           std::string_view shape, bool forceWalk,
                           bool zones = true) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) nDocs = LuxirTest::scaleTestWork(200);
   std::vector<int32_t> docsPerSeg;
   CollectionHelper::calcSegSizes(nDocs, 10, shape, docsPerSeg);
@@ -266,6 +269,7 @@ template <typename Configure>
 static void runDateHistogram(benchmark::State& state, std::string_view collection,
                              bool reused, bool filtered, bool zones,
                              Configure&& configure) {
+  luxir::test::TestReadScope reads;
   SearchOverridesGuard hooks(IntFacetRangeReq::disableZoneRangeFacetForTests);
   IntFacetRangeReq::disableZoneRangeFacetForTests = !zones;
   int64_t fingerprint = -1;
@@ -306,6 +310,7 @@ enum class DateFacet { HOUR, MONTH, HOUR_SUB, DATA_HOUR, DATA_MONTH };
 static void BM_DateHistogram(benchmark::State& state, int64_t nDocs,
                              std::string_view shape, bool filtered,
                              DateFacet kind, bool zones) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) nDocs = LuxirTest::scaleTestWork(200);
   std::vector<int32_t> docsPerSeg;
   CollectionHelper::calcSegSizes(nDocs, 10, shape, docsPerSeg);
@@ -350,6 +355,7 @@ static void BM_DateHistogram(benchmark::State& state, int64_t nDocs,
 static void BM_DateHistShuffled(benchmark::State& state, int64_t nDocs,
                                 std::string_view shape, std::string_view tz,
                                 bool zones) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests) nDocs = LuxirTest::scaleTestWork(200);
   std::vector<int32_t> docsPerSeg;
   CollectionHelper::calcSegSizes(nDocs, 10, shape, docsPerSeg);
@@ -451,6 +457,7 @@ static void BM_RangeFacetData(benchmark::State& state, int64_t nDocs,
                               std::string_view shape, RangeDataBenchMode mode,
                               bool forceWalk = false, bool parallel = false,
                               bool explicitBounds = false, bool shuffled = false) {
+  luxir::test::TestReadScope reads;
   bool drop = mode == RangeDataBenchMode::DISTINCT_DROP;
   std::string_view collection = drop ? "facet_range_data_drop_bm"
       : shuffled ? "facet_range_data_shuffled_bm" : "facet_range_data_bm";
@@ -556,6 +563,7 @@ static void BM_RangeFacetData(benchmark::State& state, int64_t nDocs,
 // Existing nested fixed-bucket shapes. Keep these independent of DATA so the
 // resident-byte scheduling change can be measured against the old estimate.
 static void BM_FixedBucketResident(benchmark::State& state, bool query, bool metric) {
+  luxir::test::TestReadScope reads;
   RangeDataBenchFixture fixture(10'000'000, "9555");
   size_t blocks = 0;
   auto* savedCounter = facetBucketBlockCounter;
@@ -647,6 +655,7 @@ struct RangeFanoutBenchFixture {
 
 static void BM_RangeFacetDataNested(benchmark::State& state, bool numeric,
                                      bool metric, bool parallel, bool fanout) {
+  luxir::test::TestReadScope reads;
   std::unique_ptr<RangeDataBenchFixture> regular;
   std::unique_ptr<RangeFanoutBenchFixture> large;
   if (fanout) large = std::make_unique<RangeFanoutBenchFixture>();
@@ -751,6 +760,7 @@ static AggregateFacetRunStats measureFacetRuns(
 static void BM_AggregateFacet(benchmark::State& state,
                               AggregateFacetBenchMode mode,
                               int32_t bucketCardinality) {
+  luxir::test::TestReadScope reads;
   constexpr int64_t DOCS = 200'000;
   constexpr std::string_view SHAPE = "9555";
   std::vector<int32_t> docsPerSeg;

@@ -55,7 +55,7 @@ TEST(StorageRegistryTest, unknownNamesListRegisteredOnes) {
   EXPECT_NE(messageOf([&] { registry.makeBackend("s3", context()); }).find("valid backends: fs, ram"), std::string::npos);
   auto layer = messageOf([&] { registry.makeLayer("nope", std::make_unique<RAMDirFactory>(), context()); });
   EXPECT_NE(layer.find("'nope'"), std::string::npos);
-  EXPECT_NE(layer.find("valid layers: alayer, zlayer"), std::string::npos);
+  EXPECT_NE(layer.find("valid layers: alayer, cache, zlayer"), std::string::npos);
   StorageRegistry empty;
   EXPECT_NE(messageOf([&] { empty.makeLayer("x", nullptr, context()); }).find("none registered"), std::string::npos);
 }

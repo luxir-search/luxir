@@ -4795,6 +4795,37 @@ TEST_F(SearchEngineTest, structurallyEqualDomainsShareVariant) {
   EXPECT_FALSE(parsed->domainVariants.sourceWeight(0)->allowsPruning());
 }
 
+TEST_F(SearchEngineTest, uncacheableSiblingDomainsKeepTheirMinScores) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll(std::array{
+    flatdoc("id", "1", "tag_s", "x", "brand_s", "low", "rank_i", 1),
+    flatdoc("id", "2", "tag_s", "x", "brand_s", "high", "rank_i", 3),
+    flatdoc("id", "3", "tag_s", "b", "brand_s", "other", "rank_i", 4),
+  }, UpdateMessage::COMMIT).success);
+
+  for (bool reset : {false, true}) {
+    SCOPED_TRACE(reset);
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").allQuery().limit(0);
+    auto addChild = [&](std::string_view name, float minScore) {
+      auto& child = top.facet(name, "brand_s").limit(-1);
+      auto query = qb::rescore(top.mr(), qb::match(top.mr(), "tag_s", "x"), "rank_i");
+      std::get<api::RescoreQuery>(query.kind).min_score = minScore;
+      if (reset) setResetDomain(child, query);
+      else appendDomainFilter(child, query);
+    };
+    addChild("low", 0.5f);
+    addChild("high", 2.0f);
+    req->execute();
+
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ((std::map<std::string, int64_t>{{"high", 1}, {"low", 1}}),
+              resultFacetMap(*req, "q", "low"));
+    EXPECT_EQ((std::map<std::string, int64_t>{{"high", 1}}),
+              resultFacetMap(*req, "q", "high"));
+  }
+}
+
 TEST_F(SearchEngineTest, topDocsFilters) {
   CollectionHelper helper;
   helper.indexAll(std::array{

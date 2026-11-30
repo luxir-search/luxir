@@ -22,6 +22,7 @@
 #include "luxir/index/CommitSnapshot.h"
 #include "FilterCache.h"
 #include "RequestMemTracker.h"
+#include "luxir/store/ReadScope.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ExecutionWarnings.h"
 #include "luxir/query/MultiTermBudget.h"
@@ -81,6 +82,23 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   // INACTIVE permits standalone query planning before any op tree is parsed.
   Stage stage = Stage::INACTIVE;
 
+  class ReadPins final : public PinAccount {
+    std::atomic<uint64_t> retained = 0;
+    std::atomic<uint64_t> highWater = 0;
+    uint64_t limit = 0;  // Independent of the heap breaker; zero means unlimited.
+  public:
+    explicit ReadPins(uint64_t limit) : limit(limit) {}
+    ~ReadPins() override { assert(bytes() == 0); }
+    uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
+    uint64_t peak() const {
+      auto current = retained.load(std::memory_order_acquire);
+      return std::max(current, highWater.load(std::memory_order_relaxed));
+    }
+    void setLimit(uint64_t bytes);
+    void charge(uint64_t bytes) override;
+    void release(uint64_t bytes) noexcept override;
+  };
+
   struct ScopedState {
     std::shared_ptr<IndexReader> reader;
     std::shared_ptr<FilterCache::UseRegistry> uses;
@@ -123,6 +141,10 @@ public:
   const ReqProto& proto;            // borrowed non-owning view over the request bytes
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
+private:
+  ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
+public:
+  ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
   // cache disabled: duplicate filters in separate operation trees share the
   // same borrowed or owned raw value and request-composed sets (admission also
@@ -190,6 +212,11 @@ public:
                 std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now());
 
   virtual ~SearchRequest();
+
+  uint64_t readPinnedBytes() const { return readPins.bytes(); }
+  uint64_t readPinnedPeak() const { return readPins.peak(); }
+  // Set before submitting the request or pinning any parts; zero means unlimited.
+  void setReadPinLimit(uint64_t bytes) { readPins.setLimit(bytes); }
 
   void addMaterializationStep(SearchOp& op);
 
@@ -363,6 +390,10 @@ inline void SearchRequest::fillExecutionProfile(SearchResponse& response) {
   if (!proto.profile) return;
 
   auto& profile = response.proto.profile.emplace();
+  profile.heap_bytes = memoryTracker.bytes();
+  profile.heap_peak_bytes = memoryTracker.peak();
+  profile.pinned_bytes = readPinnedBytes();
+  profile.pinned_peak_bytes = readPinnedPeak();
   auto* outOps = build::allocArray(profile.ops, executionProfileOps.size(), response.mr);
   for (std::size_t opIndex = 0; opIndex < executionProfileOps.size(); opIndex++) {
     auto& state = *executionProfileOps[opIndex];

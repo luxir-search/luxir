@@ -1,9 +1,10 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/reader/SegmentCore.h"
 #include "IndexWriter.h"
-#include "luxir/store/AcquireJoin.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/store/Manifest.h"
 
 #include <algorithm>
@@ -13,6 +14,8 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_group.h>
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/api/padded_input.h"
 #include "luxir/store/OutputStream.h"
@@ -917,6 +920,10 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
   const uint64_t version = msg.updateVersion;
   msg.patchOutcomes.assign(msg.patches.size(), {});
   msg.patchedDocs.clear();
+  // Id lookups, version runs and live docs read segment parts, which on
+  // cached storage need a bound scope; the pins last for the resolution.
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
 
   std::vector<std::string_view> ids;
   boost::unordered_flat_map<std::string_view, std::vector<uint32_t>> byId;
@@ -3469,7 +3476,8 @@ void IndexWriter::seedDictionariesOnce() {
         }
       }
       if (!bestCore) continue;
-      auto dictionary = bestCore->slice(bestDictionary);
+      OperationReadScope reads;
+      auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
       if (dictionary.empty()) continue;
       storedDictionaries.publish(name, token->second,
           std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
@@ -3500,12 +3508,12 @@ void IndexWriter::seedSourceDictionary(const Schema& schema, IndexReader& reader
       auto input = dir.openFile(file.name, {.size = file.bytes});
       if (!input) continue;
       // Only the dictionaries are needed: a file on remote storage is not read whole.
-      HeldRange hold;  // outlives `source`, which views it when the file is read whole
+      OperationReadScope reads;  // outlives `source`, which views the file when it is read whole
       std::optional<source::FileReader> source;
-      if (SourceReader::readsByRange(*input)) source = SourceReader::openByRange(*input, nullptr);
+      if (SourceReader::readsByRange(*input)) source = SourceReader::openByRange(*input, reads.scope, nullptr);
       if (!source) {
-        hold = input->acquire({0, input->size()});
-        source = source::FileReader::open(std::string_view(hold.getData(), hold.getLength()));
+        auto view = reads.scope.pin(ReadPart::wholeFile(*input, PartKind::STORED).whole());
+        source = source::FileReader::open(std::string_view(view.data(), view.size()));
       }
       if (!source || source->dictionaries().empty()) continue;
       storedDictionaries.publish(Postings::SOURCE_RESOURCE, token->second,
@@ -4596,6 +4604,8 @@ struct IndexWriter::SegmentDeletes {
 // Files with free views issue nothing. A failed batch is logged and the parts
 // it left unheld are acquired on use.
 uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
   std::atomic<uint64_t> applications = 0;
   // Apply deletes to segments in parallel.  Each task writes new liveDocs
   // filenames into its own segment's unsyncedFiles (single owner per task, no
@@ -4624,12 +4634,34 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
     if (work.empty()) return;
     // A core open or filter retry can block. Keep each segment in its own task.
     const oneapi::tbb::simple_partitioner perSegment;
-    oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) { prepareDeletes(work[i]); }, perSegment);
+    oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
+      ReadScopeBinding binding(&reads.scope);
+      prepareDeletes(work[i]);
+    }, perSegment);
 
-    auto round = [&](const char* name, auto issue) {
-      AcquireJoin join;
-      for (auto& target : work) issue(target, join);
-      join.wait();
+    auto frontier = [&](const char* name, auto issue) {
+      std::optional<ReadRound> round;
+      std::vector<std::pair<SegmentDeletes*, size_t>> slots;
+      for (auto& target : work) {
+        auto require = [&](field_parts::Slice slice, PartKind kind) {
+          if (!slice || ReadAdvice::isDirect(*target.core->getFile(slice.location.filenum()))) return;
+          try {
+            if (!round) round.emplace(reads.scope);
+            auto slot = round->require(target.core->part(slice, kind).whole());
+            slots.emplace_back(&target, slot);
+          } catch (...) {
+            target.error = std::current_exception();
+          }
+        };
+        issue(target, require);
+      }
+      if (round) {
+        round->submit();
+        round->wait();
+        for (auto [target, slot] : slots) if (!round->ok(slot)) target->error = round->error(slot);
+        // Keep successful coverage; failed speculation is retried by the demand pin.
+        round->adopt();
+      }
       for (auto& target : work) {
         if (target.error) {
           LOG_DEBUG("Delete prefetch ({}) failed for segment {}; retrying needed parts on use", name, target.seg.name());
@@ -4637,13 +4669,11 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
         }
       }
     };
-    round("filters", [](SegmentDeletes& target, AcquireJoin& join) {
-      if (!target.field) return;
-      if (auto part = target.field->idFilter()) {
-        target.core->acquireSlices(std::span(&part, 1), ReadClass::METADATA, join, &target.error);
-      }
+    frontier("filters", [](SegmentDeletes& target, auto&& require) {
+      if (target.field) require(target.field->idFilter(), PartKind::ID_FILTER);
     });
     oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
+      ReadScopeBinding binding(&reads.scope);
       auto& target = work[i];
       if (!target.field) return;
       // The id filter proves most absent ids absent: those skip the dictionary,
@@ -4655,22 +4685,16 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
       if (target.lookup) Signal::emit("deleteLookupInSegment", (void*)(int64_t)target.seg.segId);
     }, perSegment);
 
-    boost::container::small_vector<field_parts::Slice, 4> metadata, data;
-    round("terms", [&](SegmentDeletes& target, AcquireJoin& join) {
+    frontier("terms", [&](SegmentDeletes& target, auto&& require) {
       if (!target.lookup) return;
-      metadata.clear();
-      data.clear();
-      TermsEnum::wholeReadParts(*target.field, [&](auto part, ReadClass readClass) {
-        (readClass == ReadClass::METADATA ? metadata : data).push_back(part);
-      });
-      if (auto part = target.core->versionRunsPart()) metadata.push_back(part);
-      target.core->acquireSlices(metadata, ReadClass::METADATA, join, &target.error);
-      target.core->acquireSlices(data, ReadClass::DATA, join, &target.error);
+      TermsEnum::wholeReadParts(*target.field, require);
+      require(target.core->versionRunsPart(), PartKind::VERSIONS);
     });
 
     oneapi::tbb::task_group tg;
     for (const auto& target : work) {
-      if (target.lookup) tg.run([this, &target, &applications] {
+      if (target.lookup) tg.run([this, &target, &applications, readScope = &reads.scope] {
+        ReadScopeBinding binding(readScope);
         applications.fetch_add(applyDeletes(target), std::memory_order_relaxed);
       });
     }
@@ -4761,7 +4785,9 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
     newDeletesCount.fetch_add(cleared, std::memory_order_relaxed);
     hits.clear();
   };
+  auto* readScope = currentReadScope;
   auto apply = [&](SortedDeletes::EntrySpan span) {
+    ReadScopeBinding binding(readScope);
     auto guard = MemPool::threadLocalPoolGuard();
     TermsEnum termsEnum(guard.pool(), reader, *target.field);
     std::vector<DeleteCandidate> hits;

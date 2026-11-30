@@ -363,10 +363,15 @@ public:
     auto dictionary = terms.dictionaryBlocks();
     extents.check(io, dictionary);
     if (terms.trieRootOffset >= terms.trieBytes) io.invalid("trie root outside trie");
-    if (termBlockOffsetsStart(dictionary.end().offset()) > seg_location::maxOffset()) {
-      io.invalid("aligned term block offsets exceed the file offset limit");
+    auto blocks = termBlockCount(terms, header.indexedTotals.numTerms);
+    if (terms.dictionaryBytes < (uint64_t) blocks
+        || terms.dictionaryBytes > (uint64_t) blocks * Postings::MAX_TERM_BLOCK_BYTES) {
+      io.invalid("dictionary size outside term block bounds");
     }
-    auto offsets = termBlockOffsets(terms, header.indexedTotals.numTerms);
+    // The trie has a root byte and a padded tail. Its extent also covers the
+    // final unaligned u64 load from the packed table immediately before it.
+    if (terms.trieBytes - terms.trieRootOffset <= Postings::TERM_TRIE_PAD) io.invalid("missing trie padding");
+    auto offsets = terms.blockOffsets(blocks);
     extents.check(io, offsets);
     auto trie = termTrie(offsets, terms.trieBytes);
     if (offsets.bytes < SVB_OVERREAD_PAD && trie.bytes < SVB_OVERREAD_PAD - offsets.bytes) {
@@ -495,36 +500,27 @@ public:
   void finish(const Errors& io) { extents.finish(io); }
 };
 
-// Coverage of the terms, blocks and dictionary bytes across consecutive runs.
+// Coverage of the terms and blocks across consecutive runs.
 class TermRunCoverage {
   const uint64_t numTerms;  // Total terms across every run.
-  const uint64_t dictionaryBytes;  // Total encoded dictionary block bytes.
   int32_t termOrd = 0;  // Ordinal at the next run start.
   int32_t blockOrd = 0;  // Block ordinal at the next run start.
-  uint64_t dictionaryStart = 0;  // Bytes covered by previous runs.
 
 public:
-  TermRunCoverage(const Terms& terms, int64_t numTerms)
-      : numTerms((uint64_t)numTerms), dictionaryBytes(terms.dictionaryBytes) {}
+  explicit TermRunCoverage(int64_t numTerms) : numTerms((uint64_t)numTerms) {}
 
-  TermRun start() const { return {termOrd, blockOrd, dictionaryStart, {}, {}}; }
+  TermRun start() const { return {termOrd, blockOrd, {}, {}}; }
 
   uint64_t remainingTerms() const { return numTerms - termOrd; }
-  uint64_t remainingBytes() const { return dictionaryBytes - dictionaryStart; }
 
-  void advance(const Errors& io, uint64_t terms, uint64_t bytes) {
-    if (!terms || !bytes) io.invalid("term run is empty");
+  void advance(const Errors& io, uint64_t terms) {
+    if (!terms) io.invalid("term run is empty");
     if (terms > remainingTerms()) io.invalid("term run exceeds the remaining terms");
-    if (bytes > remainingBytes()) io.invalid("term run exceeds the remaining dictionary bytes");
-    if (bytes > std::numeric_limits<Terms::BlockOffset>::max()) {
-      io.invalid("term run bytes exceed the block offset limit");
-    }
     auto blocks = Postings::termBlockCount(terms);
     if (!Postings::fitsTermBlocks(blockOrd, blocks)) io.invalid(Postings::TERM_BLOCK_LIMIT_ERROR);
     static_assert((uint64_t)Postings::MAX_TERM_BLOCKS * Postings::TERMS_BLOCK_SIZE <= INT32_MAX);
     termOrd += (int32_t)terms;
     blockOrd += (int32_t)blocks;
-    dictionaryStart += bytes;
   }
 };
 
@@ -532,25 +528,21 @@ uint8_t streamMask(const TermRun& run) {
   return (run.docs ? StreamOptions::DOCS : 0) | (run.positions ? StreamOptions::POSITIONS : 0);
 }
 
-// The next run's start gives this run's count and length. The field gives the last one's end.
-std::pair<int64_t, uint64_t> runSize(const Terms& terms, int64_t numTerms, int32_t i) {
-  const auto& run = terms.runs[i];
-  const auto* next = i + 1 == (int32_t)terms.runs.size() ? nullptr : &terms.runs[i + 1];
-  return {(next ? next->firstTermOrd : numTerms) - run.firstTermOrd,
-          (next ? next->dictionaryStart : terms.dictionaryBytes) - run.dictionaryStart};
+// The field total supplies the end ordinal of the last run.
+int64_t runTermCount(const Terms& terms, int64_t numTerms, int32_t i) {
+  auto end = i + 1 < (int32_t)terms.runs.size() ? terms.runs[i + 1].firstTermOrd : numTerms;
+  return end - terms.runs[i].firstTermOrd;
 }
 
 void checkTerms(Writer& out, PartChecks& checks, const Terms& terms, const FieldRecordHeader& header) {
   auto numTerms = header.indexedTotals.numTerms;
   if (terms.runs.empty() || terms.runs.size() > Postings::MAX_TERM_BLOCKS) out.invalid("term run count");
-  TermRunCoverage coverage(terms, numTerms);
+  TermRunCoverage coverage(numTerms);
   for (int32_t i = 0; i < (int32_t)terms.runs.size(); ++i) {
     const auto& run = terms.runs[i];
     auto start = coverage.start();
-    if (run.firstTermOrd != start.firstTermOrd || run.firstBlockOrd != start.firstBlockOrd
-        || run.dictionaryStart != start.dictionaryStart) out.invalid("term run start");
-    auto [count, bytes] = runSize(terms, numTerms, i);
-    coverage.advance(out, count, bytes);
+    if (run.firstTermOrd != start.firstTermOrd || run.firstBlockOrd != start.firstBlockOrd) out.invalid("term run start");
+    coverage.advance(out, runTermCount(terms, numTerms, i));
     checks.streams(out, run);
   }
   checks.dictionary(out, terms);
@@ -573,9 +565,7 @@ void writeTerms(Writer& out, const Terms& terms, int64_t numTerms) {
   out.writeVarUInt(terms.trieBytes);
   out.writeVarUInt(terms.trieRootOffset);
   for (int32_t i = 0; i + 1 < runCount; ++i) {
-    auto [count, bytes] = runSize(terms, numTerms, i);
-    out.writeVarUInt(count);
-    out.writeVarUInt(bytes);
+    out.writeVarUInt(runTermCount(terms, numTerms, i));
   }
   writeLocation(out, terms.location);
   for (const auto& run : terms.runs) {
@@ -597,13 +587,12 @@ void readTerms(Reader& in, PartChecks& checks, Terms& terms, uint64_t tag, std::
   terms.trieBytes = in.readVarUInt(seg_location::maxOffset());
   terms.trieRootOffset = in.readVarUInt();
   terms.runs = runs;
-  TermRunCoverage coverage(terms, numTerms);
+  TermRunCoverage coverage(numTerms);
   for (int32_t i = 0; i < runCount; ++i) {
     runs[i] = coverage.start();
     bool last = i + 1 == runCount;
     auto count = last ? coverage.remainingTerms() : in.readVarUInt();
-    auto bytes = last ? coverage.remainingBytes() : in.readVarUInt();
-    coverage.advance(in, count, bytes);
+    coverage.advance(in, count);
   }
   terms.location = readLocation(in);
   checks.dictionary(in, terms);
@@ -890,9 +879,11 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   if (header.parts.has(FieldPart::TERMS)) {
     tag = in.readVarUInt();
     auto count = tag <= StreamOptions::ALL ? 1 : tag - StreamOptions::RUN_TAG_BASE;
-    // Each non-final run has two varints in addition to the packed presence bits.
+    // Multiple runs need stream masks and at least one byte per non-final term count.
     if (count > Postings::MAX_TERM_BLOCKS || count > (uint64_t)header.indexedTotals.numTerms
-        || count - 1 > in.remaining().size() / 2) in.invalid("term run count");
+        || (count > 1 && count - 1 + ceilDiv<uint64_t>(count, StreamOptions::RUNS_PER_BYTE) > in.remaining().size())) {
+      in.invalid("term run count");
+    }
     runCount = (int32_t)count;
   }
   auto parts = header.parts;
