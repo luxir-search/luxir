@@ -5,6 +5,7 @@
 
 #include "luxir/reader/SegmentCore.h"
 #include "test/FieldRecordTest.h"
+#include "test/RawTermField.h"
 #include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
 #include "test/TestUtils.h"
@@ -103,16 +104,6 @@ void expectCeil(TestField& field, std::string_view target, std::string_view expe
   ASSERT_TRUE(te.seekCeil(target));
   EXPECT_EQ((std::string_view)te.term(), expected);
 }
-
-struct RawDocSpec {
-  int32_t docid;
-  int32_t tf;
-};
-
-struct RawTermSpec {
-  std::string name;
-  std::vector<RawDocSpec> docs;
-};
 
 struct BlockCensus {
   int32_t contiguous = 0;
@@ -220,46 +211,6 @@ IteratedStats iterateStats(BasicDocsEnum<Tier>& docsEnum, PosEnum* posEnum = nul
     }
   }
   return stats;
-}
-
-void buildRawField(RAMDir& dir, MemPool& pool, FieldType::flag_type flags,
-                   const std::vector<RawTermSpec>& terms,
-                   std::unique_ptr<SegmentCore>& reader, int32_t blockTerms = Postings::TERMS_BLOCK_SIZE) {
-  PostingsWriter postingsWriter(dir, 0, 1, 1000000);
-  {
-    TextWriter writer(postingsWriter);
-    auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
-    finfo.header.type = FieldType::TEXT;
-    finfo.header.flags = flags;
-    writer.startField(finfo.space, finfo);
-
-    std::set<int32_t> docs;
-    int32_t written = 0;
-    for (const RawTermSpec& term : terms) {
-      TermRef termRef(pool, term.name.data(), (uint32_t) term.name.size());
-      writer.startTerm(termRef);
-      for (const RawDocSpec& doc : term.docs) {
-        docs.insert(doc.docid);
-        if (FieldType::hasPositions(flags)) {
-          writer.startDoc(doc.docid);
-          for (int32_t i = 0; i < doc.tf; i++) {
-            writer.addPositionDelta(i == 0 ? 1 : 2);
-          }
-          writer.endDoc(doc.docid);
-        } else {
-          writer.addDoc(doc.docid, doc.tf);
-        }
-      }
-      writer.endTerm(termRef);
-      if (++written % blockTerms == 0) writer.flushTerms(false);
-    }
-    finfo.setPostings(writer.endField());
-    luxir::test::writeFieldPresence(postingsWriter, finfo, docs);
-  }
-  luxir::test::writeUnversionedRuns(postingsWriter);
-  postingsWriter.finish();
-
-  reader = std::make_unique<SegmentCore>(dir, 0, 1);
 }
 
 MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) {

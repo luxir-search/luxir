@@ -4,10 +4,15 @@
 #include "TermsEnum.h"
 
 #include <limits>
+#include <atomic>
 #include <stdexcept>
+#include "luxir/store/ReadRound.h"
+#include "luxir/util/luxir_util.h"
 
 namespace luxir {
 namespace {
+
+std::atomic<uint64_t> smallDictionaryBytes = TermsEnum::SMALL_DICTIONARY_BYTES;
 
 void checkView(ReadView view, uint64_t bytes) {
   if (view.size() != bytes || (bytes && !view.data())) {
@@ -25,6 +30,106 @@ field_parts::Slice runExtent(field_parts::Slice run, int64_t base, uint64_t star
 }
 
 } // namespace
+
+uint64_t TermsEnum::setSmallDictionaryBytesForTests(uint64_t bytes) {
+  return smallDictionaryBytes.exchange(bytes);
+}
+
+std::optional<TermsEnum::PostingsFacts> TermsEnum::lookupExact(
+    std::string_view target, ReadScope& scope, MemPool& pool) {
+  if (!termData) return std::nullopt;
+  std::array<SegmentCore::TypedSlice, 2> routing;
+  size_t index = 0;
+  routingParts([&](auto part, auto kind) { routing[index++] = {part, kind}; });
+  std::array<ReadView, 2> navigation;
+  std::optional<ReadRound> round;
+  std::optional<size_t> dictionarySlot;
+  auto dictionary = termData->dictionaryBlocks();
+  if (!segmentCore.tryAdjacentSlices(scope, routing, navigation)) {
+    round.emplace(scope);
+    std::array<size_t, 2> slots;
+    for (size_t i = 0; i < routing.size(); ++i) {
+      slots[i] = round->require(segmentCore.part(routing[i].slice, routing[i].kind).whole());
+    }
+    if (dictionary.bytes <= smallDictionaryBytes.load(std::memory_order_relaxed)) {
+      dictionarySlot = round->require(segmentCore.part(dictionary, PartKind::TERM_BLOCKS).whole());
+    }
+    round->submit();
+    round->wait();
+    for (auto slot : slots) if (!round->ok(slot)) std::rethrow_exception(round->error(slot));
+    if (!dictionarySlot) round->adopt();
+    // A dictionary slot must never be adopted along with routing.
+    if (!segmentCore.tryAdjacentSlices(scope, routing, navigation)) {
+      throw std::logic_error("settled term routing is not resident");
+    }
+  }
+  bindRouting(navigation[0], navigation[1]);
+  auto part = *seekPart(target);
+  ReadView block;
+  bool transient = false;
+  if (dictionarySlot && round->ok(*dictionarySlot)) {
+    block = round->view(*dictionarySlot).subspan(
+        part.slice.location.offset() - dictionary.location.offset(), part.slice.bytes);
+    transient = true;
+  } else if (auto hit = dictionarySlot ? std::nullopt
+      : scope.tryPin(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole())) {
+    block = *hit;
+  } else {
+    // A failed whole-dictionary slot retries only this block; any partial fills still stay transient.
+    round.reset();
+    round.emplace(scope);
+    auto slot = round->require(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole());
+    round->submit();
+    round->wait();
+    if (!round->ok(slot)) std::rethrow_exception(round->error(slot));
+    block = round->view(slot);
+    transient = true;
+  }
+  auto discard = scope_guard([&] { if (transient) discardBlock(); });
+  if (!bindBlock(part.ordinal, block, target)) return std::nullopt;
+  auto facts = postingsFacts();
+  if (transient && facts.state.termImpactFrontier.len) {
+    auto& frontier = facts.state.termImpactFrontier;
+    constexpr uint32_t MAX_FRONTIER_BYTES = 2 + 256 * (1 + 5);
+    auto start = (uintptr_t)block.data();
+    auto offset = (uintptr_t)frontier.ptr - start;
+    if (frontier.len > MAX_FRONTIER_BYTES || offset > block.size() || frontier.len > block.size() - offset) {
+      throw std::out_of_range("term impact frontier exceeds its block or format bound");
+    }
+    auto* bytes = pool.alloc(frontier.len);
+    std::memcpy(bytes, frontier.ptr, frontier.len);
+    frontier.ptr = bytes;
+  }
+  return facts;
+}
+
+TermsEnum::PostingsState TermsEnum::PostingsFacts::pinPostings(
+    SegmentCore& core, ReadScope& scope, bool needDocs, bool needPositions) const {
+  std::array<ReadView, 2> views;
+  std::array<std::optional<size_t>, 2> slots;
+  std::optional<ReadRound> round;
+  auto pin = [&](field_parts::Slice part, PartKind kind, size_t index) {
+    auto range = core.part(part, kind).whole();
+    if (auto hit = scope.tryPin(range)) views[index] = *hit;
+    else {
+      if (!round) round.emplace(scope);
+      slots[index] = round->require(range);
+    }
+  };
+  if (needDocs && docs.bytes) pin(docs, PartKind::DOCS, 0);
+  if (needPositions && positions.bytes) pin(positions, PartKind::POSITIONS, 1);
+  if (round) {
+    round->submit();
+    round->wait();
+    round->adopt();
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (!slots[i]) continue;
+      if (!round->ok(*slots[i])) std::rethrow_exception(round->error(*slots[i]));
+      views[i] = round->view(*slots[i]);
+    }
+  }
+  return bindPostings(needDocs, needPositions, views[0], views[1]);
+}
 
 void TermsEnum::bindRouting(ReadView offsets, ReadView trie) {
   checkView(offsets, termData ? termData->blockOffsets(numTermBlocks).bytes : 0);

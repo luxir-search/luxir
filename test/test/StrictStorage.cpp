@@ -17,6 +17,7 @@ namespace luxir::test {
 class StrictReadObserver {
 public:
   std::atomic<uint64_t> sourceReads = 0;
+  std::atomic<uint64_t> pins = 0, rounds = 0, ledgers = 0;
   std::mutex mutex;
   std::function<void(std::span<const cache::CacheRead>)> observe;
 };
@@ -55,13 +56,18 @@ public:
   }
   std::shared_ptr<cache::Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
       std::shared_ptr<cache::Ledger> parent = {}) override {
+    ++observer->ledgers;
     return inner->createLedger(role, std::move(account), std::move(parent));
   }
   std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent,
-                                PartKind kind) override { return inner->tryPin(ledger, file, extent, kind); }
+                                PartKind kind) override {
+    ++observer->pins;
+    return inner->tryPin(ledger, file, extent, kind);
+  }
   void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
     try {
+      ++observer->rounds;
       std::lock_guard lock(observer->mutex);
       if (observer->observe) observer->observe(required);
     } catch (...) {
@@ -76,21 +82,34 @@ public:
 };
 }
 
-StrictStorageCounters::StrictStorageCounters()
+StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes)
     : allocations(std::make_shared<StrictAllocations>()), observer(std::make_shared<StrictReadObserver>()) {
   constexpr uint64_t budget = 256ULL << 20;
   if (productionEngine) {
     cache::CacheOptions options;
+    options.chunkBytes = chunkBytes;
     options.capacityBytes = budget;
     options.reclaimReserveBytes = 0;
     core = std::make_shared<cache::RangeCache>(options, allocations);
-  } else core = makeReferenceCacheCore(budget, 64ULL << 10, allocations);
+  } else core = makeReferenceCacheCore(budget, chunkBytes, allocations);
+  engine = core;
   core = std::make_shared<ObservedCore>(std::move(core), observer);
 }
 std::shared_ptr<InputFile> StrictStorageCounters::image(std::shared_ptr<ReadSource> source) {
   return std::make_shared<InputFile>(core, std::move(source), allocations);
 }
 uint64_t StrictStorageCounters::sourceReads() const { return observer->sourceReads.load(); }
+StrictStorageCounters::ReadCounts StrictStorageCounters::readCounts() const {
+  return {observer->pins.load(), observer->rounds.load(), observer->ledgers.load()};
+}
+uint64_t StrictStorageCounters::discardUnpinned() {
+  if (auto* production = dynamic_cast<cache::RangeCache*>(engine.get())) return production->reclaim(UINT64_MAX, true);
+  uint64_t before = 0, after = 0;
+  for (const auto& chunk : referenceResidentChunks(*engine)) before += chunk.length;
+  discardReferenceUnpinned(*engine);
+  for (const auto& chunk : referenceResidentChunks(*engine)) after += chunk.length;
+  return before - after;
+}
 void StrictStorageCounters::observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe) {
   std::lock_guard lock(observer->mutex);
   observer->observe = std::move(observe);

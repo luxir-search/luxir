@@ -180,6 +180,8 @@ public:
     // Supplied term views become zero-based streams; no storage is accessed.
     PostingsState bindPostings(bool needDocs, bool needPositions,
                               ReadView docsView = {}, ReadView positionsView = {}) const;
+    // Demand missing term streams together, retaining successful coverage in scope.
+    PostingsState pinPostings(SegmentCore& core, ReadScope& scope, bool needDocs, bool needPositions) const;
   };
 
   // The decoded record, file owners and owners of supplied views must outlive their borrowers.
@@ -219,6 +221,11 @@ public:
   bool bindBlock(int32_t blockOrdinal, ReadView view, std::string_view target);
   PostingsFacts postingsFacts();
   void discardBlock() noexcept;
+
+  static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
+  static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
+  // Cached demand: hit-first routing/block pins; only an I/O block's frontier is copied to pool.
+  std::optional<PostingsFacts> lookupExact(std::string_view target, ReadScope& scope, MemPool& pool);
 
   // Whole parts a postings walk may need, including streams acquired on demand.
   static void wholeReadParts(const DecodedFieldRecord& field, auto&& emit) {

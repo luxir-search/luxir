@@ -160,6 +160,9 @@ public:
     return ReadPart(*getFile(slice.location.filenum()), slice.location.offset(), slice.bytes, kind);
   }
 
+  // Pins one covering extent without waiting; each adjacent part keeps its own kind check.
+  bool tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice> parts, std::span<ReadView> views);
+
   // Direct images return their address before any scope or thread-local access.
   ReadView slice(field_parts::Slice part, PartKind kind) {
     auto number = part.location.filenum();

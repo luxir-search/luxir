@@ -118,9 +118,17 @@ ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKin
   } catch (...) { rethrowStorageReadError(); }
 }
 
-void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
-  auto* scope = currentReadScope;
-  if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
+bool SegmentCore::tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice> parts, std::span<ReadView> views) {
+  assert(parts.size() == views.size());
+  if (parts.empty()) return true;
+#ifndef NDEBUG
+  for (size_t i = 1; i < parts.size(); ++i) assert(parts[i].slice.location == parts[i - 1].slice.end());
+#endif
+  auto& file = *getFile(parts.front().slice.location.filenum());
+  if (file.directImage) {
+    adjacentSlices(parts, views);
+    return true;
+  }
   // Check kinds separately; one covering resident pin protects all the adjacent views.
   try {
     auto begin = parts.front().slice.location.offset();
@@ -132,17 +140,24 @@ void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts
     }
     if (!extent.length()) {
       for (auto& view : views) view = {};
-      return;
+      return true;
     }
-    auto& owner = ReadScopeAccess::owner(*scope, file);
+    auto& owner = ReadScopeAccess::owner(scope, file);
     if (auto covering = ReadScopeAccess::tryChecked(owner, file, extent, parts.front().kind)) {
       for (size_t i = 0; i < parts.size(); ++i) {
         auto& part = parts[i].slice;
         views[i] = part.bytes ? covering->subspan(part.location.offset() - begin, part.bytes) : ReadView();
       }
-      return;
+      return true;
     }
   } catch (...) { rethrowStorageReadError(); }
+  return false;
+}
+
+void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
+  auto* scope = currentReadScope;
+  if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
+  if (tryAdjacentSlices(*scope, parts, views)) return;
   // Cold parts retain individual kinds and failure slots; successful slots are still adopted.
   std::optional<ReadRound> round;
   std::vector<std::pair<size_t, size_t>> missing;

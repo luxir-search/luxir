@@ -27,12 +27,18 @@ enum ReadProduct : uint8_t {
 };
 
 struct CachedTermInfo {
+  struct SegmentFacts {
+    enum class Status : uint8_t { UNRESOLVED, ABSENT, FOUND };
+    Status status = Status::UNRESOLVED;
+    uint8_t bound = 0; // Stream readiness, independent of physical hasPositions.
+    TermsEnum::PostingsFacts facts; // Its state has a stable address, published only after docs binding.
+  };
   Similarity::TermStats termStats = {};
   // Scored ordinary terms can reuse this view-wide, unit-boost scorer.
   Similarity::BM25Scorer* simScorer = nullptr;
-  // Empty for a miss or an unresolved declaration. Nonempty states include
-  // stats, docs and any positions physically present in each segment.
+  // Only bound docs states are published here; stats-only facts are not usable postings.
   std::span<const TermsEnum::PostingsState*> postingsStates = {};
+  std::span<SegmentFacts> segments = {}; // Allocated only for staged fields; preserves partial success on retry.
   // Requested products remain meaningful even after resolution or a miss.
   uint8_t requested = 0;
   // True until dictionary resolution succeeds, including a successful miss.
@@ -42,6 +48,10 @@ struct CachedTermInfo {
   // A captured state provides stats and a docs stream. Positions are
   // available per segment in that state. Norms are outside the term cache.
   uint8_t available(size_t segment) const {
+    if (!segments.empty()) {
+      const auto& facts = segments[segment];
+      return facts.status == SegmentFacts::Status::FOUND ? TERM_STATS | facts.bound : 0;
+    }
     if (postingsStates.empty() || postingsStates[segment] == nullptr) return 0;
     return TERM_STATS | TERM_DOCS | (postingsStates[segment]->hasPositions ? TERM_POSITIONS : 0);
   }
@@ -50,6 +60,12 @@ struct CachedTermInfo {
   /// original term seek. No dictionary re-seek or shared mutable enum is involved.
   template<DocsEnumTier Tier>
   BasicDocsEnum<Tier>* useDocsEnum(MemPool& targetPool, IndexReader::Segment& segment) {
+    assert(segments.empty() || segments[segment.ord].status == SegmentFacts::Status::ABSENT
+        || (available(segment.ord) & TERM_DOCS));
+    if constexpr (Tier == DocsEnumTier::POSITIONS) {
+      assert(segments.empty() || segments[segment.ord].status == SegmentFacts::Status::ABSENT
+          || !segments[segment.ord].facts.state.hasPositions || (available(segment.ord) & TERM_POSITIONS));
+    }
     auto* state = postingsStates[segment.ord];
     if (state == nullptr) {
       return nullptr;
@@ -58,6 +74,8 @@ struct CachedTermInfo {
   }
 
   int32_t docFreq(int32_t segmentOrd) const {
+    if (!segments.empty()) return segments[segmentOrd].status == SegmentFacts::Status::FOUND
+        ? segments[segmentOrd].facts.state.docFreq : 0;
     auto* state = postingsStates[segmentOrd];
     return state == nullptr ? 0 : state->docFreq;
   }
@@ -72,6 +90,7 @@ struct CachedFieldInfo {
   // Metadata for declared fields is opened only on a weight lookup.
   // A resolved absent field leaves no pending term work in this entry.
   bool unresolved = false;
+  bool staged = false; // This field has cached images; direct-only fields keep the whole entry.
   // Field products independent of any term in this field.
   uint8_t requested = 0;
 
@@ -146,6 +165,7 @@ public:
       if (result.segInfos.exists()) {
         result.fieldStats = result.segInfos.stats();
         result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
+        result.staged = hasCachedParts(result);
       }
       result.unresolved = false;
     }
@@ -153,6 +173,8 @@ public:
   }
 
 private:
+  bool hasCachedParts(const CachedFieldInfo& field);
+  CachedTermInfo* bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products);
   // The cached dictionary outlives temporary pool rewinds. Call only before
   // taking a savepoint that may be rewound, or outside any rewind scope.
   TermsEnum* getTermsEnum(CachedFieldInfo& field, size_t segnum) {
@@ -169,7 +191,9 @@ private:
   bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term);
 
 public:
-  CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term) {
+  CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term,
+      uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS) {
+    if (cachedFieldInfo.staged) return bindStaged(cachedFieldInfo, term, products);
     auto [iter, inserted] = cachedFieldInfo.termInfos.try_emplace(term);
     CachedTermInfo& result = iter->second;
     if (!inserted && !result.unresolved) {
@@ -216,6 +240,11 @@ public:
   }
 
   bool lookupTermStats(CachedFieldInfo& cachedFieldInfo, std::string_view term, Similarity::TermStats& result) {
+    if (cachedFieldInfo.staged) {
+      auto* info = bindStaged(cachedFieldInfo, term, TERM_STATS);
+      result = info ? info->termStats : Similarity::TermStats{};
+      return info != nullptr;
+    }
     result = {};
     bool found = false;
     for (int i = 0; i < (int)numSegments(); ++i) {

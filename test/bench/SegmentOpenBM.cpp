@@ -8,6 +8,11 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#ifdef __linux__
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#endif
 
 #include "bench/luxir_bench.h"
 #include "luxir/LuxirConfig.h"
@@ -17,6 +22,9 @@
 #include "luxir/index/IndexWriter.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/reader/DocsEnum.h"
+#include "luxir/reader/PosEnum.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/ReaderManager.h"
 #include "luxir/server/LuxirNode.h"
@@ -28,6 +36,36 @@ using namespace luxir;
 using namespace luxir::test;
 
 namespace {
+
+// Counts the complete caller-thread loop, including scope cleanup outside the manual timer.
+class InstructionCounter {
+  int fd = -1;
+public:
+  InstructionCounter() {
+#ifdef __linux__
+    perf_event_attr attr{};
+    attr.size = sizeof(attr);
+    attr.type = PERF_TYPE_HARDWARE;
+    attr.config = PERF_COUNT_HW_INSTRUCTIONS;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    fd = (int)syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+    if (fd >= 0 && ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) { ::close(fd); fd = -1; }
+#endif
+  }
+  ~InstructionCounter() { if (fd >= 0) ::close(fd); }
+  void finish(benchmark::State& state) {
+#ifdef __linux__
+    if (fd < 0) return;
+    ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+    uint64_t count = 0;
+    if (::read(fd, &count, sizeof(count)) == (ssize_t)sizeof(count)) {
+      state.counters["instructions/request"] = benchmark::Counter((double)count, benchmark::Counter::kAvgIterations);
+    }
+#endif
+  }
+};
 
 void addSegments(CollectionHelper& helper, int segments, int docsPerSegment, int fields,
                  bool nested = false, int id = 0) {
@@ -161,11 +199,77 @@ void BM_TermsEnumConstruct(benchmark::State& state) {
   }
 }
 
+template<bool Staged, int Mode>
+void BM_ExactTermRead(benchmark::State& state) {
+  TestReadScope reads;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  ASSERT_NO_FATAL_FAILURE(addSegments(helper, 1, unit_tests ? 256 : 131072, 1));
+  auto writer = helper.getIndexWriter();
+  BenchmarkReadIndex benchmarkReads(*writer);
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
+  auto& postings = reader->segments().front().postingsReader();
+  auto* field = postings.fieldInfo("field0_w");
+  bool cached = !ReadAdvice::isDirect(*postings.core().getFile(field->terms()->location.filenum()));
+  MemPool pool;
+  InstructionCounter instructions;
+  for (auto _ : state) {
+    BenchmarkReadRequest request;
+    MemPool::ScopeGuard rewind(pool);
+    BenchTimer timer(state);
+    auto run = [&](TermsEnum& terms, auto&& lookup) {
+      auto first = lookup(terms, Mode == 1 ? "needle!" : "needle");
+      if constexpr (Mode == 1) {
+        benchmark::DoNotOptimize(first);
+        if (unit_tests) { EXPECT_FALSE(first); }
+      } else {
+        benchmark::DoNotOptimize(first);
+        if (unit_tests) { ASSERT_TRUE(first); }
+        if constexpr (Mode == 2) {
+          auto second = lookup(terms, "term123");
+          if (unit_tests) { ASSERT_TRUE(second); }
+          DocsPosEnum a(*first), b(*second);
+          auto doc = b.nextDoc();
+          bool match = a.advance(doc) == doc;
+          PosEnum ap(a), bp(b);
+          ap.startPositions(); bp.startPositions();
+          match = match && ap.nextPosition() + 1 == bp.nextPosition();
+          benchmark::DoNotOptimize(match);
+          if (unit_tests) { EXPECT_TRUE(match); }
+        }
+      }
+    };
+    if (Staged && cached) {
+      TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
+      run(terms, [&](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+        auto facts = cursor.lookupExact(term, *currentReadScope, pool);
+        if (!facts) return std::nullopt;
+        return facts->pinPostings(postings.core(), *currentReadScope, true, true);
+      });
+    } else {
+      TermsEnum terms(pool, postings, *field);
+      run(terms, [](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+        if (!cursor.seek(term)) return std::nullopt;
+        return cursor.postingsState();
+      });
+    }
+    timer.stop();
+  }
+  instructions.finish(state);
+}
+
 BENCHMARK(BM_SegmentOpen)
     ->ArgNames({"segments", "fields", "nested", "fs"})
     ->ArgsProduct({{1, 16, 64}, {8, 64}, {0, 1}, {0, 1}})
     ->UseManualTime();
 BENCHMARK(BM_ReaderReopen)->ArgName("segments")->Arg(16)->Arg(64)->UseManualTime();
 BENCHMARK(BM_TermsEnumConstruct)->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 0)->Name("BM_ExactTermRead/whole_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0)->Name("BM_ExactTermRead/staged_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 1)->Name("BM_ExactTermRead/whole_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1)->Name("BM_ExactTermRead/staged_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 2)->Name("BM_ExactTermRead/whole_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2)->Name("BM_ExactTermRead/staged_phrase")->UseManualTime();
 
 } // namespace
