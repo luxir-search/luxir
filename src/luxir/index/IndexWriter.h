@@ -224,6 +224,10 @@ public:
   // protected by indexMutex
   using SegMap = boost::unordered_flat_map<uint64_t, std::unique_ptr<SegInfo>>;
   SegMap segInfos;
+  // Policy selections that stalled, keyed by sorted (segId, liveGen) pairs.
+  // Protected by indexMutex.
+  using MergeSourceSet = std::vector<std::pair<uint64_t, uint64_t>>;
+  std::vector<MergeSourceSet> stalledMerges;
   // boost::unordered::unordered_flat_set<std::unique_ptr<SegInfo>, SegIdHash, SegIdEqual> segInfos;
   // boost::unordered::unordered_flat_set can't currently be used because it lacks an extract() method, which is
   // the only way of removing a move-only object from the set.
@@ -723,17 +727,20 @@ private:
   // from the schema (a plugin's maker failing at reopen) falls back to the
   // default policy.
   MergePolicy& _mergePolicyLocked();
-  // Asks the policy over the live segments (segId order) and maps its merge
-  // back to segments that can merge (live, not empty, not merging): the first
-  // spec naming `triggerSegId`, or the first spec when that is 0. A flush
-  // starts only merges its segment takes part in, so a due merge that failed
-  // (say, over incompatible field types) is not retried on every flush.
+  struct PolicyMergeSelection {
+    std::vector<SegInfo*> segments;
+    MergeSourceSet sources;
+  };
+  // Asks the policy over segments in segId order and returns the first spec
+  // with at least two usable sources after trimming. A stalled source set
+  // becomes eligible when a source leaves the live set or changes liveGen.
   // Caller must hold indexMutex.
-  std::vector<SegInfo*> _selectPolicyMergeLocked(uint64_t triggerSegId);
-  // Submits a merge when the policy has one due (see above) and none is
-  // outstanding; true when a merge message was submitted. Caller must hold
-  // indexMutex. Policy failures are logged, never thrown.
-  bool _maybeMergeSegmentsLocked(uint64_t triggerSegId = 0);
+  PolicyMergeSelection _selectPolicyMergeLocked();
+  // Submits the first runnable policy merge when none is outstanding and no
+  // force merge is pending. Adds waiter holds before graph admission and rolls
+  // them back if admission fails. publishOnDrain carries an earlier merge's
+  // publication through the chain. Caller must hold indexMutex.
+  bool _maybeMergeSegmentsLocked(bool publishOnDrain = false);
   // The policy's level for `seg` (stats, the mergeStart signal). Caller must
   // hold indexMutex.
   int32_t _mergeLevelLocked(SegInfo& seg);
@@ -804,7 +811,7 @@ private:
   struct SegmentDeletes;
   void prepareDeletes(SegmentDeletes& target);
   uint64_t applyDeletes(const SegmentDeletes& target);
-  bool finishMergeTail(bool allowSyntheticCommit, bool chainNextMerge = true);
+  bool finishMergeTail(bool publishOnDrain, MergeSourceSet stalledSources);
   bool mergeSegmentsBody(MergeMessage& msg);
 
 public:

@@ -709,7 +709,10 @@ public:
 
 void IndexWriter::setMergeFactor(int32_t factor) {
   const std::lock_guard<std::mutex> lock(indexMutex);
-  mergeFactor = std::max(2, factor);
+  factor = std::max(2, factor);
+  if (mergeFactor == factor) return;
+  mergeFactor = factor;
+  _maybeMergeSegmentsLocked();
 }
 
 MergePolicy& IndexWriter::_mergePolicyLocked() {
@@ -734,7 +737,15 @@ MergePolicy& IndexWriter::_mergePolicyLocked() {
   return *active.policy;
 }
 
-std::vector<SegInfo*> IndexWriter::_selectPolicyMergeLocked(uint64_t triggerSegId) {
+IndexWriter::PolicyMergeSelection IndexWriter::_selectPolicyMergeLocked() {
+  std::erase_if(stalledMerges, [&](const MergeSourceSet& sources) {
+    return std::ranges::any_of(sources, [&](const auto& source) {
+      const auto& [id, liveGen] = source;
+      auto it = segInfos.find(id);
+      return it == segInfos.end() || it->second->liveDocs == 0 || it->second->liveGen != liveGen;
+    });
+  });
+
   std::vector<SegInfo*> live;
   live.reserve(segInfos.size());
   for (auto& [segId, seg] : segInfos) {
@@ -757,23 +768,30 @@ std::vector<SegInfo*> IndexWriter::_selectPolicyMergeLocked(uint64_t triggerSegI
   } catch (const std::exception& e) {
     LOG_ERROR("Merge policy failed to choose merges: {}", e.what());
     return {};
+  } catch (...) {
+    LOG_ERROR("Merge policy failed to choose merges: unknown exception");
+    return {};
   }
 
-  std::vector<SegInfo*> selected;
-  auto chosen = std::ranges::find_if(merges, [&](const MergeSpec& spec) {
-    return triggerSegId == 0 || std::ranges::contains(spec, triggerSegId);
-  });
-  if (chosen == merges.end()) return selected;
-  for (uint64_t segId : *chosen) {
-    auto it = std::ranges::lower_bound(live, segId, {}, &SegInfo::segId);
-    if (it == live.end() || (*it)->segId != segId) continue;
-    SegInfo* seg = *it;
-    // An empty segment waits for its commit-time drop; a merging one is
-    // another merge's source.
-    if (seg->liveDocs == 0 || seg->merging || std::ranges::contains(selected, seg)) continue;
-    selected.push_back(seg);
+  for (const auto& spec : merges) {
+    PolicyMergeSelection selection;
+    selection.segments.reserve(std::min(spec.size(), live.size()));
+    for (uint64_t segId : spec) {
+      auto it = segInfos.find(segId);
+      if (it == segInfos.end()) continue;
+      SegInfo* seg = it->second.get();
+      if (seg->liveDocs == 0 || seg->merging || std::ranges::contains(selection.segments, seg)) continue;
+      selection.segments.push_back(seg);
+    }
+    if (selection.segments.size() < 2) continue;
+
+    // Keep the spec's order for admission, with a canonical key for retries.
+    selection.sources.reserve(selection.segments.size());
+    for (const auto* seg : selection.segments) selection.sources.emplace_back(seg->segId, seg->liveGen);
+    std::ranges::sort(selection.sources);
+    if (!std::ranges::contains(stalledMerges, selection.sources)) return selection;
   }
-  return selected;
+  return {};
 }
 
 int32_t IndexWriter::_mergeLevelLocked(SegInfo& seg) {
@@ -781,17 +799,22 @@ int32_t IndexWriter::_mergeLevelLocked(SegInfo& seg) {
   return _mergePolicyLocked().level(mergeSegmentOf(seg, summary));
 }
 
-bool IndexWriter::_maybeMergeSegmentsLocked(uint64_t triggerSegId) {
-  if (outstandingMerges > 0 || _forceMergePendingLocked()) return false;
+bool IndexWriter::_maybeMergeSegmentsLocked(bool publishOnDrain) {
+  if (!mergeSegmentsNode || isClosed() || outstandingMerges > 0 || _forceMergePendingLocked()) return false;
   try {
-    if (_selectPolicyMergeLocked(triggerSegId).size() < 2) return false;
+    if (_selectPolicyMergeLocked().segments.empty()) return false;
+    // Reserve the one slot this merge can need, before handing it waiter holds.
+    stalledMerges.reserve(stalledMerges.size() + 1);
     auto msg = std::make_unique<PolicyMergeMessage>();
-    msg->triggerSegId = triggerSegId;
+    msg->publishOnDrain = publishOnDrain;
     if (!_submitMergeLocked(msg.get())) return false;
     msg.release();
     return true;
   } catch (const std::exception& e) {
     LOG_ERROR("Policy merge submission failed: exception={}", e.what());
+    return false;
+  } catch (...) {
+    LOG_ERROR("Policy merge submission failed: unknown exception");
     return false;
   }
 }
@@ -1707,12 +1730,8 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     }
   }
 
-  // A segment born with no live docs (every doc failed and was marked deleted)
-  // never becomes visible: don't register it as a live segment.  Registering it
-  // would feed the merge policy a level count that merge selection can never
-  // reduce (mergeSegmentsBody skips liveDocs==0 sources), which sustains an
-  // endless self-chaining merge loop.  Route it straight to segmentsToDelete so
-  // its files get removed after the commit.
+  // A segment born with no live docs never becomes visible. Route it straight
+  // to segmentsToDelete so its files get removed after the commit.
   if (success && segInfo->liveDocs == 0) {
     INDEX_DEBUG("segmentFlushBody: inverter {} produced empty segment {}; dropping",
                 (void*)&inverter, *segInfo);
@@ -1756,10 +1775,9 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     }
 
     // segments are flushed in parallel, so the segids are not in order... (or in the completed order.) should be fine.
-    std::pair<SegMap::iterator, bool> iter;
     if (success) {
-      iter = segInfos.emplace(segInfo->segId, std::move(segInfo));
-      assert(iter.second); // should never already exist
+      auto [iter, inserted] = segInfos.emplace(segInfo->segId, std::move(segInfo));
+      assert(inserted); // should never already exist
     }
 
     // remove the inverter from the flushingInverters set, but remember it until the end of this function.
@@ -1777,21 +1795,16 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     requestDeletePassLocked();
     flushPinningInverterLocked();
 
-    // Check if we should merge anything.  Must happen *before* the leftToFlush
-    // decrement: if this flush triggers a merge and the inverter's commit is
-    // a member of waitingForMerges, _maybeMergeSegments will bump its
-    // leftToFlush.  Doing the bump first ensures the subsequent decrement
-    // doesn't prematurely fire triggerCommit (and release the message into
-    // commitSequencerNode while a merge still holds it as a waiter).
-    // We do this with the lock held since segInfo could go away otherwise.
+    // Ask before dropping the flush hold. _maybeMergeSegmentsLocked adds a
+    // merge hold to each registered waiter before submitting the merge.
     if (success) {
-      _maybeMergeSegmentsLocked(iter.first->second->segId);
+      _maybeMergeSegmentsLocked();
     }
 
     // The mutex protects against races in the setting of inverter.updateMessage as well as leftToFlush.
     // Higher level logical races protected against would be kicking off a segment flush and then that completing and
     // kicking off a commit before the next segment flush is kicked off.
-    // Release inside the same lock block so a concurrent _maybeMergeSegments
+    // Release inside the same lock block so a concurrent _maybeMergeSegmentsLocked
     // can't bump leftToFlush back up between our 0-check and the try_put.
     if (inverter.commitInfo != nullptr) {
       if (aborted) {
@@ -2704,6 +2717,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
   bool durable = false;
   bool stateAttempted = false;
+  bool policySpecChanged = false;
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
     stateAttempted = true;
@@ -2746,6 +2760,9 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
     // The remaining stores/notification do not throw. Advance registry formats
     // first, so observing the new schema cannot admit an old-format CAS.
     if (dictionarySlots) storedDictionaries.setSchema(std::move(*dictionarySlots));
+    auto replaced = lastSnapshot.load();
+    const auto* previousSpec = replaced && replaced->schema ? replaced->schema->mergePolicy.get() : nullptr;
+    policySpecChanged = previousSpec != schema->mergePolicy.get();
     lastSnapshot.store(snapshot);
     snapshots.publish(snapshot);
   } catch (...) {
@@ -2772,6 +2789,12 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       }
     }
     throw;
+  }
+  if (policySpecChanged) {
+    // Publication owns no waiter hold. Submission adds holds only to commits
+    // still registered under indexMutex, and a rejected submit rolls them back.
+    const std::lock_guard lock(indexMutex);
+    _maybeMergeSegmentsLocked();
   }
   // Retirement is best-effort after durability. Reappearing obsolete names
   // after a crash are harmless; the newest root never references them.
@@ -2834,7 +2857,7 @@ uint64_t IndexWriter::writeIndexInfoFile(std::span<SegInfo*> segs, CommitInfo& c
   return info.commit_time;
 }
 
-bool IndexWriter::finishMergeTail(bool allowSyntheticCommit, bool chainNextMerge) {
+bool IndexWriter::finishMergeTail(bool publishOnDrain, MergeSourceSet stalledSources) {
   bool triggerCommit = false;
   {
     const std::lock_guard<std::mutex> lock(indexMutex);
@@ -2843,29 +2866,17 @@ bool IndexWriter::finishMergeTail(bool allowSyntheticCommit, bool chainNextMerge
     // count first, let a policy chain submit (and add its waiter holds), then
     // remove this merge's waiter holds, and only then release zero-count
     // waiters.
+    if (!stalledSources.empty()) {
+      assert(stalledMerges.size() < stalledMerges.capacity());
+      stalledMerges.push_back(std::move(stalledSources));
+    }
     assert(outstandingMerges > 0);
     outstandingMerges--;
-
-    // On a contained merge FAILURE the caller passes chainNextMerge=false: the
-    // sources were restored unchanged, so _maybeMergeSegments would immediately
-    // re-select the same set and spin the single-concurrency merge node.  The
-    // next segment flush re-triggers _maybeMergeSegments naturally
-    // (event-paced), so a transient failure still self-heals without a busy
-    // loop.  A cause-aware retry/quarantine policy is future work.
-    bool anotherMerge = false;
-    if (chainNextMerge) {
-      try {
-        anotherMerge = _maybeMergeSegmentsLocked();
-      } catch (const std::exception& e) {
-        LOG_ERROR("Policy merge chaining failed: exception={}", e.what());
-      } catch (...) {
-        LOG_ERROR("Policy merge chaining failed: unknown exception");
-      }
-    }
+    bool anotherMerge = _maybeMergeSegmentsLocked(publishOnDrain);
 
     _releaseMergeWaiterHoldsLocked();
 
-    if (allowSyntheticCommit && !anotherMerge && outstandingMerges == 0
+    if (publishOnDrain && !anotherMerge && outstandingMerges == 0
         && waitingForMerges.empty()) {
       if (busyInverters.empty() && flushingInverters.empty() && idleInverters.empty()) {
         // no indexing activity, so let's trigger a commit.
@@ -2892,12 +2903,12 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     metric->failed = true;
   };
   std::vector<SegInfo*> segs;
+  MergeSourceSet policySources;
   std::vector<uint64_t> sourceSegIds;
   bool clientOrigin = msg.forcedBy != nullptr;
   int32_t mergeLevel = -1;  // the policy level of a policy merge, for the mergeStart signal
   bool allowSingleSourceRewrite = false;
-  bool allowSyntheticCommit = false;
-  bool chainNextMerge = false;
+  bool publishOnDrain = msg.publishOnDrain;
   bool outputPublished = false;
   bool mergeFailed = false;
   size_t markedSegmentCount = 0;
@@ -2946,9 +2957,11 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
           segs.clear();
         }
       } else {
-        // Asked again rather than replaying the decision that submitted
-        // this merge: segments flushed since then take part.
-        segs = _selectPolicyMergeLocked(msg.triggerSegId);
+        // Re-ask with the current inputs so segments flushed since submission
+        // can take part. Capture the source generations before admission.
+        auto selection = _selectPolicyMergeLocked();
+        segs = std::move(selection.segments);
+        policySources = std::move(selection.sources);
         if (!segs.empty()) mergeLevel = _mergeLevelLocked(*segs.front());
       }
 
@@ -3077,6 +3090,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         admitted.push_back(seg);
       }
       segs.swap(admitted);
+      if (segs.size() < 2 && !allowSingleSourceRewrite) segs.clear();
 
       // Selection must be complete before changing segment state.  Marking an
       // unselected candidate would permanently block its deletion.
@@ -3090,23 +3104,6 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
 
     if (segs.empty()) {
       INDEX_DEBUG("mergeSegmentsBody: no segments to merge for msg={}", (void*)&msg);
-      // A client no-op may expose a newly eligible policy merge.  A policy
-      // merge that gathered nothing must wait for the next flush instead of
-      // immediately reselecting the same empty level.
-      chainNextMerge = clientOrigin;
-    } else if (segs.size() == 1 && !allowSingleSourceRewrite) {
-      // A single-segment gather means the level counts are out of sync with the
-      // mergeable segments at this level (e.g. liveDocs==0 segments awaiting their
-      // commit-time drop still hold counts).  Merging one segment into an
-      // equivalent same-level output makes no progress; chaining on it spins the
-      // merge node forever.  Bail out and let the next flush re-trigger merging.
-      {
-        const std::lock_guard<std::mutex> lock(indexMutex);
-        segs[0]->merging = false;
-        segs[0]->mergedLiveGen = -1;
-        markedSegmentCount = 0;
-      }
-      INDEX_DEBUG("mergeSegmentsBody: only one mergeable segment; skipping");
     } else {
       metric.emplace(*metrics, MetricStage::MERGE);
       sourceSegIds.reserve(segs.size());
@@ -3372,9 +3369,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
             // found there was condemned by a CONCURRENT COMMIT that deleted all
             // its docs (liveDocs==0).  Respect that: restore only a source that
             // still has live docs (a genuine partial-swap victim), never
-            // resurrect one a commit already emptied - doing so reseeds the
-            // level with a zero-live segment that mergeSegmentsBody skips,
-            // scheduling endless no-op merges.
+            // resurrect one a commit already emptied.
             auto it = std::find_if(segmentsToDelete.begin(), segmentsToDelete.end(),
                                    [&](const std::unique_ptr<SegInfo>& candidate) {
                                      return candidate.get() == segInfo;
@@ -3424,10 +3419,10 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     }
   }
 
-      allowSyntheticCommit = !mergeFailed;
-      chainNextMerge = !mergeFailed;
+      publishOnDrain |= !mergeFailed || outputPublished;
     }
   } catch (const std::exception& e) {
+    mergeFailed = true;
     metricFailed();
     LOG_ERROR("mergeSegmentsBody escaped exception: exception={}", e.what());
     if (!outputPublished && markedSegmentCount > 0) {
@@ -3448,9 +3443,9 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     } else {
       msg.result.setException(e);
     }
-    allowSyntheticCommit = outputPublished;
-    chainNextMerge = false;
+    publishOnDrain |= outputPublished;
   } catch (...) {
+    mergeFailed = true;
     metricFailed();
     LOG_ERROR("mergeSegmentsBody escaped exception: unknown exception");
     if (!outputPublished && markedSegmentCount > 0) {
@@ -3468,8 +3463,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     } else {
       msg.result.setException(error);
     }
-    allowSyntheticCommit = outputPublished;
-    chainNextMerge = false;
+    publishOnDrain |= outputPublished;
   }
 
   // If a future throw site appears after outputPublished is set, the output is
@@ -3477,10 +3471,11 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
   // failure path above skips source/file restoration and this tail may still
   // request the synthetic publish commit.
   if (clientOrigin) {
-    finishMergeTail(allowSyntheticCommit, chainNextMerge);
+    finishMergeTail(false, {});
     return submitMergeCommit(msg, /*publishOnly=*/true);
   }
-  bool triggerCommit = finishMergeTail(allowSyntheticCommit, chainNextMerge);
+  if (!mergeFailed && !segs.empty()) policySources.clear();
+  bool triggerCommit = finishMergeTail(publishOnDrain, std::move(policySources));
   if (triggerCommit) {
     return submitMergeCommit(msg, /*publishOnly=*/false);
   } else {
@@ -3556,6 +3551,7 @@ void IndexWriter::testDeleteAllData() {
 
     // drop all segments
     segInfos.clear();
+    stalledMerges.clear();
 
     // drop segments to delete
     segmentsToDelete.clear();

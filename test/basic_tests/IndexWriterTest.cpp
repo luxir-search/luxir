@@ -3779,9 +3779,6 @@ void lateApplicationAcrossTwoMerges(bool carryWhileMerging) {
   ASSERT_TRUE(helper.index(test::flatdoc("id", "b"), UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.indexAll({test::flatdoc("id", "c"), test::flatdoc("id", "d")},
                               UpdateMessage::COMMIT).success);
-  // The forced merge takes the two smallest segments; its output then chains
-  // into a policy merge with the untouched two-document segment.
-  writer->setMergeFactor(2);
   std::latch diff(1), releaseMerge(1), application(1), releaseApplication(1);
   std::latch secondStarted(1), releaseSecond(1), secondSwapped(1), releaseOutputApplication(1);
   uint64_t firstOutput = 0, secondOutput = 0;
@@ -3832,6 +3829,9 @@ void lateApplicationAcrossTwoMerges(bool carryWhileMerging) {
     return helper.submit(request);
   });
   diff.wait();
+  // The force merge has selected the two smallest segments. Set the factor
+  // while it is outstanding so its output chains with the two-doc segment.
+  writer->setMergeFactor(2);
   commit = std::async(std::launch::async, [&] {
     return helper.deleteById("a", UpdateMessage::COMMIT);
   });

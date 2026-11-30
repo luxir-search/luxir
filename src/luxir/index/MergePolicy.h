@@ -46,20 +46,19 @@ struct MergeSegment {
 // Ids of the segments to merge into one.
 using MergeSpec = std::vector<uint64_t>;
 
-// Decides which segments of a collection merge. The writer asks whenever no
-// merge is in flight: after a segment flush it runs the first merge that
-// includes the new segment, and after a merge (or when merges resume after a
-// forced one) the first merge returned. It asks again when the merge it
-// scheduled starts, so segments flushed in between can join. Scheduling,
-// concurrency, the RAM budget and merge admission (the size limits a merged
-// segment must respect, which may drop segments from a merge) stay with the
-// writer. Specs naming unknown or empty segments are trimmed, and a spec left
-// with fewer than two segments is not run.
+// Decides which segments of a collection merge. The writer asks after a
+// flush, a merge, force-merge resume, or a change to the published policy
+// selection or node merge factor. It asks again at merge start so newer
+// inputs can take part. It runs the first runnable spec after trimming
+// unknown, empty, merging and duplicate sources and skipping sets left with
+// fewer than two sources. If admission or execution stalls a set, the
+// writer skips it until a source leaves the live set or its deletes change.
+// Scheduling, the RAM budget and merge admission stay with the writer.
 //
 // Calls are serialized per collection and made under the writer's index
 // lock: keep them to in-memory work beyond the summary reads. A policy is
 // built per collection from its schema's merge_policy (MergePolicyRegistry)
-// and rebuilt when that changes.
+// and rebuilt when that selection or the node merge factor changes.
 class MergePolicy {
 public:
   virtual ~MergePolicy() = default;

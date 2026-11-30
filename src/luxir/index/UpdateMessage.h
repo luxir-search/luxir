@@ -102,9 +102,8 @@ public:
 class MergeMessage : public UpdateMessage {
 public:
   UpdateMessage* forcedBy = nullptr;  // Client commit whose layout promise this merge completes.
-  // Policy merges: the flushed segment whose arrival made the merge due, or 0
-  // when any due merge may run (after a merge, or when policy merges resume).
-  uint64_t triggerSegId = 0;
+  // An earlier policy merge in this chain changed the layout.
+  bool publishOnDrain = false;
 };
 
 }

@@ -15,6 +15,7 @@
 #include "luxir/plugin/Plugin.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -42,6 +43,11 @@ protected:
     for (int64_t value : values) request.add(flatdoc("id", std::format("{}{}", prefix, i++), "ts_i", value));
     request.commit(true);
     ASSERT_TRUE(helper.submit(request).success);
+  }
+
+  static void waitForMerges(CollectionHelper& helper) {
+    CollectionHelper::UpdateBuilder request;
+    ASSERT_TRUE(helper.submit(request.commit(true)).success);
   }
 
   // maxDoc of each live segment, ascending.
@@ -87,6 +93,71 @@ TEST_F(MergePolicyPluginTest, tieredParamOverridesNodeMergeFactor) {
   helper.collection().getSchema()->toProto(&def, arena);
   ASSERT_TRUE(def.merge_policy);
   EXPECT_EQ("tiered", def.merge_policy->name);
+}
+
+TEST_F(MergePolicyPluginTest, dueMergeCanExcludeNewestSegment) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_due");
+  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":1000}})");
+  addSegment(helper, "a", {100, 110});
+  addSegment(helper, "c", {105, 120});
+  setMergePolicy(helper, R"({"name":"example_bounds_overlap","params":{"field":"ts_i"}})");
+  addSegment(helper, "d", {600});
+  addSegment(helper, "e", {700});
+  EXPECT_EQ((std::vector<int32_t>{1, 1, 4}), segmentSizes(helper));
+}
+
+TEST_F(MergePolicyPluginTest, policyChangeStartsMergeWithoutFlush) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_change");
+  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":1000}})");
+  addSegment(helper, "a", {100, 110});
+  addSegment(helper, "b", {105, 120});
+  ASSERT_EQ((std::vector<int32_t>{2, 2}), segmentSizes(helper));
+
+  setMergePolicy(helper, R"({"name":"example_bounds_overlap","params":{"field":"ts_i"}})");
+  waitForMerges(helper);
+  EXPECT_EQ((std::vector<int32_t>{4}), segmentSizes(helper));
+  EXPECT_EQ(1u, helper.durableSegmentCount());
+}
+
+TEST_F(MergePolicyPluginTest, nodeMergeFactorChangeStartsMergeWithoutFlush) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "merge_factor_change");
+  helper.getIndexWriter()->setMergeFactor(1000);
+  addSegment(helper, "a", {100});
+  addSegment(helper, "b", {500});
+
+  helper.getIndexWriter()->setMergeFactor(2);
+  waitForMerges(helper);
+  EXPECT_EQ((std::vector<int32_t>{2}), segmentSizes(helper));
+}
+
+TEST_F(MergePolicyPluginTest, stalledEncodingGroupLetsNextSpecRun) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_stalled");
+  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":1000}})");
+  SchemaBuilder schema;
+  auto& field = schema.field("emb");
+  field.type = api::FieldDef::FieldClass::VECTOR;
+  field.dims = 16;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.index(flatdoc("id", std::string("float"), "ts_i", int64_t{100},
+                                   "emb", std::vector<float>(16, 0.5f))).success);
+  // The inverter keeps its F32 schema when it flushes under the new schema.
+  field.metric = api::VectorMetric::HAMMING;
+  schema.set(helper.collection());
+  waitForMerges(helper);
+
+  auto addVectorSegment = [&](std::string id, int64_t ts) {
+    CollectionHelper::UpdateBuilder request;
+    request.add(flatdoc("id", id, "ts_i", ts, "emb", std::vector<float>(16, 0.5f)));
+    ASSERT_TRUE(helper.submit(request.commit(true)).success);
+  };
+  addVectorSegment("bit", 100);
+  addVectorSegment("c", 500);
+  addVectorSegment("d", 500);
+
+  setMergePolicy(helper, R"({"name":"example_bounds_overlap","params":{"field":"ts_i"}})");
+  waitForMerges(helper);
+  EXPECT_EQ((std::vector<int32_t>{1, 1, 2}), segmentSizes(helper));
+  EXPECT_EQ(3u, helper.durableSegmentCount());
 }
 
 TEST_F(MergePolicyPluginTest, badMergePolicyFailsTheSchemaRequest) {

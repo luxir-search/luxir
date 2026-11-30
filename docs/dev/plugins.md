@@ -344,18 +344,20 @@ the writer keeps it for later calls. Each `MergeSpec` lists segment ids to merge
 one, most urgent first. The optional `level(segment)` is reported as the segment's
 `merge_level` in stats.
 
-The writer owns everything else: it asks when no merge is in flight, runs one merge
-at a time (after a flush, the first spec that includes the flushed segment, so a
-merge that failed is not retried on every flush; after a merge, the first spec),
-asks again when the scheduled merge starts so segments flushed in between can
-join, drops ids that are unknown, empty or
-already merging, skips a spec left with fewer than two segments, and applies merge
-admission (merged doc and ord-dictionary limits, the RAM budget). Calls hold the
-writer's index lock: keep them to in-memory work beyond the summary reads. A policy
-that throws is logged and treated as choosing nothing. Names are `[a-z0-9_]+`;
-duplicates and built-in names cannot be registered. To extend the built-in, build it
-inside your maker with `MergePolicyRegistry::global().make("tiered", params, ...)`
-or construct `TieredMergePolicy` and delegate to it.
+The writer asks after a flush, a merge, force-merge resume, or a change to the
+published policy selection or node merge factor. It asks again when a scheduled
+merge starts. It runs one merge at a time, trying specs in policy order. It
+trims unknown, empty, merging and duplicate sources and skips sets left with
+fewer than two segments. If admission leaves fewer than two sources or the
+merge fails, the writer skips that source set until a member leaves the live
+set or its deletes change.
+
+Calls hold the writer's index lock, so keep them to in-memory work beyond the
+summary reads. A policy that throws is logged and treated as choosing nothing.
+Names are `[a-z0-9_]+`. The registry rejects duplicates and built-in names.
+To extend the built-in, build it inside your maker with
+`MergePolicyRegistry::global().make("tiered", params, ...)` or construct
+`TieredMergePolicy` and delegate to it.
 
 The example plugin registers `example_bounds_overlap` (params `field`, `min_segments`):
 it groups segments whose bounds on `field` overlap or touch and merges each group
