@@ -207,12 +207,10 @@ void TermsEnum::discardBlock() noexcept {
   sharedLen = 0;
   currTerm.setSize(0);
   termHashes = prefixLens = suffixLens = suffixBlob = suffixCursor = metadataRuns = nullptr;
-  docsSizeRun = packedBlocksRun = dfRun = ttfCodeRun = posOffRun = termImpactRun = pulsedRun = nullptr;
+  docsSizeRun = packedBlocksRun = groupFrontierRun = dfRun = ttfCodeRun = posOffRun = termImpactRun = pulsedRun = nullptr;
   impactCursor = nullptr;
   statsDecoded = postingsDecoded = metadataRunsParsed = false;
-#ifndef NDEBUG
   blockLimit = nullptr;
-#endif
 }
 
 } // namespace luxir

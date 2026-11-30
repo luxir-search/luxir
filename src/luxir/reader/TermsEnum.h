@@ -7,6 +7,8 @@
 #include "luxir/codec/StreamVByte.h"
 #include "PostingsReader.h"
 #include "Postings.h"
+#include "PostingsGroupTable.h"
+#include "ReaderErrors.h"
 #include "SkipStats.h"
 #include "TrieReader.h"
 #include "luxir/util/screaming.h"
@@ -76,13 +78,12 @@ class TermsEnum {
   // exactly one ord, so a running cursor replaces a prefix-summed start table.
   const char* suffixCursor = nullptr;
   const char* metadataRuns = nullptr;  // Start of the metadata run lengths.
-#ifndef NDEBUG
-  const char* blockLimit = nullptr;  // Bound of the supplied block, used by decoder assertions.
-#endif
+  const char* blockLimit = nullptr;  // End of the supplied block: bounds the metadata runs.
   uint32_t suffixBytesTotal = 0;
 
   const char* docsSizeRun = nullptr;
   const char* packedBlocksRun = nullptr;
+  const char* groupFrontierRun = nullptr;  // Per-term byte lengths of group frontiers.
   const char* dfRun = nullptr;
   const char* ttfCodeRun = nullptr;
   const char* posOffRun = nullptr;
@@ -90,6 +91,7 @@ class TermsEnum {
   const char* pulsedRun = nullptr;
   uint32_t docsSizeRunLen = 0;
   uint32_t packedBlocksRunLen = 0;
+  uint32_t groupFrontierRunLen = 0;
   uint32_t dfRunLen = 0;
   uint32_t ttfCodeRunLen = 0;
   uint32_t posOffRunLen = 0;
@@ -480,6 +482,24 @@ public:
     return {locOfPositionsForTermBlock + (int64_t) start, locOfPositionsForTermBlock + (int64_t) end};
   }
 
+  // Exact docs suffix extent for callers that need to request it as a range.
+  // A cursor with the docs stream already available gets the length from its table.
+  int64_t groupMetadataBytes() {
+    int64_t bytes = PostingsGroupTable::metadataBytes(
+        docFreq(), FieldType::hasFreqs(flags), FieldType::hasPositions(flags), 0);
+    if (bytes != 0 && groupFrontierRunLen != 0) {
+      const uint32_t* first = docFreqs.data();
+      const uint32_t* current = first + ordInBlock;
+      auto grouped = [](uint32_t df) { return df >= Postings::DOCS_BLOCK_SIZE; };
+      uint32_t before = (uint32_t) std::count_if(first, current, grouped);
+      uint32_t count = before + (uint32_t) std::count_if(current, first + blockTermCount(), grouped);
+      std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> sizes;
+      decodeSVBRun(groupFrontierRun, groupFrontierRunLen, sizes.data(), count);
+      bytes += sizes[before];
+    }
+    return bytes;
+  }
+
   PostingsState postingsState() {
     assert(termsIS.ptr() != nullptr);
     return capturePostings<true>();
@@ -490,14 +510,19 @@ protected:
   [[gnu::always_inline]] PostingsState capturePostings() {
     assert(ordInBlock >= 0);
     decodePostings();
+    decodeStats();
 
+    size_t index = (size_t) ordInBlock;
     PostingsState state;
     state.hasFreqs = FieldType::hasFreqs(flags);
     state.hasPositions = FieldType::hasPositions(flags);
     state.termOrdinal = ord();
-    state.docFreq = docFreq();
-    state.packedBlockCount = packedBlockCount();
-    state.totalTermFreq = totalTermFreq();
+    state.docFreq = (int32_t) docFreqs[index];
+    assert(packedBlockCounts[index] <= (uint32_t) INT32_MAX);
+    state.packedBlockCount = (int32_t) packedBlockCounts[index];
+    uint64_t ttf = docFreqs[index] + (state.hasFreqs ? ttfCodes[index] : 0);
+    assert(ttf <= INT64_MAX);
+    state.totalTermFreq = (int64_t) ttf;
     state.termImpactFrontier = currentTermImpactFrontierSpan();
 
     uint64_t startOffset = ordInBlock == 0 ? 0 : docsEnds[(size_t) ordInBlock - 1];
@@ -571,64 +596,54 @@ protected:
   }
 
   void parseMetadataRuns() {
-    if (metadataRunsParsed) {
-      return;
-    }
+    if (!metadataRunsParsed) parseMetadataRunsSlow();
+  }
+
+  // These lengths are at most three bytes on valid dictionary blocks.
+#if defined(__GNUC__) && !defined(__clang__)
+  [[gnu::optimize("no-tree-loop-vectorize")]]
+#endif
+  [[gnu::noinline]] void parseMetadataRunsSlow() {
     // Metadata run lengths are parsed only when a stats or postings accessor
     // asks for them.  This keeps block entry and pure term scans on the
     // hashes/lengths/suffix path.  See TextWriter::flushTerms for the
     // byte-length code and run order.  A zero byte length marks an all-default
-    // run for docsSize/packedBlocks/df/ttfCode/posOff; pulsedRun still uses
+    // run for docsSize/packedBlocks/groupFrontier/df/ttfCode/posOff; pulsedRun still uses
     // zero length only for the existing empty-payload case.
-    // The current varint/SVB decoders use this bound only in assertions.
-    const char* end = nullptr;
-#ifndef NDEBUG
-    end = blockLimit;
-#endif
+    const char* end = blockLimit;
     const char* p = metadataRuns;
     docsSizeRunLen = readMetadataRunLen(p, end);
     packedBlocksRunLen = readMetadataRunLen(p, end);
+    groupFrontierRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
     dfRunLen = readMetadataRunLen(p, end);
     ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
     posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
     termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, end) : 0;
     pulsedRunLen = readMetadataRunLen(p, end, &pulsedHasBase);
 
+    uint64_t packedBlocksOffset = docsSizeRunLen;
+    uint64_t groupFrontierOffset = packedBlocksOffset + packedBlocksRunLen;
+    uint64_t dfOffset = groupFrontierOffset + groupFrontierRunLen;
+    uint64_t ttfCodeOffset = dfOffset + dfRunLen;
+    uint64_t posOffOffset = ttfCodeOffset + ttfCodeRunLen;
+    uint64_t termImpactOffset = posOffOffset + posOffRunLen;
+    uint64_t pulsedOffset = termImpactOffset + termImpactRunLen;
+    uint64_t bytes = pulsedOffset + pulsedRunLen;
+    if (p > end || bytes > (uint64_t) (end - p)) [[unlikely]] {
+      static const SegmentReadContext context;
+      context.invalid("term metadata runs outside dictionary block");
+    }
+
     docsSizeRun = p;
-    p += docsSizeRunLen;
-    assert(p <= end);
-    packedBlocksRun = p;
-    p += packedBlocksRunLen;
-    assert(p <= end);
-    dfRun = p;
-    p += dfRunLen;
-    assert(p <= end);
-    if (FieldType::hasFreqs(flags)) {
-      ttfCodeRun = p;
-      p += ttfCodeRunLen;
-      assert(p <= end);
-    } else {
-      ttfCodeRun = nullptr;
-    }
-    if (FieldType::hasPositions(flags)) {
-      posOffRun = p;
-      p += posOffRunLen;
-      assert(p <= end);
-    } else {
-      posOffRun = nullptr;
-    }
-    if (hasTermImpacts()) {
-      termImpactRun = p;
-      p += termImpactRunLen;
-      assert(p <= end);
-    } else {
-      termImpactRun = nullptr;
-    }
+    packedBlocksRun = p + packedBlocksOffset;
+    groupFrontierRun = p + groupFrontierOffset;
+    dfRun = p + dfOffset;
+    ttfCodeRun = FieldType::hasFreqs(flags) ? p + ttfCodeOffset : nullptr;
+    posOffRun = FieldType::hasPositions(flags) ? p + posOffOffset : nullptr;
+    termImpactRun = hasTermImpacts() ? p + termImpactOffset : nullptr;
     impactCursor = termImpactRun;
     impactCursorOrd = 0;
-    pulsedRun = p;
-    p += pulsedRunLen;
-    assert(p <= end);
+    pulsedRun = p + pulsedOffset;
     metadataRunsParsed = true;
   }
 
@@ -644,9 +659,10 @@ protected:
   }
 
   void decodeStats() {
-    if (statsDecoded) {
-      return;
-    }
+    if (!statsDecoded) decodeStatsSlow();
+  }
+
+  [[gnu::noinline]] void decodeStatsSlow() {
     // Tier 1 metadata: term statistics only.  This decodes df and, for fields
     // with freqs, ttfCode.  It deliberately does not touch docsSize,
     // packedBlocks, posOff, or pulsed values, so stats-only callers do not pay
@@ -674,13 +690,12 @@ protected:
   }
 
   void decodePostings() {
-    if (postingsDecoded) {
-      return;
-    }
-    // Tier 2 metadata: data needed to construct DocsEnum.  docsSize supplies
-    // docs slices, packedBlocks describes their packed codec
-    // blocks, posOff supplies positions extents, and pulsedRun supplies inline
-    // doc/pos payloads for single-occurrence terms.
+    if (!postingsDecoded) decodePostingsSlow();
+  }
+
+  [[gnu::noinline]] void decodePostingsSlow() {
+    // Tier 2 metadata: docs slices, packed block counts, positions extents,
+    // and the inline doc/pos payloads of pulsed terms.
     parseMetadataRuns();
     uint32_t n = blockTermCount();
     if (docsSizeRunLen == 0) {
@@ -846,11 +861,9 @@ protected:
         termBlockIndex + 1 < numTermBlocks ? blockOffset(termBlockIndex + 1) : termsIS.size()));
   }
 
-  // Both entries decode the supplied stream; inlining removes assertion-only bounds in release.
-  [[gnu::always_inline]] void decodeTermBlock(InputStream& input, [[maybe_unused]] const char* end) {
-#ifndef NDEBUG
+  // Both entries decode the supplied stream; its end bounds the metadata runs.
+  [[gnu::always_inline]] void decodeTermBlock(InputStream& input, const char* end) {
     blockLimit = end;
-#endif
     if (termBlockIndex < run->firstBlockOrd
         || termBlockIndex >= runEndBlockOrd) [[unlikely]] {
       reselectRunForBlock(termBlockIndex);

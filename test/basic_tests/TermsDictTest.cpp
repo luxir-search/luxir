@@ -109,19 +109,10 @@ struct BlockCensus {
   int32_t contiguous = 0;
   int32_t packed = 0;
   int32_t bitset = 0;
-  std::vector<int32_t> packedPerGroup;
 };
 
 BlockCensus recomputeBlockCensus(const RawTermSpec& term) {
   BlockCensus census;
-  int32_t blockCount =
-      ((int32_t) term.docs.size() + Postings::DOCS_BLOCK_SIZE - 1)
-      / Postings::DOCS_BLOCK_SIZE;
-  census.packedPerGroup.resize(
-      (size_t) ((blockCount + DocsEnumMeta::L1_PERIOD - 1)
-                / DocsEnumMeta::L1_PERIOD),
-      0);
-
   uint32_t base = 0;
   int32_t fullBlocks = (int32_t) term.docs.size() / Postings::DOCS_BLOCK_SIZE;
   for (int32_t block = 0; block < fullBlocks; block++) {
@@ -144,7 +135,6 @@ BlockCensus recomputeBlockCensus(const RawTermSpec& term) {
                    * (uint32_t) Postings::DOCS_BLOCK_SIZE
                <= numWords * 64) {
       census.packed++;
-      census.packedPerGroup[(size_t) block / DocsEnumMeta::L1_PERIOD]++;
     } else {
       census.bitset++;
     }
@@ -161,6 +151,7 @@ struct IteratedStats {
 struct MetadataRunCodes {
   uint32_t docsSize = 0;
   uint32_t packedBlocks = 0;
+  uint32_t groupFrontiers = 0;
   uint32_t df = 0;
   uint32_t ttfCode = 0;
   uint32_t posOff = 0;
@@ -238,6 +229,7 @@ MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const De
 
   codes.docsSize = termsIS.readVint();
   codes.packedBlocks = termsIS.readVint();
+  if (FieldType::hasPositions(fieldInfo.flags)) codes.groupFrontiers = termsIS.readVint();
   codes.df = termsIS.readVint();
   if (FieldType::hasFreqs(fieldInfo.flags)) {
     codes.ttfCode = termsIS.readVint();
@@ -516,6 +508,7 @@ TEST_F(TermsDictTest, AllDefaultMetadataRunsPreservePulsedMultiBlockPostings) {
   MetadataRunCodes codes = readFirstBlockMetadataRunCodes(reader->rootReader(), fieldInfo);
   EXPECT_EQ(codes.docsSize, 0u);
   EXPECT_EQ(codes.packedBlocks, 0u);
+  EXPECT_EQ(codes.groupFrontiers, 0u);
   EXPECT_EQ(codes.df, 0u);
   EXPECT_EQ(codes.ttfCode, 0u);
   EXPECT_EQ(codes.posOff, 0u);
@@ -992,6 +985,7 @@ TEST_F(TermsDictTest, MixedMetadataRunsKeepNonUniformRowsExplicit) {
   EXPECT_EQ(codes.pulsedMaskCode, Postings::PULSED_MASK_ALL);
   EXPECT_EQ(codes.docsSize, 0u);
   EXPECT_EQ(codes.packedBlocks, 0u);
+  EXPECT_EQ(codes.groupFrontiers, 0u);
   EXPECT_EQ(codes.df, 0u);
   EXPECT_NE(codes.ttfCode, 0u);
   EXPECT_NE(codes.posOff, 0u);
@@ -1074,23 +1068,6 @@ TEST_F(TermsDictTest, PackedBlockCountsRoundTripAcrossIndexLevels) {
       int32_t expectedPacked = term.name == "pulse" ? 0 : census.packed;
       EXPECT_EQ(tenum.packedBlockCount(), expectedPacked) << term.name;
 
-      DocsOnlyEnum groupReader(tenum);
-      EXPECT_EQ(groupReader.packedBlockCount(), expectedPacked) << term.name;
-      DocsEnumMeta::GroupImpacts groups;
-      groupReader.readGroupImpacts(groups);
-      std::vector<int32_t> expectedGroups =
-          term.name == "pulse" ? std::vector<int32_t>{} : census.packedPerGroup;
-      EXPECT_EQ(groups.packedBlockCounts, expectedGroups) << term.name;
-
-      // The group bytes are asserted via readGroupImpacts above; the
-      // sequential cursor skips L1 headers without parsing them. Iterate to
-      // prove the header byte does not disturb postings iteration, and that
-      // the per-group counts sum to the term total.
-      int64_t groupSum = 0;
-      for (int32_t count : groups.packedBlockCounts) {
-        groupSum += count;
-      }
-      EXPECT_EQ(groupSum, expectedPacked) << term.name;
       DocsOnlyEnum docs(tenum);
       int32_t seen = 0;
       for (int32_t actual = docs.nextDoc(); actual != DocsEnumMeta::END;

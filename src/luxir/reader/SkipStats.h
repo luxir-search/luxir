@@ -55,9 +55,9 @@ struct SkipStats {
   static inline int64_t l0HeaderSteps = 0;
   // Direct jumps to sampled L0 headers within an L1 group.
   static inline int64_t l0CheckpointJumps = 0;
-  // L1 group headers walked in skipToBlock. The level2 decision metric: if this
-  // dominates on long-list queries, a coarser third level pays off.
+  // Group bodies entered at their checkpoint prefix by skipToBlock.
   static inline int64_t l1GroupSteps = 0;
+  static inline int64_t groupTableConsults = 0;
   // DocsEnum::advance() and advance-or-begin probe invocations (leapfrog /
   // impact-skip driver calls).
   static inline int64_t advanceCalls = 0;
@@ -448,6 +448,7 @@ struct SkipStats {
     l0HeaderSteps = 0;
     l0CheckpointJumps = 0;
     l1GroupSteps = 0;
+    groupTableConsults = 0;
     advanceCalls = 0;
     posSeeks = 0;
     conjRangeEvals = 0;
