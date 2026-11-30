@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/store/ReadAdvice.h"
-#include "luxir/reader/ReaderErrors.h"
 #include "luxir/reader/SegmentCore.h"
 #include "IndexWriter.h"
 #include "luxir/store/ReadRound.h"
@@ -209,21 +208,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       seg.liveDocs = segment.live_docs;
       seg.mergeRows = segment.merge_rows.value_or(segment.max_doc);
       seg.schema = SchemaBinding(segment.schema);
-      auto segmentKey = Postings::segmentKey(segId, seg.creatorEpoch);
-      if (seg.liveGen > 0 ? seg.liveDocs < 0 || seg.liveDocs >= nDocs : seg.liveDocs != nDocs) {
-        corruptSegment(segmentKey, std::format("manifest records {} live of {} rows at live generation {}",
-                                               seg.liveDocs, nDocs, seg.liveGen));
-      }
-      auto liveFileName = seg.liveGen > 0 ? Postings::getLiveDocsFileName(
-          segmentKey, seg.liveGen, seg.liveEpochFor(seg.liveGen, writerEpoch)) : std::string();
-      for (const auto& file : segment.files) {
-        FileDescriptor descriptor{std::string(file.name), file.size, file.xxh3};
-        if (seg.liveGen > 0 && file.name == liveFileName) seg.liveFile = std::move(descriptor);
-        else seg.baseFiles.push_back(std::move(descriptor));
-      }
-      if (seg.liveGen > 0 && (!seg.liveFile || seg.liveFile->size == 0)) {
-        corruptSegment(segmentKey, std::format("missing or zero-sized live docs descriptor for '{}'", liveFileName));
-      }
+      seg.liveFile = SegmentLive::splitFiles(segment, seg.baseFiles);
       seg.catalog = catalogRangeFromManifest(segment.catalog);
       seg.firstCommitTime = segment.commit_time;  // firstCommitTime is stored in the segment meta.
       seg.lastCommitTime = indexInfo.commit_time; // not stored in the segment meta, so use index meta.
