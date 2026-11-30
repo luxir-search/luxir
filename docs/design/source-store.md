@@ -281,8 +281,12 @@ resolution replaces the record instead (`IndexWriter::writeSourcePatches`):
    into the commit's file as well (a fold, read in file order and written in
    doc order so neighbouring docs join one run), down to `max_files`; they
    keep their versions. A map is rewritten whole, so a commit's cost grows
-   with the runs and versions of each segment it patches; per-commit override
-   files would make it proportional to the patches instead.
+   with the runs and versions of each segment it patches. The map stores runs
+   and versions as deltas (format 3: a run is usually its gap, count, file and
+   ordinal delta in four bytes, a version entry two to three), so a segment
+   whose every document was patched once has a map of about seven bytes per
+   document; per-commit override files would make the cost proportional to
+   the patches instead.
 3. Under `indexMutex`, the new map and file are attached to the segment
    (`SegInfo::patchedSourceMap`, `patchedSourceFiles`; `baseFiles` stays
    immutable), its `sourceGen` advances, and the same commit publishes them:

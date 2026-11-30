@@ -144,6 +144,37 @@ TEST(SourceMapRead, replaceSplitsRunsAndKeepsVersions) {
   EXPECT_THROW(SourceMap::read(dir, "s01.1__S02", 2), std::runtime_error);  // a version past maxDoc
 }
 
+// Every other doc of a 10,000-doc segment patched once, across five commit
+// files: the map round-trips and stays a few bytes per patched doc.
+TEST(SourceMapRead, scatteredPatchesRoundTripCompactly) {
+  RAMDir dir;
+  constexpr int32_t kDocs = 10000;
+  SourceMap map;
+  map.addRun(0, kDocs, map.fileIndex({"v01.1", (uint32_t)kDocs, 1 << 20}), 0);
+  std::vector<SourceReplacement> replaced;
+  for (int32_t doc = 0, n = 0; doc < kDocs; doc += 2, n++) {
+    uint32_t commit = (uint32_t)(n % 5);
+    uint32_t file = map.fileIndex({"v0" + std::to_string(2 + commit) + ".1", kDocs / 10, 1 << 16});
+    replaced.push_back({doc, file, (uint32_t)(n / 5), 1000 + commit});
+  }
+  map.replace(replaced);
+  std::vector<FileDescriptor> descriptors;
+  map.write(dir, "s01.1__S02", nullptr, &descriptors);
+  EXPECT_LT(descriptors.front().size, (uint64_t)(kDocs / 2) * 9);
+  auto read = SourceMap::read(dir, "s01.1__S02", kDocs);
+  ASSERT_EQ(map.files.size(), read.files.size());
+  ASSERT_EQ(map.runs.size(), read.runs.size());
+  for (size_t i = 0; i < map.runs.size(); i++) {
+    EXPECT_EQ(map.runs[i].docStart, read.runs[i].docStart);
+    EXPECT_EQ(map.runs[i].count, read.runs[i].count);
+    EXPECT_EQ(map.runs[i].file, read.runs[i].file);
+    EXPECT_EQ(map.runs[i].ordinal, read.runs[i].ordinal);
+  }
+  EXPECT_EQ(map.versions, read.versions);
+  EXPECT_EQ(1003u, read.version(6));
+  EXPECT_EQ(0u, read.version(7));
+}
+
 TEST(SourceMapRead, replaceKeepsRunsOrderedAcrossGaps) {
   SourceMap map;
   uint32_t base = map.fileIndex({"v01.1", 6, 100});

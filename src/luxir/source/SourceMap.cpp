@@ -17,7 +17,17 @@ namespace luxir {
 
 namespace {
 
-constexpr uint64_t kMapFormat = 2;
+// Format 3: header, u64 format, then LEB128 varints:
+//   n_files | n_runs | per file: name_len, name bytes, docs, bytes
+//   | per run: gap from the previous run's end, count, file,
+//     zigzag(ordinal - the end of the previous run of the same file)
+//   | n_versions | per version: doc gap (doc - previous doc - 1, the first
+//     against -1), zigzag(version - previous version, the first against 0)
+//   | u64 xxh3 of everything before it.
+// A patched document usually becomes a run of its own and a version entry,
+// so the deltas keep each to a few bytes, and a map rewritten per commit
+// stays a fraction of its records.
+constexpr uint64_t kMapFormat = 3;
 
 template <class T>
 T load(const char* p) {
@@ -25,6 +35,29 @@ T load(const char* p) {
   memcpy(&v, p, sizeof(T));
   return v;
 }
+
+void putVarint(std::string& out, uint64_t v) {
+  while (v >= 0x80) {
+    out.push_back((char)(v | 0x80));
+    v >>= 7;
+  }
+  out.push_back((char)v);
+}
+
+// False if truncated or longer than 10 bytes.
+bool getVarint(const char*& p, const char* end, uint64_t& out) {
+  out = 0;
+  for (int shift = 0; shift < 70; shift += 7) {
+    if (p == end) return false;
+    uint8_t byte = (uint8_t)*p++;
+    out |= (uint64_t)(byte & 0x7f) << shift;
+    if (!(byte & 0x80)) return true;
+  }
+  return false;
+}
+
+uint64_t zigzag(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
+int64_t unzigzag(uint64_t v) { return (int64_t)((v >> 1) ^ (0 - (v & 1))); }
 
 }  // namespace
 
@@ -168,24 +201,33 @@ void SourceMap::write(Directory& dir, const std::string& name, std::vector<std::
   std::string out(Postings::LUXIR_HEADER);
   auto put = [&](auto v) { out.append((const char*)&v, sizeof(v)); };
   put(kMapFormat);
-  put((uint32_t)files.size());
-  put((uint32_t)runs.size());
+  out.reserve(out.size() + 32 * files.size() + 6 * runs.size() + 5 * versions.size() + 16);
+  putVarint(out, files.size());
+  putVarint(out, runs.size());
   for (const auto& f : files) {
-    put((uint32_t)f.name.size());
+    putVarint(out, f.name.size());
     out.append(f.name);
-    put(f.docs);
-    put(f.bytes);
+    putVarint(out, f.docs);
+    putVarint(out, f.bytes);
   }
+  std::vector<uint32_t> fileEnds(files.size(), 0);
+  int64_t previousEnd = 0;
   for (const auto& run : runs) {
-    put((uint32_t)run.docStart);
-    put((uint32_t)run.count);
-    put(run.file);
-    put(run.ordinal);
+    putVarint(out, (uint64_t)(run.docStart - previousEnd));
+    putVarint(out, (uint64_t)run.count);
+    putVarint(out, run.file);
+    putVarint(out, zigzag((int64_t)run.ordinal - fileEnds[run.file]));
+    fileEnds[run.file] = run.ordinal + (uint32_t)run.count;
+    previousEnd = (int64_t)run.docStart + run.count;
   }
-  put((uint32_t)versions.size());
+  putVarint(out, versions.size());
+  int64_t previousDoc = -1;
+  uint64_t previousVersion = 0;
   for (const auto& [doc, version] : versions) {
-    put((uint32_t)doc);
-    put(version);
+    putVarint(out, (uint64_t)(doc - previousDoc - 1));
+    putVarint(out, zigzag((int64_t)(version - previousVersion)));
+    previousDoc = doc;
+    previousVersion = version;
   }
   put((uint64_t)XXH3_64bits(out.data(), out.size()));
 
@@ -212,49 +254,65 @@ SourceMap SourceMap::read(InputFile& file, const std::string& name, int32_t maxD
   OperationReadScope reads;
   auto view = reads.scope.pin(ReadPart::wholeFile(file, PartKind::CONTROL).whole());
   std::string_view data(view.data(), view.size());
-  constexpr size_t fixed = 8 + 8 + 4 + 4;
+  constexpr size_t fixed = 8 + 8;
   if (data.size() < fixed + 8 || data.substr(0, 8) != Postings::LUXIR_HEADER) throw bad("not a source map");
   if (load<uint64_t>(data.data() + data.size() - 8) != XXH3_64bits(data.data(), data.size() - 8)) {
     throw bad("checksum mismatch");
   }
   if (load<uint64_t>(data.data() + 8) != kMapFormat) throw bad("unsupported format");
-  uint32_t nFiles = load<uint32_t>(data.data() + 16);
-  uint32_t nRuns = load<uint32_t>(data.data() + 20);
   const char* p = data.data() + fixed;
   const char* end = data.data() + data.size() - 8;
+  auto next = [&](uint64_t limit, const char* what) {
+    uint64_t v;
+    if (!getVarint(p, end, v)) throw bad("truncated");
+    if (v > limit) throw bad(what);
+    return v;
+  };
+  // Every entry takes at least one byte per varint, which bounds the counts
+  // before anything is allocated for them.
+  uint64_t nFiles = next((uint64_t)(end - p) / 3, "file table size mismatch");
+  uint64_t nRuns = next((uint64_t)(end - p) / 4, "run table size mismatch");
   SourceMap map;
-  for (uint32_t i = 0; i < nFiles; i++) {
-    if (end - p < 4) throw bad("truncated");
-    uint32_t len = load<uint32_t>(p);
-    p += 4;
-    if ((size_t)(end - p) < (size_t)len + 12) throw bad("truncated");
-    SourceFileRef ref{std::string(p, len), load<uint32_t>(p + len), load<uint64_t>(p + len + 4)};
-    map.files.push_back(std::move(ref));
-    p += (size_t)len + 12;
+  map.files.reserve(nFiles);
+  for (uint64_t i = 0; i < nFiles; i++) {
+    uint64_t len = next((uint64_t)(end - p), "truncated");
+    std::string fileName(p, len);
+    p += len;
+    uint32_t docs = (uint32_t)next(UINT32_MAX, "inconsistent file");
+    uint64_t bytes = next(UINT64_MAX, "inconsistent file");
+    map.files.push_back({std::move(fileName), docs, bytes});
   }
-  if ((size_t)(end - p) < (size_t)nRuns * 16 + 4) throw bad("run table size mismatch");
+  map.runs.reserve(nRuns);
+  std::vector<uint32_t> fileEnds(nFiles, 0);
   int64_t previousEnd = 0;
-  for (uint32_t i = 0; i < nRuns; i++, p += 16) {
-    SourceRun run{(int32_t)load<uint32_t>(p), (int32_t)load<uint32_t>(p + 4), load<uint32_t>(p + 8), load<uint32_t>(p + 12)};
+  for (uint64_t i = 0; i < nRuns; i++) {
+    int64_t docStart = previousEnd + (int64_t)next((uint64_t)maxDoc, "inconsistent run");
+    int64_t count = (int64_t)next((uint64_t)maxDoc, "inconsistent run");
+    uint64_t file = next(nFiles ? nFiles - 1 : 0, "inconsistent run");
+    if (file >= nFiles) throw bad("inconsistent run");
+    int64_t ordinal = (int64_t)fileEnds[file] + unzigzag(next(UINT64_MAX, "inconsistent run"));
     // A run must also stay inside its file's records (64-bit, so the sum cannot wrap).
-    if (run.count <= 0 || run.docStart < 0 || run.docStart < previousEnd ||
-        (int64_t)run.docStart + run.count > maxDoc || run.file >= nFiles ||
-        (uint64_t)run.ordinal + (uint64_t)run.count > map.files[run.file].docs) {
+    if (count <= 0 || ordinal < 0 || ordinal > UINT32_MAX || docStart + count > maxDoc ||
+        (uint64_t)ordinal + (uint64_t)count > map.files[file].docs) {
       throw bad("inconsistent run");
     }
-    previousEnd = (int64_t)run.docStart + run.count;
-    map.runs.push_back(run);
+    map.runs.push_back({(int32_t)docStart, (int32_t)count, (uint32_t)file, (uint32_t)ordinal});
+    fileEnds[file] = (uint32_t)(ordinal + count);
+    previousEnd = docStart + count;
   }
-  uint32_t nVersions = load<uint32_t>(p);
-  p += 4;
-  if ((size_t)(end - p) != (size_t)nVersions * 12) throw bad("version table size mismatch");
-  for (uint32_t i = 0; i < nVersions; i++, p += 12) {
-    int32_t doc = (int32_t)load<uint32_t>(p);
-    if (doc < 0 || doc >= maxDoc || (!map.versions.empty() && doc <= map.versions.back().first)) {
-      throw bad("inconsistent version");
-    }
-    map.versions.emplace_back(doc, load<uint64_t>(p + 4));
+  uint64_t nVersions = next((uint64_t)(end - p) / 2, "version table size mismatch");
+  map.versions.reserve(nVersions);
+  int64_t previousDoc = -1;
+  uint64_t previousVersion = 0;
+  for (uint64_t i = 0; i < nVersions; i++) {
+    int64_t doc = previousDoc + 1 + (int64_t)next((uint64_t)maxDoc, "inconsistent version");
+    if (doc >= maxDoc) throw bad("inconsistent version");
+    uint64_t version = previousVersion + (uint64_t)unzigzag(next(UINT64_MAX, "inconsistent version"));
+    map.versions.emplace_back((int32_t)doc, version);
+    previousDoc = doc;
+    previousVersion = version;
   }
+  if (p != end) throw bad("trailing bytes");
   return map;
 }
 
