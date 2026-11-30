@@ -17,10 +17,12 @@ namespace luxir {
 // them. Norms and positions are wanted if the index can supply them.
 class ReadDeclarer {
   bool complete = true;
+  const Query::PlanningContext* rootPlanning = nullptr; // Identity of the mask's row space.
+  SegmentSet rootSegments; // An unpruned nested root replaces, rather than inherits, the outer mask.
 
 protected:
   virtual void record(Query::PlanningContext&, std::string_view,
-                      std::optional<std::string_view>, uint8_t) {}
+                      std::optional<std::string_view>, uint8_t, SegmentSet) {}
 
 public:
   virtual ~ReadDeclarer() = default;
@@ -37,6 +39,9 @@ public:
   // The op has no projection for any of its weights.
   virtual void undeclaredOwner() { complete = false; }
   bool fullyDeclared() const noexcept { return complete; }
+  bool hasSegmentRestriction(const Query::PlanningContext& planning) const noexcept {
+    return rootPlanning == &planning && !rootSegments.all();
+  }
 };
 
 // Test bookkeeping is separate from the view's union of wanted products.
@@ -49,8 +54,7 @@ class ReadVerification final : public ReadDeclarer {
 public:
   using Lookup = std::tuple<const Query::PlanningContext*, std::string_view,
                             std::optional<std::string_view>>;
-  struct Demand {
-    uint8_t products = 0;
+  struct Demand : ReadDemand {
     bool lookedUp = false;
 
     // For fixtures with independently known product needs, not the lookup oracle.
@@ -98,7 +102,7 @@ private:
   }
   [[noreturn]] void fail(std::string message);
   void record(Query::PlanningContext&, std::string_view,
-              std::optional<std::string_view>, uint8_t) override;
+              std::optional<std::string_view>, uint8_t, SegmentSet) override;
 
 public:
   explicit ReadVerification(bool aggregate = true);
@@ -127,9 +131,11 @@ public:
   }
   const Counts& countsFor(QueryKind kind) const { return counts[(size_t)kind]; }
 
-  // Root scopes do not nest. Built-in root weights enter children through buildWeight().
+  // Independent roots exchange verification state, including inside another root.
   class RootScope {
     ReadVerification* verification;
+    Demands* previousReading = nullptr;
+    std::optional<QueryKind> previousExempt;
   public:
     RootScope(const Query& query, const Query::PlanningContext& planning,
               int32_t flags, float multiplier, bool empty);
@@ -138,7 +144,7 @@ public:
 
   Query::Weight* buildChild(Query& query, Query::Context& context, int32_t flags, float multiplier);
   void check(const Query::PlanningContext& planning, std::string_view field,
-             std::optional<std::string_view> term);
+             std::optional<std::string_view> term, uint8_t products, SegmentSet segments);
 };
 
 } // namespace luxir

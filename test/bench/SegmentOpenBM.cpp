@@ -24,6 +24,10 @@
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/PosEnum.h"
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/CombinedFieldQuery.h"
+#include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/query/PhraseQuery.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/ReaderManager.h"
@@ -95,12 +99,12 @@ public:
 };
 
 void addSegments(CollectionHelper& helper, int segments, int docsPerSegment, int fields,
-                 bool nested = false, int id = 0) {
+                 bool nested = false, int id = 0, std::string_view prefix = "needle") {
   for (int seg = 0; seg < segments; ++seg) {
     CollectionHelper::UpdateBuilder update;
     for (int doc = 0; doc < docsPerSegment; ++doc, ++id) {
       auto number = std::to_string(id);
-      auto text = "needle term" + number;
+      auto text = std::string(prefix) + " term" + number;
       std::string json = "{\"id\":\"" + number + '"';
       for (int field = 0; field < fields; ++field) {
         json += ",\"field" + std::to_string(field);
@@ -318,6 +322,61 @@ void BM_ExactTermRead(benchmark::State& state) {
       (double)(benchmarkReads.ledgerCreations() - ledgers), benchmark::Counter::kAvgIterations);
 #endif
 }
+
+// Times weight/pool cleanup; instruction counts also include read-scope cleanup.
+void BM_ExactWeight(benchmark::State& state, int mode) {
+  TestReadScope reads;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  int docsPerSegment = unit_tests ? 128 : 4096;
+  ASSERT_NO_FATAL_FAILURE(addSegments(helper, 2, docsPerSegment, 3, false, 0, "needle neighbor"));
+  auto writer = helper.getIndexWriter();
+  BenchmarkReadIndex benchmarkReads(*writer);
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
+  TermQuery term("field0_w", "needle");
+  std::string_view words[] = {"needle", "neighbor"};
+  int32_t positions[] = {0, 1};
+  PhraseQuery phrase("field0_w", words, positions);
+  NumericPredicateQuery first("field1_i", 0, docsPerSegment - 1);
+  Query* termClauses[] = {&term};
+  Query* phraseClauses[] = {&phrase};
+  Query* filters[] = {&first};
+  BooleanQuery filteredTerm(termClauses, {}, {}, filters), filteredPhrase(phraseClauses, {}, {}, filters);
+  std::string_view fields[] = {"field0_w", "field2_w"};
+  float weights[] = {1, 1};
+  CombinedFieldQuery::Term terms[] = {{0, "needle"}, {1, "needle"}};
+  CombinedFieldQuery combined(fields, weights, terms);
+  Query* queries[] = {&term, &term, &phrase, &filteredTerm, &filteredPhrase, &combined, &combined};
+  int flags = mode == 1 || mode == 6 ? 0 : Query::NEED_SCORES;
+  InstructionCounter instructions;
+  for (auto _ : state) {
+    BenchmarkReadRequest request;
+    BenchTimer timer(state);
+    {
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      auto& query = *queries[mode];
+      query.validateLogical(context.planningContext());
+      auto* weight = context.createRootWeight(query, flags);
+      for (auto& segment : reader->segments()) {
+        auto* scorer = weight->createScorer(pool, segment);
+        if (scorer && scorer->next() != PostingsReader::END && flags) benchmark::DoNotOptimize(scorer->score());
+      }
+      benchmark::DoNotOptimize(weight);
+    }
+    timer.stop();
+  }
+  instructions.finish(state);
+}
+
+BENCHMARK_CAPTURE(BM_ExactWeight, term_score, 0)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, term_filter, 1)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, phrase_score, 2)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, term_pruned, 3)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, phrase_pruned, 4)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, combined_score, 5)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, combined_filter, 6)->UseManualTime();
 
 BENCHMARK(BM_SegmentOpen)
     ->ArgNames({"segments", "fields", "nested", "fs"})

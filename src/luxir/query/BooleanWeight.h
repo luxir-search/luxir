@@ -7914,15 +7914,14 @@ class BooleanQuery::Weight final : public Query::Weight {
   }
 
   // Returns a span of Weights, corresponding to the given span of Queries. Some weights can be null.
-  std::span<Query::Weight*> createWeights(luxir::MemPool& targetPool, Context& context,
-                                          std::span<Query*> queries, int32_t flags,
-                                          float multiplier) {
+  std::span<Query::Weight*> createWeights(luxir::MemPool& targetPool,
+                                          std::span<Query*> queries, auto&& build) {
     if (queries.size() == 0) {
       return {};
     }
     auto weights = targetPool.make_arr<Query::Weight*>(queries.size());
     for (size_t i = 0; i < queries.size(); ++i) {
-      weights[i] = queries[i]->buildWeight(context, flags, multiplier);
+      weights[i] = build(*queries[i]);
     }
     return {weights, queries.size()};
   }
@@ -12913,16 +12912,26 @@ public:
     // "+a b" count-only requests to the single-clause count shortcut.
     // minShouldMatch >= 1 makes the optional group a membership constraint
     // even under a mandatory clause, so it must be kept.
-    optionalWeights = createWeights(context.pool, context, query.optionalForWeight(flags), flags, multiplier);
+    optionalWeights = createWeights(context.pool, query.optionalForWeight(flags), [&](Query& child) {
+      return child.buildWeight(context, flags, multiplier);
+    });
     uniformConstantCandidate = !optionalWeights.empty()
         && std::all_of(
             optionalWeights.begin(), optionalWeights.end(),
             [](Query::Weight* weight) {
               return weight->isConstantScoring();
             });
-    prohibitedWeights = createWeights(
-        context.pool, context, prohibitedClauses,
-        exclusionWeightFlags(flags), 1.0f);
+    // Preparation can consume these domains throughout the view, independently of the outer root.
+    bool independentFilters = (!prohibitedClauses.empty() || !filterClauses.empty())
+        && owner.mayRequirePreparation() && context.hasSegmentRestriction();
+    auto buildFilter = [&](Query& child, int32_t childFlags) {
+      return independentFilters
+          ? context.createRootWeight(child, childFlags)
+          : child.buildWeight(context, childFlags);
+    };
+    prohibitedWeights = createWeights(context.pool, prohibitedClauses, [&](Query& child) {
+      return buildFilter(child, exclusionWeightFlags(flags));
+    });
     auto* filterCache = context.topReader.filterCache();
     prohibitedCacheEnabled = !QueryPrep::disableProhibitedCacheForTests
         && filterCache != nullptr && filterCache->enabled();
@@ -12955,6 +12964,8 @@ public:
             || verificationWork == Query::VerificationWork::PARTIAL;
         bool anyRouted = false;
         for (auto& segment : context.topReader.segments()) {
+          // Suppliers can materialize and publish filters; routing consumes the child's bound streams.
+          if (independentFilters ? prohibitedWeight->provenEmpty(segment) : !context.consumesSegment(segment)) continue;
           auto savepoint = routePool.getSavePoint();
           Query::ScorerSupplier* supplier = nullptr;
           bool supplierBuilt = false;
@@ -12998,8 +13009,9 @@ public:
         }
       }
     }
-    filterWeights = createWeights(context.pool, context, filterClauses,
-                                  filterWeightFlags(flags), 1.0f);
+    filterWeights = createWeights(context.pool, filterClauses, [&](Query& child) {
+      return buildFilter(child, filterWeightFlags(flags));
+    });
     if (!filterClauses.empty()) {
       filterUses = context.pool.make_span<FilterCache::Use*>(filterClauses.size());
       for (size_t i = 0; i < filterClauses.size(); i++) {
@@ -13310,7 +13322,7 @@ public:
                         uniformConstantCandidate, executionMode, scorePolicy);
   }
 
-  int64_t sparseFilteredTopKCost(
+  int64_t sparseFilteredTopKCostImpl(
       MemPool& targetPool, IndexReader::Segment& segment) override {
     if (!sparseFilteredTopKEligible) {
       return -1;

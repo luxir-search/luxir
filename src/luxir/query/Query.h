@@ -1556,6 +1556,7 @@ public:
     google::protobuf::Arena& allocationArena;
     // Bound once to the request view or to private standalone storage.
     TermFactsCache& termFacts;
+    SegmentSet consumerSegments; // Serial root construction only; a new Context starts unrestricted.
 
     static TermFactsCache& bindTermFacts(google::protobuf::Arena& arena, PlanningContext& planning) {
       if (auto* cache = planning.sharedTermFacts) {
@@ -1627,6 +1628,10 @@ public:
     Weight* createRootWeight(Query& query, int32_t flags, float multiplier = 1.0f);
 
     PlanningContext& planningContext() const noexcept { return planning; }
+    bool hasSegmentRestriction() const noexcept { return !consumerSegments.all(); }
+    bool consumesSegment(const IndexReader::Segment& segment) const noexcept {
+      return consumerSegments.test((size_t)segment.ord);
+    }
 
     MultiTermBudget& multiTermBudget() const noexcept {
       return *limits.multiTermBudget;
@@ -1682,18 +1687,18 @@ public:
       return termFacts.getCachedFieldInfo(field);
     }
 
-    CachedTermInfo* getCachedTerminfo(CachedFieldInfo& field, std::string_view term) {
+    CachedTermInfo* getCachedTerminfo(CachedFieldInfo& field, std::string_view term, uint8_t products) {
       assertTermPlanning();
 #ifndef NDEBUG
-      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term);
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, products);
 #endif
-      return termFacts.getCachedTerminfo(field, term);
+      return termFacts.getCachedTerminfo(field, term, products, consumerSegments);
     }
 
     bool lookupTermStats(CachedFieldInfo& field, std::string_view term, Similarity::TermStats& result) {
       assertTermPlanning();
 #ifndef NDEBUG
-      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term);
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, TERM_STATS);
 #endif
       return termFacts.lookupTermStats(field, term, result);
     }
@@ -1706,8 +1711,16 @@ public:
       return false;
     }
 
+    void bindFieldNorms(CachedFieldInfo& field) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), std::nullopt, FIELD_NORMS);
+#endif
+      termFacts.bindFieldNorms(field, consumerSegments);
+    }
+
   private:
-    void checkRead(std::string_view field, std::optional<std::string_view> term);
+    void checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0);
   };
 
   // A weight is created by a query for execution over a specific index
@@ -1898,9 +1911,13 @@ public:
 
     /// A-priori cost of the folded filter clause for a scored query that may
     /// profitably abandon top-k pruning, or -1 when this weight's shape is not
-    /// eligible. Implementations must inspect suppliers only: this planner hook
-    /// runs before request execution and must not populate filter caches.
-    virtual int64_t sparseFilteredTopKCost(
+    /// eligible. Supplier construction can materialize filters, so this probe
+    /// must honor membership just like scorerSupplier and countShortcut.
+    int64_t sparseFilteredTopKCost(MemPool& target, IndexReader::Segment& segment) {
+      return provenEmpty(segment) ? 0 : sparseFilteredTopKCostImpl(target, segment);
+    }
+
+    virtual int64_t sparseFilteredTopKCostImpl(
         MemPool& target, IndexReader::Segment& segment) {
       unused(target, segment);
       return -1;

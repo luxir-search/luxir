@@ -38,6 +38,7 @@ uint64_t TermsEnum::setSmallDictionaryBytesForTests(uint64_t bytes) {
 std::optional<TermsEnum::PostingsFacts> TermsEnum::lookupExact(
     std::string_view target, ReadScope& scope, MemPool& pool) {
   if (!termData) return std::nullopt;
+  skipCount(SkipStats::termDictionarySeeks);
   std::array<SegmentCore::TypedSlice, 2> routing;
   size_t index = 0;
   routingParts([&](auto part, auto kind) { routing[index++] = {part, kind}; });

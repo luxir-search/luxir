@@ -1,14 +1,28 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
+#include "test/QueryBuild.h"
+#include "test/SchemaBuilder.h"
 #include "test/RawTermField.h"
 #include "test/StrictStorage.h"
 #include "test/ReadSources.h"
 #include "test/TestReadScope.h"
 #include "luxir/query/TermFactsCache.h"
 #include "luxir/query/QueryPruning.h"
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/CombinedFieldQuery.h"
+#include "luxir/query/ConstantScoreQuery.h"
+#include "luxir/query/ForcePrepareQuery.h"
+#include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/query/PhraseQuery.h"
+#include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermQuery.h"
+#include "luxir/reader/NormsReader.h"
 #include "luxir/reader/PosEnum.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/store/FileIOException.h"
+#include "luxir/util/ApiError.h"
 #include "test/CacheTestUtils.h"
 #include <future>
 
@@ -62,6 +76,41 @@ void checkDocs(const TermsEnum::PostingsState& state, const RawTermSpec& expecte
     }
   }
   EXPECT_EQ(DocsEnumMeta::END, docs.nextDoc());
+}
+
+// Open the real committed catalog through either cache, without reusing resident cores.
+class CachedIndex {
+public:
+  StrictDirectory dir;
+  IndexReader reader;
+
+private:
+  static auto snapshot(CollectionHelper& collection) {
+    auto result = *collection.getIndexWriter()->snapshots.snapshot();
+    result.openCores.clear();
+    return result;
+  }
+public:
+  CachedIndex(CollectionHelper& collection, std::shared_ptr<StrictStorageCounters> counts,
+              std::shared_ptr<FilterCache> filterCache = nullptr)
+      : dir(std::shared_ptr<Directory>(collection.getIndexWriter(), &collection.getIndexWriter()->dir),
+            counts, StrictWholeFiles::DENY), reader(dir, snapshot(collection), nullptr, std::move(filterCache)) {}
+};
+
+bool asked(const StrictStorageCounters& counts, SegmentCore& core, field_parts::Slice slice) {
+  return slice.bytes && counts.fileStats(Postings::getIndexFileName(core.segmentName(), slice.location.filenum()))
+      .parts.contains({slice.location.offset(), slice.bytes});
+}
+
+void indexRoutingTerms(CollectionHelper& collection) {
+  collection.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(collection.indexAll({flatdoc("id", std::format("{}a", i), "body_w", "a b", "price_i", (int64_t)i),
+                                     flatdoc("id", std::format("{}b", i), "body_w", "a", "price_i", (int64_t)i),
+                                     flatdoc("id", std::format("{}c", i), "body_w", "b", "price_i", (int64_t)i),
+                                     flatdoc("id", std::format("{}d", i), "body_w", "c", "price_i", (int64_t)i)},
+                                    UpdateMessage::COMMIT).success);
+  }
 }
 
 TEST_P(StagedTermLookupTest, ColdAndWarmCodecParityAcrossPartialBlocksAndRunSplits) {
@@ -224,7 +273,7 @@ TEST_P(StagedTermLookupTest, StatsDocsPositionsUpgradeWithoutReseekingOrDoubleCo
   MemPool pool;
   TermFactsCache cache(pool, reader);
   auto* field = cache.getCachedFieldInfo("body_w");
-  ASSERT_TRUE(field && field->staged);
+  ASSERT_TRUE(field && field->staged());
   auto* stats = cache.getCachedTerminfo(*field, "alpha", TERM_STATS);
   ASSERT_TRUE(stats);
   EXPECT_EQ(2, stats->termStats.docFreq);
@@ -232,12 +281,16 @@ TEST_P(StagedTermLookupTest, StatsDocsPositionsUpgradeWithoutReseekingOrDoubleCo
   for (size_t i = 0; i < reader.segments().size(); ++i) {
     EXPECT_EQ(TERM_STATS, stats->available(i));
     EXPECT_EQ(nullptr, stats->postingsStates[i]);
+    EXPECT_NE(nullptr, stats->statsState(i));
+    EXPECT_THROW(stats->useDocsEnum<DocsEnumTier::DOCS>(pool, reader.segments()[i]), ApiError);
+    EXPECT_THROW(stats->useDocsEnum<DocsEnumTier::POSITIONS>(pool, reader.segments()[i]), ApiError);
   }
   auto* docs = cache.getCachedTerminfo(*field, "alpha", TERM_DOCS);
   ASSERT_EQ(stats, docs);
   auto* state = docs->postingsStates[0];
   ASSERT_NE(nullptr, state);
   EXPECT_EQ(TERM_STATS | TERM_DOCS, docs->available(0));
+  EXPECT_THROW(docs->useDocsEnum<DocsEnumTier::POSITIONS>(pool, reader.segments()[0]), ApiError);
   auto pins = counts->totalChecks();
   auto* phrase = cache.getCachedTerminfo(*field, "alpha", TERM_DOCS | TERM_POSITIONS);
   ASSERT_EQ(docs, phrase);
@@ -249,7 +302,7 @@ TEST_P(StagedTermLookupTest, StatsDocsPositionsUpgradeWithoutReseekingOrDoubleCo
   EXPECT_EQ(2, totals.docFreq);
   EXPECT_EQ(3, totals.totalTermFreq);
   auto checks = counts->totalChecks();
-  EXPECT_EQ(nullptr, cache.getCachedTerminfo(*field, "zzzz"));
+  EXPECT_EQ(nullptr, cache.getCachedTerminfo(*field, "zzzz", TERM_STATS | TERM_DOCS | TERM_POSITIONS));
   EXPECT_EQ(checks, counts->totalChecks()); // Catalog absence before constructing a cursor or reading routing.
 }
 
@@ -268,10 +321,10 @@ TEST_P(StagedTermLookupTest, FailedBindingKeepsFoundFactsAndCanRetry) {
   auto* stats = cache.getCachedTerminfo(*field, "alpha", TERM_STATS);
   ASSERT_TRUE(stats);
   counts->failNextRounds(1);
-  EXPECT_THROW(cache.getCachedTerminfo(*field, "alpha"), FileIOException);
-  EXPECT_EQ(CachedTermInfo::SegmentFacts::Status::FOUND, stats->segments[0].status);
+  EXPECT_THROW(cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | TERM_POSITIONS), FileIOException);
+  EXPECT_EQ(CachedTermInfo::SegmentFacts::Status::FOUND, stats->cold->segments[0].status);
   EXPECT_EQ(TERM_STATS, stats->available(0));
-  EXPECT_EQ(stats, cache.getCachedTerminfo(*field, "alpha"));
+  EXPECT_EQ(stats, cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | TERM_POSITIONS));
   EXPECT_EQ(1, stats->termStats.docFreq);
   EXPECT_EQ(2, stats->termStats.totalTermFreq);
 }
@@ -297,12 +350,12 @@ TEST_P(StagedTermLookupTest, AChildViewSkipsSegmentsWithoutItsRowSpace) {
   TermFactsCache cache(pool, *reader);
   auto* field = cache.getCachedFieldInfo("child_nested.body_w");
   ASSERT_NE(nullptr, field);
-  auto* term = cache.getCachedTerminfo(*field, "alpha");
+  auto* term = cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | TERM_POSITIONS);
   ASSERT_NE(nullptr, term);
   EXPECT_EQ(1, term->termStats.docFreq);
   EXPECT_EQ(2, term->termStats.totalTermFreq);
   int absent = 0;
-  for (const auto& segment : term->segments) absent += segment.status == CachedTermInfo::SegmentFacts::Status::ABSENT;
+  for (const auto& segment : term->cold->segments) absent += segment.status == CachedTermInfo::SegmentFacts::Status::ABSENT;
   EXPECT_EQ(1, absent);
 }
 
@@ -403,6 +456,481 @@ TEST_P(StagedTermLookupTest, SourceFailureDrainsAndTheNextDemandRetries) {
     checkDocs(facts->pinPostings(*core, reads.scope, true, true), terms[500]);
   }, false));
   for (const auto& [name, source] : sources->gates) EXPECT_TRUE(source->pending().empty());
+}
+
+TEST_P(StagedTermLookupTest, RootMasksUpgradeOnlyConsumerStreamsAndKeepViewStats) {
+  CollectionHelper collection;
+  collection.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(collection.indexAll({flatdoc("id", std::format("{}a", i), "body_w", "alpha alpha beta", "price_i", (int64_t)i),
+                                     flatdoc("id", std::format("{}b", i), "body_w", "alpha alpha beta", "price_i", (int64_t)i)},
+                                    UpdateMessage::COMMIT).success);
+  }
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  ASSERT_EQ(3u, index.reader.segments().size());
+  TestReadScope reads;
+  MemPool pool;
+  google::protobuf::Arena arena;
+  Query::PlanningContext planning(pool, index.reader);
+  std::optional<TermFactsCache> facts;
+  planning.sharedTermFacts = &facts;
+  auto& context = *Query::Context::create(&arena, planning);
+  TermQuery term("body_w", "alpha");
+  std::string_view words[] = {"alpha", "beta"};
+  int32_t offsets[] = {0, 1};
+  PhraseQuery phrase("body_w", words, offsets);
+  NumericPredicateQuery first("price_i", 0, 0), last("price_i", 2, 2);
+  Query* required[] = {&term};
+  Query* phraseRequired[] = {&phrase};
+  Query* firstFilter[] = {&first};
+  Query* lastFilter[] = {&last};
+  BooleanQuery a(required, {}, {}, firstFilter), b(phraseRequired, {}, {}, lastFilter);
+  a.validateLogical(planning); b.validateLogical(planning);
+  ReadDeclarer declarations;
+  declarations.root(a, planning, Query::NEED_SCORES);
+  declarations.root(b, planning, Query::NEED_SCORES);
+  auto* field = facts->getCachedFieldInfo("body_w");
+  auto& demand = *field->termInfos.at("alpha").cold->requested;
+  EXPECT_TRUE(demand.docs.test(0)); EXPECT_FALSE(demand.docs.test(1)); EXPECT_TRUE(demand.docs.test(2));
+  EXPECT_FALSE(demand.positions.test(0)); EXPECT_FALSE(demand.positions.test(1)); EXPECT_TRUE(demand.positions.test(2));
+  context.createRootWeight(a, Query::NEED_SCORES);
+  auto& alpha = field->termInfos.at("alpha");
+  EXPECT_EQ(6, alpha.termStats.docFreq);
+  EXPECT_EQ(12, alpha.termStats.totalTermFreq);
+  auto* state = alpha.postingsStates[0];
+  ASSERT_NE(nullptr, state);
+  for (size_t i = 0; i < 3; ++i) {
+    auto& core = index.reader.segments()[i].postingsReader().core();
+    EXPECT_EQ(i == 0, asked(*counts, core, alpha.cold->segments[i].facts.docs));
+    EXPECT_FALSE(asked(*counts, core, alpha.cold->segments[i].facts.positions));
+    EXPECT_EQ(i == 0, asked(*counts, core, field->segInfos.at(i)->normsValues(2)));
+  }
+  // Root construction restored the standalone context's unrestricted binding.
+  auto* beta = context.getCachedTerminfo(*field, "beta", TERM_STATS | TERM_DOCS);
+  for (size_t i = 0; i < 3; ++i) EXPECT_EQ(TERM_STATS | TERM_DOCS, beta->available(i));
+  context.createRootWeight(b, Query::NEED_SCORES);
+  EXPECT_EQ(state, alpha.postingsStates[0]);
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, alpha.available(0));
+  EXPECT_EQ(TERM_STATS, alpha.available(1));
+  EXPECT_EQ(TERM_STATS | TERM_DOCS | TERM_POSITIONS, alpha.available(2));
+  EXPECT_EQ(nullptr, alpha.postingsStates[1]);
+  EXPECT_EQ(2, alpha.docFreq(1));
+  EXPECT_NE(nullptr, alpha.statsState(1));
+  // A later unrestricted phrase upgrades positions at 0 and both streams at 1.
+  phrase.validateLogical(planning);
+  declarations.root(phrase, planning, 0);
+  context.createRootWeight(phrase, 0);
+  EXPECT_EQ(state, alpha.postingsStates[0]);
+  for (size_t i = 0; i < 3; ++i) EXPECT_EQ(TERM_STATS | TERM_DOCS | TERM_POSITIONS, alpha.available(i));
+  auto checks = counts->totalChecks();
+  Similarity::TermStats stats;
+  EXPECT_TRUE(facts->lookupTermStats(*field, "alpha", stats));
+  EXPECT_EQ(6, stats.docFreq); EXPECT_EQ(12, stats.totalTermFreq);
+  context.createRootWeight(a, Query::NEED_SCORES);
+  EXPECT_EQ(checks, counts->totalChecks());
+}
+
+TEST_P(StagedTermLookupTest, ProhibitedRoutingCannotPublishOutsideItsConsumerMask) {
+  auto previous = std::exchange(StrictStorageCounters::productionEngine, GetParam());
+  auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = previous; });
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"strict"};
+  LuxirNode node(config);
+  CollectionHelper collection(node);
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  collection.getIndexWriter()->snapshots.readers.filterCache = cache;
+  ASSERT_NO_FATAL_FAILURE(indexRoutingTerms(collection));
+  auto reader = collection.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  {
+    auto req = localReq(collection.getSearchEngine());
+    auto excluded = qb::boolean(req->mr, {qb::match(req->mr, "body_w", "a")}, {}, {},
+                                {qb::match(req->mr, "body_w", "b")});
+    req->topDocs().countLimit().limit(10).rawQuery() = qb::boolean(req->mr,
+        {qb::range(req->mr, "price_i", qb::valI64(req->mr, 0), nullptr, qb::valI64(req->mr, 0), nullptr)},
+        {}, {excluded});
+    req->execute(1);
+    EXPECT_OK(req);
+    EXPECT_EQ(3, req->getMatchCount());
+  }
+  EXPECT_GT(cache->counters().builds, 0u);
+  TermQuery b("body_w", "b");
+  FilterKeyContext keys{.schemaGen = collection.collection().getSchema()->gen_, .timeZone = {}};
+  {
+    MemPool pool;
+    Query::Context context(pool, *reader, {}, nullptr, keys);
+    auto* use = context.getFilterUse(b);
+    ASSERT_NE(nullptr, use);
+    auto first = use->look(0);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(2, first->card());
+    EXPECT_FALSE(use->look(1));
+  }
+  {
+    auto req = localReq(collection.getSearchEngine());
+    req->topDocs().countLimit().limit(10).rawQuery() = qb::boolean(req->mr, {}, {}, {},
+        {qb::match(req->mr, "body_w", "b"),
+         qb::range(req->mr, "price_i", qb::valI64(req->mr, 1), nullptr, qb::valI64(req->mr, 1), nullptr)});
+    req->execute(1);
+    EXPECT_OK(req);
+    EXPECT_EQ(2, req->getMatchCount());
+  }
+  MemPool pool;
+  Query::Context context(pool, *reader, {}, nullptr, keys);
+  auto second = context.getFilterUse(b)->look(1);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(2, second->card());
+  EXPECT_TRUE(second->docSet()->get(0)); EXPECT_FALSE(second->docSet()->get(1));
+  EXPECT_TRUE(second->docSet()->get(2)); EXPECT_FALSE(second->docSet()->get(3));
+}
+
+TEST_P(StagedTermLookupTest, SparseCostHonorsTheRootAndUnboundMaterializationCannotPublish) {
+  CollectionHelper collection;
+  ASSERT_NO_FATAL_FAILURE(indexRoutingTerms(collection));
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  CachedIndex index(collection, counters(), cache);
+  cache->onReaderPublished(index.reader);
+  TestReadScope reads;
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  TermQuery a("body_w", "a"), b("body_w", "b");
+  NumericPredicateQuery first("price_i", 0, 0);
+  Query* required[] = {&a};
+  Query* innerFilters[] = {&b};
+  BooleanQuery inner({}, required, {}, innerFilters, 1); // minShouldMatch preserves the nested supplier boundary.
+  Query* filters[] = {&inner, &first};
+  BooleanQuery query(required, {}, {}, filters);
+  query.validateLogical(context.planningContext());
+  ASSERT_FALSE(query.mayRequirePreparation());
+  auto* weight = context.createRootWeight(query, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto& excluded = index.reader.segments()[1];
+  EXPECT_TRUE(weight->provenEmpty(excluded));
+  EXPECT_EQ(0, weight->sparseFilteredTopKCost(pool, excluded));
+  auto* use = context.getFilterUse(b);
+  ASSERT_NE(nullptr, use);
+  EXPECT_FALSE(use->look(1));
+  // Deliberately bypass the root entry to prove an unbound child cannot publish an empty filter.
+  auto before = cache->counters();
+  try {
+    weight->sparseFilteredTopKCostImpl(pool, excluded);
+    FAIL() << "unbound filter materialization succeeded";
+  } catch (const ApiError& e) {
+    EXPECT_EQ(ErrorKind::INTERNAL, classifyException(e, ErrorKind::INVALID_REQUEST).kind);
+    EXPECT_EQ("unbound_term_stream", e.code);
+  }
+  EXPECT_GT(cache->counters().buildAttempts, before.buildAttempts);
+  EXPECT_EQ(before.builds, cache->counters().builds);
+  EXPECT_FALSE(use->look(1));
+  auto probe = use->probe(1);
+  EXPECT_EQ(FilterCache::Probe::Kind::BUILD, probe.kind()); // The failed materialization abandoned its claim.
+}
+
+TEST_P(StagedTermLookupTest, LateMissingPhraseTermLeavesEarlierFactsReusable) {
+  CollectionHelper collection;
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha beta zebra"),
+                                   flatdoc("id", "b", "body_w", "alpha beta zebra")}, UpdateMessage::COMMIT).success);
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  TestReadScope reads;
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  std::string_view words[] = {"alpha", "middle"};
+  int32_t offsets[] = {0, 1};
+  PhraseQuery phrase("body_w", words, offsets);
+  phrase.validateLogical(context.planningContext());
+  auto* weight = context.createRootWeight(phrase, Query::NEED_SCORES);
+  EXPECT_EQ(nullptr, weight->createScorer(pool, index.reader.segments()[0]));
+  auto checks = counts->totalChecks();
+  TermQuery term("body_w", "alpha");
+  term.validateLogical(context.planningContext());
+  weight = context.createRootWeight(term, Query::NEED_SCORES);
+  EXPECT_EQ(checks, counts->totalChecks());
+  auto* scorer = weight->createScorer(pool, index.reader.segments()[0]);
+  ASSERT_NE(nullptr, scorer);
+  EXPECT_EQ(0, scorer->next()); EXPECT_GT(scorer->score(), 0);
+}
+
+TEST_P(StagedTermLookupTest, MaskAndPositionUpgradesSurviveDictionaryReclamation) {
+  CollectionHelper collection;
+  auto terms = rawTerms(1025, true);
+  std::string text;
+  for (const auto& term : terms) { text += term.name; text += ' '; }
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(collection.indexAll({flatdoc("id", std::format("{}a", i), "body_w", text),
+                                     flatdoc("id", std::format("{}b", i), "body_w", text)}, UpdateMessage::COMMIT).success);
+  }
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  counts->discardUnpinned();
+  TestReadScope reads;
+  MemPool pool;
+  TermFactsCache cache(pool, index.reader);
+  auto* field = cache.getCachedFieldInfo("body_w");
+  auto* term = cache.getCachedTerminfo(*field, terms[500].name, TERM_STATS);
+  ASSERT_NE(nullptr, term);
+  auto first = SegmentSet::select(pool, 2, [](size_t i) { return i == 0; });
+  cache.getCachedTerminfo(*field, terms[500].name, TERM_DOCS, first);
+  auto* state = term->postingsStates[0];
+  ASSERT_NE(nullptr, state);
+  EXPECT_GT(counts->discardUnpinned(), 0u);
+  for (auto& segment : index.reader.segments()) {
+    auto& postings = segment.postingsReader();
+    TermsEnum exact(pool, postings, *field->segInfos.at(segment), TermsEnum::Exact{});
+    std::vector<ReadView> routing;
+    exact.routingParts([&](auto part, auto kind) { routing.push_back(postings.core().slice(part, kind)); });
+    exact.bindRouting(routing[0], routing[1]);
+    auto block = exact.seekPart(terms[500].name);
+    ASSERT_TRUE(block);
+    OperationReadScope probe;
+    EXPECT_FALSE(probe.scope.tryPin(postings.core().part(block->slice, PartKind::TERM_BLOCKS).whole()));
+  }
+  SkipStatsScope seeks;
+  std::vector<PartKind> kinds;
+  counts->observeRounds([&](auto asks) { for (const auto& ask : asks) kinds.push_back(ask.kind); });
+  auto restore = scope_guard([&] { counts->observeRounds({}); });
+  EXPECT_EQ(term, cache.getCachedTerminfo(*field, terms[500].name, TERM_DOCS | TERM_POSITIONS));
+  EXPECT_EQ(state, term->postingsStates[0]);
+  EXPECT_EQ(4, term->termStats.docFreq);
+  EXPECT_EQ(0, SkipStats::termDictionarySeeks);
+  for (auto kind : kinds) EXPECT_TRUE(kind == PartKind::DOCS || kind == PartKind::POSITIONS);
+  for (auto& segment : index.reader.segments()) {
+    auto* docs = term->useDocsEnum<DocsEnumTier::POSITIONS>(pool, segment);
+    ASSERT_NE(nullptr, docs);
+    PosEnum positions(*docs);
+    EXPECT_EQ(0, docs->nextDoc());
+    positions.startPositions();
+    EXPECT_EQ(500, positions.nextPosition());
+  }
+}
+
+TEST_P(StagedTermLookupTest, StatsAndCatalogAbsenceHaveNoStreamAsks) {
+  CollectionHelper collection;
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha alpha zebra"),
+                                   flatdoc("id", "b", "body_w", "alpha zebra")}, UpdateMessage::COMMIT).success);
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  TestReadScope reads;
+  MemPool pool;
+  TermFactsCache cache(pool, index.reader);
+  auto* field = cache.getCachedFieldInfo("body_w");
+  auto verify = std::exchange(QueryPruning::verifyTermAbsenceForTests, false);
+  auto restore = scope_guard([&] { QueryPruning::verifyTermAbsenceForTests = verify; });
+  auto checks = counts->totalChecks();
+  auto sourceReads = counts->sourceReads();
+  EXPECT_EQ(nullptr, cache.getCachedTerminfo(*field, "zzzz", TERM_STATS | TERM_DOCS | TERM_POSITIONS | FIELD_NORMS));
+  EXPECT_EQ(checks, counts->totalChecks());
+  EXPECT_EQ(sourceReads, counts->sourceReads());
+  Similarity::TermStats stats;
+  ASSERT_TRUE(cache.lookupTermStats(*field, "alpha", stats));
+  auto& info = field->termInfos.at("alpha");
+  auto& core = index.reader.segments()[0].postingsReader().core();
+  EXPECT_EQ(TERM_STATS, info.available(0));
+  EXPECT_FALSE(asked(*counts, core, info.cold->segments[0].facts.docs));
+  EXPECT_FALSE(asked(*counts, core, info.cold->segments[0].facts.positions));
+  EXPECT_FALSE(asked(*counts, core, field->segInfos.at(0)->normsValues(2)));
+  checks = counts->totalChecks();
+  EXPECT_TRUE(cache.lookupTermStats(*field, "alpha", stats));
+  EXPECT_EQ(checks, counts->totalChecks());
+  EXPECT_EQ(nullptr, cache.getCachedTerminfo(*field, "middle", TERM_STATS | TERM_DOCS | TERM_POSITIONS | FIELD_NORMS));
+  EXPECT_EQ(TERM_STATS | TERM_DOCS | TERM_POSITIONS, field->termInfos.at("middle").available(0));
+  EXPECT_FALSE(asked(*counts, core, field->segInfos.at(0)->normsValues(2)));
+}
+
+TEST_P(StagedTermLookupTest, TermNormsIntersectFoundSegmentsAndDoNotReadAbsentFields) {
+  CollectionHelper collection;
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha beta"),
+                                   flatdoc("id", "b", "body_w", "alpha beta")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "c", "body_w", "beta zebra"),
+                                   flatdoc("id", "d", "body_w", "beta zebra")}, UpdateMessage::COMMIT).success);
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  TestReadScope reads;
+  MemPool pool;
+  TermFactsCache cache(pool, index.reader);
+  auto* field = cache.getCachedFieldInfo("body_w");
+  ASSERT_EQ(2u, index.reader.segments().size());
+  auto* term = cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | FIELD_NORMS);
+  ASSERT_NE(nullptr, term);
+  for (size_t i = 0; i < 2; ++i) {
+    auto& core = index.reader.segments()[i].postingsReader().core();
+    EXPECT_EQ(i == 0, asked(*counts, core, field->segInfos.at(i)->normsValues(2)));
+  }
+  auto checks = counts->totalChecks();
+  EXPECT_EQ(nullptr, cache.getCachedFieldInfo("missing_w"));
+  EXPECT_EQ(checks, counts->totalChecks());
+}
+
+TEST_P(StagedTermLookupTest, NormsRetainWholeValuesAndPresenceForFlatAndSparseFields) {
+  for (int present : {10, 5, 4}) {
+    CollectionHelper collection;
+    collection.clear();
+    std::vector<Doc> docs;
+    for (int i = 0; i < 10; ++i) {
+      if (i < present) docs.push_back(flatdoc("id", std::to_string(i), "body_w", "alpha alpha beta"));
+      else docs.push_back(flatdoc("id", std::to_string(i)));
+    }
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto counts = counters();
+    CachedIndex index(collection, counts);
+    TestReadScope reads;
+    MemPool pool;
+    TermFactsCache cache(pool, index.reader);
+    auto* field = cache.getCachedFieldInfo("body_w");
+    auto& postings = index.reader.segments()[0].postingsReader();
+    auto* record = field->segInfos.at(0);
+    ASSERT_EQ(1u, index.reader.segments().size());
+    ASSERT_EQ(10, postings.maxDoc());
+    ASSERT_EQ(present, record->docsWithField);
+    EXPECT_EQ(present >= 5 ? field_parts::NormsMode::FLAT : field_parts::NormsMode::SPARSE, record->norms()->mode);
+    auto* term = cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS);
+    ASSERT_NE(nullptr, term);
+    EXPECT_FALSE(asked(*counts, postings.core(), record->normsValues(10)));
+    EXPECT_EQ(term, cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | FIELD_NORMS));
+    EXPECT_TRUE(asked(*counts, postings.core(), record->normsValues(10)));
+    EXPECT_EQ(present != 10, asked(*counts, postings.core(), record->docsBitmap()));
+    auto before = counts->sourceReads();
+    NormsReader norms(postings, *record);
+    for (int i = 0; i < present; ++i) EXPECT_EQ(3, norms.value(i));
+    EXPECT_EQ(before, counts->sourceReads());
+    auto checks = counts->totalChecks();
+    cache.bindFieldNorms(*field);
+    EXPECT_EQ(checks, counts->totalChecks());
+  }
+}
+
+TEST_P(StagedTermLookupTest, CombinedFieldBindsLengthsWithoutAMatchingTermInThatField) {
+  CollectionHelper collection;
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha alpha", "other_w", "length length length"),
+                                   flatdoc("id", "b", "body_w", "alpha", "other_w", "length")}, UpdateMessage::COMMIT).success);
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  TestReadScope reads;
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  std::string_view fields[] = {"body_w", "other_w"};
+  float weights[] = {1, 1};
+  CombinedFieldQuery::Term terms[] = {{0, "alpha"}, {1, "alpha"}};
+  CombinedFieldQuery query(fields, weights, terms);
+  query.validateLogical(context.planningContext());
+  auto* weight = context.createRootWeight(query, Query::NEED_SCORES);
+  auto& segment = index.reader.segments()[0];
+  auto& postings = segment.postingsReader();
+  auto* other = postings.fieldInfo("other_w");
+  EXPECT_TRUE(asked(*counts, postings.core(), other->normsValues(2)));
+  auto before = counts->sourceReads();
+  auto* scorer = weight->createScorer(pool, segment);
+  ASSERT_NE(nullptr, scorer);
+  EXPECT_EQ(0, scorer->next());
+  EXPECT_GT(scorer->score(), 0);
+  EXPECT_EQ(before, counts->sourceReads());
+}
+
+TEST_P(StagedTermLookupTest, ScoreSuppressingWrappersDoNotReadNorms) {
+  CollectionHelper collection;
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha beta", "other_w", "length length"),
+                                   flatdoc("id", "b", "body_w", "alpha beta", "other_w", "length")}, UpdateMessage::COMMIT).success);
+  for (bool combined : {false, true}) {
+    auto counts = counters();
+    CachedIndex index(collection, counts);
+    TestReadScope reads;
+    MemPool pool;
+    Query::Context context(pool, index.reader);
+    std::string_view fields[] = {"body_w", "other_w"};
+    float weights[] = {1, 1};
+    CombinedFieldQuery::Term terms[] = {{0, "alpha"}};
+    CombinedFieldQuery multi(fields, weights, terms);
+    std::string_view words[] = {"alpha", "beta"};
+    int32_t offsets[] = {0, 1};
+    PhraseQuery phrase("body_w", words, offsets);
+    ConstantScoreQuery query(combined ? static_cast<Query*>(&multi) : &phrase);
+    query.validateLogical(context.planningContext());
+    auto* weight = context.createRootWeight(query, Query::NEED_SCORES);
+    auto& segment = index.reader.segments()[0];
+    auto* scorer = weight->createScorer(pool, segment);
+    ASSERT_NE(nullptr, scorer);
+    EXPECT_EQ(0, scorer->next());
+    EXPECT_EQ(1, scorer->score());
+    for (auto field : fields) {
+      auto& postings = segment.postingsReader();
+      EXPECT_FALSE(asked(*counts, postings.core(), postings.fieldInfo(field)->normsValues(2)));
+    }
+  }
+}
+
+TEST_P(StagedTermLookupTest, EmptyOuterRootStillBindsIndependentPreparationFilters) {
+  CollectionHelper collection;
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(collection.indexAll({flatdoc("id", std::format("{}a", i), "body_w", "alpha beta", "price_i", (int64_t)i),
+                                     flatdoc("id", std::format("{}b", i), "body_w", "alpha beta", "price_i", (int64_t)i)},
+                                    UpdateMessage::COMMIT).success);
+  }
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  TestReadScope scope;
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  TermQuery alpha("body_w", "alpha"), beta("body_w", "beta");
+  ForcePrepareQuery prepared(&beta), excluded(&alpha);
+  NumericPredicateQuery absent("price_i", 100, 200);
+  Query* required[] = {&prepared, &absent};
+  Query* filters[] = {&alpha};
+  Query* prohibited[] = {&excluded};
+  BooleanQuery query(required, {}, prohibited, filters);
+  auto& planning = context.planningContext();
+  query.validateLogical(planning);
+  auto verify = std::exchange(Query::verifyReadDeclarationsForTests, true);
+  auto restore = scope_guard([&] { Query::verifyReadDeclarationsForTests = verify; });
+  ReadVerification declarations(false);
+  declarations.root(query, planning, 0, 2);
+  auto* weight = context.createRootWeight(query, 0, 2);
+  auto* field = context.getCachedFieldInfo("body_w");
+  auto* term = context.getCachedTerminfo(*field, "alpha", TERM_STATS);
+  for (auto& segment : index.reader.segments()) {
+    EXPECT_TRUE(weight->provenEmpty(segment));
+    EXPECT_EQ(TERM_STATS | TERM_DOCS, term->available((size_t)segment.ord));
+  }
+  Query::Weight::PrepareContext prepare(index.reader, {}, nullptr, nullptr);
+  ASSERT_NE(nullptr, weight->prepare(prepare));
+}
+
+TEST_P(StagedTermLookupTest, ParentAndDomainViewsDoNotInheritTheTopDocsMask) {
+  auto previous = std::exchange(StrictStorageCounters::productionEngine, GetParam());
+  auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = previous; });
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"strict"};
+  LuxirNode node(config);
+  CollectionHelper collection(node);
+  for (int i = 0; i < 2; ++i) {
+    CollectionHelper::UpdateBuilder input;
+    auto json = std::format(R"({{"id":"{}","price_i":{},"child_nested":[{{"body_w":"alpha alpha beta"}},{{"body_w":"alpha alpha beta"}}]}})", i, i);
+    input.addRaw([&](auto& doc, auto& mr) { ASSERT_TRUE(api::read_json(doc, json, mr)); });
+    ASSERT_TRUE(collection.submit(input.commit()).success);
+  }
+  auto counts = node.collections().storage().find<StrictLayer>()->counters;
+  for (bool domain : {false, true}) {
+    auto req = localReq(collection.getSearchEngine());
+    req->topDocs().countLimit().limit(1).getScores().rawQuery() = qb::boolean(req->mr, {
+        qb::toParent(req->mr, "child_nested", qb::phraseWords(req->mr, "body_w", {"alpha", "beta"}))}, {}, {}, {
+        qb::range(req->mr, "price_i", qb::valI64(req->mr, 0), nullptr, qb::valI64(req->mr, 0), nullptr)});
+    if (domain) {
+      auto& source = req->topDocs("source").countLimit().limit(1).getScores();
+      source.rawOp().domain.emplace().to = "child_nested";
+      source.rawQuery() = qb::phraseWords(req->mr, "body_w", {"alpha", "beta"});
+    }
+    req->execute(1);
+    EXPECT_OK(req);
+    EXPECT_EQ(1, req->getMatchCount());
+    if (domain) { EXPECT_EQ(4, req->getMatchCount("source")); }
+    auto reader = collection.getIndexWriter()->snapshots.readers.getReader()->view("child_nested");
+    ASSERT_EQ(2u, reader->segments().size());
+    for (auto& segment : reader->segments()) {
+      auto& postings = segment.postingsReader();
+      EXPECT_TRUE(asked(*counts, postings.core(), postings.fieldInfo("child_nested.body_w")->normsValues(2)));
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Engines, StagedTermLookupTest, ::testing::Bool(), [](const auto& info) {

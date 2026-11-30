@@ -382,7 +382,7 @@ public:
       std::vector<const TermsEnum::PostingsState*> states;
       states.reserve(cachedTermInfos.size());
       for (const auto* termInfo : cachedTermInfos) {
-        states.push_back(termInfo->postingsStates[segment.ord]);
+        states.push_back(termInfo->statsState((size_t)segment.ord));
       }
       return PhraseQuery::estimate(
           states, query.getTerms(), query.getPositions(), query.getSlop(),
@@ -454,7 +454,8 @@ public:
       Similarity similarity;
       double idf = 0.0;
       for (size_t i = 0; i < cachedTermInfos.size(); i++) {
-        cachedTermInfos[i] = context.getCachedTerminfo(*cachedFieldInfo, query.getTerms()[i]);
+        cachedTermInfos[i] = context.getCachedTerminfo(*cachedFieldInfo, query.getTerms()[i],
+            TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0));
         if (cachedTermInfos[i] == nullptr) {
           cachedFieldInfo = nullptr;
           return;
@@ -550,6 +551,11 @@ public:
           conjunctionEnums, slotGroup, groups);
 #endif
 
+#ifndef NDEBUG
+      if ((inputFlags & NEED_SCORES) != 0 && fieldInfo->norms()) {
+        cachedFieldInfo->assertNormsReady((size_t)segment.ord);
+      }
+#endif
       NormsReader* normsReader = (inputFlags & NEED_SCORES) != 0
           ? targetPool.make<NormsReader>(segment.postingsReader(), *fieldInfo)
           : nullptr;

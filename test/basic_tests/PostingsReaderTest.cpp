@@ -470,16 +470,16 @@ TEST_F(FieldMetadataTest, missingTermKeepsDictionaryAlive) {
   Query::Context context(pool, *reader);
   auto* field = context.getCachedFieldInfo("name_s");
   ASSERT_NE(nullptr, field);
-  EXPECT_EQ(nullptr, context.getCachedTerminfo(*field, "missing"));
+  EXPECT_EQ(nullptr, context.getCachedTerminfo(*field, "missing", TERM_STATS | TERM_DOCS));
   pool.make_span_zeroed<std::byte>(16384);
-  auto* term = context.getCachedTerminfo(*field, "present");
+  auto* term = context.getCachedTerminfo(*field, "present", TERM_STATS | TERM_DOCS);
   ASSERT_NE(nullptr, term);
   EXPECT_EQ(1, term->termStats.docFreq);
 
   Query::Context standalone(pool, *reader);
   auto* otherField = standalone.getCachedFieldInfo("name_s");
   ASSERT_NE(nullptr, otherField);
-  auto* otherTerm = standalone.getCachedTerminfo(*otherField, "present");
+  auto* otherTerm = standalone.getCachedTerminfo(*otherField, "present", TERM_STATS | TERM_DOCS);
   ASSERT_NE(nullptr, otherTerm);
   EXPECT_NE(term, otherTerm);
   EXPECT_EQ(term->termStats.docFreq, otherTerm->termStats.docFreq);

@@ -215,7 +215,7 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
     expectPart(record->termTrie(), true);
     expectPart(terms.runs.front().docs);
     expectPart(record->normsValues(postings.maxDoc()));
-    if (FieldType::hasPositions(record->flags)) expectPart(terms.runs.front().positions);
+    // Ordinary terms request docs and norms; physical positions remain unopened.
     for (int i = 0; i < 2; ++i) {
       auto before = asks();
       auto reads = counters->sourceReads();
