@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Per-collection merge policies (SchemaDef.merge_policy) through the
-// registry, with the example plugin's example_bounds_overlap policy: it merges
-// segments whose ts_i ranges overlap.
+// registry, with the example plugin's example_bounds_overlap policy.
 
 #include <gtest/gtest.h>
 
@@ -76,6 +75,29 @@ TEST_F(MergePolicyPluginTest, pluginPolicyChoosesMergesAndCanBeChanged) {
   setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":2}})");
   addSegment(helper, "d", {600, 610});
   EXPECT_EQ((std::vector<int32_t>{11}), segmentSizes(helper));
+}
+
+TEST_F(MergePolicyPluginTest, pluginPolicyGroupsKeywordBounds) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_tenants");
+  setMergePolicy(helper, R"({"name":"example_bounds_overlap","params":{"field":"tenant_s"}})");
+  auto addTenants = [&](std::string_view idPrefix, std::initializer_list<std::string> tenants) {
+    CollectionHelper::UpdateBuilder request;
+    int i = 0;
+    for (const auto& tenant : tenants) {
+      request.add(flatdoc("id", std::format("{}{}", idPrefix, i++), "tenant_s", tenant));
+    }
+    ASSERT_TRUE(helper.submit(request.commit(true)).success);
+  };
+
+  std::string prefix(FieldType::dictionaryBoundsCap(FieldType::STRING), 'a');
+  auto successor = prefix;
+  successor.back() = 'b';
+  addTenants("exact", {prefix});
+  addTenants("long", {prefix + "1", prefix + "3"});
+  addTenants("later", {successor, "m1", "m2"});
+  EXPECT_EQ((std::vector<int32_t>{1, 2, 3}), segmentSizes(helper));
+  addTenants("overlap", {prefix + "2"});
+  EXPECT_EQ((std::vector<int32_t>{1, 3, 3}), segmentSizes(helper));
 }
 
 TEST_F(MergePolicyPluginTest, tieredParamOverridesNodeMergeFactor) {

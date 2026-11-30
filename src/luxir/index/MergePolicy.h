@@ -9,25 +9,23 @@
 #include <string_view>
 #include <vector>
 
+#include "luxir/reader/FieldRecordCodec.h"
+
 namespace luxir {
 
-// What a merge policy may learn about a segment's values without reading its
-// documents. Answers cover every document the segment holds, deleted ones
-// included, so they bound its live documents conservatively. Answers may
-// read segment metadata on first use (the writer keeps it for later calls).
+// Field metadata available to a merge policy from the segment catalog.
 class MergeSegmentSummary {
 public:
-  struct NumericBounds {
-    int64_t min, max;
-  };
-
   virtual ~MergeSegmentSummary() = default;
 
-  // Inclusive bounds of the numeric column of the root-level physical field
-  // `field`, in the column's order-preserving int64 encoding (the value
-  // itself for INT and DATE fields). nullopt when the segment has no column
-  // for it; fields of nested child rows are not answered.
-  virtual std::optional<NumericBounds> numericBounds(std::string_view field) const = 0;
+  // Header of a root-level physical field, or nullopt if unavailable.
+  // Fields of nested child rows are not answered. The header describes the
+  // segment as written, including deleted documents, so bounds are conservative
+  // for live documents. bounds is monostate if the field has no values to
+  // bound or its type keeps no bounds.
+  // PackedTerm views (name and dictionary endpoints) borrow catalog bytes
+  // kept alive for this policy call only. Copy any bytes kept beyond the call.
+  virtual std::optional<FieldRecordHeader> field(std::string_view name) const = 0;
 };
 
 // One live segment as a merge policy sees it.

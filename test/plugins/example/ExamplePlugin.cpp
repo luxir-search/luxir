@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include "CountingStorage.h"
 #include "ExampleSearch.h"
@@ -82,39 +87,71 @@ class StripXFilter : public CharFilter {
   }
 };
 
-// Merge policy: merges segments whose bounds on one numeric field overlap or
-// touch, so a merged segment keeps a range on that field that excludes it
-// from queries outside it. Segments without values for the field never merge.
+// Merge segments with overlapping bounds on a numeric or string field to
+// keep the merged segment's range narrow.
 class BoundsOverlapPolicy : public MergePolicy {
-public:
   std::string field;
   int64_t minSegments;
 
-  BoundsOverlapPolicy(std::string field, int64_t minSegments) : field(std::move(field)), minSegments(minSegments) {}
+  template <class T>
+  struct Range {
+    T lower;
+    std::optional<std::pair<T, bool>> upper;  // Value and inclusivity, or unbounded.
+    uint64_t segId;
+    bool lowerInclusive = true;
+  };
 
-  std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override {
-    struct Range {
-      int64_t min, max;
-      uint64_t segId;
-    };
-    std::vector<Range> ranges;
-    for (const auto& segment : segments) {
-      if (auto bounds = segment.summary->numericBounds(field)) ranges.push_back({bounds->min, bounds->max, segment.segId});
-    }
-    std::ranges::sort(ranges, {}, &Range::min);
-    std::vector<MergeSpec> merges;
+  template <class T>
+  void appendGroups(std::vector<Range<T>>& ranges, std::vector<MergeSpec>& merges) const {
+    // A closed lower endpoint comes first when values tie.
+    std::ranges::sort(ranges, {}, [](const Range<T>& range) {
+      return std::pair(range.lower, !range.lowerInclusive);
+    });
     MergeSpec group;
-    int64_t groupMax = 0;
+    std::optional<std::pair<T, bool>> groupUpper;
     auto close = [&] {
       if ((int64_t)group.size() >= minSegments) merges.push_back(group);
       group.clear();
     };
     for (const auto& range : ranges) {
-      if (!group.empty() && range.min > groupMax) close();
-      groupMax = group.empty() ? range.max : std::max(groupMax, range.max);
+      if (!group.empty() && groupUpper) {
+        const auto& [value, inclusive] = *groupUpper;
+        if (value < range.lower || (value == range.lower && !(inclusive && range.lowerInclusive))) close();
+      }
+      if (group.empty() || (groupUpper && (!range.upper || *groupUpper < *range.upper))) {
+        groupUpper = range.upper;
+      }
       group.push_back(range.segId);
     }
     close();
+  }
+
+public:
+  BoundsOverlapPolicy(std::string field, int64_t minSegments) : field(std::move(field)), minSegments(minSegments) {}
+
+  std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override {
+    using field_parts::DictionaryBounds;
+    std::vector<Range<int64_t>> numbers;
+    std::vector<Range<std::string_view>> terms;
+    for (const auto& segment : segments) {
+      auto header = segment.summary->field(field);
+      if (!header) continue;
+      if (const auto* bounds = std::get_if<field_parts::ScalarBounds>(&header->bounds)) {
+        numbers.push_back({bounds->min, std::pair(bounds->max, true), segment.segId});
+      } else if (const auto* bounds = std::get_if<DictionaryBounds>(&header->bounds);
+                 bounds && header->type == FieldType::STRING) {
+        std::optional<std::pair<std::string_view, bool>> upper;
+        if (bounds->upperMode != DictionaryBounds::Upper::UNBOUNDED) {
+          upper.emplace(std::string_view(bounds->upper), bounds->upperMode == DictionaryBounds::Upper::INCLUSIVE);
+        }
+        // A rounded lower endpoint is a strict prefix of the first term.
+        terms.push_back({std::string_view(bounds->lower), upper, segment.segId,
+                         bounds->lowerMode == DictionaryBounds::Lower::EXACT});
+      }
+    }
+    std::vector<MergeSpec> merges;
+    appendGroups(numbers, merges);
+    appendGroups(terms, merges);
     return merges;
   }
 };

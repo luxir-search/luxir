@@ -336,13 +336,18 @@ std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const;
 `segments` are the collection's live segments in segId order, each with `maxDoc`,
 `liveDocs`, `rows` (the largest physical row space: `maxDoc`, or more for nested child
 rows), `bytes`, the update version range (`minVersion`/`maxVersion`, which follows
-ingest order), `firstCommitTime` and a `summary`. `summary->numericBounds(field)`
-returns the inclusive bounds of a physical numeric field's column in its
-order-preserving int64 encoding, deleted documents included, or nullopt when the
-segment has no values for it. The first call per segment may open its metadata;
-the writer keeps it for later calls. Each `MergeSpec` lists segment ids to merge into
-one, most urgent first. The optional `level(segment)` is reported as the segment's
-`merge_level` in stats.
+ingest order), `firstCommitTime` and a `summary`. `summary->field(name)` reads a
+root-level physical field's `FieldRecordHeader` from the catalog. It returns
+`nullopt` for an unavailable field, including fields of nested child rows.
+The header has the persisted type, flags, counts and typed bounds. Its counts
+and bounds include deleted documents. The bounds are conservative for live
+documents and are `std::monostate` when the field has no values to bound or its
+type keeps no bounds. Copy the `PackedTerm` name and dictionary endpoint bytes
+if you need them after the policy call. The first lookup can open the segment
+core, which the writer caches.
+
+Each `MergeSpec` lists segment ids to merge into one, most urgent first. The
+optional `level(segment)` is reported as the segment's `merge_level` in stats.
 
 The writer asks after a flush, a merge, force-merge resume, or a change to the
 published policy selection or node merge factor. It asks again when a scheduled
@@ -359,9 +364,11 @@ To extend the built-in, build it inside your maker with
 `MergePolicyRegistry::global().make("tiered", params, ...)` or construct
 `TieredMergePolicy` and delegate to it.
 
-The example plugin registers `example_bounds_overlap` (params `field`, `min_segments`):
-it groups segments whose bounds on `field` overlap or touch and merges each group
-of at least `min_segments`, which keeps time or tenant ranges per segment tight:
+The example plugin registers `example_bounds_overlap`. The `field` param names
+a root-level numeric or indexed string field. The policy groups segments whose
+bounds overlap and merges groups of at least `min_segments`. It compares
+numeric bounds in encoded order and string dictionary endpoints bytewise,
+including rounded, exclusive and unbounded endpoints.
 
 ```cpp
 r.mergePolicies.add("example_bounds_overlap", [](const luxir::MergePolicyContext& ctx) {

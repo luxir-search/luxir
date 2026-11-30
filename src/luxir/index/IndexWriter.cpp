@@ -661,18 +661,19 @@ void IndexWriter::completeForceMerge(MergeMessage& msg) {
 class IndexWriter::PolicySegmentSummary final : public MergeSegmentSummary {
   IndexWriter& iw;
   SegInfo& seg;
+  mutable std::shared_ptr<SegmentCore> core;
 
 public:
   PolicySegmentSummary(IndexWriter& iw, SegInfo& seg) : iw(iw), seg(seg) {}
 
-  // Opens the segment's core on first use; the writer keeps it.
-  std::optional<NumericBounds> numericBounds(std::string_view field) const override {
+  std::optional<FieldRecordHeader> field(std::string_view name) const override {
     try {
-      auto core = iw.getSegmentCore(seg);
-      const auto* info = core->rootReader().fieldInfo(field);
-      const auto* bounds = info ? info->scalarBounds() : nullptr;
-      if (!bounds || info->numValues == 0) return std::nullopt;
-      return NumericBounds{bounds->min, bounds->max};
+      // Pin the catalog for the call even if another thread fills the slot.
+      if (!core) core = iw.cacheSegmentCore(seg);
+      const auto& reader = core->rootReader();
+      int32_t ordinal = reader.findOrdinal(name);
+      if (ordinal < 0) return std::nullopt;
+      return reader.fieldHeader(ordinal);
     } catch (const std::exception& e) {
       LOG_WARN("Merge policy summary unavailable for seg={}: {}", seg.segId, e.what());
       return std::nullopt;
@@ -2325,12 +2326,17 @@ std::shared_ptr<SegmentCore> IndexWriter::acquireSegmentCore(const SegInfo& seg)
 // miss and each create a SegmentCore for a source segment - both are valid,
 // one is wasted, last store wins.  Deliberately NOT a lock or CAS; do not
 // "fix" this into synchronization.
-std::shared_ptr<SegmentCore> IndexWriter::getSegmentCore(SegInfo& seg) {
+std::shared_ptr<SegmentCore> IndexWriter::cacheSegmentCore(SegInfo& seg) {
   auto core = seg.sharedSegmentCore.load();
   if (!core) {
     core = acquireSegmentCore(seg);
     seg.sharedSegmentCore.store(core);
   }
+  return core;
+}
+
+std::shared_ptr<SegmentCore> IndexWriter::getSegmentCore(SegInfo& seg) {
+  auto core = cacheSegmentCore(seg);
   auto& pr = core->rootReader();
   bool rangeKnown = seg.idRange.load() != nullptr;
   if (!rangeKnown || seg.idDictionaryBlocks.load() == UINT64_MAX) {

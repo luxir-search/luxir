@@ -76,7 +76,7 @@ public:
     // build); kept until the segment is retired. Shared both ways with readers: filled from the
     // published IndexReader when that holds the segment, and handed to readers that open a
     // snapshot this writer published (CommitSnapshot::openCores). Atomic: commit and merge
-    // threads fill it without a lock (IndexWriter::getSegmentCore).
+    // threads fill it without a lock (IndexWriter::cacheSegmentCore).
     std::atomic<std::shared_ptr<SegmentCore>> sharedSegmentCore = nullptr;
 
     // Null until known; once populated, the physical dictionary's bounds never change.
@@ -783,6 +783,8 @@ private:
   // The slot is left as it was.
   std::shared_ptr<SegmentCore> acquireSegmentCore(const SegInfo& seg);
   // acquireSegmentCore, and the slot keeps it.
+  std::shared_ptr<SegmentCore> cacheSegmentCore(SegInfo& seg);
+  // Also fills the ID dictionary stats if needed.
   std::shared_ptr<SegmentCore> getSegmentCore(SegInfo& seg);
   void seedActiveVectorOverlayNamesFromManifestLocked();
   void activateVectorOverlayNames(std::span<const std::string> names);
