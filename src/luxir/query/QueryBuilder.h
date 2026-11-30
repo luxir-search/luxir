@@ -1090,10 +1090,7 @@ public:
     if (clauses.size() == 1) return clauses[0];
     int n = (int)clauses.size();
     int k = minMatch > 0 ? minMatch : (op == Operator::AND ? n : 1);
-    // BooleanQuery dedups after this k decision. For k <= 1, SHOULD
-    // dedup is safe; for k >= n the conjunction arm stores no k; for the
-    // middle min-should-match arm the ctor's msm > 1 guard preserves
-    // duplicate scorer instances.
+    // The middle arm keeps k for the Boolean plan to adjust after merging duplicates.
     std::span<Query*> none{};
     if (k >= n) return pool.make<BooleanQuery>(clauses, none, none, none);
     if (k <= 1) return pool.make<BooleanQuery>(none, clauses, none, none);

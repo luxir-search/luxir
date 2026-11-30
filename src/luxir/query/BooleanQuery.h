@@ -468,10 +468,15 @@ private:
     boost::container::small_vector<int32_t, 16> byClause;
     boost::container::small_vector<DuplicateSlot, 16> slots;
     int32_t duplicateSlots = 0;
+
+    bool kept(size_t i) const {
+      int32_t group = byClause[i];
+      return group < 0 || slots[(size_t) group].representative == i;
+    }
   };
 
   static DuplicateGroups findDuplicateScoringGroups(
-      MemPool& pool, std::span<Query*> clauses) {
+      MemPool& pool, std::span<Query* const> clauses) {
     DuplicateGroups result;
     result.byClause.resize(clauses.size(), -1);
     if (clauses.size() < 2) return result;
@@ -535,13 +540,13 @@ private:
 
     boost::container::small_vector<Query*, 16> out;
     for (size_t i = 0; i < clauses.size(); i++) {
+      if (!duplicates.kept(i)) continue;
       int32_t group = duplicates.byClause[i];
       if (group < 0) {
         out.push_back(clauses[i]);
         continue;
       }
-      DuplicateSlot& duplicate = duplicates.slots[(size_t) group];
-      if (i != duplicate.representative) continue;
+      const DuplicateSlot& duplicate = duplicates.slots[(size_t) group];
       Query* core = peelScoringClause(clauses[i]).core;
       if (core->getKind() == QueryKind::TERM) {
         auto* term = static_cast<TermQuery*>(core);
@@ -1090,6 +1095,18 @@ public:
     appendRole(FilterKeyTag::BOOLEAN_MANDATORY, mandatory);
     bool dropOptional = (!mandatory.empty() || !filter.empty()) && minShouldMatch < 1;
     appendRole(FilterKeyTag::BOOLEAN_OPTIONAL, dropOptional ? std::span<Query* const>{} : optional);
+    if (minShouldMatch > 1 && optional.size() > 1) {
+      // Membership keys are coarser than scoring equality. Record which clauses vote.
+      MemPool pool;
+      auto duplicates = findDuplicateScoringGroups(pool, optional);
+      for (size_t i = 0; i < optional.size();) {
+        uint8_t kept = 0;
+        for (unsigned bit = 0; bit < 8 && i < optional.size(); bit++, i++) {
+          if (duplicates.kept(i)) kept |= (uint8_t) (1U << bit);
+        }
+        out.appendByte(kept);
+      }
+    }
     appendRole(FilterKeyTag::BOOLEAN_PROHIBITED, prohibited);
     appendRole(FilterKeyTag::BOOLEAN_FILTER, filter);
     return scope;
