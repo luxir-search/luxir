@@ -165,7 +165,7 @@ locations, browse `src/luxir/<area>/`.
    - `PostingsWriter`: used by an Inverter on flush to write a new segment.
    - `MergePolicy` (`MergePolicy.h`): decides which segments merge, from each live
      segment's counts, size, versions and a `MergeSegmentSummary` (catalog field headers).
-     `TieredMergePolicy` ("tiered") is the default; `MergePolicyRegistry` holds the
+     `LogMergePolicy` ("log") is the default; `MergePolicyRegistry` holds the
      named makers plugins extend, and the schema's `merge_policy` selects one per
      collection. Scheduling, admission and concurrency stay in `IndexWriter`.
    - `LiveDocsWriter`: one immutable file per delete generation (indexing errors,

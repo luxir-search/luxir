@@ -10,11 +10,11 @@
 
 namespace luxir {
 
-// The default policy ("tiered"): a segment's level is the number of times
-// merge_factor divides into its largest row space (MergeSegment::rows; factor
-// 10: 0-9 rows is level 0, 10-99 level 1, ...), and once merge_factor segments
-// share a level, all of that level's segments merge into one, lowest level
-// first.
+// The default policy ("log", after Lucene's LogMergePolicy): a segment's
+// level is the number of times merge_factor divides into its largest row space
+// (MergeSegment::rows; factor 10: 0-9 rows is level 0, 10-99 level 1, ...),
+// and once merge_factor segments share a level, all of that level's segments
+// merge into one, lowest level first.
 //
 // TODO: Hmmm, a high merge floor can lead to some O^N2 behavior: see
 // https://issues.apache.org/jira/browse/LUCENE-10574. Perhaps an alternative
@@ -30,14 +30,14 @@ namespace luxir {
 // merge needs merge_factor segments at one level, so a mostly-deleted segment
 // keeps its level and its dead docs are reclaimed only once that level fills;
 // overwrite-heavy loads grow the index until then.
-class TieredMergePolicy : public MergePolicy {
+class LogMergePolicy : public MergePolicy {
 public:
-  static constexpr std::string_view NAME = "tiered";
+  static constexpr std::string_view NAME = "log";
   static constexpr int32_t DEFAULT_MERGE_FACTOR = 10;
 
   const int32_t mergeFactor;
 
-  explicit TieredMergePolicy(int32_t mergeFactor = DEFAULT_MERGE_FACTOR) : mergeFactor(std::max(2, mergeFactor)) {}
+  explicit LogMergePolicy(int32_t mergeFactor = DEFAULT_MERGE_FACTOR) : mergeFactor(std::max(2, mergeFactor)) {}
 
   // Integer arithmetic: a floating-point log ratio rounds exact powers of the
   // merge factor (e.g. 100 rows for factor 10) down a level.

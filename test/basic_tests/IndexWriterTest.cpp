@@ -254,7 +254,7 @@ void enableDeletePasses(LuxirNode& node, IndexWriter& writer) {
 
 TEST_F(IndexWriterTest, mergeFactorComesFromNodeConfig) {
   EXPECT_EQ(LuxirConfig{}.index.merge_factor,
-            TieredMergePolicy::DEFAULT_MERGE_FACTOR);
+            LogMergePolicy::DEFAULT_MERGE_FACTOR);
 
   LuxirConfig config;
   CLI::App app;
@@ -4132,7 +4132,7 @@ TEST_F(IndexWriterTest, shadowFrontierWaitsForCompletedHandlers) {
 
 TEST_F(IndexWriterTest, mergeLevelsBreakAtExactPowersOfMergeFactor) {
   for (int32_t factor = 2; factor <= 32; factor++) {
-    TieredMergePolicy policy(factor);
+    LogMergePolicy policy(factor);
     EXPECT_EQ(0, policy.levelForRows(0));
     int32_t level = 0;
     for (int64_t bound = factor; bound <= INT32_MAX; bound *= factor) {
@@ -4142,13 +4142,13 @@ TEST_F(IndexWriterTest, mergeLevelsBreakAtExactPowersOfMergeFactor) {
     }
     EXPECT_EQ(level, policy.levelForRows(INT32_MAX)) << "factor=" << factor;
   }
-  TieredMergePolicy floor(0);
+  LogMergePolicy floor(0);
   EXPECT_EQ(2, floor.mergeFactor);
   EXPECT_EQ(1, floor.levelForRows(2));
 }
 
 TEST_F(IndexWriterTest, rootLevelSequenceAndMergeSizeArithmetic) {
-  TieredMergePolicy policy(10);
+  LogMergePolicy policy(10);
   const std::pair<int32_t, int32_t> sequence[] = {
       {0, 0}, {1, 0}, {9, 0}, {10, 1}, {99, 1}, {100, 2}, {999, 2}, {1000, 3}, {INT32_MAX, 9}};
   for (auto [rows, level] : sequence) {

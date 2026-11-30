@@ -39,7 +39,7 @@ public:
   MergePolicySpec& operator=(const MergePolicySpec&) = delete;
 };
 
-// Named merge policies. "tiered" (TieredMergePolicy) is built in and is what
+// Named merge policies. "log" (LogMergePolicy) is built in and is what
 // a collection without a merge_policy uses. Filled during startup
 // (initPlugins), then frozen.
 class MergePolicyRegistry {
@@ -51,7 +51,7 @@ private:
   bool isFrozen = false;
 
 public:
-  static constexpr std::string_view DEFAULT_POLICY = "tiered";
+  static constexpr std::string_view DEFAULT_POLICY = "log";
 
   // The process-wide registry, seeded with the built-in policies.
   static MergePolicyRegistry& global();
@@ -81,7 +81,7 @@ public:
   void freeze() { isFrozen = true; }
 };
 
-// Registers the built-in policies: tiered. Called when the global registry is
+// Registers the built-in policies: log. Called when the global registry is
 // built.
 void registerBuiltinMergePolicies(MergePolicyRegistry& registry);
 

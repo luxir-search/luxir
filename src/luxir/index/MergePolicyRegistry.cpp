@@ -6,7 +6,7 @@
 #include <stdexcept>
 
 #include "luxir/api/padded_input.h"
-#include "luxir/index/TieredMergePolicy.h"
+#include "luxir/index/LogMergePolicy.h"
 
 namespace luxir {
 
@@ -58,14 +58,14 @@ std::unique_ptr<MergePolicy> MergePolicyRegistry::make(const MergePolicySpec* sp
 }
 
 void MergePolicyRegistry::validate(std::string_view name, const ParamReader::Entries& params) const {
-  make(name, params, TieredMergePolicy::DEFAULT_MERGE_FACTOR);
+  make(name, params, LogMergePolicy::DEFAULT_MERGE_FACTOR);
 }
 
 void registerBuiltinMergePolicies(MergePolicyRegistry& registry) {
-  registry.add(std::string(TieredMergePolicy::NAME), [](const MergePolicyContext& ctx) {
+  registry.add(std::string(LogMergePolicy::NAME), [](const MergePolicyContext& ctx) {
     int64_t factor = ctx.params.getInt("merge_factor", ctx.nodeMergeFactor);
     if (factor < 2 || factor > INT32_MAX) ctx.params.fail("merge_factor", "must be an integer from 2 to 2147483647");
-    return std::make_unique<TieredMergePolicy>((int32_t)factor);
+    return std::make_unique<LogMergePolicy>((int32_t)factor);
   });
 }
 

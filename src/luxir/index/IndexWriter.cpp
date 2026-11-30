@@ -729,7 +729,7 @@ MergePolicy& IndexWriter::_mergePolicyLocked() {
       // it later (a plugin changed between restarts). Keep merging.
       LOG_ERROR("Merge policy '{}' could not be built; using the default: {}", spec ? spec->def.name : "",
                 e.what());
-      policy = std::make_unique<TieredMergePolicy>(mergeFactor);
+      policy = std::make_unique<LogMergePolicy>(mergeFactor);
     }
     active.spec = std::move(spec);
     active.nodeMergeFactor = mergeFactor;

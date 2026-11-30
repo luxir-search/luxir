@@ -99,7 +99,7 @@ TEST(NestedMergeTest, largestSpaceSizesLevelsAndSurvivingOutput) {
       auto found = std::ranges::find(stats.segmentStats, seg.seg_id, &IndexWriter::SegmentStats::segId);
       EXPECT_NE(stats.segmentStats.end(), found);
       if (found != stats.segmentStats.end()) {
-        EXPECT_EQ(TieredMergePolicy(10).levelForRows(count), found->mergeLevel);
+        EXPECT_EQ(LogMergePolicy(10).levelForRows(count), found->mergeLevel);
       }
     }
     std::sort(counts.begin(), counts.end());

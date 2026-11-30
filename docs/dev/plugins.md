@@ -315,7 +315,7 @@ state creation/destruction order.
 ## Merge policies
 
 `Registries::mergePolicies` (`src/luxir/index/MergePolicyRegistry.h`) maps names to
-merge policy makers. `tiered` (`TieredMergePolicy`) is built in and is the default.
+merge policy makers. `log` (`LogMergePolicy`) is built in and is the default.
 A schema request that supplies `merge_policy` builds it once with the built-in
 default merge factor. An unknown name or a param the maker refuses is an
 `invalid_schema` error. A `mode=set` update that omits `merge_policy` keeps it
@@ -361,8 +361,8 @@ Calls hold the writer's index lock, so keep them to in-memory work beyond the
 summary reads. A policy that throws is logged and treated as choosing nothing.
 Names are `[a-z0-9_]+`. The registry rejects duplicates and built-in names.
 To extend the built-in, build it inside your maker with
-`MergePolicyRegistry::global().make("tiered", params, ...)` or construct
-`TieredMergePolicy` and delegate to it.
+`MergePolicyRegistry::global().make("log", params, ...)` or construct
+`LogMergePolicy` and delegate to it.
 
 The example plugin registers `example_bounds_overlap`. The `field` param names
 a root-level numeric or indexed string field. The policy groups segments whose
@@ -380,7 +380,7 @@ r.mergePolicies.add("example_bounds_overlap", [](const luxir::MergePolicyContext
 ```
 
 `MergePolicyPluginTest` selects it per collection, checks which segments it merges,
-switches the collection to `tiered` and checks the error for an unknown name.
+switches the collection to `log` and checks the error for an unknown name.
 
 ## Analysis components
 

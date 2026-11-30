@@ -10,7 +10,7 @@
 #include <format>
 
 #include "luxir/index/MergePolicyRegistry.h"
-#include "luxir/index/TieredMergePolicy.h"
+#include "luxir/index/LogMergePolicy.h"
 #include "luxir/plugin/Plugin.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
@@ -70,9 +70,9 @@ TEST_F(MergePolicyPluginTest, pluginPolicyChoosesMergesAndCanBeChanged) {
   addSegment(helper, "c", {105, 120, 130, 140});
   EXPECT_EQ((std::vector<int32_t>{3, 6}), segmentSizes(helper));
   // d overlaps nothing, so it stays alone under the plugin policy, but the
-  // tiered policy now in force merges it with b (level 1), and their output
+  // log policy now in force merges it with b (level 1), and their output
   // with a+c (level 2).
-  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":2}})");
+  setMergePolicy(helper, R"({"name":"log","params":{"merge_factor":2}})");
   addSegment(helper, "d", {600, 610});
   EXPECT_EQ((std::vector<int32_t>{11}), segmentSizes(helper));
 }
@@ -100,13 +100,13 @@ TEST_F(MergePolicyPluginTest, pluginPolicyGroupsKeywordBounds) {
   EXPECT_EQ((std::vector<int32_t>{1, 3, 3}), segmentSizes(helper));
 }
 
-TEST_F(MergePolicyPluginTest, tieredParamOverridesNodeMergeFactor) {
-  CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_tiered");
+TEST_F(MergePolicyPluginTest, logParamOverridesNodeMergeFactor) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_log");
   helper.getIndexWriter()->setMergeFactor(1000);
   addSegment(helper, "a", {1});
   addSegment(helper, "b", {2});
   EXPECT_EQ((std::vector<int32_t>{1, 1}), segmentSizes(helper));
-  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":3}})");
+  setMergePolicy(helper, R"({"name":"log","params":{"merge_factor":3}})");
   addSegment(helper, "c", {3});
   EXPECT_EQ((std::vector<int32_t>{3}), segmentSizes(helper));
 
@@ -114,12 +114,12 @@ TEST_F(MergePolicyPluginTest, tieredParamOverridesNodeMergeFactor) {
   std::pmr::monotonic_buffer_resource arena;
   helper.collection().getSchema()->toProto(&def, arena);
   ASSERT_TRUE(def.merge_policy);
-  EXPECT_EQ("tiered", def.merge_policy->name);
+  EXPECT_EQ("log", def.merge_policy->name);
 }
 
 TEST_F(MergePolicyPluginTest, dueMergeCanExcludeNewestSegment) {
   CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_due");
-  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":1000}})");
+  setMergePolicy(helper, R"({"name":"log","params":{"merge_factor":1000}})");
   addSegment(helper, "a", {100, 110});
   addSegment(helper, "c", {105, 120});
   setMergePolicy(helper, R"({"name":"example_bounds_overlap","params":{"field":"ts_i"}})");
@@ -130,7 +130,7 @@ TEST_F(MergePolicyPluginTest, dueMergeCanExcludeNewestSegment) {
 
 TEST_F(MergePolicyPluginTest, policyChangeStartsMergeWithoutFlush) {
   CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_change");
-  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":1000}})");
+  setMergePolicy(helper, R"({"name":"log","params":{"merge_factor":1000}})");
   addSegment(helper, "a", {100, 110});
   addSegment(helper, "b", {105, 120});
   ASSERT_EQ((std::vector<int32_t>{2, 2}), segmentSizes(helper));
@@ -154,7 +154,7 @@ TEST_F(MergePolicyPluginTest, nodeMergeFactorChangeStartsMergeWithoutFlush) {
 
 TEST_F(MergePolicyPluginTest, stalledEncodingGroupLetsNextSpecRun) {
   CollectionHelper helper(*LuxirTest::luxirNode, "merge_policy_stalled");
-  setMergePolicy(helper, R"({"name":"tiered","params":{"merge_factor":1000}})");
+  setMergePolicy(helper, R"({"name":"log","params":{"merge_factor":1000}})");
   SchemaBuilder schema;
   auto& field = schema.field("emb");
   field.type = api::FieldDef::FieldClass::VECTOR;
@@ -192,9 +192,9 @@ TEST_F(MergePolicyPluginTest, badMergePolicyFailsTheSchemaRequest) {
       EXPECT_NE(std::string(e.what()).find(message), std::string::npos) << e.what();
     }
   };
-  expectError(R"({"name":"nope"})", "unknown merge policy 'nope'; valid policies: example_bounds_overlap, tiered");
-  expectError(R"({"name":"tiered","params":{"merge_factor":1}})", "'merge_factor' must be an integer from 2");
-  expectError(R"({"name":"tiered","params":{"factor":3}})", "unknown parameter 'factor'; valid: merge_factor");
+  expectError(R"({"name":"nope"})", "unknown merge policy 'nope'; valid policies: example_bounds_overlap, log");
+  expectError(R"({"name":"log","params":{"merge_factor":1}})", "'merge_factor' must be an integer from 2");
+  expectError(R"({"name":"log","params":{"factor":3}})", "unknown parameter 'factor'; valid: merge_factor");
   expectError(R"({"name":"example_bounds_overlap"})", "'field'");
   EXPECT_EQ(nullptr, helper.collection().getSchema()->mergePolicy);
 
@@ -235,12 +235,12 @@ TEST_F(MergePolicyPluginTest, updateKeepsInheritedPolicyWithoutRecheck) {
 
 TEST(MergePolicyRegistryTest, validatesNamesAndFreezes) {
   MergePolicyRegistry r;
-  auto maker = [](const MergePolicyContext&) { return std::make_unique<TieredMergePolicy>(); };
+  auto maker = [](const MergePolicyContext&) { return std::make_unique<LogMergePolicy>(); };
   r.add("mine", maker);
   EXPECT_THROW(r.add("mine", maker), std::invalid_argument);
   EXPECT_THROW(r.add("Bad-Name", maker), std::invalid_argument);
   EXPECT_THROW(r.make("other", {}, 10), std::invalid_argument);
   r.freeze();
   EXPECT_THROW(r.add("later", maker), std::logic_error);
-  EXPECT_TRUE(MergePolicyRegistry::global().contains("tiered"));
+  EXPECT_TRUE(MergePolicyRegistry::global().contains("log"));
 }

@@ -1,11 +1,11 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "luxir/index/TieredMergePolicy.h"
+#include "luxir/index/LogMergePolicy.h"
 
 namespace luxir {
 
-std::vector<MergeSpec> TieredMergePolicy::findMerges(std::span<const MergeSegment> segments) const {
+std::vector<MergeSpec> LogMergePolicy::findMerges(std::span<const MergeSegment> segments) const {
   std::vector<int32_t> levels;
   levels.reserve(segments.size());
   std::vector<int32_t> counts;

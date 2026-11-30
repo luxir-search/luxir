@@ -21,7 +21,7 @@
 #include "luxir/index/MergeCostModel.h"
 #include "luxir/index/MergePolicy.h"
 #include "luxir/index/MergePolicyRegistry.h"
-#include "luxir/index/TieredMergePolicy.h"
+#include "luxir/index/LogMergePolicy.h"
 #include "luxir/store/Directory.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/search/IndexReader.h"
@@ -217,7 +217,7 @@ public:
   int32_t outstandingMerges = 0;
   // The node's --indexing.merge-factor, the default for the schema's merge
   // policy (MergePolicyContext::nodeMergeFactor). Protected by indexMutex.
-  int32_t mergeFactor = TieredMergePolicy::DEFAULT_MERGE_FACTOR;
+  int32_t mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR;
 
   // Tracks current segments in the index.  Keyed by uint64_t segId.
   // There needs to be higher level protection for transactions like replacing N segments with a new merged segment.
@@ -472,7 +472,7 @@ public:
   // writer consumes it; without one, it claims and loads the root itself.
   explicit IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Schema> schema = {},
                        IndexRamBudget* indexRamBudget = nullptr,
-                       int mergeFactor = TieredMergePolicy::DEFAULT_MERGE_FACTOR, std::string initialIncarnation = {},
+                       int mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR, std::string initialIncarnation = {},
                        oneapi::tbb::task_arena* arena = nullptr, std::optional<WriterOpen> opened = {});
   ~IndexWriter();
   void close();

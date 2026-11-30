@@ -566,20 +566,20 @@ live segment carrying one is used.
 
 Segments written by flushes are merged in the background. The top-level
 `merge_policy` chooses how: `name` selects a registered policy and `params`
-configures it. Without one, the collection uses `tiered` with the node's
+configures it. Without one, the collection uses `log` with the node's
 `--indexing.merge-factor` (default 10).
 
 ```http
 POST /collections/logs/_schema
 
 {
-  "merge_policy": {"name": "tiered", "params": {"merge_factor": 4}}
+  "merge_policy": {"name": "log", "params": {"merge_factor": 4}}
 }
 ```
 
 | Policy | Params | Behavior |
 |---|---|---|
-| `tiered` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its row count (its documents, or a nested field's child rows when there are more). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first |
+| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its row count (its documents, or a nested field's child rows when there are more). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first |
 
 Plugins can register other policies, for example one that merges only
 segments with overlapping ranges on a timestamp or tenant field, so each

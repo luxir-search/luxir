@@ -2828,7 +2828,7 @@ message SchemaDef {
   // the others.
   map<string, StoredResourceDef> stored_resources = 4;
 
-  // Selects a registered merge policy and its params. The default is "tiered"
+  // Selects a registered merge policy and its params. The default is "log"
   // with the node's --indexing.merge-factor. A request that supplies an unknown
   // policy or invalid param fails. A mode=set update that omits merge_policy
   // keeps it without re-checking it. Stored schemas with invalid policies load
@@ -2840,7 +2840,7 @@ message SchemaDef {
 // A merge policy selection (SchemaDef.merge_policy).
 message MergePolicyDef {
   string name = 1;
-  // Typed params, read by the policy's maker. "tiered" takes merge_factor:
+  // Typed params, read by the policy's maker. "log" takes merge_factor:
   // the number of same-level segments that merge into one (>= 2).
   map<string, Val> params = 2;
 }
