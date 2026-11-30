@@ -198,6 +198,7 @@ defaults and constraints are described in the comments and guides.
 - [`ShardCacheControl`](#message-luxir.shardcachecontrol)
 - [`ShardStats`](#message-luxir.shardstats)
 - [`SimpleQuery`](#message-luxir.simplequery)
+- [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats)
 - [`SortSpec`](#message-luxir.sortspec)
 - [`StatsRequest`](#message-luxir.statsrequest)
 - [`StatsResponse`](#message-luxir.statsresponse)
@@ -988,6 +989,10 @@ Execution details for instrumented operations. STRING/ID field facets provide pr
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.executionprofile.ops"></a>[`ops`](#field-luxir.executionprofile.ops) | 1 | [`ExecutionProfileOp`](#message-luxir.executionprofileop) | repeated |  |
+| <a id="field-luxir.executionprofile.heap_bytes"></a>[`heap_bytes`](#field-luxir.executionprofile.heap_bytes) | 2 | `uint64` | singular | Tracked execution memory still retained at the profile snapshot. |
+| <a id="field-luxir.executionprofile.heap_peak_bytes"></a>[`heap_peak_bytes`](#field-luxir.executionprofile.heap_peak_bytes) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.executionprofile.pinned_bytes"></a>[`pinned_bytes`](#field-luxir.executionprofile.pinned_bytes) | 4 | `uint64` | singular | Shared cache bytes retained by this request, separate from heap memory. |
+| <a id="field-luxir.executionprofile.pinned_peak_bytes"></a>[`pinned_peak_bytes`](#field-luxir.executionprofile.pinned_peak_bytes) | 5 | `uint64` | singular |  |
 
 <a id="message-luxir.executionprofileop"></a>
 
@@ -1163,8 +1168,8 @@ Cached field metadata payload, excluding allocator overhead and unused hash-tabl
 | <a id="field-luxir.fieldmetadatastats.opened_entry_bytes"></a>[`opened_entry_bytes`](#field-luxir.fieldmetadatastats.opened_entry_bytes) | 15 | `uint64` | singular |  |
 | <a id="field-luxir.fieldmetadatastats.names"></a>[`names`](#field-luxir.fieldmetadatastats.names) | 8 | `uint64` | singular |  |
 | <a id="field-luxir.fieldmetadatastats.name_bytes"></a>[`name_bytes`](#field-luxir.fieldmetadatastats.name_bytes) | 9 | `uint64` | singular |  |
-| <a id="field-luxir.fieldmetadatastats.live_views"></a>[`live_views`](#field-luxir.fieldmetadatastats.live_views) | 10 | `uint64` | singular |  |
-| <a id="field-luxir.fieldmetadatastats.live_view_bytes"></a>[`live_view_bytes`](#field-luxir.fieldmetadatastats.live_view_bytes) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.fieldmetadatastats.live_views"></a>[`live_views`](#field-luxir.fieldmetadatastats.live_views) | 10 | `uint64` | singular | Materialized child live-doc views and cached vector rank-liveness views, including views that borrow the live-doc words. |
+| <a id="field-luxir.fieldmetadatastats.live_view_bytes"></a>[`live_view_bytes`](#field-luxir.fieldmetadatastats.live_view_bytes) | 11 | `uint64` | singular | Heap bytes for view metadata and owned bitmaps. Borrowed bitmap words add no bytes. |
 
 <a id="message-luxir.fieldvariants"></a>
 
@@ -1522,6 +1527,7 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexstats.pin_retained_bytes"></a>[`pin_retained_bytes`](#field-luxir.indexstats.pin_retained_bytes) | 12 | `uint64` | singular | bytes whose only remaining owners are pins |
 | <a id="field-luxir.indexstats.pin_idle_drops"></a>[`pin_idle_drops`](#field-luxir.indexstats.pin_idle_drops) | 13 | `uint64` | singular |  |
 | <a id="field-luxir.indexstats.pin_budget_drops"></a>[`pin_budget_drops`](#field-luxir.indexstats.pin_budget_drops) | 14 | `uint64` | singular |  |
+| <a id="field-luxir.indexstats.freshness"></a>[`freshness`](#field-luxir.indexstats.freshness) | 20 | [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats) | singular | shared stores only |
 | <a id="field-luxir.indexstats.inverters_busy"></a>[`inverters_busy`](#field-luxir.indexstats.inverters_busy) | 15 | `uint64` | singular | Writer only: indexing inverters by state. |
 | <a id="field-luxir.indexstats.inverters_idle"></a>[`inverters_idle`](#field-luxir.indexstats.inverters_idle) | 16 | `uint64` | singular |  |
 | <a id="field-luxir.indexstats.inverters_flushing"></a>[`inverters_flushing`](#field-luxir.indexstats.inverters_flushing) | 17 | `uint64` | singular |  |
@@ -2466,6 +2472,27 @@ Forgiving end-user query for raw search-box input. Malformed query text degrades
 | <a id="field-luxir.simplequery.operator"></a>[`operator`](#field-luxir.simplequery.operator) | 3 | [`Match.Operator`](#enum-luxir.match.operator) | singular | How adjacent clauses combine. Unset = OR (any clause may match). |
 | <a id="field-luxir.simplequery.min_match"></a>[`min_match`](#field-luxir.simplequery.min_match) | 4 | `int32` | singular | Minimum number of top-level optional clauses that must match (mirrors BooleanQuery.min\_match). Silently inapplicable when the parsed top level cannot honor it (a single clause, required clauses from + or the AND operator). |
 | <a id="field-luxir.simplequery.allowed_fields"></a>[`allowed_fields`](#field-luxir.simplequery.allowed_fields) | 5 | `string` | repeated | Narrows which field names the field:value syntax may reach. Empty = every queryable schema field. It can only narrow that set - listing a name the schema cannot query does not make it work. A field: token outside the allowed set is literal text, never an error. |
+
+<a id="message-luxir.snapshotfreshnessstats"></a>
+
+### luxir.SnapshotFreshnessStats
+
+Shared stores only: how recently this node confirmed the selected snapshot.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.snapshotfreshnessstats.poll_interval_ms"></a>[`poll_interval_ms`](#field-luxir.snapshotfreshnessstats.poll_interval_ms) | 1 | `uint64` | singular | effective --store.refresh-poll-ms |
+| <a id="field-luxir.snapshotfreshnessstats.admission_margin_ms"></a>[`admission_margin_ms`](#field-luxir.snapshotfreshnessstats.admission_margin_ms) | 2 | `uint64` | singular | effective --store.refresh-margin-ms |
+| <a id="field-luxir.snapshotfreshnessstats.retention_ms"></a>[`retention_ms`](#field-luxir.snapshotfreshnessstats.retention_ms) | 3 | `uint64` | singular | effective --store.retention-ms |
+| <a id="field-luxir.snapshotfreshnessstats.observed"></a>[`observed`](#field-luxir.snapshotfreshnessstats.observed) | 4 | `bool` | singular | at least one observation has succeeded |
+| <a id="field-luxir.snapshotfreshnessstats.admissible"></a>[`admissible`](#field-luxir.snapshotfreshnessstats.admissible) | 5 | `bool` | singular | requests are admitted now |
+| <a id="field-luxir.snapshotfreshnessstats.observation_age_ms"></a>[`observation_age_ms`](#field-luxir.snapshotfreshnessstats.observation_age_ms) | 6 | `uint64` | singular | time since the last successful observation started |
+| <a id="field-luxir.snapshotfreshnessstats.refresh_lag_ms"></a>[`refresh_lag_ms`](#field-luxir.snapshotfreshnessstats.refresh_lag_ms) | 7 | `uint64` | singular | Age beyond the configured poll interval, not commit age. |
+| <a id="field-luxir.snapshotfreshnessstats.observations"></a>[`observations`](#field-luxir.snapshotfreshnessstats.observations) | 8 | `uint64` | singular | successful observations, unchanged ones included |
+| <a id="field-luxir.snapshotfreshnessstats.refresh_failures"></a>[`refresh_failures`](#field-luxir.snapshotfreshnessstats.refresh_failures) | 9 | `uint64` | singular | observations that failed |
+| <a id="field-luxir.snapshotfreshnessstats.rejected_admissions"></a>[`rejected_admissions`](#field-luxir.snapshotfreshnessstats.rejected_admissions) | 10 | `uint64` | singular | requests refused as storage\_refresh\_stale |
 
 <a id="message-luxir.sortspec"></a>
 

@@ -10,6 +10,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <future>
+#include <condition_variable>
+#include <thread>
 #include <oneapi/tbb/task_arena.h>
 #include "Collection.h"
 #include "CollectionEvents.h"
@@ -21,6 +24,7 @@
 namespace luxir {
 
 namespace api { struct SchemaDef; }
+class ControlExecutor;
 
 // Owns a node's collections: storage, the name -> collection map, and every
 // transition of it (startup discovery, creation, activation of a new
@@ -112,6 +116,12 @@ private:
     ~Transition();
   };
 
+  CommitSnapshotRegistry::Now now;
+  std::mutex refreshMutex; // Serializes control passes, including explicit refreshes.
+  std::mutex refreshWaitMutex;
+  std::condition_variable_any refreshWake;
+  std::jthread refreshThread; // Only schedules work; storage I/O runs on the control executor.
+  void refreshShared();
   std::shared_ptr<SchemaCache> schemas = std::make_shared<SchemaCache>();
   std::shared_ptr<Metrics> metrics;
   const LuxirConfig& config;
@@ -165,8 +175,12 @@ private:
 
 public:
   Collections(const LuxirConfig& config, std::string lifetime, CollectionEvents& events, IndexRamBudget& indexRamBudget,
-              oneapi::tbb::task_arena& arena, std::shared_ptr<Metrics> metrics = Metrics::detached());
+              oneapi::tbb::task_arena& arena, std::shared_ptr<Metrics> metrics = Metrics::detached(),
+              CommitSnapshotRegistry::Now now = CommitSnapshotRegistry::Clock::now);
   ~Collections();
+  void startRefresh(ControlExecutor& control, bool background);
+  void stopRefresh();
+  std::future<void> refreshSharedStorage(ControlExecutor& control);
 
   // A tenant or collection name: [a-z][a-z0-9_]*, at most 255 bytes.
   static void validateName(std::string_view name, std::string_view kind = "collection");

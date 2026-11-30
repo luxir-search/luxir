@@ -4,11 +4,13 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <stdexcept>
 
+#include "luxir/codec/LinearPack.h"
 #include "luxir/schema/FieldType.h"
 #include "luxir/store/OutputStream.h"
 #include "Postings.h"
@@ -27,8 +29,9 @@ struct Slice {
   seg_location location;  // File number and offset of the first byte.
   uint64_t bytes = 0;     // Length of the slice.
 
-  // A present slice may have zero bytes.
-  bool has_value() const noexcept { return !location.isNull(); }
+  // A present slice may have zero bytes. Only a null location with zero
+  // bytes is absent, so file 0's header (bytes at offset 0) is present.
+  bool has_value() const noexcept { return bytes != 0 || !location.isNull(); }
   explicit operator bool() const noexcept { return has_value(); }
 
   seg_location end() const { return location.addOffset(bytes); }
@@ -46,11 +49,10 @@ struct Slice {
 // Byte length of the monotonic payload before its block metadata, if the slice fits.
 std::optional<uint64_t> monotonicBlocksBytes(Slice slice, int64_t numValues) noexcept;
 
-// Consecutive term blocks with a common base for dictionary and posting offsets.
+// Consecutive term blocks with common docs and positions streams.
 struct TermRun {
   int32_t firstTermOrd;      // Ordinal within the field of this run's first term.
   int32_t firstBlockOrd;     // Ordinal within the field of this run's first dictionary block.
-  uint64_t dictionaryStart;  // Byte offset of this run's first block within the field's dictionary.
   Slice docs;                // Doc IDs and frequencies, null for an empty stream.
   Slice positions;           // Positions, null for an empty stream.
 
@@ -65,18 +67,26 @@ struct TermRun {
   bool operator==(const TermRun&) const = default;
 };
 
-// Dictionary blocks, the aligned offset table, then the trie on one checkout.
+// Dictionary blocks, packed field-relative block starts, then the trie, contiguous in one file.
 struct Terms {
-  using BlockOffset = uint32_t;
-  static constexpr size_t OFFSETS_ALIGN = alignof(BlockOffset);
-
   seg_location location;          // First dictionary block.
-  uint64_t dictionaryBytes = 0;   // Dictionary blocks up to the alignment padding.
+  uint64_t dictionaryBytes = 0;   // Byte length of the dictionary blocks.
   uint64_t trieBytes = 0;         // Trie extent including decoder slack.
   uint64_t trieRootOffset = 0;    // Root offset relative to the start of the trie.
   std::span<const TermRun> runs;  // Run starts in term order.
 
   Slice dictionaryBlocks() const { return {location, dictionaryBytes}; }
+
+  static constexpr uint8_t blockOffsetWidth(uint64_t bytes, uint32_t blocks) noexcept {
+    static_assert(std::bit_width(seg_location::maxOffset()) <= LinearPack::MAX_BITS);
+    assert(blocks && bytes);
+    return blocks == 1 ? 0 : (uint8_t) std::bit_width(bytes - 1);
+  }
+
+  Slice blockOffsets(int32_t blocks) const {
+    auto width = blockOffsetWidth(dictionaryBytes, blocks);
+    return {dictionaryBlocks().end(), LinearPack::packedByteSize(blocks, width)};
+  }
 
   bool operator==(const Terms& other) const {
     return location == other.location && dictionaryBytes == other.dictionaryBytes && trieBytes == other.trieBytes
@@ -86,8 +96,6 @@ struct Terms {
 
 // Dictionary layout derived from the last run and the indexed term count.
 int32_t termBlockCount(const Terms& terms, int64_t numTerms) noexcept;
-uint64_t termBlockOffsetsStart(uint64_t dictionaryEnd) noexcept;
-Slice termBlockOffsets(const Terms& terms, int64_t numTerms);
 Slice termTrie(Slice offsets, uint64_t trieBytes);
 
 // Column of int64 values (integers, sortable float bits, dates, geo and interval

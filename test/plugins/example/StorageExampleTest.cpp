@@ -1,17 +1,21 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <unistd.h>
 
 #include "CountingStorage.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/reader/OwnershipShape.h"
 #include "luxir/search/ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/store/Manifest.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/CorruptionMarker.h"
 #include "luxir/store/FileIOException.h"
@@ -43,11 +47,12 @@ protected:
     req->schema = req->reader->schema();
     ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr));
 
-    auto before = counters->totalSubmissions();
+    auto asks = [&] { return counters->totalChecks(); };
+    auto before = asks();
     auto* root = ProtobufSearchParser(*req).parse();
-    EXPECT_EQ(before, counters->totalSubmissions());
+    EXPECT_EQ(before, asks());
     req->materialize();
-    EXPECT_GT(counters->totalSubmissions(), before);
+    EXPECT_GT(asks(), before);
     root->init();
   }
 };
@@ -71,6 +76,26 @@ TEST_F(StorageExampleTest, nodeRunsOnPluginBackendAndLayer) {
   EXPECT_GT(layer->counters->count("create", label), 0u);
   EXPECT_GT(layer->counters->count("open"), 0u);
   EXPECT_NE(node.collections().storage().describe().find("counting(counting_ram)"), std::string::npos);
+}
+
+TEST_F(StorageExampleTest, cacheLayerUsesPluginSourcesThroughTheCheckedWrapper) {
+  LuxirConfig config;
+  config.store.backend = "counting_ram";
+  config.store.layers = {"counting", "cache"};
+  config.store.options = {{"cache", {{"bytes", "32MiB"}}}};
+  config.store.checked_dir.sync = "throw";
+  LuxirNode node(config, LuxirNode::Mode::PULL);
+  CollectionHelper h(node, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "a", "text_w", "needle"), UpdateMessage::COMMIT).success);
+  auto req = localReq(node.getSearchEngine());
+  req->topDocs("q").matchQuery("text_w", "needle").withStats();
+  req->execute(-2);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  EXPECT_GT(req->readPinnedPeak(), 0u);
+  auto& factory = node.collections().storage();
+  EXPECT_GT(factory.find<CountingLayer>()->counters->count("open"), 0u);
+  EXPECT_GT(factory.find<CacheDirFactory>()->cacheStorage()->engine()->stats().fetches, 0u);
+  EXPECT_TRUE(factory.exclusive());
 }
 
 TEST_F(StorageExampleTest, nodeIndexesMergesAndSearchesOnStrictRam) {
@@ -143,19 +168,21 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
   auto range = catalogRangeFromManifest(segment.catalog);
   auto source = SegmentCore::source(segment.seg_id, segment.creator_epoch, range, segment.max_doc, snapshot.files);
   auto primary = writer->dir.openFile(Postings::getIndexFileName(segmentName, 0));
-  auto catalogBytes = primary->acquire({range.offset, range.length});
+  OperationReadScope catalogBytesReads;
+  auto catalogBytes = catalogBytesReads.scope.pin(ReadPart(*primary, range.offset, range.length, PartKind::CATALOG).whole());
   auto catalog = SegmentCatalog::decode(
-      SegmentCatalog::readDirectory(catalogBytes.bytes(), range, primary->size()), source.files, {});
+      SegmentCatalog::readDirectory(catalogBytes, range, primary->size()), source.files, {});
 
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counters, StrictWholeFiles::DENY);
   auto reader = std::make_shared<IndexReader>(dir, snapshot);
   auto& postings = reader->segments().front().postingsReader();
   std::map<uint32_t, std::set<std::pair<uint64_t, uint64_t>>> expected, metadata;
-  auto expectPart = [&](field_parts::Slice slice, ReadClass readClass = ReadClass::DATA) {
+  auto expectPart = [&](field_parts::Slice slice, bool metadataPart = false) {
+    if (!slice.bytes) return;
     ASSERT_TRUE(slice);
     expected[slice.location.filenum()].emplace(slice.location.offset(), slice.bytes);
-    if (readClass == ReadClass::METADATA) metadata[slice.location.filenum()].emplace(slice.location.offset(), slice.bytes);
+    if (metadataPart) metadata[slice.location.filenum()].emplace(slice.location.offset(), slice.bytes);
   };
   auto check = [&] {
     postings.core().forEachBaseFile([&](uint32_t number, uint64_t) {
@@ -163,7 +190,6 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
       auto stats = counters->fileStats(name);
       EXPECT_EQ(0u, stats.wholeFileAccesses) << name;
       EXPECT_EQ(0u, stats.sizeRequests) << name;  // the manifest records every size
-      EXPECT_EQ(expected[number].size(), stats.acquires) << name;
       EXPECT_EQ(expected[number], stats.parts) << name;
       EXPECT_EQ(metadata[number], stats.metadataParts) << name;
     });
@@ -173,8 +199,9 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
     metadata[number].emplace(0, Postings::LUXIR_HEADER.size());
   });
   // The open acquires the headers and the catalog, nothing it can build later.
-  expectPart({{0, range.offset}, range.length}, ReadClass::METADATA);
+  expectPart({{0, range.offset}, range.length}, true);
   check();
+  auto asks = [&] { return counters->totalChecks(); };
 
   for (auto field : {"freqs", "body_w"}) {
     const auto* record = postings.fieldInfo(field);
@@ -183,28 +210,35 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
     ASSERT_EQ(1u, terms.runs.size());
     auto offsets = record->termBlockOffsets();
     expectPart(terms.dictionaryBlocks());
-    expectPart({offsets.location, record->termTrie().end().offset() - offsets.location.offset()}, ReadClass::METADATA);
+    expectPart(offsets, true);
+    expectPart(record->termTrie(), true);
     expectPart(terms.runs.front().docs);
     expectPart(record->normsValues(postings.maxDoc()));
     if (FieldType::hasPositions(record->flags)) expectPart(terms.runs.front().positions);
     for (int i = 0; i < 2; ++i) {
+      auto before = asks();
+      auto reads = counters->sourceReads();
       auto req = localReq(h.getSearchEngine());
       req->topDocs().matchQuery(field, "needle").fields({"_score_"}).withStats();
       req->execute(reader);
       ASSERT_TRUE(req->ok()) << req->errorMsg();
       EXPECT_EQ(4, req->getMatchCount());
       check();
+      if (i) { EXPECT_GT(asks(), before); EXPECT_EQ(reads, counters->sourceReads()); }
     }
   }
 
   // The first query that returns versions acquires the version runs, once.
-  expectPart(catalog.versionRuns().slice, ReadClass::METADATA);
+  expectPart(catalog.versionRuns().slice, true);
   for (int i = 0; i < 2; ++i) {
+    auto before = asks();
+    auto reads = counters->sourceReads();
     auto req = localReq(h.getSearchEngine());
     req->topDocs().matchQuery("freqs", "needle").fields({"_version_"});
     req->execute(reader);
     ASSERT_TRUE(req->ok()) << req->errorMsg();
     check();
+    if (i) { EXPECT_GT(asks(), before); EXPECT_EQ(reads, counters->sourceReads()); }
   }
 }
 
@@ -274,32 +308,31 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
       SCOPED_TRACE(name);
       auto after = index.counters.fileStats(name);
       auto& was = before.at(name);
-      uint64_t batches = after.batches - was.batches;
-      EXPECT_EQ(batches, after.submissions - was.submissions);
-      EXPECT_LE(batches, 3u);
       int i = std::string_view(field->dictionaryBounds()->lower).front() - '0';
       uint64_t expectedRanges = 0;
-      auto expectPart = [&](field_parts::Slice part, ReadClass cls) {
+      auto expectPart = [&](field_parts::Slice part, bool metadataPart) {
+        if (!part.bytes) return;
         ASSERT_TRUE(part);
         auto key = std::pair(part.location.offset(), part.bytes);
         EXPECT_FALSE(was.parts.contains(key));
         EXPECT_TRUE(after.parts.contains(key));
-        EXPECT_EQ(cls == ReadClass::METADATA, after.metadataParts.contains(key));
+        EXPECT_EQ(metadataPart, after.metadataParts.contains(key));
         ++expectedRanges;
       };
-      if (i < targets || i == count - 1) expectPart(field->idFilter(), ReadClass::METADATA);
+      if (i < targets || i == count - 1) expectPart(field->idFilter(), true);
       if (i < targets) {
-        expectPart(field->termNavigation(), ReadClass::METADATA);
-        expectPart(field->terms()->dictionaryBlocks(), ReadClass::DATA);
-        expectPart(versions.at(name), ReadClass::METADATA);
+        expectPart(field->termBlockOffsets(), true);
+        expectPart(field->termTrie(), true);
+        expectPart(field->terms()->dictionaryBlocks(), false);
+        expectPart(versions.at(name), true);
       }
-      EXPECT_EQ(expectedRanges, after.acquires - was.acquires);
+      EXPECT_EQ(expectedRanges, after.parts.size() - was.parts.size());
       was = std::move(after);
     }
     updates.clear();
     for (int i = 0; i < targets; ++i) updates.push_back(flatdoc("id", std::to_string(i) + "z"));
     ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT, true).success);
-    for (const auto& [name, was] : before) EXPECT_EQ(was.submissions, index.counters.fileStats(name).submissions);
+    for (const auto& [name, was] : before) EXPECT_EQ(was.parts, index.counters.fileStats(name).parts);
     EXPECT_EQ(2 * count + 1, index.writer->snapshots.readers.getReader()->liveDocs());
   }
 }
@@ -308,16 +341,21 @@ TEST_F(StorageExampleTest, idLookupPrefetchIssuesEachPhaseAcrossSegments) {
   for (bool filters : {true, false}) {
     DeleteCostIndex index(filters);
     ASSERT_NO_FATAL_FAILURE(index.seed(2));
-    // With filters, the two filter batches must be in flight together. Without
-    // filters the first submissions are metadata and data for each survivor.
-    auto gate = std::make_shared<BatchGate>(filters ? 2 : 4, std::chrono::seconds(5));
-    for (const auto& seg : index.writer->snapshots.readers.getReader()->segments()) {
-      index.counters.gateBatches(index.baseFile(seg), gate);
-    }
+    std::vector<std::set<const cache::FileState*>> frontiers;
+    index.counters.observeRounds([&](std::span<const cache::CacheRead> asks) {
+      if (asks.empty()) return;
+      bool planning = std::ranges::any_of(asks, [](const auto& ask) {
+        return ask.kind == PartKind::ID_FILTER || ask.kind == PartKind::TERM_BLOCKS;
+      });
+      if (!planning) return;
+      auto& files = frontiers.emplace_back();
+      for (const auto& ask : asks) files.insert(ask.file.get());
+    });
+    auto clear = scope_guard([&] { index.counters.observeRounds({}); });
     ASSERT_TRUE(index.h.deleteByIds({"0a", "1a"}, UpdateMessage::COMMIT).success);
-    EXPECT_FALSE(gate->timedOut());
-    EXPECT_EQ(filters ? 6u : 4u, gate->submissions());
-    EXPECT_EQ(gate->submissions(), gate->deliveries());
+    ASSERT_EQ(filters ? 2u : 1u, frontiers.size());
+    // Each frontier is one submitted round containing both segments before any wait.
+    for (const auto& files : frontiers) EXPECT_EQ(2u, files.size());
     EXPECT_EQ((std::vector<std::string>{"0z", "1z"}), allIds(index.h));
   }
 }
@@ -329,17 +367,18 @@ TEST_F(StorageExampleTest, idLookupPrefetchFailedBatchRetriesOnUse) {
     auto reader = index.writer->snapshots.readers.getReader();
     std::map<std::string, StrictStorageCounters::FileStats> before;
     for (const auto& seg : reader->segments()) before[index.baseFile(seg)] = index.counters.fileStats(index.baseFile(seg));
-    // Both cores are open, so the next submission is a prefetch batch on one of their base files.
-    index.counters.failNextRounds(1);
+    int failed = 0;
+    index.counters.observeRounds([&](std::span<const cache::CacheRead> asks) {
+      if (failed || asks.empty()) return;
+      if (asks.front().kind == (filters ? PartKind::ID_FILTER : PartKind::TERM_TRIE)) {
+        ++failed;
+        throw FileIOException("injected speculative round failure");
+      }
+    });
+    auto clear = scope_guard([&] { index.counters.observeRounds({}); });
     ASSERT_TRUE(index.h.deleteByIds({"0a", "1a"}, UpdateMessage::COMMIT).success);
-    int retried = 0;
-    for (const auto& [name, was] : before) {
-      auto after = index.counters.fileStats(name);
-      auto singles = (after.submissions - was.submissions) - (after.batches - was.batches);
-      if (singles) ++retried;
-      EXPECT_GT(after.batches, was.batches);
-    }
-    EXPECT_EQ(1, retried);  // Only the failed segment needed single acquires.
+    EXPECT_EQ(1, failed);
+    for (const auto& [name, was] : before) EXPECT_GT(index.counters.fileStats(name).checks, was.checks);
     EXPECT_EQ((std::vector<std::string>{"0z", "1z"}), allIds(index.h));
   }
 }
@@ -362,7 +401,6 @@ TEST_F(StorageExampleTest, idLookupPrefetchMergedDuplicatePostings) {
   auto after = index.counters.fileStats(name);
   EXPECT_TRUE(after.parts.contains(range));
   EXPECT_FALSE(after.metadataParts.contains(range));
-  EXPECT_EQ(after.batches - before.batches, after.submissions - before.submissions);
   EXPECT_EQ((std::vector<std::string>{"dup", "keep"}), allIds(index.h));
 }
 
@@ -387,18 +425,14 @@ TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {
   auto baseBefore = index.counters.fileStats(base);
   ASSERT_TRUE(index.h.deleteById("b", UpdateMessage::COMMIT).success);
   auto after = index.counters.fileStats(live);
-  EXPECT_EQ(before.submissions + 1, after.submissions);
-  EXPECT_EQ(before.batches, after.batches);
-  EXPECT_EQ(baseBefore.submissions, index.counters.fileStats(base).submissions);
+  EXPECT_EQ(before.checks + 2, after.checks); // Validate the file, then retain only the dense bitmap.
+  EXPECT_EQ(baseBefore.parts, index.counters.fileStats(base).parts);
   EXPECT_EQ((std::vector<std::string>{"keep"}), allIds(index.h));
 }
 
-// A manifest open issues one batch per segment file: file 0's holds its header
-// and catalog, every other file's its header. A snapshot open issues all of
-// them before it waits on any, so a gate holding back every completion until
-// the last batch arrives opens without timing out. It reads nothing more:
-// version runs and ownership shapes wait for their first use.
-TEST_F(StorageExampleTest, snapshotOpenIssuesEveryHeaderAndCatalogTogether) {
+// Open checks only headers and catalogs; first use checks the version runs.
+// SegmentResourceTest gates real source fills to check the shared open frontier and failure draining.
+TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
   LuxirConfig config;
   LuxirNode node(config);
   CollectionHelper h(node, "main");
@@ -424,14 +458,10 @@ TEST_F(StorageExampleTest, snapshotOpenIssuesEveryHeaderAndCatalogTogether) {
   auto counters = std::make_shared<StrictStorageCounters>();
   auto strict = std::make_shared<StrictDirectory>(std::shared_ptr<Directory>(writer, &writer->dir), counters,
                                                   StrictWholeFiles::DENY);
-  GatedDirectory dir(strict, dataFiles.size(), std::chrono::seconds(5));
-  auto reader = std::make_shared<IndexReader>(dir, snapshot);
+  auto reader = std::make_shared<IndexReader>(*strict, snapshot);
   ASSERT_EQ(3u, reader->segments().size());
-  EXPECT_FALSE(dir.gate.timedOut());
-  EXPECT_EQ(dataFiles.size(), dir.gate.submissions());
   for (const auto& name : dataFiles) {
     auto stats = counters->fileStats(name);
-    EXPECT_EQ(1u, stats.batches) << name;
     EXPECT_TRUE(stats.metadataParts.contains({0, Postings::LUXIR_HEADER.size()})) << name;
   }
   for (const auto& segment : info->segments) {
@@ -439,84 +469,27 @@ TEST_F(StorageExampleTest, snapshotOpenIssuesEveryHeaderAndCatalogTogether) {
     auto range = catalogRangeFromManifest(segment.catalog);
     EXPECT_TRUE(counters->fileStats(name).metadataParts.contains({range.offset, range.length})) << name;
   }
-  // The open submitted those batches and nothing else; the first use of the
-  // version runs acquires them as one more round.
-  EXPECT_EQ(dataFiles.size(), counters->totalSubmissions());
+  // Each catalog is checked in the transient round and again for its persistent owner.
+  auto checks = dataFiles.size() + 2 * info->segments.size();
+  EXPECT_EQ(checks, counters->totalChecks());
   reader->segments().front().segmentCore().versionRuns();
-  EXPECT_EQ(dataFiles.size() + 1, counters->totalSubmissions());
+  EXPECT_EQ(checks + 1, counters->totalChecks());
 
-  // A later batch acquires only the parts the segment does not hold yet,
-  // and slice() of them then makes no request. The catalog stays held; the
-  // header's hold went once the open checked it.
+  // A batch keeps its successful coverage in the operation, including overlapping asks.
   auto& core = reader->segments().front().postingsReader().core();
-  auto name = Postings::getIndexFileName(core.segmentName(), 0);
-  auto before = counters->fileStats(name);
-  auto catalog = core.catalogRange();
-  field_parts::Slice parts[] = {{{0, 0}, 2}, {{0, 2}, 3}, {{0, 0}, 2}, {{0, catalog.offset}, catalog.length},
-                                {{0, 0}, Postings::LUXIR_HEADER.size()}};
-  core.acquireSlices(parts, ReadClass::METADATA);
-  auto after = counters->fileStats(name);
-  EXPECT_EQ(before.batches + 1, after.batches);
-  EXPECT_EQ(before.acquires + 3, after.acquires);
-  auto bytes = core.slice(parts[1], ReadClass::METADATA);
+  auto sourceReads = counters->sourceReads();
+  field_parts::Slice parts[] = {{{0, 0}, 2}, {{0, 2}, 3}, {{0, 0}, 2}};
+  OperationReadScope reads;
+  ReadRound round(reads.scope);
+  for (auto part : parts) round.require(core.part(part, PartKind::HEADER).whole());
+  round.submit();
+  round.wait();
+  for (size_t i = 0; i < std::size(parts); ++i) ASSERT_TRUE(round.ok(i));
+  round.adopt();
+  auto bytes = reads.scope.pin(core.part(parts[1], PartKind::HEADER).whole());
   EXPECT_EQ(Postings::LUXIR_HEADER.substr(2, 3), std::string_view(bytes.data(), bytes.size()));
-  EXPECT_EQ(core.slice(parts[0], ReadClass::METADATA).data(), core.slice(parts[2], ReadClass::METADATA).data());
-  EXPECT_EQ(after.acquires, counters->fileStats(name).acquires);
-}
-
-// Batch failures surface in segment order, naming the segment, whichever
-// completes first: the gate completes the second segment's batch first.
-TEST_F(StorageExampleTest, openReportsTheLowestSegmentsBatchFailure) {
-  LuxirConfig config;
-  LuxirNode node(config);
-  CollectionHelper h(node, "main");
-  auto writer = h.getIndexWriter();
-  for (int i = 0; i < 2; ++i) {
-    ASSERT_TRUE(h.indexAll({flatdoc("id", std::to_string(i))}, UpdateMessage::COMMIT).success);
-  }
-  auto info = readDurableIndexInfo(writer->dir);
-  ASSERT_EQ(2u, info->segments.size());
-  auto strict = std::make_shared<StrictDirectory>(std::shared_ptr<Directory>(writer, &writer->dir),
-                                                  std::make_shared<StrictStorageCounters>());
-  GatedDirectory dir(strict, 2, std::chrono::seconds(5));
-  std::vector<std::string> names;
-  for (const auto& segment : info->segments) {
-    names.push_back(Postings::segmentKey(segment.seg_id, segment.creator_epoch));
-    dir.failing.insert(Postings::getIndexFileName(names.back(), 0));
-  }
-  std::vector<std::shared_ptr<SegmentCore>> cores(2);
-  try {
-    SegmentCore::open(dir, info->segments, cores);
-    FAIL() << "the open should fail";
-  } catch (const ApiError& e) {
-    std::string_view message(e.what());
-    EXPECT_TRUE(message.contains(std::format("Segment '{}'", names[0])) && !message.contains(names[1])) << message;
-  }
-  EXPECT_FALSE(dir.gate.timedOut());
-}
-
-// When a later segment's open throws, the open waits for the batches already
-// in flight to complete into their cores before it releases them.
-TEST_F(StorageExampleTest, failedOpenWaitsForBatchesInFlight) {
-  LuxirConfig config;
-  LuxirNode node(config);
-  CollectionHelper h(node, "main");
-  auto writer = h.getIndexWriter();
-  ASSERT_TRUE(h.indexAll({flatdoc("id", "a")}, UpdateMessage::COMMIT).success);
-  auto info = readDurableIndexInfo(writer->dir);
-  ASSERT_EQ(1u, info->segments.size());
-  std::vector<api::SegmentInfo> segments{info->segments[0], info->segments[0]};
-  ++segments[1].creator_epoch;  // Names none of the listed files, so its open throws.
-
-  auto counters = std::make_shared<StrictStorageCounters>();
-  auto strict = std::make_shared<StrictDirectory>(std::shared_ptr<Directory>(writer, &writer->dir), counters);
-  // Holds the first segment's batch for one from the second that never comes.
-  GatedDirectory dir(strict, 2, std::chrono::milliseconds(50));
-  std::vector<std::shared_ptr<SegmentCore>> cores(segments.size());
-  EXPECT_THROW(SegmentCore::open(dir, segments, cores), std::runtime_error);
-  EXPECT_EQ(1u, dir.gate.deliveries());
-  EXPECT_TRUE(dir.gate.timedOut());
-  EXPECT_EQ(0u, counters->liveStats().holds);
+  EXPECT_EQ(round.view(0).data(), reads.scope.pin(core.part(parts[2], PartKind::HEADER).whole()).data());
+  EXPECT_EQ(sourceReads, counters->sourceReads());
 }
 
 // The canonical query shapes read parts, never whole segment files, need no
@@ -672,7 +645,7 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
   EXPECT_EQ(2, reader->liveDocs());
   EXPECT_EQ(2, leaf.numLive());
   EXPECT_TRUE(leaf.hasDeletes());
-  EXPECT_EQ(0u, counters->fileStats(liveName).acquires);
+  EXPECT_EQ(0u, counters->fileStats(liveName).checks);
   EXPECT_EQ(0u, counters->fileStats(liveName).sizeRequests);
 
   // A failed read fails the request; the next one decodes the bitmap.
@@ -687,7 +660,7 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
   auto req = search();
   ASSERT_TRUE(req->ok()) << req->errorMsg();
   EXPECT_EQ(2, req->getMatchCount());
-  EXPECT_EQ(1u, counters->fileStats(liveName).acquires);
+  EXPECT_EQ(2u, counters->fileStats(liveName).checks); // Transient validation and the persistent bitmap.
   ASSERT_TRUE(leaf.liveDocs());
   EXPECT_EQ(2, leaf.liveDocs()->numLive());
 }
@@ -722,7 +695,7 @@ TEST_F(StorageExampleTest, unknownBackendAndLayerNamesListRegistered) {
     LuxirNode node(config);
     FAIL() << "expected an unknown layer error";
   } catch (const std::invalid_argument& e) {
-    EXPECT_NE(std::string(e.what()).find("valid layers: counting"), std::string::npos) << e.what();
+    EXPECT_NE(std::string(e.what()).find("valid layers: cache, counting"), std::string::npos) << e.what();
   }
 }
 

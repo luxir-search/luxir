@@ -294,8 +294,8 @@ struct ReplicationFollower::Impl {
     }
     binding.source = "http://" + source.authority;
     metadata = node.collections().storage().directory(StorageRoot::NODE_PRIVATE, "");
-    if (auto stored = metadata->openFile("replication.json")) {
-      auto existing = ReplicationState::read(*stored);
+    if (auto stored = metadata->readAll("replication.json")) {
+      auto existing = ReplicationState::read(std::move(*stored));
       existing.source = binding.source;
       binding = std::move(existing);
     } else {

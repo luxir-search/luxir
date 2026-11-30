@@ -1,0 +1,108 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <stdexcept>
+#include <string>
+
+namespace luxir::cache {
+
+// Named points of the slow paths, for tests that force an interleaving. No pin group, file or
+// registry lock is held at any of them. The PASS and SCAN points and CLOSE_MARKED run with the
+// coordinator mutex held: a hook there may pin, submit, adopt and release, but it must not run a
+// pass, close a file's last handle, or release a ledger that names a closed file.
+enum class HookPoint : uint8_t {
+  PIN_SLOW,        // tryPin found no coverage in its ledger and has not yet recorded the pin.
+  OPEN_BUILT,      // open() looked up its identity, found nothing and built a state it has not yet published.
+  CLOSE_BEGIN,     // A handle's last reference is gone; its close has not taken any lock yet.
+  CLOSE_MARKED,    // The close marked its state as without a handle; the state is not yet looked at.
+  PASS_RETIRED,    // Victims are retired; the node table is not yet read.
+  PASS_SNAPSHOT,   // The node count is read; no ledger node is scanned yet.
+  SCAN_NODE,       // One more node has been scanned; others have not.
+  PASS_SCANNED,    // Every node is scanned; no victim is resolved yet.
+  PASS_FREEING,    // A run of unpinned victims is marked freeing; its memory is not yet discarded.
+  PASS_DISCARDED,  // The run's memory is discarded; its chunks are not yet published absent.
+  PASS_END
+};
+
+struct CacheOptions {
+  uint64_t chunkBytes = 64 * 1024;  // Power of two, and a multiple of the page size.
+  // Hard cap on everything the core allocates: data, per-file state, and its own bookkeeping
+  // (ledgers, record nodes, pin groups, tables, queued work). Zero leaves the cap to the allocation
+  // accounts alone, and then no background reserve is kept.
+  uint64_t capacityBytes = 0;
+  // The part of the cap that file data leaves to the core's bookkeeping, so that a new ledger or a pin
+  // of resident bytes does not have to evict, and cannot fail, just because data filled the cap.
+  // Bookkeeping beyond it competes with data. Zero: 1/256 of the cap.
+  uint64_t bookkeepingReserveBytes = 0;
+  bool evict = true;  // False is the bring-up mode: every cap is enforced and nothing is evicted.
+  uint64_t reclaimBatchBytes = 16 * 1024 * 1024;  // Victims one coordinator pass retires.
+  // Headroom the background coordinator keeps under capacityBytes. Zero runs no thread: reclaim then
+  // happens only as the one attempt of a required ask.
+  uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
+  uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
+  uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
+  double mergeAmplification = 1.25;  // Bytes read over bytes asked that a merge across a gap may reach.
+  uint32_t transientRetries = 3;  // Reissues of one shared fetch whose op reported EAGAIN.
+  std::chrono::microseconds retryDelay = std::chrono::microseconds(1000);  // Before a reissue no completion paces.
+  std::function<void(HookPoint)> testHook;  // Called at each HookPoint when set.
+  std::function<bool()> testFailDiscard;    // When set and true, the next discard of chunk memory fails.
+};
+
+// A required ask did not fit: the caps were reached and the one bounded reclaim attempt freed too little.
+class CacheFullError : public std::runtime_error {
+  uint64_t neededBytes;
+  uint64_t budgetBytes;
+  uint64_t chargedBytes;
+  uint64_t loadingBytes;
+  uint64_t pinnedBytes;
+  bool didScan;
+public:
+  CacheFullError(uint64_t needed, uint64_t budget, uint64_t charged, uint64_t loading, uint64_t pinnedObserved,
+                 bool scanned);
+  uint64_t needed() const noexcept { return neededBytes; }
+  uint64_t budget() const noexcept { return budgetBytes; }  // Zero when an allocation account refused, not the core.
+  uint64_t charged() const noexcept { return chargedBytes; }
+  uint64_t loading() const noexcept { return loadingBytes; }
+  // Bytes the reclaim attempt retired and found pinned. Observed by that one scan, not a total.
+  uint64_t pinnedObserved() const noexcept { return pinnedBytes; }
+  bool scanned() const noexcept { return didScan; }  // False when eviction is off: no attempt ran.
+};
+
+// A snapshot of counters for tests, measurement and diagnostics. Each field is read on its own.
+struct CacheStats {
+  uint64_t chargedBytes = 0;      // Everything now charged: data, file state and engine bookkeeping.
+  uint64_t peakChargedBytes = 0;
+  uint64_t engineBytes = 0;       // Of chargedBytes: the engine's own bookkeeping.
+  uint64_t staleChunks = 0;       // Chunks whose memory could not be discarded: charged, not readable.
+  uint64_t loadingBytes = 0;
+  uint64_t residentBytes = 0;
+  uint64_t files = 0;             // File states alive, including ones kept only by ledger records.
+  uint64_t ledgerNodes = 0;       // Ledger nodes ever created; idle ones stay pooled.
+  uint64_t ledgerGroups = 0;      // Pin groups ever created; idle ones stay pooled.
+  uint64_t fetches = 0;           // Source ops completed.
+  uint64_t fetchBytes = 0;
+  uint64_t fetchFailures = 0;
+  uint64_t fetchRetries = 0;
+  uint64_t joins = 0;             // Required asks that waited on a fetch another ask started.
+  uint64_t gapBytes = 0;          // Bytes read only because a merge crossed them.
+  uint64_t advisoryDropped = 0;
+  uint64_t admissionAttempts = 0; // Reclaim attempts run for a required ask.
+  uint64_t admissionFailures = 0;
+  uint64_t rescues = 0;           // Retired chunks an asker took back.
+  uint64_t passes = 0;
+  uint64_t passNs = 0;
+  uint64_t scanNs = 0;
+  uint64_t discardNs = 0;
+  uint64_t retiredChunks = 0;
+  uint64_t restoredChunks = 0;    // Retired chunks a pass kept: pinned or rescued.
+  uint64_t discardedChunks = 0;
+  uint64_t discardFailures = 0;
+  uint64_t scannedNodes = 0;
+  uint64_t scannedRecords = 0;
+};
+
+} // namespace luxir::cache

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -52,8 +53,9 @@ void withPointsOptions(std::span<const Point> expected,
   dir.finishFile(*file);
 
   auto inputFile = dir.openFile("points");
-  auto hold = inputFile->acquire({0, inputFile->size()});
-  InputStream input = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*inputFile, 0, inputFile->size(), PartKind::POINTS).whole());
+  InputStream input = InputStream(hold.data(), hold.data() + hold.size());
   PointsReader reader(input, data.pointsStart, data.pointsMetaOff, data.directoryBytes);
   reader.validate();
   EXPECT_EQ(expected.size(), reader.pointCount());

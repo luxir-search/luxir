@@ -1,0 +1,44 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "luxir/server/LuxirNode.h"
+#include "luxir/search/SearchEngine.h"
+#include "LocalReq.h"
+#include "luxir/store/cache/CacheDirectory.h"
+#include "luxir/store/ReadScopeBinding.h"
+
+namespace luxir::test {
+
+// Unset keeps the existing benchmark fixture; selected modes reopen the same immutable snapshot.
+std::string_view benchmarkReadMode();
+
+class BenchmarkReadIndex {
+  std::filesystem::path temporary;
+  std::shared_ptr<StorageMemory> node;
+  std::shared_ptr<Directory> directory;
+  std::shared_ptr<CacheStorage> cache;
+  std::vector<std::shared_ptr<InputFile>> files; // Retain identities after warming, but retain no warmup pins.
+  std::shared_ptr<IndexReader> view;
+  uint64_t warmFetches = 0;
+public:
+  explicit BenchmarkReadIndex(IndexWriter& writer, std::string_view mode = benchmarkReadMode());
+  ~BenchmarkReadIndex();
+  const std::shared_ptr<IndexReader>& reader() const { return view; }
+  bool stayedWarm() const { return !cache || cache->engine()->stats().fetches == warmFetches; }
+};
+
+// Use the actual request entitlement, with fresh pins for each query, also in the direct baseline.
+class BenchmarkReadRequest {
+  std::optional<LocalReqHandle> request;
+  std::optional<ReadScopeBinding> binding;
+public:
+  BenchmarkReadRequest() {
+    if (!benchmarkReadMode().empty()) {
+      request.emplace(localReq(LuxirTest::luxirNode->getSearchEngine()));
+      binding.emplace(&(*request)->readScope);
+    }
+  }
+};
+
+} // namespace luxir::test

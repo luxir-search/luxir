@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <charconv>
 #include "bench/luxir_bench.h"
 #include "test/TestIndex.h"
@@ -10,6 +11,7 @@ using namespace luxir;
 
 template <class IterType>
 static void BM_IntCol(benchmark::State& state, int32_t nDocs, int32_t docDelta, int64_t maxVal, int skip) {
+  luxir::test::TestReadScope reads;
   Rng rng(0);
   test::TestIndex testIndex;
   test::TestField testField(testIndex, "foo_i");
@@ -65,9 +67,11 @@ static void BM_IntCol(benchmark::State& state, int32_t nDocs, int32_t docDelta, 
 }
 
 void BM_IntColSparse(benchmark::State& state, int32_t nDocs, int32_t docDelta, int64_t maxVal, int skip) {
+  luxir::test::TestReadScope reads;
   BM_IntCol<IntColReader::SparseIterator>(state, nDocs, docDelta, maxVal, skip);
 }
 void BM_IntColBulk(benchmark::State& state, int32_t nDocs, int32_t docDelta, int64_t maxVal, int skip) {
+  luxir::test::TestReadScope reads;
   BM_IntCol<IntColReader::BulkIterator>(state, nDocs, docDelta, maxVal, skip);
 }
 

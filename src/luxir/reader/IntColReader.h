@@ -53,9 +53,9 @@ public:
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
     const auto* number = fieldInfo.numberColumn();
     if (!number) missingColumn(fieldInfo, "number");
-    auto blocks = reader.core().slice(number->blocks());
+    auto blocks = reader.core().slice(number->blocks(), PartKind::COLUMN);
     auto indexSlice = number->index();
-    auto index = reader.core().slice(indexSlice, ReadClass::METADATA);
+    auto index = reader.core().slice(indexSlice, PartKind::COLUMN_INDEX);
     leaves = readNumericLeafMeta(index, fieldInfo.numValues,
         segmentReadContext(reader.core(), fieldInfo, indexSlice.location.filenum()));
     open(blocks.data(), index, fieldInfo.numValues);

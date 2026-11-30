@@ -93,7 +93,7 @@ bool promote(const std::filesystem::path& dataDir, std::ostream& output, bool ve
   auto lifetime = newUuid();
   TenantCatalog::recover(factory, true, node, lifetime);
   auto metadata = factory.directory(StorageRoot::NODE_PRIVATE, "");
-  auto state = ReplicationState::read(*metadata->openFile("replication.json"));
+  auto state = ReplicationState::read(metadata->readAll("replication.json").value());
   size_t promotedCount = 0, failed = 0;
   for (const auto& id : TenantCatalog::collections(factory)) {
     try {

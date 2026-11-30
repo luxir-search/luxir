@@ -47,37 +47,49 @@ void ReaderManager::publish(std::shared_ptr<const CommitSnapshot> snapshot, std:
 
 void ReaderManager::testReset() {
   std::lock_guard lock(indexReaderMutex);
-  closed.store(false);
+  admission.store(freshness ? 2 : 0);
+  if (freshness) freshness->observedAt.store(-1);
   published.store(nullptr);
   indexReader.store(nullptr, std::memory_order_release);
   filterCache = std::make_shared<FilterCache>(originalFilterCacheConfig);
 }
 
-std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us) {
-  checkOpen();
-  // A newer commit exists and the caller wants it (freshness_us == 0: always
-  // the newest; otherwise only once the reader's commit is older than that).
-  auto stale = [&](const IndexReader& reader) {
-    if (lastAdvertisedCommitTime.load(std::memory_order_relaxed) <= reader.commitTime()) return false;
-    if (freshness_us == 0) return true;
-    auto now = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    return now - reader.commitTime() > freshness_us;
-  };
-  auto schemaChanged = [&](const IndexReader& reader) {
-    return publishedSchemaGen.load(std::memory_order_relaxed) > reader.schema()->gen_;
-  };
+// A newer commit exists and the caller wants it (freshness_us == 0: always the
+// newest; otherwise only once the reader's commit is older than that). Under the
+// reader lock, a newest-wanted reader is also stale behind the published snapshot.
+bool ReaderManager::stale(const IndexReader& reader, uint64_t freshness_us, bool checkPublished) const {
+  if (checkPublished && !freshness_us) {
+    auto current = published.load(std::memory_order_acquire);
+    if (current && current->id.index_gen != reader.commitId()) return true;
+  }
+  if (lastAdvertisedCommitTime.load(std::memory_order_relaxed) <= reader.commitTime()) return false;
+  if (freshness_us == 0) return true;
+  auto now = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  return now - reader.commitTime() > freshness_us;
+}
 
+bool ReaderManager::schemaChanged(const IndexReader& reader) const {
+  return publishedSchemaGen.load(std::memory_order_relaxed) > reader.schema()->gen_;
+}
+
+std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us) {
+  // Same byte load and branch as the local closed check; no clock or policy load on local storage.
+  if (admission.load(std::memory_order_acquire)) return getFreshReader();
   // Fast path, no lock: the published reader is acceptable as it is, so a
   // reopen in progress on another thread never delays this request.
   auto reader = indexReader.load(std::memory_order_acquire);
-  if (reader && !stale(*reader) && !schemaChanged(*reader)) return reader;
+  if (reader && !stale(*reader, freshness_us, false) && !schemaChanged(*reader)) return reader;
 
+  return openReader(freshness_us);
+}
+
+std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us) {
   // One thread reopens or swaps the schema; the others that need the result
   // wait here and then find it published, so re-check under the lock.
   const std::lock_guard<std::mutex> readerLock(indexReaderMutex);
-  reader = indexReader.load(std::memory_order_acquire);
-  if (!reader || stale(*reader) || schemaChanged(*reader)) {
+  auto reader = indexReader.load(std::memory_order_acquire);
+  if (!reader || stale(*reader, freshness_us, true) || schemaChanged(*reader)) {
     MetricWork metric(*metrics, MetricStage::READER_REFRESH);
     auto openPublished = [&](IndexReader* previous) {
       for (;;) {
@@ -100,6 +112,64 @@ std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us) {
     publishReader(reader);
   }
   return reader;
+}
+
+void ReaderManager::enableFreshness(SnapshotFreshnessPolicy policy, Now now) {
+  if (policy.poll.count() <= 0 || policy.poll >= policy.margin || policy.margin >= policy.retention) {
+    throw std::invalid_argument("shared-store freshness requires 0 < poll < margin < retention");
+  }
+  freshness = std::make_unique<Freshness>(policy, std::move(now));
+  admission.store(2, std::memory_order_release);
+}
+
+bool ReaderManager::observed(const std::shared_ptr<const CommitSnapshot>& snapshot, Clock::time_point started) {
+  if (!freshness || isClosed() || published.load() != snapshot) return false;
+  auto time = std::chrono::duration_cast<std::chrono::milliseconds>(started.time_since_epoch()).count();
+  auto previous = freshness->observedAt.load(std::memory_order_relaxed);
+  while (previous < time && !freshness->observedAt.compare_exchange_weak(previous, time, std::memory_order_release)) {}
+  freshness->observations.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+ReaderManager::FreshnessStats ReaderManager::freshnessStats() const {
+  FreshnessStats out;
+  if (!freshness) return out;
+  out.policy = freshness->policy;
+  auto observed = freshness->observedAt.load(std::memory_order_acquire);
+  out.observed = observed >= 0;
+  out.ageMs = out.observed ? (uint64_t)std::max((int64_t)0, freshness->time() - observed) : 0;
+  out.lagMs = out.ageMs > (uint64_t)out.policy.poll.count() ? out.ageMs - out.policy.poll.count() : 0;
+  out.admissible = out.observed && !isClosed() && out.ageMs <= (uint64_t)out.policy.margin.count();
+  out.observations = freshness->observations.load(std::memory_order_relaxed);
+  out.failures = freshness->failures.load(std::memory_order_relaxed);
+  out.rejections = freshness->rejections.load(std::memory_order_relaxed);
+  return out;
+}
+
+void ReaderManager::requireFresh() {
+  auto observed = freshness->observedAt.load(std::memory_order_acquire);
+  auto age = observed >= 0 ? std::max((int64_t)0, freshness->time() - observed) : -1;
+  if (age >= 0 && age <= freshness->policy.margin.count()) return;
+  freshness->rejections.fetch_add(1, std::memory_order_relaxed);
+  throw ApiError(ErrorKind::UNAVAILABLE, "storage_refresh_stale",
+      "shared-store observation is stale: age_ms=" + std::to_string(age)
+      + " admission_margin_ms=" + std::to_string(freshness->policy.margin.count()));
+}
+
+std::shared_ptr<IndexReader> ReaderManager::getFreshReader() {
+  for (;;) {
+    checkOpen();
+    requireFresh();
+    auto reader = indexReader.load(std::memory_order_acquire);
+    auto current = published.load(std::memory_order_acquire);
+    if (!reader || !current || reader->commitId() != current->id.index_gen
+        || reader->schema() != current->schema) reader = openReader(0);
+    // Opening may outlast the margin. A newer observation must not authorize an older candidate.
+    checkOpen();
+    requireFresh();
+    current = published.load(std::memory_order_acquire);
+    if (current && reader->commitId() == current->id.index_gen && reader->schema() == current->schema) return reader;
+  }
 }
 
 void ReaderManager::SegmentStats::readSpaces(const SegmentCore& core) {

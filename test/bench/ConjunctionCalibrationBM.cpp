@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <charconv>
 #include <cstdlib>
 
@@ -174,6 +175,7 @@ struct Fixture {
 };
 
 void statistics(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   state.counters["scan"] = (double)SkipStats::numericPredicateScanArms;
   state.counters["zone"] = (double)SkipStats::numericPredicateZoneArms;
   state.counters["verify"] = (double)SkipStats::numericPredicateSparseVerifyArms;
@@ -190,6 +192,7 @@ void statistics(benchmark::State& state) {
 }
 
 void calibration(benchmark::State& state, const char* namedQuery = nullptr) {
+  luxir::test::TestReadScope reads;
   if (std::getenv("LUXIR_CALIB_LEAD") != nullptr) {
     throw std::invalid_argument("LUXIR_CALIB_LEAD is obsolete; use LUXIR_CALIB_ORDER");
   }

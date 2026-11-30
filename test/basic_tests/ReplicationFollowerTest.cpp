@@ -454,9 +454,7 @@ TEST_P(ReplicationMatrixTest, corruptDownloadLeavesOldReaderServing) {
     std::lock_guard lock(mutex);
     if (!name.empty()) return nullptr;
     name = ((FileDescriptor*)descriptor)->name;
-    auto file = dir.openFile(name);
-    auto hold = file->acquire({0, file->size()});
-    original.assign(hold.getData(), hold.getLength());
+    original = dir.readAll(name).value();
     auto corrupt = original;
     if (!corrupt.empty()) { corrupt[0] ^= 1; write(corrupt); }
     return nullptr;
@@ -946,7 +944,7 @@ TEST_F(ReplicationFollowerTest, promotionRebuildsInvalidRecordedTargets) {
     followerConfig.store.data_dir = (path / damage).string();
     ASSERT_EQ(0, pull().first);
     FSDirectory metadata(std::filesystem::path(followerConfig.store.data_dir) / "node");
-    auto state = ReplicationState::read(*metadata.openFile("replication.json"));
+    auto state = ReplicationState::read(metadata.readAll("replication.json").value());
     std::string target;
     {
       FSDirFactory factory(followerConfig.store.data_dir);
@@ -994,7 +992,7 @@ TEST_F(ReplicationFollowerTest, promotionRetriesOnlyUnpromotedCollections) {
   ASSERT_TRUE(std::filesystem::exists(path / "follower" / "node" / "replication.json"));
   EXPECT_THROW(LuxirNode writer(config), std::runtime_error);
   FSDirectory metadata(std::filesystem::path(followerConfig.store.data_dir) / "node");
-  auto target = ReplicationState::read(*metadata.openFile("replication.json")).collection(CollectionId::of("main")).promoted;
+  auto target = ReplicationState::read(metadata.readAll("replication.json").value()).collection(CollectionId::of("main")).promoted;
   ASSERT_FALSE(target.empty());
   fail = false;
   ASSERT_EQ(0, promote().first);
@@ -1688,7 +1686,7 @@ TEST_F(ReplicationFollowerTest, narrowerRestartOrphansCopiesAndDropsBarrierMembe
   follower->getFollower()->stats(stats, arena);
   EXPECT_FALSE(std::ranges::any_of(stats.collections, [](const auto& row) { return row.tenant == "beta"; }));
   FSDirectory dir(std::filesystem::path(followerConfig.store.data_dir) / "node");
-  EXPECT_FALSE(ReplicationState::read(*dir.openFile("replication.json")).tenants.contains("beta"));
+  EXPECT_FALSE(ReplicationState::read(dir.readAll("replication.json").value()).tenants.contains("beta"));
 }
 
 TEST_F(ReplicationFollowerTest, reinclusionRestoresDeletedLocalCopy) {
@@ -1717,7 +1715,7 @@ TEST_F(ReplicationFollowerTest, excludedHistorySurvivesUntilReinclusion) {
   startFollower(); ASSERT_TRUE(caughtUp(beta));
   auto saved = [&] {
     FSDirectory dir(std::filesystem::path(followerConfig.store.data_dir) / "node");
-    return ReplicationState::read(*dir.openFile("replication.json")).collection(beta);
+    return ReplicationState::read(dir.readAll("replication.json").value()).collection(beta);
   };
   ASSERT_TRUE(until([&] { return !saved().boot.empty(); }));
   stopFollower();
@@ -2365,7 +2363,7 @@ TEST_F(ReplicationFollowerTest, promotionPreservesIncompatibleSavedTarget) {
     root = Manifest::name(info.index_gen, info.writer_epoch);
     ASSERT_TRUE(directory->publishFile(root, Manifest::withFooter(bytes), Directory::PublishMode::REPLACE));
     auto metadata = factory.directory(StorageRoot::NODE_PRIVATE, "");
-    auto state = ReplicationState::read(*metadata->openFile("replication.json"));
+    auto state = ReplicationState::read(metadata->readAll("replication.json").value());
     state.incarnation("t0", selected).promoted = target;
     state.write(*metadata);
   }

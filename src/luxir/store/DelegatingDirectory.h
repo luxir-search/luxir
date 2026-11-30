@@ -24,6 +24,9 @@ public:
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     return delegate->openFile(name, options);
   }
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    return delegate->openSource(name, options);
+  }
   void expectSynced(std::span<const FileDescriptor> files) override { delegate->expectSynced(files); }
   std::unique_ptr<File> createFile(std::string_view name) override { return delegate->createFile(name); }
   std::unique_ptr<File> createFile(std::string_view name, FileCreateOptions options) override {

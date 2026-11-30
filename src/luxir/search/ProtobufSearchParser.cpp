@@ -348,16 +348,18 @@ public:
             filters.push_back(filter.query);
           }
         }
-        for (auto& [key, domain] : domains) {
-          if (domain.applyParentFilters) {
-            domain.filters.insert(domain.filters.end(), filters.begin(), filters.end());
-          }
-          domain.applyParentFilters = false;
-        }
         bucketPlan = luxir::arenaCreate<BucketDomainPlan>(req.arena, req.arena);
         bucketPlan->planning = createPlanningContext(currOp.name);
         validateDomainQueries(domains, *bucketPlan->planning);
         bucketPlan->variants.begin(0);
+        if (std::ranges::any_of(domains, [](const auto& entry) { return entry.second.applyParentFilters; })) {
+          std::vector<DomainVariantPlan::QuerySpec> sources;
+          for (auto* filter : filters) {
+            filter->validateLogical(*bucketPlan->planning);
+            sources.push_back({filter, bucketPlan->planning->filterKey(*filter)});
+          }
+          bucketPlan->variants.addBucketResetFilters(sources);
+        }
         addDomainVariants(ops, {}, domains, bucketPlan->planning, bucketPlan->variants);
         req.addMaterializationStep<&BucketDomainPlan::materialize>(*bucketPlan);
       }
@@ -1325,13 +1327,11 @@ public:
       assert(planning != nullptr);
       if (domain->query != nullptr) {
         reset.emplace(DomainVariantPlan::QuerySpec{
-            domain->query,
-            planning->structuralFilterKey(*domain->query)});
+            domain->query, planning->filterKey(*domain->query)});
       }
       extras.reserve(domain->filters.size());
       for (auto* filter : domain->filters) {
-        extras.push_back({
-            filter, planning->structuralFilterKey(*filter)});
+        extras.push_back({filter, planning->filterKey(*filter)});
       }
     }
     bool created = plan.addChild(

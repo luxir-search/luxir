@@ -476,26 +476,33 @@ results for that segment. If a segment on its index ends up costing more than
 an exact scan would, for example because the filter excludes the vectors
 nearest the query, it switches to an exact scan partway through the query.
 
-The same composition works under a boolean clause, so a vector query can be
-one required clause beside text and range clauses, or the query behind a
-[query facet](faceting.md#query-facets) bucket. A boolean's `filter` and
-`prohibited` clauses both apply inside the vector search of its `required`
-and `optional` kNN clauses: a required kNN beside `prohibited: [X]` returns
-`k` neighbors that do not match `X`. Required clauses that add no score
-(`range`, `prefix`, `wildcard`, `regex`, `exists`, geo, and `any_of`) act like
-`filter` clauses: a required kNN beside them returns `k` neighbors that match
-them, and an `optional` kNN beside them picks its neighbors among their
-matches. Grouping does not matter: the `filter`, `prohibited`, and non-scoring
-required clauses of a boolean nested under `required` or `filter` (also inside
-`boost` or `constant_score`) constrain the kNN the same way. Clauses inside an
-`optional` group do not, even when `min_match` makes the group necessary.
+Each boolean evaluates every `filter` and `prohibited` clause independently
+against its incoming domain. Documents that pass all filters and match no
+exclusion form the domain for every `required` and `optional` clause.
+A kNN selects its neighbors within the domain it receives.
 
-Required clauses that score, including a `match` on one term, intersect with
-the kNN's top `k` after the vector search. Wrapping a constraint itself in
-`constant_score` asks for this post-filter behavior; wrapping a nested boolean
-does not hide the constraints inside it. To constrain the vector search by a
-term, use `any_of` or put it in `filter`. Optional clauses made a constraint
-through `min_match` also intersect afterwards.
+| Boolean spelling | Selection |
+| --- | --- |
+| `required: [knn], filter: [range]` | Pre-filter. Select the nearest `k` within the range. |
+| `required: [knn, range]` | Post-filter. Select the nearest `k`, then intersect with the range. This can return fewer than `k`. |
+
+When a required membership-only predicate sits beside a required or optional
+clause with a positive path to a kNN, the response includes
+`knn_required_post_filter` once per request. The predicate applies after
+nearest neighbor selection, even when all `k` neighbors pass. To apply it
+before selection, move the whole predicate to `filter` in the boolean where
+it sits beside the clause containing the kNN. For a pure negation,
+`filter: [NOT x]` and `prohibited: [x]` both exclude `x` at that level.
+
+The same rule applies inside a filter, a fusion source, a query facet, or a
+nested row view. For example, in `filter: [knnA, knnB]` both searches select
+from the incoming domain and their results intersect. A filter inside a
+required subquery applies only within that subquery.
+
+Each `domain.filter` clause selects independently from the child's incoming
+domain. For an inheriting child, it contains the routed parent matches. For a
+reset, it contains the structural scope and any reapplied parent filters.
+The reset's `domain.query` runs after the local filters are combined.
 
 ## Hybrid search
 
@@ -992,6 +999,16 @@ filter-passing vectors expected at that initial fraction, or all lists are
 exhausted. Widening projects from observed yield instead of adding one list at
 a time. These are effort heuristics; approximate candidate selection can still
 miss neighbors even when every list is scanned.
+
+When a document-mode kNN returns fewer than `k` documents although more
+eligible documents exist, the response includes a warning with code
+`knn_underfill`. Its message reports the field, the returned count, `k`, the
+eligible document count, and `nprobe_pinned`: `true` means an explicit `nprobe`
+capped the breadth and disabled exact completion. Bounded search can still
+rescan covered lists for more candidates. Raise `nprobe` or leave it adaptive
+to search more lists. Hits removed by `similarity` do not trigger the warning.
+When a kNN filter underfills, requests that reuse its cached membership receive
+the same warning.
 
 ### Scoring
 

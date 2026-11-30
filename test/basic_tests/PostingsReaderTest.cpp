@@ -405,7 +405,7 @@ TEST_F(FieldMetadataTest, corruptBitmapNamesItsSpillFile) {
   auto* fieldInfo = reader.fieldInfo("tag");
   ASSERT_NE(nullptr, fieldInfo);
   ASSERT_NO_THROW(DocsReader(reader, *fieldInfo));
-  auto bytes = core.slice(bitmap);
+  auto bytes = core.slice(bitmap, PartKind::DOCS_BITMAP);
   std::memset(const_cast<char*>(bytes.data()) + bytes.size() - sizeof(uint16_t), 0, sizeof(uint16_t));
   auto expected = Postings::getIndexFileName(core.segmentName(), bitmap.location.filenum());
   try {

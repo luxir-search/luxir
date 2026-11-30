@@ -206,7 +206,10 @@ public:
     // there) and confirm vdivps/ymm survive, then re-run the byte-identical score
     // guards + the bulk_dense gcc-release A/B. Auto-vec confirmed on g++ (Ubuntu)
     // 16.0.1 20260322 (trunk r16-8246); a future compiler may need a re-check.
-    void scoreBlock(const int32_t* tf, const uint8_t* norms, float boost, float* out,
+    // Tf is int32_t for term frequencies, or float for the weighted
+    // frequencies of a combined-field query (with boost 1, as in score()).
+    template<class Tf>
+    void scoreBlock(const Tf* tf, const uint8_t* norms, float boost, float* out,
                     int32_t count) {
       assert(count >= 0 && count <= Postings::DOCS_BLOCK_SIZE);
       float factor[Postings::DOCS_BLOCK_SIZE];

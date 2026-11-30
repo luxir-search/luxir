@@ -22,30 +22,30 @@ namespace luxir {
 
 // Score-only optional consumers still count here, even when an unscored
 // Weight can omit them. Eligibility must not depend on execution flags.
-inline bool logicalConsumesDomain(const Query& query) {
+inline bool logicalConsumesDomain(const Query& query, DomainConsumer match) {
   switch (query.getKind()) {
     case QueryKind::TO_PARENT:
-      return logicalConsumesDomain(*((const ToParentQuery&)query).getChild());
+      return logicalConsumesDomain(*((const ToParentQuery&)query).getChild(), match);
     case QueryKind::KNN:
       return true;
     case QueryKind::BOOLEAN:
-      return static_cast<const BooleanQuery&>(query).shapeConsumesDomain();
+      return static_cast<const BooleanQuery&>(query).shapeConsumesDomain(match);
     case QueryKind::BOOST:
-      return logicalConsumesDomain(*static_cast<const BoostQuery&>(query).getChild());
+      return logicalConsumesDomain(*static_cast<const BoostQuery&>(query).getChild(), match);
     case QueryKind::CONSTANT_SCORE:
-      return logicalConsumesDomain(*static_cast<const ConstantScoreQuery&>(query).getChild());
+      return logicalConsumesDomain(*static_cast<const ConstantScoreQuery&>(query).getChild(), match);
     case QueryKind::RESCORE:
-      return logicalConsumesDomain(*static_cast<const RescoreQuery&>(query).getChild());
+      return logicalConsumesDomain(*static_cast<const RescoreQuery&>(query).getChild(), match);
     case QueryKind::MIN_SCORE:
-      return logicalConsumesDomain(*static_cast<const MinScoreQuery&>(query).getChild());
+      return logicalConsumesDomain(*static_cast<const MinScoreQuery&>(query).getChild(), match);
     case QueryKind::FORCE_PREPARE:
-      return logicalConsumesDomain(*static_cast<const ForcePrepareQuery&>(query).getChild());
+      return logicalConsumesDomain(*static_cast<const ForcePrepareQuery&>(query).getChild(), match);
     case QueryKind::DIS_MAX:
       return std::ranges::any_of(
           static_cast<const DisMaxQuery&>(query).getDisjuncts(),
-          [](const Query* child) { return logicalConsumesDomain(*child); });
+          [match](const Query* child) { return logicalConsumesDomain(*child, match); });
     case QueryKind::PLUGIN:
-      return static_cast<const PluginQueryBase&>(query).logicalConsumesDomain();
+      return match == DomainConsumer::ANY && static_cast<const PluginQueryBase&>(query).logicalConsumesDomain();
     case QueryKind::TERM:
     case QueryKind::PHRASE:
     case QueryKind::FUZZY:
@@ -191,13 +191,14 @@ inline bool exactDomainIdentity(const Query& query) {
     case QueryKind::RESCORE:
       return exactDomainIdentity(
           *static_cast<const RescoreQuery&>(query).getChild());
+    case QueryKind::BOOLEAN:
+      return static_cast<const BooleanQuery&>(query).shapeExactDomainIdentity();
     case QueryKind::ALL:
       return true;
     case QueryKind::TERM:
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::DIS_MAX:
-    case QueryKind::BOOLEAN:
     case QueryKind::FUZZY:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:

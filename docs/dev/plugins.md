@@ -448,7 +448,10 @@ setting `positionLength`.
 ## Storage backends and layers
 
 `Registries::storage` (`src/luxir/store/StorageRegistry.h`) holds named storage
-backends and layers. `ram`, `fs` and `shared_fs` are built in and registered before plugins.
+backends and layers. The `ram`, `fs` and `shared_fs` backends and the `cache`
+layer are built in and registered before plugins. A source backend can use
+`--store.layer=cache --store.option cache.bytes=SIZE`; do not register that name
+again in a plugin.
 
 - A **backend** builds the root `DirectoryFactory` from the node configuration. It
   is selected by `--store.backend NAME`.
@@ -473,11 +476,12 @@ preserves a numeric string (the shell quotes keep the JSON quotes intact).
 as CLI size options, with binary units (`KB` is 1024 bytes).
 
 After the makers return, `Collections` calls `rejectUnknown()` on their readers.
-An unknown key names its component and lists the keys the maker read; `ram` and
-`fs` take no parameters. Options for an unconfigured component fail startup and
-list the configured components. Repeated layers receive the same component's
-options, and each maker call validates them independently. Repeated assignments
-to a component key use the last value. Unknown backend or layer names list the
+An unknown key names its component and lists the keys the maker read; the
+built-in backends take no component parameters. Options for an unconfigured
+component fail startup and list the configured components. Repeated layers receive the same component's
+options, and each maker call validates them independently; the built-in cache
+rejects repeated placement. Repeated assignments to a component key use the last
+value. Unknown backend or layer names list the
 registered names.
 
 ```cpp
@@ -485,8 +489,8 @@ void registerComponents(luxir::Registries& r) override {
   r.storage.addBackend("s3", [](const luxir::StorageContext& ctx) {
     return std::make_unique<S3DirFactory>(std::string(ctx.params.getString("bucket")), ctx.config.read_only);
   });
-  r.storage.addLayer("cache", [](std::unique_ptr<luxir::DirectoryFactory> inner, const luxir::StorageContext& ctx) {
-    return std::make_unique<CacheLayer>(std::move(inner), ctx.params.getBytes("bytes", 1ULL << 30));
+  r.storage.addLayer("counting", [](std::unique_ptr<luxir::DirectoryFactory> inner, const luxir::StorageContext&) {
+    return std::make_unique<CountingLayer>(std::move(inner));
   });
 }
 ```
@@ -519,53 +523,45 @@ wrappers and the example `counting` layer forward it; `counting_ram` is exclusiv
 
 ### Reading files
 
-`Directory::openFile` returns an `InputFile` with `size()`, advisory
-`prefetch(offset, length)`, and `acquire({offset, length})`. Reject ranges
-outside the file and return a move-only `HeldRange` for valid ranges. Its data
-address must be congruent to the file offset modulo 16. Make the next 16 bytes
-after the range readable up to EOF, with unspecified contents.
+Implement `Directory::openSource(name, OpenOptions)` to return a positional
+`ReadSource`. Return null for a missing name. Preserve `expectSynced` checks
+and the manifest's nonzero size hint through wrappers; `size()` after opening
+must not issue a request. `openFile` remains the image entry point: direct
+backends supply RAM or mmap images, while a cache-backed `InputFile` is built
+from a cache engine, source and allocation account.
 
-Keep each range readable until its hold is released. If all holds are
-null-owner views valid for the lifetime of the file, as in RAM and mmap,
-return true from `holdsFree()`. Otherwise give the hold a `HoldOwner` and any
-token needed to release it. Destruction or replacement of the hold calls
-`HoldOwner::release(const HeldRange&)`, which must be thread-safe and
-`noexcept`. The caller releases the hold before destroying its `InputFile`.
+A source implements:
 
-`openFile(name, OpenOptions)` returns null when the file does not exist,
-whether or not a size was given. A nonzero `OpenOptions::size` is the size
-the manifest records; after such an open, `size()` must not make a request.
-Answer it from the given size or from a cached listing. Wrappers forward the
-options.
+- `size()`: the immutable file's byte length.
+- `identity()`: its immutable `ReadIdentity` (backend, namespace, incarnation
+  and file version). A replacement under the same name needs a new identity;
+  wrappers preserve the original identity and size.
+- `shape()`: preferred bytes (zero means no preference), maximum bytes (zero
+  means no limit), and concurrency of at least one. Bound work across files too.
+- `read(span<ReadOp>, ReadDone) noexcept`: each operation names an offset,
+  length and destination. Fill the entire destination or report an error.
+  Complete every supplied operation exactly once, including invalid ranges,
+  zero-length operations and enqueue failures, with its submission index and
+  an exception pointer (null on success). Completions may run inline, in any
+  order and concurrently; the callback must not throw. Copy descriptors needed
+  after return. The caller keeps the destinations and source alive through
+  completion. An empty submission has no callbacks.
 
-Keep an open `InputFile` readable until it is destroyed, even after its file
-is deleted. A snapshot opens its live docs and overlay files and reads them on
-first use, which may come after the writer has retired them for a newer
-commit. Local files get this from the open descriptor or mapping; a remote
-backend can pin the object, for example with a count of open readers.
+Retain the same opened immutable object; never reopen its pathname to satisfy
+a read. `ChecksumReader::source()` hands off that same verified object.
+Handle short reads, EINTR and premature EOF; bound transient retries. Report
+proved loss after opening as `ReadExpiredError` (for example ESTALE), distinct
+from a name missing at open. Retention and reader freshness bound remote
+snapshot lifetime; opening a source does not create a remote lease.
 
-A remote directory can keep a cached listing of its prefix (names, sizes,
-ETags) and answer `openFile` and `size()` from it, listing again when a name
-is missing, so neither existence nor size costs a request per file. With a
-passed size it needs the listing only for existence.
-
-Each `ByteRange` also carries a `ReadClass`, `METADATA` or `DATA`. Whoever
-keeps a hold decides how long it lives: the segment for what it keeps, a
-request for what it uses. The class is a hint a cache or backend may use for
-residency and scheduling after release, and it never changes the bytes
-returned.
-
-`acquireBatch(ranges, done)` takes a batch of ranges on one file. The
-default acquires each range in turn and calls `done` inline, so a local
-backend needs nothing more. A remote backend can override it to merge the
-ranges and issue them as one round of requests. It reports every outcome
-through `done`, which it calls exactly once, possibly before returning, from
-any thread: with one hold per range in the order requested and a null error,
-or with no holds and the error. `acquireBatch` is `noexcept`, so a failure to
-issue the batch (a bad range, an allocation) also goes to `done`, and `done`
-does not throw. The ranges are valid only during the call, so copy what the
-completion needs. Wrappers forward the batch to their delegate rather than
-splitting it, so the backend sees it whole.
+Readers use typed `ReadPart` ranges, `ReadScope` pins and `ReadRound` batches.
+The cache supplies contiguous, stable `ReadView` addresses, preserves file
+offsets modulo 16 and protects 16 bytes of readable slack up to EOF. A source
+only fills the requested destination bytes; it does not implement pinning or
+reader lifetimes. Direct images provide the same view guarantees from their
+retained allocation or mapping. Advisory reads use `ReadRound::advise`; mmap
+images retain their kernel advice path. `Directory::readAll` returns optional
+owned bytes for copying callers, with missing distinct from empty.
 
 ### Storage layers
 
@@ -573,7 +569,7 @@ A layer derives from `DelegatingDirFactory` and overrides what it changes, usual
 `directory()` to hand out `DelegatingDirectory` subclasses. Both
 bases forward their other virtuals, including `createFile` with options, `expectSynced`,
 `publishFile`, `readPublished`, `deleteDurably`, `deletePrefix`, `sync`,
-`underlying`, `linkFile`, `openChecksum` and `capabilities`.
+`underlying`, `linkFile`, `openFile`, `openSource`, `openChecksum` and `capabilities`.
 Core wrappers that refuse or track mutations implement the bare interface;
 layers derive from the delegating bases. `ReadOnlyDirectory`, `ReadOnlyDirFactory`
 and `CheckedDirectory` therefore implement their interfaces explicitly. New pure
@@ -617,11 +613,13 @@ opens and creates). Each factory owns its counters; directory views share the
 layer's counters. `StorageExampleTest` reaches `CountingRamBackend` and
 `CountingLayer` through `find<T>()` and verifies that two nodes count independently.
 
-Run `luxir_test --store.layer=strict` to check readers against isolated range
-buffers with varying garbage in the slack. It reports acquisition counts
-(total and metadata), size requests on files opened without a size, and peak
-live holds and bytes. A part acquired from one open file under both read
-classes is an error in either mode. The default
+Run `luxir_test --store.layer=strict` to check readers through real source
+fills on the reference cache engine; add `--strict-production-cache` to select
+the production engine. Views have stable addresses, including overlapping
+ranges and slack. Strict storage reports logical checks, physical source reads,
+unique parts (including metadata), whole-file reads and size requests. A part
+read as both metadata and data is an error; that classification comes from its
+`PartKind`. The default
 `strict.whole_segment_files=count` allows whole-file reads for tests that copy
 or replicate files. Use
 `--store.option strict.whole_segment_files=deny` in focused reader tests to

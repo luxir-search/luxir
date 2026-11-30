@@ -821,6 +821,20 @@ TEST_F(SegmentPruningTest, mappedKnnKeepsGlobalWinnerBeforeCollection) {
     EXPECT_EQ(0, req->getMatchCount());
     expectSameWithAndWithoutPruning(json);
   }
+  for (auto domain : {
+      R"("to":"items")",
+      R"("to":"items","query":"tag:y","apply_parent_filters":true)"}) {
+    std::string json = R"({"query":"id:second","filter":["id:second"],"ops":{"q":{"domain":{)"
+        + std::string(domain) + R"(,"filter":[{"knn":{"field":"v","query":[0,0],"k":1,"exact":true}}]},
+        "top_docs":{"fields":["tag"],"count_limit":-1}}}})";
+    auto req = localReq(helper->getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("prune").execute(1);
+    ASSERT_OK(req);
+    const auto& child = *req->docList()->ops.at("q")->docList();
+    ASSERT_EQ(1, *child.found);
+    EXPECT_EQ("y", std::get<api::ColStr>(child.columns.at("tag").kind).v[0]);
+  }
 }
 
 TEST_F(SegmentPruningTest, fusionSharedFiltersDoNotPoisonTheMembershipCache) {

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/server/ReplicationSource.h"
 #include "luxir/server/CommitWaits.h"
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -53,6 +54,7 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/search/SearchEngine.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/store/OperationReadScope.h"
 #include "JsonRequest.h"
 #include "luxir/api/build.h"
 #include "luxir/api/RequestFlags.h"
@@ -702,7 +704,7 @@ private:
   struct ReplicationTransfer {
     std::shared_ptr<Collection> collection;
     std::shared_ptr<InputFile> file;
-    HeldRange hold;
+    OperationReadScope reads; // Retained by every asynchronous write through completion or cancellation.
     CommitSnapshot::Bytes manifest;
     std::string rendered;
     std::stop_token cancellation;
@@ -2553,7 +2555,11 @@ private:
       return;
     }
     size_t length = std::min((size_t)256 * 1024, transfer->end - transfer->offset);
-    if (transfer->file) transfer->file->prefetch(transfer->offset, 4 * length);
+    if (transfer->file && ReadAdvice::isDirect(*transfer->file)) {
+      auto part = ReadPart::wholeFile(*transfer->file, PartKind::CONTROL);
+      auto ahead = std::min((uint64_t)4 * length, part.whole().extent().length() - transfer->offset);
+      ReadAdvice::direct(part.subrange(transfer->offset, ahead));
+    }
     startReplicationWrite(*transfer);
     stream_.async_write_some(net::buffer(transfer->data.data() + transfer->offset, length),
         [self = shared_from_this(), transfer](beast::error_code ec, size_t bytes) {
@@ -2652,8 +2658,9 @@ private:
             transfer->pinned = true;
             transfer->file = snapshots.openFile(id, name, &transfer->cancellation);
           }
-          transfer->hold = transfer->file->acquire({0, transfer->file->size()});
-          transfer->data = std::string_view(transfer->hold.bytes());
+          Signal::emit("replicationFileOpening", &transfer->file);
+          transfer->data = std::string_view(transfer->reads.scope.pin(
+              ReadPart::wholeFile(*transfer->file, PartKind::CONTROL).whole()));
           Signal::emit(identity ? "replicationFileOpenedByIdentity" : "replicationFileOpened", &transfer->file);
         }
         transfer->end = transfer->data.size();

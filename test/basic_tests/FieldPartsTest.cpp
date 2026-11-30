@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <functional>
 #include <tuple>
 
@@ -100,7 +101,7 @@ void checkCorruptRecord(const EncodedFieldRecord& record, std::vector<uint64_t> 
   auto trieLength = record.headerBytes + terms.offset();
   ASSERT_LT(terms.checkedVint(), 128u);
   for (auto [offset, length, reason] : {
-       std::tuple{dictionaryLength, 0, "term run is empty"}, {trieLength, 0, "trie root outside trie"}}) {
+       std::tuple{dictionaryLength, 0, "dictionary size outside term block bounds"}, {trieLength, 0, "trie root outside trie"}}) {
     corrupt = record.bytes;
     corrupt[offset] = (char)length;
     try {
@@ -189,6 +190,13 @@ TEST(FieldRecordCodecTest, canonicalVlongStopsAtOverflow) {
   EXPECT_STREQ("vint overflow", result.error());
   EXPECT_EQ(MAX_VLONG_SIZE, input.offset());
   EXPECT_EQ(7, input.readByte());
+}
+
+TEST(FieldSliceTest, presence) {
+  auto header = Postings::LUXIR_HEADER.size();
+  EXPECT_FALSE(field_parts::Slice{});
+  EXPECT_TRUE((field_parts::Slice{{0, 0}, header}));  // File 0's header.
+  EXPECT_TRUE((field_parts::Slice{{0, header}, 0}));  // An empty part.
 }
 
 TEST(FieldRecordCodecTest, presentEmptySliceAtFileEnd) {
@@ -317,14 +325,10 @@ public:
     if (mapping == MAP_FAILED) throw std::runtime_error("mmap failed");
     data = (char*)mapping;
     memcpy(data, contents.data(), bytes);
+    setDirectImage(data, bytes);
   }
   ~ProtectedInputFile() override { munmap(data, bytes); }
   size_t size() override { return bytes; }
-  HeldRange acquire(ByteRange range) override {
-    checkRange(range, bytes);
-    return {data + range.offset, range.length};
-  }
-  bool holdsFree() const override { return true; }
 
   void protect() {
     if (mprotect(data, bytes, PROT_NONE) != 0) throw std::runtime_error("mprotect failed");
@@ -350,8 +354,9 @@ public:
     if (sealed) throw std::runtime_error("unexpected segment file open");
     auto source = delegate->openFile(name, options);
     if (!source) return nullptr;
-    auto hold = source->acquire({0, source->size()});
-    auto file = std::make_shared<ProtectedInputFile>(std::string_view(hold.bytes()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*source, 0, source->size(), PartKind::CONTROL).whole());
+    auto file = std::make_shared<ProtectedInputFile>(std::string_view(hold));
     inputs.emplace(name, file);
     return file;
   }
@@ -410,14 +415,14 @@ void checkRecordAcquisitions(std::shared_ptr<Directory> source, const field_part
 
   dir.protect();
   if (auto dictionary = stored.dictionary()) dir.allow(dictionary);
-  const auto* dictionary = postings.openStoredDictionary(*storedInfo->stored(), *metadata);
+  const auto* dictionary = metadata->decompressionDictionary();
   EXPECT_EQ(stored.dictionary().has_value(), dictionary != nullptr);
 
   dir.protect();
   EXPECT_EQ(bounds, numInfo->scalarBounds());
   EXPECT_EQ(leaves, postings.openNumericLeafMeta(*numInfo));
   EXPECT_EQ(metadata, postings.openStoredMetadata(*storedInfo));
-  EXPECT_EQ(dictionary, postings.openStoredDictionary(*storedInfo->stored(), *metadata));
+  EXPECT_EQ(dictionary, metadata->decompressionDictionary());
 }
 #endif
 
@@ -427,7 +432,7 @@ protected:
     Slice previous;
     for (auto slice : slices) {
       ASSERT_FALSE(slice.location.isNull());
-      ASSERT_EQ(slice.bytes, core.slice(slice).size());
+      ASSERT_EQ(slice.bytes, core.part(slice, PartKind::CONTROL).whole().extent().length());
       if (previous) {
         EXPECT_EQ(previous.location.filenum(), slice.location.filenum());
         EXPECT_LE(previous.end().offset(), slice.location.offset());
@@ -436,15 +441,15 @@ protected:
     }
   }
 
-  static void checkMono(SegmentCore& core, Slice slice, std::span<const int64_t> values) {
+  static void checkMono(SegmentCore& core, Slice slice, std::span<const int64_t> values, PartKind kind = PartKind::COLUMN_INDEX) {
     checkSlices(core, {slice});
-    MonoReader reader(core, slice, values.size());
+    MonoReader reader(core, slice, values.size(), kind);
     EXPECT_EQ(slice.bytes, reader.sizeInBytes());
     for (size_t i = 0; i < values.size(); ++i) EXPECT_EQ(values[i], reader.valueAt(i));
   }
 
-  static InputStream openSlice(SegmentCore& core, Slice slice) {
-    auto bytes = core.slice(slice);
+  static InputStream openSlice(SegmentCore& core, Slice slice, PartKind kind) {
+    auto bytes = core.slice(slice, kind);
     return {bytes.data(), bytes.data() + bytes.size()};
   }
 
@@ -458,7 +463,7 @@ protected:
     ASSERT_NE(nullptr, field.points());
     EXPECT_EQ(*field.points(), part);
     ASSERT_EQ(0u, leaves.location.offset() % MAX_ALIGN);
-    auto input = openSlice(core, {leaves.location, leaves.bytes + directory.bytes});
+    auto input = openSlice(core, {leaves.location, leaves.bytes + directory.bytes}, PartKind::POINTS);
     Reader sliced(input, 0, leaves.bytes, directory.bytes);
     Reader current(core.rootReader(), field);
     EXPECT_EQ(count, sliced.leafCount());
@@ -749,7 +754,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   if (alternate) {
     using BitSet = screaming::BitSet;
     ASSERT_TRUE(prepared.presence.bitmap);
-    auto bitmap = core.slice(prepared.presence.bitmap);
+    auto bitmap = core.slice(prepared.presence.bitmap, PartKind::DOCS_BITMAP);
     ASSERT_GE(bitmap.size(), sizeof(uint16_t) + sizeof(BitSet::BucketDescriptor));
     auto* last = const_cast<char*>(bitmap.data()) + bitmap.size()
         - sizeof(uint16_t) - sizeof(BitSet::BucketDescriptor);
@@ -777,21 +782,30 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   const auto& t = terms.terms;
   ASSERT_EQ(1u, t.runs.size());
   const auto& run = t.runs.front();
-  ASSERT_TRUE(run.docs && run.positions);
+  // With a single doc (alternate), "word" is pulsed: it lives in the term
+  // dictionary and writes nothing to the docs stream.
+  ASSERT_TRUE(run.positions);
+  ASSERT_EQ(!alternate, (bool) run.docs);
   auto offsets = textInfo.termBlockOffsets();
   auto dictionaryBlocks = t.dictionaryBlocks();
   auto trie = textInfo.termTrie();
-  checkSlices(core, {dictionaryBlocks, offsets, trie, run.docs, run.positions});
-  EXPECT_LE(offsets.location.offset() - dictionaryBlocks.end().offset(), field_parts::Terms::OFFSETS_ALIGN - 1);
-  EXPECT_EQ(sizeof(field_parts::Terms::BlockOffset), offsets.bytes);
+  if (alternate) {
+    checkSlices(core, {dictionaryBlocks, offsets, trie, run.positions});
+  } else {
+    checkSlices(core, {dictionaryBlocks, offsets, trie, run.docs, run.positions});
+  }
+  EXPECT_EQ(dictionaryBlocks.end(), offsets.location);
+  EXPECT_EQ(0u, offsets.bytes);
   EXPECT_LT(t.trieRootOffset, trie.bytes);
   EXPECT_EQ(t, *textInfo.terms());
   {
     TermsEnum en(inverter.pool, postings, textInfo);
     ASSERT_TRUE(en.seek("word"));
     const auto state = en.postingsState();
-    ASSERT_LT(state.docsStart, state.docsEnd);
-    EXPECT_EQ(run.docs.bytes, (uint64_t)state.docIS.size());
+    if (!alternate) {
+      ASSERT_LT(state.docsStart, state.docsEnd);
+      EXPECT_EQ(run.docs.bytes, (uint64_t)state.docIS.size());
+    }
     EXPECT_EQ(run.positions.bytes, (uint64_t)state.posIS.size());
     DocsPosEnum docs(en);
     PosEnum pos(docs);
@@ -811,8 +825,8 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_EQ(n.index().end().offset() - n.blocks().location.offset(), numericCheckoutBytes);
   ASSERT_TRUE(numInfo.numberColumn());
   EXPECT_EQ(*numInfo.numberColumn(), number.column);
-  auto blocks = core.slice(n.blocks());
-  auto indexBytes = core.slice(n.index());
+  auto blocks = core.slice(n.blocks(), PartKind::COLUMN);
+  auto indexBytes = core.slice(n.index(), PartKind::COLUMN_INDEX);
   EXPECT_FALSE(NumColumnFormat::LeafMeta::decode(indexBytes.first(indexBytes.size() - 1), NUM_DOCS));
   EXPECT_FALSE(numInfo.ordColumn());
   EXPECT_FALSE(numInfo.bytesColumn());
@@ -860,7 +874,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_EQ(bytes.presence.bitmap, bytesInfo.docsBitmap());
   DocsReader bytesDocs(postings, bytesInfo);
   ASSERT_TRUE(bytesDocs.bitset());
-  EXPECT_EQ(openSlice(core, bytes.presence.bitmap).ptr(), bytesDocs.bitset()->start);
+  EXPECT_EQ(openSlice(core, bytes.presence.bitmap, PartKind::DOCS_BITMAP).ptr(), bytesDocs.bitset()->start);
   EXPECT_EQ(1, bytesDocs.rankOf(2));
   EXPECT_EQ(-1, bytesDocs.rankOf(1));
   ASSERT_TRUE(bytesInfo.bytesColumn());
@@ -911,23 +925,23 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   if (s.dictionary()) {
     EXPECT_EQ(s.dictionary().end(), s.names().location);
     checkSlices(core, {s.chunks(), s.dictionary(), s.names()});
-    EXPECT_EQ(dict, std::string_view(openSlice(core, s.dictionary()).ptr(), s.dictionary().bytes));
+    EXPECT_EQ(dict, std::string_view(openSlice(core, s.dictionary(), PartKind::STORED).ptr(), s.dictionary().bytes));
   } else {
     checkSlices(core, {s.chunks(), s.names()});
   }
   EXPECT_EQ(alternate, s.dictionary().has_value());
-  auto names = openSlice(core, s.names());
+  auto names = openSlice(core, s.names(), PartKind::STORED_INDEX);
   EXPECT_EQ(1u, names.checkedVint());
   EXPECT_EQ("original", std::string_view(names.checkedPackedTerm()));
   EXPECT_EQ(0u, names.checkedVint());  // no source-backed fields
   EXPECT_EQ(0u, names.left());
   const std::array<int64_t, 1> firstDocs{0};
   const std::array<int64_t, 2> chunkOffsets{0, (int64_t)s.chunksBytes};
-  checkMono(core, s.firstDocs, firstDocs);
-  checkMono(core, s.chunkOffsets, chunkOffsets);
+  checkMono(core, s.firstDocs, firstDocs, PartKind::STORED_INDEX);
+  checkMono(core, s.chunkOffsets, chunkOffsets, PartKind::STORED_INDEX);
   auto& storedInfo = *postings.fieldInfo("_stored_");
-  auto rejectLast = [&](Slice slice, auto&& open, std::string_view reason) {
-    auto bytes = core.slice(slice);
+  auto rejectLast = [&](Slice slice, PartKind kind, auto&& open, std::string_view reason) {
+    auto bytes = core.slice(slice, kind);
     auto* last = const_cast<char*>(bytes.data()) + bytes.size() - sizeof(NumBlockInfo);
     auto saved = loadUnaligned<NumBlockInfo>(last);
     NumBlockInfo wrong;  // Represents a constant zero block.
@@ -941,12 +955,12 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
     }
   };
   if (alternate) {
-    rejectLast(b.endOffsets, [&] { StrColReader reader(postings, bytesInfo); },
+    rejectLast(b.endOffsets, PartKind::COLUMN_INDEX, [&] { StrColReader reader(postings, bytesInfo); },
                "last end offset differs");
-    rejectLast(ord.endValueRanks, [&] { OrdColReader reader(postings, ordInfo); },
+    rejectLast(ord.endValueRanks, PartKind::COLUMN_INDEX, [&] { OrdColReader reader(postings, ordInfo); },
                "last end-value rank differs");
   }
-  rejectLast(s.chunkOffsets, [&] { StoredFieldsReader reader(postings, storedInfo); },
+  rejectLast(s.chunkOffsets, PartKind::STORED_INDEX, [&] { StoredFieldsReader reader(postings, storedInfo); },
              "last chunk offset differs");
   EXPECT_EQ(*storedInfo.stored(), s);
   StoredFieldsReader reader(postings, storedInfo);

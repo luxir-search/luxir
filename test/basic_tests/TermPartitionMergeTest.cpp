@@ -146,7 +146,10 @@ void buildSources(TestIndex& index, const std::shared_ptr<Schema>& schema,
         std::string term = termName(termBase + doc * 8 + i);
         value += " " + term + " " + term;
       }
+      // Two docs per value, so the per-doc terms keep docs-stream postings
+      // instead of pulsing into the dictionary, and every range has docs.
       body.add(doc * 16, value);
+      body.add(doc * 16 + 1, value);
     }
     if ((segment & 1) == 0) index.deleteDoc(segment);
     index.flush();
@@ -445,14 +448,10 @@ TEST(TermPartitionMergeTest, RoundTripSeeksAndCascade) {
   auto runs = partitionedInfo.terms()->runs;
   ASSERT_EQ(4u, runs.size());
   EXPECT_FALSE(partitionedInfo.segFlags & FieldSegmentFlags::MAY_HAVE_FITTED);
-  for (size_t i = 0; i < runs.size(); ++i) {
-    auto& run = runs[i];
+  for (const auto& run : runs) {
     ASSERT_TRUE(run.docs && run.positions);
     EXPECT_EQ(0u, run.docs.location.filenum());
     EXPECT_EQ(0u, run.positions.location.filenum());
-    if (i > 0) {
-      EXPECT_LT(runs[i - 1].dictionaryStart, run.dictionaryStart);
-    }
   }
 
   FieldSnapshot oracle = snapshotField(serial.pool, serialSegment);
@@ -524,8 +523,11 @@ TEST(TermPartitionMergeTest, SerialFlushWithMoreThan64Runs) {
   std::string value;
   for (int32_t i = 0; i < count; ++i) {
     auto term = std::format("t{:04}", i);
-    value += term + " " + term + " ";
+    value += term + " ";
   }
+  // Only the first run has a stream slice. The remaining runs need just
+  // their counts and the packed stream masks in the catalog.
+  value += "t0000";
   body.add(0, value);
   index.flush();
   index.initReader();
@@ -533,11 +535,61 @@ TEST(TermPartitionMergeTest, SerialFlushWithMoreThan64Runs) {
   auto& segment = index.reader->segments()[0];
   const auto& info = readBodyInfo(segment);
   ASSERT_EQ(70u, info.terms()->runs.size());
+  EXPECT_TRUE(info.terms()->runs.front().positions);
+  EXPECT_FALSE(info.terms()->runs.back().positions);
   auto snapshot = snapshotField(index.pool, segment);
   ASSERT_EQ((size_t)count, snapshot.terms.size());
   verifySeeks(index.pool, segment.postingsReader(), info, snapshot);
   TermsEnum terms(index.pool, segment.postingsReader(), info);
   EXPECT_EQ(70u, terms.estimateTermBlocks(7).size());
+}
+
+// Interleaved source terms force block starts to be rebased across ranges.
+TEST(TermPartitionMergeTest, PartitionedMergeRebasesBlockOffsets) {
+  constexpr int32_t perSegment = 600;
+  auto build = [](TestIndex& index, bool partitioned) {
+    test::reserveIncarnation(index.dir);
+    index.iw = std::make_unique<IndexWriter>(index.snapshots, textSchema());
+    index.iw->mergePolicy->setMergeFactor(1000);
+    if (partitioned) {
+      index.iw->termPartitionMinBytes = 1;
+      index.iw->termPartitionMinRangeBytes = 1;
+      index.iw->termPartitionMaxRanges = 4;
+    } else {
+      index.iw->termPartitionMinBytes = INT64_MAX;
+    }
+    TestField body(index, "body");
+    for (int32_t segment = 0; segment < 4; segment++) {
+      body.startIndexing();
+      // Even terms are in one doc (pulsed), odd terms in two.
+      std::string all, odd;
+      for (int32_t i = 0; i < perSegment; i++) {
+        auto term = std::format("t{:05}", i * 4 + segment);
+        all += term + " ";
+        if (i % 2) odd += term + " ";
+      }
+      body.add(0, all);
+      body.add(1, odd);
+      index.flush();
+    }
+    index.iw->mergeSegments();
+    index.initReader();
+    ASSERT_EQ(1u, index.reader->segments().size());
+  };
+  TestIndex serial;
+  TestIndex partitioned;
+  build(serial, false);
+  build(partitioned, true);
+  Segment& serialSegment = serial.reader->segments()[0];
+  Segment& partitionedSegment = partitioned.reader->segments()[0];
+  const auto& info = readBodyInfo(partitionedSegment);
+  EXPECT_GT(info.terms()->runs.size(), 1u);
+  EXPECT_GE(info.termBlockCount(), Postings::termBlockCount(4 * perSegment));
+  FieldSnapshot oracle = snapshotField(serial.pool, serialSegment);
+  FieldSnapshot actual = snapshotField(partitioned.pool, partitionedSegment);
+  ASSERT_EQ((size_t) 4 * perSegment, actual.terms.size());
+  EXPECT_EQ(oracle, actual);
+  verifySeeks(partitioned.pool, partitionedSegment.postingsReader(), info, actual);
 }
 
 // Planning may sample every stride-th block: a sample keeps that block's
@@ -592,8 +644,9 @@ TEST(TermPartitionMergeTest, RoutingExpansionValidatesTotals) {
   using namespace field_parts;
   // The first run ends in a partial block, and the second has a docs stream.
   const auto start = IndexFormat::HEADER.size();
-  const std::array runs{TermRun{0, 0, 0, {}, {}}, TermRun{33, 2, 5, {{1, start}, 1}, {}}};
-  Terms terms{{0, start}, 9, 4, 0, runs};
+  const std::array runs{TermRun{0, 0, {}, {}}, TermRun{33, 2, {{1, start}, 1}, {}}};
+  // Three four-bit offsets and fourteen trie bytes provide exactly the SVB slack.
+  Terms terms{{0, start}, 9, 14, 0, runs};
   MemPool pool;
   FieldRecordHeader header{.name = PackedTerm(pool, "f"), .type = FieldType::TEXT,
                            .flags = FieldType::INDEX_DOCS, .parts = {},
@@ -607,16 +660,28 @@ TEST(TermPartitionMergeTest, RoutingExpansionValidatesTotals) {
   out.close();
   std::vector<char> bytes(file.size());
   file.copyTo(bytes.data());
-  const std::array<uint64_t, 2> sizes{field_parts::termTrie(field_parts::termBlockOffsets(terms, 34), terms.trieBytes).end().offset(), start + 1};
+  const std::array<uint64_t, 2> sizes{start + terms.dictionaryBytes + 2 + terms.trieBytes, start + 1};
   auto record = FieldRecordCodec::decode(bytes, 1, sizes, -1);
   ASSERT_NE(nullptr, record->terms());
   EXPECT_EQ(terms, *record->terms());
 
-  // First run's count and length, dictionary location, then the second run's docs slice.
-  const std::array tail{char{33}, char{5}, char{0}, (char)start, char{1}, (char)start, char{1}};
+  // Reject impossible block lengths even when no physical file inventory is supplied.
+  for (uint64_t invalidBytes : {uint64_t{2}, uint64_t{3} * Postings::MAX_TERM_BLOCK_BYTES + 1}) {
+    fieldOnWrite.terms.dictionaryBytes = invalidBytes;
+    EXPECT_THROW(EncodedFieldRecord(fieldOnWrite, 1), std::logic_error);
+  }
+  fieldOnWrite.terms.dictionaryBytes = terms.dictionaryBytes;
+  fieldOnWrite.terms.trieBytes--;  // Only fifteen bytes left after the dictionary.
+  EXPECT_THROW(EncodedFieldRecord(fieldOnWrite, 1), std::logic_error);
+  fieldOnWrite.terms.trieBytes = terms.trieBytes;
+  fieldOnWrite.terms.trieRootOffset = terms.trieBytes - Postings::TERM_TRIE_PAD;
+  EXPECT_THROW(EncodedFieldRecord(fieldOnWrite, 1), std::logic_error);
+
+  // First run's count, dictionary location, then the second run's docs slice.
+  const std::array tail{char{33}, char{0}, (char)start, char{1}, (char)start, char{1}};
   ASSERT_TRUE(std::ranges::equal(std::span(bytes).last(tail.size()), tail));
   auto tailStart = bytes.size() - tail.size();
-  for (auto [offset, value] : {std::pair{0, 34}, {1, 9}, {6, 0}}) {
+  for (auto [offset, value] : {std::pair{0, 34}, {0, 0}, {5, 0}}) {
     auto corrupt = bytes;
     corrupt[tailStart + offset] = value;
     EXPECT_THROW(FieldRecordCodec::decode(corrupt, 1, sizes, -1), std::runtime_error);
