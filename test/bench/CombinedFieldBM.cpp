@@ -9,6 +9,7 @@
 // Every field draws tokens from one Zipfian vocabulary, so the term rank sets
 // its document frequency across all fields:
 //   t20 ~ 30% of docs, t50 ~ 15%, t500 ~ 2%, t5000 ~ 0.2%
+// and in title_w alone, t300 ~ 0.2% (the nested case's parent domain).
 
 #include <charconv>
 #include <cmath>
@@ -105,10 +106,18 @@ void buildIndex(CollectionHelper& helper, std::span<const int32_t> docsPerSeg) {
   helper.commit();
 }
 
-int64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK) {
+// With a parent term, the query ranks under the parent's domain as a nested
+// topDocs: a selective domain reaches the scorer as the collector filter.
+uint64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK,
+                  std::string_view parentTerm = {}) {
   auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
   req->collection(collectionName);
-  auto& topDocs = req->topDocs("q");
+  OpCursor* parent = nullptr;
+  if (!parentTerm.empty()) {
+    parent = &req->topDocs("p");
+    parent->matchQuery("title_w", parentTerm).limit(0);
+  }
+  auto& topDocs = parent != nullptr ? parent->topDocs("q") : req->topDocs("q");
   auto& mr = topDocs.mr();
   if (fields == 2) {
     topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}},
@@ -120,23 +129,24 @@ int64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK) {
   topDocs.limit(topK).fields({"id"}).getScores();
   req->execute(false);
   EXPECT_TRUE(req->ok()) << req->errorMsg();
-  const auto* docs = req->docList();
+  const auto* docs = parent != nullptr ? req->docList("p")->ops.at("q")->docList() : req->docList();
   if (docs == nullptr || docs->row_count == 0) return 0;
   const auto& ids = std::get<api::ColStr>(docs->columns.at("id").kind).v;
   const auto& scores = std::get<api::ColFloat>(docs->columns.at("_score_").kind).v;
-  int64_t fp = (int64_t)ids.size();
+  uint64_t fp = ids.size();
   for (size_t i = 0; i < ids.size(); i++) {
-    int64_t id = 0;
+    uint64_t id = 0;
     std::from_chars(ids[i].data(), ids[i].data() + ids[i].size(), id);
     fp = fp * 31 + id;
-    fp = fp * 31 + (int64_t)std::bit_cast<uint32_t>(scores[i]);
+    fp = fp * 31 + std::bit_cast<uint32_t>(scores[i]);
   }
   return fp;
 }
 
 }  // namespace
 
-static void BM_CombinedField(benchmark::State& state, std::string_view text, int fields, MatchOp op) {
+static void BM_CombinedField(benchmark::State& state, std::string_view text, int fields, MatchOp op,
+                             std::string_view parentTerm = {}) {
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2000) : benchDocs;
   std::vector<int32_t> docsPerSeg;
   CollectionHelper::calcSegSizes(nDocs, 10, shape, docsPerSeg);
@@ -144,14 +154,14 @@ static void BM_CombinedField(benchmark::State& state, std::string_view text, int
   bool reused = helper.indexMatchesShape(docsPerSeg);
   if (!reused) buildIndex(helper, docsPerSeg);
 
-  int64_t fp = runQuery(text, fields, op, 100);
+  uint64_t fp = runQuery(text, fields, op, 100, parentTerm);
   for (auto _ : state) {
-    int64_t ret = runQuery(text, fields, op, 100);
+    uint64_t ret = runQuery(text, fields, op, 100, parentTerm);
     benchmark::DoNotOptimize(ret);
     ASSERT_EQ(fp, ret);
   }
   // The low bits survive the double conversion; compare across builds.
-  state.counters["fp"] = (double)(fp & ((1LL << 50) - 1));
+  state.counters["fp"] = (double)(fp & ((1ULL << 50) - 1));
   state.counters["reused"] = reused;
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
@@ -168,3 +178,4 @@ LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, and_high_high,    "t20 t50", 2, AND);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, and_high_med,     "t50 t500", 2, AND);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, or_high_med_3f,   "t50 t500", 3, OR);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, term_high_3f,     "t50", 3, OR);
+LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, term_high_nested, "t50", 2, OR, "t300");
