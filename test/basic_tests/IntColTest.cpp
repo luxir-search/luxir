@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "luxir/index/IntColWriter.h"
+#include "luxir/search/ops/DomainIter.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -1231,4 +1232,60 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
                            UpdateMessage::COMMIT).success);
   ASSERT_TRUE(mergeAll());
   expectDense({true}, 18);
+}
+
+// forEachIntColBatch hands over exactly the values, and the missing count,
+// of the doc walk, in its order, whatever the domain covers of each frame.
+TEST_F(IntColTest, batchWalkMatchesDocWalk) {
+  constexpr int32_t N = 3 * 4096 + 777;
+  auto build = [](TestIndex& index, TestField& field, bool sparse) {
+    field.startIndexing();
+    for (int32_t doc = 0; doc < N; doc++) {
+      if (!sparse || doc % 3 != 0) field.add(doc, (int64_t)doc * 31 % 1009 - 500);
+    }
+    index.flush();
+    field.startReading();
+    EXPECT_NE(-1, field.nextDoc());
+  };
+  TestIndex denseIndex, sparseIndex;
+  TestField dense(denseIndex, "dense_i"), sparse(sparseIndex, "sparse_i");
+  build(denseIndex, dense, false);
+  build(sparseIndex, sparse, true);
+  ASSERT_TRUE(dense.colReader->leafBounded());
+  ASSERT_FALSE(sparse.colReader->leafBounded());
+
+  auto walk = [](DocSet* domain, IntColReader& col, bool batch) {
+    std::vector<int64_t> values;
+    int64_t missing = 0;
+    if (!batch) {
+      forEachIntColValue(domain, col, N, missing,
+                         [&](int32_t, int64_t v) { values.push_back(v); });
+    } else if (!forEachIntColBatch(domain, col, N, missing,
+                                   [&](std::span<const int64_t> span) {
+                                     EXPECT_LE(span.size(), 1024u);
+                                     values.insert(values.end(), span.begin(), span.end());
+                                   })) {
+      return std::optional<std::vector<int64_t>>();
+    }
+    values.push_back(missing);
+    return std::optional(values);
+  };
+
+  RAMBitDocSet all(N), half(N), runs(N);
+  for (int32_t doc = 0; doc < N; doc++) {
+    all.mutableBits().set(doc);
+    if (doc % 2 == 0) half.mutableBits().set(doc);
+    // Whole frames in, whole frames out, and one frame with a hole.
+    if ((doc / 128) % 3 != 0 && doc != 300) runs.mutableBits().set(doc);
+  }
+  for (DocSet* domain : std::initializer_list<DocSet*>{nullptr, &all, &half, &runs}) {
+    auto expected = walk(domain, *dense.colReader, false);
+    EXPECT_EQ(expected, walk(domain, *dense.colReader, true));
+  }
+  auto expected = walk(nullptr, *sparse.colReader, false);
+  EXPECT_EQ(expected, walk(nullptr, *sparse.colReader, true));
+
+  ArrDocSet array(std::vector<int32_t>{0, 127, 4096, N - 1});
+  EXPECT_FALSE(walk(&array, *dense.colReader, true).has_value());
+  EXPECT_FALSE(walk(&half, *sparse.colReader, true).has_value());
 }

@@ -366,7 +366,10 @@ struct IntZoneRun {
 // block zone, and each leaf zone of a block it answers VALUES for. A WHOLE
 // zone reaches visitor.run(IntZoneRun) with its in-domain count and no decode;
 // a VALUES leaf decodes and calls visitor.value(rank, value) per in-domain
-// value. In-domain docs without a value bump missing_num.
+// value. In-domain docs without a value bump missing_num. A visitor that
+// defines frame(start, std::span<const int64_t>) gets each decoded frame
+// wholly in the domain through it, values from rank start, instead of one
+// value() call per value.
 //
 // A domain needs value ranks to be docs, and so does a visitor that collects
 // docs (V::needsDocs()), so either needs a leafBounded() column; otherwise this
@@ -446,6 +449,14 @@ bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
       [[maybe_unused]] int64_t decoded =
           col.decodeValueSubBlock(start, frame, count);
       assert(decoded == start);
+      if constexpr (requires { visitor.frame(start, std::span<const int64_t>()); }) {
+        // A frame wholly in the domain goes to the visitor at once.
+        if (kind == Kind::ALL
+            || std::popcount(lowWord) + std::popcount(highWord) == (int)count) {
+          visitor.frame(start, std::span<const int64_t>(frame, count));
+          continue;
+        }
+      }
       if (kind == Kind::ALL) {
         for (uint32_t i = 0; i < count; i++) visitor.value(start + i, frame[i]);
         continue;
@@ -480,6 +491,53 @@ bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
       visitZone(leafBegin, leafEnd, visitor.zone(leaf.min, leaf.max));
     }
   }
+  return true;
+}
+
+// Calls consume(std::span<const int64_t>) with the in-domain values of col in
+// value rank order, up to 1024 at a time, for a consumer that needs no docs:
+// with a null domain every value of every doc, for any column shape; with a
+// bitset domain over a leafBounded() column, the values of the domain's docs.
+// Rank order is doc order, so the values, and the in-domain docs without one
+// added to missing_num, are those of forEachIntColValue, in its order.
+// Returns false having consumed nothing for an array domain, or a bitset
+// domain over any other column: the caller then walks docs.
+template <class Consume>
+bool forEachIntColBatch(DocSet* domain, const IntColReader& col, int32_t maxDoc,
+                        int64_t& missing_num, Consume&& consume) {
+  constexpr size_t BATCH = 1024;
+  if (sparseIntColWalk(domain) || (domain != nullptr && !col.leafBounded())) return false;
+  // A local buffer: a member one would make the compiler assume each store
+  // into it may alias the count.
+  int64_t buffer[BATCH];
+  struct Visitor {
+    int64_t* buffer;
+    Consume& consume;
+    size_t count = 0;
+
+    static constexpr bool needsDocs() { return false; }
+    IntZoneVerdict zone(int64_t, int64_t) { return IntZoneVerdict::VALUES; }
+    void run(const IntZoneRun&) { assert(false); }
+    void flush() {
+      consume(std::span<const int64_t>(buffer, count));
+      count = 0;
+    }
+    LUXIR_INLINE void value(int64_t, int64_t v) {
+      buffer[count++] = v;
+      if (count == BATCH) flush();
+    }
+    LUXIR_INLINE void frame(int64_t, std::span<const int64_t> values) {
+      while (!values.empty()) {
+        size_t n = std::min(values.size(), BATCH - count);
+        memcpy(buffer + count, values.data(), n * sizeof(int64_t));
+        count += n;
+        values = values.subspan(n);
+        if (count == BATCH) flush();
+      }
+    }
+  } visitor{buffer, consume};
+  forEachIntColZone(domain, col, maxDoc, missing_num, visitor);
+  if (visitor.count != 0) visitor.flush();
   return true;
 }
 
