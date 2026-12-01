@@ -142,13 +142,11 @@ struct AggregateStateOps {
   bool replayCapable = true;
   bool orderSensitive = false;
   AccumulateOrdBatch accumulateOrdBatch = nullptr;
-  // Folds a column summary (every value of a column, NumColumnSummary) as
-  // accumulateRawBatch would fold those values, or returns false without
-  // touching the state when the summary's kind does not fit the state.
-  using AccumulateColumnSummary = bool (*)(
-      void* state, const NumColumnSummary& summary,
-      std::span<const AggregateConstant> arguments);
-  AccumulateColumnSummary accumulateColumnSummary = nullptr;
+  // All values of a covered range participate. Return false without changing
+  // state if the stored bounds and optional exact integer sum cannot answer.
+  using AccumulateColumnRange = bool (*)(void* state, FieldType::Type type,
+      NumBlockZone bounds, uint64_t count, std::optional<__int128> sum);
+  AccumulateColumnRange accumulateColumnRange = nullptr;
 };
 
 // Optional packed state for a bare, single-valued column that is present on
@@ -289,8 +287,8 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
-  // False, with nothing folded, when the producer cannot take the summary.
-  bool addColumnSummary(uint32_t producer, const NumColumnSummary& summary);
+  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
+                      std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const { return failure() != AggregateFailure::NONE; }
   void merge(const AggregateStateView& source);
@@ -318,7 +316,8 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
-  bool addColumnSummary(uint32_t producer, const NumColumnSummary& summary);
+  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
+                      std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const;
   BucketScalar finish(AggregateEvalScratch& scratch) const;
@@ -437,6 +436,9 @@ std::span<AggregateFieldInfos> resolveAggregateFields(
 // Bind the runtime ordinal maps for the producers that read string columns.
 void bindAggregateOrdinals(const AggregateProgram& program, IndexReader& reader,
     std::span<AggregateFieldInfos> fields);
+
+BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32_t index,
+    MemPool& pool, IndexReader::Segment& segment, const AggregateFieldInfos& fields);
 
 std::vector<BoundAggregateInput> bindAggregateInputs(
     const AggregateProgram& program, MemPool& pool,

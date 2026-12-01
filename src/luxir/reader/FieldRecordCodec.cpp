@@ -399,9 +399,8 @@ public:
     extents.add(io, column.blocks(), column.index());
     auto numValues = header.numValues;
     if (!NumColumnFormat::validBlockBytes(column.blocksBytes, numValues)) io.invalid("numeric payload size");
-    auto sums = numericLeafSumKind(header.type);
-    if (column.indexBytes < NumColumnFormat::LeafMeta::minimumIndexBytes(numValues, sums)) io.invalid("truncated numeric index");
-    if (!NumColumnFormat::LeafMeta::validIndexSize(column.indexBytes, numValues, sums)) io.invalid("numeric sketch size");
+    if (column.indexBytes < NumColumnFormat::LeafMeta::minimumIndexBytes(numValues)) io.invalid("truncated numeric index");
+    if (!NumColumnFormat::LeafMeta::validIndexSize(column.indexBytes, numValues)) io.invalid("numeric sketch size");
   }
 
   void part(const Errors& io, const OrdColumn& column) {

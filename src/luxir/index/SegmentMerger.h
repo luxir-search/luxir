@@ -1002,7 +1002,16 @@ private:
       // byte per doc-with-field plus its DocStream).
       return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
-    // Int/str/vector columns and stored fields stream through fixed block buffers.
+    if (storage == FieldType::Storage::INT64) {
+      rebuiltBytes += NumColumnWriter::indexBufferBytes(numValues, true,
+          IntColWriter::writesLeafSums(type, allFlags));
+      if (type == FieldType::INTERVAL || std::ranges::any_of(fields, [](const auto& field) {
+            return (bool)field.record->endValueRanks();
+          })) {
+        rebuiltBytes += NumColumnWriter::indexBufferBytes(docsWithField, false, false);
+      }
+    }
+    // Fixed codec, value-sketch and stream scratch.
     return MergeCostModel::LIGHT_BYTES + rebuiltBytes;
   }
 
@@ -2001,7 +2010,7 @@ private:
       std::vector<BasicBKDWriter<BKDInt64Traits>::Point> rangePoints;
       bool rebuildGeo = hasGeoPoints(type, allFlags);
       bool rebuildRange = hasRangePoints(type, allFlags);
-      auto column = mergeIntCol(space, sortedFields, type,
+      auto column = mergeIntCol(space, sortedFields, outputFieldInfo.header,
                                 rebuildGeo ? &geoPoints : nullptr,
                                 rebuildRange ? &rangePoints : nullptr);
       outputFieldInfo.setColumn(column);
@@ -2431,38 +2440,38 @@ private:
   }
 
   WrittenColumn<field_parts::NumberColumn> mergeIntCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                            FieldType::Type type, std::vector<BKDWriter::Point>* geoPoints,
+                            const FieldRecordHeader& header, std::vector<BKDWriter::Point>* geoPoints,
                             std::vector<BasicBKDWriter<BKDInt64Traits>::Point>* rangePoints) {
     if (geoPoints) {
-      return writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t doc, int64_t) {
+      return writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t doc, int64_t) {
         geoPoints->push_back({geo::unpackLatitude(value), geo::unpackLongitude(value), doc});
       });
     }
     if (rangePoints) {
       int64_t low = 0;
-      return writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t doc, int64_t valueRank) {
+      return writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t doc, int64_t valueRank) {
         if ((valueRank & 1) == 0) low = value;
         else rangePoints->push_back({low, value, doc});
       });
     }
-    if (type == FieldType::GEO_POINT) {
+    if (header.type == FieldType::GEO_POINT) {
       field_parts::GeoBounds bounds;
-      auto written = writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t, int64_t) {
+      auto written = writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t, int64_t) {
         bounds.include(geo::unpackLatitude(value), geo::unpackLongitude(value));
       });
       if (written.numValues != 0) written.bounds = bounds;
       return written;
     }
-    if (type == FieldType::INTERVAL) {
+    if (header.type == FieldType::INTERVAL) {
       field_parts::IntervalBounds bounds;
-      auto written = writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t, int64_t valueRank) {
+      auto written = writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t, int64_t valueRank) {
         auto& axis = (valueRank & 1) == 0 ? bounds.low : bounds.high;
         axis.include(value, value);
       });
       if (written.numValues != 0) written.bounds = bounds;
       return written;
     }
-    return writeMergedIntCol(space, sortedFields, type, [](int64_t, int32_t, int64_t) {});
+    return writeMergedIntCol(space, sortedFields, header, [](int64_t, int32_t, int64_t) {});
   }
 
   // Merges int64 columns. The output is dense (no docs-with-field bitset, so
@@ -2471,19 +2480,18 @@ private:
   // docs without a value were all deleted.
   template <class EmitValue>
   WrittenColumn<field_parts::NumberColumn> writeMergedIntCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                                  FieldType::Type type, EmitValue emitValue) {
+                                  const FieldRecordHeader& header, EmitValue emitValue) {
     assert(sortedFields.size() == space.segs.size());  // expect non-compacted fields to make the code a little simpler.
 
     auto poolGuard = MemPool::threadLocalPoolGuard();
     auto& pool = poolGuard.pool();
 
-    bool hasEndValueRanks = type == FieldType::INTERVAL
+    bool hasEndValueRanks = header.type == FieldType::INTERVAL
         || std::ranges::any_of(sortedFields, [](const auto* field) {
           return field && field->record->endValueRanks();
         });
     auto valuesOut = postingsWriter.getOutputStream();
-    IntColWriter valuesWriter(*valuesOut, IntColWriter::writesValueSketch(type, hasEndValueRanks),
-                              numericLeafSumKind(type));
+    IntColWriter valuesWriter(*valuesOut, header, hasEndValueRanks);
     PresenceWriter docsWriter(pool, postingsWriter, space.ordinal);
     OutputStreamPtr ranksOut;
     std::optional<MonoWriter> endRanks;
@@ -2502,7 +2510,7 @@ private:
       IntColReader reader(*seg.postingsReader, *field->record);
       IntColReader::Iterator docs(reader);
       const auto* sourceEnds = reader.getEndValueRankReader();
-      assert(type != FieldType::INTERVAL || sourceEnds);
+      assert(header.type != FieldType::INTERVAL || sourceEnds);
       int64_t endIn = 0;
       for (int32_t doc = docs.next(); doc != IntColReader::ENDDOC; doc = docs.next()) {
         int64_t startIn = endIn;
@@ -2533,7 +2541,7 @@ private:
     }
     auto presence = docsWriter.finish();
     return {written.column, written.numValues, presence, endValueRanks, {},
-            FieldType::isNumericColumn(type) && !written.bounds.empty() ? field_parts::Bounds(written.bounds) : field_parts::Bounds{}};
+            FieldType::isNumericColumn(header.type) && !written.bounds.empty() ? field_parts::Bounds(written.bounds) : field_parts::Bounds{}};
   }
 
 };

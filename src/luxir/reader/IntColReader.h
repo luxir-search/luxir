@@ -38,38 +38,53 @@ public:
 private:
   DocsReader docs;
   NumColumn values;
-  const char* zoneMeta = nullptr;
   NumColumnFormat::LeafMeta leaves;
   MonoReader endValueRanks;  // exists if multi-valued.
   bool arrayMode = false;
-  LeafSumKind sumKind = LeafSumKind::NONE;  // fills padding; see LeafMeta
-  void open(const char* blocks, std::span<const char> index, int64_t numValues) {
-    values = NumColumn(blocks, index.data(), numValues);
-    zoneMeta = index.data() + numBlocks() * sizeof(NumBlockInfo);
-  }
 
 public:
+  // Operation-scoped view of a stored numeric column's index. Open the
+  // value blocks on first decode; metadata-only consumers need no payload.
+  class Index {
+    SegmentCore& core;
+    const field_parts::NumberColumn& column;
+    const char* directory;
+    NumColumnFormat::LeafMeta leaves;
+    std::optional<NumColumn> values;
+
+  public:
+    Index(PostingsReader& reader, const DecodedFieldRecord& info)
+        : core(reader.core()), column(*info.numberColumn()) {
+      auto part = column.index();
+      auto bytes = core.slice(part, PartKind::COLUMN_INDEX);
+      directory = bytes.data();
+      leaves = readNumericLeafMeta(bytes, info.numValues, segmentReadContext(core, info, part.location.filenum()));
+    }
+
+    const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
+
+    const NumColumn& openValues() {
+      if (!values) {
+        auto blocks = core.slice(column.blocks(), PartKind::COLUMN);
+        values.emplace(blocks.data(), directory, leaves.numValues());
+      }
+      return *values;
+    }
+  };
+
   IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : docs(reader, fieldInfo),
-        arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0),
-        sumKind(numericLeafSumKind(fieldInfo.type)) {
-    const auto* number = fieldInfo.numberColumn();
-    if (!number) missingColumn(fieldInfo, "number");
-    auto blocks = reader.core().slice(number->blocks(), PartKind::COLUMN);
-    auto indexSlice = number->index();
-    auto index = reader.core().slice(indexSlice, PartKind::COLUMN_INDEX);
-    leaves = readNumericLeafMeta(index, fieldInfo.numValues, sumKind,
-        segmentReadContext(reader.core(), fieldInfo, indexSlice.location.filenum()));
-    open(blocks.data(), index, fieldInfo.numValues);
+        arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
+    if (!fieldInfo.numberColumn()) missingColumn(fieldInfo, "number");
+    Index index(reader, fieldInfo);
+    leaves = index.leafMeta();
+    values = index.openValues();
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
-  IntColReader(const char* blocks, std::span<const char> index, int64_t numValues,
-               LeafSumKind sums = LeafSumKind::NONE)
-      : docs((int32_t)numValues), sumKind(sums) {
-    leaves = readNumericLeafMeta(index, numValues, sums);
-    open(blocks, index, numValues);
-  }
+  IntColReader(const char* blocks, std::span<const char> index, int64_t numValues)
+      : docs((int32_t)numValues), values(blocks, index.data(), numValues),
+        leaves(readNumericLeafMeta(index, numValues)) {}
 
   const DocsReader& docsReader() const noexcept {
     return docs;
@@ -107,10 +122,7 @@ public:
   }
 
   NumBlockZone blockZone(int64_t blockNum) const {
-    assert(blockNum >= 0 && blockNum < numBlocks());
-    NumBlockZone zone;
-    memcpy(&zone, zoneMeta + blockNum * sizeof(zone), sizeof(zone));
-    return zone;
+    return leaves.blockZone(blockNum);
   }
 
   // Exact per-LEAF_ZONE_SIZE-value bounds, one level under blockZone().
@@ -120,89 +132,10 @@ public:
     return leaves.numLeafZones();
   }
 
-  // The leaf zones, the persisted leaf visit orders and the value sketch
-  // as one copyable view (NumColumnFormat::LeafMeta).
-  const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
+  const NumColumn& valueColumn() const { return values; }
 
-  // Value statistics of leaves [leafBegin, leafEnd), the value ranks
-  // [leafBegin * LEAF_ZONE_SIZE, min(leafEnd * LEAF_ZONE_SIZE, numValues)),
-  // in the column's encoding. A leaf is answered from its zone and persisted
-  // sum when those are exact, and decoded otherwise: an INT leaf whose
-  // values span 2^64 / LEAF_ZONE_SIZE or more, a float leaf with a
-  // non-finite value or sum, or one whose zone leaves the sign of a zero
-  // extreme open (min -0.0, max +0.0), since a walk keeps the first of equal
-  // extremes. Requires leafMeta().hasLeafSums().
-  NumColumnSummary summarizeLeaves(int64_t leafBegin, int64_t leafEnd) const {
-    assert(leaves.hasLeafSums());
-    assert(0 <= leafBegin && leafBegin <= leafEnd && leafEnd <= numLeafZones());
-    constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
-    NumColumnSummary summary;
-    LeafSumKind kind = summary.kind = sumKind;
-    bool floating = kind != LeafSumKind::INT;
-    auto addSum = [&](double sum) {
-      if (summary.nonFinite) return;
-      summary.doubleSum += sum;
-      summary.nonFinite = !std::isfinite(summary.doubleSum);
-    };
-    // std::min / std::max keep the first of equal values, as the walk does.
-    auto addExtremes = [&](auto lo, auto hi) {
-      if constexpr (std::is_same_v<decltype(lo), double>) {
-        summary.doubleMin = summary.count ? std::min(summary.doubleMin, lo) : lo;
-        summary.doubleMax = summary.count ? std::max(summary.doubleMax, hi) : hi;
-      } else {
-        summary.intMin = summary.count ? std::min(summary.intMin, lo) : lo;
-        summary.intMax = summary.count ? std::max(summary.intMax, hi) : hi;
-      }
-    };
-    int64_t decoded[NumColumnFormat::BULK_SIZE];
-    for (int64_t leaf = leafBegin; leaf < leafEnd; leaf++) {
-      int64_t start = leaf * LEAF;
-      int64_t n = std::min(LEAF, numValues() - start);
-      NumBlockZone zone = leaves.leafZone(leaf);
-      int64_t stored = leaves.leafSum(leaf);
-      if (!floating) {
-        unsigned __int128 width = (unsigned __int128)n * ((uint64_t)zone.max - (uint64_t)zone.min);
-        if (width <= UINT64_MAX) {
-          // The true sum lies in [n * min, n * min + width], so it is the
-          // one value there congruent to the stored wrapping sum.
-          __int128 low = (__int128)n * zone.min;
-          summary.intSum += low + (__int128)((uint64_t)stored - (uint64_t)(int64_t)low);
-          addExtremes(zone.min, zone.max);
-          summary.count += (uint64_t)n;
-          continue;
-        }
-      } else {
-        double lo = NumColumnFormat::floatingValue(kind, zone.min);
-        double hi = NumColumnFormat::floatingValue(kind, zone.max);
-        bool signedZero = (lo == 0 && std::signbit(lo)) || (hi == 0 && !std::signbit(hi));
-        if (std::isfinite(lo) && std::isfinite(hi) && !signedZero
-            && stored != NumColumnFormat::UNUSABLE_FLOAT_SUM) {
-          addSum(std::bit_cast<double>(stored));
-          addExtremes(lo, hi);
-          summary.count += (uint64_t)n;
-          continue;
-        }
-      }
-      for (int64_t frame = start; frame < start + n; frame += NumColumnFormat::BULK_SIZE) {
-        uint32_t frameCount;
-        values.decodeFrame(frame, decoded, frameCount);
-        for (uint32_t i = 0; i < frameCount; i++) {
-          if (!floating) {
-            summary.intSum += decoded[i];
-            addExtremes(decoded[i], decoded[i]);
-            summary.count++;
-            continue;
-          }
-          double value = NumColumnFormat::floatingValue(kind, decoded[i]);
-          if (std::isnan(value)) continue;
-          addSum(value);
-          addExtremes(value, value);
-          summary.count++;
-        }
-      }
-    }
-    return summary;
-  }
+  // The leaf zones, orders, sketch and optional sums as one copyable view.
+  const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
 
   // Whether the leaf zones bound docs' keys: a dense single-valued column,
   // where doc == value rank.

@@ -55,7 +55,7 @@ struct RowSpaceFixture {
       field.header.flags = FieldType::COLUMN_STORED;
       {
         auto out = writer.getOutputStream();
-        IntColWriter column(*out, false, LeafSumKind::INT);
+        IntColWriter column(*out);
         for (int32_t doc : docs) column.addInt64(*rows[doc].number);
         auto written = column.finish(writer, std::move(out));
         auto presence = PresenceWriter::write(writer.pool, writer, space, (int32_t)docs.size(),

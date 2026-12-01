@@ -145,13 +145,11 @@ void AggregateStateView::addOrdBatch(
   }
 }
 
-bool AggregateStateView::addColumnSummary(
-    uint32_t producerIndex, const NumColumnSummary& summary) {
+bool AggregateStateView::addColumnRange(
+    uint32_t producerIndex, NumBlockZone bounds, uint64_t count, std::optional<__int128> sum) {
   const AggregateProducer& producer = program->producers[producerIndex];
-  auto add = producer.resolved.state.accumulateColumnSummary;
-  if (add == nullptr) return false;
-  if (failed()) return true;
-  return add(producerState(producer), summary, producer.arguments);
+  return failed() || producer.resolved.state.accumulateColumnRange(
+      producerState(producer), producer.input->root().columnType, bounds, count, sum);
 }
 
 void AggregateStateView::fail(AggregateFailure reason) {
@@ -261,10 +259,10 @@ void AggregateAccumulator::addRawBatch(
       producerIndex, values, columnType);
 }
 
-bool AggregateAccumulator::addColumnSummary(
-    uint32_t producerIndex, const NumColumnSummary& summary) {
-  return AggregateStateView(*program, states.data()).addColumnSummary(
-      producerIndex, summary);
+bool AggregateAccumulator::addColumnRange(
+    uint32_t producerIndex, NumBlockZone bounds, uint64_t count, std::optional<__int128> sum) {
+  return AggregateStateView(*program, states.data()).addColumnRange(
+      producerIndex, bounds, count, sum);
 }
 
 void AggregateAccumulator::addOrdBatch(
@@ -345,45 +343,49 @@ void bindAggregateOrdinals(const AggregateProgram& program, IndexReader& reader,
   }
 }
 
+BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32_t index,
+    MemPool& pool, IndexReader::Segment& segment, const AggregateFieldInfos& fields) {
+  const ValueNode& root = producer.input->root();
+  BoundValueProgram* values = producer.input->bind(pool, segment, fields.values);
+  BoundValueNode& rootBinding = values->nodes[producer.input->rootNode];
+  // A string column root yields its global ords (cardinality). Raw point
+  // reads remain numeric-only.
+  bool strings = root.type == ValueType::COLUMN_ONLY;
+  OrdMap::SegToGlobal ordMapping;
+  auto* stringColumn = rootBinding.stringColumn;
+  const auto* ord = stringColumn ? stringColumn->fieldInfo.ordColumn() : nullptr;
+  if (strings && ord && fields.ords != nullptr) {
+    assert(root.columnIndexed);
+    auto& source = root.source ? root.source->segments()[(size_t)segment.ord] : segment;
+    stringColumn->attachOrds(pool, source.postingsReader());
+    ordMapping = fields.ords->getSegToGlobal(segment.ord);
+  }
+  bool columnScan = root.kind == ValueNodeKind::COLUMN && !root.source && (!strings || root.columnIndexed);
+  bool bareColumn = columnScan && !strings && !valueArray(root.type);
+  return {
+      .values = values,
+      .producer = &producer,
+      .ordMapping = ordMapping,
+      .columnIterator = bareColumn && rootBinding.bulkIterator
+          ? &*rootBinding.bulkIterator : nullptr,
+      .accumulateRawPoint = producer.resolved.state.accumulateRawPoint,
+      .arguments = producer.arguments,
+      .producerStateOffset = (uint32_t)sizeof(AggregateFailure)
+          + producer.stateOffset,
+      .producerIndex = index,
+      .columnType = root.columnType,
+      .columnScan = columnScan,
+      .bareColumn = bareColumn
+  };
+}
+
 std::vector<BoundAggregateInput> bindAggregateInputs(
     const AggregateProgram& program, MemPool& pool,
     IndexReader::Segment& segment, std::span<const AggregateFieldInfos> fields) {
   std::vector<BoundAggregateInput> bindings;
   bindings.reserve(program.producers.size());
   for (uint32_t index = 0; index < program.producers.size(); index++) {
-    const AggregateProducer& producer = program.producers[index];
-    const ValueNode& root = producer.input->root();
-    BoundValueProgram* values = producer.input->bind(pool, segment, fields[index].values);
-    BoundValueNode& rootBinding = values->nodes[producer.input->rootNode];
-    // A string column root yields its global ords (cardinality). Raw point
-    // reads remain numeric-only.
-    bool strings = root.type == ValueType::COLUMN_ONLY;
-    OrdMap::SegToGlobal ordMapping;
-    auto* stringColumn = rootBinding.stringColumn;
-    const auto* ord = stringColumn ? stringColumn->fieldInfo.ordColumn() : nullptr;
-    if (strings && ord && fields[index].ords != nullptr) {
-      assert(root.columnIndexed);
-      auto& source = root.source ? root.source->segments()[(size_t)segment.ord] : segment;
-      stringColumn->attachOrds(pool, source.postingsReader());
-      ordMapping = fields[index].ords->getSegToGlobal(segment.ord);
-    }
-    bool columnScan = root.kind == ValueNodeKind::COLUMN && !root.source && (!strings || root.columnIndexed);
-    bool bareColumn = columnScan && !strings && !valueArray(root.type);
-    bindings.push_back({
-        .values = values,
-        .producer = &producer,
-        .ordMapping = ordMapping,
-        .columnIterator = bareColumn && rootBinding.bulkIterator
-            ? &*rootBinding.bulkIterator : nullptr,
-        .accumulateRawPoint = producer.resolved.state.accumulateRawPoint,
-        .arguments = producer.arguments,
-        .producerStateOffset = (uint32_t)sizeof(AggregateFailure)
-            + producer.stateOffset,
-        .producerIndex = index,
-        .columnType = root.columnType,
-        .columnScan = columnScan,
-        .bareColumn = bareColumn
-    });
+    bindings.push_back(bindAggregateInput(program.producers[index], index, pool, segment, fields[index]));
   }
   return bindings;
 }

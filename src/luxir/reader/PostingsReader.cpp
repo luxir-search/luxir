@@ -112,7 +112,7 @@ struct PostingsReader::LeafResource {
     auto part = fieldInfo.numberColumn()->index();
     file = reader.core().files[part.location.filenum()].file;
     auto bytes = reads.scope.pin(ReadPart(*file, part.location.offset(), part.bytes, PartKind::COLUMN_INDEX).whole());
-    view = readNumericLeafMeta(bytes, fieldInfo.numValues, numericLeafSumKind(fieldInfo.type), segmentReadContext(reader.core(), fieldInfo, part.location.filenum()));
+    view = readNumericLeafMeta(bytes, fieldInfo.numValues, segmentReadContext(reader.core(), fieldInfo, part.location.filenum()));
   }
 };
 
@@ -261,8 +261,8 @@ PostingsReader::OpenedField& PostingsReader::openedField(const DecodedFieldRecor
 }
 
 NumColumnFormat::LeafMeta readNumericLeafMeta(std::span<const char> index, int64_t numValues,
-                                              LeafSumKind sums, SegmentReadContext context) {
-  auto metadata = NumColumnFormat::LeafMeta::decode(index, numValues, sums);
+                                              SegmentReadContext context) {
+  auto metadata = NumColumnFormat::LeafMeta::decode(index, numValues);
   if (!metadata) context.invalid(metadata.error());
   return *metadata;
 }

@@ -11,20 +11,8 @@
 #include "FieldParts.h"
 #include "FieldStats.h"
 #include "ReaderErrors.h"
-#include "luxir/codec/NumColumnFormat.h"
 
 namespace luxir {
-
-// The per-leaf sums a number column of this physical type persists. The
-// writer and every reader derive the column layout from the type alone.
-// Integer-valued types sum their stored int64 (what the integer aggregate
-// states fold); geo points and intervals pack values that have no sum.
-constexpr LeafSumKind numericLeafSumKind(FieldType::Type type) {
-  if (!FieldType::isNumericColumn(type)) return LeafSumKind::NONE;
-  if (type == FieldType::FLOAT) return LeafSumKind::FLOAT32;
-  if (type == FieldType::DOUBLE) return LeafSumKind::FLOAT64;
-  return LeafSumKind::INT;
-}
 
 // Each field record starts with its packed name, type, schema flags and
 // type parameters when its type has them. The part mask and state byte follow.

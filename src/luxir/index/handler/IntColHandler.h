@@ -112,8 +112,7 @@ inline WrittenNumberColumn writeNumberColumn(Inverter& inverter, LongStream& val
   auto out = postingsWriter.getOutputStream();
   bool numeric = FieldType::isNumericColumn(fieldInfo.header.type);
   bool writesPoints = (fieldInfo.header.flags & FieldType::INDEX_RANGE) != 0;
-  IntColWriter writer(*out, IntColWriter::writesValueSketch(fieldInfo.header.type, hasEndValueRanks),
-                      numericLeafSumKind(fieldInfo.header.type));
+  IntColWriter writer(*out, fieldInfo.header, hasEndValueRanks);
   auto writeAndFold = [&](auto& bounds, auto fold) {
     values.visitValues(inverter.pool, [&](int64_t value) {
       writer.addInt64(value);

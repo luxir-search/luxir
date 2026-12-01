@@ -8,8 +8,24 @@
 #include <cassert>
 #include <cstdint>
 #include <string_view>
+#include <span>
+
+#include "luxir/util/luxir_util.h"
 
 namespace luxir {
+
+// The exact sum of the values. Each splits into a signed high and an unsigned
+// low 32-bit lane, and neither lane sum can overflow below 2^31 values.
+LUXIR_NOINLINE inline __int128 sumInt64(std::span<const int64_t> values) {
+  assert(values.size() < (size_t{1} << 31));
+  uint64_t lo = 0;
+  int64_t hi = 0;
+  for (int64_t v : values) {
+    lo += (uint32_t)v;
+    hi += v >> 32;
+  }
+  return ((__int128)hi << 32) + (__int128)lo;
+}
 
 // Fixed-width terms ordered like the encoded int64 column values.
 inline std::array<char, 8> encodeNumericTerm(int64_t value) {

@@ -284,16 +284,19 @@ exclusive prefix successor upper bound. Each endpoint uses one length byte
 followed by its bytes.
 
 A numeric column's index holds per-block metadata, min/max zones per
-4096-value block and per 512-value leaf, then one int64 sum per leaf for
-integer-valued, FLOAT and DOUBLE fields (none for geo points, intervals and
-query-time internal columns; readers derive this from the field type), then
-the leaf visit orders and the value sketch. Integer leaf sums wrap modulo
-2^64; with the leaf zone they give the exact sum whenever the leaf's values
-span less than 2^64 / 512. Floating leaf sums are the double sum of the
-leaf's values, or NaN when the leaf holds a non-finite value. Root `sum`,
-`avg`, `min` and `max` over a segment without deletes fold these sums and
-zones instead of decoding the values, and decode only the leaves the
-metadata cannot answer exactly.
+4096-value block and per 512-value leaf, the leaf visit orders, and a counted
+value sketch. Scalar INT, DATE, BOOLEAN and DECIMAL columns append the exact
+sum of each leaf's stored integers. Each sum occupies 10 bytes (an unsigned
+low 64 bits followed by a signed high 16 bits). The counted sketch fixes the
+trailer offset. A nonempty trailer must contain one sum per leaf.
+
+Integer sums and averages and numeric extrema can use this metadata for
+fully selected leaves. A filtered request can select by value rank on a dense
+single-valued column. Partial leaves are decoded, as are floating maxima
+whose bounds mix NaN and other values. The field record alone answers
+whole-column integer sums and averages over a constant field and most
+whole-column extrema. Floating sums and averages use the
+ordered additions of the ordinary value walk.
 
 A planner can use the header without touching column or dictionary data.
 On a cold node the manifest's `SegmentInfo` identifies the catalog bytes

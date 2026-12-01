@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -21,7 +20,6 @@
 #include "LinearFit.h"
 #include "Codec.h"
 #include "luxir/util/encoding.h"
-#include "luxir/util/NumericUtils.h"
 
 namespace luxir {
 
@@ -89,26 +87,6 @@ struct NumBlockZone {
 };
 static_assert(sizeof(NumBlockZone) == 16);
 
-// What a numeric column's index stores per leaf after the leaf zones, a pure
-// function of the field type (numericLeafSumKind). INT: the wrapping int64 sum
-// of the leaf's values. FLOAT32 / FLOAT64: the bits of the double sum of the
-// decoded values (NumColumnFormat::leafSum fixes the order), or a quiet NaN
-// when the leaf holds a non-finite value or the sum overflows. NONE: no array.
-enum class LeafSumKind : uint8_t { NONE, INT, FLOAT32, FLOAT64 };
-
-// Value statistics over a rank range, folded as a walk over the same ranks
-// in rank order folds them, except that a floating sum adds leaf partial
-// sums. Floats skip NaN like the aggregate states do.
-struct NumColumnSummary {
-  LeafSumKind kind = LeafSumKind::NONE;
-  uint64_t count = 0;  // values that take part: the non-NaN ones for floats
-  __int128 intSum = 0;  // INT
-  int64_t intMin = 0, intMax = 0;  // INT, when count > 0
-  double doubleSum = 0.0;  // FLOAT32 / FLOAT64, stops at the first non-finite
-  double doubleMin = 0.0, doubleMax = 0.0;  // FLOAT32 / FLOAT64, when count > 0
-  bool nonFinite = false;  // the floating sum met +-Inf or overflowed
-};
-
 struct NumColumnFormat {
   static constexpr uint32_t BLOCK_SIZE = 4096;
   static constexpr uint32_t BULK_SIZE = 128;
@@ -168,45 +146,6 @@ struct NumColumnFormat {
 
   static int64_t leafOffset(int64_t numBlocks) {
     return numBlocks * (int64_t)(sizeof(NumBlockInfo) + sizeof(NumBlockZone));
-  }
-
-  // A FLOAT32 / FLOAT64 column value as the double that aggregates read.
-  static double floatingValue(LeafSumKind kind, int64_t raw) {
-    assert(kind == LeafSumKind::FLOAT32 || kind == LeafSumKind::FLOAT64);
-    return kind == LeafSumKind::FLOAT32 ? (double)sortableInt32ToFloat((int32_t)raw)
-                                        : sortableInt64ToDouble(raw);
-  }
-
-  static constexpr int64_t UNUSABLE_FLOAT_SUM = 0x7ff8000000000000LL;
-
-  // The persisted leaf sum of one leaf's values (see LeafSumKind), given the
-  // leaf's zone. A float leaf with finite zone extremes holds only finite
-  // values. Its sum adds four interleaved lanes, so the adds do not wait on
-  // one another; any fixed order serves, as readers accept rounding.
-  static int64_t leafSum(LeafSumKind kind, std::span<const int64_t> values, NumBlockZone zone) {
-    assert(kind != LeafSumKind::NONE);
-    if (kind == LeafSumKind::INT) {
-      uint64_t sum = 0;
-      for (int64_t value : values) sum += (uint64_t)value;
-      return (int64_t)sum;
-    }
-    if (!std::isfinite(floatingValue(kind, zone.min)) || !std::isfinite(floatingValue(kind, zone.max))) {
-      return UNUSABLE_FLOAT_SUM;
-    }
-    auto sumLanes = [&](auto decode) {
-      double lanes[4] = {};
-      size_t i = 0;
-      for (; i + 4 <= values.size(); i += 4) {
-        for (size_t lane = 0; lane < 4; lane++) lanes[lane] += decode(values[i + lane]);
-      }
-      double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
-      for (; i < values.size(); i++) sum += decode(values[i]);
-      return sum;
-    };
-    double sum = kind == LeafSumKind::FLOAT32
-        ? sumLanes([](int64_t raw) { return (double)sortableInt32ToFloat((int32_t)raw); })
-        : sumLanes([](int64_t raw) { return sortableInt64ToDouble(raw); });
-    return std::isfinite(sum) ? std::bit_cast<int64_t>(sum) : UNUSABLE_FLOAT_SUM;
   }
 
   struct RankBounds {
@@ -593,41 +532,50 @@ struct NumColumnFormat {
     }
   };
 
+  // A leaf of 512 signed int64 values needs at most 73 signed bits.
+  struct LeafSum {
+    char bytes[10];
+
+    explicit LeafSum(__int128 sum) {
+      uint64_t low = (uint64_t)sum;
+      int16_t high = (int16_t)(sum >> 64);
+      memcpy(bytes, &low, sizeof(low));
+      memcpy(bytes + sizeof(low), &high, sizeof(high));
+    }
+    static __int128 load(const char* bytes) {
+      uint64_t low;
+      int16_t high;
+      memcpy(&low, bytes, sizeof(low));
+      memcpy(&high, bytes + sizeof(low), sizeof(high));
+      return (__int128)high * ((__int128)1 << 64) + low;
+    }
+  };
+  static_assert(LEAF_ZONE_SIZE <= (1u << 16));
+  static_assert(sizeof(LeafSum) == 10);
+
   // Read view of a column's leaf metadata as NumColumnWriter::finish lays
-  // it out after the block zones: the leaf zones, the leaf sums (absent for
-  // LeafSumKind::NONE), the two leaf visit orders (leafVisitOrder), and the
-  // value sketch. Copyable, so a planner can keep one per segment; valid
-  // while the column's bytes are.
+  // it out after the block zones: the leaf zones, the two leaf visit orders
+  // (leafVisitOrder), the value sketch, and optional integer leaf sums. Copyable, so a planner can keep
+  // one per segment; valid while the column's bytes are.
   class LeafMeta {
-    // The sums pointer took the place of a stored leaf count, keeping the
-    // size: IntColReader embeds a LeafMeta, and per-document value bindings
-    // hold IntColReaders by value next to their decode buffers, where a
-    // larger reader measurably slowed per-document column reads.
-    const char* zones = nullptr;  // NumBlockZones, then sums, then orders
-    const char* sums = nullptr;  // int64 per leaf, or null
+    const char* zones = nullptr;  // NumBlockZones, then the uint32 orders
+    const char* sums = nullptr;  // optional packed integer sums after the sketch
     int64_t values = 0;
     ValueSketch sketch;
 
-    int64_t count() const { return leafCount(values); }
-
     int64_t orderAt(int64_t order, int64_t rank) const {
-      int64_t leaves = count();
-      assert(rank >= 0 && rank < leaves);
-      const char* orders = (sums ? sums : zones) + leaves * (int64_t)(sums ? sizeof(int64_t) : sizeof(NumBlockZone));
+      assert(rank >= 0 && rank < numLeafZones());
       uint32_t leaf;
-      memcpy(&leaf, orders + (order * leaves + rank) * (int64_t)sizeof(leaf),
+      memcpy(&leaf,
+             zones + numLeafZones() * (int64_t)sizeof(NumBlockZone)
+                 + (order * numLeafZones() + rank) * (int64_t)sizeof(leaf),
              sizeof(leaf));
       return leaf;
     }
 
   public:
-    static int64_t leafSumBytes(int64_t leafCount, LeafSumKind kind) {
-      return kind == LeafSumKind::NONE ? 0 : leafCount * (int64_t)sizeof(int64_t);
-    }
-
-    static int64_t sketchOffset(int64_t leafCount, LeafSumKind kind) {
-      return leafCount * (int64_t)(sizeof(NumBlockZone) + 2 * sizeof(uint32_t))
-          + leafSumBytes(leafCount, kind);
+    static int64_t sketchOffset(int64_t leafCount) {
+      return leafCount * (int64_t)(sizeof(NumBlockZone) + 2 * sizeof(uint32_t));
     }
 
     static int64_t sketchPointsBytes(uint32_t points) {
@@ -638,17 +586,21 @@ struct NumColumnFormat {
       return numValues / LEAF_ZONE_SIZE + (numValues % LEAF_ZONE_SIZE != 0);
     }
 
-    static uint64_t minimumIndexBytes(int64_t numValues, LeafSumKind kind) {
+    static uint64_t minimumIndexBytes(int64_t numValues) {
       // A nonempty index ends with a uint32 sketch count and its points.
-      return leafOffset(blockCount(numValues)) + sketchOffset(leafCount(numValues), kind)
+      return leafOffset(blockCount(numValues)) + sketchOffset(leafCount(numValues))
           + (numValues ? sizeof(uint32_t) : 0);
     }
 
-    static bool validIndexSize(uint64_t bytes, int64_t numValues, LeafSumKind kind) {
-      auto minimum = minimumIndexBytes(numValues, kind);
+    static bool validIndexSize(uint64_t bytes, int64_t numValues) {
+      auto minimum = minimumIndexBytes(numValues);
       if (bytes < minimum) return false;
       auto sketchBytes = bytes - minimum;
-      return sketchBytes % sizeof(SketchPoint) == 0 && sketchBytes / sizeof(SketchPoint) <= (uint64_t)numValues;
+      auto validSketch = [&](uint64_t n) {
+        return n % sizeof(SketchPoint) == 0 && n / sizeof(SketchPoint) <= (uint64_t)numValues;
+      };
+      uint64_t sumBytes = leafCount(numValues) * sizeof(LeafSum);
+      return validSketch(sketchBytes) || (sketchBytes >= sumBytes && validSketch(sketchBytes - sumBytes));
     }
 
     // Populations of value ranks, not documents. The OUTSIDE population is
@@ -662,23 +614,27 @@ struct NumColumnFormat {
     LeafMeta() = default;
 
     // The index contains block metadata, block zones and leaf metadata.
-    static std::expected<LeafMeta, const char*> decode(std::span<const char> index, int64_t numValues,
-                                                       LeafSumKind kind);
+    static std::expected<LeafMeta, const char*> decode(std::span<const char> index, int64_t numValues);
 
-    int64_t numLeafZones() const { return count(); }
+    int64_t numLeafZones() const { return leafCount(values); }
 
-    bool hasLeafSums() const { return sums != nullptr; }
+    int64_t numValues() const { return values; }
+    std::optional<__int128> leafSum(int64_t leaf) const {
+      assert(leaf >= 0 && leaf < numLeafZones());
+      if (!sums) return std::nullopt;
+      return LeafSum::load(sums + leaf * sizeof(LeafSum));
+    }
 
-    // The persisted sum of leaf `leaf` (see LeafSumKind). Requires hasLeafSums().
-    int64_t leafSum(int64_t leaf) const {
-      assert(sums && leaf >= 0 && leaf < count());
-      int64_t sum;
-      memcpy(&sum, sums + leaf * (int64_t)sizeof(sum), sizeof(sum));
-      return sum;
+    NumBlockZone blockZone(int64_t block) const {
+      int64_t blocks = blockCount(values);
+      assert(block >= 0 && block < blocks);
+      NumBlockZone zone;
+      memcpy(&zone, zones - (blocks - block) * (int64_t)sizeof(zone), sizeof(zone));
+      return zone;
     }
 
     NumBlockZone leafZone(int64_t leaf) const {
-      assert(leaf >= 0 && leaf < count());
+      assert(leaf >= 0 && leaf < numLeafZones());
       NumBlockZone zone;
       memcpy(&zone, zones + leaf * (int64_t)sizeof(zone), sizeof(zone));
       return zone;
@@ -693,11 +649,11 @@ struct NumColumnFormat {
 
     RangeSummary summarizeRange(int64_t lo, int64_t hi) const {
       assert(lo <= hi);
-      int64_t leaves = count();
-      if (leaves == 0) return {};
+      int64_t count = numLeafZones();
+      if (count == 0) return {};
       // Independent boundary searches, not forward traversal of leaf ranks.
       auto prefixCount = [&](auto predicate) {
-        int64_t begin = 0, end = leaves;
+        int64_t begin = 0, end = count;
         while (begin < end) {
           int64_t mid = begin + (end - begin) / 2;
           if (predicate(mid)) begin = mid + 1;
@@ -705,21 +661,21 @@ struct NumColumnFormat {
         }
         return begin;
       };
-      NumBlockZone tail = leafZone(leaves - 1);
-      int64_t padding = leaves * LEAF_ZONE_SIZE - values;
-      auto population = [&](int64_t n, bool includesTail) {
-        return n * LEAF_ZONE_SIZE - (includesTail ? padding : 0);
+      NumBlockZone tail = leafZone(count - 1);
+      int64_t padding = count * LEAF_ZONE_SIZE - values;
+      auto population = [&](int64_t leaves, bool includesTail) {
+        return leaves * LEAF_ZONE_SIZE - (includesTail ? padding : 0);
       };
-      int64_t below = population(leaves - prefixCount([&](int64_t rank) {
+      int64_t below = population(count - prefixCount([&](int64_t rank) {
         return leafZone(leafByMaxDescending(rank)).max >= lo;
       }), tail.max < lo);
-      int64_t above = population(leaves - prefixCount([&](int64_t rank) {
+      int64_t above = population(count - prefixCount([&](int64_t rank) {
         return leafZone(leafByMinAscending(rank)).min <= hi;
       }), tail.min > hi);
-      int64_t maxInside = population(leaves - prefixCount([&](int64_t rank) {
+      int64_t maxInside = population(count - prefixCount([&](int64_t rank) {
         return leafZone(leafByMaxDescending(rank)).max > hi;
       }), tail.max <= hi);
-      int64_t minInside = population(leaves - prefixCount([&](int64_t rank) {
+      int64_t minInside = population(count - prefixCount([&](int64_t rank) {
         return leafZone(leafByMinAscending(rank)).min < lo;
       }), tail.min >= lo);
       return {below + above,
@@ -824,24 +780,32 @@ struct NumColumnFormat {
 };
 
 inline std::expected<NumColumnFormat::LeafMeta, const char*> NumColumnFormat::LeafMeta::decode(
-    std::span<const char> index, int64_t numValues, LeafSumKind kind) {
+    std::span<const char> index, int64_t numValues) {
   LeafMeta result;
-  result.values = numValues;
   int64_t count = leafCount(numValues);
-  if (count == 0) return result;
+  result.values = numValues;
+  if (count == 0) {
+    if (!index.empty()) return std::unexpected("unexpected empty column index bytes");
+    return result;
+  }
   auto leafStart = (uint64_t)leafOffset(blockCount(numValues));
-  auto sketchStart = leafStart + sketchOffset(count, kind);
+  auto sketchStart = leafStart + sketchOffset(count);
   if (sketchStart > index.size() || index.size() - sketchStart < sizeof(uint32_t)) {
     return std::unexpected("truncated numeric index");
   }
   uint32_t points;
   memcpy(&points, index.data() + sketchStart, sizeof(points));
+  uint64_t tailSize = index.size() - sketchStart - sizeof(points);
   if ((uint64_t)points > (uint64_t)numValues
-      || index.size() - sketchStart - sizeof(points) != (uint64_t)sketchPointsBytes(points)) {
+      || tailSize < (uint64_t)sketchPointsBytes(points)) {
     return std::unexpected("invalid numeric sketch size");
   }
+  uint64_t sumBytes = tailSize - sketchPointsBytes(points);
+  if (sumBytes != 0) {
+    if (sumBytes != count * sizeof(LeafSum)) return std::unexpected("invalid numeric leaf sums size");
+    result.sums = index.data() + index.size() - sumBytes;
+  }
   result.zones = index.data() + leafStart;
-  if (kind != LeafSumKind::NONE) result.sums = result.zones + count * (int64_t)sizeof(NumBlockZone);
   if (points) result.sketch = ValueSketch(index.data() + sketchStart + sizeof(points), points, numValues);
   return result;
 }

@@ -184,6 +184,69 @@ public:
 
   bool canEmitAsBucketChild() const override { return true; }
 
+  // Try the field record first, then the column index. Only a contributing
+  // partial leaf or inconclusive bound needs the value payload. A filtered
+  // rank walk requires a dense scalar column, where ranks equal doc ids.
+  bool accumulateColumnRanges(AggregateAccumulator& accumulator, uint32_t index,
+                              IndexReader::Segment& segment, DocSet* domain) {
+    const AggregateProducer& producer = aggregate.producers[index];
+    const ValueNode& root = producer.input->root();
+    if (root.kind != ValueNodeKind::COLUMN || root.source || root.columnMultiValued
+        || !producer.resolved.state.accumulateColumnRange
+        || disableColumnSummaryAggregatesForTests || disableColumnBatchWalkForTests) return false;
+    const auto* info = fields[index].values[producer.input->rootNode].at(segment);
+    const auto* number = info ? info->numberColumn() : nullptr;
+    if (!number || !info->numValues) return true;
+    if (domain && (info->docsWithField != segment.maxDoc() || info->endValueRanks())) return false;
+    if (sparseIntColWalk(domain)) {
+      auto docs = ((ArrDocSet*)domain)->docs();
+      if (docs.size() < NumColumnFormat::LEAF_ZONE_SIZE) {
+        // Only the last partial leaf can fit in this array. Its consecutive
+        // docs must occupy the suffix of the sorted, unique domain.
+        int32_t end = segment.maxDoc();
+        int32_t tail = end % NumColumnFormat::LEAF_ZONE_SIZE;
+        if (tail == 0 || docs.size() < (size_t)tail
+            || docs[docs.size() - tail] != end - tail || docs.back() != end - 1) return false;
+      }
+    }
+
+    size_t summarized = 0;
+    const auto* bounds = info->scalarBounds();
+    if (!domain && bounds && accumulator.addColumnRange(
+            index, {bounds->min, bounds->max}, info->numValues, std::nullopt)) {
+      summarized = NumColumnFormat::LeafMeta::leafCount(info->numValues);
+    } else {
+      IntColReader::Index column(segment.postingsReader(), *info);
+      const auto& leaves = column.leafMeta();
+      auto consume = [&](std::span<const int64_t> batch) {
+        accumulator.addRawBatch(index, batch, root.columnType);
+      };
+      using Batch = IntColBatchVisitor<decltype(consume)>;
+      struct Visitor : Batch {
+        AggregateAccumulator& accumulator;
+        uint32_t index;
+        const NumColumnFormat::LeafMeta& leaves;
+        size_t& summarized;
+
+        bool coveredLeaf(int64_t begin, int64_t end) {
+          if (this->count) this->flush();
+          int64_t leaf = begin / NumColumnFormat::LEAF_ZONE_SIZE;
+          bool used = accumulator.addColumnRange(index, leaves.leafZone(leaf), end - begin, leaves.leafSum(leaf));
+          summarized += used;
+          return used;
+        }
+      };
+      int64_t buffer[Batch::BATCH];
+      Visitor visitor{{buffer, consume}, accumulator, index, leaves, summarized};
+      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return column.openValues(); }, visitor);
+      if (visitor.count) visitor.flush();
+    }
+    if (aggregateExecutionStatsForTests) {
+      aggregateExecutionStatsForTests->summaryLeaves.fetch_add(summarized, std::memory_order_relaxed);
+    }
+    return true;
+  }
+
   template <bool Ordered>
   class Calc : public Calculator {
     static constexpr size_t BATCH_SIZE = 1024;
@@ -228,18 +291,6 @@ public:
           binding.producer->input->rootNode];
       int64_t missing = 0;
       if (root.type != ValueType::COLUMN_ONLY) {
-      // A null domain is every doc of a segment without deletes, so every
-      // stored value takes part: fold the column's leaf summary instead.
-      if (domain == nullptr && !disableColumnSummaryAggregatesForTests
-          && bound.column && bound.column->leafMeta().hasLeafSums()
-          && binding.producer->resolved.state.accumulateColumnSummary != nullptr
-          && accumulator.addColumnSummary(binding.producerIndex,
-                 bound.column->summarizeLeaves(0, bound.column->numLeafZones()))) {
-        if (aggregateExecutionStatsForTests != nullptr) {
-          aggregateExecutionStatsForTests->summarySegments.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
-      }
         if (bound.column) {
           forEachIntColBatch(domain, *bound.column, maxDoc, missing, [&](std::span<const int64_t> batch) {
             accumulator.addRawBatch(binding.producerIndex, batch, root.columnType);
@@ -350,19 +401,20 @@ public:
           auto poolGuard = MemPool::threadLocalPoolGuard();
           MemPool& pool = poolGuard.pool();
           auto& segment = thisOp().view->segments()[(size_t)segnum];
-          std::vector<BoundAggregateInput> bindings = bindAggregateInputs(
-              thisOp().aggregate, pool, segment, thisOp().fields);
-
+          auto* domain = domainHandle.get(segment);
           int32_t maxDoc = segment.maxDoc();
-          for (BoundAggregateInput& binding : bindings) {
+          for (uint32_t i = 0; i < thisOp().aggregate.producers.size(); i++) {
+            if (thisOp().accumulateColumnRanges(accumulator, i, segment, domain)) continue;
+            auto binding = bindAggregateInput(thisOp().aggregate.producers[i], i,
+                                              pool, segment, thisOp().fields[i]);
             if (binding.columnScan
                 && !(disableOrdinalAggregateBatchesForTests
                      && binding.producer->input->root().type == ValueType::COLUMN_ONLY)) {
               accumulateColumn(
-                  accumulator, binding, domainHandle.get(op.view->segments()[(size_t)segnum]), maxDoc);
+                  accumulator, binding, domain, maxDoc);
             } else {
               accumulateExpression(
-                  accumulator, binding, domainHandle.get(op.view->segments()[(size_t)segnum]), maxDoc);
+                  accumulator, binding, domain, maxDoc);
             }
           }
         } catch (const ValueEvaluationError&) {

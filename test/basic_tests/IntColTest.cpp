@@ -11,13 +11,11 @@
 #include "test/SchemaBuilder.h"
 #include "test/TestIndex.h"
 #include "test/TestUtils.h"
-#include <format>
 #include <numeric>
 #include <random>
 #include <vector>
 
 #include "luxir/index/IntColWriter.h"
-#include "luxir/util/NumericUtils.h"
 #include "luxir/search/ops/DomainIter.h"
 
 using namespace luxir;
@@ -1190,6 +1188,7 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
         auto* fieldInfo = segment.postingsReader().fieldInfo(field);
         ASSERT_TRUE(fieldInfo != nullptr);
         IntColReader column(segment.postingsReader(), *fieldInfo);
+        EXPECT_EQ(field == "x_i", column.leafMeta().leafSum(0).has_value());
         EXPECT_EQ(dense[s], column.docsReader().allRows()) << field << " " << s;
         EXPECT_EQ(dense[s], column.docsWithField() == maxDoc) << field;
       }
@@ -1238,106 +1237,43 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
   expectDense({true}, 18);
 }
 
-// Leaf summaries against a fold of the decoded values in rank order: leaves
-// answered from their sum and zone, and leaves that must decode (an INT leaf
-// spanning the whole int64 range, float leaves with NaN, +Inf, or a zero
-// extreme whose sign the zone cannot settle). Visit orders and the sketch
-// after the sums still read their own bytes.
-TEST_F(IntColTest, leafSumsMatchValues) {
-  constexpr int64_t kLeaf = NumColumnFormat::LEAF_ZONE_SIZE;
-  constexpr int64_t kValues = 2 * IntColReader::BLOCK_SIZE + 300;
+TEST_F(IntColTest, exactLeafSumsFollowTheSketch) {
+  constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
   std::mt19937_64 random(7);
-  auto check = [&](LeafSumKind kind, const std::vector<int64_t>& values) {
-    RAMDir dir;
-    auto file = dir.createFile("numeric");
-    OutputStream out(file.get());
-    IntColWriter writer(out, true, kind);
-    for (int64_t value : values) writer.addInt64(value);
-    auto data = writer.finish();
-    out.close();
-    dir.finishFile(*file);
-    auto in = dir.openFile("numeric");
-    OperationReadScope holdReads;
-    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
-    InputStream input(hold.data(), hold.data() + hold.size());
-    IntColReader reader(input.ptr(data.columnLoc),
-                        std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
-                        data.numValues, kind);
-    ASSERT_TRUE(reader.leafMeta().hasLeafSums());
-    expectLeafVisitOrders(reader);
-    expectValueSketch(reader, values);
-    bool floating = kind != LeafSumKind::INT;
-    auto expectRange = [&](int64_t leafBegin, int64_t leafEnd) {
-      SCOPED_TRACE(std::format("leaves [{}, {})", leafBegin, leafEnd));
-      NumColumnSummary expected;
-      for (int64_t rank = leafBegin * kLeaf; rank < std::min(leafEnd * kLeaf, kValues); rank++) {
-        int64_t raw = values[(size_t)rank];
-        if (!floating) {
-          expected.intSum += raw;
-          expected.intMin = expected.count ? std::min(expected.intMin, raw) : raw;
-          expected.intMax = expected.count ? std::max(expected.intMax, raw) : raw;
-          expected.count++;
-          continue;
-        }
-        double value = NumColumnFormat::floatingValue(kind, raw);
-        if (std::isnan(value)) continue;
-        expected.doubleSum += value;
-        expected.nonFinite = expected.nonFinite || !std::isfinite(expected.doubleSum);
-        expected.doubleMin = expected.count ? std::min(expected.doubleMin, value) : value;
-        expected.doubleMax = expected.count ? std::max(expected.doubleMax, value) : value;
-        expected.count++;
-      }
-      NumColumnSummary actual = reader.summarizeLeaves(leafBegin, leafEnd);
-      EXPECT_EQ(expected.count, actual.count);
-      if (!floating) {
-        EXPECT_TRUE(expected.intSum == actual.intSum);
-        EXPECT_EQ(expected.intMin, actual.intMin);
-        EXPECT_EQ(expected.intMax, actual.intMax);
-        return;
-      }
-      EXPECT_EQ(expected.nonFinite, actual.nonFinite);
-      if (!expected.nonFinite) {
-        EXPECT_NEAR(expected.doubleSum, actual.doubleSum, std::abs(expected.doubleSum) * 1e-12);
-      }
-      EXPECT_EQ(std::bit_cast<uint64_t>(expected.doubleMin), std::bit_cast<uint64_t>(actual.doubleMin));
-      EXPECT_EQ(std::bit_cast<uint64_t>(expected.doubleMax), std::bit_cast<uint64_t>(actual.doubleMax));
-    };
-    int64_t leaves = reader.numLeafZones();
-    ASSERT_EQ((kValues + kLeaf - 1) / kLeaf, leaves);
-    for (int64_t leaf = 0; leaf < leaves; leaf++) expectRange(leaf, leaf + 1);
-    expectRange(0, leaves);
-    expectRange(2, leaves);
-    expectRange(0, 0);
-  };
-
-  std::vector<int64_t> ints((size_t)kValues);
-  for (auto& value : ints) value = (int64_t)(random() % 2000001) - 1000000;
-  // A leaf of INT64_MAX wraps its stored sum; a leaf mixing both int64
-  // extremes cannot be reconstructed and decodes.
-  std::fill(ints.begin() + 2 * kLeaf, ints.begin() + 3 * kLeaf, INT64_MAX);
-  for (int64_t i = 3 * kLeaf; i < 4 * kLeaf; i++) ints[(size_t)i] = i % 2 ? INT64_MIN : INT64_MAX;
-  ints[(size_t)(4 * kLeaf)] = INT64_MIN;
-  check(LeafSumKind::INT, ints);
-
-  std::uniform_real_distribution<double> uniform(-1e6, 1e6);
-  std::vector<double> doubles((size_t)kValues);
-  for (auto& value : doubles) value = uniform(random);
-  doubles[(size_t)(kLeaf + 7)] = std::numeric_limits<double>::quiet_NaN();
-  doubles[(size_t)(2 * kLeaf + 9)] = std::numeric_limits<double>::infinity();
-  // Zero extremes: a leaf whose min is -0.0 after a 0.0, and one at or below
-  // zero whose max is 0.0 after a -0.0.
-  for (int64_t i = 3 * kLeaf; i < 4 * kLeaf; i++) doubles[(size_t)i] = (double)(i % 5 + 1);
-  doubles[(size_t)(3 * kLeaf)] = 0.0;
-  doubles[(size_t)(3 * kLeaf + 1)] = -0.0;
-  for (int64_t i = 4 * kLeaf; i < 5 * kLeaf; i++) doubles[(size_t)i] = -(double)(i % 5 + 1);
-  doubles[(size_t)(4 * kLeaf)] = -0.0;
-  doubles[(size_t)(4 * kLeaf + 1)] = 0.0;
-  std::vector<int64_t> encoded;
-  for (double value : doubles) encoded.push_back(doubleToSortableInt64(value));
-  check(LeafSumKind::FLOAT64, encoded);
-  encoded.clear();
-  for (double value : doubles) encoded.push_back(floatToSortableInt32((float)value));
-  check(LeafSumKind::FLOAT32, encoded);
+  std::vector<int64_t> values(2 * IntColReader::BLOCK_SIZE + 37);
+  for (auto& value : values) value = (int64_t)random();
+  std::fill_n(values.begin(), LEAF, INT64_MAX);
+  std::fill_n(values.begin() + LEAF, LEAF, INT64_MIN);
+  RAMDir dir;
+  auto file = dir.createFile("numeric");
+  OutputStream out(file.get());
+  IntColWriter writer(out, true, true);
+  for (int64_t value : values) writer.addInt64(value);
+  auto data = writer.finish();
+  out.close();
+  dir.finishFile(*file);
+  auto in = dir.openFile("numeric");
+  OperationReadScope holdReads;
+  auto bytes = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  std::span index(bytes.data() + data.columnLoc + data.columnMetaOff, data.indexBytes);
+  IntColReader reader(bytes.data() + data.columnLoc, index, data.numValues);
+  expectLeafVisitOrders(reader);
+  expectValueSketch(reader, values);
+  const auto& leaves = reader.leafMeta();
+  for (int64_t i = 0; i < leaves.numLeafZones(); i++) {
+    __int128 expected = 0;
+    for (int64_t rank = i * LEAF; rank < std::min((i + 1) * LEAF, data.numValues); rank++) {
+      expected += values[rank];
+    }
+    ASSERT_TRUE(leaves.leafSum(i).has_value());
+    EXPECT_EQ(expected, *leaves.leafSum(i));
+  }
+  // The full trailer can be omitted. A partial trailer is corrupt.
+  ASSERT_FALSE(NumColumnFormat::LeafMeta::decode(index.first(index.size() - 1), data.numValues));
+  auto noSums = NumColumnFormat::LeafMeta::decode(
+      index.first(index.size() - leaves.numLeafZones() * sizeof(NumColumnFormat::LeafSum)), data.numValues);
+  ASSERT_TRUE(noSums);
+  EXPECT_FALSE(noSums->leafSum(0));
 }
 
 // forEachIntColBatch hands over exactly the values, and the missing count,

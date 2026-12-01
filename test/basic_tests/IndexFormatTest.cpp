@@ -45,7 +45,7 @@ namespace {
 // change requires reviewing the format version. Writer choices among layouts
 // already supported by that version can change the digest within the version.
 constexpr uint64_t kReferenceVersion = 25;
-constexpr uint64_t kReferenceDigest = 0xdc5079e4f13710cf;
+constexpr uint64_t kReferenceDigest = 0x8d75f96297961e6c;
 
 constexpr IdFilter::Options REFERENCE_ID_FILTER = {.kind = IdFilter::Kind::BLOOM};
 
@@ -257,7 +257,7 @@ TEST_F(IndexFormatTest, referenceIndexBytesMatchFormatVersion) {
 TEST_F(IndexFormatTest, serialRootMergeBytesMatchReference) {
   auto digest = buildMergedReferenceDigest();
   ASSERT_EQ(digest, buildMergedReferenceDigest()) << "the serial merge is not deterministic";
-  EXPECT_EQ(0xdbc83b36c170b772ULL, digest) << std::format("merged digest {:#x}", digest);
+  EXPECT_EQ(0x0eb8ed1bb5995443ULL, digest) << std::format("merged digest {:#x}", digest);
 }
 
 TEST_F(IndexFormatTest, otherFormatVersionFailsToLoad) {
