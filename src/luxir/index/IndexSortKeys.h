@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "luxir/reader/IntColReader.h"
+#include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/schema/FieldType.h"
 #include "luxir/schema/IndexSort.h"
@@ -22,21 +23,34 @@ namespace luxir {
 // or its Hilbert key, so every order compares keys ascending. A multi-valued
 // doc keys by its minimum value ascending, its maximum descending and its
 // minimum Hilbert key.
+//
+// A string field keys by its column ordinal, which follows term order within
+// the segment. To compare docs of several segments, pass `ordRanks`: the
+// place of each of this segment's ordinals among the terms of them all.
 class IndexSortKeyCursor {
   std::optional<IntColReader> reader;
   std::optional<IntColReader::Iterator> docs;
+  std::optional<OrdColReader> ords;
+  const std::vector<uint32_t>* ordRanks;
   int32_t next = IntColReader::ENDDOC;
   bool descending;
   bool hilbert;
   bool mistyped = false;
 
 public:
-  IndexSortKeyCursor(PostingsReader& postingsReader, const IndexSortKey& sortKey)
-      : descending(sortKey.order == IndexSortKey::Order::DESC),
+  IndexSortKeyCursor(PostingsReader& postingsReader, const IndexSortKey& sortKey,
+                     const std::vector<uint32_t>* ordRanks = nullptr)
+      : ordRanks(ordRanks),
+        descending(sortKey.order == IndexSortKey::Order::DESC),
         hilbert(sortKey.order == IndexSortKey::Order::HILBERT) {
     // A segment where the field was never set has no keys.
     const auto* info = postingsReader.fieldInfo(sortKey.field);
     if (info == nullptr || info->numValues == 0) return;
+    if (!hilbert && info->type == FieldType::STRING) {
+      if (info->ordColumn() && info->terms()) ords.emplace(postingsReader, *info);
+      else mistyped = true;
+      return;
+    }
     bool typed = hilbert ? info->type == FieldType::GEO_POINT : FieldType::isNumericColumn(info->type);
     if (!typed || (info->flags & FieldType::COLUMN_STORED) == 0) {
       mistyped = true;
@@ -57,11 +71,12 @@ public:
 
   // Whether every doc has exactly one value, so the column's value at a doc
   // is its key.
-  bool singleValued() const { return reader && !reader->multiValued(); }
+  bool singleValued() const { return ords ? !ords->multiValued() : reader && !reader->multiValued(); }
 
   // The key of `doc`, or nothing when it has no value. Docs must be asked in
   // increasing order.
   std::optional<uint64_t> key(int32_t doc) {
+    if (ords) return ordKey(doc);
     while (next < doc) next = docs->next();
     if (next != doc) return std::nullopt;
     uint64_t key;
@@ -78,6 +93,29 @@ public:
       if (descending) key = ~key;
     }
     return key;
+  }
+
+private:
+  // Ordinal 0 is a doc without a value.
+  std::optional<uint64_t> ordKey(int32_t doc) {
+    uint32_t ord;
+    if (!ords->multiValued()) {
+      ord = (uint32_t)ords->ordAt(doc);
+    } else {
+      const auto& with = ords->docsReader();
+      int32_t rank = with.allRows() ? doc : with.rankOf(doc);
+      if (rank < 0) return std::nullopt;
+      auto [start, end] = ords->getStartEndValueRank(rank);
+      OrdColReader::PointOrds values(*ords);
+      ord = (uint32_t)values.valueAt(start);
+      for (int64_t i = start + 1; i < end; i++) {
+        uint32_t value = (uint32_t)values.valueAt(i);
+        ord = descending ? std::max(ord, value) : std::min(ord, value);
+      }
+    }
+    if (ord == 0) return std::nullopt;
+    uint64_t key = ordRanks ? (*ordRanks)[ord] : ord;
+    return descending ? ~key : key;
   }
 };
 

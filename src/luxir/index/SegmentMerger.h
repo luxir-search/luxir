@@ -1269,14 +1269,64 @@ private:
     bool exact = true;
   };
 
+  // For a string sort key: per source, the place of each of its terms among
+  // the terms of all sources, indexed by column ordinal (term ordinal + 1;
+  // 0 is a doc without a value). One walk of the sources' term dictionaries,
+  // no postings. Empty for a source without the field as an indexed string
+  // column.
+  std::vector<std::vector<uint32_t>> sortKeyOrdRanks(const std::string& field) {
+    struct Source {
+      TermsEnum tenum;
+      size_t idx;
+    };
+    std::vector<std::vector<uint32_t>> ranks(root.segs.size());
+    MemPool pool;
+    std::vector<Source> sources;
+    sources.reserve(root.segs.size());
+    std::vector<Source*> live;
+    for (auto& seg : root.segs) {
+      const auto* info = seg.postingsReader->fieldInfo(field);
+      if (info == nullptr || info->type != FieldType::STRING || !info->ordColumn() || !info->terms()) continue;
+      ranks[(size_t)seg.ord].assign((size_t)info->indexedTotals().numTerms + 1, 0);
+      sources.push_back(Source{TermsEnum(pool, *seg.postingsReader, *info), (size_t)seg.ord});
+      if (sources.back().tenum.nextTerm()) live.push_back(&sources.back());
+    }
+    auto termCmp = [](const Source& a, const Source& b) {
+      int cmp = b.tenum.term() <=> a.tenum.term();
+      return cmp < 0 || (cmp == 0 && b.idx < a.idx);
+    };
+    IndirectPQ<Source, decltype(termCmp)> termPQ(live);
+    char termBuf[PackedTerm::MAX_BYTES];
+    uint32_t rank = 0;
+    while (termPQ.size() > 0) {
+      PackedTerm term(termBuf);
+      termPQ.top().tenum.term().copyTo(term);
+      rank++;
+      do {
+        Source& source = termPQ.top();
+        ranks[source.idx][(size_t)source.tenum.ord() + 1] = rank;
+        if (source.tenum.nextTerm()) termPQ.updateTop();
+        else termPQ.removeTop();
+      } while (termPQ.size() > 0 && termPQ.top().tenum.term() == term);
+    }
+    return ranks;
+  }
+
   // Reads one key of the index sort for every source doc.
   SortKeyColumn loadSortKey(const IndexSortKey& sortKey) {
     SortKeyColumn out;
+    bool strings = sortKey.order != IndexSortKey::Order::HILBERT
+        && std::ranges::any_of(root.segs, [&](const auto& seg) {
+             const auto* info = seg.postingsReader->fieldInfo(sortKey.field);
+             return info != nullptr && info->type == FieldType::STRING;
+           });
+    std::vector<std::vector<uint32_t>> ordRanks;
+    if (strings) ordRanks = sortKeyOrdRanks(sortKey.field);
     for (auto& seg : root.segs) {
       int32_t maxDoc = seg.postingsReader->maxDoc();
       auto& keys = out.keys.emplace_back((size_t)maxDoc);
       auto& has = out.has.emplace_back((size_t)maxDoc);
-      IndexSortKeyCursor cursor(*seg.postingsReader, sortKey);
+      IndexSortKeyCursor cursor(*seg.postingsReader, sortKey, strings ? &ordRanks[(size_t)seg.ord] : nullptr);
       out.exact = out.exact && cursor.exact();
       for (int32_t local = 0; local < maxDoc; local++) {
         if (auto key = cursor.key(local)) {

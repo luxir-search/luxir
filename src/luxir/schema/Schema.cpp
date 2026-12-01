@@ -1324,8 +1324,13 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
             return "index_sort order hilbert needs a geo_point field with a column: " + key.field;
           }
           if (i + 1 != keys.size()) return "index_sort order hilbert is only allowed on the last key: " + key.field;
+        } else if (type == FieldType::STRING) {
+          // The key is the place of the doc's term in the field's dictionary.
+          if (!(*ft)->hasColumn() || !((*ft)->segmentFlags() & FieldType::INDEX_DOCS)) {
+            return "index_sort string field must be indexed and have a column: " + key.field;
+          }
         } else if (!(FieldType::isNumericColumn(type) && (*ft)->hasColumn())) {
-          return "index_sort field must be a numeric, date or boolean field with a column"
+          return "index_sort field must be a numeric, date, boolean or string field with a column"
                  " (or a geo_point with order hilbert): " + key.field;
         }
       }
