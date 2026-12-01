@@ -140,17 +140,13 @@ void addIntSumRawBatch(void* target, std::span<const int64_t> values,
   unused(arguments);
   IntSumState state = loadState<IntSumState>(target);
   if (state.failure != AggregateFailure::NONE) return;
-  // One check per batch: as addIntSumRaw notes, raw column values cannot
-  // overflow either lane, so no partial sum within a batch can either.
-  __int128 sum;
-  uint64_t count;
-  if (__builtin_add_overflow(state.sum, raw_kernels::sumInt64(values), &sum)) {
-    state.failure = AggregateFailure::INT128_OVERFLOW;
-  } else if (__builtin_add_overflow(state.count, (uint64_t)values.size(), &count)) {
+  // Even 2^64 int64 values fit in an int128 sum, so the first value past
+  // UINT64_MAX contributions always fails its count check.
+  if (values.size() > UINT64_MAX - state.count) {
     state.failure = AggregateFailure::COUNT_OVERFLOW;
   } else {
-    state.sum = sum;
-    state.count = count;
+    state.sum += raw_kernels::sumInt64(values);
+    state.count += values.size();
   }
   storeState(target, state);
 }
@@ -425,22 +421,25 @@ template <bool Average>
 void addDoubleSumRawBatch(void* target, std::span<const int64_t> values,
                           FieldType::Type columnType,
                           std::span<const AggregateConstant> arguments) {
-  unused(arguments);
   DoubleSumState state = loadState<DoubleSumState>(target);
   if (state.failure != AggregateFailure::NONE) return;
-  // A non-finite sum stays non-finite under addition, so one test after the
-  // batch fails it exactly when a test per value would have.
+  if (values.size() > UINT64_MAX - state.count) {
+    // A count overflow can precede a non-finite sum in the same batch.
+    for (int64_t raw : values) {
+      double value;
+      if (decodeRawDouble(columnType, raw, value)) addDoubleSumValue<Average>(target, value, arguments);
+    }
+    return;
+  }
+  // A non-finite sum stays non-finite under addition.
   double sum = state.sum;
   uint64_t added = raw_kernels::sumSortable(values, columnType, sum);
-  uint64_t count;
   if (!std::isfinite(sum)) {
     state.failure = Average ? AggregateFailure::NON_FINITE_AVERAGE
                             : AggregateFailure::NON_FINITE_SUM;
-  } else if (__builtin_add_overflow(state.count, added, &count)) {
-    state.failure = AggregateFailure::COUNT_OVERFLOW;
   } else {
     state.sum = sum;
-    state.count = count;
+    state.count += added;
   }
   storeState(target, state);
 }

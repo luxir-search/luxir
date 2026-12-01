@@ -3159,6 +3159,37 @@ TEST_F(AggregateExprTest, rawBatchKernelsKeepFailureSemantics) {
             std::bit_cast<uint64_t>(batch.finish().doubleValue));
 }
 
+TEST_F(AggregateExprTest, rawBatchReportsFirstFailureAtCountLimit) {
+  auto schema = Schema::createDefaultSchema();
+  ArenaOwner memory;
+  auto run = [&](const char* expression, ValueResult seed, FieldType::Type type,
+                 std::initializer_list<int64_t> batch) {
+    AggregateAccumulator acc(*parseAggregate(memory, *schema, expression));
+    acc.add(0, seed);
+    // count = 2 * count + 1 each round, reaching UINT64_MAX.
+    for (int i = 0; i < 63; ++i) {
+      AggregateAccumulator::merge(&acc, &acc);
+      acc.add(0, seed);
+    }
+    acc.addRawBatch(0, batch, type);
+    return acc.finish().failure;
+  };
+  for (const char* expression : {"sum(x_i)", "avg(x_i)"}) {
+    EXPECT_EQ(AggregateFailure::COUNT_OVERFLOW, run(expression, ValueResult::integer(INT64_MIN),
+              FieldType::INT, {INT64_MIN, INT64_MIN})) << expression;
+  }
+  int64_t inf = doubleToSortableInt64(std::numeric_limits<double>::infinity());
+  int64_t nan = doubleToSortableInt64(std::numeric_limits<double>::quiet_NaN());
+  for (const char* expression : {"sum(x_d)", "avg(x_d)"}) {
+    EXPECT_EQ(AggregateFailure::COUNT_OVERFLOW, run(expression, ValueResult::floating(0),
+              FieldType::DOUBLE, {nan, 0, inf})) << expression;
+  }
+  EXPECT_EQ(AggregateFailure::NON_FINITE_SUM, run("sum(x_d)", ValueResult::floating(0),
+            FieldType::DOUBLE, {nan, inf, 0}));
+  EXPECT_EQ(AggregateFailure::NONE, run("sum(x_d)", ValueResult::floating(0),
+            FieldType::DOUBLE, {nan}));
+}
+
 // Double min prefers -0.0 and max +0.0 on every route, whatever the order
 // the zeros arrive in.
 TEST_F(AggregateExprTest, doubleExtremesOrderSignedZeros) {
