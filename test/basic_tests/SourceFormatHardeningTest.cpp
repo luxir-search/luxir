@@ -145,7 +145,7 @@ TEST(SourceMapRead, replaceSplitsRunsAndKeepsVersions) {
 }
 
 // Every other doc of a 10,000-doc segment patched once, across five commit
-// files: the map round-trips and stays a few bytes per patched doc.
+// files: the map round-trips, and its runs and versions take a few bytes each.
 TEST(SourceMapRead, scatteredPatchesRoundTripCompactly) {
   RAMDir dir;
   constexpr int32_t kDocs = 10000;
@@ -160,7 +160,8 @@ TEST(SourceMapRead, scatteredPatchesRoundTripCompactly) {
   map.replace(replaced);
   std::vector<FileDescriptor> descriptors;
   map.write(dir, "s01.1__S02", nullptr, &descriptors);
-  EXPECT_LT(descriptors.front().size, (uint64_t)(kDocs / 2) * 9);
+  // Under a quarter of fixed-width entries (16 bytes a run, 12 a version).
+  EXPECT_LT(descriptors.front().size, (map.runs.size() * 16 + map.versions.size() * 12) / 4);
   auto read = SourceMap::read(dir, "s01.1__S02", kDocs);
   ASSERT_EQ(map.files.size(), read.files.size());
   ASSERT_EQ(map.runs.size(), read.runs.size());
