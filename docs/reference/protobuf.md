@@ -174,6 +174,7 @@ defaults and constraints are described in the comments and guides.
 - [`QueryBucket`](#message-luxir.querybucket)
 - [`QueryCacheStats`](#message-luxir.querycachestats)
 - [`QueryFacet`](#message-luxir.queryfacet)
+- [`RangeCacheStats`](#message-luxir.rangecachestats)
 - [`RangeFacet`](#message-luxir.rangefacet)
 - [`RangeQuery`](#message-luxir.rangequery)
 - [`RegexQuery`](#message-luxir.regexquery)
@@ -996,8 +997,9 @@ Execution details for instrumented operations. STRING/ID field facets provide pr
 | <a id="field-luxir.executionprofile.ops"></a>[`ops`](#field-luxir.executionprofile.ops) | 1 | [`ExecutionProfileOp`](#message-luxir.executionprofileop) | repeated |  |
 | <a id="field-luxir.executionprofile.heap_bytes"></a>[`heap_bytes`](#field-luxir.executionprofile.heap_bytes) | 2 | `uint64` | singular | Tracked execution memory still retained at the profile snapshot. |
 | <a id="field-luxir.executionprofile.heap_peak_bytes"></a>[`heap_peak_bytes`](#field-luxir.executionprofile.heap_peak_bytes) | 3 | `uint64` | singular |  |
-| <a id="field-luxir.executionprofile.pinned_bytes"></a>[`pinned_bytes`](#field-luxir.executionprofile.pinned_bytes) | 4 | `uint64` | singular | Shared cache bytes retained by this request, separate from heap memory. |
+| <a id="field-luxir.executionprofile.pinned_bytes"></a>[`pinned_bytes`](#field-luxir.executionprofile.pinned_bytes) | 4 | `uint64` | singular | Charged eviction entitlement; zero on a headroom-only request. |
 | <a id="field-luxir.executionprofile.pinned_peak_bytes"></a>[`pinned_peak_bytes`](#field-luxir.executionprofile.pinned_peak_bytes) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.executionprofile.pin_protection"></a>[`pin_protection`](#field-luxir.executionprofile.pin_protection) | 6 | `string` | singular | none, headroom, recorded or mixed; pinned bytes are charged entitlement. |
 
 <a id="message-luxir.executionprofileop"></a>
 
@@ -1674,6 +1676,7 @@ Node memory: Luxir's own budgets and usage, and the process allocator's statisti
 | <a id="field-luxir.memorystats.schema_cache_bytes"></a>[`schema_cache_bytes`](#field-luxir.memorystats.schema_cache_bytes) | 7 | `uint64` | singular | Estimated parsed schema payload held by snapshots/readers, not allocator RSS. |
 | <a id="field-luxir.memorystats.live_docs_heaps"></a>[`live_docs_heaps`](#field-luxir.memorystats.live_docs_heaps) | 8 | `uint64` | singular | Live docs generations loaded from sparse files and expanded to heap bitmaps, held by readers and in-flight writer work. Dense generations are mapped and not counted. |
 | <a id="field-luxir.memorystats.live_docs_heap_bytes"></a>[`live_docs_heap_bytes`](#field-luxir.memorystats.live_docs_heap_bytes) | 9 | `uint64` | singular | Heap bytes of those generations. |
+| <a id="field-luxir.memorystats.range_cache"></a>[`range_cache`](#field-luxir.memorystats.range_cache) | 10 | [`RangeCacheStats`](#message-luxir.rangecachestats) | singular | Present when the cache storage layer is enabled. |
 
 <a id="message-luxir.mergepolicydef"></a>
 
@@ -2063,6 +2066,26 @@ Named query buckets. A document may contribute to more than one bucket.
 | <a id="field-luxir.queryfacet.selection_mode"></a>[`selection_mode`](#field-luxir.queryfacet.selection_mode) | 8 | [`SelectionMode`](#enum-luxir.selectionmode) | singular | same filtering rules as FieldFacet; see SelectionMode |
 | <a id="field-luxir.queryfacet.count_unit"></a>[`count_unit`](#field-luxir.queryfacet.count_unit) | 9 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | Inherits the parent measure; GROUPS uses the nearest collapse. |
 | <a id="field-luxir.queryfacet.count_distinct"></a>[`count_distinct`](#field-luxir.queryfacet.count_distinct) | 10 | [`Collapse`](#message-luxir.collapse) | singular | Exact distinct keys; same specification as Collapse. |
+
+<a id="message-luxir.rangecachestats"></a>
+
+### luxir.RangeCacheStats
+
+Protection mode and the one-way transition to recorded cache pins.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rangecachestats.mode"></a>[`mode`](#field-luxir.rangecachestats.mode) | 1 | `string` | singular |  |
+| <a id="field-luxir.rangecachestats.draining"></a>[`draining`](#field-luxir.rangecachestats.draining) | 2 | `bool` | singular |  |
+| <a id="field-luxir.rangecachestats.headroom_requests"></a>[`headroom_requests`](#field-luxir.rangecachestats.headroom_requests) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.headroom_reserve_bytes"></a>[`headroom_reserve_bytes`](#field-luxir.rangecachestats.headroom_reserve_bytes) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.switch_time_ns"></a>[`switch_time_ns`](#field-luxir.rangecachestats.switch_time_ns) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.switch_reason"></a>[`switch_reason`](#field-luxir.rangecachestats.switch_reason) | 6 | `string` | singular |  |
+| <a id="field-luxir.rangecachestats.drain_ns"></a>[`drain_ns`](#field-luxir.rangecachestats.drain_ns) | 7 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.drain_admission_failures"></a>[`drain_admission_failures`](#field-luxir.rangecachestats.drain_admission_failures) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.closed_grace_bytes"></a>[`closed_grace_bytes`](#field-luxir.rangecachestats.closed_grace_bytes) | 9 | `uint64` | singular |  |
 
 <a id="message-luxir.rangefacet"></a>
 
