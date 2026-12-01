@@ -82,6 +82,13 @@ BucketScalar evaluate(AggregateProgram& program, IndexReader& reader, IndexReade
   int32_t maxDoc = segment.maxDoc();
   for (int32_t doc = 0; doc < maxDoc; doc++) {
     for (size_t producer = 0; producer < bindings.size(); producer++) {
+      // A value count (value_count, or sum(count(f)) of a bare column) adds
+      // each document's value count, as ExprStatsOp does.
+      if (BoundValueCounts* counts = bindings[producer].valueCounts) {
+        int64_t count = counts->count(doc);
+        accumulator.addRawBatch((uint32_t)producer, std::span<const int64_t>(&count, 1), FieldType::INT);
+        continue;
+      }
       accumulator.add((uint32_t)producer, bindings[producer].evalPoint(doc));
     }
   }
@@ -744,6 +751,290 @@ TEST_F(AggregateExprTest, countReadsStoredValuesOfEveryColumnKind) {
   EXPECT_EQ(2, req->scalar<int64_t>("at_ps"));
   EXPECT_EQ(3, req->scalar<int64_t>("s_s"));
   EXPECT_EQ(2, req->scalar<int64_t>("distinct"));
+}
+
+// value_count(f) counts every stored value, as sum(count(f)) does: an ARRAY
+// keeps repeats and a SET holds each value once. Every route agrees: whole
+// match set, a filtered domain, bucket domains, column replay, inline and the
+// fused column batch.
+TEST_F(AggregateExprTest, valueCountCountsStoredValuesOnEveryRoute) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  SchemaBuilder schema;
+  using Class = api::FieldDef::FieldClass;
+  using Multi = api::FieldDef::MultiMode;
+  for (auto [name, type, multi, indexed] : {std::tuple{"arr_s", Class::STRING, Multi::ARRAY, true},
+                                            {"arr_i", Class::INT, Multi::ARRAY, true},
+                                            {"arr_ip", Class::IP, Multi::ARRAY, true},
+                                            {"raw", Class::STRING, Multi::SET, false},
+                                            {"raw_arr", Class::STRING, Multi::ARRAY, false}}) {
+    auto& field = schema.field(name);
+    field.type = type;
+    field.multi = multi;
+    if (!indexed) {
+      field.index = api::FieldDef::IndexMode::NONE;
+      field.column = true;
+    }
+  }
+  schema.set(helper.collection());
+  // e's long array holds 70 values.
+  std::vector<std::string> cycle;
+  for (int i = 0; i < 70; i++) cycle.push_back(i % 3 == 0 ? "k" : i % 3 == 1 ? "l" : "m");
+  helper.indexAll({
+      flatdoc("id", "a", "cat_s", "x", "tags_ss", vecs("p", "q", "p"), "arr_s", vecs("p", "q", "p"),
+              "raw", vecs("p", "q"), "raw_arr", vecs("p", "q", "p"), "n_is", vec_i(1, 2, 2),
+              "arr_i", vec_i(1, 2, 2), "arr_ip", vecs("10.0.0.1", "::1", "::ffff:10.0.0.1"),
+              "n_i", 1, "s_s", "u", "d_d", 1.5),
+      flatdoc("id", "b", "cat_s", "y", "tags_ss", vecs("r"), "arr_s", vecs("r", "s", "t"),
+              "n_is", vec_i(3), "n_i", 2),
+      flatdoc("id", "c", "cat_s", "x", "tags_ss", vecs("p", "s"), "arr_s", vecs("p", "p"),
+              "arr_i", vec_i(5, 5, 5), "s_s", "v")}, UpdateMessage::COMMIT);
+  helper.indexAll({
+      flatdoc("id", "d", "cat_s", "y", "arr_s", vecs("z", "z"), "raw", vecs("z"), "raw_arr", vecs("z", "z"),
+              "arr_ip", vecs("::1", "::1"), "d_d", 2.5),
+      flatdoc("id", "e", "cat_s", "x", "tags_ss", vecs("q"), "arr_s", cycle, "raw_arr", cycle,
+              "arr_i", vec_i(7), "n_i", 3, "s_s", "w"),
+      flatdoc("id", "f", "cat_s", "z")}, UpdateMessage::COMMIT);
+  ASSERT_TRUE(helper.deleteById("c", UpdateMessage::COMMIT).success);
+  std::vector<std::string> fields{"tags_ss", "arr_s", "raw", "raw_arr", "arr_ip", "n_is", "arr_i", "n_i",
+                                  "s_s", "d_d", "id"};
+
+  auto req = localReq(helper.getSearchEngine());
+  auto& root = req->collection("main");
+  auto& selected = root.topDocs("selected").exprQuery("cat_s:x").limit(0);
+  auto& none = root.topDocs("none").exprQuery("cat_s:nothing").limit(0);
+  for (const auto& field : fields) {
+    root.expr("vc_" + field, "value_count(" + field + ")");
+    root.expr("sc_" + field, "sum(count(" + field + "))");
+    selected.expr("vc_" + field, "value_count(" + field + ")");
+    selected.expr("sc_" + field, "sum(count(" + field + "))");
+    none.expr("vc_" + field, "value_count(" + field + ")");
+    none.expr("sc_" + field, "sum(count(" + field + "))");
+    none.expr("ref_" + field, "sum(count(" + field + ") * 1)");
+  }
+  req->execute(-1);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  for (const auto& field : fields) {
+    SCOPED_TRACE(field);
+    EXPECT_EQ(req->scalar<int64_t>("sc_" + field), req->scalar<int64_t>("vc_" + field));
+    const auto& filtered = req->docList("selected")->ops;
+    EXPECT_EQ(filtered.at("sc_" + field)->asInt(), filtered.at("vc_" + field)->asInt());
+    // An empty domain is null, as sum(count(f)) per document gives.
+    EXPECT_TRUE(req->docList("none")->ops.at("ref_" + field)->isNull());
+    EXPECT_TRUE(req->docList("none")->ops.at("sc_" + field)->isNull());
+    EXPECT_TRUE(req->docList("none")->ops.at("vc_" + field)->isNull());
+  }
+  // c is deleted. A set holds a document's repeat once, an array keeps it.
+  EXPECT_EQ(4, req->scalar<int64_t>("vc_tags_ss"));
+  EXPECT_EQ(78, req->scalar<int64_t>("vc_arr_s"));    // a 3, b 3, d 2, e 70
+  EXPECT_EQ(75, req->scalar<int64_t>("vc_raw_arr"));  // a 3, d 2, e 70
+  EXPECT_EQ(5, req->scalar<int64_t>("vc_arr_ip"));    // a 3, d 2
+  EXPECT_EQ(3, req->scalar<int64_t>("vc_n_is"));
+  EXPECT_EQ(4, req->scalar<int64_t>("vc_arr_i"));
+  EXPECT_EQ(5, req->scalar<int64_t>("vc_id"));
+  const auto& filtered = req->docList("selected")->ops;
+  EXPECT_EQ(73, filtered.at("vc_arr_s")->asInt());
+  EXPECT_EQ(73, filtered.at("vc_raw_arr")->asInt());
+  EXPECT_EQ(3, filtered.at("vc_arr_ip")->asInt());
+
+  auto facetValues = [&](bool native, FacetSubOpInlineMode mode, FacetFeedStrategy feed,
+                         size_t* keyedBatches = nullptr) {
+    SearchOverridesGuard guard(forcedFacetSubOpInline, forcedFacetFeedStrategy,
+                               inlineFacetEntryStatsForTests);
+    forcedFacetSubOpInline = mode;
+    forcedFacetFeedStrategy = feed;
+    InlineFacetEntryStats stats;
+    inlineFacetEntryStatsForTests = &stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& facet = req->collection("main").facet("f", "cat_s").limit(-1);
+    for (const auto& field : fields) {
+      facet.expr(field, native ? "value_count(" + field + ")" : "sum(count(" + field + "))");
+    }
+    facet.expr("avg", "avg(n_i)");
+    req->execute(-1);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    const auto* result = req->responses[0]->proto.ops.at("f")->facetResult();
+    std::map<std::string, std::vector<int64_t>> values;
+    for (const auto& id : std::get<api::ColStr>(result->bucket_ids->kind).v) {
+      values["ids"].push_back(id == "x" ? 0 : id == "y" ? 1 : 2);
+    }
+    for (const auto& field : fields) {
+      for (const auto& value : std::get<api::ArrVal>(result->ops.at(field)->kind).v) {
+        values[field].push_back(value.asInt());
+      }
+    }
+    if (keyedBatches != nullptr) *keyedBatches = stats.keyedBatches.load();
+    return values;
+  };
+  auto counted = facetValues(false, FacetSubOpInlineMode::SORT_KEY_ONLY,
+                             FacetFeedStrategy::BUCKET_DOMAINS);
+  auto expected = facetValues(true, FacetSubOpInlineMode::SORT_KEY_ONLY,
+                              FacetFeedStrategy::BUCKET_DOMAINS);
+  EXPECT_EQ((std::vector<int64_t>{3, 1, 0}), expected.at("tags_ss"));  // x: a, e; y: b, d; z: f
+  EXPECT_EQ((std::vector<int64_t>{73, 5, 0}), expected.at("arr_s"));
+  EXPECT_EQ((std::vector<int64_t>{73, 2, 0}), expected.at("raw_arr"));
+  EXPECT_EQ((std::vector<int64_t>{3, 2, 0}), expected.at("arr_ip"));
+  EXPECT_EQ((std::vector<int64_t>{4, 0, 0}), expected.at("arr_i"));
+  EXPECT_EQ(counted, expected);
+  size_t fused = 0;
+  EXPECT_EQ(expected, facetValues(true, FacetSubOpInlineMode::AUTO, FacetFeedStrategy::AUTO, &fused));
+  EXPECT_GT(fused, 0u);
+  EXPECT_EQ(expected, facetValues(true, FacetSubOpInlineMode::ALL, FacetFeedStrategy::AUTO));
+  EXPECT_EQ(expected, facetValues(true, FacetSubOpInlineMode::SORT_KEY_ONLY,
+                                  FacetFeedStrategy::BUCKET_DOMAINS));
+  EXPECT_EQ(expected, facetValues(true, FacetSubOpInlineMode::SORT_KEY_ONLY,
+                                  FacetFeedStrategy::STRING_COLUMN_REPLAY));
+  {
+    SearchOverridesGuard guard(disableKeyedInlineBatchesForTests);
+    disableKeyedInlineBatchesForTests = true;
+    EXPECT_EQ(expected, facetValues(true, FacetSubOpInlineMode::ALL, FacetFeedStrategy::AUTO));
+  }
+
+  // A collapse group ranks by the metric through the same inline fold.
+  auto collapse = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"JSON({"query":{"all":true},"limit":10,"collapse":{"field":"cat_s","sort":"n desc",
+      "ops":{"n":"value_count(tags_ss)","a":"value_count(arr_s)"}},"fields":["id"],
+      "document_format":"rows"})JSON", collapse->rawRequest(), collapse->mr);
+  collapse->collection("main");
+  collapse->execute(1);
+  ASSERT_TRUE(collapse->ok()) << collapse->errorMsg();
+  auto groupValues = [&](const std::string& name) {
+    std::vector<int64_t> values;
+    for (const auto& value : std::get<api::ArrVal>(collapse->docList()->groups->ops.at(name)->kind).v) {
+      values.push_back(value.asInt());
+    }
+    return values;
+  };
+  EXPECT_EQ((std::vector<int64_t>{3, 1, 0}), groupValues("n"));
+  EXPECT_EQ((std::vector<int64_t>{73, 5, 0}), groupValues("a"));
+
+  auto parseSchema = Schema::createDefaultSchema();
+  ArenaOwner memory;
+  expectParseError(memory, *parseSchema, "value_count(n_i, 3)", "value_count");
+}
+
+// sum(count(f)) over a bare column lowers to value_count(f) and shares its
+// state; count() of any other argument is still evaluated per document.
+// valueCountCountsStoredValuesOnEveryRoute checks the results.
+TEST_F(AggregateExprTest, sumOfCountsLowersToValueCount) {
+  auto parseSchema = Schema::createDefaultSchema();
+  ArenaOwner memory;
+  auto* program = parseAggregate(memory, *parseSchema,
+      "sum(count(tags_ss)) + value_count(tags_ss) + sum(count(n_is) * 2)");
+  ASSERT_EQ(2u, program->producers.size());
+  EXPECT_TRUE(program->producers[0].countsColumnValues());
+  EXPECT_EQ("value_count", program->producers[0].function->name);
+  EXPECT_FALSE(program->producers[1].countsColumnValues());
+}
+
+// A native value count agrees with count() per document on every column
+// shape and domain: dense and sparse, single and multi-valued, NaN (not a
+// value) in a segment's FLOAT or DOUBLE column, deletes, and filters of every
+// density, at the root and under a facet.
+TEST_F(AggregateExprTest, valueCountsMatchCountPerDocumentOnEveryDomain) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  SchemaBuilder schema;
+  using Class = api::FieldDef::FieldClass;
+  for (auto [name, type] : {std::pair{"arr_d", Class::DOUBLE}, {"arr_i", Class::INT}, {"arr_s", Class::STRING},
+                            {"raw_s", Class::STRING}}) {
+    auto& field = schema.field(name);
+    field.type = type;
+    field.multi = api::FieldDef::MultiMode::ARRAY;
+    if (name == std::string_view("raw_s")) {
+      // arr_s again, column-only.
+      field.index = api::FieldDef::IndexMode::NONE;
+      field.column = true;
+    }
+  }
+  schema.set(helper.collection());
+  double nan = std::numeric_limits<double>::quiet_NaN();
+  constexpr int32_t perSegment = 1500;
+  std::vector<std::string> deleted;
+  // Deletes only in the first segment: the second is walked as a whole.
+  auto deletes = [&](int32_t i) { return i < perSegment && i % 97 == 0; };
+  for (int32_t segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int32_t i = segment * perSegment; i < (segment + 1) * perSegment; i++) {
+      // NaN only in the second segment.
+      bool nans = segment == 1;
+      Doc doc = flatdoc("id", std::to_string(i), "half_s", i % 2 ? "a" : "b", "some_s", i % 25 ? "b" : "a",
+                        "rare_s", i % 200 ? "b" : "a", "d_d", nans && i % 7 == 0 ? nan : (double)i);
+      if (i % 3 == 0) doc.push_back({"sp_d", (double)i});
+      if (i % 11 == 0) doc.push_back({"f_f", nans ? (float)nan : (float)i});
+      if (i % 2 == 0) doc.push_back({"arr_d", std::vector<double>{(double)i, nans && i % 10 == 0 ? nan : 1.0, 1.0}});
+      if (i % 4 != 3) doc.push_back({"arr_i", std::vector<int64_t>((size_t)(1 + i % 4), i % 9)});
+      if (i % 5 == 0) doc.push_back({"s_i", (int64_t)i});
+      if (i % 3 != 1) {
+        std::vector<std::string> tags;
+        for (int32_t j = 0; j <= i % 3; j++) tags.push_back("t" + std::to_string((i + (i % 2 ? 0 : j)) % 10));
+        doc.push_back({"arr_s", tags});
+        doc.push_back({"raw_s", tags});
+      }
+      if (deletes(i)) deleted.push_back(std::to_string(i));
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  std::vector<std::string> fields{"d_d", "sp_d", "f_f", "arr_d", "arr_i", "s_i", "arr_s", "raw_s"};
+
+  auto req = localReq(helper.getSearchEngine());
+  auto& root = req->collection("main");
+  auto addOps = [&](auto& target) {
+    for (const auto& field : fields) {
+      target.expr("sc_" + field, "sum(count(" + field + "))");
+      target.expr("vc_" + field, "value_count(" + field + ")");
+      target.expr("ref_" + field, "sum(count(" + field + ") * 1)");
+    }
+  };
+  addOps(root);
+  std::map<std::string, std::string> domains{
+      {"all", ""}, {"half", "half_s:b"}, {"some", "some_s:a"}, {"rare", "rare_s:a"}, {"none", "rare_s:nothing"}};
+  for (const auto& [name, query] : domains) {
+    if (!query.empty()) addOps(root.topDocs(name).exprQuery(query).limit(0));
+  }
+  req->execute(-1);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  for (const auto& [name, query] : domains) {
+    const auto& ops = name == "all" ? req->responses[0]->proto.ops : req->docList(name)->ops;
+    for (const auto& field : fields) {
+      SCOPED_TRACE(name + " " + field);
+      const api::Val& reference = *ops.at("ref_" + field);
+      if (name == "none") {
+        EXPECT_TRUE(reference.isNull());
+        EXPECT_TRUE(ops.at("sc_" + field)->isNull());
+        EXPECT_TRUE(ops.at("vc_" + field)->isNull());
+        continue;
+      }
+      if (name != "rare") {
+        EXPECT_GT(reference.asInt(), 0);
+      }
+      EXPECT_EQ(reference.asInt(), ops.at("sc_" + field)->asInt());
+      EXPECT_EQ(reference.asInt(), ops.at("vc_" + field)->asInt());
+    }
+  }
+
+  // Per bucket, inline and fused, a bucket without values counts 0.
+  auto facetValues = [&](std::string_view form, FacetSubOpInlineMode mode) {
+    SearchOverridesGuard guard(forcedFacetSubOpInline);
+    forcedFacetSubOpInline = mode;
+    auto req = localReq(helper.getSearchEngine());
+    auto& facet = req->collection("main").facet("f", "some_s").limit(-1);
+    for (const auto& field : fields) facet.expr(field, fmt::format(fmt::runtime(form), field));
+    req->execute(-1);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    const auto* result = req->responses[0]->proto.ops.at("f")->facetResult();
+    std::map<std::string, std::vector<int64_t>> values;
+    for (const auto& field : fields) {
+      for (const auto& value : std::get<api::ArrVal>(result->ops.at(field)->kind).v) values[field].push_back(value.asInt());
+    }
+    return values;
+  };
+  auto expected = facetValues("sum(count({}) * 1)", FacetSubOpInlineMode::SORT_KEY_ONLY);
+  EXPECT_EQ(expected, facetValues("sum(count({}))", FacetSubOpInlineMode::AUTO));
+  EXPECT_EQ(expected, facetValues("sum(count({}))", FacetSubOpInlineMode::ALL));
+  EXPECT_EQ(expected, facetValues("sum(count({}))", FacetSubOpInlineMode::SORT_KEY_ONLY));
 }
 
 TEST_F(AggregateExprTest, countAndCardinalitySeeNoValuesInAColumnEmptiedByMerge) {

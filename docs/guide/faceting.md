@@ -394,12 +394,30 @@ shortest form is a bare expression string in an operation position:
 "average_price": "avg(price_f)"
 ```
 
-The aggregates are `avg`, `sum`, `min`, `max`, `cardinality`, `percentile`, and
-`percentile_rank`. Their value arguments use the same expression language as
-[sort expressions](searching.md#sorting):
+The aggregates are `avg`, `sum`, `min`, `max`, `value_count`, `cardinality`,
+`percentile`, and `percentile_rank`. Their value arguments use the same expression
+language as [sort expressions](searching.md#sorting):
 arithmetic, parentheses, `def`, unary math, and per-document array reducers.
-`sum(count(field))` counts values, like Elasticsearch `value_count`, for
-numeric, boolean, date, STRING, ID and GEO_POINT fields alike.
+
+`value_count(field)` counts the values of the matching documents, for
+numeric, boolean, date, IP, decimal, STRING, ID and GEO_POINT fields alike: a
+multi-valued document adds each value it stores and a document without the
+field adds nothing. It counts what `count` counts, so it equals
+`sum(count(field))`: an array keeps repeats and `["a", "a"]` counts 2 (a
+[set](schema.md#multi-valued-modes) already holds a repeated value once).
+Elasticsearch counts a repeated `keyword` or `ip` value once; use a set field
+for that. A nested row is its own document. A NaN in a FLOAT or DOUBLE field is
+not a value. The count is an int64; it is `0` when matching documents lack the
+field and null when no document matches. On a bare field it reads only how many
+values each document holds, never the values: a whole segment answers from
+metadata, and a filter or deletes intersect the field's documents or walk their
+value ranks. A FLOAT or DOUBLE segment that holds NaN reads its values instead.
+Either way it joins the fused per-facet column pass beside `avg`, `sum`, `min`,
+and `max`. Over any other expression it counts the present values the
+expression yields per document.
+
+`sum(count(field))` over a bare field runs as `value_count(field)`. Any other
+`count()` argument (`sum(count(price_i * 2))`) is evaluated per document.
 A composite metric is a single expression:
 
 ```json
