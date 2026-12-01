@@ -96,6 +96,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   public:
     explicit ReadPins(uint64_t limit) : limit(limit) {}
     ~ReadPins() override { assert(bytes() == 0); }
+    bool hasLimit() const { return limit != 0; }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {
       auto current = retained.load(std::memory_order_acquire);
@@ -223,6 +224,7 @@ public:
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }
+  bool hasReadPinLimit() const { return readPins.hasLimit(); }
   // Set before submitting the request or pinning any parts; zero means unlimited.
   void setReadPinLimit(uint64_t bytes) { readPins.setLimit(bytes); }
 

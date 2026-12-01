@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "bench/luxir_bench.h"
+#include "luxir/index/OrdColWriter.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/cache/CacheDirectory.h"
@@ -32,6 +33,7 @@ constexpr const char* number = "number_i";
 constexpr std::array targets = {"a_target", "g_target", "n_target", "z_target"};
 
 enum class Shape { TERM, PHRASE, OR4, AND2, TWO_OPS, TERM_RANGE, COUNT };
+using OrdFormat = OrdColWriterSettings::FormatOverride;
 
 std::string_view env(const char* key, std::string_view fallback = {}) {
   const char* value = std::getenv(key);
@@ -381,7 +383,7 @@ struct LogicalPart {
 };
 using LogicalParts = std::map<std::string, std::vector<LogicalPart>, std::less<>>;
 
-LogicalParts describeIndex(IndexReader& reader, bool large, bool trace, std::string_view cell) {
+LogicalParts describeIndex(IndexReader& reader, bool large, bool smallId, bool trace, std::string_view cell) {
   LogicalParts parts;
   TestReadScope scope;
   for (auto& segment : reader.segments()) {
@@ -413,7 +415,7 @@ LogicalParts describeIndex(IndexReader& reader, bool large, bool trace, std::str
       auto [start, end] = terms.positionsExtent();
       require(unit_tests || (state.docFreq > segment.maxDoc() * 8 / 100 && state.docFreq < segment.maxDoc() * 12 / 100),
               "target frequency outside 8-12 percent");
-      if (!unit_tests) require(state.docsEnd - state.docsStart >= 3072 && end - start >= 3072,
+      if (!unit_tests && !smallId) require(state.docsEnd - state.docsStart >= 3072 && end - start >= 3072,
                                "fixture needs multi-KiB docs and positions per target");
       part("target_docs", run.docs.subSlice(state.docsStart, state.docsEnd - state.docsStart));
       part("target_positions", run.positions.subSlice(start, end - start));
@@ -477,7 +479,8 @@ void collect(Sample& sample, const MeasuredDirectory::Mark& open, const Measured
   }
 }
 
-void coldRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids) {
+void coldRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids,
+                 OrdFormat idFormat) {
   auto mode = env("LUXIR_BENCH_COLD_SOURCE", "ram");
   require(mode == "ram" || mode == "fs" || mode == "direct", "invalid LUXIR_BENCH_COLD_SOURCE");
   ReadDelay delay;
@@ -487,12 +490,18 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   auto hook = env("LUXIR_BENCH_COLD_HOOK");
   bool trace = env("LUXIR_BENCH_COLD_TRACE") == "1";
   auto cell = std::format("{}/{}/{}", name, segments, large ? "large" : "small");
-  int docs = unit_tests ? 200 : 65536;
+  bool smallId = idFormat != OrdFormat::AUTO;
+  if (smallId) cell += idFormat == OrdFormat::DIRECT ? "/id_small/direct" : "/id_small/predicted";
+  int docs = unit_tests ? 200 : smallId ? 8192 : 65536;
   int vocabulary = unit_tests ? (large ? 200 : 64) : (large ? 16384 : 1024);
 
   LuxirNode node;
   CollectionHelper helper(node);
-  buildIndex(helper, segments, docs, vocabulary);
+  {
+    auto saved = OrdColWriterSettings::setFormatOverrideForTests(idFormat);
+    auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+    buildIndex(helper, segments, docs, vocabulary);
+  }
   auto writer = helper.getIndexWriter();
   auto snapshot = *writer->snapshots.snapshot();
   snapshot.openCores.clear();
@@ -517,7 +526,18 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   auto direct = std::make_shared<IndexReader>(*ram, snapshot);
   require(direct->segments().size() == (size_t)segments && direct->liveDocs() == (int64_t)segments * (docs - 1),
           "fixture lost its segment or deletion layout");
-  auto parts = describeIndex(*direct, large, trace, cell);
+  const auto& segment = direct->segments().front();
+  const auto& id = *segment.postingsReader().fieldInfo("id");
+  uint64_t idDictionaryBytes = id.terms()->dictionaryBytes + id.termBlockOffsets().bytes;
+  if (smallId) {
+    auto expected = idFormat == OrdFormat::DIRECT ? field_parts::OrdMode::DIRECT : field_parts::OrdMode::PREDICTED;
+    require(idDictionaryBytes <= 64 * 1024, "ID dictionary exceeds whole-read bound");
+    require(id.ordColumn()->mode == expected && id.docsWithField == segment.maxDoc(), "wrong dense ID layout");
+    require(expected != field_parts::OrdMode::PREDICTED || !id.ordColumn()->values().bytes,
+            "predicted fixture has residuals");
+  }
+  state.counters["id_dictionary_bytes"] = idDictionaryBytes;
+  auto parts = describeIndex(*direct, large, smallId, trace, cell);
   auto& engine = helper.getSearchEngine();
   auto expected = [&] {
     auto control = request(engine, direct, shape, ids);
@@ -636,9 +656,10 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   }
 }
 
-void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids) {
+void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids,
+                    OrdFormat idFormat = OrdFormat::AUTO) {
   try {
-    coldRequest(state, shape, name, segments, large, ids);
+    coldRequest(state, shape, name, segments, large, ids, idFormat);
   } catch (const std::exception& error) {
     state.SkipWithError(error.what());
     if (unit_tests) ADD_FAILURE() << name << ": " << error.what();
@@ -660,6 +681,18 @@ const bool registered = [] {
             BM_ColdRequest(state, shape, shapeName.c_str(), n, large, ids);
           })->UseManualTime()->Unit(benchmark::kMillisecond);
         }
+      }
+    }
+  }
+  for (int n : {1, 10}) {
+    for (bool ids : {true, false}) {
+      const char* name = ids ? "term" : "term_score";
+      for (auto format : {OrdFormat::DIRECT, OrdFormat::PREDICTED}) {
+        auto label = std::format("BM_ColdRequest/{}/segments:{}/dict:small/id_small/{}", name, n,
+                                 format == OrdFormat::DIRECT ? "direct" : "predicted");
+        benchmark::RegisterBenchmark(label, [name, n, ids, format](benchmark::State& state) {
+          BM_ColdRequest(state, Shape::TERM, name, n, false, ids, format);
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
       }
     }
   }

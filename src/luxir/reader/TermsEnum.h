@@ -237,11 +237,52 @@ public:
 
   void bindRouting(ReadView offsets, ReadView trie);
   int32_t routeBlock(std::string_view target) const;
-  int32_t blockForOrd(int64_t targetOrd, const field_parts::TermRun** cursor = nullptr) const;
-  field_parts::Slice offsetPart(int32_t blockOrdinal) const;
   BlockPart blockPart(int32_t blockOrdinal) const;
-  BlockPart blockPart(int32_t blockOrdinal, ReadView offsets, bool wholeOffsets) const;
   void bindBlock(const BlockPart& part, ReadView view);
+
+  struct OrdinalBlock {
+    const field_parts::TermRun* run;
+    int32_t ordinal;
+  };
+
+  OrdinalBlock blockForOrd(int32_t targetOrd) const {
+    auto* selected = run;
+    if (targetOrd < selected->firstTermOrd || targetOrd > runLastTermOrd) [[unlikely]] {
+      selected = checkedRunForOrd(targetOrd);
+    }
+    return {selected, selected->blockForTerm(targetOrd)};
+  }
+
+  uint64_t offsetBit(int64_t blockOrdinal) const { return blockOrdinal * blockOffsetBits; }
+
+  std::pair<uint64_t, uint64_t> offsetWindow(int32_t blockOrdinal, uint64_t firstBit) const {
+    uint64_t endBit = offsetBit(std::min<int64_t>((int64_t)blockOrdinal + 2, numTermBlocks));
+    return {firstBit / 8, (endBit + 7) / 8 - firstBit / 8};
+  }
+
+  // Offsets were checked when pinned. Return a validated extent relative to the blocks part.
+  std::pair<uint64_t, uint64_t> blockExtent(int32_t blockOrdinal, const char* offsets, uint64_t firstBit) const {
+    uint64_t dictionaryBytes = termData->dictionaryBytes;
+    uint64_t start = 0;
+    uint64_t end = dictionaryBytes;
+    if (blockOffsetBits) {
+      start = LinearPack::select64AtBit(offsets, firstBit, blockOffsetMask);
+      if (blockOrdinal + 1 < numTermBlocks) {
+        end = LinearPack::select64AtBit(offsets, firstBit + blockOffsetBits, blockOffsetMask);
+      }
+    }
+    checkBlockExtent(blockOrdinal, start, end);
+    return {start, end - start};
+  }
+
+  // The caller has checked that the view covers the routed block's extent.
+  void bindBlock(OrdinalBlock block, ReadView view) {
+    if (run != block.run) [[unlikely]] selectRun(block.run);
+    termBlockIndex = block.ordinal;
+    InputStream input(view.data(), view.data() + view.size());
+    decodeTermBlock(input, view.data() + view.size());
+  }
+
   void postingsFacts(PostingsFacts& result);
   void discardBlock() noexcept;
 
@@ -881,6 +922,15 @@ protected:
 
   void checkBlockOrdinal(int32_t blockOrdinal) const;
   BlockPart checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const;
+  const field_parts::TermRun* checkedRunForOrd(int32_t targetOrd) const;
+  [[noreturn]] static void invalidBlockOffsets();
+
+  void checkBlockExtent(int32_t blockOrdinal, uint64_t start, uint64_t end) const {
+    if (start >= end || end > termData->dictionaryBytes || end - start > Postings::MAX_TERM_BLOCK_BYTES
+        || (blockOrdinal == 0 && start != 0)) [[unlikely]] {
+      invalidBlockOffsets();
+    }
+  }
 
   void selectRun(const field_parts::TermRun* selected) {
     run = selected;

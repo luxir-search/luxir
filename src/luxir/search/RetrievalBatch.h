@@ -44,8 +44,7 @@ private:
 
   void resolveSpills();
   void checkCancelled() const;
-  static void decode(TermsEnum& terms, const TermsEnum::BlockPart& part, ReadView view,
-                     std::span<const Miss> points);
+  static void writePoints(TermsEnum& terms, std::span<const Miss> points);
 
 public:
   // One field/run on the loader's stack. Only its deferred destinations survive the loader.
@@ -55,14 +54,20 @@ public:
     const DecodedFieldRecord& field;
     TermsEnum terms;
     ReadScopeAccess pins;
+    field_parts::Slice blockData; // Dictionary payload used to locate the covering pin.
     field_parts::Slice offsetTable;
-    const field_parts::TermRun* routing = nullptr; // Independent of the decoder's current run.
-    // A disengaged view missed or has not been probed. An engaged empty view is a width-zero table.
-    std::optional<ReadView> offsets;
+    ReadPart blockPart; // Typed parent range for individual block reads.
+    ReadPart offsetPart; // Typed parent range for the table or a packed start pair.
+    bool wholeDictionary; // The request can pin the dictionary payload and offsets together.
+    bool wholeOffsets; // The full table fits the offset read policy.
+    ReadView wholeBlocks; // Resident dictionary payload when a whole read succeeds.
+    const char* offsetData = nullptr; // A null pointer represents a miss or a width-zero table.
     int32_t lastBlock = -1; // Last attempted block. The enum keeps its bound interval across a miss.
-    bool triedTable = false;
+    bool triedWhole = false; // Probe a whole dictionary or offsets table only once.
     std::pmr::vector<Miss> misses;
 
+    bool tryWholeDictionary();
+    void bindWholeDictionary(ReadView blocks, ReadView offsets);
     bool seekBlock(int32_t ordinal);
 
   public:

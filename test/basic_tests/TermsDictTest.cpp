@@ -825,12 +825,17 @@ TEST_F(TermsDictTest, StagedExactMatchesWholeAcrossBlocksAndPartialRuns) {
       ASSERT_EQ(2u, index);
       exact.bindRouting(routing[0], routing[1]);
       if (blockTerms == 7) {
-        for (auto [ord, block, literal] : {std::tuple(6, 0, "s006"), std::tuple(7, 1, "s007"),
-                                           std::tuple(13, 1, "s013"), std::tuple(14, 2, "s014")}) {
-          EXPECT_EQ(block, exact.blockForOrd(ord));
-          auto offsets = pinTermPart(scope, *core, exact.offsetPart(block), PartKind::TERM_OFFSETS);
-          auto part = exact.blockPart(block, offsets, false);
-          exact.bindBlock(part, pinTermPart(scope, *core, part.slice, PartKind::TERM_BLOCKS));
+        auto table = field.termBlockOffsets();
+        auto dictionary = field.terms()->dictionaryBlocks();
+        for (auto [ord, expectedBlock, literal] : {std::tuple(6, 0, "s006"), std::tuple(7, 1, "s007"),
+                                                  std::tuple(13, 1, "s013"), std::tuple(14, 2, "s014")}) {
+          auto block = exact.blockForOrd(ord);
+          ASSERT_EQ(expectedBlock, block.ordinal);
+          auto bit = exact.offsetBit(block.ordinal);
+          auto [offsetStart, offsetBytes] = exact.offsetWindow(block.ordinal, bit);
+          auto offsets = pinTermPart(scope, *core, table.subSlice(offsetStart, offsetBytes), PartKind::TERM_OFFSETS);
+          auto [start, bytes] = exact.blockExtent(block.ordinal, offsets.data(), bit % 8);
+          exact.bindBlock(block, pinTermPart(scope, *core, dictionary.subSlice(start, bytes), PartKind::TERM_BLOCKS));
           ASSERT_TRUE(exact.seekOrdInBoundBlock(ord));
           EXPECT_EQ(literal, (std::string_view)exact.term());
         }

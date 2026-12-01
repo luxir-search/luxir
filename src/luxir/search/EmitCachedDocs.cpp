@@ -22,7 +22,7 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
   auto pool = MemPool::threadLocalPoolGuard();
   RetrievalBatch::Dictionary dictionary(retrieval, pool.pool(), postings, *info);
   auto readMetadata = [&](field_parts::Slice metadata) {
-    // This hook co-issues offsets for dense PREDICTED columns at the metadata read.
+    // The metadata wave can carry dictionary reads for dense PREDICTED columns.
     return retrieval.readOrdinalMetadata(dictionary, metadata);
   };
   auto writer = +[](std::string_view term, std::pmr::memory_resource& memory) {

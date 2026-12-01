@@ -16,6 +16,19 @@ namespace {
 
 // A small table costs one bounded read and routes every requested block in that dictionary.
 constexpr uint64_t WHOLE_OFFSETS_BYTES = 8192;
+// Bound the combined block and offset bytes for an unlimited request's whole read.
+constexpr uint64_t WHOLE_DICTIONARY_BYTES = 64 * 1024;
+
+bool readWholeDictionary(field_parts::Slice blocks, field_parts::Slice offsets) {
+  return blocks.bytes + offsets.bytes <= WHOLE_DICTIONARY_BYTES;
+}
+
+ReadView checkedView(ReadView view, uint64_t bytes) {
+  if (view.size() != bytes || (bytes && !view.data())) [[unlikely]] {
+    throw std::out_of_range("term view does not match its extent");
+  }
+  return view;
+}
 
 class Frontier {
   using Key = std::tuple<uintptr_t, PartKind, uint64_t, uint64_t>;
@@ -46,6 +59,31 @@ public:
   }
 
   ReadView view(size_t slot) const { return round->view(slot); }
+  void adopt() { round->adopt(); }
+};
+
+// Keep a resident part pinned and put just the missing parts in the same wave.
+class WholeRead {
+  struct Part {
+    ReadView resident;
+    std::optional<size_t> slot;
+
+    ReadView view(const Frontier& wave) const { return slot ? wave.view(*slot) : resident; }
+  };
+  Part blocks;
+  Part offsets;
+
+  static Part require(Frontier& wave, ReadScopeAccess& pins, ReadRange range) {
+    if (auto view = pins.tryPin(range)) return {*view, std::nullopt};
+    return {{}, wave.require(range)};
+  }
+
+public:
+  WholeRead(Frontier& wave, ReadScopeAccess& pins, ReadRange blocks, ReadRange offsets)
+      : blocks(require(wave, pins, blocks)), offsets(require(wave, pins, offsets)) {}
+
+  ReadView blockView(const Frontier& wave) const { return blocks.view(wave); }
+  ReadView offsetView(const Frontier& wave) const { return offsets.view(wave); }
 };
 
 } // namespace
@@ -58,7 +96,12 @@ RetrievalBatch::RetrievalBatch(SearchRequest& req)
 RetrievalBatch::Dictionary::Dictionary(RetrievalBatch& batch, MemPool& pool, PostingsReader& reader,
                                       const DecodedFieldRecord& field)
     : reader(reader), field(field), terms(pool, reader, field, TermsEnum::Exact()),
-      pins(batch.req.readScope), offsetTable(field.termBlockOffsets()), misses(&batch.scratch) {}
+      pins(batch.req.readScope), blockData(field.terms()->dictionaryBlocks()), offsetTable(field.termBlockOffsets()),
+      blockPart(reader.core().part(blockData, PartKind::TERM_BLOCKS)),
+      offsetPart(reader.core().part(offsetTable, PartKind::TERM_OFFSETS)),
+      wholeDictionary(!batch.req.hasReadPinLimit() && readWholeDictionary(blockData, offsetTable)),
+      wholeOffsets(offsetTable.bytes <= WHOLE_OFFSETS_BYTES),
+      misses(&batch.scratch) {}
 
 void RetrievalBatch::checkCancelled() const {
   if (req.waitCancellation.stop_requested()) {
@@ -76,12 +119,27 @@ ReadView RetrievalBatch::readOrdinalMetadata(Dictionary& dict, field_parts::Slic
     checkCancelled();
     return view;
   };
-  if (!dict.offsetTable.bytes || dict.offsetTable.bytes > WHOLE_OFFSETS_BYTES
-      || dict.field.docsWithField != dict.reader.maxDoc()) return readColumn();
+  if (dict.field.docsWithField != dict.reader.maxDoc()) return readColumn();
+  if (dict.wholeDictionary) {
+    if (dict.tryWholeDictionary()) return readColumn();
+    Frontier eager(req.readScope, scratch);
+    size_t columnSlot = eager.require(column);
+    WholeRead whole(eager, dict.pins, dict.blockPart.whole(), dict.offsetPart.whole());
+    eager.settle();
+    checkCancelled();
+    dict.bindWholeDictionary(whole.blockView(eager), whole.offsetView(eager));
+    auto result = eager.view(columnSlot);
+    eager.adopt();
+    return result;
+  }
+  if (!dict.offsetTable.bytes || !dict.wholeOffsets) return readColumn();
 
-  auto offsets = core.part(dict.offsetTable, PartKind::TERM_OFFSETS).whole();
-  dict.triedTable = true;
-  if ((dict.offsets = dict.pins.tryPin(offsets))) return readColumn();
+  auto offsets = dict.offsetPart.whole();
+  dict.triedWhole = true;
+  if (auto ready = dict.pins.tryPin(offsets)) {
+    dict.offsetData = checkedView(*ready, dict.offsetTable.bytes).data();
+    return readColumn();
+  }
 
   ReadRound round(req.readScope);
   size_t columnSlot = round.require(column);
@@ -92,31 +150,74 @@ ReadView RetrievalBatch::readOrdinalMetadata(Dictionary& dict, field_parts::Slic
   if (!round.ok(columnSlot)) std::rethrow_exception(round.error(columnSlot));
   if (!round.ok(offsetSlot)) std::rethrow_exception(round.error(offsetSlot));
   checkCancelled();
-  dict.offsets = round.view(offsetSlot);
+  dict.offsetData = checkedView(round.view(offsetSlot), dict.offsetTable.bytes).data();
   auto result = round.view(columnSlot);
   round.adopt();
   return result;
 }
 
-bool RetrievalBatch::Dictionary::seekBlock(int32_t ordinal) {
-  int32_t blockOrd = terms.blockForOrd(ordinal, &routing);
-  if (blockOrd < 0) throw SegmentCorruptError("column ordinal exceeds its dictionary");
-  // The caller already tried the bound interval. A repeat here previously missed.
-  if (blockOrd == lastBlock) return false;
-  lastBlock = blockOrd;
-
-  auto& core = reader.core();
-  bool whole = offsetTable.bytes <= WHOLE_OFFSETS_BYTES;
-  if (!whole || !triedTable) {
-    auto slice = whole ? offsetTable : terms.offsetPart(blockOrd);
-    offsets = slice.bytes ? pins.tryPin(core.part(slice, PartKind::TERM_OFFSETS).whole()) : ReadView();
-    triedTable = true;
+bool RetrievalBatch::Dictionary::tryWholeDictionary() {
+  triedWhole = true;
+  if (blockData.end() == offsetTable.location) {
+    std::array parts = {SegmentCore::TypedSlice{blockData, PartKind::TERM_BLOCKS},
+                        SegmentCore::TypedSlice{offsetTable, PartKind::TERM_OFFSETS}};
+    std::array<ReadView, 2> views;
+    if (!reader.core().tryAdjacentSlices(pins, parts, views)) return false;
+    bindWholeDictionary(views[0], views[1]);
+  } else {
+    auto blocks = pins.tryPin(blockPart.whole());
+    auto offsets = pins.tryPin(offsetPart.whole());
+    if (!blocks || !offsets) return false;
+    bindWholeDictionary(*blocks, *offsets);
   }
-  if (!offsets) return false;
-  auto part = terms.blockPart(blockOrd, *offsets, whole);
-  auto view = pins.tryPin(core.part(part.slice, PartKind::TERM_BLOCKS).whole());
-  if (!view) return false;
-  terms.bindBlock(part, *view);
+  return true;
+}
+
+void RetrievalBatch::Dictionary::bindWholeDictionary(ReadView blocks, ReadView offsets) {
+  wholeBlocks = checkedView(blocks, blockData.bytes);
+  offsetData = checkedView(offsets, offsetTable.bytes).data();
+}
+
+bool RetrievalBatch::Dictionary::seekBlock(int32_t ordinal) {
+  auto block = terms.blockForOrd(ordinal);
+  // The caller already tried the bound interval. A repeat here previously missed.
+  if (block.ordinal == lastBlock) return false;
+  lastBlock = block.ordinal;
+
+  uint64_t firstBit = terms.offsetBit(block.ordinal);
+  const char* offsets = offsetData;
+  if (!offsets) {
+    if (wholeDictionary) {
+      if (!triedWhole) tryWholeDictionary();
+      if (wholeBlocks.empty()) return false;
+      offsets = offsetData;
+    } else if (wholeOffsets) {
+      if (!triedWhole) {
+        triedWhole = true;
+        if (auto view = pins.tryPin(offsetPart.whole())) {
+          offsetData = offsets = checkedView(*view, offsetTable.bytes).data();
+        }
+      }
+      if (!offsets && offsetTable.bytes) return false;
+    } else {
+      auto [start, bytes] = terms.offsetWindow(block.ordinal, firstBit);
+      auto view = pins.tryPin(offsetPart.subrange(start, bytes));
+      if (!view) return false;
+      offsets = checkedView(*view, bytes).data();
+      firstBit &= 7;
+    }
+  }
+
+  auto [start, bytes] = terms.blockExtent(block.ordinal, offsets, firstBit);
+  ReadView view;
+  if (!wholeBlocks.empty()) {
+    view = wholeBlocks.subspan(start, bytes);
+  } else {
+    auto pinned = pins.tryPin(blockPart.subrange(start, bytes));
+    if (!pinned) return false;
+    view = checkedView(*pinned, bytes);
+  }
+  terms.bindBlock(block, view);
   terms.advanceOrdInBlock(ordinal);
   return true;
 }
@@ -132,9 +233,7 @@ void RetrievalBatch::finish(Dictionary& dict) {
   deferred.store(true, std::memory_order_release);
 }
 
-void RetrievalBatch::decode(TermsEnum& terms, const TermsEnum::BlockPart& part, ReadView view,
-                            std::span<const Miss> points) {
-  terms.bindBlock(part, view);
+void RetrievalBatch::writePoints(TermsEnum& terms, std::span<const Miss> points) {
   int32_t lastOrd = -1;
   Destination last{};
   std::string_view value;
@@ -176,8 +275,21 @@ void RetrievalBatch::resolveSpills() {
 
   struct Work {
     std::span<const Miss> points;
-    std::optional<TermsEnum::BlockPart> block; // An empty block means the slot holds offsets.
+    TermsEnum::OrdinalBlock block;
     size_t slot;
+    uint64_t bytes; // Expected length of the pending view.
+    std::optional<uint64_t> firstBit; // Engaged when the slot holds offsets.
+  };
+  struct WholeWork {
+    std::span<const Miss> points;
+    WholeRead read;
+  };
+  auto byBlock = [](auto points) {
+    return points | std::views::chunk_by([](const Miss& a, const Miss& b) { return a.block == b.block; });
+  };
+  auto decode = [](TermsEnum& terms, TermsEnum::OrdinalBlock block, ReadView view, std::span<const Miss> points) {
+    terms.bindBlock(block, view);
+    writePoints(terms, points);
   };
   auto byDictionary = [&](auto entries, auto&& pointAt, auto&& visit) {
     for (auto group : entries | std::views::chunk_by([&](const auto& a, const auto& b) {
@@ -194,43 +306,87 @@ void RetrievalBatch::resolveSpills() {
   ReadScopeAccess pins(req.readScope);
   Frontier blocks(req.readScope, memory);
   std::pmr::vector<Work> work(&memory);
+  bool allowWhole = !req.hasReadPinLimit();
   {
     Frontier first(req.readScope, memory);
+    std::pmr::vector<WholeWork> wholeWork(&memory);
     byDictionary(std::span(misses), missAt, [&](TermsEnum& terms, SegmentCore& core, auto table, auto points) {
-      bool whole = table.bytes <= WHOLE_OFFSETS_BYTES;
+      auto data = points.front().field->terms()->dictionaryBlocks();
+      auto blockPart = core.part(data, PartKind::TERM_BLOCKS);
+      auto offsetPart = core.part(table, PartKind::TERM_OFFSETS);
+      if (allowWhole && readWholeDictionary(data, table)) {
+        wholeWork.push_back({points, WholeRead(first, pins, blockPart.whole(), offsetPart.whole())});
+        return;
+      }
+      bool wholeTable = table.bytes <= WHOLE_OFFSETS_BYTES;
       std::optional<ReadView> wholeView;
-      if (whole) wholeView = table.bytes ? pins.tryPin(core.part(table, PartKind::TERM_OFFSETS).whole()) : ReadView();
-      for (auto group : points | std::views::chunk_by([](const Miss& a, const Miss& b) { return a.block == b.block; })) {
+      if (wholeTable) {
+        wholeView = pins.tryPin(offsetPart.whole());
+        if (wholeView) checkedView(*wholeView, table.bytes);
+      }
+      for (auto group : byBlock(points)) {
         auto hits = std::span<const Miss>(group);
-        int32_t ordinal = hits.front().block;
-        auto range = core.part(whole ? table : terms.offsetPart(ordinal), PartKind::TERM_OFFSETS).whole();
-        auto offsets = whole ? wholeView : pins.tryPin(range);
+        auto block = terms.blockForOrd(hits.front().ordinal);
+        uint64_t firstBit = terms.offsetBit(block.ordinal);
+        auto range = offsetPart.whole();
+        auto offsets = wholeView;
+        if (!wholeTable) {
+          auto [start, bytes] = terms.offsetWindow(block.ordinal, firstBit);
+          range = offsetPart.subrange(start, bytes);
+          firstBit &= 7;
+          offsets = pins.tryPin(range);
+          if (offsets) checkedView(*offsets, bytes);
+        }
         if (!offsets) {
-          work.push_back({hits, std::nullopt, first.require(range)});
+          work.push_back({hits, block, first.require(range), range.extent().length(), firstBit});
           continue;
         }
-        auto part = terms.blockPart(ordinal, *offsets, whole);
-        auto blockRange = core.part(part.slice, PartKind::TERM_BLOCKS).whole();
-        if (auto view = pins.tryPin(blockRange)) decode(terms, part, *view, hits);
-        else work.push_back({hits, part, first.require(blockRange)});
+        auto [start, bytes] = terms.blockExtent(block.ordinal, offsets->data(), firstBit);
+        auto blockRange = blockPart.subrange(start, bytes);
+        if (auto view = pins.tryPin(blockRange)) decode(terms, block, checkedView(*view, bytes), hits);
+        else work.push_back({hits, block, first.require(blockRange), bytes, std::nullopt});
       }
     });
     checkCancelled();
     first.settle();
     checkCancelled();
 
+    for (const auto& item : wholeWork) {
+      const auto& point = item.points.front();
+      auto pool = MemPool::threadLocalPoolGuard();
+      TermsEnum terms(pool.pool(), *point.reader, *point.field, TermsEnum::Exact());
+      auto data = checkedView(item.read.blockView(first), point.field->terms()->dictionaryBytes);
+      auto offsets = checkedView(item.read.offsetView(first), point.field->termBlockOffsets().bytes);
+      for (auto group : byBlock(item.points)) {
+        auto block = terms.blockForOrd(group.front().ordinal);
+        auto [start, bytes] = terms.blockExtent(block.ordinal, offsets.data(), terms.offsetBit(block.ordinal));
+        decode(terms, block, data.subspan(start, bytes), group);
+      }
+    }
+
     size_t remaining = 0;
     byDictionary(std::span(work), workAt, [&](TermsEnum& terms, SegmentCore& core, auto table, auto entries) {
+      auto data = entries.front().points.front().field->terms()->dictionaryBlocks();
+      auto blockPart = core.part(data, PartKind::TERM_BLOCKS);
+      bool wholeTable = table.bytes <= WHOLE_OFFSETS_BYTES;
+      const char* tableData = nullptr;
       for (const auto& item : entries) {
-        auto view = first.view(item.slot);
-        if (item.block) {
-          decode(terms, *item.block, view, item.points);
+        if (!item.firstBit) {
+          decode(terms, item.block, checkedView(first.view(item.slot), item.bytes), item.points);
           continue;
         }
-        auto part = terms.blockPart(item.points.front().block, view, table.bytes <= WHOLE_OFFSETS_BYTES);
-        auto range = core.part(part.slice, PartKind::TERM_BLOCKS).whole();
-        if (auto resident = pins.tryPin(range)) decode(terms, part, *resident, item.points);
-        else work[remaining++] = {item.points, part, blocks.require(range)};
+        const char* offsets = tableData;
+        if (!offsets) {
+          offsets = checkedView(first.view(item.slot), item.bytes).data();
+          if (wholeTable) tableData = offsets;
+        }
+        auto [start, bytes] = terms.blockExtent(item.block.ordinal, offsets, *item.firstBit);
+        auto range = blockPart.subrange(start, bytes);
+        if (auto resident = pins.tryPin(range)) {
+          decode(terms, item.block, checkedView(*resident, bytes), item.points);
+        } else {
+          work[remaining++] = {item.points, item.block, blocks.require(range), bytes, std::nullopt};
+        }
       }
     });
     work.resize(remaining);
@@ -240,7 +396,9 @@ void RetrievalBatch::resolveSpills() {
     blocks.settle();
     checkCancelled();
     byDictionary(std::span(work), workAt, [&](TermsEnum& terms, SegmentCore&, auto, auto entries) {
-      for (const auto& item : entries) decode(terms, *item.block, blocks.view(item.slot), item.points);
+      for (const auto& item : entries) {
+        decode(terms, item.block, checkedView(blocks.view(item.slot), item.bytes), item.points);
+      }
     });
   }
 }
