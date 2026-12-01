@@ -28,7 +28,7 @@ struct SketchAggregateCase {
 
 // Keep the complete requests together so alternate API surfaces can use the
 // same corpus, execution loop, and registrations.
-constexpr std::array<SketchAggregateCase, 18> cases{{
+constexpr std::array<SketchAggregateCase, 19> cases{{
   {R"json({"ops":{"metric":"cardinality(user_s)"}})json"},
   {R"json({"ops":{"metric":"cardinality(size_i)"}})json"},
   {R"json({"ops":{"metric":"percentile(latency_d,99)"}})json"},
@@ -47,6 +47,8 @@ constexpr std::array<SketchAggregateCase, 18> cases{{
   {R"json({"query":"size_i:[0 TO 9]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(user_s)"}})json", 9},
   {R"json({"query":"size_i:[0 TO 49]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(user_s)"}})json", 49},
   {R"json({"query":"size_i:[0 TO 49]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(id)"}})json", 49},
+  // Many small digests: about 20 values per bucket, all in the exact window.
+  {R"json({"ops":{"sizes":{"field_facet":{"field":"size_i","limit":-1,"ops":{"metric":"percentile(latency_d,99)"}}}}})json", -1, 50000},
 }};
 
 struct SketchAggregateValues {
@@ -166,8 +168,10 @@ void BM_SketchAggregate(benchmark::State& state, size_t caseIndex) {
     }
     peakBytes = req->memoryTracker.peak();
     if (entry.buckets) {
-      const auto& facet = *req->responses[0]->proto.ops.at("hosts")->facetResult();
-      ASSERT_EQ(entry.buckets, facet.counts.size());
+      const auto& facet = *req->responses[0]->proto.ops.begin()->second->facetResult();
+      if (entry.buckets <= fixture.numDocs) {
+        ASSERT_EQ(entry.buckets, facet.counts.size());
+      }
     }
   }
 
@@ -211,5 +215,6 @@ LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_0_cardinality_user, 14
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_9_cardinality_user, 15);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_user, 16);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_id, 17);
+LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, facet_size_percentile_99, 18);
 
 } // namespace

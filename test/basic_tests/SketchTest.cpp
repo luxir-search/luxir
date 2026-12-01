@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <span>
 #include <vector>
 
 #include "luxir/util/HyperLogLog.h"
@@ -289,6 +290,76 @@ TEST(TDigest, FiniteExtremesDoNotOverflowInterpolation) {
   }
   EXPECT_DOUBLE_EQ(-extreme, compressed.quantile(0));
   EXPECT_DOUBLE_EQ(extreme, compressed.quantile(1));
+}
+
+TEST(TDigest, RadixSortMatchesStdSort) {
+  std::mt19937_64 rng(3);
+  std::uniform_real_distribution<double> wide(-1e300, 1e300);
+  std::uniform_int_distribution<int> small(-5, 5);
+  for (size_t n : {10, 300, 5000}) {
+    std::vector<double> values(n);
+    for (size_t i = 0; i < n; i++) {
+      double x = i % 3 == 0 ? wide(rng) : i % 3 == 1 ? (double)small(rng) * 0.25 : 1.0 / (double)(i + 1);
+      values[i] = x + 0.0;
+    }
+    auto expected = values;
+    std::sort(expected.begin(), expected.end());
+    luxir::sortFiniteDoubles(values);
+    EXPECT_EQ(expected, values);
+    luxir::sortFiniteDoubles(values);
+    EXPECT_EQ(expected, values);
+  }
+}
+
+void expectSameDigest(const TDigest& a, const TDigest& b) {
+  ASSERT_EQ(a.centroids.size(), b.centroids.size());
+  for (size_t i = 0; i < a.centroids.size(); i++) {
+    EXPECT_EQ(a.centroids[i].mean, b.centroids[i].mean);
+    EXPECT_EQ(a.centroids[i].weight, b.centroids[i].weight);
+  }
+  EXPECT_EQ(std::vector<double>(a.buffer.begin(), a.buffer.end()),
+            std::vector<double>(b.buffer.begin(), b.buffer.end()));
+  EXPECT_EQ(a.min, b.min);
+  EXPECT_EQ(a.max, b.max);
+  // State bytes do not depend on batching either.
+  EXPECT_EQ(a.buffer.capacity(), b.buffer.capacity());
+}
+
+TEST(TDigest, BatchAddEqualsPointAdd) {
+  std::mt19937_64 rng(5);
+  std::lognormal_distribution<double> latency(3.0, 1.0);
+  std::vector<double> data(100000);
+  for (auto& x : data) x = latency(rng);
+  TDigest points, large, small;
+  for (double x : data) points.add(x);
+  for (size_t start = 0; start < data.size(); start += 1024) {
+    large.addBatch(std::span(data).subspan(start, std::min<size_t>(1024, data.size() - start)));
+  }
+  for (size_t start = 0; start < data.size(); start += 7) {
+    small.addBatch(std::span(data).subspan(start, std::min<size_t>(7, data.size() - start)));
+  }
+  expectSameDigest(points, large);
+  expectSameDigest(points, small);
+}
+
+TEST(TDigest, ExactWindowUnchanged) {
+  TDigest digest;
+  std::vector<double> data(499);
+  for (size_t i = 0; i < data.size(); i++) data[i] = (double)((i * 7919) % 499);
+  digest.addBatch(data);
+  EXPECT_TRUE(digest.exact());
+  digest.addBatch(std::vector<double>{1.0});
+  EXPECT_FALSE(digest.exact());
+}
+
+TEST(TDigest, SortedInputKeepsAccuracy) {
+  std::vector<double> data(300000);
+  for (size_t i = 0; i < data.size(); i++) data[i] = (double)i;
+  TDigest up, down;
+  for (double x : data) up.add(x);
+  for (auto it = data.rbegin(); it != data.rend(); ++it) down.add(*it);
+  expectAccurate(up, data, "ascending");
+  expectAccurate(down, data, "descending");
 }
 
 } // namespace
