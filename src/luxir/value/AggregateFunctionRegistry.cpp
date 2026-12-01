@@ -1075,42 +1075,11 @@ void addSketch(void* target, const ValueResult& value,
   else addValue(sketch, value.intValue);
 }
 
-// Collects finite values in chunks and hands each chunk to TDigest::addBatch.
-// flush() may allocate, and so throw: callers flush explicitly.
-class TDigestBatch {
-  static constexpr size_t SIZE = 1024;
-  TDigest& digest;
-  size_t size = 0;
-  double values[SIZE];
-
-public:
-  explicit TDigestBatch(TDigest& digest) : digest(digest) {}
-  void add(double value) {
-    values[size] = value;
-    size += std::isfinite(value) ? 1 : 0;
-    if (size == SIZE) flush();
-  }
-  void flush() {
-    digest.addBatch(std::span<const double>(values, size));
-    size = 0;
-  }
-};
-
 template <class Sketch, auto Parameter, bool Floating>
 void addSketchBatch(void* target, std::span<const ScalarValueResult> values,
                     std::span<const AggregateConstant> arguments) {
   if (values.empty()) return;
   auto& sketch = getSketch<Sketch, Parameter>(target, arguments);
-  if constexpr (std::is_same_v<Sketch, TDigest>) {
-    TDigestBatch batch(sketch);
-    for (const auto& value : values) {
-      if (!value.valid) continue;
-      if constexpr (Floating) batch.add(value.doubleValue);
-      else batch.add((double)value.intValue);
-    }
-    batch.flush();
-    return;
-  }
   for (const auto& value : values) {
     if (!value.valid) continue;
     if constexpr (Floating) addValue(sketch, value.doubleValue);
@@ -1137,12 +1106,6 @@ void addSketchRawBatch(void* target, std::span<const int64_t> values,
                        std::span<const AggregateConstant> arguments) {
   if (values.empty()) return;
   auto& sketch = getSketch<Sketch, Parameter>(target, arguments);
-  if constexpr (std::is_same_v<Sketch, TDigest>) {
-    TDigestBatch batch(sketch);
-    forEachRawBatchValue(values, columnType, [&](auto value) { batch.add((double)value); });
-    batch.flush();
-    return;
-  }
   forEachRawBatchValue(values, columnType, [&](auto value) { addValue(sketch, value); });
 }
 

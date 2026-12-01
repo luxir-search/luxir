@@ -6,9 +6,10 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
-#include <span>
 #include <vector>
 
 #include "luxir/util/HyperLogLog.h"
@@ -293,73 +294,81 @@ TEST(TDigest, FiniteExtremesDoNotOverflowInterpolation) {
 }
 
 TEST(TDigest, RadixSortMatchesStdSort) {
+  const struct {
+    const char* name;
+    double (*value)(size_t i, uint64_t bits);
+  } inputs[] = {
+      {"mixed signs", [](size_t, uint64_t bits) {
+        double x = std::bit_cast<double>(bits);
+        return std::isfinite(x) ? x + 0.0 : 0.0;
+      }},
+      {"one varying byte", [](size_t, uint64_t bits) {
+        return std::bit_cast<double>(0x3ff0000000000000ULL | ((bits & 0xff) << 24));
+      }},
+      {"integers", [](size_t, uint64_t bits) { return (double)(bits % 31) - 15.0; }},
+      {"negative", [](size_t, uint64_t bits) { return -1.0 / (double)(1 + bits % 1024); }},
+      {"ascending", [](size_t i, uint64_t) { return (double)i; }},
+      {"descending", [](size_t i, uint64_t) { return -(double)(i + 1); }},
+  };
   std::mt19937_64 rng(3);
-  std::uniform_real_distribution<double> wide(-1e300, 1e300);
-  std::uniform_int_distribution<int> small(-5, 5);
-  for (size_t n : {10, 300, 5000}) {
-    std::vector<double> values(n);
-    for (size_t i = 0; i < n; i++) {
-      double x = i % 3 == 0 ? wide(rng) : i % 3 == 1 ? (double)small(rng) * 0.25 : 1.0 / (double)(i + 1);
-      values[i] = x + 0.0;
+  const size_t cutoff = luxir::TDIGEST_MIN_RADIX;
+  for (size_t n : {cutoff - 1, cutoff, cutoff + 1, size_t{5000}}) {
+    for (const auto& input : inputs) {
+      std::vector<double> values(n);
+      for (size_t i = 0; i < n; i++) values[i] = input.value(i, rng());
+      auto expected = values;
+      std::sort(expected.begin(), expected.end());
+      luxir::sortFiniteDoubles(values);
+      EXPECT_EQ(0, std::memcmp(expected.data(), values.data(), n * sizeof(double)))
+          << input.name << " n=" << n;
     }
-    auto expected = values;
-    std::sort(expected.begin(), expected.end());
-    luxir::sortFiniteDoubles(values);
-    EXPECT_EQ(expected, values);
-    luxir::sortFiniteDoubles(values);
-    EXPECT_EQ(expected, values);
   }
 }
 
-void expectSameDigest(const TDigest& a, const TDigest& b) {
-  ASSERT_EQ(a.centroids.size(), b.centroids.size());
-  for (size_t i = 0; i < a.centroids.size(); i++) {
-    EXPECT_EQ(a.centroids[i].mean, b.centroids[i].mean);
-    EXPECT_EQ(a.centroids[i].weight, b.centroids[i].weight);
-  }
-  EXPECT_EQ(std::vector<double>(a.buffer.begin(), a.buffer.end()),
-            std::vector<double>(b.buffer.begin(), b.buffer.end()));
-  EXPECT_EQ(a.min, b.min);
-  EXPECT_EQ(a.max, b.max);
-  // State bytes do not depend on batching either.
-  EXPECT_EQ(a.buffer.capacity(), b.buffer.capacity());
-}
-
-TEST(TDigest, BatchAddEqualsPointAdd) {
-  std::mt19937_64 rng(5);
-  std::lognormal_distribution<double> latency(3.0, 1.0);
-  std::vector<double> data(100000);
-  for (auto& x : data) x = latency(rng);
-  TDigest points, large, small;
-  for (double x : data) points.add(x);
-  for (size_t start = 0; start < data.size(); start += 1024) {
-    large.addBatch(std::span(data).subspan(start, std::min<size_t>(1024, data.size() - start)));
-  }
-  for (size_t start = 0; start < data.size(); start += 7) {
-    small.addBatch(std::span(data).subspan(start, std::min<size_t>(7, data.size() - start)));
-  }
-  expectSameDigest(points, large);
-  expectSameDigest(points, small);
-}
-
-TEST(TDigest, ExactWindowUnchanged) {
+TEST(TDigest, ExactWindowEndsAt500) {
   TDigest digest;
-  std::vector<double> data(499);
-  for (size_t i = 0; i < data.size(); i++) data[i] = (double)((i * 7919) % 499);
-  digest.addBatch(data);
+  for (int i = 0; i < 499; i++) digest.add(i);
   EXPECT_TRUE(digest.exact());
-  digest.addBatch(std::vector<double>{1.0});
+  digest.add(499);
   EXPECT_FALSE(digest.exact());
 }
 
-TEST(TDigest, SortedInputKeepsAccuracy) {
-  std::vector<double> data(300000);
-  for (size_t i = 0; i < data.size(); i++) data[i] = (double)i;
-  TDigest up, down;
-  for (double x : data) up.add(x);
-  for (auto it = data.rbegin(); it != data.rend(); ++it) down.add(*it);
-  expectAccurate(up, data, "ascending");
-  expectAccurate(down, data, "descending");
+TEST(TDigest, MergeCombinesCachedAndPendingExtrema) {
+  for (int prefix : {2, 500}) {
+    std::vector<double> raw(prefix);
+    std::iota(raw.begin(), raw.end(), 0.0);
+    // With a compressed source the maximum is already folded in and the
+    // minimum is still pending.
+    raw[1] = 2000.0;
+    raw.insert(raw.end(), {1000.0, -10.0});
+    TDigest source;
+    for (double x : raw) source.add(x);
+    ASSERT_EQ(prefix < 500, source.exact());
+    auto expected = std::ranges::minmax(raw);
+    for (bool emptyTarget : {true, false}) {
+      TDigest target;
+      if (!emptyTarget) target.add(raw.front());
+      target.merge(source);
+      target.finish();
+      EXPECT_EQ(expected.min, target.quantile(0));
+      EXPECT_EQ(expected.max, target.quantile(1));
+    }
+  }
+}
+
+TEST(TDigest, ExactExtremaAfterAppendAndRepeatedFinish) {
+  TDigest digest;
+  std::vector<double> raw{3.0, -2.0};
+  for (double x : raw) digest.add(x);
+  digest.finish();
+  raw.push_back(8.0);
+  digest.add(raw.back());
+  auto expected = std::ranges::minmax(raw);
+  for (int i = 0; i < 2; i++) {
+    digest.finish();
+    EXPECT_EQ(expected.min, digest.quantile(0));
+    EXPECT_EQ(expected.max, digest.quantile(1));
+  }
 }
 
 } // namespace

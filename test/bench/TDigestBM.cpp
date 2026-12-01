@@ -38,7 +38,7 @@ std::vector<double> digestInput(int64_t n, int kind) {
   std::lognormal_distribution<double> lognormal(3.0, 1.0);
   std::vector<double> values((size_t)n);
   for (int64_t i = 0; i < n; i++) {
-    values[(size_t)i] = kind == 0 ? lognormal(random) : (double)i;
+    values[(size_t)i] = kind == 0 ? lognormal(random) : kind == 1 ? (double)i : (double)(n - 1 - i);
   }
   return values;
 }
@@ -70,6 +70,7 @@ void BM_TDigestAdd(benchmark::State& state, int kind, int64_t group) {
 
 LUXIR_BENCHMARK_CAPTURE(BM_TDigestAdd, lognormal_1m, 0, 1000000);
 LUXIR_BENCHMARK_CAPTURE(BM_TDigestAdd, ramp_1m, 1, 1000000);
+LUXIR_BENCHMARK_CAPTURE(BM_TDigestAdd, ramp_down_1m, 2, 1000000);
 LUXIR_BENCHMARK_CAPTURE(BM_TDigestAdd, lognormal_groups_10k, 0, 10000);
 LUXIR_BENCHMARK_CAPTURE(BM_TDigestAdd, lognormal_groups_2k, 0, 2000);
 LUXIR_BENCHMARK_CAPTURE(BM_TDigestAdd, lognormal_groups_20, 0, 20);
