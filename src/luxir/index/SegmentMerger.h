@@ -953,11 +953,9 @@ private:
     int64_t numValues = 0;
     int64_t docsWithField = 0;
     int64_t synthesizedPointValues = 0;
-    int64_t sourceTerms = 0;
     bool ordColumn = true;
     bool replay = false;
     for (const auto& field : fields) {
-      sourceTerms += field.record->indexedTotals().numTerms;
       ordColumn = ordColumn && mergesOrdColumn(*field.record);
       replay = replay || replaysOrdColumn(*field.record);
       docsWithField += field.record->docsWithField;
@@ -977,8 +975,6 @@ private:
     if (type == FieldType::ID && space.ordinal == SpaceOrdinal::ROOT) {
       rebuiltBytes += (int64_t)IdFilter::buildBytes(postingsWriter.idFilterOptions, (uint64_t)space.maxDoc);
     }
-    int64_t termIndexBytes = (allFlags & FieldType::INDEX_DOCS) != 0
-        ? MergeCostModel::termIndexBytes(sourceTerms, Postings::TERMS_BLOCK_SIZE) : 0;
 
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0
         && ordColumn) {
@@ -993,21 +989,21 @@ private:
         int64_t blocks = (numValues + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE;
         return mapBytes + (int64_t)fields.size() * sizeof(std::vector<uint32_t>)
             + blocks * (2 * sizeof(OrdColumnFormat::PredictedBlockPlan))
-            + MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+            + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
       }
       // Single-valued columns hold the term-order -> doc-order transposition
       // in RAM until the postings pass finishes: OrdCollector's
       // ords[mergedMaxDoc] (int32).
       return (int64_t)space.maxDoc * 4
-          + MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+          + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
     if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
       // Text postings stream. What accumulates is the norms build (roughly one
       // byte per doc-with-field plus its DocStream).
-      return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+      return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
     // Int/str/vector columns and stored fields stream through fixed block buffers.
-    return MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+    return MergeCostModel::LIGHT_BYTES + rebuiltBytes;
   }
 
   // In postings and values processed. A merged term is a heap step over the
@@ -1754,17 +1750,11 @@ private:
       merger.mergeTerms(writer, compactFields, false, FieldType::hasPositions(flags), nullptr,
                         output.plan.lower, output.plan.upper, rangePool, chargeTerms);
       output.result = writer.finishRange();
-      termsOut.flush(true);
       // Release the working set, keeping the term blocks and their block index
       // charged until stitch.
-      int64_t retained = (int64_t) termsOut.size()
-          + (int64_t) (output.result.termBlockOffsets.capacity() * sizeof(uint64_t))
-          + (int64_t)(output.result.runs.capacity() * sizeof(TextWriter::RunStart));
-      for (const auto& key : output.result.separatorKeys) {
-        retained += (int64_t) (sizeof(std::string) + key.capacity());
-      }
       output.termsGuard = admission.takeRamGuard();
-      output.termsGuard.forceResize(retained);
+      output.termsGuard.forceResize((int64_t)termsOut.size() + output.result.indexBytes());
+      termsOut.flush(true);
       Signal::emit("termRangeStreamsCheckedOut", &rangeOrd);
       output.docs = merger.postingsWriter.finishNonemptyStream(std::move(rangeStreams[0]));
       output.positions = merger.postingsWriter.finishNonemptyStream(std::move(rangeStreams[1]));
@@ -1778,7 +1768,7 @@ private:
       OutputStream& termsOut = *termsStream;
       std::vector<field_parts::TermRun> runs;
       std::string firstTerm;
-      TrieBuilder trieBuilder;
+      TextWriter::DictionaryTrie trieBuilder(merger.postingsWriter);
       std::string previousLastTerm;
       int64_t termOrd = 0;
       int32_t blockOrd = 0;
