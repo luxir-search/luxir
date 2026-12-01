@@ -137,6 +137,9 @@ struct SkipStats {
   // windows the scorer led, probing a BITSET filter before scoring.
   static inline int64_t scoreBlockArrayWindows = 0;
   static inline int64_t scoreBlockProbeWindows = 0;
+  // Filtered term windows by lead.
+  static inline int64_t termArrayLeadWindows = 0;
+  static inline int64_t termPostingsLeadWindows = 0;
   static inline int64_t countBulkFillCalls = 0;
   static inline int64_t countBulkFillBlocks = 0;
   static inline int64_t countBulkFillDocs = 0;
@@ -508,6 +511,8 @@ struct SkipStats {
     minScoreChecks = 0;
     scoreBlockArrayWindows = 0;
     scoreBlockProbeWindows = 0;
+    termArrayLeadWindows = 0;
+    termPostingsLeadWindows = 0;
     countBulkFillCalls = 0;
     countBulkFillBlocks = 0;
     countBulkFillDocs = 0;

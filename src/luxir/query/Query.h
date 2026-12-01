@@ -2075,9 +2075,12 @@ public:
       }
       return required ? write : size;
     }
-    /// Fill docs/scores from the current positioned doc while docid < upTo.
-    /// The scorer is advanced after each emitted doc, so repeated calls continue
-    /// at the first unfilled doc.
+    /// Fill up to count unvisited matches below upTo, including a current
+    /// posting that has not already been consumed by a fill. The next fill
+    /// continues at the first unvisited posting. docId() may hold the last
+    /// consumed posting or an unvisited lookahead, so callers own their resume
+    /// bound (e.g. last emitted doc + 1 for a full window). next() still moves
+    /// strictly past docId(); use another fill to continue either cursor form.
     virtual int32_t fillScoreBlock(int32_t* docs, float* scores, int32_t count, int32_t upTo) {
       assert(count >= 0);
       int32_t filled = 0;
@@ -2094,8 +2097,9 @@ public:
       return filled;
     }
     /// fillScoreBlock emitting only the docs the probe accepts, up to count of
-    /// them. This default scores every match, then compacts; override it where
-    /// a match can be tested before it is scored.
+    /// them, with the same consumption and resume contract. This default
+    /// scores every match, then compacts; override it where a match can be
+    /// tested before it is scored.
     virtual int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count,
                                            int32_t upTo, DocSetProbe& accepted) {
       int32_t filled = 0;

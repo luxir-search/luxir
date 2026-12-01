@@ -24,36 +24,23 @@ class ScoreBlockBulkScorer final : public BulkScorer {
   int32_t maxDoc;
   std::span<int32_t> outDocs;
   std::span<float> outScores;
-  // Cursor over the ARRAY filter of earlier windows.
-  std::span<const int32_t> arrDocs;
-  size_t arrIdx = 0;
+  ArrayDocSetCursor candidates;
 
   // Candidates are copied out of the filter, since applyToCandidates
   // compacts in place. A full batch with more candidates below max ends the
   // window after its last candidate.
   int32_t fillFromArray(const ArrDocSet& filter, int32_t min, int32_t max, int32_t& end) {
     skipCount(SkipStats::scoreBlockArrayWindows);
-    std::span<const int32_t> docs = filter.docs();
-    if (docs.data() != arrDocs.data()) {
-      arrDocs = docs;
-      arrIdx = 0;
-    }
-    const int32_t* base = arrDocs.data();
-    const int32_t* limit = base + arrDocs.size();
-    const int32_t* first = screaming::gallopLowerBound(base + arrIdx, limit, min);
-    const int32_t* last = first + std::min<ptrdiff_t>(limit - first, kWindowSize);
-    const int32_t* after = screaming::gallopLowerBound(first, last, max);
-    arrIdx = (size_t)(after - base);
-    end = after == last && after != limit && *after < max ? after[-1] + 1 : max;
-    int32_t count = (int32_t)(after - first);
-    std::copy(first, after, outDocs.begin());
-    std::fill_n(outScores.begin(), count, 0.0f);
+    // This producer is only built for scoring. Preserve either sign of zero
+    // when applyToCandidates adds each standalone score into the buffer.
+    int32_t count = candidates.take(filter, min, max, outDocs, end);
+    std::fill_n(outScores.begin(), count, -0.0f);
     return scorer->applyToCandidates(outDocs.data(), outScores.data(), count, true);
   }
 
   // A window holds up to kWindowSize matches rather than a fixed doc range:
   // with no bound to consult, a rare term needs no near-empty windows. A
-  // full window resumes at the scorer's first unvisited match.
+  // full window ends immediately after its last emitted match.
   int32_t fillFromScorer(DocSet* filter, int32_t min, int32_t max, int32_t& end) {
     if (scorer->docId() < min) scorer->advance(min);
     int32_t size;
@@ -64,7 +51,7 @@ class ScoreBlockBulkScorer final : public BulkScorer {
       DocSetProbe accepted(filter);
       size = scorer->fillAcceptedScoreBlock(outDocs.data(), outScores.data(), kWindowSize, max, accepted);
     }
-    end = size == kWindowSize ? std::min(scorer->docId(), max) : max;
+    end = size == kWindowSize ? outDocs[(size_t) size - 1] + 1 : max;
     return size;
   }
 
