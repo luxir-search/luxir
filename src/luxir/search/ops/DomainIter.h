@@ -8,6 +8,7 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/OrdMap.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/luxir_util.h"
 #include <optional>
@@ -237,9 +238,8 @@ void withIntColIteratorType(const DocSet* domain, Visit&& visit) {
   else visit.template operator()<IntColReader::Iterator>();
 }
 
-// The single place that knows how to walk a facet/stats domain over an int
-// column: domain type (array / bitset / null=all-docs) x single-vs-multi-valued
-// x dense-vs-sparse column iterator.
+// Walk an int column for callers that need the doc for each value. Values-only
+// callers can use forEachIntColBatch to consume a batch at a time.
 //
 // callback(int32_t docid, int64_t value) is invoked once per value of each
 // in-domain doc that has the field.  In-domain docs with no value bump
@@ -494,19 +494,14 @@ bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
   return true;
 }
 
-// Calls consume(std::span<const int64_t>) with the in-domain values of col in
-// value rank order, up to 1024 at a time, for a consumer that needs no docs:
-// with a null domain every value of every doc, for any column shape; with a
-// bitset domain over a leafBounded() column, the values of the domain's docs.
-// Rank order is doc order, so the values, and the in-domain docs without one
-// added to missing_num, are those of forEachIntColValue, in its order.
-// Returns false having consumed nothing for an array domain, or a bitset
-// domain over any other column: the caller then walks docs.
+// Feed the in-domain values in doc order, in batches of 1024 followed by
+// any partial batch. A null domain walks value ranks for any column shape.
+// A bitset can select those ranks directly on a dense single-valued column.
+// Other filtered domains walk docs. Both walks count docs without a value.
 template <class Consume>
-bool forEachIntColBatch(DocSet* domain, const IntColReader& col, int32_t maxDoc,
+void forEachIntColBatch(DocSet* domain, IntColReader& col, int32_t maxDoc,
                         int64_t& missing_num, Consume&& consume) {
   constexpr size_t BATCH = 1024;
-  if (sparseIntColWalk(domain) || (domain != nullptr && !col.leafBounded())) return false;
   // A local buffer: a member one would make the compiler assume each store
   // into it may alias the count.
   int64_t buffer[BATCH];
@@ -536,9 +531,13 @@ bool forEachIntColBatch(DocSet* domain, const IntColReader& col, int32_t maxDoc,
       }
     }
   } visitor{buffer, consume};
-  forEachIntColZone(domain, col, maxDoc, missing_num, visitor);
+  if (disableColumnBatchWalkForTests || sparseIntColWalk(domain) ||
+      !forEachIntColZone(domain, col, maxDoc, missing_num, visitor)) {
+    forEachIntColValue(domain, col, maxDoc, missing_num, [&](int32_t doc, int64_t value) LUXIR_INLINE {
+      visitor.value(doc, value);
+    });
+  }
   if (visitor.count != 0) visitor.flush();
-  return true;
 }
 
 // A domain's walk over an ord column, decoded BATCH_SIZE values at a time.
