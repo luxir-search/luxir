@@ -9,24 +9,41 @@
 #include <string_view>
 
 #include "luxir/store/ReadTypes.h"
+#include "SegmentSet.h"
 
 namespace luxir {
 
 class ReadScope;
 class RequestMemTracker;
-class SegmentSet;
 class TermFactsCache;
 struct CachedFieldInfo;
 struct CachedTermInfo;
+
+// Shared by the request's view caches during serial materialization.
+struct TermReadBatch {
+  struct Demand {
+    TermFactsCache& cache;
+    CachedFieldInfo& field;
+    CachedTermInfo* term; // Null for independently requested field norms.
+    SegmentSet segments;
+  };
+
+  void* owner = nullptr;
+  void (*onMiss)(void*, const Demand&) = nullptr;
+#ifndef NDEBUG
+  bool projecting = false;
+#endif
+};
 
 class TermReadResolver {
   friend class TermFactsCache;
   class Driver;
   class Probe;
 
-  static void bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
+  enum class BindResult { Done, NeedsBatch };
+  static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
-  static void bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
+  static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
 
 public:
   struct Checkpoint {
@@ -69,7 +86,8 @@ public:
   // Scope protects the views of all consumers, including certified cache hits.
   // Pass each cache once. Distinct caches may refer to the same dictionary.
   static void resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches,
-                              Checkpoint checkpoint = {nullptr, nullptr});
+                              Checkpoint checkpoint = {nullptr, nullptr},
+                              const TermReadBatch::Demand* initiating = nullptr);
   static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
   static const Observer* setObserverForTests(const Observer* observer);
 };

@@ -624,6 +624,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
 
   core->root->segs.reserve(segs.size());
   for (auto& bundle : segs) {
+    core->cachedBaseImages |= bundle.core->hasCachedBaseImages();
     assert((bundle.info.live_gen != 0) == (bundle.live != nullptr));
     assert(bundle.info.live_gen == 0 || bundle.info.live_docs < bundle.info.max_doc);
     assert(bundle.info.live_docs == (bundle.live ? bundle.live->numLive() : bundle.info.max_doc));

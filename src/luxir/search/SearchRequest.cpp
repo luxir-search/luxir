@@ -4,6 +4,8 @@
 #include "SearchRequest.h"
 #include "luxir/query/QueryPruning.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/reader/SkipStats.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 #include <cassert>
 
@@ -26,8 +28,10 @@ const std::shared_ptr<IndexReader>& SearchRequest::pinView(std::string_view path
   // A view shares the request's segment observations once the request has them.
   auto uses = filterUses ? std::make_shared<FilterCache::UseRegistry>(scoped->filterCache(), *scoped, *filterUses)
       : std::make_shared<FilterCache::UseRegistry>(scoped->filterCache(), *scoped);
-  return scopedStates->emplace(std::string(path), ScopedState{std::move(scoped), std::move(uses), {}, {}})
-      .first->second.reader;
+  auto& state = scopedStates->try_emplace(std::string(path)).first->second;
+  state.reader = std::move(scoped);
+  state.uses = std::move(uses);
+  return state.reader;
 }
 
 OwnershipRelation& SearchRequest::ownershipRelation(IndexReader& many, IndexReader& one) {
@@ -67,45 +71,105 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
   planning->pruning = pruning;
   planning->proofNotes = resolvedFields;
   planning->sharedTermFacts = scoped ? &scoped->termFacts : &termFacts;
-  planning->termReadCheckpoint = {this, [](void* request) {
-    auto& req = *static_cast<SearchRequest*>(request);
-    if (req.waitCancellation.stop_requested() || oneapi::tbb::is_current_task_group_canceling()) {
-      throw RequestError("request cancelled");
-    }
-  }};
+  planning->termReadCheckpoint = {this, checkTermRead};
+  planning->termReadBatch = &termReadBatch;
 #ifndef NDEBUG
   planning->requestStage = &stage;
 #endif
   return planning;
 }
 
+void SearchRequest::checkTermRead(void* request) {
+  auto& req = *static_cast<SearchRequest*>(request);
+  if (req.waitCancellation.stop_requested() || oneapi::tbb::is_current_task_group_canceling()) {
+    throw RequestError("request cancelled");
+  }
+}
+
 void SearchRequest::addMaterializationStep(SearchOp& op) {
   assert(stage == Stage::LOGICAL);
-  materializationSteps.push_back({&op, [](void* object) {
-    auto& op = *static_cast<SearchOp*>(object);
-    if (auto* reads = ReadVerification::active()) {
-      op.selectSources();
-      op.declareReads(*reads);
-    }
-    op.materialize();
-  }});
+  static constexpr MaterializationActions actions{
+    [](void* object) { static_cast<SearchOp*>(object)->materialize(); },
+    [](void* object, SourceSelectionTiming timing) { static_cast<SearchOp*>(object)->selectSources(timing); },
+    [](void* object, ReadDeclarer& reads) { static_cast<SearchOp*>(object)->declareReads(reads); },
+  };
+  materializationSteps.push_back({&op, &actions});
 }
 
 void SearchRequest::materialize() {
   assert(stage == Stage::LOGICAL && logicalRoot != nullptr);
   stage = Stage::MATERIALIZING;
+  if (reader->hasCachedBaseImages()) materializeCached();
+  else runMaterializationSteps();
+  stage = Stage::MATERIALIZED;
+}
+
+void SearchRequest::materializeCached() {
+  assert(currentReadScope == &readScope);
+  checkTermRead(this);
+  skipCount(SkipStats::termSourceSelectionSweeps);
+  for (const auto& step : materializationSteps) {
+    checkTermRead(this);
+    if (step.actions->select) step.actions->select(step.owner, SourceSelectionTiming::EARLY);
+  }
+  termReadBatch.owner = this;
+  termReadBatch.onMiss = [](void* request, const TermReadBatch::Demand& initiating) {
+    static_cast<SearchRequest*>(request)->resolveRemainingTermReads(initiating);
+  };
+  auto disarm = scope_guard([&] { termReadBatch.onMiss = nullptr; });
+  runMaterializationSteps();
+}
+
+void SearchRequest::runMaterializationSteps() {
   for (; materializationCursor < materializationSteps.size(); ++materializationCursor) {
     const auto& step = materializationSteps[materializationCursor];
 #ifndef NDEBUG
-    if (Query::verifyReadDeclarationsForTests && ReadVerification::active() == nullptr) {
-      ReadVerification verify;
-      step.run(step.owner);
+    if (Query::verifyReadDeclarationsForTests) {
+      std::optional<ReadVerification> local;
+      auto* reads = ReadVerification::active();
+      if (!reads) reads = &local.emplace();
+      ReadVerification::OwnerScope owner(*reads);
+      if (step.actions->declare) {
+        if (step.actions->select && !reader->hasCachedBaseImages()) {
+          step.actions->select(step.owner, SourceSelectionTiming::ORDERED);
+        }
+        step.actions->declare(step.owner, *reads);
+      }
+      step.actions->run(step.owner);
       continue;
     }
 #endif
-    step.run(step.owner);
+    step.actions->run(step.owner);
   }
-  stage = Stage::MATERIALIZED;
+}
+
+void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initiating) {
+  assert(currentReadScope == &readScope && !termReadBatch.onMiss);
+  TermReadResolver::Checkpoint checkpoint{this, checkTermRead};
+  checkpoint();
+  {
+#ifndef NDEBUG
+    termReadBatch.projecting = true;
+    auto reset = scope_guard([&] { termReadBatch.projecting = false; });
+#endif
+    ReadDeclarer reads;
+    for (size_t i = materializationCursor; i < materializationSteps.size(); ++i) {
+      checkpoint();
+      const auto& step = materializationSteps[i];
+      if (step.actions->declare) {
+        skipCount(SkipStats::termReadProjections);
+        step.actions->declare(step.owner, reads);
+      }
+    }
+  }
+  boost::container::small_vector<TermFactsCache*, 1> caches;
+  if (termFacts) caches.push_back(&*termFacts);
+  if (scopedStates) {
+    for (auto& [path, state] : *scopedStates) {
+      if (state.termFacts) caches.push_back(&*state.termFacts);
+    }
+  }
+  TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()}, checkpoint, &initiating);
 }
 
 // One profile op for the request and one run per calculator that actually skips.

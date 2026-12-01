@@ -344,6 +344,10 @@ struct SkipStats {
   static inline int64_t cacheFirstTopKRankingWeights = 0;
   static inline int64_t cacheFirstFieldSortWeightSkips = 0;
   static inline int64_t queryContextsCreated = 0;
+  static inline int64_t termSourceSelectionSweeps = 0;
+  static inline int64_t termReadProjections = 0;
+  static inline int64_t termReadBatches = 0;
+  static inline int64_t termReadRounds = 0;
   static inline int64_t cacheFirstQueryContextsOmitted = 0;
   static inline int64_t wholeTopKCountHits = 0;
   static inline int64_t wholeTopKCountBuilds = 0;
@@ -678,6 +682,10 @@ struct SkipStats {
     cacheFirstTopKRankingWeights = 0;
     cacheFirstFieldSortWeightSkips = 0;
     queryContextsCreated = 0;
+    termSourceSelectionSweeps = 0;
+    termReadProjections = 0;
+    termReadBatches = 0;
+    termReadRounds = 0;
     cacheFirstQueryContextsOmitted = 0;
     wholeTopKCountHits = 0;
     wholeTopKCountBuilds = 0;

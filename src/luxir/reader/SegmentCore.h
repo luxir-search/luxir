@@ -45,6 +45,7 @@ private:
     uint64_t size = 0;  // Read once at open; checked against the manifest when it records one.
   };
   std::vector<BaseFile> files;
+  bool cachedBaseImages = false;
   ResourceReadScope catalogReads; // Pins only the catalog, never open headers or reader parts.
   SegmentCatalog catalog;
   CatalogRange range;
@@ -76,6 +77,8 @@ private:
   bool initializeFromFiles(Directory& dir, bool missingFileOK, bool expectSynced);
   void initializeSpaces();
   ReadView pinSlice(InputFile& file, field_parts::Slice part, PartKind kind);
+  template <typename FindOwner>
+  bool tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, FindOwner&& findOwner);
   void pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views);
   const VersionRuns& buildVersionRuns() const;
   const OwnershipShape* buildOwnership(SpaceOrdinal child) const;
@@ -105,6 +108,7 @@ public:
   SegmentCore& operator=(const SegmentCore&) = delete;
 
   std::span<const SpaceDescriptor> spaces() const noexcept { return catalog.rowSpaces(); }
+  bool hasCachedBaseImages() const noexcept { return cachedBaseImages; }
   const CatalogRange& catalogRange() const noexcept { return range; }
   std::optional<SpaceOrdinal> spaceOrdinal(std::string_view path) const noexcept;
   PostingsReader* spaceReader(SpaceOrdinal ordinal) noexcept;

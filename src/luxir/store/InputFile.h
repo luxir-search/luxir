@@ -52,8 +52,22 @@ public:
   virtual size_t size() { return (size_t)imageBytes; }
 };
 
-inline ReadPart::ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind)
-    : input(&file), bounds(file.imageSize(), offset, length), partKind(kind) {}
+class ReadPart {
+  InputFile* input;
+  ReadExtent bounds;
+  PartKind partKind;
+public:
+  ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind)
+      : input(&file), bounds(file.imageSize(), offset, length), partKind(kind) {}
+  static ReadPart wholeFile(InputFile& file, PartKind kind);
+  ReadRange whole() const { return ReadRange(*input, bounds, partKind); }
+  ReadRange subrange(uint64_t relativeOffset, uint64_t length) const {
+    if (relativeOffset > bounds.length() || length > bounds.length() - relativeOffset) {
+      throw std::out_of_range("read range exceeds parent part");
+    }
+    return ReadRange(*input, ReadExtent(bounds.fileSize(), bounds.offset() + relativeOffset, length), partKind);
+  }
+};
 
 class RAMInputFile : public InputFile {
   std::shared_ptr<const char[]> data;

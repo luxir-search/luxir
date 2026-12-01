@@ -18,6 +18,7 @@
 #include "TermFactsCache.h"
 #include "CatalogPredicates.h"
 #include "QueryPruning.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/ReadRound.h"
@@ -239,17 +240,21 @@ public:
   }
 
   static void initTerm(const Seed& seed, CachedTermInfo& term) {
-    auto& pool = seed.cache->pool;
-    auto& cold = term.coldState(pool);
+    auto& cache = *seed.cache;
+    auto& cold = term.coldState(cache.pool);
     if (!cold.segments.empty()) return;
-    auto size = seed.cache->numSegments();
-    auto facts = pool.make_span<CachedTermInfo::SegmentFacts>(size);
-    auto states = pool.make_span_zeroed<const TermsEnum::PostingsState*>(3 * size);
-    cold.segments = facts;
+    auto size = cache.numSegments();
+    using Facts = CachedTermInfo::SegmentFacts;
+    using StatePtr = const TermsEnum::PostingsState*;
+    static_assert(alignof(Facts) >= alignof(StatePtr));
+    auto* storage = cache.allocRetained((sizeof(Facts) + 3 * sizeof(StatePtr)) * size, alignof(Facts));
+    auto* facts = new (storage) Facts[size];
+    auto* states = new (storage + sizeof(Facts) * size) StatePtr[3 * size]();
+    cold.segments = {facts, size};
     cold.remaining = size;
-    term.postingsStates = states.data();
-    term.positionsStates = states.data() + size;
-    term.metadataStates = states.data() + 2 * size;
+    term.postingsStates = states;
+    term.positionsStates = states + size;
+    term.metadataStates = states + 2 * size;
     term.unresolved = size != 0;
   }
 
@@ -274,8 +279,9 @@ public:
     return ready;
   }
 
-  static void publishStreams(CachedTermInfo& term, size_t segment,
-                             CachedTermInfo::SegmentFacts& facts) {
+  static void publishStream(CachedTermInfo& term, size_t segment,
+                            CachedTermInfo::SegmentFacts& facts, uint8_t product) {
+    facts.bound |= product;
     if (!(facts.bound & TERM_DOCS)) return;
     term.postingsStates[segment] = &facts.facts.state;
     if (!facts.facts.state.hasPositions || (facts.bound & TERM_POSITIONS)) {
@@ -298,7 +304,7 @@ public:
       if constexpr (docs) facts.facts.bindDocs(view);
       else facts.facts.bindPositions(view);
     }
-    facts.bound |= Product;
+    publishStream(*lookup.target->info, lookup.field.segment, facts, Product);
   }
 
   bool pinNorm(const FieldSegment& field, uint8_t& ready, uint8_t component,
@@ -338,11 +344,9 @@ public:
   }
 
   void products(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
-    auto old = facts.bound;
-    auto needed = lookup.products & ~old;
+    auto needed = lookup.products & ~facts.bound;
     if (needed & TERM_DOCS) stream<TERM_DOCS>(lookup, facts);
     if ((needed & TERM_POSITIONS) && facts.facts.state.hasPositions) stream<TERM_POSITIONS>(lookup, facts);
-    if (facts.bound != old) publishStreams(*lookup.target->info, lookup.field.segment, facts);
     if (lookup.products & FIELD_NORMS) norms(lookup.field, normBits(*lookup.field.seed)[lookup.field.segment]);
   }
 
@@ -373,7 +377,7 @@ public:
     return true;
   }
 
-  static void detach(TermsEnum::PostingsFacts& facts, ReadView block, MemPool& owner) {
+  static void detach(TermsEnum::PostingsFacts& facts, ReadView block, TermFactsCache& owner) {
     auto& frontier = facts.state.termImpactFrontier;
     if (!frontier.len) return;
     constexpr uint32_t MAX_FRONTIER_BYTES = 2 + 256 * (1 + 5);
@@ -381,14 +385,14 @@ public:
     if (frontier.len > MAX_FRONTIER_BYTES || offset > block.size() || frontier.len > block.size() - offset) {
       throw SegmentCorruptError("term impact frontier exceeds its block or format bound");
     }
-    auto* copy = owner.alloc(frontier.len);
+    auto* copy = owner.allocRetained(frontier.len);
     std::memcpy(copy, frontier.ptr, frontier.len);
     frontier.ptr = copy;
   }
 
   void publishFound(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts,
                     ReadView block, bool transient) {
-    if (transient) detach(facts.facts, block, lookup.field.seed->cache->pool);
+    if (transient) detach(facts.facts, block, *lookup.field.seed->cache);
     commit(lookup, Status::FOUND);
     products(lookup, facts);
   }
@@ -465,8 +469,7 @@ class TermReadResolver::Driver {
     auto& facts = term.cold->segments[segment];
     if (product.product == TERM_DOCS) facts.facts.bindDocs(view);
     else facts.facts.bindPositions(view);
-    facts.bound |= product.product;
-    Probe::publishStreams(term, segment, facts);
+    Probe::publishStream(term, segment, facts, product.product);
   }
 
   void collect(Targets& targets, const FieldSegment& field) {
@@ -614,7 +617,9 @@ class TermReadResolver::Driver {
     auto dictionary = field.info->terms()->dictionaryBlocks();
     size_t whole = NO_SLOT;
     auto exactOnly = field.seed->field->cold->exactBlockOnly;
-    if ((exactOnly.empty() || !exactOnly[field.segment]) && dictionary.bytes <= smallDictionaryBytes.load(std::memory_order_relaxed)) {
+    if (routing[0].slot != FAILED_SLOT && routing[1].slot != FAILED_SLOT
+        && (exactOnly.empty() || !exactOnly[field.segment])
+        && dictionary.bytes <= smallDictionaryBytes.load(std::memory_order_relaxed)) {
       auto range = core.part(dictionary, PartKind::TERM_BLOCKS).whole();
       if (!misses->failed.contains(Wave::key(range))) whole = misses->pending().ask(range, true);
     }
@@ -811,6 +816,7 @@ class TermReadResolver::Driver {
 
   void runWave(Wave& wave) {
     checkpoint();
+    skipCount(SkipStats::termReadRounds);
     ReadRound round(scope);
     auto* allocator = memory();
     std::pmr::vector<size_t> registrations(wave.frontier.size(), NO_SLOT, allocator);
@@ -864,15 +870,25 @@ public:
   Driver(Probe& probe, ReadScope& scope, Checkpoint checkpoint, RequestMemTracker* tracker, bool speculative)
       : probe(probe), scope(scope), checkpoint(checkpoint), speculative(speculative), tracker(tracker) {}
 
-  void drive(std::span<const Seed> input) {
+  void drive(std::span<const Seed> input, const TermReadBatch::Demand* initiating) {
     seeds = input;
     start();
+    // Term demands already join start() with their unioned masks. Field-only
+    // norms normally wait for routing, so queue the blocking subset now.
+    Seed initialNorms = {};
+    if (initiating && !initiating->term) {
+      initialNorms = {&initiating->cache, &initiating->field, {}, initiating->segments};
+      probe.norms(initialNorms);
+    }
     unconditionalNorms();
     finish();
     certify();
   }
 
-  void finish() {
+  BindResult finish(const TermReadBatch* batch = nullptr) {
+    if (misses && !misses->pending().frontier.empty() && !requiredError && batch && batch->onMiss) {
+      return BindResult::NeedsBatch;
+    }
     while (misses && !misses->pending().frontier.empty()) {
       auto& wave = misses->pending();
       misses->next ^= 1;
@@ -884,9 +900,10 @@ public:
       if (speculative) unconditionalNorms();
     }
     if (requiredError) std::rethrow_exception(requiredError);
+    return BindResult::Done;
   }
 
-  void declared(std::span<TermFactsCache* const> caches) {
+  void declared(std::span<TermFactsCache* const> caches, const TermReadBatch::Demand* initiating) {
     std::pmr::vector<std::pmr::vector<Target>> targets(memory());
     std::pmr::vector<Seed> input(memory());
     for (auto* cache : caches) {
@@ -912,7 +929,7 @@ public:
         input.push_back({cache, &field, group, norms});
       }
     }
-    if (!input.empty()) drive(input);
+    if (!input.empty()) drive(input, initiating);
   }
 };
 
@@ -1020,7 +1037,9 @@ void TermReadResolver::Probe::exact(const Lookup& lookup) {
   }
 }
 
-void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches, Checkpoint checkpoint) {
+void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches, Checkpoint checkpoint,
+                                      const TermReadBatch::Demand* initiating) {
+  skipCount(SkipStats::termReadBatches);
 #ifndef NDEBUG
   for (size_t i = 0; i < caches.size(); ++i) {
     assert(std::ranges::find(caches.first(i), caches[i]) == caches.first(i).end());
@@ -1031,10 +1050,10 @@ void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCach
   Probe::DriverSlot driver;
   Probe probe(scope, driver);
   driver.emplace(probe, scope, checkpoint, caches.empty() ? nullptr : caches.front()->memoryTracker, true);
-  driver->declared(caches);
+  driver->declared(caches, initiating);
 }
 
-void TermReadResolver::bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
+TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                                std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments) {
   Target target{term, &info, {}};
   Seed seed{&cache, &field, {}, SegmentSet::empty()};
@@ -1048,15 +1067,16 @@ void TermReadResolver::bindTerm(ReadScope& scope, TermFactsCache& cache, CachedF
       if (probe.needsLookup(lookup)) probe.exact(lookup);
     }
   }
-  if (driver) driver->finish();
+  return driver ? driver->finish(cache.batch) : BindResult::Done;
 }
 
-void TermReadResolver::bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments) {
+TermReadResolver::BindResult TermReadResolver::bindNorms(ReadScope& scope, TermFactsCache& cache,
+                                                       CachedFieldInfo& field, SegmentSet segments) {
   Seed seed{&cache, &field, {}, segments};
   Probe::DriverSlot driver;
   Probe probe(scope, driver, &cache);
   probe.norms(seed);
-  if (driver) driver->finish();
+  return driver ? driver->finish(cache.batch) : BindResult::Done;
 }
 
 uint64_t TermReadResolver::setSmallDictionaryBytesForTests(uint64_t bytes) {

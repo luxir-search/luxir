@@ -373,6 +373,37 @@ BENCHMARK_CAPTURE(BM_ExactWeight, phrase_pruned, 4)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactWeight, combined_score, 5)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactWeight, combined_filter, 6)->UseManualTime();
 
+void BM_ExactRequest(benchmark::State& state, int mode) {
+  TestReadScope reads;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  ASSERT_NO_FATAL_FAILURE(addSegments(helper, 2, unit_tests ? 128 : 4096, 3, false, 0, "needle neighbor"));
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  InstructionCounter instructions;
+  for (auto _ : state) {
+    BenchTimer timer(state);
+    {
+      auto request = localReq(node.getSearchEngine());
+      request->reader = benchmarkReads.reader();
+      if (mode != 1) request->topDocs("term").matchQuery("field0_w", "needle").fields({"_score_"}).limit(5).getScores();
+      if (mode != 0) request->topDocs("phrase").phraseTerms("field0_w", {"needle", "neighbor"})
+          .fields({"_score_"}).limit(5).getScores();
+      request->execute(-2);
+      if (!request->ok()) {
+        state.SkipWithError(request->errorMsg());
+        break;
+      }
+    }
+    timer.stop();
+  }
+  instructions.finish(state);
+  if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+}
+
+BENCHMARK_CAPTURE(BM_ExactRequest, term, 0)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactRequest, phrase, 1)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactRequest, two_top_docs, 2)->UseManualTime();
+
 BENCHMARK(BM_SegmentOpen)
     ->ArgNames({"segments", "fields", "nested", "fs"})
     ->ArgsProduct({{1, 16, 64}, {8, 64}, {0, 1}, {0, 1}})

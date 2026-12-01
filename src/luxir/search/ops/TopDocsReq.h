@@ -127,7 +127,7 @@ private:
   std::optional<SourceSelection> sourceSelection;
 
   // Select and pin resident sources without building a context or weights.
-  void runSourceSelection();
+  void runSourceSelection(SourceSelectionTiming timing);
   bool buildsFilterWeights() const;
   bool hasOrdinaryExactDomain() const;
   bool buildsSeparateExactDomain() const;
@@ -203,9 +203,7 @@ public:
              bool requestNeedsScores, Preparation preparation);
 
   // Complete source selection once before projecting or building weights.
-  void selectSources() override {
-    if (!sourceSelection) runSourceSelection();
-  }
+  void selectSources(SourceSelectionTiming timing) override;
 
   // Project the possible root modes after source selection.
   void declareReads(ReadDeclarer& reads) const override;

@@ -19,6 +19,7 @@
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/CorruptionMarker.h"
@@ -50,6 +51,7 @@ protected:
     auto req = localReq(collection.getSearchEngine());
     req->reader = std::make_shared<IndexReader>(dir, snapshot);
     req->schema = req->reader->schema();
+    ReadScopeBinding binding(&req->readScope);
     ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr));
 
     auto asks = [&] { return counters->totalChecks(); };

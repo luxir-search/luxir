@@ -492,6 +492,7 @@ private:
     std::vector<Bundle> bundles;
     std::vector<std::shared_ptr<AuxReader>> auxReadersList;
     uint64_t coreGeneration = 0;
+    bool cachedBaseImages = false;
     // Commit time of the publication that produced this physical state. A
     // later publication that reuses the core (a schema-only one) keeps it.
     uint64_t commitTime = 0;
@@ -638,6 +639,7 @@ public:
   uint64_t coreGen() const noexcept {
     return snapshot->core->coreGeneration;
   }
+  bool hasCachedBaseImages() const noexcept { return snapshot->core->cachedBaseImages; }
 
   // Validate this schema's type against the field's persisted segment types
   // on access. Unused fields never prevent opening or using a reader.
