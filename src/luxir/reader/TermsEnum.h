@@ -29,6 +29,7 @@ namespace luxir {
 class TermsEnum {
   friend class DocsEnum;
   friend class ScanTermsEnum;
+  friend class TermReadResolver;
 
   InputStream termsIS;  // Dictionary blocks for this field.
   SegmentCore& segmentCore;
@@ -180,16 +181,18 @@ public:
     }
 
     // Supplied term views become zero-based streams; no storage is accessed.
-    PostingsState bindPostings(bool needDocs, bool needPositions,
-                              ReadView docsView = {}, ReadView positionsView = {}) const;
-    // Demand missing term streams together, retaining successful coverage in scope.
-    PostingsState pinPostings(SegmentCore& core, ReadScope& scope, bool needDocs, bool needPositions) const;
+    void bindDocs(ReadView view = {});
+    void bindPositions(ReadView view = {});
   };
 
-  // The decoded record, file owners and owners of supplied views must outlive their borrowers.
-  [[gnu::always_inline]] TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Exact)
+  struct InvalidPostingsExtent : SegmentCorruptError {
+    using SegmentCorruptError::SegmentCorruptError;
+  };
+
+private:
+  [[gnu::always_inline]] TermsEnum(char* termBuffer, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
-        flags(fieldInfo.flags), currTerm(pool.alloc(TERM_BUFFER_BYTES), 0) {
+        flags(fieldInfo.flags), currTerm(termBuffer, 0) {
     if (!termData) return;
     numTermBlocks = fieldInfo.termBlockCount();
     blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
@@ -198,6 +201,11 @@ public:
     runs = termData->runs.data();
     selectRun(runs);
   }
+
+public:
+  // The decoded record, file owners and owners of supplied views must outlive their borrowers.
+  [[gnu::always_inline]] TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Exact)
+      : TermsEnum(pool.alloc(TERM_BUFFER_BYTES), reader, fieldInfo) {}
 
   TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : TermsEnum(pool, reader, fieldInfo, Exact{}) {
@@ -219,15 +227,35 @@ public:
   }
 
   void bindRouting(ReadView offsets, ReadView trie);
-  std::optional<BlockPart> seekPart(std::string_view target) const;
-  bool bindBlock(int32_t blockOrdinal, ReadView view, std::string_view target);
-  PostingsFacts postingsFacts();
+  int32_t routeBlock(std::string_view target) const;
+  BlockPart blockPart(int32_t blockOrdinal) const;
+  void bindBlock(const BlockPart& part, ReadView view);
+  void postingsFacts(PostingsFacts& result);
   void discardBlock() noexcept;
 
-  static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
-  static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
-  // Cached demand: hit-first routing/block pins; only an I/O block's frontier is copied to pool.
-  std::optional<PostingsFacts> lookupExact(std::string_view target, ReadScope& scope, MemPool& pool);
+  // The keys must all route to this block. Emit hits with the cursor positioned.
+  void probeSortedBlock(size_t size, auto&& keyAt, auto&& emit) {
+    if (size == 1) {
+      emit(0, seekInBlock(keyAt(0)));
+      return;
+    }
+    for (size_t i = 0; i < size;) {
+      auto cursor = (std::string_view)term();
+      auto cmp = cursor <=> keyAt(i);
+      if (cmp < 0) {
+        if (ordInBlock == maxOrdInBlock) {
+          for (; i < size; ++i) emit(i, false);
+          return;
+        }
+        readNextTermInBlock();
+      } else if (cmp > 0) {
+        size_t next = (size_t)screaming::gallopLowerBound((int64_t)i + 1, (int64_t)size, cursor, keyAt);
+        for (; i < next; ++i) emit(i, false);
+      } else {
+        emit(i++, true);
+      }
+    }
+  }
 
   // Whole parts a postings walk may need, including streams acquired on demand.
   static void wholeReadParts(const DecodedFieldRecord& field, auto&& emit) {
@@ -502,18 +530,19 @@ public:
 
   PostingsState postingsState() {
     assert(termsIS.ptr() != nullptr);
-    return capturePostings<true>();
+    PostingsState state;
+    capturePostings<true>(state);
+    return state;
   }
 
 protected:
   template<bool BindWhole>
-  [[gnu::always_inline]] PostingsState capturePostings() {
+  [[gnu::always_inline]] void capturePostings(PostingsState& state) {
     assert(ordInBlock >= 0);
     decodePostings();
     decodeStats();
 
     size_t index = (size_t) ordInBlock;
-    PostingsState state;
     state.hasFreqs = FieldType::hasFreqs(flags);
     state.hasPositions = FieldType::hasPositions(flags);
     state.termOrdinal = ord();
@@ -529,8 +558,12 @@ protected:
     uint64_t endOffset = docsEnds[(size_t) ordInBlock];
     assert(endOffset >= startOffset);
     assert(startOffset <= INT64_MAX && endOffset <= INT64_MAX);
-    state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
-    state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
+    if constexpr (BindWhole) {
+      state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
+      state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
+    } else {
+      state.docsEnd = (int64_t) (endOffset - startOffset);
+    }
 
     // A pulsed term (Postings::pulses) has no docs stream; its doc is
     // pulsedDoc, and its position is pulsedPos when it has only one.  Any
@@ -552,17 +585,14 @@ protected:
       state.docIS = runDocs;
       state.docIS.seek(state.docsStart);
     }
-    if (state.hasPositions && !inlinePosition) {
-      if constexpr (BindWhole) {
+    if constexpr (BindWhole) {
+      if (state.hasPositions && !inlinePosition) {
         if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, PartKind::POSITIONS, runPositionsHeld);
-      }
-      state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
-      if constexpr (BindWhole) {
+        state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
         state.posIS = runPositions;
         state.posIS.seek(state.posStart);
       }
     }
-    return state;
   }
 
   static void skipEncodedImpactFrontier(const char*& p, const char* end) {
@@ -843,7 +873,6 @@ protected:
     return (int64_t) LinearPack::select64(blockOffsets, (uint32_t) block, blockOffsetBits, blockOffsetMask);
   }
 
-  BlockPart blockPart(int32_t blockOrdinal) const;
 
   PackedTerm firstTermForNextBlock(int32_t nextBlock) const {
     return termsIS.readPackedTerm(blockOffset(nextBlock));

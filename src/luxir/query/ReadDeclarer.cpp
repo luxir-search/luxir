@@ -36,14 +36,12 @@ bool undeclaredKind(QueryKind kind) {
 }
 
 TermFactsCache* demandCache(Query::PlanningContext& planning) {
-  auto* slot = planning.sharedTermFacts;
-  if (slot == nullptr) return nullptr;
-  if (!*slot) slot->emplace(planning.pool, planning.topReader, true);
+  if (!planning.sharedTermFacts) return nullptr;
+  auto& cache = planning.useSharedTermFacts();
 #ifndef NDEBUG
-  (*slot)->assertOwner();
-  assert(planning.inTermPlanningPhase());
+  cache.assertOwner();
 #endif
-  return &**slot;
+  return &cache;
 }
 
 std::mutex totalsMutex;

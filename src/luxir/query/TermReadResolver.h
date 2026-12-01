@@ -1,0 +1,76 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <exception>
+#include <functional>
+#include <span>
+#include <string_view>
+
+#include "luxir/store/ReadTypes.h"
+
+namespace luxir {
+
+class ReadScope;
+class RequestMemTracker;
+class SegmentSet;
+class TermFactsCache;
+struct CachedFieldInfo;
+struct CachedTermInfo;
+
+class TermReadResolver {
+  friend class TermFactsCache;
+  class Driver;
+
+  static void bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
+                       std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
+  static void bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
+
+public:
+  struct Checkpoint {
+    void* context = nullptr;
+    void (*check)(void*) = nullptr;
+    void operator()() const { if (check) check(context); }
+  };
+
+  struct FrontierEntry {
+    ReadRange range;
+    bool transient; // Dictionary bytes are released after decoding.
+  };
+
+  struct Recipient {
+    size_t slot;
+    const TermFactsCache* cache;
+    size_t segment;
+    std::string_view field;
+    const std::string_view* term; // Null for field-wide norms.
+  };
+
+  struct SlotResult {
+    ReadView view;
+    std::exception_ptr error;
+  };
+
+  struct WaveEvent {
+    enum class Phase { SEALED, SETTLED };
+    Phase phase;
+    std::span<const FrontierEntry> frontier;
+    std::span<const Recipient> recipients;
+    std::span<const SlotResult> results;
+    size_t registered;
+    size_t blocksDecoded;
+  };
+
+  using Observer = std::function_ref<void(const WaveEvent&)>;
+  static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
+
+  // Scope protects the views of all consumers, including certified cache hits.
+  // Pass each cache once. Distinct caches may refer to the same dictionary.
+  static void resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches,
+                              Checkpoint checkpoint = {nullptr, nullptr});
+  static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
+  static const Observer* setObserverForTests(const Observer* observer);
+};
+
+} // namespace luxir

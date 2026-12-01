@@ -273,8 +273,8 @@ void BM_ExactTermRead(benchmark::State& state) {
       MemPool::ScopeGuard rewind(pool);
       if constexpr (Phases) phases.finishPhase(0);
       BenchTimer timer(state);
-      auto run = [&](TermsEnum& terms, auto&& lookup) {
-        auto first = lookup(terms, Mode == 1 ? "needle!" : "needle");
+      auto run = [&](auto&& lookup) {
+        auto first = lookup(Mode == 1 ? "needle!" : "needle");
         if constexpr (Mode == 1) {
           benchmark::DoNotOptimize(first);
           if (unit_tests) { EXPECT_FALSE(first); }
@@ -282,7 +282,7 @@ void BM_ExactTermRead(benchmark::State& state) {
           benchmark::DoNotOptimize(first);
           if (unit_tests) { ASSERT_TRUE(first); }
           if constexpr (Mode == 2) {
-            auto second = lookup(terms, "term123");
+            auto second = lookup("term123");
             if (unit_tests) { ASSERT_TRUE(second); }
             bool match = matchesAdjacentFirstPositions(*first, *second);
             benchmark::DoNotOptimize(match);
@@ -291,17 +291,18 @@ void BM_ExactTermRead(benchmark::State& state) {
         }
       };
       if (Staged && cached) {
-        TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
-        run(terms, [&](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
-          auto facts = cursor.lookupExact(term, *currentReadScope, pool);
+        TermFactsCache cache(pool, *reader);
+        auto& cachedField = *cache.getCachedFieldInfo("field0_w");
+        run([&](std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+          auto* facts = cache.getCachedTerminfo(cachedField, term, TERM_STATS | TERM_DOCS | TERM_POSITIONS);
           if (!facts) return std::nullopt;
-          return facts->pinPostings(postings.core(), *currentReadScope, true, true);
+          return *facts->statsState(0);
         });
       } else {
         TermsEnum terms(pool, postings, *field);
-        run(terms, [](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
-          if (!cursor.seek(term)) return std::nullopt;
-          return cursor.postingsState();
+        run([&](std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+          if (!terms.seek(term)) return std::nullopt;
+          return terms.postingsState();
         });
       }
       timer.stop();
@@ -380,16 +381,16 @@ BENCHMARK(BM_ReaderReopen)->ArgName("segments")->Arg(16)->Arg(64)->UseManualTime
 BENCHMARK_TEMPLATE(BM_TermsEnumConstruct, false)->Name("BM_TermsEnumConstruct")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_TermsEnumConstruct, true)->Name("BM_ReadInstructionPhases/construct")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 0)->Name("BM_ExactTermRead/whole_hit")->UseManualTime();
-BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0)->Name("BM_ExactTermRead/staged_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0)->Name("BM_ExactTermRead/resolver_hit")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 1)->Name("BM_ExactTermRead/whole_miss")->UseManualTime();
-BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1)->Name("BM_ExactTermRead/staged_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1)->Name("BM_ExactTermRead/resolver_miss")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 2)->Name("BM_ExactTermRead/whole_phrase")->UseManualTime();
-BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2)->Name("BM_ExactTermRead/staged_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2)->Name("BM_ExactTermRead/resolver_phrase")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 0, true)->Name("BM_ReadInstructionPhases/whole_hit")->UseManualTime();
-BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0, true)->Name("BM_ReadInstructionPhases/staged_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0, true)->Name("BM_ReadInstructionPhases/resolver_hit")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 1, true)->Name("BM_ReadInstructionPhases/whole_miss")->UseManualTime();
-BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1, true)->Name("BM_ReadInstructionPhases/staged_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1, true)->Name("BM_ReadInstructionPhases/resolver_miss")->UseManualTime();
 BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 2, true)->Name("BM_ReadInstructionPhases/whole_phrase")->UseManualTime();
-BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2, true)->Name("BM_ReadInstructionPhases/staged_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2, true)->Name("BM_ReadInstructionPhases/resolver_phrase")->UseManualTime();
 
 } // namespace

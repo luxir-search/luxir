@@ -1329,6 +1329,13 @@ public:
     ExecutionProfileSink* profiles = nullptr;
     // The pinned view's request-owned cache slot, populated by the first Context.
     std::optional<TermFactsCache>* sharedTermFacts = nullptr;
+    TermReadResolver::Checkpoint termReadCheckpoint;
+
+    TermFactsCache& useSharedTermFacts() {
+      assert(sharedTermFacts && inTermPlanningPhase());
+      if (!*sharedTermFacts) sharedTermFacts->emplace(pool, topReader, true, &memoryTracker, termReadCheckpoint);
+      return **sharedTermFacts;
+    }
 
 #ifndef NDEBUG
     // The debug phase check covers contexts built from request planning state.
@@ -1559,11 +1566,7 @@ public:
     SegmentSet consumerSegments; // Serial root construction only; a new Context starts unrestricted.
 
     static TermFactsCache& bindTermFacts(google::protobuf::Arena& arena, PlanningContext& planning) {
-      if (auto* cache = planning.sharedTermFacts) {
-        assert(planning.inTermPlanningPhase());
-        if (!*cache) cache->emplace(planning.pool, planning.topReader, true);
-        return **cache;
-      }
+      if (planning.sharedTermFacts) return planning.useSharedTermFacts();
       return *luxir::arenaCreate<TermFactsCache>(arena, planning.pool, planning.topReader);
     }
 

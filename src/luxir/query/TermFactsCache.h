@@ -14,6 +14,7 @@
 #include <boost/unordered/unordered_node_map.hpp>
 
 #include "ReadDemand.h"
+#include "TermReadResolver.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/IndexReader.h"
@@ -32,6 +33,8 @@ struct CachedTermInfo {
   };
   struct ColdState {
     std::span<SegmentFacts> segments = {}; // Retained staged facts survive stream upgrades and retries.
+    size_t remaining = 0; // Segments with unresolved dictionary facts.
+    bool requestedReady = false; // All dependencies of the declaration union are ready.
     ReadDemand* requested = nullptr; // Declaration union, distinct from each consumer's binding mask.
   };
   Similarity::TermStats termStats = {};
@@ -94,6 +97,8 @@ struct CachedFieldInfo {
   struct ColdState {
     ReadDemand* requested = nullptr; // Field products independent of any term's presence.
     std::span<uint8_t> normsReady = {}; // Whole values and presence bitmap readiness per segment.
+    std::span<uint8_t> exactBlockOnly = {}; // Whole-dictionary co-fetch previously failed.
+    bool requestedReady = false; // Unconditional norms declaration is ready.
     bool unresolved = false; // Declared field metadata opens only on a weight lookup.
     bool staged = false; // At least one field image needs range-cache acquisition.
   };
@@ -124,6 +129,7 @@ struct CachedFieldInfo {
 // Exact-term facts for one reader view. Weights read the captured postings
 // states after planning, independently of the mutable dictionary cursors.
 class TermFactsCache {
+  friend class TermReadResolver;
   using FieldInfoMap = boost::unordered_node_map<std::string_view, CachedFieldInfo,
       PackedTermHash, PackedTermEqual,
       MemPool::allocator<std::pair<const std::string_view, CachedFieldInfo>>>;
@@ -131,6 +137,8 @@ class TermFactsCache {
   MemPool& pool;
   IndexReader& reader;
   FieldInfoMap fieldInfoMap;
+  RequestMemTracker* memoryTracker;
+  TermReadResolver::Checkpoint checkpoint;
 #ifndef NDEBUG
   // Thread affinity for today's single-thread planning, set at first binding.
   // Resumable planning will need serial-stage ownership instead.
@@ -146,9 +154,20 @@ class TermFactsCache {
     return {dest, key.size()};
   }
 
+  void extendDemand(auto& cold, uint8_t products, SegmentSet segments) {
+    if (cold.requested && cold.requested->covers(products, segments)) return;
+    auto updated = cold.requested ? *cold.requested : ReadDemand();
+    updated.add(pool, products, segments);
+    if (!cold.requested) cold.requested = pool.make<ReadDemand>();
+    *cold.requested = updated;
+    cold.requestedReady = false;
+  }
+
 public:
-  TermFactsCache(MemPool& pool, IndexReader& reader, [[maybe_unused]] bool shared = false)
-      : pool(pool), reader(reader), fieldInfoMap(4, pool.getAllocator()) {
+  TermFactsCache(MemPool& pool, IndexReader& reader, [[maybe_unused]] bool shared = false,
+                 RequestMemTracker* memoryTracker = nullptr, TermReadResolver::Checkpoint checkpoint = {})
+      : pool(pool), reader(reader), fieldInfoMap(4, pool.getAllocator()),
+        memoryTracker(memoryTracker), checkpoint(checkpoint) {
 #ifndef NDEBUG
     if (shared) owningThread = std::this_thread::get_id();
 #endif
@@ -168,11 +187,7 @@ public:
       iter = fieldInfoMap.try_emplace(ownKey(field), pool, 4).first;
       iter->second.cold = cold;
     }
-    if (products) {
-      auto*& demand = iter->second.coldState(pool).requested;
-      if (!demand) demand = pool.make<ReadDemand>();
-      demand->add(pool, products, segments);
-    }
+    if (products) extendDemand(iter->second.coldState(pool), products, segments);
     return iter->second;
   }
 
@@ -183,11 +198,7 @@ public:
       iter = terms.try_emplace(ownKey(term)).first;
       iter->second.unresolved = true;
     }
-    if (products) {
-      auto*& demand = iter->second.coldState(pool).requested;
-      if (!demand) demand = pool.make<ReadDemand>();
-      demand->add(pool, products, segments);
-    }
+    if (products) extendDemand(iter->second.coldState(pool), products, segments);
   }
 
   /// Returns nullptr if the field is not found in any segment.
@@ -196,13 +207,7 @@ public:
     CachedFieldInfo& result = iter->second;
     if (inserted || result.unresolved()) {
       try {
-        result.segInfos = reader.field(field);
-        if (result.segInfos.exists()) {
-          result.fieldStats = result.segInfos.stats();
-          result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
-          if (hasCachedParts(result)) result.coldState(pool).staged = true;
-        }
-        if (result.cold) result.cold->unresolved = false;
+        resolveField(result, field);
       } catch (...) {
         if (inserted) fieldInfoMap.erase(iter);
         throw;
@@ -212,9 +217,19 @@ public:
   }
 
 private:
+  [[gnu::always_inline]] void resolveField(CachedFieldInfo& result, std::string_view field) {
+    result.segInfos = reader.field(field);
+    if (result.segInfos.exists()) {
+      result.fieldStats = result.segInfos.stats();
+      result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
+      if (hasCachedParts(result)) result.coldState(pool).staged = true;
+    }
+    if (result.cold) result.cold->unresolved = false;
+  }
+
   bool hasCachedParts(const CachedFieldInfo& field);
   CachedTermInfo* bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products, const SegmentSet& segments);
-  void bindNorms(CachedFieldInfo& field, SegmentSet segments, const CachedTermInfo* term);
+  void bindNorms(CachedFieldInfo& field, SegmentSet segments);
   // The cached dictionary outlives temporary pool rewinds. Call only before
   // taking a savepoint that may be rewound, or outside any rewind scope.
   TermsEnum* getTermsEnum(CachedFieldInfo& field, size_t segnum) {
@@ -301,7 +316,7 @@ public:
   }
 
   void bindFieldNorms(CachedFieldInfo& field, SegmentSet segments = {}) {
-    if (field.staged()) bindNorms(field, segments, nullptr);
+    if (field.staged()) bindNorms(field, segments);
   }
 
   bool lookupTermStats(std::string_view field, std::string_view term, Similarity::TermStats& result) {

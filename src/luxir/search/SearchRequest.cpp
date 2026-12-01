@@ -67,6 +67,12 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
   planning->pruning = pruning;
   planning->proofNotes = resolvedFields;
   planning->sharedTermFacts = scoped ? &scoped->termFacts : &termFacts;
+  planning->termReadCheckpoint = {this, [](void* request) {
+    auto& req = *static_cast<SearchRequest*>(request);
+    if (req.waitCancellation.stop_requested() || oneapi::tbb::is_current_task_group_canceling()) {
+      throw RequestError("request cancelled");
+    }
+  }};
 #ifndef NDEBUG
   planning->requestStage = &stage;
 #endif
