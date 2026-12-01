@@ -160,18 +160,20 @@ struct MergeCostModel {
   // for columns, a norm for text.
   static constexpr int64_t REORDER_RANK_BYTES = 4;
   static constexpr int64_t REORDER_NORM_BYTES = 2;
-  // One term's postings wait in RAM to be re-sorted: doc, tf, position
-  // start, sort key and its radix buffer per doc, reserved from the term's
-  // document frequency, which docsWithField bounds. Positions go in windows
+  // One term's postings wait in RAM to be re-sorted, in buffers reserved
+  // from the term's document frequency, which docsWithField bounds. With
+  // positions: doc, tf, position start, sort key and its radix buffer per
+  // doc. Without: the sort key (it carries the doc), its radix buffer and a
+  // tf (which a docs-only field does not keep). Positions go in windows
   // of at most REORDER_POSITIONS_WINDOW_BYTES (a single document's positions
   // can exceed it), fewer when the field's total term frequency is smaller.
   static constexpr int64_t REORDER_POSTING_BYTES = 4 + 4 + 8 + 8 + 8;
+  static constexpr int64_t REORDER_DOCS_POSTING_BYTES = 8 + 8 + 4;
   static constexpr int64_t REORDER_POSITIONS_WINDOW_BYTES = 16LL << 20;
   static int64_t reorderTermBytes(int64_t docsWithField, int64_t totalTermFreq, bool positions,
                                   int64_t windowBytes = REORDER_POSITIONS_WINDOW_BYTES) {
-    int64_t bytes = docsWithField * REORDER_POSTING_BYTES;
-    if (positions) bytes += std::min(totalTermFreq * 4, windowBytes);
-    return bytes;
+    if (!positions) return docsWithField * REORDER_DOCS_POSTING_BYTES;
+    return docsWithField * REORDER_POSTING_BYTES + std::min(totalTermFreq * 4, windowBytes);
   }
   // Reordered stored fields: sources whose docs land out of order decode
   // their docs once into scratch (ScratchBytes), held in RAM up to

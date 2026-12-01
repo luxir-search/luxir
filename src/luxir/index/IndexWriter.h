@@ -450,10 +450,11 @@ public:
                                       // commit watermark covers it, so a FAILED
                                       // commit leaves the deadline to retry
   DeadlineScheduler::Slot autoCommitSlot{[this] { autoCommitTimerFired(); }};
-  // Sort passes wait for ingest to go quiet: the time of the last flush, and
-  // the timer that asks for a pass once sortPassIdleMs have gone by since.
-  // Protected by indexMutex.
-  DeadlineScheduler::Clock::time_point lastFlush{};
+  // Sort passes wait for ingest to go quiet: the time of the last flush
+  // (the writer's open counts as one, so a reopened collection gets the same
+  // quiet time before its first pass), and the timer that asks for a pass
+  // once sortPassIdleMs have gone by since. Protected by indexMutex.
+  DeadlineScheduler::Clock::time_point lastFlush = DeadlineScheduler::Clock::now();
   DeadlineScheduler::Slot sortPassSlot{[this] { sortPassTimerFired(); }};
 
   // TBB flow graph nodes for processing updates.
