@@ -900,12 +900,14 @@ TEST_F(MergeSelectionTest, stalledPairAndQueuedFlushCannotStarveSecondPolicyProp
   EXPECT_TRUE(std::ranges::contains(published.of(result), std::pair<uint64_t, int>{swaps.calls()[0][0], 16}));
 }
 
-// The float segment keeps one live vector and one deletion. New segments
-// use BIT, so choosing a side requires an off-lock membership read.
+// The float segment keeps live vectors and one deletion. New segments use
+// BIT, so choosing a side requires an off-lock membership read. Its two live
+// rows put it on a pair's log policy level.
 static void installHistoricalVector(CollectionHelper& h) {
   auto w = h.getIndexWriter();
   w->perInverterRamBytes = 1;
   ASSERT_TRUE(h.indexAll({flatdoc("id","float","emb_v",std::vector<float>(16, 0.5f)),
+                          flatdoc("id","float2","emb_v",std::vector<float>(16, 0.5f)),
                           flatdoc("id","gone")}, UpdateMessage::NO_COMMIT).success);
   w->testDrain();
   SchemaBuilder schema;
@@ -1000,7 +1002,7 @@ TEST_F(MergeSelectionTest, retiringIdleCandidateDuringOrdinaryVoteRestartsSelect
   w->testDrain();
   EXPECT_TRUE(std::ranges::none_of(admits.calls(), [&](const auto& call) { return call[1] == retiredId; }));
   EXPECT_TRUE(swaps.calls().empty());
-  EXPECT_EQ((std::vector<std::string>{"b0","b1","float"}), allIds(h));
+  EXPECT_EQ((std::vector<std::string>{"b0","b1","float","float2"}), allIds(h));
 }
 
 TEST_F(MergeSelectionTest, orderStallTracksOnlyAdmittedLiveGenerations) {
@@ -1380,7 +1382,8 @@ TEST_F(MergeSelectionTest, failedProbeHandsJoinedFlushToOrdinaryMerge) {
   ASSERT_TRUE(probe.wait());
   ASSERT_TRUE(h.deleteById("a1", UpdateMessage::COMMIT).success);
   SignalGate joined("flushInstalled", 0, 0, w.get());
-  waiter = std::async(std::launch::async, [&] { return batch(h, "b", {6,5}, true); });
+  // One row: the log policy levels a's one live row alike.
+  waiter = std::async(std::launch::async, [&] { return batch(h, "b", {6}, true); });
   ASSERT_TRUE(joined.wait());
   EXPECT_TRUE(w->dir.openFile(file));
   probe.open();
@@ -1388,7 +1391,7 @@ TEST_F(MergeSelectionTest, failedProbeHandsJoinedFlushToOrdinaryMerge) {
   ASSERT_TRUE(result.success);
   w->testDrain();
   ASSERT_EQ(1u, swaps.calls().size());
-  EXPECT_EQ((std::vector<std::pair<uint64_t,int>>{{swaps.calls()[0][0], 3}}), published.of(result));
+  EXPECT_EQ((std::vector<std::pair<uint64_t,int>>{{swaps.calls()[0][0], 2}}), published.of(result));
   EXPECT_FALSE(w->dir.openFile(file));
 }
 

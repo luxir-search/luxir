@@ -321,11 +321,14 @@ default merge factor. An unknown name or a param the maker refuses is an
 `invalid_schema` error. A `mode=set` update that omits `merge_policy` keeps it
 without re-checking it. Stored schemas with invalid policies load with a warning
 and use the default policy. Each writer caches its policy instance by the
-schema's policy spec and the node merge factor.
+schema's policy spec, whether the schema has a vector field (which sets the
+default limits) and the node merge factor.
 
-The maker receives a `MergePolicyContext` with `params` (a `ParamReader`) and
-`nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime). It returns
-a `std::unique_ptr<MergePolicy>`. The registry rejects any unread params.
+The maker receives a `MergePolicyContext` with `params` (a `ParamReader`),
+`nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime) and
+`limits`, the collection's resolved `MergeLimits` (merged-segment byte and doc
+caps, `deletesPctAllowed`). It returns a `std::unique_ptr<MergePolicy>`. The
+registry rejects any unread params.
 
 A policy (`src/luxir/index/MergePolicy.h`) implements one call:
 
@@ -333,10 +336,12 @@ A policy (`src/luxir/index/MergePolicy.h`) implements one call:
 std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const;
 ```
 
-`segments` are the collection's live segments in segId order, each with `maxDoc`,
+`segments` are all of the collection's live segments in segId order, each with `maxDoc`,
 `liveDocs`, `rows` (the largest physical row space: `maxDoc`, or more for nested child
-rows), `bytes`, the update version range (`minVersion`/`maxVersion`, which follows
-ingest order), `firstCommitTime` and a `summary`. `summary->field(name)` reads a
+rows), `bytes` (data files without the live docs file; `liveBytes()` and `liveRows()`
+prorate by live docs), the update version range (`minVersion`/`maxVersion`, which follows
+ingest order), `firstCommitTime`, `terminal` (over half of a cap, see
+`MergeLimits::terminal`) and a `summary`. `summary->field(name)` reads a
 root-level physical field's `FieldRecordHeader` from the catalog. It returns
 `nullopt` for an unavailable field, including fields of nested child rows.
 The header has the persisted type, flags, counts and typed bounds. Its counts
@@ -353,9 +358,14 @@ The writer asks after a flush, a merge, force-merge resume, or a change to the
 published policy selection or node merge factor. It asks again when a scheduled
 merge starts. It runs one merge at a time, trying specs in policy order. It
 trims unknown, empty, merging and duplicate sources and skips sets left with
-fewer than two segments. If admission leaves fewer than two sources or the
-merge fails, the writer skips that source set until a member leaves the live
-set or its deletes change.
+fewer than two segments. Admission takes a spec's segments in order and stops
+at the first that would carry the output past the collection's `MergeLimits`
+(so give specs in segId order), and applies the merged doc and ord-dictionary
+limits, the merge working-set limit and the RAM budget. If admission leaves
+fewer than two sources or the merge fails, the writer skips that source set
+until a member leaves the live set or its deletes change. When no policy merge
+can run it may run a delete-reclaim merge of terminal segments past
+`deletesPctAllowed`, whatever the policy.
 
 Calls hold the writer's index lock, so keep them to in-memory work beyond the
 summary reads. A policy that throws is logged and treated as choosing nothing.
