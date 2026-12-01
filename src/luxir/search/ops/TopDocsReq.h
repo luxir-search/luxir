@@ -418,7 +418,13 @@ public:
         || sortPlan.clauses[0].getKind() != SortClause::COLUMN) {
       return std::nullopt;
     }
-    std::string_view field = sortPlan.clauses[0].getSortField().getFieldName();
+    return requiredValueEnvelope(sortPlan.clauses[0].getSortField().getFieldName(), query, filters);
+  }
+
+  // The same for any numeric column: what the query and filters require of
+  // `field` in every doc collected.
+  static std::optional<Query::ValueEnvelope> requiredValueEnvelope(
+      std::string_view field, const Query* query, std::span<const ParsedFilter> filters) {
     std::optional<Query::ValueEnvelope> result;
     auto require = [&](const Query* restriction) {
       if (restriction == nullptr) return;
@@ -2325,7 +2331,57 @@ public:
               // filter-only Boolean over match-all, no other filter or sub-op
               // domain restriction), an explicit collectorFilter under a true
               // match-all weight, or every doc.
-              if (maySkipNoncompetitiveDocs
+              // Index order route: the segment's docs already are in the
+              // request's sort order (its index sort leads with the sort's
+              // clauses), so its matches arrive best first. Collect them in
+              // docid order and leave at the first one that cannot rank:
+              // every later doc of the segment sorts after it.
+              if constexpr (!Collapsed) {
+                // A key the query and filters hold to a single value.
+                auto pinned = [&](std::string_view field) {
+                  auto values = requiredValueEnvelope(field, op.query, op.filters);
+                  return values.has_value() && values->lo == values->hi;
+                };
+                if (maySkipNoncompetitiveDocs && !disableFieldSortIndexOrder
+                    && (!requiresWholeIndexPrepare || wholeFieldSortAvailable)
+                    && !captureSharedRaw
+                    && !fieldCollector->hasExpr && fieldCollector->topCount > 0
+                    && seg.segInfo.sort
+                    && op.sortPlan.followsIndexSort(*seg.segInfo.sort, seg.postingsReader(), pinned)) {
+                  // The accepted whole membership, when it is a set, is the
+                  // source: it is already composed with the root domain, so
+                  // no outer filter applies to it.
+                  auto* source = supplier;
+                  DocSet* sourceFilter = collectorFilter;
+                  if (wholeFieldSortAvailable && wholeMembershipResult.docs.get() != nullptr) {
+                    source = poolGuard.pool().make<QueryPrep::DocSetSupplier>(
+                        wholeMembershipResult.docs.get(), seg);
+                    sourceFilter = nullptr;
+                  } else if (source == nullptr) {
+                    source = supplier = obtainMainSupplier();
+                  }
+                  Query::Scorer* scorer = nullptr;
+                  if (source != nullptr) {
+                    auto pullContext = source->makePlanContext(Query::Demand{});
+                    scorer = source->resolve(poolGuard.pool(), pullContext)->build(poolGuard.pool());
+                  }
+                  if (scorer != nullptr) {
+                    DocSetProbe accepted(sourceFilter);
+                    int64_t taken = 0;
+                    for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
+                      if (!accepted.get(doc)) continue;
+                      float score = fieldCollector->needsScores ? scorer->score() : 0.0f;
+                      if (fieldCollector->heapFull()
+                          && !fieldCollector->competitiveCandidate(segnum, doc, score)) break;
+                      fieldCollector->collect(segnum, doc, score);
+                      if (++taken == fieldCollector->topCount) break;
+                    }
+                  }
+                  skipCount(SkipStats::fieldSortIndexOrderSegments);
+                  usedBulk = true;
+                }
+              }
+              if (!usedBulk && maySkipNoncompetitiveDocs
                   && (!requiresWholeIndexPrepare || wholeFieldSortAvailable)
                   && !fieldCollector->needsScores
                   && !fieldCollector->hasExpr

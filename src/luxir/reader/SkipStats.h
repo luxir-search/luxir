@@ -314,6 +314,9 @@ struct SkipStats {
   static inline int64_t fieldSortBestFirstActivations = 0;
   static inline int64_t fieldSortBestFirstLeaves = 0;
   static inline int64_t fieldSortBestFirstTerminations = 0;
+  // Segments whose docs are in the request's sort order (an index sort):
+  // collected front to back and left at the first doc that cannot rank.
+  static inline int64_t fieldSortIndexOrderSegments = 0;
   static inline int64_t fieldSortBestFirstFallbacks = 0;
   static inline int64_t fieldSortDomainScans = 0;
   static inline int64_t fieldSortDocOrderSweeps = 0;
@@ -375,6 +378,8 @@ struct SkipStats {
   static inline int64_t wholeFieldSortBestFirstActivations = 0;
   static inline int64_t wholeFieldSortLadderFallbacks = 0;
   static inline int64_t numericPredicateSparseVerifyArms = 0;
+  // Ranges answered as a docid window of a segment in index sort order.
+  static inline int64_t numericPredicateSortedWindows = 0;
   static inline int64_t numericPredicateComplementArms = 0;
   static inline int64_t numericPredicatePointsArms = 0;
   static inline int64_t numericPredicatePostingsArms = 0;
@@ -656,6 +661,7 @@ struct SkipStats {
     fieldSortBestFirstActivations = 0;
     fieldSortBestFirstLeaves = 0;
     fieldSortBestFirstTerminations = 0;
+    fieldSortIndexOrderSegments = 0;
     fieldSortBestFirstFallbacks = 0;
     fieldSortDocOrderSweeps = 0;
     fieldSortSweepLeaves = 0;
@@ -713,6 +719,7 @@ struct SkipStats {
     wholeFieldSortBestFirstActivations = 0;
     wholeFieldSortLadderFallbacks = 0;
     numericPredicateSparseVerifyArms = 0;
+    numericPredicateSortedWindows = 0;
     numericPredicateComplementArms = 0;
     numericPredicatePointsArms = 0;
     numericPredicatePostingsArms = 0;

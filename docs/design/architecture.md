@@ -68,6 +68,9 @@ Most of what follows depends on segments being immutable:
   publication after idle sorting replaces only matching source IDs and live
   generations in the latest durable manifest. It preserves the update
   watermark and unrelated segment records.
+  A query can use a certified leading range to find a document ID window
+  by binary search. When the segment order satisfies the requested sort,
+  the collector can stop after filling its page.
 
 ## Designed for modern hardware
 

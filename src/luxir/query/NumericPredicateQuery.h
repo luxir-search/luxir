@@ -24,6 +24,7 @@
 
 #include "luxir/query/Query.h"
 #include "luxir/query/PointsMaterialize.h"
+#include "luxir/query/DocRangeScorer.h"
 #include "luxir/query/NumericIndexPrice.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/PointsReader.h"
@@ -51,6 +52,10 @@ public:
 
   // C++ execution override. Set before creating weights; absent uses pricing.
   std::optional<ScorerArm> forcedArm;
+
+  // A/B baseline: a range on the leading index sort key of a sorted segment
+  // runs through the ordinary arms instead of as a docid window.
+  static inline bool disableSortedWindow = std::getenv("LUXIR_DISABLE_SORTED_WINDOW") != nullptr;
 
 private:
   std::string_view field;
@@ -1607,6 +1612,46 @@ public:
       return info && info->numberColumn() ? info : nullptr;
     }
 
+    // The docid range [first, end) holding exactly the docs in the query's
+    // range, when the segment's docs are in an index sort order led by this
+    // field: the single-valued column then ascends (or descends) through
+    // the docs that have a value, which sit together at one end, so two
+    // binary searches over it bound the matches. Nothing when the segment
+    // is not sorted that way or the query is a set.
+    struct SortedWindow {
+      int32_t first;
+      int32_t end;
+    };
+    std::optional<SortedWindow> sortedWindow(IndexReader::Segment& segment, IntColReader& reader) const {
+      const auto& sort = segment.segInfo.sort;
+      if (!sort || disableSortedWindow || query.forcedArm || query.isExactSet()) return std::nullopt;
+      const auto& lead = sort->keys.front();
+      if (lead.order == IndexSortKey::Order::HILBERT || lead.field != query.getField()) return std::nullopt;
+      if (reader.multiValued() || reader.numValues() != reader.docsWithField()) return std::nullopt;
+      bool descending = lead.order == IndexSortKey::Order::DESC;
+      int64_t count = reader.numValues();
+      IntColReader::SparseValues values(reader);
+      // First rank whose value is at or past `bound` in column order;
+      // `strict` moves past values equal to it.
+      auto rankOf = [&](int64_t bound, bool strict) {
+        int64_t lo = 0, hi = count;
+        while (lo < hi) {
+          int64_t mid = lo + (hi - lo) / 2;
+          int64_t value = values.valueAt(mid);
+          bool before = descending ? (strict ? value >= bound : value > bound)
+                                   : (strict ? value <= bound : value < bound);
+          if (before) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      };
+      int64_t first = descending ? rankOf(query.getHi(), false) : rankOf(query.getLo(), false);
+      int64_t end = descending ? rankOf(query.getLo(), true) : rankOf(query.getHi(), true);
+      // Docs without a value trail the valued ones, or lead them.
+      int64_t offset = lead.missingFirst ? (int64_t)segment.maxDoc() - count : 0;
+      return SortedWindow{(int32_t)(offset + first), (int32_t)(offset + std::max(first, end))};
+    }
+
   public:
     Weight(Context& context, NumericPredicateQuery& query, int32_t flags,
            float constantScore)
@@ -1632,6 +1677,12 @@ public:
       }
       if (!query.intersects(bounds->min, bounds->max)) {
         return {0, CountHow::METADATA};
+      }
+      if (!query.covers(bounds->min, bounds->max) && segment.segInfo.sort && !query.isExactSet()) {
+        IntColReader reader(segment.postingsReader(), *info);
+        if (auto window = sortedWindow(segment, reader)) {
+          return countBound(segment, domain, window->end - window->first, CountHow::METADATA);
+        }
       }
       CountHow how = query.covers(bounds->min, bounds->max)
           ? CountHow::METADATA
@@ -2460,6 +2511,14 @@ public:
       if (colMax < query.getLo() || query.getHi() < colMin) return nullptr;
 
       bool allMatch = query.covers(colMin, colMax);
+      if (!allMatch) {
+        if (auto window = sortedWindow(segment, *reader)) {
+          skipCount(SkipStats::numericPredicateSortedWindows);
+          if (window->first == window->end) return nullptr;
+          return targetPool.make<DocRangeSupplier>(segment, window->first, window->end, constantScore,
+                                                   needsScores());
+        }
+      }
       int64_t cost = 0;
       PointsReader* points = nullptr;
       std::span<const PointsReader::OrdinalRange> pointRanges;

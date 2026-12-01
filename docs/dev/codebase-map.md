@@ -129,6 +129,11 @@ locations, browse `src/luxir/<area>/`.
      the list and its routed variants after preparation. Explain reports
      planned exclusions and the pruning profile records actual segment skips.
      See [storage design](../design/storage.md#query-time-pruning).
+   - A segment in index sort order (`Segment::segInfo.sort`) answers a
+     range on its leading key as a docid window (`DocRangeSupplier`, found
+     by `NumericPredicateQuery::Weight::sortedWindow`), and a field sort the
+     order satisfies (`SortPlan::followsIndexSort`) collects its first hits
+     and stops.
    - `NumericRangeQuery` executes through the points index when present
      (direct materialization or complement), else zone-map pruned or full
      column scans. `BKDQueryWeight<QueryType, Relation>` serves geo box,

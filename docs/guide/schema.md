@@ -1158,8 +1158,16 @@ a template instance, with an optional `order` and `missing`:
 Results do not change, except for the order of hits with equal sort keys.
 On a sorted segment:
 
-- Documents with close keys sit together, so range filters and sorts on the
-  keys read fewer blocks.
+- A range filter on the first key is a range of document ids: it is found by
+  binary search, counted without reading the column, and intersected with
+  other clauses without a bitmap.
+- A sort by the leading keys, in the same directions, reads only the first
+  hits of the segment. Declare the key in the direction you sort by most:
+  `desc` for newest-first. Keys that the query holds to one value are
+  skipped: under `tenant_i` then `timestamp_dt` descending, a query for one
+  tenant sorted newest-first reads that tenant's first hits. Requests place
+  documents without a value last, so a `missing: first` key serves range
+  filters but not sorts.
 - Column zones, postings and points leaves are tighter, so other filters and
   sorts on the keys prune more and the index is smaller.
 

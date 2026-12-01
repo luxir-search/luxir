@@ -166,6 +166,11 @@ inline bool disableFieldSortPruning =
 // query-driven ladder.
 inline bool disableFieldSortBestFirst =
     std::getenv("LUXIR_DISABLE_FIELD_SORT_BEST_FIRST") != nullptr;
+// A/B baseline for field sorts over a segment whose docs are already in the
+// sort's order (SegmentInfo.index_sort). Default false means such a segment
+// is collected front to back and left once it can add nothing more.
+inline bool disableFieldSortIndexOrder =
+    std::getenv("LUXIR_DISABLE_FIELD_SORT_INDEX_ORDER") != nullptr;
 // Test-only: bypass the driver's phase economics (cost gate and progress
 // checkpoints) and the whole-membership build floor, so small corpora (too
 // few leaves to ever pass them) still drive the bound-order phase.

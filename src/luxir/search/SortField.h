@@ -187,6 +187,47 @@ struct SortPlan {
     std::vector<SortClause> clauses;
     bool useFieldSort = false;
     bool rankNeedsScores = true;
+
+    // Whether the matches of a request in a segment whose docs are in
+    // `order` (its index sort) arrive in this plan's order, ties by docid
+    // included, so the first hits in docid order are the best. Leading keys
+    // of the order that `pinned` says every match holds at one value do not
+    // order the matches and are skipped (one tenant's docs under a
+    // tenant-then-time order are in time order). After them every clause must
+    // be a plain column sort on the order's key at the same place, in the
+    // same direction and with docs without a value at the same end. Every key
+    // involved must be a numeric column that is single-valued in the segment.
+    template <typename Pinned>
+    bool followsIndexSort(const IndexSortSpec& order, PostingsReader& segment, Pinned&& pinned) const {
+        if (!useFieldSort || clauses.empty()) return false;
+        auto singleValued = [&](const std::string& field) {
+            const auto* info = segment.fieldInfo(field);
+            return info == nullptr || (FieldType::isNumericColumn(info->type) && !info->endValueRanks());
+        };
+        auto column = [&](size_t i) -> const SortField* {
+            return clauses[i].getKind() == SortClause::COLUMN ? &clauses[i].getSortField() : nullptr;
+        };
+        const SortField* first = column(0);
+        if (first == nullptr) return false;
+        size_t start = 0;
+        while (start < order.keys.size() && order.keys[start].field != first->getFieldName()) {
+            const IndexSortKey& key = order.keys[start];
+            if (key.order == IndexSortKey::Order::HILBERT || !singleValued(key.field) || !pinned(key.field)) return false;
+            start++;
+        }
+        if (clauses.size() > order.keys.size() - start) return false;
+        for (size_t i = 0; i < clauses.size(); i++) {
+            const SortField* field = column(i);
+            if (field == nullptr) return false;
+            const IndexSortKey& key = order.keys[start + i];
+            if (key.order == IndexSortKey::Order::HILBERT || key.field != field->getFieldName()) return false;
+            if ((key.order == IndexSortKey::Order::DESC) != field->isReversed()) return false;
+            if (key.missingFirst != (field->getMissingValue() == FieldComparator::MISSING_FIRST)) return false;
+            if (!FieldType::isNumericColumn(const_cast<FieldType&>(field->getFieldType()).type())) return false;
+            if (!singleValued(key.field)) return false;
+        }
+        return true;
+    }
 };
 
 } // namespace luxir

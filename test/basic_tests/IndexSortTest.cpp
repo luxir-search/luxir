@@ -25,6 +25,10 @@
 #include "luxir/index/MergeCostModel.h"
 #include "luxir/index/SegmentMerger.h"
 #include "luxir/index/SortedKeyRuns.h"
+#include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/reader/SkipStats.h"
+#include "luxir/search/FilterCache.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/server/Collection.h"
@@ -780,6 +784,133 @@ TEST(IndexSortHilbertTest, keyVisitsEveryCellThroughNeighbors) {
   }
   // The packed-point overload orders by position, not by the sign bits.
   EXPECT_LT(geo::hilbertKey(geo::encodePoint(-80, -170)), geo::hilbertKey(geo::encodePoint(-80, 170)));
+}
+
+// A range on the leading key of a sorted segment runs as a docid window, and
+// a field sort the segment's order already satisfies stops at the first hits.
+// Both must answer exactly like the ordinary arms, on sorted and unsorted
+// segments mixed, with missing values at either end and with deletes.
+TEST_F(IndexSortTest, sortedSegmentRoutesAnswerLikeTheOrdinaryOnes) {
+  // Requests place docs without a value last, so a missing-first index sort
+  // serves windows but no sort.
+  struct Variant { const char* name; const char* spec; const char* sort; const char* reverse; bool servesSort; };
+  const Variant variants[] = {
+      {"isort_route_asc", R"j("index_sort":{"keys":[{"field":"ts_i"},{"field":"r_i","order":"desc"}]})j",
+       R"j(["ts_i","r_i desc"])j", R"j(["ts_i desc"])j", true},
+      {"isort_route_desc", R"j("index_sort":{"keys":[{"field":"ts_i","order":"desc"}]})j",
+       R"j(["ts_i desc"])j", R"j(["ts_i"])j", true},
+      {"isort_route_first", R"j("index_sort":{"keys":[{"field":"ts_i","missing":"first"}]})j",
+       R"j(["ts_i"])j", R"j(["ts_i desc"])j", false},
+  };
+  bool savedStats = SkipStats::enabled;
+  auto restore = scope_guard([&] {
+    SkipStats::enabled = savedStats;
+    NumericPredicateQuery::disableSortedWindow = false;
+    disableFieldSortIndexOrder = false;
+  });
+  for (const Variant& variant : variants) {
+    SCOPED_TRACE(variant.name);
+    auto helper = collection(variant.name, variant.spec);
+    // Every request plans its own scorers: no filter of an earlier request
+    // or of the other route answers for it.
+    helper->getIndexWriter()->snapshots.readers.filterCache =
+        std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+    int next = 0;
+    auto ingest = [&](int count, bool inOrder) {
+      std::vector<Doc> batch;
+      for (int n = 0; n < count; n++) batch.push_back(randomDoc(rng, next++));
+      if (inOrder) {
+        // A flush whose arrival order is the index sort: recorded as sorted.
+        bool descending = std::string_view(variant.name) == "isort_route_desc";
+        bool missingFirst = std::string_view(variant.name) == "isort_route_first";
+        for (int n = 0; n < count; n++) {
+          auto& doc = batch[(size_t)n];
+          std::erase_if(doc, [](const auto& field) { return field.name == "ts_i" || field.name == "r_i"; });
+          doc.push_back({"r_i", (int64_t)42});
+          // Three docs without the key at the end they belong to.
+          if (missingFirst ? n < 3 : n >= count - 3) continue;
+          doc.push_back({"ts_i", (int64_t)(descending ? (count - n) / 4 : n / 4)});
+        }
+      }
+      ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    };
+    std::vector<std::string> requests;
+    for (const char* range : {"ts_i:[0 TO 9]", "ts_i:[-10 TO 29]", "ts_i:{3 TO 7}", "ts_i:[7 TO 7]", "ts_i:<=-3",
+                              "ts_i:>25", "ts_i:[100 TO 200]", "ts_i:[-50 TO -20]", "ts_i:[5 TO 4]"}) {
+      std::string quoted;
+      (void)glz::write_json(std::string(range), quoted);
+      std::string term;
+      (void)glz::write_json(std::string("body_t:w3 AND ") + range, term);
+      requests.push_back(R"j({"query":)j" + quoted + R"j(,"limit":0,"count_limit":-1})j");
+      requests.push_back(R"j({"query":)j" + quoted + R"j(,"sort":"seq_i","limit":-1,"count_limit":-1,"fields":["id"]})j");
+      requests.push_back(R"j({"query":)j" + term + R"j(,"sort":["score desc","seq_i"],"limit":-1,"count_limit":-1,)j"
+                         R"j("get_scores":true,"fields":["id"]})j");
+      requests.push_back(R"j({"query":)j" + quoted + R"j(,"limit":0,"count_limit":-1,"ops":{"n":"sum(r_i)",)j"
+                         R"j("cat":{"field_facet":{"field":"cat_s","limit":-1}}}})j");
+    }
+    // A sort by the second key under a query that holds the first to one
+    // value follows the index order too.
+    if (std::string_view(variant.name) == "isort_route_asc") {
+      for (const char* query : {R"j("ts_i:[7 TO 7]")j", R"j("ts_i:7 AND body_t:w1")j", R"j("ts_i:[6 TO 7]")j"}) {
+        requests.push_back(R"j({"query":)j" + std::string(query)
+                           + R"j(,"sort":["r_i desc"],"limit":6,"fields":["id","ts_i","r_i"]})j");
+      }
+    }
+    // Pruned lists: no exact count, so the pages alone must agree.
+    for (const char* sort : {variant.sort, variant.reverse}) {
+      for (const char* query : {R"j({"all":true})j", R"j("body_t:w3")j", R"j("ts_i:[0 TO 9] AND body_t:w1")j"}) {
+        for (const char* page : {R"j("limit":5)j", R"j("limit":7,"offset":11)j", R"j("limit":3,"get_scores":true)j"}) {
+          requests.push_back(R"j({"query":)j" + std::string(query) + R"j(,"sort":)j" + sort + "," + page
+                             + R"j(,"fields":["id","ts_i","r_i"]})j");
+        }
+      }
+    }
+    auto docsOnly = [&](const std::string& body) {
+      std::string out;
+      for (Json& line : lines(variant.name, body)) {
+        canonicalize(line);
+        // An estimated total differs by route; an exact one is compared.
+        if (body.find("count_limit") == std::string::npos) line.get<Json::object_t>().erase("found");
+        out += glz::write_json(line).value_or("") + "\n";
+      }
+      return out;
+    };
+    auto compare = [&](const std::string& phase, bool expectRoutes) {
+      SkipStats::enabled = true;
+      SkipStats::reset();
+      std::vector<std::string> fast;
+      for (const auto& body : requests) fast.push_back(docsOnly(body));
+      int64_t windows = SkipStats::numericPredicateSortedWindows;
+      int64_t ordered = SkipStats::fieldSortIndexOrderSegments;
+      NumericPredicateQuery::disableSortedWindow = true;
+      disableFieldSortIndexOrder = true;
+      SkipStats::reset();
+      for (size_t i = 0; i < requests.size(); i++) {
+        EXPECT_EQ(docsOnly(requests[i]), fast[i]) << phase << ": " << requests[i];
+      }
+      EXPECT_EQ(0, SkipStats::numericPredicateSortedWindows);
+      EXPECT_EQ(0, SkipStats::fieldSortIndexOrderSegments);
+      NumericPredicateQuery::disableSortedWindow = false;
+      disableFieldSortIndexOrder = false;
+      SkipStats::enabled = savedStats;
+      EXPECT_EQ(expectRoutes, windows > 0) << phase;
+      EXPECT_EQ(expectRoutes && variant.servesSort, ordered > 0) << phase;
+    };
+    ingest(200, false);
+    ingest(150, false);
+    compare("unsorted segments", false);
+    ingest(40, true);
+    compare("one sorted flush", true);
+    std::vector<std::string> ids;
+    for (int n = 0; n < 30; n++) ids.push_back("d" + std::to_string(rng.rint(next)));
+    ASSERT_TRUE(helper->deleteByIds(ids, UpdateMessage::COMMIT).success);
+    forceMerge(*helper);
+    compare("merged", true);
+    for (int n = 0; n < 30; n++) ids.push_back("d" + std::to_string(rng.rint(next)));
+    ASSERT_TRUE(helper->deleteByIds(ids, UpdateMessage::COMMIT).success);
+    ingest(60, false);
+    compare("merged with deletes plus a segment", true);
+  }
 }
 
 // A flushed segment is recorded as sorted exactly when its arrival order
