@@ -547,6 +547,19 @@ sibling metrics that use exactly the same sketches share them too: `p50`,
 allocations count against the request memory limit. `percentile_rank` uses
 two counters and is exact regardless of the number of values.
 
+Sibling metrics over the same documents whose inputs are bare numeric
+columns, or `sum(count(field))` of one, read each column they share in one
+pass: `sum(count(x))`, `min(x)`, `max(x)`, `avg(x)` and `sum(x)` walk `x`
+once instead of five times. Metrics a segment's stored column summary can
+answer on its own, such as `min` and `max` over every document, still take
+that shortcut first, and over a filtered domain a block of 512 values wholly
+inside it is read from its summary by the metrics that can use one and decoded
+once for the others. This applies at the request root, under a document
+list (with or without a query or filters), to metrics with the same `domain`,
+and under query facets. Below field and range facets each metric keeps its own
+pass, since those facets can fold metrics into their counting pass. Results
+and failures stay per metric.
+
 ## Nested facets
 
 Facets can contain other facets. Each sub-facet

@@ -29,8 +29,17 @@ std::string filtered(const std::string& ops, std::string_view query = "passenger
   return "{\"ops\":{\"q\":{\"top_docs\":{\"limit\":0,\"query\":\"" + std::string(query) + "\",\"ops\":" + ops + "}}}}";
 }
 
-std::array<std::string, 10> cases(int64_t docsPerSegment) {
+// The four column metrics of a stats aggregation, without its value count.
+std::string metrics(std::string_view field) {
+  std::string f(field);
+  return "{\"lo\":\"min(" + f + ")\",\"hi\":\"max(" + f + ")\",\"mean\":\"avg(" + f
+      + ")\",\"total\":\"sum(" + f + ")\"}";
+}
+
+std::array<std::string, 15> cases(int64_t docsPerSegment) {
   std::string intMetrics = R"json({"lo":"min(passengers_i)","hi":"max(passengers_i)","mean":"avg(passengers_i)","total":"sum(passengers_i)"})json";
+  // About 4% of the docs.
+  std::string_view selective = "passengers_i:1 AND vendor_i:[1 TO 2]";
   // A contiguous range in every segment with partial leaves at both ends.
   auto range = "sequence_i:[" + std::to_string(docsPerSegment / 4 + 3) + " TO "
       + std::to_string(3 * docsPerSegment / 4 + 1) + "]";
@@ -48,6 +57,12 @@ std::array<std::string, 10> cases(int64_t docsPerSegment) {
         "\"mean\":\"avg(fare_d)\",\"total\":\"sum(fare_d)\"}}",
     "{\"ops\":" + intMetrics + "}",
     filtered(intMetrics, range),
+    // Sibling metrics sharing one column walk over filtered domains.
+    filtered(metrics("fare_d")),
+    filtered(stats("fare_d"), selective),
+    filtered(metrics("fare_d"), selective),
+    filtered(stats("passengers_i")),
+    filtered(stats("passengers_i"), range),
   }};
 }
 
@@ -167,5 +182,12 @@ LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, range_metrics_int, 9);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, range_metrics_int_walk, 9, true);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_metrics_int, 8, false, true);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_metrics_int_walk, 8, true, true);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, filtered_metrics, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, selective_stats, 11);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, selective_metrics, 12);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, filtered_stats_int, 13);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, range_stats_int, 14);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_stats, 0, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_metrics_dense, 6, false, true);
 
 } // namespace
