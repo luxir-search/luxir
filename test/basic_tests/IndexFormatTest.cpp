@@ -229,6 +229,14 @@ void storeInt(std::string& bytes, size_t at, int32_t value) {
   std::memcpy(bytes.data() + at, &value, sizeof(value));
 }
 
+void installNextManifest(Directory& dir, api::IndexInfo& info) {
+  ++info.index_gen;
+  std::vector<std::byte> bytes;
+  ASSERT_TRUE(api::encode(info, bytes));
+  Manifest::write(dir, info.index_gen, bytes, info.writer_epoch);
+  IncarnationState::install(dir, Manifest::tip(info.index_gen, info.writer_epoch));
+}
+
 // Rehashes a deliberately changed catalog, so its decoder rather than the hash check sees it.
 void rehashCatalog(std::string_view file, api::CatalogRange& range) {
   if (range.offset <= file.size()) range.xxh3 = XXH3_64bits(file.data() + range.offset, file.size() - range.offset);
@@ -650,15 +658,44 @@ TEST_F(IndexFormatTest, manifestLiveCountAndSizeAreCheckedAtOpen) {
     }
     expectCorrupt([&] { IndexReader reader(copy); }, live, "differs from the manifest's");
   }
+  IndexReader previous(dir);
   for (int32_t count : {-1, 2}) {
     segment.live_docs = count;
     root.info.segments = std::span(&segment, 1);
-    root.info.index_gen++;
-    std::vector<std::byte> bytes;
-    ASSERT_TRUE(api::encode(root.info, bytes));
-    Manifest::write(dir, root.info.index_gen, bytes, root->writer_epoch);
-    IncarnationState::install(dir, Manifest::tip(root->index_gen, root->writer_epoch));
-    expectCorrupt([&] { IndexReader reader(dir); }, name, std::format("manifest records {} live of 2 rows", count));
+    installNextManifest(dir, root.info);
+    expectCorrupt([&] { IndexReader reader(dir, &previous); }, name, std::format("manifest records {} live of 2 rows", count));
+  }
+}
+
+TEST_F(IndexFormatTest, reopenRequiresLiveDescriptorBeforePublishing) {
+  LuxirNode node;
+  CollectionHelper ch(node);
+  ASSERT_TRUE(ch.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(ch.deleteById("a", UpdateMessage::COMMIT).success);
+  auto writer = ch.getIndexWriter();
+  writer->close();
+  auto& dir = writer->dir;
+  auto root = readDurableIndexInfo(dir);
+  ASSERT_EQ(1u, root->segments.size());
+  auto segment = root->segments.front();
+  auto original = segment.files;
+  auto name = Postings::getLiveDocsFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch),
+                                            segment.live_gen, segment.live_epoch);
+  root.info.segments = std::span(&segment, 1);
+  for (std::string_view fault : {"missing", "zero-sized", "duplicate"}) {
+    SCOPED_TRACE(fault);
+    std::vector<api::FileDescriptor> files(original.begin(), original.end());
+    auto it = std::ranges::find(files, name, &api::FileDescriptor::name);
+    ASSERT_NE(files.end(), it);
+    if (fault == "missing") files.erase(it);
+    else if (fault == "zero-sized") it->size = 0;
+    else files.push_back(*it);
+    segment.files = files;
+    installNextManifest(dir, root.info);
+    CommitSnapshotRegistry registry(dir);
+    expectCorrupt([&] { IndexWriter reopened(registry); }, name, "live docs descriptor");
+    EXPECT_EQ(nullptr, registry.snapshot());
+    expectCorrupt([&] { IndexReader reader(dir); }, name, "live docs descriptor");
   }
 }
 

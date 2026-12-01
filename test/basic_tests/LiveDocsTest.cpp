@@ -13,6 +13,7 @@
 
 #include "luxir/index/IndexWriter.h"
 #include "luxir/index/LiveDocsWriter.h"
+#include "luxir/reader/ReaderErrors.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/LiveDocsMemory.h"
 #include "luxir/server/LuxirNode.h"
@@ -79,7 +80,7 @@ std::set<int> range(int from, int to) {
   return ids;
 }
 
-void writeRaw(Directory& dir, uint64_t kind, int32_t maxDoc, int32_t numLive, std::span<const uint32_t> ids) {
+uint64_t writeRaw(Directory& dir, uint64_t kind, int32_t maxDoc, int32_t numLive, std::span<const uint32_t> ids) {
   auto file = dir.createFile(Postings::getLiveDocsFileName(Postings::segmentKey(1, 1), 1, 1));
   OutputStream out(file.get());
   out.writeBytes(Postings::LUXIR_HEADER);
@@ -89,6 +90,7 @@ void writeRaw(Directory& dir, uint64_t kind, int32_t maxDoc, int32_t numLive, st
   out.write(ids.data(), ids.size_bytes());
   out.close();
   dir.finishFile(*file);
+  return file->size();
 }
 
 std::string rawBytes(Directory& dir) {
@@ -114,7 +116,7 @@ TEST_F(LiveDocsTest, writerPicksSmallerKindAndReaderRestoresBits) {
 
     auto before = liveDocsMemory.sparseRoots.bytes.load();
     auto views = liveDocsMemory.views.bytes.load();
-    auto live = LiveDocs::create(dir, 1, 1, 1, 1, 100, false);
+    auto live = LiveDocs::create(dir, 1, 1, 1, 1, 100, 100 - deletes, expected, false);
     ASSERT_NE(nullptr, live);
     // A sparse file is expanded into a heap bitmap with its own counter; child
     // live views keep theirs.
@@ -134,13 +136,14 @@ TEST_F(LiveDocsTest, sparseRoundTripWhenMaxDocFillsWholeWords) {
   RAMFixedBitSet bits(256, true);
   bits.clear(0);
   bits.clear(255);
-  EXPECT_EQ(24u + 8, LiveDocsWriter::writeLiveDocs(dir, 1, 1, 1, 1, bits, 256, 254));
+  auto size = LiveDocsWriter::writeLiveDocs(dir, 1, 1, 1, 1, bits, 256, 254);
+  EXPECT_EQ(24u + 8, size);
   // Pins the SPARSE bytes, which the format reference index (one small segment
   // delete, written DENSE) does not cover.
   RAMDir expected;
   writeRaw(expected, LiveDocsWriter::SPARSE, 256, 254, std::vector<uint32_t>{0, 255});
   EXPECT_EQ(rawBytes(expected), rawBytes(dir));
-  auto live = LiveDocs::create(dir, 1, 1, 1, 1, 256, false);
+  auto live = LiveDocs::create(dir, 1, 1, 1, 1, 256, 254, size, false);
   EXPECT_EQ(254, live->numLive());
   for (int32_t doc = 0; doc < 256; doc++) EXPECT_EQ(doc != 0 && doc != 255, live->bitset().get(doc)) << doc;
 }
@@ -157,11 +160,20 @@ TEST_F(LiveDocsTest, writerRejectsBitsTheHeaderWouldMisstate) {
   EXPECT_THROW(LiveDocsWriter::writeLiveDocs(dir, 1, 1, 1, 1, bits, 100, 99), std::logic_error);
 }
 
+TEST_F(LiveDocsTest, createRejectsRecordedLiveCountMismatch) {
+  RAMDir dir;
+  RAMFixedBitSet bits(100, true);
+  bits.clear(5);
+  bits.clear(6);
+  auto size = LiveDocsWriter::writeLiveDocs(dir, 1, 1, 1, 1, bits, 100, 98);
+  EXPECT_THROW(LiveDocs::create(dir, 1, 1, 1, 1, 100, 97, size, false), SegmentCorruptError);
+}
+
 TEST_F(LiveDocsTest, corruptSparseFilesThrow) {
   auto load = [](uint64_t kind, int32_t maxDoc, int32_t numLive, std::vector<uint32_t> ids) {
     RAMDir dir;
-    writeRaw(dir, kind, maxDoc, numLive, ids);
-    return LiveDocs::create(dir, 1, 1, 1, 1, 100, false);
+    auto size = writeRaw(dir, kind, maxDoc, numLive, ids);
+    return LiveDocs::create(dir, 1, 1, 1, 1, 100, numLive, size, false);
   };
   EXPECT_EQ(97, load(LiveDocsWriter::SPARSE, 100, 97, {3, 50, 99})->numLive());
   EXPECT_THROW(load(LiveDocsWriter::SPARSE, 100, 98, {50, 3}), std::runtime_error);   // unsorted

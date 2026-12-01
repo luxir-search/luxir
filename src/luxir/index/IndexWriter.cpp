@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <typeinfo>
+#include <utility>
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <oneapi/tbb/parallel_for.h>
@@ -180,8 +181,6 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     incarnation = indexInfo.incarnation;
     lastSegId = indexInfo.last_seg_id;
     lastCommitTime = indexInfo.commit_time;
-    lastSnapshot.store(snapshots.resolve(manifest.bytes));
-    snapshots.publish(lastSnapshot.load());
     indexGen = indexInfo.index_gen;
     coreGen = indexInfo.core_gen;
     schemaGen_ = indexInfo.schema->version.generation();
@@ -203,19 +202,13 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       assert(success); // should be no repeated segments
       auto& seg = *iter->second;
       seg.liveGen = seg.publishedLiveGen = seg.initialLiveGen = segment.live_gen;
-      seg.liveEpoch = seg.initialLiveEpoch = segment.live_epoch;
+      seg.initialLiveEpoch = segment.live_epoch;
       seg.minVersion = segment.min_version;
       seg.maxVersion = segment.max_version;
       seg.liveDocs = segment.live_docs;
       seg.mergeRows = segment.merge_rows.value_or(segment.max_doc);
       seg.schema = SchemaBinding(segment.schema);
-      auto liveFileName = seg.liveGen ? Postings::getLiveDocsFileName(
-          Postings::segmentKey(seg.segId, seg.creatorEpoch), seg.liveGen, seg.liveEpoch) : std::string();
-      for (const auto& file : segment.files) {
-        FileDescriptor descriptor{std::string(file.name), file.size, file.xxh3};
-        if (file.name == liveFileName) seg.liveFile = std::move(descriptor);
-        else seg.baseFiles.push_back(std::move(descriptor));
-      }
+      seg.liveFile = SegmentLive::splitFiles(segment, seg.baseFiles);
       seg.catalog = catalogRangeFromManifest(segment.catalog);
       seg.firstCommitTime = segment.commit_time;  // firstCommitTime is stored in the segment meta.
       seg.lastCommitTime = indexInfo.commit_time; // not stored in the segment meta, so use index meta.
@@ -236,6 +229,8 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     for (const auto& aux : indexInfo.aux_indexes) {
       currentAuxIndexes_.push_back(fromWire(aux));
     }
+    lastSnapshot.store(snapshots.resolve(manifest.bytes));
+    snapshots.publish(lastSnapshot.load());
   }
   if (!manifest.bytes) {
     api::IndexInfo initial;
@@ -2368,13 +2363,14 @@ const Segment* IndexWriter::publishedSegment(const SegInfo& seg, std::shared_ptr
   return segment != nullptr && segment->maxDoc() == seg.maxDoc ? segment : nullptr;
 }
 
-std::shared_ptr<LiveDocs> IndexWriter::loadLiveDocs(const SegInfo& seg, uint64_t gen, uint64_t epoch) {
+std::shared_ptr<LiveDocs> IndexWriter::loadLiveDocs(const SegInfo& seg, const SegInfo::LiveRecord& live) {
   std::shared_ptr<IndexReader> reader;
   const auto* published = publishedSegment(seg, reader);
-  if (published != nullptr && published->segInfo.live_gen == gen) {
-    if (auto live = published->liveDocsShared()) return live;
+  if (published != nullptr && published->segInfo.live_gen == live.gen) {
+    if (auto docs = published->liveDocsShared()) return docs;
   }
-  return LiveDocs::create(dir, seg.segId, seg.creatorEpoch, gen, epoch, seg.maxDoc, false, false);
+  return LiveDocs::create(dir, seg.segId, seg.creatorEpoch, live.gen, seg.liveEpochFor(live.gen, writerEpoch),
+                          seg.maxDoc, live.numLive, live.size, false, false);
 }
 
 void IndexWriter::seedActiveVectorOverlayNamesFromManifestLocked() {
@@ -2840,7 +2836,7 @@ uint64_t IndexWriter::writeIndexInfoFile(std::span<SegInfo*> segs, CommitInfo& c
     auto& wire = segments[i];
     wire.seg_id = seg.segId;
     wire.creator_epoch = seg.creatorEpoch;
-    wire.live_epoch = seg.liveEpoch;
+    wire.live_epoch = seg.liveEpochFor(seg.liveGen, writerEpoch);
     wire.max_doc = seg.maxDoc;
     if (seg.mergeRows != seg.maxDoc) wire.merge_rows = seg.mergeRows;
     wire.live_gen = seg.liveGen;
@@ -2910,6 +2906,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
   };
   std::vector<SegInfo*> segs;
   MergeSourceSet policySources;
+  std::vector<SegInfo::LiveRecord> covered;
   std::vector<uint64_t> sourceSegIds;
   bool clientOrigin = msg.forcedBy != nullptr;
   int32_t mergeLevel = -1;  // the policy level of a policy merge, for the mergeStart signal
@@ -3098,12 +3095,17 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       segs.swap(admitted);
       if (segs.size() < 2 && !allowSingleSourceRewrite) segs.clear();
 
+      std::sort(segs.begin(), segs.end(), [](const SegInfo* a, const SegInfo* b) {
+        return a->segId < b->segId;
+      });
+      covered.reserve(segs.size());
       // Selection must be complete before changing segment state.  Marking an
       // unselected candidate would permanently block its deletion.
       for (auto* seg : segs) {
         INDEX_DEBUG("mergeSegmentsBody: will merge {}", *seg);
+        covered.push_back(seg->liveRecord());
         seg->merging = true;
-        seg->mergedLiveGen = seg->liveGen;
+        seg->mergedLiveGen = (int64_t)covered.back().gen;
         markedSegmentCount++;
       }
     }
@@ -3125,13 +3127,6 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       try {
         luxir::Signal::emit("mergeStart", (void*)(int64_t)mergeLevel, (void*)segs.size());
 
-    phase = "sort_sources";
-    // Sort the list of segments by the segId.
-    // Some tests rely on not reordering segments.
-    std::sort(segs.begin(), segs.end(), [](const SegInfo* a, const SegInfo* b) {
-      return a->segId < b->segId;
-    });
-
     phase = "open_source_readers";
     // Pin the source cores for the merge.
     std::vector<std::shared_ptr<SegmentCore>> sourceCores;
@@ -3147,13 +3142,14 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     liveDocsVec.reserve(segs.size());
     liveDocsPtrs.reserve(segs.size());
 
-    for (auto segInfo : segs) {
-      if (segInfo->mergedLiveGen > 0) {
+    for (size_t i = 0; i < segs.size(); i++) {
+      auto* segInfo = segs[i];
+      if (covered[i].gen > 0) {
         // Load liveDocs for this segment
-        auto liveDocs = loadLiveDocs(*segInfo, segInfo->mergedLiveGen, segInfo->liveEpochFor(segInfo->mergedLiveGen, writerEpoch));
+        auto liveDocs = loadLiveDocs(*segInfo, covered[i]);
         if (!liveDocs) {
           throw std::runtime_error("Failed to load liveDocs for segment " + std::to_string(segInfo->segId) +
-                                   " gen=" + std::to_string(segInfo->mergedLiveGen));
+                                   " gen=" + std::to_string(covered[i].gen));
         }
         liveDocsVec.push_back(liveDocs);
         liveDocsPtrs.push_back(liveDocs.get());
@@ -3197,20 +3193,17 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       if (pwriter.idRange) newSegInfo->idRange.store(std::make_shared<const IdRange>(std::move(*pwriter.idRange)));
       if (pwriter.idDictionaryBlocks) newSegInfo->idDictionaryBlocks.store(*pwriter.idDictionaryBlocks);
 
-      std::vector<uint64_t> coveredGens;
-      coveredGens.reserve(segs.size());
-      for (auto* seg : segs) coveredGens.push_back(seg->mergedLiveGen);
       auto diffGuard = indexRamBudget->forceAcquire(0);
       std::unique_ptr<screaming::RAMFixedBitSet> outputLiveBits;
       boost::unordered_flat_set<std::string> attemptedOverlays, matchedSelectors;
       for (;;) {
         prepareMergedVectorOverlays(*newSegInfo, attemptedOverlays, matchedSelectors, phase);
-        std::vector<uint64_t> currentGens;
-        currentGens.reserve(segs.size());
+        std::vector<SegInfo::LiveRecord> currentLive;
+        currentLive.reserve(segs.size());
         {
           const std::lock_guard<std::mutex> lock(indexMutex);
           for (auto* seg : segs) {
-            currentGens.push_back(seg->liveGen);
+            currentLive.push_back(seg->liveRecord());
             // Pin the generation until it has been loaded outside the lock.
             seg->mergeDiffLiveGen = seg->liveGen;
           }
@@ -3218,12 +3211,12 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         phase = "merge_live_docs_diff";
         bool changed = false;
         for (size_t i = 0; i < segs.size(); i++) {
-          if (currentGens[i] == coveredGens[i]) continue;
+          if (currentLive[i].gen == covered[i].gen) continue;
           auto* seg = segs[i];
           // Rescan from the merged generation on every retry. Clearing an
           // already-clear output bit is a no-op, so only the generation the
           // diff covered needs to be remembered.
-          auto current = loadLiveDocs(*seg, currentGens[i], seg->liveEpochFor(currentGens[i], writerEpoch));
+          auto current = loadLiveDocs(*seg, currentLive[i]);
           const auto* merged = liveDocsVec[i] ? &liveDocsVec[i]->bitset() : nullptr;
           const auto& now = current->bitset();
           for (int32_t word = 0; word < (int32_t)screaming::FixedBitSet::sizeInWords(seg->maxDoc); word++) {
@@ -3244,7 +3237,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
               changed = true;
             }
           }
-          coveredGens[i] = currentGens[i];
+          covered[i] = currentLive[i];
         }
         if (changed) {
           // Each retry writes a new immutable bitmap for this private output.
@@ -3264,7 +3257,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         const std::lock_guard<std::mutex> lock(indexMutex);
         bool retry = false;
         for (size_t i = 0; i < segs.size(); i++) {
-          if (segs[i]->liveGen != coveredGens[i]) retry = true;
+          if (segs[i]->liveGen != covered[i].gen) retry = true;
         }
         // Atomic with the swap: an output swapped from here on is covered, and
         // one swapped before a commit's capture is in that commit's segments.
@@ -3295,7 +3288,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         phase = "publish_swap";
         for (size_t i = 0; i < segs.size(); i++) {
           auto* segInfo = segs[i];
-          segInfo->mergedLiveGen = coveredGens[i];
+          segInfo->mergedLiveGen = (int64_t)covered[i].gen;
           segInfo->mergeDiffLiveGen = -1;
           segInfo->merging = false; // mark as no longer merging so it can be removed.
           segInfo->mergedIntoSegId = newSegInfo->segId; // mark the segment as merged into the new segment
@@ -3960,7 +3953,7 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
   // Load existing LiveDocs if they exist: the published reader's when it
   // holds this generation
   std::shared_ptr<LiveDocs> existingLiveDocs;
-  if (seg.liveGen > 0) existingLiveDocs = loadLiveDocs(seg, seg.liveGen, seg.liveEpoch);
+  if (seg.liveGen > 0) existingLiveDocs = loadLiveDocs(seg, seg.liveRecord());
 
   // The new generation's bits: copied from the existing liveDocs at the first
   // delete, or before chunk tasks start so they only clear bits.
@@ -4072,25 +4065,29 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
     auto newLiveGen = seg.liveGen + 1;
     numLiveDocs -= deleted;
 
-    std::string oldLiveFile = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), seg.liveGen, seg.liveEpoch);
-    std::vector<FileDescriptor> descriptors;
-    liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(dir, seg.segId, seg.creatorEpoch, newLiveGen, writerEpoch,
-                                                        *liveBits, maxDocId, numLiveDocs, seg.unsyncedFiles, &descriptors);
-    // The superseded generation needs no sync: it is published or never will be.
-    std::erase(seg.unsyncedFiles, oldLiveFile);
+    auto newLiveFile = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), newLiveGen, writerEpoch);
+    std::optional<FileDescriptor> oldLiveFile;
+    try {
+      std::vector<FileDescriptor> descriptors;
+      liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(dir, seg.segId, seg.creatorEpoch, newLiveGen, writerEpoch,
+                                                           *liveBits, maxDocId, numLiveDocs, seg.unsyncedFiles, &descriptors);
+      Signal::emit("liveDocsInstall", this);
+      INDEX_DEBUG("Applied {} new deletes to segment {} (new delete generation: {}, total live docs: {})",
+                  deleted, seg.name(), newLiveGen, numLiveDocs);
 
-    INDEX_DEBUG("Applied {} new deletes to segment {} (new delete generation: {}, total live docs: {})",
-                deleted, seg.name(), newLiveGen, numLiveDocs);
-
-    {
       const std::lock_guard<std::mutex> lock(indexMutex);
-      seg.liveFile = std::move(descriptors.front());
-      seg.liveDocs = numLiveDocs;
       assert(seg.liveGen + 1 == newLiveGen);
       if (seg.liveGen > 0) seg.obsoleteLiveGens.push_back(seg.liveGen);
+      oldLiveFile = std::exchange(seg.liveFile, std::move(descriptors.front()));
+      seg.liveDocs = numLiveDocs;
       seg.liveGen = newLiveGen;
-      seg.liveEpoch = writerEpoch;
+    } catch (...) {
+      // A retry uses the same generation and must be able to create its file.
+      try { dir.deleteFile(newLiveFile); } catch (...) {}
+      std::erase(seg.unsyncedFiles, newLiveFile);
+      throw;
     }
+    if (oldLiveFile) std::erase(seg.unsyncedFiles, oldLiveFile->name);
   }
   return lookups.load(std::memory_order_relaxed);
 }

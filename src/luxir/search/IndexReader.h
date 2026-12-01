@@ -6,6 +6,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,16 +57,16 @@ public:
   LiveDocs(std::unique_ptr<uint64_t[]> words, int32_t maxDoc, int32_t numLive, LiveDocsMemory::Counter& counter);
   ~LiveDocs();
 
-  // Decodes the live docs file `name` of `segment`, `size` bytes long. Bytes
-  // that fail validation, or a live count other than `numLive` when it is not
-  // negative, throw SegmentCorruptError.
+  // Decodes the live docs file `name` of `segment`, `size` bytes long. Invalid
+  // bytes or a live count other than `numLive` throw SegmentCorruptError.
   static std::shared_ptr<LiveDocs> decode(std::shared_ptr<InputFile> file, uint64_t size, std::string_view name,
                                           std::string_view segment, int32_t maxDoc, int32_t numLive);
-  // Opens and decodes generation `liveGen` at once, for the writer. Null when
-  // the file is missing and missingFileOK is set.
+  // Opens and decodes generation `liveGen` at once, for the writer. `size`
+  // and `numLive` are what the writer recorded for the generation. Null
+  // when the file is missing and missingFileOK is set.
   static std::shared_ptr<LiveDocs> create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
-                                          uint64_t liveEpoch, int32_t maxDoc, bool missingFileOK = true,
-                                          bool expectSynced = false);
+                                          uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
+                                          bool missingFileOK = true, bool expectSynced = false);
 
   // Field names identify immutable physical columns across ANN overlay replacements.
   // Callers must retain this LiveDocs and alias its shared_ptr to the returned
@@ -143,10 +144,14 @@ public:
     value.getOrCreate([&] { return std::move(decoded); });
   }
 
+  // Validates the manifest's live count and splits the segment's inventory.
+  // Returns the live descriptor, or nullopt for a generation without deletes.
+  static std::optional<FileDescriptor> splitFiles(const api::SegmentInfo& segment,
+                                                  std::vector<FileDescriptor>& baseFiles);
+
   // Opens the file of generation `liveGen`, whose manifest records `size`
-  // bytes (zero when unknown) and `numLive` live rows; a file of another size
-  // is corrupt. Null when the file is missing and missingFileOK is set, so
-  // the caller can reload the manifest.
+  // bytes and `numLive` live rows. A size mismatch is corruption. Null when
+  // the file is missing and missingFileOK is set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentLive> open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
                                            bool missingFileOK, bool expectSynced);
@@ -505,7 +510,7 @@ private:
       CatalogRange catalog;
       int32_t maxDoc;
       std::vector<FileDescriptor> files;
-      std::vector<FileDescriptor> liveDocs;
+      std::optional<FileDescriptor> liveDocs;
       std::vector<std::vector<FileDescriptor>> overlays;
       bool operator==(const SegmentFiles&) const = default;
     };
