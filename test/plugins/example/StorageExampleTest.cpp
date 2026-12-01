@@ -6,6 +6,7 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <set>
 #include <unistd.h>
 
 #include "CountingStorage.h"
@@ -697,19 +698,23 @@ TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   };
   auto* layer = node.collections().storage().find<StrictLayer>();
   ASSERT_NE(nullptr, layer);
-  auto expectReadsNoSize = [&](const std::vector<std::string>& names, uint64_t reads, uint64_t payloadBytes) {
+  // Each open validates the whole file at its recorded size, so the parts pin
+  // the size; a dense bitmap also keeps its body.
+  using Parts = std::set<std::pair<uint64_t, uint64_t>>;
+  constexpr uint64_t header = LiveDocsWriter::HEADER_BYTES;
+  auto expectReadsNoSize = [&](const std::vector<std::string>& names, uint64_t checks, const Parts& parts) {
     ASSERT_EQ(2u, names.size());
     for (const auto& name : names) {
       auto stats = layer->counters->fileStats(name);
-      EXPECT_EQ(reads, stats.acquires) << name;
+      EXPECT_EQ(checks, stats.checks) << name;
       EXPECT_EQ(0u, stats.sizeRequests) << name;
-      EXPECT_EQ(reads * (LiveDocsWriter::HEADER_BYTES + payloadBytes), stats.acquiredBytes) << name;
+      EXPECT_EQ(parts, stats.parts) << name;
     }
   };
   ASSERT_TRUE(h.deleteByIds({"0", "256"}, UpdateMessage::COMMIT).success);
   auto first = liveFiles(1);
   ASSERT_TRUE(h.deleteByIds({"1", "257"}, UpdateMessage::COMMIT).success);
-  expectReadsNoSize(first, 1, 4);
+  expectReadsNoSize(first, 1, {{0, header + 4}});
   auto second = liveFiles(2);
 
   constexpr auto timeout = std::chrono::seconds(10);
@@ -740,8 +745,8 @@ TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   ASSERT_EQ(std::future_status::ready, merge.wait_for(timeout)) << "merge did not finish";
   ASSERT_TRUE(merge.get().success);
   if (HasFatalFailure()) return;
-  expectReadsNoSize(second, 2, 8);
-  expectReadsNoSize(third, 1, 32);
+  expectReadsNoSize(second, 2, {{0, header + 8}});
+  expectReadsNoSize(third, 2, {{0, header + 32}, {header, 32}});
   ASSERT_FALSE(writer->snapshots.readers.indexReader.load());
   auto reader = writer->snapshots.readers.getReader();
   ASSERT_EQ(1u, reader->segments().size());
