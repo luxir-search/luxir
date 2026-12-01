@@ -205,10 +205,10 @@ public:
   // entries) and keep the decision for materialize(). Runs at most once per
   // op, serially, before declareReads() and materialize(); materialize() runs
   // it if nobody did. It builds no context and no weight.
-  virtual void selectSources() {}
+  virtual void selectSources(SourceSelectionTiming) {}
 
-  // Project the op's possible root modes before building weights, after
-  // selectSources(). The default is opaque.
+  // Project logical root modes after selectSources(), including while a
+  // weight is being built. The default is opaque.
   virtual void declareReads(ReadDeclarer& reads) const;
 
   // Initialize the materialized op tree for execution.

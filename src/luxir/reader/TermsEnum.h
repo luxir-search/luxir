@@ -205,7 +205,16 @@ private:
 public:
   // The decoded record, file owners and owners of supplied views must outlive their borrowers.
   [[gnu::always_inline]] TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Exact)
-      : TermsEnum(pool.alloc(TERM_BUFFER_BYTES), reader, fieldInfo) {}
+      : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
+        flags(fieldInfo.flags), currTerm(pool.alloc(TERM_BUFFER_BYTES), 0) {
+    if (!termData) return;
+    numTermBlocks = fieldInfo.termBlockCount();
+    blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
+    blockOffsetMask = LinearPack::mask64(blockOffsetBits);
+    runCount = (int32_t)termData->runs.size();
+    runs = termData->runs.data();
+    selectRun(runs);
+  }
 
   TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : TermsEnum(pool, reader, fieldInfo, Exact{}) {
@@ -530,19 +539,18 @@ public:
 
   PostingsState postingsState() {
     assert(termsIS.ptr() != nullptr);
-    PostingsState state;
-    capturePostings<true>(state);
-    return state;
+    return capturePostings<true>();
   }
 
 protected:
   template<bool BindWhole>
-  [[gnu::always_inline]] void capturePostings(PostingsState& state) {
+  [[gnu::always_inline]] PostingsState capturePostings() {
     assert(ordInBlock >= 0);
     decodePostings();
     decodeStats();
 
     size_t index = (size_t) ordInBlock;
+    PostingsState state;
     state.hasFreqs = FieldType::hasFreqs(flags);
     state.hasPositions = FieldType::hasPositions(flags);
     state.termOrdinal = ord();
@@ -562,7 +570,7 @@ protected:
       state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
       state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
     } else {
-      state.docsEnd = (int64_t) (endOffset - startOffset);
+      state.docsEnd = (int64_t)(endOffset - startOffset);
     }
 
     // A pulsed term (Postings::pulses) has no docs stream; its doc is
@@ -585,14 +593,15 @@ protected:
       state.docIS = runDocs;
       state.docIS.seek(state.docsStart);
     }
-    if constexpr (BindWhole) {
-      if (state.hasPositions && !inlinePosition) {
+    if (state.hasPositions && !inlinePosition) {
+      if constexpr (BindWhole) {
         if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, PartKind::POSITIONS, runPositionsHeld);
         state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
         state.posIS = runPositions;
         state.posIS.seek(state.posStart);
       }
     }
+    return state;
   }
 
   static void skipEncodedImpactFrontier(const char*& p, const char* end) {

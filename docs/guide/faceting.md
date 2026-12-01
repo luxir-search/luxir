@@ -513,6 +513,8 @@ The typing rules:
   different shapes: an unfiltered request adds partial sums of 512-value runs
   read from column metadata, while a filtered one adds the values in
   document order, and segments combine in no fixed order.
+- Floating-point `min` and `max` treat `-0.0` as below `0.0`: when both
+  occur, `min` returns `-0.0` and `max` returns `0.0`, whatever their order.
 - `avg`, `min`, `max`, and `percentile` of a date keep their DATE nature and
   unit (`ms` or `ns`). Date averages and percentiles are doubles in that unit
   and can contain fractional ticks or lose precision for large ns values.

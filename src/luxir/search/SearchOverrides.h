@@ -131,6 +131,8 @@ inline bool disableKeyedInlineBatchesForTests = false;
 inline bool disableOrdinalAggregateBatchesForTests = false;
 // A/B toggle: ordinal batches go straight to HLL instead of exact ordinal storage.
 inline bool disableCardinalityOrdSetsForTests = false;
+// Force forEachIntColBatch to gather its batches with the doc walk.
+inline bool disableColumnBatchWalkForTests = false;
 
 enum class InlineFacetEntryMode {
   AUTO, FORCE_DENSE, FORCE_SPARSE

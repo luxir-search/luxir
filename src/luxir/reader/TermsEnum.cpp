@@ -73,10 +73,10 @@ void TermsEnum::postingsFacts(PostingsFacts& result) {
     positions = runExtent(run->positions, locOfPositionsForTermBlock,
         posOffsets[(size_t) ordInBlock], posOffsets[(size_t) ordInBlock + 1]);
   }
+  // Publish all three only after the capture succeeds.
+  result.state = capturePostings<false>();
   result.docs = docs;
   result.positions = positions;
-  result.state = {};
-  capturePostings<false>(result.state);
 }
 
 void TermsEnum::PostingsFacts::bindDocs(ReadView view) {

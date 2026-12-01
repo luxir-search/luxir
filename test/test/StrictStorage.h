@@ -50,6 +50,7 @@ public:
   ReadCounts readCounts() const;
   uint64_t discardUnpinned(); // Reference churn or a forced production eviction pass; returns bytes discarded.
   void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);
+  void observeAdvice(std::function<void(std::span<const cache::CacheRead>)> observe);
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
   uint64_t totalChecks() const;

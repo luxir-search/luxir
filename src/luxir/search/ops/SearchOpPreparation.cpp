@@ -43,13 +43,11 @@ void RootOp::materialize() {
 }
 
 void BucketDomainPlan::materialize() {
-  if (auto* reads = ReadVerification::active()) declareReads(*reads);
   auto* context = Query::Context::create(&arena, *planning);
   variants.buildWeights(*context, *planning, 0);
 }
 
 void InputDomainPlan::materialize() {
-  if (auto* reads = ReadVerification::active()) declareReads(*reads);
   auto* context = Query::Context::create(&arena, *planning);
   variants.buildWeights(*context, *planning, 0);
 }

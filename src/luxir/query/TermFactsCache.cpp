@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "TermFactsCache.h"
 #include <stdexcept>
+#include <utility>
+#include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/ApiError.h"
@@ -39,33 +41,70 @@ bool TermFactsCache::hasCachedParts(const CachedFieldInfo& field) {
   return false;
 }
 
-CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products, const SegmentSet& segments) {
-  checkpoint();
-  auto iter = field.termInfos.find(term);
-  if (iter == field.termInfos.end()) {
-    iter = field.termInfos.try_emplace(ownKey(term)).first;
-    iter->second.unresolved = true;
+TermFactsCache::~TermFactsCache() {
+  if (retainedBytes) memoryTracker->release(retainedBytes);
+}
+
+char* TermFactsCache::allocRetained(size_t bytes, size_t alignment) {
+  if (!memoryTracker) return pool.alloc(bytes, alignment);
+  memoryTracker->charge(bytes, "term reads", "retained term facts");
+  try {
+    auto* result = pool.alloc(bytes, alignment);
+    retainedBytes += bytes;
+    return result;
+  } catch (...) {
+    memoryTracker->release(bytes);
+    throw;
   }
-  auto& result = iter->second;
-  if (!result.unresolved) {
-    if (result.termStats.docFreq == 0) return nullptr;
-    if (!(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS)) || segments.none()
-        || (result.cold->requestedReady && result.cold->requested->covers(products, segments))) {
-      return &result;
+}
+
+CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products, const SegmentSet& segments) {
+  assert(!batch || !batch->projecting);
+  checkpoint();
+  CachedTermInfo* result;
+  std::string_view key;
+  {
+    auto iter = field.termInfos.find(term);
+    if (iter == field.termInfos.end()) {
+      iter = field.termInfos.try_emplace(ownKey(term)).first;
+      iter->second.unresolved = true;
     }
+    auto& info = iter->second;
+    if (!info.unresolved) {
+      if (info.termStats.docFreq == 0) return nullptr;
+      if (!(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS)) || segments.none()
+          || (info.cold->requestedReady && info.cold->requested->covers(products, segments))) {
+        return &info;
+      }
+    }
+    // Projection can rehash termInfos. The node and its owned key stay valid.
+    result = &info;
+    key = iter->first;
   }
   auto* scope = currentReadScope;
   if (!scope) throw std::logic_error("cached exact lookup requires a bound ReadScope");
-  TermReadResolver::bindTerm(*scope, *this, field, iter->first, result, products, segments);
-  return result.termStats.docFreq ? &result : nullptr;
+  if (TermReadResolver::bindTerm(*scope, *this, field, key, *result, products, segments)
+      == TermReadResolver::BindResult::NeedsBatch) {
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    extendDemand(result->coldState(pool), products, segments);
+    onMiss(batch->owner, {*this, field, result, segments});
+    return bindStaged(field, key, products, segments);
+  }
+  return result->termStats.docFreq ? result : nullptr;
 }
 
 void TermFactsCache::bindNorms(CachedFieldInfo& field, SegmentSet segments) {
+  assert(!batch || !batch->projecting);
   checkpoint();
   if (segments.none() || (field.cold->requestedReady && field.cold->requested->covers(FIELD_NORMS, segments))) return;
   auto* scope = currentReadScope;
   if (!scope) throw std::logic_error("cached field norms require a bound ReadScope");
-  TermReadResolver::bindNorms(*scope, *this, field, segments);
+  if (TermReadResolver::bindNorms(*scope, *this, field, segments) == TermReadResolver::BindResult::NeedsBatch) {
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    extendDemand(*field.cold, FIELD_NORMS, segments);
+    onMiss(batch->owner, {*this, field, nullptr, segments});
+    bindNorms(field, segments);
+  }
 }
 
 } // namespace luxir

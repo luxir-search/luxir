@@ -17,6 +17,7 @@
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/HyperLogLog.h"
 #include "luxir/util/TDigest.h"
+#include "luxir/value/AggregateRawKernels.h"
 
 namespace luxir {
 namespace {
@@ -139,19 +140,13 @@ void addIntSumRawBatch(void* target, std::span<const int64_t> values,
   unused(arguments);
   IntSumState state = loadState<IntSumState>(target);
   if (state.failure != AggregateFailure::NONE) return;
-  for (int64_t value : values) {
-    __int128 sum;
-    if (__builtin_add_overflow(state.sum, (__int128)value, &sum)) {
-      state.failure = AggregateFailure::INT128_OVERFLOW;
-      break;
-    }
-    uint64_t count;
-    if (__builtin_add_overflow(state.count, uint64_t{1}, &count)) {
-      state.failure = AggregateFailure::COUNT_OVERFLOW;
-      break;
-    }
-    state.sum = sum;
-    state.count = count;
+  // Even 2^64 int64 values fit in an int128 sum, so the first value past
+  // UINT64_MAX contributions always fails its count check.
+  if (values.size() > UINT64_MAX - state.count) {
+    state.failure = AggregateFailure::COUNT_OVERFLOW;
+  } else {
+    state.sum += raw_kernels::sumInt64(values);
+    state.count += values.size();
   }
   storeState(target, state);
 }
@@ -426,25 +421,25 @@ template <bool Average>
 void addDoubleSumRawBatch(void* target, std::span<const int64_t> values,
                           FieldType::Type columnType,
                           std::span<const AggregateConstant> arguments) {
-  unused(arguments);
   DoubleSumState state = loadState<DoubleSumState>(target);
   if (state.failure != AggregateFailure::NONE) return;
-  for (int64_t raw : values) {
-    double value;
-    if (!decodeRawDouble(columnType, raw, value)) continue;
-    double sum = state.sum + value;
-    if (!std::isfinite(sum)) {
-      state.failure = Average ? AggregateFailure::NON_FINITE_AVERAGE
-                              : AggregateFailure::NON_FINITE_SUM;
-      break;
+  if (values.size() > UINT64_MAX - state.count) {
+    // A count overflow can precede a non-finite sum in the same batch.
+    for (int64_t raw : values) {
+      double value;
+      if (decodeRawDouble(columnType, raw, value)) addDoubleSumValue<Average>(target, value, arguments);
     }
-    uint64_t count;
-    if (__builtin_add_overflow(state.count, uint64_t{1}, &count)) {
-      state.failure = AggregateFailure::COUNT_OVERFLOW;
-      break;
-    }
+    return;
+  }
+  // A non-finite sum stays non-finite under addition.
+  double sum = state.sum;
+  uint64_t added = raw_kernels::sumSortable(values, columnType, sum);
+  if (!std::isfinite(sum)) {
+    state.failure = Average ? AggregateFailure::NON_FINITE_AVERAGE
+                            : AggregateFailure::NON_FINITE_SUM;
+  } else {
     state.sum = sum;
-    state.count = count;
+    state.count += added;
   }
   storeState(target, state);
 }
@@ -584,16 +579,14 @@ void addIntExtremeRawBatch(void* target, std::span<const int64_t> values,
                            std::span<const AggregateConstant> arguments) {
   unused(columnType);
   unused(arguments);
+  if (values.empty()) return;
+  int64_t value = raw_kernels::extremeInt64<Minimum>(values);
   IntExtremeState state = loadState<IntExtremeState>(target);
-  for (int64_t value : values) {
-    if (!state.seen) {
-      state.value = value;
-      state.seen = true;
-    } else if constexpr (Minimum) {
-      state.value = std::min(state.value, value);
-    } else {
-      state.value = std::max(state.value, value);
-    }
+  if (!state.seen) {
+    state.value = value;
+    state.seen = true;
+  } else {
+    state.value = Minimum ? std::min(state.value, value) : std::max(state.value, value);
   }
   storeState(target, state);
 }
@@ -636,6 +629,20 @@ BucketScalar finishIntExtreme(
                                             ValueNature::NUMBER);
 }
 
+// The extreme of the current extreme and a value. Equal values resolve by the
+// sortable encoding's order (min prefers -0.0, max +0.0), as the raw batch
+// reduction does, so every route answers alike whatever order zeros arrive
+// in. Otherwise as std::min / std::max: a NaN value is ignored, a NaN extreme
+// kept.
+template <bool Minimum>
+double doubleExtreme(double extreme, double value) {
+  if constexpr (Minimum) {
+    return value < extreme || (value == extreme && std::signbit(value)) ? value : extreme;
+  } else {
+    return value > extreme || (value == extreme && !std::signbit(value)) ? value : extreme;
+  }
+}
+
 template <bool Minimum>
 void addDoubleExtremeValue(void* target, double value,
                            std::span<const AggregateConstant> arguments) {
@@ -644,10 +651,8 @@ void addDoubleExtremeValue(void* target, double value,
   if (!state.seen) {
     state.value = value;
     state.seen = true;
-  } else if constexpr (Minimum) {
-    state.value = std::min(state.value, value);
   } else {
-    state.value = std::max(state.value, value);
+    state.value = doubleExtreme<Minimum>(state.value, value);
   }
   storeState(target, state);
 }
@@ -670,9 +675,7 @@ void addDoubleExtremeRaw(void* target, int64_t raw,
   double extreme = seen
       ? loadUnaligned<double>(bytes + offsetof(DoubleExtremeState, value))
       : value;
-  if (seen) {
-    extreme = Minimum ? std::min(extreme, value) : std::max(extreme, value);
-  }
+  if (seen) extreme = doubleExtreme<Minimum>(extreme, value);
   storeUnaligned<double>(
       bytes + offsetof(DoubleExtremeState, value), extreme);
   if (!seen) {
@@ -685,21 +688,12 @@ void addDoubleExtremeRawBatch(void* target,
                               std::span<const int64_t> values,
                               FieldType::Type columnType,
                               std::span<const AggregateConstant> arguments) {
-  unused(arguments);
-  DoubleExtremeState state = loadState<DoubleExtremeState>(target);
-  for (int64_t raw : values) {
-    double value;
-    if (!decodeRawDouble(columnType, raw, value)) continue;
-    if (!state.seen) {
-      state.value = value;
-      state.seen = true;
-    } else if constexpr (Minimum) {
-      state.value = std::min(state.value, value);
-    } else {
-      state.value = std::max(state.value, value);
-    }
-  }
-  storeState(target, state);
+  int64_t raw = raw_kernels::extremeSortable<Minimum>(values, columnType);
+  if (raw == raw_kernels::NO_SORTABLE) return;
+  double value;
+  [[maybe_unused]] bool valid = decodeRawDouble(columnType, raw, value);
+  assert(valid);
+  addDoubleExtremeValue<Minimum>(target, value, arguments);
 }
 
 template <bool Minimum>
@@ -713,10 +707,8 @@ void addDoubleExtremeBatch(void* target,
     if (!state.seen) {
       state.value = value.doubleValue;
       state.seen = true;
-    } else if constexpr (Minimum) {
-      state.value = std::min(state.value, value.doubleValue);
     } else {
-      state.value = std::max(state.value, value.doubleValue);
+      state.value = doubleExtreme<Minimum>(state.value, value.doubleValue);
     }
   }
   storeState(target, state);

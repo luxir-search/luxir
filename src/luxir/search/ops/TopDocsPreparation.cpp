@@ -57,7 +57,11 @@ TopDocsReq::TopDocsReq(
     diversify(diversify), headSort(std::move(headSort)), scoreProfile(scoreProfile),
     requestNeedsScores(requestNeedsScores) {}
 
-void TopDocsReq::runSourceSelection() {
+void TopDocsReq::selectSources(SourceSelectionTiming timing) {
+  if (!sourceSelection) runSourceSelection(timing);
+}
+
+void TopDocsReq::runSourceSelection(SourceSelectionTiming timing) {
   assert(!sourceSelection);
   int32_t requestFlags = preparation.weightFlags;
   if (requestNeedsScores) requestFlags |= Query::NEED_SCORES;
@@ -72,12 +76,21 @@ void TopDocsReq::runSourceSelection() {
   };
   auto lookupWholeCount = [&](bool needsIds = false) {
     bool scalar = !needsIds && !QueryPrep::disableCanonicalCountFactsForTests
-        && planning.filterScope(*query) <= FilterKeyScope::CORE_STABLE
-        && std::any_of(view->segments().begin(), view->segments().end(),
-                       [](auto& segment) { return !segment.hasDeletes(); });
+        && planning.filterScope(*query) <= FilterKeyScope::CORE_STABLE;
+    bool early = timing == SourceSelectionTiming::EARLY;
+    if (scalar && early && !view->path().empty()) {
+      // Computing child liveness here can open ownership before bindMappers.
+      scalar = std::ranges::all_of(view->segments(), [](const auto& segment) {
+        auto [low, high] = segment.liveCountBounds();
+        return low == high;
+      });
+    }
+    auto hasDeletes = [early](const auto& segment) {
+      return early ? segment.mayHaveDeletes() : segment.hasDeletes();
+    };
+    scalar = scalar && std::ranges::any_of(view->segments(), [&](const auto& segment) { return !hasDeletes(segment); });
     if (scalar && (preparation.placement != TopDocsPlacement::ROOT_OP
-        || std::any_of(view->segments().begin(), view->segments().end(),
-                       [](auto& segment) { return segment.hasDeletes(); }))) {
+        || std::ranges::any_of(view->segments(), hasDeletes))) {
       return std::optional<FilterCache::ExistingCandidate>{};
     }
     return planning.lookupExistingFilterUse(
@@ -187,8 +200,6 @@ void TopDocsReq::runSourceSelection() {
       || cacheFirstExactDomain || cacheFirstFieldSort;
   bool cacheFirstVariableRanking = cacheFirstTopKCount
       && scoreProfile.kind == Query::ScoreProfile::Kind::VARIABLE;
-  if (cacheFirstMembershipUse) cacheFirstMembershipUse->replayAcceptedWarnings(req);
-  for (auto* use : residentExactDomainUses) use->replayAcceptedWarnings(req);
   int32_t mainWeightFlags = cacheFirstVariableRanking
       ? Query::rankingWeightFlags(requestFlags)
       : requestFlags;
@@ -272,11 +283,13 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
 }
 
 void TopDocsReq::materialize() {
-  selectSources();
+  selectSources(SourceSelectionTiming::ORDERED);
   const auto& selected = *sourceSelection;
   auto* cache = selected.cache;
   auto* cacheFirstMembershipUse = selected.cacheFirstMembershipUse;
   auto residentExactDomainUses = selected.residentExactDomainUses;
+  if (cacheFirstMembershipUse) cacheFirstMembershipUse->replayAcceptedWarnings(req);
+  for (auto* use : residentExactDomainUses) use->replayAcceptedWarnings(req);
   int32_t requestFlags = selected.requestFlags;
   int32_t mainWeightFlags = selected.mainWeightFlags;
   bool exactCountTopK = selected.exactCountTopK;

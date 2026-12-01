@@ -226,13 +226,12 @@ public:
       const ValueNode& root = binding.producer->input->root();
       BoundValueNode& bound = binding.values->nodes[
           binding.producer->input->rootNode];
-      bool ordinals = root.type == ValueType::COLUMN_ONLY;
-      if (ordinals ? bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr
-                   : !bound.column) return;
+      int64_t missing = 0;
+      if (root.type != ValueType::COLUMN_ONLY) {
       // A null domain is every doc of a segment without deletes, so every
       // stored value takes part: fold the column's leaf summary instead.
-      if (!ordinals && domain == nullptr && !disableColumnSummaryAggregatesForTests
-          && bound.column->leafMeta().hasLeafSums()
+      if (domain == nullptr && !disableColumnSummaryAggregatesForTests
+          && bound.column && bound.column->leafMeta().hasLeafSums()
           && binding.producer->resolved.state.accumulateColumnSummary != nullptr
           && accumulator.addColumnSummary(binding.producerIndex,
                  bound.column->summarizeLeaves(0, bound.column->numLeafZones()))) {
@@ -241,29 +240,28 @@ public:
         }
         return;
       }
-      int64_t numOrds = ordinals ? thisOp().fields[binding.producerIndex].ords->numOrds() : 0;
+        if (bound.column) {
+          forEachIntColBatch(domain, *bound.column, maxDoc, missing, [&](std::span<const int64_t> batch) {
+            accumulator.addRawBatch(binding.producerIndex, batch, root.columnType);
+          });
+        }
+        return;
+      }
+
+      if (bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr) return;
+      int64_t numOrds = thisOp().fields[binding.producerIndex].ords->numOrds();
       size_t maxSetBytes = disableCardinalityOrdSetsForTests ? 0 : MAX_ORD_SET_BYTES;
       std::array<int64_t, BATCH_SIZE> values;
       size_t count = 0;
       auto flush = [&] {
-        auto batch = std::span<const int64_t>(values.data(), count);
-        if (ordinals) accumulator.addOrdBatch(
-            binding.producerIndex, batch, numOrds, maxSetBytes);
-        else accumulator.addRawBatch(binding.producerIndex, batch, root.columnType);
+        accumulator.addOrdBatch(binding.producerIndex, {values.data(), count}, numOrds, maxSetBytes);
         count = 0;
       };
-      int64_t missing = 0;
-      auto consume = [&](int32_t docid, int64_t value) LUXIR_INLINE {
-        unused(docid);
-        values[count++] = value;
-        if (count == values.size()) flush();
-      };
-      if (ordinals) {
-        forEachOrdValue(domain, *bound.stringColumn->ords, binding.ordMapping,
-                        maxDoc, missing, consume);
-      } else {
-        forEachIntColValue(domain, *bound.column, maxDoc, missing, consume);
-      }
+      forEachOrdValue(domain, *bound.stringColumn->ords, binding.ordMapping, maxDoc, missing,
+          [&](int32_t, int64_t value) LUXIR_INLINE {
+            values[count++] = value;
+            if (count == values.size()) flush();
+          });
       if (count != 0) flush();
     }
 
