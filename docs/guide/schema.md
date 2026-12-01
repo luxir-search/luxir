@@ -1079,6 +1079,89 @@ or borrow it through their own `parent`; they do not inherit it from their
 logical primary. The policy applies only to ID, TEXT, and indexed STRING
 representations.
 
+## Index sort
+
+`index_sort` keeps the documents of a segment sorted by up to four keys,
+first key most significant. Each key names a column field, either concrete or
+a template instance, with an optional `order` and `missing`:
+
+```json
+{"index_sort": {"keys": [
+  {"field": "tenant_i"},
+  {"field": "timestamp_dt", "order": "desc"}
+]}}
+```
+
+| Key setting | Values | Default |
+|---|---|---|
+| `field` | an `int`, `date`, `float`, `double`, `decimal` or `boolean` column for `asc` and `desc`; a `geo_point` column for `hilbert` | required |
+| `order` | `asc`, `desc`, `hilbert` | `asc` |
+| `missing` | `last`, `first`: where documents without a value go | `last` |
+
+- `hilbert` orders a `geo_point` field along a Hilbert curve, so documents
+  that are close on the map are close in the segment. It is only allowed on
+  the last key. See [geo search](geo-search.md#index-sort).
+- A multi-valued field sorts a document by its minimum value ascending, its
+  maximum descending, and its minimum Hilbert key under `hilbert`.
+- Documents with equal keys keep the order they were in.
+- A schema with nested fields cannot have an index sort.
+
+### When segments are sorted
+
+- A merge writes its output sorted: postings, columns, stored fields, norms
+  and points all follow the new document ids. When the sources are already
+  in key order the merge just concatenates them.
+- A flushed segment keeps arrival order. It is recorded as sorted when that
+  order already satisfies the keys, for example events that arrive in time
+  order; checking costs one read of the key columns.
+- Other flushed segments wait for the merge that takes them. When ingest has
+  been quiet for a few seconds and no merge is due, the writer rewrites the
+  remaining unsorted segments one at a time, largest first, so a small or
+  idle collection ends up fully sorted. A force merge to one segment also
+  sorts a single unsorted segment.
+- Each segment records the order it is in. `GET /collections/{name}/_stats`
+  shows it per segment as `index_sort` (for example `tenant_i,timestamp_dt:desc`),
+  empty for a segment that is not sorted yet.
+
+### What it buys
+
+Results do not change, except for the order of hits with equal sort keys.
+On a sorted segment:
+
+- Documents with close keys sit together, so range filters and sorts on the
+  keys read fewer blocks.
+- Column zones, postings and points leaves are tighter, so other filters and
+  sorts on the keys prune more and the index is smaller.
+
+### What it costs
+
+- Merge work. Postings are re-sorted term by term (a frequent term's
+  positions in bounded windows of documents), and every column is read from
+  its sources in the new order instead of streamed. Stored fields of a
+  source whose documents stay one increasing run are copied as compressed
+  chunks; other sources are decoded once into scratch, which spills to an
+  unnamed temporary file in the data directory past 32 MiB.
+- Interleaving sources splits their request-version runs, so a sorted
+  segment's `_version_` bookkeeping takes more space: when the sort scatters
+  arrival order, about log2(indexing requests) bits per document.
+- While a merge works out the new order it holds about 41 bytes per
+  document in memory, then 12 bytes per document until it finishes.
+- Ingest is not slowed: nothing is sorted at flush.
+- The first key decides what sits together. Sorting by a tenant and then by
+  time makes one tenant's documents a single run, but the segment as a whole
+  is no longer in time order, so a time range that is not combined with the
+  tenant prunes less than it would on documents left in arrival order.
+
+### Changing it
+
+- A `mode=set` request without `index_sort` keeps the current setting;
+  `{"index_sort": {}}` clears it, and `mode=replace_all` without it clears it
+  (the response then carries an `index_sort_cleared` warning).
+- A change applies to future merges and sort passes. Existing segments keep
+  the order they record until they are rewritten.
+- Changing a key field to a type that cannot be a key is rejected while it
+  is part of the index sort.
+
 ## The operations
 
 | Request | Meaning |

@@ -66,6 +66,12 @@ struct CatalogRange {
   bool operator==(const CatalogRange&) const = default;
 };
 
+struct IndexSortKey {
+  std::string_view field;
+  uint32_t order = 0;
+  bool missing_first = false;
+};
+
 struct SegmentInfo {
   CatalogRange catalog;
   uint64_t creator_epoch = 0;
@@ -80,6 +86,7 @@ struct SegmentInfo {
   SchemaReference schema;
   std::span<const AuxIndexInfo> overlays;
   std::span<const FileDescriptor> files;
+  std::span<const IndexSortKey> index_sort;
   int32_t max_doc = 0;
   int32_t live_docs = 0;
   std::optional<int32_t> merge_rows;
@@ -104,6 +111,7 @@ struct IndexInfo {
 #define LUXIR_TD(M) static_assert(std::is_trivially_destructible_v<M>);
 LUXIR_TD(CatalogRange) LUXIR_TD(IndexInfo) LUXIR_TD(SegmentInfo) LUXIR_TD(AuxIndexInfo)
 LUXIR_TD(SchemaVersion) LUXIR_TD(SchemaReference) LUXIR_TD(SchemaInfo) LUXIR_TD(FileDescriptor)
+LUXIR_TD(IndexSortKey)
 #undef LUXIR_TD
 
 #define LUXIR_ENTRY(M)                                                                  \

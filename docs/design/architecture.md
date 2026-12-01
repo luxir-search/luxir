@@ -46,6 +46,21 @@ Most of what follows depends on segments being immutable:
   index reopens at a complete commit.
 - Compaction is concurrent merging: merges produce new segments in the
   background and never stall ingest or search.
+- A merge concatenates whole source segments and keeps each source's
+  documents in arrival order, unless the schema sets an `index_sort`: then
+  the merge writes its documents in key order (up to four keys, each
+  ascending, descending or, for a geo point, along a Hilbert curve), and
+  every per-doc structure (postings with their positions, norms, stored
+  fields, every column kind, points, request-version runs) follows the new
+  doc ids. Correctness never depends on doc order: deletes resolve by
+  `_version_`, and deletes that arrive during a merge map through the
+  merge's doc map, monotone or not. Order does shape the layout (tied hit
+  order, column zones, postings and points encodings), which is why it is
+  configurable. Nothing is sorted at flush, so ingest pays nothing: a
+  flushed segment is recorded as sorted only when its arrival order already
+  is, a merge sorts what it takes, and an idle writer rewrites the unsorted
+  segments left over, one at a time. Each segment records the order it is
+  in (`SegmentInfo.index_sort`).
 
 ## Designed for modern hardware
 

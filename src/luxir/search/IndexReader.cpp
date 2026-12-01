@@ -593,6 +593,9 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         segmentInfo.max_doc = nDocs;
         segmentInfo.commit_time = segment.commit_time;
         segmentInfo.live_docs = segment.live_docs;
+        // One spec per physical segment, shared across reopens.
+        segmentInfo.sort = prevSeg && prevSeg->core == segmentCore && prevSeg->info.sort
+            ? prevSeg->info.sort : indexSortFromManifest(segment.index_sort);
 
         auto childLives = prevSeg && prevSeg->core == segmentCore && prevSeg->live == liveDocs
             ? prevSeg->childLives : liveDocs && segmentCore->spaces().size() > 1

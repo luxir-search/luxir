@@ -80,6 +80,14 @@ message CatalogRange {
   fixed64 xxh3 = 3;
 }
 
+// One key of the order a segment's documents are in; mirrors
+// luxir.SchemaDef.IndexSort.Key.
+message IndexSortKey {
+  string field = 1;       // physical field name
+  uint32 order = 2;       // 0 ascending, 1 descending, 2 Hilbert
+  bool missing_first = 3; // documents without a value lead instead of trail
+}
+
 message SegmentInfo {
   uint64 seg_id = 1;                    // Unique identifier for the segment
   uint64 live_gen = 2;                  // Generation for live docs file (0 = all live, no deletes, no file)
@@ -103,4 +111,8 @@ message SegmentInfo {
   // Generation of the segment's source map ("s<seg>.<epoch>__S<gen>"), 0 = no source
   // store for this segment. The map lists the source files holding its documents.
   uint64 source_gen = 30;
+  // The index sort this segment's documents are in, first key most
+  // significant; empty when they are in no recorded order. It is the order
+  // the segment was written in, whatever the schema's index_sort says now.
+  repeated IndexSortKey index_sort = 16;
 }

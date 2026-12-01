@@ -152,7 +152,12 @@ public:
   // A field selector can skip values without allocating or materializing their views.
   template <class Scratch, class Select, class Callback>
   bool visit(int32_t i, [[maybe_unused]] size_t fieldCount, Scratch& values, Select&& select, Callback&& callback) const {
-    auto encoded = doc(i);
+    return visitEncoded(doc(i), fieldCount, values, std::forward<Select>(select), std::forward<Callback>(callback));
+  }
+
+  template <class Scratch, class Select, class Callback>
+  static bool visitEncoded(std::string_view encoded, [[maybe_unused]] size_t fieldCount, Scratch& values,
+                           Select&& select, Callback&& callback) {
     const char* p = encoded.data();
     const char* end = p + encoded.size();
     uint32_t fields = InputStream::readVint(p, end);
@@ -274,6 +279,18 @@ public:
   void readDoc(int32_t docID, Callback&& callback) {
     auto route = chunkForDoc(docID);
     decoded.readDoc(docID - route.firstDoc, fieldNames(), valueSpanScratch, std::forward<Callback>(callback));
+  }
+
+  std::string_view encodedDoc(int32_t doc) {
+    auto route = chunkForDoc(doc);
+    return decoded.doc(doc - route.firstDoc);
+  }
+
+  template <class Callback>
+  static void decodeDoc(std::string_view encoded, std::span<const PackedTerm> names,
+                        std::vector<std::string_view>& values, Callback&& callback) {
+    DecodedStoredChunk::visitEncoded(encoded, names.size(), values, [](uint32_t) { return true; },
+        [&](uint32_t fid, auto views) { callback(std::string_view(names[fid]), views); });
   }
 
   // Returns the segment-local field id for fieldName, or -1 if this

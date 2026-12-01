@@ -80,6 +80,7 @@ public:
     uint64_t liveGen = 0;
     uint64_t minUpdateVersion = 0;
     uint64_t maxUpdateVersion = 0;
+    std::string indexSort;  // describe() of the order its docs are in; empty for none
     uint64_t firstCommitTime = 0;
     uint64_t schemaGen = 0;
     uint64_t bytes = 0;

@@ -327,6 +327,23 @@ gRPC API a geo field is a `col_val` column holding the same `Val` shapes the
 ingest API reads: an `arr_d` pair, or an `arr` of pairs for a multi-valued
 field.
 
+## Index sort
+
+A collection whose queries are mostly about place can keep its segments in
+Hilbert order of a `geo_point` field:
+
+```json
+{"index_sort": {"keys": [{"field": "location", "order": "hilbert"}]}}
+```
+
+Documents that are close on the map then get close document ids, so the
+points index leaves, the column zones and the postings of place-correlated
+terms all cover small areas. Results do not change. A multi-valued field
+orders a document by the first of its points along the curve, and documents
+without a point go last. The order can follow other keys, for example a
+tenant and then place; see [index sort](schema.md#index-sort) for when
+segments are sorted and what it costs.
+
 ## Limits
 
 - There is no distance sort field. Sort by distance with the sort expression

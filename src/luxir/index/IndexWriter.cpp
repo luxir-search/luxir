@@ -25,6 +25,8 @@
 #include "luxir/schema/Schema.h"
 
 #include "luxir/index/AuxInfo.h"
+#include "luxir/reader/IntColReader.h"
+#include "luxir/index/IndexSortKeys.h"
 #include <memory_resource>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
@@ -225,6 +227,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       seg.liveDocs = segment.live_docs;
       seg.mergeRows = segment.merge_rows.value_or(segment.max_doc);
       seg.schema = SchemaBinding(segment.schema);
+      seg.sort = indexSortFromManifest(segment.index_sort);
       seg.liveFile = SegmentLive::splitFiles(segment, seg.baseFiles);
       seg.catalog = catalogRangeFromManifest(segment.catalog);
       seg.sharedFiles = sharedFilesOf(seg.segId, seg.creatorEpoch, seg.baseFiles);
@@ -489,6 +492,7 @@ void IndexWriter::fail(std::string reason) {
 void IndexWriter::close() {
   // No delete-pass retry fires once this returns; detach waits out a running one.
   DeadlineScheduler::global().detach(deletePassRetrySlot);
+  DeadlineScheduler::global().detach(sortPassSlot);
   // Fatal publication can happen inside a graph task. Drain here even when
   // already marked, never recursively from the publishing task itself.
   std::lock_guard closeLock(closeMutex);
@@ -808,7 +812,48 @@ IndexWriter::PolicyMergeSelection IndexWriter::_selectPolicyMergeLocked() {
     std::ranges::sort(selection.sources);
     if (!std::ranges::contains(stalledMerges, selection.sources)) return selection;
   }
-  return {};
+  return _selectSortPassLocked();
+}
+
+bool IndexWriter::_wantsSortPassLocked(const SegInfo& seg, const Schema& schema) const {
+  if (!schema.indexSort || seg.liveDocs == 0) return false;
+  if (satisfiesIndexSort(seg.sort, *schema.indexSort)) return false;
+  return !(seg.sortPassTried && *seg.sortPassTried == *schema.indexSort);
+}
+
+IndexWriter::PolicyMergeSelection IndexWriter::_selectSortPassLocked() {
+  int64_t idleMs = sortPassIdleMs.load(std::memory_order_relaxed);
+  auto snapshot = lastSnapshot.load();
+  if (idleMs < 0 || !snapshot || !snapshot->schema || !snapshot->schema->indexSort) return {};
+  SegInfo* pick = nullptr;
+  for (auto& [segId, seg] : segInfos) {
+    unused(segId);
+    if (seg->merging || !_wantsSortPassLocked(*seg, *snapshot->schema)) continue;
+    if (std::ranges::contains(stalledMerges, MergeSourceSet{{seg->segId, seg->liveGen}})) continue;
+    if (pick == nullptr || seg->liveDocs > pick->liveDocs
+        || (seg->liveDocs == pick->liveDocs && seg->segId < pick->segId)) {
+      pick = seg.get();
+    }
+  }
+  if (pick == nullptr) return {};
+  // Ingest must be quiet: a segment flushed a moment ago usually has siblings
+  // coming, and the merge that takes them sorts them all in one write.
+  auto due = lastFlush + std::chrono::milliseconds(idleMs);
+  if (!busyInverters.empty() || !flushingInverters.empty() || DeadlineScheduler::Clock::now() < due) {
+    DeadlineScheduler::global().arm(sortPassSlot, std::max(due, DeadlineScheduler::Clock::now()
+                                                                    + std::chrono::milliseconds(std::max<int64_t>(idleMs, 100))));
+    return {};
+  }
+  PolicyMergeSelection selection;
+  selection.segments.push_back(pick);
+  selection.sources.emplace_back(pick->segId, pick->liveGen);
+  selection.sortPass = true;
+  return selection;
+}
+
+void IndexWriter::sortPassTimerFired() {
+  const std::lock_guard lock(indexMutex);
+  _maybeMergeSegmentsLocked();
 }
 
 int32_t IndexWriter::_mergeLevelLocked(SegInfo& seg) {
@@ -1735,6 +1780,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     segInfo->schema = inverter.schema->binding;
     segInfo->sourceGen = inverter.sourceGen;
     if (segInfo->sourceGen) segInfo->sharedFiles = sharedFilesOf(segInfo->segId, segInfo->creatorEpoch, segInfo->baseFiles);
+    segInfo->sort = flushedIndexSort(*segInfo, *inverter.schema);
     auto& postings = inverter.getPostingsWriter();
     if (auto& range = postings.idRange) segInfo->idRange.store(std::make_shared<const IdRange>(std::move(*range)));
     segInfo->idDictionaryBlocks.store(postings.idDictionaryBlocks.value_or(0));
@@ -1796,6 +1842,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
 
     // segments are flushed in parallel, so the segids are not in order... (or in the completed order.) should be fine.
     if (success) {
+      lastFlush = DeadlineScheduler::Clock::now();
       auto [iter, inserted] = segInfos.emplace(segInfo->segId, std::move(segInfo));
       assert(inserted); // should never already exist
     }
@@ -2704,6 +2751,70 @@ void IndexWriter::buildSegmentOverlays(const UpdateMessage& msg,
   }
 }
 
+// A flushed segment keeps arrival order. When that order already is the
+// schema's index sort (documents arriving in time order, say), record it:
+// one front-to-back read of the key columns, which stops at the first doc
+// out of order, and the core it opens is the one readers share.
+IndexSortPtr IndexWriter::flushedIndexSort(SegInfo& seg, const Schema& schema) {
+  if (!schema.indexSort || seg.maxDoc == 0) return nullptr;
+  try {
+    OperationReadScope reads;
+    ReadScopeBinding binding(&reads.scope);
+    auto core = cacheSegmentCore(seg);
+    // Child row spaces follow arrival order of their owners; such segments
+    // are never recorded as sorted (the schema refuses the combination).
+    if (core->spaces().size() > 1) return nullptr;
+    return segmentInIndexSortOrder(core->rootReader(), *schema.indexSort) ? schema.indexSort : nullptr;
+  } catch (const std::exception& e) {
+    LOG_WARN("Could not check the index sort order of flushed seg={}: {}", seg.segId, e.what());
+    return nullptr;
+  }
+}
+
+void IndexWriter::sortMergeSources(std::vector<SegInfo*>& segs, const Schema& schema) {
+  using Order = IndexSortKey::Order;
+  // Hilbert and string keys have no per-source bound that orders sources;
+  // the doc reorder decides, and sources keep creation order for ties.
+  const IndexSortKey* lead = schema.indexSort ? &schema.indexSort->keys.front() : nullptr;
+  if (lead == nullptr || lead->order == Order::HILBERT) {
+    std::sort(segs.begin(), segs.end(), [](const SegInfo* a, const SegInfo* b) {
+      return a->segId < b->segId;
+    });
+    return;
+  }
+  // Ascending sorts concatenate by source minimum of the leading key,
+  // descending by source maximum (largest first), so sources flushed in key
+  // order need no reorder. Sources without numeric column values for the
+  // field sort last.
+  bool descending = lead->order == Order::DESC;
+  struct Keyed {
+    SegInfo* seg;
+    std::optional<int64_t> key;
+  };
+  std::vector<Keyed> keyed;
+  keyed.reserve(segs.size());
+  for (SegInfo* seg : segs) {
+    auto core = getSegmentCore(*seg);
+    auto& postingsReader = core->rootReader();
+    std::optional<int64_t> key;
+    if (const auto* info = postingsReader.fieldInfo(lead->field)) {
+      if (FieldType::isNumericColumn(info->type) &&
+          (info->flags & FieldType::COLUMN_STORED) != 0 && info->numValues > 0) {
+        if (const auto* bounds = info->scalarBounds(); bounds && !bounds->empty()) {
+          key = descending ? bounds->max : bounds->min;
+        }
+      }
+    }
+    keyed.push_back({seg, key});
+  }
+  std::sort(keyed.begin(), keyed.end(), [&](const Keyed& a, const Keyed& b) {
+    if (a.key.has_value() != b.key.has_value()) return a.key.has_value() != lead->missingFirst;
+    if (a.key != b.key) return descending ? *a.key > *b.key : *a.key < *b.key;
+    return a.seg->segId < b.seg->segId;
+  });
+  for (size_t i = 0; i < segs.size(); i++) segs[i] = keyed[i].seg;
+}
+
 // Caller holds publicationMutex (or is constructing this writer).
 void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena, std::shared_ptr<Schema> schema) {
   if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
@@ -2925,6 +3036,13 @@ uint64_t IndexWriter::writeIndexInfoFile(std::span<SegInfo*> segs, CommitInfo& c
     wire.commit_time = seg.firstCommitTime;
     wire.live_docs = seg.liveDocs;
     wire.schema = seg.schema.wire();
+    if (seg.sort) {
+      auto* keys = api::build::allocArray(wire.index_sort, seg.sort->keys.size(), arena);
+      for (size_t k = 0; k < seg.sort->keys.size(); k++) {
+        const auto& key = seg.sort->keys[k];
+        keys[k] = {api::build::arenaStr(arena, key.field), (uint32_t)key.order, key.missingFirst};
+      }
+    }
     wire.next_overlay_gen = seg.nextOverlayGen;
     auto* files = api::build::allocArray(wire.files, seg.baseFiles.size() + seg.liveFile.has_value(), arena);
     for (const auto& file : seg.baseFiles) *files++ = {file.name, file.size, file.xxh3};
@@ -3111,6 +3229,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
   bool clientOrigin = msg.forcedBy != nullptr;
   int32_t mergeLevel = -1;  // the policy level of a policy merge, for the mergeStart signal
   bool allowSingleSourceRewrite = false;
+  bool sortPass = false;  // a policy-idle rewrite of one segment into index sort order
   bool publishOnDrain = msg.publishOnDrain;
   bool outputPublished = false;
   bool mergeFailed = false;
@@ -3155,7 +3274,10 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
           });
           segs.resize(segs.size() - target + 1);
         } else if (target == 1 && segs.size() == 1
-                   && segs.front()->liveDocs < segs.front()->maxDoc) {
+                   && (segs.front()->liveDocs < segs.front()->maxDoc
+                       || _wantsSortPassLocked(*segs.front(), *getSchema()))) {
+          // One segment still rewrites to drop its deletes or to put its
+          // docs in the schema's index sort order.
           allowSingleSourceRewrite = true;
         } else {
           segs.clear();
@@ -3166,6 +3288,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         auto selection = _selectPolicyMergeLocked();
         segs = std::move(selection.segments);
         policySources = std::move(selection.sources);
+        sortPass = allowSingleSourceRewrite = selection.sortPass;
         if (!segs.empty()) mergeLevel = _mergeLevelLocked(*segs.front());
       }
 
@@ -3327,9 +3450,36 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
 
       try {
         luxir::Signal::emit("mergeStart", (void*)(int64_t)mergeLevel, (void*)segs.size());
+        if (sortPass) luxir::Signal::emit("sortPass", (void*)(int64_t)segs.front()->maxDoc);
 
     phase = "open_source_readers";
-    // Pin the source cores for the merge.
+    // Ordering by the index sort field reads each source's column trailer;
+    // open (and cache in the slots) every core first so a failure reports
+    // under this phase.
+    for (auto segInfo : segs) getSegmentCore(*segInfo);
+
+    phase = "sort_sources";
+    // Source order is not needed for correctness: deletes resolve by
+    // _version_, the merger remaps doc ids per source, and the manifest keeps
+    // its own order. It decides the merged doc order, and with it the order
+    // of tied hits and how tight the merged column zones are. By default keep
+    // creation (segId) order; with an index sort, order sources by their
+    // minimum value of the sort field so a merge of segments flushed out of
+    // time order stays roughly time-ordered.
+    // One schema snapshot orders the sources and drives the merge.
+    auto mergeSchema = getSchema();
+    {
+      // The covered live records follow their segments into source order.
+      boost::unordered_flat_map<SegInfo*, SegInfo::LiveRecord> coveredBySeg;
+      for (size_t i = 0; i < segs.size(); i++) coveredBySeg.emplace(segs[i], covered[i]);
+      sortMergeSources(segs, *mergeSchema);
+      for (size_t i = 0; i < segs.size(); i++) covered[i] = coveredBySeg.at(segs[i]);
+    }
+    // Report sources in concatenation order.
+    for (size_t i = 0; i < segs.size(); i++) sourceSegIds[i] = segs[i]->segId;
+    failure.sourceSegIds = sourceSegIds;
+
+    // Pin the source cores for the merge, in source order.
     std::vector<std::shared_ptr<SegmentCore>> sourceCores;
     sourceCores.reserve(segs.size());
     for (auto segInfo : segs) {
@@ -3369,8 +3519,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
 
       phase = "segment_merge";
       // Do the actual merge.  The current schema chooses each stored-fields
-      // resource's output format.
-      auto mergeSchema = getSchema();
+      // resource's output format and the index sort's document order.
       SegmentMerger merger(sourceCores, liveDocsPtrs, pwriter, *indexRamBudget,
                            termPartitionMinBytes, termPartitionMinRangeBytes,
                            termPartitionMaxRanges, *mergeSchema, storedDictionaries);
@@ -3398,6 +3547,10 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         newSegInfo->maxVersion = std::max(newSegInfo->maxVersion, segs[i]->maxVersion);
         newSegInfo->schema = std::min(newSegInfo->schema, segs[i]->schema);
       }
+      // The output is recorded as sorted when the merge wrote (or kept) the
+      // schema's order. One it could not sort is not handed to a sort pass.
+      if (merger.sorted()) newSegInfo->sort = mergeSchema->indexSort;
+      else newSegInfo->sortPassTried = mergeSchema->indexSort;
       phase = "postings_finish";
       pwriter.finish(&newSegInfo->unsyncedFiles, &newSegInfo->baseFiles);
       newSegInfo->catalog = pwriter.catalogRange();
@@ -3545,9 +3698,11 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         // Keep pinned ancestors pointing at the latest output even if an
         // intermediate output is reclaimed before their application finishes.
         for (auto& retired : segmentsToDelete) {
-          auto it = std::lower_bound(segs.begin(), segs.end(), retired->mergedIntoSegId,
-                                    [](const SegInfo* seg, uint64_t id) { return seg->segId < id; });
-          if (it != segs.end() && (*it)->segId == retired->mergedIntoSegId) {
+          // segs is in merge source order, not necessarily segId order.
+          auto it = std::find_if(segs.begin(), segs.end(), [&](const SegInfo* seg) {
+            return seg->segId == retired->mergedIntoSegId;
+          });
+          if (it != segs.end()) {
             retired->mergedIntoSegId = outputSegId;
           }
         }
@@ -3954,6 +4109,7 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
       dst.maxUpdateVersion = seg->maxVersion;
       dst.firstCommitTime = seg->firstCommitTime;
       dst.schemaGen = seg->schema.generation();
+      dst.indexSort = describe(seg->sort);
       dst.overlays.reserve(seg->auxOverlays.size());
       std::ranges::transform(seg->auxOverlays, std::back_inserter(dst.overlays), copyAux);
       dst.maxDoc = seg->maxDoc;
