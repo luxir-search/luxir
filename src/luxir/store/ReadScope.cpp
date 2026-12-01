@@ -8,11 +8,10 @@
 
 namespace luxir {
 
-ReadScope::Impl::Entry::Entry(std::shared_ptr<cache::CacheCore> core, ReadRole role,
-                            const std::shared_ptr<PinAccount>& account)
-    : core(std::move(core)), ledger(this->core->createLedger(role, account)), pin(cache::pinLedger(*ledger)) {}
-
-ReadScope::Impl& ReadScope::Impl::create(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
+ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
+  using Impl = cache::ScopeOwner;
+  auto creating = [] { return reinterpret_cast<Impl*>(1); };
+  auto waiting = [] { return reinterpret_cast<Impl*>(2); };
   auto publish = [&](Impl* result) {
     if (scope.impl.exchange(result, std::memory_order_release) == waiting()) scope.impl.notify_all();
   };
@@ -27,7 +26,7 @@ ReadScope::Impl& ReadScope::Impl::create(ReadScope& scope, const std::shared_ptr
     } else if (result) return *result;
     else if (scope.impl.compare_exchange_weak(result, creating(), std::memory_order_acquire)) {
       try {
-        result = new Impl(scope, core);
+        result = core->admit(core, scope.scopeRole, scope.account);
         publish(result);
         return *result;
       } catch (...) {
@@ -38,14 +37,15 @@ ReadScope::Impl& ReadScope::Impl::create(ReadScope& scope, const std::shared_ptr
   }
 }
 
-ReadScope::Impl::Entry& ReadScope::Impl::other(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
-  std::lock_guard lock(mutex);
-  for (auto& entry : engines) if (entry.core == core) return entry;
-  return engines.emplace_back(core, scope.scopeRole, scope.account);
-}
-
 ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account) : scopeRole(role), account(std::move(account)) {}
 ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
+
+const char* ReadScope::protection() const {
+  auto* state = impl.load(std::memory_order_acquire);
+  // Request profiles are read after joined work, not during first-entry publication.
+  assert((uintptr_t)state != 1 && (uintptr_t)state != 2);
+  return state ? state->protection() : "none";
+}
 
 std::optional<ReadView> ReadScope::tryPin(ReadRange range) {
   auto extent = range.extent();
@@ -66,7 +66,7 @@ ReadView ReadScope::pin(ReadRange range) {
 }
 
 ReadView ReadScopeAccess::fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind) {
-  cache::Round round(owner.core, owner.ledger, scope.scopeRole, scope.account);
+  cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account);
   auto slot = round.require({file.imageState, extent, kind});
   round.submit();
   round.wait();

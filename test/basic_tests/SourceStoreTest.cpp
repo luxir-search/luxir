@@ -196,7 +196,7 @@ TEST_F(SourceStoreTest, snapshotOpenReadsNoSourceFile) {
 TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(100);
+  iw->setMergeFactor(100);
   enableSource(helper, [](Resource& r) { r.min_file_bytes = 0; r.max_files = 100; r.chunk_size_bytes = 1024; });
   constexpr int kFlushes = 3, kDocs = 600, kEvery = 200;
   uint64_t seed = 1;
@@ -313,7 +313,7 @@ TEST_F(SourceStoreTest, mergeReferencesFilesWorthKeeping) {
 TEST_F(SourceStoreTest, maxFilesBoundsTheFilesASegmentReferences) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(100);
+  iw->setMergeFactor(100);
   enableSource(helper, [](Resource& r) { r.min_file_bytes = 0; r.max_files = 2; });
   for (int i = 0; i < 5; i++) {
     ASSERT_TRUE(helper.index(flatdoc("id", std::to_string(i)), UpdateMessage::COMMIT).success);

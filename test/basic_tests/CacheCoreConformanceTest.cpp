@@ -123,7 +123,10 @@ public:
   }
 };
 
+struct Harness;
+
 struct Scope {
+  bool recorded = true;
   std::shared_ptr<CacheCore> core;
   std::shared_ptr<Pins> account;
   std::shared_ptr<Ledger> ledger;
@@ -132,6 +135,9 @@ struct Scope {
         ReadRole role = ReadRole::REQUEST)
       : core(std::move(core)), account(std::move(account)),
         ledger(this->core->createLedger(role, this->account)), role(role) {}
+  Scope(Harness& harness, std::shared_ptr<Pins> account = std::make_shared<Pins>(),
+        ReadRole role = ReadRole::REQUEST);
+  uint64_t expected(uint64_t bytes) const { return recorded ? bytes : 0; }
   ~Scope() { close(); }
   Scope(const Scope&) = delete;
   Scope& operator=(const Scope&) = delete;
@@ -151,12 +157,13 @@ struct Scope {
 char expected(uint64_t offset) { return (char)((offset * 37 + offset / CHUNK * 19 + 7) % 251); }
 
 struct Harness {
+  const CacheCoreFactory& factory;
   std::shared_ptr<Allocations> allocations = std::make_shared<Allocations>();
   std::shared_ptr<CacheCore> core;
   uint64_t nextFile = 0;
   std::filesystem::path temp;
   explicit Harness(const CacheCoreFactory& factory, uint64_t budget = 16 * 1024 * 1024)
-      : core(factory.create(budget, CHUNK, allocations)) {}
+      : factory(factory), core(factory.create(budget, CHUNK, allocations)) {}
   ~Harness() {
     core.reset();
     allocations->checkDrained();
@@ -186,6 +193,11 @@ struct Harness {
     return core->open(source->identity(), source->size(), source, allocations);
   }
 };
+
+Scope::Scope(Harness& harness, std::shared_ptr<Pins> account, ReadRole role)
+    : Scope(harness.core, std::move(account), role) {
+  recorded = !harness.factory.records || harness.factory.records(*ledger);
+}
 
 CacheRead range(std::shared_ptr<FileState> file, uint64_t size, uint64_t offset, uint64_t length,
                 PartKind kind = PartKind::DOCS) {
@@ -289,7 +301,7 @@ TEST_P(CacheCoreConformance, StableOverlappingRepeatedLargerAndWholeViews) {
   Harness h(GetParam());
   auto source = std::make_shared<CountingReadSource>(h.ram(3 * CHUNK + 17));
   auto file = h.open(source);
-  Scope scope(h.core);
+  Scope scope(h);
   auto piece = range(file, source->size(), CHUNK + 9, 33);
   EXPECT_FALSE(h.core->tryPin(*scope.ledger, *file, piece.extent, piece.kind));
   EXPECT_EQ(0, source->snapshot().calls);
@@ -309,11 +321,11 @@ TEST_P(CacheCoreConformance, SlackCrossesChunksAndStopsAtEOF) {
   Harness h(GetParam());
   auto source = std::make_shared<CountingReadSource>(h.ram(2 * CHUNK + 7));
   auto file = h.open(source);
-  Scope scope(h.core);
+  Scope scope(h);
   auto read = range(file, source->size(), CHUNK - 1, 1);
   auto view = scope.pin(read);
   EXPECT_EQ(17, read.extent.protectedLength());
-  EXPECT_EQ(2 * CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(2 * CHUNK), scope.account->bytes());
   checkBytes(ReadView(view.data(), (size_t)read.extent.protectedLength()), read.extent.offset());
   // The non-evicting reference proves slack coverage and charging; the pressure case below tests retirement.
   for (uint64_t offset = source->size() - 16; offset < source->size(); ++offset) {
@@ -327,7 +339,7 @@ TEST_P(CacheCoreConformance, SlackCrossesChunksAndStopsAtEOF) {
 
 TEST_P(CacheCoreConformance, EmptyExtentsNeverReadOrPin) {
   Harness h(GetParam());
-  Scope scope(h.core);
+  Scope scope(h);
   for (uint64_t size : {(uint64_t)0, CHUNK}) {
     auto source = std::make_shared<CountingReadSource>(h.ram(size));
     auto file = h.open(source);
@@ -335,7 +347,7 @@ TEST_P(CacheCoreConformance, EmptyExtentsNeverReadOrPin) {
     auto resident = h.core->tryPin(*scope.ledger, *file, read.extent, read.kind);
     ASSERT_TRUE(resident); EXPECT_TRUE(resident->empty());
     EXPECT_TRUE(scope.pin(read).empty());
-    EXPECT_EQ(0, scope.account->bytes());
+    EXPECT_EQ(scope.expected(0), scope.account->bytes());
     EXPECT_EQ(0, source->snapshot().calls);
   }
 }
@@ -345,7 +357,7 @@ TEST_P(CacheCoreConformance, RoundLifecycleAndIndependentOutcomes) {
   auto gate = std::make_shared<GatedReadSource>(std::make_shared<LimitedSource>(h.pread(2 * CHUNK), CHUNK));
   auto count = std::make_shared<CountingReadSource>(gate);
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   auto first = range(file, count->size(), 0, 1);
   {
     auto unsubmitted = scope.round();
@@ -380,7 +392,7 @@ TEST_P(CacheCoreConformance, RoundLifecycleAndIndependentOutcomes) {
     round.adopt();
   }
   EXPECT_EQ(expected(keptOffset), kept[0]);
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
   scope.close(); scope.account->checkDrained();
 }
 
@@ -388,7 +400,7 @@ TEST_P(CacheCoreConformance, RoundDestructionDrainsRequiredAndDropsUnadoptedPins
   Harness h(GetParam());
   auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
   auto file = h.open(gate);
-  Scope scope(h.core);
+  Scope scope(h);
   auto round = std::make_unique<Round>(h.core, scope.ledger, scope.role, scope.account);
   round->require(range(file, CHUNK, 0, 1)); round->submit();
   auto destructor = std::async(std::launch::async, [round = std::move(round)]() mutable { round.reset(); });
@@ -400,7 +412,7 @@ TEST_P(CacheCoreConformance, RoundDestructionDrainsRequiredAndDropsUnadoptedPins
   scope.account->checkDrained();
   // Release drops pins, not cache residency; the reference cannot prove that an evictor reclaims them.
   ASSERT_TRUE(h.core->tryPin(*scope.ledger, *file, ReadExtent(CHUNK, 0, 1), PartKind::DOCS));
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
 }
 
 TEST_P(CacheCoreConformance, AdvisorySurvivesRoundAndDemandJoinsOneFetch) {
@@ -408,40 +420,40 @@ TEST_P(CacheCoreConformance, AdvisorySurvivesRoundAndDemandJoinsOneFetch) {
   auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
   auto count = std::make_shared<CountingReadSource>(gate);
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   auto read = range(file, CHUNK, 0, 1);
   { auto advice = scope.round(); advice.advise(read); advice.submit(); }
   auto demand = scope.round();
   DrainGate drain{gate};
   await([&] { return gate->pending().size() == 1; });
-  EXPECT_EQ(0, scope.account->bytes());
+  EXPECT_EQ(scope.expected(0), scope.account->bytes());
   EXPECT_FALSE(h.core->tryPin(*scope.ledger, *file, read.extent, read.kind));
   demand.require(read); demand.submit();
   gate->complete(gate->pending()[0]);
   demand.wait(); ASSERT_TRUE(demand.ok(0));
   EXPECT_EQ(1, count->snapshot().ops);
   EXPECT_EQ(CHUNK, count->snapshot().bytes);
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
 }
 
 TEST_P(CacheCoreConformance, AdvisoryAloneNeverChargesPinsOrReportsFailure) {
   Harness h(GetParam());
   auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
   auto file = h.open(gate);
-  Scope scope(h.core);
+  Scope scope(h);
   DrainGate drain{gate};
   { auto round = scope.round(); round.advise(range(file, CHUNK, 0, 1)); round.submit(); round.wait(); }
   await([&] { return gate->pending().size() == 1; });
   gate->complete(gate->pending()[0], readSourceError(gate->identity(), EIO));
-  EXPECT_EQ(0, scope.account->bytes());
+  EXPECT_EQ(scope.expected(0), scope.account->bytes());
   EXPECT_FALSE(h.core->tryPin(*scope.ledger, *file, ReadExtent(CHUNK, 0, 1), PartKind::DOCS));
   { auto round = scope.round(); round.advise(range(file, CHUNK, 0, 1)); round.submit(); }
   await([&] { return gate->pending().size() == 1; });
   gate->complete(gate->pending()[0]);
-  EXPECT_EQ(0, scope.account->bytes());
+  EXPECT_EQ(scope.expected(0), scope.account->bytes());
   // A later tryPin is the first entitlement charge, even though the advisory populated the bytes.
   ASSERT_TRUE(h.core->tryPin(*scope.ledger, *file, ReadExtent(CHUNK, 0, 1), PartKind::DOCS));
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
 }
 
 TEST_P(CacheCoreConformance, AdvisoryDoesNotRetainItsRequestAccount) {
@@ -451,7 +463,7 @@ TEST_P(CacheCoreConformance, AdvisoryDoesNotRetainItsRequestAccount) {
   DrainGate drain{gate};
   std::weak_ptr<Pins> account;
   {
-    Scope scope(h.core);
+    Scope scope(h);
     account = scope.account;
     auto round = scope.round();
     round.advise(range(file, CHUNK, 0, 1)); round.submit();
@@ -459,7 +471,7 @@ TEST_P(CacheCoreConformance, AdvisoryDoesNotRetainItsRequestAccount) {
   await([&] { return gate->pending().size() == 1; });
   EXPECT_TRUE(account.expired());
   gate->complete(gate->pending()[0]);
-  Scope later(h.core);
+  Scope later(h);
   ASSERT_TRUE(h.core->tryPin(*later.ledger, *file, ReadExtent(CHUNK, 0, 1), PartKind::DOCS));
 }
 
@@ -468,15 +480,15 @@ TEST_P(CacheCoreConformance, PinAccountsChargeUnionAcrossLedgersAndRequests) {
   auto source = h.ram(3 * CHUNK);
   auto file = h.open(source);
   auto shared = std::make_shared<Pins>();
-  Scope first(h.core, shared), second(h.core, shared), other(h.core);
+  Scope first(h, shared), second(h, shared), other(h);
   first.pin(range(file, source->size(), 0, CHUNK - 16));
   second.pin(range(file, source->size(), CHUNK - 8, 16));
-  EXPECT_EQ(2 * CHUNK, shared->bytes());
+  EXPECT_EQ(first.expected(2 * CHUNK), shared->bytes());
   other.pin(range(file, source->size(), 0, 1));
-  EXPECT_EQ(CHUNK, other.account->bytes());
-  first.close(); EXPECT_EQ(2 * CHUNK, shared->bytes());
+  EXPECT_EQ(other.expected(CHUNK), other.account->bytes());
+  first.close(); EXPECT_EQ(first.expected(2 * CHUNK), shared->bytes());
   second.close(); shared->checkDrained();
-  EXPECT_EQ(CHUNK, other.account->bytes());
+  EXPECT_EQ(other.expected(CHUNK), other.account->bytes());
   other.close(); other.account->checkDrained();
 }
 
@@ -484,14 +496,14 @@ TEST_P(CacheCoreConformance, PinAdmissionFailureRollsBackEveryNewChunk) {
   Harness h(GetParam());
   auto source = std::make_shared<CountingReadSource>(h.ram(2 * CHUNK));
   auto file = h.open(source);
-  Scope warmer(h.core, std::make_shared<Pins>(), ReadRole::OPERATION), scope(h.core);
+  Scope warmer(h, std::make_shared<Pins>(), ReadRole::OPERATION), scope(h, std::make_shared<Pins>(), ReadRole::OPERATION);
   warmer.pin(range(file, source->size(), 0, source->size()));
   auto calls = source->snapshot().calls;
   scope.account->limit(CHUNK);
   EXPECT_THROW(h.core->tryPin(*scope.ledger, *file, ReadExtent(source->size(), 0, source->size()), PartKind::DOCS), std::exception);
-  EXPECT_EQ(0, scope.account->bytes());
+  EXPECT_EQ(scope.expected(0), scope.account->bytes());
   ASSERT_TRUE(h.core->tryPin(*scope.ledger, *file, ReadExtent(source->size(), 0, 1), PartKind::DOCS));
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
   EXPECT_EQ(calls, source->snapshot().calls);
 }
 
@@ -499,13 +511,13 @@ TEST_P(CacheCoreConformance, RepeatedAdoptionOfTheSameCoverageStaysBounded) {
   Harness h(GetParam());
   auto count = std::make_shared<CountingReadSource>(h.ram(CHUNK));
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   auto read = range(file, CHUNK, 0, 1);
   auto initial = scope.pin(read);
   for (int i = 0; i < 32; ++i) scope.pin(read);
   h.allocations->limit(h.allocations->bytes() + 2 * CHUNK);
   for (int i = 0; i < 4096; ++i) ASSERT_EQ(initial.data(), scope.pin(read).data());
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
   EXPECT_EQ(1, count->snapshot().ops);
   EXPECT_EQ(expected(0), initial[0]);
   scope.close(); scope.account->checkDrained();
@@ -517,7 +529,7 @@ TEST_P(CacheCoreConformance, AdoptionNeedsNoAllocationAndPinsKeepTheFileAlive) {
   constexpr uint64_t chunks = 128;
   auto source = h.ram(chunks * CHUNK);
   auto file = h.open(source);
-  Scope scope(h.core, std::make_shared<Pins>(), ReadRole::PERSISTENT);
+  Scope scope(h, std::make_shared<Pins>(), ReadRole::PERSISTENT);
   ReadView saved;
   {
     auto round = scope.round();
@@ -534,7 +546,7 @@ TEST_P(CacheCoreConformance, AdoptionNeedsNoAllocationAndPinsKeepTheFileAlive) {
   }
   file.reset(); source.reset();
   checkBytes(saved, (chunks - 1) * CHUNK + 3);
-  EXPECT_EQ(chunks * CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(chunks * CHUNK), scope.account->bytes());
   scope.close(); scope.account->checkDrained();
 }
 
@@ -557,14 +569,14 @@ TEST_P(CacheCoreConformance, AllocationFailureAndPartialReservationRecover) {
   EXPECT_EQ(0, count->snapshot().calls);
   denied->checkDrained();
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   h.allocations->allowLarge(CHUNK);
   {
     auto round = scope.round();
     round.require(range(file, count->size(), 0, count->size()));
     round.submit(); round.wait();
     EXPECT_FALSE(round.ok(0));
-    EXPECT_EQ(0, scope.account->bytes());
+    EXPECT_EQ(scope.expected(0), scope.account->bytes());
   }
   EXPECT_FALSE(h.core->tryPin(*scope.ledger, *file, ReadExtent(count->size(), 0, count->size()), PartKind::DOCS));
   h.allocations->allowLarge(UINT64_MAX);
@@ -578,7 +590,7 @@ TEST_P(CacheCoreConformance, HardCapDropsAdviceAndFailsDemandWithAllDataPinned) 
   Harness h(GetParam(), budget);
   auto count = std::make_shared<CountingReadSource>(h.ram(2 * budget));
   auto file = h.open(count);
-  Scope scope(h.core), advice(h.core);
+  Scope scope(h), advice(h);
   auto pending = scope.round();
   uint64_t offset = 0;
   std::exception_ptr failure;
@@ -611,7 +623,7 @@ TEST_P(CacheCoreConformance, PartialSourceEnqueueFailureSettlesEverySlot) {
   gate->setEnqueueLimit(1);
   auto count = std::make_shared<CountingReadSource>(gate);
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   auto round = scope.round();
   DrainGate drain{gate};
   round.require(range(file, count->size(), 0, 1));
@@ -633,7 +645,7 @@ TEST_P(CacheCoreConformance, ExpiredSourceIsTerminalButResidentBytesRemainUsable
   auto source = std::make_shared<ExpiringSource>(h.ram(2 * CHUNK));
   auto count = std::make_shared<CountingReadSource>(source);
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   auto saved = scope.pin(range(file, count->size(), 0, 1));
   source->expire();
   for (int i = 0; i < 2; ++i) {
@@ -655,7 +667,7 @@ TEST_P(CacheCoreConformance, ConcurrentPinsOnOneLedgerAndRealDelayedFills) {
   auto delay = std::make_shared<DelayingReadSource>(h.ram(3 * CHUNK), ReadDelay{.latency = 2ms});
   auto count = std::make_shared<CountingReadSource>(delay);
   auto file = h.open(count);
-  Scope warmer(h.core), scope(h.core);
+  Scope warmer(h), scope(h);
   auto begin = std::chrono::steady_clock::now();
   auto whole = warmer.pin(range(file, count->size(), 0, count->size()));
   EXPECT_GE(std::chrono::steady_clock::now() - begin, 2ms);
@@ -671,7 +683,7 @@ TEST_P(CacheCoreConformance, ConcurrentPinsOnOneLedgerAndRealDelayedFills) {
     }
   }));
   for (auto& worker : workers) worker.get();
-  EXPECT_EQ(3 * CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(3 * CHUNK), scope.account->bytes());
   EXPECT_EQ(calls, count->snapshot().calls);
   scope.close(); scope.account->checkDrained();
 }
@@ -687,14 +699,14 @@ TEST_P(CacheCoreConformance, IdentityConflictsAndExtentValidation) {
   EXPECT_THROW(h.core->open(source->identity(), CHUNK - 1, source, h.allocations), std::exception);
   auto larger = std::make_shared<RAMReadSource>(std::shared_ptr<char[]>(new char[2 * CHUNK]), 2 * CHUNK, source->identity());
   EXPECT_THROW(h.open(larger), std::exception);
-  Scope scope(h.core);
+  Scope scope(h);
   EXPECT_THROW(h.core->tryPin(*scope.ledger, *file, ReadExtent(CHUNK + 1, 0, 1), PartKind::DOCS), std::exception);
 }
 
 TEST_P(CacheCoreConformance, LivePinKeepsCanonicalIdentityAcrossReopen) {
   Harness h(GetParam());
   auto count = std::make_shared<CountingReadSource>(h.ram(CHUNK));
-  Scope scope(h.core);
+  Scope scope(h);
   auto file = h.open(count);
   auto saved = scope.pin(range(file, CHUNK, 3, 17));
   file.reset();
@@ -704,7 +716,7 @@ TEST_P(CacheCoreConformance, LivePinKeepsCanonicalIdentityAcrossReopen) {
   if (hit) { EXPECT_EQ(saved.data(), hit->data()) << "[cache contract] one address per live identity"; }
   checkBytes(saved, 3);
   EXPECT_EQ(1, count->snapshot().ops);
-  EXPECT_EQ(CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
 }
 
 TEST_P(CacheCoreConformance, LastHandleCloseRacesReopen) {
@@ -765,7 +777,7 @@ TEST_P(CacheCoreConformance, SourceMaximumSmallerThanChunkIsRespected) {
   constexpr uint64_t maximum = CHUNK / 3 + 1;
   auto count = std::make_shared<CountingReadSource>(std::make_shared<LimitedSource>(h.ram(CHUNK + 17), maximum));
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   auto round = scope.round();
   round.require(range(file, count->size(), 0, count->size()));
   round.submit(); round.wait();
@@ -785,7 +797,7 @@ TEST_P(CacheCoreConformance, IncreasingOverlapsKeepLedgerMemoryBounded) {
   constexpr uint64_t allowance = 512 * chunks;
   auto count = std::make_shared<CountingReadSource>(h.ram(chunks * CHUNK));
   auto file = h.open(count);
-  Scope scope(h.core);
+  Scope scope(h);
   auto whole = scope.pin(range(file, count->size(), 0, count->size()));
   auto calls = count->snapshot().calls;
   h.allocations->limit(h.allocations->bytes() + allowance);
@@ -803,7 +815,7 @@ TEST_P(CacheCoreConformance, IncreasingOverlapsKeepLedgerMemoryBounded) {
   // All coverage is already owned: allow linear indexing space, never one record per interval.
   EXPECT_LE(bytes, (long)allowance) << "[cache contract] overlapping asks cannot accumulate quadratic ledger metadata";
   EXPECT_EQ(calls, count->snapshot().calls);
-  EXPECT_EQ(chunks * CHUNK, scope.account->bytes());
+  EXPECT_EQ(scope.expected(chunks * CHUNK), scope.account->bytes());
 }
 
 TEST_P(CacheCoreConformance, ChildLedgerReusesParentCoverageWithoutAllocating) {
@@ -811,7 +823,7 @@ TEST_P(CacheCoreConformance, ChildLedgerReusesParentCoverageWithoutAllocating) {
   Harness h(GetParam());
   auto count = std::make_shared<CountingReadSource>(h.ram(2 * CHUNK));
   auto file = h.open(count);
-  Scope parent(h.core);
+  Scope parent(h);
   auto saved = parent.pin(range(file, count->size(), 3, 17));
   auto child = h.core->createLedger(parent.role, parent.account, parent.ledger);
   auto accepted = h.allocations->totalAccepted();
@@ -822,7 +834,7 @@ TEST_P(CacheCoreConformance, ChildLedgerReusesParentCoverageWithoutAllocating) {
   EXPECT_EQ(0, bytes) << "[cache contract] borrowing parent coverage creates no child record";
   // Background releases cannot hide a new reservation in this cumulative counter.
   EXPECT_EQ(accepted, h.allocations->totalAccepted()) << "[cache contract] borrowing requires no ledger allocation";
-  EXPECT_EQ(CHUNK, parent.account->bytes());
+  EXPECT_EQ(parent.expected(CHUNK), parent.account->bytes());
   EXPECT_EQ(calls, count->snapshot().calls);
   ASSERT_TRUE(view); EXPECT_EQ(saved.data(), view->data());
   h.core->release(*child); child.reset();
@@ -835,7 +847,7 @@ TEST_P(CacheCoreConformance, ChildLedgerReusesParentCoverageWithoutAllocating) {
   ASSERT_TRUE(round.ok(0)); ASSERT_TRUE(round.ok(1));
   auto added = round.view(1);
   round.adopt();
-  EXPECT_EQ(2 * CHUNK, parent.account->bytes());
+  EXPECT_EQ(parent.expected(2 * CHUNK), parent.account->bytes());
   checkBytes(added, CHUNK + 3);
 }
 
@@ -867,7 +879,7 @@ TEST_P(CacheCoreConformance, ChildLedgerValidatesAndRetainsParent) {
 TEST_P(CacheCoreConformance, CompletionCanReenterTheEngine) {
   Harness h(GetParam());
   auto file = h.open(h.ram(CHUNK));
-  Scope scope(h.core);
+  Scope scope(h);
   auto read = range(file, CHUNK, 0, 1);
   std::promise<void> complete;
   auto done = complete.get_future();
@@ -884,7 +896,7 @@ TEST_P(CacheCoreConformance, CompletionCanSubmitColdWorkWithoutWaiting) {
   Harness h(GetParam());
   auto gate = std::make_shared<GatedReadSource>(h.ram(2 * CHUNK));
   auto file = h.open(gate);
-  Scope first(h.core), second(h.core);
+  Scope first(h), second(h);
   auto a = range(file, gate->size(), 0, 1);
   auto b = range(file, gate->size(), CHUNK, 1);
   std::promise<void> returned, complete;
@@ -918,14 +930,16 @@ TEST_P(CacheCoreConformance, EvictionReclaimsReleasedDataButProtectsSlack) {
   Harness h(GetParam(), 4 * 1024 * 1024);
   auto source = h.ram(8 * 1024 * 1024);
   auto file = h.open(source);
-  Scope keeper(h.core);
+  // This case tests recording eviction; the headroom drain has dedicated forced-switch cases.
+  if (GetParam().startRecording) GetParam().startRecording(*h.core);
+  Scope keeper(h);
   auto view = keeper.pin(range(file, source->size(), CHUNK - 1, 1));
   for (uint64_t offset = 2 * CHUNK; offset < source->size(); offset += CHUNK) {
-    Scope temporary(h.core);
+    Scope temporary(h);
     temporary.pin(range(file, source->size(), offset, 1));
   }
   checkBytes(ReadView(view.data(), 17), CHUNK - 1);
-  EXPECT_EQ(2 * CHUNK, keeper.account->bytes());
+  EXPECT_EQ(keeper.expected(2 * CHUNK), keeper.account->bytes());
 }
 
 } // namespace luxir::test

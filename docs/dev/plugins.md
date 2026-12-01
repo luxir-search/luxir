@@ -307,9 +307,80 @@ its documents), and a `query_count` leaf op that counts a segment-local query
 within its input domain. The plugin has two HTTP routes and a per-node state
 with query, op and route counters. The makers and handlers reach that state
 through their contexts.
+Its `example_bounds_overlap` merge policy is covered by `MergePolicyPluginTest`.
 `PluginExtensionTest` and `PluginQueryTest` exercise the plugin end to end,
 including independent live nodes; `PluginTest` covers registry validation and
 state creation/destruction order.
+
+## Merge policies
+
+`Registries::mergePolicies` (`src/luxir/index/MergePolicyRegistry.h`) maps names to
+merge policy makers. `log` (`LogMergePolicy`) is built in and is the default.
+A schema request that supplies `merge_policy` builds it once with the built-in
+default merge factor. An unknown name or a param the maker refuses is an
+`invalid_schema` error. A `mode=set` update that omits `merge_policy` keeps it
+without re-checking it. Stored schemas with invalid policies load with a warning
+and use the default policy. Each writer caches its policy instance by the
+schema's policy spec and the node merge factor.
+
+The maker receives a `MergePolicyContext` with `params` (a `ParamReader`) and
+`nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime). It returns
+a `std::unique_ptr<MergePolicy>`. The registry rejects any unread params.
+
+A policy (`src/luxir/index/MergePolicy.h`) implements one call:
+
+```cpp
+std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const;
+```
+
+`segments` are the collection's live segments in segId order, each with `maxDoc`,
+`liveDocs`, `rows` (the largest physical row space: `maxDoc`, or more for nested child
+rows), `bytes`, the update version range (`minVersion`/`maxVersion`, which follows
+ingest order), `firstCommitTime` and a `summary`. `summary->field(name)` reads a
+root-level physical field's `FieldRecordHeader` from the catalog. It returns
+`nullopt` for an unavailable field, including fields of nested child rows.
+The header has the persisted type, flags, counts and typed bounds. Its counts
+and bounds include deleted documents. The bounds are conservative for live
+documents and are `std::monostate` when the field has no values to bound or its
+type keeps no bounds. Copy the `PackedTerm` name and dictionary endpoint bytes
+if you need them after the policy call. The first lookup can open the segment
+core, which the writer caches.
+
+Each `MergeSpec` lists segment ids to merge into one, most urgent first. The
+optional `level(segment)` is reported as the segment's `merge_level` in stats.
+
+The writer asks after a flush, a merge, force-merge resume, or a change to the
+published policy selection or node merge factor. It asks again when a scheduled
+merge starts. It runs one merge at a time, trying specs in policy order. It
+trims unknown, empty, merging and duplicate sources and skips sets left with
+fewer than two segments. If admission leaves fewer than two sources or the
+merge fails, the writer skips that source set until a member leaves the live
+set or its deletes change.
+
+Calls hold the writer's index lock, so keep them to in-memory work beyond the
+summary reads. A policy that throws is logged and treated as choosing nothing.
+Names are `[a-z0-9_]+`. The registry rejects duplicates and built-in names.
+To extend the built-in, build it inside your maker with
+`MergePolicyRegistry::global().make("log", params, ...)` or construct
+`LogMergePolicy` and delegate to it.
+
+The example plugin registers `example_bounds_overlap`. The `field` param names
+a root-level numeric or indexed string field. The policy groups segments whose
+bounds overlap and merges groups of at least `min_segments`. It compares
+numeric bounds in encoded order and string dictionary endpoints bytewise,
+including rounded, exclusive and unbounded endpoints.
+
+```cpp
+r.mergePolicies.add("example_bounds_overlap", [](const luxir::MergePolicyContext& ctx) {
+  std::string field(ctx.params.requireString("field"));
+  int64_t minSegments = ctx.params.getInt("min_segments", 2);
+  if (minSegments < 2) ctx.params.fail("min_segments", "must be at least 2");
+  return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments);
+});
+```
+
+`MergePolicyPluginTest` selects it per collection, checks which segments it merges,
+switches the collection to `log` and checks the error for an unknown name.
 
 ## Analysis components
 

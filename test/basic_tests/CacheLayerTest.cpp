@@ -6,6 +6,7 @@
 #include "test/CacheTestUtils.h"
 #include "test/TestUtils.h"
 #include "luxir/store/ReadAdvice.h"
+#include "luxir/server/Stats.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScope.h"
 #include "luxir/store/ReadOnlyDirectory.h"
@@ -38,7 +39,8 @@ void query(LuxirNode& node, const CollectionId& id, uint64_t found = 2) {
   req->execute(-2);
   ASSERT_TRUE(req->ok()) << req->errorMsg();
   EXPECT_EQ(found, req->responses[0]->proto.ops.at("q")->docList()->found.value());
-  EXPECT_GT(req->readPinnedPeak(), 0u);
+  EXPECT_EQ(0u, req->readPinnedPeak());
+  EXPECT_STREQ("headroom", req->readScope.protection());
 }
 
 void populate(LuxirNode& node, const CollectionId& id = CollectionId::of("main")) {
@@ -112,6 +114,13 @@ TEST_P(CacheLayerTest, NodeQueriesChargeTheNodeTenantAndIncarnation) {
   EXPECT_GT(stats.fetches, 0u);
   EXPECT_GT(stats.residentBytes, 0u);
   EXPECT_LE(stats.chargedBytes, CAPACITY);
+  std::pmr::monotonic_buffer_resource resource;
+  api::StatsResponse response;
+  gatherStats(node, {}, response, resource);
+  ASSERT_TRUE(response.memory->range_cache);
+  EXPECT_EQ("headroom", response.memory->range_cache->mode);
+  EXPECT_EQ(CAPACITY / 8, response.memory->range_cache->headroom_reserve_bytes);
+  EXPECT_EQ(0u, response.memory->range_cache->drain_admission_failures);
   if (GetParam() != "ram") {
     EXPECT_TRUE(waitForCache([&] { return root->bytes() == cache->cacheStorage()->engine()->stats().chargedBytes; }));
   } else {
@@ -152,10 +161,28 @@ TEST(CacheLayerConfigurationTest, OptionsRequireAPositiveCapAndRejectUnknownOrRe
   EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
 }
 
+TEST(CacheLayerConfigurationTest, HeadroomOptionsExposeTheEffectiveGapAndForcedRecording) {
+  for (bool enabled : {false, true}) {
+    auto config = cachedConfig();
+    CLI::App app; config.addOptions(app);
+    app.parse(enabled ? "--store.option cache.headroom=true --store.option cache.headroom-reserve-bytes=3MiB"
+                      : "--store.option cache.headroom=false --store.option cache.headroom-reserve-bytes=3MiB");
+    LuxirNode node(config, LuxirNode::Mode::PULL);
+    auto stats = node.collections().storage().find<CacheDirFactory>()->stats();
+    EXPECT_EQ(enabled, stats.headroom);
+    EXPECT_EQ(3u << 20, stats.headroomReserveBytes);
+  }
+  for (auto value : {"32MiB", "33MiB"}) {
+    auto config = cachedConfig();
+    config.store.options["cache"]["headroom-reserve-bytes"] = value;
+    EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+  }
+}
+
 TEST(CacheLayerConfigurationTest, PinLimitIsConfiguredSeparatelyFromHeapAndStorageLimits) {
   auto config = cachedConfig();
   CLI::App app; config.addOptions(app);
-  app.parse("--store.option cache.request-pin-bytes=1");
+  app.parse("--store.option cache.request-pin-bytes=1 --store.option cache.headroom=false");
   LuxirNode node(config, LuxirNode::Mode::PULL);
   populate(node);
   auto req = localReq(node.getSearchEngine());

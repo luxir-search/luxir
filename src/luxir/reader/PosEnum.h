@@ -139,7 +139,7 @@ public:
       if (numToSkip <= leftInBlock) {
         posBufIdx += (int32_t) numToSkip;
         posOrd += numToSkip;
-        posBufLimit = std::min(posBufIdx + docsEnum.tfreq, posBufEnd);
+        posBufLimit = posBufIdx + std::min(docsEnum.tfreq, posBufEnd - posBufIdx);
         return;
       }
 

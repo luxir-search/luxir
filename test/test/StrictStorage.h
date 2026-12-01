@@ -30,6 +30,7 @@ public:
 private:
   std::shared_ptr<AllocationAccount> allocations;
   std::shared_ptr<cache::CacheCore> core;
+  std::shared_ptr<cache::CacheCore> engine; // Unwrapped engine, for quiescent borrower-lifetime checks.
   std::shared_ptr<StrictReadObserver> observer;
   mutable std::mutex mutex;
   std::map<std::string, FileStats, std::less<>> files;
@@ -37,10 +38,17 @@ private:
   std::atomic<uint64_t> injectedFailures{0};
 
 public:
+  struct ReadCounts {
+    uint64_t virtualPins; // Production inline hits bypass the virtual seam.
+    uint64_t rounds;
+    uint64_t ledgers;
+  };
   // Selected before creating test nodes; explicit reference fixtures are unaffected.
   static inline bool productionEngine = false;
-  StrictStorageCounters();
+  explicit StrictStorageCounters(uint64_t chunkBytes = 64ULL << 10);
   uint64_t sourceReads() const;
+  ReadCounts readCounts() const;
+  uint64_t discardUnpinned(); // Reference churn or a forced production eviction pass; returns bytes discarded.
   void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;

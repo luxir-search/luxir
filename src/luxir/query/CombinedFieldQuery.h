@@ -507,12 +507,12 @@ public:
         docCount = std::max(docCount, stats.docsWithField);
         sumTotalTermFreq += (double)query.weights[i] * (double)stats.sumTotalTermFreq;
       }
-      hasNorms = fieldHasNorms.value_or(false);
+      hasNorms = (flags & NEED_SCORES) && fieldHasNorms.value_or(false);
       for (size_t i = 0; i < query.terms.size(); i++) {
         const auto& term = query.terms[i];
         auto* fieldInfo = fieldInfos[term.field];
         termInfos[i] = fieldInfo == nullptr ? nullptr
-            : context.getCachedTerminfo(*fieldInfo, term.text);
+            : context.getCachedTerminfo(*fieldInfo, term.text, TERM_STATS | TERM_DOCS);
         if (termInfos[i] != nullptr) {
           anyTerm = true;
           const auto& stats = termInfos[i]->termStats;
@@ -530,7 +530,10 @@ public:
         simScorer = context.pool.make<Similarity::BM25Scorer>(
             multiplier, similarity.k1, similarity.b, idf, avgdl, hasNorms);
       }
-      if (simScorer != nullptr && hasNorms) useNormTables(context);
+      if (simScorer != nullptr && hasNorms) {
+        for (auto* field : fieldInfos) if (field) context.bindFieldNorms(*field);
+        useNormTables(context);
+      }
     }
 
     const Similarity::TermStats& getTermStats() const { return termStats; }
@@ -629,6 +632,9 @@ public:
         if (segInfo == nullptr) continue;
         assert(FieldType::storage(segInfo->type) == FieldType::Storage::TEXT);
         if (!segInfo->norms()) continue;
+#ifndef NDEBUG
+        fieldInfos[i]->assertNormsReady((size_t)segment.ord);
+#endif
         auto* reader = targetPool.make<NormsReader>(segment.postingsReader(), *segInfo);
         lastNormsField = i;
         const double* lengths = normTables->lengths + i * 256;

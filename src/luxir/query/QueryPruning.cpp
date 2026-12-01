@@ -24,6 +24,8 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
 #ifndef NDEBUG
   ReadVerification::RootScope verify(query, planning, flags, multiplier, emptyWeight);
 #endif
+  auto previousSegments = std::exchange(consumerSegments, mask.consumers());
+  auto restoreSegments = scope_guard([&] { consumerSegments = previousSegments; });
   auto* weight = emptyWeight ? pool.make<MatchNoDocsQuery::Weight>(*this, query, flags)
                              : query.buildWeight(*this, flags, multiplier);
   assert(!weight->needsPrepare() || mayPrepare);

@@ -11,10 +11,15 @@
 namespace luxir::cache {
 
 // Named points of the slow paths, for tests that force an interleaving. No pin group, file or
-// registry lock is held at any of them. The PASS and SCAN points and CLOSE_MARKED run with the
+// registry lock is held except at META_RETURN. PASS, SCAN, CLOSE_MARKED, HEADROOM_SWITCH and HEADROOM_GRACE run with the
 // coordinator mutex held: a hook there may pin, submit, adopt and release, but it must not run a
-// pass, close a file's last handle, or release a ledger that names a closed file.
+// pass, close a file's last handle, or release a ledger that names a closed file. TICKET_DETACHED
+// holds protectionMu: it may pin, but not adopt. META_RETURN may hold any core lock: it must neither
+// reenter the core nor throw; a test must choose a lock-free caller before pausing it.
 enum class HookPoint : uint8_t {
+  PIN_PREPARE,     // Before choosing immutable record topology and growing a node or index; no lock held.
+  TICKET_DETACHED, // Ticket adoption has moved the recipient's parent ownership, before restoring its alias.
+  META_RETURN,     // Charged bytes returned, before the metadata component of the pressure predicate changes.
   PIN_SLOW,        // tryPin found no coverage in its ledger and has not yet recorded the pin.
   OPEN_BUILT,      // open() looked up its identity, found nothing and built a state it has not yet published.
   CLOSE_BEGIN,     // A handle's last reference is gone; its close has not taken any lock yet.
@@ -25,7 +30,16 @@ enum class HookPoint : uint8_t {
   PASS_SCANNED,    // Every node is scanned; no victim is resolved yet.
   PASS_FREEING,    // A run of unpinned victims is marked freeing; its memory is not yet discarded.
   PASS_DISCARDED,  // The run's memory is discarded; its chunks are not yet published absent.
-  PASS_END
+  PASS_END,
+  HEADROOM_ENTER,  // Before the tentative stripe increment.
+  HEADROOM_VALIDATE, // After increment, before validating the full gate generation.
+  HEADROOM_SWITCH, // The coordinator observes recording mode, before the drain scan.
+  HEADROOM_ARM,    // After a failed drain/grace scan, before arming; no lock is held.
+  HEADROOM_WAIT,   // Armed, final count check nonzero, sampled kick current; immediately before wait.
+  PRESSURE_ARM,    // Background reserve was sufficient, before arming; no lock is held.
+  PRESSURE_WAIT,   // Armed, final reserve check sufficient, sampled kick current; immediately before wait.
+  HEADROOM_GRACE,  // A close batch was sealed and the generation advanced; reclaimMu is held.
+  ADMISSION_RECLAIMED // A required admission spent its reclaim attempt; no lock is held.
 };
 
 struct CacheOptions {
@@ -38,10 +52,12 @@ struct CacheOptions {
   // of resident bytes does not have to evict, and cannot fail, just because data filled the cap.
   // Bookkeeping beyond it competes with data. Zero: 1/256 of the cap.
   uint64_t bookkeepingReserveBytes = 0;
+  bool headroom = true; // REQUEST roots may omit records until the first pressure switch.
+  uint64_t headroomReserveBytes = 0; // Zero means capacityBytes / 8; not a second capacity reservation.
   bool evict = true;  // False is the bring-up mode: every cap is enforced and nothing is evicted.
   uint64_t reclaimBatchBytes = 16 * 1024 * 1024;  // Victims one coordinator pass retires.
-  // Headroom the background coordinator keeps under capacityBytes. Zero runs no thread: reclaim then
-  // happens only as the one attempt of a required ask.
+  // Headroom the background coordinator keeps under capacityBytes. Zero disables background eviction;
+  // the headroom coordinator still services pressure drains and closed-file grace periods.
   uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
@@ -52,7 +68,17 @@ struct CacheOptions {
   std::function<bool()> testFailDiscard;    // When set and true, the next discard of chunk memory fails.
 };
 
-// A required ask did not fit: the caps were reached and the one bounded reclaim attempt freed too little.
+enum class HeadroomSwitch : uint8_t { NONE, RESERVE, REQUIRED, EXPLICIT };
+inline const char* switchName(HeadroomSwitch reason) noexcept {
+  switch (reason) {
+    case HeadroomSwitch::RESERVE: return "reserve";
+    case HeadroomSwitch::REQUIRED: return "required_admission";
+    case HeadroomSwitch::EXPLICIT: return "explicit_reclaim";
+    default: return "none";
+  }
+}
+
+// A required ask did not fit: bounded reclaim freed too little, or the headroom drain prevented it.
 class CacheFullError : public std::runtime_error {
   uint64_t neededBytes;
   uint64_t budgetBytes;
@@ -60,27 +86,40 @@ class CacheFullError : public std::runtime_error {
   uint64_t loadingBytes;
   uint64_t pinnedBytes;
   bool didScan;
+  bool drain; // Reclamation was unavailable while unrecorded owners drained.
 public:
   CacheFullError(uint64_t needed, uint64_t budget, uint64_t charged, uint64_t loading, uint64_t pinnedObserved,
-                 bool scanned);
+                 bool scanned, bool draining = false);
   uint64_t needed() const noexcept { return neededBytes; }
   uint64_t budget() const noexcept { return budgetBytes; }  // Zero when an allocation account refused, not the core.
   uint64_t charged() const noexcept { return chargedBytes; }
   uint64_t loading() const noexcept { return loadingBytes; }
   // Bytes the reclaim attempt retired and found pinned. Observed by that one scan, not a total.
   uint64_t pinnedObserved() const noexcept { return pinnedBytes; }
-  bool scanned() const noexcept { return didScan; }  // False when eviction is off: no attempt ran.
+  bool draining() const noexcept { return drain; }
+  bool scanned() const noexcept { return didScan; }  // False when eviction is off or a headroom drain prevented a scan.
 };
 
 // A snapshot of counters for tests, measurement and diagnostics. Each field is read on its own.
 struct CacheStats {
+  bool headroom = false;
+  bool draining = false;
+  uint64_t headroomReserveBytes = 0;
+  uint64_t headroomRequests = 0;
+  uint64_t switchTimeNs = 0; // Steady-clock timestamp; zero before switching.
+  HeadroomSwitch switchReason = HeadroomSwitch::NONE;
+  uint64_t drainNs = 0; // Elapsed while draining, final once drained.
+  uint64_t drainAdmissionFailures = 0;
+  uint64_t closedGraceBytes = 0;
+  uint64_t ledgerCreations = 0; // Debug diagnostics only; no per-ledger release-build counter work.
+
   uint64_t chargedBytes = 0;      // Everything now charged: data, file state and engine bookkeeping.
   uint64_t peakChargedBytes = 0;
   uint64_t engineBytes = 0;       // Of chargedBytes: the engine's own bookkeeping.
   uint64_t staleChunks = 0;       // Chunks whose memory could not be discarded: charged, not readable.
   uint64_t loadingBytes = 0;
   uint64_t residentBytes = 0;
-  uint64_t files = 0;             // File states alive, including ones kept only by ledger records.
+  uint64_t files = 0;             // File states alive, including ones waiting for records or close grace.
   uint64_t ledgerNodes = 0;       // Ledger nodes ever created; idle ones stay pooled.
   uint64_t ledgerGroups = 0;      // Pin groups ever created; idle ones stay pooled.
   uint64_t fetches = 0;           // Source ops completed.

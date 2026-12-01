@@ -65,11 +65,12 @@ public:
 
 void printBreakdown(std::string_view field, const TextWriter::DocsFileBytes& b) {
   std::printf("%-5s docs=%8llu  l1=%7llu l0=%7llu fullDocs=%7llu fullFreqs=%7llu"
-              " tailDocs=%7llu tailFreqs=%7llu | terms pulsed=%llu tailOnly=%llu blocks=%llu\n",
+              " tailDocs=%7llu tailFreqs=%7llu directory=%7llu | terms pulsed=%llu tailOnly=%llu blocks=%llu\n",
               std::string(field).c_str(), (unsigned long long) b.total(),
-              (unsigned long long) b.l1Headers, (unsigned long long) b.l0Headers,
+              (unsigned long long) b.groupCheckpoints, (unsigned long long) b.l0Headers,
               (unsigned long long) b.fullDocs, (unsigned long long) b.fullFreqs,
               (unsigned long long) b.tailDocs, (unsigned long long) b.tailFreqs,
+              (unsigned long long) b.groupTable,
               (unsigned long long) b.pulsedTerms, (unsigned long long) b.tailOnlyTerms,
               (unsigned long long) b.blockTerms);
 }
@@ -112,10 +113,15 @@ TEST_F(PostingsSizeTest, docsFileBreakdown) {
   auto byField = TextWriter::docsFileBytesByField();
   ASSERT_EQ(3u, byField.size());
   uint64_t docsTotal = 0;
+  auto& reader = index.reader->segments()[0].postingsReader();
   for (const char* field : {"body", "id", "tag"}) {
     const auto& bytes = byField.at(field);
     printBreakdown(field, bytes);
     docsTotal += bytes.total();
+    const auto* terms = reader.fieldInfo(field)->terms();
+    uint64_t catalogBytes = 0;
+    for (const auto& run : terms->runs) catalogBytes += run.docs.bytes;
+    EXPECT_EQ(catalogBytes, bytes.total()) << field;
   }
   uint64_t segmentBytes = index.reader->segments()[0].postingsReader().core().sizeInBytes();
   std::printf("docs files total=%llu segment total=%llu\n",
@@ -132,9 +138,10 @@ TEST_F(PostingsSizeTest, docsFileBreakdown) {
   // blocks pay L1 and L0 headers: at least one of each per such term.
   for (const auto& [field, bytes] : byField) {
     EXPECT_GE(bytes.l0Headers, bytes.blockTerms) << field;
-    EXPECT_LE(bytes.l1Headers, bytes.blockTerms * 64) << field;
+    EXPECT_LE(bytes.groupCheckpoints + bytes.groupTable, bytes.blockTerms * 64) << field;
   }
-  EXPECT_LT(byField.at("tag").l1Headers + byField.at("tag").l0Headers, 200u);
+  const auto& tagsBytes = byField.at("tag");
+  EXPECT_LT(tagsBytes.groupCheckpoints + tagsBytes.groupTable + tagsBytes.l0Headers, 200u);
 }
 
 namespace {

@@ -15,6 +15,7 @@
 #include "luxir/query/FuzzyQuery.h"
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/MinScoreQuery.h"
+#include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/ParseContext.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/QueryPruning.h"
@@ -189,20 +190,20 @@ TEST_F(ReadDeclarationTest, DeclaredEntryResolvesOnlyOnLookup) {
   cache.declareTerm("body_w", "alpha", TERM_STATS);
   cache.declareTerm("body_w", "alpha", TERM_DOCS);
   cache.declareTerm("body_w", "alphx", TERM_STATS);
-  EXPECT_TRUE(field.unresolved);
+  EXPECT_TRUE(field.unresolved());
   EXPECT_TRUE(field.termsEnums.empty());
   EXPECT_TRUE(field.termInfos.at("alpha").unresolved);
   ASSERT_EQ(&field, cache.getCachedFieldInfo("body_w"));
-  auto* term = cache.getCachedTerminfo(field, "alpha");
+  auto* term = cache.getCachedTerminfo(field, "alpha", TERM_STATS | TERM_DOCS | TERM_POSITIONS);
   ASSERT_NE(nullptr, term);
   EXPECT_FALSE(term->unresolved);
-  EXPECT_EQ(TERM_STATS | TERM_DOCS, term->requested);
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, term->cold->requested->products);
   EXPECT_EQ(TERM_STATS | TERM_DOCS | TERM_POSITIONS, term->available(0));
-  EXPECT_EQ(nullptr, cache.getCachedTerminfo(field, "alphx"));
+  EXPECT_EQ(nullptr, cache.getCachedTerminfo(field, "alphx", TERM_STATS | TERM_DOCS | TERM_POSITIONS));
   EXPECT_FALSE(field.termInfos.at("alphx").unresolved);
-  EXPECT_EQ(0, field.termInfos.at("alphx").available(0));
+  EXPECT_EQ(TERM_STATS | TERM_DOCS | TERM_POSITIONS, field.termInfos.at("alphx").available(0));
   cache.declareTerm("body_w", "alphx", FIELD_NORMS);
-  EXPECT_EQ(TERM_STATS | FIELD_NORMS, field.termInfos.at("alphx").requested);
+  EXPECT_EQ(TERM_STATS | FIELD_NORMS, field.termInfos.at("alphx").cold->requested->products);
 }
 
 TEST_F(ReadDeclarationTest, DeclaredTermInMissingFieldIsNotFound) {
@@ -211,9 +212,9 @@ TEST_F(ReadDeclarationTest, DeclaredTermInMissingFieldIsNotFound) {
   TermFactsCache cache(pool, *view);
   auto& field = cache.declareField("missing_w");
   cache.declareTerm("missing_w", "alpha", TERM_STATS);
-  EXPECT_TRUE(field.unresolved);
+  EXPECT_TRUE(field.unresolved());
   EXPECT_EQ(nullptr, cache.getCachedFieldInfo("missing_w"));
-  EXPECT_FALSE(field.unresolved);
+  EXPECT_FALSE(field.unresolved());
   Similarity::TermStats stats;
   EXPECT_FALSE(cache.lookupTermStats("missing_w", "alpha", stats));
 }
@@ -267,10 +268,15 @@ TEST_F(ReadDeclarationTest, JoinProjectsIntoChildViewWithReductionFlags) {
   schema.set(nested.collection());
   CollectionHelper::UpdateBuilder input;
   input.addRaw([](auto& doc, auto& mr) {
-    ASSERT_TRUE(api::read_json(doc, R"({"id":"one","items":{"text":"alpha"}})", mr));
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"one","price_i":0,"items":{"text":"alpha"}})", mr));
   });
   input.commit();
   ASSERT_TRUE(nested.submit(input).success);
+  CollectionHelper::UpdateBuilder second;
+  second.addRaw([](auto& doc, auto& mr) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"two","price_i":1,"items":{"text":"alpha"}})", mr));
+  });
+  ASSERT_TRUE(nested.submit(second.commit()).success);
 
   auto req = localReq(nested.getSearchEngine());
   req->reader = nested.getIndexWriter()->snapshots.readers.getReader();
@@ -284,6 +290,8 @@ TEST_F(ReadDeclarationTest, JoinProjectsIntoChildViewWithReductionFlags) {
     auto child = qb::match(req->mr, "text", "alpha");
     if (reduction == "uniform") child = qb::constantScore(req->mr, child, 2);
     auto wire = qb::toParent(req->mr, "items", child, reduction == "none" ? "none" : "max");
+    wire = qb::boolean(req->mr, {wire}, {}, {}, {qb::range(req->mr, "price_i",
+        qb::valI64(req->mr, 0), nullptr, qb::valI64(req->mr, 0), nullptr)});
     auto* query = ProtobufQueryParser(parse).parse(wire);
     query->validateLogical(planning);
     reads.root(*query, planning, Query::NEED_SCORES);
@@ -296,6 +304,8 @@ TEST_F(ReadDeclarationTest, JoinProjectsIntoChildViewWithReductionFlags) {
       EXPECT_EQ("items.text", field);
       if (term) {
         EXPECT_EQ("alpha", *term);
+        EXPECT_TRUE(demand.docs.all());
+        if (reduction == "max") { EXPECT_TRUE(demand.norms.all()); }
         EXPECT_EQ(TERM_STATS | TERM_DOCS | (reduction == "max" ? FIELD_NORMS : 0),
                   demand.products);
       }
@@ -405,7 +415,7 @@ TEST_F(ReadDeclarationTest, AnotherRootsDeclarationDoesNotCoverLookups) {
   context.createRootWeight(first, 0);
   auto* field = (**planning.sharedTermFacts).getCachedFieldInfo("body_w");
   ASSERT_NE(nullptr, field);
-  EXPECT_EQ(TERM_STATS | TERM_DOCS, field->termInfos.at("alpha").requested);
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, field->termInfos.at("alpha").cold->requested->products);
   ReadVerification::suppressForTests(QueryKind::TERM);
   reads.root(second, planning, 0);
   try {
@@ -414,6 +424,111 @@ TEST_F(ReadDeclarationTest, AnotherRootsDeclarationDoesNotCoverLookups) {
   } catch (const std::logic_error& error) {
     EXPECT_TRUE(std::string_view(error.what()).ends_with("term alpha")) << error.what();
   }
+}
+
+TEST_F(ReadDeclarationTest, ProductAndMaskChecksArePerRootEvenAfterAnotherRootBindsEverything) {
+  CollectionHelper multi("read_masks");
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(multi.index(flatdoc("id", std::to_string(i), "body_w", "alpha beta", "price_i", (int64_t)i),
+                            UpdateMessage::COMMIT).success);
+  }
+  auto view = multi.getIndexWriter()->snapshots.readers.getReader();
+  MemPool pool;
+  Query::Context context(pool, *view);
+  auto& planning = context.planningContext();
+  TermQuery alpha("body_w", "alpha");
+  NumericPredicateQuery price("price_i", 0, 0);
+  Query* required[] = {&alpha};
+  Query* filter[] = {&price};
+  BooleanQuery selected(required, {}, {}, filter);
+  alpha.validateLogical(planning); selected.validateLogical(planning);
+  ReadVerification reads(false);
+  reads.root(alpha, planning, Query::NEED_SCORES);
+  reads.root(alpha, planning, 0);
+  reads.root(selected, planning, 0);
+  context.createRootWeight(alpha, Query::NEED_SCORES);
+  auto* field = context.getCachedFieldInfo("body_w");
+  {
+    ReadVerification::RootScope root(alpha, planning, 0, 1, false);
+    EXPECT_THROW(context.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | FIELD_NORMS), std::logic_error);
+  }
+  {
+    ReadVerification::RootScope root(selected, planning, 0, 1, false);
+    EXPECT_THROW(context.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS), std::logic_error);
+  }
+  EXPECT_NO_THROW(context.createRootWeight(selected, 0));
+  EXPECT_NO_THROW(context.createRootWeight(alpha, 0));
+}
+
+TEST_F(ReadDeclarationTest, NestedAllRootAndChangedPlanningRestoreTheOuterDeclarationMask) {
+  CollectionHelper multi("nested_read_masks");
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(multi.index(flatdoc("id", std::to_string(i), "body_w", "alpha beta gamma", "price_i", (int64_t)i),
+                            UpdateMessage::COMMIT).success);
+  }
+  auto view = multi.getIndexWriter()->snapshots.readers.getReader();
+  MemPool pool;
+  Query::PlanningContext planning(pool, *view), independent(pool, *view);
+  TermQuery alpha("body_w", "alpha"), beta("body_w", "beta"), gamma("body_w", "gamma");
+  NumericPredicateQuery price("price_i", 0, 0);
+  Query* required[] = {&alpha, &beta};
+  Query* filter[] = {&price};
+  BooleanQuery selected(required, {}, {}, filter);
+  selected.validateLogical(planning); gamma.validateLogical(planning); gamma.validateLogical(independent);
+  // Instrument projection reentrancy using real roots; no synthetic query behavior.
+  class NestedReads : public ReadDeclarer {
+    Query& nested;
+    Query::PlanningContext& other;
+    bool entered = false;
+  public:
+    std::map<std::pair<const Query::PlanningContext*, std::string_view>, SegmentSet> masks;
+    NestedReads(Query& nested, Query::PlanningContext& other) : nested(nested), other(other) {}
+  private:
+    void record(Query::PlanningContext& planning, std::string_view,
+                std::optional<std::string_view> term, uint8_t, SegmentSet segments) override {
+      if (!term) return;
+      masks[{&planning, *term}] = segments;
+      if (!std::exchange(entered, true)) {
+        root(nested, planning, 0);
+        child(nested, other, 0);
+      }
+    }
+  } reads(gamma, independent);
+  reads.root(selected, planning, 0);
+  for (auto term : {"alpha", "beta"}) {
+    auto mask = reads.masks.at({&planning, term});
+    EXPECT_TRUE(mask.test(0)); EXPECT_FALSE(mask.test(1));
+  }
+  EXPECT_TRUE(reads.masks.at({&planning, "gamma"}).all());
+  EXPECT_TRUE(reads.masks.at({&independent, "gamma"}).all());
+}
+
+TEST_F(ReadDeclarationTest, IncludedSetsShareRootStorageAndCombineAcrossWords) {
+  CollectionHelper multi("mask_words");
+  multi.getIndexWriter()->setMergeFactor(100);
+  for (int i = 0; i < 70; ++i) {
+    ASSERT_TRUE(multi.index(flatdoc("id", std::to_string(i), "price_i", (int64_t)i), UpdateMessage::COMMIT).success);
+  }
+  auto view = multi.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(70u, view->segments().size());
+  MemPool pool;
+  Query::PlanningContext planning(pool, *view);
+  QueryPruning pruning;
+  NumericPredicateQuery low("price_i", 0, 64), high("price_i", 64, 69);
+  auto a = pruning.membership(low, planning).mask.consumers();
+  auto b = pruning.membership(high, planning).mask.consumers();
+  auto overlap = a.intersect(pool, b);
+  EXPECT_TRUE(a.unite(pool, b).all());
+  for (size_t i = 0; i < 70; ++i) EXPECT_EQ(i == 64, overlap.test(i));
+  EXPECT_EQ(a, a.unite(pool, overlap));
+  EXPECT_EQ(a, SegmentSet().intersect(pool, a));
+  EXPECT_EQ(a, SegmentSet::empty().unite(pool, a));
+  EXPECT_TRUE(a.intersect(pool, SegmentSet::empty()).none());
+  ReadDemand demand;
+  demand.add(pool, TERM_DOCS | FIELD_NORMS, a);
+  EXPECT_EQ(demand.docs, demand.norms);
+  demand.add(pool, TERM_DOCS | FIELD_NORMS, b);
+  EXPECT_TRUE(demand.docs.all()); EXPECT_TRUE(demand.norms.all()); EXPECT_TRUE(demand.positions.none());
 }
 
 #endif

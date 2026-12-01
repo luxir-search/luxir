@@ -1709,14 +1709,7 @@ TEST_F(DocsEnumAdvanceTest, packedL1GroupFrontierRoundTripShapesAndWidths) {
     ASSERT_TRUE(tenum.seek("hot"));
     DocsOnlyEnum denum(tenum);
 
-    DocsEnumMeta::GroupImpactCursor cursor;
-    DocsEnumMeta::GroupImpactHeader firstHeader;
-    ASSERT_EQ(denum.readGroupImpactHeadersThrough(
-                  cursor, 0, false,
-                  [&](const DocsEnumMeta::GroupImpactHeader& header) {
-                    firstHeader = header;
-                  }),
-              1);
+    auto firstHeader = denum.groupImpactHeader(0);
     ASSERT_EQ((int32_t) firstHeader.frontierNorms.size(), expectedCount);
     ASSERT_EQ(firstHeader.frontierTfWidth, expectedWidth);
     ASSERT_EQ(firstHeader.spanMaxTf, expectedMaxTf);
