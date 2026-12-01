@@ -1,15 +1,26 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// Index sort: the same documents in a collection with and without
+// SchemaDef.index_sort, both merged to one segment. Queries run against the
+// pair; the cost benchmarks time the merge that sorts, the sort pass that
+// rewrites one segment, and report the index size.
+
 #include "bench/luxir_bench.h"
 #include "luxir/index/IndexWriter.h"
 #include "luxir/index/MergeOrder.h"
+#include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/search/FilterCache.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
+#include "test/QueryBuild.h"
 
 #include <chrono>
 #include <format>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <string>
@@ -54,6 +65,10 @@ const char* sortJson(Corpus corpus) {
 const char* corpusName(Corpus corpus) {
   return corpus == Corpus::EVENTS ? "events" : corpus == Corpus::TENANTS ? "tenants"
       : corpus == Corpus::TENANTS_KW ? "tenants_kw" : "geo";
+}
+
+std::string collectionName(Corpus corpus, bool sorted) {
+  return std::format("index_sort_bm_{}_{}", corpusName(corpus), sorted ? "sorted" : "plain");
 }
 
 void setSchema(CollectionHelper& helper, std::string_view json) {
@@ -119,6 +134,8 @@ BuildCost build(CollectionHelper& helper, Corpus corpus, bool sorted, int64_t nD
   helper.clear();
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(100000);
+  // Results come from the index, not from a cache of an earlier iteration.
+  writer->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
   if (sorted) setSchema(helper, sortJson(corpus));
 
   // Arrival order: random for events and geo, time order for tenants.
@@ -147,6 +164,174 @@ BuildCost build(CollectionHelper& helper, Corpus corpus, bool sorted, int64_t nD
   cost.bytes = indexBytes(helper);
   return cost;
 }
+
+// The query pair of a corpus, built on first use. The unsorted tenants
+// collection serves both tenant corpora. Collections of the corpora that ran
+// before are emptied, so one pair is held at a time.
+const std::string& queryCollection(Corpus corpus, bool sorted, int64_t nDocs) {
+  static std::string names[4][2];
+  if (corpus == Corpus::TENANTS_KW && !sorted) corpus = Corpus::TENANTS;
+  std::string& name = names[(size_t)corpus][sorted];
+  if (name.empty()) {
+    auto tenants = [](Corpus c) { return c == Corpus::TENANTS || c == Corpus::TENANTS_KW; };
+    for (size_t other = 0; other < 4; other++) {
+      if ((Corpus)other == corpus || (tenants(corpus) && tenants((Corpus)other))) continue;
+      for (std::string& built : names[other]) {
+        if (built.empty()) continue;
+        CollectionHelper(built).clear();
+        built.clear();
+      }
+    }
+    name = collectionName(corpus, sorted);
+    CollectionHelper helper(name);
+    build(helper, corpus, sorted, nDocs);
+  }
+  return name;
+}
+
+enum class Case : uint8_t {
+  ALL_TOP_KEY_ASC,        // match all, top 10 by the leading key ascending
+  ALL_TOP_KEY_DESC,       // match all, top 10 by the leading key descending
+  TERM_TOP_KEY_ASC,       // a term in 6% of the docs, top 10 by the leading key
+  TERM_TOP_KEY_DESC,
+  RANGE_COUNT_1,          // exact count of a key range over 1% of the span
+  RANGE_COUNT_30,         // ... over 30%
+  TERM_RANGE_TOP_SCORE_1, // term AND a 1% key range, top 10 by score
+  TERM_RANGE_TOP_SCORE_30,
+  TERM_RANGE_COUNT_30,    // term AND a 30% key range, exact count
+  TENANT_COUNT,           // one tenant's docs, exact count
+  TENANT_TOP_TS_DESC,     // one tenant, top 10 newest
+  TENANT_RANGE_TERM,      // one tenant AND a 30% time range AND a term, top 10 by score
+  TENANT_SORT_BOTH,       // match all, top 10 by tenant then newest
+  TENANT_KW_COUNT,        // one tenant's docs by keyword, exact count
+  TENANT_KW_TOP_TS_DESC,  // one tenant by keyword, top 10 newest
+  TENANT_KW_RANGE_TERM,   // one tenant by keyword AND a 30% time range AND a term
+  GEO_BOX_COUNT_CITY,     // a 1 degree box
+  GEO_BOX_COUNT_REGION,   // a 20 degree box
+  GEO_DISTANCE_COUNT,     // 100 km around a cluster
+  TERM_GEO_BOX_TOP,       // term AND a 20 degree box, top 10 by score
+};
+
+struct CaseSpec {
+  Corpus corpus;
+  Case which;
+  int64_t docs;
+};
+
+// PLAIN: no index sort. SORTED: index sort and the query routes that use the
+// recorded order. LAYOUT_ONLY: the sorted collection with those routes off,
+// which isolates what the doc order alone gives (zones, postings, leaves).
+enum class Variant : uint8_t { PLAIN, SORTED, LAYOUT_ONLY };
+
+void runCase(benchmark::State& state, CaseSpec spec, Variant variant) {
+  bool sorted = variant != Variant::PLAIN;
+  struct RouteGuard {
+    bool window = NumericPredicateQuery::disableSortedWindow;
+    bool order = disableFieldSortIndexOrder;
+    explicit RouteGuard(bool off) {
+      if (off) NumericPredicateQuery::disableSortedWindow = disableFieldSortIndexOrder = true;
+    }
+    ~RouteGuard() {
+      NumericPredicateQuery::disableSortedWindow = window;
+      disableFieldSortIndexOrder = order;
+    }
+  } routes(variant == Variant::LAYOUT_ONLY);
+  int64_t nDocs = benchDocs(spec.docs);
+  const std::string& name = queryCollection(spec.corpus, sorted, nDocs);
+  int64_t span = nDocs * TS_STEP;
+  auto range = [&](int percent) {
+    int64_t lo = TS_BASE + span * 40 / 100;
+    return std::format("ts_dt:[{} TO {}]", lo, lo + span * percent / 100);
+  };
+  const char* key = spec.corpus == Corpus::TENANTS ? "tenant_i" : "ts_dt";
+
+  int64_t fingerprint = -1;
+  for (auto _ : state) {
+    auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+    req->collection(name);
+    auto& top = req->topDocs("q").fields({"id"});
+    switch (spec.which) {
+      case Case::ALL_TOP_KEY_ASC: qb::sort(top.allQuery().limit(10), key, qb::ASC); break;
+      case Case::ALL_TOP_KEY_DESC: qb::sort(top.allQuery().limit(10), key, qb::DESC); break;
+      case Case::TERM_TOP_KEY_ASC: qb::sort(top.exprQuery("body_t:w7").limit(10), key, qb::ASC); break;
+      case Case::TERM_TOP_KEY_DESC: qb::sort(top.exprQuery("body_t:w7").limit(10), key, qb::DESC); break;
+      case Case::RANGE_COUNT_1: top.exprQuery(range(1)).limit(0).countLimit(); break;
+      case Case::RANGE_COUNT_30: top.exprQuery(range(30)).limit(0).countLimit(); break;
+      case Case::TERM_RANGE_TOP_SCORE_1: top.exprQuery("body_t:w7 AND " + range(1)).limit(10); break;
+      case Case::TERM_RANGE_TOP_SCORE_30: top.exprQuery("body_t:w7 AND " + range(30)).limit(10); break;
+      case Case::TERM_RANGE_COUNT_30: top.exprQuery("body_t:w7 AND " + range(30)).limit(0).countLimit(); break;
+      case Case::TENANT_COUNT: top.exprQuery("tenant_i:417").limit(0).countLimit(); break;
+      case Case::TENANT_TOP_TS_DESC: qb::sort(top.exprQuery("tenant_i:417").limit(10), "ts_dt", qb::DESC); break;
+      case Case::TENANT_RANGE_TERM: top.exprQuery("tenant_i:417 AND body_t:common AND " + range(30)).limit(10); break;
+      case Case::TENANT_SORT_BOTH:
+        qb::sort(qb::sort(top.allQuery().limit(10), "tenant_i", qb::ASC), "ts_dt", qb::DESC);
+        break;
+      case Case::TENANT_KW_COUNT: top.exprQuery("tenant_s:t417").limit(0).countLimit(); break;
+      case Case::TENANT_KW_TOP_TS_DESC: qb::sort(top.exprQuery("tenant_s:t417").limit(10), "ts_dt", qb::DESC); break;
+      case Case::TENANT_KW_RANGE_TERM: top.exprQuery("tenant_s:t417 AND body_t:common AND " + range(30)).limit(10); break;
+      case Case::GEO_BOX_COUNT_CITY:
+        top.rawQuery() = qb::geoBox(top.mr(), "loc_p", 10.0, 11.0, 20.0, 21.0);
+        top.limit(0).countLimit();
+        break;
+      case Case::GEO_BOX_COUNT_REGION:
+        top.rawQuery() = qb::geoBox(top.mr(), "loc_p", 0.0, 20.0, 10.0, 30.0);
+        top.limit(0).countLimit();
+        break;
+      case Case::GEO_DISTANCE_COUNT:
+        top.rawQuery() = qb::geoDistance(top.mr(), "loc_p", 10.5, 20.5, 100'000.0);
+        top.limit(0).countLimit();
+        break;
+      case Case::TERM_GEO_BOX_TOP:
+        top.exprQuery("body_t:w7").filter(qb::geoBox(top.mr(), "loc_p", 0.0, 20.0, 10.0, 30.0)).limit(10);
+        break;
+    }
+    req->execute(false);
+    if (!req->ok()) {
+      state.SkipWithError(req->errorMsg());
+      return;
+    }
+    const auto* docs = req->docList("q");
+    int64_t current = docs->found.value_or(-1);
+    benchmark::DoNotOptimize(current);
+    fingerprint = current;
+  }
+  // Exact counts must agree between the pair; pruned lists report estimates.
+  state.counters["found"] = (double)fingerprint;
+  state.counters["sorted"] = sorted;
+}
+
+constexpr int64_t EVENT_DOCS = 10'000'000;
+constexpr int64_t GEO_DOCS = 5'000'000;
+
+#define INDEX_SORT_QUERY(corpus, which, docs)                                                                  \
+  LUXIR_BENCHMARK_CAPTURE(runCase, which/plain, CaseSpec{Corpus::corpus, Case::which, docs}, Variant::PLAIN)   \
+      ->Name("BM_IndexSort/" #which "/plain")->Unit(benchmark::kMicrosecond);                                  \
+  LUXIR_BENCHMARK_CAPTURE(runCase, which/sorted, CaseSpec{Corpus::corpus, Case::which, docs}, Variant::SORTED) \
+      ->Name("BM_IndexSort/" #which "/sorted")->Unit(benchmark::kMicrosecond);                                 \
+  LUXIR_BENCHMARK_CAPTURE(runCase, which/layout_only, CaseSpec{Corpus::corpus, Case::which, docs},             \
+                          Variant::LAYOUT_ONLY)                                                                \
+      ->Name("BM_IndexSort/" #which "/layout_only")->Unit(benchmark::kMicrosecond)
+
+INDEX_SORT_QUERY(EVENTS, ALL_TOP_KEY_ASC, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, ALL_TOP_KEY_DESC, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, TERM_TOP_KEY_ASC, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, TERM_TOP_KEY_DESC, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, RANGE_COUNT_1, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, RANGE_COUNT_30, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, TERM_RANGE_TOP_SCORE_1, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, TERM_RANGE_TOP_SCORE_30, EVENT_DOCS);
+INDEX_SORT_QUERY(EVENTS, TERM_RANGE_COUNT_30, EVENT_DOCS);
+INDEX_SORT_QUERY(TENANTS, TENANT_COUNT, EVENT_DOCS);
+INDEX_SORT_QUERY(TENANTS, TENANT_TOP_TS_DESC, EVENT_DOCS);
+INDEX_SORT_QUERY(TENANTS, TENANT_RANGE_TERM, EVENT_DOCS);
+INDEX_SORT_QUERY(TENANTS, TENANT_SORT_BOTH, EVENT_DOCS);
+INDEX_SORT_QUERY(TENANTS_KW, TENANT_KW_COUNT, EVENT_DOCS);
+INDEX_SORT_QUERY(TENANTS_KW, TENANT_KW_TOP_TS_DESC, EVENT_DOCS);
+INDEX_SORT_QUERY(TENANTS_KW, TENANT_KW_RANGE_TERM, EVENT_DOCS);
+INDEX_SORT_QUERY(GEO, GEO_BOX_COUNT_CITY, GEO_DOCS);
+INDEX_SORT_QUERY(GEO, GEO_BOX_COUNT_REGION, GEO_DOCS);
+INDEX_SORT_QUERY(GEO, GEO_DISTANCE_COUNT, GEO_DOCS);
+INDEX_SORT_QUERY(GEO, TERM_GEO_BOX_TOP, GEO_DOCS);
 
 // Ingest, the merge to one segment, and the index size, with and without the
 // index sort. Run one variant per process to read its peak RSS.
