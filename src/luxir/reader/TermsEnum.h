@@ -237,7 +237,10 @@ public:
 
   void bindRouting(ReadView offsets, ReadView trie);
   int32_t routeBlock(std::string_view target) const;
+  int32_t blockForOrd(int64_t targetOrd, const field_parts::TermRun** cursor = nullptr) const;
+  field_parts::Slice offsetPart(int32_t blockOrdinal) const;
   BlockPart blockPart(int32_t blockOrdinal) const;
+  BlockPart blockPart(int32_t blockOrdinal, ReadView offsets, bool wholeOffsets) const;
   void bindBlock(const BlockPart& part, ReadView view);
   void postingsFacts(PostingsFacts& result);
   void discardBlock() noexcept;
@@ -858,14 +861,26 @@ protected:
 
   template <class Key, class Start>
   const field_parts::TermRun* findRun(Key key, Start start) const {
-    if (key <= start(*run)) {
+    return findRun(key, start, run);
+  }
+
+  template <class Key, class Start>
+  const field_parts::TermRun* findRun(Key key, Start start, const field_parts::TermRun* from) const {
+    if (key <= start(*from)) {
       // Random backward seek.
-      return std::lower_bound(runs, run, key,
+      return std::lower_bound(runs, from, key,
           [&](const auto& candidate, Key ordinal) { return start(candidate) < ordinal; }) - 1;
     }
     return runs + screaming::gallopLowerBound(
-        run - runs + 1, runCount, key, [&](int64_t i) { return start(runs[i]); }) - 1;
+        from - runs + 1, runCount, key, [&](int64_t i) { return start(runs[i]); }) - 1;
   }
+
+  const field_parts::TermRun* runForOrd(int64_t targetOrd, const field_parts::TermRun* from) const {
+    return findRun(targetOrd + 1, [](const auto& candidate) { return candidate.firstTermOrd; }, from);
+  }
+
+  void checkBlockOrdinal(int32_t blockOrdinal) const;
+  BlockPart checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const;
 
   void selectRun(const field_parts::TermRun* selected) {
     run = selected;
@@ -1147,7 +1162,7 @@ protected:
     if (targetOrd < 0 || targetOrd >= totals.numTerms) return false;
     const auto* selected = run;
     if (targetOrd < run->firstTermOrd || targetOrd > runLastTermOrd) {
-      selected = findRun(targetOrd + 1, [](const auto& run) { return run.firstTermOrd; });
+      selected = runForOrd(targetOrd, run);
       selectRun(selected);
     }
     termBlockIndex = selected->blockForTerm(targetOrd);
@@ -1182,12 +1197,31 @@ public:
       // even if we were in the right block, we don't have the capability to go backwards or rewind
       if (!seekBlockOf(targetOrd)) return;
     }
+    advanceOrdInBlock(targetOrd);
+  }
+
+  // Positions at a zero-based ordinal at or after the cursor in the bound block.
+  void advanceOrdInBlock(int64_t targetOrd) {
+    assert(targetOrd >= ord() && targetOrd <= startingOrd + maxOrdInBlock);
     while (ord() < targetOrd) {
-      // nextTerm();
       readNextTermInBlock();
     }
     sharedLen = 0;
     assert(ord() == targetOrd);
+  }
+
+  // Reposition using only the bound block, including a rewind to its saved first term.
+  [[gnu::always_inline]] bool seekOrdInBoundBlock(int64_t targetOrd) {
+    int64_t local = targetOrd - startingOrd;
+    if ((uint64_t)local >= (uint64_t)(maxOrdInBlock + 1)) return false;
+    if (local == ordInBlock) return true;
+    if (local < ordInBlock) {
+      copyIntoTerm((char*)currTerm.ptr(), (const char*)startingTerm.ptr(), startingTerm.memorySize());
+      ordInBlock = 0;
+      suffixCursor = suffixBlob;
+    }
+    advanceOrdInBlock(targetOrd);
+    return true;
   }
 
 

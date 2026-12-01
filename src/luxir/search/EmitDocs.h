@@ -46,6 +46,7 @@
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/reader/VectorReader.h"
 #include "luxir/search/Collector.h"
+#include "luxir/search/RetrievalBatch.h"
 #include "luxir/search/SearchRequest.h"
 #include "luxir/search/ValueOutput.h"
 #include "luxir/util/MemPool.h"
@@ -296,12 +297,25 @@ inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const 
   }
 }
 
+// The same load for a reader with cached images: dictionary lookups go through the batch.
+// Defined in EmitCachedDocs.cpp so the direct loaders above compile without it.
+template <typename Output>
+void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
+    const DecodedFieldRecord* info, FieldType& fieldType, std::span<RowIndex> rows,
+    std::span<const segdoc> segDocs, std::span<std::string_view> single, std::span<api::ArrStr> multiple,
+    uint8_t* present, std::pmr::memory_resource& mr, const Output& output, RetrievalBatch& retrieval);
+
 inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const DecodedFieldRecord* info, FieldType& fieldType,
     std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs,
     std::span<std::string_view> starget, std::span<api::ArrStr> mtarget,
-    uint8_t* present, std::pmr::memory_resource& mr, uint64_t flags) {
+    uint8_t* present, std::pmr::memory_resource& mr, uint64_t flags, RetrievalBatch* retrieval) {
   withNatureOutput<std::string_view>(fieldType.valueNature(), flags, mr, [&] { return fieldType.name(); }, [&](auto output) {
-    loadStrColForSegment(req, reader, info, fieldType, idxSpan, segDocs, starget, mtarget, present, mr, output);
+    if (retrieval) {
+      loadCachedStrColForSegment(req, reader, info, fieldType, idxSpan, segDocs, starget, mtarget,
+                                 present, mr, output, *retrieval);
+    } else {
+      loadStrColForSegment(req, reader, info, fieldType, idxSpan, segDocs, starget, mtarget, present, mr, output);
+    }
   });
 }
 
@@ -311,19 +325,27 @@ inline void loadStrColWithTargets(SearchRequest& req, IndexReader& reader, Index
                                   std::span<std::string_view> starget, std::span<luxir::api::ArrStr> mtarget,
                                   uint8_t* present,
                                   std::span<const segdoc> segDocs, SegmentRuns runs, FieldLoaders* loaders,
-                                  std::pmr::memory_resource& mr, uint64_t flags)
+                                  std::pmr::memory_resource& mr, uint64_t flags, RetrievalBatch* retrieval)
 {
   withNatureOutput<std::string_view>(fieldType.valueNature(), flags, mr, [&] { return fieldType.name(); }, [&](auto output) {
-    addFieldLoader(loaders, runs, [&req, &reader, infos, &fieldType, segDocs, starget, mtarget, present, &mr, output](std::span<RowIndex> idxSpan) {
-      loadStrColForSegment(req, reader, infos.at(segDocs[idxSpan[0]].segment()), fieldType, idxSpan, segDocs, starget, mtarget, present, mr, output);
-    });
+    if (retrieval) {
+      addFieldLoader(loaders, runs, [&req, &reader, infos, &fieldType, segDocs, starget, mtarget, present, &mr, output, retrieval](std::span<RowIndex> idxSpan) {
+        loadCachedStrColForSegment(req, reader, infos.at(segDocs[idxSpan[0]].segment()), fieldType,
+                                   idxSpan, segDocs, starget, mtarget, present, mr, output, *retrieval);
+      });
+    } else {
+      addFieldLoader(loaders, runs, [&req, &reader, infos, &fieldType, segDocs, starget, mtarget, present, &mr, output](std::span<RowIndex> idxSpan) {
+        loadStrColForSegment(req, reader, infos.at(segDocs[idxSpan[0]].segment()), fieldType, idxSpan, segDocs, starget, mtarget, present, mr, output);
+      });
+    }
   });
 }
 
 inline void loadStrCol(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos, FieldType& fieldType,
                        std::span<const segdoc> segDocs, SegmentRuns runs,
                        luxir::api::Column& fieldCol,
-                       FieldLoaders* loaders, PendingCols& pendingCols, std::pmr::memory_resource& mr, uint64_t flags)
+                       FieldLoaders* loaders, PendingCols& pendingCols, std::pmr::memory_resource& mr, uint64_t flags,
+                       RetrievalBatch* retrieval)
 {
   auto columnSize = segDocs.size();
   if (columnSize == 0) return;
@@ -331,7 +353,7 @@ inline void loadStrCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
   std::span<luxir::api::ArrStr> mtarget;
   uint8_t* present = allocStringColumn(fieldCol, columnSize, fieldType.multiValued(),
                                        starget, mtarget, pendingCols, mr);
-  loadStrColWithTargets(req, reader, infos, fieldType, starget, mtarget, present, segDocs, runs, loaders, mr, flags);
+  loadStrColWithTargets(req, reader, infos, fieldType, starget, mtarget, present, segDocs, runs, loaders, mr, flags, retrieval);
 }
 
 // Per-type policies for emitting numeric columns.  INT columns hold the
@@ -727,9 +749,9 @@ inline void storeValuesInReq(const StoredReq& r, size_t slot, std::span<const st
 inline void loadStoredFields(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos,
                              std::vector<StoredReq> reqsOwned,
                              std::span<const segdoc> segDocs, SegmentRuns runs, FieldLoaders* loaders,
-                             std::pmr::memory_resource& mr, uint64_t flags)
+                             std::pmr::memory_resource& mr, uint64_t flags, RetrievalBatch* retrieval)
 {
-  addFieldLoader(loaders, runs, [&req, &reader, infos, reqs = std::move(reqsOwned), segDocs, &mr, flags](std::span<RowIndex> idxSpan) {
+  addFieldLoader(loaders, runs, [&req, &reader, infos, reqs = std::move(reqsOwned), segDocs, &mr, flags, retrieval](std::span<RowIndex> idxSpan) {
     auto segNum = segDocs[idxSpan[0]].segment();
     auto* info = infos.at(segNum);
     auto sfr = info && info->stored() ? std::make_unique<StoredFieldsReader>(reader.segments()[segNum].postingsReader(), *info)
@@ -758,7 +780,7 @@ inline void loadStoredFields(SearchRequest& req, IndexReader& reader, IndexReade
 
     for (auto* r : colReqs) {
       loadStrColForSegment(req, reader, r->infos.at(segNum), *r->fieldType, idxSpan, segDocs, r->starget, r->mtarget,
-                           r->present, mr, flags);
+                           r->present, mr, flags, retrieval);
     }
 
     if (sfrReqs.empty()) return;
@@ -1159,6 +1181,8 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   std::vector<StoredGroup> columnGroups;
   std::vector<RowIndex> fittedIdx;
   std::vector<std::span<RowIndex>> fittedRuns;
+  std::optional<RetrievalBatch> batch;
+  RetrievalBatch* retrieval = reader.hasCachedBaseImages() ? &batch.emplace(req) : nullptr;
   FieldLoaders loaders;
   auto* pendingLoaders = fanout.policy ? &loaders : nullptr;
 
@@ -1287,7 +1311,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
         if (fieldType.isStored()) {
           recordStoredReq(fieldType.storedResource_);
         } else if (fieldType.hasColumn() && columnSize != 0) {
-          loadStrCol(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr, flags);
+          loadStrCol(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr, flags, retrieval);
         }
         break;
       }
@@ -1329,12 +1353,12 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     if (useColumns) {
       for (const auto& r : reqs) {
         loadStrColWithTargets(req, sourceReader, r.infos, *r.fieldType, r.starget, r.mtarget, r.present,
-                              sourceDocs, runs, pendingLoaders, mr, flags);
+                              sourceDocs, runs, pendingLoaders, mr, flags, retrieval);
       }
       columnGroups.push_back(std::move(group));
     } else {
       loadStoredFields(req, sourceReader, group.infos, std::move(reqs),
-                       sourceDocs, runs, pendingLoaders, mr, flags);
+                       sourceDocs, runs, pendingLoaders, mr, flags, retrieval);
     }
   }
 
@@ -1356,6 +1380,8 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     Signal::emit("emitDocsColumnsWait", &req, tg);
     tg->join();
   }
+
+  if (retrieval) retrieval->resolve();
 
   // A column value of PackedTerm::MIN_FITTED_LEN bytes or more may be a
   // term fitted to the term space rather than the source (or a genuine
@@ -1384,12 +1410,13 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
       start = end;
     }
     if (fittedIdx.empty()) continue;
-    loadStoredFields(req, sourceReader, group.infos, std::move(reqs), sourceDocs, fittedRuns, pendingLoaders, mr, flags);
+    loadStoredFields(req, sourceReader, group.infos, std::move(reqs), sourceDocs, fittedRuns, pendingLoaders, mr, flags, retrieval);
     loadFields(tg, loaders, fittedRuns);
     if (tg != nullptr) {
       Signal::emit("emitDocsStoredWait", &req, tg);
       tg->join();
     }
+    if (retrieval) retrieval->resolve();
   }
 
   // All slots are loaded; pick each single-valued column's exact

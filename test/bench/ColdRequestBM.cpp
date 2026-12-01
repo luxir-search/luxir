@@ -6,6 +6,7 @@
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/random.h"
+#include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <numeric>
 
 namespace luxir::test {
@@ -191,6 +193,57 @@ public:
   }
 };
 
+class LogicalTrace {
+  struct Ask {
+    std::string file;
+    ReadExtent extent;
+    PartKind kind;
+  };
+  std::mutex mutex;
+  std::vector<Ask> asks;
+
+public:
+  void record(std::string_view file, ReadExtent extent, PartKind kind) {
+    std::lock_guard lock(mutex);
+    asks.push_back({std::string(file), extent, kind});
+  }
+  void clear() { asks.clear(); }
+  auto entries() const { return std::span(asks); }
+};
+
+class TracedCacheDirectory final : public DelegatingDirectory {
+  std::shared_ptr<LogicalTrace> trace;
+
+  class File final : public InputFile {
+    std::shared_ptr<InputFile> file;
+    std::shared_ptr<LogicalTrace> trace;
+    std::string name;
+
+    void checkRead(ReadExtent extent, PartKind kind) const override { trace->record(name, extent, kind); }
+
+  public:
+    File(std::shared_ptr<InputFile> file, std::shared_ptr<LogicalTrace> trace, std::string_view name)
+        : file(std::move(file)), trace(std::move(trace)), name(name) {
+      copyImage(*this->file);
+    }
+  };
+
+public:
+  TracedCacheDirectory(std::shared_ptr<Directory> inner, std::shared_ptr<LogicalTrace> trace)
+      : DelegatingDirectory(std::move(inner)), trace(std::move(trace)) {}
+
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
+    auto file = delegate->openFile(name, options);
+    return file ? std::make_shared<File>(std::move(file), trace, name) : nullptr;
+  }
+};
+
+constexpr std::array logicalKindNames = {
+    "HEADER", "CATALOG", "CONTROL", "TERM_BLOCKS", "TERM_OFFSETS", "TERM_TRIE", "DOCS",
+    "POSITIONS", "NORMS", "DOCS_BITMAP", "COLUMN", "COLUMN_INDEX", "POINTS", "POINTS_INDEX",
+    "STORED", "STORED_INDEX", "VECTORS", "VECTOR_LISTS", "ID_FILTER", "VERSIONS", "LIVE_DOCS"};
+static_assert(logicalKindNames.size() == (size_t)PartKind::LIVE_DOCS + 1);
+
 std::string docId(int segment, int doc) {
   return std::format("s{:02}d{:06}", segment, doc);
 }
@@ -246,13 +299,15 @@ void buildIndex(CollectionHelper& helper, int segments, int docs, int vocabulary
   helper.commit();
 }
 
-LocalReqHandle request(SearchEngine& engine, const std::shared_ptr<IndexReader>& reader, Shape shape) {
+LocalReqHandle request(SearchEngine& engine, const std::shared_ptr<IndexReader>& reader, Shape shape, bool ids) {
   auto req = localReq(engine);
   req->reader = reader;
   auto& top = req->topDocs();
   auto& mr = top.mr();
-  auto scored = [](OpCursor& op) {
-    op.limit(10).fields({"id"}).getScores().documentFormat(api::DocFormat::COLUMNS);
+  auto scored = [ids](OpCursor& op) {
+    op.limit(10).getScores().documentFormat(api::DocFormat::COLUMNS);
+    if (ids) op.fields({"id"});
+    else op.fields({"_score_"});
   };
   if (shape == Shape::COUNT) top.limit(0).countLimit();
   else scored(top);
@@ -291,7 +346,7 @@ struct Answer {
   bool operator==(const Answer&) const = default;
 };
 
-Answer answer(const LocalReq& req, std::string_view op) {
+Answer answer(const LocalReq& req, std::string_view op, bool ids) {
   require(req.ok(), req.errorMsg());
   require(req.docList(op) != nullptr, "missing top-docs result");
   Answer result{req.getMatchCount(op), {}};
@@ -299,21 +354,35 @@ Answer answer(const LocalReq& req, std::string_view op) {
     auto* value = response->proto.ops.find(op);
     auto* list = value ? (**value).docList() : nullptr;
     if (!list || !list->row_count) continue;
-    auto ids = std::get<api::ColStr>(list->columns.at("id").kind).v;
     auto scores = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
-    require(ids.size() == (size_t)list->row_count && scores.size() == ids.size(), "bad id or score column");
-    for (size_t i = 0; i < ids.size(); ++i) result.hits.emplace_back(ids[i], scores[i]);
+    require(scores.size() == (size_t)list->row_count, "bad score column");
+    std::span<const std::string_view> idColumn;
+    if (ids) {
+      idColumn = std::get<api::ColStr>(list->columns.at("id").kind).v;
+      require(idColumn.size() == scores.size(), "bad id column");
+    } else {
+      require(!list->columns.find("id"), "id returned for score-only projection");
+    }
+    for (size_t i = 0; i < scores.size(); ++i) result.hits.emplace_back(ids ? idColumn[i] : "", scores[i]);
   }
   return result;
 }
 
-std::vector<Answer> answers(const LocalReq& req, Shape shape) {
-  std::vector<Answer> results = {answer(req, "q")};
-  if (shape == Shape::TWO_OPS) results.push_back(answer(req, "phrase"));
+std::vector<Answer> answers(const LocalReq& req, Shape shape, bool ids) {
+  std::vector<Answer> results = {answer(req, "q", ids)};
+  if (shape == Shape::TWO_OPS) results.push_back(answer(req, "phrase", ids));
   return results;
 }
 
-void describeIndex(IndexReader& reader, bool large, bool trace, std::string_view cell) {
+struct LogicalPart {
+  const char* name;
+  uint64_t offset;
+  uint64_t bytes;
+};
+using LogicalParts = std::map<std::string, std::vector<LogicalPart>, std::less<>>;
+
+LogicalParts describeIndex(IndexReader& reader, bool large, bool trace, std::string_view cell) {
+  LogicalParts parts;
   TestReadScope scope;
   for (auto& segment : reader.segments()) {
     auto& postings = segment.postingsReader();
@@ -323,6 +392,7 @@ void describeIndex(IndexReader& reader, bool large, bool trace, std::string_view
       auto file = Postings::getIndexFileName(core.segmentName(), slice.location.filenum());
       std::fprintf(stderr, "cold_part %.*s %s %s %llu %llu\n", (int)cell.size(), cell.data(),
           file.c_str(), name, (unsigned long long)slice.location.offset(), (unsigned long long)slice.bytes);
+      parts[std::move(file)].push_back({name, slice.location.offset(), slice.bytes});
     };
     auto& text = *postings.fieldInfo(body);
     auto dict = text.terms()->dictionaryBlocks();
@@ -363,6 +433,7 @@ void describeIndex(IndexReader& reader, bool large, bool trace, std::string_view
     part("id_ord_metadata", id.ordBlockMetadata(segment.maxDoc()));
     part("version_runs", core.versionRunsPart());
   }
+  return parts;
 }
 
 struct Sample {
@@ -372,16 +443,30 @@ struct Sample {
   uint64_t bytes = 0;
   uint32_t peak = 0;
   uint64_t warmCalls = 0;
+  uint32_t retrievalWaves = 0;
 };
 
 void collect(Sample& sample, const MeasuredDirectory::Mark& open, const MeasuredDirectory::Mark& cold,
-             const MeasuredDirectory::Mark& warm, std::string_view cell, bool trace) {
+             const MeasuredDirectory::Mark& warm, std::string_view cell, bool trace,
+             const LogicalParts& parts, std::map<std::string_view, uint64_t>& logicalBytes) {
   for (const auto& [file, after] : cold) {
     const auto& before = open.at(file);
     sample.calls += after.calls - before.calls;
     sample.ops += after.ops - before.ops;
     sample.bytes += after.bytes - before.bytes;
     sample.warmCalls += warm.at(file).calls - after.calls;
+    if (auto found = parts.find(file); found != parts.end()) {
+      // The source-byte intersection can include decoder slack and chunk neighbors.
+      for (const auto& part : found->second) {
+        auto& bytes = logicalBytes[part.name];
+        for (size_t i = before.submissions.size(); i < after.submissions.size(); ++i) {
+          const auto& op = after.submissions[i];
+          uint64_t start = std::max(op.offset, part.offset);
+          uint64_t end = std::min(op.offset + op.length, part.offset + part.bytes);
+          if (start < end) bytes += end - start;
+        }
+      }
+    }
     if (!trace) continue;
     for (size_t i = 0; i < after.submissions.size(); ++i) {
       const auto& op = after.submissions[i];
@@ -392,7 +477,7 @@ void collect(Sample& sample, const MeasuredDirectory::Mark& open, const Measured
   }
 }
 
-void coldRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large) {
+void coldRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids) {
   auto mode = env("LUXIR_BENCH_COLD_SOURCE", "ram");
   require(mode == "ram" || mode == "fs" || mode == "direct", "invalid LUXIR_BENCH_COLD_SOURCE");
   ReadDelay delay;
@@ -432,12 +517,12 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   auto direct = std::make_shared<IndexReader>(*ram, snapshot);
   require(direct->segments().size() == (size_t)segments && direct->liveDocs() == (int64_t)segments * (docs - 1),
           "fixture lost its segment or deletion layout");
-  describeIndex(*direct, large, trace, cell);
+  auto parts = describeIndex(*direct, large, trace, cell);
   auto& engine = helper.getSearchEngine();
   auto expected = [&] {
-    auto control = request(engine, direct, shape);
+    auto control = request(engine, direct, shape, ids);
     control->execute(-2);
-    auto result = answers(*control, shape);
+    auto result = answers(*control, shape, ids);
     for (const auto& op : result) {
       require(shape == Shape::COUNT ? op.matches > 0 && op.hits.empty() : !op.hits.empty(),
               "empty or invalid direct answer");
@@ -450,43 +535,75 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   options.chunkBytes = 4096;
   options.reclaimReserveBytes = 0;
   std::vector<Sample> samples;
+  std::map<std::string_view, uint64_t> logicalBytes;
+  std::array<uint64_t, logicalKindNames.size()> askedBytes{};
+  uint64_t idTrieAsked = 0;
   for (auto _ : state) {
     require(hook.empty() || std::system(hook.data()) == 0, "LUXIR_BENCH_COLD_HOOK failed");
     auto reader = direct;
     std::shared_ptr<MeasuredDirectory> counted;
-    std::unique_ptr<CacheDirectory> directory;
+    std::shared_ptr<Directory> directory;
+    std::shared_ptr<LogicalTrace> logical;
     std::vector<std::shared_ptr<InputFile>> files;
     MeasuredDirectory::Mark open;
     if (mode != "direct") {
       counted = std::make_shared<MeasuredDirectory>(belowCache, snapshot.files, delay);
       auto cache = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
-      directory = std::make_unique<CacheDirectory>(counted, cache);
+      directory = std::make_shared<CacheDirectory>(counted, cache);
+      if (trace) {
+        logical = std::make_shared<LogicalTrace>();
+        directory = std::make_shared<TracedCacheDirectory>(std::move(directory), logical);
+      }
       for (const auto& entry : snapshot.files) {
         files.push_back(directory->openFile(entry.name, {.size = entry.size}));
       }
       reader = std::make_shared<IndexReader>(*directory, snapshot);
       open = counted->mark();
       counted->dispatch->resetPeak();
+      if (logical) logical->clear();
     }
     Sample sample;
     {
       // -2 runs inline; -1 fans segments out as the server does.
       static const int32_t parallel = env("LUXIR_BENCH_COLD_PARALLEL", "-2") == "-1" ? -1 : -2;
-      auto cold = request(engine, reader, shape);
+      auto cold = request(engine, reader, shape, ids);
+      std::atomic<uint32_t> waves = 0;
+      if (trace) Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+        ++waves;
+        return nullptr;
+      });
+      auto clearTrace = scope_guard([&] { if (trace) Signal::unlisten("retrievalReadWave"); });
       auto start = std::chrono::steady_clock::now();
       cold->execute(parallel);
       auto elapsed = std::chrono::steady_clock::now() - start;
+      sample.retrievalWaves = waves.load();
       sample.seconds = std::chrono::duration<double>(elapsed).count();
       state.SetIterationTime(sample.seconds);
-      require(answers(*cold, shape) == expected, "cold answer differs from direct");
+      require(answers(*cold, shape, ids) == expected, "cold answer differs from direct");
     }
     auto coldMark = counted ? counted->mark() : MeasuredDirectory::Mark();
+    if (logical) {
+      for (const auto& [file, extent, kind] : logical->entries()) {
+        askedBytes[(size_t)kind] += extent.length();
+        if (samples.empty()) {
+          std::fprintf(stderr, "cold_ask %s %.*s %s %llu %llu\n", cell.c_str(), (int)file.size(), file.data(),
+              logicalKindNames[(size_t)kind], (unsigned long long)extent.offset(), (unsigned long long)extent.length());
+        }
+        auto matching = parts.find(file);
+        if (matching == parts.end()) continue;
+        for (const auto& part : matching->second) if (std::string_view(part.name) == "id_trie") {
+          uint64_t begin = std::max(part.offset, extent.offset());
+          uint64_t end = std::min(part.offset + part.bytes, extent.end());
+          if (end > begin) idTrieAsked += end - begin;
+        }
+      }
+    }
     if (counted) sample.peak = counted->dispatch->peakConcurrency();
-    auto warm = request(engine, reader, shape);
+    auto warm = request(engine, reader, shape, ids);
     warm->execute(-2);
-    require(answers(*warm, shape) == expected, "warm answer differs from direct");
+    require(answers(*warm, shape, ids) == expected, "warm answer differs from direct");
     size_t iteration = samples.size();
-    if (counted) collect(sample, open, coldMark, counted->mark(), cell, trace && !iteration);
+    if (counted) collect(sample, open, coldMark, counted->mark(), cell, trace && !iteration, parts, logicalBytes);
     require(!sample.warmCalls, "warm request fetched from source");
     if (trace) std::fprintf(stderr, "cold_sample %s %zu %.9f %llu %llu %llu %u %llu\n",
         cell.c_str(), iteration, sample.seconds * 1000, (unsigned long long)sample.calls,
@@ -507,11 +624,21 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   state.counters["bytes"] = average(&Sample::bytes);
   state.counters["peak"] = average(&Sample::peak);
   state.counters["warm_calls"] = average(&Sample::warmCalls);
+  if (trace) {
+    state.counters["retrieval_waves"] = average(&Sample::retrievalWaves);
+    state.counters["id_trie_asked_bytes"] = (double)idTrieAsked / samples.size();
+    for (size_t i = 0; i < askedBytes.size(); i++) {
+      if (askedBytes[i]) state.counters[std::string(logicalKindNames[i]) + "_asked_bytes"] = (double)askedBytes[i] / samples.size();
+    }
+    for (auto [kind, bytes] : logicalBytes) {
+      state.counters[std::string(kind) + "_source_bytes"] = (double)bytes / (double)samples.size();
+    }
+  }
 }
 
-void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large) {
+void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids) {
   try {
-    coldRequest(state, shape, name, segments, large);
+    coldRequest(state, shape, name, segments, large, ids);
   } catch (const std::exception& error) {
     state.SkipWithError(error.what());
     if (unit_tests) ADD_FAILURE() << name << ": " << error.what();
@@ -525,10 +652,14 @@ const bool registered = [] {
   for (auto [name, shape] : shapes) {
     for (bool large : {false, true}) {
       for (int n : {1, 2, 10}) {
-        auto label = std::format("BM_ColdRequest/{}/segments:{}/dict:{}", name, n, large ? "large" : "small");
-        benchmark::RegisterBenchmark(label, [shape, name, n, large](benchmark::State& state) {
-          BM_ColdRequest(state, shape, name, n, large);
-        })->UseManualTime()->Unit(benchmark::kMillisecond);
+        for (bool ids : {true, false}) {
+          if (!ids && shape == Shape::COUNT) continue;
+          auto shapeName = ids ? std::string(name) : std::string(name) + "_score";
+          auto label = std::format("BM_ColdRequest/{}/segments:{}/dict:{}", shapeName, n, large ? "large" : "small");
+          benchmark::RegisterBenchmark(label, [shape, shapeName, n, large, ids](benchmark::State& state) {
+            BM_ColdRequest(state, shape, shapeName.c_str(), n, large, ids);
+          })->UseManualTime()->Unit(benchmark::kMillisecond);
+        }
       }
     }
   }

@@ -385,8 +385,9 @@ void BM_ExactRequest(benchmark::State& state, int mode) {
     {
       auto request = localReq(node.getSearchEngine());
       request->reader = benchmarkReads.reader();
-      if (mode != 1) request->topDocs("term").matchQuery("field0_w", "needle").fields({"_score_"}).limit(5).getScores();
-      if (mode != 0) request->topDocs("phrase").phraseTerms("field0_w", {"needle", "neighbor"})
+      if (mode == 3) request->topDocs("term").matchQuery("field0_w", "needle").fields({"id", "_score_"}).limit(5).getScores();
+      else if (mode != 1) request->topDocs("term").matchQuery("field0_w", "needle").fields({"_score_"}).limit(5).getScores();
+      if (mode == 1 || mode == 2) request->topDocs("phrase").phraseTerms("field0_w", {"needle", "neighbor"})
           .fields({"_score_"}).limit(5).getScores();
       request->execute(-2);
       if (!request->ok()) {
@@ -401,6 +402,7 @@ void BM_ExactRequest(benchmark::State& state, int mode) {
 }
 
 BENCHMARK_CAPTURE(BM_ExactRequest, term, 0)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactRequest, term_id, 3)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, phrase, 1)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, two_top_docs, 2)->UseManualTime();
 

@@ -165,6 +165,10 @@ public:
     return ReadPart(*getFile(slice.location.filenum()), slice.location.offset(), slice.bytes, kind);
   }
 
+  bool isCached(field_parts::Slice slice) {
+    return !getFile(slice.location.filenum())->directImage;
+  }
+
   // Pins one covering extent without waiting; each adjacent part keeps its own kind check.
   bool tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views);
 

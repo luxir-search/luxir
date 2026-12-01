@@ -33,18 +33,62 @@ void TermsEnum::bindRouting(ReadView offsets, ReadView trie) {
   trieBase = trie.data();
 }
 
-TermsEnum::BlockPart TermsEnum::blockPart(int32_t blockOrdinal) const {
+int32_t TermsEnum::blockForOrd(int64_t targetOrd, const field_parts::TermRun** cursor) const {
+  if (targetOrd < 0 || targetOrd >= totals.numTerms) return -1;
+  const auto* selected = cursor && *cursor ? *cursor : runs;
+  if (targetOrd < selected->firstTermOrd
+      || (selected + 1 != runs + runCount && targetOrd >= (selected + 1)->firstTermOrd)) {
+    selected = runForOrd(targetOrd, selected);
+  }
+  if (cursor) *cursor = selected;
+  return selected->blockForTerm(targetOrd);
+}
+
+void TermsEnum::checkBlockOrdinal(int32_t blockOrdinal) const {
   if (!termData || blockOrdinal < 0 || blockOrdinal >= numTermBlocks) {
     throw std::out_of_range("term block ordinal exceeds its dictionary");
   }
+}
+
+field_parts::Slice TermsEnum::offsetPart(int32_t blockOrdinal) const {
+  checkBlockOrdinal(blockOrdinal);
+  uint64_t firstBit = (uint64_t)blockOrdinal * blockOffsetBits;
+  uint64_t endBit = (uint64_t)std::min((int64_t)blockOrdinal + 2, (int64_t)numTermBlocks) * blockOffsetBits;
+  uint64_t start = firstBit / 8;
+  return termData->blockOffsets(numTermBlocks).subSlice(start, (endBit + 7) / 8 - start);
+}
+
+TermsEnum::BlockPart TermsEnum::checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const {
+  if (start >= end || end > termData->dictionaryBytes || end - start > Postings::MAX_TERM_BLOCK_BYTES
+      || (blockOrdinal == 0 && start != 0)) {
+    throw SegmentCorruptError("invalid term block offsets");
+  }
+  return {blockOrdinal, termData->dictionaryBlocks().subSlice(start, end - start)};
+}
+
+TermsEnum::BlockPart TermsEnum::blockPart(int32_t blockOrdinal) const {
+  checkBlockOrdinal(blockOrdinal);
   if (blockOffsetBits && !blockOffsets) throw std::logic_error("term offsets are not bound");
   uint64_t start = (uint64_t) blockOffset(blockOrdinal);
   uint64_t end = blockOrdinal + 1 < numTermBlocks
       ? (uint64_t) blockOffset(blockOrdinal + 1) : termData->dictionaryBytes;
-  if (start >= end || end > termData->dictionaryBytes) {
-    throw SegmentCorruptError("invalid term block offsets");
+  return checkedBlockPart(blockOrdinal, start, end);
+}
+
+TermsEnum::BlockPart TermsEnum::blockPart(int32_t blockOrdinal, ReadView offsets, bool wholeOffsets) const {
+  checkBlockOrdinal(blockOrdinal);
+  if (!blockOffsetBits) {
+    checkView(offsets, 0);
+    return checkedBlockPart(blockOrdinal, 0, termData->dictionaryBytes);
   }
-  return {blockOrdinal, termData->dictionaryBlocks().subSlice(start, end - start)};
+  checkView(offsets, (wholeOffsets ? termData->blockOffsets(numTermBlocks) : offsetPart(blockOrdinal)).bytes);
+  uint64_t firstBit = (uint64_t)blockOrdinal * blockOffsetBits;
+  if (!wholeOffsets) firstBit &= 7;
+  uint64_t start = LinearPack::select64AtBit(offsets.data(), firstBit, blockOffsetMask);
+  uint64_t end = blockOrdinal + 1 < numTermBlocks
+      ? LinearPack::select64AtBit(offsets.data(), firstBit + blockOffsetBits, blockOffsetMask)
+      : termData->dictionaryBytes;
+  return checkedBlockPart(blockOrdinal, start, end);
 }
 
 int32_t TermsEnum::routeBlock(std::string_view target) const {

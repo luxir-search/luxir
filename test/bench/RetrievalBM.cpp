@@ -8,6 +8,7 @@
 #include "bench/luxir_bench.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/util/random.h"
+#include "test/BenchmarkReadIndex.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
@@ -158,9 +159,14 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
   }
   // One response batch holds at most 256 rows.
   int limit = large ? (selection == NestedSelection::OWNER ? 256 : 1) : 100;
+  std::optional<BenchmarkReadIndex> benchmarkReads;
+  if (selection == NestedSelection::OWNER && !benchmarkReadMode().empty()) {
+    benchmarkReads.emplace(*helper.getIndexWriter());
+  }
   int64_t fp = -1;
   for (auto _ : state) {
     auto req = localReq(helper.getSearchEngine());
+    if (benchmarkReads) req->reader = benchmarkReads->reader();
     auto& op = req->collection("retrieval_nested").topDocs("q").allQuery()
         .fields(std::span<const std::string>(fields)).documentFormat(format).limit(limit).batchSize(limit);
     if (selection == NestedSelection::OWNER) op.rawOp().domain.emplace().to = "items_nested";
@@ -174,10 +180,45 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
     if (fp != -1) { ASSERT_EQ(fp, value); }
     fp = value;
   }
+  if (benchmarkReads && !benchmarkReads->stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
   state.counters["fp"] = fp;
   state.counters["children"] = children;
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
+
+static void BM_ScatteredIds(benchmark::State& state) {
+  CollectionHelper helper("retrieval_scattered");
+  helper.clear();
+  std::vector<Doc> docs;
+  std::vector<std::string> expected;
+  for (int i = 0; i < 3200; ++i) {
+    // IDs sort by insertion order, so each hit is ten dictionary blocks apart.
+    auto id = std::format("id-{:05}", i);
+    bool hit = i % 320 == 128;
+    if (hit) expected.push_back(id);
+    docs.push_back(flatdoc("id", id, "body_w", hit ? "needle" : "filler"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  BenchmarkReadIndex index(*helper.getIndexWriter());
+  ASSERT_EQ(1u, index.reader()->segments().size());
+  auto request = [&] {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index.reader();
+    req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(10).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  auto check = request();
+  ASSERT_OK(check);
+  auto ids = std::get<api::ColStr>(check->docList()->columns.at("id").kind).v;
+  ASSERT_TRUE(std::ranges::equal(expected, ids));
+  for (auto _ : state) {
+    auto req = request();
+    benchmark::DoNotOptimize(req->docList());
+  }
+  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+}
+LUXIR_BENCHMARK(BM_ScatteredIds);
 
 // JSON render corpus: its own tiny collection (one full response batch) so
 // the shared bench index is never touched.  One string column followed by
