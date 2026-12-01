@@ -31,6 +31,7 @@
 #include "luxir/store/Directory.h"
 #include "luxir/codec/StreamVByte.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/PostingsGroupTable.h"
 #include "IndexFieldInfo.h"
 #include "luxir/reader/SegmentCatalog.h"
 #include "luxir/reader/CatalogRange.h"
@@ -724,25 +725,25 @@ struct NormSurface {
 class TextWriterSettings {
   // A block of 32 terms uses at most 8,286 bytes for the packed first term,
   // two vlong bases, prefix length, pulse mask code and mask, suffix length vint, hashes,
-  // prefix/suffix lengths and 31 full suffixes. Seven run lengths take 35
+  // prefix/suffix lengths and 31 full suffixes. Eight run lengths take 40
   // bytes. Docs ends, TTF and positions take 970 bytes (three vlongs per
   // term plus the positions end). Packed-block counts and doc frequencies
-  // take 272 bytes (two SVB runs). Pulsed docs and positions take another
+  // and group frontier sizes take 408 bytes (three SVB runs). Pulsed docs and positions take another
   // 272 (64 SVB values).
   // Each impact frontier has a two-byte count and up to 256 points of one
   // norm byte and a five-byte TF delta, or 49,216 bytes for the block.
-  // The sum is at most 59,051 bytes, even charging all lanes at once.
+  // The sum is at most 59,192 bytes, even charging all lanes at once.
   static constexpr uint32_t TERMS = Postings::TERMS_BLOCK_SIZE;
   static constexpr uint32_t HEADER_BYTES = PackedTerm::MAX_BYTES + 2 * MAX_VLONG_SIZE
       + 1 + 1 + sizeof(uint32_t) + MAX_VINT_SIZE;
   static constexpr uint32_t TERM_BYTES = TERMS + (TERMS - 1) * (2 + PackedTerm::MAX_LEN);
-  static constexpr uint32_t MAX_BLOCK_BYTES = HEADER_BYTES + TERM_BYTES + 7 * MAX_VINT_SIZE
-      + (3 * TERMS + 1) * MAX_VLONG_SIZE + 2 * (svbKeyBytes(TERMS) + TERMS * sizeof(uint32_t))
+  static constexpr uint32_t MAX_BLOCK_BYTES = HEADER_BYTES + TERM_BYTES + 8 * MAX_VINT_SIZE
+      + (3 * TERMS + 1) * MAX_VLONG_SIZE + 3 * (svbKeyBytes(TERMS) + TERMS * sizeof(uint32_t))
       + svbKeyBytes(2 * TERMS) + 2 * TERMS * sizeof(uint32_t)
       + TERMS * (2 + NormSurface::NUM_NORMS * (1 + MAX_VINT_SIZE));
   static_assert(NormSurface::NUM_NORMS >= 128 && NormSurface::NUM_NORMS < (1u << 14));
   static_assert(TERMS == std::numeric_limits<uint32_t>::digits);
-  static_assert(MAX_BLOCK_BYTES == 59051 && MAX_BLOCK_BYTES < Postings::MAX_TERM_BLOCK_BYTES);
+  static_assert(MAX_BLOCK_BYTES == 59192 && MAX_BLOCK_BYTES < Postings::MAX_TERM_BLOCK_BYTES);
 
 protected:
   // A serial writer starts a new run once the current one passes this many
@@ -759,7 +760,7 @@ public:
 // TODO: Specialize the writer for fields without positions.
 class TextWriter : public TextWriterSettings {
 public:
-  static constexpr int32_t L1_PERIOD = 32;
+  static constexpr int32_t L1_PERIOD = PostingsGroupTable::BLOCKS_PER_GROUP;
   static constexpr int32_t kCheckpointStride = 8;
   static inline int32_t checkpointStrideForTests = kCheckpointStride;
 
@@ -808,7 +809,8 @@ public:
   // it to the per-field totals while collectDocsFileBytes is set, which is
   // how size tests and measurements break the docs file down.
   struct DocsFileBytes {
-    uint64_t l1Headers = 0;  // L1 group headers, with their vint lengths
+    uint64_t groupTable = 0;  // Packed frontiers and fixed-width entries.
+    uint64_t groupCheckpoints = 0;  // Inline checkpoint counts and entries.
     uint64_t l0Headers = 0;  // L0 block headers, with their vint lengths
     uint64_t fullDocs = 0;   // full blocks: token byte plus doc body
     uint64_t fullFreqs = 0;  // full blocks: tf block
@@ -819,11 +821,12 @@ public:
     uint64_t blockTerms = 0;     // terms with at least one full block
 
     uint64_t total() const {
-      return l1Headers + l0Headers + fullDocs + fullFreqs + tailDocs + tailFreqs;
+      return groupTable + groupCheckpoints + l0Headers + fullDocs + fullFreqs + tailDocs + tailFreqs;
     }
 
     DocsFileBytes& operator+=(const DocsFileBytes& other) {
-      l1Headers += other.l1Headers;
+      groupTable += other.groupTable;
+      groupCheckpoints += other.groupCheckpoints;
       l0Headers += other.l0Headers;
       fullDocs += other.fullDocs;
       fullFreqs += other.fullFreqs;
@@ -891,6 +894,7 @@ private:
   std::array<char, Postings::TERMS_BLOCK_SIZE * PackedTerm::MAX_BYTES> termBytes;
   std::vector<uint64_t> termDocsSizes;  // docs stream bytes per term, 0 when pulsed
   std::vector<uint32_t> termPackedBlocks;
+  std::vector<uint32_t> termGroupFrontierBytes;  // Group frontier bytes, for one metadata suffix range.
   std::vector<uint32_t> termDocFreqs;
   std::vector<uint64_t> termTtfCodes;
   std::vector<uint64_t> termPosOffsets;  // Block-relative positions starts, plus the end at flush.
@@ -924,21 +928,22 @@ private:
   int32_t curTf = 0;    /// occurrences (term freq) seen so far for the current doc
   int64_t ttfAcc = 0;   /// total term freq (sum of tf over docs) accumulated for the current term
   uint32_t prevDocBlockLast = 0;  /// last doc id of the previous flushed doc block (cross-block delta base); reset per term
-  uint32_t prevL1GroupLast = 0;   /// last doc id of the previous flushed L1 group; reset per term
   uint32_t l1GroupLastDoc = 0;    /// last doc id in the buffered L1 group
   int32_t l1GroupBlockCount = 0;
-  uint32_t l1GroupPackedBlockCount = 0;
-  int32_t l1GroupDocCount = 0;
   uint64_t l1GroupTfSum = 0;
   uint32_t l1GroupMaxTf = 0;
-  uint32_t l1GroupMinNorm = 0;
   std::array<uint32_t, L1_PERIOD> l1BlockLastDocs{};
   std::array<uint64_t, L1_PERIOD> l1BlockBodyOffsets{};
   // Group-level (norm -> maxTf) surface for the buffered L1 group, merged from
-  // each flushed block's frontier points.  The group header stores its Pareto
+  // each flushed block's frontier points. The group table stores its Pareto
   // frontier (same staircase as L0 and the term dictionary) so group bounds
   // come from real (norm, tf) pairs, not a cross-doc (maxTf, minNorm) corner.
   NormSurface l1GroupSurface;
+  std::vector<char> groupEntries;  // Packed term-relative entries, reused across terms.
+  std::vector<char> groupFrontiers;  // Packed group frontiers, in group order.
+  uint64_t groupCumTf = 0;  // Sum of tf in completed groups of this term.
+  int64_t groupRam = 0;  // Charged capacity of the group metadata buffers.
+
 
   // Index level for this field, decoded from the field flags in startField().  These gate
   // whether the freq stream and position stream are written at all.
@@ -1154,7 +1159,12 @@ private:  // some internal utility methods... not for use by indexers
     appendVlong15(header_output, blockByteLen);
     if (hasPositions) {
       assert(tfSum >= docCount);
-      appendVint(header_output, (uint32_t) (tfSum - docCount));
+      uint64_t delta = tfSum - docCount;
+      if (delta > UINT32_MAX) {
+        throw std::overflow_error(std::format(
+            "postings block tf delta exceeds UINT32_MAX for term '{}'", std::string_view(termList.back())));
+      }
+      appendVint(header_output, (uint32_t) delta);
       // Byte offset (from the term's position start) of the position block
       // holding this doc block's first position.  The ord within that block is
       // not stored: it is cumTf-before-block % POSITIONS_BLOCK_SIZE, which the
@@ -1328,16 +1338,11 @@ private:  // some internal utility methods... not for use by indexers
     appendBytes(group_output, compressed_output.data(), blockByteLen);
     l1GroupLastDoc = lastDoc;
     l1GroupBlockCount++;
-    l1GroupDocCount += (int32_t) docCount;
     if (hasPositions) {
       l1GroupTfSum += tfSum;
     }
     if (hasFreqs) {
       l1GroupMaxTf = std::max(l1GroupMaxTf, maxTf);
-    }
-    if (hasNorms) {
-      assert(minNorm <= 255);
-      l1GroupMinNorm = l1GroupBlockCount == 1 ? minNorm : std::min(l1GroupMinNorm, minNorm);
     }
     if (hasFreqs && hasNorms) {
       // Merge this block's frontier (still live from buildImpactFrontier) into
@@ -1358,11 +1363,6 @@ private:  // some internal utility methods... not for use by indexers
       return;
     }
     header_output.resize(0);
-    assert(l1GroupLastDoc >= prevL1GroupLast);
-    appendVint15(header_output, l1GroupLastDoc - prevL1GroupLast);
-    appendVlong15(header_output, group_output.size());
-    assert(l1GroupPackedBlockCount <= (uint32_t) L1_PERIOD);
-    header_output.push_back((char) l1GroupPackedBlockCount);
     assert(checkpointStrideForTests > 0);
     uint8_t entryCount = disableL0CheckpointWrite
         ? 0
@@ -1386,36 +1386,44 @@ private:  // some internal utility methods... not for use by indexers
         previousKey = key;
       }
     }
-    if (hasPositions) {
-      assert(l1GroupTfSum >= (uint64_t) l1GroupDocCount);
-      appendVint(header_output, (uint32_t) (l1GroupTfSum - (uint64_t) l1GroupDocCount));
-    }
     if (hasFreqs && hasNorms) {
-      assert(l1GroupMaxTf > 0);
-      appendL1ImpactFrontier(header_output, l1GroupSurface, l1GroupMaxTf);
-    } else if (hasFreqs) {
-      assert(l1GroupMaxTf > 0);
-      appendVint(header_output, l1GroupMaxTf);
-    } else if (hasNorms) {
-      assert(l1GroupMinNorm <= 255);
-      appendVint(header_output, l1GroupMinNorm);
+      appendL1ImpactFrontier(groupFrontiers, l1GroupSurface, l1GroupMaxTf);
     }
-    docOutput.writeVint((uint32_t) header_output.size());
+    using Table = PostingsGroupTable;
+    Table::append<4>(groupEntries, l1GroupLastDoc);
+    Table::append<5>(groupEntries, (uint64_t) (docOutput.size() - locOfDocsForTerm));
+    if (hasPositions) {
+      Table::append<6>(groupEntries, groupCumTf);
+      Table::append<4>(groupEntries, groupFrontiers.size());
+    } else if (hasFreqs) {
+      Table::append<4>(groupEntries, l1GroupMaxTf);
+    }
+    groupCumTf += l1GroupTfSum;
+    accountGroupRam();
     docOutput.write(header_output.data(), header_output.size());
     docOutput.write(group_output.data(), group_output.size());
-    docsFileBytes.l1Headers += vintBytes(header_output.size()) + header_output.size();
+    docsFileBytes.groupCheckpoints += header_output.size();
 
-    prevL1GroupLast = l1GroupLastDoc;
     group_output.resize(0);
     l1GroupBlockCount = 0;
-    l1GroupPackedBlockCount = 0;
-    l1GroupDocCount = 0;
     l1GroupTfSum = 0;
     l1GroupMaxTf = 0;
-    l1GroupMinNorm = 0;
     l1BlockLastDocs.fill(0);
     l1BlockBodyOffsets.fill(0);
     l1GroupSurface.clear();
+  }
+
+  void accountGroupRam() {
+    int64_t capacity = (int64_t) (groupEntries.capacity() + groupFrontiers.capacity());
+    if (capacity != groupRam) postingsWriter.accountRam(capacity - groupRam);
+    groupRam = capacity;
+  }
+
+  void writeGroupTable() {
+    int64_t start = docOutput.size();
+    docOutput.write(groupFrontiers.data(), groupFrontiers.size());
+    docOutput.write(groupEntries.data(), groupEntries.size());
+    docsFileBytes.groupTable += (uint64_t) (docOutput.size() - start);
   }
 
   // number of docs for the current term
@@ -1449,7 +1457,10 @@ public:
   }
 
   TextWriter(const TextWriter&) = delete;
-  ~TextWriter() { dropIdFilter(); }
+  ~TextWriter() {
+    dropIdFilter();
+    postingsWriter.accountRam(-groupRam);
+  }
 
   void startField(SpaceOrdinal rowSpace, const PostingsWriter::IndexFieldInfo& field) {
     startField(rowSpace, field.header.name, field.header.flags, field.header.type);
@@ -1567,7 +1578,6 @@ public:
     } else if (std::min(32u, bitsPerValue + 1) * (uint32_t) Postings::DOCS_BLOCK_SIZE <= numWords * 64) {
       compressed_output[0] = Postings::DOC_BLOCK_PACKED;
       termPackedBlockCount++;
-      l1GroupPackedBlockCount++;
       uint32_t compressedSize = (uint32_t) compressed_output.size() - 1; // this gets changed to the actual size
       IndexCodec::docCodec.encodeBlock(reinterpret_cast<uint32_t *>(docs.data()), docs.size(), compressed_output.data() + 1,
                                     compressedSize, base);
@@ -1623,6 +1633,7 @@ public:
     termList.resize(0);
     termDocsSizes.resize(0);
     termPackedBlocks.resize(0);
+    termGroupFrontierBytes.clear();
     termDocFreqs.resize(0);
     termTtfCodes.resize(0);
     termPosOffsets.resize(0);
@@ -1680,7 +1691,8 @@ public:
   //     written first for every run, followed by the non-default run bytes in
   //     the same order:
   //
-  //     [docsSize lengths/code][packedBlocks lengths/code][df lengths/code]
+  //     [docsSize lengths/code][packedBlocks lengths/code][groupFrontiers lengths/code?]
+  //     [df lengths/code]
   //     [ttfCode lengths/code?]
   //     [posOff lengths/code?][termImpact lengths/code?][pulsed lengths/code]
   //     [docsSize: vlong run]
@@ -1691,6 +1703,9 @@ public:
   //       Number of full doc blocks encoded with DOC_BLOCK_PACKED for every
   //       term in the block.  Pulsed terms and tail blocks are 0.
   //       Default: every value is 0.
+  //     [groupFrontiers: StreamVByte run, only when the field indexes positions]
+  //       Bytes of packed group frontiers, only for terms with an L1 group.
+  //       Empty when no term in the block has a group.
   //     [df: StreamVByte run]
   //       docFreq for every term in the block.
   //       Default: every value is 1.
@@ -1831,6 +1846,7 @@ public:
 
     std::vector<char> docsSizeRun;
     std::vector<char> packedBlocksRun;
+    std::vector<char> groupFrontierRun;
     std::vector<char> dfRun;
     std::vector<char> ttfRun;
     std::vector<char> posOffRun;
@@ -1849,6 +1865,7 @@ public:
     bool pulsedHasBase = appendPulsedRun(pulsedRun);
     bool hasTermImpacts = hasFreqs && hasNorms;
 
+    if (!termGroupFrontierBytes.empty()) appendSVBRun(groupFrontierRun, termGroupFrontierBytes);
     bool packedBlocksDefault = allUInt32Equal(termPackedBlocks, 0);
     bool dfDefault = allUInt32Equal(termDocFreqs, 1);
     bool ttfDefault = allUInt64Equal(termTtfCodes, 0);
@@ -1856,6 +1873,7 @@ public:
 
     writeMetadataRunLen(docsSizeRun.size());
     writeMetadataRunLen(packedBlocksDefault ? 0 : packedBlocksRun.size());
+    if (hasPositions) writeMetadataRunLen(groupFrontierRun.size());
     writeMetadataRunLen(dfDefault ? 0 : dfRun.size());
     if (hasFreqs) {
       writeMetadataRunLen(ttfDefault ? 0 : ttfRun.size());
@@ -1872,6 +1890,7 @@ public:
     if (!packedBlocksDefault) {
       termOutput.write(packedBlocksRun.data(), packedBlocksRun.size());
     }
+    if (hasPositions) termOutput.write(groupFrontierRun.data(), groupFrontierRun.size());
     if (!dfDefault) {
       termOutput.write(dfRun.data(), dfRun.size());
     }
@@ -1903,18 +1922,17 @@ public:
   /// duration of this call.
   // returns 1-based ordinal of term in this field
   int64_t startTerm(TermRef term) {
+    groupEntries.clear();
+    groupFrontiers.clear();
+    groupCumTf = 0;
     docsFlushed = 0;
     termPackedBlockCount = 0;
     ttfAcc = 0;
     prevDocBlockLast = 0;  // each term's first doc block starts from base 0
-    prevL1GroupLast = 0;
     l1GroupLastDoc = 0;
     l1GroupBlockCount = 0;
-    l1GroupPackedBlockCount = 0;
-    l1GroupDocCount = 0;
     l1GroupTfSum = 0;
     l1GroupMaxTf = 0;
-    l1GroupMinNorm = 0;
     l1BlockLastDocs.fill(0);
     l1BlockBodyOffsets.fill(0);
     l1GroupSurface.clear();
@@ -2059,7 +2077,11 @@ public:
     if (hasFreqs && hasNorms) {
       appendImpactFrontier(termImpactRun, termSurface);
     }
+    assert(groupEntries.size() == (size_t) PostingsGroupTable::groupCount(docfreq)
+        * PostingsGroupTable::entryBytes(hasFreqs, hasPositions));
+    if (!groupEntries.empty()) writeGroupTable();
     termPackedBlocks.push_back(termPackedBlockCount);
+    if (!groupFrontiers.empty()) termGroupFrontierBytes.push_back((uint32_t) groupFrontiers.size());
     termDocsSizes.push_back((uint64_t) (docOutput.size() - locOfDocsForTerm));
 
     if (termList.size() == Postings::TERMS_BLOCK_SIZE) {

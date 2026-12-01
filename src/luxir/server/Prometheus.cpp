@@ -109,6 +109,18 @@ void service(Renderer& r, const api::ServiceStats& s) {
 void memory(Renderer& r, const api::MemoryStats& m) {
   r.gauge("luxir_search_request_memory_limit_bytes", "Per-request tracked search memory ceiling; zero disables rejection.", (double)m.search_request_limit_bytes);
   r.gauge("luxir_node_memory_budget_bytes", "Configured budget for managed memory; not an RSS ceiling. Zero means unlimited.", (double)m.node_budget_bytes);
+  if (m.range_cache) {
+    const auto& c = *m.range_cache;
+    r.gauge("luxir_range_cache_info", "Range cache protection mode and reason for its one-way switch.", 1,
+        PrometheusText::label("mode", c.mode) + "," + PrometheusText::label("switch_reason", c.switch_reason));
+    r.gauge("luxir_range_cache_draining", "Eviction is waiting for unrecorded requests.", c.draining);
+    r.gauge("luxir_range_cache_headroom_requests", "Unrecorded request roots still in flight.", (double)c.headroom_requests);
+    r.gauge("luxir_range_cache_headroom_reserve_bytes", "Effective gap that triggers the initial switch.", (double)c.headroom_reserve_bytes);
+    r.gauge("luxir_range_cache_drain_seconds", "Elapsed drain duration, final after the drain completes.", (double)c.drain_ns / 1e9);
+    r.counter("luxir_range_cache_drain_admission_failures_total", "Required asks refused while the headroom drain prevented reclaim.",
+        (double)c.drain_admission_failures);
+    r.gauge("luxir_range_cache_closed_grace_bytes", "Closed-file bytes awaiting headroom readers.", (double)c.closed_grace_bytes);
+  }
   const auto& ram = m.indexing_budget;
   r.gauge("luxir_index_ram_reserved_bytes", "Indexing RAM reservations, which may temporarily exceed the soft cap.", (double)ram.reserved_bytes);
   r.gauge("luxir_index_ram_budget_bytes", "Shared indexing RAM cap; zero means unlimited.", (double)ram.limit_bytes);

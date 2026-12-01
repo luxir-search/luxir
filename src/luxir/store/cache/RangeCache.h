@@ -12,8 +12,8 @@ class Engine;
 
 // The production cache core. One address per file byte: each cached file has an anonymous address
 // reservation, positional reads fill fixed chunks of it in place, and unpinned chunks are discarded
-// under pressure. Pins are records in the asker's own ledger; one reclaim coordinator retires a batch
-// of chunks, then reads every ledger, and discards only what no record covers.
+// under pressure. Recording pins use the asker's ledger. Headroom requests defer retirement until
+// their tickets drain; then one coordinator retires chunks, scans ledgers and discards uncovered bytes.
 //
 // File handles, ledgers and reads in flight each keep the engine's state alive: any of them may
 // outlive the RangeCache object, which then only stops the background coordinator.
@@ -28,7 +28,8 @@ class Engine;
 class RangeCache final : public CacheCore {
   std::shared_ptr<Engine> engine;
 public:
-  // Everything the core allocates is under options.capacityBytes. Its own bookkeeping (ledgers, record
+  // Cache-owned allocations are under options.capacityBytes; caller-owned scopes are outside it.
+  // Bookkeeping (ledgers, record
   // nodes, pin groups, tables, queued work) is also reserved from `metadata` before it is allocated;
   // file data and per-file state from the account given to open(). The constructor throws
   // CacheFullError when the engine's fixed bookkeeping does not fit.
@@ -36,6 +37,9 @@ public:
   ~RangeCache() override;  // Stops the background coordinator.
   RangeCache(const RangeCache&) = delete;
   RangeCache& operator=(const RangeCache&) = delete;
+
+  ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account) override;
 
   // One state per identity for as long as a handle, a ledger record or a read in flight retains it:
   // an open in that time returns the same state, also when no handle was left, and must agree on

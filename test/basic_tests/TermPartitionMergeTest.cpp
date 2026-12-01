@@ -125,7 +125,7 @@ void buildSources(TestIndex& index, const std::shared_ptr<Schema>& schema,
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(
       index.snapshots, schema, budget);
-  index.iw->mergePolicy->setMergeFactor(1000);
+  index.iw->setMergeFactor(1000);
   if (partitioned) {
     index.iw->termPartitionMinBytes = 1;
     index.iw->termPartitionMinRangeBytes = 1;
@@ -165,7 +165,7 @@ void buildWideDictionarySources(TestIndex& index,
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(
       index.snapshots, schema);
-  index.iw->mergePolicy->setMergeFactor(1000);
+  index.iw->setMergeFactor(1000);
   TestField body(index, "body");
 
   std::string value;
@@ -323,6 +323,46 @@ void expectRouting(const CapturedTermRouting& captured, const DecodedFieldRecord
   EXPECT_EQ(captured.termCount, info.indexedTotals().numTerms);
 }
 
+// Compare seeks against sequential traversal of the merged run.
+void verifyGroupSeeks(TermsEnum& terms) {
+  auto advances = [&]<typename Cursor>() {
+    Cursor docs(terms);
+    Cursor oracle(terms);
+    std::unique_ptr<PosEnum> positions, expectedPositions;
+    if constexpr (Cursor::TIER == DocsEnumTier::POSITIONS) {
+      positions = std::make_unique<PosEnum>(docs);
+      expectedPositions = std::make_unique<PosEnum>(oracle);
+    }
+    int32_t step = 0;
+    for (int32_t target = 1; target < DocsEnumMeta::END;) {
+      int32_t want;
+      do { want = oracle.nextDoc(); } while (want < target);
+      ASSERT_EQ(want, docs.advance(target));
+      if (want == DocsEnumMeta::END) break;
+      if constexpr (Cursor::TIER != DocsEnumTier::DOCS) {
+        EXPECT_EQ(oracle.termFreq(), docs.termFreq());
+      }
+      if constexpr (Cursor::TIER == DocsEnumTier::POSITIONS) {
+        if (step % 3 != 0) {
+          positions->startPositions();
+          expectedPositions->startPositions();
+          int32_t count = step % 3 == 1 ? 1 : oracle.termFreq();
+          for (int32_t i = 0; i < count; i++) EXPECT_EQ(expectedPositions->nextPosition(), positions->nextPosition());
+        }
+      }
+      // Alternate far jumps, near seeks, and nextDoc with unfinished positions.
+      if (step % 3 == 0) {
+        EXPECT_EQ(oracle.nextDoc(), docs.nextDoc());
+      }
+      if (docs.docId() == DocsEnumMeta::END) break;
+      target = docs.docId() + (step++ % 3 == 0 ? 8 * 4096 + 11 : 1);
+    }
+  };
+  advances.template operator()<DocsOnlyEnum>();
+  advances.template operator()<DocsFreqEnum>();
+  advances.template operator()<DocsPosEnum>();
+}
+
 FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
                         int32_t& runCount, bool& hasMidFieldTail) {
   std::array<std::shared_ptr<SegmentCore>, 2> readers = {
@@ -398,7 +438,7 @@ const DecodedFieldRecord& buildSparseRanges(TestIndex& index, const std::shared_
                                std::initializer_list<int32_t> survivingGroups) {
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(index.snapshots, schema);
-  index.iw->mergePolicy->setMergeFactor(1000);
+  index.iw->setMergeFactor(1000);
   index.iw->termPartitionMinBytes = 1;
   index.iw->termPartitionMinRangeBytes = 1;
   index.iw->termPartitionMaxRanges = 4;
@@ -550,7 +590,7 @@ TEST(TermPartitionMergeTest, PartitionedMergeRebasesBlockOffsets) {
   auto build = [](TestIndex& index, bool partitioned) {
     test::reserveIncarnation(index.dir);
     index.iw = std::make_unique<IndexWriter>(index.snapshots, textSchema());
-    index.iw->mergePolicy->setMergeFactor(1000);
+    index.iw->setMergeFactor(1000);
     if (partitioned) {
       index.iw->termPartitionMinBytes = 1;
       index.iw->termPartitionMinRangeBytes = 1;
@@ -590,6 +630,49 @@ TEST(TermPartitionMergeTest, PartitionedMergeRebasesBlockOffsets) {
   ASSERT_EQ((size_t) 4 * perSegment, actual.terms.size());
   EXPECT_EQ(oracle, actual);
   verifySeeks(partitioned.pool, partitionedSegment.postingsReader(), info, actual);
+}
+
+TEST(TermPartitionMergeTest, GroupTablesSurviveSerialAndPartitionedRuns) {
+  auto saved = TextWriter::setRunSplitBytesForTests(0);
+  auto restore = scope_guard([&] { TextWriter::setRunSplitBytesForTests(saved); });
+  for (bool partitioned : {false, true}) {
+    TestIndex index;
+    test::reserveIncarnation(index.dir);
+    index.iw = std::make_unique<IndexWriter>(index.snapshots, textSchema());
+    index.iw->setMergeFactor(1000);
+    index.iw->termPartitionMinBytes = partitioned ? 1 : INT64_MAX;
+    index.iw->termPartitionMinRangeBytes = 1;
+    index.iw->termPartitionMaxRanges = 4;
+    TestField body(index, "body");
+    for (int32_t round = 0; round < 3; round++) {
+      for (int32_t segment = 0; segment < 2; segment++) {
+        body.startIndexing();
+        int32_t live = round == 0 ? 32 * 4096 : round == 1 ? 38 + segment : 25 + segment;
+        for (int32_t doc = 0; doc <= live; doc++) {
+          body.add(doc, std::format("a a t{:04} z z z", doc % 1000));
+        }
+        index.deleteDoc(live / 2);
+        index.flush();
+      }
+      index.iw->mergeSegments();
+      index.initReader();
+      ASSERT_EQ(1u, index.reader->segments().size());
+      auto& reader = index.reader->segments()[0].postingsReader();
+      const auto& info = *reader.fieldInfo("body");
+      ASSERT_GT(info.terms()->runs.size(), 1u);
+      TermsEnum terms(index.pool, reader, info);
+      for (auto term : {"a", "z"}) {
+        ASSERT_TRUE(terms.seek(term));
+        ASSERT_EQ(64 * 4096 + (round == 0 ? 0 : round == 1 ? 77 : 128), terms.docFreq());
+        if (term[0] == 'z') {
+          EXPECT_GE(terms.ord(), info.terms()->runs.back().firstTermOrd);
+        }
+        verifyGroupSeeks(terms);
+        DocsFreqEnum docs(terms);
+        EXPECT_EQ(round == 0 ? 64 : 65, docs.numImpactGroups());
+      }
+    }
+  }
 }
 
 // Planning may sample every stride-th block: a sample keeps that block's

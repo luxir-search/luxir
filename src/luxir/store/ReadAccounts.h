@@ -8,7 +8,8 @@ namespace luxir {
 
 enum class ReadRole : uint8_t { REQUEST, OPERATION, PERSISTENT };
 
-// Shared object identity defines one entitlement; the core computes its union of retained chunks.
+// Shared object identity defines one recorded entitlement: its union of retained chunks.
+// Headroom requests are uncharged while their tickets prevent eviction.
 class PinAccount {
 public:
   virtual ~PinAccount() = default;

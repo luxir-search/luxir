@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include "CountingStorage.h"
 #include "ExampleSearch.h"
@@ -79,6 +84,75 @@ public:
 class StripXFilter : public CharFilter {
   void filter() override {
     for (size_t i = input.find('x'); i != std::string_view::npos; i = input.find('x', i + 1)) replace(i, i + 1, "");
+  }
+};
+
+// Merge segments with overlapping bounds on a numeric or string field to
+// keep the merged segment's range narrow.
+class BoundsOverlapPolicy : public MergePolicy {
+  std::string field;
+  int64_t minSegments;
+
+  template <class T>
+  struct Range {
+    T lower;
+    std::optional<std::pair<T, bool>> upper;  // Value and inclusivity, or unbounded.
+    uint64_t segId;
+    bool lowerInclusive = true;
+  };
+
+  template <class T>
+  void appendGroups(std::vector<Range<T>>& ranges, std::vector<MergeSpec>& merges) const {
+    // A closed lower endpoint comes first when values tie.
+    std::ranges::sort(ranges, {}, [](const Range<T>& range) {
+      return std::pair(range.lower, !range.lowerInclusive);
+    });
+    MergeSpec group;
+    std::optional<std::pair<T, bool>> groupUpper;
+    auto close = [&] {
+      if ((int64_t)group.size() >= minSegments) merges.push_back(group);
+      group.clear();
+    };
+    for (const auto& range : ranges) {
+      if (!group.empty() && groupUpper) {
+        const auto& [value, inclusive] = *groupUpper;
+        if (value < range.lower || (value == range.lower && !(inclusive && range.lowerInclusive))) close();
+      }
+      if (group.empty() || (groupUpper && (!range.upper || *groupUpper < *range.upper))) {
+        groupUpper = range.upper;
+      }
+      group.push_back(range.segId);
+    }
+    close();
+  }
+
+public:
+  BoundsOverlapPolicy(std::string field, int64_t minSegments) : field(std::move(field)), minSegments(minSegments) {}
+
+  std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override {
+    using field_parts::DictionaryBounds;
+    std::vector<Range<int64_t>> numbers;
+    std::vector<Range<std::string_view>> terms;
+    for (const auto& segment : segments) {
+      auto header = segment.summary->field(field);
+      if (!header) continue;
+      if (const auto* bounds = std::get_if<field_parts::ScalarBounds>(&header->bounds)) {
+        numbers.push_back({bounds->min, std::pair(bounds->max, true), segment.segId});
+      } else if (const auto* bounds = std::get_if<DictionaryBounds>(&header->bounds);
+                 bounds && header->type == FieldType::STRING) {
+        std::optional<std::pair<std::string_view, bool>> upper;
+        if (bounds->upperMode != DictionaryBounds::Upper::UNBOUNDED) {
+          upper.emplace(std::string_view(bounds->upper), bounds->upperMode == DictionaryBounds::Upper::INCLUSIVE);
+        }
+        // A rounded lower endpoint is a strict prefix of the first term.
+        terms.push_back({std::string_view(bounds->lower), upper, segment.segId,
+                         bounds->lowerMode == DictionaryBounds::Lower::EXACT});
+      }
+    }
+    std::vector<MergeSpec> merges;
+    appendGroups(numbers, merges);
+    appendGroups(terms, merges);
+    return merges;
   }
 };
 
@@ -169,6 +243,13 @@ public:
       if (mode != "count" && mode != "deny") ctx.params.fail("whole_segment_files", "must be count or deny");
       return std::make_unique<test::StrictLayer>(std::move(inner),
           mode == "deny" ? test::StrictWholeFiles::DENY : test::StrictWholeFiles::COUNT);
+    });
+
+    r.mergePolicies.add("example_bounds_overlap", [](const MergePolicyContext& ctx) {
+      std::string field(ctx.params.requireString("field"));
+      int64_t minSegments = ctx.params.getInt("min_segments", 2);
+      if (minSegments < 2) ctx.params.fail("min_segments", "must be at least 2");
+      return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments);
     });
 
     r.query.add("doc_ids", ::example::docIdsDef());

@@ -9,6 +9,7 @@
 #include "luxir/util/log.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 
 #include <cassert>
 #include <chrono>
@@ -50,6 +51,19 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
   memory.storage_ram.used_bytes = node.storageBytes();
   auto storageMemory = node.collections().storage().memory();
   memory.storage_ram.limit_bytes = storageMemory ? storageMemory->limitBytes() : 0;
+  if (auto* cache = node.collections().storage().find<CacheDirFactory>()) {
+    auto stats = cache->stats();
+    auto& out = memory.range_cache.emplace();
+    out.mode = stats.headroom ? "headroom" : "recording";
+    out.draining = stats.draining;
+    out.headroom_requests = stats.headroomRequests;
+    out.headroom_reserve_bytes = stats.headroomReserveBytes;
+    out.switch_time_ns = stats.switchTimeNs;
+    out.switch_reason = cache::switchName(stats.switchReason);
+    out.drain_ns = stats.drainNs;
+    out.drain_admission_failures = stats.drainAdmissionFailures;
+    out.closed_grace_bytes = stats.closedGraceBytes;
+  }
   auto& fields = memory.field_metadata;
   // Keep the exported API names for the field-cache page-pointer arrays.
   fields.directories = fieldMetadataMemory.pagePointerArrays.load(std::memory_order_relaxed);

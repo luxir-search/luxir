@@ -148,8 +148,9 @@ public:
 
 class MergeMessage : public UpdateMessage {
 public:
-  int32_t mergeLevel = -1;  // Segment level to merge.  -1 means unspecified.
   UpdateMessage* forcedBy = nullptr;  // Client commit whose layout promise this merge completes.
+  // An earlier policy merge in this chain changed the layout.
+  bool publishOnDrain = false;
 };
 
 }

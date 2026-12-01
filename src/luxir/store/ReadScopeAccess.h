@@ -3,7 +3,8 @@
 #pragma once
 
 #include "InputFile.h"
-#include "ReadScopeState.h"
+#include "ReadScope.h"
+#include "ScopeOwner.h"
 #include "StorageReadError.h"
 #include "cache/PinPath.h"
 
@@ -11,7 +12,13 @@ namespace luxir {
 
 // Internal cached path shared by the public facade and the segment convenience seam.
 class ReadScopeAccess {
-  using Entry = ReadScope::Impl::Entry;
+  using Entry = cache::ScopeOwner;
+  static Entry& create(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core);
+  static Entry& ensure(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
+    auto* state = scope.impl.load(std::memory_order_acquire);
+    if ((uintptr_t)state > 2) return *state;
+    return create(scope, core);
+  }
   static ReadView fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind);
 public:
   static ReadExtent extent(InputFile& file, uint64_t offset, uint64_t bytes) {
@@ -19,7 +26,7 @@ public:
   }
   static void check(InputFile& file, ReadExtent extent, PartKind kind) { file.checkRead(extent, kind); }
   static Entry& owner(ReadScope& scope, InputFile& file) {
-    return ReadScope::Impl::ensure(scope, file.imageCore).get(scope, file.imageCore);
+    return ensure(scope, file.imageCore).get(scope.scopeRole, scope.account, file.imageCore);
   }
   // The caller already checked each logical part, including each kind of an adjacent run.
   [[gnu::always_inline]] static inline std::optional<ReadView> tryChecked(
@@ -27,7 +34,7 @@ public:
     if (file.pinImage && owner.pin) {
       if (auto view = cache::tryPinInline(*owner.pin, *file.pinImage, extent)) return view;
     }
-    return owner.core->tryPin(*owner.ledger, *file.imageState, extent, kind);
+    return owner.tryPin(*file.imageState, extent, kind);
   }
   static std::optional<ReadView> tryPin(ReadScope& scope, InputFile& file, ReadExtent extent, PartKind kind) {
     if (!extent.length()) return ReadView();

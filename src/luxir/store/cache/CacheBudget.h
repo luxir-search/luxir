@@ -26,6 +26,9 @@ struct MetaFull : std::bad_alloc {
 class Budget {
   uint64_t capacityBytes = 0;                // Zero: no cap of the core's own.
   uint64_t floorBytes = 0;                   // Of the cap: what data leaves to bookkeeping.
+  void* pressureOwner = nullptr; // Engine receiving changes that can lower available headroom.
+  void (*pressure)(void*) noexcept = nullptr; // Notification only: never reclaims under an account or core lock.
+  void (*metaReturning)(void*) noexcept = nullptr; // Test-only pause between the two metadata-return updates.
   AllocationAccount* metaAccount = nullptr;  // May be null.
   // Written by every fill and eviction, so apart from what pins read.
   alignas(64) std::atomic<int64_t> chargedBytes = 0;
@@ -37,16 +40,25 @@ public:
     floorBytes = floor < capacity / 2 ? floor : capacity / 2;
     metaAccount = account;
   }
+  void onPressure(void* owner, void (*notify)(void*) noexcept,
+                  void (*returning)(void*) noexcept = nullptr) noexcept {
+    pressureOwner = owner;
+    pressure = notify;
+    metaReturning = returning;
+  }
   uint64_t capacity() const noexcept { return capacityBytes; }
   int64_t charged() const noexcept { return chargedBytes.load(); }
   int64_t peak() const noexcept { return peakBytes.load(std::memory_order_relaxed); }
   uint64_t meta() const noexcept { return metaBytes.load(std::memory_order_relaxed); }
   // What data may reach: the cap, less the part of the bookkeeping floor that is still unused.
   int64_t dataLimit() const noexcept {
-    uint64_t held = metaBytes.load(std::memory_order_relaxed);
+    uint64_t held = metaBytes.load();
     return (int64_t)(capacityBytes - (floorBytes > held ? floorBytes - held : 0));
   }
-  // What data can still take: what the background coordinator keeps above its reserve.
+  // The waker and sleeper evaluate this same SC expression. Both charge increases and metadata
+  // decreases can lower it and notify after their update. If either update is missed before arming,
+  // the post-arm loads see it; if after, its notification sees the armed flag. A mixed observation
+  // can overstate headroom only until another lowering update, which also participates in that order.
   int64_t headroom() const noexcept { return dataLimit() - chargedBytes.load(); }
 
   // Data and per-file state, against the core's cap only. All or nothing.
@@ -60,14 +72,16 @@ public:
       release(bytes);
       return false;
     }
-    metaBytes.fetch_add(bytes, std::memory_order_relaxed);
+    metaBytes.fetch_add(bytes);
     return true;
   }
   void releaseMeta(uint64_t bytes) noexcept {
     if (!bytes) return;
     if (metaAccount) metaAccount->release(bytes);
     release(bytes);
-    metaBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    if (metaReturning) metaReturning(pressureOwner);
+    metaBytes.fetch_sub(bytes);
+    if (pressure) pressure(pressureOwner); // The final component can expose pressure hidden by the charge return.
   }
 private:
   bool take(uint64_t bytes, int64_t limit) noexcept {
@@ -83,6 +97,7 @@ private:
     }
     int64_t seen = peakBytes.load(std::memory_order_relaxed);
     while (now > seen && !peakBytes.compare_exchange_weak(seen, now, std::memory_order_relaxed)) {}
+    if (pressure) pressure(pressureOwner);
     return true;
   }
 };

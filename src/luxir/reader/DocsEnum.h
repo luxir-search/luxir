@@ -5,6 +5,9 @@
 
 #include "TermsEnum.h"
 #include "SkipStats.h"
+#include "PostingsGroupTable.h"
+#include "ReaderErrors.h"
+#include "luxir/util/screaming.h"
 #include "luxir/codec/Codec.h"
 #include "luxir/codec/PackedTail.h"
 #include "luxir/codec/StreamVByte.h"
@@ -42,10 +45,6 @@ protected:
   bool hasFreqs;
   bool hasPositions;
   bool hasNorms;
-  // uint8_t currentL1PackedBlocks = 0;
-  // The per-group packed-block count is one byte in every L1 group header,
-  // right after the vint15 lastDoc delta and vlong15 group byte length.
-  // The sampled L0 directory follows it.
   int32_t docfreq;
   int64_t ttf;
   int64_t docsSize;
@@ -55,15 +54,16 @@ protected:
   uint32_t termImpactFrontierLen = 0;
   int32_t numDocBlocks = 0;
   int32_t termPackedBlocks = 0;
+  mutable uint32_t groupFrontierBytes;  // Initialized with groupEntries.
+  mutable const char* groupEntries = nullptr;  // Loaded by seeks and impact readers.
 
 public:
   /// sentinel value used for docs
   static constexpr int32_t END = std::numeric_limits<int32_t>::max();
 
-  // The skip structure has L0 per-block headers and L1 group headers every
-  // L1_PERIOD blocks. Each L1 header also samples L0 resume points within its
-  // group; there is deliberately no coarser level above L1.
-  static constexpr int32_t L1_PERIOD = 32;
+  // The group table indexes bodies of up to L1_PERIOD L0 blocks.
+  // Each body starts with sampled L0 resume points.
+  static constexpr int32_t L1_PERIOD = PostingsGroupTable::BLOCKS_PER_GROUP;
   static constexpr int32_t L1_DOCS = L1_PERIOD * Postings::DOCS_BLOCK_SIZE;
   static inline bool disableL0CheckpointsForTests = false;
 
@@ -91,38 +91,95 @@ public:
     int32_t frontierNorms[FRONTIER_CAP];
   };
 
-  struct GroupImpactCursor {
-    const char* next = nullptr;
-    uint32_t prevGroupLastDoc = 0;
-    int32_t nextGroup = 0;
-    bool initialized = false;
+  struct GroupBodyRange {
+    const char* start;
+    const char* end;
   };
 
-  struct GroupImpactHeader {
-    int32_t group = 0;
-    int32_t lastDoc = 0;
-    int32_t packedBlockCount = 0;
+  struct GroupImpactBounds {
     int32_t spanMaxTf = 1;
     int32_t spanMinNorm = 0;
-    int64_t bodyOffset = 0;
-    int32_t baseLastDoc = 0;
     bool frontierSpilled = false;
     std::span<const uint8_t> frontierNorms;
     std::span<const char> frontierTfBytes;
     uint32_t frontierTfWidth = 0;
   };
 
+  struct GroupImpactHeader : GroupImpactBounds {
+    int32_t group = 0;
+    int32_t lastDoc = 0;
+    int32_t baseLastDoc = 0;
+    int64_t groupOffset = 0;
+  };
+
   struct GroupImpacts {
     std::vector<int32_t> lastDocs;
-    std::vector<int32_t> packedBlockCounts;
     std::vector<int32_t> spanMaxTfs;
     std::vector<int32_t> spanMinNorms;
-    std::vector<int64_t> bodyOffsets;
+    std::vector<int64_t> groupOffsets;
     std::vector<int32_t> baseLastDocs;
     ImpactFrontiers frontiers;
   };
 
 protected:
+  struct SeekGroup {
+    const char* prefix = nullptr;
+    const char* end = nullptr;  // Null until a table lookup supplies the exact end.
+    int32_t firstBlock = -1;
+    int32_t lastDoc = -1;  // Valid when end is set.
+  };
+
+  void enterSequentialGroup(SeekGroup& group, int32_t block) {
+    group.prefix = docIS.ptr();
+    group.end = nullptr;
+    group.firstBlock = block;
+    group.lastDoc = -1;
+    uint32_t count = (uint8_t) docIS.readByte();
+    docIS.skip(count * sizeof(uint64_t));
+  }
+
+  [[gnu::noinline]] bool checkpointCoversTarget(const SeekGroup& seek, int32_t target) const {
+    if (disableL0Checkpoints || disableL0CheckpointsForTests) return false;
+    const char* blocks = groupBlocks(seek.prefix, docIS.ptr(endOfDocs),
+        std::min(L1_PERIOD, numDocBlocks - seek.firstBlock));
+    // A checkpoint key is the last doc of a preceding block in this group.
+    return blocks != seek.prefix + 1
+        && (uint32_t) target <= PostingsGroupTable::read<4>(blocks - sizeof(uint32_t));
+  }
+
+  bool provablyLocal(const SeekGroup& group, int32_t groupStartBlock, int32_t block,
+                     uint32_t prevLastDoc, int32_t target) const {
+    if (group.firstBlock != groupStartBlock || group.end != nullptr || block == groupStartBlock) {
+      return false;
+    }
+    // Every remaining posting increases the doc ID by at least one.
+    int64_t groupEndOrd = std::min((int64_t) docfreq,
+        (int64_t) (groupStartBlock + L1_PERIOD) * Postings::DOCS_BLOCK_SIZE);
+    return target <= (int64_t) prevLastDoc + groupEndOrd
+        - (int64_t) block * Postings::DOCS_BLOCK_SIZE || checkpointCoversTarget(group, target);
+  }
+
+  template <bool TrackPositions>
+  [[gnu::noinline]] bool resolveSeekGroup(SeekGroup& seek, int32_t target,
+      const char*& p, int32_t& block, uint32_t& prevLastDoc, int64_t& cumTf) const {
+    int32_t current = block / L1_PERIOD;
+    int32_t group = groupContainingFrom(current, target);
+    if (group == docGroupCount()) return false;
+
+    auto range = groupBodyRange(group);
+    int32_t firstBlock = group * L1_PERIOD;
+    groupBlocks(range.start, range.end, std::min(L1_PERIOD, numDocBlocks - firstBlock));
+    assert(seek.firstBlock != firstBlock || seek.prefix == range.start);
+    seek = {range.start, range.end, firstBlock, tableLastDoc(group)};
+    if (group != current) {
+      p = range.start;
+      block = firstBlock;
+      prevLastDoc = (uint32_t) tableLastDoc(group - 1);
+      if constexpr (TrackPositions) cumTf = groupCumulativeTf(group);
+    }
+    return true;
+  }
+
   struct L0Checkpoint {
     uint32_t key = 0;
     uint32_t bodyOffset = 0;
@@ -175,29 +232,159 @@ protected:
     return true;
   }
 
+  void seekCheckpoint(const SeekGroup& seek, const char* blocks, const char* end, int32_t target,
+                      const char*& p, int32_t& block, uint32_t& prevLastDoc) const {
+    L0Checkpoint checkpoint;
+    if (!consultL0Checkpoints(seek.prefix + 1, (uint8_t) *seek.prefix,
+                             (uint32_t) target, block - seek.firstBlock, checkpoint)) {
+      return;
+    }
+    int32_t jumpBlock = seek.firstBlock + checkpoint.blockIdxInGroup;
+    if (jumpBlock >= std::min(seek.firstBlock + L1_PERIOD, numDocBlocks)
+        || checkpoint.bodyOffset >= (uint64_t) (end - blocks)) {
+      throw SegmentCorruptError("postings checkpoint outside group body");
+    }
+    p = blocks + checkpoint.bodyOffset;
+    block = jumpBlock;
+    prevLastDoc = checkpoint.key;
+    skipCount(SkipStats::l0CheckpointJumps);
+  }
+
+  template <bool TrackPositions>
+  const char* prepareL0Seek(const SeekGroup& seek, int32_t target, const char*& p,
+                           int32_t& block, uint32_t& prevLastDoc) const {
+    const char* end = seek.end == nullptr ? docIS.ptr(endOfDocs) : seek.end;
+    bool atGroupStart = block == seek.firstBlock;
+    bool tryCheckpoint = !TrackPositions && (int64_t) target - prevLastDoc >= L0_CHECKPOINT_MIN_SKIP_DOCS;
+    if (atGroupStart || tryCheckpoint) {
+      const char* blocks = seek.end == nullptr
+          ? groupBlocks(seek.prefix, end, std::min(L1_PERIOD, numDocBlocks - seek.firstBlock))
+          : seek.prefix + 1 + (uint8_t) *seek.prefix * sizeof(uint64_t);
+      if (atGroupStart) {
+        skipCount(SkipStats::l1GroupSteps);
+        p = blocks;
+      }
+      if constexpr (!TrackPositions) {
+        if (tryCheckpoint) seekCheckpoint(seek, blocks, end, target, p, block, prevLastDoc);
+      }
+    }
+    return end;
+  }
+
   explicit DocsEnumMeta(const TermsEnum::PostingsState& state)
       : docIS(state.docIS), hasFreqs(state.hasFreqs),
         hasPositions(state.hasPositions), hasNorms(state.hasPositions),
         docfreq(state.docFreq), ttf(state.totalTermFreq),
-        docsSize(state.docsEnd - state.docsStart), startOfDocs(state.docsStart),
+        docsSize((int64_t) ((uint64_t) state.docsEnd - (uint64_t) state.docsStart)),
+        startOfDocs(state.docsStart),
         endOfDocs(state.docsEnd),
         termImpactFrontierPtr(state.termImpactFrontier.ptr),
         termImpactFrontierLen(state.termImpactFrontier.len),
         termPackedBlocks(state.packedBlockCount) {
-    assert(endOfDocs >= startOfDocs);
     // A headerless term (see headerless()) has no block headers to walk, so
     // the cursors see no skippable blocks: they decode its one tail block
     // like the last block of any term.
     if (docsSize != 0 && docfreq >= Postings::DOCS_BLOCK_SIZE) {
-      numDocBlocks =
-          (docfreq + Postings::DOCS_BLOCK_SIZE - 1) / Postings::DOCS_BLOCK_SIZE;
+      numDocBlocks = (int32_t) (((uint32_t) docfreq + Postings::DOCS_BLOCK_SIZE - 1)
+                              / Postings::DOCS_BLOCK_SIZE);
     }
+  }
+
+  [[gnu::noinline]] void loadGroupTable() const {
+    int64_t limit = docIS.size();
+    if (startOfDocs < 0 || startOfDocs > limit || docsSize > limit - startOfDocs
+        || docsSize <= 0) {
+      throw SegmentCorruptError("postings term outside docs stream");
+    }
+    int64_t entriesOffset = endOfDocs - (int64_t) docGroupCount() * groupEntryBytes();
+    if (entriesOffset <= startOfDocs) {
+      throw SegmentCorruptError("postings group table outside term range");
+    }
+    uint32_t frontierBytes = hasPositions
+        ? (uint32_t) PostingsGroupTable::read<4>(docIS.ptr(endOfDocs - 4))
+        : 0;
+    if (frontierBytes >= (uint64_t) (entriesOffset - startOfDocs)) {
+      throw SegmentCorruptError("postings group frontiers outside term range");
+    }
+    groupFrontierBytes = frontierBytes;
+    groupEntries = docIS.ptr(entriesOffset);
+  }
+
+  LUXIR_INLINE void ensureGroupTable() const {
+    if (!hasGroupTable()) throw SegmentCorruptError("postings term has no group table");
+    if (groupEntries == nullptr) loadGroupTable();
   }
 
   DocsEnumMeta(const DocsEnumMeta&) = delete;
 
   int32_t docGroupCount() const {
     return (numDocBlocks + L1_PERIOD - 1) / L1_PERIOD;
+  }
+
+  int32_t groupEntryBytes() const {
+    return PostingsGroupTable::entryBytes(hasFreqs, hasPositions);
+  }
+
+  const char* groupEntry(int32_t group) const {
+    return groupEntries + (int64_t) group * groupEntryBytes();
+  }
+
+  int32_t tableLastDoc(int32_t group) const {
+    assert(group >= 0 && group < docGroupCount());
+    return (int32_t) PostingsGroupTable::read<4>(groupEntry(group));
+  }
+
+  const char* groupBodiesEnd() const {
+    return groupEntries - groupFrontierBytes;
+  }
+
+  int64_t groupCumulativeTf(int32_t group) const {
+    int64_t tf = hasPositions ? (int64_t) PostingsGroupTable::read<6>(groupEntry(group) + 9)
+                              : (int64_t) group * L1_DOCS;
+    if (tf > ttf) throw SegmentCorruptError("postings group tf outside term");
+    return tf;
+  }
+
+  void decodeGroupFrontier(uint64_t first, uint64_t last, GroupImpactBounds& header) const {
+    if (first >= last || last > groupFrontierBytes) {
+      throw SegmentCorruptError("postings group frontier outside term range");
+    }
+    const char* frontiers = groupBodiesEnd();
+    const char* p = frontiers + first;
+    const char* end = frontiers + last;
+    decodePackedL1Frontier(p, end, header);
+    if (p != end) throw SegmentCorruptError("postings group frontier length mismatch");
+  }
+
+  uint64_t groupBodyOffset(int32_t group) const {
+    uint64_t offset = PostingsGroupTable::read<5>(groupEntry(group) + 4);
+    if (offset >= (uint64_t) (groupBodiesEnd() - docIS.ptr(startOfDocs))) {
+      throw SegmentCorruptError("postings group offset outside term bodies");
+    }
+    return offset;
+  }
+
+  GroupBodyRange groupBodyRange(int32_t group) const {
+    ensureGroupTable();
+    int32_t groups = docGroupCount();
+    if (group < 0 || group >= groups) throw SegmentCorruptError("postings group outside table");
+    uint64_t limit = (uint64_t) (groupBodiesEnd() - docIS.ptr(startOfDocs));
+    uint64_t first = PostingsGroupTable::read<5>(groupEntry(group) + 4);
+    uint64_t last = group + 1 == groups ? limit : PostingsGroupTable::read<5>(groupEntry(group + 1) + 4);
+    if (first >= last || last > limit || (group == 0 && first != 0)) {
+      throw SegmentCorruptError("postings group offsets outside term bodies");
+    }
+    const char* begin = docIS.ptr(startOfDocs);
+    return {begin + first, begin + last};
+  }
+
+  static const char* groupBlocks(const char* p, const char* end, int32_t blocks) {
+    if (p >= end) throw SegmentCorruptError("missing postings checkpoint count");
+    uint32_t count = (uint8_t) *p++;
+    if (count >= (uint32_t) blocks || (uint64_t) (end - p) <= count * 8) {
+      throw SegmentCorruptError("postings checkpoints outside group body");
+    }
+    return p + count * 8;
   }
 
   // A docs-stream term without a full doc block (docFreq < DOCS_BLOCK_SIZE)
@@ -214,7 +401,7 @@ protected:
   // doc stored.  Impact consumers take a block's lastDoc as the end of its
   // bound, so it has to be exact: block-max scoring drops the term once a
   // window passes it.  Each impact reader calls this once per read (the lazy
-  // group cursor once per enum, visitGroupBlockImpacts once per group
+  // group metadata once per enum, visitGroupBlockImpacts once per group
   // parse), over fewer than DOCS_BLOCK_SIZE gaps.
   int32_t headerlessLastDoc() const {
     assert(headerless());
@@ -239,7 +426,7 @@ protected:
         maxTf = tf;
       });
     } else if (hasFreqs) {
-      maxTf = (int32_t) (ttf - docfreq + 1);
+      maxTf = (int32_t) std::min<int64_t>(INT32_MAX, ttf - docfreq + 1);
     }
   }
 
@@ -247,9 +434,8 @@ protected:
     GroupImpactHeader header;
     header.group = 0;
     header.lastDoc = headerlessLastDoc();
-    header.packedBlockCount = 0;
     headerlessImpactCorner(header.spanMaxTf, header.spanMinNorm);
-    header.bodyOffset = 0;
+    header.groupOffset = 0;
     header.baseLastDoc = 0;
     return header;
   }
@@ -298,12 +484,17 @@ protected:
   }
 
   static void decodePackedL1Frontier(const char*& p, const char* end,
-                                     GroupImpactHeader& header) {
-    uint32_t code = InputStream::readVint(p, end);
+                                     GroupImpactBounds& header) {
+    InputStream input(p, end);
+    auto encoded = input.tryVint();
+    if (!encoded) throw SegmentCorruptError("invalid packed impact frontier count");
+    p = input.ptr();
+    uint32_t code = (uint32_t) *encoded;
     uint32_t count = code >> 1;
     uint32_t width = (code & 1u) != 0 ? 4u : 2u;
-    assert(count > 0 && count <= 256);
-    assert(p + count <= end);
+    if (count == 0 || count > 256 || (uint64_t) (end - p) < (uint64_t) count * (1 + width)) {
+      throw SegmentCorruptError("invalid packed impact frontier");
+    }
     const uint8_t* norms = (const uint8_t*) p;
     p += count;
     size_t tfBytes = (size_t) count * width;
@@ -319,64 +510,64 @@ protected:
     header.frontierSpilled = false;
   }
 
-private:
-  void initGroupImpactCursor(GroupImpactCursor& cursor) const {
-    cursor.next = docsSize == 0 ? nullptr : docIS.ptr(startOfDocs);
-    cursor.prevGroupLastDoc = 0;
-    cursor.nextGroup = 0;
-    cursor.initialized = true;
+public:
+  bool hasGroupTable() const {
+    return numDocBlocks != 0;
   }
 
-  GroupImpactHeader parseNextGroupImpactHeader(GroupImpactCursor& cursor) const {
-    assert(docsSize != 0);
-    if (!cursor.initialized) {
-      initGroupImpactCursor(cursor);
+  int32_t groupLastDoc(int32_t group) const {
+    if (headerless()) {
+      assert(group == 0);
+      return headerlessLastDoc();
     }
-    assert(cursor.nextGroup >= 0 && cursor.nextGroup < docGroupCount());
-    const char* const streamStart = docIS.ptr(0);
-    const char* const end = docIS.ptr(endOfDocs);
-    const char* p = cursor.next;
-    GroupImpactHeader header;
-    header.group = cursor.nextGroup;
-    header.baseLastDoc = (int32_t) cursor.prevGroupLastDoc;
+    ensureGroupTable();
+    return tableLastDoc(group);
+  }
 
-    uint32_t groupHeaderLen = InputStream::readVint(p, end);
-    const char* groupHeaderEnd = p + groupHeaderLen;
-    assert(groupHeaderEnd <= end);
-    header.lastDoc =
-        (int32_t) (cursor.prevGroupLastDoc + readVint15(p, groupHeaderEnd));
-    uint64_t groupByteLen = readVlong15(p, groupHeaderEnd);
-    assert(p < groupHeaderEnd);
-    header.packedBlockCount = (int32_t) (uint8_t) *p++;
-    assert(header.packedBlockCount <= L1_PERIOD);
-    assert(p < groupHeaderEnd);
-    uint8_t entryCount = (uint8_t) *p++;
-    assert(p + (size_t) entryCount * sizeof(uint64_t) <= groupHeaderEnd);
-    p += (size_t) entryCount * sizeof(uint64_t);
+  int32_t groupContainingFrom(int32_t from, int32_t target) const {
+    ensureGroupTable();
+    skipCount(SkipStats::groupTableConsults);
+    int32_t groups = docGroupCount();
+    assert(from >= 0 && from <= groups);
+    return (int32_t) screaming::gallopLowerBound(from, groups, target,
+        [&](int64_t g) { return tableLastDoc((int32_t) g); });
+  }
+
+  GroupImpactBounds groupImpactBounds(int32_t group) const {
+    GroupImpactBounds bounds;
+    if (headerless()) {
+      headerlessImpactCorner(bounds.spanMaxTf, bounds.spanMinNorm);
+      return bounds;
+    }
+    ensureGroupTable();
+    if (group < 0 || group >= docGroupCount()) {
+      throw SegmentCorruptError("postings impact group outside table");
+    }
+    const char* entry = groupEntry(group);
     if (hasPositions) {
-      auto groupCumTfDelta = InputStream::readVint(p, groupHeaderEnd);
-      unused(groupCumTfDelta);
-    }
-    if (hasFreqs && hasNorms) {
-      decodePackedL1Frontier(p, groupHeaderEnd, header);
+      uint64_t first = group == 0 ? 0 : PostingsGroupTable::read<4>(entry - 4);
+      uint64_t last = PostingsGroupTable::read<4>(entry + 15);
+      decodeGroupFrontier(first, last, bounds);
     } else if (hasFreqs) {
-      header.spanMaxTf = (int32_t) InputStream::readVint(p, groupHeaderEnd);
-    } else if (hasNorms) {
-      header.spanMinNorm = (int32_t) InputStream::readVint(p, groupHeaderEnd);
+      bounds.spanMaxTf = (int32_t) PostingsGroupTable::read<4>(entry + 9);
     }
-    assert(p == groupHeaderEnd);
-    header.bodyOffset = (int64_t) (groupHeaderEnd - streamStart) - startOfDocs;
-    cursor.next = groupHeaderEnd + (int64_t) groupByteLen;
-    assert(cursor.next <= end);
-    cursor.prevGroupLastDoc = (uint32_t) header.lastDoc;
-    cursor.nextGroup++;
+    return bounds;
+  }
+
+  GroupImpactHeader groupImpactHeader(int32_t group) const {
+    if (headerless()) return headerlessGroupImpactHeader();
+    GroupImpactHeader header;
+    static_cast<GroupImpactBounds&>(header) = groupImpactBounds(group);
+    header.group = group;
+    header.lastDoc = tableLastDoc(group);
+    header.baseLastDoc = group == 0 ? 0 : tableLastDoc(group - 1);
+    header.groupOffset = (int64_t) groupBodyOffset(group);
     return header;
   }
 
-public:
   bool indexHasPositions() const { return hasPositions; }
   int32_t numDocs() { return docfreq; }
-  int32_t totalTermFreq() { return ttf; }
+  int64_t totalTermFreq() const { return ttf; }
   int32_t packedBlockCount() const { return termPackedBlocks; }
   bool hasTermImpacts() const { return termImpactFrontierPtr != nullptr; }
 
@@ -486,58 +677,21 @@ public:
       impactFrontiers->offsets.reserve((size_t) numDocBlocks + 1);
     }
 
-    const char* const end = docIS.ptr(endOfDocs);
+    ensureGroupTable();
+    const char* const end = groupBodiesEnd();
     const char* p = docIS.ptr(startOfDocs);
-    uint32_t prevGroupLastDoc = 0;
     uint32_t prevBlockLastDoc = 0;
 
     for (int32_t group = 0; group < docGroupCount(); group++) {
       int32_t groupStartBlock = group * L1_PERIOD;
       int32_t groupBlockCount = std::min(L1_PERIOD, numDocBlocks - groupStartBlock);
 
-      uint32_t groupHeaderLen = InputStream::readVint(p, end);
-      const char* groupHeaderEnd = p + groupHeaderLen;
-      assert(groupHeaderEnd <= end);
-      uint32_t groupLastDoc = prevGroupLastDoc + readVint15(p, groupHeaderEnd);
-      uint64_t groupByteLen = readVlong15(p, groupHeaderEnd);
-      assert(p < groupHeaderEnd);
-      int32_t groupPackedBlockCount = (int32_t) (uint8_t) *p++;
-      assert(groupPackedBlockCount <= groupBlockCount);
-      unused(groupPackedBlockCount);
-      assert(p < groupHeaderEnd);
-      uint8_t entryCount = (uint8_t) *p++;
-      assert(p + (size_t) entryCount * sizeof(uint64_t) <= groupHeaderEnd);
-      p += (size_t) entryCount * sizeof(uint64_t);
-      if (hasPositions) {
-        auto groupCumTfDelta = InputStream::readVint(p, groupHeaderEnd);
-        unused(groupCumTfDelta);
-      }
-      // The group corner (max tf, min norm) is the staircase's last tf and
-      // first norm for freqs+norms fields; stored directly otherwise.
-      int32_t spanImpact = 1;
-      int32_t spanMinNorm = 0;
-      if (hasFreqs && hasNorms) {
-        GroupImpactHeader packed;
-        decodePackedL1Frontier(p, groupHeaderEnd, packed);
-        spanMinNorm = packed.spanMinNorm;
-        spanImpact = packed.spanMaxTf;
-      } else if (hasFreqs) {
-        spanImpact = (int32_t) InputStream::readVint(p, groupHeaderEnd);
-      } else if (hasNorms) {
-        spanMinNorm = (int32_t) InputStream::readVint(p, groupHeaderEnd);
-      }
-      assert(p == groupHeaderEnd);
-      if (groupSpanImpacts != nullptr) {
-        groupSpanImpacts->push_back(spanImpact);
-      }
-      if (groupSpanMinNorms != nullptr) {
-        groupSpanMinNorms->push_back(spanMinNorm);
-      }
-
-      const char* const groupBody = groupHeaderEnd;
-      const char* const groupEnd = groupBody + (int64_t) groupByteLen;
-      assert(groupEnd <= end);
-      p = groupBody;
+      auto groupHeader = groupImpactHeader(group);
+      if (groupSpanImpacts != nullptr) groupSpanImpacts->push_back(groupHeader.spanMaxTf);
+      if (groupSpanMinNorms != nullptr) groupSpanMinNorms->push_back(groupHeader.spanMinNorm);
+      auto range = groupBodyRange(group);
+      const char* const groupEnd = range.end;
+      p = groupBlocks(range.start, groupEnd, groupBlockCount);
 
       for (int32_t i = 0; i < groupBlockCount; i++) {
         uint32_t headerLen = InputStream::readVint(p, groupEnd);
@@ -595,8 +749,7 @@ public:
       }
 
       assert(p == groupEnd);
-      prevGroupLastDoc = groupLastDoc;
-      assert(prevBlockLastDoc == prevGroupLastDoc);
+      assert(prevBlockLastDoc == (uint32_t) groupHeader.lastDoc);
     }
 
     assert((int32_t) blockMaxTf.size() == numDocBlocks);
@@ -607,54 +760,17 @@ public:
       assert(impactFrontiers->tfs.size() == impactFrontiers->norms.size());
     }
     assert(p == end);
+    unused(end);
   }
-
 
   int32_t numImpactBlocks() const { return headerless() ? 1 : numDocBlocks; }
   int32_t numImpactGroups() const { return headerless() ? 1 : docGroupCount(); }
 
-  template <typename Visitor>
-  int32_t readGroupImpactHeadersThrough(GroupImpactCursor& cursor,
-                                        int32_t throughGroup,
-                                        bool countLazyParses,
-                                        Visitor&& visitor) const {
-    if (docsSize == 0 || throughGroup < 0) {
-      return 0;
-    }
-    if (headerless()) {
-      cursor.initialized = true;
-      if (cursor.nextGroup > 0) {
-        return 0;
-      }
-      cursor.nextGroup = 1;
-      visitor(headerlessGroupImpactHeader());
-      return 1;
-    }
-    if (!cursor.initialized) {
-      initGroupImpactCursor(cursor);
-    }
-    int32_t parsed = 0;
-    int32_t stop = std::min(throughGroup, docGroupCount() - 1);
-    while (cursor.nextGroup <= stop) {
-      GroupImpactHeader header = parseNextGroupImpactHeader(cursor);
-      if (countLazyParses) {
-        skipCount(SkipStats::impactGroupHeaderParses);
-      }
-      visitor(header);
-      parsed++;
-    }
-    if (cursor.nextGroup == docGroupCount()) {
-      assert(cursor.next == docIS.ptr(endOfDocs));
-    }
-    return parsed;
-  }
-
   void readGroupImpacts(GroupImpacts& out) const {
     out.lastDocs.resize(0);
-    out.packedBlockCounts.resize(0);
     out.spanMaxTfs.resize(0);
     out.spanMinNorms.resize(0);
-    out.bodyOffsets.resize(0);
+    out.groupOffsets.resize(0);
     out.baseLastDocs.resize(0);
     out.frontiers.clear();
     if (docsSize == 0) {
@@ -664,10 +780,9 @@ public:
       GroupImpactHeader header = headerlessGroupImpactHeader();
       out.baseLastDocs.push_back(header.baseLastDoc);
       out.lastDocs.push_back(header.lastDoc);
-      out.packedBlockCounts.push_back(header.packedBlockCount);
       out.spanMaxTfs.push_back(header.spanMaxTf);
       out.spanMinNorms.push_back(header.spanMinNorm);
-      out.bodyOffsets.push_back(header.bodyOffset);
+      out.groupOffsets.push_back(header.groupOffset);
       out.frontiers.offsets.push_back(0);
       visitTermImpactFrontier([&](int32_t tf, int32_t norm) {
         out.frontiers.norms.push_back(norm);
@@ -677,23 +792,19 @@ public:
       return;
     }
     out.lastDocs.reserve(docGroupCount());
-    out.packedBlockCounts.reserve(docGroupCount());
     out.spanMaxTfs.reserve(docGroupCount());
     out.spanMinNorms.reserve(docGroupCount());
-    out.bodyOffsets.reserve(docGroupCount());
+    out.groupOffsets.reserve(docGroupCount());
     out.baseLastDocs.reserve(docGroupCount());
     out.frontiers.offsets.reserve((size_t) docGroupCount() + 1);
 
-    GroupImpactCursor cursor;
-    initGroupImpactCursor(cursor);
-    while (cursor.nextGroup < docGroupCount()) {
-      GroupImpactHeader header = parseNextGroupImpactHeader(cursor);
+    for (int32_t group = 0; group < docGroupCount(); group++) {
+      GroupImpactHeader header = groupImpactHeader(group);
       out.baseLastDocs.push_back(header.baseLastDoc);
       out.lastDocs.push_back(header.lastDoc);
-      out.packedBlockCounts.push_back(header.packedBlockCount);
       out.spanMaxTfs.push_back(header.spanMaxTf);
       out.spanMinNorms.push_back(header.spanMinNorm);
-      out.bodyOffsets.push_back(header.bodyOffset);
+      out.groupOffsets.push_back(header.groupOffset);
       out.frontiers.offsets.push_back((int32_t) out.frontiers.tfs.size());
       for (uint32_t i = 0; i < (uint32_t) header.frontierNorms.size(); i++) {
         out.frontiers.norms.push_back((int32_t) header.frontierNorms[i]);
@@ -701,17 +812,14 @@ public:
             header.frontierTfBytes, header.frontierTfWidth, i));
       }
     }
-    assert(cursor.next == docIS.ptr(endOfDocs));
     out.frontiers.offsets.push_back((int32_t) out.frontiers.tfs.size());
   }
 
   template <typename Visitor>
-  void visitGroupBlockImpacts(int32_t groupIndex, int64_t bodyOffset,
-                              int32_t baseLastDoc,
-                              GroupBlockImpactScratch& scratch,
+  void visitGroupBlockImpacts(int32_t groupIndex, GroupBlockImpactScratch& scratch,
                               Visitor&& visitor) const {
     if (headerless()) {
-      assert(groupIndex == 0 && bodyOffset == 0 && baseLastDoc == 0);
+      assert(groupIndex == 0);
       int32_t maxTf;
       int32_t minNorm;
       headerlessImpactCorner(maxTf, minNorm);
@@ -741,9 +849,10 @@ public:
         std::min(L1_PERIOD, numDocBlocks - groupStartBlock);
     assert(groupBlockCount > 0);
 
-    const char* const end = docIS.ptr(endOfDocs);
-    const char* p = docIS.ptr(startOfDocs + bodyOffset);
-    uint32_t prevBlockLastDoc = (uint32_t) baseLastDoc;
+    auto range = groupBodyRange(groupIndex);
+    const char* end = range.end;
+    const char* p = groupBlocks(range.start, end, groupBlockCount);
+    uint32_t prevBlockLastDoc = groupIndex == 0 ? 0 : (uint32_t) tableLastDoc(groupIndex - 1);
     for (int32_t i = 0; i < groupBlockCount; i++) {
       uint32_t headerLen = InputStream::readVint(p, end);
       const char* headerEnd = p + headerLen;
@@ -751,10 +860,8 @@ public:
       uint32_t blockLastDocValue = prevBlockLastDoc + readVint15(p, headerEnd);
       uint64_t blockByteLen = readVlong15(p, headerEnd);
       if (hasPositions) {
-        auto blockCumTfDelta = InputStream::readVint(p, headerEnd);
-        unused(blockCumTfDelta);
-        auto blockPosByteOff = InputStream::readVlong(p, headerEnd);
-        unused(blockPosByteOff);
+        InputStream::readVint(p, headerEnd); // cumulative tf delta
+        InputStream::readVlong(p, headerEnd); // positions byte offset
       }
       int32_t maxTf = 1;
       int32_t minNorm = 0;
@@ -772,7 +879,8 @@ public:
         for (uint32_t j = 0; j < frontierCount; j++) {
           assert(p < headerEnd);
           int32_t norm = (int32_t) (uint8_t) *p++;
-          tf += (int32_t) InputStream::readVint(p, headerEnd);
+          uint32_t delta = InputStream::readVint(p, headerEnd);
+          tf += (int32_t) delta;
           if (j == 0) {
             minNorm = norm;
           }
@@ -790,16 +898,15 @@ public:
       }
       assert(p == headerEnd);
       visitor(i, (int32_t) blockLastDocValue, maxTf, minNorm,
-              std::span<const int32_t>(scratch.frontierTfs,
-                                       (size_t) frontierStored),
-              std::span<const int32_t>(scratch.frontierNorms,
-                                       (size_t) frontierStored),
+              std::span<const int32_t>(scratch.frontierTfs, (size_t) frontierStored),
+              std::span<const int32_t>(scratch.frontierNorms, (size_t) frontierStored),
               frontierSpilled);
       p = headerEnd + (int64_t) blockByteLen;
       assert(p <= end);
       prevBlockLastDoc = blockLastDocValue;
     }
   }
+
 };
 
 // TODO: templatize to be able to instrument, implement checkindex, etc...
@@ -876,14 +983,9 @@ private:
   int32_t nextL0Block = 0;     // block whose header is at docIS, unless bodyReady is true
   uint32_t nextL0Base = 0;     // last doc before nextL0Block
   int64_t nextL0CumTf = 0;     // cumulative tf before nextL0Block
-  int32_t nextL1Group = 0;     // group whose header is next when nextL0Block is on a group boundary
-  uint32_t nextL1Base = 0;     // last doc before nextL1Group
   uint32_t readyBlockBodyBytes = 0;  // body length retained by an L0 cursor landing
   bool bodyReady = false;      // docIS already points at the current block body after an L0 walk
-  const char* l0CheckpointEntries = nullptr;
-  const char* l0CheckpointGroupBody = nullptr;
-  int32_t l0CheckpointGroupStartBlock = -1;
-  uint8_t l0CheckpointCount = 0;
+  SeekGroup seekGroup;
 
   // Position metadata repair can be deferred while a positions-tracking enum is
   // only being advanced through decoded docs. The dirty range is always within
@@ -934,7 +1036,7 @@ private:
     return word;
   }
 
-  // Position docIS at the current block body: skip the group header on an L1
+  // Position docIS at the current block body: skip checkpoints on a group
   // boundary and the L0 header, unless an L0 walk already left the stream at
   // the body (bodyReady).
   // A headerless term's one block has no headers to skip.
@@ -945,8 +1047,7 @@ private:
         return;
       }
       if (isL1Boundary(nextL0Block)) {
-        auto groupHeaderLen = docIS.readVint();
-        docIS.skip(groupHeaderLen);
+        enterSequentialGroup(seekGroup, nextL0Block);
       }
       auto headerLen = docIS.readVint();
       docIS.skip(headerLen);
@@ -965,8 +1066,7 @@ private:
       return bodyBytes;
     }
     if (isL1Boundary(nextL0Block)) {
-      auto groupHeaderLen = docIS.readVint();
-      docIS.skip(groupHeaderLen);
+      enterSequentialGroup(seekGroup, nextL0Block);
     }
     auto headerLen = docIS.readVint();
     const char* p = docIS.ptr();
@@ -1380,9 +1480,10 @@ private:
 public:
 protected:
   explicit DocsEnumImpl(const TermsEnum::PostingsState& state)
-  : DocsEnumMeta(state), positionInput(state.posIS),
-    posStartLoc(state.posStart), pulsedPosition(state.pulsedPos)
+  : DocsEnumMeta(state), posStartLoc(state.posStart), pulsedPosition(state.pulsedPos)
   {
+    // Inline positions and fields without positions have no stream to bind.
+    if (state.posIS.ptr() != nullptr) positionInput = state.posIS;
     docBuf=db;
     tfreqBuf=tb;
     docid = -1;
@@ -1415,8 +1516,6 @@ protected:
       nextL0Block = 0;
       nextL0Base = 0;
       nextL0CumTf = 0;
-      nextL1Group = 0;
-      nextL1Base = 0;
       readyBlockBodyBytes = 0;
       bodyReady = false;
       // std::cout << "Normal posting" << std::endl;
@@ -1447,13 +1546,11 @@ public:
     scoredProbeState = 0;
     pendingPosBlockOrd = pendingPosStreamOffset = 0;
     pendingPosSeekValid = false;
-    nextL0Block = nextL1Group = 0;
-    nextL0Base = nextL1Base = readyBlockBodyBytes = 0;
+    nextL0Block = 0;
+    nextL0Base = readyBlockBodyBytes = 0;
     nextL0CumTf = 0;
     bodyReady = false;
-    l0CheckpointEntries = l0CheckpointGroupBody = nullptr;
-    l0CheckpointGroupStartBlock = -1;
-    l0CheckpointCount = 0;
+    seekGroup = {};
     posRepairDirty = false;
     posRepairStart = posRepairEnd = 0;
   }
@@ -1467,6 +1564,10 @@ public:
   }
 
   /// number of times the term appears in the current document
+  int64_t cumulativeTermFreqForTests() const {
+    return cumulativeTermFreq;
+  }
+
   int32_t termFreq() {
     assert(!docBlockResident);
     assert(!docsOnlyConsumed);
@@ -1624,10 +1725,6 @@ private:
 
     nextL0Base = (uint32_t) docBuf[docBufEnd - 1];
     nextL0Block = blockStartOrd / Postings::DOCS_BLOCK_SIZE + 1;
-    if (isL1Boundary(nextL0Block)) {
-      nextL1Group = nextL0Block / L1_PERIOD;
-      nextL1Base = nextL0Base;
-    }
     return true;
   }
 
@@ -1961,10 +2058,6 @@ private:
     docBufEnd = Postings::DOCS_BLOCK_SIZE;
     nextL0Base = blockLast;
     nextL0Block = blockStartOrd / Postings::DOCS_BLOCK_SIZE + 1;
-    if (isL1Boundary(nextL0Block)) {
-      nextL1Group = nextL0Block / L1_PERIOD;
-      nextL1Base = nextL0Base;
-    }
   }
 
   bool tryEnterDocOnlyResidentBlock(int32_t target) {
@@ -2114,10 +2207,6 @@ private:
       docBufIdx = docBufEnd = Postings::DOCS_BLOCK_SIZE;
       nextL0Base = blockLast;
       nextL0Block = blockStartOrd / Postings::DOCS_BLOCK_SIZE + 1;
-      if (isL1Boundary(nextL0Block)) {
-        nextL1Group = nextL0Block / L1_PERIOD;
-        nextL1Base = nextL0Base;
-      }
       consumed = true;
     }
     return consumed;
@@ -2470,10 +2559,6 @@ public:
     }
     nextL0Base = blockLast;
     nextL0Block = blockStartOrd / Postings::DOCS_BLOCK_SIZE + 1;
-    if (isL1Boundary(nextL0Block)) {
-      nextL1Group = nextL0Block / L1_PERIOD;
-      nextL1Base = nextL0Base;
-    }
     skipCount(SkipStats::scoredProbeAdvances);
   }
 
@@ -2572,9 +2657,9 @@ public:
 
   // Reset the doc decoder to the block that may contain target. Position state
   // is repaired by cumulativeTermFreq; the position stream itself stays lazy.
-  // Untracked enums skip position metadata wholesale at both header levels.
+  // Untracked enums skip position metadata in both the group entry and L0 header.
   template <bool TrackPositions>
-  void skipToBlock(int32_t target) {
+  [[gnu::noinline]] void skipToBlockImpl(int32_t target) {
     assert(!docBlockResident);
     assert(!scoredProbeActive);
     if constexpr (TrackPositions) {
@@ -2588,7 +2673,7 @@ public:
       pendingPosSeekValid = false;
     }
     const char* const streamStart = docIS.ptr(0);
-    const char* const end = docIS.ptr(endOfDocs);
+    const char* end;
     const char* p = docIS.ptr();
     int32_t block = nextL0Block;
     uint32_t prevLastDoc = nextL0Base;
@@ -2650,10 +2735,6 @@ public:
           if constexpr (TrackPositions) {
             nextL0CumTf = cumTf;
           }
-          if (isL1Boundary(block)) {
-            nextL1Group = block / L1_PERIOD;
-            nextL1Base = prevLastDoc;
-          }
           bodyReady = true;
           return true;
         }
@@ -2669,117 +2750,25 @@ public:
       return false;
     };
 
-    if (!isL1Boundary(block)) {
-      if constexpr (!TrackPositions) {
-        int32_t groupStartBlock = (block / L1_PERIOD) * L1_PERIOD;
-        if ((int64_t) target - (int64_t) prevLastDoc
-                >= L0_CHECKPOINT_MIN_SKIP_DOCS
-            && l0CheckpointGroupStartBlock == groupStartBlock) {
-          L0Checkpoint checkpoint;
-          if (consultL0Checkpoints(
-                  l0CheckpointEntries, l0CheckpointCount, (uint32_t) target,
-                  block - groupStartBlock, checkpoint)) {
-            p = l0CheckpointGroupBody + checkpoint.bodyOffset;
-            block = groupStartBlock + checkpoint.blockIdxInGroup;
-            prevLastDoc = checkpoint.key;
-            skipCount(SkipStats::l0CheckpointJumps);
-          }
-        }
-      }
-      int32_t nextGroupBlock = ((block / L1_PERIOD) + 1) * L1_PERIOD;
-      if (walkL0To(nextGroupBlock)) {
-        return;
-      }
-    }
-
-    while (block < numDocBlocks) {
-      assert(isL1Boundary(block));
-      skipCount(SkipStats::l1GroupSteps);
-      int32_t group = block / L1_PERIOD;
-      nextL1Group = group;
-      nextL1Base = prevLastDoc;
-
-      uint32_t groupHeaderLen = InputStream::readVint(p, end);
-      const char* groupHeaderEnd = p + groupHeaderLen;
-      assert(groupHeaderEnd <= end);
-      uint32_t groupLastDocDelta = readVint15(p, groupHeaderEnd);
-      uint32_t groupLastDoc = prevLastDoc + groupLastDocDelta;
-      uint64_t groupByteLen = readVlong15(p, groupHeaderEnd);
-      assert(p < groupHeaderEnd);
-      p++;  // per-group packed-block count: no cursor consumer
-      assert(p < groupHeaderEnd);
-      uint8_t entryCount = (uint8_t) *p++;
-      const char* checkpointEntries = p;
-      assert(p + (size_t) entryCount * sizeof(uint64_t) <= groupHeaderEnd);
-      p += (size_t) entryCount * sizeof(uint64_t);
-      int32_t groupBlockCount = std::min(L1_PERIOD, numDocBlocks - block);
-      int32_t groupStartBlock = block;
-      l0CheckpointEntries = checkpointEntries;
-      l0CheckpointCount = entryCount;
-      l0CheckpointGroupBody = groupHeaderEnd;
-      l0CheckpointGroupStartBlock = groupStartBlock;
-      int64_t groupTfSum = 0;
-      if constexpr (TrackPositions) {
-        int32_t groupDocCount =
-            std::min(L1_DOCS, docfreq - group * L1_DOCS);
-        groupTfSum = groupDocCount;
-        if (hasPositions) {
-          groupTfSum += InputStream::readVint(p, groupHeaderEnd);
-        }
-        if (hasFreqs && hasNorms) {
-          uint32_t code = InputStream::readVint(p, groupHeaderEnd);
-          uint32_t frontierCount = code >> 1;
-          uint32_t tfWidth = (code & 1u) != 0 ? 4u : 2u;
-          assert(frontierCount > 0 && frontierCount <= 256);
-          size_t payloadBytes =
-              frontierCount + (size_t) frontierCount * tfWidth;
-          assert(p + payloadBytes <= groupHeaderEnd);
-          p += payloadBytes;
-        } else if (hasFreqs) {
-          auto spanImpact = InputStream::readVint(p, groupHeaderEnd);
-          unused(spanImpact);
-        } else if (hasNorms) {
-          auto spanMinNorm = InputStream::readVint(p, groupHeaderEnd);
-          unused(spanMinNorm);
-        }
-        assert(p == groupHeaderEnd);
+    int32_t groupStartBlock = block - block % L1_PERIOD;
+    if ((seekGroup.firstBlock != groupStartBlock || target > seekGroup.lastDoc)
+        && !provablyLocal(seekGroup, groupStartBlock, block, prevLastDoc, target)) {
+      if (resolveSeekGroup<TrackPositions>(seekGroup, target, p, block, prevLastDoc, cumTf)) {
+        groupStartBlock = seekGroup.firstBlock;
       } else {
-        p = groupHeaderEnd;
+        groupStartBlock = numDocBlocks;
       }
-
-      const char* groupBody = groupHeaderEnd;
-      if (target <= (int32_t) groupLastDoc) {
-        p = groupBody;
-        if constexpr (!TrackPositions) {
-          L0Checkpoint checkpoint;
-          if (consultL0Checkpoints(
-                  checkpointEntries, entryCount, (uint32_t) target, -1,
-                  checkpoint)) {
-            p = groupBody + checkpoint.bodyOffset;
-            assert(p < groupBody + (int64_t) groupByteLen);
-            block = groupStartBlock + checkpoint.blockIdxInGroup;
-            prevLastDoc = checkpoint.key;
-            skipCount(SkipStats::l0CheckpointJumps);
-          }
-        }
-        if (walkL0To(groupStartBlock + groupBlockCount)) {
-          return;
-        }
-        assert(false);
-        return;
-      }
-
-      p = groupBody + (int64_t) groupByteLen;
-      assert(p <= end);
-      prevLastDoc = groupLastDoc;
-      if constexpr (TrackPositions) {
-        cumTf += groupTfSum;
-      }
-      block += groupBlockCount;
-      nextL1Group = block / L1_PERIOD;
-      nextL1Base = prevLastDoc;
     }
-
+    if (groupStartBlock != numDocBlocks) {
+      end = prepareL0Seek<TrackPositions>(seekGroup, target, p, block, prevLastDoc);
+      if (walkL0To(groupStartBlock + L1_PERIOD)) return;
+      throw SegmentCorruptError(seekGroup.end == nullptr ? "postings local seek disagrees with block count"
+                                                        : "postings group key disagrees with blocks");
+    }
+    end = groupBodiesEnd();
+    p = end;
+    prevLastDoc = (uint32_t) tableLastDoc(docGroupCount() - 1);
+    if constexpr (TrackPositions) cumTf = hasPositions ? ttf : docfreq;
     docIS.seek(p - streamStart);
     docOrd = docfreq;
     tfreqOrd = docfreq;
@@ -2793,17 +2782,15 @@ public:
     if constexpr (TrackPositions) {
       nextL0CumTf = cumTf;
     }
-    nextL1Group = docGroupCount();
-    nextL1Base = prevLastDoc;
     readyBlockBodyBytes = 0;
     bodyReady = false;
   }
 
   void skipToBlock(int32_t target) {
     if (!positionTrackingEnabled && !disableSlimL0WalkForTests) {
-      skipToBlock<false>(target);
+      skipToBlockImpl<false>(target);
     } else {
-      skipToBlock<true>(target);
+      skipToBlockImpl<true>(target);
     }
   }
 
@@ -2993,10 +2980,7 @@ class BasicDocsEnum<DocsEnumTier::DOCS> final : public DocsEnumMeta {
   bool blockMode = false;
   bool docBlockResident = false;
   bool bodyReady = false;
-  const char* l0CheckpointEntries = nullptr;
-  const char* l0CheckpointGroupBody = nullptr;
-  int32_t l0CheckpointGroupStartBlock = -1;
-  uint8_t l0CheckpointCount = 0;
+  SeekGroup seekGroup;
 
   // +8: expandDocWords writes branchless 8-wide rows; if the last byte of the
   // last word has popcount 0 (common - it just means the block's final doc
@@ -3034,8 +3018,7 @@ class BasicDocsEnum<DocsEnumTier::DOCS> final : public DocsEnumMeta {
         return;
       }
       if (isL1Boundary(nextL0Block)) {
-        auto groupHeaderLen = docIS.readVint();
-        docIS.skip(groupHeaderLen);
+        enterSequentialGroup(seekGroup, nextL0Block);
       }
       auto headerLen = docIS.readVint();
       docIS.skip(headerLen);
@@ -3622,11 +3605,11 @@ class BasicDocsEnum<DocsEnumTier::DOCS> final : public DocsEnumMeta {
     return consumed;
   }
 
-  void skipToBlock(int32_t target) {
+  [[gnu::noinline]] void skipToBlock(int32_t target) {
     assert(!docBlockResident);
     blockMode = false;
     const char* const streamStart = docIS.ptr(0);
-    const char* const end = docIS.ptr(endOfDocs);
+    const char* end;
     const char* p = docIS.ptr();
     int32_t block = nextL0Block;
     uint32_t prevLastDoc = nextL0Base;
@@ -3658,73 +3641,25 @@ class BasicDocsEnum<DocsEnumTier::DOCS> final : public DocsEnumMeta {
       return false;
     };
 
-    if (!isL1Boundary(block)) {
-      int32_t groupStartBlock = (block / L1_PERIOD) * L1_PERIOD;
-      if ((int64_t) target - (int64_t) prevLastDoc
-              >= L0_CHECKPOINT_MIN_SKIP_DOCS
-          && l0CheckpointGroupStartBlock == groupStartBlock) {
-        L0Checkpoint checkpoint;
-        if (consultL0Checkpoints(
-                l0CheckpointEntries, l0CheckpointCount, (uint32_t) target,
-                block - groupStartBlock, checkpoint)) {
-          p = l0CheckpointGroupBody + checkpoint.bodyOffset;
-          block = groupStartBlock + checkpoint.blockIdxInGroup;
-          prevLastDoc = checkpoint.key;
-          skipCount(SkipStats::l0CheckpointJumps);
-        }
-      }
-      int32_t nextGroupBlock = ((block / L1_PERIOD) + 1) * L1_PERIOD;
-      if (walkL0To(nextGroupBlock)) {
-        return;
+    int32_t groupStartBlock = block - block % L1_PERIOD;
+    if ((seekGroup.firstBlock != groupStartBlock || target > seekGroup.lastDoc)
+        && !provablyLocal(seekGroup, groupStartBlock, block, prevLastDoc, target)) {
+      int64_t cumTf = 0;
+      if (resolveSeekGroup<false>(seekGroup, target, p, block, prevLastDoc, cumTf)) {
+        groupStartBlock = seekGroup.firstBlock;
+      } else {
+        groupStartBlock = numDocBlocks;
       }
     }
-
-    while (block < numDocBlocks) {
-      assert(isL1Boundary(block));
-      skipCount(SkipStats::l1GroupSteps);
-      uint32_t groupHeaderLen = InputStream::readVint(p, end);
-      const char* groupHeaderEnd = p + groupHeaderLen;
-      assert(groupHeaderEnd <= end);
-      uint32_t groupLastDoc = prevLastDoc + readVint15(p, groupHeaderEnd);
-      uint64_t groupByteLen = readVlong15(p, groupHeaderEnd);
-      assert(p < groupHeaderEnd);
-      p++;  // per-group packed-block count: no cursor consumer
-      assert(p < groupHeaderEnd);
-      uint8_t entryCount = (uint8_t) *p++;
-      const char* checkpointEntries = p;
-      assert(p + (size_t) entryCount * sizeof(uint64_t) <= groupHeaderEnd);
-      p += (size_t) entryCount * sizeof(uint64_t);
-      int32_t groupBlockCount = std::min(L1_PERIOD, numDocBlocks - block);
-      int32_t groupStartBlock = block;
-      l0CheckpointEntries = checkpointEntries;
-      l0CheckpointCount = entryCount;
-      l0CheckpointGroupBody = groupHeaderEnd;
-      l0CheckpointGroupStartBlock = groupStartBlock;
-      const char* groupBody = groupHeaderEnd;
-      if (target <= (int32_t) groupLastDoc) {
-        p = groupBody;
-        L0Checkpoint checkpoint;
-        if (consultL0Checkpoints(
-                checkpointEntries, entryCount, (uint32_t) target, -1,
-                checkpoint)) {
-          p = groupBody + checkpoint.bodyOffset;
-          assert(p < groupBody + (int64_t) groupByteLen);
-          block = groupStartBlock + checkpoint.blockIdxInGroup;
-          prevLastDoc = checkpoint.key;
-          skipCount(SkipStats::l0CheckpointJumps);
-        }
-        if (walkL0To(groupStartBlock + groupBlockCount)) {
-          return;
-        }
-        assert(false);
-        return;
-      }
-      p = groupBody + (int64_t) groupByteLen;
-      assert(p <= end);
-      prevLastDoc = groupLastDoc;
-      block += groupBlockCount;
+    if (groupStartBlock != numDocBlocks) {
+      end = prepareL0Seek<false>(seekGroup, target, p, block, prevLastDoc);
+      if (walkL0To(groupStartBlock + L1_PERIOD)) return;
+      throw SegmentCorruptError(seekGroup.end == nullptr ? "postings local seek disagrees with block count"
+                                                        : "postings group key disagrees with blocks");
     }
-
+    end = groupBodiesEnd();
+    p = end;
+    prevLastDoc = (uint32_t) tableLastDoc(docGroupCount() - 1);
     docIS.seek(p - streamStart);
     docOrd = docfreq;
     docBufIdx = docBufEnd = 0;
@@ -3762,9 +3697,7 @@ public:
     docid = -1;
     nextL0Base = 0;
     blockMode = docBlockResident = bodyReady = false;
-    l0CheckpointEntries = l0CheckpointGroupBody = nullptr;
-    l0CheckpointGroupStartBlock = -1;
-    l0CheckpointCount = 0;
+    seekGroup = {};
   }
 
   // Cheap lower bound on the first doc of a term's postings: no enum
@@ -4083,12 +4016,11 @@ public:
   BasicDocsEnum(const BasicDocsEnum&) = delete;
 };
 
-// Each dense cursor keeps the current group's two directory pointers and its
-// compact group identity, adding 24 bytes.
-static_assert(sizeof(DocsEnumMeta) == 88);
-static_assert(sizeof(DocsEnumImpl) == 1392);
+// Seek state caches the current group's key and checkpoint prefix.
+static_assert(sizeof(DocsEnumMeta) == 96);
+static_assert(sizeof(DocsEnumImpl) == 1400);
 static_assert(sizeof(DocsEnumMeta) < sizeof(DocsEnumImpl));
-static_assert(sizeof(DocsOnlyEnum) == 712);
+static_assert(sizeof(DocsOnlyEnum) == 720);
 static_assert(sizeof(DocsOnlyEnum) < sizeof(DocsEnumImpl));
 static_assert(sizeof(DocsFreqEnum) == sizeof(DocsEnumImpl));
 static_assert(sizeof(DocsPosEnum) == sizeof(DocsEnumImpl));

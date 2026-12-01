@@ -3,11 +3,17 @@
 
 #include "test/TestReadScope.h"
 #include "test/BenchmarkReadIndex.h"
+#include "test/PhrasePositionProbe.h"
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <system_error>
+#ifdef __linux__
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#endif
 
 #include "bench/luxir_bench.h"
 #include "luxir/LuxirConfig.h"
@@ -17,6 +23,11 @@
 #include "luxir/index/IndexWriter.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/CombinedFieldQuery.h"
+#include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/query/PhraseQuery.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/ReaderManager.h"
 #include "luxir/server/LuxirNode.h"
@@ -29,13 +40,70 @@ using namespace luxir::test;
 
 namespace {
 
+// Counts the complete caller-thread loop, including scope cleanup outside the manual timer.
+class InstructionCounter {
+  int fd = -1;
+public:
+  InstructionCounter() {
+#ifdef __linux__
+    perf_event_attr attr{};
+    attr.size = sizeof(attr);
+    attr.type = PERF_TYPE_HARDWARE;
+    attr.config = PERF_COUNT_HW_INSTRUCTIONS;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    fd = (int)syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+    if (fd >= 0 && ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) { ::close(fd); fd = -1; }
+#endif
+  }
+  ~InstructionCounter() { if (fd >= 0) ::close(fd); }
+  uint64_t sample() const {
+    uint64_t count = 0;
+#ifdef __linux__
+    if (fd >= 0 && ::read(fd, &count, sizeof(count)) != (ssize_t)sizeof(count)) return 0;
+#endif
+    return count;
+  }
+  void finish(benchmark::State& state) {
+#ifdef __linux__
+    if (fd < 0) return;
+    ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+    uint64_t count = 0;
+    if (::read(fd, &count, sizeof(count)) == (ssize_t)sizeof(count)) {
+      state.counters["instructions/request"] = benchmark::Counter((double)count, benchmark::Counter::kAvgIterations);
+    }
+#endif
+  }
+};
+
+// Separate diagnostic cells: samples include the small user-space cost of the counter reads.
+class InstructionPhases {
+  InstructionCounter& counter;
+  uint64_t previous = 0;
+  uint64_t totals[3] = {};
+public:
+  explicit InstructionPhases(InstructionCounter& counter) : counter(counter) {}
+  void begin() { previous = counter.sample(); }
+  void finishPhase(int phase) {
+    uint64_t now = counter.sample();
+    totals[phase] += now - previous;
+    previous = now;
+  }
+  void finish(benchmark::State& state) {
+    const char* names[] = {"instructions/setup", "instructions/lookup", "instructions/destruction"};
+    for (int i = 0; i < 3; ++i) state.counters[names[i]] = benchmark::Counter(
+        (double)totals[i], benchmark::Counter::kAvgIterations);
+  }
+};
+
 void addSegments(CollectionHelper& helper, int segments, int docsPerSegment, int fields,
-                 bool nested = false, int id = 0) {
+                 bool nested = false, int id = 0, std::string_view prefix = "needle") {
   for (int seg = 0; seg < segments; ++seg) {
     CollectionHelper::UpdateBuilder update;
     for (int doc = 0; doc < docsPerSegment; ++doc, ++id) {
       auto number = std::to_string(id);
-      auto text = "needle term" + number;
+      auto text = std::string(prefix) + " term" + number;
       std::string json = "{\"id\":\"" + number + '"';
       for (int field = 0; field < fields; ++field) {
         json += ",\"field" + std::to_string(field);
@@ -126,6 +194,7 @@ void BM_ReaderReopen(benchmark::State& state) {
   }
 }
 
+template<bool Phases>
 void BM_TermsEnumConstruct(benchmark::State& state) {
   luxir::test::TestReadScope reads;
   int docs = unit_tests ? 256 : 131072;
@@ -142,30 +211,185 @@ void BM_TermsEnumConstruct(benchmark::State& state) {
   ASSERT_NE(nullptr, field);
 
   MemPool pool;
+  InstructionCounter instructions;
+  InstructionPhases phases(instructions);
+#ifndef NDEBUG
+  auto ledgers = benchmarkReads.ledgerCreations();
+#endif
   for (auto _ : state) {
-    BenchmarkReadRequest readRequest;
-    MemPool::ScopeGuard rewind(pool);
-    BenchTimer timer(state);
-    TermsEnum terms(pool, postings, *field);
-    if (!terms.seek("needle")) {
+    if constexpr (Phases) phases.begin();
+    {
+      BenchmarkReadRequest readRequest;
+      MemPool::ScopeGuard rewind(pool);
+      if constexpr (Phases) phases.finishPhase(0);
+      BenchTimer timer(state);
+      TermsEnum terms(pool, postings, *field);
+      if (!terms.seek("needle")) {
+        timer.stop();
+        state.SkipWithError("Missing term 'needle'");
+        FAIL() << "Missing term 'needle'";
+      }
+      auto postingsState = terms.postingsState();
+      benchmark::DoNotOptimize(postingsState);
       timer.stop();
-      state.SkipWithError("Missing term 'needle'");
-      FAIL() << "Missing term 'needle'";
+      if (unit_tests) {
+        EXPECT_EQ(docs, postingsState.docFreq);
+      }
+      if constexpr (Phases) phases.finishPhase(1);
     }
-    auto postingsState = terms.postingsState();
-    benchmark::DoNotOptimize(postingsState);
-    timer.stop();
-    if (unit_tests) {
-      EXPECT_EQ(docs, postingsState.docFreq);
-    }
+    if constexpr (Phases) phases.finishPhase(2);
   }
+  instructions.finish(state);
+  if constexpr (Phases) phases.finish(state);
+#ifndef NDEBUG
+  state.counters["ledgers/request"] = benchmark::Counter(
+      (double)(benchmarkReads.ledgerCreations() - ledgers), benchmark::Counter::kAvgIterations);
+#endif
 }
+
+template<bool Staged, int Mode, bool Phases = false>
+void BM_ExactTermRead(benchmark::State& state) {
+  TestReadScope reads;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  ASSERT_NO_FATAL_FAILURE(addSegments(helper, 1, unit_tests ? 256 : 131072, 1));
+  auto writer = helper.getIndexWriter();
+  BenchmarkReadIndex benchmarkReads(*writer);
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
+  auto& postings = reader->segments().front().postingsReader();
+  auto* field = postings.fieldInfo("field0_w");
+  bool cached = !ReadAdvice::isDirect(*postings.core().getFile(field->terms()->location.filenum()));
+  MemPool pool;
+  InstructionCounter instructions;
+  InstructionPhases phases(instructions);
+#ifndef NDEBUG
+  auto ledgers = benchmarkReads.ledgerCreations();
+#endif
+  for (auto _ : state) {
+    if constexpr (Phases) phases.begin();
+    {
+      BenchmarkReadRequest request;
+      MemPool::ScopeGuard rewind(pool);
+      if constexpr (Phases) phases.finishPhase(0);
+      BenchTimer timer(state);
+      auto run = [&](TermsEnum& terms, auto&& lookup) {
+        auto first = lookup(terms, Mode == 1 ? "needle!" : "needle");
+        if constexpr (Mode == 1) {
+          benchmark::DoNotOptimize(first);
+          if (unit_tests) { EXPECT_FALSE(first); }
+        } else {
+          benchmark::DoNotOptimize(first);
+          if (unit_tests) { ASSERT_TRUE(first); }
+          if constexpr (Mode == 2) {
+            auto second = lookup(terms, "term123");
+            if (unit_tests) { ASSERT_TRUE(second); }
+            bool match = matchesAdjacentFirstPositions(*first, *second);
+            benchmark::DoNotOptimize(match);
+            if (unit_tests) { EXPECT_TRUE(match); }
+          }
+        }
+      };
+      if (Staged && cached) {
+        TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
+        run(terms, [&](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+          auto facts = cursor.lookupExact(term, *currentReadScope, pool);
+          if (!facts) return std::nullopt;
+          return facts->pinPostings(postings.core(), *currentReadScope, true, true);
+        });
+      } else {
+        TermsEnum terms(pool, postings, *field);
+        run(terms, [](TermsEnum& cursor, std::string_view term) -> std::optional<TermsEnum::PostingsState> {
+          if (!cursor.seek(term)) return std::nullopt;
+          return cursor.postingsState();
+        });
+      }
+      timer.stop();
+      if constexpr (Phases) phases.finishPhase(1);
+    }
+    if constexpr (Phases) phases.finishPhase(2);
+  }
+  instructions.finish(state);
+  if constexpr (Phases) phases.finish(state);
+#ifndef NDEBUG
+  state.counters["ledgers/request"] = benchmark::Counter(
+      (double)(benchmarkReads.ledgerCreations() - ledgers), benchmark::Counter::kAvgIterations);
+#endif
+}
+
+// Times weight/pool cleanup; instruction counts also include read-scope cleanup.
+void BM_ExactWeight(benchmark::State& state, int mode) {
+  TestReadScope reads;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  int docsPerSegment = unit_tests ? 128 : 4096;
+  ASSERT_NO_FATAL_FAILURE(addSegments(helper, 2, docsPerSegment, 3, false, 0, "needle neighbor"));
+  auto writer = helper.getIndexWriter();
+  BenchmarkReadIndex benchmarkReads(*writer);
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
+  TermQuery term("field0_w", "needle");
+  std::string_view words[] = {"needle", "neighbor"};
+  int32_t positions[] = {0, 1};
+  PhraseQuery phrase("field0_w", words, positions);
+  NumericPredicateQuery first("field1_i", 0, docsPerSegment - 1);
+  Query* termClauses[] = {&term};
+  Query* phraseClauses[] = {&phrase};
+  Query* filters[] = {&first};
+  BooleanQuery filteredTerm(termClauses, {}, {}, filters), filteredPhrase(phraseClauses, {}, {}, filters);
+  std::string_view fields[] = {"field0_w", "field2_w"};
+  float weights[] = {1, 1};
+  CombinedFieldQuery::Term terms[] = {{0, "needle"}, {1, "needle"}};
+  CombinedFieldQuery combined(fields, weights, terms);
+  Query* queries[] = {&term, &term, &phrase, &filteredTerm, &filteredPhrase, &combined, &combined};
+  int flags = mode == 1 || mode == 6 ? 0 : Query::NEED_SCORES;
+  InstructionCounter instructions;
+  for (auto _ : state) {
+    BenchmarkReadRequest request;
+    BenchTimer timer(state);
+    {
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      auto& query = *queries[mode];
+      query.validateLogical(context.planningContext());
+      auto* weight = context.createRootWeight(query, flags);
+      for (auto& segment : reader->segments()) {
+        auto* scorer = weight->createScorer(pool, segment);
+        if (scorer && scorer->next() != PostingsReader::END && flags) benchmark::DoNotOptimize(scorer->score());
+      }
+      benchmark::DoNotOptimize(weight);
+    }
+    timer.stop();
+  }
+  instructions.finish(state);
+}
+
+BENCHMARK_CAPTURE(BM_ExactWeight, term_score, 0)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, term_filter, 1)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, phrase_score, 2)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, term_pruned, 3)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, phrase_pruned, 4)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, combined_score, 5)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactWeight, combined_filter, 6)->UseManualTime();
 
 BENCHMARK(BM_SegmentOpen)
     ->ArgNames({"segments", "fields", "nested", "fs"})
     ->ArgsProduct({{1, 16, 64}, {8, 64}, {0, 1}, {0, 1}})
     ->UseManualTime();
 BENCHMARK(BM_ReaderReopen)->ArgName("segments")->Arg(16)->Arg(64)->UseManualTime();
-BENCHMARK(BM_TermsEnumConstruct)->UseManualTime();
+BENCHMARK_TEMPLATE(BM_TermsEnumConstruct, false)->Name("BM_TermsEnumConstruct")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_TermsEnumConstruct, true)->Name("BM_ReadInstructionPhases/construct")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 0)->Name("BM_ExactTermRead/whole_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0)->Name("BM_ExactTermRead/staged_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 1)->Name("BM_ExactTermRead/whole_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1)->Name("BM_ExactTermRead/staged_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 2)->Name("BM_ExactTermRead/whole_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2)->Name("BM_ExactTermRead/staged_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 0, true)->Name("BM_ReadInstructionPhases/whole_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 0, true)->Name("BM_ReadInstructionPhases/staged_hit")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 1, true)->Name("BM_ReadInstructionPhases/whole_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 1, true)->Name("BM_ReadInstructionPhases/staged_miss")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, false, 2, true)->Name("BM_ReadInstructionPhases/whole_phrase")->UseManualTime();
+BENCHMARK_TEMPLATE(BM_ExactTermRead, true, 2, true)->Name("BM_ReadInstructionPhases/staged_phrase")->UseManualTime();
 
 } // namespace

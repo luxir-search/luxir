@@ -1112,8 +1112,9 @@ message ExecutionProfile {
   repeated ExecutionProfileOp ops = 1;
   uint64 heap_bytes = 2; // Tracked execution memory still retained at the profile snapshot.
   uint64 heap_peak_bytes = 3;
-  uint64 pinned_bytes = 4; // Shared cache bytes retained by this request, separate from heap memory.
+  uint64 pinned_bytes = 4; // Charged eviction entitlement; zero on a headroom-only request.
   uint64 pinned_peak_bytes = 5;
+  string pin_protection = 6; // none, headroom, recorded or mixed; pinned bytes are charged entitlement.
 }
 
 message ExecutionProfileOp {
@@ -2162,6 +2163,19 @@ message FieldMetadataStats {
   uint64 live_view_bytes = 11;
 }
 
+// Protection mode and the one-way transition to recorded cache pins.
+message RangeCacheStats {
+  string mode = 1;
+  bool draining = 2;
+  uint64 headroom_requests = 3;
+  uint64 headroom_reserve_bytes = 4;
+  uint64 switch_time_ns = 5;
+  string switch_reason = 6;
+  uint64 drain_ns = 7;
+  uint64 drain_admission_failures = 8;
+  uint64 closed_grace_bytes = 9;
+}
+
 // Node memory: Luxir's own budgets and usage, and the process allocator's
 // statistics where the allocator reports them.
 message MemoryStats {
@@ -2183,6 +2197,7 @@ message MemoryStats {
   uint64 live_docs_heaps = 8;
   // Heap bytes of those generations.
   uint64 live_docs_heap_bytes = 9;
+  RangeCacheStats range_cache = 10; // Present when the cache storage layer is enabled.
 }
 
 // Full catalog for a discovery cursor, scoped to this source boot.
@@ -3004,6 +3019,22 @@ message SchemaDef {
   // the others. The reserved "_source_" entry is the document source store;
   // mode=replace_all keeps the current one unless the replacement names it.
   map<string, StoredResourceDef> stored_resources = 4;
+
+  // Selects a registered merge policy and its params. The default is "log"
+  // with the node's --indexing.merge-factor. A request that supplies an unknown
+  // policy or invalid param fails. A mode=set update that omits merge_policy
+  // keeps it without re-checking it. Stored schemas with invalid policies load
+  // with a warning and use the default policy. Changes apply to subsequent
+  // merge decisions.
+  MergePolicyDef merge_policy = 6;
+}
+
+// A merge policy selection (SchemaDef.merge_policy).
+message MergePolicyDef {
+  string name = 1;
+  // Typed params, read by the policy's maker. "log" takes merge_factor:
+  // the number of same-level segments that merge into one (>= 2).
+  map<string, Val> params = 2;
 }
 
 message SchemaRequest {
