@@ -1164,7 +1164,7 @@ On a sorted segment:
 - A sort by the leading keys, in the same directions, reads only the first
   hits of the segment. Declare the key in the direction you sort by most:
   `desc` for newest-first. Keys that the query holds to one value are
-  skipped: under `tenant_i` then `timestamp_dt` descending, a query for one
+  skipped: under `tenant_s` then `timestamp_dt` descending, a query for one
   tenant sorted newest-first reads that tenant's first hits. Requests place
   documents without a value last, so a `missing: first` key serves range
   filters but not sorts.

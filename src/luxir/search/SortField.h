@@ -196,13 +196,16 @@ struct SortPlan {
     // tenant-then-time order are in time order). After them every clause must
     // be a plain column sort on the order's key at the same place, in the
     // same direction and with docs without a value at the same end. Every key
-    // involved must be a numeric column that is single-valued in the segment.
+    // involved must be single-valued in the segment; the keys the clauses
+    // sort by must be numeric columns, a skipped key may also be a string.
     template <typename Pinned>
     bool followsIndexSort(const IndexSortSpec& order, PostingsReader& segment, Pinned&& pinned) const {
         if (!useFieldSort || clauses.empty()) return false;
-        auto singleValued = [&](const std::string& field) {
+        auto singleValued = [&](const std::string& field, bool numeric) {
             const auto* info = segment.fieldInfo(field);
-            return info == nullptr || (FieldType::isNumericColumn(info->type) && !info->endValueRanks());
+            if (info == nullptr) return true;
+            if (info->endValueRanks()) return false;
+            return FieldType::isNumericColumn(info->type) || (!numeric && info->type == FieldType::STRING);
         };
         auto column = [&](size_t i) -> const SortField* {
             return clauses[i].getKind() == SortClause::COLUMN ? &clauses[i].getSortField() : nullptr;
@@ -212,7 +215,9 @@ struct SortPlan {
         size_t start = 0;
         while (start < order.keys.size() && order.keys[start].field != first->getFieldName()) {
             const IndexSortKey& key = order.keys[start];
-            if (key.order == IndexSortKey::Order::HILBERT || !singleValued(key.field) || !pinned(key.field)) return false;
+            if (key.order == IndexSortKey::Order::HILBERT || !singleValued(key.field, false) || !pinned(key.field)) {
+                return false;
+            }
             start++;
         }
         if (clauses.size() > order.keys.size() - start) return false;
@@ -224,7 +229,7 @@ struct SortPlan {
             if ((key.order == IndexSortKey::Order::DESC) != field->isReversed()) return false;
             if (key.missingFirst != (field->getMissingValue() == FieldComparator::MISSING_FIRST)) return false;
             if (!FieldType::isNumericColumn(const_cast<FieldType&>(field->getFieldType()).type())) return false;
-            if (!singleValued(key.field)) return false;
+            if (!singleValued(key.field, true)) return false;
         }
         return true;
     }

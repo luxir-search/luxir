@@ -2337,10 +2337,15 @@ public:
               // docid order and leave at the first one that cannot rank:
               // every later doc of the segment sorts after it.
               if constexpr (!Collapsed) {
-                // A key the query and filters hold to a single value.
+                // A key the query and filters hold to a single value: a
+                // numeric range of one value, or a required term.
                 auto pinned = [&](std::string_view field) {
                   auto values = requiredValueEnvelope(field, op.query, op.filters);
-                  return values.has_value() && values->lo == values->hi;
+                  if (values.has_value() && values->lo == values->hi) return true;
+                  if (op.query != nullptr && op.query->requiresOneTerm(field)) return true;
+                  return std::ranges::any_of(op.filters, [&](const ParsedFilter& filter) {
+                    return filter.query != nullptr && filter.query->requiresOneTerm(field);
+                  });
                 };
                 if (maySkipNoncompetitiveDocs && !disableFieldSortIndexOrder
                     && (!requiresWholeIndexPrepare || wholeFieldSortAvailable)

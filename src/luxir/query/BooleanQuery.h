@@ -1031,6 +1031,17 @@ public:
     return result;
   }
 
+  // Any MUST or FILTER clause that requires the term requires it of every
+  // match.
+  bool requiresOneTerm(std::string_view field) const override {
+    for (auto clauses : {mandatory, filter}) {
+      for (Query* clause : clauses) {
+        if (clause->requiresOneTerm(field)) return true;
+      }
+    }
+    return false;
+  }
+
   bool shapeCanOmitWeightForCacheFirstMembership() const {
     auto allSupported = [](std::span<Query*> clauses) {
       return std::all_of(

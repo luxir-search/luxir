@@ -761,6 +761,16 @@ TEST_F(IndexSortTest, stringKeyOrdersByTermAcrossSources) {
                                UpdateMessage::COMMIT, true).success);
   EXPECT_EQ((std::vector<std::string>{"name_s,n_i:desc", "name_s,n_i:desc"}), recordedSorts(*helper));
 
+  // One term of the leading key holds it to one value, so a sort by the
+  // next key reads the first hits of each segment.
+  bool savedStats = SkipStats::enabled;
+  auto restore = scope_guard([&] { SkipStats::enabled = savedStats; });
+  SkipStats::enabled = true;
+  SkipStats::reset();
+  auto top = lines("isort_string", R"j({"query":"name_s:apple","sort":["n_i desc"],"limit":1,"fields":["id"]})j");
+  EXPECT_EQ(2, SkipStats::fieldSortIndexOrderSegments);
+  ASSERT_FALSE(top.empty());
+  EXPECT_EQ("s4", top[0]["docs"].get<Json::array_t>().at(0)["id"].get<std::string>());
 }
 
 // The Hilbert key walks the grid cell by cell: every cell once, and each

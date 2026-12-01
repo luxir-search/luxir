@@ -680,6 +680,15 @@ public:
     return std::nullopt;
   }
 
+  // Whether the query requires one given term of the term field `field` in
+  // every doc it matches, so the matches of a single-valued field all hold
+  // the same value. false claims nothing, which is always legal. A pure
+  // function of the logical tree, like requiredValueEnvelope.
+  virtual bool requiresOneTerm(std::string_view field) const {
+    unused(field);
+    return false;
+  }
+
   // Whether this query can match any document in the segment. EMPTY proves
   // absence over live and deleted rows alike. UNKNOWN is always legal;
   // NONEMPTY gives no proof of absence. Proofs read the physical fields'

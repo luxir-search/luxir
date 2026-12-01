@@ -62,6 +62,8 @@ public:
     return mixHash(value, hasInjectedTermStats);
   }
 
+  bool requiresOneTerm(std::string_view target) const override { return target == field; }
+
   std::string_view getField() const {
     return field;
   }

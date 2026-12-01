@@ -47,6 +47,10 @@ public:
     return child->requiredValueEnvelope(field);
   }
 
+  bool requiresOneTerm(std::string_view field) const override {
+    return child->requiresOneTerm(field);
+  }
+
   MatchState mayMatch(const CatalogSummaryView& view) const override {
     return child->mayMatch(view);
   }
