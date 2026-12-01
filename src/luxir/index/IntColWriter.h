@@ -35,8 +35,17 @@ public:
     return FieldType::isNumericColumn(type) && !hasEndValueRanks;
   }
 
-  explicit IntColWriter(OutputStream& target, bool sketch = false)
-      : writer(target, true, true, sketch) {}
+  static bool writesLeafSums(FieldType::Type type, FieldType::flag_type flags) {
+    return !(flags & FieldType::MULTI_VALUED) && FieldType::isNumericColumn(type)
+        && type != FieldType::FLOAT && type != FieldType::DOUBLE;
+  }
+
+  explicit IntColWriter(OutputStream& target, bool sketch = false, bool sums = false)
+      : writer(target, true, true, sketch, sums) {}
+
+  IntColWriter(OutputStream& target, const FieldRecordHeader& field, bool hasEndValueRanks)
+      : IntColWriter(target, writesValueSketch(field.type, hasEndValueRanks),
+                     writesLeafSums(field.type, field.flags)) {}
 
   void addInt64(int64_t val) {
     writer.addInt64(val);

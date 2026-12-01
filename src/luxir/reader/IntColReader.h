@@ -38,35 +38,53 @@ public:
 private:
   DocsReader docs;
   NumColumn values;
-  const char* zoneMeta = nullptr;
   NumColumnFormat::LeafMeta leaves;
   MonoReader endValueRanks;  // exists if multi-valued.
   bool arrayMode = false;
-  void open(const char* blocks, std::span<const char> index, int64_t numValues) {
-    values = NumColumn(blocks, index.data(), numValues);
-    zoneMeta = index.data() + numBlocks() * sizeof(NumBlockInfo);
-  }
 
 public:
+  // Operation-scoped view of a stored numeric column's index. Open the
+  // value blocks on first decode; metadata-only consumers need no payload.
+  class Index {
+    SegmentCore& core;
+    const field_parts::NumberColumn& column;
+    const char* directory;
+    NumColumnFormat::LeafMeta leaves;
+    std::optional<NumColumn> values;
+
+  public:
+    Index(PostingsReader& reader, const DecodedFieldRecord& info)
+        : core(reader.core()), column(*info.numberColumn()) {
+      auto part = column.index();
+      auto bytes = core.slice(part, PartKind::COLUMN_INDEX);
+      directory = bytes.data();
+      leaves = readNumericLeafMeta(bytes, info.numValues, segmentReadContext(core, info, part.location.filenum()));
+    }
+
+    const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
+
+    const NumColumn& openValues() {
+      if (!values) {
+        auto blocks = core.slice(column.blocks(), PartKind::COLUMN);
+        values.emplace(blocks.data(), directory, leaves.numValues());
+      }
+      return *values;
+    }
+  };
+
   IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : docs(reader, fieldInfo),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    const auto* number = fieldInfo.numberColumn();
-    if (!number) missingColumn(fieldInfo, "number");
-    auto blocks = reader.core().slice(number->blocks(), PartKind::COLUMN);
-    auto indexSlice = number->index();
-    auto index = reader.core().slice(indexSlice, PartKind::COLUMN_INDEX);
-    leaves = readNumericLeafMeta(index, fieldInfo.numValues,
-        segmentReadContext(reader.core(), fieldInfo, indexSlice.location.filenum()));
-    open(blocks.data(), index, fieldInfo.numValues);
+    if (!fieldInfo.numberColumn()) missingColumn(fieldInfo, "number");
+    Index index(reader, fieldInfo);
+    leaves = index.leafMeta();
+    values = index.openValues();
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
   IntColReader(const char* blocks, std::span<const char> index, int64_t numValues)
-      : docs((int32_t)numValues) {
-    leaves = readNumericLeafMeta(index, numValues);
-    open(blocks, index, numValues);
-  }
+      : docs((int32_t)numValues), values(blocks, index.data(), numValues),
+        leaves(readNumericLeafMeta(index, numValues)) {}
 
   const DocsReader& docsReader() const noexcept {
     return docs;
@@ -104,10 +122,7 @@ public:
   }
 
   NumBlockZone blockZone(int64_t blockNum) const {
-    assert(blockNum >= 0 && blockNum < numBlocks());
-    NumBlockZone zone;
-    memcpy(&zone, zoneMeta + blockNum * sizeof(zone), sizeof(zone));
-    return zone;
+    return leaves.blockZone(blockNum);
   }
 
   // Exact per-LEAF_ZONE_SIZE-value bounds, one level under blockZone().
@@ -117,8 +132,9 @@ public:
     return leaves.numLeafZones();
   }
 
-  // The leaf zones, the persisted leaf visit orders and the value sketch
-  // as one copyable view (NumColumnFormat::LeafMeta).
+  const NumColumn& valueColumn() const { return values; }
+
+  // The leaf zones, orders, sketch and optional sums as one copyable view.
   const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
 
   // Whether the leaf zones bound docs' keys: a dense single-valued column,

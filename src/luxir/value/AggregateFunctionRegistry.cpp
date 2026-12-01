@@ -133,22 +133,27 @@ void addIntSumRaw(void* target, int64_t raw, FieldType::Type columnType,
       bytes + offsetof(IntSumState, count), count + 1);
 }
 
+template <class Sum>
+void addIntSumRun(void* target, uint64_t count, Sum sum) {
+  IntSumState state = loadState<IntSumState>(target);
+  if (state.failure != AggregateFailure::NONE) return;
+  // Even 2^64 int64 values fit in an int128 sum, so the first value past
+  // UINT64_MAX contributions always fails its count check.
+  if (count > UINT64_MAX - state.count) {
+    state.failure = AggregateFailure::COUNT_OVERFLOW;
+  } else {
+    state.sum += sum();
+    state.count += count;
+  }
+  storeState(target, state);
+}
+
 void addIntSumRawBatch(void* target, std::span<const int64_t> values,
                        FieldType::Type columnType,
                        std::span<const AggregateConstant> arguments) {
   unused(columnType);
   unused(arguments);
-  IntSumState state = loadState<IntSumState>(target);
-  if (state.failure != AggregateFailure::NONE) return;
-  // Even 2^64 int64 values fit in an int128 sum, so the first value past
-  // UINT64_MAX contributions always fails its count check.
-  if (values.size() > UINT64_MAX - state.count) {
-    state.failure = AggregateFailure::COUNT_OVERFLOW;
-  } else {
-    state.sum += raw_kernels::sumInt64(values);
-    state.count += values.size();
-  }
-  storeState(target, state);
+  addIntSumRun(target, values.size(), [&] { return sumInt64(values); });
 }
 
 void addIntSumBatch(void* target, std::span<const ScalarValueResult> values,
@@ -732,12 +737,40 @@ BucketScalar finishDoubleExtreme(
                                             ValueNature::NUMBER);
 }
 
+bool addIntSumRange(void* target, FieldType::Type, NumBlockZone bounds, uint64_t count,
+                    std::optional<__int128> sum) {
+  if (!sum && bounds.min != bounds.max) return false;
+  addIntSumRun(target, count, [&] { return sum ? *sum : (__int128)bounds.min * count; });
+  return true;
+}
+
+template <bool Minimum>
+bool addIntExtremeRange(void* target, FieldType::Type, NumBlockZone bounds, uint64_t,
+                        std::optional<__int128>) {
+  addIntExtremeValue<Minimum>(target, Minimum ? bounds.min : bounds.max, {});
+  return true;
+}
+
+template <bool Minimum>
+bool addDoubleExtremeRange(void* target, FieldType::Type type, NumBlockZone bounds, uint64_t,
+                           std::optional<__int128>) {
+  // NaNs of either sign are encoded above +Inf. A mixed range whose max is
+  // NaN needs the decoded values for max; an all-NaN range contributes nothing.
+  int64_t inf = raw_kernels::sortableInfinity(type);
+  if (bounds.min > inf) return true;
+  if (!Minimum && bounds.max > inf) return false;
+  addDoubleExtremeRaw<Minimum>(target, Minimum ? bounds.min : bounds.max, type, {});
+  return true;
+}
+
 AggregateStateOps intSumOps(bool average) {
-  return {sizeof(IntSumState), initState<IntSumState>, addIntSum,
+  AggregateStateOps ops{sizeof(IntSumState), initState<IntSumState>, addIntSum,
           addIntSumBatch, addIntSumRaw, addIntSumRawBatch,
           mergeIntSum,
           average ? finishIntAvg : finishIntSum,
           addIntSumKeyed};
+  ops.accumulateColumnRange = addIntSumRange;
+  return ops;
 }
 
 AggregateStateOps doubleSumOps(bool average) {
@@ -754,7 +787,7 @@ AggregateStateOps doubleSumOps(bool average) {
 }
 
 AggregateStateOps intExtremeOps(bool minimum) {
-  return {sizeof(IntExtremeState), initState<IntExtremeState>,
+  AggregateStateOps ops{sizeof(IntExtremeState), initState<IntExtremeState>,
           minimum ? addIntExtreme<true> : addIntExtreme<false>,
           minimum ? addIntExtremeBatch<true> : addIntExtremeBatch<false>,
           minimum ? addIntExtremeRaw<true> : addIntExtremeRaw<false>,
@@ -764,10 +797,12 @@ AggregateStateOps intExtremeOps(bool minimum) {
           finishIntExtreme,
           minimum ? addKeyedRaw<addIntExtremeRaw<true>>
                   : addKeyedRaw<addIntExtremeRaw<false>>};
+  ops.accumulateColumnRange = minimum ? addIntExtremeRange<true> : addIntExtremeRange<false>;
+  return ops;
 }
 
 AggregateStateOps doubleExtremeOps(bool minimum) {
-  return {sizeof(DoubleExtremeState), initState<DoubleExtremeState>,
+  AggregateStateOps ops{sizeof(DoubleExtremeState), initState<DoubleExtremeState>,
           minimum ? addDoubleExtreme<true> : addDoubleExtreme<false>,
           minimum ? addDoubleExtremeBatch<true>
                   : addDoubleExtremeBatch<false>,
@@ -779,6 +814,8 @@ AggregateStateOps doubleExtremeOps(bool minimum) {
           finishDoubleExtreme,
           minimum ? addKeyedRaw<addDoubleExtremeRaw<true>>
                   : addKeyedRaw<addDoubleExtremeRaw<false>>};
+  ops.accumulateColumnRange = minimum ? addDoubleExtremeRange<true> : addDoubleExtremeRange<false>;
+  return ops;
 }
 
 ResolvedAggregate resolveAvg(

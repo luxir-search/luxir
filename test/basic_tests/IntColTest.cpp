@@ -12,6 +12,7 @@
 #include "test/TestIndex.h"
 #include "test/TestUtils.h"
 #include <numeric>
+#include <random>
 #include <vector>
 
 #include "luxir/index/IntColWriter.h"
@@ -1187,6 +1188,7 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
         auto* fieldInfo = segment.postingsReader().fieldInfo(field);
         ASSERT_TRUE(fieldInfo != nullptr);
         IntColReader column(segment.postingsReader(), *fieldInfo);
+        EXPECT_EQ(field == "x_i", column.leafMeta().leafSum(0).has_value());
         EXPECT_EQ(dense[s], column.docsReader().allRows()) << field << " " << s;
         EXPECT_EQ(dense[s], column.docsWithField() == maxDoc) << field;
       }
@@ -1233,6 +1235,45 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
                            UpdateMessage::COMMIT).success);
   ASSERT_TRUE(mergeAll());
   expectDense({true}, 18);
+}
+
+TEST_F(IntColTest, exactLeafSumsFollowTheSketch) {
+  constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
+  std::mt19937_64 random(7);
+  std::vector<int64_t> values(2 * IntColReader::BLOCK_SIZE + 37);
+  for (auto& value : values) value = (int64_t)random();
+  std::fill_n(values.begin(), LEAF, INT64_MAX);
+  std::fill_n(values.begin() + LEAF, LEAF, INT64_MIN);
+  RAMDir dir;
+  auto file = dir.createFile("numeric");
+  OutputStream out(file.get());
+  IntColWriter writer(out, true, true);
+  for (int64_t value : values) writer.addInt64(value);
+  auto data = writer.finish();
+  out.close();
+  dir.finishFile(*file);
+  auto in = dir.openFile("numeric");
+  OperationReadScope holdReads;
+  auto bytes = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  std::span index(bytes.data() + data.columnLoc + data.columnMetaOff, data.indexBytes);
+  IntColReader reader(bytes.data() + data.columnLoc, index, data.numValues);
+  expectLeafVisitOrders(reader);
+  expectValueSketch(reader, values);
+  const auto& leaves = reader.leafMeta();
+  for (int64_t i = 0; i < leaves.numLeafZones(); i++) {
+    __int128 expected = 0;
+    for (int64_t rank = i * LEAF; rank < std::min((i + 1) * LEAF, data.numValues); rank++) {
+      expected += values[rank];
+    }
+    ASSERT_TRUE(leaves.leafSum(i).has_value());
+    EXPECT_EQ(expected, *leaves.leafSum(i));
+  }
+  // The full trailer can be omitted. A partial trailer is corrupt.
+  ASSERT_FALSE(NumColumnFormat::LeafMeta::decode(index.first(index.size() - 1), data.numValues));
+  auto noSums = NumColumnFormat::LeafMeta::decode(
+      index.first(index.size() - leaves.numLeafZones() * sizeof(NumColumnFormat::LeafSum)), data.numValues);
+  ASSERT_TRUE(noSums);
+  EXPECT_FALSE(noSums->leafSum(0));
 }
 
 // forEachIntColBatch hands over exactly the values, and the missing count,

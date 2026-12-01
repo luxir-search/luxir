@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "bench/luxir_bench.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/server/JsonRequest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -24,12 +25,15 @@ std::string stats(std::string_view field) {
       + ")\",\"mean\":\"avg(" + f + ")\",\"total\":\"sum(" + f + ")\"}";
 }
 
-std::string filtered(const std::string& ops) {
-  return "{\"ops\":{\"q\":{\"top_docs\":{\"limit\":0,\"query\":\"passengers_i:[2 TO 4]\",\"ops\":"
-      + ops + "}}}}";
+std::string filtered(const std::string& ops, std::string_view query = "passengers_i:[2 TO 4]") {
+  return "{\"ops\":{\"q\":{\"top_docs\":{\"limit\":0,\"query\":\"" + std::string(query) + "\",\"ops\":" + ops + "}}}}";
 }
 
-std::array<std::string, 7> cases() {
+std::array<std::string, 10> cases(int64_t docsPerSegment) {
+  std::string intMetrics = R"json({"lo":"min(passengers_i)","hi":"max(passengers_i)","mean":"avg(passengers_i)","total":"sum(passengers_i)"})json";
+  // A contiguous range in every segment with partial leaves at both ends.
+  auto range = "sequence_i:[" + std::to_string(docsPerSegment / 4 + 3) + " TO "
+      + std::to_string(3 * docsPerSegment / 4 + 1) + "]";
   return {{
     "{\"ops\":" + stats("fare_d") + "}",
     "{\"ops\":" + stats("distance_d") + "}",
@@ -40,25 +44,33 @@ std::array<std::string, 7> cases() {
     "{\"ops\":{\"n\":\"sum(count(distance_d))\"}}",
     "{\"ops\":{\"lo\":\"min(distance_d)\",\"hi\":\"max(distance_d)\","
         "\"mean\":\"avg(distance_d)\",\"total\":\"sum(distance_d)\"}}",
+    "{\"ops\":{\"lo\":\"min(fare_d)\",\"hi\":\"max(fare_d)\","
+        "\"mean\":\"avg(fare_d)\",\"total\":\"sum(fare_d)\"}}",
+    "{\"ops\":" + intMetrics + "}",
+    filtered(intMetrics, range),
   }};
 }
 
 struct MetricAggregateFixture {
-  static constexpr std::string_view collectionName = "metric_aggregate_bm";
   static constexpr int32_t numSegments = 8;
-  CollectionHelper helper{collectionName};
+  std::string_view collectionName;
+  CollectionHelper helper;
   int64_t numDocs = unit_tests ? LuxirTest::scaleTestWork(800) : 2000000;
   std::shared_ptr<IndexReader> reader;
 
-  MetricAggregateFixture() {
+  explicit MetricAggregateFixture(bool deletes)
+      : collectionName(deletes ? "metric_aggregate_deleted_bm" : "metric_aggregate_sequence_bm"),
+        helper(collectionName) {
     std::array<int32_t, numSegments> shape;
     for (int32_t segment = 0; segment < numSegments; segment++) {
       shape[segment] = (int32_t)(numDocs * (segment + 1) / numSegments
                                 - numDocs * segment / numSegments);
     }
+    int64_t liveDocs = numDocs - (deletes ? (numDocs + 99) / 100 : 0);
     if (helper.indexMatchesShape(shape)) {
       reader = helper.getIndexWriter()->snapshots.readers.getReader();
-      return;
+      if (reader->liveDocs() == liveDocs) return;
+      reader.reset();
     }
     auto& node = helper.getNode();
     node.deleteCollection(collectionName);
@@ -78,7 +90,8 @@ struct MetricAggregateFixture {
       auto& distance = inv.getIndexHandler("distance_d");
       auto& passenger = inv.getIndexHandler("passengers_i");
       auto& vendor = inv.getIndexHandler("vendor_i");
-      int64_t end = doc + shape[segment];
+      auto& sequence = inv.getIndexHandler("sequence_i");
+      int64_t start = doc, end = start + shape[segment];
       for (; doc < end; doc++) {
         api::Val fareValue, distanceValue;
         fareValue.kind = fares(random);
@@ -90,30 +103,45 @@ struct MetricAggregateFixture {
         distance.index(inv, distanceValue);
         passenger.index(inv, passengers(random));
         vendor.index(inv, vendors(random));
+        sequence.index(inv, doc - start);
         inv.finishDoc();
       }
       writer->releaseInverter(inv, true);
       helper.commit();
     }
+    if (deletes) {
+      // One deletion every 100 docs leaves no fully covered 512-value leaf.
+      std::vector<std::string> ids;
+      for (int64_t i = 0; i < numDocs; i += 100) ids.push_back(std::to_string(i));
+      auto result = helper.deleteByIds(ids, UpdateMessage::COMMIT);
+      EXPECT_TRUE(result.success) << result.error_message;
+    }
     reader = writer->snapshots.readers.getReader();
+    EXPECT_EQ(liveDocs, reader->liveDocs());
   }
 };
 
-void BM_MetricAggregate(benchmark::State& state, size_t caseIndex) {
-  MetricAggregateFixture fixture;
-  const std::string json = cases().at(caseIndex);
+void BM_MetricAggregate(benchmark::State& state, size_t caseIndex, bool forceWalk = false, bool deletes = false) {
+  MetricAggregateFixture fixture(deletes);
+  SearchOverridesGuard guard(disableColumnSummaryAggregatesForTests);
+  disableColumnSummaryAggregatesForTests = forceWalk;
+  const std::string json = cases(fixture.numDocs / MetricAggregateFixture::numSegments).at(caseIndex);
   auto run = [&]() {
     auto req = localReq(fixture.helper.getSearchEngine());
     parseQueryRequest(json, req->rawRequest(), req->mr);
-    req->collection(MetricAggregateFixture::collectionName);
+    req->collection(fixture.collectionName);
     req->execute(false);
     return req;
   };
 
   ASSERT_EQ(MetricAggregateFixture::numSegments, fixture.reader->segments().size());
   {
+    AggregateExecutionStats stats;
+    SearchOverridesGuard countLeaves(aggregateExecutionStatsForTests);
+    aggregateExecutionStatsForTests = &stats;
     auto req = run();
     ASSERT_TRUE(req->ok()) << req->errorMsg();
+    state.counters["summary_leaves"] = (double)stats.summaryLeaves.load();
   }
   for (auto _ : state) {
     auto req = run();
@@ -131,5 +159,13 @@ LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, filtered_stats, 3);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, filtered_stats_dense, 4);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, root_count_dense, 5);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, root_metrics_dense, 6);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, root_metrics, 7);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, root_metrics_walk, 7, true);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, root_metrics_int, 8);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, root_metrics_int_walk, 8, true);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, range_metrics_int, 9);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, range_metrics_int_walk, 9, true);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_metrics_int, 8, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_metrics_int_walk, 8, true, true);
 
 } // namespace

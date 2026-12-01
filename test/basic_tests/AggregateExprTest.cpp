@@ -173,6 +173,47 @@ SketchRun runSharedSketchRequest(CollectionHelper& helper, std::string_view json
   return {std::move(result), req->memoryTracker.peak()};
 }
 
+// Retain floating bits so the comparison also checks signed zero.
+using MetricValue = std::variant<std::monostate, int64_t, uint64_t, std::string>;
+
+struct MetricRun {
+  std::map<std::string, MetricValue> values;
+  std::vector<std::string> warnings;
+  size_t summaryLeaves = 0;
+};
+
+// Root sum, avg, min and max of each field, from column summaries or walked.
+MetricRun runColumnMetrics(CollectionHelper& helper, std::span<const std::string> fields,
+                           bool summaries) {
+  SearchOverridesGuard guard(aggregateExecutionStatsForTests, disableColumnSummaryAggregatesForTests);
+  AggregateExecutionStats stats;
+  aggregateExecutionStatsForTests = &stats;
+  disableColumnSummaryAggregatesForTests = !summaries;
+  auto req = localReq(helper.getSearchEngine());
+  auto& root = req->collection("main");
+  for (const std::string& field : fields) {
+    for (std::string op : {"sum", "avg", "min", "max"}) {
+      // sum() rejects dates.
+      if (op != "sum" || !field.ends_with("_dt")) root.expr(op + "_" + field, op + "(" + field + ")");
+    }
+  }
+  req->execute(false);
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  MetricRun run;
+  if (!req->ok()) return run;
+  for (auto& [name, value] : req->responses.back()->proto.ops) {
+    MetricValue& out = run.values[std::string(name)];
+    if (auto* number = std::get_if<double>(&value->kind)) out = std::bit_cast<uint64_t>(*number);
+    else if (auto* integer = std::get_if<int64_t>(&value->kind)) out = *integer;
+    else if (auto* text = std::get_if<std::string_view>(&value->kind)) out = std::string(*text);
+    else EXPECT_TRUE(value->isNull()) << name;
+  }
+  for (const auto& warning : req->respWarnings()) run.warnings.emplace_back(warning.message);
+  std::sort(run.warnings.begin(), run.warnings.end());
+  run.summaryLeaves = stats.summaryLeaves.load();
+  return run;
+}
+
 } // namespace
 
 class AggregateExprTest : public LuxirTest {};
@@ -3024,6 +3065,132 @@ TEST_F(AggregateExprTest, dateUnitIsPartOfProducerIdentityAndSameUnitTreesAreUnc
       EXPECT_FALSE(differentOutput.sameState(millis->producers[0]));
     }
   }
+}
+
+TEST_F(AggregateExprTest, wholeSegmentMetricsUseColumnSummaries) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  std::mt19937_64 random(5);
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++) {
+      int doc = segment * 1500 + i;
+      double fare = i % 97 == 5 ? std::numeric_limits<double>::quiet_NaN() : (double)(random() % 100000) / 8;
+      Doc d = flatdoc("id", std::to_string(doc), "n_i", (int64_t)(random() % 2000001) - 1000000,
+          "t_dt", (int64_t)1700000000000 + (int64_t)(random() % 100000000), "x_d", fare,
+          "y_f", (float)fare);
+      if (i % 3 == 0) d = flatdoc("id", std::to_string(doc), "n_i", (int64_t)i, "s_i", (int64_t)(i * 7),
+          "t_dt", (int64_t)1700000000000 + i, "x_d", fare, "y_f", (float)fare);
+      docs.push_back(d);
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  // A segment without the fields, and one deleted doc in the second segment.
+  std::vector<Doc> bare;
+  for (int i = 0; i < 300; i++) bare.push_back(flatdoc("id", "bare" + std::to_string(i)));
+  helper.indexAll(bare, UpdateMessage::COMMIT);
+  ASSERT_TRUE(helper.deleteById("1503", UpdateMessage::COMMIT).success);
+
+  std::array<std::string, 5> fields{"n_i", "s_i", "t_dt", "x_d", "y_f"};
+  auto walked = runColumnMetrics(helper, fields, false);
+  auto summarized = runColumnMetrics(helper, fields, true);
+  EXPECT_EQ(walked.values, summarized.values);
+  EXPECT_EQ(walked.warnings, summarized.warnings);
+  EXPECT_EQ(0u, walked.summaryLeaves);
+  // n_i, t_dt and both floating minima cover three clean leaves in segment
+  // one and two in segment two. Every leaf has NaNs, so max walks. Only the
+  // unfiltered segment can summarize its sparse integer column.
+  EXPECT_EQ((4 + 3 + 2) * (3u + 2u) + 4u, summarized.summaryLeaves);
+
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  walked = runColumnMetrics(helper, fields, false);
+  summarized = runColumnMetrics(helper, fields, true);
+  EXPECT_EQ(walked.values, summarized.values);
+  EXPECT_EQ(walked.warnings, summarized.warnings);
+  EXPECT_EQ((4 + 3 + 2) * 6u + 4 * 2u, summarized.summaryLeaves);
+}
+
+TEST_F(AggregateExprTest, columnSummariesKeepFailureSemantics) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  double nan = std::bit_cast<double>(uint64_t{0xfff8000000000123});
+  double inf = std::numeric_limits<double>::infinity();
+  double large = std::numeric_limits<double>::max();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 1200; i++) {
+    // The finite prefix overflows sequentially but cancels across four lanes.
+    double overflow = i == 0 || i == 2 ? large : i == 3 || i == 4 ? -large : 0;
+    // A partial sum of the second leaf would lose the final 1.
+    double rounded = i == 0 ? 0x1p60 : i == 512 ? -0x1p60 : i == 513 ? 1 : 0;
+    double x = i == 700 ? inf : i == 3 ? 0.0 : i == 4 ? -0.0 : (double)(i % 11) - 5;
+    docs.push_back(flatdoc("id", std::to_string(i), "x_d", x, "nan_d", nan,
+        "z_f", i % 2 ? 0.0f : -0.0f, "big_i", i % 2 ? INT64_MAX : INT64_MIN + 1,
+        "overflow_d", overflow, "rounded_d", rounded));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  std::array<std::string, 6> fields{"x_d", "nan_d", "z_f", "big_i", "overflow_d", "rounded_d"};
+  auto walked = runColumnMetrics(helper, fields, false);
+  auto summarized = runColumnMetrics(helper, fields, true);
+  EXPECT_EQ(walked.values, summarized.values);
+  EXPECT_EQ(walked.warnings, summarized.warnings);
+  EXPECT_EQ(3u * (5 * 2 + 4), summarized.summaryLeaves);
+  EXPECT_FALSE(summarized.warnings.empty());
+  auto isNull = [&](const char* name) { return std::holds_alternative<std::monostate>(summarized.values.at(name)); };
+  auto number = [&](const char* name) { return std::bit_cast<double>(std::get<uint64_t>(summarized.values.at(name))); };
+  EXPECT_TRUE(isNull("sum_overflow_d"));
+  EXPECT_TRUE(isNull("avg_overflow_d"));
+  EXPECT_EQ(1.0, number("sum_rounded_d"));
+  EXPECT_TRUE(isNull("sum_x_d"));
+  EXPECT_TRUE(isNull("avg_x_d"));
+  EXPECT_EQ(inf, number("max_x_d"));
+  for (const char* name : {"sum_nan_d", "avg_nan_d", "min_nan_d", "max_nan_d"}) EXPECT_TRUE(isNull(name));
+  EXPECT_TRUE(std::signbit(number("min_z_f")));
+  EXPECT_FALSE(std::signbit(number("max_z_f")));
+}
+
+TEST_F(AggregateExprTest, constantBoundsSumInInt128) {
+  auto schema = Schema::createDefaultSchema();
+  ArenaOwner memory;
+  AggregateAccumulator accumulator(*parseAggregate(memory, *schema, "sum(x_i)"));
+  ASSERT_TRUE(accumulator.addColumnRange(0, {INT64_MIN, INT64_MIN}, 512, std::nullopt));
+  EXPECT_EQ(AggregateFailure::INT64_OUTPUT_OVERFLOW, accumulator.finish().failure);
+  ASSERT_TRUE(accumulator.addColumnRange(0, {INT64_MAX, INT64_MAX}, 512, std::nullopt));
+  auto result = accumulator.finish();
+  ASSERT_TRUE(result.valid);
+  EXPECT_EQ((__int128)-512, result.intValue);
+}
+
+TEST_F(AggregateExprTest, filteredColumnRangesFoldOnlyCoveredLeaves) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  constexpr int32_t tailStart = 2 * NumColumnFormat::BLOCK_SIZE;
+  for (int64_t i = 0; i < tailStart + 7; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "rank_i", i, "x_i", i * i,
+                           "pick_i", (int64_t)(i == 7 || i >= tailStart)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("1100", UpdateMessage::COMMIT).success);
+  auto check = [&](std::string_view query, size_t expectedLeaves) {
+    SCOPED_TRACE(query);
+    std::string json = R"json({"ops":{"q":{"top_docs":{"limit":0,"query":")json" + std::string(query)
+        + R"json(","ops":{"s":"sum(x_i)","a":"avg(x_i)","l":"min(x_i)","h":"max(x_i)"}}}}})json";
+    SearchOverridesGuard guard(disableColumnSummaryAggregatesForTests);
+    AggregateExecutionStats walkStats, stats;
+    disableColumnSummaryAggregatesForTests = true;
+    auto walked = runSharedSketchRequest(helper, json, walkStats);
+    disableColumnSummaryAggregatesForTests = false;
+    auto summarized = runSharedSketchRequest(helper, json, stats);
+    EXPECT_EQ(4u, walked.values.size());
+    EXPECT_EQ(walked.values, summarized.values);
+    EXPECT_EQ(4 * expectedLeaves, stats.summaryLeaves.load());
+  };
+  // Two covered leaves, a delete in a third, and two partial edges.
+  check("rank_i:[400 TO 2200]", 2);
+  // Sparse array: one point, then all seven docs of the final leaf two blocks later.
+  check("pick_i:1", 1);
+  check("rank_i:[8193 TO 8198]", 0);
 }
 
 TEST_F(AggregateExprTest, columnBatchWalkMatchesDocWalk) {
