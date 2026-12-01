@@ -8,6 +8,7 @@
 #include "gtest/gtest.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestIndex.h"
 #include "test/TestUtils.h"
 #include <numeric>
@@ -1260,15 +1261,13 @@ TEST_F(IntColTest, batchWalkMatchesDocWalk) {
     if (!batch) {
       forEachIntColValue(domain, col, N, missing,
                          [&](int32_t, int64_t v) { values.push_back(v); });
-    } else if (!forEachIntColBatch(domain, col, N, missing,
-                                   [&](std::span<const int64_t> span) {
-                                     EXPECT_LE(span.size(), 1024u);
-                                     values.insert(values.end(), span.begin(), span.end());
-                                   })) {
-      return std::optional<std::vector<int64_t>>();
+    } else {
+      forEachIntColBatch(domain, col, N, missing, [&](std::span<const int64_t> span) {
+        EXPECT_LE(span.size(), 1024u);
+        values.insert(values.end(), span.begin(), span.end());
+      });
     }
-    values.push_back(missing);
-    return std::optional(values);
+    return std::pair(std::move(values), missing);
   };
 
   RAMBitDocSet all(N), half(N), runs(N);
@@ -1286,6 +1285,39 @@ TEST_F(IntColTest, batchWalkMatchesDocWalk) {
   EXPECT_EQ(expected, walk(nullptr, *sparse.colReader, true));
 
   ArrDocSet array(std::vector<int32_t>{0, 127, 4096, N - 1});
-  EXPECT_FALSE(walk(&array, *dense.colReader, true).has_value());
-  EXPECT_FALSE(walk(&half, *sparse.colReader, true).has_value());
+  EXPECT_EQ(walk(&array, *dense.colReader, false), walk(&array, *dense.colReader, true));
+  EXPECT_EQ(walk(&half, *sparse.colReader, false), walk(&half, *sparse.colReader, true));
+}
+
+TEST_F(IntColTest, arrayValuesSpanBatchBoundaries) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& field = schema.field("values_is");
+  field.type = api::FieldDef::FieldClass::INT;
+  field.multi = api::FieldDef::MultiMode::ARRAY;
+  schema.set(helper.collection());
+
+  // An unsorted array with equal values straddling both batch boundaries.
+  std::vector<int64_t> expected;
+  for (int i = 0; i < 2053; ++i) expected.push_back(((i + 1) / 2) * 17 % 61);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "values_is", expected), flatdoc("id", "b")},
+                              UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  auto& postings = segment.postingsReader();
+  IntColReader col(postings, *postings.fieldInfo("values_is"));
+
+  ArrDocSet both(std::vector<int32_t>{0, 1});
+  for (DocSet* domain : std::initializer_list<DocSet*>{nullptr, &both}) {
+    int64_t missing = 0;
+    std::vector<size_t> sizes;
+    std::vector<int64_t> values;
+    forEachIntColBatch(domain, col, segment.maxDoc(), missing, [&](std::span<const int64_t> batch) {
+      sizes.push_back(batch.size());
+      values.insert(values.end(), batch.begin(), batch.end());
+    });
+    EXPECT_EQ((std::vector<size_t>{1024, 1024, 5}), sizes);
+    EXPECT_EQ(expected, values);
+    EXPECT_EQ(1, missing);
+  }
 }
