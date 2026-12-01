@@ -2296,7 +2296,7 @@ A merge writes its documents sorted by these keys, first key most significant: p
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.schemadef.indexsort.key.field"></a>[`field`](#field-luxir.schemadef.indexsort.key.field) | 1 | `string` | singular | A concrete field or template instance with a column: an int, date, float, double, decimal or boolean field for ASC and DESC, a geo\_point field for HILBERT. |
+| <a id="field-luxir.schemadef.indexsort.key.field"></a>[`field`](#field-luxir.schemadef.indexsort.key.field) | 1 | `string` | singular | A concrete field or template instance with a column: an int, date, float, double, decimal or boolean field or an indexed string field (ordered by term) for ASC and DESC, a geo\_point field for HILBERT. |
 | <a id="field-luxir.schemadef.indexsort.key.order"></a>[`order`](#field-luxir.schemadef.indexsort.key.order) | 2 | [`SchemaDef.IndexSort.Order`](#enum-luxir.schemadef.indexsort.order) | singular | unset selects ASC |
 | <a id="field-luxir.schemadef.indexsort.key.missing"></a>[`missing`](#field-luxir.schemadef.indexsort.key.missing) | 3 | [`SchemaDef.IndexSort.Missing`](#enum-luxir.schemadef.indexsort.missing) | singular | unset selects LAST |
 

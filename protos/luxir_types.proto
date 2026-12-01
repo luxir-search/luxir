@@ -2922,8 +2922,8 @@ message SchemaDef {
 
     message Key {
       // A concrete field or template instance with a column: an int, date,
-      // float, double, decimal or boolean field for ASC and DESC, a geo_point
-      // field for HILBERT.
+      // float, double, decimal or boolean field or an indexed string field
+      // (ordered by term) for ASC and DESC, a geo_point field for HILBERT.
       string field = 1;
       Order order = 2;      // unset selects ASC
       Missing missing = 3;  // unset selects LAST

@@ -1087,14 +1087,14 @@ a template instance, with an optional `order` and `missing`:
 
 ```json
 {"index_sort": {"keys": [
-  {"field": "tenant_i"},
+  {"field": "tenant_s"},
   {"field": "timestamp_dt", "order": "desc"}
 ]}}
 ```
 
 | Key setting | Values | Default |
 |---|---|---|
-| `field` | an `int`, `date`, `float`, `double`, `decimal` or `boolean` column for `asc` and `desc`; a `geo_point` column for `hilbert` | required |
+| `field` | an `int`, `date`, `float`, `double`, `decimal` or `boolean` column, or an indexed `string` column (ordered by term), for `asc` and `desc`; a `geo_point` column for `hilbert` | required |
 | `order` | `asc`, `desc`, `hilbert` | `asc` |
 | `missing` | `last`, `first`: where documents without a value go | `last` |
 
@@ -1120,7 +1120,7 @@ a template instance, with an optional `order` and `missing`:
   idle collection ends up fully sorted. A force merge to one segment also
   sorts a single unsorted segment.
 - Each segment records the order it is in. `GET /collections/{name}/_stats`
-  shows it per segment as `index_sort` (for example `tenant_i,timestamp_dt:desc`),
+  shows it per segment as `index_sort` (for example `tenant_s,timestamp_dt:desc`),
   empty for a segment that is not sorted yet.
 
 ### What it buys

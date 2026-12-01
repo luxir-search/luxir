@@ -328,8 +328,9 @@ void expectKeyOrder(const std::vector<Json>& docs, const char* field, bool desce
 
 // The equivalence run: ascending and descending on a single-valued field,
 // descending on a multi-valued one (max key), two keys with a float and a
-// missing-first key, and the Hilbert order of a geo_point after an int key.
-enum class Mode { SINGLE_ASC, SINGLE_DESC, MULTI_DESC, TWO_KEYS, HILBERT };
+// missing-first key, the Hilbert order of a geo_point after an int key, and
+// string keys (single-valued ascending, then a multi-valued set descending).
+enum class Mode { SINGLE_ASC, SINGLE_DESC, MULTI_DESC, TWO_KEYS, HILBERT, STRINGS };
 
 class IndexSortEquivalenceTest : public IndexSortTest, public ::testing::WithParamInterface<Mode> {};
 
@@ -344,13 +345,15 @@ TEST_P(IndexSortEquivalenceTest, randomizedResultsMatchUnsortedCollection) {
           ? R"j("index_sort":{"keys":[{"field":"ts_i","missing":"first"},{"field":"price_f","order":"desc"}]})j"
       : mode == Mode::HILBERT
           ? R"j("index_sort":{"keys":[{"field":"ts_i"},{"field":"loc_p","order":"hilbert"}]})j"
+      : mode == Mode::STRINGS
+          ? R"j("index_sort":{"keys":[{"field":"cat_s"},{"field":"tags_ss","order":"desc"}]})j"
       : R"j("index_sort":{"keys":[{"field":"ts_i"}]})j";
   std::string described = mode == Mode::MULTI_DESC ? "ns_is:desc" : mode == Mode::SINGLE_DESC ? "ts_i:desc"
       : mode == Mode::TWO_KEYS ? "ts_i:missing_first,price_f:desc" : mode == Mode::HILBERT ? "ts_i,loc_p:hilbert"
-      : "ts_i";
+      : mode == Mode::STRINGS ? "cat_s,tags_ss:desc" : "ts_i";
   // The single-key check below reads the leading key; missing-first is
   // covered by the recorded order and the explicit test further down.
-  bool checkLeadingKey = mode != Mode::TWO_KEYS;
+  bool checkLeadingKey = mode != Mode::TWO_KEYS && mode != Mode::STRINGS;
   auto plain = collection("isort_plain", "");
   auto sorted = collection("isort_sorted", spec);
   std::vector<CollectionHelper*> both = {plain.get(), sorted.get()};
@@ -424,12 +427,13 @@ TEST_P(IndexSortEquivalenceTest, randomizedResultsMatchUnsortedCollection) {
 
 INSTANTIATE_TEST_SUITE_P(IndexSort, IndexSortEquivalenceTest,
                          ::testing::Values(Mode::SINGLE_ASC, Mode::SINGLE_DESC, Mode::MULTI_DESC, Mode::TWO_KEYS,
-                                           Mode::HILBERT),
+                                           Mode::HILBERT, Mode::STRINGS),
                          [](const auto& info) {
                            return info.param == Mode::SINGLE_ASC ? "singleAsc"
                                : info.param == Mode::SINGLE_DESC ? "singleDesc"
                                : info.param == Mode::MULTI_DESC ? "multiDesc"
-                               : info.param == Mode::TWO_KEYS ? "twoKeys" : "hilbert";
+                               : info.param == Mode::TWO_KEYS ? "twoKeys"
+                               : info.param == Mode::HILBERT ? "hilbert" : "strings";
                          });
 
 // Keys compare in turn: the second key orders only the docs the first leaves
@@ -460,6 +464,34 @@ TEST_F(IndexSortTest, laterKeysBreakTiesAndMissingGoesFirstOrLast) {
   // order, 0.5, then no b by c), a=2 (b tied, c -1 first, then arrival order).
   EXPECT_EQ((std::vector<std::string>{"r2", "r6", "r4", "r9", "r1", "r7", "r3", "r5", "r0", "r8"}), order);
   expectSortedSegments(*helper, "a_i:missing_first,b_f:desc,c_i");
+}
+
+// A string key orders by term across sources whose dictionaries differ, so
+// one source's ordinals mean nothing in another.
+TEST_F(IndexSortTest, stringKeyOrdersByTermAcrossSources) {
+  auto helper = collection("isort_string", R"j("index_sort":{"keys":[{"field":"name_s"},{"field":"n_i","order":"desc"}]})j");
+  ASSERT_TRUE(helper->indexAll({flatdoc("id", "s0", "name_s", "pear", "n_i", (int64_t)1),
+                                flatdoc("id", "s1", "name_s", "apple", "n_i", (int64_t)1),
+                                flatdoc("id", "s2", "n_i", (int64_t)9)},
+                               UpdateMessage::COMMIT, true).success);
+  ASSERT_TRUE(helper->indexAll({flatdoc("id", "s3", "name_s", "banana", "n_i", (int64_t)1),
+                                flatdoc("id", "s4", "name_s", "apple", "n_i", (int64_t)5),
+                                flatdoc("id", "s5", "name_s", "zebra", "n_i", (int64_t)1)},
+                               UpdateMessage::COMMIT, true).success);
+  EXPECT_EQ((std::vector<std::string>{"", ""}), recordedSorts(*helper));
+  forceMerge(*helper);
+  std::vector<std::string> order;
+  for (const Json& doc : indexOrder("isort_string", R"j(["id"])j")) order.push_back(doc["id"].get<std::string>());
+  EXPECT_EQ((std::vector<std::string>{"s4", "s1", "s3", "s0", "s5", "s2"}), order);
+  expectSortedSegments(*helper, "name_s,n_i:desc");
+
+  // A flush already in term order is recorded as sorted.
+  ASSERT_TRUE(helper->indexAll({flatdoc("id", "s6", "name_s", "ant", "n_i", (int64_t)2),
+                                flatdoc("id", "s7", "name_s", "ant", "n_i", (int64_t)1),
+                                flatdoc("id", "s8", "name_s", "bee", "n_i", (int64_t)7)},
+                               UpdateMessage::COMMIT, true).success);
+  EXPECT_EQ((std::vector<std::string>{"name_s,n_i:desc", "name_s,n_i:desc"}), recordedSorts(*helper));
+
 }
 
 // The Hilbert key walks the grid cell by cell: every cell once, and each

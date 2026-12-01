@@ -1417,7 +1417,7 @@ TEST_F(SchemaTest, longTermsRequiresEligibleTypeAndKnownPolicy) {
 
 TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
   auto s = schemaJson(R"({"templates":{"_i":"int"},"fields":{"ts":"date","name":"string","price":"float",
-    "body":"text","loc":"geo_point","vec":{"type":"vector","dims":2}},
+    "body":"text","loc":"geo_point","vec":{"type":"vector","dims":2},"raw":{"type":"string","index":"none"}},
     "index_sort":{"keys":[{"field":"ts"}]}})");
   EXPECT_EQ("ts", describe(s->indexSort));
   auto json = authoredJson(*s);
@@ -1427,9 +1427,9 @@ TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
   EXPECT_EQ("ts", describe(Schema::fromStored(s->storedInfo(arena), s->binding)->indexSort));
 
   // Several keys with orders and missing modes round-trip.
-  auto multi = schemaJson(R"({"index_sort":{"keys":[{"field":"n_i","missing":"first"},
+  auto multi = schemaJson(R"({"index_sort":{"keys":[{"field":"name","missing":"first"},
     {"field":"ts","order":"desc"},{"field":"price"},{"field":"loc","order":"hilbert"}]}})", s.get());
-  EXPECT_EQ("n_i:missing_first,ts:desc,price,loc:hilbert", describe(multi->indexSort));
+  EXPECT_EQ("name:missing_first,ts:desc,price,loc:hilbert", describe(multi->indexSort));
   EXPECT_EQ(describe(multi->indexSort),
             describe(Schema::fromStored(multi->storedInfo(arena), multi->binding)->indexSort));
   EXPECT_NE(std::string::npos, authoredJson(*multi).find(R"("order":"desc")")) << authoredJson(*multi);
@@ -1443,7 +1443,7 @@ TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
   EXPECT_EQ(std::string::npos, authoredJson(*cleared).find("index_sort"));
   EXPECT_EQ(nullptr, schemaJson(R"({"fields":{"n":"int"}})", cleared.get())->indexSort);
 
-  for (auto keys : {R"({"field":"missing"})", R"({"field":"_i"})", R"({"field":"body"})", R"({"field":"vec"})", R"({"field":"name"})",
+  for (auto keys : {R"({"field":"missing"})", R"({"field":"_i"})", R"({"field":"body"})", R"({"field":"vec"})", R"({"field":"raw"})",
                     R"({"field":"loc"})", R"({"field":"ts","order":"hilbert"})", R"({"field":""})",
                     R"({"field":"ts"},{"field":"ts","order":"desc"})",
                     R"({"field":"loc","order":"hilbert"},{"field":"ts"})",
