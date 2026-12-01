@@ -228,6 +228,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       seg.mergeRows = segment.merge_rows.value_or(segment.max_doc);
       seg.schema = SchemaBinding(segment.schema);
       seg.sort = indexSortFromManifest(segment.index_sort);
+      seg.sortPassTried = indexSortFromManifest(segment.index_sort_tried);
       seg.liveFile = SegmentLive::splitFiles(segment, seg.baseFiles);
       seg.catalog = catalogRangeFromManifest(segment.catalog);
       seg.sharedFiles = sharedFilesOf(seg.segId, seg.creatorEpoch, seg.baseFiles);
@@ -2762,8 +2763,12 @@ IndexSortPtr IndexWriter::flushedIndexSort(SegInfo& seg, const Schema& schema) {
     ReadScopeBinding binding(&reads.scope);
     auto core = cacheSegmentCore(seg);
     // Child row spaces follow arrival order of their owners; such segments
-    // are never recorded as sorted (the schema refuses the combination).
-    if (core->spaces().size() > 1) return nullptr;
+    // are never recorded as sorted (the schema refuses the combination), and
+    // no merge can reorder them, so a sort pass is not spent on them.
+    if (core->spaces().size() > 1) {
+      seg.sortPassTried = schema.indexSort;
+      return nullptr;
+    }
     return segmentInIndexSortOrder(core->rootReader(), *schema.indexSort) ? schema.indexSort : nullptr;
   } catch (const std::exception& e) {
     LOG_WARN("Could not check the index sort order of flushed seg={}: {}", seg.segId, e.what());
@@ -3036,13 +3041,16 @@ uint64_t IndexWriter::writeIndexInfoFile(std::span<SegInfo*> segs, CommitInfo& c
     wire.commit_time = seg.firstCommitTime;
     wire.live_docs = seg.liveDocs;
     wire.schema = seg.schema.wire();
-    if (seg.sort) {
-      auto* keys = api::build::allocArray(wire.index_sort, seg.sort->keys.size(), arena);
-      for (size_t k = 0; k < seg.sort->keys.size(); k++) {
-        const auto& key = seg.sort->keys[k];
+    auto sortToWire = [&](const IndexSortPtr& sort, auto& target) {
+      if (!sort) return;
+      auto* keys = api::build::allocArray(target, sort->keys.size(), arena);
+      for (size_t k = 0; k < sort->keys.size(); k++) {
+        const auto& key = sort->keys[k];
         keys[k] = {api::build::arenaStr(arena, key.field), (uint32_t)key.order, key.missingFirst};
       }
-    }
+    };
+    sortToWire(seg.sort, wire.index_sort);
+    sortToWire(seg.sortPassTried, wire.index_sort_tried);
     wire.next_overlay_gen = seg.nextOverlayGen;
     auto* files = api::build::allocArray(wire.files, seg.baseFiles.size() + seg.liveFile.has_value(), arena);
     for (const auto& file : seg.baseFiles) *files++ = {file.name, file.size, file.xxh3};

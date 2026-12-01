@@ -63,7 +63,8 @@ namespace luxir {
 // The cap is deliberately soft: forceAcquire() overdraws so a client that has
 // nothing in flight can always make progress (and so a single reservation larger
 // than the whole budget still runs, alone).  The overshoot is bounded at one
-// force-admitted batch plus retained row maps per active merge, so it still
+// force-admitted batch (or, before any batch runs, an index sort's doc order
+// plan) plus retained row maps per active merge, so it still
 // scales with the number of active collections.  The demand/admission registry added here is groundwork
 // for a node-wide overdraft token, but the token remains deferred: an idle
 // MergeAdmissionDriver that loses it has no task for task_group::wait() to wait

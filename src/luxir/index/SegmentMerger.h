@@ -1382,7 +1382,10 @@ private:
     const auto& sortKeys = schema.indexSort->keys;
     int64_t totalLive = root.maxDoc;
     // Peak: the entries, their sort scratch and one key column; newToOld,
-    // which stays, is smaller.
+    // which stays, is smaller. Forced like the row maps: nothing of this
+    // merge is in flight yet, which is when the admission driver forces its
+    // head batch too, and the plan is back down to newToOld before the first
+    // field batch asks for admission.
     reorderGuard = ramBudget.forceAcquire(MergeCostModel::indexSortPlanBytes(totalLive, sourceDocs()));
 
     std::vector<SortKeyEntry> entries;
@@ -1874,11 +1877,30 @@ private:
       }
     }
 
-    void writeDocs(TextWriter& textWriter) {
+    // A term without positions: the key carries the merged doc, so only a
+    // term frequency per entry is kept beside it (none for a docs-only
+    // field). Buffers are reserved from the sources' document frequencies;
+    // onDoc sees every surviving doc in source order.
+    template<DocsEnumTier Tier, class OnDoc>
+    void writeDocs(TextWriter& textWriter, OnDoc&& onDoc) {
+      constexpr bool freqs = Tier != DocsEnumTier::DOCS;
+      int64_t df = 0;
+      for (const auto& source : sources) df += source.state.docFreq;
+      keys.reserve((size_t)df);
+      if constexpr (freqs) tfs.reserve((size_t)df);
+      for (const auto& source : sources) {
+        BasicDocsEnum<Tier> docsEnum(source.state);
+        for (int32_t doc = docsEnum.nextDoc(); doc != INT_MAX; doc = docsEnum.nextDoc()) {
+          int32_t mapped = source.seg->remap[(size_t)doc];
+          if (mapped == -1) continue;
+          onDoc(mapped);
+          keys.push_back((uint64_t)(uint32_t)mapped << 32 | (uint32_t)keys.size());
+          if constexpr (freqs) tfs.push_back(docsEnum.termFreq());
+        }
+      }
       sortKeys();
       for (uint64_t key : keys) {
-        uint32_t i = entryOf(key);
-        textWriter.addDoc(docs[i], tfs[i]);
+        textWriter.addDoc((int32_t)(key >> 32), freqs ? tfs[entryOf(key)] : 1);
       }
     }
 
@@ -1960,26 +1982,21 @@ private:
       textWriter.endDoc(docs[i], tfs[i]);
     }
 
-    template<DocsEnumTier Tier>
-    void write(TextWriter& textWriter) {
-      if constexpr (Tier == DocsEnumTier::POSITIONS) {
-        writePositions(textWriter);
-      } else {
-        writeDocs(textWriter);
-      }
-      // Ordinary terms keep their capacity; a large term's buffers go back.
+    // After each term. Ordinary terms keep their capacity; a large term's
+    // buffers go back.
+    void reset() {
       constexpr size_t RETAIN_ENTRIES = 1 << 16;
       bool release = keys.capacity() > RETAIN_ENTRIES || deltas.capacity() > 4 * RETAIN_ENTRIES;
-      auto reset = [release](auto& v) {
+      auto drop = [release](auto& v) {
         if (release) std::decay_t<decltype(v)>().swap(v);  // frees; v = {} keeps capacity
         else v.clear();
       };
-      reset(docs);
-      reset(tfs);
-      reset(keys);
-      reset(scratch);
-      reset(posStarts);
-      reset(deltas);
+      drop(docs);
+      drop(tfs);
+      drop(keys);
+      drop(scratch);
+      drop(posStarts);
+      drop(deltas);
       sources.clear();
     }
   };
@@ -2040,25 +2057,13 @@ private:
         if (reorder) {
           // Ords for one doc still arrive in increasing term order, so the
           // collectors take them as they come; only the postings wait.
-          // Positions are read once every source's docs are known.
+          // They are read once every source of the term is known, so the
+          // buffers are reserved from the summed document frequency.
           const Segment& seg = *compactFields[entry.idx]->seg;
-          if constexpr (Tier == DocsEnumTier::POSITIONS) {
-            reordered.sources.push_back({entry.tenum.postingsState(), &seg});
-          } else if constexpr (Tier == DocsEnumTier::DOCS) {
-            BasicDocsEnum<Tier> docsEnum(entry.tenum);
-            if constexpr (Array) {
-              (*ordMaps)[entry.idx][(size_t)entry.tenum.ord() + 1] = (uint32_t)termOrd;
-            }
-            for (int32_t doc = docsEnum.nextDoc(); doc != INT_MAX; doc = docsEnum.nextDoc()) {
-              int32_t mapped = seg.remap[(size_t)doc];
-              if (mapped == -1) continue;
-              if constexpr (!Array) ordCollector->add(mapped, (uint32_t)termOrd);
-              reordered.add(mapped, 1);
-            }
-          } else {
-            BasicDocsEnum<Tier> docsEnum(entry.tenum);
-            reordered.gatherDocs(docsEnum, seg);
+          if constexpr (Tier == DocsEnumTier::DOCS && Array) {
+            (*ordMaps)[entry.idx][(size_t)entry.tenum.ord() + 1] = (uint32_t)termOrd;
           }
+          reordered.sources.push_back({entry.tenum.postingsState(), &seg});
         } else {
           BasicDocsEnum<Tier> docsEnum(entry.tenum);
           if constexpr (Tier == DocsEnumTier::DOCS) {
@@ -2091,7 +2096,18 @@ private:
       } while (termPQ.size() > 0 && termPQ.top().key == termKey &&
                termPQ.top().tenum.term() == term);
 
-      if (reorder) reordered.write<Tier>(textWriter);
+      if (reorder) {
+        if constexpr (Tier == DocsEnumTier::POSITIONS) {
+          reordered.writePositions(textWriter);
+        } else if constexpr (Tier == DocsEnumTier::DOCS && !Array) {
+          reordered.template writeDocs<Tier>(textWriter, [&](int32_t mapped) {
+            ordCollector->add(mapped, (uint32_t)termOrd);
+          });
+        } else {
+          reordered.template writeDocs<Tier>(textWriter, [](int32_t) {});
+        }
+        reordered.reset();
+      }
       textWriter.endTerm(term);
       onTerm();
     }

@@ -1040,3 +1040,132 @@ TEST_F(IndexSortTest, nestedRowsDoNotReorder) {
   forceMerge(*templated);
   EXPECT_EQ(1, concatenations);
 }
+
+// A segment no merge can reorder (child rows through the nested template) is
+// marked at flush and never handed to a sort pass, also after a restart; a
+// segment beside it that can be sorted still is.
+TEST_F(IndexSortTest, sortPassSkipsUnsortableSegmentsAcrossRestart) {
+  auto helper = collection("isort_skip", R"j("index_sort":{"keys":[{"field":"rank_i"}]})j");
+  std::atomic<int> passes = 0;
+  Signal::listen("sortPass", [&](void*, void*, void*) -> void* {
+    passes++;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("sortPass"); });
+  IndexWriter::sortPassIdleMs = 0;
+  for (int batch = 0; batch < 2; batch++) {
+    CollectionHelper::UpdateBuilder input;
+    for (int i = 0; i < 2; i++) {
+      nested_test::add(input, R"j({"id":"n)j" + std::to_string(batch * 2 + i) + R"j(","rank_i":)j"
+                                  + std::to_string(9 - batch * 2 - i) + R"j(,"parts_nested":[{"color_s":"red"}]})j");
+    }
+    input.commit();
+    ASSERT_TRUE(helper->submit(input).success);
+  }
+  ASSERT_TRUE(helper->indexAll({flatdoc("id", "p0", "rank_i", (int64_t)5), flatdoc("id", "p1", "rank_i", (int64_t)3)},
+                               UpdateMessage::COMMIT, true).success);
+  auto converged = [&] { return recordedSorts(*helper) == std::vector<std::string>{"", "", "rank_i"}; };
+  for (int i = 0; i < 400 && !converged(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  ASSERT_TRUE(converged());
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CollectionHelper::UpdateBuilder wait;
+  wait.commit(true);
+  ASSERT_TRUE(helper->submit(wait).success);
+  EXPECT_EQ(1, passes.load());
+
+  auto& dir = *helper->collection().getShard()->getDirectory();
+  auto manifest = readDurableIndexInfo(dir);
+  EXPECT_EQ(2, std::ranges::count_if(manifest->segments, [](const auto& seg) { return !seg.index_sort_tried.empty(); }));
+
+  helper->getIndexWriter()->close();
+  CommitSnapshotRegistry reopenedSnapshots(dir);
+  IndexWriter reopened(reopenedSnapshots);
+  reopened.setMergeFactor(999);  // asks the policy, and with it for a sort pass
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(1, passes.load());
+  reopened.close();
+}
+
+// Opening a writer counts as activity: the first sort pass waits the idle
+// time from the open, not from the epoch.
+TEST_F(IndexSortTest, reopenedWriterWaitsTheIdleTimeBeforeASortPass) {
+  auto helper = collection("isort_reopen", R"j("index_sort":{"keys":[{"field":"ts_i"}]})j");
+  ASSERT_TRUE(helper->indexAll({flatdoc("id", "a", "ts_i", (int64_t)2), flatdoc("id", "b", "ts_i", (int64_t)1)},
+                               UpdateMessage::COMMIT, true).success);
+  std::atomic<int> passes = 0;
+  Signal::listen("sortPass", [&](void*, void*, void*) -> void* {
+    passes++;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("sortPass"); });
+  auto& dir = *helper->collection().getShard()->getDirectory();
+  helper->getIndexWriter()->close();
+
+  IndexWriter::sortPassIdleMs = 60000;
+  CommitSnapshotRegistry reopenedSnapshots(dir);
+  IndexWriter reopened(reopenedSnapshots);
+  reopened.setMergeFactor(999);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(0, passes.load());
+
+  // The same request once the idle time has passed sorts the segment.
+  IndexWriter::sortPassIdleMs = 0;
+  reopened.setMergeFactor(998);
+  auto sorted = [&] {
+    auto stats = reopened.stats(true, false);
+    return stats.segmentStats.size() == 1 && stats.segmentStats[0].indexSort == "ts_i";
+  };
+  for (int i = 0; i < 400 && !sorted(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  EXPECT_TRUE(sorted());
+  EXPECT_EQ(1, passes.load());
+  reopened.close();
+}
+
+// Double keys order by the column's own encoding: -0.0 before 0.0, NaN past
+// +infinity. Sorts and ranges answer the same as on an unsorted collection.
+TEST_F(IndexSortTest, doubleKeysWithNanAndSignedZeroMatchUnsortedCollection) {
+  auto plain = collection("isort_plain", "");
+  auto sorted = collection("isort_sorted",
+                           R"j("index_sort":{"keys":[{"field":"w_d","order":"desc"},{"field":"seq_i"}]})j");
+  double nan = std::numeric_limits<double>::quiet_NaN();
+  double inf = std::numeric_limits<double>::infinity();
+  const std::optional<double> values[] = {0.0, -0.0, nan, 1.5, -inf, {}, inf, -2.25, -0.0, 0.0, nan, {}, 1e-300, -1e-300};
+  int next = 0;
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> batch;
+    for (int n = 0; n < 7; n++, next++) {
+      Doc doc = flatdoc("id", "w" + std::to_string(next), "seq_i", (int64_t)next);
+      if (values[next]) doc.push_back({"w_d", *values[next]});
+      batch.push_back(doc);
+    }
+    for (auto* helper : {plain.get(), sorted.get()}) {
+      ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    }
+  }
+  auto requests = [] {
+    std::vector<std::pair<std::string, bool>> out;
+    for (const char* sort : {R"j(["w_d desc","seq_i"])j", R"j(["w_d","seq_i"])j", R"j(["w_d desc"])j"}) {
+      for (int limit : {3, 5, 14}) {
+        out.push_back({R"j({"query":{"all":true},"sort":)j" + std::string(sort) + R"j(,"limit":)j"
+                       + std::to_string(limit) + R"j(,"count_limit":-1,"fields":["w_d"]})j", false});
+      }
+    }
+    for (const char* query : {"w_d:[-1 TO 1]", "w_d:>=0", "w_d:<0", "w_d:>0", "w_d:[0 TO 0]", "w_d:*", "w_d:>1e308"}) {
+      std::string quoted;
+      (void)glz::write_json(std::string(query), quoted);
+      out.push_back({R"j({"query":)j" + quoted + R"j(,"limit":-1,"count_limit":-1,"fields":["id"]})j", true});
+    }
+    return out;
+  }();
+  expectSame("isort_plain", "isort_sorted", requests);
+  forceMerge(*plain);
+  forceMerge(*sorted);
+  EXPECT_EQ(1, reorders);
+  expectSortedSegments(*sorted, "w_d:desc,seq_i");
+  std::vector<std::string> order;
+  for (const Json& doc : indexOrder("isort_sorted", R"j(["id"])j")) order.push_back(doc["id"].get<std::string>());
+  // NaN, +inf, 1.5, 1e-300, 0.0, -0.0, -1e-300, -2.25, -inf, then no value.
+  EXPECT_EQ((std::vector<std::string>{"w2", "w10", "w6", "w3", "w12", "w0", "w9", "w1", "w8", "w13", "w7", "w4",
+                                       "w5", "w11"}), order);
+  expectSame("isort_plain", "isort_sorted", requests);
+}
