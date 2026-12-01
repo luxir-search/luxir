@@ -14,6 +14,8 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/SchemaCache.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/log.h"
@@ -238,6 +240,22 @@ std::optional<FileDescriptor> SegmentLive::splitFiles(const api::SegmentInfo& se
     corruptSegment(key, std::format("missing or zero-sized live docs descriptor for '{}'", name));
   }
   return live;
+}
+
+SegmentLive::SegmentLive(std::shared_ptr<InputFile> file, std::string name, std::string segment, uint64_t fileSize,
+                         int32_t maxDoc, int32_t liveCount)
+    : file(std::move(file)),
+      adviceFile(fileSize && fileSize <= MAX_ADVICE_FILE_BYTES && !ReadAdvice::isDirect(*this->file)
+                     ? std::weak_ptr<InputFile>(this->file) : std::weak_ptr<InputFile>()),
+      name(std::move(name)), segment(std::move(segment)), fileSize(fileSize), maxDoc(maxDoc), liveCount(liveCount) {}
+
+uint64_t SegmentLive::adviceBytes() const noexcept {
+  return !decoded() && !adviceFile.expired() ? fileSize : 0;
+}
+
+void SegmentLive::advise(ReadRound& round) const {
+  if (decoded()) return;
+  if (auto image = adviceFile.lock()) round.advise(ReadPart(*image, 0, fileSize, PartKind::LIVE_DOCS).whole());
 }
 
 std::shared_ptr<SegmentLive> SegmentLive::open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
@@ -623,8 +641,18 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
   }
 
   core->root->segs.reserve(segs.size());
+  uint8_t readFlags = 0;
+  uint64_t adviceBytes = 0;
   for (auto& bundle : segs) {
-    core->cachedBaseImages |= bundle.core->hasCachedBaseImages();
+    if (bundle.core->hasCachedBaseImages()) readFlags |= BASE;
+    if (bundle.live && core->liveAdviceOrds.size() < SegmentLive::MAX_ADVICE_FILES
+        && adviceBytes < SegmentLive::MAX_ADVICE_BYTES) {
+      uint64_t bytes = bundle.live->adviceBytes();
+      if (bytes && bytes <= SegmentLive::MAX_ADVICE_BYTES - adviceBytes) {
+        core->liveAdviceOrds.push_back(bundle.ord);
+        adviceBytes += bytes;
+      }
+    }
     assert((bundle.info.live_gen != 0) == (bundle.live != nullptr));
     assert(bundle.info.live_gen == 0 || bundle.info.live_docs < bundle.info.max_doc);
     assert(bundle.info.live_docs == (bundle.live ? bundle.live->numLive() : bundle.info.max_doc));
@@ -633,12 +661,28 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
     totalMaxDoc += bundle.info.max_doc;
     livedocs += bundle.info.live_docs;
   }
+  if (!core->liveAdviceOrds.empty()) readFlags |= LIVE_ADVICE_PENDING;
+  core->readFlags.store(readFlags, std::memory_order_relaxed);
 
   IREADER_DEBUG("IndexReader opened with {} segments and {} docs, commitTime={}", segs.size(), totalMaxDoc, commitTimeUs);
   return {std::move(core), std::move(schema), commitTimeUs, indexGen};
 }
 
-
+void IndexReader::adviseSmallLiveDocs() const noexcept {
+  assert(path().empty());
+  auto& core = *snapshot->core;
+  if (!(core.readFlags.fetch_and((uint8_t)~LIVE_ADVICE_PENDING, std::memory_order_relaxed) & LIVE_ADVICE_PENDING)) return;
+  try {
+    OperationReadScope operation;
+    ReadRound round(operation.scope);
+    for (int32_t ord : core.liveAdviceOrds) {
+      try {
+        core.bundles[(size_t)ord].live->advise(round);
+      } catch (...) { /* A failed hint leaves the demand path available. */ }
+    }
+    round.submit();
+  } catch (...) { /* Advice is best effort, including round construction. */ }
+}
 
 
 const IndexReader::PhysicalCore::Bundle* IndexReader::PhysicalCore::bundle(uint64_t segId) const {

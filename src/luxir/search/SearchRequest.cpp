@@ -99,8 +99,13 @@ void SearchRequest::addMaterializationStep(SearchOp& op) {
 void SearchRequest::materialize() {
   assert(stage == Stage::LOGICAL && logicalRoot != nullptr);
   stage = Stage::MATERIALIZING;
-  if (reader->hasCachedBaseImages()) materializeCached();
-  else runMaterializationSteps();
+  auto flags = reader->readFlags();
+  if ((flags & IndexReader::LIVE_ADVICE_PENDING) && reader->path().empty()) {
+    checkTermRead(this);
+    reader->adviseSmallLiveDocs();
+  }
+  if (flags & IndexReader::BASE) materializeCached();
+  else runMaterializationSteps(false);
   stage = Stage::MATERIALIZED;
 }
 
@@ -117,10 +122,10 @@ void SearchRequest::materializeCached() {
     static_cast<SearchRequest*>(request)->resolveRemainingTermReads(initiating);
   };
   auto disarm = scope_guard([&] { termReadBatch.onMiss = nullptr; });
-  runMaterializationSteps();
+  runMaterializationSteps(true);
 }
 
-void SearchRequest::runMaterializationSteps() {
+void SearchRequest::runMaterializationSteps([[maybe_unused]] bool cachedBase) {
   for (; materializationCursor < materializationSteps.size(); ++materializationCursor) {
     const auto& step = materializationSteps[materializationCursor];
 #ifndef NDEBUG
@@ -130,7 +135,7 @@ void SearchRequest::runMaterializationSteps() {
       if (!reads) reads = &local.emplace();
       ReadVerification::OwnerScope owner(*reads);
       if (step.actions->declare) {
-        if (step.actions->select && !reader->hasCachedBaseImages()) {
+        if (step.actions->select && !cachedBase) {
           step.actions->select(step.owner, SourceSelectionTiming::ORDERED);
         }
         step.actions->declare(step.owner, *reads);

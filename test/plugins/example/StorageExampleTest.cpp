@@ -657,14 +657,15 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
   EXPECT_EQ(0u, counters->fileStats(liveName).checks);
   EXPECT_EQ(0u, counters->fileStats(liveName).sizeRequests);
 
-  // A failed read fails the request; the next one decodes the bitmap.
+  // A demand failure fails the request; the next one decodes the bitmap.
   auto search = [&] {
     auto req = localReq(h.getSearchEngine());
     req->topDocs().matchQuery("c_s", "x").countLimit(-1);
     req->execute(reader);
     return req;
   };
-  counters->failNextRounds(1);
+  // The first failure drops the advisory hint. The second reaches demand.
+  counters->failNextRounds(2);
   EXPECT_FALSE(search()->ok());
   auto req = search();
   ASSERT_TRUE(req->ok()) << req->errorMsg();

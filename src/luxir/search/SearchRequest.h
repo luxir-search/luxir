@@ -119,7 +119,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   void count(MetricOutcome outcome, std::chrono::steady_clock::time_point end);
   void settleFilterUses(bool completed) noexcept;
   static void checkTermRead(void* request);
-  void runMaterializationSteps();
+  void runMaterializationSteps(bool cachedBase);
   void materializeCached();
   void resolveRemainingTermReads(const TermReadBatch::Demand& initiating);
 
