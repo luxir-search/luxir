@@ -354,7 +354,7 @@ TEST_F(RowSpaceTest, pathLookupBindsFieldsAndImmediateOwnership) {
   Fixture::fields(writer, earlier, "a", ROOTS);
   for (auto [space, count, value] : {std::tuple{earlier, 3, 7}, {items, 4, 9}}) {
     auto out = writer.getOutputStream();
-    IntColWriter values(*out);
+    IntColWriter values(*out, false, LeafSumKind::INT);
     for (int32_t row = 0; row < count; ++row) values.addInt64(value);
     auto& field = writer.addField(space, "same_name");
     field.header.type = FieldType::INT;

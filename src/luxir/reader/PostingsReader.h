@@ -26,6 +26,7 @@ class DocsEnum;
 
 // Opens numeric leaf metadata and reports corrupt index bytes with their context.
 NumColumnFormat::LeafMeta readNumericLeafMeta(std::span<const char> index, int64_t numValues,
+                                              LeafSumKind sums,
                                               SegmentReadContext context = SegmentReadContext());
 
 // Opens fields in one row space and shares the decoded records and metadata

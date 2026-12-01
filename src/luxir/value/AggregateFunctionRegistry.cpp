@@ -740,16 +740,79 @@ BucketScalar finishDoubleExtreme(
                                             ValueNature::NUMBER);
 }
 
+// Column summaries (NumColumnSummary) fold whole columns with the failure
+// codes of the raw batch kernels above.
+bool addIntSumSummary(void* target, const NumColumnSummary& summary,
+                      std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  if (summary.kind != LeafSumKind::INT) return false;
+  IntSumState state = loadState<IntSumState>(target);
+  if (state.failure != AggregateFailure::NONE) return true;
+  if (__builtin_add_overflow(state.sum, summary.intSum, &state.sum)) {
+    state.failure = AggregateFailure::INT128_OVERFLOW;
+  } else if (__builtin_add_overflow(state.count, summary.count, &state.count)) {
+    state.failure = AggregateFailure::COUNT_OVERFLOW;
+  }
+  storeState(target, state);
+  return true;
+}
+
+bool floatingSummary(const NumColumnSummary& summary) {
+  return summary.kind == LeafSumKind::FLOAT32 || summary.kind == LeafSumKind::FLOAT64;
+}
+
+template <bool Average>
+bool addDoubleSumSummary(void* target, const NumColumnSummary& summary,
+                         std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  if (!floatingSummary(summary)) return false;
+  DoubleSumState state = loadState<DoubleSumState>(target);
+  if (state.failure != AggregateFailure::NONE || summary.count == 0) return true;
+  double sum = state.sum + summary.doubleSum;
+  if (summary.nonFinite || !std::isfinite(sum)) {
+    state.failure = Average ? AggregateFailure::NON_FINITE_AVERAGE
+                            : AggregateFailure::NON_FINITE_SUM;
+  } else if (__builtin_add_overflow(state.count, summary.count, &state.count)) {
+    state.failure = AggregateFailure::COUNT_OVERFLOW;
+  } else {
+    state.sum = sum;
+  }
+  storeState(target, state);
+  return true;
+}
+
+template <bool Minimum>
+bool addIntExtremeSummary(void* target, const NumColumnSummary& summary,
+                          std::span<const AggregateConstant> arguments) {
+  if (summary.kind != LeafSumKind::INT) return false;
+  if (summary.count != 0) {
+    addIntExtremeValue<Minimum>(target, Minimum ? summary.intMin : summary.intMax, arguments);
+  }
+  return true;
+}
+
+template <bool Minimum>
+bool addDoubleExtremeSummary(void* target, const NumColumnSummary& summary,
+                             std::span<const AggregateConstant> arguments) {
+  if (!floatingSummary(summary)) return false;
+  if (summary.count != 0) {
+    addDoubleExtremeValue<Minimum>(target, Minimum ? summary.doubleMin : summary.doubleMax, arguments);
+  }
+  return true;
+}
+
 AggregateStateOps intSumOps(bool average) {
-  return {sizeof(IntSumState), initState<IntSumState>, addIntSum,
+  AggregateStateOps ops{sizeof(IntSumState), initState<IntSumState>, addIntSum,
           addIntSumBatch, addIntSumRaw, addIntSumRawBatch,
           mergeIntSum,
           average ? finishIntAvg : finishIntSum,
           addIntSumKeyed};
+  ops.accumulateColumnSummary = addIntSumSummary;
+  return ops;
 }
 
 AggregateStateOps doubleSumOps(bool average) {
-  return {sizeof(DoubleSumState), initState<DoubleSumState>,
+  AggregateStateOps ops{sizeof(DoubleSumState), initState<DoubleSumState>,
           average ? addDoubleSum<true> : addDoubleSum<false>,
           average ? addDoubleSumBatch<true> : addDoubleSumBatch<false>,
           average ? addDoubleSumRaw<true> : addDoubleSumRaw<false>,
@@ -759,10 +822,12 @@ AggregateStateOps doubleSumOps(bool average) {
           average ? finishDoubleAvg : finishDoubleSum,
           average ? addKeyedRaw<addDoubleSumRaw<true>>
                   : addKeyedRaw<addDoubleSumRaw<false>>};
+  ops.accumulateColumnSummary = average ? addDoubleSumSummary<true> : addDoubleSumSummary<false>;
+  return ops;
 }
 
 AggregateStateOps intExtremeOps(bool minimum) {
-  return {sizeof(IntExtremeState), initState<IntExtremeState>,
+  AggregateStateOps ops{sizeof(IntExtremeState), initState<IntExtremeState>,
           minimum ? addIntExtreme<true> : addIntExtreme<false>,
           minimum ? addIntExtremeBatch<true> : addIntExtremeBatch<false>,
           minimum ? addIntExtremeRaw<true> : addIntExtremeRaw<false>,
@@ -772,10 +837,12 @@ AggregateStateOps intExtremeOps(bool minimum) {
           finishIntExtreme,
           minimum ? addKeyedRaw<addIntExtremeRaw<true>>
                   : addKeyedRaw<addIntExtremeRaw<false>>};
+  ops.accumulateColumnSummary = minimum ? addIntExtremeSummary<true> : addIntExtremeSummary<false>;
+  return ops;
 }
 
 AggregateStateOps doubleExtremeOps(bool minimum) {
-  return {sizeof(DoubleExtremeState), initState<DoubleExtremeState>,
+  AggregateStateOps ops{sizeof(DoubleExtremeState), initState<DoubleExtremeState>,
           minimum ? addDoubleExtreme<true> : addDoubleExtreme<false>,
           minimum ? addDoubleExtremeBatch<true>
                   : addDoubleExtremeBatch<false>,
@@ -787,6 +854,8 @@ AggregateStateOps doubleExtremeOps(bool minimum) {
           finishDoubleExtreme,
           minimum ? addKeyedRaw<addDoubleExtremeRaw<true>>
                   : addKeyedRaw<addDoubleExtremeRaw<false>>};
+  ops.accumulateColumnSummary = minimum ? addDoubleExtremeSummary<true> : addDoubleExtremeSummary<false>;
+  return ops;
 }
 
 ResolvedAggregate resolveAvg(

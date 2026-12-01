@@ -145,6 +145,15 @@ void AggregateStateView::addOrdBatch(
   }
 }
 
+bool AggregateStateView::addColumnSummary(
+    uint32_t producerIndex, const NumColumnSummary& summary) {
+  const AggregateProducer& producer = program->producers[producerIndex];
+  auto add = producer.resolved.state.accumulateColumnSummary;
+  if (add == nullptr) return false;
+  if (failed()) return true;
+  return add(producerState(producer), summary, producer.arguments);
+}
+
 void AggregateStateView::fail(AggregateFailure reason) {
   if (!failed()) setFailure(reason);
 }
@@ -250,6 +259,12 @@ void AggregateAccumulator::addRawBatch(
     FieldType::Type columnType) {
   AggregateStateView(*program, states.data()).addRawBatch(
       producerIndex, values, columnType);
+}
+
+bool AggregateAccumulator::addColumnSummary(
+    uint32_t producerIndex, const NumColumnSummary& summary) {
+  return AggregateStateView(*program, states.data()).addColumnSummary(
+      producerIndex, summary);
 }
 
 void AggregateAccumulator::addOrdBatch(

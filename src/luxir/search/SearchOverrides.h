@@ -117,8 +117,13 @@ inline bool disableDenseFacetStateForTests = false;
 inline bool disableAggregateSharingForTests = false;
 struct AggregateExecutionStats {
   std::atomic<size_t> followers{0}, producerStates{0}, finishedStateBytes{0}, retainedStateBytes{0};
+  // (producer, segment) pairs answered from column leaf sums and zones.
+  std::atomic<size_t> summarySegments{0};
 };
 inline AggregateExecutionStats* aggregateExecutionStatsForTests = nullptr;
+// A/B toggle: whole-segment column metrics walk the values instead of
+// folding the column's leaf sums and zones (IntColReader::summarizeLeaves).
+inline bool disableColumnSummaryAggregatesForTests = false;
 // A/B toggle: inline facet metrics take the per-document calculator calls
 // instead of keyed ord batches.
 inline bool disableKeyedInlineBatchesForTests = false;

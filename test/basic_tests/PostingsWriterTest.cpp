@@ -1190,7 +1190,7 @@ TEST_F(PostingsTest, intCol) {
     finfo.header.type = FieldType::INT;
     finfo.header.flags = FieldType::COLUMN_STORED;
     auto outputPtr = writer.getOutputStream();
-    IntColWriter colWriter(*outputPtr);
+    IntColWriter colWriter(*outputPtr, false, LeafSumKind::INT);
     colWriter.addInt64(77);
     colWriter.addInt64(33);
     colWriter.addInt64(11);

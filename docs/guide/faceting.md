@@ -508,6 +508,11 @@ The typing rules:
   contributing values, `cardinality` returns 0 and other aggregates return
   `null`. Data-dependent overflow or a non-finite result returns `null` with
   a response warning.
+- Floating-point `sum` and `avg` are accurate to floating-point rounding.
+  The last digits can differ between requests over the same values in
+  different shapes: an unfiltered request adds partial sums of 512-value runs
+  read from column metadata, while a filtered one adds the values in
+  document order, and segments combine in no fixed order.
 - `avg`, `min`, `max`, and `percentile` of a date keep their DATE nature and
   unit (`ms` or `ns`). Date averages and percentiles are doubles in that unit
   and can contain fractional ticks or lose precision for large ns values.

@@ -14,6 +14,7 @@
 
 #include <google/protobuf/arena.h>
 
+#include "luxir/codec/NumColumnFormat.h"
 #include "luxir/util/proto.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/OrdMap.h"
@@ -141,6 +142,13 @@ struct AggregateStateOps {
   bool replayCapable = true;
   bool orderSensitive = false;
   AccumulateOrdBatch accumulateOrdBatch = nullptr;
+  // Folds a column summary (every value of a column, NumColumnSummary) as
+  // accumulateRawBatch would fold those values, or returns false without
+  // touching the state when the summary's kind does not fit the state.
+  using AccumulateColumnSummary = bool (*)(
+      void* state, const NumColumnSummary& summary,
+      std::span<const AggregateConstant> arguments);
+  AccumulateColumnSummary accumulateColumnSummary = nullptr;
 };
 
 // Optional packed state for a bare, single-valued column that is present on
@@ -281,6 +289,8 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
+  // False, with nothing folded, when the producer cannot take the summary.
+  bool addColumnSummary(uint32_t producer, const NumColumnSummary& summary);
   void fail(AggregateFailure reason);
   bool failed() const { return failure() != AggregateFailure::NONE; }
   void merge(const AggregateStateView& source);
@@ -308,6 +318,7 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
+  bool addColumnSummary(uint32_t producer, const NumColumnSummary& summary);
   void fail(AggregateFailure reason);
   bool failed() const;
   BucketScalar finish(AggregateEvalScratch& scratch) const;

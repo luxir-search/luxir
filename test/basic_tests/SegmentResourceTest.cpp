@@ -95,7 +95,7 @@ Bundle writeMetadataBundle(Directory& dir) {
   };
   padding();
   auto out = writer.getOutputStream();
-  IntColWriter numbers(*out, true);
+  IntColWriter numbers(*out, true, LeafSumKind::INT);
   for (auto value : {4, 11, 29}) numbers.addInt64(value);
   auto written = numbers.finish(writer, std::move(out));
   auto& field = writer.addField(SpaceOrdinal::ROOT, "number");

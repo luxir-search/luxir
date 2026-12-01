@@ -173,6 +173,71 @@ SketchRun runSharedSketchRequest(CollectionHelper& helper, std::string_view json
   return {std::move(result), req->memoryTracker.peak()};
 }
 
+struct MetricValue {
+  size_t kind = 0;
+  double number = 0.0;
+  int64_t integer = 0;
+  std::string text;
+};
+
+struct MetricRun {
+  std::map<std::string, MetricValue> values;
+  std::vector<std::string> warnings;
+  size_t summarySegments = 0;
+};
+
+// Root sum, avg, min and max of each field, from column summaries or walked.
+MetricRun runColumnMetrics(CollectionHelper& helper, std::span<const std::string> fields,
+                           bool summaries) {
+  SearchOverridesGuard guard(aggregateExecutionStatsForTests, disableColumnSummaryAggregatesForTests);
+  AggregateExecutionStats stats;
+  aggregateExecutionStatsForTests = &stats;
+  disableColumnSummaryAggregatesForTests = !summaries;
+  auto req = localReq(helper.getSearchEngine());
+  auto& root = req->collection("main");
+  for (const std::string& field : fields) {
+    for (std::string op : {"sum", "avg", "min", "max"}) {
+      // sum() rejects dates.
+      if (op != "sum" || !field.ends_with("_dt")) root.expr(op + "_" + field, op + "(" + field + ")");
+    }
+  }
+  req->execute(false);
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  MetricRun run;
+  if (!req->ok()) return run;
+  for (auto& [name, value] : req->responses.back()->proto.ops) {
+    MetricValue& out = run.values[std::string(name)];
+    out.kind = value->kind.index();
+    if (auto* number = std::get_if<double>(&value->kind)) out.number = *number;
+    else if (auto* integer = std::get_if<int64_t>(&value->kind)) out.integer = *integer;
+    else if (auto* text = std::get_if<std::string_view>(&value->kind)) out.text = *text;
+    else EXPECT_TRUE(value->isNull()) << name;
+  }
+  for (const auto& warning : req->respWarnings()) run.warnings.emplace_back(warning.message);
+  std::sort(run.warnings.begin(), run.warnings.end());
+  run.summarySegments = stats.summarySegments.load();
+  return run;
+}
+
+// Integer results and extremes match exactly. Floating sums and averages
+// agree to rounding: leaf partial sums add in a different order than a walk.
+void expectSameMetrics(const MetricRun& walked, const MetricRun& summarized) {
+  ASSERT_EQ(walked.values.size(), summarized.values.size());
+  EXPECT_EQ(walked.warnings, summarized.warnings);
+  for (const auto& [name, expected] : walked.values) {
+    SCOPED_TRACE(name);
+    const MetricValue& actual = summarized.values.at(name);
+    ASSERT_EQ(expected.kind, actual.kind);
+    EXPECT_EQ(expected.integer, actual.integer);
+    EXPECT_EQ(expected.text, actual.text);
+    if (name.starts_with("min") || name.starts_with("max")) {
+      EXPECT_EQ(std::bit_cast<uint64_t>(expected.number), std::bit_cast<uint64_t>(actual.number));
+    } else {
+      EXPECT_NEAR(expected.number, actual.number, std::abs(expected.number) * 1e-12);
+    }
+  }
+}
+
 } // namespace
 
 class AggregateExprTest : public LuxirTest {};
@@ -3024,4 +3089,76 @@ TEST_F(AggregateExprTest, dateUnitIsPartOfProducerIdentityAndSameUnitTreesAreUnc
       EXPECT_FALSE(differentOutput.sameState(millis->producers[0]));
     }
   }
+}
+
+TEST_F(AggregateExprTest, wholeSegmentMetricsUseColumnSummaries) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  std::mt19937_64 random(5);
+  std::lognormal_distribution<double> fares(2.5, 0.8);
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++) {
+      int doc = segment * 1500 + i;
+      double fare = i % 97 == 5 ? std::numeric_limits<double>::quiet_NaN() : fares(random);
+      Doc d = flatdoc("id", std::to_string(doc), "n_i", (int64_t)(random() % 2000001) - 1000000,
+          "t_dt", (int64_t)1700000000000 + (int64_t)(random() % 100000000), "x_d", fare,
+          "y_f", (float)fare);
+      if (i % 3 == 0) d = flatdoc("id", std::to_string(doc), "n_i", (int64_t)i, "s_i", (int64_t)(i * 7),
+          "t_dt", (int64_t)1700000000000 + i, "x_d", fare, "y_f", (float)fare);
+      docs.push_back(d);
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  // A segment without the fields, and one deleted doc in the second segment.
+  std::vector<Doc> bare;
+  for (int i = 0; i < 300; i++) bare.push_back(flatdoc("id", "bare" + std::to_string(i)));
+  helper.indexAll(bare, UpdateMessage::COMMIT);
+  ASSERT_TRUE(helper.deleteById("1503", UpdateMessage::COMMIT).success);
+
+  std::array<std::string, 5> fields{"n_i", "s_i", "t_dt", "x_d", "y_f"};
+  size_t producers = fields.size() * 4 - 1;
+  auto walked = runColumnMetrics(helper, fields, false);
+  auto summarized = runColumnMetrics(helper, fields, true);
+  expectSameMetrics(walked, summarized);
+  EXPECT_EQ(0u, walked.summarySegments);
+  // Only the first segment has the fields and no deletes.
+  EXPECT_EQ(producers, summarized.summarySegments);
+
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  walked = runColumnMetrics(helper, fields, false);
+  summarized = runColumnMetrics(helper, fields, true);
+  expectSameMetrics(walked, summarized);
+  EXPECT_EQ(producers, summarized.summarySegments);
+}
+
+TEST_F(AggregateExprTest, columnSummariesKeepFailureSemantics) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  double nan = std::numeric_limits<double>::quiet_NaN();
+  double inf = std::numeric_limits<double>::infinity();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 1200; i++) {
+    // +Inf fails sums and averages but is an extreme; zeros of both signs
+    // tie, and the walk keeps the first.
+    double x = i == 700 ? inf : i == 3 ? 0.0 : i == 4 ? -0.0 : (double)(i % 11) - 5;
+    docs.push_back(flatdoc("id", std::to_string(i), "x_d", x, "nan_d", nan,
+        "z_f", i % 2 ? 0.0f : -0.0f, "big_i", i % 2 ? INT64_MAX : INT64_MIN + 1));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  std::array<std::string, 4> fields{"x_d", "nan_d", "z_f", "big_i"};
+  auto walked = runColumnMetrics(helper, fields, false);
+  auto summarized = runColumnMetrics(helper, fields, true);
+  expectSameMetrics(walked, summarized);
+  EXPECT_EQ(fields.size() * 4, summarized.summarySegments);
+  EXPECT_FALSE(summarized.warnings.empty());
+  auto isNull = [&](const char* name) { return summarized.values.at(name).kind <= 1; };
+  EXPECT_TRUE(isNull("sum_x_d"));
+  EXPECT_TRUE(isNull("avg_x_d"));
+  EXPECT_EQ(inf, summarized.values.at("max_x_d").number);
+  for (const char* name : {"sum_nan_d", "avg_nan_d", "min_nan_d", "max_nan_d"}) EXPECT_TRUE(isNull(name));
+  EXPECT_TRUE(std::signbit(summarized.values.at("min_z_f").number));
+  EXPECT_TRUE(std::signbit(summarized.values.at("max_z_f").number));
 }

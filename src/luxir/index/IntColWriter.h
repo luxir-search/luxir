@@ -35,8 +35,11 @@ public:
     return FieldType::isNumericColumn(type) && !hasEndValueRanks;
   }
 
-  explicit IntColWriter(OutputStream& target, bool sketch = false)
-      : writer(target, true, true, sketch) {}
+  // sums must be numericLeafSumKind of the column's field type: readers
+  // derive the layout from it.
+  explicit IntColWriter(OutputStream& target, bool sketch = false,
+                        LeafSumKind sums = LeafSumKind::NONE)
+      : writer(target, true, true, sketch, sums) {}
 
   void addInt64(int64_t val) {
     writer.addInt64(val);

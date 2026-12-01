@@ -33,12 +33,14 @@ private:
   std::vector<NumBlockInfo> blockInfo;
   std::vector<NumBlockZone> blockZones;
   std::vector<NumBlockZone> leafZones;
+  std::vector<int64_t> leafSums;
   NumColumnFormat::ValueSketcher sketcher;
   std::vector<int64_t> values;
   std::vector<uint64_t> quotients;
   bool useGcd = true;
   bool zonesEnabled = true;
   bool sketchEnabled = false;
+  LeafSumKind sumKind = LeafSumKind::NONE;
 
   void addBlock(std::span<const int64_t> block) {
     NumColumnFormat::BlockPlan plan =
@@ -51,6 +53,14 @@ private:
     blockZones.push_back(plan.zone);
     leafZones.insert(leafZones.end(), plan.leafZones,
                      plan.leafZones + plan.leafCount);
+    if (sumKind != LeafSumKind::NONE) {
+      for (uint32_t leaf = 0; leaf < plan.leafCount; leaf++) {
+        size_t start = (size_t)leaf * NumColumnFormat::LEAF_ZONE_SIZE;
+        leafSums.push_back(NumColumnFormat::leafSum(sumKind,
+            block.subspan(start, std::min<size_t>(NumColumnFormat::LEAF_ZONE_SIZE, block.size() - start)),
+            plan.leafZones[leaf]));
+      }
+    }
     if (sketchEnabled) sketcher.add(block);
   }
 
@@ -65,12 +75,15 @@ public:
   // valued). Every other zone-bearing column (geo points, multi-valued
   // columns, a query-time OrdMap's internal columns) writes an empty one
   // and skips the sketcher: two tail-buffer passes per value and up to
-  // 512 KB while writing.
+  // 512 KB while writing. sums selects the per-leaf sums persisted after the
+  // leaf zones; readers derive the same kind from the field type.
   explicit NumColumnWriter(OutputStream& out, bool useGcd = true,
-                           bool writeZones = true, bool writeSketch = false)
+                           bool writeZones = true, bool writeSketch = false,
+                           LeafSumKind sums = LeafSumKind::NONE)
       : out(out), colStart(out.size()), useGcd(useGcd),
-        zonesEnabled(writeZones), sketchEnabled(writeSketch) {
+        zonesEnabled(writeZones), sketchEnabled(writeSketch), sumKind(sums) {
     assert(!writeSketch || writeZones);
+    assert(sums == LeafSumKind::NONE || writeZones);
     values.reserve(NumColumnFormat::BLOCK_SIZE);
     quotients.reserve(NumColumnFormat::BLOCK_SIZE);
   }
@@ -106,7 +119,8 @@ public:
         out.write(blockZones.data(), blockZones.size() * sizeof(NumBlockZone));
       }
       // Leaf zones directly follow the block zones (both 16-byte entries, so
-      // alignment is preserved), then the two leaf visit orders as uint32
+      // alignment is preserved), then the int64 leaf sums unless the kind is
+      // NONE (LeafSumKind), then the two leaf visit orders as uint32
       // leaf ids (NumColumnFormat::leafVisitOrder): by min ascending, then by
       // max descending, then the value sketch (NumColumnFormat::
       // ValueSketcher) as a uint32 count (0 for a column written without
@@ -117,6 +131,8 @@ public:
                == (nAdded + NumColumnFormat::LEAF_ZONE_SIZE - 1)
                    / NumColumnFormat::LEAF_ZONE_SIZE);
         out.write(leafZones.data(), leafZones.size() * sizeof(NumBlockZone));
+        assert(leafSums.size() == (sumKind == LeafSumKind::NONE ? 0 : leafZones.size()));
+        out.write(leafSums.data(), leafSums.size() * sizeof(int64_t));
         std::vector<uint32_t> order(leafZones.size());
         for (bool byMaxDescending : {false, true}) {
           NumColumnFormat::leafVisitOrder(leafZones, byMaxDescending, order);

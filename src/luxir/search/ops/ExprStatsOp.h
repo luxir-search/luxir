@@ -229,6 +229,18 @@ public:
       bool ordinals = root.type == ValueType::COLUMN_ONLY;
       if (ordinals ? bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr
                    : !bound.column) return;
+      // A null domain is every doc of a segment without deletes, so every
+      // stored value takes part: fold the column's leaf summary instead.
+      if (!ordinals && domain == nullptr && !disableColumnSummaryAggregatesForTests
+          && bound.column->leafMeta().hasLeafSums()
+          && binding.producer->resolved.state.accumulateColumnSummary != nullptr
+          && accumulator.addColumnSummary(binding.producerIndex,
+                 bound.column->summarizeLeaves(0, bound.column->numLeafZones()))) {
+        if (aggregateExecutionStatsForTests != nullptr) {
+          aggregateExecutionStatsForTests->summarySegments.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+      }
       int64_t numOrds = ordinals ? thisOp().fields[binding.producerIndex].ords->numOrds() : 0;
       size_t maxSetBytes = disableCardinalityOrdSetsForTests ? 0 : MAX_ORD_SET_BYTES;
       std::array<int64_t, BATCH_SIZE> values;

@@ -271,7 +271,7 @@ TEST(FieldRecordCodecTest, shortCachePage) {
     PostingsWriter writer(dir, 1, 1, 1);
     for (int i = 0; i < count; ++i) {
       auto output = writer.getOutputStream();
-      IntColWriter number(*output, false);
+      IntColWriter number(*output, false, LeafSumKind::INT);
       number.addInt64(i);
       auto written = IntColWriter::placeColumn(writer, std::move(output), number.finish());
       auto& field = writer.addField(ROOT, std::format("field{:02}", i));
@@ -590,7 +590,8 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   };
   separatePages();
   auto numberOut = writer.getOutputStream();
-  IntColWriter intWriter(*numberOut, !alternate);
+  IntColWriter intWriter(*numberOut, !alternate,
+                          alternate ? LeafSumKind::NONE : LeafSumKind::INT);
   auto numericValue = [&](int32_t doc) -> int64_t {
     return alternate ? geo::pack(10 * doc, -doc) : 10000 * doc + doc % 2;
   };
@@ -827,12 +828,13 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_EQ(*numInfo.numberColumn(), number.column);
   auto blocks = core.slice(n.blocks(), PartKind::COLUMN);
   auto indexBytes = core.slice(n.index(), PartKind::COLUMN_INDEX);
-  EXPECT_FALSE(NumColumnFormat::LeafMeta::decode(indexBytes.first(indexBytes.size() - 1), NUM_DOCS));
+  EXPECT_FALSE(NumColumnFormat::LeafMeta::decode(indexBytes.first(indexBytes.size() - 1), NUM_DOCS,
+                                                     numericLeafSumKind(numInfo.type)));
   EXPECT_FALSE(numInfo.ordColumn());
   EXPECT_FALSE(numInfo.bytesColumn());
   IntColReader currentNumbers(postings, numInfo);
   IntColReader::Iterator numberDocs(currentNumbers);
-  IntColReader numberAtSlice(blocks.data(), indexBytes, NUM_DOCS);
+  IntColReader numberAtSlice(blocks.data(), indexBytes, NUM_DOCS, numericLeafSumKind(numInfo.type));
   IntColReader::Iterator slicedNumbers(numberAtSlice);
   for (int32_t i = 0; i < NUM_DOCS; ++i) {
     ASSERT_EQ(i, slicedNumbers.next());
