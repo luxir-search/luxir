@@ -52,23 +52,29 @@ std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const luxir::api:
                                                  luxir::api::SchemaRequest_::Mode mode) {
   if (!shard->iw) throw ReadOnlyError("collection has no writer");
   return shard->iw->updateSchema([&](const Schema* current) {
-    if (mode == api::SchemaRequest_::Mode::SET) return Schema::fromProto(def, current);
-    // A replacement that does not name the source store keeps the current entry:
-    // dropping it would make the next merges discard every stored source, so that
-    // has to be said ("_source_": {"enabled": false}) rather than omitted.
-    if (!current || def.stored_resources.contains(Postings::SOURCE_RESOURCE)) return Schema::fromProto(def, nullptr);
+    bool replace = mode != api::SchemaRequest_::Mode::SET;
     std::pmr::monotonic_buffer_resource arena;
-    api::SchemaDef existing;
-    current->toProto(&existing, arena);
-    const api::StoredResourceDef* kept = existing.stored_resources.find(Postings::SOURCE_RESOURCE);
-    if (!kept) return Schema::fromProto(def, nullptr);
-    std::vector<std::pair<std::string_view, api::StoredResourceDef>> resources(def.stored_resources.begin(),
-                                                                               def.stored_resources.end());
-    resources.push_back({Postings::SOURCE_RESOURCE, *kept});
     api::SchemaDef replacement = def;
-    replacement.stored_resources = api::map_view<std::string_view, api::StoredResourceDef>(
-        std::span<const std::pair<std::string_view, api::StoredResourceDef>>(resources.data(), resources.size()));
-    return Schema::fromProto(replacement, nullptr);
+    std::vector<std::pair<std::string_view, api::StoredResourceDef>> resources;
+    // A replacement must explicitly disable the source store before merges may drop it.
+    if (replace && current && !def.stored_resources.contains(Postings::SOURCE_RESOURCE)) {
+      api::SchemaDef existing;
+      current->toProto(&existing, arena);
+      if (auto* kept = existing.stored_resources.find(Postings::SOURCE_RESOURCE)) {
+        resources.assign(def.stored_resources.begin(), def.stored_resources.end());
+        resources.emplace_back(Postings::SOURCE_RESOURCE, *kept);
+        replacement.stored_resources = api::map_view<std::string_view, api::StoredResourceDef>(
+            std::span<const std::pair<std::string_view, api::StoredResourceDef>>(resources));
+      }
+    }
+    auto schema = Schema::fromProto(replacement, replace ? nullptr : current);
+    // REPLACE_ALL rebuilds the schema from the request alone, so leaving out
+    // index_sort clears it: say so rather than silently changing merge order.
+    if (replace && current != nullptr && current->indexSort && !def.index_sort) {
+      schema->updateWarnings.emplace_back("index_sort_cleared",
+          "REPLACE_ALL without index_sort cleared the index sort; future merges keep arrival order");
+    }
+    return schema;
   });
 }
 

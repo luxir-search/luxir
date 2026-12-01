@@ -3,6 +3,7 @@
 
 #include "Schema.h"
 #include "luxir/reader/Space.h"
+#include "luxir/util/log.h"
 #include <algorithm>
 #include <memory_resource>
 #include "luxir/api/build.h"
@@ -1025,6 +1026,16 @@ SourceSettings SourceSettings::resolve(const api::StoredResourceDef& def) {
   return out;
 }
 
+std::span<const api::Warning> Schema::responseWarnings(std::pmr::memory_resource& arena) const {
+  std::span<const api::Warning> out;
+  auto* warnings = api::build::allocArray(out, updateWarnings.size(), arena);
+  for (size_t i = 0; i < updateWarnings.size(); i++) {
+    warnings[i].code = api::build::arenaStr(arena, updateWarnings[i].first);
+    warnings[i].message = api::build::arenaStr(arena, updateWarnings[i].second);
+  }
+  return out;
+}
+
 std::shared_ptr<Schema> Schema::fromProto(const luxir::api::SchemaDef& def, const Schema* base) {
   return compile(def, base, InvalidStopWords::REJECT);
 }
@@ -1150,6 +1161,17 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       (e.isTemplate ? templatePairs : fieldPairs).push_back({e.name, &e.def});
     }
     luxir::api::SchemaDef src;
+    // A SET without index_sort keeps the base setting; one without keys clears it.
+    auto indexSort = def.index_sort ? def.index_sort : baseSrc.index_sort;
+    if (indexSort && !indexSort->keys.empty()) {
+      src.index_sort = indexSort;
+      auto spec = std::make_shared<IndexSortSpec>();
+      for (const auto& key : indexSort->keys) {
+        spec->keys.push_back({std::string(key.field), (IndexSortKey::Order)key.order,
+                              key.missing == api::SchemaDef::IndexSort::Missing::FIRST});
+      }
+      schema->indexSort = std::move(spec);
+    }
     src.fields = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
       std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(fieldPairs.data(), fieldPairs.size()));
     src.templates = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
@@ -1275,6 +1297,61 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       for (const auto& [label, ft] : logical->variants) schema->fieldTypeMap.emplace(ft->name(), ft);
     }
     schema->logicalFields.emplace(e.name, std::move(logical));
+  }
+
+  if (schema->indexSort) {
+    // Why the setting is invalid, or nothing.
+    auto invalidIndexSort = [&]() -> std::string {
+      const auto& keys = schema->indexSort->keys;
+      if (keys.size() > IndexSortSpec::MAX_KEYS) {
+        return "index_sort takes at most " + std::to_string(IndexSortSpec::MAX_KEYS) + " keys";
+      }
+      for (size_t i = 0; i < keys.size(); i++) {
+        const auto& key = keys[i];
+        if (key.field.empty()) return "index_sort key " + std::to_string(i) + " names no field";
+        for (size_t j = 0; j < i; j++) {
+          if (keys[j].field == key.field) return "index_sort names field '" + key.field + "' twice";
+        }
+        if (key.order != IndexSortKey::Order::ASC && key.order != IndexSortKey::Order::DESC
+            && key.order != IndexSortKey::Order::HILBERT) {
+          return "index_sort order must be asc, desc or hilbert, not " + std::to_string((int)key.order);
+        }
+        auto* ft = schema->findPhysical(key.field);
+        if (ft == nullptr) return "index_sort field is not defined by a field or template: " + key.field;
+        auto type = (*ft)->type();
+        if (key.order == IndexSortKey::Order::HILBERT) {
+          if (type != FieldType::GEO_POINT || !(*ft)->hasColumn()) {
+            return "index_sort order hilbert needs a geo_point field with a column: " + key.field;
+          }
+          if (i + 1 != keys.size()) return "index_sort order hilbert is only allowed on the last key: " + key.field;
+        } else if (!(FieldType::isNumericColumn(type) && (*ft)->hasColumn())) {
+          return "index_sort field must be a numeric, date or boolean field with a column"
+                 " (or a geo_point with order hilbert): " + key.field;
+        }
+      }
+      // A reorder moves root docs only; child rows would have to follow
+      // their owners as blocks. Declared nested fields are refused. A nested
+      // template alone is not: only a segment that holds child rows keeps
+      // arrival order (and is not recorded as sorted).
+      bool nested = std::ranges::any_of(schema->fieldTypeMap, [](const auto& e) {
+        return e.second->type() == FieldType::NESTED && !e.second->isAbstract();
+      });
+      if (nested) return "index_sort is not supported on a schema with nested fields";
+      return {};
+    };
+    if (std::string error = invalidIndexSort(); !error.empty()) {
+      if (invalidStopWords == InvalidStopWords::REJECT) throw SchemaError(error);
+      // A persisted schema must still load when its sort no longer resolves:
+      // merges go back to arrival order, and the setting leaves the authored
+      // source too, so the next SET does not trip over it.
+      LOG_WARN("Clearing the stored index_sort: {}", error);
+      schema->indexSort.reset();
+      std::pmr::monotonic_buffer_resource arena;
+      luxir::api::SchemaDef src;
+      parseSchemaDef(schema->sourceDef_, src, arena);
+      src.index_sort.reset();
+      schema->sourceDef_ = serializeSchemaDef(src);
+    }
   }
 
   // Stored-fields resources share the field registry (a segment registers

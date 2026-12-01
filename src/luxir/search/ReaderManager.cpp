@@ -220,6 +220,7 @@ ReaderManager::Stats ReaderManager::stats(bool includeSegments, bool includeFile
     result.maxUpdateVersion = seg.max_version;
     result.firstCommitTime = seg.commit_time;
     result.schemaGen = seg.schema.version.generation();
+    result.indexSort = describe(indexSortFromManifest(seg.index_sort));
     result.maxDoc = seg.max_doc;
     result.liveDocs = seg.live_docs;
     result.committed = true;

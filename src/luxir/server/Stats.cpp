@@ -310,6 +310,7 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     out.live_docs = in.liveDocs;
     out.deleted_docs = in.maxDoc - in.liveDocs;
     out.schema_gen = in.schemaGen;
+    out.index_sort = api::build::arenaStr(resource, in.indexSort);
     out.committed = in.committed;
     if constexpr (requires { in.merging; }) {
       out.merging = in.merging;

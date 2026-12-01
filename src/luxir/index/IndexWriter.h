@@ -96,6 +96,13 @@ public:
     // Oldest input schema binding; merging does not backfill fields.
     SchemaBinding schema;
 
+    // The index sort the segment's docs are in (SegmentInfo.index_sort); null
+    // when they are in no recorded order. Set before the segment is registered.
+    IndexSortPtr sort;
+    // The index sort a sort pass already tried to give this segment without
+    // getting there; it is not tried again. Protected by indexMutex.
+    IndexSortPtr sortPassTried;
+
     // info about the min and max versions of documents in this segment, derived from the update message sequence number.
     // this can help us determine if we can skip applying deletes to this segment from another segment.
     uint64_t minVersion = 0;
@@ -443,6 +450,11 @@ public:
                                       // commit watermark covers it, so a FAILED
                                       // commit leaves the deadline to retry
   DeadlineScheduler::Slot autoCommitSlot{[this] { autoCommitTimerFired(); }};
+  // Sort passes wait for ingest to go quiet: the time of the last flush, and
+  // the timer that asks for a pass once sortPassIdleMs have gone by since.
+  // Protected by indexMutex.
+  DeadlineScheduler::Clock::time_point lastFlush{};
+  DeadlineScheduler::Slot sortPassSlot{[this] { sortPassTimerFired(); }};
 
   // TBB flow graph nodes for processing updates.
   using UpdateMessageFunc = tbb::flow::function_node<UpdateMessage*, UpdateMessage*>;
@@ -757,12 +769,24 @@ private:
   struct PolicyMergeSelection {
     std::vector<SegInfo*> segments;
     MergeSourceSet sources;
+    bool sortPass = false;  // one segment, rewritten in the schema's index sort order
   };
   // Asks the policy over segments in segId order and returns the first spec
   // with at least two usable sources after trimming. A stalled source set
   // becomes eligible when a source leaves the live set or changes liveGen.
   // Caller must hold indexMutex.
   PolicyMergeSelection _selectPolicyMergeLocked();
+  // Whether the segment's docs are not in the schema's index sort order and
+  // no sort pass has tried that order on it. Caller must hold indexMutex.
+  bool _wantsSortPassLocked(const SegInfo& seg, const Schema& schema) const;
+  // A sort pass: the largest live segment that is not in the schema's index
+  // sort order, to be rewritten alone as a single-source merge. Chosen only
+  // when the policy has no merge to run and no segment has been flushed for
+  // sortPassIdleMs, so a segment an ordinary merge is about to absorb is not
+  // written twice; until then the timer below asks again. Each segment gets
+  // one pass per order. Caller must hold indexMutex.
+  PolicyMergeSelection _selectSortPassLocked();
+  void sortPassTimerFired();
   // Submits the first runnable policy merge when none is outstanding and no
   // force merge is pending. Adds waiter holds before graph admission and rolls
   // them back if admission fails. publishOnDrain carries an earlier merge's
@@ -813,6 +837,18 @@ private:
   std::shared_ptr<SegmentCore> cacheSegmentCore(SegInfo& seg);
   // Also fills the ID dictionary stats if needed.
   std::shared_ptr<SegmentCore> getSegmentCore(SegInfo& seg);
+  // Merge source order: segId, or the per-source minimum (ascending) or
+  // maximum (descending) of the schema's index sort field (sources without
+  // values last, ties by segId).
+  void sortMergeSources(std::vector<SegInfo*>& segs, const Schema& schema);
+public:
+  // How long after the last flush a sort pass may start; negative disables
+  // sort passes. Non-const so tests can run or hold them.
+  static inline std::atomic<int64_t> sortPassIdleMs{5000};
+private:
+  // The schema's index sort when the flushed segment's arrival order already
+  // satisfies it, else null.
+  IndexSortPtr flushedIndexSort(SegInfo& seg, const Schema& schema);
   void seedActiveVectorOverlayNamesFromManifestLocked();
   void activateVectorOverlayNames(std::span<const std::string> names);
   // Builds outstanding active names and matches new in-flight selectors on the

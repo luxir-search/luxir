@@ -22,6 +22,7 @@
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/reader/RankLiveBitmap.h"
 #include "luxir/reader/SourceReader.h"
+#include "luxir/schema/IndexSort.h"
 #include "luxir/util/screaming.h"
 #include "luxir/util/Once.h"
 #include "luxir/util/SharedLazyCell.h"
@@ -250,6 +251,7 @@ public:
       uint64_t commit_time;     // first time this segment was committed as part of the index
       int32_t  max_doc;         // Number of documents in this segment, deleted ones included
       int32_t  live_docs;       // Number of live documents in this segment
+      IndexSortPtr sort{};      // the index sort its documents are in; null for none
     };
 
     const SegmentInfo segInfo;    // metadata read from the index info file about the segment

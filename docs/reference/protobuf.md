@@ -188,6 +188,8 @@ defaults and constraints are described in the comments and guides.
 - [`RowSpaceStats`](#message-luxir.rowspacestats)
 - [`RrfFusion`](#message-luxir.rrffusion)
 - [`SchemaDef`](#message-luxir.schemadef)
+- [`SchemaDef.IndexSort`](#message-luxir.schemadef.indexsort)
+- [`SchemaDef.IndexSort.Key`](#message-luxir.schemadef.indexsort.key)
 - [`SchemaRequest`](#message-luxir.schemarequest)
 - [`SchemaResponse`](#message-luxir.schemaresponse)
 - [`ScrubStats`](#message-luxir.scrubstats)
@@ -2270,8 +2272,33 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 |---|---|---|---|---|
 | <a id="field-luxir.schemadef.fields"></a>[`fields`](#field-luxir.schemadef.fields) | 1 | map&lt;`string`, [`FieldDef`](#message-luxir.fielddef)&gt; | map | Concrete fields, keyed by field name. Exact-name lookup consults only this map. The reserved "id" and "\_version\_" fields are always materialized: a REPLACE\_ALL that omits them gets the defaults; redefining them incompatibly, or defining a second ID-class field, is an error. \_version\_ is fixed and retrieval-only: it returns the update version of the request that indexed each document, including allow\_dups and documents without an ID. |
 | <a id="field-luxir.schemadef.templates"></a>[`templates`](#field-luxir.schemadef.templates) | 2 | map&lt;`string`, [`FieldDef`](#message-luxir.fielddef)&gt; | map | Abstract definitions, keyed by template name. Never directly usable as a doc field; suffix matching ("title\_w" -&gt; "\_w") consults only this map, and any field/template may name one as parent. A name in both maps is an error. |
+| <a id="field-luxir.schemadef.index_sort"></a>[`index_sort`](#field-luxir.schemadef.index_sort) | 3 | [`SchemaDef.IndexSort`](#message-luxir.schemadef.indexsort) | singular | The order segments keep their documents in. Absent in a SET request keeps the current setting; present without keys clears it. Changes affect future merges only. Not allowed on a schema with nested fields. |
 | <a id="field-luxir.schemadef.stored_resources"></a>[`stored_resources`](#field-luxir.schemadef.stored_resources) | 4 | map&lt;`string`, [`StoredResourceDef`](#message-luxir.storedresourcedef)&gt; | map | Stored-field groups, keyed by the name fields use as stored\_resource. A name is '\_', ASCII letters, digits, or underscores, and a closing '\_' (for example "\_stored\_body\_"), so it never matches a field or suffix template. A field may name only an entry here or the default "\_stored\_", which uses the defaults without one. mode=set replaces the named entries and keeps the others. The reserved "\_source\_" entry is the document source store; mode=replace\_all keeps the current one unless the replacement names it. |
 | <a id="field-luxir.schemadef.merge_policy"></a>[`merge_policy`](#field-luxir.schemadef.merge_policy) | 6 | [`MergePolicyDef`](#message-luxir.mergepolicydef) | singular | Selects a registered merge policy and its params. The default is "log" with the node's --indexing.merge-factor. A request that supplies an unknown policy or invalid param fails. A mode=set update that omits merge\_policy keeps it without re-checking it. Stored schemas with invalid policies load with a warning and use the default policy. Changes apply to subsequent merge decisions. |
+
+<a id="message-luxir.schemadef.indexsort"></a>
+
+### luxir.SchemaDef.IndexSort
+
+A merge writes its documents sorted by these keys, first key most significant: postings, columns, stored fields, norms and points all follow the new doc ids, so a merged segment is exactly sorted, and the manifest records that. Ties keep merge source order. A flushed segment keeps arrival order and is recorded as sorted only when that order already satisfies the keys; the writer sorts the others in the background, one segment at a time, when no ordinary merge is about to take them.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.schemadef.indexsort.keys"></a>[`keys`](#field-luxir.schemadef.indexsort.keys) | 1 | [`SchemaDef.IndexSort.Key`](#message-luxir.schemadef.indexsort.key) | repeated | at most 4 |
+
+<a id="message-luxir.schemadef.indexsort.key"></a>
+
+### luxir.SchemaDef.IndexSort.Key
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.schemadef.indexsort.key.field"></a>[`field`](#field-luxir.schemadef.indexsort.key.field) | 1 | `string` | singular | A concrete field or template instance with a column: an int, date, float, double, decimal or boolean field for ASC and DESC, a geo\_point field for HILBERT. |
+| <a id="field-luxir.schemadef.indexsort.key.order"></a>[`order`](#field-luxir.schemadef.indexsort.key.order) | 2 | [`SchemaDef.IndexSort.Order`](#enum-luxir.schemadef.indexsort.order) | singular | unset selects ASC |
+| <a id="field-luxir.schemadef.indexsort.key.missing"></a>[`missing`](#field-luxir.schemadef.indexsort.key.missing) | 3 | [`SchemaDef.IndexSort.Missing`](#enum-luxir.schemadef.indexsort.missing) | singular | unset selects LAST |
 
 <a id="message-luxir.schemarequest"></a>
 
@@ -2299,6 +2326,7 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 | <a id="field-luxir.schemaresponse.commit"></a>[`commit`](#field-luxir.schemaresponse.commit) | 2 | `string` | singular | exact snapshot published by a schema update |
 | <a id="field-luxir.schemaresponse.schema"></a>[`schema`](#field-luxir.schemaresponse.schema) | 1 | [`SchemaDef`](#message-luxir.schemadef) | singular | the resulting schema after the operation |
 | <a id="field-luxir.schemaresponse.replicas"></a>[`replicas`](#field-luxir.schemaresponse.replicas) | 3 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
+| <a id="field-luxir.schemaresponse.warnings"></a>[`warnings`](#field-luxir.schemaresponse.warnings) | 4 | [`Warning`](#message-luxir.warning) | repeated | Settings a schema update dropped without naming them, e.g. "index\_sort\_cleared" when a REPLACE\_ALL omits the current index\_sort. |
 
 <a id="message-luxir.scrubstats"></a>
 
@@ -2427,6 +2455,7 @@ Ids and generations that appear in filenames are reported in their filesystem sp
 | <a id="field-luxir.segmentstats.overlays"></a>[`overlays`](#field-luxir.segmentstats.overlays) | 13 | [`AuxStats`](#message-luxir.auxstats) | repeated |  |
 | <a id="field-luxir.segmentstats.bytes"></a>[`bytes`](#field-luxir.segmentstats.bytes) | 14 | `uint64` | singular |  |
 | <a id="field-luxir.segmentstats.spaces"></a>[`spaces`](#field-luxir.segmentstats.spaces) | 15 | [`RowSpaceStats`](#message-luxir.rowspacestats) | repeated | non-root spaces; bytes already included in the segment |
+| <a id="field-luxir.segmentstats.index_sort"></a>[`index_sort`](#field-luxir.segmentstats.index_sort) | 17 | `string` | singular | The index sort the segment's documents are in, as "field\[:desc\|:hilbert\] \[:missing\_first\]" per key joined by commas; empty when they are in no recorded order (a flushed segment not yet merged or sorted). |
 
 <a id="message-luxir.servicestats"></a>
 
@@ -2971,6 +3000,8 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`ReplicationCollectionStatus.State`](#enum-luxir.replicationcollectionstatus.state)
 - [`RequestFlagBit`](#enum-luxir.requestflagbit)
 - [`ResponseFormat`](#enum-luxir.responseformat)
+- [`SchemaDef.IndexSort.Missing`](#enum-luxir.schemadef.indexsort.missing)
+- [`SchemaDef.IndexSort.Order`](#enum-luxir.schemadef.indexsort.order)
 - [`SchemaRequest.Mode`](#enum-luxir.schemarequest.mode)
 - [`SelectionMode`](#enum-luxir.selectionmode)
 - [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir)
@@ -3259,6 +3290,31 @@ Bit positions in the packed request option word, not masks. The two date bits fo
 |---|---|---|
 | <a id="value-luxir.responseformat.envelope"></a>[`ENVELOPE`](#value-luxir.responseformat.envelope) | 0 |  |
 | <a id="value-luxir.responseformat.docs"></a>[`DOCS`](#value-luxir.responseformat.docs) | 1 |  |
+
+<a id="enum-luxir.schemadef.indexsort.missing"></a>
+
+### luxir.SchemaDef.IndexSort.Missing
+
+Where documents without a value for the key go. A multi-valued document sorts by its minimum value under ASC, its maximum under DESC and its minimum Hilbert key under HILBERT.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.schemadef.indexsort.missing.last"></a>[`LAST`](#value-luxir.schemadef.indexsort.missing.last) | 0 |  |
+| <a id="value-luxir.schemadef.indexsort.missing.first"></a>[`FIRST`](#value-luxir.schemadef.indexsort.missing.first) | 1 |  |
+
+<a id="enum-luxir.schemadef.indexsort.order"></a>
+
+### luxir.SchemaDef.IndexSort.Order
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.schemadef.indexsort.order.asc"></a>[`ASC`](#value-luxir.schemadef.indexsort.order.asc) | 0 |  |
+| <a id="value-luxir.schemadef.indexsort.order.desc"></a>[`DESC`](#value-luxir.schemadef.indexsort.order.desc) | 1 |  |
+| <a id="value-luxir.schemadef.indexsort.order.hilbert"></a>[`HILBERT`](#value-luxir.schemadef.indexsort.order.hilbert) | 2 | The 64-bit Hilbert curve key of the encoded longitude and latitude, so spatially close points get close doc ids: geo leaves and column zones cover small areas. Only the last key may use it. |
 
 <a id="enum-luxir.schemarequest.mode"></a>
 

@@ -1415,6 +1415,92 @@ TEST_F(SchemaTest, longTermsRequiresEligibleTypeAndKnownPolicy) {
   EXPECT_NO_THROW(schemaJson(R"({"fields":{"body":{"type":"text","index":"none","long_terms":"reject"}}})"));
 }
 
+TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
+  auto s = schemaJson(R"({"templates":{"_i":"int"},"fields":{"ts":"date","name":"string","price":"float",
+    "body":"text","loc":"geo_point","vec":{"type":"vector","dims":2}},
+    "index_sort":{"keys":[{"field":"ts"}]}})");
+  EXPECT_EQ("ts", describe(s->indexSort));
+  auto json = authoredJson(*s);
+  EXPECT_NE(std::string::npos, json.find(R"("index_sort":{"keys":[{"field":"ts"}]})"));
+  EXPECT_EQ(s->sourceDef_, schemaJson(json)->sourceDef_);
+  std::pmr::monotonic_buffer_resource arena;
+  EXPECT_EQ("ts", describe(Schema::fromStored(s->storedInfo(arena), s->binding)->indexSort));
+
+  // Several keys with orders and missing modes round-trip.
+  auto multi = schemaJson(R"({"index_sort":{"keys":[{"field":"n_i","missing":"first"},
+    {"field":"ts","order":"desc"},{"field":"price"},{"field":"loc","order":"hilbert"}]}})", s.get());
+  EXPECT_EQ("n_i:missing_first,ts:desc,price,loc:hilbert", describe(multi->indexSort));
+  EXPECT_EQ(describe(multi->indexSort),
+            describe(Schema::fromStored(multi->storedInfo(arena), multi->binding)->indexSort));
+  EXPECT_NE(std::string::npos, authoredJson(*multi).find(R"("order":"desc")")) << authoredJson(*multi);
+
+  // A SET without index_sort keeps it, a template instance is accepted, and
+  // one without keys clears it.
+  EXPECT_EQ("ts", describe(schemaJson(R"({"fields":{"n":"int"}})", s.get())->indexSort));
+  EXPECT_EQ("n_i", describe(schemaJson(R"({"index_sort":{"keys":[{"field":"n_i"}]}})", s.get())->indexSort));
+  auto cleared = schemaJson(R"({"index_sort":{}})", s.get());
+  EXPECT_EQ(nullptr, cleared->indexSort);
+  EXPECT_EQ(std::string::npos, authoredJson(*cleared).find("index_sort"));
+  EXPECT_EQ(nullptr, schemaJson(R"({"fields":{"n":"int"}})", cleared.get())->indexSort);
+
+  for (auto keys : {R"({"field":"missing"})", R"({"field":"_i"})", R"({"field":"body"})", R"({"field":"vec"})", R"({"field":"name"})",
+                    R"({"field":"loc"})", R"({"field":"ts","order":"hilbert"})", R"({"field":""})",
+                    R"({"field":"ts"},{"field":"ts","order":"desc"})",
+                    R"({"field":"loc","order":"hilbert"},{"field":"ts"})",
+                    R"({"field":"ts"},{"field":"k_i"},{"field":"price"},{"field":"n_i"},{"field":"m_i"})"}) {
+    SCOPED_TRACE(keys);
+    EXPECT_THROW(schemaJson(std::string(R"({"index_sort":{"keys":[)") + keys + "]}}", s.get()), SchemaError);
+  }
+  // Retyping the sort field away from a sortable column must also clear or
+  // move the index sort; int <-> date stays valid.
+  EXPECT_THROW(schemaJson(R"({"fields":{"ts":"text"}})", s.get()), SchemaError);
+  EXPECT_THROW(schemaJson(R"({"fields":{"ts":{"type":"date","column":false}}})", s.get()), SchemaError);
+  EXPECT_EQ("ts", describe(schemaJson(R"({"fields":{"ts":"int"}})", s.get())->indexSort));
+  // Nested row spaces do not reorder, so the two settings exclude each other.
+  EXPECT_THROW(schemaJson(R"({"fields":{"items":{"type":"nested"}}})", s.get()), SchemaError);
+  EXPECT_NO_THROW(schemaJson(R"({"templates":{"_kids":{"type":"nested"}}})", s.get()));
+  // REPLACE_ALL compiles without a base, so an omitted index_sort is cleared.
+  EXPECT_EQ(nullptr, schemaJson(R"({"fields":{"ts":"date"}})")->indexSort);
+}
+
+TEST_F(SchemaTest, indexSortSurvivesRestart) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  LuxirNode node(config);
+  CollectionHelper ch(node);
+  SchemaBuilder b;
+  b.indexSort("ts_dt");
+  b.set(ch.collection());
+  ch.index(flatdoc("id", "1", "ts_dt", (int64_t)1000));
+  ch.commit();
+
+  ch.getIndexWriter()->close();
+  CommitSnapshotRegistry reopenedSnapshots(*ch.collection().getShard()->getDirectory());
+  IndexWriter reopened(reopenedSnapshots);
+  EXPECT_EQ("ts_dt", describe(reopened.getSchema()->indexSort));
+}
+
+// REPLACE_ALL rebuilds the schema from the request: leaving index_sort out
+// clears it, and the update's response carries a warning saying so.
+TEST_F(SchemaTest, replaceAllWithoutIndexSortWarns) {
+  CollectionHelper ch("schema_replace_sort");
+  ch.clear();
+  auto replace = [&](std::string_view json) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef def;
+    EXPECT_TRUE(api::read_json(def, json, arena));
+    auto snapshot = ch.collection().updateSchema(def, api::SchemaRequest_::Mode::REPLACE_ALL);
+    std::vector<std::string> codes;
+    for (const auto& warning : snapshot->schema->responseWarnings(arena)) codes.emplace_back(warning.code);
+    return codes;
+  };
+  EXPECT_TRUE(replace(R"({"fields":{"ts":"int"},"index_sort":{"keys":[{"field":"ts"}]}})").empty());
+  EXPECT_TRUE(replace(R"({"fields":{"ts":"int"},"index_sort":{"keys":[{"field":"ts"}]}})").empty());
+  EXPECT_EQ((std::vector<std::string>{"index_sort_cleared"}), replace(R"({"fields":{"ts":"int"}})"));
+  EXPECT_EQ(nullptr, ch.collection().getSchema()->indexSort);
+  EXPECT_TRUE(replace(R"({"fields":{"ts":"int"}})").empty());  // nothing left to clear
+}
+
 static const StoredFieldType& storedType(const Schema& s, std::string_view name) {
   auto* type = dynamic_cast<const StoredFieldType*>(s.getFieldTypePtr(name));
   if (!type) throw std::runtime_error("no stored resource " + std::string(name));

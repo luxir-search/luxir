@@ -178,6 +178,16 @@ locations, browse `src/luxir/<area>/`.
      serves range endpoints. The int64 coordinate codec splits wide residuals
      into low/high FOR streams. `SegmentMerger` carries 1-D points forward by
      run-merging and rebuilds 2-D BKDs from the merged column.
+   - `SegmentMerger` reorder: a producer (`indexSortOrder` for a schema
+     `index_sort`, reading keys through `IndexSortKeyCursor`) returns the
+     merged root doc order (`newToOld`); `applyOrder` keeps the concatenating
+     merge for an identity order, else builds absolute per-source remaps, and
+     every per-doc writer emits in that order through its `reorder` path.
+     The output's order is recorded in the manifest (`SegInfo::sort`).
+     `IndexWriter::flushedIndexSort` records a flushed segment whose arrival
+     order already satisfies the schema, and `_selectSortPassLocked` picks
+     one unsorted segment to rewrite alone when ingest is idle and the
+     policy has no merge.
 
 6. **Vector Search** (`src/luxir/index/`, `src/luxir/reader/`)
    - `VectorReader`: reads column-stored vectors in the segment's `VectorEncoding`
