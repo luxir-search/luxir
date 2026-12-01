@@ -1561,13 +1561,16 @@ TEST_F(FacetTest, zoneRangeFacetMatchesDocWalk) {
     }
     return list;
   };
+  // Column metrics fold into the count pass unless forced onto bucket
+  // domains, whose zone construction is then under test.
   auto check = [&](std::string_view filter, std::span<const Spec> list) {
+    bool domains = forcedFacetSubOpInline == FacetSubOpInlineMode::SORT_KEY_ONLY;
     Outcome zones = run(filter, true, list);
     Outcome walk = run(filter, false, list);
     EXPECT_TRUE(zones.ok) << zones.error;
     EXPECT_TRUE(walk.ok) << walk.error;
     EXPECT_GT(zones.zoneRuns, 0);
-    EXPECT_GT(zones.domainRuns, 0);
+    EXPECT_EQ(domains, zones.domainRuns > 0);
     EXPECT_EQ(0, walk.zoneRuns);
     EXPECT_EQ(0, walk.domainRuns);
     ASSERT_EQ(zones.results.size(), walk.results.size());
@@ -1583,11 +1586,17 @@ TEST_F(FacetTest, zoneRangeFacetMatchesDocWalk) {
   // their zone runs are counted apart.
   SkipStatsScope stats;
   SearchOverridesGuard overrides(IntFacetRangeReq::disableZoneRangeFacetForTests,
-                                 forcedRangeFacetBucketDomainByteBudget);
+                                 forcedRangeFacetBucketDomainByteBudget,
+                                 forcedFacetSubOpInline);
   const std::vector<Spec> explicitSpecs = pick(0), subSpecs = pick(SUB),
                           dataSpecs = pick(DATA);
-  for (std::string_view filter : {"", "third", "rare"}) {
-    SCOPED_TRACE(std::format("filter '{}'", filter));
+  using Mode = FacetSubOpInlineMode;
+  const std::array<std::pair<std::string_view, Mode>, 6> rounds{{
+      {"", Mode::SORT_KEY_ONLY}, {"third", Mode::SORT_KEY_ONLY}, {"rare", Mode::SORT_KEY_ONLY},
+      {"", Mode::AUTO}, {"third", Mode::AUTO}, {"rare", Mode::AUTO}}};
+  for (auto [filter, mode] : rounds) {
+    SCOPED_TRACE(std::format("filter '{}' fused {}", filter, mode == Mode::AUTO));
+    forcedFacetSubOpInline = mode;
     {
       SCOPED_TRACE("explicit");
       check(filter, explicitSpecs);
