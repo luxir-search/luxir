@@ -270,7 +270,10 @@ POST /collections/books/_update
 
 Operations apply in order. A path names a value by dotted object keys
 (`meta.color`); it never descends into arrays, and it cannot name `id` or a
-reserved `_name_` field.
+reserved `_name_` field. A path splits at every dot and has no escape, so it
+cannot name a key that itself contains a dot: `set` of `meta.size` writes
+`{"meta":{"size":...}}` beside an existing `"meta.size"` key. Change such a
+key with `merge` (`{"op":"merge","value":{"meta.size":3}}`) or `replace`.
 
 | Op | Effect |
 | --- | --- |
@@ -343,7 +346,10 @@ whose source was narrowed by includes/excludes or renamed by a `field_map`,
 or that was indexed before the store was enabled, cannot be patched (its
 patch is an `error`). A patched document is indexed under the schema current
 when it is patched, and date math such as `now` in its source is evaluated
-again. Patches are not accepted in an NDJSON stream; send them in a JSON
+again. So a document whose stored values no longer fit the schema (a field's
+type changed since it was indexed, say) cannot be patched until it is
+overwritten: each patch of it is an `error` naming the value, and the
+document stays as it was. Patches are not accepted in an NDJSON stream; send them in a JSON
 update. Like any update, if the commit that publishes the patched documents
 fails, the request reports an error but those documents may still be
 published by a later commit.

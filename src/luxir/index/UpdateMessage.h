@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include "luxir/api/luxir_types.hpp"
 #include "CommitSnapshot.h"
 #include "Inverter.h"
@@ -121,6 +122,22 @@ public:
     std::vector<uint32_t> patchIndexes;  // the patches that produced it
   };
   std::vector<PatchedDoc> patchedDocs;
+  // An id's patches resolved before the commit, against the published
+  // documents (IndexWriter::speculatePatches). The commit adopts them when it
+  // finds the same base document, so the resolving commit does not fetch,
+  // parse or patch it again.
+  struct PatchSpeculation {
+    bool hasBase = false;
+    uint64_t birth = 0;    // the base document's birth
+    uint64_t version = 0;  // its version: the birth, or the source-only patch that replaced its record
+    std::vector<PatchOutcome> outcomes;  // one per patch of the id, in request order
+    bool changed = false;
+    bool sourceOnly = false;  // the change is to source-only fields only
+    std::string recordId;     // the base record's id, for a source-only change
+    PatchedDoc patched;
+  };
+  boost::unordered_flat_map<std::string, PatchSpeculation> patchSpeculations;
+  std::shared_ptr<Schema> patchSpeculationSchema;  // the schema it judged source-only changes by
   int64_t dateMathNowMillis = 0;  // request clock for date math in patched documents
   bool patchPinned = false;       // IndexWriter::pinPatches holds delete retirement for it
 

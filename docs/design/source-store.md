@@ -244,6 +244,19 @@ request's own commit, which has applied every earlier update:
    on, so its delete watermark retires the base like any overwrite. The
    follow-up's commit publishes them and completes the request.
 
+Commits are serial, so steps 1 and 2 run first where the request is handled,
+beside other requests, against the published reader
+(`IndexWriter::speculatePatches`): it finds each id's base there, fetches and
+patches it, and keeps the outcomes with the base's birth and version (a
+source-only patch, below, replaces the record and its version but not the
+birth). It also decides there whether the change is source-only. The commit still
+finds every base itself (an id filter and a term seek per segment, no record
+fetch), and takes the speculation only when it finds the same base; when a
+write the published reader did not hold changed the id, or a newer unpublished
+patch result is the base, it fetches and applies as above. Concurrent patch
+requests therefore scale like overwrites instead of queueing behind one
+another's fetches.
+
 Between the request's admission and that publication, the request's version
 pins delete retirement: the delete frontier and every commit's retirement stop
 below it. A newer overwrite or delete of a patched id, committed before the
