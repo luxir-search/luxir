@@ -22,6 +22,7 @@ struct CachedTermInfo;
 class TermReadResolver {
   friend class TermFactsCache;
   class Driver;
+  class Probe;
 
   static void bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);

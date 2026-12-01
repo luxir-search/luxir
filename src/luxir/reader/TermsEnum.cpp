@@ -3,6 +3,7 @@
 
 #include "TermsEnum.h"
 
+#include <new>
 #include <stdexcept>
 #include "luxir/util/luxir_util.h"
 
@@ -75,8 +76,8 @@ void TermsEnum::postingsFacts(PostingsFacts& result) {
   }
   result.docs = docs;
   result.positions = positions;
-  result.state = {};
-  capturePostings<false>(result.state);
+  // Construct the by-value capture directly in the retained state.
+  new (&result.state) PostingsState(capturePostings<false>());
 }
 
 void TermsEnum::PostingsFacts::bindDocs(ReadView view) {

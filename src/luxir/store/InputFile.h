@@ -30,7 +30,10 @@ class InputFile {
     }
     return {imageBase + offset, (size_t)length};
   }
-  uint64_t imageSize() const;
+  uint64_t imageSize() const {
+    if (!directImage && !imageCore) throw std::logic_error("InputFile has no image");
+    return imageBytes;
+  }
 protected:
   InputFile() = default;
   InputFile(const char* base, uint64_t bytes);
@@ -48,6 +51,9 @@ public:
 
   virtual size_t size() { return (size_t)imageBytes; }
 };
+
+inline ReadPart::ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind)
+    : input(&file), bounds(file.imageSize(), offset, length), partKind(kind) {}
 
 class RAMInputFile : public InputFile {
   std::shared_ptr<const char[]> data;

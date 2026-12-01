@@ -118,7 +118,7 @@ ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKin
   } catch (...) { rethrowStorageReadError(); }
 }
 
-bool SegmentCore::tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice> parts, std::span<ReadView> views) {
+bool SegmentCore::tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views) {
   assert(parts.size() == views.size());
   if (parts.empty()) return true;
 #ifndef NDEBUG
@@ -142,7 +142,7 @@ bool SegmentCore::tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice
       for (auto& view : views) view = {};
       return true;
     }
-    auto& owner = ReadScopeAccess::owner(scope, file);
+    auto& owner = pins.owner(file);
     if (auto covering = ReadScopeAccess::tryChecked(owner, file, extent, parts.front().kind)) {
       for (size_t i = 0; i < parts.size(); ++i) {
         auto& part = parts[i].slice;
@@ -157,7 +157,8 @@ bool SegmentCore::tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice
 void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
   auto* scope = currentReadScope;
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
-  if (tryAdjacentSlices(*scope, parts, views)) return;
+  ReadScopeAccess pins(*scope);
+  if (tryAdjacentSlices(pins, parts, views)) return;
   // Cold parts retain individual kinds and failure slots; successful slots are still adopted.
   std::optional<ReadRound> round;
   std::vector<std::pair<size_t, size_t>> missing;
