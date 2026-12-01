@@ -639,7 +639,7 @@ TEST(TermPartitionMergeTest, GroupTablesSurviveSerialAndPartitionedRuns) {
     TestIndex index;
     test::reserveIncarnation(index.dir);
     index.iw = std::make_unique<IndexWriter>(index.snapshots, textSchema());
-    index.iw->mergePolicy->setMergeFactor(1000);
+    index.iw->setMergeFactor(1000);
     index.iw->termPartitionMinBytes = partitioned ? 1 : INT64_MAX;
     index.iw->termPartitionMinRangeBytes = 1;
     index.iw->termPartitionMaxRanges = 4;

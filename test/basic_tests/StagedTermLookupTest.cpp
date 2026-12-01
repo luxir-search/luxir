@@ -142,7 +142,7 @@ TEST_P(StagedTermLookupTest, AdjacentPositionsWithGroupedAndPulsedTerms) {
 }
 
 void indexRoutingTerms(CollectionHelper& collection) {
-  collection.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  collection.getIndexWriter()->setMergeFactor(100);
   for (int i = 0; i < 2; ++i) {
     ASSERT_TRUE(collection.indexAll({flatdoc("id", std::format("{}a", i), "body_w", "a b", "price_i", (int64_t)i),
                                      flatdoc("id", std::format("{}b", i), "body_w", "a", "price_i", (int64_t)i),
@@ -499,7 +499,7 @@ TEST_P(StagedTermLookupTest, SourceFailureDrainsAndTheNextDemandRetries) {
 
 TEST_P(StagedTermLookupTest, RootMasksUpgradeOnlyConsumerStreamsAndKeepViewStats) {
   CollectionHelper collection;
-  collection.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  collection.getIndexWriter()->setMergeFactor(100);
   for (int i = 0; i < 3; ++i) {
     ASSERT_TRUE(collection.indexAll({flatdoc("id", std::format("{}a", i), "body_w", "alpha alpha beta", "price_i", (int64_t)i),
                                      flatdoc("id", std::format("{}b", i), "body_w", "alpha alpha beta", "price_i", (int64_t)i)},

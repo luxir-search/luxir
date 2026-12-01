@@ -505,7 +505,7 @@ TEST_F(ReadDeclarationTest, NestedAllRootAndChangedPlanningRestoreTheOuterDeclar
 
 TEST_F(ReadDeclarationTest, IncludedSetsShareRootStorageAndCombineAcrossWords) {
   CollectionHelper multi("mask_words");
-  multi.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  multi.getIndexWriter()->setMergeFactor(100);
   for (int i = 0; i < 70; ++i) {
     ASSERT_TRUE(multi.index(flatdoc("id", std::to_string(i), "price_i", (int64_t)i), UpdateMessage::COMMIT).success);
   }
