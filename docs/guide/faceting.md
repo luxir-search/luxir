@@ -556,9 +556,18 @@ that shortcut first, and over a filtered domain a block of 512 values wholly
 inside it is read from its summary by the metrics that can use one and decoded
 once for the others. This applies at the request root, under a document
 list (with or without a query or filters), to metrics with the same `domain`,
-and under query facets. Below field and range facets each metric keeps its own
-pass, since those facets can fold metrics into their counting pass. Results
-and failures stay per metric.
+and under query facets. Results and failures stay per metric.
+
+Below field and range facets, metrics whose inputs are bare single-valued
+numeric columns (or `sum(count(field))` of one) are computed in the facet's
+own counting pass rather than over a document set per returned bucket. Every
+such metric of the facet shares one read of each column per batch of
+documents. Range facets and date histograms do this for every bucket. Field
+facets do it when the page holds much of the facet: an integer field with no
+`limit`, a sort by a metric, or values spanning at most four pages of the
+`limit`; a string field with at most 256 values within four pages of the
+`limit`. Other metrics, such as expression inputs or sketches, still run over
+each returned bucket's documents.
 
 ## Nested facets
 
@@ -791,6 +800,8 @@ step per run rather than one per value. This holds for explicit and `data`
 bounds alike. Filtered facets, sub-operation facets and segments with deleted
 documents get this when the field has one stored value in every
 document of the segment; other shapes, and distinct counts, walk documents.
+Metrics computed in the counting pass take such a run's documents as one
+batch, with no bucket lookup per document.
 
 ### Data-derived bounds
 
