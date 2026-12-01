@@ -5,6 +5,7 @@
 #include "luxir/api/luxir_index.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <memory>
 #include <memory_resource>
 #include <map>
 #include <stdexcept>
@@ -18,6 +19,8 @@
 #include "luxir/store/OutputStream.h"
 
 namespace luxir {
+
+class MergePolicySpec;
 
 // A user error in a schema definition (unknown parent, bad analyzer name,
 // reserved-field violation, ...): INVALID_REQUEST / invalid_schema.
@@ -73,6 +76,9 @@ public:
   SourceSettings source;      // the document source store, from stored_resources._source_
   // Introduction generations for declared concrete and template representations.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
+  // The authored merge_policy selection. Null selects the default policy.
+  // The writer builds its policy from this spec.
+  std::shared_ptr<const MergePolicySpec> mergePolicy;
 
 private:
   using logical_map = boost::unordered_flat_map<std::string, std::shared_ptr<const LogicalField>,

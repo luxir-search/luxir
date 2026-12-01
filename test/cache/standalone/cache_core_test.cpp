@@ -4,11 +4,12 @@
 // Standalone tests of the production cache core, through the CacheCore seam. Built by build.sh, on its
 // own: it has its own main and is not part of the luxir test binary.
 //
-// The pin and retire orderings are forced, not raced: a test hook runs the asker's step at a named
-// point of the coordinator's pass, on the same thread. The stress tests at the end add real threads.
+// Ordering tests force named steps, either reentrantly or with another thread held at a hook.
+// Stress tests add repeated concurrent pins, adoption and reclamation.
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <semaphore>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -25,6 +27,7 @@
 #include "luxir/store/cache/CoverSet.h"
 #include "luxir/store/cache/PinPath.h"
 #include "luxir/store/cache/RangeCache.h"
+#include "luxir/store/ScopeOwner.h"
 
 #include <new>
 #include <sys/mman.h>
@@ -162,6 +165,7 @@ constexpr uint64_t kChunk = 4096;
 
 CacheOptions smallOptions() {
   CacheOptions options;
+  options.headroom = false;
   options.chunkBytes = kChunk;
   options.reclaimReserveBytes = 0;  // No background thread: every pass in these tests is explicit.
   return options;
@@ -3176,6 +3180,616 @@ TEST(any_one_allocation_may_fail) {
 }
 
 } // namespace
+
+TEST(headroom_never_enrolls_operation_or_persistent_ledgers) {
+  auto options = smallOptions(); options.headroom = true;
+  std::atomic<uint32_t> entries = 0;
+  options.testHook = [&](HookPoint at) { if (at == HookPoint::HEADROOM_ENTER) entries.fetch_add(1); };
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("roles", kChunk);
+  auto file = fx.open(source);
+  for (auto role : {ReadRole::OPERATION, ReadRole::PERSISTENT}) {
+    auto pins = std::make_shared<CountingPins>();
+    auto owner = fx.ledger(pins, role);
+    auto child = fx.cache->createLedger(role, pins, owner);
+    CHECK(pinLedger(*owner) != nullptr);
+    CHECK(pinLedger(*child) != nullptr);
+    CHECK(viewOk(fx.pin(*owner, file, *source, 0, 1), 0, 1));
+    CHECK(fx.tryPin(*child, file, *source, 0, 1));
+    CHECK_EQ(fx.cache->ledgerRecords(*child), (size_t)0);
+    CHECK_EQ(pins->held.load(), kChunk);
+    fx.cache->release(*child); fx.cache->release(*owner);
+    CHECK_EQ(pins->held.load(), (uint64_t)0);
+  }
+  CHECK(fx.cache->stats().headroom);
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)0);
+  CHECK_EQ(entries.load(), (uint32_t)0);
+}
+
+TEST(headroom_materialization_reserves_only_its_protection_and_preserves_it_on_failure) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  // Put the ordinary ledger block in the pool so only the protection control block needs memory.
+  { auto warm = fx.ledger({}, ReadRole::OPERATION); fx.cache->release(*warm); }
+  std::shared_ptr<CacheCore> borrowed(std::shared_ptr<CacheCore>(), fx.cache.get()); // Fixture outlives this facade owner.
+  std::unique_ptr<ScopeOwner> owner(fx.cache->admit(borrowed, ReadRole::REQUEST, {}));
+  CHECK(owner->headroom()); CHECK(!owner->ledger); CHECK(!owner->pin);
+  uint64_t before = fx.engine->used.load();
+  fx.engine->limit = before;
+  bool refused = false;
+  try { owner->getLedger(ReadRole::REQUEST, {}); } catch (const CacheFullError&) { refused = true; }
+  CHECK(refused); CHECK(!owner->ledger);
+  CHECK_EQ(fx.engine->used.load(), before);
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)1);
+  fx.engine->limit = UINT64_MAX;
+  countingNews = true; newCalls = 0; failNewAt = 0;
+  refused = false;
+  try { owner->getLedger(ReadRole::REQUEST, {}); } catch (const std::bad_alloc&) { refused = true; }
+  countingNews = false; failNewAt = -1;
+  CHECK(refused); CHECK(!owner->ledger);
+  CHECK_EQ(fx.engine->used.load(), before);
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)1);
+  auto& ledger = owner->getLedger(ReadRole::REQUEST, {});
+  CHECK(ledger); CHECK(!pinLedger(*ledger));
+  CHECK(fx.engine->used.load() > before);
+  owner.reset();
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)0);
+  CHECK_EQ(fx.engine->used.load(), before);
+}
+
+TEST(headroom_entry_switch_orderings) {
+  for (auto where : {HookPoint::HEADROOM_ENTER, HookPoint::HEADROOM_VALIDATE}) {
+    auto options = smallOptions(); options.headroom = true;
+    RangeCache* cache = nullptr;
+    std::atomic<bool> armed = false;
+    options.testHook = [&](HookPoint at) {
+      if (at == where && armed.exchange(false)) cache->reclaim(kChunk, true);
+    };
+    Fixture fx(options, false); cache = fx.cache.get();
+    auto source = std::make_shared<GateSource>("headroom", kChunk);
+    auto file = fx.open(source);
+    fx.warm(file, *source, 0, 1);
+    armed.store(true);
+    auto root = fx.ledger();
+    CHECK(pinLedger(*root) != nullptr);
+    CHECK_EQ(cache->stats().headroomRequests, (uint64_t)0);
+    auto view = fx.tryPin(*root, file, *source, 0, 1);
+    if (where == HookPoint::HEADROOM_ENTER) CHECK(!view);
+    if (view) CHECK(checkPattern(view->data(), 0, 1));
+    cache->release(*root);
+  }
+}
+
+TEST(headroom_full_generation_rejects_bank_aba) {
+  auto options = smallOptions(); options.headroom = true;
+  RangeCache* cache = nullptr;
+  std::function<void()> advance;
+  std::atomic<bool> armed = false;
+  std::atomic<uint32_t> enters = 0;
+  options.testHook = [&](HookPoint at) {
+    if (at == HookPoint::HEADROOM_ENTER) {
+      enters.fetch_add(1);
+      if (armed.exchange(false)) advance();
+    }
+  };
+  Fixture fx(options, false); cache = fx.cache.get();
+  auto source = std::make_shared<GateSource>("headroom", kChunk);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, 1);
+  advance = [&] {
+    for (int i = 0; i < 2; ++i) {
+      auto another = std::make_shared<GateSource>(std::to_string(i), kChunk);
+      auto closed = fx.open(another);
+      closed.reset(); cache->settle();
+    }
+  };
+  enters.store(0);
+  armed.store(true);
+  auto root = fx.ledger();
+  CHECK_EQ(enters.load(), (uint32_t)2); // Bank parity matched, but the full generation forced a retry.
+  CHECK(pinLedger(*root) == nullptr);
+  CHECK_EQ(cache->stats().headroomRequests, (uint64_t)1);
+  CHECK(fx.tryPin(*root, file, *source, 0, 1));
+  cache->release(*root);
+  CHECK_EQ(cache->stats().headroomRequests, (uint64_t)0);
+}
+
+namespace {
+// A one-shot pause with no engine lock held at the ARM/WAIT hooks. Declared before the engine.
+struct CoordinatorPause {
+  HookPoint point;
+  std::atomic<bool> armed = false;
+  std::binary_semaphore arrived = std::binary_semaphore(0);
+  std::binary_semaphore proceed = std::binary_semaphore(0);
+  explicit CoordinatorPause(HookPoint point) : point(point) {}
+  void hook(HookPoint at) {
+    if (at == point && armed.exchange(false)) {
+      arrived.release();
+      proceed.acquire();
+    }
+  }
+  bool reached() { return arrived.try_acquire_for(std::chrono::seconds(5)); }
+};
+
+template<class Predicate> bool eventually(Predicate predicate) {
+  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() >= end) return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
+}
+
+TEST(headroom_ticket_adoption_does_not_change_slow_pin_topology) {
+  CoordinatorPause preparing(HookPoint::PIN_PREPARE), adopting(HookPoint::TICKET_DETACHED);
+  std::atomic<bool> watching = false, retried = false, pinned = false;
+  std::atomic<uint32_t> preparations = 0;
+  std::binary_semaphore retry(0);
+  auto options = smallOptions(); options.headroom = true;
+  options.testHook = [&](HookPoint at) {
+    if (at == HookPoint::PIN_PREPARE && watching.load() && preparations.fetch_add(1) == 1) {
+      retried.store(true);
+      retry.acquire(); // A wrong host must fail the check without allocating nodes in a loop.
+    }
+    preparing.hook(at); adopting.hook(at);
+  };
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("adopting", (2 * kNodeRecs + 2) * kChunk);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, source->size());
+  auto pins = std::make_shared<CountingPins>();
+  auto donor = fx.ledger(pins);
+  auto saved = fx.tryPin(*donor, file, *source, 0, 1);
+  CHECK(saved);
+  fx.cache->reclaim(kChunk, true);
+  auto parent = fx.ledger(pins);
+  auto child = fx.cache->createLedger(ReadRole::REQUEST, pins, parent);
+  for (uint64_t i = 0; i < kNodeRecs; ++i) CHECK(fx.tryPin(*parent, file, *source, 2 * i * kChunk, 1));
+  CHECK_EQ(fx.cache->ledgerNodes(*parent), (size_t)1);
+  watching.store(true); preparing.armed.store(true);
+  std::optional<ReadView> view;
+  std::thread pinning([&] {
+    view = fx.tryPin(*child, file, *source, 2 * kNodeRecs * kChunk, 1);
+    pinned.store(true);
+  });
+  bool reached = preparing.reached(); CHECK(reached);
+  if (!reached) { preparing.proceed.release(); retry.release(); pinning.join(); return; }
+  adopting.armed.store(true);
+  std::thread adoption([&] { fx.cache->adopt(*child, *donor); });
+  reached = adopting.reached(); CHECK(reached);
+  preparing.proceed.release();
+  CHECK(eventually([&] { return pinned.load() || retried.load(); }));
+  CHECK(pinned.load()); // Finish while the child's declared-parent ownership slot is still empty.
+  adopting.proceed.release(); adoption.join(); retry.release(); pinning.join();
+  CHECK(view && checkPattern(view->data(), 2 * kNodeRecs * kChunk, 1));
+  CHECK_EQ(fx.cache->ledgerNodes(*parent), (size_t)2);
+  CHECK_EQ(fx.cache->ledgerNodes(*child), (size_t)0);
+  CHECK(saved && checkPattern(saved->data(), 0, 1));
+  fx.cache->release(*child); fx.cache->release(*parent);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+TEST(metadata_return_notifies_a_reserve_crossing_hidden_by_split_accounting) {
+  CoordinatorPause arm(HookPoint::PRESSURE_ARM), waiting(HookPoint::PRESSURE_WAIT), returning(HookPoint::META_RETURN);
+  auto options = smallOptions();
+  options.capacityBytes = 8ULL << 20;
+  options.bookkeepingReserveBytes = 2ULL << 20;
+  options.reclaimReserveBytes = 1ULL << 20;
+  options.reclaimBatchBytes = 256 * kChunk;
+  options.testHook = [&](HookPoint at) { arm.hook(at); waiting.hook(at); returning.hook(at); };
+  arm.armed.store(true);
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("split_budget", options.capacityBytes);
+  auto file = fx.open(source);
+  bool reached = arm.reached(); CHECK(reached);
+  if (!reached) { arm.proceed.release(); return; }
+  constexpr uint64_t initial = 512 * kChunk;
+  fx.warm(file, *source, 0, initial - kReadViewSlack);
+  auto metadata = fx.ledger();
+  for (uint64_t i = 0; i < 256; ++i) CHECK(fx.tryPin(*metadata, file, *source, 2 * i * kChunk, 1));
+  auto filler = fx.ledger();
+  CHECK(fx.tryPin(*filler, file, *source, 0, 1)); // Prime its node and index before the decisive reservation.
+  fx.cache->release(*metadata); // Its grown index is freed by destruction, outside every engine lock.
+  auto before = fx.cache->stats();
+  CHECK(before.engineBytes < options.bookkeepingReserveBytes);
+  uint64_t available = options.capacityBytes - options.bookkeepingReserveBytes - (before.chargedBytes - before.engineBytes);
+  uint64_t more = (available - options.reclaimReserveBytes - 1) / kChunk * kChunk;
+  fx.warm(file, *source, initial, more - kReadViewSlack);
+  before = fx.cache->stats();
+  available = options.capacityBytes - options.bookkeepingReserveBytes - (before.chargedBytes - before.engineBytes);
+  CHECK(available > options.reclaimReserveBytes && available <= options.reclaimReserveBytes + kChunk);
+  returning.armed.store(true);
+  std::thread dropping([&] { metadata.reset(); });
+  reached = returning.reached(); CHECK(reached);
+  if (!reached) { returning.proceed.release(); arm.proceed.release(); dropping.join(); return; }
+  CHECK(before.chargedBytes - fx.cache->stats().chargedBytes > kChunk);
+  CHECK(viewOk(fx.pin(*filler, file, *source, initial + more, 1), initial + more, 1));
+  CHECK_EQ(fx.cache->stats().admissionAttempts, (uint64_t)0);
+  waiting.armed.store(true); arm.proceed.release();
+  reached = waiting.reached(); CHECK(reached); // The post-arm check still sees inflated headroom.
+  returning.proceed.release(); dropping.join(); // The final component must wake this armed wait.
+  waiting.proceed.release();
+  CHECK(eventually([&] { return fx.cache->stats().discardedChunks != 0; })); // Observe only; no second waker.
+  fx.cache->release(*filler);
+}
+
+TEST(headroom_last_exit_closes_pressure_and_grace_wait_windows) {
+  for (bool closeGrace : {false, true}) for (auto where : {HookPoint::HEADROOM_ARM, HookPoint::HEADROOM_WAIT}) {
+    CoordinatorPause pause(where);
+    auto options = smallOptions(); options.headroom = true;
+    options.testHook = [&](HookPoint at) { pause.hook(at); };
+    Fixture fx(options, false);
+    auto source = std::make_shared<GateSource>("old", kChunk);
+    auto file = fx.open(source);
+    auto root = fx.ledger();
+    auto saved = fx.pin(*root, file, *source, 0, 1);
+    CHECK(viewOk(saved, 0, 1));
+    auto newerSource = std::make_shared<GateSource>("newer", kChunk);
+    auto newerFile = fx.open(newerSource);
+    fx.warm(newerFile, *newerSource, 0, 1);
+    pause.armed.store(true);
+    if (closeGrace) file.reset();
+    else fx.cache->reclaim(kChunk, true);
+    bool reached = pause.reached(); CHECK(reached);
+    if (!reached) { pause.proceed.release(); return; }
+    // Enter after the sealed generation. This owner must not delay the old file's destruction.
+    auto newer = fx.ledger();
+    auto held = fx.tryPin(*newer, newerFile, *newerSource, 0, 1);
+    CHECK(held && checkPattern(held->data(), 0, 1));
+    std::thread leaving([&] { fx.cache->release(*root); });
+    leaving.join(); // Exit is after a nonzero final recheck for WAIT, before arming for ARM.
+    pause.proceed.release();
+    // No reclaim/settle/close call can supply a second notification after the last exit.
+    CHECK(eventually([&] { return closeGrace ? fx.cache->stats().files == 1 : !fx.cache->stats().draining; }));
+    CHECK_EQ(fx.cache->stats().headroomRequests, closeGrace ? (uint64_t)1 : (uint64_t)0);
+    fx.cache->release(*newer);
+  }
+}
+
+TEST(headroom_foreground_grace_advance_invalidates_a_reused_wait_bank) {
+  CoordinatorPause pause(HookPoint::HEADROOM_ARM);
+  auto options = smallOptions(); options.headroom = true;
+  options.testHook = [&](HookPoint at) { pause.hook(at); };
+  Fixture fx(options, false);
+  auto aSource = std::make_shared<GateSource>("batch_a", kChunk);
+  auto bSource = std::make_shared<GateSource>("batch_b", kChunk);
+  auto liveSource = std::make_shared<GateSource>("live", kChunk);
+  auto a = fx.open(aSource), b = fx.open(bSource), live = fx.open(liveSource);
+  auto r0 = fx.ledger();
+  CHECK(viewOk(fx.pin(*r0, a, *aSource, 0, 1), 0, 1));
+  fx.warm(b, *bSource, 0, 1); fx.warm(live, *liveSource, 0, 1);
+  pause.armed.store(true);
+  a.reset(); // Seal generation zero, held by R0.
+  bool reached = pause.reached(); CHECK(reached);
+  if (!reached) { pause.proceed.release(); return; }
+  auto r1 = fx.ledger();
+  CHECK(fx.tryPin(*r1, b, *bSource, 0, 1));
+  b.reset(); // Queue the next batch and its kick while the coordinator is paused.
+  pause.armed.store(true); pause.proceed.release();
+  reached = pause.reached(); CHECK(reached); // Resample that kick, still waiting on bank zero.
+  if (!reached) { pause.proceed.release(); return; }
+  std::thread firstExit([&] { fx.cache->release(*r0); }); firstExit.join();
+  fx.cache->settle(); // Complete generation zero; seal generation one while R1 keeps it pending.
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)2);
+  auto r2 = fx.ledger(); // Generation two reuses the old saved bank zero.
+  auto saved = fx.tryPin(*r2, live, *liveSource, 0, 1);
+  CHECK(saved);
+  std::thread secondExit([&] { fx.cache->release(*r1); }); secondExit.join();
+  pause.proceed.release();
+  CHECK(eventually([&] { return fx.cache->stats().files == 1; })); // No further settle, close or reclaim.
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)1);
+  CHECK(saved && checkPattern(saved->data(), 0, 1));
+  fx.cache->release(*r2);
+}
+
+TEST(recording_reservation_closes_both_pressure_wait_windows) {
+  for (auto where : {HookPoint::PRESSURE_ARM, HookPoint::PRESSURE_WAIT}) {
+    CoordinatorPause pause(where);
+    auto options = smallOptions();
+    options.capacityBytes = 8ULL << 20;
+    options.reclaimReserveBytes = 1ULL << 20;
+    options.reclaimBatchBytes = 256 * kChunk;
+    options.testHook = [&](HookPoint at) { pause.hook(at); };
+    pause.armed.store(true); // Pause the fresh coordinator: no trigger event can invalidate its sampled kick.
+    Fixture fx(options, false);
+    auto source = std::make_shared<GateSource>("pressure", options.capacityBytes);
+    auto file = fx.open(source);
+    bool reached = pause.reached(); CHECK(reached);
+    if (!reached) { pause.proceed.release(); return; }
+    uint64_t before = fx.cache->stats().chargedBytes;
+    uint64_t bytes = ((options.capacityBytes - options.reclaimReserveBytes - before) / kChunk + 1) * kChunk;
+    // This real fill crosses the reserve, but stays below the cap; no foreground reclaim can help.
+    fx.warm(file, *source, 0, bytes);
+    CHECK_EQ(fx.cache->stats().admissionAttempts, (uint64_t)0);
+    CHECK(fx.cache->stats().chargedBytes > options.capacityBytes - options.reclaimReserveBytes);
+    pause.proceed.release();
+    CHECK(eventually([&] { return fx.cache->stats().discardedChunks != 0; }));
+  }
+}
+
+TEST(headroom_sealing_reopen_reclose_and_slot_reuse) {
+  CoordinatorPause pause(HookPoint::HEADROOM_GRACE);
+  auto options = smallOptions(); options.headroom = true;
+  options.testHook = [&](HookPoint at) { pause.hook(at); };
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("sealed", kChunk);
+  auto file = fx.open(source);
+  uint32_t id = pinFile(*file)->id;
+  auto old = fx.ledger();
+  auto saved = fx.pin(*old, file, *source, 0, 1);
+  pause.armed.store(true);
+  std::thread closing([&] { file.reset(); });
+  bool reached = pause.reached(); CHECK(reached);
+  if (!reached) { pause.proceed.release(); closing.join(); return; }
+  // Reopen during sealing, under filesMu but before the closing scan resumes under reclaimMu.
+  auto reopened = fx.open(source);
+  CHECK_EQ(pinFile(*reopened)->id, id);
+  auto newer = fx.ledger();
+  auto again = fx.tryPin(*newer, reopened, *source, 0, 1);
+  CHECK(again && again->data() == saved.view.data());
+  auto other = fx.open(std::make_shared<GateSource>("not_reused", kChunk));
+  CHECK(pinFile(*other)->id != id);
+  pause.proceed.release(); closing.join();
+  fx.cache->release(*old);
+  reopened.reset(); fx.cache->settle();
+  auto probe = fx.open(std::make_shared<GateSource>("still_not_reused", kChunk));
+  CHECK(pinFile(*probe)->id != id); // The reclose cannot use the already completed old generation.
+  CHECK(viewOk(saved, 0, 1));
+  fx.cache->release(*newer);
+  CHECK(eventually([&] { return fx.cache->stats().files == 2; }));
+  auto reusedSource = std::make_shared<GateSource>("reused", 2 * kChunk);
+  auto reused = fx.open(reusedSource);
+  CHECK_EQ(pinFile(*reused)->id, id);
+  auto owner = fx.ledger();
+  CHECK(!fx.tryPin(*owner, reused, *reusedSource, 0, 1));
+  CHECK(viewOk(fx.pin(*owner, reused, *reusedSource, kChunk, 1), kChunk, 1));
+  fx.cache->release(*owner);
+}
+
+TEST(headroom_descendants_borrow_an_active_parent_until_joined) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("joined", kChunk);
+  auto file = fx.open(source);
+  auto root = fx.ledger();
+  fx.cache->reclaim(kChunk, true);
+  auto child = fx.cache->createLedger(ReadRole::REQUEST, {}, root);
+  auto grandchild = fx.cache->createLedger(ReadRole::REQUEST, {}, child);
+  CHECK(pinLedger(*grandchild) == nullptr);
+  auto saved = fx.pin(*grandchild, file, *source, 0, 1);
+  file.reset(); fx.cache.reset();
+  CHECK(viewOk(saved, 0, 1));
+  grandchild.reset(); child.reset(); root.reset(); // Join in the order required by CacheCore.
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+  CHECK_EQ(fx.engine->used.load(), (uint64_t)0);
+}
+
+TEST(headroom_cross_mode_adoption_keeps_ticket_and_recorded_charges) {
+  for (bool intoHeadroom : {false, true}) {
+    auto options = smallOptions(); options.headroom = true;
+    Fixture fx(options, false);
+    auto source = std::make_shared<GateSource>("headroom", 2 * kChunk);
+    auto file = fx.open(source);
+    auto pins = std::make_shared<CountingPins>();
+    auto old = fx.ledger(pins);
+    auto saved = fx.pin(*old, file, *source, 0, 1);
+    CHECK(viewOk(saved, 0, 1));
+    fx.cache->reclaim(kChunk, true);
+    auto recorded = fx.ledger(pins);
+    CHECK(viewOk(fx.pin(*recorded, file, *source, kChunk, 1), kChunk, 1));
+    auto& parent = intoHeadroom ? old : recorded;
+    auto& round = intoHeadroom ? recorded : old;
+    newCalls = 0; countingNews = true;
+    fx.cache->adopt(*parent, *round);
+    countingNews = false;
+    CHECK_EQ(newCalls, (size_t)0);
+    round.reset();
+    file.reset();
+    CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)1);
+    CHECK_EQ(pins->held.load(), kChunk);
+    CHECK(checkPattern(saved.view.data(), 0, 1));
+    CHECK_EQ(pinLedger(*parent) == nullptr, intoHeadroom);
+    fx.cache->release(*parent);
+    CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)0);
+    CHECK_EQ(pins->held.load(), (uint64_t)0);
+  }
+}
+
+TEST(headroom_child_transfers_independently_recorded_coverage_to_its_parent) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  auto pins = std::make_shared<CountingPins>();
+  auto root = fx.ledger(pins);
+  fx.cache->reclaim(kChunk, true);
+  auto child = fx.cache->createLedger(ReadRole::REQUEST, pins, root);
+  auto donor = fx.ledger(pins);
+  auto source = std::make_shared<GateSource>("adopted", kChunk);
+  auto file = fx.open(source);
+  auto view = fx.pin(*donor, file, *source, 0, 1);
+  fx.cache->adopt(*child, *donor); donor.reset();
+  fx.cache->adopt(*root, *child); child.reset();
+  file.reset();
+  CHECK_EQ(pins->held.load(), kChunk);
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)1);
+  CHECK(viewOk(view, 0, 1));
+  fx.cache->release(*root);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+TEST(adopting_a_ticket_keeps_the_declared_parent_alive_until_the_join_finishes) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  auto donor = fx.ledger();
+  fx.cache->reclaim(kChunk, true);
+  auto parent = fx.ledger();
+  auto child = fx.cache->createLedger(ReadRole::REQUEST, {}, parent);
+  auto source = std::make_shared<GateSource>("sole_parent", kChunk);
+  auto file = fx.open(source);
+  CHECK(viewOk(fx.pin(*child, file, *source, 0, 1), 0, 1));
+  fx.cache->adopt(*child, *donor); donor.reset();
+  auto* joined = parent.get();
+  parent.reset(); // Its child owns the last shared reference; no explicit parent release.
+  fx.cache->adopt(*joined, *child);
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)0);
+  CHECK_EQ(fx.cache->ledgerRecords(*child), (size_t)0);
+  child.reset();
+}
+
+TEST(recording_descendants_transfer_an_adopted_headroom_ticket_at_join) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("adopted_ticket", kChunk);
+  auto file = fx.open(source);
+  auto donor = fx.ledger();
+  auto saved = fx.pin(*donor, file, *source, 0, 1);
+  fx.cache->reclaim(kChunk, true);
+  auto root = fx.ledger();
+  auto child = fx.cache->createLedger(ReadRole::REQUEST, {}, root);
+  auto grandchild = fx.cache->createLedger(ReadRole::REQUEST, {}, child);
+  fx.cache->adopt(*grandchild, *donor); donor.reset();
+  fx.cache->adopt(*child, *grandchild); grandchild.reset();
+  fx.cache->adopt(*root, *child); child.reset();
+  file.reset();
+  CHECK(pinLedger(*root) != nullptr);
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)1);
+  CHECK(viewOk(saved, 0, 1));
+  fx.cache->release(*root);
+  CHECK(eventually([&] { return fx.cache->stats().files == 0; }));
+}
+
+TEST(headroom_parent_adopts_concurrent_recorded_roots) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  auto pins = std::make_shared<CountingPins>();
+  auto parent = fx.ledger(pins);
+  fx.cache->reclaim(kChunk, true);
+  auto source = std::make_shared<GateSource>("adopted", 8 * kChunk);
+  auto file = fx.open(source);
+  std::vector<std::shared_ptr<Ledger>> donors;
+  for (int i = 0; i < 8; ++i) {
+    auto donor = fx.ledger(pins);
+    CHECK(viewOk(fx.pin(*donor, file, *source, i * kChunk, 1), i * kChunk, 1));
+    donors.push_back(std::move(donor));
+  }
+  std::barrier start(8);
+  std::vector<std::thread> threads;
+  for (auto& donor : donors) threads.emplace_back([&, from = donor] {
+    start.arrive_and_wait();
+    fx.cache->adopt(*parent, *from);
+  });
+  for (auto& thread : threads) thread.join();
+  donors.clear();
+  CHECK_EQ(pins->held.load(), 8 * kChunk);
+  CHECK_EQ(fx.cache->ledgerRecords(*parent), (size_t)8);
+  fx.cache->release(*parent);
+  CHECK_EQ(pins->held.load(), (uint64_t)0);
+}
+
+TEST(headroom_adoption_coalesces_different_close_generations) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("older", kChunk);
+  auto file = fx.open(source);
+  auto older = fx.ledger();
+  auto saved = fx.pin(*older, file, *source, 0, 1);
+  file.reset(); fx.cache->settle(); // Seal the old bank before the second root enrolls.
+  auto newer = fx.ledger();
+  auto newSource = std::make_shared<GateSource>("newer", kChunk);
+  auto newFile = fx.open(newSource);
+  auto newSaved = fx.pin(*newer, newFile, *newSource, 0, 1);
+  newFile.reset();
+  newCalls = 0; countingNews = true;
+  fx.cache->adopt(*newer, *older);
+  countingNews = false;
+  CHECK_EQ(newCalls, (size_t)0);
+  older.reset(); fx.cache->settle();
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)1);
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)2);
+  CHECK(viewOk(saved, 0, 1)); CHECK(viewOk(newSaved, 0, 1));
+  fx.cache->release(*newer);
+  fx.cache->settle(); fx.cache->settle(); // The deferred second close batch has its own grace.
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+}
+
+TEST(headroom_threads_pin_closed_file_through_switch) {
+  auto options = smallOptions(); options.headroom = true;
+  Fixture fx(options, false);
+  auto source = std::make_shared<GateSource>("headroom", 16 * kChunk);
+  auto file = fx.open(source);
+  auto root = fx.ledger();
+  CHECK(viewOk(fx.pin(*root, file, *source, 0, source->size()), 0, source->size()));
+  auto* raw = file.get();
+  std::atomic<bool> start = false;
+  std::atomic<uint32_t> bad = 0;
+  std::vector<std::thread> threads;
+  for (int worker = 0; worker < 4; ++worker) threads.emplace_back([&, worker] {
+    while (!start.load()) std::this_thread::yield();
+    for (int i = 0; i < 2000; ++i) {
+      uint64_t at = (uint64_t)((i + worker) % 15) * kChunk + kChunk - 1;
+      auto view = fx.cache->tryPin(*root, *raw, ReadExtent(source->size(), at, 1), PartKind::DOCS);
+      if (!view || !checkPattern(view->data(), at, 17)) bad.fetch_add(1);
+    }
+  });
+  file.reset();
+  start.store(true);
+  CHECK_EQ(fx.cache->reclaim(source->size(), true), (uint64_t)0);
+  for (auto& thread : threads) thread.join();
+  CHECK_EQ(bad.load(), (uint32_t)0);
+  fx.cache->release(*root);
+  fx.cache->settle();
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+}
+
+TEST(headroom_admission_remembers_the_blocked_attempt_after_the_drain_finishes) {
+  auto options = smallOptions(); options.headroom = true;
+  RangeCache* cache = nullptr;
+  std::shared_ptr<Ledger> old;
+  std::atomic<bool> armed = false;
+  options.testHook = [&](HookPoint point) {
+    if (point == HookPoint::ADMISSION_RECLAIMED && armed.exchange(false)) {
+      cache->release(*old);
+      cache->settle();
+    }
+  };
+  Fixture fx(options, false); cache = fx.cache.get();
+  auto source = std::make_shared<GateSource>("drain", 2 * kChunk);
+  auto file = fx.open(source);
+  old = fx.ledger();
+  CHECK(viewOk(fx.pin(*old, file, *source, 0, 1), 0, 1));
+  cache->reclaim(kChunk, true);
+  auto recorded = fx.ledger();
+  fx.alloc->limit = fx.alloc->used.load();
+  armed.store(true);
+  auto refusal = fx.pin(*recorded, file, *source, kChunk, 1);
+  CHECK(refusal.error);
+  try { if (refusal.error) std::rethrow_exception(refusal.error); }
+  catch (const CacheFullError& error) { CHECK(error.draining()); CHECK(!error.scanned()); }
+  CHECK(!cache->stats().draining);
+  CHECK_EQ(cache->stats().drainAdmissionFailures, (uint64_t)1);
+}
+
+TEST(headroom_throwing_entry_rolls_back_and_no_evict_never_switches) {
+  auto options = smallOptions(); options.headroom = true; options.evict = false;
+  std::atomic<bool> fail = true;
+  options.testHook = [&](HookPoint point) {
+    if (point == HookPoint::HEADROOM_VALIDATE && fail.exchange(false)) throw std::runtime_error("entry failed");
+  };
+  Fixture fx(options, false);
+  bool threw = false;
+  try { fx.ledger(); } catch (const std::runtime_error&) { threw = true; }
+  CHECK(threw);
+  CHECK_EQ(fx.cache->stats().headroomRequests, (uint64_t)0);
+  auto root = fx.ledger();
+  CHECK_EQ(fx.cache->reclaim(kChunk, true), (uint64_t)0);
+  CHECK(fx.cache->stats().headroom);
+  auto source = std::make_shared<GateSource>("bounded", kChunk);
+  auto file = fx.open(source);
+  fx.alloc->limit = fx.alloc->used.load();
+  CHECK(fx.pin(*root, file, *source, 0, 1).error);
+  CHECK(fx.cache->stats().headroom); // A required refusal does not switch when eviction is disabled.
+  fx.cache->release(*root);
+}
 
 int main(int argc, char** argv) {
   const char* only = argc > 1 ? argv[1] : nullptr;

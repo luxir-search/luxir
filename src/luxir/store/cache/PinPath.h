@@ -6,14 +6,15 @@
 // facade needs to pin resident bytes without crossing the virtual CacheCore seam. Private to the
 // storage layer; reader code never includes this.
 //
-// The protocol is stated in CacheEngine.h. What matters here: a pin is a record in a node of the
+// The protocol is stated in CacheEngine.h. In recording mode a pin is a record in a node of the
 // asker's ledger, put there under the lock of the ledger's pin group BEFORE the chunk states are read.
 //
 // There is one implementation of each step, and it is in this file: appendRecord() puts a record in
 // a node, commitRecord() charges and publishes it, pinResident() is the whole pin of resident bytes,
 // and tryPinInline() is the whole fast path. The engine's virtual tryPin is tryPinInline() followed
 // by a slow path that holds no step of its own: it supplies memory and calls pinResident() again. The
-// load path appends and commits its records with the same two functions.
+// load path appends and commits its records with the same two functions. An enrolled headroom
+// context uses only the residency check; its ticket keeps retirement and file teardown behind it.
 
 #include <atomic>
 #include <cassert>
@@ -371,7 +372,11 @@ struct PinFile {
     }
     return true;
   }
-  bool rangeResident(uint32_t first, uint32_t last) const noexcept;  // Through the summary.
+  bool rangeResidentLarge(uint32_t first, uint32_t last) const noexcept; // Through the summary.
+  bool rangeResident(uint32_t first, uint32_t last) const noexcept {
+    if (first == last) return stateAt(states, first) == RESIDENT;
+    return rangeResidentLarge(first, last);
+  }
   bool rangeResidentOrRescue(uint32_t first, uint32_t last) noexcept;
   // The caller's record is in place. True when every chunk was seen RESIDENT after that, taking back
   // any the coordinator had retired.
@@ -389,19 +394,16 @@ struct PinFile {
   }
 };
 
-// The fields of a ledger that a pin reads and writes.
+// The recorded state, absent altogether on the facade's warm headroom path.
 struct PinLedger {
   Group* group = nullptr;
-  Node* head = nullptr;               // Newest node, where records are appended. Under the group lock.
-  // Whose nodes this ledger's records go into: its own, or for a child its parent's. A child's records
-  // sit in the parent's log from the start, named by the child's index, so adopting them moves nothing.
-  PinLedger* host = this;
-  CoverIndex* parentIndex = nullptr;  // A child relies on what its parent holds, and is promised room there.
-  const NodeTable* nodes = nullptr;   // The engine's: where an index entry's record is found.
-  uint32_t promises = 0;              // Entries of the parent's index promised to this ledger. Under the lock.
-  bool inlinePins = true;             // False when a test hook has to see every pin that is not a hit.
+  Node* head = nullptr; // Newest node, where records are appended. Under the group lock.
+  PinLedger* host = this; // Immutable: a child's records occupy its parent's nodes until adoption or release.
+  CoverIndex* parentIndex = nullptr; // Coverage the child may borrow, and room promised for adoption.
+  const NodeTable* nodes = nullptr; // Engine identity and stable node lookup.
+  uint32_t promises = 0; // Entries promised in the parent's index, under the group lock.
+  bool inlinePins = true; // False when a test hook observes the slow pin path.
   CoverIndex index;
-
   // What this ledger, or the parent it may rely on, already holds.
   bool holds(uint64_t key, uint32_t last) const noexcept {
     return index.covers(key, last) || (parentIndex && parentIndex->covers(key, last));
@@ -555,25 +557,36 @@ inline PinStep pinResident(PinLedger& ledger, PinFile& file, const ChunkRange& r
 // The whole fast path, and the first half of the engine's own tryPin. A view when the ledger holds
 // the bytes or they are resident and could be pinned here; nullopt for everything the engine has to
 // answer: a miss, a mismatched size, memory that has to be found, a ledger whose pins a test watches.
-inline std::optional<ReadView> tryPinInline(PinLedger& ledger, PinFile& file, const ReadExtent& extent) {
-  // A file of another RangeCache is refused like a wrong size: by the engine, with an exception.
-  if (extent.fileSize() != file.size || file.nodes != ledger.nodes) return std::nullopt;
+template <bool Recorded>
+[[gnu::always_inline]] inline std::optional<ReadView> tryPinView(
+    const NodeTable* nodes, PinLedger* ledger, PinFile& file, const ReadExtent& extent) {
+  if (extent.fileSize() != file.size || file.nodes != nodes) return std::nullopt;
   uint64_t protectedBytes = extent.protectedLength();
   if (!protectedBytes) return ReadView(file.base + extent.offset(), 0);
   ChunkRange range = chunksOf(file, extent.offset(), protectedBytes);
-  if (!ledger.holds(range.key, range.last)) {
-    if (!ledger.inlinePins) return std::nullopt;
-    try {
-      if (pinResident(ledger, file, range) != PinStep::DONE) return std::nullopt;
-    } catch (const MetaFull&) {
-      return std::nullopt;  // The engine answers this with its reclaim attempt.
+  if constexpr (Recorded) {
+    if (!ledger->holds(range.key, range.last)) {
+      if (!ledger->inlinePins) return std::nullopt;
+      try {
+        if (pinResident(*ledger, file, range) != PinStep::DONE) return std::nullopt;
+      } catch (const MetaFull&) {
+        return std::nullopt; // The engine answers this with its reclaim attempt.
+      }
     }
-  }
+  } else if (!file.rangeResident(range.first, range.last)) return std::nullopt;
   return ReadView(file.base + extent.offset(), (size_t)extent.length());
+}
+[[gnu::always_inline]] inline std::optional<ReadView> tryPinInline(
+    PinLedger& ledger, PinFile& file, const ReadExtent& extent) {
+  return tryPinView<true>(ledger.nodes, &ledger, file, extent);
+}
+inline std::optional<ReadView> tryPinHeadroom(
+    const NodeTable* nodes, PinFile& file, const ReadExtent& extent) {
+  return tryPinView<false>(nodes, nullptr, file, extent);
 }
 
 // What the facade keeps beside a FileState and a Ledger to use the inline path. Null when the
-// object does not belong to a RangeCache. The two must come from the same RangeCache.
+// object is not a recorded RangeCache owner. The two must come from the same RangeCache.
 PinFile* pinFile(FileState& state) noexcept;
 PinLedger* pinLedger(Ledger& ledger) noexcept;
 

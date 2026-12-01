@@ -22,6 +22,7 @@ constexpr uint64_t CHUNK = 4096;
 
 cache::CacheOptions options(uint64_t budget = 4ULL << 20) {
   cache::CacheOptions result;
+  result.headroom = false;
   result.chunkBytes = CHUNK;
   result.capacityBytes = budget;
   result.reclaimReserveBytes = 0;

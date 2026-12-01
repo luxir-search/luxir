@@ -148,7 +148,7 @@ void Engine::settle(Demand& demand) noexcept {
         kept = commitRecord(ledger.pin, file.pin, demand.node, demand.rec, range, slot);
       } catch (const MetaFull& full) {
         try {
-          throwFull(full.bytes, demand.observedPinned, demand.attempted);
+          throwFull(full.bytes, demand.observedPinned, demand.attempted, demand.drainBlocked);
         } catch (...) {
           error = std::current_exception();
         }
@@ -160,6 +160,10 @@ void Engine::settle(Demand& demand) noexcept {
       if (kept) ++ledger.pin.promises;
       else ledger.pin.parentIndex->unpromise(1);
     }
+  }
+  if (!error && demand.length && ledger.unrecorded &&
+      !demand.file->pin.rangeResident(demand.first, demand.last)) {
+    error = std::make_exception_ptr(std::logic_error("cache: loaded headroom coverage is not resident"));
   }
   ReadView view;
   if (!error) view = ReadView(demand.file->pin.base + demand.offset, (size_t)demand.length);
@@ -270,11 +274,13 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         // The one bounded attempt, sized to what the ask still lacks. No waiting for capacity after it.
         demand->attempted = true;
         lock.unlock();
-        demand->observedPinned = reclaimFor(file.pin.chargeFor(c, last + 1) + kFetchBytes).restoredBytes;
+        auto attempt = reclaimFor(file.pin.chargeFor(c, last + 1) + kFetchBytes);
+        demand->observedPinned = attempt.restoredBytes;
+        demand->drainBlocked = attempt.drainBlocked;
         lock.lock();
         continue;  // The states may have changed: look at this chunk again.
       }
-      throwFull(need + kFetchBytes, demand->observedPinned, demand->attempted);
+      throwFull(need + kFetchBytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
     }
     if (!extend) {
       try {
@@ -332,7 +338,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
   }
 }
 
-void Engine::submit(LedgerImpl& ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
+void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
                     CacheDone done) noexcept {
   struct Ask {
     FileImpl* file;
@@ -355,7 +361,12 @@ void Engine::submit(LedgerImpl& ledger, std::span<const CacheRead> required, std
   uint64_t slotBytes = required.empty() ? 0 : sizeof(Submission) + (uint64_t)required.size() * sizeof(Demand);
   bool reserved = false;
   try {
-    reserveMeta(askBytes + slotBytes);
+    if (required.empty()) {
+      if (!budget.tryReserveMeta(askBytes)) {
+        counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
+        return;
+      }
+    } else reserveMeta(askBytes + slotBytes);
     reserved = true;
     askHold.bytes = askBytes;
     asks.reserve(required.size() + advisory.size());
@@ -366,19 +377,23 @@ void Engine::submit(LedgerImpl& ledger, std::span<const CacheRead> required, std
     }
   } catch (...) {
     if (reserved) budget.releaseMeta(slotBytes);  // The slots, if they were made at all, are gone again.
+    if (required.empty()) counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
     std::exception_ptr error = std::current_exception();
     for (size_t i = 0; i < required.size(); ++i) done(i, ReadView(), error);
     return;
   }
   if (owner) {
-    owner->ledger = &ledger;
+    assert(ownerLedger);
+    owner->ledger = ownerLedger;
     owner->done = std::move(done);
     owner->metaBytes = slotBytes;
     owner->live.store((uint32_t)required.size() + 1);
   }
 
-  // Each required slot gets its record before any state is read. A slot with nothing to load settles here.
+  // Recorded slots publish protection before reading state; headroom slots use their inherited ticket.
+  // A slot with nothing to load settles here.
   for (size_t i = 0; i < required.size(); ++i) {
+    LedgerImpl& ledger = *ownerLedger;
     Demand& demand = owner->demands[i];
     demand.owner = owner;
     demand.slot = (uint32_t)i;
@@ -397,9 +412,10 @@ void Engine::submit(LedgerImpl& ledger, std::span<const CacheRead> required, std
         ChunkRange range = chunksOf(file->pin, demand.offset, protectedBytes);
         demand.first = range.first;
         demand.last = range.last;
-        if (!ledger.pin.holds(range.key, range.last)) {
+        if ((ledger.unrecorded && !file->pin.rangeResident(range.first, range.last)) ||
+            (!ledger.unrecorded && !ledger.pin.holds(range.key, range.last))) {
           demand.handle = read.file;
-          appendPending(ledger, demand);
+          if (!ledger.unrecorded) appendPending(ledger, demand);
           asks.push_back(Ask{file, demand.first, demand.last, (uint32_t)i, false});
           planned = true;
         }
@@ -440,7 +456,7 @@ void Engine::submit(LedgerImpl& ledger, std::span<const CacheRead> required, std
           // Bookkeeping for the ask could not be reserved under the lock.
           if (demand) {
             try {
-              throwFull(full.bytes, demand->observedPinned, demand->attempted);
+              throwFull(full.bytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
             } catch (...) {
               failDemand(*demand, std::current_exception());
             }

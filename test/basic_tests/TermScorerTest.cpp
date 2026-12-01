@@ -3628,8 +3628,9 @@ TEST_F(TermScorerTest, lazyHeaderParsesStayBelowDenseTermGroupCount) {
   EXPECT_TRUE(std::isfinite(scorer->getMaxScoreForSetup(PostingsReader::END)));
   EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
   EXPECT_EQ(scorer->advanceShallowForSetup(0), DocsEnumMeta::L1_DOCS - 1);
-  EXPECT_GT(SkipStats::impactGroupHeaderParses, 0);
-  EXPECT_LT(SkipStats::impactGroupHeaderParses, scorer->impacts.numGroups());
+  EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
+  EXPECT_GT(scorer->impacts.maxGroupImpactInRange(0, 0), 0.0f);
+  EXPECT_EQ(SkipStats::impactGroupHeaderParses, 1);
 
   int64_t parsedBeforeDeath = SkipStats::impactGroupHeaderParses;
   int64_t skipped = 0;

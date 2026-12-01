@@ -158,6 +158,8 @@ void Engine::growPassBuffers(size_t want) noexcept {
 
 PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
   PassResult result;
+  if (!opts.evict) return result;
+  if (!finishDrain()) { result.drainBlocked = true; return result; }
   auto started = std::chrono::steady_clock::now();
   counters.passes.fetch_add(1, std::memory_order_relaxed);
   victimCount = 0;
@@ -250,14 +252,20 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
 }
 
 PassResult Engine::reclaimFor(uint64_t needed) noexcept {
+  switchHeadroom(HeadroomSwitch::REQUIRED);
   counters.admissionAttempts.fetch_add(1, std::memory_order_relaxed);
-  std::lock_guard<std::mutex> lock(reclaimMu);
-  PassResult result = pass(std::max(needed, opts.reclaimBatchBytes), true);
-  drainClosedLocked(false);
+  PassResult result;
+  {
+    std::lock_guard<std::mutex> lock(reclaimMu);
+    result = pass(std::max(needed, opts.reclaimBatchBytes), true);
+    drainClosedLocked(false);
+  }
+  hook(HookPoint::ADMISSION_RECLAIMED);
   return result;
 }
 
 uint64_t Engine::reclaimNow(uint64_t targetBytes, bool force) {
+  switchHeadroom(HeadroomSwitch::EXPLICIT);
   std::lock_guard<std::mutex> lock(reclaimMu);
   PassResult result = pass(targetBytes, force);
   drainClosedLocked(false);
@@ -276,6 +284,7 @@ void Engine::settleClosed() {
 // revived in the meantime simply leaves the list; it cannot be closed again during the scan, since a
 // close waits for reclaimMu. A state with a box whose close is still on its way stays for that close.
 void Engine::drainClosedLocked(bool all) noexcept {
+  progressGrace();
   FileImpl* list;
   {
     std::lock_guard<std::mutex> lock(closingMu);
@@ -290,7 +299,7 @@ void Engine::drainClosedLocked(bool all) noexcept {
     while (list) {
       FileImpl* file = list;
       list = file->closeNext;
-      if (all || !file->pinnedSeen) {
+      if (file->closeEpoch <= graceDone && (all || !file->pinnedSeen)) {
         file->pinnedMark = false;
         file->closeNext = candidates;
         candidates = file;
@@ -342,6 +351,11 @@ void Engine::drainClosedLocked(bool all) noexcept {
       closedHead = file;
     }
   }
+  uint64_t waitingBytes = 0;
+  for (FileImpl* file = closedHead; file; file = file->closeNext) {
+    if (file->closeEpoch > graceDone) waitingBytes += file->chargedBytes.load(std::memory_order_relaxed);
+  }
+  closedGraceBytes.store(waitingBytes, std::memory_order_relaxed);
   while (doomed) {
     FileImpl* file = doomed;
     doomed = file->closeNext;
@@ -352,28 +366,44 @@ void Engine::drainClosedLocked(bool all) noexcept {
 void Engine::reclaimLoop() noexcept {
   auto backoff = std::chrono::microseconds(0);
   while (!stopping.load()) {
-    if (budget.headroom() >= (int64_t)opts.reclaimReserveBytes) {
-      uint32_t seen = kick.load();
-      sleeping.store(true);
-      if (budget.headroom() >= (int64_t)opts.reclaimReserveBytes && !stopping.load()) kick.wait(seen);
-      sleeping.store(false);
-      backoff = std::chrono::microseconds(0);
-      continue;
-    }
+    uint32_t seen = kick.load();
+    int waitBank = -1; // Two means both banks: the one-way pressure drain.
+    bool needsPass = false;
     PassResult result;
     {
       std::lock_guard<std::mutex> lock(reclaimMu);
-      result = pass(opts.reclaimBatchBytes, false);
       drainClosedLocked(false);
+      if ((headroomGate.load() & 1) && !headroomDrained.load()) waitBank = 2;
+      else if (gracePending) waitBank = (int)((gracePending - 1) & 1);
+      needsPass = reserveLow() && finishDrain();
+      if (needsPass) result = pass(opts.reclaimBatchBytes, false);
     }
-    if (result.freedBytes) {
-      backoff = std::chrono::microseconds(0);
-    } else {
-      // Everything the hand found is pinned or young. Do not spin on it.
-      backoff = backoff.count() ? backoff * 2 : std::chrono::microseconds(200);
-      backoff = std::min(backoff, std::chrono::microseconds(20000));
-      std::this_thread::sleep_for(backoff);
+    if (needsPass) {
+      if (result.freedBytes) backoff = std::chrono::microseconds(0);
+      else {
+        backoff = backoff.count() ? std::min(backoff * 2, std::chrono::microseconds(20000))
+                                 : std::chrono::microseconds(200);
+        std::this_thread::sleep_for(backoff);
+      }
+      continue;
     }
+    if (opts.testHook && kick.load() == seen) hook(waitBank >= 0 ? HookPoint::HEADROOM_ARM : HookPoint::PRESSURE_ARM);
+    sleeping.store(true);
+    if (waitBank >= 0) headroomWaiting.store(true);
+    // One arm/recheck/wait discipline: an event before arming is observed by this SC predicate
+    // check; an event after the check observes the armed flag and changes kick before notifying.
+    // A headroom drain or close grace waits on its counts, even if the budget is already low.
+    // Every grace seal/completion and drain completion changes kick, including foreground work:
+    // a saved bank cannot remain a wait predicate after its full generation or state changed.
+    bool waiting = waitBank == 2 ? headroomCount(0) || headroomCount(1)
+        : waitBank >= 0 ? headroomCount((uint32_t)waitBank) != 0 : !reserveLow();
+    if (waiting && !stopping.load()) {
+      // This hook reaches the notification-dependent window only with the sampled sequence current.
+      if (opts.testHook && kick.load() == seen) hook(waitBank >= 0 ? HookPoint::HEADROOM_WAIT : HookPoint::PRESSURE_WAIT);
+      kick.wait(seen);
+    }
+    if (waitBank >= 0) headroomWaiting.store(false);
+    sleeping.store(false);
   }
 }
 

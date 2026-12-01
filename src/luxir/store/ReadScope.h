@@ -10,10 +10,11 @@
 
 namespace luxir {
 
+namespace cache { class ScopeOwner; }
 class ReadRound;
 
 class ReadScope {
-  struct Impl;
+  using Impl = cache::ScopeOwner;
   std::atomic<Impl*> impl = nullptr;  // Published on the first cached pin; owned until joined destruction.
   ReadRole scopeRole;
   std::shared_ptr<PinAccount> account;
@@ -29,6 +30,7 @@ public:
   ReadScope& operator=(ReadScope&&) = delete;
   std::optional<ReadView> tryPin(ReadRange range);
   ReadView pin(ReadRange range);
+  const char* protection() const; // Profile-only: none, headroom, recorded or mixed across cached engines.
 };
 
 } // namespace luxir

@@ -44,7 +44,7 @@ protected:
     helper = std::make_unique<CollectionHelper>("prune");
     helper->clear();
     auto writer = helper->getIndexWriter();
-    writer->mergePolicy->setMergeFactor(100);
+    writer->setMergeFactor(100);
     // Let routed filters in the one- and two-document segments enter the cache.
     writer->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
     QueryPruning::disableForTests = false;
@@ -487,20 +487,35 @@ TEST_F(SegmentPruningTest, statisticsSeeksSkipOnlyProvenAbsence) {
   Query::Context context(pool, *reader);
   auto* field = context.getCachedFieldInfo("body_t");
   ASSERT_NE(nullptr, field);
-  auto* aardvark = context.getCachedTerminfo(*field, "aardvark");
+  auto* aardvark = context.getCachedTerminfo(*field, "aardvark", TERM_STATS | TERM_DOCS);
   ASSERT_NE(nullptr, aardvark);
   EXPECT_EQ(3, aardvark->termStats.docFreq);
   for (size_t ord = 0; ord < 3; ord++) {
     // Only the first segment's term bounds admit aardvark: no other
     // dictionary is even opened for it.
-    EXPECT_EQ(ord == 0, field->termsEnums[ord] != nullptr) << ord;
+    if (!field->staged()) { EXPECT_EQ(ord == 0, field->termsEnums[ord] != nullptr) << ord; }
     EXPECT_EQ(ord == 0, aardvark->postingsStates[ord] != nullptr) << ord;
   }
   // A term inside every segment's bounds is seeked everywhere.
-  auto* common = context.getCachedTerminfo(*field, "common");
+  auto* common = context.getCachedTerminfo(*field, "common", TERM_STATS | TERM_DOCS);
   ASSERT_NE(nullptr, common);
   EXPECT_EQ(9, common->termStats.docFreq);
   EXPECT_EQ(12, common->termStats.totalTermFreq);
+}
+
+TEST_F(SegmentPruningTest, independentPhraseAndResetDomainRootsKeepTheirOwnSegments) {
+  indexThreeSegments();
+  std::string json = R"({"ops":{
+    "first":{"top_docs":{"query":{"boolean":{
+      "required":[{"phrase":{"field":"body_t","text":"aardvark common"}}],
+      "filter":[{"range":{"field":"price_i","lte":3}}]}},"get_scores":true,"count_limit":-1,
+      "ops":{"reset":{"domain":{"query":"price_i:[21 TO 23]"},"top_docs":{
+        "query":{"phrase":{"field":"body_t","text":"common zebra"}},"get_scores":true,"count_limit":-1}}}}},
+    "last":{"top_docs":{"query":{"boolean":{
+      "required":[{"phrase":{"field":"body_t","text":"common zebra"}}],
+      "filter":[{"range":{"field":"price_i","gte":21}}]}},"get_scores":true,"count_limit":-1}}
+  }})";
+  expectSameWithAndWithoutPruning(json);
 }
 
 TEST_F(SegmentPruningTest, unprunedScorersAgreeWithSegmentEvidence) {

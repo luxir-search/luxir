@@ -53,6 +53,7 @@ void ToParentQuery::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t 
                                  float multiplier) const {
   auto effective = reduction;
   int32_t childFlags = childWeightMode(flags, effective, multiplier);
+  // Changing planning identity clears the parent mask; the child Context also starts unrestricted.
   reads.child(*child, source, childFlags);
 }
 
@@ -90,8 +91,12 @@ void BooleanQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, 
       }
     }
     for (auto* query : plan.optionalForWeight(flags)) reads.child(*query, planning, flags, multiplier);
-    for (auto* query : plan.prohibited) reads.child(*query, planning, exclusionWeightFlags(flags));
-    for (auto* query : plan.filter) reads.child(*query, planning, filterWeightFlags(flags));
+    auto filter = [&](Query& child, int32_t childFlags) {
+      if (mayRequirePreparation() && reads.hasSegmentRestriction(planning)) reads.root(child, planning, childFlags);
+      else reads.child(child, planning, childFlags);
+    };
+    for (auto* query : plan.prohibited) filter(*query, exclusionWeightFlags(flags));
+    for (auto* query : plan.filter) filter(*query, filterWeightFlags(flags));
   });
 }
 

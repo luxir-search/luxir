@@ -76,7 +76,7 @@ protected:
 TEST_F(SharedFilesTest, committedFileGoesWhenNoSegmentOfTheNextSnapshotListsIt) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(100);
+  iw->setMergeFactor(100);
   ASSERT_TRUE(helper.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.index(flatdoc("id", "b"), UpdateMessage::COMMIT).success);
   ASSERT_EQ(2u, helper.durableSegmentCount());
@@ -100,7 +100,7 @@ TEST_F(SharedFilesTest, committedFileGoesWhenNoSegmentOfTheNextSnapshotListsIt) 
 TEST_F(SharedFilesTest, committedFileSurvivesWhileAnotherSegmentListsIt) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(100);
+  iw->setMergeFactor(100);
   ASSERT_TRUE(helper.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
   auto shared = writeFile(iw->dir, "x01");
   attachToAll(*iw, shared);  // listed by a's segment only
@@ -125,7 +125,7 @@ TEST_F(SharedFilesTest, committedFileSurvivesWhileAnotherSegmentListsIt) {
 TEST_F(SharedFilesTest, uncommittedSegmentsFileGoesWhenTheyAreMergedAway) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(100);
+  iw->setMergeFactor(100);
   flushSegment(*iw, "a");
   flushSegment(*iw, "b");
   // Flushes complete in the background; the segments appear once they do.

@@ -210,3 +210,51 @@ TEST_F(PhraseCapabilityShapeTest,
   EXPECT_EQ((std::vector<int32_t>{0, 1, 2, 4}),
             weight->conjunctionOrderForTests(segment, true));
 }
+
+class PhraseTotalTermFreqTest : public LuxirTest {};
+
+TEST_F(PhraseTotalTermFreqTest, wideConstruction) {
+  CollectionHelper helper;
+  MemPool pool;
+  ASSERT_TRUE(helper.indexAll(
+      {flatdoc("id", "0", "body_w", "common rare"),
+       flatdoc("id", "1", "body_w", "common rare"),
+       flatdoc("id", "2", "body_w", "common rare"),
+       flatdoc("id", "3", "body_w", "common rare")}, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  for (int64_t total : {(int64_t) INT32_MAX, (int64_t) INT32_MAX + 1, (int64_t) UINT32_MAX, (int64_t) UINT32_MAX + 1}) {
+    for (int32_t slop : {0, 2}) {
+      SCOPED_TRACE(std::format("ttf={} slop={}", total, slop));
+      std::array<std::string_view, 2> terms{"common", "rare"};
+      std::array<int32_t, 2> positions{0, 1};
+      PhraseQuery query("body_w", terms, positions, slop);
+      Query::Context context(pool, *reader);
+      auto* field = context.getCachedFieldInfo("body_w");
+      // Substitute boundary statistics on real postings; construct, but do not consume them.
+      for (int32_t i = 0; i < 2; i++) {
+        auto* info = context.getCachedTerminfo(*field, terms[i], TERM_STATS | TERM_DOCS | TERM_POSITIONS);
+        for (auto& segment : reader->segments()) {
+          // Direct fields may alias one array across the docs, positions and metadata views.
+          for (auto** states : {info->postingsStates, info->positionsStates, info->metadataStates}) {
+            auto& saved = states[segment.ord];
+            if (saved == nullptr || saved->totalTermFreq == total + (1 - i)) continue;
+            auto* state = pool.make<TermsEnum::PostingsState>(*saved);
+            state->totalTermFreq = total + (1 - i);
+            saved = state;
+          }
+        }
+      }
+      auto* weight = dynamic_cast<PhraseQuery::Weight*>(query.createWeight(context, 0));
+      ASSERT_NE(nullptr, weight);
+      for (auto& segment : reader->segments()) {
+        EXPECT_EQ((std::vector<int32_t>{1, 0}), weight->conjunctionOrderForTests(segment));
+        auto* supplier = weight->scorerSupplier(pool, segment);
+        ASSERT_NE(nullptr, supplier);
+        auto* scorer = buildScorerForTests(pool, *supplier, supplier->cost());
+        ASSERT_NE(nullptr, scorer);
+        EXPECT_GT(scorer->matchCost(), (float) total / 4.0f);
+        EXPECT_TRUE(std::isfinite(scorer->matchCost()));
+      }
+    }
+  }
+}
