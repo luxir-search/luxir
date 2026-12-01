@@ -365,6 +365,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
   instead.
 - Facet controls: limit, mincount, and a missing bucket. Counts are exact by
   default.
+- [Bucket order and paging](guide/faceting.md#bucket-order-and-paging): sort
+  field facets by count, value, or metrics, page through values in value
+  order with `after`, and page through key tuples of several fields with
+  [composite buckets](guide/faceting.md#composite-buckets).
 
 ## Vector search
 
