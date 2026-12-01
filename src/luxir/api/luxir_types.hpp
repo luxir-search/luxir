@@ -1054,8 +1054,17 @@ struct TermFilter {
   uint32_t partition = 0;
   uint32_t num_partitions = 0;
 };
+struct CompositeSource {
+  using SortDir = luxir::api::SortSpec_::SortDir;
+  std::string_view field;
+  double interval = 0;
+  double offset = 0;
+  SortDir order = SortDir::UNKNOWN;
+  bool missing_bucket = false;
+};
 struct FieldFacet {
   std::optional<FieldFacet_::CountUnit> count_unit;
+  std::span<const CompositeSource> sources;
   ::hpp_proto::optional_indirect_view<Collapse> count_distinct;
   std::string_view field;
   std::optional<std::int64_t> limit;
@@ -1064,8 +1073,10 @@ struct FieldFacet {
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
   ::hpp_proto::optional_indirect_view<Val> selected;
   std::optional<TermFilter> term_filter;
+  ::hpp_proto::optional_indirect_view<Val> after;
   SelectionMode selection_mode = SelectionMode::ANY;
   bool missing = false;
+  bool other_count = false;
 };
 struct QueryBucket {
   std::string_view name;
@@ -1134,6 +1145,7 @@ struct FacetResult {                                           // needs Column (
   std::optional<std::int64_t> missing;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> ops;
   int64_t offset = 0;
+  std::optional<std::int64_t> other_count;
 };
 struct Val {                                                   // needs Map,ArrVal,Arr*,Vector,ArrVector,DocList,FacetResult
   std::variant<std::monostate, google::protobuf::NullValue, std::string_view, std::int64_t,
