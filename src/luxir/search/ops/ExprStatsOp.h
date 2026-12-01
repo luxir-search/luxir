@@ -249,7 +249,11 @@ public:
       if (ordinals) {
         forEachOrdValue(domain, *bound.stringColumn->ords, binding.ordMapping,
                         maxDoc, missing, consume);
-      } else {
+      } else if (disableColumnBatchWalkForTests
+                 || !forEachIntColBatch(domain, *bound.column, maxDoc, missing,
+                        [&](std::span<const int64_t> batch) {
+                          accumulator.addRawBatch(binding.producerIndex, batch, root.columnType);
+                        })) {
         forEachIntColValue(domain, *bound.column, maxDoc, missing, consume);
       }
       if (count != 0) flush();
