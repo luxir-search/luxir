@@ -1478,6 +1478,7 @@ public:
     NumericPredicateQuery& query;
     IndexReader::FieldSegments segInfos;
     float constantScore;
+    bool noSortedWindow = false;  // set only by the test seams
 
     // Crossing values cost about 2x a dense scan. Require at least
     // half the values to be structurally prunable before using zone maps.
@@ -1624,7 +1625,7 @@ public:
     };
     std::optional<SortedWindow> sortedWindow(IndexReader::Segment& segment, IntColReader& reader) const {
       const auto& sort = segment.segInfo.sort;
-      if (!sort || disableSortedWindow || query.forcedArm || query.isExactSet()) return std::nullopt;
+      if (!sort || disableSortedWindow || noSortedWindow || query.forcedArm || query.isExactSet()) return std::nullopt;
       const auto& lead = sort->keys.front();
       if (lead.order == IndexSortKey::Order::HILBERT || lead.field != query.getField()) return std::nullopt;
       if (reader.multiValued() || reader.numValues() != reader.docsWithField()) return std::nullopt;
@@ -2601,16 +2602,28 @@ public:
           targetPool, supplier->makePlanContext(demand))->build(targetPool);
     }
 
+    // The arm seams below need the ordinary supplier; on a segment in index
+    // sort order the range would otherwise come back as a docid window.
+    Supplier* ordinarySupplierForTests(MemPool& targetPool, IndexReader::Segment& segment) {
+      struct Restore {
+        bool& flag;
+        bool saved;
+        ~Restore() { flag = saved; }
+      } restore{noSortedWindow, noSortedWindow};
+      noSortedWindow = true;
+      return static_cast<Supplier*>(scorerSupplier(targetPool, segment));
+    }
+
     Query::Scorer* createPointsScorerForTests(MemPool& targetPool,
                                               IndexReader::Segment& segment) {
-      auto* supplier = static_cast<Supplier*>(scorerSupplier(targetPool, segment));
+      auto* supplier = ordinarySupplierForTests(targetPool, segment);
       return supplier == nullptr ? nullptr
           : supplier->createPointsScorerForTests(targetPool);
     }
 
     Query::Scorer* createComplementScorerForTests(
         MemPool& targetPool, IndexReader::Segment& segment) {
-      auto* supplier = static_cast<Supplier*>(scorerSupplier(targetPool, segment));
+      auto* supplier = ordinarySupplierForTests(targetPool, segment);
       return supplier == nullptr ? nullptr
           : supplier->createComplementScorerForTests(targetPool);
     }
