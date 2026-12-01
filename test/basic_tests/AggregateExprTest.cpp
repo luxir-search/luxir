@@ -2971,6 +2971,8 @@ TEST_F(AggregateExprTest, rangeFacetFeedsExprChildrenInBindingBlocks) {
 
   size_t blocks = 0;
   auto guard = facetAggregateOverrides();
+  // Column metrics would otherwise join the count pass.
+  forcedFacetSubOpInline = FacetSubOpInlineMode::SORT_KEY_ONLY;
   forcedRangeFacetBucketDomainByteBudget = 1;
   forcedRangeFacetBindingStateChunkBytes = 64 * 1024;
   facetBucketBlockCounter = &blocks;
@@ -3010,6 +3012,99 @@ TEST_F(AggregateExprTest, rangeFacetFeedsExprChildrenInBindingBlocks) {
   blocks = 0;
   run(heavyExpression, 100);
   EXPECT_GT(blocks, 1u);
+}
+
+// Column metrics under int field facets and range facets join the count pass
+// (keyed batches, whole zones as runs) and match the bucket-domain feed and
+// the per-document inline path, NaN counts included.
+TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++) {
+      int id = segment * 1500 + i;
+      // x_i is missing on every fifth doc; y_d (exact quarters) is NaN on
+      // every ninth; seq_i and when_dt (one per minute) are time-ordered.
+      double y = id % 9 == 0 ? std::numeric_limits<double>::quiet_NaN() : (id % 40) / 4.0;
+      Doc doc = flatdoc("id", std::to_string(id), "bucket_i", (int64_t)(id % 7),
+          "seq_i", (int64_t)(id / 600), "y_d", y,
+          "when_dt", (int64_t)(1704067200000LL + (int64_t)id * 60000),
+          "tags_is", std::vector<int64_t>{id % 3, id % 3 + 1});
+      if (id % 5 != 0) doc.push_back(NameVal{"x_i", (int64_t)(id % 101 - 50)});
+      docs.push_back(std::move(doc));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  auto guard = facetAggregateOverrides();
+  auto stats = [](std::string_view f) {
+    std::string s(f);
+    return "{\"n\":\"sum(count(" + s + "))\",\"lo\":\"min(" + s + ")\",\"hi\":\"max(" + s
+        + ")\",\"mean\":\"avg(" + s + ")\",\"total\":\"sum(" + s + ")\"}";
+  };
+  auto facet = [](std::string_view body, const std::string& ops, std::string_view query = "") {
+    return std::string("{") + (query.empty() ? "" : "\"query\":\"" + std::string(query) + "\",")
+        + "\"ops\":{\"f\":{" + std::string(body) + ",\"ops\":" + ops + "}}}}";
+  };
+  struct Case {
+    std::string json;
+    bool inlined;
+    bool keyed;
+    bool runs;
+  };
+  std::vector<Case> cases{
+    {facet(R"("field_facet":{"field":"bucket_i","limit":2)", stats("x_i")), true, true, false},
+    {facet(R"("field_facet":{"field":"bucket_i","limit":1,"sort":[{"expr":"total","dir":"desc"}])", stats("y_d")), true, true, false},
+    {facet(R"("field_facet":{"field":"tags_is","limit":-1)", stats("y_d")), true, false, false},
+    // A multi-valued int facet folds per document; seven values over a
+    // one-bucket page stay on the bucket-domain feed, which reads less.
+    {facet(R"("field_facet":{"field":"bucket_i","limit":1)", stats("x_i")), false, false, false},
+    {facet(R"("range_facet":{"field":"bucket_i","start":0,"end":9,"gap":2,"mincount":0)", stats("x_i")), true, true, false},
+    {facet(R"("range_facet":{"field":"bucket_i","start":1,"end":6,"gap":1)", stats("y_d"), "x_i:[0 TO *]"), true, true, false},
+    {facet(R"("range_facet":{"field":"tags_is","start":0,"end":4,"gap":1)", stats("x_i")), true, true, false},
+    {facet(R"("range_facet":{"field":"bucket_i","bounds":"data","gap":2)", stats("x_i")), true, true, false},
+    {facet(R"("range_facet":{"field":"tags_is","bounds":"data","gap":1)", stats("y_d"), "x_i:[0 TO *]"), true, true, false},
+    {facet(R"("range_facet":{"field":"seq_i","start":0,"end":8,"gap":1)", stats("y_d")), true, true, true},
+    {facet(R"("range_facet":{"field":"seq_i","start":0,"end":8,"gap":2)", stats("x_i"), "bucket_i:[0 TO 4]"), true, true, true},
+    {facet(R"("range_facet":{"field":"when_dt","start":"2024-01-01","end":"2024-01-05","gap":86400000)", stats("y_d")), true, true, true},
+    {facet(R"("range_facet":{"field":"when_dt","bounds":"data","calendar_gap":{"n":1,"unit":"day"})", stats("x_i")), true, true, true},
+    // An expression input keeps the bucket-domain feed.
+    {facet(R"("range_facet":{"field":"bucket_i","start":0,"end":9,"gap":3)", R"json({"m":"sum(x_i*2)"})json"), false, false, false},
+  };
+  for (auto& [json, inlined, keyed, runs] : cases) {
+    SCOPED_TRACE(json);
+    struct Run {
+      SketchResults values;
+      size_t tables;
+      size_t batches;
+      int64_t zoneRuns;
+    };
+    auto run = [&](FacetSubOpInlineMode mode, bool perDoc) {
+      SearchOverridesGuard modeGuard(forcedFacetSubOpInline, inlineFacetEntryStatsForTests,
+                                     disableKeyedInlineBatchesForTests);
+      forcedFacetSubOpInline = mode;
+      disableKeyedInlineBatchesForTests = perDoc;
+      InlineFacetEntryStats entryStats;
+      inlineFacetEntryStatsForTests = &entryStats;
+      AggregateExecutionStats executionStats;
+      SkipStatsScope skips;
+      auto values = runSharedSketchRequest(helper, json, executionStats).values;
+      return Run{std::move(values),
+                 entryStats.denseTables.load() + entryStats.sparseTables.load(),
+                 entryStats.keyedBatches.load(), (int64_t)SkipStats::rangeFacetZoneRuns};
+    };
+    Run domains = run(FacetSubOpInlineMode::SORT_KEY_ONLY, false);
+    Run fused = run(FacetSubOpInlineMode::AUTO, false);
+    Run perDoc = run(FacetSubOpInlineMode::AUTO, true);
+    EXPECT_FALSE(fused.values.empty());
+    EXPECT_EQ(domains.values, fused.values);
+    EXPECT_EQ(domains.values, perDoc.values);
+    EXPECT_EQ(inlined, fused.tables > 0);
+    EXPECT_EQ(keyed, fused.batches > 0);
+    if (runs) {
+      EXPECT_GT(fused.zoneRuns, 0);
+    }
+  }
 }
 
 TEST_F(AggregateExprTest, denseTableHugePageBoundaryAndReuse) {
