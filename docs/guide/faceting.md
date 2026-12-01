@@ -394,12 +394,36 @@ shortest form is a bare expression string in an operation position:
 "average_price": "avg(price_f)"
 ```
 
-The aggregates are `avg`, `sum`, `min`, `max`, `cardinality`, `percentile`, and
-`percentile_rank`. Their value arguments use the same expression language as
-[sort expressions](searching.md#sorting):
+The aggregates are `avg`, `sum`, `min`, `max`, `value_count`, `cardinality`,
+`percentile`, and `percentile_rank`. Their value arguments use the same expression
+language as [sort expressions](searching.md#sorting):
 arithmetic, parentheses, `def`, unary math, and per-document array reducers.
-`sum(count(field))` counts values, like Elasticsearch `value_count`, for
-numeric, boolean, date, STRING, ID and GEO_POINT fields alike.
+
+`value_count(field)` counts values like Elasticsearch `value_count`, for
+numeric, boolean, date, IP, decimal, STRING, ID and GEO_POINT fields alike: a
+multi-valued document adds each of its values and a document without the
+field adds nothing. Repeats within one document follow Elasticsearch too: a
+STRING, ID or IP field counts each distinct value of a document once
+(Elasticsearch keeps `keyword` and `ip` values as a sorted set), while numeric,
+boolean, date and GEO_POINT fields count every repeat. A
+[set](schema.md#multi-valued-modes) already holds a repeated value once; an
+array keeps repeats, so `["a", "a"]` in a STRING or IP array counts 1. A nested
+row is its own document. A NaN in a FLOAT or DOUBLE field is not a value. The
+count is an int64 and is `0`, not null, when nothing matches. On a bare field
+other than a STRING, ID or IP array it reads only how many values each document
+holds, never the values: a whole segment answers from metadata, and a filter or
+deletes intersect the field's documents or walk their value ranks. A FLOAT or
+DOUBLE segment that holds NaN reads its values instead, and a STRING, ID or IP
+array reads each document's values to find the distinct ones. Either way it
+joins the fused per-facet column pass beside `avg`, `sum`, `min`, and `max`.
+Over any other expression it counts the present values the expression yields
+per document.
+
+`sum(count(field))` counts every stored value of a bare field, repeats
+included: `["a", "a"]` counts 2. It runs as a native value count that reads only
+each document's value count, so it also joins the fused column pass; it is null,
+as a `sum` over nothing is, when no document matches. Any other `count()`
+argument (`sum(count(price_i * 2))`) is evaluated per document.
 A composite metric is a single expression:
 
 ```json
