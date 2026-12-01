@@ -562,6 +562,34 @@ There is no automatic retraining. Changing `zstd_dictionary`,
 merge can train another. After a restart, the dictionary from the largest
 live segment carrying one is used.
 
+### Merge policy
+
+Segments written by flushes are merged in the background. The top-level
+`merge_policy` chooses how: `name` selects a registered policy and `params`
+configures it. Without one, the collection uses `log` with the node's
+`--indexing.merge-factor` (default 10).
+
+```http
+POST /collections/logs/_schema
+
+{
+  "merge_policy": {"name": "log", "params": {"merge_factor": 4}}
+}
+```
+
+| Policy | Params | Behavior |
+|---|---|---|
+| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its row count (its documents, or a nested field's child rows when there are more). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first |
+
+Plugins can register other policies, for example one that merges only
+segments with overlapping ranges on a timestamp or tenant field, so each
+segment covers a narrow range. A request that supplies an unknown name or an
+invalid param fails and lists what is valid. A `mode=set` update that omits
+`merge_policy` keeps the collection's policy without re-checking it. Changes
+apply to subsequent merge decisions. If the binary no longer has a policy
+named in the stored schema, the collection loads with a warning and merges
+with the default policy.
+
 ## Text analysis
 
 A text analyzer applies an ordered list of `char_filters` to the whole value,

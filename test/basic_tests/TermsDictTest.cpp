@@ -1673,7 +1673,7 @@ TEST_F(TermsDictTest, PackedTailSizes) {
 // headerless (DOCS_BLOCK_SIZE - 1) boundaries in both directions.
 TEST_F(TermsDictTest, LowDfKeywordsSearchAcrossDeletesAndMerge) {
   CollectionHelper helper;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   const std::vector<int32_t> tags = {1, 2, 3, 64, 127, 128, 129};
   std::map<std::string, std::vector<std::string>> tagIds;
   std::vector<std::string> deletes;

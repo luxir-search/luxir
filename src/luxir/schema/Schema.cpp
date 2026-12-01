@@ -8,6 +8,8 @@
 #include "luxir/api/build.h"
 #include "luxir/api/padded_input.h"
 #include "luxir/api/luxir_types.hpp"
+#include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/util/log.h"
 
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
@@ -997,6 +999,23 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   }
   std::ranges::sort(resources, {}, &ResourcePair::first);
 
+  // Validate an explicit policy selection. An invalid stored selection is
+  // kept with a warning, and the writer falls back to the default policy.
+  // An update that omits the policy shares the base spec without rechecking
+  // it, so the writer can keep its current policy instance.
+  if (def.merge_policy) {
+    const auto& mergePolicy = *def.merge_policy;
+    try {
+      MergePolicyRegistry::global().validate(mergePolicy.name, mergePolicy.params);
+    } catch (const std::invalid_argument& e) {
+      if (invalidStopWords == InvalidStopWords::REJECT) throw SchemaError(std::string("merge_policy: ") + e.what());
+      LOG_WARN("Stored merge_policy is invalid, merging with the default policy: {}", e.what());
+    }
+    schema->mergePolicy = std::make_shared<const MergePolicySpec>(mergePolicy);
+  } else if (base) {
+    schema->mergePolicy = base->mergePolicy;
+  }
+
   // Materialize the reserved fields when absent: a REPLACE_ALL that omits them gets
   // working defaults instead of a silently broken collection.
   auto hasEntry = [&](std::string_view name) {
@@ -1054,6 +1073,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(templatePairs.data(), templatePairs.size()));
     src.stored_resources = luxir::api::map_view<std::string_view, api::StoredResourceDef>(
       std::span<const ResourcePair>(resources.data(), resources.size()));
+    src.merge_policy = def.merge_policy ? def.merge_policy : baseSrc.merge_policy;
     schema->sourceDef_ = serializeSchemaDef(src);
   }
 
