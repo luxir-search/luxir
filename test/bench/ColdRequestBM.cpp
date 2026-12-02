@@ -719,6 +719,7 @@ struct BaselineCell {
   bool present = false;
   bool commonFirst = false;
   bool stored = false;
+  bool scattered = false;
 
   bool dead(int segment) const {
     return !present && (shape == Shape::ABSENT_PHRASE || (shape == Shape::RARE_AND && segment != 0));
@@ -738,6 +739,14 @@ int baselineDocs(Shape shape) {
   if (shape == Shape::RARE_AND) return 1 << 17;
   if (shape == Shape::FAR_SEEK) return 1 << 20;
   return 1 << 21;
+}
+
+std::vector<int32_t> storedHits(const BaselineCell& cell, int docs) {
+  int count = pageHits / cell.segments;
+  int spacing = cell.scattered ? std::min(docs, 8192) / pageHits : 1;
+  std::vector<int32_t> hits;
+  for (int i = 0; i < count; ++i) hits.push_back((i + (cell.scattered ? 1 : 0)) * spacing);
+  return hits;
 }
 
 void buildBaseline(CollectionHelper& helper, const BaselineCell& cell, int docs) {
@@ -765,16 +774,19 @@ void buildBaseline(CollectionHelper& helper, const BaselineCell& cell, int docs)
   SplitMix64 rng(7);
   std::vector<std::string> deletes;
   auto landings = farLandings(docs);
+  auto hits = storedHits(cell, docs);
   for (int segment = 0; segment < cell.segments; ++segment) {
     for (int start = 0; start < docs; start += 1024) {
       std::vector<Doc> batch;
       for (int doc = start; doc < std::min(start + 1024, docs); ++doc) {
+        bool hit = std::ranges::binary_search(hits, doc);
         auto id = cell.shape != Shape::SMALL_PAGE ? docId(segment, doc)
-            : doc < pageHits ? std::format("z{:016x}", rng()) : std::format("{:016x}", rng());
+            : std::format("{}{:016x}", hit ? "z" : "", rng());
+        if (cell.segments > 1 && cell.stored) id += std::to_string(segment);
         if (doc == docs - 1) deletes.push_back(id);
         auto row = flatdoc("id", std::move(id));
         if (cell.shape == Shape::SMALL_PAGE) {
-          if (doc < pageHits) row.emplace_back(body, std::string(witness));
+          if (hit) row.emplace_back(body, std::string(witness));
           if (doc < 8192) {
             std::string value;
             for (int i = 0; i < 8; ++i) std::format_to(std::back_inserter(value), "{:016x}", rng());
@@ -884,7 +896,8 @@ struct BaselineExtents {
   std::vector<LogicalPart> landings; // Replacement ranges within the whole extent the request asks for.
   uint64_t idDictionary = 0;
   uint64_t idOrdinals = 0;
-  uint64_t storedChunks = 0;
+  std::map<std::string, std::vector<LogicalPart>, std::less<>> storedLandings;
+  uint64_t directoryBytes = 0;
 };
 
 BaselineExtents baselineExtents(IndexReader& reader, const BaselineCell& cell, std::string_view label) {
@@ -974,7 +987,6 @@ BaselineExtents baselineExtents(IndexReader& reader, const BaselineCell& cell, s
           && id.ordColumn()->indexing == field_parts::OrdIndexing::DOC_ID, "expected a DIRECT id column");
       result.idDictionary = id.terms()->dictionaryBlocks().bytes;
       result.idOrdinals = values.bytes;
-      result.storedChunks = stored.chunks().bytes;
       part("id_blocks", id.terms()->dictionaryBlocks());
       part("id_offsets", id.termBlockOffsets());
       part("id_ordinals", values);
@@ -988,9 +1000,18 @@ BaselineExtents baselineExtents(IndexReader& reader, const BaselineCell& cell, s
         std::vector<int64_t> firstDocs, offsets;
         storedReader.readChunkDirectory(firstDocs, offsets);
         offsets.push_back(stored.chunksBytes);
-        size_t last = 0;
-        for (int i = 1; i < stored.numChunks && firstDocs[i] < pageHits; ++i) last = i;
-        result.landings.push_back({"hit_chunks", stored.location.offset(), (uint64_t)offsets[last + 1]});
+        auto file = Postings::getIndexFileName(core.segmentName(), stored.location.filenum());
+        auto& hits = result.storedLandings[file];
+        int chunk = 0;
+        int previous = -1;
+        for (int doc : storedHits(cell, seg.maxDoc())) {
+          while (chunk + 1 < stored.numChunks && firstDocs[chunk + 1] <= doc) ++chunk;
+          if (chunk == previous) continue;
+          hits.push_back({"hit_chunks", stored.location.offset() + offsets[chunk],
+                          (uint64_t)(offsets[chunk + 1] - offsets[chunk])});
+          previous = chunk;
+        }
+        result.directoryBytes += stored.firstDocs.bytes + stored.chunkOffsets.bytes;
       } else {
         uint64_t width = OrdColumnFormat::width(id.indexedTotals().numTerms);
         result.landings.push_back({"hit_ordinals", values.location.offset(), (pageHits * width + 7) / 8});
@@ -1029,6 +1050,7 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
                              std::string_view label) {
   Chunks projected, consumed;
   bool replaced = false;
+  size_t storedReplaced = 0;
   for (const auto& [file, extent, kind] : trace.entries()) {
     int index = extents.segments.contains(file) ? extents.segments.at(file) : -1;
     bool deadPhrasePart = cell.shape == Shape::OR_ABSENT_PHRASE && extents.parts.contains(file)
@@ -1054,7 +1076,9 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
         });
     if (replace) {
       replaced = true;
-      for (const auto& part : extents.landings) {
+      const auto& needed = cell.stored ? extents.storedLandings.at(file) : extents.landings;
+      if (cell.stored) ++storedReplaced;
+      for (const auto& part : needed) {
         std::fprintf(stderr, "baseline_needed %.*s %s %s %llu %llu\n", (int)label.size(), label.data(),
             file.c_str(), part.name, (unsigned long long)part.offset, (unsigned long long)part.bytes);
         ReadExtent need(extent.fileSize(), part.offset, part.bytes);
@@ -1067,16 +1091,25 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
   // Reconstruct the parent's asks for sizing. The measured union still comes from the trace.
   Chunks parentProjected = projected;
   for (const auto& [file, parts] : extents.parts) {
-    if (!cell.dead(extents.segments.at(file))) continue;
     for (const auto& part : parts) {
       std::string_view name(part.name);
-      if (name != "first_docs" && name != "second_docs" && name != "norms" && name != "presence"
-          && !(cell.shape == Shape::ABSENT_PHRASE && (name == "first_pos" || name == "second_pos"))) continue;
-      ReadExtent extent(sizes.at(file), part.offset, part.bytes);
-      addChunks(parentProjected, file, part.offset, extent.protectedLength(), chunk);
+      bool oldStored = cell.stored && (name == "stored_chunks" || name == "stored_first_docs"
+          || name == "stored_offsets" || name == "stored_names" || name == "stored_dictionary");
+      bool deadTerm = cell.dead(extents.segments.at(file))
+          && (name == "first_docs" || name == "second_docs" || name == "norms" || name == "presence"
+              || (cell.shape == Shape::ABSENT_PHRASE && (name == "first_pos" || name == "second_pos")));
+      if (oldStored || deadTerm) {
+        ReadExtent extent(sizes.at(file), part.offset, part.bytes);
+        addChunks(parentProjected, file, part.offset, extent.protectedLength(), chunk);
+      }
+      if (oldStored && name != "stored_chunks") {
+        ReadExtent extent(sizes.at(file), part.offset, part.bytes);
+        addChunks(consumed, file, part.offset, extent.protectedLength(), chunk);
+      }
     }
   }
   require(extents.landings.empty() || replaced, "whole extent missing from ample trace");
+  require(storedReplaced == extents.storedLandings.size(), "whole stored extent missing from ample trace");
   Footprints result;
   result.consumed = chunkUnionBytes(consumed, sizes, chunk);
   result.projected = chunkUnionBytes(projected, sizes, chunk);
@@ -1090,15 +1123,16 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
   uint64_t high = overhead + chunkUnionBytes(parentProjected, sizes, chunk, true);
   if (!unit_tests && !cell.present) require(high > low + chunk, "alignment erased the requested cache gap");
   result.cap = cell.present || high == low ? high + 2 * chunk : low + (high - low) / 2;
-  if (!unit_tests && cell.shape == Shape::SMALL_PAGE) {
-    require(result.cap < std::min({extents.idDictionary, extents.idOrdinals, extents.storedChunks}),
+  if (!unit_tests && cell.shape == Shape::SMALL_PAGE && !cell.stored) {
+    require(result.cap < std::min(extents.idDictionary, extents.idOrdinals),
             "small-page extent fits its constrained capacity: " + std::to_string(result.cap));
   }
   return result;
 }
 
 void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t chunk, bool constrained) {
-  int docs = baselineDocs(cell.shape);
+  int docs = cell.stored && cell.segments > 1 ? 8192 : baselineDocs(cell.shape);
+  if (unit_tests && cell.stored) docs = 2048;
   auto label = std::format("{}/segments:{}/dict:{}/chunk:{}/{}", cell.name, cell.segments,
       cell.large ? "large" : "small", chunk, constrained ? "constrained" : "ample");
   LuxirConfig config;
@@ -1301,6 +1335,16 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   state.counters["median_ms"] = 500 * (med.source.seconds + samples[(samples.size() - 1) / 2].source.seconds);
   state.counters["cap"] = options.capacityBytes;
   state.counters["C"] = footprint.consumed;
+  if (cell.stored) {
+    uint64_t bytes = 0, chunks = 0;
+    for (const auto& [file, hits] : extents.storedLandings) {
+      chunks += hits.size();
+      for (const auto& hit : hits) bytes += hit.bytes;
+    }
+    state.counters["hit_body_bytes"] = bytes;
+    state.counters["hit_chunks"] = chunks;
+    state.counters["directory_bytes"] = extents.directoryBytes;
+  }
   state.counters["U"] = footprint.projected;
   state.counters["parent_U"] = footprint.parentProjected;
   state.counters["calls"] = med.source.calls;
@@ -1367,7 +1411,12 @@ const bool registered = [] {
       BaselineCell{Shape::OR_ABSENT_PHRASE, "or_absent_phrase", 1},
       BaselineCell{Shape::FAR_SEEK, "far_seek", 1},
       BaselineCell{Shape::SMALL_PAGE, "small_page", 1},
-      BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored", .segments = 1, .stored = true}}) {
+      BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored", .segments = 1, .stored = true},
+      BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored", .segments = 10, .stored = true},
+      BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored_scattered", .segments = 1,
+                   .stored = true, .scattered = true},
+      BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored_scattered", .segments = 10,
+                   .stored = true, .scattered = true}}) {
     for (bool large : {false, true}) {
       if (large && cell.shape != Shape::RARE_AND) continue;
       cell.large = large;

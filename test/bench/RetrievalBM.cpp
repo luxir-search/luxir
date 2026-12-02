@@ -259,6 +259,76 @@ LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_medium256, 100, 56);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_large, 100, 96);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered100_small, 100, 0, true);
 
+static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
+                          bool withId = false, bool withSecond = false) {
+  CollectionHelper helper("retrieval_stored");
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(segments + 2);
+  SchemaBuilder schema;
+  for (const char* name : {"text", "other"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::TEXT;
+    field.index = api::FieldDef::IndexMode::NONE;
+    field.stored = true;
+  }
+  schema.set(helper.collection());
+
+  SplitMix64 rng(42);
+  constexpr int hits = 10;
+  for (int segment = 0; segment < segments; ++segment) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 2560 / segments; ++doc) {
+      bool hit = scattered ? doc % 256 == 128 : doc < hits / segments;
+      std::string value;
+      for (int i = 0; i < 8; ++i) std::format_to(std::back_inserter(value), "{:016x}", rng());
+      auto row = flatdoc("id", std::format("{:02}-{:04}", segment, doc),
+                         "body_w", hit ? "needle" : "filler", "text", value);
+      if (withSecond) row.emplace_back("other", std::move(value));
+      docs.push_back(std::move(row));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  BenchmarkReadIndex index(*writer);
+  ASSERT_EQ((size_t)segments, index.reader()->segments().size());
+  uint64_t directories = 0;
+  for (const auto& segment : index.reader()->segments()) {
+    const auto& part = *segment.postingsReader().fieldInfo(Postings::STORED_DEFAULT_RESOURCE)->stored();
+    directories += part.firstDocs.bytes + part.chunkOffsets.bytes;
+  }
+  state.counters["directory_bytes"] = directories;
+  state.counters["hit_chunks"] = scattered ? hits : segments;
+  std::vector<std::string> fields{"text"};
+  if (withId) fields.push_back("id");
+  if (withSecond) fields.push_back("other");
+  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery("body_w", "needle").fields(std::span<const std::string>(fields))
+        .limit(hits).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  auto direct = request(writer->snapshots.readers.getReader());
+  auto check = request(index.reader());
+  ASSERT_OK(direct);
+  ASSERT_OK(check);
+  ASSERT_EQ(hits, check->docList()->row_count);
+  ASSERT_EQ(fingerprintDocList(*direct->docList()), fingerprintDocList(*check->docList()));
+  for (auto _ : state) {
+    auto req = request(index.reader());
+    benchmark::DoNotOptimize(req->docList());
+  }
+  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+}
+
+LUXIR_BENCHMARK_CAPTURE(BM_StoredPage, clustered1, 1, false);
+LUXIR_BENCHMARK_CAPTURE(BM_StoredPage, scattered1, 1, true);
+LUXIR_BENCHMARK_CAPTURE(BM_StoredPage, clustered10, 10, false);
+LUXIR_BENCHMARK_CAPTURE(BM_StoredPage, scattered10, 10, true);
+LUXIR_BENCHMARK_CAPTURE(BM_StoredPage, id_text, 1, true, true);
+LUXIR_BENCHMARK_CAPTURE(BM_StoredPage, two_fields, 1, true, false, true);
+
 // JSON render corpus: its own tiny collection (one full response batch) so
 // the shared bench index is never touched.  One string column followed by
 // alternating int/float/double columns makes per-cell column-type branches
