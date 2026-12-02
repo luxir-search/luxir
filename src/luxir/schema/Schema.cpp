@@ -1006,6 +1006,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   if (def.merge_policy) {
     const auto& mergePolicy = *def.merge_policy;
     try {
+      validateMergeLimits(mergePolicy);
       MergePolicyRegistry::global().validate(mergePolicy.name, mergePolicy.params);
     } catch (const std::invalid_argument& e) {
       if (invalidStopWords == InvalidStopWords::REJECT) throw SchemaError(std::string("merge_policy: ") + e.what());

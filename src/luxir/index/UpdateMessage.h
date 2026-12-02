@@ -104,6 +104,9 @@ public:
   UpdateMessage* forcedBy = nullptr;  // Client commit whose layout promise this merge completes.
   // An earlier policy merge in this chain changed the layout.
   bool publishOnDrain = false;
+  // A writer delete-reclaim merge (IndexWriter::_selectReclaimMergeLocked)
+  // rather than one the policy chose.
+  bool reclaim = false;
 };
 
 }

@@ -134,6 +134,8 @@ public:
     std::vector<Range<int64_t>> numbers;
     std::vector<Range<std::string_view>> terms;
     for (const auto& segment : segments) {
+      // A terminal segment is past half of a merge cap: leave it whole.
+      if (segment.terminal) continue;
       auto header = segment.summary->field(field);
       if (!header) continue;
       if (const auto* bounds = std::get_if<field_parts::ScalarBounds>(&header->bounds)) {
