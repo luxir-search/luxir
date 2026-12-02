@@ -65,20 +65,4 @@ public:
   PartKind kind() const noexcept { return partKind; }
 };
 
-class ReadPart {
-  InputFile* input;
-  ReadExtent bounds;
-  PartKind partKind;
-public:
-  ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind);
-  static ReadPart wholeFile(InputFile& file, PartKind kind);
-  ReadRange whole() const { return ReadRange(*input, bounds, partKind); }
-  ReadRange subrange(uint64_t relativeOffset, uint64_t length) const {
-    if (relativeOffset > bounds.length() || length > bounds.length() - relativeOffset) {
-      throw std::out_of_range("read range exceeds parent part");
-    }
-    return ReadRange(*input, ReadExtent(bounds.fileSize(), bounds.offset() + relativeOffset, length), partKind);
-  }
-};
-
 } // namespace luxir

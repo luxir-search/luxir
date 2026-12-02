@@ -6,9 +6,6 @@
 
 namespace luxir {
 
-ReadPart::ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind)
-    : input(&file), bounds(file.imageSize(), offset, length), partKind(kind) {}
-
 ReadPart ReadPart::wholeFile(InputFile& file, PartKind kind) {
   return ReadPart(file, 0, file.imageSize(), kind);
 }

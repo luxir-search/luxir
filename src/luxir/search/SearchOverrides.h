@@ -117,8 +117,12 @@ inline bool disableDenseFacetStateForTests = false;
 inline bool disableAggregateSharingForTests = false;
 struct AggregateExecutionStats {
   std::atomic<size_t> followers{0}, producerStates{0}, finishedStateBytes{0}, retainedStateBytes{0};
+  // Fully covered leaves answered from metadata, counted per producer.
+  std::atomic<size_t> summaryLeaves{0};
 };
 inline AggregateExecutionStats* aggregateExecutionStatsForTests = nullptr;
+// Force the ordinary value walk for column metrics that can use metadata.
+inline bool disableColumnSummaryAggregatesForTests = false;
 // A/B toggle: inline facet metrics take the per-document calculator calls
 // instead of keyed ord batches.
 inline bool disableKeyedInlineBatchesForTests = false;
@@ -126,6 +130,8 @@ inline bool disableKeyedInlineBatchesForTests = false;
 inline bool disableOrdinalAggregateBatchesForTests = false;
 // A/B toggle: ordinal batches go straight to HLL instead of exact ordinal storage.
 inline bool disableCardinalityOrdSetsForTests = false;
+// Force forEachIntColBatch to gather its batches with the doc walk.
+inline bool disableColumnBatchWalkForTests = false;
 
 enum class InlineFacetEntryMode {
   AUTO, FORCE_DENSE, FORCE_SPARSE

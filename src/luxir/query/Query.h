@@ -1327,13 +1327,15 @@ public:
     std::string_view opName;
     std::vector<std::string>* proofNotes = nullptr;
     ExecutionProfileSink* profiles = nullptr;
-    // The pinned view's request-owned cache slot, populated by the first Context.
+    // The pinned view's cache slot, engaged by a declaration or a Context.
     std::optional<TermFactsCache>* sharedTermFacts = nullptr;
     TermReadResolver::Checkpoint termReadCheckpoint;
+    TermReadBatch* termReadBatch = nullptr;
 
     TermFactsCache& useSharedTermFacts() {
       assert(sharedTermFacts && inTermPlanningPhase());
-      if (!*sharedTermFacts) sharedTermFacts->emplace(pool, topReader, true, &memoryTracker, termReadCheckpoint);
+      if (!*sharedTermFacts) sharedTermFacts->emplace(pool, topReader, true, &memoryTracker,
+                                                     termReadCheckpoint, termReadBatch);
       return **sharedTermFacts;
     }
 
@@ -1690,6 +1692,8 @@ public:
       return termFacts.getCachedFieldInfo(field);
     }
 
+    // These binds may retain allocations for sibling weights. A caller must
+    // not rewind the request pool across a staged term, stats or norms bind.
     CachedTermInfo* getCachedTerminfo(CachedFieldInfo& field, std::string_view term, uint8_t products) {
       assertTermPlanning();
 #ifndef NDEBUG

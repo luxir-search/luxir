@@ -41,6 +41,7 @@ class SearchResponse;
 class OwnershipRelation;
 class ProtobufSearchParser;
 class RootOp;
+enum class SourceSelectionTiming { ORDERED, EARLY };
 
 // Cumulative count of emitter pauses caused by reply() flow control.
 // Process-wide; read by tests and (eventually) server stats.
@@ -68,10 +69,15 @@ class Collection;
 class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   using Stage = Query::PlanningContext::Stage;
 
+  struct MaterializationActions {
+    void (*run)(void*);
+    void (*select)(void*, SourceSelectionTiming) = nullptr;
+    void (*declare)(void*, ReadDeclarer&) = nullptr;
+  };
   struct MaterializationStep {
     // An arena-owned op or domain plan.
     void* owner;
-    void (*run)(void*);
+    const MaterializationActions* actions;
   };
   // The parser appends in execution construction order, including bindings.
   boost::container::small_vector<MaterializationStep, 1> materializationSteps;
@@ -81,6 +87,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   RootOp* logicalRoot = nullptr;
   // INACTIVE permits standalone query planning before any op tree is parsed.
   Stage stage = Stage::INACTIVE;
+  TermReadBatch termReadBatch;
 
   class ReadPins final : public PinAccount {
     std::atomic<uint64_t> retained = 0;
@@ -89,6 +96,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   public:
     explicit ReadPins(uint64_t limit) : limit(limit) {}
     ~ReadPins() override { assert(bytes() == 0); }
+    bool hasLimit() const { return limit != 0; }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {
       auto current = retained.load(std::memory_order_acquire);
@@ -102,7 +110,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   struct ScopedState {
     std::shared_ptr<IndexReader> reader;
     std::shared_ptr<FilterCache::UseRegistry> uses;
-    // Populated only if a Context binds to this view.
+    // Engaged by a declaration or a Context using this view.
     std::optional<TermFactsCache> termFacts;
     // Request-arena owned; the pair of paths fixes the direction of reduction.
     std::map<std::pair<std::string, std::string>, OwnershipRelation*> relations;
@@ -111,6 +119,10 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   friend class ProtobufSearchParser;
   void count(MetricOutcome outcome, std::chrono::steady_clock::time_point end);
   void settleFilterUses(bool completed) noexcept;
+  static void checkTermRead(void* request);
+  void runMaterializationSteps(bool cachedBase);
+  void materializeCached();
+  void resolveRemainingTermReads(const TermReadBatch::Demand& initiating);
 
 public:
   std::stop_source waitCancellation{std::nostopstate};
@@ -212,20 +224,26 @@ public:
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }
+  bool hasReadPinLimit() const { return readPins.hasLimit(); }
   // Set before submitting the request or pinning any parts; zero means unlimited.
   void setReadPinLimit(uint64_t bytes) { readPins.setLimit(bytes); }
 
   void addMaterializationStep(SearchOp& op);
 
-  template <auto Method, typename Owner>
+  template <auto Run, auto Declare = nullptr, typename Owner>
   void addMaterializationStep(Owner& owner) {
     assert(stage == Stage::LOGICAL);
-    materializationSteps.push_back({&owner, [](void* object) {
-      (static_cast<Owner*>(object)->*Method)();
-    }});
+    static constexpr auto actions = [] {
+      MaterializationActions result{[](void* object) { (static_cast<Owner*>(object)->*Run)(); }};
+      if constexpr (Declare != nullptr) {
+        result.declare = [](void* object, ReadDeclarer& reads) { (static_cast<Owner*>(object)->*Declare)(reads); };
+      }
+      return result;
+    }();
+    materializationSteps.push_back({&owner, &actions});
   }
 
-  // Run the logical plan's recorded steps serially before initialization.
+  // Run the logical plan's recorded steps serially with readScope bound.
   void materialize();
 
   // Parsing and returned fields pin each additional view once, under mutex.
