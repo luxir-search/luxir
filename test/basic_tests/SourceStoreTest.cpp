@@ -581,7 +581,7 @@ TEST_F(SourceStoreTest, mergeTrainsADictionaryForLaterFilesAndARestartKeepsIt) {
   IndexWriter reopened(iw->snapshots);
   // Opening reads no data; the first merge recovers the dictionary.
   EXPECT_EQ(nullptr, reopened.storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format));
-  reopened.seedDictionaries();
+  reopened.recoverSourceDictionary();
   auto restored = reopened.storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format);
   ASSERT_NE(nullptr, restored);
   EXPECT_EQ(dictionary->bytes(), restored->bytes());

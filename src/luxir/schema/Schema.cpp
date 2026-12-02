@@ -930,7 +930,7 @@ static std::shared_ptr<StoredFieldType> storedResourceType(std::string_view name
     fail("enabled, min_live_ratio, min_file_bytes, max_files, includes and excludes apply only to " +
          std::string(Postings::SOURCE_RESOURCE));
   }
-  StoredCodec codec = def.codec.value_or(StoredCodec::ZSTD);
+  StoredCodec codec = def.codec.value_or(StoredCodec::LZ4);
   if (codec != StoredCodec::LZ4 && codec != StoredCodec::ZSTD) {
     fail("unknown codec value " + std::to_string((int)codec) + "; valid: lz4, zstd");
   }
@@ -953,13 +953,12 @@ static std::shared_ptr<StoredFieldType> storedResourceType(std::string_view name
     }
     format.maxDocsPerChunk = (uint32_t)*def.max_docs_per_chunk;
   }
-  // zstd trains a dictionary unless the entry turns it off.
-  if (def.zstd_dictionary) {
-    if (*def.zstd_dictionary && codec != StoredCodec::ZSTD) fail("zstd_dictionary requires codec zstd");
-    if (!*def.zstd_dictionary) format.dictionaryBytes = 0;
+  if (def.zstd_dictionary.value_or(false)) {
+    if (codec != StoredCodec::ZSTD) fail("zstd_dictionary requires codec zstd");
+    format.dictionaryBytes = StoredChunkFormat::DEFAULT_DICTIONARY_BYTES;
   }
   if (def.zstd_dictionary_bytes) {
-    if (!format.dictionaryBytes) fail("zstd_dictionary_bytes requires codec zstd with zstd_dictionary on");
+    if (!format.dictionaryBytes) fail("zstd_dictionary_bytes requires zstd_dictionary: true");
     if (*def.zstd_dictionary_bytes < 1024 || *def.zstd_dictionary_bytes > 262144) {
       fail("zstd_dictionary_bytes must be 1024 to 262144");
     }

@@ -503,7 +503,7 @@ newly indexed data; reindex original values to convert existing documents.
 Stored values are grouped by `stored_resource`, and each group is compressed
 in chunks of whole documents. The top-level `stored_resources` map declares
 the groups; the default `_stored_` always exists, and without an entry it uses
-zstd with a trained dictionary and 16KB chunks of at most 128 documents. A field may name only `_stored_`
+LZ4 with 16KB chunks of at most 128 documents. A field may name only `_stored_`
 or a declared group, and a group name starts and ends with `_` (for example
 `_stored_logs_`), so it never collides with a field or template name.
 
@@ -513,19 +513,19 @@ POST /collections/logs/_schema
 {
   "fields": {"message": {"type": "text", "stored_resource": "_stored_logs_"}},
   "stored_resources": {
-    "_stored_logs_": {"chunk_size_bytes": 65536, "max_docs_per_chunk": 1024}
+    "_stored_logs_": {"codec": "zstd"}
   }
 }
 ```
 
 | Key | Meaning |
 |---|---|
-| `codec` | `zstd` (default): with its dictionary, about 40% smaller than `lz4` on text. `lz4`: about 4 times faster to decompress a chunk, at about 1.7 times the bytes |
+| `codec` | `lz4` (default): fast to write and read. `zstd`: much smaller for repetitive text such as logs, at more CPU per chunk |
 | `zstd_level` | `zstd` only: 1 (fastest) to 22 (smallest); default 3 |
-| `chunk_size_bytes` | target uncompressed bytes per chunk, 1024 to 4194304; default 16384 |
-| `max_docs_per_chunk` | most documents per chunk, 1 to 65536; default 128 |
-| `zstd_dictionary` | `zstd` only: one dictionary per resource, shared by its segments and trained by a merge; default `true`, `false` turns it off |
-| `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536. Requires the dictionary |
+| `chunk_size_bytes` | target uncompressed bytes per chunk, 1024 to 4194304; default 16384, or 65536 with `zstd` |
+| `max_docs_per_chunk` | most documents per chunk, 1 to 65536; default 128, or 1024 with `zstd` |
+| `zstd_dictionary` | `zstd` only: enable one dictionary per resource, shared by its segments; trained by a merge |
+| `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536. Requires `zstd_dictionary` |
 
 Larger chunks compress better, but returning one stored document decompresses
 its whole chunk. Chunks are compressed as documents are indexed, so the codec
@@ -542,14 +542,13 @@ entries and keeps the others.
 A dictionary holds text shared by documents of a resource, such as common
 values and log templates, so chunks can refer to it. That matters most for
 small chunks, which compress poorly on their own.
-Small chunks with a dictionary compress about as well as 64KB chunks without
-one (on 2KB article documents, 733 against 778 bytes per document) at a third
-of the cost of decompressing a chunk, which is why they are the default. For
-retrieval-heavy workloads (many single-document fetches), go smaller still:
+For retrieval-heavy workloads (many single-document fetches), prefer small
+chunks plus a dictionary over large chunks:
 
 ```json
 "stored_resources": {
-  "_stored_": {"chunk_size_bytes": 4096, "max_docs_per_chunk": 32}
+  "_stored_": {"codec": "zstd", "zstd_dictionary": true,
+               "chunk_size_bytes": 4096, "max_docs_per_chunk": 32}
 }
 ```
 
