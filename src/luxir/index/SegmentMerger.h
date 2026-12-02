@@ -2251,9 +2251,11 @@ private:
   class MergedSourceOrds {
     struct Source {
       OrdColReader column;
+      OrdColReader::PointOrds values;  // Kept across documents: a RUNS column's cursor stays in its run.
       std::span<const uint32_t> translation;
       Source(MergeFieldInfo& field, std::span<const uint32_t> translation)
-          : column(*field.seg->postingsReader, *field.record), translation(translation) {}
+          : column(*field.seg->postingsReader, *field.record), values(column), translation(translation) {}
+      Source(const Source&) = delete;
     };
     std::vector<std::unique_ptr<Source>> sources;
     ColumnRows rows;
@@ -2294,7 +2296,7 @@ private:
       auto& source = *sources[rows.sourceOrd()];
       auto& column = source.column;
       int64_t rank = rows.populatedRank();
-      OrdColReader::PointOrds values(column);
+      auto& values = source.values;
       if (column.multiValued()) {
         auto [begin, end] = column.getStartEndValueRank(rank);
         for (auto r = begin; r < end; ++r) accept(source.translation[values.valueAt(r)]);

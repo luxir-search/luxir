@@ -1248,9 +1248,10 @@ public:
   // add(keys[i], docs[i]) for every i, in doc order (at most
   // InlineColumnBatch::MAX_DOCS): entry counts first, then one batch per
   // calculator instead of a call per document, every column it reads decoded
-  // once for all of them.
-  void addKeyedBatch(std::span<const int64_t> keys,
-                     std::span<const int32_t> docs) {
+  // once for all of them. A caller that knows where the runs of equal keys
+  // end passes `runEnds`, the last of them keys.size().
+  void addKeyedBatch(std::span<const int64_t> keys, std::span<const int32_t> docs,
+                     std::span<const uint16_t> runEnds = {}) {
     assert(acceptsKeyedBatches());
     assert(keys.size() == docs.size());
     columns.start(keys, docs);
@@ -1265,19 +1266,29 @@ public:
       // document (a run-detection branch mispredicts on interleaved keys).
       size_t n = keys.size();
       size_t changes = 0;
-      for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+      if (runEnds.empty()) {
+        for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+      }
       bool runs = 4 * changes < n;
-      for (size_t i = 0; i < n;) {
-        int64_t key = keys[i];
+      auto countDocs = [&](int64_t key, size_t added) LUXIR_INLINE {
         assert(key >= 0 && key < keySpaceSize);
+        char* entry = base + (size_t)key * entryStride;
+        int64_t count = loadUnaligned<int64_t>(entry);
+        if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
+        storeUnaligned<int64_t>(entry, count + (int64_t)added);
+      };
+      size_t i = 0;
+      for (uint16_t end : runEnds) {
+        countDocs(keys[i], end - i);
+        i = end;
+      }
+      while (i < n) {
+        int64_t key = keys[i];
         size_t j = i + 1;
         if (runs) {
           while (j < n && keys[j] == key) j++;
         }
-        char* entry = base + (size_t)key * entryStride;
-        int64_t count = loadUnaligned<int64_t>(entry);
-        if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
-        storeUnaligned<int64_t>(entry, count + (int64_t)(j - i));
+        countDocs(key, j - i);
         i = j;
       }
       char* states = denseEntries.data() + HEADER_BYTES;

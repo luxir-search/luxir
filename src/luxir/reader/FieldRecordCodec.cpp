@@ -67,6 +67,7 @@ struct StreamOptions {
 struct OrdOptions {
   static constexpr uint8_t PREDICTED = 1u << 0;
   static constexpr uint8_t DOC_INDEXED = 1u << 1;
+  static constexpr uint8_t RUNS = 1u << 2;
 };
 
 // A bytes column with variable values carries the end offsets slice.
@@ -430,7 +431,7 @@ public:
   }
 
   // An ord column of `count` encoded values over ordinals minOrdinal..numTerms,
-  // whose PREDICTED payload is at most `predictedWidth` bits per value.
+  // whose PREDICTED or RUNS residuals take at most `predictedWidth` bits.
   void ordColumn(const Errors& io, const OrdColumn& column, uint64_t count, uint64_t numTerms, uint32_t minOrdinal,
                  uint8_t predictedWidth) {
     if (column.mode > OrdMode::LAST || column.indexing > OrdIndexing::LAST) io.invalid("ordinal mode");
@@ -442,7 +443,11 @@ public:
       }
       extents.add(io, values);
     } else {
-      if (column.valuesBytes > OrdColumnFormat::directBytes(count, predictedWidth)) io.invalid("predicted ordinal payload size");
+      auto limit = column.mode == OrdMode::RUNS ? OrdColumnFormat::runsBytesBound(count, predictedWidth)
+                                                : OrdColumnFormat::directBytes(count, predictedWidth);
+      if (column.valuesBytes > limit) {
+        io.invalid(column.mode == OrdMode::RUNS ? "run ordinal payload size" : "predicted ordinal payload size");
+      }
       extents.check(io, values);
       extents.add(io, values, ordBlockMetadata(column, count));
     }
@@ -671,19 +676,22 @@ void readPart(Reader& in, NumberColumn& column) {
 
 void writePart(Writer& out, const OrdColumn& column) {
   out.writeByte((column.mode == OrdMode::PREDICTED ? OrdOptions::PREDICTED : 0)
+      | (column.mode == OrdMode::RUNS ? OrdOptions::RUNS : 0)
       | (column.indexing == OrdIndexing::DOC_ID ? OrdOptions::DOC_INDEXED : 0));
   writeLocation(out, column.location);
-  if (column.mode == OrdMode::PREDICTED) out.writeVarUInt(column.valuesBytes);
+  if (column.mode != OrdMode::DIRECT) out.writeVarUInt(column.valuesBytes);
 }
 
 // Reads an ord column of `numValues` values over ordinals up to `numTerms`;
 // `dense` when every doc has a value.
 void readOrdColumn(Reader& in, OrdColumn& column, int32_t maxDoc, int64_t numValues, uint64_t numTerms, bool dense) {
-  auto options = in.readOptions(OrdOptions::PREDICTED | OrdOptions::DOC_INDEXED);
-  column.mode = options & OrdOptions::PREDICTED ? OrdMode::PREDICTED : OrdMode::DIRECT;
+  auto options = in.readOptions(OrdOptions::PREDICTED | OrdOptions::DOC_INDEXED | OrdOptions::RUNS);
+  if ((options & OrdOptions::PREDICTED) && (options & OrdOptions::RUNS)) in.invalid("ordinal mode");
+  column.mode = options & OrdOptions::PREDICTED ? OrdMode::PREDICTED
+      : options & OrdOptions::RUNS ? OrdMode::RUNS : OrdMode::DIRECT;
   column.indexing = options & OrdOptions::DOC_INDEXED ? OrdIndexing::DOC_ID : OrdIndexing::RANK;
   column.location = readLocation(in);
-  if (column.mode == OrdMode::PREDICTED) {
+  if (column.mode != OrdMode::DIRECT) {
     column.valuesBytes = in.readVarUInt();
   } else {
     auto bytes = OrdColumnFormat::directBytes(OrdColumn::encodedCount(column.indexing, maxDoc, numValues),
