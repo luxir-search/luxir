@@ -309,6 +309,10 @@ public:
     return buf;
   }
 
+  void releaseBuffer() {
+    std::vector<char>().swap(buf);
+  }
+
   uint32_t blockCount() const {
     return nBlocks;
   }

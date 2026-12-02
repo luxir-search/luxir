@@ -116,6 +116,37 @@ TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
   EXPECT_EQ(spill.end().offset() + SVB_OVERREAD_PAD, core.getFile(spill.location.filenum())->size());
 }
 
+TEST_F(CompoundFileTest, TermIndexChargedUntilEndField) {
+  FSDirectory dir(path);
+  IndexRamBudget budget;
+  auto staged = budget.forceAcquire(0);
+  int64_t peak = 0;
+  PostingsWriter postings(dir, 1, 1, 1);
+  postings.setStagedRamAccounting([&](int64_t delta) {
+    staged.adjustSize(delta);
+    peak = std::max(peak, staged.size());
+  });
+  TextWriter writer(postings);
+  writer.startField(SpaceOrdinal::ROOT, postings.copyTerm("body"), FieldType::INDEX_DOCS);
+  constexpr int count = 100'000;
+  char buffer[129] = {};
+  PackedTerm term(buffer, sizeof(buffer) - 1);
+  for (int i = 0; i < count; ++i) {
+    // The long suffix spills the dictionary before halfway. Pulsed docs leave
+    // only the term index in the staged budget for the rest of the write.
+    if (i == count / 2) peak = staged.size();
+    auto prefix = std::to_string(count + i);
+    std::memcpy(term.data(), prefix.data(), prefix.size());
+    writer.startTerm(term);
+    writer.addDoc(0, 1);
+    writer.endTerm(term);
+  }
+  auto written = writer.endField();
+  ASSERT_GT(written.terms.dictionaryBytes, 2 * PostingsWriter::RAM_SPILL_BYTES);
+  EXPECT_GE(peak, (int64_t)(written.terms.trieBytes + Postings::termBlockCount(count) * sizeof(uint64_t)));
+  EXPECT_EQ(0, staged.size());
+}
+
 TEST_F(CompoundFileTest, FinishedSpillsAreReused) {
   FSDirectory dir(path);
   PostingsWriter writer(dir, 1, 1, 1);

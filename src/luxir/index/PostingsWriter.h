@@ -561,6 +561,22 @@ public:
     if (onStagedRamDelta && delta) onStagedRamDelta(delta);
   }
 
+  class StagedRam {
+    PostingsWriter& writer;
+    int64_t charged = 0;
+
+  public:
+    explicit StagedRam(PostingsWriter& writer) : writer(writer) {}
+    StagedRam(const StagedRam&) = delete;
+    ~StagedRam() { writer.accountRam(-charged); }
+
+    int64_t size() const { return charged; }
+    void resize(int64_t bytes) {
+      writer.accountRam(bytes - charged);
+      charged = bytes;
+    }
+  };
+
   int64_t getSizeInBytes() {
     return sizeInBytes;
   }
@@ -760,6 +776,30 @@ public:
 // TODO: Specialize the writer for fields without positions.
 class TextWriter : public TextWriterSettings {
 public:
+  // Shared by a serial field writer and the coordinator stitching range dictionaries.
+  class DictionaryTrie : private TrieBuilder {
+    PostingsWriter::StagedRam ram;
+
+  public:
+    explicit DictionaryTrie(PostingsWriter& writer) : ram(writer) {}
+    using TrieBuilder::blockCount;
+
+    void add(std::string_view key, uint32_t ord) {
+      TrieBuilder::add(key, ord);
+      ram.resize((int64_t)bytes().capacity());
+    }
+
+    std::pair<uint64_t, size_t> write(OutputStream& out) {
+      auto root = finish();
+      ram.resize((int64_t)bytes().capacity());
+      auto size = bytes().size();
+      out.write(bytes().data(), size);
+      releaseBuffer();
+      ram.resize(0);
+      return {root, size};
+    }
+  };
+
   static constexpr int32_t L1_PERIOD = PostingsGroupTable::BLOCKS_PER_GROUP;
   static constexpr int32_t kCheckpointStride = 8;
   static inline int32_t checkpointStrideForTests = kCheckpointStride;
@@ -777,6 +817,7 @@ public:
     std::vector<uint64_t> termBlockOffsets;  // Relative to the partition's dictionary.
     std::vector<RunStart> runs;  // Cuts at term block boundaries.
     std::vector<std::string> separatorKeys;
+    int64_t separatorBytes = 0;  // Sum of the individual key capacities.
     std::string firstTerm;
     std::string lastTerm;
     int64_t sumDocFreq = 0;
@@ -787,6 +828,12 @@ public:
     int64_t nTerms = 0;
     int32_t nBlocks = 0;
     uint8_t segFlags = 0;  // Data facts collected while writing this partition.
+
+    int64_t indexBytes() const {
+      return (int64_t)(termBlockOffsets.capacity() * sizeof(uint64_t)
+          + runs.capacity() * sizeof(RunStart) + separatorKeys.capacity() * sizeof(std::string))
+          + separatorBytes;
+    }
 
     void appendRuns(std::vector<field_parts::TermRun>& destination, int32_t termOrd, int32_t blockOrd,
                     field_parts::Slice docs, field_parts::Slice positions) const {
@@ -942,7 +989,7 @@ private:
   std::vector<char> groupEntries;  // Packed term-relative entries, reused across terms.
   std::vector<char> groupFrontiers;  // Packed group frontiers, in group order.
   uint64_t groupCumTf = 0;  // Sum of tf in completed groups of this term.
-  int64_t groupRam = 0;  // Charged capacity of the group metadata buffers.
+  PostingsWriter::StagedRam groupRam{postingsWriter};
 
 
   // Index level for this field, decoded from the field flags in startField().  These gate
@@ -952,12 +999,10 @@ private:
   bool hasNorms = false;
   TextNormsView norms;
 
-  std::vector<uint64_t> termBlockOffsets;  // Block starts relative to the partition's dictionary.
-  std::vector<RunStart> runs;  // Nonempty runs in this field or partition.
+  RangeResult result;
+  PostingsWriter::StagedRam blockIndexRam{postingsWriter};
   const uint64_t runSplitBytes = splitBytes.load(std::memory_order_relaxed);
-  TrieBuilder trieBuilder;
-  std::vector<std::string> separatorKeys;
-  std::string firstTerm;
+  DictionaryTrie trieBuilder{postingsWriter};
   bool buildTrie = true;
   std::array<char, PackedTerm::MAX_BYTES> lastTermOfPrevBlock{};
   uint32_t lastTermOfPrevBlockLen = 0;
@@ -1309,7 +1354,8 @@ private:  // some internal utility methods... not for use by indexers
     if (buildTrie) {
       trieBuilder.add(key, blockOrd);
     } else {
-      separatorKeys.push_back(std::move(key));
+      result.separatorKeys.push_back(std::move(key));
+      result.separatorBytes += (int64_t)result.separatorKeys.back().capacity();
     }
   }
 
@@ -1414,9 +1460,7 @@ private:  // some internal utility methods... not for use by indexers
   }
 
   void accountGroupRam() {
-    int64_t capacity = (int64_t) (groupEntries.capacity() + groupFrontiers.capacity());
-    if (capacity != groupRam) postingsWriter.accountRam(capacity - groupRam);
-    groupRam = capacity;
+    groupRam.resize((int64_t)(groupEntries.capacity() + groupFrontiers.capacity()));
   }
 
   void writeGroupTable() {
@@ -1459,7 +1503,6 @@ public:
   TextWriter(const TextWriter&) = delete;
   ~TextWriter() {
     dropIdFilter();
-    postingsWriter.accountRam(-groupRam);
   }
 
   void startField(SpaceOrdinal rowSpace, const PostingsWriter::IndexFieldInfo& field) {
@@ -1494,10 +1537,6 @@ public:
       }
     }
 
-    termBlockOffsets.resize(0);
-    trieBuilder.reset();
-    separatorKeys.clear();
-    firstTerm.clear();
     lastTermOfPrevBlockLen = 0;
     hasLastTermOfPrevBlock = false;
 
@@ -1740,6 +1779,8 @@ public:
   // remain part of the postings payload.
   void flushTerms(bool endingField) {
     if (termList.empty()) return;
+    auto& termBlockOffsets = result.termBlockOffsets;
+    auto& runs = result.runs;
     if (!Postings::fitsTermBlocks(termBlockOffsets.size(), 1)) {
       throw std::length_error(Postings::TERM_BLOCK_LIMIT_ERROR);
     }
@@ -1755,6 +1796,9 @@ public:
     const auto& run = runs.back();
     termBlockOffsets.push_back(dictionaryStart);
     addTrieSeparatorForCurrentBlock(blockOrd);
+    // A range adds a string every block. Batch those charges until hand-off.
+    int64_t indexBytes = result.indexBytes();
+    if (buildTrie || indexBytes - blockIndexRam.size() >= 4096) blockIndexRam.resize(indexBytes);
 
     numTerms += termList.size();
 
@@ -1773,7 +1817,7 @@ public:
     auto [lastData, lastLen] = termList.back().unpack();
     // Stitch uses the partition's first term to build its separator.
     if (blockOrd == 0) {
-      firstTerm.assign(firstData, firstLen);
+      result.firstTerm.assign(firstData, firstLen);
     }
     uint32_t blockPrefixLen = commonPrefixLen(firstData, firstLen, lastData, lastLen);
     assert(blockPrefixLen <= UINT8_MAX);
@@ -2089,14 +2133,10 @@ public:
     }
   }
 
-  RangeResult finishRange() {
+private:
+  void finishBlocks() {
     flushTerms(true);
 
-    RangeResult result;
-    result.termBlockOffsets = std::move(termBlockOffsets);
-    result.runs = std::move(runs);
-    result.separatorKeys = std::move(separatorKeys);
-    result.firstTerm = std::move(firstTerm);
     if (numTerms != 0) {
       result.lastTerm.assign(lastTermOfPrevBlock.data(), lastTermOfPrevBlockLen);
     }
@@ -2115,14 +2155,21 @@ public:
       docsFileBytesTotals()[std::string((std::string_view) name)] += docsFileBytes;
     }
     docsFileBytes = {};
-    return result;
+  }
+
+public:
+  RangeResult finishRange() {
+    assert(!buildTrie);
+    finishBlocks();
+    blockIndexRam.resize(0);  // The range's retained guard takes over at return.
+    return std::move(result);
   }
 
   // Offsets are field-relative. The following trie supplies the packed table's
   // read slack, and both together supply the last dictionary block's SVB slack.
   static field_parts::Terms finishDictionary(
       PostingsWriter& writer, OutputStreamPtr&& stream, uint64_t start,
-      TrieBuilder& trie, auto&& appendOffsets) {
+      DictionaryTrie& trie, auto&& appendOffsets) {
     auto& out = *stream;
     auto dictionaryBytes = out.size() - start;
     auto bits = field_parts::Terms::blockOffsetWidth(dictionaryBytes, trie.blockCount());
@@ -2130,16 +2177,14 @@ public:
     appendOffsets(offsets);
     auto tableBytes = offsets.finish(false);
     assert(tableBytes == LinearPack::packedByteSize(trie.blockCount(), bits));
-    auto root = trie.finish();
-    const auto& bytes = trie.bytes();
-    out.write(bytes.data(), bytes.size());
-    uint64_t suffixBytes = tableBytes + bytes.size();
+    auto [root, trieBytes] = trie.write(out);
+    uint64_t suffixBytes = tableBytes + trieBytes;
     size_t pad = suffixBytes < SVB_OVERREAD_PAD ? SVB_OVERREAD_PAD - suffixBytes : 0;
     static constexpr char zeros[SVB_OVERREAD_PAD] = {};
     if (pad) out.write(zeros, pad);
     assert(suffixBytes + pad >= SVB_OVERREAD_PAD);
     auto slice = writer.finishStream(std::move(stream));
-    return {slice.location.addOffset(start), dictionaryBytes, bytes.size() + pad, root, {}};
+    return {slice.location.addOffset(start), dictionaryBytes, trieBytes + pad, root, {}};
   }
 
   // Stores the runs and dictionary bounds after the associated streams have locations.
@@ -2155,7 +2200,7 @@ public:
   // Finishes the serial field's dictionary and posting streams.
   [[nodiscard]] WrittenTerms endField() {
     assert(buildTrie);
-    auto result = finishRange();
+    finishBlocks();
 
     WrittenTerms written{{result.nTerms, result.sumDocFreq, result.sumTotalTermFreq},
                          {}, result.segFlags};
@@ -2172,12 +2217,16 @@ public:
     written.terms = finishDictionary(postingsWriter, std::move(streams[0]), termsLoc, trieBuilder,
         [&](LinearPack::Writer& offsets) {
           for (auto offset : result.termBlockOffsets) offsets.append(offset);
+          std::vector<uint64_t>().swap(result.termBlockOffsets);
+          blockIndexRam.resize(result.indexBytes());
         });
     auto docs = postingsWriter.finishNonemptyStream(std::move(streams[1]));
     auto positions = postingsWriter.finishNonemptyStream(std::move(streams[2]));
     std::vector<field_parts::TermRun> fieldRuns;
     fieldRuns.reserve(result.runs.size());
     result.appendRuns(fieldRuns, 0, 0, docs, positions);
+    std::vector<RunStart>().swap(result.runs);
+    blockIndexRam.resize(0);
     finishTermRuns(postingsWriter, written, fieldRuns, type, flags, result.firstTerm, result.lastTerm);
     if (type == FieldType::ID && space == SpaceOrdinal::ROOT) {
       const auto& bounds = std::get<field_parts::DictionaryBounds>(written.bounds);
