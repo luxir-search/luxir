@@ -155,6 +155,8 @@ struct CollapsePlan {
 class CollapseKeyReader {
   struct Column {
     std::optional<OrdColReader> ords;
+    // Reads `ords`; a run-encoded column through a run cursor.
+    std::optional<OrdColReader::PointOrds> ordValues;
     OrdMap::SegToGlobal mapping;
     std::optional<IntColReader> numbers;
     std::optional<IntColReader::Iterator> values;
@@ -185,6 +187,7 @@ public:
         const auto* ord = info->ordColumn();
         if (!ord) continue;
         columns[i].ords.emplace(postings, *info);
+        columns[i].ordValues.emplace(*columns[i].ords);
         columns[i].mapping = plan.fields[i].ordinalMap()->getSegToGlobal(segment);
       } else {
         const auto* number = info->numberColumn();
@@ -213,7 +216,7 @@ public:
       auto& component = scratch.components[i];
       component = {};
       if (column.ords) {
-        int32_t ord = column.ords->ordAt(doc);
+        int32_t ord = column.ordValues->ordAt(doc);
         if (ord != 0) {
           int64_t value = (int64_t)ord - 1;
           if (!localOrds && column.mapping.bits != 0) {

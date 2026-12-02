@@ -328,6 +328,26 @@ public:
                     req.memoryTracker, facetName, callback);
     return true;
   }
+
+  // facetSegOrdCol, a run at a time on a run-encoded column (forEachOrdRun):
+  // perRun(ord, const OrdRun&) once per run, else perValue(docid, ord).
+  bool facetSegOrdRuns(DocSet* domain, int32_t segnum, int64_t& missing_num,
+                       const OrdMap::SegToGlobal& ordSpace, auto&& perValue,
+                       auto&& perRun) {
+    auto& segment = reader.segments()[segnum];
+    int32_t maxDoc = segment.maxDoc();
+    auto* info = ordFieldInfo(segnum);
+    if (!info) {
+      missing_num += domain ? domain->card() : maxDoc;
+      return false;
+    }
+    OrdColReader ordColReader(segment.postingsReader(), *info);
+    if (!forEachOrdRun(domain, ordColReader, ordSpace, maxDoc, missing_num, perRun)) {
+      forEachOrdDocument(domain, ordColReader, ordSpace, maxDoc, missing_num,
+                         req.memoryTracker, facetName, perValue);
+    }
+    return true;
+  }
 };
 
 // inlineResult's default key filter: every key may be an ordinary bucket.

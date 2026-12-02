@@ -302,6 +302,14 @@ public:
       if (bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr) return;
       int64_t numOrds = thisOp().fields[binding.producerIndex].ords->numOrds();
       size_t maxSetBytes = disableCardinalityOrdSetsForTests ? 0 : MAX_ORD_SET_BYTES;
+      // A distinct count sees each value once per run: every doc of a run
+      // holds the same ord.
+      if (binding.producer->resolved.state.accumulateOrdBatch != nullptr
+          && ordRunWalk(*bound.stringColumn->ords)) {
+        accumulateOrdRuns(accumulator, binding, *bound.stringColumn->ords, domain, maxDoc, numOrds,
+                          maxSetBytes);
+        return;
+      }
       std::array<int64_t, BATCH_SIZE> values;
       size_t count = 0;
       auto flush = [&] {
@@ -314,6 +322,34 @@ public:
             if (count == values.size()) flush();
           });
       if (count != 0) flush();
+    }
+
+    // accumulateColumn's distinct ord batches, one ord per run of a
+    // run-encoded column.
+    LUXIR_NOINLINE void accumulateOrdRuns(AggregateAccumulator& accumulator,
+                                          BoundAggregateInput& binding, OrdColReader& column,
+                                          DocSet* domain, int32_t maxDoc, int64_t numOrds,
+                                          size_t maxSetBytes) {
+      std::array<int64_t, BATCH_SIZE> values;
+      size_t count = 0;
+      int64_t missing = 0;
+      auto push = [&](int64_t value) LUXIR_INLINE {
+        values[count++] = value;
+        if (count == values.size()) {
+          accumulator.addOrdBatch(binding.producerIndex, {values.data(), count}, numOrds,
+                                  maxSetBytes);
+          count = 0;
+        }
+      };
+      if (!forEachOrdRun(domain, column, binding.ordMapping, maxDoc, missing,
+                         [&](int64_t value, const OrdRun&) { push(value); })) {
+        // A sparse array domain is walked by value (forEachOrdRun).
+        forEachOrdValue(domain, column, binding.ordMapping, maxDoc, missing,
+                        [&](int32_t, int64_t value) LUXIR_INLINE { push(value); });
+      }
+      if (count != 0) {
+        accumulator.addOrdBatch(binding.producerIndex, {values.data(), count}, numOrds, maxSetBytes);
+      }
     }
 
     void accumulateExpression(AggregateAccumulator& accumulator,

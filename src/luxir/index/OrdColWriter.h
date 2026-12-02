@@ -32,7 +32,8 @@ public:
   enum class FormatOverride : uint8_t {
     AUTO,
     DIRECT,
-    PREDICTED
+    PREDICTED,
+    RUNS
   };
 
 protected:
@@ -47,6 +48,7 @@ public:
 template <class Collector>
 class BasicOrdColWriter : public OrdColWriterSettings {
   using BlockPlan = OrdColumnFormat::PredictedBlockPlan;
+  using RunPlan = OrdColumnFormat::RunBlockPlan;
 
   MemPool& pool;
   PostingsWriter& postingsWriter;
@@ -112,21 +114,29 @@ class BasicOrdColWriter : public OrdColWriterSettings {
     assert(slot == ords.size());
   }
 
+  // One pass plans both block layouts: the predicted fit of every block, and
+  // what it would cost as runs (runPlans; runBytes and runs total them).
   std::vector<BlockPlan> planPredicted(field_parts::OrdIndexing indexing,
                                        std::span<const int32_t> rankToDoc,
-                                       uint64_t& byteSize) const {
+                                       uint64_t& byteSize,
+                                       std::vector<RunPlan>& runPlans,
+                                       uint64_t& runBytes, uint64_t& runs) const {
     std::vector<BlockPlan> plans;
     std::array<uint32_t, OrdColumnFormat::BLOCK_SIZE> block;
     uint32_t count = 0;
     auto flush = [&]() {
       if (count == 0) return;
-      BlockPlan plan = OrdColumnFormat::planBlock(
-          std::span<const uint32_t>(block.data(), count));
+      std::span<const uint32_t> values(block.data(), count);
+      BlockPlan plan = OrdColumnFormat::planBlock(values);
       byteSize += sizeof(OrdColumnFormat::PredictedBlockInfo);
       if (plan.info.bits != 0) {
         byteSize += LinearPack::packedByteSize(count, plan.info.bits);
       }
       plans.push_back(plan);
+      RunPlan runPlan = OrdColumnFormat::planRuns(values);
+      runBytes += runPlan.bytes();
+      runs += runPlan.runs;
+      runPlans.push_back(runPlan);
       count = 0;
     };
     forEachEncodedValue(indexing, rankToDoc, [&](uint32_t ord) {
@@ -184,6 +194,48 @@ class BasicOrdColWriter : public OrdColWriterSettings {
     return indexOffset;
   }
 
+  int64_t writeRuns(OutputStream& out, field_parts::OrdIndexing indexing,
+                    std::span<const int32_t> rankToDoc,
+                    const std::vector<RunPlan>& plans, uint64_t start) const {
+    std::array<uint32_t, OrdColumnFormat::BLOCK_SIZE> block;
+    std::vector<OrdColumnFormat::RunBlockInfo> infos;
+    infos.reserve(plans.size());
+    std::vector<char> layout;
+    std::vector<uint32_t> runValues;
+    uint32_t count = 0;
+    auto flush = [&]() {
+      if (count == 0) return;
+      const RunPlan& plan = plans[infos.size()];
+      assert(plan.count == count);
+      OrdColumnFormat::RunBlockInfo info{};
+      info.payloadOffset = out.size() - start;
+      info.base = plan.min;
+      info.runs = (uint16_t)plan.runs;
+      info.bits = plan.bits();
+      layout.clear();
+      OrdColumnFormat::BlockRuns::encode(std::span<const uint32_t>(block.data(), count),
+                                         layout, runValues);
+      assert(runValues.size() == plan.runs);
+      out.write(layout.data(), layout.size());
+      if (info.bits != 0) {
+        LinearPack::Writer writer(out, info.bits);
+        for (uint32_t value : runValues) writer.append(value - info.base);
+        writer.finish(false);  // blocks are contiguous; file reserves the pad
+      }
+      infos.push_back(info);
+      count = 0;
+    };
+    forEachEncodedValue(indexing, rankToDoc, [&](uint32_t ord) {
+      block[count++] = ord;
+      if (count == OrdColumnFormat::BLOCK_SIZE) flush();
+    });
+    flush();
+    assert(infos.size() == plans.size());
+    int64_t indexOffset = out.size() - start;
+    out.write(infos.data(), infos.size() * sizeof(OrdColumnFormat::RunBlockInfo));
+    return indexOffset;
+  }
+
 public:
   BasicOrdColWriter(MemPool& pool, PostingsWriter& postingsWriter,
                     SpaceOrdinal space, int32_t flags, Collector& ords)
@@ -224,19 +276,30 @@ public:
     auto encodedValues = field_parts::OrdColumn::encodedCount(indexing, maxDoc, numValues);
     uint64_t directSize = (uint64_t)OrdColumnFormat::directBytes(encodedValues, bits);
     uint64_t predictedSize = 0;
-    std::vector<BlockPlan> plans = planPredicted(indexing, rankToDoc, predictedSize);
+    std::vector<RunPlan> runPlans;
+    uint64_t runsSize = 0;
+    uint64_t runs = 0;
+    std::vector<BlockPlan> plans = planPredicted(indexing, rankToDoc, predictedSize,
+                                                 runPlans, runsSize, runs);
 
     FormatOverride override = formatOverride.load();
     bool predicted = override == FormatOverride::PREDICTED ||
         (override == FormatOverride::AUTO && predictedSize <= directSize / 2 &&
          directSize >= predictedSize + 4096);
-    if (override == FormatOverride::DIRECT) predicted = false;
+    if (override == FormatOverride::DIRECT || override == FormatOverride::RUNS) predicted = false;
+    bool useRuns = override == FormatOverride::RUNS
+        || (override == FormatOverride::AUTO
+            && OrdColumnFormat::preferRuns(encodedValues, runs, runsSize,
+                                           predicted ? predictedSize : directSize));
+    if (useRuns) predicted = false;
 
     auto output = postingsWriter.getOutputStream();
     OutputStream& out = *output;
     uint64_t start = out.size();
     std::optional<int64_t> predictedIndexOffset;
-    if (predicted) {
+    if (useRuns) {
+      predictedIndexOffset = writeRuns(out, indexing, rankToDoc, runPlans, start);
+    } else if (predicted) {
       predictedIndexOffset = writePredicted(out, indexing, rankToDoc, plans, start);
     } else {
       writeDirect(out, indexing, rankToDoc, bits);
@@ -260,10 +323,12 @@ public:
       presence = docsWriter.finish();
     }
     auto slice = postingsWriter.finishStream(std::move(output));
-    auto mode = predicted ? field_parts::OrdMode::PREDICTED : field_parts::OrdMode::DIRECT;
+    auto mode = useRuns ? field_parts::OrdMode::RUNS
+        : predicted ? field_parts::OrdMode::PREDICTED : field_parts::OrdMode::DIRECT;
     auto valuesBytes = predictedIndexOffset ? (uint64_t)*predictedIndexOffset : directSize;
-    if (predicted) {
-      assert(slice.bytes - start - valuesBytes == OrdColumnFormat::metadataBytes(encodedValues));
+    if (predictedIndexOffset) {
+      assert(slice.bytes - start - valuesBytes
+             == OrdColumnFormat::metadataBytes(encodedValues, useRuns));
     }
     return {field_parts::OrdColumn{slice.location.addOffset(start), valuesBytes, mode, indexing},
             numValues, presence, endValueRanks, {}, {}};

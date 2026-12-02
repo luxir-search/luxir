@@ -722,6 +722,176 @@ void forEachOrdDocument(DocSet* domain, OrdColReader& column,
   }
 }
 
+// One run of a run-encoded ord column met by a domain walk (forEachOrdRun):
+// docs [begin, end) all hold one ord, and `count` (> 0) of them are in the
+// domain. BITS runs read the domain's words (doc d at bit d, each word XORed
+// with `invert`) and ARRAY runs hold the domain's docs in [begin, end).
+struct OrdRun {
+  enum class Kind : uint8_t { ALL, BITS, ARRAY };
+  int32_t begin;
+  int32_t end;
+  int32_t count;
+  Kind kind;
+  const uint64_t* words = nullptr;
+  uint64_t invert = 0;
+  std::span<const int32_t> docs;
+
+  // Bits [begin, end) of word `word`, both clipped to it.
+  static uint64_t wordMask(int32_t word, int32_t begin, int32_t end) {
+    int32_t lo = std::max(begin - (word << 6), 0);
+    int32_t hi = std::min(end - (word << 6), 64);
+    assert(lo < hi);
+    return (hi == 64 ? ~0ULL : (1ULL << hi) - 1) & (~0ULL << lo);
+  }
+
+  // The set bits of (words XOR invert) in [begin, end), begin < end.
+  static int32_t countBits(const uint64_t* words, uint64_t invert,
+                           int32_t begin, int32_t end) {
+    int32_t first = begin >> 6;
+    int32_t last = (end - 1) >> 6;
+    if (first == last) {
+      return std::popcount((words[first] ^ invert) & wordMask(first, begin, end));
+    }
+    int32_t count = std::popcount((words[first] ^ invert) & (~0ULL << (begin & 63)));
+    for (int32_t w = first + 1; w < last; w++) count += std::popcount(words[w] ^ invert);
+    return count + std::popcount((words[last] ^ invert) & wordMask(last, begin, end));
+  }
+
+  // f(doc) for each in-domain doc of the run, ascending.
+  template <class F>
+  void forEachDoc(F&& f) const {
+    if (kind == Kind::ALL) {
+      for (int32_t doc = begin; doc < end; doc++) f(doc);
+    } else if (kind == Kind::ARRAY) {
+      for (int32_t doc : docs) f(doc);
+    } else {
+      for (int32_t w = begin >> 6; (w << 6) < end; w++) {
+        for (uint64_t bits = (words[w] ^ invert) & wordMask(w, begin, end); bits != 0;
+             bits &= bits - 1) {
+          f((w << 6) + std::countr_zero(bits));
+        }
+      }
+    }
+  }
+};
+
+// Adds a run's in-domain docs to `builder`: a whole run as a range.
+inline void addOrdRun(DocSetBuilder& builder, const OrdRun& run) {
+  if (run.kind == OrdRun::Kind::ALL) {
+    builder.addRange(run.begin, run.end);
+  } else if (run.kind == OrdRun::Kind::ARRAY) {
+    builder.addSorted(run.docs);
+  } else {
+    run.forEachDoc([&](int32_t doc) LUXIR_INLINE { builder.add(doc); });
+  }
+}
+
+// Whether forEachOrdRun walks `column`: a run-encoded, docid-indexed (so
+// single-valued) column. Rank-indexed run columns are walked value by value:
+// a run of value ranks is not a doc range, and for a multi-valued array
+// column not even a count of docs.
+inline bool ordRunWalk(const OrdColReader& column) {
+  return column.runEncoded() && column.docIdIndexed() && !disableOrdRunWalksForTests;
+}
+
+// ordRunWalk from the field record, before opening the column.
+inline bool ordRunColumn(const DecodedFieldRecord& field) {
+  const auto* column = field.ordColumn();
+  return column != nullptr && column->mode == field_parts::OrdMode::RUNS
+      && column->indexing == field_parts::OrdIndexing::DOC_ID && !disableOrdRunWalksForTests;
+}
+
+// A run at a time: f(int64_t ord, const OrdRun& run) once per run of the
+// column that meets the domain (or, with `complement`, the docs not in a
+// bitset domain), in doc order, ord 0-based in `ordSpace`. In-domain docs
+// without a value bump missing_num. Counting a run costs a popcount of the
+// domain over its docs rather than a decode and an add per doc. Returns
+// false having visited nothing unless ordRunWalk(column).
+//
+// An array domain with fewer docs than the column has runs is walked value
+// by value instead: its docs rarely share a run, and the value walk's
+// batched decode and mapping are cheaper per doc.
+template <class F>
+LUXIR_NOINLINE void walkOrdRuns(DocSet* domain, const OrdColReader& column,
+                                const OrdMap::SegToGlobal& ordSpace, int32_t maxDoc,
+                                int64_t& missing_num, F& f, bool complement);
+
+template <class F>
+LUXIR_INLINE inline bool forEachOrdRun(DocSet* domain, const OrdColReader& column,
+                                       const OrdMap::SegToGlobal& ordSpace, int32_t maxDoc,
+                                       int64_t& missing_num, F&& f, bool complement = false) {
+  if (!ordRunWalk(column)) return false;
+  if (domain != nullptr && domain->type == DocSet::Type::ARRAY && !complement
+      && domain->card() < column.estimatedRuns()) {
+    return false;
+  }
+  walkOrdRuns(domain, column, ordSpace, maxDoc, missing_num, f, complement);
+  return true;
+}
+
+template <class F>
+void walkOrdRuns(DocSet* domain, const OrdColReader& column,
+                 const OrdMap::SegToGlobal& ordSpace, int32_t maxDoc,
+                 int64_t& missing_num, F& f, bool complement) {
+  assert(column.encodedValues() == maxDoc);
+  if (ordRunWalksForTests != nullptr) ordRunWalksForTests->fetch_add(1, std::memory_order_relaxed);
+  assert(!complement || (domain != nullptr && domain->type != DocSet::Type::ARRAY));
+  if (maxDoc == 0) return;
+  OrdColReader::RunCursor cursor(column);
+  auto emit = [&](const OrdRun& run) LUXIR_INLINE {
+    if (cursor.value == 0) {
+      missing_num += run.count;
+      return;
+    }
+    int64_t local = (int64_t)cursor.value - 1;
+    f(ordSpace.bits == 0 ? local : ordSpace.globalOrd(local), run);
+  };
+  if (domain == nullptr) {
+    cursor.seek(0);
+    for (;;) {
+      emit(OrdRun{(int32_t)cursor.begin, (int32_t)cursor.end,
+                  (int32_t)(cursor.end - cursor.begin), OrdRun::Kind::ALL, nullptr, 0, {}});
+      if (cursor.end >= maxDoc) break;
+      cursor.next();
+    }
+    return;
+  }
+  if (domain->type == DocSet::Type::ARRAY) {
+    std::span<int32_t> docs = ((ArrDocSet*)domain)->docs();
+    const int32_t* next = docs.data();
+    const int32_t* last = next + docs.size();
+    while (next != last) {
+      cursor.seek(*next);
+      int32_t end = (int32_t)cursor.end;
+      const int32_t* stop = next + 1 != last && next[1] < end
+          ? screaming::gallopLowerBound(next + 1, last, end) : next + 1;
+      emit(OrdRun{*next, end, (int32_t)(stop - next), OrdRun::Kind::ARRAY,
+                  nullptr, 0, {next, stop}});
+      next = stop;
+    }
+    return;
+  }
+  const uint64_t* words = ((BitDocSet*)domain)->bits().words;
+  uint64_t invert = complement ? ~0ULL : 0;
+  int32_t doc = 0;
+  while (doc < maxDoc) {
+    // The first domain doc at or after `doc`, skipping empty words.
+    int32_t w = doc >> 6;
+    uint64_t word = (words[w] ^ invert) & (~0ULL << (doc & 63));
+    if (word == 0) {
+      doc = (w + 1) << 6;
+      continue;
+    }
+    doc = (w << 6) + std::countr_zero(word);
+    if (doc >= maxDoc) break;
+    cursor.seek(doc);
+    int32_t end = (int32_t)cursor.end;
+    emit(OrdRun{doc, end, OrdRun::countBits(words, invert, doc, end),
+                OrdRun::Kind::BITS, words, invert, {}});
+    doc = end;
+  }
+}
+
 // The complement of a partial domain, as a pool-backed bitset over maxDoc.
 inline FixedBitSet complementBits(const DomainView& view, MemPool& pool) {
   assert(view.domain != nullptr && view.compCard > 0);
@@ -776,6 +946,34 @@ void forEachComplementOrdValue(DomainView& view, MemPool& pool,
   } else {
     consumeOrdValues(values, missing_num, callback);
   }
+}
+
+// forEachOrdRun over the complement of a partial domain (as
+// forEachComplementOrdValue), in the segment's own 0-based term ords.
+template <class F>
+bool forEachComplementOrdRun(DomainView& view, MemPool& pool,
+                             OrdColReader& column, int64_t& missing_num, F&& f) {
+  assert(view.domain != nullptr && view.compCard > 0);
+  if (!ordRunWalk(column)) return false;
+  if (view.bits == nullptr) {
+    BitDocSet complement(complementBits(view, pool), view.compCard);
+    return forEachOrdRun(&complement, column, OrdMap::SegToGlobal::identity(),
+                         view.maxDoc, missing_num, std::forward<F>(f));
+  }
+  assert(view.bits->size() == view.maxDoc);
+  return forEachOrdRun(view.domain, column, OrdMap::SegToGlobal::identity(),
+                       view.maxDoc, missing_num, std::forward<F>(f), true);
+}
+
+// forEachComplementOrdRun for a staging count: add(localOrd, count) per run,
+// out of line so the caller's value walk keeps its own code.
+template <class Add>
+LUXIR_NOINLINE void stageComplementRuns(DomainView& view, MemPool& pool, OrdColReader& column,
+                                        int64_t& missing_num, Add add) {
+  [[maybe_unused]] bool walked = forEachComplementOrdRun(
+      view, pool, column, missing_num,
+      [&](int64_t localOrd, const OrdRun& run) LUXIR_INLINE { add(localOrd, run.count); });
+  assert(walked);
 }
 
 }
