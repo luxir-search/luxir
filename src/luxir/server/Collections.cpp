@@ -737,10 +737,14 @@ void Collections::close(const CollectionId& key) {
   std::exception_ptr commitFailure;
   // A demoted writer committed and closed already. Otherwise refuse new
   // updates before the final commit, as demote does, so nothing is
-  // admitted between the commit and the close and then dropped.
+  // admitted between the commit and the close and then dropped. A writer
+  // that has already failed cannot publish: its unpublished updates are
+  // dropped, as on any writer failure, and close succeeds.
   if (shard->iw && !shard->readOnly.exchange(true, std::memory_order_acq_rel)) {
-    try { shard->iw->commit(); }
-    catch (...) { commitFailure = std::current_exception(); }
+    if (!shard->iw->getFailureReason()) {
+      try { shard->iw->commit(); }
+      catch (...) { commitFailure = std::current_exception(); }
+    }
     try { shard->iw->close(); }
     catch (...) { if (!commitFailure) commitFailure = std::current_exception(); }
   }

@@ -708,6 +708,20 @@ TEST_F(CollectionOwnershipTest, readOnlyAttachOnAWriterNodeRefusesUpdates) {
   EXPECT_EQ("A", catalog.find("c")->node);
 }
 
+TEST_F(CollectionOwnershipTest, closeOfAFailedWriterDropsItsUpdatesAndSucceeds) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  auto writer = c.getIndexWriter();
+  writer->fail("injected publication failure");
+  EXPECT_NO_THROW(a->closeCollection(CollectionId::of("c")));
+  EXPECT_TRUE(writer->isClosed());
+  EXPECT_THROW(a->closeCollection(CollectionId::of("c")), CollectionNotFoundError); // no placeholder left
+  auto reopened = a->attachCollection(CollectionId::of("c"));
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+}
+
 TEST_F(CollectionOwnershipTest, closeKeepsTheAssignmentAndForceAttachTakesIt) {
   startA();
   CollectionHelper c(*a, "c");
