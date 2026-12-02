@@ -310,6 +310,42 @@ small, and it would change only when the set of segments does. A search
 across many collections could then skip a whole collection from the manifest
 alone, without reading any segment's catalog or opening the collection.
 
+### Ordinal column runs
+
+A string or ID ordinal column (`OrdColReader`) is DIRECT (fixed-width
+ordinals), PREDICTED (residuals against a line per 4096-value block) or RUNS.
+A RUNS block stores its 4096 values as maximal runs of one ordinal: a uint16
+first-run entry per 128-value frame, the uint16 end of each run, then the
+run values FOR-packed against the block's smallest; a 16-byte descriptor per
+block (payload offset, base, run count, width) follows the payload. The
+layout is the numeric run block's, so the two can share one implementation.
+
+The writer plans every layout in one pass over the values, at flush and at
+merge alike, and takes RUNS when runs average at least 16 values and the
+column is at most half its DIRECT or PREDICTED size, so it never grows a
+column and never picks runs for a high-entropy one. Missing docs of a
+docid-indexed column are runs of ordinal 0. Sorted and clustered columns
+(index sort, time-partitioned or batched ingest, low-cardinality fields)
+qualify; unsorted low-cardinality and random columns stay DIRECT.
+
+A point read searches the runs of one frame. Readers that visit docs in
+order (sort comparators, collapse keys, value retrieval, sparse domain
+walks) keep a run cursor, so a doc in the current run costs one compare, the
+next run a few loads. Bulk frames fill by runs. On a docid-indexed RUNS
+column, `forEachOrdRun` walks a domain a run at a time: the all-docs domain
+by runs, a bitset domain (or its complement) by a popcount of the run's doc
+range, an array domain with at least as many docs as the column has runs
+by grouping its docs per run (a sparser one decodes value by value through
+the cursor). String terms facets
+(column-domain counting into every counter representation, and the
+complement strategies' staging) add a run's count once; keyed metric
+batches and inline calculators read a run's docs without decoding; nested
+bucket domains add a run as a doc range; parent-bucket replay looks a run's
+owner up once; ordinal cardinality adds one value per run; and a string sort
+maps a run's global ordinal once. Rank-indexed run columns (sparse or
+multi-valued) are read value by value: a run of value ranks is not a doc
+range, and in an array column not a count of docs.
+
 ### Query-time pruning
 
 `Query::mayMatch` uses the physical field's record in one segment to prove

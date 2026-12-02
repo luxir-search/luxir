@@ -47,6 +47,13 @@ inline bool disableTopDocsFilterFold = false;
 // A/B baseline for unscored field-sort match-window collection.
 inline bool disableFieldSortBulk = false;
 
+// A/B baseline for run-encoded ord columns: walk them value by value, as any
+// other ord column, instead of a run at a time (forEachOrdRun). Responses are
+// the same either way.
+inline bool disableOrdRunWalksForTests = false;
+// Counts the segment walks forEachOrdRun takes, when set.
+inline std::atomic<int64_t>* ordRunWalksForTests = nullptr;
+
 // Test override for one segment's range-facet bucket-domain builder budget.
 // Zero selects the production constant; tests set a tiny nonzero value to
 // force bucket chunking.

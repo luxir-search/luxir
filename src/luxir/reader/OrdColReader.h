@@ -56,6 +56,7 @@ private:
   const char* blockMeta = nullptr;  // The prediction metadata, if present.
   MonoReader endValueRanks;  // Maps each doc rank to its end value rank.
   int64_t values = 0;  // Number of values in the column.
+  int64_t runsEstimate = 0;  // A RUNS column's run count, from its size.
   int32_t maxDoc = 0;
   field_parts::OrdMode mode;
   field_parts::OrdIndexing indexing;
@@ -89,10 +90,135 @@ private:
     return (uint32_t)value;
   }
 
-  uint32_t valueAt(int64_t index) const {
-    return mode == field_parts::OrdMode::DIRECT ? directValueAt(index)
-                                              : predictedValueAt(index);
+public:
+  // One RUNS block, opened for reading.
+  struct RunBlock {
+    OrdColumnFormat::BlockRuns runs;
+    const char* values = nullptr;  // Packed run values, less base.
+    uint32_t base = 0;
+    uint32_t mask = 0;
+    uint8_t bits = 0;
+
+    uint32_t valueOf(uint32_t run) const {
+      return base + LinearPack::select32(values, run, bits, mask);
+    }
+  };
+
+  RunBlock runBlock(uint64_t block) const {
+    assert(mode == field_parts::OrdMode::RUNS);
+    OrdColumnFormat::RunBlockInfo info;
+    memcpy(&info, blockMeta + block * sizeof(info), sizeof(info));
+    uint64_t first = block * BLOCK_SIZE;
+    uint32_t count = (uint32_t)std::min<uint64_t>(BLOCK_SIZE, (uint64_t)encodedValues() - first);
+    const char* layout = blocks + info.payloadOffset;
+    return {OrdColumnFormat::BlockRuns(layout, count, info.runs),
+            layout + OrdColumnFormat::BlockRuns::bytes(count, info.runs),
+            info.base, LinearPack::mask32(info.bits), info.bits};
   }
+
+private:
+  // Out of line: inlined, it would grow every ordAt() caller's code.
+  LUXIR_NOINLINE uint32_t runsValueAt(int64_t index) const {
+    assert(index >= 0 && index < encodedValues());
+    RunBlock block = runBlock((uint64_t)index / BLOCK_SIZE);
+    return block.valueOf(block.runs.runAt((uint32_t)((uint64_t)index % BLOCK_SIZE)));
+  }
+
+  uint32_t valueAt(int64_t index) const {
+    if (mode == field_parts::OrdMode::DIRECT) [[likely]] return directValueAt(index);
+    return mode == field_parts::OrdMode::RUNS ? runsValueAt(index) : predictedValueAt(index);
+  }
+
+public:
+  // A position in a RUNS column: the run holding the last index sought.
+  // Seeking within that run is one compare and to the next run a few loads,
+  // so ascending reads cost about one search per run they meet; anywhere
+  // else it opens the block and searches the runs of one frame.
+  class RunCursor {
+    const OrdColReader* col;
+    RunBlock block;
+    int64_t blockStart = 0;
+    int64_t blockEnd = 0;
+    uint32_t run = 0;
+
+    void setRun(uint32_t r) {
+      run = r;
+      begin = blockStart + block.runs.begin(r);
+      end = blockStart + block.runs.end(r);
+      value = block.valueOf(r);
+    }
+
+    // The run holding `index`, as [index, run end): the run's own begin
+    // is not needed to tell whether a later index is in it.
+    LUXIR_NOINLINE void seekSlow(int64_t index) {
+      assert(index >= 0 && index < col->encodedValues());
+      uint32_t r;
+      if (index >= end && index < blockEnd) {
+        // Forward within the block: a few runs on, or a search.
+        uint32_t rank = (uint32_t)(index - blockStart);
+        r = run + 1;
+        for (uint32_t i = 0; i < 4 && block.runs.end(r) <= rank; i++) r++;
+        if (block.runs.end(r) <= rank) r = block.runs.runAt(rank);
+      } else {
+        uint64_t b = (uint64_t)index / BLOCK_SIZE;
+        block = col->runBlock(b);
+        blockStart = (int64_t)(b * BLOCK_SIZE);
+        blockEnd = std::min<int64_t>(blockStart + BLOCK_SIZE, col->encodedValues());
+        r = block.runs.runAt((uint32_t)(index - blockStart));
+      }
+      run = r;
+      begin = index;
+      end = blockStart + block.runs.end(r);
+      value = block.valueOf(r);
+    }
+
+  public:
+    // Indexes [begin, end) all store `value`: the current run, from the
+    // index last sought in it (from its start after next()).
+    int64_t begin = 0;
+    int64_t end = 0;
+    uint32_t value = 0;
+
+    explicit RunCursor(const OrdColReader& col) : col(&col) {
+      assert(col.runEncoded());
+    }
+
+    LUXIR_INLINE void seek(int64_t index) {
+      if (index >= begin && index < end) [[likely]] return;
+      // Forward to the next run or the one after, inline; anything else
+      // searches.
+      if (index >= end && index < blockEnd) {
+        uint32_t rank = (uint32_t)(index - blockStart);
+        uint32_t r = run + 1;
+        uint32_t stop = block.runs.end(r);
+        if (stop <= rank && stop < blockEnd - blockStart) stop = block.runs.end(++r);
+        if (stop > rank) {
+          run = r;
+          begin = index;
+          end = blockStart + stop;
+          value = block.valueOf(r);
+          return;
+        }
+      }
+      seekSlow(index);
+    }
+
+    LUXIR_INLINE uint32_t valueAt(int64_t index) {
+      seek(index);
+      return value;
+    }
+
+    // Moves to the run after the current one, which must exist.
+    void next() {
+      if (end < blockEnd) {
+        setRun(run + 1);
+      } else {
+        seekSlow(end);
+      }
+    }
+  };
+
+private:
 
   // Point-decodes each doc `visitDocs` hands its visitor (ascending, in a
   // docid-indexed column) and keeps the docs with a value: docsOut and
@@ -110,7 +236,7 @@ private:
       ordsOut[present] = (int32_t)ord;
       present += ord != 0;
     };
-    if (mode == field_parts::OrdMode::DIRECT) {
+    if (mode == field_parts::OrdMode::DIRECT) [[likely]] {
       // Locals, not members: the output stores could alias the reader, which
       // would reload the mask on every doc.
       const char* base = blocks;
@@ -120,6 +246,14 @@ private:
         assert(doc >= 0 && doc < encodedValues());
         keep(doc, LinearPack::select32(base, (uint64_t)doc, packedWidth, valueMask));
       });
+    } else if (mode == field_parts::OrdMode::RUNS) {
+      // Out of line, to keep the direct loop's code as it is.
+      [&]() LUXIR_NOINLINE {
+        RunCursor cursor(*this);
+        visitDocs([&](int32_t doc) LUXIR_INLINE {
+          keep(doc, cursor.valueAt(doc));
+        });
+      }();
     } else {
       visitDocs([&](int32_t doc) LUXIR_INLINE {
         keep(doc, predictedValueAt(doc));
@@ -139,6 +273,11 @@ private:
     blocks = reader.core().slice(ord->values(), PartKind::COLUMN).data();
     if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
       blockMeta = readMetadata(metadata).data();
+    }
+    if (mode == field_parts::OrdMode::RUNS) {
+      // Two bytes per run end and frame entry, plus the packed run values.
+      int64_t frames = ceilDiv(encodedValues(), (int64_t)BULK_SIZE);
+      runsEstimate = std::max<int64_t>(1, (int64_t)ord->valuesBytes / 2 - frames);
     }
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
@@ -174,6 +313,12 @@ public:
 
   bool multiArray() const noexcept { return array; }
 
+  bool runEncoded() const noexcept { return mode == field_parts::OrdMode::RUNS; }
+
+  // About how many runs a RUNS column holds (an upper bound: its size over
+  // two bytes per run, less the frame entries).
+  int64_t estimatedRuns() const noexcept { return runsEstimate; }
+
   bool multiValued() const noexcept {
     return endValueRanks.has_value();
   }
@@ -195,7 +340,7 @@ public:
     assert(doc >= 0 && doc < maxDoc);
     assert(!multiValued());
     uint32_t ord;
-    if (indexing == field_parts::OrdIndexing::DOC_ID) {
+    if (indexing == field_parts::OrdIndexing::DOC_ID) [[likely]] {
       ord = valueAt(doc);
     } else if (docs.allRows()) {
       ord = valueAt(doc);
@@ -232,16 +377,28 @@ public:
     return (int32_t)ord;
   }
 
+  // Single values by index, in any order. A RUNS column reads through a
+  // cursor, so ascending indexes in one run cost one search.
   class PointOrds {
     const OrdColReader& col;
+    std::optional<RunCursor> cursor;
 
   public:
-    explicit PointOrds(const OrdColReader& col) : col(col) {}
+    explicit PointOrds(const OrdColReader& col) : col(col) {
+      if (col.runEncoded()) cursor.emplace(col);
+    }
 
-    int32_t valueAt(int64_t index) const {
-      uint32_t ord = col.valueAt(index);
+    LUXIR_INLINE int32_t valueAt(int64_t index) {
+      uint32_t ord = cursor ? cursor->valueAt(index) : col.valueAt(index);
       assert(ord <= INT32_MAX);
       return (int32_t)ord;
+    }
+
+    // ordAt(doc) for a single-valued column.
+    LUXIR_INLINE int32_t ordAt(int32_t doc) {
+      if (!cursor || !col.docIdIndexed()) return col.ordAt(doc);
+      assert(doc >= 0 && doc < col.maxDoc);
+      return valueAt(doc);
     }
   };
 
@@ -250,8 +407,12 @@ public:
   void unpack(int64_t start, uint32_t count, uint32_t* out) const {
     assert(start >= 0 && start % BULK_SIZE == 0 && count <= BULK_SIZE);
     assert(start + count <= encodedValues());
-    if (mode == field_parts::OrdMode::DIRECT) {
+    if (mode == field_parts::OrdMode::DIRECT) [[likely]] {
       LinearPack::unpack128(blocks, (uint64_t)start, count, width, mask, out);
+      return;
+    }
+    if (mode == field_parts::OrdMode::RUNS) {
+      unpackRuns(start, count, out);
       return;
     }
     uint64_t block = (uint64_t)start / BLOCK_SIZE;
@@ -263,6 +424,19 @@ public:
       int64_t value = OrdColumnFormat::predict(info, rankInBlock + i) + out[i];
       assert(value >= 0 && value <= INT32_MAX);
       out[i] = (uint32_t)value;
+    }
+  }
+
+  // unpack() of a RUNS column, out of line: frames fill by runs, and never
+  // cross a block (BLOCK_SIZE is a multiple of BULK_SIZE).
+  LUXIR_NOINLINE void unpackRuns(int64_t start, uint32_t count, uint32_t* out) const {
+    RunBlock runs = runBlock((uint64_t)start / BLOCK_SIZE);
+    uint32_t rank = (uint32_t)((uint64_t)start % BLOCK_SIZE);
+    uint32_t run = runs.runs.runAt(rank);
+    for (uint32_t i = 0; i < count; run++) {
+      uint32_t stop = std::min(runs.runs.end(run) - rank, count);
+      std::fill(out + i, out + stop, runs.valueOf(run));
+      i = stop;
     }
   }
 
@@ -446,9 +620,10 @@ public:
                               auto&& callback, auto&&... readMetadata) {
     OrdColReader reader(postingsReader, fieldInfo, readMetadata...);
     assert(!reader.multiValued());
+    PointOrds ords(reader);
     size_t inputIndex = 0;
     for (int32_t doc : sortedIds) {
-      int32_t ord = reader.ordAt(doc);
+      int32_t ord = ords.ordAt(doc);
       if (ord != 0) callback(inputIndex, doc, ord);
       inputIndex++;
     }

@@ -773,6 +773,16 @@ class GlobalOrdComparator : public FieldComparator {
   const DecodedFieldRecord* fieldInfo = nullptr;
   int64_t sortMultiplier; // 1 for ascending, -1 for descending
   int64_t missingOrd;
+  // A single-valued run-encoded column opens here instead of `reader`, so
+  // the per-doc path of other columns stays one test. It reads through a
+  // run cursor and keeps the key of the run read last, docs [runBegin,
+  // runEnd): the ascending docs a collector offers map and compare once per
+  // run.
+  std::optional<OrdColReader> runReader;
+  std::optional<OrdColReader::RunCursor> runs;
+  int64_t runBegin = 0;
+  int64_t runEnd = 0;
+  int64_t runKey = 0;
 
 public:
   GlobalOrdComparator(std::shared_ptr<OrdMap> ordMap,
@@ -794,7 +804,10 @@ public:
   }
   
   void setSegment(const IndexReader::Segment& segment) override {
+    runs.reset();
+    runReader.reset();
     reader.reset();
+    runBegin = runEnd = 0;
     segmentMapping = {};
     postingsReader = nullptr;
     fieldInfo = nullptr;
@@ -813,6 +826,11 @@ public:
       if (fieldInfo->ordColumn()) {
         postingsReader = &segment.postingsReader();
         reader.emplace(*postingsReader, *fieldInfo);
+        if (reader->runEncoded() && reader->docIdIndexed()) {
+          runReader.emplace(std::move(*reader));
+          reader.reset();
+          runs.emplace(*runReader);
+        }
       }
     }
   }
@@ -830,7 +848,7 @@ public:
   OrdIntervalStatus competitiveOrdInterval(
       CompetitiveOrdState& out, int32_t bottomSlot, segdoc bottomDoc,
       int32_t segment, int32_t from, bool soleSort) override {
-    if (!reader.has_value() || ordMap != nullptr || postingsReader == nullptr
+    if ((!reader.has_value() && !runReader.has_value()) || ordMap != nullptr || postingsReader == nullptr
         || !fieldInfo->terms()) {
       return OrdIntervalStatus::UNSUPPORTED;
     }
@@ -860,9 +878,24 @@ public:
     return OrdIntervalStatus::READY;
   }
 
+  int64_t keyOf(int64_t segmentOrd) const {
+    if (segmentOrd == 0) return missingOrd;
+    return sortMultiplier * (segmentOrd + segmentMapping.deltaAt(segmentOrd - 1));
+  }
+
+  LUXIR_NOINLINE int64_t runKeyAt(int32_t docid) {
+    if (!runs) return missingOrd;
+    if (docid >= runBegin && docid < runEnd) return runKey;
+    runs->seek(docid);
+    runBegin = runs->begin;
+    runEnd = runs->end;
+    runKey = keyOf((int64_t)runs->value);
+    return runKey;
+  }
+
   LUXIR_INLINE int64_t getGlobalOrd(int32_t docid) {
-    if (!reader.has_value()) {
-      return missingOrd;
+    if (!reader.has_value()) [[unlikely]] {
+      return runKeyAt(docid);
     }
 
     int64_t segmentOrd = selectedSortOrd(*reader, docid, sortMultiplier < 0);
@@ -938,6 +971,10 @@ class SegmentOrdComparator : public FieldComparator {
   MemPool::save_point enumPoolStart;
   const DecodedFieldRecord* fieldInfo = nullptr;
   std::optional<OrdColReader> reader;
+  // A single-valued run-encoded column, read through a run cursor
+  // (GlobalOrdComparator).
+  std::optional<OrdColReader> runReader;
+  std::optional<OrdColReader::RunCursor> runs;
   std::optional<TermsEnum> termsEnum;
   PostingsReader* postingsReader = nullptr;
   std::vector<Slot> slots;
@@ -995,8 +1032,8 @@ class SegmentOrdComparator : public FieldComparator {
     slot.length = (uint32_t)value.size();
   }
 
-  LUXIR_INLINE int32_t selectedOrd(int32_t docid) const {
-    if (!reader.has_value()) return 0;
+  LUXIR_INLINE int32_t selectedOrd(int32_t docid) {
+    if (!reader.has_value()) [[unlikely]] return runs ? (int32_t)runs->valueAt(docid) : 0;
     return selectedSortOrd(*reader, docid, sortMultiplier < 0);
   }
 
@@ -1011,6 +1048,8 @@ public:
 
   void setSegment(const IndexReader::Segment& segment) override {
     termsEnum.reset();
+    runs.reset();
+    runReader.reset();
     reader.reset();
     enumPool.rewind(enumPoolStart);
     fieldInfo = nullptr;
@@ -1025,6 +1064,11 @@ public:
     }
     postingsReader = &segment.postingsReader();
     reader.emplace(*postingsReader, *fieldInfo);
+    if (reader->runEncoded() && reader->docIdIndexed()) {
+      runReader.emplace(std::move(*reader));
+      reader.reset();
+      runs.emplace(*runReader);
+    }
     termsEnum.emplace(enumPool, *postingsReader, *fieldInfo);
   }
 
@@ -1041,7 +1085,7 @@ public:
       CompetitiveOrdState& out, int32_t bottomSlot, segdoc bottomDoc,
       int32_t segment, int32_t from, bool soleSort) override {
     unused(bottomSlot);
-    if (!termsEnum.has_value() || !reader.has_value()) {
+    if (!termsEnum.has_value() || (!reader.has_value() && !runReader.has_value())) {
       return OrdIntervalStatus::UNSUPPORTED;
     }
     // Missing-first: docs without the field beat any real-valued bottom but

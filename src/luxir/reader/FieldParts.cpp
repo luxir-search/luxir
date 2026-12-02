@@ -30,7 +30,8 @@ Slice NumberColumn::index() const {
 
 Slice ordBlockMetadata(const OrdColumn& column, uint64_t count) {
   if (column.mode == OrdMode::DIRECT) return {};
-  return {column.location.addOffset(column.valuesBytes), OrdColumnFormat::metadataBytes(count)};
+  return {column.location.addOffset(column.valuesBytes),
+          OrdColumnFormat::metadataBytes(count, column.mode == OrdMode::RUNS)};
 }
 
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept {
