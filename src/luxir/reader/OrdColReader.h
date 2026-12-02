@@ -128,10 +128,8 @@ private:
     return present;
   }
 
-public:
-  OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
-      : docs(reader, fieldInfo), values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
-        array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
+  [[gnu::always_inline]] void open(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+                                  auto&& readMetadata) {
     const auto* ord = fieldInfo.ordColumn();
     if (!ord) missingColumn(fieldInfo, "ordinal");
     mode = ord->mode;
@@ -140,9 +138,24 @@ public:
     mask = LinearPack::mask32(width);
     blocks = reader.core().slice(ord->values(), PartKind::COLUMN).data();
     if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
-      blockMeta = reader.core().slice(metadata, PartKind::COLUMN_INDEX).data();
+      blockMeta = readMetadata(metadata).data();
     }
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
+  }
+
+public:
+  OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
+      : docs(reader, fieldInfo), values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
+        array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
+    open(reader, fieldInfo, [&](field_parts::Slice metadata) {
+      return reader.core().slice(metadata, PartKind::COLUMN_INDEX);
+    });
+  }
+
+  OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, auto&& readMetadata)
+      : docs(reader, fieldInfo), values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
+        array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
+    open(reader, fieldInfo, readMetadata);
   }
 
   // Raw direct view used by low-level codecs and format tests.
@@ -404,8 +417,8 @@ public:
 
   static void getValues(PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedIds,
-                        auto&& callback) {
-    OrdColReader reader(postingsReader, fieldInfo);
+                        auto&& callback, auto&&... readMetadata) {
+    OrdColReader reader(postingsReader, fieldInfo, readMetadata...);
     Iterator iter(reader);
     int32_t found = -1;
     size_t inputIndex = 0;
@@ -430,8 +443,8 @@ public:
   static void getSingleValues(PostingsReader& postingsReader,
                               const DecodedFieldRecord& fieldInfo,
                               std::ranges::input_range auto&& sortedIds,
-                              auto&& callback) {
-    OrdColReader reader(postingsReader, fieldInfo);
+                              auto&& callback, auto&&... readMetadata) {
+    OrdColReader reader(postingsReader, fieldInfo, readMetadata...);
     assert(!reader.multiValued());
     size_t inputIndex = 0;
     for (int32_t doc : sortedIds) {

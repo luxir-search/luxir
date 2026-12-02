@@ -1,0 +1,1887 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "test/BenchmarkReadIndex.h"
+#include "test/CacheTestUtils.h"
+#include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
+#include "test/QueryBuild.h"
+#include "test/RawTermField.h"
+#include "test/ReadSources.h"
+#include "test/SchemaBuilder.h"
+#include "test/StrictStorage.h"
+#include "test/TestReadScope.h"
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/PhraseQuery.h"
+#include "luxir/reader/NormsReader.h"
+#include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermQuery.h"
+#include "luxir/reader/PosEnum.h"
+#include "luxir/store/FileIOException.h"
+#include "luxir/store/StorageReadError.h"
+#include "luxir/store/RAMReadSource.h"
+#include "luxir/store/cache/CacheDirectory.h"
+
+#include <future>
+#include <set>
+
+namespace luxir::test {
+namespace {
+
+constexpr uint64_t CHUNK = 4096;
+constexpr auto POSITIONED = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+using Event = TermReadResolver::WaveEvent;
+
+class TrackedSources : public DelegatingDirectory {
+public:
+  static constexpr uint64_t NO_FAILURE_BYTE = UINT64_MAX;
+  static constexpr uint64_t FAIL_FILE = UINT64_MAX - 1;
+
+  struct Source : ReadSource {
+    CountingReadSource count;
+    GatedReadSource gate;
+    const std::atomic<bool>& gated;
+    bool partial;
+    bool split;
+    bool failOnce = false;
+    std::atomic<uint64_t> failureAt = NO_FAILURE_BYTE;
+    std::atomic<uint64_t> rejected = 0;
+    std::atomic<bool> rejectSingle = false;
+
+    Source(std::shared_ptr<ReadSource> source, const std::atomic<bool>& gated, bool partial, bool split)
+        : count(std::move(source)), gate(std::shared_ptr<ReadSource>(std::shared_ptr<ReadSource>(), &count)),
+          gated(gated), partial(partial), split(split) {
+      if (partial) gate.setEnqueueLimit(1);
+    }
+    uint64_t size() const override { return count.size(); }
+    const ReadIdentity& identity() const override { return count.identity(); }
+    Shape shape() const override { return partial || split ? Shape{0, CHUNK, 4} : count.shape(); }
+    void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
+      if (failureAt.load() != NO_FAILURE_BYTE) {
+        for (size_t i = 0; i < ops.size(); ++i) {
+          auto at = failureAt.load();
+          bool fail = at == FAIL_FILE || (at >= ops[i].offset && at - ops[i].offset < ops[i].length);
+          if (fail && (!failOnce || failureAt.compare_exchange_strong(at, NO_FAILURE_BYTE))) {
+            done(i, std::make_exception_ptr(std::runtime_error("premature source EOF")));
+          } else {
+            count.read(ops.subspan(i, 1), [done, i](size_t, std::exception_ptr error) { done(i, error); });
+          }
+        }
+        return;
+      }
+      if (gated) {
+        // The production engine issues one op per call. Reject one enqueue
+        // there and use the bounded batch gate for the reference engine.
+        if (ops.size() == 1 && rejectSingle.exchange(false)) {
+          ++rejected;
+          done(0, readSourceError(identity(), EAGAIN));
+          return;
+        }
+        if (partial && ops.size() > 1 && rejected.load() == 0) {
+          rejected += ops.size() - 1;
+          gate.read(ops, std::move(done));
+          gate.setEnqueueLimit(SIZE_MAX);
+          return;
+        }
+        gate.read(ops, std::move(done));
+      } else {
+        count.read(ops, std::move(done));
+      }
+    }
+  };
+
+  std::atomic<bool> gated = false;
+  bool partial;
+  bool split;
+  std::map<std::string, std::shared_ptr<Source>, std::less<>> sources;
+
+  explicit TrackedSources(std::shared_ptr<Directory> inner, bool partial = false, bool split = false)
+      : DelegatingDirectory(std::move(inner)), partial(partial), split(split) {}
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    auto source = delegate->openSource(name, options);
+    if (!source) return nullptr;
+    return sources.try_emplace(std::string(name), std::make_shared<Source>(std::move(source), gated, partial, split)).first->second;
+  }
+};
+
+using Logical = std::tuple<std::string, PartKind, uint64_t, uint64_t>;
+using Chunk = std::pair<std::string, uint64_t>;
+
+struct WaveTrace {
+  struct Slot {
+    ReadIdentity identity;
+    Logical range;
+    bool transient;
+    std::exception_ptr error;
+  };
+  struct Owner {
+    size_t slot;
+    const TermFactsCache* cache;
+    size_t segment;
+    std::string field;
+    std::optional<std::string> term;
+  };
+  std::set<Logical> asks;
+  std::set<Chunk> fetched;
+  std::vector<Slot> slots;
+  std::vector<Owner> recipients;
+  size_t submitted = 0;
+  size_t settled = 0;
+  size_t failed = 0;
+  size_t decoded = 0;
+  uint64_t bytes = 0;
+  uint64_t bytesBeforeSeal = 0;
+};
+
+class Trace {
+  const TrackedSources& source;
+  StrictStorageCounters* reclaimAfterSettle;
+  std::map<const InputFile*, std::string> names;
+  std::map<std::string, size_t> baseline;
+  TermReadResolver::Observer observer;
+  const TermReadResolver::Observer* previous;
+
+  void observe(const Event& event) {
+    if (event.phase == Event::Phase::SEALED) {
+      auto& wave = waves.emplace_back();
+      wave.submitted = event.registered != 0;
+      for (const auto& [name, file] : source.sources) {
+        auto counts = file->count.snapshot();
+        auto& seen = baseline[name];
+        for (; seen < counts.submissions.size(); ++seen) wave.bytesBeforeSeal += counts.submissions[seen].length;
+      }
+      for (const auto& entry : event.frontier) {
+        auto range = entry.range;
+        EXPECT_EQ(range.kind() == PartKind::TERM_BLOCKS, entry.transient);
+        const auto& name = names.at(&range.file());
+        Logical ask(name, range.kind(), range.extent().offset(), range.extent().length());
+        wave.slots.push_back({source.sources.at(name)->identity(), ask, entry.transient, {}});
+        wave.asks.insert(std::move(ask));
+      }
+      for (const auto& recipient : event.recipients) {
+        EXPECT_LT(recipient.slot, event.frontier.size());
+        EXPECT_FALSE(recipient.field.empty());
+        EXPECT_NE(nullptr, recipient.cache);
+        wave.recipients.push_back({recipient.slot, recipient.cache, recipient.segment, std::string(recipient.field),
+            recipient.term ? std::make_optional<std::string>(*recipient.term) : std::nullopt});
+      }
+      return;
+    }
+    auto& wave = waves.back();
+    wave.settled++;
+    for (size_t i = 0; i < event.results.size(); ++i) {
+      wave.slots[i].error = event.results[i].error;
+      wave.failed += (bool)event.results[i].error;
+    }
+    wave.decoded = event.blocksDecoded;
+    for (const auto& [name, file] : source.sources) {
+      auto counts = file->count.snapshot();
+      auto& seen = baseline[name];
+      for (; seen < counts.submissions.size(); ++seen) {
+        const auto& op = counts.submissions[seen];
+        wave.bytes += op.length;
+        EXPECT_EQ(0u, op.offset % CHUNK);
+        EXPECT_TRUE(op.offset + op.length == file->size() || op.length % CHUNK == 0);
+        for (auto off = op.offset; off < op.offset + op.length; off += CHUNK) {
+          EXPECT_TRUE(wave.fetched.emplace(name, off).second);
+        }
+      }
+    }
+    if (reclaimAfterSettle) reclaimAfterSettle->discardUnpinned();
+  }
+
+public:
+  std::vector<WaveTrace> waves;
+
+  Trace(IndexReader& reader, const TrackedSources& source, StrictStorageCounters* reclaimAfterSettle = nullptr)
+      : source(source), reclaimAfterSettle(reclaimAfterSettle), observer(*this),
+        previous(TermReadResolver::setObserverForTests(&observer)) {
+    for (auto& segment : reader.segments()) {
+      auto& core = segment.postingsReader().core();
+      core.forEachBaseFile([&](uint32_t number, uint64_t) {
+        names.emplace(core.getFile(number), Postings::getIndexFileName(core.segmentName(), number));
+      });
+    }
+    for (const auto& [name, file] : source.sources) baseline[name] = file->count.snapshot().submissions.size();
+  }
+  ~Trace() { TermReadResolver::setObserverForTests(previous); }
+  void operator()(const Event& event) { observe(event); }
+};
+
+std::vector<RawTermSpec> terms(int size) {
+  std::vector<RawTermSpec> result;
+  for (int i = 0; i < size; ++i) {
+    RawTermSpec term{std::format("t{:04}{}", i, std::string(170, (char)('a' + i % 26))), {}};
+    for (int doc = 0; doc < 64; ++doc) term.docs.push_back({doc * 2, 3});
+    result.push_back(std::move(term));
+  }
+  return result;
+}
+
+class Corpus {
+  std::vector<std::unique_ptr<SegmentCore>> cores;
+public:
+  std::shared_ptr<RAMDir> ram = std::make_shared<RAMDir>();
+  std::vector<RawTermSpec> small;
+  std::vector<RawTermSpec> large = terms(832);
+  CommitSnapshot snapshot;
+
+  explicit Corpus(int segments, int smallTerms = 192, bool varyNorms = false, bool extraField = false)
+      : small(terms(smallTerms)) {
+    std::array<char, 2 * CHUNK> padding = {};
+    std::vector<SegmentCore*> pointers;
+    for (int i = 0; i < segments; ++i) {
+      MemPool pool;
+      PostingsWriter writer(*ram, i, 1, 128);
+      auto pad = [&] {
+        auto stream = writer.getOutputStream();
+        stream->write(padding.data(), padding.size());
+        writer.finishStream(std::move(stream));
+      };
+      auto write = [&](std::string_view field, const std::vector<RawTermSpec>& specs, bool flat) {
+        auto& record = writeRawTermField(writer, pool, field, POSITIONED, specs);
+        pad();
+        auto stream = writer.getOutputStream();
+        for (int doc = 0; doc < (flat ? 128 : 64); ++doc) {
+          stream->write((char)(!flat || doc % 2 == 0 ? (varyNorms && i == segments - 1 ? 1 : 3) : 0));
+        }
+        auto part = writer.finishStream(std::move(stream));
+        record.setNorms({part.location, flat ? field_parts::NormsMode::FLAT : field_parts::NormsMode::SPARSE});
+        pad();
+      };
+      pad();
+      write("small_w", small, true);
+      write("large_w", large, false);
+      if (extraField) write("extra_w", small, true);
+      PostingsWriter::VersionRunsWriter versions(writer);
+      for (uint32_t doc = 0; doc < 128; ++doc) versions.add(doc, (uint64_t)i * 128 + doc + 1);
+      versions.finish();
+      writer.finish();
+      cores.push_back(std::make_unique<SegmentCore>(*ram, i, 1));
+      pointers.push_back(cores.back().get());
+    }
+    snapshot = rawTermSnapshot(pointers);
+  }
+};
+
+class TermReadResolverTest : public ::testing::TestWithParam<bool> {
+protected:
+  std::shared_ptr<StrictStorageCounters> counters() {
+    auto old = std::exchange(StrictStorageCounters::productionEngine, GetParam());
+    auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = old; });
+    return std::make_shared<StrictStorageCounters>(CHUNK, 1.0);
+  }
+};
+
+struct Declarations {
+  MemPool pool;
+  std::optional<TermFactsCache> cache;
+  Query::PlanningContext planning;
+  ReadDeclarer reads;
+  google::protobuf::Arena arena;
+
+  explicit Declarations(IndexReader& reader) : planning(pool, reader) { planning.sharedTermFacts = &cache; }
+  void resolve(ReadScope& scope, TermReadResolver::Checkpoint checkpoint = {}) {
+    TermFactsCache* input[] = {&cache.value()};
+    TermReadResolver::resolveDeclared(scope, input, checkpoint);
+  }
+};
+
+void add(std::set<Logical>& expected, SegmentCore& core, field_parts::Slice slice, PartKind kind) {
+  if (slice.bytes) expected.emplace(Postings::getIndexFileName(core.segmentName(), slice.location.filenum()),
+                                   kind, slice.location.offset(), slice.bytes);
+}
+
+void verifyWaves(const Trace& trace, const TrackedSources& source, std::span<const std::set<Logical>> expected,
+                 std::set<Chunk> unavailable) {
+  ASSERT_EQ(expected.size(), trace.waves.size());
+  for (size_t wave = 0; wave < expected.size(); ++wave) {
+    SCOPED_TRACE(wave);
+    const auto& actual = trace.waves[wave];
+    EXPECT_EQ(expected[wave], actual.asks);
+    EXPECT_EQ(expected[wave].size(), actual.slots.size());
+    EXPECT_GE(actual.recipients.size(), actual.slots.size());
+    EXPECT_EQ(1u, actual.submitted);
+    EXPECT_EQ(1u, actual.settled);
+    EXPECT_EQ(0u, actual.failed);
+    std::set<Chunk> wanted;
+    for (const auto& [file, kind, offset, length] : expected[wave]) {
+      auto eof = source.sources.at(file)->size();
+      auto end = std::min(eof, offset + length + kReadViewSlack);
+      for (auto chunk = offset / CHUNK * CHUNK; chunk < end; chunk += CHUNK) wanted.emplace(file, chunk);
+    }
+    uint64_t bytes = 0;
+    for (const auto& [file, off] : wanted) {
+      ASSERT_TRUE(unavailable.emplace(file, off).second) << file << ':' << off;
+      bytes += std::min(CHUNK, source.sources.at(file)->size() - off);
+    }
+    EXPECT_EQ(wanted, actual.fetched);
+    EXPECT_EQ(bytes, actual.bytes);
+  }
+}
+
+std::set<Chunk> openChunks(IndexReader& reader) {
+  std::set<Chunk> opened;
+  for (auto& segment : reader.segments()) {
+    auto& core = segment.segmentCore();
+    auto primary = Postings::getIndexFileName(core.segmentName(), 0);
+    const auto& catalog = core.catalogRange();
+    for (uint64_t off = catalog.offset / CHUNK * CHUNK; off < catalog.offset + catalog.length; off += CHUNK) {
+      opened.emplace(primary, off);
+    }
+    core.forEachBaseFile([&](uint32_t file, uint64_t) {
+      opened.emplace(Postings::getIndexFileName(core.segmentName(), file), 0);
+    });
+  }
+  return opened;
+}
+
+void addExactRanges(std::span<std::set<Logical>> expected, IndexReader& direct,
+                    std::string_view fieldName, std::span<const RawTermSpec> specs,
+                    std::initializer_list<int> indices, uint8_t products, bool small) {
+  for (auto& segment : direct.segments()) {
+    auto& core = segment.segmentCore();
+    auto& field = *segment.postingsReader().fieldInfo(fieldName);
+    auto dictionary = field.terms()->dictionaryBlocks();
+    ASSERT_EQ(small, dictionary.bytes <= TermReadResolver::SMALL_DICTIONARY_BYTES);
+    add(expected[0], core, field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    add(expected[0], core, field.termTrie(), PartKind::TERM_TRIE);
+    if (small) add(expected[0], core, dictionary, PartKind::TERM_BLOCKS);
+    size_t dataWave = small ? 1 : 2;
+    if (products & FIELD_NORMS) {
+      add(expected[dataWave], core, field.normsValues(segment.maxDoc()), PartKind::NORMS);
+      add(expected[dataWave], core, field.docsBitmap(), PartKind::DOCS_BITMAP);
+    }
+    MemPool pool;
+    TermsEnum cursor(pool, segment.postingsReader(), field, TermsEnum::Exact{});
+    cursor.bindRouting(core.slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS),
+                       core.slice(field.termTrie(), PartKind::TERM_TRIE));
+    TermsEnum whole(pool, segment.postingsReader(), field);
+    ASSERT_EQ(1u, field.terms()->runs.size());
+    const auto& run = field.terms()->runs.front();
+    for (int i : indices) {
+      const auto& target = specs[i];
+      if (!small) add(expected[1], core, cursor.blockPart(cursor.routeBlock(target.name)).slice, PartKind::TERM_BLOCKS);
+      if (!(products & TERM_DOCS)) continue;
+      ASSERT_TRUE(whole.seek(target.name));
+      auto state = whole.postingsState();
+      ASSERT_GT(state.docsEnd, state.docsStart);
+      add(expected[dataWave], core, run.docs.subSlice(state.docsStart, state.docsEnd - state.docsStart), PartKind::DOCS);
+      if (products & TERM_POSITIONS) {
+        auto [start, end] = whole.positionsExtent();
+        ASSERT_GT(end, start);
+        add(expected[dataWave], core, run.positions.subSlice(start, end - start), PartKind::POSITIONS);
+      }
+    }
+  }
+}
+
+uint64_t sourceBytes(const TrackedSources& sources) {
+  uint64_t bytes = 0;
+  for (const auto& [name, file] : sources.sources) bytes += file->count.snapshot().bytes;
+  return bytes;
+}
+
+void rawPhrase(LocalReq& req, std::string_view op, std::string_view field,
+               const std::string& first, const std::string& second, bool versions = false) {
+  auto& top = req.topDocs(op).phraseTerms(field, {first, second}).fields({"_score_"}).limit(4).withStats();
+  if (versions) top.fields({"_version_"});
+  auto& phrase = std::get<api::PhraseQuery>(top.rawQuery().kind);
+  auto* positions = build::allocArray(phrase.positions, 2, req.mr);
+  positions[0] = 0;
+  positions[1] = 2;
+}
+
+void rawTerm(LocalReq& req, std::string_view op, std::string_view field, const std::string& term, bool versions = false) {
+  auto& top = req.topDocs(op).matchQuery(field, term).fields({"_score_"}).limit(4).withStats();
+  if (versions) top.fields({"_version_"});
+}
+
+void appendJsonOp(LocalReq& req, std::string_view name, std::string_view json) {
+  ASSERT_TRUE(api::read_json(req.rawOp(name), build::arenaStr(req.mr, json), req.mr));
+}
+
+void compareSearch(LocalReq& actual, LocalReq& expected, std::string_view op, int64_t count) {
+  ASSERT_TRUE(actual.ok()) << actual.errorMsg();
+  ASSERT_TRUE(expected.ok()) << expected.errorMsg();
+  EXPECT_EQ(count, actual.getMatchCount(op));
+  EXPECT_EQ(expected.getMatchCount(op), actual.getMatchCount(op));
+  auto hits = [&](LocalReq& req) {
+    auto* list = req.docList(op);
+    EXPECT_NE(nullptr, list);
+    std::vector<std::pair<int64_t, float>> pairs;
+    if (!list || !list->row_count) return pairs;
+    auto versions = std::get<api::ColInt>(list->columns.at("_version_").kind).v;
+    auto scores = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
+    EXPECT_EQ((size_t)list->row_count, versions.size());
+    EXPECT_EQ(versions.size(), scores.size());
+    for (auto [version, score] : std::views::zip(versions, scores)) pairs.emplace_back(version, score);
+    return pairs;
+  };
+  auto control = hits(expected);
+  EXPECT_EQ((size_t)std::min<int64_t>(count, 4), control.size());
+  EXPECT_EQ(control, hits(actual));
+}
+
+bool hasRecipient(const WaveTrace& wave, std::string_view field, std::optional<std::string_view> term,
+                  const TermFactsCache* cache = nullptr, std::optional<size_t> segment = std::nullopt) {
+  return std::ranges::any_of(wave.recipients, [&](const auto& owner) {
+    return owner.field == field && owner.term == term && (!cache || owner.cache == cache)
+        && (!segment || owner.segment == *segment);
+  });
+}
+
+TEST_P(TermReadResolverTest, EngineWavesAndWarmAndDirectBypass) {
+  LuxirNode node;
+  for (int segments : {1, 2, 10}) {
+    SCOPED_TRACE(segments);
+    Corpus corpus(segments);
+    auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
+    auto sources = std::make_shared<TrackedSources>(corpus.ram, false, true);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+    for (auto& segment : cached->segments()) segment.segmentCore().versionRuns();
+    EXPECT_FALSE(direct->hasCachedBaseImages());
+    ASSERT_TRUE(cached->hasCachedBaseImages());
+    for (bool small : {true, false}) {
+      SCOPED_TRACE(small);
+      auto field = small ? "small_w" : "large_w";
+      const auto& specs = small ? corpus.small : corpus.large;
+      for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE(mode);
+        std::vector<std::set<Logical>> expected(small ? 2 : 3);
+        if (mode != 1) addExactRanges(expected, *direct, field, specs, {120}, TERM_DOCS | FIELD_NORMS, small);
+        if (mode != 0) addExactRanges(expected, *direct, field, specs, {80, 81},
+                                     TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, small);
+        counts->discardUnpinned();
+        auto makeRequest = [&](const std::shared_ptr<IndexReader>& reader) {
+          auto req = localReq(node.getSearchEngine());
+          req->reader = reader;
+          if (mode != 1) rawTerm(*req, "a_term", field, specs[120].name, true);
+          if (mode != 0) rawPhrase(*req, "b_phrase", field, specs[80].name, specs[81].name, true);
+          return req;
+        };
+        auto control = makeRequest(direct);
+        {
+          SkipStatsScope stats;
+          control->execute(-2);
+          ASSERT_TRUE(control->ok()) << control->errorMsg();
+          EXPECT_STREQ("none", control->readScope.protection());
+          EXPECT_EQ(0, SkipStats::termSourceSelectionSweeps);
+          EXPECT_EQ(0, SkipStats::termReadProjections);
+          EXPECT_EQ(0, SkipStats::termReadBatches);
+          EXPECT_EQ(0, SkipStats::termReadRounds);
+        }
+        for (bool warm : {false, true}) {
+          SkipStatsScope stats;
+          Trace trace(*cached, *sources);
+          auto before = sourceBytes(*sources);
+          auto request = makeRequest(cached);
+          request->execute(-2);
+          if (mode != 1) compareSearch(*request, *control, "a_term", 64 * segments);
+          if (mode != 0) compareSearch(*request, *control, "b_phrase", 64 * segments);
+          ASSERT_TRUE(request->ok()) << request->errorMsg();
+          EXPECT_EQ(1, SkipStats::termSourceSelectionSweeps);
+          EXPECT_EQ(warm ? 0 : (mode == 2 ? 2 : 1), SkipStats::termReadProjections);
+          EXPECT_EQ(warm ? 0 : 1, SkipStats::termReadBatches);
+          EXPECT_EQ(warm ? 0 : (int)expected.size(), SkipStats::termReadRounds);
+          if (warm) EXPECT_TRUE(trace.waves.empty());
+          else verifyWaves(trace, *sources, expected, openChunks(*direct));
+          uint64_t traced = 0;
+          for (const auto& wave : trace.waves) {
+            EXPECT_EQ(0u, wave.bytesBeforeSeal);
+            traced += wave.bytes;
+          }
+          EXPECT_EQ(traced, sourceBytes(*sources) - before);
+        }
+      }
+    }
+  }
+}
+
+TEST(TermReadRequestTest, MmapAndEmptyReadersSkipTheHandoff) {
+  CollectionHelper collection;
+  auto writer = collection.getIndexWriter();
+  auto empty = writer->snapshots.readers.getReader();
+  ASSERT_TRUE(collection.index(flatdoc("id", "one", "body_w", "alpha beta"), UpdateMessage::COMMIT).success);
+  BenchmarkReadIndex mmap(*writer, "mmap");
+  for (const auto& reader : {empty, mmap.reader()}) {
+    SCOPED_TRACE(reader->segments().size());
+    ASSERT_FALSE(reader->hasCachedBaseImages());
+    SkipStatsScope stats;
+    auto req = localReq(collection.getSearchEngine());
+    req->reader = reader;
+    rawTerm(*req, "q", "body_w", "alpha");
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ((int64_t)reader->segments().size(), req->getMatchCount());
+    EXPECT_STREQ("none", req->readScope.protection());
+    EXPECT_EQ(0, SkipStats::termSourceSelectionSweeps);
+    EXPECT_EQ(0, SkipStats::termReadProjections);
+    EXPECT_EQ(0, SkipStats::termReadBatches);
+    EXPECT_EQ(0, SkipStats::termReadRounds);
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineMixedBaseImagesAndCatalogAbsence) {
+  Corpus corpus(2);
+  LuxirNode node;
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  class MixedDirectory final : public StrictDirectory {
+  public:
+    using StrictDirectory::StrictDirectory;
+    std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options) override {
+      if (name.starts_with(Postings::getIndexFileNamePrefix(0, 1))) return delegate->openFile(name, options);
+      return StrictDirectory::openFile(name, options);
+    }
+  } dir(sources, counts, StrictWholeFiles::DENY);
+  auto mixed = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  ASSERT_TRUE(mixed->hasCachedBaseImages());
+  ASSERT_FALSE(mixed->segments()[0].segmentCore().hasCachedBaseImages());
+  ASSERT_TRUE(mixed->segments()[1].segmentCore().hasCachedBaseImages());
+  for (bool absent : {false, true}) {
+    counts->discardUnpinned();
+    Trace trace(*mixed, *sources);
+    SkipStatsScope stats;
+    auto req = localReq(node.getSearchEngine());
+    req->reader = mixed;
+    rawTerm(*req, "q", "small_w", absent ? std::string("zz") : corpus.small[80].name);
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(absent ? 0 : 128, req->getMatchCount());
+    EXPECT_EQ(1, SkipStats::termSourceSelectionSweeps);
+    EXPECT_EQ(absent ? 0 : 1, SkipStats::termReadBatches);
+    EXPECT_EQ(absent ? 0u : 2u, trace.waves.size());
+    for (const auto& wave : trace.waves) for (const auto& owner : wave.recipients) {
+      EXPECT_EQ(1u, owner.segment);
+    }
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineHandoffAtRoutingBlocksOrDataKeepsEarlierWeights) {
+  Corpus corpus(2, 192, true);
+  LuxirNode node;
+  auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  for (auto& segment : cached->segments()) segment.segmentCore().versionRuns();
+  std::array<std::set<Logical>, 3> expected;
+  addExactRanges(expected, *direct, "large_w", corpus.large, {80, 81}, TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, false);
+  auto buildRequest = [&](const std::shared_ptr<IndexReader>& reader, bool upgrade) {
+    auto req = localReq(node.getSearchEngine());
+    req->reader = reader;
+    rawTerm(*req, "a_ready", "small_w", corpus.small[80].name, true);
+    rawPhrase(*req, "b_cold", "large_w", corpus.large[80].name, corpus.large[81].name, true);
+    if (upgrade) rawPhrase(*req, "c_upgrade", "small_w", corpus.small[80].name, corpus.small[81].name, true);
+    return req;
+  };
+  auto control = buildRequest(direct, true);
+  control->execute(-2);
+  ASSERT_TRUE(control->ok()) << control->errorMsg();
+  auto winning = std::get<api::ColInt>(control->docList("b_cold")->columns.at("_version_").kind).v;
+  ASSERT_FALSE(winning.empty());
+  EXPECT_GT(winning.front(), 128);
+  for (size_t resident = 0; resident < expected.size(); ++resident) {
+    SCOPED_TRACE(resident);
+    counts->discardUnpinned();
+    {
+      auto warm = localReq(node.getSearchEngine());
+      warm->reader = cached;
+      rawTerm(*warm, "q", "small_w", corpus.small[80].name);
+      warm->execute(-2);
+      ASSERT_TRUE(warm->ok()) << warm->errorMsg();
+    }
+    std::map<std::string, InputFile*> files;
+    for (auto& segment : cached->segments()) {
+      auto& core = segment.segmentCore();
+      core.forEachBaseFile([&](uint32_t file, uint64_t) {
+        files.emplace(Postings::getIndexFileName(core.segmentName(), file), core.getFile(file));
+      });
+    }
+    auto pending = expected[resident];
+    auto& first = cached->segments().front().segmentCore();
+    auto firstPrefix = Postings::getIndexFileNamePrefix(first.id(), first.epoch());
+    {
+      OperationReadScope preload;
+      for (size_t wave = 0; wave <= resident; ++wave) {
+        for (const auto& [name, kind, offset, bytes] : expected[wave]) {
+          if (wave == resident) {
+            // Leave only the second segment's streams cold at the last frontier.
+            if (resident != 2 || !name.starts_with(firstPrefix)) continue;
+            pending.erase({name, kind, offset, bytes});
+          }
+          preload.scope.pin(ReadPart(*files.at(name), offset, bytes, kind).whole());
+        }
+      }
+    }
+    bool upgrade = resident == 2;
+    auto request = buildRequest(cached, upgrade);
+    SkipStatsScope stats;
+    Trace trace(*cached, *sources, upgrade ? counts.get() : nullptr);
+    request->execute(-2);
+    compareSearch(*request, *control, "a_ready", 128);
+    compareSearch(*request, *control, "b_cold", 128);
+    ASSERT_EQ(expected.size() - resident, trace.waves.size());
+    if (upgrade) {
+      compareSearch(*request, *control, "c_upgrade", 128);
+      EXPECT_TRUE(std::ranges::includes(trace.waves.front().asks, pending));
+      EXPECT_TRUE(hasRecipient(trace.waves.front(), "small_w", corpus.small[80].name));
+    } else {
+      EXPECT_EQ(pending, trace.waves.front().asks);
+    }
+    EXPECT_EQ(1, SkipStats::termReadBatches);
+    EXPECT_EQ(upgrade ? 2 : 1, SkipStats::termReadProjections);
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineInitiatingNormsJoinSiblingRouting) {
+  Corpus corpus(1, 192, false, true);
+  LuxirNode node;
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
+  auto& key = corpus.small[80].name;
+  auto absent = corpus.large[120].name + 'x';
+  counts->discardUnpinned();
+  cached->segments()[0].segmentCore().versionRuns();
+  {
+    TestReadScope scope;
+    MemPool pool;
+    TermFactsCache warm(pool, *cached);
+    for (std::string_view field : {"small_w", "extra_w"}) {
+      auto* info = warm.getCachedFieldInfo(field);
+      ASSERT_NE(nullptr, warm.getCachedTerminfo(*info, key, TERM_STATS | TERM_DOCS));
+      if (field == "extra_w") warm.bindFieldNorms(*info);
+    }
+  }
+  auto buildRequest = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(node.getSearchEngine());
+    req->reader = reader;
+    auto& top = req->topDocs("combined").fields({"_version_", "_score_"}).limit(4).withStats();
+    top.rawQuery() = qb::multiMatch(req->mr, key, {{"small_w", {}}, {"extra_w", {}}});
+    rawTerm(*req, "absent", "large_w", absent);
+    return req;
+  };
+  auto control = buildRequest(direct);
+  control->execute(-2);
+  Trace trace(*cached, *sources);
+  auto request = buildRequest(cached);
+  request->execute(-2);
+  compareSearch(*request, *control, "combined", 64);
+  ASSERT_TRUE(request->ok()) << request->errorMsg();
+  EXPECT_EQ(0, request->getMatchCount("absent"));
+  ASSERT_EQ(2u, trace.waves.size());
+  const auto& first = trace.waves.front();
+  EXPECT_TRUE(hasRecipient(first, "large_w", absent, nullptr, 0));
+  EXPECT_TRUE(hasRecipient(first, "small_w", std::nullopt, nullptr, 0));
+  for (auto kind : {PartKind::TERM_TRIE, PartKind::NORMS, PartKind::DOCS_BITMAP}) {
+    EXPECT_TRUE(std::ranges::any_of(first.asks, [&](const auto& ask) { return std::get<1>(ask) == kind; }));
+  }
+}
+
+TEST_P(TermReadResolverTest, StatsOnlyInitiatorJoinsFirstSeal) {
+  Corpus corpus(1);
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  TestReadScope scope;
+  MemPool pool;
+  TermReadBatch batch;
+  TermFactsCache cache(pool, reader, false, nullptr, {}, &batch);
+  const auto& key = corpus.small[80].name;
+  const auto& sibling = corpus.large[120].name;
+  cache.declareTerm("large_w", sibling, TERM_STATS);
+  batch.onMiss = [](void*, const TermReadBatch::Demand& initiating) {
+    TermFactsCache* caches[] = {&initiating.cache};
+    TermReadResolver::resolveDeclared(*currentReadScope, caches, {}, &initiating);
+  };
+  Trace trace(reader, *sources);
+  Similarity::TermStats stats;
+  ASSERT_TRUE(cache.lookupTermStats("small_w", key, stats));
+  EXPECT_EQ(64, stats.docFreq);
+  ASSERT_EQ(2u, trace.waves.size());
+  EXPECT_TRUE(hasRecipient(trace.waves.front(), "small_w", key, &cache, 0));
+  EXPECT_TRUE(hasRecipient(trace.waves.front(), "large_w", sibling, &cache, 0));
+  for (const auto& wave : trace.waves) for (const auto& ask : wave.asks) {
+    EXPECT_TRUE(std::get<1>(ask) == PartKind::TERM_OFFSETS || std::get<1>(ask) == PartKind::TERM_TRIE
+                || std::get<1>(ask) == PartKind::TERM_BLOCKS);
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineBatchesFusionSourcesSharedFilterAndFacetBucket) {
+  Corpus corpus(2);
+  LuxirNode node;
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  for (bool small : {true, false}) {
+    SCOPED_TRACE(small);
+    counts->discardUnpinned();
+    auto field = small ? "small_w" : "large_w";
+    const auto& specs = small ? corpus.small : corpus.large;
+    auto req = localReq(node.getSearchEngine());
+    req->reader = cached;
+    appendJsonOp(*req, "fusion", std::format(R"({{"fusion":{{"rrf":{{}},"limit":4,"fields":["_score_"],
+      "sources":{{"a":{{"query":"{}:{}","limit":8}}}},"filter":["{}:{}"]}}}})",
+        field, specs[16].name, field, specs[80].name));
+    appendJsonOp(*req, "facet", std::format(R"({{"query_facet":{{"buckets":{{"match":"{}:{}"}}}}}})",
+        field, specs[150].name));
+    Trace trace(*cached, *sources);
+    SkipStatsScope stats;
+    auto before = sourceBytes(*sources);
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    ASSERT_EQ(small ? 2u : 3u, trace.waves.size());
+    EXPECT_EQ(1, SkipStats::termReadBatches);
+    auto* cache = trace.waves.front().recipients.front().cache;
+    for (size_t segment : {0u, 1u}) for (int term : {16, 80, 150}) {
+      EXPECT_TRUE(hasRecipient(trace.waves.front(), field, specs[term].name, cache, segment));
+    }
+    uint64_t bytes = 0;
+    for (const auto& wave : trace.waves) {
+      EXPECT_EQ(0u, wave.bytesBeforeSeal);
+      bytes += wave.bytes;
+    }
+    EXPECT_EQ(bytes, sourceBytes(*sources) - before);
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineHeapBreakerChargesRetainedSpeculativeFacts) {
+  Corpus corpus(6);
+  LuxirConfig config;
+  config.search.request_memory_max_bytes = 64 << 10;
+  LuxirNode node(config);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  auto req = localReq(node.getSearchEngine());
+  req->reader = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  rawTerm(*req, "first", "small_w", corpus.small[80].name);
+  auto& top = req->topDocs("speculative").limit(4).getScores();
+  auto& phrase = top.rawQuery().kind.emplace<api::PhraseQuery>();
+  phrase.field = "large_w";
+  auto* words = build::allocArray(phrase.terms, 160, req->mr);
+  for (size_t i = 0; i < 160; ++i) words[i] = corpus.large[i + 80].name;
+  SkipStatsScope stats;
+  req->execute(-2);
+  EXPECT_EQ("request_memory_exceeded", req->errorCode());
+  EXPECT_NE(std::string::npos, req->errorMsg().find("retained term facts"));
+  EXPECT_EQ(1, SkipStats::termReadBatches);
+  EXPECT_EQ(0, SkipStats::termReadRounds);
+}
+
+TEST_P(TermReadResolverTest, EngineOpaqueOwnerJoinsOnlyWhenItInitiates) {
+  Corpus corpus(1);
+  LuxirNode node;
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  const auto& key = corpus.large[600].name;
+  auto makeRequest = [&](bool opaqueFirst) {
+    auto req = localReq(node.getSearchEngine());
+    req->reader = cached;
+    auto json = std::format(R"({{"query_count":{{"query":"large_w:{}"}}}})", key);
+    if (opaqueFirst) appendJsonOp(*req, "opaque", json);
+    rawTerm(*req, "b_term", "large_w", corpus.large[80].name);
+    rawPhrase(*req, "b_phrase", "small_w", corpus.small[80].name, corpus.small[81].name);
+    if (!opaqueFirst) appendJsonOp(*req, "opaque", json);
+    return req;
+  };
+  for (bool opaqueFirst : {true, false}) {
+    SCOPED_TRACE(opaqueFirst);
+    counts->discardUnpinned();
+    auto req = makeRequest(opaqueFirst);
+    Trace trace(*cached, *sources);
+    SkipStatsScope stats;
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(64, req->scalar<int64_t>("opaque"));
+    EXPECT_EQ(64, req->getMatchCount("b_term"));
+    EXPECT_EQ(64, req->getMatchCount("b_phrase"));
+    EXPECT_EQ(1, SkipStats::termReadBatches);
+    ASSERT_EQ(opaqueFirst ? 3u : 5u, trace.waves.size());
+    EXPECT_TRUE(hasRecipient(trace.waves.front(), "small_w", corpus.small[80].name));
+    EXPECT_TRUE(hasRecipient(trace.waves.front(), "large_w", corpus.large[80].name));
+    EXPECT_EQ(opaqueFirst, hasRecipient(trace.waves.front(), "large_w", key));
+  }
+#ifndef NDEBUG
+  counts->discardUnpinned();
+  bool previous = std::exchange(Query::verifyReadDeclarationsForTests, true);
+  ReadVerification::suppressForTests(QueryKind::TERM);
+  auto restore = scope_guard([&] {
+    Query::verifyReadDeclarationsForTests = previous;
+    ReadVerification::suppressForTests(std::nullopt);
+  });
+  ReadVerification verification(false);
+  Trace trace(*cached, *sources);
+  auto req = makeRequest(true);
+  req->execute(-2);
+  EXPECT_FALSE(req->ok());
+  EXPECT_NE(std::string::npos, req->errorMsg().find("undeclared lookup"));
+  ASSERT_EQ(3u, trace.waves.size());
+  EXPECT_TRUE(hasRecipient(trace.waves.front(), "large_w", corpus.large[80].name));
+#endif
+}
+
+TEST_P(TermReadResolverTest, EngineResidentFilterOmitsReadsAndFreezesSharedKey) {
+  Corpus corpus(1);
+  LuxirNode node;
+  auto filters = std::make_shared<FilterCache>();
+  auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot, nullptr, filters);
+  ASSERT_TRUE(filters->onReaderPublished(*direct));
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot, nullptr, filters);
+  const auto& first = corpus.large[80].name;
+  const auto& second = corpus.large[81].name;
+  TermQuery a("large_w", first), b("large_w", second);
+  Query* required[] = {&a, &b};
+  BooleanQuery conjunction(required, {}, {}, {});
+  publishWholeMembershipForTests(*direct, conjunction);
+  auto conjunctionQuery = [&](LocalReq& req) {
+    return qb::boolean(req.mr, {qb::match(req.mr, "large_w", first), qb::match(req.mr, "large_w", second)});
+  };
+  for (int mode : {0, 1, 2}) {
+    bool reset = mode == 1;
+    bool rank = mode == 2;
+    for (const auto& reader : {direct, cached}) {
+      SCOPED_TRACE(mode);
+      SCOPED_TRACE(reader->hasCachedBaseImages());
+      counts->discardUnpinned();
+      auto req = localReq(node.getSearchEngine());
+      req->reader = reader;
+      rawTerm(*req, "a_cold", "small_w", corpus.small[80].name);
+      if (reset) {
+        auto& op = req->topDocs("b_reset").allQuery().countLimit().limit(0).rawOp();
+        auto* query = build::allocMessage<api::Query>(req->mr);
+        *query = conjunctionQuery(*req);
+        op.domain.emplace().query = query;
+      }
+      auto& count = req->topDocs("c_count").countLimit().limit(rank ? 4 : 0).fields({"_score_"});
+      if (rank) count.getScores();
+      count.rawQuery() = conjunctionQuery(*req);
+      Trace trace(*cached, *sources);
+      SkipStatsScope stats;
+      req->execute(-2);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(64, req->getMatchCount("c_count"));
+      if (reset) {
+        EXPECT_EQ(64, req->getMatchCount("b_reset"));
+      }
+      EXPECT_EQ(!rank && (!reset || reader == cached) ? 1 : 0, SkipStats::cacheFirstQueryContextsOmitted);
+      EXPECT_EQ(rank ? 1 : 0, SkipStats::cacheFirstTopKRankingWeights);
+      if (reader == direct) continue;
+      ASSERT_EQ(mode == 0 ? 2u : 3u, trace.waves.size());
+      bool sawLarge = std::ranges::any_of(trace.waves.front().recipients,
+          [](const auto& owner) { return owner.field == "large_w"; });
+      EXPECT_EQ(mode != 0, sawLarge);
+    }
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineCancellationDrainsIssuedReads) {
+  Corpus corpus(2);
+  LuxirNode node;
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto req = localReq(node.getSearchEngine());
+  req->reader = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  rawTerm(*req, "a", "large_w", corpus.large[80].name);
+  rawPhrase(*req, "b", "small_w", corpus.small[80].name, corpus.small[81].name);
+  req->waitCancellation = std::stop_source();
+  counts->discardUnpinned();
+  sources->gated = true;
+  auto future = std::async(std::launch::async, [&] {
+    Trace trace(*req->reader, *sources);
+    req->execute(-2);
+    EXPECT_EQ(1u, trace.waves.size());
+  });
+  auto release = [&] {
+    for (auto& [name, file] : sources->sources) {
+      for (auto ticket : file->gate.pending()) file->gate.complete(ticket);
+    }
+  };
+  auto drain = scope_guard([&] {
+    for (auto& [name, file] : sources->sources) file->gate.setEnqueueLimit(0);
+    release();
+    if (future.valid()) future.wait();
+  });
+  ASSERT_TRUE(waitForCache([&] {
+    return std::ranges::count_if(sources->sources, [](const auto& entry) {
+      return !entry.second->gate.pending().empty();
+    }) >= 2;
+  }));
+  req->waitCancellation.request_stop();
+  EXPECT_EQ(std::future_status::timeout, future.wait_for(std::chrono::milliseconds(10)));
+  ASSERT_TRUE(waitForCache([&] {
+    release();
+    return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  }));
+  future.get();
+  EXPECT_FALSE(req->ok());
+  EXPECT_EQ(1u, req->responses.size());
+  EXPECT_EQ("request cancelled", req->errorMsg());
+}
+
+TEST_P(TermReadResolverTest, EngineSpeculativeFailureRetriesOnlyIfRequired) {
+  Corpus corpus(1);
+  LuxirNode node;
+  auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
+  auto sources = std::make_shared<TrackedSources>(corpus.ram, false, true);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+  std::array<std::set<Logical>, 3> parts;
+  addExactRanges(parts, *direct, "large_w", corpus.large, {600}, TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, false);
+  ASSERT_EQ(1u, parts[1].size());
+  auto [file, kind, offset, bytes] = *parts[1].begin();
+  auto& bad = *sources->sources.at(file);
+  std::string missing = corpus.large[80].name + 'x';
+  for (int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    counts->discardUnpinned();
+    bad.failOnce = mode == 1;
+    bad.failureAt = offset;
+    auto req = localReq(node.getSearchEngine());
+    req->reader = cached;
+    rawTerm(*req, "a_cold", "small_w", corpus.small[80].name);
+    rawPhrase(*req, "b_phrase", "large_w", mode == 0 ? missing : corpus.large[601].name,
+              corpus.large[600].name);
+    Trace trace(*cached, *sources);
+    req->execute(-2);
+    ASSERT_GE(trace.waves.size(), 2u);
+    EXPECT_EQ(1u, trace.waves[1].failed);
+    auto blockAsks = std::ranges::count_if(trace.waves, [&](const auto& wave) {
+      return wave.asks.contains(*parts[1].begin());
+    });
+    EXPECT_EQ(mode == 0 ? 1 : 2, blockAsks);
+    if (mode != 2) {
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(64, req->getMatchCount("a_cold"));
+      EXPECT_EQ(mode == 0 ? 0 : 64, req->getMatchCount("b_phrase"));
+    } else {
+      EXPECT_FALSE(req->ok());
+      EXPECT_EQ(1u, req->responses.size());
+      EXPECT_NE(std::string::npos, req->errorMsg().find("premature source EOF"));
+    }
+    bad.failureAt = TrackedSources::NO_FAILURE_BYTE;
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineProjectsScopedResetBeforeBindingItsMapper) {
+  CollectionHelper collection;
+  CollectionHelper::UpdateBuilder input;
+  auto text = std::string("alpha");
+  for (const auto& spec : terms(192)) text += " " + spec.name;
+  input.addRaw([&](auto& doc, auto& arena) {
+    auto json = std::format(
+        R"({{"id":"one","root_w":"{}","child_nested":[{{"body_w":"alpha alpha beta eligible"}},{{"body_w":"alpha beta"}}]}})", text);
+    ASSERT_TRUE(api::read_json(doc, build::arenaStr(arena, json), arena));
+  });
+  input.addRaw([](auto& doc, auto& arena) {
+    ASSERT_TRUE(api::read_json(doc,
+        R"({"id":"two","root_w":"alpha","child_nested":[{"body_w":"alpha beta eligible"},{"body_w":"background"}]})",
+        arena));
+  });
+  input.addRaw([](auto& doc, auto& arena) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"dead","root_w":"alpha","child_nested":[{"body_w":"alpha beta eligible"}]})", arena));
+  });
+  ASSERT_TRUE(collection.submit(input.commit()).success);
+  ASSERT_TRUE(collection.deleteById("dead", UpdateMessage::COMMIT).success);
+  auto writer = collection.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto direct = std::make_shared<IndexReader>(writer->dir, snapshot);
+  auto counts = counters();
+  auto sources = std::make_shared<TrackedSources>(std::shared_ptr<Directory>(writer, &writer->dir));
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto run = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(collection.getSearchEngine());
+    req->reader = reader;
+    rawTerm(*req, "root", "root_w", "alpha", true);
+    auto& child = req->topDocs("child").countLimit().limit(0);
+    child.rawQuery() = qb::boolean(req->mr, {qb::match(req->mr, "body_w", "alpha"),
+                                           qb::match(req->mr, "body_w", "beta")});
+    auto& domain = child.rawOp().domain.emplace();
+    domain.to = "child_nested";
+    auto* eligibility = build::allocMessage<api::Query>(req->mr);
+    *eligibility = qb::match(req->mr, "body_w", "eligible");
+    domain.query = eligibility;
+    req->execute(-2);
+    return req;
+  };
+  auto control = run(direct);
+  ASSERT_TRUE(control->ok()) << control->errorMsg();
+  ASSERT_EQ(2, control->getMatchCount("child"));
+  for (bool rawIds : {true, false}) {
+    SCOPED_TRACE(rawIds);
+    auto filters = std::make_shared<FilterCache>(FilterCacheConfig{.admissionThreshold = 1});
+    IndexReader publisher(writer->dir, snapshot, nullptr, filters);
+    ASSERT_TRUE(filters->onReaderPublished(publisher));
+    auto publishChild = publisher.view("child_nested");
+    TermQuery alpha("child_nested.body_w", "alpha"), beta("child_nested.body_w", "beta");
+    Query* required[] = {&alpha, &beta};
+    BooleanQuery conjunction(required, {}, {}, {});
+    if (rawIds) {
+      publishWholeMembershipForTests(*publishChild, conjunction);
+    } else {
+      MemPool pool;
+      Query::PlanningContext planning(pool, *publishChild, {}, nullptr,
+          FilterKeyContext{.schemaGen = publishChild->schema()->gen_, .timeZone = {}});
+      auto* use = planning.getFilterUse(conjunction, FilterCache::AdmissionLane::WHOLE);
+      ASSERT_NE(nullptr, use);
+      ASSERT_TRUE(use->recordCardinality(0, 4));
+    }
+    {
+      MemPool pool;
+      Query::PlanningContext planning(pool, *publishChild, {}, nullptr,
+          FilterKeyContext{.schemaGen = publishChild->schema()->gen_, .timeZone = {}});
+      ASSERT_TRUE(planning.lookupExistingFilterUse(conjunction, false, true));
+      EXPECT_EQ(rawIds, planning.lookupExistingFilterUse(conjunction, false).has_value());
+    }
+    auto cached = std::make_shared<IndexReader>(dir, snapshot, nullptr, filters);
+    auto child = cached->view("child_nested");
+    ASSERT_EQ(1u, child->segments().size());
+    auto& children = child->segments().front();
+    ASSERT_EQ((std::pair{0, 5}), children.liveCountBounds());
+    counts->discardUnpinned();
+    bool sawExact = false;
+    counts->observeRounds([&](std::span<const cache::CacheRead> asks) {
+      if (!sawExact && std::ranges::any_of(asks, [](const auto& ask) { return ask.kind == PartKind::TERM_BLOCKS; })) {
+        sawExact = true;
+        EXPECT_EQ((std::pair{0, 5}), children.liveCountBounds());
+      }
+    });
+    auto observe = scope_guard([&] { counts->observeRounds({}); });
+    SkipStatsScope stats;
+    Trace trace(*cached, *sources);
+    auto request = run(cached);
+    compareSearch(*request, *control, "root", 2);
+    ASSERT_TRUE(request->ok()) << request->errorMsg();
+    EXPECT_EQ(2, request->getMatchCount("child"));
+    EXPECT_EQ((int)rawIds, SkipStats::cacheFirstMembershipWeightSkips);
+    EXPECT_EQ((int)rawIds, SkipStats::cacheFirstQueryContextsOmitted);
+    EXPECT_EQ(1u, request->scopedViewCountForTests());
+    EXPECT_EQ(1, SkipStats::termReadBatches);
+    EXPECT_TRUE(sawExact);
+    EXPECT_EQ((std::pair{4, 4}), children.liveCountBounds());
+    auto checkFacts = [&](IndexReader& view, std::string_view field, int64_t freq, uint8_t products) {
+      auto& slot = *request->createPlanningContext(view)->sharedTermFacts;
+      ASSERT_TRUE(slot.has_value());
+      for (const auto& wave : trace.waves) for (const auto& owner : wave.recipients) {
+        if (owner.field != field) continue;
+        EXPECT_EQ(&*slot, owner.cache);
+        EXPECT_EQ(0u, owner.segment);
+        if (owner.term && *owner.term == "alpha") {
+          EXPECT_TRUE(products & TERM_STATS);
+        }
+      }
+      auto* fieldInfo = slot->getCachedFieldInfo(field);
+      ASSERT_NE(nullptr, fieldInfo);
+      if (!products) {
+        EXPECT_FALSE(fieldInfo->termInfos.contains("alpha"));
+        return;
+      }
+      const auto& term = fieldInfo->termInfos.at("alpha");
+      ASSERT_TRUE(term.cold && term.cold->requested);
+      EXPECT_EQ(freq, term.termStats.totalTermFreq);
+      EXPECT_EQ(products, term.cold->requested->products);
+    };
+    checkFacts(*cached, "root_w", 3, TERM_STATS | TERM_DOCS | FIELD_NORMS);
+    checkFacts(*child, "child_nested.body_w", 5, rawIds ? 0 : TERM_STATS | TERM_DOCS);
+  }
+}
+
+TEST_P(TermReadResolverTest, PhysicalWavesAndFreshWarmRequests) {
+  for (int segments : {1, 2, 10}) {
+    SCOPED_TRACE(segments);
+    Corpus corpus(segments);
+    IndexReader direct(*corpus.ram, corpus.snapshot);
+    auto sources = std::make_shared<TrackedSources>(corpus.ram);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    IndexReader cached(dir, corpus.snapshot);
+    for (int mode = 0; mode < 6; ++mode) {
+      SCOPED_TRACE(mode);
+      const bool useSmall = mode == 0 || mode == 2 || mode == 3;
+      const bool useLarge = mode == 1 || mode == 2 || mode == 4;
+      const bool statsOnly = mode == 3 || mode == 4;
+      const bool catalogMiss = mode == 5;
+      uint8_t products = statsOnly || catalogMiss ? TERM_STATS : TERM_STATS | TERM_DOCS | TERM_POSITIONS | FIELD_NORMS;
+      std::vector<std::set<Logical>> expected(catalogMiss ? 0 : (useLarge ? 2 : 1) + (statsOnly ? 0 : 1));
+      auto opened = openChunks(direct);
+      counts->discardUnpinned();
+      if (useSmall) addExactRanges(expected, direct, "small_w", corpus.small, {80, 81, 120}, products, true);
+      if (useLarge) addExactRanges(expected, direct, "large_w", corpus.large, {80, 81, 120}, products, false);
+      for (bool warm : {false, true}) {
+        TestReadScope scope;
+        Trace trace(cached, *sources);
+        Declarations declared(cached);
+        if (catalogMiss) declared.reads.term(declared.planning, "small_w", "zz", products);
+        for (bool small : {true, false}) {
+          if (small ? !useSmall : !useLarge) continue;
+          for (int index : {80, 81, 120}) {
+            auto& term = (small ? corpus.small : corpus.large)[index];
+            declared.reads.term(declared.planning, small ? "small_w" : "large_w", term.name,
+                                small ? products : (uint8_t)(products & ~FIELD_NORMS));
+          }
+        }
+        if (useLarge && !statsOnly) declared.reads.field(declared.planning, "large_w", FIELD_NORMS);
+        auto before = counts->sourceReads(), checks = counts->totalChecks();
+        declared.resolve(*currentReadScope);
+        if (warm) {
+          EXPECT_TRUE(trace.waves.empty());
+          EXPECT_EQ(before, counts->sourceReads());
+        } else {
+          verifyWaves(trace, *sources, expected, opened);
+        }
+        if (catalogMiss) {
+          auto* field = declared.cache->getCachedFieldInfo("small_w");
+          EXPECT_FALSE(declared.cache->getCachedTerminfo(*field, "zz", products));
+          EXPECT_EQ(checks, counts->totalChecks());
+        }
+        before = counts->sourceReads(), checks = counts->totalChecks();
+        for (bool small : {true, false}) {
+          if (small ? !useSmall : !useLarge) continue;
+          auto* field = declared.cache->getCachedFieldInfo(small ? "small_w" : "large_w");
+          for (int index : {80, 81, 120}) {
+            const auto& spec = (small ? corpus.small : corpus.large)[index];
+            auto* term = declared.cache->getCachedTerminfo(*field, spec.name,
+                small ? products : (uint8_t)(products & ~FIELD_NORMS));
+            ASSERT_NE(nullptr, term);
+            EXPECT_EQ(64 * segments, term->termStats.docFreq);
+            EXPECT_EQ(192 * segments, term->termStats.totalTermFreq);
+            EXPECT_EQ(products & ~FIELD_NORMS, term->available(0));
+            if (statsOnly) continue;
+            auto* docs = term->useDocsEnum<DocsEnumTier::POSITIONS>(declared.pool, cached.segments()[0]);
+            ASSERT_NE(nullptr, docs);
+            PosEnum positions(*docs);
+            for (const auto& expectedDoc : spec.docs) {
+              EXPECT_EQ(expectedDoc.docid, docs->nextDoc());
+              positions.startPositions();
+              for (int pos : {0, 2, 4}) EXPECT_EQ(pos, positions.nextPosition());
+            }
+          }
+        }
+        EXPECT_EQ(before, counts->sourceReads());
+        EXPECT_EQ(checks, counts->totalChecks());
+        if (!statsOnly && useLarge) {
+          auto& field = *declared.cache->getCachedFieldInfo("large_w");
+          declared.cache->bindFieldNorms(field);
+          EXPECT_EQ(checks, counts->totalChecks());
+          auto& segment = cached.segments().front();
+          NormsReader norms(segment.postingsReader(), *field.segInfos.at(segment));
+          EXPECT_EQ(3, norms.value(0));
+          EXPECT_EQ(before, counts->sourceReads());
+        }
+      }
+    }
+    counts->discardUnpinned();
+    TestReadScope scope;
+    Trace trace(cached, *sources);
+    MemPool pool;
+    TermFactsCache demand(pool, cached);
+    auto* field = demand.getCachedFieldInfo("large_w");
+    auto key = corpus.large[80].name;
+    auto* term = demand.getCachedTerminfo(*field, key, TERM_STATS | TERM_DOCS | TERM_POSITIONS);
+    ASSERT_NE(nullptr, term);
+    EXPECT_EQ(64 * segments, term->termStats.docFreq);
+    ASSERT_EQ(3u, trace.waves.size());
+    EXPECT_EQ((size_t)segments, trace.waves[1].slots.size());
+    EXPECT_EQ((size_t)segments * 2, trace.waves[2].slots.size());
+  }
+}
+
+TEST_P(TermReadResolverTest, BoundedMergeCannotSkipAPresentKeyAfterACollidingMiss) {
+  Corpus corpus(1);
+  IndexReader direct(*corpus.ram, corpus.snapshot);
+  auto& postings = direct.segments()[0].postingsReader();
+  auto& core = postings.core();
+  const auto& field = *postings.fieldInfo("large_w");
+  MemPool pool;
+  TermsEnum cursor(pool, postings, field, TermsEnum::Exact{});
+  cursor.bindRouting(core.slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS),
+                     core.slice(field.termTrie(), PartKind::TERM_TRIE));
+  auto& terms = corpus.large;
+  auto hash = [](std::string_view key) { return (uint8_t)XXH3_64bits(key.data(), key.size()); };
+  std::string miss;
+  for (int attempt = 0; miss.empty(); ++attempt) {
+    auto candidate = terms[80].name + std::to_string(attempt);
+    if (hash(candidate) == hash(terms[95].name)) miss = std::move(candidate);
+  }
+  auto ordinal = cursor.routeBlock(terms[81].name);
+  std::string lower = terms[64].name.substr(0, 5);
+  std::string upper = terms[95].name + 'x';
+  ASSERT_LT(lower, terms[64].name);
+  ASSERT_GT(upper, terms[95].name);
+  ASSERT_LT(miss, terms[81].name);
+  for (auto key : {lower, miss, upper}) ASSERT_EQ(ordinal, cursor.routeBlock(key)) << key.substr(0, 8);
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  IndexReader cached(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  auto slice = cursor.blockPart(ordinal).slice;
+  auto& cachedCore = cached.segments()[0].postingsReader().core();
+  for (bool residentBlock : {false, true}) {
+    counts->discardUnpinned();
+    TestReadScope scope;
+    if (residentBlock) currentReadScope->pin(cachedCore.part(slice, PartKind::TERM_BLOCKS).whole());
+    Trace trace(cached, *sources);
+    Declarations declared(cached);
+    for (auto key : {lower, miss, terms[81].name, upper}) declared.reads.term(declared.planning, "large_w", key, TERM_STATS);
+    declared.resolve(*currentReadScope);
+    ASSERT_EQ(residentBlock ? 1u : 2u, trace.waves.size());
+    const auto& decoded = trace.waves.back();
+    EXPECT_EQ(1u, decoded.decoded);
+    if (!residentBlock) {
+      EXPECT_EQ(1u, decoded.slots.size());
+      EXPECT_EQ(4u, decoded.recipients.size());
+      for (const auto& owner : decoded.recipients) {
+        EXPECT_EQ(0u, owner.slot);
+        EXPECT_EQ(&declared.cache.value(), owner.cache);
+        EXPECT_EQ(0u, owner.segment);
+        EXPECT_EQ("large_w", owner.field);
+        EXPECT_TRUE(owner.term);
+      }
+    }
+    auto* facts = declared.cache->getCachedFieldInfo("large_w");
+    for (auto key : {lower, miss, upper}) EXPECT_EQ(0, facts->termInfos.at(key).termStats.docFreq);
+    EXPECT_EQ(64, facts->termInfos.at(terms[81].name).termStats.docFreq);
+  }
+}
+
+
+TEST_P(TermReadResolverTest, MixedWaveRetainsStreamsAndCopiedFrontiers) {
+  Corpus corpus(2);
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  TestReadScope scope;
+  Trace trace(reader, *sources);
+  Declarations declared(reader);
+  auto small = corpus.small[80].name;
+  auto large = corpus.large[80].name;
+  auto first = SegmentSet::select(declared.pool, 2, [](size_t i) { return i == 0; });
+  declared.cache.emplace(declared.pool, reader);
+  declared.cache->declareTerm("small_w", small, TERM_STATS | TERM_DOCS, first);
+  declared.reads.term(declared.planning, "large_w", large, TERM_STATS | TERM_DOCS | TERM_POSITIONS);
+  declared.resolve(*currentReadScope);
+  ASSERT_EQ(3u, trace.waves.size());
+  EXPECT_TRUE(std::ranges::any_of(trace.waves[1].asks, [](const auto& ask) {
+    return std::get<1>(ask) == PartKind::DOCS;
+  }));
+  EXPECT_TRUE(std::ranges::none_of(trace.waves[1].asks, [](const auto& ask) {
+    return std::get<1>(ask) == PartKind::POSITIONS;
+  }));
+  auto& smallField = *declared.cache->getCachedFieldInfo("small_w");
+  auto& smallTerm = smallField.termInfos.at(small);
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, smallTerm.available(0));
+  EXPECT_EQ(TERM_STATS, smallTerm.available(1));
+  EXPECT_TRUE(smallTerm.cold->requestedReady);
+  auto& largeField = *declared.cache->getCachedFieldInfo("large_w");
+  auto& largeTerm = largeField.termInfos.at(large);
+  EXPECT_GT(counts->discardUnpinned(), 0u);
+  auto& segment = reader.segments()[0];
+  auto& postings = segment.postingsReader();
+  auto& core = postings.core();
+  auto& record = *largeField.segInfos.at(0);
+  OperationReadScope probe;
+  auto offsets = probe.scope.tryPin(core.part(record.termBlockOffsets(), PartKind::TERM_OFFSETS).whole());
+  auto trie = probe.scope.tryPin(core.part(record.termTrie(), PartKind::TERM_TRIE).whole());
+  ASSERT_TRUE(offsets && trie);
+  TermsEnum cursor(declared.pool, postings, record, TermsEnum::Exact{});
+  cursor.bindRouting(*offsets, *trie);
+  auto block = cursor.blockPart(cursor.routeBlock(large));
+  EXPECT_FALSE(probe.scope.tryPin(core.part(block.slice, PartKind::TERM_BLOCKS).whole()));
+  auto smallDocs = smallTerm.cold->segments[0].facts.docs;
+  EXPECT_TRUE(probe.scope.tryPin(core.part(smallDocs, PartKind::DOCS).whole()));
+  auto* positions = largeTerm.useDocsEnum<DocsEnumTier::POSITIONS>(declared.pool, segment);
+  ASSERT_NE(nullptr, positions);
+  EXPECT_GT(positions->visitTermImpactFrontier([](int32_t tf, int32_t) { EXPECT_GE(tf, 3); }), 0);
+  auto before = counts->sourceReads();
+  auto* docs = smallTerm.useDocsEnum<DocsEnumTier::DOCS>(declared.pool, reader.segments()[0]);
+  ASSERT_NE(nullptr, docs);
+  EXPECT_EQ(0, docs->nextDoc());
+  EXPECT_EQ(before, counts->sourceReads());
+
+  declared.cache->declareTerm("small_w", small, TERM_DOCS | TERM_POSITIONS);
+  EXPECT_FALSE(smallTerm.cold->requestedReady);
+  size_t waves = trace.waves.size();
+  declared.resolve(*currentReadScope);
+  ASSERT_GT(trace.waves.size(), waves);
+  for (const auto& wave : std::span(trace.waves).subspan(waves)) {
+    for (const auto& ask : wave.asks) {
+      auto kind = std::get<1>(ask);
+      EXPECT_TRUE(kind == PartKind::DOCS || kind == PartKind::POSITIONS);
+    }
+  }
+  EXPECT_TRUE(smallTerm.cold->requestedReady);
+  EXPECT_EQ(128, smallTerm.termStats.docFreq);
+  EXPECT_EQ(TERM_STATS | TERM_DOCS | TERM_POSITIONS, smallTerm.available(1));
+  EXPECT_EQ(&smallTerm, declared.cache->getCachedTerminfo(smallField, small, TERM_DOCS | TERM_POSITIONS));
+}
+
+TEST_P(TermReadResolverTest, RootAndChildWeightsConsumeDeclaredFactsAndNorms) {
+  CollectionHelper collection;
+  CollectionHelper::UpdateBuilder input;
+  input.addRaw([](auto& doc, auto& arena) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"one","root_w":"alpha beta","child_nested":[{"body_w":"alpha beta beta"}]})", arena));
+  });
+  ASSERT_TRUE(collection.submit(input.commit()).success);
+  ASSERT_TRUE(collection.index(flatdoc("id", "two", "root_w", "alpha alpha beta",
+                                       "sparse_w", "gamma delta"), UpdateMessage::COMMIT).success);
+  auto writer = collection.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto counts = counters();
+  StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counts, StrictWholeFiles::DENY);
+  IndexReader direct(writer->dir, snapshot), cached(dir, snapshot);
+  auto directChild = direct.view("child_nested");
+  auto cachedChild = cached.view("child_nested");
+  ASSERT_TRUE(cachedChild);
+  TestReadScope scope;
+  counts->discardUnpinned();
+  Declarations roots(cached), children(*cachedChild);
+  TermQuery root("root_w", "alpha"), child("child_nested.body_w", "beta");
+  int32_t flags = Query::NEED_SCORES;
+  root.validateLogical(roots.planning);
+  child.validateLogical(children.planning);
+  roots.reads.root(root, roots.planning, flags);
+  children.reads.root(child, children.planning, flags);
+  roots.reads.field(roots.planning, "sparse_w", FIELD_NORMS);
+  TermFactsCache* caches[] = {&roots.cache.value(), &children.cache.value()};
+  TermReadResolver::resolveDeclared(*currentReadScope, caches);
+  auto before = counts->sourceReads();
+  auto& sparse = *roots.cache->getCachedFieldInfo("sparse_w");
+  ASSERT_TRUE(sparse.cold->requestedReady);
+  roots.cache->bindFieldNorms(sparse);
+  for (auto [query, directView, declared] : {std::tuple{&root, &direct, &roots},
+                                            std::tuple{&child, directChild.get(), &children}}) {
+    MemPool pool;
+    Query::Context expected(pool, *directView);
+    query->validateLogical(expected.planningContext());
+    auto* lhs = expected.createRootWeight(*query, flags);
+    auto* context = Query::Context::create(&declared->arena, declared->planning);
+    auto* rhs = context->createRootWeight(*query, flags);
+    auto scores = [&](IndexReader& view, Query::Weight& weight) {
+      std::vector<std::tuple<int32_t, int32_t, float>> result;
+      for (auto& segment : view.segments()) {
+        if (!segment.hasSpace()) continue;
+        if (auto* scorer = weight.createScorer(pool, segment)) {
+          for (auto doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
+            result.emplace_back(segment.ord, doc, scorer->score());
+          }
+        }
+      }
+      return result;
+    };
+    EXPECT_EQ(scores(*directView, *lhs), scores(declared->planning.topReader, *rhs));
+  }
+  auto& childField = *children.cache->getCachedFieldInfo("child_nested.body_w");
+  auto& childTerm = childField.termInfos.at("beta");
+  EXPECT_EQ(1, childTerm.termStats.docFreq);
+  EXPECT_EQ(2, childTerm.termStats.totalTermFreq);
+  EXPECT_EQ(before, counts->sourceReads());
+}
+
+TEST_P(TermReadResolverTest, IndependentFilesAreIssuedBeforeCompletionAndCancellationStopsAfterDrain) {
+  for (int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    bool cancel = mode == 1;
+    bool expire = mode == 2;
+    Corpus corpus(2);
+    auto sources = std::make_shared<TrackedSources>(corpus.ram);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    IndexReader reader(dir, corpus.snapshot);
+    counts->discardUnpinned();
+    sources->gated = true;
+    std::atomic<bool> stopped = false;
+    auto checkpoint = TermReadResolver::Checkpoint{&stopped, [](void* context) {
+      if (static_cast<std::atomic<bool>*>(context)->load()) throw RequestError("checkpoint expired");
+    }};
+    auto future = std::async(std::launch::async, [&] {
+      TestReadScope scope;
+      Trace trace(reader, *sources);
+      Declarations declared(reader);
+      auto key = corpus.large[80].name;
+      declared.reads.term(declared.planning, "large_w", key, TERM_STATS | TERM_DOCS);
+      if (cancel) {
+        EXPECT_THROW(declared.resolve(*currentReadScope, checkpoint), RequestError);
+        EXPECT_EQ(1u, trace.waves.size());
+        return;
+      }
+      declared.resolve(*currentReadScope);
+      auto& field = *declared.cache->getCachedFieldInfo("large_w");
+      auto& term = field.termInfos.at(key);
+      EXPECT_TRUE(term.unresolved);
+      EXPECT_FALSE(term.cold->requestedReady);
+      EXPECT_EQ(0, term.termStats.docFreq);
+      EXPECT_EQ(TERM_STATS | TERM_DOCS, term.available(1));
+      EXPECT_EQ(0, term.available(0));
+      auto earlier = trace.waves.size();
+      sources->gated = false;
+      if (expire) {
+        auto before = counts->sourceReads();
+        EXPECT_THROW(declared.cache->getCachedTerminfo(field, key, TERM_STATS | TERM_DOCS), StorageReadExpiredError);
+        EXPECT_EQ(before, counts->sourceReads());
+        return;
+      }
+      auto* bound = declared.cache->getCachedTerminfo(field, key, TERM_STATS | TERM_DOCS);
+      ASSERT_EQ(&term, bound);
+      EXPECT_EQ(128, bound->termStats.docFreq);
+      ASSERT_GT(trace.waves.size(), earlier);
+      const auto& core = reader.segments()[1].postingsReader().core();
+      auto healthy = Postings::getIndexFileNamePrefix(core.id(), core.epoch());
+      for (const auto& wave : std::span(trace.waves).subspan(earlier)) for (const auto& ask : wave.asks) {
+        EXPECT_FALSE(std::get<0>(ask).starts_with(healthy));
+        EXPECT_NE(PartKind::POSITIONS, std::get<1>(ask));
+      }
+    });
+
+    auto complete = [&](std::exception_ptr error = {}, std::string_view prefix = {}) {
+      for (auto it = sources->sources.rbegin(); it != sources->sources.rend(); ++it) {
+        if (!it->first.starts_with(prefix)) continue;
+        auto pending = it->second->gate.pending();
+        for (auto ticket = pending.rbegin(); ticket != pending.rend(); ++ticket) it->second->gate.complete(*ticket, error);
+      }
+    };
+    auto drain = scope_guard([&] {
+      for (const auto& [name, file] : sources->sources) file->gate.setEnqueueLimit(0);
+      complete();
+      if (future.valid()) future.wait();
+    });
+    auto prefix = [&](size_t segment) {
+      const auto& core = reader.segments()[segment].postingsReader().core();
+      return Postings::getIndexFileNamePrefix(core.id(), core.epoch());
+    };
+    auto first = prefix(0);
+    auto second = prefix(1);
+    auto pending = [&](std::string_view prefix) {
+      return std::ranges::any_of(sources->sources, [&](const auto& pair) {
+        return pair.first.starts_with(prefix) && !pair.second->gate.pending().empty();
+      });
+    };
+    ASSERT_TRUE(waitForCache([&] { return pending(first) && pending(second); }));
+    if (cancel) {
+      stopped = true;
+    } else if (expire) {
+      auto source = sources->sources.lower_bound(first)->second;
+      complete(std::make_exception_ptr(ReadExpiredError(source->identity(), ESTALE)), first);
+    } else complete(std::make_exception_ptr(FileIOException("one segment routing failed")), first);
+    EXPECT_EQ(std::future_status::timeout, future.wait_for(std::chrono::seconds(0)));
+    complete();
+    ASSERT_TRUE(waitForCache([&] {
+      complete();
+      return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }));
+    future.get();
+  }
+}
+
+TEST_P(TermReadResolverTest, PartialEnqueueSettlesWithoutAnExtraWave) {
+  Corpus corpus(1);
+  auto sources = std::make_shared<TrackedSources>(corpus.ram, true);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  if (GetParam()) {
+    for (const auto& [name, file] : sources->sources) file->rejectSingle = true;
+  }
+  sources->gated = true;
+  auto future = std::async(std::launch::async, [&] {
+    TestReadScope scope;
+    Trace trace(reader, *sources);
+    Declarations declared(reader);
+    for (auto n : {80, 280, 480}) {
+      declared.reads.term(declared.planning, "large_w", corpus.large[n].name, TERM_STATS);
+    }
+    declared.resolve(*currentReadScope);
+    EXPECT_EQ(2u, trace.waves.size());
+    auto& field = *declared.cache->getCachedFieldInfo("large_w");
+    for (auto n : {80, 280, 480}) {
+      auto& term = field.termInfos.at(corpus.large[n].name);
+      EXPECT_TRUE(term.cold->requestedReady);
+      EXPECT_EQ(64, term.termStats.docFreq);
+    }
+  });
+  auto complete = [&] {
+    for (const auto& [name, file] : sources->sources) {
+      for (auto ticket : file->gate.pending()) file->gate.complete(ticket);
+    }
+  };
+  auto drain = scope_guard([&] {
+    for (const auto& [name, file] : sources->sources) file->gate.setEnqueueLimit(0);
+    complete();
+    if (future.valid()) future.wait();
+  });
+  ASSERT_TRUE(waitForCache([&] {
+    complete();
+    return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  }));
+  future.get();
+  EXPECT_TRUE(std::ranges::any_of(sources->sources, [](const auto& source) {
+    return source.second->rejected.load() != 0;
+  }));
+}
+
+TEST_P(TermReadResolverTest, UnusedStorageErrorLeavesOtherTermsUsable) {
+  Corpus corpus(2);
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  TestReadScope scope;
+  Declarations declared(reader);
+  auto& cache = declared.cache.emplace(declared.pool, reader);
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  auto bad = corpus.large[80].name;
+  auto good = corpus.large[280].name;
+  ASSERT_TRUE(cache.getCachedTerminfo(field, bad, TERM_STATS));
+  ASSERT_TRUE(cache.getCachedTerminfo(field, good, TERM_STATS));
+  auto first = SegmentSet::select(declared.pool, 2, [](size_t i) { return i == 0; });
+  auto second = SegmentSet::select(declared.pool, 2, [](size_t i) { return i == 1; });
+  cache.declareTerm("large_w", bad, TERM_DOCS, first);
+  cache.declareTerm("large_w", good, TERM_DOCS, second);
+  auto& core = reader.segments()[0].postingsReader().core();
+  auto prefix = Postings::getIndexFileNamePrefix(core.id(), core.epoch());
+  for (auto& [file, source] : sources->sources) {
+    if (file.starts_with(prefix)) source->failureAt = TrackedSources::FAIL_FILE;
+  }
+  Trace trace(reader, *sources);
+  ASSERT_NO_THROW(declared.resolve(*currentReadScope));
+  ASSERT_EQ(1u, trace.waves.size());
+  EXPECT_EQ(2u, trace.waves[0].slots.size());
+  EXPECT_EQ(1u, trace.waves[0].failed);
+  auto* goodTerm = cache.getCachedTerminfo(field, good, TERM_DOCS, second);
+  ASSERT_NE(nullptr, goodTerm);
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, goodTerm->available(1));
+  try {
+    cache.getCachedTerminfo(field, bad, TERM_DOCS, first);
+    FAIL() << "demand should surface the storage error";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ("premature source EOF", error.what());
+  }
+}
+
+TEST_P(TermReadResolverTest, WholeDictionaryFailureRetriesOnlyNarrowerBlocks) {
+  for (int size : {32, 192}) {
+    Corpus corpus(1, size);
+    auto sources = std::make_shared<TrackedSources>(corpus.ram, false, true);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    IndexReader reader(dir, corpus.snapshot);
+    counts->discardUnpinned();
+    TestReadScope scope;
+    Trace trace(reader, *sources);
+    Declarations declared(reader);
+    auto& cache = declared.cache.emplace(declared.pool, reader);
+    auto& field = *cache.getCachedFieldInfo("small_w");
+    auto& core = reader.segments()[0].postingsReader().core();
+    auto& record = *field.segInfos.at(0);
+    auto dictionary = record.terms()->dictionaryBlocks();
+    ASSERT_GT(dictionary.bytes, CHUNK);
+    auto file = Postings::getIndexFileName(core.segmentName(), dictionary.location.filenum());
+    auto source = sources->sources.at(file);
+    source->failOnce = true;
+    source->failureAt = dictionary.location.offset();
+    auto key = corpus.small[16].name;
+    if (size == 32) {
+      EXPECT_THROW(cache.getCachedTerminfo(field, key, TERM_STATS), std::runtime_error);
+      ASSERT_EQ(1u, trace.waves.size());
+      EXPECT_TRUE(field.termInfos.at(key).unresolved);
+    } else {
+      ASSERT_NE(nullptr, cache.getCachedTerminfo(field, key, TERM_STATS));
+      ASSERT_EQ(2u, trace.waves.size());
+      ASSERT_EQ(1u, trace.waves[1].slots.size());
+      EXPECT_LT(std::get<3>(trace.waves[1].slots[0].range), dictionary.bytes);
+    }
+    EXPECT_EQ(1u, trace.waves[0].failed);
+    Logical ask(file, PartKind::TERM_BLOCKS, dictionary.location.offset(), dictionary.bytes);
+    EXPECT_EQ(1, std::ranges::count_if(trace.waves, [&](const auto& wave) { return wave.asks.contains(ask); }));
+  }
+}
+
+TEST_P(TermReadResolverTest, FailedNormComponentIsAskedOnlyOncePerInvocation) {
+  for (bool synchronous : {false, true}) {
+    Corpus corpus(1);
+    auto sources = std::make_shared<TrackedSources>(corpus.ram);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    IndexReader reader(dir, corpus.snapshot);
+    counts->discardUnpinned();
+    TestReadScope scope;
+    Declarations declared(reader);
+    auto& cache = declared.cache.emplace(declared.pool, reader);
+    auto& field = *cache.getCachedFieldInfo("large_w");
+    auto first = corpus.large[80].name;
+    auto second = corpus.large[280].name;
+    ASSERT_TRUE(cache.getCachedTerminfo(field, first, TERM_STATS));
+    cache.declareTerm("large_w", first, FIELD_NORMS);
+    cache.declareTerm("large_w", second, FIELD_NORMS);
+    cache.declareField("large_w", FIELD_NORMS);
+    auto& segment = reader.segments()[0];
+    auto& core = segment.postingsReader().core();
+    auto part = field.segInfos.at(0)->normsValues(segment.maxDoc());
+    auto file = Postings::getIndexFileName(core.segmentName(), part.location.filenum());
+    auto source = sources->sources.at(file);
+    if (synchronous) counts->failNextRounds(1);
+    else source->failureAt = part.location.offset();
+    Trace trace(reader, *sources);
+    ASSERT_NO_THROW(declared.resolve(*currentReadScope));
+    EXPECT_FALSE(field.cold->requestedReady);
+    EXPECT_FALSE(field.termInfos.at(first).cold->requestedReady);
+    EXPECT_FALSE(field.termInfos.at(second).unresolved);
+    EXPECT_FALSE(field.termInfos.at(second).cold->requestedReady);
+    Logical ask(file, PartKind::NORMS, part.location.offset(), part.bytes);
+    auto asks = [&] {
+      return std::ranges::count_if(trace.waves, [&](const auto& wave) { return wave.asks.contains(ask); });
+    };
+    EXPECT_EQ(synchronous ? 0 : 1, asks());
+    source->failureAt = TrackedSources::NO_FAILURE_BYTE;
+    ASSERT_TRUE(cache.getCachedTerminfo(field, second, FIELD_NORMS));
+    EXPECT_EQ(synchronous ? 1 : 2, asks());
+  }
+}
+
+TEST_P(TermReadResolverTest, FailedSecondMaskUnionPreservesTheCertificate) {
+  Corpus corpus(3);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  TestReadScope scope;
+  RequestMemTracker tracker(1 << 20);
+  RequestMemResource upstream(tracker, "term facts");
+  MemPool pool(&upstream);
+  TermFactsCache cache(pool, reader);
+  auto selected = [&](size_t segment) {
+    return SegmentSet::select(pool, 3, [&](size_t i) { return i == segment; });
+  };
+  auto docs = selected(0);
+  auto positions = selected(1);
+  auto upgrade = selected(2);
+  auto key = corpus.large[80].name;
+  cache.declareTerm("large_w", key, TERM_DOCS, docs);
+  cache.declareTerm("large_w", key, TERM_POSITIONS, positions);
+  TermFactsCache* views[] = {&cache};
+  TermReadResolver::resolveDeclared(*currentReadScope, views);
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  auto& term = field.termInfos.at(key);
+  ASSERT_TRUE(term.cold->requestedReady);
+  pool.reserve(2 * sizeof(uint64_t));
+  pool.alloc(pool.spaceLeft() - sizeof(uint64_t));
+  auto fill = tracker.ceiling() - tracker.bytes();
+  tracker.charge(fill, "test", "fill heap budget");
+  auto restore = scope_guard([&] { tracker.release(fill); });
+  EXPECT_THROW(cache.declareTerm("large_w", key, TERM_DOCS | TERM_POSITIONS, upgrade), ResourceExhaustedError);
+  EXPECT_EQ(0u, pool.spaceLeft());
+  EXPECT_TRUE(term.cold->requestedReady);
+  EXPECT_FALSE(term.cold->requested->covers(TERM_DOCS, upgrade));
+  tracker.release(fill);
+  fill = 0;
+  EXPECT_EQ(&term, cache.getCachedTerminfo(field, key, TERM_DOCS, upgrade));
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, term.available(2));
+}
+
+TEST_P(TermReadResolverTest, HeapBreakerPropagatesBeforeAnySpeculativeSubmission) {
+  Corpus corpus(1);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  RequestMemTracker memory(1);
+  MemPool pool;
+  TestReadScope scope;
+  TermFactsCache cache(pool, reader, false, &memory);
+  cache.declareTerm("large_w", corpus.large[80].name, TERM_STATS);
+  TermFactsCache* input[] = {&cache};
+  auto before = counts->readCounts();
+  EXPECT_THROW(TermReadResolver::resolveDeclared(*currentReadScope, input), ResourceExhaustedError);
+  EXPECT_EQ(before.rounds, counts->readCounts().rounds);
+  EXPECT_EQ(0u, memory.bytes());
+}
+
+TEST_P(TermReadResolverTest, DocsStayPublishedWhenQueueingPositionsTripsHeapBreaker) {
+  Corpus corpus(1);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  RequestMemTracker memory(64 << 10);
+  MemPool pool;
+  TestReadScope scope;
+  TermFactsCache cache(pool, reader, false, &memory);
+  auto& segment = reader.segments()[0];
+  auto& core = segment.segmentCore();
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  const auto& key = corpus.large[80].name;
+  auto* term = cache.getCachedTerminfo(field, key, TERM_STATS);
+  ASSERT_NE(nullptr, term);
+  const auto& facts = term->cold->segments[0].facts;
+  currentReadScope->pin(core.part(facts.docs, PartKind::DOCS).whole());
+  ASSERT_FALSE(currentReadScope->tryPin(core.part(facts.positions, PartKind::POSITIONS).whole()));
+  auto rest = memory.ceiling() - memory.bytes();
+  memory.charge(rest, "test", "leave no space for pending positions");
+  auto release = scope_guard([&] { memory.release(rest); });
+  EXPECT_THROW(cache.getCachedTerminfo(field, key, TERM_DOCS | TERM_POSITIONS), ResourceExhaustedError);
+  ASSERT_EQ(term, cache.getCachedTerminfo(field, key, TERM_DOCS));
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, term->available(0));
+  auto* docs = term->useDocsEnum<DocsEnumTier::DOCS>(pool, segment);
+  ASSERT_NE(nullptr, docs);
+  EXPECT_EQ(0, docs->nextDoc());
+}
+
+
+TEST_P(TermReadResolverTest, CorruptBlockParksOnlyItsTermsUntilDemand) {
+  Corpus corpus(1);
+  IndexReader direct(*corpus.ram, corpus.snapshot);
+  auto& postings = direct.segments()[0].postingsReader();
+  auto& core = postings.core();
+  auto& field = *postings.fieldInfo("large_w");
+  MemPool pool;
+  TermsEnum cursor(pool, postings, field, TermsEnum::Exact{});
+  cursor.bindRouting(core.slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS),
+                     core.slice(field.termTrie(), PartKind::TERM_TRIE));
+  auto bad = corpus.large[800].name;
+  auto good = corpus.large[120].name;
+  auto block = cursor.blockPart(cursor.routeBlock(bad)).slice;
+  auto file = Postings::getIndexFileName(core.segmentName(), block.location.filenum());
+  auto bytes = corpus.ram->readAll(file);
+  ASSERT_TRUE(bytes);
+  InputStream input(bytes->data() + block.location.offset(), bytes->data() + block.end().offset());
+  input.readPackedTerm();
+  auto start = input.offset();
+  input.readVlong();
+  auto width = input.offset() - start;
+  ASSERT_LE(width, 8);
+  ASSERT_LT(field.terms()->runs.back().docs.bytes, (1ULL << (7 * width)) - 1);
+  auto base = bytes->begin() + block.location.offset() + start;
+  std::fill_n(base, width - 1, (char)0xff);
+  base[width - 1] = (char)0x7f;
+  ASSERT_TRUE(corpus.ram->publishFile(file, std::as_bytes(std::span(*bytes)), Directory::PublishMode::REPLACE));
+
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  TestReadScope scope;
+  Declarations declared(reader);
+  declared.reads.term(declared.planning, "large_w", bad, TERM_STATS);
+  declared.reads.term(declared.planning, "large_w", good, TERM_STATS | TERM_DOCS);
+  declared.resolve(*currentReadScope);
+  auto& cached = *declared.cache->getCachedFieldInfo("large_w");
+  EXPECT_TRUE(cached.termInfos.at(bad).unresolved);
+  EXPECT_TRUE(cached.termInfos.at(good).cold->requestedReady);
+  EXPECT_THROW(declared.cache->getCachedTerminfo(cached, bad, TERM_STATS), SegmentCorruptError);
+  EXPECT_EQ(64, declared.cache->getCachedTerminfo(cached, good, TERM_DOCS)->termStats.docFreq);
+}
+
+TEST_P(TermReadResolverTest, OverCapTermPreservesOtherResolvedFacts) {
+  struct Pins final : PinAccount {
+    uint64_t retained = 0;
+    uint64_t limit = UINT64_MAX;
+    void charge(uint64_t bytes) override {
+      if (bytes > limit - retained) throw ResourceExhaustedError("fixture pin limit", "request_pin_limit_exceeded");
+      retained += bytes;
+    }
+    void release(uint64_t bytes) noexcept override { retained -= bytes; }
+  };
+  Corpus corpus(1);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  auto account = std::make_shared<Pins>();
+  ReadScope scope(ReadRole::REQUEST, account);
+  ReadScopeBinding binding(&scope);
+  Declarations declared(reader);
+  auto key = corpus.large[80].name;
+  auto& cache = declared.cache.emplace(declared.pool, reader);
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  auto* term = cache.getCachedTerminfo(field, key, TERM_STATS);
+  ASSERT_TRUE(term);
+  account->limit = account->retained;
+  declared.reads.term(declared.planning, "large_w", key, TERM_STATS | TERM_DOCS);
+  declared.resolve(scope);
+  EXPECT_FALSE(term->cold->requestedReady);
+  EXPECT_EQ(TERM_STATS, term->available(0));
+  EXPECT_THROW(cache.getCachedTerminfo(field, key, TERM_DOCS), ResourceExhaustedError);
+  account->limit = UINT64_MAX;
+  EXPECT_EQ(term, cache.getCachedTerminfo(field, key, TERM_DOCS));
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, term->available(0));
+}
+
+TEST(TermReadResolverPressureTest, HeadroomDrainIsReturnedToTheDemandedTerm) {
+  Corpus corpus(1);
+  cache::CacheOptions options;
+  options.chunkBytes = CHUNK;
+  options.capacityBytes = 2ULL << 20;
+  options.reclaimReserveBytes = 0;
+  auto storage = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
+  CacheDirectory dir(corpus.ram, storage);
+  IndexReader reader(dir, corpus.snapshot);
+  auto& postings = reader.segments()[0].postingsReader();
+  auto& field = *postings.fieldInfo("large_w");
+  auto trie = postings.core().part(field.termTrie(), PartKind::TERM_TRIE).whole();
+  {
+    TestReadScope scope;
+    postings.core().slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    currentReadScope->pin(trie);
+  }
+  // Leave a request in headroom while an independent range drives the real cache into drain.
+  ReadScope old(ReadRole::REQUEST, {});
+  ASSERT_TRUE(old.tryPin(trie));
+  ASSERT_STREQ("headroom", old.protection());
+  auto bytes = std::make_shared<char[]>(2 * options.capacityBytes);
+  auto file = std::make_shared<RAMReadSource>(bytes, 2 * options.capacityBytes,
+      ReadIdentity{"ram", "resolver-test", "one", "pressure"});
+  CachedInputFile pressure(storage->engine(), file, {});
+  EXPECT_THROW(old.pin(ReadPart::wholeFile(pressure, PartKind::DOCS).whole()), CacheMemoryLimitError);
+  ASSERT_TRUE(storage->engine()->stats().draining);
+  ReadScope fill(ReadRole::OPERATION, {});
+  auto fillPart = ReadPart::wholeFile(pressure, PartKind::DOCS);
+  for (size_t off = 0; off < options.capacityBytes; off += CHUNK) {
+    try {
+      fill.pin(fillPart.subrange(off, CHUNK - kReadViewSlack));
+    } catch (const CacheMemoryLimitError&) {
+      break;
+    }
+  }
+  ReadScope scope(ReadRole::REQUEST, {});
+  ReadScopeBinding binding(&scope);
+  Declarations declared(reader);
+  auto key = corpus.large[80].name;
+  declared.reads.term(declared.planning, "large_w", key, TERM_STATS);
+  declared.resolve(scope);
+  auto& fieldInfo = *declared.cache->getCachedFieldInfo("large_w");
+  EXPECT_TRUE(fieldInfo.termInfos.at(key).unresolved);
+  try {
+    declared.cache->getCachedTerminfo(fieldInfo, key, TERM_STATS);
+    FAIL() << "term block should exceed available cache space during drain";
+  } catch (const CacheMemoryLimitError& error) {
+    EXPECT_TRUE(error.details().draining());
+    EXPECT_NE(nullptr, error.cause());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Engines, TermReadResolverTest, ::testing::Bool(),
+    [](const auto& info) { return info.param ? "Production" : "Reference"; });
+
+} // namespace
+} // namespace luxir::test

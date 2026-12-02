@@ -137,6 +137,9 @@ struct SkipStats {
   // windows the scorer led, probing a BITSET filter before scoring.
   static inline int64_t scoreBlockArrayWindows = 0;
   static inline int64_t scoreBlockProbeWindows = 0;
+  // Filtered term windows by lead.
+  static inline int64_t termArrayLeadWindows = 0;
+  static inline int64_t termPostingsLeadWindows = 0;
   static inline int64_t countBulkFillCalls = 0;
   static inline int64_t countBulkFillBlocks = 0;
   static inline int64_t countBulkFillDocs = 0;
@@ -341,6 +344,10 @@ struct SkipStats {
   static inline int64_t cacheFirstTopKRankingWeights = 0;
   static inline int64_t cacheFirstFieldSortWeightSkips = 0;
   static inline int64_t queryContextsCreated = 0;
+  static inline int64_t termSourceSelectionSweeps = 0;
+  static inline int64_t termReadProjections = 0;
+  static inline int64_t termReadBatches = 0;
+  static inline int64_t termReadRounds = 0;
   static inline int64_t cacheFirstQueryContextsOmitted = 0;
   static inline int64_t wholeTopKCountHits = 0;
   static inline int64_t wholeTopKCountBuilds = 0;
@@ -508,6 +515,8 @@ struct SkipStats {
     minScoreChecks = 0;
     scoreBlockArrayWindows = 0;
     scoreBlockProbeWindows = 0;
+    termArrayLeadWindows = 0;
+    termPostingsLeadWindows = 0;
     countBulkFillCalls = 0;
     countBulkFillBlocks = 0;
     countBulkFillDocs = 0;
@@ -673,6 +682,10 @@ struct SkipStats {
     cacheFirstTopKRankingWeights = 0;
     cacheFirstFieldSortWeightSkips = 0;
     queryContextsCreated = 0;
+    termSourceSelectionSweeps = 0;
+    termReadProjections = 0;
+    termReadBatches = 0;
+    termReadRounds = 0;
     cacheFirstQueryContextsOmitted = 0;
     wholeTopKCountHits = 0;
     wholeTopKCountBuilds = 0;

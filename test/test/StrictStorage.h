@@ -45,11 +45,12 @@ public:
   };
   // Selected before creating test nodes; explicit reference fixtures are unaffected.
   static inline bool productionEngine = false;
-  explicit StrictStorageCounters(uint64_t chunkBytes = 64ULL << 10);
+  explicit StrictStorageCounters(uint64_t chunkBytes = 64ULL << 10, double mergeAmplification = 1.25);
   uint64_t sourceReads() const;
   ReadCounts readCounts() const;
   uint64_t discardUnpinned(); // Reference churn or a forced production eviction pass; returns bytes discarded.
   void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);
+  void observeAdvice(std::function<void(std::span<const cache::CacheRead>)> observe);
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
   uint64_t totalChecks() const;

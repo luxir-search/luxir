@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <atomic>
 #include <cassert>
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -32,6 +34,7 @@ namespace luxir {
 class FieldType;
 class FilterCache;
 class OrdMap;
+class ReadRound;
 class Schema;
 struct CommitSnapshot;
 
@@ -57,16 +60,16 @@ public:
   LiveDocs(std::unique_ptr<uint64_t[]> words, int32_t maxDoc, int32_t numLive, LiveDocsMemory::Counter& counter);
   ~LiveDocs();
 
-  // Decodes the live docs file `name` of `segment`, `size` bytes long. Bytes
-  // that fail validation, or a live count other than `numLive` when it is not
-  // negative, throw SegmentCorruptError.
+  // Decodes the live docs file `name` of `segment`, `size` bytes long. Invalid
+  // bytes or a live count other than `numLive` throw SegmentCorruptError.
   static std::shared_ptr<LiveDocs> decode(std::shared_ptr<InputFile> file, uint64_t size, std::string_view name,
                                           std::string_view segment, int32_t maxDoc, int32_t numLive);
-  // Opens and decodes generation `liveGen` at once, for the writer. Null when
-  // the file is missing and missingFileOK is set.
+  // Opens and decodes generation `liveGen` at once, for the writer. `size`
+  // and `numLive` are what the writer recorded for the generation. Null
+  // when the file is missing and missingFileOK is set.
   static std::shared_ptr<LiveDocs> create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
-                                          uint64_t liveEpoch, int32_t maxDoc, bool missingFileOK = true,
-                                          bool expectSynced = false);
+                                          uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
+                                          bool missingFileOK = true, bool expectSynced = false);
 
   // Field names identify immutable physical columns across ANN overlay replacements.
   // Callers must retain this LiveDocs and alias its shared_ptr to the returned
@@ -125,7 +128,14 @@ public:
 // is the manifest's, so counting needs no read. A decode that fails publishes
 // nothing, so the next use retries it.
 class SegmentLive {
+  friend class IndexReader;
+
+  static constexpr uint64_t MAX_ADVICE_FILE_BYTES = 64 << 10; // Whole-file limit, including the header.
+  static constexpr size_t MAX_ADVICE_FILES = 256; // Maximum files per physical snapshot.
+  static constexpr uint64_t MAX_ADVICE_BYTES = 1 << 20; // Sum of recorded file sizes per physical snapshot.
+
   std::shared_ptr<InputFile> file;
+  const std::weak_ptr<InputFile> adviceFile; // Keeps the opened identity available without retaining sparse files after decode.
   std::string name;
   std::string segment;
   uint64_t fileSize;
@@ -133,21 +143,26 @@ class SegmentLive {
   int32_t liveCount;
   SharedLazyCell<LiveDocs> value;
 
+  uint64_t adviceBytes() const noexcept;
+  void advise(ReadRound& round) const;
+
 public:
   SegmentLive(std::shared_ptr<InputFile> file, std::string name, std::string segment, uint64_t fileSize,
-              int32_t maxDoc, int32_t liveCount)
-      : file(std::move(file)), name(std::move(name)), segment(std::move(segment)), fileSize(fileSize),
-        maxDoc(maxDoc), liveCount(liveCount) {}
+              int32_t maxDoc, int32_t liveCount);
   // A bitmap already decoded or built in memory.
   explicit SegmentLive(std::shared_ptr<LiveDocs> decoded)
       : fileSize(0), maxDoc(decoded->size()), liveCount(decoded->numLive()) {
     value.getOrCreate([&] { return std::move(decoded); });
   }
 
+  // Validates the manifest's live count and splits the segment's inventory.
+  // Returns the live descriptor, or nullopt for a generation without deletes.
+  static std::optional<FileDescriptor> splitFiles(const api::SegmentInfo& segment,
+                                                  std::vector<FileDescriptor>& baseFiles);
+
   // Opens the file of generation `liveGen`, whose manifest records `size`
-  // bytes (zero when unknown) and `numLive` live rows; a file of another size
-  // is corrupt. Null when the file is missing and missingFileOK is set, so
-  // the caller can reload the manifest.
+  // bytes and `numLive` live rows. A size mismatch is corruption. Null when
+  // the file is missing and missingFileOK is set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentLive> open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
                                            bool missingFileOK, bool expectSynced);
@@ -501,6 +516,8 @@ private:
     std::vector<Bundle> bundles;
     std::vector<std::shared_ptr<AuxReader>> auxReadersList;
     uint64_t coreGeneration = 0;
+    std::atomic<uint8_t> readFlags = 0; // Only LIVE_ADVICE_PENDING can change after publication.
+    std::vector<int32_t> liveAdviceOrds; // Eligible root ordinals in view order.
     // Commit time of the publication that produced this physical state. A
     // later publication that reuses the core (a schema-only one) keeps it.
     uint64_t commitTime = 0;
@@ -519,7 +536,7 @@ private:
       CatalogRange catalog;
       int32_t maxDoc;
       std::vector<FileDescriptor> files;
-      std::vector<FileDescriptor> liveDocs;
+      std::optional<FileDescriptor> liveDocs;
       std::vector<std::vector<FileDescriptor>> overlays;
       bool operator==(const SegmentFiles&) const = default;
     };
@@ -647,6 +664,12 @@ public:
   uint64_t coreGen() const noexcept {
     return snapshot->core->coreGeneration;
   }
+  enum ReadFlags : uint8_t { BASE = 1, LIVE_ADVICE_PENDING = 2 };
+  uint8_t readFlags() const noexcept {
+    return snapshot->core->readFlags.load(std::memory_order_relaxed);
+  }
+  bool hasCachedBaseImages() const noexcept { return readFlags() & BASE; }
+  void adviseSmallLiveDocs() const noexcept;
 
   // Validate this schema's type against the field's persisted segment types
   // on access. Unused fields never prevent opening or using a reader.

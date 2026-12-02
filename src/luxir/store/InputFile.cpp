@@ -26,11 +26,6 @@ InputFile::InputFile(std::shared_ptr<cache::CacheCore> core, std::shared_ptr<Rea
   pinImage = cache::pinFile(*imageState);
 }
 
-uint64_t InputFile::imageSize() const {
-  if (!directImage && !imageCore) throw std::logic_error("InputFile has no image");
-  return imageBytes;
-}
-
 void InputFile::copyImage(const InputFile& file) {
   if (directImage || imageCore) throw std::logic_error("cannot replace an InputFile image");
   file.imageSize();

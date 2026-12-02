@@ -712,15 +712,22 @@ ReadView pinTermPart(ReadScope& scope, SegmentCore& core, field_parts::Slice sli
   return slice.bytes ? scope.pin(core.part(slice, kind).whole()) : ReadView();
 }
 
+bool probeBlock(TermsEnum& terms, int32_t ordinal, ReadView block, std::string_view key) {
+  terms.bindBlock(terms.blockPart(ordinal), block);
+  bool found = false;
+  terms.probeSortedBlock(1, [&](size_t) { return key; }, [&](size_t, bool hit) { found = hit; });
+  return found;
+}
+
 void expectStagedTerm(SegmentCore& core, TermsEnum& whole, TermsEnum& exact,
                       ReadScope& scope, std::string_view term) {
-  auto part = exact.seekPart(term);
-  ASSERT_TRUE(part);
-  auto block = pinTermPart(scope, core, part->slice, PartKind::TERM_BLOCKS);
-  ASSERT_EQ(whole.seek(term), exact.bindBlock(part->ordinal, block, term));
+  auto part = exact.blockPart(exact.routeBlock(term));
+  auto block = pinTermPart(scope, core, part.slice, PartKind::TERM_BLOCKS);
+  ASSERT_EQ(whole.seek(term), probeBlock(exact, part.ordinal, block, term));
   ASSERT_EQ(term, (std::string_view) exact.term());
   auto expected = whole.postingsState();
-  auto facts = exact.postingsFacts();
+  TermsEnum::PostingsFacts facts;
+  exact.postingsFacts(facts);
   EXPECT_EQ(expected.termOrdinal, facts.state.termOrdinal);
   EXPECT_EQ(expected.docFreq, facts.state.docFreq);
   EXPECT_EQ(expected.totalTermFreq, facts.state.totalTermFreq);
@@ -751,13 +758,17 @@ void expectStagedTerm(SegmentCore& core, TermsEnum& whole, TermsEnum& exact,
   });
   EXPECT_EQ((size_t)(facts.docs.bytes != 0) + (facts.positions.bytes != 0), asks);
   exact.discardBlock();
-  auto bound = facts.bindPostings(true, true, docs, positions);
+  auto docsOnly = facts;
+  docsOnly.bindDocs(docs);
+  facts.bindDocs(docs);
+  facts.bindPositions(positions);
+  auto bound = facts.state;
   EXPECT_EQ(0, bound.docsStart);
   EXPECT_EQ((int64_t) facts.docs.bytes, bound.docsEnd);
   EXPECT_EQ(0, bound.posStart);
-  auto docsOnly = facts.bindPostings(true, false, docs);
-  EXPECT_EQ(nullptr, docsOnly.posIS.ptr());
-  DocsFreqEnum a(expected), b(docsOnly);
+  auto docsOnlyState = docsOnly.state;
+  EXPECT_EQ(nullptr, docsOnlyState.posIS.ptr());
+  DocsFreqEnum a(expected), b(docsOnlyState);
   for (;;) {
     int32_t doc = a.nextDoc();
     ASSERT_EQ(doc, b.nextDoc());
@@ -813,6 +824,22 @@ TEST_F(TermsDictTest, StagedExactMatchesWholeAcrossBlocksAndPartialRuns) {
       exact.routingParts([&](auto part, auto kind) { routing[index++] = pinTermPart(scope, *core, part, kind); });
       ASSERT_EQ(2u, index);
       exact.bindRouting(routing[0], routing[1]);
+      if (blockTerms == 7) {
+        auto table = field.termBlockOffsets();
+        auto dictionary = field.terms()->dictionaryBlocks();
+        for (auto [ord, expectedBlock, literal] : {std::tuple(6, 0, "s006"), std::tuple(7, 1, "s007"),
+                                                  std::tuple(13, 1, "s013"), std::tuple(14, 2, "s014")}) {
+          auto block = exact.blockForOrd(ord);
+          ASSERT_EQ(expectedBlock, block.ordinal);
+          auto bit = exact.offsetBit(block.ordinal);
+          auto [offsetStart, offsetBytes] = exact.offsetWindow(block.ordinal, bit);
+          auto offsets = pinTermPart(scope, *core, table.subSlice(offsetStart, offsetBytes), PartKind::TERM_OFFSETS);
+          auto [start, bytes] = exact.blockExtent(block.ordinal, offsets.data(), bit % 8);
+          exact.bindBlock(block, pinTermPart(scope, *core, dictionary.subSlice(start, bytes), PartKind::TERM_BLOCKS));
+          ASSERT_TRUE(exact.seekOrdInBoundBlock(ord));
+          EXPECT_EQ(literal, (std::string_view)exact.term());
+        }
+      }
       for (const auto& term : terms) {
         SCOPED_TRACE(term.name);
         expectStagedTerm(*core, whole, exact, scope, term.name);
@@ -821,10 +848,9 @@ TEST_F(TermsDictTest, StagedExactMatchesWholeAcrossBlocksAndPartialRuns) {
         expectStagedTerm(*core, whole, exact, scope, terms[index].name);
       }
       for (auto miss : {"", "s000!", "s066!", "zzz"}) {
-        auto part = exact.seekPart(miss);
-        ASSERT_TRUE(part);
-        auto block = pinTermPart(scope, *core, part->slice, PartKind::TERM_BLOCKS);
-        EXPECT_FALSE(exact.bindBlock(part->ordinal, block, miss));
+        auto part = exact.blockPart(exact.routeBlock(miss));
+        auto block = pinTermPart(scope, *core, part.slice, PartKind::TERM_BLOCKS);
+        EXPECT_FALSE(probeBlock(exact, part.ordinal, block, miss));
         EXPECT_FALSE(whole.seek(miss));
       }
     }
@@ -844,9 +870,8 @@ TEST_F(TermsDictTest, StagedExactWithZeroWidthOffsetsAndPulsedPositions) {
     TermsEnum whole(pool, core->rootReader(), field);
     TermsEnum exact(pool, core->rootReader(), field, TermsEnum::Exact{});
     exact.bindRouting({}, pinTermPart(scope, *core, field.termTrie(), PartKind::TERM_TRIE));
-    auto part = exact.seekPart("single");
-    ASSERT_TRUE(part);
-    EXPECT_EQ(field.terms()->dictionaryBlocks(), part->slice);
+    auto part = exact.blockPart(exact.routeBlock("single"));
+    EXPECT_EQ(field.terms()->dictionaryBlocks(), part.slice);
     expectStagedTerm(*core, whole, exact, scope, "single");
   }
 }
@@ -875,14 +900,14 @@ TEST_F(TermsDictTest, StagedDescriptorsAndDecodingNeverAskStorage) {
   auto trie = pinTermPart(scope, *core, parts[1].slice, parts[1].kind);
   checks = counters->totalChecks();
   exact.bindRouting(offsets, trie);
-  auto part = exact.seekPart("alpha");
+  auto part = exact.blockPart(exact.routeBlock("alpha"));
   EXPECT_EQ(checks, counters->totalChecks());
-  ASSERT_TRUE(part);
-  auto block = pinTermPart(scope, *core, part->slice, PartKind::TERM_BLOCKS);
+  auto block = pinTermPart(scope, *core, part.slice, PartKind::TERM_BLOCKS);
   checks = counters->totalChecks();
   auto sourceReads = counters->sourceReads();
-  ASSERT_TRUE(exact.bindBlock(part->ordinal, block, "alpha"));
-  auto facts = exact.postingsFacts();
+  ASSERT_TRUE(probeBlock(exact, part.ordinal, block, "alpha"));
+  TermsEnum::PostingsFacts facts;
+  exact.postingsFacts(facts);
   facts.postingsParts(true, true, [&](auto, auto) {});
   exact.discardBlock();
   EXPECT_EQ(checks, counters->totalChecks());
@@ -891,7 +916,9 @@ TEST_F(TermsDictTest, StagedDescriptorsAndDecodingNeverAskStorage) {
   auto positions = pinTermPart(scope, *core, facts.positions, PartKind::POSITIONS);
   checks = counters->totalChecks();
   sourceReads = counters->sourceReads();
-  auto bound = facts.bindPostings(true, true, docs, positions);
+  facts.bindDocs(docs);
+  facts.bindPositions(positions);
+  auto bound = facts.state;
   DocsPosEnum docEnum(bound);
   PosEnum posEnum(docEnum);
   EXPECT_EQ(2, iterateStats(docEnum, &posEnum).df);
@@ -908,26 +935,26 @@ TEST_F(TermsDictTest, StagedBindingsRejectMalformedExtents) {
   buildRawField(dir, pool, FieldType::INDEX_DOCS_FREQS_POSITIONS, terms, core);
   auto& field = *core->rootReader().fieldInfo("f");
   TermsEnum exact(pool, core->rootReader(), field, TermsEnum::Exact{});
-  EXPECT_THROW(exact.seekPart("t000"), std::logic_error);
+  EXPECT_THROW(exact.routeBlock("t000"), std::logic_error);
   auto offsets = core->slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
   auto trie = core->slice(field.termTrie(), PartKind::TERM_TRIE);
   EXPECT_THROW(exact.bindRouting(offsets.first(offsets.size() - 1), trie), std::out_of_range);
   EXPECT_THROW(exact.bindRouting(offsets, trie.first(trie.size() - 1)), std::out_of_range);
   exact.bindRouting(offsets, trie);
-  auto part = exact.seekPart("t000");
-  ASSERT_TRUE(part);
-  auto block = core->slice(part->slice, PartKind::TERM_BLOCKS);
-  EXPECT_THROW(exact.bindBlock(-1, block, "t000"), std::out_of_range);
-  EXPECT_THROW(exact.bindBlock(exact.numBlocks(), block, "t000"), std::out_of_range);
-  EXPECT_THROW(exact.bindBlock(part->ordinal, block.first(block.size() - 1), "t000"), std::out_of_range);
-  ASSERT_TRUE(exact.bindBlock(part->ordinal, block, "t000"));
-  auto facts = exact.postingsFacts();
-  EXPECT_THROW(facts.bindPostings(true, false), std::out_of_range);
-  EXPECT_THROW(facts.bindPostings(false, true), std::out_of_range);
+  auto part = exact.blockPart(exact.routeBlock("t000"));
+  auto block = core->slice(part.slice, PartKind::TERM_BLOCKS);
+  EXPECT_THROW(exact.bindBlock({-1, part.slice}, block), std::out_of_range);
+  EXPECT_THROW(exact.bindBlock({exact.numBlocks(), part.slice}, block), std::out_of_range);
+  EXPECT_THROW(exact.bindBlock(part, block.first(block.size() - 1)), std::out_of_range);
+  ASSERT_TRUE(probeBlock(exact, part.ordinal, block, "t000"));
+  TermsEnum::PostingsFacts facts;
+  exact.postingsFacts(facts);
+  EXPECT_THROW(facts.bindDocs(), std::out_of_range);
+  EXPECT_THROW(facts.bindPositions(), std::out_of_range);
   auto docs = core->slice(facts.docs, PartKind::DOCS);
-  EXPECT_THROW(facts.bindPostings(false, false, docs), std::out_of_range);
+  EXPECT_THROW(facts.bindDocs(docs.first(0)), std::out_of_range);
   facts.docs.bytes = UINT64_MAX;
-  EXPECT_THROW(facts.bindPostings(false, false), std::out_of_range);
+  EXPECT_THROW(facts.bindDocs(), std::out_of_range);
 
   auto bits = field_parts::Terms::blockOffsetWidth(field.terms()->dictionaryBytes, exact.numBlocks());
   std::vector<char> badOffsets;
@@ -936,7 +963,7 @@ TEST_F(TermsDictTest, StagedBindingsRejectMalformedExtents) {
   packed.append(LinearPack::mask64(bits));
   packed.finish();
   exact.bindRouting({badOffsets.data(), offsets.size()}, trie);
-  EXPECT_THROW(exact.seekPart("t000"), std::out_of_range);
+  EXPECT_THROW(exact.blockPart(exact.routeBlock("t000")), SegmentCorruptError);
   exact.bindRouting(offsets, trie);
 
   RAMDir smallDir;
@@ -958,8 +985,9 @@ TEST_F(TermsDictTest, StagedBindingsRejectMalformedExtents) {
     ASSERT_EQ(0u, input.readVlong());
     ASSERT_LT(positions ? smallField.terms()->runs[0].positions.bytes : smallField.terms()->runs[0].docs.bytes, 127u);
     bytes[(size_t) base] = 127;
-    ASSERT_TRUE(small.bindBlock(0, {bytes.data(), smallBlock.size()}, "term"));
-    EXPECT_THROW(small.postingsFacts(), std::out_of_range);
+    ASSERT_TRUE(probeBlock(small, 0, {bytes.data(), smallBlock.size()}, "term"));
+    TermsEnum::PostingsFacts badFacts;
+    EXPECT_THROW(small.postingsFacts(badFacts), SegmentCorruptError);
   }
 
 }

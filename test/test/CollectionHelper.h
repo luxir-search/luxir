@@ -12,6 +12,8 @@
 #include "luxir/api/build.h"
 #include "luxir/api/padded_input.h"
 #include "LocalReq.h"
+#include <functional>
+#include <future>
 #include <initializer_list>
 #include <memory_resource>
 
@@ -327,42 +329,50 @@ public:
 
   void index(std::vector<Doc>&& docs, std::function<void(const IndexResult& result)>&& callback,
              UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT, bool overwrite = false) {
-    auto writer = collection().getShard()->getIndexWriter();
+    runAsync([&](UpdateBuilder& builder) {
+      for (const auto& doc : docs) builder.add(doc);
+      if (commitType != UpdateMessage::NO_COMMIT) builder.commit();
+      builder.overwrite(overwrite);
+    }, std::move(callback));
+  }
 
-    // Builds (and owns) the concrete request + its arena BEFORE the ProtoUpdateMessage base
-    // ctor runs (it reads req->commit), so the builder is a base-from-member holder.
+  // The message owns the request until completion, even if the caller times out.
+  std::future<IndexResult> submitAsync(std::function_ref<void(UpdateBuilder&)> build) {
+    std::promise<IndexResult> done;
+    auto future = done.get_future();
+    runAsync(build, [done = std::move(done)](IndexResult&& result) mutable { done.set_value(std::move(result)); });
+    return future;
+  }
+
+private:
+  void runAsync(std::function_ref<void(UpdateBuilder&)> build, std::move_only_function<void(IndexResult&&)> callback) {
+    // ProtoUpdateMessage reads the completed request in its constructor.
     struct ReqHolder {
       UpdateBuilder builder;
-      ReqHolder(std::span<const Doc> docs, bool commit, bool overwrite) {
-        for (const auto& doc : docs) builder.add(doc);
-        if (commit) builder.commit();
-        builder.overwrite(overwrite);
-      }
+      explicit ReqHolder(std::function_ref<void(UpdateBuilder&)> build) { build(builder); }
     };
 
     class ProtoUpdateMessageWithCallback : ReqHolder, public ProtoUpdateMessage {
     public:
-      std::function<void(const IndexResult& result)> callback;
-      ProtoUpdateMessageWithCallback(std::span<const Doc> docs, bool commit, bool overwrite,
-                                     std::function<void(const IndexResult& result)> cb)
-        : ReqHolder(docs, commit, overwrite),
-          ProtoUpdateMessage(&this->builder.finish()), callback(std::move(cb)) {}
+      std::move_only_function<void(IndexResult&&)> callback;
+      ProtoUpdateMessageWithCallback(std::function_ref<void(UpdateBuilder&)> build, std::move_only_function<void(IndexResult&&)> cb)
+        : ReqHolder(build), ProtoUpdateMessage(&this->builder.finish()), callback(std::move(cb)) {}
       void done(IndexWriter& iw) override {
         unused(iw);
+        std::unique_ptr<ProtoUpdateMessageWithCallback> self(this);
         IndexResult result;
         fillResult(*this, result);
-        callback(result);
-        delete this;  // frees the owned builder (and thus the request arena) after done()
+        callback(std::move(result));
       }
     };
 
-    auto* msg = new ProtoUpdateMessageWithCallback(docs, commitType != UpdateMessage::NO_COMMIT,
-                                                   overwrite, std::move(callback));
-    bool ok = writer->submitUpdate(msg);
-    assert(ok);
-    unused(ok);
+    auto writer = getIndexWriter();
+    auto msg = std::make_unique<ProtoUpdateMessageWithCallback>(build, std::move(callback));
+    if (!writer->submitUpdate(msg.get())) throw std::runtime_error("Update submission rejected");
+    msg.release();
   }
 
+public:
   void clear() {
     LuxirTest::resetCollectionData(*node_, collection());
     if (!LuxirTest::isDefaultSchema(collection().getSchema())) {

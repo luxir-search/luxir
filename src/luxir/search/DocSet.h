@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -582,6 +583,43 @@ public:
       return;
     }
     arr.intersect(docs, std::forward<F>(callback));
+  }
+};
+
+// Copy bounded batches of ordered candidates from an array domain.
+class ArrayDocSetCursor {
+  size_t next = 0;
+
+public:
+  int32_t take(const ArrDocSet& filter, int32_t min, int32_t max,
+               std::span<int32_t> outDocs, int32_t& end,
+               int32_t maxWidth = std::numeric_limits<int32_t>::max()) {
+    auto docs = filter.docs();
+    assert(!outDocs.empty() && maxWidth > 0);
+    end = max;
+    // The index is only a hint. The current array may have different docs
+    // even when its storage and size are the same as the previous array's.
+    if (next > docs.size() || (next != 0 && docs[next - 1] >= min)) next = 0;
+    if (next == docs.size()) return 0;
+
+    const int32_t* limit = docs.data() + docs.size();
+    const int32_t* first = screaming::gallopLowerBound(docs.data() + next, limit, min);
+    if (first == limit || *first >= max) {
+      next = (size_t) (first - docs.data());
+      return 0;
+    }
+    end = *first + std::min(maxWidth, max - *first);
+    const int32_t* cap = first + std::min(outDocs.size(), (size_t) (limit - first));
+    const int32_t* after = screaming::gallopLowerBound(first, cap, end);
+    // A full batch with more candidates below max resumes after the last
+    // copied candidate, regardless of how far the scorer seeks.
+    if (after == cap && after != limit && *after < end) {
+      end = after[-1] + 1;
+    }
+    next = (size_t) (after - docs.data());
+    size_t count = (size_t) (after - first);
+    std::copy_n(first, count, outDocs.begin());
+    return (int32_t) count;
   }
 };
 

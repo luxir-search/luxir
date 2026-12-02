@@ -20,6 +20,7 @@ public:
   std::atomic<uint64_t> pins = 0, rounds = 0, ledgers = 0;
   std::mutex mutex;
   std::function<void(std::span<const cache::CacheRead>)> observe;
+  std::function<void(std::span<const cache::CacheRead>)> advice;
 };
 
 namespace {
@@ -75,6 +76,7 @@ public:
       ++observer->rounds;
       std::lock_guard lock(observer->mutex);
       if (observer->observe) observer->observe(required);
+      if (observer->advice && !advisory.empty()) observer->advice(advisory);
     } catch (...) {
       auto error = std::current_exception();
       for (size_t i = 0; i < required.size(); ++i) done(i, {}, error);
@@ -87,13 +89,14 @@ public:
 };
 }
 
-StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes)
+StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAmplification)
     : allocations(std::make_shared<StrictAllocations>()), observer(std::make_shared<StrictReadObserver>()) {
   constexpr uint64_t budget = 256ULL << 20;
   if (productionEngine) {
     cache::CacheOptions options;
     options.headroom = false; // This oracle exercises exact pin entitlement and forced reclamation.
     options.chunkBytes = chunkBytes;
+    options.mergeAmplification = mergeAmplification;
     options.capacityBytes = budget;
     options.reclaimReserveBytes = 0;
     core = std::make_shared<cache::RangeCache>(options, allocations);
@@ -119,6 +122,11 @@ uint64_t StrictStorageCounters::discardUnpinned() {
 void StrictStorageCounters::observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe) {
   std::lock_guard lock(observer->mutex);
   observer->observe = std::move(observe);
+}
+
+void StrictStorageCounters::observeAdvice(std::function<void(std::span<const cache::CacheRead>)> observe) {
+  std::lock_guard lock(observer->mutex);
+  observer->advice = std::move(observe);
 }
 
 StrictStorageCounters::FileStats StrictStorageCounters::fileStats(std::string_view name) const {

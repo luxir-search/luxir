@@ -1808,11 +1808,11 @@ TEST_F(IndexWriterTest, testMissingFiles) {
 
   // Test missingFileOK = false (should throw on missing files)
   EXPECT_THROW({
-      auto liveDocs1 = LiveDocs::create(testDir, 999, 1, 1, 1, 10, false);  // non-existent segment
+      auto liveDocs1 = LiveDocs::create(testDir, 999, 1, 1, 1, 10, 9, 32, false);  // non-existent segment
   }, std::filesystem::filesystem_error);
 
   // Test missingFileOK = true (should return nullptr on missing files)
-  auto liveDocs2 = LiveDocs::create(testDir, 999, 1, 1, 1, 10, true);
+  auto liveDocs2 = LiveDocs::create(testDir, 999, 1, 1, 1, 10, 9, 32, true);
   EXPECT_EQ(liveDocs2, nullptr);
 }
 
@@ -2796,6 +2796,37 @@ TEST_F(IndexWriterTest, liveDocsCreationFailureRetainsDeletesForRetry) {
   helper.commit();
   EXPECT_EQ(1, iw->snapshots.readers.getReader()->liveDocs());
   expectValidInventory(iw->dir, *readDurableIndexInfo(iw->dir));
+}
+
+TEST_F(IndexWriterTest, failedLiveDocsInstallRetriesTheSameGeneration) {
+  using namespace luxir::test;
+  LuxirNode node;
+  holdDeletePasses(node);
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
+  {
+    Signal::listen("liveDocsInstall", [](void*, void*, void*) -> void* {
+      throw std::runtime_error("injected live docs install failure");
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("liveDocsInstall"); });
+    ExpectLog quiet("injected live docs install failure");
+    auto result = helper.deleteById("b", UpdateMessage::COMMIT);
+    ASSERT_FALSE(result.success);
+    EXPECT_NE(std::string::npos, result.error_message.find("injected live docs install failure"));
+  }
+  auto writer = helper.getIndexWriter();
+  ASSERT_EQ(1u, writer->segInfos.size());
+  const auto& seg = *writer->segInfos.begin()->second;
+  EXPECT_EQ(1u, seg.liveGen);
+  EXPECT_EQ(2, seg.liveDocs);
+  EXPECT_TRUE(seg.unsyncedFiles.empty());
+  CollectionHelper::UpdateBuilder retry;
+  ASSERT_TRUE(helper.submit(retry.commit()).success);
+  auto after = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(1u, after->segments.size());
+  EXPECT_EQ(2u, after->segments[0].live_gen);
+  EXPECT_EQ(1, writer->snapshots.readers.getReader()->liveDocs());
 }
 
 TEST_F(IndexWriterTest, liveDocsCreationFailureAbortsFlush) {

@@ -1563,6 +1563,21 @@ public:
     return docid;
   }
 
+  // Block consumption leaves docid on the last consumed posting. Scalar
+  // next/advance clear this state when they position on a new posting.
+  bool currentDocConsumed() const {
+    return blockMode;
+  }
+
+  // A scorer may prove that no remaining posting can compete. Publish END
+  // without decoding the discarded suffix. Only reset can reopen the cursor.
+  void discardRemaining() {
+    assert(!positionTrackingEnabled && !docBlockResident);
+    clearScoredProbe();
+    blockMode = false;
+    docid = PostingsReader::END;
+  }
+
   /// number of times the term appears in the current document
   int64_t cumulativeTermFreqForTests() const {
     return cumulativeTermFreq;
