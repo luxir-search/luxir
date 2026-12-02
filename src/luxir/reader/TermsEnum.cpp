@@ -33,18 +33,35 @@ void TermsEnum::bindRouting(ReadView offsets, ReadView trie) {
   trieBase = trie.data();
 }
 
-TermsEnum::BlockPart TermsEnum::blockPart(int32_t blockOrdinal) const {
+const field_parts::TermRun* TermsEnum::checkedRunForOrd(int32_t targetOrd) const {
+  if (targetOrd < 0 || targetOrd >= totals.numTerms) {
+    throw SegmentCorruptError("column ordinal exceeds its dictionary");
+  }
+  return runForOrd(targetOrd, run);
+}
+
+void TermsEnum::invalidBlockOffsets() {
+  throw SegmentCorruptError("invalid term block offsets");
+}
+
+void TermsEnum::checkBlockOrdinal(int32_t blockOrdinal) const {
   if (!termData || blockOrdinal < 0 || blockOrdinal >= numTermBlocks) {
     throw std::out_of_range("term block ordinal exceeds its dictionary");
   }
+}
+
+TermsEnum::BlockPart TermsEnum::checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const {
+  checkBlockExtent(blockOrdinal, start, end);
+  return {blockOrdinal, termData->dictionaryBlocks().subSlice(start, end - start)};
+}
+
+TermsEnum::BlockPart TermsEnum::blockPart(int32_t blockOrdinal) const {
+  checkBlockOrdinal(blockOrdinal);
   if (blockOffsetBits && !blockOffsets) throw std::logic_error("term offsets are not bound");
   uint64_t start = (uint64_t) blockOffset(blockOrdinal);
   uint64_t end = blockOrdinal + 1 < numTermBlocks
       ? (uint64_t) blockOffset(blockOrdinal + 1) : termData->dictionaryBytes;
-  if (start >= end || end > termData->dictionaryBytes) {
-    throw SegmentCorruptError("invalid term block offsets");
-  }
-  return {blockOrdinal, termData->dictionaryBlocks().subSlice(start, end - start)};
+  return checkedBlockPart(blockOrdinal, start, end);
 }
 
 int32_t TermsEnum::routeBlock(std::string_view target) const {
@@ -73,10 +90,10 @@ void TermsEnum::postingsFacts(PostingsFacts& result) {
     positions = runExtent(run->positions, locOfPositionsForTermBlock,
         posOffsets[(size_t) ordInBlock], posOffsets[(size_t) ordInBlock + 1]);
   }
+  // Publish all three only after the capture succeeds.
+  result.state = capturePostings<false>();
   result.docs = docs;
   result.positions = positions;
-  result.state = {};
-  capturePostings<false>(result.state);
 }
 
 void TermsEnum::PostingsFacts::bindDocs(ReadView view) {

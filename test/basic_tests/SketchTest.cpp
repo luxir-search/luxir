@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -289,6 +291,84 @@ TEST(TDigest, FiniteExtremesDoNotOverflowInterpolation) {
   }
   EXPECT_DOUBLE_EQ(-extreme, compressed.quantile(0));
   EXPECT_DOUBLE_EQ(extreme, compressed.quantile(1));
+}
+
+TEST(TDigest, RadixSortMatchesStdSort) {
+  const struct {
+    const char* name;
+    double (*value)(size_t i, uint64_t bits);
+  } inputs[] = {
+      {"mixed signs", [](size_t, uint64_t bits) {
+        double x = std::bit_cast<double>(bits);
+        return std::isfinite(x) ? x + 0.0 : 0.0;
+      }},
+      {"one varying byte", [](size_t, uint64_t bits) {
+        return std::bit_cast<double>(0x3ff0000000000000ULL | ((bits & 0xff) << 24));
+      }},
+      {"integers", [](size_t, uint64_t bits) { return (double)(bits % 31) - 15.0; }},
+      {"negative", [](size_t, uint64_t bits) { return -1.0 / (double)(1 + bits % 1024); }},
+      {"ascending", [](size_t i, uint64_t) { return (double)i; }},
+      {"descending", [](size_t i, uint64_t) { return -(double)(i + 1); }},
+  };
+  std::mt19937_64 rng(3);
+  const size_t cutoff = luxir::TDIGEST_MIN_RADIX;
+  for (size_t n : {cutoff - 1, cutoff, cutoff + 1, size_t{5000}}) {
+    for (const auto& input : inputs) {
+      std::vector<double> values(n);
+      for (size_t i = 0; i < n; i++) values[i] = input.value(i, rng());
+      auto expected = values;
+      std::sort(expected.begin(), expected.end());
+      luxir::sortFiniteDoubles(values);
+      EXPECT_EQ(0, std::memcmp(expected.data(), values.data(), n * sizeof(double)))
+          << input.name << " n=" << n;
+    }
+  }
+}
+
+TEST(TDigest, ExactWindowEndsAt500) {
+  TDigest digest;
+  for (int i = 0; i < 499; i++) digest.add(i);
+  EXPECT_TRUE(digest.exact());
+  digest.add(499);
+  EXPECT_FALSE(digest.exact());
+}
+
+TEST(TDigest, MergeCombinesCachedAndPendingExtrema) {
+  for (int prefix : {2, 500}) {
+    std::vector<double> raw(prefix);
+    std::iota(raw.begin(), raw.end(), 0.0);
+    // With a compressed source the maximum is already folded in and the
+    // minimum is still pending.
+    raw[1] = 2000.0;
+    raw.insert(raw.end(), {1000.0, -10.0});
+    TDigest source;
+    for (double x : raw) source.add(x);
+    ASSERT_EQ(prefix < 500, source.exact());
+    auto expected = std::ranges::minmax(raw);
+    for (bool emptyTarget : {true, false}) {
+      TDigest target;
+      if (!emptyTarget) target.add(raw.front());
+      target.merge(source);
+      target.finish();
+      EXPECT_EQ(expected.min, target.quantile(0));
+      EXPECT_EQ(expected.max, target.quantile(1));
+    }
+  }
+}
+
+TEST(TDigest, ExactExtremaAfterAppendAndRepeatedFinish) {
+  TDigest digest;
+  std::vector<double> raw{3.0, -2.0};
+  for (double x : raw) digest.add(x);
+  digest.finish();
+  raw.push_back(8.0);
+  digest.add(raw.back());
+  auto expected = std::ranges::minmax(raw);
+  for (int i = 0; i < 2; i++) {
+    digest.finish();
+    EXPECT_EQ(expected.min, digest.quantile(0));
+    EXPECT_EQ(expected.max, digest.quantile(1));
+  }
 }
 
 } // namespace

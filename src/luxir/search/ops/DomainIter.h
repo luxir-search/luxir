@@ -8,6 +8,7 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/OrdMap.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/luxir_util.h"
 #include <optional>
@@ -237,9 +238,8 @@ void withIntColIteratorType(const DocSet* domain, Visit&& visit) {
   else visit.template operator()<IntColReader::Iterator>();
 }
 
-// The single place that knows how to walk a facet/stats domain over an int
-// column: domain type (array / bitset / null=all-docs) x single-vs-multi-valued
-// x dense-vs-sparse column iterator.
+// Walk an int column for callers that need the doc for each value. Values-only
+// callers can use forEachIntColBatch to consume a batch at a time.
 //
 // callback(int32_t docid, int64_t value) is invoked once per value of each
 // in-domain doc that has the field.  In-domain docs with no value bump
@@ -362,27 +362,15 @@ struct IntZoneRun {
   std::span<const int32_t> docs;  // ARRAY: the domain docs in [begin, end)
 };
 
-// Walk an int column zone by zone: visitor.zone(min, max) classifies each
-// block zone, and each leaf zone of a block it answers VALUES for. A WHOLE
-// zone reaches visitor.run(IntZoneRun) with its in-domain count and no decode;
-// a VALUES leaf decodes and calls visitor.value(rank, value) per in-domain
-// value. In-domain docs without a value bump missing_num.
-//
-// A domain needs value ranks to be docs, and so does a visitor that collects
-// docs (V::needsDocs()), so either needs a leafBounded() column; otherwise this
-// returns false having visited nothing and the caller walks docs
-// (forEachIntColValue). Bitset domains decode a 128-value frame only when the
-// frame has domain docs, array domains decode by point.
-template <class V>
-bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
-                       int64_t& missing_num, V& visitor) {
+// Visit a rank domain through the column index. openValues() supplies the
+// payload on demand. A visitor may fold a fully covered leaf from metadata;
+// returning false from coveredLeaf falls through to the ordinary frame walk.
+template <class Open, class V>
+void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
+                     Open&& openValues, V& visitor) {
   constexpr int64_t BLOCK = NumColumnFormat::BLOCK_SIZE;
   constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
   constexpr int64_t FRAME = NumColumnFormat::BULK_SIZE;
-  if ((domain != nullptr || V::needsDocs()) && !col.leafBounded()) return false;
-  // A dense column has a value for every doc, so only a null domain (any
-  // shape) can see docs without one.
-  if (domain == nullptr) missing_num += maxDoc - col.docsWithField();
 
   using Kind = IntZoneRun::Kind;
   Kind kind = domain == nullptr ? Kind::ALL
@@ -404,9 +392,8 @@ bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
     return w;
   };
   int64_t frame[FRAME];
-  IntColReader::SparseValues points(col);
 
-  auto visitZone = [&](int64_t begin, int64_t end, IntZoneVerdict verdict) {
+  auto visitZone = [&](int64_t begin, int64_t end, IntZoneVerdict verdict, bool leaf) {
     const int32_t* arrBegin = arrNext;
     if (kind == Kind::ARRAY) {
       arrNext = screaming::gallopLowerBound(arrNext, arrEnd, (int32_t)end);
@@ -428,9 +415,26 @@ bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
       if (run.count > 0) visitor.run(run);
       return;
     }
+    if constexpr (requires { visitor.coveredLeaf(begin, end); }) {
+      if (leaf) {
+        bool covered = kind != Kind::ARRAY || arrNext - arrBegin == end - begin;
+        if (kind == Kind::BITS) {
+          for (int64_t w = begin / 64; w * 64 < end; w++) {
+            uint64_t mask = ~uint64_t{0} >> std::max<int64_t>(0, (w + 1) * 64 - end);
+            if ((words[w] & mask) != mask) {
+              covered = false;
+              break;
+            }
+          }
+        }
+        if (covered && visitor.coveredLeaf(begin, end)) return;
+      }
+    }
     if (kind == Kind::ARRAY) {
+      if (arrBegin == arrNext) return;
+      const NumColumn& values = openValues();
       for (const int32_t* p = arrBegin; p != arrNext; p++) {
-        visitor.value((int64_t)*p, points.valueAt(*p));
+        visitor.value((int64_t)*p, values.valueAt(*p));
       }
       return;
     }
@@ -444,8 +448,16 @@ bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
       }
       uint32_t count;
       [[maybe_unused]] int64_t decoded =
-          col.decodeValueSubBlock(start, frame, count);
+          openValues().decodeFrame(start, frame, count);
       assert(decoded == start);
+      if constexpr (requires { visitor.frame(start, std::span<const int64_t>()); }) {
+        // A frame wholly in the domain goes to the visitor at once.
+        if (kind == Kind::ALL
+            || std::popcount(lowWord) + std::popcount(highWord) == (int)count) {
+          visitor.frame(start, std::span<const int64_t>(frame, count));
+          continue;
+        }
+      }
       if (kind == Kind::ALL) {
         for (uint32_t i = 0; i < count; i++) visitor.value(start + i, frame[i]);
         continue;
@@ -461,26 +473,103 @@ bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
     }
   };
 
-  int64_t numValues = col.numValues();
-  const auto& leaves = col.leafMeta();
-  for (int64_t block = 0; block < col.numBlocks(); block++) {
+  int64_t numValues = leaves.numValues();
+  for (int64_t block = 0; block < NumColumnFormat::blockCount(numValues); block++) {
     int64_t begin = block * BLOCK;
     int64_t end = std::min(begin + BLOCK, numValues);
     // An array domain with no doc in the block skips it unread.
-    if (kind == Kind::ARRAY && (arrNext == arrEnd || *arrNext >= end)) continue;
-    NumBlockZone zone = col.blockZone(block);
+    if (kind == Kind::ARRAY) {
+      if (arrNext == arrEnd) break;
+      if (*arrNext >= end) {
+        block = *arrNext / BLOCK - 1;
+        continue;
+      }
+    }
+    NumBlockZone zone = leaves.blockZone(block);
     IntZoneVerdict verdict = visitor.zone(zone.min, zone.max);
     if (verdict != IntZoneVerdict::VALUES) {
-      visitZone(begin, end, verdict);
+      visitZone(begin, end, verdict, false);
       continue;
     }
     for (int64_t leafBegin = begin; leafBegin < end; leafBegin += LEAF) {
       int64_t leafEnd = std::min(leafBegin + LEAF, end);
       NumBlockZone leaf = leaves.leafZone(leafBegin / LEAF);
-      visitZone(leafBegin, leafEnd, visitor.zone(leaf.min, leaf.max));
+      visitZone(leafBegin, leafEnd, visitor.zone(leaf.min, leaf.max), true);
     }
   }
+}
+
+// Walk an int column zone by zone: visitor.zone(min, max) classifies each
+// block zone, and each leaf zone of a block it answers VALUES for. A WHOLE
+// zone reaches visitor.run(IntZoneRun) with its in-domain count and no decode;
+// a VALUES leaf decodes and calls visitor.value(rank, value) per in-domain
+// value. In-domain docs without a value bump missing_num. A visitor that
+// defines frame(start, std::span<const int64_t>) gets each decoded frame
+// wholly in the domain through it, values from rank start, instead of one
+// value() call per value.
+//
+// A domain needs value ranks to be docs, and so does a visitor that collects
+// docs (V::needsDocs()), so either needs a leafBounded() column; otherwise this
+// returns false having visited nothing and the caller walks docs
+// (forEachIntColValue). Bitset domains decode a 128-value frame only when the
+// frame has domain docs, array domains decode by point.
+template <class V>
+bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
+                       int64_t& missing_num, V& visitor) {
+  if ((domain != nullptr || V::needsDocs()) && !col.leafBounded()) return false;
+  // A dense column has a value for every doc, so only a null domain (any
+  // shape) can see docs without one.
+  if (domain == nullptr) missing_num += maxDoc - col.docsWithField();
+
+  walkIntColZones(domain, col.leafMeta(), [&]() -> const NumColumn& { return col.valueColumn(); }, visitor);
   return true;
+}
+
+template <class Consume>
+struct IntColBatchVisitor {
+  static constexpr size_t BATCH = 1024;
+  int64_t* buffer;
+  Consume& consume;
+  size_t count = 0;
+
+  static constexpr bool needsDocs() { return false; }
+  IntZoneVerdict zone(int64_t, int64_t) { return IntZoneVerdict::VALUES; }
+  void run(const IntZoneRun&) { assert(false); }
+  void flush() {
+    consume(std::span<const int64_t>(buffer, count));
+    count = 0;
+  }
+  LUXIR_INLINE void value(int64_t, int64_t v) {
+    buffer[count++] = v;
+    if (count == BATCH) flush();
+  }
+  LUXIR_INLINE void frame(int64_t, std::span<const int64_t> values) {
+    while (!values.empty()) {
+      size_t n = std::min(values.size(), BATCH - count);
+      memcpy(buffer + count, values.data(), n * sizeof(int64_t));
+      count += n;
+      values = values.subspan(n);
+      if (count == BATCH) flush();
+    }
+  }
+};
+
+// Feed the in-domain values in doc order, in batches of 1024 followed by
+// any partial batch. A null domain walks value ranks for any column shape.
+// A bitset can select those ranks directly on a dense single-valued column.
+// Other filtered domains walk docs. Both walks count docs without a value.
+template <class Consume>
+void forEachIntColBatch(DocSet* domain, IntColReader& col, int32_t maxDoc,
+                        int64_t& missing_num, Consume&& consume) {
+  int64_t buffer[IntColBatchVisitor<Consume>::BATCH];
+  IntColBatchVisitor<Consume> visitor{buffer, consume};
+  if (disableColumnBatchWalkForTests || sparseIntColWalk(domain) ||
+      !forEachIntColZone(domain, col, maxDoc, missing_num, visitor)) {
+    forEachIntColValue(domain, col, maxDoc, missing_num, [&](int32_t doc, int64_t value) LUXIR_INLINE {
+      visitor.value(doc, value);
+    });
+  }
+  if (visitor.count != 0) visitor.flush();
 }
 
 // A domain's walk over an ord column, decoded BATCH_SIZE values at a time.

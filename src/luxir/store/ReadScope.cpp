@@ -56,6 +56,17 @@ std::optional<ReadView> ReadScope::tryPin(ReadRange range) {
   catch (...) { rethrowStorageReadError(); }
 }
 
+std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
+  auto extent = range.extent();
+  if (!extent.length()) return ReadView();
+  auto& file = range.file();
+  if (file.directImage) return file.directView(extent.offset(), extent.length());
+  try {
+    check(file, extent, range.kind());
+    return tryChecked(owner(file), file, extent, range.kind());
+  } catch (...) { rethrowStorageReadError(); }
+}
+
 ReadView ReadScope::pin(ReadRange range) {
   auto extent = range.extent();
   if (!extent.length()) return {};

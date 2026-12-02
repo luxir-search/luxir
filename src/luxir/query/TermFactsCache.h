@@ -139,6 +139,9 @@ class TermFactsCache {
   FieldInfoMap fieldInfoMap;
   RequestMemTracker* memoryTracker;
   TermReadResolver::Checkpoint checkpoint;
+  // Borrowed request slot, armed only during serial materialization.
+  TermReadBatch* batch;
+  size_t retainedBytes = 0;
 #ifndef NDEBUG
   // Thread affinity for today's single-thread planning, set at first binding.
   // Resumable planning will need serial-stage ownership instead.
@@ -146,6 +149,7 @@ class TermFactsCache {
 #endif
 
   size_t numSegments() const noexcept { return reader.segments().size(); }
+  char* allocRetained(size_t bytes, size_t alignment = 1);
 
   std::string_view ownKey(std::string_view key) {
     if (key.empty()) return {};
@@ -165,13 +169,16 @@ class TermFactsCache {
 
 public:
   TermFactsCache(MemPool& pool, IndexReader& reader, [[maybe_unused]] bool shared = false,
-                 RequestMemTracker* memoryTracker = nullptr, TermReadResolver::Checkpoint checkpoint = {})
+                 RequestMemTracker* memoryTracker = nullptr, TermReadResolver::Checkpoint checkpoint = {},
+                 TermReadBatch* batch = nullptr)
       : pool(pool), reader(reader), fieldInfoMap(4, pool.getAllocator()),
-        memoryTracker(memoryTracker), checkpoint(checkpoint) {
+        memoryTracker(memoryTracker), checkpoint(checkpoint), batch(batch) {
 #ifndef NDEBUG
     if (shared) owningThread = std::this_thread::get_id();
 #endif
   }
+  TermFactsCache(const TermFactsCache&) = delete;
+  ~TermFactsCache();
 
 #ifndef NDEBUG
   void assertOwner() const {
@@ -246,6 +253,8 @@ private:
   bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term);
 
 public:
+  // A shared staged bind can retain request-pool allocations for sibling weights.
+  // Callers must not rewind the request pool across any staged bind.
   CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term,
       uint8_t products, const SegmentSet& segments = {}) {
     if (cachedFieldInfo.staged()) return bindStaged(cachedFieldInfo, term, products, segments);

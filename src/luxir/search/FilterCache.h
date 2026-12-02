@@ -559,7 +559,7 @@ public:
         ReaderProbe& probe, std::vector<std::unique_ptr<DocSet>> liveExact,
         uint64_t buildCostNanos, std::vector<ExecutionWarning> warnings = {});
 
-    // Called during serial source selection when this Use replaces a Weight.
+    // Replay during ordered materialization when this Use replaces a Weight.
     void replayAcceptedWarnings(ExecutionWarnings& sink) const {
       assert(existingAccepted);
       if (readerPin) readerPin->replayWarnings(&sink);

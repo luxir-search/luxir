@@ -8,6 +8,7 @@
 #include "bench/luxir_bench.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/util/random.h"
+#include "test/BenchmarkReadIndex.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
@@ -83,10 +84,11 @@ static void BM_FieldLoad(benchmark::State& state, const std::vector<std::string>
   CollectionHelper helper;
   int64_t nDocs = 0;
   bool reuseIndex = setupIndex(helper, nDocs);
+  BenchmarkReadIndex index(*helper.getIndexWriter());
 
-  int64_t fp = -1;
-  for (auto _ : state) {
-    auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
     req->collection("main");
     req->topDocs("q")
         .matchQuery(pageQueryField(), "0")
@@ -94,17 +96,24 @@ static void BM_FieldLoad(benchmark::State& state, const std::vector<std::string>
         .documentFormat(format)
         .limit(100);
     req->execute(false);
+    return req;
+  };
 
+  auto direct = request(helper.getIndexWriter()->snapshots.readers.getReader());
+  ASSERT_OK(direct);
+  ASSERT_NE(direct->docList("q"), nullptr);
+  int64_t fp = fingerprintDocList(*direct->docList("q"));
+  for (auto _ : state) {
+    auto req = request(index.reader());
+    ASSERT_OK(req);
     const auto* dl = req->docList("q");
     ASSERT_NE(dl, nullptr);
     int64_t ret = fingerprintDocList(*dl);
     benchmark::DoNotOptimize(ret);
-    if (fp != -1) {
-      ASSERT_EQ(fp, ret);
-    }
-    fp = ret;
+    ASSERT_EQ(fp, ret);
   }
 
+  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
   state.counters["fp"] = fp;
   state.counters["reused"] = reuseIndex;
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
@@ -158,9 +167,14 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
   }
   // One response batch holds at most 256 rows.
   int limit = large ? (selection == NestedSelection::OWNER ? 256 : 1) : 100;
+  std::optional<BenchmarkReadIndex> benchmarkReads;
+  if (selection == NestedSelection::OWNER && !benchmarkReadMode().empty()) {
+    benchmarkReads.emplace(*helper.getIndexWriter());
+  }
   int64_t fp = -1;
   for (auto _ : state) {
     auto req = localReq(helper.getSearchEngine());
+    if (benchmarkReads) req->reader = benchmarkReads->reader();
     auto& op = req->collection("retrieval_nested").topDocs("q").allQuery()
         .fields(std::span<const std::string>(fields)).documentFormat(format).limit(limit).batchSize(limit);
     if (selection == NestedSelection::OWNER) op.rawOp().domain.emplace().to = "items_nested";
@@ -174,10 +188,76 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
     if (fp != -1) { ASSERT_EQ(fp, value); }
     fp = value;
   }
+  if (benchmarkReads && !benchmarkReads->stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
   state.counters["fp"] = fp;
   state.counters["children"] = children;
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
+
+static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false) {
+  CollectionHelper helper("retrieval_scattered");
+  helper.clear();
+  std::vector<Doc> docs;
+  std::vector<std::string> expected;
+  SplitMix64 rng(42);
+  constexpr int blockSize = Postings::TERMS_BLOCK_SIZE;
+  for (int i = 0; i < 3200; ++i) {
+    // IDs sort by insertion order even with an incompressible suffix.
+    auto id = std::format("id-{:05}", i);
+    for (int left = suffixBytes; left > 0; left -= 16) {
+      id += std::format("{:016x}", rng()).substr(0, std::min(left, 16));
+    }
+    int block = i / blockSize;
+    bool hit = clustered ? block % 10 == 4 && i % blockSize < 10
+                         : i % blockSize == 0 && block % (100 / hits) == 4 % (100 / hits);
+    if (hit) expected.push_back(id);
+    docs.push_back(flatdoc("id", id, "body_w", hit ? "needle" : "filler"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  BenchmarkReadIndex index(*helper.getIndexWriter());
+  ASSERT_EQ(1u, index.reader()->segments().size());
+  const auto& idField = *index.reader()->segments().front().postingsReader().fieldInfo("id");
+  auto dictionaryBytes = idField.terms()->dictionaryBytes + idField.termBlockOffsets().bytes;
+  ASSERT_EQ(100, idField.termBlockCount());
+  if (!suffixBytes) { ASSERT_LE(dictionaryBytes, 64 * 1024u); }
+  if (suffixBytes == 24) { ASSERT_GT(dictionaryBytes, 64 * 1024u); ASSERT_LE(dictionaryBytes, 128 * 1024u); }
+  if (suffixBytes == 56) { ASSERT_GT(dictionaryBytes, 128 * 1024u); ASSERT_LE(dictionaryBytes, 256 * 1024u); }
+  if (suffixBytes == 96) { ASSERT_GT(dictionaryBytes, 256 * 1024u); }
+  state.counters["id_dictionary_bytes"] = dictionaryBytes;
+  state.counters["hit_blocks"] = clustered ? 10 : hits;
+  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(hits).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  auto direct = request(helper.getIndexWriter()->snapshots.readers.getReader());
+  ASSERT_OK(direct);
+  ASSERT_EQ((size_t)hits, expected.size());
+  auto directIds = std::get<api::ColStr>(direct->docList()->columns.at("id").kind).v;
+  ASSERT_TRUE(std::ranges::equal(expected, directIds));
+  auto check = request(index.reader());
+  ASSERT_OK(check);
+  auto ids = std::get<api::ColStr>(check->docList()->columns.at("id").kind).v;
+  ASSERT_TRUE(std::ranges::equal(directIds, ids));
+  for (auto _ : state) {
+    auto req = request(index.reader());
+    benchmark::DoNotOptimize(req->docList());
+  }
+  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+}
+
+static void BM_ScatteredIds(benchmark::State& state) {
+  BM_IdPage(state, 10, 0);
+}
+LUXIR_BENCHMARK(BM_ScatteredIds);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered10_large, 10, 96);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_small, 100, 0);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_medium128, 100, 24);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_medium256, 100, 56);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_large, 100, 96);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered100_small, 100, 0, true);
 
 // JSON render corpus: its own tiny collection (one full response batch) so
 // the shared bench index is never touched.  One string column followed by
