@@ -8,12 +8,15 @@
 #include "gtest/gtest.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestIndex.h"
 #include "test/TestUtils.h"
 #include <numeric>
+#include <random>
 #include <vector>
 
 #include "luxir/index/IntColWriter.h"
+#include "luxir/search/ops/DomainIter.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -1185,6 +1188,7 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
         auto* fieldInfo = segment.postingsReader().fieldInfo(field);
         ASSERT_TRUE(fieldInfo != nullptr);
         IntColReader column(segment.postingsReader(), *fieldInfo);
+        EXPECT_EQ(field == "x_i", column.leafMeta().leafSum(0).has_value());
         EXPECT_EQ(dense[s], column.docsReader().allRows()) << field << " " << s;
         EXPECT_EQ(dense[s], column.docsWithField() == maxDoc) << field;
       }
@@ -1231,4 +1235,130 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
                            UpdateMessage::COMMIT).success);
   ASSERT_TRUE(mergeAll());
   expectDense({true}, 18);
+}
+
+TEST_F(IntColTest, exactLeafSumsFollowTheSketch) {
+  constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
+  std::mt19937_64 random(7);
+  std::vector<int64_t> values(2 * IntColReader::BLOCK_SIZE + 37);
+  for (auto& value : values) value = (int64_t)random();
+  std::fill_n(values.begin(), LEAF, INT64_MAX);
+  std::fill_n(values.begin() + LEAF, LEAF, INT64_MIN);
+  RAMDir dir;
+  auto file = dir.createFile("numeric");
+  OutputStream out(file.get());
+  IntColWriter writer(out, true, true);
+  for (int64_t value : values) writer.addInt64(value);
+  auto data = writer.finish();
+  out.close();
+  dir.finishFile(*file);
+  auto in = dir.openFile("numeric");
+  OperationReadScope holdReads;
+  auto bytes = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  std::span index(bytes.data() + data.columnLoc + data.columnMetaOff, data.indexBytes);
+  IntColReader reader(bytes.data() + data.columnLoc, index, data.numValues);
+  expectLeafVisitOrders(reader);
+  expectValueSketch(reader, values);
+  const auto& leaves = reader.leafMeta();
+  for (int64_t i = 0; i < leaves.numLeafZones(); i++) {
+    __int128 expected = 0;
+    for (int64_t rank = i * LEAF; rank < std::min((i + 1) * LEAF, data.numValues); rank++) {
+      expected += values[rank];
+    }
+    ASSERT_TRUE(leaves.leafSum(i).has_value());
+    EXPECT_EQ(expected, *leaves.leafSum(i));
+  }
+  // The full trailer can be omitted. A partial trailer is corrupt.
+  ASSERT_FALSE(NumColumnFormat::LeafMeta::decode(index.first(index.size() - 1), data.numValues));
+  auto noSums = NumColumnFormat::LeafMeta::decode(
+      index.first(index.size() - leaves.numLeafZones() * sizeof(NumColumnFormat::LeafSum)), data.numValues);
+  ASSERT_TRUE(noSums);
+  EXPECT_FALSE(noSums->leafSum(0));
+}
+
+// forEachIntColBatch hands over exactly the values, and the missing count,
+// of the doc walk, in its order, whatever the domain covers of each frame.
+TEST_F(IntColTest, batchWalkMatchesDocWalk) {
+  constexpr int32_t N = 3 * 4096 + 777;
+  auto build = [](TestIndex& index, TestField& field, bool sparse) {
+    field.startIndexing();
+    for (int32_t doc = 0; doc < N; doc++) {
+      if (!sparse || doc % 3 != 0) field.add(doc, (int64_t)doc * 31 % 1009 - 500);
+    }
+    index.flush();
+    field.startReading();
+    EXPECT_NE(-1, field.nextDoc());
+  };
+  TestIndex denseIndex, sparseIndex;
+  TestField dense(denseIndex, "dense_i"), sparse(sparseIndex, "sparse_i");
+  build(denseIndex, dense, false);
+  build(sparseIndex, sparse, true);
+  ASSERT_TRUE(dense.colReader->leafBounded());
+  ASSERT_FALSE(sparse.colReader->leafBounded());
+
+  auto walk = [](DocSet* domain, IntColReader& col, bool batch) {
+    std::vector<int64_t> values;
+    int64_t missing = 0;
+    if (!batch) {
+      forEachIntColValue(domain, col, N, missing,
+                         [&](int32_t, int64_t v) { values.push_back(v); });
+    } else {
+      forEachIntColBatch(domain, col, N, missing, [&](std::span<const int64_t> span) {
+        EXPECT_LE(span.size(), 1024u);
+        values.insert(values.end(), span.begin(), span.end());
+      });
+    }
+    return std::pair(std::move(values), missing);
+  };
+
+  RAMBitDocSet all(N), half(N), runs(N);
+  for (int32_t doc = 0; doc < N; doc++) {
+    all.mutableBits().set(doc);
+    if (doc % 2 == 0) half.mutableBits().set(doc);
+    // Whole frames in, whole frames out, and one frame with a hole.
+    if ((doc / 128) % 3 != 0 && doc != 300) runs.mutableBits().set(doc);
+  }
+  for (DocSet* domain : std::initializer_list<DocSet*>{nullptr, &all, &half, &runs}) {
+    auto expected = walk(domain, *dense.colReader, false);
+    EXPECT_EQ(expected, walk(domain, *dense.colReader, true));
+  }
+  auto expected = walk(nullptr, *sparse.colReader, false);
+  EXPECT_EQ(expected, walk(nullptr, *sparse.colReader, true));
+
+  ArrDocSet array(std::vector<int32_t>{0, 127, 4096, N - 1});
+  EXPECT_EQ(walk(&array, *dense.colReader, false), walk(&array, *dense.colReader, true));
+  EXPECT_EQ(walk(&half, *sparse.colReader, false), walk(&half, *sparse.colReader, true));
+}
+
+TEST_F(IntColTest, arrayValuesSpanBatchBoundaries) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& field = schema.field("values_is");
+  field.type = api::FieldDef::FieldClass::INT;
+  field.multi = api::FieldDef::MultiMode::ARRAY;
+  schema.set(helper.collection());
+
+  // An unsorted array with equal values straddling both batch boundaries.
+  std::vector<int64_t> expected;
+  for (int i = 0; i < 2053; ++i) expected.push_back(((i + 1) / 2) * 17 % 61);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "values_is", expected), flatdoc("id", "b")},
+                              UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  auto& postings = segment.postingsReader();
+  IntColReader col(postings, *postings.fieldInfo("values_is"));
+
+  ArrDocSet both(std::vector<int32_t>{0, 1});
+  for (DocSet* domain : std::initializer_list<DocSet*>{nullptr, &both}) {
+    int64_t missing = 0;
+    std::vector<size_t> sizes;
+    std::vector<int64_t> values;
+    forEachIntColBatch(domain, col, segment.maxDoc(), missing, [&](std::span<const int64_t> batch) {
+      sizes.push_back(batch.size());
+      values.insert(values.end(), batch.begin(), batch.end());
+    });
+    EXPECT_EQ((std::vector<size_t>{1024, 1024, 5}), sizes);
+    EXPECT_EQ(expected, values);
+    EXPECT_EQ(1, missing);
+  }
 }

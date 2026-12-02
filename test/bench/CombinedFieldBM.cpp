@@ -10,6 +10,8 @@
 // its document frequency across all fields:
 //   t20 ~ 30% of docs, t50 ~ 15%, t500 ~ 2%, t5000 ~ 0.2%
 // and in title_w alone, t300 ~ 0.2% (the nested case's parent domain).
+// Parent domains in title_w: t300 ~ 0.17%, t60 ~ 0.9% (array), t10 ~ 4.8%,
+// t2 ~ 17% (bitset). In body_w alone, t50 ~ 11% and t5000 ~ 0.12%.
 
 #include <charconv>
 #include <cmath>
@@ -108,8 +110,8 @@ void buildIndex(CollectionHelper& helper, std::span<const int32_t> docsPerSeg) {
 
 // With a parent term, the query ranks under the parent's domain as a nested
 // topDocs: a selective domain reaches the scorer as the collector filter.
-uint64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK,
-                  std::string_view parentTerm = {}) {
+// setQuery fills the ranked topDocs' query.
+uint64_t runRanked(std::string_view parentTerm, int32_t topK, auto&& setQuery) {
   auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
   req->collection(collectionName);
   OpCursor* parent = nullptr;
@@ -118,22 +120,18 @@ uint64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK,
     parent->matchQuery("title_w", parentTerm).limit(0);
   }
   auto& topDocs = parent != nullptr ? parent->topDocs("q") : req->topDocs("q");
-  auto& mr = topDocs.mr();
-  if (fields == 2) {
-    topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}},
-                                        Mode::COMBINED, op);
-  } else {
-    topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}, {"tag_w", 1.5f}},
-                                        Mode::COMBINED, op);
-  }
+  setQuery(topDocs);
+  // Default count mode, as a client would send it; exact counts are tested
+  // separately. A reported found joins the fingerprint.
   topDocs.limit(topK).fields({"id"}).getScores();
   req->execute(false);
   EXPECT_TRUE(req->ok()) << req->errorMsg();
   const auto* docs = parent != nullptr ? req->docList("p")->ops.at("q")->docList() : req->docList();
-  if (docs == nullptr || docs->row_count == 0) return 0;
+  if (docs == nullptr) return 0;
+  uint64_t fp = (docs->found ? (uint64_t) *docs->found : 0) * 31 + (uint64_t) docs->row_count;
+  if (docs->row_count == 0) return fp;
   const auto& ids = std::get<api::ColStr>(docs->columns.at("id").kind).v;
   const auto& scores = std::get<api::ColFloat>(docs->columns.at("_score_").kind).v;
-  uint64_t fp = ids.size();
   for (size_t i = 0; i < ids.size(); i++) {
     uint64_t id = 0;
     std::from_chars(ids[i].data(), ids[i].data() + ids[i].size(), id);
@@ -143,27 +141,64 @@ uint64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK,
   return fp;
 }
 
-}  // namespace
+uint64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK,
+                  std::string_view parentTerm = {}) {
+  return runRanked(parentTerm, topK, [&](OpCursor& topDocs) {
+    auto& mr = topDocs.mr();
+    if (fields == 2) {
+      topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}},
+                                          Mode::COMBINED, op);
+    } else {
+      topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}, {"tag_w", 1.5f}},
+                                          Mode::COMBINED, op);
+    }
+  });
+}
 
-static void BM_CombinedField(benchmark::State& state, std::string_view text, int fields, MatchOp op,
-                             std::string_view parentTerm = {}) {
+void ensureIndex(benchmark::State& state) {
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2000) : benchDocs;
   std::vector<int32_t> docsPerSeg;
   CollectionHelper::calcSegSizes(nDocs, 10, shape, docsPerSeg);
   CollectionHelper helper(collectionName);
   bool reused = helper.indexMatchesShape(docsPerSeg);
   if (!reused) buildIndex(helper, docsPerSeg);
+  state.counters["reused"] = reused;
+}
 
-  uint64_t fp = runQuery(text, fields, op, 100, parentTerm);
+void runBench(benchmark::State& state, auto&& run) {
+  ensureIndex(state);
+  uint64_t fp = run();
   for (auto _ : state) {
-    uint64_t ret = runQuery(text, fields, op, 100, parentTerm);
+    uint64_t ret = run();
     benchmark::DoNotOptimize(ret);
     ASSERT_EQ(fp, ret);
   }
   // The low bits survive the double conversion; compare across builds.
   state.counters["fp"] = (double)(fp & ((1ULL << 50) - 1));
-  state.counters["reused"] = reused;
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
+}
+
+}  // namespace
+
+static void BM_CombinedField(benchmark::State& state, std::string_view text, int fields, MatchOp op,
+                             std::string_view parentTerm = {}) {
+  runBench(state, [&] { return runQuery(text, fields, op, 100, parentTerm); });
+}
+
+// A plain body_w term query, top level or ranked under a parent domain.
+static void BM_TermDomain(benchmark::State& state, std::string_view term,
+                          std::string_view parentTerm) {
+  runBench(state, [&] {
+    return runRanked(parentTerm, 100, [&](OpCursor& topDocs) { topDocs.matchQuery("body_w", term); });
+  });
+}
+
+// A body_w term disjunction or conjunction under a parent domain.
+static void BM_BoolDomain(benchmark::State& state, std::string_view text, MatchOp op,
+                          std::string_view parentTerm) {
+  runBench(state, [&] {
+    return runRanked(parentTerm, 100, [&](OpCursor& topDocs) { topDocs.matchQuery("body_w", text, op); });
+  });
 }
 
 static constexpr auto OR = MatchOp::OPERATOR_UNSPECIFIED;
@@ -179,3 +214,27 @@ LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, and_high_med,     "t50 t500", 2, AND);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, or_high_med_3f,   "t50 t500", 3, OR);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, term_high_3f,     "t50", 3, OR);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, term_high_nested, "t50", 2, OR, "t300");
+
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, high_top,     "t50", "");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, high_p017arr, "t50", "t300");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, high_p09arr,  "t50", "t60");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, high_p25arr,  "t50", "t20");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, high_p5bits,  "t50", "t10");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, high_p9bits,  "t50", "t5");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, high_p17bits, "t50", "t2");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, rare_top,     "t5000", "");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, rare_p017arr, "t5000", "t300");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, rare_p09arr,  "t5000", "t60");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, rare_p25arr,  "t5000", "t20");
+LUXIR_BENCHMARK_CAPTURE(BM_TermDomain, rare_p5bits,  "t5000", "t10");
+
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, or_top,      "t50 t500", OR, "");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, or_p017arr,  "t50 t500", OR, "t300");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, or_p09arr,   "t50 t500", OR, "t60");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, or_p5bits,   "t50 t500", OR, "t10");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, or_p17bits,  "t50 t500", OR, "t2");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, and_top,     "t50 t500", AND, "");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, and_p017arr, "t50 t500", AND, "t300");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, and_p09arr,  "t50 t500", AND, "t60");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, and_p5bits,  "t50 t500", AND, "t10");
+LUXIR_BENCHMARK_CAPTURE(BM_BoolDomain, and_p17bits, "t50 t500", AND, "t2");

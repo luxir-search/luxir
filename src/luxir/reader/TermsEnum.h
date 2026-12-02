@@ -29,6 +29,7 @@ namespace luxir {
 class TermsEnum {
   friend class DocsEnum;
   friend class ScanTermsEnum;
+  friend class TermReadResolver;
 
   InputStream termsIS;  // Dictionary blocks for this field.
   SegmentCore& segmentCore;
@@ -180,12 +181,28 @@ public:
     }
 
     // Supplied term views become zero-based streams; no storage is accessed.
-    PostingsState bindPostings(bool needDocs, bool needPositions,
-                              ReadView docsView = {}, ReadView positionsView = {}) const;
-    // Demand missing term streams together, retaining successful coverage in scope.
-    PostingsState pinPostings(SegmentCore& core, ReadScope& scope, bool needDocs, bool needPositions) const;
+    void bindDocs(ReadView view = {});
+    void bindPositions(ReadView view = {});
   };
 
+  struct InvalidPostingsExtent : SegmentCorruptError {
+    using SegmentCorruptError::SegmentCorruptError;
+  };
+
+private:
+  [[gnu::always_inline]] TermsEnum(char* termBuffer, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
+      : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
+        flags(fieldInfo.flags), currTerm(termBuffer, 0) {
+    if (!termData) return;
+    numTermBlocks = fieldInfo.termBlockCount();
+    blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
+    blockOffsetMask = LinearPack::mask64(blockOffsetBits);
+    runCount = (int32_t)termData->runs.size();
+    runs = termData->runs.data();
+    selectRun(runs);
+  }
+
+public:
   // The decoded record, file owners and owners of supplied views must outlive their borrowers.
   [[gnu::always_inline]] TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Exact)
       : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
@@ -219,15 +236,79 @@ public:
   }
 
   void bindRouting(ReadView offsets, ReadView trie);
-  std::optional<BlockPart> seekPart(std::string_view target) const;
-  bool bindBlock(int32_t blockOrdinal, ReadView view, std::string_view target);
-  PostingsFacts postingsFacts();
+  int32_t routeBlock(std::string_view target) const;
+  BlockPart blockPart(int32_t blockOrdinal) const;
+  void bindBlock(const BlockPart& part, ReadView view);
+
+  struct OrdinalBlock {
+    const field_parts::TermRun* run;
+    int32_t ordinal;
+  };
+
+  OrdinalBlock blockForOrd(int32_t targetOrd) const {
+    auto* selected = run;
+    if (targetOrd < selected->firstTermOrd || targetOrd > runLastTermOrd) [[unlikely]] {
+      selected = checkedRunForOrd(targetOrd);
+    }
+    return {selected, selected->blockForTerm(targetOrd)};
+  }
+
+  uint64_t offsetBit(int64_t blockOrdinal) const { return blockOrdinal * blockOffsetBits; }
+
+  std::pair<uint64_t, uint64_t> offsetWindow(int32_t blockOrdinal, uint64_t firstBit) const {
+    uint64_t endBit = offsetBit(std::min<int64_t>((int64_t)blockOrdinal + 2, numTermBlocks));
+    return {firstBit / 8, (endBit + 7) / 8 - firstBit / 8};
+  }
+
+  // Offsets were checked when pinned. Return a validated extent relative to the blocks part.
+  std::pair<uint64_t, uint64_t> blockExtent(int32_t blockOrdinal, const char* offsets, uint64_t firstBit) const {
+    uint64_t dictionaryBytes = termData->dictionaryBytes;
+    uint64_t start = 0;
+    uint64_t end = dictionaryBytes;
+    if (blockOffsetBits) {
+      start = LinearPack::select64AtBit(offsets, firstBit, blockOffsetMask);
+      if (blockOrdinal + 1 < numTermBlocks) {
+        end = LinearPack::select64AtBit(offsets, firstBit + blockOffsetBits, blockOffsetMask);
+      }
+    }
+    checkBlockExtent(blockOrdinal, start, end);
+    return {start, end - start};
+  }
+
+  // The caller has checked that the view covers the routed block's extent.
+  void bindBlock(OrdinalBlock block, ReadView view) {
+    if (run != block.run) [[unlikely]] selectRun(block.run);
+    termBlockIndex = block.ordinal;
+    InputStream input(view.data(), view.data() + view.size());
+    decodeTermBlock(input, view.data() + view.size());
+  }
+
+  void postingsFacts(PostingsFacts& result);
   void discardBlock() noexcept;
 
-  static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
-  static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
-  // Cached demand: hit-first routing/block pins; only an I/O block's frontier is copied to pool.
-  std::optional<PostingsFacts> lookupExact(std::string_view target, ReadScope& scope, MemPool& pool);
+  // The keys must all route to this block. Emit hits with the cursor positioned.
+  void probeSortedBlock(size_t size, auto&& keyAt, auto&& emit) {
+    if (size == 1) {
+      emit(0, seekInBlock(keyAt(0)));
+      return;
+    }
+    for (size_t i = 0; i < size;) {
+      auto cursor = (std::string_view)term();
+      auto cmp = cursor <=> keyAt(i);
+      if (cmp < 0) {
+        if (ordInBlock == maxOrdInBlock) {
+          for (; i < size; ++i) emit(i, false);
+          return;
+        }
+        readNextTermInBlock();
+      } else if (cmp > 0) {
+        size_t next = (size_t)screaming::gallopLowerBound((int64_t)i + 1, (int64_t)size, cursor, keyAt);
+        for (; i < next; ++i) emit(i, false);
+      } else {
+        emit(i++, true);
+      }
+    }
+  }
 
   // Whole parts a postings walk may need, including streams acquired on demand.
   static void wholeReadParts(const DecodedFieldRecord& field, auto&& emit) {
@@ -529,8 +610,12 @@ protected:
     uint64_t endOffset = docsEnds[(size_t) ordInBlock];
     assert(endOffset >= startOffset);
     assert(startOffset <= INT64_MAX && endOffset <= INT64_MAX);
-    state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
-    state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
+    if constexpr (BindWhole) {
+      state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
+      state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
+    } else {
+      state.docsEnd = (int64_t)(endOffset - startOffset);
+    }
 
     // A pulsed term (Postings::pulses) has no docs stream; its doc is
     // pulsedDoc, and its position is pulsedPos when it has only one.  Any
@@ -555,9 +640,7 @@ protected:
     if (state.hasPositions && !inlinePosition) {
       if constexpr (BindWhole) {
         if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, PartKind::POSITIONS, runPositionsHeld);
-      }
-      state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
-      if constexpr (BindWhole) {
+        state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
         state.posIS = runPositions;
         state.posIS.seek(state.posStart);
       }
@@ -819,13 +902,34 @@ protected:
 
   template <class Key, class Start>
   const field_parts::TermRun* findRun(Key key, Start start) const {
-    if (key <= start(*run)) {
+    return findRun(key, start, run);
+  }
+
+  template <class Key, class Start>
+  const field_parts::TermRun* findRun(Key key, Start start, const field_parts::TermRun* from) const {
+    if (key <= start(*from)) {
       // Random backward seek.
-      return std::lower_bound(runs, run, key,
+      return std::lower_bound(runs, from, key,
           [&](const auto& candidate, Key ordinal) { return start(candidate) < ordinal; }) - 1;
     }
     return runs + screaming::gallopLowerBound(
-        run - runs + 1, runCount, key, [&](int64_t i) { return start(runs[i]); }) - 1;
+        from - runs + 1, runCount, key, [&](int64_t i) { return start(runs[i]); }) - 1;
+  }
+
+  const field_parts::TermRun* runForOrd(int64_t targetOrd, const field_parts::TermRun* from) const {
+    return findRun(targetOrd + 1, [](const auto& candidate) { return candidate.firstTermOrd; }, from);
+  }
+
+  void checkBlockOrdinal(int32_t blockOrdinal) const;
+  BlockPart checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const;
+  const field_parts::TermRun* checkedRunForOrd(int32_t targetOrd) const;
+  [[noreturn]] static void invalidBlockOffsets();
+
+  void checkBlockExtent(int32_t blockOrdinal, uint64_t start, uint64_t end) const {
+    if (start >= end || end > termData->dictionaryBytes || end - start > Postings::MAX_TERM_BLOCK_BYTES
+        || (blockOrdinal == 0 && start != 0)) [[unlikely]] {
+      invalidBlockOffsets();
+    }
   }
 
   void selectRun(const field_parts::TermRun* selected) {
@@ -843,7 +947,6 @@ protected:
     return (int64_t) LinearPack::select64(blockOffsets, (uint32_t) block, blockOffsetBits, blockOffsetMask);
   }
 
-  BlockPart blockPart(int32_t blockOrdinal) const;
 
   PackedTerm firstTermForNextBlock(int32_t nextBlock) const {
     return termsIS.readPackedTerm(blockOffset(nextBlock));
@@ -1109,7 +1212,7 @@ protected:
     if (targetOrd < 0 || targetOrd >= totals.numTerms) return false;
     const auto* selected = run;
     if (targetOrd < run->firstTermOrd || targetOrd > runLastTermOrd) {
-      selected = findRun(targetOrd + 1, [](const auto& run) { return run.firstTermOrd; });
+      selected = runForOrd(targetOrd, run);
       selectRun(selected);
     }
     termBlockIndex = selected->blockForTerm(targetOrd);
@@ -1144,12 +1247,31 @@ public:
       // even if we were in the right block, we don't have the capability to go backwards or rewind
       if (!seekBlockOf(targetOrd)) return;
     }
+    advanceOrdInBlock(targetOrd);
+  }
+
+  // Positions at a zero-based ordinal at or after the cursor in the bound block.
+  void advanceOrdInBlock(int64_t targetOrd) {
+    assert(targetOrd >= ord() && targetOrd <= startingOrd + maxOrdInBlock);
     while (ord() < targetOrd) {
-      // nextTerm();
       readNextTermInBlock();
     }
     sharedLen = 0;
     assert(ord() == targetOrd);
+  }
+
+  // Reposition using only the bound block, including a rewind to its saved first term.
+  [[gnu::always_inline]] bool seekOrdInBoundBlock(int64_t targetOrd) {
+    int64_t local = targetOrd - startingOrd;
+    if ((uint64_t)local >= (uint64_t)(maxOrdInBlock + 1)) return false;
+    if (local == ordInBlock) return true;
+    if (local < ordInBlock) {
+      copyIntoTerm((char*)currTerm.ptr(), (const char*)startingTerm.ptr(), startingTerm.memorySize());
+      ordInBlock = 0;
+      suffixCursor = suffixBlob;
+    }
+    advanceOrdInBlock(targetOrd);
+    return true;
   }
 
 

@@ -410,6 +410,8 @@ TEST_F(ReadDeclarationTest, AnotherRootsDeclarationDoesNotCoverLookups) {
   BooleanQuery second(clauses, {}, {}, {});
   first.validateLogical(planning);
   second.validateLogical(planning);
+  ReadDeclarer production;
+  production.root(first, planning, 0);
   ReadVerification reads(false);
   reads.root(first, planning, 0);
   context.createRootWeight(first, 0);
@@ -424,6 +426,26 @@ TEST_F(ReadDeclarationTest, AnotherRootsDeclarationDoesNotCoverLookups) {
   } catch (const std::logic_error& error) {
     EXPECT_TRUE(std::string_view(error.what()).ends_with("term alpha")) << error.what();
   }
+}
+
+TEST_F(ReadDeclarationTest, ExternalVerifierDoesNotBorrowAnotherOwnersRoot) {
+  auto view = reader();
+  MemPool pool;
+  Query::Context context(pool, *view);
+  auto& planning = context.planningContext();
+  TermQuery term("body_w", "alpha");
+  term.validateLogical(planning);
+  ReadVerification reads(false);
+  {
+    ReadVerification::OwnerScope first(reads);
+    reads.root(term, planning, 0);
+    EXPECT_NO_THROW(context.createRootWeight(term, 0));
+  }
+  {
+    ReadVerification::OwnerScope second(reads);
+    EXPECT_THROW(context.createRootWeight(term, 0), std::logic_error);
+  }
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, products(reads, term, planning, 0, "alpha"));
 }
 
 TEST_F(ReadDeclarationTest, ProductAndMaskChecksArePerRootEvenAfterAnotherRootBindsEverything) {

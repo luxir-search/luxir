@@ -194,6 +194,11 @@ public:
   }
 
   // --- top-level op builders (descend from the root) ---
+  luxir::api::SearchOp& rawOp(std::string_view name) {
+    auto* op = arenaNew<luxir::api::SearchOp>();
+    appendOp(view.ops, name, op);
+    return *op;
+  }
   OpCursor& topDocs(std::string_view name = "q") { return rootCursor_.topDocs(name); }
   OpCursor& facet(std::string_view name, std::string_view field) { return rootCursor_.facet(name, field); }
   OpCursor& rangeFacet(std::string_view name, std::string_view field) { return rootCursor_.rangeFacet(name, field); }

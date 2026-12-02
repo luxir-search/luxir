@@ -221,6 +221,18 @@ TEST(MergeParallelismTest, RowMapsShareOneReservationUntilMergerDestruction) {
   }
 }
 
+TEST(MergeCostModelTest, NumericIndexBuffersScaleWithBlocksAndLeaves) {
+  constexpr int64_t values = 1'000'000'000;
+  int64_t blocks = NumColumnFormat::blockCount(values);
+  int64_t leaves = NumColumnFormat::LeafMeta::leafCount(values);
+  int64_t sidecar = NumColumnWriter::indexBufferBytes(values, false, false);
+  int64_t zones = NumColumnWriter::indexBufferBytes(values, true, false);
+  int64_t sums = NumColumnWriter::indexBufferBytes(values, true, true);
+  EXPECT_GE(sidecar, blocks * (int64_t)(sizeof(NumBlockInfo) + sizeof(NumBlockZone)));
+  EXPECT_GE(zones, sidecar + leaves * (int64_t)(sizeof(NumBlockZone) + sizeof(uint32_t)));
+  EXPECT_GE(sums, zones + leaves * (int64_t)sizeof(NumColumnFormat::LeafSum));
+}
+
 TEST(MergeCostModelTest, StreamBudgetAndRangeLimitScaleWithOutputBytes) {
   constexpr uint64_t target = MergeCostModel::TARGET_FILE_BYTES;
   EXPECT_EQ(32, MergeCostModel::streamBudgetForBytes(0));

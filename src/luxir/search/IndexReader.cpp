@@ -14,6 +14,8 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/SchemaCache.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/log.h"
@@ -178,11 +180,10 @@ struct LiveFile {
   std::shared_ptr<InputFile> file;  // Null when the file is missing.
   std::string name;
   std::string segment;
-  uint64_t size = 0;
 };
 
-// Opens the live docs file of generation `liveGen`. `size` is the manifest's,
-// zero when unknown; a file of another size is corrupt.
+// Opens the live docs file of generation `liveGen`, whose manifest records
+// `size` bytes; a file of another size is corrupt.
 LiveFile openLiveFile(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen, uint64_t liveEpoch,
                       uint64_t size, bool missingFileOK, bool expectSynced) {
   LiveFile live;
@@ -199,31 +200,80 @@ LiveFile openLiveFile(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uin
         std::format("Delete file {} not found for segment s{} (liveGen={})", live.name, live.segment, liveGen),
         std::make_error_code(std::errc::no_such_file_or_directory));
   }
-  live.size = live.file->size();
-  if (size && live.size != size) {
+  auto actualSize = live.file->size();
+  if (actualSize != size) {
     corruptSegment(live.segment, std::format("live docs file '{}': size {} differs from the manifest's {}",
-                                             live.name, live.size, size));
+                                             live.name, actualSize, size));
   }
   return live;
 }
 
 } // namespace
 
+std::optional<FileDescriptor> SegmentLive::splitFiles(const api::SegmentInfo& segment,
+                                                      std::vector<FileDescriptor>& baseFiles) {
+  assert(baseFiles.empty());
+  if (segment.live_gen ? segment.live_docs < 0 || segment.live_docs >= segment.max_doc
+                       : segment.live_docs != segment.max_doc) {
+    corruptSegment(Postings::segmentKey(segment.seg_id, segment.creator_epoch),
+                   std::format("manifest records {} live of {} rows at live generation {}",
+                               segment.live_docs, segment.max_doc, segment.live_gen));
+  }
+  if (!segment.live_gen) {
+    baseFiles = fromWire(segment.files);
+    return std::nullopt;
+  }
+  auto key = Postings::segmentKey(segment.seg_id, segment.creator_epoch);
+  auto name = Postings::getLiveDocsFileName(key, segment.live_gen, segment.live_epoch);
+  std::optional<FileDescriptor> live;
+  baseFiles.reserve(segment.files.size());
+  for (const auto& file : segment.files) {
+    FileDescriptor descriptor{std::string(file.name), file.size, file.xxh3};
+    if (file.name == name) {
+      if (live) corruptSegment(key, std::format("duplicate live docs descriptor for '{}'", name));
+      live = std::move(descriptor);
+    } else {
+      baseFiles.push_back(std::move(descriptor));
+    }
+  }
+  if (!live || !live->size) {
+    corruptSegment(key, std::format("missing or zero-sized live docs descriptor for '{}'", name));
+  }
+  return live;
+}
+
+SegmentLive::SegmentLive(std::shared_ptr<InputFile> file, std::string name, std::string segment, uint64_t fileSize,
+                         int32_t maxDoc, int32_t liveCount)
+    : file(std::move(file)),
+      adviceFile(fileSize && fileSize <= MAX_ADVICE_FILE_BYTES && !ReadAdvice::isDirect(*this->file)
+                     ? std::weak_ptr<InputFile>(this->file) : std::weak_ptr<InputFile>()),
+      name(std::move(name)), segment(std::move(segment)), fileSize(fileSize), maxDoc(maxDoc), liveCount(liveCount) {}
+
+uint64_t SegmentLive::adviceBytes() const noexcept {
+  return !decoded() && !adviceFile.expired() ? fileSize : 0;
+}
+
+void SegmentLive::advise(ReadRound& round) const {
+  if (decoded()) return;
+  if (auto image = adviceFile.lock()) round.advise(ReadPart(*image, 0, fileSize, PartKind::LIVE_DOCS).whole());
+}
+
 std::shared_ptr<SegmentLive> SegmentLive::open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                                uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
                                                bool missingFileOK, bool expectSynced) {
-  assert(liveGen > 0 && maxDoc > 0 && numLive >= 0);
+  assert(liveGen > 0 && maxDoc > 0 && numLive >= 0 && size > 0);
   auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, expectSynced);
   if (!live.file) return nullptr;
   return std::make_shared<SegmentLive>(std::move(live.file), std::move(live.name), std::move(live.segment),
-                                       live.size, maxDoc, numLive);
+                                       size, maxDoc, numLive);
 }
 
 std::shared_ptr<LiveDocs> LiveDocs::create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
-                                           uint64_t liveEpoch, int32_t maxDoc, bool missingFileOK, bool expectSynced) {
-  assert(liveGen > 0 && maxDoc > 0);
-  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, 0, missingFileOK, expectSynced);
-  return live.file ? decode(std::move(live.file), live.size, live.name, live.segment, maxDoc, -1) : nullptr;
+                                           uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
+                                           bool missingFileOK, bool expectSynced) {
+  assert(liveGen > 0 && maxDoc > 0 && numLive >= 0 && size > 0);
+  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, expectSynced);
+  return live.file ? decode(std::move(live.file), size, live.name, live.segment, maxDoc, numLive) : nullptr;
 }
 
 std::shared_ptr<LiveDocs> SegmentLive::shared() {
@@ -257,10 +307,9 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
   }
   if (fileMaxDoc != maxDoc) invalid(std::format("maxDoc {} differs from the segment's {}", fileMaxDoc, maxDoc));
   if (fileLive < 0 || fileLive > maxDoc) invalid(std::format("invalid live count {} (maxDoc={})", fileLive, maxDoc));
-  if (numLive >= 0 && fileLive != numLive) {
+  if (fileLive != numLive) {
     invalid(std::format("live count {} differs from the manifest's {}", fileLive, numLive));
   }
-  numLive = fileLive;
   int32_t numDeleted = maxDoc - numLive;
   uint64_t expectedSize = (uint64_t)in.offset() + (format == LiveDocsWriter::SPARSE
       ? (uint64_t)numDeleted * sizeof(uint32_t)
@@ -409,12 +458,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         files.segId = segment.seg_id;
         files.catalog = catalogRangeFromManifest(segment.catalog);
         files.maxDoc = segment.max_doc;
-        std::string liveName = segment.live_gen == 0 ? std::string()
-            : Postings::getLiveDocsFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch), segment.live_gen, segment.live_epoch);
-        for (const auto& file : segment.files) {
-          (file.name == liveName ? files.liveDocs : files.files)
-              .push_back({std::string(file.name), file.size, file.xxh3});
-        }
+        files.liveDocs = SegmentLive::splitFiles(segment, files.files);
         for (const auto& overlay : segment.overlays) files.overlays.push_back(fromWire(overlay.files));
       }
       for (const auto& aux : indexInfo.aux_indexes) core->auxFiles.push_back(fromWire(aux.files));
@@ -480,23 +524,13 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           break; // Break out of the segments loop to retry
         }
 
-        // Counts come from the manifest before any live docs file is read, so
-        // a count the generation cannot have is rejected here.
-        if (liveGen > 0 ? segment.live_docs < 0 || segment.live_docs >= nDocs : segment.live_docs != nDocs) {
-          corruptSegment(Postings::segmentKey(segId, segment.creator_epoch),
-                         std::format("manifest records {} live of {} rows at live generation {}",
-                                     (int32_t)segment.live_docs, nDocs, liveGen));
-        }
-
         // Opened here and decoded on first use; the live count is the manifest's.
         std::shared_ptr<SegmentLive> liveDocs;
-        if (liveGen > 0 && prevSeg && prevSeg->live && !files.liveDocs.empty()
-            && prevFiles->liveDocs == files.liveDocs) {
+        if (files.liveDocs && prevSeg && prevSeg->live && prevFiles->liveDocs == files.liveDocs) {
           liveDocs = prevSeg->live;
-        } else if (liveGen > 0) {
-          uint64_t liveSize = files.liveDocs.empty() ? 0 : files.liveDocs.front().size;
+        } else if (files.liveDocs) {
           liveDocs = SegmentLive::open(dir, segId, segment.creator_epoch, liveGen, segment.live_epoch, nDocs,
-                                       segment.live_docs, liveSize, missingFileOK, true);
+                                       segment.live_docs, files.liveDocs->size, missingFileOK, true);
           if (!liveDocs) {
             // Failed to create LiveDocs (delete file not found) - trigger retry
             retry = true;
@@ -621,7 +655,18 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
   }
 
   core->root->segs.reserve(segs.size());
+  uint8_t readFlags = 0;
+  uint64_t adviceBytes = 0;
   for (auto& bundle : segs) {
+    if (bundle.core->hasCachedBaseImages()) readFlags |= BASE;
+    if (bundle.live && core->liveAdviceOrds.size() < SegmentLive::MAX_ADVICE_FILES
+        && adviceBytes < SegmentLive::MAX_ADVICE_BYTES) {
+      uint64_t bytes = bundle.live->adviceBytes();
+      if (bytes && bytes <= SegmentLive::MAX_ADVICE_BYTES - adviceBytes) {
+        core->liveAdviceOrds.push_back(bundle.ord);
+        adviceBytes += bytes;
+      }
+    }
     assert((bundle.info.live_gen != 0) == (bundle.live != nullptr));
     assert(bundle.info.live_gen == 0 || bundle.info.live_docs < bundle.info.max_doc);
     assert(bundle.info.live_docs == (bundle.live ? bundle.live->numLive() : bundle.info.max_doc));
@@ -630,12 +675,28 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
     totalMaxDoc += bundle.info.max_doc;
     livedocs += bundle.info.live_docs;
   }
+  if (!core->liveAdviceOrds.empty()) readFlags |= LIVE_ADVICE_PENDING;
+  core->readFlags.store(readFlags, std::memory_order_relaxed);
 
   IREADER_DEBUG("IndexReader opened with {} segments and {} docs, commitTime={}", segs.size(), totalMaxDoc, commitTimeUs);
   return {std::move(core), std::move(schema), commitTimeUs, indexGen};
 }
 
-
+void IndexReader::adviseSmallLiveDocs() const noexcept {
+  assert(path().empty());
+  auto& core = *snapshot->core;
+  if (!(core.readFlags.fetch_and((uint8_t)~LIVE_ADVICE_PENDING, std::memory_order_relaxed) & LIVE_ADVICE_PENDING)) return;
+  try {
+    OperationReadScope operation;
+    ReadRound round(operation.scope);
+    for (int32_t ord : core.liveAdviceOrds) {
+      try {
+        core.bundles[(size_t)ord].live->advise(round);
+      } catch (...) { /* A failed hint leaves the demand path available. */ }
+    }
+    round.submit();
+  } catch (...) { /* Advice is best effort, including round construction. */ }
+}
 
 
 const IndexReader::PhysicalCore::Bundle* IndexReader::PhysicalCore::bundle(uint64_t segId) const {

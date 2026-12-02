@@ -4,8 +4,11 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <memory_resource>
@@ -13,7 +16,78 @@
 #include <span>
 #include <vector>
 
+#include <boost/sort/pdqsort/pdqsort.hpp>
+
+#include "luxir/util/NumericUtils.h"
+#include "luxir/util/luxir_util.h"
+
 namespace luxir {
+
+// Radix crosses pdqsort_branchless near 96 random doubles on Zen 5, and
+// earlier for integer-valued doubles.
+inline constexpr size_t TDIGEST_MIN_RADIX = 96;
+
+// Sorts finite doubles without -0.0 ascending. Equal values then have
+// identical bits, so every correct sort gives the same sequence. Short
+// inputs use a branchless comparison sort; longer ones that are not already
+// in order, either way, an LSD radix sort over the order-preserving bit
+// patterns, 8-bit digits, skipping digits that are equal across all values.
+inline void sortFiniteDoubles(std::span<double> values) {
+  const size_t n = values.size();
+  if (n < TDIGEST_MIN_RADIX) {
+    boost::sort::pdqsort_branchless(values.begin(), values.end());
+    return;
+  }
+  if (std::is_sorted(values.begin(), values.end())) return;
+  if (std::is_sorted(values.rbegin(), values.rend())) {
+    std::reverse(values.begin(), values.end());
+    return;
+  }
+  assert(n <= std::numeric_limits<uint32_t>::max()); // 32-bit counts
+
+  // Keys overwrite the values in place and passes alternate between that
+  // array and one scratch array. Each worker thread keeps scratch for the
+  // largest input it has sorted (a merge can sort nearly twice bufferLimit()
+  // values), plus vector growth slack, outside request accounting.
+  static thread_local std::vector<double> scratch;
+  if (scratch.size() < n) scratch.resize(n);
+  double* src = values.data();
+  double* dst = scratch.data();
+  constexpr uint64_t SIGN = 1ULL << 63;
+  // Keys are not valid doubles: move them as bytes.
+  auto load = [](const double* slot) {
+    uint64_t key;
+    std::memcpy(&key, slot, sizeof(key));
+    return key;
+  };
+  uint32_t counts[8][256]{};
+  for (size_t i = 0; i < n; i++) {
+    uint64_t key = (uint64_t)sortableDoubleBits(std::bit_cast<int64_t>(values[i])) ^ SIGN;
+    std::memcpy(src + i, &key, sizeof(key));
+    for (int digit = 0; digit < 8; digit++) counts[digit][(key >> (8 * digit)) & 0xff]++;
+  }
+  const uint64_t firstKey = load(src);
+  for (int digit = 0; digit < 8; digit++) {
+    uint32_t* count = counts[digit];
+    const int shift = 8 * digit;
+    if (count[(firstKey >> shift) & 0xff] == n) continue;
+    uint32_t sum = 0;
+    for (int bucket = 0; bucket < 256; bucket++) {
+      uint32_t c = count[bucket];
+      count[bucket] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; i++) {
+      uint64_t key = load(src + i);
+      std::memcpy(dst + count[(key >> shift) & 0xff]++, &key, sizeof(key));
+    }
+    std::swap(src, dst);
+  }
+  // Decode into the caller's buffer from whichever array holds the last pass.
+  for (size_t i = 0; i < n; i++) {
+    values[i] = sortableInt64ToDouble((int64_t)(load(src + i) ^ SIGN));
+  }
+}
 
 // Mergeable quantile sketch: Dunning's merging t-digest with the k1
 // (arcsine) scale function.
@@ -25,7 +99,7 @@ namespace luxir {
 // the extremes. Error is rank error, bounded roughly by
 // q(1 - q) * pi / compression per centroid before interpolation; at the
 // default compression of 100 a median is typically within 0.2% of rank.
-// min and max are tracked exactly.
+// The minimum and maximum are exact after finish().
 //
 // While fewer than bufferLimit() values have been added in total the digest
 // holds them raw and answers exactly: quantile() interpolates linearly
@@ -49,6 +123,7 @@ public:
   std::pmr::vector<double> buffer;      // raw values not yet folded in
   std::pmr::vector<Centroid> scratch;
   double centroidWeight = 0.0;
+  // Every value outside these extrema is still in buffer. Both are exact after finish().
   double min = std::numeric_limits<double>::infinity();
   double max = -std::numeric_limits<double>::infinity();
   bool sortedBuffer = true;
@@ -72,12 +147,12 @@ public:
 
   bool empty() const { return count() == 0.0; }
 
-  // Non-finite values are the caller's responsibility to drop.
-  void add(double x) {
+  // Non-finite values are the caller's responsibility to drop. Forced inline
+  // with the fold kept out of line: left to the inliner, feed loops end up
+  // calling add() per value.
+  LUXIR_INLINE void add(double x) {
     assert(std::isfinite(x));
     x += 0.0; // -0.0 becomes +0.0.
-    min = std::min(min, x);
-    max = std::max(max, x);
     buffer.push_back(x);
     sortedBuffer = false;
     if (buffer.size() >= bufferLimit()) compress({});
@@ -113,8 +188,7 @@ public:
   // centroids, or sort the raw values of an exact digest.
   void finish() {
     if (exact()) {
-      if (!sortedBuffer) std::sort(buffer.begin(), buffer.end());
-      sortedBuffer = true;
+      sortBuffer();
     } else if (!buffer.empty()) {
       compress({});
     }
@@ -177,6 +251,16 @@ public:
   }
 
 private:
+  void sortBuffer() {
+    if (sortedBuffer) return;
+    if (!buffer.empty()) {
+      sortFiniteDoubles(buffer);
+      min = std::min(min, buffer.front());
+      max = std::max(max, buffer.back());
+    }
+    sortedBuffer = true;
+  }
+
   static double interpolate(double a, double b, double fraction) {
     return std::lerp(a, b, std::clamp(fraction, 0.0, 1.0));
   }
@@ -190,7 +274,7 @@ private:
   // Merge sorted runs in a fixed order: current centroids, extra, raw values.
   // Only raw doubles need sorting; equal values are bit-identical, so their
   // sort order cannot affect the fold.
-  void compress(std::span<const Centroid> extra) {
+  LUXIR_NOINLINE void compress(std::span<const Centroid> extra) {
     if (!extra.empty()) {
       scratch.clear();
       scratch.reserve(centroids.size() + extra.size());
@@ -200,7 +284,7 @@ private:
       centroids.swap(scratch);
       for (const Centroid& centroid : extra) centroidWeight += centroid.weight;
     }
-    if (!sortedBuffer) std::sort(buffer.begin(), buffer.end());
+    sortBuffer();
     const double total = centroidWeight + (double)buffer.size();
 
     const double normalizer = compression / (2.0 * std::numbers::pi);
@@ -238,7 +322,6 @@ private:
     scratch.push_back(current);
     centroids.swap(scratch);
     buffer.clear();
-    sortedBuffer = true;
     centroidWeight = total;
   }
 };
