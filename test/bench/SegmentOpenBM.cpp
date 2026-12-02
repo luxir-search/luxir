@@ -34,6 +34,7 @@
 #include "luxir/util/MemPool.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
+#include "test/QueryBuild.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -377,8 +378,11 @@ void BM_ExactRequest(benchmark::State& state, int mode) {
   TestReadScope reads;
   LuxirNode node;
   CollectionHelper helper(node);
-  ASSERT_NO_FATAL_FAILURE(addSegments(helper, 2, unit_tests ? 128 : 4096, 3, false, 0, "needle neighbor"));
+  int segments = mode == 4 ? 10 : 2;
+  if (mode == 4) helper.getIndexWriter()->setMergeFactor(segments + 2);
+  ASSERT_NO_FATAL_FAILURE(addSegments(helper, segments, unit_tests ? 128 : 4096, 3, false, 0, "needle neighbor"));
   BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  ASSERT_EQ((size_t)segments, benchmarkReads.reader()->segments().size());
   InstructionCounter instructions;
   for (auto _ : state) {
     BenchTimer timer(state);
@@ -386,9 +390,15 @@ void BM_ExactRequest(benchmark::State& state, int mode) {
       auto request = localReq(node.getSearchEngine());
       request->reader = benchmarkReads.reader();
       if (mode == 3) request->topDocs("term").matchQuery("field0_w", "needle").fields({"id", "_score_"}).limit(5).getScores();
-      else if (mode != 1) request->topDocs("term").matchQuery("field0_w", "needle").fields({"_score_"}).limit(5).getScores();
-      if (mode == 1 || mode == 2) request->topDocs("phrase").phraseTerms("field0_w", {"needle", "neighbor"})
+      else if (mode == 0 || mode == 2) request->topDocs("term").matchQuery("field0_w", "needle").fields({"_score_"}).limit(5).getScores();
+      if (mode == 1 || mode == 2 || mode == 4) request->topDocs("phrase").phraseTerms("field0_w", {"needle", "neighbor"})
           .fields({"_score_"}).limit(5).getScores();
+      if (mode == 4) {
+        auto& mr = request->mr;
+        auto& top = request->topDocs("and").fields({"_score_"}).limit(5).getScores();
+        top.rawQuery() = qb::boolean(mr, {qb::match(mr, "field0_w", "needle"),
+                                        qb::match(mr, "field0_w", "neighbor")});
+      }
       request->execute(-2);
       if (!request->ok()) {
         state.SkipWithError(request->errorMsg());
@@ -405,6 +415,7 @@ BENCHMARK_CAPTURE(BM_ExactRequest, term, 0)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, term_id, 3)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, phrase, 1)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, two_top_docs, 2)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactRequest, phrase_and_10, 4)->UseManualTime();
 
 BENCHMARK(BM_SegmentOpen)
     ->ArgNames({"segments", "fields", "nested", "fs"})

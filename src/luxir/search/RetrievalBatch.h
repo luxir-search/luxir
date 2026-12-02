@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <memory_resource>
 #include <mutex>
 #include <optional>
@@ -17,6 +18,9 @@
 namespace luxir {
 
 class SearchRequest;
+class IndexReader;
+class segdoc;
+struct StoredReq;
 
 class RetrievalBatch {
 public:
@@ -36,13 +40,26 @@ private:
     Destination destination;
   };
 
+  class Frontier;
+  struct StoredRun;
+  struct StoredScratch;
+  struct StoredState;
+
   SearchRequest& req;
-  RequestMemResource scratch; // Charges deferred lookups. Nothing is allocated until one misses.
+  RequestMemResource scratch; // Charges lookup spills and reusable stored decode buffers.
   std::mutex mutex;
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
+  std::unique_ptr<StoredState> stored; // Created on the first stored miss.
+  ReadScope bodyPins; // Admits an owner only for recorded body reads.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
   void resolveSpills();
+  void settle(Frontier& reads, Frontier* persistent = nullptr) const;
+  void enqueueStored(StoredRun&& run);
+  void resolveLimitedStored(std::pmr::vector<StoredRun>& runs, StoredScratch& buffers);
+  void prepareStored(StoredRun& run, Frontier& reads, Frontier* persistent);
+  bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
+  void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored);
   void checkCancelled() const;
   static void writePoints(TermsEnum& terms, std::span<const Miss> points);
 
@@ -80,6 +97,14 @@ public:
   };
 
   explicit RetrievalBatch(SearchRequest& req);
+  ~RetrievalBatch();
+  void loadStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
+                  std::span<const StoredReq> fields,
+                  std::span<uint32_t> rows, std::span<const segdoc> segDocs,
+                  std::pmr::memory_resource& output, uint64_t flags);
+  void deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
+                          std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
+                          std::pmr::memory_resource& output, uint64_t flags);
   ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
   void defer(Dictionary& dictionary, int32_t ord, Destination destination);
   void finish(Dictionary& dictionary);

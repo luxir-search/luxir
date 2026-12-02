@@ -4,6 +4,7 @@
 #pragma once
 
 #include "luxir/reader/SegmentCore.h"
+#include <cstring>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -17,6 +18,181 @@
 #include "luxir/util/StrRef.h"
 
 namespace luxir {
+
+struct StoredChunkRoute {
+  int32_t number = -1;
+  int32_t firstDoc = 0;
+  int32_t endDoc = 0;
+};
+
+class StoredChunkDirectory {
+  const field_parts::Stored* stored = nullptr;
+  int32_t maxdoc = 0;
+  MonoReader firstDocs;
+  MonoReader offsets;
+
+  int64_t findChunk(int32_t doc, int64_t& first) const {
+    // Interpolation usually lands at or next to the chunk on direct readers.
+    int64_t guess = (int64_t)doc * numChunks() / maxdoc;
+    // With doc in [0, maxdoc), interpolation stays within the full-width chunk count.
+    assert(guess >= 0 && guess < numChunks());
+    first = firstDocs.valueAt(guess);
+    if (first <= doc) {
+      while (guess + 1 < numChunks()) {
+        int64_t next = firstDocs.valueAt(guess + 1);
+        if (next > doc) break;
+        ++guess;
+        first = next;
+      }
+    } else {
+      do {
+        if (guess == 0) [[unlikely]] throw std::out_of_range("stored fields: first chunk does not cover doc");
+        first = firstDocs.valueAt(--guess);
+      } while (first > doc);
+    }
+    return guess;
+  }
+
+  StoredChunkRoute interval(int64_t chunk, int64_t firstDoc) const {
+    int64_t end = chunk + 1 == numChunks() ? maxdoc : firstDocs.valueAt(chunk + 1);
+    if (firstDoc < 0 || end <= firstDoc || end > maxdoc) [[unlikely]] {
+      throw std::out_of_range("stored fields: invalid chunk doc interval");
+    }
+    return {(int32_t)chunk, (int32_t)firstDoc, (int32_t)end};
+  }
+
+public:
+  StoredChunkDirectory() = default;
+  StoredChunkDirectory(const field_parts::Stored& stored, int32_t maxdoc,
+                       MonoReader firstDocs, MonoReader offsets, SegmentReadContext context)
+      : stored(&stored), maxdoc(maxdoc), firstDocs(firstDocs), offsets(offsets) {
+    offsets.requireLast(stored.chunksBytes, context, "last chunk offset differs from the chunks length");
+  }
+
+  int32_t numChunks() const { return stored->numChunks; }
+
+  StoredChunkRoute route(int32_t doc) const {
+    assert(doc >= 0 && doc < maxdoc && numChunks() > 0);
+    int64_t first;
+    int64_t chunk = findChunk(doc, first);
+    return interval(chunk, first);
+  }
+
+  // Sorted hits reuse the previous interval. Chunks are near-uniform within a segment, so a
+  // new interval is cheaper to interpolate than to search for from the previous one.
+  StoredChunkRoute route(int32_t doc, StoredChunkRoute from) const {
+    return doc >= from.firstDoc && doc < from.endDoc ? from : route(doc);
+  }
+
+  StoredChunkRoute at(int64_t chunk) const {
+    if (chunk < 0 || chunk >= numChunks()) [[unlikely]] {
+      throw std::out_of_range("stored fields: invalid chunk number");
+    }
+    return interval(chunk, firstDocs.valueAt(chunk));
+  }
+
+  std::pair<int64_t, int64_t> extent(int32_t chunk) const {
+    if (chunk < 0 || chunk >= numChunks()) [[unlikely]] {
+      throw std::out_of_range("stored fields: invalid chunk number");
+    }
+    auto [start, end] = offsets.valuesAt(chunk + 1);
+    if (start < 0 || end <= start || end > stored->chunksBytes) [[unlikely]] {
+      throw std::out_of_range("stored fields: invalid chunk offset pair");
+    }
+    return {start, end};
+  }
+
+  void read(std::vector<int64_t>& docs, std::vector<int64_t>& chunks) const {
+    docs.resize(numChunks());
+    chunks.resize(numChunks());
+    firstDocs.readValues(0, docs);
+    offsets.readValues(0, chunks);
+  }
+};
+
+// The encoded document views borrow the caller's decoded scratch.
+class DecodedStoredChunk {
+  std::string_view bytes;
+  int32_t docs = 0;
+
+public:
+  template <class Buffer>
+  static DecodedStoredChunk decode(std::string_view frame, StoredChunkRoute route, const field_parts::Stored& stored,
+                                  const StoredDecompressionDictionary* dictionary,
+                                  StoredChunkDecompressor& decompressor, Buffer& scratch) {
+    if (frame.size() <= sizeof(int32_t) || route.number < 0 || route.number >= stored.numChunks
+        || route.firstDoc < 0 || route.endDoc <= route.firstDoc) [[unlikely]] {
+      throw std::out_of_range("stored fields: invalid chunk frame or doc interval");
+    }
+    int32_t size;
+    memcpy(&size, frame.data(), sizeof(size));
+    frame.remove_prefix(sizeof(size));
+    int32_t count = route.endDoc - route.firstDoc;
+    if (size < (int64_t)count * (int64_t)sizeof(int32_t) || size > stored.maxChunkBytes
+        || (stored.codec == StoredChunkFormat::LZ4 && frame.size() > INT32_MAX)) [[unlikely]] {
+      throw std::out_of_range("stored fields: invalid decoded chunk size");
+    }
+    scratch.resize((size_t)size);
+    decompressor.decompress(stored.codec, dictionary, frame.data(), frame.size(), scratch.data(), scratch.size());
+    DecodedStoredChunk decoded;
+    decoded.bytes = {scratch.data(), scratch.size()};
+    decoded.docs = count;
+    return decoded;
+  }
+
+  std::string_view doc(int32_t i) const {
+    assert(i >= 0 && i < docs);
+    const int32_t* offsets = (const int32_t*)bytes.data();
+    int32_t start = offsets[i];
+    int32_t end = i + 1 < docs ? offsets[i + 1] : (int32_t)bytes.size();
+    assert(start >= (int64_t)docs * (int64_t)sizeof(int32_t) && start < end && (size_t)end <= bytes.size());
+    return {bytes.data() + start, (size_t)(end - start)};
+  }
+
+  // A field selector can skip values without allocating or materializing their views.
+  template <class Scratch, class Select, class Callback>
+  bool visit(int32_t i, [[maybe_unused]] size_t fieldCount, Scratch& values, Select&& select, Callback&& callback) const {
+    auto encoded = doc(i);
+    const char* p = encoded.data();
+    const char* end = p + encoded.size();
+    uint32_t fields = InputStream::readVint(p, end);
+    bool any = false;
+    for (uint32_t field = 0; field < fields; ++field) {
+      uint32_t fid = InputStream::readVint(p, end);
+      uint32_t count = InputStream::readVint(p, end);
+      assert(fid < fieldCount);
+      if (!select(fid)) {
+        for (uint32_t v = 0; v < count; ++v) {
+          uint32_t len = InputStream::readVint(p, end);
+          p += len;
+        }
+        continue;
+      }
+      values.clear();
+      values.reserve(count);
+      for (uint32_t v = 0; v < count; ++v) {
+        uint32_t len = InputStream::readVint(p, end);
+        values.emplace_back(p, len);
+        p += len;
+      }
+      callback(fid, std::span<const std::string_view>(values));
+      any = true;
+    }
+    return any;
+  }
+
+  template <class Scratch, class Callback>
+  void readDoc(int32_t i, std::span<const PackedTerm> names, Scratch& values, Callback&& callback) const {
+    visit(i, names.size(), values, [](uint32_t) { return true; },
+          [&](uint32_t fid, auto views) { callback(std::string_view(names[fid]), views); });
+  }
+
+  template <class Scratch, class Callback>
+  bool readFieldById(int32_t i, int32_t fid, size_t fieldCount, Scratch& values, Callback&& callback) const {
+    return visit(i, fieldCount, values, [&](uint32_t field) { return (int32_t)field == fid; },
+                 [&](uint32_t, auto views) { callback(views); });
+  }
+};
 
 ///
 /// Reader for stored fields written by StoredFieldsWriter.
@@ -54,18 +230,13 @@ private:
   const StoredDecompressionDictionary* dictionaryDecoder;
   const char* chunks = nullptr;
   int32_t maxdoc = 0;
-  MonoReader firstDocCol;     // chunkN -> firstDocID
-  MonoReader chunkOffsetCol;  // chunkN -> file offset (numChunks+1 entries)
+  StoredChunkDirectory directory;
+  DecodedStoredChunk decoded;
 
   std::vector<char> scratch;
   std::vector<std::string_view> valueSpanScratch;
-  int32_t cachedChunkNum = -1;
+  StoredChunkRoute cachedRoute;
   StoredChunkDecompressor decompressor;
-
-  struct ChunkLookup {
-    int32_t chunkNum;
-    int32_t firstDocID;
-  };
 
 public:
   // COPY_CHUNKS opens the directories needed for verbatim chunk copying.
@@ -84,9 +255,9 @@ public:
 
     auto context = segmentReadContext(reader.core(), fieldInfo, stored->chunkOffsets.location.filenum());
     // The chunk index routes a doc to its chunk, so it is metadata.
-    firstDocCol = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, PartKind::STORED_INDEX, context.field);
-    chunkOffsetCol = MonoReader(reader.core(), stored->chunkOffsets, (int64_t)stored->numChunks + 1, PartKind::STORED_INDEX, context.field);
-    chunkOffsetCol.requireLast(stored->chunksBytes, context, "last chunk offset differs from the chunks length");
+    auto firstDocs = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, PartKind::STORED_INDEX, context.field);
+    auto offsets = MonoReader(reader.core(), stored->chunkOffsets, (int64_t)stored->numChunks + 1, PartKind::STORED_INDEX, context.field);
+    directory = StoredChunkDirectory(*stored, maxdoc, firstDocs, offsets, context);
   }
 
   // Invokes callback once for each stored-field entry on docID:
@@ -101,44 +272,8 @@ public:
   // contract).  Docs with nothing stored produce no callbacks.
   template <class Callback>
   void readDoc(int32_t docID, Callback&& callback) {
-    assert(docID >= 0 && docID < maxdoc);
-
-    auto [chunkNum, firstDocInChunk] = findChunk(docID);
-    int32_t firstDocInNext = (chunkNum + 1 < numChunks())
-        ? (int32_t)firstDocCol.valueAt(chunkNum + 1)
-        : maxdoc;
-    int32_t numDocsInChunk = firstDocInNext - firstDocInChunk;
-    int32_t docIndex = docID - firstDocInChunk;
-    assert(docIndex >= 0 && docIndex < numDocsInChunk);
-
-    decompressChunk(chunkNum);
-
-    const char* buf = scratch.data();
-    const int32_t* offsets = reinterpret_cast<const int32_t*>(buf);
-    int32_t docStart = offsets[docIndex];
-    int32_t docEnd = (docIndex + 1 < numDocsInChunk)
-        ? offsets[docIndex + 1]
-        : (int32_t)scratch.size();
-    assert(docStart <= docEnd);
-
-    const char* p = buf + docStart;
-    const char* pend = buf + docEnd;
-    uint32_t numFields = InputStream::readVint(p, pend);
-    for (uint32_t i = 0; i < numFields; i++) {
-      uint32_t fid = InputStream::readVint(p, pend);
-      uint32_t numValues = InputStream::readVint(p, pend);
-      assert(fid < metadata->fieldNames().size());
-      auto fieldName = std::string_view(metadata->fieldNames()[fid]);
-      valueSpanScratch.resize(0);
-      valueSpanScratch.reserve(numValues);
-      for (uint32_t v = 0; v < numValues; v++) {
-        uint32_t length = InputStream::readVint(p, pend);
-        valueSpanScratch.emplace_back(p, length);
-        p += length;
-      }
-      callback(fieldName, std::span<const std::string_view>(valueSpanScratch));
-    }
-    assert(p == pend);
+    auto route = chunkForDoc(docID);
+    decoded.readDoc(docID - route.firstDoc, fieldNames(), valueSpanScratch, std::forward<Callback>(callback));
   }
 
   // Returns the segment-local field id for fieldName, or -1 if this
@@ -146,12 +281,12 @@ public:
   // docs should resolve the fid once and use readFieldById to avoid a
   // per-call linear scan over the field table.
   int32_t fieldId(std::string_view fieldName) const {
-    return findFieldId(fieldName);
+    return metadata->fieldId(fieldName);
   }
 
   // Does this resource contain any entries for fieldName?
   bool hasField(std::string_view fieldName) const {
-    return findFieldId(fieldName) >= 0;
+    return fieldId(fieldName) >= 0;
   }
 
   // Read only the entries for fieldName in docID.  See readFieldById for
@@ -160,7 +295,7 @@ public:
   // per-call linear scan over the field table.
   template <class Callback>
   bool readField(int32_t docID, std::string_view fieldName, Callback&& callback) {
-    int32_t targetFid = findFieldId(fieldName);
+    int32_t targetFid = fieldId(fieldName);
     if (targetFid < 0) return false;
     return readFieldById(docID, targetFid, std::forward<Callback>(callback));
   }
@@ -178,52 +313,10 @@ public:
   // value views - cheap to call even on docs with many stored fields.
   template <class Callback>
   bool readFieldById(int32_t docID, int32_t targetFid, Callback&& callback) {
-    assert(docID >= 0 && docID < maxdoc);
-    assert(targetFid >= 0 && (size_t)targetFid < metadata->fieldNames().size());
-
-    auto [chunkNum, firstDocInChunk] = findChunk(docID);
-    int32_t firstDocInNext = (chunkNum + 1 < numChunks())
-        ? (int32_t)firstDocCol.valueAt(chunkNum + 1)
-        : maxdoc;
-    int32_t numDocsInChunk = firstDocInNext - firstDocInChunk;
-    int32_t docIndex = docID - firstDocInChunk;
-    assert(docIndex >= 0 && docIndex < numDocsInChunk);
-
-    decompressChunk(chunkNum);
-
-    const char* buf = scratch.data();
-    const int32_t* offsets = reinterpret_cast<const int32_t*>(buf);
-    int32_t docStart = offsets[docIndex];
-    int32_t docEnd = (docIndex + 1 < numDocsInChunk)
-        ? offsets[docIndex + 1]
-        : (int32_t)scratch.size();
-
-    const char* p = buf + docStart;
-    const char* pend = buf + docEnd;
-    uint32_t numFields = InputStream::readVint(p, pend);
-    bool any = false;
-    for (uint32_t i = 0; i < numFields; i++) {
-      uint32_t fid = InputStream::readVint(p, pend);
-      uint32_t numValues = InputStream::readVint(p, pend);
-      if ((int32_t)fid != targetFid) {
-        // Skip past value bytes without populating the scratch buffer.
-        for (uint32_t v = 0; v < numValues; v++) {
-          uint32_t length = InputStream::readVint(p, pend);
-          p += length;
-        }
-        continue;
-      }
-      valueSpanScratch.resize(0);
-      valueSpanScratch.reserve(numValues);
-      for (uint32_t v = 0; v < numValues; v++) {
-        uint32_t length = InputStream::readVint(p, pend);
-        valueSpanScratch.emplace_back(p, length);
-        p += length;
-      }
-      callback(std::span<const std::string_view>(valueSpanScratch));
-      any = true;
-    }
-    return any;
+    assert(targetFid >= 0 && (size_t)targetFid < fieldNames().size());
+    auto route = chunkForDoc(docID);
+    return decoded.readFieldById(docID - route.firstDoc, targetFid, fieldNames().size(),
+                                 valueSpanScratch, std::forward<Callback>(callback));
   }
 
   int32_t numChunks() const { return stored->numChunks; }
@@ -244,15 +337,10 @@ public:
   // from the callback stops the visit; views expire on the next chunk read.
   template <class Callback>
   void readChunkDocs(int32_t chunkNum, Callback&& callback) {
-    assert(chunkNum >= 0 && chunkNum < numChunks());
-    int32_t first = (int32_t)firstDocCol.valueAt(chunkNum);
-    int32_t end = chunkNum + 1 < numChunks() ? (int32_t)firstDocCol.valueAt(chunkNum + 1) : maxdoc;
-    decompressChunk(chunkNum);
-    const int32_t* offsets = (const int32_t*)scratch.data();
-    for (int32_t doc = first; doc < end; doc++) {
-      int32_t start = offsets[doc - first];
-      int32_t limit = doc + 1 < end ? offsets[doc + 1 - first] : (int32_t)scratch.size();
-      if (!callback(doc, std::string_view(scratch.data() + start, (size_t)(limit - start)))) return;
+    auto route = directory.at(chunkNum);
+    decompressChunk(route);
+    for (int32_t doc = route.firstDoc; doc < route.endDoc; doc++) {
+      if (!callback(doc, decoded.doc(doc - route.firstDoc))) return;
     }
   }
 
@@ -286,84 +374,24 @@ public:
   // relative to the region start (the final chunk offset is not included).
   void readChunkDirectory(std::vector<int64_t>& firstDocs,
                           std::vector<int64_t>& fileOffsets) const {
-    auto chunkCount = numChunks();
-    firstDocs.resize((size_t)chunkCount);
-    fileOffsets.resize((size_t)chunkCount);
-    for (int32_t i = 0; i < chunkCount; i++) {
-      firstDocs[(size_t)i] = firstDocCol.valueAt(i);
-      fileOffsets[(size_t)i] = chunkOffsetCol.valueAt(i);
-    }
+    directory.read(firstDocs, fileOffsets);
   }
 
 private:
-  // Linear scan of the field table; typical segments have O(10) stored fields, so
-  // a map isn't worth the overhead.
-  int32_t findFieldId(std::string_view fieldName) const {
-    auto names = fieldNames();
-    for (size_t i = 0; i < names.size(); i++) {
-      if (names[i] == fieldName) return (int32_t)i;
-    }
-    return -1;
+  StoredChunkRoute chunkForDoc(int32_t doc) {
+    if (doc >= cachedRoute.firstDoc && doc < cachedRoute.endDoc) return cachedRoute;
+    auto route = directory.route(doc);
+    decompressChunk(route);
+    return route;
   }
 
-  // Interpolation search for the largest chunkNum where
-  // firstDocCol[chunkNum] <= docID.  Chunk size is variable (capped by
-  // uncompressed bytes or doc count), but within a single segment the
-  // docs-per-chunk distribution is usually narrow, so a proportion-based
-  // first guess lands close to the correct chunk and the linear adjust
-  // usually walks zero or one steps.  MonoReader's valueAt is O(1) per
-  // probe but not free (block decode + interpolation), so we only read it
-  // on the probes we actually need.  Worst case (highly skewed doc sizes)
-  // degrades to linear scan from the first guess.
-  //
-  // Returns both the chunk number and the chunk's first docID, which the
-  // caller uses without a redundant valueAt().
-  ChunkLookup findChunk(int32_t docID) const {
-    const auto chunkCount = numChunks();
-    int32_t guess = (int32_t)((int64_t)docID * chunkCount / maxdoc);
-    if (guess >= chunkCount) guess = chunkCount - 1;
-    if (guess < 0) guess = 0;
-
-    int32_t firstDoc = (int32_t)firstDocCol.valueAt(guess);
-    if (firstDoc <= docID) {
-      // Walk forward while the next chunk's first doc is also <= docID.
-      // If we advance at all, the new position was already confirmed by
-      // this very probe - no need to verify backward afterwards.
-      while (guess + 1 < chunkCount) {
-        int32_t nextFirst = (int32_t)firstDocCol.valueAt(guess + 1);
-        if (nextFirst > docID) break;
-        guess++;
-        firstDoc = nextFirst;
-      }
-    } else {
-      // Initial guess was too high; walk backward until firstDoc <= docID.
-      do {
-        assert(guess > 0);  // chunk 0's firstDoc is 0 <= any valid docID
-        guess--;
-        firstDoc = (int32_t)firstDocCol.valueAt(guess);
-      } while (firstDoc > docID);
-    }
-    return {guess, firstDoc};
-  }
-
-  void decompressChunk(int32_t chunkNum) {
-    if (chunkNum == cachedChunkNum) {
-      return;
-    }
-    int64_t off = chunkOffsetCol.valueAt(chunkNum);
-    int64_t nextOff = chunkOffsetCol.valueAt(chunkNum + 1);
-
-    const char* chunkPtr = chunks + off;
-    int32_t uncompressedSize;
-    memcpy(&uncompressedSize, chunkPtr, sizeof(int32_t));
-    chunkPtr += sizeof(int32_t);
-    int32_t compressedSize = (int32_t)(nextOff - off) - (int32_t)sizeof(int32_t);
-
-    scratch.resize((size_t)uncompressedSize);
-    decompressor.decompress(stored->codec, dictionaryDecoder,
-                            chunkPtr, (size_t)compressedSize,
-                            scratch.data(), scratch.size());
-    cachedChunkNum = chunkNum;
+  void decompressChunk(StoredChunkRoute route) {
+    if (route.number == cachedRoute.number) return;
+    auto [start, end] = directory.extent(route.number);
+    cachedRoute = {};
+    decoded = DecodedStoredChunk::decode({chunks + start, (size_t)(end - start)}, route, *stored,
+                                        dictionaryDecoder, decompressor, scratch);
+    cachedRoute = route;
   }
 };
 

@@ -6,6 +6,7 @@
 #include <format>
 #include <stdexcept>
 
+#include "luxir/query/BooleanQuery.h"
 #include "luxir/query/CatalogPredicates.h"
 #include "luxir/query/MatchNoDocsQuery.h"
 #include "luxir/query/CatalogSummaryView.h"
@@ -17,7 +18,7 @@ namespace luxir {
 Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, float multiplier) {
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
   auto& membership = planning.pruning->membership(query, planning);
-  const auto& mask = membership.mask;
+  auto& mask = membership.mask;
   bool firstWeight = !std::exchange(membership.weightAttempted, true);
   bool mayPrepare = query.mayRequirePreparation();
   bool emptyWeight = !mayPrepare && mask.none();
@@ -26,8 +27,20 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
 #endif
   auto previousSegments = std::exchange(consumerSegments, mask.consumers());
   auto restoreSegments = scope_guard([&] { consumerSegments = previousSegments; });
-  auto* weight = emptyWeight ? pool.make<MatchNoDocsQuery::Weight>(*this, query, flags)
-                             : query.buildWeight(*this, flags, multiplier);
+  Query::Weight* weight;
+  if (emptyWeight) {
+    if (mask.hasExactExclusions() && rootReads) rootReads->noteChildProof(mask);
+    weight = pool.make<MatchNoDocsQuery::Weight>(*this, query, flags);
+  } else if (topReader.hasCachedBaseImages() && !QueryPruning::disableForTests) {
+    auto* previousMembership = std::exchange(cachedMembership, &mask);
+    auto restoreMembership = scope_guard([&] { cachedMembership = previousMembership; });
+    weight = !mask.proofFinal() || rootReads
+        ? buildCachedRoot(query, flags, multiplier, mask)
+        : buildDeferredWeight(query, flags, multiplier);
+    if (rootReads) rootReads->noteChildProof(mask);
+  } else {
+    weight = query.buildWeight(*this, flags, multiplier);
+  }
   assert(!weight->needsPrepare() || mayPrepare);
   if (mask.prunesAny()) {
     weight->membership = &mask;
@@ -48,6 +61,78 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
   return weight;
 }
 
+Query::Weight* Query::Context::buildDeferredWeight(Query& query, int32_t flags, float multiplier) {
+  auto* previous = std::exchange(deferredOwner, &query);
+  auto restore = scope_guard([&] { deferredOwner = previous; });
+  return query.buildWeight(*this, flags, multiplier);
+}
+
+Query::Weight* Query::Context::buildCachedRoot(Query& query, int32_t flags, float multiplier,
+                                              SegmentMask& mask) {
+  RootTermReads pending(mask, query.getKind() != QueryKind::TERM, rootReads);
+  auto* previous = std::exchange(rootReads, &pending);
+  auto restore = scope_guard([&] { rootReads = previous; });
+  auto* weight = buildDeferredWeight(query, flags, multiplier);
+  if (!mask.proofFinal() && (!pending.absences.empty() || !pending.childProofs.empty())) {
+    auto evidence = [&](const PlanningContext& space, size_t ord, std::string_view field, std::string_view term) {
+      using Evidence = QueryPruning::TermEvidence;
+      using Status = CachedTermInfo::SegmentFacts::Status;
+      auto absent = [&](const TermFactsCache& cache) {
+        auto* facts = cache.exactFacts(ord, field, term);
+        return facts && facts->status == Status::ABSENT;
+      };
+      if (&space == &planning && absent(termFacts)) return Evidence::ABSENT;
+      if (space.sharedTermFacts && *space.sharedTermFacts) {
+        auto& shared = **space.sharedTermFacts;
+        if ((&space != &planning || &shared != &termFacts) && absent(shared)) return Evidence::ABSENT;
+      }
+      // A private child can supply facts its planning space does not publish.
+      for (auto* cache : pending.witnessCaches) {
+        if (cache != &termFacts && &cache->ownerReader() == &space.topReader && absent(*cache)) return Evidence::ABSENT;
+      }
+      return Evidence::POSSIBLE;
+    };
+    for (const auto& segment : topReader.segments()) {
+      size_t ord = (size_t)segment.ord;
+      if (!mask.test(ord)) continue;
+      if (std::ranges::any_of(pending.childProofs, [&](const auto* child) { return child->excludedExactly(ord); })
+          || std::ranges::any_of(pending.absences, [&](const auto* witness) {
+            auto facts = witness->cold->segments;
+            return ord < facts.size() && facts[ord].status == CachedTermInfo::SegmentFacts::Status::ABSENT;
+          })) {
+        planning.pruning->refine(query, planning, mask, ord, evidence, false);
+      }
+    }
+  }
+  if (!mask.proofFinal()) mask.finishProof();
+  termFacts.bindProducts(pending);
+  for (auto* route = pending.routeHead; route; route = route->next) BooleanQuery::finishExclusionRouting(*route);
+  return weight;
+}
+
+Query::Weight* Query::Context::buildPreparationFilter(Query& query, int32_t flags) {
+  if (hasCatalogRestriction()) return createRootWeight(query, flags);
+  return buildIndependentChild(*this, query, flags);
+}
+
+Query::Weight* Query::Context::buildIndependentChild(Context& target, Query& query, int32_t flags) {
+  if (!rootReads && !target.cachedMembership && target.consumerSegments.all()) return query.buildWeight(target, flags);
+  auto* pending = rootReads;
+  auto* previous = std::exchange(target.rootReads, pending);
+  auto* previousOwner = std::exchange(target.deferredOwner, nullptr);
+  auto previousSegments = std::exchange(target.consumerSegments, SegmentSet());
+  auto* previousMembership = std::exchange(target.cachedMembership, nullptr);
+  bool independent = pending && std::exchange(pending->independent, true);
+  auto restore = scope_guard([&] {
+    if (pending) pending->independent = independent;
+    target.rootReads = previous;
+    target.deferredOwner = previousOwner;
+    target.consumerSegments = previousSegments;
+    target.cachedMembership = previousMembership;
+  });
+  return query.buildWeight(target, flags);
+}
+
 QueryPruning::Membership& QueryPruning::membership(const Query& query, const Query::PlanningContext& planning) {
   auto found = membershipMemo.find({&planning, &query});
   if (found != membershipMemo.end()) return found->second;
@@ -61,14 +146,37 @@ QueryPruning::Membership& QueryPruning::membership(const Query& query, const Que
       CatalogSummaryView view(*this, planning, segment.ord, describe ? &reason : nullptr);
       if (query.mayMatch(view) != Query::MatchState::EMPTY) continue;
       size_t ord = (size_t)segment.ord;
-      mask.exclude(ord);
+      mask.excludeCatalog(ord);
       if (describe) {
         if (mask.reasons.empty()) mask.reasons.resize(segments.size());
         mask.reasons[ord] = reason;
       }
     }
   }
+  mask.finishCatalog();
   return membershipMemo.emplace(PlanKey{&planning, &query}, Membership{std::move(mask)}).first->second;
+}
+
+QueryPruning::Verdict QueryPruning::refine(const Query& query, const Query::PlanningContext& planning,
+    SegmentMask& mask, size_t segment, const ExactEvidence& evidence, bool checkPending) {
+  if (!mask.test(segment)) return Verdict::EMPTY;
+  if (checkPending && query.mayMatch(CatalogSummaryView(*this, planning, (int32_t)segment, nullptr, &evidence, true))
+      != Query::MatchState::EMPTY) return Verdict::POSSIBLE;
+  bool describe = planning.proofNotes || planning.profiles;
+  std::string reason;
+  if (query.mayMatch(CatalogSummaryView(*this, planning, (int32_t)segment, describe ? &reason : nullptr, &evidence))
+      == Query::MatchState::EMPTY) {
+    // The first demand probe can reenter planning and settle this mask.
+    if (mask.test(segment)) {
+      mask.excludeExact(segment);
+      if (describe) {
+        if (mask.reasons.empty()) mask.reasons.resize(planning.topReader.segments().size());
+        mask.reasons[segment] = std::move(reason);
+      }
+    }
+    return Verdict::EMPTY;
+  }
+  return checkPending ? Verdict::PENDING : Verdict::POSSIBLE;
 }
 
 std::optional<const DecodedFieldRecord*> CatalogSummaryView::record(std::string_view field) const {
