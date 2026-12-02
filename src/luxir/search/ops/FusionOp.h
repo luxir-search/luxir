@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include "luxir/search/Reranker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -96,6 +97,8 @@ public:
   void materialize() override;
   // Bind the decorators against all materialized sources in source order.
   void bindDecorators();
+  std::vector<RerankPlan> rerankers;
+  void bindRerankers();
 
   bool needsCount() const {
     return fusionProto.count_limit.has_value()
@@ -493,6 +496,15 @@ public:
         return [this, subCalc]() { subCalc->acceptAll(taskGroup, fusedDomains); };
       });
 
+      RerankedList* ranked = nullptr;
+      if (!op.rerankers.empty() && op.topCount != 0) {
+        ranked = arenaCreate<RerankedList>(op.req.arena, op.req);
+        size_t depth = (size_t)std::min((int64_t)fusedList.size(), op.topCount);
+        for (const auto& stage : op.rerankers) depth = std::max(depth, std::min(fusedList.size(), (size_t)stage.window));
+        ranked->hits.reserve(depth);
+        for (size_t i = 0; i < depth; ++i) ranked->hits.push_back({fusedList[i].first, fusedList[i].second, fusedList[i].second, i});
+        ranked->run(op.req, op.rerankers);
+      }
       int64_t numCollected = std::min((int64_t)fusedList.size(), op.topCount);
       int64_t totalHits = (int64_t)fused.size();
       auto getDocList = [this](SearchResponse* resp) -> luxir::api::DocList& {
@@ -503,8 +515,8 @@ public:
 
       emitDocsResponse(op.req, *op.view, op.flags, getDocList,
         numCollected,
-        [this](int64_t i) { return fusedList[i].first; },
-        [this](int64_t i) { return fusedList[i].second; },
+        [this, ranked](int64_t i) { return ranked ? ranked->hits[(size_t)i].doc : fusedList[i].first; },
+        [this, ranked](int64_t i) { return ranked ? ranked->hits[(size_t)i].score : fusedList[i].second; },
         totalHits,
         op.fusionProto.fields,
         op.fusionProto.batch_size,
@@ -512,7 +524,7 @@ public:
         op.needsCount(),
         op.fusionProto.get_scores,
         op.fusionProto.document_format,
-        emission, {}, false, false, {}, op.decorators);
+        emission, {}, false, false, ranked ? std::span<const ExtraColumn>(ranked->columns) : std::span<const ExtraColumn>{}, op.decorators);
     }
   };
 

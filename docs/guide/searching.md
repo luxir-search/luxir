@@ -1412,3 +1412,46 @@ queries that need a prepare pass (kNN), and `row_ops` on fusion sources or on
 collapsed or diversified lists. Group operations on collapsed lists are
 unaffected. Row results count against the request's memory limit; their size
 grows with page size times the inner limit.
+
+## Reranking
+
+A compiled-in plugin can register a scorer that evaluates only a ranked list's
+head, after segment merging (or fusion) and before paging and decorators:
+
+```json
+{
+  "query": "body_t:search",
+  "limit": 10,
+  "get_scores": true,
+  "rerank": [
+    {"name": "my_ranker", "params": {}, "window": 100,
+     "timeout_ms": 1000, "on_error": "fail", "score_column": "model_score"}
+  ]
+}
+```
+
+`my_ranker` must be registered by a plugin linked into the executable. Core
+provides the stage runner, not a model or expression scorer.
+
+Stages execute in array order, each on the current head. A stage's `window`
+(default 100, maximum 10,000) stays fixed as `offset` and `limit` change. TopDocs
+collects enough candidates for the largest window and the requested page.
+Documents outside a stage's window retain their relative order below its head,
+even when their first-phase scores exceed its new scores. `get_scores` returns
+the final scores; optional `score_column` keeps that stage's scores attached to
+its documents through later stages. A hit outside the stage has no such value.
+
+The same `rerank` array is accepted directly on Fusion. It runs after fusion,
+using only the union of the explicitly configured source candidate pools;
+reranking does not increase the sources' limits. Counts and facet/sub-operation
+domains retain their first-phase meaning. Existing row/column formats, streaming
+and facet bucket children retain their ordinary response shape. `limit: 0`
+returns no hits; TopDocs performs no reranking for a count-only list.
+
+Each stage has `timeout_ms` (default 1,000, range 1..60,000) and `on_error`:
+`fail` (default) fails the request; `skip` leaves that stage's input untouched
+and adds a warning. Later stages continue after a skipped stage. Up to 16 stages
+are accepted. Collapse, diversify and field-sorted TopDocs lists cannot rerank.
+Row operations and reranking of individual Fusion sources are not supported;
+put reranking on the final Fusion instead. Decorators run on the returned page
+after all stages.

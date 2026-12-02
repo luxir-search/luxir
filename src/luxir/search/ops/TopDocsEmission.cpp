@@ -339,10 +339,21 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       } else if (foundGte) {
         found = qr.requirements.countLimit;
       }
+      RerankedList* ranked = nullptr;
+      int64_t emittedCount = (int64_t)scoreDocs.size();
+      if (!qr.rerankers.empty()) {
+        ranked = arenaCreate<RerankedList>(qr.req.arena, qr.req);
+        ranked->hits.reserve(scoreDocs.size());
+        for (const auto& hit : scoreDocs) ranked->hits.push_back({hit.doc, hit.score, hit.score, ranked->hits.size()});
+        ranked->run(qr.req, qr.rerankers);
+        auto limit = qr.topDocsProto.limit.value_or(10);
+        if (limit >= 0) emittedCount = std::min(emittedCount, qr.topDocsProto.offset) + std::min(limit, std::max((int64_t)0, emittedCount - qr.topDocsProto.offset));
+        extra.insert(extra.end(), ranked->columns.begin(), ranked->columns.end());
+      }
       emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
-        (int64_t)scoreDocs.size(),
-        [scoreDocs](int64_t i) { return scoreDocs[i].doc; },
-        [scoreDocs](int64_t i) { return scoreDocs[i].score; },
+        emittedCount,
+        [scoreDocs, ranked](int64_t i) { return ranked ? ranked->hits[(size_t)i].doc : scoreDocs[i].doc; },
+        [scoreDocs, ranked](int64_t i) { return ranked ? ranked->hits[(size_t)i].score : scoreDocs[i].score; },
         found,
         qr.topDocsProto.fields,
         qr.topDocsProto.batch_size,

@@ -1504,6 +1504,9 @@ struct from<JSON, luxir::api::TopDocs> {
           } else if (key == "ops") {
             decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, value.ops);
             glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
+          } else if (key == "rerank") {
+            decltype(auto) stages = ::hpp_proto::detail::as_modifiable(ctx, value.rerank);
+            glz::util::parse_repeated<O>(false, stages, ctx, vit, vend);
           } else if (key == "decorate") {
             decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, value.decorate);
             glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);
@@ -1575,6 +1578,9 @@ struct from<JSON, luxir::api::Fusion> {
               util::from_json<O>(value.method.template emplace<luxir::api::LinearFusion>(),
                                  ctx, vit, vend);
             }
+          } else if (key == "rerank") {
+            decltype(auto) stages = ::hpp_proto::detail::as_modifiable(ctx, value.rerank);
+            glz::util::parse_repeated<O>(false, stages, ctx, vit, vend);
           } else if (key == "decorate") {
             decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, value.decorate);
             glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);
@@ -1817,6 +1823,9 @@ struct from<JSON, luxir::api::SearchRequest> {
           } else if (key == "row_ops") {
             decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, shorthand().row_ops);
             glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
+          } else if (key == "rerank") {
+            decltype(auto) stages = ::hpp_proto::detail::as_modifiable(ctx, shorthand().rerank);
+            glz::util::parse_repeated<O>(false, stages, ctx, vit, vend);
           } else if (key == "decorate") {
             decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, shorthand().decorate);
             glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);

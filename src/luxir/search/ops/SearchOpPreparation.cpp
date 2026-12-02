@@ -33,6 +33,7 @@ void QueryFacetReq::declareReads(ReadDeclarer& reads) const {
 }
 
 void FusionOp::declareReads(ReadDeclarer& reads) const {
+  for (const auto& stage : rerankers) stage.scorer->declareReads(reads);
   if (!filters.empty()) declareFilterReads(reads, filters, sources.front()->planning, Query::NEED_SCORES);
 }
 
@@ -60,6 +61,15 @@ Query::Context& TopDocsReq::decoratorQueryContext() {
   return *weightContext;
 }
 
+void TopDocsReq::bindRerankers() {
+  HitDecorator::QuerySource bound{resultQuery, decoratorQueryContext()};
+  for (const auto& stage : rerankers) stage.scorer->bind({&bound, 1});
+}
+void FusionOp::bindRerankers() {
+  std::vector<HitDecorator::QuerySource> bound;
+  for (auto* source : sources) bound.push_back({source->resultQuery, source->decoratorQueryContext()});
+  for (const auto& stage : rerankers) stage.scorer->bind(bound);
+}
 void TopDocsReq::bindDecorators() {
   HitDecorator::QuerySource bound{resultQuery, decoratorQueryContext()};
   for (const auto& decorator : decorators) decorator->bind({&bound, 1});

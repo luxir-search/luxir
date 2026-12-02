@@ -6,6 +6,7 @@
 #include "luxir/index/MergePolicyRegistry.h"
 #include "luxir/plugin/Plugin.h"
 #include "luxir/search/HitDecorator.h"
+#include "luxir/search/Reranker.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/query/QueryRegistry.h"
 #include "luxir/search/SearchOpRegistry.h"
@@ -26,6 +27,7 @@ struct Registries {
   // Plugin HTTP routes.
   HttpRouteRegistry& http;
   HitDecoratorRegistry& hitDecorators;
+  RerankerRegistry& rerankers;
   // Segment merge policies, selected per collection (SchemaDef.merge_policy).
   MergePolicyRegistry& mergePolicies;
 

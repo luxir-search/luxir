@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include "luxir/search/Reranker.h"
 
 #include <algorithm>
 #include <array>
@@ -212,6 +213,8 @@ public:
 
   // Bind the decorators against this source's materialized query.
   void bindDecorators();
+  std::vector<RerankPlan> rerankers;
+  void bindRerankers();
   // Open the execution context on demand if cache-first selection omitted it.
   Query::Context& decoratorQueryContext();
   // Check execution traits after materializing a row operation.
