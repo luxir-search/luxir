@@ -963,6 +963,72 @@ public:
       }
     };
 
+    // calc2's keyed metric batches from a run-encoded column: no decode per
+    // doc and one ord mapping per run. A run with many in-domain docs goes to
+    // the calculators whole, which spares them an entry update per doc; the
+    // others fill batches. Returns the in-domain docs without a value.
+    LUXIR_NOINLINE int64_t keyedRunBatches(DocSet* domain, OrdColReader& column,
+                                           const OrdMap::SegToGlobal& mapping, int32_t maxDoc,
+                                           MergeableFieldFacetInline& data) {
+      static_assert(OrdValueBatches::BATCH_SIZE <= InlineColumnBatch::MAX_DOCS);
+      constexpr int32_t WHOLE_RUN_DOCS = 64;
+      OrdValueBatches::Batch batch;
+      // Where each run in `batch` ends.
+      std::array<uint16_t, OrdValueBatches::BATCH_SIZE> runEnds;
+      size_t runs = 0;
+      int64_t missing = 0;
+      auto docs = [&] { return std::span<const int32_t>(batch.docs, (size_t)batch.size); };
+      auto flush = [&] {
+        if (batch.size == 0) return;
+        data.counts.addKeyedBatch(std::span<const int64_t>(batch.ords, (size_t)batch.size), docs(),
+                                  std::span<const uint16_t>(runEnds.data(), runs));
+        batch.size = 0;
+        runs = 0;
+      };
+      auto addRun = [&](int64_t ord, const OrdRun& run) {
+        if (run.count < WHOLE_RUN_DOCS) {
+          // Room for the entries copyDocs and the fill below write past the run.
+          if (batch.size + WHOLE_RUN_DOCS + 8 > OrdValueBatches::BATCH_SIZE) flush();
+          run.copyDocs(batch.docs + batch.size);
+          int64_t* ords = batch.ords + batch.size;
+          for (int32_t i = 0; i < run.count; i += 8) std::fill_n(ords + i, 8, ord);
+          batch.size += run.count;
+          runEnds[runs++] = (uint16_t)batch.size;
+          return;
+        }
+        flush();
+        run.forEachDoc([&](int32_t doc) LUXIR_INLINE {
+          batch.docs[batch.size] = doc;
+          if (++batch.size == OrdValueBatches::BATCH_SIZE) {
+            data.counts.addRun(ord, docs());
+            batch.size = 0;
+          }
+        });
+        data.counts.addRun(ord, docs());
+        batch.size = 0;
+      };
+      if (!forEachOrdRun(domain, column, mapping, maxDoc, missing, addRun)) {
+        // A sparse array domain is walked by value (forEachOrdRun).
+        OrdValueBatches values(domain, column, mapping, maxDoc, false, nullptr);
+        while (values.next(batch)) flush();
+        return values.missing();
+      }
+      flush();
+      return missing;
+    }
+
+    // calc2's per-doc adds from a run-encoded column, a run's docs at a time.
+    LUXIR_NOINLINE void inlineRuns(DocSet* domain, int32_t segnum, int64_t& missing_num,
+                                   const OrdMap::SegToGlobal& mapping,
+                                   MergeableFieldFacetInline& data) {
+      ((FacetReq&)getOp()).facetSegOrdRuns(
+          domain, segnum, missing_num, mapping,
+          [&](int32_t docid, int64_t ord) { data.counts.add(ord, docid); },
+          [&](int64_t ord, const OrdRun& run) {
+            run.forEachDoc([&](int32_t docid) LUXIR_INLINE { data.counts.add(ord, docid); });
+          });
+    }
+
     void calc2(int32_t segnum, DocSet* domain,
                ExecutionProfilePieceState* profile) {
       inlineDriver.contribute([&](MergeableFieldFacetInline& data) {
@@ -1010,15 +1076,19 @@ public:
           // their columns for its docs and fold the values into the ords'
           // entries in one call.
           OrdColReader ordColReader(segment.postingsReader(), *fieldInfo);
-          OrdValueBatches values(domain, ordColReader, mapping, maxDoc,
-                                 false, nullptr);
-          OrdValueBatches::Batch batch;
-          while (values.next(batch)) {
-            data.counts.addKeyedBatch(
-                std::span<const int64_t>(batch.ords, (size_t)batch.size),
-                std::span<const int32_t>(batch.docs, (size_t)batch.size));
+          if (ordRunWalk(ordColReader)) {
+            data.missing_num += keyedRunBatches(domain, ordColReader, mapping, maxDoc, data);
+          } else {
+            OrdValueBatches values(domain, ordColReader, mapping, maxDoc,
+                                   false, nullptr);
+            OrdValueBatches::Batch batch;
+            while (values.next(batch)) {
+              data.counts.addKeyedBatch(
+                  std::span<const int64_t>(batch.ords, (size_t)batch.size),
+                  std::span<const int32_t>(batch.docs, (size_t)batch.size));
+            }
+            data.missing_num += values.missing();
           }
-          data.missing_num += values.missing();
           if (profile != nullptr) {
             profile->details.emplace_back("keyed metric batches");
           }
@@ -1029,14 +1099,49 @@ public:
         // segment's need none). Local staging may still win with enough
         // repeats; countSegment's skinny repeats>2 crossover is the prior art
         // for that measured follow-up.
-        facetReq.facetSegOrdCol(
-            domain, segnum, missing_num, mapping,
-            [&](int32_t docid, int64_t ord) LUXIR_INLINE {
-              data.counts.add(ord, docid);
-            });
+        if (found && ordRunColumn(*fieldInfo)) {
+          inlineRuns(domain, segnum, missing_num, mapping, data);
+        } else {
+          facetReq.facetSegOrdCol(
+              domain, segnum, missing_num, mapping,
+              [&](int32_t docid, int64_t ord) LUXIR_INLINE {
+                data.counts.add(ord, docid);
+              });
+        }
 
         data.missing_num += missing_num;
       });
+    }
+
+    // countSegment's column-domain count of a run-encoded column, one add
+    // per run into whichever counter the segment uses. Out of line, with
+    // explicit arguments, so countSegment's value loops keep their code.
+    // Returns the in-domain docs without a value.
+    LUXIR_NOINLINE static int64_t countRuns(
+        DocSet* domain, PostingsReader& postingsReader, const DecodedFieldRecord& fieldInfo,
+        const OrdMap::SegToGlobal& mapping, int32_t maxDoc, SpanCounter* countSpan,
+        MergeableStrData::CountVector* countVec, MergeableStrData::OrdHash* countMap,
+        SkinnyCounter8* countSkinny) {
+      OrdColReader column(postingsReader, fieldInfo);
+      int64_t missing = 0;
+      auto add = [&](int64_t ord, int64_t count) LUXIR_INLINE {
+        if (countSpan != nullptr) {
+          countSpan->increment(ord, count);
+        } else if (countVec != nullptr) {
+          (*countVec)[(size_t)ord] += count;
+        } else if (countMap != nullptr) {
+          (*countMap)[ord] += count;
+        } else {
+          countSkinny->increment(ord, count);
+        }
+      };
+      // A sparse array domain is walked by value (forEachOrdRun).
+      if (!forEachOrdRun(domain, column, mapping, maxDoc, missing,
+                         [&](int64_t ord, const OrdRun& run) { add(ord, run.count); })) {
+        forEachOrdValue(domain, column, mapping, maxDoc, missing,
+                        [&](int32_t, int64_t ord) LUXIR_INLINE { add(ord, 1); });
+      }
+      return missing;
     }
 
     void calcOrdMap(int32_t segnum, DocSet* domain,
@@ -1284,6 +1389,7 @@ public:
           } else if (strategy == FieldFacetCountKind::COLUMN_COMPLEMENT) {
             int64_t compMissing = 0;
             OrdColReader ordColReader(postingsReader, fieldInfo);
+            bool runColumn = ordRunColumn(fieldInfo);
             // Local staging is a SkinnyCounter, for skinny's reason: a u8
             // per term with per-ord overflow aggregated in its map, so
             // staging stays O(nTerms) no matter how many doc-value pairs
@@ -1311,15 +1417,22 @@ public:
             // the emit callback measured 5-15% on the O(nTerms) emit loop.
             if (stageWide) {
               std::vector<int32_t> localCounts((size_t)nTerms);
-              forEachComplementOrdValue(
-                  domainView, poolGuard.pool(), ordColReader, compMissing,
-                  thisOp().req.memoryTracker, thisOp().facetName,
-                  [&](int32_t docid, int64_t localOrd) LUXIR_INLINE {
-                    unused(docid);
-                    // The membership walk dedups ARRAY ords per doc, so
-                    // this counts the same doc-term pairs as docFreq.
-                    localCounts[(size_t)localOrd]++;
-                  });
+              if (runColumn) {
+                stageComplementRuns(domainView, poolGuard.pool(), ordColReader, compMissing,
+                                    [&](int64_t localOrd, int32_t count) {
+                                      localCounts[(size_t)localOrd] += count;
+                                    });
+              } else {
+                forEachComplementOrdValue(
+                    domainView, poolGuard.pool(), ordColReader, compMissing,
+                    thisOp().req.memoryTracker, thisOp().facetName,
+                    [&](int32_t docid, int64_t localOrd) LUXIR_INLINE {
+                      unused(docid);
+                      // The membership walk dedups ARRAY ords per doc, so
+                      // this counts the same doc-term pairs as docFreq.
+                      localCounts[(size_t)localOrd]++;
+                    });
+              }
               emitCounts([&](int64_t localOrd, int32_t docFreq) LUXIR_INLINE {
                 int32_t complementCount = localCounts[(size_t)localOrd];
                 assert(complementCount <= docFreq);
@@ -1330,24 +1443,42 @@ public:
               // callback stays a bare push (a hash probe inlined there
               // measured ~5ms/request at 99%/2Mu), and in this band the
               // sort is small by construction.
-              std::vector<int32_t> hits;
-              hits.reserve((size_t)domainView.compCard);
-              forEachComplementOrdValue(
-                  domainView, poolGuard.pool(), ordColReader, compMissing,
-                  thisOp().req.memoryTracker, thisOp().facetName,
-                  [&](int32_t docid, int64_t localOrd) LUXIR_INLINE {
-                    unused(docid);
-                    hits.push_back((int32_t)localOrd);
-                  });
-              std::sort(hits.begin(), hits.end());
               std::vector<std::pair<int32_t, int32_t>> side;
-              for (size_t i = 0; i < hits.size();) {
-                size_t j = i + 1;
-                while (j < hits.size() && hits[j] == hits[i]) {
-                  j++;
+              if (runColumn) {
+                // Runs arrive as (ord, count) pairs: aggregate them the same way.
+                stageComplementRuns(domainView, poolGuard.pool(), ordColReader, compMissing,
+                                    [&](int64_t localOrd, int32_t count) {
+                                      side.emplace_back((int32_t)localOrd, count);
+                                    });
+                std::sort(side.begin(), side.end());
+                size_t out = 0;
+                for (size_t i = 0; i < side.size(); i++) {
+                  if (out != 0 && side[out - 1].first == side[i].first) {
+                    side[out - 1].second += side[i].second;
+                  } else {
+                    side[out++] = side[i];
+                  }
                 }
-                side.emplace_back(hits[i], (int32_t)(j - i));
-                i = j;
+                side.resize(out);
+              } else {
+                std::vector<int32_t> hits;
+                hits.reserve((size_t)domainView.compCard);
+                forEachComplementOrdValue(
+                    domainView, poolGuard.pool(), ordColReader, compMissing,
+                    thisOp().req.memoryTracker, thisOp().facetName,
+                    [&](int32_t docid, int64_t localOrd) LUXIR_INLINE {
+                      unused(docid);
+                      hits.push_back((int32_t)localOrd);
+                    });
+                std::sort(hits.begin(), hits.end());
+                for (size_t i = 0; i < hits.size();) {
+                  size_t j = i + 1;
+                  while (j < hits.size() && hits[j] == hits[i]) {
+                    j++;
+                  }
+                  side.emplace_back(hits[i], (int32_t)(j - i));
+                  i = j;
+                }
               }
               size_t si = 0;
               int64_t next = side.empty()
@@ -1367,13 +1498,20 @@ public:
               });
             } else {
               SkinnyCounter<uint8_t, int32_t, int32_t> local((size_t)nTerms);
-              forEachComplementOrdValue(
-                  domainView, poolGuard.pool(), ordColReader, compMissing,
-                  thisOp().req.memoryTracker, thisOp().facetName,
-                  [&](int32_t docid, int64_t localOrd) LUXIR_INLINE {
-                    unused(docid);
-                    local.increment((int32_t)localOrd);
-                  });
+              if (runColumn) {
+                stageComplementRuns(domainView, poolGuard.pool(), ordColReader, compMissing,
+                                    [&](int64_t localOrd, int32_t count) {
+                                      local.increment((int32_t)localOrd, count);
+                                    });
+              } else {
+                forEachComplementOrdValue(
+                    domainView, poolGuard.pool(), ordColReader, compMissing,
+                    thisOp().req.memoryTracker, thisOp().facetName,
+                    [&](int32_t docid, int64_t localOrd) LUXIR_INLINE {
+                      unused(docid);
+                      local.increment((int32_t)localOrd);
+                    });
+              }
               std::vector<std::pair<int32_t, int32_t>> side(
                   local.overflow.begin(), local.overflow.end());
               std::sort(side.begin(), side.end());
@@ -1419,6 +1557,16 @@ public:
         }
 
         int64_t missing_num = 0;
+        // A run-encoded column counts a run at a time: one add per run
+        // that meets the domain, of its in-domain doc count. With adds
+        // that few, the per-value tuning below (lanes, local staging) has
+        // nothing to amortize.
+        if (ordRunColumn(fieldInfo)) {
+          data.missing_num += countRuns(domain, postingsReader, fieldInfo, mapping, maxDoc,
+                                        countSpan, countVec, countMap, countSkinny);
+          if (profile != nullptr) profile->details.emplace_back("run-encoded column, one add per run");
+          return;
+        }
         if (spanRep) {
           MergeableStrData::ensureRep(data, MergeableStrData::Rep::Span, globVals);
           assert(countSpan != nullptr);
@@ -1884,6 +2032,15 @@ public:
           int64_t missing_num = 0;
           DocSet* domain = input[segnum].get();
           selectedMap.visit([&](const auto& ownerOfOrd) {
+            // A run is a doc range with one owner: add it whole.
+            if (forEachOrdRun(
+                    domain, ordColReader, OrdMap::SegToGlobal::identity(), maxDoc,
+                    missing_num, [&](int64_t localOrd, const OrdRun& run) {
+                      int32_t owner = StrFacetSelectedOrdMap::owner(ownerOfOrd, localOrd);
+                      if (owner >= 0) addOrdRun(builders[(size_t)owner], run);
+                    })) {
+              return;
+            }
             forEachOrdDocument(
                 domain, ordColReader, OrdMap::SegToGlobal::identity(), maxDoc,
                 missing_num, thisOp().req.memoryTracker, thisOp().facetName,

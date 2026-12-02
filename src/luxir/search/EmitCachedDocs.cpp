@@ -47,7 +47,7 @@ class OrdColReader::Points::ArrayPrediction {
 public:
   ArrayPrediction(const Points& points, ReadView payload, ReadView metadata)
       : points(points), payload(payload), metadata(metadata) {
-    if (!points.predicted() || !points.positiveEntries() || payload.size() != points.values.bytes ||
+    if (!points.hasBlockRecords() || !points.positiveEntries() || payload.size() != points.values.bytes ||
         metadata.size() != points.metadata.bytes) [[unlikely]] {
       points.invalid("invalid bound predicted ordinal parts");
     }
@@ -65,6 +65,17 @@ public:
     const auto& info = current.record();
     uint32_t rank = (uint32_t)(first % BLOCK_SIZE);
     const char* base = info.bits ? payload.data() + info.payloadOffset : nullptr;
+    if (info.runs && info.bits) {
+      uint32_t count = (uint32_t)std::min<uint64_t>({end - first, BLOCK_SIZE - rank, BULK_SIZE});
+      uint32_t span = points.blockSpan(current.block());
+      const char* residuals = base + BlockRuns::bytes(span, info.runs);
+      BlockRuns(base, span, info.runs).forEach(rank, rank + count, [&](uint32_t run, uint32_t from, uint32_t to) {
+        uint32_t residual = LinearPack::select32(residuals, run, info.bits, current.mask());
+        std::fill(decoded + (from - rank), decoded + (to - rank), boundedOrdinal(reconstruct(info, from, residual)));
+      });
+      decodedStart = UINT64_MAX;
+      return {decoded, count};
+    }
     if (bulk) {
       uint32_t count = (uint32_t)std::min<uint64_t>(BULK_SIZE, points.count - runStart);
       uint32_t aligned = rank - runOffset;
@@ -170,7 +181,7 @@ template<bool Multiple, class Output>
       }
     }
   };
-  if (points.predicted()) {
+  if (points.hasBlockRecords()) {
     OrdColReader::Points::Projection::Bound ordinals(points.bindMetadata(views.ordinals[1]), views.ordinals[0]);
     walk(ordinals);
   } else {
@@ -309,7 +320,7 @@ template<class Output>
       if (field.docsBitmap()) project.template operator()<true, Poll>(visitValues);
       else project.template operator()<false, Poll>(visitValues);
     };
-    if (points.predicted()) {
+    if (points.hasBlockRecords()) {
       OrdColReader::Points::ArrayPrediction ordinals(points, views.ordinals, views.predictions);
       bool clustered = rows.size() >= 16 &&
           (uint64_t)(docs[rows.back()].docId() - docs[rows.front()].docId()) + 1 <= 2 * rows.size();
@@ -470,7 +481,9 @@ template<class Output>
   };
   // The reader checks each decoded ordinal against the dictionary.
   OrdColReader::PointOrds values(ordinals);
-  if (info.ordColumn()->mode == field_parts::OrdMode::PREDICTED) {
+  if (ordinals.runEncoded()) {
+    load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::RUNS>>(values);
+  } else if (info.ordColumn()->mode == field_parts::OrdMode::PREDICTED) {
     load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::PREDICTED>>(values);
   } else if (dense) {
     load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::DIRECT>, true>(values);

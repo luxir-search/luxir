@@ -244,6 +244,18 @@ void forEachSelectedBucketDoc(
     std::string_view label, Callback&& callback) {
   int64_t parentMissing = 0;
   if (!parentColumn.multiValued()) {
+    // A run's docs share one owner: look it up once per run.
+    if (forEachOrdRun(
+            domain, parentColumn, OrdMap::SegToGlobal::identity(), maxDoc,
+            parentMissing, [&](int64_t localOrd, const OrdRun& run) {
+              int32_t owner = StrFacetSelectedOrdMap::owner(selectedMap, localOrd);
+              if (owner < 0) return;
+              run.forEachDoc([&](int32_t docid) {
+                callback(docid, std::span<const int32_t>(&owner, 1));
+              });
+            })) {
+      return;
+    }
     forEachOrdValue(
         domain, parentColumn, OrdMap::SegToGlobal::identity(), maxDoc,
         parentMissing,

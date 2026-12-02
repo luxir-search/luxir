@@ -166,7 +166,7 @@ bool RetrievalBatch::OrdinalArrayRun::readLocal(RetrievalBatch& batch) {
   item.open(pins, range.file(), 1);
   ReadScopeAccess::ScopedPin fallback;
   const char* cover = nullptr;
-  if (!points.predicted() && geometry && geometry->chunks <= 2 * std::min<size_t>(rows, 64) &&
+  if (!points.hasBlockRecords() && geometry && geometry->chunks <= 2 * std::min<size_t>(rows, 64) &&
       ReadScopeAccess::ItemRead::fitsSlot(range)) {
     cover = item.tryBindScratch(part, 0, range.extent().length());
     if (cover) observeOrdinalRead([&] { return range; });

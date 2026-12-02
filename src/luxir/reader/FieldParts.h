@@ -119,7 +119,10 @@ struct NumberColumn {
 // a column that never stores zero packs ordinals 1..numTerms in
 // bit_width(numTerms - 1) bits. PREDICTED packs residuals against a
 // line fitted to each block of 4096 values. The fit is in the block metadata.
-enum class OrdMode : uint8_t { DIRECT, PREDICTED, LAST = PREDICTED };
+// RUNS stores each such block as maximal runs of one ordinal (BlockRuns), each
+// run's ordinal less the block's lowest. The block metadata is in the same
+// form (OrdColumnFormat::PredictedBlockInfo).
+enum class OrdMode : uint8_t { DIRECT, PREDICTED, RUNS, LAST = RUNS };
 // DOC_ID stores one entry per doc ID and uses zero for missing values.
 // RANK stores one entry per value, addressed through the doc rank.
 enum class OrdIndexing : uint8_t { DOC_ID, RANK, LAST = RANK };
@@ -127,7 +130,7 @@ enum class OrdIndexing : uint8_t { DOC_ID, RANK, LAST = RANK };
 // Column of term ordinals for a field that also has a term dictionary, opened by
 // OrdColReader.
 struct OrdColumn {
-  seg_location location;                       // Packed values followed immediately by predicted metadata.
+  seg_location location;                       // Packed values followed immediately by block metadata.
   uint64_t valuesBytes = 0;                    // Packed payload length, derived for DIRECT.
   OrdMode mode = OrdMode::DIRECT;              // Packing mode.
   OrdIndexing indexing = OrdIndexing::DOC_ID;  // Whether entries follow doc IDs or value ranks.
