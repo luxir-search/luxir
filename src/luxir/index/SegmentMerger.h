@@ -1634,11 +1634,14 @@ private:
     for (auto* field : fields) {
       ordMaps.emplace_back((size_t)field->record->indexedTotals().numTerms + 1);
     }
-    TextWriter textWriter(postingsWriter);
-    textWriter.startField(output.space, output);
-    mergeTermsTier<DocsEnumTier::DOCS, true>(textWriter, fields, nullptr,
-        std::nullopt, std::nullopt, pool, &ordMaps);
-    auto written = textWriter.endField();
+    // Scoped so its term index is freed before the column write.
+    auto written = [&] {
+      TextWriter textWriter(postingsWriter);
+      textWriter.startField(output.space, output);
+      mergeTermsTier<DocsEnumTier::DOCS, true>(textWriter, fields, nullptr,
+          std::nullopt, std::nullopt, pool, &ordMaps);
+      return textWriter.endField();
+    }();
 
     MergedSourceOrds ords(fields, ordMaps, postingsWriter.getMaxDoc(output.space));
     BasicOrdColWriter<MergedSourceOrds> writer(pool, postingsWriter, output.space, output.header.flags, ords);
@@ -1768,17 +1771,11 @@ private:
       merger.mergeTerms(writer, compactFields, false, FieldType::hasPositions(flags), nullptr,
                         output.plan.lower, output.plan.upper, rangePool, chargeTerms);
       output.result = writer.finishRange();
-      termsOut.flush(true);
       // Release the working set, keeping the term blocks and their block index
       // charged until stitch.
-      int64_t retained = (int64_t) termsOut.size()
-          + (int64_t) (output.result.termBlockOffsets.capacity() * sizeof(uint64_t))
-          + (int64_t)(output.result.runs.capacity() * sizeof(TextWriter::RunStart));
-      for (const auto& key : output.result.separatorKeys) {
-        retained += (int64_t) (sizeof(std::string) + key.capacity());
-      }
       output.termsGuard = admission.takeRamGuard();
-      output.termsGuard.forceResize(retained);
+      output.termsGuard.forceResize((int64_t)termsOut.size() + output.result.indexBytes());
+      termsOut.flush(true);
       Signal::emit("termRangeStreamsCheckedOut", &rangeOrd);
       output.docs = merger.postingsWriter.finishNonemptyStream(std::move(rangeStreams[0]));
       output.positions = merger.postingsWriter.finishNonemptyStream(std::move(rangeStreams[1]));
@@ -1792,7 +1789,7 @@ private:
       OutputStream& termsOut = *termsStream;
       std::vector<field_parts::TermRun> runs;
       std::string firstTerm;
-      TrieBuilder trieBuilder;
+      TextWriter::DictionaryTrie trieBuilder(merger.postingsWriter);
       std::string previousLastTerm;
       int64_t termOrd = 0;
       int32_t blockOrd = 0;
@@ -2022,6 +2019,14 @@ private:
       std::vector<BasicBKDWriter<BKDInt64Traits>::Point> rangePoints;
       bool rebuildGeo = hasGeoPoints(type, allFlags);
       bool rebuildRange = hasRangePoints(type, allFlags);
+      if (rebuildGeo || rebuildRange) {
+        // Upper bound (deleted docs drop out): no growth doubling. A range
+        // point is a (min, max) value pair.
+        int64_t values = 0;
+        for (auto* field : compactFields) values += field->record->numValues;
+        if (rebuildGeo) geoPoints.reserve((size_t)values);
+        else rangePoints.reserve((size_t)(values / 2));
+      }
       auto column = mergeIntCol(space, sortedFields, outputFieldInfo.header,
                                 rebuildGeo ? &geoPoints : nullptr,
                                 rebuildRange ? &rangePoints : nullptr);
