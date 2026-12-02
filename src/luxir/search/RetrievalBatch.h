@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <memory_resource>
@@ -21,6 +22,9 @@ class SearchRequest;
 class IndexReader;
 class segdoc;
 struct StoredReq;
+struct NativeValueOutput;
+struct IpValueOutput;
+namespace api { struct ArrStr; }
 
 class RetrievalBatch {
 public:
@@ -29,6 +33,7 @@ public:
     std::string_view* slot;
     std::pmr::memory_resource* memory;
     Writer write;
+    std::string_view source{}; // Stable schema name for a deferred IP conversion.
   };
 
 private:
@@ -44,13 +49,16 @@ private:
   struct StoredRun;
   struct StoredScratch;
   struct StoredState;
+  struct OrdinalRun;
+  struct OrdinalState;
 
   SearchRequest& req;
   RequestMemResource scratch; // Charges lookup spills and reusable stored decode buffers.
   std::mutex mutex;
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
-  ReadScope bodyPins; // Admits an owner only for recorded body reads.
+  std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
+  ReadScope bodyPins; // Short-lived pins for stored bodies and ordinal points.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
   void resolveSpills();
@@ -59,7 +67,8 @@ private:
   void resolveLimitedStored(std::pmr::vector<StoredRun>& runs, StoredScratch& buffers);
   void prepareStored(StoredRun& run, Frontier& reads, Frontier* persistent);
   bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
-  void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored);
+  void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored,
+             std::pmr::vector<OrdinalRun>& ordinals);
   void checkCancelled() const;
   static void writePoints(TermsEnum& terms, std::span<const Miss> points);
 
@@ -83,6 +92,16 @@ public:
     bool triedWhole = false; // Probe a whole dictionary or offsets table only once.
     std::pmr::vector<Miss> misses;
 
+    struct PreloadedPart {
+      ReadView resident;
+      std::optional<size_t> slot;
+      ReadView view(const Frontier& reads) const;
+    };
+    using Preload = std::array<PreloadedPart, 2>; // Dictionary blocks, then offsets.
+
+    Preload preload(Frontier& reads);
+    void bindPreload(const Preload& parts, const Frontier& reads);
+    void retainPreload(Preload& parts);
     bool tryWholeDictionary();
     void bindWholeDictionary(ReadView blocks, ReadView offsets);
     bool seekBlock(int32_t ordinal);
@@ -105,6 +124,16 @@ public:
   void deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
                           std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
                           std::pmr::memory_resource& output, uint64_t flags);
+  struct OrdinalSource {
+    const char* whole = nullptr; // Values followed by records, protected by the request.
+    bool points = false;
+  };
+  OrdinalSource ordinalSource(PostingsReader& reader, const DecodedFieldRecord& field);
+  template <typename Output>
+  void loadOrdinalPoints(PostingsReader& reader, const DecodedFieldRecord& field, FieldType& type,
+                         std::span<uint32_t> rows, std::span<const segdoc> segDocs,
+                         std::span<std::string_view> single, std::span<api::ArrStr> multiple,
+                         uint8_t* present, std::pmr::memory_resource& outputMemory, const Output& output);
   ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
   void defer(Dictionary& dictionary, int32_t ord, Destination destination);
   void finish(Dictionary& dictionary);

@@ -195,7 +195,8 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
 
-static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false) {
+static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false,
+                      bool residual = false, bool forcePoints = false) {
   CollectionHelper helper("retrieval_scattered");
   helper.clear();
   std::vector<Doc> docs;
@@ -203,8 +204,9 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   SplitMix64 rng(42);
   constexpr int blockSize = Postings::TERMS_BLOCK_SIZE;
   for (int i = 0; i < 3200; ++i) {
-    // IDs sort by insertion order even with an incompressible suffix.
-    auto id = std::format("id-{:05}", i);
+    // The numeric prefix determines ordinals even with an incompressible suffix.
+    int key = residual && i % 4 < 2 ? i ^ 1 : i;
+    auto id = std::format("id-{:05}", key);
     for (int left = suffixBytes; left > 0; left -= 16) {
       id += std::format("{:016x}", rng()).substr(0, std::min(left, 16));
     }
@@ -217,7 +219,8 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   {
     using Settings = OrdColWriterSettings;
     auto previous = Settings::setFormatOverrideForTests(
-        directColumn ? Settings::FormatOverride::DIRECT : Settings::FormatOverride::AUTO);
+        directColumn ? Settings::FormatOverride::DIRECT
+                     : residual ? Settings::FormatOverride::PREDICTED : Settings::FormatOverride::AUTO);
     auto restore = scope_guard([&] { Settings::setFormatOverrideForTests(previous); });
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   }
@@ -226,7 +229,9 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   const auto& idField = *index.reader()->segments().front().postingsReader().fieldInfo("id");
   ASSERT_EQ(directColumn ? field_parts::OrdMode::DIRECT : field_parts::OrdMode::PREDICTED,
             idField.ordColumn()->mode);
-  if (!directColumn) { ASSERT_EQ(0u, idField.ordColumn()->valuesBytes); }
+  if (!directColumn) {
+    ASSERT_EQ(residual, idField.ordColumn()->valuesBytes != 0);
+  }
   state.counters["ordinal_width"] = directColumn ? OrdColumnFormat::width(idField.indexedTotals().numTerms) : 0;
   auto dictionaryBytes = idField.terms()->dictionaryBytes + idField.termBlockOffsets().bytes;
   ASSERT_EQ(100, idField.termBlockCount());
@@ -239,6 +244,7 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   auto request = [&](const std::shared_ptr<IndexReader>& reader) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = reader;
+    req->testForceOrdinalPoints = forcePoints;
     req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(hits).documentFormat(api::DocFormat::COLUMNS);
     req->execute(-2);
     return req;
@@ -272,6 +278,14 @@ LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered100_small, 100, 0, true);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct10_large, 10, 96, false, true);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct100_small, 100, 0, false, true);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct100_large, 100, 96, false, true);
+
+static void BM_OrdinalPoints(benchmark::State& state, bool direct, bool force) {
+  BM_IdPage(state, 100, 0, false, direct, !direct, force);
+}
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_whole, true, false);
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_points, true, true);
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, residual_whole, false, false);
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, residual_points, false, true);
 
 static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
                           bool withId = false, bool withSecond = false) {

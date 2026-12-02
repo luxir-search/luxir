@@ -218,6 +218,7 @@ public:
   // is the engine seam that replaced the force_prepare wire arm (debug
   // machinery does not belong on the public API); nothing wire-facing sets it.
   bool testForcePrepare = false;
+  bool testForceOrdinalPoints = false; // Exercise point costs with all inputs resident.
 
   SearchRequest(SearchEngine& engine, const ReqProto& proto,
                 google::protobuf::Arena& arena,

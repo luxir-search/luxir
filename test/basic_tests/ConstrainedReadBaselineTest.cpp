@@ -529,7 +529,7 @@ TEST_P(ConstrainedReadBaselineTest, FarSeekAsksForWholeCommonDocs) {
   });
 }
 
-TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndKeepsOrdinalColumnWhole) {
+TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndOrdinalPoints) {
   SchemaBuilder schema;
   auto& field = schema.field("payload");
   field.type = api::FieldDef::FieldClass::TEXT;
@@ -547,7 +547,9 @@ TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndKeepsOrdinalColumn
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   readers([&](auto direct, auto cached, auto& counts) {
     auto& postings = direct->segments().front().postingsReader();
-    auto id = postings.fieldInfo("id")->ordColumn()->values();
+    const auto& idField = *postings.fieldInfo("id");
+    auto id = idField.ordColumn()->values();
+    uint64_t width = std::bit_width((uint64_t)idField.indexedTotals().numTerms);
     auto* field = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
     auto stored = field->stored()->chunks();
     StoredFieldsReader oracle(postings, *field);
@@ -568,8 +570,16 @@ TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndKeepsOrdinalColumn
       control->execute(-2);
       ASSERT_OK(control);
       auto req = run(cached);
+      req->testForceOrdinalPoints = true;
       Asks expected, actual;
-      addAsk(expected, postings.core(), slice, kind);
+      if (text) {
+        addAsk(expected, postings.core(), slice, kind);
+      } else {
+        for (int doc = 0; doc < 10; ++doc) {
+          uint64_t begin = doc * width / 8;
+          addAsk(expected, postings.core(), id.subSlice(begin, ((doc + 1) * width + 7) / 8 - begin), kind);
+        }
+      }
       counts.observeChecks([&](std::string_view name, ReadExtent extent, PartKind asked) {
         if (asked == kind) actual.emplace(name, asked, extent.offset(), extent.length());
       });

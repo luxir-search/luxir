@@ -213,14 +213,31 @@ class LogicalTrace {
     std::string file;
     ReadExtent extent;
     PartKind kind;
+    const InputFile* input;
   };
   std::mutex mutex;
   std::vector<Ask> asks;
 
 public:
-  void record(std::string_view file, ReadExtent extent, PartKind kind) {
+  LogicalTrace() {
+    Signal::listen("ordinalCoverMiss", [this](void* input, void* parts, void*) -> void* {
+      std::lock_guard lock(mutex);
+      for (const auto& [slice, kind] : *(const std::span<const SegmentCore::TypedSlice>*)parts) {
+        auto recent = asks | std::views::reverse;
+        auto found = std::ranges::find_if(recent, [&](const Ask& ask) {
+          return ask.input == input && ask.kind == kind && ask.extent.offset() == slice.location.offset()
+              && ask.extent.length() == slice.bytes;
+        });
+        if (found != recent.end()) asks.erase(std::next(found).base());
+      }
+      return nullptr;
+    });
+  }
+  ~LogicalTrace() { Signal::unlisten("ordinalCoverMiss"); }
+
+  void record(const InputFile& input, std::string_view file, ReadExtent extent, PartKind kind) {
     std::lock_guard lock(mutex);
-    asks.push_back({std::string(file), extent, kind});
+    asks.push_back({std::string(file), extent, kind, &input});
   }
   void clear() { asks.clear(); }
   auto entries() const { return std::span(asks); }
@@ -237,7 +254,7 @@ class TracedCacheDirectory final : public DelegatingDirectory {
     std::string name;
 
     void checkRead(ReadExtent extent, PartKind kind) const override {
-      if (trace) trace->record(name, extent, kind);
+      if (trace) trace->record(*this, name, extent, kind);
     }
 
   public:
@@ -659,7 +676,7 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
     }
     auto coldMark = counted ? counted->mark() : MeasuredDirectory::Mark();
     if (logical) {
-      for (const auto& [file, extent, kind] : logical->entries()) {
+      for (const auto& [file, extent, kind, input] : logical->entries()) {
         askedBytes[(size_t)kind] += extent.length();
         if (samples.empty()) {
           std::fprintf(stderr, "cold_ask %s %.*s %s %llu %llu\n", cell.c_str(), (int)file.size(), file.data(),
@@ -1071,11 +1088,12 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
   Chunks projected, consumed;
   bool replaced = false;
   using BodyRanges = std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>, std::less<>>;
-  BodyRanges actualBodies, expectedBodies;
+  BodyRanges actualBodies, expectedBodies, actualOrdinals, expectedOrdinals;
+  bool idPage = cell.shape == Shape::SMALL_PAGE && !cell.stored;
   for (const auto& [file, hits] : extents.storedLandings) {
     for (const auto& hit : hits) expectedBodies[file].emplace_back(hit.offset, hit.offset + hit.bytes);
   }
-  for (const auto& [file, extent, kind] : trace.entries()) {
+  for (const auto& [file, extent, kind, input] : trace.entries()) {
     int index = extents.segments.contains(file) ? extents.segments.at(file) : -1;
     bool deadPhrasePart = cell.shape == Shape::OR_ABSENT_PHRASE && extents.parts.contains(file)
         && std::ranges::any_of(extents.parts.at(file), [&](const LogicalPart& part) {
@@ -1092,7 +1110,14 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
     if (dead) continue;
     const char* windowed = nullptr;
     if (cell.shape == Shape::FAR_SEEK && kind == PartKind::DOCS) windowed = "first_docs";
-    if (cell.shape == Shape::SMALL_PAGE && kind == PartKind::COLUMN) windowed = "id_ordinals";
+    if (idPage && kind == PartKind::COLUMN && extents.parts.contains(file) &&
+        std::ranges::any_of(extents.parts.at(file), [&](const LogicalPart& part) {
+          return std::string_view(part.name) == "id_ordinals" && extent.offset() >= part.offset
+              && extent.end() <= part.offset + part.bytes;
+        })) {
+      actualOrdinals[file].emplace_back(extent.offset(), extent.end());
+      continue;
+    }
     if (cell.stored && kind == PartKind::STORED && extents.parts.contains(file)) {
       bool body = std::ranges::any_of(extents.parts.at(file), [&](const LogicalPart& part) {
         return std::string_view(part.name) == "stored_chunks"
@@ -1133,6 +1158,21 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
   unite(actualBodies);
   unite(expectedBodies);
   require(actualBodies == expectedBodies, "stored body asks differ from the hit chunk union");
+  if (idPage) {
+    for (const auto& [file, parts] : extents.parts) {
+      if (!std::ranges::any_of(parts, [](const LogicalPart& part) {
+        return std::string_view(part.name) == "id_ordinals";
+      })) continue;
+      for (const auto& point : extents.landings) {
+        ReadExtent need(sizes.at(file), point.offset, point.bytes);
+        addChunks(consumed, file, point.offset, need.protectedLength(), chunk);
+        expectedOrdinals[file].emplace_back(point.offset, point.offset + point.bytes);
+      }
+    }
+    unite(actualOrdinals);
+    unite(expectedOrdinals);
+    require(actualOrdinals == expectedOrdinals, "ordinal asks differ from the hit window union");
+  }
   for (const auto& [file, hits] : extents.storedLandings) {
     for (const auto& hit : hits) {
       ReadExtent extent(sizes.at(file), hit.offset, hit.bytes);
@@ -1146,10 +1186,11 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
       std::string_view name(part.name);
       bool oldStored = cell.stored && (name == "stored_chunks" || name == "stored_first_docs"
           || name == "stored_offsets" || name == "stored_names" || name == "stored_dictionary");
+      bool oldId = idPage && name == "id_ordinals";
       bool deadTerm = cell.dead(extents.segments.at(file))
           && (name == "first_docs" || name == "second_docs" || name == "norms" || name == "presence"
               || (cell.shape == Shape::ABSENT_PHRASE && (name == "first_pos" || name == "second_pos")));
-      if (oldStored || deadTerm) {
+      if (oldStored || oldId || deadTerm) {
         ReadExtent extent(sizes.at(file), part.offset, part.bytes);
         addChunks(parentProjected, file, part.offset, extent.protectedLength(), chunk);
       }
@@ -1159,7 +1200,7 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
       }
     }
   }
-  require(extents.landings.empty() || replaced, "whole extent missing from ample trace");
+  require(extents.landings.empty() || replaced || idPage, "whole extent missing from ample trace");
   Footprints result;
   result.consumed = chunkUnionBytes(consumed, sizes, chunk);
   result.projected = chunkUnionBytes(projected, sizes, chunk);
@@ -1223,7 +1264,10 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   require(engine.requestPinBytes() == 0, "baseline requires a zero request pin limit");
   bool ids = cell.shape == Shape::SMALL_PAGE && !cell.stored;
   auto run = [&](const std::shared_ptr<IndexReader>& reader, bool withIds, bool withStored) {
-    return request(engine, reader, cell.shape, withIds, cell.commonFirst, withStored);
+    auto req = request(engine, reader, cell.shape, withIds, cell.commonFirst, withStored);
+    // At unit scale a 64 KiB scoring read can cover the entire ordinal column.
+    req->testForceOrdinalPoints = unit_tests && ids;
+    return req;
   };
   auto directRequest = run(direct, ids, cell.stored);
   {
@@ -1341,6 +1385,10 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
       require(result.decodes == hitChunks, "stored retrieval did not decode once per hit chunk");
       require(result.retrievalWaves <= 2, "stored retrieval exceeded two waits");
       if (cell.isolateStored) require(result.retrievalWaves == 2, "isolated stored retrieval did not take two waits");
+    }
+    if (ids) {
+      require(cold->ok(), cold->errorMsg());
+      require(result.admissions == 0, "ordinal retrieval failed cache admission");
     }
     if (cold->ok()) {
       require(answer(*cold, "q", ids, cell.stored) == expected, "baseline differs from direct");
@@ -1511,13 +1559,14 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
     MemPool pool;
     TermsEnum terms(pool, reader, field);
     OrdColReader ords(reader, field);
+    auto metadata = field.ordBlockMetadata(seg.maxDoc());
+    if (metadata.bytes) add(PartKind::COLUMN_INDEX, metadata);
     int first = large ? 4601 : 901;
     for (int doc : {first, first + 1}) {
       auto values = column.values();
       uint64_t index = doc, width = std::bit_width((uint64_t)field.indexedTotals().numTerms), base = 0;
       if (format == OrdFormat::PREDICTED) {
-        auto record = field.ordBlockMetadata(seg.maxDoc()).subSlice(doc / 4096 * 32, 32);
-        add(PartKind::COLUMN_INDEX, record);
+        auto record = metadata.subSlice(doc / 4096 * 32, 32);
         OrdColumnFormat::PredictedBlockInfo info;
         memcpy(&info, reader.core().slice(record, PartKind::COLUMN_INDEX).data(), sizeof(info));
         base = info.payloadOffset;
@@ -1533,9 +1582,11 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
       if (large && ord) add(PartKind::TERM_BLOCKS, terms.blockPart(terms.blockForOrd(ord - 1).ordinal).slice);
     }
   }
+  bool validate = env("LUXIR_BENCH_ORDINAL_VALIDATE") == "1";
   auto run = [&](const auto& reader, bool project) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = reader;
+    req->testForceOrdinalPoints = validate;
     req->topDocs("q").matchQuery(body, "needle").withStats().fields({project ? name : "_score_"}).limit(2 * segments)
         .documentFormat(api::DocFormat::COLUMNS);
     req->execute(-2);
@@ -1545,6 +1596,20 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
   };
   auto expected = run(direct, true);
   uint64_t waits = 0, bytes = 0;
+  auto unite = [](const std::set<Ask>& ranges) {
+    std::vector<Ask> merged;
+    for (const auto& [file, kind, start, bytes] : ranges) {
+      if (!merged.empty() && std::get<0>(merged.back()) == file && std::get<1>(merged.back()) == kind) {
+        auto& [_, ignored, first, length] = merged.back();
+        if (start <= first + length) {
+          length = std::max(first + length, start + bytes) - first;
+          continue;
+        }
+      }
+      merged.emplace_back(file, kind, start, bytes);
+    }
+    return merged;
+  };
   ReadDelay delay;
   delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
   delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
@@ -1554,6 +1619,7 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
     options.capacityBytes = 128ULL << 20;
     options.chunkBytes = envNumber("LUXIR_BENCH_ID_CHUNK", "4096");
     options.reclaimReserveBytes = 0;
+    if (validate) options.headroom = false;
     auto storage = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
     auto core = std::make_shared<RoundCountingCore>(storage->engine(), counted->dispatch);
     auto trace = std::make_shared<LogicalTrace>();
@@ -1563,6 +1629,11 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
     auto before = counted->mark();
     core->sourceRounds = 0;
     trace->clear();
+    Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* {
+      trace->clear();
+      return nullptr;
+    });
+    auto clear = scope_guard([] { Signal::unlisten("retrievalBatch"); });
     auto start = std::chrono::steady_clock::now();
     auto actual = run(cached, true);
     state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
@@ -1571,14 +1642,13 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
     };
     require(std::ranges::equal(values(*actual), values(*expected)), "ordinal page differs from direct");
     std::set<Ask> asks;
-    for (const auto& [file, extent, kind] : trace->entries()) {
+    for (const auto& [file, extent, kind, input] : trace->entries()) {
       if (kind == PartKind::COLUMN || kind == PartKind::COLUMN_INDEX ||
           kind == PartKind::TERM_OFFSETS || kind == PartKind::TERM_BLOCKS) {
         asks.emplace(file, kind, extent.offset(), extent.length());
       }
     }
-    // Scoring can still touch its resident dictionary. Compare only files/ranges
-    // belonging to the projection through the independent oracle in the trace.
+    if (validate) require(unite(asks) == unite(oracle), "ordinal retrieval asks differ from the oracle");
     if (env("LUXIR_BENCH_COLD_TRACE") == "1") {
       auto log = [](const char* label, const auto& ranges) {
         for (const auto& [file, kind, start, bytes] : ranges) {
