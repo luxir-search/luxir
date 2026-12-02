@@ -362,9 +362,201 @@ struct IntZoneRun {
   std::span<const int32_t> docs;  // ARRAY: the domain docs in [begin, end)
 };
 
+// A zone walk reads a run-shaped block's runs under an array domain with at
+// least one doc per this many ranks; sparser ones point-read.
+constexpr int64_t INT_COL_ARRAY_RUN_DOCS = 16;
+// It counts a DICT block's codes where a leaf has at least this many values
+// per dictionary entry, so each valueCount stands for several values.
+constexpr uint64_t INT_COL_CODE_REPEATS = 8;
+
+// The in-domain values of ranks [from, to) of a zone walk (walkIntColZones),
+// as an IntZoneRun: their count, and for a needsDocs() visitor over a bitset
+// domain the domain words from rank `from` (copied into `shifted` when `from`
+// is not word-aligned). `docs` advances past an array domain's docs in it.
+template <class V>
+LUXIR_INLINE inline IntZoneRun intColDomainRun(int64_t from, int64_t to, IntZoneRun::Kind kind,
+                                        const uint64_t* words, const int32_t*& docs,
+                                        const int32_t* docsEnd, uint64_t* shifted) {
+  using Kind = IntZoneRun::Kind;
+  IntZoneRun run{from, to, 0, kind, nullptr, {}};
+  auto wordAt = [&](int64_t w) {
+    uint64_t word = words[w];
+    int64_t validBits = to - w * 64;
+    if (validBits < 64) word &= (1ULL << validBits) - 1;
+    return word;
+  };
+  if (kind == Kind::ALL) {
+    run.count = to - from;
+  } else if (kind == Kind::BITS) {
+    int64_t first = from / 64;
+    int64_t last = (to - 1) / 64;
+    for (int64_t w = first; w <= last; w++) {
+      uint64_t word = wordAt(w);
+      if (w == first) word &= ~0ULL << (from % 64);
+      run.count += std::popcount(word);
+    }
+    if (V::needsDocs() && run.count > 0) {
+      if (from % 64 == 0) {
+        run.words = words + first;
+      } else {
+        int shift = (int)(from % 64);
+        for (int64_t w = first, i = 0; w <= last; w++, i++) {
+          uint64_t high = w + 1 <= last ? words[w + 1] : 0;
+          shifted[i] = (words[w] >> shift) | (high << (64 - shift));
+        }
+        run.words = shifted;
+      }
+    }
+  } else {
+    const int32_t* stop = screaming::gallopLowerBound(docs, docsEnd, (int32_t)to);
+    run.docs = {docs, stop};
+    run.count = (int64_t)run.docs.size();
+    docs = stop;
+  }
+  return run;
+}
+
+// A run-shaped block's ranks [begin, end) of a zone walk, run by run
+// (walkIntColZones): `docs` to `docsEnd` are an array domain's docs there.
+// Out of line, so the frame walk that carries the other blocks keeps its
+// state in registers.
+template <class V>
+LUXIR_NOINLINE void walkIntColRuns(const NumColumn& values, int64_t begin, int64_t end,
+                                   IntZoneRun::Kind kind, const uint64_t* words,
+                                   const int32_t* docs, const int32_t* docsEnd, V& visitor) {
+  using Kind = IntZoneRun::Kind;
+  uint64_t shifted[NumColumnFormat::BLOCK_SIZE / 64 + 1];
+  values.forEachRun(begin, end, [&](int64_t from, int64_t to, int64_t value) {
+    IntZoneRun run = intColDomainRun<V>(from, to, kind, words, docs, docsEnd, shifted);
+    if (run.count == 0) return;
+    if constexpr (requires { visitor.valueRun(run, value); }) {
+      visitor.valueRun(run, value);
+    } else {
+      switch (visitor.zone(value, value)) {
+      case IntZoneVerdict::SKIP:
+        return;
+      case IntZoneVerdict::WHOLE:
+        visitor.run(run);
+        return;
+      case IntZoneVerdict::VALUES:
+        if (kind == Kind::ALL) {
+          for (int64_t rank = from; rank < to; rank++) visitor.value(rank, value);
+        } else if (kind == Kind::ARRAY) {
+          for (int32_t doc : run.docs) visitor.value((int64_t)doc, value);
+        } else {
+          for (int64_t w = from / 64; w * 64 < to; w++) {
+            uint64_t word = words[w];
+            if (to - w * 64 < 64) word &= (1ULL << (to - w * 64)) - 1;
+            if (w == from / 64) word &= ~0ULL << (from % 64);
+            for (; word != 0; word &= word - 1) {
+              visitor.value(w * 64 + std::countr_zero(word), value);
+            }
+          }
+        }
+        return;
+      }
+    }
+  });
+}
+
+// A DICT block's ranks [begin, end) of a zone walk with no array domain:
+// the dictionary codes of the in-domain values, counted, then handed to
+// visitor.valueCount once per code present, in code (value) order.
+template <class V>
+LUXIR_NOINLINE void countIntColCodes(const NumColumn& values, int64_t begin, int64_t end,
+                                     IntZoneRun::Kind kind, const uint64_t* words,
+                                     V& visitor) {
+  constexpr int64_t FRAME = NumColumnFormat::BULK_SIZE;
+  uint32_t counts[NumColumnFormat::MAX_DICT_SIZE];
+  auto dict = values.dictionary(begin / NumColumnFormat::BLOCK_SIZE);
+  std::fill_n(counts, dict.size(), 0u);
+  uint32_t codes[FRAME];
+  auto wordAt = [&](int64_t w) {
+    uint64_t word = words[w];
+    if (end - w * 64 < 64) word &= (1ULL << (end - w * 64)) - 1;
+    return word;
+  };
+  for (int64_t start = begin; start < end; start += FRAME) {
+    uint64_t lowWord = ~0ULL;
+    uint64_t highWord = ~0ULL;
+    if (kind == IntZoneRun::Kind::BITS) {
+      lowWord = wordAt(start / 64);
+      highWord = start + 64 < end ? wordAt(start / 64 + 1) : 0;
+      if ((lowWord | highWord) == 0) continue;
+    }
+    uint32_t count;
+    [[maybe_unused]] int64_t decoded = values.decodeResidualFrame(start, codes, count);
+    assert(decoded == start);
+    if (kind == IntZoneRun::Kind::ALL
+        || std::popcount(lowWord) + std::popcount(highWord) == (int)count) {
+      for (uint32_t i = 0; i < count; i++) counts[codes[i]]++;
+      continue;
+    }
+    for (; lowWord != 0; lowWord &= lowWord - 1) counts[codes[std::countr_zero(lowWord)]]++;
+    for (; highWord != 0; highWord &= highWord - 1) {
+      counts[codes[64 + std::countr_zero(highWord)]]++;
+    }
+  }
+  for (uint32_t code = 0; code < dict.size(); code++) {
+    if (counts[code] != 0) visitor.valueCount(dict[code], (int64_t)counts[code]);
+  }
+}
+
+// Whether a zone walk (walkIntColZones) reads block `info` by its structure
+// rather than frame by frame: a constant or RUNS block, or a DICT block
+// small enough to count for a visitor with valueCount.
+template <class V>
+bool intColBlockStructured(const NumBlockInfo& info) {
+  if (info.runShaped()) return true;
+  if constexpr (requires(V& v) { v.valueCount(int64_t(), int64_t()); }) {
+    return !V::needsDocs() && info.kind() == NumBlockKind::DICT
+        && info.dictSize() * INT_COL_CODE_REPEATS <= NumColumnFormat::LEAF_ZONE_SIZE;
+  }
+  return false;
+}
+
+// Walks ranks [begin, end) of a structured block (intColBlockStructured) by
+// its structure, out of line so the frame walk that carries the other
+// blocks keeps its shape: a run-shaped block run by run, a DICT block by
+// code counts (no array domain; walkIntColZones point-reads those).
+template <class V>
+LUXIR_NOINLINE void walkIntColStructure(const NumColumn& values, int64_t begin, int64_t end,
+                                        IntZoneRun::Kind kind, const uint64_t* words,
+                                        const int32_t* docs, const int32_t* docsEnd,
+                                        V& visitor) {
+  const NumBlockInfo& info = values.blockInfo(begin / NumColumnFormat::BLOCK_SIZE);
+  if (info.runShaped()) {
+    walkIntColRuns(values, begin, end, kind, words, docs, docsEnd, visitor);
+    return;
+  }
+  if constexpr (requires { visitor.valueCount(begin, end); }) {
+    assert(kind != IntZoneRun::Kind::ARRAY);
+    countIntColCodes(values, begin, end, kind, words, visitor);
+  } else {
+    assert(false);
+  }
+}
+
 // Visit a rank domain through the column index. openValues() supplies the
 // payload on demand. A visitor may fold a fully covered leaf from metadata;
 // returning false from coveredLeaf falls through to the ordinary frame walk.
+//
+// A zone that needs its values is walked by the block's structure where it
+// has one, never decoding a frame:
+//   - a run-shaped block (NumColumn::forEachRun: a RUNS block, or a constant
+//     one) goes run by run. Each run of equal values with in-domain values
+//     reaches visitor.valueRun(IntZoneRun, value) when the visitor defines
+//     it; otherwise zone(value, value) classifies the run, and a WHOLE run
+//     reaches run() and a VALUES one value() per in-domain value.
+//   - a DICT block whose dictionary is small next to the zone, for a
+//     visitor that defines valueCount(value, count) and needs no docs,
+//     counts its dictionary codes over the zone's in-domain values and calls
+//     valueCount once per code present, in code (value) order.
+// Either way a zone's runs and counts follow its zone() call, as its values
+// otherwise would. Under an array domain, blocks and leaves holding none of
+// its docs are skipped without a zone() call, and the docs of a DICT or
+// RUNS block too sparse for its runs point-read through a reader opened
+// once per block (NumBlockPointReader).
 template <class Open, class V>
 void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
                      Open&& openValues, V& visitor) {
@@ -384,6 +576,26 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
     arrNext = docs.data();
     arrEnd = arrNext + docs.size();
   }
+  // What the walk reads of block classifiedBlock's descriptor in the index,
+  // taken on its first zone that needs values: whether it has a structure
+  // the walk reads (intColBlockStructured), whether that structure is runs,
+  // and whether array-domain point reads go through pointReader (a DICT or
+  // RUNS block). pointBlock is the block pointReader holds, -2 - b after
+  // block b turned out to be one it cannot read, -1 before any.
+  int64_t classifiedBlock = -1;
+  bool structured = false;
+  bool structuredRuns = false;
+  bool codecBlock = false;
+  int64_t pointBlock = -1;
+  NumBlockPointReader pointReader;
+  auto classify = [&](int64_t block) {
+    const NumBlockInfo& info = leaves.blockInfo(block);
+    classifiedBlock = block;
+    structured = intColBlockStructured<V>(info);
+    structuredRuns = info.runShaped();
+    codecBlock = kind == Kind::ARRAY
+        && (info.kind() == NumBlockKind::DICT || info.kind() == NumBlockKind::RUNS);
+  };
   // Domain word `word` of a zone ending at `end`, masked there.
   auto wordAt = [&](int64_t word, int64_t end) LUXIR_INLINE {
     uint64_t w = words[word];
@@ -392,6 +604,12 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
     return w;
   };
   int64_t frame[FRAME];
+  // The payload, opened on the first zone that needs it.
+  const NumColumn* opened = nullptr;
+  auto values = [&]() LUXIR_INLINE -> const NumColumn& {
+    if (opened == nullptr) opened = &openValues();
+    return *opened;
+  };
 
   auto visitZone = [&](int64_t begin, int64_t end, IntZoneVerdict verdict, bool leaf) {
     const int32_t* arrBegin = arrNext;
@@ -430,11 +648,42 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
         if (covered && visitor.coveredLeaf(begin, end)) return;
       }
     }
+    // A zone with no domain doc reads nothing, not even its descriptor.
+    if (kind == Kind::ARRAY && arrBegin == arrNext) return;
+    if (kind == Kind::BITS) {
+      uint64_t any = 0;
+      for (int64_t w = begin / 64; w * 64 < end; w++) any |= wordAt(w, end);
+      if (any == 0) return;
+    }
+    const NumColumn& column = values();
+    if (classifiedBlock != begin / BLOCK) classify(begin / BLOCK);
+    // A block with a structure (constant, RUNS, a small DICT) is walked by
+    // it, out of line, except under an array domain too sparse for its runs
+    // (or a DICT block under any array domain): those docs point-read below
+    // like any block's.
+    if (structured) [[unlikely]] {
+      if (kind != Kind::ARRAY
+          || (structuredRuns && (arrNext - arrBegin) * INT_COL_ARRAY_RUN_DOCS >= end - begin)) {
+        walkIntColStructure(column, begin, end, kind, words, arrBegin, arrNext, visitor);
+        return;
+      }
+    }
     if (kind == Kind::ARRAY) {
-      if (arrBegin == arrNext) return;
-      const NumColumn& values = openValues();
+      if (codecBlock) [[unlikely]] {
+        int64_t block = begin / BLOCK;
+        if (pointBlock != block && pointBlock != -2 - block) {
+          pointBlock = pointReader.open(column, block) ? block : -2 - block;
+        }
+        if (pointBlock == block) {
+          int64_t blockStart = block * BLOCK;
+          for (const int32_t* p = arrBegin; p != arrNext; p++) {
+            visitor.value((int64_t)*p, pointReader.valueAt((uint32_t)(*p - blockStart)));
+          }
+          return;
+        }
+      }
       for (const int32_t* p = arrBegin; p != arrNext; p++) {
-        visitor.value((int64_t)*p, values.valueAt(*p));
+        visitor.value((int64_t)*p, column.valueAt(*p));
       }
       return;
     }
@@ -448,7 +697,7 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
       }
       uint32_t count;
       [[maybe_unused]] int64_t decoded =
-          openValues().decodeFrame(start, frame, count);
+          column.decodeFrame(start, frame, count);
       assert(decoded == start);
       if constexpr (requires { visitor.frame(start, std::span<const int64_t>()); }) {
         // A frame wholly in the domain goes to the visitor at once.
@@ -493,6 +742,9 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
     }
     for (int64_t leafBegin = begin; leafBegin < end; leafBegin += LEAF) {
       int64_t leafEnd = std::min(leafBegin + LEAF, end);
+      // A leaf with no doc of an array domain is skipped unclassified, as
+      // a block with none is above: nothing in it reaches the visitor.
+      if (kind == Kind::ARRAY && (arrNext == arrEnd || *arrNext >= leafEnd)) continue;
       NumBlockZone leaf = leaves.leafZone(leafBegin / LEAF);
       visitZone(leafBegin, leafEnd, visitor.zone(leaf.min, leaf.max), true);
     }
@@ -533,6 +785,9 @@ struct IntColBatchVisitor {
   size_t count = 0;
 
   static constexpr bool needsDocs() { return false; }
+  // Every zone is walked: a constant one as a run (walkIntColRuns), the
+  // rest by value. A fixed verdict keeps the walk's zone tests out of the
+  // loop.
   IntZoneVerdict zone(int64_t, int64_t) { return IntZoneVerdict::VALUES; }
   void run(const IntZoneRun&) { assert(false); }
   void flush() {
@@ -542,6 +797,16 @@ struct IntColBatchVisitor {
   LUXIR_INLINE void value(int64_t, int64_t v) {
     buffer[count++] = v;
     if (count == BATCH) flush();
+  }
+  // A run's in-domain values are `count` copies of one value.
+  void valueRun(const IntZoneRun& run, int64_t value) {
+    for (int64_t left = run.count; left > 0;) {
+      size_t n = std::min<size_t>((size_t)left, BATCH - count);
+      std::fill_n(buffer + count, n, value);
+      count += n;
+      left -= (int64_t)n;
+      if (count == BATCH) flush();
+    }
   }
   LUXIR_INLINE void frame(int64_t, std::span<const int64_t> values) {
     while (!values.empty()) {

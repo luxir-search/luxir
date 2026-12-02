@@ -235,6 +235,19 @@ public:
           summarized += used;
           return used;
         }
+
+        // A run of one value (NumColumn::forEachRun: a RUNS block's runs, a
+        // constant block) and a DICT code's values fold like a range whose
+        // bounds are that value, without decoding.
+        void valueRun(const IntZoneRun& run, int64_t value) {
+          if (!accumulator.addColumnRange(index, {value, value}, (uint64_t)run.count,
+                                          (__int128)value * run.count)) {
+            Batch::valueRun(run, value);
+          }
+        }
+        void valueCount(int64_t value, int64_t count) {
+          valueRun(IntZoneRun{0, count, count, IntZoneRun::Kind::ALL, nullptr, {}}, value);
+        }
       };
       int64_t buffer[Batch::BATCH];
       Visitor visitor{{buffer, consume}, accumulator, index, leaves, summarized};

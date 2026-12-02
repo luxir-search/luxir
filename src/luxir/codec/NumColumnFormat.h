@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <expected>
@@ -20,8 +21,35 @@
 #include "LinearFit.h"
 #include "Codec.h"
 #include "luxir/util/encoding.h"
+#include "luxir/util/NumericUtils.h"
+#include "luxir/util/luxir_util.h"
 
 namespace luxir {
+
+// Block encodings, persisted in the top 4 bits of the descriptor's first
+// word: append only.
+//   FOR          frame of reference: base + gcd * (slopeTerm(rank) +
+//                residual), or RAW (bits() == RAW_BITS) plain int64s
+//   DICT         a sorted per-block dictionary, then bit-packed codes
+//   ALP_DOUBLE   decimal-scaled doubles (ALP), then patched exceptions
+//   ALP_FLOAT    the same for floats
+//   FOR_PATCHED  constant FOR over all but a few outliers, which are patched
+//                exceptions
+//   RUNS         maximal runs of equal values (BlockRuns), each run's value
+//                FOR-packed
+// A constant block is FOR at width 0 with no slope: no payload at all.
+// Every kind decodes to the column's int64 values (sortable bits for
+// FLOAT/DOUBLE), so consumers above the decode layer never see the kind.
+// Only general field value columns write the kinds other than FOR
+// (NumColumnFormat::BlockCodecs).
+enum class NumBlockKind : uint8_t {
+  FOR = 0,
+  DICT = 1,
+  ALP_DOUBLE = 2,
+  ALP_FLOAT = 3,
+  FOR_PATCHED = 4,
+  RUNS = 5,
+};
 
 // Naturally aligned, and read in place off the mapping: every writer 8-aligns
 // the block-meta array (NumColumnWriter::finish), and every reader asserts it
@@ -30,21 +58,37 @@ namespace luxir {
 // reason.  Do not make this LUXIR_UNALIGNED to paper over a new relocator;
 // pad the relocator instead, or the assert will point at it.
 struct NumBlockInfo {
-  // Payload offset in the low 56 bits, packed width in the top 8. One load
-  // yields both, and it lands the descriptor on 32 bytes: two per cache line,
-  // never straddling one, indexed by a shift. 2^56 bytes of payload per column
-  // is not a limit anything can reach.
+  // Payload offset in the low 52 bits, packed width in the next 8, block
+  // kind in the top 4. One load yields all three, and it lands the
+  // descriptor on 32 bytes: two per cache line, never straddling one,
+  // indexed by a shift. 2^52 bytes of payload per column is not a limit
+  // anything can reach. Kind above width keeps "a FOR block with a packed
+  // payload", the hot case, one compare of the top 12 bits (forPacked).
   //
   // A general block can use gcd and scaledSlope together - a sorted
   // day-granularity date column is a ramp over values sharing a divisor - so
   // the two are separate fields. Monotonic columns pin gcd to 1 and
   // NumColumnT<false> never reads it.
+  //
+  // The other kinds reuse the three value fields:
+  //   DICT         gcd = dictionary size
+  //   ALP_*        baseBits = the least scaled integer, gcd = exponent |
+  //                factor << 8, scaledSlope = exception count
+  //   FOR_PATCHED  baseBits and gcd as a constant FOR block, scaledSlope =
+  //                exception count
+  //   RUNS         baseBits and gcd frame the run values as a constant FOR
+  //                block does its values, scaledSlope = run count
+  // so every reader of scaledSlope as a slope, and of baseBits/gcd as a FOR
+  // frame, must first test the kind (forPacked, linearFit,
+  // residualComparable all do).
   uint64_t offsetAndBits = 0;
   uint64_t baseBits = 0;
   uint64_t gcd = 1;
   int64_t scaledSlope = 0;
 
-  static constexpr uint64_t OFFSET_MASK = (1ULL << 56) - 1;
+  static constexpr uint32_t OFFSET_BITS = 52;
+  static constexpr uint32_t KIND_SHIFT = OFFSET_BITS + 8;
+  static constexpr uint64_t OFFSET_MASK = (1ULL << OFFSET_BITS) - 1;
   static constexpr uint8_t MAX_PACKED_BITS = 57;
   static constexpr uint8_t RAW_BITS = 64;
 
@@ -53,11 +97,21 @@ struct NumBlockInfo {
   }
 
   uint8_t bits() const {
-    return (uint8_t)(offsetAndBits >> 56);
+    return (uint8_t)(offsetAndBits >> OFFSET_BITS);
   }
 
+  NumBlockKind kind() const {
+    return (NumBlockKind)(offsetAndBits >> KIND_SHIFT);
+  }
+
+  // A FOR block with a bit-packed payload: not RAW, not another kind.
   bool forPacked() const {
-    return bits() <= MAX_PACKED_BITS;
+    return (offsetAndBits >> OFFSET_BITS) <= MAX_PACKED_BITS;
+  }
+
+  // A FOR block of plain int64s.
+  bool raw() const {
+    return (offsetAndBits >> OFFSET_BITS) == RAW_BITS;
   }
 
   bool linearFit() const {
@@ -70,9 +124,66 @@ struct NumBlockInfo {
     return forPacked() && bits() <= 32 && scaledSlope == 0;
   }
 
-  void setPayload(uint64_t payloadOffset, uint8_t bits) {
+  // Packed slots ordered like the values they decode to, at most 32 bits:
+  // range queries compare them against bounds mapped into the slot domain
+  // (NumColumnT::slotBounds), exceptions() aside. RUNS slots are per run,
+  // and a sloped or wide FOR block's are not ordered.
+  bool slotComparable() const {
+    if (residualComparable()) return true;
+    NumBlockKind k = kind();
+    return bits() <= 32
+        && (k == NumBlockKind::DICT || k == NumBlockKind::FOR_PATCHED
+            || k == NumBlockKind::ALP_DOUBLE || k == NumBlockKind::ALP_FLOAT);
+  }
+
+  // Patched kinds: values stored apart from the packed slots, whose own
+  // slot reads as 0.
+  bool patched() const {
+    NumBlockKind k = kind();
+    return k == NumBlockKind::FOR_PATCHED || k == NumBlockKind::ALP_DOUBLE
+        || k == NumBlockKind::ALP_FLOAT;
+  }
+
+  uint64_t exceptions() const {
+    return patched() ? (uint64_t)scaledSlope : 0;
+  }
+
+  uint64_t dictSize() const {
+    assert(kind() == NumBlockKind::DICT);
+    return gcd;
+  }
+
+  uint8_t alpExponent() const {
+    return (uint8_t)gcd;
+  }
+
+  uint8_t alpFactor() const {
+    return (uint8_t)(gcd >> 8);
+  }
+
+  uint64_t runCount() const {
+    assert(kind() == NumBlockKind::RUNS);
+    return (uint64_t)scaledSlope;
+  }
+
+  // Every value equal: a FOR block at width 0 with no slope.
+  bool constant() const {
+    return forPacked() && bits() == 0 && scaledSlope == 0;
+  }
+
+  // Blocks whose values come as runs (NumColumnT::forEachRun): RUNS blocks
+  // and constant ones.
+  bool runShaped() const {
+    return kind() == NumBlockKind::RUNS || constant();
+  }
+
+  void setPayload(uint64_t payloadOffset, uint8_t bits,
+                  NumBlockKind kind = NumBlockKind::FOR) {
     assert(payloadOffset <= OFFSET_MASK);
-    offsetAndBits = payloadOffset | ((uint64_t)bits << 56);
+    assert(kind == NumBlockKind::FOR || bits <= MAX_PACKED_BITS
+           || (kind == NumBlockKind::RUNS && bits == RAW_BITS));
+    offsetAndBits = payloadOffset | ((uint64_t)bits << OFFSET_BITS)
+        | ((uint64_t)kind << KIND_SHIFT);
   }
 };
 static_assert(sizeof(NumBlockInfo) == 32);
@@ -117,6 +228,9 @@ struct NumColumnFormat {
   static constexpr uint8_t MAX_PACKED_BITS = NumBlockInfo::MAX_PACKED_BITS;
   static constexpr uint8_t RAW_BITS = NumBlockInfo::RAW_BITS;
   static constexpr uint8_t MIN_LINEAR_BITS_SAVED = 1;
+  // A DICT block's dictionary holds at most this many values, so its codes
+  // take at most 8 bits.
+  static constexpr uint32_t MAX_DICT_SIZE = 256;
 
   static int64_t blockCount(int64_t numValues) {
     return numValues / BLOCK_SIZE + (numValues % BLOCK_SIZE != 0);
@@ -163,6 +277,19 @@ struct NumColumnFormat {
     static constexpr ResidualBounds empty() { return {1, 0}; }
   };
 
+  // How a column's int64 values read as numbers, for the ALP kinds: FLOAT
+  // and DOUBLE columns hold sortable bits (NumericUtils.h), FLOAT ones
+  // sign-extended from int32.
+  enum class ValueDomain : uint8_t { INT, FLOAT, DOUBLE };
+
+  // Which block kinds a writer weighs beyond FOR (NumBlockPlanner). Off by
+  // default: internal point-read columns (monotonic sidecars, an OrdMap's
+  // global columns) stay FOR, and field value columns opt in.
+  struct BlockCodecs {
+    bool enabled = false;
+    ValueDomain domain = ValueDomain::INT;
+  };
+
   struct BlockPlan {
     NumBlockInfo info;
     NumBlockZone zone;
@@ -172,12 +299,13 @@ struct NumColumnFormat {
     uint32_t leafCount = 0;
     LinearFit::Plan fit;
     uint64_t count = 0;
-    // Held outside info until the writer knows the payload offset; the two
-    // share a word on disk.
+    // Held outside info until the writer knows the payload offset; the
+    // three share a word on disk.
     uint8_t bits = 0;
+    NumBlockKind kind = NumBlockKind::FOR;
 
     bool raw() const {
-      return bits > MAX_PACKED_BITS;
+      return kind == NumBlockKind::FOR && bits > MAX_PACKED_BITS;
     }
   };
 
@@ -633,6 +761,15 @@ struct NumColumnFormat {
       return zone;
     }
 
+    // A block's descriptor, read in place: the index holds the 8-aligned
+    // descriptors ahead of the block zones (NumColumnWriter::finish).
+    const NumBlockInfo& blockInfo(int64_t block) const {
+      int64_t blocks = blockCount(values);
+      assert(block >= 0 && block < blocks);
+      return *(const NumBlockInfo*)(zones - blocks * (int64_t)sizeof(NumBlockZone)
+                                    - (blocks - block) * (int64_t)sizeof(NumBlockInfo));
+    }
+
     NumBlockZone leafZone(int64_t leaf) const {
       assert(leaf >= 0 && leaf < numLeafZones());
       NumBlockZone zone;
@@ -713,7 +850,10 @@ struct NumColumnFormat {
       const NumBlockInfo& block, int64_t value0, uint32_t count,
       int64_t lo, int64_t hi) {
     assert(count > 0 && count <= BLOCK_SIZE);
+    // The envelope math reads bits/gcd/scaledSlope as a FOR fit; the other
+    // kinds give those fields other meanings.
     if (!block.linearFit()) return std::nullopt;
+    assert(block.kind() == NumBlockKind::FOR);
     if (hi < lo) return RankBounds{0, 0, 0, 0};
     uint64_t gcd = block.gcd;
     assert(gcd != 0);
@@ -763,19 +903,84 @@ struct NumColumnFormat {
   // overflow. Clip before narrowing so empty lattice intervals stay empty.
   static ResidualBounds residualBounds(
       const NumBlockInfo& block, int64_t lo, int64_t hi) {
-    assert(block.residualComparable() && block.gcd != 0);
-    int64_t base = (int64_t)block.baseBits;
+    assert(block.residualComparable() && block.kind() == NumBlockKind::FOR);
+    return latticeBounds(block.baseBits, block.gcd, block.bits(), lo, hi);
+  }
+
+  // The slots s < 2^bits with base + gcd * s in [lo, hi], for a block that
+  // reconstructs that way: constant FOR, and FOR_PATCHED off its
+  // exceptions.
+  static ResidualBounds latticeBounds(uint64_t baseBits, uint64_t gcd,
+                                      uint8_t bits, int64_t lo, int64_t hi) {
+    assert(gcd != 0 && bits <= 32);
+    int64_t base = (int64_t)baseBits;
     if (hi < lo || hi < base) return ResidualBounds::empty();
     uint64_t lower = 0;
     if (lo > base) {
       uint64_t delta = (uint64_t)lo - (uint64_t)base;
-      lower = delta / block.gcd + (delta % block.gcd != 0);
+      lower = delta / gcd + (delta % gcd != 0);
     }
     uint64_t upper = std::min<uint64_t>(
-        ((uint64_t)hi - (uint64_t)base) / block.gcd,
-        (1ULL << block.bits()) - 1);
+        ((uint64_t)hi - (uint64_t)base) / gcd, (1ULL << bits) - 1);
     if (lower > upper) return ResidualBounds::empty();
     return {(uint32_t)lower, (uint32_t)upper};
+  }
+
+  // ALP (Afroozeh, Kuffo, Boncz, SIGMOD 2024): a decimal-origin value v is
+  // stored as the integer n = round(v * 10^e / 10^f) and read back as
+  // n * 10^f / 10^e. The writer keeps n only when that read reproduces the
+  // stored bits exactly, through this same function, so the encoding is
+  // lossless by construction; any other value is an exception. ALP itself
+  // multiplies by an inexact 10^-e; dividing by the exact 10^e instead
+  // costs a division per value but makes the read the correctly rounded
+  // quotient, which is what a parser produced for a decimal with at most
+  // e - f fraction digits, so such values never become exceptions. Floats
+  // decode through double and round once more, which is innocuous for a
+  // quotient (53 >= 2 * 24 + 2 bits). The result is nondecreasing in n
+  // (each step rounds monotonically), which is what lets range queries map
+  // bounds to an interval of n. Never NaN, so the sortable flip needs no
+  // NaN canonicalization and the loop stays branch free.
+  static constexpr uint8_t ALP_MAX_EXPONENT_DOUBLE = 18;
+  static constexpr uint8_t ALP_MAX_EXPONENT_FLOAT = 10;
+  static constexpr double ALP_POW10[] = {
+      1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+      1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18};
+
+  // Encoded integers stay within +-ALP_MAX_SCALED: inside the double
+  // mantissa, so round() is exact, and inside the range where alpNumber
+  // converts exactly.
+  static constexpr double ALP_MAX_SCALED = 1125899906842624.0;  // 2^50
+
+  // (double)n for |n| <= 2^51 without the int64 conversion, which AVX2 has
+  // no instruction for: n added to the bits of 1.5 * 2^52 is the double
+  // 1.5 * 2^52 + n exactly (unit ulp there), so subtracting 1.5 * 2^52
+  // leaves n. This is what lets the frame decode loop vectorize.
+  static LUXIR_INLINE double alpNumber(int64_t n) {
+    constexpr double MAGIC = 6755399441055744.0;  // 1.5 * 2^52
+    return std::bit_cast<double>(std::bit_cast<int64_t>(MAGIC) + n) - MAGIC;
+  }
+
+  static LUXIR_INLINE int64_t alpDecodeDouble(double n, double factor,
+                                              double exponent) {
+    double value = n * factor / exponent;
+    return sortableDoubleBits(std::bit_cast<int64_t>(value));
+  }
+
+  static LUXIR_INLINE int64_t alpDecodeFloat(double n, double factor,
+                                             double exponent) {
+    float value = (float)(n * factor / exponent);
+    return (int64_t)sortableFloatBits(std::bit_cast<int32_t>(value));
+  }
+
+  // The value of n for every n, encoded or not: the slot bound search
+  // probes integers past the encoded range, where alpNumber would not be
+  // exact. On encoded integers it agrees with the frame decode bit for bit,
+  // both converting n exactly.
+  static int64_t alpDecode(int64_t n, uint8_t e, uint8_t f, NumBlockKind kind) {
+    assert(kind == NumBlockKind::ALP_DOUBLE || kind == NumBlockKind::ALP_FLOAT);
+    return kind == NumBlockKind::ALP_FLOAT
+        ? alpDecodeFloat((double)n, ALP_POW10[f], ALP_POW10[e])
+        : alpDecodeDouble((double)n, ALP_POW10[f], ALP_POW10[e]);
   }
 };
 

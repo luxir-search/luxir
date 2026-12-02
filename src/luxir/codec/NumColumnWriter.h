@@ -38,6 +38,8 @@ private:
   NumColumnFormat::ValueSketcher sketcher;
   std::vector<int64_t> values;
   std::vector<uint64_t> quotients;
+  NumBlockPlanner::Payload payload;
+  NumColumnFormat::BlockCodecs codecs;
   bool useGcd = true;
   bool zonesEnabled = true;
   bool sketchEnabled = false;
@@ -46,10 +48,13 @@ private:
   void addBlock(std::span<const int64_t> block) {
     NumColumnFormat::BlockPlan plan =
         NumColumnFormat::planBlock(block, quotients, useGcd, zonesEnabled);
+    if (codecs.enabled) {
+      NumBlockPlanner::plan(block, plan, codecs.domain, payload);
+    }
     overallMin = std::min(overallMin, plan.zone.min);
     overallMax = std::max(overallMax, plan.zone.max);
 
-    NumBlockCodec::write(out, colStart, block, plan, quotients);
+    NumBlockCodec::write(out, colStart, block, plan, quotients, &payload);
     blockInfo.push_back(plan.info);
     blockZones.push_back(plan.zone);
     leafZones.insert(leafZones.end(), plan.leafZones,
@@ -97,13 +102,18 @@ public:
   // columns, a query-time OrdMap's internal columns) writes an empty one
   // and skips the sketcher: two tail-buffer passes per value and up to
   // 512 KB while writing. writeSums appends exact integer sums after the sketch.
+  // `codecs` lets blocks take the kinds other than FOR (NumBlockPlanner):
+  // field value columns enable it, and only with useGcd, since monotonic
+  // columns are read through NumColumnT<false>, which decodes FOR only.
   explicit NumColumnWriter(OutputStream& out, bool useGcd = true,
                            bool writeZones = true, bool writeSketch = false,
-                           bool writeSums = false)
-      : out(out), colStart(out.size()), useGcd(useGcd),
+                           bool writeSums = false,
+                           NumColumnFormat::BlockCodecs codecs = {})
+      : out(out), colStart(out.size()), codecs(codecs), useGcd(useGcd),
         zonesEnabled(writeZones), sketchEnabled(writeSketch), sumsEnabled(writeSums) {
     assert(!writeSketch || writeZones);
     assert(!writeSums || writeZones);
+    assert(!codecs.enabled || useGcd);
     values.reserve(NumColumnFormat::BLOCK_SIZE);
     quotients.reserve(NumColumnFormat::BLOCK_SIZE);
   }
