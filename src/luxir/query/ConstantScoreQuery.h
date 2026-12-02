@@ -310,7 +310,7 @@ public:
       : Query::Weight(context, query, flags),
         constantScore(constantWhenScored(flags, multiplier, query.getConstantScore())) {
       // The child constrains matches; this wrapper replaces its score.
-      childWeight = query.child->buildWeight(context, childFlags(flags), 1.0f);
+      childWeight = context.buildChildWeight(query, *query.child, childFlags(flags), 1.0f);
       // The wrapper is constant-scoring; prepare still follows the child.
       traits |= IS_CONSTANT_SCORING
           | (childWeight->getFlags() & (NEEDS_PREPARE | CONSUMES_DOMAIN | OBSERVED_FILTER_CACHE));

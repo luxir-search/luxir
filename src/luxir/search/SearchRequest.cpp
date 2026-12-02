@@ -152,12 +152,13 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
   assert(currentReadScope == &readScope && !termReadBatch.onMiss);
   TermReadResolver::Checkpoint checkpoint{this, checkTermRead};
   checkpoint();
+  RequestMemResource projectionMemory(memoryTracker, "term reads", "term read projection");
+  ReadDeclarer reads(&projectionMemory);
   {
 #ifndef NDEBUG
     termReadBatch.projecting = true;
     auto reset = scope_guard([&] { termReadBatch.projecting = false; });
 #endif
-    ReadDeclarer reads;
     for (size_t i = materializationCursor; i < materializationSteps.size(); ++i) {
       checkpoint();
       const auto& step = materializationSteps[i];
@@ -174,7 +175,7 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
       if (state.termFacts) caches.push_back(&*state.termFacts);
     }
   }
-  TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()}, checkpoint, &initiating);
+  TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()}, checkpoint, &initiating, &reads);
 }
 
 // One profile op for the request and one run per calculator that actually skips.

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/index/OrdColWriter.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/search/FilterCache.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -33,7 +35,7 @@ protected:
   }
 
   template<class Check>
-  void readers(Check check) {
+  void readers(Check check, std::shared_ptr<FilterCache> filters = nullptr) {
     auto writer = helper.getIndexWriter();
     auto snapshot = *writer->snapshots.snapshot();
     snapshot.openCores.clear();
@@ -41,7 +43,10 @@ protected:
     auto direct = std::make_shared<IndexReader>(*source, snapshot);
     auto counts = counters();
     StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
-    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, filters);
+    if (filters) {
+      EXPECT_TRUE(filters->onReaderPublished(*cached));
+    }
     check(direct, cached, *counts);
   }
 
@@ -55,7 +60,7 @@ protected:
     return req.topDocs().limit(10).withStats().fields({"_score_"}).documentFormat(api::DocFormat::COLUMNS);
   }
 
-  void siblings(int segments, bool present) {
+  void siblings(int segments, bool present, bool addHit = false) {
     helper.getIndexWriter()->setMergeFactor(segments + 2);
     SplitMix64 rng(7);
     for (int seg = 0; seg < segments; ++seg) {
@@ -70,6 +75,7 @@ protected:
             for (int i = 0; i < 4; ++i) std::format_to(std::back_inserter(text), " n{:016x}{:016x}", rng(), rng());
           }
           row.emplace_back(body, std::move(text));
+          if (addHit && doc < 16) row.emplace_back("hit_w", "hit");
         }
         docs.push_back(std::move(row));
       }
@@ -149,53 +155,339 @@ void checkStats(LocalReq& req, std::string_view field, std::string_view term, in
   EXPECT_EQ(ttf, entry->second.termStats.totalTermFreq);
 }
 
-TEST_P(ConstrainedReadBaselineTest, AbsentPhraseAsksForDeadSiblingStreams) {
-  constexpr size_t currentDeadAsks = 6; // Current behavior: two DOCS, two POSITIONS, norms and presence.
+void compareAnswer(LocalReq& cached, LocalReq& direct, std::string_view op, int matches) {
+  ASSERT_TRUE(cached.ok()) << cached.errorMsg();
+  ASSERT_TRUE(direct.ok()) << direct.errorMsg();
+  EXPECT_EQ(matches, direct.getMatchCount(op));
+  EXPECT_EQ(direct.getMatchCount(op), cached.getMatchCount(op));
+  if (!matches) return;
+  auto scores = [&](LocalReq& req) {
+    return std::get<api::ColFloat>(req.docList(op)->columns.at("_score_").kind).v;
+  };
+  EXPECT_TRUE(std::ranges::equal(scores(cached), scores(direct)));
+}
+
+void prime(IndexReader& reader, const Asks& ranges) {
+  OperationReadScope preload;
+  for (auto& segment : reader.segments()) {
+    auto& core = segment.segmentCore();
+    core.forEachBaseFile([&](uint32_t number, uint64_t) {
+      auto name = Postings::getIndexFileName(core.segmentName(), number);
+      for (const auto& [file, kind, offset, size] : ranges) {
+        if (name == file) preload.scope.pin(ReadPart(*core.getFile(number), offset, size, kind).whole());
+      }
+    });
+  }
+}
+
+TEST_P(ConstrainedReadBaselineTest, AbsentPhraseSkipsDeadSiblingStreams) {
+  constexpr size_t deadSiblingAsks = 0;
   siblings(1, false);
   readers([&](auto direct, auto cached, auto& counts) {
-    auto search = [&](auto reader) {
-      auto req = request(reader);
-      scored(*req).phraseTerms(body, {witness, first, second});
-      return req;
-    };
-    auto control = search(direct);
-    control->execute(-2);
-    ASSERT_TRUE(control->ok()) << control->errorMsg();
-    EXPECT_EQ(0, control->getMatchCount("q"));
-    auto req = search(cached);
-    auto actual = deadAsks(*req, counts, *cached, 0);
-    ASSERT_TRUE(req->ok()) << req->errorMsg();
-    EXPECT_EQ(0, req->getMatchCount("q"));
-    EXPECT_EQ(currentDeadAsks, actual.size());
-    EXPECT_EQ(siblingAsks(*direct, 0, true), actual);
-    checkStats(*req, body, witness, 0, 0);
-    checkStats(*req, body, first, 128, 256);
-    checkStats(*req, body, second, 128, 256);
+    for (int slot = 0; slot < 3; ++slot) {
+      SCOPED_TRACE(slot);
+      std::array words = {first, second, witness};
+      std::rotate(words.begin(), words.begin() + (2 - slot), words.end());
+      auto search = [&](auto reader) {
+        auto req = request(reader);
+        scored(*req).rawQuery() = qb::phraseWords(req->mr, body, {words[0], words[1], words[2]});
+        return req;
+      };
+      auto control = search(direct);
+      control->execute(-2);
+      auto req = search(cached);
+      counts.discardUnpinned();
+      EXPECT_EQ(deadSiblingAsks, deadAsks(*req, counts, *cached, 0).size());
+      compareAnswer(*req, *control, "q", 0);
+      checkStats(*req, body, witness, 0, 0);
+      checkStats(*req, body, first, 128, 256);
+      checkStats(*req, body, second, 128, 256);
+    }
   });
 }
 
-TEST_P(ConstrainedReadBaselineTest, RareAndAsksForDeadSiblingDocsAndSparseNorms) {
-  constexpr size_t currentDeadAsksPerSegment = 4; // Current behavior: two DOCS, norms and presence.
+TEST_P(ConstrainedReadBaselineTest, AbsentPhraseWithPartialResidency) {
+  siblings(1, false);
+  readers([&](auto direct, auto cached, auto& counts) {
+    auto& postings = direct->segments().front().postingsReader();
+    const auto& field = *postings.fieldInfo(body);
+    Asks dictionary;
+    addAsk(dictionary, postings.core(), field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+    if (field.termBlockOffsets().bytes) addAsk(dictionary, postings.core(), field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    if (field.termTrie().bytes) addAsk(dictionary, postings.core(), field.termTrie(), PartKind::TERM_TRIE);
+    for (bool blocks : {true, false}) {
+      SCOPED_TRACE(blocks);
+      counts.discardUnpinned();
+      prime(*cached, blocks ? dictionary : siblingAsks(*direct, 0, true));
+      auto search = [&](auto reader) {
+        auto req = request(reader);
+        scored(*req).phraseTerms(body, {first, second, witness});
+        return req;
+      };
+      auto control = search(direct);
+      control->execute(-2);
+      auto req = search(cached);
+      SkipStatsScope stats;
+      EXPECT_TRUE(deadAsks(*req, counts, *cached, 0).empty());
+      if (blocks) {
+        EXPECT_EQ(0, SkipStats::termReadBatches);
+        EXPECT_EQ(0, SkipStats::termReadRounds);
+      }
+      compareAnswer(*req, *control, "q", 0);
+      checkStats(*req, body, witness, 0, 0);
+      checkStats(*req, body, first, 128, 256);
+      checkStats(*req, body, second, 128, 256);
+    }
+  });
+}
+
+TEST_P(ConstrainedReadBaselineTest, RareAndSkipsDeadSiblingDocsAndSparseNorms) {
+  constexpr size_t deadAsksPerSegment = 0;
   constexpr int segments = 10;
   siblings(segments, true);
   readers([&](auto direct, auto cached, auto& counts) {
     for (bool commonFirst : {false, true}) {
-      auto req = request(cached);
-      auto rare = qb::match(req->mr, body, witness);
-      auto a = qb::match(req->mr, body, first);
-      auto z = qb::match(req->mr, body, second);
-      scored(*req).rawQuery() = commonFirst ? qb::boolean(req->mr, {a, z, rare}, {}, {}, {})
-                                          : qb::boolean(req->mr, {rare, a, z}, {}, {}, {});
+      auto search = [&](auto reader) {
+        auto req = request(reader);
+        auto rare = qb::match(req->mr, body, witness);
+        auto a = qb::match(req->mr, body, first);
+        auto z = qb::match(req->mr, body, second);
+        scored(*req).rawQuery() = commonFirst ? qb::boolean(req->mr, {a, z, rare}, {}, {}, {})
+                                             : qb::boolean(req->mr, {rare, a, z}, {}, {}, {});
+        return req;
+      };
+      auto control = search(direct);
+      control->execute(-2);
+      auto req = search(cached);
       counts.discardUnpinned();
-      auto actual = deadAsks(*req, counts, *cached, 1);
-      ASSERT_TRUE(req->ok()) << req->errorMsg();
-      EXPECT_EQ(1, req->getMatchCount("q"));
-      EXPECT_EQ(currentDeadAsksPerSegment * (segments - 1), actual.size());
-      EXPECT_EQ(siblingAsks(*direct, 1, false), actual);
+      EXPECT_EQ(deadAsksPerSegment * (segments - 1), deadAsks(*req, counts, *cached, 1).size());
+      compareAnswer(*req, *control, "q", 1);
       checkStats(*req, body, witness, 1, 1);
       checkStats(*req, body, first, 128 * segments, 256 * segments);
       checkStats(*req, body, second, 128 * segments, 256 * segments);
     }
+  });
+}
+
+TEST_P(ConstrainedReadBaselineTest, LiveDisjunctionStillAsksForDeadPhraseStreams) {
+  constexpr size_t deadPhraseAsks = 6;
+  siblings(1, false, true);
+  readers([&](auto direct, auto cached, auto& counts) {
+    auto search = [&](auto reader) {
+      auto req = request(reader);
+      scored(*req).rawQuery() = qb::boolean(req->mr, {}, {
+          qb::phraseWords(req->mr, body, {witness, first, second}), qb::match(req->mr, "hit_w", "hit")}, {}, {}, 1);
+      return req;
+    };
+    auto control = search(direct);
+    control->execute(-2);
+    auto req = search(cached);
+    auto expected = siblingAsks(*direct, 0, true);
+    auto actual = deadAsks(*req, counts, *cached, 0);
+    Asks phraseAsks;
+    std::ranges::set_intersection(actual, expected, std::inserter(phraseAsks, phraseAsks.end()));
+    EXPECT_EQ(deadPhraseAsks, phraseAsks.size());
+    EXPECT_EQ(expected, phraseAsks);
+    compareAnswer(*req, *control, "q", 4);
+    checkStats(*req, body, witness, 0, 0);
+    checkStats(*req, body, first, 128, 256);
+    checkStats(*req, body, second, 128, 256);
+    checkStats(*req, "hit_w", "hit", 4, 4);
+  });
+}
+
+TEST_P(ConstrainedReadBaselineTest, ExactAbsenceRespectsOptionalVotesAndExclusions) {
+  siblings(2, true);
+  readers([&](auto direct, auto cached, auto& counts) {
+    for (bool exclude : {false, true}) {
+      auto search = [&](auto reader) {
+        auto req = request(reader);
+        auto rare = qb::match(req->mr, body, witness);
+        auto a = qb::match(req->mr, body, first);
+        auto z = qb::match(req->mr, body, second);
+        scored(*req).rawQuery() = exclude ? qb::boolean(req->mr, {a, z}, {}, {rare})
+                                         : qb::boolean(req->mr, {a}, {z, rare}, {}, {}, 2);
+        return req;
+      };
+      auto control = search(direct);
+      control->execute(-2);
+      auto req = search(cached);
+      counts.discardUnpinned();
+      auto actual = deadAsks(*req, counts, *cached, 1);
+      EXPECT_EQ(exclude ? siblingAsks(*direct, 1, false) : Asks(), actual);
+      compareAnswer(*req, *control, "q", exclude ? 255 : 1);
+      checkStats(*req, body, witness, 1, 1);
+      checkStats(*req, body, first, 256, 512);
+      checkStats(*req, body, second, 256, 512);
+    }
+  });
+}
+
+TEST_P(ConstrainedReadBaselineTest, SharedTermKeepsOnlyLiveConsumersProducts) {
+  siblings(2, true);
+  readers([&](auto direct, auto cached, auto& counts) {
+    auto search = [&](auto reader) {
+      auto req = request(reader);
+      scored(*req).phraseTerms(body, {first, second, witness});
+      req->topDocs("shared").limit(10).withStats().fields({"_score_"})
+          .documentFormat(api::DocFormat::COLUMNS).matchQuery(body, first);
+      return req;
+    };
+    auto control = search(direct);
+    control->execute(-2);
+    auto req = search(cached);
+    auto actual = deadAsks(*req, counts, *cached, 1);
+    Asks expected;
+    {
+      TestReadScope read;
+      auto& postings = direct->segments()[1].postingsReader();
+      const auto& field = *postings.fieldInfo(body);
+      addAsk(expected, postings.core(), field.normsValues(512), PartKind::NORMS);
+      addAsk(expected, postings.core(), field.docsBitmap(), PartKind::DOCS_BITMAP);
+      MemPool pool;
+      TermsEnum terms(pool, postings, field);
+      addAsk(expected, postings.core(), termFacts(terms, first).docs, PartKind::DOCS);
+    }
+    EXPECT_EQ(expected, actual);
+    compareAnswer(*req, *control, "q", 1);
+    compareAnswer(*req, *control, "shared", 256);
+    checkStats(*req, body, witness, 1, 1);
+    checkStats(*req, body, first, 256, 512);
+    checkStats(*req, body, second, 256, 512);
+  });
+}
+
+TEST_P(ConstrainedReadBaselineTest, OpaqueSiblingRemainsPossible) {
+  siblings(1, false, true);
+  readers([&](auto direct, auto cached, auto& counts) {
+    auto search = [&](auto reader) {
+      auto req = request(reader);
+      scored(*req).rawQuery() = qb::boolean(req->mr, {
+          qb::prefix(req->mr, "hit_w", "hi"), qb::match(req->mr, body, first),
+          qb::match(req->mr, body, witness)}, {}, {}, {});
+      return req;
+    };
+    auto control = search(direct);
+    control->execute(-2);
+    auto req = search(cached);
+    EXPECT_TRUE(deadAsks(*req, counts, *cached, 0).empty());
+    compareAnswer(*req, *control, "q", 0);
+    checkStats(*req, body, witness, 0, 0);
+    checkStats(*req, body, first, 128, 256);
+  });
+}
+
+TEST_P(ConstrainedReadBaselineTest, DisjunctionKeepsItsOnlyOpaqueVote) {
+  siblings(1, false, true);
+  readers([&](auto direct, auto cached, auto&) {
+    auto search = [&](auto reader) {
+      auto req = request(reader);
+      scored(*req).rawQuery() = qb::boolean(req->mr, {}, {
+          qb::match(req->mr, body, witness), qb::prefix(req->mr, "hit_w", "hi")}, {}, {}, 1);
+      return req;
+    };
+    auto control = search(direct);
+    control->execute(-2);
+    auto req = search(cached);
+    req->execute(-2);
+    compareAnswer(*req, *control, "q", 4);
+    checkStats(*req, body, witness, 0, 0);
+  });
+}
+
+TEST_P(ConstrainedReadBaselineTest, IndependentFilterBuildKeepsItsMembership) {
+  siblings(2, false);
+  auto filters = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  readers([&](auto direct, auto cached, auto& counts) {
+    auto search = [&](auto reader) {
+      auto req = request(reader);
+      scored(*req).phraseTerms(body, {first, second, witness});
+      req->topDocs("filter").limit(0).countLimit().rawQuery()
+          = qb::boolean(req->mr, {}, {}, {qb::match(req->mr, body, first)});
+      return req;
+    };
+    auto control = search(direct);
+    control->execute(-2);
+    auto req = search(cached);
+    auto actual = deadAsks(*req, counts, *cached, 0);
+    Asks expected;
+    {
+      TestReadScope scope;
+      for (auto& segment : direct->segments()) {
+        auto& postings = segment.postingsReader();
+        MemPool pool;
+        TermsEnum terms(pool, postings, *postings.fieldInfo(body));
+        addAsk(expected, postings.core(), termFacts(terms, first).docs, PartKind::DOCS);
+      }
+    }
+    EXPECT_EQ(expected, actual);
+    compareAnswer(*req, *control, "q", 0);
+    EXPECT_EQ(768, control->getMatchCount("filter"));
+    EXPECT_EQ(control->getMatchCount("filter"), req->getMatchCount("filter"));
+    EXPECT_GT(filters->counters().builds, 0u);
+    checkStats(*req, body, witness, 0, 0);
+    checkStats(*req, body, first, 256, 512);
+    checkStats(*req, body, second, 256, 512);
+  }, filters);
+}
+
+TEST_P(ConstrainedReadBaselineTest, ToParentAndNestedRootKeepTheirOwnMasks) {
+  helper.getIndexWriter()->setMergeFactor(4);
+  for (int i = 0; i < 2; ++i) {
+    CollectionHelper::UpdateBuilder input;
+    auto json = std::format(R"({{"id":"{}","body_w":"alpha zeta{}","child_nested":[{{"body_w":"alpha zeta mid","flag_w":"alpha zeta{}"}}]}})",
+                            i, i == 0 ? " mid" : "", i == 0 ? " mid" : "");
+    input.addRaw([&](auto& doc, auto& mr) { ASSERT_TRUE(api::read_json(doc, json, mr)); });
+    ASSERT_TRUE(helper.submit(input.commit()).success);
+  }
+  readers([&](auto direct, auto cached, auto& counts) {
+    auto search = [&](auto reader) {
+      auto req = request(reader);
+      scored(*req).rawQuery() = qb::boolean(req->mr, {
+          qb::toParent(req->mr, "child_nested", qb::phraseWords(req->mr, body, {first, second})),
+          qb::match(req->mr, body, witness)});
+      auto& nested = req->topDocs("nested").countLimit().limit(1).getScores()
+          .fields({"_score_"}).documentFormat(api::DocFormat::COLUMNS);
+      nested.rawOp().domain.emplace().to = "child_nested";
+      nested.phraseTerms(body, {first, second, witness});
+      return req;
+    };
+    auto control = search(direct);
+    control->execute(-2);
+    auto req = search(cached);
+    req->execute(-2);
+    compareAnswer(*req, *control, "q", 1);
+    compareAnswer(*req, *control, "nested", 2);
+    checkStats(*req, body, witness, 1, 1);
+    auto& nested = req->pinView("child_nested");
+    auto& cache = **req->createPlanningContext(*nested)->sharedTermFacts;
+    auto* field = cache.getCachedFieldInfo("child_nested.body_w");
+    ASSERT_NE(nullptr, field);
+    for (auto term : {first, second, witness}) {
+      auto entry = field->termInfos.find(term);
+      ASSERT_NE(field->termInfos.end(), entry);
+      EXPECT_EQ(2, entry->second.termStats.docFreq);
+      EXPECT_EQ(2, entry->second.termStats.totalTermFreq);
+    }
+
+    auto joined = [&](auto reader) {
+      auto joinedReq = request(reader);
+      scored(*joinedReq).rawQuery() = qb::boolean(joinedReq->mr, {
+          qb::match(joinedReq->mr, body, first),
+          qb::toParent(joinedReq->mr, "child_nested", qb::match(joinedReq->mr, "flag_w", witness))});
+      return joinedReq;
+    };
+    auto directJoin = joined(direct);
+    directJoin->execute(-2);
+    auto warm = joined(cached);
+    warm->execute(-2);
+    ASSERT_TRUE(warm->ok()) << warm->errorMsg();
+    auto joinedReq = joined(cached);
+    auto calls = counts.sourceReads();
+    EXPECT_TRUE(deadAsks(*joinedReq, counts, *cached, 1).empty());
+    compareAnswer(*joinedReq, *directJoin, "q", 1);
+    EXPECT_EQ(calls, counts.sourceReads());
+    checkStats(*joinedReq, body, first, 2, 2);
   });
 }
 

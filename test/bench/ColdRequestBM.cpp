@@ -42,7 +42,7 @@ constexpr const char* witness = "m_witness";
 constexpr std::array siblings = {"a_common", "z_common"};
 
 enum class Shape { TERM, PHRASE, OR4, AND2, TWO_OPS, TERM_RANGE, COUNT,
-                   ABSENT_PHRASE, RARE_AND, FAR_SEEK, SMALL_PAGE };
+                   ABSENT_PHRASE, RARE_AND, FAR_SEEK, SMALL_PAGE, OR_ABSENT_PHRASE };
 using OrdFormat = OrdColWriterSettings::FormatOverride;
 
 std::string_view env(const char* key, std::string_view fallback = {}) {
@@ -368,6 +368,10 @@ LocalReqHandle request(SearchEngine& engine, const std::shared_ptr<IndexReader>&
       break;
     case Shape::ABSENT_PHRASE:
       top.phraseTerms(body, {witness, siblings[0], siblings[1]});
+      break;
+    case Shape::OR_ABSENT_PHRASE:
+      top.rawQuery() = qb::boolean(mr, {}, {qb::phraseWords(mr, body, {witness, siblings[0], siblings[1]}),
+          qb::match(mr, driver, witness)}, {}, {}, 1);
       break;
     case Shape::RARE_AND: {
       auto rare = qb::match(mr, body, witness);
@@ -730,7 +734,7 @@ std::array<int32_t, 4> farLandings(int32_t docs) {
 
 int baselineDocs(Shape shape) {
   if (unit_tests) return 512;
-  if (shape == Shape::ABSENT_PHRASE) return 1 << 19;
+  if (shape == Shape::ABSENT_PHRASE || shape == Shape::OR_ABSENT_PHRASE) return 1 << 19;
   if (shape == Shape::RARE_AND) return 1 << 17;
   if (shape == Shape::FAR_SEEK) return 1 << 20;
   return 1 << 21;
@@ -787,7 +791,8 @@ void buildBaseline(CollectionHelper& helper, const BaselineCell& cell, int docs)
         } else if (doc < witnessDocs || doc % 5 != 4) {
           std::string value;
           if (doc < witnessDocs) {
-            value = cell.dead(segment) ? "a_common z_common" : "m_witness a_common z_common";
+            if (cell.shape == Shape::OR_ABSENT_PHRASE) row.emplace_back(driver, std::string(witness));
+            value = (cell.dead(segment) || cell.shape == Shape::OR_ABSENT_PHRASE) ? "a_common z_common" : "m_witness a_common z_common";
           } else {
             if (rng() % 5 != 0) {
               for (int n = 1 + (int)(rng() % 8); n > 0; --n) value += " a_common pad";
@@ -1013,6 +1018,7 @@ struct BaselineSample {
 struct Footprints {
   uint64_t consumed = 0;
   uint64_t projected = 0;
+  uint64_t parentProjected = 0;
   uint64_t open = 0;
   uint64_t overhead = 0;
   uint64_t cap = 0;
@@ -1025,7 +1031,13 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
   bool replaced = false;
   for (const auto& [file, extent, kind] : trace.entries()) {
     int index = extents.segments.contains(file) ? extents.segments.at(file) : -1;
-    bool dead = index >= 0 && cell.dead(index)
+    bool deadPhrasePart = cell.shape == Shape::OR_ABSENT_PHRASE && extents.parts.contains(file)
+        && std::ranges::any_of(extents.parts.at(file), [&](const LogicalPart& part) {
+          auto name = std::string_view(part.name);
+          return (name.starts_with("first_") || name.starts_with("second_") || name == "norms" || name == "presence")
+              && extent.offset() == part.offset && extent.length() == part.bytes;
+        });
+    bool dead = (deadPhrasePart || (index >= 0 && cell.dead(index)))
         && (kind == PartKind::DOCS || kind == PartKind::POSITIONS || kind == PartKind::NORMS || kind == PartKind::DOCS_BITMAP);
     std::fprintf(stderr, "baseline_ask %.*s %d %s %s %llu %llu %d\n", (int)label.size(), label.data(),
         index, file.c_str(), logicalKindNames[(size_t)kind], (unsigned long long)extent.offset(),
@@ -1052,17 +1064,30 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
       addChunks(consumed, file, extent.offset(), extent.protectedLength(), chunk);
     }
   }
+  // Reconstruct the parent's asks for sizing. The measured union still comes from the trace.
+  Chunks parentProjected = projected;
+  for (const auto& [file, parts] : extents.parts) {
+    if (!cell.dead(extents.segments.at(file))) continue;
+    for (const auto& part : parts) {
+      std::string_view name(part.name);
+      if (name != "first_docs" && name != "second_docs" && name != "norms" && name != "presence"
+          && !(cell.shape == Shape::ABSENT_PHRASE && (name == "first_pos" || name == "second_pos"))) continue;
+      ReadExtent extent(sizes.at(file), part.offset, part.bytes);
+      addChunks(parentProjected, file, part.offset, extent.protectedLength(), chunk);
+    }
+  }
   require(extents.landings.empty() || replaced, "whole extent missing from ample trace");
   Footprints result;
   result.consumed = chunkUnionBytes(consumed, sizes, chunk);
   result.projected = chunkUnionBytes(projected, sizes, chunk);
+  result.parentProjected = chunkUnionBytes(parentProjected, sizes, chunk);
   result.open = chunkUnionBytes(opened, sizes, chunk);
   result.overhead = overhead;
   require(std::ranges::includes(projected, consumed), "consumed union exceeds projected union");
   consumed.insert(opened.begin(), opened.end());
-  projected.insert(opened.begin(), opened.end());
+  parentProjected.insert(opened.begin(), opened.end());
   uint64_t low = overhead + chunkUnionBytes(consumed, sizes, chunk, true);
-  uint64_t high = overhead + chunkUnionBytes(projected, sizes, chunk, true);
+  uint64_t high = overhead + chunkUnionBytes(parentProjected, sizes, chunk, true);
   if (!unit_tests && !cell.present) require(high > low + chunk, "alignment erased the requested cache gap");
   result.cap = cell.present || high == low ? high + 2 * chunk : low + (high - low) / 2;
   if (!unit_tests && cell.shape == Shape::SMALL_PAGE) {
@@ -1126,7 +1151,8 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   auto expectedIds = answer(*identity, "q", true);
   int64_t matches = cell.shape == Shape::ABSENT_PHRASE ? (cell.present ? witnessDocs : 0)
       : cell.shape == Shape::RARE_AND ? witnessDocs * (cell.present ? cell.segments : 1)
-      : cell.shape == Shape::FAR_SEEK ? (int64_t)farLandings(docs).size() : pageHits;
+      : cell.shape == Shape::FAR_SEEK ? (int64_t)farLandings(docs).size()
+      : cell.shape == Shape::OR_ABSENT_PHRASE ? witnessDocs : pageHits;
   require(expected.matches == matches && expectedIds.matches == matches
       && expected.hits.size() == (size_t)std::min<int64_t>(matches, pageHits),
       std::format("unexpected direct hit count: matches {} and {}, {} hits, expected {}",
@@ -1276,6 +1302,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   state.counters["cap"] = options.capacityBytes;
   state.counters["C"] = footprint.consumed;
   state.counters["U"] = footprint.projected;
+  state.counters["parent_U"] = footprint.parentProjected;
   state.counters["calls"] = med.source.calls;
   state.counters["ops"] = med.source.ops;
   state.counters["bytes"] = med.source.bytes;
@@ -1337,6 +1364,7 @@ const bool registered = [] {
       BaselineCell{Shape::RARE_AND, "rare_and", 10},
       BaselineCell{.shape = Shape::RARE_AND, .name = "rare_and_common_first", .segments = 10, .commonFirst = true},
       BaselineCell{.shape = Shape::RARE_AND, .name = "rare_and_present", .segments = 10, .present = true},
+      BaselineCell{Shape::OR_ABSENT_PHRASE, "or_absent_phrase", 1},
       BaselineCell{Shape::FAR_SEEK, "far_seek", 1},
       BaselineCell{Shape::SMALL_PAGE, "small_page", 1},
       BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored", .segments = 1, .stored = true}}) {
