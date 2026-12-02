@@ -16,7 +16,8 @@ concurrency:
 env:
   NIGHTLY_LEGS: >-
     linux-amd64/container-release linux-amd64/container-release-v3 linux-amd64/container-release-v4
-    linux-amd64/container-debug linux-amd64/container-asan linux-arm64/container-release macos-arm64/macos-release
+    linux-amd64/container-debug linux-amd64/container-asan linux-amd64/container-ubsan linux-arm64/container-release
+    macos-arm64/macos-release
 
 jobs:
   plan:

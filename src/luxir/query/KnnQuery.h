@@ -1150,7 +1150,7 @@ public:
               VectorScorer::checkScorable(vr.encoding(), metric, query.getField());
             }
             if (vr.dims() != dims) {
-              throw std::runtime_error(std::format(
+              throw RequestError(std::format(
                 "KnnQuery: query vector dims {} do not match segment dims {} for field '{}'",
                 dims, vr.dims(), query.getField()));
             }
@@ -2745,7 +2745,7 @@ public:
           return result;
         }
         if (vr.dims() != dims) {
-          throw std::runtime_error(std::format(
+          throw RequestError(std::format(
             "KnnQuery: query vector dims {} do not match segment dims {}",
             dims, vr.dims()));
         }
@@ -3490,7 +3490,7 @@ private:
           const auto& info = *segInfos.at((size_t)segOrd);
           VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), info);
           if (column.dims() != dims) {
-            throw std::runtime_error(std::format(
+            throw RequestError(std::format(
               "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));
           }
           VectorScorer scorer(queryPtr, dims, metric, normalizeColumnOnCosineRescore, column.encoding());

@@ -413,21 +413,30 @@ continue.
 
 ## Network ports and security
 
-Defaults:
+Luxir listens on four ports: a data and an admin listener per protocol.
 
-| Surface | Port | Control |
-|---|---:|---|
-| HTTP/JSON | 9400 | `--server.http.port` or `-p` |
-| gRPC | 9401 | `--server.grpc.port` (defaults to HTTP port plus one) |
+| Surface | Port | Binds | Control |
+|---|---:|---|---|
+| HTTP/JSON data | 9400 | `--server.host` | `--server.http.port` or `-p` |
+| gRPC data | 9401 | `--server.host` | `--server.grpc.port` (HTTP port plus one) |
+| HTTP/JSON admin | 9402 | `--server.admin.host` | `--server.admin.http.port` (HTTP port plus two) |
+| gRPC admin | 9403 | `--server.admin.host` | `--server.admin.grpc.port` (gRPC port plus two) |
 
-A configured nonzero port binds `0.0.0.0`; there is no listen-address option
-yet. Disable HTTP with `--no-http`. The gRPC server always starts.
+Both hosts default to `127.0.0.1`. The data listeners serve search, update,
+and the read-only views clients need (collection lists, schema reads, health).
+The admin listeners serve collection lifecycle, schema changes, cache control,
+`_stats` and `/metrics`, and the replication and snapshot routes followers
+use; the data listeners answer those with 404 `wrong_listener` (gRPC:
+`UNIMPLEMENTED`). Disable HTTP with `--no-http`. `--server.admin.combined`
+serves both halves on the data listeners, for single-host development only.
 
-Luxir does **not** provide TLS, authentication, authorization, per-tenant
-quotas, or a permission model. Do not expose either port directly to an
-untrusted network. Network policy is mandatory: place the
-process in a private network namespace, firewall both ports, or front them with
-an authenticated TLS proxy/service mesh.
+Luxir does **not** provide authentication, authorization, per-tenant quotas,
+or a permission model. Whoever reaches a data listener can read and write
+every collection, and whoever reaches an admin listener can delete
+collections and download index files. Keep the admin listeners on loopback
+or a management network, firewall both, and enable TLS on any listener that
+leaves the host. [Security](security.md) covers TLS, mutual TLS, FIPS mode, and
+how errors are reported without internal detail.
 
 ## Health and logging
 
@@ -549,9 +558,9 @@ Flags accept exactly `true` or `false`; `format` accepts `json` or
 `prometheus`. Any other value is a 400.
 
 ```bash
-curl 'http://localhost:9400/_stats'                                  # cheap counters
-curl 'http://localhost:9400/_stats?collections=true&system=true'     # everything without directory listings
-curl 'http://localhost:9400/collections/docs/_stats?segments=true'   # one collection's layout
+curl 'http://localhost:9402/_stats'                                  # cheap counters (admin listener)
+curl 'http://localhost:9402/_stats?collections=true&system=true'     # everything without directory listings
+curl 'http://localhost:9402/collections/docs/_stats?segments=true'   # one collection's layout
 ```
 
 ### JSON response
@@ -659,7 +668,7 @@ scrape_configs:
   - job_name: luxir
     scrape_interval: 15s
     static_configs:
-      - targets: ["localhost:9400"]
+      - targets: ["localhost:9402"]  # the admin listener
 ```
 
 Prometheus supplies `up`, `job`, and `instance`. Aggregate service traffic over
@@ -1243,7 +1252,7 @@ Before treating Luxir as a production service, account explicitly for the
 features it does not yet supply:
 
 - no automatic failover, leader election, or distributed query execution;
-- no built-in TLS/authentication/authorization;
+- no built-in authentication or authorization (TLS and mutual TLS are built in; see [Security](security.md));
 - no scheduled backups or automatic restore (use `luxir pull` and `luxir promote`);
 - pre-1.0 wire and schema interfaces that may change.
 

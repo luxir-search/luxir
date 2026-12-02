@@ -12,7 +12,9 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ssl/context.hpp>
 #include "LuxirNode.h"
+#include "ListenerRole.h"
 
 namespace luxir {
 
@@ -26,8 +28,8 @@ class HttpIoShard;
 // SearchResponse becomes one line.
 class HttpServer {
 public:
-  // port == 0 binds 127.0.0.1 on an OS-assigned port (tests); otherwise binds
-  // 0.0.0.0 on the given port. threads is the number of connection I/O shards;
+  // port == 0 picks an OS-assigned port (tests). The listener binds `host`
+  // (127.0.0.1 unless listen() says otherwise). threads is the number of connection I/O shards;
   // threads <= 0 means auto (affinity-aware concurrency, minimum 1).
   // The dedicated accept thread is additional.
   // streamBufferBytes <= 0 means "use server.stream_buffer_bytes from the node
@@ -43,6 +45,16 @@ public:
   // idle linger and respawn on demand. Non-blocking; getPort() is valid after
   // this returns. Throws on bind failure.
   void start();
+
+  // Before start(): the bind address, which routes this listener serves, and
+  // its TLS context (null: plaintext).  Defaults: 127.0.0.1, ALL, plaintext.
+  void listen(std::string bindHost, ListenerRole listenerRole,
+              std::shared_ptr<boost::asio::ssl::context> tlsContext = {}) {
+    host = std::move(bindHost);
+    role = listenerRole;
+    tls = std::move(tlsContext);
+  }
+  ListenerRole getRole() const { return role; }
 
   // Stop accepting, drain in-flight work, and join workers.  Idempotent.
   // Drains rather than stopping shard contexts (see the comment in the impl).
@@ -62,6 +74,9 @@ private:
   int nthreads;
   LuxirNode::ArenaEntrants arenaEntrants;
   int requestedPort;
+  std::string host = "127.0.0.1";
+  ListenerRole role = ListenerRole::ALL;
+  std::shared_ptr<boost::asio::ssl::context> tls;
   int64_t streamBufferBytes_;
   std::chrono::milliseconds shardIdlePeriod;
   int port_ = 0;

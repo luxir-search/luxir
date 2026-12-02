@@ -74,6 +74,9 @@ class ApiError : public std::runtime_error {
 public:
   ErrorKind kind;
   std::string code;
+  // The text is for the log only (an I/O failure that names a path): clients
+  // get the kind and code with a reference instead (classifyException).
+  bool redact = false;
 
   ApiError(ErrorKind kind, std::string code, const std::string& message)
     : std::runtime_error(message), kind(kind), code(std::move(code)) {}
@@ -104,15 +107,46 @@ public:
     : ApiError(ErrorKind::RESOURCE_EXHAUSTED, std::move(code), message) {}
 };
 
+// An unclassified failure's client-facing info.  Its text does not reach the
+// client: exception text from the standard library, the filesystem, and third
+// party code can name paths, hosts, and internals.  The client gets the kind,
+// the code, and a reference; the full text is logged under the same reference
+// so an operator can find it.  keepDetail passes the text through; it is set
+// only for request-validation exceptions caught while parsing a request (see
+// classifyException), whose text describes the request.
+ErrorInfo unclassifiedError(ErrorKind fallback, std::string_view code, std::string_view detail,
+                            bool keepDetail = false);
+
+// Whether `e` reports an operating-system or library error (std::system_error,
+// including filesystem_error, or boost::system::system_error), whose text
+// names paths, addresses, or errno detail.
+bool reportsSystemError(const std::exception& e);
+
 // An ApiError yields its own classification; anything else takes the caller's
 // phase fallback (request parsing: INVALID_REQUEST; execution: INTERNAL) and
 // `code` - by default the kind's name, the honest answer for an unclassified
 // failure.
+//
+// Text survives only in the request-parsing phase (the INVALID_REQUEST
+// fallback), where request validation throws plain std::runtime_error and
+// std::logic_error with messages written for the client, and nothing reads
+// storage.  Even there, an exception that reports an operating-system error
+// (std::system_error and so std::filesystem::filesystem_error, Boost's
+// system_error) or an allocation failure is redacted.  Every unclassified
+// failure past parsing is redacted, and so is the text of an ApiError marked
+// `redact` (an I/O failure names the file's path): its kind and code survive.
 inline ErrorInfo classifyException(const std::exception& e, ErrorKind fallback,
                                    std::string_view code = {}) {
-  if (const auto* api = dynamic_cast<const ApiError*>(&e)) return api->info();
+  if (const auto* api = dynamic_cast<const ApiError*>(&e)) {
+    if (api->redact) return unclassifiedError(api->kind, api->code, api->what());
+    return api->info();
+  }
   if (code.empty()) code = errorKindName(fallback);
-  return {fallback, std::string(code), e.what()};
+  bool requestText = fallback == ErrorKind::INVALID_REQUEST &&
+                     (dynamic_cast<const std::runtime_error*>(&e) != nullptr ||
+                      dynamic_cast<const std::logic_error*>(&e) != nullptr) &&
+                     !reportsSystemError(e);
+  return unclassifiedError(fallback, code, e.what(), requestText);
 }
 
 // classifyException for the in-flight exception inside a catch(...) block.
@@ -123,7 +157,7 @@ inline ErrorInfo currentExceptionInfo(ErrorKind fallback, std::string_view code 
     return classifyException(e, fallback, code);
   } catch (...) {
     if (code.empty()) code = errorKindName(fallback);
-    return {fallback, std::string(code), "unknown non-standard exception"};
+    return unclassifiedError(fallback, code, "unknown non-standard exception");
   }
 }
 

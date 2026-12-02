@@ -89,7 +89,7 @@ public:
   static void checkScorable(VectorEncoding encoding, int32_t metric, std::string_view field = {}) {
     if (!isScorable(encoding, metric)) {
       bool hamming = metric == (int32_t)api::VectorMetric::HAMMING;
-      throw std::runtime_error(std::format(
+      throw ApiError(ErrorKind::FAILED_PRECONDITION, "reindex_required", std::format(
           "vector segment encoding {} cannot be scored with metric {}{}; reindex the field",
           vcodec::name(encoding), hamming ? "hamming" : "l2/ip/cosine",
           field.empty() ? std::string() : std::format(" for field '{}'", field)));

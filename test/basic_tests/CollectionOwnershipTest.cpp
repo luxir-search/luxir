@@ -225,7 +225,8 @@ TEST_F(CollectionOwnershipTest, failedAttachKeepsThePlaceholderAndUpdatesItsReas
   EXPECT_THROW(b->attachCollection("c"), std::runtime_error);
   Signal::unlisten("collectionInitialized");
   EXPECT_EQ(placeholder, b->collections().get(CollectionId::of("c")));
-  EXPECT_NE(std::string::npos, placeholder->getUnavailableReason().find("injected open failure"));
+  // The reason is client-visible: it names the failure, the detail goes to the log.
+  EXPECT_EQ("failed to load (see server log)", placeholder->getUnavailableReason());
   EXPECT_NE(placeholder, b->attachCollection("c"));
 }
 

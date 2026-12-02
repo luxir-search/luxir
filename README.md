@@ -125,8 +125,9 @@ contribute, and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 Luxir is pre-release software. The HTTP and gRPC APIs, configuration, and the
 on-disk index format change without notice, and there is no compatibility
 guarantee before 1.0: expect to reindex when upgrading. It is currently a
-single-node engine with no built-in authentication or TLS; deploy it behind
-your own network and security boundary. Replication, distributed query
+single-node engine with no built-in authentication; it binds loopback by
+default, keeps administration on separate ports, and supports TLS, but deploy
+it behind your own network and security boundary. Replication, distributed query
 execution, and packaged clients are not shipped
 yet. Binary releases target Linux on x86-64 currently.
 See more in the [operations guide](docs/guide/operations.md).

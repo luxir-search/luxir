@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -21,6 +22,8 @@
 #include "luxir/server/GRPCServer.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/server/ReplicationFollower.h"
+#include "luxir/server/Tls.h"
+#include "luxir/util/Fips.h"
 #include "luxir/LuxirConfig.h"
 #include <CLI/CLI.hpp>
 
@@ -42,7 +45,7 @@ sigset_t shutdownSignals() {
 // blocked in every thread (see luxir_main), so only sigwait here sees them.
 // The first signal releases `stop`; a second one while draining force-exits.
 class SignalWatcher {
-  std::binary_semaphore& stop;
+  std::counting_semaphore<8>& stop;
   std::atomic<bool> done{false};
   std::thread thread;
 
@@ -65,7 +68,7 @@ class SignalWatcher {
   }
 
 public:
-  explicit SignalWatcher(std::binary_semaphore& stop) : stop(stop), thread([this] { run(); }) {}
+  explicit SignalWatcher(std::counting_semaphore<8>& stop) : stop(stop), thread([this] { run(); }) {}
 
   ~SignalWatcher() {
     done.store(true, std::memory_order_release);
@@ -129,6 +132,20 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
     return 1;
   }
 
+  // Before anything uses OpenSSL, so every TLS context and digest that follows
+  // is bound to the FIPS provider.
+  if (config.fips.enabled) {
+    try {
+      LOG_INFO("FIPS mode: {}", enableFips(config.fips));
+    } catch (const std::exception &e) {
+      LOG_ERROR("FIPS mode failed: {}", e.what());
+      return 1;
+    }
+  }
+  // gRPC takes its TLS 1.2 cipher list from the environment, read once when
+  // the library initializes; keep it to the same list the HTTP listeners use.
+  if (config.server.tls.enabled()) setenv("GRPC_SSL_CIPHER_SUITES", config.server.tls.ciphers.c_str(), 0);
+
   try {
     initPlugins(addPlugins);
   } catch (const std::exception &e) {
@@ -172,28 +189,64 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
   bool started = false;
   try {
     // Released by the first SIGTERM/SIGINT, or when gRPC run() returns early.
-    std::binary_semaphore stop{0};
+    // Counting: every gRPC server thread releases it when its run() returns.
+    std::counting_semaphore<8> stop{0};
     LuxirNode node{config};
 
-    // The HTTP/JSON server runs on its own connection-I/O shards and accept
-    // thread; start it (non-blocking) before gRPC.
-    std::optional<HttpServer> httpServer;
-    if (config.server.http.enabled) {
-      httpServer.emplace(node, config.server.http.resolveThreads(), config.server.http.port);
-      httpServer->start();
+    // Data and admin listeners per protocol, or one combined listener each.
+    const auto& srv = config.server;
+    bool split = !srv.admin.combined;
+    ListenerRole dataRole = split ? ListenerRole::DATA : ListenerRole::ALL;
+    std::shared_ptr<boost::asio::ssl::context> httpTls;
+    if (srv.tls.enabled()) httpTls = makeServerTlsContext(srv.tls);
+    if (split && srv.host != srv.admin.host) {
+      LOG_INFO("Admin listeners bind {}, data listeners bind {}", srv.admin.host, srv.host);
+    }
+    if (srv.host != "127.0.0.1" && srv.host != "::1" && !srv.tls.enabled()) {
+      LOG_WARN("Data listeners bind {} without TLS (--tls.cert); traffic is plaintext", srv.host);
+    }
+    if (!split && srv.host != "127.0.0.1" && srv.host != "::1") {
+      LOG_WARN("--server.admin.combined serves collection deletes and index files on {}, which has no authentication",
+               srv.host);
     }
 
-    GRPCServer server(node, config.server.grpc.resolveThreads(), config.server.grpc.port);
+    // The HTTP/JSON servers run on their own connection-I/O shards and accept
+    // threads; start them (non-blocking) before gRPC.
+    std::optional<HttpServer> httpServer;
+    std::optional<HttpServer> adminHttpServer;
+    if (srv.http.enabled) {
+      httpServer.emplace(node, srv.http.resolveThreads(), srv.http.port);
+      httpServer->listen(srv.host, dataRole, httpTls);
+      httpServer->start();
+      if (split) {
+        adminHttpServer.emplace(node, 1, srv.admin.http_port);
+        adminHttpServer->listen(srv.admin.host, ListenerRole::ADMIN, httpTls);
+        adminHttpServer->start();
+      }
+    }
+
+    GRPCServer server(node, srv.grpc.resolveThreads(), srv.grpc.port);
+    server.listen(srv.host, dataRole, srv.tls);
+    std::optional<GRPCServer> adminServer;
+    if (split) {
+      adminServer.emplace(node, 1, srv.admin.grpc_port);
+      adminServer->listen(srv.admin.host, ListenerRole::ADMIN, srv.tls);
+    }
     // Declared after the servers so it is joined before they are destroyed.
     SignalWatcher signals{stop};
     std::thread grpcThread([&] { server.run(); stop.release(); });
-    started = server.waitForStart();
+    std::thread adminThread;
+    if (adminServer) adminThread = std::thread([&] { adminServer->run(); stop.release(); });
+    started = server.waitForStart() && (!adminServer || adminServer->waitForStart());
     if (started) stop.acquire();
 
     // Drain: stop accepting, let in-flight requests finish, then join threads.
     server.shutdown();
+    if (adminServer) adminServer->shutdown();
     grpcThread.join();
+    if (adminThread.joinable()) adminThread.join();
     if (httpServer) httpServer->shutdown();
+    if (adminHttpServer) adminHttpServer->shutdown();
   } catch (const std::exception &e) {
     LOG_ERROR("Startup failed: {}", e.what());
     return 1;

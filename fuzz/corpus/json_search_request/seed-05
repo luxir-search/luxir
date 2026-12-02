@@ -1,0 +1,1 @@
+{"q":{"bool":{"must":[{"term":{"field":"status","value":"ok"}}]}}}

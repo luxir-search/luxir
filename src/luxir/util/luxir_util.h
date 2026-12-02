@@ -8,6 +8,7 @@
 #include <iostream>
 #include <vector>
 #include <memory.h>
+#include <type_traits>
 
 // Use memcpy loads. xxHash's typed unaligned loads can violate aliasing and
 // cause optimized scalar hash inputs to be discarded (observed with GCC 16.2).
@@ -110,16 +111,28 @@ template<typename F> scope_guard(F&& frv) -> scope_guard<F>;
 // 1-aligned type has no local at all, so every build gets the plain load.
 // always_inline, not just inline: at -O0 nothing is inlined by default, and a
 // call here would cost more than the local it removes.
+// The aligned(1) typedef only lowers the alignment of a scalar: on a struct
+// the attribute can only raise it, so a struct goes through memcpy.
 #if defined(__GNUC__)
 template <class T>
 [[gnu::always_inline]] inline T loadUnaligned(const void* p) {
-  typedef T __attribute__((__aligned__(1))) unaligned_t;
-  return *reinterpret_cast<const unaligned_t*>(p);
+  if constexpr (std::is_scalar_v<T>) {
+    typedef T __attribute__((__aligned__(1))) unaligned_t;
+    return *reinterpret_cast<const unaligned_t*>(p);
+  } else {
+    T value;
+    memcpy((void*)&value, p, sizeof(value));
+    return value;
+  }
 }
 template <class T>
 [[gnu::always_inline]] inline void storeUnaligned(void* p, T value) {
-  typedef T __attribute__((__aligned__(1))) unaligned_t;
-  *reinterpret_cast<unaligned_t*>(p) = value;
+  if constexpr (std::is_scalar_v<T>) {
+    typedef T __attribute__((__aligned__(1))) unaligned_t;
+    *reinterpret_cast<unaligned_t*>(p) = value;
+  } else {
+    memcpy(p, (const void*)&value, sizeof(value));
+  }
 }
 #else
 template <class T>

@@ -17,7 +17,7 @@ Usage: tools/dev-container build-image [docker build options]
        tools/dev-container [command [arguments...]]
 
 Without a command, opens a shell. Source and build outputs stay in this checkout.
-Use container-debug, container-release, or container-asan CMake presets.
+Use container-debug, container-release, container-asan, or container-ubsan CMake presets.
 Set CONTAINER_ENGINE, LUXIR_DEV_IMAGE, or Docker's standard DOCKER_CONTEXT to override defaults.
 HELP
   exit 0

@@ -179,14 +179,15 @@ public:
     const uint32_t bitsinlane = (slot / 4) * bits; /* bits already used in lane */
     const uint32_t firstwordinlane = bitsinlane / 32;
     const uint32_t secondwordinlane = (bitsinlane + bits - 1) / 32;
-    const uint32_t firstpart = in[4 * firstwordinlane + lane] >> (bitsinlane % 32);
+    // `in` points into segment bytes at any offset: read its words unaligned.
+    const uint32_t firstpart = loadUnaligned<uint32_t>(in + 4 * firstwordinlane + lane) >> (bitsinlane % 32);
     const uint32_t mask = (uint32_t)((1ull << bits) - 1);  /* 64-bit shift avoids UB at bits==32 */
     if (firstwordinlane == secondwordinlane) {
       /* easy common case */
       return minval + (firstpart & mask);
     } else {
       /* harder case where we need to combine two words */
-      const uint32_t secondpart = in[4 * firstwordinlane + 4 + lane];
+      const uint32_t secondpart = loadUnaligned<uint32_t>(in + 4 * firstwordinlane + 4 + lane);
       const uint32_t usablebitsinfirstword = 32 - (bitsinlane % 32);
       return minval + ((firstpart | (secondpart << usablebitsinfirstword)) & mask);
     }

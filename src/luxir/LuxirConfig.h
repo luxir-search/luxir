@@ -21,7 +21,62 @@ struct NodeConfig {
   void validate() const;
 };
 
+// TLS for a listener or a client.  An empty cert means plaintext.
+struct TlsConfig {
+  std::string cert;       // PEM certificate chain (leaf first)
+  std::string key;        // PEM private key
+  // PEM CA bundle.  On a server: present means clients must offer a
+  // certificate that chains to it (mutual TLS).  On a client: the CAs that
+  // may sign the server's certificate (empty: the system trust store).
+  std::string ca;
+  std::string min_version = "1.2";  // 1.2 or 1.3
+  // TLS 1.2 cipher list (OpenSSL syntax).  The default allows only forward
+  // secret AEAD suites, all of which are FIPS approved.
+  std::string ciphers =
+      "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256";
+  // TLS 1.3 suites.  ChaCha20 is left out because it is not FIPS approved.
+  std::string ciphersuites = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256";
+
+  bool enabled() const { return !cert.empty(); }
+  // Throws std::invalid_argument naming the bad option; `prefix` is the
+  // option group ("tls" or "replication.tls").
+  void validate(const std::string& prefix, bool server) const;
+};
+
+// FIPS mode: load the OpenSSL FIPS provider and allow only approved algorithms.
+struct FipsConfig {
+  bool enabled = false;
+  // Directory holding fips.so; empty: <prefix>/lib/ossl-modules beside <prefix>/bin/luxir.
+  std::string module_dir;
+  // The fipsmodule.cnf that `openssl fipsinstall` wrote for this fips.so on
+  // this host; empty: <module_dir>/fipsmodule.cnf.
+  std::string config;
+};
+
 struct ServerConfig {
+  // Address the data listeners (search, update, get) bind.  Loopback by
+  // default: serving other hosts is an explicit choice.
+  std::string host = "127.0.0.1";
+
+  // The admin listeners serve collection lifecycle, schema changes, cache
+  // control, stats and metrics, and the replication and snapshot routes that
+  // followers use.  None of these are served on the data listeners, so the
+  // admin ports can be firewalled apart from the data ports.  Luxir has no
+  // authentication: whoever can reach the admin ports can delete collections
+  // and download index files.
+  struct Admin {
+    std::string host = "127.0.0.1";
+    // <0: two above the matching data port (http.port + 2, grpc.port + 2).
+    int http_port = -1;
+    int grpc_port = -1;
+    // Serve the admin surface on the data listeners too, as one listener per
+    // protocol.  For single-host development only.
+    bool combined = false;
+  } admin;
+
+  TlsConfig tls;
+
   // Cap on buffered (rendered/serialized) response bytes, per HTTP connection
   // and per gRPC call (an HTTP/2 connection can multiplex several calls, each
   // with its own cap).  Streaming producers pause above this high-water mark
@@ -61,6 +116,9 @@ struct ServerConfig {
     // buffered-request ceilings move together.  Values above INT_MAX (gRPC's
     // own ceiling) are clamped by the server.
     int64_t max_receive_message_size = 0;
+    // Serve the gRPC reflection service.  Off by default: it lists the API to
+    // anyone who can connect.
+    bool reflection = false;
 
     /// Resolve threads: 0 means auto (affinity-aware concurrency / 2, minimum 1).
     int resolveThreads() const {
@@ -221,9 +279,12 @@ struct ReplicationConfig {
   int64_t retry_ms = 1000;
   std::string source;
   std::string tenants; // comma-separated; empty subscribes to every tenant
-  // Comma-separated http:// nodes that serve verified file copies, tried in
-  // order before the source; they never decide which commit is current.
+  // Comma-separated http:// or https:// nodes that serve verified file copies,
+  // tried in order before the source; they never decide which commit is current.
   std::string peers;
+  // Client TLS for https:// sources and peers: tls.ca verifies the server,
+  // tls.cert and tls.key are the client certificate for mutual TLS.
+  TlsConfig tls;
   uint64_t max_acknowledgments = 262144; // node-wide follower/collection rows
   int downloads = 2; // node-wide concurrent collection downloads
   std::vector<std::string> tenantFilter() const;
@@ -250,6 +311,7 @@ struct LuxirConfig {
 
   std::string log_level = "info";
   size_t queryCacheBytes = 64ULL * 1024 * 1024;
+  FipsConfig fips;
   ServerConfig server;
   StoreConfig store;
   IndexConfig index;

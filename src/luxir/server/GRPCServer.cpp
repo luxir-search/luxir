@@ -18,6 +18,9 @@
 #include <grpcpp/generic/async_generic_service.h>
 #include <grpcpp/health_check_service_interface.h>
 #include <grpcpp/ext/proto_server_reflection_plugin.h>
+#include <grpcpp/security/server_credentials.h>
+#include <grpcpp/security/tls_certificate_provider.h>
+#include <grpcpp/security/tls_credentials_options.h>
 #include <grpcpp/support/byte_buffer.h>
 #include <hpp_proto/grpc/serialization.hpp>
 #include <oneapi/tbb/task_arena.h>
@@ -33,6 +36,7 @@
 #include "luxir/util/Signal.h"
 #include "luxir/server/CommitWaits.h"
 #include "luxir/util/ApiError.h"
+#include "luxir/server/Tls.h"
 #include "RpcStatus.h"
 #include "ProtoUpdateMessage.h"
 #include "Stats.h"
@@ -58,22 +62,56 @@ GRPCServer::GRPCServer(LuxirNode& node, int nthreads, int port, int64_t streamBu
 // NOTE: as of gRPC 1.39 there is a new C++ async callback API: https://github.com/grpc/grpc/pull/25728 in addition to an EventEngine
 // interface that may help with integration with external event loops.
 
+namespace {
+
+// Plaintext, or TLS from the listener's TlsConfig.  The certificate files are
+// watched, so a renewed certificate is picked up without a restart.  They are
+// loaded once here first: a bad file fails startup instead of every handshake.
+std::shared_ptr<grpc::ServerCredentials> serverCredentials(const luxir::TlsConfig& tls) {
+  if (!tls.enabled()) return grpc::InsecureServerCredentials();
+  luxir::makeServerTlsContext(tls);  // validation only; throws naming the bad option
+  constexpr unsigned kRefreshSeconds = 600;
+  using grpc::experimental::FileWatcherCertificateProvider;
+  auto identity = std::make_shared<FileWatcherCertificateProvider>(tls.key, tls.cert, kRefreshSeconds);
+  auto options = grpc::experimental::TlsServerCredentialsOptions::Create(identity);
+  if (!options.ok()) throw std::runtime_error("TLS: " + std::string(options.status().message()));
+  if (!tls.ca.empty()) {
+    options->set_root_certificate_provider(
+        std::make_shared<FileWatcherCertificateProvider>(tls.ca, kRefreshSeconds));
+    options->set_cert_request_type(GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY);
+  }
+  options->set_min_tls_version(tls.min_version == "1.3" ? grpc_tls_version::TLS1_3
+                                                        : grpc_tls_version::TLS1_2);
+  return grpc::experimental::TlsServerCredentials(*options);
+}
+
+}  // namespace
+
 void luxir::GRPCServer::run() {
   nameThisThread("luxir_grpc_main");
 
-  // Use requestedPort (default 0 for dynamic allocation, or a specific port
-  // like 50051).  Dynamic test ports bind localhost; configured ports keep the
-  // existing all-interfaces behavior.
-  std::string bindHost = requestedPort == 0 ? "127.0.0.1" : "0.0.0.0";
+  // requestedPort 0 picks a free port (tests); the actual port is stored in
+  // serverPort.
   std::string server_address = bindHost + ":" + std::to_string(requestedPort);
+
+  std::shared_ptr<grpc::ServerCredentials> credentials;
+  try {
+    credentials = serverCredentials(tls);
+  } catch (const std::exception& e) {
+    LOG_ERROR("GRPCServer: {}", e.what());
+    startLatch.count_down();
+    startLatchThreads.count_down(nthreads);
+    return;
+  }
 
   registerLuxirDescriptors();
   grpc::EnableDefaultHealthCheckService(true);
-  grpc::reflection::InitProtoReflectionServerBuilderPlugin();
+  // Process-wide: once registered, every server built afterwards serves it.
+  if (luxirNode.getConfig().server.grpc.reflection) grpc::reflection::InitProtoReflectionServerBuilderPlugin();
   grpc::ServerBuilder builder;
-  // Listen on the given address without any authentication mechanism.
-  // The actual port will be stored in serverPort
-  builder.AddListeningPort(server_address, grpc::InsecureServerCredentials(), &serverPort);
+  // There is no authentication: TLS (when configured) protects the transport,
+  // and the admin service lives on its own listener so it can be firewalled.
+  builder.AddListeningPort(server_address, credentials, &serverPort);
 
   // gRPC's own default (4 MiB) is far below the HTTP buffered-body limit and
   // rejects ordinary update batches.  The send size stays at gRPC's default
@@ -110,8 +148,8 @@ void luxir::GRPCServer::run() {
     startLatchThreads.count_down(nthreads);
     return;
   }
-  LOG_INFO("GRPCServer listening on {}:{} (max receive message size {} bytes)", bindHost, serverPort,
-           maxReceive);
+  LOG_INFO("GRPCServer listening on {}:{} ({}{}, max receive message size {} bytes)",
+           bindHost, serverPort, listenerRoleName(role), tls.enabled() ? ", TLS" : "", maxReceive);
 
   threads.reserve(nthreads);
   for (int i=0; i<nthreads; i++) {
@@ -175,6 +213,9 @@ struct MethodEntry {
   // Many request messages on one call; a message's in-band failure does not
   // fail the call (searches and index batches count each message).
   bool clientStream = false;
+  // The listeners that serve it: DATA, ADMIN, or ALL for read-only views both
+  // need.  A listener whose own role is ALL serves every method.
+  ListenerRole listener = ListenerRole::DATA;
 };
 
 static const MethodEntry* lookupMethod(const std::string& method);
@@ -586,6 +627,17 @@ public:
           readsDone = true;
           finishSent = true;
           readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "unknown method"), make_tag(FINISH));
+          break;
+        }
+        if (methodEntry->listener != ListenerRole::ALL && server.getRole() != ListenerRole::ALL &&
+            methodEntry->listener != server.getRole()) {
+          metricError(ErrorKind::NOT_FOUND);
+          readsDone = true;
+          finishSent = true;
+          readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
+                                           genericCtx.method() + " is served on the " +
+                                               listenerRoleName(methodEntry->listener) + " listener"),
+                              make_tag(FINISH));
           break;
         }
         if (methodEntry->mutating && server.getLuxirNode().readOnly()) {
@@ -1102,14 +1154,14 @@ static const MethodEntry* lookupMethod(const std::string& method) {
     {"/luxir.Searcher/Search",          {handleSearch, false, MetricOperation::SEARCH, true}},
     {"/luxir.Indexer/Update",           {handleUpdate, true, MetricOperation::UPDATE}},
     {"/luxir.Indexer/UpdateStream",     {handleUpdate, true, MetricOperation::UPDATE, true}},
-    {"/luxir.Admin/SetSchema",          {handleSetSchema, true, MetricOperation::SCHEMA}},
-    {"/luxir.Admin/GetSchema",          {handleGetSchema, false, MetricOperation::SCHEMA}},
-    {"/luxir.Admin/CreateCollection",   {handleCreateCollection, true, MetricOperation::COLLECTIONS}},
-    {"/luxir.Admin/RenameCollection", {handleCollectionNames<false>, true, MetricOperation::COLLECTIONS}},
-    {"/luxir.Admin/SwapCollections", {handleCollectionNames<true>, true, MetricOperation::COLLECTIONS}},
-    {"/luxir.Admin/DeleteCollection",   {handleDeleteCollection, true, MetricOperation::COLLECTIONS}},
-    {"/luxir.Admin/Stats",              {handleStats, false, MetricOperation::STATS}},
-    {"/luxir.Admin/CacheControl",       {handleCacheControl, false, MetricOperation::OTHER}},
+    {"/luxir.Admin/SetSchema",          {handleSetSchema, true, MetricOperation::SCHEMA, false, ListenerRole::ADMIN}},
+    {"/luxir.Admin/GetSchema",          {handleGetSchema, false, MetricOperation::SCHEMA, false, ListenerRole::ALL}},
+    {"/luxir.Admin/CreateCollection",   {handleCreateCollection, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
+    {"/luxir.Admin/RenameCollection", {handleCollectionNames<false>, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
+    {"/luxir.Admin/SwapCollections", {handleCollectionNames<true>, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
+    {"/luxir.Admin/DeleteCollection",   {handleDeleteCollection, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
+    {"/luxir.Admin/Stats",              {handleStats, false, MetricOperation::STATS, false, ListenerRole::ADMIN}},
+    {"/luxir.Admin/CacheControl",       {handleCacheControl, false, MetricOperation::OTHER, false, ListenerRole::ADMIN}},
   };
   auto it = table.find(method);
   return it == table.end() ? nullptr : &it->second;

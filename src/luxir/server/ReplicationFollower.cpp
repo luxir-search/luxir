@@ -9,6 +9,7 @@
 #include "luxir/store/Manifest.h"
 #include "luxir/store/CorruptionMarker.h"
 #include "luxir/util/Signal.h"
+#include "luxir/server/Tls.h"
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <glaze/glaze.hpp>
@@ -44,10 +45,15 @@ void validateIncarnation(std::string_view value) {
 }
 
 struct Source {
-  std::string host, port, authority;
-  explicit Source(const std::string& url) {
-    if (!url.starts_with("http://")) throw std::invalid_argument("replication.source must be an http:// URL");
-    authority = url.substr(7);
+  std::string scheme, host, port, authority;
+  // https:// only: verifies the server and presents the client certificate.
+  std::shared_ptr<net::ssl::context> tls;
+  Source(const std::string& url, const TlsConfig& tlsConfig) {
+    if (url.starts_with("http://")) scheme = "http";
+    else if (url.starts_with("https://")) scheme = "https";
+    else throw std::invalid_argument("replication.source must be an http:// or https:// URL");
+    std::string defaultPort = scheme == "https" ? "443" : "80";
+    authority = url.substr(scheme.size() + 3);
     while (authority.ends_with('/')) authority.pop_back();
     if (authority.empty() || authority.find_first_of("/?#@") != std::string::npos) {
       throw std::invalid_argument("replication.source must name a host and optional port, without a path or credentials");
@@ -57,17 +63,19 @@ struct Source {
       auto bracket = authority.find(']');
       if (bracket == std::string::npos) throw std::invalid_argument("invalid IPv6 source URL");
       host = authority.substr(1, bracket - 1);
-      port = bracket + 1 == authority.size() ? "80" : authority.substr(bracket + 2);
+      port = bracket + 1 == authority.size() ? defaultPort : authority.substr(bracket + 2);
     } else {
       host = authority.substr(0, colon);
-      port = colon == std::string::npos ? "80" : authority.substr(colon + 1);
+      port = colon == std::string::npos ? defaultPort : authority.substr(colon + 1);
     }
     uint64_t portNumber = 0;
     auto [end, error] = std::from_chars(port.data(), port.data() + port.size(), portNumber);
     if (host.empty() || port.empty() || error != std::errc() || end != port.data() + port.size() || portNumber == 0 || portNumber > 65535) {
       throw std::invalid_argument("invalid replication source address");
     }
+    if (scheme == "https") tls = makeClientTlsContext(tlsConfig);
   }
+  std::string url() const { return scheme + "://" + authority; }
 };
 
 // Blocking only on dedicated follower threads. Asynchronous socket operations
@@ -75,7 +83,8 @@ struct Source {
 class Client {
   net::io_context io;
   net::ip::tcp::resolver resolver{io};
-  beast::tcp_stream stream{io};
+  // Recreated per connection: a TLS stream cannot be reused once closed.
+  std::optional<HttpStream> stream;
   beast::flat_buffer buffer;
   std::optional<std::stop_callback<std::function<void()>>> cancellation;
   const Source& source;
@@ -109,33 +118,40 @@ class Client {
   }
   void writeRequest() {
     connect();
-    stream.expires_after(10s);
-    wait([&](auto token) { return http::async_write(stream, outgoing, token); });
+    stream->expires_after(10s);
+    wait([&](auto token) { return http::async_write(*stream, outgoing, token); });
   }
 
 public:
   Client(const Source& source, std::stop_token stop) : source(source), stop(stop) {
     buffer.reserve(64 * 1024);
+    stream.emplace(net::ip::tcp::socket(io), source.tls.get());
     cancellation.emplace(stop, [this]() noexcept {
-      try { net::post(io, [this] { resolver.cancel(); stream.cancel(); }); }
+      try { net::post(io, [this] { resolver.cancel(); stream->tcp().cancel(); }); }
       catch (...) { LOG_WARN("Follower cancellation post failed"); }
     });
   }
   void reset() {
     beast::error_code error;
-    stream.socket().close(error);
+    stream->socket().close(error);
+    stream.emplace(net::ip::tcp::socket(io), source.tls.get());
     buffer.consume(buffer.size());
     endpoints = {};
   }
   void connect() {
     if (stop.stop_requested()) throw std::runtime_error("follower stopped");
-    if (stream.socket().is_open()) return;
+    if (stream->socket().is_open()) return;
     if (endpoints.empty()) endpoints = wait([&](auto token) { return resolver.async_resolve(source.host, source.port, token); });
-    stream.expires_after(5s);
-    wait([&](auto token) { return stream.async_connect(endpoints, token); });
+    stream->expires_after(5s);
+    wait([&](auto token) { return stream->tcp().async_connect(endpoints, token); });
+    if (stream->isTls()) {
+      setClientHost(stream->tls->native_handle(), source.host);
+      stream->expires_after(10s);
+      wait([&](auto token) { return stream->tls->async_handshake(net::ssl::stream_base::client, token); });
+    }
   }
   void send(http::verb method, const std::string& target, const std::string& body = {}, uint64_t offset = 0) {
-    retryFresh = stream.socket().is_open();
+    retryFresh = stream->socket().is_open();
     responseBytes = buffer.size();
     outgoing = http::request<http::string_body>(method, target, 11);
     auto& request = outgoing;
@@ -157,15 +173,15 @@ public:
   http::response<http::string_body> response(std::chrono::milliseconds timeout) {
     http::response_parser<http::string_body> parser;
     parser.body_limit(UINT64_MAX);
-    stream.expires_after(timeout);
-    readResponse([&](auto completion) { http::async_read(stream, buffer, parser, completion); });
+    stream->expires_after(timeout);
+    readResponse([&](auto completion) { http::async_read(*stream, buffer, parser, completion); });
     auto result = parser.release();
     if (!result.keep_alive()) reset();
     return result;
   }
   void header(http::response_parser<http::buffer_body>& parser) {
-    stream.expires_after(10s);
-    readResponse([&](auto completion) { http::async_read_header(stream, buffer, parser, completion); });
+    stream->expires_after(10s);
+    readResponse([&](auto completion) { http::async_read_header(*stream, buffer, parser, completion); });
   }
   // The header has validated an unchunked Content-Length. Consume any body
   // read with it, then read directly into the download buffer in one io.run().
@@ -183,8 +199,8 @@ public:
     std::function<void()> read;
     read = [&] {
       if (stop.stop_requested()) throw std::runtime_error("follower stopped");
-      stream.expires_after(10s);
-      stream.async_read_some(net::buffer(bytes.data(), (size_t)std::min<uint64_t>(remaining, bytes.size())),
+      stream->expires_after(10s);
+      stream->async_read_some(net::buffer(bytes.data(), (size_t)std::min<uint64_t>(remaining, bytes.size())),
           [&](beast::error_code error, size_t received) {
         try {
           Signal::emit("replicationBodyRead", &received, &length);
@@ -286,13 +302,13 @@ struct ReplicationFollower::Impl {
   std::vector<std::jthread> threads;
 
   explicit Impl(LuxirNode& node) : node(node), retryDelay(node.getConfig().replication.retry_ms),
-      source(node.getConfig().replication.source),
+      source(node.getConfig().replication.source, node.getConfig().replication.tls),
       tenants(node.getConfig().replication.tenantFilter()) {
-    for (const auto& peer : node.getConfig().replication.peerList()) peers.emplace_back(peer);
+    for (const auto& peer : node.getConfig().replication.peerList()) peers.emplace_back(peer, node.getConfig().replication.tls);
     if (node.getConfig().replication.downloads < 1 || node.getConfig().replication.downloads > 64) {
       throw std::invalid_argument("replication.downloads must be between 1 and 64");
     }
-    binding.source = "http://" + source.authority;
+    binding.source = source.url();
     metadata = node.collections().storage().directory(StorageRoot::NODE_PRIVATE, "");
     if (auto stored = metadata->readAll("replication.json")) {
       auto existing = ReplicationState::read(std::move(*stored));

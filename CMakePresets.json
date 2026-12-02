@@ -65,6 +65,31 @@
     },
 
     {
+      "name": "features-ubsan",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-fsanitize=undefined -fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute,vptr,alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Wno-format-truncation",
+        "CMAKE_CXX_FLAGS": "-fsanitize=undefined -fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute,vptr,alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Wno-format-truncation",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=undefined",
+        "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=undefined",
+        "CMAKE_MAP_IMPORTED_CONFIG_DEBUG": "Release;RelWithDebInfo;"
+      }
+    },
+    {
+      "name": "features-asan-ubsan",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute,vptr,alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Wno-format-truncation",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute,vptr,alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Wno-format-truncation",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_MAP_IMPORTED_CONFIG_DEBUG": "Release;RelWithDebInfo;"
+      }
+    },
+
+    {
       "name": "base-native",
       "hidden": true,
       "inherits": ["base", "base-gcc"],
@@ -112,6 +137,42 @@
       "name": "gcc-release-asan",
       "inherits": ["native-asan", "base-native", "base-release"],
       "displayName": "GCC Release ASAN"
+    },
+    {
+      "name": "gcc-debug-ubsan",
+      "inherits": ["features-ubsan", "base-native", "base-debug"],
+      "displayName": "GCC Debug UBSan (undefined behavior checks)",
+      "description": "UndefinedBehaviorSanitizer over the normal (uninstrumented) dependencies: signed overflow, bounds, bad shifts, invalid enum/bool loads, float-to-int overflow. Any finding aborts with a report.",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_DEBUG": "-g1 -Og -ftrivial-auto-var-init=pattern"
+      }
+    },
+    {
+      "name": "gcc-debug-asan-ubsan",
+      "inherits": ["features-asan-ubsan", "native-asan", "base-native", "base-debug"],
+      "displayName": "GCC Debug ASan + UBSan",
+      "description": "Both sanitizers in one build, over the ASan dependencies.",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_DEBUG": "-g1 -Og -ftrivial-auto-var-init=pattern"
+      }
+    },
+    {
+      "name": "clang-fuzz",
+      "inherits": ["base-native", "base-debug"],
+      "displayName": "Clang libFuzzer targets (ASan + UBSan)",
+      "description": "Builds the fuzz/ targets with libFuzzer. Needs clang-18 and its compiler-rt (the dev container has them) and the clang ASan dependencies (deps/make_deps.sh with LUXIR_DEPS_VARIANTS=clang-asan).",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-18",
+        "CMAKE_CXX_COMPILER": "clang++-18",
+        "CMAKE_C_FLAGS": "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Wno-format-truncation",
+        "CMAKE_CXX_FLAGS": "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Wno-format-truncation",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_CXX_FLAGS_DEBUG": "-g -O1",
+        "VCPKG_INSTALLED_DIR": "/opt/vcpkg/installed-clang-asan",
+        "LUXIR_NATIVE_DEPS": "clang-asan",
+        "LUXIR_FUZZ": "ON",
+        "LUXIR_PCH": "OFF"
+      }
     },
     {
       "name": "arm64-release",
@@ -199,6 +260,18 @@
       }
     },
     {
+      "name": "container-ubsan",
+      "inherits": [
+        "base-container",
+        "base-debug",
+        "features-ubsan"
+      ],
+      "displayName": "Ubuntu 22.04 GCC ubsan",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_DEBUG": "-g1 -Og -ftrivial-auto-var-init=pattern -fno-omit-frame-pointer"
+      }
+    },
+    {
       "name": "macos-release",
       "inherits": [
         "base-native",
@@ -233,6 +306,10 @@
     {"name": "container-release-v3", "configurePreset": "container-release-v3"},
     {"name": "container-release-v4", "configurePreset": "container-release-v4"},
     {"name": "container-asan", "configurePreset": "container-asan"},
+    {"name": "container-ubsan", "configurePreset": "container-ubsan"},
+    { "name": "gcc-debug-ubsan",  "configurePreset": "gcc-debug-ubsan",  "description": "Undefined-behavior checks." },
+    { "name": "gcc-debug-asan-ubsan", "configurePreset": "gcc-debug-asan-ubsan" },
+    { "name": "clang-fuzz",       "configurePreset": "clang-fuzz",       "description": "libFuzzer targets (bin/fuzz_*)." },
     {"name": "macos-release", "configurePreset": "macos-release"}
   ]
 }

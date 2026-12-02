@@ -110,7 +110,10 @@ size_t Scrubber::pass(std::stop_token stop, bool preemptible) {
             problem = checksumMismatch(file, reader->checksum(pace));
           }
         } catch (const FileEIOError& e) {
-          problem = "unreadable file: " + file.name + ": " + e.what();
+          // The problem becomes the collection's client-visible reason; the
+          // I/O error's text carries the full path, so it goes to the log.
+          LOG_WARN("scrub: unreadable file {}: {}", file.name, e.what());
+          problem = "unreadable file: " + file.name;
         } catch (const std::exception& e) {
           // A newer publication retired it, or the collection closed.
           auto* api = dynamic_cast<const ApiError*>(&e);

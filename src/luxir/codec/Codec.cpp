@@ -390,13 +390,14 @@ uint32_t packTail(const uint32_t* residuals, uint32_t len, uint8_t bits, uint32_
 
 void unpackTail(const uint32_t* in, uint32_t len, uint8_t bits, uint32_t* out) {
   const uint32_t mask = (uint32_t)((1ull << bits) - 1);  // 64-bit shift avoids UB at bits==32
+  // `in` points into segment bytes at any offset: read its words unaligned.
   for (uint32_t i = 0; i < len; ++i) {
     const uint32_t lane = i % 4;
     const uint32_t bitsinlane = (i / 4) * bits;
     const uint32_t firstword = bitsinlane / 32;
     const uint32_t off = bitsinlane % 32;
-    uint32_t v = in[4 * firstword + lane] >> off;
-    if (off + bits > 32) v |= in[4 * (firstword + 1) + lane] << (32 - off);
+    uint32_t v = loadUnaligned<uint32_t>(in + 4 * firstword + lane) >> off;
+    if (off + bits > 32) v |= loadUnaligned<uint32_t>(in + 4 * (firstword + 1) + lane) << (32 - off);
     out[i] = v & mask;
   }
 }

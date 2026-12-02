@@ -2351,7 +2351,7 @@ TEST_F(SortCollectorTest, DeterministicParallelSort) {
     for (int i = 0; i < (int)idCol.v.size(); i++) {
       int64_t id = 0;
       std::from_chars(idCol.v[i].data() + 3, idCol.v[i].data() + idCol.v[i].size(), id);
-      fp = fp * 31 + id;
+      fp = (int64_t)((uint64_t)fp * 31 + (uint64_t)id);  // wraps: a hash, not a count
     }
 
     fingerprints.push_back(fp);
