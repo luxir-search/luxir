@@ -281,12 +281,12 @@ public:
   // docs should resolve the fid once and use readFieldById to avoid a
   // per-call linear scan over the field table.
   int32_t fieldId(std::string_view fieldName) const {
-    return findFieldId(fieldName);
+    return metadata->fieldId(fieldName);
   }
 
   // Does this resource contain any entries for fieldName?
   bool hasField(std::string_view fieldName) const {
-    return findFieldId(fieldName) >= 0;
+    return fieldId(fieldName) >= 0;
   }
 
   // Read only the entries for fieldName in docID.  See readFieldById for
@@ -295,7 +295,7 @@ public:
   // per-call linear scan over the field table.
   template <class Callback>
   bool readField(int32_t docID, std::string_view fieldName, Callback&& callback) {
-    int32_t targetFid = findFieldId(fieldName);
+    int32_t targetFid = fieldId(fieldName);
     if (targetFid < 0) return false;
     return readFieldById(docID, targetFid, std::forward<Callback>(callback));
   }
@@ -366,16 +366,6 @@ public:
   }
 
 private:
-  // Linear scan of the field table; typical segments have O(10) stored fields, so
-  // a map isn't worth the overhead.
-  int32_t findFieldId(std::string_view fieldName) const {
-    auto names = fieldNames();
-    for (size_t i = 0; i < names.size(); i++) {
-      if (names[i] == fieldName) return (int32_t)i;
-    }
-    return -1;
-  }
-
   StoredChunkRoute chunkForDoc(int32_t doc) {
     if (doc >= cachedRoute.firstDoc && doc < cachedRoute.endDoc) return cachedRoute;
     auto route = directory.route(doc);

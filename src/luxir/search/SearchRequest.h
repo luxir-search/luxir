@@ -222,6 +222,10 @@ public:
 
   virtual ~SearchRequest();
 
+  ReadScope makeReadScope() {
+    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins));
+  }
+
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }
   bool hasReadPinLimit() const { return readPins.hasLimit(); }

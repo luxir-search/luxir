@@ -104,7 +104,8 @@ public:
 
   // Acquired views are shared for the reader's lifetime.
   const NumColumnFormat::LeafMeta* openNumericLeafMeta(const DecodedFieldRecord& fieldInfo);
-  const StoredFieldsMetadata* openStoredMetadata(const DecodedFieldRecord& fieldInfo);
+  const StoredFieldsMetadata* openStoredMetadata(const DecodedFieldRecord& fieldInfo,
+                                                bool residentOnly = false);
 
   // Allocations owned by this row space's field cache.
   struct FieldCacheStats {

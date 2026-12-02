@@ -3,6 +3,7 @@
 
 #include "luxir/index/OrdColWriter.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/util/random.h"
@@ -528,8 +529,7 @@ TEST_P(ConstrainedReadBaselineTest, FarSeekAsksForWholeCommonDocs) {
   });
 }
 
-TEST_P(ConstrainedReadBaselineTest, SmallPageAsksForWholeOrdinalColumnAndStoredRegion) {
-  constexpr size_t currentWholeParts = 1; // Current behavior: each projection asks for its whole data extent.
+TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndKeepsOrdinalColumnWhole) {
   SchemaBuilder schema;
   auto& field = schema.field("payload");
   field.type = api::FieldDef::FieldClass::TEXT;
@@ -548,12 +548,26 @@ TEST_P(ConstrainedReadBaselineTest, SmallPageAsksForWholeOrdinalColumnAndStoredR
   readers([&](auto direct, auto cached, auto& counts) {
     auto& postings = direct->segments().front().postingsReader();
     auto id = postings.fieldInfo("id")->ordColumn()->values();
-    auto stored = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE)->stored()->chunks();
+    auto* field = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+    auto stored = field->stored()->chunks();
+    StoredFieldsReader oracle(postings, *field);
+    std::vector<int64_t> docs, offsets;
+    oracle.readChunkDirectory(docs, offsets);
+    ASSERT_GT(offsets.size(), 1u);
+    ASSERT_GE(docs[1], 10);
     for (bool text : {false, true}) {
-      const auto slice = text ? stored : id;
+      auto slice = text ? stored : id;
+      if (text) slice.bytes = offsets[1];
       const auto kind = text ? PartKind::STORED : PartKind::COLUMN;
-      auto req = request(cached);
-      scored(*req).matchQuery(body, witness).fields({text ? "payload" : "id"});
+      auto run = [&](const auto& reader) {
+        auto req = request(reader);
+        scored(*req).matchQuery(body, witness).fields({text ? "payload" : "id"});
+        return req;
+      };
+      auto control = run(direct);
+      control->execute(-2);
+      ASSERT_OK(control);
+      auto req = run(cached);
       Asks expected, actual;
       addAsk(expected, postings.core(), slice, kind);
       counts.observeChecks([&](std::string_view name, ReadExtent extent, PartKind asked) {
@@ -563,7 +577,10 @@ TEST_P(ConstrainedReadBaselineTest, SmallPageAsksForWholeOrdinalColumnAndStoredR
       req->execute(-2);
       ASSERT_TRUE(req->ok()) << req->errorMsg();
       EXPECT_EQ(10, req->getMatchCount("q"));
-      EXPECT_EQ(currentWholeParts, actual.size());
+      auto values = [&](LocalReq& query) {
+        return std::get<api::ColStr>(query.docList("q")->columns.at(text ? "payload" : "id").kind).v;
+      };
+      EXPECT_TRUE(std::ranges::equal(values(*control), values(*req)));
       EXPECT_EQ(expected, actual);
     }
   });

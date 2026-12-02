@@ -24,16 +24,22 @@ class StoredFieldsMetadata {
   struct StoredDictionaryResource;
   mutable std::atomic<const StoredDictionaryResource*> dictionaryResource = nullptr; // Built by either raw or decoder access.
 
-  const StoredDictionaryResource* openDictionary() const;
+  const StoredDictionaryResource* openDictionary(bool residentOnly) const;
 
 public:
   std::span<const PackedTerm> fieldNames() const noexcept { return names; }
+  int32_t fieldId(std::string_view name) const {
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == name) return (int32_t)i;
+    }
+    return -1;
+  }
 
   StoredFieldsMetadata(std::shared_ptr<InputFile> file, const field_parts::Stored& stored, SegmentReadContext context);
   ~StoredFieldsMetadata();
   // Both views remain valid until this metadata owner is destroyed; raw access does not build a decoder.
   std::string_view dictionary() const;
-  const StoredDecompressionDictionary* decompressionDictionary() const;
+  const StoredDecompressionDictionary* decompressionDictionary(bool residentOnly = false) const;
   size_t allocatedBytes() const {
     return sizeof(*this) + names.capacity() * sizeof(names[0]);
   }

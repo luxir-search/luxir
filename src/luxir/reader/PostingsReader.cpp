@@ -83,20 +83,27 @@ struct StoredFieldsMetadata::StoredDictionaryResource {
 
 StoredFieldsMetadata::~StoredFieldsMetadata() { delete dictionaryResource.load(std::memory_order_relaxed); }
 
-const StoredFieldsMetadata::StoredDictionaryResource* StoredFieldsMetadata::openDictionary() const {
+const StoredFieldsMetadata::StoredDictionaryResource* StoredFieldsMetadata::openDictionary(bool residentOnly) const {
   if (!dictionaryPart) return nullptr;
+  if (auto* opened = dictionaryResource.load(std::memory_order_acquire)) return opened;
+  std::optional<ResourceReadScope> staging;
+  if (residentOnly) {
+    staging.emplace(ReadRole::PERSISTENT);
+    if (!staging->scope.tryPin(ReadPart(*file, dictionaryPart.location.offset(),
+                                       dictionaryPart.bytes, PartKind::STORED).whole())) return nullptr;
+  }
   return acquire(dictionaryResource, [&] {
     return std::make_unique<StoredDictionaryResource>(file, dictionaryPart);
   }, [](const StoredDictionaryResource& entry) { accountOpened(sizeof(entry)); });
 }
 
 std::string_view StoredFieldsMetadata::dictionary() const {
-  auto* resource = openDictionary();
+  auto* resource = openDictionary(false);
   return resource ? std::string_view(resource->bytes) : std::string_view();
 }
 
-const StoredDecompressionDictionary* StoredFieldsMetadata::decompressionDictionary() const {
-  auto* resource = openDictionary();
+const StoredDecompressionDictionary* StoredFieldsMetadata::decompressionDictionary(bool residentOnly) const {
+  auto* resource = openDictionary(residentOnly);
   if (!resource) return nullptr;
   return acquire(resource->decoder, [&] {
     return std::make_unique<StoredDecompressionDictionary>(std::string_view(resource->bytes));
@@ -277,7 +284,7 @@ const NumColumnFormat::LeafMeta* PostingsReader::openNumericLeafMeta(const Decod
   return &resource->view;
 }
 
-const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFieldRecord& fieldInfo) {
+const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFieldRecord& fieldInfo, bool residentOnly) {
   if (!fieldInfo.stored()) return nullptr;
   auto* head = storedResources.load(std::memory_order_acquire);
   std::unique_ptr<StoredResource> fresh;
@@ -289,6 +296,13 @@ const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFiel
       const auto* canonical = this->fieldInfo(fieldInfo.ordinal);
       if (!canonical) throw std::out_of_range("opened field ordinal");
       if (!canonical->stored()) throw std::invalid_argument("opened field type differs from its record");
+      std::optional<ResourceReadScope> staging;
+      if (residentOnly) {
+        staging.emplace(ReadRole::PERSISTENT);
+        if (!staging->scope.tryPin(core().part(canonical->stored()->names(), PartKind::STORED_INDEX).whole())) {
+          return nullptr;
+        }
+      }
       fresh = std::make_unique<StoredResource>(*this, *canonical);
     }
     fresh->next = head;

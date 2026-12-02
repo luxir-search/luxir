@@ -720,6 +720,7 @@ struct BaselineCell {
   bool commonFirst = false;
   bool stored = false;
   bool scattered = false;
+  bool isolateStored = false;
 
   bool dead(int segment) const {
     return !present && (shape == Shape::ABSENT_PHRASE || (shape == Shape::RARE_AND && segment != 0));
@@ -745,7 +746,9 @@ std::vector<int32_t> storedHits(const BaselineCell& cell, int docs) {
   int count = pageHits / cell.segments;
   int spacing = cell.scattered ? std::min(docs, 8192) / pageHits : 1;
   std::vector<int32_t> hits;
-  for (int i = 0; i < count; ++i) hits.push_back((i + (cell.scattered ? 1 : 0)) * spacing);
+  // Keep isolated bodies away from the header's first cache chunk.
+  int start = cell.isolateStored ? (cell.scattered ? docs / 2 : docs / 3) : (cell.scattered ? spacing : 0);
+  for (int i = 0; i < count; ++i) hits.push_back(start + i * spacing);
   return hits;
 }
 
@@ -759,6 +762,10 @@ void buildBaseline(CollectionHelper& helper, const BaselineCell& cell, int docs)
   };
   text(body);
   if (cell.shape == Shape::FAR_SEEK) text(driver);
+  // Fields flush in name order after the stored resource. This unused field separates
+  // the stored directories from the witness term at both cache chunk sizes.
+  constexpr const char* spacer = "aaa_w";
+  if (cell.isolateStored) text(spacer);
   if (cell.shape == Shape::SMALL_PAGE) {
     auto& field = schema.field(payload);
     field.type = api::FieldDef::FieldClass::TEXT;
@@ -787,6 +794,11 @@ void buildBaseline(CollectionHelper& helper, const BaselineCell& cell, int docs)
         auto row = flatdoc("id", std::move(id));
         if (cell.shape == Shape::SMALL_PAGE) {
           if (hit) row.emplace_back(body, std::string(witness));
+          if (cell.isolateStored) {
+            std::string padding;
+            for (int i = 0; i < 8; ++i) std::format_to(std::back_inserter(padding), "{:016x}", rng());
+            row.emplace_back(spacer, std::move(padding));
+          }
           if (doc < 8192) {
             std::string value;
             for (int i = 0; i < 8; ++i) std::format_to(std::back_inserter(value), "{:016x}", rng());
@@ -1030,6 +1042,8 @@ struct BaselineSample {
   uint64_t gap = 0;
   uint64_t repeat = 0;
   uint64_t termRounds = 0;
+  uint64_t retrievalWaves = 0;
+  uint64_t decodes = 0;
   uint64_t sourceRounds = 0;
   uint64_t rounds = 0;
   std::string error;
@@ -1050,7 +1064,11 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
                              std::string_view label) {
   Chunks projected, consumed;
   bool replaced = false;
-  size_t storedReplaced = 0;
+  using BodyRanges = std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>, std::less<>>;
+  BodyRanges actualBodies, expectedBodies;
+  for (const auto& [file, hits] : extents.storedLandings) {
+    for (const auto& hit : hits) expectedBodies[file].emplace_back(hit.offset, hit.offset + hit.bytes);
+  }
   for (const auto& [file, extent, kind] : trace.entries()) {
     int index = extents.segments.contains(file) ? extents.segments.at(file) : -1;
     bool deadPhrasePart = cell.shape == Shape::OR_ABSENT_PHRASE && extents.parts.contains(file)
@@ -1069,16 +1087,23 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
     const char* windowed = nullptr;
     if (cell.shape == Shape::FAR_SEEK && kind == PartKind::DOCS) windowed = "first_docs";
     if (cell.shape == Shape::SMALL_PAGE && kind == PartKind::COLUMN) windowed = "id_ordinals";
-    if (cell.shape == Shape::SMALL_PAGE && kind == PartKind::STORED) windowed = "stored_chunks";
+    if (cell.stored && kind == PartKind::STORED && extents.parts.contains(file)) {
+      bool body = std::ranges::any_of(extents.parts.at(file), [&](const LogicalPart& part) {
+        return std::string_view(part.name) == "stored_chunks"
+            && extent.offset() >= part.offset && extent.end() <= part.offset + part.bytes;
+      });
+      if (body) {
+        actualBodies[file].emplace_back(extent.offset(), extent.end());
+        continue;
+      }
+    }
     bool replace = windowed && extents.parts.contains(file)
         && std::ranges::any_of(extents.parts.at(file), [&](const LogicalPart& part) {
           return std::string_view(part.name) == windowed && extent.offset() == part.offset && extent.length() == part.bytes;
         });
     if (replace) {
       replaced = true;
-      const auto& needed = cell.stored ? extents.storedLandings.at(file) : extents.landings;
-      if (cell.stored) ++storedReplaced;
-      for (const auto& part : needed) {
+      for (const auto& part : extents.landings) {
         std::fprintf(stderr, "baseline_needed %.*s %s %s %llu %llu\n", (int)label.size(), label.data(),
             file.c_str(), part.name, (unsigned long long)part.offset, (unsigned long long)part.bytes);
         ReadExtent need(extent.fileSize(), part.offset, part.bytes);
@@ -1086,6 +1111,26 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
       }
     } else {
       addChunks(consumed, file, extent.offset(), extent.protectedLength(), chunk);
+    }
+  }
+  auto unite = [](BodyRanges& ranges) {
+    for (auto& [file, parts] : ranges) {
+      std::ranges::sort(parts);
+      size_t out = 0;
+      for (auto [start, end] : parts) {
+        if (out && start <= parts[out - 1].second) parts[out - 1].second = std::max(parts[out - 1].second, end);
+        else parts[out++] = {start, end};
+      }
+      parts.resize(out);
+    }
+  };
+  unite(actualBodies);
+  unite(expectedBodies);
+  require(actualBodies == expectedBodies, "stored body asks differ from the hit chunk union");
+  for (const auto& [file, hits] : extents.storedLandings) {
+    for (const auto& hit : hits) {
+      ReadExtent extent(sizes.at(file), hit.offset, hit.bytes);
+      addChunks(consumed, file, hit.offset, extent.protectedLength(), chunk);
     }
   }
   // Reconstruct the parent's asks for sizing. The measured union still comes from the trace.
@@ -1109,7 +1154,6 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
     }
   }
   require(extents.landings.empty() || replaced, "whole extent missing from ample trace");
-  require(storedReplaced == extents.storedLandings.size(), "whole stored extent missing from ample trace");
   Footprints result;
   result.consumed = chunkUnionBytes(consumed, sizes, chunk);
   result.projected = chunkUnionBytes(projected, sizes, chunk);
@@ -1123,6 +1167,9 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
   uint64_t high = overhead + chunkUnionBytes(parentProjected, sizes, chunk, true);
   if (!unit_tests && !cell.present) require(high > low + chunk, "alignment erased the requested cache gap");
   result.cap = cell.present || high == low ? high + 2 * chunk : low + (high - low) / 2;
+  if (!unit_tests && cell.stored && cell.segments == 1 && !cell.scattered) {
+    require(result.projected <= (chunk == 4096 ? 36892 : 196636), "clustered stored union exceeds its budget");
+  }
   if (!unit_tests && cell.shape == Shape::SMALL_PAGE && !cell.stored) {
     require(result.cap < std::min(extents.idDictionary, extents.idOrdinals),
             "small-page extent fits its constrained capacity: " + std::to_string(result.cap));
@@ -1244,6 +1291,22 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
     auto& cold = *coldOwner;
     BaselineSample result;
     {
+      if (cell.stored) {
+        Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+          ++result.retrievalWaves;
+          return nullptr;
+        });
+        Signal::listen("retrievalStoredChunkDecoded", [&](void*, void*, void*) -> void* {
+          ++result.decodes;
+          return nullptr;
+        });
+      }
+      auto unlisten = scope_guard([&] {
+        if (cell.stored) {
+          Signal::unlisten("retrievalReadWave");
+          Signal::unlisten("retrievalStoredChunkDecoded");
+        }
+      });
       auto* previous = probe ? TermReadResolver::setObserverForTests(&observer) : nullptr;
       auto restore = scope_guard([&] { if (probe) TermReadResolver::setObserverForTests(previous); });
       SkipStatsScope stats;
@@ -1264,6 +1327,15 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
     result.gap = coldStats.gapBytes - beforeStats.gapBytes;
     auto coldMark = counted->mark();
     result.source.peak = counted->dispatch->peakConcurrency();
+    if (cell.stored) {
+      require(cold->ok(), cold->errorMsg());
+      require(result.admissions == 0, "stored retrieval failed cache admission");
+      uint64_t hitChunks = 0;
+      for (const auto& [file, hits] : extents.storedLandings) hitChunks += hits.size();
+      require(result.decodes == hitChunks, "stored retrieval did not decode once per hit chunk");
+      require(result.retrievalWaves <= 2, "stored retrieval exceeded two waits");
+      if (cell.isolateStored) require(result.retrievalWaves == 2, "isolated stored retrieval did not take two waits");
+    }
     if (cold->ok()) {
       require(answer(*cold, "q", ids, cell.stored) == expected, "baseline differs from direct");
     } else {
@@ -1315,7 +1387,13 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   };
 
   sample({}, true, 0);
-  if (constrained) options.capacityBytes = footprint.cap;
+  if (constrained) {
+    options.capacityBytes = footprint.cap;
+    // Allow an exact replay at the parent's cap, including its measured cache overhead.
+    if (cell.stored && !env("LUXIR_BENCH_STORED_CAP").empty()) {
+      options.capacityBytes = envNumber("LUXIR_BENCH_STORED_CAP", "");
+    }
+  }
   std::fprintf(stderr, "baseline_budget %s %d %llu %llu %llu %llu %llu %llu %llu\n", label.c_str(), docs,
       (unsigned long long)indexBytes, (unsigned long long)options.capacityBytes,
       (unsigned long long)footprint.consumed, (unsigned long long)footprint.projected,
@@ -1352,6 +1430,10 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   state.counters["bytes"] = med.source.bytes;
   state.counters["term_rounds"] = med.termRounds;
   state.counters["source_rounds"] = med.sourceRounds;
+  if (cell.stored) {
+    state.counters["retrieval_waves"] = med.retrievalWaves;
+    state.counters["decodes"] = med.decodes;
+  }
   state.counters["submit_rounds"] = med.rounds;
   state.counters["pinned_peak"] = med.pins;
   state.counters["cache_peak"] = med.charge;
@@ -1416,12 +1498,17 @@ const bool registered = [] {
       BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored_scattered", .segments = 1,
                    .stored = true, .scattered = true},
       BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored_scattered", .segments = 10,
-                   .stored = true, .scattered = true}}) {
+                   .stored = true, .scattered = true},
+      BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored_isolated_clustered", .segments = 10,
+                   .stored = true, .isolateStored = true},
+      BaselineCell{.shape = Shape::SMALL_PAGE, .name = "small_page_stored_isolated_scattered", .segments = 10,
+                   .stored = true, .scattered = true, .isolateStored = true}}) {
     for (bool large : {false, true}) {
       if (large && cell.shape != Shape::RARE_AND) continue;
       cell.large = large;
       for (uint64_t chunk : {4096, 65536}) {
         for (bool constrained : {false, true}) {
+          if (cell.isolateStored && constrained) continue;
           auto label = std::format("BM_ColdRequest/{}/segments:{}/dict:{}/chunk:{}/{}",
               cell.name, cell.segments, cell.large ? "large" : "small", chunk,
               constrained ? "constrained" : "ample");

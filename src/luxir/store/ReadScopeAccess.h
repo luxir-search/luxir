@@ -31,6 +31,38 @@ public:
     return *lastOwner;
   }
 
+  // A file-bound cursor for views copied out before the temporary scope ends.
+  class Temporary {
+    friend class ReadScopeAccess;
+    InputFile& file;
+    Entry& entry;
+    cache::PinFile* headroomFile;
+
+    Temporary(InputFile& file, Entry& entry, cache::PinFile* headroomFile)
+        : file(file), entry(entry), headroomFile(headroomFile) {}
+
+  public:
+    [[gnu::always_inline]] std::optional<ReadView> tryPin(const ReadRange& range) const try {
+      assert(&range.file() == &file);
+      const auto& extent = range.extent();
+      check(file, extent, range.kind());
+      if (headroomFile) return cache::tryPinHeadroom(headroomFile->nodes, *headroomFile, extent);
+      return tryChecked(entry, file, extent, range.kind());
+    } catch (...) {
+      rethrowStorageReadError();
+    }
+  };
+
+  Temporary temporary(InputFile& file, ReadScope& temporaryScope) try {
+    assert(!file.directImage);
+    auto& requestOwner = owner(file);
+    // An enrolled headroom owner already protects the resident bytes.
+    if (requestOwner.headroom()) return Temporary(file, requestOwner, file.pinImage);
+    return Temporary(file, owner(temporaryScope, file), nullptr);
+  } catch (...) {
+    rethrowStorageReadError();
+  }
+
   std::optional<ReadView> tryPin(const ReadRange& range);
 
   static ReadExtent extent(InputFile& file, uint64_t offset, uint64_t bytes) {

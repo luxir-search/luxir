@@ -735,6 +735,11 @@ inline void storeValuesInReq(const StoredReq& r, size_t slot, std::span<const st
   }
 }
 
+void loadCachedStoredFields(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos,
+                            const std::vector<StoredReq>& reqs, std::span<const segdoc> segDocs, SegmentRuns runs,
+                            FieldLoaders* loaders, std::pmr::memory_resource& mr, uint64_t flags,
+                            RetrievalBatch& retrieval);
+
 // Dispatch stored-fields retrieval for all fields that share one
 // resource.  Each segment run launches a single task that opens one
 // StoredFieldsReader and decodes every field in the group from the
@@ -746,73 +751,83 @@ inline void storeValuesInReq(const StoredReq& r, size_t slot, std::span<const st
 // left empty if the field also lacks a column.  This handles both
 // pre-STORED segments (no SFR at all) and partial-stored segments (SFR
 // present but missing a specific field added later).
+inline void loadStoredFieldsForSegment(SearchRequest& req, IndexReader& reader, size_t segNum,
+                                       const DecodedFieldRecord* info, const std::vector<StoredReq>& reqs,
+                                       std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs,
+                                       std::pmr::memory_resource& mr, uint64_t flags, RetrievalBatch* retrieval) {
+  auto sfr = info && info->stored() ? std::make_unique<StoredFieldsReader>(reader.segments()[segNum].postingsReader(), *info)
+                  : nullptr;
+
+  // Partition reqs: sfrReqs serve from SFR, colReqs fall back to
+  // column.  The fallback is attempted for any STRING/ID field type
+  // (not just fields whose current schema sets hasColumn): older
+  // segments predating a schema change may still have the ord/value
+  // column on disk, and loadStrColForSegment no-ops gracefully if the
+  // field is actually absent.  TEXT fields have no retrievable column
+  // - they stay empty when missing from the segment's SFR.
+  std::vector<const StoredReq*> sfrReqs;
+  std::vector<const StoredReq*> colReqs;
+  sfrReqs.reserve(reqs.size());
+  for (const auto& r : reqs) {
+    if (sfr && sfr->hasField(r.fieldName)) {
+      sfrReqs.push_back(&r);
+      continue;
+    }
+    auto t = r.fieldType->type();
+    if (FieldType::storage(t) == FieldType::Storage::TERMS) {
+      colReqs.push_back(&r);
+    }
+  }
+
+  for (auto* r : colReqs) {
+    loadStrColForSegment(req, reader, r->infos.at(segNum), *r->fieldType, idxSpan, segDocs, r->starget, r->mtarget,
+                         r->present, mr, flags, retrieval);
+  }
+
+  if (sfrReqs.empty()) return;
+
+  if (sfrReqs.size() == 1) {
+    // Single-field fast path: readFieldById skips other stored
+    // fields in each doc without materializing their value views.
+    // Resolve fid once per segment rather than on every doc call.
+    auto* r = sfrReqs[0];
+    int32_t fid = sfr->fieldId(r->fieldName);
+    assert(fid >= 0);  // partitioning above guarantees presence
+    for (int32_t i = 0; i < (int32_t)idxSpan.size(); i++) {
+      int32_t doc = segDocs[idxSpan[i]].docId();
+      sfr->readFieldById(doc, fid, [&](std::span<const std::string_view> values) {
+        storeValuesInReq(*r, idxSpan[i], values, mr);
+      });
+    }
+  } else {
+    // Multi-field path: one readDoc pass per doc, matching each
+    // entry against the sfr-backed request list.  Typical size is
+    // small so a linear scan is fine.
+    for (int32_t i = 0; i < (int32_t)idxSpan.size(); i++) {
+      int32_t doc = segDocs[idxSpan[i]].docId();
+      sfr->readDoc(doc, [&](std::string_view name, std::span<const std::string_view> values) {
+        for (auto* r : sfrReqs) {
+          if (r->fieldName == name) {
+            storeValuesInReq(*r, idxSpan[i], values, mr);
+          }
+        }
+      });
+    }
+  }
+}
+
 inline void loadStoredFields(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos,
-                             std::vector<StoredReq> reqsOwned,
+                             std::vector<StoredReq>& reqsOwned,
                              std::span<const segdoc> segDocs, SegmentRuns runs, FieldLoaders* loaders,
                              std::pmr::memory_resource& mr, uint64_t flags, RetrievalBatch* retrieval)
 {
-  addFieldLoader(loaders, runs, [&req, &reader, infos, reqs = std::move(reqsOwned), segDocs, &mr, flags, retrieval](std::span<RowIndex> idxSpan) {
-    auto segNum = segDocs[idxSpan[0]].segment();
-    auto* info = infos.at(segNum);
-    auto sfr = info && info->stored() ? std::make_unique<StoredFieldsReader>(reader.segments()[segNum].postingsReader(), *info)
-                    : nullptr;
-
-    // Partition reqs: sfrReqs serve from SFR, colReqs fall back to
-    // column.  The fallback is attempted for any STRING/ID field type
-    // (not just fields whose current schema sets hasColumn): older
-    // segments predating a schema change may still have the ord/value
-    // column on disk, and loadStrColForSegment no-ops gracefully if the
-    // field is actually absent.  TEXT fields have no retrievable column
-    // - they stay empty when missing from the segment's SFR.
-    std::vector<const StoredReq*> sfrReqs;
-    std::vector<const StoredReq*> colReqs;
-    sfrReqs.reserve(reqs.size());
-    for (const auto& r : reqs) {
-      if (sfr && sfr->hasField(r.fieldName)) {
-        sfrReqs.push_back(&r);
-        continue;
-      }
-      auto t = r.fieldType->type();
-      if (FieldType::storage(t) == FieldType::Storage::TERMS) {
-        colReqs.push_back(&r);
-      }
-    }
-
-    for (auto* r : colReqs) {
-      loadStrColForSegment(req, reader, r->infos.at(segNum), *r->fieldType, idxSpan, segDocs, r->starget, r->mtarget,
-                           r->present, mr, flags, retrieval);
-    }
-
-    if (sfrReqs.empty()) return;
-
-    if (sfrReqs.size() == 1) {
-      // Single-field fast path: readFieldById skips other stored
-      // fields in each doc without materializing their value views.
-      // Resolve fid once per segment rather than on every doc call.
-      auto* r = sfrReqs[0];
-      int32_t fid = sfr->fieldId(r->fieldName);
-      assert(fid >= 0);  // partitioning above guarantees presence
-      for (int32_t i = 0; i < (int32_t)idxSpan.size(); i++) {
-        int32_t doc = segDocs[idxSpan[i]].docId();
-        sfr->readFieldById(doc, fid, [&](std::span<const std::string_view> values) {
-          storeValuesInReq(*r, idxSpan[i], values, mr);
-        });
-      }
-    } else {
-      // Multi-field path: one readDoc pass per doc, matching each
-      // entry against the sfr-backed request list.  Typical size is
-      // small so a linear scan is fine.
-      for (int32_t i = 0; i < (int32_t)idxSpan.size(); i++) {
-        int32_t doc = segDocs[idxSpan[i]].docId();
-        sfr->readDoc(doc, [&](std::string_view name, std::span<const std::string_view> values) {
-          for (auto* r : sfrReqs) {
-            if (r->fieldName == name) {
-              storeValuesInReq(*r, idxSpan[i], values, mr);
-            }
-          }
-        });
-      }
-    }
+  if (retrieval) {
+    loadCachedStoredFields(req, reader, infos, reqsOwned, segDocs, runs, loaders, mr, flags, *retrieval);
+    return;
+  }
+  addFieldLoader(loaders, runs, [&req, &reader, infos, reqs = std::move(reqsOwned), segDocs, &mr, flags](std::span<RowIndex> idxSpan) {
+    auto segNum = segDocs[idxSpan.front()].segment();
+    loadStoredFieldsForSegment(req, reader, segNum, infos.at(segNum), reqs, idxSpan, segDocs, mr, flags, nullptr);
   });
 }
 
@@ -1168,7 +1183,8 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   PendingCols pendingCols;
 
   // Stored-field retrieval is grouped by resource so that multiple stored
-  // fields sharing one resource decompress each chunk only once.
+  // fields sharing one resource decompress each chunk only once. Cached runs
+  // borrow the request list through the final resolve, including repair runs.
   struct StoredGroup {
     IndexReader* reader;
     std::span<const segdoc> docs;
@@ -1357,7 +1373,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
       }
       columnGroups.push_back(std::move(group));
     } else {
-      loadStoredFields(req, sourceReader, group.infos, std::move(reqs),
+      loadStoredFields(req, sourceReader, group.infos, reqs,
                        sourceDocs, runs, pendingLoaders, mr, flags, retrieval);
     }
   }
@@ -1388,6 +1404,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   // value of that length); re-read those rows from the stored chunk.  The
   // subset keeps sortedIdx's segment order, so loadStoredFields serves it
   // as a small batch with its own segment runs.
+  bool repaired = false;
   for (auto& group : columnGroups) {
     auto& reqs = group.reqs;
     auto& sourceReader = *group.reader;
@@ -1410,18 +1427,20 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
       start = end;
     }
     if (fittedIdx.empty()) continue;
-    loadStoredFields(req, sourceReader, group.infos, std::move(reqs), sourceDocs, fittedRuns, pendingLoaders, mr, flags, retrieval);
+    repaired = true;
+    loadStoredFields(req, sourceReader, group.infos, reqs, sourceDocs, fittedRuns, pendingLoaders, mr, flags, retrieval);
     loadFields(tg, loaders, fittedRuns);
     if (tg != nullptr) {
       Signal::emit("emitDocsStoredWait", &req, tg);
       tg->join();
     }
-    if (retrieval) retrieval->resolve();
   }
+  if (retrieval && repaired) retrieval->resolve();
 
   // All slots are loaded; pick each single-valued column's exact
   // missing_val and fill its missing slots.  (ROWS mode relies on the
   // exact sentinels for its presence checks.)
+  batch.reset();
   finishPendingCols(pendingCols);
   placeBatchColumns(placement, columnFields, columnPresent, docListProto.columns, rowColumns,
                     (size_t)columnSize, scoreRows, columnFate, rowCaps, mr);
