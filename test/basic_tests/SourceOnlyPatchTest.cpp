@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <latch>
@@ -120,10 +121,12 @@ TEST_F(SourceOnlyPatchTest, replacesTheRecordWithoutReindexing) {
   ASSERT_TRUE(helper.index(flatdoc("id", "a", "n_i", 1, "note", "x"), UpdateMessage::COMMIT).success);
   ASSERT_EQ(1u, maxDocs(*iw));
   auto birth = docs(helper)[0].version;
+  uint64_t commits = iw->stats(false).commits;
 
   auto out = patch(*iw, R"({"patches":[{"id":"a","ops":[{"op":"set","path":"note","value":["y","z"]}]}]})");
   ASSERT_EQ(1u, out.size());
   EXPECT_EQ(Status::UPDATED, out[0].status);
+  EXPECT_EQ(commits + 1, iw->stats(false).commits);
   EXPECT_GT(out[0].version, (uint64_t)birth);
   // No document was indexed: the segment and its postings are as they were.
   EXPECT_EQ(1u, maxDocs(*iw));
@@ -201,20 +204,29 @@ TEST_F(SourceOnlyPatchTest, aMergeInProgressMakesThePatchReindex) {
     iw->updateGraph->wait_for_all();
     Signal::unlisten("mergeLiveDocsDiff");
   });
+  std::atomic<bool> first{true};
+  // The patch deletes from a merging segment, so the merge diffs again.
   Signal::listen("mergeLiveDocsDiff", [&](void*, void*, void*) -> void* {
-    started.set_value();
-    release.wait();
+    if (first.exchange(false)) {
+      started.set_value();
+      release.wait();
+    }
     return nullptr;
   });
   JsonUpdate merge(R"({"commit":{"max_segments":1}})");
   ASSERT_TRUE(iw->submitUpdate(&merge));
   ASSERT_EQ(std::future_status::ready, started.get_future().wait_for(5s));
+  uint64_t commits = iw->stats(false).commits;
 
   auto out = patch(*iw, R"({"patches":[{"id":"a","ops":[{"op":"set","path":"note","value":"y"}]}]})");
   EXPECT_EQ(Status::UPDATED, out[0].status);
   EXPECT_EQ(0u, sourceOnly(*iw) - counted);
+  // Reindexed in the patch's own commit, which publishes it.
+  EXPECT_EQ(commits + 1, iw->stats(false).commits);
+  EXPECT_EQ(R"({"id":"a","note":"y"})", docs(helper)[0].source);
   release.count_down();
   ASSERT_TRUE(merge.waitFor(10s));
+  EXPECT_FALSE(merge.result.errored()) << merge.result.what();
   iw->updateGraph->wait_for_all();
   helper.commit();
   auto after = docs(helper);

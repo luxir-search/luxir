@@ -1,9 +1,9 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Partial updates against the writer: ordering with writes that commit between
-// a patch's resolution and the indexing of its result, and versions across a
-// writer reopen. The operations themselves are in SourcePatchTest and the
+// Partial updates against the writer: one commit per request, ordering with
+// writes that land between a patch's resolution and the indexing of its
+// result, and versions across a writer reopen. The operations themselves are in SourcePatchTest and the
 // HTTP surface in PatchHttpTest.
 
 #include <gtest/gtest.h>
@@ -73,24 +73,17 @@ std::vector<int64_t> values(CollectionHelper& helper, std::string_view id) {
   return out;
 }
 
-}  // namespace
-
-class PatchTest : public LuxirTest {};
-
-// An overwrite that commits after a patch resolved, but before the patched
-// document is indexed, must still win: its delete stays pending until the
-// patched document is in a segment it reaches.
-TEST_F(PatchTest, overwriteBetweenResolutionAndIndexingWins) {
-  LuxirNode node;
-  CollectionHelper helper(node);
-  enableSource(helper);
+// Runs `other` while a patch of "a" (n_i 1 -> 2) is resolved but its patched
+// document not yet indexed, after `other`'s commit, if any, was admitted:
+// its write must win wherever it lands. Returns a's n_i values after a commit.
+std::vector<int64_t> raceWithPatch(CollectionHelper& helper, std::string_view other) {
   auto iw = helper.getIndexWriter();
-  ASSERT_TRUE(helper.index(flatdoc("id", "a", "n_i", 1)).success);
-
+  EXPECT_TRUE(helper.index(flatdoc("id", "a", "n_i", 1)).success);
   JsonUpdate patch(R"({"patches":[{"id":"a","ops":[{"op":"increment","path":"n_i","value":1}]}]})");
-  JsonUpdate overwrite(R"({"docs":[{"id":"a","n_i":100}],"commit":{}})");
+  JsonUpdate write(other);
+  bool commits = write.commit != UpdateMessage::NO_COMMIT;
   std::latch release(1);
-  std::promise<void> resolved, overwriteAdmitted;
+  std::promise<void> resolved, admitted;
   auto cleanup = scope_guard([&] {
     if (!release.try_wait()) release.count_down();
     iw->updateGraph->wait_for_all();
@@ -98,7 +91,7 @@ TEST_F(PatchTest, overwriteBetweenResolutionAndIndexingWins) {
     Signal::unlisten("initiateCommit");
   });
   Signal::listen("initiateCommit", [&](void* msg, void*, void*) -> void* {
-    if (msg == static_cast<UpdateMessage*>(&overwrite)) overwriteAdmitted.set_value();
+    if (msg == static_cast<UpdateMessage*>(&write)) admitted.set_value();
     return nullptr;
   });
   Signal::listen("patchesResolved", [&](void* msg, void*, void*) -> void* {
@@ -109,25 +102,88 @@ TEST_F(PatchTest, overwriteBetweenResolutionAndIndexingWins) {
     return nullptr;
   });
 
-  ASSERT_TRUE(iw->submitUpdate(&patch));
-  ASSERT_EQ(std::future_status::ready, resolved.get_future().wait_for(5s));
-  // Its commit is admitted before the patch's follow-up message exists, so it
-  // neither flushes nor sees the patched document.
-  ASSERT_TRUE(iw->submitUpdate(&overwrite));
-  ASSERT_EQ(std::future_status::ready, overwriteAdmitted.get_future().wait_for(5s));
+  EXPECT_TRUE(iw->submitUpdate(&patch));
+  EXPECT_EQ(std::future_status::ready, resolved.get_future().wait_for(5s));
+  EXPECT_TRUE(iw->submitUpdate(&write));
+  // A committing write flushes while the patch's commit waits.
+  if (commits) {
+    EXPECT_EQ(std::future_status::ready, admitted.get_future().wait_for(5s));
+  } else {
+    EXPECT_TRUE(write.waitFor(10s));
+  }
   release.count_down();
-  ASSERT_TRUE(patch.waitFor(10s));
-  ASSERT_TRUE(overwrite.waitFor(10s));
+  EXPECT_TRUE(patch.waitFor(10s));
+  if (commits) {
+    EXPECT_TRUE(write.waitFor(10s));
+  }
   iw->updateGraph->wait_for_all();
-  ASSERT_FALSE(patch.result.errored()) << patch.result.what();
-  ASSERT_EQ(1u, patch.patchOutcomes.size());
-  EXPECT_EQ(api::PatchResult::Status::UPDATED, patch.patchOutcomes[0].status);
+  EXPECT_FALSE(patch.result.errored()) << patch.result.what();
+  EXPECT_FALSE(write.result.errored()) << write.result.what();
+  EXPECT_EQ(1u, patch.patchOutcomes.size());
+  if (!patch.patchOutcomes.empty()) {
+    EXPECT_EQ(api::PatchResult::Status::UPDATED, patch.patchOutcomes[0].status);
+  }
   helper.commit();
-  EXPECT_EQ(std::vector<int64_t>{100}, values(helper, "a"));
+  return values(helper, "a");
 }
 
-// A second message's patch of the same id, resolved before the first
-// message's patched document is indexed, builds on that document.
+}  // namespace
+
+class PatchTest : public LuxirTest {};
+
+// A patch request is answered after one commit, which publishes its patched,
+// deleted and created documents: searchable without another commit.
+TEST_F(PatchTest, patchRequestCommitsOnce) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  enableSource(helper);
+  auto iw = helper.getIndexWriter();
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "n_i", 1)).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "b", "n_i", 5)).success);
+  uint64_t commits = iw->stats(false).commits;
+
+  JsonUpdate patch(R"({"patches":[{"id":"a","ops":[{"op":"increment","path":"n_i","value":1}]},)"
+                   R"({"id":"b","delete_doc":true},{"id":"c","upsert":true,"ops":[{"op":"set","path":"n_i","value":7}]}]})");
+  ASSERT_TRUE(iw->submitUpdate(&patch));
+  ASSERT_TRUE(patch.waitFor(10s));
+  iw->updateGraph->wait_for_all();
+  ASSERT_FALSE(patch.result.errored()) << patch.result.what();
+  EXPECT_EQ(commits + 1, iw->stats(false).commits);
+  ASSERT_TRUE(patch.resultingCommit.has_value());
+  EXPECT_EQ(std::vector<int64_t>{2}, values(helper, "a"));
+  EXPECT_EQ(std::vector<int64_t>{}, values(helper, "b"));
+  EXPECT_EQ(std::vector<int64_t>{7}, values(helper, "c"));
+}
+
+// An overwrite or a delete of a patched id that flushes after the patch
+// resolved, but before its patched document is indexed, wins: its packet
+// stays pending and reaches the patched document's segment.
+TEST_F(PatchTest, overwriteBetweenResolutionAndIndexingWins) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  enableSource(helper);
+  EXPECT_EQ(std::vector<int64_t>{100}, raceWithPatch(helper, R"({"docs":[{"id":"a","n_i":100}],"commit":{}})"));
+}
+
+TEST_F(PatchTest, deleteBetweenResolutionAndIndexingWins) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  enableSource(helper);
+  EXPECT_EQ(std::vector<int64_t>{}, raceWithPatch(helper, R"({"delete_ids":["a"],"commit":{}})"));
+}
+
+// The same writes, not committed: still in an inverter while the patch commits.
+TEST_F(PatchTest, uncommittedWritesBeforePatchCommitWin) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  enableSource(helper);
+  EXPECT_EQ(std::vector<int64_t>{100}, raceWithPatch(helper, R"({"docs":[{"id":"a","n_i":100}]})"));
+  EXPECT_EQ(std::vector<int64_t>{}, raceWithPatch(helper, R"({"delete_ids":["a"]})"));
+}
+
+// A second message's patch of the same id, admitted while the first
+// message's commit is between resolution and indexing, builds on the first's
+// patched document.
 TEST_F(PatchTest, concurrentPatchesOfOneIdBothApply) {
   LuxirNode node;
   CollectionHelper helper(node);
@@ -159,7 +215,7 @@ TEST_F(PatchTest, concurrentPatchesOfOneIdBothApply) {
 
   ASSERT_TRUE(iw->submitUpdate(&first));
   ASSERT_EQ(std::future_status::ready, resolved.get_future().wait_for(5s));
-  // The second commit is admitted before the first's follow-up exists.
+  // The second commit is admitted before the first's patched document is indexed.
   ASSERT_TRUE(iw->submitUpdate(&second));
   ASSERT_EQ(std::future_status::ready, secondAdmitted.get_future().wait_for(5s));
   release.count_down();

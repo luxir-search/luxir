@@ -105,8 +105,8 @@ public:
 
   // Partial updates (UpdateRequest.patches). They are resolved by this
   // message's own commit, against the documents that commit applied deletes
-  // to, and the documents they produce are indexed by a follow-up message
-  // under this message's update version (see IndexWriter::resolvePatches).
+  // to, and the documents they produce are indexed and published by the same
+  // commit, under this message's update version (see IndexWriter::resolvePatches).
   std::span<const api::Patch> patches;
   struct PatchOutcome {
     api::PatchResult::Status status = api::PatchResult::Status::UNKNOWN;

@@ -386,21 +386,10 @@ public:
   // release, recomputed when the inverter holding it leaves. indexMutex.
   uint64_t minInverterDocVersion = UINT64_MAX;
   // Update versions of messages whose patches are not yet indexed and
-  // published. Each holds delete packets newer than it from retiring: a patch
-  // indexes its document later, under its own version, and a newer overwrite or
-  // delete of that id must still reach it. indexMutex.
+  // published. Each holds delete packets newer than it from retiring: its
+  // commit indexes the patched documents under its own version, and a newer
+  // overwrite or delete of that id must still reach them. indexMutex.
   std::multiset<uint64_t> pinnedPatchVersions;
-  // Documents a commit produced from patches that are not yet published, by
-  // id: the newest state of the id for a later message's patches, which a
-  // commit can resolve before the earlier follow-up indexes its documents.
-  // indexMutex.
-  struct UnpublishedPatch {
-    const UpdateMessage* owner = nullptr;
-    uint64_t version = 0;
-    std::optional<std::string> body;  // nullopt: deleted
-  };
-  boost::unordered_flat_map<std::string, UnpublishedPatch> unpublishedPatches;
-  void forgetUnpublishedPatches(const UpdateMessage& msg);
   uint64_t patchPinFloorLocked() const {
     return pinnedPatchVersions.empty() ? UINT64_MAX : *pinnedPatchVersions.begin();
   }
@@ -438,6 +427,9 @@ public:
     MultiDeletesData selected;     // pending and carried packets
     MultiDeletesData pending;      // the selected batches from pendingDeletes
     uint64_t retireThrough = 0;
+    // An earlier application of the same commit: a packet it applied to one
+    // of its segments is not applied to that segment again.
+    const DeleteApplication* after = nullptr;
     bool pinned = false;
 
     explicit DeleteApplication(IndexWriter& owner) : writer(owner) {}
@@ -626,7 +618,9 @@ public:
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }
 
   // Releases an inverter back to the pool.
-  void releaseInverter(Inverter& inverter, bool flush=false);
+  // flushHere: the caller flushes it with segmentFlushBody instead of the
+  // flush node (flush must be true).
+  void releaseInverter(Inverter& inverter, bool flush=false, bool flushHere=false);
 
   // Asynchronous commit that calls the callback when the commit is finished.  This should be preferred over blocking.
   void commit(std::function <void()>&& callback, UpdateMessage::CommitType commitType=UpdateMessage::COMMIT);
@@ -647,15 +641,6 @@ private:
     void done(IndexWriter& iw) override;
   };
 
-  // Indexes the documents a commit produced from a message's patches, under
-  // that message's update version, and commits them. Completes the message.
-  class PatchApplyMessage final : public UpdateMessage {
-  public:
-    UpdateMessage* origMessage = nullptr;
-
-    void handle(IndexWriter& iw) override;
-    void done(IndexWriter& iw) override;
-  };
   void pinPatches(UpdateMessage& msg);
   void unpinPatches(UpdateMessage& msg);
   // Resolves msg's patches against the application's segments (after its
@@ -679,8 +664,10 @@ private:
   // failed) joins msg.patchedDocs to be reindexed instead.
   void writeSourcePatches(UpdateMessage& msg, const Schema& schema, std::vector<SourceOnlyPatch>& patches);
   void speculatePatchesOf(UpdateMessage& msg);  // speculatePatches without its catch
-  // Submits the follow-up message for msg.patchedDocs. False when it could not.
-  bool submitPatchApply(UpdateMessage& msg);
+  // Indexes msg.patchedDocs under msg's update version into an inverter of
+  // their own and flushes it on the calling (commit) thread, registering its
+  // segment and overwrite deletes. Throws when indexing or the flush fails.
+  void flushPatchedDocs(UpdateMessage& msg);
 
   class MergeCommitMessage final : public UpdateMessage {
   public:
@@ -701,8 +688,7 @@ private:
     // dense for the sequencer nodes. Merge continuations belong to already
     // admitted work, including automatic merges whose commits also flush.
     if (failed.load(std::memory_order_acquire) || (closed.load(std::memory_order_relaxed)
-        && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr
-        && dynamic_cast<PatchApplyMessage*>(&msg) == nullptr)) {
+        && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr)) {
       throw IndexWriterClosedError("index writer is closed");
     }
     msg.schema = lastSnapshot.load()->schema;
@@ -841,7 +827,10 @@ private:
   // hold indexMutex.
   int32_t _mergeLevelLocked(SegInfo& seg);
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
-  void segmentFlushBody(Inverter& inverter);
+  // Returns the failure of an aborted flush, null otherwise.
+  std::exception_ptr segmentFlushBody(Inverter& inverter);
+  // A new busy inverter at updateVersion. Caller holds indexMutex.
+  Inverter& newInverterLocked(uint64_t updateVersion, std::shared_ptr<Schema> schema);
   bool finishCommitBody(UpdateMessage& msg);
   void deletePassBody();
   template <class Visit> bool forEachPassPacketLocked(uint64_t frontier, Visit&& visit);
