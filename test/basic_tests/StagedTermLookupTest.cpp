@@ -41,15 +41,10 @@ protected:
   }
 };
 
-std::shared_ptr<SegmentCore> openRaw(Directory& dir, SegmentCore& original) {
-  SegmentCore::Source source;
-  source.range = original.catalogRange();
-  source.maxDoc = 1000000;
-  original.forEachBaseFile([&](uint32_t number, uint64_t bytes) {
-    source.files.resize(number + 1);
-    source.files[number] = bytes;
-  });
-  return SegmentCore::create(dir, 0, 1, source);
+const TermsEnum::PostingsState* resolveTerm(TermFactsCache& cache, CachedFieldInfo& field,
+    std::string_view key, uint8_t products = TERM_DOCS | TERM_POSITIONS) {
+  auto* info = cache.getCachedTerminfo(field, key, TERM_STATS | products);
+  return info ? info->statsState(0) : nullptr;
 }
 
 std::vector<RawTermSpec> rawTerms(int count, bool longNames = false) {
@@ -128,12 +123,9 @@ TEST_P(StagedTermLookupTest, AdjacentPositionsWithGroupedAndPulsedTerms) {
     EXPECT_EQ(1, second->docFreq);
     EXPECT_TRUE(matchesAdjacentFirstPositions(*first, *second));
   };
-  TermsEnum exact(pool, postings, *field, TermsEnum::Exact{});
-  check("staged", [&](std::string_view term) -> std::optional<TermsEnum::PostingsState> {
-    auto facts = exact.lookupExact(term, *currentReadScope, pool);
-    if (!facts) return std::nullopt;
-    return facts->pinPostings(postings.core(), *currentReadScope, true, true);
-  });
+  TermFactsCache cache(pool, index.reader);
+  auto& cachedField = *cache.getCachedFieldInfo("body_w");
+  check("resolver", [&](std::string_view term) { return resolveTerm(cache, cachedField, term); });
   TermsEnum whole(pool, postings, *field);
   check("whole", [&](std::string_view term) -> std::optional<TermsEnum::PostingsState> {
     if (!whole.seek(term)) return std::nullopt;
@@ -164,23 +156,22 @@ TEST_P(StagedTermLookupTest, ColdAndWarmCodecParityAcrossPartialBlocksAndRunSpli
       buildRawField(*ram, writerPool, flags, terms, original, blockTerms);
       auto counts = counters();
       StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
-      auto opened = openRaw(dir, *original);
-    auto& core = *opened;
-      auto& postings = core.rootReader();
-      auto* field = postings.fieldInfo("f");
+      IndexReader reader(dir, rawTermSnapshot(*original));
       for (int pass = 0; pass < 2; ++pass) {
         OperationReadScope reads;
+        ReadScopeBinding binding(&reads.scope);
         MemPool pool;
-        TermsEnum exact(pool, postings, *field, TermsEnum::Exact{});
+        TermFactsCache cache(pool, reader);
+        auto& field = *cache.getCachedFieldInfo("f");
         auto before = counts->readCounts();
         auto sources = counts->sourceReads();
         for (const auto& term : terms) {
-          auto facts = exact.lookupExact(term.name, reads.scope, pool);
-          ASSERT_TRUE(facts) << term.name;
-          checkDocs(facts->pinPostings(core, reads.scope, true, FieldType::hasPositions(flags)), term);
+          auto* state = resolveTerm(cache, field, term.name);
+          ASSERT_TRUE(state) << term.name;
+          checkDocs(*state, term);
         }
-        EXPECT_FALSE(exact.lookupExact("t00000!", reads.scope, pool));
-        EXPECT_FALSE(exact.lookupExact("t99999", reads.scope, pool));
+        EXPECT_FALSE(resolveTerm(cache, field, "t00000!"));
+        EXPECT_FALSE(resolveTerm(cache, field, "t99999"));
         if (pass) {
           EXPECT_EQ(sources, counts->sourceReads());
           EXPECT_EQ(before.rounds, counts->readCounts().rounds);
@@ -200,24 +191,27 @@ TEST_P(StagedTermLookupTest, SingleBlockZeroWidthOffsetsAndInlineOrExternalPulse
     buildRawField(*ram, pool, FieldType::INDEX_DOCS_FREQS_POSITIONS, {term}, original);
     auto counts = counters();
     StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
-    auto opened = openRaw(dir, *original);
-    auto& core = *opened;
+    IndexReader reader(dir, rawTermSnapshot(*original));
+    auto& core = reader.segments()[0].postingsReader().core();
     auto* field = core.rootReader().fieldInfo("f");
     EXPECT_EQ(0u, field->terms()->blockOffsets(1).bytes);
     OperationReadScope reads;
-    TermsEnum exact(pool, core.rootReader(), *field, TermsEnum::Exact{});
-    auto facts = exact.lookupExact(term.name, reads.scope, pool);
-    ASSERT_TRUE(facts);
-    EXPECT_EQ(0u, facts->docs.bytes);
-    EXPECT_EQ(tf != 1, facts->positions.bytes != 0);
-    checkDocs(facts->pinPostings(core, reads.scope, true, true), term);
+    ReadScopeBinding binding(&reads.scope);
+    TermFactsCache cache(pool, reader);
+    auto& cachedField = *cache.getCachedFieldInfo("f");
+    auto* state = resolveTerm(cache, cachedField, term.name);
+    ASSERT_TRUE(state);
+    auto& facts = cachedField.termInfos.at(term.name).cold->segments[0].facts;
+    EXPECT_EQ(0u, facts.docs.bytes);
+    EXPECT_EQ(tf != 1, facts.positions.bytes != 0);
+    checkDocs(*state, term);
   }
 }
 
 TEST_P(StagedTermLookupTest, ColdFrontierSurvivesReclamationBeforeStreamBinding) {
   for (auto cutoff : {(uint64_t)0, UINT64_MAX}) {
-    auto saved = TermsEnum::setSmallDictionaryBytesForTests(cutoff);
-    auto restore = scope_guard([&] { TermsEnum::setSmallDictionaryBytesForTests(saved); });
+    auto saved = TermReadResolver::setSmallDictionaryBytesForTests(cutoff);
+    auto restore = scope_guard([&] { TermReadResolver::setSmallDictionaryBytesForTests(saved); });
     auto ram = std::make_shared<RAMDir>();
     MemPool pool;
     std::unique_ptr<SegmentCore> original;
@@ -225,28 +219,34 @@ TEST_P(StagedTermLookupTest, ColdFrontierSurvivesReclamationBeforeStreamBinding)
     buildRawField(*ram, pool, FieldType::INDEX_DOCS_FREQS_POSITIONS, terms, original);
     auto counts = counters();
     StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
-    auto opened = openRaw(dir, *original);
-    auto& core = *opened;
+    IndexReader reader(dir, rawTermSnapshot(*original));
+    auto& core = reader.segments()[0].postingsReader().core();
     counts->discardUnpinned();
     auto* field = core.rootReader().fieldInfo("f");
     OperationReadScope reads;
-    TermsEnum exact(pool, core.rootReader(), *field, TermsEnum::Exact{});
-    auto facts = exact.lookupExact(terms[500].name, reads.scope, pool);
-    ASSERT_TRUE(facts);
+    ReadScopeBinding binding(&reads.scope);
+    TermFactsCache cache(pool, reader);
+    auto& cachedField = *cache.getCachedFieldInfo("f");
+    auto* term = cache.getCachedTerminfo(cachedField, terms[500].name, TERM_STATS);
+    ASSERT_TRUE(term);
+    auto* facts = &term->cold->segments[0].facts;
     auto frontier = facts->state.termImpactFrontier;
     ASSERT_GT(frontier.len, 0u);
     EXPECT_LE(frontier.len, 1538u);
     std::string copy(frontier.ptr, frontier.len);
     EXPECT_GT(counts->discardUnpinned(), 0u);
     // The reference engine only discards explicitly; production executes its real retire/scan/discard protocol.
-    auto part = exact.seekPart(terms[500].name);
-    ASSERT_TRUE(part);
+    TermsEnum exact(pool, core.rootReader(), *field, TermsEnum::Exact{});
+    exact.bindRouting(field->termBlockOffsets().bytes ? core.slice(field->termBlockOffsets(), PartKind::TERM_OFFSETS) : ReadView(),
+                      core.slice(field->termTrie(), PartKind::TERM_TRIE));
+    auto part = exact.blockPart(exact.routeBlock(terms[500].name));
     OperationReadScope probe;
-    EXPECT_FALSE(probe.scope.tryPin(core.part(part->slice, PartKind::TERM_BLOCKS).whole()));
+    EXPECT_FALSE(probe.scope.tryPin(core.part(part.slice, PartKind::TERM_BLOCKS).whole()));
     EXPECT_EQ(copy, std::string(frontier.ptr, frontier.len));
-    auto state = facts->pinPostings(core, reads.scope, true, true);
-    checkDocs(state, terms[500]);
-    EXPECT_EQ(copy, std::string(state.termImpactFrontier.ptr, state.termImpactFrontier.len));
+    auto* state = resolveTerm(cache, cachedField, terms[500].name);
+    ASSERT_TRUE(state);
+    checkDocs(*state, terms[500]);
+    EXPECT_EQ(copy, std::string(state->termImpactFrontier.ptr, state->termImpactFrontier.len));
     for (auto [part, run] : {std::pair{facts->docs, field->terms()->runs[0].docs},
                              std::pair{facts->positions, field->terms()->runs[0].positions}}) {
       ASSERT_LT(part.bytes, run.bytes);
@@ -266,8 +266,8 @@ TEST_P(StagedTermLookupTest, WarmBlockIsBorrowedWithNoRoundAndOneRoutingPin) {
   buildRawField(*ram, pool, FieldType::INDEX_DOCS_FREQS_POSITIONS, terms, original);
   auto counts = counters();
   StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
-  auto opened = openRaw(dir, *original);
-  auto& core = *opened;
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  auto& core = reader.segments()[0].postingsReader().core();
   auto* field = core.rootReader().fieldInfo("f");
   {
     TestReadScope warm;
@@ -279,10 +279,11 @@ TEST_P(StagedTermLookupTest, WarmBlockIsBorrowedWithNoRoundAndOneRoutingPin) {
   auto before = counts->readCounts();
   auto sources = counts->sourceReads();
   auto checks = counts->totalChecks();
-  TermsEnum exact(pool, core.rootReader(), *field, TermsEnum::Exact{});
-  auto facts = exact.lookupExact(terms[2].name, reads.scope, pool);
-  ASSERT_TRUE(facts);
-  auto state = facts->pinPostings(core, reads.scope, true, true);
+  ReadScopeBinding binding(&reads.scope);
+  TermFactsCache cache(pool, reader);
+  auto& cachedField = *cache.getCachedFieldInfo("f");
+  auto* state = resolveTerm(cache, cachedField, terms[2].name);
+  ASSERT_TRUE(state);
   auto after = counts->readCounts();
   EXPECT_EQ(GetParam() ? 0u : 4u, after.virtualPins - before.virtualPins);
   EXPECT_EQ(5u, counts->totalChecks() - checks); // Two routing kinds share one pin; block, docs and positions each pin.
@@ -290,12 +291,15 @@ TEST_P(StagedTermLookupTest, WarmBlockIsBorrowedWithNoRoundAndOneRoutingPin) {
   EXPECT_EQ(1u, after.ledgers - before.ledgers);
   EXPECT_EQ(sources, counts->sourceReads());
   counts->discardUnpinned();
-  auto part = exact.seekPart(terms[2].name);
-  auto block = reads.scope.tryPin(core.part(part->slice, PartKind::TERM_BLOCKS).whole());
+  TermsEnum exact(pool, core.rootReader(), *field, TermsEnum::Exact{});
+  exact.bindRouting(core.slice(field->termBlockOffsets(), PartKind::TERM_OFFSETS),
+                    core.slice(field->termTrie(), PartKind::TERM_TRIE));
+  auto part = exact.blockPart(exact.routeBlock(terms[2].name));
+  auto block = reads.scope.tryPin(core.part(part.slice, PartKind::TERM_BLOCKS).whole());
   ASSERT_TRUE(block);
-  EXPECT_GE(state.termImpactFrontier.ptr, block->data());
-  EXPECT_LE(state.termImpactFrontier.ptr + state.termImpactFrontier.len, block->data() + block->size());
-  checkDocs(state, terms[2]);
+  EXPECT_GE(state->termImpactFrontier.ptr, block->data());
+  EXPECT_LE(state->termImpactFrontier.ptr + state->termImpactFrontier.len, block->data() + block->size());
+  checkDocs(*state, terms[2]);
 }
 
 TEST_P(StagedTermLookupTest, StatsDocsPositionsUpgradeWithoutReseekingOrDoubleCounting) {
@@ -362,7 +366,7 @@ TEST_P(StagedTermLookupTest, FailedBindingKeepsFoundFactsAndCanRetry) {
   counts->failNextRounds(1);
   EXPECT_THROW(cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | TERM_POSITIONS), FileIOException);
   EXPECT_EQ(CachedTermInfo::SegmentFacts::Status::FOUND, stats->cold->segments[0].status);
-  EXPECT_EQ(TERM_STATS, stats->available(0));
+  EXPECT_EQ(TERM_STATS | TERM_DOCS, stats->available(0));
   EXPECT_EQ(stats, cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS | TERM_POSITIONS));
   EXPECT_EQ(1, stats->termStats.docFreq);
   EXPECT_EQ(2, stats->termStats.totalTermFreq);
@@ -414,9 +418,9 @@ TEST_P(StagedTermLookupTest, SmallDictionaryJoinsColdRoutingAtThePolicyBoundary)
     auto& postings = reader.segments()[0].postingsReader();
     auto* field = postings.fieldInfo("body_w");
     auto dictionary = field->terms()->dictionaryBlocks();
-    ASSERT_LT(dictionary.bytes, TermsEnum::SMALL_DICTIONARY_BYTES);
-    auto saved = TermsEnum::setSmallDictionaryBytesForTests(dictionary.bytes - (small ? 0 : 1));
-    auto restore = scope_guard([&] { TermsEnum::setSmallDictionaryBytesForTests(saved); });
+    ASSERT_LT(dictionary.bytes, TermReadResolver::SMALL_DICTIONARY_BYTES);
+    auto saved = TermReadResolver::setSmallDictionaryBytesForTests(dictionary.bytes - (small ? 0 : 1));
+    auto restore = scope_guard([&] { TermReadResolver::setSmallDictionaryBytesForTests(saved); });
     MemPool pool;
     OperationReadScope reads;
     TermsEnum exact(pool, postings, *field, TermsEnum::Exact{});
@@ -431,8 +435,10 @@ TEST_P(StagedTermLookupTest, SmallDictionaryJoinsColdRoutingAtThePolicyBoundary)
       for (const auto& ask : asks) rounds.back().push_back(ask.kind);
     });
     auto clear = scope_guard([&] { counts->observeRounds({}); });
-    auto facts = exact.lookupExact(rawTerms(1, true)[0].name, reads.scope, pool);
-    ASSERT_TRUE(facts);
+    ReadScopeBinding binding(&reads.scope);
+    TermFactsCache cache(pool, reader);
+    auto& cachedField = *cache.getCachedFieldInfo("body_w");
+    ASSERT_TRUE(resolveTerm(cache, cachedField, rawTerms(1, true)[0].name, 0));
     ASSERT_FALSE(rounds.empty());
     EXPECT_EQ(small, std::ranges::find(rounds[0], PartKind::TERM_BLOCKS) != rounds[0].end());
     EXPECT_EQ(small ? 1u : 2u, rounds.size());
@@ -481,19 +487,23 @@ TEST_P(StagedTermLookupTest, SourceFailureDrainsAndTheNextDemandRetries) {
     }));
     future.get();
   };
-  std::shared_ptr<SegmentCore> core;
-  ASSERT_NO_THROW(drive([&] { core = openRaw(dir, *original); }, false));
+  auto snapshot = rawTermSnapshot(*original);
+  std::unique_ptr<IndexReader> reader;
+  ASSERT_NO_THROW(drive([&] { reader = std::make_unique<IndexReader>(dir, snapshot); }, false));
   counts->discardUnpinned();
-  auto saved = TermsEnum::setSmallDictionaryBytesForTests(0);
-  auto restore = scope_guard([&] { TermsEnum::setSmallDictionaryBytesForTests(saved); });
+  auto saved = TermReadResolver::setSmallDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallDictionaryBytesForTests(saved); });
   OperationReadScope reads;
-  TermsEnum exact(pool, core->rootReader(), *core->rootReader().fieldInfo("f"), TermsEnum::Exact{});
-  EXPECT_THROW(drive([&] { exact.lookupExact(terms[500].name, reads.scope, pool); }, true), FileIOException);
-  ASSERT_NO_THROW(drive([&] {
-    auto facts = exact.lookupExact(terms[500].name, reads.scope, pool);
-    ASSERT_TRUE(facts);
-    checkDocs(facts->pinPostings(*core, reads.scope, true, true), terms[500]);
-  }, false));
+  TermFactsCache cache(pool, *reader);
+  auto& field = *cache.getCachedFieldInfo("f");
+  auto work = [&] {
+    ReadScopeBinding binding(&reads.scope);
+    auto* state = resolveTerm(cache, field, terms[500].name);
+    ASSERT_TRUE(state);
+    checkDocs(*state, terms[500]);
+  };
+  EXPECT_THROW(drive(work, true), FileIOException);
+  ASSERT_NO_THROW(drive(work, false));
   for (const auto& [name, source] : sources->gates) EXPECT_TRUE(source->pending().empty());
 }
 
@@ -720,10 +730,9 @@ TEST_P(StagedTermLookupTest, MaskAndPositionUpgradesSurviveDictionaryReclamation
     std::vector<ReadView> routing;
     exact.routingParts([&](auto part, auto kind) { routing.push_back(postings.core().slice(part, kind)); });
     exact.bindRouting(routing[0], routing[1]);
-    auto block = exact.seekPart(terms[500].name);
-    ASSERT_TRUE(block);
+    auto block = exact.blockPart(exact.routeBlock(terms[500].name));
     OperationReadScope probe;
-    EXPECT_FALSE(probe.scope.tryPin(postings.core().part(block->slice, PartKind::TERM_BLOCKS).whole()));
+    EXPECT_FALSE(probe.scope.tryPin(postings.core().part(block.slice, PartKind::TERM_BLOCKS).whole()));
   }
   SkipStatsScope seeks;
   std::vector<PartKind> kinds;

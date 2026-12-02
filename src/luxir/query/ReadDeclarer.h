@@ -22,7 +22,8 @@ class ReadDeclarer {
 
 protected:
   virtual void record(Query::PlanningContext&, std::string_view,
-                      std::optional<std::string_view>, uint8_t, SegmentSet) {}
+                      std::optional<std::string_view>, uint8_t, SegmentSet);
+  virtual bool suppresses(const Query&) const { return false; }
 
 public:
   virtual ~ReadDeclarer() = default;
@@ -35,7 +36,7 @@ public:
             std::string_view term, uint8_t products);
   void field(Query::PlanningContext& planning, std::string_view field,
              uint8_t products = 0);
-  void undeclared(const Query& query);
+  virtual void undeclared(const Query&) { complete = false; }
   // The op has no projection for any of its weights.
   virtual void undeclaredOwner() { complete = false; }
   bool fullyDeclared() const noexcept { return complete; }
@@ -47,9 +48,9 @@ public:
 // Test bookkeeping is separate from the view's union of wanted products.
 // Each mode retains only the lookups declared by that root.
 class ReadVerification final : public ReadDeclarer {
-  friend class ReadDeclarer;
   // A root's identity includes the planning view, flags, and multiplier bits.
-  using RootKey = std::tuple<const Query::PlanningContext*, const Query*, int32_t, uint32_t>;
+  using RootMode = std::tuple<const Query::PlanningContext*, const Query*, int32_t, uint32_t>;
+  using RootKey = std::pair<RootMode, uint64_t>;
 
 public:
   using Lookup = std::tuple<const Query::PlanningContext*, std::string_view,
@@ -79,6 +80,8 @@ private:
   ReadVerification* previous;
   // Per-mode lookups, separate from the shared cache's resident union.
   std::map<RootKey, Demands> declarations;
+  uint64_t activeOwner = 0;
+  uint64_t nextOwner = 0;
   // The root mode currently being projected, if any.
   Demands* recording = nullptr;
   // The root mode tested by the current weight build, if any.
@@ -90,19 +93,22 @@ private:
   std::array<Counts, kindCount> counts = {};
   // The current op explicitly left its weights opaque.
   bool opaqueOwner = false;
+  uint64_t opaqueOwnerCount = 0;
   // Lookups outside a weight root, such as decorator inspection.
   uint64_t lookupsUnscoped = 0;
   // Focused fixtures can keep their counts out of the suite-wide report.
   bool aggregate;
   uint64_t failures = 0;
 
-  static RootKey key(const Query& query, const Query::PlanningContext& planning,
+  static RootMode mode(const Query& query, const Query::PlanningContext& planning,
                      int32_t flags, float multiplier) {
     return {&planning, &query, flags, std::bit_cast<uint32_t>(multiplier)};
   }
   [[noreturn]] void fail(std::string message);
   void record(Query::PlanningContext&, std::string_view,
               std::optional<std::string_view>, uint8_t, SegmentSet) override;
+  bool suppresses(const Query& query) const override { return suppressed == query.getKind(); }
+  void undeclared(const Query& query) override;
 
 public:
   explicit ReadVerification(bool aggregate = true);
@@ -116,20 +122,33 @@ public:
     return nullptr;
   }
   static void suppressForTests(std::optional<QueryKind> kind) { suppressed = kind; }
-  static bool suppresses(const Query& query) { return suppressed == query.getKind(); }
   static bool report(std::ostream& out);
 
   void root(const Query& query, Query::PlanningContext& planning,
             int32_t flags, float multiplier = 1.0f) override;
   void undeclaredOwner() override {
     ReadDeclarer::undeclaredOwner();
+    opaqueOwnerCount += !opaqueOwner;
     opaqueOwner = true;
   }
   const Demands& demands(const Query& query, const Query::PlanningContext& planning,
-                         int32_t flags, float multiplier = 1.0f) const {
-    return declarations.at(key(query, planning, flags, multiplier));
-  }
+                         int32_t flags, float multiplier = 1.0f) const;
   const Counts& countsFor(QueryKind kind) const { return counts[(size_t)kind]; }
+
+  class OwnerScope {
+    ReadVerification& verification;
+    uint64_t previousOwner;
+    bool previousOpaque;
+  public:
+    explicit OwnerScope(ReadVerification& verification)
+        : verification(verification),
+          previousOwner(std::exchange(verification.activeOwner, ++verification.nextOwner)),
+          previousOpaque(std::exchange(verification.opaqueOwner, false)) {}
+    ~OwnerScope() {
+      verification.activeOwner = previousOwner;
+      verification.opaqueOwner = previousOpaque;
+    }
+  };
 
   // Independent roots exchange verification state, including inside another root.
   class RootScope {

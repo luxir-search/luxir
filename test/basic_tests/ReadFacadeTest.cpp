@@ -460,6 +460,43 @@ TEST(ReadFacadeTest, RequestPinsDoNotUseTheHeapBreaker) {
   EXPECT_EQ(pinned, response.proto.profile->pinned_peak_bytes);
 }
 
+TEST(ReadFacadeTest, RootIntegerSumPinsOnlyTheColumnIndex) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 1030; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "n_i", i % 2 ? INT64_MIN : INT64_MAX));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto counts = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counts, StrictWholeFiles::DENY);
+  auto reader = std::make_shared<IndexReader>(dir);
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& postings = reader->segments()[0].postingsReader();
+  auto* field = postings.fieldInfo("n_i");
+  ASSERT_TRUE(field && field->numberColumn());
+  auto& col = *field->numberColumn();
+  auto blocks = col.blocks();
+  ASSERT_GT(blocks.bytes, 0u);
+  auto name = Postings::getIndexFileName(postings.core().segmentName(), blocks.location.filenum());
+  SearchOverridesGuard guard(disableColumnSummaryAggregatesForTests);
+  for (bool walk : {false, true}) {
+    disableColumnSummaryAggregatesForTests = walk;
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").expr("s", "sum(n_i)");
+    req->execute(reader, false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(-515, req->scalar<int64_t>("s"));
+    auto stats = counts->fileStats(name);
+    EXPECT_TRUE(stats.parts.contains({col.index().location.offset(), col.index().bytes}));
+    EXPECT_EQ(walk, std::ranges::any_of(stats.parts, [&](auto part) {
+      auto [offset, bytes] = part;
+      return bytes && offset < blocks.location.offset() + blocks.bytes && offset + bytes > blocks.location.offset();
+    }));
+  }
+}
+
 TEST(ReadFacadeTest, RequestPinCeilingNamesThePinLimit) {
   CollectionHelper helper;
   auto ram = std::make_shared<RAMDir>();

@@ -13,6 +13,9 @@ namespace luxir {
 // Internal cached path shared by the public facade and the segment convenience seam.
 class ReadScopeAccess {
   using Entry = cache::ScopeOwner;
+  ReadScope& scope;
+  Entry* lastOwner = nullptr; // Borrowed until the scope is destroyed.
+
   static Entry& create(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core);
   static Entry& ensure(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
     auto* state = scope.impl.load(std::memory_order_acquire);
@@ -21,6 +24,15 @@ class ReadScopeAccess {
   }
   static ReadView fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind);
 public:
+  explicit ReadScopeAccess(ReadScope& scope) : scope(scope) {}
+
+  Entry& owner(InputFile& file) {
+    if (!lastOwner || lastOwner->core != file.imageCore) lastOwner = &owner(scope, file);
+    return *lastOwner;
+  }
+
+  std::optional<ReadView> tryPin(const ReadRange& range);
+
   static ReadExtent extent(InputFile& file, uint64_t offset, uint64_t bytes) {
     return ReadExtent(file.imageBytes, offset, bytes);
   }

@@ -30,7 +30,10 @@ class InputFile {
     }
     return {imageBase + offset, (size_t)length};
   }
-  uint64_t imageSize() const;
+  uint64_t imageSize() const {
+    if (!directImage && !imageCore) throw std::logic_error("InputFile has no image");
+    return imageBytes;
+  }
 protected:
   InputFile() = default;
   InputFile(const char* base, uint64_t bytes);
@@ -47,6 +50,23 @@ public:
   virtual ~InputFile() = default;
 
   virtual size_t size() { return (size_t)imageBytes; }
+};
+
+class ReadPart {
+  InputFile* input;
+  ReadExtent bounds;
+  PartKind partKind;
+public:
+  ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind)
+      : input(&file), bounds(file.imageSize(), offset, length), partKind(kind) {}
+  static ReadPart wholeFile(InputFile& file, PartKind kind);
+  ReadRange whole() const { return ReadRange(*input, bounds, partKind); }
+  ReadRange subrange(uint64_t relativeOffset, uint64_t length) const {
+    if (relativeOffset > bounds.length() || length > bounds.length() - relativeOffset) {
+      throw std::out_of_range("read range exceeds parent part");
+    }
+    return ReadRange(*input, ReadExtent(bounds.fileSize(), bounds.offset() + relativeOffset, length), partKind);
+  }
 };
 
 class RAMInputFile : public InputFile {
