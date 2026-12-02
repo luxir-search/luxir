@@ -12,6 +12,9 @@
 
 #include "luxir/server/HttpServer.h"
 #include "luxir/server/LuxirNode.h"
+#include "luxir/store/SourceFiles.h"
+#include "luxir/util/Signal.h"
+#include "luxir/util/luxir_util.h"
 #include "test/HttpReq.h"
 #include "test/LuxirTest.h"
 
@@ -81,8 +84,22 @@ TEST_F(SourceHttpTest, keepsTheBytesOfBufferedNdjsonAndInlineDocs) {
   auto projected = post("/collections/src_capture/_search?format=docs",
                         R"({"query":{"match":{"id":"a"}},"fields":["_source"]})");
   EXPECT_EQ(R"({"_source":{"id":"a","n_i":"0042","z_i":1,"b_i":2,"b_i":3}})" "\n", projected);
+  auto canonical = post("/collections/src_capture/_search?format=docs",
+                        R"({"query":{"match":{"id":"a"}},"fields":["_source_","_source"]})");
+  EXPECT_EQ(R"({"_source_":{"id":"a","n_i":"0042","z_i":1,"b_i":2,"b_i":3}})" "\n", canonical);
+  EXPECT_EQ(lines, post("/collections/src_capture/_search?format=docs&source=true",
+                        R"({"query":{"all":true},"fields":["_source_"],"limit":-1})"));
   auto schema = httpRequest(server->getPort(), http::verb::get, "/collections/src_capture/_schema");
   EXPECT_NE(std::string::npos, compact(schema.body()).find(R"("stored_resources":{"_source_":{}})")) << schema.body();
+}
+
+TEST_F(SourceHttpTest, sourceSelectorsCoexistWithSourceSuffixTemplate) {
+  createWithSource("src_template");
+  post("/collections/src_template/_schema", R"({"templates":{"_source":{"type":"text"}}})");
+  post("/collections/src_template/_update?commit=true", R"({"docs":[{"id":"a","feed_source":"message"}]})");
+  auto projected = post("/collections/src_template/_search?format=docs",
+      R"({"query":{"all":true},"fields":["feed_source","_source_"]})");
+  EXPECT_EQ(R"({"feed_source":"message","_source_":{"id":"a","feed_source":"message"}})" "\n", projected);
 }
 
 TEST_F(SourceHttpTest, keepsSpellingAndEscapesOfSmallDocs) {
@@ -137,9 +154,12 @@ TEST_F(SourceHttpTest, exportFailsOnAHitWithoutSourceAndWrapsControlLookingOnes)
        R"({"docs":[{"id":"empty","v_i":1}]})");
   post("/collections/src_export/_update?commit=true",
        R"({"docs":[{"id":"meta","_meta_":{"a":1}}],"field_map":{"_meta_":""},"source_includes":["_meta_"]})");
+  post("/collections/src_export/_update?commit=true",
+       R"({"docs":[{"\u005fheader_":{"x":1}}],"field_map":{"_header_":""}})");
   auto lines = exportSources("src_export");
   EXPECT_EQ(R"({"id":"new"})" "\n" R"({"_update_":{"docs":[{}]}})" "\n"
-            R"({"_update_":{"docs":[{"_meta_":{"a":1}}]}})" "\n", lines);
+            R"({"_update_":{"docs":[{"_meta_":{"a":1}}]}})" "\n"
+            R"({"_update_":{"docs":[{"\u005fheader_":{"x":1}}]}})" "\n", lines);
   // The wrapped lines reindex as documents rather than being read as controls.
   createWithSource("src_reimport");
   post("/collections/src_reimport/_update?commit=true", R"({"id":"new"})" "\n" R"({"_update_":{"docs":[{}]}})" "\n",
@@ -177,6 +197,33 @@ TEST_F(SourceHttpTest, includesAndExcludesNarrowTheSourceButNotTheIndex) {
   EXPECT_EQ(400, schemaBoth.result_int()) << schemaBoth.body();
 }
 
+TEST_F(SourceHttpTest, invalidFilterDoesNotDiscardBufferedUpdates) {
+  post("/collections/_create", R"({"name":"src_filter_off"})");
+  post("/collections/src_filter_off/_update", R"({"docs":[{"id":"prior"}]})");
+  auto invalid = post("/collections/src_filter_off/_update",
+                      R"({"docs":[{"id":"rejected"}],"delete_ids":["prior"],"source_includes":["a"],"source_excludes":["b"]})");
+  EXPECT_NE(std::string::npos, invalid.find("mutually exclusive"));
+  post("/collections/src_filter_off/_update", R"({"commit":{}})");
+  EXPECT_EQ(R"({"id":"prior"})" "\n",
+            post("/collections/src_filter_off/_search?format=docs", R"({"query":{"all":true},"fields":["id"]})"));
+}
+
+TEST_F(SourceHttpTest, sourceBackedStoredValuesStillValidate) {
+  post("/collections/_create",
+       R"({"name":"src_validation","schema":{"stored_resources":{"_source_":{},"_stored_":{"stored_copy":false}},)"
+       R"("fields":{"note":{"type":"string","index":"none","column":false,"stored":true}}}})");
+  auto bad = post("/collections/src_validation/_update?commit=true", R"({"docs":[{"id":"a","note":{"x":1}}]})");
+  EXPECT_NE(std::string::npos, bad.find("cannot coerce an object value to text")) << bad;
+  EXPECT_EQ("", post("/collections/src_validation/_search?format=docs", R"({"query":{"all":true},"fields":["id"]})"));
+}
+
+TEST_F(SourceHttpTest, exportIncludesEveryLiveDocumentWithADuplicateId) {
+  createWithSource("src_dups");
+  post("/collections/src_dups/_update?commit=true", R"({"allow_dups":true,"docs":[{"id":"same","n_i":1}]})");
+  post("/collections/src_dups/_update?commit=true", R"({"allow_dups":true,"docs":[{"id":"same","n_i":2}]})");
+  EXPECT_EQ(R"({"id":"same","n_i":1})" "\n" R"({"id":"same","n_i":2})" "\n", exportSources("src_dups"));
+}
+
 TEST_F(SourceHttpTest, sourceParamIsValidated) {
   createWithSource("src_param");
   post("/collections/src_param/_update?commit=true", R"({"docs":[{"id":"1"}]})");
@@ -192,7 +239,7 @@ TEST_F(SourceHttpTest, sourceParamIsValidated) {
   auto notStored = httpRequest(server->getPort(), http::verb::post, "/collections/src_off/_search",
                                R"({"query":{"all":true},"fields":["_source"]})");
   EXPECT_EQ(400, notStored.result_int()) << notStored.body();
-  EXPECT_NE(notStored.body().find("_source is not stored"), std::string::npos) << notStored.body();
+  EXPECT_NE(notStored.body().find("_source_ is not stored"), std::string::npos) << notStored.body();
 }
 
 namespace {
@@ -233,6 +280,60 @@ TEST_F(SourceNodeTest, nodeDefaultAppliesUnlessTheCreateRequestOptsOut) {
   EXPECT_EQ(400, res.result_int()) << res.body();
   auto schema = httpRequest(server.getPort(), http::verb::get, "/collections/on/_schema");
   EXPECT_NE(std::string::npos, compact(schema.body()).find(R"("_source_":{})")) << schema.body();
+  server.shutdown();
+}
+
+TEST_F(SourceNodeTest, retainedMissingSourceDoesNotBlockFilesystemCommits) {
+  LuxirNode node(config());
+  HttpServer server(node, 2, 0);
+  server.start();
+  post(server, "/collections/_create",
+       R"({"name":"missing","schema":{"stored_resources":{"_source_":{"min_file_bytes":0,"max_files":100,"zstd_dictionary":false}}}})");
+  post(server, "/collections/missing/_update?commit=true", R"({"docs":[{"id":"a"}]})");
+  post(server, "/collections/missing/_update?commit=true", R"({"docs":[{"id":"b"}]})");
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+    if (entry.is_regular_file() && isSourceDataFile(entry.path().filename().string())) {
+      std::filesystem::rename(entry.path(), dir / "quarantined");
+      break;
+    }
+  }
+  ASSERT_TRUE(std::filesystem::exists(dir / "quarantined"));
+  auto merged = post(server, "/collections/missing/_update", R"({"commit":{"max_segments":1}})");
+  EXPECT_NE(std::string::npos, merged.find(R"("status":"ok")")) << merged;
+  auto committed = post(server, "/collections/missing/_update?commit=true", R"({"docs":[{"id":"c"}]})");
+  EXPECT_NE(std::string::npos, committed.find(R"("status":"ok")")) << committed;
+  const auto hits = post(server, "/collections/missing/_search?format=docs",
+                         R"({"query":{"all":true},"fields":["id"],"limit":-1})");
+  EXPECT_EQ(3, std::ranges::count(hits, '\n')) << hits;
+  server.shutdown();
+}
+
+TEST_F(SourceNodeTest, newSourceIsRequiredForFirstCommit) {
+  LuxirNode node(config());
+  HttpServer server(node, 2, 0);
+  server.start();
+  post(server, "/collections/_create", R"({"name":"fresh","schema":{"stored_resources":{"_source_":{}}}})");
+  std::filesystem::path source;
+  auto quarantined = dir / "quarantined";
+  Signal::listen("commitDataSync", [&](void*, void*, void*) -> void* {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+      if (entry.is_regular_file() && isSourceDataFile(entry.path().filename().string())) {
+        source = entry.path();
+        std::filesystem::rename(source, quarantined);
+        break;
+      }
+    }
+    return nullptr;
+  });
+  {
+    auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
+    auto failed = post(server, "/collections/fresh/_update?commit=true", R"({"docs":[{"id":"a"}]})");
+    EXPECT_NE(std::string::npos, failed.find("FSDirectory::sync")) << failed;
+  }
+  ASSERT_FALSE(source.empty());
+  std::filesystem::rename(quarantined, source);
+  post(server, "/collections/fresh/_update", R"({"commit":{}})");
+  EXPECT_EQ(R"({"id":"a"})" "\n", exportSources(server, "fresh"));
   server.shutdown();
 }
 

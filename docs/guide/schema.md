@@ -423,7 +423,7 @@ publication advances the schema generation.
 | `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for non-`text` types |
 | `multi` | `false`, `true`, `"set"`, or `"array"`; see [Multi-valued modes](#multi-valued-modes) |
 | `stored` | keep canonical source text for TEXT/STRING/ID retrieval, before analysis/normalization; default on for `text` only; ignored for numerics |
-| `stored_copy` | with `_source_` on, keep a TEXT/STRING field's stored copy instead of serving it from each document's source; default `false`; see [The `_source_` resource](#the-_source_-resource-experimental) |
+| `stored_copy` | with `_source_` enabled, `false` permits a stored root TEXT/STRING field to be served from its document source. Inherits from a parent when set there, then from the selected stored resource |
 | `stored_resource` | stored-field group for TEXT/STRING/ID; empty or absent inherits, falling back to `_stored_`; see [Stored resources](#stored-resources) |
 | `analyzer` | `text` only: `{"char_filters": [...], "tokenizer": <component>, "filters": [...]}`, or the name of a registered analyzer such as `"english"`; see [Text analysis](#text-analysis) |
 | `normalizer` | `string` only: a list of filter components applied to each whole value, with no tokenizer; see [STRING normalization and length](#string-normalization-and-length) |
@@ -526,6 +526,7 @@ POST /collections/logs/_schema
 | `max_docs_per_chunk` | most documents per chunk, 1 to 65536; default 128, or 1024 with `zstd` |
 | `zstd_dictionary` | `zstd` only: enable one dictionary per resource, shared by its segments; trained by a merge |
 | `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536. Requires `zstd_dictionary` |
+| `stored_copy` | default for fields assigned to this resource, including `_stored_`. Defaults to `true` |
 
 Larger chunks compress better, but returning one stored document decompresses
 its whole chunk. Chunks are compressed as documents are indexed, so the codec
@@ -567,7 +568,7 @@ live segment carrying one is used.
 
 The reserved stored resource `_source_` keeps every document exactly as
 submitted, in files apart from the index (the `separated` layout); see
-[Documents](documents.md#keeping-documents-as-submitted-_source). Declaring it
+[Documents](documents.md#keeping-documents-as-submitted-_source_). Declaring it
 turns the store on for documents indexed from then on. No field may name it as
 its `stored_resource`, and only `_source_` may use the separated layout in this
 release. Every key is optional.
@@ -591,21 +592,17 @@ release. Every key is optional.
 | `max_files` | a merged segment references at most this many source files plus the one it writes (more only when a file it would rewrite cannot be read and is kept as it is); files holding less than `1/max_files` of its live source bytes are rewritten together; default 32 |
 | `includes` | keep only these paths of each document's source; see [Documents](documents.md#keeping-only-part-of-the-source) |
 | `excludes` | keep all but these paths; at most one of `includes` and `excludes` |
-
 | `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding enough source and used by every file written after it; default `true` |
 | `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536 |
 
-With `_source_` on, a stored TEXT or STRING field is not written to stored
-fields a second time: a fetch reads its value out of the document's source,
-which holds it under the field's name. A document whose source cannot give the
-value back (the source was narrowed by `includes`/`excludes`, or the request
-renamed keys with `field_map`) stores it as before. This halves the bytes of
-text-heavy documents. Set `"stored_copy": true` on a field to keep the stored
-copy as well, for faster fetches of that field at the cost of the bytes; set
-`"stored": false` to keep neither copy. Turning `_source_` off moves the values
-back into stored fields as merges drop the sources, so stored fields stay
-retrievable. To keep neither the source nor stored values, turn `_source_` off
-and set `"stored": false` on the fields.
+Inline stored resources keep physical copies by default. Set `"stored_copy": false`
+on an inline resource or field to let a stored root TEXT or STRING field use
+the original document when it contains the indexed value. Filtered and mapped
+documents keep their physical copies. Dedicated resources can group fields
+that are frequently fetched together. For example, put the title and author
+in `_summary_` with its default policy, and let the article body use the source
+via `"stored_copy": false` in `_stored_`. Turning `_source_` off moves
+source-backed values into stored fields as merges drop the sources.
 
 `mode=set` adds or
 replaces the entry like any other resource. `mode=replace_all` keeps the current

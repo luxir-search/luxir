@@ -276,7 +276,7 @@ Column retrieval follows each representation's
 [multi-valued mode](schema.md#multi-valued-modes). Stored-source retrieval
 keeps source order and repeats independently of that mode.
 
-### Keeping documents as submitted (`_source`)
+### Keeping documents as submitted (`_source_`)
 
 Typed fields normalize what they index, so a collection cannot always give back
 what was sent. Declare the `_source_` stored resource to keep each document
@@ -297,21 +297,26 @@ sources already stored as merges run, and enabling it again does not bring them
 back.** The settings are listed under
 [Schema](schema.md#the-_source_-resource-experimental).
 
-Request `"fields": ["_source"]` to get a document back as raw JSON. `_source` is
-never part of the default or wildcard projection. A document without a stored
-source comes back as `null` in column output (adaptive and columns placement,
-gRPC's default); in row format (`document_format` `rows`, HTTP's default) its
-row has no `_source` key, like any other missing field. To export the original
-documents, add `?format=docs&source=true`: each line is one stored document,
-and the output pipes straight back into `_update`. The export fails if any hit has no readable
-source, so it never loses documents silently; a stored source that ingest would
-read as a control record (`{}`, or a lone `_name_` object) is emitted wrapped in
-an inline `_update_` so it comes back as a document.
+Request `"fields": ["_source_"]` to get a document back as raw JSON. The
+`_source` alias also works. The response uses the spelling requested; if both
+are listed, the first wins. Select the field explicitly. Column output shows
+`null` for a hit whose source is missing. Row output omits the key.
+
+Use `?format=docs&source=true` with either field spelling for NDJSON export.
+The export emits each hit's stored body and fails if any hit has no readable
+source. Bodies that NDJSON ingestion would interpret as controls are wrapped in
+an inline `_update_` document list.
 
 ```
 POST /collections/articles/_search?format=docs&source=true
-{"query": {"all": true}, "fields": ["_source"], "limit": -1}
+{"query": {"all": true}, "fields": ["_source_"], "limit": -1}
 ```
+
+Export returns captured bodies. To recreate the index, restore the schema and
+apply the original ingest options where needed. For example, a field mapping
+may be needed to reindex the original names. Filtered paths are unavailable
+from the export. Each hit with a duplicate ID appears in the output.
+Re-ingest may coalesce rows with the same ID, including with `allow_dups: true`.
 
 #### Keeping only part of the source
 
@@ -341,31 +346,18 @@ lists. A collection that does not store sources ignores them.
 
 #### Stored fields and the source
 
-A stored text field's value is also in the source, so with `_source_` on it is
-kept only there: requesting the field reads it out of the document's source,
-and the response is the same as from a stored copy. Documents whose source was
-narrowed by `includes`/`excludes`, or indexed with a `field_map`, still store
-the field. On text-heavy documents this roughly halves the stored bytes, at the
-cost of parsing the source when such a field is fetched. To choose per field:
+Stored fields keep their physical copies by default. Set `"stored_copy": false`
+on an inline [stored resource](schema.md#stored-resources) or on a stored
+root TEXT or STRING field to read its value from the document source when it
+can supply the original value. The field's explicit or inherited setting
+takes precedence over the resource default. Documents indexed with
+`field_map` or a source filter keep their physical copies.
 
-| Want | Set |
-|---|---|
-| the field retrievable, kept once (default) | nothing: `stored` defaults to true for text |
-| a stored copy as well, for the fastest fetch | `"stored_copy": true` on the field |
-| the field not retrievable on its own | `"stored": false` on the field |
-| no source, stored fields only | `"_source_": {"enabled": false}` (merges move the values back into stored fields) |
-| neither | `"_source_": {"enabled": false}` and `"stored": false` |
+The same field selector works either way. `"stored": false` still disables
+stored-field retrieval, and the field can still be present in the original
+document. When a merge drops source after capture is disabled, it writes any
+source-backed values into stored fields first.
 
-Source files are separate from the index, are never read by a search, and are
-copied by merges only when mostly deleted or small. See
-[the design](../design/source-store.md) and the `_source_` settings in
-[Schema](schema.md#the-_source_-resource-experimental).
-
-### Multi-valued text and phrases
-
-A multi-valued text field analyzes each input value separately and inserts a
-position gap of `100` between values, so a phrase does not cross values
-unless its slop reaches that gap.
 
 ## Limits
 

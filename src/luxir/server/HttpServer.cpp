@@ -63,6 +63,7 @@
 #include "NdjsonFramer.h"
 #include "ProtoUpdateMessage.h"
 #include "luxir/source/SourceJson.h"
+#include "NdjsonControl.h"
 #include "Stats.h"
 #include "luxir/util/thread.h"
 #include "luxir/util/Signal.h"
@@ -1913,8 +1914,8 @@ private:
       const luxir::api::SearchOp& op = *opView;
       if (const auto* td = std::get_if<luxir::api::TopDocs>(&op.kind)) {
         if (!td->ops.empty()) return "format=docs does not support nested ops";
-        if (sourceOnly && std::find(td->fields.begin(), td->fields.end(), std::string_view("_source")) == td->fields.end()) {
-          return "source=true requires fields [\"_source\"]";
+        if (sourceOnly && std::ranges::none_of(td->fields, Postings::isSourceField)) {
+          return "source=true requires fields [\"_source_\"]";
         }
         if (td->document_format == luxir::api::DocFormat::COLUMNS) {
           return "format=docs emits row documents; document_format COLUMNS conflicts";
@@ -2003,24 +2004,12 @@ private:
   // as an NDJSON batch's decode does: a large JSON body (vectors especially)
   // must not occupy the connection's I/O shard, which serves every other
   // connection assigned to it, nor a search worker.
-  static void prepareBufferedUpdate(HttpUpdateState& state, std::string_view coll,
-                                    const UpdateUrlParams& url,
-                                    const std::function<bool(std::string_view)>& keepsSource) {
+  static void prepareBufferedUpdate(HttpUpdateState& state, std::string_view coll, const UpdateUrlParams& url) {
     std::string err;
     if (!luxir::api::read_json(state.proto, state.body, state.resource, &err)) {
       throw RequestError(err.empty() ? "malformed update request" : err, "invalid_json");
     }
     setCollectionTarget(state.proto.collection, coll, state.resource);
-    // Decoded request strings live in state.resource, so the body is only kept for
-    // a collection that stores each document as submitted. Spans that do not line up
-    // with the decoded docs are dropped, and the update serializes the docs instead.
-    if (!state.proto.docs.empty() && keepsSource(state.proto.collection) &&
-        source::findUpdateDocSpans(state.body, state.rawDocs) && state.rawDocs.size() == state.proto.docs.size()) {
-      state.rawDocs.shrink_to_fit();
-    } else {
-      state.rawDocs.clear();
-      std::string{}.swap(state.body);
-    }
     // Same unit rule as streaming groups: a body that sets either field-map knob
     // owns the pair; otherwise the URL-param default applies.
     if (state.proto.field_map.empty() && !state.proto.drop_unmapped &&
@@ -2049,8 +2038,20 @@ private:
                    std::chrono::steady_clock::time_point startTime)
         : ProtoUpdateMessage(&state->proto), session(std::move(session)), state(std::move(state)), pin(std::move(pin)),
           startTime(startTime) {
-      rawDocs = this->state->rawDocs;
     }
+
+    void captureRawDocs(bool keepSource) {
+      // Decoded values live in the arena. Keep the body only when we have
+      // one original JSON span for every decoded document.
+      if (keepSource && !state->proto.docs.empty() &&
+          source::findUpdateDocSpans(state->body, state->rawDocs) && state->rawDocs.size() == state->proto.docs.size()) {
+        rawDocs = state->rawDocs;
+      } else {
+        state->rawDocs.clear();
+        std::string{}.swap(state->body);
+      }
+    }
+
     void done(IndexWriter&) override {
       auto completed = takeCompletion(session->node_);
       auto target = session;
@@ -2089,6 +2090,7 @@ private:
       auto collection = self->node_.getOrCreateCollection(LuxirNode::target(tenant, admission->req->collection));
       admission->target = collection->getId();
       auto iw = collection->getShard()->requireIndexWriter();
+      admission->captureRawDocs(iw->getSchema()->source.enabled);
       msg = admission.release();
       if (!iw->submitUpdate(msg)) throw std::runtime_error("update was not admitted");
     } catch (...) {
@@ -2115,9 +2117,7 @@ private:
         auto state = std::move(slot.state);
         std::optional<ErrorInfo> failure;
         try {
-          prepareBufferedUpdate(*state, coll, url, [&](std::string_view target) {
-            return self->node_.keepsSource(LuxirNode::target(tenant, target));
-          });
+          prepareBufferedUpdate(*state, coll, url);
         } catch (const std::exception& e) {
           failure = classifyException(e, ErrorKind::INVALID_REQUEST);
         } catch (...) {
@@ -3014,15 +3014,6 @@ private:
     return true;
   }
 
-  // The "_name_" meta/control key namespace, shared by extractStreamControl and
-  // the inline-decoding sniff (mayBeStreamControl).
-  static bool isControlKeyShape(std::string_view key) {
-    return key.size() >= 2 && key.front() == '_' && key.back() == '_';
-  }
-  static bool isReservedControlKey(std::string_view key) {
-    return key == "_header_" || key == "_update_" || key == "_end_";
-  }
-
   // A control record is `{}` or a JSON object whose sole field is "_update_" or
   // "_end_".  Sole-underscore-field records with OBJECT payloads are reserved
   // as the meta/control namespace: "_header_" (emitted by format=docs query
@@ -3034,18 +3025,17 @@ private:
   // codec so the streaming path accepts the same fields as buffered /update.
   static bool extractStreamControl(const luxir::api::Map& map, HttpStreamControl& control,
                                    bool& isControl, std::size_t recordBytes, std::string& err) {
-    isControl = false;
-    if (map.fields.empty()) {
-      isControl = true;
+    auto type = classifyStreamControl(map);
+    isControl = type != NdjsonControl::DOCUMENT;
+    if (!isControl) return true;
+    if (type == NdjsonControl::EMPTY) {
       control.kind = HttpStreamControlKind::Close;
       control.request = std::make_shared<HttpStreamControlRequest>();
       control.request->sourceBytes = recordBytes;
       return true;
     }
-    if (map.fields.size() != 1) return true;
     const auto& entry = *map.fields.begin();
-    if (entry.first == "_header_") {
-      isControl = true;
+    if (type == NdjsonControl::HEADER) {
       control.kind = HttpStreamControlKind::Noop;
       if (std::get_if<luxir::api::Map>(&(*entry.second).kind) == nullptr) {
         err = "_header_ control value must be an object";
@@ -3053,17 +3043,12 @@ private:
       }
       return true;
     }
-    if (!isReservedControlKey(entry.first)) {
-      if (isControlKeyShape(entry.first) && std::get_if<luxir::api::Map>(&(*entry.second).kind) != nullptr) {
-        err = "unknown control record '" + std::string(entry.first) + "'";
-        return false;
-      }
-      return true;
+    if (type == NdjsonControl::UNKNOWN) {
+      err = "unknown control record '" + std::string(entry.first) + "'";
+      return false;
     }
 
-    isControl = true;
-    control.kind = entry.first == "_update_" ? HttpStreamControlKind::Open
-                                             : HttpStreamControlKind::Close;
+    control.kind = type == NdjsonControl::UPDATE ? HttpStreamControlKind::Open : HttpStreamControlKind::Close;
     const luxir::api::Val& wrapper = *entry.second;
     const auto* payload = std::get_if<luxir::api::Map>(&wrapper.kind);
     if (payload == nullptr) {
@@ -3677,33 +3662,6 @@ private:
     state->pendingControl = std::move(control);
     continueStreamBarrier();
     return false;
-  }
-
-  // extractStreamControl acts only on `{}` or a sole "_name_" key that is
-  // reserved or carries an object.  So a record that opens as an object whose
-  // first key is not "_name_"-shaped, or is an unreserved "_name_" with a
-  // non-object value, is a document and can skip inline decoding.  Anything
-  // else - including an escaped first key, an empty object, a non-object or
-  // garbage - is decoded inline, which also keeps the immediate error for
-  // input that is not an object at all.
-  static bool mayBeStreamControl(std::string_view record) {
-    auto skipSpace = [record](std::size_t i) {
-      while (i < record.size() && (record[i] == ' ' || record[i] == '\t' || record[i] == '\n' || record[i] == '\r')) i++;
-      return i;
-    };
-    std::size_t i = skipSpace(0);
-    if (i == record.size() || record[i] != '{') return true;
-    i = skipSpace(i + 1);
-    if (i == record.size() || record[i] != '"') return true;
-    std::size_t end = record.find_first_of("\"\\", i + 1);
-    if (end == std::string_view::npos || record[end] == '\\') return true;
-    std::string_view key = record.substr(i + 1, end - i - 1);
-    if (!isControlKeyShape(key)) return false;
-    if (isReservedControlKey(key)) return true;
-    i = skipSpace(end + 1);
-    if (i == record.size() || record[i] != ':') return true;
-    i = skipSpace(i + 1);
-    return i == record.size() || record[i] == '{';
   }
 
   bool processStreamRecord(std::string_view record) {
