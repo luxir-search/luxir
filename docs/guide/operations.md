@@ -308,7 +308,10 @@ Placement code moves a writer between nodes sharing one store with
 `target.attachCollection(id)`. Detach writes a final commit, closes the writer,
 and changes the catalog assignment. It does not delete the collection or change
 its incarnation. Uncommitted concurrent updates may be lost. A failed final
-commit is reported after the handoff, so the target can still attach.
+commit is reported after the handoff, so the target can still attach. A writer
+that had already failed (its collection answers "unavailable") skips the final
+commit: detach drops its unpublished updates and succeeds, so placement can
+release such a collection and attach it from the durable tip.
 
 The source then answers "served by <target>"; the target serves the collection
 after attach succeeds. Followers keep their copies, and the source keeps its
@@ -486,8 +489,12 @@ Unfinished `*.tmp` data files are ignored by readers.
 
 Retirement removals are not directory-synced: a crash may restore obsolete
 names, but the durable tip does not reference them. A failed candidate is
-removed only if `STATE` definitely does not name it. An error response can still
-have an unknown outcome; a visible candidate alone does not prove a commit.
+removed only if `STATE` definitely does not name it. A `STATE` swap that throws
+is resolved by reading `STATE` back and re-issuing the same conditional write,
+with a short backoff (five attempts, about 0.75 s). Only an outcome still
+unknown after that fails the writer; the collection then answers "unavailable"
+until it is detached and attached, or the node restarts. An error response can
+still have an unknown outcome; a visible candidate alone does not prove a commit.
 Clients continue to use `incarnation:index_gen` tokens. Candidate generations
 are decimal and epochs are lowercase base36; tools resolve the candidate from
 `STATE` rather than sorting the directory listing.

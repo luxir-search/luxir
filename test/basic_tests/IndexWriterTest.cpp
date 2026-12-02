@@ -19,6 +19,7 @@
 #include <mutex>
 #include <memory>
 #include <latch>
+#include <format>
 
 #include <CLI/CLI.hpp>
 #include <oneapi/tbb/flow_graph.h>
@@ -27,6 +28,7 @@
 
 #include "luxir/index/IndexWriter.h"
 #include "luxir/store/CheckedDirFactory.h"
+#include "luxir/store/DelegatingDirectory.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/IndexReader.h"
@@ -4919,6 +4921,57 @@ TEST_F(IndexWriterTest, statePublicationLostReplyAfterTakeoverFencesWriter) {
   EXPECT_TRUE(first.isClosed());
   EXPECT_EQ(2u, test::readDurableIndexInfo(dir)->writer_epoch);
   EXPECT_EQ(2, IndexReader(dir).liveDocs());
+}
+
+namespace {
+// Fails STATE swaps on demand: before the write lands, after it lands, or on
+// the reads that resolve it.
+class FlakyStateDirectory : public DelegatingDirectory {
+public:
+  int failBefore = 0, failAfter = 0, failReads = 0;
+  FlakyStateDirectory() : DelegatingDirectory(std::make_shared<RAMDir>()) {}
+  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes,
+                                                PublishCondition condition) override {
+    if (name == "STATE" && failBefore > 0 && failBefore--) throw FileIOException("STATE swap failed");
+    auto version = delegate->publishFile(name, bytes, condition);
+    if (name == "STATE" && failAfter > 0 && failAfter--) throw FileIOException("STATE swap reply lost");
+    return version;
+  }
+  std::optional<Publication> readPublished(std::string_view name) override {
+    if (name == "STATE" && failReads > 0 && failReads--) throw FileIOException("STATE read failed");
+    return delegate->readPublished(name);
+  }
+};
+}
+
+TEST_F(IndexWriterTest, stateSwapWithUnknownOutcomeKeepsTheWriter) {
+  for (auto [before, after, reads] : {tuple{1, 0, 0}, {0, 1, 0}, {1, 0, 2}, {0, 1, 2}}) {
+    SCOPED_TRACE(std::format("before={} after={} reads={}", before, after, reads));
+    FlakyStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    auto rev = IncarnationState::read(dir)->value.rev;
+    dir.failBefore = before; dir.failAfter = after; dir.failReads = reads;
+    addDoc(writer);
+    EXPECT_NO_THROW(writer.commit());
+    EXPECT_FALSE(writer.isClosed());
+    EXPECT_EQ(rev + 1, IncarnationState::read(dir)->value.rev);
+    addDoc(writer);
+    EXPECT_NO_THROW(writer.commit()); // The resolved version fences the next swap.
+    EXPECT_EQ(2, IndexReader(dir).liveDocs());
+  }
+}
+
+TEST_F(IndexWriterTest, stateSwapStillUnknownAfterRetriesFailsTheWriter) {
+  FlakyStateDirectory dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto rev = IncarnationState::read(dir)->value.rev;
+  dir.failBefore = 100;
+  addDoc(writer);
+  EXPECT_THROW(writer.commit(), FileIOException);
+  EXPECT_TRUE(writer.isClosed());
+  EXPECT_EQ(rev, IncarnationState::read(dir)->value.rev);
 }
 
 TEST_F(IndexWriterTest, stateTipIgnoresHigherUnpublishedCandidates) {

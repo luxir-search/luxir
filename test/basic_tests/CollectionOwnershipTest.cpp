@@ -145,6 +145,20 @@ TEST_F(CollectionOwnershipTest, failedFinalCommitStillClosesAndHandsOff) {
   EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
 }
 
+TEST_F(CollectionOwnershipTest, detachOfAFailedWriterDropsItsUpdatesAndSucceeds) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  startB();
+  auto writer = c.getIndexWriter();
+  writer->fail("injected publication failure");
+  EXPECT_NO_THROW(a->detachCollection("c", "B"));
+  EXPECT_TRUE(writer->isClosed());
+  servedBy([&] { a->getCollection("c"); }, "B");
+  EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
+}
+
 TEST_F(CollectionOwnershipTest, attachAndDetachValidateTheirTargetsAndLoadedState) {
   startA(); a->createCollection("c"); startB();
   EXPECT_THROW(a->attachCollection("missing"), CollectionNotFoundError);

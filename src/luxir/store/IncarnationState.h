@@ -31,6 +31,10 @@ struct IncarnationState {
   static void create(Directory& dir);
   // Follower ownership is local; source epochs occur only in the tip's name.
   static void install(Directory& dir, std::string_view tip);
+  // A swap whose outcome is unknown (the write or its read-back threw) is
+  // resolved by reading STATE and re-issuing the same conditional write, with
+  // bounded backoff. Only an outcome still unknown after that budget throws
+  // the original failure; the caller must then treat the tip as undecided.
   void advance(Directory& dir, std::string_view tip);
 };
 }

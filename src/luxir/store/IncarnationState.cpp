@@ -6,9 +6,17 @@
 #include <glaze/glaze.hpp>
 #include "luxir/util/Uuid.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/log.h"
+#include <chrono>
+#include <thread>
 
 namespace luxir {
 namespace {
+// A swap whose outcome is unknown is retried with backoff (50 ms doubling,
+// about 0.75 s in all) before the writer fails.
+constexpr int stateAttempts = 5;
+constexpr std::chrono::milliseconds stateRetryDelay{50};
+
 void durable(Directory& dir) {
   std::array<std::string, 1> names{"STATE"};
   dir.sync(names);
@@ -68,23 +76,38 @@ void IncarnationState::advance(Directory& dir, std::string_view tip) {
   auto next = value;
   increment(next.rev);
   next.tip = tip;
-  std::exception_ptr failure;
-  try {
-    if (auto applied = write(dir, next, Directory::PublishCondition::match(version))) { *this = std::move(*applied); return; }
-  } catch (...) { failure = std::current_exception(); }
-  auto observed = read(dir);
-  if (observed && observed->value.tip == tip) {
-    durable(dir);
-    // A takeover may retain our tip. It proves the commit, but the next
-    // publication must still use our old ownership and conflict.
-    if (observed->value.epoch == value.epoch && observed->value.owner == value.owner) *this = *observed;
-    return;
+  auto delay = stateRetryDelay;
+  for (int attempt = 1;; attempt++) {
+    std::exception_ptr failure;
+    std::optional<IncarnationState> observed;
+    try {
+      if (auto applied = write(dir, next, Directory::PublishCondition::match(version))) { *this = std::move(*applied); return; }
+    } catch (...) { failure = std::current_exception(); }
+    bool resolved = true;
+    try { observed = read(dir); }
+    catch (...) { resolved = false; if (!failure) failure = std::current_exception(); }
+    if (resolved) {
+      if (observed && observed->value.tip == tip) {
+        durable(dir);
+        // A takeover may retain our tip. It proves the commit, but the next
+        // publication must still use our old ownership and conflict.
+        if (observed->value.epoch == value.epoch && observed->value.owner == value.owner) *this = *observed;
+        return;
+      }
+      if (!observed || observed->value.epoch != value.epoch || observed->value.owner != value.owner) {
+        throw WriterSupersededError();
+      }
+      if (!failure) throw std::runtime_error("STATE publication conflict within one writer epoch");
+    }
+    // The outcome is unknown, or STATE still names the previous tip while the
+    // failed swap may land later. Never treat it as refused: re-issue the
+    // identical conditional write, so at most one attempt applies and a lost
+    // condition then resolves by a read.
+    if (attempt >= stateAttempts) std::rethrow_exception(failure);
+    LOG_WARN("STATE swap outcome unresolved (attempt {} of {}); retrying", attempt, stateAttempts);
+    std::this_thread::sleep_for(delay);
+    delay *= 2;
   }
-  if (!observed || observed->value.epoch != value.epoch || observed->value.owner != value.owner) {
-    throw WriterSupersededError();
-  }
-  if (failure) std::rethrow_exception(failure);
-  throw std::runtime_error("STATE publication conflict within one writer epoch");
 }
 
 void IncarnationState::create(Directory& dir) {
