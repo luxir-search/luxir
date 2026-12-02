@@ -3355,10 +3355,11 @@ bool IndexWriter::finishMergeTail(bool publishOnDrain, MergeSourceSet stalledSou
 // We also mark segments that are going to be merged, so the commit code knows about them.
 // Dictionaries trained before a restart, recovered once, before the first
 // merge plans its work (a merge that found none would train a new one). Startup
-// does not do it so that opening a writer reads no segment data. Only segments
-// of the published snapshot seed a resource, which pins them while they are
-// read; the winning bytes are owned, so retiring a segment later cannot affect
-// writers. Flushes before the first merge compress without a dictionary.
+// does not do it so that opening a writer reads no segment data. The candidates
+// are the writer's own segments, read through its segment cores (a writer does
+// not open the published reader); the winning bytes are owned, so retiring a
+// segment later cannot affect writers. Flushes before the first merge compress
+// without a dictionary.
 void IndexWriter::seedDictionaries() {
   // A failure leaves the flag unset, so the next merge tries again; this one
   // proceeds without the old dictionaries.
@@ -3370,67 +3371,89 @@ void IndexWriter::seedDictionaries() {
 }
 
 void IndexWriter::seedDictionariesOnce() {
+  auto schema = getSchema();
+  std::vector<std::string_view> fields;
+  for (const auto& [name, type] : schema->fieldTypeMap) {
+    auto* stored = dynamic_cast<const StoredFieldType*>(type.get());
+    if (stored && stored->format_.dictionaryBytes && seedTokens.contains(name)) fields.push_back(name);
+  }
+  bool seedSource = seedTokens.contains(Postings::SOURCE_RESOURCE);
+  if (fields.empty() && !seedSource) return;
+
+  // The segment records are copied under the lock; cores not open yet are
+  // opened outside it.
+  struct Candidate {
+    uint64_t segId = 0;
+    uint64_t creatorEpoch = 0;
+    std::shared_ptr<SegmentCore> core;
+    std::optional<SegmentCore::Source> source;
+  };
+  std::vector<Candidate> candidates;
+  std::vector<FileDescriptor> sourceFiles;
   {
-    auto schema = getSchema();
-    auto reader = snapshots.readers.getReader();
-    if (!reader) return;
-    for (const auto& [name, type] : schema->fieldTypeMap) {
-      auto* stored = dynamic_cast<const StoredFieldType*>(type.get());
-      if (!stored || !stored->format_.dictionaryBytes) continue;
-      auto token = seedTokens.find(name);
-      if (token == seedTokens.end()) continue;
-      // The winner is chosen from catalog records alone; only its dictionary
-      // is read, so a writer over remote segments fetches one per field.
-      SegmentCore* bestCore = nullptr;
-      field_parts::Slice bestDictionary;
-      int64_t bestBytes = -1;
-      uint64_t bestSegId = 0;
-      for (const auto& segment : reader->segments()) {
-        if (!segment.hasSpace()) continue;
-        auto& postings = segment.postingsReader();
-        const auto* field = postings.fieldInfo(name);
+    const std::lock_guard<std::mutex> lock(indexMutex);
+    for (const auto& [id, seg] : segInfos) {
+      if (seedSource && seg->sourceGen != 0) {
+        for (const auto& file : seg->baseFiles) {
+          if (isSourceDataFile(file.name) && !std::ranges::contains(sourceFiles, file.name, &FileDescriptor::name)) {
+            sourceFiles.push_back(file);
+          }
+        }
+      }
+      if (fields.empty()) continue;
+      auto& candidate = candidates.emplace_back(Candidate{seg->segId, seg->creatorEpoch, seg->sharedSegmentCore.load(), {}});
+      if (!candidate.core) {
+        candidate.source = SegmentCore::source(seg->segId, seg->creatorEpoch, seg->catalog, seg->maxDoc, seg->baseFiles);
+      }
+    }
+  }
+  for (auto& candidate : candidates) {
+    if (!candidate.core) candidate.core = SegmentCore::create(dir, candidate.segId, candidate.creatorEpoch, *candidate.source);
+  }
+
+  for (auto name : fields) {
+    // The winner is chosen from catalog records alone; only its dictionary
+    // is read, so a writer over remote segments fetches one per field.
+    SegmentCore* bestCore = nullptr;
+    field_parts::Slice bestDictionary;
+    int64_t bestBytes = -1;
+    uint64_t bestSegId = 0;
+    for (const auto& candidate : candidates) {
+      for (const auto& space : candidate.core->spaces()) {
+        const auto* field = candidate.core->spaceReader(space.path)->fieldInfo(name);
         const auto* part = field ? field->stored() : nullptr;
         if (!part || !part->dictionaryBytes) continue;
         auto bytes = part->chunksBytes;
-        uint64_t id = segment.segInfo.seg_id;
-        if (bytes > bestBytes || (bytes == bestBytes && id < bestSegId)) {
+        if (bytes > bestBytes || (bytes == bestBytes && candidate.segId < bestSegId)) {
           bestBytes = bytes;
-          bestSegId = id;
-          bestCore = &postings.core();
+          bestSegId = candidate.segId;
+          bestCore = candidate.core.get();
           bestDictionary = part->dictionary();
         }
       }
-      if (!bestCore) continue;
-      OperationReadScope reads;
-      auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
-      if (dictionary.empty()) continue;
-      storedDictionaries.publish(name, token->second,
-          std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
     }
-    seedSourceDictionary(*schema, *reader);
+    if (!bestCore) continue;
+    OperationReadScope reads;
+    auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
+    if (dictionary.empty()) continue;
+    storedDictionaries.publish(name, seedTokens.find(name)->second,
+        std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
   }
+  if (seedSource) seedSourceDictionary(std::move(sourceFiles));
 }
 
 // The source store's dictionary: the latest one in the largest source file
-// of the snapshot carrying one (a file holds the dictionary its blocks were
+// the segments list carrying one (a file holds the dictionary its blocks were
 // last compressed with).
-void IndexWriter::seedSourceDictionary(const Schema& schema, IndexReader& reader) {
+void IndexWriter::seedSourceDictionary(std::vector<FileDescriptor> files) {
   auto token = seedTokens.find(Postings::SOURCE_RESOURCE);
   if (token == seedTokens.end()) return;
-  std::vector<SourceFileRef> files;
-  for (const auto& segment : reader.segments()) {
-    const auto* map = segment.source() ? segment.source()->sourceMap() : nullptr;
-    if (!map) continue;
-    for (const auto& file : map->files) {
-      if (!std::ranges::contains(files, file.name, &SourceFileRef::name)) files.push_back(file);
-    }
-  }
-  std::ranges::sort(files, [](const SourceFileRef& a, const SourceFileRef& b) {
-    return a.bytes != b.bytes ? a.bytes > b.bytes : a.name < b.name;
+  std::ranges::sort(files, [](const FileDescriptor& a, const FileDescriptor& b) {
+    return a.size != b.size ? a.size > b.size : a.name < b.name;
   });
   for (const auto& file : files) {
     try {
-      auto input = dir.openFile(file.name, {.size = file.bytes});
+      auto input = dir.openFile(file.name, {.size = file.size});
       if (!input) continue;
       // Only the dictionaries are needed: a file on remote storage is not read whole.
       OperationReadScope reads;  // outlives `source`, which views the file when it is read whole

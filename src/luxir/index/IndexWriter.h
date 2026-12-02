@@ -881,7 +881,7 @@ private:
   std::once_flag dictionariesSeeded;
   std::map<std::string, StoredDictionaryRegistry::Token, std::less<>> seedTokens;  // set at open, then read-only
   void seedDictionariesOnce();
-  void seedSourceDictionary(const Schema& schema, IndexReader& reader);
+  void seedSourceDictionary(std::vector<FileDescriptor> files);
   void mergeSourceFiles(const std::vector<SegInfo*>& segs, SourceDocMap docMap,
                         const Schema& schema, SegInfo& out, std::string& relocatedFile);
   std::vector<std::string> unreferencedSharedFilesLocked(const std::vector<std::unique_ptr<SegInfo>>& dead);

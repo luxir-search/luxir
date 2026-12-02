@@ -85,6 +85,15 @@ std::shared_ptr<Directory> sourceDirectory(const std::shared_ptr<IndexWriter>& w
   return std::shared_ptr<Directory>(writer, &writer->dir);
 }
 
+// Tests that pin where the id dictionary and its column fall relative to 4 KiB
+// chunks depend on the bytes before them: the stored stream leads the first
+// file, and its size depends on the codec. Their offsets assume lz4.
+void storeWithLz4(CollectionHelper& helper) {
+  SchemaBuilder schema;
+  schema.storedResource("_stored_").codec = api::StoredResourceDef::Codec::LZ4;
+  schema.set(helper.collection());
+}
+
 TEST_P(RetrievalBatchTest, SuppliedOffsetsAndOrdinalParity) {
   CollectionHelper helper;
   auto saved = TextWriter::setRunSplitBytesForTests(0);
@@ -227,6 +236,7 @@ TEST_P(RetrievalBatchTest, ColdIdsAcrossSegments) {
     SCOPED_TRACE(predicted);
     LuxirNode node;
     CollectionHelper helper(node);
+    storeWithLz4(helper);
     helper.getIndexWriter()->setMergeFactor(100);
     SplitMix64 rng(42);
     constexpr int hit = 1305;
@@ -444,6 +454,7 @@ TEST_P(RetrievalBatchTest, WholeDictionaryTypedWaves) {
     SCOPED_TRACE(predicted);
     LuxirNode node;
     CollectionHelper helper(node);
+    storeWithLz4(helper);
     ASSERT_TRUE(indexSmallIds(helper, predicted));
     auto writer = helper.getIndexWriter();
     auto snapshot = reopenSnapshot(*writer);
