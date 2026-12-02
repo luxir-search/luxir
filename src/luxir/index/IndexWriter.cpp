@@ -801,14 +801,13 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
   auto liveOf = [&](SegInfo* seg) -> const LiveDocs* {
     auto [it, inserted] = liveDocs.try_emplace(seg);
     if (inserted) {
-      uint64_t gen, epoch;
+      SegInfo::LiveRecord record;
       {
         const std::lock_guard lock(indexMutex);
-        gen = seg->liveGen;
-        epoch = seg->liveEpoch;
+        record = seg->liveRecord();
       }
-      if (gen > 0) {
-        it->second = loadLiveDocs(*seg, gen, epoch);
+      if (record.gen > 0) {
+        it->second = loadLiveDocs(*seg, record);
         if (!it->second) throw std::runtime_error("live docs of segment " + seg->name() + " are unreadable");
       }
     }
