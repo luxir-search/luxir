@@ -44,7 +44,7 @@ public:
   void release(uint64_t n) noexcept override { bytes -= n; }
 };
 
-std::shared_ptr<ReadSource> source(uint64_t bytes = 3 * CHUNK + 17) {
+std::shared_ptr<ReadSource> testSource(uint64_t bytes = 3 * CHUNK + 17) {
   auto dir = std::make_shared<RAMDir>();
   auto file = dir->createFile("f", {.expectedSize = bytes});
   OutputStream out(file.get());
@@ -62,7 +62,7 @@ struct Cached {
   std::shared_ptr<Pins> pins = std::make_shared<Pins>();
   std::shared_ptr<CountingReadSource> counted;
   std::shared_ptr<InputFile> file;
-  explicit Cached(std::shared_ptr<ReadSource> input = source()) : counted(std::make_shared<CountingReadSource>(input)),
+  explicit Cached(std::shared_ptr<ReadSource> input = testSource()) : counted(std::make_shared<CountingReadSource>(input)),
       file(std::make_shared<InputFile>(core, counted, allocations)) {}
   ReadRange range(uint64_t offset, uint64_t length) { return ReadPart(*file, 0, file->size(), PartKind::DOCS).subrange(offset, length); }
 };
@@ -154,7 +154,7 @@ TEST(ReadFacadeTest, TransparentCoreAdmissionKeepsHeadroomAndTheOutermostOwner) 
   options.reclaimReserveBytes = 0;
   auto engine = std::make_shared<cache::RangeCache>(options);
   auto observed = std::make_shared<CountedCore>(engine, true);
-  auto file = std::make_unique<InputFile>(observed, source(), nullptr);
+  auto file = std::make_unique<InputFile>(observed, testSource(), nullptr);
   auto part = ReadPart::wholeFile(*file, PartKind::DOCS);
   { ReadScope warm(ReadRole::OPERATION, {}); warm.pin(part.whole()); }
   observed->calls = 0;
@@ -176,7 +176,7 @@ TEST(ReadFacadeTest, TransparentCoreAdmissionKeepsHeadroomAndTheOutermostOwner) 
 TEST(ReadFacadeTest, ProductionInlineAndVirtualFacadesReturnTheSameViewsAndCharges) {
   auto allocations = std::make_shared<Allocations>();
   auto core = productionCore(allocations);
-  auto input = std::make_shared<CountingReadSource>(source());
+  auto input = std::make_shared<CountingReadSource>(testSource());
   auto fast = std::make_shared<CountedCore>(core, true);
   auto seam = std::make_shared<CountedCore>(core, false);
   InputFile original(fast, input, allocations), b(seam, input, allocations);
@@ -222,7 +222,7 @@ TEST(ReadFacadeTest, ProductionInlinePinLimitFailurePreservesCoverage) {
   CollectionHelper helper;
   auto allocations = std::make_shared<Allocations>();
   auto core = productionCore(allocations);
-  auto input = std::make_shared<CountingReadSource>(source());
+  auto input = std::make_shared<CountingReadSource>(testSource());
   auto observed = std::make_shared<CountedCore>(core, true);
   InputFile file(observed, input, allocations);
   auto part = ReadPart::wholeFile(file, PartKind::NORMS);
@@ -250,7 +250,7 @@ TEST(ReadFacadeTest, ProductionInlinePinLimitFailurePreservesCoverage) {
 TEST(ReadFacadeTest, ProductionFacadePropagatesLedgerAndPinAdmissionFailuresAndRetries) {
   auto allocations = std::make_shared<Allocations>();
   auto core = productionCore(allocations);
-  auto input = std::make_shared<CountingReadSource>(source(256 * CHUNK));
+  auto input = std::make_shared<CountingReadSource>(testSource(256 * CHUNK));
   InputFile file(core, input, allocations);
   auto part = ReadPart::wholeFile(file, PartKind::DOCS);
   auto pins = std::make_shared<Pins>();
@@ -540,8 +540,8 @@ TEST(ReadFacadeTest, EmptyCachedExtentsDoNotConstructALedger) {
 }
 
 TEST(ReadFacadeTest, RoundsIssueAcrossEnginesAndKeepIndependentResults) {
-  auto gateA = std::make_shared<GatedReadSource>(source());
-  auto gateB = std::make_shared<GatedReadSource>(source());
+  auto gateA = std::make_shared<GatedReadSource>(testSource());
+  auto gateB = std::make_shared<GatedReadSource>(testSource());
   Cached a(gateA), b(gateB);
   ReadScope scope(ReadRole::REQUEST, a.pins);
   ReadView kept;
@@ -576,7 +576,7 @@ TEST(ReadFacadeTest, RoundsIssueAcrossEnginesAndKeepIndependentResults) {
 }
 
 TEST(ReadFacadeTest, AdviceOutlivesRoundAndDemandJoinsItsFetch) {
-  auto gate = std::make_shared<GatedReadSource>(source());
+  auto gate = std::make_shared<GatedReadSource>(testSource());
   Cached h(gate);
   ReadScope scope(ReadRole::OPERATION, h.pins);
   {
@@ -610,7 +610,7 @@ TEST(ReadFacadeTest, AdvisoryLedgerAdmissionDropsWhileRequiredAdmissionFails) {
 
 TEST(ReadFacadeTest, DestroyedRoundDrainsAndReleasesUnadoptedPins) {
   for (bool unwind : {false, true}) {
-    auto gate = std::make_shared<GatedReadSource>(source());
+    auto gate = std::make_shared<GatedReadSource>(testSource());
     Cached h(gate);
     ReadScope scope(ReadRole::PERSISTENT, h.pins);
     auto finished = std::async(std::launch::async, [&] {
@@ -709,7 +709,7 @@ TEST(ReadFacadeTest, GatedDirectDelegateAndVerifiedOpenBecomeReferenceImages) {
 } // namespace
 
 TEST(ReadFacadeTest, CachedRowAdviceSurvivesItsBatchWithoutPinning) {
-  auto gate = std::make_shared<GatedReadSource>(source());
+  auto gate = std::make_shared<GatedReadSource>(testSource());
   Cached h(gate);
   Drain drain{gate};
   {
@@ -775,7 +775,7 @@ TEST(ReadFacadeTest, RequestPeakSurvivesConcurrentRoundReleasesAcrossEngines) {
   std::array<std::shared_ptr<InputFile>, workers> files;
   for (auto& file : files) {
     auto allocations = std::make_shared<Allocations>();
-    file = std::make_shared<InputFile>(productionCore(allocations), source(2 * CHUNK), allocations);
+    file = std::make_shared<InputFile>(productionCore(allocations), testSource(2 * CHUNK), allocations);
     ReadScope warm(ReadRole::OPERATION, {});
     warm.pin(ReadPart::wholeFile(*file, PartKind::DOCS).whole());
   }
@@ -815,7 +815,7 @@ TEST(ReadFacadeTest, ConcurrentFirstPinsWaitForOneInitializerAndRetryAfterFailur
     auto allocations = std::make_shared<Allocations>();
     auto core = productionCore(allocations);
     auto observed = std::make_shared<CountedCore>(core, true);
-    InputFile file(observed, source(), allocations);
+    InputFile file(observed, testSource(), allocations);
     auto part = ReadPart::wholeFile(file, PartKind::DOCS);
     { ReadScope warm(ReadRole::OPERATION, {}); warm.pin(part.whole()); }
     auto pins = std::make_shared<Pins>();

@@ -1002,6 +1002,51 @@ TEST_P(RetrievalBatchTest, StoredFallbackAndFittedRepair) {
   }
 }
 
+TEST_P(RetrievalBatchTest, SourceProjectionFromMixedStoredSegments) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  SchemaBuilder schema;
+  schema.storedResource(Postings::SOURCE_RESOURCE);
+  auto& label = schema.field("label");
+  label.type = api::FieldDef::FieldClass::STRING;
+  label.column = true;
+  label.stored = true;
+  label.long_terms = api::FieldDef::LongTerms::TRUNCATE;
+  schema.set(helper.collection());
+  const std::string longLabel(300, 'x');
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "label", longLabel + "1"), UpdateMessage::COMMIT).success);
+  SchemaBuilder copyPolicy;
+  copyPolicy.storedResource(Postings::STORED_DEFAULT_RESOURCE).stored_copy = false;
+  copyPolicy.set(helper.collection());
+  ASSERT_TRUE(helper.index(flatdoc("id", "b", "label", longLabel + "2"), UpdateMessage::COMMIT).success);
+  auto expected = rows({flatdoc("label", longLabel + "1"), flatdoc("label", longLabel + "2")});
+  auto query = [&](std::shared_ptr<IndexReader> reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = std::move(reader);
+    req->topDocs().allQuery().fields({"label"}).limit(2);
+    req->execute(-2);
+    EXPECT_OK(req);
+    EXPECT_EQ(expected, rows(req->getAllDocs()));
+  };
+  auto check = [&] {
+    auto directory = sourceDirectory(writer);
+    auto snapshot = reopenSnapshot(*writer);
+    query(std::make_shared<IndexReader>(*directory, snapshot));
+    StrictDirectory cached(directory, cache(), StrictWholeFiles::COUNT);
+    auto reader = std::make_shared<IndexReader>(cached, snapshot);
+    ASSERT_TRUE(reader->hasCachedBaseImages());
+    query(reader);
+    query(reader);
+  };
+  check();
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  ASSERT_EQ(1u, helper.durableSegmentCount());
+  check();
+}
+
 TEST_P(RetrievalBatchTest, MixedFanoutRepairsTwoStoredGroupsWithPartialResidency) {
   CollectionHelper helper;
   helper.getIndexWriter()->setMergeFactor(100);

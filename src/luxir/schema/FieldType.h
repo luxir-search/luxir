@@ -170,6 +170,8 @@ public:
   // with this name (default: Postings::STORED_DEFAULT_RESOURCE).  Shared by
   // TEXT, STRING, and ID.  Ignored by field types that don't support STORED.
   std::string storedResource_ = std::string(Postings::STORED_DEFAULT_RESOURCE);
+  // Keep a stored copy even when the document's source holds the value.
+  bool storedCopy_ = true;
 
   // constructor
   FieldType(std::string_view name, FieldType::Type type, int flags, bool rawTextTerms = false) :

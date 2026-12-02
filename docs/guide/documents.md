@@ -276,11 +276,88 @@ Column retrieval follows each representation's
 [multi-valued mode](schema.md#multi-valued-modes). Stored-source retrieval
 keeps source order and repeats independently of that mode.
 
-### Multi-valued text and phrases
+### Keeping documents as submitted (`_source_`)
 
-A multi-valued text field analyzes each input value separately and inserts a
-position gap of `100` between values, so a phrase does not cross values
-unless its slop reaches that gap.
+Typed fields normalize what they index, so a collection cannot always give back
+what was sent. Declare the `_source_` stored resource to keep each document
+exactly as it was submitted (key order, duplicate keys, number spelling; only
+whitespace outside strings is dropped):
+
+```
+POST /collections/_create
+{"name": "articles", "schema": {"stored_resources": {"_source_": {}}}}
+```
+
+It is off by default and experimental. `--indexing.source-default` declares it
+in every new collection whose schema does not (`"_source_": {"enabled": false}`
+opts a collection out); the entry is stored in the collection's schema, so
+changing the flag never alters an existing collection. Enabling it applies to
+documents indexed afterwards. **Disabling it (`"enabled": false`) deletes the
+sources already stored as merges run, and enabling it again does not bring them
+back.** The settings are listed under
+[Schema](schema.md#the-_source_-resource-experimental).
+
+Request `"fields": ["_source_"]` to get a document back as raw JSON. The
+`_source` alias also works. The response uses the spelling requested; if both
+are listed, the first wins. Select the field explicitly. Column output shows
+`null` for a hit whose source is missing. Row output omits the key.
+
+Use `?format=docs&source=true` with either field spelling for NDJSON export.
+The export emits each hit's stored body and fails if any hit has no readable
+source. Bodies that NDJSON ingestion would interpret as controls are wrapped in
+an inline `_update_` document list.
+
+```
+POST /collections/articles/_search?format=docs&source=true
+{"query": {"all": true}, "fields": ["_source_"], "limit": -1}
+```
+
+Export returns captured bodies. To recreate the index, restore the schema and
+apply the original ingest options where needed. For example, a field mapping
+may be needed to reindex the original names. Filtered paths are unavailable
+from the export. Each hit with a duplicate ID appears in the output.
+Re-ingest may coalesce rows with the same ID, including with `allow_dups: true`.
+
+#### Keeping only part of the source
+
+`_source_.includes` keeps only the listed paths of each document's source;
+`_source_.excludes` keeps everything but them. Set at most one. The document is
+still indexed in full: only the stored copy loses the paths. A narrowed record
+is marked as filtered in the source file, so a tool reading it can tell that it
+is not the whole document.
+
+```
+POST /collections/_create
+{"name": "users", "schema": {"stored_resources": {"_source_": {"excludes": ["password_s", "profile.ssn_s"]}}}}
+```
+
+A path joins object keys with `.` (`profile.ssn_s`) and names the keys as
+submitted, before `field_map`. Arrays add no step: `items.price_d` reaches the
+objects inside `items`. `*` matches any run of characters, dots included
+(`*_secret`, `profile.*`). A matching path keeps (includes) or drops (excludes)
+its whole value; with includes, an object or array left with nothing is dropped
+too.
+
+One update request can override the collection's lists for its own documents,
+in the body (`"source_includes": [...]` or `"source_excludes": [...]`) or the
+URL (`?source_includes=id,title_t`, comma separated, repeatable), or an NDJSON
+`_update_` group (which wins over the URL). Setting either replaces both of the collection's
+lists. A collection that does not store sources ignores them.
+
+#### Stored fields and the source
+
+Stored fields keep their physical copies by default. Set `"stored_copy": false`
+on an inline [stored resource](schema.md#stored-resources) or on a stored
+root TEXT or STRING field to read its value from the document source when it
+can supply the original value. The field's explicit or inherited setting
+takes precedence over the resource default. Documents indexed with
+`field_map` or a source filter keep their physical copies.
+
+The same field selector works either way. `"stored": false` still disables
+stored-field retrieval, and the field can still be present in the original
+document. When a merge drops source after capture is disabled, it writes any
+source-backed values into stored fields first.
+
 
 ## Limits
 

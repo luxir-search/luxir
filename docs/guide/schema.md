@@ -423,6 +423,7 @@ publication advances the schema generation.
 | `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for non-`text` types |
 | `multi` | `false`, `true`, `"set"`, or `"array"`; see [Multi-valued modes](#multi-valued-modes) |
 | `stored` | keep canonical source text for TEXT/STRING/ID retrieval, before analysis/normalization; default on for `text` only; ignored for numerics |
+| `stored_copy` | with `_source_` enabled, `false` permits a stored root TEXT/STRING field to be served from its document source. Inherits from a parent when set there, then from the selected stored resource |
 | `stored_resource` | stored-field group for TEXT/STRING/ID; empty or absent inherits, falling back to `_stored_`; see [Stored resources](#stored-resources) |
 | `analyzer` | `text` only: `{"char_filters": [...], "tokenizer": <component>, "filters": [...]}`, or the name of a registered analyzer such as `"english"`; see [Text analysis](#text-analysis) |
 | `normalizer` | `string` only: a list of filter components applied to each whole value, with no tokenizer; see [STRING normalization and length](#string-normalization-and-length) |
@@ -525,6 +526,7 @@ POST /collections/logs/_schema
 | `max_docs_per_chunk` | most documents per chunk, 1 to 65536; default 128, or 1024 with `zstd` |
 | `zstd_dictionary` | `zstd` only: enable one dictionary per resource, shared by its segments; trained by a merge |
 | `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536. Requires `zstd_dictionary` |
+| `stored_copy` | default for fields assigned to this resource, including `_stored_`. Defaults to `true` |
 
 Larger chunks compress better, but returning one stored document decompresses
 its whole chunk. Chunks are compressed as documents are indexed, so the codec
@@ -561,6 +563,53 @@ There is no automatic retraining. Changing `zstd_dictionary`,
 `zstd_dictionary_bytes` or the codec clears the current dictionary so a later
 merge can train another. After a restart, the dictionary from the largest
 live segment carrying one is used.
+
+### The `_source_` resource (experimental)
+
+The reserved stored resource `_source_` keeps every document exactly as
+submitted, in files apart from the index (the `separated` layout); see
+[Documents](documents.md#keeping-documents-as-submitted-_source_). Declaring it
+turns the store on for documents indexed from then on. No field may name it as
+its `stored_resource`, and only `_source_` may use the separated layout in this
+release. Every key is optional.
+
+```json
+"stored_resources": {
+  "_source_": {"codec": "zstd", "excludes": ["password_s"]}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `false` keeps the entry but stops storing sources for new documents. **It also deletes existing sources: the next merge of a segment drops that segment's sources and their files for good, and switching the store on again does not bring them back.** Absent means `true` |
+| `layout` | `separated`, the only layout `_source_` takes (absent selects it) |
+| `codec` | `zstd` (default) or `lz4` |
+| `zstd_level` | `zstd` only: 1 to 22; default 3 |
+| `chunk_size_bytes` | target uncompressed bytes per block, 1024 to 4194304; default 16384. One document larger than this gets a block of its own |
+| `max_docs_per_chunk` | most documents per block, 1 to 65536; absent lets the bytes alone close a block |
+| `min_live_ratio` | a merge keeps referencing a source file while at least this fraction of its documents is live, and rewrites the live ones otherwise; above 0 up to 1, default 0.5 |
+| `min_file_bytes` | a merge also rewrites a source file smaller than this so small files fold together; default 4194304 |
+| `max_files` | a merged segment references at most this many source files plus the one it writes (more only when a file it would rewrite cannot be read and is kept as it is); files holding less than `1/max_files` of its live source bytes are rewritten together; default 32 |
+| `includes` | keep only these paths of each document's source; see [Documents](documents.md#keeping-only-part-of-the-source) |
+| `excludes` | keep all but these paths; at most one of `includes` and `excludes` |
+| `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding enough source and used by every file written after it; default `true` |
+| `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536 |
+
+Inline stored resources keep physical copies by default. Set `"stored_copy": false`
+on an inline resource or field to let a stored root TEXT or STRING field use
+the original document when it contains the indexed value. Filtered and mapped
+documents keep their physical copies. Dedicated resources can group fields
+that are frequently fetched together. For example, put the title and author
+in `_summary_` with its default policy, and let the article body use the source
+via `"stored_copy": false` in `_stored_`. Turning `_source_` off moves
+source-backed values into stored fields as merges drop the sources.
+
+`mode=set` adds or
+replaces the entry like any other resource. `mode=replace_all` keeps the current
+`_source_` entry unless the replacement names it, because dropping it would make
+the next merges discard every stored source; turn the store off explicitly with
+`"_source_": {"enabled": false}`. The store is experimental: the file format is
+meant to freeze, but carries no compatibility promise yet.
 
 ### Merge policy
 
@@ -810,7 +859,7 @@ Physical names are limited to 127 bytes. With variants, a template's maximum
 instance name length is `127 - 2 - longest label length`. The `__self`
 selector is not a physical name and does not consume that budget.
 
-`multi`, `stored`, and `stored_resource` belong to the logical field. A variant
+`multi`, `stored`, `stored_copy`, and `stored_resource` belong to the logical field. A variant
 may not set them or declare nested `variants` or `defaults`. There is one stored
 source on the primary when storage is enabled. Neither `id` nor `_version_`
 may have variants, including inherited ones, and a variant cannot have type `id`.

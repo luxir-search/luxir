@@ -24,6 +24,7 @@
 #include "luxir/reader/PosEnum.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/reader/PointsReader.h"
+#include "luxir/reader/SourceReader.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/StrColReader.h"
 #include "luxir/reader/OrdColReader.h"
@@ -617,7 +618,18 @@ public:
     return deleted ? -1 : docId;
   }
 
+  // The mapping mapDocId applies to input `sourceOrd`: its remap table (empty
+  // when every doc survives in order) and its base in the merged segment.
+  std::pair<std::span<const int32_t>, int32_t> docMapping(size_t sourceOrd) const {
+    return {root.segs[sourceOrd].remap, root.segs[sourceOrd].base};
+  }
 
+
+
+  // Set when the merge drops the inputs' _source_ (the store is off): their
+  // source readers by input ordinal, null for an input without one. Values of
+  // source-backed stored fields are written out of them into stored fields.
+  std::function<std::unique_ptr<SourceReader>(size_t)> openDroppedSource;
 
   SegmentMerger(std::span<const std::shared_ptr<SegmentCore>> cores, std::span<LiveDocs*> liveDocs,
                 PostingsWriter& postingsWriter, IndexRamBudget& ramBudget,
@@ -2165,8 +2177,19 @@ private:
                               storedDictionary(space, resourceName, format, fieldInfos, bootstrap));
     std::vector<int64_t> srcChunkFirstDocs, srcChunkOffsets;
 
+    // Dropping the inputs' sources: source-backed values move into stored fields.
+    const bool dropSource = space.ordinal == SpaceOrdinal::ROOT && (bool)openDroppedSource;
+    auto sourceBackedNames = [](const StoredFieldsMetadata& metadata) {
+      std::vector<std::string_view> names;
+      auto all = metadata.fieldNames();
+      for (size_t i = 0; i < all.size(); i++) {
+        if (metadata.sourceBacked(i)) names.push_back(std::string_view(all[i]));
+      }
+      return names;
+    };
     auto copyable = [&](Segment& seg, const field_parts::Stored& part) {
       if (seg.hasDeletes() || StoredFieldsWriter::tooDirty(part.numChunks, part.numDirtyChunks)) return false;
+      if (dropSource && part.sourceBacked) return false;
       auto slice = part.dictionary();
       auto dictionary = slice ? std::string_view(reads.scope.pin(seg.postingsReader->core().part(slice, PartKind::STORED).whole())) : std::string_view();
       return writer.canCopyChunks(part.format(), dictionary);
@@ -2190,6 +2213,15 @@ private:
       const auto* fieldInfo = fieldInfos[seg.ord];
       if (!fieldInfo) continue;  // segment had no stored-fields; writer pads automatically
       const auto& metadata = *seg.postingsReader->openStoredMetadata(*fieldInfo);
+      // Values the docs' sources hold stay there unless the merge drops the sources.
+      const auto& part = *fieldInfo->stored();
+      std::vector<std::string_view> backed;
+      if (part.sourceBacked) {
+        backed = sourceBackedNames(metadata);
+        if (!dropSource) {
+          for (auto name : backed) writer.markSourceBacked(name);
+        }
+      }
 
       // Verbatim chunk copy: with no deletions every local doc maps to
       // base + localId, and compressed chunk bodies are position-independent,
@@ -2201,7 +2233,7 @@ private:
       // ours; deletions, another layout or dictionary, too many dirty chunks or
       // a table mismatch fall back to the doc-by-doc re-add below, which packs
       // these docs with adjacent re-added sources.
-      bool copy = copyable(seg, *fieldInfo->stored())
+      bool copy = copyable(seg, part)
           && writer.adoptFieldTable(metadata.fieldNames());
       using Access = StoredFieldsReader::Access;
       StoredFieldsReader reader(*seg.postingsReader, *fieldInfo, copy ? Access::COPY_CHUNKS : Access::DECOMPRESS);
@@ -2218,12 +2250,15 @@ private:
         continue;
       }
 
+      if (dropSource && part.sourceBacked) {
+        materializeStoredFields(seg, reader, writer, backed);
+        continue;
+      }
       int32_t maxDocIn = seg.postingsReader->maxDoc();
       for (int32_t localId = 0; localId < maxDocIn; localId++) {
         auto [mappedDoc, isDeleted] = seg.remapDocId(localId);
         if (isDeleted) continue;
-        reader.readDoc(localId,
-            [&](std::string_view name, std::span<const std::string_view> values) {
+        reader.readDoc(localId, [&](std::string_view name, std::span<const std::string_view> values) {
           if (values.size() == 1) {
             writer.addValue(mappedDoc, name, values[0]);
           } else {
@@ -2235,6 +2270,44 @@ private:
 
     if (auto stored = writer.finish(space.maxDoc)) {
       postingsWriter.addStoredField(space.ordinal, resourceName, space.maxDoc, *stored);
+    }
+  }
+
+  void materializeStoredFields(const Segment& seg, StoredFieldsReader& reader, StoredFieldsWriter& writer,
+                               std::span<const std::string_view> backed) {
+    std::unique_ptr<SourceReader> source;
+    SourceReader::Cursor cursor;
+    SourceReader::Fields fields;
+    source::Record record;
+    std::vector<bool> found(backed.size());
+    bool openedSource = false;
+    int32_t maxDocIn = seg.postingsReader->maxDoc();
+    for (int32_t localId = 0; localId < maxDocIn; localId++) {
+      auto [mappedDoc, isDeleted] = seg.remapDocId(localId);
+      if (isDeleted) continue;
+      std::fill(found.begin(), found.end(), false);
+      reader.readDoc(localId, [&](std::string_view name, std::span<const std::string_view> values) {
+        for (size_t i = 0; i < backed.size(); i++) found[i] = found[i] || backed[i] == name;
+        writer.addValues(mappedDoc, name, values);
+      });
+      if (std::ranges::all_of(found, [](bool value) { return value; })) continue;
+      if (!openedSource) {
+        source = openDroppedSource(seg.ord);
+        openedSource = true;
+      }
+      if (!source) continue;
+      auto status = source->fetch(localId, cursor, record);
+      if (status == SourceReader::Status::UNREADABLE) {
+        throw std::runtime_error(std::format("stored fields of doc {} may live in unreadable source {}",
+                                             localId, source->name()));
+      }
+      if (status != SourceReader::Status::OK || !fields.parse(record)) continue;
+      for (size_t i = 0; i < backed.size(); i++) {
+        if (found[i]) continue;
+        fields.values(backed[i], [&](std::span<const std::string_view> values) {
+          writer.addValues(mappedDoc, backed[i], values);
+        });
+      }
     }
   }
 

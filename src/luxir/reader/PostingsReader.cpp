@@ -33,6 +33,18 @@ StoredFieldsMetadata::StoredFieldsMetadata(std::shared_ptr<InputFile> file, cons
     if (term.isNull()) invalid("stored fields: truncated member name");
     names.push_back(term);
   }
+  if (stored.sourceBacked) {
+    auto numBacked = input.tryVint();
+    if (!numBacked) invalid(numBacked.error());
+    if (*numBacked == 0 || *numBacked > names.size()) invalid("stored fields: invalid source-backed field count");
+    backed.assign(names.size(), false);
+    for (uint64_t i = 0; i < *numBacked; i++) {
+      auto id = input.tryVint();
+      if (!id) invalid(id.error());
+      if (*id >= names.size() || backed[*id]) invalid("stored fields: invalid source-backed field id");
+      backed[*id] = true;
+    }
+  }
   if (input.left() != 0) invalid("stored fields: trailing name bytes");
 }
 
