@@ -790,7 +790,10 @@ order. Each hit has its document address, current score, first-phase score and
 zero-based first-phase rank. Return one finite score per input hit using
 `completion(result, {})`. With an empty `result.order`, the runner sorts by
 score descending, breaking ties on first-phase rank. An optional full
-permutation of input positions specifies a listwise order instead. A stage
+permutation of input positions specifies a listwise order instead. Declare all
+plugin output names in `columnNames()`; names must be unique across stages and
+score columns. Declared columns remain selectable when a stage is skipped or
+returns no values. Undeclared result columns are rejected. A stage
 cannot insert or remove documents. Extra columns have owning names and a value
 callback indexed by the stage's input position; the runner keeps that mapping
 correct through subsequent stages and paging. Allocate strings and arrays in

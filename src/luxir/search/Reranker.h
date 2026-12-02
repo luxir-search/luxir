@@ -37,6 +37,8 @@ class Reranker {
 public:
   using Completion = std::function<void(RerankResult, std::exception_ptr)>;
   virtual ~Reranker() = default;
+  // Fixed output names, borrowed only while the maker result is validated.
+  virtual std::span<const std::string_view> columnNames() const { return {}; }
   // Same logical/binding phases as decorators. Called once before execution.
   virtual void declareReads(ReadDeclarer& reads) const;
   virtual void bind(std::span<const HitDecorator::QuerySource> sources) { unused(sources); }
@@ -57,6 +59,7 @@ struct RerankPlan {
   int32_t timeoutMs;
   bool skip;
   std::string scoreColumn;
+  std::vector<std::string> columns;
 };
 class RerankerRegistry {
 public:

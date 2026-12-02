@@ -12,12 +12,16 @@ class ExampleReranker : public luxir::Reranker {
 public:
   std::string mode;
   bool bound = false;
+  std::span<const std::string_view> columnNames() const override {
+    static constexpr std::string_view names[] = {"feature"};
+    return mode == "column" || mode == "throw_column" ? std::span<const std::string_view>(names) : std::span<const std::string_view>{};
+  }
   void declareReads(luxir::ReadDeclarer&) const override {}
   void bind(std::span<const luxir::HitDecorator::QuerySource>) override { bound = true; }
   void start(std::span<const luxir::RerankHit> hits, std::stop_token,
              Completion done) const override {
     if (!bound) throw std::logic_error("reranker was not bound");
-    if (mode == "throw") throw luxir::RequestError("example failure");
+    if (mode == "throw" || mode == "throw_column") throw luxir::RequestError("example failure");
     if (mode == "never") return;
     if (mode == "late") {
       std::lock_guard lock(lateMutex);

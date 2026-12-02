@@ -19,7 +19,7 @@ void RerankerRegistry::add(std::string name, Maker maker) {
 std::vector<RerankPlan> RerankerRegistry::make(std::span<const api::RerankStage> specs, DecoratorContext& context) const {
   if (specs.size() > 16) throw RequestError("rerank supports at most 16 stages");
   std::vector<RerankPlan> result;
-  std::set<std::string_view> columns;
+  std::set<std::string, std::less<>> columns;
   for (const auto& spec : specs) {
     auto found = makers.find(spec.name);
     if (found == makers.end()) throw RequestError("unknown reranker '" + std::string(spec.name) + "'");
@@ -29,13 +29,19 @@ std::vector<RerankPlan> RerankerRegistry::make(std::span<const api::RerankStage>
     if (!spec.on_error.empty() && spec.on_error != "fail" && spec.on_error != "skip")
       throw RequestError("rerank.on_error must be fail or skip");
     if (!spec.score_column.empty() && (spec.score_column == "_score_" || spec.score_column == "_version_"
-        || !columns.insert(spec.score_column).second)) throw RequestError("invalid or duplicate rerank score_column");
+        || !columns.insert(std::string(spec.score_column)).second)) throw RequestError("invalid or duplicate rerank score_column");
     ParamReader params("rerank '" + std::string(spec.name) + "'", spec.params);
     auto scorer = found->second(context, params);
     params.rejectUnknown();
     if (!scorer) throw std::logic_error("reranker maker returned null");
+    std::vector<std::string> declared;
+    for (auto name : scorer->columnNames()) {
+      if (name.empty() || name == "_score_" || name == "_version_" || !columns.insert(std::string(name)).second)
+        throw RequestError("invalid or duplicate rerank column");
+      declared.emplace_back(name);
+    }
     result.push_back({std::move(scorer), std::string(spec.name), window, timeout,
-                      spec.on_error == "skip", std::string(spec.score_column)});
+                      spec.on_error == "skip", std::string(spec.score_column), std::move(declared)});
   }
   return result;
 }
@@ -48,7 +54,16 @@ RerankedList::~RerankedList() = default;
 void RerankedList::run(SearchRequest& req, std::span<const RerankPlan> stages) {
   for (const auto& stage : stages) {
     size_t n = std::min(hits.size(), (size_t)stage.window);
-    if (n == 0) continue;
+    auto missingColumns = [&] {
+      auto add = [&](std::string_view name) {
+        std::string_view owned;
+        { std::lock_guard lock(req.mutex); owned = api::build::arenaStr(req.requestPool, name); }
+        columns.push_back({owned, [](int64_t, api::Val&, std::pmr::memory_resource&) {}});
+      };
+      for (const auto& name : stage.columns) add(name);
+      if (!stage.scoreColumn.empty()) add(stage.scoreColumn);
+    };
+    if (n == 0) { missingColumns(); continue; }
     // Only this independent state is captured by completion. No reader,
     // calculator, memory tracker or arena may survive via a late callback.
     struct Pending {
@@ -117,6 +132,14 @@ void RerankedList::run(SearchRequest& req, std::span<const RerankPlan> stages) {
         }
         order.assign(result.order.begin(), result.order.end());
       }
+      for (const auto& column : result.columns) {
+        if (std::ranges::find(stage.columns, column.name) == stage.columns.end())
+          throw RequestError("reranker returned an undeclared column");
+      }
+      for (const auto& name : stage.columns) {
+        if (std::ranges::none_of(result.columns, [&](const auto& column) { return column.name == name; }))
+          result.columns.push_back({name, [](size_t, api::Val&, std::pmr::memory_resource&) {}});
+      }
       if (!stage.scoreColumn.empty()) {
         auto scores = std::make_shared<std::pmr::vector<float>>(&resource);
         scores->assign(result.scores.begin(), result.scores.end());
@@ -154,6 +177,7 @@ void RerankedList::run(SearchRequest& req, std::span<const RerankPlan> stages) {
       std::copy(head.begin(), head.end(), hits.begin());
     } catch (const std::exception& e) {
       if (!stage.skip || stop.stop_requested() || oneapi::tbb::is_current_task_group_canceling()) throw;
+      missingColumns();
       req.warnOnce("rerank_skipped", "rerank '" + stage.name + "': " + e.what());
     }
   }

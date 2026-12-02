@@ -230,3 +230,16 @@ TEST_F(RerankerTest, pausedEmissionRetainsRankingAndColumns) {
   EXPECT_EQ(2.0f, std::get<float>(*find(docs[0], "stage")));
   EXPECT_EQ(nullptr, find(docs[3], "stage"));
 }
+
+TEST_F(RerankerTest, skippedColumnsRemainSelectable) {
+  for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS, api::DocFormat::ADAPTIVE}) {
+    auto req = search(R"({"fields":["id","stage","feature"],"limit":4,"rerank":[
+      {"name":"example_rank","score_column":"stage","on_error":"skip","params":{"mode":"throw_column"}}]})", format);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "c", "d"}), ids(req));
+    for (const auto& doc : req->getAllDocs()) {
+      EXPECT_EQ(nullptr, find(doc, "stage"));
+      EXPECT_EQ(nullptr, find(doc, "feature"));
+    }
+  }
+}
