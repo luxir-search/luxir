@@ -5,6 +5,7 @@
 #include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/index/OrdColWriter.h"
 #include "luxir/reader/DocsEnum.h"
+#include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/store/FSDirectory.h"
@@ -1025,8 +1026,13 @@ BaselineExtents baselineExtents(IndexReader& reader, const BaselineCell& cell, s
         }
         result.directoryBytes += stored.firstDocs.bytes + stored.chunkOffsets.bytes;
       } else {
-        uint64_t width = OrdColumnFormat::width(id.indexedTotals().numTerms);
-        result.landings.push_back({"hit_ordinals", values.location.offset(), (pageHits * width + 7) / 8});
+        uint64_t width = std::bit_width((uint64_t)id.indexedTotals().numTerms);
+        // Enumerate the required packed bytes independently of the reader.
+        for (int doc : storedHits(cell, seg.maxDoc())) {
+          uint64_t first = doc * width / 8;
+          uint64_t end = ((doc + 1) * width + 7) / 8;
+          result.landings.push_back({"hit_ordinals", values.location.offset() + first, end - first});
+        }
       }
     }
     ++index;
@@ -1390,6 +1396,9 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   if (constrained) {
     options.capacityBytes = footprint.cap;
     // Allow an exact replay at the parent's cap, including its measured cache overhead.
+    if (ids && !env("LUXIR_BENCH_ID_CAP").empty()) {
+      options.capacityBytes = envNumber("LUXIR_BENCH_ID_CAP", "");
+    }
     if (cell.stored && !env("LUXIR_BENCH_STORED_CAP").empty()) {
       options.capacityBytes = envNumber("LUXIR_BENCH_STORED_CAP", "");
     }
@@ -1444,6 +1453,151 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   state.counters["parity"] = med.error.empty();
 }
 
+// Count source-backed rounds from the start of retrieval, after ranking.
+void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat format, bool residual, bool sparse) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(segments + 2);
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(format);
+  {
+    auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+    SplitMix64 rng(73);
+    int count = large ? 12288 : 2048;
+    for (int seg = 0; seg < segments; ++seg) {
+      std::vector<Doc> docs;
+      int first = large ? 4601 : 901;
+      for (int doc = 0; doc < count; ++doc) {
+        int key = residual && doc % 4 < 2 ? doc ^ 1 : doc;
+        auto value = std::format("{:02}-{:05}", seg, key);
+        if (large) {
+          for (int j = 0; j < 4; ++j) std::format_to(std::back_inserter(value), "{:016x}", rng());
+        }
+        // Two hits per segment, one missing in the sparse case.
+        bool hit = doc == first || doc == first + 1;
+        auto row = flatdoc("id", value, "body_w", hit ? "needle" : "filler", "tail_i", (int64_t)rng());
+        if (sparse && doc % 4 != 2) row.emplace_back("label_s", value);
+        docs.push_back(std::move(row));
+      }
+      require(helper.indexAll(docs, UpdateMessage::COMMIT).success, "ordinal page indexing failed");
+    }
+  }
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto source = std::shared_ptr<Directory>(writer, &writer->dir);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  const char* name = sparse ? "label_s" : "id";
+  using Ask = std::tuple<std::string, PartKind, uint64_t, uint64_t>;
+  std::set<Ask> oracle;
+  for (auto& seg : direct->segments()) {
+    TestReadScope scope;
+    auto& reader = seg.postingsReader();
+    auto& field = *reader.fieldInfo(name);
+    auto& column = *field.ordColumn();
+    require(column.indexing == field_parts::OrdIndexing::DOC_ID && (field.docsWithField != seg.maxDoc()) == sparse,
+            "wrong ordinal indexing");
+    require((column.mode == field_parts::OrdMode::DIRECT) == (format == OrdFormat::DIRECT), "wrong ordinal codec");
+    require(format == OrdFormat::DIRECT || (column.valuesBytes != 0) == residual, "wrong residual layout");
+    auto blocks = field.terms()->dictionaryBlocks();
+    auto offsets = field.termBlockOffsets();
+    require((blocks.bytes + offsets.bytes > 65536) == large && offsets.bytes <= 8192, "wrong dictionary size");
+    auto add = [&](PartKind kind, field_parts::Slice slice) {
+      if (!slice.bytes) return;
+      oracle.emplace(Postings::getIndexFileName(reader.core().segmentName(), slice.location.filenum()),
+                     kind, slice.location.offset(), slice.bytes);
+    };
+    add(PartKind::TERM_OFFSETS, offsets);
+    if (!large) add(PartKind::TERM_BLOCKS, blocks);
+    MemPool pool;
+    TermsEnum terms(pool, reader, field);
+    OrdColReader ords(reader, field);
+    int first = large ? 4601 : 901;
+    for (int doc : {first, first + 1}) {
+      auto values = column.values();
+      uint64_t index = doc, width = std::bit_width((uint64_t)field.indexedTotals().numTerms), base = 0;
+      if (format == OrdFormat::PREDICTED) {
+        auto record = field.ordBlockMetadata(seg.maxDoc()).subSlice(doc / 4096 * 32, 32);
+        add(PartKind::COLUMN_INDEX, record);
+        OrdColumnFormat::PredictedBlockInfo info;
+        memcpy(&info, reader.core().slice(record, PartKind::COLUMN_INDEX).data(), sizeof(info));
+        base = info.payloadOffset;
+        width = info.bits;
+        index %= 4096;
+      }
+      if (width) {
+        uint64_t start = index * width / 8;
+        uint64_t end = ((index + 1) * width + 7) / 8;
+        add(PartKind::COLUMN, values.subSlice(base + start, end - start));
+      }
+      int ord = ords.ordAt(doc);
+      if (large && ord) add(PartKind::TERM_BLOCKS, terms.blockPart(terms.blockForOrd(ord - 1).ordinal).slice);
+    }
+  }
+  auto run = [&](const auto& reader, bool project) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs("q").matchQuery(body, "needle").withStats().fields({project ? name : "_score_"}).limit(2 * segments)
+        .documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    require(req->ok(), req->errorMsg());
+    require(req->getMatchCount("q") == 2 * segments, "wrong hit count");
+    return req;
+  };
+  auto expected = run(direct, true);
+  uint64_t waits = 0, bytes = 0;
+  ReadDelay delay;
+  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
+  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  for (auto _ : state) {
+    auto counted = std::make_shared<MeasuredDirectory>(source, snapshot.files, delay);
+    cache::CacheOptions options;
+    options.capacityBytes = 128ULL << 20;
+    options.chunkBytes = envNumber("LUXIR_BENCH_ID_CHUNK", "4096");
+    options.reclaimReserveBytes = 0;
+    auto storage = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
+    auto core = std::make_shared<RoundCountingCore>(storage->engine(), counted->dispatch);
+    auto trace = std::make_shared<LogicalTrace>();
+    TracedCacheDirectory directory(counted, trace, core, storage->memory());
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    run(cached, false);
+    auto before = counted->mark();
+    core->sourceRounds = 0;
+    trace->clear();
+    auto start = std::chrono::steady_clock::now();
+    auto actual = run(cached, true);
+    state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    auto values = [&](const LocalReq& req) {
+      return std::get<api::ColStr>(req.docList("q")->columns.at(name).kind).v;
+    };
+    require(std::ranges::equal(values(*actual), values(*expected)), "ordinal page differs from direct");
+    std::set<Ask> asks;
+    for (const auto& [file, extent, kind] : trace->entries()) {
+      if (kind == PartKind::COLUMN || kind == PartKind::COLUMN_INDEX ||
+          kind == PartKind::TERM_OFFSETS || kind == PartKind::TERM_BLOCKS) {
+        asks.emplace(file, kind, extent.offset(), extent.length());
+      }
+    }
+    // Scoring can still touch its resident dictionary. Compare only files/ranges
+    // belonging to the projection through the independent oracle in the trace.
+    if (env("LUXIR_BENCH_COLD_TRACE") == "1") {
+      auto log = [](const char* label, const auto& ranges) {
+        for (const auto& [file, kind, start, bytes] : ranges) {
+          std::fprintf(stderr, "ordinal_%s %s %s %llu %llu\n", label, file.c_str(), logicalKindNames[(size_t)kind],
+                       (unsigned long long)start, (unsigned long long)bytes);
+        }
+      };
+      log("need", oracle);
+      log("ask", asks);
+    }
+    waits += core->sourceRounds;
+    uint64_t fetched = 0;
+    for (const auto& [file, mark] : counted->mark()) fetched += mark.bytes - before.at(file).bytes;
+    bytes += fetched;
+  }
+  state.counters["waits"] = (double)waits / state.iterations();
+  state.counters["bytes"] = (double)bytes / state.iterations();
+}
+
 void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids,
                     OrdFormat idFormat = OrdFormat::AUTO) {
   try {
@@ -1480,6 +1634,23 @@ const bool registered = [] {
                                  format == OrdFormat::DIRECT ? "direct" : "predicted");
         benchmark::RegisterBenchmark(label, [name, n, ids, format](benchmark::State& state) {
           BM_ColdRequest(state, Shape::TERM, name, n, false, ids, format);
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+  }
+  for (int n : {1, 10}) {
+    for (bool large : {false, true}) {
+      for (auto shape : {0, 1, 2, 3}) {
+        auto name = std::array{"direct", "predicted_zero", "predicted_residual", "sparse_docid"}[shape];
+        auto label = std::format("BM_OrdinalPage/{}/segments:{}/dict:{}", name, n, large ? "large" : "small");
+        benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+          try {
+            ordinalPage(state, n, large, shape == 1 || shape == 2 ? OrdFormat::PREDICTED : OrdFormat::DIRECT,
+                        shape == 2, shape == 3);
+          } catch (const std::exception& error) {
+            state.SkipWithError(error.what());
+            if (unit_tests) ADD_FAILURE() << name << ": " << error.what();
+          }
         })->UseManualTime()->Unit(benchmark::kMillisecond);
       }
     }

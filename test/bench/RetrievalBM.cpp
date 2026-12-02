@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "bench/luxir_bench.h"
+#include "luxir/index/OrdColWriter.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/util/random.h"
 #include "test/BenchmarkReadIndex.h"
@@ -194,7 +195,7 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
 
-static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false) {
+static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false) {
   CollectionHelper helper("retrieval_scattered");
   helper.clear();
   std::vector<Doc> docs;
@@ -213,10 +214,20 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
     if (hit) expected.push_back(id);
     docs.push_back(flatdoc("id", id, "body_w", hit ? "needle" : "filler"));
   }
-  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  {
+    using Settings = OrdColWriterSettings;
+    auto previous = Settings::setFormatOverrideForTests(
+        directColumn ? Settings::FormatOverride::DIRECT : Settings::FormatOverride::AUTO);
+    auto restore = scope_guard([&] { Settings::setFormatOverrideForTests(previous); });
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
   BenchmarkReadIndex index(*helper.getIndexWriter());
   ASSERT_EQ(1u, index.reader()->segments().size());
   const auto& idField = *index.reader()->segments().front().postingsReader().fieldInfo("id");
+  ASSERT_EQ(directColumn ? field_parts::OrdMode::DIRECT : field_parts::OrdMode::PREDICTED,
+            idField.ordColumn()->mode);
+  if (!directColumn) { ASSERT_EQ(0u, idField.ordColumn()->valuesBytes); }
+  state.counters["ordinal_width"] = directColumn ? OrdColumnFormat::width(idField.indexedTotals().numTerms) : 0;
   auto dictionaryBytes = idField.terms()->dictionaryBytes + idField.termBlockOffsets().bytes;
   ASSERT_EQ(100, idField.termBlockCount());
   if (!suffixBytes) { ASSERT_LE(dictionaryBytes, 64 * 1024u); }
@@ -258,6 +269,9 @@ LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_medium128, 100, 24);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_medium256, 100, 56);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_large, 100, 96);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered100_small, 100, 0, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct10_large, 10, 96, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct100_small, 100, 0, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct100_large, 100, 96, false, true);
 
 static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
                           bool withId = false, bool withSecond = false) {
