@@ -14,6 +14,7 @@
 #include "OwnershipShape.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/util/ApiError.h"
@@ -118,7 +119,8 @@ ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKin
   } catch (...) { rethrowStorageReadError(); }
 }
 
-bool SegmentCore::tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice> parts, std::span<ReadView> views) {
+template <typename FindOwner>
+bool SegmentCore::tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, FindOwner&& findOwner) {
   assert(parts.size() == views.size());
   if (parts.empty()) return true;
 #ifndef NDEBUG
@@ -142,7 +144,7 @@ bool SegmentCore::tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice
       for (auto& view : views) view = {};
       return true;
     }
-    auto& owner = ReadScopeAccess::owner(scope, file);
+    auto& owner = findOwner(file);
     if (auto covering = ReadScopeAccess::tryChecked(owner, file, extent, parts.front().kind)) {
       for (size_t i = 0; i < parts.size(); ++i) {
         auto& part = parts[i].slice;
@@ -154,10 +156,14 @@ bool SegmentCore::tryAdjacentSlices(ReadScope& scope, std::span<const TypedSlice
   return false;
 }
 
+bool SegmentCore::tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views) {
+  return tryAdjacentSlices(parts, views, [&](InputFile& file) -> auto& { return pins.owner(file); });
+}
+
 void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
   auto* scope = currentReadScope;
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
-  if (tryAdjacentSlices(*scope, parts, views)) return;
+  if (tryAdjacentSlices(parts, views, [&](InputFile& input) -> auto& { return ReadScopeAccess::owner(*scope, input); })) return;
   // Cold parts retain individual kinds and failure slots; successful slots are still adopted.
   std::optional<ReadRound> round;
   std::vector<std::pair<size_t, size_t>> missing;
@@ -286,6 +292,7 @@ bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_
     corruptSegment(segment, "segment file is too short", {}, number);
   }
   if (number >= files.size()) files.resize(number + 1);
+  cachedBaseImages |= !ReadAdvice::isDirect(*file);
   files[number] = {std::move(file), size};
   return true;
 }

@@ -361,7 +361,7 @@ public:
           bucketPlan->variants.addBucketResetFilters(sources);
         }
         addDomainVariants(ops, {}, domains, bucketPlan->planning, bucketPlan->variants);
-        req.addMaterializationStep<&BucketDomainPlan::materialize>(*bucketPlan);
+        req.addMaterializationStep<&BucketDomainPlan::materialize, &BucketDomainPlan::declareReads>(*bucketPlan);
       }
     }
     for (auto& [name, searchOp] : lastWins(ops)) {
@@ -482,7 +482,7 @@ public:
         input->variants.begin(0);
         addDomainRoute(name, &domains.at(name), [](size_t) { return false; },
             input->planning, input->variants);
-        req.addMaterializationStep<&InputDomainPlan::materialize>(*input);
+        req.addMaterializationStep<&InputDomainPlan::materialize, &InputDomainPlan::declareReads>(*input);
       }
     }
     if (searchOp.domain && placement == OpsPlacement::FUSION) {

@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <memory>
 #include <memory_resource>
+#include <new>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
@@ -15,9 +18,11 @@
 #include "TermFactsCache.h"
 #include "CatalogPredicates.h"
 #include "QueryPruning.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/StorageReadError.h"
 
 namespace luxir {
@@ -33,6 +38,8 @@ constexpr uint8_t NORMS_VALUES = 1, NORMS_BITMAP = 2, NORMS_READY = NORMS_VALUES
 using Status = CachedTermInfo::SegmentFacts::Status;
 using Navigation = std::array<ReadView, 2>;
 using RoutingParts = std::array<SegmentCore::TypedSlice, 2>;
+
+enum class RoutingPin { HIT, MISS, FAILED };
 
 struct Target {
   std::string_view key;
@@ -57,6 +64,7 @@ struct FieldSegment {
 struct Lookup {
   FieldSegment field;
   const Target* target;
+  uint8_t products; // Only products needed by this segment.
   bool verifyAbsent = false; // Test-only validation runs through the same block probe.
 };
 
@@ -199,7 +207,211 @@ struct Misses {
 
 } // namespace
 
+class TermReadResolver::Probe {
+public:
+  class DriverSlot;
+
+private:
+  ReadScope& scope;
+  ReadScopeAccess pins;
+  DriverSlot& driver;
+  TermFactsCache* cache; // Supplies the demand driver only when a probe needs it.
+  char scratch[TermsEnum::TERM_BUFFER_BYTES]; // Reused by every exact cursor.
+
+  Driver& missDriver();
+  void fail(std::exception_ptr error, FailureOrigin origin = FailureOrigin::PROBE);
+  void queueStream(const Lookup& lookup, uint8_t product, size_t slot);
+  void queueNorm(const FieldSegment& field, uint8_t& ready, uint8_t component, size_t slot);
+
+public:
+  Probe(ReadScope& scope, DriverSlot& driver, TermFactsCache* cache = nullptr)
+      : scope(scope), pins(scope), driver(driver), cache(cache) {}
+
+  ReadScopeAccess& readPins() { return pins; }
+  char* termBuffer() { return scratch; }
+  size_t acquire(const ReadRange& range, ReadView& view, bool transient = false);
+  void exact(const Lookup& lookup);
+  RoutingPin tryRouting(const FieldSegment& field, const RoutingParts& parts, Navigation& views);
+
+  static RoutingParts routingParts(const FieldSegment& field) {
+    auto offsets = field.info->termBlockOffsets();
+    return {{{offsets, PartKind::TERM_OFFSETS},
+             {field_parts::termTrie(offsets, field.info->terms()->trieBytes), PartKind::TERM_TRIE}}};
+  }
+
+  static void initTerm(const Seed& seed, CachedTermInfo& term) {
+    auto& cache = *seed.cache;
+    auto& cold = term.coldState(cache.pool);
+    if (!cold.segments.empty()) return;
+    auto size = cache.numSegments();
+    using Facts = CachedTermInfo::SegmentFacts;
+    using StatePtr = const TermsEnum::PostingsState*;
+    static_assert(alignof(Facts) >= alignof(StatePtr));
+    auto* storage = cache.allocRetained((sizeof(Facts) + 3 * sizeof(StatePtr)) * size, alignof(Facts));
+    auto* facts = new (storage) Facts[size];
+    auto* states = new (storage + sizeof(Facts) * size) StatePtr[3 * size]();
+    cold.segments = {facts, size};
+    cold.remaining = size;
+    term.postingsStates = states;
+    term.positionsStates = states + size;
+    term.metadataStates = states + 2 * size;
+    term.unresolved = size != 0;
+  }
+
+  static void commit(const Lookup& lookup, Status status) {
+    auto& term = *lookup.target->info;
+    auto& cold = *term.cold;
+    auto& facts = cold.segments[lookup.field.segment];
+    facts.status = status;
+    if (status == Status::FOUND) term.metadataStates[lookup.field.segment] = &facts.facts.state;
+    if (--cold.remaining != 0) return;
+    for (const auto& segment : cold.segments) {
+      if (segment.status != Status::FOUND) continue;
+      term.termStats.docFreq += segment.facts.state.docFreq;
+      term.termStats.totalTermFreq += segment.facts.state.totalTermFreq;
+    }
+    term.unresolved = false;
+  }
+
+  static std::span<uint8_t> normBits(const Seed& seed) {
+    auto& ready = seed.field->cold->normsReady;
+    if (ready.empty()) ready = seed.cache->pool.make_span_zeroed<uint8_t>(seed.cache->numSegments());
+    return ready;
+  }
+
+  static void publishStream(CachedTermInfo& term, size_t segment,
+                            CachedTermInfo::SegmentFacts& facts, uint8_t product) {
+    facts.bound |= product;
+    if (!(facts.bound & TERM_DOCS)) return;
+    term.postingsStates[segment] = &facts.facts.state;
+    if (!facts.facts.state.hasPositions || (facts.bound & TERM_POSITIONS)) {
+      term.positionsStates[segment] = &facts.facts.state;
+    }
+  }
+
+  template<uint8_t Product>
+  void stream(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+    constexpr bool docs = Product == TERM_DOCS;
+    auto part = docs ? facts.facts.docs : facts.facts.positions;
+    if (part.bytes) {
+      ReadView view;
+      auto range = lookup.field.reader->core().part(part, docs ? PartKind::DOCS : PartKind::POSITIONS).whole();
+      size_t slot = acquire(range, view);
+      if (slot != NO_SLOT) {
+        if (slot != FAILED_SLOT) queueStream(lookup, Product, slot);
+        return;
+      }
+      if constexpr (docs) facts.facts.bindDocs(view);
+      else facts.facts.bindPositions(view);
+    }
+    publishStream(*lookup.target->info, lookup.field.segment, facts, Product);
+  }
+
+  bool pinNorm(const FieldSegment& field, uint8_t& ready, uint8_t component,
+               field_parts::Slice part, PartKind kind) {
+    if (!part.bytes) return true;
+    ReadView view;
+    size_t slot = acquire(field.reader->core().part(part, kind).whole(), view);
+    if (slot == NO_SLOT) return true;
+    if (slot != FAILED_SLOT) queueNorm(field, ready, component, slot);
+    return false;
+  }
+
+  void norms(const FieldSegment& field, uint8_t& ready) {
+    if (ready == NORMS_READY) return;
+    if (!field.info || !field.info->norms()) {
+      ready = NORMS_READY;
+      return;
+    }
+    auto maxDoc = field.reader->maxDoc();
+    if (!(ready & NORMS_VALUES) &&
+        pinNorm(field, ready, NORMS_VALUES, field.info->normsValues(maxDoc), PartKind::NORMS)) {
+      ready |= NORMS_VALUES;
+    }
+    if (!(ready & NORMS_BITMAP) &&
+        (field.info->docsWithField == maxDoc ||
+         pinNorm(field, ready, NORMS_BITMAP, field.info->docsBitmap(), PartKind::DOCS_BITMAP))) {
+      ready |= NORMS_BITMAP;
+    }
+  }
+
+  void norms(const Seed& seed) {
+    auto bits = normBits(seed);
+    for (size_t i = 0; i < bits.size(); ++i) {
+      if (bits[i] == NORMS_READY || !seed.norms.test(i)) continue;
+      if (auto field = fieldSegment(seed, i)) norms(*field, bits[i]);
+    }
+  }
+
+  void products(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+    auto needed = lookup.products & ~facts.bound;
+    if (needed & TERM_DOCS) stream<TERM_DOCS>(lookup, facts);
+    if ((needed & TERM_POSITIONS) && facts.facts.state.hasPositions) stream<TERM_POSITIONS>(lookup, facts);
+    if (lookup.products & FIELD_NORMS) norms(lookup.field, normBits(*lookup.field.seed)[lookup.field.segment]);
+  }
+
+  std::optional<FieldSegment> fieldSegment(const Seed& seed, size_t segment) {
+    const DecodedFieldRecord* info = nullptr;
+    try {
+      info = seed.field->segInfos.at(segment);
+    } catch (...) {
+      fail(std::current_exception(), FailureOrigin::CATALOG);
+      return std::nullopt;
+    }
+    return FieldSegment{&seed, segment, info, info ? &seed.cache->reader.segments()[segment].postingsReader() : nullptr};
+  }
+
+  bool needsLookup(Lookup& lookup) {
+    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
+    if (facts.status != Status::UNRESOLVED) {
+      if (facts.status == Status::FOUND) products(lookup, facts);
+      return false;
+    }
+    auto* info = lookup.field.info;
+    bool excluded = !QueryPruning::disableForTests && proof::recordExcludesTerm(info, lookup.target->key);
+    if (!info || !info->terms() || (excluded && !QueryPruning::verifyTermAbsenceForTests)) {
+      commit(lookup, Status::ABSENT);
+      return false;
+    }
+    lookup.verifyAbsent = excluded;
+    return true;
+  }
+
+  static void detach(TermsEnum::PostingsFacts& facts, ReadView block, TermFactsCache& owner) {
+    auto& frontier = facts.state.termImpactFrontier;
+    if (!frontier.len) return;
+    constexpr uint32_t MAX_FRONTIER_BYTES = 2 + 256 * (1 + 5);
+    size_t offset = (uintptr_t)frontier.ptr - (uintptr_t)block.data();
+    if (frontier.len > MAX_FRONTIER_BYTES || offset > block.size() || frontier.len > block.size() - offset) {
+      throw SegmentCorruptError("term impact frontier exceeds its block or format bound");
+    }
+    auto* copy = owner.allocRetained(frontier.len);
+    std::memcpy(copy, frontier.ptr, frontier.len);
+    frontier.ptr = copy;
+  }
+
+  void publishFound(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts,
+                    ReadView block, bool transient) {
+    if (transient) detach(facts.facts, block, *lookup.field.seed->cache);
+    commit(lookup, Status::FOUND);
+    products(lookup, facts);
+  }
+
+  void decodeOne(TermsEnum& cursor, const Lookup& lookup, ReadView block, bool transient) {
+    if (!cursor.seekInBlock(lookup.target->key)) {
+      commit(lookup, Status::ABSENT);
+      return;
+    }
+    if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
+    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
+    cursor.postingsFacts(facts.facts);
+    publishFound(lookup, facts, block, transient);
+  }
+};
+
 class TermReadResolver::Driver {
+  friend class Probe;
+  Probe& probe;
   ReadScope& scope;
   Checkpoint checkpoint;
   bool speculative;
@@ -209,7 +421,6 @@ class TermReadResolver::Driver {
   std::optional<Misses> misses;
   std::span<const Seed> seeds;
   bool unconditionalPending = true;
-  char termBuffer[TermsEnum::TERM_BUFFER_BYTES]; // Reused by every exact cursor.
 
   std::pmr::memory_resource* memory() {
     if (!tracker) return std::pmr::get_default_resource();
@@ -231,86 +442,26 @@ class TermReadResolver::Driver {
     requireSuccess(std::move(error));
   }
 
-  static RoutingParts routingParts(const FieldSegment& field) {
-    auto offsets = field.info->termBlockOffsets();
-    return {{{offsets, PartKind::TERM_OFFSETS},
-             {field_parts::termTrie(offsets, field.info->terms()->trieBytes), PartKind::TERM_TRIE}}};
-  }
-
-  // A nonempty hit supplies the view. A miss supplies its pending slot.
-  size_t acquire(ReadRange range, ReadView& view, bool transient = false) {
-    if (misses) {
-      auto key = Wave::key(range);
-      if (auto failed = misses->failed.find(key); failed != misses->failed.end()) {
-        requireSuccess(failed->second);
-        return FAILED_SLOT;
-      }
-      auto& slots = misses->pending().slots;
-      if (auto match = slots.find(key); match != slots.end()) return match->second;
-    }
-    try {
-      if (auto resident = scope.tryPin(range)) {
-        view = *resident;
-        return NO_SLOT;
-      }
-    } catch (...) {
-      auto error = std::current_exception();
-      checkFailure(error, FailureOrigin::PROBE);
-      schedule().failed.try_emplace(Wave::key(range), error);
-      requireSuccess(std::move(error));
+  size_t pendingSlot(const ReadRange& range) {
+    auto key = Wave::key(range);
+    if (auto failed = misses->failed.find(key); failed != misses->failed.end()) {
+      requireSuccess(failed->second);
       return FAILED_SLOT;
     }
-    return schedule().pending().ask(range, transient);
+    auto& slots = misses->pending().slots;
+    auto match = slots.find(key);
+    return match != slots.end() ? match->second : NO_SLOT;
   }
 
-  static void initTerm(const Seed& seed, CachedTermInfo& term) {
-    auto& pool = seed.cache->pool;
-    auto& cold = term.coldState(pool);
-    if (!cold.segments.empty()) return;
-    auto size = seed.cache->numSegments();
-    auto facts = pool.make_span<CachedTermInfo::SegmentFacts>(size);
-    auto states = pool.make_span_zeroed<const TermsEnum::PostingsState*>(3 * size);
-    cold.segments = facts;
-    cold.remaining = size;
-    term.postingsStates = states.data();
-    term.positionsStates = states.data() + size;
-    term.metadataStates = states.data() + 2 * size;
-    term.unresolved = size != 0;
-  }
-
-  static void commit(const Lookup& lookup, Status status) {
-    auto& term = *lookup.target->info;
-    auto& cold = *term.cold;
-    auto& facts = cold.segments[lookup.field.segment];
-    facts.status = status;
-    if (status == Status::FOUND) term.metadataStates[lookup.field.segment] = &facts.facts.state;
-    if (--cold.remaining != 0) return;
-    for (const auto& segment : cold.segments) {
-      if (segment.status != Status::FOUND) continue;
-      term.termStats.docFreq += segment.facts.state.docFreq;
-      term.termStats.totalTermFreq += segment.facts.state.totalTermFreq;
-    }
-    term.unresolved = false;
-  }
-
-  static uint8_t& normsReady(const FieldSegment& field) {
-    auto& ready = field.seed->field->cold->normsReady;
-    if (ready.empty()) ready = field.seed->cache->pool.make_span_zeroed<uint8_t>(field.seed->cache->numSegments());
-    return ready[field.segment];
-  }
-
-  static void publishStreams(CachedTermInfo& term, size_t segment,
-                             CachedTermInfo::SegmentFacts& facts) {
-    if (!(facts.bound & TERM_DOCS)) return;
-    term.postingsStates[segment] = &facts.facts.state;
-    if (!facts.facts.state.hasPositions || (facts.bound & TERM_POSITIONS)) {
-      term.positionsStates[segment] = &facts.facts.state;
-    }
+  void reject(const ReadRange& range, std::exception_ptr error) {
+    checkFailure(error, FailureOrigin::PROBE);
+    schedule().failed.try_emplace(Wave::key(range), error);
+    requireSuccess(std::move(error));
   }
 
   static void install(const Install& product, ReadView view) {
     if (!product.target) {
-      normsReady(product.field) |= product.product;
+      Probe::normBits(*product.field.seed)[product.field.segment] |= product.product;
       return;
     }
     auto& term = *product.target->info;
@@ -318,136 +469,18 @@ class TermReadResolver::Driver {
     auto& facts = term.cold->segments[segment];
     if (product.product == TERM_DOCS) facts.facts.bindDocs(view);
     else facts.facts.bindPositions(view);
-    facts.bound |= product.product;
-    publishStreams(term, segment, facts);
-  }
-
-  template<uint8_t Product>
-  void stream(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
-    constexpr bool docs = Product == TERM_DOCS;
-    auto part = docs ? facts.facts.docs : facts.facts.positions;
-    if (part.bytes) {
-      ReadView view;
-      auto range = lookup.field.reader->core().part(part, docs ? PartKind::DOCS : PartKind::POSITIONS).whole();
-      size_t slot = acquire(range, view);
-      if (slot != NO_SLOT) {
-        if (slot != FAILED_SLOT) misses->pending().installs.push_back({lookup.field, lookup.target, Product, slot});
-        return;
-      }
-      if constexpr (docs) facts.facts.bindDocs(view);
-      else facts.facts.bindPositions(view);
-    }
-    facts.bound |= Product;
-  }
-
-  void normComponent(const FieldSegment& field, uint8_t& ready, uint8_t component,
-                     field_parts::Slice part, PartKind kind) {
-    ReadView view;
-    size_t slot = acquire(field.reader->core().part(part, kind).whole(), view);
-    if (slot == NO_SLOT) {
-      ready |= component;
-    } else if (slot != FAILED_SLOT) {
-      auto& wave = misses->pending();
-      auto key = (uintptr_t)&ready * 2 + (component == NORMS_BITMAP);
-      if (wave.normInstalls.insert(key).second) wave.installs.push_back({field, nullptr, component, slot});
-    }
-  }
-
-  void norms(const FieldSegment& field) {
-    auto& ready = normsReady(field);
-    if (ready == NORMS_READY) return;
-    if (!field.info || !field.info->norms()) {
-      ready = NORMS_READY;
-      return;
-    }
-    auto maxDoc = field.reader->maxDoc();
-    if (!(ready & NORMS_VALUES)) {
-      auto part = field.info->normsValues(maxDoc);
-      if (part.bytes) normComponent(field, ready, NORMS_VALUES, part, PartKind::NORMS);
-      else ready |= NORMS_VALUES;
-    }
-    if (!(ready & NORMS_BITMAP)) {
-      if (field.info->docsWithField != maxDoc) {
-        normComponent(field, ready, NORMS_BITMAP, field.info->docsBitmap(), PartKind::DOCS_BITMAP);
-      } else {
-        ready |= NORMS_BITMAP;
-      }
-    }
-  }
-
-  void products(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
-    const auto& demand = lookup.target->demand;
-    size_t segment = lookup.field.segment;
-    auto old = facts.bound;
-    if (!(old & TERM_DOCS) && demand.docs.test(segment)) stream<TERM_DOCS>(lookup, facts);
-    if (!(old & TERM_POSITIONS) && facts.facts.state.hasPositions && demand.positions.test(segment)) {
-      stream<TERM_POSITIONS>(lookup, facts);
-    }
-    if (facts.bound != old) publishStreams(*lookup.target->info, segment, facts);
-    if (demand.norms.test(segment)) norms(lookup.field);
-  }
-
-  std::optional<FieldSegment> fieldSegment(const Seed& seed, size_t segment) {
-    const DecodedFieldRecord* info = nullptr;
-    try {
-      info = seed.field->segInfos.at(segment);
-    } catch (...) {
-      fail(std::current_exception(), FailureOrigin::CATALOG);
-      return std::nullopt;
-    }
-    return FieldSegment{&seed, segment, info, info ? &seed.cache->reader.segments()[segment].postingsReader() : nullptr};
-  }
-
-  bool needsLookup(Lookup& lookup) {
-    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-    if (facts.status == Status::FOUND) products(lookup, facts);
-    if (facts.status != Status::UNRESOLVED) return false;
-    auto* info = lookup.field.info;
-    bool excluded = !QueryPruning::disableForTests && proof::recordExcludesTerm(info, lookup.target->key);
-    if (!info || !info->terms() || (excluded && !QueryPruning::verifyTermAbsenceForTests)) {
-      commit(lookup, Status::ABSENT);
-      return false;
-    }
-    lookup.verifyAbsent = excluded;
-    return true;
+    Probe::publishStream(term, segment, facts, product.product);
   }
 
   void collect(Targets& targets, const FieldSegment& field) {
     for (const auto& term : field.seed->terms) {
-      Lookup lookup{field, &term};
-      if (needsLookup(lookup)) targets.add(lookup);
+      size_t i = field.segment;
+      uint8_t products = (term.demand.docs.test(i) ? TERM_DOCS : 0)
+          | (term.demand.positions.test(i) ? TERM_POSITIONS : 0)
+          | (term.demand.norms.test(i) ? FIELD_NORMS : 0);
+      Lookup lookup{field, &term, products};
+      if (probe.needsLookup(lookup)) targets.add(lookup);
     }
-  }
-
-  static void detach(TermsEnum::PostingsFacts& facts, ReadView block, MemPool& owner) {
-    auto& frontier = facts.state.termImpactFrontier;
-    if (!frontier.len) return;
-    constexpr uint32_t MAX_FRONTIER_BYTES = 2 + 256 * (1 + 5);
-    size_t offset = (uintptr_t)frontier.ptr - (uintptr_t)block.data();
-    if (frontier.len > MAX_FRONTIER_BYTES || offset > block.size() || frontier.len > block.size() - offset) {
-      throw SegmentCorruptError("term impact frontier exceeds its block or format bound");
-    }
-    auto* copy = owner.alloc(frontier.len);
-    std::memcpy(copy, frontier.ptr, frontier.len);
-    frontier.ptr = copy;
-  }
-
-  void publishFound(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts,
-                    ReadView block, bool transient) {
-    if (transient) detach(facts.facts, block, lookup.field.seed->cache->pool);
-    commit(lookup, Status::FOUND);
-    products(lookup, facts);
-  }
-
-  void decodeOne(TermsEnum& cursor, const Lookup& lookup, ReadView block, bool transient) {
-    if (!cursor.seekInBlock(lookup.target->key)) {
-      commit(lookup, Status::ABSENT);
-      return;
-    }
-    if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
-    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-    cursor.postingsFacts(facts.facts);
-    publishFound(lookup, facts, block, transient);
   }
 
   void decodeGroup(TermsEnum& cursor, std::span<const Lookup> lookups, ReadView block, bool transient) {
@@ -458,7 +491,7 @@ class TermReadResolver::Driver {
         [&](size_t i, bool found) {
       const auto& lookup = lookups[i];
       if (!found) {
-        commit(lookup, Status::ABSENT);
+        Probe::commit(lookup, Status::ABSENT);
         return;
       }
       if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
@@ -481,11 +514,10 @@ class TermReadResolver::Driver {
         facts.facts.state.docIS = InputStream();
         facts.facts.state.posIS = InputStream();
       }
-      publishFound(lookup, facts, block, transient);
+      probe.publishFound(lookup, facts, block, transient);
     });
   }
 
-  template<bool Single = false>
   bool decode(TermsEnum& cursor, const TermsEnum::BlockPart& part, ReadView block, bool transient,
               std::span<const Lookup> lookups) {
     auto discard = scope_guard([&] { if (transient) cursor.discardBlock(); });
@@ -493,12 +525,8 @@ class TermReadResolver::Driver {
     try {
       cursor.bindBlock(part, block);
       decoded = true;
-      if constexpr (Single) {
-        decodeOne(cursor, lookups.front(), block, transient);
-      } else {
-        if (lookups.size() == 1) decodeOne(cursor, lookups.front(), block, transient);
-        else decodeGroup(cursor, lookups, block, transient);
-      }
+      if (lookups.size() == 1) probe.decodeOne(cursor, lookups.front(), block, transient);
+      else decodeGroup(cursor, lookups, block, transient);
     } catch (...) {
       fail(std::current_exception());
     }
@@ -511,103 +539,87 @@ class TermReadResolver::Driver {
     return targets;
   }
 
-  template<bool Single = false>
   bool readBlock(TermsEnum& cursor, int32_t ordinal, const Navigation& navigation,
                  ReadView whole, std::span<const Lookup> group) {
     auto part = cursor.blockPart(ordinal);
     const auto& field = group.front().field;
     if (!whole.empty()) {
       auto base = field.info->terms()->dictionaryBlocks().location.offset();
-      return decode<Single>(cursor, part, whole.subspan(part.slice.location.offset() - base, part.slice.bytes), true, group);
+      return decode(cursor, part, whole.subspan(part.slice.location.offset() - base, part.slice.bytes), true, group);
     }
     ReadView block;
     auto range = field.reader->core().part(part.slice, PartKind::TERM_BLOCKS).whole();
-    size_t slot = acquire(range, block, true);
-    if (slot == NO_SLOT) return decode<Single>(cursor, part, block, false, group);
-    if (slot != FAILED_SLOT) misses->pending().blocks.push_back({own(group), navigation, part, slot});
+    size_t slot = probe.acquire(range, block, true);
+    if (slot == NO_SLOT) return decode(cursor, part, block, false, group);
+    if (slot != FAILED_SLOT) queueBlock(group, navigation, part, slot);
     return false;
   }
 
-  template<bool Single = false>
-  size_t route(std::span<const Lookup> all, const Navigation& navigation, ReadView whole = {}) {
-    const auto& field = all.front().field;
-    TermsEnum cursor(termBuffer, *field.reader, *field.info);
-    cursor.bindRouting(navigation[0], navigation[1]);
-    auto ordinal = cursor.routeBlock(all.front().target->key);
-    if constexpr (Single) {
-      try {
-        return readBlock<true>(cursor, ordinal, navigation, whole, all);
-      } catch (const SegmentCorruptError&) {
-        fail(std::current_exception());
-        return 0;
-      }
-    } else {
-      size_t decoded = 0;
-      while (!all.empty()) {
-        size_t count = 1;
-        int32_t nextOrdinal = ordinal;
-        while (count < all.size()) {
-          nextOrdinal = cursor.routeBlock(all[count].target->key);
-          if (nextOrdinal != ordinal) break;
-          ++count;
-        }
-        try {
-          decoded += readBlock(cursor, ordinal, navigation, whole, all.first(count));
-        } catch (const SegmentCorruptError&) {
-          fail(std::current_exception());
-        }
-        all = all.subspan(count);
-        ordinal = nextOrdinal;
-      }
-      return decoded;
-    }
+  void queueBlock(std::span<const Lookup> group, const Navigation& navigation,
+                  const TermsEnum::BlockPart& part, size_t slot) {
+    misses->pending().blocks.push_back({own(group), navigation, part, slot});
   }
 
-  template<bool Single = false>
+  size_t route(std::span<const Lookup> all, const Navigation& navigation, ReadView whole = {}) {
+    const auto& field = all.front().field;
+    TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
+    cursor.bindRouting(navigation[0], navigation[1]);
+    auto ordinal = cursor.routeBlock(all.front().target->key);
+    size_t decoded = 0;
+    while (!all.empty()) {
+      size_t count = 1;
+      int32_t nextOrdinal = ordinal;
+      while (count < all.size()) {
+        nextOrdinal = cursor.routeBlock(all[count].target->key);
+        if (nextOrdinal != ordinal) break;
+        ++count;
+      }
+      try {
+        decoded += readBlock(cursor, ordinal, navigation, whole, all.first(count));
+      } catch (const SegmentCorruptError&) {
+        fail(std::current_exception());
+      }
+      all = all.subspan(count);
+      ordinal = nextOrdinal;
+    }
+    return decoded;
+  }
+
   void open(std::span<const Lookup> lookups) {
     if (lookups.empty()) return;
     const auto& field = lookups.front().field;
     skipCount(SkipStats::termDictionarySeeks);
-    auto& core = field.reader->core();
-    auto parts = routingParts(field);
+    auto parts = Probe::routingParts(field);
     Navigation navigation;
-    bool adjacent = false;
-    try {
-      adjacent = core.tryAdjacentSlices(scope, parts, navigation);
-    } catch (const ResourceExhaustedError& error) {
-      if (error.code != "request_pin_limit_exceeded") {
-        fail(std::current_exception());
-        return;
-      }
-      // A covering pin can fail when one of its halves still fits.
-    } catch (...) {
-      fail(std::current_exception());
-      return;
-    }
-    if (adjacent) {
-      route<Single>(lookups, navigation);
-      return;
-    }
+    auto pin = probe.tryRouting(field, parts, navigation);
+    if (pin == RoutingPin::HIT) route(lookups, navigation);
+    else if (pin == RoutingPin::MISS) openMissing(lookups, parts);
+  }
 
+  void openMissing(std::span<const Lookup> lookups, const RoutingParts& parts) {
+    const auto& field = lookups.front().field;
+    auto& core = field.reader->core();
     std::array<Ticket, 2> routing;
     bool missing = false;
     for (size_t i = 0; i < parts.size(); ++i) {
       if (!parts[i].slice.bytes) continue;
       auto range = core.part(parts[i].slice, parts[i].kind).whole();
       auto& ticket = routing[i];
-      ticket.slot = acquire(range, ticket.view);
+      ticket.slot = probe.acquire(range, ticket.view);
       missing |= ticket.slot < FAILED_SLOT;
     }
     if (!missing) {
       if (routing[0].slot == NO_SLOT && routing[1].slot == NO_SLOT) {
-        route<Single>(lookups, {routing[0].view, routing[1].view});
+        route(lookups, {routing[0].view, routing[1].view});
       }
       return;
     }
     auto dictionary = field.info->terms()->dictionaryBlocks();
     size_t whole = NO_SLOT;
     auto exactOnly = field.seed->field->cold->exactBlockOnly;
-    if ((exactOnly.empty() || !exactOnly[field.segment]) && dictionary.bytes <= smallDictionaryBytes.load(std::memory_order_relaxed)) {
+    if (routing[0].slot != FAILED_SLOT && routing[1].slot != FAILED_SLOT
+        && (exactOnly.empty() || !exactOnly[field.segment])
+        && dictionary.bytes <= smallDictionaryBytes.load(std::memory_order_relaxed)) {
       auto range = core.part(dictionary, PartKind::TERM_BLOCKS).whole();
       if (!misses->failed.contains(Wave::key(range))) whole = misses->pending().ask(range, true);
     }
@@ -624,25 +636,13 @@ class TermReadResolver::Driver {
   }
 
   void start() {
-    for (const auto& seed : seeds) for (const auto& term : seed.terms) initTerm(seed, *term.info);
-    if (!speculative) {
-      const auto& seed = seeds.front();
-      if (seed.terms.empty()) return;
-      for (size_t i = 0; i < seed.cache->numSegments(); ++i) {
-        auto field = fieldSegment(seed, i);
-        if (!field) continue;
-        Lookup lookup{*field, &seed.terms.front()};
-        if (needsLookup(lookup)) open<true>(std::span(&lookup, 1));
-      }
-      return;
-    }
-
+    for (const auto& seed : seeds) for (const auto& term : seed.terms) Probe::initTerm(seed, *term.info);
     // Aliased catalog records can serve more than one cache.
     std::pmr::vector<FieldSegment> dictionaries(memory());
     for (const auto& seed : seeds) {
       if (seed.terms.empty()) continue;
       for (size_t i = 0; i < seed.cache->numSegments(); ++i) {
-        auto field = fieldSegment(seed, i);
+        auto field = probe.fieldSegment(seed, i);
         if (!field) continue;
         if (!field->info || !field->info->terms()) {
           Targets empty(memory());
@@ -675,12 +675,7 @@ class TermReadResolver::Driver {
     if (misses && (!misses->pending().routes.empty() || !misses->pending().blocks.empty())) return;
     unconditionalPending = false;
     for (const auto& seed : seeds) {
-      if (seed.norms.none()) continue;
-      for (size_t i = 0; i < seed.cache->numSegments(); ++i) {
-        if (seed.norms.test(i)) {
-          if (auto field = fieldSegment(seed, i)) norms(*field);
-        }
-      }
+      if (!seed.norms.none()) probe.norms(seed);
     }
   }
 
@@ -738,7 +733,7 @@ class TermReadResolver::Driver {
       const auto& field = job.targets.values().front().field;
       Navigation views;
       try {
-        if (!field.reader->core().tryAdjacentSlices(scope, job.parts, views)) {
+        if (!field.reader->core().tryAdjacentSlices(probe.readPins(), job.parts, views)) {
           throw std::logic_error("settled adjacent term routing is not resident");
         }
         results[a].view = views[0];
@@ -760,7 +755,7 @@ class TermReadResolver::Driver {
       auto& result = results[i];
       if (wave.frontier[i].transient || result.error || !result.view.empty()) continue;
       try {
-        auto view = scope.tryPin(wave.frontier[i].range);
+        auto view = probe.readPins().tryPin(wave.frontier[i].range);
         if (!view) throw std::logic_error("settled exact read is not resident");
         result.view = *view;
       } catch (...) {
@@ -806,7 +801,7 @@ class TermReadResolver::Driver {
     }
     for (size_t i = 0; i < wave.blocks.size();) {
       const auto& field = wave.blocks[i].targets.values().front().field;
-      TermsEnum cursor(termBuffer, *field.reader, *field.info);
+      TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
       auto& navigation = wave.blocks[i].navigation;
       cursor.bindRouting(navigation[0], navigation[1]);
       do {
@@ -821,6 +816,7 @@ class TermReadResolver::Driver {
 
   void runWave(Wave& wave) {
     checkpoint();
+    skipCount(SkipStats::termReadRounds);
     ReadRound round(scope);
     auto* allocator = memory();
     std::pmr::vector<size_t> registrations(wave.frontier.size(), NO_SLOT, allocator);
@@ -871,13 +867,28 @@ class TermReadResolver::Driver {
   }
 
 public:
-  Driver(ReadScope& scope, Checkpoint checkpoint, RequestMemTracker* tracker, bool speculative)
-      : scope(scope), checkpoint(checkpoint), speculative(speculative), tracker(tracker) {}
+  Driver(Probe& probe, ReadScope& scope, Checkpoint checkpoint, RequestMemTracker* tracker, bool speculative)
+      : probe(probe), scope(scope), checkpoint(checkpoint), speculative(speculative), tracker(tracker) {}
 
-  void drive(std::span<const Seed> input) {
+  void drive(std::span<const Seed> input, const TermReadBatch::Demand* initiating) {
     seeds = input;
     start();
+    // Term demands already join start() with their unioned masks. Field-only
+    // norms normally wait for routing, so queue the blocking subset now.
+    Seed initialNorms = {};
+    if (initiating && !initiating->term) {
+      initialNorms = {&initiating->cache, &initiating->field, {}, initiating->segments};
+      probe.norms(initialNorms);
+    }
     unconditionalNorms();
+    finish();
+    certify();
+  }
+
+  BindResult finish(const TermReadBatch* batch = nullptr) {
+    if (misses && !misses->pending().frontier.empty() && !requiredError && batch && batch->onMiss) {
+      return BindResult::NeedsBatch;
+    }
     while (misses && !misses->pending().frontier.empty()) {
       auto& wave = misses->pending();
       misses->next ^= 1;
@@ -886,13 +897,13 @@ public:
       if (requiredError) break;
       for (auto& job : misses->retry) route(job.targets.values(), {job.routing[0].view, job.routing[1].view});
       misses->retry.clear();
-      unconditionalNorms();
+      if (speculative) unconditionalNorms();
     }
     if (requiredError) std::rethrow_exception(requiredError);
-    if (speculative) certify();
+    return BindResult::Done;
   }
 
-  void declared(std::span<TermFactsCache* const> caches) {
+  void declared(std::span<TermFactsCache* const> caches, const TermReadBatch::Demand* initiating) {
     std::pmr::vector<std::pmr::vector<Target>> targets(memory());
     std::pmr::vector<Seed> input(memory());
     for (auto* cache : caches) {
@@ -918,11 +929,117 @@ public:
         input.push_back({cache, &field, group, norms});
       }
     }
-    if (!input.empty()) drive(input);
+    if (!input.empty()) drive(input, initiating);
   }
 };
 
-void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches, Checkpoint checkpoint) {
+// Reserve stack space without clearing it on a resident lookup.
+class TermReadResolver::Probe::DriverSlot {
+  alignas(Driver) std::byte storage[sizeof(Driver)];
+  Driver* value = nullptr;
+public:
+  DriverSlot() = default;
+  DriverSlot(const DriverSlot&) = delete;
+  DriverSlot& operator=(const DriverSlot&) = delete;
+  ~DriverSlot() { if (value) std::destroy_at(value); }
+
+  void emplace(Probe& probe, ReadScope& scope, Checkpoint checkpoint, RequestMemTracker* tracker, bool speculative) {
+    assert(!value);
+    value = new (storage) Driver(probe, scope, checkpoint, tracker, speculative);
+  }
+  explicit operator bool() const { return value != nullptr; }
+  Driver* operator->() const { return value; }
+  Driver& operator*() const { return *value; }
+};
+
+[[gnu::cold]] TermReadResolver::Driver& TermReadResolver::Probe::missDriver() {
+  if (!driver) {
+    assert(cache);
+    driver.emplace(*this, scope, cache->checkpoint, cache->memoryTracker, false);
+  }
+  return *driver;
+}
+
+[[gnu::cold]] void TermReadResolver::Probe::fail(std::exception_ptr error, FailureOrigin origin) {
+  missDriver().fail(std::move(error), origin);
+}
+
+// A nonempty hit supplies the view. A miss supplies its pending slot.
+size_t TermReadResolver::Probe::acquire(const ReadRange& range, ReadView& view, bool transient) {
+  if (driver && driver->misses) {
+    size_t slot = driver->pendingSlot(range);
+    if (slot != NO_SLOT) return slot;
+  }
+  try {
+    if (auto hit = pins.tryPin(range)) {
+      view = *hit;
+      return NO_SLOT;
+    }
+  } catch (...) {
+    missDriver().reject(range, std::current_exception());
+    return FAILED_SLOT;
+  }
+  return missDriver().schedule().pending().ask(range, transient);
+}
+
+void TermReadResolver::Probe::queueStream(const Lookup& lookup, uint8_t product, size_t slot) {
+  driver->misses->pending().installs.push_back({lookup.field, lookup.target, product, slot});
+}
+
+void TermReadResolver::Probe::queueNorm(
+    const FieldSegment& field, uint8_t& ready, uint8_t component, size_t slot) {
+  auto& wave = driver->misses->pending();
+  auto key = (uintptr_t)&ready * 2 + (component == NORMS_BITMAP);
+  if (wave.normInstalls.insert(key).second) wave.installs.push_back({field, nullptr, component, slot});
+}
+
+RoutingPin TermReadResolver::Probe::tryRouting(
+    const FieldSegment& field, const RoutingParts& parts, Navigation& views) {
+  try {
+    return field.reader->core().tryAdjacentSlices(pins, parts, views) ? RoutingPin::HIT : RoutingPin::MISS;
+  } catch (const ResourceExhaustedError& error) {
+    // A covering pin can fail when one of its halves still fits.
+    if (error.code == "request_pin_limit_exceeded") return RoutingPin::MISS;
+    fail(std::current_exception());
+  } catch (...) {
+    fail(std::current_exception());
+  }
+  return RoutingPin::FAILED;
+}
+
+void TermReadResolver::Probe::exact(const Lookup& lookup) {
+  const auto& field = lookup.field;
+  skipCount(SkipStats::termDictionarySeeks);
+  auto parts = routingParts(field);
+  Navigation navigation;
+  auto pin = tryRouting(field, parts, navigation);
+  if (pin == RoutingPin::FAILED) return;
+  if (pin == RoutingPin::MISS) {
+    missDriver().openMissing(std::span(&lookup, 1), parts);
+    return;
+  }
+  TermsEnum cursor(termBuffer(), *field.reader, *field.info);
+  cursor.bindRouting(navigation[0], navigation[1]);
+  auto ordinal = cursor.routeBlock(lookup.target->key);
+  try {
+    auto part = cursor.blockPart(ordinal);
+    auto range = field.reader->core().part(part.slice, PartKind::TERM_BLOCKS).whole();
+    ReadView block;
+    size_t slot = acquire(range, block, true);
+    if (slot == NO_SLOT) {
+      cursor.bindBlock(part, block);
+      decodeOne(cursor, lookup, block, false);
+    } else if (slot != FAILED_SLOT) {
+      driver->queueBlock(std::span(&lookup, 1), navigation, part, slot);
+    }
+  } catch (const SegmentCorruptError&) {
+    fail(std::current_exception());
+  }
+}
+
+void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches, Checkpoint checkpoint,
+                                      const TermReadBatch::Demand* initiating) {
+  skipCount(SkipStats::termReadBatches);
 #ifndef NDEBUG
   for (size_t i = 0; i < caches.size(); ++i) {
     assert(std::ranges::find(caches.first(i), caches[i]) == caches.first(i).end());
@@ -930,27 +1047,36 @@ void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCach
 #endif
   if (!checkpoint.check && !caches.empty()) checkpoint = caches.front()->checkpoint;
   checkpoint();
-  Driver driver(scope, checkpoint, caches.empty() ? nullptr : caches.front()->memoryTracker, true);
-  driver.declared(caches);
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver);
+  driver.emplace(probe, scope, checkpoint, caches.empty() ? nullptr : caches.front()->memoryTracker, true);
+  driver->declared(caches, initiating);
 }
 
-void TermReadResolver::bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
+TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                                std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments) {
-  Target target{term, &info, {
-      .products = products,
-      .docs = products & TERM_DOCS ? segments : SegmentSet::empty(),
-      .positions = products & TERM_POSITIONS ? segments : SegmentSet::empty(),
-      .norms = products & FIELD_NORMS ? segments : SegmentSet::empty(),
-  }};
-  Seed seed{&cache, &field, std::span(&target, 1), SegmentSet::empty()};
-  Driver driver(scope, cache.checkpoint, cache.memoryTracker, false);
-  driver.drive(std::span(&seed, 1));
+  Target target{term, &info, {}};
+  Seed seed{&cache, &field, {}, SegmentSet::empty()};
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver, &cache);
+  Probe::initTerm(seed, info);
+  for (size_t i = 0; i < info.cold->segments.size(); ++i) {
+    if (info.cold->segments[i].status == Status::ABSENT) continue;
+    if (auto segment = probe.fieldSegment(seed, i)) {
+      Lookup lookup{*segment, &target, (uint8_t)(segments.test(i) ? products : 0)};
+      if (probe.needsLookup(lookup)) probe.exact(lookup);
+    }
+  }
+  return driver ? driver->finish(cache.batch) : BindResult::Done;
 }
 
-void TermReadResolver::bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments) {
+TermReadResolver::BindResult TermReadResolver::bindNorms(ReadScope& scope, TermFactsCache& cache,
+                                                       CachedFieldInfo& field, SegmentSet segments) {
   Seed seed{&cache, &field, {}, segments};
-  Driver driver(scope, cache.checkpoint, cache.memoryTracker, false);
-  driver.drive(std::span(&seed, 1));
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver, &cache);
+  probe.norms(seed);
+  return driver ? driver->finish(cache.batch) : BindResult::Done;
 }
 
 uint64_t TermReadResolver::setSmallDictionaryBytesForTests(uint64_t bytes) {

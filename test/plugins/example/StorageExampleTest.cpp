@@ -19,6 +19,7 @@
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/CorruptionMarker.h"
@@ -50,6 +51,7 @@ protected:
     auto req = localReq(collection.getSearchEngine());
     req->reader = std::make_shared<IndexReader>(dir, snapshot);
     req->schema = req->reader->schema();
+    ReadScopeBinding binding(&req->readScope);
     ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr));
 
     auto asks = [&] { return counters->totalChecks(); };
@@ -655,14 +657,15 @@ TEST_F(StorageExampleTest, liveDocsDecodeOnFirstUse) {
   EXPECT_EQ(0u, counters->fileStats(liveName).checks);
   EXPECT_EQ(0u, counters->fileStats(liveName).sizeRequests);
 
-  // A failed read fails the request; the next one decodes the bitmap.
+  // A demand failure fails the request; the next one decodes the bitmap.
   auto search = [&] {
     auto req = localReq(h.getSearchEngine());
     req->topDocs().matchQuery("c_s", "x").countLimit(-1);
     req->execute(reader);
     return req;
   };
-  counters->failNextRounds(1);
+  // The first failure drops the advisory hint. The second reaches demand.
+  counters->failNextRounds(2);
   EXPECT_FALSE(search()->ok());
   auto req = search();
   ASSERT_TRUE(req->ok()) << req->errorMsg();

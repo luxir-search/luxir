@@ -129,7 +129,10 @@ public:
                            uint64_t mask) {
     assert(bits <= MAX_BITS);
     if (bits == 0) return 0;
-    uint64_t bitPos = idx * bits;
+    return select64AtBit(base, idx * bits, mask);
+  }
+
+  static uint64_t select64AtBit(const char* base, uint64_t bitPos, uint64_t mask) {
     uint64_t word = loadUnaligned<uint64_t>(base + (bitPos >> 3));
     return (word >> (bitPos & 7)) & mask;
   }

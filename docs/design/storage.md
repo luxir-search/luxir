@@ -283,6 +283,21 @@ Dictionary endpoints can be rounded to a prefix lower bound or an
 exclusive prefix successor upper bound. Each endpoint uses one length byte
 followed by its bytes.
 
+A numeric column's index holds per-block metadata, min/max zones per
+4096-value block and per 512-value leaf, the leaf visit orders, and a counted
+value sketch. Scalar INT, DATE, BOOLEAN and DECIMAL columns append the exact
+sum of each leaf's stored integers. Each sum occupies 10 bytes (an unsigned
+low 64 bits followed by a signed high 16 bits). The counted sketch fixes the
+trailer offset. A nonempty trailer must contain one sum per leaf.
+
+Integer sums and averages and numeric extrema can use this metadata for
+fully selected leaves. A filtered request can select by value rank on a dense
+single-valued column. Partial leaves are decoded, as are floating maxima
+whose bounds mix NaN and other values. The field record alone answers
+whole-column integer sums and averages over a constant field and most
+whole-column extrema. Floating sums and averages use the
+ordered additions of the ordinary value walk.
+
 A planner can use the header without touching column or dictionary data.
 On a cold node the manifest's `SegmentInfo` identifies the catalog bytes
 for a range read. The catalog directory points to the separate version runs.

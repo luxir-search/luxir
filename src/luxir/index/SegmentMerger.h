@@ -959,11 +959,9 @@ private:
     int64_t numValues = 0;
     int64_t docsWithField = 0;
     int64_t synthesizedPointValues = 0;
-    int64_t sourceTerms = 0;
     bool ordColumn = true;
     bool replay = false;
     for (const auto& field : fields) {
-      sourceTerms += field.record->indexedTotals().numTerms;
       ordColumn = ordColumn && mergesOrdColumn(*field.record);
       replay = replay || replaysOrdColumn(*field.record);
       docsWithField += field.record->docsWithField;
@@ -983,8 +981,6 @@ private:
     if (type == FieldType::ID && space.ordinal == SpaceOrdinal::ROOT) {
       rebuiltBytes += (int64_t)IdFilter::buildBytes(postingsWriter.idFilterOptions, (uint64_t)space.maxDoc);
     }
-    int64_t termIndexBytes = (allFlags & FieldType::INDEX_DOCS) != 0
-        ? MergeCostModel::termIndexBytes(sourceTerms, Postings::TERMS_BLOCK_SIZE) : 0;
 
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0
         && ordColumn) {
@@ -1001,21 +997,30 @@ private:
         int64_t blocks = (numValues + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE;
         return mapBytes + (int64_t)fields.size() * sizeof(std::vector<uint32_t>)
             + blocks * (2 * sizeof(OrdColumnFormat::PredictedBlockPlan))
-            + MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+            + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
       }
       // Single-valued columns hold the term-order -> doc-order transposition
       // in RAM until the postings pass finishes: OrdCollector's
       // ords[mergedMaxDoc] (int32).
       return (int64_t)space.maxDoc * 4
-          + MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+          + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
     if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
       // Text postings stream. What accumulates is the norms build (roughly one
       // byte per doc-with-field plus its DocStream).
-      return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+      return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
-    // Int/str/vector columns and stored fields stream through fixed block buffers.
-    return MergeCostModel::LIGHT_BYTES + rebuiltBytes + termIndexBytes;
+    if (storage == FieldType::Storage::INT64) {
+      rebuiltBytes += NumColumnWriter::indexBufferBytes(numValues, true,
+          IntColWriter::writesLeafSums(type, allFlags));
+      if (type == FieldType::INTERVAL || std::ranges::any_of(fields, [](const auto& field) {
+            return (bool)field.record->endValueRanks();
+          })) {
+        rebuiltBytes += NumColumnWriter::indexBufferBytes(docsWithField, false, false);
+      }
+    }
+    // Fixed codec, value-sketch and stream scratch.
+    return MergeCostModel::LIGHT_BYTES + rebuiltBytes;
   }
 
   // In postings and values processed. A merged term is a heap step over the
@@ -1835,17 +1840,11 @@ private:
       merger.mergeTerms(writer, compactFields, false, FieldType::hasPositions(flags), nullptr,
                         output.plan.lower, output.plan.upper, rangePool, chargeTerms);
       output.result = writer.finishRange();
-      termsOut.flush(true);
       // Release the working set, keeping the term blocks and their block index
       // charged until stitch.
-      int64_t retained = (int64_t) termsOut.size()
-          + (int64_t) (output.result.termBlockOffsets.capacity() * sizeof(uint64_t))
-          + (int64_t)(output.result.runs.capacity() * sizeof(TextWriter::RunStart));
-      for (const auto& key : output.result.separatorKeys) {
-        retained += (int64_t) (sizeof(std::string) + key.capacity());
-      }
       output.termsGuard = admission.takeRamGuard();
-      output.termsGuard.forceResize(retained);
+      output.termsGuard.forceResize((int64_t)termsOut.size() + output.result.indexBytes());
+      termsOut.flush(true);
       Signal::emit("termRangeStreamsCheckedOut", &rangeOrd);
       output.docs = merger.postingsWriter.finishNonemptyStream(std::move(rangeStreams[0]));
       output.positions = merger.postingsWriter.finishNonemptyStream(std::move(rangeStreams[1]));
@@ -1859,7 +1858,7 @@ private:
       OutputStream& termsOut = *termsStream;
       std::vector<field_parts::TermRun> runs;
       std::string firstTerm;
-      TrieBuilder trieBuilder;
+      TextWriter::DictionaryTrie trieBuilder(merger.postingsWriter);
       std::string previousLastTerm;
       int64_t termOrd = 0;
       int32_t blockOrd = 0;
@@ -2097,7 +2096,7 @@ private:
         if (rebuildGeo) geoPoints.reserve((size_t)values);
         else rangePoints.reserve((size_t)(values / 2));
       }
-      auto column = mergeIntCol(space, sortedFields, type,
+      auto column = mergeIntCol(space, sortedFields, outputFieldInfo.header,
                                 rebuildGeo ? &geoPoints : nullptr,
                                 rebuildRange ? &rangePoints : nullptr);
       outputFieldInfo.setColumn(column);
@@ -2527,38 +2526,38 @@ private:
   }
 
   WrittenColumn<field_parts::NumberColumn> mergeIntCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                            FieldType::Type type, std::vector<BKDWriter::Point>* geoPoints,
+                            const FieldRecordHeader& header, std::vector<BKDWriter::Point>* geoPoints,
                             std::vector<BasicBKDWriter<BKDInt64Traits>::Point>* rangePoints) {
     if (geoPoints) {
-      return writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t doc, int64_t) {
+      return writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t doc, int64_t) {
         geoPoints->push_back({geo::unpackLatitude(value), geo::unpackLongitude(value), doc});
       });
     }
     if (rangePoints) {
       int64_t low = 0;
-      return writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t doc, int64_t valueRank) {
+      return writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t doc, int64_t valueRank) {
         if ((valueRank & 1) == 0) low = value;
         else rangePoints->push_back({low, value, doc});
       });
     }
-    if (type == FieldType::GEO_POINT) {
+    if (header.type == FieldType::GEO_POINT) {
       field_parts::GeoBounds bounds;
-      auto written = writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t, int64_t) {
+      auto written = writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t, int64_t) {
         bounds.include(geo::unpackLatitude(value), geo::unpackLongitude(value));
       });
       if (written.numValues != 0) written.bounds = bounds;
       return written;
     }
-    if (type == FieldType::INTERVAL) {
+    if (header.type == FieldType::INTERVAL) {
       field_parts::IntervalBounds bounds;
-      auto written = writeMergedIntCol(space, sortedFields, type, [&](int64_t value, int32_t, int64_t valueRank) {
+      auto written = writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t, int64_t valueRank) {
         auto& axis = (valueRank & 1) == 0 ? bounds.low : bounds.high;
         axis.include(value, value);
       });
       if (written.numValues != 0) written.bounds = bounds;
       return written;
     }
-    return writeMergedIntCol(space, sortedFields, type, [](int64_t, int32_t, int64_t) {});
+    return writeMergedIntCol(space, sortedFields, header, [](int64_t, int32_t, int64_t) {});
   }
 
   // Merges int64 columns. The output is dense (no docs-with-field bitset, so
@@ -2567,18 +2566,18 @@ private:
   // docs without a value were all deleted.
   template <class EmitValue>
   WrittenColumn<field_parts::NumberColumn> writeMergedIntCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                                  FieldType::Type type, EmitValue emitValue) {
+                                  const FieldRecordHeader& header, EmitValue emitValue) {
     assert(sortedFields.size() == space.segs.size());  // expect non-compacted fields to make the code a little simpler.
 
     auto poolGuard = MemPool::threadLocalPoolGuard();
     auto& pool = poolGuard.pool();
 
-    bool hasEndValueRanks = type == FieldType::INTERVAL
+    bool hasEndValueRanks = header.type == FieldType::INTERVAL
         || std::ranges::any_of(sortedFields, [](const auto* field) {
           return field && field->record->endValueRanks();
         });
     auto valuesOut = postingsWriter.getOutputStream();
-    IntColWriter valuesWriter(*valuesOut, IntColWriter::writesValueSketch(type, hasEndValueRanks));
+    IntColWriter valuesWriter(*valuesOut, header, hasEndValueRanks);
     PresenceWriter docsWriter(pool, postingsWriter, space.ordinal);
     OutputStreamPtr ranksOut;
     std::optional<MonoWriter> endRanks;
@@ -2597,7 +2596,7 @@ private:
       IntColReader reader(*seg.postingsReader, *field->record);
       IntColReader::Iterator docs(reader);
       const auto* sourceEnds = reader.getEndValueRankReader();
-      assert(type != FieldType::INTERVAL || sourceEnds);
+      assert(header.type != FieldType::INTERVAL || sourceEnds);
       int64_t endIn = 0;
       for (int32_t doc = docs.next(); doc != IntColReader::ENDDOC; doc = docs.next()) {
         int64_t startIn = endIn;
@@ -2628,7 +2627,7 @@ private:
     }
     auto presence = docsWriter.finish();
     return {written.column, written.numValues, presence, endValueRanks, {},
-            FieldType::isNumericColumn(type) && !written.bounds.empty() ? field_parts::Bounds(written.bounds) : field_parts::Bounds{}};
+            FieldType::isNumericColumn(header.type) && !written.bounds.empty() ? field_parts::Bounds(written.bounds) : field_parts::Bounds{}};
   }
 
 };

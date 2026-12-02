@@ -35,15 +35,6 @@ bool undeclaredKind(QueryKind kind) {
   }
 }
 
-TermFactsCache* demandCache(Query::PlanningContext& planning) {
-  if (!planning.sharedTermFacts) return nullptr;
-  auto& cache = planning.useSharedTermFacts();
-#ifndef NDEBUG
-  cache.assertOwner();
-#endif
-  return &cache;
-}
-
 std::mutex totalsMutex;
 std::array<ReadVerification::Counts, (size_t)QueryKind::TEST + 1> totals;
 uint64_t opaqueOwners = 0;
@@ -66,7 +57,7 @@ void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
 
 void ReadDeclarer::child(const Query& query, Query::PlanningContext& planning,
                          int32_t flags, float multiplier) {
-  if (ReadVerification::active() && ReadVerification::suppresses(query)) return;
+  if (suppresses(query)) return;
   auto previousPlanning = rootPlanning;
   auto previousSegments = rootSegments;
   if (rootPlanning != &planning) { rootPlanning = &planning; rootSegments = {}; }
@@ -77,22 +68,23 @@ void ReadDeclarer::child(const Query& query, Query::PlanningContext& planning,
 void ReadDeclarer::term(Query::PlanningContext& planning, std::string_view field,
                         std::string_view term, uint8_t products) {
   auto segments = rootPlanning == &planning ? rootSegments : SegmentSet();
-  if (auto* cache = demandCache(planning)) cache->declareTerm(field, term, products, segments);
-  record(planning, field, std::nullopt, 0, segments);
   record(planning, field, term, products, segments);
 }
 
 void ReadDeclarer::field(Query::PlanningContext& planning, std::string_view field, uint8_t products) {
   auto segments = rootPlanning == &planning ? rootSegments : SegmentSet();
-  if (auto* cache = demandCache(planning)) cache->declareField(field, products, segments);
   record(planning, field, std::nullopt, products, segments);
 }
 
-void ReadDeclarer::undeclared(const Query& query) {
-  complete = false;
-  if (auto* verification = ReadVerification::active(); verification && !undeclaredKind(query.getKind())) {
-    verification->fail(std::format("unexpected undeclared query kind {}", (int)query.getKind()));
-  }
+void ReadDeclarer::record(Query::PlanningContext& planning, std::string_view field,
+                          std::optional<std::string_view> term, uint8_t products, SegmentSet segments) {
+  if (!planning.sharedTermFacts) return;
+  auto& cache = planning.useSharedTermFacts();
+#ifndef NDEBUG
+  cache.assertOwner();
+#endif
+  if (term) cache.declareTerm(field, *term, products, segments);
+  else cache.declareField(field, products, segments);
 }
 
 void Query::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t, float) const {
@@ -109,7 +101,7 @@ ReadVerification::~ReadVerification() {
   current = previous;
   if (!aggregate) return;
   for (auto& [key, demands] : declarations) {
-    auto kind = std::get<1>(key)->getKind();
+    auto kind = std::get<1>(key.first)->getKind();
     for (const auto& [lookup, demand] : demands) {
       counts[(size_t)kind].unusedTerms += std::get<2>(lookup).has_value() && !demand.lookedUp;
     }
@@ -122,7 +114,7 @@ ReadVerification::~ReadVerification() {
     totals[i].lookupsExempt += counts[i].lookupsExempt;
     totals[i].unusedTerms += counts[i].unusedTerms;
   }
-  opaqueOwners += opaqueOwner;
+  opaqueOwners += opaqueOwnerCount;
   unscopedLookups += lookupsUnscoped;
   totalFailures += failures;
 }
@@ -145,16 +137,35 @@ bool ReadVerification::report(std::ostream& out) {
 
 void ReadVerification::root(const Query& query, Query::PlanningContext& planning,
                             int32_t flags, float multiplier) {
-  auto [it, inserted] = declarations.try_emplace(key(query, planning, flags, multiplier));
+  auto [it, inserted] = declarations.try_emplace(RootKey{mode(query, planning, flags, multiplier), activeOwner});
   if (!inserted) return;
   auto previousRecording = std::exchange(recording, &it->second);
   auto restore = scope_guard([&] { recording = previousRecording; });
   ReadDeclarer::root(query, planning, flags, multiplier);
 }
 
+const ReadVerification::Demands& ReadVerification::demands(
+    const Query& query, const Query::PlanningContext& planning, int32_t flags, float multiplier) const {
+  auto root = mode(query, planning, flags, multiplier);
+  if (!activeOwner) {
+    auto it = declarations.upper_bound({root, nextOwner});
+    if (it != declarations.begin() && (--it)->first.first == root) return it->second;
+  }
+  return declarations.at({root, activeOwner});
+}
+
 void ReadVerification::record(Query::PlanningContext& planning, std::string_view field,
                               std::optional<std::string_view> term, uint8_t products, SegmentSet segments) {
-  if (recording != nullptr) (*recording)[{&planning, field, term}].add(planning.pool, products, segments);
+  if (!recording) return;
+  if (term) recording->try_emplace({&planning, field, std::nullopt});
+  (*recording)[{&planning, field, term}].add(planning.pool, products, segments);
+}
+
+void ReadVerification::undeclared(const Query& query) {
+  ReadDeclarer::undeclared(query);
+  if (!undeclaredKind(query.getKind())) {
+    fail(std::format("unexpected undeclared query kind {}", (int)query.getKind()));
+  }
 }
 
 ReadVerification::RootScope::RootScope(const Query& query, const Query::PlanningContext& planning,
@@ -172,7 +183,7 @@ ReadVerification::RootScope::RootScope(const Query& query, const Query::Planning
     previousExempt = std::exchange(verification->exempt, std::nullopt);
     return;
   }
-  auto found = verification->declarations.find(key(query, planning, flags, multiplier));
+  auto found = verification->declarations.find({mode(query, planning, flags, multiplier), verification->activeOwner});
   if (found == verification->declarations.end()) {
     verification->fail(std::format("undeclared root mode {} flags {} in op {}", (int)kind, flags, planning.opName));
   }
