@@ -42,6 +42,8 @@ public:
   static constexpr int32_t ENDDOC = std::numeric_limits<int32_t>::max();
   static constexpr int64_t ENDINDEX = std::numeric_limits<int64_t>::max();
 
+  class Points;
+
   struct ForEachOrdStats {
     int64_t pointLoads = 0;
     int64_t bulkLoads = 0;
@@ -129,16 +131,22 @@ private:
   }
 
   [[gnu::always_inline]] void open(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
-                                  auto&& readMetadata) {
+                                  auto&& readMetadata, const char* bound = nullptr) {
     const auto* ord = fieldInfo.ordColumn();
     if (!ord) missingColumn(fieldInfo, "ordinal");
     mode = ord->mode;
     indexing = ord->indexing;
     width = OrdColumnFormat::width(fieldInfo.indexedTotals().numTerms);
     mask = LinearPack::mask32(width);
-    blocks = reader.core().slice(ord->values(), PartKind::COLUMN).data();
-    if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
-      blockMeta = readMetadata(metadata).data();
+    if (bound) {
+      assert(fieldInfo.docsWithField == maxDoc || indexing == field_parts::OrdIndexing::DOC_ID);
+      blocks = bound;
+      if (mode == field_parts::OrdMode::PREDICTED) blockMeta = bound + ord->valuesBytes;
+    } else {
+      blocks = reader.core().slice(ord->values(), PartKind::COLUMN).data();
+      if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
+        blockMeta = readMetadata(metadata).data();
+      }
     }
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
@@ -152,10 +160,12 @@ public:
     });
   }
 
-  OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, auto&& readMetadata)
-      : docs(reader, fieldInfo), values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
+  OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, auto&& readMetadata,
+               const char* bound = nullptr)
+      : docs(bound ? DocsReader(fieldInfo.docsWithField, reader.maxDoc()) : DocsReader(reader, fieldInfo)),
+        values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
         array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    open(reader, fieldInfo, readMetadata);
+    open(reader, fieldInfo, readMetadata, bound);
   }
 
   // Raw direct view used by low-level codecs and format tests.
@@ -455,6 +465,106 @@ public:
   }
 
 
+};
+
+// Catalog-only access to single-valued ordinal columns addressed by doc ID.
+class OrdColReader::Points {
+  field_parts::Slice values;
+  field_parts::Slice metadata;
+  uint64_t count;
+  int32_t numTerms;
+  uint8_t width;
+  bool dense;
+
+  static uint64_t coveredEnd(uint64_t count, uint64_t index, uint8_t width) {
+    if (!width) return count;
+    uint64_t bits = (index + 1) * width;
+    return std::min(count, (bits + 7) / 8 * 8 / width);
+  }
+
+  static LinearPack::Window pointWindow(uint64_t count, uint64_t index, uint8_t width) {
+    return LinearPack::window(count, index, coveredEnd(count, index, width), width);
+  }
+
+  int32_t checkedOrd(int64_t ordinal) const {
+    assert(ordinal >= 0 && ordinal <= numTerms && (ordinal || !dense));
+    return (int32_t)ordinal;
+  }
+
+public:
+  struct Value {
+    LinearPack::Window window;
+    field_parts::Slice slice;
+  };
+
+  static bool supports(const DecodedFieldRecord& field, int32_t maxDoc) {
+    return field.ordColumn() && !field.endValueRanks() &&
+        (field.docsWithField == maxDoc || field.ordColumn()->indexing == field_parts::OrdIndexing::DOC_ID);
+  }
+
+  Points(const DecodedFieldRecord& field, int32_t maxDoc)
+      : values(field.ordColumn()->values()), metadata(field.ordBlockMetadata(maxDoc)),
+        count(maxDoc), numTerms((int32_t)field.indexedTotals().numTerms),
+        width(OrdColumnFormat::width(numTerms)), dense(field.docsWithField == maxDoc) {
+    assert(supports(field, maxDoc));
+  }
+
+  bool allPresent() const { return dense; }
+  bool predicted() const { return metadata.has_value(); }
+
+  Value directWindow(int64_t index) const {
+    auto window = pointWindow(count, index, width);
+    return {window, values.subSlice(window.offset, window.bytes)};
+  }
+
+  field_parts::Slice metadataSlice() const { return metadata; }
+
+  class Predictions {
+    friend class Points;
+    const Points& points;
+    const char* records;
+
+    Predictions(const Points& points, ReadView metadata) : points(points), records(metadata.data()) {}
+
+  public:
+    PredictedBlockInfo blockAt(uint64_t block) const {
+      uint64_t first = block * BLOCK_SIZE;
+      assert(block < (points.count + BLOCK_SIZE - 1) / BLOCK_SIZE);
+      PredictedBlockInfo info;
+      memcpy(&info, records + block * sizeof(info), sizeof(info));
+      uint64_t span = std::min<uint64_t>(BLOCK_SIZE, points.count - first);
+      if (info.bits > 32 || info.payloadOffset > points.values.bytes ||
+          LinearPack::packedByteSize(span, info.bits) > points.values.bytes - info.payloadOffset) {
+        throw SegmentCorruptError("ordinal prediction record exceeds its payload");
+      }
+      return info;
+    }
+  };
+
+  Predictions bindMetadata(ReadView view) const {
+    if (!predicted() || view.size() != metadata.bytes || !view.data()) {
+      throw std::out_of_range("invalid ordinal prediction metadata view");
+    }
+    return Predictions(*this, view);
+  }
+
+  Value residualWindow(int64_t index, const PredictedBlockInfo& info) const {
+    assert(index >= 0 && (uint64_t)index < count && info.bits <= 32);
+    uint64_t rank = index % BLOCK_SIZE;
+    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - (index - rank));
+    auto window = pointWindow(span, rank, info.bits);
+    return {window, values.subSlice(info.payloadOffset + window.offset, window.bytes)};
+  }
+
+  int32_t directOrd(int64_t index, const LinearPack::PackedView& view) const {
+    return checkedOrd(view.select64(index));
+  }
+
+  int32_t predictedOrd(int64_t index, const PredictedBlockInfo& info, uint32_t residual = 0) const {
+    auto prediction = OrdColumnFormat::predict(info, index % BLOCK_SIZE);
+    assert(prediction <= INT64_MAX - residual);
+    return checkedOrd(prediction + residual);
+  }
 };
 
 } // namespace luxir

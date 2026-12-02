@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "luxir/store/OutputStream.h"
+#include "luxir/store/ReadTypes.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -40,6 +41,35 @@ public:
     assert(bits <= MAX_BITS);
     return bits == 0 ? 0 : (1ull << bits) - 1;
   }
+
+  struct Window;
+
+  class PackedView {
+    friend struct Window;
+    const char* data;
+    uint64_t first, end;
+    uint64_t mask;
+    uint8_t bits, firstBit;
+
+    PackedView(ReadView view, const Window& window);
+
+  public:
+    uint64_t select64(uint64_t index) const {
+      assert(index >= first && index < end);
+      if (!bits) return 0;
+      return select64AtBit(data, firstBit + (index - first) * bits, mask);
+    }
+  };
+
+  struct Window {
+    uint64_t first, end; // Element interval at the original packed origin.
+    uint64_t offset, bytes; // Byte interval relative to that origin.
+    uint8_t bits, firstBit;
+
+    PackedView bind(ReadView view) const;
+  };
+
+  static Window window(uint64_t count, uint64_t first, uint64_t end, uint8_t bits);
 
   class Writer {
     OutputStream* out = nullptr;
