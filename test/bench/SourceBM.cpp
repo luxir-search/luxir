@@ -28,8 +28,8 @@ using namespace luxir::test;
 //   BM_StoredBytes/<config>   - bytes per document on disk after a force merge
 //                               of ~2KB article documents (bytes_per_doc):
 //                                 none     no stored text, no source (the index alone)
-//                                 lz4      the old default, no source
-//                                 zstd     the default stored fields, no source
+//                                 lz4      the ordinary default, no source
+//                                 zstd     inline zstd with a dictionary, no source
 //                                 source   _source_ on, text served from it
 //                                 copy     _source_ on, every text field also stored
 
@@ -84,7 +84,7 @@ void BM_SourceFetch(benchmark::State& state, bool source) {
     }
   }
   helper.commit();
-  std::vector<std::string> fields = {source ? "_source" : "title_t"};
+  std::vector<std::string> fields = {source ? "_source_" : "title_t"};
   for (auto _ : state) {
     auto req = localReq(helper.getSearchEngine());
     req->collection("main").topDocs("q").matchQuery("body_t", "fox").fields(fields).limit(100);
@@ -115,13 +115,19 @@ void BM_StoredBytes(benchmark::State& state, StoredConfig config) {
     CollectionHelper helper;
     helper.clear();
     SchemaBuilder b;
-    if (config == StoredConfig::LZ4) b.storedResource(Postings::STORED_DEFAULT_RESOURCE).codec = api::StoredResourceDef_::Codec::LZ4;
+    if (config == StoredConfig::ZSTD) {
+      auto& stored = b.storedResource(Postings::STORED_DEFAULT_RESOURCE);
+      stored.codec = api::StoredResourceDef::Codec::ZSTD;
+      stored.zstd_dictionary = true;
+      stored.chunk_size_bytes = 16384;
+      stored.max_docs_per_chunk = 128;
+    }
+    if (config == StoredConfig::SOURCE) b.storedResource(Postings::STORED_DEFAULT_RESOURCE).stored_copy = false;
     if (config == StoredConfig::SOURCE || config == StoredConfig::COPY) b.storedResource(Postings::SOURCE_RESOURCE);
     for (auto name : {"title_t", "abstract_t"}) {
       auto& f = b.field(name);
       f.type = api::FieldDef::FieldClass::TEXT;
       if (config == StoredConfig::NONE) f.stored = false;
-      if (config == StoredConfig::COPY) f.stored_copy = true;
     }
     b.set(helper.collection());
     for (int64_t offset = 0; offset < count; offset += 5000) {

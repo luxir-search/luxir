@@ -659,6 +659,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
   uint64_t adviceBytes = 0;
   for (auto& bundle : segs) {
     if (bundle.core->hasCachedBaseImages()) readFlags |= BASE;
+    if (bundle.source) readFlags |= SOURCE;
     if (bundle.live && core->liveAdviceOrds.size() < SegmentLive::MAX_ADVICE_FILES
         && adviceBytes < SegmentLive::MAX_ADVICE_BYTES) {
       uint64_t bytes = bundle.live->adviceBytes();

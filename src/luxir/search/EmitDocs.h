@@ -53,7 +53,6 @@
 #include "luxir/search/ValueOutput.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/NumericUtils.h"
-#include "luxir/util/log.h"
 #include "luxir/util/StrRef.h"
 #include "luxir/util/geo.h"
 #include "luxir/util/Signal.h"
@@ -359,7 +358,7 @@ inline void loadStrCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
   loadStrColWithTargets(req, reader, infos, fieldType, starget, mtarget, present, segDocs, runs, loaders, mr, flags, retrieval);
 }
 
-// The _source pseudo-field: each document as it was submitted, from the
+// The _source_ pseudo-field: each document as it was submitted, from the
 // segment's source store. A string column holding raw JSON text (the JSON
 // response splices it in unquoted); docs without a stored source stay missing,
 // or fail the request when it requires every hit's source (an export).
@@ -378,7 +377,7 @@ inline void loadSource(SearchRequest& req, IndexReader& reader, std::span<const 
     auto missing = [&](RowIndex idx, const char* why) {
       if (!req.requireSource) return;
       throw RequestError(std::format("document {} of segment {} has {} stored source; source=true needs every "
-                                     "hit stored (fetch _source without it to get null for such documents)",
+                                     "hit stored (fetch _source_ without it to get null for such documents)",
                                      segDocs[idx].docId(), segment.segInfo.seg_id, why), "missing_source");
     };
     if (!source) {
@@ -800,10 +799,15 @@ inline bool hasStoredValue(const StoredReq& r, size_t slot) {
 // them when it holds its field values at all (source::holdsFieldValues), and
 // they are read back out of it as ingest stored them.  A doc whose record does
 // not hold them had them stored, so it has none.
-inline void loadSourceBackedValues(SourceReader* source, std::span<const StoredReq* const> reqs,
-                                   std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs,
-                                   std::pmr::memory_resource& mr) {
-  if (!source) return;
+inline void loadSourceBackedValues(SourceReader& source, const StoredFieldsMetadata& metadata,
+                                   std::span<const StoredReq> fieldsToLoad, std::span<RowIndex> idxSpan,
+                                   std::span<const segdoc> segDocs, std::pmr::memory_resource& mr) {
+  std::vector<const StoredReq*> reqs;
+  for (const auto& r : fieldsToLoad) {
+    int32_t fid = metadata.fieldId(r.fieldName);
+    if (fid >= 0 && metadata.sourceBacked((size_t)fid)) reqs.push_back(&r);
+  }
+  if (reqs.empty()) return;
   SourceReader::Cursor cursor;
   SourceReader::Fields fields;
   source::Record record;
@@ -818,17 +822,17 @@ inline void loadSourceBackedValues(SourceReader* source, std::span<const StoredR
           window.push_back(segDocs[idxSpan[j]].docId());
         }
       }
-      source->prefetch(window, cursor);
+      source.prefetch(window, cursor);
     }
     bool parsed = false;
     for (auto* r : reqs) {
       if (hasStoredValue(*r, idx)) continue;
       if (!parsed) {
         // idxSpan is in doc order, so consecutive docs share a decompressed block.
-        auto status = source->fetch(segDocs[idx].docId(), cursor, record);
+        auto status = source.fetch(segDocs[idx].docId(), cursor, record);
         if (status == SourceReader::Status::UNREADABLE) {
-          LOG_WARN("stored field {} of doc {} lives in source {}, which cannot be read", r->fieldName,
-                   segDocs[idx].docId(), source->name());
+          throw std::runtime_error(std::format("stored field {} of doc {} may live in unreadable source {}",
+                                              r->fieldName, segDocs[idx].docId(), source.name()));
         }
         if (status != SourceReader::Status::OK) break;
         if (!fields.parse(record)) break;
@@ -930,7 +934,7 @@ inline void loadStoredFields(SearchRequest& req, IndexReader& reader, IndexReade
     loadCachedStoredFields(req, reader, infos, reqsOwned, segDocs, runs, loaders, mr, flags, *retrieval);
     return;
   }
-  addFieldLoader(loaders, runs, [&req, &reader, infos, reqs = std::move(reqsOwned), segDocs, &mr, flags](std::span<RowIndex> idxSpan) {
+  addFieldLoader(loaders, runs, [&req, &reader, infos, &reqs = reqsOwned, segDocs, &mr, flags](std::span<RowIndex> idxSpan) {
     auto segNum = segDocs[idxSpan.front()].segment();
     loadStoredFieldsForSegment(req, reader, segNum, infos.at(segNum), reqs, idxSpan, segDocs, mr, flags, nullptr);
   });
@@ -1002,7 +1006,7 @@ inline luxir::api::Map* scatterColumnsToRows(const SearchResponse::ColumnsType& 
 // retains the request spelling; physicalName + fieldType identify the source.
 // fieldType is resolved from the request schema at selector resolution, so explicit-name
 // errors surface before any batch is assembled and the emit loop does no
-// per-batch schema lookups; kind selects the physical, score, version, extra, or _source
+// per-batch schema lookups; kind selects the physical, score, version, extra, or _source_
 // (the document as submitted, as raw JSON) source.
 // discovered: from an empty or wildcard selector (COLUMNS leaves such a column
 // out of a batch where it has no value).  infos and storedInfos are bound with the
@@ -1139,9 +1143,9 @@ inline size_t missingSlotBytes(const luxir::api::Column& col) {
 // Settle one batch's placement after finishPendingCols.  columnFields[i] is
 // the ReturnField behind response column i and columnPresent[i] its slot
 // tracker (null when untracked, see forEachPresent); later columns (_score_)
-// always stay.  ROWS moves every column to docs, _source included, so a
-// document without a stored source has no _source key in its row.  Under
-// ADAPTIVE and COLUMNS a requested _source is never dropped or moved: it stays
+// always stay.  ROWS moves every column to docs, _source_ included, so a
+// document without a stored source has no _source_ key in its row.  Under
+// ADAPTIVE and COLUMNS a requested _source_ is never dropped or moved: it stays
 // a column and a missing one renders as null.  COLUMNS leaves out a
 // discovered column with no present value; a named one is always present.
 // ADAPTIVE leaves out every column with no present value and moves a column
@@ -1172,7 +1176,7 @@ inline void placeBatchColumns(luxir::api::DocFormat placement,
     if (placement == luxir::api::DocFormat::ROWS) {
       fate[i] = MOVE;
     } else if (rf.kind == ReturnField::Kind::SOURCE) {
-      // A requested _source stays a column under ADAPTIVE and COLUMNS, so a
+      // A requested _source_ stays a column under ADAPTIVE and COLUMNS, so a
       // missing one renders as null; only ROWS moves it into docs with the rest.
     } else if (placement == luxir::api::DocFormat::ADAPTIVE || rf.discovered) {
       size_t p = 0;
@@ -1465,6 +1469,12 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     registerColumn();
   }
 
+  std::vector<const StoredGroup*> groupsWithSource;
+  auto sourceBackedRun = [](const StoredGroup& group, std::span<RowIndex> rows) {
+    auto segment = group.docs[rows.front()].segment();
+    auto* info = group.infos.at(segment);
+    return info && info->stored() && info->stored()->sourceBacked ? info : nullptr;
+  };
   for (auto& [resourceName, group] : storedByResource) {
     auto& reqs = group.reqs;
     auto& sourceReader = *group.reader;
@@ -1482,6 +1492,12 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
         default: return false;
       }
     });
+    // A fitted column slot must never look like a physical stored copy to
+    // source projection. Keep both passes on the stored-resource path here.
+    if (sourceReader.hasSources() && std::ranges::any_of(runs, [&](auto rows) { return sourceBackedRun(group, rows); })) {
+      useColumns = false;
+      groupsWithSource.push_back(&group);
+    }
     if (useColumns) {
       for (const auto& r : reqs) {
         loadStrColWithTargets(req, sourceReader, r.infos, *r.fieldType, r.starget, r.mtarget, r.present,
@@ -1514,6 +1530,20 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   }
 
   if (retrieval) retrieval->resolve();
+
+  // Project values left out of the stored chunks only after both direct and
+  // cached readers have filled the slots for physical copies.
+  for (const auto* group : groupsWithSource) {
+    for (auto rows : runs) {
+      auto* info = sourceBackedRun(*group, rows);
+      if (!info) continue;
+      auto& segment = group->reader->segments()[group->docs[rows.front()].segment()];
+      if (auto* source = segment.source()) {
+        const auto& metadata = *segment.postingsReader().openStoredMetadata(*info);
+        loadSourceBackedValues(*source, metadata, group->reqs, rows, group->docs, mr);
+      }
+    }
+  }
 
   // A column value of PackedTerm::MIN_FITTED_LEN bytes or more may be a
   // term fitted to the term space rather than the source (or a genuine
@@ -1801,7 +1831,7 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     }
   }
   // The emitter synthesizes scores; retrieval also exposes virtual versions.
-  for (std::string_view reserved : {"_score_", "_version_"}) {
+  for (std::string_view reserved : {"_score_", "_version_", "_source_", "_source"}) {
     if (extraNames.contains(reserved)) {
       throw RequestError("Extra column '" + std::string(reserved)
                          + "' conflicts with a reserved output name; choose a different extra column name");
@@ -1846,12 +1876,12 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
       picked.push_back({f, {}, nullptr, ReturnField::Kind::SCORE, false});
       return;
     }
-    if (f == "_source") {
+    if (Postings::isSourceField(f)) {
+      if (std::ranges::any_of(picked, [](const ReturnField& field) { return field.kind == ReturnField::Kind::SOURCE; })) return;
       // Segments written while the store was on keep serving it after it is turned off.
-      bool stored = req.schema->source.enabled || std::ranges::any_of(reader.segments(),
-          [](const Segment& segment) { return segment.source() != nullptr; });
+      bool stored = req.schema->source.enabled || reader.hasSources();
       if (!stored) {
-        throw RequestError("_source is not stored: declare the _source_ stored resource in the collection's schema",
+        throw RequestError("_source_ is not stored: declare the _source_ stored resource in the collection's schema",
                            "invalid_field");
       }
       picked.push_back({f, {}, nullptr, ReturnField::Kind::SOURCE, false});

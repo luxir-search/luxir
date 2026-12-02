@@ -1730,11 +1730,11 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     segInfo->baseFiles = std::move(descriptors);
     segInfo->catalog = catalog;
     segInfo->liveFile = std::move(liveFile);
-    segInfo->sharedFiles = sharedFilesOf(segInfo->segId, segInfo->creatorEpoch, segInfo->baseFiles);
     segInfo->minVersion = inverter.minVersion;
     segInfo->maxVersion = inverter.maxVersion;
     segInfo->schema = inverter.schema->binding;
     segInfo->sourceGen = inverter.sourceGen;
+    if (segInfo->sourceGen) segInfo->sharedFiles = sharedFilesOf(segInfo->segId, segInfo->creatorEpoch, segInfo->baseFiles);
     auto& postings = inverter.getPostingsWriter();
     if (auto& range = postings.idRange) segInfo->idRange.store(std::make_shared<const IdRange>(std::move(*range)));
     segInfo->idDictionaryBlocks.store(postings.idDictionaryBlocks.value_or(0));
@@ -2023,10 +2023,23 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   // build exception later in this function) can retry durability on a later
   // commit attempt.  applyDeletes above routes liveDocs filenames through
   // seg->unsyncedFiles for exactly this reason.
+  // Shared files follow manifest references across merges. The last published
+  // inventory proves which names are durable even if the original owners
+  // have been replaced. Add each new dependency once.
+  std::shared_ptr<const CommitSnapshot> previous;
+  boost::unordered_flat_set<std::string_view> shared;
   for (auto seg : segsToKeep) {
     if (!seg->unsyncedFiles.empty()) {
       filesToSync.insert(filesToSync.end(),
                          seg->unsyncedFiles.begin(), seg->unsyncedFiles.end());
+    }
+    if (seg->sharedFiles.empty()) continue;
+    if (!previous) {
+      previous = lastSnapshot.load();
+      for (const auto& file : previous->files) shared.insert(file.name);
+    }
+    for (const auto& file : seg->sharedFiles) {
+      if (shared.insert(file.name).second) filesToSync.push_back(file.name);
     }
   }
 
@@ -3019,10 +3032,6 @@ void IndexWriter::seedSourceDictionary(std::vector<FileDescriptor> files) {
 void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
                                    SourceDocMap docMap,
                                    const Schema& schema, SegInfo& out, std::string& relocatedFile) {
-  // No input keeps sources: nothing to carry and nothing to spend. With the
-  // store turned off the inputs' maps are left behind, which lets their files go.
-  if (std::ranges::none_of(segs, [](const SegInfo* seg) { return seg->sourceGen != 0; })) return;
-  if (!schema.source.enabled) return;
   std::vector<SourceMap> maps(segs.size());
   std::vector<const SourceMap*> inputs(segs.size(), nullptr);
   for (size_t i = 0; i < segs.size(); i++) {
@@ -3033,6 +3042,7 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
                                                                   segs[i]->sourceGen), segs[i]->maxDoc);
     inputs[i] = &maps[i];
   }
+  recoverSourceDictionary();
   // The first merge holding enough source trains the store's dictionary; it
   // compresses what this merge relocates and every later flush.
   auto format = schema.source.dictionaryFormat();
@@ -3065,7 +3075,6 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
   for (const auto& ref : merged.map.files) {
     if (merged.written && ref.name == merged.written->name) {
       out.baseFiles.push_back(*merged.written);
-      out.unsyncedFiles.push_back(ref.name);
       continue;
     }
     bool found = false;
@@ -3073,14 +3082,6 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
       auto file = std::ranges::find(seg->sharedFiles, ref.name, &FileDescriptor::name);
       if (file == seg->sharedFiles.end()) continue;
       out.baseFiles.push_back(*file);
-      // A source file of a segment that has not committed yet is not durable; syncing
-      // one that is costs a call, and the inputs' sync lists are not safe to read here.
-      // A missing file stays referenced (its docs are lost already) but cannot be
-      // synced, and must not fail every later commit.
-      bool missing = std::ranges::contains(merged.unreadable, ref.name) && [&] {
-        try { return !dir.openFile(ref.name); } catch (const std::exception&) { return true; }
-      }();
-      if (!missing) out.unsyncedFiles.push_back(ref.name);
       found = true;
       break;
     }
@@ -3094,7 +3095,6 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
 }
 
 bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
-  recoverSourceDictionary();
   // Started once there are sources to merge (or on a failure), so a pass that
   // finds nothing to merge does not count as a merge.
   std::optional<MetricWork> metric;
@@ -3372,23 +3372,16 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       SegmentMerger merger(sourceCores, liveDocsPtrs, pwriter, *indexRamBudget,
                            termPartitionMinBytes, termPartitionMinRangeBytes,
                            termPartitionMaxRanges, *mergeSchema, storedDictionaries);
-      if (!mergeSchema->source.enabled) {
-        // The store is off, so this merge drops the inputs' sources: the
-        // stored-field values they hold move into stored fields first.
-        // Unreadable must not mean garbage: a map that does not load fails the
-        // merge, which is retried.
-        std::vector<std::shared_ptr<SourceReader>> sources(segs.size());
-        bool any = false;
-        for (size_t i = 0; i < segs.size(); i++) {
-          if (segs[i]->sourceGen == 0) continue;
-          sources[i] = std::make_shared<SourceReader>(
-              dir, Postings::getSourceMapFileName(Postings::segmentKey(segs[i]->segId, segs[i]->creatorEpoch),
-                                                  segs[i]->sourceGen),
-              segs[i]->maxDoc, segs[i]->baseFiles);
-          if (!sources[i]->mapLoaded()) throw std::runtime_error("source map " + sources[i]->name() + " is unreadable");
-          any = true;
-        }
-        if (any) merger.droppedSources = std::move(sources);
+      bool hasSources = std::ranges::any_of(segs, [](const SegInfo* seg) { return seg->sourceGen != 0; });
+      if (hasSources && !mergeSchema->source.enabled) {
+        // Open a discarded source only if a stored resource needs its values.
+        merger.openDroppedSource = [&](size_t i) -> std::unique_ptr<SourceReader> {
+          const auto& seg = *segs[i];
+          if (!seg.sourceGen) return {};
+          return std::make_unique<SourceReader>(dir,
+              Postings::getSourceMapFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), seg.sourceGen),
+              seg.maxDoc, seg.baseFiles);
+        };
       }
       merger.merge();
 
@@ -3410,13 +3403,15 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       if (pwriter.idRange) newSegInfo->idRange.store(std::make_shared<const IdRange>(std::move(*pwriter.idRange)));
       if (pwriter.idDictionaryBlocks) newSegInfo->idDictionaryBlocks.store(*pwriter.idDictionaryBlocks);
 
-      phase = "merge_source";
-      std::vector<SourceDocMapping> sourceDocMaps(segs.size());
-      for (size_t i = 0; i < segs.size(); i++) {
-        auto [remap, base] = merger.docMapping(i);
-        sourceDocMaps[i] = {remap, base};
+      if (hasSources && mergeSchema->source.enabled) {
+        phase = "merge_source";
+        std::vector<SourceDocMapping> sourceDocMaps(segs.size());
+        for (size_t i = 0; i < segs.size(); i++) {
+          auto [remap, base] = merger.docMapping(i);
+          sourceDocMaps[i] = {remap, base};
+        }
+        mergeSourceFiles(segs, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
       }
-      mergeSourceFiles(segs, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
       auto diffGuard = indexRamBudget->forceAcquire(0);
       std::unique_ptr<screaming::RAMFixedBitSet> outputLiveBits;
       boost::unordered_flat_set<std::string> attemptedOverlays, matchedSelectors;

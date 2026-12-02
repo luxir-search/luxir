@@ -104,7 +104,52 @@ static std::string_view docId(const luxir::api::Map& doc, const FieldNameMap& fi
 }
 
 
-static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::UndoMark& requestMark) {
+class SourceCapture {
+  const source::SourceFilter* filter;
+  std::string json;
+  std::string filteredJson;
+  std::vector<std::byte> bytes;
+  std::pmr::monotonic_buffer_resource arena;
+
+public:
+  explicit SourceCapture(const source::SourceFilter& filter) : filter(filter.empty() ? nullptr : &filter) {}
+
+  void add(Inverter& inverter, const api::Map& doc, std::optional<std::string_view> raw,
+           std::string_view id, uint64_t version, uint8_t flags) {
+    if (filter) flags |= source::kFlagFiltered;
+    std::string_view body;
+    bool asJson = raw.has_value();
+    if (asJson) {
+      json.clear();
+      source::minifyJson(*raw, json);
+      body = json;
+      if (filter) {
+        filteredJson.clear();
+        asJson = filter->filterJson(json, filteredJson);
+        body = filteredJson;
+      }
+    }
+    if (asJson) {
+      flags |= source::kFlagMinifiedJson;
+    } else {
+      const api::Map* kept = &doc;
+      api::Map filtered;
+      if (filter) {
+        arena.release();
+        filtered = filter->filterMap(doc, arena);
+        kept = &filtered;
+      }
+      bytes.clear();
+      if (!api::encode(*kept, bytes)) throw std::runtime_error("failed to serialize document source");
+      body = std::string_view((const char*)bytes.data(), bytes.size());
+      flags |= source::kFlagProtoMap;
+    }
+    inverter.addSource(id, body, version, flags);
+  }
+};
+
+static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::UndoMark& requestMark,
+                   const std::optional<source::SourceFilter>& requestFilter) {
   auto& request = *msg.req;
   const bool allOrNone = request.all_or_none;
   const bool returnIds = request.return_ids;
@@ -117,25 +162,15 @@ static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::
   // first docid this request's adds will use; needed for all_or_none rollback.
   const int32_t firstDoc = inverter.getMaxDoc();
 
-  // Collections that store their source keep each document as it was submitted:
-  // the JSON bytes the transport retained, else the document as a serialized Map.
-  // Source includes/excludes (the request's, else the collection's) narrow it.
-  const bool keepSource = inverter.schema->source.enabled;
-  const bool rawAligned = msg.rawDocs.size() == request.docs.size();
-  std::optional<source::SourceFilter> requestFilter;
-  if (!request.source_includes.empty() || !request.source_excludes.empty()) {
-    try {
-      requestFilter.emplace(request.source_includes, request.source_excludes);
-    } catch (const std::invalid_argument& e) {
-      throw RequestError(e.what());
-    }
+  std::optional<SourceCapture> capture;
+  uint8_t sourceFlags = 0;
+  std::span<const std::string_view> rawDocs;
+  if (inverter.schema->source.enabled) {
+    capture.emplace(requestFilter ? *requestFilter : inverter.schema->source.filter);
+    if (request.allow_dups) sourceFlags |= source::kFlagAllowDups;
+    if (!fieldMap.identity()) sourceFlags |= source::kFlagMapped;
+    if (msg.rawDocs.size() == request.docs.size()) rawDocs = msg.rawDocs;
   }
-  const source::SourceFilter* sourceFilter = requestFilter ? &*requestFilter : &inverter.schema->source.filter;
-  if (sourceFilter->empty()) sourceFilter = nullptr;
-  std::string sourceJson;
-  std::string filteredJson;
-  std::vector<std::byte> sourceMap;
-  std::pmr::monotonic_buffer_resource filterArena;
 
   int32_t failed = 0;
   int32_t docIndex = -1;
@@ -146,41 +181,10 @@ static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::
     inverter.startDoc();
 
     try {
-      if (keepSource) {
-        uint8_t flags = request.allow_dups ? source::kFlagAllowDups : 0;
-        // A narrowed body must never pass for the whole document (a rebuild from
-        // source would silently lose the dropped paths).
-        if (sourceFilter) flags |= source::kFlagFiltered;
-        // Renamed keys would make the body name the wrong fields.
-        if (!fieldMap.identity()) flags |= source::kFlagMapped;
-        std::string_view body;
-        bool asJson = rawAligned;
-        if (asJson) {
-          sourceJson.clear();
-          source::minifyJson(msg.rawDocs[(size_t)docIndex], sourceJson);
-          body = sourceJson;
-          if (sourceFilter) {
-            filteredJson.clear();
-            asJson = sourceFilter->filterJson(sourceJson, filteredJson);
-            body = filteredJson;
-          }
-        }
-        if (asJson) {
-          flags |= source::kFlagMinifiedJson;
-        } else {
-          const luxir::api::Map* kept = &doc;
-          luxir::api::Map filtered;
-          if (sourceFilter) {
-            filterArena.release();
-            filtered = sourceFilter->filterMap(doc, filterArena);
-            kept = &filtered;
-          }
-          sourceMap.clear();
-          if (!luxir::api::encode(*kept, sourceMap)) throw std::runtime_error("failed to serialize document source");
-          body = std::string_view((const char*)sourceMap.data(), sourceMap.size());
-          flags |= source::kFlagProtoMap;
-        }
-        inverter.addSource(idOf(doc), body, msg.updateVersion, flags);
+      if (capture) {
+        std::optional<std::string_view> raw;
+        if (!rawDocs.empty()) raw = rawDocs[(size_t)docIndex];
+        capture->add(inverter, doc, raw, idOf(doc), msg.updateVersion, sourceFlags);
       }
       objectFields.index(inverter, doc, fieldMap);
 
@@ -281,6 +285,14 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
     }
   } count{*this, *iw.metrics, *iw.collectionMetrics};
   validateFieldMap(*req);
+  std::optional<source::SourceFilter> requestFilter;
+  if (!req->source_includes.empty() || !req->source_excludes.empty()) {
+    try {
+      requestFilter.emplace(req->source_includes, req->source_excludes);
+    } catch (const std::invalid_argument& e) {
+      throw RequestError(e.what());
+    }
+  }
 
   // Check if we need an inverter for either deletes or adds
   bool needInverter = !req->delete_ids.empty() || !req->docs.empty();
@@ -344,7 +356,7 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
   try {
     // Process document additions
     if (!req->docs.empty()) {
-      update(*this, inverter, requestMark);
+      update(*this, inverter, requestMark, requestFilter);
     }
 
     // Size-based auto-flush is checked ONCE here, at the end of the batch - never

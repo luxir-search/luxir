@@ -2692,17 +2692,12 @@ message FieldDef {
 
   // Keep canonical source text before analysis/normalization for TEXT/STRING/ID
   // retrieval. Defaults to true for TEXT, false otherwise; unused on other types.
-  // With the collection's "_source_" store on, a stored TEXT/STRING value is
-  // served from the document's source instead of being written a second time
-  // (see stored_copy).
   optional bool stored = 7;
 
-  // With "_source_" on, a stored TEXT/STRING field is retrieved from each
-  // document's source and is written to stored fields only for documents whose
-  // source does not hold it as indexed (source includes/excludes, a request
-  // field_map). True also keeps the stored copy for every document: a fetch
-  // decompresses less but the value takes its bytes twice. Unset inherits the
-  // parent's setting, else false. Ignored without "_source_".
+  // With "_source_" enabled, false serves a stored root TEXT/STRING field from
+  // the document source when it contains the value as indexed. Otherwise the
+  // field keeps its stored copy. Unset inherits from the parent if set there,
+  // then from the selected stored resource.
   optional bool stored_copy = 31;
 
   // Stored-field group for stored TEXT/STRING/ID values, e.g. "_stored_body_",
@@ -2805,33 +2800,34 @@ message FieldDef {
 //
 // The reserved resource "_source_" is the optional store of every document as
 // it was submitted (see docs/design/source-store.md). It always uses the
-// SEPARATED layout: files of their own that no search, warmup or segment open
-// reads. Declaring it turns the store on for documents indexed afterwards;
-// retrieve a document with fields ["_source"], or export it with format=docs
+// SEPARATED layout, with files apart from the ordinary index data. Source
+// contents are read on demand. Declaring it turns the store on for documents indexed afterwards;
+// retrieve a document with fields ["_source_"], or export it with format=docs
 // and source=true. No field may name it as its stored_resource.
 message StoredResourceDef {
   enum Codec {
-    LZ4 = 0;  // fastest compression and decompression, about 1.7 times the bytes of zstd
-    ZSTD = 1; // with a trained dictionary, about 40% smaller than lz4 at a few more us per chunk
+    LZ4 = 0;  // fast compression and decompression
+    ZSTD = 1; // smaller chunks for repetitive text such as logs, at more CPU
   }
-  // Chunk compression; absent selects zstd.
+  // Chunk compression; absent selects lz4 for inline resources or zstd for "_source_".
   optional Codec codec = 1;
 
   // ZSTD level from 1 (fastest) to 22 (smallest). Absent selects 3. Only valid
   // with codec zstd.
   optional int32 zstd_level = 2;
 
-  // Target uncompressed bytes per chunk, 1024 to 4194304; absent selects 16384.
+  // Target uncompressed bytes per chunk, 1024 to 4194304. Absent selects
+  // 65536 for inline zstd and 16384 otherwise.
   // Larger chunks compress better without a dictionary, but each retrieval
   // decompresses a whole chunk.
   optional int32 chunk_size_bytes = 3;
 
-  // Most documents per chunk, 1 to 65536; absent selects 128. A chunk closes at
-  // whichever of the byte and document limits comes first.
+  // Most documents per chunk, 1 to 65536. Absent selects 128 for inline lz4,
+  // 1024 for inline zstd, or a byte limit alone for "_source_".
   optional int32 max_docs_per_chunk = 4;
 
   // One ZSTD dictionary per resource, shared by its segments (for "_source_",
-  // by its files). Absent means true with codec zstd; false turns it off. The
+  // by its files). Absent means true only for "_source_" with codec zstd. The
   // first merge with at least 100 times the capacity (at most 8 MiB) of live
   // data trains it; earlier segments have none. Helps most with small chunks;
   // decoding can be slower with large chunks. No automatic retraining: changing
@@ -2885,6 +2881,10 @@ message StoredResourceDef {
   // (UpdateRequest.source_includes).
   repeated string includes = 12;
   repeated string excludes = 13;
+
+  // Inline resources only. Default for FieldDef.stored_copy on fields assigned
+  // to this resource. Absent means true: keep the ordinary stored copy.
+  optional bool stored_copy = 14;
 }
 
 message SchemaDef {

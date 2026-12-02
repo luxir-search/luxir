@@ -32,6 +32,7 @@ protected:
     SchemaBuilder b;
     auto& source = b.storedResource(Postings::SOURCE_RESOURCE);
     if (configure) configure(source);
+    b.storedResource(Postings::STORED_DEFAULT_RESOURCE).stored_copy = false;
     auto& multi = b.field("body_ts");
     multi.parent = "_t";
     multi.multi = api::FieldDef::MultiMode::ARRAY;
@@ -68,10 +69,10 @@ protected:
   }
 
   // Whether doc `doc` of the first segment has `field` in its stored fields.
-  bool storedHas(std::string_view field, int32_t doc) {
+  bool storedHas(std::string_view field, int32_t doc, std::string_view resource = Postings::STORED_DEFAULT_RESOURCE) {
     auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
     auto& postings = reader->segments()[0].postingsReader();
-    const auto* info = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+    const auto* info = postings.fieldInfo(resource);
     if (!info) return false;
     StoredFieldsReader stored(postings, *info);
     return stored.readField(doc, field, [](std::span<const std::string_view>) {});
@@ -95,18 +96,29 @@ TEST_F(SourceBackedStoredTest, textIsServedFromSourceAsStored) {
   EXPECT_FALSE(storedHas("body_ts", 0));
 }
 
-TEST_F(SourceBackedStoredTest, storedCopyKeepsBoth) {
+TEST_F(SourceBackedStoredTest, storedCopiesFollowResourcePolicyAndFieldOverrides) {
   enableSource();
   SchemaBuilder b;
-  auto& title = b.field("title_t");
-  title.type = api::FieldDef::FieldClass::TEXT;
-  title.stored_copy = true;
+  b.storedResource("_summary_");
+  auto& title = b.field("title");
+  title.parent = "_t";
+  title.stored_resource = "_summary_";
+  auto& keep = b.templ("_keep");
+  keep.parent = "_t";
+  keep.stored_copy = true;
+  b.field("subtitle").parent = "_keep";
+  auto& body = b.field("body");
+  body.parent = "_keep";
+  body.stored_copy = false;
   b.set(helper.collection());
-  ASSERT_TRUE(helper.index(flatdoc("id", "a", "title_t", "kept", "body_t", "src"), UpdateMessage::COMMIT).success);
-  EXPECT_TRUE(storedHas("title_t", 0));
-  EXPECT_FALSE(storedHas("body_t", 0));
-  EXPECT_EQ((std::vector<std::string>{"kept"}), values("title_t"));
-  EXPECT_EQ((std::vector<std::string>{"src"}), values("body_t"));
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "title", "summary", "subtitle", "kept", "body", "source"),
+                           UpdateMessage::COMMIT).success);
+  EXPECT_TRUE(storedHas("title", 0, "_summary_"));
+  EXPECT_TRUE(storedHas("subtitle", 0));
+  EXPECT_FALSE(storedHas("body", 0));
+  EXPECT_EQ((std::vector<std::string>{"summary"}), values("title"));
+  EXPECT_EQ((std::vector<std::string>{"kept"}), values("subtitle"));
+  EXPECT_EQ((std::vector<std::string>{"source"}), values("body"));
 }
 
 TEST_F(SourceBackedStoredTest, sourcesThatCannotGiveTheValueBackStoreIt) {

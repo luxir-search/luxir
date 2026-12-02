@@ -941,6 +941,7 @@ struct StoredResourceDef {
   std::optional<std::int32_t> max_files;
   std::optional<bool> zstd_dictionary;                          // align 1
   std::optional<bool> enabled;
+  std::optional<bool> stored_copy;
 };
 struct MergePolicyDef {
   std::string_view name;
