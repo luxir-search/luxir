@@ -445,8 +445,8 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
 }
 
 
-// Runs on the follow-up message that indexes this message's patched
-// documents, with the inverter already at this message's update version.
+// Runs in this message's commit, which indexes its patched documents, with
+// the inverter already at this message's update version.
 void ProtoUpdateMessage::indexPatchedDocs(IndexWriter& iw, Inverter& inverter) {
   unused(iw);
   const FieldNameMap fieldMap(*req);

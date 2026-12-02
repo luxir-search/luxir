@@ -225,18 +225,26 @@ request's own commit, which has applied every earlier update:
    is its newest live document born before the request's version, found with
    the id filter and a term seek in every segment of the commit's snapshot. A
    live document born later means a newer write already replaced it
-   (`superseded`), or a newer unpublished patch result is the base (below).
+   (`superseded`). An earlier request's patch result is in a segment by then:
+   that request's commit, which ran first, indexed it.
    The base's record is fetched and rendered as JSON; a
    filtered, mapped, damaged or missing record fails the patch.
 2. **Apply.** `source::PatchDoc` edits the JSON in place: it splits only the
    objects and arrays an operation descends into, so every untouched value
    keeps its bytes. Patches of one id in one request chain in order. A result
    equal to the base writes nothing.
-3. **Index.** After the commit publishes, a follow-up message indexes each
-   changed document through the ordinary ingest path (the record becomes its
-   new source), with the request's update version as its birth and overwrite
-   on, so its delete watermark retires the base like any overwrite. The
-   follow-up's commit publishes them and completes the request.
+3. **Index.** The same commit indexes each changed document through the
+   ordinary ingest path (the record becomes its new source) into an inverter
+   of its own, with the request's update version as its birth and overwrite
+   on, and flushes it on the commit thread. Its segment and its overwrite
+   deletes are registered like any flush; the commit then applies deletes a
+   second time, over the segments as they now are, skipping the packets the
+   first application already applied to a segment. The overwrite deletes end
+   the base documents, and newer packets reach the patched documents. The
+   commit syncs and publishes once, base deletes and patched documents
+   together, and completes the request: a patch request costs one commit,
+   like an overwrite. Patches always commit (they force `commit`, without
+   `commit_within_ms`), since their outcomes are known only in the commit.
 
 Commits are serial, so steps 1 and 2 run first where the request is handled,
 beside other requests, against the published reader
@@ -244,24 +252,21 @@ beside other requests, against the published reader
 patches it, and keeps the outcomes with the base's birth. The commit still
 finds every base itself (an id filter and a term seek per segment, no record
 fetch), and takes the speculation only when it finds the same base; when a
-write the published reader did not hold changed the id, or a newer unpublished
-patch result is the base, it fetches and applies as above. Concurrent patch
+write the published reader did not hold changed the id (an earlier patch
+request committing meanwhile, for one), it fetches and applies as above. Concurrent patch
 requests therefore scale like overwrites instead of queueing behind one
 another's fetches.
 
 Between the request's admission and that publication, the request's version
 pins delete retirement: the delete frontier and every commit's retirement stop
-below it. A newer overwrite or delete of a patched id, committed before the
-patched document reaches a segment, would otherwise retire its packet and
-leave the patched document live beside it; pinned, the packet stays pending
-and reaches the patched document's segment. A commit that fails before it
-publishes discards its resolution, so the request's patches had no effect.
-
-A message admitted while an earlier one's patched documents are resolved but
-not yet indexed must build on them. The writer keeps those documents by id
-(`unpublishedPatches`) until their follow-up completes; resolution takes such
-a document as the base when it is newer than every segment document of the
-id and no packet the commit applied deletes the id after it.
+below it. A newer overwrite or delete of a patched id, flushed before the
+patched document reaches a segment, would otherwise retire its packet (a
+delete pass can run while the commit waits for its flushes) and leave the
+patched document live beside it; pinned, the packet stays pending and the
+commit's second application, or a later one, applies it to the patched
+document's segment. A commit that fails before it publishes fails the
+request; a patched segment it already flushed is published by a later commit,
+like the documents of any request whose commit failed after its flush.
 
 Writers start their update versions `2^32` past the manifest's when they reopen
 an index, so a version acknowledged before a crash, or by a primary a

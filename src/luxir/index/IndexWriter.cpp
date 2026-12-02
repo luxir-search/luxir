@@ -534,38 +534,27 @@ void IndexWriter::MergeCommitMessage::done(IndexWriter& iw) {
   mergeMessage->done(iw);
 }
 
-void IndexWriter::PatchApplyMessage::handle(IndexWriter& iw) {
-  UpdateMessage& orig = *origMessage;
-  // The current schema, like any new document. The inverter takes the
-  // original message's version for every document it indexes here.
-  Inverter& inverter = iw.obtainInverter(orig.updateVersion, {});
-  inverter.overwrite = true;
-  inverter.coerceContext.dateMathNowEpochMillis = orig.dateMathNowMillis;
+void IndexWriter::flushPatchedDocs(UpdateMessage& msg) {
+  // The current schema, like any new document. A fresh inverter: a pooled one
+  // holds later messages' documents and deletes, which this commit must not
+  // publish ahead of their own.
+  Inverter* inverter;
+  {
+    const std::lock_guard lock(indexMutex);
+    inverter = &newInverterLocked(msg.updateVersion, getSchema());
+  }
+  inverter->overwrite = true;
+  inverter->coerceContext.dateMathNowEpochMillis = msg.dateMathNowMillis;
   try {
-    orig.indexPatchedDocs(iw, inverter);
+    msg.indexPatchedDocs(*this, *inverter);
   } catch (...) {
-    inverter.fail(std::current_exception());
-    iw.releaseInverter(inverter, true);
+    inverter->fail(std::current_exception());
+    releaseInverter(*inverter, true, true);
+    segmentFlushBody(*inverter);
     throw;
   }
-  iw.releaseInverter(inverter, inverter.shouldFlush(iw.perInverterRamBytes, iw.perInverterMaxDocs));
-}
-
-void IndexWriter::PatchApplyMessage::done(IndexWriter& iw) {
-  UpdateMessage* orig = origMessage;
-  orig->resultingCommit = resultingCommit;
-  if (result.errored()) {
-    std::runtime_error error("indexing the patched documents failed: " + std::string(result.what()));
-    orig->result.setException(error);
-  }
-  iw.unpinPatches(*orig);
-  delete this;
-  orig->done(iw);
-}
-
-void IndexWriter::forgetUnpublishedPatches(const UpdateMessage& msg) {
-  const std::lock_guard lock(indexMutex);
-  boost::unordered::erase_if(unpublishedPatches, [&](const auto& entry) { return entry.second.owner == &msg; });
+  releaseInverter(*inverter, true, true);
+  if (auto failure = segmentFlushBody(*inverter)) std::rethrow_exception(failure);
 }
 
 void IndexWriter::pinPatches(UpdateMessage& msg) {
@@ -577,8 +566,6 @@ void IndexWriter::pinPatches(UpdateMessage& msg) {
 
 void IndexWriter::unpinPatches(UpdateMessage& msg) {
   if (!msg.patchPinned) return;
-  // Published, or never to be: later patches read the segments again.
-  forgetUnpublishedPatches(msg);
   // Every patch message completes through here exactly once: count outcomes.
   if (msg.result.errored() || msg.patchOutcomes.size() != msg.patches.size()) {
     metrics->add(MetricCounter::PATCHES_FAILED, msg.patches.size());
@@ -602,20 +589,6 @@ void IndexWriter::unpinPatches(UpdateMessage& msg) {
   msg.patchPinned = false;
   markRetirableLocked();
   requestDeletePassLocked();
-}
-
-bool IndexWriter::submitPatchApply(UpdateMessage& msg) {
-  auto apply = std::make_unique<PatchApplyMessage>();
-  apply->origMessage = &msg;
-  apply->commit = UpdateMessage::COMMIT;
-  // On a refused submission the caller completes msg; a submission the start
-  // node rejects completes it through PatchApplyMessage::done.
-  if (!submitUpdate(apply.get())) {
-    forgetUnpublishedPatches(msg);
-    return false;
-  }
-  apply.release();
-  return true;
 }
 
 namespace {
@@ -846,27 +819,6 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
     }
     return it->second.get();
   };
-  // A delete or overwrite of `id` newer than `after` among the packets this
-  // commit applied: it ended any document of the id born at or before `after`.
-  auto deletedAfter = [&](std::string_view id, uint64_t after) {
-    for (const auto& packet : app.selected.deletes) {
-      if (packet->getLargestVersion() <= after) continue;
-      for (auto span : packet->lists()) {
-        for (const auto& entry : span) {
-          if (entry.val().deleteWatermark > after && (std::string_view)entry == id) return true;
-        }
-      }
-    }
-    return false;
-  };
-  auto keepPatched = [&](UpdateMessage::PatchedDoc&& patched) {
-    {
-      const std::lock_guard lock(indexMutex);
-      unpublishedPatches[patched.id] = {&msg, version,
-                                        patched.deleted ? std::nullopt : std::optional<std::string>(patched.body)};
-    }
-    msg.patchedDocs.push_back(std::move(patched));
-  };
 
   for (auto id : ids) {
     const auto& indexes = byId[id];
@@ -903,25 +855,7 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
         }
       }
       baseVersion = baseBirth;
-      // An earlier message's patched state of the id, resolved but not yet
-      // indexed, is newer than any segment document it replaces, unless a
-      // write after it ended it.
-      bool fromUnpublished = false;
       if (!superseded) {
-        const std::lock_guard lock(indexMutex);
-        if (auto it = unpublishedPatches.find(std::string(id)); it != unpublishedPatches.end()) {
-          const auto& pending = it->second;
-          if (pending.version < version && (!baseSeg || pending.version > baseVersion)) {
-            fromUnpublished = true;
-            baseSeg = nullptr;
-            if (pending.body && !deletedAfter(id, pending.version)) {
-              base = *pending.body;
-              baseVersion = pending.version;
-            }
-          }
-        }
-      }
-      if (!superseded && !fromUnpublished) {
         if (auto it = msg.patchSpeculations.find(std::string(id)); it != msg.patchSpeculations.end()) {
           auto& candidate = it->second;
           if (candidate.hasBase == (baseSeg != nullptr)
@@ -930,7 +864,7 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
           }
         }
       }
-      if (baseSeg && !superseded && !fromUnpublished && !speculation) {
+      if (baseSeg && !superseded && !speculation) {
         auto& source = sourceOf(baseSeg);
         source::Record record;
         auto status = source.reader->fetch(baseDoc, source.cursor, record);
@@ -951,7 +885,7 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
 
     if (speculation) {
       for (size_t k = 0; k < indexes.size(); k++) msg.patchOutcomes[indexes[k]] = std::move(speculation->outcomes[k]);
-      if (speculation->changed) keepPatched(std::move(speculation->patched));
+      if (speculation->changed) msg.patchedDocs.push_back(std::move(speculation->patched));
       continue;
     }
 
@@ -964,7 +898,7 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
     patched.deleted = !applied.current;
     if (applied.current) patched.body = std::move(*applied.current);
     patched.patchIndexes = std::move(applied.patchIndexes);
-    keepPatched(std::move(patched));
+    msg.patchedDocs.push_back(std::move(patched));
   }
   msg.patchSpeculations.clear();
 }
@@ -1415,30 +1349,32 @@ Inverter& IndexWriter::obtainInverter(uint64_t updateVersion, std::shared_ptr<Sc
       inverter = idle;
     }
   }
-  if (!inverter) {
-    auto newInverter = std::make_unique<Inverter>(
-        dir, ++lastSegId, writerEpoch, pinned, indexRamBudget,
-        [this](std::string_view resource, const StoredChunkFormat& format) {
-          return storedDictionaries.lookup(resource, format);
-        });
-    newInverter->sourceSeq = &nextSourceSeq;
-    newInverter->getPostingsWriter().idFilterOptions = idFilterOptions;
-    inverter = newInverter.get();
-    inverter->updateVersions(updateVersion);
-    busyInverters.emplace(inverter, std::move(newInverter));
-  }
-  else {
-    inverter->updateVersions(updateVersion);
-    auto it = idleInverters.find(inverter);
-    busyInverters.emplace(inverter, std::move(it->second));
-    idleInverters.erase(it);
-  }
+  if (!inverter) return newInverterLocked(updateVersion, std::move(pinned));
+  inverter->updateVersions(updateVersion);
+  auto it = idleInverters.find(inverter);
+  busyInverters.emplace(inverter, std::move(it->second));
+  idleInverters.erase(it);
   // Coercion context never leaks across update-message acquisitions. The
   // normal protobuf path immediately installs its request clock; custom/test
   // messages without one fall back to call-time DATE coercion.
   inverter->coerceContext = {};
   inverter->acquisitionMaxDoc = inverter->getMaxDoc();
   return *inverter;
+}
+
+Inverter& IndexWriter::newInverterLocked(uint64_t updateVersion, std::shared_ptr<Schema> schema) {
+  auto newInverter = std::make_unique<Inverter>(
+      dir, ++lastSegId, writerEpoch, std::move(schema), indexRamBudget,
+      [this](std::string_view resource, const StoredChunkFormat& format) {
+        return storedDictionaries.lookup(resource, format);
+      });
+  newInverter->sourceSeq = &nextSourceSeq;
+  newInverter->getPostingsWriter().idFilterOptions = idFilterOptions;
+  Inverter& inverter = *newInverter;
+  inverter.updateVersions(updateVersion);
+  busyInverters.emplace(&inverter, std::move(newInverter));
+  inverter.acquisitionMaxDoc = inverter.getMaxDoc();
+  return inverter;
 }
 
 
@@ -1558,7 +1494,8 @@ void IndexWriter::pressureShedIdleLocked() {
   }
 }
 
-void IndexWriter::releaseInverter(Inverter& inverter, bool flush) {
+void IndexWriter::releaseInverter(Inverter& inverter, bool flush, bool flushHere) {
+  assert(flush || !flushHere);
   // The undo scope is the update message that held this inverter; marks must
   // not outlive the release.
   inverter.clearUndoLog();
@@ -1607,7 +1544,7 @@ void IndexWriter::releaseInverter(Inverter& inverter, bool flush) {
     assert(success);
     flushingIt->second->ramGuard.markDraining((int64_t)inverter.retainedDeleteBytes());
     it = busyInverters.erase(it);
-    if (!segmentFlushNode->try_put(&inverter)) {
+    if (!flushHere && !segmentFlushNode->try_put(&inverter)) {
       throw std::runtime_error("Segment flush node rejected a released inverter");
     }
   }
@@ -2099,7 +2036,7 @@ void IndexWriter::deletePassRetryFired() {
 
 // Inverter for the segment should already be in the flushingInverters list.
 // This is called in parallel.  The inverter will be deleted.
-void IndexWriter::segmentFlushBody(Inverter& inverter) {
+std::exception_ptr IndexWriter::segmentFlushBody(Inverter& inverter) {
   MetricWork metric(*metrics, MetricStage::FLUSH);
   INDEX_DEBUG("segmentFlushBody: inverter={} commitInfo={} msg.leftToFlush={}", inverter,
               (void*)inverter.commitInfo,
@@ -2259,6 +2196,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
 
   // Destroy before removing an aborted segment's files.
   uint64_t segId = inverterPtr->getPostingsWriter().segId;
+  std::exception_ptr failure = aborted ? inverterPtr->failure() : nullptr;
   inverterPtr.reset();
   if (aborted) {
     try {
@@ -2267,6 +2205,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
       LOG_ERROR("Failed to clean files for aborted segment s{}: {}", Postings::segmentKey(segId, writerEpoch), e.what());
     }
   }
+  return failure;
 }
 
 void IndexWriter::DeleteApplication::select(const std::shared_ptr<const SortedDeletes>& packet, bool fromPending) {
@@ -2384,23 +2323,27 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     const std::lock_guard lock(indexMutex);
     inFlightVectorSelectors.clear();
   });
+  auto captureLocked = [&](DeleteApplication& into) {
+    // A commit applies every pending batch and carried packet. publishOnly
+    // commits retire nothing; their batches stay pending.
+    for (const auto& batch : pendingDeletes.deletes) into.select(batch, true);
+    for (const auto& [_, seg] : segInfos) {
+      for (const auto& packet : seg->personalDeletes.deletes) into.select(packet, false);
+    }
+    // A message whose patches are not yet indexed keeps newer packets: they
+    // must still reach the documents it will index under its version.
+    into.retireThrough = msg.publishOnly ? 0 : std::min(msg.updateVersion, patchPinFloorLocked());
+    msg.commitInfo->highestUpdateVersion =
+      std::max({msg.commitInfo->highestUpdateVersion, durableUpdateVersion, preparedDeleteVersion, msg.updateVersion,
+                into.pending.getLargestVersion()});
+    pinSnapshotLocked(into);
+  };
   {
     const std::lock_guard<std::mutex> lock(indexMutex);
     if (!vectorSelectors.empty()) {
       inFlightVectorSelectors = std::move(vectorSelectors);
     }
-    // A commit applies every pending batch and carried packet. publishOnly
-    // commits retire nothing; their batches stay pending.
-    for (const auto& batch : pendingDeletes.deletes) app.select(batch, true);
-    for (const auto& [_, seg] : segInfos) {
-      for (const auto& packet : seg->personalDeletes.deletes) app.select(packet, false);
-    }
-    // A message whose patches are not yet indexed keeps newer packets: they
-    // must still reach the documents it will index under its version.
-    app.retireThrough = msg.publishOnly ? 0 : std::min(msg.updateVersion, patchPinFloorLocked());
-    msg.commitInfo->highestUpdateVersion =
-      std::max({durableUpdateVersion, preparedDeleteVersion, msg.updateVersion, app.pending.getLargestVersion()});
-    pinSnapshotLocked(app);
+    captureLocked(app);
   }
 
   // If a segmentMerge kicks off here, it could be merging segments without deletes applied yet.
@@ -2409,11 +2352,34 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
               app.targets.size(), app.segs.size());
   applyDeletes(app);
   reconcileDeletes(app);
+  // The application this commit publishes: the second one when it indexes
+  // patched documents.
+  DeleteApplication patchedApp(*this);
+  DeleteApplication* published = &app;
   // Every update through this commit's version is applied above, so each
   // patched id's newest document is now known.
   if (!msg.publishOnly && !msg.patches.empty()) {
     resolvePatches(msg, app);
     Signal::emit("patchesResolved", &msg);
+    if (!msg.patchedDocs.empty()) {
+      // The patched documents are indexed and published by this commit, so
+      // the request completes after one sync and publication. Their segment
+      // and overwrite deletes (at msg's version) are registered like any
+      // flush, so a second application captures them: the overwrite deletes
+      // end the base documents, and packets newer than msg's version, which
+      // msg's pin kept pending, reach the patched documents. A packet the
+      // first application applied to a segment is not applied to it again.
+      flushPatchedDocs(msg);
+      Signal::emit("patchedDocsFlushed", &msg);
+      patchedApp.after = &app;
+      {
+        const std::lock_guard<std::mutex> lock(indexMutex);
+        captureLocked(patchedApp);
+      }
+      applyDeletes(patchedApp);
+      reconcileDeletes(patchedApp);
+      published = &patchedApp;
+    }
   }
 
   // Collect filenames that need to be fsynced before the commit point.
@@ -2425,7 +2391,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   std::vector<SegInfo*> toDelete;
   {
     const std::lock_guard<std::mutex> lock(indexMutex);
-    for (auto* seg : app.segs) {
+    for (auto* seg : published->segs) {
       if (seg->liveDocs == 0) {
         toDelete.push_back(seg);
       }
@@ -2504,8 +2470,9 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   {
     const std::lock_guard<std::mutex> lock(indexMutex);
     // Retire only batches in this snapshot. Later flushes may have registered
-    // more while deletes were applied.
-    retirePendingLocked(app);
+    // more while deletes were applied. A second application selected every
+    // batch the first did: none retires in between.
+    retirePendingLocked(*published);
     // A published application lifts a failed pass's hold.
     deletePassBackoff = {};
     deletePassHeld = false;
@@ -2534,17 +2501,12 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
 
   // Delete segment files only after the IndexInfo file is written.
   app.unpin();
+  patchedApp.unpin();
   tryDeleteSegments();
 
   if (msg.maxSegments > 0) {
     enqueueForceMerge(msg); // completion ownership transfers here; don't access msg below.
     return false;
-  }
-  if (!msg.patchedDocs.empty()) {
-    // The patched documents are indexed and published by a follow-up message,
-    // which completes msg; completion ownership transfers with it.
-    if (submitPatchApply(msg)) return false;
-    msg.result.setException(IndexWriterClosedError("index writer is closed"));
   }
   return true;
 }
@@ -4553,17 +4515,21 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
   oneapi::tbb::this_task_arena::isolate([&] {
     std::vector<SegmentDeletes> work;
     work.reserve(app.targets.size());
+    boost::unordered_flat_set<const SegInfo*> appliedBefore;
+    if (app.after) appliedBefore.insert(app.after->segs.begin(), app.after->segs.end());
     for (SegInfo* seg : app.targets) {
       // Packets apply span by span, unmerged: a document goes when any fact for
       // its id outranks its birth, which is what a merged maximum would decide.
       auto& target = work.emplace_back(*seg);
-      auto add = [&](const SortedDeletes& packet) {
-        if (packet.sourceSegId == seg->segId || !mayApplyDeletes(*seg, packet)) return;
-        for (auto span : packet.lists()) target.spans.push_back(span);
+      bool earlier = appliedBefore.contains(seg);
+      auto add = [&](const std::shared_ptr<const SortedDeletes>& packet) {
+        if (packet->sourceSegId == seg->segId || !mayApplyDeletes(*seg, *packet)) return;
+        if (earlier && app.after->selected.deletes.contains(packet)) return;
+        for (auto span : packet->lists()) target.spans.push_back(span);
       };
-      for (const auto& packet : app.pending.deletes) add(*packet);
+      for (const auto& packet : app.pending.deletes) add(packet);
       for (const auto& packet : seg->personalDeletes.deletes) {
-        if (!app.pending.deletes.contains(packet) && app.selected.deletes.contains(packet)) add(*packet);
+        if (!app.pending.deletes.contains(packet) && app.selected.deletes.contains(packet)) add(packet);
       }
       if (target.spans.empty()) work.pop_back();
     }
