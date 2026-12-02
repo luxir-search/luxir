@@ -202,6 +202,7 @@ defaults and constraints are described in the comments and guides.
 - [`SimpleQuery`](#message-luxir.simplequery)
 - [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats)
 - [`SortSpec`](#message-luxir.sortspec)
+- [`SourceNormalization`](#message-luxir.sourcenormalization)
 - [`StatsRequest`](#message-luxir.statsrequest)
 - [`StatsResponse`](#message-luxir.statsresponse)
 - [`StatsTotals`](#message-luxir.statstotals)
@@ -1594,13 +1595,18 @@ Search effort for IVF indexes.
 
 ### luxir.LinearFusion
 
-Weighted linear fusion of normalized scores: fused\_score(d) = sum over sources s of weight\_s \* normalized\_s(d), where weight\_s comes from Fusion.weights and sources without d contribute nothing. Each source's scores are normalized over its ranked list after merging across segments. Sources must rank by relevance score: a source with a sort other than score descending (optionally followed by \_docid\_ ascending) is rejected.
+Weighted linear fusion of normalized scores: fused\_score(d) = sum over sources s of weight\_s \* normalized\_s(d), where weight\_s comes from Fusion.weights and sources without d contribute nothing. Each source's scores are normalized over its ranked list after merging across segments. Sources must rank by relevance score: a source with a sort other than score descending (optionally followed by \_docid\_ ascending) is rejected.<br><br>normalization and its parameters apply to every source; per\_source replaces them for the named sources. In every normalization a NaN score contributes 0 (the document stays a candidate) and statistics cover only finite scores.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.linearfusion.normalization"></a>[`normalization`](#field-luxir.linearfusion.normalization) | 1 | [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization) | singular | unset selects MIN\_MAX |
+| <a id="field-luxir.linearfusion.min"></a>[`min`](#field-luxir.linearfusion.min) | 2 | `double` | optional | FIXED bounds, both required with FIXED and rejected otherwise: finite, within float range, and max &gt; min.<br><br>FIXED lower bound |
+| <a id="field-luxir.linearfusion.max"></a>[`max`](#field-luxir.linearfusion.max) | 3 | `double` | optional | FIXED upper bound |
+| <a id="field-luxir.linearfusion.scale"></a>[`scale`](#field-luxir.linearfusion.scale) | 4 | `double` | optional | SIGMOID parameters, rejected with other normalizations.<br><br>SIGMOID: finite and &gt; 0; unset selects 1 |
+| <a id="field-luxir.linearfusion.midpoint"></a>[`midpoint`](#field-luxir.linearfusion.midpoint) | 5 | `double` | optional | SIGMOID: finite; unset selects 0 |
+| <a id="field-luxir.linearfusion.per_source"></a>[`per_source`](#field-luxir.linearfusion.per_source) | 6 | map&lt;`string`, [`SourceNormalization`](#message-luxir.sourcenormalization)&gt; | map | Per-source normalization keyed by source name. An entry replaces the normalization and all of its parameters for that source; every key must name a source. |
 
 <a id="message-luxir.listcollectionsresponse"></a>
 
@@ -2544,6 +2550,22 @@ Shared stores only: how recently this node confirmed the selected snapshot.
 | <a id="field-luxir.sortspec.vars"></a>[`vars`](#field-luxir.sortspec.vars) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
 | <a id="field-luxir.sortspec.dir"></a>[`dir`](#field-luxir.sortspec.dir) | 10 | [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir) | singular |  |
 
+<a id="message-luxir.sourcenormalization"></a>
+
+### luxir.SourceNormalization
+
+One source's normalization in LinearFusion.per\_source; the fields mean what the LinearFusion fields of the same names mean.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.sourcenormalization.normalization"></a>[`normalization`](#field-luxir.sourcenormalization.normalization) | 1 | [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization) | singular | unset selects MIN\_MAX |
+| <a id="field-luxir.sourcenormalization.min"></a>[`min`](#field-luxir.sourcenormalization.min) | 2 | `double` | optional | FIXED lower bound |
+| <a id="field-luxir.sourcenormalization.max"></a>[`max`](#field-luxir.sourcenormalization.max) | 3 | `double` | optional | FIXED upper bound |
+| <a id="field-luxir.sourcenormalization.scale"></a>[`scale`](#field-luxir.sourcenormalization.scale) | 4 | `double` | optional | SIGMOID: finite and &gt; 0; unset selects 1 |
+| <a id="field-luxir.sourcenormalization.midpoint"></a>[`midpoint`](#field-luxir.sourcenormalization.midpoint) | 5 | `double` | optional | SIGMOID: finite; unset selects 0 |
+
 <a id="message-luxir.statsrequest"></a>
 
 ### luxir.StatsRequest
@@ -3144,7 +3166,15 @@ SINGLE is one value; DEFAULT enables the type's default multi mode. SET sorts an
 
 | Value | Number | Description |
 |---|---|---|
-| <a id="value-luxir.linearfusion.normalization.min_max"></a>[`MIN_MAX`](#value-luxir.linearfusion.normalization.min_max) | 0 | (score - min) / (max - min) over the source's ranked list, so its best document gets 1 and its worst gets 0. A list whose scores are all equal (including a single document) normalizes every document to 1. NaN scores contribute 0 and are left out of min and max; +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.min_max"></a>[`MIN_MAX`](#value-luxir.linearfusion.normalization.min_max) | 0 | (score - min) / (max - min) over the source's ranked list, so its best document gets 1 and its worst gets 0. A list whose scores are all equal (including a single document) normalizes every document to 1. +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.none"></a>[`NONE`](#value-luxir.linearfusion.normalization.none) | 1 | Raw scores, unchanged; +inf and -inf saturate to the largest finite float of their sign. For a transform of your own, put it in a rescore expression on the source. |
+| <a id="value-luxir.linearfusion.normalization.l2"></a>[`L2`](#value-luxir.linearfusion.normalization.l2) | 2 | score / sqrt(sum of score^2). Signs are kept. A zero norm normalizes every document to 0; +inf normalizes to 1 and -inf to -1. |
+| <a id="value-luxir.linearfusion.normalization.l1"></a>[`L1`](#value-luxir.linearfusion.normalization.l1) | 3 | score / sum of \|score\|. Signs are kept. A zero sum normalizes every document to 0; +inf normalizes to 1 and -inf to -1. |
+| <a id="value-luxir.linearfusion.normalization.max"></a>[`MAX`](#value-luxir.linearfusion.normalization.max) | 4 | score / max \|score\|. Signs are kept, so a list of negative scores maps into \[-1, 0). A zero maximum normalizes every document to 0; +inf normalizes to 1 and -inf to -1. |
+| <a id="value-luxir.linearfusion.normalization.z_score"></a>[`Z_SCORE`](#value-luxir.linearfusion.normalization.z_score) | 5 | max(0, (score - mean) / stddev + 2), with the sample standard deviation (n - 1). The shift ranks a document the source did not return (which contributes 0) as two standard deviations below the mean rather than at it, so a returned document never ranks under a missing one, and results are non-negative. A list with fewer than two finite scores or a zero stddev normalizes every document to 2; +inf takes the list's highest result and -inf normalizes to 0. |
+| <a id="value-luxir.linearfusion.normalization.dbsf"></a>[`DBSF`](#value-luxir.linearfusion.normalization.dbsf) | 6 | Distribution-based score fusion: min-max between mean - 3 \* stddev and mean + 3 \* stddev (sample stddev), clamped to \[0, 1\]. A list with fewer than two finite scores or a zero stddev normalizes every document to 0.5; +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.fixed"></a>[`FIXED`](#value-luxir.linearfusion.normalization.fixed) | 7 | (score - min) / (max - min) with the request's min and max, clamped to \[0, 1\]. Depends on no other document, so scores are stable across pages and source limits. +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.sigmoid"></a>[`SIGMOID`](#value-luxir.linearfusion.normalization.sigmoid) | 8 | 1 / (1 + exp(-(score - midpoint) / scale)). Depends on no other document. +inf normalizes to 1 and -inf to 0. |
 
 <a id="enum-luxir.match.operator"></a>
 
