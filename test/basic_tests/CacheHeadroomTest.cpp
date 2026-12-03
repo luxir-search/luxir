@@ -5,6 +5,7 @@
 #include "luxir/store/cache/PinPath.h"
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/StorageAllocationAccount.h"
 #include "test/CollectionHelper.h"
@@ -23,6 +24,7 @@ public:
   uint64_t bytes = 0;
   uint64_t charges = 0;
   uint64_t releases = 0;
+  bool allowsResidentRead() const noexcept override { return true; }
   void charge(uint64_t n) override { bytes += n; ++charges; }
   void release(uint64_t n) noexcept override { EXPECT_GE(bytes, n); bytes -= n; ++releases; }
 };
@@ -89,16 +91,32 @@ INSTANTIATE_TEST_SUITE_P(Protection, CacheHeadroomModes, ::testing::Bool());
 TEST(CacheHeadroomTest, ColdMaterializationAfterSwitchKeepsTheOriginalTicket) {
   auto core = std::make_shared<cache::RangeCache>(options());
   CachedInputFile file(core, source(), {});
+  std::optional<CachedInputFile> other;
   { ReadScope warmup(ReadRole::OPERATION, {}); warmup.pin(range(file)); }
   auto pins = std::make_shared<Pins>();
   [[maybe_unused]] auto before = core->stats();
   {
     ReadScope reads(ReadRole::REQUEST, pins);
     ASSERT_TRUE(reads.tryPin(range(file)));
+    ReadScopeAccess access(reads);
+    auto firstProbe = access.headroomFile(file);
+    ASSERT_TRUE(firstProbe);
+    ReadPart first(file, 0, CHUNK, PartKind::DOCS);
+    ASSERT_NE(nullptr, firstProbe.tryData(first, 0, 1));
+    other.emplace(core, source(4 * CHUNK, "two"), nullptr);
+    auto secondProbe = access.headroomFile(*other);
+    ASSERT_TRUE(secondProbe);
+    ReadPart second(*other, 2 * CHUNK, 19, PartKind::DOCS);
+    EXPECT_EQ(nullptr, secondProbe.tryData(second, 0, 19));
     EXPECT_EQ(0u, core->reclaim(CHUNK, true));
     EXPECT_TRUE(core->stats().draining);
-    auto view = reads.pin(range(file, 2 * CHUNK, 19));
+    auto view = reads.pin(second.whole());
     EXPECT_EQ((char)((2 * CHUNK) % 113), view[0]);
+    EXPECT_EQ(0u, core->reclaim(2 * CHUNK, true));
+    auto* firstData = firstProbe.tryData(first, 0, 1);
+    ASSERT_TRUE(firstData);
+    EXPECT_EQ((char)0, *firstData);
+    EXPECT_EQ(view.data(), secondProbe.tryData(second, 0, 19));
     EXPECT_STREQ("headroom", reads.protection());
     EXPECT_EQ(0u, pins->charges);
 #ifndef NDEBUG
@@ -107,7 +125,7 @@ TEST(CacheHeadroomTest, ColdMaterializationAfterSwitchKeepsTheOriginalTicket) {
     EXPECT_EQ(1u, core->stats().headroomRequests);
   }
   ASSERT_TRUE(waitForCache([&] { return !core->stats().draining; }));
-  EXPECT_GT(core->reclaim(CHUNK, true), 0u);
+  EXPECT_EQ(2 * CHUNK, core->reclaim(2 * CHUNK, true));
   EXPECT_EQ(0u, pins->releases);
 }
 

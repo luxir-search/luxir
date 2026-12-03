@@ -38,10 +38,11 @@ struct CacheImage {
   ReadScopeAccess pins{request};
 
   explicit CacheImage(bool headroom = false, std::function<void(HookPoint)> hook = {}, uint32_t chunks = 4,
-                      std::function<bool()> discard = {}) {
-    auto bytes = std::shared_ptr<char[]>(new char[chunks * chunk]);
-    for (uint64_t i = 0; i < chunks * chunk; ++i) bytes[i] = expected(i);
-    source = std::make_shared<RAMReadSource>(bytes, chunks * chunk, ReadIdentity{"test", "resident", "file", "1"});
+                      std::function<bool()> discard = {}, uint64_t trim = 0) {
+    uint64_t size = chunks * chunk - trim;
+    auto bytes = std::shared_ptr<char[]>(new char[size]);
+    for (uint64_t i = 0; i < size; ++i) bytes[i] = expected(i);
+    source = std::make_shared<RAMReadSource>(bytes, size, ReadIdentity{"test", "resident", "file", "1"});
     cache::CacheOptions opts;
     opts.headroom = headroom;
     opts.chunkBytes = chunk;
@@ -90,6 +91,77 @@ TEST(ResidentReadTest, SlackCrossingSurvivesUnrelatedReclaimThenRefills) {
   view = read.tryBind(f.range(chunk - 1));
   ASSERT_TRUE(view);
   for (uint32_t i = 0; i <= kReadViewSlack; ++i) EXPECT_EQ(f.expected(chunk - 1 + i), view->data()[i]);
+}
+
+// Two real cache parts with an independently checked logical boundary.
+class TypedDictionary final : public InputFile {
+  void checkRead(ReadExtent extent, PartKind kind) const override {
+    if (kind == PartKind::TERM_BLOCKS && extent.end() <= chunk) return;
+    if (kind == PartKind::TERM_OFFSETS && extent.offset() >= chunk) return;
+    throw std::invalid_argument("wrong dictionary part");
+  }
+public:
+  explicit TypedDictionary(CacheImage& f) : InputFile(f.cache, f.source, {}) {}
+  ReadRange range(uint64_t offset, uint64_t length, PartKind kind) {
+    return ReadPart(*this, offset, length, kind).whole();
+  }
+};
+
+TEST(ResidentReadTest, AdjacentViewsKeepTheirTypedChecks) {
+  for (bool headroom : {false, true}) {
+    SCOPED_TRACE(headroom);
+    CacheImage f(headroom);
+    f.warm();
+    TypedDictionary file(f);
+    ResidentRead read(f.pins, file);
+    auto block = file.range(chunk - 3, 3, PartKind::TERM_BLOCKS);
+    auto offsets = file.range(chunk, 5, PartKind::TERM_OFFSETS);
+    auto both = read.tryBindAdjacent(block, offsets);
+    ASSERT_TRUE(both);
+    EXPECT_EQ(3u, (*both)[0].size());
+    EXPECT_EQ(5u, (*both)[1].size());
+    for (uint32_t i = 0; i < 3; ++i) EXPECT_EQ(f.expected(chunk - 3 + i), (*both)[0][i]);
+    for (uint32_t i = 0; i < 5; ++i) EXPECT_EQ(f.expected(chunk + i), (*both)[1][i]);
+    EXPECT_EQ(headroom ? 0u : 1u, f.count(0));
+    EXPECT_EQ(headroom ? 0u : 1u, f.count(1));
+    EXPECT_FALSE(read.tryBindAdjacent(block, f.range(chunk, 5)));
+    EXPECT_FALSE(read.tryBindAdjacent(block, file.range(chunk + 1, 5, PartKind::TERM_OFFSETS)));
+    EXPECT_THROW(read.tryBindAdjacent(block, file.range(chunk, 5, PartKind::TERM_BLOCKS)), std::invalid_argument);
+    EXPECT_THROW(read.tryBindAdjacent(file.range(chunk - 3, 4, PartKind::TERM_BLOCKS),
+                                    file.range(chunk + 1, 5, PartKind::TERM_OFFSETS)), std::invalid_argument);
+    EXPECT_THROW(file.range(chunk, f.file->size(), PartKind::TERM_OFFSETS), std::out_of_range);
+    auto empty = file.range(chunk, 0, PartKind::TERM_OFFSETS);
+    EXPECT_FALSE(ResidentRead::fitsAdjacent(block, empty, 1));
+    EXPECT_TRUE(ResidentRead::fitsAdjacent(block, empty, 2));
+    both = read.tryBindAdjacent(block, empty);
+    ASSERT_TRUE(both);
+    EXPECT_TRUE((*both)[1].empty());
+    EXPECT_EQ(f.expected(chunk), (*both)[0].data()[3]);
+    EXPECT_EQ(headroom ? 0u : 1u, f.count(1));
+  }
+}
+
+TEST(ResidentReadTest, HeadroomProbeChecksTheSlackAndTheLogicalPart) {
+  CacheImage f(true, {}, 2, {}, 3);
+  f.warm(0, chunk - kReadViewSlack);
+  TypedDictionary file(f);
+  auto probe = f.pins.headroomFile(file);
+  ASSERT_TRUE(probe);
+  ReadPart blocks(file, 0, chunk, PartKind::TERM_BLOCKS);
+  ASSERT_NE(nullptr, probe.tryData(blocks, chunk - kReadViewSlack - 1, 1));
+  EXPECT_EQ(nullptr, probe.tryData(blocks, chunk - kReadViewSlack, 1));
+  EXPECT_THROW(probe.tryData(blocks, chunk, 1), std::out_of_range);
+  ReadPart wrong(file, 0, chunk, PartKind::TERM_OFFSETS);
+  EXPECT_THROW(probe.tryData(wrong, 0, 1), std::invalid_argument);
+  f.warm(chunk, f.file->size() - chunk);
+  auto* crossing = probe.tryData(blocks, chunk - 1, 1);
+  ASSERT_TRUE(crossing);
+  EXPECT_EQ(f.expected(chunk - 1), *crossing);
+  ReadPart tail(file, f.file->size() - 1, 1, PartKind::TERM_OFFSETS);
+  auto* last = probe.tryData(tail, 0, 1);
+  ASSERT_TRUE(last);
+  EXPECT_EQ(f.expected(f.file->size() - 1), *last);
+  EXPECT_EQ(0u, f.count(0) + f.count(1));
 }
 
 // A real RAM source whose two half-chunk operations can be completed separately.
@@ -176,7 +248,7 @@ TEST(ResidentReadTest, CountSaturationAndPhysicalBound) {
     ASSERT_TRUE(reader->tryBind(f.range(chunk)));
   }
   ResidentRead read(f.pins, *f.file);
-  EXPECT_FALSE(read.tryBind(f.range(chunk - 1)));
+  EXPECT_FALSE(read.tryBindAdjacent(f.range(chunk - 1), f.range(chunk)));
   EXPECT_EQ(cache::ReaderDecline::SATURATED, read.lastDecline());
   EXPECT_EQ(0u, f.count(0));
   EXPECT_EQ(31u, f.count(1));
@@ -190,6 +262,41 @@ TEST(ResidentReadTest, CountSaturationAndPhysicalBound) {
   EXPECT_EQ(30u, f.count(1));
   EXPECT_TRUE(read.tryBind(f.range(chunk, 128 * chunk))); // EOF clips it.
   read.reset();
+}
+
+TEST(ResidentReadTest, SingleBindValidatesAndIncrementsTheSameLane) {
+  CacheImage f(false, {}, 8);
+  f.warm();
+  auto handle = f.cache->open(f.source->identity(), f.source->size(), f.source, {});
+  auto* word = cache::pinFile(*handle)->states;
+  std::array<std::optional<ResidentRead>, 31> readers;
+  auto lastLane = f.range(7 * chunk);
+  for (auto& reader : readers) {
+    reader.emplace(f.pins, *f.file);
+    ASSERT_TRUE(reader->tryBind(lastLane));
+  }
+  ResidentRead read(f.pins, *f.file);
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  auto before = *word;
+  EXPECT_FALSE(read.tryBind(lastLane));
+  EXPECT_EQ(cache::ReaderDecline::SATURATED, read.lastDecline());
+  EXPECT_EQ(before, *word);
+  ASSERT_TRUE(read.tryBind(f.range(6 * chunk)));
+  EXPECT_EQ(1u, f.count(6));
+  EXPECT_EQ(31u, f.count(7));
+  readers.front().reset();
+  ASSERT_TRUE(read.tryBind(lastLane));
+  EXPECT_EQ(0u, f.count(6));
+  EXPECT_EQ(31u, f.count(7));
+}
+
+TEST(ResidentReadTest, PhysicalBoundPrecedesHeadroomResidency) {
+  CacheImage f(true, {}, 129);
+  f.warm(0, 128 * chunk - kReadViewSlack);
+  ResidentRead read(f.pins, *f.file);
+  ASSERT_TRUE(read.tryBind(f.range(0, 128 * chunk - kReadViewSlack)));
+  EXPECT_FALSE(read.tryBind(f.range(0, 128 * chunk)));
+  EXPECT_EQ(cache::ReaderDecline::NONE, read.lastDecline());
 }
 
 TEST(ResidentReadTest, LogicalResidencyMasksTheCountInWordsAndGroups) {
@@ -340,7 +447,7 @@ TEST(ResidentReadTest, CASWinsAfterRetirementPrecheck) {
   EXPECT_EQ(chunk, f.cache->reclaim(chunk, true));
 }
 
-TEST(ResidentReadTest, LastWordCASExhaustionRollsBackOnlyThePrefix) {
+TEST(ResidentReadTest, AdjacentLastWordCASExhaustionRollsBackOnlyThePrefix) {
   unsigned attempts = 0, successes = 0;
   std::optional<ResidentRead> sibling;
   std::optional<ResidentRead> prefixNeighbor;
@@ -360,7 +467,8 @@ TEST(ResidentReadTest, LastWordCASExhaustionRollsBackOnlyThePrefix) {
   siblingRange = f.range(17 * chunk);
   ASSERT_TRUE(prefixNeighbor->tryBind(f.range(0)));
   HookedResidentRead read(f.pins, *f.file);
-  EXPECT_FALSE(read.tryBind(f.range(7 * chunk, 10 * chunk - kReadViewSlack)));
+  EXPECT_FALSE(read.tryBindAdjacent(f.range(7 * chunk, 8 * chunk),
+                                    f.range(15 * chunk, 2 * chunk - kReadViewSlack)));
   EXPECT_EQ(cache::ReaderDecline::CONTENTION, read.lastDecline());
   EXPECT_EQ(cache::kReaderAttempts, attempts);
   EXPECT_EQ(2u, successes);

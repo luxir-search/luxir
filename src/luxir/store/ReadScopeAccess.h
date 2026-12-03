@@ -66,6 +66,25 @@ public:
 
   std::optional<ReadView> tryPin(const ReadRange& range);
 
+  // Borrows one native file for the life of the enrolled request.
+  class HeadroomFile {
+    friend class ReadScopeAccess;
+    InputFile* file = nullptr; // The open file owns the native image.
+    const cache::PinFile* image = nullptr; // Non-null only with a live headroom ticket.
+    bool checksParts = true; // Wrappers can override the native file's no-op typed check.
+  public:
+    explicit operator bool() const noexcept { return image != nullptr; }
+    [[gnu::always_inline]] const char* tryData(const ReadPart& part, uint64_t start, uint64_t bytes) const try {
+      assert(image && bytes);
+      if (part.input != file) [[unlikely]] throw std::invalid_argument("headroom read names another file");
+      uint64_t offset = part.bounds.checkedSubrangeOffset(start, bytes);
+      if (checksParts) [[unlikely]] check(*file, offset, bytes, part.partKind);
+      return cache::residentAddress(*image, offset, offset + bytes);
+    } catch (...) { rethrowStorageReadError(); }
+  };
+
+  HeadroomFile headroomFile(InputFile& file);
+
   static ReadExtent extent(InputFile& file, uint64_t offset, uint64_t bytes) {
     return ReadExtent(file.imageBytes, offset, bytes);
   }
@@ -73,6 +92,10 @@ public:
     return scope.scopeRole == ReadRole::REQUEST && scope.account && scope.account->allowsResidentRead();
   }
   static void check(InputFile& file, ReadExtent extent, PartKind kind) { file.checkRead(extent, kind); }
+  static void check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind);
+  static void checkPart(InputFile& file, ReadExtent extent, PartKind kind) {
+    if (extent.length()) check(file, extent, kind);
+  }
   static Entry& owner(ReadScope& scope, InputFile& file) {
     return ensure(scope, file.imageCore).get(scope.scopeRole, scope.account, file.imageCore);
   }

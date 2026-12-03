@@ -24,6 +24,8 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <version>
 #include "CacheBudget.h"
 #include "CacheOptions.h"
@@ -342,26 +344,28 @@ inline constexpr unsigned kReaderAttempts = 256;
 inline constexpr uint64_t kEveryLaneReader = 0x0808080808080808ull;
 
 inline uint64_t readerUnits(uint32_t first, uint32_t last) noexcept {
-  return kEveryLaneReader & (~0ull << ((first & 7) * 8)) & (~0ull >> ((7 - (last & 7)) * 8));
+  return (kEveryLaneReader << ((first & 7) * 8)) & (kEveryLaneReader >> ((7 - (last & 7)) * 8));
 }
 
-template<bool Single> inline ReaderDecline readerState(uint64_t seen, uint64_t units) noexcept {
-  if ((seen & (units - (units >> 3))) != units >> 2) return ReaderDecline::NONRESIDENT;
+template<bool Single> inline ReaderDecline readerState(uint64_t seen, uint64_t units, uint32_t laneShift) noexcept {
   if constexpr (Single) {
-    if ((seen & (units * 31)) == units * 31) return ReaderDecline::SATURATED;
+    uint8_t lane = (uint8_t)(seen >> laneShift);
+    if ((lane & kStateMask) != RESIDENT) return ReaderDecline::NONRESIDENT;
+    if (lane >= 31 * kReaderUnit) return ReaderDecline::SATURATED;
   } else {
-    if (seen & (seen >> 1) & (seen >> 2) & (seen >> 3) & (seen >> 4) & units) {
-      return ReaderDecline::SATURATED;
-    }
+    if ((seen & (units - (units >> 3))) != units >> 2) return ReaderDecline::NONRESIDENT;
+    // Fold the five reader bits at each selected lane into its reader-unit bit.
+    uint64_t pairs = seen & (seen >> 1);
+    if (pairs & (pairs >> 2) & (seen >> 4) & units) return ReaderDecline::SATURATED;
   }
   return ReaderDecline::NONE;
 }
 
 template<bool Single, bool Hooks>
-[[gnu::noinline]] ReaderDecline retryReaders(std::atomic_ref<uint64_t> word, uint64_t units,
-    uint64_t seen, const std::function<void(HookPoint)>* hook) noexcept {
+[[gnu::noinline]] ReaderDecline retryReaders(std::atomic_ref<uint64_t> word, uint64_t units, uint64_t seen,
+    const std::function<void(HookPoint)>* hook, uint32_t laneShift) noexcept {
   for (unsigned attempt = 1; attempt < kReaderAttempts; ++attempt) {
-    auto decline = readerState<Single>(seen, units);
+    auto decline = readerState<Single>(seen, units, laneShift);
     if (decline != ReaderDecline::NONE) return decline;
     if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_CAS);
     if (word.compare_exchange_weak(seen, seen + units)) {
@@ -370,20 +374,27 @@ template<bool Single, bool Hooks>
     }
     cpuRelax();
   }
-  auto decline = readerState<Single>(seen, units);
+  auto decline = readerState<Single>(seen, units, laneShift);
   return decline == ReaderDecline::NONE ? ReaderDecline::CONTENTION : decline;
 }
 
 template<bool Single, bool Hooks>
-[[gnu::always_inline]] inline ReaderDecline acquireReaders(uint64_t& state, uint64_t units,
+[[gnu::always_inline]] inline ReaderDecline acquireReaders(uint64_t& state,
+    std::conditional_t<Single, uint32_t, uint64_t> selection,
     const std::function<void(HookPoint)>* hook) noexcept {
+  uint32_t laneShift = 0;
+  uint64_t units = selection;
+  if constexpr (Single) {
+    laneShift = selection * 8;
+    units = (uint64_t)kReaderUnit << laneShift;
+  }
   std::atomic_ref<uint64_t> word(state);
   uint64_t seen = word.load();
-  auto decline = readerState<Single>(seen, units);
+  auto decline = readerState<Single>(seen, units, laneShift);
   if (decline != ReaderDecline::NONE) return decline;
   if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_CAS);
   if (!word.compare_exchange_weak(seen, seen + units)) [[unlikely]] {
-    return retryReaders<Single, Hooks>(word, units, seen, hook);
+    return retryReaders<Single, Hooks>(word, units, seen, hook, laneShift);
   }
   if constexpr (Hooks) (*hook)(HookPoint::READER_AFTER_CAS);
   return ReaderDecline::NONE;
@@ -417,6 +428,12 @@ struct PinFile {
   const std::function<void(HookPoint)>* readHook = nullptr; // Set only for tests.
 
   uint64_t chunkBytes() const noexcept { return (uint64_t)1 << shift; }
+  // The nonempty tail determines the inclusive end, including decoder slack.
+  std::pair<uint32_t, uint32_t> protectedChunks(uint64_t start, uint64_t logicalEnd) const noexcept {
+    // Native files have at most uint32_t chunks of at most 1 GiB.
+    auto lastByte = std::min(logicalEnd + kReadViewSlack - 1, size - 1);
+    return {(uint32_t)(start >> shift), (uint32_t)(lastByte >> shift)};
+  }
   // The bytes charged for the chunks [first, end).
   uint64_t chargeFor(uint32_t first, uint32_t end) const noexcept {
     return ((uint64_t)(end - first) << shift) - (end == chunks ? chunkBytes() - tailCharge : 0);
@@ -634,35 +651,38 @@ inline PinStep pinResident(PinLedger& ledger, PinFile& file, const ChunkRange& r
   return PinStep::DONE;
 }
 
+// A headroom ticket already protects any resident bytes from reclaim.
+inline const char* residentAddress(const PinFile& file, uint64_t start, uint64_t end) noexcept {
+  assert(start < end && end <= file.size);
+  auto [first, last] = file.protectedChunks(start, end);
+  return file.rangeResident(first, last) ? file.base + start : nullptr;
+}
+
 // The whole fast path, and the first half of the engine's own tryPin. A view when the ledger holds
 // the bytes or they are resident and could be pinned here; nullopt for everything the engine has to
 // answer: a miss, a mismatched size, memory that has to be found, a ledger whose pins a test watches.
-template <bool Recorded>
-[[gnu::always_inline]] inline std::optional<ReadView> tryPinView(
-    const NodeTable* nodes, PinLedger* ledger, PinFile& file, const ReadExtent& extent) {
-  if (extent.fileSize() != file.size || file.nodes != nodes) return std::nullopt;
+[[gnu::always_inline]] inline std::optional<ReadView> tryPinInline(
+    PinLedger& ledger, PinFile& file, const ReadExtent& extent) {
+  if (extent.fileSize() != file.size || file.nodes != ledger.nodes) return std::nullopt;
   uint64_t protectedBytes = extent.protectedLength();
   if (!protectedBytes) return ReadView(file.base + extent.offset(), 0);
   ChunkRange range = chunksOf(file, extent.offset(), protectedBytes);
-  if constexpr (Recorded) {
-    if (!ledger->holds(range.key, range.last)) {
-      if (!ledger->inlinePins) return std::nullopt;
-      try {
-        if (pinResident(*ledger, file, range) != PinStep::DONE) return std::nullopt;
-      } catch (const MetaFull&) {
-        return std::nullopt; // The engine answers this with its reclaim attempt.
-      }
+  if (!ledger.holds(range.key, range.last)) {
+    if (!ledger.inlinePins) return std::nullopt;
+    try {
+      if (pinResident(ledger, file, range) != PinStep::DONE) return std::nullopt;
+    } catch (const MetaFull&) {
+      return std::nullopt; // The engine answers this with its reclaim attempt.
     }
-  } else if (!file.rangeResident(range.first, range.last)) return std::nullopt;
+  }
   return ReadView(file.base + extent.offset(), (size_t)extent.length());
-}
-[[gnu::always_inline]] inline std::optional<ReadView> tryPinInline(
-    PinLedger& ledger, PinFile& file, const ReadExtent& extent) {
-  return tryPinView<true>(ledger.nodes, &ledger, file, extent);
 }
 inline std::optional<ReadView> tryPinHeadroom(
     const NodeTable* nodes, PinFile& file, const ReadExtent& extent) {
-  return tryPinView<false>(nodes, nullptr, file, extent);
+  if (extent.fileSize() != file.size || file.nodes != nodes) return std::nullopt;
+  if (!extent.length()) return ReadView(file.base + extent.offset(), 0);
+  if (auto* data = residentAddress(file, extent.offset(), extent.end())) return ReadView(data, (size_t)extent.length());
+  return std::nullopt;
 }
 
 // What the facade keeps beside a FileState and a Ledger to use the inline path. Null when the

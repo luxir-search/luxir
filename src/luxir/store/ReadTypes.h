@@ -40,6 +40,19 @@ public:
       throw std::out_of_range("read extent slack exceeds addressable length");
     }
   }
+  uint64_t checkedSubrangeOffset(uint64_t relativeOffset, uint64_t length) const {
+    if (relativeOffset > bytes || length > bytes - relativeOffset) {
+      throw std::out_of_range("read range exceeds parent part");
+    }
+    return start + relativeOffset;
+  }
+  ReadExtent subrange(uint64_t relativeOffset, uint64_t length) const {
+    // Its logical end and its slack stay within the already validated parent.
+    auto child = *this;
+    child.start = checkedSubrangeOffset(relativeOffset, length);
+    child.bytes = length;
+    return child;
+  }
   uint64_t fileSize() const noexcept { return fileBytes; }
   uint64_t offset() const noexcept { return start; }
   uint64_t length() const noexcept { return bytes; }

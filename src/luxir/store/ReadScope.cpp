@@ -4,6 +4,7 @@
 #include "CacheRound.h"
 #include "InputFile.h"
 #include "StorageReadError.h"
+#include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
 
 namespace luxir {
@@ -65,6 +66,26 @@ std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
     check(file, extent, range.kind());
     return tryChecked(owner(file), file, extent, range.kind());
   } catch (...) { rethrowStorageReadError(); }
+}
+
+ReadScopeAccess::HeadroomFile ReadScopeAccess::headroomFile(InputFile& file) try {
+  HeadroomFile result;
+  if (!allowsResidentRead() || !file.pinImage) return result;
+  auto& entry = owner(file);
+  if (!entry.headroom()) return result;
+  auto* nodes = entry.pinNodes();
+  if (!nodes) return result;
+  auto* image = file.pinImage;
+  if (image->nodes != nodes) throw std::invalid_argument("cache: file belongs to another cache");
+  if (image->size != file.imageBytes) throw std::invalid_argument("cache: the extent names another file size");
+  result.file = &file;
+  result.image = image;
+  result.checksParts = dynamic_cast<CachedInputFile*>(&file) == nullptr;
+  return result;
+} catch (...) { rethrowStorageReadError(); }
+
+void ReadScopeAccess::check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind) {
+  check(file, extent(file, offset, bytes), kind);
 }
 
 ReadView ReadScope::pin(ReadRange range) {

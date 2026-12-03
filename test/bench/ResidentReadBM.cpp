@@ -222,6 +222,77 @@ static void BM_DirectStoredFrame(benchmark::State& state) {
 }
 TUNING_BENCHMARK(BM_DirectStoredFrame)->Arg(1)->UseManualTime()->Iterations(50'000);
 
+enum class ResidentOperation { DIRECT, SINGLE, ADJACENT };
+
+template<ResidentOperation operation>
+void BM_ResidentReadReuse(benchmark::State& state) {
+  bool headroom = state.range(0) != 0;
+  constexpr uint64_t bytes = 2 * chunk;
+  auto data = std::make_shared<char[]>(bytes);
+  auto source = std::make_shared<RAMReadSource>(data, bytes, ReadIdentity{"bench", "resident-reuse", "file", "1"});
+  cache::CacheOptions options;
+  options.chunkBytes = chunk;
+  options.headroom = headroom;
+  options.reclaimReserveBytes = 0;
+  auto cache = std::make_shared<cache::RangeCache>(options);
+  CachedInputFile file(cache, source, {});
+  auto whole = ReadPart(file, chunk, 32, PartKind::TERM_BLOCKS).whole();
+  auto first = ReadPart(file, chunk, 16, PartKind::TERM_BLOCKS).whole();
+  auto second = ReadPart(file, chunk + 16, 16, PartKind::TERM_OFFSETS).whole();
+  {
+    ReadScope warm(ReadRole::OPERATION, {});
+    warm.pin(whole);
+  }
+  auto req = test::localReq(LuxirTest::luxirNode->getSearchEngine());
+  req->setReadPinLimit(0);
+  ReadScopeAccess pins(req->readScope);
+  ResidentRead read(pins, file);
+  auto consume = [](const char* first, const char* second) {
+    char a = *first;
+    char b = *second;
+    benchmark::DoNotOptimize(a);
+    benchmark::DoNotOptimize(b);
+  };
+  const ReadRange* a = &first;
+  const ReadRange* b = &second;
+  const ReadRange* all = &whole;
+  bool ok = true;
+  PerfCounts counts;
+  bool active = counts.start();
+  for (auto _ : state) {
+    if constexpr (operation == ResidentOperation::DIRECT) {
+      benchmark::DoNotOptimize(all);
+      auto* start = data.get() + all->extent().offset();
+      consume(start, start + 16);
+    } else if constexpr (operation == ResidentOperation::SINGLE) {
+      benchmark::DoNotOptimize(all);
+      if (auto view = read.tryBind(*all)) consume(view->data(), view->data() + 16);
+      else ok = false;
+      read.reset();
+    } else {
+      benchmark::DoNotOptimize(a);
+      benchmark::DoNotOptimize(b);
+      if (auto views = read.tryBindAdjacent(*a, *b)) consume((*views)[0].data(), (*views)[1].data());
+      else ok = false;
+      read.reset();
+    }
+  }
+  auto sample = active ? counts.stop() : PerfCounts::Sample{};
+  if (!ok || !sample.running) {
+    state.SkipWithError(ok ? "hardware counters unavailable" : "warm read declined");
+    return;
+  }
+  state.counters["instructions"] = sample.instructions * sample.scale() / state.iterations();
+}
+
+#define REUSE_CELL(name, operation) \
+  BENCHMARK(BM_ResidentReadReuse<ResidentOperation::operation>) \
+      ->Name("Tuning/BM_ResidentReadReuse/" #name)->ArgName("headroom")->Arg(0)->Arg(1)->Iterations(200'000)
+REUSE_CELL(direct, DIRECT);
+REUSE_CELL(single, SINGLE);
+REUSE_CELL(adjacent, ADJACENT);
+#undef REUSE_CELL
+
 // Isolated instruction counts for the operations in a successful, one-lane bind.
 template<class File>
 static bool hasReadHook(File& image) {
