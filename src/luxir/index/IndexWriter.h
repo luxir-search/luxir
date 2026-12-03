@@ -816,6 +816,7 @@ private:
   uint64_t retirePendingLocked(const DeleteApplication& app);
   uint64_t deleteFrontierLocked() const;
   bool passMayRetireLocked(const SortedDeletes& packet, uint64_t frontier) const;
+  void armDeletePassRetryLocked() noexcept;
   void requestDeletePassLocked() noexcept;
   void markRetirableLocked();
   void deletePassFinished(bool succeeded);
