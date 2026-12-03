@@ -3,12 +3,15 @@
 
 #include "bench/luxir_bench.h"
 #include "luxir/index/IndexWriter.h"
+#include "luxir/index/MergeOrder.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 
 #include <chrono>
 #include <format>
 #include <numeric>
+#include <queue>
 #include <string>
 #include <vector>
 
@@ -210,41 +213,161 @@ void BM_IndexSortPass(benchmark::State& state, bool sorted, int64_t docs) {
 LUXIR_BENCHMARK_CAPTURE(BM_IndexSortPass, copy, false, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
 LUXIR_BENCHMARK_CAPTURE(BM_IndexSortPass, sort, true, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
 
+// Compare complete forward traversals over the same installed inverse. Both
+// arms obtain physical locals from Source::replayLocal, including initial holes.
+void compareReplay(benchmark::State& state, const MergeOrder& order) {
+  auto mix = [](uint64_t hash, uint64_t row) { return (hash ^ row) * 1099511628211ull; };
+  uint64_t expected = 0, result = 0;
+  auto start = std::chrono::steady_clock::now();
+  auto rows = order.rows();
+  for (size_t i = 0; i < rows.size(); ++i) expected = mix(expected, rows.next());
+  state.counters["tape_replay_s"] = seconds(start);
+  state.counters["tape_bytes"] = order.commonBytes() + order.tapeLayoutBytes() + rows.scratchBytes();
+  struct Head {
+    int32_t destination, position, remaining;
+    uint32_t ordinal;
+    int32_t local;
+  };
+  auto later = [](const Head& a, const Head& b) { return a.destination > b.destination; };
+  start = std::chrono::steady_clock::now();
+  std::vector<Head> heads;
+  heads.reserve(order.sourceCount());
+  for (uint32_t s = 0; s < order.sourceCount(); ++s) {
+    const auto& source = order.source(s);
+    if (!source.numLive) continue;
+    int32_t position = -1;
+    auto local = source.replayLocal(position);
+    heads.emplace_back(source.mapLocal(local), position, source.numLive, s, local);
+  }
+  auto heapBytes = order.commonBytes() + heads.capacity() * sizeof(Head);
+  std::make_heap(heads.begin(), heads.end(), later);
+  while (!heads.empty()) {
+    std::pop_heap(heads.begin(), heads.end(), later);
+    auto& head = heads.back();
+    result = mix(result, MergeOrder::pack(head.ordinal, head.local));
+    if (--head.remaining) {
+      const auto& source = order.source(head.ordinal);
+      head.local = source.replayLocal(head.position);
+      head.destination = source.mapLocal(head.local);
+      std::push_heap(heads.begin(), heads.end(), later);
+    } else heads.pop_back();
+  }
+  state.counters["heap_replay_s"] = seconds(start);
+  state.counters["heap_bytes"] = heapBytes;
+  state.counters["inverse_bytes"] = order.inverseMapBytes();
+  state.counters["peak_charged_bytes"] = order.peakChargedBytes();
+  if (result != expected) throw std::runtime_error("merge order replay disagrees");
+}
+
 // A merge whose sources are each already sorted but overlap in key range:
 // every source maps to increasing merged ids, interleaved with the others.
 // `sorted` false merges the same sources by concatenation.
-void BM_IndexSortMergeSorted(benchmark::State& state, bool sorted, int64_t docs) {
+enum class MergeShape { CONCAT, INTERLEAVE, REPLAY, DISJOINT, STRING };
+void BM_IndexSortMergeSorted(benchmark::State& state, MergeShape shape, int64_t docs) {
+  bool sorted = shape != MergeShape::CONCAT;
   int64_t nDocs = benchDocs(docs);
   constexpr int SOURCES = 10;
-  double mergeSeconds = 0;
+  double mergeSeconds = 0, orderSeconds = 0, verifySeconds = 0;
   size_t rssBefore = 0;
   for (auto _ : state) {
     state.PauseTiming();
-    CollectionHelper helper("index_sort_bm_merge");
+    CollectionHelper helper(sorted ? "index_sort_bm_interleave" : "index_sort_bm_concat");
     helper.clear();
     helper.getIndexWriter()->setMergeFactor(100000);
-    if (sorted) setSchema(helper, sortJson(Corpus::EVENTS));
+    if (shape == MergeShape::STRING) setSchema(helper, R"({"index_sort":{"keys":[{"field":"group_s"}]}})");
+    else if (sorted) setSchema(helper, sortJson(Corpus::EVENTS));
     SplitMix64 rng(42);
     // Source s holds every SOURCES-th event, in time order.
     for (int s = 0; s < SOURCES; s++) {
       std::vector<Doc> batch;
-      for (int64_t i = s; i < nDocs; i += SOURCES) batch.push_back(makeDoc(Corpus::EVENTS, i, i, rng));
+      for (int64_t i = s; i < nDocs; i += SOURCES) {
+        auto slot = shape == MergeShape::DISJOINT ? (SOURCES - 1 - s) * nDocs + i : i;
+        batch.push_back(makeDoc(Corpus::EVENTS, i, slot, rng));
+        if (shape == MergeShape::STRING)
+          batch.back().push_back({"group_s", std::format("tenant-{:08}", i / (SOURCES * 8))});
+      }
       if (!helper.indexAll(batch, UpdateMessage::COMMIT, false).success) state.SkipWithError("indexing failed");
     }
+    auto writer = helper.getIndexWriter();
+    writer->testDrain();
+    if (shape == MergeShape::DISJOINT) {
+      std::vector<std::string> ids;
+      for (int s = 0; s < SOURCES; ++s) ids.push_back("d" + std::to_string(s));
+      if (!helper.deleteByIds(ids, UpdateMessage::COMMIT).success) throw std::runtime_error("endpoint deletion failed");
+    }
+    auto before = writer->snapshots.readers.getReader();
+    auto expected = writer->getSchema()->indexSort;
+    if ((bool)expected != sorted || before->segments().size() != SOURCES ||
+        !std::ranges::all_of(before->segments(), [&](const auto& seg) {
+          return sorted ? seg.segInfo.sort && *seg.segInfo.sort == *expected : !seg.segInfo.sort;
+        })) throw std::runtime_error("unexpected ten-source index sort fixture");
+    int started = 0, built = 0, verifying = 0, verified = 0;
+    std::chrono::steady_clock::time_point orderStart, verifyStart;
+    Signal::listen("mergeOrderStart", [&](void* w, void*, void*) -> void* {
+      if (w == writer.get()) { ++started; orderStart = std::chrono::steady_clock::now(); }
+      return nullptr;
+    });
+    std::chrono::steady_clock::time_point placed, ranked;
+    std::atomic<void*> activeOrder{};
+    Signal::listen("mergeExtentsPlaced", [&](void* value, void* dir, void*) -> void* {
+      if (dir == &writer->dir) {
+        activeOrder = value;
+        placed = std::chrono::steady_clock::now();
+      }
+      return nullptr;
+    });
+    Signal::listen("mergeLiveRanksBuilt", [&](void* value, void*, void*) -> void* {
+      if (value == activeOrder.load()) ranked = std::chrono::steady_clock::now();
+      return nullptr;
+    });
+    Signal::listen("mergeOrderBuilt", [&](void* value, void* dir, void*) -> void* {
+      if (dir == &writer->dir) {
+        ++built;
+        auto finished = std::chrono::steady_clock::now();
+        orderSeconds = std::chrono::duration<double>(finished - orderStart).count();
+        const auto& order = *(const MergeOrder*)value;
+        state.counters["placement_s"] = std::chrono::duration<double>(placed - orderStart).count();
+        state.counters["ranks_s"] = std::chrono::duration<double>(ranked - placed).count();
+        state.counters["inverse_s"] = std::chrono::duration<double>(finished - ranked).count();
+        state.counters["rank_bytes"] = order.rankDirectoryBytes();
+        state.counters["tape_payload_bytes"] = order.sequenceBytes();
+        if (shape == MergeShape::REPLAY || shape == MergeShape::DISJOINT) compareReplay(state, order);
+      }
+      return nullptr;
+    });
+    Signal::listen("verifyIndexSort", [&](void* w, void*, void*) -> void* {
+      if (w == writer.get()) { ++verifying; verifyStart = std::chrono::steady_clock::now(); }
+      return nullptr;
+    });
+    Signal::listen("verifiedIndexSort", [&](void* w, void*, void*) -> void* {
+      if (w == writer.get()) { ++verified; verifySeconds = seconds(verifyStart); }
+      return nullptr;
+    });
+    auto remove = scope_guard([] {
+      for (auto name : {"mergeOrderStart", "mergeExtentsPlaced", "mergeLiveRanksBuilt", "mergeOrderBuilt", "verifyIndexSort", "verifiedIndexSort"}) Signal::unlisten(name);
+    });
     rssBefore = currentRSSKB();
     state.ResumeTiming();
     auto start = std::chrono::steady_clock::now();
     forceMerge(helper);
     mergeSeconds = seconds(start);
+    if (started != 1 || built != 1 || verifying != (int)sorted || verified != (int)sorted ||
+        writer->snapshots.readers.getReader()->segments().size() != 1)
+      throw std::runtime_error("expected one measured merge and scan of each positive certificate");
     state.PauseTiming();
     helper.clear();
     state.ResumeTiming();
   }
   state.counters["merge_s"] = mergeSeconds;
+  state.counters["order_build_s"] = orderSeconds;
+  state.counters["order_verify_s"] = verifySeconds;
   state.counters["rss_before_MB"] = (double)rssBefore / 1024;
   state.counters["rss_peak_MB"] = (double)peakRSSKB() / 1024;
 }
-LUXIR_BENCHMARK_CAPTURE(BM_IndexSortMergeSorted, concatenate, false, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
-LUXIR_BENCHMARK_CAPTURE(BM_IndexSortMergeSorted, interleave, true, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
+LUXIR_BENCHMARK_CAPTURE(BM_IndexSortMergeSorted, concatenate, MergeShape::CONCAT, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
+LUXIR_BENCHMARK_CAPTURE(BM_IndexSortMergeSorted, interleave, MergeShape::INTERLEAVE, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
+TUNING_BENCHMARK_CAPTURE(BM_IndexSortMergeSorted, string_overlap, MergeShape::STRING, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
+TUNING_BENCHMARK_CAPTURE(BM_IndexSortMergeSorted, replay, MergeShape::REPLAY, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
+TUNING_BENCHMARK_CAPTURE(BM_IndexSortMergeSorted, reverse_deleted, MergeShape::DISJOINT, BUILD_DOCS)->Iterations(1)->Unit(benchmark::kSecond);
 
 } // namespace

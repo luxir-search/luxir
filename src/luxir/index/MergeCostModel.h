@@ -26,21 +26,15 @@ struct MergeCostModel {
   // A range holds one TermsEnum (about 1 KiB with its term buffer) per source;
   // postings decode state lives on the stack.
   static constexpr int64_t TERM_RANGE_SOURCE_BYTES = 4 * 1024;
-  // Range term blocks buffer in RAM until stitch and are charged as they grow,
-  // in steps of this size.  Debug builds resync often so the suite exercises
-  // in-range growth.
-#ifdef NDEBUG
-  static constexpr int64_t TERM_RANGE_RESYNC_BYTES = 1024 * 1024;
-#else
-  static constexpr int64_t TERM_RANGE_RESYNC_BYTES = 4 * 1024;
-#endif
   // Split planning materializes one estimate (first term plus byte counts) per
   // sampled source term block; the term's heap bytes are charged separately.
   static constexpr int64_t TERM_PLAN_BLOCK_BYTES = 96;
   // Cuts only balance range work, so planning samples every k-th block of each
   // source, keeping a field's plan to about this many estimates.
   static constexpr int64_t MAX_TERM_PLAN_SAMPLES = 256 * 1024;
-  static constexpr int64_t STORED_CHUNK_BUFFER_MULTIPLIER = 5;
+  // Current document, chunk body with its offsets, assembled frame and
+  // codec output. Include geometric capacity and the old buffer during growth.
+  static constexpr int64_t STORED_CHUNK_BUFFER_MULTIPLIER = 11;
   static constexpr int64_t MIN_TERM_RANGE_BYTES = 64LL * 1024 * 1024;
   static constexpr int64_t MIN_TERM_PARTITION_BYTES = 2 * MIN_TERM_RANGE_BYTES;
   static constexpr int32_t DERIVED_TERM_RANGES = 0;
@@ -104,7 +98,7 @@ struct MergeCostModel {
   static constexpr int32_t ORD_COL_STREAMS = 3;   // TextWriter phase dominates OrdColWriter's peak of 2.
   static constexpr int32_t INT_COL_STREAMS = 3;   // values + optional endValueRank + optional docs.
   static constexpr int32_t STR_COL_STREAMS = 5;   // values + endValueRank + owners + endOffset + docs.
-  static constexpr int32_t STORED_STREAMS = 1;    // chunk, mono, and mono2 streams are opened sequentially.
+  static constexpr int32_t STORED_STREAMS = 3;    // Compressed chunks, first docs and offsets.
   static constexpr int32_t POINTS_STREAMS = 1;
   static constexpr int32_t GEO_POINTS_STREAMS = 1;
 
@@ -144,49 +138,12 @@ struct MergeCostModel {
         + synthesizedValues * SYNTHESIZED_POINT_BYTES;
   }
 
-  // Index sort reorder (SegmentMerger::indexSortOrder). While it sorts, the
-  // plan holds a 16-byte keyed entry per merged doc, as much again for the
-  // scratch a partition or a run merge takes, and one key column (a key and
-  // a presence bit per source doc, one sort key at a time). Afterwards it
-  // holds the 8-byte newToOld slot per merged doc for the whole merge, which
-  // the sorting peak covers. The absolute int32 remap per source doc is
-  // charged with the row maps.
-  static constexpr int64_t SORT_KEY_ENTRY_BYTES = 16;
-  static constexpr int64_t SORT_KEY_COLUMN_BYTES = 9;
-  static int64_t indexSortPlanBytes(int64_t mergedDocs, int64_t sourceDocs) {
-    return mergedDocs * 2 * SORT_KEY_ENTRY_BYTES + sourceDocs * SORT_KEY_COLUMN_BYTES;
-  }
   // Per-field reorder scratch indexed by merged doc: a source value rank
   // for columns, a norm for text.
   static constexpr int64_t REORDER_RANK_BYTES = 4;
   static constexpr int64_t REORDER_NORM_BYTES = 2;
-  // One term's postings wait in RAM to be re-sorted, in buffers reserved
-  // from the term's document frequency, which docsWithField bounds. With
-  // positions: doc, tf, position start, sort key and its radix buffer per
-  // doc. Without: the sort key (it carries the doc), its radix buffer and a
-  // tf (which a docs-only field does not keep). Positions go in windows
-  // of at most REORDER_POSITIONS_WINDOW_BYTES (a single document's positions
-  // can exceed it), fewer when the field's total term frequency is smaller.
-  static constexpr int64_t REORDER_POSTING_BYTES = 4 + 4 + 8 + 8 + 8;
-  static constexpr int64_t REORDER_DOCS_POSTING_BYTES = 8 + 8 + 4;
-  static constexpr int64_t REORDER_POSITIONS_WINDOW_BYTES = 16LL << 20;
-  static int64_t reorderTermBytes(int64_t docsWithField, int64_t totalTermFreq, bool positions,
-                                  int64_t windowBytes = REORDER_POSITIONS_WINDOW_BYTES) {
-    if (!positions) return docsWithField * REORDER_DOCS_POSTING_BYTES;
-    return docsWithField * REORDER_POSTING_BYTES + std::min(totalTermFreq * 4, windowBytes);
-  }
-  // Reordered stored fields: sources whose docs land out of order decode
-  // their docs once into scratch (ScratchBytes), held in RAM up to
-  // REORDER_STORED_RAM_BYTES and then spilled to a temp file behind a write
-  // buffer (the RAM is released first, so the larger of the two is held),
-  // found through an 8-byte offset per merged doc. A directory without a
-  // scratch path keeps every decoded byte in RAM; the merge charges that
-  // growth as it happens.
-  static constexpr int64_t REORDER_STORED_RAM_BYTES = 32LL << 20;
-  static constexpr int64_t REORDER_STORED_WRITE_BUFFER_BYTES = 1LL << 20;
-  static int64_t reorderStoredBytes(int64_t mergedDocs, int64_t ramBytes = REORDER_STORED_RAM_BYTES) {
-    return std::max(ramBytes, REORDER_STORED_WRITE_BUFFER_BYTES) + mergedDocs * 8;
-  }
+  // Byte limit for bodies while sorting one stored run.
+  static constexpr size_t STORED_RUN_BODY_BYTES = 4 << 20;
 
   static int64_t geoPointsBytes(int64_t totalValues) {
     return totalValues * GEO_POINT_BYTES + (int64_t)BKDWriter::workspaceBytes(totalValues);

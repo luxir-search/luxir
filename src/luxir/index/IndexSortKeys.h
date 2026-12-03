@@ -43,17 +43,14 @@ class IndexSortKeyCursor {
   std::optional<OrdColReader> ords;
   std::optional<OrdColReader::Iterator> ordDocs;
   int32_t ordAdvances = 0;
-  const std::vector<uint32_t>* ordRanks;
   int32_t next = IntColReader::ENDDOC;
   bool descending;
   bool hilbert;
   IndexKeyBinding binding;
 
 public:
-  IndexSortKeyCursor(PostingsReader& postingsReader, const IndexSortKey& sortKey,
-                     const std::vector<uint32_t>* ordRanks = nullptr)
-      : ordRanks(ordRanks),
-        descending(sortKey.order == IndexSortKey::Order::DESC),
+  IndexSortKeyCursor(PostingsReader& postingsReader, const IndexSortKey& sortKey)
+      : descending(sortKey.order == IndexSortKey::Order::DESC),
         hilbert(sortKey.order == IndexSortKey::Order::HILBERT) {
     const auto* info = postingsReader.fieldInfo(sortKey.field);
     binding = bindIndexKey(info, sortKey);
@@ -141,7 +138,7 @@ private:
       }
     }
     if (ord == 0) return std::nullopt;
-    uint64_t key = ordRanks ? (*ordRanks)[ord] : ord;
+    uint64_t key = ord;
     return descending ? ~key : key;
   }
 };

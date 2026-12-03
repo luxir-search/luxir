@@ -10,6 +10,8 @@
 #include "luxir/plugin/Plugin.h"
 #include "luxir/store/cache/CacheOptions.h"
 #include "luxir/store/StorageReadError.h"
+#include "luxir/store/SourceFiles.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
@@ -307,7 +309,7 @@ TEST_F(MergeSelectionTest, coldInspectionRefusalCanRetryWithoutAWrite) {
   ASSERT_TRUE(retry.wait()); // the cold generation could not acquire its inspection reservation
   EXPECT_FALSE(w.testMergeRunning());
   EXPECT_TRUE(swap.calls().empty());
-  budget.setTotalBytes(1 << 20);
+  budget.setTotalBytes(16 << 20);
   retry.open();
   ASSERT_TRUE(swap.wait());
   w.testDrain();
@@ -366,9 +368,8 @@ TEST_F(MergeSelectionTest, ordinaryPairRetriesInspectionAndExpiresItsOrderViolat
     return nullptr;
   });
   auto remove = scope_guard([] { Signal::unlisten("inspectFieldPresence"); });
-  Signal::listen("indexSortOrder", [](void* order, void*, void*) -> void* {
-    std::ranges::sort(*(std::vector<uint64_t>*)order);
-    return nullptr;
+  Signal::listen("indexSortOrder", [](void*, void*, void*) -> void* {
+    return (void*)1;
   });
   auto restore = scope_guard([] { Signal::unlisten("indexSortOrder"); });
   w->setMergeFactor(2);
@@ -424,13 +425,355 @@ TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
         throw cache::CacheFullError(blocks.bytes, 1024, 1024, 0, 1024, true);
     }
   });
-  auto restore = scope_guard([&] { counts->observeRounds({}); });
+  int placements = 0;
+  Signal::listen("mergeExtentsPlaced", [&](void*, void*, void*) -> void* {
+    ++placements;
+    auto resident = [&] {
+      OperationReadScope probe;
+      return probe.scope.tryPin(reader.core().part(blocks, PartKind::COLUMN).whole()).has_value();
+    };
+    EXPECT_TRUE(resident());
+    counts->discardUnpinned();
+    EXPECT_FALSE(resident());
+    return nullptr;
+  });
+  auto restore = scope_guard([&] { counts->observeRounds({}); Signal::unlisten("mergeExtentsPlaced"); });
   SignalGate swapped("mergeSwap");
   w->setMergeFactor(2);
   EXPECT_TRUE(swapped.wait());
   w->testDrain();
   EXPECT_EQ(1, refusals.load());
   EXPECT_EQ(1u, swapped.calls().size());
+  EXPECT_EQ(1, placements);
+}
+
+TEST_F(MergeSelectionTest, pointAdmissionReleasesEachSparseShape) {
+  CollectionHelper h(*node, "point_count");
+  SchemaBuilder schema;
+  for (auto name : {"aa", "bb"}) {
+    auto& f = schema.field(name);
+    f.type = api::FieldDef::FieldClass::INT;
+    f.index = api::FieldDef::IndexMode::RANGE;
+    f.multi = api::FieldDef::MultiMode::ARRAY;
+  }
+  schema.set(h.collection());
+  std::vector<Doc> docs;
+  for (int i = 0; i < 65536; ++i) {
+    auto id = std::to_string(i);
+    if (i % 3) docs.push_back(flatdoc("id", id, "aa", i % 7 ? vec_i(i,3,1) : vec_i(i,3),
+                                      "bb", i % 5 ? vec_i(i,2) : vec_i(i,2,9)));
+    else docs.push_back(flatdoc("id", id));
+  }
+  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.deleteById("1", UpdateMessage::COMMIT).success);
+  auto old = h.getIndexWriter();
+  old->close();
+  auto counts = std::make_shared<StrictStorageCounters>((uint64_t)sysconf(_SC_PAGESIZE));
+  StrictDirectory dir(std::shared_ptr<Directory>(old, &old->dir), counts);
+  CommitSnapshotRegistry snapshots(dir);
+  IndexRamBudget budget;
+  IndexWriter writer(snapshots, {}, &budget);
+  Signal::listen("mergeRowMaps", [&](void*, void*, void*) -> void* { budget.setTotalBytes(1); return nullptr; });
+  int seen = 0;
+  Signal::listen("countPointSpans", [&](void* source, void* record, void*) -> void* {
+    auto& root = *(PostingsReader*)source;
+    auto first = root.fieldInfo("aa");
+    auto resident = [&](auto slice, PartKind kind) {
+      OperationReadScope probe;
+      return probe.scope.tryPin(root.core().part(slice, kind).whole()).has_value();
+    };
+    counts->discardUnpinned();
+    bool inFirst = ((DecodedFieldRecord*)record)->name == first->name;
+    EXPECT_EQ(inFirst, resident(first->docsBitmap(), PartKind::DOCS_BITMAP));
+    EXPECT_EQ(inFirst, resident(first->endValueRanks(), PartKind::COLUMN_INDEX));
+    if (++seen == 2) budget.setTotalBytes(0);
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeRowMaps"); Signal::unlisten("countPointSpans"); });
+  writer.mergeSegments();
+  EXPECT_EQ(2, seen);
+}
+
+TEST_F(MergeSelectionTest, serialMinimumRefinesDeletedPointMultiplicity) {
+  CollectionHelper h(*node, "point_minimum");
+  SchemaBuilder schema;
+  auto& f = schema.field("point");
+  f.type = api::FieldDef::FieldClass::INT;
+  f.index = api::FieldDef::IndexMode::RANGE;
+  f.multi = api::FieldDef::MultiMode::ARRAY;
+  schema.set(h.collection());
+  std::vector<int64_t> many(65536, 7);
+  ASSERT_TRUE(h.indexAll({flatdoc("id","dead","point",many), flatdoc("id","live","point",9)},
+                         UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.deleteById("dead", UpdateMessage::COMMIT).success);
+  auto& budget = node->getIndexRamBudget();
+  auto cap = budget.totalBytes();
+  auto restore = scope_guard([&] { budget.setTotalBytes(cap); Signal::unlisten("mergeHeaderLane"); });
+  Signal::listen("mergeHeaderLane", [&](void* pool, void* minimum, void*) -> void* {
+    if (pool == &budget) budget.setTotalBytes(*(int64_t*)minimum - 1);
+    return nullptr;
+  });
+  SignalGate spans("countPointSpans"), swaps("mergeSwap");
+  h.getIndexWriter()->mergeSegments();
+  EXPECT_EQ(1u, spans.calls().size());
+  EXPECT_EQ(1u, swaps.calls().size());
+}
+
+TEST_F(MergeSelectionTest, residentDictionaryAdmitsShortKeysBelowTheHeaderMinimum) {
+  CollectionHelper h(*node, "resident_terms");
+  for (int src = 0; src < 2; ++src) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 4096; ++i) docs.push_back(flatdoc("id", std::to_string(4096 * src + i)));
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto& budget = node->getIndexRamBudget();
+  auto limit = budget.totalBytes();
+  int64_t headerMinimum = 0, refined = 0;
+  auto restore = scope_guard([&] {
+    budget.setTotalBytes(limit);
+    Signal::unlisten("mergeHeaderLane");
+    Signal::unlisten("mergeSerialLane");
+  });
+  Signal::listen("mergeHeaderLane", [&](void* pool, void* minimum, void*) -> void* {
+    if (pool == &budget) {
+      headerMinimum = *(int64_t*)minimum;
+      budget.setTotalBytes(headerMinimum - 1);
+    }
+    return nullptr;
+  });
+  Signal::listen("mergeSerialLane", [&](void* pool, void*, void* minimum) -> void* {
+    if (pool == &budget) refined = *(int64_t*)minimum;
+    return nullptr;
+  });
+  h.getIndexWriter()->mergeSegments();
+  EXPECT_GT(refined, 0);
+  EXPECT_LT(refined, headerMinimum);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  EXPECT_EQ(8192, reader->segments().front().postingsReader().maxDoc());
+}
+
+TEST_F(MergeSelectionTest, copiedStoredRangesReleaseThePreviousSource) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"strict"};
+  LuxirNode cached(config);
+  CollectionHelper h(cached, "stored_copy");
+  SchemaBuilder schema;
+  auto& field = schema.field("payload");
+  field.type = api::FieldDef::FieldClass::TEXT;
+  field.index = api::FieldDef::IndexMode::NONE;
+  field.stored = true;
+  schema.storedResource("_stored_").max_docs_per_chunk = 1;
+  schema.set(h.collection());
+  SplitMix64 random(17);
+  for (int src = 0; src < 2; ++src) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 128; ++i) {
+      std::string text(4096, ' ');
+      for (auto& ch : text) ch = (char)('!' + random() % 90);
+      docs.push_back(flatdoc("id", std::to_string(128 * src + i), "payload", text));
+    }
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto snapshot = h.getIndexWriter()->snapshots.readers.getReader();
+  auto& first = snapshot->segments().front().postingsReader();
+  auto region = first.fieldInfo("_stored_")->stored()->chunks();
+  ASSERT_GT(region.bytes, 4u << 16);
+  auto counts = cached.collections().storage().find<StrictLayer>()->counters;
+  counts->discardUnpinned();
+  int sources = 0;
+  counts->observeRounds([](auto asks) {
+    for (const auto& ask : asks)
+      if (ask.kind == PartKind::STORED) { EXPECT_LE(ask.extent.length(), 65536u); }
+  });
+  Signal::listen("storedFieldsMergeSource", [&](void*, void*, void* copy) -> void* {
+    EXPECT_TRUE(*(bool*)copy);
+    if (++sources == 2) {
+      counts->discardUnpinned();
+      OperationReadScope probe;
+      EXPECT_FALSE(probe.scope.tryPin(first.core().part(region, PartKind::STORED).subrange(131072, 4096)));
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] { counts->observeRounds({}); Signal::unlisten("storedFieldsMergeSource"); });
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(h.submit(merge.commit(true, 1)).success);
+  EXPECT_EQ(2, sources);
+}
+
+TEST_F(MergeSelectionTest, plainColumnsReleaseTheirValueWindowBeforeTheNextExtent) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"strict"};
+  LuxirNode cached(config);
+  CollectionHelper h(cached, "column_extent_eviction");
+  SchemaBuilder schema;
+  for (auto name : {"value", "tag"}) {
+    auto& f = schema.field(name);
+    f.type = std::string_view(name) == "tag" ? api::FieldDef::FieldClass::STRING : api::FieldDef::FieldClass::INT;
+    f.index = api::FieldDef::IndexMode::NONE;
+    f.column = true;
+  }
+  schema.set(h.collection());
+  SplitMix64 random(271);
+  for (int source = 0; source < 2; ++source) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 36864; ++i) {
+      int64_t value = (int64_t)random();
+      docs.push_back(flatdoc("id", std::to_string(source * 36864 + i), "value", value, "tag", std::to_string(value)));
+    }
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto counts = cached.collections().storage().find<StrictLayer>()->counters;
+  counts->discardUnpinned();
+  auto snapshot = h.getIndexWriter()->snapshots.readers.getReader();
+  auto& first = snapshot->segments().front().postingsReader();
+  counts->observeRounds([](auto requests) {
+    for (auto& request : requests) {
+      if (request.kind == PartKind::COLUMN) { EXPECT_LE(request.extent.length(), 2u << 16); }
+    }
+  });
+  std::atomic<int> checks = 0;
+  Signal::listen("mergeColumnSource", [&](void* owner, void* rec, void*) -> void* {
+    auto& reader = *(PostingsReader*)owner;
+    if (reader.core().id() == first.core().id()) return nullptr;
+    auto& field = *(DecodedFieldRecord*)rec;
+    auto* old = first.fieldInfo((std::string_view)field.name);
+    if (!old || (!old->numberColumn() && !old->bytesColumn())) return nullptr;
+    auto slice = old->numberColumn() ? old->numberColumn()->blocks() : old->bytesColumn()->values;
+    // An interior cache chunk cannot share the adjacent block directory or another field.
+    EXPECT_GT(slice.bytes, 3u << 16);
+    counts->discardUnpinned();
+    OperationReadScope probe;
+    EXPECT_FALSE(probe.scope.tryPin(first.core().part(slice, PartKind::COLUMN).subrange(slice.bytes - (1u << 16) - 4096, 4096)))
+        << (std::string_view)field.name;
+    ++checks;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] { counts->observeRounds({}); Signal::unlisten("mergeColumnSource"); });
+  CollectionHelper::UpdateBuilder force;
+  ASSERT_TRUE(h.submit(force.commit(true, 1)).success);
+  EXPECT_EQ(2, checks.load());
+}
+
+TEST_F(MergeSelectionTest, droppedOriginalReadersReleaseAtTheirLastPlacement) {
+  for (bool interleave : {false, true}) {
+    SCOPED_TRACE(interleave);
+    LuxirConfig config;
+    config.store.backend = "ram";
+    config.store.layers = {"strict"};
+    LuxirNode cached(config);
+    CollectionHelper h(cached);
+    auto w = h.getIndexWriter();
+    w->setMergeFactor(100);
+    SchemaBuilder schema;
+    schema.storedResource("_source_");
+    schema.storedResource("_stored_").stored_copy = false;
+    if (interleave) schema.indexSort("ts_i");
+    schema.set(h.collection());
+    // Source two opens at key 4, after source zero has emitted 1 and 3.
+    for (auto pair : {std::array{1,3}, std::array{2,5}, std::array{4,6}}) {
+      CollectionHelper::UpdateBuilder b;
+      for (int key : pair) b.add(flatdoc("id",std::to_string(key),"ts_i",key,"body_t","original"));
+      ASSERT_TRUE(h.submit(b.commit(true)).success);
+    }
+    auto manifest = readDurableIndexInfo(w->dir);
+    std::vector<std::shared_ptr<InputFile>> originals;
+    for (auto& seg : manifest->segments) {
+      auto file = std::ranges::find_if(seg.files, [](const auto& f) { return isSourceDataFile(f.name); });
+      ASSERT_NE(seg.files.end(), file);
+      originals.push_back(w->dir.openFile(file->name, {.size = file->size}));
+    }
+    ASSERT_EQ(3u, originals.size());
+    SchemaBuilder disable;
+    disable.storedResource("_source_").enabled = false;
+    disable.set(h.collection());
+    auto counts = cached.collections().storage().find<StrictLayer>()->counters;
+    bool checked = false;
+    Signal::listen("mergeOpenOriginal", [&](void* writer, void* ord, void*) -> void* {
+      if (writer != w.get() || (uintptr_t)ord != 2) return nullptr;
+      counts->discardUnpinned();
+      OperationReadScope probe;
+      for (int i : {0,1}) {
+        bool pinned = (bool)probe.scope.tryPin(ReadPart::wholeFile(*originals[i], PartKind::STORED).whole());
+        EXPECT_EQ(interleave && i == 1, pinned);
+      }
+      checked = true;
+      return nullptr;
+    });
+    auto stop = scope_guard([] { Signal::unlisten("mergeOpenOriginal"); });
+    CollectionHelper::UpdateBuilder force;
+    ASSERT_TRUE(h.submit(force.commit(true, 1)).success);
+    EXPECT_TRUE(checked);
+    EXPECT_EQ((std::vector<std::string>{"1","2","3","4","5","6"}), allIds(h));
+  }
+}
+
+TEST_F(MergeSelectionTest, disjointPostingDictionariesPriceFromHeaders) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"strict"};
+  LuxirNode cached(config);
+  CollectionHelper h(cached, "range_price");
+  SchemaBuilder schema;
+  auto& key = schema.field("key_i");
+  key.type = api::FieldDef::FieldClass::INT;
+  key.index = api::FieldDef::IndexMode::NONE;
+  key.column = true;
+  schema.indexSort("key_i");
+  schema.set(h.collection());
+  for (char prefix : {'a', 'z'}) {
+    std::vector<Doc> docs;
+    std::string repeated;
+    for (int n = 0; n < 48; ++n) { repeated += ' '; repeated += prefix; }
+    for (int i = 2047; i >= 0; --i) {
+      auto term = std::format("{}{:04}", prefix, i);
+      docs.push_back(flatdoc("id", term, "key_i", i, "body_t", term + repeated));
+    }
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto w = h.getIndexWriter();
+  auto counts = cached.collections().storage().find<StrictLayer>()->counters;
+  counts->discardUnpinned();
+  auto& budget = cached.getIndexRamBudget();
+  // Both sides together add 768 KiB of position deltas to dictionary
+  // routing and placement. One side and the complete field lane fit here.
+  budget.setTotalBytes(3328 << 10);
+  SignalGate walks("mergePostingPriceWalk", 0, 0, &w->dir);
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(h.submit(merge.commit(true, 1)).success);
+  EXPECT_TRUE(walks.calls().empty());
+  EXPECT_EQ(1u, h.durableSegmentCount());
+}
+
+TEST_F(MergeSelectionTest, invertedStringSingletonSortsWithoutReadingDictionaryBytes) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"strict"};
+  LuxirNode cached(config);
+  CollectionHelper h(cached, "local_ords");
+  SchemaBuilder schema;
+  schema.indexSort("key_s");
+  schema.set(h.collection());
+  std::vector<Doc> docs;
+  for (int i = 96; i >= 0; --i) docs.push_back(flatdoc("id", std::to_string(i), "key_s", std::format("k{:03}", i)));
+  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto counts = cached.collections().storage().find<StrictLayer>()->counters;
+  std::array<uint64_t, 3> before;
+  auto reads = [&] { return std::array{counts->checksOf(PartKind::TERM_BLOCKS), counts->checksOf(PartKind::TERM_OFFSETS),
+                                       counts->checksOf(PartKind::TERM_TRIE)}; };
+  Signal::listen("mergeOrderStart", [&](void*, void*, void*) -> void* { before = reads(); return nullptr; });
+  int placements = 0;
+  Signal::listen("mergeExtentsPlaced", [&](void*, void*, void*) -> void* {
+    ++placements;
+    EXPECT_EQ(before, reads());
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeOrderStart"); Signal::unlisten("mergeExtentsPlaced"); });
+  CollectionHelper::UpdateBuilder force;
+  ASSERT_TRUE(h.submit(force.commit(true, 1)).success);
+  EXPECT_EQ(1, placements);
 }
 
 TEST_F(MergeSelectionTest, unpublishedCatalogRefusalRetriesAndExpiredCatalogStalls) {
@@ -556,6 +899,109 @@ TEST_F(MergeSelectionTest, stalledPairAndQueuedFlushCannotStarveSecondPolicyProp
   EXPECT_TRUE(std::ranges::contains(published.of(result), std::pair<uint64_t, int>{swaps.calls()[0][0], 16}));
 }
 
+// The float segment keeps one live vector and one deletion. New segments
+// use BIT, so choosing a side requires an off-lock membership read.
+static void installHistoricalVector(CollectionHelper& h) {
+  auto w = h.getIndexWriter();
+  w->perInverterRamBytes = 1;
+  ASSERT_TRUE(h.indexAll({flatdoc("id","float","emb_v",std::vector<float>(16, 0.5f)),
+                          flatdoc("id","gone")}, UpdateMessage::NO_COMMIT).success);
+  w->testDrain();
+  SchemaBuilder schema;
+  auto& field = schema.field("emb_v");
+  field.type = api::FieldDef::FieldClass::VECTOR;
+  field.dims = 16;
+  field.metric = api::VectorMetric::HAMMING;
+  schema.set(h.collection());
+  ASSERT_TRUE(h.deleteById("gone", UpdateMessage::COMMIT).success);
+  w->testDrain();
+}
+
+static IndexResult bitPair(CollectionHelper& h, std::string prefix, bool wait) {
+  CollectionHelper::UpdateBuilder batch;
+  batch.add(flatdoc("id",prefix+"0","emb_v",std::vector<float>(16,1)));
+  batch.add(flatdoc("id",prefix+"1","emb_v",std::vector<float>(16,1)));
+  return h.submit(batch.commit(wait));
+}
+
+TEST_F(MergeSelectionTest, flushDuringIncompatibleVoteGetsItsOrdinaryPair) {
+  CollectionHelper h(*node, "vote_flush");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  installHistoricalVector(h);
+  ASSERT_TRUE(bitPair(h, "b", true).success);
+  std::future<IndexResult> waiter;
+  PublishedLayouts published(*w);
+  SignalGate vote("inspectVectorMembership", 1, 1, w.get()), flush("flushInstalled", 0, 0, w.get()), swap("mergeSwap");
+  w->setMergeFactor(2);
+  ASSERT_TRUE(vote.wait());
+  waiter = std::async(std::launch::async, [&] { return bitPair(h, "c", true); });
+  ASSERT_TRUE(flush.wait());
+  vote.open();
+  auto result = waiter.get();
+  ASSERT_TRUE(result.success);
+  w->testDrain();
+  ASSERT_EQ(1u, swap.calls().size());
+  EXPECT_TRUE(std::ranges::contains(published.of(result), std::pair<uint64_t,int>{swap.calls()[0][0], 4}));
+}
+
+TEST_F(MergeSelectionTest, disjointFlushDoesNotRepeatAStalledVectorVote) {
+  CollectionHelper h(*node, "stalled_vote");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  w->perInverterRamBytes = 1;
+  ASSERT_TRUE(h.indexAll({flatdoc("id","first","emb_v",std::vector<float>(16, 0.5f)),
+                          flatdoc("id","other")}, UpdateMessage::NO_COMMIT).success);
+  w->testDrain();
+  installHistoricalVector(h);
+  {
+    SignalGate fail("mergeStart", 1, 1, nullptr, true);
+    w->setMergeFactor(2);
+    ASSERT_TRUE(fail.wait());
+    fail.open();
+    w->testDrain();
+  }
+  w->setMergeFactor(100);
+  ASSERT_TRUE(bitPair(h, "bit", true).success);
+  w->testDrain();
+  std::future<IndexResult> waiter;
+  SignalGate vote("inspectVectorMembership", 1, 2, w.get()), flush("flushInstalled", 0, 0, w.get());
+  w->setMergeFactor(3);
+  ASSERT_TRUE(vote.wait());
+  // The nine-row flush changes the policy inputs but belongs to a different tier.
+  waiter = std::async(std::launch::async, [&] { return batch(h, "later", {1,2,3,4,5,6,7,8,9}, true); });
+  ASSERT_TRUE(flush.wait());
+  vote.open(1);
+  ASSERT_EQ(std::future_status::ready, waiter.wait_for(5s));
+  EXPECT_TRUE(waiter.get().success);
+  w->testDrain();
+  EXPECT_EQ(1u, vote.calls().size());
+  EXPECT_EQ(4u, h.durableSegmentCount());
+}
+
+TEST_F(MergeSelectionTest, retiringIdleCandidateDuringOrdinaryVoteRestartsSelection) {
+  CollectionHelper h(*node);
+  sorted(h);
+  ASSERT_TRUE(batch(h, "s", {5,4,3,2,1}, true).success);
+  auto retiredId = readDurableIndexInfo(h.getIndexWriter()->dir)->segments.front().seg_id;
+  installHistoricalVector(h);
+  auto w = h.getIndexWriter();
+  SignalGate probe("inspectSortCandidate", 1, 1, w.get()), vote("inspectVectorMembership", 1, 1, w.get()), swaps("mergeSwap");
+  SignalGate admits("admitSortCandidate", 0, 0, w.get());
+  IndexWriter::sortPassIdleMs = 0;
+  w->setMergeFactor(2);
+  ASSERT_TRUE(probe.wait());
+  ASSERT_TRUE(bitPair(h, "b", false).success);
+  probe.open();
+  ASSERT_TRUE(vote.wait());
+  ASSERT_TRUE(h.deleteByIds({"s0","s1","s2","s3","s4"}, UpdateMessage::COMMIT).success);
+  vote.open();
+  w->testDrain();
+  EXPECT_TRUE(std::ranges::none_of(admits.calls(), [&](const auto& call) { return call[1] == retiredId; }));
+  EXPECT_TRUE(swaps.calls().empty());
+  EXPECT_EQ((std::vector<std::string>{"b0","b1","float"}), allIds(h));
+}
+
 TEST_F(MergeSelectionTest, orderStallTracksOnlyAdmittedLiveGenerations) {
   CollectionHelper h(*node, "admitted_stall");
   sorted(h);
@@ -579,10 +1025,9 @@ TEST_F(MergeSelectionTest, orderStallTracksOnlyAdmittedLiveGenerations) {
   for (int i : {4,3,2,1}) docs.push_back(flatdoc("id", "c" + std::to_string(i), "ts_i", i, "emb_v", std::vector<float>(16, 1.0f)));
   ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
   int attempts = 0;
-  Signal::listen("indexSortOrder", [&](void* value, void*, void*) -> void* {
+  Signal::listen("indexSortOrder", [&](void*, void*, void*) -> void* {
     ++attempts;
-    std::ranges::sort(*(std::vector<uint64_t>*)value);
-    return nullptr;
+    return (void*)1;
   });
   auto restore = scope_guard([] { Signal::unlisten("indexSortOrder"); });
   auto check = [&] {
@@ -607,8 +1052,10 @@ TEST_F(MergeSelectionTest, orderStallTracksOnlyAdmittedLiveGenerations) {
 }
 
 TEST_F(MergeSelectionTest, expiredPrivateCatalogRetriesWithANewOutput) {
-  for (bool overlay : {false, true}) {
-    SCOPED_TRACE(overlay);
+  for (int phase = 0; phase < 3; ++phase) {
+    SCOPED_TRACE(phase);
+    bool overlay = phase != 0, vectorPage = phase == 2;
+    IvfTestGuard train;
     LuxirConfig config;
     config.store.backend = "ram";
     config.store.layers = {"strict"};
@@ -618,15 +1065,22 @@ TEST_F(MergeSelectionTest, expiredPrivateCatalogRetriesWithANewOutput) {
     w->setMergeFactor(100);
     if (overlay) {
       SchemaBuilder schema;
-      schema.indexSort("ts_i");
+      if (!vectorPage) schema.indexSort("ts_i");
       auto& vec = schema.field("emb_v");
       vec.type = api::FieldDef_::FieldClass::VECTOR;
       vec.column = true;
       vec.metric = api::VectorMetric::L2;
+      if (vectorPage) vec.ann = rabitqAnn(1);
       schema.set(h.collection());
       for (auto id : {"a","b"}) {
         CollectionHelper::UpdateBuilder docs;
-        nested_test::add(docs, std::string(R"({"id":")") + id + R"(","ts_i":2,"parts_nested":[{"n_i":1}],"emb_v":[1,2]})");
+        if (vectorPage) {
+          // Force an interior value page that cannot be resident with the catalog.
+          for (int i = 0; i < 64; ++i)
+            docs.add(flatdoc("id", id + std::to_string(i), "emb_v", std::vector<float>(512, (float)i)));
+        } else {
+          nested_test::add(docs, std::string(R"({"id":")") + id + R"(","ts_i":2,"parts_nested":[{"n_i":1}],"emb_v":[1,2,3,4,5,6,7,8]})");
+        }
         ASSERT_TRUE(h.submit(docs.commit(true)).success);
       }
       h.commit({"vec.emb_v"});
@@ -638,11 +1092,14 @@ TEST_F(MergeSelectionTest, expiredPrivateCatalogRetriesWithANewOutput) {
     }
     auto counts = strict.collections().storage().find<StrictLayer>()->counters;
     std::atomic<bool> verifying = false;
-    auto hook = overlay ? "mergedPostingsReader" : "verifyIndexSort";
+    auto hook = vectorPage ? "vectorBuildField" : overlay ? "mergedPostingsReader" : "verifyIndexSort";
     Signal::listen(hook, [&](void*, void*, void*) -> void* { verifying = true; return nullptr; });
     bool expired = false;
     counts->observeRounds([&](auto asks) {
-      if (verifying && !expired && std::ranges::any_of(asks, [](const auto& ask) { return ask.kind == PartKind::CATALOG; })) {
+      if (verifying && !expired && std::ranges::any_of(asks, [&](const auto& ask) { return ask.kind == (vectorPage ? PartKind::VECTORS : PartKind::CATALOG); })) {
+        if (vectorPage) {
+          for (const auto& ask : asks) { EXPECT_LE(ask.extent.length(), 64u << 10); }
+        }
         expired = true;
         throw ReadExpiredError({"ram", "expired_output", "private", "1"}, ESTALE);
       }
@@ -654,7 +1111,7 @@ TEST_F(MergeSelectionTest, expiredPrivateCatalogRetriesWithANewOutput) {
     ASSERT_TRUE(retry.wait());
     auto failure = w->testLastMergeFailure();
     ASSERT_TRUE(failure);
-    EXPECT_EQ(overlay ? "merged_postings_reader" : "verify_index_sort", failure->phase);
+    EXPECT_EQ(vectorPage ? "merge_vector_overlay" : overlay ? "merged_postings_reader" : "verify_index_sort", failure->phase);
     EXPECT_NE(std::string::npos, failure->message.find("incarnation=private"));
     EXPECT_FALSE(failure->outputPublished);
     retry.open();

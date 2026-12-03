@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <random>
 #include <string>
@@ -23,6 +24,7 @@
 #include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -399,6 +401,7 @@ TEST_F(VectorBitTest, knnIgnoresDeletedVectorsAcrossBit) {
   b.set(h.collection());
   h.index(flatdoc("id", std::string("old"), "emb", std::vector<Vec>{Vec(12, 1.0f), Vec(12, 2.0f)}));
   h.index(flatdoc("id", std::string("keep")));
+  h.index(flatdoc("id", std::string("spare")));
   field.dims = 16;
   field.metric = api::VectorMetric::HAMMING;
   b.set(h.collection());
@@ -420,5 +423,16 @@ TEST_F(VectorBitTest, knnIgnoresDeletedVectorsAcrossBit) {
 
   ASSERT_TRUE(h.deleteById("old", UpdateMessage::COMMIT).success);
   EXPECT_EQ((std::vector{VectorEncoding::F32, VectorEncoding::BIT}), segmentEncodings(h, "emb"));
+  EXPECT_EQ((std::vector<Hit>{{"b0", 1.0f}, {"b1", 15.0f / 16.0f}}), knnHits("emb", signs(1), 2, true));
+  SignalGate membership("inspectVectorMembership", 1);
+  auto force = std::async(std::launch::async, [&] { return forceMerge(h); });
+  auto release = scope_guard([&] { membership.open(); });
+  ASSERT_TRUE(membership.wait());
+  ASSERT_TRUE(h.deleteById("spare", UpdateMessage::COMMIT).success);
+  membership.open();
+  ASSERT_TRUE(force.get().success);
+  EXPECT_EQ(2u, membership.calls().size());
+  ASSERT_EQ(1u, h.durableSegmentCount());
+  EXPECT_EQ(std::vector{VectorEncoding::BIT}, segmentEncodings(h, "emb"));
   EXPECT_EQ((std::vector<Hit>{{"b0", 1.0f}, {"b1", 15.0f / 16.0f}}), knnHits("emb", signs(1), 2, true));
 }

@@ -1077,7 +1077,7 @@ TEST_F(VectorIndexBuilderTest, failedMultiFieldCommitDoesNotPublishPartialOverla
   EXPECT_TRUE(vectorOverlayFiles(iw->dir).empty());
 }
 
-TEST_F(VectorIndexBuilderTest, mergeOverlayFailurePublishesFlatAndClearsMergeGate) {
+TEST_F(VectorIndexBuilderTest, mergeRetainsInputsUntilAllActiveOverlaysCanBeBuilt) {
   ForceIvfGuard forceIvf;
   IvfTestGuard guard;
   CollectionHelper h("main");
@@ -1097,28 +1097,40 @@ TEST_F(VectorIndexBuilderTest, mergeOverlayFailurePublishesFlatAndClearsMergeGat
     h.commit();
   }
 
+  auto force = [&] {
+    CollectionHelper::UpdateBuilder commit;
+    return h.submit(commit.commit(true, 1));
+  };
+  auto files = vectorOverlayFiles(iw->dir);
   resetVectorBuildCounters();
   {
     VectorBuildFailureGuard fail("b_v");
-    iw->mergeSegments();
+    EXPECT_FALSE(force().success);
   }
-  EXPECT_EQ(vectorCommitBuildCount(), 0);
-  EXPECT_EQ(vectorMergeBuildCount(), 1);
   EXPECT_FALSE(iw->testMergeRunning());
-  EXPECT_TRUE(commitForTest(h, {}, /*waitForMerges=*/true));
+  EXPECT_EQ(2u, h.durableSegmentCount());
+  EXPECT_EQ(files, vectorOverlayFiles(iw->dir));
+  EXPECT_EQ(1, vectorMergeBuildCount());
 
-  auto info1 = readIndexInfo(iw->dir);
-  ASSERT_EQ(info1->segments.size(), 1);
-  EXPECT_EQ(vectorOverlays(info1).size(), 0u);
-  EXPECT_TRUE(vectorOverlayFiles(iw->dir).empty());
-
-  resetVectorBuildCounters();
-  EXPECT_TRUE(commitForTest(h, {"vec.a_v", "vec.b_v"}));
-  EXPECT_EQ(vectorCommitBuildCount(), 2);
-  EXPECT_EQ(vectorMergeBuildCount(), 0);
-
-  auto info2 = readIndexInfo(iw->dir);
-  EXPECT_EQ(vectorOverlays(info2).size(), 2u);
+  auto& budget = h.getNode().getIndexRamBudget();
+  auto before = budget.totalBytes();
+  Signal::listen("mergeOverlayMinimum", [&](void* pool, void* minimum, void*) -> void* {
+    if (pool == &budget) budget.setTotalBytes(*(int64_t*)minimum - 1);
+    return nullptr;
+  });
+  {
+    auto restore = scope_guard([&] { Signal::unlisten("mergeOverlayMinimum"); budget.setTotalBytes(before); });
+    auto result = force();
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ("merge_vector_overlay_budget", result.error_code);
+    EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, result.error_kind);
+    EXPECT_EQ(1, vectorMergeBuildCount());
+    EXPECT_EQ(files, vectorOverlayFiles(iw->dir));
+    EXPECT_EQ(2u, h.durableSegmentCount());
+  }
+  EXPECT_TRUE(force().success);
+  EXPECT_EQ(1u, h.durableSegmentCount());
+  EXPECT_EQ(2u, vectorOverlays(readIndexInfo(iw->dir)).size());
 }
 
 TEST_F(VectorIndexBuilderTest, mergedPostingsReaderFailureRestoresSourcesAndCleansOutput) {

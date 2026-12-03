@@ -74,6 +74,39 @@ void holdDeletePasses(LuxirNode& node) { node.getIndexRamBudget().setTotalBytes(
 // in ONE segment, and a duplicate id within the message is overwritten in memory
 // (straddling would-be flush boundaries). If the request were split, the two copies
 // would share one updateVersion and the earlier one could not be superseded.
+TEST_F(AutoFlushTest, completionCanClaimAQuietInverterBelowThePressureFloor) {
+  LuxirNode node;
+  CollectionHelper h(node);
+  auto w = h.getIndexWriter();
+  auto& budget = node.getIndexRamBudget();
+  budget.setTotalBytes(256LL << 20);
+  auto& victim = w->obtainInverter();
+  auto& busy = w->obtainInverter();
+  auto& text = victim.getIndexHandler("body_t");
+  victim.startDoc();
+  text.index(victim, "pending");
+  victim.finishDoc();
+  victim.pool.alloc(3 << 20);
+  w->releaseInverter(victim);
+  ASSERT_LT(victim.ramGuard.size(), 4 << 20);
+  SignalGate flushed("flushInstalled", 0, 0, w.get());
+  auto claim = budget.registerMergeDemand([] {});
+  claim.publish(254LL << 20, 254LL << 20);
+  w->testDrain();
+  EXPECT_TRUE(flushed.calls().empty());
+  std::atomic<int> wakes = 0;
+  Signal::listen("rejectDeadlineWake", [&](void* target, void*, void*) -> void* {
+    return target == w.get() && ++wakes == 1 ? target : nullptr;
+  });
+  auto clear = scope_guard([] { Signal::unlisten("rejectDeadlineWake"); });
+  w->releaseInverter(busy);
+  ASSERT_TRUE(flushed.wait());
+  EXPECT_GE(wakes.load(), 2);
+  claim.publish(0);
+  w->testDrain();
+  EXPECT_EQ(1u, flushed.calls().size());
+}
+
 TEST_F(AutoFlushTest, singleMessageKeptWholeAndOverwritesResolve) {
   CollectionHelper helper;
   CapGuard capGuard(helper.getIndexWriter());
@@ -756,6 +789,7 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
   std::atomic<int> sourceFlushesStarted = 0;
   std::atomic<int> pressureFlushesStarted = 0;
   std::atomic<int> mergeBodies = 0;
+  std::atomic<int64_t> serialLane = 0;
   std::atomic<int64_t> maxDemand = 0;
   std::atomic<int32_t> maxHypotheticalStreams = 0;
   std::atomic<bool> releaseSourceFlush = false;
@@ -769,6 +803,7 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
     Signal::unlisten("segmentFlushBody");
     Signal::unlisten("segmentMergeBody");
     Signal::unlisten("mergeAdmissionDemand");
+    Signal::unlisten("mergeSerialLane");
   });
 
   Signal::listen("segmentFlushBody", [&](void* a, void*, void*) -> void* {
@@ -790,6 +825,10 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
     while (!releaseMerges.load(std::memory_order_relaxed)) {
       std::this_thread::yield();
     }
+    return nullptr;
+  });
+  Signal::listen("mergeSerialLane", [&](void*, void* lane, void*) -> void* {
+    serialLane = *(int64_t*)lane;
     return nullptr;
   });
   Signal::listen("mergeAdmissionDemand", [&](void* a, void* b, void*) -> void* {
@@ -817,7 +856,8 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
 
   iw.releaseInverter(parkedInverter);
   int64_t cap = 16 * MergeCostModel::LIGHT_BYTES;
-  parkedInverter.ramGuard.forceResize(cap);
+  // Let row-version metadata finish. The first denied purchase must be the field lane.
+  parkedInverter.ramGuard.forceResize(cap - (128 << 10));
   budget.setTotalBytes(cap);
   releaseSourceFlush.store(true, std::memory_order_relaxed);
 
@@ -826,7 +866,8 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   ASSERT_EQ(1, pressureFlushesStarted.load(std::memory_order_relaxed));
-  EXPECT_EQ(6 * (MergeCostModel::LIGHT_BYTES + 4),
+  EXPECT_GT(serialLane.load(), MergeCostModel::LIGHT_BYTES);
+  EXPECT_EQ(6 * serialLane.load(),
             maxDemand.load(std::memory_order_relaxed))
       << "all six text batches fit the expanded virtual stream schedule";
   EXPECT_EQ(18, maxHypotheticalStreams.load(std::memory_order_relaxed));

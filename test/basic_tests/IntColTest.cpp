@@ -589,31 +589,39 @@ TEST_F(IntColTest, leafVisitOrders) {
   EXPECT_EQ((field_parts::ScalarBounds{-2, 12}), data.bounds);
 }
 
-// Merges rewrite columns through the writer, so a merged column carries
-// orders over its merged leaves, not either input's.
+// A copied block carries its payload and zones. The leaf orders and sketch
+// span the concatenated output, including the tail that needs encoding.
 TEST_F(IntColTest, leafVisitOrdersAfterMerge) {
   TestIndex testIndex;
-  TestField f(testIndex, "foo_i");
-  for (int32_t seg = 0; seg < 2; seg++) {
-    f.startIndexing();
-    for (int32_t doc = 0; doc < 3000 + 700 * seg; doc++) {
-      f.add(doc, (int64_t)(((uint32_t)(doc + 5000 * seg) * 2654435761u)
-                           % 100000));
+  TestField field(testIndex, "foo_i");
+  std::vector<int64_t> expected;
+  constexpr int block = IntColWriter::BLOCK_SIZE;
+  for (int seg = 0; seg < 2; ++seg) {
+    field.startIndexing();
+    SplitMix64 random(157 + seg);
+    for (int doc = 0; doc < block * 3 + seg * 99; ++doc) {
+      int64_t value = doc < block ? 0 : doc < block * 2 ? doc * 13 : (int64_t)random();
+      field.add(doc, value);
+      expected.push_back(value);
     }
     testIndex.flush();
   }
+  int64_t copied = 0;
+  Signal::listen("mergeNumericBlocksCopied", [&](void* blocks, void*, void*) -> void* {
+    copied += *(int64_t*)blocks;
+    return nullptr;
+  });
+  auto clean = scope_guard([] { Signal::unlisten("mergeNumericBlocksCopied"); });
   testIndex.iw->mergeSegments();
-  f.startReading();
-  ASSERT_TRUE(f.nextSegment());
+  ASSERT_EQ(6, copied);
+  field.startReading();
+  ASSERT_TRUE(field.nextSegment());
   ASSERT_EQ(1, testIndex.reader->segments().size());
-  ASSERT_EQ(6700, f.colReader->numValues());
-  expectLeafVisitOrders(*f.colReader);
-  std::vector<int64_t> merged;
-  IntColReader::SparseValues values(*f.colReader);
-  for (int64_t rank = 0; rank < 6700; rank++) {
-    merged.push_back(values.valueAt(rank));
-  }
-  expectValueSketch(*f.colReader, merged);
+  ASSERT_EQ(expected.size(), field.colReader->numValues());
+  expectLeafVisitOrders(*field.colReader);
+  IntColReader::SparseValues values(*field.colReader);
+  for (size_t rank = 0; rank < expected.size(); ++rank) ASSERT_EQ(expected[rank], values.valueAt(rank)) << rank;
+  expectValueSketch(*field.colReader, expected);
 }
 
 // Sketch estimates: exact on a column the tails cover, ties included; on a
