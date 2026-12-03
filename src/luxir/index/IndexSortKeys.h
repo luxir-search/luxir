@@ -36,8 +36,7 @@ inline IndexKeyBinding bindIndexKey(const DecodedFieldRecord* info, const IndexS
 // minimum Hilbert key.
 //
 // A string field keys by its column ordinal, which follows term order within
-// the segment. To compare docs of several segments, pass `ordRanks`: the
-// place of each of this segment's ordinals among the terms of them all.
+// the segment. Across sources the selected ordinal names dictionary bytes.
 class IndexSortKeyCursor {
   std::optional<IntColReader> reader;
   std::optional<IntColReader::Iterator> docs;
@@ -72,6 +71,13 @@ public:
   IndexSortKeyCursor(const IndexSortKeyCursor&) = delete;
   IndexSortKeyCursor& operator=(const IndexSortKeyCursor&) = delete;
 
+  void rewind() {
+    if (ords) ordDocs.emplace(*ords);
+    if (docs) {
+      docs->reset();
+      next = docs->next();
+    }
+  }
   int32_t ordinalAdvances() const { return ordAdvances; }
   IndexKeyBinding physicalBinding() const { return binding; }
 
@@ -81,23 +87,36 @@ public:
     if (ords) return ordKey(doc);
     while (next < doc) next = docs->next();
     if (next != doc) return std::nullopt;
-    uint64_t key;
-    if (hilbert) {
-      auto [start, end] = reader->multiValued() ? reader->getStartEndValueRank(docs->rank())
-          : std::pair<int64_t, int64_t>(docs->rank(), docs->rank() + 1);
-      key = UINT64_MAX;
-      for (int64_t r = start; r < end; r++) key = std::min(key, geo::hilbertKey(docs->values().valueAt(r)));
-    } else {
-      int64_t value = reader->multiValued()
-          ? reader->selectedValue(docs->rank(), descending, docs->values())
-          : docs->value();
-      key = (uint64_t)value ^ (1ULL << 63);
-      if (descending) key = ~key;
+    return numberAt(docs->rank());
+  }
+
+  // Isolated endpoint or a row in an arbitrary permutation. This lookup
+  // leaves the sequential presence cursors in place.
+  std::optional<uint64_t> pointKey(int32_t doc) {
+    if (ords) {
+      int32_t rank = ords->docsReader().rankOf(doc);
+      return rank < 0 ? std::nullopt : ordinalAt(doc, rank);
     }
-    return key;
+    if (!reader) return {};
+    int32_t rank = reader->docsReader().rankOf(doc);
+    return rank < 0 ? std::nullopt : numberAt(rank);
   }
 
 private:
+  std::optional<uint64_t> numberAt(int32_t rank) {
+    auto& values = docs->values();
+    if (hilbert) {
+      auto [start, end] = reader->multiValued() ? reader->getStartEndValueRank(rank)
+          : std::pair<int64_t, int64_t>(rank, rank + 1);
+      uint64_t h = UINT64_MAX;
+      for (int64_t i = start; i < end; ++i) h = std::min(h, geo::hilbertKey(values.valueAt(i)));
+      return h;
+    }
+    int64_t value = reader->multiValued() ? reader->selectedValue(rank, descending, values) : values.valueAt(rank);
+    uint64_t key = (uint64_t)value ^ (1ULL << 63);
+    return descending ? ~key : key;
+  }
+
   // Ordinal 0 is a doc without a value.
   std::optional<uint64_t> ordKey(int32_t doc) {
     while (ordDocs->docId() < doc) {
@@ -105,11 +124,15 @@ private:
       ++ordAdvances;
     }
     if (ordDocs->docId() != doc) return std::nullopt;
+    return ordinalAt(doc, ordDocs->rank());
+  }
+
+  std::optional<uint64_t> ordinalAt(int32_t doc, int32_t rank) {
     uint32_t ord;
     if (!ords->multiValued()) {
-      ord = (uint32_t)ordDocs->value();
+      ord = (uint32_t)ordDocs->values().valueAt(ords->docIdIndexed() ? doc : rank);
     } else {
-      auto [start, end] = ords->getStartEndValueRank(ordDocs->rank());
+      auto [start, end] = ords->getStartEndValueRank(rank);
       auto& values = ordDocs->values();
       ord = (uint32_t)values.valueAt(start);
       for (int64_t i = start + 1; i < end; i++) {
@@ -120,6 +143,16 @@ private:
     if (ord == 0) return std::nullopt;
     uint64_t key = ordRanks ? (*ordRanks)[ord] : ord;
     return descending ? ~key : key;
+  }
+};
+
+struct IndexKeyPosition {
+  uint8_t group = 0;
+  uint64_t value = 0;
+  auto operator<=>(const IndexKeyPosition&) const = default;
+
+  static IndexKeyPosition of(std::optional<uint64_t> key, bool missingFirst) {
+    return key ? IndexKeyPosition{1, *key} : IndexKeyPosition{(uint8_t)(missingFirst ? 0 : 2), 0};
   }
 };
 
@@ -140,21 +173,15 @@ inline size_t scanIndexSortPrefix(PostingsReader& postingsReader, std::span<cons
   }
   // Per key: 0 or 2 places a doc without a value before or after the valued
   // docs (1), then the key breaks ties among those.
-  struct Position {
-    uint8_t group = 0;
-    uint64_t key = 0;
-    bool operator==(const Position&) const = default;
-    auto operator<=>(const Position&) const = default;
-  };
   unsigned observedPopulated = 0;
   size_t prefix = cursors.size();
-  std::array<Position, IndexSortSpec::MAX_KEYS> previous, current;
+  std::array<IndexKeyPosition, IndexSortSpec::MAX_KEYS> previous, current;
   int32_t maxDoc = postingsReader.maxDoc();
   for (int32_t doc = 0; prefix && doc < maxDoc; doc++) {
     for (size_t k = 0; k < prefix; k++) {
       auto key = cursors[k].key(doc);
       if (key) observedPopulated |= 1u << k;
-      current[k] = key ? Position{1, *key} : Position{(uint8_t)(keys[k].missingFirst ? 0 : 2), 0};
+      current[k] = IndexKeyPosition::of(key, keys[k].missingFirst);
     }
     if (doc) {
       for (size_t k = 0; k < prefix; ++k) {
