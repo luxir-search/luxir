@@ -76,6 +76,35 @@ inline std::size_t forcedFacetBucketBlockBuckets = [] {
   return e != nullptr ? (std::size_t)std::strtoull(e, nullptr, 10) : 0;
 }();
 
+// Result-stage facet bucket children fan out over the request's task group
+// when it has one (AUTO). SERIAL (LUXIR_FACET_BUCKET_FANOUT=serial) keeps the
+// serial segment loop, as with max_parallel=1.
+enum class FacetBucketFanout { AUTO, SERIAL };
+inline FacetBucketFanout forcedFacetBucketFanout = [] {
+  const char* e = std::getenv("LUXIR_FACET_BUCKET_FANOUT");
+  return e != nullptr && std::string_view(e) == "serial"
+      ? FacetBucketFanout::SERIAL : FacetBucketFanout::AUTO;
+}();
+
+// Test observation of result-stage bucket blocks: fanned out by bucket
+// ranges or by segments, or kept serial because the memory budget had no
+// room for a second task, and the domain bytes fan-outs charged.
+struct FacetBucketFanoutStats {
+  std::atomic<size_t> buckets{0};
+  std::atomic<size_t> segments{0};
+  std::atomic<size_t> overBudget{0};
+  std::atomic<size_t> reservedBytes{0};
+};
+inline FacetBucketFanoutStats* facetBucketFanoutStatsForTests = nullptr;
+
+// Test override for the estimated child work (document visits) a parallel
+// bucket task must have. Zero uses FacetBucketBlockExecutor::TASK_WORK.
+inline std::size_t forcedFacetBucketTaskWork = 0;
+
+// Test override for the in-flight domain bytes a parallel bucket block's
+// tasks share. Zero uses FACET_BUCKET_DOMAIN_BYTES.
+inline std::size_t forcedFacetBucketParallelBytes = 0;
+
 // Test override for the per-request query-memory breaker ceiling. Zero uses
 // LuxirConfig.
 inline std::size_t forcedRequestMemoryMaxBytes = 0;
