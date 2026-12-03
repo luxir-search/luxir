@@ -682,3 +682,27 @@ TEST_F(CommitSnapshotTest, storagePressureSkipsOpenTransfersAndCurrent) {
   EXPECT_NO_THROW(file = allocate());
   EXPECT_EQ(1, snapshots.stats().pins);
 }
+
+TEST_F(CommitSnapshotTest, failedSegmentRetirementIsRetried) {
+  LuxirNode node;
+  CollectionHelper h(node, "main");
+  auto writer = h.getIndexWriter();
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto old = writer->snapshots.snapshot();
+  bool fail = true;
+  Signal::listen("segmentRetirement", [&](void* source, void*, void*) -> void* {
+    if (source == writer.get() && std::exchange(fail, false)) throw std::runtime_error("injected retirement failure");
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("segmentRetirement"); });
+  ASSERT_TRUE(h.deleteById("a", UpdateMessage::COMMIT).success);
+  ASSERT_FALSE(fail);
+  for (const auto& file : old->files) EXPECT_TRUE(writer->dir.openFile(file.name)) << file.name;
+  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  auto current = writer->snapshots.snapshot();
+  for (const auto& file : old->files) {
+    if (std::ranges::contains(current->files, file.name, &FileDescriptor::name)) continue;
+    EXPECT_FALSE(writer->dir.openFile(file.name)) << file.name;
+  }
+  EXPECT_FALSE(writer->dir.openFile(old->manifestName()));
+}

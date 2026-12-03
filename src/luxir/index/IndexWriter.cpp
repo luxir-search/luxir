@@ -2788,28 +2788,40 @@ void IndexWriter::collectObsoleteLiveDocsLocked(SegInfo& seg, std::vector<std::s
 // Segments that are being merged will not be deleted.
 // Segments that are in the last commit will not be deleted.
 void IndexWriter::tryDeleteSegments() {
+  // Delete segment files only after the IndexInfo file is written.
+  // Do not delete any segments that are being merged.
+  std::vector<std::unique_ptr<SegInfo>> localDeleteList;
+  std::vector<std::string> names;
   try {
-    // Delete segment files only after the IndexInfo file is written.
-    // Do not delete any segments that are being merged.
-    std::vector<std::unique_ptr<SegInfo>> localDeleteList;
-    std::vector<std::string> liveDocsToDelete;
     std::vector<std::string> unreferencedSharedFiles;
     {
       std::lock_guard publicationLock(publicationMutex);
       const std::lock_guard<std::mutex> lock(indexMutex);
-      liveDocsToDelete.swap(pendingRetirement);
+      names.swap(pendingRetirement);
       localDeleteList = takeDeletableSegmentsLocked();
       unreferencedSharedFiles = unreferencedSharedFilesLocked(localDeleteList);
-      for (auto& [id, seg] : segInfos) collectObsoleteLiveDocsLocked(*seg, liveDocsToDelete);
-      for (auto& seg : segmentsToDelete) collectObsoleteLiveDocsLocked(*seg, liveDocsToDelete);
+      for (auto& [id, seg] : segInfos) collectObsoleteLiveDocsLocked(*seg, names);
+      for (auto& seg : segmentsToDelete) collectObsoleteLiveDocsLocked(*seg, names);
     }
 
     // No publication or index lock is held during filesystem cleanup.
-    snapshots.retire(liveDocsToDelete);
-    snapshots.retire(unreferencedSharedFiles);
-    retireSegments(localDeleteList);
+    retireSegments(localDeleteList, names, std::move(unreferencedSharedFiles));
   } catch (std::exception& e) {
     LOG_ERROR("Exception caught while deleting segments: {}", e.what());
+    // Hand back what was taken so the next pass retires it; retiring a name
+    // twice is harmless. Without this the files stay until a reopen.
+    try {
+      std::lock_guard publicationLock(publicationMutex);
+      const std::lock_guard<std::mutex> lock(indexMutex);
+      if (pendingRetirement.empty()) pendingRetirement.swap(names);
+      else pendingRetirement.insert(pendingRetirement.end(),
+          std::make_move_iterator(names.begin()), std::make_move_iterator(names.end()));
+      for (auto& seg : localDeleteList) {
+        if (seg) segmentsToDelete.push_back(std::move(seg));
+      }
+    } catch (const std::exception& again) {
+      LOG_ERROR("Failed to requeue segment retirement: {}", again.what());
+    }
   }
 }
 
@@ -2845,22 +2857,31 @@ std::vector<std::string> IndexWriter::unreferencedSharedFilesLocked(const std::v
 
 std::vector<std::unique_ptr<SegInfo>> IndexWriter::takeDeletableSegmentsLocked() {
   std::vector<std::unique_ptr<SegInfo>> result;
-  result.swap(segmentsToDelete);
-  for (auto& seg : result) {
-    bool published = std::ranges::find(lastCommittedSegIds, seg->segId) != lastCommittedSegIds.end();
-    if (seg->merging || published || seg->preparationPins != 0) {
-      segmentsToDelete.push_back(std::move(seg));
-    }
-  }
+  if (segmentsToDelete.empty()) return result;
+  boost::unordered_flat_set<uint64_t> published(lastCommittedSegIds.begin(), lastCommittedSegIds.end());
+  auto held = [&](const std::unique_ptr<SegInfo>& seg) {
+    return seg->merging || published.contains(seg->segId) || seg->preparationPins != 0;
+  };
+  auto deletable = (size_t)std::ranges::count_if(segmentsToDelete, [&](const auto& seg) { return !held(seg); });
+  if (deletable == 0) return result;
+  // All allocation happens before moving segments out of the queue.
+  result.reserve(deletable);
+  for (auto& seg : segmentsToDelete) if (!held(seg)) result.push_back(std::move(seg));
+  std::erase(segmentsToDelete, nullptr);
   return result;
 }
 
-void IndexWriter::retireSegments(std::vector<std::unique_ptr<SegInfo>>& segments) {
-  Signal::emit("segmentRetirement", this);
+void IndexWriter::retireSegments(std::vector<std::unique_ptr<SegInfo>>& segments, std::vector<std::string>& names,
+                                 std::vector<std::string> sharedFiles) {
+  auto taken = names.size();
+  auto restore = scope_guard([&] {
+    // The next pass rebuilds names from the requeued segments, which count
+    // as listers again when checking shared files.
+    if (names.size() > taken) names.resize(taken);
+  });
   for (auto& seg : segments) {
     if (!seg) continue;
     INDEX_DEBUG("Deleting files {}", *seg);
-    std::vector<std::string> names;
     // Files held by reference may still be listed by a live segment; they go
     // with the last one that lists them (unreferencedSharedFilesLocked).
     for (const auto& file : seg->baseFiles) {
@@ -2872,8 +2893,11 @@ void IndexWriter::retireSegments(std::vector<std::unique_ptr<SegInfo>>& segments
     for (const auto& overlay : seg->auxOverlays) for (const auto& file : overlay.files) names.push_back(file.name);
     for (auto gen : seg->obsoleteLiveGens) names.push_back(Postings::getLiveDocsFileName(
         Postings::segmentKey(seg->segId, seg->creatorEpoch), gen, seg->liveEpochFor(gen, writerEpoch)));
-    snapshots.retire(names);
   }
+  names.insert(names.end(), std::make_move_iterator(sharedFiles.begin()), std::make_move_iterator(sharedFiles.end()));
+  Signal::emit("segmentRetirement", this);
+  snapshots.retire(names);
+  names.clear();
   releaseSegments(segments);
 }
 
