@@ -46,6 +46,7 @@ void CommitSnapshotRegistry::retain(const CommitSnapshot& snapshot, Clock::time_
     if (!ref.until && ref.retired && ref.pins) counters.retainedBytes -= ref.size;
     ref.until = std::max(ref.until.value_or(until), until);
   };
+  nextExpiry = std::min(nextExpiry.value_or(until), until);
   for (const auto& file : snapshot.files) hold(file.name, file.size);
   hold(snapshot.manifestName(), snapshot.bytes->size() + 16);
 }
@@ -411,17 +412,23 @@ bool CommitSnapshotRegistry::testEvictOldest() {
 void CommitSnapshotRegistry::expireLocked(std::vector<std::string>& retired) {
   if (closed) return;
   auto time = now();
-  for (auto it = files.begin(); retention.count() && it != files.end();) {
-    auto& ref = it->second;
-    if (!ref.until || *ref.until > time) { ++it; continue; }
-    ref.until.reset();
-    if (ref.pins) {
-      if (ref.retired) counters.retainedBytes += ref.size;
-      ++it;
-    } else {
-      if (ref.retired) retired.push_back(it->first);
-      it = files.erase(it);
+  if (nextExpiry && *nextExpiry <= time) {
+    std::optional<Clock::time_point> earliest;
+    for (auto it = files.begin(); it != files.end();) {
+      auto& ref = it->second;
+      if (!ref.until || *ref.until > time) {
+        if (ref.until) earliest = std::min(earliest.value_or(*ref.until), *ref.until);
+        ++it;
+      } else if (ref.pins) {
+        ref.until.reset();
+        if (ref.retired) counters.retainedBytes += ref.size;
+        ++it;
+      } else {
+        if (ref.retired) retired.push_back(it->first);
+        it = files.erase(it);
+      }
     }
+    nextExpiry = earliest;
   }
   for (auto it = pins.begin(); it != pins.end();) {
     auto pin = it++;
@@ -435,23 +442,19 @@ void CommitSnapshotRegistry::expireLocked(std::vector<std::string>& retired) {
 
 void CommitSnapshotRegistry::expire() {
   std::vector<std::string> retired;
-  {
-    std::lock_guard lock(mutex);
-    expireLocked(retired);
-  }
-  unlink(retired);
+  auto cleanup = scope_guard([&] { unlink(retired); });
+  std::lock_guard lock(mutex);
+  expireLocked(retired);
 }
 
 void CommitSnapshotRegistry::setPolicy(Policy value) {
   if (value.idleTimeout.count() <= 0) throw std::invalid_argument("pin idle timeout must be positive");
   std::vector<std::string> retired;
-  {
-    std::lock_guard lock(mutex);
-    policy = value;
-    expireLocked(retired);
-    enforceBudgetLocked(retired);
-  }
-  unlink(retired);
+  auto cleanup = scope_guard([&] { unlink(retired); });
+  std::lock_guard lock(mutex);
+  policy = value;
+  expireLocked(retired);
+  enforceBudgetLocked(retired);
 }
 
 CommitSnapshotRegistry::Stats CommitSnapshotRegistry::stats(bool expire) {
@@ -467,26 +470,24 @@ CommitSnapshotRegistry::Stats CommitSnapshotRegistry::stats(bool expire) {
 void CommitSnapshotRegistry::retire(std::span<const std::string> names) {
   std::vector<std::string> retired;
   retired.reserve(names.size());
-  {
-    std::lock_guard lock(mutex);
-    if (closed) return;
-    expireLocked(retired);
+  auto cleanup = scope_guard([&] { unlink(retired); });
+  std::lock_guard lock(mutex);
+  if (closed) return;
+  expireLocked(retired);
 #ifndef NDEBUG
-    auto published = snapshot();
+  auto published = snapshot();
 #endif
-    for (const auto& name : names) {
-      assert(!published || std::ranges::none_of(published->files,
-          [&](const auto& file) { return file.name == name; }));
-      auto it = files.find(name);
-      if (it == files.end()) retired.push_back(name);
-      else if (!it->second.retired) {
-        it->second.retired = true;
-        if (!it->second.until && it->second.pins) counters.retainedBytes += it->second.size;
-      }
+  for (const auto& name : names) {
+    assert(!published || std::ranges::none_of(published->files,
+        [&](const auto& file) { return file.name == name; }));
+    auto it = files.find(name);
+    if (it == files.end()) retired.push_back(name);
+    else if (!it->second.retired) {
+      it->second.retired = true;
+      if (!it->second.until && it->second.pins) counters.retainedBytes += it->second.size;
     }
-    enforceBudgetLocked(retired);
   }
-  unlink(retired);
+  enforceBudgetLocked(retired);
 }
 
 void CommitSnapshotRegistry::testReset() {
@@ -562,6 +563,7 @@ void CommitSnapshotRegistry::detach() noexcept {
     pins.clear();
     retired.swap(files);
     historyDeadline.reset();
+    nextExpiry.reset();
     counters.retainedBytes = 0;
     // Admitted metadata requests can still hold the collection after close.
     // Keep its immutable current snapshot until the owner is destroyed.
