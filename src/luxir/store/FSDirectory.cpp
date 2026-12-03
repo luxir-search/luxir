@@ -6,6 +6,29 @@
 
 namespace luxir {
 
+namespace {
+int openPrivateTemp(const std::filesystem::path& directory, std::filesystem::path& path) {
+  std::filesystem::create_directories(directory);
+  auto temp = directory / newUuid();
+  int fd = ::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  if (fd < 0) throw FileIOException("Cannot create publication temp: " + temp.string() + ": " + strerror(errno));
+  path = std::move(temp);
+  return fd;
+}
+}
+
+void FSFile::openFd() {
+  if (fd >= 0) return;
+  fd = openPrivateTemp(tempDirectory, tempPath);
+  std::string_view name = name_;
+  Signal::emit("fsFileOpened", this, &name, &fd);
+}
+
+FSFile::~FSFile() {
+  closeFd();
+  if (!tempPath.empty()) ::unlink(tempPath.c_str());
+}
+
 FSDirectory::FSDirectory(const std::filesystem::path& path, std::filesystem::path root,
                      std::shared_ptr<ParentSync> parents,
                      std::filesystem::path publishTemps, std::shared_ptr<FSReadContext> reads, ReadIdentity identity)
@@ -20,6 +43,19 @@ FSDirectory::FSDirectory(const std::filesystem::path& path, std::filesystem::pat
     this->identity = {"fs", std::filesystem::weakly_canonical(basePath_).string(), "", ""};
   }
   if (!this->identity.version.empty()) throw std::invalid_argument("FS directory identity contains a file version");
+}
+
+void FSDirectory::finishFile(File& file) {
+  auto& fsFile = dynamic_cast<FSFile&>(file);
+  fsFile.openFd(); // An empty file may not have flushed.
+  if (::link(fsFile.tempPath.c_str(), fsFile.path.c_str()) < 0) {
+    throw FileIOException("File install failed: " + fsFile.path.string() + ": " + strerror(errno));
+  }
+  if (::unlink(fsFile.tempPath.c_str()) < 0) {
+    throw FileIOException("Cannot remove file temp: " + fsFile.tempPath.string() + ": " + strerror(errno));
+  }
+  fsFile.tempPath.clear();
+  fsFile.closeFd();
 }
 
 [[noreturn]] void FSChecksumReader::fail(const std::filesystem::path& path, const char* operation, int error) {
@@ -125,10 +161,8 @@ std::optional<Directory::PublicationVersion> FSDirectory::publishFile(std::strin
   auto stage = Stage::PREPARING;
   try {
     std::filesystem::create_directories(basePath_);
-    std::filesystem::create_directories(privateTemps);
-    auto temp = privateTemps / newUuid();
-    int fd = ::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0) throw FileIOException("Cannot create publication temp: " + temp.string() + ": " + strerror(errno));
+    std::filesystem::path temp;
+    int fd = openPrivateTemp(privateTemps, temp);
     auto cleanup = scope_guard([&] { ::close(fd); ::unlink(temp.c_str()); });
     // The open hook exposes the fd for real I/O failure injection in tests.
     Signal::emit("publishOpened", this, &name, &fd);
