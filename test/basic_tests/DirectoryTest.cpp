@@ -352,6 +352,51 @@ TEST_F(DirectoryTest, fsdir) {
   std::filesystem::remove_all(path);
 }
 
+TEST_F(DirectoryTest, abandonedFileRemovesPrivateTemp) {
+  auto root = getTempDir();
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(root); });
+  auto path = root / "index";
+  auto temps = root / "node/tmp";
+  FSDirectory dir(path, root);
+  auto file = dir.createFile("abandoned");
+  EXPECT_FALSE(std::filesystem::exists(temps));
+  OutputStream out(file.get());
+  out.writeBytes("bytes");
+  out.close();
+  EXPECT_FALSE(std::filesystem::is_empty(temps));
+  file.reset();
+  EXPECT_TRUE(std::filesystem::is_empty(path));
+  EXPECT_TRUE(std::filesystem::is_empty(temps));
+}
+
+TEST_F(DirectoryTest, overlappingWritesOwnDifferentTemps) {
+  auto path = getTempDir();
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  FSDirectory dir(path);
+  auto write = [&](std::string_view name, std::string_view payload) {
+    auto file = dir.createFile(name);
+    OutputStream out(file.get());
+    out.writeBytes(payload);
+    out.close();
+    return file;
+  };
+  // An abandoned handle leaves a later one of the same name alone.
+  auto first = write("retried", "first");
+  auto second = write("retried", "second");
+  first.reset();
+  dir.finishFile(*second);
+  EXPECT_EQ(std::optional<std::string>("second"), dir.readAll("retried"));
+  // The first to finish installs its own bytes; the other cannot replace them.
+  first = write("raced", "first");
+  second = write("raced", "second");
+  dir.finishFile(*first);
+  EXPECT_EQ(std::optional<std::string>("first"), dir.readAll("raced"));
+  EXPECT_THROW(dir.finishFile(*second), FileIOException);
+  EXPECT_EQ(std::optional<std::string>("first"), dir.readAll("raced"));
+  second.reset();
+  EXPECT_TRUE(std::filesystem::is_empty(path / "node/tmp"));
+}
+
 TEST_F(DirectoryTest, mmapAcquires) {
   auto path = getTempDir();
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });

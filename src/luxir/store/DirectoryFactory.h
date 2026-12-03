@@ -186,6 +186,8 @@ public:
     if (!unowned) {
       if (std::filesystem::is_symlink(publishTemps)) throw std::invalid_argument("publication temp directory must not be a symlink");
       std::filesystem::create_directories(publishTemps);
+      // Unfinished data files are written here: keep them private to this node's user.
+      std::filesystem::permissions(publishTemps, std::filesystem::perms::owner_all);
       for (const auto& entry : std::filesystem::directory_iterator(publishTemps)) std::filesystem::remove_all(entry.path());
       FSDirectory(publishTemps, basePath, parentsOf(publishTemps)).sync({});
     }

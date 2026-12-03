@@ -2168,7 +2168,7 @@ message StatsTotals {
   uint64 deleted_docs = 7;
   // On-disk bytes from a directory listing, present only with
   // StatsRequest.files: the whole index directory, including metadata and
-  // in-flight files. Compare committed_bytes.
+  // finished files not yet published. Compare committed_bytes.
   optional uint64 bytes = 8;
   // Bytes referenced by the current published snapshot, summed from its file
   // descriptors without touching the filesystem. Excludes in-flight and
