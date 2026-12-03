@@ -51,9 +51,10 @@ private:
 
     NumBlockCodec::write(out, colStart, block, plan, quotients);
     blockInfo.push_back(plan.info);
-    blockZones.push_back(plan.zone);
-    leafZones.insert(leafZones.end(), plan.leafZones,
-                     plan.leafZones + plan.leafCount);
+    if (zonesEnabled) {
+      blockZones.push_back(plan.zone);
+      leafZones.insert(leafZones.end(), plan.leafZones, plan.leafZones + plan.leafCount);
+    }
     if (sumsEnabled) {
       for (uint32_t leaf = 0; leaf < plan.leafCount; leaf++) {
         size_t start = (size_t)leaf * NumColumnFormat::LEAF_ZONE_SIZE;
@@ -108,6 +109,12 @@ public:
     quotients.reserve(NumColumnFormat::BLOCK_SIZE);
   }
 
+  size_t monoRamBytes() const {
+    assert(!zonesEnabled);
+    return (values.capacity() + quotients.capacity()) * sizeof(int64_t)
+        + blockInfo.capacity() * sizeof(NumBlockInfo);
+  }
+
   void addInt64(int64_t val) {
     assert(!finished);
     nAdded++;
@@ -116,6 +123,46 @@ public:
       addBlock(values);
       values.clear();
     }
+  }
+
+  // The caller has proved that the complete aligned input block survives in order.
+  // Only offsets and the output-wide sketch depend on the destination.
+  template<class Column>
+  void copyBlock(const Column& column, int64_t block) {
+    assert(values.empty() && zonesEnabled && !finished);
+    assert(column.valuesInBlock(block) == NumColumnFormat::BLOCK_SIZE);
+    auto info = column.blockInfo(block);
+    auto bytes = column.encodedBlock(block);
+    if (!info.forPacked()) out.align(MAX_ALIGN);
+    info.setPayload(out.size() - colStart, info.bits());
+    if (!bytes.empty()) out.write(bytes.data(), bytes.size());
+    blockInfo.push_back(info);
+    auto zone = column.blockZone(block);
+    blockZones.push_back(zone);
+    overallMin = std::min(overallMin, zone.min);
+    overallMax = std::max(overallMax, zone.max);
+    auto first = block * NumColumnFormat::LEAVES_PER_BLOCK;
+    for (uint32_t i = 0; i < NumColumnFormat::LEAVES_PER_BLOCK; ++i)
+      leafZones.push_back(column.leafMeta().leafZone(first + i));
+    if (sumsEnabled) {
+      for (uint32_t i = 0; i < NumColumnFormat::LEAVES_PER_BLOCK; ++i) {
+        auto sum = column.leafMeta().leafSum(first + i);
+        if (!sum) throw std::logic_error("missing leaf sum on block copy");
+        leafSums.emplace_back(*sum);
+      }
+    }
+    if (sketchEnabled) {
+      values.resize(NumColumnFormat::BULK_SIZE);
+      int64_t rank = block * NumColumnFormat::BLOCK_SIZE;
+      for (size_t i = 0; i < NumColumnFormat::BLOCK_SIZE; i += values.size()) {
+        uint32_t count;
+        column.decodeValueSubBlock(rank + (int64_t)i, values.data(), count);
+        assert(count == values.size());
+        sketcher.add(values);
+      }
+      values.clear();
+    }
+    nAdded += NumColumnFormat::BLOCK_SIZE;
   }
 
   FinishData finish(bool writeZones) {

@@ -26,6 +26,7 @@
 #include "luxir/index/TrieBuilder.h"
 #include "luxir/index/IdRange.h"
 #include "luxir/util/MemPool.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/StrRef.h"
 #include "luxir/store/OutputStream.h"
 #include "luxir/store/Directory.h"
@@ -81,7 +82,8 @@ private:
 
   std::string segStr;
 
-  std::function<void(int64_t)> onStagedRamDelta;
+  std::function<bool(int64_t, bool)> accountOutput;
+  size_t writeBufferLimit = SIZE_MAX;
 
   struct DataFile {
     std::unique_ptr<File> file;
@@ -89,11 +91,12 @@ private:
     uint32_t fileNum;
     bool available = false;
 
-    DataFile(Directory& dir, std::string_view segStr, uint32_t fileNum)
+    DataFile(Directory& dir, std::string_view segStr, uint32_t fileNum, size_t bufferLimit)
         : fileNum(fileNum) {
       auto name = Postings::getIndexFileName(segStr, fileNum);
       file = dir.createFile(name);
       if (!file) throw FileIOException("Failed to create segment file: " + name);
+      file->limitWriteBuffer(bufferLimit);
       out.setFile(file.get());
       // Every file starts with its header, so no part starts at offset 0 and
       // the location {0, 0} stays free to mean "no part".
@@ -119,9 +122,15 @@ public:
 
   // The owner installs its accounting before writing any checkouts. Merge
   // checkouts may call it concurrently.
-  void setStagedRamAccounting(std::function<void(int64_t)> account) {
-    onStagedRamDelta = std::move(account);
+  // Staging growth may choose file backing. Codec work is already covered by
+  // a merge field lease; an inverter accounts both uses in its active heap.
+  void setOutputAccounting(std::function<bool(int64_t delta, bool staging)> account,
+                           size_t bufferLimit = SIZE_MAX) {
+    accountOutput = std::move(account);
+    writeBufferLimit = bufferLimit;
   }
+
+  bool stageBytes(int64_t delta) { return !accountOutput || accountOutput(delta, true); }
 
   Directory& getDirectory() {
     return directory;
@@ -192,7 +201,7 @@ public:
 
 private:
   DataFile& primaryFile() {
-    if (!primary) primary.emplace(directory, segStr, Postings::PRIMARY_FILE);
+    if (!primary) primary.emplace(directory, segStr, Postings::PRIMARY_FILE, writeBufferLimit);
     return *primary;
   }
 
@@ -240,7 +249,7 @@ private:
       number = (uint32_t)spillFiles.size();
     }
 
-    auto file = std::make_unique<DataFile>(directory, segStr, number);
+    auto file = std::make_unique<DataFile>(directory, segStr, number, writeBufferLimit);
     const std::lock_guard lock(spillMutex);
     return *(spillFiles[number - 1] = std::move(file));
   }
@@ -253,14 +262,30 @@ private:
     seg_location base;
     size_t chargedBytes = 0;
 
-    void accountCapacity(size_t bytes) noexcept {
-      if (writer.onStagedRamDelta && bytes != chargedBytes) {
-        writer.onStagedRamDelta((int64_t)bytes - (int64_t)chargedBytes);
-      }
+    bool charge(size_t bytes) {
+      auto delta = (int64_t)bytes - (int64_t)chargedBytes;
+      if (delta && !writer.stageBytes(delta)) return false;
       chargedBytes = bytes;
+      return true;
+    }
+
+    bool grow(OutputStream& stream, size_t needed) {
+      size_t previous = allocatedBytes();
+      size_t remaining = RAM_SPILL_BYTES - previous;
+      if (needed > remaining) return false;
+      size_t capacity = std::min(nextBufferCapacity(stream, needed), remaining);
+      if (!charge(previous + capacity)) return false;
+      try {
+        RAMFile::flushBuffer(stream, capacity);
+      } catch (...) {
+        charge(previous);
+        throw;
+      }
+      return true;
     }
 
     void spill(size_t additionalBytes) {
+      Signal::emit("stagedStreamToFile");
       RAMFile::flushBuffer(out, 0);
       checkSliceSize(size(), additionalBytes);
       auto bytes = size() + additionalBytes;
@@ -268,7 +293,7 @@ private:
       base = beginSlice(*spillFile, bytes);
       if (size() != 0) spillFile->out.appendFile(*this);
       else clear();
-      accountCapacity(0);
+      charge(0);
     }
 
     void flush(OutputStream& stream, bool deferNewBuffer, size_t minCapacity) override {
@@ -286,15 +311,11 @@ private:
         return;
       }
       size_t needed = std::max(minCapacity, size_t{1});
-      size_t remaining = RAM_SPILL_BYTES - allocatedBytes();
-      if (needed > remaining) {
+      if (!grow(stream, needed)) {
         spill(needed);
         auto& physical = spillFile->out;
         physical.reserve((uint32_t)needed);
         borrowBuffer(stream, physical);
-      } else {
-        RAMFile::flushBuffer(stream, std::min(nextBufferCapacity(stream, needed), remaining));
-        accountCapacity(allocatedBytes());
       }
     }
 
@@ -305,8 +326,7 @@ private:
     void appendFile(OutputStream& stream, RAMFile& file) override {
       size_t bytes = file.size();
       if (!spillFile && bytes > stream.reserved()) {
-        if (bytes > RAM_SPILL_BYTES - allocatedBytes()) spill(bytes);
-        else flush(stream, false, bytes);
+        if (!grow(stream, bytes)) spill(bytes);
       }
       if (spillFile) {
         checkSliceSize(base.offset(), stream.size());
@@ -346,7 +366,7 @@ private:
     // discarded without flushing any of its remaining buffered writes.
     ~StagedStream() override {
       clear();
-      accountCapacity(0);
+      charge(0);
     }
 
     OutputStream& output() noexcept { return out; }
@@ -398,18 +418,19 @@ public:
     VersionRunBuilder builder;
     uint32_t lastStart = 0;
     bool added = false;
+    uint32_t blockBound;
 
     VersionRunsOutput& target() {
       if (!output) {
         stream = writer.getOutputStream();
-        output.emplace(*stream);
+        output.emplace(*stream, blockBound);
       }
       return *output;
     }
 
   public:
-    explicit VersionRunsWriter(PostingsWriter& writer) : writer(writer),
-        builder([this](std::span<const char> block, uint32_t first) { target().add(block, first); }) {}
+    explicit VersionRunsWriter(PostingsWriter& writer, uint32_t blockBound = 0) : writer(writer),
+        builder([this](std::span<const char> block, uint32_t first) { target().add(block, first); }), blockBound(blockBound) {}
     VersionRunsWriter(VersionRunsWriter&&) = delete;
 
     // split starts a run even when the version equals the previous one.
@@ -559,7 +580,7 @@ public:
   // Charges working memory held until a field finishes, such as an id filter
   // builder, to the owner's budget along with staged streams.
   void accountRam(int64_t delta) {
-    if (onStagedRamDelta && delta) onStagedRamDelta(delta);
+    if (accountOutput && delta) accountOutput(delta, false);
   }
 
   class StagedRam {
@@ -784,6 +805,7 @@ public:
   public:
     explicit DictionaryTrie(PostingsWriter& writer) : ram(writer) {}
     using TrieBuilder::blockCount;
+    using TrieBuilder::useScratch;
 
     void add(std::string_view key, uint32_t ord) {
       TrieBuilder::add(key, ord);
@@ -793,8 +815,7 @@ public:
     std::pair<uint64_t, size_t> write(OutputStream& out) {
       auto root = finish();
       ram.resize((int64_t)bytes().capacity());
-      auto size = bytes().size();
-      out.write(bytes().data(), size);
+      auto size = writeTo(out);
       releaseBuffer();
       ram.resize(0);
       return {root, size};
@@ -952,7 +973,8 @@ private:
   // needed for each term
   std::vector<int32_t> docs; // list of documents containing a term
   std::vector<int32_t> tfreqs; // term freqs - number of times the term appears in each document (parallel vector to "docs")
-  std::vector<int32_t> posdeltas; // list of position deltas for the current term (for all documents... per-document positions are not delimited)
+  std::array<int32_t, Postings::POSITIONS_BLOCK_SIZE> posdeltas;
+  size_t positionCount = 0;
 
   // base (starting) values int the associated output streams to calculate offsets from
   int64_t termsLoc=0;
@@ -973,6 +995,7 @@ private:
 
   int32_t docsFlushed;  /// number of documents flushed for the current term so far
   uint32_t termPackedBlockCount = 0;
+  int64_t copiedPositionBlocks = 0;
   int32_t curTf = 0;    /// occurrences (term freq) seen so far for the current doc
   int64_t ttfAcc = 0;   /// total term freq (sum of tf over docs) accumulated for the current term
   uint32_t prevDocBlockLast = 0;  /// last doc id of the previous flushed doc block (cross-block delta base); reset per term
@@ -1061,10 +1084,11 @@ private:  // some internal utility methods... not for use by indexers
   void appendPositionDeltasRaw(std::span<const int32_t> deltas) {
     while (!deltas.empty()) {
       size_t count = std::min(
-          deltas.size(), Postings::POSITIONS_BLOCK_SIZE - posdeltas.size());
-      posdeltas.insert(posdeltas.end(), deltas.begin(), deltas.begin() + count);
+          deltas.size(), Postings::POSITIONS_BLOCK_SIZE - positionCount);
+      memcpy(posdeltas.data() + positionCount, deltas.data(), count * sizeof(int32_t));
+      positionCount += count;
       deltas = deltas.subspan(count);
-      if (posdeltas.size() == Postings::POSITIONS_BLOCK_SIZE) {
+      if (positionCount == Postings::POSITIONS_BLOCK_SIZE) {
         flushPositions();
       }
     }
@@ -1502,6 +1526,12 @@ public:
   }
 
   TextWriter(const TextWriter&) = delete;
+  int64_t positionBlocksCopied() const { return copiedPositionBlocks; }
+  void boundMergeTrie() {
+    trieBuilder.useScratch(postingsWriter.getDirectory().privateTemps,
+        [&writer = postingsWriter](int64_t delta) { return writer.stageBytes(delta); });
+  }
+
   ~TextWriter() {
     dropIdFilter();
   }
@@ -1547,16 +1577,16 @@ public:
   // Currently only called for a full block of positions.
   // TODO: move to .cpp unless we template this class... allows for removal of the associated include files
   void flushPositions() {
-    if (posdeltas.empty()) {
+    if (!positionCount) {
       return;
     }
     compressed_output.resize(Postings::POSITIONS_BLOCK_SIZE * sizeof(int32_t) + 1024);
     uint32_t compressedSize = compressed_output.size(); // this gets changed to the actual size
-    IndexCodec::posCodec.encodeBlock(reinterpret_cast<uint32_t *>(posdeltas.data()), posdeltas.size(), compressed_output.data(),
+    IndexCodec::posCodec.encodeBlock(reinterpret_cast<uint32_t *>(posdeltas.data()), positionCount, compressed_output.data(),
                                   compressedSize);
     posOutput.write(compressed_output.data(), compressedSize);
 
-    posdeltas.resize(0);
+    positionCount = 0;
   }
 
   // TODO: move to .cpp unless we template this class
@@ -2019,7 +2049,7 @@ public:
     if (hasPositions && !inlinePosition) {
       // TODO: possibly block encode positions across terms?  For that we would want ttf encoded in the terms dict (or could also store sum of all prev in docs file)
       //       Downside to this is that it could hurt block compression to mix terms (small + big deltas mixed)
-      for (auto posDelta : posdeltas) {
+      for (auto posDelta : std::span(posdeltas).first(positionCount)) {
         // TODO: try group varint
         posOutput.writeVint(posDelta);
       }
@@ -2027,7 +2057,7 @@ public:
 
     if (pulse) {
       assert(getDocFileSize()==0 && docs.size()==1 && tfreqs.size()==1);
-      assert(!inlinePosition || posdeltas.size() == 1);
+      assert(!inlinePosition || positionCount == 1);
       int32_t blockTermOrd = (int32_t) termList.size() - 1;
       assert(blockTermOrd >= 0 && blockTermOrd < Postings::TERMS_BLOCK_SIZE);
       termPulsedMask |= 1u << (uint32_t) blockTermOrd;
@@ -2042,7 +2072,7 @@ public:
       // (the positions are in the positions stream).
       pulsed.push_back((uint32_t) docs[0]);
       if (hasPositions) {
-        pulsed.push_back(inlinePosition ? (uint32_t) posdeltas.back() : 0u);
+        pulsed.push_back(inlinePosition ? (uint32_t) posdeltas[0] : 0u);
       }
       docsFlushed += docs.size();
       docs.resize(0);
@@ -2105,7 +2135,7 @@ public:
         docsFileBytes.blockTerms++;
       }
     }
-    posdeltas.resize(0);
+    positionCount = 0;
 
     sumDocFreq += docfreq;  // docfreq computed at the top of endTerm
     uint64_t ttfCode = 0;
@@ -2310,8 +2340,8 @@ public:
   void addPositionDelta(int32_t posDelta) {
     curTf++;
     if (hasPositions) {
-      posdeltas.push_back(posDelta);
-      if (posdeltas.size() == Postings::POSITIONS_BLOCK_SIZE) {
+      posdeltas[positionCount++] = posDelta;
+      if (positionCount == Postings::POSITIONS_BLOCK_SIZE) {
         flushPositions();
       }
     }
@@ -2319,8 +2349,12 @@ public:
 
   void appendPositionDeltas(std::span<const int32_t> deltas) {
     assert(hasPositions);
-    curTf += (int32_t) deltas.size();
-    appendPositionDeltasRaw(deltas);
+    if (deltas.size() == 1) {
+      addPositionDelta(deltas.front());
+    } else {
+      curTf += (int32_t)deltas.size();
+      appendPositionDeltasRaw(deltas);
+    }
   }
 
   // Copy positioned docs in source order while retaining ownership of output
@@ -2331,6 +2365,7 @@ public:
                             std::span<const int32_t> tfValues,
                             DeltaPull&& deltaPull) {
     assert(hasPositions);
+    copiedPositionBlocks += docids.size() == Postings::DOCS_BLOCK_SIZE;
     assert(docids.size() == tfValues.size());
     size_t offset = 0;
     while (offset < docids.size()) {
@@ -2435,6 +2470,11 @@ public:
     if (!docsWriter && docid != count) startBitmap();
     if (docsWriter) docsWriter->addDoc(docid);
     count++;
+  }
+
+  void startRange(int32_t first, int32_t length) {
+    if (!docsWriter && first == count) count += length;
+    else for (int32_t i = 0; i < length; ++i) startDoc(first + i);
   }
 
   int32_t numAdded() const { return count; }

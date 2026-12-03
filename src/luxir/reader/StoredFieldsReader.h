@@ -5,6 +5,9 @@
 
 #include "luxir/reader/SegmentCore.h"
 #include <cstring>
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/util/Signal.h"
+#include "luxir/util/screaming.h"
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -66,6 +69,7 @@ public:
   StoredChunkDirectory(const field_parts::Stored& stored, int32_t maxdoc,
                        MonoReader firstDocs, MonoReader offsets, SegmentReadContext context)
       : stored(&stored), maxdoc(maxdoc), firstDocs(firstDocs), offsets(offsets) {
+    if (offsets.checkedValueAt(0, context) != 0) context.invalid("first stored chunk does not start at byte zero");
     offsets.requireLast(stored.chunksBytes, context, "last chunk offset differs from the chunks length");
   }
 
@@ -78,11 +82,33 @@ public:
     return interval(chunk, first);
   }
 
-  // Sorted hits reuse the previous interval. Chunks are near-uniform within a segment, so a
-  // new interval is cheaper to interpolate than to search for from the previous one.
   StoredChunkRoute route(int32_t doc, StoredChunkRoute from) const {
-    return doc >= from.firstDoc && doc < from.endDoc ? from : route(doc);
+    if (doc >= from.firstDoc && doc < from.endDoc) return from;
+    auto firstAt = [&](int64_t chunk) {
+      if (chunk == numChunks()) return maxdoc;
+      Signal::emit("storedDirectoryProbe", (void*)stored);
+      return (int32_t)firstDocs.valueAt(chunk);
+    };
+    int32_t ordinal = doc >= from.endDoc ? from.number + 1 : 0;
+    int32_t first = ordinal ? from.endDoc : 0;
+    int32_t end = firstAt(ordinal + 1);
+    if (doc >= end) {
+      int32_t after = (int32_t)screaming::gallopLowerBound(ordinal + 2, numChunks(), doc + 1, firstAt);
+      first = after == ordinal + 2 ? end : firstAt(after - 1);
+      end = firstAt(after);
+      ordinal = after - 1;
+    }
+    if (doc < first || doc >= end) throw SegmentCorruptError("invalid stored chunk directory");
+    return {ordinal, first, end};
   }
+
+  int32_t docBoundary(int32_t i) const {
+    if (i == numChunks()) return maxdoc;
+    int64_t first = firstDocs.valueAt(i);
+    if ((uint64_t)first >= (uint32_t)maxdoc) throw SegmentCorruptError("invalid stored chunk first document");
+    return (int32_t)first;
+  }
+  int64_t byteBoundary(int32_t i) const { return offsets.valueAt(i); }
 
   StoredChunkRoute at(int64_t chunk) const {
     if (chunk < 0 || chunk >= numChunks()) [[unlikely]] {
@@ -145,7 +171,8 @@ public:
     const int32_t* offsets = (const int32_t*)bytes.data();
     int32_t start = offsets[i];
     int32_t end = i + 1 < docs ? offsets[i + 1] : (int32_t)bytes.size();
-    assert(start >= (int64_t)docs * (int64_t)sizeof(int32_t) && start < end && (size_t)end <= bytes.size());
+    if (start < (int64_t)docs * (int64_t)sizeof(int32_t) || start >= end || (size_t)end > bytes.size())
+      throw SegmentCorruptError("invalid stored body offsets");
     return {bytes.data() + start, (size_t)(end - start)};
   }
 
@@ -230,6 +257,7 @@ public:
 ///
 class StoredFieldsReader {
 private:
+  SegmentCore& core;
   const StoredFieldsMetadata* metadata;
   const field_parts::Stored* stored;  // Resource descriptor in the cached field record.
   const StoredDecompressionDictionary* dictionaryDecoder;
@@ -245,23 +273,25 @@ private:
 
 public:
   // COPY_CHUNKS opens the directories needed for verbatim chunk copying.
-  enum class Access { DECOMPRESS, COPY_CHUNKS };
+  enum class Access { DECOMPRESS, COPY_CHUNKS, STREAM_CHUNKS };
 
   StoredFieldsReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
                      Access access = Access::DECOMPRESS)
-    : metadata(reader.openStoredMetadata(fieldInfo)),
+    : core(reader.core()), metadata(reader.openStoredMetadata(fieldInfo)),
       stored(metadata ? reader.fieldInfo(fieldInfo.ordinal)->stored() : nullptr),
-      dictionaryDecoder(access == Access::DECOMPRESS && metadata
+      dictionaryDecoder(access != Access::COPY_CHUNKS && metadata
           ? metadata->decompressionDictionary() : nullptr),
       maxdoc(fieldInfo.docsWithField)
   {
     assert(stored);
-    chunks = reader.core().slice(stored->chunks(), PartKind::STORED).data();
+    if (access == Access::DECOMPRESS) chunks = reader.core().slice(stored->chunks(), PartKind::STORED).data();
 
     auto context = segmentReadContext(reader.core(), fieldInfo, stored->chunkOffsets.location.filenum());
     // The chunk index routes a doc to its chunk, so it is metadata.
     auto firstDocs = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, PartKind::STORED_INDEX, context.field);
     auto offsets = MonoReader(reader.core(), stored->chunkOffsets, (int64_t)stored->numChunks + 1, PartKind::STORED_INDEX, context.field);
+    auto firstContext = segmentReadContext(core, fieldInfo, stored->firstDocs.location.filenum());
+    if (firstDocs.checkedValueAt(0, firstContext) != 0) firstContext.invalid("first stored chunk does not start at document zero");
     directory = StoredChunkDirectory(*stored, maxdoc, firstDocs, offsets, context);
   }
 
@@ -279,11 +309,6 @@ public:
   void readDoc(int32_t docID, Callback&& callback) {
     auto route = chunkForDoc(docID);
     decoded.readDoc(docID - route.firstDoc, fieldNames(), valueSpanScratch, std::forward<Callback>(callback));
-  }
-
-  std::string_view encodedDoc(int32_t doc) {
-    auto route = chunkForDoc(doc);
-    return decoded.doc(doc - route.firstDoc);
   }
 
   template <class Callback>
@@ -381,9 +406,66 @@ public:
   // copied verbatim.
   std::span<const PackedTerm> fieldNames() const { return metadata->fieldNames(); }
 
-  // Raw access to the contiguous chunks region ([int32 uncompressedSize]
-  // [compressed bytes] per chunk, metadata excluded), for verbatim copy by
-  // merges.
+  int32_t chunkDocBoundary(int32_t i) const { return directory.docBoundary(i); }
+  int64_t chunkByteBoundary(int32_t i) const { return directory.byteBoundary(i); }
+
+  std::string_view encodedDoc(int32_t doc) {
+    auto route = chunkForDoc(doc);
+    return decoded.doc(doc - route.firstDoc);
+  }
+
+  // Directory and body advance together. If a size prefix straddles a window,
+  // leave its first bytes for the next window. The consumer sees every byte once.
+  std::pair<int64_t, int32_t> visitCompressedChunks(int32_t first, int32_t end, auto visitChunk, auto consume) const {
+    constexpr int64_t window = 64 << 10;
+    auto region = core.part(stored->chunks(), PartKind::STORED);
+    int64_t begin = chunkByteBoundary(first), limit = chunkByteBoundary(end);
+    if (begin < 0 || limit <= begin || limit > stored->chunksBytes)
+      throw SegmentCorruptError("invalid stored chunk range");
+    int64_t largest = 0;
+    int32_t dirty = 0;
+    int32_t chunk = first, firstDoc = chunkDocBoundary(first);
+    int64_t next = begin;
+    if (first == 0 && end == numChunks()) {
+      // The source header already covers exactly these chunks. Copy its
+      // directory once and keep the compressed slices opaque.
+      visitChunkDirectory(visitChunk);
+      largest = maxChunkBytes();
+      dirty = numDirtyChunks();
+      chunk = end;
+      next = limit;
+    }
+    for (int64_t offset = begin; offset < limit;) {
+      OperationReadScope copy;
+      auto n = std::min(window, limit - offset);
+      auto bytes = copy.scope.pin(region.subrange(offset, n));
+      while (chunk < end && next < offset + n) {
+        if (offset + n - next < (int64_t)sizeof(int32_t)) {
+          n = next - offset;
+          if (!n) throw SegmentCorruptError("truncated stored chunk header");
+          break;
+        }
+        int32_t decoded;
+        memcpy(&decoded, bytes.data() + (next - offset), sizeof(decoded));
+        auto after = chunkByteBoundary(chunk + 1);
+        if (decoded <= 0 || decoded > stored->maxChunkBytes ||
+            after <= next || after > limit || after - next <= (int64_t)sizeof(decoded))
+          throw SegmentCorruptError("invalid compressed stored chunk");
+        auto endDoc = chunkDocBoundary(++chunk);
+        if (endDoc <= firstDoc) throw SegmentCorruptError("invalid stored chunk document range");
+        visitChunk(firstDoc, next - begin);
+        largest = std::max(largest, (int64_t)decoded);
+        dirty += (uint32_t)(endDoc - firstDoc) < stored->maxDocsPerChunk && (uint32_t)decoded < stored->chunkTarget;
+        firstDoc = endDoc;
+        next = after;
+      }
+      consume(bytes.data(), (size_t)n);
+      offset += n;
+    }
+    if (chunk != end || next != limit) throw SegmentCorruptError("stored chunk range has missing frames");
+    return {largest, dirty};
+  }
+
   const char* chunkRegionPtr() const { return chunks; }
   int64_t chunkRegionBytes() const { return stored->chunksBytes; }
 
@@ -394,10 +476,15 @@ public:
     directory.read(firstDocs, fileOffsets);
   }
 
+  void visitChunkDirectory(auto&& visit) const {
+    for (int32_t i = 0; i < numChunks(); ++i)
+      visit(chunkDocBoundary(i), chunkByteBoundary(i));
+  }
+
 private:
   StoredChunkRoute chunkForDoc(int32_t doc) {
     if (doc >= cachedRoute.firstDoc && doc < cachedRoute.endDoc) return cachedRoute;
-    auto route = directory.route(doc);
+    auto route = directory.route(doc, cachedRoute);
     decompressChunk(route);
     return route;
   }
@@ -406,8 +493,12 @@ private:
     if (route.number == cachedRoute.number) return;
     auto [start, end] = directory.extent(route.number);
     cachedRoute = {};
-    decoded = DecodedStoredChunk::decode({chunks + start, (size_t)(end - start)}, route, *stored,
+    std::optional<OperationReadScope> input;
+    auto frame = chunks ? chunks + start
+        : input.emplace().scope.pin(core.part(stored->chunks(), PartKind::STORED).subrange(start, end - start)).data();
+    decoded = DecodedStoredChunk::decode({frame, (size_t)(end - start)}, route, *stored,
                                         dictionaryDecoder, decompressor, scratch);
+    Signal::emit("storedChunkDecoded", &core, (void*)metadata, &route.number);
     cachedRoute = route;
   }
 };

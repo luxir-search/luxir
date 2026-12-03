@@ -79,7 +79,7 @@ TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
   IndexRamBudget budget;
   auto staged = budget.forceAcquire(0);
   PostingsWriter writer(dir, 1, 1, 1);
-  writer.setStagedRamAccounting([&](int64_t delta) { staged.adjustSize(delta); });
+  writer.setOutputAccounting([&](int64_t delta, bool) { staged.adjustSize(delta); return true; });
   auto out = writer.getOutputStream();
   std::string payload(PostingsWriter::RAM_SPILL_BYTES - 1, 'x');
   out->writeBytes(payload);
@@ -122,9 +122,10 @@ TEST_F(CompoundFileTest, TermIndexChargedUntilEndField) {
   auto staged = budget.forceAcquire(0);
   int64_t peak = 0;
   PostingsWriter postings(dir, 1, 1, 1);
-  postings.setStagedRamAccounting([&](int64_t delta) {
+  postings.setOutputAccounting([&](int64_t delta, bool) {
     staged.adjustSize(delta);
     peak = std::max(peak, staged.size());
+    return true;
   });
   TextWriter writer(postings);
   writer.startField(SpaceOrdinal::ROOT, postings.copyTerm("body"), FieldType::INDEX_DOCS);
@@ -200,7 +201,7 @@ TEST_F(CompoundFileTest, StagedBudgetReleasedOnFinishAndAbandon) {
   IndexRamBudget budget;
   auto staged = budget.forceAcquire(0);
   PostingsWriter writer(dir, 1, 1, 1);
-  writer.setStagedRamAccounting([&](int64_t delta) { staged.adjustSize(delta); });
+  writer.setOutputAccounting([&](int64_t delta, bool) { staged.adjustSize(delta); return true; });
   {
     auto abandoned = writer.getOutputStream();
     abandoned->writeBytes("discard");
@@ -233,6 +234,64 @@ TEST_F(CompoundFileTest, AbandoningSpillLeavesSegmentUnfinishable) {
   EXPECT_EQ(flushedSize, std::filesystem::file_size(tmp));
   test::writeUnversionedRuns(writer);
   EXPECT_THROW(writer.finish(), std::logic_error);
+}
+
+TEST_F(CompoundFileTest, RefusedStagingGrowthStreamsALargeAppend) {
+  FSDirectory dir(path);
+  PostingsWriter writer(dir, 1, 1, 1);
+  int64_t used = 0, peak = 0;
+  writer.setOutputAccounting([&](int64_t delta, bool) {
+    if (used + delta > 4096) return false;
+    used += delta;
+    peak = std::max(used, peak);
+    return true;
+  }, 4096);
+  RAMFile source("payload");
+  OutputStream fill(&source);
+  std::string bytes(500000, 'p');
+  fill.writeBytes(bytes);
+  fill.flush(true);
+  auto output = writer.getOutputStream();
+  output->writeBytes("head");
+  output->appendFile(source);
+  auto part = writer.finishStream(std::move(output));
+  EXPECT_EQ(0, used);
+  EXPECT_LE(peak, 4096);
+  EXPECT_NE(0u, part.location.filenum());
+  test::writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  SegmentCore core(dir, 1, 1);
+  EXPECT_EQ("head" + bytes, std::string_view(core.slice(part, PartKind::CONTROL).data(), part.bytes));
+}
+
+TEST_F(CompoundFileTest, ActiveChunkDirectoriesCountTowardFlush) {
+  FSDirectory dir(path);
+  Inverter inverter(dir, 1, 1, Schema::createDefaultSchema());
+  auto initial = inverter.memSize();
+  {
+    StoredChunkFormat format;
+    format.maxDocsPerChunk = 1;
+    std::array<std::unique_ptr<StoredFieldsWriter>, 4> resources;
+    size_t minimum = 0;
+    for (auto& resource : resources) {
+      resource = std::make_unique<StoredFieldsWriter>(inverter.getPostingsWriter(), format);
+      resource->addValue(0, "body", "first");
+      resource->addValue(1, "body", "second");
+      minimum += 4 * NumColumnFormat::BLOCK_SIZE * sizeof(int64_t);
+      EXPECT_GE(inverter.memSize() - initial, minimum);
+    }
+    for (auto& resource : resources) {
+      // Force both columns past their first header block with the others open.
+      for (int doc = 2; doc < 4100; ++doc) resource->addValue(doc, "body", "next");
+    }
+    auto beforeFinish = inverter.memSize();
+    for (auto& resource : resources) {
+      ASSERT_TRUE(resource->finish(4100));
+      EXPECT_LT(inverter.memSize(), beforeFinish);
+      beforeFinish = inverter.memSize();
+    }
+  }
+  EXPECT_EQ(initial, inverter.memSize());
 }
 
 TEST_F(CompoundFileTest, InverterStagingCountsTowardFlushAndDraining) {

@@ -690,15 +690,16 @@ public:
     assert(termPartitionMaxRanges == MergeCostModel::DERIVED_TERM_RANGES
            || (termPartitionMaxRanges >= 2
                && termPartitionMaxRanges <= MergeCostModel::MAX_TERM_PARTITIONS));
-    postingsWriter.setStagedRamAccounting([this](int64_t delta) noexcept {
+    postingsWriter.setOutputAccounting([this](int64_t delta, bool) noexcept {
       const std::lock_guard lock(stagedRamMutex);
       stagedRam.adjustSize(delta);
+      return true;
     });
   }
 
   ~SegmentMerger() {
     assert(stagedRam.size() == 0);
-    postingsWriter.setStagedRamAccounting({});
+    postingsWriter.setOutputAccounting({});
   }
 
   void merge(const IndexSortEligibility& plan) {
@@ -2941,7 +2942,6 @@ private:
         }
       };
     };
-    std::vector<int64_t> srcChunkFirstDocs, srcChunkOffsets;
     std::vector<std::string_view> valueScratch;
     std::vector<char> storedBody;
     std::unique_ptr<StoredFieldsReader> inOrder;  // the in-order source being emitted
@@ -2977,11 +2977,7 @@ private:
             Signal::emit("storedFieldsMergeSource", &resourceName, &seg.ord, &copy);
             if (copy) {
               // No deletes: the source's docs are merged ids [first, first + maxDoc).
-              writer.alignForRawAppend(n);
-              inOrder->readChunkDirectory(srcChunkFirstDocs, srcChunkOffsets);
-              writer.appendRawChunkRegion(n, inOrder->chunkRegionPtr(), inOrder->chunkRegionBytes(),
-                                          srcChunkFirstDocs, srcChunkOffsets, inOrder->maxDoc(),
-                                          inOrder->maxChunkBytes(), inOrder->numDirtyChunks());
+              writer.appendRawChunkRegion(n, *inOrder, 0, inOrder->numChunks());
               source.plan = Plan::COPY;
               inOrder.reset();
               break;
@@ -3025,9 +3021,7 @@ private:
     auto format = storedFormat(resourceName);
     StoredFieldsWriter writer(postingsWriter, format,
                               storedDictionary(space, resourceName, format, fieldInfos, bootstrap));
-    std::vector<int64_t> srcChunkFirstDocs, srcChunkOffsets;
 
-    // Dropping the inputs' sources: source-backed values move into stored fields.
     const bool dropSource = space.ordinal == SpaceOrdinal::ROOT && (bool)openDroppedSource;
     auto sourceBackedNames = [](const StoredFieldsMetadata& metadata) {
       std::vector<std::string_view> names;
@@ -3071,6 +3065,7 @@ private:
       return;
     }
 
+    // Dropping the inputs' sources: source-backed values move into stored fields.
     auto copyable = [&](Segment& seg, const field_parts::Stored& part) {
       if (seg.hasDeletes() || StoredFieldsWriter::tooDirty(part.numChunks, part.numDirtyChunks)) return false;
       if (dropSource && part.sourceBacked) return false;
@@ -3124,13 +3119,7 @@ private:
       // Test seam: resource name, source ordinal, and copy versus re-add.
       Signal::emit("storedFieldsMergeSource", &resourceName, &seg.ord, &copy);
       if (copy) {
-        writer.alignForRawAppend(seg.base);
-        reader.readChunkDirectory(srcChunkFirstDocs, srcChunkOffsets);
-        writer.appendRawChunkRegion(seg.base, reader.chunkRegionPtr(),
-                                    reader.chunkRegionBytes(),
-                                    srcChunkFirstDocs, srcChunkOffsets,
-                                    reader.maxDoc(), reader.maxChunkBytes(),
-                                    reader.numDirtyChunks());
+        writer.appendRawChunkRegion(seg.base, reader, 0, reader.numChunks());
         continue;
       }
 
