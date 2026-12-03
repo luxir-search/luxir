@@ -465,9 +465,10 @@ By default startup does not hash data files (see
 
 Once the new tip is durable, obsolete manifests and unreferenced data become
 eligible for removal after their retention window and any follower pins expire.
-Writer startup holds older manifests and their files for a full retention window
-and sweeps unreferenced index files from fenced, older epochs; it leaves files of
-newer epochs alone.
+The first sweep after startup (a writer's at open, a follower's after its first
+advance) holds older manifests and their files for one full retention window;
+later sweeps do not extend it. Writer startup sweeps unreferenced index files
+from fenced, older epochs; it leaves files of newer epochs alone.
 Exclusive startup adopts the catalog and cleans up abandoned trees. Shared
 startup cleans up only this node's entries and logs uncataloged trees.
 Once retention is due, removal durably deletes `STATE` first, fencing existing

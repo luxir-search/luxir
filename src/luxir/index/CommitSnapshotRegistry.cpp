@@ -52,11 +52,25 @@ void CommitSnapshotRegistry::retain(const CommitSnapshot& snapshot, Clock::time_
 
 void CommitSnapshotRegistry::retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current) {
   if (!retention.count()) return;
-  // Publication times are unknown after restart. Give all history a full window.
-  auto until = retentionDeadline();
+  Clock::time_point until;
+  {
+    std::lock_guard lock(mutex);
+    if (closed) return;
+    // Publication times are unknown after restart. History found on disk gets
+    // one window from the first sweep. A later sweep that meets a manifest
+    // again (its unlink failed) never holds it or its files past that.
+    if (!historyDeadline) historyDeadline = retentionDeadline();
+    until = *historyDeadline;
+    if (until <= now()) return;
+  }
   for (const auto& file : listing) {
     auto [generation, epoch] = Manifest::candidate(file.name);
     if (!generation || generation >= current.id.index_gen) continue;
+    {
+      // Publication or an earlier import already holds it.
+      std::lock_guard lock(mutex);
+      if (files.contains(file.name)) continue;
+    }
     if (auto bytes = Manifest::read(dir, generation, epoch)) retain(*CommitSnapshot::fromBytes(std::move(bytes)), until);
   }
 }
@@ -547,6 +561,7 @@ void CommitSnapshotRegistry::detach() noexcept {
     for (auto& [id, pin] : pins) pin.cancellation.request_stop();
     pins.clear();
     retired.swap(files);
+    historyDeadline.reset();
     counters.retainedBytes = 0;
     // Admitted metadata requests can still hold the collection after close.
     // Keep its immutable current snapshot until the owner is destroyed.
