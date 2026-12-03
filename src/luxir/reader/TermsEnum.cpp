@@ -26,6 +26,23 @@ field_parts::Slice runExtent(field_parts::Slice run, int64_t base, uint64_t star
 
 } // namespace
 
+void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
+  if (targetOrd < 0 || targetOrd >= totals.numTerms) throw SegmentCorruptError("column ordinal exceeds dictionary");
+  if (targetOrd < startingOrd || targetOrd > startingOrd + maxOrdInBlock) {
+    if (!blockOffsets && blockOffsetBits)
+      blockOffsets = segmentCore.slice(termData->blockOffsets(numTermBlocks), PartKind::TERM_OFFSETS).data();
+    auto target = blockForOrd((int32_t)targetOrd);
+    auto part = blockPart(target.ordinal);
+    discardBlock();
+    block.bytes = block.pin.emplace().scope.pin(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole());
+    bindBlock(target, block.bytes);
+  } else if (targetOrd < ord()) {
+    InputStream input(block.bytes.data(), block.bytes.data() + block.bytes.size());
+    decodeTermBlock(input, block.bytes.data() + block.bytes.size());
+  }
+  seekOrd(targetOrd);
+}
+
 void TermsEnum::bindRouting(ReadView offsets, ReadView trie) {
   checkView(offsets, termData ? termData->blockOffsets(numTermBlocks).bytes : 0);
   checkView(trie, termData ? termData->trieBytes : 0);

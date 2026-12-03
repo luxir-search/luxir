@@ -433,7 +433,7 @@ TEST_F(IntColTest, linearPackFormatCorners) {
     OperationReadScope holdReads;
     auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
     InputStream input = InputStream(hold.data(), hold.data() + hold.size());
-    IntColReader reader(input.ptr(data.columnLoc),
+    IntColReader reader(std::span(input.ptr(data.columnLoc), data.blocksBytes),
                         std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                         data.numValues);
     EXPECT_EQ(reader.numValues(), (int64_t)expected.size());
@@ -570,7 +570,7 @@ TEST_F(IntColTest, leafVisitOrders) {
   OperationReadScope holdReads;
   auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
   InputStream input = InputStream(hold.data(), hold.data() + hold.size());
-  IntColReader reader(input.ptr(data.columnLoc),
+  IntColReader reader(std::span(input.ptr(data.columnLoc), data.blocksBytes),
                       std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                       data.numValues);
 
@@ -636,7 +636,7 @@ TEST_F(IntColTest, valueSketchEstimates) {
     OperationReadScope holdReads;
     auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
     InputStream input = InputStream(hold.data(), hold.data() + hold.size());
-    IntColReader reader(input.ptr(data.columnLoc),
+    IntColReader reader(std::span(input.ptr(data.columnLoc), data.blocksBytes),
                         std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                         data.numValues);
     auto sorted = expectValueSketch(reader, values);
@@ -1256,7 +1256,7 @@ TEST_F(IntColTest, exactLeafSumsFollowTheSketch) {
   OperationReadScope holdReads;
   auto bytes = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
   std::span index(bytes.data() + data.columnLoc + data.columnMetaOff, data.indexBytes);
-  IntColReader reader(bytes.data() + data.columnLoc, index, data.numValues);
+  IntColReader reader(bytes.subspan(data.columnLoc, data.blocksBytes), index, data.numValues);
   expectLeafVisitOrders(reader);
   expectValueSketch(reader, values);
   const auto& leaves = reader.leafMeta();

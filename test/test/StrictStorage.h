@@ -36,6 +36,7 @@ private:
   std::map<std::string, FileStats, std::less<>> files;
   std::function<void(std::string_view, ReadExtent, PartKind)> checkObserver;
   uint64_t checks = 0;
+  std::map<PartKind, uint64_t> checksByKind;
   std::atomic<uint64_t> injectedFailures{0};
 
 public:
@@ -58,6 +59,7 @@ public:
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
   uint64_t totalChecks() const;
+  uint64_t checksOf(PartKind kind) const;
   void logSummary() const;
 
   // The next `count` scope checks throw

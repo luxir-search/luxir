@@ -832,7 +832,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_FALSE(numInfo.bytesColumn());
   IntColReader currentNumbers(postings, numInfo);
   IntColReader::Iterator numberDocs(currentNumbers);
-  IntColReader numberAtSlice(blocks.data(), indexBytes, NUM_DOCS);
+  IntColReader numberAtSlice(blocks, indexBytes, NUM_DOCS);
   IntColReader::Iterator slicedNumbers(numberAtSlice);
   for (int32_t i = 0; i < NUM_DOCS; ++i) {
     ASSERT_EQ(i, slicedNumbers.next());

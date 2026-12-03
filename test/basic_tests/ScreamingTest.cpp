@@ -246,6 +246,8 @@ public:
         // Inverse check: select(rank) must round-trip back to the current value.
         EXPECT_EQ(val, bitset->select(rank));
         EXPECT_EQ(val, selector.select(rank));
+        EXPECT_EQ(rank, selector.rankOf(val));
+        if (seekTarget < val) { EXPECT_EQ(-1, selector.rankOf(seekTarget)); }
 
         itHash = itHash * 31 + val;
         card++;
