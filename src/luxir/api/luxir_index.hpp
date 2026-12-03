@@ -89,7 +89,6 @@ struct SegmentInfo {
   std::span<const AuxIndexInfo> overlays;
   std::span<const FileDescriptor> files;
   std::span<const IndexSortKey> index_sort;
-  std::span<const IndexSortKey> index_sort_tried;
   int32_t max_doc = 0;
   int32_t live_docs = 0;
   std::optional<int32_t> merge_rows;

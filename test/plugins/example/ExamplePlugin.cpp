@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/util/Signal.h"
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
@@ -92,6 +93,7 @@ class StripXFilter : public CharFilter {
 class BoundsOverlapPolicy : public MergePolicy {
   std::string field;
   int64_t minSegments;
+  bool committedOnly;
 
   template <class T>
   struct Range {
@@ -127,13 +129,16 @@ class BoundsOverlapPolicy : public MergePolicy {
   }
 
 public:
-  BoundsOverlapPolicy(std::string field, int64_t minSegments) : field(std::move(field)), minSegments(minSegments) {}
+  BoundsOverlapPolicy(std::string field, int64_t minSegments, bool committedOnly)
+    : field(std::move(field)), minSegments(minSegments), committedOnly(committedOnly) {}
 
   std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override {
+    Signal::emit("boundsPolicyRead");
     using field_parts::DictionaryBounds;
     std::vector<Range<int64_t>> numbers;
     std::vector<Range<std::string_view>> terms;
     for (const auto& segment : segments) {
+      if (committedOnly && !segment.firstCommitTime) continue;
       auto header = segment.summary->field(field);
       if (!header) continue;
       if (const auto* bounds = std::get_if<field_parts::ScalarBounds>(&header->bounds)) {
@@ -249,7 +254,7 @@ public:
       std::string field(ctx.params.requireString("field"));
       int64_t minSegments = ctx.params.getInt("min_segments", 2);
       if (minSegments < 2) ctx.params.fail("min_segments", "must be at least 2");
-      return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments);
+      return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments, ctx.params.getBool("committed_only", false));
     });
 
     r.query.add("doc_ids", ::example::docIdsDef());

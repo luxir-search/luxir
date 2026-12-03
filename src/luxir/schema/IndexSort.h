@@ -40,10 +40,10 @@ struct IndexSortSpec {
   bool operator==(const IndexSortSpec&) const = default;
 
   // Docs in this order are also in `prefix` order: its keys lead these.
-  bool startsWith(const IndexSortSpec& prefix) const {
-    if (prefix.keys.size() > keys.size()) return false;
-    for (size_t i = 0; i < prefix.keys.size(); i++) {
-      if (!(keys[i] == prefix.keys[i])) return false;
+  bool startsWith(std::span<const IndexSortKey> prefix) const {
+    if (prefix.size() > keys.size()) return false;
+    for (size_t i = 0; i < prefix.size(); i++) {
+      if (!(keys[i] == prefix[i])) return false;
     }
     return true;
   }
@@ -52,9 +52,12 @@ struct IndexSortSpec {
 // Null: no order.
 using IndexSortPtr = std::shared_ptr<const IndexSortSpec>;
 
-// Whether docs in `order` (null: none) are in `wanted` order.
-inline bool satisfiesIndexSort(const IndexSortPtr& order, const IndexSortSpec& wanted) {
-  return order && order->startsWith(wanted);
+inline IndexSortPtr indexSortPrefix(const IndexSortPtr& spec, size_t length) {
+  if (!length) return {};
+  if (length == spec->keys.size()) return spec;
+  auto prefix = std::make_shared<IndexSortSpec>();
+  prefix->keys.assign(spec->keys.begin(), spec->keys.begin() + length);
+  return prefix;
 }
 
 // "ts:desc,loc:hilbert,n:missing_first"; empty for no order. For stats, logs

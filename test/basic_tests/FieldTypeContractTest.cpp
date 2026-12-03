@@ -26,6 +26,12 @@ void setValueType(CollectionHelper& helper, api::FieldDef::FieldClass type) {
   schema.set(helper.collection());
 }
 
+void expectMergeQueueDrained(IndexWriter& writer) {
+  // Force completion and first-commit publication can each queue a policy check.
+  writer.testDrain();
+  EXPECT_FALSE(writer.testMergeRunning());
+}
+
 IndexResult forceMerge(CollectionHelper& helper) {
   CollectionHelper::UpdateBuilder request;
   request.commit(true, 1);
@@ -248,9 +254,9 @@ TEST_F(FieldTypeContractTest, mixedDateUnitsRefuseMerge) {
   EXPECT_FALSE(result.success);
   EXPECT_NE(std::string::npos, result.error_message.find("type 'date' unit 'ms'"));
   EXPECT_NE(std::string::npos, result.error_message.find("type 'date' unit 'ns'"));
-  EXPECT_FALSE(writer->testMergeRunning());
   EXPECT_EQ(2u, helper.durableSegmentCount());
   EXPECT_EQ(2u, allIds(helper).size());
+  expectMergeQueueDrained(*writer);
 }
 
 TEST_F(FieldTypeContractTest, schemaMismatchFailsOnlyFieldUsers) {
@@ -297,7 +303,7 @@ TEST_F(FieldTypeContractTest, refusedMergeReleasesPolicyAndOtherMergesProceed) {
   EXPECT_NE(std::string::npos, refused.error_message.find("'int'"));
   EXPECT_NE(std::string::npos, refused.error_message.find("'date'"));
   ASSERT_EQ(2u, helper.durableSegmentCount());
-  EXPECT_FALSE(writer->testMergeRunning());
+  expectMergeQueueDrained(*writer);
   auto failure = writer->testLastMergeFailure();
   ASSERT_TRUE(failure.has_value());
   EXPECT_FALSE(failure->outputPublished);
@@ -313,15 +319,15 @@ TEST_F(FieldTypeContractTest, refusedMergeReleasesPolicyAndOtherMergesProceed) {
     request.commit(true);
     ASSERT_TRUE(helper.submit(request).success);
   }
-  EXPECT_FALSE(writer->testMergeRunning());
   EXPECT_EQ(3u, helper.durableSegmentCount());
   EXPECT_EQ(6u, allIds(helper).size());
+  expectMergeQueueDrained(*writer);
 
   ASSERT_TRUE(helper.deleteById("old", UpdateMessage::COMMIT).success);
   ASSERT_TRUE(forceMerge(helper).success);
-  EXPECT_FALSE(writer->testMergeRunning());
   EXPECT_EQ(1u, helper.durableSegmentCount());
   EXPECT_EQ(5u, allIds(helper).size());
+  expectMergeQueueDrained(*writer);
 }
 
 } // namespace luxir::test

@@ -623,9 +623,6 @@ class SegmentMerger {
   // sources at random; see the reorder paths below.
   std::vector<uint64_t> newToOld;
   bool reorder = false;
-  // The output's root docs are in the schema's index sort order, reordered
-  // or not.
-  bool sortedOutput = false;
   IndexRamBudget::Guard reorderGuard;  // a producer's scratch, then newToOld
 
   int64_t sourceDocs() const {
@@ -674,11 +671,6 @@ public:
   // Whether this merge wrote its root documents in a planned order rather
   // than concatenating its sources.
   bool reordered() const { return reorder; }
-  // Whether the output is in the schema's index sort order (also true when
-  // the sources concatenated already were).
-  bool sorted() const { return sortedOutput; }
-
-
 
   SegmentMerger(std::span<const MergeInput> inputs,
                 PostingsWriter& postingsWriter, IndexRamBudget& ramBudget,
@@ -709,13 +701,13 @@ public:
     postingsWriter.setStagedRamAccounting({});
   }
 
-  void merge() {
+  void merge(const IndexSortEligibility& plan) {
     ReadScopeBinding binding(&reads.scope);
     auto guard = MemPool::threadLocalPoolGuard();
     prepareRoot();
     // Set maxDoc to total number of live documents
     postingsWriter.setMaxDoc(root.maxDoc);
-    planReorder();
+    planReorder(plan);
 
     MERGER_DEBUG("SegmentMerger: total live docs to merge: {}, estimated bytes: {}, stream budget: {}",
                  root.maxDoc, estimatedOutputBytes, streamBudget);
@@ -891,6 +883,13 @@ private:
         }
       }
 
+      // Stored resources describe chunks across fields. Ordinary records
+      // contribute type, flags and codec parts only if a populated row survives.
+      inspectMergeRead(MergeReadOrigin::INPUT, [&] {
+        std::erase_if(batch.fields, [](const auto& f) { return !f.record->stored() && !hasLiveFieldValues(f); });
+      });
+      if (batch.fields.empty()) continue;
+
       // Check before route selection, cost estimation, or dispatching field work.
       for (const auto& field : batch.fields) {
         requireCompatibleType(*batch.fields.front().record, *field.record);
@@ -942,20 +941,8 @@ private:
 
   static bool hasLiveFieldValues(const MergeFieldInfo& field) {
     const auto& seg = *field.seg;
-    // Indexed terms without a column also write row presence. Text records it
-    // with the norms, including rows whose analysis produced no terms.
-    if (seg.numLive == 0) return false;
-    int32_t docsWithField = field.record->docsWithField;
-    // If there are more populated rows than deletes, at least one survives.
-    if (docsWithField > seg.postingsReader->maxDoc() - seg.numLive) return true;
-
-    DocsReader docs(*seg.postingsReader, *field.record);
-    assert(docs.bitset());
-    auto rows = docs.bitmapIterator();
-    for (int32_t row = rows.next(); row != screaming::BitSet::END; row = rows.next()) {
-      if (!seg.remapDocId(row).second) return true;
-    }
-    return false;
+    return hasLiveFieldValue(*seg.postingsReader, *field.record, seg.numLive,
+                                    [&](int32_t row) { return !seg.remapDocId(row).second; });
   }
 
   static void batchTypeAndFlags(std::span<const MergeFieldInfo> fields, FieldType::Type& type, int32_t& allFlags) {
@@ -1205,23 +1192,17 @@ private:
   // concatenation order; it may charge its scratch to reorderGuard. The
   // shared step below checks the order and applies it. The index sort is the
   // only producer today.
-  void planReorder() {
-    if (root.maxDoc > 0 && reorderable()) applyOrder(indexSortOrder());
-    Signal::emit("mergeReorder", &reorder);
-  }
-
-  // A reorder moves root docs only. A child space's rows follow their
-  // owners as parent-major families, so reordering the root would also
-  // have to move every child family as a block (and keep ownership ends
-  // monotone); until it does, merges with child spaces concatenate.
-  bool reorderable() const {
-    bool childSpaces = std::ranges::any_of(inputs, [](const auto& input) { return input.core->spaces().size() > 1; });
-    if (!childSpaces) return true;
-    if (schema.indexSort) {
+  void planReorder(const IndexSortEligibility& plan) {
+    if (plan.prefix) {
+      assert(!plan.survivingChildren);
+      auto order = indexSortOrder(std::span(schema.indexSort->keys).first(plan.prefix));
+      Signal::emit("indexSortOrder", &order);
+      applyOrder(std::move(order));
+    } else if (plan.survivingChildren) {
       std::string_view reason = "child_spaces";
       Signal::emit("mergeReorderSkipped", &reason);
     }
-    return false;
+    Signal::emit("mergeReorder", &reorder);
   }
 
   // An order equal to concatenation (sorted as packed values) keeps the
@@ -1265,10 +1246,6 @@ private:
   struct SortKeyColumn {
     std::vector<std::vector<uint64_t>> keys;
     std::vector<std::vector<bool>> has;
-    // False when a source holds the field under another type than the key
-    // reads: its docs sort as missing, so the output is not in key order by
-    // the merged column.
-    bool exact = true;
   };
 
   // For a string sort key: per source, the place of each of its terms among
@@ -1325,7 +1302,6 @@ private:
       auto& keys = out.keys.emplace_back((size_t)maxDoc);
       auto& has = out.has.emplace_back((size_t)maxDoc);
       IndexSortKeyCursor cursor(*seg.postingsReader, sortKey, strings ? &ordRanks[(size_t)seg.ord] : nullptr);
-      out.exact = out.exact && cursor.exact();
       for (int32_t local = 0; local < maxDoc; local++) {
         if (auto key = cursor.key(local)) {
           keys[(size_t)local] = *key;
@@ -1375,9 +1351,7 @@ private:
   // runs the keys before it left tied, so one key column is held at a time.
   // Within a run, docs without the key go last (or first), and remaining
   // ties keep concatenation (source, then local) order.
-  std::vector<uint64_t> indexSortOrder() {
-    if (!schema.indexSort) return {};
-    const auto& sortKeys = schema.indexSort->keys;
+  std::vector<uint64_t> indexSortOrder(std::span<const IndexSortKey> sortKeys) {
     int64_t totalLive = root.maxDoc;
     // Peak: the entries, their sort scratch and one key column; newToOld,
     // which stays, is smaller. Forced like the row maps: nothing of this
@@ -1402,10 +1376,8 @@ private:
     // runEnd[i]: entry i is the last of a run the keys so far leave tied.
     std::vector<bool> runEnd(entries.size());
     if (!entries.empty()) runEnd.back() = true;
-    sortedOutput = true;
     for (size_t k = 0; k < sortKeys.size(); k++) {
       SortKeyColumn column = loadSortKey(sortKeys[k]);
-      sortedOutput = sortedOutput && column.exact;
       bool tied = false;
       for (size_t begin = 0; begin < entries.size();) {
         size_t end = begin;
@@ -2602,9 +2574,6 @@ private:
       mergeStoredFields(space, mergeFieldInfos, batch.bootstrapStoredDictionary, admission);
       return;
     }
-
-    // Drop the field before any route can register it or write its indexes.
-    if (std::ranges::none_of(mergeFieldInfos, hasLiveFieldValues)) return;
 
     int32_t nDocs = space.maxDoc;
     auto poolGuard = MemPool::threadLocalPoolGuard();

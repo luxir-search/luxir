@@ -376,7 +376,7 @@ FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
   SegmentMerger merger(inputs, writer, budget,
                        partitioned ? 1 : INT64_MAX, 1, 4, schema, dictionaries);
   CapturedTermRouting captured;
-  merger.merge();
+  merger.merge({});
   writer.finish();
 
   SegmentCore outputReaderCore(outputDir, 900, 1);
@@ -865,7 +865,7 @@ TEST(TermPartitionMergeTest, PartitionsUnderOccupiedBudget) {
     Signal::unlisten("termRangeStreamsCheckedOut");
   });
   SegmentMerger merger(inputs, writer, budget, 1, 1, 4, *schema, dictionaries);
-  merger.merge();
+  merger.merge({});
   writer.finish();
   EXPECT_EQ(cap, budget.reservedBytes());
 

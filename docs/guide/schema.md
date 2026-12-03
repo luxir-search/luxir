@@ -1114,14 +1114,16 @@ a template instance, with an optional `order` and `missing`:
   and points all follow the new document ids. When the sources are already
   in key order the merge just concatenates them.
 - A flushed segment keeps arrival order. It is recorded as sorted when that
-  order already satisfies the keys, for example events that arrive in time
-  order; checking costs one read of the key columns.
+  order satisfies a leading prefix of the keys. Checking reads the finished
+  key columns.
 - Other flushed segments wait for the merge that takes them. When ingest has
   been quiet for a few seconds and no merge is due, the writer rewrites the
-  remaining unsorted segments one at a time, largest first, so a small or
-  idle collection ends up fully sorted. A force merge to one segment also
-  sorts a single unsorted segment.
-- Each segment records the order it is in. `GET /collections/{name}/_stats`
+  eligible unsorted segments one at a time, largest first. A force merge to
+  one segment also sorts a single segment up to its attainable prefix.
+- Each segment records the longest verified prefix it achieved. A historical
+  populated field without a readable key cuts that prefix. Compaction can
+  sort more keys once the last obstructing value or child family is deleted.
+  `GET /collections/{name}/_stats`
   shows it per segment as `index_sort` (for example `tenant_s,timestamp_dt:desc`),
   empty for a segment that is not sorted yet.
 
