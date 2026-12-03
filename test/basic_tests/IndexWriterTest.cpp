@@ -4570,6 +4570,45 @@ TEST_F(IndexWriterTest, failedDeletePassRetriesWithoutCommit) {
   EXPECT_EQ((std::multiset<std::string>{"keep"}), publishedIds(helper));
 }
 
+TEST_F(IndexWriterTest, failedDeadlineRegistrationUnwindsWriterSetup) {
+  RAMDir dir;
+  CommitSnapshotRegistry registry(test::reserveIncarnation(dir));
+  int registrations = 0;
+  Signal::listen("registerDeadlineSlot", [&](void*, void*, void*) -> void* {
+    if (++registrations == 2) throw std::bad_alloc();
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("registerDeadlineSlot"); });
+  EXPECT_THROW(IndexWriter(registry, Schema::createDefaultSchema()), std::bad_alloc);
+  EXPECT_EQ(2, registrations);
+  IndexWriter writer(registry, Schema::createDefaultSchema());
+  writer.commit();
+}
+
+TEST_F(IndexWriterTest, failedDeletePassSubmissionRetriesWhileIdle) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper h(node);
+  auto iw = h.getIndexWriter();
+  ASSERT_TRUE(h.indexAll({flatdoc("id","a"), flatdoc("id","keep")}, UpdateMessage::COMMIT).success);
+  enableDeletePasses(node, *iw);
+  iw->testDrain();
+  std::atomic<int> attempts = 0;
+  Signal::listen("rejectDeletePassSubmission", [&](void* writer, void*, void*) -> void* {
+    if (writer != iw.get()) return nullptr;
+    int n = ++attempts;
+    if (n == 1) throw std::bad_alloc();
+    return n == 2 ? writer : nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("rejectDeletePassSubmission"); });
+  SignalGate finished("deletePassFinished", 0, 0, iw.get());
+  ASSERT_TRUE(h.deleteById("a").success);
+  ASSERT_TRUE(finished.wait());
+  iw->testDrain();
+  EXPECT_EQ(3, attempts.load());
+  EXPECT_EQ(0, iw->stats(false, false).retainedDeleteBytes);
+}
+
 TEST_F(IndexWriterTest, deleteRetryConsumesOnlyTheCurrentDueDeadline) {
   std::optional<DeadlineScheduler::Clock::time_point> deadline;
   auto due = DeadlineScheduler::Clock::now();

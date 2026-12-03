@@ -1670,12 +1670,25 @@ void IndexWriter::requestDeletePassLocked() noexcept {
   try {
     if (forEachPassPacketLocked(deleteFrontierLocked(), [](const auto&, bool) { return false; })) return;
     auto message = std::make_unique<DeletePassMessage>();
-    deletePassQueued = true;
-    if (commitFinishNode->try_put(message.get())) message.release();
-    else deletePassQueued = false;
+    if (!Signal::emit("rejectDeletePassSubmission", this) && commitFinishNode->try_put(message.get())) {
+      deletePassQueued = true;
+      message.release();
+      return;
+    }
+  } catch (const std::exception& e) {
+    LOG_WARN("Delete pass submission failed: {}", e.what());
   } catch (...) {
-    deletePassQueued = false;
+    LOG_WARN("Delete pass submission failed: unknown exception");
   }
+  armDeletePassRetryLocked();
+}
+
+void IndexWriter::armDeletePassRetryLocked() noexcept {
+  if (isClosed()) return;
+  deletePassBackoff = deletePassBackoff.count() == 0 ? DELETE_PASS_RETRY_MIN
+                                                      : std::min(2 * deletePassBackoff, DELETE_PASS_RETRY_MAX);
+  deletePassRetryDue = DeadlineScheduler::Clock::now() + deletePassBackoff;
+  DeadlineScheduler::global().arm(deletePassRetrySlot, *deletePassRetryDue);
 }
 
 // A batch the frontier has passed leaves pressure: a pass, or the commit that
@@ -1692,28 +1705,13 @@ void IndexWriter::markRetirableLocked() {
 
 void IndexWriter::deletePassFinished(bool succeeded) {
   uint64_t prepared;
-  std::optional<DeadlineScheduler::Clock::time_point> retry;
   {
     const std::lock_guard lock(indexMutex);
     prepared = preparedDeleteVersion;
     deletePassQueued = false;
-    if (succeeded) {
-      deletePassBackoff = {};
-    } else if (!isClosed()) {
-      // Retry without waiting for traffic, paced so a persistent fault cannot spin.
-      deletePassBackoff = deletePassBackoff.count() == 0 ? DELETE_PASS_RETRY_MIN
-                                                         : std::min(2 * deletePassBackoff, DELETE_PASS_RETRY_MAX);
-      retry = DeadlineScheduler::Clock::now() + deletePassBackoff;
-      deletePassRetryDue = retry;
-    }
+    if (succeeded) deletePassBackoff = {};
+    else armDeletePassRetryLocked();
     requestDeletePassLocked();
-  }
-  if (retry) {
-    try {
-      DeadlineScheduler::global().arm(deletePassRetrySlot, *retry);
-    } catch (const std::exception& e) {
-      LOG_ERROR("delete pass retry arm failed: {}", e.what());
-    }
   }
   Signal::emit("deletePassFinished", this, (void*)prepared);
 }
