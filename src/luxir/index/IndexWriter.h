@@ -955,7 +955,8 @@ private:
   // Release writer ownership; snapshot pins can retain the retired files.
   void tryDeleteSegments();
   std::vector<std::unique_ptr<SegInfo>> takeDeletableSegmentsLocked();
-  void retireSegments(std::vector<std::unique_ptr<SegInfo>>& segments);
+  void retireSegments(std::vector<std::unique_ptr<SegInfo>>& segments, std::vector<std::string>& names,
+                      std::vector<std::string> sharedFiles);
   void releaseSegments(std::vector<std::unique_ptr<SegInfo>>& segments);
   void moveSegmentToDelete(uint64_t segId);
   struct SegmentDeletes;
