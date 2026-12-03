@@ -177,12 +177,18 @@ static void validatePatches(const luxir::api::UpdateRequest& req, const Schema& 
       throw RequestError(fmt::format("patch {} (id '{}'): {}", i, patch.id, why));
     };
     if (patch.id.empty()) fail("no id");
+    // Ingest stores a longer id as a prefix and a hash, which a lookup by the raw id never finds.
+    if (patch.id.size() > PackedTerm::MAX_LEN) fail("an id longer than 255 bytes cannot be patched");
+    if ((int)patch.exists < (int)luxir::api::Patch::Exists::ANY || (int)patch.exists > (int)luxir::api::Patch::Exists::MUST_NOT) {
+      fail("unknown exists value");
+    }
     if (patch.delete_doc && !patch.ops.empty()) fail("delete_doc takes no ops");
     if (patch.delete_doc && (patch.upsert || patch.upsert_doc)) fail("delete_doc cannot upsert");
     if (patch.exists == luxir::api::Patch::Exists::MUST && (patch.upsert || patch.upsert_doc)) {
       fail("exists MUST cannot upsert");
     }
     for (const auto& op : patch.ops) {
+      if ((int)op.op < (int)Op::SET || (int)op.op > (int)Op::REMOVE_VALUES) fail("unknown op");
       bool isMap = op.value.has_value() && std::holds_alternative<luxir::api::Map>(op.value->kind);
       if (op.op != Op::UNSET && !op.value.has_value()) fail(fmt::format("op on '{}' has no value", op.path));
       if (op.op == Op::REPLACE) {
@@ -198,6 +204,7 @@ static void validatePatches(const luxir::api::UpdateRequest& req, const Schema& 
     }
     for (const auto& cond : patch.when) {
       if (cond.path.empty()) fail("a condition has no path");
+      if ((int)cond.op < (int)C::EQ || (int)cond.op > (int)C::MISSING) fail("unknown condition op");
       if (cond.op != C::EXISTS && cond.op != C::MISSING && !cond.value.has_value()) {
         fail(fmt::format("condition on '{}' has no value", cond.path));
       }
@@ -488,7 +495,17 @@ void ProtoUpdateMessage::indexPatchedDocs(IndexWriter& iw, Inverter& inverter) {
     auto mark = inverter.undoMark();
     inverter.startDoc();
     try {
-      if (keepSource) inverter.addSource(doc.id, doc.body, updateVersion, source::kFlagMinifiedJson);
+      if (keepSource) {
+        // The collection's includes and excludes apply as they do to an ingested document.
+        const auto& filter = inverter.schema->source.filter;
+        if (filter.empty()) {
+          inverter.addSource(doc.id, doc.body, updateVersion, source::kFlagMinifiedJson);
+        } else {
+          std::string filtered;
+          if (!filter.filterJson(doc.body, filtered)) throw std::runtime_error("the patched document's source cannot be filtered");
+          inverter.addSource(doc.id, filtered, updateVersion, source::kFlagMinifiedJson | source::kFlagFiltered);
+        }
+      }
       objectFields.index(inverter, map, fieldMap);
       inverter.finishDoc();
     } catch (const FileIOException&) {
