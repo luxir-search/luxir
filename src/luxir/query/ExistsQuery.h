@@ -4,10 +4,12 @@
 #pragma once
 
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 
 #include "AllQuery.h"
+#include "DocSetBulkScorer.h"
 #include "Query.h"
 #include "luxir/reader/DocsReader.h"
 #include "CatalogPredicates.h"
@@ -59,13 +61,10 @@ public:
     screaming::BitSet::Iterator iterator;
 
   public:
-    Scorer(PostingsReader& postingsReader, const DecodedFieldRecord& fieldInfo,
-           float constantScore)
+    Scorer(const DocsReader& docs, float constantScore)
         : Query::ConstantScorer(constantScore),
-          docs(postingsReader, fieldInfo), iterator(docs.bitmapIterator()) {
-      assert(fieldInfo.docsWithField > 0);
-      assert(fieldInfo.docsWithField < postingsReader.maxDoc());
-      assert(docs.bitset());
+          docs(docs), iterator(this->docs.bitmapIterator()) {
+      assert(this->docs.bitset());
     }
 
     [[gnu::cold]] void reset() override {
@@ -88,16 +87,12 @@ public:
       fillWindowBits(words, min, max);
     }
 
+    // Runs fill whole words and bitmaps copy them; the cursor ends past the
+    // window, as a doc-by-doc fill would leave it.
     void fillWindowBits(std::span<uint64_t> words, int32_t min,
                         int32_t max) override {
       if (min >= max) return;
-      int32_t doc = iterator.val();
-      if (doc < min) doc = iterator.advance(min);
-      while (doc < max) {
-        int32_t bit = doc - min;
-        words[(size_t)bit >> 6] |= 1ULL << (bit & 63);
-        doc = iterator.next();
-      }
+      iterator.fillWindow(words, min, max);
     }
   };
 
@@ -131,6 +126,13 @@ public:
       const DecodedFieldRecord& fieldInfo;
       float constantScore;
       bool needsScores;
+      // Opened once, on first use, for planning and the scorer alike.
+      std::optional<DocsReader> docs;
+
+      const DocsReader& docsReader() {
+        if (!docs) docs.emplace(segment.postingsReader(), fieldInfo);
+        return *docs;
+      }
 
       class Plan final : public Query::ScorerPlan {
         Supplier& supplier;
@@ -143,8 +145,7 @@ public:
                 supplier.segment, supplier.constantScore);
           }
           return targetPool.make<ExistsQuery::Scorer>(
-              supplier.segment.postingsReader(), supplier.fieldInfo,
-              supplier.constantScore);
+              supplier.docsReader(), supplier.constantScore);
         }
 
       public:
@@ -201,7 +202,6 @@ public:
 
       BulkPlan planBulk(
           BulkUse use, const BulkScorerContext& bulkContext) override {
-        unused(use);
         if (bulkContext.requireConstantCount
             && !segment.mayHaveDeletes()) {
           return {
@@ -209,10 +209,43 @@ public:
             BulkAnswer::NO, nullptr, cost(),
           };
         }
-        return {
-          BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO,
-          BulkAnswer::NO,
+        // Windows from the docs bitmap pay where it is mostly runs (a run
+        // fills whole words); over arrays and bitmaps the doc-at-a-time pull
+        // scorer is as fast, and a sparse field's windows are mostly empty.
+        if (bulkContext.requireConstantCount || !hasRuns()
+            || bulkContext.requireFilterConsumption
+            || bulkContext.requireExactRankingScores) {
+          return {
+            BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO,
+            BulkAnswer::NO,
+          };
+        }
+        BulkPlan plan{
+          BulkAnswer::YES, BulkAnswer::YES, BulkAnswer::NO, BulkAnswer::NO,
         };
+        if (!needsScores && isMembershipWindowUse(use)) {
+          plan.statelessReposition = BulkAnswer::YES;
+        }
+        return plan;
+      }
+
+      // Whether the docs bitmap is mostly runs, from its size alone: opening it
+      // to look costs more than planning should. Under 1 byte per 8 docs, no
+      // set of bitmaps (8448 bytes per 64K docs) or arrays alone qualifies.
+      bool hasRuns() const {
+        if (fieldInfo.docsWithField == 0 || fieldInfo.docsWithField == segment.maxDoc()) return false;
+        auto bitmap = fieldInfo.docsBitmap();
+        return bitmap && (int64_t)bitmap.bytes * 8 < (int64_t)fieldInfo.docsWithField;
+      }
+
+      // Windows straight from the docs bitmap's containers.
+      BulkScorer* buildBulk(
+          MemPool& targetPool, const BulkPlan& plan) override {
+        assert(plan.available == BulkAnswer::YES);
+        assert(!plan.hasConstantCount());
+        unused(plan);
+        return targetPool.make<DocSetBulkScorer>(
+            targetPool, *docsReader().bitset(), segment.maxDoc(), constantScore);
       }
     };
 

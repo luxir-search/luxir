@@ -176,49 +176,29 @@ inline int32_t countMissingInDomain(const DomainView& view,
 
   const auto& bits = *docsReader.bitset();
   int32_t haveField = 0;
-  if (view.card <= docsReader.docsWithField()) {
+  if (view.bits != nullptr) {
+    // Word ANDs per bitmap bucket, a popcount per run, a probe per array value.
+    haveField = bits.intersectionCardinality(*view.bits);
+  } else if (view.card <= docsReader.docsWithField()) {
     screaming::BitSet::Iterator it(bits);
-    if (view.arr != nullptr) {
-      for (int32_t doc : view.arr->docs()) {
-        if (it.val() < doc && it.advance(doc) == screaming::BitSet::END) {
-          break;
-        }
-        haveField += (int32_t) (it.val() == doc);
+    for (int32_t doc : view.arr->docs()) {
+      if (it.val() < doc && it.advance(doc) == screaming::BitSet::END) {
+        break;
       }
-    } else {
-      int32_t doc = 0;
-      while (doc < view.maxDoc) {
-        doc = view.bits->nextSetBit(doc);
-        if (doc >= view.maxDoc) {
-          break;
-        }
-        if (it.val() < doc && it.advance(doc) == screaming::BitSet::END) {
-          break;
-        }
-        haveField += (int32_t) (it.val() == doc);
-        doc = std::max(doc + 1, it.val());
-      }
+      haveField += (int32_t) (it.val() == doc);
     }
   } else {
-    screaming::BitSet::Iterator it(bits);
-    if (view.bits != nullptr) {
-      for (int32_t doc = it.next(); doc != screaming::BitSet::END;
-           doc = it.next()) {
-        haveField += (int32_t) view.bits->get(doc);
-      }
-    } else {
-      std::span<int32_t> docs = view.arr->docs();
-      const int32_t* lo = docs.data();
-      const int32_t* hi = lo + docs.size();
-      for (int32_t doc = it.next(); doc != screaming::BitSet::END;
-           doc = it.next()) {
-        lo = screaming::gallopLowerBound(lo, hi, doc);
-        if (lo == hi) {
-          break;
-        }
-        haveField += (int32_t) (*lo == doc);
-      }
-    }
+    // Each field range takes the array docs inside it by two gallops.
+    std::span<int32_t> docs = view.arr->docs();
+    const int32_t* lo = docs.data();
+    const int32_t* hi = lo + docs.size();
+    bits.forEachRange([&](int32_t begin, int32_t end) {
+      if (lo == hi) return;
+      lo = screaming::gallopLowerBound(lo, hi, begin);
+      const int32_t* after = screaming::gallopLowerBound(lo, hi, end);
+      haveField += (int32_t) (after - lo);
+      lo = after;
+    });
   }
   assert(haveField <= view.card);
   return view.card - haveField;
@@ -236,6 +216,111 @@ template <typename Visit>
 void withIntColIteratorType(const DocSet* domain, Visit&& visit) {
   if (sparseIntColWalk(domain)) visit.template operator()<IntColReader::SparseIterator>();
   else visit.template operator()<IntColReader::Iterator>();
+}
+
+// Every doc, on a column some docs lack: walk the docs bitmap's ranges, whose
+// value ranks are consecutive, instead of probing every doc.
+template <class F>
+inline LUXIR_INLINE void forEachIntColValueByRanges(IntColReader& intColReader,
+                                               const screaming::BitSet& presence,
+                                               int32_t maxDoc, int64_t& missing_num,
+                                               F& callback) {
+  missing_num += maxDoc - intColReader.docsWithField();
+  IntColReader::Iterator intColIter(intColReader);
+  auto& values = intColIter.values();
+  int32_t rank = 0;
+  auto walk = [&]<bool Multi>() LUXIR_INLINE {
+    presence.forEachRange([&](int32_t begin, int32_t end) LUXIR_INLINE {
+      for (int32_t docid = begin; docid < end; docid++, rank++) {
+        if constexpr (!Multi) {
+          callback(docid, values.valueAt(rank));
+        } else {
+          auto [start, stop] = intColReader.getStartEndValueRank(rank);
+          for (int64_t vrank = start; vrank < stop; vrank++) {
+            callback(docid, values.valueAt(vrank));
+          }
+        }
+      }
+    });
+  };
+  intColReader.multiValued() ? walk.template operator()<true>()
+                             : walk.template operator()<false>();
+}
+
+// A bitset domain over a column whose docs bitmap has runs: a domain doc
+// inside the last run the bitmap reported has the field at a known rank, so
+// only docs past it advance the column iterator.
+template <class F>
+inline LUXIR_INLINE void forEachIntColValueOverRuns(const FixedBitSet& bits,
+                                               IntColReader& intColReader,
+                                               int32_t maxDoc, int64_t& missing_num,
+                                               F& callback) {
+  auto scan = [&]<bool Multi>() LUXIR_INLINE {
+    IntColReader::Iterator intColIter(intColReader);
+    // Docs [runDoc, runEnd) have the field, with ranks from runRank.
+    int32_t runDoc = 0, runEnd = 0, runRank = 0;
+    auto emit = [&](int32_t docid, int32_t rank) LUXIR_INLINE {
+      if constexpr (!Multi) {
+        callback(docid, intColIter.values().valueAt(rank));
+      } else {
+        auto [start, end] = intColReader.getStartEndValueRank(rank);
+        for (int64_t vrank = start; vrank < end; vrank++) {
+          callback(docid, intColIter.values().valueAt(vrank));
+        }
+      }
+    };
+    auto visit = [&](int32_t docid) LUXIR_INLINE {
+      if (docid < runEnd) {
+        emit(docid, runRank + (docid - runDoc));
+        return;
+      }
+      if (intColIter.docId() < docid) {
+        intColIter.advance(docid);
+      }
+      if (intColIter.docId() != docid) {
+        missing_num++;
+        return;
+      }
+      runDoc = docid;
+      runRank = intColIter.rank();
+      runEnd = intColIter.presentRangeEnd();
+      emit(docid, runRank);
+    };
+    int32_t docid = bits.nextSetBit(0, maxDoc);
+    while (docid < maxDoc) {
+      int32_t base = docid & ~63;
+      uint64_t word = bits.words[(uint32_t) docid >> 6] & (~0ULL << (docid & 63));
+      if (maxDoc - base < 64) {
+        word &= (1ULL << (maxDoc - base)) - 1;
+      }
+      do {
+        visit(base + std::countr_zero(word));
+        word &= word - 1;
+      } while (word != 0);
+      docid = bits.nextSetBit(base + 64, maxDoc);
+    }
+  };
+  intColReader.multiValued() ? scan.template operator()<true>()
+                             : scan.template operator()<false>();
+}
+
+// A docs bitmap read range by range: every doc walks its ranges, and a bitset
+// domain skips the advances inside its runs. False when neither applies.
+// Out of line: forEachIntColValue's own walks keep their code as it was.
+template <class F>
+LUXIR_NOINLINE bool forEachIntColValueByPresence(DocSet* domain, IntColReader& intColReader,
+                                                 int32_t maxDoc, int64_t& missing_num,
+                                                 F& callback) {
+  const screaming::BitSet* presence = intColReader.docsReader().bitset();
+  if (presence == nullptr) return false;
+  if (domain == nullptr) {
+    forEachIntColValueByRanges(intColReader, *presence, maxDoc, missing_num, callback);
+    return true;
+  }
+  if (!presence->hasRuns()) return false;
+  forEachIntColValueOverRuns(((BitDocSet*) domain)->bits(), intColReader, maxDoc,
+                             missing_num, callback);
+  return true;
 }
 
 // Walk an int column for callers that need the doc for each value. Values-only
@@ -284,6 +369,10 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
         }
       }
     }
+    return;
+  }
+
+  if (forEachIntColValueByPresence(domain, intColReader, maxDoc, missing_num, callback)) {
     return;
   }
 
