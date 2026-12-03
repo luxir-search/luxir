@@ -18,7 +18,7 @@ protected:
   std::shared_ptr<Directory> delegate;
 
 public:
-  explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : delegate(std::move(inner)) {}
+  explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : Directory(inner->privateTemps), delegate(std::move(inner)) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
@@ -51,7 +51,6 @@ public:
     return delegate->openChecksum(name, direct);
   }
   Capabilities capabilities() const override { return delegate->capabilities(); }
-  std::string scratchPath() const override { return delegate->scratchPath(); }
 };
 
 

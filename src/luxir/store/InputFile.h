@@ -64,6 +64,7 @@ public:
   ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind)
       : input(&file), bounds(file.imageSize(), offset, length), partKind(kind) {}
   static ReadPart wholeFile(InputFile& file, PartKind kind);
+  bool directlyMapped() const { return input->directImage; }
   ReadRange whole() const { return ReadRange(*input, bounds, partKind); }
   ReadRange subrange(uint64_t relativeOffset, uint64_t length) const {
     return ReadRange(*input, bounds.subrange(relativeOffset, length), partKind);

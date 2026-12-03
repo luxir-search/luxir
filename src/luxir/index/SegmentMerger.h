@@ -2898,15 +2898,15 @@ private:
 
     // Scratch: one sequential pass per out-of-order source.
     int32_t maxDoc = root.maxDoc;
-    ScratchBytes scratch(postingsWriter.getDirectory().scratchPath(), (size_t)reorderStoredRamBytes);
-    // The batch cost covers the scratch up to its spill limit. Without a
-    // scratch path (a RAM directory) it never spills, so charge its growth
-    // beyond that.
+    const auto& temps = postingsWriter.getDirectory().privateTemps;
     const int64_t admitted = admission.ramBytes();
     const int64_t covered = std::max(reorderStoredRamBytes, MergeCostModel::REORDER_STORED_WRITE_BUFFER_BYTES);
-    auto chargeScratch = [&] {
-      int64_t over = (int64_t)scratch.ramBytes() - covered;
-      if (over > 0 && admitted + over > admission.ramBytes()) admission.forceRepriceRam(admitted + over);
+    ScratchBytes scratch(temps, temps.empty() ? (size_t)INT64_MAX : (size_t)reorderStoredRamBytes);
+    auto append = [&](std::string_view bytes) {
+      return scratch.append(bytes, [&](size_t peak) {
+        int64_t needed = admitted + std::max<int64_t>(0, (int64_t)peak - covered);
+        return needed <= admission.ramBytes() || admission.repriceRam(needed);
+      });
     };
     std::vector<int64_t> scratchOffsets;
     for (auto& seg : root.segs) {
@@ -2920,10 +2920,9 @@ private:
           int32_t mapped = seg.remap[(size_t)doc];
           if (mapped < 0) return true;
           uint32_t length = (uint32_t)encoded.size();
-          scratchOffsets[(size_t)mapped] = (int64_t)scratch.append(
+          scratchOffsets[(size_t)mapped] = (int64_t)append(
               std::string_view((const char*)&length, sizeof(length)));
-          scratch.append(encoded);
-          chargeScratch();
+          append(encoded);
           return true;
         });
       }
@@ -2944,6 +2943,7 @@ private:
     };
     std::vector<int64_t> srcChunkFirstDocs, srcChunkOffsets;
     std::vector<std::string_view> valueScratch;
+    std::vector<char> storedBody;
     std::unique_ptr<StoredFieldsReader> inOrder;  // the in-order source being emitted
     for (int32_t n = 0; n < maxDoc; n++) {
       Segment& seg = root.segs[sourceOf(newToOld[(size_t)n])];
@@ -2956,8 +2956,13 @@ private:
         case Plan::SCRATCH: {
           int64_t offset = scratchOffsets[(size_t)n];
           uint32_t length;
-          std::memcpy(&length, scratch.view((uint64_t)offset, sizeof(length)).data(), sizeof(length));
-          StoredFieldsReader::decodeDoc(scratch.view((uint64_t)offset + sizeof(length), length),
+          scratch.read((uint64_t)offset, {(char*)&length, sizeof(length)});
+          auto body = (uint64_t)offset + sizeof(length);
+          if (length > scratch.size() - body || length > fieldInfos[seg.ord]->stored()->maxChunkBytes)
+            throw FileIOException("invalid stored document scratch length");
+          storedBody.resize(length);
+          scratch.read(body, storedBody);
+          StoredFieldsReader::decodeDoc({storedBody.data(), storedBody.size()},
                                         source.fieldNames, valueScratch, add(n));
           break;
         }

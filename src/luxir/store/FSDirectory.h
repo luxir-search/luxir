@@ -18,6 +18,7 @@
 #include <xxhash.h>
 #include "Directory.h"
 #include "FSReadHandle.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
@@ -157,7 +158,6 @@ class FSFile : public File {
   size_t bufCapacity_ = 0;
 
   static constexpr size_t START_BUFFER_SIZE = 1024;
-  static constexpr size_t MAX_BUFFER_SIZE = 0x20000; // 128 KiB
 
   void openFd() {
     if (fd_ >= 0) return;
@@ -194,9 +194,15 @@ class FSFile : public File {
     os.start = os.pos = os.end = nullptr;
 
     if (!deferNewBuff) {
-      size_t needed = std::max(START_BUFFER_SIZE, std::min(bufCapacity_ > 0 ? bufCapacity_ << 1 : START_BUFFER_SIZE, MAX_BUFFER_SIZE));
+      if (minCapacity > writeBufferLimit)
+        throw ResourceExhaustedError("contiguous file buffer exceeds the merge allowance", "merge_posting_workspace_limit");
+      size_t preferred = std::min(NORMAL_WRITE_BUFFER, writeBufferLimit);
+      size_t needed = std::max(START_BUFFER_SIZE, std::min(bufCapacity_ * 2, preferred));
       needed = std::max(needed, minCapacity);
       if (bufCapacity_ != needed) {
+        // The previous buffer was written above. Only the new capacity is live.
+        buf_.reset();
+        bufCapacity_ = 0;
         buf_ = std::make_unique_for_overwrite<char[]>(needed);
         bufCapacity_ = needed;
       }
@@ -263,7 +269,6 @@ private:
   std::filesystem::path basePath_;
   std::filesystem::path durabilityRoot;
   std::shared_ptr<ParentSync> parents;
-  std::filesystem::path publishTemps;
   std::shared_ptr<FSReadContext> reads;  // One lazy I/O pool shared by the backend's directory views.
   ReadIdentity identity;
 
@@ -287,7 +292,6 @@ public:
   Capabilities capabilities() const override {
     return HARD_LINK | ATOMIC_RENAME | DURABLE_SYNC | MEMORY_MAPPED | (identity.backend == "shared_fs" ? REMOTE : 0);
   }
-  std::string scratchPath() const override { return basePath_.string(); }
 
   void linkFile(Directory& source, std::string_view name) override {
     std::filesystem::create_directories(basePath_);
