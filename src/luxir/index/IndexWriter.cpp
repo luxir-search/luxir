@@ -1505,7 +1505,7 @@ bool IndexWriter::startIdleFlushLocked(Inverter& inverter, bool pressure) {
 void IndexWriter::pressureShedIdleLocked() {
   if (!indexRamBudget->pressurePossible()) return;
   size_t floor = pressureFlushFloorBytes;
-  if (!idleInverters.empty() && !indexRamBudget->liveOverBudget()) {
+  if (!idleInverters.empty() && !indexRamBudget->needsImmediateRelief()) {
     size_t active = idleInverters.size() + busyInverters.size();
     floor = std::max(floor, (size_t)indexRamBudget->totalBytes() / (2 * active));
   }
