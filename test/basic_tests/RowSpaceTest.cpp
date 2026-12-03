@@ -435,13 +435,12 @@ TEST_F(RowSpaceTest, multiSpaceMergePreservesRowsAndShape) {
     writeUnversionedRuns(source); ASSERT_TRUE(source.finish());
   }
   auto core = std::make_shared<SegmentCore>(dir, 1, 1);
-  std::vector<std::shared_ptr<SegmentCore>> readers{core};
-  std::vector<LiveDocs*> live{nullptr};
+  std::array inputs{MergeInput{core}};
   PostingsWriter writer(output, 2, 1);
   IndexRamBudget budget;
   Schema schema;
   StoredDictionaryRegistry dictionaries;
-  SegmentMerger merger(readers, live, writer, budget, INT64_MAX, 1, 4, schema, dictionaries);
+  SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, schema, dictionaries);
   merger.merge();
   ASSERT_TRUE(writer.finish());
   SegmentCore merged(output, 2, 1);

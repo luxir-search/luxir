@@ -18,6 +18,16 @@
 
 namespace luxir {
 
+enum class IndexKeyBinding { ABSENT, READABLE, UNAVAILABLE };
+
+inline IndexKeyBinding bindIndexKey(const DecodedFieldRecord* info, const IndexSortKey& key) {
+  if (!info || !info->docsWithField) return IndexKeyBinding::ABSENT;
+  if (info->type != key.type || info->typeParameters != key.typeParameters ||
+      !(info->flags & FieldType::COLUMN_STORED)) return IndexKeyBinding::UNAVAILABLE;
+  bool readable = key.usesOrdinals() ? info->ordColumn() && info->terms() : info->numberColumn() != nullptr;
+  return readable ? IndexKeyBinding::READABLE : IndexKeyBinding::UNAVAILABLE;
+}
+
 // One index sort key of a segment's root docs, read front to back. A key is
 // the doc's value flipped to unsigned order (complemented when descending),
 // or its Hilbert key, so every order compares keys ascending. A multi-valued
@@ -35,7 +45,7 @@ class IndexSortKeyCursor {
   int32_t next = IntColReader::ENDDOC;
   bool descending;
   bool hilbert;
-  bool mistyped = false;
+  IndexKeyBinding binding;
 
 public:
   IndexSortKeyCursor(PostingsReader& postingsReader, const IndexSortKey& sortKey,
@@ -43,17 +53,11 @@ public:
       : ordRanks(ordRanks),
         descending(sortKey.order == IndexSortKey::Order::DESC),
         hilbert(sortKey.order == IndexSortKey::Order::HILBERT) {
-    // A segment where the field was never set has no keys.
     const auto* info = postingsReader.fieldInfo(sortKey.field);
-    if (info == nullptr || info->numValues == 0) return;
-    if (!hilbert && info->type == FieldType::STRING) {
-      if (info->ordColumn() && info->terms()) ords.emplace(postingsReader, *info);
-      else mistyped = true;
-      return;
-    }
-    bool typed = hilbert ? info->type == FieldType::GEO_POINT : FieldType::isNumericColumn(info->type);
-    if (!typed || (info->flags & FieldType::COLUMN_STORED) == 0) {
-      mistyped = true;
+    binding = bindIndexKey(info, sortKey);
+    if (binding != IndexKeyBinding::READABLE) return;
+    if (sortKey.usesOrdinals()) {
+      ords.emplace(postingsReader, *info);
       return;
     }
     reader.emplace(postingsReader, *info);
@@ -64,14 +68,7 @@ public:
   IndexSortKeyCursor(const IndexSortKeyCursor&) = delete;
   IndexSortKeyCursor& operator=(const IndexSortKeyCursor&) = delete;
 
-  // The segment holds the field under a type the key does not read (an older
-  // schema generation typed it differently): its docs have no keys, so their
-  // order says nothing about the column a later segment stores.
-  bool exact() const { return !mistyped; }
-
-  // Whether every doc has exactly one value, so the column's value at a doc
-  // is its key.
-  bool singleValued() const { return ords ? !ords->multiValued() : reader && !reader->multiValued(); }
+  bool exact() const { return binding != IndexKeyBinding::UNAVAILABLE; }
 
   // The key of `doc`, or nothing when it has no value. Docs must be asked in
   // increasing order.

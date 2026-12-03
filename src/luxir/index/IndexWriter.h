@@ -392,13 +392,6 @@ public:
   // doubles per consecutive failure and resets on a successful pass or commit.
   static constexpr std::chrono::milliseconds DELETE_PASS_RETRY_MIN{100};
   static constexpr std::chrono::milliseconds DELETE_PASS_RETRY_MAX{5000};
-  static bool takeDueDeleteRetry(std::optional<DeadlineScheduler::Clock::time_point>& deadline,
-                                 DeadlineScheduler::Clock::time_point now) {
-    if (!deadline || now < *deadline) return false;
-    deadline.reset();
-    return true;
-  }
-
   std::chrono::milliseconds deletePassBackoff{0}; // indexMutex
   std::optional<DeadlineScheduler::Clock::time_point> deletePassRetryDue; // indexMutex
   DeadlineScheduler::Slot deletePassRetrySlot{[this] { postDeadlineWake(WriterWake::DELETE_RETRY, deletePassRetrySlot); }};
@@ -848,11 +841,14 @@ private:
   std::shared_ptr<SegmentCore> cacheSegmentCore(SegInfo& seg);
   // Also fills the ID dictionary stats if needed.
   std::shared_ptr<SegmentCore> getSegmentCore(SegInfo& seg);
-  // Merge source order: segId, or the per-source minimum (ascending) or
-  // maximum (descending) of the schema's index sort field (sources without
-  // values last, ties by segId).
-  void sortMergeSources(std::vector<SegInfo*>& segs, const Schema& schema);
 public:
+  static bool takeDueDeleteRetry(std::optional<DeadlineScheduler::Clock::time_point>& deadline,
+                                 DeadlineScheduler::Clock::time_point now) {
+    if (!deadline || now < *deadline) return false;
+    deadline.reset();
+    return true;
+  }
+
   // How long after the last flush a sort pass may start; negative disables
   // sort passes. Non-const so tests can run or hold them.
   static inline std::atomic<int64_t> sortPassIdleMs{5000};

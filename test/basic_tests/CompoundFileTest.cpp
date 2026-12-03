@@ -317,7 +317,7 @@ TEST_F(CompoundFileTest, MergeWithDeletesOmitsDensePresenceBitmap) {
   constexpr int32_t missing = numDocs / 2;
   auto words = screaming::FixedBitSet::allocate(numDocs + 1, true);
   screaming::FixedBitSet(words.get(), numDocs + 1).clear(missing);
-  LiveDocs liveDocs(std::move(words), numDocs + 1, numDocs, liveDocsMemory.sparseRoots);
+  auto liveDocs = std::make_shared<LiveDocs>(std::move(words), numDocs + 1, numDocs, liveDocsMemory.sparseRoots);
   std::array<size_t, 2> sizes;
 
   for (bool sparse : {false, true}) {
@@ -331,14 +331,13 @@ TEST_F(CompoundFileTest, MergeWithDeletesOmitsDensePresenceBitmap) {
       inverter.finishDoc();
     }
     ASSERT_TRUE(inverter.flush());
-    std::array cores{std::make_shared<SegmentCore>(sources, segment, 1)};
-    LiveDocs* live[] = {sparse ? &liveDocs : nullptr};
-    const auto* source = cores[0]->rootReader().fieldInfo("score");
+    std::array inputs{MergeInput{std::make_shared<SegmentCore>(sources, segment, 1), sparse ? liveDocs : nullptr}};
+    const auto* source = inputs[0].core->rootReader().fieldInfo("score");
     ASSERT_NE(nullptr, source);
     EXPECT_EQ(sparse, source->docsBitmap().has_value());
 
     PostingsWriter writer(output, segment, 1);
-    SegmentMerger merger(cores, live, writer, budget, INT64_MAX, 1, 4, *schema, dictionaries);
+    SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *schema, dictionaries);
     merger.merge();
     std::vector<FileDescriptor> files;
     ASSERT_TRUE(writer.finish(nullptr, &files));

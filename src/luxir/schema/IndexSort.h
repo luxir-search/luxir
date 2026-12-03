@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include "luxir/schema/FieldType.h"
+
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -17,6 +20,10 @@ struct IndexSortKey {
   std::string field;
   Order order = Order::ASC;
   bool missingFirst = false;
+  FieldType::Type type = FieldType::NONE;
+  uint32_t typeParameters = 0;
+
+  bool usesOrdinals() const { return FieldType::storage(type) == FieldType::Storage::TERMS; }
 
   bool operator==(const IndexSortKey&) const = default;
 };
@@ -30,7 +37,6 @@ struct IndexSortSpec {
 
   std::vector<IndexSortKey> keys;
 
-  bool empty() const { return keys.empty(); }
   bool operator==(const IndexSortSpec&) const = default;
 
   // Docs in this order are also in `prefix` order: its keys lead these.
@@ -67,15 +73,10 @@ inline std::string describe(const IndexSortSpec* spec) {
 }
 inline std::string describe(const IndexSortPtr& spec) { return describe(spec.get()); }
 
-// SegmentInfo.index_sort keys (api::IndexSortKey) to a spec; null when empty.
-template <class WireKeys>
-IndexSortPtr indexSortFromManifest(const WireKeys& wire) {
-  if (wire.empty()) return nullptr;
-  auto spec = std::make_shared<IndexSortSpec>();
-  for (const auto& key : wire) {
-    spec->keys.push_back({std::string(key.field), (IndexSortKey::Order)key.order, key.missing_first});
-  }
-  return spec;
-}
+namespace api { struct IndexSortKey; }
+
+// The manifest describes an immutable physical order, independent of the
+// current schema. An invalid clause disqualifies the whole certificate.
+IndexSortPtr indexSortFromManifest(std::span<const api::IndexSortKey> wire, const IndexSortPtr& previous = {});
 
 } // namespace luxir

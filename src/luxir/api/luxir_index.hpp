@@ -70,6 +70,8 @@ struct IndexSortKey {
   std::string_view field;
   uint32_t order = 0;
   bool missing_first = false;
+  uint32_t type = 0;
+  uint32_t type_parameters = 0;
 };
 
 struct SegmentInfo {

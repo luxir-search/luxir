@@ -58,6 +58,14 @@
 
 namespace luxir {
 
+// One pinned physical input per original concatenation ordinal. The writer
+// keeps mutable retirement and delete-diff bookkeeping outside this view.
+struct MergeInput {
+  std::shared_ptr<SegmentCore> core;
+  std::shared_ptr<const LiveDocs> live = {};
+  IndexSortPtr achieved = {};
+};
+
 class SegmentMerger {
 
   struct Segment {
@@ -95,14 +103,11 @@ class SegmentMerger {
 
   struct Space {
     SpaceOrdinal ordinal;
-    std::vector<PostingsReader*> preaders;
-    std::span<LiveDocs*> liveDocs; // parallel to preaders, nullptr if no deletes
     std::vector<FieldCursor> fieldCursors;  // todo - pool allocate (& use smart ptr on MergeSeg if destructors needed)
     std::vector<Segment> segs;
     int32_t maxDoc = 0;
 
-    explicit Space(SpaceOrdinal ordinal, std::span<LiveDocs*> liveDocs = {})
-        : ordinal(ordinal), liveDocs(liveDocs) {}
+    explicit Space(SpaceOrdinal ordinal) : ordinal(ordinal) {}
   };
 
   struct MergeFieldInfo {
@@ -592,7 +597,7 @@ class SegmentMerger {
     }
   };
 
-  std::span<const std::shared_ptr<SegmentCore>> cores;
+  std::span<const MergeInput> inputs;
   OperationReadScope reads;  // Covers prepared readers retained by follow-on partition batches.
   IndexRamBudget::Guard rowMapsRam;
   Space root;
@@ -658,6 +663,14 @@ public:
   std::pair<std::span<const int32_t>, int32_t> docMapping(size_t sourceOrd) const {
     return {root.segs[sourceOrd].remap, root.segs[sourceOrd].base};
   }
+
+
+
+  // Set when the merge drops the inputs' _source_ (the store is off): their
+  // source readers by input ordinal, null for an input without one. Values of
+  // source-backed stored fields are written out of them into stored fields.
+  std::function<std::unique_ptr<SourceReader>(size_t)> openDroppedSource;
+
   // Whether this merge wrote its root documents in a planned order rather
   // than concatenating its sources.
   bool reordered() const { return reorder; }
@@ -667,29 +680,20 @@ public:
 
 
 
-
-  // Set when the merge drops the inputs' _source_ (the store is off): their
-  // source readers by input ordinal, null for an input without one. Values of
-  // source-backed stored fields are written out of them into stored fields.
-  std::function<std::unique_ptr<SourceReader>(size_t)> openDroppedSource;
-
-  SegmentMerger(std::span<const std::shared_ptr<SegmentCore>> cores, std::span<LiveDocs*> liveDocs,
+  SegmentMerger(std::span<const MergeInput> inputs,
                 PostingsWriter& postingsWriter, IndexRamBudget& ramBudget,
                 int64_t termPartitionMinBytes, int64_t termPartitionMinRangeBytes,
                 int32_t termPartitionMaxRanges, const Schema& schema,
                 StoredDictionaryRegistry& storedDictionaries)
-  : cores(cores), root(SpaceOrdinal::ROOT, liveDocs), postingsWriter(postingsWriter), ramBudget(ramBudget),
+  : inputs(inputs), root(SpaceOrdinal::ROOT), postingsWriter(postingsWriter), ramBudget(ramBudget),
     stagedRam(ramBudget, 0),
     schema(schema), storedDictionaries(storedDictionaries),
-    estimatedOutputBytes(estimateOutputBytes(cores)),
+    estimatedOutputBytes(estimateOutputBytes(inputs)),
     streamBudget(MergeCostModel::streamBudgetForBytes(estimatedOutputBytes)),
     termPartitionMinBytes(termPartitionMinBytes),
     termPartitionMinRangeBytes(termPartitionMinRangeBytes),
     termPartitionMaxRanges(termPartitionMaxRanges)
   {
-    assert(cores.size() == liveDocs.size());
-    root.preaders.reserve(cores.size());
-    for (const auto& core : cores) root.preaders.push_back(&core->rootReader());
     assert(termPartitionMinBytes >= 0 && termPartitionMinRangeBytes > 0);
     assert(termPartitionMaxRanges == MergeCostModel::DERIVED_TERM_RANGES
            || (termPartitionMaxRanges >= 2
@@ -708,7 +712,7 @@ public:
   void merge() {
     ReadScopeBinding binding(&reads.scope);
     auto guard = MemPool::threadLocalPoolGuard();
-    prepareSpace(root);
+    prepareRoot();
     // Set maxDoc to total number of live documents
     postingsWriter.setMaxDoc(root.maxDoc);
     planReorder();
@@ -746,14 +750,15 @@ private:
     }
   }
 
-  void prepareSpace(Space& space) {
-    space.segs.reserve(space.preaders.size());
-    space.fieldCursors.reserve(space.preaders.size());  // This is important since we take pointers to these! Pool allocate later...
+  void prepareRoot() {
+    auto& space = root;
+    space.segs.reserve(inputs.size());
+    space.fieldCursors.reserve(inputs.size());  // This is important since we take pointers to these! Pool allocate later...
 
     int64_t totalLive = 0;  // used to set each segment base, will be equal to total live docs after the loop
-    for (size_t i = 0; i < space.preaders.size(); i++) {
-      auto preader = space.preaders[i];
-      auto segLiveDocs = space.liveDocs[i];
+    for (size_t i = 0; i < inputs.size(); i++) {
+      auto* preader = &inputs[i].core->rootReader();
+      auto segLiveDocs = inputs[i].live.get();
       
       MERGER_DEBUG("SegmentMerger: segment {}, maxDoc={}, liveDocs={}",
                i, preader->maxDoc(), segLiveDocs ? segLiveDocs->numLive() : preader->maxDoc());
@@ -766,22 +771,21 @@ private:
       totalLive += numLive;
     }
     space.maxDoc = (int32_t)totalLive;
-    // Now build the docId maps based on liveDocs, then release the liveDocs.
+    // Build initial delete maps in source ordinal order.
     for (size_t i = 0; i < space.segs.size(); i++) {
       auto& seg = space.segs[i];
-      auto* live = space.liveDocs[i];
+      auto* live = inputs[i].live.get();
       if (live && live->numLive() != seg.postingsReader->maxDoc()) {
         reserveRowMap(seg.remap, seg.postingsReader->maxDoc());
         buildDocIdMapping(seg.postingsReader->maxDoc(), live, seg.remap);
       }
-      // TODO: pass the actual liveDocs shared_ptr into the merger so we can release them.
     }
   }
 
   void prepareChildren() {
     std::set<std::string> paths;
-    for (const auto& core : cores) {
-      for (size_t i = 1; i < core->spaces().size(); i++) paths.emplace(core->spaces()[i].path);
+    for (const auto& input : inputs) {
+      for (size_t i = 1; i < input.core->spaces().size(); i++) paths.emplace(input.core->spaces()[i].path);
     }
     std::map<std::string, Space*, std::less<>> spaces;
     for (const auto& path : paths) {
@@ -790,18 +794,17 @@ private:
       Space* parent = parentPath.empty() ? &root : found == spaces.end() ? nullptr : found->second;
       if (!parent) continue;
       auto space = std::make_unique<Space>(SpaceOrdinal::ROOT);
-      space->preaders.reserve(cores.size());
-      space->segs.reserve(cores.size());
-      space->fieldCursors.reserve(cores.size());
+      space->segs.reserve(inputs.size());
+      space->fieldCursors.reserve(inputs.size());
       int64_t total = 0;
-      for (size_t i = 0; i < cores.size(); i++) {
-        auto* reader = cores[i]->spaceReader(path);
+      for (size_t i = 0; i < inputs.size(); i++) {
+        auto* reader = inputs[i].core->spaceReader(path);
         const auto& owner = parent->segs[i];
         int32_t count = 0;
         if (reader && owner.numLive) {
           if (owner.numLive == owner.postingsReader->maxDoc()) count = reader->maxDoc();
           else {
-            OwnershipShape::Cursor cursor(*cores[i]->ownership(path));
+            OwnershipShape::Cursor cursor(*inputs[i].core->ownership(path));
             for (int32_t p = 0; p < owner.postingsReader->maxDoc(); p++) {
               if (owner.remapDocId(p).second) continue;
               auto family = cursor.seek(p);
@@ -809,7 +812,6 @@ private:
             }
           }
         }
-        space->preaders.push_back(reader);
         FieldCursor* fields = nullptr;
         if (count) {
           space->fieldCursors.emplace_back(*reader);
@@ -827,17 +829,17 @@ private:
       auto shapeRam = ramBudget.forceAcquire(OwnershipWriter::workspaceBytes(parent->maxDoc, space->maxDoc, reverseMap));
       OwnershipWriter shape(postingsWriter, reverseMap);
       int32_t end = 0, owners = 0;
-      for (size_t i = 0; i < cores.size(); i++) {
+      for (size_t i = 0; i < inputs.size(); i++) {
         const auto& owner = parent->segs[i];
         auto& child = space->segs[i];
-        auto* reader = space->preaders[i];
+        auto* reader = inputs[i].core->spaceReader(path);
         if (child.numLive && child.numLive != reader->maxDoc()) {
           reserveRowMap(child.remap, reader->maxDoc());
           child.remap.assign(reader->maxDoc(), -1);
         }
         int32_t local = 0;
         std::optional<OwnershipShape::Cursor> cursor;
-        if (reader) cursor.emplace(*cores[i]->ownership(path));
+        if (reader) cursor.emplace(*inputs[i].core->ownership(path));
         if (!owner.numLive) continue;
         for (int32_t p = 0; p < owner.postingsReader->maxDoc(); p++) {
           if (owner.remapDocId(p).second) continue;
@@ -916,10 +918,10 @@ private:
     }
   }
 
-  static uint64_t estimateOutputBytes(std::span<const std::shared_ptr<SegmentCore>> cores) {
+  static uint64_t estimateOutputBytes(std::span<const MergeInput> inputs) {
     uint64_t total = 0;
-    for (const auto& core : cores) {
-      uint64_t bytes = core->sizeInBytes();
+    for (const auto& input : inputs) {
+      uint64_t bytes = input.core->sizeInBytes();
       total = bytes > std::numeric_limits<uint64_t>::max() - total
           ? std::numeric_limits<uint64_t>::max() : total + bytes;
     }
@@ -1189,7 +1191,7 @@ private:
         bool haveNext = runs.next(next);
         int32_t end = haveNext ? (int32_t)next.firstDocId : seg.postingsReader->maxDoc();
         int32_t first = (int32_t)current.firstDocId;
-        if (seg.remap[first] == -1) first = root.liveDocs[i]->bitset().nextSetBit(first + 1, end);
+        if (seg.remap[first] == -1) first = inputs[i].live->bitset().nextSetBit(first + 1, end);
         if (first < end) versions.add((uint32_t)(seg.base + seg.remap[first]), current.version);
         if (!haveNext) break;
         current = next;
@@ -1213,7 +1215,7 @@ private:
   // have to move every child family as a block (and keep ownership ends
   // monotone); until it does, merges with child spaces concatenate.
   bool reorderable() const {
-    bool childSpaces = std::ranges::any_of(cores, [](const auto& core) { return core->spaces().size() > 1; });
+    bool childSpaces = std::ranges::any_of(inputs, [](const auto& input) { return input.core->spaces().size() > 1; });
     if (!childSpaces) return true;
     if (schema.indexSort) {
       std::string_view reason = "child_spaces";
@@ -1274,7 +1276,7 @@ private:
   // 0 is a doc without a value). One walk of the sources' term dictionaries,
   // no postings. Empty for a source without the field as an indexed string
   // column.
-  std::vector<std::vector<uint32_t>> sortKeyOrdRanks(const std::string& field) {
+  std::vector<std::vector<uint32_t>> sortKeyOrdRanks(const IndexSortKey& key) {
     struct Source {
       TermsEnum tenum;
       size_t idx;
@@ -1285,8 +1287,8 @@ private:
     sources.reserve(root.segs.size());
     std::vector<Source*> live;
     for (auto& seg : root.segs) {
-      const auto* info = seg.postingsReader->fieldInfo(field);
-      if (info == nullptr || info->type != FieldType::STRING || !info->ordColumn() || !info->terms()) continue;
+      const auto* info = seg.postingsReader->fieldInfo(key.field);
+      if (bindIndexKey(info, key) != IndexKeyBinding::READABLE) continue;
       ranks[(size_t)seg.ord].assign((size_t)info->indexedTotals().numTerms + 1, 0);
       sources.push_back(Source{TermsEnum(pool, *seg.postingsReader, *info), (size_t)seg.ord});
       if (sources.back().tenum.nextTerm()) live.push_back(&sources.back());
@@ -1315,13 +1317,9 @@ private:
   // Reads one key of the index sort for every source doc.
   SortKeyColumn loadSortKey(const IndexSortKey& sortKey) {
     SortKeyColumn out;
-    bool strings = sortKey.order != IndexSortKey::Order::HILBERT
-        && std::ranges::any_of(root.segs, [&](const auto& seg) {
-             const auto* info = seg.postingsReader->fieldInfo(sortKey.field);
-             return info != nullptr && info->type == FieldType::STRING;
-           });
+    bool strings = sortKey.usesOrdinals();
     std::vector<std::vector<uint32_t>> ordRanks;
-    if (strings) ordRanks = sortKeyOrdRanks(sortKey.field);
+    if (strings) ordRanks = sortKeyOrdRanks(sortKey);
     for (auto& seg : root.segs) {
       int32_t maxDoc = seg.postingsReader->maxDoc();
       auto& keys = out.keys.emplace_back((size_t)maxDoc);
@@ -1391,7 +1389,7 @@ private:
     std::vector<SortKeyEntry> entries;
     entries.reserve((size_t)totalLive);
     for (auto& seg : root.segs) {
-      const LiveDocs* liveDocs = root.liveDocs[(size_t)seg.ord];
+      const LiveDocs* liveDocs = inputs[seg.ord].live.get();
       const FixedBitSet* live = liveDocs ? &liveDocs->bitset() : nullptr;
       int32_t maxDoc = seg.postingsReader->maxDoc();
       for (int32_t local = 0; local < maxDoc; local++) {

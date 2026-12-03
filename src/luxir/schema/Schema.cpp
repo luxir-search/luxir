@@ -9,6 +9,7 @@
 #include "luxir/api/build.h"
 #include "luxir/api/padded_input.h"
 #include "luxir/api/luxir_types.hpp"
+#include "luxir/api/luxir_index.hpp"
 #include "luxir/index/MergePolicyRegistry.h"
 #include "luxir/util/log.h"
 
@@ -144,6 +145,34 @@ bool Schema::validVariantLabel(std::string_view label) {
   char c = label.front();
   if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
   return std::ranges::all_of(label, isIdChar);
+}
+
+IndexSortPtr indexSortFromManifest(std::span<const api::IndexSortKey> wire, const IndexSortPtr& previous) {
+  if (wire.empty() || wire.size() > IndexSortSpec::MAX_KEYS) return {};
+  if (previous && std::ranges::equal(wire, previous->keys, [](const auto& raw, const auto& key) {
+    return raw.field == key.field && raw.order == (uint32_t)key.order && raw.missing_first == key.missingFirst
+        && raw.type == (uint32_t)key.type && raw.type_parameters == key.typeParameters;
+  })) return previous;
+
+  auto spec = std::make_shared<IndexSortSpec>();
+  for (const auto& raw : wire) {
+    if (raw.order > (uint32_t)IndexSortKey::Order::HILBERT || raw.type > FieldType::LAST_TYPE) return {};
+    auto type = (FieldType::Type)raw.type;
+    auto order = (IndexSortKey::Order)raw.order;
+    if (FieldType::typeParametersError(type, raw.type_parameters)) return {};
+    if (order == IndexSortKey::Order::HILBERT) {
+      if (type != FieldType::GEO_POINT || &raw != &wire.back()) return {};
+    } else if (type != FieldType::STRING && !FieldType::isNumericColumn(type)) return {};
+
+    auto name = raw.field;
+    auto split = name.rfind("__");
+    auto root = name.substr(0, split);
+    if (name.size() > 127 || name.contains('.') || root == "id" || root == "_version_" ||
+        !Schema::validFieldName(root) || (split != name.npos && !Schema::validVariantLabel(name.substr(split + 2)))) return {};
+    if (std::ranges::contains(spec->keys, name, &IndexSortKey::field)) return {};
+    spec->keys.push_back({std::string(name), order, raw.missing_first, type, raw.type_parameters});
+  }
+  return spec;
 }
 
 static std::string serializeSchemaDef(const luxir::api::SchemaDef& def) {
@@ -1154,6 +1183,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   }
 
   // ---- serialize the authored source (this is what GET echoes and what persists) ----
+  auto authoredSort = def.index_sort ? def.index_sort : baseSrc.index_sort;
   {
     std::vector<std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>> fieldPairs;
     std::vector<std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>> templatePairs;
@@ -1162,16 +1192,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     }
     luxir::api::SchemaDef src;
     // A SET without index_sort keeps the base setting; one without keys clears it.
-    auto indexSort = def.index_sort ? def.index_sort : baseSrc.index_sort;
-    if (indexSort && !indexSort->keys.empty()) {
-      src.index_sort = indexSort;
-      auto spec = std::make_shared<IndexSortSpec>();
-      for (const auto& key : indexSort->keys) {
-        spec->keys.push_back({std::string(key.field), (IndexSortKey::Order)key.order,
-                              key.missing == api::SchemaDef::IndexSort::Missing::FIRST});
-      }
-      schema->indexSort = std::move(spec);
-    }
+    if (authoredSort && !authoredSort->keys.empty()) src.index_sort = authoredSort;
     src.fields = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
       std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(fieldPairs.data(), fieldPairs.size()));
     src.templates = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
@@ -1299,40 +1320,38 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     schema->logicalFields.emplace(e.name, std::move(logical));
   }
 
-  if (schema->indexSort) {
-    // Why the setting is invalid, or nothing.
+  if (authoredSort && !authoredSort->keys.empty()) {
+    auto resolved = std::make_shared<IndexSortSpec>();
     auto invalidIndexSort = [&]() -> std::string {
-      const auto& keys = schema->indexSort->keys;
+      using WireSort = api::SchemaDef::IndexSort;
+      const auto& keys = authoredSort->keys;
       if (keys.size() > IndexSortSpec::MAX_KEYS) {
         return "index_sort takes at most " + std::to_string(IndexSortSpec::MAX_KEYS) + " keys";
       }
       for (size_t i = 0; i < keys.size(); i++) {
         const auto& key = keys[i];
-        if (key.field.empty()) return "index_sort key " + std::to_string(i) + " names no field";
-        for (size_t j = 0; j < i; j++) {
-          if (keys[j].field == key.field) return "index_sort names field '" + key.field + "' twice";
+        std::string field(key.field);
+        if (field.empty()) return "index_sort key " + std::to_string(i) + " names no field";
+        if (std::ranges::find(resolved->keys, field, &IndexSortKey::field) != resolved->keys.end()) {
+          return "index_sort names field '" + field + "' twice";
         }
-        if (key.order != IndexSortKey::Order::ASC && key.order != IndexSortKey::Order::DESC
-            && key.order != IndexSortKey::Order::HILBERT) {
-          return "index_sort order must be asc, desc or hilbert, not " + std::to_string((int)key.order);
+        if (key.order != WireSort::Order::ASC && key.order != WireSort::Order::DESC && key.order != WireSort::Order::HILBERT) {
+          return "unknown index_sort order " + std::to_string((int)key.order);
         }
-        auto* ft = schema->findPhysical(key.field);
-        if (ft == nullptr) return "index_sort field is not defined by a field or template: " + key.field;
-        auto type = (*ft)->type();
-        if (key.order == IndexSortKey::Order::HILBERT) {
-          if (type != FieldType::GEO_POINT || !(*ft)->hasColumn()) {
-            return "index_sort order hilbert needs a geo_point field with a column: " + key.field;
-          }
-          if (i + 1 != keys.size()) return "index_sort order hilbert is only allowed on the last key: " + key.field;
-        } else if (type == FieldType::STRING) {
-          // The key is the place of the doc's term in the field's dictionary.
-          if (!(*ft)->hasColumn() || !((*ft)->segmentFlags() & FieldType::INDEX_DOCS)) {
-            return "index_sort string field must be indexed and have a column: " + key.field;
-          }
-        } else if (!(FieldType::isNumericColumn(type) && (*ft)->hasColumn())) {
-          return "index_sort field must be a numeric, date, boolean or string field with a column"
-                 " (or a geo_point with order hilbert): " + key.field;
+        if (key.missing != WireSort::Missing::LAST && key.missing != WireSort::Missing::FIRST) {
+          return "unknown index_sort missing placement " + std::to_string((int)key.missing);
         }
+        if (!spaceParentPath(field).empty()) return "index_sort needs a root field: " + field;
+        auto* ft = schema->findPhysical(field);
+        if (!ft) return "index_sort field is not defined by a field or template: " + field;
+        auto projection = (*ft)->keyProjection();
+        bool hilbert = key.order == WireSort::Order::HILBERT;
+        if (projection == FieldType::KeyProjection::NONE || (projection == FieldType::KeyProjection::HILBERT) != hilbert) {
+          return "field has no column supporting the requested index_sort order: " + field;
+        }
+        if (hilbert && i + 1 != keys.size()) return "index_sort order hilbert is only allowed on the last key: " + field;
+        resolved->keys.push_back({std::move(field), (IndexSortKey::Order)key.order,
+                                  key.missing == WireSort::Missing::FIRST, (*ft)->type(), (*ft)->segmentTypeParameters()});
       }
       // A reorder moves root docs only; child rows would have to follow
       // their owners as blocks. Declared nested fields are refused. A nested
@@ -1356,6 +1375,8 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       parseSchemaDef(schema->sourceDef_, src, arena);
       src.index_sort.reset();
       schema->sourceDef_ = serializeSchemaDef(src);
+    } else {
+      schema->indexSort = std::move(resolved);
     }
   }
 

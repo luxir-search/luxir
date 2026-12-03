@@ -365,17 +365,15 @@ void verifyGroupSeeks(TermsEnum& terms) {
 
 FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
                         int32_t& runCount, bool& hasMidFieldTail) {
-  std::array<std::shared_ptr<SegmentCore>, 2> readers = {
-      left.reader->segments()[0].segmentCoreShared(),
-      right.reader->segments()[0].segmentCoreShared()};
-  std::array<LiveDocs*, 2> liveDocs = {nullptr, nullptr};
+  std::array inputs{MergeInput{left.reader->segments()[0].segmentCoreShared()},
+                    MergeInput{right.reader->segments()[0].segmentCoreShared()}};
   RAMDir outputDir;
   PostingsWriter writer(outputDir, 900, 1, -1);
   IndexRamBudget budget;
   Schema schema;
   StoredDictionaryRegistry dictionaries;
   dictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(schema));
-  SegmentMerger merger(readers, liveDocs, writer, budget,
+  SegmentMerger merger(inputs, writer, budget,
                        partitioned ? 1 : INT64_MAX, 1, 4, schema, dictionaries);
   CapturedTermRouting captured;
   merger.merge();
@@ -385,9 +383,9 @@ FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
   auto& outputReader = outputReaderCore.rootReader();
   VersionRuns::Cursor outputBirths(outputReader.core().versionRuns());
   int32_t base = 0;
-  for (const auto& core : readers) {
-    VersionRuns::Cursor inputBirths(core->versionRuns());
-    int32_t count = core->rootReader().maxDoc();
+  for (const auto& input : inputs) {
+    VersionRuns::Cursor inputBirths(input.core->versionRuns());
+    int32_t count = input.core->rootReader().maxDoc();
     for (int32_t doc = 0; doc < count; doc++) EXPECT_EQ(inputBirths.birth(doc), outputBirths.birth(base + doc));
     base += count;
   }
@@ -842,11 +840,9 @@ TEST(TermPartitionMergeTest, PartitionsUnderOccupiedBudget) {
   constexpr int32_t termCount = 18'000;
   buildWideDictionarySources(sources, schema, termCount);
 
-  std::vector<std::shared_ptr<SegmentCore>> readers;
-  std::vector<LiveDocs*> liveDocs;
+  std::vector<MergeInput> inputs;
   for (auto& segment : sources.reader->segments()) {
-    readers.push_back(segment.segmentCoreShared());
-    liveDocs.push_back(nullptr);
+    inputs.push_back({segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort});
     EXPECT_TRUE(segment.postingsReader().fieldInfo("body")->segFlags & FieldSegmentFlags::MAY_HAVE_FITTED);
   }
 
@@ -868,7 +864,7 @@ TEST(TermPartitionMergeTest, PartitionsUnderOccupiedBudget) {
   auto signalCleanup = luxir::scope_guard([]() {
     Signal::unlisten("termRangeStreamsCheckedOut");
   });
-  SegmentMerger merger(readers, liveDocs, writer, budget, 1, 1, 4, *schema, dictionaries);
+  SegmentMerger merger(inputs, writer, budget, 1, 1, 4, *schema, dictionaries);
   merger.merge();
   writer.finish();
   EXPECT_EQ(cap, budget.reservedBytes());
