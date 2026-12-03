@@ -7,6 +7,7 @@
 // verdicts into a root weight's membership mask. Masks belong to the query
 // and its validation context. See docs/design/storage.md (Query-time pruning).
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -26,6 +27,14 @@ public:
     // A preflight may compute the mask before the first root weight attempt.
     bool weightAttempted = false;
   };
+
+  enum class TermEvidence { POSSIBLE, ABSENT, PENDING };
+  using ExactEvidence = std::function_ref<TermEvidence(const Query::PlanningContext&, size_t,
+                                                       std::string_view, std::string_view)>;
+  enum class Verdict { POSSIBLE, EMPTY, PENDING };
+
+  Verdict refine(const Query& query, const Query::PlanningContext& planning, SegmentMask& mask,
+                 size_t segment, const ExactEvidence& evidence, bool checkPending);
 
 private:
   friend class CatalogSummaryView;

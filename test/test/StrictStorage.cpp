@@ -167,13 +167,19 @@ void StrictStorageCounters::sizeRequested(std::string_view name) {
   ++files[std::string(name)].sizeRequests;
 }
 
-void StrictStorageCounters::checked(std::string_view name, ReadExtent extent, bool metadata) {
+void StrictStorageCounters::observeChecks(std::function<void(std::string_view, ReadExtent, PartKind)> observe) {
+  std::lock_guard lock(mutex);
+  checkObserver = std::move(observe);
+}
+
+void StrictStorageCounters::checked(std::string_view name, ReadExtent extent, PartKind kind, bool metadata) {
   std::lock_guard lock(mutex);
   auto& file = files[std::string(name)];
   ++checks;
   ++file.checks;
   file.parts.emplace(extent.offset(), extent.length());
   if (metadata) file.metadataParts.emplace(extent.offset(), extent.length());
+  if (checkObserver) checkObserver(name, extent, kind);
 }
 
 namespace {
@@ -199,9 +205,9 @@ public:
   void sizeRequested() {
     if (!sized) counters->sizeRequested(name);
   }
-  void checked(ReadExtent extent, bool metadata) {
+  void checked(ReadExtent extent, PartKind kind, bool metadata) {
     if (counters->takeInjectedFailure()) throw FileIOException("strict: injected scope failure on " + name);
-    counters->checked(name, extent, metadata);
+    counters->checked(name, extent, kind, metadata);
   }
 
   // A part's bytes are metadata or data whoever reads them, so a cache hint
@@ -247,7 +253,7 @@ class StrictInputFile : public InputFile {
     }
     state->checkClass(extent.offset(), extent.length(), metadata);
     if (state->readsWholeFile(extent.offset(), extent.length(), extent.fileSize())) state->wholeFile();
-    state->checked(extent, metadata);
+    state->checked(extent, kind, metadata);
   }
 
 public:

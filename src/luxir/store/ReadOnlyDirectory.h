@@ -71,6 +71,9 @@ public:
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte>, PublishCondition) override {
     reject(std::string("publishFile(") + std::string(name) + ")");
   }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate->publicationRetryDelay(rounds);
+  }
 
   std::optional<Publication> readPublished(std::string_view name) override { return delegate->readPublished(name); }
 

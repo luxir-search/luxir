@@ -18,7 +18,7 @@ class SegmentSet {
   SegmentSet(const uint64_t* words, size_t segments) : words(words), segments(segments) {}
 
   template<bool Union>
-  SegmentSet combine(MemPool& pool, SegmentSet other) const {
+  SegmentSet combine(auto&& pool, SegmentSet other) const {
     if (covers(other)) return Union ? *this : other;
     if (other.covers(*this)) return Union ? other : *this;
     assert(words && other.words && segments == other.segments);
@@ -35,7 +35,7 @@ class SegmentSet {
     }
     if (every) return {};
     if (!any) return empty();
-    auto bits = pool.make_span<uint64_t>(count);
+    auto bits = pool.template make_span<uint64_t>(count);
     for (size_t i = 0; i < count; ++i) bits[i] = word(i);
     return SegmentSet(bits.data(), segments);
   }
@@ -53,13 +53,15 @@ public:
     return (words[ord / 64] & (1ULL << (ord % 64))) != 0;
   }
 
+  // The pool is anything with make_span<T>(n).
   template<typename Includes>
-  static SegmentSet select(MemPool& pool, size_t segments, Includes includes) {
+  static SegmentSet select(auto&& pool, size_t segments, Includes includes) {
     size_t count = 0;
     for (size_t i = 0; i < segments; ++i) count += includes(i);
     if (count == segments) return {};
     if (!count) return empty();
-    auto bits = pool.make_span_zeroed<uint64_t>((segments + 63) / 64);
+    auto bits = pool.template make_span<uint64_t>((segments + 63) / 64);
+    std::ranges::fill(bits, 0);
     for (size_t i = 0; i < segments; ++i) if (includes(i)) bits[i / 64] |= 1ULL << (i % 64);
     return SegmentSet(bits.data(), segments);
   }
@@ -71,8 +73,8 @@ public:
     for (size_t i = 0; i < (segments + 63) / 64; ++i) if (other.words[i] & ~words[i]) return false;
     return true;
   }
-  SegmentSet unite(MemPool& pool, SegmentSet other) const { return combine<true>(pool, other); }
-  SegmentSet intersect(MemPool& pool, SegmentSet other) const { return combine<false>(pool, other); }
+  SegmentSet unite(auto&& pool, SegmentSet other) const { return combine<true>(pool, other); }
+  SegmentSet intersect(auto&& pool, SegmentSet other) const { return combine<false>(pool, other); }
 };
 
 } // namespace luxir

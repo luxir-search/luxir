@@ -16,6 +16,11 @@
 // take-back safe. The retirement, the node count, a node's lock pointer and every state read are
 // sequentially consistent operations; the argument needs their single order.
 //
+// A synchronous ResidentRead instead increments the high five bits of each RESIDENT lane before
+// exposing bytes. The pass can retire only a raw RESIDENT lane with a zero count. A failed bind
+// subtracts its prefix, and a released read orders its byte loads before any later retirement.
+// Held counts need no scan: the reader retains the file handle until after releasing them.
+//
 // Headroom REQUEST roots instead enter a striped generation before validating the gate. Their
 // resident checks publish no records: retirement waits for both banks after the one-way switch.
 // Closed files wait for their sealed generation even before the pressure switch. CacheHeadroom.cpp

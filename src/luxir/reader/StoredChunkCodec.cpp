@@ -16,7 +16,10 @@ namespace luxir {
 
 void StoredChunkCompressor::FreeContext::operator()(ZSTD_CCtx* ctx) const { ZSTD_freeCCtx(ctx); }
 
-void StoredChunkDecompressor::FreeContext::operator()(ZSTD_DCtx* ctx) const { ZSTD_freeDCtx(ctx); }
+void StoredChunkDecompressor::FreeContext::operator()(ZSTD_DCtx* ctx) const {
+  if (memory) memory->deallocate(ctx, ZSTD_estimateDCtxSize(), alignof(std::max_align_t));
+  else ZSTD_freeDCtx(ctx);
+}
 
 void StoredCompressionDictionary::FreeDict::operator()(ZSTD_CDict* dict) const { ZSTD_freeCDict(dict); }
 
@@ -129,8 +132,19 @@ void StoredChunkDecompressor::decompress(StoredChunkFormat::Codec codec, const S
                                          const char* src, size_t srcSize, char* dst, size_t dstSize) {
   if (codec == StoredChunkFormat::ZSTD) {
     if (!zstd) {
-      zstd.reset(ZSTD_createDCtx());
-      if (!zstd) throw std::bad_alloc();
+      if (auto* memory = zstd.get_deleter().memory) {
+        // The one-shot decoder needs only the DCtx, even with a by-reference DDict.
+        size_t bytes = ZSTD_estimateDCtxSize();
+        void* workspace = memory->allocate(bytes, alignof(std::max_align_t));
+        zstd.reset(ZSTD_initStaticDCtx(workspace, bytes));
+        if (!zstd) {
+          memory->deallocate(workspace, bytes, alignof(std::max_align_t));
+          throw std::bad_alloc();
+        }
+      } else {
+        zstd.reset(ZSTD_createDCtx());
+        if (!zstd) throw std::bad_alloc();
+      }
     }
     size_t n = dictionary
         ? ZSTD_decompress_usingDDict(zstd.get(), dst, dstSize, src, srcSize, dictionary->get())

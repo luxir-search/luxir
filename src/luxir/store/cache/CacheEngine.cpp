@@ -582,6 +582,7 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   }
   file->pin.rescues = &counters.rescues;
   file->pin.nodes = &nodes;
+  if (opts.testHook) file->pin.readHook = &opts.testHook;
   file->source = std::move(source);
   ReadSource::Shape shape = file->source->shape();
   file->concurrency = std::max<uint32_t>(1, shape.concurrency);
@@ -717,7 +718,7 @@ void Engine::publish(FileImpl& file, uint32_t first, uint32_t end) noexcept {
     SpinGuard lock(stripe(file, group));
     for (uint32_t i = c; i < groupEnd; ++i) {
       std::atomic_ref<uint8_t>(file.pin.ages[i]).store(1, std::memory_order_relaxed);
-      setState(file.pin.states, i, RESIDENT);
+      moveOwnedState(file.pin.states, i, LOADING, RESIDENT);
     }
     setSummaryLocked(file, group);
     // A group lies in one block.
@@ -1462,6 +1463,7 @@ public:
       : ScopeOwner(core, engine.createLedger(role, account, {})) {
     pin = &static_cast<LedgerImpl&>(*ledger).pin;
   }
+  const NodeTable* pinNodes() const noexcept override { return pin->nodes; }
   ~RecordedScope() override {
     auto& held = static_cast<LedgerImpl&>(*ledger);
     held.engine->release(held);
@@ -1478,6 +1480,7 @@ public:
       : ScopeOwner(core, {}), engine(&engine), ticket(std::move(ticket)) { pin = nullptr; }
   ~HeadroomScope() override { if (ledger) engine->release(static_cast<LedgerImpl&>(*ledger)); }
   bool headroom() const noexcept override { return true; }
+  const NodeTable* pinNodes() const noexcept override { return engine->pinNodes(); }
   const std::shared_ptr<Ledger>& getLedger(ReadRole role, const std::shared_ptr<PinAccount>& account) override {
     if (!ready.load(std::memory_order_acquire)) {
       std::lock_guard lock(mutex);
@@ -1498,7 +1501,7 @@ public:
 };
 // Enrollment, ticket construction and its unwind state are absent from the closed-gate path.
 [[gnu::noinline]] ScopeOwner* admitHeadroom(const std::shared_ptr<CacheCore>& core, Engine& engine,
-                                         ReadRole role, const std::shared_ptr<PinAccount>& account) {
+                                           ReadRole role, const std::shared_ptr<PinAccount>& account) {
   HeadroomTicket ticket;
   if (engine.enterHeadroom(ticket)) return new HeadroomScope(core, engine, std::move(ticket));
   return new RecordedScope(core, engine, role, account);

@@ -44,7 +44,7 @@ struct DocLinesState {
   bool multiOp = false;               // request has more than one DocList op
   std::string_view currentOp;         // op of the last emitted run
   std::string_view requestId;         // echoed on the first header when set
-  bool sourceOnly = false;            // each line is the document's _source alone (?source=true)
+  bool sourceOnly = false;            // each line carries the document source (?source=true)
   bool anyHeaderEmitted = false;      // request warnings ride on the first header
   std::vector<std::string_view> headeredOps;  // ops whose first run was processed
 };
@@ -64,7 +64,7 @@ struct DocRun {
 // carry one op's batch; the final response carries every op's tail.
 //
 // With sourceOnly, a line is the document's stored source as submitted (the
-// "_source" column) instead of an object holding it, so the output pipes into
+// source field), wrapping bodies that ingest would interpret as controls.
 // /update as the original documents; a source that ingest would read as a
 // control record ({} or a lone "_name_" object) is wrapped in an inline
 // _update_. The engine has already failed the request if a hit has no source.

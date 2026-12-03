@@ -1053,3 +1053,55 @@ TEST_F(OrdColFormatTest, arrayDocumentDedupChargesReusesAndReleasesScratch) {
     EXPECT_EQ(0u, tracker.bytes());
   }
 }
+
+TEST_F(OrdColFormatTest, pointWindowsMatchWholeColumn) {
+  using Format = OrdColWriter::FormatOverride;
+  for (auto format : {Format::DIRECT, Format::PREDICTED}) {
+    OrdFormatGuard guard(format);
+    CollectionHelper helper;
+    helper.clear();
+    constexpr int32_t count = 4101;
+    std::vector<Doc> docs;
+    for (int32_t doc = 0; doc < count; ++doc) {
+      int32_t key = doc < 4096 && doc % 4 < 2 ? doc ^ 1 : doc;
+      docs.push_back(flatdoc("id", ordinalTerm(key)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    auto& postings = reader->segments().front().postingsReader();
+    const auto& id = *postings.fieldInfo("id");
+    OrdColReader whole(postings, id);
+    OrdColReader::Points points(id, count);
+    int records = 0, decoded = 0;
+    auto& core = postings.core();
+    if (points.predicted()) {
+      auto metadata = core.slice(points.metadataSlice(), PartKind::COLUMN_INDEX);
+      auto predictions = points.bindMetadata(metadata);
+      EXPECT_THROW(points.bindMetadata(metadata.first(metadata.size() - 1)), std::out_of_range);
+      for (int64_t first = 0; first < count; first += OrdColReader::BLOCK_SIZE) {
+        uint64_t block = first / OrdColReader::BLOCK_SIZE;
+        auto info = predictions.blockAt(block);
+        EXPECT_EQ(block == 1, info.bits == 0);
+        ++records;
+        for (int64_t index = first; index < std::min<int64_t>(first + OrdColReader::BLOCK_SIZE, count); ++index) {
+          auto [window, residual] = points.residualWindow(index, info);
+          auto view = window.bind(residual.bytes ? core.slice(residual, PartKind::COLUMN) : ReadView());
+          EXPECT_EQ(whole.ordAt((int32_t)index), points.predictedOrd(index, info, view.select64(index % 4096)));
+          ++decoded;
+        }
+      }
+    } else {
+      for (int64_t at = 0; at < count;) {
+        auto [window, slice] = points.directWindow(at);
+        auto view = window.bind(core.slice(slice, PartKind::COLUMN));
+        for (uint64_t index = window.first; index < window.end; ++index) {
+          EXPECT_EQ(whole.ordAt((int32_t)index), points.directOrd(index, view));
+          ++decoded;
+        }
+        at = window.end;
+      }
+    }
+    EXPECT_EQ(count, decoded);
+    EXPECT_EQ(format == Format::PREDICTED ? 2 : 0, records);
+  }
+}

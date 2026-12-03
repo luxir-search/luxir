@@ -151,7 +151,8 @@ public:
           reduction(query.reduction), multiplier(constantWhenScored(flags, multiplier)) {
       auto* childContext = Query::Context::create(&context.arena(), query.source);
       int32_t childFlags = query.childWeightMode(flags, reduction, this->multiplier);
-      child = query.child->buildWeight(*childContext, childFlags, 1.0f);
+      // Child bindings keep their own row space, but their absences can prove parent emptiness.
+      child = context.buildIndependentChild(*childContext, *query.child, childFlags);
       if (reduction.kind != RowReduction::FIXED && reduction.kind != RowReduction::SUM
           && child->isConstantScoring()) reduction.kind = RowReduction::CONSTANT;
       // Every row of the path is not a set worth materializing or caching.

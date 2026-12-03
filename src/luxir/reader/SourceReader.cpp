@@ -299,12 +299,16 @@ bool SourceReader::Fields::parse(const source::Record& record) {
   map = {};
   arena.release();
   if (!source::holdsFieldValues(record.flags)) return false;
+  bool parsed;
   if (record.flags & source::kFlagProtoMap) {
     auto bytes = std::as_bytes(std::span(record.body.data(), record.body.size()));
-    return api::decode(map, api::copyToPaddedInput(bytes, arena), arena);
+    parsed = api::decode(map, api::copyToPaddedInput(bytes, arena), arena);
+  } else {
+    // Use the same parser as ingest.
+    parsed = api::read_json(map, record.body, arena);
   }
-  // As the update path parses a document (the same reader, so the same values).
-  return api::read_json(map, record.body, arena);
+  if (!parsed) throw std::runtime_error("malformed source document");
+  return true;
 }
 
 }  // namespace luxir

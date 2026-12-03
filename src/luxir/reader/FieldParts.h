@@ -205,6 +205,7 @@ struct Stored {
   int64_t maxChunkBytes = 0;     // Largest uncompressed chunk, for sizing scratch.
   // Compression codec for chunks.
   StoredChunkFormat::Codec codec = StoredChunkFormat::Codec::LZ4;
+  bool sourceBacked = false;     // Names are followed by the source-backed field ids.
   uint32_t chunkTarget = 0;      // Uncompressed bytes at which a chunk is sealed.
   uint32_t maxDocsPerChunk = 0;  // Doc limit for one compressed chunk.
   seg_location location;         // Chunks, optional dictionary, then names.

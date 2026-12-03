@@ -663,11 +663,12 @@ public:
   uint64_t coreGen() const noexcept {
     return snapshot->core->coreGeneration;
   }
-  enum ReadFlags : uint8_t { BASE = 1, LIVE_ADVICE_PENDING = 2 };
+  enum ReadFlags : uint8_t { BASE = 1, LIVE_ADVICE_PENDING = 2, SOURCE = 4 };
   uint8_t readFlags() const noexcept {
     return snapshot->core->readFlags.load(std::memory_order_relaxed);
   }
   bool hasCachedBaseImages() const noexcept { return readFlags() & BASE; }
+  bool hasSources() const noexcept { return path().empty() && (readFlags() & SOURCE); }
   void adviseSmallLiveDocs() const noexcept;
 
   // Validate this schema's type against the field's persisted segment types

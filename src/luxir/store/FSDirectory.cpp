@@ -120,52 +120,65 @@ std::optional<Directory::Publication> FSDirectory::readPublished(std::string_vie
 
 std::optional<Directory::PublicationVersion> FSDirectory::publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) {
   auto target = filePath(name);
-  std::filesystem::create_directories(basePath_);
-  std::filesystem::create_directories(publishTemps);
-  auto temp = publishTemps / newUuid();
-  int fd = ::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-  if (fd < 0) throw FileIOException("Cannot create publication temp: " + temp.string() + ": " + strerror(errno));
-  auto cleanup = scope_guard([&] { ::close(fd); ::unlink(temp.c_str()); });
-  // The open hook exposes the fd for real I/O failure injection in tests.
-  Signal::emit("publishOpened", this, &name, &fd);
-  size_t written = 0;
-  while (written < bytes.size()) {
-    auto count = ::write(fd, bytes.data() + written,
-        std::min(bytes.size() - written, (size_t)std::numeric_limits<ssize_t>::max()));
-    if (count < 0 && errno == EINTR) continue;
-    if (count <= 0) throw FileIOException("Publication write failed: " + temp.string() + ": " + (count ? strerror(errno) : "zero write"));
-    written += (size_t)count;
-  }
-  Signal::emit("publishWritten", this, &name);
-  if (::fsync(fd) < 0) throw FileIOException("Publication fsync failed: " + temp.string() + ": " + strerror(errno));
-  std::string syncedName(name);
-  Signal::emit("fsSynced", &basePath_, &syncedName);
-  Signal::emit("publishSynced", this, &name);
-  auto version = versionOf(fd, bytes);
-  {
-    std::lock_guard local(parents->publication);
-    int directoryFd = lockDirectory();
-    if (directoryFd < 0) throw FileIOException("Publication directory was removed: " + basePath_.string());
-    auto unlock = scope_guard([&] { ::close(directoryFd); });
-    if (condition.version) {
-      auto current = readPublished(name);
-      if (!current || current->version != *condition.version) return {};
-      Signal::emit("publishMatched", this, &name);
+  enum class Stage { PREPARING, INSTALLING, SYNCING };
+  auto stage = Stage::PREPARING;
+  try {
+    std::filesystem::create_directories(basePath_);
+    std::filesystem::create_directories(publishTemps);
+    auto temp = publishTemps / newUuid();
+    int fd = ::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) throw FileIOException("Cannot create publication temp: " + temp.string() + ": " + strerror(errno));
+    auto cleanup = scope_guard([&] { ::close(fd); ::unlink(temp.c_str()); });
+    // The open hook exposes the fd for real I/O failure injection in tests.
+    Signal::emit("publishOpened", this, &name, &fd);
+    size_t written = 0;
+    while (written < bytes.size()) {
+      auto count = ::write(fd, bytes.data() + written,
+          std::min(bytes.size() - written, (size_t)std::numeric_limits<ssize_t>::max()));
+      if (count < 0 && errno == EINTR) continue;
+      if (count <= 0) throw FileIOException("Publication write failed: " + temp.string() + ": " + (count ? strerror(errno) : "zero write"));
+      written += (size_t)count;
+    }
+    Signal::emit("publishWritten", this, &name);
+    if (::fsync(fd) < 0) throw FileIOException("Publication fsync failed: " + temp.string() + ": " + strerror(errno));
+    std::string syncedName(name);
+    Signal::emit("fsSynced", &basePath_, &syncedName);
+    Signal::emit("publishSynced", this, &name);
+    auto version = versionOf(fd, bytes);
+    {
+      std::lock_guard local(parents->publication);
+      int directoryFd = lockDirectory();
+      if (directoryFd < 0) {
+        if (condition.version) return {};
+        throw FileIOException("Publication directory was removed: " + basePath_.string());
+      }
+      auto unlock = scope_guard([&] { ::close(directoryFd); });
+      if (condition.version) {
+        auto current = readPublished(name);
+        if (!current || current->version != *condition.version) return {};
+        Signal::emit("publishMatched", this, &name);
+      }
+      stage = Stage::INSTALLING;
+      if (condition.mode == PublishMode::CREATE_ONLY) {
+        if (::link(temp.c_str(), target.c_str()) < 0) {
+          if (errno == EEXIST) return {};
+          throw FileIOException("Publication link failed: " + target.string() + ": " + strerror(errno));
+        }
+      } else if (::rename(temp.c_str(), target.c_str()) < 0) {
+        throw FileIOException("Publication rename failed: " + target.string() + ": " + strerror(errno));
+      }
     }
     if (condition.mode == PublishMode::CREATE_ONLY) {
-      if (::link(temp.c_str(), target.c_str()) < 0) {
-        if (errno == EEXIST) return {};
-        throw FileIOException("Publication link failed: " + target.string() + ": " + strerror(errno));
-      }
-    } else if (::rename(temp.c_str(), target.c_str()) < 0) {
-      throw FileIOException("Publication rename failed: " + target.string() + ": " + strerror(errno));
+      if (::unlink(temp.c_str()) < 0) throw FileIOException("Publication temp removal failed: " + temp.string() + ": " + strerror(errno));
     }
+    stage = Stage::SYNCING;
+    syncDirectory();
+    return version;
+  } catch (...) {
+    if (stage == Stage::PREPARING) throw PublicationNotApplied(currentExceptionInfo(ErrorKind::INTERNAL));
+    if (stage == Stage::SYNCING) throw PublicationNotDurable(currentExceptionInfo(ErrorKind::INTERNAL));
+    throw;
   }
-  if (condition.mode == PublishMode::CREATE_ONLY) {
-    if (::unlink(temp.c_str()) < 0) throw FileIOException("Publication temp removal failed: " + temp.string() + ": " + strerror(errno));
-  }
-  syncDirectory();
-  return version;
 }
 
 Directory::PublicationVersion FSDirectory::versionOf(int fd, std::span<const std::byte> bytes) {

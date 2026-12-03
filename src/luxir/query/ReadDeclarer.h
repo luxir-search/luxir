@@ -3,22 +3,40 @@
 
 #pragma once
 
-#include "luxir/query/Query.h"
+#include "luxir/query/QueryPruning.h"
 
 #include <array>
 #include <bit>
 #include <iosfwd>
 #include <map>
+#include <memory_resource>
+#include <unordered_map>
 #include <tuple>
 
 namespace luxir {
 
 // Record wanted products in the pinned view's term cache without resolving
 // them. Norms and positions are wanted if the index can supply them.
+struct ReadConsumer {
+  const Query& query;
+  Query::PlanningContext& planning;
+  QueryPruning::Membership& membership;
+  std::pmr::vector<StreamUse> products;
+
+  ReadConsumer(const Query& query, Query::PlanningContext& planning, QueryPruning::Membership& membership,
+               std::pmr::memory_resource* memory)
+      : query(query), planning(planning), membership(membership), products(memory) {}
+};
+
+using ReadConsumers = std::pmr::unordered_map<const QueryPruning::Membership*, ReadConsumer>;
+
 class ReadDeclarer {
   bool complete = true;
   const Query::PlanningContext* rootPlanning = nullptr; // Identity of the mask's row space.
-  SegmentSet rootSegments; // An unpruned nested root replaces, rather than inherits, the outer mask.
+  const Query* rootQuery = nullptr;
+  QueryPruning::Membership* rootMembership = nullptr; // A nested root replaces the outer membership.
+  ReadConsumers consumers;
+  bool guardProducts;
 
 protected:
   virtual void record(Query::PlanningContext&, std::string_view,
@@ -26,12 +44,16 @@ protected:
   virtual bool suppresses(const Query&) const { return false; }
 
 public:
+  explicit ReadDeclarer(std::pmr::memory_resource* memory = nullptr)
+      : consumers(memory ? memory : std::pmr::get_default_resource()), guardProducts(memory != nullptr) {}
   virtual ~ReadDeclarer() = default;
+  const ReadConsumers& guardedReads() const noexcept { return consumers; }
 
   virtual void root(const Query& query, Query::PlanningContext& planning,
             int32_t flags, float multiplier = 1.0f);
   void child(const Query& query, Query::PlanningContext& planning,
              int32_t flags, float multiplier = 1.0f);
+  void independentChild(const Query& query, Query::PlanningContext& planning, int32_t flags);
   void term(Query::PlanningContext& planning, std::string_view field,
             std::string_view term, uint8_t products);
   void field(Query::PlanningContext& planning, std::string_view field,
@@ -40,8 +62,8 @@ public:
   // The op has no projection for any of its weights.
   virtual void undeclaredOwner() { complete = false; }
   bool fullyDeclared() const noexcept { return complete; }
-  bool hasSegmentRestriction(const Query::PlanningContext& planning) const noexcept {
-    return rootPlanning == &planning && !rootSegments.all();
+  bool hasCatalogRestriction(const Query::PlanningContext& planning) const noexcept {
+    return rootPlanning == &planning && rootMembership && rootMembership->mask.catalogRestricted();
   }
 };
 

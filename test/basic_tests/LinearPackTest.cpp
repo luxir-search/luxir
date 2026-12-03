@@ -114,3 +114,25 @@ TEST(LinearPackTest, streamSizeAndTailPad) {
     }
   }
 }
+
+TEST(LinearPackTest, packedWindows) {
+  constexpr uint64_t count = 139;
+  for (uint8_t bits : {0, 1, 3, 8, 13, 32, 57}) {
+    auto values = randomValues(count, bits);
+    auto data = packToBuffer(values, bits);
+    for (auto [first, end] : {std::pair{0u, 1u}, {1u, 2u}, {7u, 9u}, {137u, 139u}, {139u, 139u}}) {
+      auto window = LinearPack::window(count, first, end, bits);
+      EXPECT_EQ(first * bits / 8, window.offset);
+      EXPECT_EQ(first * bits % 8, window.firstBit);
+      uint64_t bytes = first == end ? 0 : (end * bits + 7) / 8 - window.offset;
+      EXPECT_EQ(bytes, window.bytes);
+      auto view = window.bind({data.data() + window.offset, window.bytes});
+      for (uint64_t i = first; i < end; ++i) EXPECT_EQ(values[i], view.select64(i));
+      if (bytes) { EXPECT_THROW(window.bind({}), std::out_of_range); }
+    }
+  }
+  EXPECT_THROW(LinearPack::window(8, 5, 4, 1), std::out_of_range);
+  EXPECT_THROW(LinearPack::window(8, 7, 9, 1), std::out_of_range);
+  EXPECT_THROW(LinearPack::window(UINT64_MAX, 0, 1, 2), std::out_of_range);
+  EXPECT_THROW(LinearPack::window(8, 1, 2, 58), std::out_of_range);
+}

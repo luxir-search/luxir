@@ -1536,7 +1536,6 @@ TEST_F(StoredFieldsTest, registryReopenUsesLargestLiveChunkRegionThenLowestId) {
     {
       CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
       IndexWriter iw(snapshots);
-      iw.seedDictionaries();
       pin = iw.storedDictionaries.lookup("_stored_", DICT_FORMAT);
       ASSERT_NE(nullptr, pin);
       EXPECT_EQ((tie ? a : b)->bytes(), pin->bytes());
@@ -1555,9 +1554,8 @@ TEST_F(StoredFieldsTest, registryReopenUsesLargestLiveChunkRegionThenLowestId) {
   }
 }
 
-// A writer open reads no segment data. Recovery, before the first merge, picks
-// the seed dictionary from catalog records and reads only the winner's
-// dictionary; plain adds afterwards read no old segment data.
+// A writer open picks the seed dictionary from catalog records and reads only
+// the winner's dictionary; plain adds afterwards read no old segment data.
 TEST_F(StoredFieldsTest, writerOpenReadsOnlyTheSeedDictionary) {
   auto ram = std::make_shared<RAMDir>();
   auto seed = std::make_shared<const StoredDictionary>(trainStoredDictionary());
@@ -1586,8 +1584,6 @@ TEST_F(StoredFieldsTest, writerOpenReadsOnlyTheSeedDictionary) {
   };
   CommitSnapshotRegistry snapshots(*dir);
   IndexWriter iw(snapshots);
-  EXPECT_EQ(0u, dataParts());
-  iw.seedDictionaries();
   auto pin = iw.storedDictionaries.lookup("_stored_", DICT_FORMAT);
   ASSERT_NE(nullptr, pin);
   EXPECT_EQ(seed->bytes(), pin->bytes());
@@ -1690,8 +1686,7 @@ TEST_F(StoredFieldsTest, corruptStoredNamesRejected) {
     const char* reason;
   };
   for (auto [offset, value, reason] : {Case{0, 127, "member count exceeds names bytes"},
-                                      // An empty name leaves its bytes to read as the source-backed list.
-                                      Case{1, 0, "source-backed field id out of range"}}) {
+                                      Case{1, 0, "trailing name bytes"}}) {
     SCOPED_TRACE(reason);
     RAMDir dir;
     std::vector<std::string> docs{"log line status=200 path=/api/v1/items"};
@@ -1774,6 +1769,120 @@ TEST_F(StoredFieldsTest, storedMetadataCacheSharedAndAccounted) {
 // End-to-end: a STORED TEXT field should come back in search results when
 // requested via TopDocs.fields.
 class StoredFieldsSearchTest : public luxir::LuxirTest {};
+
+TEST_F(StoredFieldsTest, repeatedStoredEntriesKeepTheirOrder) {
+  RAMDir dir;
+  Inverter inverter(dir, 1, 1, makeSchema());
+  inverter.updateVersions(1);
+  inverter.startDoc();
+  auto& stored = inverter.getOrCreateStoredFields(SpaceOrdinal::ROOT, Postings::STORED_DEFAULT_RESOURCE);
+  stored.addValue(inverter.getDoc(), "body", "first");
+  stored.addValue(inverter.getDoc(), "title", "skip");
+  stored.addValue(inverter.getDoc(), "body", "");
+  inverter.finishDoc();
+  ASSERT_TRUE(inverter.flush());
+
+  SegmentCore core(dir, 1, 1);
+  auto& postings = core.rootReader();
+  StoredFieldsReader reader(postings, *postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE));
+  std::vector<std::string> values;
+  EXPECT_TRUE(reader.readField(0, "body", [&](auto entry) { values.emplace_back(entry.front()); }));
+  EXPECT_EQ((std::vector<std::string>{"first", ""}), values);
+}
+
+TEST_F(StoredFieldsTest, rejectsWideChunkDirectoryValues) {
+  RAMDir dir;
+  PostingsWriter writer(dir, 1, 1, 3);
+  auto writeMono = [&](std::initializer_list<int64_t> values) {
+    auto out = writer.getOutputStream();
+    MonoWriter mono(writer.pool, *out);
+    for (auto value : values) mono.addInt64(value);
+    return mono.finish(writer, std::move(out));
+  };
+  field_parts::Stored stored;
+  stored.numChunks = 2;
+  stored.chunksBytes = 16;
+  stored.firstDocs = writeMono({0, (1LL << 32) + 1});
+  stored.chunkOffsets = writeMono({0, 8, 16});
+  writer.writeVersionRuns(VersionRunBuilder{});
+  ASSERT_TRUE(writer.finish());
+
+  SegmentCore core(dir, 1, 1);
+  auto first = MonoReader(core, stored.firstDocs, 2, PartKind::STORED_INDEX);
+  auto offsets = MonoReader(core, stored.chunkOffsets, 3, PartKind::STORED_INDEX);
+  StoredChunkDirectory directory(stored, 3, first, offsets, {});
+  EXPECT_THROW(directory.route(2), std::out_of_range);
+  EXPECT_THROW(directory.at(0), std::out_of_range);
+  EXPECT_THROW(directory.at(1), std::out_of_range);
+  EXPECT_THROW(directory.at(1LL << 32), std::out_of_range);
+}
+
+TEST_F(StoredFieldsTest, rejectsInvalidChunkHeaderBeforeDecode) {
+  RAMDir dir;
+  writeStoredSegment(dir, DICT_FORMAT, {}, std::vector<std::string>{"payload"});
+  SegmentCore core(dir, 1, 1);
+  auto& postings = core.rootReader();
+  const auto& field = *postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+  auto frame = core.slice(field.stored()->chunks(), PartKind::STORED);
+  for (int32_t size : {-1, 3, (int32_t)field.stored()->maxChunkBytes + 1}) {
+    memcpy(const_cast<char*>(frame.data()), &size, sizeof(size));
+    StoredFieldsReader reader(postings, field);
+    EXPECT_THROW(reader.readDoc(0, [](auto, auto) {}), std::out_of_range);
+  }
+}
+
+TEST_F(StoredFieldsSearchTest, cachedZstdWithAndWithoutDictionary) {
+  using namespace luxir::test;
+  auto trained = std::make_shared<StoredDictionary>(trainStoredDictionary());
+  ASSERT_FALSE(trained->bytes().empty());
+  CollectionHelper helper;
+  helper.collection().setSchema(dictionarySchema());
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(4);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 24; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body",
+        "log line " + std::to_string(i) + " status=200 path=/api/v1/items"));
+  }
+  ASSERT_TRUE(helper.indexAll(std::span(docs).first(8), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(publishStoredDictionary(*writer, Postings::STORED_DEFAULT_RESOURCE, DICT_FORMAT, trained));
+  ASSERT_TRUE(helper.indexAll(std::span(docs).subspan(8, 8), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll(std::span(docs).last(8), UpdateMessage::COMMIT).success);
+
+  auto run = [&](const auto& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().allQuery().fields({"id", "body"}).limit(24).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    EXPECT_OK(req);
+    std::map<std::string, std::string> values;
+    if (req->ok()) {
+      const auto& columns = req->docList()->columns;
+      auto ids = std::get<api::ColStr>(columns.at("id").kind).v;
+      auto bodies = std::get<api::ColStr>(columns.at("body").kind).v;
+      for (size_t i = 0; i < ids.size(); ++i) values.emplace(ids[i], bodies[i]);
+    }
+    return values;
+  };
+  auto check = [&] {
+    auto direct = writer->snapshots.readers.getReader();
+    auto snapshot = *writer->snapshots.snapshot();
+    snapshot.openCores.clear();
+    auto source = std::shared_ptr<Directory>(writer, &writer->dir);
+    auto counts = std::make_shared<StrictStorageCounters>(4096);
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    auto expected = run(direct);
+    EXPECT_EQ(docs.size(), expected.size());
+    EXPECT_EQ(expected, run(cached));
+    auto reads = counts->sourceReads();
+    EXPECT_EQ(expected, run(cached));
+    EXPECT_EQ(reads, counts->sourceReads());
+  };
+  check();
+  EXPECT_EQ((std::vector<bool>{false, true, true}), mergeStoredCopies(*writer));
+  check();
+}
 
 TEST_F(StoredFieldsSearchTest, bootstrapSkipsDeletedEmptyAndPaddingDocs) {
   using namespace luxir::test;

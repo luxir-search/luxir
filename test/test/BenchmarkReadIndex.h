@@ -22,11 +22,18 @@ class BenchmarkReadIndex {
   std::shared_ptr<IndexReader> view;
   uint64_t warmFetches = 0;
 public:
-  explicit BenchmarkReadIndex(IndexWriter& writer, std::string_view mode = benchmarkReadMode());
+  explicit BenchmarkReadIndex(IndexWriter& writer, std::string_view mode = benchmarkReadMode(),
+                              uint64_t chunkBytes = 64 * 1024);
   ~BenchmarkReadIndex();
   const std::shared_ptr<IndexReader>& reader() const { return view; }
   uint64_t ledgerCreations() const { return cache ? cache->engine()->stats().ledgerCreations : 0; }
-  bool stayedWarm() const { return !cache || cache->engine()->stats().fetches == warmFetches; }
+  bool stayedWarm(uint64_t excluded = 0) const {
+    return !cache || cache->engine()->stats().fetches == warmFetches + excluded;
+  }
+  std::shared_ptr<cache::RangeCache> engine() const { return cache ? cache->engine() : nullptr; }
+  void protectHot(ReadScope& scope) const {
+    for (const auto& file : files) scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+  }
 };
 
 // Use the actual request entitlement, with fresh pins for each query, also in the direct baseline.

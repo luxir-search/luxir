@@ -7,6 +7,25 @@
 
 namespace luxir {
 
+// Keep array emission out of the scalar ID loader's inlining budget.
+[[gnu::noinline]] static void loadCachedArrays(PostingsReader& postings, const DecodedFieldRecord& info,
+    std::span<RowIndex> rows, std::span<api::ArrStr> multiple, std::pmr::memory_resource& mr,
+    const char* whole, const auto& docs, auto&& readMetadata, auto&& write) {
+  if (whole) {
+    OrdColReader::getSingleValues(postings, info, docs, [&](size_t idx, int32_t, int32_t ord) {
+      auto* slot = build::allocArray(multiple[rows[idx]].v, 1, mr);
+      write(ord, *slot);
+    }, readMetadata, whole);
+  } else {
+    OrdColReader::getValues(postings, info, docs, [&](size_t idx, int32_t doc, int32_t ord, int64_t valueIdx, int64_t count) {
+      assert(doc == docs[idx] && ord > 0);
+      auto& values = multiple[rows[idx]].v;
+      if (valueIdx == 0) build::allocArray(values, count, mr);
+      write(ord, const_cast<std::string_view*>(values.data())[valueIdx]);
+    }, readMetadata);
+  }
+}
+
 template <typename Output>
 void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
     const DecodedFieldRecord* info, FieldType& fieldType, std::span<RowIndex> rows,
@@ -14,8 +33,17 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
     uint8_t* present, std::pmr::memory_resource& mr, const Output& output, RetrievalBatch& retrieval) {
   if (!info) return;
   auto& postings = reader.segments()[segDocs[rows.front()].segment()].postingsReader();
-  if (!info->ordColumn() || !info->terms() || !postings.core().isCached(info->terms()->dictionaryBlocks())) {
+  auto* column = info->ordColumn();
+  if (!column || !info->terms() ||
+      (!postings.core().isCached(info->terms()->dictionaryBlocks()) &&
+       !postings.core().isCached(column->values()))) {
     loadStrColForSegment(req, reader, info, fieldType, rows, segDocs, single, multiple, present, mr, output);
+    return;
+  }
+
+  auto source = retrieval.ordinalSource(postings, *info);
+  if (source.points) {
+    retrieval.loadOrdinalPoints(postings, *info, fieldType, rows, segDocs, single, multiple, present, mr, output);
     return;
   }
 
@@ -42,18 +70,13 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
     }
   };
   if (fieldType.multiValued()) {
-    OrdColReader::getValues(postings, *info, docs, [&](size_t idx, int32_t doc, int32_t ord, int64_t valueIdx, int64_t count) {
-      assert(doc == docs[idx] && ord > 0);
-      auto& values = multiple[rows[idx]].v;
-      if (valueIdx == 0) build::allocArray(values, count, mr);
-      write(ord, const_cast<std::string_view*>(values.data())[valueIdx]);
-    }, readMetadata);
+    loadCachedArrays(postings, *info, rows, multiple, mr, source.whole, docs, readMetadata, write);
   } else {
     OrdColReader::getSingleValues(postings, *info, docs, [&](size_t idx, int32_t doc, int32_t ord) {
       assert(doc == docs[idx] && ord > 0);
       write(ord, single[rows[idx]]);
       if (present) present[rows[idx]] = 1;
-    }, readMetadata);
+    }, readMetadata, source.whole);
   }
   retrieval.finish(dictionary);
 }

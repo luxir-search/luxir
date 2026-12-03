@@ -82,6 +82,9 @@ public:
   // each document as submitted in files of its own (the separated layout).
   // No field may name it; it is never registered in a segment.
   static constexpr std::string_view SOURCE_RESOURCE = "_source_";
+  static constexpr bool isSourceField(std::string_view name) {
+    return name == SOURCE_RESOURCE || name == "_source";
+  }
 
 
   // Create a sortable string from a number.  It's currently

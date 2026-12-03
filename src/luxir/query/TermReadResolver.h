@@ -16,6 +16,8 @@ namespace luxir {
 class ReadScope;
 class RequestMemTracker;
 class TermFactsCache;
+class ReadDeclarer;
+struct RootTermReads;
 struct CachedFieldInfo;
 struct CachedTermInfo;
 
@@ -43,6 +45,7 @@ class TermReadResolver {
   enum class BindResult { Done, NeedsBatch };
   static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
+  static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, RootTermReads& root);
   static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
 
 public:
@@ -87,7 +90,8 @@ public:
   // Pass each cache once. Distinct caches may refer to the same dictionary.
   static void resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches,
                               Checkpoint checkpoint = {nullptr, nullptr},
-                              const TermReadBatch::Demand* initiating = nullptr);
+                              const TermReadBatch::Demand* initiating = nullptr,
+                              const ReadDeclarer* projection = nullptr);
   static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
   static const Observer* setObserverForTests(const Observer* observer);
 };

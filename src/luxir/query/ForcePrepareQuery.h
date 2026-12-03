@@ -106,7 +106,7 @@ public:
   public:
     Weight(Context& context, ForcePrepareQuery& query, int32_t flags, float multiplier)
       : Query::Weight(context, query, flags) {
-      childWeight = query.child->buildWeight(context, flags, multiplier);
+      childWeight = context.buildChildWeight(query, *query.child, flags, multiplier);
       // Forces prepare; scoring behavior is otherwise the child's.
       traits |= NEEDS_PREPARE
           | (childWeight->getFlags() & (IS_CONSTANT_SCORING | CONSUMES_DOMAIN));

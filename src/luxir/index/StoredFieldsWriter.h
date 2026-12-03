@@ -44,8 +44,8 @@ namespace luxir {
 //   ...
 //   <optional compression dictionary>
 //   <[varint numFields] then numFields PackedTerms (field names keyed by
-//    segment-local stored-field id), then [varint numSourceBacked] and that
-//    many varint field ids>
+//    segment-local stored-field id). If source-backed, [varint numSourceBacked]
+//    and that many varint field ids follow.>
 //
 // A source-backed field (see markSourceBacked) is left out of a doc whose
 // _source_ record holds its value as indexed; a reader finds it there.
@@ -209,8 +209,10 @@ public:
     for (const auto& name : fieldNames) {
       chunkOutput->writePackedTerm(name);
     }
-    chunkOutput->writeVint((uint32_t)sourceBackedIds.size());
-    for (uint32_t id : sourceBackedIds) chunkOutput->writeVint(id);
+    if (!sourceBackedIds.empty()) {
+      chunkOutput->writeVint((uint32_t)sourceBackedIds.size());
+      for (uint32_t id : sourceBackedIds) chunkOutput->writeVint(id);
+    }
 
     auto namesBytes = chunkOutput.pos() - namesStart;
     auto slice = postingsWriter.finishStream(std::move(chunkOutput));
@@ -226,7 +228,7 @@ public:
     auto firstDocs = writeIndex(chunkFirstDocs, {});
     auto chunkOffsets = writeIndex(chunkFileOffsets, chunksRegionEnd);
     return field_parts::Stored{numChunks, numDirtyChunks, maxChunkBytes,
-        format_.codec, format_.chunkTarget, format_.maxDocsPerChunk, slice.location,
+        format_.codec, !sourceBackedIds.empty(), format_.chunkTarget, format_.maxDocsPerChunk, slice.location,
         chunksRegionEnd, dictionary.size(), namesBytes, firstDocs, chunkOffsets};
   }
 

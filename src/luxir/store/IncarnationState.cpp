@@ -6,6 +6,8 @@
 #include <glaze/glaze.hpp>
 #include "luxir/util/Uuid.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/log.h"
+#include <thread>
 
 namespace luxir {
 namespace {
@@ -13,39 +15,48 @@ void durable(Directory& dir) {
   std::array<std::string, 1> names{"STATE"};
   dir.sync(names);
 }
-std::optional<IncarnationState> write(Directory& dir, const IncarnationState::Value& value,
-                                     Directory::PublishCondition condition) {
+
+std::optional<IncarnationState> writeOnce(Directory& dir, IncarnationState::Value value,
+                                         const Directory::PublishCondition& condition) {
   auto bytes = glz::write_json(value).value();
+  std::optional<Directory::PublicationVersion> version;
   try {
-    if (auto version = dir.publishFile("STATE", std::as_bytes(std::span(bytes)), condition)) {
-      Signal::emit("statePublished", &dir);
-      return IncarnationState{value, *version};
-    }
+    version = dir.publishFile("STATE", std::as_bytes(std::span(bytes)), condition);
+    if (version) Signal::emit("statePublished", &dir);
   } catch (...) {
     auto failure = std::current_exception();
     auto observed = dir.readPublished("STATE");
-    if (observed && observed->bytes == bytes) {
-      durable(dir);
-      return IncarnationState{value, observed->version};
-    }
-    std::rethrow_exception(failure);
+    if (!observed || observed->bytes != bytes) std::rethrow_exception(failure);
+    durable(dir);
+    version = std::move(observed->version);
   }
-  return {};
+  if (!version) return {};
+  return IncarnationState{std::move(value), std::move(*version)};
 }
+
 void increment(uint64_t& value) {
   if (value == UINT64_MAX) throw std::runtime_error("STATE counter exhausted");
   value++;
+}
+
+IncarnationState decode(Directory::Publication publication) {
+  IncarnationState::Value value;
+  if (glz::read_json(value, publication.bytes) || !value.rev || value.owner.empty()) {
+    throw std::runtime_error("invalid incarnation STATE");
+  }
+  return {std::move(value), std::move(publication.version)};
+}
+
+std::string failureMessage(const std::exception_ptr& failure) {
+  try { std::rethrow_exception(failure); }
+  catch (...) { return currentExceptionInfo(ErrorKind::INTERNAL).message; }
 }
 }
 
 std::optional<IncarnationState> IncarnationState::read(Directory& dir) {
   auto publication = dir.readPublished("STATE");
   if (!publication) return {};
-  Value value;
-  if (glz::read_json(value, publication->bytes) || !value.rev || value.owner.empty()) {
-    throw std::runtime_error("invalid incarnation STATE");
-  }
-  return IncarnationState{std::move(value), std::move(publication->version)};
+  return decode(std::move(*publication));
 }
 
 IncarnationState IncarnationState::claim(Directory& dir) {
@@ -61,37 +72,95 @@ std::optional<IncarnationState> IncarnationState::claim(Directory& dir, const In
   increment(next.rev);
   increment(next.epoch);
   next.owner = newUuid();
-  return write(dir, next, Directory::PublishCondition::match(before.version));
+  return writeOnce(dir, std::move(next), Directory::PublishCondition::match(before.version));
 }
 
-void IncarnationState::advance(Directory& dir, std::string_view tip) {
+std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view tip) {
   auto next = value;
   increment(next.rev);
   next.tip = tip;
-  std::exception_ptr failure;
-  try {
-    if (auto applied = write(dir, next, Directory::PublishCondition::match(version))) { *this = std::move(*applied); return; }
-  } catch (...) { failure = std::current_exception(); }
-  auto observed = read(dir);
-  if (observed && observed->value.tip == tip) {
-    durable(dir);
-    // A takeover may retain our tip. It proves the commit, but the next
-    // publication must still use our old ownership and conflict.
-    if (observed->value.epoch == value.epoch && observed->value.owner == value.owner) *this = *observed;
-    return;
+  const auto bytes = glz::write_json(next).value();
+  const auto payload = std::as_bytes(std::span(bytes));
+  const auto condition = Directory::PublishCondition::match(version);
+  bool refused = false;
+  std::exception_ptr initialFailure, lastFailure;
+  std::string_view operation;
+  auto recordFailure = [&](std::string_view failedOperation) {
+    operation = failedOperation;
+    lastFailure = std::current_exception();
+    if (!initialFailure) initialFailure = lastFailure;
+  };
+  auto failClosed = [&] {
+    if (lastFailure != initialFailure) {
+      LOG_WARN("STATE swap for '{}' failed during {}: {}", next.tip, operation, failureMessage(lastFailure));
+    }
+    std::rethrow_exception(initialFailure);
+  };
+
+  for (int rounds = 0;; ++rounds) {
+    if (!refused) {
+      std::optional<Directory::PublicationVersion> applied;
+      try {
+        applied = dir.publishFile("STATE", payload, condition);
+        refused = !applied;
+      } catch (const PublicationNotApplied&) {
+        if (rounds == 0) return std::current_exception();
+        // An earlier attempt may still install the candidate.
+        recordFailure("publish STATE");
+      } catch (const PublicationNotDurable& e) {
+        if (initialFailure) LOG_WARN("STATE swap for '{}' failed during publish STATE: {}", next.tip, e.what());
+        throw;
+      } catch (...) {
+        recordFailure("publish STATE");
+      }
+      if (applied) {
+        try {
+          Signal::emit("statePublished", &dir);
+          *this = IncarnationState{std::move(next), std::move(*applied)};
+          return {};
+        } catch (...) {
+          recordFailure("notify STATE publication");
+        }
+      }
+    }
+
+    std::optional<Directory::Publication> publication;
+    bool readFailed = false;
+    try { publication = dir.readPublished("STATE"); }
+    catch (...) { recordFailure("read STATE"); readFailed = true; }
+    if (!readFailed) {
+      if (!publication) throw WriterSupersededError();
+      IncarnationState observed;
+      try { observed = decode(std::move(*publication)); }
+      catch (...) { recordFailure("decode STATE"); failClosed(); }
+
+      bool sameOwner = observed.value.epoch == next.epoch && observed.value.owner == next.owner;
+      if (observed.value.tip == next.tip) {
+        try { durable(dir); }
+        catch (...) { recordFailure("sync STATE"); failClosed(); }
+        // A takeover can retain our tip. Keep our old fence in that case.
+        if (sameOwner) *this = std::move(observed);
+        return {};
+      }
+      if (!sameOwner) throw WriterSupersededError();
+      if (refused || observed.version != *condition.version) {
+        throw std::runtime_error("STATE publication conflict within one writer epoch");
+      }
+    }
+
+    auto delay = dir.publicationRetryDelay(rounds);
+    if (!delay) failClosed();
+    LOG_WARN("STATE swap for '{}' entering recovery round {} after {} failed: {}",
+        next.tip, rounds + 1, operation, failureMessage(lastFailure));
+    if (delay->count() > 0) std::this_thread::sleep_for(*delay);
   }
-  if (!observed || observed->value.epoch != value.epoch || observed->value.owner != value.owner) {
-    throw WriterSupersededError();
-  }
-  if (failure) std::rethrow_exception(failure);
-  throw std::runtime_error("STATE publication conflict within one writer epoch");
 }
 
 void IncarnationState::create(Directory& dir) {
   // A fresh owner makes a recreated STATE byte-distinct, so a stale Match
   // cannot succeed against it even if filesystem metadata is reused.
   Value initial{1, 0, newUuid(), {}};
-  if (write(dir, initial, Directory::PublishMode::CREATE_ONLY)) return;
+  if (writeOnce(dir, std::move(initial), Directory::PublishMode::CREATE_ONLY)) return;
   if (!read(dir)) throw WriterSupersededError();
   durable(dir);
 }
@@ -104,7 +173,7 @@ void IncarnationState::install(Directory& dir, std::string_view tip) {
     if (next.tip == tip) { durable(dir); return; }
     increment(next.rev);
     next.tip = tip;
-    if (write(dir, next, Directory::PublishCondition::match(before->version))) return;
+    if (writeOnce(dir, std::move(next), Directory::PublishCondition::match(before->version))) return;
   }
 }
 }

@@ -310,6 +310,22 @@ TEST_F(SourceStoreTest, mergeReferencesFilesWorthKeeping) {
   EXPECT_EQ((std::vector<std::string>{R"({"id":"a"})", R"({"id":"b"})", R"({"id":"c"})"}), sources(helper));
 }
 
+TEST_F(SourceStoreTest, disablingSourceCanDiscardUnreadableMapWhenStoredCopiesExist) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  enableSource(helper);
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "title_t", "one"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "b", "title_t", "two"), UpdateMessage::COMMIT).success);
+  auto info = readDurableIndexInfo(iw->dir);
+  for (const auto& file : manifestFiles(*info)) {
+    if (isSourceMapFile(file.name)) iw->dir.deleteFile(file.name);
+  }
+  enableSource(helper, [](Resource& resource) { resource.enabled = false; });
+  ASSERT_TRUE(forceMerge(helper).success);
+  EXPECT_EQ(1u, helper.durableSegmentCount());
+  EXPECT_TRUE(sourceFileNames(*readDurableIndexInfo(iw->dir)).empty());
+}
+
 TEST_F(SourceStoreTest, maxFilesBoundsTheFilesASegmentReferences) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
@@ -581,7 +597,7 @@ TEST_F(SourceStoreTest, mergeTrainsADictionaryForLaterFilesAndARestartKeepsIt) {
   IndexWriter reopened(iw->snapshots);
   // Opening reads no data; the first merge recovers the dictionary.
   EXPECT_EQ(nullptr, reopened.storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format));
-  reopened.seedDictionaries();
+  reopened.recoverSourceDictionary();
   auto restored = reopened.storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format);
   ASSERT_NE(nullptr, restored);
   EXPECT_EQ(dictionary->bytes(), restored->bytes());
@@ -593,6 +609,11 @@ TEST_F(SourceStoreTest, schemaRejectsMisuse) {
     define(b);
     EXPECT_THROW(b.build(), SchemaError);
   };
+  rejects([](SchemaBuilder& b) { b.storedResource("_source_").stored_copy = false; });
+  rejects([](SchemaBuilder& b) {
+    b.storedResource("_source_");
+    b.templ("_source_").type = api::FieldDef::FieldClass::TEXT;
+  });
   rejects([](SchemaBuilder& b) { b.storedResource("_source_").layout = Resource::Layout::INLINE; });
   rejects([](SchemaBuilder& b) { b.storedResource("_stored_").layout = Resource::Layout::SEPARATED; });
   rejects([](SchemaBuilder& b) { b.storedResource("_stored_").enabled = false; });

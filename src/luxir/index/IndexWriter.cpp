@@ -265,16 +265,44 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   }
   snapshots.sweepOrphans(manifest, writerEpoch);
   storedDictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(*getSchema()));
-  // The policies the existing segments were written under: recovery (before
-  // the first merge, seedDictionaries) publishes through these tokens, so a
-  // policy change in between, which clears a dictionary, also voids them.
+  // Only manifest-live segments can seed a resource. Own the winning bytes;
+  // later retirement of its segment must not affect inverter/merge writers.
   for (const auto& [name, type] : getSchema()->fieldTypeMap) {
     auto* stored = dynamic_cast<const StoredFieldType*>(type.get());
-    if (!stored) continue;
-    if (auto token = storedDictionaries.token(name, stored->format_)) seedTokens.emplace(name, *token);
+    if (!stored || !stored->format_.dictionaryBytes) continue;
+    auto token = storedDictionaries.token(name, stored->format_);
+    if (!token) continue;
+    // The winner is chosen from catalog records alone; only its dictionary
+    // is read, so a writer over remote segments fetches one per field.
+    std::shared_ptr<SegmentCore> bestCore;
+    field_parts::Slice bestDictionary;
+    int64_t bestBytes = -1;
+    uint64_t bestSegId = 0;
+    for (const auto& [id, seg] : segInfos) {
+      auto readerCore = getSegmentCore(*seg);
+      for (const auto& space : readerCore->spaces()) {
+        auto* reader = readerCore->spaceReader(space.path);
+        const auto* field = reader->fieldInfo(name);
+        const auto* part = field ? field->stored() : nullptr;
+        if (!part || !part->dictionaryBytes) continue;
+        auto bytes = part->chunksBytes;
+        if (bytes > bestBytes || (bytes == bestBytes && id < bestSegId)) {
+          bestBytes = bytes;
+          bestSegId = id;
+          bestCore = readerCore;
+          bestDictionary = part->dictionary();
+        }
+      }
+    }
+    if (!bestCore) continue;
+    OperationReadScope reads;
+    auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
+    if (dictionary.empty()) continue;
+    storedDictionaries.publish(name, *token,
+        std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
   }
-  if (auto token = storedDictionaries.token(Postings::SOURCE_RESOURCE, getSchema()->source.dictionaryFormat())) {
-    seedTokens.emplace(std::string(Postings::SOURCE_RESOURCE), *token);
+  if (getSchema()->source.enabled) {
+    sourceSeedToken = storedDictionaries.token(Postings::SOURCE_RESOURCE, getSchema()->source.dictionaryFormat());
   }
   {
     std::lock_guard<std::mutex> lock(indexMutex);
@@ -2082,11 +2110,11 @@ std::exception_ptr IndexWriter::segmentFlushBody(Inverter& inverter) {
     segInfo->baseFiles = std::move(descriptors);
     segInfo->catalog = catalog;
     segInfo->liveFile = std::move(liveFile);
-    segInfo->sharedFiles = sharedFilesOf(segInfo->segId, segInfo->creatorEpoch, segInfo->baseFiles);
     segInfo->minVersion = inverter.minVersion;
     segInfo->maxVersion = inverter.maxVersion;
     segInfo->schema = inverter.schema->binding;
     segInfo->sourceGen = inverter.sourceGen;
+    if (segInfo->sourceGen) segInfo->sharedFiles = sharedFilesOf(segInfo->segId, segInfo->creatorEpoch, segInfo->baseFiles);
     auto& postings = inverter.getPostingsWriter();
     if (auto& range = postings.idRange) segInfo->idRange.store(std::make_shared<const IdRange>(std::move(*range)));
     segInfo->idDictionaryBlocks.store(postings.idDictionaryBlocks.value_or(0));
@@ -2412,10 +2440,23 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   // build exception later in this function) can retry durability on a later
   // commit attempt.  applyDeletes above routes liveDocs filenames through
   // seg->unsyncedFiles for exactly this reason.
+  // Shared files follow manifest references across merges. The last published
+  // inventory proves which names are durable even if the original owners
+  // have been replaced. Add each new dependency once.
+  std::shared_ptr<const CommitSnapshot> previous;
+  boost::unordered_flat_set<std::string_view> shared;
   for (auto seg : segsToKeep) {
     if (!seg->unsyncedFiles.empty()) {
       filesToSync.insert(filesToSync.end(),
                          seg->unsyncedFiles.begin(), seg->unsyncedFiles.end());
+    }
+    if (seg->sharedFiles.empty()) continue;
+    if (!previous) {
+      previous = lastSnapshot.load();
+      for (const auto& file : previous->files) shared.insert(file.name);
+    }
+    for (const auto& file : seg->sharedFiles) {
+      if (shared.insert(file.name).second) filesToSync.push_back(file.name);
     }
   }
 
@@ -3169,17 +3210,19 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       if (ownedSegments.contains(segment.seg_id)) for (const auto& file : segment.files) retainedFiles.emplace(file.name);
     }
   }
+  const auto tip = Manifest::tip(info.index_gen, info.writer_epoch);
   manifestNames.push_back(Manifest::name(info.index_gen, info.writer_epoch));
   auto failure = std::make_shared<const std::string>("snapshot publication failed");
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
-  bool durable = false;
-  bool stateAttempted = false;
+  bool retainCandidate = false;
   bool policySpecChanged = false;
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
-    stateAttempted = true;
-    writerState.advance(dir, Manifest::tip(info.index_gen, info.writer_epoch));
-    durable = true;
+    retainCandidate = true;
+    if (auto cause = writerState.advance(dir, tip)) {
+      retainCandidate = false;
+      std::rethrow_exception(cause);
+    }
     Signal::emit("manifestDurable", this);
     {
       std::lock_guard lock(indexMutex);
@@ -3223,7 +3266,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
     lastSnapshot.store(snapshot);
     snapshots.publish(snapshot);
   } catch (...) {
-    if (durable || stateAttempted) {
+    if (retainCandidate) {
       try { throw; } catch (const WriterSupersededError&) {
         failure = std::move(superseded);
         try { if (onSuperseded) onSuperseded(); } catch (...) {}
@@ -3238,7 +3281,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       try {
         std::array<std::string, 1> names{Manifest::name(info.index_gen, info.writer_epoch)};
         auto state = IncarnationState::read(dir);
-        if (state && state->value.tip != Manifest::tip(info.index_gen, info.writer_epoch)) dir.deleteDurably(names);
+        if (state && state->value.tip != tip) dir.deleteDurably(names);
       } catch (const std::exception& e) {
         LOG_WARN("Failed snapshot cleanup: {}", e.what());
       } catch (...) {
@@ -3352,101 +3395,31 @@ bool IndexWriter::finishMergeTail(bool publishOnDrain, MergeSourceSet stalledSou
 // So we don't delete segments that the commit code is about to use, the commit code marks
 // those segments.
 // We also mark segments that are going to be merged, so the commit code knows about them.
-// Dictionaries trained before a restart, recovered once, before the first
-// merge plans its work (a merge that found none would train a new one). Startup
-// does not do it so that opening a writer reads no segment data. The candidates
-// are the writer's own segments, read through its segment cores (a writer does
-// not open the published reader); the winning bytes are owned, so retiring a
-// segment later cannot affect writers. Flushes before the first merge compress
-// without a dictionary.
-void IndexWriter::seedDictionaries() {
-  // A failure leaves the flag unset, so the next merge tries again; this one
-  // proceeds without the old dictionaries.
-  try {
-    std::call_once(dictionariesSeeded, [this] { seedDictionariesOnce(); });
-  } catch (const std::exception& e) {
-    LOG_WARN("stored dictionaries could not be recovered yet: {}", e.what());
-  }
-}
-
-void IndexWriter::seedDictionariesOnce() {
-  auto schema = getSchema();
-  std::vector<std::string_view> fields;
-  for (const auto& [name, type] : schema->fieldTypeMap) {
-    auto* stored = dynamic_cast<const StoredFieldType*>(type.get());
-    if (stored && stored->format_.dictionaryBytes && seedTokens.contains(name)) fields.push_back(name);
-  }
-  bool seedSource = seedTokens.contains(Postings::SOURCE_RESOURCE);
-  if (fields.empty() && !seedSource) return;
-
-  // The segment records are copied under the lock; cores not open yet are
-  // opened outside it.
-  struct Candidate {
-    uint64_t segId = 0;
-    uint64_t creatorEpoch = 0;
-    std::shared_ptr<SegmentCore> core;
-    std::optional<SegmentCore::Source> source;
-  };
-  std::vector<Candidate> candidates;
-  std::vector<FileDescriptor> sourceFiles;
-  {
-    const std::lock_guard<std::mutex> lock(indexMutex);
-    for (const auto& [id, seg] : segInfos) {
-      if (seedSource && seg->sourceGen != 0) {
+// Recover the previous source dictionary before training a new one. Retain the
+// opening policy token so a later schema change voids this recovery.
+void IndexWriter::recoverSourceDictionary() {
+  if (!sourceSeedToken) return;
+  std::call_once(sourceDictionaryRecovered, [this] {
+    std::vector<FileDescriptor> files;
+    {
+      const std::lock_guard<std::mutex> lock(indexMutex);
+      for (const auto& [id, seg] : segInfos) {
+        if (seg->sourceGen == 0) continue;
         for (const auto& file : seg->baseFiles) {
-          if (isSourceDataFile(file.name) && !std::ranges::contains(sourceFiles, file.name, &FileDescriptor::name)) {
-            sourceFiles.push_back(file);
+          if (isSourceDataFile(file.name) && !std::ranges::contains(files, file.name, &FileDescriptor::name)) {
+            files.push_back(file);
           }
         }
       }
-      if (fields.empty()) continue;
-      auto& candidate = candidates.emplace_back(Candidate{seg->segId, seg->creatorEpoch, seg->sharedSegmentCore.load(), {}});
-      if (!candidate.core) {
-        candidate.source = SegmentCore::source(seg->segId, seg->creatorEpoch, seg->catalog, seg->maxDoc, seg->baseFiles);
-      }
     }
-  }
-  for (auto& candidate : candidates) {
-    if (!candidate.core) candidate.core = SegmentCore::create(dir, candidate.segId, candidate.creatorEpoch, *candidate.source);
-  }
-
-  for (auto name : fields) {
-    // The winner is chosen from catalog records alone; only its dictionary
-    // is read, so a writer over remote segments fetches one per field.
-    SegmentCore* bestCore = nullptr;
-    field_parts::Slice bestDictionary;
-    int64_t bestBytes = -1;
-    uint64_t bestSegId = 0;
-    for (const auto& candidate : candidates) {
-      for (const auto& space : candidate.core->spaces()) {
-        const auto* field = candidate.core->spaceReader(space.path)->fieldInfo(name);
-        const auto* part = field ? field->stored() : nullptr;
-        if (!part || !part->dictionaryBytes) continue;
-        auto bytes = part->chunksBytes;
-        if (bytes > bestBytes || (bytes == bestBytes && candidate.segId < bestSegId)) {
-          bestBytes = bytes;
-          bestSegId = candidate.segId;
-          bestCore = candidate.core.get();
-          bestDictionary = part->dictionary();
-        }
-      }
-    }
-    if (!bestCore) continue;
-    OperationReadScope reads;
-    auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
-    if (dictionary.empty()) continue;
-    storedDictionaries.publish(name, seedTokens.find(name)->second,
-        std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
-  }
-  if (seedSource) seedSourceDictionary(std::move(sourceFiles));
+    seedSourceDictionary(std::move(files));
+  });
 }
 
 // The source store's dictionary: the latest one in the largest source file
 // the segments list carrying one (a file holds the dictionary its blocks were
 // last compressed with).
 void IndexWriter::seedSourceDictionary(std::vector<FileDescriptor> files) {
-  auto token = seedTokens.find(Postings::SOURCE_RESOURCE);
-  if (token == seedTokens.end()) return;
   std::ranges::sort(files, [](const FileDescriptor& a, const FileDescriptor& b) {
     return a.size != b.size ? a.size > b.size : a.name < b.name;
   });
@@ -3463,7 +3436,7 @@ void IndexWriter::seedSourceDictionary(std::vector<FileDescriptor> files) {
         source = source::FileReader::open(std::string_view(view.data(), view.size()));
       }
       if (!source || source->dictionaries().empty()) continue;
-      storedDictionaries.publish(Postings::SOURCE_RESOURCE, token->second,
+      storedDictionaries.publish(Postings::SOURCE_RESOURCE, *sourceSeedToken,
                                  std::make_shared<const StoredDictionary>(source->dictionaries().back().second));
       return;
     } catch (const std::exception& e) {
@@ -3480,10 +3453,6 @@ void IndexWriter::seedSourceDictionary(std::vector<FileDescriptor> files) {
 void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
                                    SourceDocMap docMap,
                                    const Schema& schema, SegInfo& out, std::string& relocatedFile) {
-  // No input keeps sources: nothing to carry and nothing to spend. With the
-  // store turned off the inputs' maps are left behind, which lets their files go.
-  if (std::ranges::none_of(segs, [](const SegInfo* seg) { return seg->sourceGen != 0; })) return;
-  if (!schema.source.enabled) return;
   std::vector<SourceMap> maps(segs.size());
   std::vector<const SourceMap*> inputs(segs.size(), nullptr);
   for (size_t i = 0; i < segs.size(); i++) {
@@ -3494,6 +3463,7 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
                                                                   segs[i]->sourceGen), segs[i]->maxDoc);
     inputs[i] = &maps[i];
   }
+  recoverSourceDictionary();
   // The first merge holding enough source trains the store's dictionary; it
   // compresses what this merge relocates and every later flush.
   auto format = schema.source.dictionaryFormat();
@@ -3526,7 +3496,6 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
   for (const auto& ref : merged.map.files) {
     if (merged.written && ref.name == merged.written->name) {
       out.baseFiles.push_back(*merged.written);
-      out.unsyncedFiles.push_back(ref.name);
       continue;
     }
     bool found = false;
@@ -3534,14 +3503,6 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
       auto file = std::ranges::find(seg->sharedFiles, ref.name, &FileDescriptor::name);
       if (file == seg->sharedFiles.end()) continue;
       out.baseFiles.push_back(*file);
-      // A source file of a segment that has not committed yet is not durable; syncing
-      // one that is costs a call, and the inputs' sync lists are not safe to read here.
-      // A missing file stays referenced (its docs are lost already) but cannot be
-      // synced, and must not fail every later commit.
-      bool missing = std::ranges::contains(merged.unreadable, ref.name) && [&] {
-        try { return !dir.openFile(ref.name); } catch (const std::exception&) { return true; }
-      }();
-      if (!missing) out.unsyncedFiles.push_back(ref.name);
       found = true;
       break;
     }
@@ -3555,7 +3516,6 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
 }
 
 bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
-  seedDictionaries();
   // Started once there are sources to merge (or on a failure), so a pass that
   // finds nothing to merge does not count as a merge.
   std::optional<MetricWork> metric;
@@ -3833,23 +3793,16 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       SegmentMerger merger(sourceCores, liveDocsPtrs, pwriter, *indexRamBudget,
                            termPartitionMinBytes, termPartitionMinRangeBytes,
                            termPartitionMaxRanges, *mergeSchema, storedDictionaries);
-      if (!mergeSchema->source.enabled) {
-        // The store is off, so this merge drops the inputs' sources: the
-        // stored-field values they hold move into stored fields first.
-        // Unreadable must not mean garbage: a map that does not load fails the
-        // merge, which is retried.
-        std::vector<std::shared_ptr<SourceReader>> sources(segs.size());
-        bool any = false;
-        for (size_t i = 0; i < segs.size(); i++) {
-          if (segs[i]->sourceGen == 0) continue;
-          sources[i] = std::make_shared<SourceReader>(
-              dir, Postings::getSourceMapFileName(Postings::segmentKey(segs[i]->segId, segs[i]->creatorEpoch),
-                                                  segs[i]->sourceGen),
-              segs[i]->maxDoc, segs[i]->baseFiles);
-          if (!sources[i]->mapLoaded()) throw std::runtime_error("source map " + sources[i]->name() + " is unreadable");
-          any = true;
-        }
-        if (any) merger.droppedSources = std::move(sources);
+      bool hasSources = std::ranges::any_of(segs, [](const SegInfo* seg) { return seg->sourceGen != 0; });
+      if (hasSources && !mergeSchema->source.enabled) {
+        // Open a discarded source only if a stored resource needs its values.
+        merger.openDroppedSource = [&](size_t i) -> std::unique_ptr<SourceReader> {
+          const auto& seg = *segs[i];
+          if (!seg.sourceGen) return {};
+          return std::make_unique<SourceReader>(dir,
+              Postings::getSourceMapFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), seg.sourceGen),
+              seg.maxDoc, seg.baseFiles);
+        };
       }
       merger.merge();
 
@@ -3871,13 +3824,15 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       if (pwriter.idRange) newSegInfo->idRange.store(std::make_shared<const IdRange>(std::move(*pwriter.idRange)));
       if (pwriter.idDictionaryBlocks) newSegInfo->idDictionaryBlocks.store(*pwriter.idDictionaryBlocks);
 
-      phase = "merge_source";
-      std::vector<SourceDocMapping> sourceDocMaps(segs.size());
-      for (size_t i = 0; i < segs.size(); i++) {
-        auto [remap, base] = merger.docMapping(i);
-        sourceDocMaps[i] = {remap, base};
+      if (hasSources && mergeSchema->source.enabled) {
+        phase = "merge_source";
+        std::vector<SourceDocMapping> sourceDocMaps(segs.size());
+        for (size_t i = 0; i < segs.size(); i++) {
+          auto [remap, base] = merger.docMapping(i);
+          sourceDocMaps[i] = {remap, base};
+        }
+        mergeSourceFiles(segs, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
       }
-      mergeSourceFiles(segs, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
       auto diffGuard = indexRamBudget->forceAcquire(0);
       std::unique_ptr<screaming::RAMFixedBitSet> outputLiveBits;
       boost::unordered_flat_set<std::string> attemptedOverlays, matchedSelectors;

@@ -994,10 +994,11 @@ public:
     const auto* plan = view.planning.findLogicalPlan<CompiledBoolean>(*this);
     if (!plan || !plan->validated) return MatchState::UNKNOWN;
     if (plan->singleChild) return plan->singleChild->mayMatch(view);
-    for (auto clauses : {plan->mandatory, plan->filter}) {
-      for (Query* clause : clauses) {
-        if (clause->mayMatch(view) == MatchState::EMPTY) return MatchState::EMPTY;
-      }
+    for (Query* clause : plan->mandatory) {
+      if (clause->mayMatch(view) == MatchState::EMPTY) return MatchState::EMPTY;
+    }
+    for (Query* clause : plan->filter) {
+      if (view.childProvenEmpty(*clause) || clause->mayMatch(view) == MatchState::EMPTY) return MatchState::EMPTY;
     }
     if (plan->optional.empty()) return MatchState::UNKNOWN;
     int needed = plan->minShouldMatch;
@@ -1212,6 +1213,8 @@ public:
                               float multiplier = 1.0f) override;
 
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
+
+  static void finishExclusionRouting(ExclusionRouting& routing);
 
   // A scored disjunction with its own logical owner. Preserve the original
   // clauses, including duplicates, rather than normalizing a BooleanQuery.

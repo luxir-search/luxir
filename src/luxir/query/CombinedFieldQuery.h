@@ -512,7 +512,7 @@ public:
         const auto& term = query.terms[i];
         auto* fieldInfo = fieldInfos[term.field];
         termInfos[i] = fieldInfo == nullptr ? nullptr
-            : context.getCachedTerminfo(*fieldInfo, term.text, TERM_STATS | TERM_DOCS);
+            : context.getDeferredTermInfo(query, *fieldInfo, term.text, TERM_STATS | TERM_DOCS);
         if (termInfos[i] != nullptr) {
           anyTerm = true;
           const auto& stats = termInfos[i]->termStats;
@@ -531,7 +531,7 @@ public:
             multiplier, similarity.k1, similarity.b, idf, avgdl, hasNorms);
       }
       if (simScorer != nullptr && hasNorms) {
-        for (auto* field : fieldInfos) if (field) context.bindFieldNorms(*field);
+        for (auto* field : fieldInfos) if (field) context.bindDeferredFieldNorms(query, *field);
         useNormTables(context);
       }
     }

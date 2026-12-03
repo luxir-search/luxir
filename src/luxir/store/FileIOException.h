@@ -30,4 +30,17 @@ public:
       : FileIOException(ErrorKind::RESOURCE_EXHAUSTED, "storage_memory_limit", "RAM storage memory limit exceeded") {}
 };
 
+// Publication outcome and client error classification are independent.
+class PublicationNotApplied : public FileIOException {
+public:
+  explicit PublicationNotApplied(ErrorInfo cause)
+      : FileIOException(cause.kind, std::move(cause.code), cause.message) {}
+};
+
+class PublicationNotDurable : public FileIOException {
+public:
+  explicit PublicationNotDurable(ErrorInfo cause)
+      : FileIOException(cause.kind, std::move(cause.code), cause.message) {}
+};
+
 }

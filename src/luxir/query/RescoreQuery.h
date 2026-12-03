@@ -541,7 +541,7 @@ public:
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0),
         needsChildScore(query.childNeedsScore(flags)) {
       if (scored) fieldInfos = program->resolveFields(context.pool, context.topReader);
-      childWeight = query.child->buildWeight(context, childFlags(flags, needsChildScore), 1.0f);
+      childWeight = context.buildChildWeight(query, *query.child, childFlags(flags, needsChildScore), 1.0f);
       traits = childWeight->getFlags() & ~IS_CONSTANT_SCORING;
       if (!scored || query.constantOutput.has_value()) {
         traits |= IS_CONSTANT_SCORING;

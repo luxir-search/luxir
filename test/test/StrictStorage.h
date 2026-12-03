@@ -34,6 +34,7 @@ private:
   std::shared_ptr<StrictReadObserver> observer;
   mutable std::mutex mutex;
   std::map<std::string, FileStats, std::less<>> files;
+  std::function<void(std::string_view, ReadExtent, PartKind)> checkObserver;
   uint64_t checks = 0;
   std::atomic<uint64_t> injectedFailures{0};
 
@@ -51,6 +52,7 @@ public:
   uint64_t discardUnpinned(); // Reference churn or a forced production eviction pass; returns bytes discarded.
   void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);
   void observeAdvice(std::function<void(std::span<const cache::CacheRead>)> observe);
+  void observeChecks(std::function<void(std::string_view, ReadExtent, PartKind)> observe);
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
   uint64_t totalChecks() const;
@@ -67,7 +69,7 @@ public:
 
   void wholeFile(std::string_view name);
   void sizeRequested(std::string_view name);
-  void checked(std::string_view name, ReadExtent extent, bool metadata);
+  void checked(std::string_view name, ReadExtent extent, PartKind kind, bool metadata);
 };
 
 class StrictDirectory : public DelegatingDirectory {

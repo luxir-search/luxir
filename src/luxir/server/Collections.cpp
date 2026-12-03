@@ -842,8 +842,12 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   auto snapshot = shard->snapshots->snapshot();
   if (!snapshot || snapshot->id.incarnation != entry->id) throw CollectionUnavailableError("loaded incarnation is no longer selected");
   std::exception_ptr commitFailure;
-  try { shard->iw->commit(); }
-  catch (...) { commitFailure = std::current_exception(); }
+  if (auto failure = shard->iw->getFailureReason()) {
+    LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
+  } else {
+    try { shard->iw->commit(); }
+    catch (...) { commitFailure = std::current_exception(); }
+  }
   try { shard->iw->close(); }
   catch (...) { if (!commitFailure) commitFailure = std::current_exception(); }
 

@@ -97,6 +97,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
     explicit ReadPins(uint64_t limit) : limit(limit) {}
     ~ReadPins() override { assert(bytes() == 0); }
     bool hasLimit() const { return limit != 0; }
+    bool allowsResidentRead() const noexcept override { return !hasLimit(); }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {
       auto current = retained.load(std::memory_order_acquire);
@@ -218,12 +219,17 @@ public:
   // is the engine seam that replaced the force_prepare wire arm (debug
   // machinery does not belong on the public API); nothing wire-facing sets it.
   bool testForcePrepare = false;
+  bool testForceOrdinalPoints = false; // Exercise point costs with all inputs resident.
 
   SearchRequest(SearchEngine& engine, const ReqProto& proto,
                 google::protobuf::Arena& arena,
                 std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now());
 
   virtual ~SearchRequest();
+
+  ReadScope makeReadScope() {
+    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins));
+  }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }
