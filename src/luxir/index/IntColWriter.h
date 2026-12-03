@@ -51,6 +51,8 @@ public:
     writer.addInt64(val);
   }
 
+  void copyBlock(const IntColReader& source, int64_t block) { writer.copyBlock(source, block); }
+
   [[nodiscard]] WrittenNumberColumn finish(PostingsWriter& postings, OutputStreamPtr&& out) {
     return placeColumn(postings, std::move(out), finish());
   }
@@ -82,6 +84,14 @@ public:
 
   void addInt64(int64_t val) {
     writer.addInt64(val);
+  }
+
+  size_t ramBytes() const { return writer.monoRamBytes(); }
+
+  static size_t workspaceBytes(int64_t count) {
+    size_t blocks = (count + NumColumnFormat::BLOCK_SIZE - 1) / NumColumnFormat::BLOCK_SIZE;
+    // Values and quotients for one block, plus old and new headers at vector growth.
+    return 2 * NumColumnFormat::BLOCK_SIZE * sizeof(int64_t) + 3 * blocks * sizeof(NumBlockInfo);
   }
 
   [[nodiscard]] field_parts::Slice finish(PostingsWriter& postings, OutputStreamPtr&& out) {

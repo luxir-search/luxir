@@ -33,10 +33,11 @@ Inverter::Inverter(Directory& dir, uint64_t segId, uint64_t creatorEpoch, std::s
     : ramGuard(ramBudget == nullptr ? IndexRamBudget::Guard() : IndexRamBudget::Guard(*ramBudget, 0)),
       postingsWriter(dir, segId, creatorEpoch), schema(std::move(schema)),
       storedDictionaryProvider(std::move(dictionaryProvider)) {
-  postingsWriter.setStagedRamAccounting([this](int64_t delta) noexcept {
+  postingsWriter.setOutputAccounting([this](int64_t delta, bool) noexcept {
     [[maybe_unused]] int64_t previous = stagedRamBytes.fetch_add(delta, std::memory_order_relaxed);
     assert(previous + delta >= 0);
     if (ramGuard) ramGuard.adjustSize(delta);
+    return true;
   });
 }
 

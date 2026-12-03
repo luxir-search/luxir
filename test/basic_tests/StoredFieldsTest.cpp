@@ -785,8 +785,8 @@ TEST_F(StoredFieldsTest, zstdRoundTripHonorsChunkLimits) {
 }
 
 static std::vector<int64_t> chunkFirstDocs(StoredFieldsReader& r) {
-  std::vector<int64_t> firstDocs, offsets;
-  r.readChunkDirectory(firstDocs, offsets);
+  std::vector<int64_t> firstDocs;
+  r.visitChunkDirectory([&](int64_t first, int64_t) { firstDocs.push_back(first); });
   return firstDocs;
 }
 
@@ -1051,6 +1051,66 @@ static void writeStoredSegment(RAMDir& dir, const StoredChunkFormat& format,
   }
   postings.writeVersionRuns(VersionRunBuilder{});
   postings.finish();
+}
+
+TEST_F(StoredFieldsTest, singletonChunkDirectoriesStreamThroughFinish) {
+  constexpr int count = 65536;
+  std::vector<std::string> values(count, "x");
+  values.back() = "last";
+  RAMDir dir;
+  size_t retained = 0;
+  Signal::listen("storedDirectoryFinished", [&](void* n, void* bytes, void*) -> void* {
+    if (*(int*)n == count) retained = *(size_t*)bytes;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("storedDirectoryFinished"); });
+  StoredChunkFormat format;
+  format.maxDocsPerChunk = 1;
+  writeStoredSegment(dir, format, {}, values);
+  RecordProperty("directory_bytes_at_finish", std::to_string(retained));
+  EXPECT_LE(retained, StoredFieldsWriter::directoryWorkspaceBytes(count));
+  EXPECT_GT(retained, 0u);
+  EXPECT_LT(retained, 140u << 10);
+  SegmentCore core(dir, 1, 1);
+  auto stored = defaultStored(core.rootReader());
+  ASSERT_EQ(count, stored->numChunks());
+  EXPECT_EQ("last", readStored(*stored, count - 1).flat().front().second);
+}
+
+TEST_F(StoredFieldsTest, forwardReadsCarrySkewedChunkBoundaries) {
+  constexpr int large = 2048;
+  std::vector<std::string> docs(large + 4096, "small");
+  std::fill_n(docs.begin(), large, std::string(2048, 'x'));
+  RAMDir dir;
+  StoredChunkFormat format;
+  format.chunkTarget = 1024;
+  writeStoredSegment(dir, format, {}, docs);
+  SegmentCore core(dir, 1, 1);
+  auto stored = defaultStored(core.rootReader());
+  int probes = 0, decodes = 0;
+  auto* descriptor = core.rootReader().fieldInfo(Postings::STORED_DEFAULT_RESOURCE)->stored();
+  Signal::listen("storedDirectoryProbe", [&](void* directory, void*, void*) -> void* {
+    probes += directory == descriptor;
+    return nullptr;
+  });
+  Signal::listen("storedChunkDecoded", [&](void* source, void*, void*) -> void* {
+    decodes += source == &core;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("storedDirectoryProbe"); Signal::unlisten("storedChunkDecoded"); });
+  auto check = [&](int doc) {
+    ASSERT_TRUE(stored->readField(doc, "body", [&](auto values) { EXPECT_EQ(docs[doc], values.front()); }));
+  };
+  for (int i = 0; i < (int)docs.size(); ++i) check(i);
+  EXPECT_EQ(stored->numChunks(), decodes);
+  RecordProperty("forward_probes", probes);
+  RecordProperty("forward_decodes", decodes);
+  EXPECT_EQ(stored->numChunks() - 1, probes);
+  probes = 0;
+  check(1);
+  check(large);
+  RecordProperty("jump_probes", probes);
+  EXPECT_LE(probes, 32);
 }
 
 // Authored definitions survive reopen; hand-filled fieldTypeMap fixtures do not.
@@ -1625,8 +1685,8 @@ TEST_F(StoredFieldsTest, pinnedDictionaryRoundTrip) {
         EXPECT_EQ((std::vector<std::pair<std::string, std::string>>{{"body", docs[doc]}}),
                   readStored(*stored, (int32_t)doc).flat());
       }
-      std::vector<int64_t> firstDocs, offsets;
-      stored->readChunkDirectory(firstDocs, offsets);
+      std::vector<int64_t> offsets;
+      stored->visitChunkDirectory([&](int64_t, int64_t offset) { offsets.push_back(offset); });
       offsets.push_back(stored->chunkRegionBytes());
       for (size_t chunk = 0; chunk + 1 < offsets.size(); chunk++) {
         const char* frame = stored->chunkRegionPtr() + offsets[chunk] + sizeof(int32_t);
@@ -1677,6 +1737,70 @@ TEST_F(StoredFieldsTest, emptyDictionarySourcesCopyAcrossPolicyChanges) {
   auto stored = defaultStored(reader->segments()[0].postingsReader());
   EXPECT_TRUE(stored->dictionary().empty());
   expectBodies(*stored, 16);
+}
+
+TEST_F(StoredFieldsTest, storedChunkDirectoryMustStartAtDocZero) {
+  RAMDir dir;
+  const std::array<std::string, 1> docs{"body"};
+  writeStoredSegment(dir, DICT_FORMAT, {}, docs);
+  SegmentCore core(dir, 1, 1);
+  auto& postings = core.rootReader();
+  auto& field = *postings.fieldInfo("_stored_");
+  auto slice = field.stored()->firstDocs;
+  auto split = field_parts::monotonicBlocksBytes(slice, 1);
+  ASSERT_TRUE(split);
+  auto bytes = core.slice(slice, PartKind::STORED_INDEX);
+  uint64_t one = 1;
+  memcpy(const_cast<char*>(bytes.data()) + *split + offsetof(NumBlockInfo, baseBits), &one, sizeof(one));
+  for (auto access : {StoredFieldsReader::Access::DECOMPRESS, StoredFieldsReader::Access::COPY_CHUNKS}) {
+    EXPECT_THROW((StoredFieldsReader(postings, field, access)), SegmentCorruptError);
+  }
+}
+
+TEST_F(StoredFieldsTest, malformedStoredByteRangesCannotSwap) {
+  constexpr int boundary = MonoReader::BLOCK_SIZE;
+  for (bool missingFrame : {false, true}) {
+    SCOPED_TRACE(missingFrame);
+    RAMDir dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    StoredChunkFormat format;
+    format.maxDocsPerChunk = 1;
+    IndexWriter iw(snapshots, withStoredFormat(format));
+    auto& inv = iw.obtainInverter();
+    for (int i = 0; i <= boundary; ++i) addBodyDoc(inv, 1);
+    inv.deleteDoc(boundary);
+    iw.releaseInverter(inv, true);
+    iw.commit();
+    auto before = snapshots.readers.getReader();
+    auto& postings = before->segments().front().postingsReader();
+    auto reader = defaultStored(postings);
+    ASSERT_EQ(boundary + 1, reader->numChunks());
+    auto slice = postings.fieldInfo("_stored_")->stored()->chunkOffsets;
+    auto split = field_parts::monotonicBlocksBytes(slice, boundary + 2);
+    ASSERT_TRUE(split);
+    auto bytes = postings.core().slice(slice, PartKind::STORED_INDEX);
+    auto* headers = (NumBlockInfo*)(const_cast<char*>(bytes.data()) + *split);
+    if (missingFrame) {
+      // The last two entries share a block. Keep the final byte length
+      // intact, but end the copied prefix with two identical offsets.
+      auto previous = reader->chunkByteBoundary(boundary - 1);
+      auto final = reader->chunkRegionBytes();
+      auto& last = headers[1];
+      last.setPayload(0, 0);
+      last.baseBits = previous;
+      last.scaledSlope = (final - previous) << NumColumnFormat::SLOPE_SHIFT;
+      ASSERT_EQ(previous, reader->chunkByteBoundary(boundary));
+      ASSERT_EQ(final, reader->chunkByteBoundary(boundary + 1));
+    } else {
+      ++headers[0].baseBits;
+      ASSERT_EQ(1, reader->chunkByteBoundary(0));
+    }
+    iw.mergeSegments();
+    IndexReader reopened(dir);
+    ASSERT_EQ(1u, reopened.segments().size());
+    EXPECT_EQ(before->segments().front().segInfo.seg_id, reopened.segments().front().segInfo.seg_id);
+    EXPECT_EQ(boundary + 1, reopened.segments().front().postingsReader().maxDoc());
+  }
 }
 
 TEST_F(StoredFieldsTest, corruptStoredNamesRejected) {
@@ -1905,8 +2029,7 @@ TEST_F(StoredFieldsSearchTest, bootstrapSkipsDeletedEmptyAndPaddingDocs) {
   EXPECT_EQ(std::string::npos, probe.sample.find("DELETED_MARKER"));
 }
 
-// A segment with deletions cannot be chunk-copied (doc ids compact); the merge
-// re-adds its live docs and the deleted doc's values must not survive.
+// A chunk containing a deletion is repacked from its surviving documents.
 TEST_F(StoredFieldsSearchTest, mergeWithDeletesDropsDeletedStored) {
   using namespace luxir::test;
   CollectionHelper ch;
