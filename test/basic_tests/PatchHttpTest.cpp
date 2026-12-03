@@ -141,11 +141,12 @@ TEST_F(PatchHttpTest, rejectsWhatCannotResolve) {
   auto res = request("/collections/p_nosource/_update", R"({"patches":[{"id":"a","upsert":true}]})");
   EXPECT_TRUE(has(res.body(), "_source_")) << res.body();
   create("p_reject");
-  for (const char* body : {R"({"patches":[{"id":"a","ops":[{"op":"set","path":"id","value":"b"}]}]})",
+  for (const std::string& body : std::vector<std::string>{R"({"patches":[{"id":"a","ops":[{"op":"set","path":"id","value":"b"}]}]})",
                            R"({"patches":[{"id":"a","ops":[{"op":"set","path":"_version_","value":1}]}]})",
                            R"({"patches":[{"id":"a"}],"docs":[{"id":"a"}]})",
                            R"({"patches":[{"id":"a"}],"delete_ids":["a"]})",
-                           R"({"patches":[{"id":"a"}],"all_or_none":true})"}) {
+                           R"({"patches":[{"id":"a"}],"all_or_none":true})",
+                           R"({"patches":[{"id":")" + std::string(300, 'x') + R"(","upsert":true}]})"}) {
     res = request("/collections/p_reject/_update", body);
     EXPECT_TRUE(has(res.body(), R"("status":"error")")) << body << ": " << res.body();
   }

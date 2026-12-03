@@ -868,7 +868,9 @@ inline void loadSourceOnlyValues(IndexReader& reader, StoredReq r, std::span<con
                                  FieldLoaders* loaders, std::pmr::memory_resource& mr) {
   addFieldLoader(loaders, runs, [&reader, r, segDocs, &mr](std::span<RowIndex> idxSpan) {
     const StoredReq* reqs[] = {&r};
-    loadValuesFromSource(*reader.segments()[segDocs[idxSpan[0]].segment()].source(), reqs, idxSpan, segDocs, mr);
+    // A segment flushed without the store has no source: its docs have no value.
+    SourceReader* source = reader.segments()[segDocs[idxSpan[0]].segment()].source();
+    if (source) loadValuesFromSource(*source, reqs, idxSpan, segDocs, mr);
   });
 }
 

@@ -6,6 +6,10 @@
 
 #include <gtest/gtest.h>
 
+#include <xxhash.h>
+
+#include "luxir/reader/Postings.h"
+#include "luxir/store/OutputStream.h"
 #include "luxir/source/SourceFormat.h"
 #include "luxir/source/SourceMap.h"
 #include "luxir/store/Manifest.h"
@@ -99,6 +103,27 @@ TEST(SourceFormatHardening, pendingBytesFollowTheBuffers) {
   size_t empty = writer.pendingBytes();
   writer.add({"id", std::string(4000, 'x'), 1, kFlagMinifiedJson});
   EXPECT_GE(writer.pendingBytes(), empty + 4000);
+}
+
+// A file name longer than the bytes left once its length varint is read must
+// be refused, though the checksum is valid.
+TEST(SourceMapRead, fileNameLengthPastTheBodyIsRefused) {
+  RAMDir dir;
+  std::string out(Postings::LUXIR_HEADER);
+  uint64_t format = 3;
+  out.append((const char*)&format, sizeof(format));
+  out += varint(1) + varint(0) + varint(1);  // one file, no runs, a name of one byte that is not there
+  uint64_t sum = XXH3_64bits(out.data(), out.size());
+  out.append((const char*)&sum, sizeof(sum));
+  Directory::FileCreateOptions options;
+  options.expectedSize = out.size();
+  auto file = dir.createFile("s01.1__S01", options);
+  ASSERT_TRUE(file);
+  OutputStream stream(file.get());
+  stream.write(out.data(), out.size());
+  stream.close();
+  dir.finishFile(*file);
+  EXPECT_THROW(SourceMap::read(dir, "s01.1__S01", 4), std::runtime_error);
 }
 
 TEST(SourceMapRead, rejectsARunPastItsFilesRecords) {

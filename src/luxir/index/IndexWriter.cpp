@@ -4144,7 +4144,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
           if (!seg.sourceGen) return {};
           return std::make_unique<SourceReader>(dir,
               Postings::getSourceMapFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), seg.sourceGen),
-              seg.maxDoc, seg.baseFiles);
+              seg.maxDoc, seg.segmentFiles());
         };
       }
       merger.merge();

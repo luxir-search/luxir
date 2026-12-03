@@ -275,7 +275,9 @@ SourceMap SourceMap::read(InputFile& file, const std::string& name, int32_t maxD
   SourceMap map;
   map.files.reserve(nFiles);
   for (uint64_t i = 0; i < nFiles; i++) {
-    uint64_t len = next((uint64_t)(end - p), "truncated");
+    // The varint is consumed before the length is checked against what is left.
+    uint64_t len = next(UINT64_MAX, "truncated");
+    if (len > (uint64_t)(end - p)) throw bad("truncated");
     std::string fileName(p, len);
     p += len;
     uint32_t docs = (uint32_t)next(UINT32_MAX, "inconsistent file");
