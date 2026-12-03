@@ -122,7 +122,7 @@ public:
   class Fields {
   public:
     // False unless the record holds its document's field values
-    // (source::holdsFieldValues) and parses.
+    // (source::holdsFieldValues). A malformed record fails projection.
     bool parse(const source::Record& record);
 
     // Calls emit(std::span<const std::string_view>) with the stored values of
@@ -136,11 +136,7 @@ public:
         if (key == name) found = &*val;  // last wins, as at ingest
       }
       if (!found) return false;
-      try {
-        storedValues(*found, name, emit);
-      } catch (const std::exception&) {
-        return false;  // ingest rejects such a value, so no indexed doc has one
-      }
+      storedValues(*found, name, emit);
       return true;
     }
 

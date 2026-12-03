@@ -131,7 +131,7 @@ public:
       if (!needScores) traits |= IS_CONSTANT_SCORING;
       cachedFieldInfo = context.getCachedFieldInfo(query.getField());
       if (cachedFieldInfo != nullptr) {
-        cachedTermInfo = context.getCachedTerminfo(*cachedFieldInfo, query.getTerm(),
+        cachedTermInfo = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerm(),
             TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
       }
       // Only set up the BM25 sim scorer when this clause's score is actually

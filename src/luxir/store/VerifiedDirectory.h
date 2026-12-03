@@ -52,6 +52,9 @@ public:
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
     return delegate.publishFile(name, bytes, condition);
   }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate.publicationRetryDelay(rounds);
+  }
   std::optional<Publication> readPublished(std::string_view name) override { return delegate.readPublished(name); }
 
   void deleteDurably(std::span<const std::string> names) override { delegate.deleteDurably(names); }

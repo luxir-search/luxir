@@ -1565,7 +1565,10 @@ public:
     google::protobuf::Arena& allocationArena;
     // Bound once to the request view or to private standalone storage.
     TermFactsCache& termFacts;
-    SegmentSet consumerSegments; // Serial root construction only; a new Context starts unrestricted.
+    SegmentSet consumerSegments; // Membership at weight entry.
+    const SegmentMask* cachedMembership = nullptr; // Original catalog boundary for a cached root.
+    RootTermReads* rootReads = nullptr; // Serial cached weight construction only.
+    const Query* deferredOwner = nullptr; // Construction scope may forward the root mask to its children.
 
     static TermFactsCache& bindTermFacts(google::protobuf::Arena& arena, PlanningContext& planning) {
       if (planning.sharedTermFacts) return planning.useSharedTermFacts();
@@ -1632,10 +1635,30 @@ public:
 
     Weight* createRootWeight(Query& query, int32_t flags, float multiplier = 1.0f);
 
+    Weight* buildPreparationFilter(Query& query, int32_t flags);
+    Weight* buildIndependentChild(Context& target, Query& query, int32_t flags);
+
+    // Only opted-in constructors and their explicitly forwarded children may defer.
+    bool waitsForTermReads(const Query& owner) const noexcept {
+      return deferredOwner == &owner && rootReads && rootReads->defer;
+    }
+    // Exclusion routing consumes bound child streams, so a waiting root runs it after binding.
+    void routeAfterTermReads(ExclusionRouting& routing) noexcept {
+      *rootReads->routeTail = &routing;
+      rootReads->routeTail = &routing.next;
+    }
+    Weight* buildChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier = 1.0f) {
+      return deferredOwner == &owner ? buildDeferredWeight(child, flags, multiplier)
+                                     : child.buildWeight(*this, flags, multiplier);
+    }
+
     PlanningContext& planningContext() const noexcept { return planning; }
-    bool hasSegmentRestriction() const noexcept { return !consumerSegments.all(); }
+    bool hasCatalogRestriction() const noexcept {
+      return cachedMembership ? cachedMembership->catalogRestricted() : !consumerSegments.all();
+    }
     bool consumesSegment(const IndexReader::Segment& segment) const noexcept {
-      return consumerSegments.test((size_t)segment.ord);
+      return rootReads && !rootReads->independent ? rootReads->mask.test((size_t)segment.ord)
+                                                 : consumerSegments.test((size_t)segment.ord);
     }
 
     MultiTermBudget& multiTermBudget() const noexcept {
@@ -1699,7 +1722,16 @@ public:
 #ifndef NDEBUG
       if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, products);
 #endif
-      return termFacts.getCachedTerminfo(field, term, products, consumerSegments);
+      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, rootReads);
+    }
+
+    CachedTermInfo* getDeferredTermInfo(const Query& owner, CachedFieldInfo& field,
+                                        std::string_view term, uint8_t products) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, products);
+#endif
+      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, rootReads, deferredOwner == &owner);
     }
 
     bool lookupTermStats(CachedFieldInfo& field, std::string_view term, Similarity::TermStats& result) {
@@ -1726,7 +1758,24 @@ public:
       termFacts.bindFieldNorms(field, consumerSegments);
     }
 
+    void bindDeferredFieldNorms(const Query& owner, CachedFieldInfo& field) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), std::nullopt, FIELD_NORMS);
+#endif
+      if (!field.staged()) return;
+      if (deferredOwner != &owner || !rootReads || rootReads->independent || !rootReads->defer) {
+        termFacts.bindFieldNorms(field, consumerSegments);
+      } else if (rootReads->holdsProducts()) {
+        addStreamUse(rootReads->products, {&field, nullptr, {}, &rootReads->mask, FIELD_NORMS});
+      } else {
+        termFacts.bindFieldNorms(field, rootReads->mask.consumers());
+      }
+    }
+
   private:
+    Weight* buildDeferredWeight(Query& query, int32_t flags, float multiplier);
+    Weight* buildCachedRoot(Query& query, int32_t flags, float multiplier, SegmentMask& mask);
     void checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0);
   };
 

@@ -15,7 +15,7 @@ struct ReadRound::Impl {
   struct Group {
     cache::ScopeOwner* owner;
     std::unique_ptr<cache::Round> round;
-    std::vector<cache::CacheRead> advice; // Advisory-only groups never materialize the request ledger.
+    std::vector<cache::CacheRead> advice; // Advisory-only groups do not materialize a headroom ledger.
   };
   struct Slot {
     cache::Round* round = nullptr;

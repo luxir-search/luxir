@@ -116,10 +116,13 @@ inline const DictionaryBounds* dictionary(const CatalogSummaryView& view, const 
 inline MatchState termMatch(const CatalogSummaryView& view, std::string_view field, std::string_view term) {
   MatchState state;
   const auto* record = requireField(view, field, state);
-  if (record == nullptr) return state;
-  const auto* bounds = dictionary(view, *record, state);
+  const auto* bounds = record ? dictionary(view, *record, state) : nullptr;
   if (bounds != nullptr && boundsExcludeTerm(*bounds, term)) {
     view.prove("term outside term bounds");
+    return MatchState::EMPTY;
+  }
+  if (state != MatchState::EMPTY && view.excludesExactTerm(field, term)) {
+    view.prove("term absent from dictionary");
     return MatchState::EMPTY;
   }
   return state;

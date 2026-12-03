@@ -15,6 +15,7 @@ public:
   virtual ~PinAccount() = default;
   virtual void charge(uint64_t bytes) = 0;  // All or nothing; may throw, and never invokes reclaim.
   virtual void release(uint64_t bytes) noexcept = 0;
+  virtual bool allowsResidentRead() const noexcept { return false; }
 };
 
 // Actual data, metadata and staging allocations, independent of any request's pin entitlement.

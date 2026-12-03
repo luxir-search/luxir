@@ -80,8 +80,7 @@ struct ResolvedOwnership {
   api::FieldDef::MultiMode multi = api::FieldDef::MultiMode::SINGLE;
   bool hasStored = false;
   bool stored = false;
-  bool hasStoredCopy = false;
-  bool storedCopy = false;
+  std::optional<bool> storedCopy;
   // storedResource: empty string means "inherit from parent or use the
   // default".  hasStoredResource tracks whether any field in the chain set
   // it explicitly (even to a value that equals the default).
@@ -441,13 +440,7 @@ static void resolveOwnership(std::string_view name, const sv_entry_map& defMap,
     r.stored = parentResolved.stored;
   }
 
-  if (def.stored_copy.has_value()) {
-    r.hasStoredCopy = true;
-    r.storedCopy = *def.stored_copy;
-  } else {
-    r.hasStoredCopy = parentResolved.hasStoredCopy;
-    r.storedCopy = parentResolved.storedCopy;
-  }
+  r.storedCopy = def.stored_copy ? def.stored_copy : parentResolved.storedCopy;
 
   // stored_resource
   if (def.stored_resource && !def.stored_resource->empty()) {
@@ -534,7 +527,7 @@ static void validateReservedFields(const sv_resolved_map& resolved, const owners
       }
       if (logical.hasMulti && logical.multi != api::FieldDef::MultiMode::SINGLE) throw SchemaError("reserved field '_version_' cannot be multi-valued");
       if ((r.hasColumn && r.column) || (r.hasIndex && r.index != IndexMode::NONE)
-          || logical.stored || logical.hasStoredCopy || logical.hasStoredResource || r.analyzer || r.normalizer
+          || logical.stored || logical.storedCopy || logical.hasStoredResource || r.analyzer || r.normalizer
           || r.longTerms || logical.defaults) {
         throw SchemaError("reserved field '_version_' is retrieval-only and cannot be configured");
       }
@@ -576,7 +569,7 @@ struct FieldCompiler {
     }
 
     if (r.type == FieldClass::NESTED) {
-      if (r.hasIndex || r.hasColumn || logical.hasMulti || logical.hasStored || logical.hasStoredCopy
+      if (r.hasIndex || r.hasColumn || logical.hasMulti || logical.hasStored || logical.storedCopy
           || logical.hasStoredResource || logical.variants || logical.defaults
           || r.analyzer || r.normalizer || r.longTerms || r.scale || r.dateUnit
           || r.hasVectorDims || r.vectorTruncateDims || r.hasVectorMetric
@@ -860,7 +853,6 @@ struct FieldCompiler {
     if (r.isTemplate) ft->flags_ |= FieldType::ABSTRACT;
     // Apply any resolved storedResource_ override; empty means "keep default".
     if (!derived && !logical.storedResource.empty()) ft->storedResource_ = logical.storedResource;
-    if (!derived) ft->storedCopy_ = logical.storedCopy;
     return ft;
   }
 };
@@ -930,7 +922,7 @@ static std::shared_ptr<StoredFieldType> storedResourceType(std::string_view name
     fail("enabled, min_live_ratio, min_file_bytes, max_files, includes and excludes apply only to " +
          std::string(Postings::SOURCE_RESOURCE));
   }
-  StoredCodec codec = def.codec.value_or(StoredCodec::ZSTD);
+  StoredCodec codec = def.codec.value_or(StoredCodec::LZ4);
   if (codec != StoredCodec::LZ4 && codec != StoredCodec::ZSTD) {
     fail("unknown codec value " + std::to_string((int)codec) + "; valid: lz4, zstd");
   }
@@ -953,13 +945,12 @@ static std::shared_ptr<StoredFieldType> storedResourceType(std::string_view name
     }
     format.maxDocsPerChunk = (uint32_t)*def.max_docs_per_chunk;
   }
-  // zstd trains a dictionary unless the entry turns it off.
-  if (def.zstd_dictionary) {
-    if (*def.zstd_dictionary && codec != StoredCodec::ZSTD) fail("zstd_dictionary requires codec zstd");
-    if (!*def.zstd_dictionary) format.dictionaryBytes = 0;
+  if (def.zstd_dictionary.value_or(false)) {
+    if (codec != StoredCodec::ZSTD) fail("zstd_dictionary requires codec zstd");
+    format.dictionaryBytes = StoredChunkFormat::DEFAULT_DICTIONARY_BYTES;
   }
   if (def.zstd_dictionary_bytes) {
-    if (!format.dictionaryBytes) fail("zstd_dictionary_bytes requires codec zstd with zstd_dictionary on");
+    if (!format.dictionaryBytes) fail("zstd_dictionary_bytes requires zstd_dictionary: true");
     if (*def.zstd_dictionary_bytes < 1024 || *def.zstd_dictionary_bytes > 262144) {
       fail("zstd_dictionary_bytes must be 1024 to 262144");
     }
@@ -974,6 +965,7 @@ SourceSettings SourceSettings::resolve(const api::StoredResourceDef& def) {
     throw SchemaError(msg + " (stored resource: " + std::string(Postings::SOURCE_RESOURCE) + ")");
   };
   SourceSettings out;
+  if (def.stored_copy) fail("stored_copy applies only to inline stored resources");
   out.enabled = def.enabled.value_or(true);
   if (def.layout.value_or(api::StoredResourceDef_::Layout::SEPARATED) != api::StoredResourceDef_::Layout::SEPARATED) {
     fail("layout must be separated");
@@ -1205,21 +1197,6 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   ownership_map ownership;
   for (const auto& e : entries) resolveOwnership(e.name, defMap, ownership);
   validateReservedFields(resolved, ownership);
-  // A stored_resource must be declared, so a typo cannot silently start a
-  // separate resource with default settings.
-  for (const auto& e : entries) {
-    const auto& name = ownership.at(e.name).storedResource;
-    if (name == Postings::SOURCE_RESOURCE) {
-      throw SchemaError("stored_resource '" + name + "' is the document source store and holds no fields (field: " +
-                        std::string(e.name) + ")");
-    }
-    if (!name.empty() && name != Postings::STORED_DEFAULT_RESOURCE
-        && !std::ranges::binary_search(resources, std::string_view(name), {}, &ResourcePair::first)) {
-      throw SchemaError("stored_resource '" + name + "' is not declared in stored_resources (field: " +
-                        std::string(e.name) + ")");
-    }
-  }
-
   FieldCompiler compiler{invalidStopWords, {}, {}};
   for (const auto& e : entries) {
     const auto& r = resolved.at(e.name);
@@ -1227,6 +1204,18 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     auto logical = std::make_unique<LogicalField>();
     logical->name = e.name;
     logical->primary = compiler.create(e.name, r, owned);
+    const auto& resourceName = logical->primary->storedResource_;
+    if (resourceName == Postings::SOURCE_RESOURCE) {
+      throw SchemaError("stored_resource '" + resourceName + "' is the document source store (field: " +
+                        std::string(e.name) + ")");
+    }
+    auto resource = std::ranges::lower_bound(resources, std::string_view(resourceName), {}, &ResourcePair::first);
+    bool resourceDeclared = resource != resources.end() && resource->first == resourceName;
+    if (!resourceDeclared && resourceName != Postings::STORED_DEFAULT_RESOURCE) {
+      throw SchemaError("stored_resource '" + resourceName + "' is not declared in stored_resources (field: " +
+                        std::string(e.name) + ")");
+    }
+    logical->primary->storedCopy_ = owned.storedCopy.value_or(!resourceDeclared || resource->second.stored_copy.value_or(true));
     logical->multi = logical->primary->multiValued();
     logical->shape = shapeFamily(r.type);
     if (owned.variants) {
@@ -1245,8 +1234,8 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
           throw SchemaError("generated physical field name exceeds 127 bytes: " + name);
         }
         const auto& def = *view;
-        if (def.multi || def.stored || def.stored_resource || def.ignore_malformed || def.ignore_z_value) {
-          throw SchemaError("multi/stored/stored_resource/ignore_malformed/ignore_z_value belong to the "
+        if (def.multi || def.stored || def.stored_copy || def.stored_resource || def.ignore_malformed || def.ignore_z_value) {
+          throw SchemaError("multi/stored/stored_copy/stored_resource/ignore_malformed/ignore_z_value belong to the "
                             "logical field, not variant: " + name);
         }
         if (def.variants || def.defaults) {

@@ -53,6 +53,24 @@ A tenant not mentioning the id is stamped lazily: a zombie that first touches a
 tenant the replacement never touched holds it until the replacement restarts.
 Exclusive startup resets the map to just its current node and lifetime.
 
+## Local STATE publication
+
+A writer installs an immutable manifest before publishing its tip in STATE
+against the predecessor's version. A backend certificate from the first
+conditional write lets the writer discard the candidate and use a fresh
+generation if that write cannot apply. An unknown outcome can be observed and
+replayed with the same predecessor and bytes within the backend's budget. Only
+one conditional write can apply, and a refused condition leaves read-only
+recovery. The writer can confirm a visible candidate by syncing it. If a new
+owner retained the tip, confirmation leaves the old version fenced. A
+durability barrier failure after possible installation, or during confirmation,
+fails the writer and retains the candidate and its dependencies. An unresolved
+outcome also fails the writer and retains those files.
+
+CATALOG updates and STATE creation, claims, and follower installs can accept
+an observed publication after a failed durability barrier if the bytes match
+and a subsequent sync succeeds.
+
 ## Local storage and the cache
 
 Once a file is published, its local copy is a cache entry and can be

@@ -3,11 +3,38 @@
 
 #include "luxir/codec/LinearPack.h"
 
+namespace luxir {
+
+LinearPack::Window LinearPack::window(uint64_t count, uint64_t first, uint64_t end, uint8_t bits) {
+  if (first > end || end > count || bits > MAX_BITS || (bits && count > UINT64_MAX / bits)) {
+    throw std::out_of_range("packed window outside column");
+  }
+  uint64_t startBit = first * bits;
+  uint64_t endBit = end * bits;
+  uint64_t offset = startBit / 8;
+  uint64_t bytes = first == end ? 0 : endBit / 8 + (endBit % 8 != 0) - offset;
+  return {first, end, offset, bytes, bits, (uint8_t)(startBit % 8)};
+}
+
+LinearPack::PackedView::PackedView(ReadView view, const Window& window)
+    : data(view.data()), first(window.first), end(window.end), mask(mask64(window.bits)),
+      bits(window.bits), firstBit(window.firstBit) {}
+
+LinearPack::PackedView LinearPack::Window::bind(ReadView view) const {
+  if (view.size() != bytes || (bytes && !view.data())) {
+    throw std::out_of_range("packed view does not match its window");
+  }
+  return PackedView(view, *this);
+}
+
+} // namespace luxir
+
 #if defined(__AVX2__)
 #include <immintrin.h>
 #include <utility>
 
 namespace luxir {
+
 
 namespace {
 

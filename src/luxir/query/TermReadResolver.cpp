@@ -18,6 +18,7 @@
 #include "TermFactsCache.h"
 #include "CatalogPredicates.h"
 #include "QueryPruning.h"
+#include "ReadDeclarer.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/FileIOException.h"
@@ -45,13 +46,15 @@ struct Target {
   std::string_view key;
   CachedTermInfo* info;
   ReadDemand demand;
+  std::span<uint8_t> guarded = {}; // Released products per segment, filled at frontier boundaries.
 };
 
 struct Seed {
   TermFactsCache* cache;
   CachedFieldInfo* field;
-  std::span<const Target> terms;
+  std::span<Target> terms;
   SegmentSet norms;
+  std::span<uint8_t> guardedNorms = {}; // Released field-only norms per segment.
 };
 
 struct FieldSegment {
@@ -264,6 +267,7 @@ public:
     auto& facts = cold.segments[lookup.field.segment];
     facts.status = status;
     if (status == Status::FOUND) term.metadataStates[lookup.field.segment] = &facts.facts.state;
+    else cold.hasAbsence = true;
     if (--cold.remaining != 0) return;
     for (const auto& segment : cold.segments) {
       if (segment.status != Status::FOUND) continue;
@@ -289,65 +293,96 @@ public:
     }
   }
 
-  template<uint8_t Product>
-  void stream(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+  template<bool Resident>
+  size_t pin(const ReadRange& range, ReadView& view) {
+    if constexpr (!Resident) return acquire(range, view);
+    if (auto hit = pins.tryPin(range)) {
+      view = *hit;
+      return NO_SLOT;
+    }
+    return FAILED_SLOT;
+  }
+
+  template<uint8_t Product, bool Resident>
+  bool stream(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
     constexpr bool docs = Product == TERM_DOCS;
     auto part = docs ? facts.facts.docs : facts.facts.positions;
     if (part.bytes) {
       ReadView view;
       auto range = lookup.field.reader->core().part(part, docs ? PartKind::DOCS : PartKind::POSITIONS).whole();
-      size_t slot = acquire(range, view);
+      size_t slot = pin<Resident>(range, view);
       if (slot != NO_SLOT) {
-        if (slot != FAILED_SLOT) queueStream(lookup, Product, slot);
-        return;
+        if constexpr (!Resident) {
+          if (slot != FAILED_SLOT) queueStream(lookup, Product, slot);
+        }
+        return false;
       }
       if constexpr (docs) facts.facts.bindDocs(view);
       else facts.facts.bindPositions(view);
     }
     publishStream(*lookup.target->info, lookup.field.segment, facts, Product);
+    return true;
   }
 
+  template<bool Resident>
   bool pinNorm(const FieldSegment& field, uint8_t& ready, uint8_t component,
                field_parts::Slice part, PartKind kind) {
     if (!part.bytes) return true;
     ReadView view;
-    size_t slot = acquire(field.reader->core().part(part, kind).whole(), view);
+    size_t slot = pin<Resident>(field.reader->core().part(part, kind).whole(), view);
     if (slot == NO_SLOT) return true;
-    if (slot != FAILED_SLOT) queueNorm(field, ready, component, slot);
+    if constexpr (!Resident) {
+      if (slot != FAILED_SLOT) queueNorm(field, ready, component, slot);
+    }
     return false;
   }
 
-  void norms(const FieldSegment& field, uint8_t& ready) {
-    if (ready == NORMS_READY) return;
+  template<bool Resident = false>
+  bool norms(const FieldSegment& field, uint8_t& ready) {
+    if (ready == NORMS_READY) return true;
     if (!field.info || !field.info->norms()) {
       ready = NORMS_READY;
-      return;
+      return true;
     }
     auto maxDoc = field.reader->maxDoc();
     if (!(ready & NORMS_VALUES) &&
-        pinNorm(field, ready, NORMS_VALUES, field.info->normsValues(maxDoc), PartKind::NORMS)) {
+        pinNorm<Resident>(field, ready, NORMS_VALUES, field.info->normsValues(maxDoc), PartKind::NORMS)) {
       ready |= NORMS_VALUES;
     }
     if (!(ready & NORMS_BITMAP) &&
         (field.info->docsWithField == maxDoc ||
-         pinNorm(field, ready, NORMS_BITMAP, field.info->docsBitmap(), PartKind::DOCS_BITMAP))) {
+         pinNorm<Resident>(field, ready, NORMS_BITMAP, field.info->docsBitmap(), PartKind::DOCS_BITMAP))) {
       ready |= NORMS_BITMAP;
     }
+    return ready == NORMS_READY;
   }
 
-  void norms(const Seed& seed) {
+  template<bool Resident = false>
+  bool norms(const Seed& seed) {
     auto bits = normBits(seed);
     for (size_t i = 0; i < bits.size(); ++i) {
-      if (bits[i] == NORMS_READY || !seed.norms.test(i)) continue;
-      if (auto field = fieldSegment(seed, i)) norms(*field, bits[i]);
+      if (bits[i] == NORMS_READY || (!seed.norms.test(i)
+          && (seed.guardedNorms.empty() || !seed.guardedNorms[i]))) continue;
+      if (auto field = fieldSegment(seed, i)) {
+        if (!norms<Resident>(*field, bits[i]) && Resident) return false;
+      }
     }
+    return true;
   }
 
-  void products(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
-    auto needed = lookup.products & ~facts.bound;
-    if (needed & TERM_DOCS) stream<TERM_DOCS>(lookup, facts);
-    if ((needed & TERM_POSITIONS) && facts.facts.state.hasPositions) stream<TERM_POSITIONS>(lookup, facts);
-    if (lookup.products & FIELD_NORMS) norms(lookup.field, normBits(*lookup.field.seed)[lookup.field.segment]);
+  template<bool Resident = false>
+  bool products(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+    auto wanted = lookup.products;
+    if constexpr (!Resident) {
+      auto guarded = lookup.target->guarded;
+      if (!guarded.empty()) wanted |= guarded[lookup.field.segment];
+    }
+    auto needed = wanted & ~facts.bound;
+    if ((needed & TERM_DOCS) && !stream<TERM_DOCS, Resident>(lookup, facts) && Resident) return false;
+    if ((needed & TERM_POSITIONS) && facts.facts.state.hasPositions
+        && !stream<TERM_POSITIONS, Resident>(lookup, facts) && Resident) return false;
+    if (wanted & FIELD_NORMS) return norms<Resident>(lookup.field, normBits(*lookup.field.seed)[lookup.field.segment]);
+    return true;
   }
 
   std::optional<FieldSegment> fieldSegment(const Seed& seed, size_t segment) {
@@ -364,7 +399,7 @@ public:
   bool needsLookup(Lookup& lookup) {
     auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
     if (facts.status != Status::UNRESOLVED) {
-      if (facts.status == Status::FOUND) products(lookup, facts);
+      if (facts.status == Status::FOUND && (lookup.products || !lookup.target->guarded.empty())) products(lookup, facts);
       return false;
     }
     auto* info = lookup.field.info;
@@ -394,7 +429,7 @@ public:
                     ReadView block, bool transient) {
     if (transient) detach(facts.facts, block, *lookup.field.seed->cache);
     commit(lookup, Status::FOUND);
-    products(lookup, facts);
+    if (lookup.products || !lookup.target->guarded.empty()) products(lookup, facts);
   }
 
   void decodeOne(TermsEnum& cursor, const Lookup& lookup, ReadView block, bool transient) {
@@ -421,6 +456,23 @@ class TermReadResolver::Driver {
   std::optional<Misses> misses;
   std::span<const Seed> seeds;
   bool unconditionalPending = true;
+
+  struct Guard {
+    struct Binding {
+      const StreamUse& use;
+      Seed* seed;
+      Target* target;
+    };
+
+    const ReadConsumer& consumer;
+    std::pmr::vector<Binding> products;
+    std::pmr::vector<uint8_t> waiting; // One unsettled verdict per included segment.
+    bool needsConstruction = false; // A live verdict consulted facts outside the projection.
+
+    Guard(const ReadConsumer& consumer, std::pmr::memory_resource* memory)
+        : consumer(consumer), products(memory), waiting(consumer.planning.topReader.segments().size(), 1, memory) {}
+  };
+  std::span<Guard> guards;
 
   std::pmr::memory_resource* memory() {
     if (!tracker) return std::pmr::get_default_resource();
@@ -675,31 +727,98 @@ class TermReadResolver::Driver {
     if (misses && (!misses->pending().routes.empty() || !misses->pending().blocks.empty())) return;
     unconditionalPending = false;
     for (const auto& seed : seeds) {
-      if (!seed.norms.none()) probe.norms(seed);
+      if (!seed.norms.none() || !seed.guardedNorms.empty()) probe.norms(seed);
+    }
+  }
+
+  void releaseProducts() {
+    if (guards.empty()) return;
+    bool privateEvidence = false;
+    auto evidence = [&](const Query::PlanningContext& planning, size_t ord, std::string_view field,
+                           std::string_view term) {
+      using Evidence = QueryPruning::TermEvidence;
+      if (!planning.sharedTermFacts || !*planning.sharedTermFacts) {
+        privateEvidence = true;
+        return Evidence::PENDING;
+      }
+      auto* facts = (**planning.sharedTermFacts).exactFacts(ord, field, term);
+      if (!facts) return Evidence::POSSIBLE;
+      if (facts->status == Status::ABSENT) return Evidence::ABSENT;
+      return facts->status == Status::UNRESOLVED ? Evidence::PENDING : Evidence::POSSIBLE;
+    };
+    for (auto& guard : guards) {
+      auto& consumer = guard.consumer;
+      auto& mask = consumer.membership.mask;
+      if (mask.proofFinal()) continue;
+      for (size_t i = 0; i < guard.waiting.size(); ++i) {
+        if (!guard.waiting[i]) continue;
+        privateEvidence = false;
+        using Verdict = QueryPruning::Verdict;
+        auto verdict = consumer.planning.pruning->refine(consumer.query, consumer.planning, mask, i, evidence, true);
+        if (verdict == Verdict::PENDING) continue;
+        guard.waiting[i] = 0;
+        if (verdict == Verdict::EMPTY) continue;
+        guard.needsConstruction |= privateEvidence;
+        for (const auto& product : guard.products) {
+          if (!product.use.membership->test(i)) continue;
+          if (!product.target) {
+            product.seed->guardedNorms[i] = 1;
+            continue;
+          }
+          auto& target = *product.target;
+          auto& bits = target.guarded[i];
+          uint8_t wanted = product.use.wanted & ~TERM_STATS;
+          if (!(wanted & ~bits)) continue;
+          bits |= wanted;
+          auto& facts = target.info->cold->segments[i];
+          if (facts.status == Status::FOUND) {
+            if (auto field = probe.fieldSegment(*product.seed, i)) probe.products({*field, &target, 0}, facts);
+          }
+        }
+      }
+      if (!guard.needsConstruction && std::ranges::none_of(guard.waiting, [](uint8_t pending) { return pending; })) {
+        mask.finishProof();
+      }
     }
   }
 
   void certify() {
     for (const auto& seed : seeds) {
+      auto& cache = *seed.cache;
+      auto selected = [&](std::span<uint8_t> bits, uint8_t product) {
+        return SegmentSet::select(TermFactsCache::RetainedWords{cache}, bits.size(),
+                                  [&](size_t i) { return bits[i] & product; });
+      };
+      auto& fieldState = *seed.field->cold;
+      if (!seed.guardedNorms.empty()) {
+        cache.extendDemand(fieldState, FIELD_NORMS, selected(seed.guardedNorms, 1));
+      }
       auto normBits = seed.field->cold->normsReady;
       auto hasNorms = [&](size_t i) { return !normBits.empty() && normBits[i] == NORMS_READY; };
       if (seed.field->cold->requested && !seed.field->cold->requestedReady) {
         bool ready = true;
         for (size_t i = 0; i < seed.cache->numSegments() && ready; ++i) {
-          ready = !seed.norms.test(i) || hasNorms(i);
+          ready = !fieldState.requested->norms.test(i) || hasNorms(i);
         }
         seed.field->cold->requestedReady = ready;
       }
       for (const auto& term : seed.terms) {
-        if (term.info->unresolved) continue;
         auto& cold = *term.info->cold;
+        if (!term.guarded.empty()) {
+          for (uint8_t product : {TERM_DOCS, TERM_POSITIONS, FIELD_NORMS}) {
+            auto segments = selected(term.guarded, product);
+            if (!segments.none()) cache.extendDemand(cold, product, segments);
+          }
+        }
+        if (term.info->unresolved) continue;
+        const auto& demand = *cold.requested;
         bool ready = true;
         for (size_t i = 0; i < cold.segments.size() && ready; ++i) {
           const auto& segment = cold.segments[i];
           if (segment.status != Status::FOUND) continue;
-          ready = (!term.demand.docs.test(i) || (segment.bound & TERM_DOCS))
-              && (!term.demand.positions.test(i) || !segment.facts.state.hasPositions || (segment.bound & TERM_POSITIONS))
-              && (!term.demand.norms.test(i) || hasNorms(i));
+          ready = (!demand.docs.test(i) || (segment.bound & TERM_DOCS))
+              && (!demand.positions.test(i) || !segment.facts.state.hasPositions || (segment.bound & TERM_POSITIONS))
+              && (!demand.norms.test(i) || hasNorms(i));
         }
         cold.requestedReady = ready;
       }
@@ -873,6 +992,7 @@ public:
   void drive(std::span<const Seed> input, const TermReadBatch::Demand* initiating) {
     seeds = input;
     start();
+    releaseProducts();
     // Term demands already join start() with their unioned masks. Field-only
     // norms normally wait for routing, so queue the blocking subset now.
     Seed initialNorms = {};
@@ -897,19 +1017,34 @@ public:
       if (requiredError) break;
       for (auto& job : misses->retry) route(job.targets.values(), {job.routing[0].view, job.routing[1].view});
       misses->retry.clear();
-      if (speculative) unconditionalNorms();
+      if (speculative) {
+        releaseProducts();
+        unconditionalNorms();
+      }
     }
     if (requiredError) std::rethrow_exception(requiredError);
     return BindResult::Done;
   }
 
-  void declared(std::span<TermFactsCache* const> caches, const TermReadBatch::Demand* initiating) {
+  void declared(std::span<TermFactsCache* const> caches, const TermReadBatch::Demand* initiating,
+                const ReadDeclarer* projection) {
+    std::pmr::unordered_set<CachedFieldInfo*> guardedFields(memory());
+    std::pmr::unordered_set<CachedTermInfo*> guardedTerms(memory());
+    if (projection) {
+      for (const auto& [key, consumer] : projection->guardedReads()) {
+        for (const auto& product : consumer.products) {
+          guardedFields.insert(product.field);
+          if (product.term) guardedTerms.insert(product.term);
+        }
+      }
+    }
     std::pmr::vector<std::pmr::vector<Target>> targets(memory());
     std::pmr::vector<Seed> input(memory());
     for (auto* cache : caches) {
       for (auto& [key, field] : cache->fieldInfoMap) {
         auto* state = field.cold;
-        if (!state || (field.termInfos.empty() && (!state->requested || state->requestedReady))) continue;
+        if (!state || (field.termInfos.empty() && (!state->requested || state->requestedReady)
+                       && !guardedFields.contains(&field))) continue;
         try {
           if (field.unresolved()) cache->resolveField(field, key);
         } catch (...) {
@@ -919,17 +1054,50 @@ public:
         if (!field.staged()) continue;
         auto& group = targets.emplace_back();
         for (auto& [term, info] : field.termInfos) {
-          if (info.cold && info.cold->requested && !info.cold->requestedReady) {
+          if (info.cold && info.cold->requested && (!info.cold->requestedReady || guardedTerms.contains(&info))) {
             group.push_back({term, &info, *info.cold->requested});
           }
         }
         auto norms = state->requested && !state->requestedReady ? state->requested->norms : SegmentSet::empty();
-        if (group.empty() && norms.none()) continue;
+        if (group.empty() && norms.none() && !guardedFields.contains(&field)) continue;
         std::ranges::sort(group, {}, &Target::key);
         input.push_back({cache, &field, group, norms});
       }
     }
-    if (!input.empty()) drive(input, initiating);
+    std::pmr::vector<Guard> activeGuards(memory());
+    if (!guardedFields.empty()) {
+      struct Binding {
+        Seed* seed;
+        Target* target;
+      };
+      std::pmr::unordered_map<const void*, Binding> bindings(memory());
+      std::pmr::vector<std::pmr::vector<uint8_t>> masks(memory());
+      for (auto& seed : input) {
+        if (!guardedFields.contains(seed.field)) continue;
+        bindings.try_emplace(seed.field, &seed, nullptr);
+      }
+      for (auto& seed : input) {
+        for (auto& target : seed.terms) {
+          if (guardedTerms.contains(target.info)) bindings.try_emplace(target.info, &seed, &target);
+        }
+      }
+      for (const auto& [key, consumer] : projection->guardedReads()) {
+        auto& guard = activeGuards.emplace_back(consumer, memory());
+        for (const auto& product : consumer.products) {
+          const void* owner = product.term ? (const void*)product.term : (const void*)product.field;
+          auto entry = bindings.find(owner);
+          if (entry == bindings.end()) continue; // Direct parts, or unusable catalog.
+          auto [seed, target] = entry->second;
+          auto& bits = target ? target->guarded : seed->guardedNorms;
+          if (bits.empty()) bits = masks.emplace_back(seed->cache->numSegments(), 0);
+          guard.products.push_back({product, seed, target});
+        }
+      }
+      guards = activeGuards;
+      if (!input.empty()) drive(input, initiating);
+    } else if (!input.empty()) {
+      drive(input, initiating);
+    }
   }
 };
 
@@ -1038,7 +1206,7 @@ void TermReadResolver::Probe::exact(const Lookup& lookup) {
 }
 
 void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCache* const> caches, Checkpoint checkpoint,
-                                      const TermReadBatch::Demand* initiating) {
+                                      const TermReadBatch::Demand* initiating, const ReadDeclarer* projection) {
   skipCount(SkipStats::termReadBatches);
 #ifndef NDEBUG
   for (size_t i = 0; i < caches.size(); ++i) {
@@ -1050,7 +1218,7 @@ void TermReadResolver::resolveDeclared(ReadScope& scope, std::span<TermFactsCach
   Probe::DriverSlot driver;
   Probe probe(scope, driver);
   driver.emplace(probe, scope, checkpoint, caches.empty() ? nullptr : caches.front()->memoryTracker, true);
-  driver->declared(caches, initiating);
+  driver->declared(caches, initiating, projection);
 }
 
 TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
@@ -1060,6 +1228,7 @@ TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFa
   Probe::DriverSlot driver;
   Probe probe(scope, driver, &cache);
   Probe::initTerm(seed, info);
+  products &= ~TERM_STATS;
   for (size_t i = 0; i < info.cold->segments.size(); ++i) {
     if (info.cold->segments[i].status == Status::ABSENT) continue;
     if (auto segment = probe.fieldSegment(seed, i)) {
@@ -1077,6 +1246,40 @@ TermReadResolver::BindResult TermReadResolver::bindNorms(ReadScope& scope, TermF
   Probe probe(scope, driver, &cache);
   probe.norms(seed);
   return driver ? driver->finish(cache.batch) : BindResult::Done;
+}
+
+size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, RootTermReads& root) {
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver, &cache);
+  auto readers = cache.reader.segments();
+  size_t index = 0;
+  try {
+    for (const auto& product : root.products) {
+      if (product.wanted) {
+        auto segments = product.membership->consumers();
+        Seed seed{&cache, product.field, {}, segments};
+        if (!product.term) {
+          if (!probe.norms<true>(seed) || driver) return index;
+        } else {
+          Target target{product.key, product.term, {}};
+          auto facts = product.term->cold->segments;
+          auto normBits = product.field->cold->normsReady;
+          for (size_t i = 0; i < facts.size(); ++i) {
+            if (facts[i].status != Status::FOUND || !segments.test(i)) continue;
+            uint8_t wanted = product.wanted;
+            if (!normBits.empty() && normBits[i] == NORMS_READY) wanted &= ~FIELD_NORMS;
+            auto* field = wanted & FIELD_NORMS ? product.field->segInfos.at(i) : nullptr;
+            if (!probe.products<true>({{&seed, i, field, &readers[i].postingsReader()}, &target, wanted},
+                                      facts[i])) return index;
+          }
+        }
+      }
+      ++index;
+    }
+  } catch (...) {
+    checkFailure(std::current_exception(), FailureOrigin::PROBE);
+  }
+  return index;
 }
 
 uint64_t TermReadResolver::setSmallDictionaryBytesForTests(uint64_t bytes) {

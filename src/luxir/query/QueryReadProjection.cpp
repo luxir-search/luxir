@@ -92,8 +92,12 @@ void BooleanQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, 
     }
     for (auto* query : plan.optionalForWeight(flags)) reads.child(*query, planning, flags, multiplier);
     auto filter = [&](Query& child, int32_t childFlags) {
-      if (mayRequirePreparation() && reads.hasSegmentRestriction(planning)) reads.root(child, planning, childFlags);
-      else reads.child(child, planning, childFlags);
+      if (mayRequirePreparation()) {
+        if (reads.hasCatalogRestriction(planning)) reads.root(child, planning, childFlags);
+        else reads.independentChild(child, planning, childFlags);
+      } else {
+        reads.child(child, planning, childFlags);
+      }
     };
     for (auto* query : plan.prohibited) filter(*query, exclusionWeightFlags(flags));
     for (auto* query : plan.filter) filter(*query, filterWeightFlags(flags));

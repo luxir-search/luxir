@@ -255,11 +255,12 @@ void Inverter::InputHandler::checkShape(const IndexVal& val) const {
 }
 
 void Inverter::InputHandler::store(Inverter& inverter, const IndexVal& val) {
-  // The document's source holds this value as indexed: a fetch reads it there.
-  if (sourceBacked && inverter.sourceHoldsFields_) return;
+  bool writeCopy = !sourceBacked || !inverter.sourceHoldsFields_;
   int32_t doc = inverter.getDoc();
   std::string_view name(fieldName);
-  storedValues(val, name, [&](std::span<const std::string_view> values) { writer->addValues(doc, name, values); });
+  storedValues(val, name, [&](std::span<const std::string_view> values) {
+    if (writeCopy) writer->addValues(doc, name, values);
+  });
 }
 
 void Inverter::InputHandler::index(Inverter& inverter, const IndexVal& val) {
@@ -451,7 +452,7 @@ void Inverter::flushSource(std::vector<std::string>* filenames, std::vector<File
     try { dir.deleteFile(mapName); } catch (...) {}
     throw;
   }
-  if (filenames) filenames->push_back(name);
+  // IndexWriter syncs shared dependencies using the last committed inventory.
   if (descriptors) descriptors->push_back(file);
   sourceGen = 1;
   addExtraRam(-(int64_t)sourceRamAccounted_);

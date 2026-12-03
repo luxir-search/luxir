@@ -117,7 +117,7 @@ inline Query::Weight* DisMaxQuery::createWeight(
       membership->validateLogical(context.planningContext(), multiplier);
     }
 #endif
-    return membership->buildWeight(context, flags, multiplier);
+    return context.buildChildWeight(*this, *membership, flags, multiplier);
   }
   return BooleanQuery::makeDisjunctionWeight(
       context, *this, disjuncts, {BooleanQuery::ScorePolicy::DISMAX, tie},

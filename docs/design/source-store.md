@@ -137,8 +137,9 @@ indexed field names).
 
 A stored TEXT/STRING value would otherwise be written twice, once in stored
 fields and once in the source body, which is up to half a document's bytes.
-With the store on, a root-document field that is stored and not `stored_copy`
-is *source-backed*: the stored-fields writer lists it in its resource metadata
+A root-document field can opt into source-backed storage with
+`stored_copy: false`, on the field or on its inline stored resource. The
+default keeps the physical stored value. For a source-backed field, the stored-fields writer lists it in its resource metadata
 and leaves it out of every document whose record holds the field values
 (`source::holdsFieldValues`: a JSON or Map body that is neither filtered nor
 mapped). A fetch that finds no stored value for a source-backed field reads it
@@ -149,10 +150,9 @@ the stored copy would have been. Other documents store the field as before, so
 a reader needs no per-document flag.
 
 Merges carry the source-backed list into their output. A merge that drops the
-sources (the store was turned off) instead reads each input's records and writes
-the values into stored fields, so they stay retrievable. A source map that does
-not load fails such a merge, which is retried. A record that cannot be read lost
-its values with its source, as it would for `_source`.
+sources reads records when it needs to materialize a stored value. If a
+required record is unreadable, the merge fails and can be retried. Ordinary
+stored resources need no source reads.
 
 ## Capture
 
@@ -189,13 +189,15 @@ Enabling applies to documents indexed afterwards.
 
 ## Retrieval and export
 
-`fields: ["_source"]` returns the document as raw JSON (never re-rendered). It is
-not part of the default or wildcard projection; a document whose source is
-missing or damaged comes back null. `_search?format=docs&source=true` with
-`fields: ["_source"]` emits one stored document per line and fails the request
-if any hit has no readable source, so `export | _update` is lossless. A source
-that NDJSON ingest would read as a control record (`{}`, or a lone `_name_`
-object) is emitted wrapped in an inline `_update_`.
+`fields: ["_source_"]` requests original document JSON. `_source` is an alias
+with the same semantics. A hit whose source is missing or damaged has no source
+value. `_search?format=docs&source=true` with either field spelling emits one
+stored body per hit and fails if any hit has no readable source. Bodies that
+NDJSON ingest would treat as a control are emitted in an inline `_update_`
+document list, using the ingest classifier. Export preserves the returned
+bodies, including multiple hits with the same ID. Replay depends on the
+destination schema, ingest options, and which paths were captured. Re-ingest
+may coalesce rows with the same ID, including with `allow_dups: true`.
 
 A fetch does not read a source file whole: a merged segment references up to
 `max_files + 1` files, so a few hits on remote or cached storage could

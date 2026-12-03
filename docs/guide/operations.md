@@ -308,7 +308,10 @@ Placement code moves a writer between nodes sharing one store with
 `target.attachCollection(id)`. Detach writes a final commit, closes the writer,
 and changes the catalog assignment. It does not delete the collection or change
 its incarnation. Uncommitted concurrent updates may be lost. A failed final
-commit is reported after the handoff, so the target can still attach.
+commit is reported after the handoff, so the target can still attach. A writer
+that had already failed (its collection answers "unavailable") skips the final
+commit and detaches successfully, dropping its unpublished updates unless an
+unresolved STATE swap publishes them before the target claims the writer.
 
 The source then answers "served by <target>"; the target serves the collection
 after attach succeeds. Followers keep their copies, and the source keeps its
@@ -485,9 +488,24 @@ leave it alone. Publication lock files are reserved and hidden from listings.
 Unfinished `*.tmp` data files are ignored by readers.
 
 Retirement removals are not directory-synced: a crash may restore obsolete
-names, but the durable tip does not reference them. A failed candidate is
-removed only if `STATE` definitely does not name it. An error response can still
-have an unknown outcome; a visible candidate alone does not prove a commit.
+names, but the durable tip does not reference them. If the first conditional
+write for a writer's commit is certified to have installed nothing and cannot
+apply later, the commit returns an error and the writer can commit its
+buffered changes with a fresh generation. The writer resolves an unknown
+outcome by reading `STATE` and, within the backend's retry budget, replaying
+the same conditional write. The built-in backends allow one immediate extra
+round. Once the condition is refused, recovery only reads. The writer can
+acknowledge an observed candidate after syncing it, including when a new
+owner retained that tip. A durability barrier failure after possible
+installation, or during confirmation, fails the writer and retains the
+candidate and its files, as do an unresolved outcome or a lost writer fence.
+The collection then answers "unavailable" until it is detached and attached,
+or the node restarts.
+
+Catalog updates and `STATE` creation, claims, and follower installs can
+reconcile a failed durability barrier by reading back matching bytes and
+syncing them successfully.
+
 Clients continue to use `incarnation:index_gen` tokens. Candidate generations
 are decimal and epochs are lowercase base36; tools resolve the candidate from
 `STATE` rather than sorting the directory listing.

@@ -16,7 +16,7 @@ struct ReadDemand {
   SegmentSet positions = SegmentSet::empty();
   SegmentSet norms = SegmentSet::empty(); // Term-associated here; field entries hold unconditional norms.
 
-  void add(MemPool& pool, uint8_t wanted, SegmentSet segments) {
+  void add(auto&& pool, uint8_t wanted, SegmentSet segments) {
     auto oldDocs = docs;
     auto oldPositions = positions;
     if (wanted & TERM_DOCS) docs = docs.unite(pool, segments);

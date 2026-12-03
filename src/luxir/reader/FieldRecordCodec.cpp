@@ -680,11 +680,13 @@ void readPart(Reader& in, Norms& norms) {
   norms.location = readLocation(in);
 }
 
+constexpr uint8_t SOURCE_BACKED_STORED = 0x80;
+
 void writePart(Writer& out, const Stored& stored) {
   out.writeVarUInt(stored.numChunks);
   out.writeVarUInt(stored.numDirtyChunks);
   out.writeVarUInt(stored.maxChunkBytes);
-  out.writeByte((uint8_t)stored.codec);
+  out.writeByte((uint8_t)stored.codec | (stored.sourceBacked ? SOURCE_BACKED_STORED : 0));
   out.writeVarUInt(stored.chunkTarget);
   out.writeVarUInt(stored.maxDocsPerChunk);
   writeLocation(out, stored.location);
@@ -699,7 +701,9 @@ void readPart(Reader& in, Stored& stored) {
   stored.numChunks = (int32_t)in.readVarUInt(INT32_MAX);
   stored.numDirtyChunks = (int32_t)in.readVarUInt(INT32_MAX);
   stored.maxChunkBytes = (int64_t)in.readVarUInt(INT64_MAX);
-  stored.codec = readMode<StoredChunkFormat::Codec>(in, in.readByte(), "stored codec");
+  auto options = in.readByte();
+  stored.sourceBacked = options & SOURCE_BACKED_STORED;
+  stored.codec = readMode<StoredChunkFormat::Codec>(in, options & ~SOURCE_BACKED_STORED, "stored codec");
   stored.chunkTarget = (uint32_t)in.readVarUInt(UINT32_MAX);
   stored.maxDocsPerChunk = (uint32_t)in.readVarUInt(UINT32_MAX);
   stored.location = readLocation(in);

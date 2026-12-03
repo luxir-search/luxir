@@ -48,19 +48,19 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
         continue;
       }
       for (; c < blockEnd && !full(); ++c) {
-        uint8_t state = stateAt(states, c, std::memory_order_relaxed);
+        uint8_t state = rawStateAt(states, c, std::memory_order_relaxed);
         if (state == STALE) {
           if (!moveState(states, c, STALE, FREEING)) continue;  // A fill claimed it first.
           uint64_t charge = file->pin.chargeFor((uint32_t)c, (uint32_t)c + 1);
           if (discard(*file, (uint32_t)c, 1)) {
-            setState(states, c, ABSENT);
+            moveOwnedState(states, c, FREEING, ABSENT);
             depopulate(*file, (uint32_t)c, 1);
             file->staleChunks.fetch_sub(1, std::memory_order_relaxed);
             counters.staleChunks.fetch_sub(1, std::memory_order_relaxed);
             unreserve(*file, charge);
             freed += charge;
           } else {
-            setState(states, c, STALE);
+            moveOwnedState(states, c, FREEING, STALE);
             counters.discardFailures.fetch_add(1, std::memory_order_relaxed);
           }
           wakeFreeing();
@@ -82,6 +82,7 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
           SpinGuard lock(stripe(*file, group));
           bool whole = ((uint64_t)group << 6) + 64 <= file->pin.chunks;
           if (whole) std::atomic_ref<uint64_t>(file->pin.summary[group >> 6]).fetch_and(~((uint64_t)1 << (group & 63)));
+          hook(HookPoint::BEFORE_RETIRE_CAS);
           retired = moveState(states, c, RESIDENT, RETIRED);
         }
         if (retired) {
@@ -168,6 +169,7 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
   growPassBuffers((size_t)(targetBytes >> shift) + 2);
   uint64_t bytes = 0;
   uint64_t staleFreed = 0;
+  hook(HookPoint::PASS_RETIRING);
   selectVictims(targetBytes, true, bytes, staleFreed);
   if (force && bytes + staleFreed < targetBytes) selectVictims(targetBytes, false, bytes, staleFreed);
   result.freedBytes = staleFreed;
@@ -229,7 +231,7 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
     uint64_t runBytes = file.pin.chargeFor(c, c + run);
     // Absent once the memory is gone. If it would not go, the chunks stay charged and are STALE: no
     // ask may take them for an ordinary miss and reserve the same memory a second time.
-    for (uint32_t x = 0; x < run; ++x) setState(states, c + x, discarded ? ABSENT : STALE);
+    for (uint32_t x = 0; x < run; ++x) moveOwnedState(states, c + x, FREEING, discarded ? ABSENT : STALE);
     wakeFreeing();
     file.residentBytes.fetch_sub(runBytes, std::memory_order_relaxed);
     counters.residentBytes.fetch_sub(runBytes, std::memory_order_relaxed);

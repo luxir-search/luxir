@@ -31,6 +31,11 @@ public:
 };
 } // namespace
 
+std::optional<std::chrono::milliseconds> Directory::publicationRetryDelay(int rounds) const noexcept {
+  if (rounds < 1) return std::chrono::milliseconds::zero();
+  return {};
+}
+
 std::optional<std::string> Directory::readAll(std::string_view name, OpenOptions options) {
   auto file = openFile(name, options);
   if (!file) return {};
@@ -221,23 +226,34 @@ void RAMDir::finishFile(File &file) {
 }
 
 std::optional<Directory::PublicationVersion> RAMDir::publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) {
-  if (condition.mode == PublishMode::CREATE_ONLY) {
-    std::lock_guard lock(mutex);
-    if (files.contains(name)) return {};
+  Entry entry{};
+  std::string key;
+  PublicationVersion published;
+  std::unique_lock lock(mutex, std::defer_lock);
+  try {
+    if (condition.mode == PublishMode::CREATE_ONLY) {
+      std::lock_guard guard(mutex);
+      if (files.contains(name)) return {};
+    }
+    StorageCharge charge(memory, bytes.size());
+    auto buffer = RAMInputFile::allocate(bytes.size());
+    if (!bytes.empty()) std::memcpy(buffer.get(), bytes.data(), bytes.size());
+    entry.file = std::make_shared<RAMInputFile>(std::move(buffer), bytes.size(), std::move(charge));
+    Signal::emit("publishWritten", this, &name);
+    Signal::emit("publishSynced", this, &name);
+    lock.lock();
+    auto current = files.find(name);
+    if (condition.mode == PublishMode::CREATE_ONLY && current != files.end()) return {};
+    if (condition.version && (current == files.end() || std::to_string(current->second.version) != *condition.version)) return {};
+    entry.version = ++nextVersion;
+    key = name;
+    published = std::to_string(entry.version);
+  } catch (...) {
+    throw PublicationNotApplied(currentExceptionInfo(ErrorKind::INTERNAL));
   }
-  StorageCharge charge(memory, bytes.size());
-  auto buffer = RAMInputFile::allocate(bytes.size());
-  if (!bytes.empty()) std::memcpy(buffer.get(), bytes.data(), bytes.size());
-  auto input = std::make_shared<RAMInputFile>(std::move(buffer), bytes.size(), std::move(charge));
-  Signal::emit("publishWritten", this, &name);
-  Signal::emit("publishSynced", this, &name);
-  std::lock_guard lock(mutex);
-  if (condition.mode == PublishMode::CREATE_ONLY && files.contains(name)) return {};
-  if (condition.version && (!files.contains(name) || PublicationVersion(std::to_string(files.find(name)->second.version)) != *condition.version)) return {};
-  auto version = ++nextVersion;
-  files[std::string(name)] = {std::move(input), version};
+  files[std::move(key)] = std::move(entry);
   materialized.store(true, std::memory_order_release);
-  return std::to_string(version);
+  return published;
 }
 
 std::optional<Directory::Publication> RAMDir::readPublished(std::string_view name) {

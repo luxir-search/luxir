@@ -534,8 +534,8 @@ public:
            float multiplier)
       : Query::Weight(context, query, flags), minScore(query.minScore),
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0) {
-      childWeight = query.child->buildWeight(
-          context, childFlags(flags),
+      childWeight = context.buildChildWeight(
+          query, *query.child, childFlags(flags),
           1.0f);
       // Only preparation traits carry over: match-all, constant
       // counts, and count/top-k composition all describe the child's

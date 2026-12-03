@@ -33,14 +33,17 @@ StoredFieldsMetadata::StoredFieldsMetadata(std::shared_ptr<InputFile> file, cons
     if (term.isNull()) invalid("stored fields: truncated member name");
     names.push_back(term);
   }
-  backed.assign(names.size(), false);
-  auto numBacked = input.tryVint();
-  if (!numBacked) invalid(numBacked.error());
-  for (uint64_t i = 0; i < *numBacked; i++) {
-    auto id = input.tryVint();
-    if (!id) invalid(id.error());
-    if (*id >= names.size()) invalid("stored fields: source-backed field id out of range");
-    backed[*id] = true;
+  if (stored.sourceBacked) {
+    auto numBacked = input.tryVint();
+    if (!numBacked) invalid(numBacked.error());
+    if (*numBacked == 0 || *numBacked > names.size()) invalid("stored fields: invalid source-backed field count");
+    backed.assign(names.size(), false);
+    for (uint64_t i = 0; i < *numBacked; i++) {
+      auto id = input.tryVint();
+      if (!id) invalid(id.error());
+      if (*id >= names.size() || backed[*id]) invalid("stored fields: invalid source-backed field id");
+      backed[*id] = true;
+    }
   }
   if (input.left() != 0) invalid("stored fields: trailing name bytes");
 }
@@ -92,20 +95,27 @@ struct StoredFieldsMetadata::StoredDictionaryResource {
 
 StoredFieldsMetadata::~StoredFieldsMetadata() { delete dictionaryResource.load(std::memory_order_relaxed); }
 
-const StoredFieldsMetadata::StoredDictionaryResource* StoredFieldsMetadata::openDictionary() const {
+const StoredFieldsMetadata::StoredDictionaryResource* StoredFieldsMetadata::openDictionary(bool residentOnly) const {
   if (!dictionaryPart) return nullptr;
+  if (auto* opened = dictionaryResource.load(std::memory_order_acquire)) return opened;
+  std::optional<ResourceReadScope> staging;
+  if (residentOnly) {
+    staging.emplace(ReadRole::PERSISTENT);
+    if (!staging->scope.tryPin(ReadPart(*file, dictionaryPart.location.offset(),
+                                       dictionaryPart.bytes, PartKind::STORED).whole())) return nullptr;
+  }
   return acquire(dictionaryResource, [&] {
     return std::make_unique<StoredDictionaryResource>(file, dictionaryPart);
   }, [](const StoredDictionaryResource& entry) { accountOpened(sizeof(entry)); });
 }
 
 std::string_view StoredFieldsMetadata::dictionary() const {
-  auto* resource = openDictionary();
+  auto* resource = openDictionary(false);
   return resource ? std::string_view(resource->bytes) : std::string_view();
 }
 
-const StoredDecompressionDictionary* StoredFieldsMetadata::decompressionDictionary() const {
-  auto* resource = openDictionary();
+const StoredDecompressionDictionary* StoredFieldsMetadata::decompressionDictionary(bool residentOnly) const {
+  auto* resource = openDictionary(residentOnly);
   if (!resource) return nullptr;
   return acquire(resource->decoder, [&] {
     return std::make_unique<StoredDecompressionDictionary>(std::string_view(resource->bytes));
@@ -286,7 +296,7 @@ const NumColumnFormat::LeafMeta* PostingsReader::openNumericLeafMeta(const Decod
   return &resource->view;
 }
 
-const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFieldRecord& fieldInfo) {
+const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFieldRecord& fieldInfo, bool residentOnly) {
   if (!fieldInfo.stored()) return nullptr;
   auto* head = storedResources.load(std::memory_order_acquire);
   std::unique_ptr<StoredResource> fresh;
@@ -298,6 +308,13 @@ const StoredFieldsMetadata* PostingsReader::openStoredMetadata(const DecodedFiel
       const auto* canonical = this->fieldInfo(fieldInfo.ordinal);
       if (!canonical) throw std::out_of_range("opened field ordinal");
       if (!canonical->stored()) throw std::invalid_argument("opened field type differs from its record");
+      std::optional<ResourceReadScope> staging;
+      if (residentOnly) {
+        staging.emplace(ReadRole::PERSISTENT);
+        if (!staging->scope.tryPin(core().part(canonical->stored()->names(), PartKind::STORED_INDEX).whole())) {
+          return nullptr;
+        }
+      }
       fresh = std::make_unique<StoredResource>(*this, *canonical);
     }
     fresh->next = head;

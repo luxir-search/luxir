@@ -48,8 +48,13 @@ void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
   auto& membership = planning.pruning->membership(query, planning);
   auto previousPlanning = std::exchange(rootPlanning, &planning);
-  auto previousSegments = std::exchange(rootSegments, membership.mask.consumers());
-  auto restore = scope_guard([&] { rootPlanning = previousPlanning; rootSegments = previousSegments; });
+  auto previousQuery = std::exchange(rootQuery, &query);
+  auto previousMembership = std::exchange(rootMembership, &membership);
+  auto restore = scope_guard([&] {
+    rootPlanning = previousPlanning;
+    rootQuery = previousQuery;
+    rootMembership = previousMembership;
+  });
   if (!membership.mask.none() || query.mayRequirePreparation()) {
     child(query, planning, flags, multiplier);
   }
@@ -59,20 +64,29 @@ void ReadDeclarer::child(const Query& query, Query::PlanningContext& planning,
                          int32_t flags, float multiplier) {
   if (suppresses(query)) return;
   auto previousPlanning = rootPlanning;
-  auto previousSegments = rootSegments;
-  if (rootPlanning != &planning) { rootPlanning = &planning; rootSegments = {}; }
-  auto restore = scope_guard([&] { rootPlanning = previousPlanning; rootSegments = previousSegments; });
+  auto previousMembership = rootMembership;
+  if (rootPlanning != &planning) {
+    rootPlanning = &planning;
+    rootMembership = nullptr;
+  }
+  auto restore = scope_guard([&] { rootPlanning = previousPlanning; rootMembership = previousMembership; });
   query.declareReads(*this, planning, flags, multiplier);
+}
+
+void ReadDeclarer::independentChild(const Query& query, Query::PlanningContext& planning, int32_t flags) {
+  auto* previous = std::exchange(rootMembership, nullptr);
+  auto restore = scope_guard([&] { rootMembership = previous; });
+  child(query, planning, flags);
 }
 
 void ReadDeclarer::term(Query::PlanningContext& planning, std::string_view field,
                         std::string_view term, uint8_t products) {
-  auto segments = rootPlanning == &planning ? rootSegments : SegmentSet();
+  auto segments = rootPlanning == &planning && rootMembership ? rootMembership->mask.consumers() : SegmentSet();
   record(planning, field, term, products, segments);
 }
 
 void ReadDeclarer::field(Query::PlanningContext& planning, std::string_view field, uint8_t products) {
-  auto segments = rootPlanning == &planning ? rootSegments : SegmentSet();
+  auto segments = rootPlanning == &planning && rootMembership ? rootMembership->mask.consumers() : SegmentSet();
   record(planning, field, std::nullopt, products, segments);
 }
 
@@ -83,8 +97,17 @@ void ReadDeclarer::record(Query::PlanningContext& planning, std::string_view fie
 #ifndef NDEBUG
   cache.assertOwner();
 #endif
-  if (term) cache.declareTerm(field, *term, products, segments);
-  else cache.declareField(field, products, segments);
+  if (!guardProducts || rootPlanning != &planning || !rootMembership || rootMembership->mask.proofFinal() || segments.none()
+      || rootQuery->getKind() == QueryKind::TERM || QueryPruning::disableForTests || !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))) {
+    if (term) cache.declareTerm(field, *term, products, segments);
+    else cache.declareField(field, products, segments);
+    return;
+  }
+  auto& fieldInfo = cache.declareField(field);
+  auto* termInfo = term ? &cache.declareTerm(field, *term, TERM_STATS) : nullptr;
+  auto entry = consumers.try_emplace(rootMembership, *rootQuery, planning, *rootMembership,
+                                     consumers.get_allocator().resource()).first;
+  addStreamUse(entry->second.products, {&fieldInfo, termInfo, {}, &rootMembership->mask, products});
 }
 
 void Query::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t, float) const {

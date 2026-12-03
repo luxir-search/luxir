@@ -3237,6 +3237,48 @@ TEST(headroom_materialization_reserves_only_its_protection_and_preserves_it_on_f
   CHECK_EQ(fx.engine->used.load(), before);
 }
 
+#ifndef CACHE_TEST_OLD_CORE
+TEST(counted_readers_race_reclaim_and_refill) {
+  constexpr uint32_t lanes = 16;
+  Fixture fx(smallOptions(), false);
+  auto source = std::make_shared<GateSource>("counted readers", lanes * kChunk);
+  auto file = fx.open(source);
+  auto& image = *pinFile(*file);
+  fx.warm(file, *source, 0, source->size());
+
+  std::barrier start(5);
+  std::vector<std::thread> readers;
+  for (uint32_t worker = 0; worker < 4; ++worker) {
+    readers.emplace_back([&, worker] {
+      for (uint32_t i = 0; i < 4000; ++i) {
+        uint32_t first = 2 * ((i + worker) % (lanes / 2));
+        auto& word = image.states[first >> 3];
+        uint64_t units = readerUnits(first, first + 1);
+        auto result = acquireReaders<false, false>(word, units, nullptr);
+        if (!i) {
+          CHECK(result == ReaderDecline::NONE);
+          start.arrive_and_wait();
+        }
+        if (result == ReaderDecline::NONE) {
+          uint64_t offset = first * kChunk;
+          CHECK(checkPattern(image.base + offset, offset, 2 * kChunk));
+          releaseReaders<false>(word, units, nullptr);
+        }
+      }
+    });
+  }
+  start.arrive_and_wait();
+  uint64_t discarded = 0;
+  for (int i = 0; i < 256; ++i) {
+    discarded += fx.cache->reclaim(source->size(), true);
+    fx.warm(file, *source, 0, source->size());
+  }
+  for (auto& reader : readers) reader.join();
+  CHECK(discarded > 0);
+  for (uint32_t i = 0; i < lanes; ++i) CHECK_EQ(rawStateAt(image.states, i), RESIDENT);
+}
+#endif
+
 TEST(headroom_entry_switch_orderings) {
   for (auto where : {HookPoint::HEADROOM_ENTER, HookPoint::HEADROOM_VALIDATE}) {
     auto options = smallOptions(); options.headroom = true;

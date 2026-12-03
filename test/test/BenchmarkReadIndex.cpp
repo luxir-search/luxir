@@ -11,7 +11,7 @@ std::string_view benchmarkReadMode() {
   return mode ? std::string_view(mode) : std::string_view();
 }
 
-BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mode) {
+BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mode, uint64_t chunkBytes) {
   if (mode.empty()) { view = writer.snapshots.readers.getReader(); return; }
   if (mode != "ram" && mode != "mmap" && mode != "cache-ram" && mode != "cache-fs") {
     throw std::invalid_argument("LUXIR_BENCH_READ must be ram, mmap, cache-ram or cache-fs");
@@ -40,6 +40,7 @@ BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mod
   if (mode.starts_with("cache-")) {
     cache::CacheOptions options;
     options.capacityBytes = budget;
+    options.chunkBytes = chunkBytes;
     const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
     options.headroom = !headroom || std::string_view(headroom) != "0";
     options.reclaimReserveBytes = 0; // Capacity fits the corpus; keep the warm measurement free of background passes.

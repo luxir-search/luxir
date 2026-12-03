@@ -11,7 +11,6 @@
 #include <functional>
 #include <optional>
 #include <string>
-#include <map>
 #include <mutex>
 #include <span>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -914,18 +913,16 @@ private:
   uint64_t applyDeletes(const SegmentDeletes& target);
   bool finishMergeTail(bool publishOnDrain, MergeSourceSet stalledSources);
   bool mergeSegmentsBody(MergeMessage& msg);
-  std::once_flag dictionariesSeeded;
-  std::map<std::string, StoredDictionaryRegistry::Token, std::less<>> seedTokens;  // set at open, then read-only
-  void seedDictionariesOnce();
+  std::once_flag sourceDictionaryRecovered;
+  std::optional<StoredDictionaryRegistry::Token> sourceSeedToken;  // set at open, then read-only
   void seedSourceDictionary(std::vector<FileDescriptor> files);
   void mergeSourceFiles(const std::vector<SegInfo*>& segs, SourceDocMap docMap,
                         const Schema& schema, SegInfo& out, std::string& relocatedFile);
   std::vector<std::string> unreferencedSharedFilesLocked(const std::vector<std::unique_ptr<SegInfo>>& dead);
 
 public:
-  // Recovers the dictionaries trained before the writer opened (once; every
-  // merge calls it first). Opening does not, so that it reads no segment data.
-  void seedDictionaries();
+  // Recovers the source dictionary trained before the writer opened.
+  void recoverSourceDictionary();
   // Resolves msg's patches against the published documents, on the thread
   // that handles msg, into msg.patchSpeculations: the resolving commit then
   // only checks that each id's base is still the same document. Never throws;

@@ -300,7 +300,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     // meantime ends the run, and what was reserved for the chunks after it goes back.
     uint64_t unused = need;
     uint32_t claimed = runFirst;
-    for (; claimed < c; ++claimed) setState(states, claimed, LOADING);
+    for (; claimed < c; ++claimed) moveOwnedState(states, claimed, ABSENT, LOADING);
     for (; claimed < end; ++claimed) {
       uint64_t charge = file.pin.chargeFor(claimed, claimed + 1);
       if (unused >= charge && moveState(states, claimed, ABSENT, LOADING)) {
@@ -553,7 +553,9 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
         file.queueHead = fetch;
         if (!file.queueTail) file.queueTail = fetch;
       } else {
+        hook(HookPoint::FILL_PUBLISHING);
         publish(file, first, first + count);
+        hook(HookPoint::FILL_PUBLISHED);
         file.active.erase(first);
         waiters.swap(fetch->waiters);
       }
@@ -605,7 +607,7 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
     std::vector<Demand*> waiting;
     {
       std::lock_guard<std::mutex> lock(file.loadMu);
-      for (uint32_t x = 0; x < chunks; ++x) setState(file.pin.states, from + x, gone ? ABSENT : STALE);
+      for (uint32_t x = 0; x < chunks; ++x) moveOwnedState(file.pin.states, from + x, LOADING, gone ? ABSENT : STALE);
       if (!gone) {
         for (uint32_t x = 0; x < chunks; ++x) {
           std::atomic_ref<uint32_t> populated(file.blockPopulated[(from + x) >> kBlockShift]);
