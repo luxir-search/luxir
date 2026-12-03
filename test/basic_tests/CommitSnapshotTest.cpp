@@ -706,3 +706,14 @@ TEST_F(CommitSnapshotTest, failedSegmentRetirementIsRetried) {
   }
   EXPECT_FALSE(writer->dir.openFile(old->manifestName()));
 }
+
+TEST_F(CommitSnapshotTest, base36TmpEpochNamesAreIndexFiles) {
+  constexpr uint64_t epoch = 38401;
+  auto live = Postings::getLiveDocsFileName(Postings::segmentKey(12, 2), 3, epoch);
+  ASSERT_TRUE(live.ends_with(".tmp"));
+  for (const auto& file : {live, Manifest::name(3, epoch), Postings::getSourceFileName(1, epoch),
+                          Postings::getSegmentOverlayFileName(12, "Geo_Shape.X", 3, 1, 2, epoch)}) {
+    EXPECT_TRUE(Manifest::indexFile(file)) << file;
+    EXPECT_EQ(epoch, Manifest::fileEpoch(file)) << file;
+  }
+}
