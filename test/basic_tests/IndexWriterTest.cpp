@@ -3964,6 +3964,52 @@ TEST_F(IndexWriterTest, mergeRetriesLiveDocsDiffBeforeSwap) {
   test::expectValidInventory(writer->dir, *test::readDurableIndexInfo(writer->dir));
 }
 
+TEST_F(IndexWriterTest, failureAfterEmptySwapKeepsRetiredSourcesRetargeted) {
+  test::CollectionHelper helper("empty_swap");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  for (auto id : {"a", "b"}) ASSERT_TRUE(helper.index(test::flatdoc("id", id), UpdateMessage::COMMIT).success);
+  writer->updateGraph->wait_for_all();
+  // Retain the retired records so the rollback decision is observable even
+  // if the release worker would otherwise have destroyed them.
+  std::vector<SegInfo*> pinned;
+  for (auto& [id, source] : writer->segInfos) {
+    ++source->preparationPins;
+    pinned.push_back(source.get());
+  }
+  auto unpin = scope_guard([&] {
+    for (auto* source : pinned) --source->preparationPins;
+  });
+  std::promise<void> started, resume;
+  auto release = resume.get_future();
+  Signal::listen("mergeStart", [&](void*, void*, void*) -> void* {
+    started.set_value();
+    release.wait();
+    return nullptr;
+  });
+  Signal::listen("mergeSwap", [](void*, void*, void*) -> void* { throw std::runtime_error("after empty swap"); });
+  ExpectLog quiet("after empty swap");
+  auto merge = std::async(std::launch::async, [&] {
+    test::CollectionHelper::UpdateBuilder request;
+    return helper.submit(request.commit(true, 1));
+  });
+  {
+    auto unblock = scope_guard([&] { resume.set_value(); });
+    EXPECT_EQ(std::future_status::ready, started.get_future().wait_for(std::chrono::seconds(10)));
+    EXPECT_TRUE(helper.deleteByIds({"a", "b"}, UpdateMessage::COMMIT).success);
+  }
+  EXPECT_FALSE(merge.get().success);
+  writer->updateGraph->wait_for_all();
+  Signal::unlisten("mergeSwap");
+  Signal::unlisten("mergeStart");
+  auto failure = writer->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_FALSE(failure->outputPublished);
+  for (auto* source : pinned) EXPECT_EQ(failure->outputSegId, source->mergedIntoSegId);
+  EXPECT_TRUE(segmentPrefixAbsent(writer->dir, failure->outputSegId, 1));
+  EXPECT_TRUE(test::readDurableIndexInfo(writer->dir)->segments.empty());
+}
+
 TEST_F(IndexWriterTest, failedMergeLiveDocsDiffPreservesSources) {
   LuxirConfig config;
   config.store.checked_dir.sync = "throw";
