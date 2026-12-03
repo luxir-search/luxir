@@ -386,6 +386,7 @@ public:
       int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
       if (fd < 0) throw FileIOException("Cannot open directory for fsync: " + path.string() + ": " + strerror(errno));
       auto close = scope_guard([&] { ::close(fd); });
+      Signal::emit("fsDirectorySyncOpened", (void*)&path, &fd);
       if (::fsync(fd) < 0) throw FileIOException("Directory fsync failed: " + path.string() + ": " + strerror(errno));
       Signal::emit("fsSynced", (void*)&path);
     };

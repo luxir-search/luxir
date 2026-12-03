@@ -5,6 +5,7 @@
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "test/StorageTestUtils.h"
+#include <glaze/glaze.hpp>
 #include <gtest/gtest.h>
 #include <array>
 #include <iostream>
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <memory>
 #include <latch>
+#include <format>
 
 #include <CLI/CLI.hpp>
 #include <oneapi/tbb/flow_graph.h>
@@ -27,12 +29,14 @@
 
 #include "luxir/index/IndexWriter.h"
 #include "luxir/store/CheckedDirFactory.h"
+#include "luxir/store/DelegatingDirectory.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/Uuid.h"
 #include <future>
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
@@ -4898,6 +4902,31 @@ TEST_F(IndexWriterTest, statePublicationLostReplyReconcilesTheTip) {
   EXPECT_EQ(1, IndexReader(dir).liveDocs());
 }
 
+TEST_F(IndexWriterTest, statePublishedListenerCannotCertifyNonApplication) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto before = IncarnationState::read(dir).value();
+  bool injected = false;
+  Signal::listen("statePublished", [&](void* source, void*, void*) -> void* {
+    if (source == &dir && !injected) {
+      injected = true;
+      throw PublicationNotApplied(FileIOException("lost reply after STATE applied").info());
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("statePublished"); });
+  addDoc(writer);
+  auto committed = writer.commit();
+  ASSERT_TRUE(committed);
+  EXPECT_TRUE(injected);
+  EXPECT_TRUE(Manifest::read(dir, committed->index_gen, before.value.epoch));
+  EXPECT_FALSE(writer.isClosed());
+  addDoc(writer);
+  EXPECT_TRUE(writer.commit());
+  EXPECT_EQ(2, IndexReader(dir).liveDocs());
+}
+
 TEST_F(IndexWriterTest, statePublicationLostReplyAfterTakeoverFencesWriter) {
   RAMDir dir;
   CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(dir);
@@ -4919,6 +4948,387 @@ TEST_F(IndexWriterTest, statePublicationLostReplyAfterTakeoverFencesWriter) {
   EXPECT_TRUE(first.isClosed());
   EXPECT_EQ(2u, test::readDurableIndexInfo(dir)->writer_epoch);
   EXPECT_EQ(2, IndexReader(dir).liveDocs());
+}
+
+namespace {
+// Owns the first request after timing out. The real directory arbitrates all
+// deliveries, regardless of which request reaches it first.
+class PendingStateDirectory : public DelegatingDirectory {
+public:
+  struct Swap {
+    std::vector<std::byte> bytes;
+    PublishCondition condition;
+  };
+  bool defer = false;
+  int extraRounds = 1;
+  int sends = 0, applications = 0;
+  std::function<void()> queued;
+  std::function<void()> afterRead;
+  std::function<std::optional<PublicationVersion>(const Swap&)> replay;
+private:
+  std::optional<Swap> pending;
+public:
+  PendingStateDirectory() : DelegatingDirectory(std::make_shared<RAMDir>()) {}
+
+  std::optional<PublicationVersion> apply(const Swap& swap) {
+    auto applied = delegate->publishFile("STATE", swap.bytes, swap.condition);
+    if (applied) ++applications;
+    return applied;
+  }
+
+  std::optional<PublicationVersion> deliver() {
+    auto swap = std::move(pending).value();
+    pending.reset();
+    return apply(swap);
+  }
+
+  std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes,
+                                                PublishCondition condition) override {
+    if (name != "STATE" || !defer) return delegate->publishFile(name, bytes, condition);
+    Swap swap{{bytes.begin(), bytes.end()}, condition};
+    if (++sends == 1) {
+      pending = std::move(swap);
+      if (queued) queued();
+      throw FileIOException("first STATE request timed out");
+    }
+    if (pending) {
+      EXPECT_EQ(pending->condition.mode, swap.condition.mode);
+      EXPECT_EQ(pending->condition.version, swap.condition.version);
+      EXPECT_EQ(pending->bytes, swap.bytes);
+    }
+    return replay ? replay(swap) : apply(swap);
+  }
+
+  std::optional<Publication> readPublished(std::string_view name) override {
+    auto observed = delegate->readPublished(name);
+    if (name == "STATE" && defer && afterRead) afterRead();
+    return observed;
+  }
+
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    if (rounds < extraRounds) return std::chrono::milliseconds::zero();
+    return {};
+  }
+};
+}
+
+TEST_F(IndexWriterTest, definiteStateFailureLeavesWriterUsable) {
+  for (auto signal : {"publishWritten", "publishSynced"}) {
+    SCOPED_TRACE(signal);
+    RAMDir dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    auto before = IncarnationState::read(dir).value();
+    auto generation = test::readDurableIndexInfo(dir)->index_gen;
+    int sends = 0;
+    Signal::listen(signal, [&](void* source, void* name, void*) -> void* {
+      if (source == &dir && *(std::string_view*)name == "STATE") {
+        ++sends;
+        throw StorageMemoryLimitError();
+      }
+      return nullptr;
+    });
+    auto unlisten = scope_guard([&] { Signal::unlisten(signal); });
+    addDoc(writer);
+    EXPECT_THROW(writer.commit(), PublicationNotApplied);
+    Signal::unlisten(signal);
+    EXPECT_EQ(1, sends);
+    auto after = IncarnationState::read(dir).value();
+    EXPECT_EQ(before.version, after.version);
+    EXPECT_EQ(before.value.tip, after.value.tip);
+    EXPECT_FALSE(dir.openFile(Manifest::name(generation + 1, before.value.epoch)));
+    EXPECT_FALSE(writer.isClosed());
+    ASSERT_EQ(generation + 2, writer.commit()->index_gen);
+    EXPECT_EQ(1, IndexReader(dir).liveDocs());
+  }
+}
+
+TEST_F(IndexWriterTest, lostStateReplyAndObservationResolveAfterRefusal) {
+  for (int lostReads : {1, 2}) {
+    SCOPED_TRACE(lostReads);
+    PendingStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    dir.defer = true;
+    dir.extraRounds = lostReads;
+    std::optional<Directory::PublicationVersion> applied;
+    dir.queued = [&] { applied = dir.deliver(); };
+    dir.replay = [&](const auto& swap) {
+      auto result = dir.apply(swap);
+      EXPECT_FALSE(result);
+      return result;
+    };
+    int reads = 0;
+    dir.afterRead = [&] { if (++reads <= lostReads) throw FileIOException("STATE observation lost"); };
+    addDoc(writer);
+    auto committed = writer.commit();
+    ASSERT_TRUE(committed);
+    EXPECT_EQ(2, dir.sends);
+    EXPECT_EQ(1, dir.applications);
+    EXPECT_EQ(lostReads + 1, reads);
+    ASSERT_TRUE(applied);
+    EXPECT_EQ(*applied, IncarnationState::read(dir.underlying())->version);
+    EXPECT_EQ(committed->index_gen, IndexReader(dir.underlying()).commitId());
+
+    dir.defer = false;
+    addDoc(writer);
+    EXPECT_TRUE(writer.commit());
+    EXPECT_EQ(2, IndexReader(dir).liveDocs());
+  }
+}
+
+TEST_F(IndexWriterTest, unresolvedStateSwapKeepsOutstandingCandidate) {
+  for (bool rejected : {false, true}) {
+    SCOPED_TRACE(rejected);
+    PendingStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    auto before = IncarnationState::read(dir).value();
+    auto generation = test::readDurableIndexInfo(dir)->index_gen + 1;
+    dir.defer = true;
+    dir.replay = [=](const auto&) -> std::optional<Directory::PublicationVersion> {
+      if (rejected) throw PublicationNotApplied(FileIOException("replay rejected before send").info());
+      throw FileIOException("replay reply lost");
+    };
+    addDoc(writer);
+    try {
+      writer.commit();
+      ADD_FAILURE() << "claimed success with a pending STATE request";
+    } catch (const FileIOException& e) {
+      EXPECT_STREQ("first STATE request timed out", e.what());
+      EXPECT_EQ(nullptr, dynamic_cast<const PublicationNotApplied*>(&e));
+    }
+    EXPECT_TRUE(writer.isClosed());
+    EXPECT_EQ(2, dir.sends);
+    EXPECT_EQ(0, dir.applications);
+    EXPECT_EQ(before.version, IncarnationState::read(dir)->version);
+    auto candidate = Manifest::read(dir, generation, before.value.epoch);
+    ASSERT_TRUE(candidate);
+    std::pmr::monotonic_buffer_resource arena;
+    test::expectValidInventory(dir, Manifest::decode(candidate, arena));
+    auto delivered = dir.deliver();
+    ASSERT_TRUE(delivered);
+    EXPECT_EQ(*delivered, IncarnationState::read(dir)->version);
+    IndexReader reader(dir);
+    EXPECT_EQ(generation, reader.commitId());
+    EXPECT_EQ(1, reader.liveDocs());
+  }
+}
+
+TEST_F(IndexWriterTest, lateStateRequestAndReplayApplyOnlyOnce) {
+  for (bool firstWins : {false, true}) {
+    SCOPED_TRACE(firstWins);
+    PendingStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    dir.defer = true;
+    dir.replay = [&](const auto& swap) {
+      if (firstWins) { EXPECT_TRUE(dir.deliver()); }
+      auto applied = dir.apply(swap);
+      if (!firstWins) { EXPECT_FALSE(dir.deliver()); }
+      EXPECT_EQ(!firstWins, applied.has_value());
+      return applied;
+    };
+    addDoc(writer);
+    auto committed = writer.commit();
+    ASSERT_TRUE(committed);
+    EXPECT_EQ(2, dir.sends);
+    EXPECT_EQ(1, dir.applications);
+    IndexReader reader(dir);
+    EXPECT_EQ(committed->index_gen, reader.commitId());
+    EXPECT_EQ(1, reader.liveDocs());
+  }
+}
+
+TEST_F(IndexWriterTest, takeoverBetweenStateObservationAndReplayFencesWriter) {
+  PendingStateDirectory dir;
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(dir.underlying());
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  auto before = IncarnationState::read(dir).value();
+  dir.defer = true;
+  int reads = 0;
+  dir.afterRead = [&] { ++reads; };
+  dir.replay = [&](const auto& swap) {
+    EXPECT_EQ(1, reads);
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+    EXPECT_FALSE(dir.deliver());
+    return dir.apply(swap);
+  };
+  addDoc(first);
+  EXPECT_THROW(first.commit(), WriterSupersededError);
+  EXPECT_TRUE(first.isClosed());
+  EXPECT_EQ(2, dir.sends);
+  EXPECT_EQ(0, dir.applications);
+  auto current = IncarnationState::read(dir.underlying()).value();
+  EXPECT_EQ(before.value.epoch + 1, current.value.epoch);
+  EXPECT_EQ(before.value.tip, current.value.tip);
+}
+
+TEST_F(IndexWriterTest, invalidOrConflictingStateStopsRecovery) {
+  for (bool invalid : {false, true}) {
+    SCOPED_TRACE(invalid);
+    PendingStateDirectory dir;
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    auto before = IncarnationState::read(dir).value();
+    auto generation = test::readDurableIndexInfo(dir)->index_gen;
+    dir.defer = true;
+    dir.queued = [&] {
+      auto changed = before.value;
+      ++changed.rev;
+      changed.tip = Manifest::tip(generation + 2, changed.epoch);
+      auto bytes = invalid ? "{" : glz::write_json(changed).value();
+      EXPECT_TRUE(dir.underlying().publishFile("STATE", std::as_bytes(std::span(bytes)),
+          Directory::PublishCondition::match(before.version)));
+    };
+    addDoc(writer);
+    try {
+      writer.commit();
+      ADD_FAILURE() << "claimed success against invalid or conflicting STATE";
+    } catch (const std::runtime_error& e) {
+      EXPECT_STREQ(invalid ? "first STATE request timed out" : "STATE publication conflict within one writer epoch", e.what());
+    }
+    EXPECT_EQ(1, dir.sends);
+    EXPECT_TRUE(writer.isClosed());
+  }
+}
+
+TEST_F(IndexWriterTest, firstStateObservationConfirmsTipRetainedByNewOwner) {
+  PendingStateDirectory dir;
+  auto& store = dir.underlying();
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(store);
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  std::optional<CommitId> later;
+  dir.defer = true;
+  dir.queued = [&] {
+    EXPECT_TRUE(dir.deliver());
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+  };
+  int reads = 0;
+  dir.afterRead = [&] {
+    if (++reads != 1) return;
+    ASSERT_TRUE(second);
+    addDoc(*second);
+    later = second->commit();
+  };
+  addDoc(first);
+  auto committed = first.commit();
+  ASSERT_TRUE(committed);
+  ASSERT_TRUE(later);
+  EXPECT_EQ(1, reads);
+  EXPECT_EQ(1, dir.sends);
+  EXPECT_EQ(1, dir.applications);
+  EXPECT_EQ(committed->index_gen + 1, later->index_gen);
+  EXPECT_EQ(later->index_gen, IndexReader(store).commitId());
+
+  dir.defer = false;
+  addDoc(first);
+  EXPECT_THROW(first.commit(), WriterSupersededError);
+  EXPECT_TRUE(first.isClosed());
+  EXPECT_EQ(2, IndexReader(store).liveDocs());
+}
+
+TEST_F(IndexWriterTest, retainedTipStillFencesTheOldWritersNextCommit) {
+  PendingStateDirectory dir;
+  auto& store = dir.underlying();
+  CommitSnapshotRegistry firstSnapshots(test::reserveIncarnation(dir)), secondSnapshots(store);
+  IndexWriter first(firstSnapshots);
+  std::unique_ptr<IndexWriter> second;
+  dir.defer = true;
+  dir.queued = [&] {
+    EXPECT_TRUE(dir.deliver());
+    second = std::make_unique<IndexWriter>(secondSnapshots);
+  };
+  addDoc(first);
+  auto committed = first.commit();
+  ASSERT_TRUE(committed);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(committed->index_gen, Manifest::load(store).generation);
+  auto retained = store.readPublished("STATE");
+  ASSERT_TRUE(retained);
+
+  dir.defer = false;
+  addDoc(first);
+  EXPECT_THROW(first.commit(), WriterSupersededError);
+  EXPECT_TRUE(first.isClosed());
+  auto after = store.readPublished("STATE");
+  ASSERT_TRUE(after);
+  EXPECT_EQ(retained->bytes, after->bytes);
+  EXPECT_EQ(retained->version, after->version);
+}
+
+TEST_F(IndexWriterTest, failedConfirmingStateSyncRetainsTheCandidate) {
+  auto path = std::filesystem::absolute(std::filesystem::temp_directory_path()) / ("luxir-confirm-state-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  FSDirectory dir(path);
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto before = test::readDurableIndexInfo(dir);
+  bool replyLost = false;
+  int syncs = 0;
+  Signal::listen("statePublished", [&](void* source, void*, void*) -> void* {
+    if (source != &dir) return nullptr;
+    replyLost = true;
+    throw FileIOException("lost reply");
+  });
+  Signal::listen("fsDirectorySyncOpened", [&](void* directory, void*, void*) -> void* {
+    if (*(const std::filesystem::path*)directory == path && replyLost) {
+      ++syncs;
+      throw FileIOException("confirming STATE sync failed");
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("statePublished");
+    Signal::unlisten("fsDirectorySyncOpened");
+  });
+  addDoc(writer);
+  EXPECT_THROW(writer.commit(), FileIOException);
+  EXPECT_EQ(1, syncs);
+  EXPECT_TRUE(writer.isClosed());
+  auto candidate = Manifest::read(dir, before->index_gen + 1, before->writer_epoch);
+  ASSERT_TRUE(candidate);
+  std::pmr::monotonic_buffer_resource arena;
+  test::expectValidInventory(dir, Manifest::decode(candidate, arena));
+}
+
+TEST_F(IndexWriterTest, stateDirectorySyncFailureCannotAcknowledgeCommit) {
+  auto path = std::filesystem::absolute(std::filesystem::temp_directory_path()) / ("luxir-state-sync-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  FSDirectory dir(path);
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto generation = test::readDurableIndexInfo(dir)->index_gen;
+  int pipe[2];
+  ASSERT_EQ(0, ::pipe(pipe));
+  auto close = scope_guard([&] { ::close(pipe[0]); ::close(pipe[1]); });
+  bool publishingState = false;
+  int syncs = 0;
+  Signal::listen("publishSynced", [&](void* source, void* name, void*) -> void* {
+    if (source == &dir && *(std::string_view*)name == "STATE") publishingState = true;
+    return nullptr;
+  });
+  Signal::listen("fsDirectorySyncOpened", [&](void* directory, void* fd, void*) -> void* {
+    if (publishingState && *(const std::filesystem::path*)directory == path && ++syncs == 1) {
+      EXPECT_GE(::dup2(pipe[0], *(int*)fd), 0);
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("publishSynced");
+    Signal::unlisten("fsDirectorySyncOpened");
+  });
+  addDoc(writer);
+  EXPECT_THROW(writer.commit(), PublicationNotDurable);
+  EXPECT_TRUE(writer.isClosed());
+  EXPECT_EQ(1, syncs);
+  EXPECT_EQ(generation, snapshots.snapshot()->id.index_gen);
+  Signal::unlisten("fsDirectorySyncOpened");
+  EXPECT_EQ(generation + 1, test::readDurableIndexInfo(dir)->index_gen);
+  std::array<std::string, 1> names{"STATE"};
+  EXPECT_NO_THROW(dir.sync(names));
 }
 
 TEST_F(IndexWriterTest, stateTipIgnoresHigherUnpublishedCandidates) {

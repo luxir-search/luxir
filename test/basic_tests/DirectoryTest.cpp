@@ -662,23 +662,70 @@ TEST_F(DirectoryTest, publicationAndDurableDeletion) {
 TEST_F(DirectoryTest, publicationFailureBeforeInstallKeepsOriginal) {
   auto path = getTempDir();
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
-  FSDirectory dir(path);
-  auto original = std::as_bytes(std::span("original", 8));
-  ASSERT_TRUE(dir.publishFile("root", original, Directory::PublishMode::REPLACE));
-  for (auto signal : {"publishWritten", "publishSynced"}) {
-    Signal::listen(signal, [](void*, void*, void*) -> void* { throw FileIOException("injected"); });
-    auto unlisten = scope_guard([&] { Signal::unlisten(signal); });
-    EXPECT_THROW(dir.publishFile("root", {}, Directory::PublishMode::REPLACE), FileIOException);
-    auto file = dir.openFile("root");
-    OperationReadScope holdReads;
-    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
-    EXPECT_EQ("original", std::string_view(hold));
-    std::vector<Directory::FileInfo> files;
-    dir.listFiles(files);
-    ASSERT_EQ(1u, files.size());
-    EXPECT_EQ("root", files[0].name);
-    EXPECT_TRUE(std::filesystem::is_empty(path / "node/tmp"));
+  for (bool fs : {false, true}) {
+    std::shared_ptr<Directory> backend;
+    if (fs) backend = std::make_shared<FSDirectory>(path);
+    else backend = std::make_shared<RAMDir>();
+    CheckedDirectory dir(backend, CheckedDirMode::THROW);
+    auto original = std::as_bytes(std::span("original", 8));
+    auto version = dir.publishFile("root", original, Directory::PublishMode::CREATE_ONLY);
+    ASSERT_TRUE(version);
+    auto condition = Directory::PublishCondition::match(*version);
+    for (std::string_view signal : {"publishOpened", "publishWritten", "publishSynced", "publishMatched"}) {
+      SCOPED_TRACE(signal);
+      if (!fs && (signal == "publishOpened" || signal == "publishMatched")) continue;
+      int full = signal == "publishOpened" ? ::open("/dev/full", O_WRONLY) : -1;
+      if (signal == "publishOpened" && full < 0) continue;
+      auto close = scope_guard([&] { if (full >= 0) ::close(full); });
+      Signal::listen(signal, [&](void*, void*, void* fd) -> void* {
+        if (full < 0) throw FileEIOError("injected");
+        EXPECT_GE(::dup2(full, *(int*)fd), 0);
+        return nullptr;
+      });
+      auto unlisten = scope_guard([&] { Signal::unlisten(signal); });
+      auto replacement = std::as_bytes(std::span("other", 5));
+      try {
+        dir.publishFile("root", replacement, condition);
+        ADD_FAILURE() << "publication succeeded";
+      } catch (const PublicationNotApplied& e) {
+        EXPECT_EQ(ErrorKind::INTERNAL, e.kind);
+        if (full < 0) {
+          EXPECT_EQ("file_eio", e.code);
+          EXPECT_STREQ("injected", e.what());
+        } else {
+          EXPECT_TRUE(std::string_view(e.what()).starts_with("Publication write failed:"));
+        }
+      }
+      auto observed = dir.readPublished("root");
+      ASSERT_TRUE(observed);
+      EXPECT_EQ("original", observed->bytes);
+      EXPECT_EQ(*version, observed->version);
+      EXPECT_NE(nullptr, dir.openFile("root", {.expectSynced = true}));
+      std::vector<Directory::FileInfo> files;
+      dir.listFiles(files);
+      ASSERT_EQ(1u, files.size());
+      EXPECT_EQ("root", files[0].name);
+      if (fs) {
+        EXPECT_TRUE(std::filesystem::is_empty(path / "node/tmp"));
+      }
+    }
   }
+}
+
+TEST_F(DirectoryTest, ramPublicationPreservesStorageLimitError) {
+  RAMDir dir(std::make_shared<StorageMemory>(1));
+  auto bytes = std::as_bytes(std::span("ab", 2));
+  auto version = dir.publishFile("root", bytes.first(1), Directory::PublishMode::CREATE_ONLY);
+  ASSERT_TRUE(version);
+  try {
+    dir.publishFile("root", bytes, Directory::PublishCondition::match(*version));
+    ADD_FAILURE() << "publication exceeded the storage limit";
+  } catch (const PublicationNotApplied& e) {
+    EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, e.kind);
+    EXPECT_EQ("storage_memory_limit", e.code);
+    EXPECT_STREQ("RAM storage memory limit exceeded", e.what());
+  }
+  EXPECT_EQ(*version, dir.readPublished("root")->version);
 }
 
 TEST_F(DirectoryTest, concurrentPublicationsHaveOneWinner) {
@@ -765,6 +812,23 @@ TEST_F(DirectoryTest, publicationVersionIncludesContent) {
   EXPECT_TRUE(dir.publishFile("root", {}, Directory::PublishCondition::match(current->version)));
 }
 
+TEST_F(DirectoryTest, publicationMatchRefusesARemovedDirectory) {
+  auto path = getTempDir();
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto target = path / "collection";
+  FSDirectory dir(target, path);
+  auto version = dir.publishFile("root", {}, Directory::PublishMode::CREATE_ONLY);
+  ASSERT_TRUE(version);
+  Signal::listen("publishSynced", [&](void* source, void* name, void*) -> void* {
+    if (source == &dir && *(std::string_view*)name == "root") std::filesystem::remove_all(target);
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishSynced"); });
+  EXPECT_FALSE(dir.publishFile("root", {}, Directory::PublishCondition::match(*version)));
+  EXPECT_FALSE(std::filesystem::exists(target));
+  EXPECT_THROW(dir.publishFile("root", {}, Directory::PublishMode::REPLACE), PublicationNotApplied);
+}
+
 TEST_F(DirectoryTest, durableOperationsSyncDirectoryLast) {
   auto path = getTempDir();
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
@@ -789,19 +853,24 @@ TEST_F(DirectoryTest, durableOperationsSyncDirectoryLast) {
   EXPECT_EQ((std::vector<std::string>{"root", "directory"}), synced);
 }
 
-TEST_F(DirectoryTest, publicationFailureAfterInstallNeedsSync) {
+TEST_F(DirectoryTest, publicationDirectorySyncFailureLeavesFileVisible) {
   auto path = getTempDir();
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   CheckedDirectory dir(std::make_shared<FSDirectory>(path), CheckedDirMode::THROW);
-  Signal::listen("fsSynced", [](void*, void* file, void*) -> void* {
-    if (!file) throw FileIOException("injected after directory sync");
+  int pipe[2];
+  ASSERT_EQ(0, ::pipe(pipe));
+  auto close = scope_guard([&] { ::close(pipe[0]); ::close(pipe[1]); });
+  Signal::listen("fsDirectorySyncOpened", [&](void* directory, void* fd, void*) -> void* {
+    if (*(const std::filesystem::path*)directory == path) {
+      EXPECT_GE(::dup2(pipe[0], *(int*)fd), 0);
+    }
     return nullptr;
   });
-  auto unlisten = scope_guard([] { Signal::unlisten("fsSynced"); });
-  EXPECT_THROW(dir.publishFile("root", {}, Directory::PublishMode::REPLACE), FileIOException);
+  auto unlisten = scope_guard([] { Signal::unlisten("fsDirectorySyncOpened"); });
+  EXPECT_THROW(dir.publishFile("root", {}, Directory::PublishMode::REPLACE), PublicationNotDurable);
   EXPECT_NE(nullptr, dir.openFile("root"));
   EXPECT_THROW(dir.openFile("root", {.expectSynced = true}), std::runtime_error);
-  Signal::unlisten("fsSynced");
+  Signal::unlisten("fsDirectorySyncOpened");
   std::array<std::string, 1> names{"root"};
   dir.sync(names);
   EXPECT_NE(nullptr, dir.openFile("root", {.expectSynced = true}));

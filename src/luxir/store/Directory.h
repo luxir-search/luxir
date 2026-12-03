@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -161,9 +162,16 @@ public:
 
   // Installs bytes atomically and durably, returning a fresh version even for identical bytes.
   // An empty result means the condition failed and nothing changed.
-  // A throw leaves the outcome unknown: publication may have taken place.
+  // PublicationNotApplied certifies that this call installed nothing and no
+  // request from it can install later. PublicationNotDurable reports a failed
+  // durability barrier after possible installation. Read-back can establish
+  // visibility, but the caller cannot infer durability from this call or from
+  // visibility alone. For a valid request, other throws leave the outcome unknown.
   virtual std::optional<PublicationVersion> publishFile(
       std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) = 0;
+  // Delay before another round of resolving an unknown outcome. rounds counts
+  // extra rounds already made. nullopt ends recovery.
+  virtual std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept;
   // Bytes and version from one observation. Only absence returns nullopt.
   virtual std::optional<Publication> readPublished(std::string_view name) = 0;
 

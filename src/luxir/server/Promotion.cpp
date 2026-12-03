@@ -50,7 +50,9 @@ std::string copySnapshot(TenantCatalog& storage, std::string_view name, std::str
   std::vector<std::byte> bytes;
   if (!api::encode(info, bytes)) throw std::runtime_error("Failed to encode copied snapshot");
   Manifest::commit(*next, info.index_gen, bytes, info.writer_epoch);
-  state.advance(*next, Manifest::tip(info.index_gen, info.writer_epoch));
+  if (auto cause = state.advance(*next, Manifest::tip(info.index_gen, info.writer_epoch))) {
+    std::rethrow_exception(cause);
+  }
   if (claimed) *claimed = std::move(state);
   return incarnation;
 }
