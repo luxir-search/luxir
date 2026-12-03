@@ -1823,6 +1823,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     deletes = std::move(inverter.sortedDeletes);
   }
 
+  Signal::emit("beforeFlushInstall", &inverter);
   {
     const std::lock_guard<std::mutex> lock(indexMutex);
     INDEX_DEBUG("segmentFlushBody: inverter {} flushed. Adding {}", (void*)&inverter,

@@ -31,6 +31,7 @@
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/SignalGate.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -329,17 +330,38 @@ TEST_F(AutoFlushTest, uniqueOverwritesRetireWithoutCommit) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   auto& budget = node.getIndexRamBudget();
+  iw->setMergeFactor(INT32_MAX); // a quiet policy merge can publish a commit
+  const auto initialCommits = iw->stats(false, false).commits;
   iw->perInverterRamBytes = 1; // every batch flushes
   int64_t peak = 0;
   std::vector<Doc> batch(500, flatdoc("id", std::string()));
-  for (int64_t done = 0; done < scaleTestWork(25'000); done += (int64_t)batch.size()) {
-    for (size_t i = 0; i < batch.size(); i++) std::get<std::string>(batch[i][0].val) = std::to_string(done + (int64_t)i);
-    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::NO_COMMIT, true).success);
-    peak = std::max(peak, budget.retainedDeleteBytesCount());
+  int64_t sent = 0;
+  auto sendBatch = [&] {
+    for (auto& doc : batch) std::get<std::string>(doc[0].val) = std::to_string(sent++);
+    return helper.indexAll(batch, UpdateMessage::NO_COMMIT, true).success;
+  };
+  {
+    SignalGate installs("beforeFlushInstall", 1, 2), retired("deletePassFinished", 0, 0, iw.get());
+    ASSERT_TRUE(sendBatch());
+    ASSERT_TRUE(installs.wait());
+    ASSERT_TRUE(sendBatch());
+    ASSERT_TRUE(installs.wait(2));
+    installs.open(1);
+    ASSERT_TRUE(retired.wait());
+    auto progress = iw->stats(false, false);
+    EXPECT_EQ(batch.size(), progress.deletePassNewFacts);
+    EXPECT_GT(progress.deletePassRetiredBytes, 0u);
   }
-  iw->updateGraph->wait_for_all();
+  while (sent < scaleTestWork(25'000)) {
+    ASSERT_TRUE(sendBatch());
+    peak = std::max(peak, budget.retainedDeleteBytesCount());
+    if (sent % (5 * batch.size())) continue;
+    iw->testDrain();
+    ASSERT_EQ(0, budget.retainedDeleteBytesCount());
+    ASSERT_EQ((uint64_t)sent, iw->stats(false, false).deletePassNewFacts);
+  }
   auto stats = iw->stats(false, false);
-  EXPECT_GT(stats.deletePassCount, 0);
+  EXPECT_EQ(initialCommits, stats.commits);
   EXPECT_GT((int64_t)stats.deletePassRetiredBytes, 8 * peak);
   helper.commit();
 }
