@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "SegmentCore.h"
+#include "OrdinalReadObserver.h"
 #include "luxir/store/ReadScopeAccess.h"
 
 #include <algorithm>
@@ -137,7 +138,7 @@ bool SegmentCore::tryAdjacentSlices(std::span<const TypedSlice> parts, std::span
     auto end = ReadScopeAccess::extent(file, parts.back().slice.location.offset(), parts.back().slice.bytes).end();
     auto extent = ReadScopeAccess::extent(file, begin, end - begin);
     for (const auto& part : parts) {
-      if (part.slice.bytes) ReadScopeAccess::check(file,
+      ReadScopeAccess::checkPart(file,
           ReadScopeAccess::extent(file, part.slice.location.offset(), part.slice.bytes), part.kind);
     }
     if (!extent.length()) {
@@ -157,7 +158,14 @@ bool SegmentCore::tryAdjacentSlices(std::span<const TypedSlice> parts, std::span
 }
 
 bool SegmentCore::tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views) {
-  return tryAdjacentSlices(parts, views, [&](InputFile& file) -> auto& { return pins.owner(file); });
+  if (!tryAdjacentSlices(parts, views, [&](InputFile& file) -> auto& { return pins.owner(file); })) return false;
+  if (auto* observer = ordinalReadObserver.load(std::memory_order_acquire)) [[unlikely]] {
+    for (const auto& [part, kind] : parts) {
+      if (!part.bytes || !isOrdinalRead(kind) || !isCached(part)) continue;
+      (*observer)(this->part(part, kind).whole());
+    }
+  }
+  return true;
 }
 
 void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {

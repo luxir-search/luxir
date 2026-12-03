@@ -89,12 +89,12 @@ public:
 };
 }
 
-StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAmplification)
+StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAmplification, bool headroom)
     : allocations(std::make_shared<StrictAllocations>()), observer(std::make_shared<StrictReadObserver>()) {
   constexpr uint64_t budget = 256ULL << 20;
   if (productionEngine) {
     cache::CacheOptions options;
-    options.headroom = false; // This oracle exercises exact pin entitlement and forced reclamation.
+    options.headroom = headroom;
     options.chunkBytes = chunkBytes;
     options.mergeAmplification = mergeAmplification;
     options.capacityBytes = budget;

@@ -14,7 +14,7 @@
 
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RequestMemTracker.h"
-#include "luxir/store/ReadScopeAccess.h"
+#include "luxir/store/ResidentRead.h"
 
 namespace luxir {
 
@@ -37,12 +37,18 @@ public:
   };
 
 private:
+  struct BlockExtent {
+    uint64_t start = 0; // Relative to the dictionary payload.
+    uint64_t bytes = 0; // Zero means the offset pair was unreadable.
+  };
+
   struct Miss {
     PostingsReader* reader;
     const DecodedFieldRecord* field;
     int32_t block;
     int32_t ordinal;
     Destination destination;
+    BlockExtent extent;
   };
 
   class Frontier;
@@ -78,18 +84,25 @@ public:
     friend class RetrievalBatch;
     PostingsReader& reader;
     const DecodedFieldRecord& field;
+    std::optional<ResidentRead> cover; // The cover outlives the enum.
     TermsEnum terms;
     ReadScopeAccess pins;
+    bool entitled; // Checked once for this dictionary.
     field_parts::Slice blockData; // Dictionary payload used to locate the covering pin.
     field_parts::Slice offsetTable;
     ReadPart blockPart; // Typed parent range for individual block reads.
     ReadPart offsetPart; // Typed parent range for the table or a packed start pair.
-    bool wholeDictionary; // The request can pin the dictionary payload and offsets together.
+    bool coldWholeDictionary; // A cold demand may fetch the payload and offsets together.
     bool wholeOffsets; // The full table fits the offset read policy.
-    ReadView wholeBlocks; // Resident dictionary payload when a whole read succeeds.
+    bool triedCover = false; // A declined warm probe stays declined for this run.
+    bool triedOffsets = false; // The bounded table probe ran.
+    uint32_t coverChunks; // Maximum physical chunk count for the run's input rows.
+    const char* wholeBlocks = nullptr; // Dictionary payload borrowed from the cover or from durable pins.
     const char* offsetData = nullptr; // A null pointer represents a miss or a width-zero table.
-    int32_t lastBlock = -1; // Last attempted block. The enum keeps its bound interval across a miss.
-    bool triedWhole = false; // Probe a whole dictionary or offsets table only once.
+    int32_t lastAttemptedBlock = -1; // Independent of the block still bound after a miss.
+    BlockExtent attemptedExtent; // Validated location to carry across a payload miss.
+    ReadScopeAccess::HeadroomFile headroom; // The enrolled file, if it supports native probes.
+    bool choseExact = false; // File support and request mode were determined once.
     std::pmr::vector<Miss> misses;
 
     struct PreloadedPart {
@@ -102,15 +115,31 @@ public:
     Preload preload(Frontier& reads);
     void bindPreload(const Preload& parts, const Frontier& reads);
     void retainPreload(Preload& parts);
-    bool tryWholeDictionary();
-    void bindWholeDictionary(ReadView blocks, ReadView offsets);
+    void tryCover();
+    void releaseCover() noexcept;
+    void discardOnError() noexcept;
+    void selectExact();
+    const char* pinData(const ReadPart& part, uint64_t start, uint64_t bytes);
+    const char* exactData(const ReadPart& part, uint64_t start, uint64_t bytes);
+    const char* routeBlock(int32_t block, uint64_t firstBit);
+    void bindDictionaryViews(ReadView blocks, ReadView offsets);
     bool seekBlock(int32_t ordinal);
+    void seekCoveredBlock(int32_t ordinal, const char* blocks);
 
   public:
     Dictionary(RetrievalBatch& batch, MemPool& pool, PostingsReader& reader,
-               const DecodedFieldRecord& field);
-    [[gnu::always_inline]] bool seekOrd(int32_t ordinal) {
-      return terms.seekOrdInBoundBlock(ordinal) || seekBlock(ordinal);
+               const DecodedFieldRecord& field, size_t rows = 1);
+    ~Dictionary();
+    [[gnu::always_inline]] bool seekOrd(int32_t ordinal) try {
+      if (terms.seekOrdInBoundBlock(ordinal)) return true;
+      if (wholeBlocks) {
+        seekCoveredBlock(ordinal, wholeBlocks);
+        return true;
+      }
+      return seekBlock(ordinal);
+    } catch (...) {
+      discardOnError();
+      throw;
     }
     std::string_view term() const { return (std::string_view)terms.term(); }
   };

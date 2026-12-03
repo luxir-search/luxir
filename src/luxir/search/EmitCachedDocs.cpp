@@ -48,7 +48,7 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
   }
 
   auto pool = MemPool::threadLocalPoolGuard();
-  RetrievalBatch::Dictionary dictionary(retrieval, pool.pool(), postings, *info);
+  RetrievalBatch::Dictionary dictionary(retrieval, pool.pool(), postings, *info, rows.size());
   auto readMetadata = [&](field_parts::Slice metadata) {
     // The metadata wave can carry dictionary reads for dense PREDICTED columns.
     return retrieval.readOrdinalMetadata(dictionary, metadata);

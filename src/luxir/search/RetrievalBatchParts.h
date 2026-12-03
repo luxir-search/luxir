@@ -16,10 +16,10 @@ namespace luxir::retrieval {
 // A small table costs one bounded read and routes every requested block in that dictionary.
 inline constexpr uint64_t WHOLE_OFFSETS_BYTES = 8192;
 // Bound the combined block and offset bytes for an unlimited request's whole read.
-inline constexpr uint64_t WHOLE_DICTIONARY_BYTES = 64 * 1024;
+inline constexpr uint64_t COLD_WHOLE_DICTIONARY_BYTES = 64 * 1024;
 
-inline bool readWholeDictionary(field_parts::Slice blocks, field_parts::Slice offsets) {
-  return blocks.bytes + offsets.bytes <= WHOLE_DICTIONARY_BYTES;
+inline bool demandWholeDictionary(field_parts::Slice blocks, field_parts::Slice offsets) {
+  return blocks.bytes + offsets.bytes <= COLD_WHOLE_DICTIONARY_BYTES;
 }
 
 inline ReadView checkedView(ReadView view, uint64_t bytes) {
