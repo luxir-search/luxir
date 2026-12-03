@@ -153,8 +153,14 @@ TEST_F(CollectionOwnershipTest, detachOfAFailedWriterDropsItsUpdatesAndSucceeds)
   startB();
   auto writer = c.getIndexWriter();
   writer->fail("injected publication failure");
+  int closes = 0;
+  Signal::listen("writerCloseDrain", [&](void* source, void*, void*) -> void* {
+    if (source == writer.get()) ++closes;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("writerCloseDrain"); });
   EXPECT_NO_THROW(a->detachCollection("c", "B"));
-  EXPECT_TRUE(writer->isClosed());
+  EXPECT_EQ(1, closes);
   servedBy([&] { a->getCollection("c"); }, "B");
   EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
 }

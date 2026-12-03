@@ -310,8 +310,8 @@ and changes the catalog assignment. It does not delete the collection or change
 its incarnation. Uncommitted concurrent updates may be lost. A failed final
 commit is reported after the handoff, so the target can still attach. A writer
 that had already failed (its collection answers "unavailable") skips the final
-commit: detach drops its unpublished updates and succeeds, so placement can
-release such a collection and attach it from the durable tip.
+commit and detaches successfully, dropping its unpublished updates unless an
+unresolved STATE swap publishes them before the target claims the writer.
 
 The source then answers "served by <target>"; the target serves the collection
 after attach succeeds. Followers keep their copies, and the source keeps its

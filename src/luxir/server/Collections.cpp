@@ -806,10 +806,9 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   auto snapshot = shard->snapshots->snapshot();
   if (!snapshot || snapshot->id.incarnation != entry->id) throw CollectionUnavailableError("loaded incarnation is no longer selected");
   std::exception_ptr commitFailure;
-  // A writer that has already failed cannot publish again: its unpublished
-  // updates are dropped, as on any writer failure, and the durable tip is
-  // handed off without reporting that old failure as a detach error.
-  if (!shard->iw->getFailureReason()) {
+  if (auto failure = shard->iw->getFailureReason()) {
+    LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
+  } else {
     try { shard->iw->commit(); }
     catch (...) { commitFailure = std::current_exception(); }
   }
