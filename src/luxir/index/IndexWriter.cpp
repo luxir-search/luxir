@@ -3240,12 +3240,37 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
   bool sortPass = false;  // a policy-idle rewrite of one segment into index sort order
   bool publishOnDrain = msg.publishOnDrain;
   bool outputPublished = false;
+  bool swapCommitted = false;
   bool mergeFailed = false;
   size_t markedSegmentCount = 0;
   uint64_t outputSegId = 0;
   std::string relocatedSourceFile;  // written by this merge, deleted if it does not publish
   MergeFailureInfo failure;
   const char* phase = "select_sources";
+
+  // Caller holds indexMutex. A later exception may re-enter cleanup after
+  // retirement has reclaimed every source whose mark we already released.
+  auto rollbackMarksLocked = [&] {
+    assert(!swapCommitted || markedSegmentCount == 0);
+    while (markedSegmentCount) {
+      auto* seg = segs[markedSegmentCount - 1];
+      if (seg->liveDocs && !segInfos.contains(seg->segId)) {
+        // Restore a partially swapped live source. A concurrent commit may
+        // have retired an empty source; it belongs on the retirement list.
+        auto it = std::ranges::find(segmentsToDelete, seg, &std::unique_ptr<SegInfo>::get);
+        if (it != segmentsToDelete.end()) {
+          auto slot = segInfos.try_emplace(seg->segId).first;
+          slot->second = std::move(*it);
+          segmentsToDelete.erase(it);
+        }
+      }
+      seg->mergedLiveGen = -1;
+      seg->mergeDiffLiveGen = -1;
+      seg->mergedIntoSegId = 0;
+      seg->merging = false;
+      --markedSegmentCount;
+    }
+  };
 
   auto sourceSegIdsString = [&]() {
     std::string out;
@@ -3714,6 +3739,8 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
             retired->mergedIntoSegId = outputSegId;
           }
         }
+        swapCommitted = true;
+        markedSegmentCount = 0;
         break;
       } // end swap retry
       Signal::emit("mergeSwap", (void*)outputSegId);
@@ -3738,33 +3765,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       const std::lock_guard<std::mutex> lock(indexMutex);
       lastMergeFailure = failure;
 
-      if (!outputPublished) {
-        for (auto* segInfo : segs) {
-          segInfo->merging = false;
-          segInfo->mergedLiveGen = -1;
-          segInfo->mergeDiffLiveGen = -1;
-          segInfo->mergedIntoSegId = 0;
-
-          if (!segInfos.contains(segInfo->segId)) {
-            // The source is not in the live set.  The publish swap is
-            // effectively noexcept (allocations reserved up front), so a
-            // pre-swap failure moved nothing to segmentsToDelete - a source
-            // found there was condemned by a CONCURRENT COMMIT that deleted all
-            // its docs (liveDocs==0).  Respect that: restore only a source that
-            // still has live docs (a genuine partial-swap victim), never
-            // resurrect one a commit already emptied.
-            auto it = std::find_if(segmentsToDelete.begin(), segmentsToDelete.end(),
-                                   [&](const std::unique_ptr<SegInfo>& candidate) {
-                                     return candidate.get() == segInfo;
-                                   });
-            if (it != segmentsToDelete.end() && (*it)->liveDocs > 0) {
-              auto restored = std::move(*it);
-              segmentsToDelete.erase(it);
-              segInfos.emplace(restored->segId, std::move(restored));
-            }
-          }
-        }
-      }
+      rollbackMarksLocked();
     }
 
     if (!outputPublished) {
@@ -3805,20 +3806,15 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     }
   }
 
-      publishOnDrain |= !mergeFailed || outputPublished;
+      publishOnDrain |= swapCommitted;
     }
   } catch (const std::exception& e) {
     mergeFailed = true;
     metricFailed();
     LOG_ERROR("mergeSegmentsBody escaped exception: exception={}", e.what());
-    if (!outputPublished && markedSegmentCount > 0) {
-      const std::lock_guard<std::mutex> lock(indexMutex);
-      for (size_t i = 0; i < markedSegmentCount; i++) {
-        segs[i]->merging = false;
-        segs[i]->mergedLiveGen = -1;
-        segs[i]->mergeDiffLiveGen = -1;
-        segs[i]->mergedIntoSegId = 0;
-      }
+    {
+      const std::lock_guard lock(indexMutex);
+      rollbackMarksLocked();
     }
     if (clientOrigin) {
       std::string detail = "merge failed during ";
@@ -3829,19 +3825,14 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     } else {
       msg.result.setException(e);
     }
-    publishOnDrain |= outputPublished;
+    publishOnDrain |= swapCommitted;
   } catch (...) {
     mergeFailed = true;
     metricFailed();
     LOG_ERROR("mergeSegmentsBody escaped exception: unknown exception");
-    if (!outputPublished && markedSegmentCount > 0) {
-      const std::lock_guard<std::mutex> lock(indexMutex);
-      for (size_t i = 0; i < markedSegmentCount; i++) {
-        segs[i]->merging = false;
-        segs[i]->mergedLiveGen = -1;
-        segs[i]->mergeDiffLiveGen = -1;
-        segs[i]->mergedIntoSegId = 0;
-      }
+    {
+      const std::lock_guard lock(indexMutex);
+      rollbackMarksLocked();
     }
     std::runtime_error error("merge failed: unknown exception");
     if (clientOrigin) {
@@ -3849,18 +3840,15 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     } else {
       msg.result.setException(error);
     }
-    publishOnDrain |= outputPublished;
+    publishOnDrain |= swapCommitted;
   }
 
-  // If a future throw site appears after outputPublished is set, the output is
-  // already live and the sources are already condemned.  In that case the
-  // failure path above skips source/file restoration and this tail may still
-  // request the synthetic publish commit.
+  // A committed swap owes publication even when every source row was deleted.
   if (clientOrigin) {
     finishMergeTail(false, {});
     return submitMergeCommit(msg, /*publishOnly=*/true);
   }
-  if (!mergeFailed && !segs.empty()) policySources.clear();
+  if (swapCommitted) policySources.clear();
   bool triggerCommit = finishMergeTail(publishOnDrain, std::move(policySources));
   if (triggerCommit) {
     return submitMergeCommit(msg, /*publishOnly=*/false);
