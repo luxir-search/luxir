@@ -283,6 +283,40 @@ public:
     }
   }
 
+  // Sibling metrics over one domain that read only bare columns, and share
+  // one, run as their first op by name (ExprStatsOp::absorbColumnReader). An
+  // op that joins no group and keeps only sketch states moves to `rest`,
+  // which is left sorted by name.
+  template <typename Candidate>
+  static void fuseColumnReaders(std::span<const Candidate> candidates,
+                                std::vector<Candidate>& rest) {
+    struct Group {
+      const Candidate* leader;
+      std::vector<ExprStatsOp*> followers;
+    };
+    std::vector<Group> groups;
+    for (const Candidate& candidate : candidates) {
+      auto group = std::ranges::find_if(groups, [&](const Group& group) {
+        return candidate.plan == group.leader->plan && candidate.variant == group.leader->variant
+            && group.leader->op->canAbsorbColumnReader(*candidate.op);
+      });
+      if (group == groups.end()) {
+        groups.push_back({&candidate, {}});
+      } else {
+        group->leader->op->absorbColumnReader(*candidate.op);
+        group->followers.push_back(candidate.op);
+      }
+    }
+    for (Group& group : groups) {
+      if (group.followers.empty()) {
+        if (group.leader->op->hasOnlyIndirectProducers()) rest.push_back(*group.leader);
+        continue;
+      }
+      for (ExprStatsOp* follower : group.followers) follower->joinColumnReader(*group.leader->op);
+    }
+    std::ranges::sort(rest, {}, [](const Candidate& candidate) { return candidate.op->name; });
+  }
+
   void groupExprStats(SearchOp& parent, OpsPlacement placement,
       const boost::unordered_flat_map<std::string_view, SearchOp*>& block) {
     if (disableAggregateSharingForTests || block.size() < 2) return;
@@ -297,18 +331,31 @@ public:
     } else if (placement == OpsPlacement::TOP_DOCS) {
       parentPlan = &static_cast<TopDocsReq&>(parent).domainVariants;
     }
+    // Column readers fuse only where every metric runs over a domain with its
+    // own calculator. Field and range facets may instead fold their metrics
+    // in the count pass (inline), which a fused leader cannot do for its
+    // followers, so only query facets fuse below a facet.
+    bool fuseColumns = placement == OpsPlacement::REQUEST_ROOT
+        || placement == OpsPlacement::TOP_DOCS
+        || (placement == OpsPlacement::FACET_BUCKET
+            && dynamic_cast<QueryFacetReq*>(&parent) != nullptr);
     std::vector<Candidate> candidates;
+    std::vector<Candidate> columnCandidates;
     for (auto& [name, child] : block) {
       auto* metric = dynamic_cast<ExprStatsOp*>(child);
-      if (metric == nullptr || !metric->hasOnlyIndirectProducers()) continue;
+      if (metric == nullptr) continue;
+      bool columns = fuseColumns && metric->readsOnlyColumns();
+      if (!columns && !metric->hasOnlyIndirectProducers()) continue;
       auto* plan = parentPlan ? parentPlan
           : child->bucketDomain ? &child->bucketDomain->variants : nullptr;
       size_t variant = plan ? plan->variantForChild(name) : 0;
-      candidates.push_back({metric, variant == 0 ? nullptr : plan, variant});
+      (columns ? columnCandidates : candidates).push_back(
+          {metric, variant == 0 ? nullptr : plan, variant});
     }
-    std::ranges::sort(candidates, {}, [](const Candidate& candidate) {
+    std::ranges::sort(columnCandidates, {}, [](const Candidate& candidate) {
       return candidate.op->name;
     });
+    fuseColumnReaders<Candidate>(columnCandidates, candidates);
     std::vector<Candidate> leaders;
     for (const Candidate& candidate : candidates) {
       bool shared = false;
