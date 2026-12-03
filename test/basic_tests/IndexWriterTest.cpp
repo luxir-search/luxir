@@ -43,6 +43,7 @@
 #include "test/DurableIndexInfo.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 
 #define TEST_DEBUG LOG_TRACE
@@ -4546,19 +4547,81 @@ TEST_F(IndexWriterTest, failedDeletePassRetriesWithoutCommit) {
   auto& seg = *iw->segInfos.begin()->second;
   auto name = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, 1), 1, 1);
   enableDeletePasses(node, *iw);
+  iw->testDrain();
+  SignalGate finished("deletePassFinished", 0, 0, iw.get());
+  std::atomic<int> deliveries = 0;
+  Signal::listen("rejectDeadlineWake", [&](void* writer, void* slot, void*) -> void* {
+    return writer == iw.get() && slot == &iw->deletePassRetrySlot && ++deliveries == 1 ? writer : nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("rejectDeadlineWake"); });
   ExpectLog quiet("Failed to create liveDocs file");
   {
     auto fault = failFileCreation(iw->dir, name);
     ASSERT_TRUE(helper.deleteById("a").success);
-    ASSERT_TRUE(eventually([&] { return iw->stats(false, false).deletePassCount >= 2; }));
+    ASSERT_TRUE(finished.wait(2)); // both passes failed while the file fault was still installed
     EXPECT_GT(iw->stats(false, false).retainedDeleteBytes, 0);
   }
   ASSERT_TRUE(eventually([&] { return iw->stats(false, false).retainedDeleteBytes == 0; }));
   iw->updateGraph->wait_for_all();
+  EXPECT_GE(deliveries.load(), 3); // one rejected delivery, two real retries
   EXPECT_EQ(1, seg.liveDocs);
   EXPECT_EQ(2, iw->snapshots.readers.getReader()->liveDocs());
   helper.commit();
   EXPECT_EQ((std::multiset<std::string>{"keep"}), publishedIds(helper));
+}
+
+TEST_F(IndexWriterTest, deleteRetryConsumesOnlyTheCurrentDueDeadline) {
+  std::optional<DeadlineScheduler::Clock::time_point> deadline;
+  auto due = DeadlineScheduler::Clock::now();
+  EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due));
+  deadline = due;
+  EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due - DeadlineScheduler::Clock::duration(1)));
+  EXPECT_EQ(due, deadline);
+  EXPECT_TRUE(IndexWriter::takeDueDeleteRetry(deadline, due));
+  EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due));
+}
+
+TEST_F(IndexWriterTest, delayedDeleteWakeHonorsTheNextFailedPassDeadline) {
+  using namespace luxir::test;
+  LuxirConfig config;
+  config.store.checked_dir.sync = "throw";
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
+  auto& seg = *iw->segInfos.begin()->second;
+  auto key = Postings::segmentKey(seg.segId, seg.creatorEpoch);
+  enableDeletePasses(node, *iw);
+  ExpectLog quiet("Failed to create liveDocs file");
+  SignalGate wake("deleteRetryWake", 1, 1, iw.get()), pass("deletePassFinished", 0, 0, iw.get());
+  {
+    auto fault = failFileCreation(iw->dir, Postings::getLiveDocsFileName(key, 1, 1));
+    ASSERT_TRUE(helper.deleteById("a").success);
+    ASSERT_TRUE(wake.wait());
+  }
+  helper.commit();
+  {
+    auto fault = failFileCreation(iw->dir, Postings::getLiveDocsFileName(key, 2, 1));
+    ASSERT_TRUE(helper.deleteById("b").success);
+    ASSERT_TRUE(pass.wait(2));
+  }
+  // Only the serial wake node can consume B, and A still occupies it.
+  auto deadlineB = iw->deletePassRetryDue;
+  ASSERT_TRUE(deadlineB);
+  std::optional<DeadlineScheduler::Clock::time_point> retried;
+  Signal::listen("deletePassStart", [&](void* writer, void*, void*) -> void* {
+    if (writer == iw.get()) retried = DeadlineScheduler::Clock::now();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("deletePassStart"); });
+  wake.open();
+  ASSERT_TRUE(pass.wait(3));
+  iw->testDrain();
+  ASSERT_TRUE(retried);
+  EXPECT_GE(*retried, *deadlineB);
+  EXPECT_EQ(3u, pass.calls().size());
+  EXPECT_EQ(0, iw->stats(false, false).retainedDeleteBytes);
+  EXPECT_EQ(1, seg.liveDocs);
 }
 
 TEST_F(IndexWriterTest, deletePassCoalescesWhileHandlerPinsFrontier) {
