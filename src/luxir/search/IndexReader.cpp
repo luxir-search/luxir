@@ -270,10 +270,10 @@ std::shared_ptr<SegmentLive> SegmentLive::open(Directory& dir, uint64_t segId, u
 
 std::shared_ptr<LiveDocs> LiveDocs::create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                           bool missingFileOK, bool expectSynced) {
+                                           bool missingFileOK, bool expectSynced, const std::function<void(size_t)>& reserve) {
   assert(liveGen > 0 && maxDoc > 0 && numLive >= 0 && size > 0);
   auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, expectSynced);
-  return live.file ? decode(std::move(live.file), size, live.name, live.segment, maxDoc, numLive) : nullptr;
+  return live.file ? decode(std::move(live.file), size, live.name, live.segment, maxDoc, numLive, reserve) : nullptr;
 }
 
 std::shared_ptr<LiveDocs> SegmentLive::shared() {
@@ -286,7 +286,8 @@ std::shared_ptr<LiveDocs> SegmentLive::shared() {
 }
 
 std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint64_t size, std::string_view name,
-                                           std::string_view segment, int32_t maxDoc, int32_t numLive) {
+                                           std::string_view segment, int32_t maxDoc, int32_t numLive,
+                                           const std::function<void(size_t)>& reserve) {
   auto invalid = [&](std::string_view reason) {
     corruptSegment(segment, std::format("live docs file '{}': {}", name, reason));
   };
@@ -321,6 +322,7 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
 
   if (format == LiveDocsWriter::SPARSE) {
     // Expand the sorted deleted ids into an owned bitmap; the operation releases all source pins.
+    if (reserve) reserve(sizeof(LiveDocs) + FixedBitSet::sizeInWords(maxDoc) * sizeof(uint64_t));
     auto words = FixedBitSet::allocate(maxDoc, true);
     const char* ids = in.ptr();
     int64_t prev = -1;

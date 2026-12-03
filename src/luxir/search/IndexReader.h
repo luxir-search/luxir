@@ -64,13 +64,15 @@ public:
   // Decodes the live docs file `name` of `segment`, `size` bytes long. Invalid
   // bytes or a live count other than `numLive` throw SegmentCorruptError.
   static std::shared_ptr<LiveDocs> decode(std::shared_ptr<InputFile> file, uint64_t size, std::string_view name,
-                                          std::string_view segment, int32_t maxDoc, int32_t numLive);
+                                          std::string_view segment, int32_t maxDoc, int32_t numLive,
+                                          const std::function<void(size_t)>& reserve = {});
   // Opens and decodes generation `liveGen` at once, for the writer. `size`
   // and `numLive` are what the writer recorded for the generation. Null
   // when the file is missing and missingFileOK is set.
   static std::shared_ptr<LiveDocs> create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                           uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                          bool missingFileOK = true, bool expectSynced = false);
+                                          bool missingFileOK = true, bool expectSynced = false,
+                                          const std::function<void(size_t)>& reserve = {});
 
   // Field names identify immutable physical columns across ANN overlay replacements.
   // Callers must retain this LiveDocs and alias its shared_ptr to the returned

@@ -31,9 +31,11 @@
 #include "luxir/server/HttpServer.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
+#include "luxir/source/SourceMap.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
+#include "test/SignalGate.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/NestedTestData.h"
@@ -555,10 +557,7 @@ TEST_F(IndexSortTest, finishedRowsVerifyThePrefixBeforeSwap) {
   auto original = readDurableIndexInfo(dir)->segments[0].seg_id;
   EXPECT_EQ(std::vector<std::string>{"a_i"}, recordedSorts(*h));
   {
-    Signal::listen("indexSortOrder", [](void* result, void*, void*) -> void* {
-      std::ranges::sort(*(std::vector<uint64_t>*)result); // inject the original, inverted tie run
-      return nullptr;
-    });
+    Signal::listen("indexSortOrder", [](void*, void*, void*) -> void* { return (void*)1; });
     auto remove = scope_guard([] { Signal::unlisten("indexSortOrder"); });
     CollectionHelper::UpdateBuilder force;
     auto result = h->submit(force.commit(true, 1));
@@ -666,10 +665,7 @@ TEST_F(IndexSortTest, changingKeysReleasesAStalledSingleton) {
   auto w = h->getIndexWriter();
   auto original = readDurableIndexInfo(w->dir)->segments[0].seg_id;
   {
-    Signal::listen("indexSortOrder", [](void* result, void*, void*) -> void* {
-      std::ranges::sort(*(std::vector<uint64_t>*)result);
-      return nullptr;
-    });
+    Signal::listen("indexSortOrder", [](void*, void*, void*) -> void* { return (void*)1; });
     auto remove = scope_guard([] { Signal::unlisten("indexSortOrder"); });
     IndexWriter::sortPassIdleMs = 0;
     w->setMergeFactor(99);
@@ -821,6 +817,119 @@ TEST_F(IndexSortTest, sortednessIsRecordedAtFlushAndMerge) {
   EXPECT_EQ("ts_i:desc", stats.segmentStats[0].indexSort);
 }
 
+TEST_F(IndexSortTest, compactionRetainsOnlyLiveStoredNames) {
+  RestartCollection restart;
+  auto& helper = *restart.helper;
+  setSchema(helper, R"({"fields":{"keep":{"type":"string","index":"none","column":false,"stored":true},
+                                 "gone":{"type":"string","index":"none","column":false,"stored":true}}})");
+  ASSERT_TRUE(helper.indexAll({flatdoc("id","k","keep","value"), flatdoc("id","g","gone","deleted")},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("g", UpdateMessage::COMMIT, 1).success);
+  restart.reopen();
+  auto reader = restart.helper->getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& postings = reader->segments()[0].postingsReader();
+  auto* field = postings.fieldInfo("_stored_");
+  ASSERT_NE(nullptr, field);
+  StoredFieldsReader stored(postings, *field);
+  EXPECT_FALSE(stored.hasField("gone"));
+  EXPECT_FALSE(std::ranges::contains(reader->projectableFields(), std::string_view("gone"), &IndexReader::ProjectableField::name));
+  ASSERT_TRUE(stored.readField(0, "keep", [](auto values) {
+    ASSERT_EQ(1u, values.size());
+    EXPECT_EQ("value", values.front());
+  }));
+}
+
+TEST_F(IndexSortTest, numericBlockCopyChecksInteriorDeletesAndOutputAlignment) {
+  RestartCollection restart;
+  auto& helper = *restart.helper;
+  constexpr int block = IntColWriter::BLOCK_SIZE;
+  constexpr int hole = block + block / 2;
+  auto value = [](int row) { return (int64_t)row * (row + 17); };
+  std::vector<Doc> batch;
+  for (int row = 0; row < 3 * block; ++row)
+    batch.push_back(flatdoc("id", std::to_string(row), "n_i", value(row)));
+  ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  int64_t copied = 0;
+  Signal::listen("mergeNumericBlocksCopied", [&](void* count, void*, void*) -> void* {
+    copied += *(int64_t*)count;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeNumericBlocksCopied"); });
+  ASSERT_TRUE(helper.deleteById(std::to_string(hole), UpdateMessage::COMMIT, 1).success);
+  EXPECT_EQ(1, copied);
+  restart.reopen();
+  auto req = localReq(restart.helper->getSearchEngine());
+  req->collection("main").topDocs("q").allQuery().fields({"id","n_i"}).limit(-1);
+  req->execute();
+  ASSERT_OK(req);
+  auto docs = req->getAllDocs();
+  ASSERT_EQ(3 * block - 1, docs.size());
+  std::vector<bool> seen(3 * block);
+  for (const auto& doc : docs) {
+    auto* id = find(doc, "id");
+    auto* number = find(doc, "n_i");
+    ASSERT_TRUE(id && number);
+    int row = std::stoi(std::get<std::string>(*id));
+    ASSERT_GE(row, 0);
+    ASSERT_LT(row, 3 * block);
+    ASSERT_NE(hole, row);
+    ASSERT_FALSE(seen[row]);
+    seen[row] = true;
+    ASSERT_EQ(value(row), std::get<int64_t>(*number)) << row;
+  }
+}
+
+TEST_F(IndexSortTest, fullScratchGetsOneIdleRecheckAndForceCanRetry) {
+  using namespace std::chrono_literals;
+  auto saved = std::exchange(SegmentMerger::storedRunBodyBytes, 0);
+  auto delay = std::exchange(IndexWriter::scratchRecheckDelay, 40ms);
+  auto restore = scope_guard([&] {
+    SegmentMerger::storedRunBodyBytes = saved;
+    IndexWriter::scratchRecheckDelay = delay;
+  });
+  for (bool persistent : {false, true}) {
+    IndexWriter::sortPassIdleMs = -1;
+    RestartCollection fs;
+    auto& h = *fs.helper;
+    setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    auto w = h.getIndexWriter();
+    ASSERT_TRUE(h.indexAll({flatdoc("id","hi","ts_i",2,"body_t","higher"),
+                            flatdoc("id","lo","ts_i",1,"body_t","lower")}, UpdateMessage::COMMIT, true).success);
+    w->testDrain();
+    std::atomic<int> failures = 0;
+    bool recovered = false;
+    Signal::listen("scratchWrite", [&](void* fd, void*, void*) -> void* {
+      if (!recovered && (persistent || failures == 0)) {
+        int full = ::open("/dev/full", O_WRONLY);
+        if (full < 0 || ::dup2(full, *(int*)fd) < 0) throw std::system_error(errno, std::generic_category());
+        ::close(full);
+        ++failures;
+      }
+      return nullptr;
+    });
+    auto remove = scope_guard([] { Signal::unlisten("scratchWrite"); });
+    SignalGate passes("sortPass"), wakes("sortWake", 0, 0, w.get());
+    SignalGate parked("scratchRetryParked", 0, 0, w.get());
+    IndexWriter::sortPassIdleMs = 0;
+    w->setMergeFactor(999);
+    ASSERT_TRUE(passes.wait(2));
+    w->testDrain();
+    EXPECT_EQ(persistent ? 2 : 1, failures.load());
+    if (persistent) {
+      EXPECT_EQ(1u, parked.calls().size());
+      size_t next = wakes.calls().size() + 1;
+      DeadlineScheduler::global().arm(w->sortPassSlot, DeadlineScheduler::Clock::now());
+      ASSERT_TRUE(wakes.wait(next));
+      w->testDrain();
+      EXPECT_EQ(2u, passes.calls().size());
+      recovered = true;
+      forceMerge(h);
+    }
+    EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(h));
+  }
+}
+
 // With ingest quiet and no policy merge due, the writer rewrites unsorted
 // segments one at a time, largest first, each once; sorted ones are left
 // alone, and a force merge of one unsorted segment sorts it too.
@@ -886,7 +995,6 @@ TEST_F(IndexSortTest, idleSortPassConvergesUnsortedSegments) {
   expectSortedSegments(*single, "ts_i");
 }
 
-// Sources already in key order concatenate: the permutation is the identity.
 TEST_F(IndexSortTest, monotoneLookupAcrossShortBlocksAndWideGaps) {
   for (int count : {1, 31, 63, 64, 65, 127, 128, 513}) {
     MonotoneDestinations map(count);
@@ -1152,6 +1260,483 @@ TEST_F(IndexSortTest, invertedExtentDoesNotReserveATapeForADisjointCertifiedSour
   EXPECT_EQ((std::vector<int32_t>{1,0}), order.source(0).permutation);
 }
 
+TEST_F(IndexSortTest, invertedPlacementWaitsForCapacityOrForANewLimit) {
+  for (bool hard : {false, true}) {
+    RestartCollection fs;
+    auto& h = *fs.helper;
+    auto w = h.getIndexWriter();
+    setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    ASSERT_TRUE(h.indexAll({flatdoc("id","two","ts_i",2), flatdoc("id","one","ts_i",1)},
+                           UpdateMessage::COMMIT).success);
+    w->testDrain();
+    auto& budget = h.getNode().getIndexRamBudget();
+    budget.setTotalBytes(32 << 20);
+    std::optional<IndexRamBudget::Guard> other;
+    int attempts = 0;
+    Signal::listen("indexSortOrder", [&](void*,void*,void*) -> void* {
+      if (++attempts == 1) {
+        if (hard) budget.setTotalBytes(7);
+        else other = budget.tryAcquireGuard(budget.totalBytes() - budget.reservedBytes() - 7);
+      }
+      return nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("indexSortOrder"); });
+    SignalGate parked("scratchRetryParked", 0, 0, w.get()), published("manifestDurable", 0, 0, w.get());
+    IndexWriter::sortPassIdleMs = 0;
+    w->setMergeFactor(999);
+    if (hard) { ASSERT_TRUE(parked.wait()); }
+    w->testDrain();
+    EXPECT_EQ(1, attempts);
+    if (hard) budget.setTotalBytes(32 << 20);
+    else {
+      ASSERT_TRUE(other);
+      EXPECT_GE(budget.pendingMergeDemandBytes(), 8);
+      other.reset();
+    }
+    ASSERT_TRUE(published.wait());
+    w->testDrain();
+    EXPECT_EQ(2, attempts);
+    EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(h));
+    IndexWriter::sortPassIdleMs = -1;
+  }
+}
+
+TEST_F(IndexSortTest, parkedWritersClaimACompleteLaneAndBothPublish) {
+  IvfTestGuard train;
+  LuxirNode node;
+  CollectionHelper a(node, "claim_a"), b(node, "claim_b");
+  for (auto* h : {&a, &b}) {
+    setSchema(*h, R"({"fields":{"v":{"type":"vector","dims":8,"metric":"l2","ann":{"codec":"rabitq","nlist":1}}},"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    ASSERT_TRUE(h->indexAll({flatdoc("id","two","ts_i",2,"v",std::vector<float>(8, 2.0f)),
+                             flatdoc("id","one","ts_i",1,"v",std::vector<float>(8, 1.0f))},
+                            UpdateMessage::COMMIT).success);
+    h->commit({"vec.v"});
+    h->getIndexWriter()->testDrain();
+  }
+  auto& budget = node.getIndexRamBudget();
+  budget.setTotalBytes(2 << 20);
+  auto holder = budget.tryAcquireGuard(budget.totalBytes() - budget.reservedBytes() - (128 << 10));
+  ASSERT_TRUE(holder);
+  std::atomic<int64_t> required = 0;
+  Signal::listen("mergeSerialLane", [&](void* pool, void*, void* minimum) -> void* {
+    if (pool == &budget) required = *(int64_t*)minimum;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeSerialLane"); });
+  SignalGate handoff("mergeOverlayMinimum", 1, 0, &budget);
+  SignalGate denied("postingWorkspaceDenied"), published("manifestDurable");
+  IndexWriter::sortPassIdleMs = 0;
+  for (auto* h : {&a, &b}) h->getIndexWriter()->setMergeFactor(999);
+  ASSERT_TRUE(denied.wait(2));
+  for (auto* h : {&a, &b}) h->getIndexWriter()->testDrain();
+  ASSERT_GT(required.load(), 128 << 10);
+  budget.setTotalBytes(required.load());
+  holder.reset();
+  ASSERT_TRUE(handoff.wait());
+  EXPECT_GE(budget.reservedBytes(), required.load());
+  EXPECT_FALSE(budget.tryAcquireGuard(1));
+  handoff.open();
+  ASSERT_TRUE(published.wait(2));
+  for (auto* h : {&a, &b}) {
+    h->getIndexWriter()->testDrain();
+    EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(*h));
+    auto manifest = readDurableIndexInfo(h->getIndexWriter()->dir);
+    ASSERT_EQ(1u, manifest->segments.size());
+    ASSERT_EQ(1u, manifest->segments.front().overlays.size());
+    EXPECT_EQ("vec.v", manifest->segments.front().overlays.front().name);
+  }
+  EXPECT_EQ(2u, denied.calls().size());
+  EXPECT_EQ(0, budget.pendingMergeDemandBytes());
+}
+
+TEST_F(IndexSortTest, refinePostingBoundAgainstTheWholeSerialReservation) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  auto w = h.getIndexWriter();
+  setSchema(h, R"({"fields":{"ka":{"type":"int","column":true,"index":"none","stored":false},
+                                "body":{"type":"text","stored":false}},
+                   "index_sort":{"keys":[{"field":"ka"}]}})");
+  auto& inv = w->obtainInverter();
+  auto& key = inv.getIndexHandler("ka");
+  auto& text = inv.getIndexHandler("body");
+  for (int i = 16383; i >= 0; --i) {
+    inv.startDoc();
+    key.index(inv, (int64_t)i);
+    text.index(inv, std::format("t{} t{}", i % 128, (i + 1) % 128));
+    inv.finishDoc();
+  }
+  w->releaseInverter(inv, true);
+  h.commit();
+  w->testDrain();
+  auto& budget = h.getNode().getIndexRamBudget();
+  Signal::listen("mergeHeaderLane", [&](void* pool, void* bytes, void*) -> void* {
+    if (pool == &budget) budget.setTotalBytes(*(int64_t*)bytes - 1);
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeHeaderLane"); });
+  SignalGate walks("mergePostingPriceWalk", 0, 0, &w->dir);
+  CollectionHelper::UpdateBuilder force;
+  auto result = h.submit(force.commit(true, 1));
+  ASSERT_TRUE(result.success) << result.error_message;
+  EXPECT_EQ(1u, walks.calls().size());
+  EXPECT_EQ(std::vector<std::string>{"ka"}, recordedSorts(h));
+}
+
+TEST_F(IndexSortTest, capturedSourceMapPricesTheDestinationRunsBeforeSwap) {
+  for (bool sorted : {false, true}) {
+    SCOPED_TRACE(sorted);
+    RestartCollection fs;
+    auto& h = *fs.helper;
+    auto w = h.getIndexWriter();
+    setSchema(h, R"({"stored_resources":{"_source_":{"min_file_bytes":0}}})");
+    if (sorted) setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    for (int parity : {0,1}) {
+      CollectionHelper::UpdateBuilder input;
+      for (int i = parity; i < 128; i += 2) input.add(flatdoc("id",std::to_string(i),"ts_i",i));
+      ASSERT_TRUE(h.submit(input.commit(true)).success);
+    }
+    auto& budget = h.getNode().getIndexRamBudget();
+    auto cap = budget.totalBytes();
+    int64_t minimum = 0;
+    Signal::listen("mergeSourceMapMinimum", [&](void* pool, void* bytes, void* pieces) -> void* {
+      if (pool == &budget) {
+        minimum = *(int64_t*)bytes;
+        EXPECT_EQ(sorted ? 128u : 2u, *(size_t*)pieces);
+        if (sorted) budget.setTotalBytes(minimum - 1);
+      }
+      return nullptr;
+    });
+    auto stop = scope_guard([&] { Signal::unlisten("mergeSourceMapMinimum"); budget.setTotalBytes(cap); });
+    CollectionHelper::UpdateBuilder force;
+    auto result = h.submit(force.commit(true, 1));
+    EXPECT_GT(minimum, 0);
+    EXPECT_EQ(!sorted, result.success);
+    if (sorted) {
+      EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, result.error_kind);
+      EXPECT_EQ("merge_source_map_budget", result.error_code);
+      EXPECT_NE(std::string::npos, result.error_message.find(std::to_string(minimum) + " bytes"));
+    }
+    auto info = readDurableIndexInfo(w->dir);
+    ASSERT_EQ(sorted ? 2u : 1u, info->segments.size());
+    if (sorted) { EXPECT_EQ(1u, info->segments[0].seg_id); EXPECT_EQ(2u, info->segments[1].seg_id); }
+  }
+}
+
+TEST_F(IndexSortTest, ordinaryCompactionChargesOnlyOneSourceMapWireView) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  auto w = h.getIndexWriter();
+  setSchema(h, R"({"stored_resources":{"_source_":{"min_file_bytes":0}}})");
+  // Three times the combined wire size must also admit the ordinary field lane.
+  constexpr int rows = 32768;
+  CollectionHelper::UpdateBuilder deletes;
+  for (auto prefix : {"a", "b"}) {
+    CollectionHelper::UpdateBuilder input;
+    for (int i = rows; i > 0; --i) {
+      auto id = prefix + std::to_string(i);
+      input.add(flatdoc("id",id,"ts_i",i));
+      if (i != 1) deletes.remove(id);
+    }
+    ASSERT_TRUE(h.submit(input.commit(true)).success);
+  }
+  // Reversing each extent leaves one original-file run per document.
+  IndexWriter::sortPassIdleMs = 0;
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  w->setMergeFactor(999);
+  w->testDrain();
+  setSchema(h, R"({"index_sort":{}})");
+  ASSERT_TRUE(h.submit(deletes.commit(true)).success);
+  auto info = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(2u, info->segments.size());
+  int64_t wire = 0;
+  for (const auto& seg : info->segments) {
+    auto name = Postings::getSourceMapFileName(Postings::segmentKey(seg.seg_id, seg.creator_epoch), seg.source_gen);
+    auto file = w->dir.openFile(name);
+    ASSERT_TRUE(file);
+    ASSERT_EQ(rows, SourceMap::read(*file, name, seg.max_doc).runs.size());
+    ASSERT_EQ(1, seg.live_docs);
+    wire += file->size();
+  }
+  auto cap = 3 * wire;
+  h.getNode().getIndexRamBudget().setTotalBytes(cap);
+  CollectionHelper::UpdateBuilder request;
+  auto result = h.submit(request.commit(true, 1));
+  ASSERT_TRUE(result.success) << result.error_message;
+  EXPECT_EQ(1u, h.durableSegmentCount());
+  EXPECT_EQ((std::vector<std::string>{"a1","b1"}), allIds(h));
+}
+
+TEST_F(IndexSortTest, childMinimumIncludesTheActiveOwnershipAndAllRemaps) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  auto w = h.getIndexWriter();
+  for (auto id : {"a", "b"}) {
+    CollectionHelper::UpdateBuilder input;
+    nested_test::add(input, std::format(R"({{"id":"{}","parts_nested":[{{"tag_s":"x"}}]}})", id));
+    nested_test::add(input, std::format(R"({{"id":"gone{}","parts_nested":[{{"tag_s":"y"}}]}})", id));
+    ASSERT_TRUE(h.submit(input.commit(true)).success);
+  }
+  ASSERT_TRUE(h.deleteByIds({"gonea","goneb"}, UpdateMessage::COMMIT).success);
+  w->testDrain();
+  auto& budget = h.getNode().getIndexRamBudget();
+  int plans = 0;
+  Signal::listen("mergeChildMinimum", [&](void* pool, void* bytes, void*) -> void* {
+    if (pool == &budget && ++plans == 1) budget.setTotalBytes(*(int64_t*)bytes - 1);
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeChildMinimum"); });
+  SignalGate parked("scratchRetryParked", 0, 0, w.get()), published("manifestDurable", 0, 0, w.get());
+  w->setMergeFactor(2);
+  ASSERT_TRUE(parked.wait());
+  w->testDrain();
+  EXPECT_EQ(1, plans);
+  budget.setTotalBytes(32 << 20);
+  ASSERT_TRUE(published.wait());
+  w->testDrain();
+  EXPECT_EQ(2, plans);
+  ASSERT_EQ(1u, readDurableIndexInfo(w->dir)->segments.size());
+}
+
+TEST_F(IndexSortTest, forceReportsResidentRunRefusalOnRam) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  LuxirNode node(config);
+  CollectionHelper h(node, "resident_force");
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  std::vector<Doc> docs;
+  for (int i = 4096; i; --i) docs.push_back(flatdoc("id",std::to_string(i),"ts_i",i));
+  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT, true).success);
+  h.getIndexWriter()->testDrain();
+  node.getIndexRamBudget().setTotalBytes(48000);
+  CollectionHelper::UpdateBuilder req;
+  auto result = h.submit(req.commit(true, 1));
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, result.error_kind);
+  EXPECT_EQ("index_sort_order_budget", result.error_code);
+  EXPECT_NE(std::string::npos, result.error_message.find("RAM-only storage"));
+  EXPECT_NE(std::string::npos, result.error_message.find("Data commit succeeded"));
+}
+
+TEST_F(IndexSortTest, reverseDisjointPlacementKeepsStableSourceOrdinals) {
+  for (int count : {2, 65}) {
+    auto h = collection("isort_reverse", R"("index_sort":{"keys":[{"field":"ts_i"}]})");
+    for (int source = 0; source < count; ++source) {
+      int value = 100 * (count - source - 1);
+      ASSERT_TRUE(h->indexAll({flatdoc("id",std::to_string(value),"ts_i",value),
+                               flatdoc("id",std::to_string(value+1),"ts_i",value+1)}, UpdateMessage::COMMIT).success);
+    }
+    int plans = 0;
+    Signal::listen("mergeOrderBuilt", [&](void* value, void*, void*) -> void* {
+      const auto& order = *(const MergeOrder*)value;
+      ++plans;
+      EXPECT_EQ((size_t)count, order.pieces().size());
+      for (size_t i = 0; i < order.pieces().size(); ++i) {
+        EXPECT_FALSE(order.pieces()[i].interleaved);
+        auto ordinal = order.pieces()[i].index;
+        EXPECT_EQ((uint32_t)count - 1 - i, ordinal);
+        EXPECT_EQ(MergeOrder::Class::CONTIGUOUS, order.source(ordinal).kind);
+        EXPECT_TRUE(order.source(ordinal).destinations.empty());
+        EXPECT_EQ((int32_t)i * 2, order.mapLocal(ordinal, 0));
+      }
+      EXPECT_EQ(0u, order.sequenceBytes());
+      EXPECT_EQ(0, order.peakChargedBytes());
+      EXPECT_EQ(0, order.advances());
+      EXPECT_EQ(0, order.inverseMapBytes());
+      return nullptr;
+    });
+    auto remove = scope_guard([] { Signal::unlisten("mergeOrderBuilt"); });
+    forceMerge(*h);
+    EXPECT_EQ(1, plans);
+    auto rows = idValues("isort_reverse", "ts_i");
+    ASSERT_EQ((size_t)count * 2, rows.size());
+    for (int i = 0; i < count * 2; ++i) {
+      int value = i/2 * 100 + i%2;
+      EXPECT_EQ((IdValues::value_type{std::to_string(value), value}), rows[(size_t)i]);
+    }
+  }
+}
+
+TEST_F(IndexSortTest, liveDescendingEndpointsProveExtentsAcrossMissingRows) {
+  auto h = collection("isort_edges", R"("index_sort":{"keys":[{"field":"ts_i","order":"desc","missing":"first"}]})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","goneA"),flatdoc("id","a","ts_i",5),flatdoc("id","x","ts_i",3)},
+                          UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->indexAll({flatdoc("id","missing"),flatdoc("id","high","ts_i",7),flatdoc("id","goneB","ts_i",1)},
+                          UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->deleteByIds({"goneA","goneB"}, UpdateMessage::COMMIT).success);
+  int proofs = 0;
+  Signal::listen("mergeExtentsPlaced", [&](void* value, void*, void*) -> void* {
+    auto& order = *(const MergeOrder*)value;
+    ++proofs;
+    EXPECT_TRUE(std::ranges::none_of(order.pieces(), &MergeOrder::Piece::interleaved));
+    EXPECT_TRUE(std::ranges::equal(order.pieces(), std::array<uint32_t,2>{1,0}, {}, &MergeOrder::Piece::index));
+    EXPECT_EQ(0, order.rankDirectoryBytes());
+    EXPECT_EQ(0, order.advances());
+    EXPECT_EQ(0u, order.sequenceBytes());
+    return nullptr;
+  });
+  Signal::listen("mergeOrderBuilt", [](void* value, void*, void*) -> void* {
+    auto& order = *(const MergeOrder*)value;
+    EXPECT_EQ(8, order.rankDirectoryBytes());
+    EXPECT_EQ(0, order.inverseMapBytes());
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergeExtentsPlaced"); Signal::unlisten("mergeOrderBuilt"); });
+  forceMerge(*h);
+  EXPECT_EQ(1, proofs);
+  std::vector<std::string> ids;
+  for (const auto& row : indexOrder("isort_edges", R"(["id"])")) ids.push_back(row["id"].get<std::string>());
+  EXPECT_EQ((std::vector<std::string>{"missing","high","a","x"}), ids);
+}
+
+TEST_F(IndexSortTest, interleaveComparesSelectedBytesAcrossDictionaries) {
+  auto h = collection("isort_terms", R"("index_sort":{"keys":[{"field":"key_i"},{"field":"tags_sa"}]})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","a","key_i",1,"tags_sa",std::vector<std::string>{"z","c"}),
+                           flatdoc("id","b","key_i",1), flatdoc("id","c","key_i",2,"tags_sa",std::vector<std::string>{"bb","a"})},
+                          UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->indexAll({flatdoc("id","d","key_i",1,"tags_sa",std::vector<std::string>{"q","b"}),
+                           flatdoc("id","e","key_i",1,"tags_sa","c"), flatdoc("id","f","key_i",2)},
+                          UpdateMessage::COMMIT).success);
+  int plans = 0;
+  Signal::listen("mergeOrderBuilt", [&](void* value, void*, void*) -> void* {
+    const auto& order = *(const MergeOrder*)value;
+    ++plans;
+    EXPECT_EQ(6, order.advances());
+    EXPECT_EQ(5, order.ordinalSteps());
+    EXPECT_GT(order.sequenceBytes(), 0u);
+    for (uint32_t s : {0, 1}) {
+      EXPECT_TRUE(order.source(s).permutation.empty());
+      EXPECT_EQ(MergeOrder::Class::MONOTONE, order.source(s).kind);
+    }
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergeOrderBuilt"); });
+  forceMerge(*h);
+  EXPECT_EQ(1, plans);
+  EXPECT_EQ((IdValues{{"d",1},{"a",1},{"e",1},{"b",1},{"c",2},{"f",2}}), idValues("isort_terms", "key_i"));
+}
+
+TEST_F(IndexSortTest, descendingStringHeadsSeekSelectedBlocksInEachDictionary) {
+  auto h = collection("isort_ord_blocks", R"("index_sort":{"keys":[{"field":"tags_sa","order":"desc"}]})");
+  std::string prefix(160, 'x');
+  auto high = [&](const char* id, const char* top) {
+    std::vector<std::string> tags{prefix + top};
+    for (int i = 0; i < 96; ++i) tags.push_back(prefix + "p" + id + std::to_string(i));
+    return flatdoc("id", id, "tags_sa", tags);
+  };
+  auto low = [&](const char* id, const char* top) {
+    return flatdoc("id", id, "tags_sa", std::vector<std::string>{prefix + "a", prefix + top});
+  };
+  ASSERT_TRUE(h->indexAll({high("A", "zz"), low("D", "gg")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->indexAll({high("B", "yy"), low("C", "kk")}, UpdateMessage::COMMIT).success);
+  EXPECT_EQ((std::vector<std::string>{"tags_sa:desc","tags_sa:desc"}), recordedSorts(*h));
+  forceMerge(*h);
+  std::vector<std::string> ids;
+  for (const auto& doc : indexOrder("isort_ord_blocks", R"(["id"])")) ids.push_back(doc["id"].get<std::string>());
+  EXPECT_EQ((std::vector<std::string>{"A","B","C","D"}), ids);
+}
+
+TEST_F(IndexSortTest, equalPointsRegroupOnlyWithinAnArbitrarySource) {
+  auto h = collection("isort_points", "");
+  setSchema(*h, R"({"templates":{"_pp":{"type":"int","index":"none","multi":"array"}},
+    "index_sort":{"keys":[{"field":"ts_i"}]}})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","two","ts_i",2,"v_pp",vec_i(-1,7)),
+                           flatdoc("id","six","ts_i",6,"v_pp",vec_i(7,8))}, UpdateMessage::COMMIT).success);
+  setSchema(*h, R"({"fields":{"v_pp":{"type":"int","index":"range","multi":"array"}},
+    "index_sort":{"keys":[{"field":"ts_i"}]}})");
+  std::vector<int64_t> values(514, 7); // Equal across a leaf boundary.
+  values.insert(values.end(), 1024, INT64_MAX);
+  ASSERT_TRUE(h->indexAll({flatdoc("id","five","ts_i",5,"v_pp",values),
+                           flatdoc("id","gone","ts_i",0,"v_pp",vec_i(7)),
+                           flatdoc("id","one","ts_i",1,"v_pp",vec_i(7,9)),
+                           flatdoc("id","three","ts_i",3,"v_pp",vec_i(7,7))}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->indexAll({flatdoc("id","zero","ts_i",0,"v_pp",vec_i(7)),
+                           flatdoc("id","four","ts_i",4,"v_pp",vec_i(7))}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->deleteById("gone", UpdateMessage::COMMIT).success);
+  std::vector<std::array<int64_t, 3>> runs;
+  Signal::listen("mergePointRun", [&](void* field, void* ordinal, void* work) -> void* {
+    if (*(std::string_view*)field == "v_pp") {
+      EXPECT_EQ((int)runs.size(), *(int*)ordinal);
+      runs.push_back(*(std::array<int64_t, 3>*)work);
+    }
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergePointRun"); });
+  forceMerge(*h);
+  ASSERT_EQ(3u, runs.size());
+  EXPECT_EQ((std::array<int64_t, 3>{0,0,4}), runs[0]); // Column-only synthesis.
+  EXPECT_EQ(4, runs[1][0]); // Each physical leaf decoded once.
+  EXPECT_LE(runs[1][1], 1024); // Largest equal group, even with duplicates.
+  EXPECT_EQ((std::array<int64_t, 3>{1,0,0}), runs[2]); // Direct mapped stream.
+  EXPECT_EQ((IdValues{{"zero",0},{"one",1},{"two",2},{"three",3},{"four",4},{"five",5},{"six",6}}),
+            idValues("isort_points", "ts_i"));
+
+  TestReadScope scope;
+  auto reader = h->getIndexWriter()->snapshots.readers.getReader();
+  auto& root = reader->segments().front().postingsReader();
+  auto field = root.fieldInfo("v_pp");
+  ASSERT_TRUE(field && field->points());
+  std::vector<PointsReader::Point> expected{{-1,2},{7,0},{7,1},{7,2},{7,3},{7,3},{7,4}};
+  expected.insert(expected.end(), 514, {7,5});
+  expected.insert(expected.end(), {{7,6},{8,6},{9,1}});
+  expected.insert(expected.end(), 1024, {INT64_MAX,5});
+  EXPECT_EQ(expected, PointsReader(root, *field).readAll());
+}
+
+TEST_F(IndexSortTest, deletedEqualPointsDoNotSizeTheMappedGroup) {
+  auto h = collection("isort_deadpoints", "");
+  setSchema(*h, R"({"fields":{"v":{"type":"int","multi":"array","index":"range"}},
+                    "index_sort":{"keys":[{"field":"ts_i"}]}})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","later","ts_i",2,"v",vec_i(7)),
+                           flatdoc("id","first","ts_i",1,"v",vec_i(7)),
+                           flatdoc("id","gone","ts_i",3,"v",std::vector<int64_t>(65536, 7))},
+                          UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->deleteById("gone", UpdateMessage::COMMIT).success);
+  int64_t slots = -1;
+  Signal::listen("mergePointRun", [&](void* field, void*, void* work) -> void* {
+    if (*(std::string_view*)field == "v") slots = (*(std::array<int64_t,3>*)work)[1];
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergePointRun"); });
+  forceMerge(*h);
+  EXPECT_GE(slots, 0);
+  EXPECT_LE(slots, 2);
+  EXPECT_EQ((IdValues{{"first",1},{"later",2}}), idValues("isort_deadpoints","ts_i"));
+  TestReadScope scope;
+  auto reader = h->getIndexWriter()->snapshots.readers.getReader();
+  auto& root = reader->segments().front().postingsReader();
+  EXPECT_EQ((std::vector<PointsReader::Point>{{7,0},{7,1}}), PointsReader(root, *root.fieldInfo("v")).readAll());
+}
+
+TEST_F(IndexSortTest, mixedRunsKeepSeparateExtentsAndOnlyPermuteTheInvertedSource) {
+  auto h = collection("isort_mixed_runs", R"("index_sort":{"keys":[{"field":"ts_i"}]})");
+  for (const auto& [label, values] : std::vector<std::pair<std::string,std::vector<int>>>{
+      {"a",{5}}, {"b",{1,5}}, {"c",{1,9,2}}, {"d",{80,81}}, {"e",{-12,-11}}, {"f",{7}}}) {
+    std::vector<Doc> batch;
+    for (int v : values) batch.push_back(flatdoc("id",label + std::to_string(v),"ts_i",v));
+    ASSERT_TRUE(h->indexAll(batch, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(h->deleteById("f7", UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->deleteById("e-12", UpdateMessage::COMMIT).success);
+  Signal::listen("mergeOrderBuilt", [](void* value, void*, void*) -> void* {
+    const auto& order = *(const MergeOrder*)value;
+    EXPECT_EQ(6, order.advances());
+    EXPECT_EQ((std::vector<int32_t>{0,2,1}), order.source(2).permutation);
+    for (uint32_t s : {0,1,3,4}) EXPECT_TRUE(order.source(s).permutation.empty());
+    for (uint32_t s : {3,4}) {
+      EXPECT_TRUE(order.source(s).destinations.empty());
+      EXPECT_EQ(MergeOrder::Class::CONTIGUOUS, order.source(s).kind);
+    }
+    EXPECT_EQ(-1, order.mapLocal(4,0));
+    EXPECT_EQ(0, order.mapLocal(4,1));
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergeOrderBuilt"); });
+  forceMerge(*h);
+  EXPECT_EQ((IdValues{{"e-11",-11},{"b1",1},{"c1",1},{"c2",2},{"a5",5},{"b5",5},
+                      {"c9",9},{"d80",80},{"d81",81}}), idValues("isort_mixed_runs", "ts_i"));
+}
+
+// Sources already in key order concatenate: the permutation is the identity.
 TEST_F(IndexSortTest, monotonePermutationTakesConcatenatingMerge) {
   auto helper = collection("isort_mono", R"j("index_sort":{"keys":[{"field":"ts_i"}]})j");
   for (int s = 0; s < 3; s++) {
@@ -1198,19 +1783,36 @@ TEST_F(IndexSortTest, deletesDuringReorderingMergeMapThroughPermutation) {
   auto helper = collection("isort_late", R"j("index_sort":{"keys":[{"field":"ts_i","order":"desc"}]})j");
   auto writer = helper->getIndexWriter();
   auto doc = [](const char* id, int64_t key, const char* payload) {
-    return flatdoc("id", id, "ts_i", key, "payload_s", payload);
+    return flatdoc("id", id, "ts_i", key, "payload_t", payload);
   };
-  auto a = helper->indexAll({doc("swap", 5, "old"), doc("hole", 1, "dead"),
-                             doc("dropA", 4, "dead"), doc("a", 3, "first")}, UpdateMessage::COMMIT);
+  std::vector<Doc> first;
+  std::vector<std::string> holes;
+  for (int local = 0; local < 519; ++local) {
+    if (local == 0) first.push_back(doc("swap", 5, "old"));
+    else if (local == 510) first.push_back(doc("dropA", 4, "dead"));
+    else if (local == 513) first.push_back(doc("a", 3, "first"));
+    else first.push_back(doc(holes.emplace_back("hole" + std::to_string(local)).c_str(), 1, "dead"));
+  }
+  auto a = helper->indexAll(first, UpdateMessage::COMMIT);
   auto b = helper->indexAll({doc("dropB", 9, "dead"), doc("b", 7, "second"), doc("b3", 3, "tie")},
                             UpdateMessage::COMMIT);
   ASSERT_TRUE(a.success && b.success);
-  ASSERT_TRUE(helper->deleteById("hole", UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper->deleteByIds(holes, UpdateMessage::COMMIT).success);
   auto before = writer->snapshots.readers.getReader();
   ASSERT_EQ(2u, before->segments().size());
   ASSERT_GT(before->segments()[0].segInfo.live_gen, 0u);
   ASSERT_EQ(0u, before->segments()[1].segInfo.live_gen);
 
+  Signal::listen("mergeOrderBuilt", [](void* p, void*, void*) -> void* {
+    const auto& order = *(MergeOrder*)p;
+    for (int hole : {63, 64, 511, 512, 518}) EXPECT_EQ(-1, order.mapLocal(0, hole));
+    EXPECT_EQ(2, order.mapLocal(0, 0));
+    EXPECT_EQ(3, order.mapLocal(0, 510));
+    EXPECT_EQ(4, order.mapLocal(0, 513));
+    EXPECT_EQ(0, order.mapLocal(1, 0));
+    return nullptr;
+  });
+  auto removeMap = scope_guard([] { Signal::unlisten("mergeOrderBuilt"); });
   std::promise<void> atDiff[2];
   std::latch resume[]{std::latch(1), std::latch(1)};
   std::vector<std::pair<uint64_t, int>> diffs;
@@ -1258,12 +1860,12 @@ TEST_F(IndexSortTest, deletesDuringReorderingMergeMapThroughPermutation) {
   EXPECT_EQ((std::vector<std::pair<uint64_t, int>>{{0, 6}, {1, 5}, {2, 3}}), diffs);
 
   auto req = localReq(helper->getSearchEngine());
-  req->collection("isort_late").topDocs("q").allQuery().fields({"id", "payload_s", "_version_"});
+  req->collection("isort_late").topDocs("q").allQuery().fields({"id", "payload_t", "_version_"});
   req->execute();
   auto rows = req->getDocs();
   ASSERT_EQ(4u, rows.size());
   auto expect = [&](const char* id, const char* payload, uint64_t version) {
-    EXPECT_CONTAINS_DOC(rows, flatdoc("id", id, "payload_s", payload, "_version_", (int64_t)version));
+    EXPECT_CONTAINS_DOC(rows, flatdoc("id", id, "payload_t", payload, "_version_", (int64_t)version));
   };
   expect("a", "first", a.updateVersion);
   expect("b", "second", b.updateVersion);
@@ -1271,25 +1873,8 @@ TEST_F(IndexSortTest, deletesDuringReorderingMergeMapThroughPermutation) {
   expect("swap", "replacement", replacement.updateVersion);
 }
 
-// A frequent term in long documents has more positions than one window: the
-// merge walks its postings once per window of merged docs and holds only that
-// window's positions, writing what one buffered pass would.
-TEST_F(IndexSortTest, frequentPositionalTermMergesInBoundedWindows) {
-  constexpr int64_t WINDOW_POSITIONS = 1024;
-  auto saved = SegmentMerger::reorderPositionsWindowBytes;
-  SegmentMerger::reorderPositionsWindowBytes = WINDOW_POSITIONS * 4;
-  std::array<int64_t, 3> seen{};  // windowed terms, windows, most positions held
-  Signal::listen("mergeReorderPositionWindows", [&](void* stats, void*, void*) -> void* {
-    auto& merge = *(std::array<int64_t, 3>*)stats;
-    seen[0] += merge[0];
-    seen[1] += merge[1];
-    seen[2] = std::max(seen[2], merge[2]);
-    return nullptr;
-  });
-  auto restore = scope_guard([&] {
-    SegmentMerger::reorderPositionsWindowBytes = saved;
-    Signal::unlisten("mergeReorderPositionWindows");
-  });
+// Exercise phrase, slop and scored requests against a second physical order.
+TEST_F(IndexSortTest, reorderingPreservesPhraseMatchesAndScores) {
   auto plain = collection("isort_wplain", "");
   auto sorted = collection("isort_wsorted", R"j("index_sort":{"keys":[{"field":"ts_i"}]})j");
   int next = 0;
@@ -1307,9 +1892,6 @@ TEST_F(IndexSortTest, frequentPositionalTermMergesInBoundedWindows) {
   forceMerge(*plain);
   forceMerge(*sorted);
   EXPECT_EQ(1, reorders);
-  EXPECT_GE(seen[0], 1);  // w0 at least
-  EXPECT_GT(seen[1], seen[0]);
-  EXPECT_LE(seen[2], WINDOW_POSITIONS);
   expectKeyOrder(indexOrder("isort_wsorted"), "ts_i", false);
   expectSame("isort_wplain", "isort_wsorted", {
       {R"j({"query":"body_t:\"w0 w1\"","limit":-1,"count_limit":-1,"fields":["id"]})j", true},
@@ -1319,20 +1901,366 @@ TEST_F(IndexSortTest, frequentPositionalTermMergesInBoundedWindows) {
   });
 }
 
+static int commonFrequency(int key) { return key == 3 ? 2048 : 1 + key % 5; }
+
+static void checkCommonPostings(CollectionHelper& h, int count) {
+  TestReadScope reads;
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& source = reader->segments().front().postingsReader();
+  MemPool pool;
+  TermsEnum ids(pool, source, *source.fieldInfo("id"));
+  std::vector<std::string> external(count);
+  while (ids.nextTerm()) {
+    DocsOnlyEnum docs(ids);
+    int dest = docs.nextDoc();
+    ASSERT_GE(dest, 0);
+    ASSERT_LT(dest, count);
+    external[dest] = (std::string_view)ids.term();
+    ASSERT_EQ(INT_MAX, docs.nextDoc());
+  }
+  TermsEnum body(pool, source, *source.fieldInfo("body_t"));
+  ASSERT_TRUE(body.seekCeil("needle"));
+  ASSERT_EQ("needle", (std::string_view)body.term());
+  DocsPosEnum docs(body);
+  PosEnum positions(docs);
+  for (int key = 0; key < count; ++key) {
+    ASSERT_EQ(key, docs.nextDoc());
+    ASSERT_EQ("row" + std::to_string(key), external[key]);
+    ASSERT_EQ(commonFrequency(key), docs.termFreq());
+    positions.startPositions();
+    for (int i = 0; i < commonFrequency(key); ++i)
+      ASSERT_EQ(key % 3 + 2*i, positions.nextPosition()) << external[key];
+    ASSERT_EQ(PosEnum::END, positions.nextPosition());
+  }
+  EXPECT_EQ(INT_MAX, docs.nextDoc());
+  DocsPosEnum skip(body);
+  PosEnum skipped(skip);
+  ASSERT_EQ(0, skip.nextDoc());
+  ASSERT_EQ(130, skip.advance(130));
+  skipped.startPositions();
+  EXPECT_EQ(130 % 3, skipped.nextPosition());
+  EXPECT_FALSE(body.seekCeil("vanished") && (std::string_view)body.term() == "vanished");
+}
+
+TEST_F(IndexSortTest, mappedPostingsMergeExtentsInterleavesAndArbitraryRuns) {
+  for (int shape = 0; shape < 3; ++shape) {
+    SCOPED_TRACE(shape);
+    RestartCollection fs;
+    auto& h = *fs.helper;
+    setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    int sources = shape == 0 ? 2 : 10;
+    constexpr int rows = 136;
+    for (int src = 0; src < sources; ++src) {
+      std::vector<Doc> batch;
+      for (int local = 0; local < rows; ++local) {
+        int key = shape == 0 ? (1-src)*rows + local :
+            (shape == 2 && src == 3 ? rows-1-local : local)*sources + src;
+        if (shape == 2 && src == 3 && local == 7)
+          batch.push_back(flatdoc("id", "trash", "ts_i", -1, "body_t", "needle vanished"));
+        std::string body;
+        for (int i = 0; i < key % 3; ++i) body += "pad ";
+        for (int i = 0; i < commonFrequency(key); ++i) body += "needle other ";
+        batch.push_back(flatdoc("id", "row"+std::to_string(key), "ts_i", key, "body_t", body));
+      }
+      ASSERT_TRUE(h.indexAll(batch, UpdateMessage::COMMIT).success);
+    }
+    if (shape == 2) { ASSERT_TRUE(h.deleteById("trash", UpdateMessage::COMMIT).success); }
+    auto& dir = h.getIndexWriter()->dir;
+    Signal::listen("mergePostingPlan", [&](void* owner, void* bytes, void*) -> void* {
+      if (owner == &dir) *(size_t*)bytes = 128;
+      return nullptr;
+    });
+    auto restore = scope_guard([] { Signal::unlisten("mergePostingPlan"); });
+    MergePostingStats stats;
+    int competed = 0;
+    Signal::listen("mergePostingStreams", [&](void* name, void* term, void* data) -> void* {
+      if (((MergePostingStats*)data)->directory == &dir && *(std::string_view*)name == "body_t" && *(std::string_view*)term == "needle") {
+        stats = *(MergePostingStats*)data;
+        ++competed;
+      }
+      return nullptr;
+    });
+    auto remove = scope_guard([] { Signal::unlisten("mergePostingStreams"); });
+    forceMerge(h);
+    checkCommonPostings(h, sources*rows);
+    EXPECT_EQ(shape != 0, competed);
+    EXPECT_EQ(shape ? sources*rows + (shape == 2) : 0, stats.visits);
+    EXPECT_EQ(shape == 2 ? rows : 0, stats.gathered);
+    if (shape == 2) { EXPECT_GE(stats.ranges, (size_t)(rows / 8)); }
+    else { EXPECT_EQ(0u, stats.ranges); }
+    EXPECT_EQ(shape == 2 ? rows*16u : 0u, stats.descriptorBytes);
+    if (shape == 2) { EXPECT_GE(stats.payloadBytes, 2048u * 4); }
+    else { EXPECT_EQ(0u, stats.payloadBytes); }
+  }
+}
+
+TEST_F(IndexSortTest, mixedFieldChoosesPostingTierAndRoutePerTerm) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  auto schema = Schema::createDefaultSchema();
+  schema->indexSort = h.collection().getSchema()->indexSort;
+  schema->fieldTypeMap["txt"] = std::make_shared<TextFieldType>(
+      "txt", FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::MULTI_VALUED, "whitespace");
+  schema->fieldTypeMap["kw"] = std::make_shared<StrFieldType>("kw", FieldType::INDEX_DOCS);
+  schema->fieldTypeMap["kwfreq"] = std::make_shared<StrFieldType>(
+      "kwfreq", FieldType::INDEX_DOCS_FREQS | FieldType::COLUMN_STORED);
+  schema->fieldTypeMap["freq"] = std::make_shared<TextFieldType>("freq", FieldType::INDEX_DOCS_FREQS, "whitespace");
+  h.collection().setSchema(schema);
+  constexpr int n = 136;
+  for (int s = 0; s < 3; ++s) {
+    std::vector<Doc> batch;
+    for (int i = 0; i < n; ++i) {
+      int k = s == 0 ? i : n + (s == 1 ? 2*i : 2*(n-1-i)+1);
+      std::vector<std::string> text{s == 0 ? "extent" : "shared", "gap"};
+      if (k == n + 1) {
+        // A singleton delta wider than 16 bits in an arbitrary source.
+        text[0].reserve(140000);
+        for (int pad = 0; pad < 65536; ++pad) text[0] += " p";
+      }
+      auto freq = k == 13 ? "f f solo solo solo" : "f f";
+      batch.push_back(flatdoc("id", std::to_string(k), "ts_i", k, "txt", text, "freq", freq, "kw", "k",
+                              "kwfreq", k % 2 ? "odd" : "even"));
+    }
+    ASSERT_TRUE(h.indexAll(batch, UpdateMessage::COMMIT).success);
+  }
+  auto& dir = h.getIndexWriter()->dir;
+  size_t runBytes = 16;
+  Signal::listen("mergePostingPlan", [&](void* owner, void* limit, void*) -> void* {
+    if (owner == &dir) *(size_t*)limit = runBytes;
+    return nullptr;
+  });
+  auto restoreLimit = scope_guard([] { Signal::unlisten("mergePostingPlan"); });
+  {
+    // One descriptor per run exceeds the maximum number of buffered heads.
+    CollectionHelper::UpdateBuilder force;
+    auto refusal = h.submit(force.commit(true, 1));
+    EXPECT_FALSE(refusal.success);
+    EXPECT_EQ("merge_run_fan_in", refusal.error_code);
+    EXPECT_NE(std::string::npos, refusal.error_message.find("postings requires at least"));
+    ASSERT_EQ(3u, h.durableSegmentCount());
+  }
+  runBytes = 128;
+  {
+    std::atomic<void*> sealed = nullptr;
+    std::atomic<bool> failed = false;
+    Signal::listen("postingDescriptorsSealed", [&](void* path, void* file, void*) -> void* {
+      void* first = nullptr;
+      if (path == &dir.privateTemps) sealed.compare_exchange_strong(first, file);
+      return nullptr;
+    });
+    Signal::listen("scratchRead", [&](void* file, void*, void*) -> void* {
+      if (file && file == sealed && !failed.exchange(true)) throw FileIOException("injected posting replay failure");
+      return nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("scratchRead"); Signal::unlisten("postingDescriptorsSealed"); });
+    CollectionHelper::UpdateBuilder force;
+    EXPECT_FALSE(h.submit(force.commit(true, 1)).success);
+    ASSERT_TRUE(failed.load());
+    EXPECT_EQ(3u, h.durableSegmentCount());
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    TestReadScope reads;
+    MemPool pool;
+    for (auto& leaf : reader->segments()) {
+      auto& src = leaf.postingsReader();
+      TermsEnum keywords(pool, src, *src.fieldInfo("kw"));
+      ASSERT_TRUE(keywords.seekCeil("k"));
+      ASSERT_EQ(n, keywords.docFreq());
+    }
+  }
+  int extent = 0, interleave = 0;
+  uint64_t docsBytes = 0, freqBytes = 0;
+  Signal::listen("mergePostingStreams", [&](void* name, void* term, void* data) -> void* {
+    auto& stats = *(MergePostingStats*)data;
+    if (stats.directory != &dir) return nullptr;
+    auto field = *(std::string_view*)name, value = *(std::string_view*)term;
+    if (field == "txt" && value == "extent") extent += stats.extents;
+    if (field == "txt" && value == "shared") interleave += !stats.extents;
+    if (field == "freq" && value == "f") freqBytes = stats.descriptorBytes;
+    if (field == "kw") docsBytes = stats.descriptorBytes;
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergePostingStreams"); });
+  forceMerge(h);
+  EXPECT_EQ(1, extent);
+  EXPECT_EQ(1, interleave);
+  EXPECT_EQ(n*4, docsBytes);
+  EXPECT_EQ(n*8, freqBytes);
+  TestReadScope reads;
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  auto& src = reader->segments()[0].postingsReader();
+  MemPool pool;
+  TermsEnum ids(pool, src, *src.fieldInfo("id")), terms(pool, src, *src.fieldInfo("txt"));
+  TermsEnum kw(pool, src, *src.fieldInfo("kw")), freq(pool, src, *src.fieldInfo("freq"));
+  ASSERT_TRUE(kw.seekCeil("k") && freq.seekCeil("f") && terms.seekCeil("gap"));
+  DocsOnlyEnum keywords(kw);
+  DocsFreqEnum frequencies(freq);
+  DocsPosEnum docs(terms);
+  PosEnum positions(docs);
+  for (int i = 0; i < 3*n; ++i) {
+    auto id = std::to_string(i);
+    ASSERT_TRUE(ids.seekCeil(id) && (std::string_view)ids.term() == id);
+    ASSERT_EQ(i, DocsOnlyEnum(ids).nextDoc());
+    ASSERT_EQ(i, keywords.nextDoc());
+    ASSERT_EQ(i, frequencies.nextDoc());
+    ASSERT_EQ(2, frequencies.termFreq());
+    ASSERT_EQ(i, docs.nextDoc());
+    positions.startPositions();
+    ASSERT_EQ(i == n + 1 ? 65637 : 101, positions.nextPosition());
+  }
+  ASSERT_TRUE(freq.seekCeil("solo") && (std::string_view)freq.term() == "solo");
+  DocsFreqEnum solo(freq);
+  ASSERT_EQ(13, solo.nextDoc());
+  EXPECT_EQ(3, solo.termFreq());
+  EXPECT_EQ(INT_MAX, solo.nextDoc());
+
+  auto& field = *src.fieldInfo("kwfreq");
+  OrdColReader ords(src, field);
+  TermsEnum values(pool, src, field);
+  for (int parity = 0; parity < 2; ++parity) {
+    ASSERT_TRUE(values.seekCeil(parity ? "odd" : "even"));
+    DocsFreqEnum matches(values);
+    for (int doc = parity; doc < 3*n; doc += 2) {
+      ASSERT_EQ(doc, matches.nextDoc());
+      ASSERT_EQ(1, matches.termFreq());
+      ASSERT_EQ(1 + parity, ords.ordAt(doc));
+    }
+    EXPECT_EQ(INT_MAX, matches.nextDoc());
+  }
+  for (auto word : {"extent", "shared"}) {
+    ASSERT_TRUE(terms.seekCeil(word));
+    DocsPosEnum postings(terms);
+    PosEnum pos(postings);
+    int first = std::string_view(word) == "extent" ? 0 : n;
+    for (int doc = first; doc < (first == 0 ? n : 3*n); ++doc) {
+      ASSERT_EQ(doc, postings.nextDoc());
+      pos.startPositions();
+      ASSERT_EQ(0, pos.nextPosition());
+    }
+    EXPECT_EQ(INT_MAX, postings.nextDoc());
+  }
+}
+
+TEST_F(IndexSortTest, residentPostingLimitParksUntilThePlanChanges) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.index.merge_factor = 1000;
+  LuxirNode node(config);
+  CollectionHelper h(node);
+  setSchema(h, R"({"fields":{"body":{"type":"text","stored":false}},"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  auto w = h.getIndexWriter();
+  auto& budget = node.getIndexRamBudget();
+  auto& inv = w->obtainInverter();
+  auto& id = inv.getIndexHandler("id");
+  auto& key = inv.getIndexHandler("ts_i");
+  auto& body = inv.getIndexHandler("body");
+  constexpr int rows = 65537;
+  for (int i = 0; i < rows; ++i) {
+    inv.startDoc();
+    id.index(inv, std::to_string(i));
+    key.index(inv, rows-i);
+    body.index(inv, "only");
+    inv.finishDoc();
+  }
+  w->releaseInverter(inv, true);
+  h.commit();
+  w->testDrain();
+  // The field fits beside the inverse alone. Its forward permutation is
+  // still needed for other fields and makes this resident plan impossible.
+  budget.setTotalBytes(2688 << 10);
+  SignalGate attempts("mergePostingPlan", 0, 0, &w->dir), parked("scratchRetryParked", 0, 0, w.get());
+  IndexWriter::sortPassIdleMs = 0;
+  w->setMergeFactor(999);
+  ASSERT_TRUE(parked.wait());
+  w->testDrain();
+  EXPECT_EQ(1u, attempts.calls().size());
+  CollectionHelper::UpdateBuilder force;
+  auto result = h.submit(force.commit(true, 1));
+  EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, result.error_kind);
+  EXPECT_EQ("merge_posting_workspace_limit", result.error_code);
+  EXPECT_NE(std::string::npos, result.error_message.find("Data commit succeeded"));
+  SignalGate published("manifestDurable", 0, 0, w.get());
+  budget.setTotalBytes(32 << 20);
+  ASSERT_TRUE(published.wait());
+  w->testDrain();
+  EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(h));
+}
+
+TEST_F(IndexSortTest, limitChangeBetweenSelectionAndParkingCannotLoseTheWake) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  auto w = h.getIndexWriter();
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  ASSERT_TRUE(h.indexAll({flatdoc("id","two","ts_i",2), flatdoc("id","one","ts_i",1)}, UpdateMessage::COMMIT).success);
+  w->testDrain();
+  auto& budget = h.getNode().getIndexRamBudget();
+  budget.setTotalBytes(32 << 20);
+  int selections = 0, refusals = 0;
+  Signal::listen("mergeSerialLane", [&](void* owner, void*, void*) -> void* {
+    if (owner == &budget && !selections++) budget.setTotalBytes(128 << 10);
+    return nullptr;
+  });
+  Signal::listen("scratchRetryParked", [&](void* owner, void*, void*) -> void* {
+    if (owner == w.get()) { ++refusals; budget.setTotalBytes(32 << 20); }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("scratchRetryParked"); Signal::unlisten("mergeSerialLane"); });
+  SignalGate published("manifestDurable", 0, 0, w.get());
+  IndexWriter::sortPassIdleMs = 0;
+  w->setMergeFactor(999);
+  ASSERT_TRUE(published.wait());
+  w->testDrain();
+  EXPECT_EQ(1, refusals);
+  EXPECT_EQ(2, selections);
+  EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(h));
+}
+
+TEST_F(IndexSortTest, postingFieldRetriesAfterCapacityReturns) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  auto w = h.getIndexWriter();
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  std::vector<Doc> batch;
+  for (int i = 0; i < 256; ++i)
+    batch.push_back(flatdoc("id",std::to_string(i),"ts_i",255-i,"body_t","shared"));
+  ASSERT_TRUE(h.indexAll(batch, UpdateMessage::COMMIT).success);
+  w->testDrain();
+  auto& budget = h.getNode().getIndexRamBudget();
+  budget.setTotalBytes(32 << 20);
+  std::optional<IndexRamBudget::Guard> held;
+  int attempts = 0;
+  Signal::listen("mergePostingPlan", [&](void* owner, void*, void*) -> void* {
+    if (owner == &w->dir && ++attempts == 1)
+      held = budget.tryAcquireGuard(budget.totalBytes() - budget.reservedBytes() - (512 << 10));
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergePostingPlan"); });
+  SignalGate denied("postingWorkspaceDenied", 0, 0, &w->dir), published("manifestDurable", 0, 0, w.get());
+  IndexWriter::sortPassIdleMs = 0;
+  w->setMergeFactor(999);
+  ASSERT_TRUE(denied.wait());
+  held.reset();
+  ASSERT_TRUE(published.wait());
+  w->testDrain();
+  EXPECT_GE(attempts, 2);
+  EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(h));
+}
+
 // Stored fields under a reorder: a source whose docs stay one increasing run
 // is emitted in place (its compressed chunks copied when it has no deletes,
 // re-added in order when it does), and out-of-order sources decode once into
 // scratch. Here with the default group and a named ZSTD dictionary group.
 TEST_F(IndexSortTest, storedFieldsCopyRunsAndScratchTheRest) {
-  auto saved = SegmentMerger::reorderStoredRamBytes;
-  SegmentMerger::reorderStoredRamBytes = 256;  // spills where the directory has a scratch path
+  auto saved = SegmentMerger::storedRunBodyBytes;
+  SegmentMerger::storedRunBodyBytes = 256;  // spills where the directory has a scratch path
   int copies = 0, inOrder = 0;
   Signal::listen("storedFieldsMergeSource", [&](void* resource, void*, void* copy) -> void* {
     if (*(std::string_view*)resource == "_stored_") (*(bool*)copy ? copies : inOrder)++;
     return nullptr;
   });
   auto restore = scope_guard([&] {
-    SegmentMerger::reorderStoredRamBytes = saved;
+    SegmentMerger::storedRunBodyBytes = saved;
     Signal::unlisten("storedFieldsMergeSource");
   });
   // One doc per default chunk: every chunk is full, so a source without
@@ -1385,6 +2313,202 @@ TEST_F(IndexSortTest, storedFieldsCopyRunsAndScratchTheRest) {
       {R"j({"query":{"all":true},"sort":"seq_i","limit":-1})j", false},
       {R"j({"query":"note_t:note","sort":"seq_i","limit":-1,"fields":["id","note_t"]})j", false},
   });
+}
+
+TEST_F(IndexSortTest, truncatedPrivateStoredRangesRetryWithFreshFiles) {
+  auto saved = std::exchange(SegmentMerger::storedRunBodyBytes, 0);
+  auto restore = scope_guard([&] { SegmentMerger::storedRunBodyBytes = saved; });
+  for (bool persistent : {false, true}) {
+    SCOPED_TRACE(persistent);
+    IndexWriter::sortPassIdleMs = -1;
+    RestartCollection fs;
+    auto& h = *fs.helper;
+    setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    ASSERT_TRUE(h.indexAll({flatdoc("id","hi","ts_i",2,"body_t","higher"),
+                            flatdoc("id","lo","ts_i",1,"body_t","lower")}, UpdateMessage::COMMIT).success);
+    auto w = h.getIndexWriter();
+    w->testDrain();
+    auto original = readDurableIndexInfo(w->dir)->segments.front().seg_id;
+    auto& budget = h.getNode().getIndexRamBudget();
+    auto baseline = budget.reservedBytes();
+    std::atomic<void*> target = nullptr;
+    std::atomic<int> truncations = 0;
+    Signal::listen("storedRangesSealed", [&](void* path, void* runs, void*) -> void* {
+      if (path == &w->dir.privateTemps) target = runs;
+      return nullptr;
+    });
+    Signal::listen("scratchRead", [&](void* file, void*, void* fd) -> void* {
+      if (file == target && (truncations == 0 || (persistent && truncations == 1))) {
+        ++truncations;
+        EXPECT_EQ(0, ::ftruncate(*(int*)fd, 0));
+      }
+      return nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("storedRangesSealed"); Signal::unlisten("scratchRead"); });
+    SignalGate attempts("mergeOrderStart", 2, 2, w.get());
+    IndexWriter::sortPassIdleMs = 0;
+    w->setMergeFactor(999);
+    ASSERT_TRUE(attempts.wait(2));
+    EXPECT_EQ(1, truncations.load());
+    auto failure = w->testLastMergeFailure();
+    ASSERT_TRUE(failure);
+    EXPECT_TRUE(failure->message.contains("premature EOF"));
+    EXPECT_FALSE(failure->outputPublished);
+    EXPECT_EQ(original, readDurableIndexInfo(w->dir)->segments.front().seg_id);
+    EXPECT_EQ(baseline, budget.reservedBytes());
+    EXPECT_TRUE(std::filesystem::is_empty(w->dir.privateTemps));
+    attempts.open();
+    w->testDrain();
+    if (persistent) {
+      EXPECT_EQ(2, truncations.load());
+      EXPECT_EQ(original, readDurableIndexInfo(w->dir)->segments.front().seg_id);
+      SignalGate wake("sortWake", 0, 0, w.get());
+      DeadlineScheduler::global().arm(w->sortPassSlot, DeadlineScheduler::Clock::now());
+      ASSERT_TRUE(wake.wait());
+      w->testDrain();
+      ASSERT_EQ(2u, attempts.calls().size());
+      forceMerge(h);
+    }
+    EXPECT_NE(original, readDurableIndexInfo(w->dir)->segments.front().seg_id);
+    EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(h));
+    EXPECT_EQ(persistent ? 3u : 2u, attempts.calls().size());
+  }
+}
+
+TEST_F(IndexSortTest, failedKeyReplayAndStoredEmissionKeepTheSourceReusable) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  std::vector<Doc> docs;
+  for (int i = 8192; i > 0; --i)
+    docs.push_back(flatdoc("id", std::to_string(i), "ts_i", i, "body_t", "payload"));
+  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto w = h.getIndexWriter();
+  auto original = readDurableIndexInfo(w->dir)->segments.front().seg_id;
+  auto& budget = h.getNode().getIndexRamBudget();
+  auto saved = budget.totalBytes();
+  for (bool afterInverse : {false, true}) {
+    bool reached = false, injected = false;
+    Signal::listen("indexSortOrder", [&](void*, void*, void*) -> void* {
+      if (!afterInverse) budget.setTotalBytes(budget.reservedBytes() + 90000);
+      return nullptr;
+    });
+    Signal::listen("mergeKeyRunsReady", [&](void*, void* stats, void*) -> void* {
+      if (!afterInverse) reached = ((MergeOrder::RunStats*)stats)->spillBytes != 0;
+      return nullptr;
+    });
+    Signal::listen("scratchRead", [&](void*, void* bytes, void*) -> void* {
+      if (!afterInverse && reached && !injected) {
+        injected = true;
+        *(size_t*)bytes = 0;
+      }
+      return nullptr;
+    });
+    Signal::listen("mergeOrderBuilt", [&](void* order, void*, void*) -> void* {
+      if (afterInverse) reached = ((MergeOrder*)order)->inverseMapBytes() != 0;
+      return nullptr;
+    });
+    Signal::listen("storedFieldsStaged", [&](void*, void*, void*) -> void* {
+      if (afterInverse && reached && !injected) {
+        injected = true;
+        throw FileIOException("injected stored replay failure");
+      }
+      return nullptr;
+    });
+    auto restore = scope_guard([&] {
+      for (auto hook : {"indexSortOrder", "mergeKeyRunsReady", "scratchRead", "mergeOrderBuilt", "storedFieldsStaged"})
+        Signal::unlisten(hook);
+      budget.setTotalBytes(saved);
+    });
+    CollectionHelper::UpdateBuilder req;
+    auto result = h.submit(req.commit(true, 1));
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(injected);
+    auto info = readDurableIndexInfo(w->dir);
+    ASSERT_EQ(1u, info->segments.size());
+    EXPECT_EQ(original, info->segments.front().seg_id);
+    EXPECT_EQ(8192, info->segments.front().live_docs);
+    EXPECT_TRUE(std::filesystem::is_empty(w->dir.privateTemps));
+  }
+  forceMerge(h);
+  EXPECT_NE(original, readDurableIndexInfo(w->dir)->segments.front().seg_id);
+  EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(h));
+}
+
+TEST_F(IndexSortTest, storedBodiesFollowIdAndEachSourceChunkDecodesOnce) {
+  RestartCollection fs;
+  auto& h = *fs.helper;
+  setSchema(h, R"({"fields":{"raw_t":{"type":"text","index":"none","stored":true,"stored_resource":"_stored_raw_"}},
+                   "stored_resources":{"_stored_raw_":{"max_docs_per_chunk":3}},
+                   "index_sort":{"keys":[{"field":"ts_i"}]}})");
+  auto prev = std::exchange(SegmentMerger::storedRunBodyBytes, 32);
+  auto restore = scope_guard([&] { SegmentMerger::storedRunBodyBytes = prev; });
+  constexpr int sources = 4, rows = 11;
+  std::vector<std::string> expected(sources * rows);
+  uint32_t random = 19;
+  for (int source = 0; source < sources; ++source) {
+    std::vector<Doc> batch;
+    for (int local = 0; local < rows; ++local) {
+      int key = (source == 2 ? rows-1-local : local) * sources + source;
+      auto id = std::to_string(key);
+      if (source == 3 || key % 7 == 1) batch.push_back(flatdoc("id", id, "ts_i", key));
+      else {
+        auto& bytes = expected[key];
+        for (int i = 0; i < 1531; ++i) {
+          random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+          bytes.push_back((char)(32 + random % 95));
+        }
+        batch.push_back(flatdoc("id", id, "ts_i", key, "raw_t", bytes));
+      }
+    }
+    ASSERT_TRUE(h.indexAll(batch, UpdateMessage::COMMIT).success);
+  }
+  TestReadScope reads;
+  auto before = h.getIndexWriter()->snapshots.readers.getReader();
+  std::map<const void*, std::vector<int>> decodes;
+  for (auto& seg : before->segments()) {
+    auto& reader = seg.postingsReader();
+    if (auto info = reader.fieldInfo("_stored_raw_"))
+      decodes[reader.openStoredMetadata(*info)].resize(info->stored()->numChunks);
+  }
+  ASSERT_EQ(3u, decodes.size());
+  Signal::listen("storedChunkDecoded", [&](void*, void* metadata, void* chunk) -> void* {
+    if (auto it = decodes.find(metadata); it != decodes.end()) ++it->second.at(*(int*)chunk);
+    return nullptr;
+  });
+  uint64_t entries = 0, bytes = 0;
+  Signal::listen("storedFieldsStaged", [&](void* name, void* descriptors, void* payload) -> void* {
+    if (*(std::string_view*)name == "_stored_raw_") {
+      entries = *(uint64_t*)descriptors; bytes = *(uint64_t*)payload;
+    }
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("storedChunkDecoded"); Signal::unlisten("storedFieldsStaged"); });
+  forceMerge(h);
+  EXPECT_EQ(8u * rows, entries);
+  EXPECT_GT(bytes, 1500u * (rows - 2));
+  for (const auto& [metadata, chunks] : decodes)
+    EXPECT_EQ(std::vector<int>(chunks.size(), 1), chunks);
+  auto after = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, after->segments().size());
+  auto& root = after->segments().front().postingsReader();
+  StoredFieldsReader stored(root, *root.fieldInfo("_stored_raw_"));
+  MemPool pool;
+  TermsEnum ids(pool, root, *root.fieldInfo("id"));
+  int checked = 0;
+  while (ids.nextTerm()) {
+    std::string id((std::string_view)ids.term());
+    auto key = std::stoi(id);
+    auto dest = DocsOnlyEnum(ids).nextDoc();
+    ASSERT_EQ(key, dest) << id;
+    bool found = stored.readField(dest, "raw_t", [&](auto values) {
+      ASSERT_EQ(1u, values.size());
+      EXPECT_EQ(expected.at(key), values.front()) << id;
+    });
+    EXPECT_EQ(!expected.at(key).empty(), found) << id;
+    ++checked;
+  }
+  EXPECT_EQ(sources * rows, checked);
 }
 
 // An ARRAY field whose source column is single-valued and indexed by doc id

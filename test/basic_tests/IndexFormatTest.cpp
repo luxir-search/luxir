@@ -184,13 +184,18 @@ uint64_t buildMergedReferenceDigest() {
   }
   RAMDir output;
   IndexRamBudget budget;
-  budget.setTotalBytes(1);
+  Signal::listen("mergeSerialLane", [&](void* pool, void* bytes, void*) -> void* {
+    if (pool == &budget) budget.setTotalBytes(budget.reservedBytes() + *(int64_t*)bytes + (64 << 10));
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeSerialLane"); });
   StoredDictionaryRegistry dictionaries;
   PostingsWriter writer(output, 3, 1);
   writer.idFilterOptions = REFERENCE_ID_FILTER;
-  SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
+  MergeReservations reserves(budget);
+  SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
   oneapi::tbb::task_arena serial(1);
-  serial.execute([&] { merger.merge({}); });
+  serial.execute([&] { merger.merge(); });
   std::vector<FileDescriptor> files;
   EXPECT_TRUE(writer.finish(nullptr, &files));
   std::vector<uint64_t> fingerprints;

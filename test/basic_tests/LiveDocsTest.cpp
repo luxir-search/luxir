@@ -400,8 +400,11 @@ TEST_F(LiveDocsTest, writerPicksSmallerKindAndReaderRestoresBits) {
 
     auto before = liveDocsMemory.sparseRoots.bytes.load();
     auto views = liveDocsMemory.views.bytes.load();
-    auto live = LiveDocs::create(dir, 1, 1, 1, 1, 100, 100 - deletes, expected, false);
+    uint64_t reserved = 0;
+    auto live = LiveDocs::create(dir, 1, 1, 1, 1, 100, 100 - deletes, expected, false, false,
+                                 [&](size_t bytes) { reserved += bytes; });
     ASSERT_NE(nullptr, live);
+    EXPECT_EQ(live->heapBytes(), reserved);
     // A sparse file is expanded into a heap bitmap with its own counter; child
     // live views keep theirs.
     uint64_t heap = sparse ? sizeof(LiveDocs) + 16 : 0;

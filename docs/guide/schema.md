@@ -1111,8 +1111,8 @@ a template instance, with an optional `order` and `missing`:
 ### When segments are sorted
 
 - A merge writes its output sorted: postings, columns, stored fields, norms
-  and points all follow the new document ids. When the sources are already
-  in key order the merge just concatenates them.
+  and points all follow the new document ids. The merge can concatenate
+  ordered runs with disjoint key ranges. Overlapping sorted runs interleave.
 - A flushed segment keeps arrival order. It is recorded as sorted when that
   order satisfies a leading prefix of the keys. Checking reads the finished
   key columns.
@@ -1139,17 +1139,20 @@ On a sorted segment:
 
 ### What it costs
 
-- Merge work. Postings are re-sorted term by term (a frequent term's
-  positions in bounded windows of documents), and every column is read from
-  its sources in the new order instead of streamed. Stored fields of a
-  source whose documents stay one increasing run are copied as compressed
-  chunks; other sources are decoded once into scratch, which spills to an
-  unnamed temporary file in the data directory past 32 MiB.
+- For each term, postings from ordered sources stream in destination document
+  order. A source whose documents change relative order needs a temporary sort
+  of that term's postings. On filesystem collections, large terms can spill
+  document records and position data to node-private temporary files.
+- Columns replay in the new document order. Stored fields can copy compatible
+  compressed chunks from a source that occupies one contiguous run. An
+  interleaved or reordered source stages its stored documents in scratch.
 - Interleaving sources splits their request-version runs, so a sorted
   segment's `_version_` bookkeeping takes more space: when the sort scatters
   arrival order, about log2(indexing requests) bits per document.
-- While a merge works out the new order it holds about 41 bytes per
-  document in memory, then 12 bytes per document until it finishes.
+- Placement memory depends on how the sources overlap. For example, reordering
+  one inverted source takes two 4-byte document mappings per survivor, plus
+  the workspace for sorting keys and writing fields. Key runs can spill to
+  node-private temporary storage on filesystem collections.
 - Ingest is not slowed: nothing is sorted at flush.
 - The first key decides what sits together. Sorting by a tenant and then by
   time makes one tenant's documents a single run, but the segment as a whole

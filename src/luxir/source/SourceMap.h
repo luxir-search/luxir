@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -72,8 +73,9 @@ public:
 
   // Reads and verifies `name`; throws std::runtime_error when it is damaged or inconsistent.
   static SourceMap read(Directory& dir, const std::string& name, int32_t maxDoc);
-  // As above, from `file`, an open handle on `name`.
-  static SourceMap read(InputFile& file, const std::string& name, int32_t maxDoc);
+  // From an open file. Charge the decoded directory before allocating it.
+  static SourceMap read(InputFile& file, const std::string& name, int32_t maxDoc,
+                        std::function_ref<void(size_t)> charge = [](size_t) {});
 };
 
 }  // namespace luxir

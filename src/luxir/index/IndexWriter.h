@@ -39,6 +39,9 @@
 
 namespace luxir {
 
+class MergeOrder;
+class MergeReservations;
+
 // The writer is closed: the collection is being deleted or the node is
 // shutting down (UNAVAILABLE).
 class IndexWriterClosedError : public ApiError {
@@ -270,10 +273,22 @@ public:
   // Policy selections that stalled, keyed by sorted (segId, liveGen) pairs.
   // Protected by indexMutex.
   using MergeSourceSet = std::vector<std::pair<uint64_t, uint64_t>>;
+  struct ScratchBackoff {
+    // Disk-full episodes can recover with time. A fixed posting workspace
+    // can change only with its source set, typed order or configured budget.
+    std::optional<uint64_t> policyGeneration;
+    DeadlineScheduler::Clock::time_point retry;
+    int64_t requiredLimit = 0;
+    std::exception_ptr truncation; // First premature EOF on these physical inputs and typed keys.
+  };
   struct StalledMerge {
     MergeSourceSet sources;
     bool proposal; // admission could not select a usable source set
     IndexSortPtr order; // an order violation expires on an effective sort change
+    std::optional<ScratchBackoff> scratch{};
+    // A larger proposal that admission reduced to these same stalled inputs.
+    MergeSourceSet votedProposal{};
+    std::weak_ptr<const Schema> voteSchema{};
   };
   std::vector<StalledMerge> stalledMerges;
   // boost::unordered::unordered_flat_set<std::unique_ptr<SegInfo>, SegIdHash, SegIdEqual> segInfos;
@@ -469,6 +484,8 @@ public:
   // quiet time before its first pass), and the timer that asks for a pass
   // once sortPassIdleMs have gone by since. Protected by indexMutex.
   DeadlineScheduler::Clock::time_point lastFlush = DeadlineScheduler::Clock::now();
+  DeadlineScheduler::Clock::time_point lastIngest{};
+  DeadlineScheduler::Slot completionReclaimSlot{[this] { postDeadlineWake(WriterWake::PRESSURE, completionReclaimSlot); }};
   DeadlineScheduler::Slot sortPassSlot{[this] { postDeadlineWake(WriterWake::SORT, sortPassSlot); }};
 
   // TBB flow graph nodes for processing updates.
@@ -504,6 +521,9 @@ public:
   std::unique_ptr<WakeNode> wakeNode;
   std::atomic<bool> pressureCheckQueued = false;
   IndexRamBudget::PressureRegistration pressureRegistration;
+  IndexRamBudget::MergeDemandRegistration parkedPlans;
+  MergeSourceSet parkedSources;
+  IndexSortPtr parkedOrder;
 
   // Drops retired segments' readers.  That unmaps their files, which for a
   // large merge's sources can take most of a second (on tmpfs the unmap frees
@@ -796,18 +816,30 @@ private:
   };
   // Retry failed physical reads after the current counted opportunity drains.
   struct SelectionFailures {
-    std::vector<uint64_t> probes;
+    struct Probe { uint64_t id; bool timedRetry; };
+    std::vector<Probe> probes;
     bool retryAtCutoff = false;
+    int64_t capacityDemand = 0, minimumFree = 0;
+    MergeSourceSet capacitySources;
+    IndexSortPtr capacityOrder;
     std::vector<MergeSourceSet> proposals; // reads that failed before admission
     std::vector<MergeSourceSet> reads;
+    DeadlineScheduler::Clock::time_point scratchWake = DeadlineScheduler::Clock::time_point::max();
+
+    bool blockedBy(const StalledMerge& stall) {
+      if (!stall.scratch) return true;
+      if (stall.scratch->retry <= DeadlineScheduler::Clock::now()) return false;
+      scratchWake = std::min(scratchWake, stall.scratch->retry);
+      return true;
+    }
   };
-  std::vector<MergeSource> _admitMergeLocked(std::span<SegInfo* const> segs, bool singleton);
-  PolicyMergeSelection _admitPolicyProposalLocked(std::span<SegInfo* const> segs, bool singleton, SelectionFailures& skipped);
+  std::vector<MergeSource> _admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton);
+  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton, SelectionFailures& skipped);
   // Asks the policy over segments in segId order and returns the first spec
   // with at least two usable sources after trimming. A stalled source set
   // becomes eligible when a source leaves the live set or changes liveGen.
   // Caller must hold indexMutex.
-  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(SelectionFailures& skipped);
+  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
   // Release the lock for inspection and reacquire it before returning.
   // A missing result means the captured input changed.
   std::optional<bool> inspectSortCandidate(std::unique_lock<std::mutex>& lock, SegInfo& seg,
@@ -863,7 +895,8 @@ private:
   const Segment* publishedSegment(const SegInfo& seg, std::shared_ptr<IndexReader>& reader);
   // Live docs generation `live.gen` of `seg`: the published reader's when it holds
   // that generation, else loaded from its file at its recorded size.
-  std::shared_ptr<LiveDocs> loadLiveDocs(const SegInfo& seg, const SegInfo::LiveRecord& live);
+  std::shared_ptr<LiveDocs> loadLiveDocs(const SegInfo& seg, const SegInfo::LiveRecord& live,
+                                         const std::function<void(size_t)>& reserve = {});
   // The segment's core: its slot's, else the published reader's, else a new one.
   // The slot is left as it was.
   std::shared_ptr<SegmentCore> acquireSegmentCore(const SegInfo& seg);
@@ -882,6 +915,7 @@ public:
   // How long after the last flush a sort pass may start; negative disables
   // sort passes. Non-const so tests can run or hold them.
   static inline std::atomic<int64_t> sortPassIdleMs{5000};
+  static inline std::chrono::milliseconds scratchRecheckDelay{30000};
 private:
   // The schema's index sort when the flushed segment's arrival order already
   // satisfies it, else null.
@@ -892,7 +926,7 @@ private:
   void activateVectorOverlayNames(std::span<const std::string> names);
   // Builds outstanding active names and matches new in-flight selectors on the
   // private output. Failed names are attempted only once per merge.
-  void prepareMergedVectorOverlays(SegInfo& output,
+  void prepareMergedVectorOverlays(SegInfo& output, MergeReservations& reservations,
                                    boost::unordered_flat_set<std::string>& attempted,
                                    boost::unordered_flat_set<std::string>& matchedSelectors,
                                    const char*& phase);
@@ -903,7 +937,7 @@ private:
       std::span<const std::string> overlayNames,
       const Schema& schema,
       VectorIndexBuilder::BuildSite buildSite,
-      std::vector<std::string>& outFiles);
+      std::vector<std::string>& outFiles, MergeReservations* reservations = nullptr);
   void deleteStagedOverlayFiles(std::span<const std::string> files,
                                 std::string_view context) noexcept;
   // Release writer ownership; snapshot pins can retain the retired files.
@@ -921,7 +955,7 @@ private:
   std::once_flag sourceDictionaryRecovered;
   std::optional<StoredDictionaryRegistry::Token> sourceSeedToken;  // set at open, then read-only
   void seedSourceDictionary(std::vector<FileDescriptor> files);
-  void mergeSourceFiles(const std::vector<SegInfo*>& segs, SourceDocMap docMap,
+  void mergeSourceFiles(const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
                         const Schema& schema, SegInfo& out, std::string& relocatedFile);
   std::vector<std::string> unreferencedSharedFilesLocked(const std::vector<std::unique_ptr<SegInfo>>& dead);
 

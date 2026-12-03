@@ -396,8 +396,9 @@ TEST_F(CompoundFileTest, MergeWithDeletesOmitsDensePresenceBitmap) {
     EXPECT_EQ(sparse, source->docsBitmap().has_value());
 
     PostingsWriter writer(output, segment, 1);
-    SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *schema, dictionaries);
-    merger.merge({});
+    MergeReservations reserves(budget);
+    SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, *schema, dictionaries);
+    merger.merge();
     std::vector<FileDescriptor> files;
     ASSERT_TRUE(writer.finish(nullptr, &files));
     ASSERT_EQ(1u, files.size());

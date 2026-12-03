@@ -368,7 +368,7 @@ TEST_F(StoredFieldsTest, oversizeDocMaxChunkBytesRoundTripsThroughMerge) {
   RAMDir dir;
   auto schema = makeSchema();
   std::string big = bigStoredValue();
-  IndexRamBudget budget(MergeCostModel::LIGHT_BYTES + 128);
+  IndexRamBudget budget(2 << 20);
   std::atomic<int64_t> maxReserved{0};
 
   {
@@ -415,8 +415,8 @@ TEST_F(StoredFieldsTest, oversizeDocMaxChunkBytesRoundTripsThroughMerge) {
   auto sfr = sfrField ? std::make_unique<StoredFieldsReader>(reader->segments()[0].postingsReader(), *sfrField) : nullptr;
   ASSERT_NE(sfr, nullptr);
   EXPECT_GE(sfr->maxChunkBytes(), (int64_t)big.size());
-  EXPECT_GT(maxReserved.load(std::memory_order_relaxed),
-            MergeCostModel::LIGHT_BYTES + (int64_t)big.size());
+  EXPECT_GT(maxReserved.load(), MergeCostModel::LIGHT_BYTES + (int64_t)big.size());
+  EXPECT_LE(maxReserved.load(), budget.totalBytes());
 }
 
 TEST_F(StoredFieldsTest, mergeOneSegmentHasNoStored) {
@@ -2058,6 +2058,49 @@ TEST_F(StoredFieldsSearchTest, mergeWithDeletesDropsDeletedStored) {
                                         "body_t", std::string("third"))));
 }
 
+
+TEST_F(StoredFieldsSearchTest, cleanChunkRunsOnEitherSideOfAHoleAreCopied) {
+  using namespace luxir::test;
+  CollectionHelper helper;
+  StoredChunkFormat format;
+  format.chunkTarget = 1024;
+  helper.collection().setSchema(dictionarySchema(format));
+  auto id = [](int doc) { return std::format("{:06}", doc); };
+  auto body = [&](int doc) { return std::string(96, 'v') + id(doc); };
+  std::vector<Doc> docs;
+  for (int i = 0; i < 2053; ++i) docs.push_back(flatdoc("id", id(i), "body", body(i)));
+  docs.push_back(flatdoc("id", id(2053), "body", std::string(8192, 'z')));
+  docs.push_back(flatdoc("id", id(2054), "body", "tail"));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto before = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto input = defaultStored(before->segments()[0].postingsReader());
+  ASSERT_GE(input->numChunks(), 100);
+  ASSERT_EQ(1, input->numDirtyChunks());
+  int tail = input->chunkDocBoundary(input->numChunks() - 2);
+  std::vector<std::string> deletes{id(1033)};
+  for (int i = tail; i < 2055; ++i) deletes.push_back(id(i));
+  int copied = 0;
+  Signal::listen("storedExtentChunksCopied", [&](void* chunks, void*, void*) -> void* {
+    copied += *(int32_t*)chunks;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("storedExtentChunksCopied"); });
+  ASSERT_TRUE(helper.deleteByIds(deletes, UpdateMessage::COMMIT, 1).success);
+  EXPECT_GE(copied, input->numChunks() - 4);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto stored = defaultStored(reader->segments()[0].postingsReader());
+  ASSERT_EQ(tail - 1, stored->maxDoc());
+  EXPECT_LT(stored->maxChunkBytes(), input->maxChunkBytes());
+  EXPECT_EQ(1, stored->numDirtyChunks());
+  for (int dest = 0; dest < stored->maxDoc(); ++dest) {
+    auto expected = body(dest < 1033 ? dest : dest + 1);
+    ASSERT_TRUE(stored->readField(dest, "body", [&](auto values) {
+      ASSERT_EQ(1u, values.size());
+      EXPECT_EQ(expected, values.front());
+    }));
+  }
+}
 
 TEST_F(StoredFieldsSearchTest, returnsStoredTextInSearch) {
   using namespace luxir::test;

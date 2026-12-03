@@ -440,8 +440,9 @@ TEST_F(RowSpaceTest, multiSpaceMergePreservesRowsAndShape) {
   IndexRamBudget budget;
   Schema schema;
   StoredDictionaryRegistry dictionaries;
-  SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, schema, dictionaries);
-  merger.merge({});
+  MergeReservations reserves(budget);
+  SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, schema, dictionaries);
+  merger.merge();
   ASSERT_TRUE(writer.finish());
   SegmentCore merged(output, 2, 1);
   EXPECT_EQ(core->rootReader().maxDoc(), merged.rootReader().maxDoc());

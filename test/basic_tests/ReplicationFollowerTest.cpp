@@ -323,13 +323,13 @@ TEST_F(ReplicationFollowerTest, restartsBindingAndAcknowledgment) {
 TEST_F(ReplicationFollowerTest, reorderedMergeRestartsAndReplicates) {
   auto idleMs = IndexWriter::sortPassIdleMs.exchange(-1);
   auto restoreIdle = scope_guard([&] { IndexWriter::sortPassIdleMs = idleMs; });
-  auto saved = SegmentMerger::reorderStoredRamBytes;
-  SegmentMerger::reorderStoredRamBytes = 64;
+  auto saved = SegmentMerger::storedRunBodyBytes;
+  SegmentMerger::storedRunBodyBytes = 64;
   bool reordered = false, spilled = false;
   Signal::listen("mergeReorder", [&](void* merged, void*, void*) -> void* { reordered |= *(bool*)merged; return nullptr; });
   Signal::listen("storedFieldsReorderScratch", [&](void*, void* spill, void*) -> void* { spilled |= *(bool*)spill; return nullptr; });
   auto restore = scope_guard([&] {
-    SegmentMerger::reorderStoredRamBytes = saved;
+    SegmentMerger::storedRunBodyBytes = saved;
     Signal::unlisten("mergeReorder");
     Signal::unlisten("storedFieldsReorderScratch");
   });

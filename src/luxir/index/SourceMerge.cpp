@@ -41,7 +41,9 @@ public:
          SourceRelocation& relocation)
       : settings(settings), inputs(inputs), docMap(docMap), relocation(relocation) {}
 
-  SourceMergeResult run() {
+  SourceMergeResult run(size_t maxPieces) {
+    pieces.reserve(maxPieces);
+    result.map.runs.reserve(maxPieces);
     collect();
     if (pieces.empty()) return std::move(result);
     decide();
@@ -70,17 +72,15 @@ private:
   }
 
   void collect() {
-    if (docMap.size() != inputs.size()) throw std::logic_error("source merge needs one doc mapping per input");
     for (size_t i = 0; i < inputs.size(); i++) {
       const SourceMap* map = inputs[i];
       if (!map) continue;
-      const SourceDocMapping& mapping = docMap[i];
       for (const auto& run : map->runs) {
         uint32_t file = fileIndex(map->files[run.file]);
         size_t open = SIZE_MAX;  // the piece the previous doc extended
         int32_t runEnd = run.docStart + run.count;
         for (int32_t doc = run.docStart; doc < runEnd; doc++) {
-          int32_t mapped = mapping(doc);
+          int32_t mapped = docMap(i, doc);
           if (mapped < 0) {
             open = SIZE_MAX;
             continue;
@@ -310,9 +310,24 @@ private:
 
 }  // namespace
 
+// The normalization copy coexists with the pieces and the output runs. At
+// serialization only the output table, wire image and output buffer remain.
+int64_t sourceMapWorkspace(size_t maxPieces, std::span<const SourceMap* const> inputs) {
+  int64_t names = 64, refs = 1; // include the one possible relocation file
+  for (auto* input : inputs) if (input) {
+    refs += input->files.size();
+    for (const auto& file : input->files) names += file.name.size() + 1;
+  }
+  int64_t runs = (int64_t)maxPieces * sizeof(SourceRun);
+  int64_t wire = 32 + 16 * refs + names + runs;
+  int64_t fileTables = refs * (2 * sizeof(FileUse) + 2 * sizeof(SourceFileRef) + 128) + 6 * names;
+  return fileTables + std::max<int64_t>((int64_t)maxPieces * sizeof(Piece) + 2 * runs,
+      runs + wire + 1 + std::clamp<int64_t>(2 * wire, 1024, File::NORMAL_WRITE_BUFFER));
+}
+
 SourceMergeResult mergeSources(const SourceSettings& settings, std::span<const SourceMap* const> inputs,
-                               SourceDocMap docMap, SourceRelocation& relocation) {
-  return Layout(settings, inputs, docMap, relocation).run();
+                               SourceDocMap docMap, SourceRelocation& relocation, size_t maxPieces) {
+  return Layout(settings, inputs, docMap, relocation).run(maxPieces);
 }
 
 std::unique_ptr<SourceRelocation> sourceFormatRelocation(

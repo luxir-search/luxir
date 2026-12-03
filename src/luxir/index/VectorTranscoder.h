@@ -67,10 +67,11 @@ public:
   }
 
   /// Starts the values of one input segment's column.
-  void startInput(PostingsReader& reader, const DecodedFieldRecord& record) {
-    VectorReader column(reader, record);
-    input = column.encoding();
-    dims = column.dims();
+  void startInput(const DecodedFieldRecord& record) {
+    // The field accumulates completed extents before opening the next one.
+    clamped = 0;
+    input = VectorReader::encodingOf(record);
+    dims = VectorReader::dimensionsOf(record, record.bytesStride());
     if (input != output) {
       floats.resize((size_t)dims);
       encoded.resize((size_t)vcodec::bytesPerVector(output, dims));
