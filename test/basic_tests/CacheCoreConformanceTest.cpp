@@ -15,6 +15,8 @@
 #include "luxir/store/PreadReadSource.h"
 #include "luxir/store/RAMReadSource.h"
 #include "test/ReadSources.h"
+#include "test/ReferenceCacheCore.h"
+#include "luxir/store/cache/RangeCache.h"
 
 namespace luxir::test {
 
@@ -350,6 +352,37 @@ TEST_P(CacheCoreConformance, EmptyExtentsNeverReadOrPin) {
     EXPECT_EQ(scope.expected(0), scope.account->bytes());
     EXPECT_EQ(0, source->snapshot().calls);
   }
+}
+
+TEST_P(CacheCoreConformance, ReclaimWhileTheSecondChunkIsFilling) {
+  Harness h(GetParam());
+  if (h.factory.startRecording) h.factory.startRecording(*h.core);
+  auto gate = std::make_shared<GatedReadSource>(h.ram(2 * CHUNK));
+  auto file = h.open(gate);
+  Scope previous(h), reader(h);
+  auto warm = previous.round();
+  warm.require(range(file, gate->size(), 0, 1));
+  warm.submit();
+  await([&] { return !gate->pending().empty(); });
+  gate->complete(gate->pending().front());
+  warm.wait();
+  warm.adopt();
+
+  auto both = reader.round();
+  both.require(range(file, gate->size(), CHUNK - 1, 2));
+  both.submit();
+  await([&] { return !gate->pending().empty(); });
+  previous.close();
+  if (auto* engine = dynamic_cast<RangeCache*>(h.core.get())) engine->reclaim(UINT64_MAX, true);
+  else if (discardReferenceUnpinned(*h.core)) {
+    // Settle the pending half on failure so the round destructor can drain.
+    gate->complete(gate->pending().front(), readSourceError(gate->identity(), ECANCELED));
+    FAIL() << "evicted part of an outstanding required extent";
+  }
+  gate->complete(gate->pending().front());
+  both.wait();
+  ASSERT_TRUE(both.ok(0));
+  checkBytes(both.view(0), CHUNK - 1);
 }
 
 TEST_P(CacheCoreConformance, RoundLifecycleAndIndependentOutcomes) {

@@ -585,6 +585,13 @@ public:
       for (size_t i = 0; i < file->chunks.size(); ++i) {
         auto& chunk = file->chunks[i];
         if (chunk.status != Residency::RESIDENT || chunk.pins) continue;
+        // A multi-chunk demand pins its extent only once every piece has arrived.
+        // Preserve resident pieces until collect() can deliver the complete view.
+        if (std::ranges::any_of(state->slots, [&](const auto& slot) {
+          if (slot.file != file || slot.error || !slot.extent.length()) return false;
+          auto [first, last] = file->chunkRange(slot.extent);
+          return first <= i && i <= last;
+        })) continue;
         // Explicit churn erases bytes and releases their pages; automatic eviction remains absent.
         if (::madvise(file->base + i * file->chunkBytes, (size_t)file->chunkBytes, MADV_DONTNEED)) {
           throw std::system_error(errno, std::generic_category(), "discard reference chunk");
