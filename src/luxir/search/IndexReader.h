@@ -535,6 +535,7 @@ private:
     struct SegmentFiles {
       uint64_t segId;
       CatalogRange catalog;
+      IndexSortPtr sort;
       int32_t maxDoc;
       std::vector<FileDescriptor> files;
       std::optional<FileDescriptor> liveDocs;

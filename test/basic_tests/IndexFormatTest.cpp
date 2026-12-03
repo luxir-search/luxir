@@ -178,11 +178,9 @@ uint64_t buildMergedReferenceDigest() {
   CollectionHelper ch(node, "main");
   buildReferenceIndex(ch);
   auto reader = ch.getIndexWriter()->snapshots.readers.getReader();
-  std::vector<std::shared_ptr<SegmentCore>> inputs;
-  std::vector<LiveDocs*> live;
+  std::vector<MergeInput> inputs;
   for (const auto& segment : reader->segments()) {
-    inputs.push_back(segment.segmentCoreShared());
-    live.push_back(segment.liveDocs());
+    inputs.push_back({segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort});
   }
   RAMDir output;
   IndexRamBudget budget;
@@ -190,7 +188,7 @@ uint64_t buildMergedReferenceDigest() {
   StoredDictionaryRegistry dictionaries;
   PostingsWriter writer(output, 3, 1);
   writer.idFilterOptions = REFERENCE_ID_FILTER;
-  SegmentMerger merger(inputs, live, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
+  SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
   oneapi::tbb::task_arena serial(1);
   serial.execute([&] { merger.merge(); });
   std::vector<FileDescriptor> files;

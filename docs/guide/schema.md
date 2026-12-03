@@ -1103,7 +1103,9 @@ a template instance, with an optional `order` and `missing`:
   the last key. See [geo search](geo-search.md#index-sort).
 - A multi-valued field sorts a document by its minimum value ascending, its
   maximum descending, and its minimum Hilbert key under `hilbert`.
-- Documents with equal keys keep the order they were in.
+- Each merge keeps equal-key documents in its inputs' concatenation order:
+  increasing source segment ID, then document ID within that source. A later
+  merge uses the IDs of its own input segments.
 - A schema with nested fields cannot have an index sort.
 
 ### When segments are sorted

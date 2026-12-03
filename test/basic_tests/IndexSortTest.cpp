@@ -16,7 +16,6 @@
 #include <latch>
 #include <memory_resource>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -33,6 +32,7 @@
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
+#include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/NestedTestData.h"
 #include "test/TestReadScope.h"
@@ -436,6 +436,82 @@ INSTANTIATE_TEST_SUITE_P(IndexSort, IndexSortEquivalenceTest,
                                : info.param == Mode::HILBERT ? "hilbert" : "strings";
                          });
 
+TEST_F(IndexSortTest, manifestValidatesTheWholePhysicalOrder) {
+  auto helper = collection("isort_certificate", "");
+  setSchema(*helper, R"({"fields":{"when":{"type":"date","unit":"ns"}},
+    "index_sort":{"keys":[{"field":"when"},{"field":"ts_i"}]}})");
+  ASSERT_TRUE(helper->index(flatdoc("id", "one", "when", 42, "ts_i", 1), UpdateMessage::COMMIT).success);
+  auto& dir = helper->getIndexWriter()->dir;
+  auto manifest = readDurableIndexInfo(dir);
+  ASSERT_EQ(1u, manifest->segments.size());
+  auto segment = manifest->segments.front();
+  ASSERT_EQ(2u, segment.index_sort.size());
+  auto date = segment.index_sort.front(), number = segment.index_sort.back();
+  EXPECT_EQ((uint32_t)FieldType::DATE, date.type);
+  EXPECT_EQ(1u, date.type_parameters);
+  IndexReader valid(dir);
+  auto original = valid.segments().front().segInfo.sort;
+  ASSERT_TRUE(original);
+  EXPECT_EQ(1u, original->keys.front().typeParameters);
+
+  // The same bytes a follower installs, with all files identical to its
+  // previous reader. A bad suffix must also withdraw the good first key.
+  auto reject = [&](std::initializer_list<api::IndexSortKey> keys) {
+    segment.index_sort = keys;
+    manifest.info.segments = {&segment, 1};
+    auto bytes = std::make_shared<std::vector<std::byte>>();
+    ASSERT_TRUE(api::encode(manifest.info, *bytes));
+    auto snapshot = CommitSnapshot::fromBytes(bytes);
+    for (auto* previous : {&valid, (IndexReader*)nullptr}) {
+      IndexReader installed(dir, *snapshot, previous);
+      EXPECT_FALSE(installed.segments().front().segInfo.sort);
+    }
+  };
+  reject({});
+  auto bad = number;
+  bad.order = 256;
+  reject({date, bad});
+  bad = number;
+  bad.type = UINT32_MAX;
+  reject({date, bad});
+  bad = date;
+  bad.type_parameters = 2;
+  reject({bad});
+  reject({date, date});
+  bad = number;
+  bad.field = "items_nested.price_i";
+  reject({date, bad});
+  bad = number;
+  bad.type = FieldType::TEXT;
+  reject({date, bad});
+  bad = date;
+  bad.order = 2;
+  reject({bad});
+  bad.type = FieldType::GEO_POINT;
+  bad.type_parameters = 0;
+  reject({bad, number});
+  reject({date, number, date, number, date});
+}
+
+TEST_F(IndexSortTest, postingsOnlyHistoricalKeyCannotCertifyAnOrder) {
+  auto helper = collection("isort_old_postings", "");
+  setSchema(*helper, R"({"templates":{"_tag":{"type":"string","column":false}}})");
+  ASSERT_TRUE(helper->index(flatdoc("id", "old", "tenant_tag", "acme", "ts_i", 1), UpdateMessage::COMMIT).success);
+  setSchema(*helper, R"({"fields":{"tenant_tag":{"type":"string","column":true}},
+    "index_sort":{"keys":[{"field":"tenant_tag"},{"field":"ts_i"}]}})");
+  ASSERT_TRUE(helper->index(flatdoc("id", "new", "tenant_tag", "acme", "ts_i", 9), UpdateMessage::COMMIT).success);
+  forceMerge(*helper);
+  EXPECT_EQ(std::vector<std::string>{""}, recordedSorts(*helper));
+  auto req = localReq(helper->getSearchEngine());
+  req->collection("isort_old_postings").topDocs("q").matchQuery("tenant_tag", "acme").fields({"id", "ts_i"});
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto rows = req->getDocs();
+  ASSERT_EQ(2u, rows.size());
+  EXPECT_CONTAINS_DOC(rows, flatdoc("id", "old", "ts_i", (int64_t)1));
+  EXPECT_CONTAINS_DOC(rows, flatdoc("id", "new", "ts_i", (int64_t)9));
+}
+
 // Keys compare in turn: the second key orders only the docs the first leaves
 // tied, each key has its own direction and its own place for docs without a
 // value, and what is still tied keeps arrival order.
@@ -638,59 +714,104 @@ TEST_F(IndexSortTest, monotonePermutationTakesConcatenatingMerge) {
   EXPECT_EQ("none", docs.back()["id"].get<std::string>());
 }
 
-// Docs deleted while the merge runs: the merge is held after its first
-// live-docs diff, the deletes apply to the sources, and the retried diff maps
-// them through the non-monotone doc map into the private output.
+TEST_F(IndexSortTest, equalKeysKeepEachMergesConcatenationOrder) {
+  auto helper = collection("isort_ties", R"j("index_sort":{"keys":[{"field":"k_i"}]})j");
+  auto doc = [](const char* id, int64_t key) { return flatdoc("id", id, "k_i", key); };
+  ASSERT_TRUE(helper->index(doc("A5", 5), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper->indexAll({doc("B1", 1), doc("B5", 5)}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper->indexAll({doc("C5a", 5), doc("C5b", 5), doc("C5c", 5)}, UpdateMessage::COMMIT).success);
+
+  // Force the two smallest sources together. B has the smaller minimum,
+  // but A5 precedes B5. C's segment ID precedes the new output's ID.
+  CollectionHelper::UpdateBuilder first;
+  ASSERT_TRUE(helper->submit(first.commit(true, 2)).success);
+  ASSERT_EQ(2u, helper->durableSegmentCount());
+  auto ids = [&] {
+    std::vector<std::string> out;
+    for (const auto& row : indexOrder("isort_ties", R"j(["id"])j")) out.push_back(row["id"].get<std::string>());
+    return out;
+  };
+  EXPECT_EQ((std::vector<std::string>{"C5a", "C5b", "C5c", "B1", "A5", "B5"}), ids());
+  forceMerge(*helper);
+  EXPECT_EQ((std::vector<std::string>{"B1", "C5a", "C5b", "C5c", "A5", "B5"}), ids());
+}
+
 TEST_F(IndexSortTest, deletesDuringReorderingMergeMapThroughPermutation) {
+  using namespace std::chrono_literals;
   auto helper = collection("isort_late", R"j("index_sort":{"keys":[{"field":"ts_i","order":"desc"}]})j");
   auto writer = helper->getIndexWriter();
-  for (int s = 0; s < 2; s++) {
-    std::vector<Doc> batch;
-    for (int i = 0; i < 20; i++) {
-      int n = s * 20 + i;
-      batch.push_back(flatdoc("id", "x" + std::to_string(n), "ts_i", (int64_t)((n * 7) % 13)));
-    }
-    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
-  }
-  std::latch diff(1), releaseMerge(1);
-  std::atomic<int> diffs = 0;
-  std::atomic<int32_t> outputLive = -1;
-  std::atomic<uint64_t> outputGen = 0;
+  auto doc = [](const char* id, int64_t key, const char* payload) {
+    return flatdoc("id", id, "ts_i", key, "payload_s", payload);
+  };
+  auto a = helper->indexAll({doc("swap", 5, "old"), doc("hole", 1, "dead"),
+                             doc("dropA", 4, "dead"), doc("a", 3, "first")}, UpdateMessage::COMMIT);
+  auto b = helper->indexAll({doc("dropB", 9, "dead"), doc("b", 7, "second"), doc("b3", 3, "tie")},
+                            UpdateMessage::COMMIT);
+  ASSERT_TRUE(a.success && b.success);
+  ASSERT_TRUE(helper->deleteById("hole", UpdateMessage::COMMIT).success);
+  auto before = writer->snapshots.readers.getReader();
+  ASSERT_EQ(2u, before->segments().size());
+  ASSERT_GT(before->segments()[0].segInfo.live_gen, 0u);
+  ASSERT_EQ(0u, before->segments()[1].segInfo.live_gen);
+
+  std::promise<void> atDiff[2];
+  std::latch resume[]{std::latch(1), std::latch(1)};
+  std::vector<std::pair<uint64_t, int>> diffs;
   Signal::listen("mergeLiveDocsDiff", [&](void* output, void*, void*) -> void* {
-    outputLive = ((SegInfo*)output)->liveDocs;
-    outputGen = ((SegInfo*)output)->liveGen;
-    if (++diffs == 1) {
-      diff.count_down();
-      releaseMerge.wait();
+    size_t i = diffs.size();
+    auto& seg = *(SegInfo*)output;
+    diffs.emplace_back(seg.liveGen, seg.liveDocs);
+    if (i < 2) {
+      atDiff[i].set_value();
+      resume[i].wait();
     }
     return nullptr;
   });
-  auto unlisten = scope_guard([&] {
-    releaseMerge.count_down();
+  std::future<IndexResult> merge, update;
+  size_t released = 0;
+  auto releaseNext = [&] { resume[released++].count_down(); };
+  auto cleanup = scope_guard([&] {
+    while (released < 2) releaseNext();
+    if (update.valid()) update.wait();
+    if (merge.valid()) merge.wait();
+    writer->updateGraph->wait_for_all();
     Signal::unlisten("mergeLiveDocsDiff");
   });
-  auto merge = std::async(std::launch::async, [&] { writer->mergeSegments(); });
-  diff.wait();
-  EXPECT_EQ(40, outputLive.load());
-  std::vector<std::string> gone = {"x0", "x5", "x13", "x22", "x39"};
-  auto commit = std::async(std::launch::async, [&] { return helper->deleteByIds(gone, UpdateMessage::COMMIT); });
-  ASSERT_EQ(std::future_status::ready, commit.wait_for(std::chrono::seconds(120)));
-  EXPECT_TRUE(commit.get().success);
-  releaseMerge.count_down();
-  merge.get();
-  writer->updateGraph->wait_for_all();
-  EXPECT_EQ(1, reorders);
-  // The retried diff cleared the deleted docs' merged ids in the output.
-  EXPECT_GE(diffs.load(), 2);
-  EXPECT_EQ(35, outputLive.load());
-  EXPECT_EQ(1u, outputGen.load());
+  merge = std::async(std::launch::async, [&] {
+    CollectionHelper::UpdateBuilder request;
+    return helper->submit(request.commit(true, 1));
+  });
+  ASSERT_EQ(std::future_status::ready, atDiff[0].get_future().wait_for(10s));
+  update = std::async(std::launch::async, [&] { return helper->deleteById("dropA", UpdateMessage::COMMIT); });
+  ASSERT_EQ(std::future_status::ready, update.wait_for(10s));
+  ASSERT_TRUE(update.get().success);
+  releaseNext();
 
-  auto docs = indexOrder("isort_late");
-  std::set<std::string> ids;
-  for (const Json& doc : docs) ids.insert(doc["id"].get<std::string>());
-  EXPECT_EQ(35u, ids.size());
-  for (const auto& id : gone) EXPECT_FALSE(ids.contains(id)) << id;
-  expectKeyOrder(docs, "ts_i", true);
+  ASSERT_EQ(std::future_status::ready, atDiff[1].get_future().wait_for(10s));
+  update = std::async(std::launch::async, [&] {
+    CollectionHelper::UpdateBuilder request;
+    return helper->submit(request.add(doc("swap", 11, "replacement")).overwrite().remove("dropB").commit());
+  });
+  ASSERT_EQ(std::future_status::ready, update.wait_for(10s));
+  auto replacement = update.get();
+  ASSERT_TRUE(replacement.success);
+  releaseNext();
+  ASSERT_TRUE(merge.get().success);
+  EXPECT_EQ(1, reorders);
+  EXPECT_EQ((std::vector<std::pair<uint64_t, int>>{{0, 6}, {1, 5}, {2, 3}}), diffs);
+
+  auto req = localReq(helper->getSearchEngine());
+  req->collection("isort_late").topDocs("q").allQuery().fields({"id", "payload_s", "_version_"});
+  req->execute();
+  auto rows = req->getDocs();
+  ASSERT_EQ(4u, rows.size());
+  auto expect = [&](const char* id, const char* payload, uint64_t version) {
+    EXPECT_CONTAINS_DOC(rows, flatdoc("id", id, "payload_s", payload, "_version_", (int64_t)version));
+  };
+  expect("a", "first", a.updateVersion);
+  expect("b", "second", b.updateVersion);
+  expect("b3", "tie", b.updateVersion);
+  expect("swap", "replacement", replacement.updateVersion);
 }
 
 // A frequent term in long documents has more positions than one window: the
@@ -864,8 +985,8 @@ TEST_F(IndexSortTest, sourcesWithoutTheKeyColumnGoLast) {
   EXPECT_EQ(1, reorders);
   std::vector<std::string> order;
   for (const Json& doc : indexOrder("isort_ksorted", R"j(["id"])j")) order.push_back(doc["id"].get<std::string>());
-  // Keyed docs by k_i, then the rest in source (keyed source first) order.
-  EXPECT_EQ((std::vector<std::string>{"i1", "i2", "i0", "i3", "s0", "s1", "n0", "n1"}), order);
+  // Keyed docs by k_i, then all missing docs in the original concatenation order.
+  EXPECT_EQ((std::vector<std::string>{"i1", "i2", "i0", "s0", "s1", "n0", "n1", "i3"}), order);
   expectSame("isort_kplain", "isort_ksorted", {
       {R"j({"query":{"all":true},"sort":"seq_i","limit":-1})j", false},
       {R"j({"query":"k_i:[15 TO 40]","limit":-1,"count_limit":-1,"fields":["id"]})j", true},
@@ -1031,11 +1152,10 @@ TEST_F(IndexSortTest, nestedRowsDoNotReorder) {
   EXPECT_EQ(1, concatenations);
   EXPECT_EQ(std::vector<std::string>{"child_spaces"}, skipped);
   EXPECT_EQ(std::vector<std::string>{""}, recordedSorts(*templated));
-  // Sources concatenate by their minimum (n2, n3 first); within each the
-  // keys descend, which only a reorder would fix.
+  // Nested sources concatenate in segment ID order, preserving both families.
   std::vector<std::string> order;
   for (const Json& doc : indexOrder("isort_nested", R"j(["id"])j")) order.push_back(doc["id"].get<std::string>());
-  EXPECT_EQ((std::vector<std::string>{"n2", "n3", "n0", "n1"}), order);
+  EXPECT_EQ((std::vector<std::string>{"n0", "n1", "n2", "n3"}), order);
   // A force merge of the lone unsorted segment does not rewrite it again.
   forceMerge(*templated);
   EXPECT_EQ(1, concatenations);

@@ -185,8 +185,8 @@ TEST(MergeParallelismTest, RowMapsShareOneReservationUntilMergerDestruction) {
         ASSERT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
       }
       auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
-      std::vector<std::shared_ptr<SegmentCore>> cores{reader->segments()[0].segmentCoreShared()};
-      std::vector<LiveDocs*> live{reader->segments()[0].liveDocs()};
+      const auto& segment = reader->segments()[0];
+      std::array inputs{MergeInput{segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort}};
       for (bool fail : {false, true}) {
         if (fail && !deleted) continue;
         SCOPED_TRACE(::testing::Message() << nested << '/' << deleted << '/' << fail);
@@ -205,7 +205,7 @@ TEST(MergeParallelismTest, RowMapsShareOneReservationUntilMergerDestruction) {
         auto unlisten = scope_guard([] { Signal::unlisten("mergeRowMaps"); });
         {
           PostingsWriter writer(output, 100, 1);
-          SegmentMerger merger(cores, live, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
+          SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
           if (fail) {
             EXPECT_THROW(merger.merge(), std::runtime_error);
           } else {

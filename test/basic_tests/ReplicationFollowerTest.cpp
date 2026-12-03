@@ -321,6 +321,8 @@ TEST_F(ReplicationFollowerTest, restartsBindingAndAcknowledgment) {
 // (manifest and schema round trip) and installs on a follower in its merged
 // order. The FS source also spills the merge's stored-field scratch.
 TEST_F(ReplicationFollowerTest, reorderedMergeRestartsAndReplicates) {
+  auto idleMs = IndexWriter::sortPassIdleMs.exchange(-1);
+  auto restoreIdle = scope_guard([&] { IndexWriter::sortPassIdleMs = idleMs; });
   auto saved = SegmentMerger::reorderStoredRamBytes;
   SegmentMerger::reorderStoredRamBytes = 64;
   bool reordered = false, spilled = false;
@@ -368,18 +370,28 @@ TEST_F(ReplicationFollowerTest, reorderedMergeRestartsAndReplicates) {
   }
   EXPECT_TRUE(reordered);
   EXPECT_TRUE(spilled);
-  auto merged = order(sourcePort);
-  // Keys ascend through the merged segment.
-  std::vector<int> keys;
-  for (const auto& doc : merged) keys.push_back(std::stoi(doc.substr(doc.find(':') + 1)));
-  ASSERT_EQ(60u, keys.size());
-  EXPECT_TRUE(std::ranges::is_sorted(keys));
+  std::vector<std::string> expected;
+  for (int key = 0; key < 13; ++key) {
+    for (int n = 0; n < 60; ++n) {
+      if (n * 7 % 13 == key) expected.push_back("d" + std::to_string(n) + ":" + std::to_string(key));
+    }
+  }
+  EXPECT_EQ(expected, order(sourcePort));
   ASSERT_TRUE(caughtUp());
-  EXPECT_EQ(merged, order(followerServer->getPort()));
+  EXPECT_EQ(expected, order(followerServer->getPort()));
+  {
+    auto reader = follower->getCollection("main")->getReaderManager().getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    const auto& sort = reader->segments()[0].segInfo.sort;
+    ASSERT_TRUE(sort);
+    ASSERT_EQ(1u, sort->keys.size());
+    EXPECT_EQ("k_i", sort->keys.front().field);
+    EXPECT_EQ(FieldType::INT, sort->keys.front().type);
+  }
   stopFollower();
   stopSource(); startSource();
   EXPECT_EQ("k_i", describe(source->getCollection("main")->getSchema()->indexSort));
-  EXPECT_EQ(merged, order(sourcePort));
+  EXPECT_EQ(expected, order(sourcePort));
 }
 
 TEST_F(ReplicationFollowerTest, ramRestartKeepsOldUntilRealCommitAndOrphanDelete) {

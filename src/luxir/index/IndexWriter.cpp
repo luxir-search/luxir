@@ -25,7 +25,6 @@
 #include "luxir/schema/Schema.h"
 
 #include "luxir/index/AuxInfo.h"
-#include "luxir/reader/IntColReader.h"
 #include "luxir/index/IndexSortKeys.h"
 #include <memory_resource>
 #include <google/protobuf/io/coded_stream.h>
@@ -2783,50 +2782,6 @@ IndexSortPtr IndexWriter::flushedIndexSort(SegInfo& seg, const Schema& schema) {
   }
 }
 
-void IndexWriter::sortMergeSources(std::vector<SegInfo*>& segs, const Schema& schema) {
-  using Order = IndexSortKey::Order;
-  // Hilbert and string keys have no per-source bound that orders sources;
-  // the doc reorder decides, and sources keep creation order for ties.
-  const IndexSortKey* lead = schema.indexSort ? &schema.indexSort->keys.front() : nullptr;
-  if (lead == nullptr || lead->order == Order::HILBERT) {
-    std::sort(segs.begin(), segs.end(), [](const SegInfo* a, const SegInfo* b) {
-      return a->segId < b->segId;
-    });
-    return;
-  }
-  // Ascending sorts concatenate by source minimum of the leading key,
-  // descending by source maximum (largest first), so sources flushed in key
-  // order need no reorder. Sources without numeric column values for the
-  // field sort last.
-  bool descending = lead->order == Order::DESC;
-  struct Keyed {
-    SegInfo* seg;
-    std::optional<int64_t> key;
-  };
-  std::vector<Keyed> keyed;
-  keyed.reserve(segs.size());
-  for (SegInfo* seg : segs) {
-    auto core = getSegmentCore(*seg);
-    auto& postingsReader = core->rootReader();
-    std::optional<int64_t> key;
-    if (const auto* info = postingsReader.fieldInfo(lead->field)) {
-      if (FieldType::isNumericColumn(info->type) &&
-          (info->flags & FieldType::COLUMN_STORED) != 0 && info->numValues > 0) {
-        if (const auto* bounds = info->scalarBounds(); bounds && !bounds->empty()) {
-          key = descending ? bounds->max : bounds->min;
-        }
-      }
-    }
-    keyed.push_back({seg, key});
-  }
-  std::sort(keyed.begin(), keyed.end(), [&](const Keyed& a, const Keyed& b) {
-    if (a.key.has_value() != b.key.has_value()) return a.key.has_value() != lead->missingFirst;
-    if (a.key != b.key) return descending ? *a.key > *b.key : *a.key < *b.key;
-    return a.seg->segId < b.seg->segId;
-  });
-  for (size_t i = 0; i < segs.size(); i++) segs[i] = keyed[i].seg;
-}
-
 // Caller holds publicationMutex (or is constructing this writer).
 void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena, std::shared_ptr<Schema> schema) {
   if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
@@ -3053,7 +3008,8 @@ uint64_t IndexWriter::writeIndexInfoFile(std::span<SegInfo*> segs, CommitInfo& c
       auto* keys = api::build::allocArray(target, sort->keys.size(), arena);
       for (size_t k = 0; k < sort->keys.size(); k++) {
         const auto& key = sort->keys[k];
-        keys[k] = {api::build::arenaStr(arena, key.field), (uint32_t)key.order, key.missingFirst};
+        keys[k] = {api::build::arenaStr(arena, key.field), (uint32_t)key.order, key.missingFirst,
+                   (uint32_t)key.type, key.typeParameters};
       }
     };
     sortToWire(seg.sort, wire.index_sort);
@@ -3237,10 +3193,16 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
     if (!metric) metric.emplace(*metrics, MetricStage::MERGE);
     metric->failed = true;
   };
-  std::vector<SegInfo*> segs;
+  struct MergeSource {
+    SegInfo* seg;
+    std::shared_ptr<SegmentCore> core;
+    SegInfo::LiveRecord initial;
+    SegInfo::LiveRecord current{};
+    uint64_t coveredGen = initial.gen;
+  };
+  // Once admitted, a source's position is its ordinal for both sorting and late deletes.
+  std::vector<MergeSource> sources;
   MergeSourceSet policySources;
-  std::vector<SegInfo::LiveRecord> covered;
-  std::vector<uint64_t> sourceSegIds;
   bool clientOrigin = msg.forcedBy != nullptr;
   int32_t mergeLevel = -1;  // the policy level of a policy merge, for the mergeStart signal
   bool allowSingleSourceRewrite = false;
@@ -3260,7 +3222,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
   auto rollbackMarksLocked = [&] {
     assert(!swapCommitted || markedSegmentCount == 0);
     while (markedSegmentCount) {
-      auto* seg = segs[markedSegmentCount - 1];
+      auto* seg = sources[markedSegmentCount - 1].seg;
       if (seg->liveDocs && !segInfos.contains(seg->segId)) {
         // Restore a partially swapped live source. A concurrent commit may
         // have retired an empty source; it belongs on the retirement list.
@@ -3281,19 +3243,19 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
 
   auto sourceSegIdsString = [&]() {
     std::string out;
-    for (size_t i = 0; i < sourceSegIds.size(); i++) {
+    for (size_t i = 0; i < failure.sourceSegIds.size(); i++) {
       if (i > 0) out += ',';
-      out += std::to_string(sourceSegIds[i]);
+      out += std::to_string(failure.sourceSegIds[i]);
     }
     return out;
   };
 
   try {
 
-    // We grab the list of segments to merge with the lock held, but use them outside of the lock.
-    // This is safe since the only place where segments are deleted is in a merge, and this has concurrency==1
+    // Select under indexMutex. The merging mark keeps each admitted SegInfo alive through swap.
     {
       const std::lock_guard<std::mutex> lock(indexMutex);
+      std::vector<SegInfo*> segs;
       if (clientOrigin) {
         assert(msg.maxSegments > 0);
         segs.reserve(segInfos.size());
@@ -3387,8 +3349,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       boost::unordered_flat_map<std::string, int64_t> ordTermSums;
       boost::unordered_flat_map<std::string, int64_t> vectorSums;
       boost::unordered_flat_map<std::string, int64_t> pathRows;
-      std::vector<SegInfo*> admitted;
-      admitted.reserve(segs.size());
+      sources.reserve(segs.size());
       for (size_t i = 0; i < segs.size(); ++i) {
         auto* seg = segs[i];
         const auto& candidate = candidates[i];
@@ -3454,100 +3415,48 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         for (const auto& [field, vectors] : vectorAdditions) vectorSums[field] += vectors;
         for (const auto& [path, rows] : nextRows) pathRows[path] = rows;
         mergedDocs += seg->liveDocs;
-        admitted.push_back(seg);
+        sources.push_back({seg, candidate.core, seg->liveRecord()});
       }
-      segs.swap(admitted);
-      if (segs.size() < 2 && !allowSingleSourceRewrite) segs.clear();
-
-      std::sort(segs.begin(), segs.end(), [](const SegInfo* a, const SegInfo* b) {
-        return a->segId < b->segId;
-      });
-      covered.reserve(segs.size());
-      // Selection must be complete before changing segment state.  Marking an
-      // unselected candidate would permanently block its deletion.
-      for (auto* seg : segs) {
-        INDEX_DEBUG("mergeSegmentsBody: will merge {}", *seg);
-        covered.push_back(seg->liveRecord());
-        seg->merging = true;
-        seg->mergedLiveGen = (int64_t)covered.back().gen;
+      if (sources.size() < 2 && !allowSingleSourceRewrite) sources.clear();
+      std::ranges::sort(sources, {}, [](const MergeSource& source) { return source.seg->segId; });
+      // Finish selection before marking any segment: the mark pins it through swap.
+      for (const auto& source : sources) {
+        INDEX_DEBUG("mergeSegmentsBody: will merge {}", *source.seg);
+        source.seg->merging = true;
+        source.seg->mergedLiveGen = (int64_t)source.initial.gen;
         markedSegmentCount++;
       }
     }
 
-    if (segs.empty()) {
+    if (sources.empty()) {
       INDEX_DEBUG("mergeSegmentsBody: no segments to merge for msg={}", (void*)&msg);
     } else {
       metric.emplace(*metrics, MetricStage::MERGE);
-      sourceSegIds.reserve(segs.size());
-      for (auto* seg : segs) {
-        sourceSegIds.push_back(seg->segId);
-      }
+      failure.sourceSegIds.reserve(sources.size());
+      for (const auto& source : sources) failure.sourceSegIds.push_back(source.seg->segId);
 
       outputSegId = ++lastSegId;
-      failure.sourceSegIds = sourceSegIds;
       failure.outputSegId = outputSegId;
       phase = "merge_start_signal";
 
       try {
-        luxir::Signal::emit("mergeStart", (void*)(int64_t)mergeLevel, (void*)segs.size());
-        if (sortPass) luxir::Signal::emit("sortPass", (void*)(int64_t)segs.front()->maxDoc);
+        luxir::Signal::emit("mergeStart", (void*)(int64_t)mergeLevel, (void*)sources.size());
+        if (sortPass) luxir::Signal::emit("sortPass", (void*)(int64_t)sources.front().seg->maxDoc);
 
-    phase = "open_source_readers";
-    // Ordering by the index sort field reads each source's column trailer;
-    // open (and cache in the slots) every core first so a failure reports
-    // under this phase.
-    for (auto segInfo : segs) getSegmentCore(*segInfo);
-
-    phase = "sort_sources";
-    // Source order is not needed for correctness: deletes resolve by
-    // _version_, the merger remaps doc ids per source, and the manifest keeps
-    // its own order. It decides the merged doc order, and with it the order
-    // of tied hits and how tight the merged column zones are. By default keep
-    // creation (segId) order; with an index sort, order sources by their
-    // minimum value of the sort field so a merge of segments flushed out of
-    // time order stays roughly time-ordered.
-    // One schema snapshot orders the sources and drives the merge.
+    phase = "prepare_merge_inputs";
     auto mergeSchema = getSchema();
-    {
-      // The covered live records follow their segments into source order.
-      boost::unordered_flat_map<SegInfo*, SegInfo::LiveRecord> coveredBySeg;
-      for (size_t i = 0; i < segs.size(); i++) coveredBySeg.emplace(segs[i], covered[i]);
-      sortMergeSources(segs, *mergeSchema);
-      for (size_t i = 0; i < segs.size(); i++) covered[i] = coveredBySeg.at(segs[i]);
-    }
-    // Report sources in concatenation order.
-    for (size_t i = 0; i < segs.size(); i++) sourceSegIds[i] = segs[i]->segId;
-    failure.sourceSegIds = sourceSegIds;
-
-    // Pin the source cores for the merge, in source order.
-    std::vector<std::shared_ptr<SegmentCore>> sourceCores;
-    sourceCores.reserve(segs.size());
-    for (auto segInfo : segs) {
-      sourceCores.emplace_back(getSegmentCore(*segInfo));
-    }
-
+    const boost::unordered_flat_set<uint64_t> sourceIds(failure.sourceSegIds.begin(), failure.sourceSegIds.end());
     phase = "load_live_docs";
-    // Load liveDocs (the version we got a snapshot for) each segment to be merged
-    std::vector<std::shared_ptr<LiveDocs>> liveDocsVec;
-    std::vector<LiveDocs*> liveDocsPtrs;
-    liveDocsVec.reserve(segs.size());
-    liveDocsPtrs.reserve(segs.size());
-
-    for (size_t i = 0; i < segs.size(); i++) {
-      auto* segInfo = segs[i];
-      if (covered[i].gen > 0) {
-        // Load liveDocs for this segment
-        auto liveDocs = loadLiveDocs(*segInfo, covered[i]);
-        if (!liveDocs) {
-          throw std::runtime_error("Failed to load liveDocs for segment " + std::to_string(segInfo->segId) +
-                                   " gen=" + std::to_string(covered[i].gen));
+    std::vector<MergeInput> inputs;
+    inputs.reserve(sources.size());
+    for (auto& source : sources) {
+      auto& input = inputs.emplace_back(std::move(source.core), nullptr, source.seg->sort);
+      if (source.initial.gen > 0) {
+        input.live = loadLiveDocs(*source.seg, source.initial);
+        if (!input.live) {
+          throw std::runtime_error("Failed to load liveDocs for segment " + std::to_string(source.seg->segId) +
+                                   " gen=" + std::to_string(source.initial.gen));
         }
-        liveDocsVec.push_back(liveDocs);
-        liveDocsPtrs.push_back(liveDocs.get());
-      } else {
-        // No deletes for this segment
-        liveDocsVec.push_back(nullptr);
-        liveDocsPtrs.push_back(nullptr);
       }
     }
 
@@ -3560,14 +3469,14 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       phase = "segment_merge";
       // Do the actual merge.  The current schema chooses each stored-fields
       // resource's output format and the index sort's document order.
-      SegmentMerger merger(sourceCores, liveDocsPtrs, pwriter, *indexRamBudget,
+      SegmentMerger merger(inputs, pwriter, *indexRamBudget,
                            termPartitionMinBytes, termPartitionMinRangeBytes,
                            termPartitionMaxRanges, *mergeSchema, storedDictionaries);
-      bool hasSources = std::ranges::any_of(segs, [](const SegInfo* seg) { return seg->sourceGen != 0; });
+      bool hasSources = std::ranges::any_of(sources, [](const auto& input) { return input.seg->sourceGen != 0; });
       if (hasSources && !mergeSchema->source.enabled) {
         // Open a discarded source only if a stored resource needs its values.
         merger.openDroppedSource = [&](size_t i) -> std::unique_ptr<SourceReader> {
-          const auto& seg = *segs[i];
+          const auto& seg = *sources[i].seg;
           if (!seg.sourceGen) return {};
           return std::make_unique<SourceReader>(dir,
               Postings::getSourceMapFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), seg.sourceGen),
@@ -3579,13 +3488,13 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       phase = "new_segment_info";
       // Create the new SegInfo for the output segment.
       auto newSegInfo = std::make_unique<SegInfo>(pwriter.getSegId(), pwriter.creatorEpoch, pwriter.getMaxDoc(SpaceOrdinal::ROOT));
-      newSegInfo->minVersion = segs.front()->minVersion;
-      newSegInfo->maxVersion = segs.front()->maxVersion;
-      newSegInfo->schema = segs.front()->schema;
-      for (size_t i = 1; i < segs.size(); i++) {
-        newSegInfo->minVersion = std::min(newSegInfo->minVersion, segs[i]->minVersion);
-        newSegInfo->maxVersion = std::max(newSegInfo->maxVersion, segs[i]->maxVersion);
-        newSegInfo->schema = std::min(newSegInfo->schema, segs[i]->schema);
+      newSegInfo->minVersion = sources.front().seg->minVersion;
+      newSegInfo->maxVersion = sources.front().seg->maxVersion;
+      newSegInfo->schema = sources.front().seg->schema;
+      for (const auto& source : sources) {
+        newSegInfo->minVersion = std::min(newSegInfo->minVersion, source.seg->minVersion);
+        newSegInfo->maxVersion = std::max(newSegInfo->maxVersion, source.seg->maxVersion);
+        newSegInfo->schema = std::min(newSegInfo->schema, source.seg->schema);
       }
       // The output is recorded as sorted when the merge wrote (or kept) the
       // schema's order. One it could not sort is not handed to a sort pass.
@@ -3600,38 +3509,40 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
 
       if (hasSources && mergeSchema->source.enabled) {
         phase = "merge_source";
-        std::vector<SourceDocMapping> sourceDocMaps(segs.size());
-        for (size_t i = 0; i < segs.size(); i++) {
+        std::vector<SegInfo*> sourceSegments;
+        sourceSegments.reserve(sources.size());
+        for (const auto& input : sources) sourceSegments.push_back(input.seg);
+        std::vector<SourceDocMapping> sourceDocMaps(sourceSegments.size());
+        for (size_t i = 0; i < sourceSegments.size(); i++) {
           auto [remap, base] = merger.docMapping(i);
           sourceDocMaps[i] = {remap, base};
         }
-        mergeSourceFiles(segs, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
+        mergeSourceFiles(sourceSegments, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
       }
       auto diffGuard = indexRamBudget->forceAcquire(0);
       std::unique_ptr<screaming::RAMFixedBitSet> outputLiveBits;
       boost::unordered_flat_set<std::string> attemptedOverlays, matchedSelectors;
       for (;;) {
         prepareMergedVectorOverlays(*newSegInfo, attemptedOverlays, matchedSelectors, phase);
-        std::vector<SegInfo::LiveRecord> currentLive;
-        currentLive.reserve(segs.size());
         {
           const std::lock_guard<std::mutex> lock(indexMutex);
-          for (auto* seg : segs) {
-            currentLive.push_back(seg->liveRecord());
+          for (auto& source : sources) {
+            source.current = source.seg->liveRecord();
             // Pin the generation until it has been loaded outside the lock.
-            seg->mergeDiffLiveGen = seg->liveGen;
+            source.seg->mergeDiffLiveGen = (int64_t)source.current.gen;
           }
         }
         phase = "merge_live_docs_diff";
         bool changed = false;
-        for (size_t i = 0; i < segs.size(); i++) {
-          if (currentLive[i].gen == covered[i].gen) continue;
-          auto* seg = segs[i];
+        for (size_t i = 0; i < sources.size(); i++) {
+          auto& source = sources[i];
+          if (source.current.gen == source.coveredGen) continue;
+          auto* seg = source.seg;
           // Rescan from the merged generation on every retry. Clearing an
           // already-clear output bit is a no-op, so only the generation the
           // diff covered needs to be remembered.
-          auto current = loadLiveDocs(*seg, currentLive[i]);
-          const auto* merged = liveDocsVec[i] ? &liveDocsVec[i]->bitset() : nullptr;
+          auto current = loadLiveDocs(*seg, source.current);
+          const auto* merged = inputs[i].live ? &inputs[i].live->bitset() : nullptr;
           const auto& now = current->bitset();
           for (int32_t word = 0; word < (int32_t)screaming::FixedBitSet::sizeInWords(seg->maxDoc); word++) {
             uint64_t removed = (merged ? merged->words[word] : ~uint64_t(0)) & ~now.words[word];
@@ -3651,7 +3562,7 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
               changed = true;
             }
           }
-          covered[i] = currentLive[i];
+          source.coveredGen = source.current.gen;
         }
         if (changed) {
           // Each retry writes a new immutable bitmap for this private output.
@@ -3670,8 +3581,8 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         phase = "publish_swap_prepare";
         const std::lock_guard<std::mutex> lock(indexMutex);
         bool retry = false;
-        for (size_t i = 0; i < segs.size(); i++) {
-          if (segs[i]->liveGen != covered[i].gen) retry = true;
+        for (const auto& source : sources) {
+          if (source.seg->liveGen != source.coveredGen) retry = true;
         }
         // Atomic with the swap: an output swapped from here on is covered, and
         // one swapped before a commit's capture is in that commit's segments.
@@ -3682,7 +3593,8 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
           if (!matchedSelectors.contains(selector)) retry = true;
         }
         if (retry) continue;
-        segmentsToDelete.reserve(segmentsToDelete.size() + segs.size());
+        const size_t alreadyRetired = segmentsToDelete.size();
+        segmentsToDelete.reserve(alreadyRetired + sources.size());
         if (newSegInfo->liveDocs > 0) {
           segInfos.reserve(segInfos.size() + 1);
           // An overlay installed with the output keeps its name active for
@@ -3694,15 +3606,15 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         }
 
         size_t personalDeleteCount = newSegInfo->personalDeletes.size();
-        for (auto segInfo : segs) {
-          personalDeleteCount += segInfo->personalDeletes.size();
+        for (const auto& source : sources) {
+          personalDeleteCount += source.seg->personalDeletes.size();
         }
         newSegInfo->personalDeletes.deletes.reserve(personalDeleteCount);
 
         phase = "publish_swap";
-        for (size_t i = 0; i < segs.size(); i++) {
-          auto* segInfo = segs[i];
-          segInfo->mergedLiveGen = (int64_t)covered[i].gen;
+        for (const auto& source : sources) {
+          auto* segInfo = source.seg;
+          segInfo->mergedLiveGen = (int64_t)source.coveredGen;
           segInfo->mergeDiffLiveGen = -1;
           segInfo->merging = false; // mark as no longer merging so it can be removed.
           segInfo->mergedIntoSegId = newSegInfo->segId; // mark the segment as merged into the new segment
@@ -3737,14 +3649,9 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         }
         // Keep pinned ancestors pointing at the latest output even if an
         // intermediate output is reclaimed before their application finishes.
-        for (auto& retired : segmentsToDelete) {
-          // segs is in merge source order, not necessarily segId order.
-          auto it = std::find_if(segs.begin(), segs.end(), [&](const SegInfo* seg) {
-            return seg->segId == retired->mergedIntoSegId;
-          });
-          if (it != segs.end()) {
-            retired->mergedIntoSegId = outputSegId;
-          }
+        for (size_t i = 0; i < alreadyRetired; i++) {
+          auto& retired = *segmentsToDelete[i];
+          if (sourceIds.contains(retired.mergedIntoSegId)) retired.mergedIntoSegId = outputSegId;
         }
         swapCommitted = true;
         markedSegmentCount = 0;

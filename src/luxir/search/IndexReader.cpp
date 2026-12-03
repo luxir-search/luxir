@@ -453,9 +453,21 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
       indexGen = indexInfo.index_gen;
       core->segmentFiles.clear();
       core->auxFiles.clear();
-      for (const auto& segment : indexInfo.segments) {
+      for (size_t i = 0; i < indexInfo.segments.size(); ++i) {
+        const auto& segment = indexInfo.segments[i];
         auto& files = core->segmentFiles.emplace_back();
         files.segId = segment.seg_id;
+        if (!segment.index_sort.empty()) {
+          IndexSortPtr old;
+          if (previous) {
+            if (i < previous->segmentFiles.size() && previous->segmentFiles[i].segId == segment.seg_id) {
+              old = previous->segmentFiles[i].sort;
+            } else if (auto* bundle = previous->bundle(segment.seg_id)) {
+              old = bundle->info.sort;
+            }
+          }
+          files.sort = indexSortFromManifest(segment.index_sort, old);
+        }
         files.catalog = catalogRangeFromManifest(segment.catalog);
         files.maxDoc = segment.max_doc;
         files.liveDocs = SegmentLive::splitFiles(segment, files.files);
@@ -593,9 +605,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         segmentInfo.max_doc = nDocs;
         segmentInfo.commit_time = segment.commit_time;
         segmentInfo.live_docs = segment.live_docs;
-        // One spec per physical segment, shared across reopens.
-        segmentInfo.sort = prevSeg && prevSeg->core == segmentCore && prevSeg->info.sort
-            ? prevSeg->info.sort : indexSortFromManifest(segment.index_sort);
+        segmentInfo.sort = files.sort;
 
         auto childLives = prevSeg && prevSeg->core == segmentCore && prevSeg->live == liveDocs
             ? prevSeg->childLives : liveDocs && segmentCore->spaces().size() > 1

@@ -120,6 +120,13 @@ public:
   void requireCapability(uint32_t required, std::string_view operation,
                          std::string_view fieldName) const;
 
+  // Physical projection available to index sorting under this configuration.
+  enum class KeyProjection { NONE, NUMBER, TERM, HILBERT };
+  virtual KeyProjection keyProjection() const {
+    return hasColumn() && storage(type_) == Storage::INT64 && supports(SORT)
+        ? KeyProjection::NUMBER : KeyProjection::NONE;
+  }
+
   using flag_type = int32_t;
 
   // Persisted schema flags. The low seven bits fit in one byte on disk.
@@ -230,7 +237,7 @@ public:
   bool multiSet() const { return (flags_ & MULTI_VALUED) && !multiArray(); }
   static bool arrayOnly(Type type) { return type == TEXT || type == VECTOR || type == GEO_POINT; }
 
-  bool hasColumn() { return (bool) (flags_ & COLUMN_STORED); }
+  bool hasColumn() const { return (bool) (flags_ & COLUMN_STORED); }
 
   bool isStored() { return (bool) (flags_ & STORED); }
 
@@ -342,6 +349,10 @@ public:
 class StrFieldType : public FieldType {
 public:
   std::shared_ptr<const Analyzer> normalizer;
+
+  KeyProjection keyProjection() const override {
+    return hasColumn() && (segmentFlags() & INDEX_DOCS) ? KeyProjection::TERM : KeyProjection::NONE;
+  }
 
   StrFieldType(std::string_view name, int flags=INDEX_DOCS | COLUMN_STORED,
                std::shared_ptr<const Analyzer> normalizer = {})
@@ -505,6 +516,8 @@ public:
   bool ignoreMalformed;
   // Accept a third (z, altitude) coordinate and drop it; otherwise reject it.
   bool ignoreZValue;
+
+  KeyProjection keyProjection() const override { return hasColumn() ? KeyProjection::HILBERT : KeyProjection::NONE; }
 
   GeoPointFieldType(std::string_view name, int flags=COLUMN_STORED,
                     bool ignoreMalformed = false, bool ignoreZValue = true)

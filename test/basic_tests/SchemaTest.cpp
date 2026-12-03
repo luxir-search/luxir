@@ -1416,7 +1416,7 @@ TEST_F(SchemaTest, longTermsRequiresEligibleTypeAndKnownPolicy) {
 }
 
 TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
-  auto s = schemaJson(R"({"templates":{"_i":"int"},"fields":{"ts":"date","name":"string","price":"float",
+  auto s = schemaJson(R"({"templates":{"_i":"int","_nested":"nested"},"fields":{"ts":"date","name":"string","price":"float",
     "body":"text","loc":"geo_point","vec":{"type":"vector","dims":2},"raw":{"type":"string","index":"none"}},
     "index_sort":{"keys":[{"field":"ts"}]}})");
   EXPECT_EQ("ts", describe(s->indexSort));
@@ -1432,6 +1432,9 @@ TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
   EXPECT_EQ("name:missing_first,ts:desc,price,loc:hilbert", describe(multi->indexSort));
   EXPECT_EQ(describe(multi->indexSort),
             describe(Schema::fromStored(multi->storedInfo(arena), multi->binding)->indexSort));
+  EXPECT_EQ(*multi->indexSort, *Schema::fromStored(multi->storedInfo(arena), multi->binding)->indexSort);
+  auto nanos = schemaJson(R"({"fields":{"ts":{"type":"date","unit":"ns"}}})", s.get());
+  EXPECT_NE(*s->indexSort, *nanos->indexSort);
   EXPECT_NE(std::string::npos, authoredJson(*multi).find(R"("order":"desc")")) << authoredJson(*multi);
 
   // A SET without index_sort keeps it, a template instance is accepted, and
@@ -1443,7 +1446,9 @@ TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
   EXPECT_EQ(std::string::npos, authoredJson(*cleared).find("index_sort"));
   EXPECT_EQ(nullptr, schemaJson(R"({"fields":{"n":"int"}})", cleared.get())->indexSort);
 
+  ASSERT_NE(nullptr, s->getFieldTypePtr("items_nested.price_i"));
   for (auto keys : {R"({"field":"missing"})", R"({"field":"_i"})", R"({"field":"body"})", R"({"field":"vec"})", R"({"field":"raw"})",
+                    R"({"field":"ts","order":256})", R"({"field":"ts","missing":9})", R"({"field":"items_nested.price_i"})",
                     R"({"field":"loc"})", R"({"field":"ts","order":"hilbert"})", R"({"field":""})",
                     R"({"field":"ts"},{"field":"ts","order":"desc"})",
                     R"({"field":"loc","order":"hilbert"},{"field":"ts"})",
@@ -1461,6 +1466,26 @@ TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
   EXPECT_NO_THROW(schemaJson(R"({"templates":{"_kids":{"type":"nested"}}})", s.get()));
   // REPLACE_ALL compiles without a base, so an omitted index_sort is cleared.
   EXPECT_EQ(nullptr, schemaJson(R"({"fields":{"ts":"date"}})")->indexSort);
+}
+
+TEST_F(SchemaTest, persistedInvalidIndexSortClearsOnlyTheLayoutSetting) {
+  auto schema = schemaJson(R"({"fields":{"ts":"date"},"index_sort":{"keys":[{"field":"ts"}]}})");
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  schema->toProto(&def, arena);
+  using Sort = api::SchemaDef::IndexSort;
+  Sort::Key key{"ts", (Sort::Order)256};
+  def.index_sort = Sort{{&key, 1}};
+  std::vector<std::byte> bytes;
+  ASSERT_TRUE(api::encode(def, bytes));
+  auto stored = schema->storedInfo(arena);
+  stored.source_def = bytes;
+  ExpectLog quiet("Clearing the stored index_sort");
+  auto reopened = Schema::fromStored(stored, schema->binding);
+  EXPECT_FALSE(reopened->indexSort);
+  EXPECT_EQ(std::string::npos, authoredJson(*reopened).find("index_sort"));
+  ASSERT_NE(nullptr, reopened->getFieldTypePtr("ts"));
+  EXPECT_EQ(FieldType::DATE, reopened->getFieldTypePtr("ts")->type());
 }
 
 TEST_F(SchemaTest, indexSortSurvivesRestart) {
