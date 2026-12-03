@@ -10,6 +10,7 @@
 #include "EmitDocs.h"
 #include "RetrievalBatchParts.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ResidentRead.h"
 #include "luxir/util/Signal.h"
 
 namespace luxir {
@@ -172,10 +173,29 @@ struct StoredProjection {
     }
   }
 
+  template <class View, class Scratch>
+  DecodedStoredChunk decode(const View& view, StoredChunkRoute route, Scratch& scratch) const {
+    return DecodedStoredChunk::decode({view.data(), view.size()}, route, *field.stored(),
+                                      dictionary, scratch.decoder, scratch.decoded);
+  }
+
   template <class Hits, class Scratch>
   void copy(ReadView view, StoredChunkRoute route, const Hits& hits, size_t first, size_t end, Scratch& scratch) const {
-    auto chunk = DecodedStoredChunk::decode({view.data(), view.size()}, route, *field.stored(),
-                                           dictionary, scratch.decoder, scratch.decoded);
+    copyDecoded(decode(view, route, scratch), route, hits, first, end, scratch);
+  }
+
+  template <class Hits, class Scratch>
+  void copyBound(ResidentRead& owner, const ResidentRead::View& view, StoredChunkRoute route,
+                 const Hits& hits, size_t first, size_t end, Scratch& scratch) const {
+    auto chunk = decode(view, route, scratch);
+    owner.reset();
+    Signal::emit("retrievalStoredFrameReleased");
+    copyDecoded(chunk, route, hits, first, end, scratch);
+  }
+
+  template <class Hits, class Scratch>
+  void copyDecoded(const DecodedStoredChunk& chunk, StoredChunkRoute route, const Hits& hits,
+                   size_t first, size_t end, Scratch& scratch) const {
     auto names = metadata->fieldNames();
     if (fid >= 0) {
       const auto& r = *single;
@@ -484,11 +504,12 @@ RetrievalBatch::OrdinalSource RetrievalBatch::ordinalSource(PostingsReader& read
   auto& file = *core.getFile(values.location.filenum());
   uint64_t records = column.mode == field_parts::OrdMode::PREDICTED ? OrdColumnFormat::metadataBytes(maxDoc) : 0;
   if (!core.isCached(values)) return {core.slice({values.location, values.bytes + records}, PartKind::COLUMN).data()};
+  auto extent = ReadScopeAccess::extent(file, values.location.offset(), values.bytes + records);
+  ReadScopeAccess pins(req.readScope);
   // Most columns have just one nonempty part. Both storage entry points check
   // the typed parts before trying the resident pin.
   if (!values.bytes || !records) {
     auto kind = values.bytes ? PartKind::COLUMN : PartKind::COLUMN_INDEX;
-    auto extent = ReadScopeAccess::extent(file, values.location.offset(), values.bytes + records);
     if (auto view = ReadScopeAccess::tryPin(req.readScope, file, extent, kind)) return {view->data()};
     auto parts = std::array{SegmentCore::TypedSlice{{values.location, extent.length()}, kind}};
     std::span<const SegmentCore::TypedSlice> checked(parts);
@@ -497,7 +518,6 @@ RetrievalBatch::OrdinalSource RetrievalBatch::ordinalSource(PostingsReader& read
     auto parts = std::array{SegmentCore::TypedSlice{values, PartKind::COLUMN},
                             SegmentCore::TypedSlice{{values.end(), records}, PartKind::COLUMN_INDEX}};
     std::array<ReadView, 2> views;
-    ReadScopeAccess pins(req.readScope);
     if (core.tryAdjacentSlices(pins, parts, views)) return {views[0].data()};
     std::span<const SegmentCore::TypedSlice> checked(parts);
     Signal::emit("ordinalCoverMiss", &file, &checked);
@@ -598,14 +618,14 @@ void RetrievalBatch::loadStored(IndexReader& index, size_t segment, const Decode
     bool dictionaryReady = !part.dictionaryBytes || projection.dictionary;
     auto chunkPart = core.part(part.chunks(), PartKind::STORED);
     auto& file = chunkPart.whole().file();
-    std::optional<ReadScopeAccess::Temporary> body;
-    if (dictionaryReady) body.emplace(pins.temporary(file, bodyPins));
+    std::optional<ResidentRead> body;
+    if (dictionaryReady) body.emplace(pins, file);
     std::optional<StoredScratch> buffers;
     projection.routeBodies(dirs, hits, [&](auto route, uint64_t start, uint64_t bytes, size_t first, size_t end) {
       if (body) {
-        if (auto view = body->tryPin(chunkPart.subrange(start, bytes))) {
+        if (auto view = body->tryBind(chunkPart.subrange(start, bytes))) {
           if (!buffers) buffers.emplace(&scratch);
-          projection.copy(*view, route, hits, first, end, *buffers);
+          projection.copyBound(*body, *view, route, hits, first, end, *buffers);
           return;
         }
       }
@@ -676,12 +696,12 @@ bool RetrievalBatch::consumeStored(StoredRun& run, const Frontier& reads, Stored
   ReadScopeAccess pins(req.readScope);
   auto chunkPart = p.reader.core().part(part.chunks(), PartKind::STORED);
   auto& file = chunkPart.whole().file();
-  std::optional<ReadScopeAccess::Temporary> body;
-  if (dictionaryReady) body.emplace(pins.temporary(file, bodyPins));
+  std::optional<ResidentRead> body;
+  if (dictionaryReady) body.emplace(pins, file);
   p.routeBodies(run.dirs, run.hits, [&](auto route, uint64_t start, uint64_t bytes, size_t first, size_t end) {
     if (body) {
-      if (auto view = body->tryPin(chunkPart.subrange(start, bytes))) {
-        p.copy(*view, route, run.hits, first, end, buffers);
+      if (auto view = body->tryBind(chunkPart.subrange(start, bytes))) {
+        p.copyBound(*body, *view, route, run.hits, first, end, buffers);
         return;
       }
     }

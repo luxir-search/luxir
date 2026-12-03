@@ -10,6 +10,7 @@
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/search/RetrievalBatch.h"
 #include "luxir/store/CacheCore.h"
+#include "luxir/store/cache/PinPath.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
@@ -1248,6 +1249,103 @@ TEST_P(RetrievalBatchTest, StoredPagesReadAndReleaseOnlyHitChunks) {
   }
 }
 
+TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFrames) {
+  if (!GetParam()) GTEST_SKIP() << "resident reads require the production range cache";
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  schema.storedResource("_stored_").max_docs_per_chunk = 1;
+  auto& body = schema.field("payload");
+  body.type = api::FieldDef::FieldClass::TEXT;
+  body.index = api::FieldDef::IndexMode::NONE;
+  body.stored = true;
+  schema.set(helper.collection());
+  SplitMix64 rng(83);
+  std::vector<Doc> docs;
+  constexpr int firstDoc = 16, nextDoc = 48;
+  std::vector<std::string> expected;
+  for (int i = 0; i < 64; ++i) {
+    std::string value;
+    for (int j = 0; j < 1024; ++j) std::format_to(std::back_inserter(value), "{:016x}", rng());
+    bool hit = i == firstDoc || i == nextDoc;
+    if (hit) expected.push_back(value);
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w", hit ? "needle" : "filler", "payload", value));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto& oracle = direct->segments().front().postingsReader();
+  StoredFieldsReader stored(oracle, *oracle.fieldInfo(Postings::STORED_DEFAULT_RESOURCE));
+  std::vector<int64_t> firstDocs, offsets;
+  stored.readChunkDirectory(firstDocs, offsets);
+  ASSERT_EQ(firstDoc, firstDocs.at(firstDoc));
+  ASSERT_EQ(nextDoc, firstDocs.at(nextDoc));
+  ASSERT_GT(offsets.at(firstDoc + 1) - offsets.at(firstDoc), 2 * CHUNK);
+
+  auto counts = cache();
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, snapshot);
+  auto& reader = cached->segments().front().postingsReader();
+  auto frames = reader.core().part(reader.fieldInfo(Postings::STORED_DEFAULT_RESOURCE)->stored()->chunks(),
+                                   PartKind::STORED);
+  auto frame = frames.subrange(offsets[firstDoc], offsets[firstDoc + 1] - offsets[firstDoc]);
+  auto next = frames.subrange(offsets[nextDoc], offsets[nextDoc + 1] - offsets[nextDoc]);
+  auto run = [&] {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = cached;
+    req->topDocs().matchQuery("body_w", "needle").fields({"payload"}).limit(2)
+        .documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  std::shared_ptr<cache::FileState> state;
+  {
+    counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+      for (const auto& read : reads) {
+        if (read.kind == PartKind::STORED && read.extent.offset() == frame.extent().offset() &&
+            read.extent.length() == frame.extent().length()) state = read.file;
+      }
+    });
+    auto clear = scope_guard([&] { counts->observeRounds({}); });
+    auto cold = run();
+    ASSERT_OK(cold);
+  }
+  ASSERT_TRUE(state);
+  auto& image = *cache::pinFile(*state);
+  auto range = cache::chunksOf(image, frame.extent().offset(), frame.extent().protectedLength());
+  for (bool beforeCopy : {true, false}) {
+    SCOPED_TRACE(beforeCopy);
+    auto warm = run();
+    ASSERT_OK(warm);
+    // Keep the next frame warm while the response pauses after releasing the first.
+    ReadScope keepNext(ReadRole::OPERATION, {});
+    ASSERT_TRUE(keepNext.tryPin(next));
+    auto fetches = counts->sourceReads();
+    int framesSeen = 0;
+    const char* signal = beforeCopy ? "retrievalStoredFrameReleased" : "retrievalStoredChunkDecoded";
+    Signal::listen(signal, [&](void*, void*, void*) -> void* {
+      if (++framesSeen == 1) {
+        for (uint32_t at = range.first; at <= range.last; ++at) {
+          EXPECT_EQ(cache::RESIDENT, cache::rawStateAt(image.states, at));
+        }
+        EXPECT_GT(counts->discardUnpinned(), 0u);
+        for (uint32_t at = range.first; at <= range.last; ++at) {
+          EXPECT_EQ(cache::ABSENT, cache::rawStateAt(image.states, at));
+        }
+      }
+      return nullptr;
+    });
+    auto clear = scope_guard([&] { Signal::unlisten(signal); });
+    auto req = run();
+    ASSERT_OK(req);
+    EXPECT_EQ(2, framesSeen);
+    const auto& actual = std::get<api::ColStr>(req->docList()->columns.at("payload").kind).v;
+    EXPECT_TRUE(std::ranges::equal(expected, actual));
+    EXPECT_EQ(fetches, counts->sourceReads());
+  }
+}
+
 TEST_P(RetrievalBatchTest, FiniteStoredLimitSkipsUnrelatedDirectories) {
   CollectionHelper helper;
   SchemaBuilder schema;
@@ -1630,7 +1728,8 @@ TEST_P(RetrievalBatchTest, MixedFanoutRepairsTwoStoredGroupsWithPartialResidency
   auto resetRounds = scope_guard([&] { counts->observeRounds({}); });
   EXPECT_EQ(expected, query(mixed, -1));
   EXPECT_EQ(2, repairs);
-  EXPECT_EQ(3, deferredBodies);
+  // The reference core sends the resident body through the same exact round.
+  EXPECT_EQ(GetParam() ? 3 : 4, deferredBodies);
 }
 
 TEST_P(RetrievalBatchTest, StoredAncestorDuplicates) {

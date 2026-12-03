@@ -58,7 +58,7 @@ private:
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
-  ReadScope bodyPins; // Short-lived pins for stored bodies and ordinal points.
+  ReadScope bodyPins; // Short-lived recorded pins for ordinal point values.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
   void resolveSpills();
