@@ -15,6 +15,8 @@ namespace luxir {
 // query would lose the dense COUNT route. The null-source form backs match-all
 // queries: all-docs intersected with the per-call filter IS the filter, so the
 // filter is consumed as the source and the emitted docs need no second check.
+// A field's presence bitmap (ExistsQuery) is the third source form: windows
+// are filled from its containers, so runs fill whole words.
 class DocSetBulkScorer final : public BulkScorer {
   static constexpr int32_t kWindowSize = DocsEnumMeta::L1_DOCS;
   static constexpr int32_t kWindowWords = (kWindowSize + 63) >> 6;
@@ -22,6 +24,11 @@ class DocSetBulkScorer final : public BulkScorer {
   DocSet* docs;
   int32_t maxDoc;
   float score;
+  screaming::BitSet presence;
+  // Windows arrive in increasing order, so one cursor fills them all.
+  screaming::BitSet::Iterator presenceIter;
+  int32_t presenceEnd = 0;
+  bool fromPresence = false;
   std::span<const int32_t> arrDocs;
   int32_t sourceArrIdx = 0;
   std::span<int32_t> outDocs;
@@ -88,6 +95,55 @@ class DocSetBulkScorer final : public BulkScorer {
     return wordCard;
   }
 
+  int32_t fillPresenceBits(int32_t min, int32_t end, bool computeCard) {
+    skipCount(SkipStats::countBulkFillCalls);
+    int32_t words = (end - min + 63) >> 6;
+    std::fill_n(windowBits.begin(), words, 0);
+    if (min < presenceEnd) {
+      presenceIter.reset();
+    }
+    presenceIter.fillWindow(windowBits.first((size_t) words), min, end);
+    presenceEnd = end;
+    int32_t wordCard = 0;
+    if (computeCard) {
+      for (int32_t i = 0; i < words; i++) {
+        wordCard += (int32_t) std::popcount(windowBits[(size_t) i]);
+      }
+    }
+    return wordCard;
+  }
+
+  // The array filter's docs in [min, end) that the presence window holds,
+  // into outDocs. A sparse filter drives; it is not probed per present doc.
+  int32_t presenceArraySurvivors(DocSet* filter, int32_t min, int32_t end) {
+    bindArray(filter);
+    std::span<const int32_t> candidates = arrayWindow(min, end);
+    if (candidates.empty()) return 0;
+    fillPresenceBits(min, end, false);
+    int32_t survivors = 0;
+    for (int32_t doc : candidates) {
+      int32_t bit = doc - min;
+      outDocs[(size_t) survivors] = doc;
+      survivors += (int32_t) ((windowBits[(size_t) bit >> 6] >> (bit & 63)) & 1);
+    }
+    return survivors;
+  }
+
+  void emitWindowBits(ScoreWindow& out, int32_t min, int32_t end) {
+    int32_t words = (end - min + 63) >> 6;
+    for (int32_t wordIdx = 0; wordIdx < words; wordIdx++) {
+      uint64_t bits = windowBits[(size_t) wordIdx];
+      while (bits != 0) {
+        int32_t bit = (int32_t) std::countr_zero(bits);
+        int32_t doc = min + (wordIdx << 6) + bit;
+        if (doc >= end) break;
+        outDocs[(size_t) out.size] = doc;
+        out.size++;
+        bits &= bits - 1;
+      }
+    }
+  }
+
   int32_t intersectFilter(DocSet* filter, int32_t min, int32_t end,
                           bool computeCard) {
     assert(filter != nullptr);
@@ -133,7 +189,19 @@ class DocSetBulkScorer final : public BulkScorer {
     DocSet* source = docs != nullptr ? docs : filter;
     DocSet* extra = docs != nullptr ? filter : nullptr;
 
-    if (source == nullptr) {
+    if (fromPresence) {
+      if (emit) {
+        if (filter != nullptr && filter->type == DocSet::ARRAY) {
+          out.size = presenceArraySurvivors(filter, min, end);
+        } else {
+          fillPresenceBits(min, end, false);
+          if (filter != nullptr) {
+            intersectFilter(filter, min, end, false);
+          }
+          emitWindowBits(out, min, end);
+        }
+      }
+    } else if (source == nullptr) {
       if (emit) {
         out.size = end - min;
         std::iota(outDocs.begin(), outDocs.begin() + out.size, min);
@@ -158,18 +226,7 @@ class DocSetBulkScorer final : public BulkScorer {
       if (extra != nullptr) {
         intersectFilter(extra, min, end, false);
       }
-      int32_t words = (end - min + 63) >> 6;
-      for (int32_t wordIdx = 0; wordIdx < words; wordIdx++) {
-        uint64_t bits = windowBits[(size_t) wordIdx];
-        while (bits != 0) {
-          int32_t bit = (int32_t) std::countr_zero(bits);
-          int32_t doc = min + (wordIdx << 6) + bit;
-          if (doc >= end) break;
-          outDocs[(size_t) out.size] = doc;
-          out.size++;
-          bits &= bits - 1;
-        }
-      }
+      emitWindowBits(out, min, end);
     }
     if (kScores) {
       std::fill_n(outScores.begin(), out.size, score);
@@ -180,9 +237,31 @@ class DocSetBulkScorer final : public BulkScorer {
   }
 
 public:
+  DocSetBulkScorer(MemPool& pool, const screaming::BitSet& presence,
+                   int32_t maxDoc, float score)
+      : docs(nullptr), maxDoc(maxDoc), score(score), presence(presence),
+        presenceIter(this->presence), fromPresence(true),
+        outDocs(pool.make_span<int32_t>((size_t) kWindowSize)),
+        outScores(pool.make_span<float>((size_t) kWindowSize)),
+        windowBits(pool.make_span<uint64_t>((size_t) kWindowWords)) {}
+
+  // The presence bitmap's ranges straight into the builder: a run is one
+  // addRange, not one add per doc.
+  bool appendDocs(DocSetBuilder& builder) override {
+    if (!fromPresence) return false;
+    presence.forEachRange([&](int32_t begin, int32_t end) {
+      if (end - begin == 1) {
+        builder.add(begin);
+      } else {
+        builder.addRange(begin, end);
+      }
+    });
+    return true;
+  }
+
   DocSetBulkScorer(MemPool& pool, DocSet* docs, int32_t maxDoc,
                    float score = 0.0f)
-      : docs(docs), maxDoc(maxDoc), score(score),
+      : docs(docs), maxDoc(maxDoc), score(score), presenceIter(presence),
         outDocs(pool.make_span<int32_t>((size_t) kWindowSize)),
         outScores(pool.make_span<float>((size_t) kWindowSize)),
         windowBits(docs == nullptr || docs->type == DocSet::BITSET
@@ -197,6 +276,8 @@ public:
     unused(target);
     assert(target >= 0 && target <= maxDoc);
     sourceArrIdx = 0;
+    presenceIter.reset();
+    presenceEnd = 0;
   }
 
   bool willCountDense() const override { return true; }
@@ -219,6 +300,30 @@ public:
                           DocSet* filter, int32_t min, int32_t max) override {
     max = std::min(max, maxDoc);
     if (min >= max) return PostingsReader::END;
+    if (fromPresence) {
+      int32_t end = endFor(min, max);
+      if (filter != nullptr && filter->type == DocSet::ARRAY) {
+        int32_t survivors = presenceArraySurvivors(filter, min, end);
+        count += survivors;
+        if (domainOut != nullptr && survivors != 0) {
+          skipCount(SkipStats::bulkDomainWindowsFed);
+          domainOut->addSorted(outDocs.first((size_t) survivors));
+        }
+        return end >= max ? PostingsReader::END : end;
+      }
+      int32_t wordCard = fillPresenceBits(min, end, filter == nullptr);
+      if (filter != nullptr) {
+        wordCard = intersectFilter(filter, min, end, true);
+      }
+      if (wordCard != 0) {
+        if (domainOut != nullptr) {
+          skipCount(SkipStats::bulkDomainWindowsFed);
+          domainOut->addWindowWords(windowBits.data(), min, end, wordCard);
+        }
+        count += wordCard;
+      }
+      return end >= max ? PostingsReader::END : end;
+    }
     DocSet* source = docs != nullptr ? docs : filter;
     DocSet* extra = docs != nullptr ? filter : nullptr;
 
