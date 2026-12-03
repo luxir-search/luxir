@@ -48,34 +48,7 @@ inline bool boundsExcludePrefix(const DictionaryBounds& bounds, std::string_view
   return false;
 }
 
-// Whether `bounds` prove no dictionary term lies in the range. A missing
-// side is unbounded.
-inline bool boundsExcludeTermRange(const DictionaryBounds& bounds,
-                                   std::optional<std::string_view> lower, bool lowerInclusive,
-                                   std::optional<std::string_view> upper, bool upperInclusive) noexcept {
-  if (upper) {
-    // Matching terms are <= upper (< when exclusive); every dictionary term is
-    // >= its lower bound (> when ROUNDED).
-    auto dictLower = std::string_view(bounds.lower);
-    bool strict = !upperInclusive || bounds.lowerMode == DictionaryBounds::Lower::ROUNDED;
-    if (*upper < dictLower || (*upper == dictLower && strict)) return true;
-  }
-  if (lower) {
-    switch (bounds.upperMode) {
-      case DictionaryBounds::Upper::INCLUSIVE: {
-        auto dictUpper = std::string_view(bounds.upper);
-        if (*lower > dictUpper || (*lower == dictUpper && !lowerInclusive)) return true;
-        break;
-      }
-      case DictionaryBounds::Upper::EXCLUSIVE:
-        if (*lower >= std::string_view(bounds.upper)) return true;
-        break;
-      case DictionaryBounds::Upper::UNBOUNDED:
-        break;
-    }
-  }
-  return false;
-}
+using field_parts::boundsExcludeTermRange;
 
 // Field absence proves a value-requiring predicate empty. A present record
 // has at least one document. Returns null with `out` set if there is no usable record.

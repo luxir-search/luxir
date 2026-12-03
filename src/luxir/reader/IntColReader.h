@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include "ColumnRange.h"
 
 #include "luxir/reader/SegmentCore.h"
 #include <algorithm>
@@ -38,9 +39,13 @@ public:
 private:
   DocsReader docs;
   NumColumn values;
+  std::span<const char> payload;
+  uint64_t payloadSize = 0;
+  ColumnRange* window = nullptr;
   NumColumnFormat::LeafMeta leaves;
   MonoReader endValueRanks;  // exists if multi-valued.
   bool arrayMode = false;
+
 
 public:
   // Operation-scoped view of a stored numeric column's index. Open the
@@ -63,28 +68,42 @@ public:
 
     const NumColumnFormat::LeafMeta& leafMeta() const { return leaves; }
 
+    NumColumn bindValues(const char* blocks) const { return {blocks, directory, leaves.numValues()}; }
+
     const NumColumn& openValues() {
       if (!values) {
         auto blocks = core.slice(column.blocks(), PartKind::COLUMN);
-        values.emplace(blocks.data(), directory, leaves.numValues());
+        values = bindValues(blocks.data());
       }
       return *values;
     }
   };
 
-  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
-      : docs(reader, fieldInfo),
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr)
+      : docs(reader, fieldInfo), window(input),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    if (!fieldInfo.numberColumn()) missingColumn(fieldInfo, "number");
+    const auto* number = fieldInfo.numberColumn();
+    if (!number) missingColumn(fieldInfo, "number");
+    if (window) {
+      // The block directory follows these bytes in the same file. Packed
+      // decoders may read into it at the last block, including on a managed pin.
+      auto padded = number->blocks();
+      padded.bytes += LinearPack::TAIL_PAD;
+      window->bind(reader.core().part(padded, PartKind::COLUMN));
+    }
+    else payload = reader.core().slice(number->blocks(), PartKind::COLUMN);
+    payloadSize = number->blocks().bytes;
     Index index(reader, fieldInfo);
     leaves = index.leafMeta();
-    values = index.openValues();
+    values = index.bindValues(payload.data());
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
-  IntColReader(const char* blocks, std::span<const char> index, int64_t numValues)
-      : docs((int32_t)numValues), values(blocks, index.data(), numValues),
-        leaves(readNumericLeafMeta(index, numValues)) {}
+  IntColReader(std::span<const char> blocks, std::span<const char> index, int64_t numValues)
+      : docs((int32_t)numValues), payload(blocks), payloadSize(blocks.size()) {
+    leaves = readNumericLeafMeta(index, numValues);
+    values = NumColumn(blocks.data(), index.data(), numValues);
+  }
 
   const DocsReader& docsReader() const noexcept {
     return docs;
@@ -111,6 +130,47 @@ public:
   int64_t numBlocks() const {
     return values.numBlocks();
   }
+
+  std::span<const char> encodedBlock(int64_t block) const {
+    auto info = blockInfo(block);
+    auto count = (size_t)valuesInBlock(block);
+    size_t bytes = info.forPacked() ? LinearPack::packedByteSize(count, info.bits()) : count * sizeof(int64_t);
+    auto start = info.payloadOffset();
+    if (start > payloadSize || bytes > payloadSize - start)
+      throw SegmentCorruptError("numeric block exceeds its encoded column");
+    if (!window) return payload.subspan(start, bytes);
+    // Packed point selection may read the codec tail past the last low bits.
+    return window->read(start, bytes + LinearPack::TAIL_PAD).first(bytes);
+  }
+
+  NumColumn readBlock(int64_t index, NumericBlockInfo& info) const {
+    info = blockInfo(index);
+    auto bytes = encodedBlock(index);
+    info.setPayload(0, info.bits());
+    static constexpr std::array<char, LinearPack::TAIL_PAD> empty{};
+    return NumColumn(bytes.empty() ? empty.data() : bytes.data(), (const char*)&info, valuesInBlock(index));
+  }
+
+  class BlockValues {
+    IntColReader& source;
+    const bool arbitrary;
+    int64_t current = -1;
+    NumericBlockInfo info{};
+    NumColumn block;
+    std::optional<NumColumn::Bulk> bulk;
+  public:
+    BlockValues(IntColReader& source, bool arbitrary) : source(source), arbitrary(arbitrary) {}
+    int64_t valueAt(int64_t rank) {
+      auto next = rank / BLOCK_SIZE;
+      if (current != next) {
+        block = source.readBlock(next, info);
+        if (!arbitrary) bulk.emplace(block);
+        current = next;
+      }
+      auto within = rank % BLOCK_SIZE;
+      return arbitrary ? block.valueAt(within) : bulk->valueAt(within);
+    }
+  };
 
   NumericBlockInfo blockInfo(int64_t blockNum) const {
     return values.blockInfo(blockNum);
@@ -157,7 +217,11 @@ public:
   // Decode reconstructed values for packed predicted/wide or raw blocks.
   int64_t decodeValueSubBlock(int64_t valueRank, int64_t* decoded,
                             uint32_t& count) const {
-    return values.decodeFrame(valueRank, decoded, count);
+    if (!window) return values.decodeFrame(valueRank, decoded, count);
+    auto index = valueRank / BLOCK_SIZE;
+    NumericBlockInfo info;
+    auto block = readBlock(index, info);
+    return index * BLOCK_SIZE + block.decodeFrame(valueRank % BLOCK_SIZE, decoded, count);
   }
 
   /// Retrieves the [startValueRank, endValueRank) range for the given doc rank.

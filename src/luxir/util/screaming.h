@@ -561,7 +561,9 @@ public:
     return nBuckets == 0;
   }
 
+  class Selector;
   class Iterator {
+    friend class Selector;
     const BitSet *set;  // could also try making a direct copy so there's no indirection?
     int32_t curr = -1;
     int32_t bucketIdx = -1;
@@ -871,7 +873,6 @@ public:
   // each select() is a binary search over buckets plus an O(1)/few-word
   // within-bucket select.  Defined out-of-line below (needs a complete BitSet to
   // hold one by value).
-  class Selector;
 
 protected:
 
@@ -909,6 +910,7 @@ protected:
     return bucketBase + (wordIdx << Bits::wordShift) + bitPos;
   }
 
+public:
   // Position (0-based) of the r-th set bit within a 64-bit word.  Requires
   // r < popcount(word).  PDEP deposits a single bit into the r-th set position;
   // the scalar fallback clears the r lowest set bits.
@@ -921,6 +923,7 @@ protected:
 #endif
   }
 
+protected:
   // The number of bytes taken up by a block, including its alignment padding
   // (every block occupies a multiple of BLOCK_ALIGN bytes - see the invariant
   // comment above; the builder's flushBucket writes matching padding).
@@ -960,6 +963,19 @@ public:
 
   // Test-only (see BitSet::cardinality); O(1) here since the prefix is prebuilt.
   int32_t cardinality() const { return bucketStartRank.back(); }
+
+  int32_t rankOf(int32_t doc) const {
+    if (!set.nBuckets) return -1;
+    auto key = (uint16_t)(doc >> BUCKET_BITS);
+    auto desc = std::lower_bound(set.descriptors, set.descriptors + set.nBuckets, key,
+        [](const BucketDescriptor& entry, uint16_t target) { return entry.upperBits < target; });
+    if (desc == set.descriptors + set.nBuckets || desc->upperBits != key) return -1;
+    int32_t bucket = (int32_t)(&*desc - set.descriptors);
+    Iterator it(set);
+    it.bucketSetup(bucket);
+    it.bucketRank = bucketStartRank[bucket];
+    return it.advance(doc) == doc ? it.rank() : -1;
+  }
 
   int32_t select(int32_t k) const {
     assert(k >= 0 && k < bucketStartRank.back());

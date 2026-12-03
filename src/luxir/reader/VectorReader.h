@@ -39,17 +39,22 @@ public:
     : column(reader, fieldInfo),
       vectorEncoding(encodingOf(fieldInfo)),
       dimensions(0) {
-    if (!vcodec::valid((int32_t)vectorEncoding) || !column.isFixedSize()) {
+    dimensions = dimensionsOf(fieldInfo, column.fixedValueSize());
+  }
+  static int32_t dimensionsOf(const DecodedFieldRecord& fieldInfo, int32_t stride) {
+    auto vectorEncoding = encodingOf(fieldInfo);
+    if (!vcodec::valid((int32_t)vectorEncoding) || stride < 0) {
       throw std::runtime_error(std::format(
         "vector field '{}' has an unsupported column layout (encoding {})",
         (std::string_view)fieldInfo.name, (int32_t)vectorEncoding));
     }
-    dimensions = vcodec::dimsFromBytes(vectorEncoding, column.fixedValueSize());
+    auto dimensions = vcodec::dimsFromBytes(vectorEncoding, stride);
     if (dimensions < 0) {
       throw std::runtime_error(std::format(
         "vector field '{}' value size {} is invalid for encoding {}",
-        (std::string_view)fieldInfo.name, column.fixedValueSize(), vcodec::name(vectorEncoding)));
+        (std::string_view)fieldInfo.name, stride, vcodec::name(vectorEncoding)));
     }
+    return dimensions;
   }
 
   int32_t dims() const { return dimensions; }

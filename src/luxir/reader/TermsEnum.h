@@ -4,6 +4,7 @@
 #pragma once
 
 #include "luxir/reader/SegmentCore.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/codec/StreamVByte.h"
 #include "PostingsReader.h"
 #include "Postings.h"
@@ -205,16 +206,8 @@ private:
 public:
   // The decoded record, file owners and owners of supplied views must outlive their borrowers.
   [[gnu::always_inline]] TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Exact)
-      : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
-        flags(fieldInfo.flags), currTerm(pool.alloc(TERM_BUFFER_BYTES), 0) {
-    if (!termData) return;
-    numTermBlocks = fieldInfo.termBlockCount();
-    blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
-    blockOffsetMask = LinearPack::mask64(blockOffsetBits);
-    runCount = (int32_t)termData->runs.size();
-    runs = termData->runs.data();
-    selectRun(runs);
-  }
+      : TermsEnum(pool.alloc(TERM_BUFFER_BYTES), reader, fieldInfo) {}
+
 
   TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : TermsEnum(pool, reader, fieldInfo, Exact{}) {
@@ -387,7 +380,7 @@ public:
 
   // One estimate per stride of term blocks. The next sample's offsets, or
   // the exact ends of this run's streams, delimit the sampled postings.
-  std::vector<BlockEstimate> estimateTermBlocks(int32_t stride = 1) const {
+  std::vector<BlockEstimate> estimateTermBlocks(int32_t stride = 1) {
     assert(stride >= 1);
     std::vector<BlockEstimate> blocks;
     if (!termData) return blocks;
@@ -402,11 +395,15 @@ public:
 
       std::vector<uint64_t> docsOffsets((size_t) samples);
       std::vector<uint64_t> posOffsets((size_t) samples);
-      InputStream input = termsIS;
+      if (!blockOffsets && blockOffsetBits)
+        blockOffsets = segmentCore.slice(termData->blockOffsets(numTermBlocks), PartKind::TERM_OFFSETS).data();
       size_t outputBase = blocks.size();
       for (int32_t i = 0; i < samples; i++) {
         int32_t blockOrd = firstBlock + i * stride;
-        input.seek(blockOffset(blockOrd));
+        OperationReadScope sample;
+        auto part = blockPart(blockOrd);
+        auto bytes = sample.scope.pin(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole());
+        InputStream input(bytes.data(), bytes.data() + bytes.size());
         PackedTerm first = input.readPackedTerm();
         blocks.push_back({std::string(first.data(), first.size()), 0});
         docsOffsets[(size_t) i] = input.readVlong();
@@ -1210,12 +1207,9 @@ protected:
   // Positions on the first term of the block containing the ordinal, if it exists.
   bool seekBlockOf(int64_t targetOrd) {
     if (targetOrd < 0 || targetOrd >= totals.numTerms) return false;
-    const auto* selected = run;
-    if (targetOrd < run->firstTermOrd || targetOrd > runLastTermOrd) {
-      selected = runForOrd(targetOrd, run);
-      selectRun(selected);
-    }
-    termBlockIndex = selected->blockForTerm(targetOrd);
+    auto target = blockForOrd((int32_t)targetOrd);
+    if (run != target.run) selectRun(target.run);
+    termBlockIndex = target.ordinal;
     readTermBlock();
     return true;
   }
@@ -1240,6 +1234,14 @@ public:
     return {startingOrd, std::span<const uint32_t>(
         docFreqs.data(), (size_t) maxOrdInBlock + 1)};
   }
+
+  // An Exact cursor seeking by ordinal borrows offsets from the enclosing
+  // read scope. Only its current dictionary block needs a replaceable pin.
+  struct OrdinalCursor {
+    std::optional<OperationReadScope> pin;
+    ReadView bytes;
+  };
+  void seekOrd(int64_t targetOrd, OrdinalCursor& block);
 
   // Positions at an existing zero-based term ordinal.
   void seekOrd(int64_t targetOrd) {

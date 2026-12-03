@@ -135,6 +135,12 @@ StrictStorageCounters::FileStats StrictStorageCounters::fileStats(std::string_vi
   return it == files.end() ? FileStats{} : it->second;
 }
 
+uint64_t StrictStorageCounters::checksOf(PartKind kind) const {
+  std::lock_guard lock(mutex);
+  auto it = checksByKind.find(kind);
+  return it == checksByKind.end() ? 0 : it->second;
+}
+
 uint64_t StrictStorageCounters::totalChecks() const {
   std::lock_guard lock(mutex);
   return checks;
@@ -177,6 +183,7 @@ void StrictStorageCounters::checked(std::string_view name, ReadExtent extent, Pa
   auto& file = files[std::string(name)];
   ++checks;
   ++file.checks;
+  ++checksByKind[kind];
   file.parts.emplace(extent.offset(), extent.length());
   if (metadata) file.metadataParts.emplace(extent.offset(), extent.length());
   if (checkObserver) checkObserver(name, extent, kind);
