@@ -765,3 +765,56 @@ ALL and NONE report no terms and no leaf. Other opaque queries report leaf.
 Case-insensitive MATCH shows execution's representation: leaf until a scored
 weight has populated the shared case-variant rewrite, then its variant terms.
 Inspection never forces that rewrite or changes later unscored execution.
+
+## Reranking stages
+
+`Registries::rerankers` adds second-phase scorers to `top_docs` and `fusion`.
+Register a maker before startup freezes the registries:
+
+```cpp
+r.rerankers.add("my_ranker", [](DecoratorContext& context, const ParamReader& params) {
+  return std::make_shared<MyRanker>(context, params);
+});
+```
+
+The maker validates parameters and parses any feature queries during logical
+planning. `declareReads` declares their read requirements (the default marks
+reads undeclared). `bind` runs once, serially, after source materialization,
+with the original ranking queries and their execution contexts. Neither maker
+contexts nor source spans may be retained. Plans are shared by facet buckets;
+keep mutable readers, feature buffers and forward-only iterators local to each
+`start` invocation. There is no per-match plugin call in first-phase collection.
+
+`Reranker::start(hits, stop, completion)` receives the current window in ranking
+order. Each hit has its document address, current score, first-phase score and
+zero-based first-phase rank. Return one finite score per input hit using
+`completion(result, {})`. With an empty `result.order`, the runner sorts by
+score descending, breaking ties on first-phase rank. An optional full
+permutation of input positions specifies a listwise order instead. Declare all
+plugin output names in `columnNames()`; names must be unique across stages and
+score columns. Declared columns remain selectable when a stage is skipped or
+returns no values. Undeclared result columns are rejected. A stage
+cannot insert or remove documents. Extra columns have owning names and a value
+callback indexed by the stage's input position; the runner keeps that mapping
+correct through subsequent stages and paging. Allocate strings and arrays in
+the value callback's response memory resource.
+
+Completion may run inline or on another thread. An asynchronous `start` must
+return promptly, copying its input and any required document data first. It
+must not retain request/reader/arena references, including through result
+column closures. Remote work must use its own lifetime and obey the stop token.
+The completion handle itself is safe after timeout and request destruction;
+late and duplicate completions are ignored. Do not queue completion on the
+request's task group: this implementation waits on the collecting worker for
+the completion or deadline. It does not block the network event loop. A
+synchronous scorer must cooperate with cancellation; the engine cannot forcibly
+interrupt arbitrary plugin code inside `start`.
+
+The engine validates the entire result before committing any score, order or
+column changes. `on_error: "skip"` preserves the input to that stage, including
+successful previous stages, and records a `rerank_skipped` warning. Cancellation
+fails the request even when skip was requested. Candidate/order buffers and
+retained score columns use the request memory breaker; plugins are responsible
+for accounting their feature/model allocations and independently owned remote
+work. The example plugin's `example_rank` demonstrates completion, ordering,
+columns and binding; its tests also exercise timeout and late completion.

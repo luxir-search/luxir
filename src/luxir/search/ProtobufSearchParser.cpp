@@ -1878,6 +1878,17 @@ public:
       topCount = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
     }
 
+    auto* planningContext = createPlanningContext(name);
+    std::vector<RerankPlan> rerankers;
+    if (!topDocsReq.rerank.empty()) {
+      if (placement == TopDocsPlacement::FUSION_SOURCE || placement == TopDocsPlacement::ROW_OP
+          || collapse || diversify || !topDocsReq.row_ops.empty())
+        throw RequestError("rerank requires a score-ranked list without collapse, diversify or row_ops; fusion sources cannot rerank");
+      DecoratorContext::QuerySource source{resultQuery, *planningContext};
+      DecoratorContext context{req, parseContext, {&source, 1}};
+      rerankers = RerankerRegistry::global().make(topDocsReq.rerank, context);
+      if (limit != 0) for (const auto& stage : rerankers) topCount = std::max(topCount, std::min(maxDoc, (int64_t)stage.window));
+    }
     if (placement == TopDocsPlacement::FUSION_SOURCE) {
       if (!topDocsReq.row_ops.empty()) throw RequestError("row_ops on fusion sources are not supported yet");
       if (!topDocsReq.ops.empty()) {
@@ -1956,11 +1967,11 @@ public:
     }
 
     auto parsedSorts = parseSorts(topDocsReq.sort);
+    if (!rerankers.empty() && parsedSorts.useFieldSort) throw RequestError("rerank requires score order");
     std::optional<SortPlan> headSort;
     if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
       headSort = parseSorts(topDocsReq.collapse->head_sort);
     }
-    auto* planningContext = createPlanningContext(name);
     // One unconditional serial pass validates the complete effective query,
     // including score decorations that an unscored Weight would not consume.
     // Folded filters are already children of query; passive filters remain
@@ -2053,6 +2064,8 @@ public:
             .estimateCount = estimateCount,
         });
     req.addMaterializationStep(*qr);
+    qr->rerankers = std::move(rerankers);
+    if (!qr->rerankers.empty()) req.addMaterializationStep<&TopDocsReq::bindRerankers>(*qr);
     if (placement != TopDocsPlacement::FUSION_SOURCE && !topDocsReq.decorate.empty()) {
       DecoratorContext::QuerySource source{qr->resultQuery, qr->planning};
       DecoratorContext dc{req, parseContext, {&source, 1}};
@@ -2310,6 +2323,14 @@ public:
       method, rrfK);
     req.addMaterializationStep(*fusion);
 
+    if (!fusionProto.rerank.empty()) {
+      if (collapse) throw RequestError("rerank does not support fusion collapse");
+      std::vector<DecoratorContext::QuerySource> queries;
+      for (auto* source : fusion->sources) queries.push_back({source->resultQuery, source->planning});
+      DecoratorContext context{req, parseContext, queries};
+      fusion->rerankers = RerankerRegistry::global().make(fusionProto.rerank, context);
+      req.addMaterializationStep<&FusionOp::bindRerankers>(*fusion);
+    }
     fusion->collapse = collapse;
     if (collapse && !fusionProto.collapse->head_sort.empty()) {
       fusion->headSort = parseSorts(fusionProto.collapse->head_sort);

@@ -171,7 +171,18 @@ message Diversify {
   }
 }
 
+// A registered second-phase scorer. Windows are fixed, independent of paging.
+message RerankStage {
+  string name = 1;
+  map<string, Val> params = 2;
+  optional int32 window = 3; // default 100; 1..10000
+  optional int32 timeout_ms = 4; // default 1000; 1..60000
+  string on_error = 5; // fail (default) or skip
+  string score_column = 6; // optional per-stage score output column
+}
+
 message TopDocs {
+  repeated RerankStage rerank = 27;
   // Operations evaluated on each returned row, with that row as incoming domain.
   map<string, SearchOp> row_ops = 26;
   // Plugin result decorators, executed only for emitted rows.
@@ -241,6 +252,7 @@ message TopDocs {
 //
 // The fusion-level `filter` is ANDed with each source's own filters.
 message Fusion {
+  repeated RerankStage rerank = 28;
   // Plugin result decorators, executed only for emitted rows.
   map<string, Val> decorate = 27;
   // Named source queries. At least one source is required.

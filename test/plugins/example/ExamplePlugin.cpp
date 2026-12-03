@@ -14,6 +14,7 @@
 #include "ExampleSearch.h"
 #include "ExampleQuery.h"
 #include "luxir/plugin/Registries.h"
+void registerExampleReranker(luxir::RerankerRegistry&);
 #include "luxir/server/LuxirNode.h"
 #include "test/StrictStorage.h"
 
@@ -187,6 +188,7 @@ public:
   PluginInfo info() const override { return {"example", "1.0", "exercises the plugin framework"}; }
 
   void registerComponents(Registries& r) override {
+    registerExampleReranker(r.rerankers);
     r.analysis.addFilter("example_reverse", [](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {
