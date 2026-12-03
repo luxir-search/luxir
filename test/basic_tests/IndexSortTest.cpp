@@ -29,6 +29,7 @@
 #include "luxir/server/Collection.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
@@ -49,6 +50,32 @@ constexpr const char* FIELDS = R"j("fields":{"r_i":{"type":"int","index":"range"
     R"j("kw_nc":{"type":"string","column":false},)j"
     R"j("tags_sa":{"type":"string","multi":"array"},"vec_v":{"type":"vector","dims":4,"metric":"l2"},)j"
     R"j("vecs_vs":{"type":"vector","dims":2,"metric":"l2","multi":true}})j";
+
+// A collection with a durable home and a fresh node on each open.
+class RestartCollection {
+  std::filesystem::path path = std::filesystem::temp_directory_path() / ("luxir-sort-" + newUuid());
+  LuxirConfig config;
+  std::unique_ptr<LuxirNode> node;
+public:
+  std::unique_ptr<CollectionHelper> helper;
+  RestartCollection() {
+    config.store.backend = "fs";
+    config.store.data_dir = path.string();
+    config.index.merge_factor = 1000;
+    reopen();
+  }
+  void reopen() {
+    helper.reset();
+    node.reset();
+    node = std::make_unique<LuxirNode>(config);
+    helper = std::make_unique<CollectionHelper>(*node);
+  }
+  ~RestartCollection() {
+    helper.reset();
+    node.reset();
+    std::filesystem::remove_all(path);
+  }
+};
 
 // Drops timings and the commit token.
 void canonicalize(Json& node) {
@@ -168,15 +195,13 @@ protected:
     return out;
   }
 
-  // Every segment the readers see is recorded in `spec` order and its docs
-  // are in that order.
+  // Compare the recorded reader metadata. Physical rows are checked by ID.
   static void expectSortedSegments(CollectionHelper& helper, const std::string& spec) {
     TestReadScope scope;
     auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
     for (auto& segment : reader->segments()) {
       ASSERT_NE(nullptr, segment.segInfo.sort);
       EXPECT_EQ(spec, describe(segment.segInfo.sort));
-      EXPECT_TRUE(segmentInIndexSortOrder(segment.postingsReader(), *segment.segInfo.sort));
     }
   }
 
@@ -189,6 +214,15 @@ protected:
     }
     return docs;
   }
+  using IdValues = std::vector<std::pair<std::string, int64_t>>;
+  IdValues idValues(const std::string& name, const std::string& field) {
+    IdValues values;
+    for (const auto& doc : indexOrder(name, std::format(R"(["id","{}"])", field))) {
+      values.emplace_back(doc["id"].get<std::string>(), doc[field].get<int64_t>());
+    }
+    return values;
+  }
+
 };
 
 std::string word(Rng& rng, int vocabulary) { return "w" + std::to_string(rng.rint(vocabulary)); }
@@ -512,6 +546,163 @@ TEST_F(IndexSortTest, postingsOnlyHistoricalKeyCannotCertifyAnOrder) {
   EXPECT_CONTAINS_DOC(rows, flatdoc("id", "new", "ts_i", (int64_t)9));
 }
 
+TEST_F(IndexSortTest, finishedRowsVerifyThePrefixBeforeSwap) {
+  auto h = collection("isort_verify", R"("index_sort":{"keys":[{"field":"a_i"},{"field":"b_i"}]})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","hi","a_i",1,"b_i",9),flatdoc("id","lo","a_i",1,"b_i",2),
+                           flatdoc("id","next","a_i",2,"b_i",0)}, UpdateMessage::COMMIT).success);
+  auto& dir = h->getIndexWriter()->dir;
+  auto original = readDurableIndexInfo(dir)->segments[0].seg_id;
+  EXPECT_EQ(std::vector<std::string>{"a_i"}, recordedSorts(*h));
+  {
+    Signal::listen("indexSortOrder", [](void* result, void*, void*) -> void* {
+      std::ranges::sort(*(std::vector<uint64_t>*)result); // inject the original, inverted tie run
+      return nullptr;
+    });
+    auto remove = scope_guard([] { Signal::unlisten("indexSortOrder"); });
+    CollectionHelper::UpdateBuilder force;
+    auto result = h->submit(force.commit(true, 1));
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(std::string::npos, result.error_message.find("violates planned index sort"));
+    EXPECT_EQ(original, readDurableIndexInfo(dir)->segments[0].seg_id);
+  }
+  forceMerge(*h);
+  EXPECT_EQ((IdValues{{"lo", 2}, {"hi", 9}, {"next", 0}}), idValues("isort_verify", "b_i"));
+}
+
+TEST_F(IndexSortTest, uniqueLeadingKeyCertifiesOnlyItsReadablePrefix) {
+  auto h = collection("isort_prefix", "");
+  setSchema(*h, R"({"templates":{"_tag":{"type":"string","column":false}}})");
+  ASSERT_TRUE(h->index(flatdoc("id", "old", "tenant_tag", "acme", "ts_i", 9), UpdateMessage::COMMIT).success);
+  setSchema(*h, R"({"fields":{"tenant_tag":{"type":"string","column":true}},
+    "index_sort":{"keys":[{"field":"ts_i"},{"field":"tenant_tag"}]}})");
+  ASSERT_TRUE(h->index(flatdoc("id", "new", "tenant_tag", "beta", "ts_i", 1), UpdateMessage::COMMIT).success);
+  forceMerge(*h);
+  auto w = h->getIndexWriter();
+  auto first = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(1u, first->segments.size());
+  auto id = first->segments.front().seg_id;
+  EXPECT_EQ((IdValues{{"new", 1}, {"old", 9}}), idValues("isort_prefix", "ts_i"));
+  for (auto [term, expected] : {std::pair{"acme", "old"}, {"beta", "new"}}) {
+    auto req = localReq(h->getSearchEngine());
+    req->collection("isort_prefix").topDocs().matchQuery("tenant_tag", term).fields({"id"});
+    req->execute();
+    ASSERT_TRUE(req->ok());
+    auto docs = req->getDocs();
+    ASSERT_EQ(1u, docs.size());
+    EXPECT_CONTAINS_DOC(docs, flatdoc("id", expected));
+  }
+  IndexReader cold(w->dir);
+  ASSERT_EQ(1u, cold.segments().size());
+  EXPECT_EQ("ts_i", describe(cold.segments()[0].segInfo.sort));
+  forceMerge(*h);
+  EXPECT_EQ(id, readDurableIndexInfo(w->dir)->segments[0].seg_id);
+}
+
+TEST_F(IndexSortTest, expungingTheLastFamilySortsRootsOnTheFirstForce) {
+  auto h = collection("isort_last_family", R"("index_sort":{"keys":[{"field":"ts_i"}]})");
+  CollectionHelper::UpdateBuilder input;
+  nested_test::add(input, R"({"id":"owner","ts_i":3,"parts_nested":[{"tag_s":"x"}]})");
+  input.add(flatdoc("id", "two", "ts_i", 2)).add(flatdoc("id", "one", "ts_i", 1));
+  ASSERT_TRUE(h->submit(input.commit()).success);
+  auto& dir = h->getIndexWriter()->dir;
+  auto original = readDurableIndexInfo(dir)->segments[0].seg_id;
+  forceMerge(*h);
+  EXPECT_EQ(original, readDurableIndexInfo(dir)->segments[0].seg_id);
+  ASSERT_TRUE(h->deleteById("owner", UpdateMessage::COMMIT).success);
+  forceMerge(*h);
+  auto compacted = readDurableIndexInfo(dir)->segments[0].seg_id;
+  EXPECT_NE(original, compacted);
+  EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(*h));
+  EXPECT_EQ((IdValues{{"one", 1}, {"two", 2}}), idValues("isort_last_family", "ts_i"));
+  forceMerge(*h);
+  EXPECT_EQ(compacted, readDurableIndexInfo(dir)->segments[0].seg_id);
+}
+
+TEST_F(IndexSortTest, deletedPostingsOnlyValueLeavesReadableColumnIntact) {
+  auto h = collection("isort_dead_value", "");
+  setSchema(*h, R"({"templates":{"_tag":{"type":"string","column":false}}})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","dead","tenant_tag","old"), flatdoc("id","missing","ts_i",7),
+                           flatdoc("id","gone","ts_i",8)}, UpdateMessage::COMMIT).success);
+  setSchema(*h, R"({"fields":{"tenant_tag":{"type":"string","column":true}},
+    "index_sort":{"keys":[{"field":"tenant_tag"},{"field":"ts_i"}]}})");
+  ASSERT_TRUE(h->deleteById("gone", UpdateMessage::COMMIT).success);
+  auto inspectCold = [&] {
+    TestReadScope scope;
+    IndexReader cold(h->getIndexWriter()->dir);
+    const auto& segment = cold.segments().front();
+    return classifyIndexSort(segment.segmentCore(), segment.liveDocsShared()->numLive(), *cold.schema()->indexSort,
+                             [&]() -> const LiveDocs& { return *segment.liveDocsShared(); });
+  };
+  EXPECT_EQ(0u, inspectCold().prefix); // the sparse historical presence intersects the captured live rows
+  forceMerge(*h); // Dirty singleton with an unattainable leading key still compacts.
+  auto dirty = readDurableIndexInfo(h->getIndexWriter()->dir);
+  ASSERT_EQ(2, dirty->segments[0].max_doc);
+  EXPECT_TRUE(dirty->segments[0].index_sort.empty());
+  ASSERT_TRUE(h->indexAll({flatdoc("id","z","tenant_tag","z","ts_i",2),
+                           flatdoc("id","a","tenant_tag","a","ts_i",3)}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->deleteById("dead", UpdateMessage::COMMIT).success);
+  auto surviving = inspectCold();
+  EXPECT_EQ(2u, surviving.prefix);
+  EXPECT_EQ(2u, surviving.populated); // only ts_i still has a value in the oldest segment
+  forceMerge(*h);
+  EXPECT_EQ(std::vector<std::string>{"tenant_tag,ts_i"}, recordedSorts(*h));
+  auto rows = indexOrder("isort_dead_value", R"(["id","ts_i","tenant_tag"])");
+  ASSERT_EQ(3u, rows.size());
+  EXPECT_EQ("a", rows[0]["id"].get<std::string>());
+  EXPECT_EQ("a", rows[0]["tenant_tag"].get<std::string>());
+  EXPECT_EQ(3, rows[0]["ts_i"].get<int64_t>());
+  EXPECT_EQ("z", rows[1]["id"].get<std::string>());
+  EXPECT_EQ("z", rows[1]["tenant_tag"].get<std::string>());
+  EXPECT_EQ(2, rows[1]["ts_i"].get<int64_t>());
+  EXPECT_EQ("missing", rows[2]["id"].get<std::string>());
+  EXPECT_EQ(7, rows[2]["ts_i"].get<int64_t>());
+}
+
+TEST_F(IndexSortTest, changingKeysReleasesAStalledSingleton) {
+  auto h = collection("isort_stall", R"("index_sort":{"keys":[{"field":"ts_i"}]})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","three","ts_i",3), flatdoc("id","one","ts_i",1),
+                           flatdoc("id","two","ts_i",2)}, UpdateMessage::COMMIT).success);
+  auto w = h->getIndexWriter();
+  auto original = readDurableIndexInfo(w->dir)->segments[0].seg_id;
+  {
+    Signal::listen("indexSortOrder", [](void* result, void*, void*) -> void* {
+      std::ranges::sort(*(std::vector<uint64_t>*)result);
+      return nullptr;
+    });
+    auto remove = scope_guard([] { Signal::unlisten("indexSortOrder"); });
+    IndexWriter::sortPassIdleMs = 0;
+    w->setMergeFactor(99);
+    w->testDrain();
+    ASSERT_TRUE(w->lastMergeFailure);
+    EXPECT_EQ("verify_index_sort", w->lastMergeFailure->phase);
+    EXPECT_EQ(original, readDurableIndexInfo(w->dir)->segments[0].seg_id);
+  }
+  setSchema(*h, R"({"index_sort":{"keys":[{"field":"ts_i","order":"desc"}]}})");
+  w->setMergeFactor(98);
+  w->testDrain();
+  EXPECT_NE(original, readDurableIndexInfo(w->dir)->segments[0].seg_id);
+  EXPECT_EQ((IdValues{{"three", 3}, {"two", 2}, {"one", 1}}), idValues("isort_stall", "ts_i"));
+  EXPECT_EQ(std::vector<std::string>{"ts_i:desc"}, recordedSorts(*h));
+}
+
+TEST_F(IndexSortTest, changingRequestedKeysReclassifiesTheSamePhysicalRows) {
+  auto h = collection("isort_changed", "");
+  setSchema(*h, R"({"templates":{"_tag":{"type":"string","column":false}}})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","old","tenant_tag","acme","ts_i",9),
+                           flatdoc("id","low","ts_i",1)}, UpdateMessage::COMMIT).success);
+  setSchema(*h, R"({"fields":{"tenant_tag":{"type":"string","column":true}},
+    "index_sort":{"keys":[{"field":"tenant_tag"}]}})");
+  auto& dir = h->getIndexWriter()->dir;
+  auto original = readDurableIndexInfo(dir)->segments[0].seg_id;
+  forceMerge(*h);
+  EXPECT_EQ(original, readDurableIndexInfo(dir)->segments[0].seg_id);
+  setSchema(*h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  forceMerge(*h);
+  EXPECT_NE(original, readDurableIndexInfo(dir)->segments[0].seg_id);
+  EXPECT_EQ((IdValues{{"low", 1}, {"old", 9}}), idValues("isort_changed", "ts_i"));
+  EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(*h));
+}
+
 // Keys compare in turn: the second key orders only the docs the first leaves
 // tied, each key has its own direction and its own place for docs without a
 // value, and what is still tied keeps arrival order.
@@ -597,10 +788,12 @@ TEST(IndexSortHilbertTest, keyVisitsEveryCellThroughNeighbors) {
 // already is the schema's order; a merge records its output; and the record
 // survives a restart of the writer.
 TEST_F(IndexSortTest, sortednessIsRecordedAtFlushAndMerge) {
-  auto helper = collection("isort_meta", R"j("index_sort":{"keys":[{"field":"ts_i","order":"desc"}]})j");
+  RestartCollection restart;
+  auto& helper = restart.helper;
+  setSchema(*helper, R"({"index_sort":{"keys":[{"field":"ts_i","order":"desc"}]}})");
+  int next = 0;
   auto flush = [&](std::vector<int64_t> keys) {
     std::vector<Doc> batch;
-    static int next = 0;
     for (int64_t key : keys) batch.push_back(flatdoc("id", "f" + std::to_string(next++), "ts_i", key));
     ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
   };
@@ -620,10 +813,8 @@ TEST_F(IndexSortTest, sortednessIsRecordedAtFlushAndMerge) {
   // A later schema order does not change what the segment is recorded as.
   setSchema(*helper, R"j({"index_sort":{"keys":[{"field":"ts_i"}]}})j");
   EXPECT_EQ(std::vector<std::string>{"ts_i:desc"}, recordedSorts(*helper));
-  auto& dir = *helper->collection().getShard()->getDirectory();
-  helper->getIndexWriter()->close();
-  CommitSnapshotRegistry reopenedSnapshots(dir);
-  IndexWriter reopened(reopenedSnapshots);
+  restart.reopen();
+  auto& reopened = *helper->getIndexWriter();
   auto stats = reopened.stats(true, false);
   ASSERT_EQ(1u, stats.segmentStats.size());
   EXPECT_EQ("ts_i:desc", stats.segmentStats[0].indexSort);
@@ -1162,10 +1353,12 @@ TEST_F(IndexSortTest, nestedRowsDoNotReorder) {
 }
 
 // A segment no merge can reorder (child rows through the nested template) is
-// marked at flush and never handed to a sort pass, also after a restart; a
+// skipped while a child family survives, also after a restart; a
 // segment beside it that can be sorted still is.
 TEST_F(IndexSortTest, sortPassSkipsUnsortableSegmentsAcrossRestart) {
-  auto helper = collection("isort_skip", R"j("index_sort":{"keys":[{"field":"rank_i"}]})j");
+  RestartCollection restart;
+  auto& helper = restart.helper;
+  setSchema(*helper, R"({"index_sort":{"keys":[{"field":"rank_i"}]}})");
   std::atomic<int> passes = 0;
   Signal::listen("sortPass", [&](void*, void*, void*) -> void* {
     passes++;
@@ -1193,23 +1386,23 @@ TEST_F(IndexSortTest, sortPassSkipsUnsortableSegmentsAcrossRestart) {
   ASSERT_TRUE(helper->submit(wait).success);
   EXPECT_EQ(1, passes.load());
 
-  auto& dir = *helper->collection().getShard()->getDirectory();
-  auto manifest = readDurableIndexInfo(dir);
-  EXPECT_EQ(2, std::ranges::count_if(manifest->segments, [](const auto& seg) { return !seg.index_sort_tried.empty(); }));
+  auto before = readDurableIndexInfo(helper->getIndexWriter()->dir);
 
-  helper->getIndexWriter()->close();
-  CommitSnapshotRegistry reopenedSnapshots(dir);
-  IndexWriter reopened(reopenedSnapshots);
+  restart.reopen();
+  auto& reopened = *helper->getIndexWriter();
   reopened.setMergeFactor(999);  // asks the policy, and with it for a sort pass
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  reopened.testDrain();
   EXPECT_EQ(1, passes.load());
-  reopened.close();
+  auto after = readDurableIndexInfo(helper->getIndexWriter()->dir);
+  EXPECT_TRUE(std::ranges::equal(before->segments, after->segments, {}, &api::SegmentInfo::seg_id, &api::SegmentInfo::seg_id));
 }
 
 // Opening a writer counts as activity: the first sort pass waits the idle
 // time from the open, not from the epoch.
 TEST_F(IndexSortTest, reopenedWriterWaitsTheIdleTimeBeforeASortPass) {
-  auto helper = collection("isort_reopen", R"j("index_sort":{"keys":[{"field":"ts_i"}]})j");
+  RestartCollection restart;
+  auto& helper = restart.helper;
+  setSchema(*helper, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
   ASSERT_TRUE(helper->indexAll({flatdoc("id", "a", "ts_i", (int64_t)2), flatdoc("id", "b", "ts_i", (int64_t)1)},
                                UpdateMessage::COMMIT, true).success);
   std::atomic<int> passes = 0;
@@ -1218,12 +1411,10 @@ TEST_F(IndexSortTest, reopenedWriterWaitsTheIdleTimeBeforeASortPass) {
     return nullptr;
   });
   auto unlisten = scope_guard([] { Signal::unlisten("sortPass"); });
-  auto& dir = *helper->collection().getShard()->getDirectory();
-  helper->getIndexWriter()->close();
 
   IndexWriter::sortPassIdleMs = 60000;
-  CommitSnapshotRegistry reopenedSnapshots(dir);
-  IndexWriter reopened(reopenedSnapshots);
+  restart.reopen();
+  auto& reopened = *helper->getIndexWriter();
   reopened.setMergeFactor(999);
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   EXPECT_EQ(0, passes.load());
@@ -1238,7 +1429,6 @@ TEST_F(IndexSortTest, reopenedWriterWaitsTheIdleTimeBeforeASortPass) {
   for (int i = 0; i < 400 && !sorted(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(25));
   EXPECT_TRUE(sorted());
   EXPECT_EQ(1, passes.load());
-  reopened.close();
 }
 
 // Double keys order by the column's own encoding: -0.0 before 0.0, NaN past

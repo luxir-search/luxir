@@ -207,9 +207,9 @@ TEST(MergeParallelismTest, RowMapsShareOneReservationUntilMergerDestruction) {
           PostingsWriter writer(output, 100, 1);
           SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
           if (fail) {
-            EXPECT_THROW(merger.merge(), std::runtime_error);
+            EXPECT_THROW(merger.merge({}), std::runtime_error);
           } else {
-            merger.merge();
+            merger.merge({});
             EXPECT_TRUE(writer.finish());
           }
           EXPECT_TRUE(seen);

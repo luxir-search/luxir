@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -41,6 +42,8 @@ class IndexSortKeyCursor {
   std::optional<IntColReader> reader;
   std::optional<IntColReader::Iterator> docs;
   std::optional<OrdColReader> ords;
+  std::optional<OrdColReader::Iterator> ordDocs;
+  int32_t ordAdvances = 0;
   const std::vector<uint32_t>* ordRanks;
   int32_t next = IntColReader::ENDDOC;
   bool descending;
@@ -58,6 +61,7 @@ public:
     if (binding != IndexKeyBinding::READABLE) return;
     if (sortKey.usesOrdinals()) {
       ords.emplace(postingsReader, *info);
+      ordDocs.emplace(*ords);
       return;
     }
     reader.emplace(postingsReader, *info);
@@ -68,7 +72,8 @@ public:
   IndexSortKeyCursor(const IndexSortKeyCursor&) = delete;
   IndexSortKeyCursor& operator=(const IndexSortKeyCursor&) = delete;
 
-  bool exact() const { return binding != IndexKeyBinding::UNAVAILABLE; }
+  int32_t ordinalAdvances() const { return ordAdvances; }
+  IndexKeyBinding physicalBinding() const { return binding; }
 
   // The key of `doc`, or nothing when it has no value. Docs must be asked in
   // increasing order.
@@ -95,15 +100,17 @@ public:
 private:
   // Ordinal 0 is a doc without a value.
   std::optional<uint64_t> ordKey(int32_t doc) {
+    while (ordDocs->docId() < doc) {
+      ordDocs->next();
+      ++ordAdvances;
+    }
+    if (ordDocs->docId() != doc) return std::nullopt;
     uint32_t ord;
     if (!ords->multiValued()) {
-      ord = (uint32_t)ords->ordAt(doc);
+      ord = (uint32_t)ordDocs->value();
     } else {
-      const auto& with = ords->docsReader();
-      int32_t rank = with.allRows() ? doc : with.rankOf(doc);
-      if (rank < 0) return std::nullopt;
-      auto [start, end] = ords->getStartEndValueRank(rank);
-      OrdColReader::PointOrds values(*ords);
+      auto [start, end] = ords->getStartEndValueRank(ordDocs->rank());
+      auto& values = ordDocs->values();
       ord = (uint32_t)values.valueAt(start);
       for (int64_t i = start + 1; i < end; i++) {
         uint32_t value = (uint32_t)values.valueAt(i);
@@ -116,13 +123,20 @@ private:
   }
 };
 
-// Whether a segment's root docs already are in `spec` order: the order a
-// merge would write them in, so no doc would move.
-inline bool segmentInIndexSortOrder(PostingsReader& postingsReader, const IndexSortSpec& spec) {
+// Scan finished physical rows. A descending adjacent pair cuts the prefix
+// at its first unequal key; the remaining pairs can shorten it further.
+inline size_t scanIndexSortPrefix(PostingsReader& postingsReader, std::span<const IndexSortKey> keys,
+                                  std::optional<unsigned> expectedPopulated = {}) {
   std::deque<IndexSortKeyCursor> cursors;
-  for (const auto& sortKey : spec.keys) {
+  for (const auto& sortKey : keys) {
     cursors.emplace_back(postingsReader, sortKey);
-    if (!cursors.back().exact()) return false;
+    auto binding = cursors.back().physicalBinding();
+    size_t k = cursors.size() - 1;
+    if (binding == IndexKeyBinding::UNAVAILABLE ||
+        (expectedPopulated && (binding == IndexKeyBinding::READABLE) != (bool)(*expectedPopulated & (1u << k)))) {
+      cursors.pop_back();
+      break;
+    }
   }
   // Per key: 0 or 2 places a doc without a value before or after the valued
   // docs (1), then the key breaks ties among those.
@@ -132,17 +146,29 @@ inline bool segmentInIndexSortOrder(PostingsReader& postingsReader, const IndexS
     bool operator==(const Position&) const = default;
     auto operator<=>(const Position&) const = default;
   };
-  std::vector<Position> previous(spec.keys.size()), current(spec.keys.size());
+  unsigned observedPopulated = 0;
+  size_t prefix = cursors.size();
+  std::array<Position, IndexSortSpec::MAX_KEYS> previous, current;
   int32_t maxDoc = postingsReader.maxDoc();
-  for (int32_t doc = 0; doc < maxDoc; doc++) {
-    for (size_t k = 0; k < spec.keys.size(); k++) {
+  for (int32_t doc = 0; prefix && doc < maxDoc; doc++) {
+    for (size_t k = 0; k < prefix; k++) {
       auto key = cursors[k].key(doc);
-      current[k] = key ? Position{1, *key} : Position{(uint8_t)(spec.keys[k].missingFirst ? 0 : 2), 0};
+      if (key) observedPopulated |= 1u << k;
+      current[k] = key ? Position{1, *key} : Position{(uint8_t)(keys[k].missingFirst ? 0 : 2), 0};
     }
-    if (doc > 0 && current < previous) return false;
+    if (doc) {
+      for (size_t k = 0; k < prefix; ++k) {
+        if (current[k] == previous[k]) continue;
+        if (current[k] < previous[k]) prefix = k;
+        break;
+      }
+    }
     previous.swap(current);
   }
-  return true;
+  for (size_t k = 0; k < prefix; ++k) {
+    if ((bool)(observedPopulated & (1u << k)) != (cursors[k].physicalBinding() == IndexKeyBinding::READABLE)) return k;
+  }
+  return prefix;
 }
 
 } // namespace luxir

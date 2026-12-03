@@ -351,18 +351,27 @@ TEST_F(ReplicationFollowerTest, reorderedMergeRestartsAndReplicates) {
   {
     CollectionHelper h(*source, "main");
     h.getIndexWriter()->setMergeFactor(1000);
-    SchemaBuilder b;
-    b.indexSort("k_i");
-    b.set(h.collection());
+    SchemaBuilder original;
+    auto& historical = original.templ("_tag");
+    historical.type = api::FieldDef::FieldClass::STRING;
+    historical.column = false;
+    original.set(h.collection());
     for (int segment = 0; segment < 3; segment++) {
       std::vector<Doc> batch;
       for (int i = 0; i < 20; i++) {
         int n = segment * 20 + i;
         batch.push_back(flatdoc("id", "d" + std::to_string(n), "k_i", (int64_t)((n * 7) % 13),
-                                "body_t", "doc " + std::to_string(n)));
+                                "body_t", "doc " + std::to_string(n), "key_tag", "old"));
       }
       ASSERT_TRUE(h.indexAll(batch, UpdateMessage::COMMIT).success);
     }
+    SchemaBuilder b;
+    auto& tag = b.field("key_tag");
+    tag.type = api::FieldDef::FieldClass::STRING;
+    tag.column = true;
+    b.indexSort("k_i");
+    b.indexSort("key_tag");
+    b.set(h.collection());
     CollectionHelper::UpdateBuilder merge;
     merge.commit(true, 1);
     ASSERT_TRUE(h.submit(merge).success);
@@ -390,7 +399,10 @@ TEST_F(ReplicationFollowerTest, reorderedMergeRestartsAndReplicates) {
   }
   stopFollower();
   stopSource(); startSource();
-  EXPECT_EQ("k_i", describe(source->getCollection("main")->getSchema()->indexSort));
+  EXPECT_EQ("k_i,key_tag", describe(source->getCollection("main")->getSchema()->indexSort));
+  auto reopened = source->getCollection("main")->getReaderManager().getReader();
+  ASSERT_EQ(1u, reopened->segments().size());
+  EXPECT_EQ("k_i", describe(reopened->segments()[0].segInfo.sort));
   EXPECT_EQ(expected, order(sourcePort));
 }
 

@@ -116,9 +116,4 @@ message SegmentInfo {
   // significant; empty when they are in no recorded order. It is the order
   // the segment was written in, whatever the schema's index_sort says now.
   repeated IndexSortKey index_sort = 16;
-
-  // An index sort a flush or merge found it cannot put this segment in
-  // (child rows, or a key field held under another type). The writer does
-  // not rewrite the segment for that order again.
-  repeated IndexSortKey index_sort_tried = 17;
 }

@@ -338,7 +338,7 @@ TEST_F(CompoundFileTest, MergeWithDeletesOmitsDensePresenceBitmap) {
 
     PostingsWriter writer(output, segment, 1);
     SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *schema, dictionaries);
-    merger.merge();
+    merger.merge({});
     std::vector<FileDescriptor> files;
     ASSERT_TRUE(writer.finish(nullptr, &files));
     ASSERT_EQ(1u, files.size());

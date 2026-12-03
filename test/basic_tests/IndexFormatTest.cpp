@@ -190,7 +190,7 @@ uint64_t buildMergedReferenceDigest() {
   writer.idFilterOptions = REFERENCE_ID_FILTER;
   SegmentMerger merger(inputs, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
   oneapi::tbb::task_arena serial(1);
-  serial.execute([&] { merger.merge(); });
+  serial.execute([&] { merger.merge({}); });
   std::vector<FileDescriptor> files;
   EXPECT_TRUE(writer.finish(nullptr, &files));
   std::vector<uint64_t> fingerprints;

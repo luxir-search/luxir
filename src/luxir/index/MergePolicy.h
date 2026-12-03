@@ -46,8 +46,8 @@ using MergeSpec = std::vector<uint64_t>;
 
 // Decides which segments of a collection merge. The writer asks after a
 // flush, a merge, force-merge resume, or a change to the published policy
-// selection or node merge factor. It asks again at merge start so newer
-// inputs can take part. It runs the first runnable spec after trimming
+// selection or node merge factor. It evaluates the policy on the serial merge worker
+// using the segments present at selection. It runs the first runnable spec after trimming
 // unknown, empty, merging and duplicate sources and skipping sets left with
 // fewer than two sources. If admission or execution stalls a set, the
 // writer skips it until a source leaves the live set or its deletes change.
