@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <array>
+#include <cstdlib>
 #include <latch>
+#include <numeric>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -12,6 +15,8 @@
 #include "luxir/store/RAMReadSource.h"
 #include "test/ReadSources.h"
 #include "luxir/index/OrdColWriter.h"
+#include "luxir/reader/TermsEnum.h"
+#include "luxir/search/RetrievalBatch.h"
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/Signal.h"
 #include "luxir/server/JsonResponse.h"
@@ -20,6 +25,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/TestReadScope.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -27,8 +33,8 @@ using namespace luxir::test;
 #ifdef __linux__
 template<class Request>
 static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index,
-                        const Request& request, unsigned threads, bool withReclaimer) {
-  constexpr uint64_t chunk = 64 * 1024;
+                        const Request& request, unsigned threads, bool withReclaimer,
+                        uint64_t chunk = 64 * 1024) {
   auto engine = index.engine();
   auto shared = engine && !engine->stats().headroom;
   ReadScope hot(ReadRole::OPERATION, {});
@@ -42,6 +48,7 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
       // Reclaim on an enrolled headroom cache would switch that arm to recording.
       cache::CacheOptions options;
       options.headroom = false;
+      options.chunkBytes = chunk;
       options.reclaimReserveBytes = 0;
       engine = std::make_shared<cache::RangeCache>(options);
     }
@@ -55,6 +62,7 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
   struct alignas(64) Sample {
     PerfCounts::Sample perf;
     bool ok = true;
+    std::chrono::steady_clock::duration elapsed{};
   };
   std::array<Sample, 32> samples{};
   std::atomic<bool> done = false;
@@ -69,18 +77,24 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
     } while (!done.load(std::memory_order_relaxed));
   });
   auto work = (uint64_t)state.max_iterations;
+  auto workerTime = std::chrono::steady_clock::duration::max();
   std::vector<std::thread> workers;
   for (unsigned thread = 0; thread < threads; ++thread) {
     workers.emplace_back([&, thread] {
       PerfCounts counts;
       start.arrive_and_wait();
+      auto started = std::chrono::steady_clock::now();
       bool active = counts.start();
       for (uint64_t i = 0; i < work; ++i) {
-        auto req = request(index.reader());
+        auto req = [&] {
+          if constexpr (requires { request(index.reader(), thread); }) return request(index.reader(), thread);
+          else return request(index.reader());
+        }();
         if (!req->ok()) samples[thread].ok = false;
         benchmark::DoNotOptimize(req->docList());
       }
       if (active) samples[thread].perf = counts.stop();
+      samples[thread].elapsed = std::chrono::steady_clock::now() - started;
     });
   }
   auto begin = std::chrono::steady_clock::now();
@@ -96,6 +110,7 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
       state.SkipWithError(sample.ok ? "hardware counters unavailable" : "threaded request failed");
       return;
     }
+    workerTime = std::min(workerTime, sample.elapsed);
     cycles += sample.perf.cycles * sample.perf.scale();
     instructions += sample.perf.instructions * sample.perf.scale();
     state.counters[std::format("cycles_t{}", t)] = sample.perf.cycles * sample.perf.scale() / work;
@@ -109,6 +124,7 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
   for (auto _ : state) state.SetIterationTime(elapsed / work);
   state.counters["cycles"] = cycles / (work * threads);
   state.counters["instructions"] = instructions / (work * threads);
+  state.counters["min_worker_ms"] = std::chrono::duration<double, std::milli>(workerTime).count();
   state.counters["requests_per_second"] = work * threads / elapsed;
   if (withReclaimer) {
     state.counters["passes"] = engine->stats().passes - passes;
@@ -204,6 +220,10 @@ static void BM_FieldLoad(benchmark::State& state, const std::vector<std::string>
   ASSERT_OK(direct);
   ASSERT_NE(direct->docList("q"), nullptr);
   int64_t fp = fingerprintDocList(*direct->docList("q"));
+#ifdef __linux__
+  PerfCounts counts;
+  bool active = counts.start();
+#endif
   for (auto _ : state) {
     auto req = request(index.reader());
     ASSERT_OK(req);
@@ -214,6 +234,12 @@ static void BM_FieldLoad(benchmark::State& state, const std::vector<std::string>
     ASSERT_EQ(fp, ret);
   }
 
+#ifdef __linux__
+  if (active) {
+    auto sample = counts.stop();
+    if (sample.running) state.counters["instructions/request"] = sample.instructions * sample.scale() / state.iterations();
+  }
+#endif
   if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
   state.counters["fp"] = fp;
   state.counters["reused"] = reuseIndex;
@@ -295,6 +321,25 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
 
+template<class Request>
+static void measurePage(benchmark::State& state, const BenchmarkReadIndex& index, const Request& request) {
+#ifdef __linux__
+  PerfCounts counts;
+  bool active = counts.start();
+#endif
+  for (auto _ : state) {
+    auto req = request(index.reader());
+    benchmark::DoNotOptimize(req->docList());
+  }
+#ifdef __linux__
+  if (active) {
+    auto sample = counts.stop();
+    if (sample.running) state.counters["instructions/request"] = sample.instructions * sample.scale() / state.iterations();
+  }
+#endif
+  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+}
+
 static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false,
                       bool residual = false, bool forcePoints = false,
                       unsigned threads = 0, bool reclaim = false) {
@@ -312,7 +357,7 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
       id += std::format("{:016x}", rng()).substr(0, std::min(left, 16));
     }
     int block = i / blockSize;
-    bool hit = clustered ? block % 10 == 4 && i % blockSize < 10
+    bool hit = clustered ? i >= 40 * blockSize && i < 40 * blockSize + hits
                          : i % blockSize == 0 && block % (100 / hits) == 4 % (100 / hits);
     if (hit) expected.push_back(id);
     docs.push_back(flatdoc("id", id, "body_w", hit ? "needle" : "filler"));
@@ -341,7 +386,7 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   if (suffixBytes == 56) { ASSERT_GT(dictionaryBytes, 128 * 1024u); ASSERT_LE(dictionaryBytes, 256 * 1024u); }
   if (suffixBytes == 96) { ASSERT_GT(dictionaryBytes, 256 * 1024u); }
   state.counters["id_dictionary_bytes"] = dictionaryBytes;
-  state.counters["hit_blocks"] = clustered ? 10 : hits;
+  state.counters["hit_blocks"] = clustered ? (hits + blockSize - 1) / blockSize : hits;
   auto request = [&](const std::shared_ptr<IndexReader>& reader) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = reader;
@@ -365,11 +410,7 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
     return;
   }
 #endif
-  for (auto _ : state) {
-    auto req = request(index.reader());
-    benchmark::DoNotOptimize(req->docList());
-  }
-  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+  measurePage(state, index, request);
 }
 
 static void BM_ScatteredIds(benchmark::State& state) {
@@ -381,10 +422,427 @@ LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_small, 100, 0);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_medium128, 100, 24);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_medium256, 100, 56);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, scattered100_large, 100, 96);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered10_small, 10, 0, true);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered100_small, 100, 0, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered10_large, 10, 96, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IdPage, clustered100_large, 100, 96, true);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct10_large, 10, 96, false, true);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct100_small, 100, 0, false, true);
 LUXIR_BENCHMARK_CAPTURE(BM_IdPage, direct100_large, 100, 96, false, true);
+
+namespace {
+constexpr int idPageHits = 100;
+constexpr int idPageCount = 32;
+constexpr int sparseBandBlocks = 1536;
+
+enum class IdCorpus { SMALL, LARGE, MID, SPARSE };
+
+struct IdPageHit {
+  int ordinal;
+  std::string id;
+};
+
+using IdPages = std::array<std::vector<IdPageHit>, idPageCount>;
+
+IdPages buildShuffledIds(CollectionHelper& helper, IdCorpus corpus) {
+  bool sparse = corpus == IdCorpus::SPARSE;
+  constexpr int blockSize = Postings::TERMS_BLOCK_SIZE;
+  int count = sparse ? idPageHits * sparseBandBlocks * blockSize
+                     : corpus == IdCorpus::MID ? 16'384 : idPageCount * idPageHits;
+  std::vector<int> ordinals(count);
+  std::iota(ordinals.begin(), ordinals.end(), 0);
+  SplitMix64 rng(42);
+  for (int i = count - 1; i > 0; --i) std::swap(ordinals[i], ordinals[rng.rint(i + 1)]);
+
+  IdPages pages;
+  std::array<std::string, idPageCount> queries;
+  for (int i = 0; i < idPageCount; ++i) queries[i] = std::format("page{}", i);
+  constexpr size_t batchSize = 16'384;
+  std::vector<Doc> docs;
+  docs.reserve(std::min((size_t)count, batchSize));
+  int doc = 0;
+  for (int shuffled : ordinals) {
+    // The whole-dictionary control retains the original lexicographic layout.
+    int ordinal = corpus == IdCorpus::SMALL ? doc : shuffled;
+    auto id = std::format("id-{:0{}}", ordinal, sparse ? 7 : 5);
+    if (corpus == IdCorpus::LARGE || corpus == IdCorpus::MID) {
+      for (int j = 0; j < 6; ++j) std::format_to(std::back_inserter(id), "{:016x}", rng());
+    } else if (sparse) {
+      std::format_to(std::back_inserter(id), "{:08x}", (uint32_t)rng());
+    }
+    int page = (corpus == IdCorpus::SMALL ? shuffled : doc) % idPageCount;
+    if (corpus == IdCorpus::MID && doc >= idPageHits * idPageCount) page = idPageCount;
+    ++doc;
+    if (sparse) {
+      // Each page takes a different block in each band of the packed offset table.
+      int inBand = (ordinal / blockSize) % sparseBandBlocks - 512;
+      page = ordinal % blockSize == 0 && inBand >= 0 && inBand % 16 == 0 ? inBand / 16 : idPageCount;
+    }
+    if (page < idPageCount) {
+      pages[page].push_back({ordinal, id});
+      docs.push_back(flatdoc("id", std::move(id), "body_w", queries[page]));
+    } else {
+      docs.push_back(flatdoc("id", std::move(id)));
+    }
+    if (docs.size() == batchSize) {
+      if (!helper.indexAll(docs).success) throw std::runtime_error("indexing shuffled ID batch failed");
+      docs.clear();
+    }
+  }
+  if (!docs.empty() && !helper.indexAll(docs).success) throw std::runtime_error("indexing shuffled ID tail failed");
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  if (!helper.submit(merge).success) throw std::runtime_error("committing shuffled ID fixture failed");
+  return pages;
+}
+
+const IdPages& largeIdFixture(CollectionHelper& helper, IdCorpus corpus) {
+  // The node owns the index. Only expected pages survive between cells here.
+  if (corpus == IdCorpus::SPARSE) {
+    static const IdPages sparse = [&] {
+      helper.clear();
+      return buildShuffledIds(helper, corpus);
+    }();
+    return sparse;
+  }
+  static const IdPages mid = [&] {
+    helper.clear();
+    return buildShuffledIds(helper, corpus);
+  }();
+  return mid;
+}
+
+void BM_ShuffledIds(benchmark::State& state, IdCorpus corpus, int hits, unsigned threads = 0,
+                    bool ownPage = false, bool reclaim = false, bool project = true) {
+  bool sparse = corpus == IdCorpus::SPARSE;
+  bool mid = corpus == IdCorpus::MID;
+  CollectionHelper helper(sparse ? "retrieval_sparse_ids" : mid ? "retrieval_mid_ids" : "retrieval_shuffled_ids");
+  IdPages smallPages;
+  const IdPages* pages = nullptr;
+  if (sparse || mid) {
+    pages = &largeIdFixture(helper, corpus);
+  } else {
+    helper.clear();
+    smallPages = buildShuffledIds(helper, corpus);
+    pages = &smallPages;
+  }
+  auto writer = helper.getIndexWriter();
+  auto direct = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, direct->segments().size());
+  auto& postings = direct->segments().front().postingsReader();
+  const auto& field = *postings.fieldInfo("id");
+  auto dictionary = field.terms()->dictionaryBlocks();
+  auto offsets = field.termBlockOffsets();
+  state.counters["dictionary_bytes"] = dictionary.bytes;
+  state.counters["offset_table_bytes"] = offsets.bytes;
+  ASSERT_EQ(corpus == IdCorpus::SMALL, dictionary.bytes + offsets.bytes <= 64 * 1024);
+  if (mid) {
+    ASSERT_GT(dictionary.bytes, 1024 * 1024u);
+    ASSERT_LE(dictionary.bytes + offsets.bytes, 4 * 1024 * 1024u);
+  }
+  uint64_t chunk = sparse ? 4096 : 64 * 1024;
+  BenchmarkReadIndex index(*writer, benchmarkReadMode(), chunk);
+  std::array<std::string, idPageCount> queries;
+  auto request = [&](const std::shared_ptr<IndexReader>& reader, unsigned page) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery("body_w", queries[page]).fields({project ? "id" : "_score_"})
+        .limit(hits).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  MemPool pool;
+  TermsEnum terms(pool, postings, field);
+  auto addChunks = [&](std::set<uint64_t>& chunks, field_parts::Slice slice) {
+    auto extent = postings.core().part(slice, PartKind::CONTROL).whole().extent();
+    if (!extent.length()) return;
+    auto limit = (extent.offset() + extent.protectedLength() - 1) / chunk;
+    for (uint64_t c = extent.offset() / chunk; c <= limit; ++c) chunks.insert(c);
+  };
+  std::set<int> allBlocks;
+  std::set<std::set<int>> pageBlocks;
+  unsigned nPages = ownPage ? threads : 1;
+  size_t minPayload = SIZE_MAX, minOffsets = SIZE_MAX, minBlocks = SIZE_MAX;
+  for (unsigned page = 0; page < nPages; ++page) {
+    queries[page] = std::format("page{}", page);
+    const auto& expected = (*pages)[page];
+    ASSERT_EQ((size_t)idPageHits, expected.size());
+    for (const auto& reader : {direct, index.reader()}) {
+      auto check = request(reader, page);
+      ASSERT_OK(check);
+      ASSERT_EQ(hits, check->docList()->row_count);
+      if (project) {
+        auto ids = std::get<api::ColStr>(check->docList()->columns.at("id").kind).v;
+        ASSERT_TRUE(std::ranges::equal(expected | std::views::take(hits) | std::views::transform(&IdPageHit::id), ids));
+      }
+    }
+    std::set<int> blocks;
+    std::set<uint64_t> payloadChunks, offsetChunks;
+    for (const auto& hit : expected | std::views::take(hits)) {
+      int block = terms.blockForOrd(hit.ordinal).ordinal;
+      blocks.insert(block);
+      addChunks(payloadChunks, terms.blockPart(block).slice);
+      auto [start, bytes] = terms.offsetWindow(block, terms.offsetBit(block));
+      addChunks(offsetChunks, offsets.subSlice(start, bytes));
+    }
+    if (sparse) {
+      ASSERT_EQ((size_t)hits, blocks.size());
+      ASSERT_GE(payloadChunks.size(), (size_t)hits);
+      ASSERT_GE(offsetChunks.size(), (size_t)hits);
+    } else if (corpus == IdCorpus::LARGE) {
+      ASSERT_GE(payloadChunks.size(), hits == 10 ? 4u : 5u);
+    } else if (mid) {
+      ASSERT_GE(payloadChunks.size(), hits == 10 ? 5u : 16u);
+    }
+    allBlocks.insert(blocks.begin(), blocks.end());
+    ASSERT_TRUE(pageBlocks.insert(blocks).second);
+    minPayload = std::min(minPayload, payloadChunks.size());
+    minOffsets = std::min(minOffsets, offsetChunks.size());
+    minBlocks = std::min(minBlocks, blocks.size());
+  }
+  state.counters["payload_chunks"] = minPayload;
+  state.counters["offset_chunks"] = minOffsets;
+  state.counters["hit_blocks"] = minBlocks;
+  state.counters["all_worker_blocks"] = allBlocks.size();
+  if (sparse) { ASSERT_EQ((size_t)hits * nPages, allBlocks.size()); }
+#ifdef __linux__
+  if (threads) {
+    runThreaded(state, index, [&](const auto& reader, unsigned thread) {
+      return request(reader, ownPage ? thread : 0);
+    }, threads, reclaim, chunk);
+    return;
+  }
+#endif
+  measurePage(state, index, [&](const auto& reader) { return request(reader, 0); });
+}
+} // namespace
+
+LUXIR_BENCHMARK_CAPTURE(BM_ShuffledIds, large10, IdCorpus::LARGE, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_ShuffledIds, large100, IdCorpus::LARGE, 100);
+TUNING_BENCHMARK_CAPTURE(BM_ShuffledIds, sparse10, IdCorpus::SPARSE, 10)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_ShuffledIds, sparse100, IdCorpus::SPARSE, 100)->UseRealTime();
+
+TUNING_BENCHMARK_CAPTURE(BM_ShuffledIds, mid10, IdCorpus::MID, 10)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_ShuffledIds, mid100, IdCorpus::MID, 100)->UseRealTime();
+
+static void BM_ShuffledIdScore(benchmark::State& state, IdCorpus corpus, int hits) {
+  BM_ShuffledIds(state, corpus, hits, 0, false, false, false);
+}
+#define ID_SCORE_CELL(name, corpus, hits) \
+  BENCHMARK_CAPTURE(BM_ShuffledIdScore, name, IdCorpus::corpus, hits) \
+      ->Name("Tuning/BM_ShuffledIds/" #name "_score")->UseRealTime()
+ID_SCORE_CELL(large10, LARGE, 10);
+ID_SCORE_CELL(large100, LARGE, 100);
+ID_SCORE_CELL(mid10, MID, 10);
+ID_SCORE_CELL(mid100, MID, 100);
+ID_SCORE_CELL(sparse10, SPARSE, 10);
+ID_SCORE_CELL(sparse100, SPARSE, 100);
+#undef ID_SCORE_CELL
+
+#ifdef __linux__
+namespace {
+enum class CursorTrace { COVER, HELD, FRESH, REWIND, FRESH_PAIR, SLACK, MISSING_NEIGHBOUR };
+
+template<bool PackedPair>
+[[gnu::noinline]] void bindDirectCursorBlock(TermsEnum& cursor, ReadView blocks, const char* offsets, int ordinal) {
+  auto block = cursor.blockForOrd(ordinal);
+  uint64_t firstBit = cursor.offsetBit(block.ordinal);
+  if constexpr (PackedPair) {
+    auto [start, bytes] = cursor.offsetWindow(block.ordinal, firstBit);
+    assert(bytes);
+    (void)bytes;
+    offsets += start;
+    firstBit &= 7;
+  }
+  auto [start, bytes] = cursor.blockExtent(block.ordinal, offsets, firstBit);
+  cursor.bindBlock(block, blocks.subspan(start, bytes));
+  cursor.advanceOrdInBlock(ordinal);
+}
+
+void BM_DictionaryCursorTrace(benchmark::State& state, CursorTrace shape) {
+  bool cover = shape == CursorTrace::COVER;
+  bool freshPair = shape == CursorTrace::FRESH_PAIR;
+  bool missing = shape == CursorTrace::MISSING_NEIGHBOUR;
+  bool crossing = shape == CursorTrace::SLACK || missing;
+  bool largeTable = freshPair || crossing;
+  CollectionHelper helper(cover ? "retrieval_cursor_cover" : largeTable ? "retrieval_sparse_ids" : "retrieval_mid_ids");
+  const IdPages* pages = nullptr;
+  if (cover) {
+    helper.clear();
+    buildShuffledIds(helper, IdCorpus::LARGE);
+  } else {
+    pages = &largeIdFixture(helper, largeTable ? IdCorpus::SPARSE : IdCorpus::MID);
+  }
+  auto writer = helper.getIndexWriter();
+  auto direct = writer->snapshots.readers.getReader();
+  auto& oracle = direct->segments().front().postingsReader();
+  const auto& field = *oracle.fieldInfo("id");
+  auto blocks = field.terms()->dictionaryBlocks();
+  auto offsets = field.termBlockOffsets();
+  ASSERT_EQ(largeTable, offsets.bytes > 8192u);
+  uint64_t chunk = largeTable ? 4096 : 64 * 1024;
+  constexpr int termsPerBlock = Postings::TERMS_BLOCK_SIZE;
+  MemPool pool;
+  TermsEnum geometry(pool, oracle, field);
+  std::map<uint64_t, std::vector<int>> groups;
+  int slackBlock = -1;
+  uint64_t slackChunk = 0;
+  if (!freshPair) {
+    for (int block = 0; block < field.termBlockCount() - 1; ++block) {
+      auto slice = geometry.blockPart(block).slice;
+      uint64_t first = slice.location.offset() / chunk;
+      uint64_t last = (slice.end().offset() + kReadViewSlack - 1) / chunk;
+      if (first == last) {
+        groups[first].push_back(block * termsPerBlock);
+      } else if (crossing && first >= blocks.location.offset() / chunk + 4 &&
+                 first + 1 == last && slice.end().offset() <= last * chunk &&
+                 groups.contains(first) && groups.at(first).size() >= 2 &&
+                 (last + 1) * chunk < offsets.location.offset()) {
+        slackBlock = block * termsPerBlock;
+        slackChunk = first;
+        break;
+      }
+    }
+  }
+  if (!largeTable) { ASSERT_GE(groups.size(), 3u); }
+  std::vector<int> trace;
+  if (freshPair) {
+    std::set<uint64_t> payloadChunks, pairChunks;
+    for (const auto& hit : pages->front() | std::views::take(6)) {
+      auto block = geometry.blockForOrd(hit.ordinal).ordinal;
+      auto [start, bytes] = geometry.offsetWindow(block, geometry.offsetBit(block));
+      ASSERT_GT(bytes, 0u);
+      pairChunks.insert((offsets.location.offset() + start) / chunk);
+      payloadChunks.insert(geometry.blockPart(block).slice.location.offset() / chunk);
+      trace.push_back(hit.ordinal);
+    }
+    ASSERT_EQ(trace.size(), pairChunks.size());
+    ASSERT_EQ(trace.size(), payloadChunks.size());
+  } else if (crossing) {
+    ASSERT_GE(slackBlock, 0);
+    trace = {groups.at(slackChunk).front(), slackBlock};
+    if (missing) {
+      trace.push_back(groups.at(slackChunk)[1]);
+      trace.push_back(slackBlock);
+    }
+  } else if (shape == CursorTrace::HELD) {
+    auto it = std::ranges::find_if(groups, [](const auto& group) { return group.second.size() >= 4; });
+    ASSERT_NE(it, groups.end());
+    trace.assign(it->second.begin(), it->second.begin() + 4);
+  } else if (shape == CursorTrace::REWIND) {
+    int a = groups.begin()->second.front();
+    int b = std::next(groups.begin())->second.front();
+    trace = {a + 5, a + 2, a + 2, b + 4, a + 1};
+  } else {
+    for (const auto& [_, ords] : groups) {
+      trace.push_back(ords.front());
+      if (trace.size() == 6) break;
+    }
+  }
+
+  auto count = [&](auto&& seek) {
+    for (int ordinal : trace) (void)seek(ordinal); // Establish the cursor before counting.
+    PerfCounts perf;
+    bool active = perf.start();
+    for (auto _ : state) {
+      for (int ordinal : trace) {
+        auto term = seek(ordinal);
+        benchmark::DoNotOptimize(term);
+      }
+    }
+    auto sample = active ? perf.stop() : PerfCounts::Sample{};
+    if (!sample.running) {
+      state.SkipWithError("hardware counters unavailable");
+      return;
+    }
+    double steps = state.iterations() * trace.size();
+    state.counters["instructions/step"] = sample.instructions * sample.scale() / steps;
+    state.counters["cycles/step"] = sample.cycles * sample.scale() / steps;
+    state.counters["steps/trace"] = trace.size();
+  };
+
+  if (missing && benchmarkReadMode().starts_with("cache-")) {
+    const char* mode = std::getenv("LUXIR_BENCH_HEADROOM");
+    cache::CacheOptions options;
+    options.chunkBytes = chunk;
+    options.capacityBytes = 64ULL << 20;
+    options.reclaimReserveBytes = 0;
+    options.headroom = !mode || std::string_view(mode) != "0";
+    auto memory = std::make_shared<StorageMemory>();
+    auto storage = std::make_shared<CacheStorage>(options, memory);
+    auto snapshot = *writer->snapshots.snapshot();
+    snapshot.openCores.clear();
+    auto source = std::shared_ptr<Directory>(writer, &writer->dir);
+    CacheDirectory dir(source, storage, memory->child("cursor-miss")->child(snapshot.id.incarnation));
+    auto reader = std::make_shared<IndexReader>(dir, snapshot);
+    auto& postings = reader->segments().front().postingsReader();
+    {
+      TestReadScope warm;
+      seg_location location(blocks.location.filenum(), slackChunk * chunk);
+      postings.core().slice({location, chunk - kReadViewSlack}, PartKind::CONTROL);
+      postings.core().slice(offsets, PartKind::TERM_OFFSETS);
+    }
+    auto reads = storage->engine()->stats().fetches;
+    auto request = localReq(helper.getSearchEngine());
+    request->reader = reader;
+    RetrievalBatch batch(*request);
+    RetrievalBatch::Dictionary cursor(batch, pool, postings, *postings.fieldInfo("id"), 1);
+    ASSERT_TRUE(cursor.seekOrd(trace.front()));
+    ASSERT_FALSE(cursor.seekOrd(trace[1]));
+    ASSERT_TRUE(cursor.seekOrd(trace.front()));
+    count([&](int ordinal) {
+      return cursor.seekOrd(ordinal) ? cursor.term() : std::string_view();
+    });
+    batch.finish(cursor);
+    ASSERT_EQ(reads, storage->engine()->stats().fetches);
+    return;
+  }
+
+  BenchmarkReadIndex index(*writer, benchmarkReadMode(), chunk);
+  auto& reader = index.reader()->segments().front().postingsReader();
+  const auto& record = *reader.fieldInfo("id");
+  if (index.engine()) {
+    auto request = localReq(helper.getSearchEngine());
+    request->reader = index.reader();
+    RetrievalBatch batch(*request);
+    RetrievalBatch::Dictionary cursor(batch, pool, reader, record, 100);
+    for (int ordinal : trace) {
+      geometry.seekOrd(ordinal);
+      ASSERT_TRUE(cursor.seekOrd(ordinal));
+      ASSERT_EQ((std::string_view)geometry.term(), cursor.term());
+    }
+    count([&](int ordinal) {
+      if (!cursor.seekOrd(ordinal)) throw std::runtime_error("resident dictionary trace declined");
+      return cursor.term();
+    });
+    batch.finish(cursor);
+  } else {
+    TermsEnum cursor(pool, reader, record, TermsEnum::Exact());
+    ReadView payload = reader.core().slice(blocks, PartKind::TERM_BLOCKS);
+    ReadView routing = reader.core().slice(offsets, PartKind::TERM_OFFSETS);
+    auto runDirect = [&]<bool PackedPair> {
+      count([&](int ordinal) {
+        if (!cursor.seekOrdInBoundBlock(ordinal)) {
+          bindDirectCursorBlock<PackedPair>(cursor, payload, routing.data(), ordinal);
+        }
+        return (std::string_view)cursor.term();
+      });
+    };
+    if (largeTable) runDirect.template operator()<true>();
+    else runDirect.template operator()<false>();
+  }
+  if (!index.stayedWarm()) state.SkipWithError("source read from a hot dictionary trace");
+}
+} // namespace
+
+TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, cover, CursorTrace::COVER)->Iterations(200'000);
+TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, held, CursorTrace::HELD)->Iterations(200'000);
+TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, fresh, CursorTrace::FRESH)->Iterations(200'000);
+TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, rewind, CursorTrace::REWIND)->Iterations(200'000);
+TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, fresh_pair, CursorTrace::FRESH_PAIR)->Iterations(200'000);
+TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, slack, CursorTrace::SLACK)->Iterations(200'000);
+TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, missing_neighbour, CursorTrace::MISSING_NEIGHBOUR)->Iterations(200'000);
+#endif
 
 static void BM_OrdinalPoints(benchmark::State& state, bool direct, bool force) {
   BM_IdPage(state, 100, 0, false, direct, !direct, force);
@@ -610,11 +1068,7 @@ static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
     return;
   }
 #endif
-  for (auto _ : state) {
-    auto req = request(index.reader());
-    benchmark::DoNotOptimize(req->docList());
-  }
-  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+  measurePage(state, index, request);
 }
 
 LUXIR_BENCHMARK_CAPTURE(BM_StoredPage, clustered1, 1, false);
@@ -635,7 +1089,7 @@ static void BM_ThreadedRetrieval(benchmark::State& state, const char* cell, bool
 }
 #define THREADED_CELL(name, cell, reclaim) \
   TUNING_BENCHMARK_CAPTURE(BM_ThreadedRetrieval, name, cell, reclaim) \
-      ->Arg(1)->Arg(8)->Arg(32)->Iterations(1000)->UseManualTime()
+      ->Arg(1)->Arg(8)->Arg(32)->Iterations(30'000)->UseManualTime()
 THREADED_CELL(scattered1, "scattered1", false);
 THREADED_CELL(two_fields, "two_fields", false);
 THREADED_CELL(ids, "ids", false);
@@ -643,6 +1097,24 @@ THREADED_CELL(scattered1_reclaim, "scattered1", true);
 THREADED_CELL(two_fields_reclaim, "two_fields", true);
 THREADED_CELL(ids_reclaim, "ids", true);
 #undef THREADED_CELL
+
+const bool threadedIdsRegistered = [] {
+  const std::pair<const char*, IdCorpus> corpora[] = {
+      {"small", IdCorpus::SMALL}, {"large", IdCorpus::LARGE},
+      {"mid", IdCorpus::MID}, {"sparse", IdCorpus::SPARSE}};
+  for (auto [label, corpus] : corpora) {
+    for (bool own : {false, true}) {
+      for (bool reclaim : {false, true}) {
+        auto name = std::format("Tuning/BM_ThreadedRetrieval/ids_{}_{}{}", label, own ? "own" : "same",
+                                reclaim ? "_reclaim" : "");
+        benchmark::RegisterBenchmark(name, [corpus, own, reclaim](benchmark::State& state) {
+          BM_ShuffledIds(state, corpus, idPageHits, (unsigned)state.range(0), own, reclaim);
+        })->Arg(1)->Arg(8)->Arg(32)->Iterations(30'000)->UseManualTime();
+      }
+    }
+  }
+  return true;
+}();
 #endif
 
 // JSON render corpus: its own tiny collection (one full response batch) so
