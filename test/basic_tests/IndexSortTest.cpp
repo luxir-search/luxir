@@ -32,6 +32,7 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/source/SourceMap.h"
+#include "luxir/store/SourceFiles.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
@@ -2795,30 +2796,238 @@ TEST_F(IndexSortTest, reopenedWriterWaitsTheIdleTimeBeforeASortPass) {
   setSchema(*helper, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
   ASSERT_TRUE(helper->indexAll({flatdoc("id", "a", "ts_i", (int64_t)2), flatdoc("id", "b", "ts_i", (int64_t)1)},
                                UpdateMessage::COMMIT, true).success);
-  std::atomic<int> passes = 0;
-  Signal::listen("sortPass", [&](void*, void*, void*) -> void* {
-    passes++;
+  auto original = readDurableIndexInfo(helper->getIndexWriter()->dir)->segments.front().seg_id;
+  SignalGate publication("submitMergePublication", 0);
+  IndexWriter::sortPassIdleMs = 40;
+  auto opened = DeadlineScheduler::Clock::now();
+  restart.reopen();
+  ASSERT_TRUE(publication.wait());
+  EXPECT_GE(DeadlineScheduler::Clock::now() - opened, std::chrono::milliseconds(40));
+  auto writer = helper->getIndexWriter();
+  writer->testDrain();
+  auto manifest = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(1u, manifest->segments.size());
+  EXPECT_NE(original, manifest->segments.front().seg_id);
+  ASSERT_EQ(1u, manifest->segments.front().index_sort.size());
+  expectSortedSegments(*helper, "ts_i");
+}
+
+TEST_F(IndexSortTest, sortOnlySetPublishesLayoutWithAnUnflushedInverter) {
+  auto h = collection("sort_enable_buffered", "");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","two","ts_i",2), flatdoc("id","one","ts_i",1)}, UpdateMessage::COMMIT).success);
+  auto w = h->getIndexWriter();
+  auto old = readDurableIndexInfo(w->dir)->segments.front().seg_id;
+  ASSERT_TRUE(h->index(flatdoc("id","buffered","ts_i",0)).success);
+  // Lose the first layout submission. No request follows SET to rescue it.
+  std::atomic<int> submissions = 0;
+  Signal::listen("submitMergePublication", [&](void* writer, void*, void*) -> void* {
+    if (writer == w.get() && ++submissions == 1) throw std::runtime_error("one layout submission refused");
     return nullptr;
   });
-  auto unlisten = scope_guard([] { Signal::unlisten("sortPass"); });
-
-  IndexWriter::sortPassIdleMs = 60000;
-  restart.reopen();
-  auto& reopened = *helper->getIndexWriter();
-  reopened.setMergeFactor(999);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-  EXPECT_EQ(0, passes.load());
-
-  // The same request once the idle time has passed sorts the segment.
+  auto cleanup = scope_guard([] { Signal::unlisten("submitMergePublication"); });
+  SignalGate durable("manifestDurable", 0, 0, w.get());
   IndexWriter::sortPassIdleMs = 0;
-  reopened.setMergeFactor(998);
-  auto sorted = [&] {
-    auto stats = reopened.stats(true, false);
-    return stats.segmentStats.size() == 1 && stats.segmentStats[0].indexSort == "ts_i";
-  };
-  for (int i = 0; i < 400 && !sorted(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  EXPECT_TRUE(sorted());
-  EXPECT_EQ(1, passes.load());
+  auto response = httpRequest(server->getPort(), http::verb::post, "/collections/sort_enable_buffered/_schema",
+                              R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  ASSERT_EQ(200, response.result_int()) << response.body();
+  ASSERT_TRUE(durable.wait(2)); // schema publication and the successful layout retry
+  w->testDrain();
+  EXPECT_EQ(2, submissions);
+  auto manifest = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(1u, manifest->segments.size());
+  EXPECT_NE(old, manifest->segments.front().seg_id);
+  EXPECT_EQ(2, manifest->segments.front().max_doc);
+  ASSERT_EQ(1u, manifest->segments.front().index_sort.size());
+  EXPECT_EQ("ts_i", manifest->segments.front().index_sort.front().field);
+  EXPECT_EQ((IdValues{{"one",1},{"two",2}}), idValues("sort_enable_buffered","ts_i"));
+  expectSortedSegments(*h, "ts_i");
+}
+
+TEST_F(IndexSortTest, idleManifestSyncsRelocatedOriginals) {
+  RestartCollection restart;
+  auto& h = *restart.helper;
+  setSchema(h, R"({"stored_resources":{"_source_":{"min_file_bytes":1000000}}})");
+  ASSERT_TRUE(h.indexAll({flatdoc("id","b","ts_i",2),flatdoc("id","a","ts_i",1)}, UpdateMessage::COMMIT).success);
+  auto w = h.getIndexWriter();
+  auto original = w->segInfos.begin()->second->sharedFiles.at(0).name;
+  std::vector<std::string> events;
+  std::mutex mutex;
+  Signal::listen("fsSynced", [&](void*, void* name, void*) -> void* {
+    if (name) {
+      std::lock_guard lock(mutex);
+      events.push_back(*(const std::string*)name);
+    }
+    return nullptr;
+  });
+  Signal::listen("manifestDurable", [&](void* writer, void*, void*) -> void* {
+    if (writer == w.get()) {
+      std::lock_guard lock(mutex);
+      events.emplace_back("manifest");
+    }
+    return nullptr;
+  });
+  auto stop = scope_guard([] { Signal::unlisten("fsSynced"); Signal::unlisten("manifestDurable"); });
+  IndexWriter::sortPassIdleMs = 0;
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  w->testDrain();
+  auto info = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(1u, info->segments.size());
+  auto& files = info->segments.front().files;
+  auto relocated = std::ranges::find_if(files, [](const auto& f) { return isSourceDataFile(f.name); });
+  ASSERT_NE(files.end(), relocated);
+  ASSERT_NE(original, relocated->name);
+  std::lock_guard lock(mutex);
+  auto synced = std::ranges::find(events, relocated->name);
+  ASSERT_NE(events.end(), synced);
+  EXPECT_NE(events.end(), std::find(synced + 1, events.end(), "manifest"));
+}
+
+TEST_F(IndexSortTest, queuedIdlePublicationFollowsBothSwaps) {
+  RestartCollection restart;
+  auto& h = *restart.helper;
+  ASSERT_TRUE(h.indexAll({flatdoc("id","b","ts_i",2),flatdoc("id","a","ts_i",1)}, UpdateMessage::COMMIT).success);
+  auto w = h.getIndexWriter();
+  auto before = readDurableIndexInfo(w->dir);
+  w->perInverterRamBytes = 1;
+  SignalGate pass("deletePassStart", 1, 1, w.get()), queued("submitMergePublication", 0, 0, w.get()), swaps("mergeSwap");
+  ASSERT_TRUE(h.deleteById("absent", UpdateMessage::NO_COMMIT).success);
+  ASSERT_TRUE(pass.wait());
+  IndexWriter::sortPassIdleMs = 0;
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+  ASSERT_TRUE(queued.wait());
+  setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i","order":"desc"}]}})");
+  ASSERT_TRUE(swaps.wait(2));
+  pass.open();
+  w->testDrain();
+  auto info = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(1u, info->segments.size());
+  EXPECT_EQ(swaps.calls().back()[0], info->segments.front().seg_id);
+  EXPECT_EQ(before->update_version, info->update_version);
+  ASSERT_EQ(1u, info->segments.front().index_sort.size());
+  EXPECT_EQ((uint32_t)api::SchemaDef::IndexSort::Order::DESC, info->segments.front().index_sort[0].order);
+}
+
+TEST_F(IndexSortTest, ordinaryAndIdleSwapsBothReachTheManifest) {
+  for (bool failSync : {false, true}) {
+    SCOPED_TRACE(failSync);
+    IndexWriter::sortPassIdleMs = -1;
+    RestartCollection fs;
+    auto& h = *fs.helper;
+    for (int count : {2,2,8}) {
+      CollectionHelper::UpdateBuilder batch;
+      auto prefix = std::to_string(h.durableSegmentCount());
+      for (int i = count; i > 0; --i) batch.add(flatdoc("id",prefix+"_"+std::to_string(i),"ts_i",i));
+      ASSERT_TRUE(h.submit(batch.commit(true)).success);
+    }
+    auto w = h.getIndexWriter();
+    setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    w->testDrain();
+    SignalGate swaps("mergeSwap"), durable("manifestDurable", 0, 0, w.get());
+    auto hook = failSync ? "fsSynced" : "submitMergePublication";
+    std::atomic<bool> failed = false;
+    Signal::listen(hook, [&](void* subject, void* file, void*) -> void* {
+      if ((failSync ? file != nullptr : subject == w.get()) && swaps.calls().size() == 2 && !failed.exchange(true))
+        throw std::runtime_error("injected mixed publication failure");
+      return nullptr;
+    });
+    auto stop = scope_guard([&] { Signal::unlisten(hook); });
+    IndexWriter::sortPassIdleMs = 0;
+    w->setMergeFactor(2);
+    ASSERT_TRUE(durable.wait());
+    w->testDrain();
+    auto info = readDurableIndexInfo(w->dir);
+    ASSERT_TRUE(failed);
+    ASSERT_EQ(2u, swaps.calls().size());
+    ASSERT_EQ(2u, info->segments.size());
+    EXPECT_EQ(swaps.calls()[0][0], info->segments[0].seg_id);
+    EXPECT_EQ(swaps.calls()[1][0], info->segments[1].seg_id);
+    EXPECT_EQ(4, info->segments[0].live_docs);
+    EXPECT_EQ(8, info->segments[1].live_docs);
+  }
+}
+
+TEST_F(IndexSortTest, idleReplacementPreservesTheCommittedDataCut) {
+  for (auto pending : std::array<std::string_view,3>{"flush", "delete", "installed"}) {
+    SCOPED_TRACE(pending);
+    IndexWriter::sortPassIdleMs = -1;
+    RestartCollection restart;
+    auto& h = *restart.helper;
+    ASSERT_TRUE(h.indexAll({flatdoc("id","two","ts_i",2), flatdoc("id","one","ts_i",1),
+                            flatdoc("id","three","ts_i",3)}, UpdateMessage::COMMIT).success);
+    auto w = h.getIndexWriter();
+    auto before = readDurableIndexInfo(w->dir);
+    auto oldReader = w->snapshots.readers.getReader();
+    w->perInverterMaxDocs = 1;
+    w->perInverterRamBytes = 1;
+    Signal::listen("rejectDeletePassSubmission", [&](void* writer, void*, void*) -> void* {
+      return writer == w.get() && pending == "delete" ? writer : nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("rejectDeletePassSubmission"); });
+    if (pending == "flush") {
+      ASSERT_TRUE(h.index(flatdoc("id","future","ts_i",4)).success);
+    } else {
+      ASSERT_TRUE(h.deleteById("three", UpdateMessage::NO_COMMIT).success);
+    }
+    w->testDrain();
+    auto id = before->segments.front().seg_id;
+    ASSERT_EQ(pending == "installed" ? 1u : 0u, w->segInfos.at(id)->liveGen);
+    if (pending == "flush") { ASSERT_EQ(2u, w->segInfos.size()); }
+    if (pending == "delete") { ASSERT_FALSE(w->pendingDeletes.empty()); }
+    SignalGate publication("submitMergePublication", 0, 0, w.get());
+    IndexWriter::sortPassIdleMs = 0;
+    setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
+    ASSERT_TRUE(publication.wait());
+    w->testDrain();
+    auto verifyReader = [&](IndexReader& reader, bool replaced) {
+      TestReadScope scope;
+      ASSERT_EQ(1u, reader.segments().size());
+      auto& segment = reader.segments().front();
+      auto& pr = segment.postingsReader();
+      MemPool pool;
+      TermsEnum terms(pool, pr, *pr.fieldInfo("id"));
+      std::array<std::string, 3> rows;
+      while (terms.nextTerm()) {
+        auto doc = DocsOnlyEnum(terms).nextDoc();
+        ASSERT_LT((unsigned)doc, rows.size());
+        rows[doc] = (std::string_view)terms.term();
+      }
+      EXPECT_EQ(3, segment.numLive());
+      EXPECT_EQ((replaced ? std::array<std::string,3>{"one","two","three"}
+                          : std::array<std::string,3>{"two","one","three"}), rows);
+    };
+    auto verify = [&](IndexWriter& writer) {
+      auto manifest = readDurableIndexInfo(writer.dir);
+      EXPECT_EQ(before->update_version, manifest->update_version);
+      ASSERT_EQ(1u, manifest->segments.size());
+      EXPECT_EQ(3, manifest->segments.front().live_docs);
+      EXPECT_EQ(pending == "installed", id == manifest->segments.front().seg_id);
+      verifyReader(*writer.snapshots.readers.getReader(), pending != "installed");
+    };
+    verify(*w);
+    verifyReader(*oldReader, false);
+    EXPECT_NE(nullptr, oldReader->findSegment(id));
+    oldReader.reset();
+    IndexWriter::sortPassIdleMs = -1;
+    w.reset();
+    restart.reopen();
+    verify(*restart.helper->getIndexWriter());
+  }
+}
+
+TEST_F(IndexSortTest, deleteOfTheLastFamilyWakesIdleSorting) {
+  auto h = collection("idle_last_family", R"("index_sort":{"keys":[{"field":"ts_i"}]})");
+  CollectionHelper::UpdateBuilder input;
+  nested_test::add(input, R"({"id":"owner","parts_nested":[{"tag_s":"x"}]})");
+  input.add(flatdoc("id","two","ts_i",2)).add(flatdoc("id","one","ts_i",1));
+  ASSERT_TRUE(h->submit(input.commit(true)).success);
+  auto w = h->getIndexWriter();
+  SignalGate layout("submitMergePublication", 0, 0, w.get());
+  IndexWriter::sortPassIdleMs = 0;
+  ASSERT_TRUE(h->deleteById("owner", UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(layout.wait());
+  w->testDrain();
+  expectSortedSegments(*h, "ts_i");
+  EXPECT_EQ((IdValues{{"one",1},{"two",2}}), idValues("idle_last_family","ts_i"));
 }
 
 // Double keys order by the column's own encoding: -0.0 before 0.0, NaN past

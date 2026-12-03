@@ -1106,26 +1106,52 @@ a template instance, with an optional `order` and `missing`:
 - Each merge keeps equal-key documents in its inputs' concatenation order:
   increasing source segment ID, then document ID within that source. A later
   merge uses the IDs of its own input segments.
-- A schema with nested fields cannot have an index sort.
+- The keys must belong to the root row space. A concrete nested field
+  declaration precludes index sorting. A nested template can coexist with
+  the setting. A merge keeps the existing family order while child rows
+  survive.
 
 ### When segments are sorted
 
-- A merge writes its output sorted: postings, columns, stored fields, norms
-  and points all follow the new document ids. The merge can concatenate
+- A merge orders the attainable leading keys. Postings, columns, stored
+  fields, norms and points all follow the new document ids. The merge can concatenate
   ordered runs with disjoint key ranges. Overlapping sorted runs interleave.
 - A flushed segment keeps arrival order. It is recorded as sorted when that
   order satisfies a leading prefix of the keys. Checking reads the finished
   key columns.
-- Other flushed segments wait for the merge that takes them. When ingest has
-  been quiet for a few seconds and no merge is due, the writer rewrites the
-  eligible unsorted segments one at a time, largest first. A force merge to
-  one segment also sorts a single segment up to its attainable prefix.
+- Ordinary merges take priority. After five seconds without a flush, an idle
+  writer sorts eligible segments one at a time, largest first. Opening the
+  collection, changing its sort keys or deleting the last obstructing value
+  can start this work without another write. The writer publishes the new
+  layout by replacing committed source generations in the durable manifest.
+  Uncommitted additions and deletes become visible with a data commit.
+  If the replacement contains a newer delete, it waits for that commit.
+  Continuous ingest can keep a flushed segment in arrival order until an
+  ordinary merge takes it. There is no maximum time to convergence.
+- A force merge to one segment sorts a singleton up to its attainable
+  prefix. A force that cannot afford an eligible rewrite returns
+  `RESOURCE_EXHAUSTED` once. Its error identifies the resource and reports
+  whether the initiating data commit succeeded. The source segments remain
+  available. A feasible automatic merge waits for capacity. A minimum over
+  the configured cap parks the attempt until its inputs, order or relevant
+  limit change. A RAM-only collection needs enough resident workspace for
+  the selected strategy. Filesystem collections can spill sorted runs to
+  node-private temporary storage. A full temporary device gets one slow
+  automatic recheck. A truncated private run gets one automatic attempt
+  with fresh scratch. An explicit force retries immediately.
+- A budget diagnostic reports the serial minimum and configured limit when
+  the plan exceeds that limit. Codes include `index_sort_order_budget` for
+  placement, `merge_posting_workspace_limit` for a field lane or resident
+  posting workspace and `merge_vector_overlay_budget` for an active vector
+  overlay. The sources keep their overlays on refusal. `merge_run_fan_in`
+  reports the consumer and run counts. `merge_scratch_full` identifies a
+  full temporary device.
 - Each segment records the longest verified prefix it achieved. A historical
   populated field without a readable key cuts that prefix. Compaction can
   sort more keys once the last obstructing value or child family is deleted.
   `GET /collections/{name}/_stats`
   shows it per segment as `index_sort` (for example `tenant_s,timestamp_dt:desc`),
-  empty for a segment that is not sorted yet.
+  empty when the reader has no verified prefix.
 
 ### What it buys
 
@@ -1145,7 +1171,8 @@ On a sorted segment:
   document records and position data to node-private temporary files.
 - Columns replay in the new document order. Stored fields can copy compatible
   compressed chunks from a source that occupies one contiguous run. An
-  interleaved or reordered source stages its stored documents in scratch.
+  interleaved ordered source reads its chunks forward. An inverted source
+  stages stored documents in destination-sorted runs.
 - Interleaving sources splits their request-version runs, so a sorted
   segment's `_version_` bookkeeping takes more space: when the sort scatters
   arrival order, about log2(indexing requests) bits per document.
@@ -1153,7 +1180,16 @@ On a sorted segment:
   one inverted source takes two 4-byte document mappings per survivor, plus
   the workspace for sorting keys and writing fields. Key runs can spill to
   node-private temporary storage on filesystem collections.
-- Ingest is not slowed: nothing is sorted at flush.
+- Flush preserves arrival order. Certifying a prefix reads the finished
+  columns and can add flush I/O.
+- Size the node indexing budget for the largest simultaneous phase. During
+  field emission this includes retained row placement and live bitmaps, the
+  largest complete field lane, and its output buffers. Compare this sum with
+  placement, overlay construction and the final delete diff. The largest is
+  the serial minimum. Concurrent writers and extra lanes need additional RAM.
+  An ordinal column built by transposing postings (including dense IDs)
+  needs four bytes per output row for that field's collector alone, or
+  400,000,000 bytes at 100M rows, even for plain compaction.
 - The first key decides what sits together. Sorting by a tenant and then by
   time makes one tenant's documents a single run, but the segment as a whole
   is no longer in time order, so a time range that is not combined with the
