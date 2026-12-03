@@ -24,6 +24,7 @@
 #include "luxir/index/IndexWriter.h"
 #include "luxir/index/MergeCostModel.h"
 #include "luxir/index/SegmentMerger.h"
+#include "luxir/index/SortedKeyRuns.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/server/Collection.h"
@@ -886,6 +887,271 @@ TEST_F(IndexSortTest, idleSortPassConvergesUnsortedSegments) {
 }
 
 // Sources already in key order concatenate: the permutation is the identity.
+TEST_F(IndexSortTest, monotoneLookupAcrossShortBlocksAndWideGaps) {
+  for (int count : {1, 31, 63, 64, 65, 127, 128, 513}) {
+    MonotoneDestinations map(count);
+    std::vector<int32_t> expected;
+    int32_t dest = 123;
+    for (int rank = 0; rank < count; ++rank) {
+      dest += rank == 42 ? (1 << 29) : rank < 128 ? 1 : 1 + rank % 37;
+      expected.push_back(dest);
+      map.endpoints(rank, dest, count);
+    }
+    map.allocate(map.layout());
+    for (int rank = 0; rank < count; ++rank) map.add(rank, expected[rank]);
+    for (int rank = count - 1; rank >= 0; --rank) ASSERT_EQ(expected[rank], map.select(rank));
+  }
+}
+
+TEST_F(IndexSortTest, mergeOrderMapsEveryInitialSurvivorInBothDirections) {
+  auto h = collection("isort_maps", "");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","a0"), flatdoc("id","gone"), flatdoc("id","a2")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->indexAll({flatdoc("id","b0"), flatdoc("id","b1")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->index(flatdoc("id","c0"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h->deleteById("gone", UpdateMessage::COMMIT).success);
+  auto reader = h->getIndexWriter()->snapshots.readers.getReader();
+  std::vector<MergeInput> inputs;
+  for (const auto& seg : reader->segments()) inputs.emplace_back(seg.segmentCoreShared(), seg.liveDocsShared());
+  ASSERT_EQ(3u, inputs.size());
+  const uint64_t b = uint64_t(1) << 32, c = uint64_t(2) << 32;
+  std::vector<uint64_t> expected{0, 2, b, b+1, c};
+  IndexRamBudget budget(1024);
+  do {
+    IndexRamBudget measured(1024);
+    MergeReservations orderRam(measured);
+    MergeOrder order(inputs, {}, orderRam);
+    EXPECT_FALSE(order.evidence());
+    order.beginPlacement();
+    for (uint32_t source = 0; source < inputs.size(); ++source) {
+      std::vector<int32_t> locals;
+      for (auto row : expected) if (MergeOrder::sourceOf(row) == source) locals.push_back(MergeOrder::localOf(row));
+      if (!std::ranges::is_sorted(locals)) {
+        order.beginPermutation(source);
+      }
+    }
+    size_t read = 0;
+    order.appendGroup(std::array<uint32_t,3>{0,1,2}, [&] { return expected[read++]; });
+    EXPECT_TRUE(order.source(0).blockRanks.empty());
+    order.prepareLookup();
+    auto rows = order.rows();
+    auto second = order.rows();
+    ASSERT_EQ(expected.size(), rows.size());
+    for (size_t dest = 0; dest < expected.size(); ++dest) {
+      EXPECT_EQ(expected[dest], rows.next());
+      if (dest % 2 == 0) { EXPECT_EQ(expected[dest / 2], second.next()); }
+      EXPECT_EQ((int32_t)dest, order.mapLocal(expected[dest] >> 32, (int32_t)(uint32_t)expected[dest]));
+    }
+    // Ordinal replay can rewind between its sizing and encoding passes.
+    rows.rewind();
+    for (auto row : expected) EXPECT_EQ(row, rows.next());
+    EXPECT_EQ(-1, order.mapLocal(0, 1));
+    for (uint32_t source = 0; source < inputs.size(); ++source) {
+      std::vector<int> positions, locals;
+      for (size_t i = 0; i < expected.size(); ++i) {
+        if (expected[i] >> 32 != source) continue;
+        positions.push_back((int)i);
+        locals.push_back((int)(uint32_t)expected[i]);
+      }
+      auto kind = !std::ranges::is_sorted(locals) ? MergeOrder::Class::ARBITRARY :
+          positions.back() - positions.front() + 1 == (int)positions.size() ? MergeOrder::Class::CONTIGUOUS :
+          MergeOrder::Class::MONOTONE;
+      EXPECT_EQ(kind, order.source(source).kind);
+      if (kind == MergeOrder::Class::CONTIGUOUS) {
+        EXPECT_TRUE(order.source(source).destinations.empty());
+      }
+    }
+  } while (std::ranges::next_permutation(expected).found);
+  auto keys = std::make_shared<IndexSortSpec>();
+  keys->keys.push_back({"ts_i"});
+  inputs[0].eligibility = {0, 0, false};
+  inputs[1].eligibility = {1, 1, false};
+  inputs[2].eligibility = {0, 0, true};
+  MergeReservations noCommonPrefixRam(budget);
+  MergeOrder noCommonPrefix(inputs, keys, noCommonPrefixRam);
+  ASSERT_TRUE(noCommonPrefix.evidence());
+  EXPECT_EQ(0u, noCommonPrefix.evidence()->prefix);
+  EXPECT_EQ(0u, noCommonPrefix.evidence()->populated);
+  EXPECT_TRUE(noCommonPrefix.evidence()->survivingChildren);
+  for (int ordinal : {0, 2}) {
+    int maxDoc = inputs[ordinal].core->rootReader().maxDoc();
+    inputs[ordinal].live = std::make_shared<LiveDocs>(std::make_unique<uint64_t[]>(1), maxDoc, 0, liveDocsMemory.sparseRoots);
+  }
+  MergeReservations onlyMiddleRam(budget);
+  MergeOrder onlyMiddle(inputs, keys, onlyMiddleRam);
+  ASSERT_TRUE(onlyMiddle.evidence());
+  EXPECT_EQ(1u, onlyMiddle.evidence()->prefix);
+  EXPECT_EQ(1u, onlyMiddle.evidence()->populated);
+  EXPECT_FALSE(onlyMiddle.evidence()->survivingChildren);
+  auto live = onlyMiddle.rows();
+  EXPECT_EQ(2u, live.size());
+  EXPECT_EQ(b, live.next());
+  EXPECT_EQ(b + 1, live.next());
+}
+
+TEST_F(IndexSortTest, fullTiesAtAScratchRunBoundaryUseThePhysicalLocal) {
+  RestartCollection fs;
+  const auto& temp = fs.helper->getIndexWriter()->dir.privateTemps;
+  std::array<IndexSortKey, 1> keys{};
+  constexpr int chunk = 32;
+  for (int rows : {chunk - 1, chunk, chunk + 1}) {
+    ScratchBytes file(temp, 0, 128);
+    SortedKeyRuns runs(keys);
+    int oldLocal = rows;
+    runs.build(rows, chunk, &file, [&](auto& tuple) {
+      tuple[0] = {1, 7};
+      return --oldLocal;
+    });
+    file.finish();
+    EXPECT_EQ((size_t)(1 + (rows - 1) / chunk), runs.chunks());
+    runs.openRanges(64);
+    for (int expected = 0; expected < rows; ++expected) {
+      int32_t local;
+      runs.next(local, {});
+      ASSERT_EQ(expected, local);
+    }
+  }
+}
+
+// The competing rows are identified by original physical source and local.
+TEST_F(IndexSortTest, sortedChunksPreservePhysicalIdentityAndBothLookups) {
+  constexpr int middle = 512;
+  for (bool mixed : {false, true}) {
+    RestartCollection fs;
+    auto& h = *fs.helper;
+    setSchema(h, R"({"index_sort":{"keys":[{"field":"n_i"},{"field":"tag_s"},{"field":"a_i"},{"field":"b_i"}]}})");
+    auto doc = [](std::string id, const char* term, int a = 1, int b = 9, int n = 0) {
+      return flatdoc("id",id,"n_i",n,"tag_s",term,"a_i",a,"b_i",b);
+    };
+    for (int source = 0; source < (mixed ? 2 : 1); ++source) {
+      auto prefix = std::to_string(source) + "-";
+      std::vector<Doc> batch{doc(prefix+"high", source ? "y" : "z")};
+      for (int i = 1; i <= middle; ++i) batch.push_back(doc(prefix+std::to_string(i), "m"));
+      batch.push_back(doc(prefix+"low", source ? "c" : "a"));
+      if (source == 1) {
+        batch.push_back(doc("B-l","l"));
+        batch.push_back(doc("B-m","m",-1));
+      }
+      ASSERT_TRUE(h.indexAll(batch, UpdateMessage::COMMIT).success);
+    }
+    if (mixed) {
+      ASSERT_TRUE(h.indexAll({doc("C-b","b"),doc("C-m","m",1,8),doc("C-z","z"),doc("C-last","a",1,9,1)}, UpdateMessage::COMMIT).success);
+    }
+    ASSERT_TRUE(h.deleteById("0-64", UpdateMessage::COMMIT).success);
+    auto w = h.getIndexWriter();
+    auto reader = w->snapshots.readers.getReader();
+    auto spec = w->getSchema()->indexSort;
+    std::vector<MergeInput> inputs;
+    for (const auto& seg : reader->segments())
+      inputs.emplace_back(seg.segmentCoreShared(), seg.liveDocsShared(), seg.segInfo.sort,
+                          IndexSortEligibility{.prefix = 4, .populated = 15});
+    ASSERT_EQ(mixed ? 3u : 1u, inputs.size());
+    if (mixed) { ASSERT_TRUE(inputs[2].achieved); }
+    auto row = MergeOrder::pack;
+    std::vector<uint64_t> expected{row(0, middle+1)};
+    if (mixed) expected.insert(expected.end(), {row(2,0), row(1,middle+1), row(1,middle+2), row(1,middle+3), row(2,1)});
+    for (int i = 1; i <= middle; ++i) if (i != 64) expected.push_back(row(0,i));
+    if (mixed) {
+      for (int i = 1; i <= middle; ++i) expected.push_back(row(1,i));
+      expected.push_back(row(1,0));
+    }
+    expected.push_back(row(0,0));
+    if (mixed) expected.insert(expected.end(), {row(2,2), row(2,3)});
+
+    IndexRamBudget budget(0);
+    int64_t residentPeak = 0;
+    bool failAfterSeal = false;
+    MergeOrder::RunStats stats{};
+    Signal::listen("mergeKeyRunsReady", [&](void*, void* value, void*) -> void* {
+      stats = *(const MergeOrder::RunStats*)value;
+      if (!residentPeak) residentPeak = budget.reservedBytes();
+      return nullptr;
+    });
+    Signal::listen("scratchRead", [&](void*, void* count, void*) -> void* {
+      if (failAfterSeal) *(size_t*)count = 0;
+      return nullptr;
+    });
+    int spilledFd = -1;
+    Signal::listen("scratchWrite", [&](void* fd, void*, void*) -> void* { spilledFd = *(int*)fd; return nullptr; });
+    auto remove = scope_guard([] { Signal::unlisten("mergeKeyRunsReady"); Signal::unlisten("scratchWrite"); Signal::unlisten("scratchRead"); });
+    auto& temps = w->dir.privateTemps;
+    TestReadScope reads;
+    size_t forwardRows = middle + 1 + (mixed ? middle + 4 : 0);
+    for (int attempt = 0; attempt < (mixed ? 5 : 6); ++attempt) {
+      spilledFd = -1;
+      if (attempt) budget.setTotalBytes(residentPeak + (attempt == 1 ? 1 : mixed ? -(middle * 41 + 1) : -1));
+      if (attempt == 5) {
+        int64_t tight = 331 + 27*41 + 19*(int64_t)SortedKeyRuns::rangeBytes();
+        budget.setTotalBytes(residentPeak - (int64_t)forwardRows * 41 + tight);
+      }
+      bool disk = attempt >= 2;
+      failAfterSeal = attempt == 4;
+      {
+        MergeReservations orderRam(budget);
+        MergeOrder order(inputs, spec, orderRam);
+        if (attempt == 3) {
+          EXPECT_THROW(order.sort(inputs,spec->keys,{}), ResourceExhaustedError);
+        } else if (failAfterSeal) {
+          EXPECT_THROW(order.sort(inputs,spec->keys,temps), FileIOException);
+        } else {
+          order.sort(inputs,spec->keys,temps);
+          EXPECT_EQ(disk, stats.spillBytes != 0);
+          if (attempt == 5) { EXPECT_EQ(27, stats.chunkRows); }
+          EXPECT_EQ(disk ? forwardRows * 37u : 0u, stats.spillBytes);
+          if (disk) { EXPECT_GT(stats.chunks, mixed ? 2u : 1u); }
+          EXPECT_EQ(mixed, order.sequenceBytes() != 0);
+          EXPECT_EQ((int64_t)(4 * forwardRows + order.sequenceBytes()), budget.reservedBytes());
+          order.prepareLookup();
+          auto replay = order.rows();
+          ASSERT_EQ(expected.size(), replay.size());
+          for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_EQ(expected[i], replay.next()) << i;
+            ASSERT_EQ((int32_t)i, order.mapLocal(MergeOrder::sourceOf(expected[i]), MergeOrder::localOf(expected[i])));
+          }
+          order.releaseReplay();
+          EXPECT_EQ(-1, order.mapLocal(0,64));
+          EXPECT_EQ(0, order.mapLocal(0,middle+1));
+        }
+      }
+      EXPECT_EQ(0, budget.reservedBytes());
+      if (spilledFd >= 0) { EXPECT_EQ(-1, fcntl(spilledFd,F_GETFD)); EXPECT_EQ(EBADF, errno); }
+      EXPECT_TRUE(std::filesystem::is_empty(temps));
+    }
+  }
+}
+
+TEST_F(IndexSortTest, invertedExtentDoesNotReserveATapeForADisjointCertifiedSource) {
+  auto h = collection("mixed_budget", R"("index_sort":{"keys":[{"field":"ts_i"}]})");
+  ASSERT_TRUE(h->indexAll({flatdoc("id","hi","ts_i",201), flatdoc("id","lo","ts_i",200)}, UpdateMessage::COMMIT).success);
+  auto w = h->getIndexWriter();
+  constexpr int count = 1 << 17;
+  auto& inverter = w->obtainInverter();
+  auto& key = inverter.getIndexHandler("ts_i");
+  for (int i = 0; i < count; ++i) {
+    inverter.startDoc();
+    key.index(inverter, (int64_t)i * 100 / count);
+    inverter.finishDoc();
+  }
+  w->releaseInverter(inverter, true);
+  CollectionHelper::UpdateBuilder commit;
+  ASSERT_TRUE(h->submit(commit.commit(true)).success);
+  auto reader = w->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  auto keys = w->getSchema()->indexSort;
+  std::vector<MergeInput> inputs;
+  for (auto& seg : reader->segments())
+    inputs.emplace_back(seg.segmentCoreShared(), nullptr, seg.segInfo.sort, IndexSortEligibility{1,1,false});
+  ASSERT_TRUE(inputs[1].achieved);
+  IndexRamBudget budget(count / 8 - 1);
+  MergeReservations orderRam(budget);
+  MergeOrder order(inputs, keys, orderRam);
+  TestReadScope reads;
+  order.sort(inputs, keys->keys, {});
+  EXPECT_EQ(0u, order.sequenceBytes());
+  EXPECT_EQ(0, order.source(1).base);
+  EXPECT_EQ(count, order.source(0).base);
+  EXPECT_EQ((std::vector<int32_t>{1,0}), order.source(0).permutation);
+}
+
 TEST_F(IndexSortTest, monotonePermutationTakesConcatenatingMerge) {
   auto helper = collection("isort_mono", R"j("index_sort":{"keys":[{"field":"ts_i"}]})j");
   for (int s = 0; s < 3; s++) {

@@ -55,16 +55,9 @@
 
 #include "luxir/util/Signal.h"
 #include "luxir/reader/DocsReader.h"
+#include "MergeOrder.h"
 
 namespace luxir {
-
-// One pinned physical input per original concatenation ordinal. The writer
-// keeps mutable retirement and delete-diff bookkeeping outside this view.
-struct MergeInput {
-  std::shared_ptr<SegmentCore> core;
-  std::shared_ptr<const LiveDocs> live = {};
-  IndexSortPtr achieved = {};
-};
 
 class SegmentMerger {
 
