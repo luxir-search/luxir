@@ -372,14 +372,17 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       this->segmentFlushBody(*inverter);
     }, FLUSH_PRIORITY);
 
-  // Budget callbacks never take indexMutex or flush inline.  They coalesce on
-  // this elevated-priority graph node, whose body rechecks global pressure and
-  // claims victims against the budget before changing writer state.
-  pressureCheckNode = std::make_unique<ContinueMultiFunc>(*updateGraph, 1,
-    [this](tbb::flow::continue_msg,
-           ContinueMultiFunc::output_ports_type& op) {
-      unused(op);
-      this->pressureCheckBody();
+  // Budget and delete timer callbacks only signal this graph.
+  wakeNode = std::make_unique<WakeNode>(*updateGraph, 1,
+    [this](WriterWake reason, WakeNode::output_ports_type&) {
+      if (reason == WriterWake::PRESSURE) {
+        pressureCheckBody();
+      } else {
+        Signal::emit("deleteRetryWake", this);
+        const std::lock_guard lock(indexMutex);
+        if (takeDueDeleteRetry(deletePassRetryDue, DeadlineScheduler::Clock::now())) requestDeletePassLocked();
+        else if (deletePassRetryDue) DeadlineScheduler::global().arm(deletePassRetrySlot, *deletePassRetryDue);
+      }
     }, FLUSH_PRIORITY);
 
   segmentReleaseNode = std::make_unique<ContinueMultiFunc>(*updateGraph, 1,
@@ -1074,7 +1077,7 @@ void IndexWriter::requestPressureCheck() noexcept {
     return;
   }
   try {
-    if (!pressureCheckNode->try_put(tbb::flow::continue_msg{})) {
+    if (!wakeNode->try_put(WriterWake::PRESSURE)) {
       pressureCheckQueued.store(false, std::memory_order_release);
     }
   } catch (...) {
@@ -1663,7 +1666,7 @@ bool IndexWriter::forEachPassPacketLocked(uint64_t frontier, Visit&& visit) {
 // pending batches at or below the frontier, and carried packets while a merge
 // output holds some.
 void IndexWriter::requestDeletePassLocked() noexcept {
-  if (deletePassQueued || deletePassHeld || isClosed() || indexRamBudget->totalBytes() == 0) return;
+  if (deletePassQueued || deletePassRetryDue || isClosed() || indexRamBudget->totalBytes() == 0) return;
   try {
     if (forEachPassPacketLocked(deleteFrontierLocked(), [](const auto&, bool) { return false; })) return;
     auto message = std::make_unique<DeletePassMessage>();
@@ -1700,8 +1703,8 @@ void IndexWriter::deletePassFinished(bool succeeded) {
       // Retry without waiting for traffic, paced so a persistent fault cannot spin.
       deletePassBackoff = deletePassBackoff.count() == 0 ? DELETE_PASS_RETRY_MIN
                                                          : std::min(2 * deletePassBackoff, DELETE_PASS_RETRY_MAX);
-      deletePassHeld = true;
       retry = DeadlineScheduler::Clock::now() + deletePassBackoff;
+      deletePassRetryDue = retry;
     }
     requestDeletePassLocked();
   }
@@ -1715,11 +1718,16 @@ void IndexWriter::deletePassFinished(bool succeeded) {
   Signal::emit("deletePassFinished", this, (void*)prepared);
 }
 
-// Runs on the DeadlineScheduler thread; close() detaches the slot.
-void IndexWriter::deletePassRetryFired() {
-  const std::lock_guard lock(indexMutex);
-  deletePassHeld = false;
-  requestDeletePassLocked();
+void IndexWriter::postDeadlineWake(WriterWake reason, DeadlineScheduler::Slot& slot) {
+  try {
+    if (!Signal::emit("rejectDeadlineWake", this, &slot) && wakeNode->try_put(reason)) return;
+  } catch (const std::exception& e) {
+    LOG_WARN("Deadline wake submission failed: {}", e.what());
+  } catch (...) {
+    LOG_WARN("Deadline wake submission failed: unknown exception");
+  }
+  // Firing disarms the slot. detach() excludes a rearm racing close.
+  if (!isClosed()) DeadlineScheduler::global().arm(slot, DeadlineScheduler::Clock::now() + std::chrono::milliseconds(100));
 }
 
 // Inverter for the segment should already be in the flushingInverters list.
@@ -2140,7 +2148,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     retirePendingLocked(app);
     // A published application lifts a failed pass's hold.
     deletePassBackoff = {};
-    deletePassHeld = false;
+    deletePassRetryDue.reset();
   }
   publicationLock.unlock();
   // publishOnly commits publish a merge layout without flushing later-arrived
@@ -3960,7 +3968,7 @@ void IndexWriter::testDeleteAllData() {
     preparedDeleteVersion = 0;
     completedCommitVersion = 0;
     deletePassBackoff = {};
-    deletePassHeld = false;
+    deletePassRetryDue.reset();
     manifestNames.clear();
 
     lastCommitTime = 0;

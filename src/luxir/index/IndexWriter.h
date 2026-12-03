@@ -392,9 +392,16 @@ public:
   // doubles per consecutive failure and resets on a successful pass or commit.
   static constexpr std::chrono::milliseconds DELETE_PASS_RETRY_MIN{100};
   static constexpr std::chrono::milliseconds DELETE_PASS_RETRY_MAX{5000};
+  static bool takeDueDeleteRetry(std::optional<DeadlineScheduler::Clock::time_point>& deadline,
+                                 DeadlineScheduler::Clock::time_point now) {
+    if (!deadline || now < *deadline) return false;
+    deadline.reset();
+    return true;
+  }
+
   std::chrono::milliseconds deletePassBackoff{0}; // indexMutex
-  bool deletePassHeld = false; // indexMutex
-  DeadlineScheduler::Slot deletePassRetrySlot{[this] { deletePassRetryFired(); }};
+  std::optional<DeadlineScheduler::Clock::time_point> deletePassRetryDue; // indexMutex
+  DeadlineScheduler::Slot deletePassRetrySlot{[this] { postDeadlineWake(WriterWake::DELETE_RETRY, deletePassRetrySlot); }};
   // Every pending batch at or below this has left pressure as retirable: one
   // registering at or below it is marked then, and markRetirableLocked marks
   // the rest as the frontier, which never falls, passes them. indexMutex.
@@ -485,7 +492,9 @@ public:
 
   using ContinueMultiFunc =
       tbb::flow::multifunction_node<tbb::flow::continue_msg, std::tuple<void*>>;
-  std::unique_ptr<ContinueMultiFunc> pressureCheckNode;
+  enum class WriterWake { PRESSURE, DELETE_RETRY };
+  using WakeNode = tbb::flow::multifunction_node<WriterWake, std::tuple<tbb::flow::continue_msg>>;
+  std::unique_ptr<WakeNode> wakeNode;
   std::atomic<bool> pressureCheckQueued = false;
   IndexRamBudget::PressureRegistration pressureRegistration;
 
@@ -810,7 +819,7 @@ private:
   void requestDeletePassLocked() noexcept;
   void markRetirableLocked();
   void deletePassFinished(bool succeeded);
-  void deletePassRetryFired();
+  void postDeadlineWake(WriterWake reason, DeadlineScheduler::Slot& slot);
   uint64_t minDocumentVersionLocked() const;
   uint64_t deleteOnlyFlushCapLocked() const;
   void flushPinningInverterLocked() noexcept;
