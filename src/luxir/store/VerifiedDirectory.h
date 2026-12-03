@@ -14,7 +14,7 @@ class VerifiedDirectory : public Directory {
   Directory& delegate;
   std::map<std::string_view, const FileVerification::Item*, std::less<>> held;
 public:
-  VerifiedDirectory(Directory& delegate, const FileVerification& verification) : delegate(delegate) {
+  VerifiedDirectory(Directory& delegate, const FileVerification& verification) : Directory(delegate.privateTemps), delegate(delegate) {
     for (const auto& item : verification.items) held.emplace(item.file.name, &item);
   }
 
@@ -63,7 +63,6 @@ public:
   Directory& underlying() override { return delegate.underlying(); }
   void linkFile(Directory& source, std::string_view name) override { delegate.linkFile(source, name); }
   Capabilities capabilities() const override { return delegate.capabilities(); }
-  std::string scratchPath() const override { return delegate.scratchPath(); }
 };
 
 }

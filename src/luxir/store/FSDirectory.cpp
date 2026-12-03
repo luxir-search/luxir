@@ -9,10 +9,11 @@ namespace luxir {
 FSDirectory::FSDirectory(const std::filesystem::path& path, std::filesystem::path root,
                      std::shared_ptr<ParentSync> parents,
                      std::filesystem::path publishTemps, std::shared_ptr<FSReadContext> reads, ReadIdentity identity)
-    : basePath_(std::filesystem::absolute(path).lexically_normal()),
+    : Directory(publishTemps.empty() ? std::filesystem::absolute(root.empty() ? path : root).lexically_normal() / "node/tmp"
+                                     : std::move(publishTemps)),
+      basePath_(std::filesystem::absolute(path).lexically_normal()),
       durabilityRoot(root.empty() ? basePath_ : std::filesystem::absolute(root).lexically_normal()),
       parents(std::move(parents)),
-      publishTemps(publishTemps.empty() ? durabilityRoot / "node/tmp" : std::move(publishTemps)),
       reads(reads ? std::move(reads) : std::make_shared<FSReadContext>()), identity(std::move(identity)) {
   if (root.empty()) while (!std::filesystem::is_directory(durabilityRoot)) durabilityRoot = durabilityRoot.parent_path();
   if (this->identity.backend.empty()) {
@@ -124,8 +125,8 @@ std::optional<Directory::PublicationVersion> FSDirectory::publishFile(std::strin
   auto stage = Stage::PREPARING;
   try {
     std::filesystem::create_directories(basePath_);
-    std::filesystem::create_directories(publishTemps);
-    auto temp = publishTemps / newUuid();
+    std::filesystem::create_directories(privateTemps);
+    auto temp = privateTemps / newUuid();
     int fd = ::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) throw FileIOException("Cannot create publication temp: " + temp.string() + ": " + strerror(errno));
     auto cleanup = scope_guard([&] { ::close(fd); ::unlink(temp.c_str()); });

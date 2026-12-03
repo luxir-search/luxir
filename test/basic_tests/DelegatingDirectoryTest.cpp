@@ -12,6 +12,7 @@
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/ScratchBytes.h"
 #include "luxir/store/VerifiedDirectory.h"
+#include "luxir/util/Uuid.h"
 
 using namespace luxir;
 
@@ -221,22 +222,28 @@ TEST(DelegatingDirectoryTest, reuseFilesLinksOrCopiesByCapability) {
   EXPECT_THROW(copied.copyFile(source, "absent"), std::runtime_error);
 }
 
+static std::string scratchRead(const ScratchBytes& scratch, uint64_t offset, size_t length) {
+  std::string result(length, 'x');
+  scratch.read(offset, result);
+  return result;
+}
+
 // Scratch spills where the backend has local disk; RAM and read-only
 // directories keep it in RAM, wrappers forward.
 TEST(DelegatingDirectoryTest, scratchPathAndScratchBytes) {
   auto ram = std::make_shared<RAMDir>();
-  EXPECT_EQ("", ram->scratchPath());
+  EXPECT_EQ("", ram->privateTemps);
   std::string path = (std::filesystem::temp_directory_path() / "luxir_scratch_XXXXXX").string();
   ASSERT_NE(nullptr, ::mkdtemp(path.data()));
   {
     auto fs = std::make_shared<FSDirectory>(path);
-    EXPECT_EQ(path, fs->scratchPath());
-    EXPECT_EQ(path, DelegatingDirectory(fs).scratchPath());
-    EXPECT_EQ("", ReadOnlyDirectory(fs, "r").scratchPath());
+    EXPECT_EQ(std::filesystem::path(path) / "node/tmp", fs->privateTemps);
+    EXPECT_EQ(fs->privateTemps, DelegatingDirectory(fs).privateTemps);
+    EXPECT_EQ("", ReadOnlyDirectory(fs, "r").privateTemps);
 
     for (std::string dir : {std::string(), path}) {
       SCOPED_TRACE(dir);
-      ScratchBytes scratch(dir, 100);
+      ScratchBytes scratch(dir, dir.empty() ? 4 << 20 : 100);
       std::vector<std::pair<uint64_t, std::string>> records;
       for (int i = 0; i < 2000; i++) {
         std::string record(1 + (size_t)(i * 37) % 3000, (char)('a' + i % 26));
@@ -244,14 +251,14 @@ TEST(DelegatingDirectoryTest, scratchPathAndScratchBytes) {
       }
       scratch.finish();
       EXPECT_EQ(!dir.empty(), scratch.spilled());
-      for (const auto& [offset, record] : records) ASSERT_EQ(record, scratch.view(offset, record.size()));
+      for (const auto& [offset, record] : records) ASSERT_EQ(record, scratchRead(scratch, offset, record.size()));
     }
     // RAM held stays within the spill limit (the write buffer once spilled);
     // without a scratch path it is every byte appended.
     for (std::string dir : {std::string(), path}) {
       SCOPED_TRACE(dir);
       constexpr size_t LIMIT = 10000;
-      ScratchBytes scratch(dir, LIMIT);
+      ScratchBytes scratch(dir, dir.empty() ? 40000 : LIMIT);
       size_t peak = 0;
       for (int i = 0; i < 400; i++) {
         scratch.append(std::string(97, 'x'));
@@ -270,6 +277,27 @@ TEST(DelegatingDirectoryTest, scratchPathAndScratchBytes) {
 
 // Spill edges: the RAM to file transition mid-append, a single append at or
 // over the write buffer, an empty spill, and an unusable directory.
+TEST(ScratchBytesTest, refusedResidentGrowthUsesPrivateFile) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-growth-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  std::string a(8192, 'a'), b(4096, 'b');
+  for (auto dir : {path, std::filesystem::path{}}) {
+    ScratchBytes file(dir, 16384, 1024);
+    auto admitted = [&](size_t bytes) { return bytes <= a.size(); };
+    file.append(a, admitted);
+    EXPECT_FALSE(file.spilled());
+    if (dir.empty()) {
+      try { file.append(b, admitted); FAIL() << "RAM growth should have been refused"; }
+      catch (const ApiError& e) { EXPECT_EQ("index_sort_order_budget", e.code); }
+    } else {
+      file.append(b, admitted);
+      file.finish();
+      EXPECT_TRUE(file.spilled());
+      EXPECT_EQ(a + b, scratchRead(file, 0, a.size() + b.size()));
+    }
+  }
+}
+
 TEST(ScratchBytesTest, spillTransitionsAndEdges) {
   std::string path = (std::filesystem::temp_directory_path() / "luxir_scratch_XXXXXX").string();
   ASSERT_NE(nullptr, ::mkdtemp(path.data()));
@@ -283,18 +311,99 @@ TEST(ScratchBytesTest, spillTransitionsAndEdges) {
     uint64_t bigOffset = scratch.append(big);
     uint64_t tailOffset = scratch.append(tail);
     scratch.finish();
-    EXPECT_EQ(small, scratch.view(0, 8));
-    EXPECT_EQ(big, scratch.view(bigOffset, big.size()));
-    EXPECT_EQ(tail, scratch.view(tailOffset, tail.size()));
+    EXPECT_EQ(small, scratchRead(scratch, 0, 8));
+    EXPECT_EQ(big, scratchRead(scratch, bigOffset, big.size()));
+    EXPECT_EQ(tail, scratchRead(scratch, tailOffset, tail.size()));
   }
   {
     ScratchBytes empty(path, 0);
     empty.append("");
     empty.finish();
     EXPECT_EQ(0u, empty.size());
-    EXPECT_EQ("", empty.view(0, 0));
+    EXPECT_EQ("", scratchRead(empty, 0, 0));
   }
   std::filesystem::remove_all(path);
-  ScratchBytes missing(path + "/absent", 0);
+  ScratchBytes missing("/dev/null/absent", 0);
   EXPECT_ANY_THROW(missing.append("x"));
+}
+
+TEST(ScratchBytesTest, boundedReadsShortTransfersAndCleanup) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-spill-" + newUuid());
+  std::filesystem::create_directories(path);
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  for (int failure = 0; failure < 7; ++failure) {
+    SCOPED_TRACE(failure);
+    int writes = 0, descriptor = -1;
+    Signal::listen("scratchWrite", [&](void* fd, void* count, void*) -> void* {
+      descriptor = *(int*)fd;
+      if (++writes == 2 && failure == 5) throw std::runtime_error("cancelled during spill");
+      if (failure == 2) {
+        int full = ::open("/dev/full", O_WRONLY);
+        if (full < 0 || ::dup2(full, *(int*)fd) < 0) throw std::system_error(errno, std::generic_category());
+        ::close(full);
+      }
+      *(size_t*)count = failure == 1 ? 0 : 2;
+      return nullptr;
+    });
+    Signal::listen("scratchRead", [&](void*, void* count, void*) -> void* {
+      *(size_t*)count = 1;
+      return nullptr;
+    });
+    auto remove = scope_guard([] { Signal::unlisten("scratchWrite"); Signal::unlisten("scratchRead"); });
+    auto run = [&] {
+      ScratchBytes bytes(path, 0, 8);
+      bytes.append("abcdefghijkl");
+      bytes.finish();
+      if (failure == 3 && ::ftruncate(descriptor,4) < 0) throw std::system_error(errno, std::generic_category());
+      if (failure == 4) throw std::runtime_error("cancelled after seal");
+      if (failure == 6) {
+        int writeOnly = ::open("/dev/null", O_WRONLY);
+        ASSERT_GE(writeOnly, 0);
+        int installed = ::dup2(writeOnly, descriptor);
+        ::close(writeOnly);
+        ASSERT_EQ(descriptor, installed);
+      }
+      EXPECT_EQ("efgh", scratchRead(bytes, 4, 4));
+      EXPECT_EQ("abcd", scratchRead(bytes, 0, 4));
+      EXPECT_THROW(scratchRead(bytes, 12, 1), std::out_of_range);
+    };
+    if (failure == 2) {
+      try { run(); FAIL() << "write to /dev/full succeeded"; }
+      catch (const ResourceExhaustedError& e) { EXPECT_EQ("merge_scratch_full", e.code); }
+    } else if (failure == 3 || failure == 6) {
+      try { run(); FAIL() << "read of damaged scratch succeeded"; }
+      catch (const ScratchReadError& e) {
+        EXPECT_EQ(failure == 3 ? 0 : EBADF, e.error);
+        EXPECT_EQ(failure == 3 ? ErrorKind::UNAVAILABLE : ErrorKind::INTERNAL, e.kind);
+        EXPECT_EQ("merge_scratch_read", e.code);
+      }
+    } else if (failure) { EXPECT_THROW(run(), std::runtime_error); }
+    else run();
+    EXPECT_EQ(-1, ::fcntl(descriptor,F_GETFD));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_TRUE(std::filesystem::is_empty(path));
+  }
+  ScratchBytes ram({}, 2);
+  EXPECT_THROW(ram.append("abc"), ResourceExhaustedError);
+}
+
+TEST(ScratchBytesTest, namedSpillUnlinksBeforeWritingPayload) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-spill-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  std::filesystem::path temporary, moved = path / "held";
+  Signal::listen("scratchUseNamedFile", [](void*, void*, void*) -> void* { return (void*)1; });
+  Signal::listen("scratchNamedFile", [&](void* name, void*, void*) -> void* {
+    temporary = *(std::string*)name;
+    std::filesystem::rename(temporary, moved); // The subsequent unlink gets ENOENT.
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("scratchUseNamedFile"); Signal::unlisten("scratchNamedFile"); });
+  {
+    ScratchBytes bytes(path, 0);
+    EXPECT_THROW(bytes.append("payload"), FileIOException);
+    ASSERT_TRUE(std::filesystem::exists(moved));
+    EXPECT_EQ(0u, std::filesystem::file_size(moved));
+    std::filesystem::rename(moved, temporary);
+  }
+  EXPECT_TRUE(std::filesystem::is_empty(path));
 }

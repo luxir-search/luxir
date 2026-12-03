@@ -52,7 +52,7 @@ class CheckedDirectory : public Directory {
 
 public:
   CheckedDirectory(std::shared_ptr<Directory> inner, CheckedDirMode mode, bool verbose = false)
-      : delegate(std::move(inner)), mode_(mode), verbose_(verbose) {}
+      : Directory(inner->privateTemps), delegate(std::move(inner)), mode_(mode), verbose_(verbose) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
   Directory& underlying() override { return delegate->underlying(); }
@@ -80,7 +80,6 @@ public:
     }
   }
 
-  std::string scratchPath() const override { return delegate->scratchPath(); }
 
   std::unique_ptr<File> createFile(std::string_view name) override {
     // A non-null test listener result injects a file creation failure.

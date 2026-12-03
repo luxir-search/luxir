@@ -91,6 +91,7 @@ class File {
 
 protected:
   std::string name_;
+  size_t writeBufferLimit = SIZE_MAX;
 
   virtual void flush(OutputStream& os, bool deferNewBuff, size_t minCapacity) = 0;
 
@@ -104,6 +105,9 @@ protected:
   static void returnBuffer(OutputStream& source, OutputStream& dest) noexcept;
 
 public:
+  static constexpr size_t NORMAL_WRITE_BUFFER = 128 << 10;
+  void limitWriteBuffer(size_t bytes) { writeBufferLimit = bytes; }
+
   explicit File(const std::string_view &name) : name_(name) {}
 
   const std::string& name() { return name_; }

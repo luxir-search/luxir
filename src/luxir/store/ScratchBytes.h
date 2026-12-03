@@ -1,132 +1,167 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
-
 #pragma once
 
 #include <algorithm>
-#include <cassert>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
+#include <limits>
+#include <span>
 #include <string>
-#include <string_view>
 #include <vector>
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 #include "FileIOException.h"
+#include "luxir/util/Signal.h"
 
 namespace luxir {
 
-/// Append-only scratch bytes for one task: held in RAM up to ramLimit, then
-/// spilled to an unlinked file in `dir` (an empty dir keeps everything in
-/// RAM, as a RAM directory's index is). Append returns each record's offset;
-/// after finish(), view() reads any appended range. Nothing outlives the
-/// object: the file has no name and its mapping is released on destruction.
+// The next attempt creates a new private file. EOF within an admitted range
+// means this file was truncated; an out-of-range request is a caller error.
+class ScratchReadError : public FileIOException {
+  static bool transient(int error) {
+    return !error || error == EIO || error == ESTALE || error == EAGAIN || error == EBUSY || error == ETIMEDOUT;
+  }
+public:
+  int error;
+  ScratchReadError(const std::filesystem::path& dir, int error)
+      : FileIOException(transient(error) ? ErrorKind::UNAVAILABLE : ErrorKind::INTERNAL,
+                        "merge_scratch_read", "scratch read in " + dir.string() + ": "
+                        + (error ? std::string(strerror(error)) + " (errno " + std::to_string(error) + ")"
+                                 : "premature EOF")), error(error) {}
+};
+
+// A task owns the descriptor from the first spill through its last offset read.
+// Readers supply their own buffers and can independently traverse sealed ranges.
 class ScratchBytes {
-  std::string dir;
-  size_t ramLimit;
-  std::vector<char> ram;
-  std::vector<char> buffer;  // pending file writes
+  std::filesystem::path dir;
+  size_t ramLimit, writeBuffer;
+  std::vector<char> ram, pending;
   int fd = -1;
+  std::string temporaryName;
   uint64_t total = 0;
-  char* mapped = nullptr;
-  bool finished = false;
+  bool sealed = false, failed = false;
 
-  [[noreturn]] void fail(const char* what) const {
-    throw FileIOException(std::string("scratch file ") + what + " in " + dir + ": " + strerror(errno));
+  [[noreturn]] void fail(const char* operation, int error) const {
+    auto message = "scratch " + std::string(operation) + " in " + dir.string() + ": " + strerror(error);
+    if (error == ENOSPC) throw ResourceExhaustedError(message, "merge_scratch_full");
+    throw FileIOException(message);
   }
-
   void open() {
+    if (dir.empty()) throw ResourceExhaustedError("scratch exceeds its RAM reservation", "index_sort_order_budget");
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) fail("create directory", error.value());
 #ifdef O_TMPFILE
-    fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (!Signal::emit("scratchUseNamedFile")) {
+      fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+      if (fd < 0 && errno == ENOSPC) fail("create", errno);
+    }
 #endif
+    if (fd >= 0) return;
+    temporaryName = (dir / ".luxir-scratch-XXXXXX").string();
+    fd = mkostemp(temporaryName.data(), O_CLOEXEC);
     if (fd < 0) {
-      std::string path = dir + "/.luxir-scratch-XXXXXX";
-      fd = mkostemp(path.data(), O_CLOEXEC);
-      if (fd < 0) fail("create");
-      ::unlink(path.c_str());
+      int error = errno;
+      temporaryName.clear();
+      fail("create", error);
+    }
+    Signal::emit("scratchNamedFile", &temporaryName);
+    if (::unlink(temporaryName.c_str()) != 0) fail("unlink", errno);
+    temporaryName.clear();
+  }
+  void writeAll(std::span<const char> bytes) {
+    while (!bytes.empty()) {
+      size_t count = bytes.size();
+      Signal::emit("scratchWrite", &fd, &count);
+      ssize_t n = ::write(fd, bytes.data(), std::min(count, bytes.size()));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) fail("write", n ? errno : EIO);
+      bytes = bytes.subspan((size_t)n);
     }
   }
-
-  void writeAll(const char* data, size_t length) {
-    while (length > 0) {
-      ssize_t written = ::write(fd, data, length);
-      if (written < 0) {
-        if (errno == EINTR) continue;
-        fail("write");
-      }
-      data += written;
-      length -= (size_t)written;
-    }
-  }
-
   void flush() {
-    writeAll(buffer.data(), buffer.size());
-    buffer.clear();
+    writeAll(pending);
+    pending.clear();
   }
 
 public:
   static constexpr size_t WRITE_BUFFER_BYTES = 1 << 20;
-
-  ScratchBytes(std::string dir, size_t ramLimit) : dir(std::move(dir)), ramLimit(ramLimit) {}
+  ScratchBytes(std::filesystem::path dir, size_t ramLimit, size_t writeBuffer = WRITE_BUFFER_BYTES)
+      : dir(std::move(dir)), ramLimit(ramLimit), writeBuffer(writeBuffer) {}
   ScratchBytes(const ScratchBytes&) = delete;
   ScratchBytes& operator=(const ScratchBytes&) = delete;
   ~ScratchBytes() {
-    if (mapped != nullptr) ::munmap(mapped, total);
+    if (!temporaryName.empty()) ::unlink(temporaryName.c_str());
     if (fd >= 0) ::close(fd);
   }
-
   uint64_t size() const { return total; }
-  // RAM held: the in-RAM bytes' capacity, or the write buffer once spilled.
-  // At most max(ramLimit, WRITE_BUFFER_BYTES) when dir is set; unbounded
-  // with an empty dir, so a caller charging RAM tracks it.
-  size_t ramBytes() const { return ram.capacity() + buffer.capacity(); }
+  size_t ramBytes() const { return ram.capacity() + pending.capacity(); }
   bool spilled() const { return fd >= 0; }
 
-  uint64_t append(std::string_view bytes) {
-    assert(!finished);
-    uint64_t offset = total;
-    if (fd < 0 && (dir.empty() || ram.size() + bytes.size() <= ramLimit)) {
-      // Geometric growth, capped at the limit when the bytes can spill, so
-      // the RAM held stays within ramLimit (see ramBytes()).
-      size_t needed = ram.size() + bytes.size();
-      if (needed > ram.capacity()) {
-        size_t grown = std::max(needed, std::max<size_t>(4096, 2 * ram.capacity()));
-        ram.reserve(dir.empty() ? grown : std::min(grown, ramLimit));
-      }
+  // Peak vector capacity during the next append, including growth overlap.
+  size_t appendPeak(size_t length) const {
+    if (spilled() || total > ramLimit || length > ramLimit - total)
+      return std::max(ram.capacity(), writeBuffer);
+    size_t needed = (size_t)total + length;
+    if (needed <= ram.capacity()) return ram.capacity();
+    return ram.capacity() + std::min(ramLimit, std::max({needed, (size_t)4096, ram.capacity() * 2}));
+  }
+  uint64_t append(std::string_view bytes) { return append(bytes, [](size_t) { return true; }); }
+
+  uint64_t append(std::string_view bytes, auto admitPeak) {
+    if (sealed || failed || bytes.size() > (uint64_t)INT64_MAX - total) throw std::length_error("invalid scratch append");
+    failed = true;
+    auto offset = total;
+    bool resident = !spilled() && bytes.size() <= ramLimit - ram.size() && admitPeak(appendPeak(bytes.size()));
+    if (resident) {
+      if (ram.size() + bytes.size() > ram.capacity()) ram.reserve(appendPeak(bytes.size()) - ram.capacity());
       ram.insert(ram.end(), bytes.begin(), bytes.end());
     } else {
-      if (fd < 0) {
+      if (!spilled()) {
+        if (dir.empty() || !admitPeak(std::max(ram.capacity(), writeBuffer)))
+          throw ResourceExhaustedError("scratch exceeds its RAM reservation", "index_sort_order_budget");
         open();
-        writeAll(ram.data(), ram.size());
-        std::vector<char>().swap(ram);  // release the RAM, not just its size
-        buffer.reserve(WRITE_BUFFER_BYTES);
+        writeAll(ram);
+        std::vector<char>().swap(ram);
+        pending.reserve(writeBuffer);
       }
-      if (buffer.size() + bytes.size() > WRITE_BUFFER_BYTES) flush();
-      if (bytes.size() >= WRITE_BUFFER_BYTES) {
-        writeAll(bytes.data(), bytes.size());
-      } else {
-        buffer.insert(buffer.end(), bytes.begin(), bytes.end());
-      }
+      if (bytes.size() > writeBuffer - pending.size()) flush();
+      if (bytes.size() >= writeBuffer) writeAll(bytes);
+      else pending.insert(pending.end(), bytes.begin(), bytes.end());
     }
+    failed = false;
     total += bytes.size();
     return offset;
   }
 
   void finish() {
-    finished = true;
-    if (fd < 0 || total == 0) return;
-    flush();
-    std::vector<char>().swap(buffer);
-    void* map = ::mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) fail("map");
-    mapped = (char*)map;
+    if (failed || sealed) throw FileIOException("invalid scratch seal");
+    failed = true;
+    if (spilled()) flush();
+    std::vector<char>().swap(pending);
+    sealed = true;
+    failed = false;
   }
-
-  std::string_view view(uint64_t offset, size_t length) const {
-    assert(finished && offset + length <= total);
-    return {(fd >= 0 ? mapped : ram.data()) + offset, length};
+  void read(uint64_t offset, std::span<char> out) const {
+    if (!sealed || offset > total || out.size() > total - offset) throw std::out_of_range("invalid scratch read");
+    if (out.empty()) return;
+    if (!spilled()) {
+      memcpy(out.data(), ram.data() + offset, out.size());
+      return;
+    }
+    while (!out.empty()) {
+      size_t count = out.size();
+      Signal::emit("scratchRead", (void*)this, &count, (void*)&fd);
+      ssize_t n = ::pread(fd, out.data(), std::min(count, out.size()), (off_t)offset);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && errno == ENOSPC) fail("read", ENOSPC);
+      if (n <= 0) throw ScratchReadError(dir, n < 0 ? errno : 0);
+      out = out.subspan((size_t)n);
+      offset += (size_t)n;
+    }
   }
 };
 
-}  // namespace luxir
+} // namespace luxir

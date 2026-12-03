@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <span>
@@ -112,11 +113,9 @@ public:
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }
 
-  // A local directory where a task may spill scratch bytes it does not keep
-  // (see ScratchBytes), or empty to keep them in RAM. Empty for RAM
-  // directories and for ReadOnlyDirectory, which refuses every write and so
-  // is never a merge's output; a merge charges RAM-held scratch as it grows.
-  virtual std::string scratchPath() const { return {}; }
+  // The factory's node-private temporary root. RAM and read-only views have none.
+  const std::filesystem::path privateTemps;
+  explicit Directory(std::filesystem::path temps = {}) : privateTemps(std::move(temps)) {}
 
   // TODO: add a prefix option?
   // Appends; the appended range is sorted by name.  Sizes are a best-effort
