@@ -51,7 +51,6 @@ struct Manifest {
 
   static uint64_t fileEpoch(std::string_view name) {
     if (auto id = candidate(name); id.first) return id.second;
-    if (name.ends_with(".tmp")) name.remove_suffix(4);
     auto dot = name.rfind('.');
     if (dot == std::string_view::npos) return 0;
     auto end = name.find('_', dot);
@@ -59,7 +58,6 @@ struct Manifest {
   }
 
   static bool indexFile(std::string_view name) {
-    if (name.ends_with(".tmp")) return false;
     if (candidate(name).first || SchemaBinding::isFile(name) || isSourceFile(name)) return true;
     auto suffix = segmentFileSuffix(name);
     if (!suffix.starts_with('_')) return sortable(suffix);
