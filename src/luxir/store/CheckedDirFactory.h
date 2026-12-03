@@ -130,6 +130,7 @@ public:
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
     std::optional<PublicationVersion> applied;
     try { applied = delegate->publishFile(name, bytes, condition); }
+    catch (const PublicationNotApplied&) { throw; }
     catch (...) {
       std::lock_guard lock(mu_);
       unsyncedFiles_.insert(std::string(name)); // installation may have preceded the failure
@@ -141,6 +142,9 @@ public:
     }
     if (verbose_) LOG_DEBUG("CheckedDirectory: publishFile({}, applied={})", name, applied.has_value());
     return applied;
+  }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate->publicationRetryDelay(rounds);
   }
 
   std::optional<Publication> readPublished(std::string_view name) override { return delegate->readPublished(name); }

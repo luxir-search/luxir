@@ -7,6 +7,7 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 #include <atomic>
+#include <thread>
 
 using namespace luxir;
 using namespace luxir::test;
@@ -413,6 +414,46 @@ TEST_F(CollectionOwnershipTest, failedCreateRollsBackOnlyItsOwnIncarnation) {
   EXPECT_EQ("active", entry->state);
   EXPECT_EQ(2u, b->collections().catalog().incarnations("d").size()); // The retired first create keeps its reader window.
   EXPECT_EQ(1, b->getCollection("d")->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, createReconcilesTheInitialStateDirectorySyncFailure) {
+  auto path = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) / ("luxir-create-" + newUuid());
+  auto cleanup = scope_guard([&] { a.reset(); std::filesystem::remove_all(path); });
+  auto cfg = config("A");
+  cfg.store.backend = "fs";
+  cfg.store.data_dir = path;
+  a = std::make_unique<LuxirNode>(cfg);
+  auto& catalog = a->collections().catalog();
+  auto caller = std::this_thread::get_id();
+  std::filesystem::path initialDirectory;
+  int syncs = 0, syncsAtClaim = 0;
+  Signal::listen("catalogPublished", [&, caller](void* source, void*, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    if (source == &catalog && initialDirectory.empty()) {
+      if (auto entry = catalog.find("c")) initialDirectory = path / "t/t0/i" / entry->id;
+    }
+    return nullptr;
+  });
+  Signal::listen("fsDirectorySyncOpened", [&, caller](void* directory, void*, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    if (*(const std::filesystem::path*)directory == initialDirectory && ++syncs == 1) {
+      throw FileIOException("initial STATE directory sync failed");
+    }
+    return nullptr;
+  });
+  Signal::listen("publishOpened", [&, caller](void*, void* name, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    if (syncs && !syncsAtClaim && *(std::string_view*)name == "STATE") syncsAtClaim = syncs;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("catalogPublished");
+    Signal::unlisten("fsDirectorySyncOpened");
+    Signal::unlisten("publishOpened");
+  });
+  EXPECT_TRUE(a->createCollection("c")->getShard());
+  EXPECT_EQ(2, syncsAtClaim);
+  EXPECT_THROW(a->createCollection("c"), CollectionExistsError);
 }
 
 TEST_F(CollectionOwnershipTest, mutationRechecksAssignmentAfterAConflict) {

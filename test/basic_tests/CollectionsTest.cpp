@@ -9,6 +9,7 @@
 #include <future>
 #include <latch>
 #include <memory_resource>
+#include <thread>
 #include "luxir/server/CommitWaits.h"
 #include "luxir/server/Stats.h"
 #include "test/CollectionHelper.h"
@@ -52,6 +53,23 @@ TEST_F(CollectionsTest, installActivatesOnlyOverTheExpectedEntry) {
   auto again = collections.stage(CollectionId::of("main"), copy);
   collections.discard(again);
   EXPECT_EQ(std::vector<std::string>{copy}, storage.incarnations("main"));
+}
+
+TEST_F(CollectionsTest, copySnapshotPropagatesCertifiedStateFailure) {
+  auto manifest = Manifest::load(*storage.directory(selected));
+  auto caller = std::this_thread::get_id();
+  void* target = nullptr;
+  Signal::listen("publishWritten", [&, caller](void* source, void* name, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    auto file = *(std::string_view*)name;
+    if (file.starts_with(Manifest::kPrefix)) target = source;
+    if (source == target && file == "STATE") throw FileIOException("copied STATE was not installed");
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishWritten"); });
+  IncarnationState claimed;
+  EXPECT_THROW(copySnapshot(storage, "main", selected, manifest, false, &claimed), PublicationNotApplied);
+  EXPECT_TRUE(claimed.version.empty());
 }
 
 TEST_F(CollectionsTest, ownsOneCatalogPerTenant) {

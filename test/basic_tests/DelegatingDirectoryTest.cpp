@@ -6,9 +6,11 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include "luxir/store/CheckedDirFactory.h"
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/ReadOnlyDirectory.h"
+#include "luxir/store/VerifiedDirectory.h"
 
 using namespace luxir;
 
@@ -129,6 +131,23 @@ TEST(DelegatingDirectoryTest, factoryForwardsEverything) {
   factory.removeTree(root, path);
   EXPECT_TRUE(factory.children(root, "").empty());
   EXPECT_EQ(0u, memory->bytes());
+}
+
+TEST(DelegatingDirectoryTest, publicationBudgetComesFromTheBackend) {
+  class RetryRAM : public RAMDir {
+  public:
+    std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+      if (rounds == 2) return std::chrono::milliseconds(10);
+      return {};
+    }
+  };
+  auto forwarding = std::make_shared<DelegatingDirectory>(std::make_shared<RetryRAM>());
+  auto checked = std::make_shared<CheckedDirectory>(forwarding, CheckedDirMode::THROW);
+  ReadOnlyDirectory readOnly(checked, "t");
+  FileVerification verification;
+  VerifiedDirectory verified(readOnly, verification);
+  EXPECT_FALSE(verified.publicationRetryDelay(0));
+  EXPECT_EQ(std::chrono::milliseconds(10), verified.publicationRetryDelay(2));
 }
 
 TEST(DelegatingDirectoryTest, readOnlyRejectsEveryMutatorIncludingSizedCreate) {

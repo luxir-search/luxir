@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <exception>
 #include "Directory.h"
 
 namespace luxir {
@@ -31,10 +32,14 @@ struct IncarnationState {
   static void create(Directory& dir);
   // Follower ownership is local; source epochs occur only in the tip's name.
   static void install(Directory& dir, std::string_view tip);
-  // A swap whose outcome is unknown (the write or its read-back threw) is
-  // resolved by reading STATE and re-issuing the same conditional write, with
-  // bounded backoff. Only an outcome still unknown after that budget throws
-  // the original failure; the caller must then treat the tip as undecided.
-  void advance(Directory& dir, std::string_view tip);
+  // Advance against this version, resolving an unknown outcome by observation
+  // and an identical conditional replay within the directory's retry budget.
+  // Once the condition is refused, recovery only reads. A confirmed tip retained
+  // by a new owner succeeds and leaves this version fenced. Returns null on
+  // success or the first publishFile call's PublicationNotApplied exception
+  // if it certifies that the swap cannot apply. A durability barrier failure
+  // after possible installation, or during confirmation, throws and requires
+  // retaining the candidate, as does any other unrecovered failure.
+  [[nodiscard]] std::exception_ptr advance(Directory& dir, std::string_view tip);
 };
 }
