@@ -102,8 +102,7 @@ public:
 class MergeMessage : public UpdateMessage {
 public:
   UpdateMessage* forcedBy = nullptr;  // Client commit whose layout promise this merge completes.
-  // An earlier policy merge in this chain changed the layout.
-  bool publishOnDrain = false;
+  bool publishesIdleLayout = false;
 };
 
 }

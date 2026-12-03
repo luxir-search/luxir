@@ -261,6 +261,13 @@ public:
   // the ordinary policy's inputs. Ordinary selection and marking share a lock.
   uint64_t policyInputsGeneration = 0;
   bool sortWaitingForInverters = false;
+  // Under indexMutex. An idle swap can add debt while an earlier layout is publishing.
+  // A singleton swap can replace precisely this committed source generation.
+  struct IdleReplacement { uint64_t source, coveredGen, output, outputGen; };
+  std::vector<IdleReplacement> idleReplacements;
+  uint64_t ordinaryLayoutDue = 0; // Latest ordinary swap still owed a covering data commit.
+  bool layoutPublishing = false;
+  bool idleLayoutDue = false; // New swap or failed publication. A deferred generation waits for a data commit.
   // The node's --indexing.merge-factor, the default for the schema's merge
   // policy (MergePolicyContext::nodeMergeFactor). Protected by indexMutex.
   int32_t mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR;
@@ -861,8 +868,12 @@ private:
   // The policy's level for `seg` (stats, the mergeStart signal). Caller must
   // hold indexMutex.
   int32_t _mergeLevelLocked(SegInfo& seg);
+  void publishIdleReplacements(UpdateMessage& msg);
+  void finishLayoutPublication(bool idleOnly, bool published);
+  void segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std::pmr::memory_resource& arena);
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
   void segmentFlushBody(Inverter& inverter);
+  void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);
   bool finishCommitBody(UpdateMessage& msg);
   void deletePassBody();
   template <class Visit> bool forEachPassPacketLocked(uint64_t frontier, Visit&& visit);
@@ -914,6 +925,7 @@ public:
 
   // How long after the last flush a sort pass may start; negative disables
   // sort passes. Non-const so tests can run or hold them.
+  void activateIndexSort();
   static inline std::atomic<int64_t> sortPassIdleMs{5000};
   static inline std::chrono::milliseconds scratchRecheckDelay{30000};
 private:
@@ -950,7 +962,7 @@ private:
   void prepareDeletes(SegmentDeletes& target);
   uint64_t applyDeletes(const SegmentDeletes& target);
   enum class MergeNext { SELECT, PUBLISH, DONE };
-  MergeNext _drainMergeLocked(const MergeMessage& msg);
+  MergeNext _drainMergeLocked(MergeMessage& msg);
   MergeNext mergeSegmentsBody(MergeMessage& msg, SelectionFailures& skipped);
   std::once_flag sourceDictionaryRecovered;
   std::optional<StoredDictionaryRegistry::Token> sourceSeedToken;  // set at open, then read-only

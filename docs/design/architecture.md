@@ -56,11 +56,18 @@ Most of what follows depends on segments being immutable:
   `_version_`, and deletes that arrive during a merge map through the
   merge's doc map, monotone or not. Order does shape the layout (tied hit
   order, column zones, postings and points encodings), which is why it is
-  configurable. Nothing is sorted at flush, so ingest pays nothing: a
-  flushed segment is recorded as sorted only when its arrival order already
-  is, a merge sorts what it takes, and an idle writer rewrites the unsorted
-  segments left over, one at a time. Each segment records the order it is
-  in (`SegmentInfo.index_sort`).
+  configurable. A flush preserves arrival order and checks its finished
+  columns. A merge sorts the attainable prefix and an idle writer rewrites
+  remaining eligible segments one at a time. Readers may rely on the typed
+  prefix certified in each segment's `SegmentInfo.index_sort`. Disjoint sorted sources
+  use extents. Certified overlaps share a packed source-order tape for
+  forward emission and a compact monotone destination sequence for each
+  source. An inverted source owns its local permutation. Delete diffs use
+  the original live rank through the swap. Automatic merging reserves a
+  complete serial execution before buying parallel field lanes. A layout-only
+  publication after idle sorting replaces only matching source IDs and live
+  generations in the latest durable manifest. It preserves the update
+  watermark and unrelated segment records.
 
 ## Designed for modern hardware
 

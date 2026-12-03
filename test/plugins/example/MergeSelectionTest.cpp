@@ -1045,9 +1045,10 @@ TEST_F(MergeSelectionTest, orderStallTracksOnlyAdmittedLiveGenerations) {
   EXPECT_EQ(2, attempts);
   api::SchemaDef plain;
   plain.index_sort.emplace();
-  h.collection().updateSchema(plain, api::SchemaRequest_::Mode::SET);
   SignalGate swapped("mergeSwap");
-  check();
+  h.collection().updateSchema(plain, api::SchemaRequest_::Mode::SET);
+  ASSERT_TRUE(swapped.wait());
+  w->testDrain();
   EXPECT_EQ(1u, swapped.calls().size());
 }
 
