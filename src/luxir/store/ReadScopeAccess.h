@@ -12,6 +12,7 @@ namespace luxir {
 
 // Internal cached path shared by the public facade and the segment convenience seam.
 class ReadScopeAccess {
+  template<bool> friend class BasicResidentRead;
   using Entry = cache::ScopeOwner;
   ReadScope& scope;
   Entry* lastOwner = nullptr; // Borrowed until the scope is destroyed.
@@ -31,7 +32,7 @@ public:
     return *lastOwner;
   }
 
-  // A file-bound cursor for views copied out before the temporary scope ends.
+  // Recorded ordinal points still use a temporary ledger until their loader changes.
   class Temporary {
     friend class ReadScopeAccess;
     InputFile& file;
@@ -67,6 +68,9 @@ public:
 
   static ReadExtent extent(InputFile& file, uint64_t offset, uint64_t bytes) {
     return ReadExtent(file.imageBytes, offset, bytes);
+  }
+  bool allowsResidentRead() const noexcept {
+    return scope.scopeRole == ReadRole::REQUEST && scope.account && scope.account->allowsResidentRead();
   }
   static void check(InputFile& file, ReadExtent extent, PartKind kind) { file.checkRead(extent, kind); }
   static Entry& owner(ReadScope& scope, InputFile& file) {

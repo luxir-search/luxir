@@ -24,6 +24,14 @@ enum class HookPoint : uint8_t {
   OPEN_BUILT,      // open() looked up its identity, found nothing and built a state it has not yet published.
   CLOSE_BEGIN,     // A handle's last reference is gone; its close has not taken any lock yet.
   CLOSE_MARKED,    // The close marked its state as without a handle; the state is not yet looked at.
+  READER_BEFORE_CAS, // Before attempting one reader-count CAS.
+  READER_AFTER_CAS,  // After a successful CAS.
+  READER_BEFORE_RELEASE,
+  READER_AFTER_RELEASE,
+  FILL_PUBLISHING,   // Final bytes written; loadMu held, before the first lane becomes resident.
+  FILL_PUBLISHED,    // Resident states and summary published; loadMu held.
+  PASS_RETIRING,    // Before victim selection takes any chunk-group stripe.
+  BEFORE_RETIRE_CAS, // Under the group stripe, after the raw precheck.
   PASS_RETIRED,    // Victims are retired; the node table is not yet read.
   PASS_SNAPSHOT,   // The node count is read; no ledger node is scanned yet.
   SCAN_NODE,       // One more node has been scanned; others have not.

@@ -20,6 +20,7 @@ class InputFile {
   friend class ReadPart;
   friend class ReadScope;
   friend class ReadScopeAccess;
+  template<bool> friend class BasicResidentRead;
   friend class ReadRound;
   friend class ReadAdvice;
   friend class SegmentCore;
@@ -47,6 +48,8 @@ protected:
 public:
   InputFile(std::shared_ptr<cache::CacheCore> core, std::shared_ptr<ReadSource> source,
             std::shared_ptr<AllocationAccount> account);
+  InputFile(const InputFile&) = delete;
+  InputFile& operator=(const InputFile&) = delete;
   virtual ~InputFile() = default;
 
   virtual size_t size() { return (size_t)imageBytes; }

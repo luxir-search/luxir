@@ -1,0 +1,558 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <array>
+#include <latch>
+#include <stop_token>
+#include <thread>
+#include <type_traits>
+#include <gtest/gtest.h>
+
+#include "luxir/reader/StoredFieldsReader.h"
+#include "luxir/store/RAMReadSource.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/ResidentRead.h"
+#include "luxir/store/cache/CachedInputFile.h"
+#include "luxir/util/ApiError.h"
+
+namespace luxir::test {
+namespace {
+
+using cache::HookPoint;
+constexpr uint64_t chunk = 4096;
+
+class Entitlement final : public PinAccount {
+  bool unlimited;
+public:
+  explicit Entitlement(bool unlimited = true) : unlimited(unlimited) {}
+  bool allowsResidentRead() const noexcept override { return unlimited; }
+  void charge(uint64_t) override {}
+  void release(uint64_t) noexcept override {}
+};
+
+struct CacheImage {
+  std::shared_ptr<RAMReadSource> source;
+  std::shared_ptr<cache::RangeCache> cache;
+  std::unique_ptr<CachedInputFile> file;
+  ReadScope request{ReadRole::REQUEST, std::make_shared<Entitlement>()};
+  ReadScopeAccess pins{request};
+
+  explicit CacheImage(bool headroom = false, std::function<void(HookPoint)> hook = {}, uint32_t chunks = 4,
+                      std::function<bool()> discard = {}) {
+    auto bytes = std::shared_ptr<char[]>(new char[chunks * chunk]);
+    for (uint64_t i = 0; i < chunks * chunk; ++i) bytes[i] = expected(i);
+    source = std::make_shared<RAMReadSource>(bytes, chunks * chunk, ReadIdentity{"test", "resident", "file", "1"});
+    cache::CacheOptions opts;
+    opts.headroom = headroom;
+    opts.chunkBytes = chunk;
+    opts.capacityBytes = 8 * 1024 * 1024;
+    opts.reclaimReserveBytes = 0;
+    opts.testHook = std::move(hook);
+    opts.testFailDiscard = std::move(discard);
+    cache = std::make_shared<cache::RangeCache>(opts);
+    file = std::make_unique<CachedInputFile>(cache, source, nullptr);
+  }
+
+  static char expected(uint64_t offset) { return (char)(offset % 127 + 1); }
+  ReadRange range(uint64_t offset, uint64_t bytes = 1) const {
+    return ReadPart(*file, offset, bytes, PartKind::STORED).whole();
+  }
+  void warm(uint64_t offset, uint64_t size) {
+    ReadScope reads(ReadRole::OPERATION, {});
+    reads.pin(range(offset, size));
+  }
+  void warm() { warm(0, file->size()); }
+  uint8_t lane(uint32_t at) const {
+    auto handle = cache->open(source->identity(), source->size(), source, {});
+    return cache::rawStateAt(cache::pinFile(*handle)->states, at);
+  }
+  uint32_t count(uint32_t at) const { return lane(at) >> 3; }
+};
+
+TEST(ResidentReadTest, SlackCrossingSurvivesUnrelatedReclaimThenRefills) {
+  CacheImage f;
+  f.warm();
+  ResidentRead read(f.pins, *f.file);
+  auto view = read.tryBind(f.range(chunk - 1));
+  ASSERT_TRUE(view);
+  EXPECT_EQ(1u, f.count(0));
+  EXPECT_EQ(1u, f.count(1));
+  EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
+  EXPECT_EQ(cache::ABSENT, f.lane(2));
+  for (uint32_t i = 0; i <= kReadViewSlack; ++i) EXPECT_EQ(f.expected(chunk - 1 + i), view->data()[i]);
+  read.reset();
+  EXPECT_EQ(0u, f.count(0) + f.count(1));
+  EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
+  EXPECT_EQ(cache::ABSENT, f.lane(0));
+  EXPECT_EQ(cache::ABSENT, f.lane(1));
+  EXPECT_FALSE(read.tryBind(f.range(chunk - 1)));
+  f.warm(0, 2 * chunk - kReadViewSlack);
+  view = read.tryBind(f.range(chunk - 1));
+  ASSERT_TRUE(view);
+  for (uint32_t i = 0; i <= kReadViewSlack; ++i) EXPECT_EQ(f.expected(chunk - 1 + i), view->data()[i]);
+}
+
+// A real RAM source whose two half-chunk operations can be completed separately.
+class HalfChunkSource final : public ReadSource {
+  std::shared_ptr<ReadSource> inner;
+  ReadOp pending{};
+  ReadDone done;
+public:
+  explicit HalfChunkSource(std::shared_ptr<ReadSource> source) : inner(std::move(source)) {}
+  uint64_t size() const override { return inner->size(); }
+  const ReadIdentity& identity() const override { return inner->identity(); }
+  Shape shape() const override { return {0, chunk / 2, 1}; }
+  void read(std::span<const ReadOp> ops, ReadDone completion) noexcept override {
+    assert(ops.size() == 1 && !done);
+    pending = ops.front();
+    done = std::move(completion);
+  }
+  uint64_t pendingOffset() const { return pending.offset; }
+  void complete() {
+    assert(done);
+    auto op = pending;
+    inner->read(std::span(&op, 1), std::exchange(done, {}));
+  }
+};
+
+TEST(ResidentReadTest, LoadingSlackDeclinesUntilPublication) {
+  std::latch publishing(1), resume(1);
+  bool gate = false;
+  CacheImage f(false, [&](HookPoint point) {
+    if (gate && point == HookPoint::FILL_PUBLISHING) {
+      publishing.count_down();
+      resume.wait();
+    }
+  });
+  f.file.reset();
+  f.cache->settle();
+  auto source = std::make_shared<HalfChunkSource>(f.source);
+  f.file = std::make_unique<CachedInputFile>(f.cache, source, nullptr);
+  {
+    ReadScope warm(ReadRole::OPERATION, {});
+    ReadRound round(warm);
+    auto slot = round.require(f.range(0));
+    round.submit();
+    source->complete();
+    source->complete();
+    round.wait();
+    ASSERT_TRUE(round.ok(slot));
+  }
+  ResidentRead read(f.pins, *f.file);
+  ReadScope loader(ReadRole::OPERATION, {});
+  ReadRound round(loader);
+  auto slot = round.require(f.range(chunk));
+  round.submit();
+  EXPECT_EQ(cache::LOADING, f.lane(1));
+  EXPECT_FALSE(read.tryBind(f.range(chunk - 1)));
+  EXPECT_EQ(0u, f.count(0));
+
+  EXPECT_EQ(chunk, source->pendingOffset());
+  source->complete();
+  EXPECT_EQ(chunk + chunk / 2, source->pendingOffset());
+  EXPECT_EQ(cache::LOADING, f.lane(1));
+  EXPECT_FALSE(read.tryBind(f.range(chunk - 1)));
+  EXPECT_EQ(0u, f.count(0));
+
+  gate = true;
+  auto complete = std::thread([&] { source->complete(); });
+  publishing.wait();
+  EXPECT_EQ(cache::LOADING, f.lane(1));
+  EXPECT_FALSE(read.tryBind(f.range(chunk - 1)));
+  EXPECT_EQ(0u, f.count(0));
+  resume.count_down();
+  complete.join();
+  round.wait();
+  ASSERT_TRUE(round.ok(slot));
+  ASSERT_TRUE(read.tryBind(f.range(chunk - 1)));
+}
+
+TEST(ResidentReadTest, CountSaturationAndPhysicalBound) {
+  CacheImage f(false, {}, 129);
+  f.warm();
+  std::array<std::optional<ResidentRead>, 31> readers;
+  for (auto& reader : readers) {
+    reader.emplace(f.pins, *f.file);
+    ASSERT_TRUE(reader->tryBind(f.range(chunk)));
+  }
+  ResidentRead read(f.pins, *f.file);
+  EXPECT_FALSE(read.tryBind(f.range(chunk - 1)));
+  EXPECT_EQ(cache::ReaderDecline::SATURATED, read.lastDecline());
+  EXPECT_EQ(0u, f.count(0));
+  EXPECT_EQ(31u, f.count(1));
+  EXPECT_TRUE(read.tryBind(f.range(chunk, 0)));
+  EXPECT_EQ(31u, f.count(1));
+  readers[0].reset();
+  EXPECT_TRUE(read.tryBind(f.range(chunk - 1)));
+  EXPECT_EQ(31u, f.count(1));
+  EXPECT_FALSE(read.tryBind(f.range(0, 128 * chunk))); // Slack adds a chunk.
+  EXPECT_EQ(0u, f.count(0));
+  EXPECT_EQ(30u, f.count(1));
+  EXPECT_TRUE(read.tryBind(f.range(chunk, 128 * chunk))); // EOF clips it.
+  read.reset();
+}
+
+TEST(ResidentReadTest, LogicalResidencyMasksTheCountInWordsAndGroups) {
+  CacheImage f(false, {}, 64);
+  f.warm(0, 63 * chunk - kReadViewSlack);
+  ResidentRead read(f.pins, *f.file);
+  ASSERT_TRUE(read.tryBind(f.range(24 * chunk, 39 * chunk - kReadViewSlack)));
+  f.warm(63 * chunk, chunk);
+  auto handle = f.cache->open(f.source->identity(), f.source->size(), f.source, {});
+  auto* image = cache::pinFile(*handle);
+  EXPECT_EQ(cache::RESIDENT, cache::stateAt(image->states, 24));
+  EXPECT_EQ(1u, f.count(62));
+  EXPECT_EQ(1u, f.count(25));
+  EXPECT_TRUE(image->statesResident(24, 25));
+  EXPECT_TRUE(image->statesResident(0, 63));
+  EXPECT_TRUE(image->groupResident(0));
+  EXPECT_EQ(1u, cache::loadWord(image->summary) & 1);
+}
+
+TEST(ResidentReadTest, FiniteAndUnknownEntitlementsDecline) {
+  CacheImage f;
+  f.warm();
+  for (auto account : {std::shared_ptr<Entitlement>{}, std::make_shared<Entitlement>(false)}) {
+    ReadScope request(ReadRole::REQUEST, account);
+    ReadScopeAccess pins(request);
+    ResidentRead read(pins, *f.file);
+    EXPECT_FALSE(read.tryBind(f.range(0)));
+    EXPECT_STREQ("none", request.protection());
+  }
+  for (auto role : {ReadRole::OPERATION, ReadRole::PERSISTENT}) {
+    ReadScope scope(role, std::make_shared<Entitlement>());
+    ReadScopeAccess pins(scope);
+    ResidentRead read(pins, *f.file);
+    EXPECT_FALSE(read.tryBind(f.range(0)));
+    EXPECT_STREQ("none", scope.protection());
+  }
+  EXPECT_EQ(0u, f.count(0));
+}
+
+TEST(ResidentReadTest, ThrowingDecodeAndCancellationRelease) {
+  CacheImage f;
+  f.warm();
+  auto decode = [&] {
+    ResidentRead read(f.pins, *f.file);
+    auto frame = read.tryBind(f.range(0, 16));
+    if (!frame) throw std::logic_error("expected warm frame");
+    StoredChunkDecompressor decompressor(std::pmr::get_default_resource());
+    std::vector<char> scratch;
+    field_parts::Stored format{};
+    format.numChunks = 1;
+    format.maxChunkBytes = 64;
+    DecodedStoredChunk::decode({frame->data(), frame->size()}, {0, 0, 1}, format, nullptr, decompressor, scratch);
+  };
+  EXPECT_THROW(decode(), std::out_of_range);
+  EXPECT_EQ(0u, f.count(0));
+  std::stop_source cancellation;
+  auto readUntilCancelled = [&] {
+    ResidentRead read(f.pins, *f.file);
+    auto frame = read.tryBind(f.range(chunk - 1));
+    if (!frame) throw std::logic_error("expected warm frame");
+    cancellation.request_stop();
+    if (cancellation.stop_requested()) throw RequestError("request cancelled");
+  };
+  EXPECT_THROW(readUntilCancelled(), RequestError);
+  EXPECT_EQ(0u, f.count(0) + f.count(1));
+  EXPECT_EQ(4 * chunk, f.cache->reclaim(4 * chunk, true));
+}
+
+TEST(ResidentReadTest, RetiredDeclinesThenLedgerRescues) {
+  std::latch retired(1), rescueDone(1), freeing(1), finish(1);
+  CacheImage f(false, [&](HookPoint point) {
+    if (point == HookPoint::PASS_RETIRED) {
+      retired.count_down();
+      rescueDone.wait();
+    } else if (point == HookPoint::PASS_FREEING) {
+      freeing.count_down();
+      finish.wait();
+    }
+  });
+  f.warm();
+  ResidentRead read(f.pins, *f.file);
+  auto pass = std::thread([&] { EXPECT_EQ(chunk, f.cache->reclaim(2 * chunk, true)); });
+  retired.wait();
+  EXPECT_EQ(cache::RETIRED, f.lane(0));
+  EXPECT_FALSE(read.tryBind(f.range(0)));
+  EXPECT_EQ(0u, f.cache->stats().rescues);
+  EXPECT_TRUE(f.request.tryPin(f.range(0)));
+  EXPECT_EQ(1u, f.cache->stats().rescues);
+  EXPECT_TRUE(read.tryBind(f.range(0)));
+  rescueDone.count_down();
+  freeing.wait();
+  EXPECT_EQ(cache::FREEING, f.lane(1));
+  EXPECT_FALSE(read.tryBind(f.range(chunk)));
+  EXPECT_EQ(0u, f.count(0));
+  finish.count_down();
+  pass.join();
+}
+
+TEST(ResidentReadTest, RetirementWinsAgainstACASThatAlreadyLoadedTheWord) {
+  std::latch beforeCas(1), retry(1);
+  CacheImage f(false, [&](HookPoint point) {
+    if (point == HookPoint::READER_BEFORE_CAS) {
+      beforeCas.count_down();
+      retry.wait();
+    }
+  });
+  f.warm();
+  auto reader = std::thread([&] {
+    HookedResidentRead read(f.pins, *f.file);
+    EXPECT_FALSE(read.tryBind(f.range(0)));
+  });
+  beforeCas.wait();
+  EXPECT_EQ(chunk, f.cache->reclaim(chunk, true));
+  retry.count_down();
+  reader.join();
+  EXPECT_EQ(cache::ABSENT, f.lane(0));
+}
+
+TEST(ResidentReadTest, CASWinsAfterRetirementPrecheck) {
+  std::latch prechecked(1), resume(1), acquired(1);
+  bool pause = true;
+  CacheImage f(false, [&](HookPoint point) {
+    if (pause && point == HookPoint::BEFORE_RETIRE_CAS) {
+      prechecked.count_down();
+      resume.wait();
+    } else if (point == HookPoint::READER_AFTER_CAS) {
+      acquired.count_down();
+    }
+  }, 1);
+  f.warm();
+  HookedResidentRead read(f.pins, *f.file);
+  auto pass = std::thread([&] { EXPECT_EQ(0u, f.cache->reclaim(chunk, true)); });
+  prechecked.wait();
+  auto view = read.tryBind(f.range(0));
+  if (!view) {
+    resume.count_down();
+    pass.join();
+    FAIL() << "reader failed while retirement was paused";
+  }
+  acquired.wait();
+  resume.count_down();
+  pass.join();
+  EXPECT_EQ(0u, f.cache->stats().retiredChunks);
+  EXPECT_EQ(1u, f.count(0));
+  EXPECT_EQ(f.expected(0), (*view)[0]);
+  read.reset();
+  pause = false;
+  EXPECT_EQ(chunk, f.cache->reclaim(chunk, true));
+}
+
+TEST(ResidentReadTest, LastWordCASExhaustionRollsBackOnlyThePrefix) {
+  unsigned attempts = 0, successes = 0;
+  std::optional<ResidentRead> sibling;
+  std::optional<ResidentRead> prefixNeighbor;
+  std::optional<ReadRange> siblingRange;
+  CacheImage f(false, [&](HookPoint point) {
+    if (point == HookPoint::READER_AFTER_CAS) ++successes;
+    if (successes != 2 || point != HookPoint::READER_BEFORE_CAS) return;
+    if (++attempts % 2) {
+      EXPECT_TRUE(sibling->tryBind(*siblingRange));
+    } else {
+      sibling->reset();
+    }
+  }, 24);
+  f.warm();
+  sibling.emplace(f.pins, *f.file);
+  prefixNeighbor.emplace(f.pins, *f.file);
+  siblingRange = f.range(17 * chunk);
+  ASSERT_TRUE(prefixNeighbor->tryBind(f.range(0)));
+  HookedResidentRead read(f.pins, *f.file);
+  EXPECT_FALSE(read.tryBind(f.range(7 * chunk, 10 * chunk - kReadViewSlack)));
+  EXPECT_EQ(cache::ReaderDecline::CONTENTION, read.lastDecline());
+  EXPECT_EQ(cache::kReaderAttempts, attempts);
+  EXPECT_EQ(2u, successes);
+  EXPECT_EQ(1u, f.count(0));
+  for (uint32_t at = 1; at < 24; ++at) EXPECT_EQ(0u, f.count(at)) << at;
+  prefixNeighbor.reset();
+  sibling.reset();
+}
+
+TEST(ResidentReadTest, FailedDiscardIsNotReadable) {
+  bool fail = true;
+  CacheImage f(false, {}, 1, [&] { return fail; });
+  f.warm();
+  EXPECT_EQ(0u, f.cache->reclaim(chunk, true));
+  EXPECT_EQ(cache::STALE, f.lane(0));
+  ResidentRead read(f.pins, *f.file);
+  EXPECT_FALSE(read.tryBind(f.range(0)));
+  EXPECT_EQ(cache::ReaderDecline::NONRESIDENT, read.lastDecline());
+  EXPECT_EQ(0u, f.count(0));
+  fail = false;
+  f.warm();
+  ASSERT_TRUE(read.tryBind(f.range(0)));
+}
+
+TEST(ResidentReadTest, RescuedInteriorStaysCountedWhileNeighboursDiscard) {
+  std::latch scanned(1), rescued(1);
+  int discards = 0;
+  CacheImage f(false, [&](HookPoint point) {
+    if (point == HookPoint::PASS_SCANNED) {
+      scanned.count_down();
+      rescued.wait();
+    }
+    if (point == HookPoint::PASS_FREEING) ++discards;
+  }, 5);
+  f.warm();
+  ResidentRead read(f.pins, *f.file);
+  auto pass = std::thread([&] { EXPECT_EQ(4 * chunk, f.cache->reclaim(5 * chunk, true)); });
+  scanned.wait();
+  EXPECT_EQ(cache::RETIRED, f.lane(2));
+  EXPECT_TRUE(f.request.tryPin(f.range(2 * chunk)));
+  auto view = read.tryBind(f.range(2 * chunk));
+  EXPECT_TRUE(view);
+  rescued.count_down();
+  pass.join();
+  EXPECT_EQ(2, discards);
+  EXPECT_EQ(1u, f.count(2));
+  if (view) { EXPECT_EQ(f.expected(2 * chunk), (*view)[0]); }
+  for (uint32_t at : {0u, 1u, 3u, 4u}) EXPECT_EQ(cache::ABSENT, f.lane(at));
+}
+
+TEST(ResidentReadTest, IdentityAndSizeMismatchThrowAtBinding) {
+  static_assert(!std::is_copy_constructible_v<InputFile> && !std::is_move_constructible_v<InputFile>);
+  static_assert(!std::is_copy_assignable_v<InputFile> && !std::is_move_assignable_v<InputFile>);
+  for (bool headroom : {false, true}) {
+    SCOPED_TRACE(headroom);
+    CacheImage first(headroom), second;
+    auto h = first.cache->open(first.source->identity(), first.source->size(), first.source, {});
+    auto wrong = second.cache->open(second.source->identity(), second.source->size(), second.source, {});
+    auto& image = *cache::pinFile(*h);
+    auto* nodes = image.nodes;
+    image.nodes = cache::pinFile(*wrong)->nodes;
+    EXPECT_THROW(ResidentRead(first.pins, *first.file), std::invalid_argument);
+    image.nodes = nodes;
+    ++image.size;
+    EXPECT_THROW(ResidentRead(first.pins, *first.file), std::invalid_argument);
+    --image.size;
+    first.warm();
+    ResidentRead read(first.pins, *first.file);
+    EXPECT_TRUE(read.tryBind(first.range(0)));
+    EXPECT_STREQ(headroom ? "headroom" : "recorded", first.request.protection());
+  }
+}
+
+TEST(ResidentReadTest, LastExternalCloseAndReopenWithLiveCount) {
+  CacheImage f;
+  f.warm();
+  {
+    ResidentRead read(f.pins, *f.file);
+    auto view = read.tryBind(f.range(0));
+    ASSERT_TRUE(view);
+    f.file.reset();
+    f.cache->settle();
+    EXPECT_EQ(1u, f.cache->stats().files);
+    f.file = std::make_unique<CachedInputFile>(f.cache, f.source, nullptr);
+    ResidentRead reopened(f.pins, *f.file);
+    auto same = reopened.tryBind(f.range(0));
+    ASSERT_TRUE(same);
+    EXPECT_EQ(view->data(), same->data());
+    EXPECT_EQ(2u, f.count(0));
+    EXPECT_EQ(f.expected(0), (*view)[0]);
+    f.file.reset();
+  }
+  f.cache->settle();
+  EXPECT_EQ(0u, f.cache->stats().files);
+}
+
+TEST(ResidentReadTest, BothSidesOfHeadroomDrain) {
+  CacheImage f(true);
+  f.warm(0, 2 * chunk - kReadViewSlack);
+  ReadScope newRequest(ReadRole::REQUEST, std::make_shared<Entitlement>());
+  ReadScopeAccess newPins(newRequest);
+  std::optional<ResidentRead> recording;
+  {
+    ReadScope oldRequest(ReadRole::REQUEST, std::make_shared<Entitlement>());
+    ReadScopeAccess oldPins(oldRequest);
+    ResidentRead headroom(oldPins, *f.file);
+    EXPECT_TRUE(headroom.tryBind(f.range(0)));
+    EXPECT_EQ(0u, f.count(0));
+    EXPECT_EQ(0u, f.cache->reclaim(chunk, true));
+    ASSERT_TRUE(f.cache->stats().draining);
+    headroom.reset();
+    oldRequest.pin(f.range(2 * chunk)); // Materializes the ledger and moves the original ticket.
+    EXPECT_TRUE(headroom.tryBind(f.range(chunk)));
+    EXPECT_EQ(0u, f.count(1));
+    recording.emplace(newPins, *f.file);
+    EXPECT_TRUE(recording->tryBind(f.range(0)));
+    EXPECT_EQ(1u, f.count(0));
+    EXPECT_EQ(0u, f.cache->reclaim(chunk, true));
+  }
+  EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
+  EXPECT_EQ(1u, f.count(0));
+  recording.reset();
+  EXPECT_EQ(chunk, f.cache->reclaim(chunk, true));
+}
+
+#ifndef NDEBUG
+TEST(ResidentReadDeathTest, StaleViewAssertsAfterResetOrDestruction) {
+  CacheImage f;
+  f.warm();
+  std::optional<ResidentRead> read(std::in_place, f.pins, *f.file);
+  auto stale = read->tryBind(f.range(0));
+  ASSERT_TRUE(stale);
+  ASSERT_TRUE(read->tryBind(f.range(chunk)));
+  EXPECT_DEATH((void)stale->data(), "stale ResidentRead view");
+  auto released = read->tryBind(f.range(0));
+  ASSERT_TRUE(released);
+  auto subview = released->subspan(0, 1);
+  read->reset();
+  EXPECT_DEATH((void)subview.size(), "stale ResidentRead view");
+  auto destroyed = read->tryBind(f.range(0));
+  ASSERT_TRUE(destroyed);
+  read.reset();
+  EXPECT_DEATH((void)destroyed->size(), "stale ResidentRead view");
+}
+#endif
+
+TEST(ResidentReadTest, StressAgainstDirect) {
+  constexpr uint32_t chunks = 12;
+  CacheImage f(false, {}, chunks);
+  auto bytes = RAMInputFile::allocate(chunks * chunk);
+  for (uint32_t i = 0; i < chunks * chunk; ++i) bytes[i] = f.expected(i);
+  RAMInputFile direct(std::move(bytes), chunks * chunk);
+  ReadScope noCache(ReadRole::OPERATION, {});
+  auto expected = noCache.pin(ReadPart::wholeFile(direct, PartKind::STORED).whole());
+  f.warm();
+  std::latch start(7);
+  std::atomic<uint32_t> failures = 0, hits = 0;
+  std::atomic<bool> done = false;
+  std::vector<std::thread> readers;
+  for (uint32_t t = 0; t < 6; ++t) {
+    readers.emplace_back([&, t] {
+      ReadScope request(ReadRole::REQUEST, std::make_shared<Entitlement>());
+      ReadScopeAccess pins(request);
+      ResidentRead read(pins, *f.file);
+      start.arrive_and_wait();
+      for (uint32_t i = 0; i < 1500; ++i) {
+        uint64_t at = ((i * 73 + t * 3) % (chunks - 1) + 1) * chunk - 31;
+        auto range = f.range(at, 24);
+        if (auto view = read.tryBind(range)) {
+          if (memcmp(view->data(), expected.data() + at, 24 + kReadViewSlack) != 0) ++failures;
+          ++hits;
+          read.reset();
+        } else {
+          ReadScope refill(ReadRole::OPERATION, {});
+          auto refilled = refill.pin(range);
+          if (memcmp(refilled.data(), expected.data() + at, 24 + kReadViewSlack) != 0) ++failures;
+        }
+      }
+    });
+  }
+  auto reclaimer = std::thread([&] {
+    start.arrive_and_wait();
+    while (!done.load()) f.cache->reclaim(2 * chunk, true);
+  });
+  for (auto& reader : readers) reader.join();
+  done.store(true);
+  reclaimer.join();
+  EXPECT_EQ(0u, failures.load());
+  EXPECT_GT(hits.load(), 0u);
+  EXPECT_GT(f.cache->stats().discardedChunks, 0u);
+  for (uint32_t i = 0; i < chunks; ++i) EXPECT_EQ(0u, f.count(i));
+}
+
+} // namespace
+} // namespace luxir::test

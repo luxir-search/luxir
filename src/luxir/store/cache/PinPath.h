@@ -26,6 +26,7 @@
 #include <thread>
 #include <version>
 #include "CacheBudget.h"
+#include "CacheOptions.h"
 #include "CoverSet.h"
 #include "luxir/store/CacheCore.h"
 
@@ -93,21 +94,28 @@ inline constexpr uint32_t kNoRec = 0xffffffffu;
 inline constexpr uint32_t kNodeRecs = 80;
 inline constexpr uint32_t kNodeSlotBits = 7;  // Bits of a record reference that name the slot in its node.
 
-// Chunk states are byte lanes of 64-bit words, eight chunks to a word, and every access is an atomic
-// operation on the whole word: a range check reads words, and a transition is a compare-exchange
-// that leaves the other seven lanes as it found them. The words are plain integers in zeroed
-// storage, reached through std::atomic_ref, so no atomic object is conjured from raw memory.
+// Eight byte lanes per atomic word, with state in bits 0..2 and readers in bits 3..7.
+// State transitions compare a raw zero-reader lane. Logical state readers ignore the count.
+inline constexpr uint8_t kStateMask = 7;
+inline constexpr uint8_t kReaderUnit = 8;
+inline constexpr uint8_t kReaderMask = 0xf8;
+inline constexpr uint64_t kEveryLaneState = 0x0707070707070707ull;
 inline constexpr uint64_t kEveryLaneResident = 0x0202020202020202ull;
+inline constexpr uint64_t kResidentReadBytes = 512 * 1024;
 
 inline uint64_t loadWord(const uint64_t* word, std::memory_order order = std::memory_order_seq_cst) noexcept {
   return std::atomic_ref<uint64_t>(*const_cast<uint64_t*>(word)).load(order);
 }
-inline uint8_t stateAt(const uint64_t* words, uint64_t chunk,
-                       std::memory_order order = std::memory_order_seq_cst) noexcept {
+inline uint8_t rawStateAt(const uint64_t* words, uint64_t chunk,
+                          std::memory_order order = std::memory_order_seq_cst) noexcept {
   return (uint8_t)(loadWord(words + (chunk >> 3), order) >> ((chunk & 7) * 8));
 }
-// Moves one chunk from one state to another. False, changing nothing, when it is in a third.
-inline bool moveState(uint64_t* words, uint64_t chunk, uint8_t from, uint8_t to) noexcept {
+inline uint8_t stateAt(const uint64_t* words, uint64_t chunk,
+                       std::memory_order order = std::memory_order_seq_cst) noexcept {
+  return rawStateAt(words, chunk, order) & kStateMask;
+}
+// Moves one exact zero-reader lane, preserving all sibling states and counts.
+inline bool moveState(uint64_t* words, uint64_t chunk, ChunkState from, ChunkState to) noexcept {
   std::atomic_ref<uint64_t> word(words[chunk >> 3]);
   uint32_t shift = (uint32_t)(chunk & 7) * 8;
   uint64_t seen = word.load();
@@ -117,11 +125,8 @@ inline bool moveState(uint64_t* words, uint64_t chunk, uint8_t from, uint8_t to)
     if (word.compare_exchange_weak(seen, next)) return true;
   }
 }
-inline void setState(uint64_t* words, uint64_t chunk, uint8_t to) noexcept {
-  std::atomic_ref<uint64_t> word(words[chunk >> 3]);
-  uint32_t shift = (uint32_t)(chunk & 7) * 8;
-  uint64_t seen = word.load();
-  while (!word.compare_exchange_weak(seen, (seen & ~((uint64_t)0xff << shift)) | ((uint64_t)to << shift))) {}
+inline void moveOwnedState(uint64_t* words, uint64_t chunk, ChunkState from, ChunkState to) noexcept {
+  if (!moveState(words, chunk, from, to)) std::terminate();
 }
 
 // One pin: the chunks [first, last] of a file. A removed slot has file == kNoFile.
@@ -332,6 +337,70 @@ public:
 };
 
 // The fields of a cached file that a pin reads. None is written after open.
+enum class ReaderDecline : uint8_t { NONE, NONRESIDENT, SATURATED, CONTENTION };
+inline constexpr unsigned kReaderAttempts = 256;
+inline constexpr uint64_t kEveryLaneReader = 0x0808080808080808ull;
+
+inline uint64_t readerUnits(uint32_t first, uint32_t last) noexcept {
+  return kEveryLaneReader & (~0ull << ((first & 7) * 8)) & (~0ull >> ((7 - (last & 7)) * 8));
+}
+
+template<bool Single> inline ReaderDecline readerState(uint64_t seen, uint64_t units) noexcept {
+  if ((seen & (units - (units >> 3))) != units >> 2) return ReaderDecline::NONRESIDENT;
+  if constexpr (Single) {
+    if ((seen & (units * 31)) == units * 31) return ReaderDecline::SATURATED;
+  } else {
+    if (seen & (seen >> 1) & (seen >> 2) & (seen >> 3) & (seen >> 4) & units) {
+      return ReaderDecline::SATURATED;
+    }
+  }
+  return ReaderDecline::NONE;
+}
+
+template<bool Single, bool Hooks>
+[[gnu::noinline]] ReaderDecline retryReaders(std::atomic_ref<uint64_t> word, uint64_t units,
+    uint64_t seen, const std::function<void(HookPoint)>* hook) noexcept {
+  for (unsigned attempt = 1; attempt < kReaderAttempts; ++attempt) {
+    auto decline = readerState<Single>(seen, units);
+    if (decline != ReaderDecline::NONE) return decline;
+    if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_CAS);
+    if (word.compare_exchange_weak(seen, seen + units)) {
+      if constexpr (Hooks) (*hook)(HookPoint::READER_AFTER_CAS);
+      return ReaderDecline::NONE;
+    }
+    cpuRelax();
+  }
+  auto decline = readerState<Single>(seen, units);
+  return decline == ReaderDecline::NONE ? ReaderDecline::CONTENTION : decline;
+}
+
+template<bool Single, bool Hooks>
+[[gnu::always_inline]] inline ReaderDecline acquireReaders(uint64_t& state, uint64_t units,
+    const std::function<void(HookPoint)>* hook) noexcept {
+  std::atomic_ref<uint64_t> word(state);
+  uint64_t seen = word.load();
+  auto decline = readerState<Single>(seen, units);
+  if (decline != ReaderDecline::NONE) return decline;
+  if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_CAS);
+  if (!word.compare_exchange_weak(seen, seen + units)) [[unlikely]] {
+    return retryReaders<Single, Hooks>(word, units, seen, hook);
+  }
+  if constexpr (Hooks) (*hook)(HookPoint::READER_AFTER_CAS);
+  return ReaderDecline::NONE;
+}
+
+template<bool Hooks>
+[[gnu::always_inline]] inline void releaseReaders(uint64_t& state, uint64_t units,
+    const std::function<void(HookPoint)>* hook) noexcept {
+  if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_RELEASE);
+  auto old = std::atomic_ref<uint64_t>(state).fetch_sub(units);
+  // Each held lane is resident and nonzero, so subtraction cannot borrow from its neighbor.
+  assert((old & (units - (units >> 3))) == units >> 2);
+  assert(((old | (old >> 1) | (old >> 2) | (old >> 3) | (old >> 4)) & units) == units);
+  (void)old;
+  if constexpr (Hooks) (*hook)(HookPoint::READER_AFTER_RELEASE);
+}
+
 struct PinFile {
   char* base = nullptr;        // The reservation: file byte i lives at base + i.
   uint64_t size = 0;
@@ -339,11 +408,13 @@ struct PinFile {
   uint32_t shift = 0;          // log2 of the chunk size.
   uint32_t chunks = 0;
   uint32_t tailCharge = 0;     // Bytes charged for the last chunk: its pages.
-  uint64_t* states = nullptr;  // One ChunkState per chunk, eight to a word.
+  uint64_t* states = nullptr;  // Eight state/count lanes per word.
   uint64_t* summary = nullptr; // One bit per whole group of 64 chunks: all resident.
   uint8_t* ages = nullptr;     // Sweeps of the clock hand a resident chunk still survives.
   std::atomic<uint64_t>* rescues = nullptr;  // The engine's count of chunks an asker took back.
   const NodeTable* nodes = nullptr;          // The engine's node table: which engine the file belongs to.
+
+  const std::function<void(HookPoint)>* readHook = nullptr; // Set only for tests.
 
   uint64_t chunkBytes() const noexcept { return (uint64_t)1 << shift; }
   // The bytes charged for the chunks [first, end).
@@ -353,44 +424,53 @@ struct PinFile {
   uint64_t chargeFor(CoverSet::Delta delta, uint32_t last) const noexcept {
     return ((uint64_t)delta.chunks << shift) - (delta.last && last + 1 == chunks ? chunkBytes() - tailCharge : 0);
   }
+  static bool residentWord(uint64_t difference) noexcept {
+    if (!difference) [[likely]] return true;
+    return !(difference & kEveryLaneState);
+  }
   bool statesResident(uint32_t first, uint32_t last) const noexcept {
     uint64_t word = first >> 3;
     uint64_t lastWord = last >> 3;
     uint64_t head = ~(uint64_t)0 << ((first & 7) * 8);
     uint64_t tail = ~(uint64_t)0 >> ((7 - (last & 7)) * 8);
-    if (word == lastWord) return ((loadWord(states + word) ^ kEveryLaneResident) & head & tail) == 0;
-    if ((loadWord(states + word) ^ kEveryLaneResident) & head) return false;
+    if (word == lastWord) return residentWord((loadWord(states + word) ^ kEveryLaneResident) & head & tail);
+    if (!residentWord((loadWord(states + word) ^ kEveryLaneResident) & head)) return false;
     for (++word; word < lastWord; ++word) {
-      if (loadWord(states + word) != kEveryLaneResident) return false;
+      if (!residentWord(loadWord(states + word) ^ kEveryLaneResident)) return false;
     }
-    return ((loadWord(states + lastWord) ^ kEveryLaneResident) & tail) == 0;
+    return residentWord((loadWord(states + lastWord) ^ kEveryLaneResident) & tail);
   }
   bool groupResident(uint32_t group) const noexcept {
     const uint64_t* at = states + ((uint64_t)group << 3);
     for (uint32_t i = 0; i < 8; ++i) {
-      if (loadWord(at + i) != kEveryLaneResident) return false;
+      if (!residentWord(loadWord(at + i) ^ kEveryLaneResident)) return false;
     }
     return true;
   }
   bool rangeResidentLarge(uint32_t first, uint32_t last) const noexcept; // Through the summary.
   bool rangeResident(uint32_t first, uint32_t last) const noexcept {
-    if (first == last) return stateAt(states, first) == RESIDENT;
+    if (first == last) {
+      uint8_t lane = rawStateAt(states, first);
+      if (lane == RESIDENT) [[likely]] return true;
+      return (lane & kStateMask) == RESIDENT;
+    }
     return rangeResidentLarge(first, last);
   }
   bool rangeResidentOrRescue(uint32_t first, uint32_t last) noexcept;
   // The caller's record is in place. True when every chunk was seen RESIDENT after that, taking back
   // any the coordinator had retired.
   bool residentOrRescue(uint32_t first, uint32_t last) noexcept {
-    if (first == last && stateAt(states, first) == RESIDENT) return true;  // Most pins are one chunk.
+    if (first == last && rawStateAt(states, first) == RESIDENT) return true;  // Most pins are one chunk.
     return rangeResidentOrRescue(first, last);
   }
   // Small pins keep their chunks young; large ones rely on the restore skip.
   void touch(uint32_t first, uint32_t last) noexcept {
     if (last - first >= 4) return;
-    for (uint64_t c = first; c <= last; ++c) {
-      std::atomic_ref<uint8_t> age(ages[c]);
-      if (!age.load(std::memory_order_relaxed)) age.store(1, std::memory_order_relaxed);
-    }
+    for (uint64_t c = first; c <= last; ++c) touchOne((uint32_t)c);
+  }
+  void touchOne(uint32_t chunk) noexcept {
+    std::atomic_ref<uint8_t> age(ages[chunk]);
+    if (!age.load(std::memory_order_relaxed)) age.store(1, std::memory_order_relaxed);
   }
 };
 

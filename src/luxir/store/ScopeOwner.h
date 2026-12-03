@@ -7,6 +7,7 @@
 
 namespace luxir::cache {
 struct PinLedger;
+struct NodeTable;
 
 // Caller-owned scope storage, constructed by its core; recording has no headroom tail.
 class ScopeOwner {
@@ -28,6 +29,7 @@ protected:
 public:
   [[gnu::always_inline]] virtual ~ScopeOwner() { if (others) releaseOthers(); }
   virtual bool headroom() const noexcept { return false; }
+  virtual const NodeTable* pinNodes() const noexcept { return nullptr; }
   virtual const std::shared_ptr<Ledger>& getLedger(ReadRole, const std::shared_ptr<PinAccount>&) { return ledger; }
   virtual std::optional<ReadView> tryPin(FileState& file, ReadExtent extent, PartKind kind);
   virtual void advise(std::span<const CacheRead> reads) noexcept;
