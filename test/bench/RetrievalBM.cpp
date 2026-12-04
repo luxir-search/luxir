@@ -909,13 +909,110 @@ TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, slack, CursorTrace::SLACK)->I
 TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, missing_neighbour, CursorTrace::MISSING_NEIGHBOUR)->Iterations(200'000);
 #endif
 
-static void BM_OrdinalPoints(benchmark::State& state, bool direct, bool force) {
-  BM_IdPage(state, 100, 0, false, direct, !direct, force, 0, false, true);
+static void BM_OrdinalPoints(benchmark::State& state, bool direct, bool force, int rows = 100) {
+  BM_IdPage(state, rows, 0, false, direct, !direct, force, 0, false, true);
 }
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_whole, true, false);
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_points, true, true);
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, residual_whole, false, false);
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, residual_points, false, true);
+
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_whole10, true, false, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_points10, true, true, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, residual_whole10, false, false, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, residual_points10, false, true, 10);
+
+static void BM_OrdinalWholePath(benchmark::State& state, bool array) {
+  constexpr int32_t rows = 100;
+  CollectionHelper helper("retrieval_ordinal_whole");
+  helper.clear();
+  SchemaBuilder schema;
+  auto& tags = schema.field("tags_ss");
+  tags.type = api::FieldDef::FieldClass::STRING;
+  tags.multi = api::FieldDef::MultiMode::ARRAY;
+  tags.column = true;
+  schema.set(helper.collection());
+
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < rows; ++doc) {
+    auto id = std::to_string(doc);
+    auto row = flatdoc("id", id);
+    if (doc % 4 == 1) row.emplace_back("value_s", "value-" + id);
+    if (doc % 4 != 0) row.emplace_back("tags_ss", vecs("z-" + id, "a-" + id, "z-" + id));
+    docs.push_back(std::move(row));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto direct = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, direct->segments().size());
+  auto& postings = direct->segments().front().postingsReader();
+  ASSERT_EQ(rows, postings.maxDoc());
+  const auto* scalar = postings.fieldInfo("value_s");
+  const auto* multi = postings.fieldInfo("tags_ss");
+  ASSERT_TRUE(scalar && scalar->ordColumn());
+  ASSERT_TRUE(multi && multi->ordColumn());
+  ASSERT_EQ(field_parts::OrdIndexing::RANK, scalar->ordColumn()->indexing);
+  ASSERT_FALSE(scalar->endValueRanks());
+  ASSERT_TRUE(multi->endValueRanks());
+  DocsReader ranks(postings, *scalar);
+  bool differentRank = false;
+  for (int32_t doc = 0; doc < rows; ++doc) {
+    int32_t rank = ranks.rankOf(doc);
+    differentRank |= rank >= 0 && rank != doc;
+  }
+  ASSERT_TRUE(differentRank);
+
+  BenchmarkReadIndex index(*writer);
+  const char* name = array ? "tags_ss" : "value_s";
+  auto& field = array ? *multi : *scalar;
+  if (index.engine()) {
+    auto& cached = index.reader()->segments().front().postingsReader();
+    ASSERT_TRUE(cached.core().isCached(field.ordColumn()->values()));
+  }
+  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().allQuery().fields({name}).limit(rows).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  {
+    auto expected = request(direct);
+    auto actual = request(index.reader());
+    ASSERT_OK(expected);
+    ASSERT_OK(actual);
+    ASSERT_EQ(rows, expected->docList()->row_count);
+    ASSERT_EQ(rows, actual->docList()->row_count);
+    const auto& want = expected->docList()->columns.at(name).kind;
+    const auto& got = actual->docList()->columns.at(name).kind;
+    ASSERT_EQ(want.index(), got.index());
+    if (array) {
+      auto wantRows = std::get<api::ArrArrStr>(want).v;
+      auto gotRows = std::get<api::ArrArrStr>(got).v;
+      ASSERT_EQ((size_t)rows, wantRows.size());
+      ASSERT_EQ(wantRows.size(), gotRows.size());
+      ASSERT_TRUE(std::ranges::any_of(wantRows, [](const auto& row) { return row.v.empty(); }));
+      ASSERT_TRUE(std::ranges::any_of(wantRows, [](const auto& row) {
+        return row.v.size() == 3 && row.v[0] > row.v[1] && row.v[0] == row.v[2];
+      }));
+      for (size_t row = 0; row < wantRows.size(); ++row) {
+        ASSERT_TRUE(std::ranges::equal(wantRows[row].v, gotRows[row].v));
+      }
+    } else {
+      const auto& wantValues = std::get<api::ColStr>(want);
+      const auto& gotValues = std::get<api::ColStr>(got);
+      ASSERT_EQ((size_t)rows, wantValues.v.size());
+      ASSERT_EQ(wantValues.missing_val, gotValues.missing_val);
+      ASSERT_GT(std::ranges::count(wantValues.v, wantValues.missing_val), 0);
+      ASSERT_TRUE(std::ranges::equal(wantValues.v, gotValues.v));
+    }
+  }
+  state.counters["rows"] = rows;
+  state.counters["present_rows"] = field.docsWithField;
+  measurePage(state, index, request);
+}
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalWholePath, rank_scalar, false);
+LUXIR_BENCHMARK_CAPTURE(BM_OrdinalWholePath, physical_array, true);
 
 static bool indexLargeOrdinals(CollectionHelper& helper, bool predicted, int hits, bool clustered) {
   constexpr int docsCount = 270'000;
