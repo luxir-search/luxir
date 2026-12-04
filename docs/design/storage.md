@@ -114,7 +114,12 @@ The cache handles residency, concurrent fill sharing and eviction. Each
 operation tells its source whether it is advisory and whether it includes
 metadata, so a remote source can schedule demand and metadata first. A fill
 becomes required when a required read joins it before the cache issues the
-next operation.
+next operation. A scope can carry a `ReadContext`: a deadline, a stop token and
+counters for the requests and bytes sources spend. A fill passes the context of
+the read that started it (or of the first demand to join it as unissued advice)
+to its operations and keeps it alive until they complete. The cache enforces
+neither the deadline nor the stop token; they tell a remote source when to stop
+waiting for connections, admission or retries on a reader's behalf.
 
 The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
 `--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range

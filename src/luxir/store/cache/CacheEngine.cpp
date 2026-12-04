@@ -1557,7 +1557,9 @@ public:
     if (extent.fileSize() != file.pin.size) Engine::throwSizeMismatch();
     return tryPinHeadroom(engine->pinNodes(), file.pin, extent);
   }
-  void advise(std::span<const CacheRead> reads) noexcept override { engine->submit(nullptr, {}, reads, {}); }
+  void advise(std::span<const CacheRead> reads, const ReadContextPtr& context) noexcept override {
+    engine->submit(nullptr, {}, reads, {}, context);
+  }
 };
 // Enrollment, ticket construction and its unwind state are absent from the closed-gate path.
 [[gnu::noinline]] ScopeOwner* admitHeadroom(const std::shared_ptr<CacheCore>& core, Engine& engine,
@@ -1601,8 +1603,8 @@ std::optional<ReadView> RangeCache::tryPin(Ledger& ledger, FileState& file, Read
 }
 
 void RangeCache::submit(Ledger& round, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
-                        CacheDone done) noexcept {
-  engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, std::move(done));
+                        CacheDone done, const ReadContextPtr& context) noexcept {
+  engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, std::move(done), context);
 }
 
 void RangeCache::adopt(Ledger& parent, Ledger& round) noexcept {

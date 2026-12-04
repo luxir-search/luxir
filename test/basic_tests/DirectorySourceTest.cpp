@@ -78,8 +78,9 @@ public:
     return inner->tryPin(ledger, file, extent, kind);
   }
   void submit(cache::Ledger& round, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
-    inner->submit(round, required, advisory, std::move(done));
+      std::span<const cache::CacheRead> advisory, cache::CacheDone done,
+      const ReadContextPtr& context) noexcept override {
+    inner->submit(round, required, advisory, std::move(done), context);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
