@@ -469,6 +469,59 @@ TEST_P(CacheCoreConformance, AdvisorySurvivesRoundAndDemandJoinsOneFetch) {
   EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
 }
 
+TEST_P(CacheCoreConformance, OpsSayWhetherTheyAreAdvisoryAndHoldMetadata) {
+  Harness h(GetParam());
+  auto count = std::make_shared<CountingReadSource>(h.ram(4 * CHUNK));
+  auto file = h.open(count);
+  Scope scope(h);
+  auto issued = [&](size_t ops) {
+    await([&] { return count->snapshot().submissions.size() == ops; });
+    return count->snapshot().submissions.back();
+  };
+  scope.pin(range(file, count->size(), 0, 1, PartKind::DOCS));
+  auto data = issued(1);
+  EXPECT_FALSE(data.advisory) << "[cache contract] a required read is not advisory";
+  EXPECT_FALSE(data.metadata) << "[cache contract] docs are data";
+  scope.pin(range(file, count->size(), CHUNK, 1, PartKind::CATALOG));
+  auto catalog = issued(2);
+  EXPECT_FALSE(catalog.advisory) << "[cache contract] a required read is not advisory";
+  EXPECT_TRUE(catalog.metadata) << "[cache contract] a catalog is metadata";
+  { auto round = scope.round(); round.advise(range(file, count->size(), 2 * CHUNK, 1, PartKind::POSITIONS)); round.submit(); }
+  auto advice = issued(3);
+  EXPECT_TRUE(advice.advisory) << "[cache contract] advice alone is advisory";
+  EXPECT_FALSE(advice.metadata) << "[cache contract] positions are data";
+  { auto round = scope.round(); round.advise(range(file, count->size(), 3 * CHUNK, 1, PartKind::TERM_TRIE)); round.submit(); }
+  auto trie = issued(4);
+  EXPECT_TRUE(trie.advisory) << "[cache contract] advice alone is advisory";
+  EXPECT_TRUE(trie.metadata) << "[cache contract] a term trie is metadata";
+}
+
+TEST_P(CacheCoreConformance, DemandJoiningQueuedAdviceIssuesARequiredOp) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(h.ram(4 * CHUNK));
+  auto count = std::make_shared<CountingReadSource>(gate);
+  auto file = h.open(count);
+  ASSERT_EQ(1u, count->shape().concurrency);
+  Scope scope(h);
+  auto first = scope.round();
+  auto later = scope.round();
+  DrainGate drain{gate};
+  first.require(range(file, count->size(), 0, 1)); first.submit();
+  await([&] { return gate->pending().size() == 1; });
+  // Queued behind the op in flight: nothing has been issued for it yet.
+  { auto advice = scope.round(); advice.advise(range(file, count->size(), 2 * CHUNK, 1)); advice.submit(); }
+  later.require(range(file, count->size(), 2 * CHUNK, 1, PartKind::COLUMN_INDEX)); later.submit();
+  gate->complete(gate->pending()[0]);
+  first.wait(); ASSERT_TRUE(first.ok(0));
+  await([&] { return gate->pending().size() == 1; });
+  gate->complete(gate->pending()[0]);
+  later.wait(); ASSERT_TRUE(later.ok(0));
+  auto counts = count->snapshot();
+  ASSERT_EQ(2u, counts.submissions.size());
+  EXPECT_FALSE(counts.submissions[1].advisory) << "[cache contract] a demand that joins queued advice is required";
+  EXPECT_TRUE(counts.submissions[1].metadata) << "[cache contract] the joining demand reads metadata";
+}
+
 TEST_P(CacheCoreConformance, AdvisoryAloneNeverChargesPinsOrReportsFailure) {
   Harness h(GetParam());
   auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));

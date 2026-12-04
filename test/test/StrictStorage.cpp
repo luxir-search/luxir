@@ -250,14 +250,7 @@ class StrictInputFile : public InputFile {
   std::shared_ptr<StrictFileState> state;
 
   void checkRead(ReadExtent extent, PartKind kind) const override {
-    bool metadata = false;
-    switch (kind) {
-      case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL:
-      case PartKind::TERM_OFFSETS: case PartKind::TERM_TRIE: case PartKind::COLUMN_INDEX:
-      case PartKind::POINTS_INDEX: case PartKind::STORED_INDEX: case PartKind::ID_FILTER:
-      case PartKind::VERSIONS: metadata = true; break;
-      default: break;
-    }
+    bool metadata = isMetadata(kind);
     state->checkClass(extent.offset(), extent.length(), metadata);
     if (state->readsWholeFile(extent.offset(), extent.length(), extent.fileSize())) state->wholeFile();
     state->checked(extent, kind, metadata);
