@@ -3,11 +3,16 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <format>
+#include <memory>
+#include <vector>
 #include <span>
 #include <stdexcept>
 #include "StrColReader.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/codec/VectorCodec.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/screaming.h"
@@ -27,16 +32,65 @@ class VectorReader {
   StrColReader column;
   VectorEncoding vectorEncoding;
   int32_t dimensions;
+  // Deferred columns only. A batch pins its ranges in one operation scope and
+  // releases them all when the scope goes; `batches` is sorted by file offset
+  // and its ranges are disjoint. A read that no batch covers pins its row in
+  // `singles`, which is replaced every SINGLE_PINS rows so a sparse walk keeps
+  // a bounded set pinned. A reader belongs to one thread, so this needs no lock.
+  struct Batch {
+    std::unique_ptr<OperationReadScope> pins;
+    std::vector<std::pair<uint64_t, ReadView>> views;  // file offset, pinned bytes
+  };
+  mutable std::vector<Batch> batches;
+  mutable std::unique_ptr<OperationReadScope> singles;
+  mutable uint32_t singlePins = 0;
+  static constexpr uint32_t SINGLE_PINS = 256;
+
+  const char* pinnedRow(int64_t valueRank) const {
+    uint64_t offset = rowOffset(valueRank), length = (uint64_t)valueBytes();
+    for (size_t b = 0; b < batches.size(); b++) {
+      auto& views = batches[b].views;
+      auto it = std::upper_bound(views.begin(), views.end(), offset,
+          [](uint64_t value, const auto& entry) { return value < entry.first; });
+      if (it == views.begin()) continue;
+      auto& [start, view] = *std::prev(it);
+      if (offset + length > start + view.size()) continue;
+      const char* row = view.data() + (offset - start);
+      // Reads move forward: release the batches behind this one.
+      if (b > 0) batches.erase(batches.begin(), batches.begin() + (ptrdiff_t)b);
+      return row;
+    }
+    // Not pinned ahead: one blocking range read, kept apart from the batches.
+    if (!singles || ++singlePins >= SINGLE_PINS) {
+      singles.reset();
+      singles = std::make_unique<OperationReadScope>();
+      singlePins = 0;
+    }
+    return singles->scope.pin(rowRange(valueRank, valueRank + 1)).data();
+  }
+
+  uint64_t rowOffset(int64_t valueRank) const {
+    return (uint64_t)column.valuesOffset() + (uint64_t)valueRank * (uint64_t)valueBytes();
+  }
 
 public:
+  /// WHOLE pins the column's value bytes at open. DEFERRED leaves them on a
+  /// cached image (storage that fills by range, such as an object store),
+  /// where pinning them would fill the whole column: planning, filter folds
+  /// and rank-live bitmaps read only the has-field bitset and the mono
+  /// columns, and vectors are read through pin() batches and the windows the
+  /// caller pins. On a direct image (RAM, a mapping) the values are mapped
+  /// either way and deferred() is false.
+  enum class Values { WHOLE, DEFERRED };
+
   /// The encoding recorded on a vector field's column descriptor.
   static VectorEncoding encodingOf(const DecodedFieldRecord& fieldInfo) {
     const auto* bytes = fieldInfo.bytesColumn();
     return (VectorEncoding)(bytes ? bytes->vectorEncoding : 0);
   }
 
-  VectorReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
-    : column(reader, fieldInfo),
+  VectorReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Values values = Values::WHOLE)
+    : column(reader, fieldInfo, nullptr, values == Values::DEFERRED),
       vectorEncoding(encodingOf(fieldInfo)),
       dimensions(0) {
     dimensions = dimensionsOf(fieldInfo, column.fixedValueSize());
@@ -66,6 +120,53 @@ public:
 
   int32_t docsWithField() const { return column.docsWithField(); }
 
+  /// True when the value bytes are pinned by range (see Values).
+  bool deferred() const { return column.deferredValues(); }
+
+  /// The file holding the values.
+  InputFile* file() const { return column.valuesFile(); }
+  /// Deferred columns: the bytes of vectors [from, to) as a range to pin or advise.
+  ReadRange rowRange(int64_t from, int64_t to) const {
+    auto stride = (uint64_t)valueBytes();
+    return column.valuesPart().subrange((uint64_t)from * stride, (uint64_t)(to - from) * stride);
+  }
+
+  /// Deferred columns: pins the ranges together (one ReadRound, so the cache
+  /// merges their fills and the source sees them at once) and keeps the pins,
+  /// so reads of the vectors in them make no request. The ranges must not
+  /// overlap each other or ranges pinned before. A batch is
+  /// released once a read moves past it (ascending ranks), so a walk that
+  /// pins batches ahead of its reads keeps the unread ones; a read outside
+  /// every batch falls back to a single blocking pin.
+  ///
+  /// A view returned by rowAtRank() or vectorAtRank() of a deferred column is
+  /// valid only until the next read of this reader or the next pin(): use it
+  /// at once.
+  void pin(std::span<const ReadRange> ranges) {
+    if (ranges.empty()) return;
+    Batch batch{std::make_unique<OperationReadScope>(), {}};
+    batch.views.reserve(ranges.size());
+    {
+      ReadRound round(batch.pins->scope);
+      std::vector<size_t> slots;
+      slots.reserve(ranges.size());
+      for (const auto& range : ranges) slots.push_back(round.require(range));
+      round.submit();
+      round.wait();
+      for (size_t i = 0; i < ranges.size(); i++) {
+        if (!round.ok(slots[i])) std::rethrow_exception(round.error(slots[i]));
+        batch.views.emplace_back(ranges[i].extent().offset(), round.view(slots[i]));
+      }
+      round.adopt();
+    }
+    std::sort(batch.views.begin(), batch.views.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    uint64_t first = batch.views.front().first;
+    auto it = std::upper_bound(batches.begin(), batches.end(), first,
+        [](uint64_t value, const Batch& entry) { return value < entry.views.front().first; });
+    batches.insert(it, std::move(batch));
+  }
+
   int64_t numVectors() const { return column.numValues(); }
 
   bool multiValued() const { return column.multiValued(); }
@@ -73,6 +174,7 @@ public:
   /// Stored value (in this segment's encoding) at a global value rank
   /// (0..numVectors()-1).
   std::string_view rowAtRank(int64_t valueRank) const {
+    if (deferred()) return {pinnedRow(valueRank), (size_t)valueBytes()};
     return column.valueAt(valueRank);
   }
 
@@ -84,6 +186,7 @@ public:
   /// Decodes n consecutive vectors starting at valueRank into out (n * dims()).
   void decodeRange(int64_t valueRank, int64_t n, float* out) const {
     if (n <= 0) return;
+    assert(!deferred());  // reads consecutive rows through one view
     const char* base = rowAtRank(valueRank).data();
     int64_t stride = valueBytes();
     if (vectorEncoding == VectorEncoding::F32) {
@@ -100,7 +203,7 @@ public:
   /// bytes as floats would return garbage, so this is checked in every build.
   LUXIR_INLINE std::span<const float> vectorAtRank(int64_t valueRank) const {
     if (vectorEncoding != VectorEncoding::F32) [[unlikely]] notF32();
-    auto bytes = column.valueAt(valueRank);
+    auto bytes = rowAtRank(valueRank);
     return std::span<const float>((const float*)bytes.data(), (size_t)dimensions);
   }
 

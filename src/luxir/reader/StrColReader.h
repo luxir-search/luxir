@@ -29,6 +29,8 @@ private:
   const char* valuesData;                     // Pointer to concatenated string data
   InputFile* valuesInput;                     // File holding valuesData (for read-ahead)
   size_t valuesFileOffset;                    // Offset of valuesData in valuesInput
+  bool deferred = false;                      // valuesData is null: the values are pinned by range
+  std::optional<ReadPart> valuesRead;         // deferred only: the values part, for range pins
   MonoReader endValueRanks;    // per-doc -> end value rank (multi-valued only)
   MonoReader endOffsetReader;  // per-value -> end byte offset (variable-size only)
   MonoReader owners;           // per-value rank -> owning docId (multi-valued reverse map; vectors only)
@@ -38,15 +40,23 @@ private:
   int32_t fixedSize = -1;                     // -1 for variable size, >= 0 for fixed size
 
 public:
-  StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* window = nullptr)
+  /// deferValues: leave the value bytes unpinned (valuesData stays null; the
+  /// caller pins ranges of valuesPart() itself). It applies to a fixed-size
+  /// column on a cached image, where pinning the part would fill the whole
+  /// column; on a direct image (RAM, a mapping) the values are mapped as
+  /// usual and deferredValues() is false.
+  StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* window = nullptr,
+               bool deferValues = false)
       : docs(reader, fieldInfo),
         valueKind(fieldInfo.type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0),
         values(fieldInfo.numValues) {
     const auto* bytes = fieldInfo.bytesColumn();
     if (!bytes) missingColumn(fieldInfo, "bytes");
+    deferred = deferValues && !window && !bytes->endOffsets && reader.core().isCached(bytes->values);
     if (window) window->bind(reader.core().part(bytes->values, valueKind));
-    valuesData = window ? nullptr : reader.core().slice(bytes->values, valueKind).data();
+    if (deferred) valuesRead.emplace(reader.core().part(bytes->values, valueKind));
+    valuesData = window || deferred ? nullptr : reader.core().slice(bytes->values, valueKind).data();
     valuesInput = reader.core().getFile(bytes->values.location.filenum());
     valuesFileOffset = (size_t)bytes->values.location.offset();
 
@@ -124,6 +134,11 @@ public:
   MonoReader* ownerIndex() {
     return owners ? &owners : nullptr;
   }
+
+  /// True when the value bytes were not pinned (see the constructor).
+  bool deferredValues() const { return deferred; }
+  /// Deferred columns: the values part, whose subranges the caller pins.
+  const ReadPart& valuesPart() const { return *valuesRead; }
 
   /// The file holding the value bytes and their offset in it, for read-ahead.
   InputFile* valuesFile() const { return valuesInput; }
