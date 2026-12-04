@@ -209,6 +209,7 @@ struct Fetch {
   Phase phase = Phase::QUEUED;
   bool advisory = true;  // Until a required slot plans it; its next op says so.
   bool metadata = false;
+  ReadContextPtr context;  // The starter's, or the first required slot's to join it as unissued advice.
   Clock::time_point due;
   Fetch(std::shared_ptr<File> file, size_t chunk, const std::shared_ptr<Resource>& root)
       : file(std::move(file)), chunk(chunk), charge(this->file->resource, this->file->chunkBytes),
@@ -322,7 +323,7 @@ struct State : std::enable_shared_from_this<State> {
     // Dropping the last parent handle can release that ledger; do it outside the mutex.
   }
   void prune(RefLedger& round, const RefLedger& parent) noexcept;
-  void plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller, bool metadata);
+  void plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller, bool metadata, const ReadContextPtr& context);
   void fail(Fetch& fetch) noexcept;
   void finish(const std::shared_ptr<Batch>& batch, size_t op, std::exception_ptr error) noexcept;
   std::shared_ptr<Batch> batch(const std::shared_ptr<Fetch>& first);
@@ -454,9 +455,17 @@ void State::prune(RefLedger& round, const RefLedger& parent) noexcept {
   }
 }
 
-void State::plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller, bool metadata) {
+void State::plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller, bool metadata,
+                 const ReadContextPtr& context) {
   if (!extent.length()) return;
   auto [first, last] = file->chunkRange(extent);
+  auto serve = [&](Fetch& fetch, bool started) noexcept {
+    if (started || (demand && fetch.advisory && !fetch.completed && fetch.phase == Fetch::Phase::QUEUED)) {
+      fetch.context = context;
+    }
+    if (demand) fetch.advisory = false;
+    if (metadata) fetch.metadata = true;
+  };
   FetchList prepared(root.get());
   try {
     for (size_t i = first; i <= last; ++i) {
@@ -464,13 +473,13 @@ void State::plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* d
       auto& chunk = file->chunks[i];
       if (chunk.status == Residency::RESIDENT) continue;
       auto fetch = chunk.fetch;
-      if (!fetch) {
+      bool started = !fetch;
+      if (started) {
         if (file->expired) std::rethrow_exception(file->expired);
         fetch = allocated<Fetch>(file->resource, file, i, root);
         prepared.push_back(fetch);
       }
-      if (demand) fetch->advisory = false;
-      if (metadata) fetch->metadata = true;
+      serve(*fetch, started);
       if (demand) demand->dependencies.push_back(fetch->outcome);
     }
   } catch (...) {
@@ -611,7 +620,7 @@ std::shared_ptr<Batch> State::batch(const std::shared_ptr<Fetch>& first) {
     uint64_t length = std::min(chunkBytes - fetch->completed, file->size - offset);
     if (shape.maxBytes) length = std::min(length, shape.maxBytes);
     result->jobs.push_back({fetch});
-    result->ops.push_back({offset, length, file->base + offset, fetch->advisory, fetch->metadata});
+    result->ops.push_back({offset, length, file->base + offset, fetch->advisory, fetch->metadata, fetch->context.get()});
     --available;
   }
   result->position = batches.insert(batches.end(), result);
@@ -770,7 +779,8 @@ public:
     return state->pin(owner, input.shared_from_this(), extent);
   }
   SubmitResult submit(Ledger& ledger, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller) noexcept override {
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller,
+      const ReadContextPtr& context) noexcept override {
     assert(required.size() == results.size());
     SubmitResult submitted;
     auto interrupted = [&] {
@@ -801,7 +811,7 @@ public:
         if (!demand.file) throw std::invalid_argument("foreign cache file");
         state->check(*demand.file, demand.extent);
         demand.protect();
-        state->plan(demand.file, demand.extent, &demand, caller, isMetadata(required[i].kind));
+        state->plan(demand.file, demand.extent, &demand, caller, isMetadata(required[i].kind), context);
         if (demand.dependencies.empty()) results[i].view = state->pin(submission->ledger, demand.file, demand.extent);
       } catch (const RequestInterrupted& stop) {
         submitted.interruption = stop.reason;
@@ -817,7 +827,7 @@ public:
         auto file = std::dynamic_pointer_cast<File>(read.file);
         if (!file) throw std::invalid_argument("foreign advisory file");
         state->check(*file, read.extent);
-        state->plan(file, read.extent, nullptr, caller, isMetadata(read.kind));
+        state->plan(file, read.extent, nullptr, caller, isMetadata(read.kind), context);
       } catch (const RequestInterrupted& stop) {
         submitted.interruption = stop.reason;
         break;

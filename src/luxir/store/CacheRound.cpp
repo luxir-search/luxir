@@ -9,8 +9,8 @@
 namespace luxir::cache {
 
 Round::Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-             ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller)
-    : core(std::move(core)), parent(std::move(parent)), caller(caller) {
+             ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller, ReadContextPtr context)
+    : core(std::move(core)), parent(std::move(parent)), caller(caller), context(std::move(context)) {
   if (!this->core || !this->parent) throw std::invalid_argument("round needs an engine and parent ledger");
   ledger = this->core->createLedger(role, std::move(account), this->parent);
 }
@@ -46,7 +46,7 @@ void Round::advise(CacheRead read) {
 void Round::submit() noexcept {
   assert(phase == Phase::BUILDING);
   phase = Phase::SUBMITTED;
-  auto submitted = core->submit(*ledger, required, advisory, results, caller);
+  auto submitted = core->submit(*ledger, required, advisory, results, caller, context);
   pending = std::move(submitted.pending);
   if (submitted.interruption != RequestControl::StopReason::NONE) {
     assert(caller && caller->latchedReason() == submitted.interruption);

@@ -93,8 +93,9 @@ public:
   // Fill immediate results and return the owner handle for unresolved slots, if any.
   // Provide one fresh, value-initialized result slot per required declaration, in declaration order.
   // Borrow spans and caller only for this call. Advice retains neither a ledger nor a submission.
+  // A fill this call starts carries `context` (which may be null) to its source ops; see ReadContext.
   virtual SubmitResult submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr) noexcept = 0;
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr, const ReadContextPtr& context = {}) noexcept = 0;
   // Transfer stable nodes without allocation or accounting changes; same role/account/engine only.
   // A child with a declared parent can only be adopted by that parent, after its own children finish.
   virtual void adopt(Ledger& parent, Ledger& round) noexcept = 0;

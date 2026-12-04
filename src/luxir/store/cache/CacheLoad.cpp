@@ -189,9 +189,13 @@ bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, Req
 // A required ask (demand set) waits on each fetch it needs; an advisory one only starts what fits.
 // Throws to fail a required ask; whatever was claimed before still loads.
 void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-                     Demand* demand, bool metadata, const std::shared_ptr<FileState>& handle, RequestControl* caller) {
+                     Demand* demand, bool metadata, const ReadContextPtr& context,
+                     const std::shared_ptr<FileState>& handle, RequestControl* caller) {
   // What the ask brings to a fetch it starts, grows or joins: ops the fetch has yet to issue say so.
-  auto serve = [&](Fetch& fetch) noexcept {
+  // The first demand to reach advice that has issued no op takes it over, context included; an op in
+  // flight keeps the context it was issued with alive.
+  auto serve = [&](Fetch& fetch, bool started) noexcept {
+    if (started || (demand && fetch.advisory && !fetch.issued)) fetch.context = context;
     if (demand) fetch.advisory = false;
     if (metadata) fetch.metadata = true;
   };
@@ -262,7 +266,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         demand->addDependency(fetch->outcome);
         if (fetch != plan.tail) counters.joins.fetch_add(1, std::memory_order_relaxed);
       }
-      serve(*fetch);
+      serve(*fetch, false);
       at = (uint64_t)fetch->first + fetch->count;
       continue;
     }
@@ -387,13 +391,14 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     loadingBytes.fetch_add(claimedBytes);
     if (gapBytes) counters.gapBytes.fetch_add(gapBytes, std::memory_order_relaxed);
     if (claimed > c && needsDependency(fetch)) demand->addDependency(fetch->outcome);
-    serve(*fetch);
+    serve(*fetch, !extend);
     at = std::max<uint64_t>(claimed, at);
   }
 }
 
 SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> required,
-    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller) noexcept {
+    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller,
+    const ReadContextPtr& context) noexcept {
   assert(required.size() == results.size() && (required.empty() || ledger));
   struct Ask {
     FileImpl* file;
@@ -514,7 +519,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
         Demand* demand = ask.advisory ? nullptr : &owner->demands[ask.index];
         const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
         try {
-          planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, handle, caller);
+          planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, context, handle, caller);
         } catch (const RequestInterrupted&) {
           break;
         } catch (...) {
@@ -578,7 +583,7 @@ void Engine::pump(FileImpl& file) noexcept {
       if (file.maxOpBytes && bytes > file.maxOpBytes) bytes = file.maxOpBytes;
       fetch->issued = bytes;
       fetch->wrote = true;
-      ReadOp op = {offset, bytes, file.pin.base + offset, fetch->advisory, fetch->metadata};
+      ReadOp op = {offset, bytes, file.pin.base + offset, fetch->advisory, fetch->metadata, fetch->context.get()};
       lock.unlock();
       // The source may complete the op before read() returns, on this thread.
       // std::function stores a reference_wrapper without allocating. Completion may delete it.
