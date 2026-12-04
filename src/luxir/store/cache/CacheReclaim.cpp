@@ -101,11 +101,12 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
   }
 }
 
-// Reads one node's records under the lock of whichever group owns it now.
-template <class Visit> void Engine::scanNode(Node* node, Visit&& visit) noexcept {
+// Reads one node's records under its currently published group or private lock.
+template <bool Hooks, class Visit> void Engine::scanNode(Node* node, Visit&& visit) noexcept {
   for (;;) {
     SpinLock* lock = node->lock.load();
-    if (!lock) return;  // Pooled. A ledger that takes it from here on appends after this pass retired.
+    if (!lock) return;  // Pooled. Its next owner publishes records after this pass retired.
+    if constexpr (Hooks) hook(HookPoint::SCAN_LOCK_LOADED);
     lock->lock();
     if (node->lock.load() != lock) {  // Adopted or recycled while this waited.
       lock->unlock();
@@ -126,10 +127,14 @@ template <class Visit> void Engine::scanNode(Node* node, Visit&& visit) noexcept
 // see RETIRED. Needs no memory.
 template <class Visit> void Engine::scanNodes(bool hooks, Visit&& visit) noexcept {
   uint32_t count = nodes.count.load();
-  if (hooks) hook(HookPoint::PASS_SNAPSHOT);
-  for (uint32_t id = 0; id < count; ++id) {
-    scanNode(nodes.at(id), visit);
-    if (hooks) hook(HookPoint::SCAN_NODE);
+  if (hooks && opts.testHook) {
+    hook(HookPoint::PASS_SNAPSHOT);
+    for (uint32_t id = 0; id < count; ++id) {
+      scanNode<true>(nodes.at(id), visit);
+      hook(HookPoint::SCAN_NODE);
+    }
+  } else {
+    for (uint32_t id = 0; id < count; ++id) scanNode<false>(nodes.at(id), visit);
   }
   counters.scannedNodes.fetch_add(count, std::memory_order_relaxed);
 }

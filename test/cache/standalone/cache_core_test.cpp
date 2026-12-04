@@ -480,6 +480,116 @@ TEST(order_pin_while_freeing_is_a_miss) {
   o.fx.cache->release(*o.asker);
 }
 
+TEST(item_record_rescues_before_and_after_the_scan_but_not_while_freeing) {
+  for (auto gate : {HookPoint::PASS_RETIRED, HookPoint::PASS_SCANNED, HookPoint::PASS_FREEING}) {
+    Ordering o;
+    ItemRecords items;
+    const char* bytes = nullptr;
+    auto nodes = o.fx.cache->stats().ledgerNodes;
+    o.fx.onHook = [&](HookPoint at) {
+      if (at != gate || o.asked) return;
+      o.asked = true;
+      CHECK(items.tryCheckout(*o.asker, *o.file, 1));
+      if (items) bytes = items.tryBindScratch(kChunk * 2, 32);
+    };
+    bool kept = gate != HookPoint::PASS_FREEING;
+    CHECK_EQ(o.fx.cache->reclaim(kChunk * 8, true), (kept ? 7 : 8) * kChunk);
+    CHECK(o.asked);
+    CHECK_EQ(o.fx.cache->stats().ledgerNodes, nodes + 1);
+    CHECK_EQ(o.fx.cache->ledgerRecords(*o.asker), 0u);
+    CHECK_EQ(o.fx.cache->stats().rescues, (uint64_t)kept);
+    CHECK((bytes != nullptr) == kept);
+    if (bytes) CHECK(checkPattern(bytes, kChunk * 2, 32));
+    items.reset();
+    CHECK_EQ(o.fx.cache->reclaim(kChunk, true), kept ? kChunk : 0);
+  }
+}
+
+TEST(item_node_returns_to_a_ledger_while_the_scan_holds_its_old_lock_pointer) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("item-reuse", 2 * kChunk);
+  auto file = fx.open(source);
+  auto owner = fx.ledger();
+  fx.warm(file, *source, 0, 2 * kChunk);
+  std::optional<ItemRecords> items(std::in_place);
+  CHECK(items->tryCheckout(*owner, *file, 2));
+  CHECK(items->tryBindScratch(0, 64));
+  auto nodes = fx.cache->stats().ledgerNodes;
+  CHECK_EQ(nodes, 1u);
+  std::binary_semaphore loaded(0), replaced(0);
+  int loads = 0;
+  fx.onHook = [&](HookPoint point) {
+    if (point == HookPoint::SCAN_LOCK_LOADED && ++loads == 1) {
+      loaded.release();
+      replaced.acquire();
+    }
+  };
+  uint64_t freed = 0;
+  std::thread pass([&] { freed = fx.cache->reclaim(2 * kChunk, true); });
+  loaded.acquire();
+  items.reset();
+  auto next = fx.ledger();
+  auto view = fx.tryPin(*next, file, *source, kChunk, 64);
+  replaced.release();
+  pass.join();
+  CHECK_EQ(loads, 2);
+  CHECK_EQ(fx.cache->stats().ledgerNodes, nodes);
+  CHECK_EQ(freed, kChunk);
+  CHECK(view && checkPattern(view->data(), kChunk, 64));
+}
+
+TEST(item_checkout_returns_its_node_reservation_when_the_table_cannot_grow) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("item-table-limit", kChunk);
+  auto file = fx.open(source);
+  auto owner = fx.ledger();
+  auto used = fx.engine->used.load();
+  auto before = fx.cache->stats();
+  fx.engine->limit = used + sizeof(Node);
+  ItemRecords items;
+  CHECK(!items.tryCheckout(*owner, *file, 1));
+  CHECK_EQ(fx.engine->used.load(), used);
+  auto after = fx.cache->stats();
+  CHECK_EQ(after.ledgerNodes, 0u);
+  CHECK_EQ(after.admissionAttempts, before.admissionAttempts);
+}
+
+TEST(item_slots_reject_slack_holes_and_release_independently) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("item-slack", 4 * kChunk);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk - kReadViewSlack);
+  fx.warm(file, *source, 3 * kChunk, 32);
+  auto pins = std::make_shared<CountingPins>();
+  auto owner = fx.ledger(pins);
+  ItemRecords items;
+  CHECK(items.tryCheckout(*owner, *file, 2));
+  auto* first = items.tryBindCurrent(0, 32);
+  CHECK(first && items.tryBindScratch(3 * kChunk, 32));
+  CHECK(!items.tryBindScratch(kChunk - 1, 1));
+  CHECK_EQ(pins->held.load(), 0u);
+  CHECK_EQ(fx.cache->reclaim(4 * kChunk, true), kChunk);
+  CHECK(first && checkPattern(first, 0, 32));
+  items.reset();
+  CHECK_EQ(fx.cache->reclaim(4 * kChunk, true), kChunk);
+}
+
+TEST(item_record_bound_counts_real_pages_at_eof) {
+  auto options = smallOptions();
+  options.chunkBytes = 1024 * 1024;
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("item-tail", options.chunkBytes + 53);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, source->size());
+  auto owner = fx.ledger();
+  ItemRecords items;
+  CHECK(items.tryCheckout(*owner, *file, 1));
+  auto* tail = items.tryBindScratch(source->size() - 1, 1);
+  CHECK(tail && checkPattern(tail, source->size() - 1, 1));
+  CHECK(!items.tryBindScratch(0, 1));
+  CHECK_EQ(fx.cache->reclaim(2 * options.chunkBytes, true), options.chunkBytes + kChunk);
+}
+
 TEST(order_pin_after_the_discard_is_a_miss) {
   Ordering o;
   o.askAt(HookPoint::PASS_DISCARDED);

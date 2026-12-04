@@ -139,16 +139,18 @@ struct Rec {
 };
 
 // A stable block of pin records, entered once in the engine's node table and read by the coordinator.
-// A ledger owns a chain of them; adoption moves a node between ledgers without touching its records.
+// Ledgers chain them and can adopt them. An item loan owns a detached node.
 struct alignas(64) Node {
-  std::atomic<SpinLock*> lock = nullptr;  // The owning pin group's lock; null while the node is pooled.
+  std::atomic<SpinLock*> lock = nullptr;  // The owning group or private lock; null while pooled.
   uint32_t id = 0;             // Its place in the node table: with a slot, the name of a record.
   uint32_t used = 0;           // Slots handed out, removed ones included. Under the lock, as all below.
   uint32_t live = 0;
   uint32_t freeHead = kNoRec;  // Removed slots, chained through Rec::first.
   Node* next = nullptr;        // The owning ledger's chain, or the pool's free list.
   Rec recs[kNodeRecs];
+  SpinLock itemLock;           // In tail padding, with a stable address even after recycle.
 };
+static_assert(sizeof(Node) == 1024);
 
 // Every record node the engine ever made, by id. It grows by blocks; a block, and a node once it is
 // entered, stay for the engine's life. The count is what a pass reads after it has retired.
@@ -488,6 +490,63 @@ struct PinFile {
   void touchOne(uint32_t chunk) noexcept {
     std::atomic_ref<uint8_t> age(ages[chunk]);
     if (!age.load(std::memory_order_relaxed)) age.store(1, std::memory_order_relaxed);
+  }
+};
+
+class Engine;
+
+// A synchronous loan outside all ledger chains. One or two slots hold at most 512 KiB each,
+// until overwritten, reset before a wait, or destroyed. The caller's open file must outlive the
+// loan and keep the engine alive through node return. Publish under the node lock, then look:
+// a pass that misses this record retired first, and a successful take-back wins its RETIRED-to-FREEING race.
+class ItemRecords {
+  Engine* engine = nullptr; // Borrowed through the caller's open file.
+  PinFile* image = nullptr; // Immutable native geometry for the bound file.
+  Node* node = nullptr; // Non-null while this cursor owns the node's loan.
+  uint32_t home = 0; // The worker's pool shard, independent of the request ledger's shard.
+  uint32_t maxChunks = 0; // Full chunks that fit the byte limit.
+  uint32_t spare = 0; // The slot that can be replaced without losing the current view.
+
+  template<bool Promote>
+  [[gnu::always_inline]] const char* tryBind(uint64_t offset, uint64_t bytes) noexcept {
+    auto& file = *image;
+    assert(bytes && offset <= file.size && bytes <= file.size - offset);
+    auto [first, last] = file.protectedChunks(offset, offset + bytes);
+    if (last - first >= maxChunks && file.chargeFor(first, last + 1) > kResidentReadBytes) [[unlikely]] {
+      resetScratch();
+      return nullptr;
+    }
+    {
+      SpinGuard guard(node->itemLock);
+      if constexpr (Promote) assert(node->used == 2);
+      node->recs[spare] = {file.id, first, last};
+      if (!file.residentOrRescue(first, last)) [[unlikely]] {
+        node->recs[spare].file = kNoFile;
+        return nullptr;
+      }
+    }
+    if constexpr (Promote) spare ^= 1;
+    file.touch(first, last);
+    return file.base + offset;
+  }
+
+public:
+  ItemRecords() = default;
+  ItemRecords(const ItemRecords&) = delete;
+  ItemRecords& operator=(const ItemRecords&) = delete;
+  ~ItemRecords();
+  explicit operator bool() const noexcept { return node != nullptr; }
+  bool tryCheckout(Ledger& ledger, FileState& file, uint32_t slots) noexcept;
+  void resetScratch() noexcept {
+    SpinGuard guard(node->itemLock);
+    node->recs[spare].file = kNoFile;
+  }
+  void reset() noexcept;
+  [[gnu::always_inline]] const char* tryBindScratch(uint64_t offset, uint64_t bytes) noexcept {
+    return tryBind<false>(offset, bytes);
+  }
+  [[gnu::always_inline]] const char* tryBindCurrent(uint64_t offset, uint64_t bytes) noexcept {
+    return tryBind<true>(offset, bytes);
   }
 };
 

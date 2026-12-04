@@ -34,6 +34,7 @@ enum class HookPoint : uint8_t {
   BEFORE_RETIRE_CAS, // Under the group stripe, after the raw precheck.
   PASS_RETIRED,    // Victims are retired; the node table is not yet read.
   PASS_SNAPSHOT,   // The node count is read; no ledger node is scanned yet.
+  SCAN_LOCK_LOADED, // The scanner has a published lock pointer but has not locked it yet.
   SCAN_NODE,       // One more node has been scanned; others have not.
   PASS_SCANNED,    // Every node is scanned; no victim is resolved yet.
   PASS_FREEING,    // A run of unpinned victims is marked freeing; its memory is not yet discarded.
@@ -128,7 +129,7 @@ struct CacheStats {
   uint64_t loadingBytes = 0;
   uint64_t residentBytes = 0;
   uint64_t files = 0;             // File states alive, including ones waiting for records or close grace.
-  uint64_t ledgerNodes = 0;       // Ledger nodes ever created; idle ones stay pooled.
+  uint64_t ledgerNodes = 0;       // Ledger and item nodes ever created; idle ones stay pooled.
   uint64_t ledgerGroups = 0;      // Pin groups ever created; idle ones stay pooled.
   uint64_t fetches = 0;           // Source ops completed.
   uint64_t fetchBytes = 0;
