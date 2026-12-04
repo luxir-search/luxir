@@ -492,6 +492,8 @@ class OrdColReader::Points {
   }
 
 public:
+  class Cursor;
+
   struct Value {
     LinearPack::Window window;
     field_parts::Slice slice;

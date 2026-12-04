@@ -9,6 +9,7 @@
 #include <latch>
 #include <thread>
 
+#include "luxir/codec/LinearPack.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/search/SearchEngine.h"
 #include "luxir/server/LuxirNode.h"
@@ -301,6 +302,56 @@ REUSE_CELL(direct, DIRECT);
 REUSE_CELL(single, SINGLE);
 REUSE_CELL(adjacent, ADJACENT);
 #undef REUSE_CELL
+
+template<bool Bind>
+void BM_OrdinalScalarBind(benchmark::State& state) {
+  constexpr uint64_t bytes = 2 * chunk;
+  constexpr uint32_t width = 12;
+  auto data = std::make_shared<char[]>(bytes);
+  auto source = std::make_shared<RAMReadSource>(data, bytes, ReadIdentity{"bench", "ordinal-bind", "file", "1"});
+  cache::CacheOptions options;
+  const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
+  options.headroom = !headroom || std::string_view(headroom) != "0";
+  options.chunkBytes = chunk;
+  options.reclaimReserveBytes = 0;
+  auto cache = std::make_shared<cache::RangeCache>(options);
+  CachedInputFile file(cache, source, {});
+  auto part = ReadPart::wholeFile(file, PartKind::COLUMN);
+  {
+    ReadScope warm(ReadRole::OPERATION, {});
+    warm.pin(part.whole());
+  }
+  auto req = test::localReq(LuxirTest::luxirNode->getSearchEngine());
+  ReadScopeAccess pins(req->readScope);
+  ReadScopeAccess::ItemRead item(pins, file, 1);
+  uint32_t doc = 0;
+  bool ok = true;
+  PerfCounts counts;
+  bool active = counts.start();
+  for (auto _ : state) {
+    uint64_t bit = (uint64_t)doc * width;
+    uint64_t start = bit >> 3;
+    uint32_t shift = (uint32_t)bit & 7;
+    const char* view;
+    if constexpr (Bind) {
+      view = item.tryBindScratch(part, start, (shift + width + 7) >> 3);
+      if (!view) { ok = false; break; }
+    } else {
+      view = data.get() + start;
+    }
+    benchmark::DoNotOptimize(LinearPack::select64AtBit(view, shift, LinearPack::mask32(width)));
+    doc = (doc + 33) & 4095;
+  }
+  auto sample = active ? counts.stop() : PerfCounts::Sample{};
+  if (!ok || !sample.running) {
+    state.SkipWithError(ok ? "hardware counters unavailable" : "warm ordinal bind declined");
+    return;
+  }
+  state.counters["instructions/window"] = sample.instructions * sample.scale() / state.iterations();
+}
+
+BENCHMARK(BM_OrdinalScalarBind<false>)->Name("Tuning/BM_OrdinalScalarBind/direct")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<true>)->Name("Tuning/BM_OrdinalScalarBind/item")->Iterations(200'000);
 
 // Isolated instruction counts for the operations in a successful, one-lane bind.
 template<class File>

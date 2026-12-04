@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/ResidentRead.h"
@@ -22,8 +23,6 @@ class SearchRequest;
 class IndexReader;
 class segdoc;
 struct StoredReq;
-struct NativeValueOutput;
-struct IpValueOutput;
 namespace api { struct ArrStr; }
 
 class RetrievalBatch {
@@ -74,7 +73,6 @@ private:
   bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
   void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored,
              std::pmr::vector<OrdinalRun>& ordinals);
-  void checkCancelled() const;
   static void writePoints(TermsEnum& terms, std::span<const Miss> points);
 
 public:
@@ -156,11 +154,28 @@ public:
     bool points = false;
   };
   OrdinalSource ordinalSource(PostingsReader& reader, const DecodedFieldRecord& field);
-  template <typename Output>
-  void loadOrdinalPoints(PostingsReader& reader, const DecodedFieldRecord& field, FieldType& type,
-                         std::span<uint32_t> rows, std::span<const segdoc> segDocs,
-                         std::span<std::string_view> single, std::span<api::ArrStr> multiple,
-                         uint8_t* present, std::pmr::memory_resource& outputMemory, const Output& output);
+  struct OrdinalOutput {
+    std::span<std::string_view> single;
+    std::span<api::ArrStr> multiple;
+    uint8_t* present; // Optional presence bitmap for scalar output rows.
+    std::pmr::memory_resource* memory;
+    Destination::Writer writer; // Null selects IP conversion in deferred work.
+    std::string_view source; // Stable schema name for deferred IP conversion.
+  };
+  class OrdinalMisses {
+    friend class RetrievalBatch;
+    struct Delete { void operator()(OrdinalRun* run) const noexcept; };
+    std::unique_ptr<OrdinalRun, Delete> run; // Allocated on the first missing point.
+  public:
+    explicit operator bool() const noexcept { return run != nullptr; }
+  };
+  void deferOrdinalPoint(OrdinalMisses& misses, PostingsReader& reader, const DecodedFieldRecord& field,
+                         int32_t doc, uint32_t row, const OrdColumnFormat::PredictedBlockInfo& prediction,
+                         OrdinalOutput output);
+  void deferOrdinalRows(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                        std::span<const segdoc> segDocs, OrdinalOutput output);
+  void finish(OrdinalMisses& misses, bool knownPresent = false);
+  void checkCancelled() const;
   ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
   void defer(Dictionary& dictionary, int32_t ord, Destination destination);
   void finish(Dictionary& dictionary);

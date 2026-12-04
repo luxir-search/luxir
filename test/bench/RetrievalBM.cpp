@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <mutex>
+#include <set>
 #include <array>
 #include <cstdlib>
 #include <latch>
@@ -15,6 +17,7 @@
 #include "luxir/store/RAMReadSource.h"
 #include "test/ReadSources.h"
 #include "luxir/index/OrdColWriter.h"
+#include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RetrievalBatch.h"
@@ -199,6 +202,34 @@ static int64_t fingerprintDocList(const luxir::api::DocList& dl) {
   return h;
 }
 
+// Count successful point windows on a separate request, outside the instruction loop.
+static auto samplePointReads(benchmark::State& state, uint64_t chunk, const auto& isPoint, const auto& request) {
+  std::mutex mutex;
+  uint64_t windows = 0;
+  std::set<std::pair<const InputFile*, uint64_t>> chunks;
+  OrdinalReadObserver observer = [&](const ReadRange& range) {
+    auto extent = range.extent();
+    if (range.kind() != PartKind::COLUMN || !isPoint(range)) return;
+    std::lock_guard lock(mutex);
+    ++windows;
+    uint64_t end = extent.offset() + extent.protectedLength();
+    for (uint64_t i = extent.offset() / chunk; i <= (end - 1) / chunk; ++i) chunks.emplace(&range.file(), i);
+  };
+  auto* previous = ordinalReadObserver.exchange(&observer, std::memory_order_acq_rel);
+  auto restore = scope_guard([&] { ordinalReadObserver.store(previous, std::memory_order_release); });
+  auto sample = request();
+  state.counters["rows"] = sample->docList() ? sample->docList()->row_count : 0;
+  state.counters["point_windows"] = windows;
+  state.counters["point_chunks"] = chunks.size();
+  return sample;
+}
+
+static auto sampleOrdinalPage(benchmark::State& state, uint64_t columnBytes, uint64_t chunk, const auto& request) {
+  return samplePointReads(state, chunk, [&](const ReadRange& range) {
+    return range.extent().length() < columnBytes;
+  }, request);
+}
+
 static void BM_FieldLoad(benchmark::State& state, const std::vector<std::string>& fields,
                          luxir::api::DocFormat format) {
   CollectionHelper helper;
@@ -243,6 +274,30 @@ static void BM_FieldLoad(benchmark::State& state, const std::vector<std::string>
     if (sample.running) state.counters["instructions/request"] = sample.instructions * sample.scale() / state.iterations();
   }
 #endif
+  std::vector<ReadRange> columns;
+  for (auto& segment : index.reader()->segments()) {
+    auto& postings = segment.postingsReader();
+    auto add = [&](const DecodedFieldRecord* field) {
+      if (field && OrdColReader::Points::supports(*field, postings.maxDoc())) {
+        auto values = field->ordColumn()->values();
+        if (values.bytes) columns.push_back(postings.core().part(values, PartKind::COLUMN).whole());
+      }
+    };
+    if (fields.empty()) {
+      for (int32_t i = 0; i < postings.numFields(); ++i) add(postings.fieldInfo(i));
+    } else {
+      for (const auto& name : fields) add(postings.fieldInfo(name));
+    }
+  }
+  auto sample = samplePointReads(state, 64 * 1024, [&](const ReadRange& range) {
+    auto extent = range.extent();
+    return std::ranges::any_of(columns, [&](const ReadRange& column) {
+      auto parent = column.extent();
+      return &column.file() == &range.file() && extent.length() < parent.length() &&
+             extent.offset() >= parent.offset() && extent.end() <= parent.end();
+    });
+  }, [&] { return request(index.reader()); });
+  ASSERT_OK(sample);
   if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
   state.counters["fp"] = fp;
   state.counters["reused"] = reuseIndex;
@@ -348,19 +403,6 @@ static void measurePage(benchmark::State& state, const BenchmarkReadIndex& index
   if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
 }
 
-// Count successful point windows on a separate request, outside the instruction loop.
-static auto sampleOrdinalPage(benchmark::State& state, uint64_t columnBytes, const auto& request) {
-  uint64_t windows = 0;
-  OrdinalReadObserver observer = [&](const ReadRange& range) {
-    if (range.kind() == PartKind::COLUMN && range.extent().length() < columnBytes) ++windows;
-  };
-  auto* previous = ordinalReadObserver.exchange(&observer, std::memory_order_acq_rel);
-  auto restore = scope_guard([&] { ordinalReadObserver.store(previous, std::memory_order_release); });
-  auto sample = request();
-  state.counters["point_windows"] = windows;
-  return sample;
-}
-
 static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false,
                       bool residual = false, bool forcePoints = false,
                       unsigned threads = 0, bool reclaim = false, bool countPoints = false) {
@@ -421,7 +463,7 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   ASSERT_EQ((size_t)hits, expected.size());
   auto directIds = std::get<api::ColStr>(direct->docList()->columns.at("id").kind).v;
   ASSERT_TRUE(std::ranges::equal(expected, directIds));
-  auto check = countPoints ? sampleOrdinalPage(state, idField.ordColumn()->valuesBytes, [&] {
+  auto check = countPoints ? sampleOrdinalPage(state, idField.ordColumn()->valuesBytes, 64 * 1024, [&] {
     return request(index.reader());
   }) : request(index.reader());
   ASSERT_OK(check);
@@ -892,7 +934,7 @@ static bool indexLargeOrdinals(CollectionHelper& helper, bool predicted, int hit
   return helper.indexAll(docs, UpdateMessage::COMMIT).success;
 }
 
-static void BM_OrdinalHotCover(benchmark::State& state, bool predicted, bool clustered) {
+static void BM_OrdinalHotCover(benchmark::State& state, bool predicted, bool clustered, bool force = false) {
   int hits = (int)state.range(0);
   CollectionHelper helper("retrieval_hot_cover");
   helper.clear();
@@ -909,12 +951,13 @@ static void BM_OrdinalHotCover(benchmark::State& state, bool predicted, bool clu
   auto request = [&](const auto& reader) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = reader;
+    req->testForceOrdinalPoints = force;
     req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(hits).documentFormat(api::DocFormat::COLUMNS);
     req->execute(-2);
     return req;
   };
   auto direct = request(writer->snapshots.readers.getReader());
-  auto hot = sampleOrdinalPage(state, col.valuesBytes, [&] { return request(index.reader()); });
+  auto hot = sampleOrdinalPage(state, col.valuesBytes, 4096, [&] { return request(index.reader()); });
   ASSERT_OK(direct);
   ASSERT_OK(hot);
   ASSERT_EQ(hits, hot->docList()->row_count);
@@ -925,6 +968,10 @@ TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, direct_clustered, false, true)->Arg
 TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, direct_scattered, false, false)->Arg(10)->Arg(100)->UseRealTime();
 TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, predicted_clustered, true, true)->Arg(10)->Arg(100)->UseRealTime();
 TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, predicted_scattered, true, false)->Arg(10)->Arg(100)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, direct_clustered_points, false, true, true)->Arg(10)->Arg(100)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, direct_scattered_points, false, false, true)->Arg(10)->Arg(100)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, predicted_clustered_points, true, true, true)->Arg(10)->Arg(100)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, predicted_scattered_points, true, false, true)->Arg(10)->Arg(100)->UseRealTime();
 
 // Keep the last physical chunk of a large ordinal column cold. All ten hits
 // use early points, so the cover is the only read that would visit the hole.
@@ -973,7 +1020,7 @@ static void BM_OrdinalLateHole(benchmark::State& state) {
   auto mode = benchmarkReadMode();
   if (mode == "ram" || mode == "mmap") {
     BenchmarkReadIndex index(*writer, mode, chunk);
-    auto sample = sampleOrdinalPage(state, values.bytes, [&] { return request(index.reader()); });
+    auto sample = sampleOrdinalPage(state, values.bytes, chunk, [&] { return request(index.reader()); });
     ASSERT_OK(sample);
     ASSERT_TRUE(std::ranges::equal(ids(oracle), ids(sample)));
     state.counters["cover_misses"] = 0;
@@ -1019,7 +1066,7 @@ static void BM_OrdinalLateHole(benchmark::State& state) {
       return nullptr;
     });
     auto clear = scope_guard([] { Signal::unlisten("ordinalCoverMiss"); });
-    auto sample = sampleOrdinalPage(state, values.bytes, [&] { return request(cached); });
+    auto sample = sampleOrdinalPage(state, values.bytes, chunk, [&] { return request(cached); });
     ASSERT_OK(sample);
     ASSERT_TRUE(std::ranges::equal(ids(oracle), ids(sample)));
   }

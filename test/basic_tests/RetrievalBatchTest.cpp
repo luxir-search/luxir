@@ -9,6 +9,7 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/StoredFieldsReader.h"
+#include "luxir/search/EmitDocs.h"
 #include "luxir/search/RetrievalBatch.h"
 #include "luxir/search/RetrievalBatchParts.h"
 #include "luxir/store/CacheCore.h"
@@ -1360,12 +1361,10 @@ TEST_P(RetrievalBatchTest, ColdResidualAndLocatedBlocksShareTheSecondWave) {
   auto source = sourceDirectory(writer);
   auto snapshot = reopenSnapshot(*writer);
   auto direct = std::make_shared<IndexReader>(*source, snapshot);
-  auto counts = cache();
-  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
-  auto cached = std::make_shared<IndexReader>(dir, snapshot);
   auto query = [&](const auto& index) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = index;
+    req->testForceOrdinalPoints = true;
     req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(2);
     req->execute(-2);
     EXPECT_OK(req);
@@ -1373,25 +1372,39 @@ TEST_P(RetrievalBatchTest, ColdResidualAndLocatedBlocksShareTheSecondWave) {
   };
   auto expected = query(direct);
   ASSERT_EQ(2u, expected.size());
-  const auto& field = *direct->segments().front().postingsReader().fieldInfo("id");
+  auto& postings = direct->segments().front().postingsReader();
+  const auto& field = *postings.fieldInfo("id");
   ASSERT_GT(field.ordColumn()->valuesBytes, CHUNK);
   ASSERT_GT(field.terms()->dictionaryBytes, 65536u);
-  bool retrieving = false;
-  std::vector<std::set<PartKind>> waves;
-  Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* { retrieving = true; return nullptr; });
-  counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
-    if (!retrieving || reads.empty()) return;
-    auto& wave = waves.emplace_back();
-    for (const auto& read : reads) wave.insert(read.kind);
-  });
-  auto clear = scope_guard([&] {
-    counts->observeRounds({});
-    Signal::unlisten("retrievalBatch");
-  });
-  EXPECT_EQ(expected, query(cached));
-  EXPECT_EQ((std::vector<std::set<PartKind>>{{PartKind::COLUMN_INDEX, PartKind::TERM_OFFSETS},
-                                          {PartKind::COLUMN, PartKind::TERM_BLOCKS},
-                                          {PartKind::TERM_BLOCKS}}), waves);
+  {
+    TestReadScope read;
+    OrdColReader::Points points(field, postings.maxDoc());
+    auto predictions = points.bindMetadata(postings.core().slice(points.metadataSlice(), PartKind::COLUMN_INDEX));
+    EXPECT_EQ(0, predictions.blockAt(residualHits[1] / OrdColReader::BLOCK_SIZE).bits);
+  }
+  for (bool headroom : {false, true}) {
+    if (headroom && !GetParam()) continue;
+    SCOPED_TRACE(headroom);
+    auto counts = cache(headroom);
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    bool retrieving = false;
+    std::vector<std::set<PartKind>> waves;
+    Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* { retrieving = true; return nullptr; });
+    counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+      if (!retrieving || reads.empty()) return;
+      auto& wave = waves.emplace_back();
+      for (const auto& read : reads) wave.insert(read.kind);
+    });
+    auto clear = scope_guard([&] {
+      counts->observeRounds({});
+      Signal::unlisten("retrievalBatch");
+    });
+    EXPECT_EQ(expected, query(cached));
+    EXPECT_EQ((std::vector<std::set<PartKind>>{{PartKind::COLUMN_INDEX, PartKind::TERM_OFFSETS},
+                                            {PartKind::COLUMN, PartKind::TERM_BLOCKS},
+                                            {PartKind::TERM_BLOCKS}}), waves);
+  }
 }
 
 TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
@@ -1494,9 +1507,6 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
   auto snapshot = reopenSnapshot(*writer);
   auto source = sourceDirectory(writer);
   auto direct = std::make_shared<IndexReader>(*source, snapshot);
-  auto counts = cache();
-  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
-  auto cached = std::make_shared<IndexReader>(dir, snapshot);
   auto& oracle = direct->segments().front().postingsReader();
   for (auto name : {"code_s", "labels", "addr_ip"}) {
     const auto& field = *oracle.fieldInfo(name);
@@ -1507,6 +1517,7 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
   auto query = [&](const auto& index) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = index;
+    req->testForceOrdinalPoints = true;
     auto& op = req->topDocs().matchQuery("body_w", "needle").fields({"code_s", "labels", "addr_ip"}).limit(3);
     qb::sort(op, "order_i", qb::DESC);
     req->execute(-2);
@@ -1516,8 +1527,16 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
   auto expected = query(direct);
   ASSERT_EQ(rows({flatdoc("code_s", "z", "labels", vecs("z"), "addr_ip", "10.0.0.1"),
                   Doc{}, flatdoc("code_s", "", "labels", vecs(""), "addr_ip", "10.0.0.1")}), expected);
-  EXPECT_EQ(expected, query(cached));
-  EXPECT_EQ(expected, query(cached));
+  for (bool headroom : {false, true}) {
+    if (headroom && !GetParam()) continue;
+    auto counts = cache(headroom);
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    EXPECT_EQ(expected, query(cached));
+    auto reads = counts->sourceReads();
+    EXPECT_EQ(expected, query(cached));
+    EXPECT_EQ(reads, counts->sourceReads());
+  }
 }
 
 TEST_P(RetrievalBatchTest, ResidentSparseOrdinalsSkipBitmapAndDictionary) {
@@ -1660,11 +1679,11 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
     for (bool headroom : {false, true}) {
       SCOPED_TRACE(headroom);
       auto counts = cache(headroom);
-      StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
-      auto cached = std::make_shared<IndexReader>(directory, snapshot);
-      auto& core = cached->segments().front().segmentCore();
+      auto directory = std::make_unique<StrictDirectory>(source, counts, StrictWholeFiles::DENY);
+      auto cached = std::make_shared<IndexReader>(*directory, snapshot);
       std::shared_ptr<cache::FileState> column;
       auto warm = [&](bool hole) {
+        auto& core = cached->segments().front().segmentCore();
         counts->observeRounds([&](auto reads) {
           for (const auto& read : reads) if (read.kind == PartKind::COLUMN) column = read.file;
         });
@@ -1682,7 +1701,7 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
       };
       warm(false);
       ASSERT_TRUE(column);
-      auto lane = [&] { return cache::stateAt(cache::pinFile(*column)->states, chunkAt(1)); };
+      auto lane = [&](size_t i) { return cache::stateAt(cache::pinFile(*column)->states, chunkAt(i)); };
       SearchRequest* active = nullptr;
       std::vector<uint64_t> charges, inlineWindows, demands;
       OrdinalReadObserver observer = [&](const ReadRange& range) {
@@ -1700,6 +1719,31 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
         ordinalReadObserver.store(nullptr, std::memory_order_release);
       });
       ordinalReadObserver.store(&observer, std::memory_order_release);
+      {
+        auto req = localReq(helper.getSearchEngine());
+        req->reader = cached;
+        req->schema = cached->schema();
+        req->testForceOrdinalPoints = true;
+        std::array<segdoc, 2 * hits.size()> docs;
+        std::array<RowIndex, docs.size()> ordRows;
+        std::array<std::string_view, docs.size()> values;
+        for (size_t i = 0; i < docs.size(); ++i) {
+          docs[i] = segdoc(0, hits[i / 2]);
+          ordRows[i] = (RowIndex)i;
+        }
+        ReadScopeBinding binding(&req->readScope);
+        RetrievalBatch batch(*req.get());
+        std::pmr::monotonic_buffer_resource memory;
+        loadCachedStrColForSegment(*req.get(), *cached,
+            cached->segments().front().postingsReader().fieldInfo("label_s"), *req->schema->getFieldTypePtr("label_s"),
+            ordRows, docs, values, {}, nullptr, memory, NativeValueOutput(), batch);
+        batch.resolve();
+        for (size_t i = 0; i < values.size(); i += 2) EXPECT_EQ(values[i], values[i + 1]);
+        EXPECT_EQ(hits.size(), inlineWindows.size());
+      }
+      active = nullptr;
+      charges.clear();
+      inlineWindows.clear();
       auto sources = counts->sourceReads();
       auto rounds = counts->readCounts().rounds;
       {
@@ -1711,16 +1755,31 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
         EXPECT_EQ(sources, counts->sourceReads());
         EXPECT_EQ(rounds, counts->readCounts().rounds);
         if (!headroom) {
-          ASSERT_EQ(cache::RESIDENT, lane());
+          ASSERT_EQ(cache::RESIDENT, lane(1));
           ASSERT_GT(counts->discardUnpinned(), 0u);
-          ASSERT_EQ(cache::ABSENT, lane());
+          ASSERT_EQ(cache::ABSENT, lane(1));
         }
       }
       active = nullptr;
-      if (headroom) continue;
+      if (headroom) {
+        // A forced discard switches the engine to recording. Open a fresh headroom image with the hole.
+        cached.reset();
+        column.reset();
+        counts = cache(true);
+        directory = std::make_unique<StrictDirectory>(source, counts, StrictWholeFiles::DENY);
+        cached = std::make_shared<IndexReader>(*directory, snapshot);
+      }
       warm(true);
-      ASSERT_EQ(cache::ABSENT, lane());
+      ASSERT_TRUE(column);
+      ASSERT_EQ(cache::ABSENT, lane(1));
       inlineWindows.clear();
+      OperationReadScope keepDictionary;
+      if (!headroom) {
+        // Keep the claim about the submit-time discard independent of dictionary residency.
+        auto& core = cached->segments().front().segmentCore();
+        ASSERT_TRUE(keepDictionary.scope.tryPin(core.part(field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole()));
+        ASSERT_TRUE(keepDictionary.scope.tryPin(core.part(field.termBlockOffsets(), PartKind::TERM_OFFSETS).whole()));
+      }
       counts->observeRounds([&](auto reads) {
         if (!active) return;
         for (const auto& read : reads) {
@@ -1728,13 +1787,26 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
           demands.push_back(read.extent.offset());
         }
       });
+      int waves = 0;
+      Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+        ++waves;
+        if (waves == 1 && !headroom) {
+          EXPECT_EQ(cache::RESIDENT, lane(2));
+          EXPECT_GT(counts->discardUnpinned(), 0u);
+          EXPECT_EQ(cache::ABSENT, lane(2));
+        }
+        return nullptr;
+      });
+      auto clearWave = scope_guard([] { Signal::unlisten("retrievalReadWave"); });
       sources = counts->sourceReads();
       auto page = query(cached, true);
       EXPECT_EQ(expected, rows(page->getAllDocs()));
+      EXPECT_STREQ(headroom ? "headroom" : "recorded", page->readScope.protection());
       EXPECT_EQ((std::vector{windows[1].location.offset()}), demands);
       EXPECT_EQ((std::vector{windows[0].location.offset(), windows[2].location.offset()}), inlineWindows);
       EXPECT_EQ(sources + 1, counts->sourceReads());
-      EXPECT_EQ(cache::RESIDENT, lane());
+      EXPECT_EQ(1, waves);
+      EXPECT_EQ(cache::RESIDENT, lane(1));
     }
   }
 }
@@ -1805,48 +1877,52 @@ TEST_P(RetrievalBatchTest, FiniteOrdinalReadsSeparatePointsOffsetsAndBlocks) {
     auto expected = query(direct, 0);
     ASSERT_OK(expected);
     ASSERT_EQ(docs.size(), expected->getAllDocs().size());
-    for (unsigned residency = 0; residency < (1u << phases.size()); ++residency) {
-      SCOPED_TRACE(residency);
-      auto counts = cache();
-      StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
-      auto cached = std::make_shared<IndexReader>(dir, snapshot);
-      auto& core = cached->segments().front().segmentCore();
-      {
-        OperationReadScope prefetch;
-        for (size_t phase = 0; phase < phases.size(); ++phase) {
-          if (!(residency & (1u << phase))) continue;
-          for (auto slice : phases[phase].second) prefetch.scope.pin(core.part(slice, phases[phase].first).whole());
+    for (bool headroom : {false, true}) {
+      if (headroom && !GetParam()) continue;
+      SCOPED_TRACE(headroom);
+      for (unsigned residency = 0; residency < (1u << phases.size()); ++residency) {
+        SCOPED_TRACE(residency);
+        auto counts = cache(headroom);
+        StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+        auto cached = std::make_shared<IndexReader>(dir, snapshot);
+        auto& core = cached->segments().front().segmentCore();
+        {
+          OperationReadScope prefetch;
+          for (size_t phase = 0; phase < phases.size(); ++phase) {
+            if (!(residency & (1u << phase))) continue;
+            for (auto slice : phases[phase].second) prefetch.scope.pin(core.part(slice, phases[phase].first).whole());
+          }
         }
+        SearchRequest* active = nullptr;
+        std::vector<PartKind> submitted;
+        std::vector<uint64_t> retainedBeforeWave;
+        Signal::listen("retrievalBatch", [&](void* request, void*, void*) -> void* {
+          active = (SearchRequest*)request;
+          return nullptr;
+        });
+        Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+          retainedBeforeWave.push_back(active->readPinnedBytes());
+          return nullptr;
+        });
+        counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+          if (!active || reads.empty()) return;
+          submitted.push_back(reads.front().kind);
+          for (const auto& read : reads) EXPECT_EQ(reads.front().kind, read.kind);
+        });
+        auto clear = scope_guard([&] {
+          counts->observeRounds({});
+          Signal::unlisten("retrievalBatch");
+          Signal::unlisten("retrievalReadWave");
+        });
+        const uint64_t cap = 10 * CHUNK;
+        auto result = query(cached, cap);
+        ASSERT_OK(result);
+        EXPECT_EQ(rows(expected->getAllDocs()), rows(result->getAllDocs()));
+        EXPECT_EQ(expectedPhases, submitted);
+        ASSERT_EQ(phases.size(), retainedBeforeWave.size());
+        for (auto bytes : retainedBeforeWave) EXPECT_EQ(retainedBeforeWave.front(), bytes);
+        EXPECT_LE(result->readPinnedPeak(), cap);
       }
-      SearchRequest* active = nullptr;
-      std::vector<PartKind> submitted;
-      std::vector<uint64_t> retainedBeforeWave;
-      Signal::listen("retrievalBatch", [&](void* request, void*, void*) -> void* {
-        active = (SearchRequest*)request;
-        return nullptr;
-      });
-      Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
-        retainedBeforeWave.push_back(active->readPinnedBytes());
-        return nullptr;
-      });
-      counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
-        if (!active || reads.empty()) return;
-        submitted.push_back(reads.front().kind);
-        for (const auto& read : reads) EXPECT_EQ(reads.front().kind, read.kind);
-      });
-      auto clear = scope_guard([&] {
-        counts->observeRounds({});
-        Signal::unlisten("retrievalBatch");
-        Signal::unlisten("retrievalReadWave");
-      });
-      const uint64_t cap = 10 * CHUNK;
-      auto result = query(cached, cap);
-      ASSERT_OK(result);
-      EXPECT_EQ(rows(expected->getAllDocs()), rows(result->getAllDocs()));
-      EXPECT_EQ(expectedPhases, submitted);
-      ASSERT_EQ(phases.size(), retainedBeforeWave.size());
-      for (auto bytes : retainedBeforeWave) EXPECT_EQ(retainedBeforeWave.front(), bytes);
-      EXPECT_LE(result->readPinnedPeak(), cap);
     }
   }
 }
