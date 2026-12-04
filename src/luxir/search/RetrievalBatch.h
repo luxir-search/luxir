@@ -68,6 +68,7 @@ private:
   void resolveSpills();
   void settle(Frontier& reads, Frontier* persistent = nullptr) const;
   void enqueueStored(StoredRun&& run);
+  void enqueueOrdinal(OrdinalRun&& run);
   void resolveLimitedStored(std::pmr::vector<StoredRun>& runs, StoredScratch& buffers);
   void prepareStored(StoredRun& run, Frontier& reads, Frontier* persistent);
   bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
@@ -174,7 +175,7 @@ public:
                          OrdinalOutput output);
   void deferOrdinalRows(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                         std::span<const segdoc> segDocs, OrdinalOutput output);
-  void finish(OrdinalMisses& misses, bool knownPresent = false);
+  void finish(OrdinalMisses misses, bool knownPresent);
   void checkCancelled() const;
   ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
   void defer(Dictionary& dictionary, int32_t ord, Destination destination);

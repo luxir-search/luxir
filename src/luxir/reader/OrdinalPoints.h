@@ -45,13 +45,15 @@ class OrdColReader::Points::Cursor {
     if (end <= windowEnd && start >= windowStart) return window + (start - windowStart);
     if (!part) [[unlikely]] open();
     auto* data = item.tryBindScratch(*part, start, bytes, [&] { return pin(start, bytes); });
+    if (!data) [[unlikely]] {
+      windowEnd = 0;
+      return nullptr;
+    }
     window = data;
     windowStart = start;
-    windowEnd = data ? end : 0;
-    if (data) {
-      if (auto* observer = ordinalReadObserver.load(std::memory_order_acquire)) [[unlikely]] {
-        if (core.isCached(points.values)) (*observer)(part->subrange(start, bytes));
-      }
+    windowEnd = end;
+    if (auto* observer = ordinalReadObserver.load(std::memory_order_acquire)) [[unlikely]] {
+      if (core.isCached(points.values)) (*observer)(part->subrange(start, bytes));
     }
     return data;
   }
@@ -70,6 +72,7 @@ public:
   [[gnu::always_inline]] int32_t ordAt(int32_t doc) {
     assert(doc >= 0 && (uint64_t)doc < points.count);
     if (doc == lastDoc) return lastOrd;
+    lastDoc = doc;
     uint64_t rank = doc;
     uint64_t payload = 0;
     uint32_t bits = points.width;
@@ -89,14 +92,10 @@ public:
       uint64_t bit = rank * bits;
       uint32_t shift = (uint32_t)bit & 7;
       auto* data = bind(payload + (bit >> 3), (shift + bits + 7) >> 3);
-      if (!data) {
-        lastDoc = doc;
-        return lastOrd = MISS;
-      }
+      if (!data) return lastOrd = MISS;
       value = (uint32_t)LinearPack::select64AtBit(data, shift, mask);
     }
-    lastDoc = doc;
-    if constexpr (Predicted) return lastOrd = points.predictedOrd(doc, predictionInfo, value);
+    if constexpr (Predicted) return lastOrd = points.predictedOrd(rank, predictionInfo, value);
     else return lastOrd = points.checkedOrd(value);
   }
 };

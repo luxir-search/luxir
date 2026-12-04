@@ -553,9 +553,7 @@ void RetrievalBatch::deferOrdinalPoint(OrdinalMisses& misses, PostingsReader& re
 
 void RetrievalBatch::deferOrdinalRows(PostingsReader& reader, const DecodedFieldRecord& field,
     std::span<const uint32_t> rows, std::span<const segdoc> segDocs, OrdinalOutput output) {
-  OrdinalMisses misses;
-  misses.run.reset(new OrdinalRun(reader, field, output, scratch));
-  auto& run = *misses.run;
+  OrdinalRun run(reader, field, output, scratch);
   run.hits.reserve(rows.size());
   for (auto row : rows) run.hits.push_back({segDocs[row].docId(), row});
   if (run.points.predicted()) {
@@ -566,16 +564,20 @@ void RetrievalBatch::deferOrdinalRows(PostingsReader& reader, const DecodedField
       if (input.slice.bytes) run.inputs.push_back(input);
     });
   }
-  finish(misses);
+  enqueueOrdinal(std::move(run));
 }
 
-void RetrievalBatch::finish(OrdinalMisses& misses, bool knownPresent) {
+void RetrievalBatch::finish(OrdinalMisses misses, bool knownPresent) {
   assert(misses.run);
-  if (!misses.run->pending()) return;
   misses.run->knownPresent |= knownPresent;
+  enqueueOrdinal(std::move(*misses.run));
+}
+
+void RetrievalBatch::enqueueOrdinal(OrdinalRun&& run) {
+  if (!run.pending()) return;
   std::lock_guard lock(mutex);
   if (!ordinals) ordinals = std::make_unique<OrdinalState>(&scratch);
-  ordinals->spills.push_back(std::move(*misses.run));
+  ordinals->spills.push_back(std::move(run));
   deferred.store(true, std::memory_order_release);
 }
 

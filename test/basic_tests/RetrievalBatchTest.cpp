@@ -1514,10 +1514,10 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
     ASSERT_FALSE(field.endValueRanks());
     ASSERT_LT(field.docsWithField, oracle.maxDoc());
   }
-  auto query = [&](const auto& index) {
+  auto query = [&](const auto& index, bool force = true) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = index;
-    req->testForceOrdinalPoints = true;
+    req->testForceOrdinalPoints = force;
     auto& op = req->topDocs().matchQuery("body_w", "needle").fields({"code_s", "labels", "addr_ip"}).limit(3);
     qb::sort(op, "order_i", qb::DESC);
     req->execute(-2);
@@ -1535,6 +1535,76 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
     EXPECT_EQ(expected, query(cached));
     auto reads = counts->sourceReads();
     EXPECT_EQ(expected, query(cached));
+    EXPECT_EQ(reads, counts->sourceReads());
+    std::vector<std::pair<uint64_t, uint64_t>> whole, observed;
+    auto& postings = cached->segments().front().postingsReader();
+    {
+      TestReadScope warm;
+      for (auto name : {"code_s", "labels", "addr_ip"}) {
+        auto values = postings.fieldInfo(name)->ordColumn()->values();
+        postings.core().slice(values, PartKind::COLUMN);
+        whole.emplace_back(values.location.offset(), values.bytes);
+      }
+    }
+    OrdinalReadObserver observer = [&](const ReadRange& range) {
+      if (range.kind() == PartKind::COLUMN) observed.emplace_back(range.extent().offset(), range.extent().length());
+    };
+    ordinalReadObserver.store(&observer, std::memory_order_release);
+    auto clear = scope_guard([] { ordinalReadObserver.store(nullptr, std::memory_order_release); });
+    reads = counts->sourceReads();
+    EXPECT_EQ(expected, query(cached, false));
+    EXPECT_EQ(reads, counts->sourceReads());
+    std::ranges::sort(whole);
+    std::ranges::sort(observed);
+    EXPECT_EQ(whole, observed);
+  }
+}
+
+TEST_P(RetrievalBatchTest, OrdinalPointsReuseLogicalByteButNotSlack) {
+  CollectionHelper helper;
+  using Format = OrdColWriterSettings::FormatOverride;
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(Format::DIRECT);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 64; ++doc) {
+    const char* code = doc == 4 ? "c" : doc % 2 ? "b" : "a";
+    docs.push_back(flatdoc("id", std::to_string(doc), "code_s", code,
+                          "body_w", doc < 2 || doc == 4 ? "needle" : "filler"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  for (bool headroom : {false, true}) {
+    if (headroom && !GetParam()) continue;
+    auto counts = cache(headroom);
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    auto& postings = cached->segments().front().postingsReader();
+    const auto& field = *postings.fieldInfo("code_s");
+    auto values = field.ordColumn()->values();
+    ASSERT_EQ(2u, OrdColumnFormat::width(field.indexedTotals().numTerms));
+    ASSERT_EQ(values.location.offset() / CHUNK, (values.location.offset() + 1 + kReadViewSlack) / CHUNK);
+    auto query = [&] {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = cached;
+      req->testForceOrdinalPoints = true;
+      req->topDocs().matchQuery("body_w", "needle").fields({"code_s"}).limit(3);
+      req->execute(-2);
+      EXPECT_OK(req);
+      return rows(req->getAllDocs());
+    };
+    query();
+    std::vector<std::pair<uint64_t, uint64_t>> binds;
+    OrdinalReadObserver observer = [&](const ReadRange& range) {
+      if (range.kind() == PartKind::COLUMN) binds.emplace_back(range.extent().offset(), range.extent().length());
+    };
+    ordinalReadObserver.store(&observer, std::memory_order_release);
+    auto clear = scope_guard([] { ordinalReadObserver.store(nullptr, std::memory_order_release); });
+    auto reads = counts->sourceReads();
+    EXPECT_EQ(rows({flatdoc("code_s", "a"), flatdoc("code_s", "b"), flatdoc("code_s", "c")}), query());
+    EXPECT_EQ((std::vector<std::pair<uint64_t, uint64_t>>{{values.location.offset(), 1},
+                                                        {values.location.offset() + 1, 1}}), binds);
     EXPECT_EQ(reads, counts->sourceReads());
   }
 }

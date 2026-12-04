@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "Collector.h"
 #include "RetrievalBatch.h"
 #include "ValueOutput.h"
 
@@ -43,5 +44,38 @@ template<class Output>
     }
   }
 }
+
+template<bool Multiple, auto Read, class Output, class Miss>
+inline bool loadOrdinalRows(auto& ordinals, const Miss& miss, FieldType& fieldType,
+    std::span<uint32_t> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
+    const Output& output, RetrievalBatch& retrieval, RetrievalBatch::Dictionary& dictionary) {
+  using Ordinals = std::remove_cvref_t<decltype(ordinals)>;
+  constexpr bool point = !std::is_same_v<Miss, std::nullptr_t>;
+  bool knownPresent = false;
+  for (auto row : rows) {
+    int32_t doc = segDocs[row].docId();
+    int32_t ord = (ordinals.*Read)(doc);
+    if constexpr (point) {
+      if (ord == 0 || ord == Ordinals::MISS) [[unlikely]] {
+        if (ord) miss(doc, row);
+        continue;
+      }
+      knownPresent = true;
+    } else if (!ord) {
+      continue;
+    }
+    auto& slot = ordinalSlot<Multiple>(row, single, multiple, mr);
+    writeOrdinal(retrieval, dictionary, ord, slot, mr, output, [&] { return fieldType.name(); });
+    if constexpr (!Multiple) if (present) present[row] = 1;
+  }
+  return knownPresent;
+}
+
+template<class Output>
+void loadPointOrdinals(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& info,
+    FieldType& fieldType, std::span<uint32_t> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
+    const Output& output, RetrievalBatch& retrieval);
 
 } // namespace luxir::retrieval
