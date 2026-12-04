@@ -46,7 +46,18 @@ static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord
                                                 present, mr, output, retrieval, dictionary);
       }
     };
-    load.template operator()<&OrdColReader::ordAt>(ordinals);
+    if (whole) {
+      // A bound column has one ordinal per present doc and is dense or indexed by doc ID.
+      assert(OrdColReader::Points::supports(info, postings.maxDoc()));
+      OrdColReader::PointOrds values(ordinals);
+      if (info.ordColumn()->mode == field_parts::OrdMode::DIRECT) {
+        load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::DIRECT>>(values);
+      } else {
+        load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::PREDICTED>>(values);
+      }
+    } else {
+      load.template operator()<&OrdColReader::ordAt>(ordinals);
+    }
   }
   retrieval.finish(dictionary);
 }
