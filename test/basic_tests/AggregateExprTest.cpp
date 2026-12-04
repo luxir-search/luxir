@@ -1846,15 +1846,119 @@ TEST_F(AggregateExprTest, siblingSketchesRouteListGroupAndFusionResults) {
   }
 }
 
+TEST_F(AggregateExprTest, siblingColumnMetricsShareOneColumnWalk) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  double nan = std::numeric_limits<double>::quiet_NaN();
+  int64_t xValues = 0;
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 500; i++) {
+      int id = segment * 500 + i;
+      std::string cat = i % 2 ? "b" : "a";
+      // x_d misses one doc in seven and is NaN on one in fifty; the last
+      // segment has no y_i; even docs hold two n_is values.
+      Doc doc = flatdoc("id", std::to_string(id), "cat_s", cat);
+      if (id % 2 == 0) appendFlat(doc, "n_is", vec_i(id % 5, id % 3));
+      if (id % 7 != 0) {
+        bool isNan = id % 50 == 3;
+        appendFlat(doc, "x_d", isNan ? nan : id * 0.37 - 90);
+        if (!isNan && id % 11 != 0) xValues++;
+      }
+      if (segment != 2) appendFlat(doc, "y_i", (int64_t)(id % 13));
+      appendFlat(doc, "big_d", 1e308);
+      docs.push_back(std::move(doc));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  std::vector<std::string> deleted;
+  for (int id = 0; id < 1500; id += 11) deleted.push_back(std::to_string(id));
+  helper.deleteByIds(deleted, UpdateMessage::COMMIT);
+
+  auto guard = facetAggregateOverrides();
+  // Fused: n..p over x_d, bn..bavg over big_d (bsum and bavg overflow, the
+  // others do not), ny, my and ratio over y_i, card and nn over n_is.
+  // sum(x_d * 2) evaluates an expression and stays apart.
+  std::string stats = R"json({"n":"sum(count(x_d))","lo":"min(x_d)","hi":"max(x_d)",
+    "mean":"avg(x_d)","total":"sum(x_d)","p":"percentile(x_d,50)",
+    "bn":"sum(count(big_d))","bmin":"min(big_d)","bsum":"sum(big_d)","bavg":"avg(big_d)",
+    "ny":"sum(count(y_i))","my":"max(y_i)","ratio":"sum(y_i)/sum(count(y_i))",
+    "card":"cardinality(n_is)","nn":"sum(count(n_is))","other":"sum(x_d*2)"})json";
+  std::string domains = R"json({"a":{"expr_op":"min(y_i)","domain":{"filter":["cat_s:a"]}},
+    "b":{"expr_op":"max(y_i)","domain":{"filter":["cat_s:a"]}},
+    "c":{"expr_op":"sum(y_i)","domain":{"filter":["cat_s:b"]}}})json";
+  std::array<std::pair<std::string, size_t>, 7> cases{{
+    {R"json({"ops":)json" + stats + "}", 11},
+    {R"json({"ops":{"q":{"top_docs":{"limit":0,"query":"cat_s:b","ops":)json" + stats + "}}}}", 11},
+    {R"json({"ops":{"q":{"top_docs":{"limit":0,"query":"id:[100 TO 160]","ops":)json" + stats + "}}}}", 11},
+    {R"json({"ops":{"q":{"top_docs":{"limit":0,"query":"cat_s:absent","ops":)json" + stats + "}}}}", 11},
+    {R"json({"ops":{"f":{"query_facet":{"buckets":{"a":"cat_s:a","b":"cat_s:b","none":"id:absent"},"ops":)json"
+        + stats + "}}}}", 11},
+    // Field facets may fold their metrics inline, so nothing fuses there.
+    {R"json({"ops":{"f":{"field_facet":{"field":"cat_s","limit":-1,"ops":)json" + stats + "}}}}", 0},
+    // Ops with their own domain fuse only with ops over the same domain.
+    {R"json({"ops":)json" + domains + "}", 1},
+  }};
+  for (auto& [json, followers] : cases) {
+    SCOPED_TRACE(json);
+    AggregateExecutionStats baselineStats, sharedStats;
+    disableAggregateSharingForTests = true;
+    auto baseline = runSharedSketchRequest(helper, json, baselineStats);
+    disableAggregateSharingForTests = false;
+    auto shared = runSharedSketchRequest(helper, json, sharedStats);
+    // Floating sums combine segments in no fixed order: compare them closely.
+    ASSERT_EQ(baseline.values.size(), shared.values.size());
+    for (auto& [path, expected] : baseline.values) {
+      SCOPED_TRACE(path);
+      const auto& actual = shared.values.at(path);
+      if (expected.size() == 2 && expected[0] == 4 && actual.size() == 2 && actual[0] == 4) {
+        EXPECT_NEAR(std::bit_cast<double>(expected[1]), std::bit_cast<double>(actual[1]),
+                    std::abs(std::bit_cast<double>(expected[1])) * 1e-12);
+      } else {
+        EXPECT_EQ(expected, actual);
+      }
+    }
+    EXPECT_FALSE(shared.values.empty());
+    EXPECT_EQ(followers, sharedStats.followers.load());
+  }
+
+  // Each fused op succeeds or fails on its own, and count() skips NaN.
+  AggregateExecutionStats rootStats;
+  auto root = runSharedSketchRequest(helper, R"json({"ops":)json" + stats + "}", rootStats).values;
+  auto integer = [&](const std::string& op) { return (int64_t)root.at("/" + op).at(1); };
+  auto null = [&](const std::string& op) { return root.at("/" + op).size() == 1; };
+  EXPECT_EQ(xValues, integer("n"));
+  EXPECT_FALSE(null("total"));
+  EXPECT_TRUE(null("bsum"));
+  EXPECT_TRUE(null("bavg"));
+  EXPECT_FALSE(null("bmin"));
+  EXPECT_DOUBLE_EQ(1 * 0.37 - 90, std::bit_cast<double>(root.at("/lo").at(1)));
+  EXPECT_FALSE(null("hi"));
+  EXPECT_FALSE(null("p"));
+  int64_t yValues = 0, nValues = 0, bigValues = 0;
+  for (int id = 0; id < 1500; id++) {
+    if (id % 11 == 0) continue;
+    if (id < 1000) yValues++;
+    if (id % 2 == 0) nValues += id % 5 == id % 3 ? 1 : 2;
+    bigValues++;
+  }
+  EXPECT_EQ(bigValues, integer("bn"));
+  EXPECT_EQ(yValues, integer("ny"));
+  EXPECT_EQ(nValues, integer("nn"));
+  EXPECT_EQ(5, integer("card"));
+  EXPECT_EQ(12, integer("my"));
+}
+
 TEST_F(AggregateExprTest, siblingSketchGroupsRequireEqualIndirectProducerSets) {
   CollectionHelper helper;
   indexSharedSketchData(helper);
   auto guard = facetAggregateOverrides();
   for (std::string_view ops : {
-      R"json({"a":"percentile(x_d,50)","b":"percentile(x_d,99,101)"})json",
+      // Bare column inputs would share one column walk instead.
+      R"json({"a":"percentile(x_d+1,50)","b":"percentile(x_d+1,99,101)"})json",
       R"json({"a":"percentile(x_d,50)","b":"percentile(y_d,99)"})json",
-      R"json({"a":"percentile(x_d,50)","b":"percentile(x_d,99)+sum(x_d)"})json",
-      R"json({"a":"cardinality(x_d)","b":"percentile(x_d,99)"})json",
+      R"json({"a":"percentile(x_d+1,50)","b":"percentile(x_d+1,99)+sum(x_d+1)"})json",
+      R"json({"a":"cardinality(x_d+1)","b":"percentile(x_d+1,99)"})json",
       R"json({"a":"percentile(x_d,50)","b":"percentile(x_d,99)+cardinality(cat_s)"})json"}) {
     SCOPED_TRACE(ops);
     std::string json = "{\"ops\":" + std::string(ops) + "}";
@@ -2867,6 +2971,8 @@ TEST_F(AggregateExprTest, rangeFacetFeedsExprChildrenInBindingBlocks) {
 
   size_t blocks = 0;
   auto guard = facetAggregateOverrides();
+  // Column metrics would otherwise join the count pass.
+  forcedFacetSubOpInline = FacetSubOpInlineMode::SORT_KEY_ONLY;
   forcedRangeFacetBucketDomainByteBudget = 1;
   forcedRangeFacetBindingStateChunkBytes = 64 * 1024;
   facetBucketBlockCounter = &blocks;
@@ -2906,6 +3012,99 @@ TEST_F(AggregateExprTest, rangeFacetFeedsExprChildrenInBindingBlocks) {
   blocks = 0;
   run(heavyExpression, 100);
   EXPECT_GT(blocks, 1u);
+}
+
+// Column metrics under int field facets and range facets join the count pass
+// (keyed batches, whole zones as runs) and match the bucket-domain feed and
+// the per-document inline path, NaN counts included.
+TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++) {
+      int id = segment * 1500 + i;
+      // x_i is missing on every fifth doc; y_d (exact quarters) is NaN on
+      // every ninth; seq_i and when_dt (one per minute) are time-ordered.
+      double y = id % 9 == 0 ? std::numeric_limits<double>::quiet_NaN() : (id % 40) / 4.0;
+      Doc doc = flatdoc("id", std::to_string(id), "bucket_i", (int64_t)(id % 7),
+          "seq_i", (int64_t)(id / 600), "y_d", y,
+          "when_dt", (int64_t)(1704067200000LL + (int64_t)id * 60000),
+          "tags_is", std::vector<int64_t>{id % 3, id % 3 + 1});
+      if (id % 5 != 0) doc.push_back(NameVal{"x_i", (int64_t)(id % 101 - 50)});
+      docs.push_back(std::move(doc));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  auto guard = facetAggregateOverrides();
+  auto stats = [](std::string_view f) {
+    std::string s(f);
+    return "{\"n\":\"sum(count(" + s + "))\",\"lo\":\"min(" + s + ")\",\"hi\":\"max(" + s
+        + ")\",\"mean\":\"avg(" + s + ")\",\"total\":\"sum(" + s + ")\"}";
+  };
+  auto facet = [](std::string_view body, const std::string& ops, std::string_view query = "") {
+    return std::string("{") + (query.empty() ? "" : "\"query\":\"" + std::string(query) + "\",")
+        + "\"ops\":{\"f\":{" + std::string(body) + ",\"ops\":" + ops + "}}}}";
+  };
+  struct Case {
+    std::string json;
+    bool inlined;
+    bool keyed;
+    bool runs;
+  };
+  std::vector<Case> cases{
+    {facet(R"("field_facet":{"field":"bucket_i","limit":2)", stats("x_i")), true, true, false},
+    {facet(R"("field_facet":{"field":"bucket_i","limit":1,"sort":[{"expr":"total","dir":"desc"}])", stats("y_d")), true, true, false},
+    {facet(R"("field_facet":{"field":"tags_is","limit":-1)", stats("y_d")), true, false, false},
+    // A multi-valued int facet folds per document; seven values over a
+    // one-bucket page stay on the bucket-domain feed, which reads less.
+    {facet(R"("field_facet":{"field":"bucket_i","limit":1)", stats("x_i")), false, false, false},
+    {facet(R"("range_facet":{"field":"bucket_i","start":0,"end":9,"gap":2,"mincount":0)", stats("x_i")), true, true, false},
+    {facet(R"("range_facet":{"field":"bucket_i","start":1,"end":6,"gap":1)", stats("y_d"), "x_i:[0 TO *]"), true, true, false},
+    {facet(R"("range_facet":{"field":"tags_is","start":0,"end":4,"gap":1)", stats("x_i")), true, true, false},
+    {facet(R"("range_facet":{"field":"bucket_i","bounds":"data","gap":2)", stats("x_i")), true, true, false},
+    {facet(R"("range_facet":{"field":"tags_is","bounds":"data","gap":1)", stats("y_d"), "x_i:[0 TO *]"), true, true, false},
+    {facet(R"("range_facet":{"field":"seq_i","start":0,"end":8,"gap":1)", stats("y_d")), true, true, true},
+    {facet(R"("range_facet":{"field":"seq_i","start":0,"end":8,"gap":2)", stats("x_i"), "bucket_i:[0 TO 4]"), true, true, true},
+    {facet(R"("range_facet":{"field":"when_dt","start":"2024-01-01","end":"2024-01-05","gap":86400000)", stats("y_d")), true, true, true},
+    {facet(R"("range_facet":{"field":"when_dt","bounds":"data","calendar_gap":{"n":1,"unit":"day"})", stats("x_i")), true, true, true},
+    // An expression input keeps the bucket-domain feed.
+    {facet(R"("range_facet":{"field":"bucket_i","start":0,"end":9,"gap":3)", R"json({"m":"sum(x_i*2)"})json"), false, false, false},
+  };
+  for (auto& [json, inlined, keyed, runs] : cases) {
+    SCOPED_TRACE(json);
+    struct Run {
+      SketchResults values;
+      size_t tables;
+      size_t batches;
+      int64_t zoneRuns;
+    };
+    auto run = [&](FacetSubOpInlineMode mode, bool perDoc) {
+      SearchOverridesGuard modeGuard(forcedFacetSubOpInline, inlineFacetEntryStatsForTests,
+                                     disableKeyedInlineBatchesForTests);
+      forcedFacetSubOpInline = mode;
+      disableKeyedInlineBatchesForTests = perDoc;
+      InlineFacetEntryStats entryStats;
+      inlineFacetEntryStatsForTests = &entryStats;
+      AggregateExecutionStats executionStats;
+      SkipStatsScope skips;
+      auto values = runSharedSketchRequest(helper, json, executionStats).values;
+      return Run{std::move(values),
+                 entryStats.denseTables.load() + entryStats.sparseTables.load(),
+                 entryStats.keyedBatches.load(), (int64_t)SkipStats::rangeFacetZoneRuns};
+    };
+    Run domains = run(FacetSubOpInlineMode::SORT_KEY_ONLY, false);
+    Run fused = run(FacetSubOpInlineMode::AUTO, false);
+    Run perDoc = run(FacetSubOpInlineMode::AUTO, true);
+    EXPECT_FALSE(fused.values.empty());
+    EXPECT_EQ(domains.values, fused.values);
+    EXPECT_EQ(domains.values, perDoc.values);
+    EXPECT_EQ(inlined, fused.tables > 0);
+    EXPECT_EQ(keyed, fused.batches > 0);
+    if (runs) {
+      EXPECT_GT(fused.zoneRuns, 0);
+    }
+  }
 }
 
 TEST_F(AggregateExprTest, denseTableHugePageBoundaryAndReuse) {
@@ -3168,23 +3367,32 @@ TEST_F(AggregateExprTest, filteredColumnRangesFoldOnlyCoveredLeaves) {
   constexpr int32_t tailStart = 2 * NumColumnFormat::BLOCK_SIZE;
   for (int64_t i = 0; i < tailStart + 7; i++) {
     docs.push_back(flatdoc("id", std::to_string(i), "rank_i", i, "x_i", i * i,
-                           "pick_i", (int64_t)(i == 7 || i >= tailStart)));
+                           "y_d", (double)i * 0.5, "pick_i", (int64_t)(i == 7 || i >= tailStart)));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.deleteById("1100", UpdateMessage::COMMIT).success);
   auto check = [&](std::string_view query, size_t expectedLeaves) {
     SCOPED_TRACE(query);
+    // Each field's metrics share one walk. On y_d only min and max take
+    // leaf ranges; a covered leaf is decoded once for sum, avg and count.
     std::string json = R"json({"ops":{"q":{"top_docs":{"limit":0,"query":")json" + std::string(query)
-        + R"json(","ops":{"s":"sum(x_i)","a":"avg(x_i)","l":"min(x_i)","h":"max(x_i)"}}}}})json";
-    SearchOverridesGuard guard(disableColumnSummaryAggregatesForTests);
-    AggregateExecutionStats walkStats, stats;
+        + R"json(","ops":{"s":"sum(x_i)","a":"avg(x_i)","l":"min(x_i)","h":"max(x_i)",
+        "n":"sum(count(x_i))","ys":"sum(y_d)","ya":"avg(y_d)","yl":"min(y_d)","yh":"max(y_d)",
+        "yn":"sum(count(y_d))"}}}}})json";
+    SearchOverridesGuard guard(disableColumnSummaryAggregatesForTests, disableAggregateSharingForTests);
+    AggregateExecutionStats walkStats, stats, unsharedStats;
     disableColumnSummaryAggregatesForTests = true;
     auto walked = runSharedSketchRequest(helper, json, walkStats);
     disableColumnSummaryAggregatesForTests = false;
     auto summarized = runSharedSketchRequest(helper, json, stats);
-    EXPECT_EQ(4u, walked.values.size());
+    disableAggregateSharingForTests = true;
+    auto unshared = runSharedSketchRequest(helper, json, unsharedStats);
+    EXPECT_EQ(10u, walked.values.size());
     EXPECT_EQ(walked.values, summarized.values);
-    EXPECT_EQ(4 * expectedLeaves, stats.summaryLeaves.load());
+    EXPECT_EQ(unshared.values, summarized.values);
+    EXPECT_EQ(8u, stats.followers.load());
+    EXPECT_EQ(6 * expectedLeaves, stats.summaryLeaves.load());
+    EXPECT_EQ(6 * expectedLeaves, unsharedStats.summaryLeaves.load());
   };
   // Two covered leaves, a delete in a third, and two partial edges.
   check("rank_i:[400 TO 2200]", 2);

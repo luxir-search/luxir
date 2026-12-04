@@ -5,7 +5,9 @@
 #include "luxir/search/HitDecorator.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <memory>
 #include <cstdlib>
 #include <limits>
 #include <new>
@@ -19,6 +21,7 @@
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
+#include "luxir/reader/IntColReader.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/RowRelation.h"
@@ -32,6 +35,123 @@ namespace luxir {
 class DocSet;
 struct FacetChildContext;
 class FacetChildExecutor;
+
+// The raw values of the bare numeric columns that inline calculators read for
+// one batch of documents. Each column is decoded once per batch, on its first
+// read, and every calculator and producer that reads it shares that decode:
+// sibling metrics over one column cost one column read, not one each.
+class InlineColumnBatch {
+public:
+  static constexpr size_t MAX_DOCS = 256;
+  struct Column {
+    std::string_view name;
+    FieldType::Type type = FieldType::NONE;
+    uint64_t generation = 0;
+    // The batch docs with a value: their positions in the batch, their keys
+    // (for a keyed batch) and their raw values. When every batch doc has a
+    // value (dense), positions and keys are left unset: position j is j and
+    // the keys are the batch's own.
+    uint32_t size = 0;
+    bool dense = false;
+    std::array<uint16_t, MAX_DOCS> positions;
+    std::array<int64_t, MAX_DOCS> keys;
+    std::array<int64_t, MAX_DOCS> raw;
+
+    size_t position(uint32_t j) const { return dense ? j : positions[j]; }
+  };
+
+private:
+  std::vector<std::unique_ptr<Column>> columns;
+  std::span<const int64_t> batchKeys;
+  std::span<const int32_t> batchDocs;
+  uint64_t generation = 0;
+
+  // Out of line: one copy of the decode loop for every caller.
+  LUXIR_NOINLINE void decode(Column& column, IntColReader::BulkIterator* iterator,
+                             const IntColReader* reader) {
+    const int32_t* docs = batchDocs.data();
+    size_t n = batchDocs.size();
+    bool contiguous = n != 0 && reader != nullptr && reader->leafBounded();
+    for (size_t i = 1; contiguous && i < n; i++) contiguous = docs[i] == docs[0] + (int32_t)i;
+    if (contiguous) {
+      // Consecutive docs of a column with one value per doc (value rank is
+      // doc): decode whole frames instead of stepping the iterator.
+      int64_t frame[NumColumnFormat::BULK_SIZE];
+      int64_t* raw = column.raw.data();
+      int64_t rank = docs[0];
+      int64_t end = rank + (int64_t)n;
+      while (rank < end) {
+        uint32_t count = 0;
+        int64_t first = reader->decodeValueSubBlock(rank, frame, count);
+        int64_t stop = std::min(end, first + (int64_t)count);
+        std::copy(frame + (rank - first), frame + (stop - first), raw + (rank - docs[0]));
+        rank = stop;
+      }
+      column.size = (uint32_t)n;
+      column.dense = true;
+      return;
+    }
+    // Staged in locals: stores into the column could alias the iterator.
+    uint16_t positions[MAX_DOCS];
+    int64_t raw[MAX_DOCS];
+    uint32_t size = 0;
+    if (iterator != nullptr) {
+      IntColReader::BulkIterator& values = *iterator;
+      for (size_t i = 0; i < n; i++) {
+        int32_t doc = docs[i];
+        if (values.docId() < doc) values.advance(doc);
+        if (values.docId() == doc) {
+          positions[size] = (uint16_t)i;
+          raw[size++] = values.value();
+        }
+      }
+    }
+    column.size = size;
+    column.dense = size == n;
+    std::copy(raw, raw + size, column.raw.begin());
+    if (column.dense) return;
+    std::copy(positions, positions + size, column.positions.begin());
+    if (!batchKeys.empty()) {
+      for (uint32_t j = 0; j < size; j++) column.keys[j] = batchKeys[positions[j]];
+    }
+  }
+
+public:
+  // A batch of docs (in doc order) and, for a keyed batch, their keys.
+  void start(std::span<const int64_t> keys, std::span<const int32_t> docs) {
+    assert(docs.size() <= MAX_DOCS);
+    assert(keys.empty() || keys.size() == docs.size());
+    batchKeys = keys;
+    batchDocs = docs;
+    generation++;
+  }
+
+  std::span<const int32_t> docs() const { return batchDocs; }
+
+  // The batch's values of a column, read through `reader` and `iterator`
+  // (null when the segment lacks the column) by the first request for it in
+  // this batch.
+  const Column& read(std::string_view name, FieldType::Type type,
+                     const IntColReader* reader, IntColReader::BulkIterator* iterator) {
+    Column* column = nullptr;
+    for (auto& candidate : columns) {
+      if (candidate->name == name && candidate->type == type) {
+        column = candidate.get();
+        break;
+      }
+    }
+    if (column == nullptr) {
+      column = columns.emplace_back(std::make_unique<Column>()).get();
+      column->name = name;
+      column->type = type;
+    }
+    if (column->generation != generation) {
+      decode(*column, iterator, reader);
+      column->generation = generation;
+    }
+    return *column;
+  }
+};
 
 // --- Request-side (non-owning) proto message views ---
 // Sub-messages of the request proto (ReqProto = SearchRequest<non_owning_traits>),
@@ -602,20 +722,36 @@ public:
     virtual void rewind() {}
     virtual void insert(void* entry, int32_t docid) = 0;
     virtual void update(void* entry, int32_t docid) = 0;
-    // Keyed batches: the caller holds one entry per key in a dense array,
-    // `states` pointing at key 0's state for this calculator and `stride`
-    // apart. It initializes a key's state (initEntry) before its first batch;
-    // updateKeyedBatch then adds docs[i] to key keys[i] for every i, in doc
-    // order, exactly as update() per document would.
+    // Keyed batches: the caller initializes a key's state (initEntry) before
+    // its first batch; each update then adds the batch's docs
+    // (columns.docs(), at most InlineColumnBatch::MAX_DOCS, in doc order) to
+    // their states exactly as update() per document would, reading column
+    // values through `columns`.
     virtual bool acceptsKeyedBatches() const { return false; }
     virtual void initEntry(void* entry) { unused(entry); }
+    // A dense table: one entry per key, `states` pointing at key 0's state
+    // for this calculator and `stride` apart; docs[i] goes to keys[i].
     virtual void updateKeyedBatch(char* states, size_t stride,
                                   std::span<const int64_t> keys,
-                                  std::span<const int32_t> docs) {
+                                  InlineColumnBatch& columns) {
       unused(states);
       unused(stride);
       unused(keys);
-      unused(docs);
+      unused(columns);
+      assert(false);
+    }
+    // docs[i] goes to the state at entries[i] + offset.
+    virtual void updateEntryBatch(std::span<char* const> entries, size_t offset,
+                                  InlineColumnBatch& columns) {
+      unused(entries);
+      unused(offset);
+      unused(columns);
+      assert(false);
+    }
+    // Every doc goes to the one state at `entry`.
+    virtual void updateRun(char* entry, InlineColumnBatch& columns) {
+      unused(entry);
+      unused(columns);
       assert(false);
     }
     virtual void merge(void* target, void* from) = 0;
@@ -676,6 +812,8 @@ class KeyedAggregateTable {
   std::vector<uint32_t> calcEntryBytes;
   MemPool entryPool;
   BigVector<char> denseEntries;
+  // The column reads of the current keyed batch, shared by every calculator.
+  InlineColumnBatch columns;
   std::span<SearchOp::InlineCalculator*> calcs;
   RequestMemTracker* tracker = nullptr;
   InlineFacetEntryStats* stats = nullptr;
@@ -960,22 +1098,20 @@ public:
     }
   }
 
-  // Whether addKeyedBatch applies: a dense table whose calculators all take
-  // keyed batches.
+  // Whether addKeyedBatch and addRun apply: an initialized table whose
+  // calculators all take keyed batches.
   bool acceptsKeyedBatches() const {
     if constexpr (!std::is_same_v<Key, int64_t> || Payload::BYTES != 0) {
       return false;
     } else {
-      return rep == Rep::DENSE && !disableKeyedInlineBatchesForTests
+      return rep != Rep::UNINITIALIZED && !disableKeyedInlineBatchesForTests
           && std::ranges::all_of(calcs, [](auto* calc) {
                return calc->acceptsKeyedBatches();
              });
     }
   }
 
-  LUXIR_NOINLINE void firstKeyedTouch(int64_t key, char* entry) {
-    ensureTouchedCapacity();
-    touchedKeys.push_back(key);
+  void initCalcStates(char* entry) {
     char* ptr = entry + HEADER_BYTES;
     for (size_t c = 0; c < calcs.size(); c++) {
       calcs[c]->initEntry(ptr);
@@ -983,39 +1119,108 @@ public:
     }
   }
 
-  // add(keys[i], docs[i]) for every i, in doc order: entry counts first,
-  // then one keyed batch per calculator instead of a call per document.
+  LUXIR_NOINLINE void firstKeyedTouch(int64_t key, char* entry) {
+    ensureTouchedCapacity();
+    touchedKeys.push_back(key);
+    initCalcStates(entry);
+  }
+
+  // The entry of `key` for a keyed batch, created with initialized calculator
+  // states and a zero count when absent.
+  char* keyedEntry(int64_t key) {
+    if (rep == Rep::DENSE) {
+      assert(key >= 0 && key < keySpaceSize);
+      char* entry = denseEntryForIndex((size_t)key);
+      if (loadUnaligned<int64_t>(entry) == 0) firstKeyedTouch(key, entry);
+      return entry;
+    }
+    auto found = sparseEntries.find(key);
+    if (found != sparseEntries.end()) return found->second;
+    char* entry = sparseFirstTouch(key);
+    storeUnaligned<int64_t>(entry, 0);
+    initCalcStates(entry);
+    return entry;
+  }
+
+  // add(keys[i], docs[i]) for every i, in doc order (at most
+  // InlineColumnBatch::MAX_DOCS): entry counts first, then one batch per
+  // calculator instead of a call per document, every column it reads decoded
+  // once for all of them.
   void addKeyedBatch(std::span<const int64_t> keys,
                      std::span<const int32_t> docs) {
     assert(acceptsKeyedBatches());
     assert(keys.size() == docs.size());
-    // Locals, not members: the unaligned entry stores below may alias any
-    // member, which would otherwise be reloaded for every document.
-    char* base = denseEntries.data();
-    size_t entryStride = stride;
-    // One update per run of equal keys when runs are long, else one per
-    // document (a run-detection branch mispredicts on interleaved keys).
+    columns.start(keys, docs);
+    if (rep == Rep::SPARSE) {
+      addSparseBatch(keys);
+    } else {
+      // Locals, not members: the unaligned entry stores below may alias any
+      // member, which would otherwise be reloaded for every document.
+      char* base = denseEntries.data();
+      size_t entryStride = stride;
+      // One update per run of equal keys when runs are long, else one per
+      // document (a run-detection branch mispredicts on interleaved keys).
+      size_t n = keys.size();
+      size_t changes = 0;
+      for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+      bool runs = 4 * changes < n;
+      for (size_t i = 0; i < n;) {
+        int64_t key = keys[i];
+        assert(key >= 0 && key < keySpaceSize);
+        size_t j = i + 1;
+        if (runs) {
+          while (j < n && keys[j] == key) j++;
+        }
+        char* entry = base + (size_t)key * entryStride;
+        int64_t count = loadUnaligned<int64_t>(entry);
+        if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
+        storeUnaligned<int64_t>(entry, count + (int64_t)(j - i));
+        i = j;
+      }
+      char* states = denseEntries.data() + HEADER_BYTES;
+      for (size_t c = 0; c < calcs.size(); c++) {
+        calcs[c]->updateKeyedBatch(states, stride, keys, columns);
+        states += calcEntryBytes[c];
+      }
+    }
+    if (stats != nullptr) {
+      stats->keyedBatches.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  // Sparse entries: one lookup per run of equal keys, then each calculator
+  // folds the batch through the resolved entries.
+  LUXIR_NOINLINE void addSparseBatch(std::span<const int64_t> keys) {
+    std::array<char*, InlineColumnBatch::MAX_DOCS> entries;
     size_t n = keys.size();
-    size_t changes = 0;
-    for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
-    bool runs = 4 * changes < n;
+    char* entry = nullptr;
     for (size_t i = 0; i < n;) {
       int64_t key = keys[i];
-      assert(key >= 0 && key < keySpaceSize);
       size_t j = i + 1;
-      if (runs) {
-        while (j < n && keys[j] == key) j++;
-      }
-      char* entry = base + (size_t)key * entryStride;
-      int64_t count = loadUnaligned<int64_t>(entry);
-      if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
-      storeUnaligned<int64_t>(entry, count + (int64_t)(j - i));
-      i = j;
+      while (j < n && keys[j] == key) j++;
+      entry = keyedEntry(key);
+      storeUnaligned<int64_t>(entry, loadUnaligned<int64_t>(entry) + (int64_t)(j - i));
+      for (; i < j; i++) entries[i] = entry;
     }
-    char* states = denseEntries.data() + HEADER_BYTES;
+    size_t offset = HEADER_BYTES;
     for (size_t c = 0; c < calcs.size(); c++) {
-      calcs[c]->updateKeyedBatch(states, stride, keys, docs);
-      states += calcEntryBytes[c];
+      calcs[c]->updateEntryBatch(std::span<char* const>(entries.data(), n), offset, columns);
+      offset += calcEntryBytes[c];
+    }
+  }
+
+  // add(key, docs[i]) for every i, in doc order (at most
+  // InlineColumnBatch::MAX_DOCS): a run of docs that all share one key.
+  void addRun(int64_t key, std::span<const int32_t> docs) {
+    assert(acceptsKeyedBatches());
+    if (docs.empty()) return;
+    columns.start({}, docs);
+    char* entry = keyedEntry(key);
+    storeUnaligned<int64_t>(entry, loadUnaligned<int64_t>(entry) + (int64_t)docs.size());
+    char* ptr = entry + HEADER_BYTES;
+    for (size_t c = 0; c < calcs.size(); c++) {
+      calcs[c]->updateRun(ptr, columns);
+      ptr += calcEntryBytes[c];
     }
     if (stats != nullptr) {
       stats->keyedBatches.fetch_add(1, std::memory_order_relaxed);
