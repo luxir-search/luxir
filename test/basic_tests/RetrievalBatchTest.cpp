@@ -1602,6 +1602,143 @@ TEST_P(RetrievalBatchTest, ResidentSparseOrdinalsSkipBitmapAndDictionary) {
   EXPECT_EQ(before, counts->sourceReads());
 }
 
+TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEviction) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  if (!GetParam()) GTEST_SKIP() << "checks native item reads";
+  constexpr std::array hits{200, 4600, 9100};
+  for (bool predicted : {false, true}) {
+    SCOPED_TRACE(predicted);
+    LuxirNode node;
+    CollectionHelper helper(node);
+    using Format = OrdColWriterSettings::FormatOverride;
+    auto saved = OrdColWriterSettings::setFormatOverrideForTests(predicted ? Format::PREDICTED : Format::DIRECT);
+    auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 12288; ++doc) {
+      auto value = std::to_string(doc * 331 % 12288);
+      auto* body = std::ranges::find(hits, doc) == hits.end() ? "filler" : "needle";
+      docs.push_back(flatdoc("id", std::to_string(doc), "label_s", value, "body_w", body));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto writer = helper.getIndexWriter();
+    auto snapshot = reopenSnapshot(*writer);
+    auto source = sourceDirectory(writer);
+    auto direct = std::make_shared<IndexReader>(*source, snapshot);
+    auto& oracle = direct->segments().front().postingsReader();
+    const auto& field = *oracle.fieldInfo("label_s");
+    OrdColReader::Points points(field, oracle.maxDoc());
+    ASSERT_EQ(predicted, points.predicted());
+    auto metadata = points.metadataSlice();
+    std::vector<field_parts::Slice> windows;
+    {
+      TestReadScope read;
+      for (int doc : hits) {
+        if (predicted) {
+          auto records = points.bindMetadata(oracle.core().slice(metadata, PartKind::COLUMN_INDEX));
+          windows.push_back(points.residualWindow(doc, records.blockAt(doc / OrdColReader::BLOCK_SIZE)).slice);
+        } else {
+          windows.push_back(points.directWindow(doc).slice);
+        }
+        ASSERT_GT(windows.back().bytes, 0u);
+      }
+    }
+    auto chunkAt = [&](size_t i) { return windows[i].location.offset() / CHUNK; };
+    ASSERT_LT(chunkAt(0), chunkAt(1));
+    ASSERT_LT(chunkAt(1), chunkAt(2));
+    auto query = [&](const auto& index, bool project) {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = index;
+      req->testForceOrdinalPoints = true;
+      req->topDocs().matchQuery("body_w", "needle").fields({project ? "label_s" : "_score_"}).limit(hits.size());
+      req->execute(-2);
+      EXPECT_OK(req);
+      return req;
+    };
+    auto expected = rows(query(direct, true)->getAllDocs());
+    ASSERT_EQ(hits.size(), expected.size());
+
+    for (bool headroom : {false, true}) {
+      SCOPED_TRACE(headroom);
+      auto counts = cache(headroom);
+      StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+      auto cached = std::make_shared<IndexReader>(directory, snapshot);
+      auto& core = cached->segments().front().segmentCore();
+      std::shared_ptr<cache::FileState> column;
+      auto warm = [&](bool hole) {
+        counts->observeRounds([&](auto reads) {
+          for (const auto& read : reads) if (read.kind == PartKind::COLUMN) column = read.file;
+        });
+        {
+          TestReadScope read;
+          core.slice(field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+          core.slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+          core.slice(metadata, PartKind::COLUMN_INDEX);
+          for (size_t i = 0; i < windows.size(); ++i) {
+            if (!hole || i != 1) core.slice(windows[i], PartKind::COLUMN);
+          }
+        }
+        counts->observeRounds({});
+        query(cached, false);
+      };
+      warm(false);
+      ASSERT_TRUE(column);
+      auto lane = [&] { return cache::stateAt(cache::pinFile(*column)->states, chunkAt(1)); };
+      SearchRequest* active = nullptr;
+      std::vector<uint64_t> charges, inlineWindows, demands;
+      OrdinalReadObserver observer = [&](const ReadRange& range) {
+        if (!active || range.kind() != PartKind::COLUMN) return;
+        charges.push_back(active->readPinnedBytes());
+        inlineWindows.push_back(range.extent().offset());
+      };
+      Signal::listen("retrievalBatch", [&](void* request, void*, void*) -> void* {
+        active = (SearchRequest*)request;
+        return nullptr;
+      });
+      auto clear = scope_guard([&] {
+        Signal::unlisten("retrievalBatch");
+        counts->observeRounds({});
+        ordinalReadObserver.store(nullptr, std::memory_order_release);
+      });
+      ordinalReadObserver.store(&observer, std::memory_order_release);
+      auto sources = counts->sourceReads();
+      auto rounds = counts->readCounts().rounds;
+      {
+        auto page = query(cached, true);
+        EXPECT_EQ(expected, rows(page->getAllDocs()));
+        ASSERT_EQ(hits.size(), charges.size());
+        // The first dictionary lookup can pin the offset table. Later windows add no charge.
+        EXPECT_EQ(charges[1], charges[2]);
+        EXPECT_EQ(sources, counts->sourceReads());
+        EXPECT_EQ(rounds, counts->readCounts().rounds);
+        if (!headroom) {
+          ASSERT_EQ(cache::RESIDENT, lane());
+          ASSERT_GT(counts->discardUnpinned(), 0u);
+          ASSERT_EQ(cache::ABSENT, lane());
+        }
+      }
+      active = nullptr;
+      if (headroom) continue;
+      warm(true);
+      ASSERT_EQ(cache::ABSENT, lane());
+      inlineWindows.clear();
+      counts->observeRounds([&](auto reads) {
+        if (!active) return;
+        for (const auto& read : reads) {
+          EXPECT_EQ(PartKind::COLUMN, read.kind);
+          demands.push_back(read.extent.offset());
+        }
+      });
+      sources = counts->sourceReads();
+      auto page = query(cached, true);
+      EXPECT_EQ(expected, rows(page->getAllDocs()));
+      EXPECT_EQ((std::vector{windows[1].location.offset()}), demands);
+      EXPECT_EQ((std::vector{windows[0].location.offset(), windows[2].location.offset()}), inlineWindows);
+      EXPECT_EQ(sources + 1, counts->sourceReads());
+      EXPECT_EQ(cache::RESIDENT, lane());
+    }
+  }
+}
+
 TEST_P(RetrievalBatchTest, FiniteOrdinalReadsSeparatePointsOffsetsAndBlocks) {
   for (bool predicted : {false, true}) {
     SCOPED_TRACE(predicted);

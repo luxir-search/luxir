@@ -124,8 +124,7 @@ void BM_ResidentRead(benchmark::State& state, Placement placement, bool withRecl
       if constexpr (protection == Protection::RECORDED) {
         run([&] {
           auto temporary = request->makeReadScope();
-          auto pin = pins.temporary(file, temporary);
-          if (auto view = pin.tryPin(range)) {
+          if (auto view = temporary.tryPin(range)) {
             consume(*view);
             return true;
           }

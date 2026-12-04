@@ -15,6 +15,7 @@
 #include "luxir/store/RAMReadSource.h"
 #include "test/ReadSources.h"
 #include "luxir/index/OrdColWriter.h"
+#include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RetrievalBatch.h"
 #include "luxir/store/cache/CacheDirectory.h"
@@ -324,13 +325,13 @@ static void BM_NestedFieldLoad(benchmark::State& state, NestedSelection selectio
 }
 
 template<class Request>
-static void measurePage(benchmark::State& state, const BenchmarkReadIndex& index, const Request& request) {
+static void measurePage(benchmark::State& state, const Request& request) {
 #ifdef __linux__
   PerfCounts counts;
   bool active = counts.start();
 #endif
   for (auto _ : state) {
-    auto req = request(index.reader());
+    auto req = request();
     benchmark::DoNotOptimize(req->docList());
   }
 #ifdef __linux__
@@ -339,12 +340,30 @@ static void measurePage(benchmark::State& state, const BenchmarkReadIndex& index
     if (sample.running) state.counters["instructions/request"] = sample.instructions * sample.scale() / state.iterations();
   }
 #endif
+}
+
+template<class Request>
+static void measurePage(benchmark::State& state, const BenchmarkReadIndex& index, const Request& request) {
+  measurePage(state, [&] { return request(index.reader()); });
   if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+}
+
+// Count successful point windows on a separate request, outside the instruction loop.
+static auto sampleOrdinalPage(benchmark::State& state, uint64_t columnBytes, const auto& request) {
+  uint64_t windows = 0;
+  OrdinalReadObserver observer = [&](const ReadRange& range) {
+    if (range.kind() == PartKind::COLUMN && range.extent().length() < columnBytes) ++windows;
+  };
+  auto* previous = ordinalReadObserver.exchange(&observer, std::memory_order_acq_rel);
+  auto restore = scope_guard([&] { ordinalReadObserver.store(previous, std::memory_order_release); });
+  auto sample = request();
+  state.counters["point_windows"] = windows;
+  return sample;
 }
 
 static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false,
                       bool residual = false, bool forcePoints = false,
-                      unsigned threads = 0, bool reclaim = false) {
+                      unsigned threads = 0, bool reclaim = false, bool countPoints = false) {
   CollectionHelper helper("retrieval_scattered");
   helper.clear();
   std::vector<Doc> docs;
@@ -402,7 +421,9 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   ASSERT_EQ((size_t)hits, expected.size());
   auto directIds = std::get<api::ColStr>(direct->docList()->columns.at("id").kind).v;
   ASSERT_TRUE(std::ranges::equal(expected, directIds));
-  auto check = request(index.reader());
+  auto check = countPoints ? sampleOrdinalPage(state, idField.ordColumn()->valuesBytes, [&] {
+    return request(index.reader());
+  }) : request(index.reader());
   ASSERT_OK(check);
   auto ids = std::get<api::ColStr>(check->docList()->columns.at("id").kind).v;
   ASSERT_TRUE(std::ranges::equal(directIds, ids));
@@ -847,7 +868,7 @@ TUNING_BENCHMARK_CAPTURE(BM_DictionaryCursorTrace, missing_neighbour, CursorTrac
 #endif
 
 static void BM_OrdinalPoints(benchmark::State& state, bool direct, bool force) {
-  BM_IdPage(state, 100, 0, false, direct, !direct, force);
+  BM_IdPage(state, 100, 0, false, direct, !direct, force, 0, false, true);
 }
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_whole, true, false);
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalPoints, direct_points, true, true);
@@ -893,16 +914,12 @@ static void BM_OrdinalHotCover(benchmark::State& state, bool predicted, bool clu
     return req;
   };
   auto direct = request(writer->snapshots.readers.getReader());
-  auto hot = request(index.reader());
+  auto hot = sampleOrdinalPage(state, col.valuesBytes, [&] { return request(index.reader()); });
   ASSERT_OK(direct);
   ASSERT_OK(hot);
   ASSERT_EQ(hits, hot->docList()->row_count);
   ASSERT_EQ(fingerprintDocList(*direct->docList()), fingerprintDocList(*hot->docList()));
-  for (auto _ : state) {
-    auto req = request(index.reader());
-    benchmark::DoNotOptimize(req->docList());
-  }
-  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+  measurePage(state, index, request);
 }
 TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, direct_clustered, false, true)->Arg(10)->Arg(100)->UseRealTime();
 TUNING_BENCHMARK_CAPTURE(BM_OrdinalHotCover, direct_scattered, false, false)->Arg(10)->Arg(100)->UseRealTime();
@@ -942,6 +959,27 @@ static void BM_OrdinalLateHole(benchmark::State& state) {
   ASSERT_TRUE(values.location.filenum() != Postings::PRIMARY_FILE ||
               (values.end().offset() + kReadViewSlack - 1) / chunk < catalog.offset / chunk);
   ASSERT_GT(values.bytes, 512u * 1024);
+  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery("body_w", "needle").fields({field}).limit(10).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  auto oracle = request(direct);
+  ASSERT_OK(oracle);
+  auto ids = [&](auto& req) { return std::get<api::ColStr>(req->docList()->columns.at(field).kind).v; };
+  ASSERT_EQ(10u, ids(oracle).size());
+  auto mode = benchmarkReadMode();
+  if (mode == "ram" || mode == "mmap") {
+    BenchmarkReadIndex index(*writer, mode, chunk);
+    auto sample = sampleOrdinalPage(state, values.bytes, [&] { return request(index.reader()); });
+    ASSERT_OK(sample);
+    ASSERT_TRUE(std::ranges::equal(ids(oracle), ids(sample)));
+    state.counters["cover_misses"] = 0;
+    measurePage(state, index, request);
+    return;
+  }
   auto columnFile = Postings::getIndexFileName(postings.core().segmentName(), values.location.filenum());
   auto snapshot = *writer->snapshots.snapshot();
   snapshot.openCores.clear();
@@ -950,7 +988,8 @@ static void BM_OrdinalLateHole(benchmark::State& state) {
   options.chunkBytes = chunk;
   options.capacityBytes = 128ULL << 20;
   options.reclaimReserveBytes = 0;
-  options.headroom = false;
+  const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
+  options.headroom = !mode.empty() && (!headroom || std::string_view(headroom) != "0");
   options.mergeAmplification = 1.0;
   auto cache = std::make_shared<CacheStorage>(options, memory);
   CacheDirectory directory(std::shared_ptr<Directory>(writer, &writer->dir), cache);
@@ -972,17 +1011,6 @@ static void BM_OrdinalLateHole(benchmark::State& state) {
       }
     }
   }
-  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
-    auto req = localReq(helper.getSearchEngine());
-    req->reader = reader;
-    req->topDocs().matchQuery("body_w", "needle").fields({field}).limit(10).documentFormat(api::DocFormat::COLUMNS);
-    req->execute(-2);
-    return req;
-  };
-  auto oracle = request(direct);
-  ASSERT_OK(oracle);
-  auto ids = [&](auto& req) { return std::get<api::ColStr>(req->docList()->columns.at(field).kind).v; };
-  ASSERT_EQ(10u, ids(oracle).size());
   auto before = cache->engine()->stats();
   int misses = 0;
   {
@@ -991,16 +1019,13 @@ static void BM_OrdinalLateHole(benchmark::State& state) {
       return nullptr;
     });
     auto clear = scope_guard([] { Signal::unlisten("ordinalCoverMiss"); });
-    auto sample = request(cached);
+    auto sample = sampleOrdinalPage(state, values.bytes, [&] { return request(cached); });
     ASSERT_OK(sample);
     ASSERT_TRUE(std::ranges::equal(ids(oracle), ids(sample)));
   }
   state.counters["cover_misses"] = misses;
   state.counters["cover_chunks"] = (hole - values.location.offset() / chunk * chunk) / chunk + 1;
-  for (auto _ : state) {
-    auto req = request(cached);
-    benchmark::DoNotOptimize(req->docList());
-  }
+  measurePage(state, [&] { return request(cached); });
   auto after = cache->engine()->stats();
   ASSERT_EQ(before.fetches, after.fetches);
   ASSERT_EQ(before.rescues, after.rescues);

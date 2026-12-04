@@ -346,6 +346,16 @@ struct RetrievalBatch::OrdinalRun {
 
   };
 
+  // Both direct and residual windows are subslices of this one ordinal payload file.
+  struct WindowRead {
+    ReadPart part;
+    uint64_t start; // Absolute file offset of the column payload.
+    ReadScopeAccess::ItemRead item;
+
+    WindowRead(ReadScopeAccess& pins, SegmentCore& core, field_parts::Slice values)
+        : part(core.part(values, PartKind::COLUMN)), start(values.location.offset()), item(pins, part.whole().file(), 1) {}
+  };
+
   PostingsReader* reader;
   const DecodedFieldRecord* field;
   OrdColReader::Points points;
@@ -374,6 +384,11 @@ struct RetrievalBatch::OrdinalRun {
 
   ReadRange metadataRange() const {
     return reader->core().part(points.metadataSlice(), PartKind::COLUMN_INDEX).whole();
+  }
+
+  bool cachedValues(bool unlimited) const {
+    auto values = field->ordColumn()->values();
+    return unlimited && values.bytes && reader->core().isCached(values);
   }
 
   bool pending() const { return needsMetadata || !inputs.empty(); }
@@ -447,15 +462,21 @@ struct RetrievalBatch::OrdinalRun {
     }
   }
 
-  std::optional<ReadView> probe(const Input& input, bool unlimited, ReadScopeAccess& pins,
-      ReadScope& temporaryScope, std::optional<ReadScopeAccess::Temporary>& temporary) const {
+  // The caller decodes the view before the next probe replaces it. A zero-width window needs no bytes.
+  std::optional<ReadView> probe(const Input& input, bool unlimited, bool cached, ReadScopeAccess& pins,
+                                std::optional<WindowRead>& read) const {
+    auto bytes = input.slice.bytes;
+    if (!bytes) return ReadView();
     if (!unlimited) return std::nullopt;
-    auto extent = range(input);
-    if (!reader->core().isCached(input.slice)) return pins.tryPin(extent);
-    if (!temporary) temporary.emplace(pins.temporary(extent.file(), temporaryScope));
-    auto view = temporary->tryPin(extent);
-    if (view) observeOrdinalRead([&] { return extent; });
-    return view;
+    if (!cached) return pins.tryPin(range(input));
+    if (!read) read.emplace(pins, reader->core(), field->ordColumn()->values());
+    auto* data = read->item.tryBindScratch(read->part, input.slice.location.offset() - read->start, bytes, [&] {
+      auto view = pins.tryPin(range(input));
+      return view ? checkedView(*view, bytes).data() : nullptr;
+    });
+    if (!data) return std::nullopt;
+    observeOrdinalRead([&] { return range(input); });
+    return ReadView(data, (size_t)bytes);
   }
 
   void prepare(RetrievalBatch& batch, Frontier& reads, bool unlimited) {
@@ -476,15 +497,11 @@ struct RetrievalBatch::OrdinalRun {
     if (needsMetadata) {
       needsMetadata = false;
       ReadScopeAccess pins(batch.req.readScope);
-      std::optional<ReadScopeAccess::Temporary> temporary;
+      std::optional<WindowRead> read;
+      bool cached = cachedValues(unlimited);
       visitWindows(reads.view(metadataSlot), hits.size(), hitAt, [&](Input input) {
-        if (!input.slice.bytes) {
-          decodeValues(input, {}, hitAt, writeValue);
-        } else if (auto view = probe(input, unlimited, pins, batch.bodyPins, temporary)) {
-          decodeValues(input, *view, hitAt, writeValue);
-        } else {
-          inputs.push_back(input);
-        }
+        if (auto view = probe(input, unlimited, cached, pins, read)) decodeValues(input, *view, hitAt, writeValue);
+        else inputs.push_back(input);
       });
     } else {
       for (const auto& input : inputs) decodeValues(input, reads.view(input.slot), hitAt, writeValue);
@@ -572,11 +589,11 @@ void RetrievalBatch::loadOrdinalPoints(PostingsReader& reader, const DecodedFiel
     run.hits.reserve(rows.size());
     for (size_t i = 0; i < rows.size(); ++i) run.hits.push_back(hitAt(i));
   } else {
-    std::optional<ReadScopeAccess::Temporary> temporary;
+    std::optional<OrdinalRun::WindowRead> read;
+    bool cached = run.cachedValues(!limited);
     auto writeValue = [&](OrdinalRun::Hit hit, int32_t ord) { run.write(*this, dictionary, hit, ord, limited); };
     run.visitWindows(*metadata, rows.size(), hitAt, [&](Input input) {
-      auto view = input.slice.bytes ? run.probe(input, !limited, pins, bodyPins, temporary) : ReadView();
-      if (view) {
+      if (auto view = run.probe(input, !limited, cached, pins, read)) {
         run.decodeValues(input, *view, hitAt, writeValue);
       } else {
         size_t start = run.hits.size();
@@ -825,7 +842,7 @@ void RetrievalBatch::settle(Frontier& reads, Frontier* persistent) const {
 }
 
 RetrievalBatch::RetrievalBatch(SearchRequest& req)
-    : req(req), scratch(req.memoryTracker, "lookup scratch", "retrieval", &retrievalScratchUpstream), spills(&scratch), bodyPins(req.makeReadScope()) {
+    : req(req), scratch(req.memoryTracker, "lookup scratch", "retrieval", &retrievalScratchUpstream), spills(&scratch) {
   Signal::emit("retrievalBatch", &req);
 }
 
