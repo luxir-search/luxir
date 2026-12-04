@@ -11,6 +11,7 @@
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/OperationReadScope.h"
+#include "test/CacheTestUtils.h"
 #include "test/ReadSources.h"
 #include "test/StrictStorage.h"
 #include "luxir/store/FSDirectory.h"
@@ -22,7 +23,7 @@ using namespace luxir::test;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 class Allocations final : public AllocationAccount {
 public:

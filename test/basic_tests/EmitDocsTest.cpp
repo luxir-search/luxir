@@ -18,6 +18,7 @@
 #include "luxir/search/ops/SearchOp.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/TestReadScope.h"
 #include "test/LocalReq.h"
@@ -364,7 +365,7 @@ TEST_F(EmitDocsTest, resumedColdIdPageChecksOnlyTheRequestStopToken) {
     {
       auto saved = std::exchange(StrictStorageCounters::productionEngine, production);
       auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = saved; });
-      counts = std::make_shared<StrictStorageCounters>(4096);
+      counts = std::make_shared<StrictStorageCounters>(minCacheChunk());
     }
     StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
     auto* arena = createArena();

@@ -14,12 +14,14 @@
 #include "luxir/store/ResidentRead.h"
 #include "luxir/store/cache/CachedInputFile.h"
 #include "luxir/util/ApiError.h"
+#include "test/CacheTestUtils.h"
 
 namespace luxir::test {
 namespace {
 
 using cache::HookPoint;
-constexpr uint64_t chunk = 4096;
+const uint64_t chunk = minCacheChunk();
+const uint32_t boundChunks = (uint32_t)(cache::kResidentReadBytes / chunk); // One bind's physical bound.
 
 class Entitlement final : public PinAccount {
   bool unlimited;
@@ -240,7 +242,7 @@ TEST(ResidentReadTest, LoadingSlackDeclinesUntilPublication) {
 }
 
 TEST(ResidentReadTest, CountSaturationAndPhysicalBound) {
-  CacheImage f(false, {}, 129);
+  CacheImage f(false, {}, boundChunks + 1);
   f.warm();
   std::array<std::optional<ResidentRead>, 31> readers;
   for (auto& reader : readers) {
@@ -257,10 +259,10 @@ TEST(ResidentReadTest, CountSaturationAndPhysicalBound) {
   readers[0].reset();
   EXPECT_TRUE(read.tryBind(f.range(chunk - 1)));
   EXPECT_EQ(31u, f.count(1));
-  EXPECT_FALSE(read.tryBind(f.range(0, 128 * chunk))); // Slack adds a chunk.
+  EXPECT_FALSE(read.tryBind(f.range(0, boundChunks * chunk))); // Slack adds a chunk.
   EXPECT_EQ(0u, f.count(0));
   EXPECT_EQ(30u, f.count(1));
-  EXPECT_TRUE(read.tryBind(f.range(chunk, 128 * chunk))); // EOF clips it.
+  EXPECT_TRUE(read.tryBind(f.range(chunk, boundChunks * chunk))); // EOF clips it.
   read.reset();
 }
 
@@ -291,11 +293,11 @@ TEST(ResidentReadTest, SingleBindValidatesAndIncrementsTheSameLane) {
 }
 
 TEST(ResidentReadTest, PhysicalBoundPrecedesHeadroomResidency) {
-  CacheImage f(true, {}, 129);
-  f.warm(0, 128 * chunk - kReadViewSlack);
+  CacheImage f(true, {}, boundChunks + 1);
+  f.warm(0, boundChunks * chunk - kReadViewSlack);
   ResidentRead read(f.pins, *f.file);
-  ASSERT_TRUE(read.tryBind(f.range(0, 128 * chunk - kReadViewSlack)));
-  EXPECT_FALSE(read.tryBind(f.range(0, 128 * chunk)));
+  ASSERT_TRUE(read.tryBind(f.range(0, boundChunks * chunk - kReadViewSlack)));
+  EXPECT_FALSE(read.tryBind(f.range(0, boundChunks * chunk)));
   EXPECT_EQ(cache::ReaderDecline::NONE, read.lastDecline());
 }
 
@@ -303,14 +305,16 @@ TEST(ResidentReadTest, LogicalResidencyMasksTheCountInWordsAndGroups) {
   CacheImage f(false, {}, 64);
   f.warm(0, 63 * chunk - kReadViewSlack);
   ResidentRead read(f.pins, *f.file);
-  ASSERT_TRUE(read.tryBind(f.range(24 * chunk, 39 * chunk - kReadViewSlack)));
+  // Bind chunks first..62, across several state words and within the physical bound; first is 24 at 4 KiB.
+  uint32_t first = 63 - std::min(39u, boundChunks);
+  ASSERT_TRUE(read.tryBind(f.range(first * chunk, (63 - first) * chunk - kReadViewSlack)));
   f.warm(63 * chunk, chunk);
   auto handle = f.cache->open(f.source->identity(), f.source->size(), f.source, {});
   auto* image = cache::pinFile(*handle);
-  EXPECT_EQ(cache::RESIDENT, cache::stateAt(image->states, 24));
+  EXPECT_EQ(cache::RESIDENT, cache::stateAt(image->states, first));
   EXPECT_EQ(1u, f.count(62));
-  EXPECT_EQ(1u, f.count(25));
-  EXPECT_TRUE(image->statesResident(24, 25));
+  EXPECT_EQ(1u, f.count(first + 1));
+  EXPECT_TRUE(image->statesResident(first, first + 1));
   EXPECT_TRUE(image->statesResident(0, 63));
   EXPECT_TRUE(image->groupResident(0));
   EXPECT_EQ(1u, cache::loadWord(image->summary) & 1);

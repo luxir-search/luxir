@@ -17,7 +17,7 @@
 using namespace luxir;
 using namespace luxir::test;
 namespace {
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 class Pins final : public PinAccount {
 public:

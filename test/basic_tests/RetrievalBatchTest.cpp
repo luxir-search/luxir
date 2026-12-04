@@ -15,6 +15,7 @@
 #include "luxir/store/cache/PinPath.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -26,7 +27,7 @@
 namespace luxir::test {
 namespace {
 
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 class CountingDirectory : public DelegatingDirectory {
 public:
@@ -112,7 +113,7 @@ TEST_P(RetrievalBatchTest, CachedOrdinalWithDirectDictionaryFitsPinLimit) {
   const auto& field = *postings.fieldInfo("id");
   auto dictionary = field.terms()->dictionaryBlocks();
   auto values = field.ordColumn()->values();
-  constexpr uint64_t cap = 4 * CHUNK;
+  const uint64_t cap = 4 * CHUNK;
   ASSERT_NE(dictionary.location.filenum(), values.location.filenum());
   ASSERT_GT(values.bytes, cap);
 
@@ -283,6 +284,7 @@ TEST_P(RetrievalBatchTest, SuppliedOffsetsAndOrdinalParity) {
 }
 
 TEST_P(RetrievalBatchTest, ColdIdsAcrossSegments) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   using Ask = std::tuple<PartKind, uint64_t, uint64_t>;
   using Wave = std::multiset<Ask>;
   auto ask = [](PartKind kind, field_parts::Slice slice) {
@@ -493,6 +495,7 @@ bool indexSmallIds(CollectionHelper& helper, bool predicted) {
 }
 
 TEST_P(RetrievalBatchTest, WholeDictionaryTypedWaves) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   using Ask = std::tuple<PartKind, uint64_t, uint64_t>;
   using Wave = std::multiset<Ask>;
   auto ask = [](PartKind kind, field_parts::Slice slice) {
@@ -606,6 +609,7 @@ TEST_P(RetrievalBatchTest, WholeDictionaryTypedWaves) {
 }
 
 TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   if (!GetParam()) GTEST_SKIP() << "resident reads require the production range cache";
   CollectionHelper helper;
   constexpr int first = 512, hits = 100;
@@ -831,6 +835,7 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
 }
 
 TEST_P(RetrievalBatchTest, ExactDictionaryKeepsTheBoundBlockAndCarriesMissExtents) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   if (!GetParam()) GTEST_SKIP() << "checks native recording and headroom";
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
@@ -1034,6 +1039,7 @@ TEST_P(RetrievalBatchTest, ExactDictionaryKeepsTheBoundBlockAndCarriesMissExtent
 }
 
 TEST_P(RetrievalBatchTest, FinitePinLimitUsesExactBlocks) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   ASSERT_TRUE(indexSmallIds(helper, false));
   auto writer = helper.getIndexWriter();
@@ -1103,6 +1109,7 @@ TEST_P(RetrievalBatchTest, FinitePinLimitUsesExactBlocks) {
 }
 
 TEST_P(RetrievalBatchTest, FiniteMultivalueSpillUsesTheExtentFromWarmOffsets) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   SchemaBuilder schema;
   auto& labels = schema.field("labels");
@@ -1225,6 +1232,7 @@ bool indexResidualIds(CollectionHelper& helper, bool storedFallback = false) {
 }
 
 TEST_P(RetrievalBatchTest, ColdResidualAndLocatedBlocksShareTheSecondWave) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   ASSERT_TRUE(indexResidualIds(helper));
   auto writer = helper.getIndexWriter();
@@ -1266,6 +1274,7 @@ TEST_P(RetrievalBatchTest, ColdResidualAndLocatedBlocksShareTheSecondWave) {
 }
 
 TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(10);
@@ -1391,6 +1400,7 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
 }
 
 TEST_P(RetrievalBatchTest, ResidentSparseOrdinalsSkipBitmapAndDictionary) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   SchemaBuilder schema;
   auto& labels = schema.field("labels");
@@ -1571,7 +1581,7 @@ TEST_P(RetrievalBatchTest, FiniteOrdinalReadsSeparatePointsOffsetsAndBlocks) {
         Signal::unlisten("retrievalBatch");
         Signal::unlisten("retrievalReadWave");
       });
-      constexpr uint64_t cap = 40 * 1024;
+      const uint64_t cap = 10 * CHUNK;
       auto result = query(cached, cap);
       ASSERT_OK(result);
       EXPECT_EQ(rows(expected->getAllDocs()), rows(result->getAllDocs()));
@@ -1807,6 +1817,7 @@ TEST_P(RetrievalBatchTest, StoredPagesReadAndReleaseOnlyHitChunks) {
 }
 
 TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFrames) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   if (!GetParam()) GTEST_SKIP() << "resident reads require the production range cache";
   CollectionHelper helper;
   SchemaBuilder schema;
@@ -1904,6 +1915,7 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
 }
 
 TEST_P(RetrievalBatchTest, FiniteStoredLimitSkipsUnrelatedDirectories) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   SchemaBuilder schema;
   auto& label = schema.field("label");
@@ -1940,7 +1952,7 @@ TEST_P(RetrievalBatchTest, FiniteStoredLimitSkipsUnrelatedDirectories) {
   auto& postings = cached->segments().front().postingsReader();
   const auto& field = *postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
   const auto& part = *field.stored();
-  constexpr uint64_t cap = 3 * CHUNK;
+  const uint64_t cap = 3 * CHUNK;
   ASSERT_GT(part.chunkOffsets.bytes, cap);
   auto names = part.names();
   const auto namesRange = postings.core().part(names, PartKind::STORED_INDEX).whole();

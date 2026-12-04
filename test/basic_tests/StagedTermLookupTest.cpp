@@ -40,7 +40,7 @@ protected:
   std::shared_ptr<StrictStorageCounters> counters() {
     auto previous = std::exchange(StrictStorageCounters::productionEngine, GetParam());
     auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = previous; });
-    return std::make_shared<StrictStorageCounters>(4096);
+    return std::make_shared<StrictStorageCounters>(minCacheChunk());
   }
 };
 
@@ -1030,6 +1030,7 @@ TEST_P(StagedTermLookupTest, OpaqueConstructorReadsDocsEagerlyInsideAndOutsideCo
 }
 
 TEST_P(StagedTermLookupTest, EagerConstructorKeepsItsEntrySegmentsAcrossColdHandoff) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper collection;
   collection.getIndexWriter()->setMergeFactor(12);
   for (int seg = 0; seg < 10; ++seg) {
@@ -1152,6 +1153,7 @@ void witnessCorpus(CollectionHelper& collection, bool nested, Similarity::TermSt
 }
 
 TEST_P(StagedTermLookupTest, IndependentWitnessDropsColdSiblingStreams) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   auto threshold = TermReadResolver::setSmallDictionaryBytesForTests(0);
   auto restore = scope_guard([&] { TermReadResolver::setSmallDictionaryBytesForTests(threshold); });
   // Mode 4 leaves the parent's dictionary cold, so the resolver's release walk needs the child's proof.

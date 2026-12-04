@@ -882,6 +882,7 @@ TEST_F(IndexSortTest, numericBlockCopyChecksInteriorDeletesAndOutputAlignment) {
 }
 
 TEST_F(IndexSortTest, fullScratchGetsOneIdleRecheckAndForceCanRetry) {
+  if (!std::filesystem::exists("/dev/full")) GTEST_SKIP() << "/dev/full is unavailable";
   using namespace std::chrono_literals;
   auto saved = std::exchange(SegmentMerger::storedRunBodyBytes, 0);
   auto delay = std::exchange(IndexWriter::scratchRecheckDelay, 40ms);

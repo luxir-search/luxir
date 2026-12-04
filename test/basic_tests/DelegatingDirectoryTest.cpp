@@ -333,6 +333,7 @@ TEST(ScratchBytesTest, boundedReadsShortTransfersAndCleanup) {
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   for (int failure = 0; failure < 7; ++failure) {
     SCOPED_TRACE(failure);
+    if (failure == 2 && !std::filesystem::exists("/dev/full")) continue;
     int writes = 0, descriptor = -1;
     Signal::listen("scratchWrite", [&](void* fd, void* count, void*) -> void* {
       descriptor = *(int*)fd;

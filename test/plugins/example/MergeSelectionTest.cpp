@@ -14,6 +14,7 @@
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/SchemaBuilder.h"
 #include "test/SignalGate.h"
@@ -468,7 +469,7 @@ TEST_F(MergeSelectionTest, pointAdmissionReleasesEachSparseShape) {
   ASSERT_TRUE(h.deleteById("1", UpdateMessage::COMMIT).success);
   auto old = h.getIndexWriter();
   old->close();
-  auto counts = std::make_shared<StrictStorageCounters>((uint64_t)sysconf(_SC_PAGESIZE));
+  auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk());
   StrictDirectory dir(std::shared_ptr<Directory>(old, &old->dir), counts);
   CommitSnapshotRegistry snapshots(dir);
   IndexRamBudget budget;

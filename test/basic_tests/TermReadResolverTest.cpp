@@ -28,7 +28,7 @@
 namespace luxir::test {
 namespace {
 
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 constexpr auto POSITIONED = FieldType::INDEX_DOCS_FREQS_POSITIONS;
 using Event = TermReadResolver::WaveEvent;
 
@@ -237,7 +237,7 @@ public:
         term.docs.front().tf = 1;
       }
     }
-    std::array<char, 2 * CHUNK> padding = {};
+    std::string padding(2 * CHUNK, '\0');
     std::vector<SegmentCore*> pointers;
     for (int i = 0; i < segments; ++i) {
       MemPool pool;
@@ -442,6 +442,7 @@ bool hasRecipient(const WaveTrace& wave, std::string_view field, std::optional<s
 }
 
 TEST_P(TermReadResolverTest, EngineWavesAndWarmAndDirectBypass) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   LuxirNode node;
   for (int segments : {1, 2, 10}) {
     SCOPED_TRACE(segments);
@@ -575,6 +576,7 @@ TEST_P(TermReadResolverTest, EngineMixedBaseImagesAndCatalogAbsence) {
 }
 
 TEST_P(TermReadResolverTest, EngineHandoffAtRoutingBlocksOrDataKeepsEarlierWeights) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   Corpus corpus(2, 192, true);
   LuxirNode node;
   auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
@@ -858,6 +860,7 @@ TEST_P(TermReadResolverTest, EngineHeapBreakerChargesRetainedSpeculativeFacts) {
 }
 
 TEST_P(TermReadResolverTest, EngineOpaqueOwnerJoinsOnlyWhenItInitiates) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   Corpus corpus(1);
   LuxirNode node;
   auto sources = std::make_shared<TrackedSources>(corpus.ram);
@@ -1239,6 +1242,7 @@ TEST_P(TermReadResolverTest, EngineProjectsScopedResetBeforeBindingItsMapper) {
 }
 
 TEST_P(TermReadResolverTest, PhysicalWavesAndFreshWarmRequests) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   for (int segments : {1, 2, 10}) {
     SCOPED_TRACE(segments);
     Corpus corpus(segments);
@@ -1399,6 +1403,7 @@ TEST_P(TermReadResolverTest, BoundedMergeCannotSkipAPresentKeyAfterACollidingMis
 
 
 TEST_P(TermReadResolverTest, MixedWaveRetainsStreamsAndCopiedFrontiers) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   Corpus corpus(2);
   auto sources = std::make_shared<TrackedSources>(corpus.ram);
   auto counts = counters();
@@ -1716,6 +1721,7 @@ TEST_P(TermReadResolverTest, UnusedStorageErrorLeavesOtherTermsUsable) {
 }
 
 TEST_P(TermReadResolverTest, WholeDictionaryFailureRetriesOnlyNarrowerBlocks) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   for (int size : {32, 192}) {
     Corpus corpus(1, size);
     auto sources = std::make_shared<TrackedSources>(corpus.ram, false, true);
