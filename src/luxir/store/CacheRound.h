@@ -22,11 +22,13 @@ class Round {
   Phase phase = Phase::BUILDING;
   RequestControl* caller;  // Borrowed by the owner through planning and wait.
   RequestControl::StopReason interrupted = RequestControl::StopReason::NONE;
+  ReadContextPtr context;
   void interrupt(RequestControl::StopReason reason) noexcept;
   void checkSettled() const;
 public:
   Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-        ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller = nullptr);
+        ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller = nullptr,
+        ReadContextPtr context = {});
   ~Round() noexcept;
   Round(const Round&) = delete;
   Round& operator=(const Round&) = delete;

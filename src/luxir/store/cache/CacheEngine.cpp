@@ -1579,8 +1579,9 @@ public:
     if (extent.fileSize() != file.pin.size) Engine::throwSizeMismatch();
     return tryPinHeadroom(engine->pinNodes(), file.pin, extent);
   }
-  void advise(std::span<const CacheRead> reads, RequestControl* caller) noexcept override {
-    engine->submit(nullptr, {}, reads, {}, caller);
+  void advise(std::span<const CacheRead> reads, RequestControl* caller,
+              const ReadContextPtr& context) noexcept override {
+    engine->submit(nullptr, {}, reads, {}, caller, context);
   }
 };
 // Enrollment, ticket construction and its unwind state are absent from the closed-gate path.
@@ -1627,8 +1628,9 @@ std::optional<ReadView> RangeCache::tryPin(Ledger& ledger, FileState& file, Read
 }
 
 SubmitResult RangeCache::submit(Ledger& round, std::span<const CacheRead> required,
-    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller) noexcept {
-  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results, caller);
+    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller,
+    const ReadContextPtr& context) noexcept {
+  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results, caller, context);
 }
 
 void RangeCache::adopt(Ledger& parent, Ledger& round) noexcept {
