@@ -31,8 +31,9 @@ struct Round::Results {
 };
 
 Round::Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-             ReadRole role, std::shared_ptr<PinAccount> account)
-    : core(std::move(core)), parent(std::move(parent)), results(std::make_shared<Results>()) {
+             ReadRole role, std::shared_ptr<PinAccount> account, ReadContextPtr context)
+    : core(std::move(core)), parent(std::move(parent)), results(std::make_shared<Results>()),
+      context(std::move(context)) {
   if (!this->core || !this->parent) throw std::invalid_argument("round needs an engine and parent ledger");
   completion = [results = results](size_t slot, ReadView view, std::exception_ptr error) noexcept {
     results->complete(slot, view, error);
@@ -61,7 +62,7 @@ void Round::advise(CacheRead read) {
 void Round::submit() noexcept {
   assert(phase == Phase::BUILDING);
   phase = Phase::SUBMITTED;
-  core->submit(*ledger, required, advisory, std::move(completion));
+  core->submit(*ledger, required, advisory, std::move(completion), context);
 }
 
 void Round::wait() noexcept {

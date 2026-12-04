@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <system_error>
 
@@ -24,6 +28,26 @@ struct ReadIdentityHash {
   size_t operator()(const ReadIdentity& identity) const noexcept;
 };
 
+// What the owner of a read scope tells the sources that fill it. Immutable but for its counters.
+// A fill carries the context of the read that started it, or of the first required read that
+// joined it while it was advice with no op issued yet, and retains it until its last op completes.
+// Other reads that join share the fill but not its context.
+struct ReadContext {
+  using Clock = std::chrono::steady_clock;
+  // Past the deadline, or once stop is requested, nobody waits for the bytes on this context's
+  // behalf: a source should not start, or keep waiting to start, work for the op (connections,
+  // admission, retries). A transfer already under way may still be worth finishing, since a
+  // later reader can use the bytes. The cache itself enforces neither.
+  Clock::time_point deadline = Clock::time_point::max();
+  std::stop_token stop;
+  // What sources spent for the owner, counted by the sources: requests sent and bytes moved,
+  // which merging, retries or compression make differ from the op lengths.
+  mutable std::atomic<uint64_t> requests = 0;
+  mutable std::atomic<uint64_t> bytes = 0;
+  bool expired() const noexcept { return stop.stop_requested() || Clock::now() >= deadline; }
+};
+using ReadContextPtr = std::shared_ptr<const ReadContext>;
+
 // Why the bytes are read: scheduling hints only, never a change to what the op must deliver. A
 // source may order or throttle work by them, but completes every op it accepts.
 struct ReadOp {
@@ -35,6 +59,8 @@ struct ReadOp {
   bool advisory = false;
   // The bytes include metadata, which readers navigate by before they read data; see isMetadata.
   bool metadata = false;
+  // Its fill's context (see ReadContext), valid until the source reports the op done; null for none.
+  const ReadContext* context = nullptr;
 };
 
 // Nonempty, nonthrowing callback; exactly once per supplied op, possibly inline and concurrent.

@@ -625,6 +625,14 @@ A source implements:
   advice behind demand. They never change what must be delivered. A required
   read can join advice already in flight, so complete advisory operations like
   any other rather than dropping or parking them.
+- `context`, when not null, is the `ReadContext` of the scope whose read
+  started the fill (or of the first required read that joined advice before
+  its first operation). It stays valid until the operation's callback is
+  called. Past its `deadline`, or once `stop` is requested, nobody is waiting
+  for the bytes on its behalf: do not start or keep waiting to start work for
+  the operation (connection or admission waits, retries) and complete it with
+  an error, though a transfer already under way may finish. Count the requests
+  and bytes the source sends or receives into `requests` and `bytes`.
 
 Retain the same opened immutable object; never reopen its pathname to satisfy
 a read. `ChecksumReader::source()` hands off that same verified object.
@@ -634,6 +642,9 @@ from a name missing at open. Retention and reader freshness bound remote
 snapshot lifetime; opening a source does not create a remote lease.
 
 Readers use typed `ReadPart` ranges, `ReadScope` pins and `ReadRound` batches.
+A scope's owner can pass a `ReadContext` when it creates the scope
+(`ReadScope`, `ResourceReadScope` or `OperationReadScope`), and the cache hands
+it to the sources of the fills the scope starts.
 The cache supplies contiguous, stable `ReadView` addresses, preserves file
 offsets modulo 16 and protects 16 bytes of readable slack up to EOF. A source
 only fills the requested destination bytes; it does not implement pinning or
