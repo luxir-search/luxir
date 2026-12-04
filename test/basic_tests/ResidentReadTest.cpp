@@ -12,6 +12,7 @@
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ResidentRead.h"
+#include "luxir/store/StorageAllocationAccount.h"
 #include "luxir/store/cache/CachedInputFile.h"
 #include "luxir/util/ApiError.h"
 #include "test/CacheTestUtils.h"
@@ -143,24 +144,92 @@ TEST(ResidentReadTest, AdjacentViewsKeepTheirTypedChecks) {
   }
 }
 
+TEST(ItemReadTest, RefusedCheckoutLeavesOrdinaryPinsAvailable) {
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  auto metadata = std::make_shared<StorageMemory>(budget);
+  cache::CacheOptions options;
+  options.headroom = false;
+  options.evict = true;
+  options.chunkBytes = chunk;
+  options.reclaimReserveBytes = 0;
+  auto cache = std::make_shared<cache::RangeCache>(options, std::make_shared<StorageAllocationAccount>(metadata));
+  auto bytes = std::make_shared<char[]>(2 * chunk);
+  bytes[0] = 'a';
+  bytes[chunk] = 'b';
+  auto source = std::make_shared<RAMReadSource>(bytes, 2 * chunk, ReadIdentity{"test", "item", "file", "1"});
+  CachedInputFile file(cache, source, nullptr);
+  auto part = ReadPart::wholeFile(file, PartKind::TERM_BLOCKS);
+  auto target = part.subrange(chunk, 1);
+  {
+    ReadScope warm(ReadRole::OPERATION, {});
+    ASSERT_EQ('b', warm.pin(target)[0]);
+  }
+  ReadScope scope(ReadRole::REQUEST, std::make_shared<Entitlement>());
+  ReadScopeAccess pins(scope);
+  ASSERT_EQ('a', scope.pin(part.subrange(0, 1))[0]);
+  auto before = cache->stats();
+  ASSERT_EQ(1u, before.ledgerNodes);
+  ASSERT_EQ(1u, cache->ledgerNodes(*pins.owner(file).ledger));
+  auto reserve = StorageCharge(metadata, budget - metadata->bytes());
+  ReadScopeAccess::ItemRead item(pins, file);
+  EXPECT_FALSE(item);
+  auto declined = cache->stats();
+  EXPECT_EQ(before.admissionAttempts, declined.admissionAttempts);
+  EXPECT_EQ(before.discardedChunks, declined.discardedChunks);
+  const char* data = item.tryBindScratch(part, chunk, 1, [&] { return scope.pin(target).data(); });
+  ASSERT_NE(nullptr, data);
+  EXPECT_EQ('b', *data);
+  EXPECT_EQ(before.fetches, cache->stats().fetches);
+}
+
+TEST(ItemReadTest, ThrowingScratchCheckReleasesOnlyTheScratchSlot) {
+  CacheImage f;
+  f.warm();
+  TypedDictionary file(f);
+  auto blocks = ReadPart(file, 0, chunk, PartKind::TERM_BLOCKS);
+  auto offsets = ReadPart(file, chunk, chunk, PartKind::TERM_OFFSETS);
+  auto wrong = ReadPart(file, chunk, chunk, PartKind::TERM_BLOCKS);
+  ReadScopeAccess::ItemRead item(f.pins, file);
+  ASSERT_TRUE(item);
+  auto* current = item.tryBindCurrent(blocks, 0, 1);
+  ASSERT_NE(nullptr, current);
+  ASSERT_NE(nullptr, item.tryBindScratch(offsets, 0, 1));
+  EXPECT_THROW(item.tryBindScratch(wrong, 0, 1), std::invalid_argument);
+  EXPECT_EQ(3 * chunk, f.cache->reclaim(4 * chunk, true));
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  EXPECT_EQ(cache::ABSENT, f.lane(1));
+  EXPECT_EQ(f.expected(0), *current);
+}
+
+TEST(ItemReadTest, OnlyAnEntitledRequestCanBorrowAFile) {
+  CacheImage f;
+  for (auto role : {ReadRole::REQUEST, ReadRole::OPERATION, ReadRole::PERSISTENT}) {
+    ReadScope scope(role, std::make_shared<Entitlement>(role != ReadRole::REQUEST));
+    ReadScopeAccess pins(scope);
+    ReadScopeAccess::ItemRead item(pins, *f.file);
+    EXPECT_FALSE(item);
+    EXPECT_STREQ("none", scope.protection());
+  }
+}
+
 TEST(ResidentReadTest, HeadroomProbeChecksTheSlackAndTheLogicalPart) {
   CacheImage f(true, {}, 2, {}, 3);
   f.warm(0, chunk - kReadViewSlack);
   TypedDictionary file(f);
-  auto probe = f.pins.headroomFile(file);
+  ReadScopeAccess::ItemRead probe(f.pins, file, 1);
   ASSERT_TRUE(probe);
   ReadPart blocks(file, 0, chunk, PartKind::TERM_BLOCKS);
-  ASSERT_NE(nullptr, probe.tryData(blocks, chunk - kReadViewSlack - 1, 1));
-  EXPECT_EQ(nullptr, probe.tryData(blocks, chunk - kReadViewSlack, 1));
-  EXPECT_THROW(probe.tryData(blocks, chunk, 1), std::out_of_range);
+  ASSERT_NE(nullptr, probe.tryBindScratch(blocks, chunk - kReadViewSlack - 1, 1));
+  EXPECT_EQ(nullptr, probe.tryBindScratch(blocks, chunk - kReadViewSlack, 1));
+  EXPECT_THROW(probe.tryBindScratch(blocks, chunk, 1), std::out_of_range);
   ReadPart wrong(file, 0, chunk, PartKind::TERM_OFFSETS);
-  EXPECT_THROW(probe.tryData(wrong, 0, 1), std::invalid_argument);
+  EXPECT_THROW(probe.tryBindScratch(wrong, 0, 1), std::invalid_argument);
   f.warm(chunk, f.file->size() - chunk);
-  auto* crossing = probe.tryData(blocks, chunk - 1, 1);
+  auto* crossing = probe.tryBindScratch(blocks, chunk - 1, 1);
   ASSERT_TRUE(crossing);
   EXPECT_EQ(f.expected(chunk - 1), *crossing);
   ReadPart tail(file, f.file->size() - 1, 1, PartKind::TERM_OFFSETS);
-  auto* last = probe.tryData(tail, 0, 1);
+  auto* last = probe.tryBindScratch(tail, 0, 1);
   ASSERT_TRUE(last);
   EXPECT_EQ(f.expected(f.file->size() - 1), *last);
   EXPECT_EQ(0u, f.count(0) + f.count(1));

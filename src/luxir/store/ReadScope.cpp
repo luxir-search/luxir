@@ -68,21 +68,35 @@ std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
   } catch (...) { rethrowStorageReadError(); }
 }
 
-ReadScopeAccess::HeadroomFile ReadScopeAccess::headroomFile(InputFile& file) try {
-  HeadroomFile result;
-  if (!allowsResidentRead() || !file.pinImage) return result;
-  auto& entry = owner(file);
-  if (!entry.headroom()) return result;
+void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots) try {
+  assert(!file && (slots == 1 || slots == 2));
+  auto* image = input.pinImage;
+  if (!pins.allowsResidentRead() || !image) return;
+  auto& entry = pins.owner(input);
   auto* nodes = entry.pinNodes();
-  if (!nodes) return result;
-  auto* image = file.pinImage;
+  if (!nodes) return;
   if (image->nodes != nodes) throw std::invalid_argument("cache: file belongs to another cache");
-  if (image->size != file.imageBytes) throw std::invalid_argument("cache: the extent names another file size");
-  result.file = &file;
-  result.image = image;
-  result.checksParts = dynamic_cast<CachedInputFile*>(&file) == nullptr;
-  return result;
+  if (image->size != input.imageBytes) throw std::invalid_argument("cache: the extent names another file size");
+  if (entry.headroom()) headroom = image;
+  // A record never covers a chunk larger than its bound: such a file keeps ordinary pins.
+  else if (image->chunkBytes() > cache::kResidentReadBytes || !entry.pin ||
+           !records.tryCheckout(*entry.ledger, *input.imageState, slots)) return;
+  file = &input;
+  checksParts = dynamic_cast<CachedInputFile*>(&input) == nullptr;
 } catch (...) { rethrowStorageReadError(); }
+
+template<bool Promote>
+const char* ReadScopeAccess::ItemRead::bindRecorded(const ReadPart& part, uint64_t start, uint64_t bytes) try {
+  uint64_t offset = checkedOffset(part, start, bytes);
+  if constexpr (Promote) return records.tryBindCurrent(offset, bytes);
+  return records.tryBindScratch(offset, bytes);
+} catch (...) {
+  records.resetScratch();
+  rethrowStorageReadError();
+}
+
+template const char* ReadScopeAccess::ItemRead::bindRecorded<false>(const ReadPart&, uint64_t, uint64_t);
+template const char* ReadScopeAccess::ItemRead::bindRecorded<true>(const ReadPart&, uint64_t, uint64_t);
 
 void ReadScopeAccess::check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind) {
   check(file, extent(file, offset, bytes), kind);

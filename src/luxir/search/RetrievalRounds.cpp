@@ -953,6 +953,8 @@ void RetrievalBatch::resolveSpills() {
     std::span<const Miss> points;
     WholeRead<Frontier> read;
   };
+  // A dictionary's blocks and offset table share a file. Engagement also remembers a declined loan.
+  using SpillBorrow = std::optional<ReadScopeAccess::ItemRead>;
   auto byBlock = [](auto points) {
     return points | std::views::chunk_by([](const Miss& a, const Miss& b) { return a.block == b.block; });
   };
@@ -966,16 +968,29 @@ void RetrievalBatch::resolveSpills() {
          })) {
       const auto& point = pointAt(group.front());
       auto pool = MemPool::threadLocalPoolGuard();
+      SpillBorrow borrow;
       TermsEnum terms(pool.pool(), *point.reader, *point.field, TermsEnum::Exact());
-      visit(terms, point.reader->core(), point.field->termBlockOffsets(), group);
+      visit(terms, borrow, point.reader->core(), point.field->termBlockOffsets(), group);
     }
   };
   ReadScopeAccess pins(req.readScope);
-  auto decodeResident = [&](TermsEnum& terms, TermsEnum::OrdinalBlock block, ReadRange range,
-                            std::span<const Miss> hits) {
-    auto view = tryOrdinalPart(pins, range);
-    if (!view) return false;
-    decode(terms, block, checkedView(*view, range.extent().length()), hits);
+  auto tryExact = [&](SpillBorrow& borrow, const ReadPart& part, uint64_t start, const ReadRange& range) {
+    if (!borrow) borrow.emplace(pins, range.file(), 1);
+    auto bytes = range.extent().length();
+    auto* data = borrow->tryBindScratch(part, start, bytes, [&] {
+      auto view = pins.tryPin(range);
+      return view ? checkedView(*view, bytes).data() : nullptr;
+    });
+    if (data) observeOrdinalRead([&] { return range; });
+    return data;
+  };
+  auto decodeResident = [&](TermsEnum& terms, SpillBorrow& borrow, TermsEnum::OrdinalBlock block,
+                            const ReadPart& part, uint64_t start, const ReadRange& range, std::span<const Miss> hits) {
+    auto* data = tryExact(borrow, part, start, range);
+    if (!data) return false;
+    decode(terms, block, ReadView(data, (size_t)range.extent().length()), hits);
+    terms.discardBlock();
+    borrow->reset();
     return true;
   };
   auto missAt = [](const Miss& point) -> const Miss& { return point; };
@@ -1004,7 +1019,8 @@ void RetrievalBatch::resolveSpills() {
     work.swap(blocks);
     for (auto& item : work) item.slot = first.require(*item.blockRange);
     std::pmr::vector<WholeWork> wholeWork(&memory);
-    byDictionary(activeMisses, missAt, [&](TermsEnum& terms, SegmentCore& core, auto table, auto points) {
+    byDictionary(activeMisses, missAt, [&](TermsEnum& terms, SpillBorrow& borrow, SegmentCore& core,
+                                           auto table, auto points) {
       auto data = points.front().field->terms()->dictionaryBlocks();
       auto blockPart = core.part(data, PartKind::TERM_BLOCKS);
       auto offsetPart = core.part(table, PartKind::TERM_OFFSETS);
@@ -1038,8 +1054,10 @@ void RetrievalBatch::resolveSpills() {
             auto [start, bytes] = terms.offsetWindow(block.ordinal, firstBit);
             range = offsetPart.subrange(start, bytes);
             firstBit &= 7;
-            if (allowWhole || !bytes) offsets = tryOrdinalPart(pins, range);
-            if (offsets) checkedView(*offsets, bytes);
+            if (!bytes) offsets = ReadView();
+            else if (allowWhole) {
+              if (auto* data = tryExact(borrow, offsetPart, start, range)) offsets.emplace(data, (size_t)bytes);
+            }
           }
           if (!offsets) {
             work.push_back({hits, block, first.require(range), range.extent().length(), firstBit, std::nullopt});
@@ -1051,7 +1069,7 @@ void RetrievalBatch::resolveSpills() {
         auto blockRange = blockPart.subrange(extent.start, extent.bytes);
         if (!allowWhole) {
           blocks.push_back({hits, block, 0, extent.bytes, std::nullopt, blockRange});
-        } else if (!decodeResident(terms, block, blockRange, hits)) {
+        } else if (!decodeResident(terms, borrow, block, blockPart, extent.start, blockRange, hits)) {
           work.push_back({hits, block, first.require(blockRange), extent.bytes, std::nullopt, std::nullopt});
         }
       }
@@ -1071,7 +1089,8 @@ void RetrievalBatch::resolveSpills() {
       }
     }
 
-    byDictionary(std::span(work), workAt, [&](TermsEnum& terms, SegmentCore& core, auto table, auto entries) {
+    byDictionary(std::span(work), workAt, [&](TermsEnum& terms, SpillBorrow& borrow, SegmentCore& core,
+                                              auto table, auto entries) {
       auto data = entries.front().points.front().field->terms()->dictionaryBlocks();
       auto blockPart = core.part(data, PartKind::TERM_BLOCKS);
       bool wholeTable = allowWhole && table.bytes <= WHOLE_OFFSETS_BYTES;
@@ -1088,7 +1107,7 @@ void RetrievalBatch::resolveSpills() {
         }
         auto [start, bytes] = terms.blockExtent(item.block.ordinal, offsets, *item.firstBit);
         auto range = blockPart.subrange(start, bytes);
-        if (allowWhole && decodeResident(terms, item.block, range, item.points)) continue;
+        if (allowWhole && decodeResident(terms, borrow, item.block, blockPart, start, range, item.points)) continue;
         blocks.push_back({item.points, item.block, 0, bytes, std::nullopt, range});
       }
     });

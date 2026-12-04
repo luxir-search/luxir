@@ -32,7 +32,7 @@ void countDecline(Read& read, std::array<uint64_t, 4>& causes) {
 }
 
 enum class Placement { SAME, SIBLINGS, DISJOINT };
-enum class Protection { RESIDENT, RECORDED, DIRECT };
+enum class Protection { RESIDENT, RECORDED, ITEM, DIRECT };
 
 template <Protection protection, bool decodeFrame = false>
 void BM_ResidentRead(benchmark::State& state, Placement placement, bool withReclaimer, bool crossing = false) {
@@ -131,6 +131,14 @@ void BM_ResidentRead(benchmark::State& state, Placement placement, bool withRecl
           }
           return false;
         });
+      } else if constexpr (protection == Protection::ITEM) {
+        ReadScopeAccess::ItemRead read(pins, file, 1);
+        run([&] {
+          auto* data = read.tryBindScratch(part, range.extent().offset(), frameBytes);
+          if (!data) return false;
+          consume(ReadView(data, frameBytes));
+          return true;
+        });
       } else if constexpr (protection == Protection::DIRECT) {
         auto view = warm.pin(range);
         consume(view);
@@ -206,6 +214,8 @@ RESIDENT_CELL(RECORDED, disjoint, DISJOINT, false);
 RESIDENT_CELL(RECORDED, same_reclaim, SAME, true);
 RESIDENT_CELL(RECORDED, siblings_reclaim, SIBLINGS, true);
 RESIDENT_CELL(RECORDED, disjoint_reclaim, DISJOINT, true);
+RESIDENT_CELL(ITEM, same, SAME, false);
+RESIDENT_CELL(ITEM, disjoint, DISJOINT, false);
 #undef RESIDENT_CELL
 
 BENCHMARK_CAPTURE(BM_ResidentRead<Protection::RESIDENT>, crossing, Placement::SAME, false, true)

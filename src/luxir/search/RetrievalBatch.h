@@ -85,6 +85,7 @@ public:
     PostingsReader& reader;
     const DecodedFieldRecord& field;
     std::optional<ResidentRead> cover; // The cover outlives the enum.
+    ReadScopeAccess::ItemRead itemRead; // Its record outlives the enum's exact block.
     TermsEnum terms;
     ReadScopeAccess pins;
     bool entitled; // Checked once for this dictionary.
@@ -101,7 +102,6 @@ public:
     const char* offsetData = nullptr; // A null pointer represents a miss or a width-zero table.
     int32_t lastAttemptedBlock = -1; // Independent of the block still bound after a miss.
     BlockExtent attemptedExtent; // Validated location to carry across a payload miss.
-    ReadScopeAccess::HeadroomFile headroom; // The enrolled file, if it supports native probes.
     bool choseExact = false; // File support and request mode were determined once.
     std::pmr::vector<Miss> misses;
 
@@ -120,7 +120,6 @@ public:
     void discardOnError() noexcept;
     void selectExact();
     const char* pinData(const ReadPart& part, uint64_t start, uint64_t bytes);
-    const char* exactData(const ReadPart& part, uint64_t start, uint64_t bytes);
     const char* routeBlock(int32_t block, uint64_t firstBit);
     void bindDictionaryViews(ReadView blocks, ReadView offsets);
     bool seekBlock(int32_t ordinal);

@@ -34,7 +34,7 @@ using namespace luxir::test;
 template<class Request>
 static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index,
                         const Request& request, unsigned threads, bool withReclaimer,
-                        uint64_t chunk = 64 * 1024) {
+                        uint64_t chunk = 64 * 1024, bool paced = false) {
   auto engine = index.engine();
   auto shared = engine && !engine->stats().headroom;
   ReadScope hot(ReadRole::OPERATION, {});
@@ -72,8 +72,10 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
     auto range = ReadPart::wholeFile(*churn, PartKind::CONTROL).whole();
     start.arrive_and_wait();
     do {
+      auto started = paced ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
       { ReadScope scope(ReadRole::OPERATION, {}); scope.pin(range); }
       engine->reclaim(chunk, true);
+      if (paced) std::this_thread::sleep_until(started + std::chrono::milliseconds(1));
     } while (!done.load(std::memory_order_relaxed));
   });
   auto work = (uint64_t)state.max_iterations;
@@ -513,7 +515,7 @@ const IdPages& largeIdFixture(CollectionHelper& helper, IdCorpus corpus) {
 }
 
 void BM_ShuffledIds(benchmark::State& state, IdCorpus corpus, int hits, unsigned threads = 0,
-                    bool ownPage = false, bool reclaim = false, bool project = true) {
+                    bool ownPage = false, bool reclaim = false, bool project = true, bool paced = false) {
   bool sparse = corpus == IdCorpus::SPARSE;
   bool mid = corpus == IdCorpus::MID;
   CollectionHelper helper(sparse ? "retrieval_sparse_ids" : mid ? "retrieval_mid_ids" : "retrieval_shuffled_ids");
@@ -609,7 +611,7 @@ void BM_ShuffledIds(benchmark::State& state, IdCorpus corpus, int hits, unsigned
   if (threads) {
     runThreaded(state, index, [&](const auto& reader, unsigned thread) {
       return request(reader, ownPage ? thread : 0);
-    }, threads, reclaim, chunk);
+    }, threads, reclaim, chunk, paced);
     return;
   }
 #endif
@@ -1104,11 +1106,13 @@ const bool threadedIdsRegistered = [] {
       {"mid", IdCorpus::MID}, {"sparse", IdCorpus::SPARSE}};
   for (auto [label, corpus] : corpora) {
     for (bool own : {false, true}) {
-      for (bool reclaim : {false, true}) {
-        auto name = std::format("Tuning/BM_ThreadedRetrieval/ids_{}_{}{}", label, own ? "own" : "same",
-                                reclaim ? "_reclaim" : "");
-        benchmark::RegisterBenchmark(name, [corpus, own, reclaim](benchmark::State& state) {
-          BM_ShuffledIds(state, corpus, idPageHits, (unsigned)state.range(0), own, reclaim);
+      for (std::string_view suffix : {"", "_reclaim", "_reclaim_paced"}) {
+        bool paced = suffix == "_reclaim_paced";
+        if (paced && corpus != IdCorpus::MID && corpus != IdCorpus::SPARSE) continue;
+        bool reclaim = !suffix.empty();
+        auto name = std::format("Tuning/BM_ThreadedRetrieval/ids_{}_{}{}", label, own ? "own" : "same", suffix);
+        benchmark::RegisterBenchmark(name, [corpus, own, reclaim, paced](benchmark::State& state) {
+          BM_ShuffledIds(state, corpus, idPageHits, (unsigned)state.range(0), own, reclaim, true, paced);
         })->Arg(1)->Arg(8)->Arg(32)->Iterations(30'000)->UseManualTime();
       }
     }

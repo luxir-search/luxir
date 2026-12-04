@@ -73,17 +73,20 @@ void RetrievalBatch::Dictionary::tryCover() {
 }
 
 void RetrievalBatch::Dictionary::releaseCover() noexcept {
-  if (!cover) return;
+  if (!cover && !itemRead) return;
   terms.discardBlock();
-  wholeBlocks = nullptr;
-  offsetData = nullptr;
   lastAttemptedBlock = -1;
   attemptedExtent = {};
-  cover.reset();
+  itemRead.reset();
+  if (cover) {
+    wholeBlocks = nullptr;
+    offsetData = nullptr;
+    cover.reset();
+  }
 }
 
 void RetrievalBatch::Dictionary::discardOnError() noexcept {
-  if (cover) {
+  if (cover || itemRead) {
     releaseCover();
   } else {
     terms.discardBlock();
@@ -98,12 +101,6 @@ void RetrievalBatch::Dictionary::discardOnError() noexcept {
   return view ? checkedView(*view, bytes).data() : nullptr;
 }
 
-[[gnu::always_inline]] inline const char* RetrievalBatch::Dictionary::exactData(
-    const ReadPart& part, uint64_t start, uint64_t bytes) {
-  if (headroom) return headroom.tryData(part, start, bytes);
-  return pinData(part, start, bytes);
-}
-
 [[gnu::noinline]] void RetrievalBatch::Dictionary::selectExact() {
   if (wholeOffsets && offsetTable.bytes && !triedOffsets) {
     auto range = offsetPart.whole();
@@ -115,14 +112,14 @@ void RetrievalBatch::Dictionary::discardOnError() noexcept {
     triedOffsets = true;
   }
   auto& file = blockPart.whole().file();
-  if (entitled && &file == &offsetPart.whole().file()) headroom = pins.headroomFile(file);
+  if (entitled && &file == &offsetPart.whole().file()) itemRead.open(pins, file);
   choseExact = true;
 }
 
 [[gnu::noinline]] const char* RetrievalBatch::Dictionary::routeBlock(int32_t block, uint64_t firstBit) {
   if (wholeOffsets && !entitled) return nullptr;
   auto [start, bytes] = terms.offsetWindow(block, firstBit);
-  auto* data = exactData(offsetPart, start, bytes);
+  auto* data = itemRead.tryBindScratch(offsetPart, start, bytes, [&] { return pinData(offsetPart, start, bytes); });
   if (data) observeOrdinalRead([&] { return offsetPart.subrange(start, bytes); });
   return data;
 }
@@ -157,7 +154,7 @@ bool RetrievalBatch::Dictionary::seekBlock(int32_t ordinal) {
     firstBit &= 7;
   }
   auto [start, bytes] = terms.blockExtent(block.ordinal, offsets, firstBit);
-  auto* data = exactData(blockPart, start, bytes);
+  auto* data = itemRead.tryBindCurrent(blockPart, start, bytes, [&] { return pinData(blockPart, start, bytes); });
   if (!data) {
     attemptedExtent = {start, bytes};
     return false;
