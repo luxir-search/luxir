@@ -4,7 +4,9 @@
 #pragma once
 
 #include "luxir/reader/SegmentCore.h"
+#include <memory>
 #include <string_view>
+#include <vector>
 #include <optional>
 #include "DocsReader.h"
 #include "ColumnRange.h"
@@ -13,6 +15,8 @@
 #include "IntColReader.h"
 #include "luxir/codec/Codec.h"
 #include "luxir/store/InputStream.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/schema/FieldType.h"
 
 namespace luxir {
@@ -41,10 +45,10 @@ private:
 
 public:
   /// deferValues: leave the value bytes unpinned (valuesData stays null; the
-  /// caller pins ranges of valuesPart() itself). It applies to a fixed-size
-  /// column on a cached image, where pinning the part would fill the whole
-  /// column; on a direct image (RAM, a mapping) the values are mapped as
-  /// usual and deferredValues() is false.
+  /// caller pins ranges of valuesPart() itself). It applies to a column of
+  /// fixed-size, non-empty values on a cached image, where pinning the part
+  /// would fill the whole column; on a direct image (RAM, a mapping) the
+  /// values are mapped as usual and deferredValues() is false.
   StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* window = nullptr,
                bool deferValues = false)
       : docs(reader, fieldInfo),
@@ -53,7 +57,8 @@ public:
         values(fieldInfo.numValues) {
     const auto* bytes = fieldInfo.bytesColumn();
     if (!bytes) missingColumn(fieldInfo, "bytes");
-    deferred = deferValues && !window && !bytes->endOffsets && reader.core().isCached(bytes->values);
+    deferred = deferValues && !window && !bytes->endOffsets && fieldInfo.bytesStride() > 0
+               && reader.core().isCached(bytes->values);
     if (window) window->bind(reader.core().part(bytes->values, valueKind));
     if (deferred) valuesRead.emplace(reader.core().part(bytes->values, valueKind));
     valuesData = window || deferred ? nullptr : reader.core().slice(bytes->values, valueKind).data();
@@ -296,9 +301,17 @@ public:
 
   /// Get string values for a sorted range of docids (single-valued fields).
   /// Calls callback(size_t input_index, int32_t docid, std::string_view value) for each docid that has a value.
+  /// On a cached image, a fixed-size column pins only the returned values, in
+  /// one round; the view is valid during the callback.
   static void getValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo);
+    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true);
+    if (strColReader.deferred) {
+      PinnedValues pinned;
+      strColReader.pinValues(sortedDocIds, pinned);
+      for (const auto& doc : pinned.found) callback(doc.idx, doc.docid, strColReader.pinnedValue(pinned, doc, doc.start));
+      return;
+    }
     StrColReader::Iterator iter(strColReader);
 
     int32_t foundid = -1;
@@ -321,9 +334,21 @@ public:
   /// for each value of each docid that has values.  Within-doc value access goes through
   /// DocValues so consecutive values share a block decode.  The endValueRanks is still
   /// accessed sparsely (once per matched doc), appropriate for top-K style callers.
+  /// Deferred fixed-size columns read as getValues() does.
   static void getMultiValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo);
+    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true);
+    if (strColReader.deferred) {
+      PinnedValues pinned;
+      strColReader.pinValues(sortedDocIds, pinned);
+      for (const auto& doc : pinned.found) {
+        int64_t numValues = doc.end - doc.start;
+        for (int64_t v = 0; v < numValues; v++) {
+          callback(doc.idx, doc.docid, strColReader.pinnedValue(pinned, doc, doc.start + v), v, numValues);
+        }
+      }
+      return;
+    }
     StrColReader::Iterator iter(strColReader);
     StrColReader::DocValues docValues(strColReader);
 
@@ -346,7 +371,76 @@ public:
     }
   }
 
+private:
+  // A doc getValues()/getMultiValues() found: its input index, its value
+  // ranks [start, end), and the view of their bytes.
+  struct FoundDoc {
+    size_t idx;
+    int32_t docid;
+    int64_t start, end;
+    size_t view;
+  };
 
+  // The found docs and the pinned bytes of their values. The views stay valid
+  // while `pins` lives.
+  struct PinnedValues {
+    std::vector<FoundDoc> found;
+    std::vector<ReadView> views;
+    std::unique_ptr<OperationReadScope> pins;
+  };
+
+  // Deferred fixed-size columns: finds the docs of sortedDocIds that have
+  // values and pins their values in one round (one range per doc).
+  void pinValues(std::ranges::input_range auto&& sortedDocIds, PinnedValues& pinned) const {
+    assert(deferred && fixedSize > 0);
+    Iterator iter(*this);
+    std::vector<ReadRange> ranges;
+    int32_t foundid = -1;
+    size_t idx = 0;
+    for (int32_t docid : sortedDocIds) {
+      if (foundid < docid) {
+        foundid = iter.advance(docid);
+      }
+      if (foundid == docid) {
+        auto [start, end] = multiValued() ? iter.valueRange() : std::pair<int64_t, int64_t>{iter.rank(), iter.rank() + 1};
+        if (start < end) {
+          // A repeated docid reads the view of its first occurrence.
+          bool repeat = !pinned.found.empty() && pinned.found.back().docid == docid;
+          if (!repeat) {
+            ranges.push_back(valuesRead->subrange((uint64_t)start * (uint64_t)fixedSize,
+                                                  (uint64_t)(end - start) * (uint64_t)fixedSize));
+          }
+          pinned.found.push_back({idx, docid, start, end, ranges.size() - 1});
+        }
+      } else if (foundid == Iterator::ENDDOC) {
+        break;
+      }
+      idx++;
+    }
+    pinRanges(ranges, pinned);
+  }
+
+  static void pinRanges(std::span<const ReadRange> ranges, PinnedValues& pinned) {
+    if (ranges.empty()) return;
+    pinned.pins = std::make_unique<OperationReadScope>();
+    ReadRound round(pinned.pins->scope);
+    std::vector<size_t> slots;
+    slots.reserve(ranges.size());
+    for (const auto& range : ranges) slots.push_back(round.require(range));
+    round.submit();
+    round.wait();
+    pinned.views.reserve(ranges.size());
+    for (size_t slot : slots) {
+      if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
+      pinned.views.push_back(round.view(slot));
+    }
+    round.adopt();
+  }
+
+  std::string_view pinnedValue(const PinnedValues& pinned, const FoundDoc& doc, int64_t valueRank) const {
+    assert(doc.start <= valueRank && valueRank < doc.end);
+    return std::string_view(pinned.views[doc.view].data() + (valueRank - doc.start) * fixedSize, (size_t)fixedSize);
+  }
 };
 
 } // end namespace luxir
