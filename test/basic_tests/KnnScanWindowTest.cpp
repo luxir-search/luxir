@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <set>
 #include <atomic>
@@ -20,6 +21,8 @@
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/index/PostingsWriter.h"
+#include "luxir/reader/StrColReader.h"
+#include "luxir/util/MemPool.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
@@ -241,12 +244,14 @@ void indexCorpus(LuxirNode& node, bool defineSchema = true) {
   ASSERT_TRUE(h.indexAll(corpus(), UpdateMessage::COMMIT).success);
 }
 
-// A vector field's value column in one segment, and the file holding it.
+// A field's value column in one segment, and the file holding it; for a
+// variable-size column also its end offsets and their file.
 struct Column {
   uint32_t filenum;
   std::string name;  // of the file
   uint64_t offset, length;
   InputFile* file;
+  std::string offsetsName;  // of the end offsets' file; empty for a fixed-size column
 };
 std::vector<Column> columns(LuxirNode& node, std::string_view field) {
   CollectionHelper h(node, "main");
@@ -258,8 +263,11 @@ std::vector<Column> columns(LuxirNode& node, std::string_view field) {
     if (!info || !info->bytesColumn()) continue;
     const auto& slice = info->bytesColumn()->values;
     auto filenum = slice.location.filenum();
-    result.push_back({filenum, Postings::getIndexFileName(postings.core().segmentName(), filenum),
-                      slice.location.offset(), slice.bytes, postings.core().getFile(filenum)});
+    const auto& offsets = info->bytesColumn()->endOffsets;
+    auto segName = postings.core().segmentName();
+    result.push_back({filenum, Postings::getIndexFileName(segName, filenum),
+                      slice.location.offset(), slice.bytes, postings.core().getFile(filenum),
+                      offsets ? Postings::getIndexFileName(segName, offsets.location.filenum()) : std::string()});
   }
   return result;
 }
@@ -538,4 +546,156 @@ TEST(KnnScanWindowTest, returnedVectorsReadOnlyTheirRows) {
     EXPECT_LE(readBytes, (uint64_t)returned * 2 * kChunkBytes);
     EXPECT_LT(readBytes * 4, columnBytes);
   }
+}
+
+// Returning a column-only string field from a cached file pins only the
+// returned docs' value bytes and the end-offset blocks that delimit them,
+// single- and multi-valued: the request never holds the column.
+TEST(KnnScanWindowTest, returnedStringsReadOnlyTheirRows) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  std::filesystem::remove_all(path);
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig(path);
+  constexpr int kStrDocs = 30000;
+  auto textOf = [](int n) { return std::string((size_t)(n % 37 + 1), (char)('a' + n % 26)) + std::to_string(n); };
+  {
+    LuxirNode node(config);
+    CollectionHelper h(node, "main");
+    std::vector<Doc> docs;
+    for (int i = 0; i < kStrDocs; i++) {
+      Doc doc = flatdoc("id", "d" + std::to_string(i), "c_s", "c" + std::to_string(i % 7), "note_sc", textOf(i));
+      if (i % 5 != 0) {
+        std::vector<std::string> tags;
+        for (int k = 0; k <= i % 3; k++) tags.push_back(textOf(i * 3 + k));
+        doc.push_back({"tags_ssc", tags});
+      }
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  for (std::string field : {"note_sc", "tags_ssc"}) {
+    SCOPED_TRACE(field);
+    LuxirNode node(config);  // reopened: nothing is resident
+    auto cols = columns(node, field);
+    ASSERT_FALSE(cols.empty());
+    for (const auto& column : cols) ASSERT_FALSE(column.offsetsName.empty());
+    sourceLog().clear();
+
+    auto req = localReq(node.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.limit(5).fields({"id", field});
+    cur.rawQuery() = qb::match(cur.mr(), "c_s", "c3");
+    req->execute(true);
+    EXPECT_OK(req);
+    const auto* list = req->docList("q");
+    ASSERT_NE(nullptr, list);
+    const auto& ids = std::get<api::ColStr>(list->columns.find("id")->kind).v;
+    ASSERT_EQ(5u, ids.size());
+
+    uint64_t returned = 0;
+    for (size_t i = 0; i < ids.size(); i++) {
+      int n = std::stoi(std::string(ids[i].substr(1)));
+      std::vector<std::string> got, want;
+      if (field == "note_sc") {
+        got.emplace_back(std::get<api::ColStr>(list->columns.find(field)->kind).v[i]);
+        want.push_back(textOf(n));
+      } else {
+        for (auto tag : std::get<api::ArrArrStr>(list->columns.find(field)->kind).v[i].v) got.emplace_back(tag);
+        if (n % 5 != 0) {
+          for (int k = 0; k <= n % 3; k++) want.push_back(textOf(n * 3 + k));
+        }
+      }
+      std::ranges::sort(got);
+      std::ranges::sort(want);
+      EXPECT_EQ(want, got) << "doc " << n;
+      for (const auto& value : want) returned += value.size();
+    }
+    ASSERT_GT(returned, 0u);
+
+    uint64_t valueBytes = 0, columnBytes = 0;
+    for (const auto& column : cols) {
+      auto ops = readsOf(column);
+      expectEachByteOnce(ops);
+      valueBytes += bytesOf(ops);
+      columnBytes = std::max(columnBytes, column.length);
+    }
+    // Neither the values nor their end offsets went into the request whole.
+    EXPECT_LT(req->readPinnedPeak(), columnBytes);
+    // The chunks of the returned values (each within at most two), not the column.
+    EXPECT_GE(valueBytes, returned);
+    EXPECT_LE(valueBytes, (uint64_t)ids.size() * 2 * kChunkBytes);
+    EXPECT_LT(valueBytes * 2, columnBytes);
+  }
+}
+
+// The deferred reads return what the direct reads return for docs whose
+// value ranks cross an end-offset block, for empty values and for a repeated
+// docid, single- and multi-valued, in order.
+TEST(KnnScanWindowTest, deferredStringReadsMatchResident) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  std::filesystem::remove_all(path);
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  LuxirConfig resident;
+  resident.store.backend = "fs";
+  resident.store.data_dir = path.string();
+  LuxirConfig cached = cachedConfig(path);
+
+  // Three multi values per doc, so doc 1365 holds value ranks 4095..4097.
+  constexpr int64_t kBlock = MonoReader::BLOCK_SIZE;
+  constexpr int kMultiDocs = 5000;
+  static_assert(3 * 1365 == kBlock - 1);
+  {
+    LuxirNode node(resident);
+    CollectionHelper h(node, "main");
+    std::vector<Doc> docs;
+    for (int i = 0; i < kMultiDocs; i++) {
+      bool empty = i % 4 == 0;
+      Doc doc = flatdoc("id", "d" + std::to_string(i), "e_sc", empty ? std::string() : "v" + std::to_string(i));
+      std::vector<std::string> multi;
+      for (int k = 0; k < 3; k++) multi.push_back(empty && k == 1 ? std::string() : std::string((size_t)(i + k) % 9, 'x') + std::to_string(i * 3 + k));
+      doc.push_back({"m_ssc", multi});
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+    CollectionHelper::UpdateBuilder merge;
+    merge.commit(true, 1);
+    ASSERT_TRUE(h.submit(merge).success);
+  }
+
+  // Doc 0 and 4096 have an empty single value and an empty multi value; 1365
+  // crosses the multi block and repeats; 4096 crosses the single block.
+  std::vector<int32_t> docids = {0, 3, 1365, 1365, 4095, 4096, 4097, kMultiDocs - 1};
+  auto read = [&](const LuxirConfig& config, bool deferred) {
+    LuxirNode node(config);
+    CollectionHelper h(node, "main");
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    EXPECT_EQ(1u, reader->segments().size());
+    auto& postings = reader->segments()[0].postingsReader();
+    auto poolGuard = MemPool::threadLocalPoolGuard();
+    std::vector<std::string> out;
+    for (const char* field : {"e_sc", "m_ssc"}) {
+      const auto* info = postings.fieldInfo(field);
+      EXPECT_TRUE(info && info->bytesColumn() && info->bytesColumn()->endOffsets) << field;
+      if (!info) continue;
+      StrColReader probe(postings, *info, nullptr, true);
+      EXPECT_EQ(deferred, probe.deferredValues()) << field;
+      if (std::string_view(field) == "e_sc") {
+        StrColReader::getValues(poolGuard.pool(), postings, *info, docids, [&](size_t idx, int32_t doc, std::string_view value) {
+          out.push_back(std::format("{} {} {} [{}]", field, idx, doc, value));
+        });
+      } else {
+        StrColReader::getMultiValues(poolGuard.pool(), postings, *info, docids,
+                                     [&](size_t idx, int32_t doc, std::string_view value, int64_t v, int64_t n) {
+          out.push_back(std::format("{} {} {} {}/{} [{}]", field, idx, doc, v, n, value));
+        });
+      }
+    }
+    return out;
+  };
+  auto want = read(resident, false);
+  auto got = read(cached, true);
+  EXPECT_EQ(4u * docids.size(), want.size());
+  EXPECT_NE(want.end(), std::ranges::find(want, std::string("e_sc 5 4096 []")));
+  EXPECT_NE(want.end(), std::ranges::find(want, std::string("m_ssc 5 4096 0/3 []")));
+  EXPECT_EQ(want, got);
 }
