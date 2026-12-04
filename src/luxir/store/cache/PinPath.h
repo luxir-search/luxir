@@ -507,24 +507,46 @@ class ItemRecords {
   uint32_t maxChunks = 0; // Full chunks that fit the byte limit.
   uint32_t spare = 0; // The slot that can be replaced without losing the current view.
 
+  struct Published {
+    uint32_t first = UINT32_MAX; // Empty. Every real first chunk is smaller.
+    uint32_t last = 0; // Inclusive last protected chunk.
+
+    bool covers(uint32_t from, uint32_t through) const noexcept {
+      return first <= from && through <= last;
+    }
+  };
+  Published published[2]; // Single-writer copies of the successfully published slots.
+
+  [[gnu::cold]] const char* declineScratch() noexcept;
+  // The caller holds the node lock and has already published the scratch record.
+  [[gnu::cold]] bool rescueScratch(uint32_t first, uint32_t last) noexcept;
+
   template<bool Promote>
   [[gnu::always_inline]] const char* tryBind(uint64_t offset, uint64_t bytes) noexcept {
     auto& file = *image;
     assert(bytes && offset <= file.size && bytes <= file.size - offset);
+    if constexpr (Promote) assert(node->used == 2);
     auto [first, last] = file.protectedChunks(offset, offset + bytes);
+    // A pass can retire these chunks but must restore them while the record is published.
+    // Reuse needs no age hint: the record keeps them live, and restore refreshes their age.
+    if constexpr (Promote) {
+      if (published[spare ^ 1].covers(first, last)) return file.base + offset;
+    }
+    if (published[spare].covers(first, last)) {
+      if constexpr (Promote) spare ^= 1;
+      return file.base + offset;
+    }
     if (last - first >= maxChunks && file.chargeFor(first, last + 1) > kResidentReadBytes) [[unlikely]] {
-      resetScratch();
-      return nullptr;
+      return declineScratch();
     }
     {
       SpinGuard guard(node->itemLock);
-      if constexpr (Promote) assert(node->used == 2);
       node->recs[spare] = {file.id, first, last};
-      if (!file.residentOrRescue(first, last)) [[unlikely]] {
-        node->recs[spare].file = kNoFile;
-        return nullptr;
+      if (first != last || rawStateAt(file.states, first) != RESIDENT) [[unlikely]] {
+        if (!rescueScratch(first, last)) return nullptr;
       }
     }
+    published[spare] = {first, last};
     if constexpr (Promote) spare ^= 1;
     file.touch(first, last);
     return file.base + offset;
@@ -540,6 +562,7 @@ public:
   void resetScratch() noexcept {
     SpinGuard guard(node->itemLock);
     node->recs[spare].file = kNoFile;
+    published[spare].first = UINT32_MAX;
   }
   void reset() noexcept;
   [[gnu::always_inline]] const char* tryBindScratch(uint64_t offset, uint64_t bytes) noexcept {

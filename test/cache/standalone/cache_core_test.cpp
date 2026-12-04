@@ -505,6 +505,72 @@ TEST(item_record_rescues_before_and_after_the_scan_but_not_while_freeing) {
   }
 }
 
+TEST(item_record_reuse_reads_a_retired_chunk_without_taking_it_back) {
+  Ordering o;
+  ItemRecords items;
+  CHECK(items.tryCheckout(*o.asker, *o.file, 1));
+  if (!items) return;
+  auto* first = items.tryBindScratch(2 * kChunk, 32);
+  CHECK(first);
+  if (!first) return;
+  std::binary_semaphore scanning(0), reused(0);
+  bool paused = false;
+  o.fx.onHook = [&](HookPoint point) {
+    if (point == HookPoint::SCAN_LOCK_LOADED && !paused) {
+      paused = true;
+      scanning.release();
+      reused.acquire();
+    }
+  };
+  auto rescues = o.fx.cache->stats().rescues;
+  uint64_t freed = 0;
+  std::thread pass([&] { freed = o.fx.cache->reclaim(8 * kChunk, true); });
+  bool sawScan = scanning.try_acquire_for(std::chrono::seconds(5));
+  CHECK(sawScan);
+  if (!sawScan) {
+    reused.release();
+    pass.join();
+    return;
+  }
+  CHECK_EQ(stateAt(pinFile(*o.file)->states, 2), RETIRED);
+  auto* again = items.tryBindScratch(2 * kChunk + 16, 32);
+  CHECK(again == first + 16);
+  CHECK_EQ(stateAt(pinFile(*o.file)->states, 2), RETIRED);
+  reused.release();
+  CHECK(again && checkPattern(again, 2 * kChunk + 16, 32));
+  pass.join();
+  CHECK_EQ(freed, 7 * kChunk);
+  CHECK_EQ(o.fx.cache->stats().rescues, rescues);
+  CHECK(again && checkPattern(again, 2 * kChunk + 16, 32));
+  CHECK(items.tryBindScratch(2 * kChunk + 32, 32) == first + 32);
+  o.fx.onHook = {};
+  items.reset();
+  CHECK_EQ(o.fx.cache->reclaim(kChunk, true), kChunk);
+  CHECK(!items.tryBindScratch(2 * kChunk + 16, 32));
+}
+
+TEST(item_promotion_reuses_current_without_swapping_and_can_promote_scratch) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("item-promote-reuse", 4 * kChunk);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, 4 * kChunk);
+  auto owner = fx.ledger();
+  ItemRecords items;
+  CHECK(items.tryCheckout(*owner, *file, 2));
+  auto* current = items.tryBindCurrent(0, 32);
+  CHECK(current && items.tryBindScratch(2 * kChunk, 32));
+  CHECK(current && items.tryBindCurrent(16, 32) == current + 16);
+  auto* scratch = items.tryBindScratch(3 * kChunk, 32);
+  CHECK(scratch);
+  CHECK_EQ(fx.cache->reclaim(4 * kChunk, true), 2 * kChunk);
+  CHECK(current && checkPattern(current, 0, 32));
+  CHECK(scratch && items.tryBindCurrent(3 * kChunk + 16, 32) == scratch + 16);
+  items.resetScratch();
+  CHECK_EQ(fx.cache->reclaim(4 * kChunk, true), kChunk);
+  CHECK(!items.tryBindScratch(0, 32));
+  CHECK(scratch && checkPattern(scratch, 3 * kChunk, 32));
+}
+
 TEST(item_node_returns_to_a_ledger_while_the_scan_holds_its_old_lock_pointer) {
   Fixture fx;
   auto source = std::make_shared<GateSource>("item-reuse", 2 * kChunk);
@@ -565,10 +631,12 @@ TEST(item_slots_reject_slack_holes_and_release_independently) {
   ItemRecords items;
   CHECK(items.tryCheckout(*owner, *file, 2));
   auto* first = items.tryBindCurrent(0, 32);
+  CHECK(!items.tryBindCurrent(kChunk - 1, 1)); // The logical byte is covered and its slack is not.
   CHECK(first && items.tryBindScratch(3 * kChunk, 32));
   CHECK(!items.tryBindScratch(kChunk - 1, 1));
   CHECK_EQ(pins->held.load(), 0u);
   CHECK_EQ(fx.cache->reclaim(4 * kChunk, true), kChunk);
+  CHECK(!items.tryBindScratch(3 * kChunk, 32));
   CHECK(first && checkPattern(first, 0, 32));
   items.reset();
   CHECK_EQ(fx.cache->reclaim(4 * kChunk, true), kChunk);

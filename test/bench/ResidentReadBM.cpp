@@ -303,9 +303,9 @@ REUSE_CELL(single, SINGLE);
 REUSE_CELL(adjacent, ADJACENT);
 #undef REUSE_CELL
 
-template<bool Bind>
+template<bool Bind, bool Disjoint>
 void BM_OrdinalScalarBind(benchmark::State& state) {
-  constexpr uint64_t bytes = 2 * chunk;
+  constexpr uint64_t bytes = 4 * chunk;
   constexpr uint32_t width = 12;
   auto data = std::make_shared<char[]>(bytes);
   auto source = std::make_shared<RAMReadSource>(data, bytes, ReadIdentity{"bench", "ordinal-bind", "file", "1"});
@@ -325,12 +325,13 @@ void BM_OrdinalScalarBind(benchmark::State& state) {
   ReadScopeAccess pins(req->readScope);
   ReadScopeAccess::ItemRead item(pins, file, 1);
   uint32_t doc = 0;
+  uint64_t base = 0;
   bool ok = true;
   PerfCounts counts;
   bool active = counts.start();
   for (auto _ : state) {
     uint64_t bit = (uint64_t)doc * width;
-    uint64_t start = bit >> 3;
+    uint64_t start = base + (bit >> 3);
     uint32_t shift = (uint32_t)bit & 7;
     const char* view;
     if constexpr (Bind) {
@@ -340,7 +341,9 @@ void BM_OrdinalScalarBind(benchmark::State& state) {
       view = data.get() + start;
     }
     benchmark::DoNotOptimize(LinearPack::select64AtBit(view, shift, LinearPack::mask32(width)));
-    doc = (doc + 33) & 4095;
+    // Stay inside a chunk in the same arm, or alternate two disjoint chunks.
+    doc = (doc + 33) & 2047;
+    if constexpr (Disjoint) base ^= 2 * chunk;
   }
   auto sample = active ? counts.stop() : PerfCounts::Sample{};
   if (!ok || !sample.running) {
@@ -350,8 +353,10 @@ void BM_OrdinalScalarBind(benchmark::State& state) {
   state.counters["instructions/window"] = sample.instructions * sample.scale() / state.iterations();
 }
 
-BENCHMARK(BM_OrdinalScalarBind<false>)->Name("Tuning/BM_OrdinalScalarBind/direct")->Iterations(200'000);
-BENCHMARK(BM_OrdinalScalarBind<true>)->Name("Tuning/BM_OrdinalScalarBind/item")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<false, false>)->Name("Tuning/BM_OrdinalScalarBind/direct_same")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<true, false>)->Name("Tuning/BM_OrdinalScalarBind/item_same")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<false, true>)->Name("Tuning/BM_OrdinalScalarBind/direct_disjoint")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<true, true>)->Name("Tuning/BM_OrdinalScalarBind/item_disjoint")->Iterations(200'000);
 
 // Isolated instruction counts for the operations in a successful, one-lane bind.
 template<class File>

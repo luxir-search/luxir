@@ -66,7 +66,16 @@ public:
     [[gnu::always_inline]] const char* tryBind(const ReadPart& part, uint64_t start, uint64_t bytes,
                                               Fallback&& fallback) {
       if (headroom) [[likely]] return bindHeadroom(part, start, bytes);
-      if (file) return bindRecorded<Promote>(part, start, bytes);
+      if (file) {
+        assert(bytes);
+        if (checksParts || part.input != file || start > part.bounds.length() ||
+            bytes > part.bounds.length() - start) [[unlikely]] {
+          return bindRecorded<Promote>(part, start, bytes);
+        }
+        uint64_t offset = part.bounds.offset() + start;
+        if constexpr (Promote) return records.tryBindCurrent(offset, bytes);
+        return records.tryBindScratch(offset, bytes);
+      }
       return fallback();
     }
 

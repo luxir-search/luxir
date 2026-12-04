@@ -863,10 +863,23 @@ bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) n
   return true;
 }
 
+const char* ItemRecords::declineScratch() noexcept {
+  resetScratch();
+  return nullptr;
+}
+
+bool ItemRecords::rescueScratch(uint32_t first, uint32_t last) noexcept {
+  if (image->rangeResidentOrRescue(first, last)) return true;
+  node->recs[spare].file = kNoFile;
+  published[spare].first = UINT32_MAX;
+  return false;
+}
+
 void ItemRecords::reset() noexcept {
   if (!node) return;
   SpinGuard guard(node->itemLock);
   node->recs[0].file = node->recs[1].file = kNoFile;
+  published[0].first = published[1].first = UINT32_MAX;
 }
 
 ItemRecords::~ItemRecords() {
