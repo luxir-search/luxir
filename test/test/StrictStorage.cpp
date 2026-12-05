@@ -71,7 +71,8 @@ public:
     return inner->tryPin(ledger, file, extent, kind);
   }
   void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+      std::span<const cache::CacheRead> advisory, cache::CacheDone done,
+      const ReadContextPtr& context) noexcept override {
     try {
       ++observer->rounds;
       std::lock_guard lock(observer->mutex);
@@ -82,7 +83,7 @@ public:
       for (size_t i = 0; i < required.size(); ++i) done(i, {}, error);
       return;
     }
-    inner->submit(ledger, required, advisory, std::move(done));
+    inner->submit(ledger, required, advisory, std::move(done), context);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
