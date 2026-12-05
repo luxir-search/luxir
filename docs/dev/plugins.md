@@ -620,7 +620,10 @@ A source implements:
 
 Retain the same opened immutable object; never reopen its pathname to satisfy
 a read. `ChecksumReader::source()` hands off that same verified object.
-Handle short reads, EINTR and premature EOF; bound transient retries. Report
+Handle short reads, EINTR and premature EOF; bound transient retries. A source
+that is throttled or has a full queue may instead complete an op with
+`std::system_error` carrying EAGAIN: the cache backs off and reissues it within
+`cache.transient-budget-ms`, without blocking the completing thread. Report
 proved loss after opening as `ReadExpiredError` (for example ESTALE), distinct
 from a name missing at open. Retention and reader freshness bound remote
 snapshot lifetime; opening a source does not create a remote lease.

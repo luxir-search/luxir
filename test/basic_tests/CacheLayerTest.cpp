@@ -179,6 +179,31 @@ TEST(CacheLayerConfigurationTest, HeadroomOptionsExposeTheEffectiveGapAndForcedR
   }
 }
 
+TEST(CacheLayerConfigurationTest, SourceOptionsReachTheCacheAndTheFsReadPool) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-source-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  {
+    auto config = cachedConfig("fs", path.string());
+    CLI::App app; config.addOptions(app);
+    app.parse("--store.option cache.max-read-bytes=64KiB --store.option cache.merge-amplification=2"
+              " --store.option cache.transient-budget-ms=0 --store.option cache.io-threads=2");
+    LuxirNode node(config, LuxirNode::Mode::PULL);
+    populate(node);
+    query(node, CollectionId::of("main"));
+    auto& storage = node.collections().storage();
+    EXPECT_NE(std::string::npos, storage.describe().find(
+        "max-read-bytes=65536,merge-amplification=2,transient-budget-ms=0,io-threads=2"));
+    auto dir = node.getCollection("main")->getShard()->getDirectory();
+    EXPECT_EQ(2u, dir->openSource("STATE")->shape().concurrency);
+  }
+  for (auto [key, value] : {std::pair{"max-read-bytes", "0"}, {"merge-amplification", "0.5"},
+                            {"transient-budget-ms", "-1"}, {"io-threads", "0"}}) {
+    auto config = cachedConfig();
+    config.store.options["cache"][key] = value;
+    EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument) << key;
+  }
+}
+
 TEST(CacheLayerConfigurationTest, PinLimitIsConfiguredSeparatelyFromHeapAndStorageLimits) {
   auto config = cachedConfig();
   CLI::App app; config.addOptions(app);

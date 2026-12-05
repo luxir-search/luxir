@@ -1382,10 +1382,11 @@ TEST(failure_reaches_every_waiter_once) {
   fx.cache->release(*second);
 }
 
-TEST(a_full_source_queue_is_retried_a_bounded_number_of_times) {
+TEST(a_refused_fetch_backs_off_within_its_budget) {
   CacheOptions options = smallOptions();
-  options.transientRetries = 3;
   options.retryDelay = std::chrono::microseconds(100);
+  options.maxRetryDelay = std::chrono::microseconds(800);
+  options.transientBudget = std::chrono::milliseconds(50);
   Fixture fx(options);
   auto source = std::make_shared<GateSource>("again", kChunk * 16);
   auto file = fx.open(source);
@@ -1393,22 +1394,27 @@ TEST(a_full_source_queue_is_retried_a_bounded_number_of_times) {
   auto again = [] { return std::make_exception_ptr(std::system_error(EAGAIN, std::generic_category(), "queue full")); };
   uint64_t refusals = 3;
   source->fault = [&](const ReadOp&, uint64_t number) -> std::exception_ptr { return number < refusals ? again() : nullptr; };
-  Slot slot = fx.pin(*ledger, file, *source, kChunk, 100);
+  Slot slot = fx.pinWait(*ledger, file, *source, kChunk, 100);
   CHECK(viewOk(slot, kChunk, 100));
   CHECK_EQ(source->ops(), (uint64_t)4);
   CHECK_EQ(fx.cache->stats().fetchRetries, (uint64_t)3);
-  // One refusal more than the policy allows fails the shared fetch, with the source's error.
-  refusals = source->ops() + 4;
-  Slot refused = fx.pin(*ledger, file, *source, kChunk * 5, 100);
+  // A source that keeps refusing fails the shared fetch with its own error once the budget has passed.
+  refusals = UINT64_MAX;
+  auto start = std::chrono::steady_clock::now();
+  Slot refused = fx.pinWait(*ledger, file, *source, kChunk * 5, 100);
   CHECK(failedWith<std::system_error>(refused.error));
-  CHECK_EQ(source->ops(), (uint64_t)8);
-  CHECK_EQ(fx.cache->stats().fetchRetries, (uint64_t)6);
+  CHECK(std::chrono::steady_clock::now() - start >= options.transientBudget);
+  CHECK(fx.cache->stats().fetchRetries > 3 + 10);  // Backed off, at most 800 us apart.
+  CHECK_EQ(fx.cache->stats().fetchFailures, (uint64_t)1);
   CHECK(!fx.tryPin(*ledger, file, *source, kChunk * 5, 100).has_value());
   fx.cache->release(*ledger);
 }
 
-TEST(retries_wait_for_a_completion_when_ops_are_in_flight) {
-  Fixture fx;
+TEST(a_refusal_with_ops_in_flight_waits_out_its_backoff) {
+  CacheOptions options = smallOptions();
+  options.retryDelay = std::chrono::milliseconds(200);
+  options.maxRetryDelay = options.retryDelay;
+  Fixture fx(options);
   auto source = std::make_shared<GateSource>("again2", kChunk * 16);
   source->form = {0, kChunk, 4};
   auto file = fx.open(source);
@@ -1418,14 +1424,18 @@ TEST(retries_wait_for_a_completion_when_ops_are_in_flight) {
   CacheRead read = fx.want(file, *source, 0, kChunk * 3 - 16);
   fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
   CHECK_EQ(source->held(), (size_t)3);
-  // The first completion is a refusal: with two ops still in flight it is requeued, not reissued at once.
+  // The first completion is a refusal: the fetch waits on the timer, and the completing thread goes on.
   source->fault = [](const ReadOp&, uint64_t number) -> std::exception_ptr {
     return number == 0 ? std::make_exception_ptr(std::system_error(EAGAIN, std::generic_category(), "queue full")) : nullptr;
   };
+  auto start = std::chrono::steady_clock::now();
   CHECK_EQ(source->release(1), (size_t)1);
+  CHECK(std::chrono::steady_clock::now() - start < options.retryDelay);
   CHECK_EQ(source->held(), (size_t)2);
-  CHECK_EQ(source->release(1), (size_t)1);  // This completion paces the reissue.
-  CHECK_EQ(source->held(), (size_t)2);
+  CHECK_EQ(source->release(1), (size_t)1);  // A completion does not cut the backoff short.
+  CHECK_EQ(source->held(), (size_t)1);
+  for (int i = 0; i < 5000 && source->held() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK_EQ(source->held(), (size_t)2);      // The timer reissued it.
   CHECK_EQ(source->release(), (size_t)2);
   CHECK_EQ(round.slots[0].calls, 1);
   CHECK(viewOk(round.slots[0], 0, kChunk * 3 - 16));
@@ -1679,11 +1689,12 @@ bool inCore(const char* address) {
   return ::mincore(page, 4096, &state) == 0 && (state & 1);
 }
 
-// Review item 1. A fetch that is requeued for a retry can be reissued, completed and deleted by
-// another thread while the retrying thread sleeps; that thread must still have a file to wake up to.
-TEST(a_retry_keeps_the_file_while_it_sleeps) {
+// Review item 1. A fetch waiting on the retry timer is the last thing that keeps its file: the state
+// stays until the reissue has completed, and goes then, on the timer's thread.
+TEST(a_retry_keeps_the_file_while_it_waits) {
   CacheOptions options = smallOptions();
   options.retryDelay = std::chrono::milliseconds(300);
+  options.maxRetryDelay = options.retryDelay;
   Fixture fx(options);
   auto source = std::make_shared<GateSource>("retrylife", kChunk * 16);
   source->form = {0, kChunk, 4};
@@ -1713,15 +1724,15 @@ TEST(a_retry_keeps_the_file_while_it_sleeps) {
   };
   std::thread failing([&] { source->release(1); });
   paused.wait(false);
-  std::thread retrying([&] { source->release(1); });  // Refused with nothing in flight: requeues, then sleeps.
-  while (fx.cache->stats().fetchRetries == 0) std::this_thread::yield();
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  std::thread retrying([&] { source->release(1); });  // Refused: the fetch goes to the timer.
+  retrying.join();  // The refusing thread does not wait out the delay.
+  CHECK_EQ(fx.cache->stats().fetchRetries, (uint64_t)1);
   resume.store(true);
-  resume.notify_all();  // The paused completion goes on: it reissues the requeued fetch, which completes.
+  resume.notify_all();  // The paused completion goes on; the refused fetch is not in the queue it pumps.
   failing.join();
-  // Both fetches are gone and the retrying thread still sleeps. The state must be there for it.
+  // The failed fetch is gone and the refused one waits on the timer. The state must be there for it.
   CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
-  retrying.join();
+  for (int i = 0; i < 5000 && fx.cache->stats().files; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
   CHECK_EQ(calls, 1);
   CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
@@ -2004,10 +2015,12 @@ TEST(records_follow_starts_not_asks) {
   CHECK_EQ(pins->held.load(), (uint64_t)0);
 }
 
-// Review item 6. A read that was refused, requeued for its retry and then cancelled by the file's
+// Review item 6. A read that was refused, put on the retry timer and then cancelled by the file's
 // expiry has written to its chunk: that memory has to go before the reservation does.
 TEST(expiry_discards_what_a_retried_read_wrote) {
-  Fixture fx;
+  CacheOptions options = smallOptions();
+  options.retryDelay = std::chrono::milliseconds(20);
+  Fixture fx(options);
   auto source = std::make_shared<GateSource>("retryexpire", kChunk * 16);
   source->form = {0, kChunk, 2};
   auto file = fx.open(source);
@@ -2018,7 +2031,7 @@ TEST(expiry_discards_what_a_retried_read_wrote) {
   CHECK(inCore(base) && !inCore(base + kChunk * 4));
   uint64_t charged = fx.alloc->used.load();
   source->gated = true;
-  Round round(2);
+  SyncRound round(2);
   CacheRead reads[2] = {fx.want(file, *source, kChunk * 4, 100), fx.want(file, *source, kChunk * 9, 100)};
   fx.cache->submit(*ledger, reads, {}, round.done());
   CHECK_EQ(source->held(), (size_t)2);
@@ -2026,10 +2039,11 @@ TEST(expiry_discards_what_a_retried_read_wrote) {
   source->fault = [&](const ReadOp& op, uint64_t) -> std::exception_ptr {
     return op.offset == kChunk * 4 ? queueFull() : readSourceError(source->identity(), ESTALE);
   };
-  CHECK_EQ(source->release(1), (size_t)1);   // Refused after a partial write; waits for the other completion.
+  CHECK_EQ(source->release(1), (size_t)1);   // Refused after a partial write; waits on the timer.
   CHECK(inCore(base + kChunk * 4));
   CHECK_EQ(source->release(1), (size_t)1);   // The other read proves the file gone.
-  CHECK_EQ(source->ops(), issued);           // The retry is cancelled, not reissued.
+  round.wait();                              // The timer's turn fails the refused fetch,
+  CHECK_EQ(source->ops(), issued);           // and does not reissue it.
   CHECK(round.slots[0].calls == 1 && failedWith<ReadExpiredError>(round.slots[0].error));
   CHECK(round.slots[1].calls == 1 && failedWith<ReadExpiredError>(round.slots[1].error));
   CHECK(!inCore(base + kChunk * 4));         // What the refused read wrote is discarded,

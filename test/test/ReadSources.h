@@ -59,7 +59,6 @@ struct ReadDelay {
   std::chrono::microseconds latency = std::chrono::microseconds(0);
   uint64_t bytesPerSecond = 0;  // Zero means unlimited aggregate bandwidth.
   uint32_t concurrency = 1;
-  size_t queuedOps = 1024;
   uint64_t throttleEvery = 0;  // Every Nth op fails with EAGAIN; zero disables injection.
 };
 
@@ -75,6 +74,7 @@ public:
   Shape shape() const override;
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
   uint32_t peakConcurrency() const;
+  std::chrono::nanoseconds longestCompletion() const;  // The longest the caller's callback held a worker.
 };
 
 } // namespace luxir::test

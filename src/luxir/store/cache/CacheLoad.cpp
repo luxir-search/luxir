@@ -575,27 +575,9 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
   }
 
   Failure failure = classify(error);
-  if (failure == Failure::TRANSIENT && fetch->retries < opts.transientRetries) {
-    // One bounded policy for the shared fetch, however many slots wait on it.
-    ++fetch->retries;
-    counters.fetchRetries.fetch_add(1, std::memory_order_relaxed);
-    bool alone;
-    {
-      std::lock_guard<std::mutex> lock(file.loadMu);
-      --file.inflight;
-      fetch->next = file.queueHead;
-      file.queueHead = fetch;
-      if (!file.queueTail) file.queueTail = fetch;
-      alone = file.inflight == 0;
-      file.hold = !alone;  // With ops in flight, the next completion reissues it.
-    }
-    // From here the fetch is not this call's any more.
-    if (alone) {
-      std::this_thread::sleep_for(opts.retryDelay);
-      pump(file);
-    }
-    return;
-  }
+  // One bounded policy for the shared fetch, however many slots wait on it. From a true return on, the
+  // fetch is not this call's any more.
+  if (failure == Failure::TRANSIENT && retryLater(*fetch)) return;
 
   // Partial data is never resident. A fetch that fails gives its chunks back: their memory is
   // discarded first, and a chunk whose memory would not go stays charged and becomes STALE.

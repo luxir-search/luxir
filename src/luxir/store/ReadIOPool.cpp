@@ -14,13 +14,11 @@ struct ReadIOPool::State {
   std::mutex mutex;
   std::condition_variable ready;
   std::deque<std::function<void()>> queue;
-  size_t capacity;
   bool stopping = false;
-  explicit State(size_t capacity) : capacity(capacity) {}
 };
 
-ReadIOPool::ReadIOPool(uint32_t threads, size_t queuedOps) : state(std::make_shared<State>(queuedOps)) {
-  if (!threads || !queuedOps) throw std::invalid_argument("read pool needs threads and queue capacity");
+ReadIOPool::ReadIOPool(uint32_t threads) : state(std::make_shared<State>()) {
+  if (!threads) throw std::invalid_argument("read pool needs threads");
   workers.reserve(threads);
   try {
     for (uint32_t i = 0; i < threads; ++i) {
@@ -60,7 +58,7 @@ bool ReadIOPool::enqueue(std::function<void()> task) {
   if (!task) throw std::invalid_argument("empty read pool task");
   {
     std::lock_guard lock(state->mutex);
-    if (state->stopping || state->queue.size() == state->capacity) return false;
+    if (state->stopping) return false;
     state->queue.push_back(std::move(task));
   }
   state->ready.notify_one();
