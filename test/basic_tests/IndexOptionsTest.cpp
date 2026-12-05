@@ -39,7 +39,7 @@ protected:
 
   void put(std::string_view json) { put(helper, json); }
 
-  // id -> score; empty when the request fails.
+  // id -> score. Callers expecting a request error supply an error output.
   std::map<std::string, float> scores(std::string_view expr, std::string* error = nullptr) {
     auto req = localReq(helper.getSearchEngine());
     req->collection("main").topDocs("q").exprQuery(expr).withStats().fields({"id"}).limit(-1);
@@ -47,9 +47,13 @@ protected:
     std::map<std::string, float> result;
     if (!req->ok()) {
       if (error) *error = req->errorMsg();
+      else ADD_FAILURE() << expr << ": " << req->errorMsg();
       return result;
     }
-    const auto& col = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
+    if (error) error->clear();
+    const auto* list = req->docList();
+    if (list == nullptr || list->row_count == 0) return result;
+    const auto& col = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
     auto docs = req->getDocs();
     for (size_t i = 0; i < docs.size(); i++) {
       result[std::get<std::string>(*find(docs[i], "id"))] = col[i];
