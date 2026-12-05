@@ -340,7 +340,7 @@ public:
   template<bool Resident = false>
   bool norms(const FieldSegment& field, uint8_t& ready) {
     if (ready == NORMS_READY) return true;
-    if (!field.info || !field.info->norms()) {
+    if (!field.info || field.info->type != FieldType::TEXT) {
       ready = NORMS_READY;
       return true;
     }
@@ -381,7 +381,11 @@ public:
     if ((needed & TERM_DOCS) && !stream<TERM_DOCS, Resident>(lookup, facts) && Resident) return false;
     if ((needed & TERM_POSITIONS) && facts.facts.state.hasPositions
         && !stream<TERM_POSITIONS, Resident>(lookup, facts) && Resident) return false;
-    if (wanted & FIELD_NORMS) return norms<Resident>(lookup.field, normBits(*lookup.field.seed)[lookup.field.segment]);
+    // Term scoring uses the bitmap only to look up stored norm values.
+    // Field-only length requests also need presence for fields without norms.
+    if ((wanted & FIELD_NORMS) && lookup.field.info && lookup.field.info->norms()) {
+      return norms<Resident>(lookup.field, normBits(*lookup.field.seed)[lookup.field.segment]);
+    }
     return true;
   }
 
@@ -818,7 +822,7 @@ class TermReadResolver::Driver {
           if (segment.status != Status::FOUND) continue;
           ready = (!demand.docs.test(i) || (segment.bound & TERM_DOCS))
               && (!demand.positions.test(i) || !segment.facts.state.hasPositions || (segment.bound & TERM_POSITIONS))
-              && (!demand.norms.test(i) || hasNorms(i));
+              && (!demand.norms.test(i) || hasNorms(i) || !seed.field->segInfos.at(i)->norms());
         }
         cold.requestedReady = ready;
       }

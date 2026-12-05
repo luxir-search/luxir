@@ -66,8 +66,8 @@ void ToParentQuery::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t 
 void CombinedFieldQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                       float) const {
   if (flags & NEED_SCORES) {
-    // A hit in any field wants all the lengths. This conservative field
-    // union may over-fetch if every triggering term is absent.
+    // A hit in one field needs lengths from all fields. A field-only
+    // request includes sparse presence even when the field omits norms.
     for (auto field : fields) reads.field(planning, field, FIELD_NORMS);
   }
   for (const auto& term : terms) reads.term(planning, fields[term.field], term.text, TERM_STATS | TERM_DOCS);

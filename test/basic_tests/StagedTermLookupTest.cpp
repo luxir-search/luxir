@@ -904,6 +904,42 @@ TEST_P(StagedTermLookupTest, CombinedFieldBindsLengthsWithoutAMatchingTermInThat
   EXPECT_EQ(before, counts->sourceReads());
 }
 
+TEST_P(StagedTermLookupTest, CombinedFieldPlansPresenceWhenLengthNormsAreOmitted) {
+  CollectionHelper collection;
+  SchemaBuilder schema;
+  auto& other = schema.field("other");
+  other.type = api::FieldDef::FieldClass::TEXT;
+  other.norms = false;
+  schema.set(collection.collection());
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha", "other", "longer length"),
+                                   flatdoc("id", "b", "body_w", "alpha")}, UpdateMessage::COMMIT).success);
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  TestReadScope reads;
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  std::string_view fields[] = {"body_w", "other"};
+  float weights[] = {1, 1};
+  CombinedFieldQuery::Term terms[] = {{0, "alpha"}};
+  CombinedFieldQuery query(fields, weights, terms);
+  query.validateLogical(context.planningContext());
+  auto* weight = context.createRootWeight(query, Query::NEED_SCORES);
+  auto& segment = index.reader.segments()[0];
+  auto& postings = segment.postingsReader();
+  auto* field = postings.fieldInfo("other");
+  ASSERT_FALSE(field->norms());
+  ASSERT_TRUE(field->docsBitmap());
+  EXPECT_TRUE(asked(*counts, postings.core(), field->docsBitmap()));
+  auto before = counts->sourceReads();
+  auto* scorer = weight->createScorer(pool, segment);
+  ASSERT_NE(nullptr, scorer);
+  ASSERT_EQ(0, scorer->next());
+  float present = scorer->score();
+  ASSERT_EQ(1, scorer->next());
+  EXPECT_GT(scorer->score(), present);
+  EXPECT_EQ(before, counts->sourceReads());
+}
+
 TEST_P(StagedTermLookupTest, ScoreSuppressingWrappersDoNotReadNorms) {
   CollectionHelper collection;
   ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha beta", "other_w", "length length"),

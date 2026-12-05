@@ -1130,8 +1130,8 @@ public:
     return pool.make<BooleanQuery>(none, clauses, none, none, k);
   }
 
-  // Fields with the same expanded analyzer definition, long-term policy and
-  // norms setting share one analysis pass and one BM25F query per term. Group
+  // Fields with the same expanded analyzer definition and long-term policy
+  // share one analysis pass and one BM25F query per term. Group
   // order follows physical field order, independent of request order and the
   // query text.
   Query* createMultiMatchCombined(std::span<const ResolvedWeightedField> resolved,
@@ -1155,7 +1155,7 @@ public:
           if (groups[group].target->fieldType->type() != FieldType::TEXT) continue;
           auto* other = (TextFieldType*)groups[group].target->fieldType;
           if (type->analyzer_->sameDefinitionAs(*other->analyzer_)
-              && type->longTerms == other->longTerms && type->hasNorms() == other->hasNorms()) break;
+              && type->longTerms == other->longTerms) break;
         }
       }
       if (group == numGroups) groups[numGroups++] = {&target, {}, {}, 0};

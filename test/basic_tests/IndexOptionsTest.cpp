@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/query/CombinedFieldQuery.h"
 #include "luxir/query/StoredPhraseQuery.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/PosEnum.h"
@@ -311,6 +312,71 @@ TEST_F(IndexOptionsTest, segmentsWithoutNormsScoreAtAverageLength) {
   auto combined = scores(qb::multiMatch(mr, "disk", {{"msg", 2.0f}}));
   ASSERT_EQ(2u, combined.size());
   EXPECT_FLOAT_EQ(combined["a"], combined["b"]);
+}
+
+TEST_F(IndexOptionsTest, normsSettingChangesCombinedAndMembership) {
+  put(R"({"fields":{"t1":"text","b1":"text",
+                    "t2":"text","b2":{"type":"text","norms":false}}})");
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "both", "t1", "quick", "b1", "fox", "t2", "quick", "b2", "fox"),
+      flatdoc("id", "title", "t1", "quick", "t2", "quick"),
+  }, UpdateMessage::COMMIT).success);
+  google::protobuf::Arena arena;
+  ArenaResource mr{&arena};
+  for (auto text : {"quick fox", "quick"}) {
+    SCOPED_TRACE(text);
+    auto same = scores(qb::multiMatch(mr, text, {{"t1", 1.0f}, {"b1", 2.0f}},
+                                     api::MultiMatchQuery_::Mode::COMBINED, qb::MatchOp::AND));
+    auto mixed = scores(qb::multiMatch(mr, text, {{"t2", 1.0f}, {"b2", 2.0f}},
+                                      api::MultiMatchQuery_::Mode::COMBINED, qb::MatchOp::AND));
+    ASSERT_TRUE(same.contains("both"));
+    EXPECT_EQ(same, mixed);
+    EXPECT_EQ(std::string_view(text) == "quick", mixed.contains("title"));
+  }
+
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  std::string_view fields[] = {"t2", "b2"};
+  float weights[] = {1, 2};
+  CombinedFieldQuery::Term terms[] = {{0, "quick"}};
+  CombinedFieldQuery query(fields, weights, terms);
+  auto* weight = query.createWeight(context, Query::NEED_SCORES);
+  auto& segment = reader->segments()[0];
+  auto* scalar = weight->createScorer(pool, segment);
+  ASSERT_NE(nullptr, scalar);
+  std::array<int32_t, 2> docs{};
+  std::array<float, 2> expected{};
+  for (size_t i = 0; i < docs.size(); ++i) {
+    docs[i] = scalar->next();
+    ASSERT_NE(PostingsReader::END, docs[i]);
+    expected[i] = scalar->score();
+  }
+  EXPECT_NE(expected[0], expected[1]);
+
+  auto* batch = weight->createScorer(pool, segment);
+  std::array<int32_t, 2> batchDocs{};
+  std::array<float, 2> batchScores{};
+  ASSERT_EQ(2, batch->fillScoreBlock(batchDocs.data(), batchScores.data(), 2, PostingsReader::END));
+  EXPECT_EQ(docs, batchDocs);
+  EXPECT_EQ(expected, batchScores);
+
+  auto* filtered = weight->createScorer(pool, segment);
+  std::array<float, 2> filteredScores{};
+  ASSERT_EQ(2, filtered->applyToCandidates(docs.data(), filteredScores.data(), 2, true));
+  EXPECT_EQ(expected, filteredScores);
+
+  for (size_t i = 0; i < docs.size(); i++) {
+    RAMBitDocSet filter(segment.maxDoc());
+    filter.mutableBits().set(docs[i]);
+    DocSetProbe accepted(&filter);
+    auto* window = weight->createScorer(pool, segment);
+    ASSERT_EQ(1, window->fillAcceptedScoreBlock(batchDocs.data(), batchScores.data(), 2,
+                                               PostingsReader::END, accepted));
+    EXPECT_EQ(docs[i], batchDocs[0]);
+    EXPECT_EQ(expected[i], batchScores[0]);
+  }
 }
 
 TEST_F(IndexOptionsTest, freqsScoresLikePositions) {
