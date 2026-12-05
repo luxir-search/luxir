@@ -908,7 +908,7 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
       fresh->stats.sumTotalTermFreq += header.indexedTotals.sumTotalTermFreq;
       fresh->segFlags |= header.segFlags;
       fresh->normFreeText |= FieldType::storage(header.type) == FieldType::Storage::TEXT
-          && (header.flags & FieldType::INDEX_DOCS) && !FieldType::hasNorms(header.type, header.flags);
+          && (header.flags & FieldType::INDEX_DOCS) && !header.parts.has(FieldPart::NORMS);
     }
     if (entry->totals.compare_exchange_strong(totals, fresh.get(),
                                                std::memory_order_release,

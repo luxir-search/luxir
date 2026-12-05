@@ -53,8 +53,8 @@ protected:
         writer.endTerm(term);
       }
       field.setPostings(writer.endField());
-      writeFieldPresence(postings, field, std::views::iota(0, sizes.back())
-          | std::views::transform([docStep](int32_t doc) { return doc * docStep; }));
+      writeTextFieldPresence(postings, field, std::views::iota(0, sizes.back())
+          | std::views::transform([docStep](int32_t doc) { return doc * docStep; }), norms);
     }
     writeUnversionedRuns(postings);
     postings.finish();
@@ -398,7 +398,7 @@ TEST_F(PostingsGroupTableTest, tfDeltaIsBoundedPerBlock) {
     for (int32_t doc = 0; doc < count; doc++) writer.addDoc(doc, tf);
     writer.endTerm(term);
     field.setPostings(writer.endField());
-    writeFieldPresence(postings, field, std::views::iota(0, count));
+    writeTextFieldPresence(postings, field, std::views::iota(0, count), norms);
   }
   writeUnversionedRuns(postings);
   postings.finish();

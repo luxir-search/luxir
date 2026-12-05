@@ -11,6 +11,7 @@
 #include <tuple>
 #include "LuxirTest.h"
 #include "luxir/index/IndexWriter.h"
+#include "luxir/index/NormsWriter.h"
 #include "luxir/index/VectorIndexBuilder.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/QueryPrep.h"
@@ -28,7 +29,7 @@ inline void writeUnversionedRuns(PostingsWriter& writer) {
 inline PostingsWriter::IndexFieldInfo& addTextField(PostingsWriter& writer, std::string_view name) {
   auto& field = writer.addField(SpaceOrdinal::ROOT, name);
   field.header.type = FieldType::TEXT;
-  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS;
   return field;
 }
 
@@ -43,6 +44,26 @@ inline void writeFieldPresence(PostingsWriter& writer, PostingsWriter::IndexFiel
   writeFieldPresence(writer, field, std::span(docs.begin(), docs.size()));
 }
 
+
+// Low-level postings fixtures can supply the same norm bytes to the
+// impact writer and the field record. An empty span uses constant zero norms.
+template <class Docs>
+void writeTextFieldPresence(PostingsWriter& writer, PostingsWriter::IndexFieldInfo& field,
+                            const Docs& docs, std::span<const uint8_t> flatNorms = {}) {
+  if (!FieldType::hasNorms(field.header.type, field.header.flags)) {
+    writeFieldPresence(writer, field, docs);
+    return;
+  }
+  Stream values;
+  DocStream rows(writer.pool);
+  for (int32_t doc : docs) {
+    rows.addDoc(writer.pool, doc);
+    values.writeByte(writer.pool, flatNorms.empty() ? 0 : flatNorms[(size_t)doc]);
+  }
+  auto prepared = NormsWriter::prepare(writer.pool, writer, field.space, values, rows, (int32_t)docs.size());
+  field.setPresence(prepared.presence);
+  if (auto part = NormsWriter::writeValues(writer.pool, writer, prepared, rows)) field.setNorms(*part);
+}
 
 template <class... Values>
 class SearchOverridesGuard {

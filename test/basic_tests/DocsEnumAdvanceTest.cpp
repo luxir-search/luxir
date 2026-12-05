@@ -186,7 +186,7 @@ protected:
       }
       writer.endTerm(tref);
       finfo.setPostings(writer.endField());
-      luxir::test::writeFieldPresence(postingsWriter, finfo, std::views::iota(0, (int32_t)tfs.size()));
+      luxir::test::writeTextFieldPresence(postingsWriter, finfo, std::views::iota(0, (int32_t)tfs.size()), norms);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
@@ -401,7 +401,7 @@ protected:
       for (const auto& model : models) {
         for (const auto& posting : model.postings) docs.insert(posting.docid);
       }
-      luxir::test::writeFieldPresence(postingsWriter, finfo, docs);
+      luxir::test::writeTextFieldPresence(postingsWriter, finfo, docs, norms);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
@@ -464,7 +464,7 @@ protected:
       TextWriter writer(postingsWriter);
       auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
       finfo.header.type = FieldType::TEXT;
-      finfo.header.flags = FieldType::INDEX_DOCS_FREQS;
+      finfo.header.flags = FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS;
       writer.startField(finfo.space, finfo);
 
       TermRef tref(pool, term.data(), (uint32_t) term.size());
