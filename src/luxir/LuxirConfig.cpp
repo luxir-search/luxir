@@ -370,6 +370,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::PositiveNumber)
       ->default_str("64MB");
+  app.add_option("--knn.list-round-bytes", knn.list_round_bytes,
+                 "An IVF kNN round on cached storage reads the inverted lists it scans in rounds "
+                 "of at most this many bytes")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("64MB");
 }
 
 void LuxirConfig::resolveRamBudgets() {
@@ -445,6 +451,7 @@ void LuxirConfig::apply() const {
   spdlog::set_level(level);
   setKnnScanWindows(knn.scan_window_bytes, knn.scan_ahead_bytes);
   setKnnRescoreRoundBytes(knn.rescore_round_bytes);
+  setKnnListRoundBytes(knn.list_round_bytes);
 }
 
 } // namespace luxir

@@ -246,6 +246,13 @@ public:
     // that much, each released before the next, which bounds what it pins.
     // Set from knn.rescore-round-bytes; it does not change results.
     int64_t rescoreRoundBytes = 64 << 20;
+    // An IVF round on cached overlays reads the lists it scans, of every
+    // segment, in one round. A round whose lists cover more than
+    // listRoundBytes (counted in LIST_ROUND_CHUNK chunks, at least one scan
+    // unit) reads them in consecutive rounds of at most that much, each
+    // released once its lists are scanned. Set from knn.list-round-bytes; it
+    // does not change results.
+    int64_t listRoundBytes = 64 << 20;
   };
   static Tuning tuning;
   static constexpr double FLAT_RANGE_POINT_DENSITY = 1.0 / 128.0;
@@ -344,6 +351,12 @@ public:
   static inline int64_t rescoreAdviceRows = 64;
   // Rounds the terminal rescore submitted on cached columns.
   static inline std::atomic<int64_t> rescoreRoundsForTests{0};
+  // Cached overlays: listRoundBytes is counted in chunks of this size (the
+  // cache's default chunk). Rounds of list reads submitted, and the most
+  // chunks of lists one engine held at once.
+  static constexpr uint64_t LIST_ROUND_CHUNK = 64 << 10;
+  static inline std::atomic<int64_t> listRoundsForTests{0};
+  static inline std::atomic<uint64_t> listRoundPeakChunksForTests{0};
 
   // Cover the vectors whose estimate error can swap them with the k-th
   // neighbor; that band holds sublinearly more vectors as k grows. Constants
@@ -1316,6 +1329,18 @@ public:
       // RaBitQ query quantization is a search-time knob: the current
       // schema's value applies to every overlay.
       int32_t rabitqQueryBits = query.getFieldType().ann().rabitqQueryBits;
+      // Every overlay the plan scans loads together: on cached images, one
+      // read round over all of them (header, list sizes and footer each).
+      {
+        std::vector<const VectorAuxReader*> overlays;
+        for (size_t i = 0; i < numSegs; i++) {
+          const auto& input = planSegments[i];
+          if (plan.ivf[i] && input.vectors > 0 && input.liveVectors != 0 && input.eligibleDocs != 0) {
+            overlays.push_back(vauxPerSeg[i]);
+          }
+        }
+        VectorAuxReader::load(overlays);
+      }
       for (size_t i = 0; i < numSegs; i++) {
         auto& input = planSegments[i];
         int64_t segCount = input.vectors;
@@ -1389,7 +1414,7 @@ public:
             .ivfEngine = std::make_unique<SegmentIvfScanner<Groups, Owned>>(
                 *ivf, (int32_t)i, v2dPerSeg[i], input.unfiltered ? nullptr : domain, rankLivePerSeg[i],
                 metric, query.groups, PreparedQuery{indexQuery, (uint8_t)rabitqQueryBits},
-                vaux->getLists(), vaux->getAmplitudes(), interval ? &intervals : nullptr),
+                *vaux, interval ? &intervals : nullptr),
           });
         } else {
           slots.push_back({
@@ -2035,7 +2060,8 @@ public:
     // task-local, while the bounded cut spans every chunk and segment.
     template <bool Groups, bool Owned> class SegmentIvfScanner {
       const CollapsePlan* groupPlan;
-      RaBitQAmplitudes amplitudes;
+      // The overlay, which validates a list's amplitudes on its first scan.
+      const VectorAuxReader& overlay;
       KnnIntervalCollector<Groups>* intervals;
 
       // Before folding a filtered domain, resolve each list rank to its doc.
@@ -2062,9 +2088,11 @@ public:
 
       faiss::IndexIVF& ivf;
       faiss::IndexIVFRaBitQ* rabitq;
-      // The overlay's file-backed lists (VectorAuxReader::getLists); ids are
-      // read as uint32 through ids32(), never through the widening get_ids().
-      const MmapInvertedLists& lists;
+      // The overlay's file-backed lists (VectorAuxReader::getLists). A direct
+      // image's lists are read in place; a cached image's from the bytes the
+      // engine's round pinned. Ids are read as uint32, never through the
+      // widening get_ids().
+      const OverlayInvertedLists& lists;
       int32_t segOrd;
       const Binding<Owned>& v2d;
       // LiveDocs caches this view per field and delete generation. The list
@@ -2228,10 +2256,9 @@ public:
                         const Binding<Owned>& v2d, DocSet* restrictedDomain,
                         std::shared_ptr<const RankLiveBitmap> rankLive, int32_t metric,
                         const CollapsePlan* groupPlan, PreparedQuery preparedQuery,
-                        const MmapInvertedLists& lists, RaBitQAmplitudes amplitudes,
-                        KnnIntervalCollector<Groups>* intervals)
-          : groupPlan(groupPlan), amplitudes(amplitudes), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
-            lists(lists), segOrd(segOrd), v2d(v2d), rankLive(std::move(rankLive)), restrictedDomain(restrictedDomain),
+                        const VectorAuxReader& overlay, KnnIntervalCollector<Groups>* intervals)
+          : groupPlan(groupPlan), overlay(overlay), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
+            lists(overlay.getLists()), segOrd(segOrd), v2d(v2d), rankLive(std::move(rankLive)), restrictedDomain(restrictedDomain),
             metric(metric), preparedQuery(preparedQuery) {
         assert(preparedQuery.query != nullptr);
         assert(ivf.invlists == &lists);
@@ -2240,6 +2267,11 @@ public:
       bool usesIntervals() const { return intervals != nullptr; }
       int32_t getNList() const noexcept { return (int32_t)ivf.nlist; }
       int64_t physicalListSize(faiss::idx_t id) const { return (int64_t)lists.list_size((size_t)id); }
+      const OverlayInvertedLists& overlayLists() const noexcept { return lists; }
+      /// The lists are on a cached image: the engine reads a round's lists.
+      bool cachedLists() const noexcept { return !lists.direct(); }
+      /// Live list sizes read the lists' ids (under deletes).
+      bool readsLiveSizes() const noexcept { return rankLive != nullptr; }
 
       void coarseRun(int32_t dims,
                      std::vector<faiss::idx_t>& listIds,
@@ -2259,26 +2291,38 @@ public:
       /// (full selection always sums to ~N).  Under deletes this reads the
       /// cached rank-space liveness bitmap per id (no rank -> doc resolve);
       /// liveness only (not the query domain), matching the live-N
-      /// denominator.
-      int64_t liveListSize(faiss::idx_t listId, VectorSearchWork& work) const {
+      /// denominator. On a cached image `bytes` is the list's pinned bytes;
+      /// without them the list is read on its own (a blocking read, which the
+      /// engine's projection avoids).
+      int64_t liveListSize(faiss::idx_t listId, VectorSearchWork& work, const char* bytes) const {
         if (listId < 0 || (size_t)listId >= ivf.nlist) return 0;
-        auto listIds = lists.ids32((size_t)listId);
-        if (listIds.empty()) return 0;
-        if (!rankLive) return (int64_t)listIds.size();
+        size_t size = lists.list_size((size_t)listId);
+        if (size == 0) return 0;
+        if (!rankLive) return (int64_t)size;
 
-        work.allocatorEntries += (int64_t)listIds.size();
-        const uint8_t* bits = rankLive->bits;
-        int64_t liveSize = 0;
-        for (uint32_t r : listIds) liveSize += (bits[r >> 3] >> (r & 7)) & 1;
-        return liveSize;
+        work.allocatorEntries += (int64_t)size;
+        auto count = [bits = rankLive->bits](const OverlayInvertedLists::List& list) {
+          int64_t liveSize = 0;
+          for (size_t i = 0; i < list.count; i++) {
+            uint32_t r = list.ids[i];
+            liveSize += (bits[r >> 3] >> (r & 7)) & 1;
+          }
+          return liveSize;
+        };
+        if (lists.direct()) return count(lists.list((size_t)listId, lists.directBytes((size_t)listId)));
+        if (bytes) return count(lists.list((size_t)listId, bytes));
+        return lists.withList((size_t)listId, count);
       }
 
+      /// Scans lists listIds. On a cached image, listBytes holds each list's
+      /// pinned bytes by list id; a direct image's are read in place.
       VectorSearchWork searchSelectedLists(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
                                std::span<const float> centroidDists,
+                               std::span<const char* const> listBytes,
                                int64_t rangeLiveVectors, BoundedScanCut<Groups, Owned>& cut) const {
-        if (intervals) return scanLists<true>(request, listIds, centroidDists, rangeLiveVectors, cut);
-        return scanLists<false>(request, listIds, centroidDists, rangeLiveVectors, cut);
+        if (intervals) return scanLists<true>(request, listIds, centroidDists, listBytes, rangeLiveVectors, cut);
+        return scanLists<false>(request, listIds, centroidDists, listBytes, rangeLiveVectors, cut);
       }
 
     private:
@@ -2286,11 +2330,12 @@ public:
       VectorSearchWork scanLists(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
                                std::span<const float> centroidDists,
+                               std::span<const char* const> listBytes,
                                int64_t rangeLiveVectors, BoundedScanCut<Groups, Owned>& cut) const {
         assert(request.query != nullptr && request.dims == ivf.d);
         RoundSelector selector(*this, request);
         auto scan = [&](auto probe) {
-          return scanListsWithProbe<Interval>(request, listIds, centroidDists, rangeLiveVectors, cut, selector, probe);
+          return scanListsWithProbe<Interval>(request, listIds, centroidDists, listBytes, rangeLiveVectors, cut, selector, probe);
         };
         return selector.withProbe(ivf.ntotal, scan);
       }
@@ -2299,6 +2344,7 @@ public:
       LUXIR_NOINLINE VectorSearchWork scanListsWithProbe(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
                                std::span<const float> centroidDists,
+                               std::span<const char* const> listBytes,
                                int64_t rangeLiveVectors, BoundedScanCut<Groups, Owned>& cut,
                                const RoundSelector& selector, Probe probe) const {
         auto handler = [&]() {
@@ -2346,10 +2392,14 @@ public:
         for (size_t list = 0; list < listIds.size(); list++) {
           auto id = listIds[list];
           if (id < 0) continue;
-          auto listRows = lists.ids32((size_t)id);
-          const uint32_t* ids = listRows.data();
-          const uint8_t* codes = lists.get_codes((size_t)id);
-          size_t count = listRows.size();
+          // An empty list scores nothing; a cached image did not read it.
+          if (lists.list_size((size_t)id) == 0) continue;
+          const char* bytes = lists.direct() ? lists.directBytes((size_t)id) : listBytes[(size_t)id];
+          assert(bytes != nullptr);
+          auto listView = lists.list((size_t)id, bytes);
+          const uint32_t* ids = listView.ids;
+          const uint8_t* codes = listView.codes;
+          size_t count = listView.count;
           visited += (int64_t)count;
           rowIds = ids;
           std::unique_ptr<faiss::FlatCodesDistanceComputer> distanceComputer;
@@ -2369,7 +2419,7 @@ public:
               gError = dc->g_error;
             }
           } else pqScanner->set_list(id, centroidDists[list]);
-          if constexpr (Interval) listAmplitudes = amplitudes.list((size_t)id).data();
+          if constexpr (Interval) listAmplitudes = overlay.amplitudes((size_t)id, listView);
           double gateScale = (double)gError * (RABITQ_GATE_EPSILON / 1.9f);
           selectionScale = (double)gError * RABITQ_SELECTION_EPSILON;
 
@@ -2995,6 +3045,18 @@ public:
       std::vector<size_t> scannedListCount;
       bool coarseReady = false;
       bool coarseScanned = false;
+      // Overlays on cached images. A round reads the lists it scans (and,
+      // under deletes, the lists whose live size the allocation needs) in one
+      // ReadRound, coalescing adjacent lists, on an operation scope of its own.
+      // heldBytes[slot][list] is a pinned list's first byte, else null; the
+      // pins are released when the round's scan joins (release()). Slots on
+      // direct images read in place and take no part.
+      std::vector<std::vector<const char*>> heldBytes;
+      std::vector<std::pair<size_t, faiss::idx_t>> heldLists;
+      std::vector<std::unique_ptr<OperationReadScope>> heldScopes;
+      uint64_t heldChunks = 0;  // LIST_ROUND_CHUNK chunks pinned, slack included
+      bool anyCached = false;
+      bool cachedLiveSizes = false;  // a cached slot's live sizes read its ids
 
       CoarseHead makeHead(int32_t slotOrd, const Allocation& state) const {
         const auto& run = runs[(size_t)slotOrd];
@@ -3036,8 +3098,11 @@ public:
 
       int64_t liveSize(size_t slot, size_t cursor) {
         auto& size = runs[slot].liveSizes[cursor];
-        if (size < 0) size = slots[slot].ivfEngine->liveListSize(runs[slot].listIds[cursor],
-            workBySeg[(size_t)slots[slot].segOrd]);
+        if (size < 0) {
+          faiss::idx_t list = runs[slot].listIds[cursor];
+          const char* bytes = heldBytes[slot].empty() || list < 0 ? nullptr : heldBytes[slot][(size_t)list];
+          size = slots[slot].ivfEngine->liveListSize(list, workBySeg[(size_t)slots[slot].segOrd], bytes);
+        }
         return size;
       }
 
@@ -3047,6 +3112,12 @@ public:
       // dispatch visit those physical ids again. Their work is charged now.
       template <typename Append>
       void allocate(Allocation& state, const VectorSearchRequest& request, Append&& append) {
+        allocate(state, request, [&](size_t slot, size_t cursor) { return liveSize(slot, cursor); },
+                 std::forward<Append>(append));
+      }
+
+      template <typename Size, typename Append>
+      void allocate(Allocation& state, const VectorSearchRequest& request, Size&& sizeOf, Append&& append) {
         if (request.round != VectorSearchRound::BREADTH || state.heapSize <= 0) return;
         bool advance = coarseScanned;
         if (!advance && state.cost + 1.0e-15 >= request.scanFraction) return;
@@ -3055,7 +3126,7 @@ public:
           advance = false;
           int32_t slot = pq.indexOfTop();
           size_t cursor = state.cursors[(size_t)slot];
-          int64_t live = liveSize((size_t)slot, cursor);
+          int64_t live = sizeOf((size_t)slot, cursor);
           append((size_t)slot, cursor, live);
           if (ivfLiveTotal > 0) state.cost += (double)live / ivfLiveTotal;
           auto& pos = state.cursors[(size_t)slot];
@@ -3068,8 +3139,175 @@ public:
         state.heapSize = (int32_t)pq.size();
       }
 
+      static uint64_t chunksOf(const ReadRange& range) {
+        const auto& extent = range.extent();
+        uint64_t from = extent.offset() / LIST_ROUND_CHUNK;
+        uint64_t to = (extent.offset() + extent.protectedLength() - 1) / LIST_ROUND_CHUNK + 1;
+        return to - from;
+      }
+      uint64_t listRoundChunks() const {
+        return std::max<uint64_t>(1, (uint64_t)std::max<int64_t>(tuning.listRoundBytes, 0) / LIST_ROUND_CHUNK);
+      }
+      // The lists of `sorted` (ascending ids of one slot) that are neither
+      // held nor empty, as runs of lists contiguous in the file: f(first,
+      // last). Lists between two of a run are empty.
+      template <class F>
+      void forUnheldRuns(size_t slot, std::span<const faiss::idx_t> sorted, F&& f) const {
+        const auto& lists = slots[slot].ivfEngine->overlayLists();
+        const auto& held = heldBytes[slot];
+        auto wanted = [&](size_t list) { return held[list] == nullptr && lists.list_size(list) != 0; };
+        for (size_t i = 0; i < sorted.size();) {
+          size_t first = (size_t)sorted[i++];
+          if (!wanted(first)) continue;
+          size_t last = first + 1;
+          for (; i < sorted.size(); i++) {
+            size_t next = (size_t)sorted[i];
+            if (!wanted(next)) continue;
+            if (lists.bytesOf(last, next) != 0) break;
+            last = next + 1;
+          }
+          f(first, last);
+        }
+      }
+
+      // Reads the lists `wanted` (slot, list id) of cached slots that are not
+      // held yet in one ReadRound, and holds them until release(). Adjacent
+      // lists of a slot are one range. Rethrows the first failed read; the
+      // lists it read are then released with it.
+      void readLists(std::vector<std::pair<size_t, faiss::idx_t>>& wanted) {
+        std::sort(wanted.begin(), wanted.end());
+        wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+        struct Run { size_t slot, first, last; };
+        std::vector<Run> runs;
+        std::vector<faiss::idx_t> ids;
+        for (size_t b = 0; b < wanted.size();) {
+          size_t slot = wanted[b].first, e = b;
+          ids.clear();
+          while (e < wanted.size() && wanted[e].first == slot) {
+            if (wanted[e].second >= 0) ids.push_back(wanted[e].second);
+            e++;
+          }
+          if (slots[slot].ivfEngine && slots[slot].ivfEngine->cachedLists()) {
+            forUnheldRuns(slot, ids, [&](size_t first, size_t last) { runs.push_back({slot, first, last}); });
+          }
+          b = e;
+        }
+        if (runs.empty()) return;
+        auto scope = std::make_unique<OperationReadScope>();
+        std::vector<const char*> views(runs.size());
+        {
+          ReadRound round(scope->scope);
+          std::vector<size_t> slotsOf;
+          slotsOf.reserve(runs.size());
+          for (const auto& run : runs) {
+            slotsOf.push_back(round.require(slots[run.slot].ivfEngine->overlayLists().range(run.first, run.last)));
+          }
+          round.submit();
+          round.wait();
+          for (size_t i = 0; i < runs.size(); i++) {
+            if (!round.ok(slotsOf[i])) std::rethrow_exception(round.error(slotsOf[i]));
+            views[i] = round.view(slotsOf[i]).data();
+          }
+          round.adopt();
+          listRoundsForTests.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (size_t i = 0; i < runs.size(); i++) {
+          const auto& run = runs[i];
+          const auto& lists = slots[run.slot].ivfEngine->overlayLists();
+          heldChunks += chunksOf(lists.range(run.first, run.last));
+          for (size_t list = run.first; list < run.last; list++) {
+            heldBytes[run.slot][list] = views[i] + lists.bytesOf(run.first, list);
+            heldLists.emplace_back(run.slot, (faiss::idx_t)list);
+          }
+        }
+        heldScopes.push_back(std::move(scope));
+        uint64_t peak = listRoundPeakChunksForTests.load(std::memory_order_relaxed);
+        while (heldChunks > peak && !listRoundPeakChunksForTests.compare_exchange_weak(peak, heldChunks, std::memory_order_relaxed)) {}
+      }
+
+      // Releases every held list.
+      void release() noexcept {
+        for (auto [slot, list] : heldLists) heldBytes[slot][(size_t)list] = nullptr;
+        heldLists.clear();
+        heldScopes.clear();
+        heldChunks = 0;
+      }
+
+      // Under deletes the allocator prices a cached slot's list by its live
+      // ids, which would read lists one at a time. Instead, project the
+      // allocation with physical sizes standing in for unknown live sizes.
+      // They are never smaller, so the projection is a prefix of the real
+      // allocation (the order is by centroid score alone). Read every cached
+      // list of the projection and the next head in one round, count the live
+      // ids of those of unknown size, and repeat until the projection needs no
+      // unknown size; each pass learns at least one size, so this ends. A pass
+      // after the first reads only the lists the projection grew by. The
+      // allocation (and nextFraction()) then read nothing, and the round's
+      // scan finds its lists held unless holding them would pass the round's
+      // cap, in which case they are released and read again with the scan.
+      void resolveLiveSizes(const Allocation& state, const VectorSearchRequest& request) {
+        if (!cachedLiveSizes || request.round != VectorSearchRound::BREADTH) return;
+        std::vector<std::pair<size_t, size_t>> unknown;
+        std::vector<std::pair<size_t, faiss::idx_t>> others, batch;
+        uint64_t cap = listRoundChunks();
+        auto chunksOfList = [&](size_t slot, faiss::idx_t list) {
+          return chunksOf(slots[slot].ivfEngine->overlayLists().range((size_t)list, (size_t)list + 1));
+        };
+        for (;;) {
+          unknown.clear();
+          others.clear();
+          auto sizeOf = [&](size_t slot, size_t cursor) {
+            const auto& ivf = *slots[slot].ivfEngine;
+            faiss::idx_t list = runs[slot].listIds[cursor];
+            bool held = ivf.cachedLists() && heldBytes[slot][(size_t)list] != nullptr;
+            int64_t live = runs[slot].liveSizes[cursor];
+            if (live < 0 && ivf.cachedLists() && ivf.readsLiveSizes() && !held) {
+              unknown.emplace_back(slot, cursor);
+              return ivf.physicalListSize(list);
+            }
+            if (ivf.cachedLists() && !held) others.emplace_back(slot, list);
+            return live >= 0 ? live : liveSize(slot, cursor);
+          };
+          Allocation projected = state;
+          allocate(projected, request, sizeOf, [](size_t, size_t, int64_t) {});
+          if (projected.heapSize > 0) {
+            IndexedPQ<CoarseHead, CoarseHeadLess, int32_t> pq(projected.heads, projected.heapIndexes, projected.heapSize);
+            size_t slot = (size_t)pq.indexOfTop();
+            sizeOf(slot, projected.cursors[slot]);
+          }
+          if (unknown.empty()) return;
+          // The lists of unknown size in batches within the round's cap (at
+          // least one list each); the last batch also takes the projection's
+          // other lists while they fit, so the scan finds them held.
+          for (size_t next = 0; next < unknown.size();) {
+            batch.clear();
+            size_t first = next;
+            uint64_t chunks = heldChunks;
+            for (; next < unknown.size(); next++) {
+              auto [slot, cursor] = unknown[next];
+              uint64_t added = chunksOfList(slot, runs[slot].listIds[cursor]);
+              if (next > first && chunks + added > cap) break;
+              batch.emplace_back(slot, runs[slot].listIds[cursor]);
+              chunks += added;
+            }
+            if (next == unknown.size()) {
+              for (auto [slot, list] : others) {
+                uint64_t added = chunksOfList(slot, list);
+                if (chunks + added > cap) continue;
+                batch.emplace_back(slot, list);
+                chunks += added;
+              }
+            }
+            readLists(batch);
+            for (size_t i = first; i < next; i++) liveSize(unknown[i].first, unknown[i].second);
+            if (heldChunks > cap) release();
+          }
+        }
+      }
+
       void allocateToBudget(const VectorSearchRequest& request) {
         ensureCoarseReady(request);
+        resolveLiveSizes(allocation, request);
         allocate(allocation, request, [&](size_t slot, size_t cursor, int64_t live) {
           selectedListIds[slot].push_back(runs[slot].listIds[cursor]);
           selectedCentroidDists[slot].push_back(runs[slot].centroidDists[cursor]);
@@ -3115,7 +3353,28 @@ public:
             unit.listEnd - unit.listBegin),
           std::span<const float>(
             selectedCentroidDists[(size_t)unit.slotOrd].data() + unit.listBegin,
-            unit.listEnd - unit.listBegin), unit.live, cut);
+            unit.listEnd - unit.listBegin),
+          heldBytes[(size_t)unit.slotOrd], unit.live, cut);
+      }
+
+      // The unit's lists that a cached slot reads, and the chunks they span
+      // (adjacent lists counted once).
+      uint64_t unitLists(const ScanUnit& unit, std::vector<std::pair<size_t, faiss::idx_t>>& wanted,
+                         std::vector<faiss::idx_t>& sorted) const {
+        size_t slot = (size_t)unit.slotOrd;
+        const auto* ivf = slots[slot].ivfEngine.get();
+        if (ivf == nullptr || !ivf->cachedLists() || unit.listBegin == unit.listEnd) return 0;
+        const auto& selected = selectedListIds[slot];
+        sorted.assign(selected.begin() + (ptrdiff_t)unit.listBegin, selected.begin() + (ptrdiff_t)unit.listEnd);
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        std::erase_if(sorted, [](faiss::idx_t list) { return list < 0; });
+        uint64_t chunks = 0;
+        forUnheldRuns(slot, sorted, [&](size_t first, size_t last) {
+          chunks += chunksOf(ivf->overlayLists().range(first, last));
+          for (size_t list = first; list < last; list++) wanted.emplace_back(slot, (faiss::idx_t)list);
+        });
+        return chunks;
       }
 
     public:
@@ -3123,9 +3382,18 @@ public:
                             int64_t ivfLiveTotal, int64_t kDocs, int32_t metric,
                             FanoutScope* fanout, const CollapsePlan* groupPlan,
                             std::span<const Binding<Owned>> groupV2d, KnnIntervalCollector<Groups>& intervals,
-                            std::span<VectorSearchWork> workBySeg) noexcept
+                            std::span<VectorSearchWork> workBySeg)
         : intervals(intervals), groupPlan(groupPlan), groupV2d(groupV2d), slots(std::move(slots)),
-          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout) {}
+          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout) {
+        heldBytes.resize(this->slots.size());
+        for (size_t i = 0; i < this->slots.size(); i++) {
+          const auto* ivf = this->slots[i].ivfEngine.get();
+          if (ivf == nullptr || !ivf->cachedLists()) continue;
+          heldBytes[i].assign((size_t)ivf->getNList(), nullptr);
+          anyCached = true;
+          cachedLiveSizes |= ivf->readsLiveSizes();
+        }
+      }
 
       double coveredFraction() const { return std::min(1.0, allocation.cost); }
       std::vector<size_t> listsProbedBySegment() const {
@@ -3160,6 +3428,8 @@ public:
           for (size_t i = 0; i < slots.size(); i++) if (slots[i].ivfEngine && !slots[i].ivfEngine->usesIntervals())
             for (auto list : selectedListIds[i]) add(i, list);
         } else {
+          // The lists this reads stay held for the round that follows.
+          resolveLiveSizes(allocation, request);
           Allocation projected = allocation;
           allocate(projected, request, [&](size_t slot, size_t cursor, int64_t) { add(slot, runs[slot].listIds[cursor]); });
         }
@@ -3192,6 +3462,9 @@ public:
         merged.boundedSelection = VectorSelection::COMPLETE;
         merged.breadthExhausted = true;
         if (request.candidates <= 0) return merged;
+        // Lists this round holds (read for live sizes, by preview() before it,
+        // or for its scan) are released when it returns or throws.
+        auto releaseHeld = scope_guard([&] { release(); });
 
         // Every allocated list is scanned before the host checks fill.
         allocateToBudget(request);
@@ -3244,11 +3517,38 @@ public:
           bool spawnTasks = fanout && fanout->publishesEvery() && units.size() > 1;
           if (spawnTasks) parallelScanRoundsForTests.fetch_add(1, std::memory_order_relaxed);
           std::vector<VectorSearchWork> work(units.size());
-          FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-          task_group_fanout(spawnTasks ? &runner : nullptr, units.size(), [&](size_t i) {
-            return [&, i]() { work[i] = scanUnit(units[i], request, cut); };
-          });
-          runner.join();
+          // Cached slots: the lists of units [u, e) are read in one round,
+          // at most listRoundBytes of them beyond those already held (at least
+          // one unit), and released once the units are scanned, before the
+          // next units' lists are read. Without cached slots this is one pass
+          // that reads nothing.
+          std::vector<std::pair<size_t, faiss::idx_t>> wanted;
+          std::vector<faiss::idx_t> sorted;
+          uint64_t cap = listRoundChunks();
+          for (size_t u = 0; u < units.size();) {
+            size_t e = units.size();
+            if (anyCached) {
+              wanted.clear();
+              uint64_t chunks = heldChunks;
+              for (e = u; e < units.size(); e++) {
+                size_t mark = wanted.size();
+                uint64_t added = unitLists(units[e], wanted, sorted);
+                if (e > u && chunks + added > cap) {
+                  wanted.resize(mark);
+                  break;
+                }
+                chunks += added;
+              }
+              readLists(wanted);
+            }
+            FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
+            task_group_fanout(spawnTasks && e - u > 1 ? &runner : nullptr, e - u, [&](size_t i) {
+              return [&, i = u + i]() { work[i] = scanUnit(units[i], request, cut); };
+            });
+            runner.join();
+            if (e < units.size()) release();
+            u = e;
+          }
           merged = cut.take();
           for (size_t i = 0; i < units.size(); i++) {
             if (i == 0 || units[i].slotOrd != units[i - 1].slotOrd) {
