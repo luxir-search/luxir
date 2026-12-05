@@ -1661,6 +1661,19 @@ public:
                                                  : consumerSegments.test((size_t)segment.ord);
     }
 
+    // The segments a weight built here may be asked about after construction:
+    // its entry membership, narrowed by the proof its cached root settles.
+    struct ConsumerSegments {
+      SegmentSet entry;
+      const SegmentMask* root = nullptr;
+
+      bool settled() const noexcept { return !root || root->proofFinal(); }
+      bool includes(size_t ord) const noexcept { return entry.test(ord) && (!root || root->test(ord)); }
+    };
+    ConsumerSegments consumers() const noexcept {
+      return {consumerSegments, rootReads ? &rootReads->mask : cachedMembership};
+    }
+
     MultiTermBudget& multiTermBudget() const noexcept {
       return *limits.multiTermBudget;
     }
