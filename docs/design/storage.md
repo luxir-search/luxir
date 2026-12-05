@@ -168,9 +168,13 @@ Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
 Each core pins only its validated catalog into a dedicated persistent scope;
 headers are released with the round. Lazy resources own separate persistent
-scopes: versions, ownership columns, stored names and metadata, dictionaries,
-dense live docs and vector overlays. Sparse live docs release their operation
-pins after decoding. Failed builders publish nothing, and published objects
+scopes: versions, ownership columns, stored names and metadata, dictionaries
+and dense live docs. Sparse live docs release their operation pins after
+decoding. Vector overlays pin nothing for their life on cached storage: a kNN
+query loads the FAISS headers and list sizes of all its overlays in one
+operation round released after decoding, and each IVF round reads the lists it
+scans, of every segment, in one operation round released when the scan joins
+(at most `knn.list-round-bytes` at a time). Failed builders publish nothing, and published objects
 never borrow the constructing request's pins.
 
 Allocation accounts charge cache data and bookkeeping through `StorageMemory`

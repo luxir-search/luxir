@@ -468,31 +468,65 @@ capped by available vectors, so scratch capacity scales with core count.
 The build subclasses serialize through FAISS's `dynamic_cast` dispatch as
 plain `IndexFlat` and `IndexIVFPQ`; readers need no build-specific types.
 
-## Memory-Mapped Index Layout
+## Overlay File Layout
 
-Index data stays memory-mapped at query time. The aux file holds a small FAISS
-header (index parameters, IVF centroids, and the PQ codebooks) followed by
-the inverted-list payloads (codes and vector ids) in Luxir's own layout; the
-reader decodes only the header into memory and serves list scans directly from
-the mmapped file. Residency of the bulk index data is therefore managed by the
-OS page cache, like the vector column itself, rather than forced into process
-RAM.
+The aux file holds a small FAISS header (index parameters, IVF centroids, and
+the PQ codebooks), the list sizes (int64 per list), then the inverted lists in
+Luxir's own layout, and a fixed footer. Each list is contiguous: its uint32
+vector ids, its codes (8-aligned), and for RaBitQ its amplitudes (8-aligned),
+padded to 8 bytes. A list's offset is the sum of the lengths of the lists
+before it, so there is no offset table. The overlay metadata records the FAISS
+header length, so the reader knows where the header, the sizes and the footer
+are before reading anything.
 
-RaBitQ overlays also store upward-rounded float32 error amplitudes after the
-codes in inverted-list order: sigma1 for 1-bit, sigmaB for multi-bit
-(4 bytes/vector for every width). The multi-bit gate reads sigma1 from the
-code's own f_error; the side amplitude is read only after that gate. PQ has
-no amplitude section.
+The reader decodes only the header into memory (`faiss::read_index` copies it
+onto the heap) and the list sizes; list scans read list bytes in place. On
+mapped or RAM files the whole file is a view and scans read it directly, so
+residency of the bulk index data is managed by the OS page cache, like the
+vector column itself. On cached storage (files read by range) the reader pins
+nothing for its life:
+
+- Opening an overlay reads nothing. The first kNN query that plans IVF on a
+  set of segments loads all of their unloaded overlays in one read round (each
+  overlay's header and sizes, and its footer), decodes them, and releases the
+  round. A failed load leaves the overlay unloaded and the next query retries.
+- Each breadth round reads the lists it selected, across all segments, in one
+  read round, with adjacent lists merged into one range. The pins belong to an
+  operation scope that is released when the round's scan joins. A DEPTH round
+  asks again; lists still in the cache cost no I/O.
+- Under deletes the allocator prices a list by its live ids. The engine first
+  projects the allocation with physical sizes standing in for live sizes it does
+  not know yet. Physical sizes are never smaller, so the projection is a prefix
+  of the real allocation. It reads the projected lists and the next head in one
+  round, counts live ids, and repeats until it needs no unknown size, so the
+  allocation, `nextFraction()` and the scan read nothing more. A projection
+  pass after the first reads only the lists it grew by. Results match the
+  mapped path exactly.
+- `knn.list-round-bytes` (default 64 MiB, counted in 64 KiB cache chunks)
+  caps what a round holds: larger rounds are split by scan unit into
+  consecutive reads, each released before the next.
+- FAISS's own list calls (tests, tools) copy a cached list through a blocking
+  pin, freed by `release_codes`.
+
+RaBitQ overlays also store upward-rounded float32 error amplitudes after each
+list's codes: sigma1 for 1-bit, sigmaB for multi-bit (4 bytes/vector for every
+width). The multi-bit gate reads sigma1 from the code's own f_error; the side
+amplitude is read only after that gate. PQ has no amplitude section.
 The builder computes these in the encoding row pipeline from the rotated
 original, assigned centroid and actual code. SigmaB is the residual
 reconstruction error norm divided by sqrt(max(1, D-1)), with a factor of two
 for squared L2. Sigma1 is computed from the sign reconstruction error before
 the fixed 1.9 confidence multiplier. These amplitudes support empirical
 confidence intervals; they are not deterministic error bounds. The reader
-exposes a mmap view, validates finite, non-negative amplitudes once at open and
-exposes per-list spans for sequential, unchecked scan loads. Metadata and footer
-version 4 validate the component count and file size;
-older formats fail on open and must be rebuilt.
+validates a list's amplitudes (finite, non-negative) on the list's first scan,
+which reads those bytes anyway, and marks the list in a per-overlay atomic
+bitset; scans then load them sequentially, unchecked. A corrupt amplitude fails
+only the queries whose scan reaches its list, as the segment's corruption.
+Metadata and footer version 5 validate the component count; the list sizes
+must sum to the vector count and the lists must end at the footer. A version
+mismatch in either fails the first use of the overlay the same way (the
+segment's corruption). Older formats do not load: the index format version is
+bumped, so indexes must be rebuilt.
 
 `VectorIndexBuilder::finishRaBitQCode` writes the sign-bit factors for every
 code: `dp_multiplier = ||r||^2 * sqrt(D) / sum(|r_i|)` (zero when the sum is
@@ -576,10 +610,11 @@ FAISS ids are segment-local vector value ranks, so the query path maps each
 returned value rank back through that segment's vector
 column metadata before liveDocs, filters, scoring, and multi-valued collapse.
 
-IndexReader opens and pins overlay files eagerly when it opens an index
-version, so cleanup can unlink old files without breaking existing readers.
-The FAISS index bytes are decoded lazily on first kNN use and then cached on
-the segment reader.
+IndexReader opens overlay files eagerly when it opens an index version, so
+cleanup can unlink old files without breaking existing readers. The FAISS
+header is decoded lazily on first kNN use, for all of the query's IVF segments
+together, and then cached on the segment reader; list bytes are read per round
+(see Overlay File Layout).
 
 Routing uses column and overlay metadata before loading FAISS or rank-liveness
 state. Filters covering every live row of a segment supply its canonical live
