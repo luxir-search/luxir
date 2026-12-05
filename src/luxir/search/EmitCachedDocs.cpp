@@ -24,7 +24,8 @@ template<class Output>
 static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord& info, FieldType& fieldType,
     std::span<RowIndex> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
     std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
-    const Output& output, RetrievalBatch& retrieval, const char* whole) {
+    const Output& output, RetrievalBatch& retrieval, RetrievalBatch::OrdinalSource& source) {
+  const char* whole = source.whole;
   auto pool = MemPool::threadLocalPoolGuard();
   RetrievalBatch::Dictionary dictionary(retrieval, pool.pool(), postings, info, rows.size());
   auto readMetadata = [&](field_parts::Slice metadata) {
@@ -59,6 +60,7 @@ static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord
       load.template operator()<&OrdColReader::ordAt>(ordinals);
     }
   }
+  source.releaseCover();
   retrieval.finish(dictionary);
 }
 
@@ -77,13 +79,13 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
     return;
   }
 
-  auto source = retrieval.ordinalSource(postings, *info);
+  auto source = retrieval.ordinalSource(postings, *info, rows.size());
   if (source.points) {
     retrieval::loadPointOrdinals(req, postings, *info, fieldType, rows, segDocs, single, multiple,
                                  present, mr, output, retrieval);
   } else {
     loadWholeOrdinals(postings, *info, fieldType, rows, segDocs, single, multiple,
-                      present, mr, output, retrieval, source.whole);
+                      present, mr, output, retrieval, source);
   }
 }
 

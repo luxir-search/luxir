@@ -150,11 +150,20 @@ public:
   void deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
                           std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
                           std::pmr::memory_resource& output, uint64_t flags);
-  struct OrdinalSource {
-    const char* whole = nullptr; // Values followed by records, protected by the request.
+  class OrdinalSource {
+    friend class RetrievalBatch;
+    std::optional<ReadScopeAccess::ItemRead> cover; // A one-slot recording loan through this run's decode.
+
+    void dropCover() noexcept;
+    OrdinalSource(RetrievalBatch& batch, PostingsReader& reader, const DecodedFieldRecord& field, size_t rows);
+
+  public:
+    const char* whole = nullptr; // Values followed by records, protected through decode.
     bool points = false;
+    ~OrdinalSource();
+    void releaseCover() noexcept { if (cover) dropCover(); }
   };
-  OrdinalSource ordinalSource(PostingsReader& reader, const DecodedFieldRecord& field);
+  OrdinalSource ordinalSource(PostingsReader& reader, const DecodedFieldRecord& field, size_t rows);
   struct OrdinalOutput {
     std::span<std::string_view> single;
     std::span<api::ArrStr> multiple;

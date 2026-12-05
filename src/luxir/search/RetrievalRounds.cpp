@@ -503,41 +503,97 @@ struct RetrievalBatch::OrdinalState {
 };
 
 RetrievalBatch::OrdinalSource RetrievalBatch::ordinalSource(PostingsReader& reader,
-                                                            const DecodedFieldRecord& field) try {
+                                                             const DecodedFieldRecord& field, size_t rows) {
+  return OrdinalSource(*this, reader, field, rows);
+}
+
+RetrievalBatch::OrdinalSource::OrdinalSource(RetrievalBatch& batch, PostingsReader& reader,
+                                             const DecodedFieldRecord& field, size_t rows) try {
   int32_t maxDoc = reader.maxDoc();
-  if (!OrdColReader::Points::supports(field, maxDoc)) return {};
-  if (req.hasReadPinLimit() || req.testForceOrdinalPoints) return {nullptr, true};
+  if (!OrdColReader::Points::supports(field, maxDoc)) return;
+  auto& req = batch.req;
+  points = true;
+  if (req.hasReadPinLimit() || req.testForceOrdinalPoints) return;
 
   const auto& column = *field.ordColumn();
   auto& core = reader.core();
   auto values = column.values();
   auto& file = *core.getFile(values.location.filenum());
   uint64_t records = column.mode == field_parts::OrdMode::PREDICTED ? OrdColumnFormat::metadataBytes(maxDoc) : 0;
-  if (!core.isCached(values)) return {core.slice({values.location, values.bytes + records}, PartKind::COLUMN).data()};
-  auto extent = ReadScopeAccess::extent(file, values.location.offset(), values.bytes + records);
+  if (!core.isCached(values)) {
+    whole = core.slice({values.location, values.bytes + records}, PartKind::COLUMN).data();
+    points = false;
+    return;
+  }
   ReadScopeAccess pins(req.readScope);
-  // Most columns have just one nonempty part. Both storage entry points check
-  // the typed parts before trying the resident pin.
-  if (!values.bytes || !records) {
-    auto kind = values.bytes ? PartKind::COLUMN : PartKind::COLUMN_INDEX;
-    if (auto view = ReadScopeAccess::tryPin(req.readScope, file, extent, kind)) {
-      observeOrdinalRead([&] { return ReadPart(file, extent.offset(), extent.length(), kind).whole(); });
-      return {view->data()};
+  auto& owner = pins.owner(file);
+  if (owner.headroom() || !values.bytes) {
+    auto extent = ReadScopeAccess::extent(file, values.location.offset(), values.bytes + records);
+    if (!values.bytes || !records) {
+      auto kind = values.bytes ? PartKind::COLUMN : PartKind::COLUMN_INDEX;
+      if (!extent.length()) {
+        points = false;
+        return;
+      }
+      ReadScopeAccess::check(file, extent, kind);
+      if (auto view = ReadScopeAccess::tryChecked(owner, file, extent, kind)) {
+        observeOrdinalRead([&] { return ReadPart(file, extent.offset(), extent.length(), kind).whole(); });
+        whole = view->data();
+        points = false;
+        return;
+      }
+      auto parts = std::array{SegmentCore::TypedSlice{{values.location, extent.length()}, kind}};
+      std::span<const SegmentCore::TypedSlice> checked(parts);
+      Signal::emit("ordinalCoverMiss", &file, &checked);
+    } else {
+      auto parts = std::array{SegmentCore::TypedSlice{values, PartKind::COLUMN},
+                              SegmentCore::TypedSlice{{values.end(), records}, PartKind::COLUMN_INDEX}};
+      std::array<ReadView, 2> views;
+      if (core.tryAdjacentSlices(pins, parts, views)) {
+        whole = views[0].data();
+        points = false;
+        return;
+      }
+      std::span<const SegmentCore::TypedSlice> checked(parts);
+      Signal::emit("ordinalCoverMiss", &file, &checked);
     }
-    auto parts = std::array{SegmentCore::TypedSlice{{values.location, extent.length()}, kind}};
-    std::span<const SegmentCore::TypedSlice> checked(parts);
-    Signal::emit("ordinalCoverMiss", &file, &checked);
-  } else {
+    return;
+  }
+
+  // A backend without native records uses the point reader's ordinary typed pins.
+  if (!owner.pinNodes()) return;
+  auto payload = core.part(values, PartKind::COLUMN).whole();
+  auto metadata = core.part({values.end(), records}, PartKind::COLUMN_INDEX).whole();
+  uint32_t chunkLimit = 2 * (uint32_t)std::min<size_t>(rows, 64);
+  cover.emplace(pins, payload, metadata, chunkLimit);
+  if (!*cover) {
+    cover.reset();
+    return;
+  }
+  if (auto views = cover->tryBindAdjacent(payload, metadata)) {
+    observeOrdinalRead([&] { return payload; });
+    if (records) observeOrdinalRead([&] { return metadata; });
+    whole = (*views)[0].data();
+    points = false;
+    return;
+  }
+  cover.reset();
+  if (Signal::observed()) [[unlikely]] {
     auto parts = std::array{SegmentCore::TypedSlice{values, PartKind::COLUMN},
                             SegmentCore::TypedSlice{{values.end(), records}, PartKind::COLUMN_INDEX}};
-    std::array<ReadView, 2> views;
-    if (core.tryAdjacentSlices(pins, parts, views)) return {views[0].data()};
     std::span<const SegmentCore::TypedSlice> checked(parts);
+    if (!records) checked = checked.first(1);
     Signal::emit("ordinalCoverMiss", &file, &checked);
   }
-  return {nullptr, true};
 } catch (...) {
   rethrowStorageReadError();
+}
+
+RetrievalBatch::OrdinalSource::~OrdinalSource() = default;
+
+void RetrievalBatch::OrdinalSource::dropCover() noexcept {
+  whole = nullptr;
+  cover.reset();
 }
 
 void RetrievalBatch::OrdinalMisses::Delete::operator()(OrdinalRun* run) const noexcept { delete run; }
