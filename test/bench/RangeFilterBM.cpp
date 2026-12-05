@@ -3,6 +3,7 @@
 
 #include "test/TestReadScope.h"
 #include <cstdlib>
+#include <optional>
 
 #include "bench/luxir_bench.h"
 #include "luxir/query/BooleanWeight.h"
@@ -11,6 +12,7 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/Collector.h"
 #include "luxir/util/random.h"
+#include "test/BenchmarkReadIndex.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -24,6 +26,7 @@ namespace {
 
 struct RangeFilterIndex {
   CollectionHelper helper{"range_filter_bm"};
+  std::optional<BenchmarkReadIndex> read; // LUXIR_BENCH_READ selects ram, mmap or cached images.
   std::shared_ptr<IndexReader> reader;
   // LUXIR_RANGE_BM_DOCS scales the fixture for cost calibration.
   int32_t size = std::getenv("LUXIR_RANGE_BM_DOCS") != nullptr
@@ -99,7 +102,12 @@ struct RangeFilterIndex {
     }
     writer->releaseInverter(inverter, true);
     helper.commit();
-    reader = std::make_shared<IndexReader>(writer->dir);
+    if (benchmarkReadMode().empty()) {
+      reader = std::make_shared<IndexReader>(writer->dir);
+    } else {
+      read.emplace(*writer);
+      reader = read->reader();
+    }
   }
 };
 
@@ -108,8 +116,8 @@ enum class Consumer { COUNT, MATCH, TOP, MAND_OPT, MAX_SCORE, NARROW_MANY };
 void rangeFilterBench(benchmark::State& state, const char* lead,
                       const char* field, int32_t percent, Consumer consumer,
                       const char* tail, int32_t valueCount) {
-  luxir::test::TestReadScope reads;
   RangeFilterIndex index;
+  luxir::test::TestReadScope reads; // Released before a cached index.
   int64_t hi = (int64_t)(valueCount == 0 ? index.size : valueCount) * percent / 100 - 1;
   int64_t lo = 0;
   if (consumer == Consumer::NARROW_MANY) {
