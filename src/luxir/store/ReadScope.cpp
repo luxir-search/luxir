@@ -3,7 +3,6 @@
 #include "ReadScopeAccess.h"
 #include "CacheRound.h"
 #include "InputFile.h"
-#include "ResidentRead.h"
 #include "StorageReadError.h"
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
@@ -73,26 +72,15 @@ void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, ui
   open(pins, input, slots, false);
 }
 
-ReadScopeAccess::ItemRead::ItemRead(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
-                                    uint32_t chunkLimit) {
-  openAdjacent(pins, first, second, chunkLimit);
-}
-
-void ReadScopeAccess::ItemRead::openAdjacent(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
-                                            uint32_t chunkLimit) {
-  assert(!file);
-  if (ResidentRead::fitsAdjacent(first, second, chunkLimit)) open(pins, first.file(), 1, true);
-}
-
-ReadScopeAccess::ItemRead::AdjacentResult ReadScopeAccess::ItemRead::openAndBindAdjacent(
-    ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit,
-    std::array<ReadView, 2>& views) {
-  openAdjacent(pins, first, second, chunkLimit);
-  if (!file) return AdjacentResult::SKIPPED;
-  auto bound = tryBindAdjacent(first, second);
-  if (!bound) return AdjacentResult::CHECKED_MISS;
-  views = *bound;
-  return AdjacentResult::HIT;
+bool ReadScopeAccess::ItemRead::fitsAdjacent(const ReadRange& first, const ReadRange& second, uint32_t chunkLimit) noexcept {
+  auto* image = first.file().pinImage;
+  const auto& a = first.extent();
+  const auto& b = second.extent();
+  if (!image || &first.file() != &second.file() || a.end() != b.offset()) return false;
+  const auto& tail = b.length() ? b : a;
+  if (!tail.length()) return true;
+  auto [begin, last] = image->protectedChunks(a.offset(), tail.end());
+  return last - begin < chunkLimit && image->chargeFor(begin, last + 1) <= cache::kResidentReadBytes;
 }
 
 void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent) try {
@@ -112,24 +100,21 @@ void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, ui
   checksParts = dynamic_cast<CachedInputFile*>(&input) == nullptr;
 } catch (...) { rethrowStorageReadError(); }
 
-std::optional<std::array<ReadView, 2>> ReadScopeAccess::ItemRead::tryBindAdjacent(
-    const ReadRange& first, const ReadRange& second) try {
-  if (!file) return std::nullopt;
+std::expected<ReadScopeAccess::ItemRead::AdjacentViews, ReadScopeAccess::ItemRead::AdjacentDecline>
+ReadScopeAccess::ItemRead::openAndBindAdjacent(
+    ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit) try {
+  assert(!file);
+  if (!fitsAdjacent(first, second, chunkLimit)) return std::unexpected(AdjacentDecline::SKIPPED);
+  open(pins, first.file(), 1, true);
+  if (!file) return std::unexpected(AdjacentDecline::SKIPPED);
   const auto& a = first.extent();
   const auto& b = second.extent();
-  if (&first.file() != file || &second.file() != file || a.end() != b.offset()) {
-    if (records) records.resetScratch();
-    return std::nullopt;
-  }
-  if (b.end() == a.offset()) {
-    if (records) records.resetScratch();
-    return std::array<ReadView, 2>();
-  }
+  if (b.end() == a.offset()) return AdjacentViews();
   ReadScopeAccess::checkPart(*file, a, first.kind());
   ReadScopeAccess::checkPart(*file, b, second.kind());
   const char* data = headroom ? cache::residentAddress(*headroom, a.offset(), b.end())
                               : records.tryBindScratch(a.offset(), b.end() - a.offset());
-  if (!data) return std::nullopt;
+  if (!data) return std::unexpected(AdjacentDecline::CHECKED_MISS);
   return std::array{ReadView(data, (size_t)a.length()), ReadView(data + a.length(), (size_t)b.length())};
 } catch (...) {
   if (records) records.resetScratch();

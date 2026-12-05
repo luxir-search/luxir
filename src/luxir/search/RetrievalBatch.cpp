@@ -57,14 +57,13 @@ void RetrievalBatch::Dictionary::tryCover() {
   }
   if (!entitled) return;
   std::array ranges = {blockPart.whole(), offsetPart.whole()};
-  std::array<ReadView, 2> views;
   cover.emplace();
-  if (cover->openAndBindAdjacent(pins, ranges[0], ranges[1], coverChunks, views) !=
-      ReadScopeAccess::ItemRead::AdjacentResult::HIT) {
+  auto views = cover->openAndBindAdjacent(pins, ranges[0], ranges[1], coverChunks);
+  if (!views) {
     cover.reset();
     return;
   }
-  bindDictionaryViews(views[0], views[1]);
+  bindDictionaryViews((*views)[0], (*views)[1]);
   if (Signal::observed()) [[unlikely]] {
     std::span<ReadRange> guarded(ranges);
     Signal::emit("retrievalDictionaryGuarded", &guarded);

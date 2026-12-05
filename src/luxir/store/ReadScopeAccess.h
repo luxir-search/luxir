@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <expected>
 
 #include "InputFile.h"
 #include "ReadScope.h"
@@ -61,7 +62,6 @@ public:
     const char* bindRecorded(const ReadPart& part, uint64_t start, uint64_t bytes);
 
     void open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent);
-    void openAdjacent(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit);
 
     struct Decline {
       const char* operator()() const noexcept { return nullptr; }
@@ -87,8 +87,6 @@ public:
   public:
     ItemRead() = default;
     ItemRead(ReadScopeAccess& pins, InputFile& input, uint32_t slots = 2) { open(pins, input, slots); }
-    // Select one slot only if the adjacent parts fit, including on a short final chunk.
-    ItemRead(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit);
     ItemRead(const ItemRead&) = delete;
     ItemRead& operator=(const ItemRead&) = delete;
 
@@ -104,15 +102,16 @@ public:
       return tryBind<false>(part, start, bytes, fallback);
     }
 
-    enum class AdjacentResult { SKIPPED, CHECKED_MISS, HIT };
+    using AdjacentViews = std::array<ReadView, 2>;
+    enum class AdjacentDecline { SKIPPED, CHECKED_MISS };
 
-    // For an unopened reader. Only a hit writes views. A skipped loan never reaches the typed
-    // checks; a checked miss keeps its loan until this reader is destroyed.
-    AdjacentResult openAndBindAdjacent(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
-                                       uint32_t chunkLimit, std::array<ReadView, 2>& views);
+    // Count protected chunks and their actual charge without admitting an owner.
+    static bool fitsAdjacent(const ReadRange& first, const ReadRange& second, uint32_t chunkLimit) noexcept;
 
-    // Check each kind separately and bind both views in one scratch slot.
-    std::optional<std::array<ReadView, 2>> tryBindAdjacent(const ReadRange& first, const ReadRange& second);
+    // On an unopened reader, check each kind and bind the union in one scratch slot.
+    // Destroy the reader to return the loan, including after a checked miss.
+    std::expected<AdjacentViews, AdjacentDecline> openAndBindAdjacent(
+        ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit);
 
     // For two-slot readers. A successful promotion survives scratch binds; a failure preserves
     // the previous current view. The fallback runs only for an empty ItemRead.

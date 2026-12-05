@@ -144,17 +144,6 @@ public:
     return partView(extent);
   } catch (...) { rethrowStorageReadError(); }
 
-  static bool fitsAdjacent(const ReadRange& first, const ReadRange& second, uint32_t chunkLimit) noexcept {
-    auto* image = first.file().pinImage;
-    const auto& a = first.extent();
-    const auto& b = second.extent();
-    if (!image || &first.file() != &second.file() || a.end() != b.offset()) return false;
-    const auto& tail = b.length() ? b : a;
-    if (!tail.length()) return true;
-    auto [begin, last] = image->protectedChunks(a.offset(), tail.end());
-    return last - begin < chunkLimit && image->chargeFor(begin, last + 1) <= cache::kResidentReadBytes;
-  }
-
   // Like tryBind, this replaces the old binding. Only the physical acquisition is combined.
   [[gnu::always_inline]] std::optional<std::array<View, 2>> tryBindAdjacent(
       const ReadRange& first, const ReadRange& second) try {

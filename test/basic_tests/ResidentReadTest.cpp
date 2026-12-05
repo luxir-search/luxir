@@ -110,37 +110,35 @@ public:
   }
 };
 
-TEST(ResidentReadTest, AdjacentViewsKeepTheirTypedChecks) {
+TEST(ItemReadTest, AdjacentViewsKeepTheirTypedChecks) {
+  using Item = ReadScopeAccess::ItemRead;
   for (bool headroom : {false, true}) {
     SCOPED_TRACE(headroom);
     CacheImage f(headroom);
     f.warm();
     TypedDictionary file(f);
-    ResidentRead read(f.pins, file);
     auto block = file.range(chunk - 3, 3, PartKind::TERM_BLOCKS);
     auto offsets = file.range(chunk, 5, PartKind::TERM_OFFSETS);
-    auto both = read.tryBindAdjacent(block, offsets);
-    ASSERT_TRUE(both);
-    EXPECT_EQ(3u, (*both)[0].size());
-    EXPECT_EQ(5u, (*both)[1].size());
-    for (uint32_t i = 0; i < 3; ++i) EXPECT_EQ(f.expected(chunk - 3 + i), (*both)[0][i]);
-    for (uint32_t i = 0; i < 5; ++i) EXPECT_EQ(f.expected(chunk + i), (*both)[1][i]);
-    EXPECT_EQ(headroom ? 0u : 1u, f.count(0));
-    EXPECT_EQ(headroom ? 0u : 1u, f.count(1));
-    EXPECT_FALSE(read.tryBindAdjacent(block, f.range(chunk, 5)));
-    EXPECT_FALSE(read.tryBindAdjacent(block, file.range(chunk + 1, 5, PartKind::TERM_OFFSETS)));
-    EXPECT_THROW(read.tryBindAdjacent(block, file.range(chunk, 5, PartKind::TERM_BLOCKS)), std::invalid_argument);
-    EXPECT_THROW(read.tryBindAdjacent(file.range(chunk - 3, 4, PartKind::TERM_BLOCKS),
-                                    file.range(chunk + 1, 5, PartKind::TERM_OFFSETS)), std::invalid_argument);
+    Item both;
+    auto views = both.openAndBindAdjacent(f.pins, block, offsets, 2);
+    ASSERT_TRUE(views);
+    EXPECT_EQ(3u, (*views)[0].size());
+    EXPECT_EQ(5u, (*views)[1].size());
+    for (uint32_t i = 0; i < 3; ++i) EXPECT_EQ(f.expected(chunk - 3 + i), (*views)[0][i]);
+    for (uint32_t i = 0; i < 5; ++i) EXPECT_EQ(f.expected(chunk + i), (*views)[1][i]);
+    Item different, gap, wrongKind, wrongExtent;
+    auto otherFile = different.openAndBindAdjacent(f.pins, block, f.range(chunk, 5), 2);
+    ASSERT_FALSE(otherFile);
+    EXPECT_EQ(Item::AdjacentDecline::SKIPPED, otherFile.error());
+    auto nonadjacent = gap.openAndBindAdjacent(f.pins, block, file.range(chunk + 1, 5, PartKind::TERM_OFFSETS), 2);
+    ASSERT_FALSE(nonadjacent);
+    EXPECT_EQ(Item::AdjacentDecline::SKIPPED, nonadjacent.error());
+    EXPECT_THROW((void)wrongKind.openAndBindAdjacent(f.pins, block, file.range(chunk, 5, PartKind::TERM_BLOCKS), 2),
+                 std::invalid_argument);
+    EXPECT_THROW((void)wrongExtent.openAndBindAdjacent(f.pins, file.range(chunk - 3, 4, PartKind::TERM_BLOCKS),
+                                                 file.range(chunk + 1, 5, PartKind::TERM_OFFSETS), 2),
+                 std::invalid_argument);
     EXPECT_THROW(file.range(chunk, f.file->size(), PartKind::TERM_OFFSETS), std::out_of_range);
-    auto empty = file.range(chunk, 0, PartKind::TERM_OFFSETS);
-    EXPECT_FALSE(ResidentRead::fitsAdjacent(block, empty, 1));
-    EXPECT_TRUE(ResidentRead::fitsAdjacent(block, empty, 2));
-    both = read.tryBindAdjacent(block, empty);
-    ASSERT_TRUE(both);
-    EXPECT_TRUE((*both)[1].empty());
-    EXPECT_EQ(f.expected(chunk), (*both)[0].data()[3]);
-    EXPECT_EQ(headroom ? 0u : 1u, f.count(1));
   }
 }
 
@@ -173,8 +171,10 @@ TEST(ItemReadTest, RefusedCheckoutLeavesOrdinaryPinsAvailable) {
   auto reserve = StorageCharge(metadata, budget - metadata->bytes());
   ReadScopeAccess::ItemRead item(pins, file);
   EXPECT_FALSE(item);
-  ReadScopeAccess::ItemRead adjacent(pins, target, part.subrange(chunk + 1, 0), 1);
-  EXPECT_FALSE(adjacent);
+  ReadScopeAccess::ItemRead adjacent;
+  auto views = adjacent.openAndBindAdjacent(pins, target, part.subrange(chunk + 1, 0), 1);
+  ASSERT_FALSE(views);
+  EXPECT_EQ(ReadScopeAccess::ItemRead::AdjacentDecline::SKIPPED, views.error());
   auto declined = cache->stats();
   EXPECT_EQ(before.admissionAttempts, declined.admissionAttempts);
   EXPECT_EQ(before.discardedChunks, declined.discardedChunks);
@@ -190,28 +190,32 @@ TEST(ItemReadTest, AdjacentViewsShareOneRecord) {
   TypedDictionary file(f);
   auto blocks = file.range(chunk - 3, 3, PartKind::TERM_BLOCKS);
   auto offsets = file.range(chunk, 5, PartKind::TERM_OFFSETS);
-  ReadScopeAccess::ItemRead item(f.pins, blocks, offsets, 2);
-  ASSERT_TRUE(item);
-  auto views = item.tryBindAdjacent(blocks, offsets);
-  ASSERT_TRUE(views);
-  EXPECT_EQ(0u, f.count(0) + f.count(1));
-  EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
-  ASSERT_EQ(cache::RESIDENT, f.lane(0));
-  ASSERT_EQ(cache::RESIDENT, f.lane(1));
-  ASSERT_EQ(3u, (*views)[0].size());
-  ASSERT_EQ(5u, (*views)[1].size());
-  for (uint32_t i = 0; i < 3; ++i) EXPECT_EQ(f.expected(chunk - 3 + i), (*views)[0][i]);
-  for (uint32_t i = 0; i < 5; ++i) EXPECT_EQ(f.expected(chunk + i), (*views)[1][i]);
-  auto wrong = file.range(chunk, 5, PartKind::TERM_BLOCKS);
-  EXPECT_THROW(item.tryBindAdjacent(blocks, wrong), std::invalid_argument);
+  {
+    ReadScopeAccess::ItemRead item;
+    auto views = item.openAndBindAdjacent(f.pins, blocks, offsets, 2);
+    ASSERT_TRUE(views);
+    EXPECT_EQ(f.expected(chunk - 3), (*views)[0].front());
+    EXPECT_EQ(f.expected(chunk + 4), (*views)[1].back());
+    EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
+    EXPECT_EQ(cache::RESIDENT, f.lane(0));
+    EXPECT_EQ(cache::RESIDENT, f.lane(1));
+  }
   EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
 
   f.warm(0, chunk - kReadViewSlack);
   auto empty = file.range(chunk, 0, PartKind::TERM_OFFSETS);
-  ASSERT_EQ(cache::RESIDENT, f.lane(0));
   ASSERT_EQ(cache::ABSENT, f.lane(1));
-  EXPECT_FALSE(item.tryBindAdjacent(blocks, empty));
+  ReadScopeAccess::ItemRead missed;
+  auto miss = missed.openAndBindAdjacent(f.pins, blocks, empty, 2);
+  ASSERT_FALSE(miss);
+  EXPECT_EQ(ReadScopeAccess::ItemRead::AdjacentDecline::CHECKED_MISS, miss.error());
   EXPECT_EQ(chunk, f.cache->reclaim(4 * chunk, true));
+  f.warm(0, chunk + 1);
+  ReadScopeAccess::ItemRead covered;
+  auto hit = covered.openAndBindAdjacent(f.pins, blocks, empty, 2);
+  ASSERT_TRUE(hit);
+  EXPECT_TRUE((*hit)[1].empty());
+  EXPECT_EQ(f.expected(chunk), (*hit)[0].data()[3]);
 }
 
 TEST(ItemReadTest, AdjacentTailFitsOnOversizedFile) {
@@ -222,9 +226,10 @@ TEST(ItemReadTest, AdjacentTailFitsOnOversizedFile) {
   EXPECT_FALSE(exact);
   auto first = f.range(large, 16);
   auto second = f.range(large + 16, 37);
-  ReadScopeAccess::ItemRead cover(f.pins, first, second, 1);
-  ASSERT_TRUE(cover);
-  auto views = cover.tryBindAdjacent(first, second);
+  ASSERT_TRUE(ReadScopeAccess::ItemRead::fitsAdjacent(first, second, 1));
+  EXPECT_FALSE(ReadScopeAccess::ItemRead::fitsAdjacent(f.range(0, large), f.range(large, 53), 2));
+  ReadScopeAccess::ItemRead cover;
+  auto views = cover.openAndBindAdjacent(f.pins, first, second, 1);
   ASSERT_TRUE(views);
   EXPECT_EQ(0u, f.cache->reclaim(large, true));
   ASSERT_EQ(cache::RESIDENT, f.lane(1));
@@ -240,9 +245,10 @@ TEST(ItemReadTest, ThirtyTwoAdjacentHoldersProtectOneChunk) {
   std::array<std::optional<ReadScopeAccess::ItemRead>, 32> holders;
   std::optional<std::array<ReadView, 2>> view;
   for (auto& holder : holders) {
-    holder.emplace(f.pins, first, second, 1);
-    view = holder->tryBindAdjacent(first, second);
-    ASSERT_TRUE(view);
+    holder.emplace();
+    auto result = holder->openAndBindAdjacent(f.pins, first, second, 1);
+    ASSERT_TRUE(result);
+    view = *result;
   }
   EXPECT_EQ(0u, f.count(0));
   for (size_t i = 0; i + 1 < holders.size(); ++i) holders[i].reset();
@@ -453,13 +459,29 @@ TEST(ResidentReadTest, SingleBindValidatesAndIncrementsTheSameLane) {
   EXPECT_EQ(31u, f.count(7));
 }
 
-TEST(ResidentReadTest, PhysicalBoundPrecedesHeadroomResidency) {
-  CacheImage f(true, {}, boundChunks + 1);
-  f.warm(0, boundChunks * chunk - kReadViewSlack);
-  ResidentRead read(f.pins, *f.file);
-  ASSERT_TRUE(read.tryBind(f.range(0, boundChunks * chunk - kReadViewSlack)));
-  EXPECT_FALSE(read.tryBind(f.range(0, boundChunks * chunk)));
-  EXPECT_EQ(cache::ReaderDecline::NONE, read.lastDecline());
+TEST(ItemReadTest, AdjacentLimitsIncludeReadableSlack) {
+  using Item = ReadScopeAccess::ItemRead;
+  for (bool headroom : {false, true}) {
+    SCOPED_TRACE(headroom);
+    CacheImage f(headroom, {}, boundChunks + 1);
+    uint64_t cap = boundChunks * chunk;
+    auto fits = f.range(0, cap - kReadViewSlack);
+    auto empty = f.range(fits.extent().end(), 0);
+    auto crosses = f.range(0, cap);
+    auto crossedEnd = f.range(cap, 0);
+    EXPECT_FALSE(Item::fitsAdjacent(fits, empty, boundChunks - 1));
+    EXPECT_TRUE(Item::fitsAdjacent(fits, empty, boundChunks));
+    EXPECT_FALSE(Item::fitsAdjacent(crosses, crossedEnd, boundChunks + 1));
+    EXPECT_TRUE(Item::fitsAdjacent(empty, empty, 0));
+    Item vetoed;
+    auto veto = vetoed.openAndBindAdjacent(f.pins, crosses, crossedEnd, boundChunks + 1);
+    ASSERT_FALSE(veto);
+    EXPECT_EQ(Item::AdjacentDecline::SKIPPED, veto.error());
+    EXPECT_STREQ("none", f.request.protection());
+    f.warm(0, fits.extent().length());
+    Item accepted;
+    ASSERT_TRUE(accepted.openAndBindAdjacent(f.pins, fits, empty, boundChunks));
+  }
 }
 
 TEST(ResidentReadTest, LogicalResidencyMasksTheCountInWordsAndGroups) {

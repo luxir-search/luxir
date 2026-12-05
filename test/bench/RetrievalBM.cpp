@@ -22,7 +22,7 @@
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RetrievalBatch.h"
-#include "luxir/store/ResidentRead.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/Signal.h"
 #include "luxir/server/JsonResponse.h"
@@ -1371,7 +1371,7 @@ static void threadedPredictedCover(benchmark::State& state) {
   ASSERT_EQ(metadataChunk, (records.extent().end() - 1) / chunk);
   uint32_t chunkLimit = std::min(128, 2 * idPageHits);
   if (index.engine()) {
-    ASSERT_TRUE(ResidentRead::fitsAdjacent(payload, records, chunkLimit));
+    ASSERT_TRUE(ReadScopeAccess::ItemRead::fitsAdjacent(payload, records, chunkLimit));
   }
 
   auto request = [&](const auto& reader) {
