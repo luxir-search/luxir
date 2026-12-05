@@ -10,6 +10,7 @@
 #include "EmitDocs.h"
 #include "RetrievalBatchParts.h"
 #include "RetrievalOrdinal.h"
+#include "luxir/reader/NumericPoints.h"
 #include "luxir/reader/OrdinalPoints.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/store/ReadRound.h"
@@ -649,6 +650,171 @@ void RetrievalBatch::enqueueOrdinal(OrdinalRun&& run) {
   deferred.store(true, std::memory_order_release);
 }
 
+struct RetrievalBatch::NumericRun {
+  struct Hit {
+    int32_t doc;
+    int32_t rank; // Negative until a sparse column's docs bitmap is bound.
+    RowIndex row;
+  };
+
+  struct Input {
+    NumBlockInfo block;
+    uint64_t start = 0, bytes = 0; // Relative to the payload.
+    size_t first = 0, end = 0; // Interval of hits served by this input.
+    size_t slot = 0;
+  };
+
+  PostingsReader* reader;
+  const DecodedFieldRecord* field;
+  NumericPoints points;
+  std::unique_ptr<NumericWriter> writer;
+  bool needsMetadata = false; // The hits still need the directory, and ranks from a sparse bitmap.
+  size_t directorySlot = 0;
+  size_t bitmapSlot = 0;
+  std::pmr::vector<Hit> hits; // Own only the rows that still need a value.
+  std::pmr::vector<Input> inputs;
+
+  NumericRun(PostingsReader& reader, const DecodedFieldRecord& field, const NumericWriter& writer,
+             std::pmr::memory_resource& scratch)
+      : reader(&reader), field(&field), points(field, reader.maxDoc()), writer(writer.clone()),
+        hits(&scratch), inputs(&scratch) {}
+
+  bool pending() const { return needsMetadata || !inputs.empty(); }
+
+  ReadRange range(field_parts::Slice slice, PartKind kind) const { return reader->core().part(slice, kind).whole(); }
+
+  // Hits arrive in rank order. A window that overlaps or abuts the last one in its block extends it.
+  void addInput(size_t index, const NumBlockInfo& block) {
+    int32_t rank = hits[index].rank;
+    auto [start, bytes, shift] = NumericPoints::window(rank, block);
+    if (!bytes) {
+      writer->write(hits[index].row, NumericPoints::value(rank, block, nullptr, shift));
+      return;
+    }
+    if (!inputs.empty()) {
+      auto& previous = inputs.back();
+      if (previous.end == index &&
+          hits[previous.first].rank / NumericPoints::BLOCK_SIZE == rank / NumericPoints::BLOCK_SIZE &&
+          start >= previous.start && start <= previous.start + previous.bytes) {
+        previous.bytes = std::max(previous.start + previous.bytes, start + bytes) - previous.start;
+        ++previous.end;
+        return;
+      }
+    }
+    inputs.push_back({block, start, bytes, index, index + 1});
+  }
+
+  void decode(const Input& input, ReadView view) const {
+    if (view.size() != input.bytes || !view.data()) {
+      throw std::out_of_range("numeric point view does not match its window");
+    }
+    for (size_t i = input.first; i < input.end; ++i) {
+      int32_t rank = hits[i].rank;
+      auto [start, bytes, shift] = NumericPoints::window(rank, input.block);
+      writer->write(hits[i].row, NumericPoints::value(rank, input.block, view.data() + (start - input.start), shift));
+    }
+  }
+
+  void prepare(Frontier& reads) {
+    if (needsMetadata) {
+      directorySlot = reads.require(range(points.directory, PartKind::COLUMN_INDEX));
+      if (!points.dense()) bitmapSlot = reads.require(range(points.bitmap, PartKind::DOCS_BITMAP));
+      return;
+    }
+    auto payload = reader->core().part(points.payload, PartKind::COLUMN);
+    for (auto& input : inputs) input.slot = reads.require(payload.subrange(input.start, input.bytes));
+  }
+
+  void bindRanks(ReadView bitmap) {
+    DocsReader docs(bitmap, field->docsWithField, reader->maxDoc());
+    auto iter = docs.bitmapIterator();
+    int32_t found = -1;
+    size_t kept = 0;
+    for (auto hit : hits) {
+      if (found < hit.doc) found = iter.advance(hit.doc);
+      if (found != hit.doc) continue;
+      hit.rank = iter.rank();
+      hits[kept++] = hit;
+    }
+    hits.resize(kept);
+  }
+
+  void consume(RetrievalBatch& batch, const Frontier& reads, bool unlimited) {
+    if (!needsMetadata) {
+      for (const auto& input : inputs) decode(input, reads.view(input.slot));
+      inputs.clear();
+      return;
+    }
+    needsMetadata = false;
+    if (!points.dense()) bindRanks(reads.view(bitmapSlot));
+    auto directory = reads.view(directorySlot);
+    if (unlimited) {
+      // Values that are resident by now are read in place.
+      ReadScopeAccess pins(batch.req.readScope);
+      NumericPoints::Cursor cursor(points, reader->core(), pins, directory);
+      for (size_t i = 0; i < hits.size(); ++i) {
+        int64_t value;
+        if (cursor.tryValue(hits[i].rank, value)) writer->write(hits[i].row, value);
+        else addInput(i, cursor.block());
+      }
+      return;
+    }
+    NumericPoints::Blocks blocks(points, directory);
+    int64_t current = -1;
+    NumBlockInfo block{};
+    for (size_t i = 0; i < hits.size(); ++i) {
+      int64_t index = hits[i].rank / NumericPoints::BLOCK_SIZE;
+      if (index != current) {
+        block = blocks.blockAt(index);
+        current = index;
+      }
+      addInput(i, block);
+    }
+  }
+};
+
+struct RetrievalBatch::NumericState {
+  std::pmr::vector<NumericRun> spills;
+  explicit NumericState(std::pmr::memory_resource* scratch) : spills(scratch) {}
+};
+
+void RetrievalBatch::NumericMisses::Delete::operator()(NumericRun* run) const noexcept { delete run; }
+
+void RetrievalBatch::deferNumericPoint(NumericMisses& misses, PostingsReader& reader, const DecodedFieldRecord& field,
+    int32_t rank, uint32_t row, const NumBlockInfo& block, const NumericWriter& writer) {
+  if (!misses.run) misses.run.reset(new NumericRun(reader, field, writer, scratch));
+  auto& run = *misses.run;
+  size_t index = run.hits.size();
+  run.hits.push_back({-1, rank, row});
+  run.addInput(index, block);
+}
+
+void RetrievalBatch::deferNumericRows(PostingsReader& reader, const DecodedFieldRecord& field,
+    std::span<const uint32_t> rows, std::span<const segdoc> segDocs, const NumericWriter& writer) {
+  NumericRun run(reader, field, writer, scratch);
+  bool dense = run.points.dense();
+  run.hits.reserve(rows.size());
+  for (auto row : rows) {
+    int32_t doc = segDocs[row].docId();
+    run.hits.push_back({doc, dense ? doc : -1, row});
+  }
+  run.needsMetadata = !run.hits.empty();
+  enqueueNumeric(std::move(run));
+}
+
+void RetrievalBatch::finish(NumericMisses misses) {
+  assert(misses.run);
+  enqueueNumeric(std::move(*misses.run));
+}
+
+void RetrievalBatch::enqueueNumeric(NumericRun&& run) {
+  if (!run.pending()) return;
+  std::lock_guard lock(mutex);
+  if (!numerics) numerics = std::make_unique<NumericState>(&scratch);
+  numerics->spills.push_back(std::move(run));
+  deferred.store(true, std::memory_order_release);
+}
+
 RetrievalBatch::~RetrievalBatch() = default;
 
 void RetrievalBatch::loadStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
@@ -926,7 +1092,7 @@ void RetrievalBatch::writePoints(TermsEnum& terms, std::span<const Miss> points)
 }
 
 void RetrievalBatch::drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& runs,
-                           std::pmr::vector<OrdinalRun>& pointRuns) {
+                           std::pmr::vector<OrdinalRun>& pointRuns, std::pmr::vector<NumericRun>& numberRuns) {
   std::lock_guard lock(mutex);
   deferred.store(false, std::memory_order_relaxed);
   if (misses.empty() && spills.size() == 1) {
@@ -949,6 +1115,10 @@ void RetrievalBatch::drain(std::pmr::vector<Miss>& misses, std::pmr::vector<Stor
       ordinals->spills.clear();
     }
   }
+  if (numerics && !numerics->spills.empty()) {
+    for (auto& run : numerics->spills) numberRuns.push_back(std::move(run));
+    numerics->spills.clear();
+  }
 }
 
 void RetrievalBatch::resolveSpills() {
@@ -957,12 +1127,13 @@ void RetrievalBatch::resolveSpills() {
   std::pmr::vector<Miss> misses(&memory);
   std::pmr::vector<StoredRun> runs(&memory);
   std::pmr::vector<OrdinalRun> pointRuns(&memory);
+  std::pmr::vector<NumericRun> numberRuns(&memory);
   StoredScratch buffers(&memory);
-  drain(misses, runs, pointRuns);
+  drain(misses, runs, pointRuns, numberRuns);
   bool allowWhole = !req.hasReadPinLimit();
   if (!allowWhole && !runs.empty()) {
     resolveLimitedStored(runs, buffers);
-    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns);
+    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns, numberRuns);
   }
   auto dictionaryKey = [](const Miss& point) {
     return std::pair((uintptr_t)point.reader, (uintptr_t)point.field);
@@ -1023,7 +1194,7 @@ void RetrievalBatch::resolveSpills() {
   auto workAt = [](const Work& work) -> const Miss& { return work.points.front(); };
   std::pmr::vector<Work> blocks(&memory);
   std::pmr::vector<Miss> blockPoints(&memory);
-  while (!misses.empty() || !blocks.empty() || !runs.empty() || !pointRuns.empty()) {
+  while (!misses.empty() || !blocks.empty() || !runs.empty() || !pointRuns.empty() || !numberRuns.empty()) {
     // Under a finite limit, release each ordinal phase before routing any blocks.
     bool ordinalPhase = !allowWhole && !pointRuns.empty();
     auto activeMisses = ordinalPhase ? std::span<Miss>() : std::span(misses);
@@ -1033,6 +1204,7 @@ void RetrievalBatch::resolveSpills() {
 
     Frontier first(req.readScope, memory);
     for (auto& run : pointRuns) run.prepare(*this, first, allowWhole);
+    for (auto& run : numberRuns) run.prepare(first);
     // Keep an independent persistent owner for lazy names and dictionaries.
     std::optional<ResourceReadScope> staging;
     std::optional<Frontier> persistent;
@@ -1139,6 +1311,8 @@ void RetrievalBatch::resolveSpills() {
     });
     for (auto& run : pointRuns) run.consume(*this, first, allowWhole);
     std::erase_if(pointRuns, [](const OrdinalRun& run) { return !run.pending(); });
+    for (auto& run : numberRuns) run.consume(*this, first, allowWhole);
+    std::erase_if(numberRuns, [](const NumericRun& run) { return !run.pending(); });
     std::pmr::vector<StoredRun> remaining(&memory);
     for (auto& run : runs) {
       if (consumeStored(run, first, buffers)) remaining.push_back(std::move(run));
@@ -1151,7 +1325,7 @@ void RetrievalBatch::resolveSpills() {
       if (!blocks.empty()) misses.swap(blockPoints);
       misses.clear();
     }
-    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns);
+    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns, numberRuns);
   }
 }
 

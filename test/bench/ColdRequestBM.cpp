@@ -1887,6 +1887,91 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
   state.counters["bytes"] = (double)fetchedBytes / state.iterations();
 }
 
+// A ten-hit page returning one integer field (23 random bits, so 5.8 MiB per 2M docs).
+// Each iteration opens a fresh cache; a constrained cache holds less than one column.
+// Waits and bytes count from the start of retrieval, after ranking.
+void numericPage(benchmark::State& state, int segments, bool sparse, bool constrained) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  SchemaBuilder schema;
+  auto& text = schema.field(body);
+  text.type = api::FieldDef::FieldClass::TEXT;
+  text.stored = false;
+  schema.analyzer(text, "whitespace");
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(segments + 2);
+  writer->perInverterRamBytes = 512ULL << 20;
+  int docs = unit_tests ? 2048 : segments == 1 ? 1 << 21 : 1 << 18;
+  int perSegment = pageHits / segments;
+  SplitMix64 rng(11);
+  for (int seg = 0; seg < segments; ++seg) {
+    for (int start = 0; start < docs; start += 4096) {
+      std::vector<Doc> batch;
+      for (int doc = start; doc < std::min(start + 4096, docs); ++doc) {
+        bool hit = doc % (docs / (perSegment + 1)) == 0 && doc && doc / (docs / (perSegment + 1)) <= perSegment;
+        auto row = flatdoc(body, hit ? "needle" : "filler");
+        if (!sparse || doc % 4 != 2 || hit) row.emplace_back("value_i", (int64_t)(rng() & ((1 << 23) - 1)));
+        batch.push_back(std::move(row));
+      }
+      require(helper.indexAll(batch).success, "numeric page indexing failed");
+    }
+    helper.commit();
+  }
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto source = std::shared_ptr<Directory>(writer, &writer->dir);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  require(direct->segments().size() == (size_t)segments, "wrong segment count");
+  auto run = [&](const auto& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs("q").matchQuery(body, "needle").withStats().fields({"value_i"}).limit(pageHits)
+        .documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  auto values = [](const LocalReq& req) { return std::get<api::ColInt>(req.docList("q")->columns.at("value_i").kind).v; };
+  auto expected = run(direct);
+  require(expected->ok() && expected->getMatchCount("q") == pageHits, "wrong direct page");
+  ReadDelay delay;
+  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
+  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  uint64_t waits = 0, bytes = 0, failures = 0;
+  for (auto _ : state) {
+    auto counted = std::make_shared<MeasuredDirectory>(source, snapshot.files, delay);
+    cache::CacheOptions options;
+    options.capacityBytes = constrained ? envNumber("LUXIR_BENCH_NUMERIC_CAP", "4194304") : 256ULL << 20;
+    options.chunkBytes = envNumber("LUXIR_BENCH_NUMERIC_CHUNK", "4096");
+    options.reclaimReserveBytes = 0;
+    auto storage = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
+    auto core = std::make_shared<RoundCountingCore>(storage->engine(), counted->dispatch);
+    TracedCacheDirectory directory(counted, nullptr, core, storage->memory());
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    auto before = counted->mark();
+    Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* {
+      core->sourceRounds = 0;
+      before = counted->mark();
+      return nullptr;
+    });
+    auto clear = scope_guard([] { Signal::unlisten("retrievalBatch"); });
+    auto start = std::chrono::steady_clock::now();
+    auto actual = run(cached);
+    state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    if (!actual->ok()) {
+      ++failures;
+      continue;
+    }
+    require(std::ranges::equal(values(*actual), values(*expected)), "numeric page differs from direct");
+    waits += core->sourceRounds;
+    for (const auto& [file, after] : counted->mark()) bytes += after.bytes - before.at(file).bytes;
+  }
+  double ok = (double)std::max<uint64_t>(1, state.iterations() - failures);
+  state.counters["waits"] = (double)waits / ok;
+  state.counters["bytes"] = (double)bytes / ok;
+  state.counters["failures"] = (double)failures;
+}
+
 void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids,
                     OrdFormat idFormat = OrdFormat::AUTO) {
   try {
@@ -1939,6 +2024,22 @@ const bool registered = [] {
           } catch (const std::exception& error) {
             state.SkipWithError(error.what());
             if (unit_tests) ADD_FAILURE() << name << ": " << error.what();
+          }
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+  }
+  for (int n : {1, 10}) {
+    for (bool sparse : {false, true}) {
+      for (bool constrained : {false, true}) {
+        auto label = std::format("BM_NumericPage/{}/segments:{}/{}", sparse ? "sparse" : "dense", n,
+                                 constrained ? "constrained" : "ample");
+        benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+          try {
+            numericPage(state, n, sparse, constrained);
+          } catch (const std::exception& error) {
+            state.SkipWithError(error.what());
+            if (unit_tests) ADD_FAILURE() << label << ": " << error.what();
           }
         })->UseManualTime()->Unit(benchmark::kMillisecond);
       }
