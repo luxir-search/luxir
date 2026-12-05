@@ -4,8 +4,13 @@
 #include <mutex>
 #include <set>
 #include <array>
+#include <barrier>
 #include <cstdlib>
+#include <ctime>
 #include <latch>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <numeric>
 #include <set>
 #include <span>
@@ -19,10 +24,12 @@
 #include "luxir/index/Inverter.h"
 #include "luxir/index/OrdColWriter.h"
 #include "luxir/reader/OrdColReader.h"
+#include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RetrievalBatch.h"
 #include "luxir/store/ReadScopeAccess.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/Signal.h"
 #include "luxir/server/JsonResponse.h"
@@ -138,6 +145,218 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
     state.counters["passes"] = after.passes - before.passes;
     state.counters["discarded"] = after.discardedChunks - before.discardedChunks;
     state.counters["scanned_records"] = after.scannedRecords - before.scannedRecords;
+  }
+}
+
+struct ReclaimPressure {
+  uint64_t bytesPerSecond; // Offered byte rate before scanner and reserve limits.
+  uint64_t capacity = 0; // Nonzero selects rotation through a bounded index cache.
+};
+
+static bool pinBenchmarkThread(int cpu) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  return sched_setaffinity(0, sizeof(set), &set) == 0;
+}
+
+static uint64_t threadCpuNanos() {
+  timespec cpu;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) != 0) return 0;
+  return 1'000'000'000ULL * cpu.tv_sec + cpu.tv_nsec;
+}
+
+// One reclaimer CPU, identical worker placement and open-loop byte offers in both arms.
+template<class Request, class Validate>
+static void runThreadedPressure(benchmark::State& state, const BenchmarkReadIndex& index,
+                        const Request& request, const Validate& validate, unsigned threads,
+                        ReclaimPressure pressure) {
+  using Clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  constexpr uint64_t chunk = 64 * 1024;
+  constexpr uint64_t mib = 1024 * 1024;
+  constexpr uint64_t victimPool = 256; // Chunks of synthetic cold data cycled through the cache.
+  uint64_t nextVictim = 0;
+  auto engine = index.engine();
+  ASSERT_TRUE(engine && !engine->stats().headroom);
+
+  cpu_set_t allowed;
+  std::vector<int> cpus;
+  CPU_ZERO(&allowed);
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      if (CPU_ISSET(cpu, &allowed)) cpus.push_back(cpu);
+    }
+  }
+  if (cpus.size() < 2) {
+    state.SkipWithError("reclaim pressure needs at least two allowed CPUs");
+    return;
+  }
+  int reclaimerCpu = cpus.back();
+  cpus.pop_back();
+
+  ReadScope hot(ReadRole::OPERATION, {});
+  std::shared_ptr<CountingReadSource> source;
+  std::unique_ptr<CachedInputFile> churn;
+  if (!pressure.capacity) {
+    index.protectHot(hot);
+    auto data = std::make_shared<char[]>(victimPool * chunk);
+    source = std::make_shared<CountingReadSource>(
+        std::make_shared<RAMReadSource>(data, victimPool * chunk, ReadIdentity{"bench", "pressure", "victim", "1"}));
+    churn = std::make_unique<CachedInputFile>(engine, source, nullptr);
+  }
+  auto before = engine->stats();
+  auto work = (uint64_t)state.max_iterations;
+  struct alignas(64) Worker {
+    std::vector<uint64_t> nanos; // Execute latency for successful, verified requests.
+    uint64_t failed = 0;
+    uint64_t cacheErrors = 0;
+    uint64_t wrong = 0;
+    bool placed = false;
+  };
+  struct Reclaimer {
+    uint64_t attempted = 0;
+    uint64_t freed = 0;
+    uint64_t cpuNanos = 0;
+    uint64_t errors = 0;
+    bool placed = false;
+  } scan;
+  std::vector<Worker> samples(threads);
+  for (auto& sample : samples) sample.nanos.reserve(work);
+  std::atomic<bool> done = false;
+  Clock::time_point begin;
+  std::barrier start((ptrdiff_t)threads + 2, [&]() noexcept { begin = Clock::now(); });
+
+  std::thread scanner([&] {
+    scan.placed = pinBenchmarkThread(reclaimerCpu);
+    start.arrive_and_wait();
+    auto initialCpu = threadCpuNanos();
+    auto offerAt = [&](uint64_t tick) { return tick * pressure.bytesPerSecond / (1000 * chunk); };
+    uint64_t previous = 0;
+    while (!done.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_until(begin + std::chrono::milliseconds(previous + 1));
+      if (done.load(std::memory_order_relaxed)) break;
+      auto tick = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count();
+      if (tick <= previous) continue;
+      previous = tick;
+      // Missed ticks expire. A slow pass cannot increase the next tick's load.
+      uint64_t chunks = offerAt(tick) - offerAt(tick - 1);
+      try {
+        if (churn) {
+          auto victims = ReadPart::wholeFile(*churn, PartKind::CONTROL);
+          for (uint64_t i = 0; i < chunks && Clock::now() < begin + std::chrono::milliseconds(tick + 1) &&
+               !done.load(std::memory_order_relaxed); ++i) {
+            // Refill a pool in turn, so the clock always has cold victims beside the pinned index.
+            { ReadScope scope(ReadRole::OPERATION, {}); scope.pin(victims.subrange(nextVictim++ % victimPool * chunk, chunk)); }
+            scan.attempted += chunk;
+            scan.freed += engine->reclaim(chunk, true);
+          }
+        } else {
+          // Maintain free bytes ahead of real demand. The offer is a ceiling when reserve is sufficient.
+          uint64_t target = pressure.capacity - 32 * chunk;
+          uint64_t charged = engine->stats().chargedBytes;
+          if (charged > target) {
+            uint64_t bytes = std::min(chunks * chunk, charged - target);
+            scan.attempted += bytes;
+            scan.freed += engine->reclaim(bytes, true);
+          }
+        }
+      } catch (const std::exception&) {
+        ++scan.errors;
+      }
+    }
+    if (initialCpu) scan.cpuNanos = threadCpuNanos() - initialCpu;
+  });
+
+  std::vector<std::thread> workers;
+  for (unsigned thread = 0; thread < threads; ++thread) {
+    workers.emplace_back([&, thread] {
+      auto& sample = samples[thread];
+      sample.placed = pinBenchmarkThread(cpus[thread % cpus.size()]);
+      start.arrive_and_wait();
+      for (uint64_t i = 0; i < work; ++i) {
+        try {
+          auto started = Clock::now();
+          auto req = request(index.reader(), thread, i);
+          auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
+          auto* docs = req->docList();
+          if (!req->ok()) {
+            ++sample.failed;
+            sample.cacheErrors += req->errorCode() == "cache_memory_limit";
+          } else if (!docs || !validate(*docs, thread, i)) {
+            ++sample.wrong;
+          } else {
+            sample.nanos.push_back(nanos);
+          }
+          benchmark::DoNotOptimize(req->docList());
+        } catch (const CacheMemoryLimitError&) {
+          ++sample.failed;
+          ++sample.cacheErrors;
+        } catch (const cache::CacheFullError&) {
+          ++sample.failed;
+          ++sample.cacheErrors;
+        } catch (const std::exception&) {
+          ++sample.failed;
+        }
+      }
+    });
+  }
+  start.arrive_and_wait();
+  for (auto& worker : workers) worker.join();
+  auto elapsed = std::chrono::duration<double>(Clock::now() - begin).count();
+  done.store(true, std::memory_order_relaxed);
+  scanner.join();
+
+  if (!scan.placed || std::ranges::any_of(samples, [](const Worker& sample) { return !sample.placed; })) {
+    state.SkipWithError("failed to set worker or reclaimer affinity");
+    return;
+  }
+  auto after = engine->stats();
+  uint64_t churnReads = source ? source->snapshot().ops : 0;
+  uint64_t passes = after.passes - before.passes;
+  uint64_t scanned = after.scannedRecords - before.scannedRecords;
+  uint64_t failures = 0, cacheErrors = 0, wrong = 0;
+  std::vector<uint64_t> latency;
+  latency.reserve(work * threads);
+  for (auto& sample : samples) {
+    latency.append_range(sample.nanos);
+    failures += sample.failed;
+    cacheErrors += sample.cacheErrors;
+    wrong += sample.wrong;
+  }
+  auto percentile = [&](size_t pct) {
+    if (latency.empty()) return 0ULL;
+    auto at = latency.begin() + (latency.size() * pct + 99) / 100 - 1;
+    std::nth_element(latency.begin(), at, latency.end());
+    return (unsigned long long)*at;
+  };
+  for (auto _ : state) state.SetIterationTime(elapsed / work);
+  state.counters["offered_bytes_per_s"] = pressure.bytesPerSecond;
+  state.counters["attempted_bytes_per_s"] = scan.attempted / elapsed;
+  state.counters["achieved_bytes_per_s"] = scan.freed / elapsed;
+  state.counters["reclaimer_cpu_ns_per_mib"] = scan.freed ? (double)scan.cpuNanos * mib / scan.freed : 0;
+  state.counters["reclaimer_errors"] = scan.errors;
+  state.counters["reclaimer_cpu"] = reclaimerCpu;
+  state.counters["worker_cpus"] = std::min<size_t>(cpus.size(), threads);
+  state.counters["passes"] = passes;
+  state.counters["scanned_records"] = scanned;
+  state.counters["scanned_slots_per_pass"] = passes ? (double)scanned / passes : 0;
+  state.counters["discarded_chunks"] = after.discardedChunks - before.discardedChunks;
+  state.counters["demand_reclaim_attempts"] = after.admissionAttempts - before.admissionAttempts;
+  state.counters["admission_failures"] = after.admissionFailures - before.admissionFailures;
+  state.counters["fetch_joins"] = after.joins - before.joins;
+  state.counters["index_source_reads"] = after.fetches - before.fetches - churnReads;
+  state.counters["requests_per_second"] = latency.size() / elapsed;
+  state.counters["request_errors"] = failures;
+  state.counters["request_cache_errors"] = cacheErrors;
+  state.counters["wrong_results"] = wrong;
+  state.counters["request_p50_ns"] = percentile(50);
+  state.counters["request_p99_ns"] = percentile(99);
+  EXPECT_EQ(0u, wrong);
+  if (pressure.capacity) {
+    EXPECT_GT(state.counters["index_source_reads"].value, 0);
+  } else {
+    EXPECT_TRUE(index.stayedWarm(churnReads));
   }
 }
 #endif
@@ -1226,7 +1445,7 @@ TUNING_BENCHMARK(BM_OrdinalAbsentPoints)->UseRealTime();
 
 static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
                           bool withId = false, bool withSecond = false,
-                          unsigned threads = 0, bool reclaim = false) {
+                          unsigned threads = 0, bool reclaim = false, uint64_t pressureRate = 0) {
   CollectionHelper helper("retrieval_stored");
   helper.clear();
   auto writer = helper.getIndexWriter();
@@ -1294,7 +1513,13 @@ static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
 #ifdef __linux__
   if (threads) {
     if (index.engine()) { ASSERT_EQ(scattered ? hits : segments, state.counters["released_frames"].value); }
-    runThreaded(state, index, request, threads, reclaim);
+    if (pressureRate) {
+      runThreadedPressure(state, index, [&](const auto& reader, unsigned, uint64_t) { return request(reader); },
+                          [&](const api::DocList& docs, unsigned, uint64_t) { return docs.row_count == hits; },
+                          threads, ReclaimPressure{pressureRate});
+    } else {
+      runThreaded(state, index, request, threads, reclaim);
+    }
     return;
   }
 #endif
@@ -1412,12 +1637,18 @@ static void threadedPredictedCover(benchmark::State& state) {
   runThreaded(state, index, request, (unsigned)state.range(0), false, chunk);
 }
 
+static void dictionaryCoverWorkload(benchmark::State& state, int hits, bool reclaim, uint64_t rate = 0);
+
 static void BM_ThreadedRetrieval(benchmark::State& state, const char* cell, bool reclaim) {
   unsigned threads = (unsigned)state.range(0);
   if (std::string_view(cell) == "ids") {
     BM_IdPage(state, 100, 96, false, false, false, false, threads, reclaim);
   } else if (std::string_view(cell) == "ids_predicted_same") {
     threadedPredictedCover(state);
+  } else if (std::string_view(cell) == "dictionary10") {
+    dictionaryCoverWorkload(state, 10, reclaim);
+  } else if (std::string_view(cell) == "dictionary100") {
+    dictionaryCoverWorkload(state, 100, reclaim);
   } else {
     BM_StoredPage(state, 1, std::string_view(cell) != "shared_frame", false,
                   std::string_view(cell) == "two_fields", threads, reclaim);
@@ -1434,7 +1665,243 @@ THREADED_CELL(ids_predicted_same, "ids_predicted_same", false);
 THREADED_CELL(scattered1_reclaim, "scattered1", true);
 THREADED_CELL(two_fields_reclaim, "two_fields", true);
 THREADED_CELL(ids_reclaim, "ids", true);
+THREADED_CELL(dictionary10, "dictionary10", false);
+THREADED_CELL(dictionary100, "dictionary100", false);
+THREADED_CELL(dictionary10_reclaim, "dictionary10", true);
+THREADED_CELL(dictionary100_reclaim, "dictionary100", true);
 #undef THREADED_CELL
+
+static bool recordingPressure(benchmark::State& state) {
+  const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
+  if (benchmarkReadMode() == "cache-ram" && headroom && std::string_view(headroom) == "0") return true;
+  state.SkipWithError("reclaim pressure requires LUXIR_BENCH_READ=cache-ram and LUXIR_BENCH_HEADROOM=0");
+  return false;
+}
+
+static void BM_StoredPressure(benchmark::State& state, const char* cell) {
+  constexpr uint64_t mib = 1024 * 1024;
+  auto threads = (unsigned)state.range(0);
+  auto rate = (uint64_t)state.range(1) * mib;
+  if (!recordingPressure(state)) return;
+  auto name = std::string_view(cell);
+  if (name != "two_fields_rotation") {
+    BM_StoredPage(state, 1, true, false, name == "two_fields", threads, true, rate);
+    return;
+  }
+
+  constexpr int pages = 512, pageDocs = 24, hits = 10;
+  constexpr uint64_t capacity = 12 * mib, chunk = 64 * 1024;
+  CollectionHelper helper("retrieval_stored_rotation");
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  const std::string fields[] = {"text", "other"};
+  SchemaBuilder schema;
+  for (const auto& name : fields) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::TEXT;
+    field.index = api::FieldDef::IndexMode::NONE;
+    field.stored = true;
+  }
+  schema.set(helper.collection());
+
+  std::vector<std::string> terms;
+  std::vector<Doc> docs;
+  SplitMix64 rng(42);
+  auto value = [&] {
+    std::string s;
+    for (int i = 0; i < 128; ++i) std::format_to(std::back_inserter(s), "{:016x}", rng());
+    return s;
+  };
+  for (int page = 0; page < pages; ++page) {
+    terms.push_back(std::format("page{}", page));
+    for (int doc = 0; doc < pageDocs; ++doc) {
+      docs.push_back(flatdoc("id", std::format("{}-{}", page, doc),
+                             "body_w", doc < hits ? terms.back() : "filler", "text", value(), "other", value()));
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  docs.clear();
+  auto direct = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, direct->segments().size());
+  auto& oracle = direct->segments().front().postingsReader();
+  auto& info = *oracle.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+  StoredFieldsReader stored(oracle, info);
+  std::set<uint64_t> chunks;
+  for (int frame = 0; frame < stored.numChunks(); ++frame) {
+    int first = stored.chunkDocBoundary(frame);
+    int last = stored.chunkDocBoundary(frame + 1) - 1;
+    if (first % pageDocs >= hits && first / pageDocs == last / pageDocs) continue;
+    auto start = info.stored()->location.offset() + stored.chunkByteBoundary(frame);
+    auto end = info.stored()->location.offset() + stored.chunkByteBoundary(frame + 1);
+    for (auto at = start / chunk; at <= (end - 1) / chunk; ++at) chunks.insert(at);
+  }
+  ASSERT_GT(chunks.size() * chunk, capacity);
+
+  auto read = [&](const std::shared_ptr<IndexReader>& reader, unsigned page) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery("body_w", terms[page]).fields(std::span(fields))
+        .limit(hits).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  std::vector<std::array<std::vector<std::string>, 2>> expected(pages);
+  for (unsigned page = 0; page < pages; ++page) {
+    auto req = read(direct, page);
+    ASSERT_OK(req);
+    ASSERT_EQ(hits, req->docList()->row_count);
+    for (size_t i = 0; i < std::size(fields); ++i) {
+      const auto& values = std::get<api::ColStr>(req->docList()->columns.at(fields[i]).kind).v;
+      expected[page][i].assign(values.begin(), values.end());
+    }
+  }
+
+  BenchmarkReadIndex index(*writer, benchmarkReadMode(), chunk, capacity);
+  const auto pageFor = [&](unsigned worker, uint64_t step) {
+    // Reuse each small page briefly before moving to disjoint regions of the larger working set.
+    return (unsigned)((worker * pages / threads + step / 8) % pages);
+  };
+  state.counters["cache_capacity_bytes"] = capacity;
+  state.counters["body_working_set_bytes"] = chunks.size() * chunk;
+  runThreadedPressure(state, index, [&](const auto& reader, unsigned worker, uint64_t step) {
+    return read(reader, pageFor(worker, step));
+  }, [&](const api::DocList& docs, unsigned worker, uint64_t step) {
+    if (docs.row_count != hits) return false;
+    for (size_t i = 0; i < std::size(fields); ++i) {
+      auto found = docs.columns.find(fields[i]);
+      if (!found) return false;
+      auto* values = std::get_if<api::ColStr>(&found->kind);
+      if (!values || !std::ranges::equal(expected[pageFor(worker, step)][i], values->v)) return false;
+    }
+    return true;
+  }, threads, ReclaimPressure{rate, capacity});
+}
+
+#define STORED_PRESSURE(name) \
+  TUNING_BENCHMARK_CAPTURE(BM_StoredPressure, name, #name) \
+      ->Args({8, 2048})->Args({8, 3072})->Args({8, 5120}) \
+      ->Args({32, 2048})->Args({32, 3072})->Args({32, 5120})->Iterations(30'000)->UseManualTime()
+STORED_PRESSURE(scattered1);
+STORED_PRESSURE(two_fields);
+#undef STORED_PRESSURE
+TUNING_BENCHMARK_CAPTURE(BM_StoredPressure, two_fields_rotation, "two_fields_rotation")
+    ->Args({8, 2048})->Args({32, 2048})->Iterations(6'000)->UseManualTime();
+
+static void dictionaryCoverWorkload(benchmark::State& state, int hits, bool reclaim, uint64_t rate) {
+  constexpr int docsCount = 2048;
+  constexpr uint64_t chunk = 64 * 1024;
+  const std::string fieldName = "dict0_s";
+  unsigned workers = (unsigned)state.range(0);
+  CollectionHelper helper("retrieval_dictionary_cover");
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  writer->perInverterRamBytes = 512ULL << 20;
+  SchemaBuilder schema;
+  auto& definition = schema.field(fieldName);
+  definition.type = api::FieldDef::FieldClass::STRING;
+  definition.index = api::FieldDef::IndexMode::MATCH;
+  definition.stored = false;
+  definition.column = true;
+  schema.set(helper.collection());
+
+  std::vector<Doc> docs;
+  docs.reserve(docsCount);
+  SplitMix64 rng(42);
+  for (int doc = 0; doc < docsCount; ++doc) {
+    auto value = std::format("{:04}-", doc);
+    for (int word = 0; word < 7; ++word) std::format_to(std::back_inserter(value), "{:016x}", rng());
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", doc < idPageHits ? "needle" : "filler",
+                           fieldName, std::move(value)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  docs.clear();
+  auto direct = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, direct->segments().size());
+  auto& postings = direct->segments().front().postingsReader();
+  auto* field = postings.fieldInfo(fieldName);
+  ASSERT_NE(nullptr, field);
+  ASSERT_TRUE(field->terms());
+  ASSERT_TRUE(field->ordColumn());
+  auto blocks = postings.core().part(field->terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole();
+  auto offsets = postings.core().part(field->termBlockOffsets(), PartKind::TERM_OFFSETS).whole();
+  auto tail = offsets.extent();
+  ASSERT_EQ(&blocks.file(), &offsets.file());
+  ASSERT_EQ(blocks.extent().end(), tail.offset());
+  ASSERT_GT(tail.length(), 0u);
+  uint64_t first = blocks.extent().offset() / chunk;
+  uint64_t last = (tail.offset() + tail.protectedLength() - 1) / chunk;
+  uint64_t count = last - first + 1;
+  ASSERT_GT(count, 1u);
+  ASSERT_LE(count * chunk, cache::kResidentReadBytes);
+  ASSERT_LE(count, 2 * (uint64_t)std::min({64, hits, field->termBlockCount()}));
+
+  auto request = [&](const auto& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery("body_w", "needle").fields({fieldName}).limit(hits)
+        .documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  std::vector<std::string> expected;
+  {
+    auto oracle = request(direct);
+    ASSERT_OK(oracle);
+    ASSERT_EQ(hits, oracle->docList()->row_count);
+    const auto& values = std::get<api::ColStr>(oracle->docList()->columns.at(fieldName).kind).v;
+    expected.assign(values.begin(), values.end());
+  }
+  auto valid = [&](const api::DocList& docs) {
+    if (docs.row_count != hits) return false;
+    auto* col = docs.columns.find(fieldName);
+    auto* values = col ? std::get_if<api::ColStr>(&col->kind) : nullptr;
+    return values && std::ranges::equal(expected, values->v);
+  };
+
+  BenchmarkReadIndex index(*writer, benchmarkReadMode(), chunk);
+  unsigned covers = 0;
+  {
+    Signal::listen("retrievalDictionaryGuarded", [&](void* ranges, void*, void*) -> void* {
+      auto checked = *(std::span<ReadRange>*)ranges;
+      if (checked.size() == 2 && checked[0].kind() == PartKind::TERM_BLOCKS &&
+          checked[1].kind() == PartKind::TERM_OFFSETS) ++covers;
+      return nullptr;
+    });
+    auto clear = scope_guard([] { Signal::unlisten("retrievalDictionaryGuarded"); });
+    auto check = request(index.reader());
+    ASSERT_OK(check);
+    ASSERT_TRUE(valid(*check->docList()));
+    if (index.engine()) { ASSERT_EQ(1u, covers); }
+  }
+  ASSERT_TRUE(index.stayedWarm());
+  state.counters["dictionary_cover_hits"] = covers;
+  state.counters["dictionary_cover_chunks"] = count;
+  state.counters["dictionary_working_set_bytes"] = count * chunk;
+  if (luxir::unit_tests) {
+    state.SkipWithMessage("dictionary fixture checked without timing");
+    return;
+  }
+  if (!rate) {
+    runThreaded(state, index, request, workers, reclaim);
+    return;
+  }
+  runThreadedPressure(state, index, [&](const auto& reader, unsigned, uint64_t) { return request(reader); },
+                      [&](const api::DocList& docs, unsigned, uint64_t) { return valid(docs); },
+                      workers, ReclaimPressure{rate});
+}
+
+static void BM_DictionaryPressure(benchmark::State& state, int hits) {
+  if (!recordingPressure(state)) return;
+  dictionaryCoverWorkload(state, hits, false, (uint64_t)state.range(1) * 1024 * 1024);
+}
+
+#define DICTIONARY_PRESSURE(name, hits) \
+  TUNING_BENCHMARK_CAPTURE(BM_DictionaryPressure, name, hits) \
+      ->Args({8, 2048})->Args({8, 3072})->Args({8, 5120}) \
+      ->Args({32, 2048})->Args({32, 3072})->Args({32, 5120})->Iterations(30'000)->UseManualTime()
+DICTIONARY_PRESSURE(cover10, 10);
+DICTIONARY_PRESSURE(cover100, 100);
+#undef DICTIONARY_PRESSURE
 
 const bool threadedIdsRegistered = [] {
   const std::pair<const char*, IdCorpus> corpora[] = {

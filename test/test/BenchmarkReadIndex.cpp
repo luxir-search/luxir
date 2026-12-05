@@ -11,7 +11,8 @@ std::string_view benchmarkReadMode() {
   return mode ? std::string_view(mode) : std::string_view();
 }
 
-BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mode, uint64_t chunkBytes) {
+BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mode, uint64_t chunkBytes,
+                                       uint64_t capacityBytes) {
   if (mode.empty()) { view = writer.snapshots.readers.getReader(); return; }
   if (mode != "ram" && mode != "mmap" && mode != "cache-ram" && mode != "cache-fs") {
     throw std::invalid_argument("LUXIR_BENCH_READ must be ram, mmap, cache-ram or cache-fs");
@@ -39,16 +40,16 @@ BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mod
   for (const auto& file : snapshot.files) directory->copyFile(writer.dir, file.name);
   if (mode.starts_with("cache-")) {
     cache::CacheOptions options;
-    options.capacityBytes = budget;
+    options.capacityBytes = capacityBytes ? capacityBytes : budget;
     options.chunkBytes = chunkBytes;
     const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
     options.headroom = !headroom || std::string_view(headroom) != "0";
-    options.reclaimReserveBytes = 0; // Capacity fits the corpus; keep the warm measurement free of background passes.
+    options.reclaimReserveBytes = 0; // The threaded benchmark supplies its own reclaim.
     cache = std::make_shared<CacheStorage>(options, node);
     directory = std::make_shared<CacheDirectory>(directory, cache, node->child("benchmark")->child(snapshot.id.incarnation));
   }
   for (const auto& file : snapshot.files) files.push_back(directory->openFile(file.name, {.size = file.size}));
-  {
+  if (!capacityBytes) {
     ReadScope warm(ReadRole::OPERATION, {});
     ReadRound round(warm);
     for (const auto& file : files) round.require(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());

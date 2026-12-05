@@ -23,7 +23,7 @@ class BenchmarkReadIndex {
   uint64_t warmFetches = 0;
 public:
   explicit BenchmarkReadIndex(IndexWriter& writer, std::string_view mode = benchmarkReadMode(),
-                              uint64_t chunkBytes = 64 * 1024);
+                              uint64_t chunkBytes = 64 * 1024, uint64_t capacityBytes = 0);
   ~BenchmarkReadIndex();
   const std::shared_ptr<IndexReader>& reader() const { return view; }
   uint64_t ledgerCreations() const { return cache ? cache->engine()->stats().ledgerCreations : 0; }
