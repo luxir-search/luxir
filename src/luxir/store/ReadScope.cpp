@@ -75,7 +75,24 @@ void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, ui
 
 ReadScopeAccess::ItemRead::ItemRead(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
                                     uint32_t chunkLimit) {
+  openAdjacent(pins, first, second, chunkLimit);
+}
+
+void ReadScopeAccess::ItemRead::openAdjacent(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
+                                            uint32_t chunkLimit) {
+  assert(!file);
   if (ResidentRead::fitsAdjacent(first, second, chunkLimit)) open(pins, first.file(), 1, true);
+}
+
+ReadScopeAccess::ItemRead::AdjacentResult ReadScopeAccess::ItemRead::openAndBindAdjacent(
+    ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit,
+    std::array<ReadView, 2>& views) {
+  openAdjacent(pins, first, second, chunkLimit);
+  if (!file) return AdjacentResult::SKIPPED;
+  auto bound = tryBindAdjacent(first, second);
+  if (!bound) return AdjacentResult::CHECKED_MISS;
+  views = *bound;
+  return AdjacentResult::HIT;
 }
 
 void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent) try {

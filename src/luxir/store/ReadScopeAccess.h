@@ -61,6 +61,7 @@ public:
     const char* bindRecorded(const ReadPart& part, uint64_t start, uint64_t bytes);
 
     void open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent);
+    void openAdjacent(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit);
 
     struct Decline {
       const char* operator()() const noexcept { return nullptr; }
@@ -102,6 +103,13 @@ public:
                                                      Fallback fallback = {}) {
       return tryBind<false>(part, start, bytes, fallback);
     }
+
+    enum class AdjacentResult { SKIPPED, CHECKED_MISS, HIT };
+
+    // For an unopened reader. Only a hit writes views. A skipped loan never reaches the typed
+    // checks; a checked miss keeps its loan until this reader is destroyed.
+    AdjacentResult openAndBindAdjacent(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
+                                       uint32_t chunkLimit, std::array<ReadView, 2>& views);
 
     // Check each kind separately and bind both views in one scratch slot.
     std::optional<std::array<ReadView, 2>> tryBindAdjacent(const ReadRange& first, const ReadRange& second);
