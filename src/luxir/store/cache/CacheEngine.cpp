@@ -751,7 +751,7 @@ void Engine::depopulate(FileImpl& file, uint32_t first, uint32_t count) noexcept
 // Pools are per shard, and a ledger gives back to the shard it took from. Adoption and release on
 // other threads still move nodes and groups between shards, so an empty shard looks at the others
 // before it makes a new one: the pools then hold what was live at the peak, not what ever moved.
-Node* Engine::acquireNode(uint32_t home) {
+Node* Engine::acquireNode(uint32_t home, NodeGrowth growth) {
   Shard& shard = shards[home];
   auto take = [](Shard& from) -> Node* {
     if (!from.freeNodes.load(std::memory_order_relaxed)) return nullptr;
@@ -774,8 +774,13 @@ Node* Engine::acquireNode(uint32_t home) {
   }
   // A new node, and when the table needs one a new block of it: each reserved before it is allocated
   // and kept for the engine's life. The block is reserved and made outside the lock, then offered.
+  auto reserve = [&](uint64_t bytes) {
+    if (growth == NodeGrowth::OPTIONAL) return budget.tryReserveMeta(bytes);
+    reserveMeta(bytes);
+    return true;
+  };
   uint64_t blockBytes = ((uint64_t)sizeof(std::atomic<Node*>)) << NodeTable::kBlockBits;
-  reserveMeta(sizeof(Node));
+  if (!reserve(sizeof(Node))) return nullptr;
   Node* node = new (std::nothrow) Node();
   std::atomic<Node*>* spare = nullptr;
   bool full = false;
@@ -803,7 +808,7 @@ Node* Engine::acquireNode(uint32_t home) {
         }
       }
       if (entered || spare) continue;  // Done, or another thread used the place the spare was made for.
-      reserveMeta(blockBytes);
+      if (!reserve(blockBytes)) break;
       spare = new (std::nothrow) std::atomic<Node*>[1u << NodeTable::kBlockBits]();
       if (!spare) {
         budget.releaseMeta(blockBytes);
@@ -811,6 +816,10 @@ Node* Engine::acquireNode(uint32_t home) {
       }
     }
   } catch (...) {
+    if (spare) {
+      delete[] spare;
+      budget.releaseMeta(blockBytes);
+    }
     delete node;
     budget.releaseMeta(sizeof(Node));
     throw;
@@ -822,6 +831,7 @@ Node* Engine::acquireNode(uint32_t home) {
   if (entered) return node;
   delete node;
   budget.releaseMeta(sizeof(Node));
+  if (growth == NodeGrowth::OPTIONAL) return nullptr;
   if (full) throw std::length_error("too many ledger nodes");
   throw std::bad_alloc();
 }
@@ -831,6 +841,57 @@ void Engine::recycleNode(Node* node, uint32_t home) noexcept {
   SpinGuard lock(shard.mu);
   node->next = shard.freeNodes.load(std::memory_order_relaxed);
   shard.freeNodes.store(node, std::memory_order_relaxed);
+}
+
+bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) noexcept {
+  assert(!node);
+  assert(slots == 1 || slots == 2);
+  auto* ledger = dynamic_cast<LedgerImpl*>(&native);
+  auto* pin = pinFile(file);
+  if (!ledger || ledger->unrecorded || ledger->released || !pin || pin->nodes != ledger->pin.nodes) return false;
+  engine = ledger->engine;
+  home = Engine::threadShard();
+  node = engine->acquireNode(home, Engine::NodeGrowth::OPTIONAL);
+  if (!node) return false;
+  image = pin;
+  maxChunks = (uint32_t)(kResidentReadBytes >> pin->shift);
+  SpinGuard guard(node->itemLock);
+  assert(!node->lock.load() && !node->used && !node->live && node->freeHead == kNoRec && !node->next);
+  node->recs[0] = node->recs[1] = {kNoFile, 0, 0};
+  node->used = slots;
+  node->lock.store(&node->itemLock);
+  return true;
+}
+
+const char* ItemRecords::declineScratch() noexcept {
+  resetScratch();
+  return nullptr;
+}
+
+bool ItemRecords::rescueScratch(uint32_t first, uint32_t last) noexcept {
+  if (image->rangeResidentOrRescue(first, last)) return true;
+  node->recs[spare].file = kNoFile;
+  published[spare].first = UINT32_MAX;
+  return false;
+}
+
+void ItemRecords::reset() noexcept {
+  if (!node) return;
+  SpinGuard guard(node->itemLock);
+  node->recs[0].file = node->recs[1].file = kNoFile;
+  published[0].first = published[1].first = UINT32_MAX;
+}
+
+ItemRecords::~ItemRecords() {
+  if (!node) return;
+  {
+    SpinGuard guard(node->itemLock);
+    node->recs[0].file = node->recs[1].file = kNoFile;
+    node->used = 0;
+    node->lock.store(nullptr);
+  }
+  // live and freeHead never participate in a private borrow and still have their pooled values.
+  engine->recycleNode(node, home);
 }
 
 Group* Engine::acquireGroupLocked(Shard& shard) noexcept {
@@ -1064,7 +1125,7 @@ void Engine::prepareLedger(LedgerImpl& ledger) {
     }
   }
   if (needNode) {
-    Node* fresh = acquireNode(ledger.shard);
+    Node* fresh = acquireNode(ledger.shard, NodeGrowth::REQUIRED);
     fresh->lock.store(&group.mu);
     bool linked;
     {

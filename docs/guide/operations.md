@@ -85,7 +85,7 @@ collection deletion or replacement as well. A coherent filesystem snapshot can
 provide the frozen source; otherwise use `luxir pull`, which pins snapshots.
 Plain recursive copying of a running writer provides none of those protections.
 
-Readers ignore publication lock files, unfinished data files (`*.tmp`) and
+Readers ignore publication lock files, node-private temps and
 unrelated names, even if a raw copy included them. These are
 not dependencies and may be omitted. Corruption markers are portable diagnostic
 metadata and should be preserved. A new writer over the copied namespace claims
@@ -264,7 +264,7 @@ and a distinct, stable node id on each node:
 ```
 
 Each node writes only its assigned collections and owns `node/<id>/` for private
-state and publication temps. `write.lock`, `tmp`, `replication.json` and
+state and write temps. `write.lock`, `tmp`, `replication.json` and
 `.luxir-publish.lock` are reserved node ids. The backend refuses followers and
 private roots containing `replication.json`. It excludes `fs` writers on the same
 root and refuses a second writer with the same node id. Run one `shared_fs` node
@@ -477,9 +477,10 @@ By default startup does not hash data files (see
 
 Once the new tip is durable, obsolete manifests and unreferenced data become
 eligible for removal after their retention window and any follower pins expire.
-Writer startup holds older manifests and their files for a full retention window
-and sweeps unreferenced index files from fenced, older epochs; it leaves files of
-newer epochs alone.
+The first sweep after startup (a writer's at open, a follower's after its first
+advance) holds older manifests and their files for one full retention window;
+later sweeps do not extend it. Writer startup sweeps unreferenced index files
+from fenced, older epochs; it leaves files of newer epochs alone.
 Exclusive startup adopts the catalog and cleans up abandoned trees. Shared
 startup cleans up only this node's entries and logs uncataloged trees.
 Once retention is due, removal durably deletes `STATE` first, fencing existing
@@ -494,10 +495,10 @@ Replication pin counters are described in the
 a fixed 60 s idle deadline per socket write, reset as writes complete. Ordinary
 HTTP responses have no write deadline.
 
-Publication temps live in the node-private `tmp/` directory. A writable factory
-empties only that directory after taking its admission locks; read-only opens
-leave it alone. Publication lock files are reserved and hidden from listings.
-Unfinished `*.tmp` data files are ignored by readers.
+Publication and data-file temps live in the node-private `tmp/` directory. A
+write that fails removes its own temp. A writable factory empties only that
+directory after taking its admission locks; read-only opens leave it alone.
+Publication lock files are reserved and hidden from listings.
 
 Retirement removals are not directory-synced: a crash may restore obsolete
 names, but the durable tip does not reference them. If the first conditional
@@ -610,8 +611,9 @@ Two byte counts measure different things and will disagree:
   snapshot. It needs no filesystem access, so it is always reported. It
   excludes in-flight files and files kept only by snapshot pins.
 - `bytes` (present only with `files=true`) is a directory listing of the
-  whole index directory: manifests, in-flight flush and merge output, and
-  pin-retained files. It is normally larger than `committed_bytes`, and can exceed the sum
+  whole index directory: manifests, finished flush and merge output that is
+  not yet published, and pin-retained files. A file still being written is in
+  the node-private temp directory and is not counted. It is normally larger than `committed_bytes`, and can exceed the sum
   of segment bytes. With `segments=true` each segment reports its own `bytes`
   (data + deletes + overlays) and each aux entry reports the bytes of its
   listed files.

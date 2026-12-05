@@ -17,7 +17,7 @@
 using namespace luxir;
 using namespace luxir::test;
 namespace {
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 class Pins final : public PinAccount {
 public:
@@ -99,24 +99,24 @@ TEST(CacheHeadroomTest, ColdMaterializationAfterSwitchKeepsTheOriginalTicket) {
     ReadScope reads(ReadRole::REQUEST, pins);
     ASSERT_TRUE(reads.tryPin(range(file)));
     ReadScopeAccess access(reads);
-    auto firstProbe = access.headroomFile(file);
+    ReadScopeAccess::ItemRead firstProbe(access, file, 1);
     ASSERT_TRUE(firstProbe);
     ReadPart first(file, 0, CHUNK, PartKind::DOCS);
-    ASSERT_NE(nullptr, firstProbe.tryData(first, 0, 1));
+    ASSERT_NE(nullptr, firstProbe.tryBindScratch(first, 0, 1));
     other.emplace(core, source(4 * CHUNK, "two"), nullptr);
-    auto secondProbe = access.headroomFile(*other);
+    ReadScopeAccess::ItemRead secondProbe(access, *other, 1);
     ASSERT_TRUE(secondProbe);
     ReadPart second(*other, 2 * CHUNK, 19, PartKind::DOCS);
-    EXPECT_EQ(nullptr, secondProbe.tryData(second, 0, 19));
+    EXPECT_EQ(nullptr, secondProbe.tryBindScratch(second, 0, 19));
     EXPECT_EQ(0u, core->reclaim(CHUNK, true));
     EXPECT_TRUE(core->stats().draining);
     auto view = reads.pin(second.whole());
     EXPECT_EQ((char)((2 * CHUNK) % 113), view[0]);
     EXPECT_EQ(0u, core->reclaim(2 * CHUNK, true));
-    auto* firstData = firstProbe.tryData(first, 0, 1);
+    auto* firstData = firstProbe.tryBindScratch(first, 0, 1);
     ASSERT_TRUE(firstData);
     EXPECT_EQ((char)0, *firstData);
-    EXPECT_EQ(view.data(), secondProbe.tryData(second, 0, 19));
+    EXPECT_EQ(view.data(), secondProbe.tryBindScratch(second, 0, 19));
     EXPECT_STREQ("headroom", reads.protection());
     EXPECT_EQ(0u, pins->charges);
 #ifndef NDEBUG

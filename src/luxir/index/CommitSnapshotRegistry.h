@@ -63,6 +63,9 @@ private:
   Stats counters;
   Now now;
   const std::chrono::milliseconds retention;
+  // One deadline for all history imported from disk, set by the first sweep.
+  std::optional<Clock::time_point> historyDeadline;
+  std::optional<Clock::time_point> nextExpiry; // Lower bound on outstanding holds.
   bool closed = false;
   std::map<CommitId, Pin> pins;
   // The current snapshot's descriptors by name, rebuilt once per publication

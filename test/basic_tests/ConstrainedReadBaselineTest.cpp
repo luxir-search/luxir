@@ -7,6 +7,7 @@
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/util/random.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -32,7 +33,7 @@ protected:
   std::shared_ptr<StrictStorageCounters> counters() {
     auto previous = std::exchange(StrictStorageCounters::productionEngine, GetParam());
     auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = previous; });
-    return std::make_shared<StrictStorageCounters>(4096);
+    return std::make_shared<StrictStorageCounters>(minCacheChunk());
   }
 
   template<class Check>

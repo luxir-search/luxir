@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
+
 #include "InputFile.h"
 #include "ReadScope.h"
 #include "ScopeOwner.h"
@@ -32,58 +34,89 @@ public:
     return *lastOwner;
   }
 
-  // Recorded ordinal points still use a temporary ledger until their loader changes.
-  class Temporary {
-    friend class ReadScopeAccess;
-    InputFile& file;
-    Entry& entry;
-    cache::PinFile* headroomFile;
-
-    Temporary(InputFile& file, Entry& entry, cache::PinFile* headroomFile)
-        : file(file), entry(entry), headroomFile(headroomFile) {}
-
-  public:
-    [[gnu::always_inline]] std::optional<ReadView> tryPin(const ReadRange& range) const try {
-      assert(&range.file() == &file);
-      const auto& extent = range.extent();
-      check(file, extent, range.kind());
-      if (headroomFile) return cache::tryPinHeadroom(headroomFile->nodes, *headroomFile, extent);
-      return tryChecked(entry, file, extent, range.kind());
-    } catch (...) {
-      rethrowStorageReadError();
-    }
-  };
-
-  Temporary temporary(InputFile& file, ReadScope& temporaryScope) try {
-    assert(!file.directImage);
-    auto& requestOwner = owner(file);
-    // An enrolled headroom owner already protects the resident bytes.
-    if (requestOwner.headroom()) return Temporary(file, requestOwner, file.pinImage);
-    return Temporary(file, owner(temporaryScope, file), nullptr);
-  } catch (...) {
-    rethrowStorageReadError();
-  }
-
   std::optional<ReadView> tryPin(const ReadRange& range);
 
-  // Borrows one native file for the life of the enrolled request.
-  class HeadroomFile {
-    friend class ReadScopeAccess;
-    InputFile* file = nullptr; // The open file owns the native image.
-    const cache::PinFile* image = nullptr; // Non-null only with a live headroom ticket.
-    bool checksParts = true; // Wrappers can override the native file's no-op typed check.
-  public:
-    explicit operator bool() const noexcept { return image != nullptr; }
-    [[gnu::always_inline]] const char* tryData(const ReadPart& part, uint64_t start, uint64_t bytes) const try {
-      assert(image && bytes);
-      if (part.input != file) [[unlikely]] throw std::invalid_argument("headroom read names another file");
+  // One native file for a synchronous cursor. The request and open input outlive node return.
+  // Headroom borrows its ticket. In recording, each slot protects at most 512 KiB until
+  // replaced or reset. Drop all views and reset before any wait.
+  class ItemRead {
+    InputFile* file = nullptr; // Non-null after successful native selection.
+    cache::PinFile* headroom = nullptr; // Fast path, protected by the enrolled request.
+    bool checksParts = true; // Input wrappers may have a nontrivial typed check.
+    cache::ItemRecords records;
+
+    [[gnu::always_inline]] uint64_t checkedOffset(const ReadPart& part, uint64_t start, uint64_t bytes) const {
+      assert(bytes);
+      if (part.input != file) [[unlikely]] throw std::invalid_argument("item read names another file");
       uint64_t offset = part.bounds.checkedSubrangeOffset(start, bytes);
       if (checksParts) [[unlikely]] check(*file, offset, bytes, part.partKind);
-      return cache::residentAddress(*image, offset, offset + bytes);
+      return offset;
+    }
+    [[gnu::always_inline]] const char* bindHeadroom(const ReadPart& part, uint64_t start, uint64_t bytes) const try {
+      uint64_t offset = checkedOffset(part, start, bytes);
+      return cache::residentAddress(*headroom, offset, offset + bytes);
     } catch (...) { rethrowStorageReadError(); }
-  };
 
-  HeadroomFile headroomFile(InputFile& file);
+    template<bool Promote>
+    const char* bindRecorded(const ReadPart& part, uint64_t start, uint64_t bytes);
+
+    void open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent);
+
+    struct Decline {
+      const char* operator()() const noexcept { return nullptr; }
+    };
+
+    template<bool Promote, class Fallback>
+    [[gnu::always_inline]] const char* tryBind(const ReadPart& part, uint64_t start, uint64_t bytes,
+                                              Fallback&& fallback) {
+      if (headroom) [[likely]] return bindHeadroom(part, start, bytes);
+      if (file) {
+        assert(bytes);
+        if (checksParts || part.input != file || start > part.bounds.length() ||
+            bytes > part.bounds.length() - start) [[unlikely]] {
+          return bindRecorded<Promote>(part, start, bytes);
+        }
+        uint64_t offset = part.bounds.offset() + start;
+        if constexpr (Promote) return records.tryBindCurrent(offset, bytes);
+        return records.tryBindScratch(offset, bytes);
+      }
+      return fallback();
+    }
+
+  public:
+    ItemRead() = default;
+    ItemRead(ReadScopeAccess& pins, InputFile& input, uint32_t slots = 2) { open(pins, input, slots); }
+    // Select one slot only if the adjacent parts fit, including on a short final chunk.
+    ItemRead(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit);
+    ItemRead(const ItemRead&) = delete;
+    ItemRead& operator=(const ItemRead&) = delete;
+
+    // Select a file once, outside the bind loop. Resource exhaustion leaves the loan empty.
+    void open(ReadScopeAccess& pins, InputFile& input, uint32_t slots = 2);
+    explicit operator bool() const noexcept { return file != nullptr; }
+
+    // A nonempty scratch bind lasts until the next scratch bind, promotion or reset.
+    // The fallback runs only for an empty ItemRead.
+    template<class Fallback = Decline>
+    [[gnu::always_inline]] const char* tryBindScratch(const ReadPart& part, uint64_t start, uint64_t bytes,
+                                                     Fallback fallback = {}) {
+      return tryBind<false>(part, start, bytes, fallback);
+    }
+
+    // Check each kind separately and bind both views in one scratch slot.
+    std::optional<std::array<ReadView, 2>> tryBindAdjacent(const ReadRange& first, const ReadRange& second);
+
+    // For two-slot readers. A successful promotion survives scratch binds; a failure preserves
+    // the previous current view. The fallback runs only for an empty ItemRead.
+    template<class Fallback = Decline>
+    [[gnu::always_inline]] const char* tryBindCurrent(const ReadPart& part, uint64_t start, uint64_t bytes,
+                                                     Fallback fallback = {}) {
+      return tryBind<true>(part, start, bytes, fallback);
+    }
+    // End the scratch borrow without returning the loan or clearing a current view.
+    void resetScratch() noexcept { if (records) records.resetScratch(); }
+    void reset() noexcept { records.reset(); }
+  };
 
   static ReadExtent extent(InputFile& file, uint64_t offset, uint64_t bytes) {
     return ReadExtent(file.imageBytes, offset, bytes);

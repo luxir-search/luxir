@@ -30,6 +30,8 @@ class CompoundFileTest : public ::testing::Test {
 protected:
   std::string path = "/tmp/luxir-compound-XXXXXX";
 
+  std::filesystem::path tempDirectory() const { return std::filesystem::path(path) / "node/tmp"; }
+
   void SetUp() override { ASSERT_NE(nullptr, ::mkdtemp(path.data())); }
 
   void TearDown() override {
@@ -91,8 +93,9 @@ TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
   EXPECT_EQ(target, out->getFile());
   EXPECT_EQ(payload.size(), out.pos());
   EXPECT_EQ(0, budget.reservedBytes());
-  auto spillName = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
-  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / (spillName + ".tmp")));
+  auto temp = std::filesystem::directory_iterator(tempDirectory());
+  ASSERT_NE(temp, std::filesystem::directory_iterator());
+  EXPECT_GT(temp->file_size(), 0u);
   out->unsafeWrite("yz", 2);
   auto spill = writer.finishStream(std::move(out));
 
@@ -222,16 +225,19 @@ TEST_F(CompoundFileTest, StagedBudgetReleasedOnFinishAndAbandon) {
 TEST_F(CompoundFileTest, AbandoningSpillLeavesSegmentUnfinishable) {
   FSDirectory dir(path);
   PostingsWriter writer(dir, 1, 1, 1);
-  auto spillName = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
-  auto tmp = std::filesystem::path(path) / (spillName + ".tmp");
+  std::filesystem::path temp;
   uint64_t flushedSize;
   {
     auto out = writer.getOutputStream();
     out->writeBytes(std::string(PostingsWriter::RAM_SPILL_BYTES + 1, 'x'));
     ASSERT_GT(out->buffered(), 0u);
-    flushedSize = std::filesystem::file_size(tmp);
+    auto entry = std::filesystem::directory_iterator(tempDirectory());
+    ASSERT_NE(entry, std::filesystem::directory_iterator());
+    temp = entry->path();
+    flushedSize = entry->file_size();
   }
-  EXPECT_EQ(flushedSize, std::filesystem::file_size(tmp));
+  EXPECT_GT(flushedSize, 0u);
+  EXPECT_EQ(flushedSize, std::filesystem::file_size(temp));
   test::writeUnversionedRuns(writer);
   EXPECT_THROW(writer.finish(), std::logic_error);
 }
@@ -331,7 +337,6 @@ TEST_F(CompoundFileTest, FailedSegmentFileCreationAbortsAndCleansUp) {
     auto postingsSegId = postings.segId;
     auto epoch = postings.creatorEpoch;
     auto key = Postings::segmentKey(postingsSegId, epoch);
-    auto spillName = Postings::getIndexFileName(key, 1);
     auto failedName = Postings::getIndexFileName(key, failedFile);
     std::string payload(PostingsWriter::RAM_SPILL_BYTES + 1, 'x');
     if (failedFile == 0) {
@@ -339,7 +344,7 @@ TEST_F(CompoundFileTest, FailedSegmentFileCreationAbortsAndCleansUp) {
       auto first = postings.getOutputStream();
       first->writeBytes(payload);
       ASSERT_EQ(1u, postings.finishStream(std::move(first)).location.filenum());
-      ASSERT_TRUE(std::filesystem::exists(std::filesystem::path(path) / (spillName + ".tmp")));
+      ASSERT_FALSE(std::filesystem::is_empty(tempDirectory()));
     }
     inverter.startDoc();
     inverter.getIndexHandler("tag").index(inverter, std::string_view(payload));
@@ -359,6 +364,7 @@ TEST_F(CompoundFileTest, FailedSegmentFileCreationAbortsAndCleansUp) {
     }
     writer.updateGraph->wait_for_all();
     EXPECT_EQ(0, budget.reservedBytes());
+    EXPECT_TRUE(std::filesystem::is_empty(tempDirectory()));
     for (const auto& entry : std::filesystem::directory_iterator(path)) {
       EXPECT_FALSE(entry.path().filename().string().starts_with(Postings::getIndexFileNamePrefix(postingsSegId, epoch)));
     }

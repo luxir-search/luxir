@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/ResidentRead.h"
@@ -22,8 +23,6 @@ class SearchRequest;
 class IndexReader;
 class segdoc;
 struct StoredReq;
-struct NativeValueOutput;
-struct IpValueOutput;
 namespace api { struct ArrStr; }
 
 class RetrievalBatch {
@@ -64,18 +63,17 @@ private:
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
-  ReadScope bodyPins; // Short-lived recorded pins for ordinal point values.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
   void resolveSpills();
   void settle(Frontier& reads, Frontier* persistent = nullptr) const;
   void enqueueStored(StoredRun&& run);
+  void enqueueOrdinal(OrdinalRun&& run);
   void resolveLimitedStored(std::pmr::vector<StoredRun>& runs, StoredScratch& buffers);
   void prepareStored(StoredRun& run, Frontier& reads, Frontier* persistent);
   bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
   void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored,
              std::pmr::vector<OrdinalRun>& ordinals);
-  void checkCancelled() const;
   static void writePoints(TermsEnum& terms, std::span<const Miss> points);
 
 public:
@@ -85,6 +83,7 @@ public:
     PostingsReader& reader;
     const DecodedFieldRecord& field;
     std::optional<ResidentRead> cover; // The cover outlives the enum.
+    ReadScopeAccess::ItemRead itemRead; // Its record outlives the enum's exact block.
     TermsEnum terms;
     ReadScopeAccess pins;
     bool entitled; // Checked once for this dictionary.
@@ -101,7 +100,6 @@ public:
     const char* offsetData = nullptr; // A null pointer represents a miss or a width-zero table.
     int32_t lastAttemptedBlock = -1; // Independent of the block still bound after a miss.
     BlockExtent attemptedExtent; // Validated location to carry across a payload miss.
-    ReadScopeAccess::HeadroomFile headroom; // The enrolled file, if it supports native probes.
     bool choseExact = false; // File support and request mode were determined once.
     std::pmr::vector<Miss> misses;
 
@@ -120,7 +118,6 @@ public:
     void discardOnError() noexcept;
     void selectExact();
     const char* pinData(const ReadPart& part, uint64_t start, uint64_t bytes);
-    const char* exactData(const ReadPart& part, uint64_t start, uint64_t bytes);
     const char* routeBlock(int32_t block, uint64_t firstBit);
     void bindDictionaryViews(ReadView blocks, ReadView offsets);
     bool seekBlock(int32_t ordinal);
@@ -153,16 +150,42 @@ public:
   void deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
                           std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
                           std::pmr::memory_resource& output, uint64_t flags);
-  struct OrdinalSource {
-    const char* whole = nullptr; // Values followed by records, protected by the request.
+  class OrdinalSource {
+    friend class RetrievalBatch;
+    std::optional<ReadScopeAccess::ItemRead> cover; // A one-slot recording loan through this run's decode.
+
+    void dropCover() noexcept;
+    OrdinalSource(RetrievalBatch& batch, PostingsReader& reader, const DecodedFieldRecord& field, size_t rows);
+
+  public:
+    const char* whole = nullptr; // Values followed by records, protected through decode.
     bool points = false;
+    ~OrdinalSource();
+    void releaseCover() noexcept { if (cover) dropCover(); }
   };
-  OrdinalSource ordinalSource(PostingsReader& reader, const DecodedFieldRecord& field);
-  template <typename Output>
-  void loadOrdinalPoints(PostingsReader& reader, const DecodedFieldRecord& field, FieldType& type,
-                         std::span<uint32_t> rows, std::span<const segdoc> segDocs,
-                         std::span<std::string_view> single, std::span<api::ArrStr> multiple,
-                         uint8_t* present, std::pmr::memory_resource& outputMemory, const Output& output);
+  OrdinalSource ordinalSource(PostingsReader& reader, const DecodedFieldRecord& field, size_t rows);
+  struct OrdinalOutput {
+    std::span<std::string_view> single;
+    std::span<api::ArrStr> multiple;
+    uint8_t* present; // Optional presence bitmap for scalar output rows.
+    std::pmr::memory_resource* memory;
+    Destination::Writer writer; // Null selects IP conversion in deferred work.
+    std::string_view source; // Stable schema name for deferred IP conversion.
+  };
+  class OrdinalMisses {
+    friend class RetrievalBatch;
+    struct Delete { void operator()(OrdinalRun* run) const noexcept; };
+    std::unique_ptr<OrdinalRun, Delete> run; // Allocated on the first missing point.
+  public:
+    explicit operator bool() const noexcept { return run != nullptr; }
+  };
+  void deferOrdinalPoint(OrdinalMisses& misses, PostingsReader& reader, const DecodedFieldRecord& field,
+                         int32_t doc, uint32_t row, const OrdColumnFormat::PredictedBlockInfo& prediction,
+                         OrdinalOutput output);
+  void deferOrdinalRows(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                        std::span<const segdoc> segDocs, OrdinalOutput output);
+  void finish(OrdinalMisses misses, bool knownPresent);
+  void checkCancelled() const;
   ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
   void defer(Dictionary& dictionary, int32_t ord, Destination destination);
   void finish(Dictionary& dictionary);

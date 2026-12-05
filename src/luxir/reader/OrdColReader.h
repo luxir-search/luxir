@@ -253,6 +253,19 @@ public:
       assert(ord <= INT32_MAX);
       return (int32_t)ord;
     }
+
+    template<field_parts::OrdMode Mode>
+    int32_t valueAt(int64_t index) const {
+      uint32_t ord;
+      if constexpr (Mode == field_parts::OrdMode::DIRECT) {
+        ord = col.directValueAt(index);
+      } else {
+        static_assert(Mode == field_parts::OrdMode::PREDICTED);
+        ord = col.predictedValueAt(index);
+      }
+      assert(ord <= INT32_MAX);
+      return (int32_t)ord;
+    }
   };
 
   // The `count` values from index `start`, a multiple of BULK_SIZE, in one
@@ -492,6 +505,8 @@ class OrdColReader::Points {
   }
 
 public:
+  class Cursor;
+
   struct Value {
     LinearPack::Window window;
     field_parts::Slice slice;

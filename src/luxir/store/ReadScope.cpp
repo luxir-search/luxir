@@ -3,6 +3,7 @@
 #include "ReadScopeAccess.h"
 #include "CacheRound.h"
 #include "InputFile.h"
+#include "ResidentRead.h"
 #include "StorageReadError.h"
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
@@ -68,21 +69,68 @@ std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
   } catch (...) { rethrowStorageReadError(); }
 }
 
-ReadScopeAccess::HeadroomFile ReadScopeAccess::headroomFile(InputFile& file) try {
-  HeadroomFile result;
-  if (!allowsResidentRead() || !file.pinImage) return result;
-  auto& entry = owner(file);
-  if (!entry.headroom()) return result;
+void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots) {
+  open(pins, input, slots, false);
+}
+
+ReadScopeAccess::ItemRead::ItemRead(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
+                                    uint32_t chunkLimit) {
+  if (ResidentRead::fitsAdjacent(first, second, chunkLimit)) open(pins, first.file(), 1, true);
+}
+
+void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent) try {
+  assert(!file && (slots == 1 || slots == 2));
+  auto* image = input.pinImage;
+  if (!pins.allowsResidentRead() || !image) return;
+  auto& entry = pins.owner(input);
   auto* nodes = entry.pinNodes();
-  if (!nodes) return result;
-  auto* image = file.pinImage;
+  if (!nodes) return;
   if (image->nodes != nodes) throw std::invalid_argument("cache: file belongs to another cache");
-  if (image->size != file.imageBytes) throw std::invalid_argument("cache: the extent names another file size");
-  result.file = &file;
-  result.image = image;
-  result.checksParts = dynamic_cast<CachedInputFile*>(&file) == nullptr;
-  return result;
+  if (image->size != input.imageBytes) throw std::invalid_argument("cache: the extent names another file size");
+  if (entry.headroom()) headroom = image;
+  // Exact reads use ordinary pins on oversized chunks. A fitted union may use just the tail.
+  else if ((!fittingAdjacent && image->chunkBytes() > cache::kResidentReadBytes) || !entry.pin ||
+           !records.tryCheckout(*entry.ledger, *input.imageState, slots)) return;
+  file = &input;
+  checksParts = dynamic_cast<CachedInputFile*>(&input) == nullptr;
 } catch (...) { rethrowStorageReadError(); }
+
+std::optional<std::array<ReadView, 2>> ReadScopeAccess::ItemRead::tryBindAdjacent(
+    const ReadRange& first, const ReadRange& second) try {
+  if (!file) return std::nullopt;
+  const auto& a = first.extent();
+  const auto& b = second.extent();
+  if (&first.file() != file || &second.file() != file || a.end() != b.offset()) {
+    if (records) records.resetScratch();
+    return std::nullopt;
+  }
+  if (b.end() == a.offset()) {
+    if (records) records.resetScratch();
+    return std::array<ReadView, 2>();
+  }
+  ReadScopeAccess::checkPart(*file, a, first.kind());
+  ReadScopeAccess::checkPart(*file, b, second.kind());
+  const char* data = headroom ? cache::residentAddress(*headroom, a.offset(), b.end())
+                              : records.tryBindScratch(a.offset(), b.end() - a.offset());
+  if (!data) return std::nullopt;
+  return std::array{ReadView(data, (size_t)a.length()), ReadView(data + a.length(), (size_t)b.length())};
+} catch (...) {
+  if (records) records.resetScratch();
+  rethrowStorageReadError();
+}
+
+template<bool Promote>
+const char* ReadScopeAccess::ItemRead::bindRecorded(const ReadPart& part, uint64_t start, uint64_t bytes) try {
+  uint64_t offset = checkedOffset(part, start, bytes);
+  if constexpr (Promote) return records.tryBindCurrent(offset, bytes);
+  return records.tryBindScratch(offset, bytes);
+} catch (...) {
+  records.resetScratch();
+  rethrowStorageReadError();
+}
+
+template const char* ReadScopeAccess::ItemRead::bindRecorded<false>(const ReadPart&, uint64_t, uint64_t);
+template const char* ReadScopeAccess::ItemRead::bindRecorded<true>(const ReadPart&, uint64_t, uint64_t);
 
 void ReadScopeAccess::check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind) {
   check(file, extent(file, offset, bytes), kind);

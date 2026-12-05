@@ -89,8 +89,10 @@ public:
 };
 }
 
-StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAmplification, bool headroom)
-    : allocations(std::make_shared<StrictAllocations>()), observer(std::make_shared<StrictReadObserver>()) {
+StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAmplification, bool headroom,
+                                             std::shared_ptr<AllocationAccount> account)
+    : allocations(account ? std::move(account) : std::make_shared<StrictAllocations>()),
+      observer(std::make_shared<StrictReadObserver>()) {
   constexpr uint64_t budget = 256ULL << 20;
   if (productionEngine) {
     cache::CacheOptions options;

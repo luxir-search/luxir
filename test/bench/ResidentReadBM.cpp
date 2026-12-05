@@ -9,6 +9,7 @@
 #include <latch>
 #include <thread>
 
+#include "luxir/codec/LinearPack.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/search/SearchEngine.h"
 #include "luxir/server/LuxirNode.h"
@@ -32,7 +33,7 @@ void countDecline(Read& read, std::array<uint64_t, 4>& causes) {
 }
 
 enum class Placement { SAME, SIBLINGS, DISJOINT };
-enum class Protection { RESIDENT, RECORDED, DIRECT };
+enum class Protection { RESIDENT, RECORDED, ITEM, DIRECT };
 
 template <Protection protection, bool decodeFrame = false>
 void BM_ResidentRead(benchmark::State& state, Placement placement, bool withReclaimer, bool crossing = false) {
@@ -124,12 +125,19 @@ void BM_ResidentRead(benchmark::State& state, Placement placement, bool withRecl
       if constexpr (protection == Protection::RECORDED) {
         run([&] {
           auto temporary = request->makeReadScope();
-          auto pin = pins.temporary(file, temporary);
-          if (auto view = pin.tryPin(range)) {
+          if (auto view = temporary.tryPin(range)) {
             consume(*view);
             return true;
           }
           return false;
+        });
+      } else if constexpr (protection == Protection::ITEM) {
+        ReadScopeAccess::ItemRead read(pins, file, 1);
+        run([&] {
+          auto* data = read.tryBindScratch(part, range.extent().offset(), frameBytes);
+          if (!data) return false;
+          consume(ReadView(data, frameBytes));
+          return true;
         });
       } else if constexpr (protection == Protection::DIRECT) {
         auto view = warm.pin(range);
@@ -206,6 +214,8 @@ RESIDENT_CELL(RECORDED, disjoint, DISJOINT, false);
 RESIDENT_CELL(RECORDED, same_reclaim, SAME, true);
 RESIDENT_CELL(RECORDED, siblings_reclaim, SIBLINGS, true);
 RESIDENT_CELL(RECORDED, disjoint_reclaim, DISJOINT, true);
+RESIDENT_CELL(ITEM, same, SAME, false);
+RESIDENT_CELL(ITEM, disjoint, DISJOINT, false);
 #undef RESIDENT_CELL
 
 BENCHMARK_CAPTURE(BM_ResidentRead<Protection::RESIDENT>, crossing, Placement::SAME, false, true)
@@ -292,6 +302,61 @@ REUSE_CELL(direct, DIRECT);
 REUSE_CELL(single, SINGLE);
 REUSE_CELL(adjacent, ADJACENT);
 #undef REUSE_CELL
+
+template<bool Bind, bool Disjoint>
+void BM_OrdinalScalarBind(benchmark::State& state) {
+  constexpr uint64_t bytes = 4 * chunk;
+  constexpr uint32_t width = 12;
+  auto data = std::make_shared<char[]>(bytes);
+  auto source = std::make_shared<RAMReadSource>(data, bytes, ReadIdentity{"bench", "ordinal-bind", "file", "1"});
+  cache::CacheOptions options;
+  const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
+  options.headroom = !headroom || std::string_view(headroom) != "0";
+  options.chunkBytes = chunk;
+  options.reclaimReserveBytes = 0;
+  auto cache = std::make_shared<cache::RangeCache>(options);
+  CachedInputFile file(cache, source, {});
+  auto part = ReadPart::wholeFile(file, PartKind::COLUMN);
+  {
+    ReadScope warm(ReadRole::OPERATION, {});
+    warm.pin(part.whole());
+  }
+  auto req = test::localReq(LuxirTest::luxirNode->getSearchEngine());
+  ReadScopeAccess pins(req->readScope);
+  ReadScopeAccess::ItemRead item(pins, file, 1);
+  uint32_t doc = 0;
+  uint64_t base = 0;
+  bool ok = true;
+  PerfCounts counts;
+  bool active = counts.start();
+  for (auto _ : state) {
+    uint64_t bit = (uint64_t)doc * width;
+    uint64_t start = base + (bit >> 3);
+    uint32_t shift = (uint32_t)bit & 7;
+    const char* view;
+    if constexpr (Bind) {
+      view = item.tryBindScratch(part, start, (shift + width + 7) >> 3);
+      if (!view) { ok = false; break; }
+    } else {
+      view = data.get() + start;
+    }
+    benchmark::DoNotOptimize(LinearPack::select64AtBit(view, shift, LinearPack::mask32(width)));
+    // Stay inside a chunk in the same arm, or alternate two disjoint chunks.
+    doc = (doc + 33) & 2047;
+    if constexpr (Disjoint) base ^= 2 * chunk;
+  }
+  auto sample = active ? counts.stop() : PerfCounts::Sample{};
+  if (!ok || !sample.running) {
+    state.SkipWithError(ok ? "hardware counters unavailable" : "warm ordinal bind declined");
+    return;
+  }
+  state.counters["instructions/window"] = sample.instructions * sample.scale() / state.iterations();
+}
+
+BENCHMARK(BM_OrdinalScalarBind<false, false>)->Name("Tuning/BM_OrdinalScalarBind/direct_same")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<true, false>)->Name("Tuning/BM_OrdinalScalarBind/item_same")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<false, true>)->Name("Tuning/BM_OrdinalScalarBind/direct_disjoint")->Iterations(200'000);
+BENCHMARK(BM_OrdinalScalarBind<true, true>)->Name("Tuning/BM_OrdinalScalarBind/item_disjoint")->Iterations(200'000);
 
 // Isolated instruction counts for the operations in a successful, one-lane bind.
 template<class File>

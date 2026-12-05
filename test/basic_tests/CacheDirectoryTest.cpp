@@ -18,7 +18,7 @@ using namespace luxir::test;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 cache::CacheOptions options(uint64_t budget = 4ULL << 20) {
   cache::CacheOptions result;

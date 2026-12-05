@@ -20,6 +20,7 @@
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/util/Signal.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
 #include "test/LocalReq.h"
@@ -128,7 +129,7 @@ public:
 
   const Images images;
   const bool gated;
-  StrictStorageCounters counts = StrictStorageCounters(4096);
+  StrictStorageCounters counts = StrictStorageCounters(minCacheChunk());
   std::map<std::string, LiveSource, std::less<>> liveSources;
   std::vector<uint64_t> advisedBytes;
 

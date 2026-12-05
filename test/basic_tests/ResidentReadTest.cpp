@@ -12,14 +12,17 @@
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ResidentRead.h"
+#include "luxir/store/StorageAllocationAccount.h"
 #include "luxir/store/cache/CachedInputFile.h"
 #include "luxir/util/ApiError.h"
+#include "test/CacheTestUtils.h"
 
 namespace luxir::test {
 namespace {
 
 using cache::HookPoint;
-constexpr uint64_t chunk = 4096;
+const uint64_t chunk = minCacheChunk();
+const uint32_t boundChunks = (uint32_t)(cache::kResidentReadBytes / chunk); // One bind's physical bound.
 
 class Entitlement final : public PinAccount {
   bool unlimited;
@@ -38,14 +41,14 @@ struct CacheImage {
   ReadScopeAccess pins{request};
 
   explicit CacheImage(bool headroom = false, std::function<void(HookPoint)> hook = {}, uint32_t chunks = 4,
-                      std::function<bool()> discard = {}, uint64_t trim = 0) {
-    uint64_t size = chunks * chunk - trim;
+                      std::function<bool()> discard = {}, uint64_t trim = 0, uint64_t chunkBytes = chunk) {
+    uint64_t size = chunks * chunkBytes - trim;
     auto bytes = std::shared_ptr<char[]>(new char[size]);
     for (uint64_t i = 0; i < size; ++i) bytes[i] = expected(i);
     source = std::make_shared<RAMReadSource>(bytes, size, ReadIdentity{"test", "resident", "file", "1"});
     cache::CacheOptions opts;
     opts.headroom = headroom;
-    opts.chunkBytes = chunk;
+    opts.chunkBytes = chunkBytes;
     opts.capacityBytes = 8 * 1024 * 1024;
     opts.reclaimReserveBytes = 0;
     opts.testHook = std::move(hook);
@@ -141,24 +144,184 @@ TEST(ResidentReadTest, AdjacentViewsKeepTheirTypedChecks) {
   }
 }
 
+TEST(ItemReadTest, RefusedCheckoutLeavesOrdinaryPinsAvailable) {
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  auto metadata = std::make_shared<StorageMemory>(budget);
+  cache::CacheOptions options;
+  options.headroom = false;
+  options.evict = true;
+  options.chunkBytes = chunk;
+  options.reclaimReserveBytes = 0;
+  auto cache = std::make_shared<cache::RangeCache>(options, std::make_shared<StorageAllocationAccount>(metadata));
+  auto bytes = std::make_shared<char[]>(2 * chunk);
+  bytes[0] = 'a';
+  bytes[chunk] = 'b';
+  auto source = std::make_shared<RAMReadSource>(bytes, 2 * chunk, ReadIdentity{"test", "item", "file", "1"});
+  CachedInputFile file(cache, source, nullptr);
+  auto part = ReadPart::wholeFile(file, PartKind::TERM_BLOCKS);
+  auto target = part.subrange(chunk, 1);
+  {
+    ReadScope warm(ReadRole::OPERATION, {});
+    ASSERT_EQ('b', warm.pin(target)[0]);
+  }
+  ReadScope scope(ReadRole::REQUEST, std::make_shared<Entitlement>());
+  ReadScopeAccess pins(scope);
+  ASSERT_EQ('a', scope.pin(part.subrange(0, 1))[0]);
+  auto before = cache->stats();
+  ASSERT_EQ(1u, before.ledgerNodes);
+  ASSERT_EQ(1u, cache->ledgerNodes(*pins.owner(file).ledger));
+  auto reserve = StorageCharge(metadata, budget - metadata->bytes());
+  ReadScopeAccess::ItemRead item(pins, file);
+  EXPECT_FALSE(item);
+  ReadScopeAccess::ItemRead adjacent(pins, target, part.subrange(chunk + 1, 0), 1);
+  EXPECT_FALSE(adjacent);
+  auto declined = cache->stats();
+  EXPECT_EQ(before.admissionAttempts, declined.admissionAttempts);
+  EXPECT_EQ(before.discardedChunks, declined.discardedChunks);
+  const char* data = item.tryBindScratch(part, chunk, 1, [&] { return scope.pin(target).data(); });
+  ASSERT_NE(nullptr, data);
+  EXPECT_EQ('b', *data);
+  EXPECT_EQ(before.fetches, cache->stats().fetches);
+}
+
+TEST(ItemReadTest, AdjacentViewsShareOneRecord) {
+  CacheImage f;
+  f.warm();
+  TypedDictionary file(f);
+  auto blocks = file.range(chunk - 3, 3, PartKind::TERM_BLOCKS);
+  auto offsets = file.range(chunk, 5, PartKind::TERM_OFFSETS);
+  ReadScopeAccess::ItemRead item(f.pins, blocks, offsets, 2);
+  ASSERT_TRUE(item);
+  auto views = item.tryBindAdjacent(blocks, offsets);
+  ASSERT_TRUE(views);
+  EXPECT_EQ(0u, f.count(0) + f.count(1));
+  EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  ASSERT_EQ(cache::RESIDENT, f.lane(1));
+  ASSERT_EQ(3u, (*views)[0].size());
+  ASSERT_EQ(5u, (*views)[1].size());
+  for (uint32_t i = 0; i < 3; ++i) EXPECT_EQ(f.expected(chunk - 3 + i), (*views)[0][i]);
+  for (uint32_t i = 0; i < 5; ++i) EXPECT_EQ(f.expected(chunk + i), (*views)[1][i]);
+  auto wrong = file.range(chunk, 5, PartKind::TERM_BLOCKS);
+  EXPECT_THROW(item.tryBindAdjacent(blocks, wrong), std::invalid_argument);
+  EXPECT_EQ(2 * chunk, f.cache->reclaim(4 * chunk, true));
+
+  f.warm(0, chunk - kReadViewSlack);
+  auto empty = file.range(chunk, 0, PartKind::TERM_OFFSETS);
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  ASSERT_EQ(cache::ABSENT, f.lane(1));
+  EXPECT_FALSE(item.tryBindAdjacent(blocks, empty));
+  EXPECT_EQ(chunk, f.cache->reclaim(4 * chunk, true));
+}
+
+TEST(ItemReadTest, AdjacentTailFitsOnOversizedFile) {
+  constexpr uint64_t large = 1024 * 1024;
+  CacheImage f(false, {}, 2, {}, large - 53, large);
+  f.warm(large, 53);
+  ReadScopeAccess::ItemRead exact(f.pins, *f.file, 1);
+  EXPECT_FALSE(exact);
+  auto first = f.range(large, 16);
+  auto second = f.range(large + 16, 37);
+  ReadScopeAccess::ItemRead cover(f.pins, first, second, 1);
+  ASSERT_TRUE(cover);
+  auto views = cover.tryBindAdjacent(first, second);
+  ASSERT_TRUE(views);
+  EXPECT_EQ(0u, f.cache->reclaim(large, true));
+  ASSERT_EQ(cache::RESIDENT, f.lane(1));
+  EXPECT_EQ(f.expected(large), (*views)[0].front());
+  EXPECT_EQ(f.expected(large + 52), (*views)[1].back());
+}
+
+TEST(ItemReadTest, ThirtyTwoAdjacentHoldersProtectOneChunk) {
+  CacheImage f;
+  f.warm(0, 16);
+  auto first = f.range(0, 3);
+  auto second = f.range(3, 5);
+  std::array<std::optional<ReadScopeAccess::ItemRead>, 32> holders;
+  std::optional<std::array<ReadView, 2>> view;
+  for (auto& holder : holders) {
+    holder.emplace(f.pins, first, second, 1);
+    view = holder->tryBindAdjacent(first, second);
+    ASSERT_TRUE(view);
+  }
+  EXPECT_EQ(0u, f.count(0));
+  for (size_t i = 0; i + 1 < holders.size(); ++i) holders[i].reset();
+  EXPECT_EQ(0u, f.cache->reclaim(chunk, true));
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  EXPECT_EQ(f.expected(7), (*view)[1].back());
+  holders.back().reset();
+  EXPECT_EQ(chunk, f.cache->reclaim(chunk, true));
+  EXPECT_EQ(cache::ABSENT, f.lane(0));
+}
+
+TEST(ItemReadTest, ThrowingScratchCheckReleasesOnlyTheScratchSlot) {
+  CacheImage f;
+  f.warm();
+  TypedDictionary file(f);
+  auto blocks = ReadPart(file, 0, chunk, PartKind::TERM_BLOCKS);
+  auto offsets = ReadPart(file, chunk, chunk, PartKind::TERM_OFFSETS);
+  auto wrong = ReadPart(file, chunk, chunk, PartKind::TERM_BLOCKS);
+  ReadScopeAccess::ItemRead item(f.pins, file);
+  ASSERT_TRUE(item);
+  auto* current = item.tryBindCurrent(blocks, 0, 1);
+  ASSERT_NE(nullptr, current);
+  ASSERT_NE(nullptr, item.tryBindScratch(offsets, 0, 1));
+  EXPECT_THROW(item.tryBindScratch(wrong, 0, 1), std::invalid_argument);
+  EXPECT_EQ(3 * chunk, f.cache->reclaim(4 * chunk, true));
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  EXPECT_EQ(cache::ABSENT, f.lane(1));
+  EXPECT_EQ(nullptr, item.tryBindScratch(offsets, 0, 1));
+  EXPECT_EQ(f.expected(0), *current);
+}
+
+TEST(ItemReadTest, ScratchReleaseKeepsCurrentAndLoan) {
+  CacheImage f;
+  f.warm(0, 2 * chunk - kReadViewSlack);
+  auto part = ReadPart::wholeFile(*f.file, PartKind::STORED);
+  ReadScopeAccess::ItemRead item(f.pins, *f.file);
+  auto* current = item.tryBindCurrent(part, 0, 1);
+  ASSERT_NE(nullptr, current);
+  ASSERT_NE(nullptr, item.tryBindScratch(part, chunk, 1));
+  item.resetScratch();
+  EXPECT_EQ(chunk, f.cache->reclaim(2 * chunk, true));
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  EXPECT_EQ(f.expected(0), *current);
+  EXPECT_EQ(nullptr, item.tryBindScratch(part, chunk, 1));
+  f.warm(chunk, 1);
+  auto* again = item.tryBindScratch(part, chunk, 1);
+  ASSERT_NE(nullptr, again);
+  EXPECT_EQ(f.expected(chunk), *again);
+}
+
+TEST(ItemReadTest, OnlyAnEntitledRequestCanBorrowAFile) {
+  CacheImage f;
+  for (auto role : {ReadRole::REQUEST, ReadRole::OPERATION, ReadRole::PERSISTENT}) {
+    ReadScope scope(role, std::make_shared<Entitlement>(role != ReadRole::REQUEST));
+    ReadScopeAccess pins(scope);
+    ReadScopeAccess::ItemRead item(pins, *f.file);
+    EXPECT_FALSE(item);
+    EXPECT_STREQ("none", scope.protection());
+  }
+}
+
 TEST(ResidentReadTest, HeadroomProbeChecksTheSlackAndTheLogicalPart) {
   CacheImage f(true, {}, 2, {}, 3);
   f.warm(0, chunk - kReadViewSlack);
   TypedDictionary file(f);
-  auto probe = f.pins.headroomFile(file);
+  ReadScopeAccess::ItemRead probe(f.pins, file, 1);
   ASSERT_TRUE(probe);
   ReadPart blocks(file, 0, chunk, PartKind::TERM_BLOCKS);
-  ASSERT_NE(nullptr, probe.tryData(blocks, chunk - kReadViewSlack - 1, 1));
-  EXPECT_EQ(nullptr, probe.tryData(blocks, chunk - kReadViewSlack, 1));
-  EXPECT_THROW(probe.tryData(blocks, chunk, 1), std::out_of_range);
+  ASSERT_NE(nullptr, probe.tryBindScratch(blocks, chunk - kReadViewSlack - 1, 1));
+  EXPECT_EQ(nullptr, probe.tryBindScratch(blocks, chunk - kReadViewSlack, 1));
+  EXPECT_THROW(probe.tryBindScratch(blocks, chunk, 1), std::out_of_range);
   ReadPart wrong(file, 0, chunk, PartKind::TERM_OFFSETS);
-  EXPECT_THROW(probe.tryData(wrong, 0, 1), std::invalid_argument);
+  EXPECT_THROW(probe.tryBindScratch(wrong, 0, 1), std::invalid_argument);
   f.warm(chunk, f.file->size() - chunk);
-  auto* crossing = probe.tryData(blocks, chunk - 1, 1);
+  auto* crossing = probe.tryBindScratch(blocks, chunk - 1, 1);
   ASSERT_TRUE(crossing);
   EXPECT_EQ(f.expected(chunk - 1), *crossing);
   ReadPart tail(file, f.file->size() - 1, 1, PartKind::TERM_OFFSETS);
-  auto* last = probe.tryData(tail, 0, 1);
+  auto* last = probe.tryBindScratch(tail, 0, 1);
   ASSERT_TRUE(last);
   EXPECT_EQ(f.expected(f.file->size() - 1), *last);
   EXPECT_EQ(0u, f.count(0) + f.count(1));
@@ -240,7 +403,7 @@ TEST(ResidentReadTest, LoadingSlackDeclinesUntilPublication) {
 }
 
 TEST(ResidentReadTest, CountSaturationAndPhysicalBound) {
-  CacheImage f(false, {}, 129);
+  CacheImage f(false, {}, boundChunks + 1);
   f.warm();
   std::array<std::optional<ResidentRead>, 31> readers;
   for (auto& reader : readers) {
@@ -257,10 +420,10 @@ TEST(ResidentReadTest, CountSaturationAndPhysicalBound) {
   readers[0].reset();
   EXPECT_TRUE(read.tryBind(f.range(chunk - 1)));
   EXPECT_EQ(31u, f.count(1));
-  EXPECT_FALSE(read.tryBind(f.range(0, 128 * chunk))); // Slack adds a chunk.
+  EXPECT_FALSE(read.tryBind(f.range(0, boundChunks * chunk))); // Slack adds a chunk.
   EXPECT_EQ(0u, f.count(0));
   EXPECT_EQ(30u, f.count(1));
-  EXPECT_TRUE(read.tryBind(f.range(chunk, 128 * chunk))); // EOF clips it.
+  EXPECT_TRUE(read.tryBind(f.range(chunk, boundChunks * chunk))); // EOF clips it.
   read.reset();
 }
 
@@ -291,11 +454,11 @@ TEST(ResidentReadTest, SingleBindValidatesAndIncrementsTheSameLane) {
 }
 
 TEST(ResidentReadTest, PhysicalBoundPrecedesHeadroomResidency) {
-  CacheImage f(true, {}, 129);
-  f.warm(0, 128 * chunk - kReadViewSlack);
+  CacheImage f(true, {}, boundChunks + 1);
+  f.warm(0, boundChunks * chunk - kReadViewSlack);
   ResidentRead read(f.pins, *f.file);
-  ASSERT_TRUE(read.tryBind(f.range(0, 128 * chunk - kReadViewSlack)));
-  EXPECT_FALSE(read.tryBind(f.range(0, 128 * chunk)));
+  ASSERT_TRUE(read.tryBind(f.range(0, boundChunks * chunk - kReadViewSlack)));
+  EXPECT_FALSE(read.tryBind(f.range(0, boundChunks * chunk)));
   EXPECT_EQ(cache::ReaderDecline::NONE, read.lastDecline());
 }
 
@@ -303,14 +466,16 @@ TEST(ResidentReadTest, LogicalResidencyMasksTheCountInWordsAndGroups) {
   CacheImage f(false, {}, 64);
   f.warm(0, 63 * chunk - kReadViewSlack);
   ResidentRead read(f.pins, *f.file);
-  ASSERT_TRUE(read.tryBind(f.range(24 * chunk, 39 * chunk - kReadViewSlack)));
+  // Bind chunks first..62, across several state words and within the physical bound; first is 24 at 4 KiB.
+  uint32_t first = 63 - std::min(39u, boundChunks);
+  ASSERT_TRUE(read.tryBind(f.range(first * chunk, (63 - first) * chunk - kReadViewSlack)));
   f.warm(63 * chunk, chunk);
   auto handle = f.cache->open(f.source->identity(), f.source->size(), f.source, {});
   auto* image = cache::pinFile(*handle);
-  EXPECT_EQ(cache::RESIDENT, cache::stateAt(image->states, 24));
+  EXPECT_EQ(cache::RESIDENT, cache::stateAt(image->states, first));
   EXPECT_EQ(1u, f.count(62));
-  EXPECT_EQ(1u, f.count(25));
-  EXPECT_TRUE(image->statesResident(24, 25));
+  EXPECT_EQ(1u, f.count(first + 1));
+  EXPECT_TRUE(image->statesResident(first, first + 1));
   EXPECT_TRUE(image->statesResident(0, 63));
   EXPECT_TRUE(image->groupResident(0));
   EXPECT_EQ(1u, cache::loadWord(image->summary) & 1);

@@ -30,6 +30,7 @@
 #include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
@@ -1993,7 +1994,7 @@ TEST_F(StoredFieldsSearchTest, cachedZstdWithAndWithoutDictionary) {
     auto snapshot = *writer->snapshots.snapshot();
     snapshot.openCores.clear();
     auto source = std::shared_ptr<Directory>(writer, &writer->dir);
-    auto counts = std::make_shared<StrictStorageCounters>(4096);
+    auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk());
     StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
     auto cached = std::make_shared<IndexReader>(directory, snapshot);
     auto expected = run(direct);

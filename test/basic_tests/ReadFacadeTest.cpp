@@ -13,6 +13,7 @@
 #include "luxir/store/VerifiedDirectory.h"
 #include "luxir/store/cache/RangeCache.h"
 #include "test/LuxirTest.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/ReadSources.h"
@@ -26,7 +27,7 @@ using namespace luxir::test;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 class Pins final : public PinAccount {
 public:

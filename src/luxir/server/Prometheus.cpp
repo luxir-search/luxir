@@ -235,7 +235,7 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_index_uncommitted_segments", "Flushed segments not in the last published snapshot.",
             t.segments > t.committed_segments ? (double)(t.segments - t.committed_segments) : 0, labels);
     r.gauge("luxir_index_committed_bytes", "Bytes in the current snapshot file descriptors; excludes in-flight and retained files.", (double)t.committed_bytes, labels);
-    if (t.bytes) r.gauge("luxir_index_directory_bytes", "Bytes in the index directory listing, including metadata and in-flight files.", (double)*t.bytes, labels);
+    if (t.bytes) r.gauge("luxir_index_directory_bytes", "Bytes in the index directory listing, including metadata and finished files not yet published.", (double)*t.bytes, labels);
     r.gauge("luxir_index_last_commit_timestamp_seconds", "Last published commit time since Unix epoch; age alone does not imply stale data.", index.commit_time / 1e6, labels);
     r.gauge("luxir_snapshot_pins", "Current snapshot pins.", (double)index.snapshot_pins, labels);
     r.gauge("luxir_snapshot_retained_bytes", "Retired bytes held only by snapshot pins.", (double)index.pin_retained_bytes, labels);

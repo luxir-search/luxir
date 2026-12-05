@@ -16,6 +16,11 @@
 // take-back safe. The retirement, the node count, a node's lock pointer and every state read are
 // sequentially consistent operations; the argument needs their single order.
 //
+// A recorded ItemRead borrows a pooled node outside the ledger. It publishes one or two slots
+// under the node's own lock before reading states. The same scan and take-back proof applies to
+// each replacement. Unlock after a slot's last use (overwrite or reset) orders those loads before
+// a scan that sees the record gone. The node and lock outlive scans delayed across detach and reuse.
+//
 // A synchronous ResidentRead instead increments the high five bits of each RESIDENT lane before
 // exposing bytes. The pass can retire only a raw RESIDENT lane with a zero count. A failed bind
 // subtracts its prefix, and a released read orders its byte loads before any later retirement.
@@ -280,6 +285,7 @@ inline constexpr uint32_t kAccountBucketBits = 11;
 
 class Engine {
   template <class T> friend struct ProtectionAllocator;
+  friend class ItemRecords;
   struct alignas(64) Shard {
     SpinLock mu;
     std::atomic<Node*> freeNodes = nullptr;    // Pooled nodes. Changed under mu; peeked without it.
@@ -411,7 +417,8 @@ class Engine {
 
   // Ledgers.
   static uint32_t threadShard() noexcept;
-  Node* acquireNode(uint32_t home);
+  enum class NodeGrowth { REQUIRED, OPTIONAL };
+  Node* acquireNode(uint32_t home, NodeGrowth growth);
   void recycleNode(Node* node, uint32_t home) noexcept;
   Group* acquireGroupLocked(Shard& shard) noexcept;
   Group* acquireGroup(uint32_t home);
@@ -438,7 +445,7 @@ class Engine {
   // Reclaim.
   PassResult pass(uint64_t targetBytes, bool force) noexcept;
   void selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& bytes, uint64_t& freed) noexcept;
-  template <class Visit> void scanNode(Node* node, Visit&& visit) noexcept;
+  template <bool Hooks, class Visit> void scanNode(Node* node, Visit&& visit) noexcept;
   template <class Visit> void scanNodes(bool hooks, Visit&& visit) noexcept;
   void reclaimLoop() noexcept;
   void wakeCoordinator() noexcept { kick.fetch_add(1); kick.notify_one(); }
