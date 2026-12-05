@@ -113,6 +113,8 @@ public:
                                                      Fallback fallback = {}) {
       return tryBind<true>(part, start, bytes, fallback);
     }
+    // End the scratch borrow without returning the loan or clearing a current view.
+    void resetScratch() noexcept { if (records) records.resetScratch(); }
     void reset() noexcept { records.reset(); }
   };
 

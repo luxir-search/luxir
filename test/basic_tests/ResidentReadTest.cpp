@@ -274,6 +274,25 @@ TEST(ItemReadTest, ThrowingScratchCheckReleasesOnlyTheScratchSlot) {
   EXPECT_EQ(f.expected(0), *current);
 }
 
+TEST(ItemReadTest, ScratchReleaseKeepsCurrentAndLoan) {
+  CacheImage f;
+  f.warm(0, 2 * chunk - kReadViewSlack);
+  auto part = ReadPart::wholeFile(*f.file, PartKind::STORED);
+  ReadScopeAccess::ItemRead item(f.pins, *f.file);
+  auto* current = item.tryBindCurrent(part, 0, 1);
+  ASSERT_NE(nullptr, current);
+  ASSERT_NE(nullptr, item.tryBindScratch(part, chunk, 1));
+  item.resetScratch();
+  EXPECT_EQ(chunk, f.cache->reclaim(2 * chunk, true));
+  ASSERT_EQ(cache::RESIDENT, f.lane(0));
+  EXPECT_EQ(f.expected(0), *current);
+  EXPECT_EQ(nullptr, item.tryBindScratch(part, chunk, 1));
+  f.warm(chunk, 1);
+  auto* again = item.tryBindScratch(part, chunk, 1);
+  ASSERT_NE(nullptr, again);
+  EXPECT_EQ(f.expected(chunk), *again);
+}
+
 TEST(ItemReadTest, OnlyAnEntitledRequestCanBorrowAFile) {
   CacheImage f;
   for (auto role : {ReadRole::REQUEST, ReadRole::OPERATION, ReadRole::PERSISTENT}) {
