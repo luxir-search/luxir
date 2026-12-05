@@ -97,7 +97,7 @@ TEST_F(PostingsGroupTableTest, boundariesAndAdvanceSweeps) {
       EXPECT_EQ(count >= 128, meta.hasGroupTable());
       int32_t groups = PostingsGroupTable::groupCount(count);
       uint32_t frontierBytes = groups != 0 && state.hasFreqs
-          ? (uint32_t) PostingsGroupTable::read<4>(state.docIS.ptr(state.docsEnd - 4))
+          ? PostingsGroupTable::frontierEnd(state.docIS.ptr(state.docsEnd))
           : 0;
       int64_t metadataBytes = terms.groupMetadataBytes();
       EXPECT_EQ((int64_t) groups * PostingsGroupTable::entryBytes(state.hasFreqs, state.hasPositions)

@@ -24,6 +24,11 @@ struct PostingsGroupTable {
     return 9 + (positions ? 6 : 0) + (freqs ? 4 : 0);
   }
 
+  // Use the boundary immediately after an entry with frequencies.
+  static uint32_t frontierEnd(const char* entryEnd) {
+    return (uint32_t) read<4>(entryEnd - 4);
+  }
+
   static int32_t groupCount(int32_t df) {
     return df < Postings::DOCS_BLOCK_SIZE
         ? 0 : (int32_t) (((uint32_t) df + DOCS_PER_GROUP - 1) / DOCS_PER_GROUP);

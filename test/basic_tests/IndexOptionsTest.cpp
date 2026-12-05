@@ -499,7 +499,7 @@ TEST_F(IndexOptionsTest, postingsAndTopKAcrossLayoutsAndMerges) {
           auto state = terms.postingsState();
           int32_t groups = PostingsGroupTable::groupCount(leafDf);
           uint32_t frontierBytes = groups && state.hasFreqs
-              ? (uint32_t)PostingsGroupTable::read<4>(state.docIS.ptr(state.docsEnd - 4)) : 0;
+              ? PostingsGroupTable::frontierEnd(state.docIS.ptr(state.docsEnd)) : 0;
           EXPECT_EQ((int64_t)groups * (9 + 6 * state.hasPositions + 4 * state.hasFreqs) + frontierBytes,
                     terms.groupMetadataBytes());
 

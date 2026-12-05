@@ -300,7 +300,7 @@ protected:
       throw SegmentCorruptError("postings group table outside term range");
     }
     uint32_t frontierBytes = hasFreqs
-        ? (uint32_t) PostingsGroupTable::read<4>(docIS.ptr(endOfDocs - 4))
+        ? PostingsGroupTable::frontierEnd(docIS.ptr(endOfDocs))
         : 0;
     if (frontierBytes >= (uint64_t) (entriesOffset - startOfDocs)) {
       throw SegmentCorruptError("postings group frontiers outside term range");
@@ -541,8 +541,8 @@ public:
     }
     if (hasFreqs) {
       const char* entry = groupEntry(group);
-      uint64_t first = group == 0 ? 0 : PostingsGroupTable::read<4>(entry - 4);
-      uint64_t last = PostingsGroupTable::read<4>(entry + groupEntryBytes() - 4);
+      uint64_t first = group == 0 ? 0 : PostingsGroupTable::frontierEnd(entry);
+      uint64_t last = PostingsGroupTable::frontierEnd(entry + groupEntryBytes());
       decodeGroupFrontier(first, last, bounds);
     }
     return bounds;
