@@ -577,20 +577,19 @@ RetrievalBatch::OrdinalSource::OrdinalSource(RetrievalBatch& batch, PostingsRead
   auto payload = core.part(values, PartKind::COLUMN).whole();
   auto metadata = core.part({values.end(), records}, PartKind::COLUMN_INDEX).whole();
   uint32_t chunkLimit = 2 * (uint32_t)std::min<size_t>(rows, 64);
-  cover.emplace(pins, payload, metadata, chunkLimit);
-  if (!*cover) {
-    cover.reset();
-    return;
-  }
-  if (auto views = cover->tryBindAdjacent(payload, metadata)) {
+  std::array<ReadView, 2> views;
+  cover.emplace();
+  using Result = ReadScopeAccess::ItemRead::AdjacentResult;
+  auto result = cover->openAndBindAdjacent(pins, payload, metadata, chunkLimit, views);
+  if (result == Result::HIT) {
     observeOrdinalRead([&] { return payload; });
     if (records) observeOrdinalRead([&] { return metadata; });
-    whole = (*views)[0].data();
+    whole = views[0].data();
     points = false;
     return;
   }
   cover.reset();
-  if (Signal::observed()) [[unlikely]] {
+  if (result == Result::CHECKED_MISS && Signal::observed()) [[unlikely]] {
     auto parts = std::array{SegmentCore::TypedSlice{values, PartKind::COLUMN},
                             SegmentCore::TypedSlice{{values.end(), records}, PartKind::COLUMN_INDEX}};
     std::span<const SegmentCore::TypedSlice> checked(parts);

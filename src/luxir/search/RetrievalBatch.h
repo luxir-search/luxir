@@ -14,8 +14,8 @@
 
 #include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/search/RequestMemTracker.h"
-#include "luxir/store/ResidentRead.h"
 
 namespace luxir {
 
@@ -82,7 +82,7 @@ public:
     friend class RetrievalBatch;
     PostingsReader& reader;
     const DecodedFieldRecord& field;
-    std::optional<ResidentRead> cover; // The cover outlives the enum.
+    std::optional<ReadScopeAccess::ItemRead> cover; // The cover outlives the enum.
     ReadScopeAccess::ItemRead itemRead; // Its record outlives the enum's exact block.
     TermsEnum terms;
     ReadScopeAccess pins;

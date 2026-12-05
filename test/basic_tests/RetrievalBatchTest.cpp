@@ -835,14 +835,15 @@ TEST_P(RetrievalBatchTest, OrdinalCoverGeometryAndLifetime) {
 }
 
 TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
-  SKIP_UNLESS_4K_CACHE_CHUNKS();
   if (!GetParam()) GTEST_SKIP() << "resident reads require the production range cache";
   CollectionHelper helper;
-  constexpr int first = 512, hits = 100;
+  constexpr int first = 1024, hits = 100;
   SplitMix64 rng(42);
   std::vector<Doc> docs;
+  std::vector<std::string> ids;
   for (int i = 0; i < 3200; ++i) {
     auto id = std::format("{:04}-{:016x}{:016x}{:016x}", i, rng(), rng(), rng());
+    ids.push_back(id);
     docs.push_back(flatdoc("id", id, "body_w", i >= first && i < first + hits ? "needle" : "filler",
                           "tail_i", (int64_t)rng(), "wait_s", std::format("value-{:04}", i)));
   }
@@ -874,44 +875,131 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
   TermsEnum terms(termPool, oracle, field);
   auto firstHit = terms.blockPart(terms.blockForOrd(first).ordinal).slice;
   uint64_t target = firstHit.location.offset() / CHUNK * CHUNK;
-  uint64_t unrelated = (blocks.end().offset() / CHUNK - 2) * CHUNK;
+  uint64_t offsetHole = offsets.location.offset() / CHUNK * CHUNK;
+  // The holes need a target chunk, an unrelated chunk and the table's chunk with resident chunks between.
+  if (target <= blocks.location.offset() || offsetHole < target + 4 * CHUNK) {
+    GTEST_SKIP() << "the fixture's dictionary spans too few cache chunks at this page size";
+  }
+  uint64_t unrelated = offsetHole - 2 * CHUNK;
+  ASSERT_GT(offsets.bytes, 0u);
+  ASSERT_LE(offsets.bytes, retrieval::WHOLE_OFFSETS_BYTES);
+  constexpr uint64_t refusal = UINT64_MAX - 2;
+  constexpr uint64_t budget = 8 * 1024 * 1024;
   auto fileName = Postings::getIndexFileName(oracle.core().segmentName(), blocks.location.filenum());
 
   for (bool headroom : {false, true}) {
     SCOPED_TRACE(headroom);
-    for (uint64_t hole : std::array<uint64_t, 5>{0, unrelated, target, UINT64_MAX - 1, UINT64_MAX}) {
+    for (uint64_t hole : std::array<uint64_t, 7>{0, unrelated, target, offsetHole, refusal, UINT64_MAX - 1, UINT64_MAX}) {
+      if (headroom && hole == refusal) continue;
       SCOPED_TRACE(hole);
       auto counted = std::make_shared<CountingDirectory>(source);
-      auto counts = cache(headroom);
+      auto memory = hole == refusal ? std::make_shared<StorageMemory>(budget) : nullptr;
+      auto counts = cache(headroom, CHUNK, memory ? std::make_shared<StorageAllocationAccount>(memory) : nullptr);
       StrictDirectory dir(counted, counts, StrictWholeFiles::DENY);
       auto reader = std::make_shared<IndexReader>(dir, snapshot);
       auto& postings = reader->segments().front().postingsReader();
       auto& core = postings.core();
       bool metadataWait = hole >= UINT64_MAX - 1;
+      bool offsetsCold = hole == offsetHole;
+      uint64_t firstHole = offsetsCold ? target : hole;
       std::shared_ptr<cache::FileState> handle;
       counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
         for (const auto& read : reads) if (read.kind == PartKind::TERM_BLOCKS) handle = read.file;
       });
       {
         TestReadScope warm;
-        if (hole && !metadataWait) {
-          ASSERT_GT(hole, blocks.location.offset() + kReadViewSlack);
-          ASSERT_LT(hole + CHUNK, blocks.end().offset());
-          uint64_t before = hole - blocks.location.offset() - kReadViewSlack;
-          uint64_t after = hole + CHUNK - blocks.location.offset();
-          core.slice(blocks.subSlice(0, before), PartKind::TERM_BLOCKS);
-          core.slice(blocks.subSlice(after, blocks.bytes - after), PartKind::TERM_BLOCKS);
-        } else {
-          core.slice(blocks, PartKind::TERM_BLOCKS);
-        }
-        core.slice(offsets, PartKind::TERM_OFFSETS);
-        if (!metadataWait) { core.slice(metadata, PartKind::COLUMN_INDEX); }
+        auto warmExcept = [&](field_parts::Slice slice, PartKind kind) {
+          if (!firstHole || firstHole >= refusal) {
+            core.slice(slice, kind);
+            return;
+          }
+          // For the offset miss leave both the target block and the adjacent table cold.
+          auto warmSpan = [&](uint64_t start, uint64_t end) {
+            start = std::max(start, slice.location.offset());
+            end = std::min(end, slice.end().offset());
+            if (start < end) core.slice(slice.subSlice(start - slice.location.offset(), end - start), kind);
+          };
+          warmSpan(0, firstHole - kReadViewSlack);
+          if (offsetsCold) {
+            warmSpan(firstHole + CHUNK, offsetHole - kReadViewSlack);
+            warmSpan(offsetHole + CHUNK, UINT64_MAX);
+          } else {
+            warmSpan(firstHole + CHUNK, UINT64_MAX);
+          }
+        };
+        warmExcept(blocks, PartKind::TERM_BLOCKS);
+        warmExcept(offsets, PartKind::TERM_OFFSETS);
+        if (!metadataWait && !offsetsCold) core.slice(metadata, PartKind::COLUMN_INDEX);
       }
       counts->observeRounds({});
       ASSERT_TRUE(handle);
       auto& image = *cache::pinFile(*handle);
       auto stateAt = [&](uint64_t offset) { return cache::rawStateAt(image.states, (uint32_t)(offset / CHUNK)); };
-      if (hole && !metadataWait) { ASSERT_EQ(cache::ABSENT, stateAt(hole)); }
+      if (hole && hole < refusal) { ASSERT_EQ(cache::ABSENT, stateAt(hole)); }
+
+      if (offsetsCold || hole == refusal) {
+        auto req = localReq(helper.getSearchEngine());
+        req->reader = reader;
+        ReadScopeAccess pins(req->readScope);
+        auto range = core.part(offsets, PartKind::TERM_OFFSETS).whole();
+        std::optional<StorageCharge> charge;
+        std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
+        if (memory) {
+          req->readScope.pin(range);
+          charge.emplace(memory, budget - memory->bytes());
+          while (true) {
+            auto loan = std::make_unique<ReadScopeAccess::ItemRead>(pins, range.file(), 1);
+            if (!*loan) break;
+            loans.push_back(std::move(loan));
+          }
+        }
+        uint64_t pinned = req->readPinnedBytes();
+        auto fetches = counts->sourceReads();
+        int checked = 0, guarded = 0;
+        std::vector<std::tuple<PartKind, uint64_t, uint64_t>> asks;
+        counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
+          if (kind == PartKind::TERM_BLOCKS && extent.length() == blocks.bytes) ++checked;
+        });
+        counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+          for (const auto& read : reads) asks.emplace_back(read.kind, read.extent.offset(), read.extent.length());
+        });
+        Signal::listen("retrievalDictionaryGuarded", [&](void*, void*, void*) -> void* {
+          ++guarded;
+          return nullptr;
+        });
+        auto clear = scope_guard([&] {
+          Signal::unlisten("retrievalDictionaryGuarded");
+          counts->observeChecks({});
+          counts->observeRounds({});
+        });
+        RetrievalBatch batch(*req);
+        MemPool pool;
+        RetrievalBatch::Dictionary dict(batch, pool, postings, *postings.fieldInfo("id"), hits);
+        std::string_view value;
+        auto copy = +[](std::string_view term, std::pmr::memory_resource& mr) {
+          return api::build::arenaStr(mr, term);
+        };
+        if (dict.seekOrd(first)) value = copy(dict.term(), req->mr);
+        else batch.defer(dict, first, {&value, &req->mr, copy});
+        if (hole == refusal) {
+          EXPECT_EQ(ids[first], value);
+        }
+        batch.finish(dict);
+        batch.resolve();
+        EXPECT_EQ(ids[first], value);
+        EXPECT_EQ(0, guarded);
+        EXPECT_EQ(offsetsCold ? 1 : 0, checked);
+        if (offsetsCold) {
+          auto table = std::tuple(PartKind::TERM_OFFSETS, offsets.location.offset(), offsets.bytes);
+          auto block = std::tuple(PartKind::TERM_BLOCKS, firstHit.location.offset(), firstHit.bytes);
+          EXPECT_EQ((std::vector{table, block}), asks);
+        } else {
+          EXPECT_TRUE(asks.empty());
+          EXPECT_EQ(fetches, counts->sourceReads());
+          EXPECT_GT(req->readPinnedBytes(), pinned);
+        }
+        continue;
+      }
 
       if (metadataWait) {
         bool withCover = hole == UINT64_MAX;
@@ -921,11 +1009,10 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
         MemPool pool;
         RetrievalBatch::Dictionary dict(batch, pool, postings, *postings.fieldInfo("id"), withCover ? hits : 1);
         ASSERT_TRUE(dict.seekOrd(first));
-        int readers = !headroom && withCover;
-        ASSERT_EQ(readers, stateAt(target) >> 3);
+        ASSERT_EQ(cache::RESIDENT, stateAt(target));
         if (!headroom) {
           EXPECT_GT(counts->discardUnpinned(), 0u);
-          ASSERT_EQ(cache::RESIDENT | (readers * cache::kReaderUnit), stateAt(target));
+          ASSERT_EQ(cache::RESIDENT, stateAt(target));
         }
         int waits = 0;
         counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
@@ -978,7 +1065,7 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
       Signal::listen("retrievalDictionaryGuarded", [&](void* guarded, void*, void*) -> void* {
         if (((std::span<ReadRange>*)guarded)->size() == 2) {
           ++covers;
-          EXPECT_EQ(headroom ? 0 : 1, stateAt(target) >> 3);
+          EXPECT_EQ(cache::RESIDENT, stateAt(target));
           EXPECT_LE(active->readPinnedBytes() - chargeBefore, 2 * CHUNK);
         }
         return nullptr;
@@ -1024,9 +1111,9 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
       auto end = core.part(offsets, PartKind::TERM_OFFSETS).whole().extent();
       auto lastChunk = (end.offset() + end.protectedLength() - 1) / CHUNK;
       auto chunks = lastChunk - firstChunk + 1;
-      ASSERT_EQ(0u, chunks % 2);
+      auto enoughRows = (chunks + 1) / 2;
       if (!headroom) {
-        constexpr int exactHits = 10;
+        int exactHits = (int)std::min<uint64_t>(10, enoughRows - 1);
         ASSERT_GT(chunks, 2 * exactHits);
         auto sourceBefore = counted->calls();
         auto roundsBefore = counts->readCounts().rounds;
@@ -1044,7 +1131,6 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
         EXPECT_EQ(sourceBefore, counted->calls());
         EXPECT_EQ(roundsBefore, counts->readCounts().rounds);
       }
-      auto enoughRows = chunks / 2;
       ASSERT_GT(enoughRows, 1u);
       for (bool accept : {false, true}) {
         auto req = localReq(helper.getSearchEngine());
@@ -1070,7 +1156,18 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
           continue;
         }
         EXPECT_EQ(0u, req->readPinnedBytes());
-        EXPECT_EQ(headroom ? 0 : 1, stateAt(target) >> 3);
+        EXPECT_EQ(cache::RESIDENT, stateAt(target));
+        auto fetches = counts->sourceReads();
+        if (!headroom) {
+          EXPECT_GT(counts->discardUnpinned(), 0u);
+          EXPECT_EQ(cache::RESIDENT, stateAt(target));
+          EXPECT_EQ(cache::RESIDENT, stateAt(offsetHole));
+        }
+        for (int ord : {first, first + Postings::TERMS_BLOCK_SIZE, first + hits - 1}) {
+          ASSERT_TRUE(dict.seekOrd(ord));
+          EXPECT_EQ(ids[ord], dict.term());
+        }
+        EXPECT_EQ(fetches, counts->sourceReads());
         batch.finish(dict);
         EXPECT_TRUE(dict.term().empty());
         EXPECT_EQ(cache::RESIDENT, stateAt(target));
