@@ -69,7 +69,7 @@ struct CacheImage {
   void warm() { warm(0, file->size()); }
   uint8_t lane(uint32_t at) const {
     auto handle = cache->open(source->identity(), source->size(), source, {});
-    return cache::rawStateAt(cache::pinFile(*handle)->states, at);
+    return cache::stateAt(cache::pinFile(*handle)->states, at);
   }
 };
 

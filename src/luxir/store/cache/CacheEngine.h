@@ -8,7 +8,7 @@
 // record {file, first chunk, last chunk} in a node of the asker's ledger, appended under the lock of
 // the ledger's pin group BEFORE the asker looks at the chunk states. The one reclaim coordinator moves
 // a batch of victims RESIDENT -> RETIRED, THEN reads how many nodes the node table holds, THEN reads
-// every one of them under its group lock. A victim some record covers goes back to RESIDENT; the rest
+// every one of them under its published lock. A victim some record covers goes back to RESIDENT; the rest
 // go RETIRED -> FREEING, are discarded, and only then become ABSENT and give their charge back. So an
 // asker whose record the scan missed appended it after the retirement and sees a state that is not
 // RESIDENT: it takes a RETIRED chunk back (the coordinator's move to FREEING then fails and the chunk
@@ -20,11 +20,6 @@
 // under the node's own lock before reading states. The same scan and take-back proof applies to
 // each replacement. Unlock after a slot's last use (overwrite or reset) orders those loads before
 // a scan that sees the record gone. The node and lock outlive scans delayed across detach and reuse.
-//
-// A synchronous ResidentRead instead increments the high five bits of each RESIDENT lane before
-// exposing bytes. The pass can retire only a raw RESIDENT lane with a zero count. A failed bind
-// subtracts its prefix, and a released read orders its byte loads before any later retirement.
-// Held counts need no scan: the reader retains the file handle until after releasing them.
 //
 // Headroom REQUEST roots instead enter a striped generation before validating the gate. Their
 // resident checks publish no records: retirement waits for both banks after the one-way switch.

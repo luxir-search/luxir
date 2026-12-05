@@ -703,7 +703,7 @@ TEST_P(RetrievalBatchTest, OrdinalCoverGeometryAndLifetime) {
         ASSERT_GE(chunks, 127u);
       }
     }
-    auto lane = [&](uint64_t at) { return cache::rawStateAt(image.states, (uint32_t)at); };
+    auto lane = [&](uint64_t at) { return cache::stateAt(image.states, (uint32_t)at); };
     if (hole) { ASSERT_EQ(cache::ABSENT, lane(missing)); }
 
     if (scanCover) {
@@ -934,7 +934,7 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
       counts->observeRounds({});
       ASSERT_TRUE(handle);
       auto& image = *cache::pinFile(*handle);
-      auto stateAt = [&](uint64_t offset) { return cache::rawStateAt(image.states, (uint32_t)(offset / CHUNK)); };
+      auto stateAt = [&](uint64_t offset) { return cache::stateAt(image.states, (uint32_t)(offset / CHUNK)); };
       if (hole && hole < refusal) { ASSERT_EQ(cache::ABSENT, stateAt(hole)); }
 
       if (offsetsCold || hole == refusal) {
@@ -1360,7 +1360,7 @@ TEST_P(RetrievalBatchTest, ExactDictionaryKeepsTheBoundBlockAndCarriesMissExtent
       counts->observeRounds({});
       ASSERT_TRUE(handle);
       auto& image = *cache::pinFile(*handle);
-      auto lane = [&](uint64_t chunk) { return cache::rawStateAt(image.states, (uint32_t)chunk); };
+      auto lane = [&](uint64_t chunk) { return cache::stateAt(image.states, (uint32_t)chunk); };
       ASSERT_EQ(cache::ABSENT, lane(firstOffsetChunk + 1));
 
       auto req = localReq(helper.getSearchEngine());
@@ -2741,11 +2741,11 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
     Signal::listen("retrievalStoredFrameBound", [&](void*, void*, void*) -> void* {
       if (++binds == 1) {
         for (uint32_t at = range.first; at <= range.last; ++at) {
-          EXPECT_EQ(cache::RESIDENT, cache::rawStateAt(image.states, at));
+          EXPECT_EQ(cache::RESIDENT, cache::stateAt(image.states, at));
         }
         counts->discardUnpinned();
         for (uint32_t at = range.first; at <= range.last; ++at) {
-          EXPECT_EQ(cache::RESIDENT, cache::rawStateAt(image.states, at));
+          EXPECT_EQ(cache::RESIDENT, cache::stateAt(image.states, at));
         }
       }
       return nullptr;
@@ -2754,11 +2754,11 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
     Signal::listen(signal, [&](void*, void*, void*) -> void* {
       if (++framesSeen == 1) {
         for (uint32_t at = range.first; at <= range.last; ++at) {
-          EXPECT_EQ(cache::RESIDENT, cache::rawStateAt(image.states, at));
+          EXPECT_EQ(cache::RESIDENT, cache::stateAt(image.states, at));
         }
         EXPECT_GT(counts->discardUnpinned(), 0u);
         for (uint32_t at = range.first; at <= range.last; ++at) {
-          EXPECT_EQ(cache::ABSENT, cache::rawStateAt(image.states, at));
+          EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, at));
         }
       }
       return nullptr;
@@ -2788,7 +2788,7 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
   EXPECT_TRUE(std::string_view(failed->errorMsg()).contains("test stopped at the stored frame bind"));
   EXPECT_GT(counts->discardUnpinned(), 0u);
   for (uint32_t at = range.first; at <= range.last; ++at) {
-    EXPECT_EQ(cache::ABSENT, cache::rawStateAt(image.states, at));
+    EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, at));
   }
 }
 

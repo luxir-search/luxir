@@ -48,7 +48,7 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
         continue;
       }
       for (; c < blockEnd && !full(); ++c) {
-        uint8_t state = rawStateAt(states, c, std::memory_order_relaxed);
+        uint8_t state = stateAt(states, c, std::memory_order_relaxed);
         if (state == STALE) {
           if (!moveState(states, c, STALE, FREEING)) continue;  // A fill claimed it first.
           uint64_t charge = file->pin.chargeFor((uint32_t)c, (uint32_t)c + 1);
