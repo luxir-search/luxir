@@ -226,6 +226,12 @@ struct KnnConfig {
   // KnnQuery::tuning.scanWindowBytes and scanAheadBytes; they never change results.
   int64_t scan_window_bytes = 8 * 1024 * 1024;
   int64_t scan_ahead_bytes = 64 * 1024 * 1024;
+  // The exact rescoring of approximate (IVF) candidates on cached storage
+  // reads a stage's candidate vectors of every segment in one round, in
+  // rounds of at most this many bytes (whole 64 KiB chunks, at least one
+  // vector), each released before the next. Applied to
+  // KnnQuery::tuning.rescoreRoundBytes; it never changes results.
+  int64_t rescore_round_bytes = 64 * 1024 * 1024;
 };
 
 struct ReplicationConfig {

@@ -218,10 +218,19 @@ turn and advises the windows of the next `--knn.scan-ahead-bytes` (default
 `64MB`) while it scores, so their fills run together. A window is released when
 the next one loads, so a scanning thread pins one window per segment. A filtered
 scan that reads fewer than half of the vectors advises and pins only the vectors
-it reads, and the exact rescoring of approximate (IVF) candidates pins its
-candidates' vectors in one round per bucket. This bounds what a request pins
-and what a selective search fills; how long filled bytes stay resident is up to
-the cache. Mapped and RAM files are scanned in place.
+it reads. This bounds what a request pins and what a selective search fills;
+how long filled bytes stay resident is up to the cache. Mapped and RAM files
+are scanned in place.
+
+The exact rescoring of approximate (IVF) candidates on cached storage reads its
+candidates' vectors of every segment together: each of its two stages waits on
+one read round whatever the number of segments, and the first stage also asks
+for the vectors the second most likely needs, so that the second usually finds
+them resident. A stage whose vectors span more than
+`--knn.rescore-round-bytes` (default `64MB`, counted in whole 64 KiB cache
+chunks, at least one vector) reads them in consecutive rounds of at most that
+much, releasing each before the next, which bounds what the rescore pins. The
+setting never changes results.
 
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older

@@ -364,6 +364,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::PositiveNumber)
       ->default_str("64MB");
+  app.add_option("--knn.rescore-round-bytes", knn.rescore_round_bytes,
+                 "The exact rescore of approximate kNN candidates on cached storage reads their "
+                 "vectors in rounds of at most this many bytes")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("64MB");
 }
 
 void LuxirConfig::resolveRamBudgets() {
@@ -438,6 +444,7 @@ void LuxirConfig::apply() const {
   auto level = spdlog::level::from_str(log_level);
   spdlog::set_level(level);
   setKnnScanWindows(knn.scan_window_bytes, knn.scan_ahead_bytes);
+  setKnnRescoreRoundBytes(knn.rescore_round_bytes);
 }
 
 } // namespace luxir

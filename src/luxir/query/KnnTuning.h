@@ -12,4 +12,9 @@ namespace luxir {
 /// Process-wide; never changes results.
 void setKnnScanWindows(int64_t windowBytes, int64_t aheadBytes);
 
+/// Sets the most a round of the exact rescore of approximate candidates reads
+/// on cached storage (see KnnQuery::Tuning::rescoreRoundBytes). Process-wide;
+/// never changes results.
+void setKnnRescoreRoundBytes(int64_t bytes);
+
 } // namespace luxir

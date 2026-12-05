@@ -7,12 +7,12 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <span>
 #include <stdexcept>
 #include "StrColReader.h"
 #include "luxir/store/OperationReadScope.h"
-#include "luxir/store/ReadRound.h"
 #include "luxir/codec/VectorCodec.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/screaming.h"
@@ -32,35 +32,25 @@ class VectorReader {
   StrColReader column;
   VectorEncoding vectorEncoding;
   int32_t dimensions;
-  // Deferred columns only. A batch pins its ranges in one operation scope and
-  // releases them all when the scope goes; `batches` is sorted by file offset
-  // and its ranges are disjoint. A read that no batch covers pins its row in
-  // `singles`, which is replaced every SINGLE_PINS rows so a sparse walk keeps
-  // a bounded set pinned. A reader belongs to one thread, so this needs no lock.
-  struct Batch {
-    std::unique_ptr<OperationReadScope> pins;
-    std::vector<std::pair<uint64_t, ReadView>> views;  // file offset, pinned bytes
-  };
-  mutable std::vector<Batch> batches;
+  // Deferred columns only. `bound` holds rows the caller pinned in its own
+  // scope (see bind()), sorted by file offset and disjoint. A read outside them
+  // pins its row in `singles`, which is replaced every SINGLE_PINS rows so a
+  // sparse walk keeps a bounded set pinned. A reader belongs to one thread, so
+  // this needs no lock.
+  mutable std::vector<std::pair<uint64_t, ReadView>> bound;  // file offset, pinned bytes
   mutable std::unique_ptr<OperationReadScope> singles;
   mutable uint32_t singlePins = 0;
   static constexpr uint32_t SINGLE_PINS = 256;
 
   const char* pinnedRow(int64_t valueRank) const {
     uint64_t offset = rowOffset(valueRank), length = (uint64_t)valueBytes();
-    for (size_t b = 0; b < batches.size(); b++) {
-      auto& views = batches[b].views;
-      auto it = std::upper_bound(views.begin(), views.end(), offset,
-          [](uint64_t value, const auto& entry) { return value < entry.first; });
-      if (it == views.begin()) continue;
+    auto it = std::upper_bound(bound.begin(), bound.end(), offset,
+        [](uint64_t value, const auto& entry) { return value < entry.first; });
+    if (it != bound.begin()) {
       auto& [start, view] = *std::prev(it);
-      if (offset + length > start + view.size()) continue;
-      const char* row = view.data() + (offset - start);
-      // Reads move forward: release the batches behind this one.
-      if (b > 0) batches.erase(batches.begin(), batches.begin() + (ptrdiff_t)b);
-      return row;
+      if (offset + length <= start + view.size()) return view.data() + (offset - start);
     }
-    // Not pinned ahead: one blocking range read, kept apart from the batches.
+    // Not pinned ahead: one blocking range read.
     if (!singles || ++singlePins >= SINGLE_PINS) {
       singles.reset();
       singles = std::make_unique<OperationReadScope>();
@@ -78,8 +68,8 @@ public:
   /// cached image (storage that fills by range, such as an object store),
   /// where pinning them would fill the whole column: planning, filter folds
   /// and rank-live bitmaps read only the has-field bitset and the mono
-  /// columns, and vectors are read through pin() batches and the windows the
-  /// caller pins. On a direct image (RAM, a mapping) the values are mapped
+  /// columns, and vectors are read through the rows and windows the caller
+  /// pins (bind()). On a direct image (RAM, a mapping) the values are mapped
   /// either way and deferred() is false.
   enum class Values { WHOLE, DEFERRED };
 
@@ -131,40 +121,27 @@ public:
     return column.valuesPart().subrange((uint64_t)from * stride, (uint64_t)(to - from) * stride);
   }
 
-  /// Deferred columns: pins the ranges together (one ReadRound, so the cache
-  /// merges their fills and the source sees them at once) and keeps the pins,
-  /// so reads of the vectors in them make no request. The ranges must not
-  /// overlap each other or ranges pinned before. A batch is
-  /// released once a read moves past it (ascending ranks), so a walk that
-  /// pins batches ahead of its reads keeps the unread ones; a read outside
-  /// every batch falls back to a single blocking pin.
+  /// The values part a DEFERRED reader of this field leaves unpinned (its
+  /// values are on a cached image), or nullopt when the reader would map them.
+  /// Opens nothing, so a caller can plan its reads before it opens readers.
+  static std::optional<ReadPart> deferredValues(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) {
+    const auto* bytes = fieldInfo.bytesColumn();
+    if (!bytes || fieldInfo.bytesStride() <= 0 || !reader.core().isCached(bytes->values)) return std::nullopt;
+    return reader.core().part(bytes->values, PartKind::VECTORS);
+  }
+
+  /// Deferred columns: reads of the rows inside `views` (file offset, bytes)
+  /// make no request. The caller pinned them, typically in a ReadRound shared
+  /// with other readers, and keeps them pinned until this reader's last read of
+  /// them. Replaces the views bound before; `views` must be disjoint. A read
+  /// outside them pins its row on its own (one blocking read).
   ///
   /// A view returned by rowAtRank() or vectorAtRank() of a deferred column is
-  /// valid only until the next read of this reader or the next pin(): use it
+  /// valid only until the next read of this reader or the next bind(): use it
   /// at once.
-  void pin(std::span<const ReadRange> ranges) {
-    if (ranges.empty()) return;
-    Batch batch{std::make_unique<OperationReadScope>(), {}};
-    batch.views.reserve(ranges.size());
-    {
-      ReadRound round(batch.pins->scope);
-      std::vector<size_t> slots;
-      slots.reserve(ranges.size());
-      for (const auto& range : ranges) slots.push_back(round.require(range));
-      round.submit();
-      round.wait();
-      for (size_t i = 0; i < ranges.size(); i++) {
-        if (!round.ok(slots[i])) std::rethrow_exception(round.error(slots[i]));
-        batch.views.emplace_back(ranges[i].extent().offset(), round.view(slots[i]));
-      }
-      round.adopt();
-    }
-    std::sort(batch.views.begin(), batch.views.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-    uint64_t first = batch.views.front().first;
-    auto it = std::upper_bound(batches.begin(), batches.end(), first,
-        [](uint64_t value, const Batch& entry) { return value < entry.views.front().first; });
-    batches.insert(it, std::move(batch));
+  void bind(std::vector<std::pair<uint64_t, ReadView>> views) {
+    std::sort(views.begin(), views.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    bound = std::move(views);
   }
 
   int64_t numVectors() const { return column.numValues(); }

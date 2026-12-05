@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -46,10 +47,20 @@ struct SourceLog {
   std::mutex mutex;
   std::map<std::string, std::vector<Op>, std::less<>> ops;
   std::set<std::string, std::less<>> failing;
+  // Dependent waves of the ops on `watched` files. An op issued on a thread
+  // that is completing a watched op continues that op's wave (the cache issues
+  // a round's queued fetches as earlier ones complete); any other op is one
+  // past the last wave completed. A watched op completes after `delay`, so the
+  // ops a round issues together all start before any of them completes.
+  std::set<std::string, std::less<>> watched;
+  std::chrono::milliseconds delay{0};
+  int completedWave = 0, waves = 0;
+  static inline thread_local int continuing = 0;
 
   void clear() {
     std::lock_guard lock(mutex);
     ops.clear();
+    completedWave = waves = 0;
   }
   // The ops of `name` that overlap [offset, offset + length), sorted, clipped to it.
   std::vector<Op> within(std::string_view name, uint64_t offset, uint64_t length) {
@@ -91,22 +102,40 @@ public:
   const ReadIdentity& identity() const override { return inner->identity(); }
   Shape shape() const override { return inner->shape(); }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
-    bool failing;
+    bool failing, watched;
+    int wave = 0;
+    std::chrono::milliseconds delay{0};
     std::vector<ReadOp> copy(ops.begin(), ops.end());
+    auto& log = sourceLog();
     {
-      auto& log = sourceLog();
       std::lock_guard lock(log.mutex);
       for (const auto& op : ops) log.ops[name].push_back({op.offset, op.length});
       failing = log.failing.contains(name);
+      watched = log.watched.contains(name);
+      if (watched) {
+        wave = SourceLog::continuing ? SourceLog::continuing : log.completedWave + 1;
+        log.waves = std::max(log.waves, wave);
+        delay = log.delay;
+      }
     }
+    ReadDone finish = [&log, done = std::move(done), wave](size_t op, std::exception_ptr error) {
+      if (wave) {
+        std::lock_guard lock(log.mutex);
+        log.completedWave = std::max(log.completedWave, wave);
+      }
+      int outer = std::exchange(SourceLog::continuing, wave);
+      done(op, std::move(error));
+      SourceLog::continuing = outer;
+    };
     std::lock_guard lock(mutex);
-    workers.emplace_back([this, copy = std::move(copy), done = std::move(done), failing]() {
+    workers.emplace_back([this, copy = std::move(copy), finish = std::move(finish), failing, delay]() {
+      std::this_thread::sleep_for(delay);
       if (!failing) {
-        inner->read(copy, done);
+        inner->read(copy, finish);
         return;
       }
       for (size_t i = 0; i < copy.size(); i++) {
-        done(i, std::make_exception_ptr(FileIOException("injected read failure")));
+        finish(i, std::make_exception_ptr(FileIOException("injected read failure")));
       }
     });
   }
@@ -428,58 +457,250 @@ TEST(KnnScanWindowTest, failedReadsFailTheSearch) {
   EXPECT_EQ(exactKnn(memory, "dense_v", "c_s", "c3"), exactKnn(node, "dense_v", "c_s", "c3"));
 }
 
-// Exact rescoring of approximate candidates pins them in one round per bucket,
-// never the column into the request.
-TEST(KnnScanWindowTest, ivfRescorePinsCandidatesInRounds) {
-  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
-  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
-  auto config = cachedConfig(path);
-  ForceIvfGuard forceIvf;
-  IvfTestGuard ivf(/*minTraining=*/16);
-  // 512-byte vectors: 6000 of them span 47 cache chunks, more than 40 candidates touch.
-  constexpr int kIvfDims = 128, kIvfDocs = 6000;
-  auto ivfVector = [](int i) {
-    std::vector<float> v(kIvfDims, 0.0f);
-    v[0] = (float)(i % 40);
-    v[1] = (float)(i / 40);
-    for (int d = 2; d < kIvfDims; d++) v[(size_t)d] = (float)((i * 7 + d) % 13) / 13.0f;
-    return v;
-  };
-  {
-    LuxirNode node(config);
-    CollectionHelper h(node, "main");
-    SchemaBuilder schema;
-    auto& f = schema.templ("_v");
+namespace {
+
+// Cold IVF rescoring. 4 KiB vectors, enough of them per segment that each
+// segment's iv_v column spills to a file of its own, whose source ops are then
+// all the rescore's.
+constexpr int kRescoreDims = 1024, kRescoreDocs = 1100;  // docs per segment
+
+std::vector<float> rescoreVector(int i) {
+  std::vector<float> v(kRescoreDims);
+  v[0] = (float)(i % 40);
+  v[1] = (float)(i % kRescoreDocs / 40);  // every segment has neighbours of every vector
+  for (int d = 2; d < kRescoreDims; d++) v[(size_t)d] = (float)((i * 7 + d) % 13) / 13.0f;
+  return v;
+}
+
+std::string vectorJson(std::span<const float> vector) {
+  std::string json = "[";
+  for (float x : vector) json += (json.size() > 1 ? "," : "") + std::format("{}", x);
+  return json + "]";
+}
+
+// Direct (mapped) files, or cached images over logged sources. Merges wait, so
+// the segments stay apart.
+LuxirConfig rescoreConfig(const std::filesystem::path& path, bool cached) {
+  LuxirConfig config;
+  if (cached) config = cachedConfig(path);
+  config.store.backend = "fs";
+  config.store.data_dir = path.string();
+  config.index.merge_factor = 100;
+  return config;
+}
+
+// `segments` segments: iv_v on every doc, two iv_vs vectors on one doc in four,
+// g_s groups of three docs; IVF overlays on both fields; then deletes of docs
+// near the query.
+void indexRescoreCorpus(const LuxirConfig& config, int segments) {
+  LuxirNode node(config);
+  CollectionHelper h(node, "main");
+  SchemaBuilder schema;
+  for (const char* suffix : {"_v", "_vs"}) {
+    auto& f = schema.templ(suffix);
     f.type = api::FieldDef::FieldClass::VECTOR;
     f.column = true;
-    f.dims = kIvfDims;
+    f.dims = kRescoreDims;
     f.metric = api::VectorMetric::L2;
-    f.ann = pqAnn(4, 2, 2);
-    schema.set(h.collection());
+    f.ann = rabitqAnn(4);
+    if (std::string_view(suffix) == "_vs") f.multi = api::FieldDef::MultiMode::DEFAULT;
+  }
+  schema.set(h.collection());
+  for (int segment = 0; segment < segments; segment++) {
     std::vector<Doc> docs;
-    for (int i = 0; i < kIvfDocs; i++) docs.push_back(flatdoc("id", "d" + std::to_string(i), "iv_v", ivfVector(i)));
+    for (int i = segment * kRescoreDocs; i < (segment + 1) * kRescoreDocs; i++) {
+      Doc doc = flatdoc("id", "d" + std::to_string(i), "iv_v", rescoreVector(i), "g_s", "g" + std::to_string(i / 3));
+      if (i % 4 == 0) appendFlat(doc, "iv_vs", std::vector<std::vector<float>>{rescoreVector(i + 1), rescoreVector(i + 2)});
+      docs.push_back(std::move(doc));
+    }
     ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
-    h.commit({"vec.iv_v"});
   }
-  LuxirNode node(config);
-  auto cols = columns(node, "iv_v");
-  ASSERT_FALSE(cols.empty());
-  uint64_t columnBytes = 0;
-  for (const auto& column : cols) columnBytes = std::max(columnBytes, column.length);
-  sourceLog().clear();
+  h.commit({"vec.iv_v", "vec.iv_vs"});
+  ASSERT_TRUE(h.deleteByIds({"d123", "d164"}, UpdateMessage::COMMIT).success);
+  ASSERT_EQ((size_t)segments, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+}
+
+struct RescoreRun {
+  std::vector<std::pair<std::string, float>> rows;  // id, score
+  bool ok = false;
+  bool operator==(const RescoreRun&) const = default;
+};
+
+// A top-5 search of `field` near doc 123. Without refine_candidates a RaBitQ
+// overlay rescores in two stages (seeds, then the bounds that reach the
+// floor); with it, the candidates in one.
+struct RescoreCase {
+  std::string field, knn, request;  // extra knn and request members
+  int k = 5;
+};
+const std::vector<RescoreCase> kRescoreCases = {
+    {"iv_v", "", ""},
+    {"iv_v", R"(,"refine_candidates":40)", ""},
+    {"iv_vs", "", ""},
+    {"iv_v", "", R"(,"collapse":"g_s")"},
+    {"iv_vs", R"(,"unit":"groups")", R"(,"collapse":"g_s")"},
+    {"iv_v", "", R"(,"filter":["g_s:g41"])"},
+    {"iv_v", "", "", 40}};
+
+RescoreRun rescoreKnn(LuxirNode& node, const RescoreCase& c) {
   auto req = localReq(node.getSearchEngine());
-  auto& cur = req->collection("main").topDocs("q");
-  cur.getScores().countLimit().fields({"id"});
-  cur.rawQuery() = qb::knn(cur.mr(), "iv_v", ivfVector(123), 5, 0, false, 40, 1.0f);
+  std::string json = std::string(R"({"collection":"main","get_scores":true,"document_format":"rows","fields":["id"],)")
+      + std::format(R"("limit":{},"query":{{"knn":{{"field":"{}","query":{},"k":{},"ivf":{{"min_scan_fraction":0.5}})",
+                    c.k, c.field, vectorJson(rescoreVector(123)), c.k)
+      + c.knn + "}}" + c.request + "}";
+  if (!api::read_json(req->rawRequest(), json, req->mr)) throw std::runtime_error(json);
   req->execute(true);
-  EXPECT_OK(req);
-  EXPECT_LT(req->readPinnedPeak(), columnBytes);
-  for (const auto& column : cols) {
-    auto ops = readsOf(column);
-    ASSERT_FALSE(ops.empty());
-    expectEachByteOnce(ops);
-    EXPECT_LT(bytesOf(ops), column.length);  // the candidates' chunks, not the column
+  RescoreRun run{{}, req->ok()};
+  for (auto* response : req->responses) {
+    auto* value = response->proto.ops.find("q");
+    if (value == nullptr) continue;
+    for (const auto& doc : (*value)->docList()->docs) {
+      run.rows.emplace_back(std::string(doc.fields.at("id")->asString()), std::get<float>(doc.fields.at("_score_")->kind));
+    }
   }
+  return run;
+}
+
+// The mapped files' answers to kRescoreCases.
+std::vector<RescoreRun> directRescores(const std::filesystem::path& path) {
+  LuxirNode direct(rescoreConfig(path, false));
+  std::vector<RescoreRun> runs;
+  for (const auto& c : kRescoreCases) {
+    runs.push_back(rescoreKnn(direct, c));
+    EXPECT_TRUE(runs.back().ok);
+    EXPECT_FALSE(runs.back().rows.empty());
+  }
+  return runs;
+}
+
+// Waves of column reads (see SourceLog) on the given columns' files while in scope.
+struct WatchedColumns {
+  explicit WatchedColumns(const std::vector<Column>& cols) {
+    std::lock_guard lock(sourceLog().mutex);
+    for (const auto& column : cols) sourceLog().watched.insert(column.name);
+    sourceLog().delay = std::chrono::milliseconds(5);
+  }
+  ~WatchedColumns() {
+    std::lock_guard lock(sourceLog().mutex);
+    sourceLog().watched.clear();
+    sourceLog().delay = {};
+  }
+  int waves() {
+    std::lock_guard lock(sourceLog().mutex);
+    return sourceLog().waves;
+  }
+};
+
+}  // namespace
+
+// Exact rescoring of approximate candidates over cached columns reads each
+// stage's rows of every segment in one round: at most two dependent waves of
+// column reads whatever the number of segments, one when the seed stage's
+// advice covered the next stage. It reads only the chunks of the rows it
+// scores and advises, and returns what the mapped files return.
+TEST(KnnScanWindowTest, ivfRescoreReadsEverySegmentInSharedRounds) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(/*minTraining=*/16);
+  for (int segments : {1, 2, 10}) {
+    SCOPED_TRACE(std::format("{} segments", segments));
+    auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+    auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+    indexRescoreCorpus(rescoreConfig(path, false), segments);
+    auto expected = directRescores(path);
+    // Two stages, without the seed stage's advice beyond k rows, and one stage.
+    for (auto [i, adviceRows] : std::vector<std::pair<size_t, int64_t>>{{0, 64}, {0, 0}, {1, 64}}) {
+      SCOPED_TRACE(std::format("{} advice {}", kRescoreCases[i].knn, adviceRows));
+      SearchOverridesGuard adviceGuard(KnnQuery::rescoreAdviceRows);
+      KnnQuery::rescoreAdviceRows = adviceRows;
+      LuxirNode node(rescoreConfig(path, true));  // nothing resident
+      auto cols = columns(node, "iv_v");
+      ASSERT_EQ((size_t)segments, cols.size());
+      WatchedColumns watch(cols);
+      KnnQuery::Stats stats;
+      SearchOverridesGuard statsGuard(KnnQuery::statsForTests);
+      KnnQuery::statsForTests = &stats;
+      sourceLog().clear();
+      int64_t rounds = KnnQuery::rescoreRoundsForTests.load();
+      EXPECT_EQ(expected[i], rescoreKnn(node, kRescoreCases[i]));
+      rounds = KnnQuery::rescoreRoundsForTests.load() - rounds;
+      int64_t seedReads = stats.seedReads.load(), remainingReads = stats.remainingReads.load();
+      EXPECT_EQ(remainingReads ? 2 : 1, rounds);  // one per stage, over every segment
+      EXPECT_GE(watch.waves(), 1);
+      EXPECT_LE(watch.waves(), rounds);
+      // The advised rows cover a second stage of at most that many rows; the
+      // k (5) rows advised without them do not cover a larger one.
+      if (remainingReads <= adviceRows) { EXPECT_EQ(1, watch.waves()); }
+      if (remainingReads > 5 && adviceRows == 0) { EXPECT_EQ(2, watch.waves()); }
+      // Only the chunks of rows it scores (a 4 KiB row spans at most two) or advises.
+      std::set<std::pair<std::string, uint64_t>> chunks;
+      for (const auto& column : cols) {
+        auto ops = sourceLog().within(column.name, 0, column.file->size());
+        expectEachByteOnce(ops);
+        EXPECT_LT(bytesOf(ops) * 2, column.length);
+        for (const auto& op : ops) {
+          EXPECT_EQ(0u, op.offset % kChunkBytes);
+          for (uint64_t c = op.offset / kChunkBytes; c * kChunkBytes < op.offset + op.length; c++) chunks.emplace(column.name, c);
+        }
+      }
+      EXPECT_LE((int64_t)chunks.size(), 2 * (seedReads + remainingReads + std::max<int64_t>(adviceRows, 5)));
+      std::set<std::string> files;
+      for (const auto& chunk : chunks) files.insert(chunk.first);
+      EXPECT_EQ(std::min(segments, 2), std::min((int)files.size(), 2));  // the rows span the segments
+      // Warm: the same rows, nothing read.
+      sourceLog().clear();
+      EXPECT_EQ(expected[i], rescoreKnn(node, kRescoreCases[i]));
+      for (const auto& column : cols) EXPECT_TRUE(readsOf(column).empty());
+    }
+    LuxirNode node(rescoreConfig(path, true));
+    for (size_t i = 0; i < kRescoreCases.size(); i++) {
+      EXPECT_EQ(expected[i], rescoreKnn(node, kRescoreCases[i])) << kRescoreCases[i].knn << kRescoreCases[i].request;
+    }
+  }
+}
+
+// A tiny rescoreRoundBytes reads the rows in many bounded rounds and returns
+// the same answers, and bounds what the rescore pins. A failed read of one
+// segment's column fails the search, and the next search succeeds.
+TEST(KnnScanWindowTest, ivfRescoreRoundsAreBoundedAndFailCleanly) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(/*minTraining=*/16);
+  auto saved = KnnQuery::tuning;
+  auto restore = scope_guard([&] { KnnQuery::tuning = saved; });
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  indexRescoreCorpus(rescoreConfig(path, false), 10);
+  auto expected = directRescores(path);
+  {
+    KnnQuery::tuning.rescoreRoundBytes = 1;  // a round per chunk
+    LuxirNode node(rescoreConfig(path, true));
+    int64_t rounds = KnnQuery::rescoreRoundsForTests.load();
+    for (size_t i = 0; i < kRescoreCases.size(); i++) {
+      EXPECT_EQ(expected[i], rescoreKnn(node, kRescoreCases[i])) << kRescoreCases[i].knn << kRescoreCases[i].request;
+    }
+    EXPECT_GT(KnnQuery::rescoreRoundsForTests.load() - rounds, 4 * (int64_t)kRescoreCases.size());
+  }
+  // A cache too small to pin the k=40 search's second stage at once still
+  // serves it in rounds of two chunks.
+  const auto& wide = kRescoreCases.back();
+  auto small = rescoreConfig(path, true);
+  small.store.options["cache"]["bytes"] = "4MiB";
+  {
+    KnnQuery::tuning.rescoreRoundBytes = 2 * KnnQuery::RESCORE_ROUND_CHUNK;
+    LuxirNode node(small);
+    EXPECT_EQ(expected.back(), rescoreKnn(node, wide));
+  }
+  KnnQuery::tuning = saved;
+  {
+    LuxirNode node(small);
+    EXPECT_FALSE(rescoreKnn(node, wide).ok);
+  }
+  LuxirNode node(rescoreConfig(path, true));
+  auto cols = columns(node, "iv_v");
+  ASSERT_EQ(10u, cols.size());
+  sourceLog().fail(cols[3].name, true);  // one segment's column
+  EXPECT_FALSE(rescoreKnn(node, kRescoreCases[0]).ok);
+  sourceLog().fail(cols[3].name, false);
+  EXPECT_EQ(expected[0], rescoreKnn(node, kRescoreCases[0]));
 }
 
 // Returning a vector field from a cached file pins only the returned docs'
