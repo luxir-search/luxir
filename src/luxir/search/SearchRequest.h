@@ -220,6 +220,7 @@ public:
   // machinery does not belong on the public API); nothing wire-facing sets it.
   bool testForcePrepare = false;
   bool testForceOrdinalPoints = false; // Exercise point costs with all inputs resident.
+  bool testForceNumericPoints = false; // Read numeric columns by point when the column is resident.
 
   SearchRequest(SearchEngine& engine, const ReqProto& proto,
                 google::protobuf::Arena& arena,

@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "luxir/codec/NumColumnFormat.h"
 #include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/RequestMemTracker.h"
@@ -56,6 +57,8 @@ private:
   struct StoredState;
   struct OrdinalRun;
   struct OrdinalState;
+  struct NumericRun;
+  struct NumericState;
 
   SearchRequest& req;
   RequestMemResource scratch; // Charges lookup spills and reusable stored decode buffers.
@@ -63,17 +66,19 @@ private:
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
+  std::unique_ptr<NumericState> numerics; // Created on the first numeric miss.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
   void resolveSpills();
   void settle(Frontier& reads, Frontier* persistent = nullptr) const;
   void enqueueStored(StoredRun&& run);
   void enqueueOrdinal(OrdinalRun&& run);
+  void enqueueNumeric(NumericRun&& run);
   void resolveLimitedStored(std::pmr::vector<StoredRun>& runs, StoredScratch& buffers);
   void prepareStored(StoredRun& run, Frontier& reads, Frontier* persistent);
   bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
   void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored,
-             std::pmr::vector<OrdinalRun>& ordinals);
+             std::pmr::vector<OrdinalRun>& ordinals, std::pmr::vector<NumericRun>& numbers);
   static void writePoints(TermsEnum& terms, std::span<const Miss> points);
 
 public:
@@ -185,6 +190,26 @@ public:
   void deferOrdinalRows(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                         std::span<const segdoc> segDocs, OrdinalOutput output);
   void finish(OrdinalMisses misses, bool knownPresent);
+  // Writes one decoded numeric value to its output row. A deferred run owns a clone.
+  class NumericWriter {
+  public:
+    virtual ~NumericWriter() = default;
+    virtual void write(uint32_t row, int64_t value) const = 0;
+    virtual std::unique_ptr<NumericWriter> clone() const = 0;
+  };
+  class NumericMisses {
+    friend class RetrievalBatch;
+    struct Delete { void operator()(NumericRun* run) const noexcept; };
+    std::unique_ptr<NumericRun, Delete> run; // Allocated on the first missing point.
+  public:
+    explicit operator bool() const noexcept { return run != nullptr; }
+  };
+  void deferNumericPoint(NumericMisses& misses, PostingsReader& reader, const DecodedFieldRecord& field,
+                         int32_t rank, uint32_t row, const NumBlockInfo& block, const NumericWriter& writer);
+  // Defers every row of a run, before its directory or docs bitmap is bound.
+  void deferNumericRows(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                        std::span<const segdoc> segDocs, const NumericWriter& writer);
+  void finish(NumericMisses misses);
   void checkCancelled() const;
   ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
   void defer(Dictionary& dictionary, int32_t ord, Destination destination);

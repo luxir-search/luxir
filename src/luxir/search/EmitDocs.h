@@ -473,12 +473,40 @@ struct ColumnDecode {
   auto operator()(int64_t raw) const { return Emit::decode(raw); }
 };
 
+// Writes a single-valued numeric column's decoded values for the cached loader.
+template <typename Emit, typename Decode>
+class NumColWriter final : public RetrievalBatch::NumericWriter {
+  std::span<typename Emit::value_type> single;
+  uint8_t* present;
+  Decode decode;
+
+public:
+  NumColWriter(std::span<typename Emit::value_type> single, uint8_t* present, Decode decode)
+      : single(single), present(present), decode(decode) {}
+  void write(uint32_t row, int64_t value) const override {
+    if constexpr (std::is_same_v<typename Emit::value_type, api::Val>) {
+      single[row].kind = decode(value);
+    } else {
+      single[row] = decode(value);
+      present[row] = 1;
+    }
+  }
+  std::unique_ptr<NumericWriter> clone() const override { return std::make_unique<NumColWriter>(*this); }
+};
+
+// A single-valued numeric column on a cached image, read by point unless it is resident.
+// Defined in EmitNumericPoints.cpp. Returns false when the direct loader applies.
+bool loadCachedNumColForSegment(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& info,
+                                std::span<RowIndex> rows, std::span<const segdoc> segDocs,
+                                const RetrievalBatch::NumericWriter& writer, RetrievalBatch& retrieval);
+
 // The caller finishes the batch and waits before releasing loader resources.
 template <typename Emit, typename Decode = ColumnDecode<Emit>>
 inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos, FieldType& fieldType,
                        std::span<const segdoc> segDocs, SegmentRuns runs,
                        luxir::api::Column& fieldCol,
-                       FieldLoaders* loaders, PendingCols& pendingCols, std::pmr::memory_resource& mr, Decode decode = {})
+                       FieldLoaders* loaders, PendingCols& pendingCols, std::pmr::memory_resource& mr,
+                       RetrievalBatch* retrieval, Decode decode = {})
 {
   std::span<typename Emit::value_type> starget; // single valued target
   std::span<typename Emit::arr_type> mtarget;   // multi-valued target
@@ -518,7 +546,7 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
     auto& numCol = Emit::multiCol(fieldCol);
     mtarget = std::span<typename Emit::arr_type>(build::allocArray(numCol.v, columnSize, mr), columnSize);
   }
-  addFieldLoader(loaders, runs, [&req, &reader, infos, &fieldType, segDocs, starget, mtarget, present, &mr, decode](std::span<RowIndex> idxSpan) {
+  addFieldLoader(loaders, runs, [&req, &reader, infos, &fieldType, segDocs, starget, mtarget, present, &mr, retrieval, decode](std::span<RowIndex> idxSpan) {
     auto sortedSegDocs = idxSpan | std::views::transform([&segDocs](auto idx) { return segDocs[idx]; });
     auto segNum = sortedSegDocs[0].segment();
     auto sortedDocs = sortedSegDocs | std::views::transform([](const auto& sd) { return sd.docId(); });
@@ -527,6 +555,11 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
     const auto* number = info ? info->numberColumn() : nullptr;
     if (!number) return;
     auto& postingsReader = reader.segments()[segNum].postingsReader();
+    if (retrieval && !fieldType.multiValued() &&
+        loadCachedNumColForSegment(req, postingsReader, *info, idxSpan, segDocs,
+                                   NumColWriter<Emit, Decode>(starget, present, decode), *retrieval)) {
+      return;
+    }
     auto poolGuard = MemPool::threadLocalPoolGuard();
 
     if (!fieldType.multiValued()) {
@@ -1421,9 +1454,9 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     switch (FieldType::storage(fieldType.type())) {
       case FieldType::Storage::INT64: {
         if (fieldType.type() == FieldType::FLOAT) {
-          loadNumCol<ColEmit<float>>(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr);
+          loadNumCol<ColEmit<float>>(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr, retrieval);
         } else if (fieldType.type() == FieldType::DOUBLE) {
-          loadNumCol<ColEmit<double>>(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr);
+          loadNumCol<ColEmit<double>>(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr, retrieval);
         } else if (fieldType.type() == FieldType::INTERVAL) {
           loadRangeVals(req, sourceReader, rf.infos, (RangeFieldType&)fieldType, flags, sourceDocs, runs,
                         outputColumn(), pendingLoaders, mr);
@@ -1434,10 +1467,10 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
             using Emit = ColEmit<decltype(output(int64_t{}))>;
             if constexpr (std::is_same_v<decltype(output), NativeValueOutput>) {
               loadNumCol<Emit>(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(),
-                               pendingLoaders, pendingCols, mr);
+                               pendingLoaders, pendingCols, mr, retrieval);
             } else {
               loadNumCol<Emit>(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(),
-                               pendingLoaders, pendingCols, mr, output);
+                               pendingLoaders, pendingCols, mr, retrieval, output);
             }
           });
         }
