@@ -111,6 +111,14 @@ public:
         (uint32_t)valuesInBlock(blockNum), lo, hi);
   }
 
+  // One value from the bytes that hold it: a raw value's eight bytes, or a
+  // packed residual starting at bit `shift` of `data`. Zero-width blocks read nothing.
+  static int64_t pointValue(const NumBlockInfo& info, uint64_t rankInBlock, const char* data, uint32_t shift) {
+    if (info.bits() > NumColumnFormat::MAX_PACKED_BITS) return loadUnaligned<int64_t>(data);
+    uint64_t residual = info.bits() ? LinearPack::select64AtBit(data, shift, LinearPack::mask64(info.bits())) : 0;
+    return reconstruct(info, rankInBlock, residual);
+  }
+
   int64_t valueAt(int64_t rank) const {
     assert(rank >= 0 && rank < nValues);
     uint64_t rankInBlock = (uint64_t)rank % BLOCK_SIZE;

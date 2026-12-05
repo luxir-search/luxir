@@ -32,6 +32,12 @@ public:
   // A bound DOC_ID column carries presence in its values.
   DocsReader(int32_t docsWithField, int32_t maxDoc) : count(docsWithField), every(count == maxDoc) {}
 
+  // A sparse field's docs bitmap bound by the caller, who keeps it alive.
+  DocsReader(ReadView bitmap, int32_t docsWithField, int32_t maxDoc)
+      : count(docsWithField), every(count == maxDoc) {
+    if (!every && (!bits.set(bitmap) || bits.empty())) throw SegmentCorruptError("invalid docs bitmap");
+  }
+
   int32_t docsWithField() const noexcept { return count; }
   bool noRows() const noexcept { return count == 0; }
   bool allRows() const noexcept { return every; }
