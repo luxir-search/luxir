@@ -582,7 +582,6 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   }
   file->pin.rescues = &counters.rescues;
   file->pin.nodes = &nodes;
-  if (opts.testHook) file->pin.readHook = &opts.testHook;
   file->source = std::move(source);
   ReadSource::Shape shape = file->source->shape();
   file->concurrency = std::max<uint32_t>(1, shape.concurrency);

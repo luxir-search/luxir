@@ -20,7 +20,6 @@ class InputFile {
   friend class ReadPart;
   friend class ReadScope;
   friend class ReadScopeAccess;
-  template<bool> friend class BasicResidentRead;
   friend class ReadRound;
   friend class ReadAdvice;
   friend class SegmentCore;

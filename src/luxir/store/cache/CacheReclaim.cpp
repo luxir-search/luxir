@@ -82,7 +82,6 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
           SpinGuard lock(stripe(*file, group));
           bool whole = ((uint64_t)group << 6) + 64 <= file->pin.chunks;
           if (whole) std::atomic_ref<uint64_t>(file->pin.summary[group >> 6]).fetch_and(~((uint64_t)1 << (group & 63)));
-          hook(HookPoint::BEFORE_RETIRE_CAS);
           retired = moveState(states, c, RESIDENT, RETIRED);
         }
         if (retired) {

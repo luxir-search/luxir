@@ -99,8 +99,6 @@ inline constexpr uint32_t kNodeSlotBits = 7;  // Bits of a record reference that
 // Eight byte lanes per atomic word, with state in bits 0..2 and readers in bits 3..7.
 // State transitions compare a raw zero-reader lane. Logical state readers ignore the count.
 inline constexpr uint8_t kStateMask = 7;
-inline constexpr uint8_t kReaderUnit = 8;
-inline constexpr uint8_t kReaderMask = 0xf8;
 inline constexpr uint64_t kEveryLaneState = 0x0707070707070707ull;
 inline constexpr uint64_t kEveryLaneResident = 0x0202020202020202ull;
 inline constexpr uint64_t kResidentReadBytes = 512 * 1024;
@@ -341,79 +339,6 @@ public:
 };
 
 // The fields of a cached file that a pin reads. None is written after open.
-enum class ReaderDecline : uint8_t { NONE, NONRESIDENT, SATURATED, CONTENTION };
-inline constexpr unsigned kReaderAttempts = 256;
-inline constexpr uint64_t kEveryLaneReader = 0x0808080808080808ull;
-
-inline uint64_t readerUnits(uint32_t first, uint32_t last) noexcept {
-  return (kEveryLaneReader << ((first & 7) * 8)) & (kEveryLaneReader >> ((7 - (last & 7)) * 8));
-}
-
-template<bool Single> inline ReaderDecline readerState(uint64_t seen, uint64_t units, uint32_t laneShift) noexcept {
-  if constexpr (Single) {
-    uint8_t lane = (uint8_t)(seen >> laneShift);
-    if ((lane & kStateMask) != RESIDENT) return ReaderDecline::NONRESIDENT;
-    if (lane >= 31 * kReaderUnit) return ReaderDecline::SATURATED;
-  } else {
-    if ((seen & (units - (units >> 3))) != units >> 2) return ReaderDecline::NONRESIDENT;
-    // Fold the five reader bits at each selected lane into its reader-unit bit.
-    uint64_t pairs = seen & (seen >> 1);
-    if (pairs & (pairs >> 2) & (seen >> 4) & units) return ReaderDecline::SATURATED;
-  }
-  return ReaderDecline::NONE;
-}
-
-template<bool Single, bool Hooks>
-[[gnu::noinline]] ReaderDecline retryReaders(std::atomic_ref<uint64_t> word, uint64_t units, uint64_t seen,
-    const std::function<void(HookPoint)>* hook, uint32_t laneShift) noexcept {
-  for (unsigned attempt = 1; attempt < kReaderAttempts; ++attempt) {
-    auto decline = readerState<Single>(seen, units, laneShift);
-    if (decline != ReaderDecline::NONE) return decline;
-    if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_CAS);
-    if (word.compare_exchange_weak(seen, seen + units)) {
-      if constexpr (Hooks) (*hook)(HookPoint::READER_AFTER_CAS);
-      return ReaderDecline::NONE;
-    }
-    cpuRelax();
-  }
-  auto decline = readerState<Single>(seen, units, laneShift);
-  return decline == ReaderDecline::NONE ? ReaderDecline::CONTENTION : decline;
-}
-
-template<bool Single, bool Hooks>
-[[gnu::always_inline]] inline ReaderDecline acquireReaders(uint64_t& state,
-    std::conditional_t<Single, uint32_t, uint64_t> selection,
-    const std::function<void(HookPoint)>* hook) noexcept {
-  uint32_t laneShift = 0;
-  uint64_t units = selection;
-  if constexpr (Single) {
-    laneShift = selection * 8;
-    units = (uint64_t)kReaderUnit << laneShift;
-  }
-  std::atomic_ref<uint64_t> word(state);
-  uint64_t seen = word.load();
-  auto decline = readerState<Single>(seen, units, laneShift);
-  if (decline != ReaderDecline::NONE) return decline;
-  if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_CAS);
-  if (!word.compare_exchange_weak(seen, seen + units)) [[unlikely]] {
-    return retryReaders<Single, Hooks>(word, units, seen, hook, laneShift);
-  }
-  if constexpr (Hooks) (*hook)(HookPoint::READER_AFTER_CAS);
-  return ReaderDecline::NONE;
-}
-
-template<bool Hooks>
-[[gnu::always_inline]] inline void releaseReaders(uint64_t& state, uint64_t units,
-    const std::function<void(HookPoint)>* hook) noexcept {
-  if constexpr (Hooks) (*hook)(HookPoint::READER_BEFORE_RELEASE);
-  auto old = std::atomic_ref<uint64_t>(state).fetch_sub(units);
-  // Each held lane is resident and nonzero, so subtraction cannot borrow from its neighbor.
-  assert((old & (units - (units >> 3))) == units >> 2);
-  assert(((old | (old >> 1) | (old >> 2) | (old >> 3) | (old >> 4)) & units) == units);
-  (void)old;
-  if constexpr (Hooks) (*hook)(HookPoint::READER_AFTER_RELEASE);
-}
-
 struct PinFile {
   char* base = nullptr;        // The reservation: file byte i lives at base + i.
   uint64_t size = 0;
@@ -426,8 +351,6 @@ struct PinFile {
   uint8_t* ages = nullptr;     // Sweeps of the clock hand a resident chunk still survives.
   std::atomic<uint64_t>* rescues = nullptr;  // The engine's count of chunks an asker took back.
   const NodeTable* nodes = nullptr;          // The engine's node table: which engine the file belongs to.
-
-  const std::function<void(HookPoint)>* readHook = nullptr; // Set only for tests.
 
   uint64_t chunkBytes() const noexcept { return (uint64_t)1 << shift; }
   // The nonempty tail determines the inclusive end, including decoder slack.

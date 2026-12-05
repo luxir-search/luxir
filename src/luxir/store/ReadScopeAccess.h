@@ -15,7 +15,6 @@ namespace luxir {
 
 // Internal cached path shared by the public facade and the segment convenience seam.
 class ReadScopeAccess {
-  template<bool> friend class BasicResidentRead;
   using Entry = cache::ScopeOwner;
   ReadScope& scope;
   Entry* lastOwner = nullptr; // Borrowed until the scope is destroyed.
