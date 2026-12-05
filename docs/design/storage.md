@@ -110,7 +110,11 @@ mapping, or an image backed by a cache and a positional `ReadSource`.
 `Directory::openSource` opens the immutable source, with its size and identity;
 RAM sources retain the allocation and pread sources retain the opened file.
 Source operations fill caller-owned destinations and complete independently.
-The cache handles residency, concurrent fill sharing and eviction.
+The cache handles residency, concurrent fill sharing and eviction. Each
+operation tells its source whether it is advisory and whether it includes
+metadata, so a remote source can schedule demand and metadata first. A fill
+becomes required when a required read joins it before the cache issues the
+next operation.
 
 The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
 `--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range
