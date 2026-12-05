@@ -13,7 +13,6 @@
 #include "luxir/reader/OrdinalPoints.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/store/ReadRound.h"
-#include "luxir/store/ResidentRead.h"
 #include "luxir/util/Signal.h"
 
 namespace luxir {
@@ -193,13 +192,26 @@ struct StoredProjection {
     copyDecoded(decode(view, route, scratch), route, hits, first, end, scratch);
   }
 
-  template <class Hits, class Scratch>
-  void copyBound(ResidentRead& owner, const ResidentRead::View& view, StoredChunkRoute route,
-                 const Hits& hits, size_t first, size_t end, Scratch& scratch) const {
-    auto chunk = decode(view, route, scratch);
-    owner.reset();
-    Signal::emit("retrievalStoredFrameReleased");
-    copyDecoded(chunk, route, hits, first, end, scratch);
+  template <class Hits, class Buffers, class Defer>
+  void readBodies(const StoredDirectories& dirs, const Hits& hits, ReadScopeAccess& pins, Buffers&& buffers,
+                  Defer&& defer) const {
+    const auto& stored = *field.stored();
+    auto part = reader.core().part(stored.chunks(), PartKind::STORED);
+    ReadScopeAccess::ItemRead body;
+    if (!stored.dictionaryBytes || dictionary) body.open(pins, part.whole().file(), 1);
+    routeBodies(dirs, hits, [&](auto route, uint64_t start, uint64_t bytes, size_t first, size_t end) {
+      if (const char* data = body.tryBindScratch(part, start, bytes)) {
+        Signal::emit("retrievalStoredFrameBound");
+        auto& scratch = buffers();
+        // The decoded chunk views the decoder's scratch. A throw releases the frame with the loan.
+        auto chunk = decode(ReadView(data, (size_t)bytes), route, scratch);
+        body.resetScratch();
+        Signal::emit("retrievalStoredFrameReleased");
+        copyDecoded(chunk, route, hits, first, end, scratch);
+      } else {
+        defer(route, start, bytes, first, end);
+      }
+    });
   }
 
   template <class Hits, class Scratch>
@@ -661,20 +673,11 @@ void RetrievalBatch::loadStored(IndexReader& index, size_t segment, const Decode
     return *miss;
   };
   if (projection.metadata && dirs.firstDocs && dirs.offsets) {
-    bool dictionaryReady = !part.dictionaryBytes || projection.dictionary;
-    auto chunkPart = core.part(part.chunks(), PartKind::STORED);
-    auto& file = chunkPart.whole().file();
-    std::optional<ResidentRead> body;
-    if (dictionaryReady) body.emplace(pins, file);
     std::optional<StoredScratch> buffers;
-    projection.routeBodies(dirs, hits, [&](auto route, uint64_t start, uint64_t bytes, size_t first, size_t end) {
-      if (body) {
-        if (auto view = body->tryBind(chunkPart.subrange(start, bytes))) {
-          if (!buffers) buffers.emplace(&scratch);
-          projection.copyBound(*body, *view, route, hits, first, end, *buffers);
-          return;
-        }
-      }
+    projection.readBodies(dirs, hits, pins, [&]() -> StoredScratch& {
+      if (!buffers) buffers.emplace(&scratch);
+      return *buffers;
+    }, [&](auto route, uint64_t start, uint64_t bytes, size_t first, size_t end) {
       auto& defer = pending();
       size_t dest = defer.hits.size();
       for (size_t i = first; i < end; ++i) defer.hits.push_back(hits[i]);
@@ -720,7 +723,6 @@ void RetrievalBatch::prepareStored(StoredRun& run, Frontier& reads, Frontier* pe
 
 bool RetrievalBatch::consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers) {
   auto& p = run.projection;
-  const auto& part = *p.field.stored();
   if (!p.metadata) {
     p.metadata = p.reader.openStoredMetadata(p.field);
     auto rows = run.rows(scratch);
@@ -738,19 +740,9 @@ bool RetrievalBatch::consumeStored(StoredRun& run, const Frontier& reads, Stored
   }
   run.bindDirectories(reads);
   if (run.needsDictionary()) p.dictionary = p.metadata->decompressionDictionary(true);
-  bool dictionaryReady = !run.needsDictionary();
   ReadScopeAccess pins(req.readScope);
-  auto chunkPart = p.reader.core().part(part.chunks(), PartKind::STORED);
-  auto& file = chunkPart.whole().file();
-  std::optional<ResidentRead> body;
-  if (dictionaryReady) body.emplace(pins, file);
-  p.routeBodies(run.dirs, run.hits, [&](auto route, uint64_t start, uint64_t bytes, size_t first, size_t end) {
-    if (body) {
-      if (auto view = body->tryBind(chunkPart.subrange(start, bytes))) {
-        p.copyBound(*body, *view, route, run.hits, first, end, buffers);
-        return;
-      }
-    }
+  p.readBodies(run.dirs, run.hits, pins, [&]() -> StoredScratch& { return buffers; },
+      [&](auto route, uint64_t start, uint64_t bytes, size_t first, size_t end) {
     run.bodies.push_back({route, start, bytes, first, end});
   });
   run.dirs = {};

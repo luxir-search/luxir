@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstring>
 #include <map>
 #include <set>
 
@@ -13,6 +14,8 @@
 #include "luxir/search/RetrievalBatch.h"
 #include "luxir/search/RetrievalBatchParts.h"
 #include "luxir/store/CacheCore.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/StorageAllocationAccount.h"
 #include "luxir/store/cache/PinPath.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/random.h"
@@ -66,10 +69,11 @@ public:
 
 class RetrievalBatchTest : public ::testing::TestWithParam<bool> {
 protected:
-  std::shared_ptr<StrictStorageCounters> cache(bool headroom = false, uint64_t chunkBytes = CHUNK) {
+  std::shared_ptr<StrictStorageCounters> cache(bool headroom = false, uint64_t chunkBytes = CHUNK,
+                                              std::shared_ptr<AllocationAccount> account = {}) {
     auto old = std::exchange(StrictStorageCounters::productionEngine, GetParam());
     auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = old; });
-    return std::make_shared<StrictStorageCounters>(chunkBytes, 1.0, headroom);
+    return std::make_shared<StrictStorageCounters>(chunkBytes, 1.0, headroom, std::move(account));
   }
 };
 
@@ -2536,15 +2540,16 @@ TEST_P(RetrievalBatchTest, StoredPagesReadAndReleaseOnlyHitChunks) {
 }
 
 TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFrames) {
-  SKIP_UNLESS_4K_CACHE_CHUNKS();
-  if (!GetParam()) GTEST_SKIP() << "resident reads require the production range cache";
+  if (!GetParam()) GTEST_SKIP() << "item records require the production range cache";
   CollectionHelper helper;
   SchemaBuilder schema;
   schema.storedResource("_stored_").max_docs_per_chunk = 1;
-  auto& body = schema.field("payload");
-  body.type = api::FieldDef::FieldClass::TEXT;
-  body.index = api::FieldDef::IndexMode::NONE;
-  body.stored = true;
+  for (const char* name : {"payload", "label"}) {
+    auto& body = schema.field(name);
+    body.type = api::FieldDef::FieldClass::TEXT;
+    body.index = api::FieldDef::IndexMode::NONE;
+    body.stored = true;
+  }
   schema.set(helper.collection());
   SplitMix64 rng(83);
   std::vector<Doc> docs;
@@ -2552,10 +2557,12 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
   std::vector<std::string> expected;
   for (int i = 0; i < 64; ++i) {
     std::string value;
-    for (int j = 0; j < 1024; ++j) std::format_to(std::back_inserter(value), "{:016x}", rng());
+    for (uint64_t j = 0; j < CHUNK / 4; ++j) std::format_to(std::back_inserter(value), "{:016x}", rng());
     bool hit = i == firstDoc || i == nextDoc;
     if (hit) expected.push_back(value);
-    docs.push_back(flatdoc("id", std::to_string(i), "body_w", hit ? "needle" : "filler", "payload", value));
+    // Its postings separate the stored directory from the query's postings and the catalog.
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w", hit ? "needle" : "filler",
+                           "payload", value, "label", std::to_string(i), "aaa_s", value.substr(0, CHUNK / 16)));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   auto writer = helper.getIndexWriter();
@@ -2574,29 +2581,53 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
   StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
   auto cached = std::make_shared<IndexReader>(dir, snapshot);
   auto& reader = cached->segments().front().postingsReader();
-  auto frames = reader.core().part(reader.fieldInfo(Postings::STORED_DEFAULT_RESOURCE)->stored()->chunks(),
-                                   PartKind::STORED);
+  const auto& field = *reader.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+  const auto& storedPart = *field.stored();
+  auto frames = reader.core().part(storedPart.chunks(), PartKind::STORED);
+  auto allFrames = frames.whole().extent();
   auto frame = frames.subrange(offsets[firstDoc], offsets[firstDoc + 1] - offsets[firstDoc]);
   auto next = frames.subrange(offsets[nextDoc], offsets[nextDoc + 1] - offsets[nextDoc]);
   auto run = [&] {
     auto req = localReq(helper.getSearchEngine());
     req->reader = cached;
-    req->topDocs().matchQuery("body_w", "needle").fields({"payload"}).limit(2)
+    req->topDocs().matchQuery("body_w", "needle").fields({"payload", "label"}).limit(2)
         .documentFormat(api::DocFormat::COLUMNS);
     req->execute(-2);
     return req;
   };
   std::shared_ptr<cache::FileState> state;
   {
+    ReadScope preload(ReadRole::OPERATION, {});
+    preload.pin(next);
+  }
+  {
+    int waves = 0, binds = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> demanded;
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* { ++waves; return nullptr; });
+    Signal::listen("retrievalStoredFrameBound", [&](void*, void*, void*) -> void* {
+      ++binds;
+      EXPECT_EQ(1, waves);
+      return nullptr;
+    });
     counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
       for (const auto& read : reads) {
-        if (read.kind == PartKind::STORED && read.extent.offset() == frame.extent().offset() &&
-            read.extent.length() == frame.extent().length()) state = read.file;
+        if (read.kind != PartKind::STORED || read.extent.offset() < allFrames.offset() ||
+            read.extent.offset() >= allFrames.end()) continue;
+        demanded.emplace_back(read.extent.offset(), read.extent.length());
+        state = read.file;
       }
     });
-    auto clear = scope_guard([&] { counts->observeRounds({}); });
+    auto clear = scope_guard([&] {
+      counts->observeRounds({});
+      Signal::unlisten("retrievalReadWave");
+      Signal::unlisten("retrievalStoredFrameBound");
+    });
     auto cold = run();
     ASSERT_OK(cold);
+    EXPECT_EQ(2, waves);
+    EXPECT_EQ(1, binds);
+    ASSERT_EQ(1u, demanded.size());
+    EXPECT_EQ(std::pair(frame.extent().offset(), frame.extent().length()), demanded.front());
   }
   ASSERT_TRUE(state);
   auto& image = *cache::pinFile(*state);
@@ -2609,7 +2640,19 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
     ReadScope keepNext(ReadRole::OPERATION, {});
     ASSERT_TRUE(keepNext.tryPin(next));
     auto fetches = counts->sourceReads();
-    int framesSeen = 0;
+    int framesSeen = 0, binds = 0;
+    Signal::listen("retrievalStoredFrameBound", [&](void*, void*, void*) -> void* {
+      if (++binds == 1) {
+        for (uint32_t at = range.first; at <= range.last; ++at) {
+          EXPECT_EQ(cache::RESIDENT, cache::rawStateAt(image.states, at));
+        }
+        counts->discardUnpinned();
+        for (uint32_t at = range.first; at <= range.last; ++at) {
+          EXPECT_EQ(cache::RESIDENT, cache::rawStateAt(image.states, at));
+        }
+      }
+      return nullptr;
+    });
     const char* signal = beforeCopy ? "retrievalStoredFrameReleased" : "retrievalStoredChunkDecoded";
     Signal::listen(signal, [&](void*, void*, void*) -> void* {
       if (++framesSeen == 1) {
@@ -2623,14 +2666,186 @@ TEST_P(RetrievalBatchTest, StoredFramesCanBeReclaimedBeforeCopyOutAndBetweenFram
       }
       return nullptr;
     });
-    auto clear = scope_guard([&] { Signal::unlisten(signal); });
+    auto clear = scope_guard([&] {
+      Signal::unlisten(signal);
+      Signal::unlisten("retrievalStoredFrameBound");
+    });
     auto req = run();
     ASSERT_OK(req);
     EXPECT_EQ(2, framesSeen);
+    EXPECT_EQ(2, binds);
     const auto& actual = std::get<api::ColStr>(req->docList()->columns.at("payload").kind).v;
     EXPECT_TRUE(std::ranges::equal(expected, actual));
+    const auto& labels = std::get<api::ColStr>(req->docList()->columns.at("label").kind).v;
+    EXPECT_TRUE(std::ranges::equal(std::array{std::to_string(firstDoc), std::to_string(nextDoc)}, labels));
     EXPECT_EQ(fetches, counts->sourceReads());
   }
+  auto warm = run();
+  ASSERT_OK(warm);
+  Signal::listen("retrievalStoredFrameBound", [](void*, void*, void*) -> void* {
+    throw RequestError("test stopped at the stored frame bind");
+  });
+  auto clear = scope_guard([] { Signal::unlisten("retrievalStoredFrameBound"); });
+  auto failed = run();
+  EXPECT_FALSE(failed->ok());
+  EXPECT_TRUE(std::string_view(failed->errorMsg()).contains("test stopped at the stored frame bind"));
+  EXPECT_GT(counts->discardUnpinned(), 0u);
+  for (uint32_t at = range.first; at <= range.last; ++at) {
+    EXPECT_EQ(cache::ABSENT, cache::rawStateAt(image.states, at));
+  }
+}
+
+TEST_P(RetrievalBatchTest, LargeStoredFrameUsesHeadroomAndDefersAnExactHole) {
+  if (!GetParam()) GTEST_SKIP() << "checks native cached bodies";
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& field = schema.field("payload");
+  field.type = api::FieldDef::FieldClass::TEXT;
+  field.index = api::FieldDef::IndexMode::NONE;
+  field.stored = true;
+  schema.set(helper.collection());
+  SplitMix64 rng(83);
+  std::string value;
+  for (int i = 0; i < 96 * 1024; ++i) std::format_to(std::back_inserter(value), "{:016x}", rng());
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "payload", value), UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  for (int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    bool headroom = mode != 0;
+    bool hole = mode == 2;
+    auto counts = cache(headroom);
+    StrictDirectory dir(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    auto& reader = cached->segments().front().postingsReader();
+    const auto& info = *reader.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+    const auto& stored = *info.stored();
+    ASSERT_EQ(1, stored.numChunks);
+    ASSERT_EQ(0u, stored.dictionaryBytes);
+    ASSERT_NE(nullptr, reader.openStoredMetadata(info));
+    auto& core = reader.core();
+    auto part = core.part(stored.chunks(), PartKind::STORED);
+    auto frame = part.whole();
+    ASSERT_GT(frame.extent().length(), cache::kResidentReadBytes);
+    {
+      ReadScope preload(ReadRole::OPERATION, {});
+      preload.pin(core.part(stored.firstDocs, PartKind::STORED_INDEX).whole());
+      preload.pin(core.part(stored.chunkOffsets, PartKind::STORED_INDEX).whole());
+      if (hole) {
+        // Leave an interior cache chunk absent, including the decoder slack of the first fill.
+        uint64_t missing = (frame.extent().offset() / CHUNK + 2) * CHUNK - frame.extent().offset();
+        preload.pin(part.subrange(0, missing - kReadViewSlack));
+        preload.pin(part.subrange(missing + CHUNK, frame.extent().length() - missing - CHUNK));
+        ASSERT_FALSE(preload.tryPin(frame));
+      } else {
+        preload.pin(frame);
+      }
+    }
+    int binds = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> demand;
+    Signal::listen("retrievalStoredFrameBound", [&](void*, void*, void*) -> void* { ++binds; return nullptr; });
+    counts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) {
+        if (read.kind == PartKind::STORED) demand.emplace_back(read.extent.offset(), read.extent.length());
+      }
+    });
+    auto clear = scope_guard([&] {
+      Signal::unlisten("retrievalStoredFrameBound");
+      counts->observeRounds({});
+    });
+    auto fetches = counts->sourceReads();
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = cached;
+    req->topDocs().allQuery().fields({"payload"}).limit(1).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    ASSERT_OK(req);
+    auto result = std::get<api::ColStr>(req->docList()->columns.at("payload").kind).v;
+    ASSERT_EQ(1u, result.size());
+    EXPECT_TRUE(value == result.front());
+    bool bound = headroom && !hole;
+    EXPECT_EQ(bound ? 1 : 0, binds);
+    ASSERT_EQ(bound ? 0u : 1u, demand.size());
+    if (!bound) {
+      EXPECT_EQ(std::pair(frame.extent().offset(), frame.extent().length()), demand.front());
+    }
+    EXPECT_EQ(hole, counts->sourceReads() > fetches);
+  }
+}
+
+TEST_P(RetrievalBatchTest, RefusedStoredItemLoanDefersEachFrame) {
+  if (!GetParam()) GTEST_SKIP() << "checks native item node checkout";
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  schema.storedResource("_stored_").max_docs_per_chunk = 1;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "body_t", "first"),
+                               flatdoc("id", "b", "body_t", "second")}, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto& oracle = direct->segments().front().postingsReader();
+  StoredFieldsReader stored(oracle, *oracle.fieldInfo(Postings::STORED_DEFAULT_RESOURCE));
+  std::vector<int64_t> firstDocs, offsets;
+  stored.readChunkDirectory(firstDocs, offsets);
+  ASSERT_EQ(2u, offsets.size());
+  offsets.push_back(stored.chunkRegionBytes());
+
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  auto memory = std::make_shared<StorageMemory>(budget);
+  auto counts = cache(false, CHUNK, std::make_shared<StorageAllocationAccount>(memory));
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, snapshot);
+  auto& reader = cached->segments().front().postingsReader();
+  const auto& info = *reader.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+  ASSERT_NE(nullptr, reader.openStoredMetadata(info));
+  const auto& part = *info.stored();
+  auto& core = reader.core();
+  auto frames = core.part(part.chunks(), PartKind::STORED);
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = cached;
+  req->readScope.pin(core.part(part.firstDocs, PartKind::STORED_INDEX).whole());
+  req->readScope.pin(core.part(part.chunkOffsets, PartKind::STORED_INDEX).whole());
+  req->readScope.pin(frames.whole());
+  {
+    // Leave a pooled child ledger block for the exact round.
+    ReadRound spare(req->readScope);
+    spare.require(frames.whole());
+  }
+  // Leave enough metadata for the existing exact round's plan, below the charge for a new node.
+  auto charge = StorageCharge(memory, budget - memory->bytes() - (sizeof(cache::Node) - 1));
+  ReadScopeAccess pins(req->readScope);
+  auto& input = frames.whole().file();
+  std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
+  while (true) {
+    auto loan = std::make_unique<ReadScopeAccess::ItemRead>(pins, input, 1);
+    if (!*loan) break;
+    loans.push_back(std::move(loan));
+  }
+  int binds = 0;
+  std::vector<std::pair<uint64_t, uint64_t>> demand;
+  Signal::listen("retrievalStoredFrameBound", [&](void*, void*, void*) -> void* { ++binds; return nullptr; });
+  counts->observeRounds([&](auto reads) {
+    for (const auto& read : reads) {
+      if (read.kind == PartKind::STORED) demand.emplace_back(read.extent.offset(), read.extent.length());
+    }
+  });
+  auto clear = scope_guard([&] {
+    Signal::unlisten("retrievalStoredFrameBound");
+    counts->observeRounds({});
+  });
+  auto fetches = counts->sourceReads();
+  req->topDocs().allQuery().fields({"body_t"}).limit(2).documentFormat(api::DocFormat::COLUMNS);
+  req->execute(-2);
+  ASSERT_OK(req);
+  auto result = std::get<api::ColStr>(req->docList()->columns.at("body_t").kind).v;
+  EXPECT_TRUE(std::ranges::equal(std::array<std::string_view, 2>{"first", "second"}, result));
+  EXPECT_EQ(0, binds);
+  ASSERT_EQ(2u, demand.size());
+  for (size_t i = 0; i < demand.size(); ++i) {
+    EXPECT_EQ(std::pair(part.location.offset() + offsets[i], (uint64_t)(offsets[i + 1] - offsets[i])), demand[i]);
+  }
+  EXPECT_EQ(fetches, counts->sourceReads());
 }
 
 TEST_P(RetrievalBatchTest, FiniteStoredLimitSkipsUnrelatedDirectories) {

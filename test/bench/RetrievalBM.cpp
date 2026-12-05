@@ -63,8 +63,7 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
         std::make_shared<RAMReadSource>(bytes, chunk, ReadIdentity{"bench", "threaded", "victim", "1"}));
     churn = std::make_unique<CachedInputFile>(engine, source, nullptr);
   }
-  auto passes = engine ? engine->stats().passes : 0;
-  auto discarded = engine ? engine->stats().discardedChunks : 0;
+  auto before = engine ? engine->stats() : cache::CacheStats();
   struct alignas(64) Sample {
     PerfCounts::Sample perf;
     bool ok = true;
@@ -135,8 +134,10 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
   state.counters["min_worker_ms"] = std::chrono::duration<double, std::milli>(workerTime).count();
   state.counters["requests_per_second"] = work * threads / elapsed;
   if (withReclaimer) {
-    state.counters["passes"] = engine->stats().passes - passes;
-    state.counters["discarded"] = engine->stats().discardedChunks - discarded;
+    auto after = engine->stats();
+    state.counters["passes"] = after.passes - before.passes;
+    state.counters["discarded"] = after.discardedChunks - before.discardedChunks;
+    state.counters["scanned_records"] = after.scannedRecords - before.scannedRecords;
   }
 }
 #endif
@@ -1275,13 +1276,24 @@ static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
     return req;
   };
   auto direct = request(writer->snapshots.readers.getReader());
-  auto check = request(index.reader());
+  auto sample = [&] {
+    if (!threads || !index.engine()) return request(index.reader());
+    uint64_t released = 0;
+    Signal::listen("retrievalStoredFrameReleased", [&](void*, void*, void*) -> void* { ++released; return nullptr; });
+    auto clear = scope_guard([] { Signal::unlisten("retrievalStoredFrameReleased"); });
+    auto req = request(index.reader());
+    state.counters["released_frames"] = released;
+    return req;
+  };
+  auto check = sample();
   ASSERT_OK(direct);
   ASSERT_OK(check);
   ASSERT_EQ(hits, check->docList()->row_count);
   ASSERT_EQ(fingerprintDocList(*direct->docList()), fingerprintDocList(*check->docList()));
+  ASSERT_TRUE(index.stayedWarm());
 #ifdef __linux__
   if (threads) {
+    if (index.engine()) { ASSERT_EQ(scattered ? hits : segments, state.counters["released_frames"].value); }
     runThreaded(state, index, request, threads, reclaim);
     return;
   }
@@ -1407,7 +1419,8 @@ static void BM_ThreadedRetrieval(benchmark::State& state, const char* cell, bool
   } else if (std::string_view(cell) == "ids_predicted_same") {
     threadedPredictedCover(state);
   } else {
-    BM_StoredPage(state, 1, true, false, std::string_view(cell) == "two_fields", threads, reclaim);
+    BM_StoredPage(state, 1, std::string_view(cell) != "shared_frame", false,
+                  std::string_view(cell) == "two_fields", threads, reclaim);
   }
 }
 #define THREADED_CELL(name, cell, reclaim) \
@@ -1415,6 +1428,7 @@ static void BM_ThreadedRetrieval(benchmark::State& state, const char* cell, bool
       ->Arg(1)->Arg(8)->Arg(32)->Iterations(30'000)->UseManualTime()
 THREADED_CELL(scattered1, "scattered1", false);
 THREADED_CELL(two_fields, "two_fields", false);
+THREADED_CELL(shared_frame, "shared_frame", false);
 THREADED_CELL(ids, "ids", false);
 THREADED_CELL(ids_predicted_same, "ids_predicted_same", false);
 THREADED_CELL(scattered1_reclaim, "scattered1", true);
