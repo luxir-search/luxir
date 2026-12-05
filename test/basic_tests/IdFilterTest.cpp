@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -151,7 +152,7 @@ TEST_P(IdFilterKindTest, everyIdIsMaybePresentAfterFlushAndMerge) {
   LuxirNode node;
   CollectionHelper helper(node);
   helper.getIndexWriter()->idFilterOptions = options;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+  helper.getIndexWriter()->setMergeFactor(1000);
   for (int segment = 0; segment < 3; segment++) {
     ASSERT_TRUE(helper.indexAll(docs(segment * 200, 200), UpdateMessage::COMMIT).success);
   }
@@ -174,7 +175,7 @@ TEST_P(IdFilterKindTest, partitionedMergeFeedsTheIdFilter) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   iw->idFilterOptions = options;
-  iw->mergePolicy->setMergeFactor(1000);
+  iw->setMergeFactor(1000);
   // Text fields split into parallel term ranges; the id dictionary stays one writer.
   iw->termPartitionMinBytes = 1;
   iw->termPartitionMinRangeBytes = 1;
@@ -196,7 +197,7 @@ TEST_P(IdFilterKindTest, deletesLookUpOnlyCandidateSegments) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   iw->idFilterOptions = options;
-  iw->mergePolicy->setMergeFactor(1000);
+  iw->setMergeFactor(1000);
   // Interleaved ids give every segment the same id range, so only the filter can skip.
   constexpr int segments = 8;
   for (int segment = 0; segment < segments; segment++) {
@@ -251,8 +252,9 @@ TEST_F(IdFilterTest, unparseableFilterIsCorruption) {
   RAMDir copy;
   for (const auto& file : segment.files) {
     auto input = iw->dir.openFile(file.name);
-    auto hold = input->acquire({0, input->size()});
-    std::string bytes(hold.getData(), hold.getLength());
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::ID_FILTER).whole());
+    std::string bytes(hold.data(), hold.size());
     if (file.name == damaged) bytes[part.location.offset()] = 9;  // No such kind.
     auto out = copy.createFile(file.name);
     OutputStream stream(out.get());

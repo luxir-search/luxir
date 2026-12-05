@@ -127,7 +127,7 @@ class ForceMergeTest : public LuxirTest {};
 TEST_F(ForceMergeTest, concurrentUncommittedIngestionDoesNotBlockPublish) {
   CollectionHelper helper("main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   ASSERT_TRUE(addSegment(helper, "base-a-", 2));
   ASSERT_TRUE(addSegment(helper, "base-b-", 2));
 
@@ -155,7 +155,7 @@ TEST_F(ForceMergeTest, concurrentUncommittedIngestionDoesNotBlockPublish) {
 TEST_F(ForceMergeTest, overlappingRequestsSerializeThroughDurablePublish) {
   CollectionHelper helper("main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   ASSERT_TRUE(addSegment(helper, "overlap-a-", 2));
   ASSERT_TRUE(addSegment(helper, "overlap-b-", 2));
 
@@ -175,9 +175,9 @@ TEST_F(ForceMergeTest, overlappingRequestsSerializeThroughDurablePublish) {
 TEST_F(ForceMergeTest, waitForMergesComposesWithMaxSegments) {
   CollectionHelper helper("main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   ASSERT_TRUE(addSegment(helper, "wait-a-", 1));
-  writer->mergePolicy->setMergeFactor(2);
+  writer->setMergeFactor(2);
 
   MergeGate gate;
   ASSERT_TRUE(addSegment(helper, "wait-b-", 1));
@@ -210,7 +210,7 @@ TEST_F(ForceMergeTest, mergeFailureReturnsErrorAndPreservesSources) {
     CollectionHelper helper(node, "main");
     enableL2VectorSuffix(helper.collection());
     auto writer = helper.getIndexWriter();
-    writer->mergePolicy->setMergeFactor(100);
+    writer->setMergeFactor(100);
     ASSERT_TRUE(addSegment(helper, "failure-a-", 2));
     ASSERT_TRUE(addSegment(helper, "failure-b-", 2));
     CollectionHelper::UpdateBuilder nested;
@@ -253,7 +253,7 @@ TEST_F(ForceMergeTest, mergeFailureReturnsErrorAndPreservesSources) {
 TEST_F(ForceMergeTest, targetAboveOneSelectsSmallestLiveSegmentsAndPolicyRecovers) {
   CollectionHelper helper("main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   ASSERT_TRUE(addSegment(helper, "large-", 5));
   ASSERT_TRUE(addSegment(helper, "small-", 2));
   ASSERT_TRUE(addSegment(helper, "medium-", 4));
@@ -267,7 +267,7 @@ TEST_F(ForceMergeTest, targetAboveOneSelectsSmallestLiveSegmentsAndPolicyRecover
   std::sort(liveDocs.begin(), liveDocs.end());
   EXPECT_EQ((std::vector<int32_t>{3, 4, 5}), liveDocs);
 
-  writer->mergePolicy->setMergeFactor(2);
+  writer->setMergeFactor(2);
   ASSERT_TRUE(addSegment(helper, "policy-", 1));
   EXPECT_TRUE(commit(helper, 0, /*waitForMerges=*/true).success);
   EXPECT_FALSE(writer->testMergeRunning());
@@ -289,7 +289,7 @@ TEST_F(ForceMergeTest, policyMergesYieldToPendingForceMerge) {
 
   CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
   IndexWriter iw(snapshots, schema);
-  iw.mergePolicy->setMergeFactor(2);
+  iw.setMergeFactor(2);
   // Three concurrently busy inverters, released idle: the commit flushes all
   // three, and any two of them fill a merge level.
   std::vector<Inverter*> inverters;
@@ -313,7 +313,7 @@ TEST_F(ForceMergeTest, policyMergesYieldToPendingForceMerge) {
 TEST_F(ForceMergeTest, dirtySingletonRewritesAndCleanSingletonStillPublishes) {
   CollectionHelper helper("main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   ASSERT_TRUE(addSegment(helper, "singleton-", 3));
   EXPECT_TRUE(helper.deleteById("singleton-1", UpdateMessage::COMMIT).success);
 
@@ -353,7 +353,7 @@ TEST_F(ForceMergeTest, dropsFieldsWithNoSurvivingValues) {
 
   const std::vector<std::string> fields{"raw_sc", "tag_s", "tags_ss", "postings_s", "body_w", "gone_v"};
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   ASSERT_TRUE(helper.indexAll({
       flatdoc("id", "dead", "raw_sc", "raw", "tag_s", "tag", "tags_ss", vecs("a", "b"),
               "postings_s", "term", "body_w", "text", "gone_v",
@@ -406,7 +406,7 @@ TEST_F(ForceMergeTest, dropsFieldsWithNoSurvivingValues) {
 
 TEST_F(ForceMergeTest, emptyCommitIsResumeForm) {
   CollectionHelper helper("main");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   ASSERT_TRUE(addSegment(helper, "resume-a-", 1));
   ASSERT_TRUE(addSegment(helper, "resume-b-", 1));
 
@@ -414,6 +414,48 @@ TEST_F(ForceMergeTest, emptyCommitIsResumeForm) {
   empty.commit(false, 1);
   EXPECT_TRUE(helper.submit(empty).success);
   EXPECT_EQ(1u, helper.durableSegmentCount());
+}
+
+// Segments flushed out of time order (b, a, untimed n, c), each with
+// descending times, force-merged into one. Returns the merged doc order.
+static std::vector<std::string> mergedOrder(bool indexSort) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  helper.getIndexWriter()->setMergeFactor(100);
+  if (indexSort) {
+    SchemaBuilder b;
+    b.indexSort("ts_i");
+    b.set(helper.collection());
+  }
+  const std::pair<std::string, int> segments[] = {{"b", 200}, {"a", 100}, {"n", 0}, {"c", 300}};
+  for (const auto& [prefix, base] : segments) {
+    CollectionHelper::UpdateBuilder request;
+    for (int i = 0; i < 2; i++) {
+      std::string id = prefix + std::to_string(i);
+      request.add(base ? flatdoc("id", id, "ts_i", (int64_t)(base - i)) : flatdoc("id", id));
+    }
+    request.commit();
+    EXPECT_TRUE(helper.submit(request).success);
+  }
+  EXPECT_TRUE(commit(helper, 1, true).success);
+  EXPECT_EQ(1u, helper.durableSegmentCount());
+
+  auto* req = LocalReq::create(helper.getSearchEngine());
+  req->topDocs("q").allQuery().fields({"id"}).limit(-1);
+  req->execute();
+  std::vector<std::string> ids;
+  for (const auto& doc : req->getDocs()) ids.push_back(std::get<std::string>(*find(doc, "id")));
+  req->done();
+  return ids;
+}
+
+// Without an index sort sources concatenate in creation order; with one the
+// documents themselves are sorted, and those without a value go last.
+TEST_F(ForceMergeTest, indexSortOrdersMergedDocuments) {
+  EXPECT_EQ(vecs("b0", "b1", "a0", "a1", "n0", "n1", "c0", "c1"), mergedOrder(false));
+  EXPECT_EQ(vecs("a1", "a0", "b1", "b0", "c1", "c0", "n0", "n1"), mergedOrder(true));
 }
 
 } // namespace luxir::test

@@ -193,7 +193,7 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--store.backend", store.backend, "Storage backend name (built in: ram, fs, shared_fs; plugins may add more)")
       ->default_val(store.backend);
   app.add_option("--store.layer", store.layers,
-                 "Storage layer wrapped around the backend (repeatable, innermost first; provided by plugins)")
+                 "Storage layer wrapped around the backend (repeatable, innermost first; built in: cache)")
       ->expected(1)
       ->multi_option_policy(CLI::MultiOptionPolicy::TakeAll);
   app.add_option_function<std::vector<std::string>>("--store.option",
@@ -228,6 +228,14 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Keep superseded commits for this many milliseconds (0 disables retention)")
       ->check(CLI::Range((int64_t)0, INT64_MAX / 1000))
       ->default_str("0 on exclusive stores, 300000 on shared stores");
+  app.add_option("--store.refresh-poll-ms", store.refresh_poll_ms,
+                 "Shared-store authoritative observation interval in milliseconds")
+      ->check(CLI::Range((int64_t)1, INT64_MAX / 1000))
+      ->default_str("min(1000, retention/4) on shared stores");
+  app.add_option("--store.refresh-margin-ms", store.refresh_margin_ms,
+                 "Reject shared-store admission past this observation age in milliseconds")
+      ->check(CLI::Range((int64_t)1, INT64_MAX / 1000))
+      ->default_str("retention/2 on shared stores");
   app.add_option("--store.scrub-interval-s", store.scrub_interval_s,
                  "Seconds between background checksum scrubs of published snapshots (0 = off)")
       ->default_val(store.scrub_interval_s);
@@ -246,10 +254,14 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->default_str("--indexing.max-ram-mb, capped at " +
                     std::to_string(IndexConfig::MAX_INVERTER_RAM_CAP_MB));
   app.add_option("--indexing.merge-factor", index.merge_factor,
-                 "Same-level segments required to trigger a merge")
+                 "Same-level segments required to trigger a merge (the log merge policy's merge_factor when a collection sets none)")
       ->default_val(index.merge_factor)
       ->check(CLI::PositiveNumber)
       ->check(CLI::Range(2, (std::numeric_limits<int>::max)()));
+  app.add_flag("--indexing.source-default,!--no-indexing.source-default", index.source_default,
+               "Keep every document as submitted (the _source_ stored resource) in new collections "
+               "whose schema does not declare _source_; existing collections are unaffected")
+      ->default_val(index.source_default);
   app.add_option("--indexing.max-ram-mb", index.max_ram_mb,
                  "Shared indexing RAM cap for merge admission and inverter flushing (MiB, 0 = unlimited)")
       ->check(CLI::NonNegativeNumber)

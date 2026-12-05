@@ -508,6 +508,8 @@ The typing rules:
   contributing values, `cardinality` returns 0 and other aggregates return
   `null`. Data-dependent overflow or a non-finite result returns `null` with
   a response warning.
+- Floating-point `min` and `max` treat `-0.0` as below `0.0`: when both
+  occur, `min` returns `-0.0` and `max` returns `0.0`, whatever their order.
 - `avg`, `min`, `max`, and `percentile` of a date keep their DATE nature and
   unit (`ms` or `ns`). Date averages and percentiles are doubles in that unit
   and can contain fractional ticks or lose precision for large ns values.
@@ -1183,8 +1185,10 @@ The scalar `missing` count has no bucket row for child operations.
 The owning list's filters are dropped unless `apply_parent_filters: true`
 is set. That option requires `domain.query`, even when its value is false.
 Its filters keep the routing established at the list's child branch.
-Without `domain.query`, `domain.filter` simply adds filters to the existing
-bucket documents and does not widen the domain.
+Without `domain.query`, each `domain.filter` clause sees the existing bucket
+documents. With a reset, each clause sees the reset scope narrowed by any
+reapplied parent filters. The local filters combine before `domain.query`
+runs.
 
 A query-facet bucket containing kNN is re-evaluated inside a child's reset
 scope, so the child can see a different window from the parent's counted

@@ -26,21 +26,15 @@ struct MergeCostModel {
   // A range holds one TermsEnum (about 1 KiB with its term buffer) per source;
   // postings decode state lives on the stack.
   static constexpr int64_t TERM_RANGE_SOURCE_BYTES = 4 * 1024;
-  // Range term blocks buffer in RAM until stitch and are charged as they grow,
-  // in steps of this size.  Debug builds resync often so the suite exercises
-  // in-range growth.
-#ifdef NDEBUG
-  static constexpr int64_t TERM_RANGE_RESYNC_BYTES = 1024 * 1024;
-#else
-  static constexpr int64_t TERM_RANGE_RESYNC_BYTES = 4 * 1024;
-#endif
   // Split planning materializes one estimate (first term plus byte counts) per
   // sampled source term block; the term's heap bytes are charged separately.
   static constexpr int64_t TERM_PLAN_BLOCK_BYTES = 96;
   // Cuts only balance range work, so planning samples every k-th block of each
   // source, keeping a field's plan to about this many estimates.
   static constexpr int64_t MAX_TERM_PLAN_SAMPLES = 256 * 1024;
-  static constexpr int64_t STORED_CHUNK_BUFFER_MULTIPLIER = 5;
+  // Current document, chunk body with its offsets, assembled frame and
+  // codec output. Include geometric capacity and the old buffer during growth.
+  static constexpr int64_t STORED_CHUNK_BUFFER_MULTIPLIER = 11;
   static constexpr int64_t MIN_TERM_RANGE_BYTES = 64LL * 1024 * 1024;
   static constexpr int64_t MIN_TERM_PARTITION_BYTES = 2 * MIN_TERM_RANGE_BYTES;
   static constexpr int32_t DERIVED_TERM_RANGES = 0;
@@ -104,7 +98,7 @@ struct MergeCostModel {
   static constexpr int32_t ORD_COL_STREAMS = 3;   // TextWriter phase dominates OrdColWriter's peak of 2.
   static constexpr int32_t INT_COL_STREAMS = 3;   // values + optional endValueRank + optional docs.
   static constexpr int32_t STR_COL_STREAMS = 5;   // values + endValueRank + owners + endOffset + docs.
-  static constexpr int32_t STORED_STREAMS = 1;    // chunk, mono, and mono2 streams are opened sequentially.
+  static constexpr int32_t STORED_STREAMS = 3;    // Compressed chunks, first docs and offsets.
   static constexpr int32_t POINTS_STREAMS = 1;
   static constexpr int32_t GEO_POINTS_STREAMS = 1;
 
@@ -113,10 +107,10 @@ struct MergeCostModel {
   static constexpr int64_t POINTS_RUN_BYTES = 1024;
   static constexpr int64_t POINTS_DECODE_BYTES = POINTS_PER_LEAF * (8 + 4 + 4);
   static constexpr int64_t SYNTHESIZED_POINT_BYTES = 16;
-  // vector growth can retain nearly 2x the 16-byte triple payload.
-  static constexpr int64_t GEO_POINT_BYTES = 32;
-  // The same for a range field's 24-byte (min, max, docid) point.
-  static constexpr int64_t RANGE_POINT_BYTES = 48;
+  // One BKD point per merged value (geo) or per (min, max) pair (range); the
+  // merge reserves the vector up front, so no growth headroom is held.
+  static constexpr int64_t GEO_POINT_BYTES = sizeof(BKDWriter::Point);
+  static constexpr int64_t RANGE_POINT_BYTES = sizeof(BasicBKDWriter<BKDInt64Traits>::Point);
   // Three 8-byte directory arrays can each retain nearly 2x vector capacity.
   static constexpr int64_t POINTS_DIRECTORY_BYTES_PER_LEAF = 48;
 
@@ -143,6 +137,13 @@ struct MergeCostModel {
         + leaves * POINTS_DIRECTORY_BYTES_PER_LEAF
         + synthesizedValues * SYNTHESIZED_POINT_BYTES;
   }
+
+  // Per-field reorder scratch indexed by merged doc: a source value rank
+  // for columns, a norm for text.
+  static constexpr int64_t REORDER_RANK_BYTES = 4;
+  static constexpr int64_t REORDER_NORM_BYTES = 2;
+  // Byte limit for bodies while sorting one stored run.
+  static constexpr size_t STORED_RUN_BODY_BYTES = 4 << 20;
 
   static int64_t geoPointsBytes(int64_t totalValues) {
     return totalValues * GEO_POINT_BYTES + (int64_t)BKDWriter::workspaceBytes(totalValues);

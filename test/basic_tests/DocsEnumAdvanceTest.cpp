@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include <set>
 
 #include "luxir/reader/SegmentCore.h"
@@ -84,14 +85,14 @@ protected:
     std::array<int32_t, 256> maxTfPerNorm;
     for (int32_t span = 0; span < numSpans; span++) {
       expected.offsets.push_back((int32_t) expected.tfs.size());
-      if (!(hasFreqs && hasNorms)) {
+      if (!hasFreqs) {
         continue;
       }
       maxTfPerNorm.fill(0);
       int32_t start = span * spanDocs;
       int32_t end = std::min(start + spanDocs, numDocs);
       for (int32_t doc = start; doc < end; doc++) {
-        int32_t norm = SmallFloat::intToByte4(impactTokenCountForDoc(doc));
+        int32_t norm = hasNorms ? SmallFloat::intToByte4(impactTokenCountForDoc(doc)) : 0;
         maxTfPerNorm[(size_t) norm] = std::max(maxTfPerNorm[(size_t) norm], impactTfForDoc(doc));
       }
       int32_t runningMaxTf = 0;
@@ -1646,12 +1647,12 @@ TEST_F(DocsEnumAdvanceTest, blockImpactHeadersRoundTrip) {
   std::vector<int32_t> expectedNoNorms = expectedBlockMinNorm(N, false);
   DocsEnumMeta::ImpactFrontiers expectedFrontiers =
       expectedSpanFrontiers(N, true, true, Postings::DOCS_BLOCK_SIZE);
-  DocsEnumMeta::ImpactFrontiers expectedNoFrontiers =
-      expectedSpanFrontiers(N, true, false, Postings::DOCS_BLOCK_SIZE);
   DocsEnumMeta::ImpactFrontiers expectedGroupFrontiers =
       expectedSpanFrontiers(N, true, true, DocsEnumMeta::L1_DOCS);
-  DocsEnumMeta::ImpactFrontiers expectedNoGroupFrontiers =
-      expectedSpanFrontiers(N, true, false, DocsEnumMeta::L1_DOCS);
+  auto zeroNormFrontiers = expectedSpanFrontiers(N, true, false, Postings::DOCS_BLOCK_SIZE);
+  auto zeroNormGroupFrontiers = expectedSpanFrontiers(N, true, false, DocsEnumMeta::L1_DOCS);
+  auto docsOnlyFrontiers = expectedSpanFrontiers(N, false, false, Postings::DOCS_BLOCK_SIZE);
+  auto docsOnlyGroupFrontiers = expectedSpanFrontiers(N, false, false, DocsEnumMeta::L1_DOCS);
 
   {
     TestIndex testIndex;
@@ -1685,10 +1686,9 @@ TEST_F(DocsEnumAdvanceTest, blockImpactHeadersRoundTrip) {
   }
 
   checkRawImpactHeaders(FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS, expectedFreqImpacts,
-                        expectedNoNorms, N, "docs+freqs", &expectedNoFrontiers,
-                        &expectedNoGroupFrontiers);
+                        expectedNoNorms, N, "docs+freqs", &zeroNormFrontiers, &zeroNormGroupFrontiers);
   checkRawImpactHeaders(FieldType::INDEX_DOCS, expectedDocsOnlyImpacts, expectedNoNorms, N,
-                        "docs-only", &expectedNoFrontiers, &expectedNoGroupFrontiers);
+                        "docs-only", &docsOnlyFrontiers, &docsOnlyGroupFrontiers);
 }
 
 TEST_F(DocsEnumAdvanceTest, packedL1GroupFrontierRoundTripShapesAndWidths) {
@@ -1709,14 +1709,7 @@ TEST_F(DocsEnumAdvanceTest, packedL1GroupFrontierRoundTripShapesAndWidths) {
     ASSERT_TRUE(tenum.seek("hot"));
     DocsOnlyEnum denum(tenum);
 
-    DocsEnumMeta::GroupImpactCursor cursor;
-    DocsEnumMeta::GroupImpactHeader firstHeader;
-    ASSERT_EQ(denum.readGroupImpactHeadersThrough(
-                  cursor, 0, false,
-                  [&](const DocsEnumMeta::GroupImpactHeader& header) {
-                    firstHeader = header;
-                  }),
-              1);
+    auto firstHeader = denum.groupImpactHeader(0);
     ASSERT_EQ((int32_t) firstHeader.frontierNorms.size(), expectedCount);
     ASSERT_EQ(firstHeader.frontierTfWidth, expectedWidth);
     ASSERT_EQ(firstHeader.spanMaxTf, expectedMaxTf);
@@ -2031,8 +2024,9 @@ TEST_F(DocsEnumAdvanceTest, wrongSegmentMagicIsRejected) {
   std::string segName = Postings::getIndexFileName(Postings::segmentKey(0, 1), 0);
   auto input = dir.openFile(segName);
   ASSERT_NE(input, nullptr);
-  auto hold = input->acquire({0, input->size()});
-  std::string bytes(hold.getData(), hold.getLength());
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*input, 0, input->size(), PartKind::DOCS).whole());
+  std::string bytes(hold.data(), hold.size());
   ASSERT_GE(bytes.size(), Postings::LUXIR_HEADER.size());
   bytes[Postings::LUXIR_HEADER.size() - 1] ^= 1;
 

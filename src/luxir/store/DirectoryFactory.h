@@ -7,6 +7,7 @@
 #include <mutex>
 #include "Directory.h"
 #include "FileLock.h"
+#include "SnapshotFreshness.h"
 #include "FSDirectory.h"
 
 namespace luxir {
@@ -17,6 +18,9 @@ class DirectoryFactory {
 public:
   // Resolved once on the configured store, shared by catalogs and snapshots.
   std::chrono::milliseconds retention{};
+  SnapshotFreshnessPolicy freshness;
+  // Layers preserve the backend policy; a read-only local filesystem is still local.
+  virtual bool sharedReads() { auto* wrapped = inner(); return wrapped && wrapped->sharedReads(); }
   struct ViewOptions { std::shared_ptr<StorageMemory> account; };
   struct Child { std::string name; bool directory; };
   virtual ~DirectoryFactory() = default;
@@ -63,6 +67,7 @@ class RAMDirFactory : public DirectoryFactory {
   std::mutex mutex;
   std::map<std::pair<StorageRoot, std::string>, std::shared_ptr<RAMDir>> views;
   std::shared_ptr<StorageMemory> account;
+  std::string sourceNamespace = newUuid();  // Distinguishes independent in-memory backends.
 public:
   explicit RAMDirFactory(uint64_t limit = 0, std::function<bool()> reclaim = {})
       : account(std::make_shared<StorageMemory>(limit, nullptr, std::move(reclaim))) {}
@@ -73,7 +78,10 @@ public:
     auto key = std::pair(root, checkedPath(root, path));
     std::lock_guard lock(mutex);
     auto& dir = views[key];
-    if (!dir) dir = std::make_shared<RAMDir>(options.account ? std::move(options.account) : account);
+    if (!dir) {
+      ReadIdentity identity{"ram", sourceNamespace + (root == StorageRoot::AUTHORITATIVE ? "/store" : "/node"), key.second, ""};
+      dir = std::make_shared<RAMDir>(options.account ? std::move(options.account) : account, std::move(identity));
+    }
     return dir;
   }
   std::vector<Child> children(StorageRoot root, std::string_view path) override {
@@ -123,6 +131,7 @@ private:
   Mode mode;
   std::mutex mutex;
   std::map<std::filesystem::path, std::shared_ptr<FSDirectory::ParentSync>> parentSync;
+  std::shared_ptr<FSReadContext> reads = std::make_shared<FSReadContext>();
 
   std::shared_ptr<FSDirectory::ParentSync> parentsOf(const std::filesystem::path& path) {
     std::lock_guard guard(mutex);
@@ -177,16 +186,20 @@ public:
     if (!unowned) {
       if (std::filesystem::is_symlink(publishTemps)) throw std::invalid_argument("publication temp directory must not be a symlink");
       std::filesystem::create_directories(publishTemps);
+      // Unfinished data files are written here: keep them private to this node's user.
+      std::filesystem::permissions(publishTemps, std::filesystem::perms::owner_all);
       for (const auto& entry : std::filesystem::directory_iterator(publishTemps)) std::filesystem::remove_all(entry.path());
       FSDirectory(publishTemps, basePath, parentsOf(publishTemps)).sync({});
     }
   }
   std::string describe() const override { return (mode == Mode::SHARED ? "shared_fs:" : "fs:") + basePath.string(); }
   bool exclusive() const override { return mode == Mode::EXCLUSIVE && lock.has_value(); }
+  bool sharedReads() override { return mode == Mode::SHARED; }
   std::string diskPath() const override { return basePath.string(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view relative, ViewOptions options = {}) override {
     auto path = pathOf(root, relative);
-    return std::make_shared<FSDirectory>(path, basePath, parentsOf(path), publishTemps);
+    ReadIdentity identity{mode == Mode::SHARED ? "shared_fs" : "fs", rootPath(root).string(), checkedPath(root, relative), ""};
+    return std::make_shared<FSDirectory>(path, basePath, parentsOf(path), publishTemps, reads, std::move(identity));
   }
   std::vector<Child> children(StorageRoot root, std::string_view relative) override {
     auto path = pathOf(root, relative);

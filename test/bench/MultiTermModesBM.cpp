@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <map>
 #include <memory>
 #include <string>
@@ -183,6 +184,7 @@ int64_t consume(TestIndex& ti, ScorerMode mode, int64_t depth, int32_t docSpace)
 }
 
 void BM_MultiTermUnion(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   const Dist dist = (Dist) state.range(0);
   // Unit-test mode caps corpus size: same code paths, fast setup.
   const int32_t termCount = unit_tests

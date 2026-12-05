@@ -47,11 +47,14 @@ TEST_F(IncarnationStateTest, laterWritersNameLiveDocsAndOverlaysWithBothEpochs) 
   {
     LuxirNode node(config);
     CollectionHelper h(node);
-    EXPECT_EQ(3u, IncarnationState::read(h.getIndexWriter()->dir)->value.epoch);
-    EXPECT_EQ(2, h.collection().getReaderManager().getReader()->liveDocs());
+    auto writer = h.getIndexWriter();
+    auto& dir = writer->dir;
+    EXPECT_EQ(3u, IncarnationState::read(dir)->value.epoch);
+    EXPECT_EQ(2u, readDurableIndexInfo(dir)->segments.front().live_epoch);
+    ASSERT_FALSE(writer->snapshots.readers.indexReader.load());
     ASSERT_TRUE(h.deleteById("b", UpdateMessage::COMMIT).success);
-    EXPECT_EQ(3u, readDurableIndexInfo(h.getIndexWriter()->dir)->segments[0].live_epoch);
-    EXPECT_EQ(1, IndexReader(h.getIndexWriter()->dir).liveDocs());
+    EXPECT_EQ(3u, readDurableIndexInfo(dir)->segments.front().live_epoch);
+    EXPECT_EQ(1, IndexReader(dir).liveDocs());
   }
 }
 
@@ -61,7 +64,7 @@ TEST_F(IncarnationStateTest, removalAndRecreationFencePriorVersions) {
   auto stale = IncarnationState::claim(dir);
   std::array<std::string, 1> names{"STATE"};
   dir.deleteDurably(names);
-  EXPECT_THROW(stale.advance(dir, "1.1"), WriterSupersededError);
+  EXPECT_THROW((void)stale.advance(dir, "1.1"), WriterSupersededError);
   EXPECT_THROW(IncarnationState::claim(dir), WriterSupersededError);
   EXPECT_THROW(IncarnationState::install(dir, "1.1"), WriterSupersededError);
   EXPECT_THROW(Manifest::load(dir), WriterSupersededError);
@@ -71,6 +74,6 @@ TEST_F(IncarnationStateTest, removalAndRecreationFencePriorVersions) {
   EXPECT_EQ(0u, fresh.value.epoch);
   EXPECT_NE(stale.value.owner, fresh.value.owner);
   EXPECT_FALSE(dir.publishFile("STATE", {}, Directory::PublishCondition::match(stale.version)));
-  EXPECT_THROW(stale.advance(dir, "1.1"), WriterSupersededError);
+  EXPECT_THROW((void)stale.advance(dir, "1.1"), WriterSupersededError);
   EXPECT_EQ(1u, IncarnationState::claim(dir).value.epoch);
 }

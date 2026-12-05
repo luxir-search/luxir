@@ -14,7 +14,7 @@ class VerifiedDirectory : public Directory {
   Directory& delegate;
   std::map<std::string_view, const FileVerification::Item*, std::less<>> held;
 public:
-  VerifiedDirectory(Directory& delegate, const FileVerification& verification) : delegate(delegate) {
+  VerifiedDirectory(Directory& delegate, const FileVerification& verification) : Directory(delegate.privateTemps), delegate(delegate) {
     for (const auto& item : verification.items) held.emplace(item.file.name, &item);
   }
 
@@ -24,6 +24,17 @@ public:
     const auto& item = *it->second;
     if (options.expectSynced) delegate.expectSynced(std::span(&item.file, 1));
     return item.reader->map();
+  }
+
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    auto it = held.find(name);
+    if (it == held.end()) return delegate.openSource(name, options);
+    const auto& item = *it->second;
+    if (options.expectSynced) delegate.expectSynced(std::span(&item.file, 1));
+    if (options.size && options.size != item.reader->size()) {
+      throw FileIOException("Source size differs from expected size: " + std::string(name));
+    }
+    return item.reader->source();
   }
 
   void listFiles(std::vector<FileInfo>& target) override { delegate.listFiles(target); }
@@ -40,6 +51,9 @@ public:
   void finishFile(File& file) override { delegate.finishFile(file); }
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
     return delegate.publishFile(name, bytes, condition);
+  }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate.publicationRetryDelay(rounds);
   }
   std::optional<Publication> readPublished(std::string_view name) override { return delegate.readPublished(name); }
 

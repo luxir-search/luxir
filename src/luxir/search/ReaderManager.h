@@ -9,6 +9,7 @@
 #include "IndexReader.h"
 #include "FilterCache.h"
 #include "luxir/index/CommitSnapshot.h"
+#include "luxir/store/SnapshotFreshness.h"
 
 namespace luxir {
 
@@ -16,11 +17,33 @@ namespace luxir {
 // A writer or follower serializes publish() after making a snapshot durable.
 // Recreating a collection uses a new manager and cache for its new incarnation.
 class ReaderManager {
+public:
+  using Clock = std::chrono::steady_clock;
+  using Now = std::function<Clock::time_point()>;
+  struct FreshnessStats {
+    SnapshotFreshnessPolicy policy;
+    bool observed = false;
+    bool admissible = false;
+    uint64_t ageMs = 0;
+    uint64_t lagMs = 0;
+    uint64_t observations = 0;
+    uint64_t failures = 0;
+    uint64_t rejections = 0;
+  };
+private:
+  struct Freshness {
+    SnapshotFreshnessPolicy policy;
+    Now now;
+    std::atomic<int64_t> observedAt = -1; // Steady-clock milliseconds at the start of the confirmed observation.
+    std::atomic<uint64_t> observations = 0, failures = 0, rejections = 0;
+    Freshness(SnapshotFreshnessPolicy policy, Now now) : policy(policy), now(std::move(now)) {}
+    int64_t time() const { return std::chrono::duration_cast<std::chrono::milliseconds>(now().time_since_epoch()).count(); }
+  };
   Directory& dir;
   std::mutex indexReaderMutex;
   std::atomic<std::shared_ptr<const CommitSnapshot>> published;
   // These read-only query hints must not share the snapshot or reader lock bit.
-  alignas(64) std::atomic<bool> closed = false;
+  alignas(64) std::atomic<uint8_t> admission = 0; // 0: local open, 1: closed, 2: shared-store admission.
   std::atomic<uint64_t> publishedSchemaGen = 0;
   std::atomic<uint64_t> lastAdvertisedCommitTime = 0;
   FilterCacheConfig originalFilterCacheConfig;
@@ -29,6 +52,9 @@ public:
   std::shared_ptr<Metrics> metrics = Metrics::detached();
   std::shared_ptr<FilterCache> filterCache;
   alignas(64) std::atomic<std::shared_ptr<IndexReader>> indexReader;
+private:
+  std::unique_ptr<Freshness> freshness; // Cold shared-store state follows the unchanged local hot members.
+public:
 
   struct AuxStats {
     std::string kind;
@@ -54,6 +80,7 @@ public:
     uint64_t liveGen = 0;
     uint64_t minUpdateVersion = 0;
     uint64_t maxUpdateVersion = 0;
+    std::string indexSort;  // describe() of the order its docs are in; empty for none
     uint64_t firstCommitTime = 0;
     uint64_t schemaGen = 0;
     uint64_t bytes = 0;
@@ -98,8 +125,18 @@ private:
     if (isClosed()) throwClosed();
   }
   void publishReader(std::shared_ptr<IndexReader> reader);
+  bool stale(const IndexReader& reader, uint64_t freshness_us, bool checkPublished) const;
+  bool schemaChanged(const IndexReader& reader) const;
+  std::shared_ptr<IndexReader> openReader(uint64_t freshness_us);
+  std::shared_ptr<IndexReader> getFreshReader();
+  void requireFresh();
 
 public:
+  // Configure once before publication; only authoritative observations renew this clock.
+  void enableFreshness(SnapshotFreshnessPolicy policy, Now now = Clock::now);
+  bool observed(const std::shared_ptr<const CommitSnapshot>& snapshot, Clock::time_point started);
+  void observationFailed() { if (freshness) freshness->failures.fetch_add(1, std::memory_order_relaxed); }
+  FreshnessStats freshnessStats() const;
   Stats stats(bool includeSegments, bool includeFiles = true);
   void cacheStats(CacheStats& out) const;
   explicit ReaderManager(Directory& dir, FilterCacheConfig config = {});
@@ -113,8 +150,8 @@ public:
   // to it now; without one, readers reopen lazily on demand (local writers).
   void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {});
   std::string resolvedSchema();
-  void close() noexcept { closed.store(true, std::memory_order_release); }
-  bool isClosed() const { return closed.load(std::memory_order_acquire); }
+  void close() noexcept { admission.store(1, std::memory_order_release); }
+  bool isClosed() const { return admission.load(std::memory_order_acquire) == 1; }
   // Quiescent tests only: clear the physical namespace and cache together.
   void testReset();
 };

@@ -35,12 +35,23 @@ public:
     return FieldType::isNumericColumn(type) && !hasEndValueRanks;
   }
 
-  explicit IntColWriter(OutputStream& target, bool sketch = false)
-      : writer(target, true, true, sketch) {}
+  static bool writesLeafSums(FieldType::Type type, FieldType::flag_type flags) {
+    return !(flags & FieldType::MULTI_VALUED) && FieldType::isNumericColumn(type)
+        && type != FieldType::FLOAT && type != FieldType::DOUBLE;
+  }
+
+  explicit IntColWriter(OutputStream& target, bool sketch = false, bool sums = false)
+      : writer(target, true, true, sketch, sums) {}
+
+  IntColWriter(OutputStream& target, const FieldRecordHeader& field, bool hasEndValueRanks)
+      : IntColWriter(target, writesValueSketch(field.type, hasEndValueRanks),
+                     writesLeafSums(field.type, field.flags)) {}
 
   void addInt64(int64_t val) {
     writer.addInt64(val);
   }
+
+  void copyBlock(const IntColReader& source, int64_t block) { writer.copyBlock(source, block); }
 
   [[nodiscard]] WrittenNumberColumn finish(PostingsWriter& postings, OutputStreamPtr&& out) {
     return placeColumn(postings, std::move(out), finish());
@@ -73,6 +84,14 @@ public:
 
   void addInt64(int64_t val) {
     writer.addInt64(val);
+  }
+
+  size_t ramBytes() const { return writer.monoRamBytes(); }
+
+  static size_t workspaceBytes(int64_t count) {
+    size_t blocks = (count + NumColumnFormat::BLOCK_SIZE - 1) / NumColumnFormat::BLOCK_SIZE;
+    // Values and quotients for one block, plus old and new headers at vector growth.
+    return 2 * NumColumnFormat::BLOCK_SIZE * sizeof(int64_t) + 3 * blocks * sizeof(NumBlockInfo);
   }
 
   [[nodiscard]] field_parts::Slice finish(PostingsWriter& postings, OutputStreamPtr&& out) {

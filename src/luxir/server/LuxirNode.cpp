@@ -161,7 +161,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
   events = std::make_shared<Events>(replication, commitWaits);
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
   preWarmTimeZoneDatabase();
-  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics);
+  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
 
   if (following()) {
     // The follower first checks that it owns the data directory.
@@ -183,6 +183,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
   if (mode == Mode::SERVE) scrubber->start();
   if (follower && mode == Mode::SERVE) follower->start();
   pluginStates.create(*this, PluginRegistry::global());
+  collections_->startRefresh(*control, mode == Mode::SERVE);
 }
 
 LuxirNode::~LuxirNode() {
@@ -190,6 +191,7 @@ LuxirNode::~LuxirNode() {
   // task registering a wait during the drain gets an immediate cancellation.
   commitWaits->close();
   // Drain before tearing down the node state used by queued control work.
+  collections_->stopRefresh();
   control->stop();
   pluginStates.clear();
   scrubber->stop();
@@ -218,6 +220,17 @@ std::shared_ptr<Collection> LuxirNode::getCollection(const CollectionId& id) {
   if (auto collection = collections_->get(id)) return checkLoaded(std::move(collection));
   Collections::validate(id);
   throw CollectionNotFoundError("collection '" + id.label() + "' does not exist");
+}
+
+bool LuxirNode::keepsSource(const CollectionId& id) {
+  try {
+    auto collection = collections_->get(id);
+    if (!collection) return config.ingest.auto_create_collection && !following() && config.index.source_default;
+    if (!collection->getShard()) return false;  // an unavailable placeholder
+    return collection->getSchema()->source.enabled;
+  } catch (...) {
+    return false;
+  }
 }
 
 std::shared_ptr<Collection> LuxirNode::getOrCreateCollection(const CollectionId& id) {

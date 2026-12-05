@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "gtest/gtest.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
@@ -97,8 +98,9 @@ IndexInfoHolder readIndexInfo(Directory& dir) {
 std::unique_ptr<faiss::Index> readFaissIndex(Directory& dir, std::string_view fname) {
   auto file = dir.openFile(fname);
   EXPECT_NE(file, nullptr);
-  auto hold = file->acquire({0, file->size()});
-  auto bytes = hold.bytes();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+  auto bytes = hold;
   faiss::VectorIOReader r;
   r.data.assign((const uint8_t*)bytes.data(), (const uint8_t*)bytes.data() + bytes.size());
   return std::unique_ptr<faiss::Index>(faiss::read_index(&r));
@@ -388,8 +390,9 @@ TEST_F(VectorIndexBuilderTest, ivfListsServeIdenticallyFromFsDirectoryMmap) {
     FSDirectory fsDir(tmp);
     auto src = shardDir.openFile(aux.files[0].name);
     ASSERT_NE(src, nullptr);
-    auto hold = src->acquire({0, src->size()});
-    auto bytes = hold.bytes();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*src, 0, src->size(), PartKind::CONTROL).whole());
+    auto bytes = hold;
     auto dst = fsDir.createFile(aux.files[0].name);
     OutputStream os;
     os.setFile(&*dst);
@@ -708,8 +711,9 @@ TEST_F(VectorIndexBuilderTest, rebuildWithoutReindex) {
   ASSERT_NE(desc, pin->files.end());
   {
     auto file = h.getIndexWriter()->snapshots.openFile(pin->id, firstFile);
-    auto hold = file->acquire({0, file->size()});
-    EXPECT_EQ(desc->xxh3, XXH3_64bits(hold.getData(), hold.getLength()));
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+    EXPECT_EQ(desc->xxh3, XXH3_64bits(hold.data(), hold.size()));
   }
   EXPECT_EQ(desc->size, h.getIndexWriter()->snapshots.stats().retainedBytes);
   h.getIndexWriter()->snapshots.testEvictOldest();
@@ -825,7 +829,7 @@ TEST_F(VectorIndexBuilderTest, mergePromotesBelowThresholdSegmentsForActiveField
   CollectionHelper h("main");
   enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
   auto iw = h.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(2);
+  iw->setMergeFactor(2);
 
   for (int i = 0; i < 400; i++) {
     h.index(flatdoc("id", "active" + std::to_string(i),
@@ -1073,7 +1077,7 @@ TEST_F(VectorIndexBuilderTest, failedMultiFieldCommitDoesNotPublishPartialOverla
   EXPECT_TRUE(vectorOverlayFiles(iw->dir).empty());
 }
 
-TEST_F(VectorIndexBuilderTest, mergeOverlayFailurePublishesFlatAndClearsMergeGate) {
+TEST_F(VectorIndexBuilderTest, mergeRetainsInputsUntilAllActiveOverlaysCanBeBuilt) {
   ForceIvfGuard forceIvf;
   IvfTestGuard guard;
   CollectionHelper h("main");
@@ -1093,28 +1097,40 @@ TEST_F(VectorIndexBuilderTest, mergeOverlayFailurePublishesFlatAndClearsMergeGat
     h.commit();
   }
 
+  auto force = [&] {
+    CollectionHelper::UpdateBuilder commit;
+    return h.submit(commit.commit(true, 1));
+  };
+  auto files = vectorOverlayFiles(iw->dir);
   resetVectorBuildCounters();
   {
     VectorBuildFailureGuard fail("b_v");
-    iw->mergeSegments();
+    EXPECT_FALSE(force().success);
   }
-  EXPECT_EQ(vectorCommitBuildCount(), 0);
-  EXPECT_EQ(vectorMergeBuildCount(), 1);
   EXPECT_FALSE(iw->testMergeRunning());
-  EXPECT_TRUE(commitForTest(h, {}, /*waitForMerges=*/true));
+  EXPECT_EQ(2u, h.durableSegmentCount());
+  EXPECT_EQ(files, vectorOverlayFiles(iw->dir));
+  EXPECT_EQ(1, vectorMergeBuildCount());
 
-  auto info1 = readIndexInfo(iw->dir);
-  ASSERT_EQ(info1->segments.size(), 1);
-  EXPECT_EQ(vectorOverlays(info1).size(), 0u);
-  EXPECT_TRUE(vectorOverlayFiles(iw->dir).empty());
-
-  resetVectorBuildCounters();
-  EXPECT_TRUE(commitForTest(h, {"vec.a_v", "vec.b_v"}));
-  EXPECT_EQ(vectorCommitBuildCount(), 2);
-  EXPECT_EQ(vectorMergeBuildCount(), 0);
-
-  auto info2 = readIndexInfo(iw->dir);
-  EXPECT_EQ(vectorOverlays(info2).size(), 2u);
+  auto& budget = h.getNode().getIndexRamBudget();
+  auto before = budget.totalBytes();
+  Signal::listen("mergeOverlayMinimum", [&](void* pool, void* minimum, void*) -> void* {
+    if (pool == &budget) budget.setTotalBytes(*(int64_t*)minimum - 1);
+    return nullptr;
+  });
+  {
+    auto restore = scope_guard([&] { Signal::unlisten("mergeOverlayMinimum"); budget.setTotalBytes(before); });
+    auto result = force();
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ("merge_vector_overlay_budget", result.error_code);
+    EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, result.error_kind);
+    EXPECT_EQ(1, vectorMergeBuildCount());
+    EXPECT_EQ(files, vectorOverlayFiles(iw->dir));
+    EXPECT_EQ(2u, h.durableSegmentCount());
+  }
+  EXPECT_TRUE(force().success);
+  EXPECT_EQ(1u, h.durableSegmentCount());
+  EXPECT_EQ(2u, vectorOverlays(readIndexInfo(iw->dir)).size());
 }
 
 TEST_F(VectorIndexBuilderTest, mergedPostingsReaderFailureRestoresSourcesAndCleansOutput) {
@@ -1174,7 +1190,7 @@ TEST_F(VectorIndexBuilderTest, vectorBuildCommitDoesNotWaitForInFlightMerge) {
   CollectionHelper h("main");
   enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
   auto iw = h.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(2);
+  iw->setMergeFactor(2);
 
   for (int i = 0; i < 80; i++) {
     h.index(flatdoc("id", "a" + std::to_string(i),
@@ -1328,7 +1344,7 @@ TEST_F(VectorIndexBuilderTest, mergeFinishingDuringAuxCommitPublishesWithOverlay
   CollectionHelper h("main");
   enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
   auto iw = h.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(2);
+  iw->setMergeFactor(2);
   mergeFinishesDuringAuxBuild(h, *iw, /*failCommit=*/false);
 
   auto info = readIndexInfo(iw->dir);
@@ -1342,7 +1358,7 @@ TEST_F(VectorIndexBuilderTest, failedAuxCommitKeepsConcurrentMergeOverlay) {
   CollectionHelper h("main");
   enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
   auto iw = h.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(2);
+  iw->setMergeFactor(2);
   ExpectLog quiet("injected commit build failure");
   mergeFinishesDuringAuxBuild(h, *iw, /*failCommit=*/true);
 
@@ -1378,7 +1394,7 @@ TEST_F(VectorIndexBuilderTest, failedAuxCommitMergeOverlaySeedsActiveNameOnResta
     CollectionHelper h(node, "main");
     enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
     auto iw = h.getIndexWriter();
-    iw->mergePolicy->setMergeFactor(2);
+    iw->setMergeFactor(2);
     ExpectLog quiet("injected commit build failure");
     mergeFinishesDuringAuxBuild(h, *iw, true);
   }
@@ -1394,7 +1410,7 @@ TEST_F(VectorIndexBuilderTest, mergeMatchesWildcardDuringAuxCommit) {
   CollectionHelper h("main");
   enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
   auto iw = h.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(2);
+  iw->setMergeFactor(2);
   mergeFinishesDuringAuxBuild(h, *iw, false, "*");
   auto info = readIndexInfo(iw->dir);
   ASSERT_EQ(info->segments.size(), 1);
@@ -1411,7 +1427,7 @@ void mergeRechecksVectorRequirements(bool reselectActive) {
   CollectionHelper h("main");
   enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
   auto iw = h.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(2);
+  iw->setMergeFactor(2);
   std::latch atDiff(1), releaseMerge(1), finished(1);
   std::atomic_int passes{0};
   luxir::Signal::listen("mergeVectorOverlayPrepare", [&](void*, void*, void*) -> void* {

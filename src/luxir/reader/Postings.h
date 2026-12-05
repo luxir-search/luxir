@@ -18,6 +18,8 @@ namespace luxir {
 class Postings {
 public:
   static constexpr int32_t TERMS_BLOCK_SIZE = 32;
+  static constexpr uint32_t MAX_TERM_BLOCK_BYTES = 64 * 1024;
+  static constexpr unsigned TERM_TRIE_PAD = sizeof(uint64_t);  // After the last trie node.
   static constexpr uint64_t termBlockCount(uint64_t terms) noexcept {
     return terms / TERMS_BLOCK_SIZE + (terms % TERMS_BLOCK_SIZE != 0);
   }
@@ -49,6 +51,22 @@ public:
   static constexpr int8_t DOC_BLOCK_PACKED = 1;
   static constexpr int8_t DOC_BLOCK_CONTIGUOUS = 0;
 
+  // Pulsing: a term with a single doc lives entirely in the term dictionary
+  // (PostingsWriter::endTerm, TermsEnum::postingsState) and writes nothing to
+  // the docs stream, whatever its tf: the tf is the term's ttf, which the
+  // dictionary stores anyway.  Its position is inlined too when it has only
+  // one; otherwise its positions stay in the positions stream, which has no
+  // per-term headers to save.
+  static bool pulses(int64_t docFreq) {
+    return docFreq == 1;
+  }
+
+  // Term block header code for the pulsed-term mask
+  // (PostingsWriter::flushTerms): only an explicit mask spends 4 bytes.
+  static constexpr uint8_t PULSED_MASK_NONE = 0;
+  static constexpr uint8_t PULSED_MASK_ALL = 1;
+  static constexpr uint8_t PULSED_MASK_EXPLICIT = 2;
+
   // Filename related utilities.  We try to keep filenames short for many reasons, including
   // being able to fit in short-string optimization.
 
@@ -59,6 +77,14 @@ public:
   // registered in a segment's field table.  Named column families live
   // in this namespace too (e.g. "_stored_paragraphs_").
   static constexpr std::string_view STORED_DEFAULT_RESOURCE = "_stored_";
+
+  // Reserved stored-resource name of the document source store, which keeps
+  // each document as submitted in files of its own (the separated layout).
+  // No field may name it; it is never registered in a segment.
+  static constexpr std::string_view SOURCE_RESOURCE = "_source_";
+  static constexpr bool isSourceField(std::string_view name) {
+    return name == SOURCE_RESOURCE || name == "_source";
+  }
 
 
   // Create a sortable string from a number.  It's currently
@@ -157,6 +183,23 @@ public:
     s.append(epochString(writerEpoch));
     s += '_';
     s.append(getSortableString(fnum));
+    return s;
+  }
+
+  /// A _source file: "v<seq>.<writerEpoch>".  Sequence numbers come from
+  /// IndexInfo.next_source_seq; the epoch keeps a name fresh even when a writer
+  /// reuses a sequence number that was never committed.  The name carries no
+  /// segment: a merged segment references the source files of its inputs.
+  static std::string getSourceFileName(uint64_t seq, uint64_t writerEpoch) {
+    return "v" + getSortableString(seq) + "." + epochString(writerEpoch);
+  }
+
+  /// The source map of a segment, which lists the source files holding its
+  /// documents: "s<seg>.<creatorEpoch>__S<gen>", with segKey from segmentKey().
+  static std::string getSourceMapFileName(const std::string_view segKey, uint64_t sourceGen) {
+    std::string s = std::string(PREFIX_FNAME).append(segKey);
+    s += "__S";
+    s.append(getSortableString(sourceGen));
     return s;
   }
 

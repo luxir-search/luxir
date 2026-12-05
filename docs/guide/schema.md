@@ -423,6 +423,7 @@ publication advances the schema generation.
 | `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for non-`text` types |
 | `multi` | `false`, `true`, `"set"`, or `"array"`; see [Multi-valued modes](#multi-valued-modes) |
 | `stored` | keep canonical source text for TEXT/STRING/ID retrieval, before analysis/normalization; default on for `text` only; ignored for numerics |
+| `stored_copy` | with `_source_` enabled, `false` permits a stored root TEXT/STRING field to be served from its document source. Inherits from a parent when set there, then from the selected stored resource |
 | `stored_resource` | stored-field group for TEXT/STRING/ID; empty or absent inherits, falling back to `_stored_`; see [Stored resources](#stored-resources) |
 | `analyzer` | `text` only: `{"char_filters": [...], "tokenizer": <component>, "filters": [...]}`, or the name of a registered analyzer such as `"english"`; see [Text analysis](#text-analysis) |
 | `normalizer` | `string` only: a list of filter components applied to each whole value, with no tokenizer; see [STRING normalization and length](#string-normalization-and-length) |
@@ -433,7 +434,7 @@ publication advances the schema generation.
 | `variants` | Map from label to another field definition receiving the same input value; bare type strings work here too; see [Field variants](#field-variants) |
 | `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings; see [Default bindings for variants](#default-bindings-for-variants) |
 | `parent` | inherit any unset properties from a field or template |
-| `dims`, `truncate_dims`, `metric`, `normalized`, `normalize_on_write`, `encoding` | `vector` only; `metric`: `l2`, `ip`, `cosine`, `none`; `encoding`: `f32`, `f16`, `bf16`, `sq8`; see [Vector search](vector-search.md) |
+| `dims`, `truncate_dims`, `metric`, `normalized`, `normalize_on_write`, `encoding` | `vector` only; `metric`: `l2`, `ip`, `cosine`, `hamming`, `none`; `encoding`: `f32`, `f16`, `bf16`, `sq8`, `bit` (`hamming` defaults to and requires `bit`); see [Vector search](vector-search.md) |
 | `ignore_malformed`, `ignore_z_value` | `geo_point` only; skip malformed points instead of failing the document, and accept and drop a third (altitude) coordinate. `ignore_malformed` defaults to `false`; `ignore_z_value` defaults to `true`. See [Malformed points and altitude](geo-search.md#malformed-points-and-altitude). |
 | `reverse_map` | `nested` only; defaults to `true`. Store each child row's owner in segments written from now on; see [Declaring nested paths](nested.md#declaring-nested-paths). |
 | `ann` | `vector` only; approximate index codec and parameters. RaBitQ is the default; PQ requires explicit `codec:"pq"`. See [Index settings](vector-search.md#index-settings). |
@@ -527,6 +528,7 @@ POST /collections/logs/_schema
 | `max_docs_per_chunk` | most documents per chunk, 1 to 65536; default 128, or 1024 with `zstd` |
 | `zstd_dictionary` | `zstd` only: enable one dictionary per resource, shared by its segments; trained by a merge |
 | `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536. Requires `zstd_dictionary` |
+| `stored_copy` | default for fields assigned to this resource, including `_stored_`. Defaults to `true` |
 
 Larger chunks compress better, but returning one stored document decompresses
 its whole chunk. Chunks are compressed as documents are indexed, so the codec
@@ -563,6 +565,81 @@ There is no automatic retraining. Changing `zstd_dictionary`,
 `zstd_dictionary_bytes` or the codec clears the current dictionary so a later
 merge can train another. After a restart, the dictionary from the largest
 live segment carrying one is used.
+
+### The `_source_` resource (experimental)
+
+The reserved stored resource `_source_` keeps every document exactly as
+submitted, in files apart from the index (the `separated` layout); see
+[Documents](documents.md#keeping-documents-as-submitted-_source_). Declaring it
+turns the store on for documents indexed from then on. No field may name it as
+its `stored_resource`, and only `_source_` may use the separated layout in this
+release. Every key is optional.
+
+```json
+"stored_resources": {
+  "_source_": {"codec": "zstd", "excludes": ["password_s"]}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `false` keeps the entry but stops storing sources for new documents. **It also deletes existing sources: the next merge of a segment drops that segment's sources and their files for good, and switching the store on again does not bring them back.** Absent means `true` |
+| `layout` | `separated`, the only layout `_source_` takes (absent selects it) |
+| `codec` | `zstd` (default) or `lz4` |
+| `zstd_level` | `zstd` only: 1 to 22; default 3 |
+| `chunk_size_bytes` | target uncompressed bytes per block, 1024 to 4194304; default 16384. One document larger than this gets a block of its own |
+| `max_docs_per_chunk` | most documents per block, 1 to 65536; absent lets the bytes alone close a block |
+| `min_live_ratio` | a merge keeps referencing a source file while at least this fraction of its documents is live, and rewrites the live ones otherwise; above 0 up to 1, default 0.5 |
+| `min_file_bytes` | a merge also rewrites a source file smaller than this so small files fold together; default 4194304 |
+| `max_files` | a merged segment references at most this many source files plus the one it writes (more only when a file it would rewrite cannot be read and is kept as it is); files holding less than `1/max_files` of its live source bytes are rewritten together; default 32 |
+| `includes` | keep only these paths of each document's source; see [Documents](documents.md#keeping-only-part-of-the-source) |
+| `excludes` | keep all but these paths; at most one of `includes` and `excludes` |
+| `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding enough source and used by every file written after it; default `true` |
+| `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536 |
+
+Inline stored resources keep physical copies by default. Set `"stored_copy": false`
+on an inline resource or field to let a stored root TEXT or STRING field use
+the original document when it contains the indexed value. Filtered and mapped
+documents keep their physical copies. Dedicated resources can group fields
+that are frequently fetched together. For example, put the title and author
+in `_summary_` with its default policy, and let the article body use the source
+via `"stored_copy": false` in `_stored_`. Turning `_source_` off moves
+source-backed values into stored fields as merges drop the sources.
+
+`mode=set` adds or
+replaces the entry like any other resource. `mode=replace_all` keeps the current
+`_source_` entry unless the replacement names it, because dropping it would make
+the next merges discard every stored source; turn the store off explicitly with
+`"_source_": {"enabled": false}`. The store is experimental: the file format is
+meant to freeze, but carries no compatibility promise yet.
+
+### Merge policy
+
+Segments written by flushes are merged in the background. The top-level
+`merge_policy` chooses how: `name` selects a registered policy and `params`
+configures it. Without one, the collection uses `log` with the node's
+`--indexing.merge-factor` (default 10).
+
+```http
+POST /collections/logs/_schema
+
+{
+  "merge_policy": {"name": "log", "params": {"merge_factor": 4}}
+}
+```
+
+| Policy | Params | Behavior |
+|---|---|---|
+| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its row count (its documents, or a nested field's child rows when there are more). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first |
+
+Plugins can register other policies, for example one that merges only
+segments with overlapping ranges on a timestamp or tenant field, so each
+segment covers a narrow range. A request that supplies an unknown name or an
+invalid param fails and lists what is valid. A `mode=set` update that omits
+`merge_policy` keeps the collection's policy without re-checking it. Changes
+apply to subsequent merge decisions. If the binary no longer has a policy
+named in the stored schema, the collection loads with a warning and merges
+with the default policy.
 
 ## Text analysis
 
@@ -849,7 +926,7 @@ Physical names are limited to 127 bytes. With variants, a template's maximum
 instance name length is `127 - 2 - longest label length`. The `__self`
 selector is not a physical name and does not consume that budget.
 
-`multi`, `stored`, and `stored_resource` belong to the logical field. A variant
+`multi`, `stored`, `stored_copy`, and `stored_resource` belong to the logical field. A variant
 may not set them or declare nested `variants` or `defaults`. There is one stored
 source on the primary when storage is enabled. Neither `id` nor `_version_`
 may have variants, including inherited ones, and a variant cannot have type `id`.
@@ -1068,6 +1145,132 @@ Absent `long_terms` inherits through the parent chain, otherwise defaults to
 or borrow it through their own `parent`; they do not inherit it from their
 logical primary. The policy applies only to ID, TEXT, and indexed STRING
 representations.
+
+## Index sort
+
+`index_sort` keeps the documents of a segment sorted by up to four keys,
+first key most significant. Each key names a column field, either concrete or
+a template instance, with an optional `order` and `missing`:
+
+```json
+{"index_sort": {"keys": [
+  {"field": "tenant_s"},
+  {"field": "timestamp_dt", "order": "desc"}
+]}}
+```
+
+| Key setting | Values | Default |
+|---|---|---|
+| `field` | an `int`, `date`, `float`, `double`, `decimal` or `boolean` column, or an indexed `string` column (ordered by term), for `asc` and `desc`; a `geo_point` column for `hilbert` | required |
+| `order` | `asc`, `desc`, `hilbert` | `asc` |
+| `missing` | `last`, `first`: where documents without a value go | `last` |
+
+- `hilbert` orders a `geo_point` field along a Hilbert curve, so documents
+  that are close on the map are close in the segment. It is only allowed on
+  the last key. See [geo search](geo-search.md#index-sort).
+- A multi-valued field sorts a document by its minimum value ascending, its
+  maximum descending, and its minimum Hilbert key under `hilbert`.
+- Each merge keeps equal-key documents in its inputs' concatenation order:
+  increasing source segment ID, then document ID within that source. A later
+  merge uses the IDs of its own input segments.
+- The keys must belong to the root row space. A concrete nested field
+  declaration precludes index sorting. A nested template can coexist with
+  the setting. A merge keeps the existing family order while child rows
+  survive.
+
+### When segments are sorted
+
+- A merge orders the attainable leading keys. Postings, columns, stored
+  fields, norms and points all follow the new document ids. The merge can concatenate
+  ordered runs with disjoint key ranges. Overlapping sorted runs interleave.
+- A flushed segment keeps arrival order. It is recorded as sorted when that
+  order satisfies a leading prefix of the keys. Checking reads the finished
+  key columns.
+- Ordinary merges take priority. After five seconds without a flush, an idle
+  writer sorts eligible segments one at a time, largest first. Opening the
+  collection, changing its sort keys or deleting the last obstructing value
+  can start this work without another write. The writer publishes the new
+  layout by replacing committed source generations in the durable manifest.
+  Uncommitted additions and deletes become visible with a data commit.
+  If the replacement contains a newer delete, it waits for that commit.
+  Continuous ingest can keep a flushed segment in arrival order until an
+  ordinary merge takes it. There is no maximum time to convergence.
+- A force merge to one segment sorts a singleton up to its attainable
+  prefix. A force that cannot afford an eligible rewrite returns
+  `RESOURCE_EXHAUSTED` once. Its error identifies the resource and reports
+  whether the initiating data commit succeeded. The source segments remain
+  available. A feasible automatic merge waits for capacity. A minimum over
+  the configured cap parks the attempt until its inputs, order or relevant
+  limit change. A RAM-only collection needs enough resident workspace for
+  the selected strategy. Filesystem collections can spill sorted runs to
+  node-private temporary storage. A full temporary device gets one slow
+  automatic recheck. A truncated private run gets one automatic attempt
+  with fresh scratch. An explicit force retries immediately.
+- A budget diagnostic reports the serial minimum and configured limit when
+  the plan exceeds that limit. Codes include `index_sort_order_budget` for
+  placement, `merge_posting_workspace_limit` for a field lane or resident
+  posting workspace and `merge_vector_overlay_budget` for an active vector
+  overlay. The sources keep their overlays on refusal. `merge_run_fan_in`
+  reports the consumer and run counts. `merge_scratch_full` identifies a
+  full temporary device.
+- Each segment records the longest verified prefix it achieved. A historical
+  populated field without a readable key cuts that prefix. Compaction can
+  sort more keys once the last obstructing value or child family is deleted.
+  `GET /collections/{name}/_stats`
+  shows it per segment as `index_sort` (for example `tenant_s,timestamp_dt:desc`),
+  empty when the reader has no verified prefix.
+
+### What it buys
+
+Results do not change, except for the order of hits with equal sort keys.
+On a sorted segment:
+
+- Documents with close keys sit together, so range filters and sorts on the
+  keys read fewer blocks.
+- Column zones, postings and points leaves are tighter, so other filters and
+  sorts on the keys prune more and the index is smaller.
+
+### What it costs
+
+- For each term, postings from ordered sources stream in destination document
+  order. A source whose documents change relative order needs a temporary sort
+  of that term's postings. On filesystem collections, large terms can spill
+  document records and position data to node-private temporary files.
+- Columns replay in the new document order. Stored fields can copy compatible
+  compressed chunks from a source that occupies one contiguous run. An
+  interleaved ordered source reads its chunks forward. An inverted source
+  stages stored documents in destination-sorted runs.
+- Interleaving sources splits their request-version runs, so a sorted
+  segment's `_version_` bookkeeping takes more space: when the sort scatters
+  arrival order, about log2(indexing requests) bits per document.
+- Placement memory depends on how the sources overlap. For example, reordering
+  one inverted source takes two 4-byte document mappings per survivor, plus
+  the workspace for sorting keys and writing fields. Key runs can spill to
+  node-private temporary storage on filesystem collections.
+- Flush preserves arrival order. Certifying a prefix reads the finished
+  columns and can add flush I/O.
+- Size the node indexing budget for the largest simultaneous phase. During
+  field emission this includes retained row placement and live bitmaps, the
+  largest complete field lane, and its output buffers. Compare this sum with
+  placement, overlay construction and the final delete diff. The largest is
+  the serial minimum. Concurrent writers and extra lanes need additional RAM.
+  An ordinal column built by transposing postings (including dense IDs)
+  needs four bytes per output row for that field's collector alone, or
+  400,000,000 bytes at 100M rows, even for plain compaction.
+- The first key decides what sits together. Sorting by a tenant and then by
+  time makes one tenant's documents a single run, but the segment as a whole
+  is no longer in time order, so a time range that is not combined with the
+  tenant prunes less than it would on documents left in arrival order.
+
+### Changing it
+
+- A `mode=set` request without `index_sort` keeps the current setting;
+  `{"index_sort": {}}` clears it, and `mode=replace_all` without it clears it
+  (the response then carries an `index_sort_cleared` warning).
+- A change applies to future merges and sort passes. Existing segments keep
+  the order they record until they are rewritten.
+- Changing a key field to a type that cannot be a key is rejected while it
+  is part of the index sort.
 
 ## The operations
 

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "VectorIndexBuilder.h"
-#include "IndexRamBudget.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "MergeReservations.h"
 #include "MergeCostModel.h"
 #include "luxir/util/thread.h"
 
@@ -167,9 +169,9 @@ bool shouldNormalizeForFaiss(const VectorFieldType& ft) {
 // Whether the vectors a segment feeds to FAISS need L2 normalization: cosine
 // over a raw column, or over a quantized column (a quantized unit vector is
 // only approximately unit length).
-bool normalizeSegmentForFaiss(const VectorFieldType& ft, const VectorReader& source) {
+bool normalizeSegmentForFaiss(const VectorFieldType& ft, VectorEncoding encoding) {
   return shouldNormalizeForFaiss(ft)
-      || (ft.metric_ == VectorFieldType::METRIC_COSINE && source.encoding() != VectorEncoding::F32);
+      || (ft.metric_ == VectorFieldType::METRIC_COSINE && encoding != VectorEncoding::F32);
 }
 
 // Minimum rows per build task: FAISS routes a batch to BLAS only from
@@ -188,14 +190,16 @@ int64_t buildMinRowsPerTask(int32_t dims) {
 // pick up an unrelated merge or flush.
 template <typename Fn>
 void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
+  auto* readScope = currentReadScope;
   int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
   int64_t tasks = std::min(n / std::max<int64_t>(1, minRows), width * 4);
   if (tasks <= 1) {
-    fn((int64_t)0, n);
+    withReadScope(readScope, [&] { fn((int64_t)0, n); });
     return;
   }
   oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::parallel_for((int64_t)0, tasks, [&](int64_t task) {
+    oneapi::tbb::parallel_for((int64_t)0, tasks, [&, readScope](int64_t task) {
+      ReadScopeBinding binding(readScope);
       int64_t begin = n * task / tasks;
       int64_t end = n * (task + 1) / tasks;
       fn(begin, end);
@@ -254,10 +258,14 @@ void appendTrainingVectors(std::vector<float>& sample, int64_t sampleCap,
                            int64_t& nextSampleOrd,
                            int64_t ntotal,
                            int64_t segmentGlobalStart,
-                           VectorReader& vr,
+                           PostingsReader& reader, const DecodedFieldRecord& field,
                            int32_t dims,
                            bool normalizeForFaiss) {
-  int64_t numVectors = vr.numVectors();
+  ColumnRange values;
+  values.bind(reader.core().part(field.bytesColumn()->values, PartKind::VECTORS));
+  auto encoding = VectorReader::encodingOf(field);
+  int stride = field.bytesStride();
+  int64_t numVectors = field.numValues;
   int64_t segmentGlobalEnd = segmentGlobalStart + numVectors;
   while (nextSampleOrd < sampleCap) {
     int64_t targetGlobal = (nextSampleOrd * ntotal) / sampleCap;
@@ -265,7 +273,8 @@ void appendTrainingVectors(std::vector<float>& sample, int64_t sampleCap,
     if (targetGlobal >= segmentGlobalStart) {
       size_t old = sample.size();
       sample.resize(old + (size_t)dims);
-      vr.decodeAtRank(targetGlobal - segmentGlobalStart, sample.data() + old);
+      auto row = values.read((targetGlobal - segmentGlobalStart) * stride, stride);
+      vcodec::decode(encoding, row.data(), dims, sample.data() + old);
       if (normalizeForFaiss) faiss::fvec_renorm_L2((size_t)dims, 1, sample.data() + old);
     }
     nextSampleOrd++;
@@ -279,12 +288,10 @@ bool forEachVectorSegment(std::span<const VectorIndexBuilder::SegInput> segments
                           Fn fn) {
   for (const auto& seg : segments) {
     auto& pr = *seg.postingsReader;
-    MemPool pool;
     auto* info = pr.fieldInfo(fieldName);
     if (!info || !info->bytesColumn() || FieldType::storage(info->type) != FieldType::Storage::VECTOR) continue;
 
-    VectorReader vr(pr, *info);
-    int32_t segDims = vr.dims();
+    int32_t segDims = VectorReader::dimensionsOf(*info, info->bytesStride());
     if (segDims <= 0) continue;
     if (dims == 0) {
       dims = segDims;
@@ -294,7 +301,7 @@ bool forEachVectorSegment(std::span<const VectorIndexBuilder::SegInput> segments
         fieldName, dims, Postings::segmentKey(seg.segId, seg.creatorEpoch), segDims));
     }
 
-    if (!fn(seg, vr)) return false;
+    if (!fn(pr, *info)) return false;
   }
   return true;
 }
@@ -374,7 +381,7 @@ VectorIndexBuilder::collectEligibleFields() {
     auto* ft = schema_.getFieldTypePtr(name);
     if (ft == nullptr || ft->type() != FieldType::VECTOR) continue;
     auto* vft = (const VectorFieldType*)ft;
-    if (!vft->knnSearchable()) continue;
+    if (!vft->annIndexable()) continue;
     // Multi-valued vectors are indexed too: every value is added to FAISS, and the
     // query layer maps each FAISS id back to its owning doc via the valueRank->docId
     // column (StrColReader::ownerIndex).
@@ -390,6 +397,8 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
                           const boost::unordered_flat_set<std::string>& skipNames,
                           std::vector<std::string>& outFilesToSync,
                           BuildSite buildSite) {
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
   std::vector<AuxInfo> result;
   if (selectors.empty()) return result;
   if (!buildFaissAuxIndexes) {
@@ -420,6 +429,8 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
 
 std::vector<std::string>
 VectorIndexBuilder::matchingOverlayNames(const std::vector<std::string>& selectors) {
+  OperationReadScope reads;
+  ReadScopeBinding binding(&reads.scope);
   std::vector<std::string> out;
   if (selectors.empty()) return out;
 
@@ -454,8 +465,8 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   int64_t ntotal = 0;
 
   forEachVectorSegment(segments_, fieldName, dims,
-      [&](const VectorIndexBuilder::SegInput&, VectorReader& vr) {
-    ntotal += vr.numVectors();
+      [&](PostingsReader&, const DecodedFieldRecord& field) {
+    ntotal += field.numValues;
     return true;
   });
 
@@ -508,7 +519,55 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   int64_t sampleCap = std::min<int64_t>(ntotal, std::max<int64_t>(requiredTraining,
       std::min<int64_t>(ivfTrainingPointsPerCentroid * centroids, byteCap)));
   // Builds add pressure but must never wait for RAM on a task worker.
-  auto trainingRam = indexRamBudget ? indexRamBudget->forceAcquire(sampleCap * (int64_t)bytesPerVec)
+  int64_t minRows = buildMinRowsPerTask(dims);
+  int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
+  int64_t chunkRows = std::max((int64_t)(ivfAddChunkBytes / bytesPerVec), 4 * width * minRows);
+  int32_t rabitqBits = ann.resolvedRabitqBits(dims);
+  if (mergeRam) {
+    int64_t stride = bytesPerVec;
+    int64_t ksub = rabitq ? 0 : 1LL << pqBits;
+    int64_t code = rabitq ? (int64_t)faiss::RaBitQuantizer{}.compute_code_size(dims, rabitqBits)
+                          : ((int64_t)pqM * pqBits + 7) / 8;
+    int64_t chunk = std::min(ntotal, chunkRows);
+    int64_t pqRows = std::min(sampleCap, 256 * ksub);
+    // The codebooks and list headers persist through serialization. A residual
+    // PQ may also retain its full centroid-distance table.
+    // Serialization temporarily substitutes an empty pair of list directories.
+    int64_t resident = (nlist + ksub) * stride + (int64_t)nlist * 4 * sizeof(std::vector<uint8_t>);
+    int64_t precomputed = (int64_t)nlist * pqM * ksub * sizeof(float);
+    if (metric == faiss::METRIC_L2 && precomputed <= (int64_t)faiss::precomputed_table_max_bytes)
+      resident += precomputed;
+    // FAISS allocates the complete BLAS result tile per concurrent flat
+    // search, even on a short last batch. Small scalar searches bypass it.
+    auto tiles = [&](int64_t rows, int dim, int64_t tasks) -> int64_t {
+      if (rows * dim < faiss::distance_compute_blas_threshold) return 0;
+      return tasks * sizeof(float) * faiss::distance_compute_blas_query_bs * faiss::distance_compute_blas_database_bs;
+    };
+    int64_t coarseWorkers = std::clamp(sampleCap / minRows, (int64_t)1, width);
+    int64_t coarse = 3LL * nlist * stride + 32 * sampleCap + tiles(sampleCap, dims, coarseWorkers);
+    // Residuals, resampling and per-subquantizer training slices coexist.
+    int64_t pq = 0;
+    if (!rabitq) {
+      auto jobs = std::min<int64_t>(width, pqM);
+      pq = pqRows * stride * (sampleCap > pqRows ? 2 : 1)
+         + jobs * (pqRows * (stride / pqM + 32) + 3 * ksub * stride / pqM)
+         + tiles(pqRows, dims / pqM, jobs) + 16 * sampleCap;
+    }
+    auto train = sampleCap * stride + std::max(coarse, pq);
+    // At most one growth allocation per list coexists with its old storage.
+    // Charging three times the final list capacity covers geometric growth
+    // for codes and idx_t labels, including a single fully skewed list.
+    auto lists = 3 * ntotal * (code + (int64_t)sizeof(faiss::idx_t));
+    int64_t add = lists + (rabitq ? ntotal * 4 : 0)
+        + chunk * (4 * stride + code + 16) + tiles(chunk, dims, std::clamp(chunk / minRows, (int64_t)1, width));
+    if (!rabitq && dims / pqM >= 16) add += chunk * pqM * ksub * sizeof(float);
+    int64_t need = resident + std::max(train, add) + File::NORMAL_WRITE_BUFFER;
+    auto minimum = mergeRam->minimum(mergeRam->workspace, need);
+    Signal::emit("mergeOverlayMinimum", &mergeRam->budget, &minimum);
+    mergeRam->require(mergeRam->workspace, need, "merge_vector_overlay_budget");
+  }
+  auto releaseOverlay = scope_guard([&] { if (mergeRam) mergeRam->resize(mergeRam->workspace, 0); });
+  auto trainingRam = indexRamBudget && !mergeRam ? indexRamBudget->forceAcquire(sampleCap * (int64_t)bytesPerVec)
                                    : IndexRamBudget::Guard{};
   std::vector<float> training;
   training.reserve((size_t)sampleCap * (size_t)dims);
@@ -516,10 +575,10 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   int64_t globalStart = 0;
   int64_t nextSampleOrd = 0;
   forEachVectorSegment(segments_, fieldName, dims,
-      [&](const VectorIndexBuilder::SegInput&, VectorReader& vr) {
+      [&](PostingsReader& reader, const DecodedFieldRecord& field) {
     appendTrainingVectors(training, sampleCap, nextSampleOrd, ntotal,
-                          globalStart, vr, dims, normalizeSegmentForFaiss(ft, vr));
-    globalStart += vr.numVectors();
+                          globalStart, reader, field, dims, normalizeSegmentForFaiss(ft, VectorReader::encodingOf(field)));
+    globalStart += field.numValues;
     return nextSampleOrd < sampleCap;
   });
   int64_t ntrain = (int64_t)(training.size() / (size_t)dims);
@@ -537,9 +596,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   // rotation is orthonormal, so L2, inner product and cosine (unit vectors
   // stay unit) are preserved and centroid distances stay comparable across
   // segments of either codec.
-  int32_t rabitqBits = ann.resolvedRabitqBits(dims);
   std::unique_ptr<VectorRotation> rotation;
-  int64_t minRows = buildMinRowsPerTask(dims);
   auto quantizer = std::make_unique<PartitionedFlatQuantizer>(dims, metric, minRows);
   std::unique_ptr<faiss::IndexIVF> index;
   if (rabitq) {
@@ -601,9 +658,6 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
 
   // Each slice owns its entire row pipeline. Append serially to preserve
   // input order within each inverted list for every codec.
-  int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
-  int64_t chunkRows = std::max((int64_t)(ivfAddChunkBytes / bytesPerVec),
-                               4 * width * minRows);
   size_t codeBytes = index->code_size + index->coarse_code_size();
   std::vector<uint8_t> codes;
   std::vector<float> scratch, rotated, decoded;
@@ -615,22 +669,38 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   std::vector<float> amplitudes((size_t)ntotal * amplitudeCount);
   auto* flat = static_cast<faiss::IndexFlat*>(index->quantizer);
   forEachVectorSegment(segments_, fieldName, dims,
-      [&](const VectorIndexBuilder::SegInput&, VectorReader& vr) {
-    bool normalize = normalizeSegmentForFaiss(ft, vr);
-    bool decode = vr.encoding() != VectorEncoding::F32;
-    int64_t capacity = std::min(chunkRows, vr.numVectors());
+      [&](PostingsReader& reader, const DecodedFieldRecord& field) {
+    auto encoding = VectorReader::encodingOf(field);
+    bool normalize = normalizeSegmentForFaiss(ft, encoding);
+    auto part = reader.core().part(field.bytesColumn()->values, PartKind::VECTORS);
+    ColumnRange values;
+    values.bind(part);
+    auto stride = field.bytesStride();
+    bool decode = encoding != VectorEncoding::F32 || !part.directlyMapped();
+    int64_t capacity = std::min(chunkRows, field.numValues);
     if (decode) decoded.resize((size_t)capacity * dims);
     codes.resize((size_t)capacity * codeBytes);
     if (normalize) scratch.resize((size_t)capacity * dims);
     if (rotation) rotated.resize((size_t)capacity * dims);
-    for (int64_t off = 0; off < vr.numVectors(); off += chunkRows) {
-      int64_t n = std::min(chunkRows, vr.numVectors() - off);
+    for (int64_t off = 0; off < field.numValues; off += chunkRows) {
+      int64_t n = std::min(chunkRows, field.numValues - off);
       const float* base;
       if (decode) {
-        vr.decodeRange(off, n, decoded.data());
+        // Keep the FAISS compute batch independent of managed-cache capacity.
+        // Each storage window can be evicted before reading its successor.
+        auto pageRows = std::max(1, (64 << 10) / stride);
+        for (int64_t row = 0; row < n;) {
+          int64_t count = std::min<int64_t>(n - row, pageRows);
+          auto bytes = values.read((off + row) * stride, count * stride);
+          auto* out = decoded.data() + row * dims;
+          if (encoding == VectorEncoding::F32) std::memcpy(out, bytes.data(), bytes.size());
+          else for (int64_t i = 0; i < count; ++i)
+            vcodec::decode(encoding, bytes.data() + i * stride, dims, out + i * dims);
+          row += count;
+        }
         base = decoded.data();
       } else {
-        base = (const float*)vr.rowAtRank(off).data();
+        base = (const float*)values.read(off * stride, n * stride).data();
       }
       forRowPartitions(n, minRows, [&](int64_t begin, int64_t end) {
         int64_t count = end - begin;

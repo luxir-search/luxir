@@ -18,11 +18,14 @@ protected:
   std::shared_ptr<Directory> delegate;
 
 public:
-  explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : delegate(std::move(inner)) {}
+  explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : Directory(inner->privateTemps), delegate(std::move(inner)) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     return delegate->openFile(name, options);
+  }
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    return delegate->openSource(name, options);
   }
   void expectSynced(std::span<const FileDescriptor> files) override { delegate->expectSynced(files); }
   std::unique_ptr<File> createFile(std::string_view name) override { return delegate->createFile(name); }
@@ -34,6 +37,9 @@ public:
   void finishFile(File& file) override { delegate->finishFile(file); }
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
     return delegate->publishFile(name, bytes, condition);
+  }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate->publicationRetryDelay(rounds);
   }
   std::optional<Publication> readPublished(std::string_view name) override { return delegate->readPublished(name); }
   void deleteDurably(std::span<const std::string> names) override { delegate->deleteDurably(names); }

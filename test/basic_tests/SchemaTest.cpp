@@ -1426,19 +1426,19 @@ TEST_F(SchemaTest, indexOptionsAndNormsMapToPostingFlags) {
     }})");
   auto flags = [&](std::string_view name) { return s->physical(name)->segmentFlags(); };
   EXPECT_TRUE(FieldType::hasPositions(flags("body")));
-  EXPECT_TRUE(FieldType::hasNorms(flags("body")));
+  EXPECT_TRUE(FieldType::hasNorms(FieldType::TEXT, flags("body")));
   EXPECT_FALSE(FieldType::hasFreqs(flags("docs")));
-  EXPECT_FALSE(FieldType::hasNorms(flags("docs")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("docs")));
   EXPECT_FALSE(FieldType::hasFreqs(flags("log_m")));
   // norms: false adds nothing at docs, so both fields are physically identical.
   EXPECT_EQ(flags("docs"), flags("log_m"));
   EXPECT_TRUE(FieldType::hasFreqs(flags("freqs")));
   EXPECT_FALSE(FieldType::hasPositions(flags("freqs")));
-  EXPECT_FALSE(FieldType::hasNorms(flags("freqs")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("freqs")));
   EXPECT_TRUE(FieldType::hasPositions(flags("lean")));
-  EXPECT_FALSE(FieldType::hasNorms(flags("lean")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("lean")));
   EXPECT_TRUE(FieldType::hasPositions(flags("child")));
-  EXPECT_FALSE(FieldType::hasNorms(flags("child")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("child")));
   EXPECT_EQ("\"docs\"", s->signatures().at("docs").properties.at("index_options"));
   EXPECT_EQ("false", s->signatures().at("lean").properties.at("norms"));
   EXPECT_NE(schemaJson(R"({"fields":{"body":"text"}})")->signatures().at("body").properties,
@@ -1466,6 +1466,117 @@ TEST_F(SchemaTest, indexOptionsAndNormsAreTextOnly) {
   b.field("bad").type = FieldClass::TEXT;
   b.field("bad").index_options = (api::FieldDef::IndexOptions) 7;
   EXPECT_THROW(b.build(), SchemaError);
+}
+
+TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
+  auto s = schemaJson(R"({"templates":{"_i":"int","_nested":"nested"},"fields":{"ts":"date","name":"string","price":"float",
+    "body":"text","loc":"geo_point","vec":{"type":"vector","dims":2},"raw":{"type":"string","index":"none"}},
+    "index_sort":{"keys":[{"field":"ts"}]}})");
+  EXPECT_EQ("ts", describe(s->indexSort));
+  auto json = authoredJson(*s);
+  EXPECT_NE(std::string::npos, json.find(R"("index_sort":{"keys":[{"field":"ts"}]})"));
+  EXPECT_EQ(s->sourceDef_, schemaJson(json)->sourceDef_);
+  std::pmr::monotonic_buffer_resource arena;
+  EXPECT_EQ("ts", describe(Schema::fromStored(s->storedInfo(arena), s->binding)->indexSort));
+
+  // Several keys with orders and missing modes round-trip.
+  auto multi = schemaJson(R"({"index_sort":{"keys":[{"field":"name","missing":"first"},
+    {"field":"ts","order":"desc"},{"field":"price"},{"field":"loc","order":"hilbert"}]}})", s.get());
+  EXPECT_EQ("name:missing_first,ts:desc,price,loc:hilbert", describe(multi->indexSort));
+  EXPECT_EQ(describe(multi->indexSort),
+            describe(Schema::fromStored(multi->storedInfo(arena), multi->binding)->indexSort));
+  EXPECT_EQ(*multi->indexSort, *Schema::fromStored(multi->storedInfo(arena), multi->binding)->indexSort);
+  auto nanos = schemaJson(R"({"fields":{"ts":{"type":"date","unit":"ns"}}})", s.get());
+  EXPECT_NE(*s->indexSort, *nanos->indexSort);
+  EXPECT_NE(std::string::npos, authoredJson(*multi).find(R"("order":"desc")")) << authoredJson(*multi);
+
+  // A SET without index_sort keeps it, a template instance is accepted, and
+  // one without keys clears it.
+  EXPECT_EQ("ts", describe(schemaJson(R"({"fields":{"n":"int"}})", s.get())->indexSort));
+  EXPECT_EQ("n_i", describe(schemaJson(R"({"index_sort":{"keys":[{"field":"n_i"}]}})", s.get())->indexSort));
+  auto cleared = schemaJson(R"({"index_sort":{}})", s.get());
+  EXPECT_EQ(nullptr, cleared->indexSort);
+  EXPECT_EQ(std::string::npos, authoredJson(*cleared).find("index_sort"));
+  EXPECT_EQ(nullptr, schemaJson(R"({"fields":{"n":"int"}})", cleared.get())->indexSort);
+
+  ASSERT_NE(nullptr, s->getFieldTypePtr("items_nested.price_i"));
+  for (auto keys : {R"({"field":"missing"})", R"({"field":"_i"})", R"({"field":"body"})", R"({"field":"vec"})", R"({"field":"raw"})",
+                    R"({"field":"ts","order":256})", R"({"field":"ts","missing":9})", R"({"field":"items_nested.price_i"})",
+                    R"({"field":"loc"})", R"({"field":"ts","order":"hilbert"})", R"({"field":""})",
+                    R"({"field":"ts"},{"field":"ts","order":"desc"})",
+                    R"({"field":"loc","order":"hilbert"},{"field":"ts"})",
+                    R"({"field":"ts"},{"field":"k_i"},{"field":"price"},{"field":"n_i"},{"field":"m_i"})"}) {
+    SCOPED_TRACE(keys);
+    EXPECT_THROW(schemaJson(std::string(R"({"index_sort":{"keys":[)") + keys + "]}}", s.get()), SchemaError);
+  }
+  // Retyping the sort field away from a sortable column must also clear or
+  // move the index sort; int <-> date stays valid.
+  EXPECT_THROW(schemaJson(R"({"fields":{"ts":"text"}})", s.get()), SchemaError);
+  EXPECT_THROW(schemaJson(R"({"fields":{"ts":{"type":"date","column":false}}})", s.get()), SchemaError);
+  EXPECT_EQ("ts", describe(schemaJson(R"({"fields":{"ts":"int"}})", s.get())->indexSort));
+  // Nested row spaces do not reorder, so the two settings exclude each other.
+  EXPECT_THROW(schemaJson(R"({"fields":{"items":{"type":"nested"}}})", s.get()), SchemaError);
+  EXPECT_NO_THROW(schemaJson(R"({"templates":{"_kids":{"type":"nested"}}})", s.get()));
+  // REPLACE_ALL compiles without a base, so an omitted index_sort is cleared.
+  EXPECT_EQ(nullptr, schemaJson(R"({"fields":{"ts":"date"}})")->indexSort);
+}
+
+TEST_F(SchemaTest, persistedInvalidIndexSortClearsOnlyTheLayoutSetting) {
+  auto schema = schemaJson(R"({"fields":{"ts":"date"},"index_sort":{"keys":[{"field":"ts"}]}})");
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  schema->toProto(&def, arena);
+  using Sort = api::SchemaDef::IndexSort;
+  Sort::Key key{"ts", (Sort::Order)256};
+  def.index_sort = Sort{{&key, 1}};
+  std::vector<std::byte> bytes;
+  ASSERT_TRUE(api::encode(def, bytes));
+  auto stored = schema->storedInfo(arena);
+  stored.source_def = bytes;
+  ExpectLog quiet("Clearing the stored index_sort");
+  auto reopened = Schema::fromStored(stored, schema->binding);
+  EXPECT_FALSE(reopened->indexSort);
+  EXPECT_EQ(std::string::npos, authoredJson(*reopened).find("index_sort"));
+  ASSERT_NE(nullptr, reopened->getFieldTypePtr("ts"));
+  EXPECT_EQ(FieldType::DATE, reopened->getFieldTypePtr("ts")->type());
+}
+
+TEST_F(SchemaTest, indexSortSurvivesRestart) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  LuxirNode node(config);
+  CollectionHelper ch(node);
+  SchemaBuilder b;
+  b.indexSort("ts_dt");
+  b.set(ch.collection());
+  ch.index(flatdoc("id", "1", "ts_dt", (int64_t)1000));
+  ch.commit();
+
+  ch.getIndexWriter()->close();
+  CommitSnapshotRegistry reopenedSnapshots(*ch.collection().getShard()->getDirectory());
+  IndexWriter reopened(reopenedSnapshots);
+  EXPECT_EQ("ts_dt", describe(reopened.getSchema()->indexSort));
+}
+
+// REPLACE_ALL rebuilds the schema from the request: leaving index_sort out
+// clears it, and the update's response carries a warning saying so.
+TEST_F(SchemaTest, replaceAllWithoutIndexSortWarns) {
+  CollectionHelper ch("schema_replace_sort");
+  ch.clear();
+  auto replace = [&](std::string_view json) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef def;
+    EXPECT_TRUE(api::read_json(def, json, arena));
+    auto snapshot = ch.collection().updateSchema(def, api::SchemaRequest_::Mode::REPLACE_ALL);
+    std::vector<std::string> codes;
+    for (const auto& warning : snapshot->schema->responseWarnings(arena)) codes.emplace_back(warning.code);
+    return codes;
+  };
+  EXPECT_TRUE(replace(R"({"fields":{"ts":"int"},"index_sort":{"keys":[{"field":"ts"}]}})").empty());
+  EXPECT_TRUE(replace(R"({"fields":{"ts":"int"},"index_sort":{"keys":[{"field":"ts"}]}})").empty());
+  EXPECT_EQ((std::vector<std::string>{"index_sort_cleared"}), replace(R"({"fields":{"ts":"int"}})"));
+  EXPECT_EQ(nullptr, ch.collection().getSchema()->indexSort);
+  EXPECT_TRUE(replace(R"({"fields":{"ts":"int"}})").empty());  // nothing left to clear
 }
 
 static const StoredFieldType& storedType(const Schema& s, std::string_view name) {

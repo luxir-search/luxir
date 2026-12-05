@@ -1,9 +1,15 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/util/Signal.h"
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include "CountingStorage.h"
 #include "ExampleSearch.h"
@@ -79,6 +85,79 @@ public:
 class StripXFilter : public CharFilter {
   void filter() override {
     for (size_t i = input.find('x'); i != std::string_view::npos; i = input.find('x', i + 1)) replace(i, i + 1, "");
+  }
+};
+
+// Merge segments with overlapping bounds on a numeric or string field to
+// keep the merged segment's range narrow.
+class BoundsOverlapPolicy : public MergePolicy {
+  std::string field;
+  int64_t minSegments;
+  bool committedOnly;
+
+  template <class T>
+  struct Range {
+    T lower;
+    std::optional<std::pair<T, bool>> upper;  // Value and inclusivity, or unbounded.
+    uint64_t segId;
+    bool lowerInclusive = true;
+  };
+
+  template <class T>
+  void appendGroups(std::vector<Range<T>>& ranges, std::vector<MergeSpec>& merges) const {
+    // A closed lower endpoint comes first when values tie.
+    std::ranges::sort(ranges, {}, [](const Range<T>& range) {
+      return std::pair(range.lower, !range.lowerInclusive);
+    });
+    MergeSpec group;
+    std::optional<std::pair<T, bool>> groupUpper;
+    auto close = [&] {
+      if ((int64_t)group.size() >= minSegments) merges.push_back(group);
+      group.clear();
+    };
+    for (const auto& range : ranges) {
+      if (!group.empty() && groupUpper) {
+        const auto& [value, inclusive] = *groupUpper;
+        if (value < range.lower || (value == range.lower && !(inclusive && range.lowerInclusive))) close();
+      }
+      if (group.empty() || (groupUpper && (!range.upper || *groupUpper < *range.upper))) {
+        groupUpper = range.upper;
+      }
+      group.push_back(range.segId);
+    }
+    close();
+  }
+
+public:
+  BoundsOverlapPolicy(std::string field, int64_t minSegments, bool committedOnly)
+    : field(std::move(field)), minSegments(minSegments), committedOnly(committedOnly) {}
+
+  std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override {
+    Signal::emit("boundsPolicyRead");
+    using field_parts::DictionaryBounds;
+    std::vector<Range<int64_t>> numbers;
+    std::vector<Range<std::string_view>> terms;
+    for (const auto& segment : segments) {
+      if (committedOnly && !segment.firstCommitTime) continue;
+      auto header = segment.summary->field(field);
+      if (!header) continue;
+      if (const auto* bounds = std::get_if<field_parts::ScalarBounds>(&header->bounds)) {
+        numbers.push_back({bounds->min, std::pair(bounds->max, true), segment.segId});
+      } else if (const auto* bounds = std::get_if<DictionaryBounds>(&header->bounds);
+                 bounds && header->type == FieldType::STRING) {
+        std::optional<std::pair<std::string_view, bool>> upper;
+        if (bounds->upperMode != DictionaryBounds::Upper::UNBOUNDED) {
+          upper.emplace(std::string_view(bounds->upper), bounds->upperMode == DictionaryBounds::Upper::INCLUSIVE);
+        }
+        // A rounded lower endpoint is a strict prefix of the first term.
+        terms.push_back({std::string_view(bounds->lower), upper, segment.segId,
+                         bounds->lowerMode == DictionaryBounds::Lower::EXACT});
+      }
+    }
+    std::vector<MergeSpec> merges;
+    appendGroups(numbers, merges);
+    appendGroups(terms, merges);
+    return merges;
   }
 };
 
@@ -171,11 +250,19 @@ public:
           mode == "deny" ? test::StrictWholeFiles::DENY : test::StrictWholeFiles::COUNT);
     });
 
+    r.mergePolicies.add("example_bounds_overlap", [](const MergePolicyContext& ctx) {
+      std::string field(ctx.params.requireString("field"));
+      int64_t minSegments = ctx.params.getInt("min_segments", 2);
+      if (minSegments < 2) ctx.params.fail("min_segments", "must be at least 2");
+      return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments, ctx.params.getBool("committed_only", false));
+    });
+
     r.query.add("doc_ids", ::example::docIdsDef());
     r.query.add("field_value", ::example::fieldValueDef());
     r.query.add("field_value_alias", ::example::fieldValueDef());
     r.query.add("unscoped_value", ::example::unscopedDef());
     r.searchOps.add("sample_docs", ::example::makeSampleDocs);
+    r.searchOps.add("query_count", ::example::makeQueryCount);
     // Adds a "label" column holding the configured text to every emitted hit.
     r.hitDecorators.add("label", [](DecoratorContext&, const ParamReader& params) {
       struct Label : HitDecorator {
@@ -195,10 +282,15 @@ public:
       return label;
     });
     // A request-wide term summary, collected once during serial planning.
-    r.hitDecorators.add("ranking_terms", [](DecoratorContext& ctx, const ParamReader&) {
+    r.hitDecorators.add("ranking_terms", [](DecoratorContext&, const ParamReader&) {
       struct Terms : HitDecorator, QueryVisitor {
         std::string text;
         std::string_view columnName() const override { return "ranking_terms"; }
+        void bind(std::span<const QuerySource> sources) override {
+          for (const auto& source : sources) {
+            if (source.query) source.query->visit(*this, source.context);
+          }
+        }
         QueryVisitor* sub(Occur occur, const Query&) override {
           return occur == Occur::MUST || occur == Occur::SHOULD ? this : nullptr;
         }
@@ -217,11 +309,7 @@ public:
           }
         }
       };
-      auto terms = std::make_shared<Terms>();
-      for (const auto& source : ctx.queries) {
-        if (source.query) source.query->visit(*terms, source.context);
-      }
-      return terms;
+      return std::make_shared<Terms>();
     });
     r.http.add("GET", "/_plugins/example/ping", [](HttpPluginRequest& request, HttpPluginResponse& response) {
       request.node.pluginState<::example::NodeState>("example")->routes++;

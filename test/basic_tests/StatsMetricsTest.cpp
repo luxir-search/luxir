@@ -163,6 +163,8 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       "memory.field_metadata.bytes",
       // A count beside its rendered bytes gauge.
       "memory.live_docs_heaps",
+      // A process-relative steady-clock instant, not a Prometheus wall-clock timestamp.
+      "memory.range_cache.switch_time_ns",
       // HTTP only.
       "service.grpc.connections", "service.grpc.io_threads",
   };
@@ -177,6 +179,12 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       {"collections.shards.index.query_cache.estimated_saved_us", 1e6},
       {"collections.shards.index.query_cache.unpaid_build_us", 1e6},
       {"collections.shards.index.query_cache.outstanding_debt_us", 1e6},
+      {"collections.shards.index.freshness.poll_interval_ms", 1e3},
+      {"collections.shards.index.freshness.admission_margin_ms", 1e3},
+      {"collections.shards.index.freshness.retention_ms", 1e3},
+      {"collections.shards.index.freshness.observation_age_ms", 1e3},
+      {"collections.shards.index.freshness.refresh_lag_ms", 1e3},
+      {"memory.range_cache.drain_ns", 1e9},
       {"scrub.last_pass_end", 1e3}};
   auto rendered = renderedNumbers(renderPrometheus(response));
   std::string json;
@@ -199,7 +207,7 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
 
 TEST_F(StatsMetricsTest, SearchFanoutDecisions) {
   CollectionHelper helper("fanout_stats");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   for (int seg = 0; seg < 5; seg++) {
     std::vector<Doc> docs;
     for (int i = 0; i < 64; i++) docs.push_back(flatdoc("id", std::to_string(seg * 64 + i), "cat_s", "c" + std::to_string(i % 8)));

@@ -63,6 +63,9 @@ private:
   Stats counters;
   Now now;
   const std::chrono::milliseconds retention;
+  // One deadline for all history imported from disk, set by the first sweep.
+  std::optional<Clock::time_point> historyDeadline;
+  std::optional<Clock::time_point> nextExpiry; // Lower bound on outstanding holds.
   bool closed = false;
   std::map<CommitId, Pin> pins;
   // The current snapshot's descriptors by name, rebuilt once per publication
@@ -121,6 +124,8 @@ public:
   // Only opening failures retry against a newer root, never hash failures.
   // Returns the marker names read by the attempt that published the reader.
   std::vector<std::string> openLocalSnapshot(bool verify = false);
+  // Control executor only: follow the exact STATE tip and confirm catalog selection before publication.
+  bool refreshShared(Clock::time_point started, const std::function<bool()>& selected, bool localWriter);
   void sweepOrphans(Manifest& manifest, uint64_t writerEpoch);
   void sweepOrphans();
   static std::vector<std::string> obsoleteFiles(const CommitSnapshot& previous,

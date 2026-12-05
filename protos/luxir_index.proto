@@ -27,6 +27,11 @@ message IndexInfo {
   // Auxiliary indexes built at index scope. Segment-local overlays live on
   // SegmentInfo.overlays.
   repeated AuxIndexInfo aux_indexes = 16;
+
+  // Allocation high-water mark for source file names ("v<seq>.<epoch>"), including files
+  // that are no longer referenced. Durable only at commit: the writer epoch in
+  // the name keeps a sequence number reused after a crash from naming the same file.
+  uint64 next_source_seq = 30;
 }
 
 // Shared minor and collection-local versions occupy separate components. The
@@ -75,6 +80,15 @@ message CatalogRange {
   fixed64 xxh3 = 3;
 }
 
+// A resolved index sort key, including the physical encoding its comparison uses.
+message IndexSortKey {
+  string field = 1;       // physical field name
+  uint32 order = 2;       // 0 ascending, 1 descending, 2 Hilbert
+  bool missing_first = 3; // documents without a value lead instead of trail
+  uint32 type = 4;        // physical field record type
+  uint32 type_parameters = 5; // includes date unit or decimal scale
+}
+
 message SegmentInfo {
   uint64 seg_id = 1;                    // Unique identifier for the segment
   uint64 live_gen = 2;                  // Generation for live docs file (0 = all live, no deletes, no file)
@@ -94,4 +108,12 @@ message SegmentInfo {
   uint64 live_epoch = 13; // Writer lifetime that wrote live_gen
   CatalogRange catalog = 15;
   uint64 next_overlay_gen = 11; // Persistent high-water mark, including dropped overlays
+
+  // Generation of the segment's source map ("s<seg>.<epoch>__S<gen>"), 0 = no source
+  // store for this segment. The map lists the source files holding its documents.
+  uint64 source_gen = 30;
+  // The index sort this segment's documents are in, first key most
+  // significant; empty when they are in no recorded order. It is the order
+  // the segment was written in, whatever the schema's index_sort says now.
+  repeated IndexSortKey index_sort = 16;
 }

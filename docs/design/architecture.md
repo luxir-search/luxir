@@ -46,6 +46,28 @@ Most of what follows depends on segments being immutable:
   index reopens at a complete commit.
 - Compaction is concurrent merging: merges produce new segments in the
   background and never stall ingest or search.
+- A merge concatenates whole source segments and keeps each source's
+  documents in arrival order, unless the schema sets an `index_sort`: then
+  the merge writes its documents in key order (up to four keys, each
+  ascending, descending or, for a geo point, along a Hilbert curve), and
+  every per-doc structure (postings with their positions, norms, stored
+  fields, every column kind, points, request-version runs) follows the new
+  doc ids. Correctness never depends on doc order: deletes resolve by
+  `_version_`, and deletes that arrive during a merge map through the
+  merge's doc map, monotone or not. Order does shape the layout (tied hit
+  order, column zones, postings and points encodings), which is why it is
+  configurable. A flush preserves arrival order and checks its finished
+  columns. A merge sorts the attainable prefix and an idle writer rewrites
+  remaining eligible segments one at a time. Readers may rely on the typed
+  prefix certified in each segment's `SegmentInfo.index_sort`. Disjoint sorted sources
+  use extents. Certified overlaps share a packed source-order tape for
+  forward emission and a compact monotone destination sequence for each
+  source. An inverted source owns its local permutation. Delete diffs use
+  the original live rank through the swap. Automatic merging reserves a
+  complete serial execution before buying parallel field lanes. A layout-only
+  publication after idle sorting replaces only matching source IDs and live
+  generations in the latest durable manifest. It preserves the update
+  watermark and unrelated segment records.
 
 ## Designed for modern hardware
 
@@ -149,6 +171,11 @@ can carry facets over the fused set. One request describes the whole page you
 want to render; the engine executes its named operations in parallel over the
 same index view.
 
+An ordinary query's per-segment prepare domain contains only live rows.
+When exact counts establish that a domain covers all live rows, producers use
+null without deletes and the segment's live docset with deletes, leaving
+unresolved child live views lazy.
+
 Execution profiling follows that tree rather than wrapping the engine in a
 black-box timer. Instrumented operations emit per-segment strategy, selection
 inputs, timing, and human-readable decisions on request. Profiling is opt-in;
@@ -181,6 +208,8 @@ evict older publications. Payload sweeps free only enough to fit the budget;
 metadata has a separate recency policy and low watermark. The two bounded
 admission histories still track sightings. Cached sets are consumed in bulk
 windows, avoiding repeated postings decoding.
+Whole-reader filter values own the warnings emitted while preparing their
+membership and replay them into each request that uses the value.
 
 ## Vector search, natively integrated
 

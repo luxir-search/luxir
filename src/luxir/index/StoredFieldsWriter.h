@@ -15,7 +15,8 @@
 #include "IntColWriter.h"
 #include "PostingsWriter.h"
 #include "luxir/reader/Postings.h"
-#include "luxir/reader/StoredChunkCodec.h"
+#include "luxir/reader/ReaderErrors.h"
+#include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/schema/FieldType.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/StrRef.h"
@@ -44,7 +45,11 @@ namespace luxir {
 //   ...
 //   <optional compression dictionary>
 //   <[varint numFields] then numFields PackedTerms (field names keyed by
-//    segment-local stored-field id)>
+//    segment-local stored-field id). If source-backed, [varint numSourceBacked]
+//    and that many varint field ids follow.>
+//
+// A source-backed field (see markSourceBacked) is left out of a doc whose
+// _source_ record holds its value as indexed; a reader finds it there.
 //
 // The field record carries the codec and chunk limits for merge admission.
 // The writer pins an optional prepared ZSTD dictionary and uses it from the
@@ -83,6 +88,9 @@ private:
   boost::unordered_flat_map<std::string, uint32_t,
                             PackedTermHash, PackedTermEqual> fieldNameToId;
   std::vector<PackedTerm> fieldNames;  // indexed by stored-field id
+  // Fields whose values may live in the docs' source instead, resolved to ids
+  // at finish() so that merges can adopt a source's field table first.
+  std::vector<std::string> sourceBackedNames;
 
   // Currently-accumulating doc state.
   int32_t currentDoc = -1;
@@ -98,9 +106,26 @@ private:
   std::vector<int32_t> chunkDocOffsets;  // start offset of each doc within chunkBody
   int32_t chunkFirstDoc = -1;
 
-  // Completed chunk metadata.
-  std::vector<int64_t> chunkFirstDocs;
-  std::vector<int64_t> chunkFileOffsets;  // relative to the start of the chunks
+  struct DirectoryColumns {
+    PostingsWriter& writer;
+    int64_t charged = 0;
+    OutputStreamPtr docsOut, offsetsOut;
+    MonoWriter docs, offsets;
+
+    explicit DirectoryColumns(PostingsWriter& pw)
+        : writer(pw), docsOut(pw.getOutputStream()), offsetsOut(pw.getOutputStream()),
+          docs(pw.pool, *docsOut), offsets(pw.pool, *offsetsOut) { account(); }
+
+    void account() {
+      int64_t actual = (int64_t)(docs.ramBytes() + offsets.ramBytes());
+      if (actual != charged) writer.accountRam(actual - charged);
+      charged = actual;
+    }
+
+    ~DirectoryColumns() { writer.accountRam(-charged); }
+  };
+  std::optional<DirectoryColumns> directory;
+  int32_t numChunks = 0;
   int64_t maxChunkBytes = 0;
   int32_t numDirtyChunks = 0;
 
@@ -155,11 +180,59 @@ public:
     }
   }
 
+  // List fieldName as source-backed: docs whose _source_ record holds their
+  // field values (source::holdsFieldValues) leave its values out.
+  void markSourceBacked(std::string_view fieldName) {
+    if (std::ranges::find(sourceBackedNames, fieldName) == sourceBackedNames.end()) {
+      sourceBackedNames.emplace_back(fieldName);
+    }
+  }
+  std::span<const std::string> sourceBacked() const { return sourceBackedNames; }
+  // Merge a whole encoded document. Field IDs are source-local; the encoded
+  // value count, lengths and bytes following each ID can be copied together.
+  void addEncodedDoc(int32_t dest, std::string_view doc, std::span<const PackedTerm> names) {
+    InputStream input(doc.data(), doc.data() + doc.size());
+    uint32_t fields = input.checkedVint();
+    if (fields) transitionToDoc(dest);
+    for (uint32_t i = 0; i < fields; ++i) {
+      auto id = input.checkedVint();
+      if (id >= names.size()) throw SegmentCorruptError("invalid stored field ID");
+      auto start = input.ptr();
+      uint32_t count = input.checkedVint();
+      for (uint32_t j = 0; j < count; ++j) {
+        auto size = input.checkedVint();
+        if (size > input.left()) throw SegmentCorruptError("invalid stored value length");
+        input.skip(size);
+      }
+      appendVint(currentDocContent, getOrAssignFieldId((std::string_view)names[id]));
+      currentDocContent.append(start, (size_t)(input.ptr() - start));
+      ++currentDocFieldCount;
+    }
+    if (input.left()) throw SegmentCorruptError("invalid stored document length");
+  }
+
+  // The input and output have identical field IDs. Copy the framed body,
+  // including the empty-document encoding, into the accumulating chunk.
+  void addEncodedDoc(int32_t dest, std::string_view doc) {
+    if (currentDoc >= 0) finalizeCurrentDoc();
+    while (lastFinalizedDoc + 1 < dest) appendEmptyDoc(lastFinalizedDoc + 1);
+    assert(lastFinalizedDoc + 1 == dest && !doc.empty());
+    if (chunkFirstDoc < 0) chunkFirstDoc = dest;
+    chunkDocOffsets.push_back((int32_t)chunkBody.size());
+    chunkBody.append(doc);
+    lastFinalizedDoc = dest;
+    maybeFlushChunk();
+  }
+
   // Finalize: close the pending doc, pad any skipped docs up to maxDoc with
   // empty entries, flush the last chunk, write metadata and monotonic columns,
   // and return the stored resource. No resource is produced if no field was
   // added or adopted.
   [[nodiscard]] std::optional<field_parts::Stored> finish(int32_t maxDoc) {
+    std::vector<uint32_t> sourceBackedIds;
+    sourceBackedIds.reserve(sourceBackedNames.size());
+    for (const auto& name : sourceBackedNames) sourceBackedIds.push_back(getOrAssignFieldId(name));
+    std::ranges::sort(sourceBackedIds);
     // No fields were added or adopted from a merge source.
     if (fieldNames.empty()) {
       postingsWriter.finishStream(std::move(chunkOutput));
@@ -176,7 +249,6 @@ public:
       flushChunk();
       numDirtyChunks++;
     }
-    int32_t numChunks = (int32_t)chunkFirstDocs.size();
     assert(numChunks > 0);
 
     // The chunk offset index ends with the end of the chunks region.
@@ -189,27 +261,27 @@ public:
     for (const auto& name : fieldNames) {
       chunkOutput->writePackedTerm(name);
     }
+    if (!sourceBackedIds.empty()) {
+      chunkOutput->writeVint((uint32_t)sourceBackedIds.size());
+      for (uint32_t id : sourceBackedIds) chunkOutput->writeVint(id);
+    }
 
     auto namesBytes = chunkOutput.pos() - namesStart;
     auto slice = postingsWriter.finishStream(std::move(chunkOutput));
-    auto& tmpPool = MemPool::threadLocal();
-    auto writeIndex = [&](std::span<const int64_t> values, std::optional<int64_t> sentinel) {
-      auto guard = tmpPool.rewindScopeGuard();
-      auto out = postingsWriter.getOutputStream();
-      MonoWriter mono(tmpPool, *out);
-      for (int64_t value : values) mono.addInt64(value);
-      if (sentinel) mono.addInt64(*sentinel);
-      return mono.finish(postingsWriter, std::move(out));
-    };
-    auto firstDocs = writeIndex(chunkFirstDocs, {});
-    auto chunkOffsets = writeIndex(chunkFileOffsets, chunksRegionEnd);
+    directory->offsets.addInt64(chunksRegionEnd);
+    auto firstDocs = directory->docs.finish(postingsWriter, std::move(directory->docsOut));
+    auto chunkOffsets = directory->offsets.finish(postingsWriter, std::move(directory->offsetsOut));
+    directory->account();
+    size_t bytes = (size_t)directory->charged;
+    Signal::emit("storedDirectoryFinished", &numChunks, &bytes);
+    directory.reset();
     return field_parts::Stored{numChunks, numDirtyChunks, maxChunkBytes,
-        format_.codec, format_.chunkTarget, format_.maxDocsPerChunk, slice.location,
+        format_.codec, !sourceBackedIds.empty(), format_.chunkTarget, format_.maxDocsPerChunk, slice.location,
         chunksRegionEnd, dictionary.size(), namesBytes, firstDocs, chunkOffsets};
   }
 
-  int32_t numChunksWritten() const {
-    return (int32_t)chunkFirstDocs.size();
+  static size_t directoryWorkspaceBytes(int32_t maxChunks) {
+    return MonoWriter::workspaceBytes(maxChunks) + MonoWriter::workspaceBytes((int64_t)maxChunks + 1);
   }
 
   // Repack sources above 1% dirty chunks. Re-added docs pack with their
@@ -234,13 +306,18 @@ public:
   //   0. tooDirty(source counts)        - true means re-add doc by doc
   //      canCopyChunks(source)          - false means re-add doc by doc
   //   1. adoptFieldTable(source names)  - false means re-add doc by doc
-  //   2. alignForRawAppend(docBase)     - seal/pad so chunks cover [0, docBase)
-  //   3. appendRawChunkRegion(...)      - bulk-copy chunks, rebase directory
+  //   2. appendRawChunkRegion(...)      - seal/pad, bulk-copy chunks and rebase the directory
 
   // Can chunks written in srcFormat with srcDictionary be copied into this
   // writer? Empty dictionaries compare equal regardless of training policy.
   bool canCopyChunks(const StoredChunkFormat& srcFormat, std::string_view srcDictionary) const {
     return srcFormat.sameLayout(format_) && srcDictionary == compressor.dictionary();
+  }
+
+  size_t fieldCount() const { return fieldNames.size(); }
+
+  bool containsFieldTable(std::span<const PackedTerm> names) const {
+    return names.size() <= fieldNames.size() && std::ranges::equal(names, std::span(fieldNames).first(names.size()));
   }
 
   // Adopt the source's field-id table: every existing id must map to the same
@@ -278,32 +355,28 @@ public:
     assert(lastFinalizedDoc == nextDoc - 1);
   }
 
-  // Append a source segment's entire chunks region verbatim.  region/bytes
-  // are the source chunks ([int32 uncompressedSize][compressed bytes] each,
-  // metadata excluded), written in a format with this writer's layout;
-  // firstDocs/offsets its chunk directory (offsets relative to the region
-  // start); srcMaxDoc its doc count, srcMaxChunkBytes its stored max
-  // uncompressed chunk size and srcDirtyChunks its dirty chunk count.
-  void appendRawChunkRegion(int32_t docBase, const char* region, int64_t regionBytes,
-                            std::span<const int64_t> firstDocs,
-                            std::span<const int64_t> offsets,
-                            int32_t srcMaxDoc, int64_t srcMaxChunkBytes,
-                            int32_t srcDirtyChunks) {
-    assert(currentDoc < 0 && chunkDocOffsets.empty());
-    assert(lastFinalizedDoc == docBase - 1);
-    assert(firstDocs.size() == offsets.size() && !firstDocs.empty());
-    int64_t outBase = (int64_t)chunkOutput.pos();
-    for (size_t i = 0; i < firstDocs.size(); i++) {
-      chunkFirstDocs.push_back(docBase + firstDocs[i]);
-      chunkFileOffsets.push_back(outBase + offsets[i]);
-    }
-    chunkOutput->write(region, (size_t)regionBytes);
-    maxChunkBytes = (std::max)(maxChunkBytes, srcMaxChunkBytes);
-    numDirtyChunks += srcDirtyChunks;
-    lastFinalizedDoc = docBase + srcMaxDoc - 1;
+  void appendRawChunkRegion(int32_t dest, const StoredFieldsReader& source, int32_t first, int32_t end) {
+    assert(first < end);
+    alignForRawAppend(dest);
+    int32_t docBase = dest - source.chunkDocBoundary(first);
+    int64_t base = (int64_t)chunkOutput.pos();
+    auto [largest, dirty] = source.visitCompressedChunks(first, end, [&](int64_t firstDoc, int64_t offset) {
+      addChunk(docBase + (int32_t)firstDoc, base + offset);
+    }, [&](const char* bytes, size_t n) { chunkOutput->write(bytes, n); });
+    maxChunkBytes = std::max(maxChunkBytes, largest);
+    numDirtyChunks += dirty;
+    lastFinalizedDoc = docBase + source.chunkDocBoundary(end) - 1;
   }
 
 private:
+  void addChunk(int32_t first, int64_t offset) {
+    if (!directory) directory.emplace(postingsWriter);
+    directory->docs.addInt64(first);
+    directory->offsets.addInt64(offset);
+    directory->account();
+    ++numChunks;
+  }
+
   void transitionToDoc(int32_t docID) {
     assert(docID >= 0);
     assert(docID >= currentDoc);
@@ -402,9 +475,7 @@ private:
   void writeChunk(int32_t firstDoc, std::string_view uncompressed) {
     size_t compressedSize = compressor.compress(format_, uncompressed, compressScratch);
 
-    int64_t chunkFileOffset = (int64_t)chunkOutput.pos();
-    chunkFirstDocs.push_back(firstDoc);
-    chunkFileOffsets.push_back(chunkFileOffset);
+    addChunk(firstDoc, (int64_t)chunkOutput.pos());
 
     chunkOutput->writeInt((int32_t)uncompressed.size());
     chunkOutput->write(compressScratch.data(), compressedSize);

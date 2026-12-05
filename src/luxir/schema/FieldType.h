@@ -120,6 +120,13 @@ public:
   void requireCapability(uint32_t required, std::string_view operation,
                          std::string_view fieldName) const;
 
+  // Physical projection available to index sorting under this configuration.
+  enum class KeyProjection { NONE, NUMBER, TERM, HILBERT };
+  virtual KeyProjection keyProjection() const {
+    return hasColumn() && storage(type_) == Storage::INT64 && supports(SORT)
+        ? KeyProjection::NUMBER : KeyProjection::NONE;
+  }
+
   using flag_type = int32_t;
 
   // Persisted schema flags. The low seven bits fit in one byte on disk.
@@ -172,6 +179,8 @@ public:
   // with this name (default: Postings::STORED_DEFAULT_RESOURCE).  Shared by
   // TEXT, STRING, and ID.  Ignored by field types that don't support STORED.
   std::string storedResource_ = std::string(Postings::STORED_DEFAULT_RESOURCE);
+  // Keep a stored copy even when the document's source holds the value.
+  bool storedCopy_ = true;
 
   // constructor
   FieldType(std::string_view name, FieldType::Type type, int flags, bool rawTextTerms = false) :
@@ -219,20 +228,22 @@ public:
   static bool hasFreqs(flag_type flags) { return (flags & INDEX_DOCS_FREQS) == INDEX_DOCS_FREQS; }
   static bool hasPositions(flag_type flags) { return (flags & INDEX_DOCS_FREQS_POSITIONS) == INDEX_DOCS_FREQS_POSITIONS; }
   // Length norms (and the block impacts built from them) for TEXT postings.
-  static bool hasNorms(flag_type flags) { return hasFreqs(flags) && !(flags & OMIT_NORMS); }
+  static bool hasNorms(Type type, flag_type flags) {
+    return type == TEXT && hasFreqs(flags) && !(flags & OMIT_NORMS);
+  }
 
   bool hasFreqs() { return hasFreqs(flags_); }
 
   bool hasPositions() { return hasPositions(flags_); }
 
-  bool hasNorms() { return hasNorms(flags_); }
+  bool hasNorms() const { return hasNorms(type_, flags_); }
 
   bool multiValued() { return (bool) (flags_ & MULTI_VALUED); }
   bool multiArray() const { return (flags_ & MULTI_ARRAY) != 0; }
   bool multiSet() const { return (flags_ & MULTI_VALUED) && !multiArray(); }
   static bool arrayOnly(Type type) { return type == TEXT || type == VECTOR || type == GEO_POINT; }
 
-  bool hasColumn() { return (bool) (flags_ & COLUMN_STORED); }
+  bool hasColumn() const { return (bool) (flags_ & COLUMN_STORED); }
 
   bool isStored() { return (bool) (flags_ & STORED); }
 
@@ -349,6 +360,10 @@ public:
 class StrFieldType : public FieldType {
 public:
   std::shared_ptr<const Analyzer> normalizer;
+
+  KeyProjection keyProjection() const override {
+    return hasColumn() && (segmentFlags() & INDEX_DOCS) ? KeyProjection::TERM : KeyProjection::NONE;
+  }
 
   StrFieldType(std::string_view name, int flags=INDEX_DOCS | COLUMN_STORED,
                std::shared_ptr<const Analyzer> normalizer = {})
@@ -513,6 +528,8 @@ public:
   // Accept a third (z, altitude) coordinate and drop it; otherwise reject it.
   bool ignoreZValue;
 
+  KeyProjection keyProjection() const override { return hasColumn() ? KeyProjection::HILBERT : KeyProjection::NONE; }
+
   GeoPointFieldType(std::string_view name, int flags=COLUMN_STORED,
                     bool ignoreMalformed = false, bool ignoreZValue = true)
     : FieldType(name, FieldType::GEO_POINT, flags),
@@ -638,7 +655,8 @@ struct VectorAnnConfig {
 //
 // metric_ controls whether the field is searchable by kNN / ANN.  NONE means
 // storage-only; L2 / IP / COSINE pick the similarity metric for exact column
-// scan and future aux-backed ANN engines.
+// scan and future aux-backed ANN engines.  HAMMING scores BIT columns by exact
+// scan only.
 class VectorFieldType : public FieldType {
 public:
   enum Metric {
@@ -646,6 +664,7 @@ public:
     METRIC_L2 = 1,
     METRIC_IP = 2,
     METRIC_COSINE = 3,
+    METRIC_HAMMING = 4,
   };
 
   // Squared norm at or below which a cosine vector has no direction.
@@ -664,7 +683,7 @@ public:
   // COSINE fields normalize vectors before column storage by default.  Ignored
   // for non-COSINE metrics.
   bool normalizeOnWrite_;
-  // Column storage encoding (f32 / f16 / bf16 / sq8).  Recorded per segment, so a
+  // Column storage encoding (f32 / f16 / bf16 / sq8 / bit).  Recorded per segment, so a
   // later schema change never reinterprets existing segments.
   VectorEncoding encoding_;
   // ANN overlay codec and parameters (schema "ann").
@@ -711,6 +730,10 @@ public:
   // True iff this field supports kNN / ANN search.  Exact flat search can run
   // directly over the column; real ANN engines may also build aux artifacts.
   bool knnSearchable() const { return metric_ != METRIC_NONE; }
+
+  // True iff commits and merges may build an ANN overlay for this field.
+  // HAMMING has none: bit columns are small and scanned exactly.
+  bool annIndexable() const { return knnSearchable() && metric_ != METRIC_HAMMING; }
 };
 
 // How a stored-fields resource compresses its chunks.  codec, the two chunk

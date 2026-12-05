@@ -1,0 +1,422 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cassert>
+#include <cstring>
+#include <span>
+#include <string_view>
+#ifndef NDEBUG
+#include <thread>
+#endif
+
+#include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
+
+#include "ReadDemand.h"
+#include "SegmentMask.h"
+#include "TermReadResolver.h"
+#include "luxir/reader/DocsEnum.h"
+#include "luxir/reader/TermsEnum.h"
+#include "luxir/search/IndexReader.h"
+#include "luxir/search/Similarity.h"
+#include "luxir/util/MemPool.h"
+#include "luxir/util/StrRef.h"
+
+namespace luxir {
+
+struct CachedTermInfo {
+  struct SegmentFacts {
+    enum class Status : uint8_t { UNRESOLVED, ABSENT, FOUND };
+    Status status = Status::UNRESOLVED;
+    uint8_t bound = 0; // Stream readiness, independent of physical hasPositions.
+    TermsEnum::PostingsFacts facts; // Stable scalar state; stream views publish it only after binding.
+  };
+  struct ColdState {
+    std::span<SegmentFacts> segments = {}; // Retained staged facts survive stream upgrades and retries.
+    size_t remaining = 0; // Segments with unresolved dictionary facts.
+    bool hasAbsence = false; // At least one segment has an exact miss.
+    bool requestedReady = false; // All dependencies of the declaration union are ready.
+    ReadDemand* requested = nullptr; // Declaration union, distinct from each consumer's binding mask.
+  };
+  Similarity::TermStats termStats = {};
+  // Scored ordinary terms can reuse this view-wide, unit-boost scorer.
+  Similarity::BM25Scorer* simScorer = nullptr;
+  const TermsEnum::PostingsState** postingsStates = nullptr; // Only states with bound docs are published here.
+  const TermsEnum::PostingsState** positionsStates = nullptr; // Docs and physical positions must both be bound.
+  const TermsEnum::PostingsState** metadataStates = nullptr; // All found facts; direct fields alias the stream arrays.
+  ColdState* cold = nullptr; // Staged and declaration bookkeeping; direct demand allocates none.
+  // True until dictionary resolution succeeds, including a successful miss.
+  // A resolved absent field settles all its terms regardless of this bit.
+  bool unresolved = false;
+
+  ColdState& coldState(MemPool& pool) {
+    if (!cold) cold = pool.make<ColdState>();
+    return *cold;
+  }
+
+  // Absence completes every stream request; found facts expose only bound products.
+  uint8_t available(size_t segment) const {
+    if (cold && !cold->segments.empty()) {
+      const auto& facts = cold->segments[segment];
+      return facts.status == SegmentFacts::Status::UNRESOLVED ? 0
+          : facts.status == SegmentFacts::Status::ABSENT ? TERM_STATS | TERM_DOCS | TERM_POSITIONS
+          : TERM_STATS | facts.bound;
+    }
+    if (unresolved) return 0;
+    if (!postingsStates || postingsStates[segment] == nullptr) return TERM_STATS | TERM_DOCS | TERM_POSITIONS;
+    return TERM_STATS | TERM_DOCS | (postingsStates[segment]->hasPositions ? TERM_POSITIONS : 0);
+  }
+
+  /// Construct an independent tiered docs enum from the immutable state captured by the
+  /// original term seek. No dictionary re-seek or shared mutable enum is involved.
+  template<DocsEnumTier Tier>
+  BasicDocsEnum<Tier>* useDocsEnum(MemPool& targetPool, IndexReader::Segment& segment) {
+    auto* state = (Tier == DocsEnumTier::POSITIONS ? positionsStates : postingsStates)[segment.ord];
+    if (state == nullptr) {
+      checkAbsent((size_t)segment.ord, Tier);
+      return nullptr;
+    }
+    return targetPool.make<BasicDocsEnum<Tier>>(*state);
+  }
+
+  // Metadata only: a returned state may have no usable streams yet.
+  const TermsEnum::PostingsState* statsState(size_t segment) const {
+    return metadataStates[segment];
+  }
+
+  int32_t docFreq(int32_t segmentOrd) const {
+    auto* state = statsState((size_t)segmentOrd);
+    return state == nullptr ? 0 : state->docFreq;
+  }
+
+private:
+  // Keep the null-state check out of the successful enum builder's inlining budget.
+  [[gnu::cold, gnu::noinline]] void checkAbsent(size_t segment, DocsEnumTier tier) const;
+};
+
+struct CachedFieldInfo {
+  struct ColdState {
+    ReadDemand* requested = nullptr; // Field products independent of any term's presence.
+    std::span<uint8_t> normsReady = {}; // Whole values and presence bitmap readiness per segment.
+    std::span<uint8_t> exactBlockOnly = {}; // Whole-dictionary co-fetch previously failed.
+    bool requestedReady = false; // Unconditional norms declaration is ready.
+    bool unresolved = false; // Declared field metadata opens only on a weight lookup.
+    bool staged = false; // At least one field image needs range-cache acquisition.
+  };
+  IndexReader::FieldSegments segInfos;
+  Similarity::FieldStats fieldStats = {};
+  // Mutable dictionary cursors used only by serial lookup.
+  std::span<TermsEnum*> termsEnums = {};
+  boost::unordered_node_map<std::string_view, CachedTermInfo, PackedTermHash, PackedTermEqual, MemPool::allocator<std::pair<const std::string_view, CachedTermInfo>>> termInfos;
+  ColdState* cold = nullptr; // Direct resolved fields keep no cold state.
+
+  explicit CachedFieldInfo(MemPool& pool, size_t initialMapSize=4) : termInfos(initialMapSize, pool.getAllocator()) {}
+
+  static bool normFree(const DecodedFieldRecord& info) {
+    return info.type == FieldType::TEXT && info.norms() == nullptr;
+  }
+
+  ColdState& coldState(MemPool& pool) {
+    if (!cold) cold = pool.make<ColdState>();
+    return *cold;
+  }
+
+  bool unresolved() const { return cold && cold->unresolved; }
+  bool staged() const { return cold && cold->staged; }
+
+#ifndef NDEBUG
+  void assertNormsReady(size_t segment) const {
+    assert(!staged() || (!cold->normsReady.empty() && cold->normsReady[segment] == 3));
+  }
+#endif
+};
+
+class Query;
+
+// Intrusive construction state for the Boolean exclusion-routing phase.
+struct ExclusionRouting {
+  ExclusionRouting* next = nullptr;
+};
+
+// One consumer's stream use. The term and its key borrow the view cache's stable nodes.
+struct StreamUse {
+  CachedFieldInfo* field;
+  CachedTermInfo* term; // Null for field-wide norms.
+  std::string_view key;
+  const SegmentMask* membership;
+  uint8_t wanted;
+
+  bool sameTarget(const StreamUse& other) const noexcept {
+    return term == other.term && field == other.field && membership == other.membership;
+  }
+};
+
+inline constexpr size_t inlineStreamUses = 4;
+
+template<class Uses>
+void addStreamUse(Uses& uses, StreamUse use) {
+  // Coalesce the small case. Rebinding a repeated use is idempotent and preserves order.
+  if (uses.size() <= inlineStreamUses) {
+    for (auto& existing : uses) {
+      if (existing.sameTarget(use)) {
+        existing.wanted |= use.wanted;
+        return;
+      }
+    }
+  }
+  uses.push_back(use);
+}
+
+// Serial construction keeps independent evidence separate from conditional product demand.
+struct RootTermReads {
+  using Uses = boost::container::small_vector<StreamUse, inlineStreamUses>;
+
+  const SegmentMask& mask;
+  RootTermReads* proofParent;
+  bool defer;
+  bool independent = false;
+  Uses products;
+  boost::container::small_vector<CachedTermInfo*, 4> absences; // Terms this build saw missing from some segment.
+  boost::container::small_vector<TermFactsCache*, 2> witnessCaches; // Distinct owners of those terms.
+  boost::container::small_vector<const SegmentMask*, 2> childProofs; // Exact exclusions from independently built roots.
+  ExclusionRouting* routeHead = nullptr;
+  ExclusionRouting** routeTail = &routeHead;
+
+  RootTermReads(const SegmentMask& mask, bool defer, RootTermReads* proofParent)
+      : mask(mask), proofParent(proofParent), defer(defer) {}
+
+  bool holdsProducts() const noexcept { return defer && !independent && !mask.proofFinal(); }
+  void noteAbsence(TermFactsCache& cache, CachedTermInfo& term);
+  void noteChildProof(const SegmentMask& child);
+};
+
+// Exact-term facts for one reader view. Weights read the captured postings
+// states after planning, independently of the mutable dictionary cursors.
+class TermFactsCache {
+  friend class TermReadResolver;
+  using FieldInfoMap = boost::unordered_node_map<std::string_view, CachedFieldInfo,
+      PackedTermHash, PackedTermEqual,
+      MemPool::allocator<std::pair<const std::string_view, CachedFieldInfo>>>;
+
+  MemPool& pool;
+  IndexReader& reader;
+  FieldInfoMap fieldInfoMap;
+  RequestMemTracker* memoryTracker;
+  TermReadResolver::Checkpoint checkpoint;
+  // Borrowed request slot, armed only during serial materialization.
+  TermReadBatch* batch;
+  size_t retainedBytes = 0;
+#ifndef NDEBUG
+  // Thread affinity for today's single-thread planning, set at first binding.
+  // Resumable planning will need serial-stage ownership instead.
+  std::thread::id owningThread;
+#endif
+
+  size_t numSegments() const noexcept { return reader.segments().size(); }
+  char* allocRetained(size_t bytes, size_t alignment = 1, std::string_view detail = "retained term facts");
+  // Charged segment-set words that live as long as the cache.
+  struct RetainedWords {
+    TermFactsCache& cache;
+    template<class T>
+    std::span<T> make_span(size_t n) {
+      return {(T*)cache.allocRetained(n * sizeof(T), alignof(T), "retained term masks"), n};
+    }
+  };
+
+  std::string_view ownKey(std::string_view key) {
+    if (key.empty()) return {};
+    auto* dest = pool.alloc(key.size());
+    std::memcpy(dest, key.data(), key.size());
+    return {dest, key.size()};
+  }
+
+  void extendDemand(auto& cold, uint8_t products, SegmentSet segments) {
+    if (cold.requested && cold.requested->covers(products, segments)) return;
+    auto updated = cold.requested ? *cold.requested : ReadDemand();
+    updated.add(RetainedWords{*this}, products, segments);
+    if (!cold.requested) cold.requested = pool.make<ReadDemand>();
+    *cold.requested = updated;
+    cold.requestedReady = false;
+  }
+
+public:
+  TermFactsCache(MemPool& pool, IndexReader& reader, [[maybe_unused]] bool shared = false,
+                 RequestMemTracker* memoryTracker = nullptr, TermReadResolver::Checkpoint checkpoint = {},
+                 TermReadBatch* batch = nullptr)
+      : pool(pool), reader(reader), fieldInfoMap(4, pool.getAllocator()),
+        memoryTracker(memoryTracker), checkpoint(checkpoint), batch(batch) {
+#ifndef NDEBUG
+    if (shared) owningThread = std::this_thread::get_id();
+#endif
+  }
+  TermFactsCache(const TermFactsCache&) = delete;
+  ~TermFactsCache();
+
+#ifndef NDEBUG
+  void assertOwner() const {
+    assert(owningThread == std::thread::id() || owningThread == std::this_thread::get_id());
+  }
+#endif
+
+  CachedFieldInfo& declareField(std::string_view field, uint8_t products = 0, SegmentSet segments = {}) {
+    auto iter = fieldInfoMap.find(field);
+    if (iter == fieldInfoMap.end()) {
+      auto* cold = pool.make<CachedFieldInfo::ColdState>();
+      cold->unresolved = true;
+      iter = fieldInfoMap.try_emplace(ownKey(field), pool, 4).first;
+      iter->second.cold = cold;
+    }
+    if (products) extendDemand(iter->second.coldState(pool), products, segments);
+    return iter->second;
+  }
+
+  CachedTermInfo& declareTerm(std::string_view field, std::string_view term, uint8_t products, SegmentSet segments = {}) {
+    auto& terms = declareField(field).termInfos;
+    auto iter = terms.find(term);
+    if (iter == terms.end()) {
+      iter = terms.try_emplace(ownKey(term)).first;
+      iter->second.unresolved = true;
+    }
+    if (products) extendDemand(iter->second.coldState(pool), products, segments);
+    return iter->second;
+  }
+
+  const CachedTermInfo::SegmentFacts* exactFacts(size_t segment, std::string_view field,
+                                                  std::string_view term) const;
+  void bindProducts(RootTermReads& root);
+  const IndexReader& ownerReader() const noexcept { return reader; }
+
+  /// Returns nullptr if the field is not found in any segment.
+  CachedFieldInfo* getCachedFieldInfo(std::string_view field) {
+    auto [iter, inserted] = fieldInfoMap.try_emplace(field, pool, 4);
+    CachedFieldInfo& result = iter->second;
+    if (inserted || result.unresolved()) {
+      try {
+        resolveField(result, field);
+      } catch (...) {
+        if (inserted) fieldInfoMap.erase(iter);
+        throw;
+      }
+    }
+    return result.segInfos.exists() ? &result : nullptr;
+  }
+
+private:
+  [[gnu::always_inline]] void resolveField(CachedFieldInfo& result, std::string_view field) {
+    result.segInfos = reader.field(field);
+    if (result.segInfos.exists()) {
+      result.fieldStats = result.segInfos.stats();
+      if (hasCachedParts(result)) result.coldState(pool).staged = true;
+      else result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
+    }
+    if (result.cold) result.cold->unresolved = false;
+  }
+
+  bool hasCachedParts(const CachedFieldInfo& field);
+  CachedTermInfo* bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products,
+                            SegmentSet segments, RootTermReads* root = nullptr, bool canWait = false);
+  void bindKnown(CachedFieldInfo& field, std::string_view key, CachedTermInfo& term, uint8_t products,
+                 SegmentSet segments);
+  void bindNorms(CachedFieldInfo& field, SegmentSet segments);
+  // The cached dictionary outlives temporary pool rewinds. Call only before
+  // taking a savepoint that may be rewound, or outside any rewind scope.
+  TermsEnum* getTermsEnum(CachedFieldInfo& field, size_t segnum) {
+    auto*& terms = field.termsEnums[segnum];
+    if (!terms) {
+      if (auto* info = field.segInfos.at(segnum)) {
+        terms = pool.make<TermsEnum>(pool, reader.segments()[segnum].postingsReader(), *info);
+      }
+    }
+    return terms;
+  }
+
+  // A term outside this segment's catalog bounds contributes zero frequency.
+  bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term);
+
+public:
+  // A shared staged bind can retain request-pool allocations for sibling weights.
+  // Callers must not rewind the request pool across any staged bind.
+  CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term,
+      uint8_t products, const SegmentSet& segments = {}, RootTermReads* root = nullptr, bool canWait = false) {
+    if (cachedFieldInfo.staged()) return bindStaged(cachedFieldInfo, term, products, segments, root, canWait);
+    // Direct states bind every physical stream for free, so every product/mask upgrade is already covered.
+    auto [iter, inserted] = cachedFieldInfo.termInfos.try_emplace(term);
+    CachedTermInfo& result = iter->second;
+    if (!inserted && !result.unresolved) {
+      return result.postingsStates ? &result : nullptr;
+    }
+
+    try {
+      auto numSegs = numSegments();
+      // Keep the term node and dictionary cursors below the savepoint. Only
+      // the temporary postings data is rewound when the term is absent.
+      for (size_t i = 0; i < numSegs; i++) {
+        if (!termAbsent(cachedFieldInfo, i, term)) getTermsEnum(cachedFieldInfo, i);
+      }
+      auto savepoint = pool.getSavePoint();
+      bool found = false;
+      auto postingsStates = pool.make_span<const TermsEnum::PostingsState*>(numSegs);
+      for (size_t i = 0; i < numSegs; ++i) {
+        // Statistics cover the whole view. Only a proof about this term's
+        // absence can skip a segment, regardless of the root's other predicates.
+        auto* termsEnum = cachedFieldInfo.termsEnums[i];
+        if (!termsEnum || termAbsent(cachedFieldInfo, i, term) || !termsEnum->seek(term)) {
+          postingsStates[i] = nullptr;
+          continue;
+        }
+        found = true;
+        auto* state = pool.make<TermsEnum::PostingsState>(termsEnum->postingsState());
+        postingsStates[i] = state;
+        result.termStats.docFreq += state->docFreq;
+        result.termStats.totalTermFreq += state->totalTermFreq;
+      }
+
+      result.unresolved = false;
+      if (!found) {
+        pool.rewind(savepoint);
+        return nullptr;
+      }
+      result.postingsStates = postingsStates.data();
+      result.positionsStates = result.metadataStates = result.postingsStates;
+      return &result;
+    } catch (...) {
+      if (!result.cold || !result.cold->requested) cachedFieldInfo.termInfos.erase(iter);
+      else result.termStats = {};
+      throw;
+    }
+  }
+
+  bool lookupTermStats(CachedFieldInfo& cachedFieldInfo, std::string_view term, Similarity::TermStats& result) {
+    if (cachedFieldInfo.staged()) {
+      auto* info = bindStaged(cachedFieldInfo, term, TERM_STATS, SegmentSet::empty());
+      result = info ? info->termStats : Similarity::TermStats{};
+      return info != nullptr;
+    }
+    result = {};
+    bool found = false;
+    for (int i = 0; i < (int)numSegments(); ++i) {
+      if (termAbsent(cachedFieldInfo, (size_t)i, term)) continue;
+      auto* termsEnum = getTermsEnum(cachedFieldInfo, (size_t)i);
+      if (!termsEnum || !termsEnum->seek(term)) continue;
+      found = true;
+      result.docFreq += termsEnum->docFreq();
+      result.totalTermFreq += termsEnum->totalTermFreq();
+    }
+    return found;
+  }
+
+  void bindFieldNorms(CachedFieldInfo& field, SegmentSet segments = {});
+
+  bool lookupTermStats(std::string_view field, std::string_view term, Similarity::TermStats& result) {
+    CachedFieldInfo* cachedFieldInfo = getCachedFieldInfo(field);
+    if (cachedFieldInfo == nullptr) {
+      result = {};
+      return false;
+    }
+    return lookupTermStats(*cachedFieldInfo, term, result);
+  }
+};
+
+} // namespace luxir

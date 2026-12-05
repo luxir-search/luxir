@@ -88,13 +88,6 @@ private:
     float matchCost = 0.0f;
   };
 
-  static int32_t narrowedTotalTermFreq(
-      const TermsEnum::PostingsState& state) {
-    // Match DocsEnumMeta::totalTermFreq(), including its current int32_t
-    // narrowing of the int64_t postings-state value.
-    return (int32_t) state.totalTermFreq;
-  }
-
   static EstimateCalculation estimate(
       std::span<const TermsEnum::PostingsState* const> states,
       std::span<const std::string_view> queryTerms,
@@ -112,8 +105,8 @@ private:
       const auto& sa = *states[(size_t) a];
       const auto& sb = *states[(size_t) b];
       if (sa.docFreq != sb.docFreq) return sa.docFreq < sb.docFreq;
-      int32_t ta = narrowedTotalTermFreq(sa);
-      int32_t tb = narrowedTotalTermFreq(sb);
+      int64_t ta = sa.totalTermFreq;
+      int64_t tb = sb.totalTermFreq;
       if (ta != tb) return ta < tb;
       return queryTerms[(size_t) a] < queryTerms[(size_t) b];
     };
@@ -233,7 +226,7 @@ private:
         const auto& state = *states[(size_t)
             result.querySlotSources[(size_t) ordinal]];
         averageTf += state.docFreq > 0
-            ? (double) narrowedTotalTermFreq(state) / (double) state.docFreq
+            ? (double) state.totalTermFreq / (double) state.docFreq
             : 1.0;
       }
       double slotCount = (double) result.slotOrder.size();
@@ -246,7 +239,7 @@ private:
         const auto& state = *states[(size_t)
             result.querySlotSources[(size_t) ordinal]];
         if (state.docFreq > 0) {
-          result.matchCost += (float) narrowedTotalTermFreq(state)
+          result.matchCost += (float) state.totalTermFreq
               / (float) state.docFreq;
         } else {
           result.matchCost += 1.0f;
@@ -359,6 +352,8 @@ public:
     return FilterKeyScope::SEGMENT_STABLE;
   }
 
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
+
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
 
@@ -383,7 +378,7 @@ public:
       std::vector<const TermsEnum::PostingsState*> states;
       states.reserve(cachedTermInfos.size());
       for (const auto* termInfo : cachedTermInfos) {
-        states.push_back(termInfo->postingsStates[segment.ord]);
+        states.push_back(termInfo->statsState((size_t)segment.ord));
       }
       return PhraseQuery::estimate(
           states, query.getTerms(), query.getPositions(), query.getSlop(),
@@ -422,7 +417,7 @@ public:
         assert(slotEnums[i] == querySlotEnums[(size_t) ordinal]);
         assert(slotEnums[i]->numDocs() == state->docFreq);
         assert(slotEnums[i]->totalTermFreq()
-               == narrowedTotalTermFreq(*state));
+               == state->totalTermFreq);
         assert(positions[i] == query.getPositions()[(size_t) ordinal]);
         assert(ordinals[i] == ordinal);
       }
@@ -455,7 +450,8 @@ public:
       Similarity similarity;
       double idf = 0.0;
       for (size_t i = 0; i < cachedTermInfos.size(); i++) {
-        cachedTermInfos[i] = context.getCachedTerminfo(*cachedFieldInfo, query.getTerms()[i]);
+        cachedTermInfos[i] = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerms()[i],
+            TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0));
         if (cachedTermInfos[i] == nullptr) {
           cachedFieldInfo = nullptr;
           return;
@@ -557,6 +553,11 @@ public:
 
       bool needScores = (inputFlags & NEED_SCORES) != 0;
       bool normFree = CachedFieldInfo::normFree(*fieldInfo);
+#ifndef NDEBUG
+      if (needScores && !normFree) {
+        cachedFieldInfo->assertNormsReady((size_t)segment.ord);
+      }
+#endif
       NormsReader* normsReader = needScores && !normFree
           ? targetPool.make<NormsReader>(segment.postingsReader(), *fieldInfo)
           : nullptr;

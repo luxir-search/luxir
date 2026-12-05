@@ -46,17 +46,32 @@ void CommitSnapshotRegistry::retain(const CommitSnapshot& snapshot, Clock::time_
     if (!ref.until && ref.retired && ref.pins) counters.retainedBytes -= ref.size;
     ref.until = std::max(ref.until.value_or(until), until);
   };
+  nextExpiry = std::min(nextExpiry.value_or(until), until);
   for (const auto& file : snapshot.files) hold(file.name, file.size);
   hold(snapshot.manifestName(), snapshot.bytes->size() + 16);
 }
 
 void CommitSnapshotRegistry::retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current) {
   if (!retention.count()) return;
-  // Publication times are unknown after restart. Give all history a full window.
-  auto until = retentionDeadline();
+  Clock::time_point until;
+  {
+    std::lock_guard lock(mutex);
+    if (closed) return;
+    // Publication times are unknown after restart. History found on disk gets
+    // one window from the first sweep. A later sweep that meets a manifest
+    // again (its unlink failed) never holds it or its files past that.
+    if (!historyDeadline) historyDeadline = retentionDeadline();
+    until = *historyDeadline;
+    if (until <= now()) return;
+  }
   for (const auto& file : listing) {
     auto [generation, epoch] = Manifest::candidate(file.name);
     if (!generation || generation >= current.id.index_gen) continue;
+    {
+      // Publication or an earlier import already holds it.
+      std::lock_guard lock(mutex);
+      if (files.contains(file.name)) continue;
+    }
     if (auto bytes = Manifest::read(dir, generation, epoch)) retain(*CommitSnapshot::fromBytes(std::move(bytes)), until);
   }
 }
@@ -124,6 +139,39 @@ std::vector<std::string> CommitSnapshotRegistry::openLocalSnapshot(bool verify) 
     publish(std::move(snapshot), std::move(reader));
     return std::move(observed.markers);
   }
+}
+
+bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std::function<bool()>& selected,
+                                           bool localWriter) {
+  auto state = IncarnationState::read(dir);
+  if (!state || state->value.tip.empty()) throw std::runtime_error("shared snapshot has no STATE tip");
+  auto current = snapshot();
+  auto next = current;
+  std::shared_ptr<IndexReader> reader;
+  auto name = std::string(Manifest::kPrefix) + state->value.tip;
+  if (!current || current->manifestName() != name) {
+    // The local publisher owns writer serialization. A poll never rolls it back or takes over publication.
+    if (localWriter) return false;
+    auto [gen, epoch] = Manifest::candidate(name);
+    if (!gen) throw std::runtime_error("invalid shared STATE tip");
+    if (current && gen <= current->id.index_gen) throw std::runtime_error("shared STATE tip regressed");
+    auto bytes = Manifest::read(dir, gen, epoch);
+    if (!bytes) throw std::runtime_error("shared STATE tip is missing or invalid: " + name);
+    next = resolve(std::move(bytes));
+    if (current && next->id.incarnation != current->id.incarnation) throw std::runtime_error("shared snapshot incarnation changed");
+    reader = readers.prepare(*next);
+  }
+  Signal::emit("sharedSnapshotConfirming", this);
+  // Requiring an unchanged tip across reader construction can starve a busy writer's readers.
+  // This tip was authoritative at started; only a superseded catalog selection invalidates it.
+  if (!selected()) return false;
+  Signal::emit("sharedSnapshotObserved", this);
+  if (reader) {
+    // Observers own no remote retirement holds; the writer's retention governs these files.
+    readers.publish(next, std::move(reader));
+    notifyChange();
+  }
+  return readers.observed(next, started);
 }
 
 void CommitSnapshotRegistry::sweepOrphans(Manifest& manifest, uint64_t writerEpoch) {
@@ -364,17 +412,23 @@ bool CommitSnapshotRegistry::testEvictOldest() {
 void CommitSnapshotRegistry::expireLocked(std::vector<std::string>& retired) {
   if (closed) return;
   auto time = now();
-  for (auto it = files.begin(); retention.count() && it != files.end();) {
-    auto& ref = it->second;
-    if (!ref.until || *ref.until > time) { ++it; continue; }
-    ref.until.reset();
-    if (ref.pins) {
-      if (ref.retired) counters.retainedBytes += ref.size;
-      ++it;
-    } else {
-      if (ref.retired) retired.push_back(it->first);
-      it = files.erase(it);
+  if (nextExpiry && *nextExpiry <= time) {
+    std::optional<Clock::time_point> earliest;
+    for (auto it = files.begin(); it != files.end();) {
+      auto& ref = it->second;
+      if (!ref.until || *ref.until > time) {
+        if (ref.until) earliest = std::min(earliest.value_or(*ref.until), *ref.until);
+        ++it;
+      } else if (ref.pins) {
+        ref.until.reset();
+        if (ref.retired) counters.retainedBytes += ref.size;
+        ++it;
+      } else {
+        if (ref.retired) retired.push_back(it->first);
+        it = files.erase(it);
+      }
     }
+    nextExpiry = earliest;
   }
   for (auto it = pins.begin(); it != pins.end();) {
     auto pin = it++;
@@ -388,23 +442,19 @@ void CommitSnapshotRegistry::expireLocked(std::vector<std::string>& retired) {
 
 void CommitSnapshotRegistry::expire() {
   std::vector<std::string> retired;
-  {
-    std::lock_guard lock(mutex);
-    expireLocked(retired);
-  }
-  unlink(retired);
+  auto cleanup = scope_guard([&] { unlink(retired); });
+  std::lock_guard lock(mutex);
+  expireLocked(retired);
 }
 
 void CommitSnapshotRegistry::setPolicy(Policy value) {
   if (value.idleTimeout.count() <= 0) throw std::invalid_argument("pin idle timeout must be positive");
   std::vector<std::string> retired;
-  {
-    std::lock_guard lock(mutex);
-    policy = value;
-    expireLocked(retired);
-    enforceBudgetLocked(retired);
-  }
-  unlink(retired);
+  auto cleanup = scope_guard([&] { unlink(retired); });
+  std::lock_guard lock(mutex);
+  policy = value;
+  expireLocked(retired);
+  enforceBudgetLocked(retired);
 }
 
 CommitSnapshotRegistry::Stats CommitSnapshotRegistry::stats(bool expire) {
@@ -420,26 +470,24 @@ CommitSnapshotRegistry::Stats CommitSnapshotRegistry::stats(bool expire) {
 void CommitSnapshotRegistry::retire(std::span<const std::string> names) {
   std::vector<std::string> retired;
   retired.reserve(names.size());
-  {
-    std::lock_guard lock(mutex);
-    if (closed) return;
-    expireLocked(retired);
+  auto cleanup = scope_guard([&] { unlink(retired); });
+  std::lock_guard lock(mutex);
+  if (closed) return;
+  expireLocked(retired);
 #ifndef NDEBUG
-    auto published = snapshot();
+  auto published = snapshot();
 #endif
-    for (const auto& name : names) {
-      assert(!published || std::ranges::none_of(published->files,
-          [&](const auto& file) { return file.name == name; }));
-      auto it = files.find(name);
-      if (it == files.end()) retired.push_back(name);
-      else if (!it->second.retired) {
-        it->second.retired = true;
-        if (!it->second.until && it->second.pins) counters.retainedBytes += it->second.size;
-      }
+  for (const auto& name : names) {
+    assert(!published || std::ranges::none_of(published->files,
+        [&](const auto& file) { return file.name == name; }));
+    auto it = files.find(name);
+    if (it == files.end()) retired.push_back(name);
+    else if (!it->second.retired) {
+      it->second.retired = true;
+      if (!it->second.until && it->second.pins) counters.retainedBytes += it->second.size;
     }
-    enforceBudgetLocked(retired);
   }
-  unlink(retired);
+  enforceBudgetLocked(retired);
 }
 
 void CommitSnapshotRegistry::testReset() {
@@ -514,6 +562,8 @@ void CommitSnapshotRegistry::detach() noexcept {
     for (auto& [id, pin] : pins) pin.cancellation.request_stop();
     pins.clear();
     retired.swap(files);
+    historyDeadline.reset();
+    nextExpiry.reset();
     counters.retainedBytes = 0;
     // Admitted metadata requests can still hold the collection after close.
     // Keep its immutable current snapshot until the owner is destroyed.

@@ -20,6 +20,7 @@
 namespace luxir {
 
 class IndexRamBudget;
+class MergeReservations;
 
 /// Builds FAISS aux indexes for vector fields in one segment.
 ///
@@ -111,9 +112,9 @@ public:
   /// the same live segment and field.
   VectorIndexBuilder(Directory& dir, std::span<const SegInput> segments,
                      const Schema& schema, uint64_t overlayGen, uint64_t writerEpoch,
-                     IndexRamBudget* indexRamBudget = nullptr)
+                     IndexRamBudget* indexRamBudget = nullptr, MergeReservations* mergeRam = nullptr)
     : dir_(dir), segments_(segments), schema_(schema),
-      overlayGen_(overlayGen), writerEpoch_(writerEpoch), indexRamBudget(indexRamBudget) {}
+      overlayGen_(overlayGen), writerEpoch_(writerEpoch), indexRamBudget(indexRamBudget), mergeRam(mergeRam) {}
 
   /// Expand selectors to concrete eligible overlay names present in this
   /// builder's segment inputs.  This applies schema and field eligibility but
@@ -141,6 +142,7 @@ private:
   uint64_t overlayGen_;
   uint64_t writerEpoch_;
   IndexRamBudget* indexRamBudget;
+  MergeReservations* mergeRam;
 
   // Returns true if any selector matches name.
   static bool selectorMatches(const std::vector<std::string>& selectors, std::string_view name);

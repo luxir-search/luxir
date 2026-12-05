@@ -97,6 +97,8 @@ struct StoreConfig {
   CheckedDirConfig checked_dir;
   // Superseded commits, in milliseconds. -1: 0 on exclusive stores, 5 minutes on shared stores.
   int64_t retention_ms = -1;
+  int64_t refresh_poll_ms = -1; // Shared stores: -1 resolves to min(1000, retention/4).
+  int64_t refresh_margin_ms = -1; // Shared stores: -1 resolves to retention/2.
   // Before a collection serves at startup: none trusts the manifest footer and
   // file sizes; full also reads every file the committed snapshot lists and
   // checks its size and xxh3, failing only that collection on a mismatch.
@@ -137,6 +139,12 @@ struct IndexConfig {
   std::string id_filter = "none";
   uint32_t id_filter_bits_per_key = 16;  // bloom only
   uint32_t id_filter_min_kb = 16;  // bloom only: smallest filter per segment
+  // Whether a new collection keeps each document as submitted (the "_source_"
+  // stored resource) when its schema does not declare it. Applied once, when the
+  // collection is created: the entry is then part of its schema, so changing this
+  // never alters an existing collection. A create request opts out with
+  // "_source_": {"enabled": false}.
+  bool source_default = false;
 };
 
 struct IngestConfig {

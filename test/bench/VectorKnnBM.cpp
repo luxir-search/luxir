@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -292,6 +294,7 @@ bool fingerprint(LocalReq& req, uint64_t& fp, std::string& error) {
 
 void BM_VectorKnn(benchmark::State& state, bool multiValued, bool faissAux,
                   bool skew = false) {
+  luxir::test::TestReadScope reads;
   ForceIvfGuard forceIvf;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(240)
@@ -351,6 +354,7 @@ void BM_VectorKnn(benchmark::State& state, bool multiValued, bool faissAux,
 // arm: 0 = sequential ranks, 1 = domain members. Corpus reuse keeps the
 // small unit-test sweep cheap and avoids rebuilding between paired arms.
 void BM_VectorKnnFlatDomain(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int shape = (int)state.range(0), basisPoints = (int)state.range(1), arm = (int)state.range(2);
   int nDocs = luxir::unit_tests ? 240 : 200'000;
   int dims = luxir::unit_tests ? 8 : 128;
@@ -565,6 +569,7 @@ void forceIvfBenchmark(benchmark::Benchmark* bench) {
 
 void BM_VectorKnnRecallBody(benchmark::State& state, bool parallelExec,
                             bool exact = false, bool groups = false) {
+  luxir::test::TestReadScope reads;
   if (luxir::unit_tests && state.threads() > 4) {
     state.SkipWithMessage("reduced vector unit-test thread sweep");
     return;
@@ -710,6 +715,7 @@ void BM_VectorKnnRecallBody(benchmark::State& state, bool parallelExec,
 }
 
 void BM_VectorKnnRecall(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/false);
 }
 
@@ -718,6 +724,7 @@ void BM_VectorKnnRecall(benchmark::State& state) {
 // Compare against BM_VectorKnnRecall (serial execution of the same work) for
 // the latency win; recall is identical by construction.
 void BM_VectorKnnRecallParallel(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/true);
 }
 
@@ -726,6 +733,7 @@ void BM_VectorKnnRecallParallel(benchmark::State& state) {
 // as a separate function so the thread sweep does not multiply the full
 // (nprobe, refine, k) grid.
 void BM_VectorKnnRecallThreads(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/false);
 }
 
@@ -734,6 +742,7 @@ void BM_VectorKnnRecallThreads(benchmark::State& state) {
 // this run exists to confirm the scheduling overhead does not SUBTRACT
 // from it relative to BM_VectorKnnRecallThreads.
 void BM_VectorKnnRecallThreadsParallel(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   BM_VectorKnnRecallBody(state, /*parallelExec=*/true);
 }
 
@@ -743,6 +752,7 @@ void BM_VectorKnnRecallThreadsParallel(benchmark::State& state) {
 // reported as a counter for context.  Fixed iteration count: each iteration
 // is a full rebuild, so let it be expensive but bounded.
 void BM_VectorIvfBuild(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(240)
       : state.range(1);
@@ -800,6 +810,7 @@ void BM_VectorIvfBuild(benchmark::State& state) {
 }
 
 void BM_VectorIvfIncrementalBuild(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   bool aboveThresholdFlush = state.range(0) != 0;
   int32_t dims = luxir::unit_tests ? 16 : 64;
   int32_t nClusters = luxir::unit_tests ? 8 : 100;
@@ -878,12 +889,16 @@ void BM_VectorIvfIncrementalBuild(benchmark::State& state) {
 // Column encoding benchmark.
 //
 // Exact search (KnnQuery.exact: a full scan of the stored column) over one
-// field stored as f32, f16, bf16, or sq8, on a clustered corpus at a typical
-// embedding width.  Reports the stored column bytes per vector, recall@k of
-// exact search over the encoding against brute-force float32 ground truth
-// (computed here from the generated vectors in double precision), and the
-// serial exact-scan latency (rate = QPS on one thread).
+// field stored as f32, f16, bf16, sq8, or bit, on a clustered corpus at a
+// typical embedding width.  Reports the stored column bytes per vector,
+// recall@k of exact search over the encoding against brute-force float32
+// ground truth (computed here from the generated vectors in double
+// precision; cosine truth for bit / hamming, so it measures what binarizing
+// the vectors loses: little signal here, where a cluster's members share
+// nearly all their signs), and the serial exact-scan latency (rate = QPS on one
+// thread).
 void BM_VectorEncodingExact(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   auto encoding = (api::VectorEncoding)state.range(0);
   auto metric = (api::VectorMetric)state.range(1);
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(240) : 50'000;
@@ -941,7 +956,7 @@ void BM_VectorEncodingExact(benchmark::State& state) {
     }
     if (metric == api::VectorMetric::L2) return -dist;
     if (metric == api::VectorMetric::IP) return dot;
-    return dot / std::sqrt(qq * xx);
+    return dot / std::sqrt(qq * xx);  // cosine, and hamming's reference
   };
   std::vector<std::vector<float>> queries;
   double recallSum = 0;
@@ -1060,6 +1075,14 @@ struct VectorDataset {
   std::vector<float> query(int32_t q) const { return row(nBase + q); }
 };
 
+std::vector<int32_t> shuffledDocIds(int64_t size, uint64_t seed) {
+  std::vector<int32_t> order((size_t)size);
+  std::iota(order.begin(), order.end(), 0);
+  SplitMix64 rng(seed);
+  for (int64_t i = size - 1; i > 0; i--) std::swap(order[(size_t)i], order[(size_t)rng.rint(i + 1)]);
+  return order;
+}
+
 // Fixed query anchors have exact distance-rank fields. Near/far range
 // filters therefore have real vector-space correlation and exact cardinality;
 // a shuffled rank field supplies the independent control. Rank fields and
@@ -1104,10 +1127,7 @@ struct FilteredVectorCorpus {
       }
     }
     randomRank.resize((size_t)size);
-    std::vector<int32_t> order((size_t)size);
-    for (int32_t i = 0; i < size; i++) order[(size_t)i] = i;
-    SplitMix64 rng(0x2468ace);
-    for (int64_t i = size - 1; i > 0; i--) std::swap(order[(size_t)i], order[(size_t)rng.rint(i + 1)]);
+    auto order = shuffledDocIds(size, 0x2468ace);
     for (int32_t i = 0; i < size; i++) randomRank[(size_t)order[(size_t)i]] = i;
     for (int q = 0; q < nq; q++) {
       queries.push_back(dataset ? dataset->query(q) : makeClusteredQuery(q, dims, clusters));
@@ -1135,6 +1155,7 @@ struct FilteredVectorCorpus {
 };
 
 void BM_VectorKnnFiltered(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   static std::optional<FilteredVectorCorpus> corpus;
   if (!corpus) corpus.emplace();
   auto& data = *corpus;
@@ -1160,6 +1181,15 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
     }
     IvfBenchGuard guard;
     helper.commit({"vec.bench_v"});
+    // A separate permutation keeps deletes independent of the random filter.
+    const char* deleteEnv = getenv("LUXIR_FILTERED_DELETE_PERMYRIAD");
+    if (int deletes = deleteEnv ? std::stoi(deleteEnv) : 0; deletes > 0) {
+      std::vector<std::string> ids;
+      auto order = shuffledDocIds(data.size, 0x13579bd);
+      for (int64_t rank = 0; rank < data.size; rank++)
+        if (rank % 10000 < deletes) ids.push_back("d" + std::to_string(order[(size_t)rank]));
+      helper.deleteByIds(ids, UpdateMessage::COMMIT);
+    }
     auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
     for (const auto& seg : reader->segments()) {
       if (!seg.getAuxReader("vec.bench_v")) {
@@ -1293,6 +1323,7 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
 }
 
 void BM_VectorAnnDataset(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   ForceIvfGuard forceIvf;
   SearchOverridesGuard savedKernel(KnnQuery::forceFaissRaBitQ);
   KnnQuery::forceFaissRaBitQ = std::getenv("LUXIR_FORCE_FAISS_RABITQ") != nullptr;
@@ -1475,6 +1506,8 @@ LUXIR_BENCHMARK(BM_VectorKnnFiltered)->ArgNames({"codec", "permyriad", "correlat
       for (int codec : {PQ, RABITQ2, RABITQ1}) for (int selector : {1, 2})
         b->Args({codec, 1000, 0, FILTERED_ALPHA100, 1, selector, 1});
       for (int codec : {PQ, RABITQ2, RABITQ1}) b->Args({codec, 1000, 2, FILTERED_ALPHA100, 1, 0, 0});
+      // A filter matching every document.
+      for (int codec : {PQ, RABITQ1}) b->Args({codec, 10000, 0, FILTERED_ALPHA100, 0, 0, 0});
     });
 
 TUNING_BENCHMARK(BM_VectorKnnFiltered)->UseRealTime()->ArgNames({"codec", "permyriad", "correlation", "alpha100", "mode", "selector", "completion"})
@@ -1489,6 +1522,23 @@ TUNING_BENCHMARK(BM_VectorKnnFiltered)->UseRealTime()->ArgNames({"codec", "permy
             b->Args({codec, selectivity, correlation, FILTERED_ALPHA100, 2, 0, 0});
             for (int selector : {1, 2}) b->Args({codec, selectivity, correlation, FILTERED_ALPHA100, 1, selector, 1});
           }
+    });
+
+// Forced IVF over an independent filter, by pass rate and by the share of a
+// PQ block that must pass before it is scored in place rather than compacted
+// (33 never scores in place, 32 only when every row passes).
+void BM_VectorKnnPqInPlace(benchmark::State& state) {
+  SearchOverridesGuard saved(KnnQuery::tuning.pqInPlace32nds);
+  KnnQuery::tuning.pqInPlace32nds = (int)state.range(7);
+  BM_VectorKnnFiltered(state);
+}
+
+TUNING_BENCHMARK(BM_VectorKnnPqInPlace)->UseRealTime()
+    ->ArgNames({"codec", "permyriad", "correlation", "alpha100", "mode", "selector", "completion", "in_place_32nds"})
+    ->Apply([](benchmark::Benchmark* b) {
+      for (int codec : {PQ, PQ_D8})
+        for (int selectivity : {1000, 5000, 8750, 9000, 9400, 9600, 9800, 9900, 9990})
+          for (int cutoff : {33, 32, 31, 30, 28, 16}) b->Args({codec, selectivity, 0, FILTERED_ALPHA100, 1, 2, 1, cutoff});
     });
 
 LUXIR_BENCHMARK(BM_VectorKnnFlatDomain)->ArgNames({"shape", "basis_points", "arm"})
@@ -1537,9 +1587,10 @@ LUXIR_BENCHMARK(BM_VectorKnnRecallParallel)->Apply(forceIvfBenchmark)->ArgNames(
     ->Args({0, 0, 10, RABITQ1})->Args({16, 0, 10, RABITQ1})->Args({1 << 20, 0, 10, RABITQ1})
     ->Args({0, 0, 1000, RABITQ1});
 
-// encoding: 0 = f32, 1 = f16, 2 = bf16, 3 = sq8; metric: 1 = l2, 2 = ip, 3 = cosine.
+// encoding: 0 = f32, 1 = f16, 2 = bf16, 3 = sq8, 4 = bit; metric: 1 = l2,
+// 2 = ip, 3 = cosine, 4 = hamming (bit only).
 LUXIR_BENCHMARK(BM_VectorEncodingExact)->ArgNames({"encoding", "metric"})
-    ->ArgsProduct({{0, 1, 2, 3}, {1, 2, 3}});
+    ->ArgsProduct({{0, 1, 2, 3}, {1, 2, 3}})->Args({4, 4});
 
 LUXIR_BENCHMARK(BM_VectorKnnRecallThreads)->Apply(forceIvfBenchmark)->ArgNames({"nprobe", "cand", "k", "codec"})
     ->Args({0, 0, 10, RABITQ1})->ThreadRange(1, 32);

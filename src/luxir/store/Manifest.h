@@ -10,6 +10,7 @@
 #include "IncarnationState.h"
 #include "luxir/reader/Postings.h"
 #include "IndexFormat.h"
+#include "SourceFiles.h"
 #include "luxir/api/index_files.h"
 #include "luxir/api/padded_input.h"
 
@@ -50,7 +51,6 @@ struct Manifest {
 
   static uint64_t fileEpoch(std::string_view name) {
     if (auto id = candidate(name); id.first) return id.second;
-    if (name.ends_with(".tmp")) name.remove_suffix(4);
     auto dot = name.rfind('.');
     if (dot == std::string_view::npos) return 0;
     auto end = name.find('_', dot);
@@ -58,8 +58,7 @@ struct Manifest {
   }
 
   static bool indexFile(std::string_view name) {
-    if (name.ends_with(".tmp")) return false;
-    if (candidate(name).first || SchemaBinding::isFile(name)) return true;
+    if (candidate(name).first || SchemaBinding::isFile(name) || isSourceFile(name)) return true;
     auto suffix = segmentFileSuffix(name);
     if (!suffix.starts_with('_')) return sortable(suffix);
     suffix.remove_prefix(1);
@@ -126,12 +125,9 @@ public:
   }
 
   static Bytes read(Directory& dir, uint64_t gen, uint64_t epoch) {
-    auto file = dir.openFile(name(gen, epoch));
-    if (!file) return {};
-    auto size = file->size();
-    if (size < 16) return {};
-    auto hold = file->acquire({0, size});
-    auto input = hold.stream();
+    auto contents = dir.readAll(name(gen, epoch));
+    if (!contents || contents->size() < 16) return {};
+    InputStream input(contents->data(), contents->data() + contents->size());
     size_t length = input.size() - 16;
     auto data = (const std::byte*)input.ptr();
     input.seek(length);
@@ -226,10 +222,8 @@ public:
     std::array<std::string, 1> root{name(gen, epoch)};
     auto contents = withFooter(bytes);
     if (dir.publishFile(root[0], contents, Directory::PublishMode::CREATE_ONLY)) return;
-    auto existing = dir.openFile(root[0]);
-    auto hold = existing ? existing->acquire({0, existing->size()}) : HeldRange{};
-    auto body = hold.bytes();
-    if (body.size() != contents.size() || memcmp(body.data(), contents.data(), contents.size())) {
+    auto existing = dir.readAll(root[0]);
+    if (!existing || existing->size() != contents.size() || memcmp(existing->data(), contents.data(), contents.size())) {
       throw std::runtime_error("manifest candidate name already contains different bytes");
     }
     dir.sync(root);

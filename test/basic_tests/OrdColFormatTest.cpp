@@ -13,6 +13,7 @@
 #include "luxir/codec/LinearPack.h"
 #include "luxir/index/MergeCostModel.h"
 #include "luxir/index/OrdColWriter.h"
+#include "luxir/index/IndexSortKeys.h"
 #include "luxir/reader/ColumnShape.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/ops/DomainIter.h"
@@ -111,6 +112,51 @@ std::vector<char> encodeDocOrds(int32_t count, uint8_t bits) {
 } // namespace
 
 class OrdColFormatTest : public LuxirTest {};
+
+TEST_F(OrdColFormatTest, sortVerificationObservesFinishedOrdinals) {
+  OrdFormatGuard direct(OrdColWriter::FormatOverride::DIRECT);
+  TestIndex index;
+  TestField field(index, "tag_s");
+  field.startIndexing();
+  field.add(1, "a");
+  field.add(2, "b");
+  index.flush();
+  auto info = readDurableIndexInfo(index.dir);
+  SegmentCore core(index.dir, info->segments[0].seg_id, info->segments[0].creator_epoch);
+  auto& reader = core.rootReader();
+  auto* record = reader.fieldInfo("tag_s");
+  ASSERT_EQ(2, record->docsWithField);
+  IndexSortKey key{"tag_s", IndexSortKey::Order::ASC, true, FieldType::STRING};
+  EXPECT_EQ(1u, scanIndexSortPrefix(reader, std::span(&key, 1), 1u));
+  auto values = core.slice(record->ordColumn()->values(), PartKind::COLUMN);
+  std::memset(const_cast<char*>(values.data()), 0, values.size());
+  EXPECT_EQ(0u, scanIndexSortPrefix(reader, std::span(&key, 1)));
+  EXPECT_EQ(0u, scanIndexSortPrefix(reader, std::span(&key, 1), 1u));
+}
+
+TEST_F(OrdColFormatTest, sortCursorVisitsSparseOrdinalRowsOnce) {
+  TestIndex index;
+  TestField field(index, "tags_ss");
+  field.startIndexing();
+  constexpr int buckets = 4;
+  for (int b = 0; b < buckets; ++b) field.addStrings(b * 65536 + 7, {"z", "a"});
+  index.flush();
+  index.initReader();
+  auto& reader = index.reader->segments()[0].postingsReader();
+  IndexSortKey key{"tags_ss", IndexSortKey::Order::ASC, false, FieldType::STRING};
+  IndexSortKeyCursor cursor(reader, key);
+  int present = 0;
+  for (int doc = 0; doc < reader.maxDoc(); ++doc) {
+    auto value = cursor.key(doc);
+    if (value) {
+      EXPECT_EQ(present * 65536 + 7, doc);
+      EXPECT_EQ(1u, *value);
+      ++present;
+    }
+  }
+  EXPECT_EQ(buckets, present);
+  EXPECT_EQ(buckets, cursor.ordinalAdvances());
+}
 
 TEST_F(OrdColFormatTest, directDocIdAndRankShapes) {
   OrdFormatGuard guard(OrdColWriter::FormatOverride::DIRECT);
@@ -1051,5 +1097,57 @@ TEST_F(OrdColFormatTest, arrayDocumentDedupChargesReusesAndReleasesScratch) {
       }
     }
     EXPECT_EQ(0u, tracker.bytes());
+  }
+}
+
+TEST_F(OrdColFormatTest, pointWindowsMatchWholeColumn) {
+  using Format = OrdColWriter::FormatOverride;
+  for (auto format : {Format::DIRECT, Format::PREDICTED}) {
+    OrdFormatGuard guard(format);
+    CollectionHelper helper;
+    helper.clear();
+    constexpr int32_t count = 4101;
+    std::vector<Doc> docs;
+    for (int32_t doc = 0; doc < count; ++doc) {
+      int32_t key = doc < 4096 && doc % 4 < 2 ? doc ^ 1 : doc;
+      docs.push_back(flatdoc("id", ordinalTerm(key)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    auto& postings = reader->segments().front().postingsReader();
+    const auto& id = *postings.fieldInfo("id");
+    OrdColReader whole(postings, id);
+    OrdColReader::Points points(id, count);
+    int records = 0, decoded = 0;
+    auto& core = postings.core();
+    if (points.predicted()) {
+      auto metadata = core.slice(points.metadataSlice(), PartKind::COLUMN_INDEX);
+      auto predictions = points.bindMetadata(metadata);
+      EXPECT_THROW(points.bindMetadata(metadata.first(metadata.size() - 1)), std::out_of_range);
+      for (int64_t first = 0; first < count; first += OrdColReader::BLOCK_SIZE) {
+        uint64_t block = first / OrdColReader::BLOCK_SIZE;
+        auto info = predictions.blockAt(block);
+        EXPECT_EQ(block == 1, info.bits == 0);
+        ++records;
+        for (int64_t index = first; index < std::min<int64_t>(first + OrdColReader::BLOCK_SIZE, count); ++index) {
+          auto [window, residual] = points.residualWindow(index, info);
+          auto view = window.bind(residual.bytes ? core.slice(residual, PartKind::COLUMN) : ReadView());
+          EXPECT_EQ(whole.ordAt((int32_t)index), points.predictedOrd(index, info, view.select64(index % 4096)));
+          ++decoded;
+        }
+      }
+    } else {
+      for (int64_t at = 0; at < count;) {
+        auto [window, slice] = points.directWindow(at);
+        auto view = window.bind(core.slice(slice, PartKind::COLUMN));
+        for (uint64_t index = window.first; index < window.end; ++index) {
+          EXPECT_EQ(whole.ordAt((int32_t)index), points.directOrd(index, view));
+          ++decoded;
+        }
+        at = window.end;
+      }
+    }
+    EXPECT_EQ(count, decoded);
+    EXPECT_EQ(format == Format::PREDICTED ? 2 : 0, records);
   }
 }

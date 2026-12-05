@@ -7840,6 +7840,10 @@ class BooleanQuery::Weight final : public Query::Weight {
   std::span<FilterCache::Use*> prohibitedUses;
   std::span<FilterCache::Use*> filterUses;
   std::span<uint8_t> prohibitedCacheRoutes;
+  struct PendingExclusions : ExclusionRouting {
+    Weight* weight;
+    std::span<Query*> clauses;
+  };
   ScorePolicy scorePolicy;
   int minShouldMatch = 0;
   bool needsScores = false;
@@ -7852,7 +7856,6 @@ class BooleanQuery::Weight final : public Query::Weight {
 
   bool foldsProhibitedDomain() const {
     return !prohibitedWeights.empty()
-        && !QueryPrep::disableProhibitedDomainFoldForTests
         && (QueryPrep::anyConsumesDomain(mandatoryWeights)
             || QueryPrep::anyConsumesDomain(optionalWeights));
   }
@@ -7915,15 +7918,14 @@ class BooleanQuery::Weight final : public Query::Weight {
   }
 
   // Returns a span of Weights, corresponding to the given span of Queries. Some weights can be null.
-  std::span<Query::Weight*> createWeights(luxir::MemPool& targetPool, Context& context,
-                                          std::span<Query*> queries, int32_t flags,
-                                          float multiplier) {
+  std::span<Query::Weight*> createWeights(luxir::MemPool& targetPool,
+                                          std::span<Query*> queries, auto&& build) {
     if (queries.size() == 0) {
       return {};
     }
     auto weights = targetPool.make_arr<Query::Weight*>(queries.size());
     for (size_t i = 0; i < queries.size(); ++i) {
-      weights[i] = queries[i]->createWeight(context, flags, multiplier);
+      weights[i] = build(*queries[i]);
     }
     return {weights, queries.size()};
   }
@@ -7941,23 +7943,17 @@ class BooleanQuery::Weight final : public Query::Weight {
     return contributes ? weight.constantContribution() : std::optional<float>(0.0f);
   }
 
-  void createMandatoryWeights(Context& context, std::span<Query*> queries,
+  void createMandatoryWeights(Context& context, const Query& owner, std::span<Query*> queries,
                               int32_t flags, float multiplier) {
     if (queries.empty()) return;
     mandatoryWeights = context.pool.make_span<Query::Weight*>(queries.size());
     mandatoryScores = context.pool.make_span<uint8_t>(queries.size());
-    int32_t noScore = flags & ~NEED_SCORES;
-    bool parentNeedsScores = (flags & NEED_SCORES) != 0;
-    auto* cache = context.topReader.filterCache();
-    bool cacheEnabled = !disableMandatoryCacheForTests && cache && cache->enabled();
+    bool cacheEnabled = mandatoryCacheEnabled(context.topReader);
     size_t candidates = 0;
     for (size_t i = 0; i < queries.size(); i++) {
-      bool contributes = parentNeedsScores
-          && luxir::scoreProfile(*queries[i]).kind
-              != ScoreProfile::Kind::AUTO_UNIFORM;
+      auto [childFlags, contributes] = mandatoryWeightMode(*queries[i], flags);
       mandatoryScores[i] = contributes ? 1 : 0;
-      mandatoryWeights[i] = queries[i]->createWeight(
-          context, contributes ? flags : noScore, multiplier);
+      mandatoryWeights[i] = context.buildChildWeight(owner, *queries[i], childFlags, multiplier);
       if (cacheEnabled && mandatoryConstant(*queries[i], *mandatoryWeights[i], contributes)) candidates++;
     }
     if (candidates == 0) return;
@@ -7970,7 +7966,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       if (!use) continue;
       if (mandatoryCache.empty()) mandatoryCache = context.pool.make_span<MandatoryCache>(candidates);
       auto* raw = !weight->needsScores() && !weight->allowsPruning() ? weight
-          : queries[i]->createWeight(context, flags & ~(NEED_SCORES | ALLOW_PRUNING), 1.0f);
+          : context.buildChildWeight(owner, *queries[i], filterWeightFlags(flags));
       use->observe();
       mandatoryCache[used++] = {i, weight, raw, use, *constant};
     }
@@ -12895,7 +12891,89 @@ class BooleanQuery::Weight final : public Query::Weight {
   };
 
 
+  void routeProhibited(Context& context, std::span<Query*> prohibitedClauses,
+                       bool independentFilters, bool preparationFilters) {
+    bool foldProhibited = foldsProhibitedDomain();
+    size_t segmentCount = context.topReader.segments().size();
+    prohibitedUses = context.pool.make_span<FilterCache::Use*>(
+        prohibitedWeights.size());
+    std::fill(prohibitedUses.begin(), prohibitedUses.end(), nullptr);
+    if (!foldProhibited) {
+      prohibitedCacheRoutes = context.pool.make_span<uint8_t>(
+          prohibitedWeights.size() * segmentCount);
+      std::fill(
+          prohibitedCacheRoutes.begin(), prohibitedCacheRoutes.end(), 0);
+    }
+
+    MemPool routePool;
+    for (size_t clause = 0; clause < prohibitedWeights.size(); clause++) {
+      if (foldProhibited) {
+        // Folding shares request-owned values even without a shared cache.
+        prohibitedUses[clause] = context.getFilterUse(*prohibitedClauses[clause]);
+        continue;
+      }
+      Query::Weight* prohibitedWeight = prohibitedWeights[clause];
+      if (prohibitedWeight->matchesAllDocs()) continue;
+      Query::VerificationWork verificationWork =
+          luxir::membershipVerificationWork(*prohibitedClauses[clause]);
+      bool verificationBearing =
+          verificationWork == Query::VerificationWork::PRESENT
+          || verificationWork == Query::VerificationWork::PARTIAL;
+      bool anyRouted = false;
+      for (auto& segment : context.topReader.segments()) {
+        // Suppliers can materialize and publish filters; routing consumes the child's bound streams.
+        if (independentFilters && prohibitedWeight->provenEmpty(segment)) continue;
+        if (!preparationFilters && !context.consumesSegment(segment)) continue;
+        auto savepoint = routePool.getSavePoint();
+        Query::ScorerSupplier* supplier = nullptr;
+        bool supplierBuilt = false;
+        auto shortcut = prohibitedWeight->countShortcut(segment, nullptr);
+        if (shortcut.maxMatches == segment.maxDoc()) {
+          auto constant = QueryPrep::resolveCount(shortcut, [&](Query::Weight& resolver) {
+            auto* resolved = resolver.scorerSupplier(routePool, segment);
+            if (&resolver == prohibitedWeight) {
+              supplier = resolved;
+              supplierBuilt = true;
+            }
+            return resolved;
+          });
+          if (constant && *constant == segment.maxDoc()) {
+            routePool.rewind(savepoint);
+            continue;
+          }
+        }
+        if (!supplierBuilt) supplier = prohibitedWeight->scorerSupplier(routePool, segment);
+        QueryPrep::ProhibitedCacheRoute route =
+            QueryPrep::ProhibitedCacheRoute::NONE;
+        if (supplier != nullptr) {
+          if (verificationBearing
+              && !disableProhibitedVerificationCacheForTests) {
+            route = QueryPrep::ProhibitedCacheRoute::VERIFICATION;
+          } else if (!verificationBearing
+                     && QueryPrep::prohibitedDensityRoutesToCache(
+                         supplier->cost(), segment.maxDoc())) {
+            route = QueryPrep::ProhibitedCacheRoute::DENSITY;
+          }
+        }
+        prohibitedCacheRoutes[
+            clause * segmentCount + (size_t) segment.ord] =
+                (uint8_t) route;
+        anyRouted |= route != QueryPrep::ProhibitedCacheRoute::NONE;
+        routePool.rewind(savepoint);
+      }
+      if (anyRouted) {
+        prohibitedUses[clause] = context.getFilterUse(
+            *prohibitedClauses[clause]);
+      }
+    }
+  }
+
 public:
+  static void finishExclusionRouting(ExclusionRouting& routing) {
+    auto& pending = static_cast<PendingExclusions&>(routing);
+    pending.weight->routeProhibited(pending.weight->context, pending.clauses, false, false);
+  }
+
   Weight(Context& context, const Query& owner,
          CompiledBoolean& query, int32_t flags,
          float multiplier, ScorePolicy scorePolicy)
@@ -12907,13 +12985,12 @@ public:
                && query.optional.size() >= 2));
     allowsPruning = (flags & Query::ALLOW_PRUNING) != 0;
     // Only mandatory and optional clauses can contribute to score.
-    int32_t noScore = flags & ~NEED_SCORES;
     auto mandatoryClauses = query.mandatory;
     auto optionalClauses = query.optional;
     auto prohibitedClauses = query.prohibited;
     auto filterClauses = query.filter;
     minShouldMatch = query.minShouldMatch;
-    createMandatoryWeights(context, mandatoryClauses, flags, multiplier);
+    createMandatoryWeights(context, owner, mandatoryClauses, flags, multiplier);
     // With a mandatory clause and minShouldMatch unset, optional clauses are
     // a pure score add (MandOpt) - they never affect membership.  Without
     // scores they contribute nothing, so skip building their weights entirely
@@ -12921,98 +12998,40 @@ public:
     // "+a b" count-only requests to the single-clause count shortcut.
     // minShouldMatch >= 1 makes the optional group a membership constraint
     // even under a mandatory clause, so it must be kept.
-    bool dropOptional = query.dropsOptional(needsScores);
-    optionalWeights = dropOptional
-      ? std::span<Query::Weight*>{}
-      : createWeights(context.pool, context, optionalClauses, flags, multiplier);
+    optionalWeights = createWeights(context.pool, query.optionalForWeight(flags), [&](Query& child) {
+      return context.buildChildWeight(owner, child, flags, multiplier);
+    });
     uniformConstantCandidate = !optionalWeights.empty()
         && std::all_of(
             optionalWeights.begin(), optionalWeights.end(),
             [](Query::Weight* weight) {
               return weight->isConstantScoring();
             });
-    int32_t exclusionFlags = noScore & ~ALLOW_PRUNING;
-    prohibitedWeights = createWeights(
-        context.pool, context, prohibitedClauses,
-        exclusionFlags | EXCLUSION_WINDOW_FILL, 1.0f);
+    // Preparation can consume these domains throughout the view, independently of the outer root.
+    bool preparationFilters = (!prohibitedClauses.empty() || !filterClauses.empty())
+        && owner.mayRequirePreparation();
+    bool independentFilters = preparationFilters && context.hasCatalogRestriction();
+    auto buildFilter = [&](Query& child, int32_t childFlags) {
+      return preparationFilters ? context.buildPreparationFilter(child, childFlags)
+                                : context.buildChildWeight(owner, child, childFlags);
+    };
+    prohibitedWeights = createWeights(context.pool, prohibitedClauses, [&](Query& child) {
+      return buildFilter(child, exclusionWeightFlags(flags));
+    });
     auto* filterCache = context.topReader.filterCache();
     prohibitedCacheEnabled = !QueryPrep::disableProhibitedCacheForTests
         && filterCache != nullptr && filterCache->enabled();
-    bool foldProhibited = foldsProhibitedDomain();
-    if ((prohibitedCacheEnabled || foldProhibited) && !prohibitedWeights.empty()) {
-      size_t segmentCount = context.topReader.segments().size();
-      prohibitedUses = context.pool.make_span<FilterCache::Use*>(
-          prohibitedWeights.size());
-      std::fill(prohibitedUses.begin(), prohibitedUses.end(), nullptr);
-      if (!foldProhibited) {
-        prohibitedCacheRoutes = context.pool.make_span<uint8_t>(
-            prohibitedWeights.size() * segmentCount);
-        std::fill(
-            prohibitedCacheRoutes.begin(), prohibitedCacheRoutes.end(), 0);
-      }
-
-      MemPool routePool;
-      for (size_t clause = 0; clause < prohibitedWeights.size(); clause++) {
-        if (foldProhibited) {
-          // Folding shares request-owned values even without a shared cache.
-          prohibitedUses[clause] = context.getFilterUse(*prohibitedClauses[clause]);
-          continue;
-        }
-        Query::Weight* prohibitedWeight = prohibitedWeights[clause];
-        if (prohibitedWeight->matchesAllDocs()) continue;
-        Query::VerificationWork verificationWork =
-            luxir::membershipVerificationWork(*prohibitedClauses[clause]);
-        bool verificationBearing =
-            verificationWork == Query::VerificationWork::PRESENT
-            || verificationWork == Query::VerificationWork::PARTIAL;
-        bool anyRouted = false;
-        for (auto& segment : context.topReader.segments()) {
-          auto savepoint = routePool.getSavePoint();
-          Query::ScorerSupplier* supplier = nullptr;
-          bool supplierBuilt = false;
-          auto shortcut = prohibitedWeight->countShortcut(segment, nullptr);
-          if (shortcut.maxMatches == segment.maxDoc()) {
-            auto constant = QueryPrep::resolveCount(shortcut, [&](Query::Weight& resolver) {
-              auto* resolved = resolver.scorerSupplier(routePool, segment);
-              if (&resolver == prohibitedWeight) {
-                supplier = resolved;
-                supplierBuilt = true;
-              }
-              return resolved;
-            });
-            if (constant && *constant == segment.maxDoc()) {
-              routePool.rewind(savepoint);
-              continue;
-            }
-          }
-          if (!supplierBuilt) supplier = prohibitedWeight->scorerSupplier(routePool, segment);
-          QueryPrep::ProhibitedCacheRoute route =
-              QueryPrep::ProhibitedCacheRoute::NONE;
-          if (supplier != nullptr) {
-            if (verificationBearing
-                && !disableProhibitedVerificationCacheForTests) {
-              route = QueryPrep::ProhibitedCacheRoute::VERIFICATION;
-            } else if (!verificationBearing
-                       && QueryPrep::prohibitedDensityRoutesToCache(
-                           supplier->cost(), segment.maxDoc())) {
-              route = QueryPrep::ProhibitedCacheRoute::DENSITY;
-            }
-          }
-          prohibitedCacheRoutes[
-              clause * segmentCount + (size_t) segment.ord] =
-                  (uint8_t) route;
-          anyRouted |= route != QueryPrep::ProhibitedCacheRoute::NONE;
-          routePool.rewind(savepoint);
-        }
-        if (anyRouted) {
-          prohibitedUses[clause] = context.getFilterUse(
-              *prohibitedClauses[clause]);
-        }
+    if (!prohibitedWeights.empty() && (prohibitedCacheEnabled || foldsProhibitedDomain())) {
+      if (!preparationFilters && context.waitsForTermReads(owner)) {
+        context.routeAfterTermReads(*context.pool.make<PendingExclusions>(
+            PendingExclusions{{}, this, prohibitedClauses}));
+      } else {
+        routeProhibited(context, prohibitedClauses, independentFilters, preparationFilters);
       }
     }
-    int32_t exhaustiveFilterFlags = flags & ~(NEED_SCORES | ALLOW_PRUNING);
-    filterWeights = createWeights(context.pool, context, filterClauses,
-                                  exhaustiveFilterFlags, 1.0f);
+    filterWeights = createWeights(context.pool, filterClauses, [&](Query& child) {
+      return buildFilter(child, filterWeightFlags(flags));
+    });
     if (!filterClauses.empty()) {
       filterUses = context.pool.make_span<FilterCache::Use*>(filterClauses.size());
       for (size_t i = 0; i < filterClauses.size(); i++) {
@@ -13226,7 +13245,8 @@ public:
               segment, std::move(domain));
         }
         filterDomains[segnum] = std::move(domain).pinnedWith(context.filterUses);
-        childDomainPtrs[segnum] = filterDomains[segnum].get();
+        childDomainPtrs[segnum] = ctx.executionMode == Query::SupplierExecutionMode::ORDINARY
+            ? canonicalLiveDomain(filterDomains[segnum]).get() : filterDomains[segnum].get();
       }
     } else {
       for (size_t segnum = 0; segnum < ctx.reader.segments().size(); segnum++) {
@@ -13322,7 +13342,7 @@ public:
                         uniformConstantCandidate, executionMode, scorePolicy);
   }
 
-  int64_t sparseFilteredTopKCost(
+  int64_t sparseFilteredTopKCostImpl(
       MemPool& targetPool, IndexReader::Segment& segment) override {
     if (!sparseFilteredTopKEligible) {
       return -1;

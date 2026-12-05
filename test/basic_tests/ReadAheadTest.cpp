@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "luxir/reader/RowReadAhead.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/util/Uuid.h"
 
@@ -62,11 +64,19 @@ struct ColdFile {
 #else
     std::vector<unsigned char> vec(length / PAGE);
 #endif
-    auto hold = file->acquire({offset, length});
-    if (mincore((void*)hold.getData(), length, vec.data()) != 0) return 0;
+    OperationReadScope reads;
+    auto hold = reads.scope.pin(ReadPart(*file, offset, length, PartKind::COLUMN).whole());
+    if (mincore((void*)hold.data(), length, vec.data()) != 0) return 0;
     size_t n = 0;
     for (auto v : vec) n += v & 1;
     return n;
+  }
+
+  void advise(size_t offset, size_t length) {
+    OperationReadScope reads;
+    ReadRound round(reads.scope);
+    round.advise(ReadPart(*file, offset, length, PartKind::COLUMN).whole());
+    round.submit();
   }
 
   bool rowResident(int64_t rank, size_t stride) {
@@ -91,7 +101,7 @@ struct ColdFile {
 TEST(ReadAheadTest, prefetchReadsPastTheKernelPerCallLimit) {
   ColdFile cold(4 << 20);
   if (!cold.drop()) GTEST_SKIP() << "page cache kept the test file resident";
-  cold.file->prefetch(0, 2 << 20);
+  cold.advise(0, 2 << 20);
   EXPECT_TRUE(cold.waitResident(0, 2 << 20)) << cold.resident(0, 2 << 20) << " pages resident";
   EXPECT_EQ(0u, cold.resident(3 << 20, 1 << 20));
 }
@@ -100,10 +110,10 @@ TEST(ReadAheadTest, prefetchFillsHolesBetweenResidentPages) {
   ColdFile cold(4 << 20);
   if (!cold.drop()) GTEST_SKIP() << "page cache kept the test file resident";
   for (size_t at = 0; at < (2 << 20); at += 256 * 1024) {
-    cold.file->prefetch(at + 4097, 9000);
+    cold.advise(at + 4097, 9000);
     ASSERT_TRUE(cold.waitResident(at + 4096, 3 * 4096));
   }
-  cold.file->prefetch(100, (2 << 20) - 200);
+  cold.advise(100, (2 << 20) - 200);
   EXPECT_TRUE(cold.waitResident(0, 2 << 20)) << cold.resident(0, 2 << 20) << " pages resident";
 }
 
@@ -114,7 +124,7 @@ bool threadIoCounters(ColdFile& cold) {
 #ifdef RUSAGE_THREAD
   struct rusage before, after;
   getrusage(RUSAGE_THREAD, &before);
-  cold.file->prefetch(3 << 20, 4096);
+  cold.advise(3 << 20, 4096);
   getrusage(RUSAGE_THREAD, &after);
   return after.ru_inblock > before.ru_inblock;
 #else
@@ -136,7 +146,7 @@ TEST(ReadAheadTest, probeTurnsOnForColdRowsOnly) {
   coldAhead.probe({rows / 4, rows / 2});
   EXPECT_TRUE(coldAhead.active());
 
-  cold.file->prefetch(0, 8 << 20);
+  cold.advise(0, 8 << 20);
   ASSERT_TRUE(cold.waitResident(0, 8 << 20));
   RowReadAhead::Gate hotGate;
   RowReadAhead hotAhead(hotGate, cold.file.get(), 0, STRIDE, rows);
@@ -150,7 +160,7 @@ TEST(ReadAheadTest, faultsTurnSparseAdviceOnAndResidentBatchesOff) {
   // Every other row of the first half; the second half stays hot.
   std::vector<int64_t> ranks;
   for (int64_t r = 0; r * STRIDE < (4 << 20); r += 2) ranks.push_back(r);
-  cold.file->prefetch(4 << 20, 4 << 20);
+  cold.advise(4 << 20, 4 << 20);
   ASSERT_TRUE(cold.waitResident(4 << 20, 4 << 20));
 
   RowReadAhead::Gate gate;
@@ -162,11 +172,12 @@ TEST(ReadAheadTest, faultsTurnSparseAdviceOnAndResidentBatchesOff) {
     // Four major faults in the first 256 units: 1/64, above the 1/128 bar.
     // Without read-around, each fault reads only its page: a read_ahead_kb
     // window (2 MiB on some cloud volumes) would cover the later pages.
-    auto hold = cold.file->acquire({0, cold.file->size()});
-    void* base = (void*)hold.getData();
+    OperationReadScope reads;
+    auto hold = reads.scope.pin(ReadPart::wholeFile(*cold.file, PartKind::COLUMN).whole());
+    void* base = (void*)hold.data();
     ASSERT_EQ(0, madvise(base, cold.file->size(), MADV_RANDOM));
     for (size_t at : {1u << 20, 2u << 20, 3u << 20, 7u << 19}) {
-      volatile char sink = hold.bytes()[at];
+      volatile char sink = hold[at];
       unused(sink);
     }
     ASSERT_EQ(0, madvise(base, cold.file->size(), MADV_NORMAL));

@@ -34,6 +34,7 @@ class Signal {
   static void* emit_(std::string_view name, void* a=nullptr, void* b=nullptr, void* c=nullptr);
 public:
   Signal() = delete;
+  static bool observed() noexcept { return callbacks != nullptr; }
   static void* emit(std::string_view name, void* a=nullptr, void* b=nullptr, void* c=nullptr) {
     // This is the only place where we access callbacks without a lock.  If the variable is
     // cached in a register (i.e. if the code is in a relatively tight loop), then callbacks

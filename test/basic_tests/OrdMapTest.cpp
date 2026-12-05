@@ -10,6 +10,7 @@
 #include <format>
 #include <thread>
 #include "test/CollectionHelper.h"
+#include "test/TestReadScope.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "luxir/index/IntColWriter.h"
@@ -75,7 +76,7 @@ TEST_F(OrdMapTest, EmptyIndex) {
 
 TEST_F(OrdMapTest, concurrentBuildAndCoreGenerationSharing) {
   auto writer = helper->getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   helper->index({{"field1_s", "apple"}, {"id", "1"}}, UpdateMessage::NO_COMMIT);
   helper->index({{"field1_s", "apple"}, {"id", "keep"}}, UpdateMessage::COMMIT);
   helper->index({{"field1_s", "banana"}, {"id", "2"}}, UpdateMessage::COMMIT);
@@ -98,6 +99,7 @@ TEST_F(OrdMapTest, concurrentBuildAndCoreGenerationSharing) {
     std::vector<std::jthread> threads;
     for (size_t i = 0; i < maps.size(); i++) {
       threads.emplace_back([&, i] {
+        test::TestReadScope reads;
         start.arrive_and_wait();
         maps[i] = reader->getOrdMap("field1_s");
       });

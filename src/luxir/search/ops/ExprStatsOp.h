@@ -39,10 +39,14 @@ class ExprStatsOp : public SearchOp {
   static constexpr size_t MAX_ORD_SET_BYTES = 256 * 1024;
 
   AggregateProgram& aggregate;
-  std::span<const AggregateFieldInfos> fields;
+  // Catalog handles during parsing, with runtime ordinals filled at binding.
+  std::span<AggregateFieldInfos> fields;
+  // True after this op has received its final producer field span.
+  bool fieldsBound = false;
   const DenseFacetStateOps* denseFacetState = nullptr;
   bool orderSensitive = false;
-  bool passive = false;
+  // Followers use the producer set and bound fields of this leader.
+  ExprStatsOp* producerLeader = nullptr;
   std::vector<ExprStatsOp*> members;
 
   const DenseFacetStateOps* resolveDenseFacetState() {
@@ -114,8 +118,21 @@ class ExprStatsOp : public SearchOp {
 
 public:
   ExprStatsOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, std::string_view name,
-              AggregateProgram& aggregate, std::span<const AggregateFieldInfos> fields)
+              AggregateProgram& aggregate, std::span<AggregateFieldInfos> fields)
       : SearchOp(req, view, name), aggregate(aggregate), fields(fields) {}
+
+  // Bind the final producer set and publish its field span to the whole group.
+  void bindFields() {
+    auto& leader = producerLeader ? *producerLeader : *this;
+    if (leader.fieldsBound) return;
+    // The first recorded step in the group may belong to a follower.
+    bindAggregateOrdinals(leader.aggregate, *leader.view, leader.fields);
+    leader.fieldsBound = true;
+    for (auto* member : leader.members) {
+      member->fields = leader.fields;
+      member->fieldsBound = true;
+    }
+  }
 
   bool nativeOutput(uint64_t outputFlags) const {
     return nativeValueOutput(aggregate.root().nature, outputFlags);
@@ -143,13 +160,13 @@ public:
   }
 
   bool shareProducersFrom(ExprStatsOp& leader) {
-    assert(!passive && members.empty() && !leader.passive && &leader != this);
+    assert(!producerLeader && members.empty() && !leader.producerLeader && &leader != this);
     if (view != leader.view || inputDomain != leader.inputDomain) return false;
     if (!aggregate.adoptProducers(leader.aggregate)) return false;
-    fields = leader.fields;
+    fields = {};
     if (leader.members.empty()) leader.members.push_back(&leader);
     leader.members.push_back(this);
-    passive = true;
+    producerLeader = &leader;
     if (aggregateExecutionStatsForTests != nullptr) {
       aggregateExecutionStatsForTests->followers.fetch_add(1, std::memory_order_relaxed);
     }
@@ -157,6 +174,7 @@ public:
   }
 
   void init() override {
+    assert(fieldsBound);
     SearchOp::init();
     denseFacetState = resolveDenseFacetState();
     orderSensitive = std::ranges::any_of(aggregate.producers, [](const AggregateProducer& producer) {
@@ -165,6 +183,69 @@ public:
   }
 
   bool canEmitAsBucketChild() const override { return true; }
+
+  // Try the field record first, then the column index. Only a contributing
+  // partial leaf or inconclusive bound needs the value payload. A filtered
+  // rank walk requires a dense scalar column, where ranks equal doc ids.
+  bool accumulateColumnRanges(AggregateAccumulator& accumulator, uint32_t index,
+                              IndexReader::Segment& segment, DocSet* domain) {
+    const AggregateProducer& producer = aggregate.producers[index];
+    const ValueNode& root = producer.input->root();
+    if (root.kind != ValueNodeKind::COLUMN || root.source || root.columnMultiValued
+        || !producer.resolved.state.accumulateColumnRange
+        || disableColumnSummaryAggregatesForTests || disableColumnBatchWalkForTests) return false;
+    const auto* info = fields[index].values[producer.input->rootNode].at(segment);
+    const auto* number = info ? info->numberColumn() : nullptr;
+    if (!number || !info->numValues) return true;
+    if (domain && (info->docsWithField != segment.maxDoc() || info->endValueRanks())) return false;
+    if (sparseIntColWalk(domain)) {
+      auto docs = ((ArrDocSet*)domain)->docs();
+      if (docs.size() < NumColumnFormat::LEAF_ZONE_SIZE) {
+        // Only the last partial leaf can fit in this array. Its consecutive
+        // docs must occupy the suffix of the sorted, unique domain.
+        int32_t end = segment.maxDoc();
+        int32_t tail = end % NumColumnFormat::LEAF_ZONE_SIZE;
+        if (tail == 0 || docs.size() < (size_t)tail
+            || docs[docs.size() - tail] != end - tail || docs.back() != end - 1) return false;
+      }
+    }
+
+    size_t summarized = 0;
+    const auto* bounds = info->scalarBounds();
+    if (!domain && bounds && accumulator.addColumnRange(
+            index, {bounds->min, bounds->max}, info->numValues, std::nullopt)) {
+      summarized = NumColumnFormat::LeafMeta::leafCount(info->numValues);
+    } else {
+      IntColReader::Index column(segment.postingsReader(), *info);
+      const auto& leaves = column.leafMeta();
+      auto consume = [&](std::span<const int64_t> batch) {
+        accumulator.addRawBatch(index, batch, root.columnType);
+      };
+      using Batch = IntColBatchVisitor<decltype(consume)>;
+      struct Visitor : Batch {
+        AggregateAccumulator& accumulator;
+        uint32_t index;
+        const NumColumnFormat::LeafMeta& leaves;
+        size_t& summarized;
+
+        bool coveredLeaf(int64_t begin, int64_t end) {
+          if (this->count) this->flush();
+          int64_t leaf = begin / NumColumnFormat::LEAF_ZONE_SIZE;
+          bool used = accumulator.addColumnRange(index, leaves.leafZone(leaf), end - begin, leaves.leafSum(leaf));
+          summarized += used;
+          return used;
+        }
+      };
+      int64_t buffer[Batch::BATCH];
+      Visitor visitor{{buffer, consume}, accumulator, index, leaves, summarized};
+      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return column.openValues(); }, visitor);
+      if (visitor.count) visitor.flush();
+    }
+    if (aggregateExecutionStatsForTests) {
+      aggregateExecutionStatsForTests->summaryLeaves.fetch_add(summarized, std::memory_order_relaxed);
+    }
+    return true;
+  }
 
   template <bool Ordered>
   class Calc : public Calculator {
@@ -208,32 +289,30 @@ public:
       const ValueNode& root = binding.producer->input->root();
       BoundValueNode& bound = binding.values->nodes[
           binding.producer->input->rootNode];
-      bool ordinals = root.type == ValueType::COLUMN_ONLY;
-      if (ordinals ? bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr
-                   : !bound.column) return;
-      int64_t numOrds = ordinals ? thisOp().fields[binding.producerIndex].ords->numOrds() : 0;
+      int64_t missing = 0;
+      if (root.type != ValueType::COLUMN_ONLY) {
+        if (bound.column) {
+          forEachIntColBatch(domain, *bound.column, maxDoc, missing, [&](std::span<const int64_t> batch) {
+            accumulator.addRawBatch(binding.producerIndex, batch, root.columnType);
+          });
+        }
+        return;
+      }
+
+      if (bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr) return;
+      int64_t numOrds = thisOp().fields[binding.producerIndex].ords->numOrds();
       size_t maxSetBytes = disableCardinalityOrdSetsForTests ? 0 : MAX_ORD_SET_BYTES;
       std::array<int64_t, BATCH_SIZE> values;
       size_t count = 0;
       auto flush = [&] {
-        auto batch = std::span<const int64_t>(values.data(), count);
-        if (ordinals) accumulator.addOrdBatch(
-            binding.producerIndex, batch, numOrds, maxSetBytes);
-        else accumulator.addRawBatch(binding.producerIndex, batch, root.columnType);
+        accumulator.addOrdBatch(binding.producerIndex, {values.data(), count}, numOrds, maxSetBytes);
         count = 0;
       };
-      int64_t missing = 0;
-      auto consume = [&](int32_t docid, int64_t value) LUXIR_INLINE {
-        unused(docid);
-        values[count++] = value;
-        if (count == values.size()) flush();
-      };
-      if (ordinals) {
-        forEachOrdValue(domain, *bound.stringColumn->ords, binding.ordMapping,
-                        maxDoc, missing, consume);
-      } else {
-        forEachIntColValue(domain, *bound.column, maxDoc, missing, consume);
-      }
+      forEachOrdValue(domain, *bound.stringColumn->ords, binding.ordMapping, maxDoc, missing,
+          [&](int32_t, int64_t value) LUXIR_INLINE {
+            values[count++] = value;
+            if (count == values.size()) flush();
+          });
       if (count != 0) flush();
     }
 
@@ -322,19 +401,20 @@ public:
           auto poolGuard = MemPool::threadLocalPoolGuard();
           MemPool& pool = poolGuard.pool();
           auto& segment = thisOp().view->segments()[(size_t)segnum];
-          std::vector<BoundAggregateInput> bindings = bindAggregateInputs(
-              thisOp().aggregate, pool, segment, thisOp().fields);
-
+          auto* domain = domainHandle.get(segment);
           int32_t maxDoc = segment.maxDoc();
-          for (BoundAggregateInput& binding : bindings) {
+          for (uint32_t i = 0; i < thisOp().aggregate.producers.size(); i++) {
+            if (thisOp().accumulateColumnRanges(accumulator, i, segment, domain)) continue;
+            auto binding = bindAggregateInput(thisOp().aggregate.producers[i], i,
+                                              pool, segment, thisOp().fields[i]);
             if (binding.columnScan
                 && !(disableOrdinalAggregateBatchesForTests
                      && binding.producer->input->root().type == ValueType::COLUMN_ONLY)) {
               accumulateColumn(
-                  accumulator, binding, domainHandle.get(op.view->segments()[(size_t)segnum]), maxDoc);
+                  accumulator, binding, domain, maxDoc);
             } else {
               accumulateExpression(
-                  accumulator, binding, domainHandle.get(op.view->segments()[(size_t)segnum]), maxDoc);
+                  accumulator, binding, domain, maxDoc);
             }
           }
         } catch (const ValueEvaluationError&) {
@@ -981,7 +1061,7 @@ public:
   Calculator* createCalculator(
       Calculator* parent, int64_t slot = -1, int64_t numSlots = -1,
       const StructuralConstraint* structural = nullptr) override {
-    if (passive) return new PassiveCalc(*this, parent, slot, numSlots, structural);
+    if (producerLeader) return new PassiveCalc(*this, parent, slot, numSlots, structural);
     if (orderSensitive) return new Calc<true>(*this, parent, slot, numSlots, structural);
     return new Calc<false>(*this, parent, slot, numSlots, structural);
   }
@@ -1021,14 +1101,14 @@ public:
   }
 
   size_t facetBucketResidentBytes() const override {
-    return passive ? 0 : AggregateStateView::bytes(aggregate);
+    return producerLeader ? 0 : AggregateStateView::bytes(aggregate);
   }
 
-  bool facetBucketGrows() const override { return !passive && aggregate.hasIndirectStates; }
+  bool facetBucketGrows() const override { return !producerLeader && aggregate.hasIndirectStates; }
 
   FacetChildExecutor* bindFacetChild(
       const FacetChildContext& context) override {
-    if (passive || !members.empty()) return nullptr;
+    if (producerLeader || !members.empty()) return nullptr;
     if (inputDomain != nullptr || bucketDomain != nullptr || needsStructuralScope) return nullptr;
     if (context.stringColumn == nullptr) return nullptr;
     if (!std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {

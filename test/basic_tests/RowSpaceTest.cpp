@@ -435,13 +435,13 @@ TEST_F(RowSpaceTest, multiSpaceMergePreservesRowsAndShape) {
     writeUnversionedRuns(source); ASSERT_TRUE(source.finish());
   }
   auto core = std::make_shared<SegmentCore>(dir, 1, 1);
-  std::vector<std::shared_ptr<SegmentCore>> readers{core};
-  std::vector<LiveDocs*> live{nullptr};
+  std::array inputs{MergeInput{core}};
   PostingsWriter writer(output, 2, 1);
   IndexRamBudget budget;
   Schema schema;
   StoredDictionaryRegistry dictionaries;
-  SegmentMerger merger(readers, live, writer, budget, INT64_MAX, 1, 4, schema, dictionaries);
+  MergeReservations reserves(budget);
+  SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, schema, dictionaries);
   merger.merge();
   ASSERT_TRUE(writer.finish());
   SegmentCore merged(output, 2, 1);
@@ -797,6 +797,31 @@ TEST_F(ScopedRowSpaceTest, cacheWarmOrderIncludesAllRowDomains) {
   }
 }
 
+TEST_F(ScopedRowSpaceTest, skippedEmptyLeafPreservesReaderStableSelection) {
+  auto view = root->view(Fixture::CHILD);
+  ASSERT_EQ(0, view->segments().back().maxDoc());
+  auto select = [](OpCursor& top) {
+    top.allQuery().filter(qb::knn(top.mr(), "embedding", {0}, 2, 0, true)).countLimit();
+  };
+  auto hits = cache->counters().readerStableHits;
+  for (int i = 0; i < 2; ++i) {
+    auto warm = request();
+    select(warm->topDocs());
+    warm->execute(view, false);
+    ASSERT_OK(warm);
+    ASSERT_EQ(2, warm->getMatchCount());
+  }
+  ASSERT_GT(cache->counters().readerStableHits, hits);
+
+  auto nested = request();
+  select(nested->topDocs().allQuery().topDocs("child"));
+  hits = cache->counters().readerStableHits;
+  nested->execute(view, false);
+  ASSERT_OK(nested);
+  EXPECT_EQ(2, *nested->docList()->ops.at("child")->docList()->found);
+  EXPECT_GT(cache->counters().readerStableHits, hits);
+}
+
 TEST_F(ScopedRowSpaceTest, readerStableCacheValuesBelongToTheirOutputView) {
   auto child = root->view(Fixture::CHILD);
   auto key = [](IndexReader& reader) {
@@ -1142,6 +1167,33 @@ TEST_F(ScopedRowSpaceTest, jsonSurfaceCrossesViewsAndProjectsToRoot) {
   EXPECT_EQ(4, *(*req->docList("children")->ops.find("owners"))->docList()->found);
 }
 
+TEST_F(ScopedRowSpaceTest, expandedJoinFilterCanonicalizesOnlyWithExactChildLiveness) {
+  for (bool deletes : {false, true}) {
+    if (deletes) publish(0);
+    auto many = root->view(Fixture::CHILD);
+    auto& leaf = many->segments()[0];
+    MemPool pool;
+    Query::Context context(pool, *many);
+    OwnershipRelation relation(*many, *root, context.planningContext().memoryTracker);
+    relation.bindMappers();
+    // Owners 1 and 3 have no children. Owner 0 is deleted in the second snapshot.
+    auto owners = deletes ? std::vector<int32_t>{2} : std::vector<int32_t>{0, 2};
+    auto selected = DomainHandle(std::make_unique<ArrDocSet>(std::move(owners))).scoped(root->segments()[0]);
+    if (deletes) {
+      auto bounds = leaf.liveCountBounds();
+      ASSERT_LT(bounds.first, bounds.second);
+      auto unresolved = relation.expand(0, selected);
+      ASSERT_NE(nullptr, unresolved.get(leaf));
+      EXPECT_EQ(2, unresolved.get()->card());
+      EXPECT_EQ(bounds, leaf.liveCountBounds());
+    }
+    auto* expected = leaf.liveDocSet();
+    auto mapped = relation.expand(0, selected);
+    EXPECT_EQ(expected, mapped.get(leaf));
+    EXPECT_TRUE(mapped.isDeliverable());
+  }
+}
+
 TEST_F(ScopedRowSpaceTest, relationsAreSharedByPairInEitherRequestView) {
   for (auto primary : {root, root->view(Fixture::CHILD)}) {
     auto req = request();
@@ -1164,6 +1216,7 @@ TEST_F(ScopedRowSpaceTest, noneReducerKeepsReadsStableAcrossNextAndAdvance) {
   MemPool pool;
   Query::Context context(pool, *many);
   OwnershipRelation relation(*many, *root, context.planningContext().memoryTracker);
+  relation.bindMappers();
   AllQuery all;
   auto* weight = all.createWeight(context, 0);
   for (bool seek : {false, true}) {

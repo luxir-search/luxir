@@ -7,12 +7,16 @@
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
+#include <format>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "luxir/codec/VectorCodec.h"
 #include "luxir/index/VectorIndexBuilder.h"
+#include "luxir/query/Sq8Kernel.h"
 #include "luxir/query/VectorScorer.h"
 #include "luxir/reader/VectorReader.h"
 #include "luxir/schema/Schema.h"
@@ -219,7 +223,7 @@ TEST_F(VectorEncodingTest, codecRoundTrip) {
   EXPECT_EQ(DIMS, vcodec::dimsFromBytes(VectorEncoding::BF16, 16));
   EXPECT_EQ(-1, vcodec::dimsFromBytes(VectorEncoding::BF16, 15));
   EXPECT_EQ(-1, vcodec::dimsFromBytes(VectorEncoding::SQ8, vcodec::SQ8_HEADER_BYTES));
-  EXPECT_FALSE(vcodec::valid((int32_t)VectorEncoding::SQ8 + 1));
+  EXPECT_FALSE(vcodec::valid((int32_t)VectorEncoding::BIT + 1));
 }
 
 // bf16 keeps the high half of the float bits, rounded to nearest even.
@@ -244,8 +248,8 @@ TEST_F(VectorEncodingTest, bf16RoundsToNearestEven) {
 
 // f16, bf16 and sq8 rows score like f32 scoring of the decoded vector, for
 // every metric, at widths that exercise SIMD blocks, partial tails and wide
-// accumulation, from an unaligned row.  sq8 decodes first, so it matches
-// exactly; FAISS's 16-bit computers sum in another order, within a few float
+// accumulation, from an unaligned row.  FAISS's 16-bit computers and the sq8
+// kernels sum in another order than the f32 kernels, within a few float
 // roundings of the terms.
 TEST_F(VectorEncodingTest, encodedScoreMatchesDecodedScore) {
   for (int32_t dims : {8, 40, 400}) {
@@ -267,11 +271,7 @@ TEST_F(VectorEncodingTest, encodedScoreMatchesDecodedScore) {
         VectorScorer encoded(q.data(), dims, (int32_t)metric, true, e);
         VectorScorer f32(q.data(), dims, (int32_t)metric, true, VectorEncoding::F32);
         float expected = f32.score(decodedView, 0), actual = encoded.score(rowView, 0);
-        if (e == VectorEncoding::SQ8) {
-          EXPECT_EQ(expected, actual) << dims << " " << (int)metric;
-        } else {
-          EXPECT_NEAR(expected, actual, 1e-6 * terms) << vcodec::name(e) << " " << dims << " " << (int)metric;
-        }
+        EXPECT_NEAR(expected, actual, 1e-6 * terms) << vcodec::name(e) << " " << dims << " " << (int)metric;
       }
     }
   }
@@ -285,26 +285,101 @@ TEST_F(VectorEncodingTest, encodedScoreMatchesDecodedScore) {
 // with the code sum in float, loses the 255 and gives -508, below a zero
 // vector.
 TEST_F(VectorEncodingTest, sq8ExtremeQueryRanksByDecodedScore) {
-  const Vec x = {-254, 0, 256};
-  const Vec query = {1.0f, 0x1p30f, 1.0f};
-  std::vector<char> row((size_t)vcodec::bytesPerVector(VectorEncoding::SQ8, 3));
-  vcodec::encode(VectorEncoding::SQ8, x.data(), 3, row.data());
+  constexpr int32_t wide = 87;  // A block, single steps and a tail at both levels.
+  const float values[] = {-254, 0, 256};
+  const float terms[] = {1.0f, 0x1p30f, 1.0f};
+  Vec x(wide), query(wide);
+  for (int32_t i = 0; i < wide; i++) {
+    x[(size_t)i] = values[i % 3];
+    query[(size_t)i] = terms[i % 3];
+  }
   EXPECT_EQ(x, stored(api::VectorEncoding::SQ8, x));
-  VectorScorer scorer(query.data(), 3, (int32_t)api::VectorMetric::IP, true, VectorEncoding::SQ8);
-  EXPECT_EQ(2.0f, scorer.score(std::string_view(row.data(), row.size()), 0));
+  for (int32_t dims : {3, 45, wide}) {
+    SCOPED_TRACE(dims);
+    std::vector<char> row((size_t)vcodec::bytesPerVector(VectorEncoding::SQ8, dims));
+    vcodec::encode(VectorEncoding::SQ8, x.data(), dims, row.data());
+    auto h = vcodec::readSq8Header(row.data());
+    auto* codes = (const uint8_t*)(row.data() + vcodec::SQ8_HEADER_BYTES);
+    float expected = 2.0f * (float)(dims / 3);
+    for (const auto& kernels : sq8::supported()) {
+      SCOPED_TRACE(kernels.name);
+      EXPECT_EQ(expected, kernels.dot(query.data(), codes, h.offset, h.scale, dims));
+      float normSq;
+      EXPECT_EQ(expected, kernels.dotNorm(query.data(), codes, h.offset, h.scale, dims, normSq));
+    }
+    VectorScorer scorer(query.data(), dims, (int32_t)api::VectorMetric::IP, true, VectorEncoding::SQ8);
+    EXPECT_EQ(expected, scorer.score(std::string_view(row.data(), row.size()), 0));
+  }
 
   CollectionHelper h("main");
   SchemaBuilder b;
   auto& f = b.field("enc_v");
   f.type = api::FieldDef::FieldClass::VECTOR;
-  f.dims = 3;
+  f.dims = wide;
   f.metric = api::VectorMetric::IP;
   f.encoding = api::VectorEncoding::SQ8;
   b.set(h.collection());
-  h.index(flatdoc("id", std::string("zero"), "enc_v", Vec{0, 0, 0}));
+  h.index(flatdoc("id", std::string("zero"), "enc_v", Vec(wide, 0.0f)));
   h.index(flatdoc("id", std::string("x"), "enc_v", x));
   h.commit();
   EXPECT_EQ((std::vector<std::string>{"x", "zero"}), knnIds("enc_v", 2, true, 0, query));
+}
+
+// Each SQ8 kernel level and VectorScorer agree with a double-precision
+// reference. Moving the row to unaligned addresses preserves the score.
+TEST_F(VectorEncodingTest, sq8KernelMatchesScalarReference) {
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  // 1 to 40 reaches every tail length of both levels, alone and after steps.
+  std::vector<int32_t> widths = {63, 64, 65, 768, 1023};
+  for (int32_t dims = 1; dims <= 40; dims++) widths.push_back(dims);
+  for (int32_t dims : widths) {
+    Vec q((size_t)dims);
+    for (auto& v : q) v = uniform(rng);
+    auto bytes = (size_t)vcodec::bytesPerVector(VectorEncoding::SQ8, dims);
+    Vec x((size_t)dims);
+    for (auto& v : x) v = 3.0f * uniform(rng) + 0.5f;
+    std::vector<char> buf(bytes + 16);
+    vcodec::encode(VectorEncoding::SQ8, x.data(), dims, buf.data());
+    Vec decoded((size_t)dims);
+    vcodec::decode(VectorEncoding::SQ8, buf.data(), dims, decoded.data());
+    double dot = 0, dist = 0, xx = 0, mag = 0;
+    for (int32_t i = 0; i < dims; i++) {
+      double qi = (double)q[(size_t)i];
+      double xi = (double)decoded[(size_t)i];
+      dot += qi * xi;
+      dist += (qi - xi) * (qi - xi);
+      xx += xi * xi;
+      mag += std::fabs(qi * xi);
+    }
+    auto h = vcodec::readSq8Header(buf.data());
+    auto* codes = (const uint8_t*)(buf.data() + vcodec::SQ8_HEADER_BYTES);
+    for (const auto& kernels : sq8::supported()) {
+      SCOPED_TRACE(std::format("dims {} level {}", dims, kernels.name));
+      EXPECT_NEAR(dist, kernels.l2sq(q.data(), codes, h.offset, h.scale, dims), 1e-5 * (1.0 + dist));
+      EXPECT_NEAR(dot, kernels.dot(q.data(), codes, h.offset, h.scale, dims), 1e-5 * (1.0 + mag));
+      float normSq;
+      EXPECT_NEAR(dot, kernels.dotNorm(q.data(), codes, h.offset, h.scale, dims, normSq), 1e-5 * (1.0 + mag));
+      EXPECT_NEAR(xx, normSq, 1e-5 * (1.0 + xx));
+    }
+    for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
+      SCOPED_TRACE(std::format("dims {} metric {}", dims, (int)metric));
+      VectorScorer scorer(q.data(), dims, (int32_t)metric, true, VectorEncoding::SQ8);
+      float got = scorer.score(std::string_view(buf.data(), bytes), 0);
+      if (metric == api::VectorMetric::L2) {
+        EXPECT_NEAR(dist, 1.0 / got - 1.0, 1e-5 * (1.0 + dist));
+      } else if (metric == api::VectorMetric::IP) {
+        EXPECT_NEAR(dot, got, 1e-5 * (1.0 + mag));
+      } else {
+        EXPECT_NEAR(dot / std::sqrt(xx), got, 1e-5 * (1.0 + mag / std::sqrt(xx)));
+      }
+      for (size_t shift = 1; shift < 16; shift += 5) {
+        std::vector<char> moved(bytes + 16);
+        std::memcpy(moved.data() + shift, buf.data(), bytes);
+        EXPECT_EQ(got, scorer.score(std::string_view(moved.data() + shift, bytes), 0));
+      }
+    }
+  }
 }
 
 // Each encoding is recorded per segment and reads back within its precision.

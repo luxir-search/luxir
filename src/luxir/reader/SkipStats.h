@@ -55,9 +55,9 @@ struct SkipStats {
   static inline int64_t l0HeaderSteps = 0;
   // Direct jumps to sampled L0 headers within an L1 group.
   static inline int64_t l0CheckpointJumps = 0;
-  // L1 group headers walked in skipToBlock. The level2 decision metric: if this
-  // dominates on long-list queries, a coarser third level pays off.
+  // Group bodies entered at their checkpoint prefix by skipToBlock.
   static inline int64_t l1GroupSteps = 0;
+  static inline int64_t groupTableConsults = 0;
   // DocsEnum::advance() and advance-or-begin probe invocations (leapfrog /
   // impact-skip driver calls).
   static inline int64_t advanceCalls = 0;
@@ -133,6 +133,13 @@ struct SkipStats {
   // checks are added once per window; pull checks count verifier calls.
   static inline int64_t minScoreBulkWindows = 0;
   static inline int64_t minScoreChecks = 0;
+  // Score-block bulk windows whose candidates came from an ARRAY filter, and
+  // windows the scorer led, probing a BITSET filter before scoring.
+  static inline int64_t scoreBlockArrayWindows = 0;
+  static inline int64_t scoreBlockProbeWindows = 0;
+  // Filtered term windows by lead.
+  static inline int64_t termArrayLeadWindows = 0;
+  static inline int64_t termPostingsLeadWindows = 0;
   static inline int64_t countBulkFillCalls = 0;
   static inline int64_t countBulkFillBlocks = 0;
   static inline int64_t countBulkFillDocs = 0;
@@ -337,6 +344,10 @@ struct SkipStats {
   static inline int64_t cacheFirstTopKRankingWeights = 0;
   static inline int64_t cacheFirstFieldSortWeightSkips = 0;
   static inline int64_t queryContextsCreated = 0;
+  static inline int64_t termSourceSelectionSweeps = 0;
+  static inline int64_t termReadProjections = 0;
+  static inline int64_t termReadBatches = 0;
+  static inline int64_t termReadRounds = 0;
   static inline int64_t cacheFirstQueryContextsOmitted = 0;
   static inline int64_t wholeTopKCountHits = 0;
   static inline int64_t wholeTopKCountBuilds = 0;
@@ -444,6 +455,7 @@ struct SkipStats {
     l0HeaderSteps = 0;
     l0CheckpointJumps = 0;
     l1GroupSteps = 0;
+    groupTableConsults = 0;
     advanceCalls = 0;
     posSeeks = 0;
     conjRangeEvals = 0;
@@ -501,6 +513,10 @@ struct SkipStats {
     mandOptBulkScalarFillFallbacks = 0;
     minScoreBulkWindows = 0;
     minScoreChecks = 0;
+    scoreBlockArrayWindows = 0;
+    scoreBlockProbeWindows = 0;
+    termArrayLeadWindows = 0;
+    termPostingsLeadWindows = 0;
     countBulkFillCalls = 0;
     countBulkFillBlocks = 0;
     countBulkFillDocs = 0;
@@ -666,6 +682,10 @@ struct SkipStats {
     cacheFirstTopKRankingWeights = 0;
     cacheFirstFieldSortWeightSkips = 0;
     queryContextsCreated = 0;
+    termSourceSelectionSweeps = 0;
+    termReadProjections = 0;
+    termReadBatches = 0;
+    termReadRounds = 0;
     cacheFirstQueryContextsOmitted = 0;
     wholeTopKCountHits = 0;
     wholeTopKCountBuilds = 0;

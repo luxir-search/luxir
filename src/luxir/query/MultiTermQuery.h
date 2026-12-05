@@ -348,7 +348,7 @@ public:
     }
 
     // Keep the `limit` accepted terms with the highest docFreq, returned in
-    // term order. Only postings states are retained; no postings are read.
+    // term order. Only postings states are retained; no postings are decoded.
     static void selectTopTerms(
         FilteredTermsEnum& fenum, size_t limit, std::pmr::vector<TopTerm>& heap) {
       size_t ord = 0;

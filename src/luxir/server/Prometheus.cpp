@@ -76,7 +76,7 @@ void service(Renderer& r, const api::ServiceStats& s) {
   r.histogram("luxir_search_execution_duration_seconds", "Search body execution, excluding scheduler waits and later streaming drains.",
               s.request_duration_bounds, s.search_execution);
   r.counter("luxir_search_resource_exhausted_total", "Searches rejected by resource limits, including the request memory breaker.", (double)s.search_resource_exhausted);
-  r.counter("luxir_search_warnings_total", "Searches completing with at least one declared degradation warning.", (double)s.search_warnings);
+  r.counter("luxir_search_warnings_total", "Searches that reported at least one warning.", (double)s.search_warnings);
   const auto& f = s.search_fanout;
   r.counter("luxir_search_fanout_parallel_searches_total",
             "Adaptive (max_parallel 0) searches that published at least one fan-out share.", (double)f.parallel_searches);
@@ -106,6 +106,18 @@ void service(Renderer& r, const api::ServiceStats& s) {
 void memory(Renderer& r, const api::MemoryStats& m) {
   r.gauge("luxir_search_request_memory_limit_bytes", "Per-request tracked search memory ceiling; zero disables rejection.", (double)m.search_request_limit_bytes);
   r.gauge("luxir_node_memory_budget_bytes", "Configured budget for managed memory; not an RSS ceiling. Zero means unlimited.", (double)m.node_budget_bytes);
+  if (m.range_cache) {
+    const auto& c = *m.range_cache;
+    r.gauge("luxir_range_cache_info", "Range cache protection mode and reason for its one-way switch.", 1,
+        PrometheusText::label("mode", c.mode) + "," + PrometheusText::label("switch_reason", c.switch_reason));
+    r.gauge("luxir_range_cache_draining", "Eviction is waiting for unrecorded requests.", c.draining);
+    r.gauge("luxir_range_cache_headroom_requests", "Unrecorded request roots still in flight.", (double)c.headroom_requests);
+    r.gauge("luxir_range_cache_headroom_reserve_bytes", "Effective gap that triggers the initial switch.", (double)c.headroom_reserve_bytes);
+    r.gauge("luxir_range_cache_drain_seconds", "Elapsed drain duration, final after the drain completes.", (double)c.drain_ns / 1e9);
+    r.counter("luxir_range_cache_drain_admission_failures_total", "Required asks refused while the headroom drain prevented reclaim.",
+        (double)c.drain_admission_failures);
+    r.gauge("luxir_range_cache_closed_grace_bytes", "Closed-file bytes awaiting headroom readers.", (double)c.closed_grace_bytes);
+  }
   const auto& ram = m.indexing_budget;
   r.gauge("luxir_index_ram_reserved_bytes", "Indexing RAM reservations, which may temporarily exceed the soft cap.", (double)ram.reserved_bytes);
   r.gauge("luxir_index_ram_budget_bytes", "Shared indexing RAM cap; zero means unlimited.", (double)ram.limit_bytes);
@@ -123,7 +135,7 @@ void memory(Renderer& r, const api::MemoryStats& m) {
                                     {"opened_entry", f.opened_entries, f.opened_entry_bytes},
                                     {"live_view", f.live_views, f.live_view_bytes}}) {
     auto labels = PrometheusText::label("part", part);
-    r.gauge("luxir_field_metadata_objects", "Cached field metadata objects.", (double)count, labels);
+    r.gauge("luxir_field_metadata_objects", "Cached field metadata objects. The live_view part counts child live-doc views and vector rank-liveness views, including those that borrow bitmap words.", (double)count, labels);
     r.gauge("luxir_field_metadata_bytes", "Cached field metadata payload bytes, excluding allocator overhead.", (double)bytes, labels);
   }
   r.gauge("luxir_allocator_stats_available", "Whether jemalloc statistics are available.", m.jemalloc.has_value());
@@ -201,6 +213,19 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_collection_storage_ram_bytes", "RAM storage bytes owned by the collection.", (double)c.storage_ram_bytes, labels);
     if (!ok) continue;
     const auto& index = c.shards[0].index;
+    if (index.freshness) {
+      const auto& f = *index.freshness;
+      r.gauge("luxir_storage_observation_known", "An authoritative snapshot observation succeeded.", f.observed, labels);
+      r.gauge("luxir_storage_observation_age_seconds", "Age of the last authoritative snapshot observation.", f.observation_age_ms / 1000.0, labels);
+      r.gauge("luxir_storage_refresh_lag_seconds", "Observation age beyond the configured poll interval.", f.refresh_lag_ms / 1000.0, labels);
+      r.gauge("luxir_storage_freshness_admissible", "Shared-store freshness permits new requests.", f.admissible, labels);
+      r.gauge("luxir_storage_refresh_poll_seconds", "Effective shared-store poll interval.", f.poll_interval_ms / 1000.0, labels);
+      r.gauge("luxir_storage_refresh_margin_seconds", "Effective shared-store admission margin.", f.admission_margin_ms / 1000.0, labels);
+      r.gauge("luxir_storage_retention_seconds", "Configured shared-store retention.", f.retention_ms / 1000.0, labels);
+      r.counter("luxir_storage_observations_total", "Successful authoritative snapshot observations.", (double)f.observations, labels);
+      r.counter("luxir_storage_refresh_failures_total", "Failed authoritative snapshot observations.", (double)f.refresh_failures, labels);
+      r.counter("luxir_storage_stale_admissions_total", "Requests rejected by shared-store freshness admission.", (double)f.rejected_admissions, labels);
+    }
     const auto& t = index.totals;
     constexpr std::string_view documents = "Documents in flushed index segments; excludes documents still in inverters.";
     r.gauge("luxir_index_documents", documents, (double)t.live_docs, labels + ",state=\"live\"");
@@ -210,7 +235,7 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_index_uncommitted_segments", "Flushed segments not in the last published snapshot.",
             t.segments > t.committed_segments ? (double)(t.segments - t.committed_segments) : 0, labels);
     r.gauge("luxir_index_committed_bytes", "Bytes in the current snapshot file descriptors; excludes in-flight and retained files.", (double)t.committed_bytes, labels);
-    if (t.bytes) r.gauge("luxir_index_directory_bytes", "Bytes in the index directory listing, including metadata and in-flight files.", (double)*t.bytes, labels);
+    if (t.bytes) r.gauge("luxir_index_directory_bytes", "Bytes in the index directory listing, including metadata and finished files not yet published.", (double)*t.bytes, labels);
     r.gauge("luxir_index_last_commit_timestamp_seconds", "Last published commit time since Unix epoch; age alone does not imply stale data.", index.commit_time / 1e6, labels);
     r.gauge("luxir_snapshot_pins", "Current snapshot pins.", (double)index.snapshot_pins, labels);
     r.gauge("luxir_snapshot_retained_bytes", "Retired bytes held only by snapshot pins.", (double)index.pin_retained_bytes, labels);

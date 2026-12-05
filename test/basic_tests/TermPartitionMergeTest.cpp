@@ -125,7 +125,7 @@ void buildSources(TestIndex& index, const std::shared_ptr<Schema>& schema,
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(
       index.snapshots, schema, budget);
-  index.iw->mergePolicy->setMergeFactor(1000);
+  index.iw->setMergeFactor(1000);
   if (partitioned) {
     index.iw->termPartitionMinBytes = 1;
     index.iw->termPartitionMinRangeBytes = 1;
@@ -146,7 +146,10 @@ void buildSources(TestIndex& index, const std::shared_ptr<Schema>& schema,
         std::string term = termName(termBase + doc * 8 + i);
         value += " " + term + " " + term;
       }
+      // Two docs per value, so the per-doc terms keep docs-stream postings
+      // instead of pulsing into the dictionary, and every range has docs.
       body.add(doc * 16, value);
+      body.add(doc * 16 + 1, value);
     }
     if ((segment & 1) == 0) index.deleteDoc(segment);
     index.flush();
@@ -162,7 +165,7 @@ void buildWideDictionarySources(TestIndex& index,
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(
       index.snapshots, schema);
-  index.iw->mergePolicy->setMergeFactor(1000);
+  index.iw->setMergeFactor(1000);
   TestField body(index, "body");
 
   std::string value;
@@ -320,19 +323,58 @@ void expectRouting(const CapturedTermRouting& captured, const DecodedFieldRecord
   EXPECT_EQ(captured.termCount, info.indexedTotals().numTerms);
 }
 
+// Compare seeks against sequential traversal of the merged run.
+void verifyGroupSeeks(TermsEnum& terms) {
+  auto advances = [&]<typename Cursor>() {
+    Cursor docs(terms);
+    Cursor oracle(terms);
+    std::unique_ptr<PosEnum> positions, expectedPositions;
+    if constexpr (Cursor::TIER == DocsEnumTier::POSITIONS) {
+      positions = std::make_unique<PosEnum>(docs);
+      expectedPositions = std::make_unique<PosEnum>(oracle);
+    }
+    int32_t step = 0;
+    for (int32_t target = 1; target < DocsEnumMeta::END;) {
+      int32_t want;
+      do { want = oracle.nextDoc(); } while (want < target);
+      ASSERT_EQ(want, docs.advance(target));
+      if (want == DocsEnumMeta::END) break;
+      if constexpr (Cursor::TIER != DocsEnumTier::DOCS) {
+        EXPECT_EQ(oracle.termFreq(), docs.termFreq());
+      }
+      if constexpr (Cursor::TIER == DocsEnumTier::POSITIONS) {
+        if (step % 3 != 0) {
+          positions->startPositions();
+          expectedPositions->startPositions();
+          int32_t count = step % 3 == 1 ? 1 : oracle.termFreq();
+          for (int32_t i = 0; i < count; i++) EXPECT_EQ(expectedPositions->nextPosition(), positions->nextPosition());
+        }
+      }
+      // Alternate far jumps, near seeks, and nextDoc with unfinished positions.
+      if (step % 3 == 0) {
+        EXPECT_EQ(oracle.nextDoc(), docs.nextDoc());
+      }
+      if (docs.docId() == DocsEnumMeta::END) break;
+      target = docs.docId() + (step++ % 3 == 0 ? 8 * 4096 + 11 : 1);
+    }
+  };
+  advances.template operator()<DocsOnlyEnum>();
+  advances.template operator()<DocsFreqEnum>();
+  advances.template operator()<DocsPosEnum>();
+}
+
 FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
                         int32_t& runCount, bool& hasMidFieldTail) {
-  std::array<std::shared_ptr<SegmentCore>, 2> readers = {
-      left.reader->segments()[0].segmentCoreShared(),
-      right.reader->segments()[0].segmentCoreShared()};
-  std::array<LiveDocs*, 2> liveDocs = {nullptr, nullptr};
+  std::array inputs{MergeInput{left.reader->segments()[0].segmentCoreShared()},
+                    MergeInput{right.reader->segments()[0].segmentCoreShared()}};
   RAMDir outputDir;
   PostingsWriter writer(outputDir, 900, 1, -1);
   IndexRamBudget budget;
   Schema schema;
   StoredDictionaryRegistry dictionaries;
   dictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(schema));
-  SegmentMerger merger(readers, liveDocs, writer, budget,
+  MergeReservations reserves(budget);
+  SegmentMerger merger(inputs, writer, reserves,
                        partitioned ? 1 : INT64_MAX, 1, 4, schema, dictionaries);
   CapturedTermRouting captured;
   merger.merge();
@@ -342,9 +384,9 @@ FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
   auto& outputReader = outputReaderCore.rootReader();
   VersionRuns::Cursor outputBirths(outputReader.core().versionRuns());
   int32_t base = 0;
-  for (const auto& core : readers) {
-    VersionRuns::Cursor inputBirths(core->versionRuns());
-    int32_t count = core->rootReader().maxDoc();
+  for (const auto& input : inputs) {
+    VersionRuns::Cursor inputBirths(input.core->versionRuns());
+    int32_t count = input.core->rootReader().maxDoc();
     for (int32_t doc = 0; doc < count; doc++) EXPECT_EQ(inputBirths.birth(doc), outputBirths.birth(base + doc));
     base += count;
   }
@@ -395,7 +437,7 @@ const DecodedFieldRecord& buildSparseRanges(TestIndex& index, const std::shared_
                                std::initializer_list<int32_t> survivingGroups) {
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(index.snapshots, schema);
-  index.iw->mergePolicy->setMergeFactor(1000);
+  index.iw->setMergeFactor(1000);
   index.iw->termPartitionMinBytes = 1;
   index.iw->termPartitionMinRangeBytes = 1;
   index.iw->termPartitionMaxRanges = 4;
@@ -445,14 +487,10 @@ TEST(TermPartitionMergeTest, RoundTripSeeksAndCascade) {
   auto runs = partitionedInfo.terms()->runs;
   ASSERT_EQ(4u, runs.size());
   EXPECT_FALSE(partitionedInfo.segFlags & FieldSegmentFlags::MAY_HAVE_FITTED);
-  for (size_t i = 0; i < runs.size(); ++i) {
-    auto& run = runs[i];
+  for (const auto& run : runs) {
     ASSERT_TRUE(run.docs && run.positions);
     EXPECT_EQ(0u, run.docs.location.filenum());
     EXPECT_EQ(0u, run.positions.location.filenum());
-    if (i > 0) {
-      EXPECT_LT(runs[i - 1].dictionaryStart, run.dictionaryStart);
-    }
   }
 
   FieldSnapshot oracle = snapshotField(serial.pool, serialSegment);
@@ -524,8 +562,11 @@ TEST(TermPartitionMergeTest, SerialFlushWithMoreThan64Runs) {
   std::string value;
   for (int32_t i = 0; i < count; ++i) {
     auto term = std::format("t{:04}", i);
-    value += term + " " + term + " ";
+    value += term + " ";
   }
+  // Only the first run has a stream slice. The remaining runs need just
+  // their counts and the packed stream masks in the catalog.
+  value += "t0000";
   body.add(0, value);
   index.flush();
   index.initReader();
@@ -533,11 +574,104 @@ TEST(TermPartitionMergeTest, SerialFlushWithMoreThan64Runs) {
   auto& segment = index.reader->segments()[0];
   const auto& info = readBodyInfo(segment);
   ASSERT_EQ(70u, info.terms()->runs.size());
+  EXPECT_TRUE(info.terms()->runs.front().positions);
+  EXPECT_FALSE(info.terms()->runs.back().positions);
   auto snapshot = snapshotField(index.pool, segment);
   ASSERT_EQ((size_t)count, snapshot.terms.size());
   verifySeeks(index.pool, segment.postingsReader(), info, snapshot);
   TermsEnum terms(index.pool, segment.postingsReader(), info);
   EXPECT_EQ(70u, terms.estimateTermBlocks(7).size());
+}
+
+// Interleaved source terms force block starts to be rebased across ranges.
+TEST(TermPartitionMergeTest, PartitionedMergeRebasesBlockOffsets) {
+  constexpr int32_t perSegment = 600;
+  auto build = [](TestIndex& index, bool partitioned) {
+    test::reserveIncarnation(index.dir);
+    index.iw = std::make_unique<IndexWriter>(index.snapshots, textSchema());
+    index.iw->setMergeFactor(1000);
+    if (partitioned) {
+      index.iw->termPartitionMinBytes = 1;
+      index.iw->termPartitionMinRangeBytes = 1;
+      index.iw->termPartitionMaxRanges = 4;
+    } else {
+      index.iw->termPartitionMinBytes = INT64_MAX;
+    }
+    TestField body(index, "body");
+    for (int32_t segment = 0; segment < 4; segment++) {
+      body.startIndexing();
+      // Even terms are in one doc (pulsed), odd terms in two.
+      std::string all, odd;
+      for (int32_t i = 0; i < perSegment; i++) {
+        auto term = std::format("t{:05}", i * 4 + segment);
+        all += term + " ";
+        if (i % 2) odd += term + " ";
+      }
+      body.add(0, all);
+      body.add(1, odd);
+      index.flush();
+    }
+    index.iw->mergeSegments();
+    index.initReader();
+    ASSERT_EQ(1u, index.reader->segments().size());
+  };
+  TestIndex serial;
+  TestIndex partitioned;
+  build(serial, false);
+  build(partitioned, true);
+  Segment& serialSegment = serial.reader->segments()[0];
+  Segment& partitionedSegment = partitioned.reader->segments()[0];
+  const auto& info = readBodyInfo(partitionedSegment);
+  EXPECT_GT(info.terms()->runs.size(), 1u);
+  EXPECT_GE(info.termBlockCount(), Postings::termBlockCount(4 * perSegment));
+  FieldSnapshot oracle = snapshotField(serial.pool, serialSegment);
+  FieldSnapshot actual = snapshotField(partitioned.pool, partitionedSegment);
+  ASSERT_EQ((size_t) 4 * perSegment, actual.terms.size());
+  EXPECT_EQ(oracle, actual);
+  verifySeeks(partitioned.pool, partitionedSegment.postingsReader(), info, actual);
+}
+
+TEST(TermPartitionMergeTest, GroupTablesSurviveSerialAndPartitionedRuns) {
+  auto saved = TextWriter::setRunSplitBytesForTests(0);
+  auto restore = scope_guard([&] { TextWriter::setRunSplitBytesForTests(saved); });
+  for (bool partitioned : {false, true}) {
+    TestIndex index;
+    test::reserveIncarnation(index.dir);
+    index.iw = std::make_unique<IndexWriter>(index.snapshots, textSchema());
+    index.iw->setMergeFactor(1000);
+    index.iw->termPartitionMinBytes = partitioned ? 1 : INT64_MAX;
+    index.iw->termPartitionMinRangeBytes = 1;
+    index.iw->termPartitionMaxRanges = 4;
+    TestField body(index, "body");
+    for (int32_t round = 0; round < 3; round++) {
+      for (int32_t segment = 0; segment < 2; segment++) {
+        body.startIndexing();
+        int32_t live = round == 0 ? 32 * 4096 : round == 1 ? 38 + segment : 25 + segment;
+        for (int32_t doc = 0; doc <= live; doc++) {
+          body.add(doc, std::format("a a t{:04} z z z", doc % 1000));
+        }
+        index.deleteDoc(live / 2);
+        index.flush();
+      }
+      index.iw->mergeSegments();
+      index.initReader();
+      ASSERT_EQ(1u, index.reader->segments().size());
+      auto& reader = index.reader->segments()[0].postingsReader();
+      const auto& info = *reader.fieldInfo("body");
+      ASSERT_GT(info.terms()->runs.size(), 1u);
+      TermsEnum terms(index.pool, reader, info);
+      for (auto term : {"a", "z"}) {
+        ASSERT_TRUE(terms.seek(term));
+        ASSERT_EQ(64 * 4096 + (round == 0 ? 0 : round == 1 ? 77 : 128), terms.docFreq());
+        if (term[0] == 'z') {
+          EXPECT_GE(terms.ord(), info.terms()->runs.back().firstTermOrd);
+        }
+        verifyGroupSeeks(terms);
+        DocsFreqEnum docs(terms);
+        EXPECT_EQ(round == 0 ? 64 : 65, docs.numImpactGroups());
+      }
+    }
+  }
 }
 
 // Planning may sample every stride-th block: a sample keeps that block's
@@ -592,8 +726,9 @@ TEST(TermPartitionMergeTest, RoutingExpansionValidatesTotals) {
   using namespace field_parts;
   // The first run ends in a partial block, and the second has a docs stream.
   const auto start = IndexFormat::HEADER.size();
-  const std::array runs{TermRun{0, 0, 0, {}, {}}, TermRun{33, 2, 5, {{1, start}, 1}, {}}};
-  Terms terms{{0, start}, 9, 4, 0, runs};
+  const std::array runs{TermRun{0, 0, {}, {}}, TermRun{33, 2, {{1, start}, 1}, {}}};
+  // Three four-bit offsets and fourteen trie bytes provide exactly the SVB slack.
+  Terms terms{{0, start}, 9, 14, 0, runs};
   MemPool pool;
   FieldRecordHeader header{.name = PackedTerm(pool, "f"), .type = FieldType::TEXT,
                            .flags = FieldType::INDEX_DOCS, .parts = {},
@@ -607,16 +742,28 @@ TEST(TermPartitionMergeTest, RoutingExpansionValidatesTotals) {
   out.close();
   std::vector<char> bytes(file.size());
   file.copyTo(bytes.data());
-  const std::array<uint64_t, 2> sizes{field_parts::termTrie(field_parts::termBlockOffsets(terms, 34), terms.trieBytes).end().offset(), start + 1};
+  const std::array<uint64_t, 2> sizes{start + terms.dictionaryBytes + 2 + terms.trieBytes, start + 1};
   auto record = FieldRecordCodec::decode(bytes, 1, sizes, -1);
   ASSERT_NE(nullptr, record->terms());
   EXPECT_EQ(terms, *record->terms());
 
-  // First run's count and length, dictionary location, then the second run's docs slice.
-  const std::array tail{char{33}, char{5}, char{0}, (char)start, char{1}, (char)start, char{1}};
+  // Reject impossible block lengths even when no physical file inventory is supplied.
+  for (uint64_t invalidBytes : {uint64_t{2}, uint64_t{3} * Postings::MAX_TERM_BLOCK_BYTES + 1}) {
+    fieldOnWrite.terms.dictionaryBytes = invalidBytes;
+    EXPECT_THROW(EncodedFieldRecord(fieldOnWrite, 1), std::logic_error);
+  }
+  fieldOnWrite.terms.dictionaryBytes = terms.dictionaryBytes;
+  fieldOnWrite.terms.trieBytes--;  // Only fifteen bytes left after the dictionary.
+  EXPECT_THROW(EncodedFieldRecord(fieldOnWrite, 1), std::logic_error);
+  fieldOnWrite.terms.trieBytes = terms.trieBytes;
+  fieldOnWrite.terms.trieRootOffset = terms.trieBytes - Postings::TERM_TRIE_PAD;
+  EXPECT_THROW(EncodedFieldRecord(fieldOnWrite, 1), std::logic_error);
+
+  // First run's count, dictionary location, then the second run's docs slice.
+  const std::array tail{char{33}, char{0}, (char)start, char{1}, (char)start, char{1}};
   ASSERT_TRUE(std::ranges::equal(std::span(bytes).last(tail.size()), tail));
   auto tailStart = bytes.size() - tail.size();
-  for (auto [offset, value] : {std::pair{0, 34}, {1, 9}, {6, 0}}) {
+  for (auto [offset, value] : {std::pair{0, 34}, {0, 0}, {5, 0}}) {
     auto corrupt = bytes;
     corrupt[tailStart + offset] = value;
     EXPECT_THROW(FieldRecordCodec::decode(corrupt, 1, sizes, -1), std::runtime_error);
@@ -673,46 +820,68 @@ TEST(TermPartitionMergeTest, EmptyRangesAreOmitted) {
   EXPECT_FALSE(emptyTerms.nextTerm());
 }
 
-TEST(TermPartitionMergeTest, TinyBudgetStillPartitions) {
-  auto schema = textSchema();
-  IndexRamBudget budget(64);
-  TestIndex index;
-  buildSources(index, schema, true, 0, &budget);
-  const auto& info = readBodyInfo(index.reader->segments()[0]);
-  ASSERT_TRUE(info.terms());
-  ASSERT_TRUE(info.flags & FieldType::INDEX_DOCS);
-  EXPECT_GT(info.indexedTotals().numTerms, 0);
-  EXPECT_GT(info.terms()->runs.size(), 1u);
+TEST(TermPartitionMergeTest, AdmittedFieldCompletesSeriallyOrWithOneRangeLane) {
+  for (bool partition : {false, true}) {
+    auto schema = textSchema();
+    IndexRamBudget budget;
+    TestIndex index;
+    int plans = 0;
+    Signal::listen("mergeFieldLane", [](void* name, void* borrowed, void*) -> void* {
+      if (((std::string*)name)->contains('#')) { EXPECT_NE(nullptr, borrowed); }
+      return nullptr;
+    });
+    std::atomic<int> ranges = 0, swaps = 0;
+    Signal::listen("termPartitionReservation", [&](void* serial, void* completion, void*) -> void* {
+      ++plans;
+      auto spare = *(int64_t*)completion - *(int64_t*)serial;
+      EXPECT_GT(spare, 0);
+      budget.setTotalBytes(budget.reservedBytes() + spare - (partition ? 0 : 1));
+      return nullptr;
+    });
+    Signal::listen("termRangeStreamsCheckedOut", [&](void*, void*, void*) -> void* {
+      ++ranges;
+      return nullptr;
+    });
+    Signal::listen("mergeSwap", [&](void*, void*, void*) -> void* { ++swaps; return nullptr; });
+    auto cleanup = scope_guard([] {
+      Signal::unlisten("mergeFieldLane");
+      Signal::unlisten("termPartitionReservation");
+      Signal::unlisten("termRangeStreamsCheckedOut");
+      Signal::unlisten("mergeSwap");
+    });
+    buildSources(index, schema, true, 0, &budget);
+    ASSERT_EQ(1u, index.reader->segments().size());
+    EXPECT_EQ(1, plans);
+    EXPECT_EQ(1, swaps);
+    EXPECT_EQ(partition ? 4 : 0, ranges);
+    const auto& field = readBodyInfo(index.reader->segments()[0]);
+    ASSERT_TRUE(field.terms());
+    EXPECT_EQ(partition ? 4u : 1u, field.terms()->runs.size());
+  }
 }
 
-// Every range and its term-block charge must be forced through a full budget.
-// Completed ranges keep their term blocks charged until stitch, and everything
-// is released by the time the merge returns.
-TEST(TermPartitionMergeTest, PartitionsUnderOccupiedBudget) {
+TEST(TermPartitionMergeTest, StitchesWideFittedTermsInsideTheReservation) {
   auto schema = textSchema();
   TestIndex sources;
   constexpr int32_t termCount = 18'000;
   buildWideDictionarySources(sources, schema, termCount);
 
-  std::vector<std::shared_ptr<SegmentCore>> readers;
-  std::vector<LiveDocs*> liveDocs;
+  std::vector<MergeInput> inputs;
   for (auto& segment : sources.reader->segments()) {
-    readers.push_back(segment.segmentCoreShared());
-    liveDocs.push_back(nullptr);
+    inputs.push_back({segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort});
     EXPECT_TRUE(segment.postingsReader().fieldInfo("body")->segFlags & FieldSegmentFlags::MAY_HAVE_FITTED);
   }
 
-  int64_t cap = 2 * MergeCostModel::LIGHT_BYTES;
+  int64_t cap = 128 * MergeCostModel::LIGHT_BYTES;
   IndexRamBudget budget(cap);
-  [[maybe_unused]] auto blocker = budget.forceAcquire(cap);
-  ASSERT_EQ(cap, budget.reservedBytes());
+
   RAMDir outputDir;
   PostingsWriter writer(outputDir, 901, 1, -1);
   StoredDictionaryRegistry dictionaries;
   dictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(*schema));
   std::atomic<int64_t> maxCharged = 0;
   Signal::listen("termRangeStreamsCheckedOut", [&](void*, void*, void*) -> void* {
-    int64_t charged = budget.reservedBytes() - cap;
+    int64_t charged = budget.reservedBytes();
     int64_t seen = maxCharged.load();
     while (charged > seen && !maxCharged.compare_exchange_weak(seen, charged)) {}
     return nullptr;
@@ -720,10 +889,15 @@ TEST(TermPartitionMergeTest, PartitionsUnderOccupiedBudget) {
   auto signalCleanup = luxir::scope_guard([]() {
     Signal::unlisten("termRangeStreamsCheckedOut");
   });
-  SegmentMerger merger(readers, liveDocs, writer, budget, 1, 1, 4, *schema, dictionaries);
-  merger.merge();
-  writer.finish();
-  EXPECT_EQ(cap, budget.reservedBytes());
+  {
+    MergeReservations reserves(budget);
+    SegmentMerger merger(inputs, writer, reserves, 1, 1, 4, *schema, dictionaries);
+    merger.merge();
+    writer.finish();
+    EXPECT_EQ(merger.outputReservation(), budget.reservedBytes());
+  }
+  EXPECT_EQ(0, budget.reservedBytes());
+  EXPECT_LE(maxCharged.load(), cap);
 
   SegmentCore outputReaderCore(outputDir, 901, 1);
   auto& outputReader = outputReaderCore.rootReader();

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/server/ReplicationSource.h"
 #include "luxir/server/CommitWaits.h"
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -53,6 +54,7 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/search/SearchEngine.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/store/OperationReadScope.h"
 #include "JsonRequest.h"
 #include "luxir/api/build.h"
 #include "luxir/api/RequestFlags.h"
@@ -60,6 +62,8 @@
 #include "JsonResponse.h"
 #include "NdjsonFramer.h"
 #include "ProtoUpdateMessage.h"
+#include "luxir/source/SourceJson.h"
+#include "NdjsonControl.h"
 #include "Stats.h"
 #include "luxir/util/thread.h"
 #include "luxir/util/Signal.h"
@@ -146,6 +150,9 @@ struct HttpUpdateState {
   std::pmr::monotonic_buffer_resource resource;
   std::string body;  // raw JSON until it is decoded on the index arena
   HttpUpdateReqProto proto;  // JSON readers copy update strings into resource
+  // Where each doc of proto.docs starts and ends in `body`, which is then kept
+  // until the update completes. Set only for a collection that stores its source.
+  std::vector<std::string_view> rawDocs;
 };
 
 struct HttpStreamWriterTarget {
@@ -158,6 +165,10 @@ struct HttpStreamControlRequest {
   std::pmr::monotonic_buffer_resource resource;
   HttpUpdateReqProto proto;  // JSON readers copy update strings into resource
   std::size_t sourceBytes = 0;
+  // An inline _update_ with docs for a collection that stores its source keeps
+  // the record and where each doc lies in it, so the docs are kept as submitted.
+  std::string rawRecord;
+  std::vector<std::string_view> rawDocs;
 };
 
 enum class HttpStreamControlKind {
@@ -223,9 +234,13 @@ struct HttpStreamBatchState {
   // longer touches the batch once it is submitted.  Decoded strings are copied
   // into the staging arena, so the raw bytes go as soon as decoding succeeds.
   // A malformed record fails the whole batch before any of it is indexed.
-  void decodeDocs() {
+  //
+  // With keepRaw (the collection stores its source) the raw records and the chunks
+  // they point into stay until releaseStaging(), and are returned so the update
+  // can keep each document as submitted.
+  std::span<const std::string_view> decodeDocs(bool keepRaw) {
     auto raw = staging->records.finish();
-    if (raw.empty()) return;
+    if (raw.empty()) return {};
     luxir::api::build::SpanBuilder<luxir::api::Map> docs(staging->resource);
     docs.reserve(raw.size());
     std::string err;
@@ -238,10 +253,12 @@ struct HttpStreamBatchState {
       }
     }
     proto.docs = docs.finish();
+    if (keepRaw) return raw;
     staging->chunks.clear();
+    return {};
   }
 
-  // Called once the docs are indexed; nothing reads them after that.
+  // Called once the docs are indexed; nothing reads them (or the raw records) after that.
   void releaseStaging() {
     proto.docs = {};
     staging.reset();
@@ -314,6 +331,10 @@ struct UpdateUrlParams {
   bool commit = false;
   std::string waitForReplicas;
   std::optional<uint64_t> waitForReplicasTimeoutMs;
+  // ?source_includes / ?source_excludes: the source paths kept for docs whose
+  // body or request sets neither.
+  std::vector<std::string> sourceIncludes;
+  std::vector<std::string> sourceExcludes;
 };
 
 struct HttpStreamUpdateState {
@@ -684,7 +705,7 @@ private:
   struct ReplicationTransfer {
     std::shared_ptr<Collection> collection;
     std::shared_ptr<InputFile> file;
-    HeldRange hold;
+    OperationReadScope reads; // Retained by every asynchronous write through completion or cancellation.
     CommitSnapshot::Bytes manifest;
     std::string rendered;
     std::stop_token cancellation;
@@ -848,13 +869,18 @@ private:
       assert(batch != nullptr);
       Signal::emit("httpBatchIndexing", (void*)(uintptr_t)ordinal_);
       try {
-        batch->decodeDocs();
+        bool keepRaw = schema && schema->source.enabled;
+        rawDocs = batch->decodeDocs(keepRaw);
+        // An inline _update_ has no records of its own; its docs' bytes, if kept,
+        // are on the control request.
+        if (rawDocs.empty() && keepRaw && batch->requestOwner) rawDocs = batch->requestOwner->rawDocs;
         ProtoUpdateMessage::handle(iw);
       } catch (...) {
         indexed(false);
         throw;
       }
       bool ok = result.ok();
+      rawDocs = {};
       if (ok) batch->releaseStaging();
       indexed(ok);
     }
@@ -1653,6 +1679,14 @@ private:
           return;
         }
         auto format = HttpSearchFormat::ENVELOPE;
+        docsSource_ = false;
+        if (const std::string* s = findParam(params, "source")) {
+          if (*s != "true" && *s != "false") {
+            respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, "source must be true or false"));
+            return;
+          }
+          docsSource_ = *s == "true";
+        }
         if (const std::string* f = findParam(params, "format")) {
           if (*f == "docs") {
             format = HttpSearchFormat::DOCS;
@@ -1675,6 +1709,10 @@ private:
           }
           handleExplain(req.body(), coll, overlay, *explain);
         } else {
+          if (docsSource_ && format != HttpSearchFormat::DOCS) {
+            respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, "source=true requires format=docs"));
+            return;
+          }
           handleSearch(req.body(), coll, format, overlay);
         }
         break;
@@ -1860,7 +1898,7 @@ private:
   // with nothing that would need an envelope to carry.  Multi-op requests are
   // fine - their runs are attributed by op-named _header_ markers.  Returns
   // an error message, or nullptr when the request qualifies.
-  static const char* validateDocsFormat(const HttpSearchReqProto& proto) {
+  static const char* validateDocsFormat(const HttpSearchReqProto& proto, bool sourceOnly = false) {
     if (proto.ops.size() == 0) {
       return "format=docs requires at least one op";
     }
@@ -1876,6 +1914,9 @@ private:
       const luxir::api::SearchOp& op = *opView;
       if (const auto* td = std::get_if<luxir::api::TopDocs>(&op.kind)) {
         if (!td->ops.empty()) return "format=docs does not support nested ops";
+        if (sourceOnly && std::ranges::none_of(td->fields, Postings::isSourceField)) {
+          return "source=true requires fields [\"_source_\"]";
+        }
         if (td->document_format == luxir::api::DocFormat::COLUMNS) {
           return "format=docs emits row documents; document_format COLUMNS conflicts";
         }
@@ -1883,6 +1924,7 @@ private:
           return "format=docs emits row documents; document_format ADAPTIVE conflicts";
         }
       } else if (const auto* f = std::get_if<luxir::api::Fusion>(&op.kind)) {
+        if (sourceOnly) return "source=true is not supported for fusion ops";
         if (!f->ops.empty()) return "format=docs does not support nested ops";
         for (const auto& [srcName, src] : f->sources) {
           if (!src.ops.empty()) return "format=docs does not support nested ops";
@@ -1899,6 +1941,8 @@ private:
     }
     return nullptr;
   }
+
+  bool docsSource_ = false;  // ?source=true of the request being routed
 
   void handleSearch(const std::string& body, const std::string& coll, HttpSearchFormat format,
                     const SearchUrlOverlay& overlay) {
@@ -1920,7 +1964,7 @@ private:
     }
     bool docsMultiOp = false;
     if (format == HttpSearchFormat::DOCS) {
-      if (const char* err = validateDocsFormat(requestState->proto)) {
+      if (const char* err = validateDocsFormat(requestState->proto, docsSource_)) {
         releaseArena(arena);
         respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, err));
         return;
@@ -1938,7 +1982,9 @@ private:
       sreq->waitCancellation = waitCancellation;
     }
     sreq->format = format;
+    sreq->requireSource = docsSource_;
     sreq->docsState.multiOp = docsMultiOp;
+    sreq->docsState.sourceOnly = docsSource_;
     sreq->docsState.requestId = sreq->proto.request_id;
     // Pin the io_context: shutdown drains until this query finishes, and the
     // context survives the request's teardown on the task-arena thread.
@@ -1958,13 +2004,11 @@ private:
   // as an NDJSON batch's decode does: a large JSON body (vectors especially)
   // must not occupy the connection's I/O shard, which serves every other
   // connection assigned to it, nor a search worker.
-  static void prepareBufferedUpdate(HttpUpdateState& state, std::string_view coll,
-                                    const UpdateUrlParams& url) {
+  static void prepareBufferedUpdate(HttpUpdateState& state, std::string_view coll, const UpdateUrlParams& url) {
     std::string err;
     if (!luxir::api::read_json(state.proto, state.body, state.resource, &err)) {
       throw RequestError(err.empty() ? "malformed update request" : err, "invalid_json");
     }
-    std::string{}.swap(state.body); // Decoded request strings live in state.resource.
     setCollectionTarget(state.proto.collection, coll, state.resource);
     // Same unit rule as streaming groups: a body that sets either field-map knob
     // owns the pair; otherwise the URL-param default applies.
@@ -1973,6 +2017,7 @@ private:
       copyFieldMap(state.proto, url.fieldMap, state.resource);
       state.proto.drop_unmapped = url.dropUnmapped;
     }
+    applyUrlSourceFilter(state.proto, url, state.resource);
     // ?commit=true is a publication guarantee, as at NDJSON EOF: the request
     // commits before responding.  The body's other commit options survive.
     if (url.commit) {
@@ -1992,7 +2037,21 @@ private:
     BufferedUpdate(std::shared_ptr<HttpSession> session, std::shared_ptr<HttpUpdateState> state, std::shared_ptr<ShardPin> pin,
                    std::chrono::steady_clock::time_point startTime)
         : ProtoUpdateMessage(&state->proto), session(std::move(session)), state(std::move(state)), pin(std::move(pin)),
-          startTime(startTime) {}
+          startTime(startTime) {
+    }
+
+    void captureRawDocs(bool keepSource) {
+      // Decoded values live in the arena. Keep the body only when we have
+      // one original JSON span for every decoded document.
+      if (keepSource && !state->proto.docs.empty() &&
+          source::findUpdateDocSpans(state->body, state->rawDocs) && state->rawDocs.size() == state->proto.docs.size()) {
+        rawDocs = state->rawDocs;
+      } else {
+        state->rawDocs.clear();
+        std::string{}.swap(state->body);
+      }
+    }
+
     void done(IndexWriter&) override {
       auto completed = takeCompletion(session->node_);
       auto target = session;
@@ -2031,6 +2090,7 @@ private:
       auto collection = self->node_.getOrCreateCollection(LuxirNode::target(tenant, admission->req->collection));
       admission->target = collection->getId();
       auto iw = collection->getShard()->requireIndexWriter();
+      admission->captureRawDocs(iw->getSchema()->source.enabled);
       msg = admission.release();
       if (!iw->submitUpdate(msg)) throw std::runtime_error("update was not admitted");
     } catch (...) {
@@ -2495,7 +2555,11 @@ private:
       return;
     }
     size_t length = std::min((size_t)256 * 1024, transfer->end - transfer->offset);
-    if (transfer->file) transfer->file->prefetch(transfer->offset, 4 * length);
+    if (transfer->file && ReadAdvice::isDirect(*transfer->file)) {
+      auto part = ReadPart::wholeFile(*transfer->file, PartKind::CONTROL);
+      auto ahead = std::min((uint64_t)4 * length, part.whole().extent().length() - transfer->offset);
+      ReadAdvice::direct(part.subrange(transfer->offset, ahead));
+    }
     startReplicationWrite(*transfer);
     stream_.async_write_some(net::buffer(transfer->data.data() + transfer->offset, length),
         [self = shared_from_this(), transfer](beast::error_code ec, size_t bytes) {
@@ -2594,8 +2658,9 @@ private:
             transfer->pinned = true;
             transfer->file = snapshots.openFile(id, name, &transfer->cancellation);
           }
-          transfer->hold = transfer->file->acquire({0, transfer->file->size()});
-          transfer->data = std::string_view(transfer->hold.bytes());
+          Signal::emit("replicationFileOpening", &transfer->file);
+          transfer->data = std::string_view(transfer->reads.scope.pin(
+              ReadPart::wholeFile(*transfer->file, PartKind::CONTROL).whole()));
           Signal::emit(identity ? "replicationFileOpenedByIdentity" : "replicationFileOpened", &transfer->file);
         }
         transfer->end = transfer->data.size();
@@ -2725,6 +2790,7 @@ private:
               newSchema->schema->toProto(&response.schema.emplace(), arena);
               response.commit = api::build::arenaStr(arena, newSchema->id.token());
               response.replicas = replicas;
+              response.warnings = newSchema->schema->responseWarnings(arena);
               std::string out;
               if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize schema response");
               return out;
@@ -2812,6 +2878,45 @@ private:
     return true;
   }
 
+  // Parses repeatable, comma-separated ?source_includes / ?source_excludes params.
+  static bool parseSourceFilterParams(const std::vector<UrlParam>& params, UpdateUrlParams& out,
+                                      std::string& err) {
+    for (const auto& p : params) {
+      auto* target = p.key == "source_includes" ? &out.sourceIncludes
+                   : p.key == "source_excludes" ? &out.sourceExcludes : nullptr;
+      if (!target) continue;
+      std::string_view rest = p.value;
+      for (;;) {
+        auto comma = rest.find(',');
+        std::string_view pattern = rest.substr(0, comma);
+        if (pattern.empty()) {
+          err = p.key + " must not hold an empty pattern";
+          return false;
+        }
+        target->emplace_back(pattern);
+        if (comma == std::string_view::npos) break;
+        rest = rest.substr(comma + 1);
+      }
+    }
+    if (!out.sourceIncludes.empty() && !out.sourceExcludes.empty()) {
+      err = "source_includes and source_excludes are mutually exclusive";
+      return false;
+    }
+    return true;
+  }
+
+  // The URL's source paths apply to a request that sets neither list itself.
+  static void applyUrlSourceFilter(luxir::api::UpdateRequest& proto, const UpdateUrlParams& url,
+                                   std::pmr::memory_resource& resource) {
+    if (!proto.source_includes.empty() || !proto.source_excludes.empty()) return;
+    auto copy = [&](std::span<const std::string_view>& target, const std::vector<std::string>& patterns) {
+      auto* a = luxir::api::build::allocArray(target, patterns.size(), resource);
+      for (std::size_t i = 0; i < patterns.size(); i++) a[i] = luxir::api::build::arenaStr(resource, patterns[i]);
+    };
+    copy(proto.source_includes, url.sourceIncludes);
+    copy(proto.source_excludes, url.sourceExcludes);
+  }
+
   static bool parseCommitParam(const std::vector<UrlParam>& params, bool& out,
                                std::string& err) {
     if (const std::string* value = findParam(params, "commit")) {
@@ -2840,6 +2945,7 @@ private:
     if (!out.waitForReplicas.empty() && !findParam(params, "commit")) { err = "wait_for_replicas requires commit=true"; return false; }
     return parseCommitParam(params, out.commit, err) &&
            parseFieldMapParams(params, out.fieldMap, err) &&
+           parseSourceFilterParams(params, out, err) &&
            parseBoolParam(params, "drop_unmapped", out.dropUnmapped, err);
   }
 
@@ -2862,7 +2968,8 @@ private:
       if (name == "request_id" || name == "commit") continue;
       if (name == "collection" || name == "allow_dups" || name == "all_or_none" ||
           name == "return_ids" || name == "docs" || name == "delete_ids" ||
-          name == "field_map" || name == "drop_unmapped") {
+          name == "field_map" || name == "drop_unmapped" || name == "source_includes" ||
+          name == "source_excludes") {
         err = "_end_ control cannot carry submit-time field '" + std::string(name) + "'";
         return false;
       }
@@ -2878,7 +2985,7 @@ private:
       if (name == "collection" || name == "allow_dups" || name == "all_or_none" ||
           name == "return_ids" || name == "request_id" || name == "commit" ||
           name == "docs" || name == "delete_ids" || name == "field_map" ||
-          name == "drop_unmapped") {
+          name == "drop_unmapped" || name == "source_includes" || name == "source_excludes") {
         continue;
       }
       err = "unsupported _update_ control field '" + std::string(name) + "'";
@@ -2908,15 +3015,6 @@ private:
     return true;
   }
 
-  // The "_name_" meta/control key namespace, shared by extractStreamControl and
-  // the inline-decoding sniff (mayBeStreamControl).
-  static bool isControlKeyShape(std::string_view key) {
-    return key.size() >= 2 && key.front() == '_' && key.back() == '_';
-  }
-  static bool isReservedControlKey(std::string_view key) {
-    return key == "_header_" || key == "_update_" || key == "_end_";
-  }
-
   // A control record is `{}` or a JSON object whose sole field is "_update_" or
   // "_end_".  Sole-underscore-field records with OBJECT payloads are reserved
   // as the meta/control namespace: "_header_" (emitted by format=docs query
@@ -2928,18 +3026,17 @@ private:
   // codec so the streaming path accepts the same fields as buffered /update.
   static bool extractStreamControl(const luxir::api::Map& map, HttpStreamControl& control,
                                    bool& isControl, std::size_t recordBytes, std::string& err) {
-    isControl = false;
-    if (map.fields.empty()) {
-      isControl = true;
+    auto type = classifyStreamControl(map);
+    isControl = type != NdjsonControl::DOCUMENT;
+    if (!isControl) return true;
+    if (type == NdjsonControl::EMPTY) {
       control.kind = HttpStreamControlKind::Close;
       control.request = std::make_shared<HttpStreamControlRequest>();
       control.request->sourceBytes = recordBytes;
       return true;
     }
-    if (map.fields.size() != 1) return true;
     const auto& entry = *map.fields.begin();
-    if (entry.first == "_header_") {
-      isControl = true;
+    if (type == NdjsonControl::HEADER) {
       control.kind = HttpStreamControlKind::Noop;
       if (std::get_if<luxir::api::Map>(&(*entry.second).kind) == nullptr) {
         err = "_header_ control value must be an object";
@@ -2947,17 +3044,12 @@ private:
       }
       return true;
     }
-    if (!isReservedControlKey(entry.first)) {
-      if (isControlKeyShape(entry.first) && std::get_if<luxir::api::Map>(&(*entry.second).kind) != nullptr) {
-        err = "unknown control record '" + std::string(entry.first) + "'";
-        return false;
-      }
-      return true;
+    if (type == NdjsonControl::UNKNOWN) {
+      err = "unknown control record '" + std::string(entry.first) + "'";
+      return false;
     }
 
-    isControl = true;
-    control.kind = entry.first == "_update_" ? HttpStreamControlKind::Open
-                                             : HttpStreamControlKind::Close;
+    control.kind = type == NdjsonControl::UPDATE ? HttpStreamControlKind::Open : HttpStreamControlKind::Close;
     const luxir::api::Val& wrapper = *entry.second;
     const auto* payload = std::get_if<luxir::api::Map>(&wrapper.kind);
     if (payload == nullptr) {
@@ -3370,6 +3462,11 @@ private:
     state->batch->proto.allow_dups = state->group.allowDups();
     state->batch->proto.all_or_none = state->group.allOrNone();
     applyStreamBatchFieldMap(*state, *state->batch);
+    if (state->group.request) {  // views into the group's arena, kept alive by requestOwner
+      state->batch->proto.source_includes = state->group.request->proto.source_includes;
+      state->batch->proto.source_excludes = state->group.request->proto.source_excludes;
+    }
+    applyUrlSourceFilter(state->batch->proto, state->url, state->batch->resource);
     state->batch->proto.request_id =
         luxir::api::build::arenaStr(state->batch->resource, state->group.requestId);
     // Once the folded prefix reaches the retention cap, later slices can skip
@@ -3386,6 +3483,23 @@ private:
 
     state->batchReady = true;
     return submitPreparedStreamBatch(barrierSubmission);
+  }
+
+  // An inline _update_ carrying docs keeps their bytes when the collection they
+  // go to stores its source, as the buffered path does for a docs array.
+  void captureInlineDocs(std::string_view record, HttpStreamControl& control) {
+    if (control.kind != HttpStreamControlKind::Open || !control.request || control.request->proto.docs.empty()) return;
+    auto state = streamUpdate_;
+    std::string_view collection = control.request->proto.collection;
+    if (collection.empty()) collection = state->defaultCollectionName;
+    if (!node_.keepsSource(LuxirNode::target(state->tenant, collection))) return;
+    auto& request = *control.request;
+    request.rawRecord.assign(record);
+    if (!source::findUpdateDocSpans(request.rawRecord, request.rawDocs, "_update_") ||
+        request.rawDocs.size() != request.proto.docs.size()) {
+      request.rawDocs.clear();
+      std::string{}.swap(request.rawRecord);
+    }
   }
 
   bool submitInlineStreamRequest(const std::shared_ptr<HttpStreamControlRequest>& request) {
@@ -3409,6 +3523,7 @@ private:
     state->batch->proto.allow_dups = state->group.allowDups();
     state->batch->proto.all_or_none = state->group.allOrNone();
     applyStreamBatchFieldMap(*state, *state->batch);
+    applyUrlSourceFilter(state->batch->proto, state->url, state->batch->resource);
     state->batch->proto.return_ids =
         state->group.returnIds() && state->interval.ids.size() < HttpStreamUpdateState::kMaxRetainedIds;
     if (state->batch->proto.collection.empty()) {
@@ -3550,33 +3665,6 @@ private:
     return false;
   }
 
-  // extractStreamControl acts only on `{}` or a sole "_name_" key that is
-  // reserved or carries an object.  So a record that opens as an object whose
-  // first key is not "_name_"-shaped, or is an unreserved "_name_" with a
-  // non-object value, is a document and can skip inline decoding.  Anything
-  // else - including an escaped first key, an empty object, a non-object or
-  // garbage - is decoded inline, which also keeps the immediate error for
-  // input that is not an object at all.
-  static bool mayBeStreamControl(std::string_view record) {
-    auto skipSpace = [record](std::size_t i) {
-      while (i < record.size() && (record[i] == ' ' || record[i] == '\t' || record[i] == '\n' || record[i] == '\r')) i++;
-      return i;
-    };
-    std::size_t i = skipSpace(0);
-    if (i == record.size() || record[i] != '{') return true;
-    i = skipSpace(i + 1);
-    if (i == record.size() || record[i] != '"') return true;
-    std::size_t end = record.find_first_of("\"\\", i + 1);
-    if (end == std::string_view::npos || record[end] == '\\') return true;
-    std::string_view key = record.substr(i + 1, end - i - 1);
-    if (!isControlKeyShape(key)) return false;
-    if (isReservedControlKey(key)) return true;
-    i = skipSpace(end + 1);
-    if (i == record.size() || record[i] != ':') return true;
-    i = skipSpace(i + 1);
-    return i == record.size() || record[i] == '{';
-  }
-
   bool processStreamRecord(std::string_view record) {
     auto state = streamUpdate_;
     assert(state != nullptr);
@@ -3627,7 +3715,10 @@ private:
         }
         return true;
       }
-      if (isControl) return beginStreamControlBarrier(std::move(control));
+      if (isControl) {
+        captureInlineDocs(record, control);
+        return beginStreamControlBarrier(std::move(control));
+      }
     }
     startImplicitStreamGroup();
     state->batch->addRecord(record, state->framer.chunk());
@@ -4249,7 +4340,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
       // Document bodies are a pure function of the batch: render them OUTSIDE
       // any lock (this is the expensive part).  Only run framing depends on
       // cross-emitter interleaving.
-      auto runs = renderDocRuns(response.proto, jsonOptions);
+      auto runs = renderDocRuns(response.proto, docsState.sourceOnly, jsonOptions);
 
       // Multi-op requests have one emitter per op replying concurrently: the
       // framing decisions and the queue posts must agree on order, so both

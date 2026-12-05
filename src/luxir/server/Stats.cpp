@@ -9,6 +9,7 @@
 #include "luxir/util/log.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 
 #include <cassert>
 #include <chrono>
@@ -50,6 +51,19 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
   memory.storage_ram.used_bytes = node.storageBytes();
   auto storageMemory = node.collections().storage().memory();
   memory.storage_ram.limit_bytes = storageMemory ? storageMemory->limitBytes() : 0;
+  if (auto* cache = node.collections().storage().find<CacheDirFactory>()) {
+    auto stats = cache->stats();
+    auto& out = memory.range_cache.emplace();
+    out.mode = stats.headroom ? "headroom" : "recording";
+    out.draining = stats.draining;
+    out.headroom_requests = stats.headroomRequests;
+    out.headroom_reserve_bytes = stats.headroomReserveBytes;
+    out.switch_time_ns = stats.switchTimeNs;
+    out.switch_reason = cache::switchName(stats.switchReason);
+    out.drain_ns = stats.drainNs;
+    out.drain_admission_failures = stats.drainAdmissionFailures;
+    out.closed_grace_bytes = stats.closedGraceBytes;
+  }
   auto& fields = memory.field_metadata;
   // Keep the exported API names for the field-cache page-pointer arrays.
   fields.directories = fieldMetadataMemory.pagePointerArrays.load(std::memory_order_relaxed);
@@ -296,6 +310,7 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     out.live_docs = in.liveDocs;
     out.deleted_docs = in.maxDoc - in.liveDocs;
     out.schema_gen = in.schemaGen;
+    out.index_sort = api::build::arenaStr(resource, in.indexSort);
     out.committed = in.committed;
     if constexpr (requires { in.merging; }) {
       out.merging = in.merging;
@@ -392,6 +407,13 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
         shardStats.index.pin_retained_bytes = pins.retainedBytes;
         shardStats.index.pin_idle_drops = pins.idleDrops;
         shardStats.index.pin_budget_drops = pins.budgetDrops;
+        auto freshness = shard->getReaderManager().freshnessStats();
+        if (freshness.policy.enabled()) {
+          shardStats.index.freshness = api::SnapshotFreshnessStats{
+              (uint64_t)freshness.policy.poll.count(), (uint64_t)freshness.policy.margin.count(),
+              (uint64_t)freshness.policy.retention.count(), freshness.observed, freshness.admissible,
+              freshness.ageMs, freshness.lagMs, freshness.observations, freshness.failures, freshness.rejections};
+        }
         auto& indexTotals = shardStats.index.totals;
         if (auto snapshot = shard->getReaderManager().snapshot()) {
           for (const auto& file : snapshot->files) indexTotals.committed_bytes += file.size;

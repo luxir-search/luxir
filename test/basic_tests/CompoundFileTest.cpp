@@ -30,6 +30,8 @@ class CompoundFileTest : public ::testing::Test {
 protected:
   std::string path = "/tmp/luxir-compound-XXXXXX";
 
+  std::filesystem::path tempDirectory() const { return std::filesystem::path(path) / "node/tmp"; }
+
   void SetUp() override { ASSERT_NE(nullptr, ::mkdtemp(path.data())); }
 
   void TearDown() override {
@@ -70,8 +72,8 @@ TEST_F(CompoundFileTest, SmallAndEmptyCheckoutsUseFileZero) {
     EXPECT_EQ(0u, location.filenum());
     EXPECT_EQ(0u, location.offset() % MAX_ALIGN);
   }
-  EXPECT_EQ("first", std::string_view(core.slice(first).data(), first.bytes));
-  EXPECT_EQ("second", std::string_view(core.slice(second).data(), second.bytes));
+  EXPECT_EQ("first", std::string_view(core.slice(first, PartKind::CONTROL).data(), first.bytes));
+  EXPECT_EQ("second", std::string_view(core.slice(second, PartKind::CONTROL).data(), second.bytes));
 }
 
 TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
@@ -79,7 +81,7 @@ TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
   IndexRamBudget budget;
   auto staged = budget.forceAcquire(0);
   PostingsWriter writer(dir, 1, 1, 1);
-  writer.setStagedRamAccounting([&](int64_t delta) { staged.adjustSize(delta); });
+  writer.setOutputAccounting([&](int64_t delta, bool) { staged.adjustSize(delta); return true; });
   auto out = writer.getOutputStream();
   std::string payload(PostingsWriter::RAM_SPILL_BYTES - 1, 'x');
   out->writeBytes(payload);
@@ -91,8 +93,9 @@ TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
   EXPECT_EQ(target, out->getFile());
   EXPECT_EQ(payload.size(), out.pos());
   EXPECT_EQ(0, budget.reservedBytes());
-  auto spillName = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
-  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / (spillName + ".tmp")));
+  auto temp = std::filesystem::directory_iterator(tempDirectory());
+  ASSERT_NE(temp, std::filesystem::directory_iterator());
+  EXPECT_GT(temp->file_size(), 0u);
   out->unsafeWrite("yz", 2);
   auto spill = writer.finishStream(std::move(out));
 
@@ -109,11 +112,43 @@ TEST_F(CompoundFileTest, ReservationCrossingCapacitySpills) {
   ASSERT_TRUE(writer.finish(&files));
   ASSERT_EQ(2u, files.size());
   SegmentCore core(dir, 1, 1);
-  auto bytes = core.slice(spill);
+  auto bytes = core.slice(spill, PartKind::CONTROL);
   std::string_view contents(bytes.data(), bytes.size());
   EXPECT_EQ(payload, contents.substr(0, payload.size()));
   EXPECT_EQ("yz", contents.substr(payload.size()));
   EXPECT_EQ(spill.end().offset() + SVB_OVERREAD_PAD, core.getFile(spill.location.filenum())->size());
+}
+
+TEST_F(CompoundFileTest, TermIndexChargedUntilEndField) {
+  FSDirectory dir(path);
+  IndexRamBudget budget;
+  auto staged = budget.forceAcquire(0);
+  int64_t peak = 0;
+  PostingsWriter postings(dir, 1, 1, 1);
+  postings.setOutputAccounting([&](int64_t delta, bool) {
+    staged.adjustSize(delta);
+    peak = std::max(peak, staged.size());
+    return true;
+  });
+  TextWriter writer(postings);
+  writer.startField(SpaceOrdinal::ROOT, postings.copyTerm("body"), FieldType::INDEX_DOCS);
+  constexpr int count = 100'000;
+  char buffer[129] = {};
+  PackedTerm term(buffer, sizeof(buffer) - 1);
+  for (int i = 0; i < count; ++i) {
+    // The long suffix spills the dictionary before halfway. Pulsed docs leave
+    // only the term index in the staged budget for the rest of the write.
+    if (i == count / 2) peak = staged.size();
+    auto prefix = std::to_string(count + i);
+    std::memcpy(term.data(), prefix.data(), prefix.size());
+    writer.startTerm(term);
+    writer.addDoc(0, 1);
+    writer.endTerm(term);
+  }
+  auto written = writer.endField();
+  ASSERT_GT(written.terms.dictionaryBytes, 2 * PostingsWriter::RAM_SPILL_BYTES);
+  EXPECT_GE(peak, (int64_t)(written.terms.trieBytes + Postings::termBlockCount(count) * sizeof(uint64_t)));
+  EXPECT_EQ(0, staged.size());
 }
 
 TEST_F(CompoundFileTest, FinishedSpillsAreReused) {
@@ -140,8 +175,8 @@ TEST_F(CompoundFileTest, FinishedSpillsAreReused) {
   ASSERT_TRUE(writer.finish(&files));
   EXPECT_EQ(2u, files.size());
   SegmentCore core(dir, 1, 1);
-  EXPECT_EQ('x', core.slice(first).front());
-  EXPECT_EQ(payload, std::string_view(core.slice(second).data(), second.bytes));
+  EXPECT_EQ('x', core.slice(first, PartKind::CONTROL).front());
+  EXPECT_EQ(payload, std::string_view(core.slice(second, PartKind::CONTROL).data(), second.bytes));
 }
 
 TEST_F(CompoundFileTest, BusySpillsGetNewFilesAndShortestFinishedFileIsReused) {
@@ -169,7 +204,7 @@ TEST_F(CompoundFileTest, StagedBudgetReleasedOnFinishAndAbandon) {
   IndexRamBudget budget;
   auto staged = budget.forceAcquire(0);
   PostingsWriter writer(dir, 1, 1, 1);
-  writer.setStagedRamAccounting([&](int64_t delta) { staged.adjustSize(delta); });
+  writer.setOutputAccounting([&](int64_t delta, bool) { staged.adjustSize(delta); return true; });
   {
     auto abandoned = writer.getOutputStream();
     abandoned->writeBytes("discard");
@@ -190,18 +225,79 @@ TEST_F(CompoundFileTest, StagedBudgetReleasedOnFinishAndAbandon) {
 TEST_F(CompoundFileTest, AbandoningSpillLeavesSegmentUnfinishable) {
   FSDirectory dir(path);
   PostingsWriter writer(dir, 1, 1, 1);
-  auto spillName = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
-  auto tmp = std::filesystem::path(path) / (spillName + ".tmp");
+  std::filesystem::path temp;
   uint64_t flushedSize;
   {
     auto out = writer.getOutputStream();
     out->writeBytes(std::string(PostingsWriter::RAM_SPILL_BYTES + 1, 'x'));
     ASSERT_GT(out->buffered(), 0u);
-    flushedSize = std::filesystem::file_size(tmp);
+    auto entry = std::filesystem::directory_iterator(tempDirectory());
+    ASSERT_NE(entry, std::filesystem::directory_iterator());
+    temp = entry->path();
+    flushedSize = entry->file_size();
   }
-  EXPECT_EQ(flushedSize, std::filesystem::file_size(tmp));
+  EXPECT_GT(flushedSize, 0u);
+  EXPECT_EQ(flushedSize, std::filesystem::file_size(temp));
   test::writeUnversionedRuns(writer);
   EXPECT_THROW(writer.finish(), std::logic_error);
+}
+
+TEST_F(CompoundFileTest, RefusedStagingGrowthStreamsALargeAppend) {
+  FSDirectory dir(path);
+  PostingsWriter writer(dir, 1, 1, 1);
+  int64_t used = 0, peak = 0;
+  writer.setOutputAccounting([&](int64_t delta, bool) {
+    if (used + delta > 4096) return false;
+    used += delta;
+    peak = std::max(used, peak);
+    return true;
+  }, 4096);
+  RAMFile source("payload");
+  OutputStream fill(&source);
+  std::string bytes(500000, 'p');
+  fill.writeBytes(bytes);
+  fill.flush(true);
+  auto output = writer.getOutputStream();
+  output->writeBytes("head");
+  output->appendFile(source);
+  auto part = writer.finishStream(std::move(output));
+  EXPECT_EQ(0, used);
+  EXPECT_LE(peak, 4096);
+  EXPECT_NE(0u, part.location.filenum());
+  test::writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  SegmentCore core(dir, 1, 1);
+  EXPECT_EQ("head" + bytes, std::string_view(core.slice(part, PartKind::CONTROL).data(), part.bytes));
+}
+
+TEST_F(CompoundFileTest, ActiveChunkDirectoriesCountTowardFlush) {
+  FSDirectory dir(path);
+  Inverter inverter(dir, 1, 1, Schema::createDefaultSchema());
+  auto initial = inverter.memSize();
+  {
+    StoredChunkFormat format;
+    format.maxDocsPerChunk = 1;
+    std::array<std::unique_ptr<StoredFieldsWriter>, 4> resources;
+    size_t minimum = 0;
+    for (auto& resource : resources) {
+      resource = std::make_unique<StoredFieldsWriter>(inverter.getPostingsWriter(), format);
+      resource->addValue(0, "body", "first");
+      resource->addValue(1, "body", "second");
+      minimum += 4 * NumColumnFormat::BLOCK_SIZE * sizeof(int64_t);
+      EXPECT_GE(inverter.memSize() - initial, minimum);
+    }
+    for (auto& resource : resources) {
+      // Force both columns past their first header block with the others open.
+      for (int doc = 2; doc < 4100; ++doc) resource->addValue(doc, "body", "next");
+    }
+    auto beforeFinish = inverter.memSize();
+    for (auto& resource : resources) {
+      ASSERT_TRUE(resource->finish(4100));
+      EXPECT_LT(inverter.memSize(), beforeFinish);
+      beforeFinish = inverter.memSize();
+    }
+  }
+  EXPECT_EQ(initial, inverter.memSize());
 }
 
 TEST_F(CompoundFileTest, InverterStagingCountsTowardFlushAndDraining) {
@@ -241,7 +337,6 @@ TEST_F(CompoundFileTest, FailedSegmentFileCreationAbortsAndCleansUp) {
     auto postingsSegId = postings.segId;
     auto epoch = postings.creatorEpoch;
     auto key = Postings::segmentKey(postingsSegId, epoch);
-    auto spillName = Postings::getIndexFileName(key, 1);
     auto failedName = Postings::getIndexFileName(key, failedFile);
     std::string payload(PostingsWriter::RAM_SPILL_BYTES + 1, 'x');
     if (failedFile == 0) {
@@ -249,7 +344,7 @@ TEST_F(CompoundFileTest, FailedSegmentFileCreationAbortsAndCleansUp) {
       auto first = postings.getOutputStream();
       first->writeBytes(payload);
       ASSERT_EQ(1u, postings.finishStream(std::move(first)).location.filenum());
-      ASSERT_TRUE(std::filesystem::exists(std::filesystem::path(path) / (spillName + ".tmp")));
+      ASSERT_FALSE(std::filesystem::is_empty(tempDirectory()));
     }
     inverter.startDoc();
     inverter.getIndexHandler("tag").index(inverter, std::string_view(payload));
@@ -269,6 +364,7 @@ TEST_F(CompoundFileTest, FailedSegmentFileCreationAbortsAndCleansUp) {
     }
     writer.updateGraph->wait_for_all();
     EXPECT_EQ(0, budget.reservedBytes());
+    EXPECT_TRUE(std::filesystem::is_empty(tempDirectory()));
     for (const auto& entry : std::filesystem::directory_iterator(path)) {
       EXPECT_FALSE(entry.path().filename().string().starts_with(Postings::getIndexFileNamePrefix(postingsSegId, epoch)));
     }
@@ -286,7 +382,7 @@ TEST_F(CompoundFileTest, MergeWithDeletesOmitsDensePresenceBitmap) {
   constexpr int32_t missing = numDocs / 2;
   auto words = screaming::FixedBitSet::allocate(numDocs + 1, true);
   screaming::FixedBitSet(words.get(), numDocs + 1).clear(missing);
-  LiveDocs liveDocs(std::move(words), numDocs + 1, numDocs, liveDocsMemory.sparseRoots);
+  auto liveDocs = std::make_shared<LiveDocs>(std::move(words), numDocs + 1, numDocs, liveDocsMemory.sparseRoots);
   std::array<size_t, 2> sizes;
 
   for (bool sparse : {false, true}) {
@@ -300,14 +396,14 @@ TEST_F(CompoundFileTest, MergeWithDeletesOmitsDensePresenceBitmap) {
       inverter.finishDoc();
     }
     ASSERT_TRUE(inverter.flush());
-    std::array cores{std::make_shared<SegmentCore>(sources, segment, 1)};
-    LiveDocs* live[] = {sparse ? &liveDocs : nullptr};
-    const auto* source = cores[0]->rootReader().fieldInfo("score");
+    std::array inputs{MergeInput{std::make_shared<SegmentCore>(sources, segment, 1), sparse ? liveDocs : nullptr}};
+    const auto* source = inputs[0].core->rootReader().fieldInfo("score");
     ASSERT_NE(nullptr, source);
     EXPECT_EQ(sparse, source->docsBitmap().has_value());
 
     PostingsWriter writer(output, segment, 1);
-    SegmentMerger merger(cores, live, writer, budget, INT64_MAX, 1, 4, *schema, dictionaries);
+    MergeReservations reserves(budget);
+    SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, *schema, dictionaries);
     merger.merge();
     std::vector<FileDescriptor> files;
     ASSERT_TRUE(writer.finish(nullptr, &files));

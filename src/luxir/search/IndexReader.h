@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <atomic>
 #include <cassert>
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,6 +21,8 @@
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/reader/RankLiveBitmap.h"
+#include "luxir/reader/SourceReader.h"
+#include "luxir/schema/IndexSort.h"
 #include "luxir/util/screaming.h"
 #include "luxir/util/Once.h"
 #include "luxir/util/SharedLazyCell.h"
@@ -31,6 +35,7 @@ namespace luxir {
 class FieldType;
 class FilterCache;
 class OrdMap;
+class ReadRound;
 class Schema;
 struct CommitSnapshot;
 
@@ -38,7 +43,7 @@ struct CommitSnapshot;
 class LiveDocs {
 private:
   std::shared_ptr<InputFile> deleteFile;
-  HeldRange deleteHold;
+  ResourceReadScope reads = ResourceReadScope(ReadRole::PERSISTENT);
   std::unique_ptr<uint64_t[]> ownedWords;
   BitDocSet docSet;
   // Charged with heapBytes() while this LiveDocs owns its bitmap; null when mapped.
@@ -49,31 +54,31 @@ private:
 public:
   LiveDocs() : docSet(FixedBitSet(nullptr, 0)) {}
 
-  LiveDocs(uint64_t* bits, int32_t maxDocCount, std::shared_ptr<InputFile> file,
-           HeldRange hold, int32_t numLive)
-      : deleteFile(std::move(file)), deleteHold(std::move(hold)),
-        docSet(FixedBitSet(bits, maxDocCount), numLive) {}
+  LiveDocs(std::shared_ptr<InputFile> file, uint64_t bitmapOffset, int32_t maxDoc, int32_t numLive);
 
   // A heap bitmap, charged to `counter` until destroyed: a child view derived from
   // root deletes, or a root generation expanded from a SPARSE live docs file.
   LiveDocs(std::unique_ptr<uint64_t[]> words, int32_t maxDoc, int32_t numLive, LiveDocsMemory::Counter& counter);
   ~LiveDocs();
 
-  // Decodes the live docs file `name` of `segment`, `size` bytes long. Bytes
-  // that fail validation, or a live count other than `numLive` when it is not
-  // negative, throw SegmentCorruptError.
+  // Decodes the live docs file `name` of `segment`, `size` bytes long. Invalid
+  // bytes or a live count other than `numLive` throw SegmentCorruptError.
   static std::shared_ptr<LiveDocs> decode(std::shared_ptr<InputFile> file, uint64_t size, std::string_view name,
-                                          std::string_view segment, int32_t maxDoc, int32_t numLive);
-  // Opens and decodes generation `liveGen` at once, for the writer. Null when
-  // the file is missing and missingFileOK is set.
+                                          std::string_view segment, int32_t maxDoc, int32_t numLive,
+                                          const std::function<void(size_t)>& reserve = {});
+  // Opens and decodes generation `liveGen` at once, for the writer. `size`
+  // and `numLive` are what the writer recorded for the generation. Null
+  // when the file is missing and missingFileOK is set.
   static std::shared_ptr<LiveDocs> create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
-                                          uint64_t liveEpoch, int32_t maxDoc, bool missingFileOK = true,
-                                          bool expectSynced = false);
+                                          uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
+                                          bool missingFileOK = true, bool expectSynced = false,
+                                          const std::function<void(size_t)>& reserve = {});
 
   // Field names identify immutable physical columns across ANN overlay replacements.
   // Callers must retain this LiveDocs and alias its shared_ptr to the returned
   // record. The record must never own this LiveDocs, which would form a cycle.
   // Holding the lock during build prevents concurrent first callers folding twice.
+  // Each view is charged to liveDocsMemory.views once built, until this LiveDocs dies.
   template <typename Build>
   const RankLiveBitmap& rankLiveBitmap(std::string_view field, Build&& build) const {
     std::lock_guard lock(rankLiveMutex);
@@ -82,7 +87,14 @@ public:
     }
     auto made = std::make_unique<const RankLiveBitmap>(build());
     rankLiveViews.emplace_back(field, std::move(made));
-    return *rankLiveViews.back().second;
+    const auto& [name, view] = rankLiveViews.back();
+    liveDocsMemory.views.add(rankLiveBytes(name, *view));
+    return *view;
+  }
+
+  static size_t rankLiveBytes(const std::string& name, const RankLiveBitmap& view) {
+    return sizeof(RankLiveBitmap) + name.capacity()
+        + (view.backing ? sizeof(std::vector<uint8_t>) + view.backing->capacity() : 0);
   }
 
   // Get the underlying FixedBitSet for direct access
@@ -95,7 +107,8 @@ public:
     return docSet;
   }
 
-  // Bytes this LiveDocs holds on the heap; 0 for a mapped DENSE file.
+  // Bytes of the bitmap this LiveDocs owns on the heap; 0 for a mapped DENSE
+  // file. Rank views are charged separately, as live views.
   size_t heapBytes() const {
     return ownedWords ? sizeof(*this) + FixedBitSet::sizeInWords(size()) * sizeof(uint64_t) : 0;
   }
@@ -114,11 +127,18 @@ public:
 };
 
 // A root live-docs generation. The file is opened with the snapshot, which
-// keeps its bytes readable; the bitmap is decoded on first use. The live count
+// keeps its identity until first decode; cold reads remain retention-bounded. The live count
 // is the manifest's, so counting needs no read. A decode that fails publishes
 // nothing, so the next use retries it.
 class SegmentLive {
+  friend class IndexReader;
+
+  static constexpr uint64_t MAX_ADVICE_FILE_BYTES = 64 << 10; // Whole-file limit, including the header.
+  static constexpr size_t MAX_ADVICE_FILES = 256; // Maximum files per physical snapshot.
+  static constexpr uint64_t MAX_ADVICE_BYTES = 1 << 20; // Sum of recorded file sizes per physical snapshot.
+
   std::shared_ptr<InputFile> file;
+  const std::weak_ptr<InputFile> adviceFile; // Keeps the opened identity available without retaining sparse files after decode.
   std::string name;
   std::string segment;
   uint64_t fileSize;
@@ -126,21 +146,26 @@ class SegmentLive {
   int32_t liveCount;
   SharedLazyCell<LiveDocs> value;
 
+  uint64_t adviceBytes() const noexcept;
+  void advise(ReadRound& round) const;
+
 public:
   SegmentLive(std::shared_ptr<InputFile> file, std::string name, std::string segment, uint64_t fileSize,
-              int32_t maxDoc, int32_t liveCount)
-      : file(std::move(file)), name(std::move(name)), segment(std::move(segment)), fileSize(fileSize),
-        maxDoc(maxDoc), liveCount(liveCount) {}
+              int32_t maxDoc, int32_t liveCount);
   // A bitmap already decoded or built in memory.
   explicit SegmentLive(std::shared_ptr<LiveDocs> decoded)
       : fileSize(0), maxDoc(decoded->size()), liveCount(decoded->numLive()) {
     value.getOrCreate([&] { return std::move(decoded); });
   }
 
+  // Validates the manifest's live count and splits the segment's inventory.
+  // Returns the live descriptor, or nullopt for a generation without deletes.
+  static std::optional<FileDescriptor> splitFiles(const api::SegmentInfo& segment,
+                                                  std::vector<FileDescriptor>& baseFiles);
+
   // Opens the file of generation `liveGen`, whose manifest records `size`
-  // bytes (zero when unknown) and `numLive` live rows; a file of another size
-  // is corrupt. Null when the file is missing and missingFileOK is set, so
-  // the caller can reload the manifest.
+  // bytes and `numLive` live rows. A size mismatch is corruption. Null when
+  // the file is missing and missingFileOK is set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentLive> open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
                                            bool missingFileOK, bool expectSynced);
@@ -155,11 +180,10 @@ public:
   }
 };
 
-// A segment overlay of known kind. Its files are opened with the snapshot,
-// which keeps their bytes readable; its reader is opened on first use, under
-// the kind's OverlayPolicy. A kind opens from these files and never from the
-// directory, so no kind reads before its first use or after its files are
-// retired. A failed open publishes nothing, so the next use retries it,
+// A segment overlay of known kind. Its files retain the snapshot's identities;
+// cold reads remain retention-bounded. Its reader opens on first use under
+// the kind's OverlayPolicy, from these files rather than the directory.
+// A failed open publishes nothing, so the next use retries it,
 // except that an advisory overlay with invalid bytes stays absent.
 class SegmentOverlay {
   AuxInfo info;
@@ -216,17 +240,20 @@ public:
     const std::shared_ptr<SegmentLive> sharedLiveDocs;
     const std::shared_ptr<ChildLiveDocs> childLiveDocs;
     const std::vector<std::shared_ptr<SegmentOverlay>> sharedOverlays;
+    const std::shared_ptr<SourceReader> sharedSource;
   public:
     friend class IndexReader;
 
     struct SegmentInfo {
       uint64_t seg_id;          // Unique identifier for the segment
       uint64_t live_gen;        // What deletes version to use for the segment (0 if no deletes)
+      uint64_t source_gen = 0;  // Generation of the segment's source map (0 if its docs keep no source)
       uint64_t min_version;     // Minimum update version in this segment
       uint64_t max_version;     // Maximum update version in this segment
       uint64_t commit_time;     // first time this segment was committed as part of the index
       int32_t  max_doc;         // Number of documents in this segment, deleted ones included
       int32_t  live_docs;       // Number of live documents in this segment
+      IndexSortPtr sort{};      // the index sort its documents are in; null for none
     };
 
     const SegmentInfo segInfo;    // metadata read from the index info file about the segment
@@ -236,15 +263,24 @@ public:
     Segment(std::shared_ptr<SegmentCore>&& segmentCore, std::shared_ptr<SegmentLive>&& liveDocs,
               std::vector<std::shared_ptr<SegmentOverlay>>&& overlays,
               SegmentInfo segInfo, int64_t base, int ord, PostingsReader* spaceReader,
-              std::shared_ptr<ChildLiveDocs> childLiveDocs = {})
+              std::shared_ptr<ChildLiveDocs> childLiveDocs = {},
+              std::shared_ptr<SourceReader> source = {})
             :  sharedSegmentCore(std::move(segmentCore)), spaceReader(spaceReader),
                 rowCount(spaceReader ? spaceReader->maxDoc() : 0),
                 liveCount(liveDocs ? liveDocs->numLive() : rowCount),
                 sharedLiveDocs(std::move(liveDocs)),
                 childLiveDocs(std::move(childLiveDocs)),
-                sharedOverlays(std::move(overlays)),
+                sharedOverlays(std::move(overlays)), sharedSource(std::move(source)),
                 segInfo(segInfo), base(base), ord(ord) {
       assert(!sharedLiveDocs || sharedLiveDocs->size() == rowCount);
+    }
+
+    // The segment's stored documents, or null if none of its docs keep a source.
+    SourceReader* source() const noexcept {
+      return sharedSource.get();
+    }
+    std::shared_ptr<SourceReader> sourceShared() const noexcept {
+      return sharedSource;
     }
 
     PostingsReader& postingsReader() const noexcept {
@@ -481,10 +517,13 @@ private:
       Segment::SegmentInfo info;
       int32_t ord;
       std::shared_ptr<ChildLives> childLives;
+      std::shared_ptr<SourceReader> source;
     };
     std::vector<Bundle> bundles;
     std::vector<std::shared_ptr<AuxReader>> auxReadersList;
     uint64_t coreGeneration = 0;
+    std::atomic<uint8_t> readFlags = 0; // Only LIVE_ADVICE_PENDING can change after publication.
+    std::vector<int32_t> liveAdviceOrds; // Eligible root ordinals in view order.
     // Commit time of the publication that produced this physical state. A
     // later publication that reuses the core (a schema-only one) keeps it.
     uint64_t commitTime = 0;
@@ -501,9 +540,10 @@ private:
     struct SegmentFiles {
       uint64_t segId;
       CatalogRange catalog;
+      IndexSortPtr sort;
       int32_t maxDoc;
       std::vector<FileDescriptor> files;
-      std::vector<FileDescriptor> liveDocs;
+      std::optional<FileDescriptor> liveDocs;
       std::vector<std::vector<FileDescriptor>> overlays;
       bool operator==(const SegmentFiles&) const = default;
     };
@@ -631,6 +671,13 @@ public:
   uint64_t coreGen() const noexcept {
     return snapshot->core->coreGeneration;
   }
+  enum ReadFlags : uint8_t { BASE = 1, LIVE_ADVICE_PENDING = 2, SOURCE = 4 };
+  uint8_t readFlags() const noexcept {
+    return snapshot->core->readFlags.load(std::memory_order_relaxed);
+  }
+  bool hasCachedBaseImages() const noexcept { return readFlags() & BASE; }
+  bool hasSources() const noexcept { return path().empty() && (readFlags() & SOURCE); }
+  void adviseSmallLiveDocs() const noexcept;
 
   // Validate this schema's type against the field's persisted segment types
   // on access. Unused fields never prevent opening or using a reader.

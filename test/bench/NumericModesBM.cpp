@@ -3,6 +3,7 @@
 
 // Selected and forced arms share the planner and COUNT_WINDOWS execution.
 // Ingest rows rebuild one field/mode at a time.
+#include "test/TestReadScope.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -141,7 +142,7 @@ struct NumericIndex {
     if (date) field.unit = api::FieldDef::DateUnit::MS;
     schema.set(helper->collection());
     auto writer = helper->getIndexWriter();
-    writer->mergePolicy->setMergeFactor(1000);
+    writer->setMergeFactor(1000);
     writer->snapshots.readers.filterCache = std::make_shared<FilterCache>(
         FilterCacheConfig{.maxBytes = 0});
   }
@@ -255,6 +256,7 @@ int64_t run(NumericIndex& index, Predicate bounds, int lead, std::optional<Arm> 
 
 void queryBench(benchmark::State& state, FieldSpec spec, int perMille,
                 int lead, int mode, std::optional<Arm> arm) {
+  luxir::test::TestReadScope reads;
   auto& index = indexFor(spec, mode);
   auto bounds = predicateFor(index.data, spec.date, perMille);
   int64_t expected = expectedCount(index.data, bounds, lead);
@@ -289,6 +291,7 @@ void queryBench(benchmark::State& state, FieldSpec spec, int perMille,
 }
 
 void ingestBench(benchmark::State& state, FieldSpec spec, int mode) {
+  luxir::test::TestReadScope reads;
   const auto& data = corpus(spec); // Generation and node/schema setup are untimed.
   double seconds = 0;
   uint64_t bytes = 0;

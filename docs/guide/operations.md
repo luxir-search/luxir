@@ -85,7 +85,7 @@ collection deletion or replacement as well. A coherent filesystem snapshot can
 provide the frozen source; otherwise use `luxir pull`, which pins snapshots.
 Plain recursive copying of a running writer provides none of those protections.
 
-Readers ignore publication lock files, unfinished data files (`*.tmp`) and
+Readers ignore publication lock files, node-private temps and
 unrelated names, even if a raw copy included them. These are
 not dependencies and may be omitted. Corruption markers are portable diagnostic
 metadata and should be preserved. A new writer over the copied namespace claims
@@ -98,18 +98,118 @@ restore should start a new lineage.
 `--store.backend` names the storage backend: `ram`, `fs` and `shared_fs` are built in, and a
 plugin build may add more (an unknown name fails startup with the list of
 registered ones). `--store.layer NAME` (repeatable, innermost first) wraps the
-backend in layers a plugin provides, such as a cache.
+backend in layers. The range `cache` layer is built in; plugins can add others.
 `--store.option COMPONENT.KEY=VALUE` (repeatable) passes settings to the named
-backend or layer; the plugin documents its keys. Unknown keys and components
-that are not configured fail startup. The built-in backends take no component options.
+backend or layer. Unknown keys and components that are not configured fail
+startup. The built-in backends take no component options.
 
 ```bash
-./luxir --store.backend=s3 --store.option s3.bucket=search-data --store.layer=cache --store.option cache.bytes=10G
+./luxir --store.backend=shared_fs --store.data-dir=/srv/luxir/shared --node.id=search-a \
+  --store.layer=cache --store.option cache.bytes=10G
 ```
 
 Luxir's own `--store.checked-dir.sync` and `--read-only` wrappers always sit
 outside the layers. The effective stack is logged at startup as
-`storage: ...`. See [plugins](../dev/plugins.md#storage-backends-and-layers).
+`storage: ...`. Storage plugin authors implement `Directory::openSource` and
+positional `ReadSource` operations; the image and scope layer supplies reader
+views and pinning. See [reading files in a storage plugin](../dev/plugins.md#reading-files).
+
+### Opt-in range cache
+
+`--store.layer=cache --store.option cache.bytes=10G` enables one node-wide
+range cache over the backend's positional sources. `cache.bytes` is required,
+positive, and accepts bytes or binary size suffixes (`MiB`, `G`, etc.). Without
+the layer, `shared_fs` and `fs` keep mmap reads and `ram` keeps direct reads.
+There is no automatic cache selection. The layer cannot be repeated.
+
+FS sources use a bounded pool of blocking preads on the opened file descriptor;
+RAM sources retain and copy from their immutable allocation. Readers pin cached
+bytes until their request, operation or persistent resource releases them.
+Concurrent reads share fills and resident chunks.
+
+`--store.option cache.headroom=true` is the default. Until pressure requires
+reclamation, request reads check residency without recording or charging pins.
+Operations and persistent resources still record their pins. A request chooses
+its mode on its first cached use of each engine and keeps that choice. When
+pressure switches the cache to recording, newer requests record normally; no
+resident data is evicted until all older headroom requests finish. The switch
+is one-way for the engine's lifetime. `cache.headroom=false` always records.
+
+`--store.option cache.headroom-reserve-bytes=0` selects a gap of one eighth of
+`cache.bytes`. A positive byte size overrides that gap and must be below the
+cap. Switching starts at the larger of this gap and the background reclaim
+reserve. This gap stays available to fills during the drain; it is not an
+additional reservation or an allowance to exceed the cap. Long requests can
+delay the drain, and a cold ask that cannot fit during it fails immediately.
+A smaller tenant or node allocation cap can trigger switching before the
+cache's own threshold. Closed files also wait for existing headroom readers,
+without making every new request delay their eventual teardown. File identity,
+including its incarnation and immutable version, prevents a replacement name from reusing old
+bytes. This is a memory cache, not a local disk cache or a write buffer.
+
+The cap includes data, per-file state and engine bookkeeping. Incarnation file
+allocations are charged once through incarnation, tenant and node accounts; shared
+engine bookkeeping belongs to the node. Over RAM, the existing storage account
+also contains the original RAM files and enforces `--store.ram-limit-mb` when
+set. Opening a source does not copy or charge the original file again. On FS,
+`memory.storage_ram` now reports cache allocations, and collection
+`storage_ram_bytes` includes its file data and metadata. This cap is separate
+from indexing RAM and request heap budgets; size their sum for the node.
+
+Leave room outside `cache.bytes` for page tables, allocator overhead, the
+buffered filesystem page cache and other node work. Many readers still pin
+whole parts, and persistent readers retain catalogs, dictionaries and overlays.
+Choose a cap large enough for those owners plus simultaneous requests and fill
+bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot. A whole part
+larger than available capacity fails rather than bypassing the cache.
+
+`--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
+union of retained physical chunks, including readable slack. The default is
+`0` (unlimited). It applies to recording requests only; a headroom request is
+not charged retroactively when the cache switches. It is separate from the
+request heap breaker, and bytes shared
+by several requests count toward each request's entitlement but only once in
+physical storage accounting. Profiles report `pinned_bytes` and
+`pinned_peak_bytes` separately from heap memory. Operation and persistent scopes
+are not subject to this request ceiling. A profile's `pin_protection` is `none`,
+`headroom`, `recorded` or `mixed` across the engines it used. Pin bytes mean
+charged eviction entitlement, not bytes accessed: a headroom-only request
+reports zero current and peak pin bytes while physical cache memory remains
+charged to storage.
+
+Node stats expose `memory.range_cache`: `mode`, `draining`,
+`headroom_requests`, `headroom_reserve_bytes` (the effective switch gap),
+`switch_time_ns` (steady-clock timestamp, not Unix time), `switch_reason`
+(`none`, `reserve`, `required_admission`, `explicit_reclaim`), `drain_ns`
+(elapsed during a drain, final afterwards), `drain_admission_failures` and
+`closed_grace_bytes`. Counts are independently sampled. Drain failures and
+long drain durations indicate that the gap or available memory is too small
+for the requests in flight. Prometheus exports these as `luxir_range_cache_*`
+series, with drain duration in seconds; the steady-clock switch timestamp is
+JSON-only. Mode and switch reason are labels on `luxir_range_cache_info`.
+
+Ordinary `openFile`/`readAll` reads, including immutable control files, use the
+cache. Atomic publication reads (`STATE` and catalog observations through
+`readPublished`) and streaming checksum verification use the source directly;
+verification's later mapped image uses the cache over the same verified handle.
+Writes, publication, sync and deletion keep the backend's behavior. The core
+read-only and checked wrappers remain outside the configured layers.
+
+- `RESOURCE_EXHAUSTED` / `cache_memory_limit`: required work could not fit after
+  bounded reclaim, or a storage allocation account refused it. Diagnostics name
+  needed, budget, charged, loading and observed pinned bytes. Advisory work that
+  cannot fit is dropped. During the headroom drain the message explicitly says
+  `headroom drain`, no reclaim scan is reported, and `drain_admission_failures`
+  increments. Required work never waits for capacity it might itself retain.
+- `RESOURCE_EXHAUSTED` / `request_pin_limit_exceeded`: the request's optional
+  pin ceiling was exceeded, independently of its heap limit.
+- `UNAVAILABLE` / `storage_read_expired`: an already opened source lost missing
+  bytes, for example NFS `ESTALE`. The error includes immutable file identity and
+  the original error. Retry the request after freshness catches up; the failed
+  request never substitutes a newer snapshot. This is distinct from replication's
+  `NOT_FOUND` / `snapshot_expired`.
+
+### Retention and freshness
 
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older
@@ -119,6 +219,28 @@ on other nodes must refresh more often than this window. The same window covers
 retired incarnation trees on delete or replacement; their catalog timestamps
 survive restart. Allow a margin for clock skew between nodes for these wall-time
 deadlines. Follower pins keep their existing limits.
+
+Shared stores poll catalog selection and the selected `STATE` on the control
+executor. `--store.refresh-poll-ms` defaults to `min(1000, retention/4)`;
+`--store.refresh-margin-ms` defaults to `retention/2`. Values must satisfy
+`0 < poll < margin < retention`; shared storage cannot disable retention.
+Use the same retention setting on all nodes sharing a store; readers do not
+negotiate the writer's retention window.
+A successful unchanged observation renews freshness. Observations are dated
+from their start, including time spent opening a reader; commits published
+during that open are followed on a later poll. Requests older than the
+admission margin are refused with `UNAVAILABLE` / `storage_refresh_stale` until
+a poll succeeds. Existing requests keep their bound snapshot. A missing source
+file during a read remains `UNAVAILABLE` / `storage_read_expired`, including its
+file identity; this is separate from replication pin expiry.
+
+Index stats expose effective values and observation age under `freshness`.
+`refresh_lag_ms` is observation age beyond the poll interval, not commit age;
+an idle index can remain fresh indefinitely. Prometheus exposes the matching
+`luxir_storage_*` gauges and observation, failure and rejection counters.
+Local `ram` and `fs` stores have no polling or freshness policy. Shared-store
+read-only nodes follow new commits and catalog selections; writers still need
+explicit assignment and attach for a new collection.
 
 ## Shared filesystem
 
@@ -130,7 +252,7 @@ and a distinct, stable node id on each node:
 ```
 
 Each node writes only its assigned collections and owns `node/<id>/` for private
-state and publication temps. `write.lock`, `tmp`, `replication.json` and
+state and write temps. `write.lock`, `tmp`, `replication.json` and
 `.luxir-publish.lock` are reserved node ids. The backend refuses followers and
 private roots containing `replication.json`. It excludes `fs` writers on the same
 root and refuses a second writer with the same node id. Run one `shared_fs` node
@@ -139,7 +261,8 @@ per process: NFS locks are process-scoped.
 NFS requires NFSv4 with working server-side locks: no `nolock` or
 `local_lock=flock|all`. A node stalled past its NFSv4 lease between compare and
 rename can lose its lock and overwrite a newer STATE. Files stay intact, but
-acknowledged commits can drop out of STATE. Reads use mmap; set retention X
+acknowledged commits can drop out of STATE. Reads use mmap by default; the
+opt-in cache layer uses positional reads. Set retention X
 larger than any query, with a margin for reader refreshes and clock skew.
 Deletion and replacement keep retired incarnation trees for the same window.
 
@@ -185,7 +308,10 @@ Placement code moves a writer between nodes sharing one store with
 `target.attachCollection(id)`. Detach writes a final commit, closes the writer,
 and changes the catalog assignment. It does not delete the collection or change
 its incarnation. Uncommitted concurrent updates may be lost. A failed final
-commit is reported after the handoff, so the target can still attach.
+commit is reported after the handoff, so the target can still attach. A writer
+that had already failed (its collection answers "unavailable") skips the final
+commit and detaches successfully, dropping its unpublished updates unless an
+unresolved STATE swap publishes them before the target claims the writer.
 
 The source then answers "served by <target>"; the target serves the collection
 after attach succeeds. Followers keep their copies, and the source keeps its
@@ -339,9 +465,10 @@ By default startup does not hash data files (see
 
 Once the new tip is durable, obsolete manifests and unreferenced data become
 eligible for removal after their retention window and any follower pins expire.
-Writer startup holds older manifests and their files for a full retention window
-and sweeps unreferenced index files from fenced, older epochs; it leaves files of
-newer epochs alone.
+The first sweep after startup (a writer's at open, a follower's after its first
+advance) holds older manifests and their files for one full retention window;
+later sweeps do not extend it. Writer startup sweeps unreferenced index files
+from fenced, older epochs; it leaves files of newer epochs alone.
 Exclusive startup adopts the catalog and cleans up abandoned trees. Shared
 startup cleans up only this node's entries and logs uncataloged trees.
 Once retention is due, removal durably deletes `STATE` first, fencing existing
@@ -356,15 +483,30 @@ Replication pin counters are described in the
 a fixed 60 s idle deadline per socket write, reset as writes complete. Ordinary
 HTTP responses have no write deadline.
 
-Publication temps live in the node-private `tmp/` directory. A writable factory
-empties only that directory after taking its admission locks; read-only opens
-leave it alone. Publication lock files are reserved and hidden from listings.
-Unfinished `*.tmp` data files are ignored by readers.
+Publication and data-file temps live in the node-private `tmp/` directory. A
+write that fails removes its own temp. A writable factory empties only that
+directory after taking its admission locks; read-only opens leave it alone.
+Publication lock files are reserved and hidden from listings.
 
 Retirement removals are not directory-synced: a crash may restore obsolete
-names, but the durable tip does not reference them. A failed candidate is
-removed only if `STATE` definitely does not name it. An error response can still
-have an unknown outcome; a visible candidate alone does not prove a commit.
+names, but the durable tip does not reference them. If the first conditional
+write for a writer's commit is certified to have installed nothing and cannot
+apply later, the commit returns an error and the writer can commit its
+buffered changes with a fresh generation. The writer resolves an unknown
+outcome by reading `STATE` and, within the backend's retry budget, replaying
+the same conditional write. The built-in backends allow one immediate extra
+round. Once the condition is refused, recovery only reads. The writer can
+acknowledge an observed candidate after syncing it, including when a new
+owner retained that tip. A durability barrier failure after possible
+installation, or during confirmation, fails the writer and retains the
+candidate and its files, as do an unresolved outcome or a lost writer fence.
+The collection then answers "unavailable" until it is detached and attached,
+or the node restarts.
+
+Catalog updates and `STATE` creation, claims, and follower installs can
+reconcile a failed durability barrier by reading back matching bytes and
+syncing them successfully.
+
 Clients continue to use `incarnation:index_gen` tokens. Candidate generations
 are decimal and epochs are lowercase base36; tools resolve the candidate from
 `STATE` rather than sorting the directory listing.
@@ -457,8 +599,9 @@ Two byte counts measure different things and will disagree:
   snapshot. It needs no filesystem access, so it is always reported. It
   excludes in-flight files and files kept only by snapshot pins.
 - `bytes` (present only with `files=true`) is a directory listing of the
-  whole index directory: manifests, in-flight flush and merge output, and
-  pin-retained files. It is normally larger than `committed_bytes`, and can exceed the sum
+  whole index directory: manifests, finished flush and merge output that is
+  not yet published, and pin-retained files. A file still being written is in
+  the node-private temp directory and is not counted. It is normally larger than `committed_bytes`, and can exceed the sum
   of segment bytes. With `segments=true` each segment reports its own `bytes`
   (data + deletes + overlays) and each aux entry reports the bytes of its
   listed files.
@@ -521,8 +664,9 @@ overhead and analysis factories' private resources.
 `memory.live_docs_heaps` and `memory.live_docs_heap_bytes` count the live docs
 generations loaded from sparse files and the heap they hold (segments with few
 deletes store the deleted doc ids, which are expanded to a bitmap of one bit per
-document when loaded). Generations with more deletes are memory-mapped bitmaps
-and appear as page cache instead.
+document when loaded). Generations with more deletes borrow bitmap bytes from
+their file image: mmap page cache on direct FS, or pinned range-cache bytes when
+the cache layer is enabled.
 
 ### Prometheus scraping
 
@@ -558,7 +702,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_request_body_bytes_total`, `luxir_response_body_bytes_total` | Application payload throughput; excludes transport framing. Response bytes are counted when submitted for sending, even if delivery subsequently fails. |
 | `luxir_searches_total`, `luxir_searches_in_flight`, `luxir_search_duration_seconds` | Searches the engine accepted, by `outcome`, from submission to the final response. A gRPC `Search` call can carry many searches, so this is its per-search view; `cancelled` means the search ended without a final response. |
 | `luxir_search_execution_duration_seconds` | Search-body execution, excluding scheduler/visibility waits and later streaming drains. |
-| `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches with declared degradation warnings. |
+| `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
 | `luxir_search_fanout_parallel_searches_total`, `luxir_search_fanout_decisions_total`, `luxir_search_fanout_shares_total` | What the adaptive fan-out (`max_parallel: 0`) decided; see [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
 | `luxir_index_batches_total`, `luxir_index_batches_in_flight`, `luxir_index_batch_duration_seconds` | Index-batch processing inside the engine, excluding queueing and commit work. HTTP NDJSON can produce many batches per request. A batch fails only when none of it applied. |
 | `luxir_ingest_documents_total`, `luxir_ingest_delete_ids_total` | Documents accepted into indexing or rejected/rolled back, and accepted delete IDs. Acceptance does not mean durability; commits can still fail. Deletes count submitted IDs, not matched documents. |
@@ -570,7 +714,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_node_memory_budget_bytes`, `luxir_search_request_memory_limit_bytes` | Configured managed-memory budget and tracked per-search ceiling. Neither is a process RSS limit. |
 | `luxir_index_ram_*_bytes` | Indexing reservations, budget, draining reservations, pending merge demand, and retained delete packets (part of the reservations, never freed by a flush). The budget is soft; pending demand is capped at that budget when limited. |
 | `luxir_storage_ram_bytes`, `luxir_storage_ram_limit_bytes` | RAM storage consumption and its cap, separate from filesystem usage. |
-| `luxir_field_metadata_objects`, `luxir_field_metadata_bytes` | Cached field metadata by `part` (directory, page, entry, opened_page, opened_entry, name, live_view). |
+| `luxir_field_metadata_objects`, `luxir_field_metadata_bytes` | Cached field metadata by `part` (directory, page, entry, opened_page, opened_entry, name, live_view). The `live_view` count includes materialized child live-doc views and cached vector rank-liveness views. A dense single-valued rank view borrows the live-doc words and contributes only its metadata to the byte count. |
 | `luxir_allocator_bytes`, `luxir_allocator_arena_*_bytes` | Jemalloc allocated, active, resident, mapped, retained, dirty, and metadata memory, plus indexing/big-buffer arenas. Resident is an allocator estimate, not process RSS. Absent without jemalloc; check `luxir_allocator_stats_available`. |
 | `luxir_scrub_*_total`, `luxir_scrub_last_pass_end_timestamp_seconds` | Checksum scrub passes, files, read bytes, mismatches, and other check errors, and when the last pass ended. Present only while scrubbing is enabled; the timestamp is absent before the first pass. |
 | `luxir_multiterm_expansion_refills_total` | Process-wide multi-term expansion refills. |
@@ -826,6 +970,12 @@ the node unlimited. The resolved values are logged at startup.
   inverter holding at least its share of the half (and at least
   `indexing.pressure-flush-floor-mb`, default 4). Without a waiting merge,
   inverters are flushed only once the whole budget is in use.
+
+`--indexing.source-default` (default off) keeps every document as submitted
+(the `_source_` stored resource) in each new collection whose schema does not
+declare `_source_`, including collections created on first use. A create request
+opts out with `"stored_resources": {"_source_": {"enabled": false}}`. Existing
+collections are never changed by it.
 
 ### Id filters
 

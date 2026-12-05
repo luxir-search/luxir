@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "bench/luxir_bench.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -27,6 +28,7 @@ static Doc collapseCatalogDoc(int32_t id, int32_t products, int32_t variants) {
 // the tuple is correlated and has the same membership as the scalar key.
 // Args: page groups, variants/group, segments, selective, tuple.
 static void BM_CollapseMembers(benchmark::State& state, int mode) {
+  luxir::test::TestReadScope reads;
   int32_t limit = (int32_t)state.range(0), variants = (int32_t)state.range(1);
   int32_t segments = (int32_t)state.range(2);
   bool selective = state.range(3), tuple = state.range(4);
@@ -280,6 +282,7 @@ LUXIR_BENCHMARK_CAPTURE(BM_CollapseMembers, page_nested_wide_range_reset, 27)->A
 // Dense live-doc bitsets after deletes. The query and filter frames execute
 // the same primitive, so RESET must not insert a second live-doc intersection.
 static void BM_RootDomainReset(benchmark::State& state, bool reset) {
+  luxir::test::TestReadScope reads;
   int32_t docs = unit_tests ? 120 : (int32_t)LuxirTest::scaleTestWork((int)state.range(0));
   CollectionHelper helper("root_domain_reset_" + std::to_string(docs));
   if (!helper.indexMatchesShape(std::vector<int32_t>{docs})) {
@@ -325,6 +328,7 @@ LUXIR_BENCHMARK_CAPTURE(BM_RootDomainReset, deletes, true)->Arg(120);
 // supports one sort expression; the two-clause equivalent is an exact integer
 // encoding, since product rank is in [0, products) and price is integral.
 static void BM_CollapseMetricOrder(benchmark::State& state, bool facet, bool twoClauses) {
+  luxir::test::TestReadScope reads;
   int32_t variants = (int32_t)state.range(0), segments = 7;
   int32_t products = unit_tests ? 120 : (int32_t)LuxirTest::scaleTestWork(20'000);
   std::string name = "members_reset_bm_" + std::to_string(products) + "_"
@@ -379,6 +383,7 @@ LUXIR_BENCHMARK_CAPTURE(BM_CollapseMetricOrder, facet_two, true, true)->Arg(8)->
 
 // Document RRF over two catalog windows, optionally collapsed before paging.
 static void BM_FusionCollapse(benchmark::State& state, bool collapsed) {
+  luxir::test::TestReadScope reads;
   int32_t variants = (int32_t)state.range(0), segments = 7;
   int32_t products = unit_tests ? 120 : (int32_t)LuxirTest::scaleTestWork(20'000);
   std::string name = "members_reset_bm_" + std::to_string(products) + "_"
@@ -430,6 +435,7 @@ LUXIR_BENCHMARK_CAPTURE(BM_FusionCollapse, groups, true)->Arg(8)->Arg(100);
 // Document caps on the same scattered catalog. Args: page, cap (0 = plain),
 // exact totals. The diagnostic run records work outside the timed loop.
 static void BM_Diversify(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
   int32_t page = (int32_t)state.range(0), cap = (int32_t)state.range(1);
   bool totals = state.range(2);
   int32_t variants = 100, segments = 7;

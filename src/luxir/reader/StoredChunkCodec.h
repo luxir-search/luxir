@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <memory_resource>
 #include <span>
 #include <string>
 #include <string_view>
@@ -102,12 +103,18 @@ public:
 };
 
 class StoredChunkDecompressor {
-  struct FreeContext { void operator()(ZSTD_DCtx_s* ctx) const; };
+  struct FreeContext {
+    std::pmr::memory_resource* memory;
+    void operator()(ZSTD_DCtx_s* ctx) const;
+  };
   std::unique_ptr<ZSTD_DCtx_s, FreeContext> zstd;
 
 public:
+  explicit StoredChunkDecompressor(std::pmr::memory_resource* memory = nullptr) : zstd(nullptr, {memory}) {}
+
   // Decompress src into exactly dstSize bytes at dst; throws on a corrupt
   // chunk.  dictionary is the resource's, or null when it has none.
+  static int64_t contextBytes(StoredChunkFormat::Codec codec);
   void decompress(StoredChunkFormat::Codec codec, const StoredDecompressionDictionary* dictionary,
                   const char* src, size_t srcSize, char* dst, size_t dstSize);
 };

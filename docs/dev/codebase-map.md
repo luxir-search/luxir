@@ -53,25 +53,26 @@ locations, browse `src/luxir/<area>/`.
      read source; wildcard discovery returns logical primaries only
 
 3. **Segment Reading** (`src/luxir/reader/`)
-   - `SegmentCore` owns a segment bundle's open files, retained byte ranges, root
+   - `SegmentCore` owns a segment bundle's open files and catalog scope, root
      VersionRuns and ownership shapes, shared across snapshots and with the writer.
-     A manifest open reads only file headers and the catalog; version runs and
-     shapes are built on first use and a failed build is retried by the next use.
-     `slice()` acquires
-     parts from the files, `acquireSlices()` acquires them ahead in one batch per
-     file, and both retain holds that need release until the core closes. File 0's
+     A manifest open reads headers and catalogs in one transient round. Version
+     runs and shapes build on first use with their own persistent scopes; failed
+     builds publish nothing. `slice()` returns direct views or pins typed parts
+     in the bound request/operation scope. `adjacentSlices()` combines adjacent
+     parts in one direct check or one round for cached misses. File 0's
      catalog indexes field records by row-space path (root is the empty path) and
      field name. Each space has a `PostingsReader` with its own row count and
      immutable, on-demand record cache. Records contain counts, bounds and data
      slices. Numeric leaf metadata and stored metadata are opened and cached
-     separately. Codec cursors borrow the space reader and its acquired bytes.
+     separately. Codec cursors borrow the space reader and scoped byte views.
      Opens from a manifest check the catalog against the manifest's xxh3 first;
      invalid segment bytes throw `SegmentCorruptError`, an internal `ApiError`
    - `IdFilter`: the root id field's FILTER part, a membership filter over its
      dictionary terms that names its own kind (split-block Bloom or binary fuse) and
      parameters. `IdFilter::Options` picks what a writer builds (none by default).
      `SegmentCore::idFilter` reads it; the writer's delete application skips ids
-     and segments it excludes
+     and segments it excludes. After core open it prefetches whole filters, then
+     survivors' whole lookup parts.
    - `OwnershipShape` maps immediate parent rows to contiguous child ranges, with an
      optional child-to-parent mono column. Shape descriptors live in the bundle catalog;
      its first use reads metadata and endpoints without scanning child rows.
@@ -162,6 +163,11 @@ locations, browse `src/luxir/<area>/`.
      - `IndexHandler`: One physical representation, owned by `indexHandlers`;
        finish/flush visits each once in global physical-name order
    - `PostingsWriter`: used by an Inverter on flush to write a new segment.
+   - `MergePolicy` (`MergePolicy.h`): decides which segments merge, from each live
+     segment's counts, size, versions and a `MergeSegmentSummary` (catalog field headers).
+     `LogMergePolicy` ("log") is the default; `MergePolicyRegistry` holds the
+     named makers plugins extend, and the schema's `merge_policy` selects one per
+     collection. Scheduling, admission and concurrency stay in `IndexWriter`.
    - `LiveDocsWriter`: one immutable file per delete generation (indexing errors,
      applied deletes, merge live docs diffs): a DENSE live bitmap, mapped in place
      by `LiveDocs::create`, or with few deletes a SPARSE list of deleted doc ids,
@@ -172,16 +178,27 @@ locations, browse `src/luxir/<area>/`.
      serves range endpoints. The int64 coordinate codec splits wide residuals
      into low/high FOR streams. `SegmentMerger` carries 1-D points forward by
      run-merging and rebuilds 2-D BKDs from the merged column.
+   - `MergeOrder` proves disjoint extents, interleaves ordered key streams,
+     and sorts inverted inputs in local runs. `rows()` replays physical
+     source and local IDs in destination order. `mapLocal()` uses the
+     source placement and initial live rank for postings and late deletes.
+     `IndexWriter::flushedIndexSort` checks arrival order. Merges scan the
+     finished columns before publishing the attained prefix; idle selection
+     rewrites eligible singletons after ordinary merges have had their turn.
 
 6. **Vector Search** (`src/luxir/index/`, `src/luxir/reader/`)
    - `VectorReader`: reads column-stored vectors in the segment's `VectorEncoding`
-     (`codec/VectorCodec.h`: f32, f16, bf16, per-vector sq8) for exact flat KNN
+     (`codec/VectorCodec.h`: f32, f16, bf16, per-vector sq8, bit) for exact flat KNN
    - `VectorScorer` (`query/`): the one place a float query is scored against a stored row
-     per encoding (FAISS scalar-quantizer computers for f16 and bf16), shared by the
-     flat column scan and candidate rescore
+     per encoding, shared by the flat column scan and candidate rescore. Uses FAISS
+     scalar-quantizer computers for f16 and bf16, CPU-selected register kernels
+     (`query/Sq8Kernel.h`) for sq8, with a decode-first fallback, and a Hamming
+     kernel selected for the CPU and row size
+   - `query/HammingKernel.h`: runtime dispatch for bit / hamming popcount
    - `VectorTranscoder`: a vector column's encoding in a merge (the schema's current one),
      re-encoding inputs in another; `SegmentMerger` passes each value through it
    - `VectorIndexBuilder` / `VectorAuxReader`: per-segment FAISS IVF (RaBitQ by default, or explicit PQ) aux overlays for ANN, built from the decoded column
+   - `RaBitQScorer` (`query/`): scores blocks of one-bit IVF codes and packs query planes for its kernel level, selected at run time on GCC x86-64
    - `util/VectorRotation.h`: seeded orthogonal FHT-Kac transform shared by ANN builders, readers and queries; parameters define the rotation disk contract.
    - Reuses column storage for exact search, cosine raw-column normalization, and candidate rescoring
    - See [../guide/vector-search.md](../guide/vector-search.md) for the user contract (query knobs, scoring, recall) and [../design/vector-search.md](../design/vector-search.md) for the overlay/build/query internals
@@ -189,11 +206,11 @@ locations, browse `src/luxir/<area>/`.
 7. **Storage** (`src/luxir/store/`)
    - `Directory`: abstract storage interface. Implementations: `RAMDir` (in-memory, used by tests),
      `FSDirectory` (on-disk, mmap reads), `CheckedDirectory` (validation wrapper)
-   - `InputFile`: acquires file ranges as `HeldRange` objects, one at a time or in a
-     completion-based batch (`acquireBatch`; `AcquireJoin` waits on batches across
-     files). RAM and mmap supply views valid for the file's lifetime. Each `ByteRange`
-     carries a `ReadClass` (`METADATA` or `DATA`), and `Directory::openFile` takes
-     `OpenOptions` (`expectSynced`, and the size a manifest records)
+   - `InputFile`: direct RAM/mmap or cached file image. `ReadPart` names a typed
+     extent; `ReadScope` retains coverage and `ReadRound` batches required and
+     advisory reads across files. `ReadView` is a non-owning span. Backends expose
+     positional `ReadSource` operations through `Directory::openSource`; opening
+     images and sources accepts `OpenOptions` (`expectSynced` and a size hint).
    - `InputStream` / `OutputStream`: codec I/O primitives. The catalog and record
      codecs validate directory entries, field offsets and data slices within their input ranges
    - `IndexFormat`: the on-disk format version, recorded in each manifest and in every data
@@ -220,6 +237,12 @@ locations, browse `src/luxir/<area>/`.
      `Directory::capabilities()` (`HARD_LINK`, `ATOMIC_RENAME`, `DURABLE_SYNC`, `MEMORY_MAPPED`,
      `REMOTE`) lets callers fall back (`reuseFiles` copies when links are unavailable)
    - Note: segment readers/writers live in `reader/` (`PostingsReader`) and `index/` (`PostingsWriter`), not in `store/`.
+   - The optional `_source_` store (`docs/design/source-store.md`): `src/luxir/source/` holds the
+     schema-free file format (`SourceFormat`), the per-segment map (`SourceMap`), the
+     includes/excludes filter (`SourceFilter`) and the JSON byte helpers; `index/SourceWriter`
+     writes a flush's file, `index/SourceMerge` is the merge layout over a relocation seam,
+     `reader/SourceReader` fetches lazily, and `store/SourceFiles.h` names the files
+     (`v<seq>.<epoch>`, `s<seg>.<epoch>__S<gen>`) that `SegInfo::sharedFiles` holds by reference.
 
 8. **Schema** (`src/luxir/schema/`)
    - `LogicalField`: Primary, variants, and search/value bindings;

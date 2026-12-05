@@ -14,6 +14,7 @@
 
 #include <google/protobuf/arena.h>
 
+#include "luxir/codec/NumColumnFormat.h"
 #include "luxir/util/proto.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/OrdMap.h"
@@ -141,6 +142,11 @@ struct AggregateStateOps {
   bool replayCapable = true;
   bool orderSensitive = false;
   AccumulateOrdBatch accumulateOrdBatch = nullptr;
+  // All values of a covered range participate. Return false without changing
+  // state if the stored bounds and optional exact integer sum cannot answer.
+  using AccumulateColumnRange = bool (*)(void* state, FieldType::Type type,
+      NumBlockZone bounds, uint64_t count, std::optional<__int128> sum);
+  AccumulateColumnRange accumulateColumnRange = nullptr;
 };
 
 // Optional packed state for a bare, single-valued column that is present on
@@ -281,6 +287,8 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
+  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
+                      std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const { return failure() != AggregateFailure::NONE; }
   void merge(const AggregateStateView& source);
@@ -308,6 +316,8 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
+  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
+                      std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const;
   BucketScalar finish(AggregateEvalScratch& scratch) const;
@@ -419,8 +429,16 @@ struct AggregateFieldInfos {
   const OrdMap* ords = nullptr;
 };
 
-std::span<const AggregateFieldInfos> resolveAggregateFields(
+// Resolve and validate catalog field handles during logical planning.
+std::span<AggregateFieldInfos> resolveAggregateFields(
     const AggregateProgram& program, MemPool& pool, IndexReader& reader);
+
+// Bind the runtime ordinal maps for the producers that read string columns.
+void bindAggregateOrdinals(const AggregateProgram& program, IndexReader& reader,
+    std::span<AggregateFieldInfos> fields);
+
+BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32_t index,
+    MemPool& pool, IndexReader::Segment& segment, const AggregateFieldInfos& fields);
 
 std::vector<BoundAggregateInput> bindAggregateInputs(
     const AggregateProgram& program, MemPool& pool,

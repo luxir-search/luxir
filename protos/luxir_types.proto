@@ -434,11 +434,12 @@ message KnnQuery {
   // The match set contains one best scored witness per selected group.
   string unit = 7;
 
-  // Minimum vector similarity for a hit, in the metric's own space (not the
-  // transformed score): for l2 the maximum L2 distance (not squared), for ip
-  // the minimum dot product, for cosine the minimum cosine similarity. Hits
-  // beyond it are dropped from the k nearest, so fewer than k may match.
-  // Compared before any enclosing boost. Must be finite; l2 requires >= 0.
+  // Threshold for the k nearest hits, applied before any enclosing boost.
+  // For l2, the maximum unsquared L2 distance. For ip, the minimum dot
+  // product. For cosine, the minimum cosine similarity. For hamming, the
+  // minimum score (1 - hamming distance / dims).
+  // The threshold must be finite, and l2 requires a nonnegative value.
+  // Fewer than k hits may match.
   optional float similarity = 8;
 
   // Search effort for IVF indexes.
@@ -1109,6 +1110,11 @@ message Error {
 // provide profiles; other operations may be absent from this list.
 message ExecutionProfile {
   repeated ExecutionProfileOp ops = 1;
+  uint64 heap_bytes = 2; // Tracked execution memory still retained at the profile snapshot.
+  uint64 heap_peak_bytes = 3;
+  uint64 pinned_bytes = 4; // Charged eviction entitlement; zero on a headroom-only request.
+  uint64 pinned_peak_bytes = 5;
+  string pin_protection = 6; // none, headroom, recorded or mixed; pinned bytes are charged entitlement.
 }
 
 message ExecutionProfileOp {
@@ -1345,6 +1351,12 @@ message UpdateRequest {
   // If true, doc keys not present in field_map are dropped instead of indexed.
   // Requires a non-empty field_map (note "id" is dropped too unless mapped).
   bool drop_unmapped = 12;
+
+  // Override the collection's source includes/excludes (SourceDef) for this
+  // request's docs: setting either replaces both. At most one of the two, with
+  // the same path syntax. Ignored by a collection that does not store sources.
+  repeated string source_includes = 13;
+  repeated string source_excludes = 14;
 }
 
 // The response to an update request.  In streaming mode the server sends exactly one
@@ -2035,8 +2047,23 @@ message FieldMetadataStats {
   uint64 opened_entry_bytes = 15;
   uint64 names = 8;
   uint64 name_bytes = 9;
+  // Materialized child live-doc views and cached vector rank-liveness views, including views that borrow the live-doc words.
   uint64 live_views = 10;
+  // Heap bytes for view metadata and owned bitmaps. Borrowed bitmap words add no bytes.
   uint64 live_view_bytes = 11;
+}
+
+// Protection mode and the one-way transition to recorded cache pins.
+message RangeCacheStats {
+  string mode = 1;
+  bool draining = 2;
+  uint64 headroom_requests = 3;
+  uint64 headroom_reserve_bytes = 4;
+  uint64 switch_time_ns = 5;
+  string switch_reason = 6;
+  uint64 drain_ns = 7;
+  uint64 drain_admission_failures = 8;
+  uint64 closed_grace_bytes = 9;
 }
 
 // Node memory: Luxir's own budgets and usage, and the process allocator's
@@ -2060,6 +2087,7 @@ message MemoryStats {
   uint64 live_docs_heaps = 8;
   // Heap bytes of those generations.
   uint64 live_docs_heap_bytes = 9;
+  RangeCacheStats range_cache = 10; // Present when the cache storage layer is enabled.
 }
 
 // Full catalog for a discovery cursor, scoped to this source boot.
@@ -2140,7 +2168,7 @@ message StatsTotals {
   uint64 deleted_docs = 7;
   // On-disk bytes from a directory listing, present only with
   // StatsRequest.files: the whole index directory, including metadata and
-  // in-flight files. Compare committed_bytes.
+  // finished files not yet published. Compare committed_bytes.
   optional uint64 bytes = 8;
   // Bytes referenced by the current published snapshot, summed from its file
   // descriptors without touching the filesystem. Excludes in-flight and
@@ -2195,6 +2223,20 @@ message ShardStats {
   IndexStats index = 2;
 }
 
+// Shared stores only: how recently this node confirmed the selected snapshot.
+message SnapshotFreshnessStats {
+  uint64 poll_interval_ms = 1;     // effective --store.refresh-poll-ms
+  uint64 admission_margin_ms = 2;  // effective --store.refresh-margin-ms
+  uint64 retention_ms = 3;         // effective --store.retention-ms
+  bool observed = 4;               // at least one observation has succeeded
+  bool admissible = 5;             // requests are admitted now
+  uint64 observation_age_ms = 6;   // time since the last successful observation started
+  uint64 refresh_lag_ms = 7; // Age beyond the configured poll interval, not commit age.
+  uint64 observations = 8;         // successful observations, unchanged ones included
+  uint64 refresh_failures = 9;     // observations that failed
+  uint64 rejected_admissions = 10; // requests refused as storage_refresh_stale
+}
+
 message IndexStats {
   StatsTotals totals = 10;   // counts for this index alone
   uint64 commit_time = 1; // microseconds since the Unix epoch
@@ -2210,6 +2252,7 @@ message IndexStats {
   uint64 pin_retained_bytes = 12; // bytes whose only remaining owners are pins
   uint64 pin_idle_drops = 13;
   uint64 pin_budget_drops = 14;
+  SnapshotFreshnessStats freshness = 20; // shared stores only
   // Writer only: indexing inverters by state.
   uint64 inverters_busy = 15;
   uint64 inverters_idle = 16;
@@ -2246,6 +2289,10 @@ message SegmentStats {
   repeated AuxStats overlays = 13;
   uint64 bytes = 14;
   repeated RowSpaceStats spaces = 15; // non-root spaces; bytes already included in the segment
+  // The index sort the segment's documents are in, as "field[:desc|:hilbert]
+  // [:missing_first]" per key joined by commas; empty when they are in no
+  // recorded order (a flushed segment not yet merged or sorted).
+  string index_sort = 17;
 }
 
 message RowSpaceStats {
@@ -2512,12 +2559,14 @@ message NormalizerDef {
 
 // Vector similarity metric.  NONE = storage-only, not kNN-searchable;
 // L2 / IP / COSINE select the metric for exact column search and any
-// ANN index.
+// ANN index.  HAMMING scores BIT-encoded binary vectors by
+// 1 - hamming distance / dims, by exact search only (no ANN index).
 enum VectorMetric {
   NONE = 0;
   L2 = 1;
   IP = 2;
   COSINE = 3;
+  HAMMING = 4;
 }
 
 // Storage encoding of a vector field's column.  Exact search and the
@@ -2529,6 +2578,10 @@ enum VectorEncoding {
   // Per-vector scalar quantization: a float offset and scale per vector plus
   // one uint8 code per dimension (8 + dims bytes).
   SQ8 = 3;
+  // One bit per dimension, set when the element is > 0 (dims / 8 bytes; dims
+  // a multiple of 8). Searchable only with metric HAMMING, whose default
+  // encoding it is.
+  BIT = 4;
 }
 
 // Approximate nearest-neighbor index settings for a VECTOR field: the codec
@@ -2645,6 +2698,12 @@ message FieldDef {
   // retrieval. Defaults to true for TEXT, false otherwise; unused on other types.
   optional bool stored = 7;
 
+  // With "_source_" enabled, false serves a stored root TEXT/STRING field from
+  // the document source when it contains the value as indexed. Otherwise the
+  // field keeps its stored copy. Unset inherits from the parent if set there,
+  // then from the selected stored resource.
+  optional bool stored_copy = 31;
+
   // Stored-field group for stored TEXT/STRING/ID values, e.g. "_stored_body_",
   // declared in SchemaDef.stored_resources. Empty or unset inherits the
   // parent's group, falling back to "_stored_".
@@ -2708,15 +2767,19 @@ message FieldDef {
   // VECTOR only. Keep the first truncate_dims components of every indexed
   // and query vector, for Matryoshka (MRL) embeddings whose prefixes are
   // usable embeddings. Requires dims (the full input dimension, which must be
-  // larger) and metric COSINE, which renormalizes the prefix; normalized=true
-  // is rejected. Inputs carry dims components, or truncate_dims for a vector
-  // already truncated. The column, ANN overlays and kNN scoring use
-  // truncate_dims. Unset inherits; 0 means no truncation.
+  // larger) and metric COSINE, which renormalizes the prefix, or HAMMING,
+  // which needs a multiple of 8. normalized=true is rejected. Inputs carry
+  // dims components, or truncate_dims for a vector already truncated. The
+  // column, ANN overlays and kNN scoring use truncate_dims. Unset inherits.
+  // A value of 0 disables truncation.
   optional int32 truncate_dims = 19;
 
   // VECTOR only. Column storage encoding. Unset inherits, falling back to
-  // F32. F16 rejects elements with a magnitude above 65504. Applies to newly
-  // written segments; merges rewrite older segments in it.
+  // BIT for metric HAMMING and F32 otherwise. F16 rejects elements with a
+  // magnitude above 65504. Applies to newly written segments; merges rewrite
+  // older segments in it. Merges do not convert across the BIT boundary, and a
+  // schema change that makes a field resolve across it is rejected if a
+  // published segment holds values for the field on the other side.
   optional VectorEncoding encoding = 20;
 
   // VECTOR only: ANN overlay settings. Absent inherits the parent's whole
@@ -2756,40 +2819,94 @@ message FieldDef {
 // Every setting is optional; absent selects the default. Changes apply to
 // segments written afterwards. A merge recompresses its inputs unless their
 // codec and chunk limits already match; the level alone does not count.
+//
+// The reserved resource "_source_" is the optional store of every document as
+// it was submitted (see docs/design/source-store.md). It always uses the
+// SEPARATED layout, with files apart from the ordinary index data. Source
+// contents are read on demand. Declaring it turns the store on for documents indexed afterwards;
+// retrieve a document with fields ["_source_"], or export it with format=docs
+// and source=true. No field may name it as its stored_resource.
 message StoredResourceDef {
   enum Codec {
     LZ4 = 0;  // fast compression and decompression
     ZSTD = 1; // smaller chunks for repetitive text such as logs, at more CPU
   }
-  // Chunk compression; absent selects lz4.
+  // Chunk compression; absent selects lz4 for inline resources or zstd for "_source_".
   optional Codec codec = 1;
 
   // ZSTD level from 1 (fastest) to 22 (smallest). Absent selects 3. Only valid
   // with codec zstd.
   optional int32 zstd_level = 2;
 
-  // Target uncompressed bytes per chunk, 1024 to 4194304; absent selects 16384,
-  // or 65536 with zstd. Larger chunks compress better, but each retrieval
+  // Target uncompressed bytes per chunk, 1024 to 4194304. Absent selects
+  // 65536 for inline zstd and 16384 otherwise.
+  // Larger chunks compress better without a dictionary, but each retrieval
   // decompresses a whole chunk.
   optional int32 chunk_size_bytes = 3;
 
-  // Most documents per chunk, 1 to 65536; absent selects 128, or 1024 with
-  // zstd. A chunk closes at whichever of the byte and document limits comes
-  // first.
+  // Most documents per chunk, 1 to 65536. Absent selects 128 for inline lz4,
+  // 1024 for inline zstd, or a byte limit alone for "_source_".
   optional int32 max_docs_per_chunk = 4;
 
-  // Enable one ZSTD dictionary per resource, shared by its segments. The first
-  // merge with at least 100 times the capacity (at most 8 MiB) of live stored
+  // One ZSTD dictionary per resource, shared by its segments (for "_source_",
+  // by its files). Absent means true only for "_source_" with codec zstd. The
+  // first merge with at least 100 times the capacity (at most 8 MiB) of live
   // data trains it; earlier segments have none. Helps most with small chunks;
   // decoding can be slower with large chunks. No automatic retraining: changing
   // this setting, the capacity or codec clears it for a later merge to retrain.
   // After restart, use the dictionary from the largest live segment carrying one.
-  // Only valid with codec zstd.
+  // True is only valid with codec zstd.
   optional bool zstd_dictionary = 5;
 
   // Dictionary capacity upper bound, 1024 to 262144 bytes; absent selects 65536.
-  // Training can produce a smaller dictionary. Only valid with zstd_dictionary.
+  // Training can produce a smaller dictionary. Only valid with a dictionary on.
   optional int32 zstd_dictionary_bytes = 6;
+
+  // Where the resource's bytes live. INLINE (the default) keeps them in the
+  // segment's data files, copied by every merge. SEPARATED keeps them in files
+  // of their own that a merge references rather than copies, relocating only
+  // the mostly deleted or small ones. In this release only "_source_" may use
+  // SEPARATED, and it may use nothing else; the settings below apply to it.
+  enum Layout {
+    INLINE = 0;
+    SEPARATED = 1;
+  }
+  optional Layout layout = 7;
+
+  // "_source_" only. False keeps the entry but stops storing sources for
+  // documents indexed from now on, and deletes existing ones: the next merge of
+  // a segment drops that segment's sources for good. Absent means true.
+  optional bool enabled = 8;
+
+  // Separated layout: a merge keeps referencing a file while at least this
+  // fraction of its documents is live, and rewrites the live ones into a new
+  // file otherwise. Above 0 and at most 1; absent selects 0.5.
+  optional double min_live_ratio = 9;
+
+  // Separated layout: a merge also rewrites a file smaller than this, even when
+  // fully live, so small files fold together. 0 or more; absent selects 4194304.
+  optional int64 min_file_bytes = 10;
+
+  // Separated layout: a merged segment references at most this many files plus
+  // the one it writes. A file holding less than 1/max_files of the segment's
+  // live bytes is rewritten with the small ones. 1 or more; absent selects 32.
+  optional int32 max_files = 11;
+
+  // "_source_" only. Keep only these paths of each document's source (includes)
+  // or all but these (excludes); at most one of the two. The document is still
+  // indexed in full. A path joins object keys with '.' ("user.name") and
+  // reaches into arrays of objects without an index step; '*' in a pattern
+  // matches any run of characters, dots included. A matching path keeps or
+  // drops its whole value; with includes, an object or array left with nothing
+  // is dropped too. Paths name the keys as submitted, before field_map. An
+  // update request can override them for its own documents
+  // (UpdateRequest.source_includes).
+  repeated string includes = 12;
+  repeated string excludes = 13;
+
+  // Inline resources only. Default for FieldDef.stored_copy on fields assigned
+  // to this resource. Absent means true: keep the ordinary stored copy.
+  optional bool stored_copy = 14;
 }
 
 message SchemaDef {
@@ -2806,13 +2923,72 @@ message SchemaDef {
   // any field/template may name one as parent.  A name in both maps is an error.
   map<string, FieldDef> templates = 2;
 
+  // The order segments keep their documents in. Absent in a SET request
+  // keeps the current setting; present without keys clears it. Changes affect
+  // future merges only. Not allowed on a schema with nested fields.
+  IndexSort index_sort = 3;
+
+  // A merge writes its documents sorted by these keys, first key most
+  // significant: postings, columns, stored fields, norms and points all
+  // follow the new doc ids, so a merged segment is exactly sorted, and the
+  // manifest records that. Ties keep merge source order. A flushed segment
+  // keeps arrival order and is recorded as sorted only when that order already
+  // satisfies the keys; the writer sorts the others in the background, one
+  // segment at a time, when no ordinary merge is about to take them.
+  message IndexSort {
+    repeated Key keys = 1;  // at most 4
+
+    message Key {
+      // A concrete field or template instance with a column: an int, date,
+      // float, double, decimal or boolean field or an indexed string field
+      // (ordered by term) for ASC and DESC, a geo_point field for HILBERT.
+      string field = 1;
+      Order order = 2;      // unset selects ASC
+      Missing missing = 3;  // unset selects LAST
+    }
+
+    enum Order {
+      ASC = 0;
+      DESC = 1;
+      // The 64-bit Hilbert curve key of the encoded longitude and latitude,
+      // so spatially close points get close doc ids: geo leaves and column
+      // zones cover small areas. Only the last key may use it.
+      HILBERT = 2;
+    }
+
+    // Where documents without a value for the key go. A multi-valued
+    // document sorts by its minimum value under ASC, its maximum under DESC
+    // and its minimum Hilbert key under HILBERT.
+    enum Missing {
+      LAST = 0;
+      FIRST = 1;
+    }
+  }
+
   // Stored-field groups, keyed by the name fields use as stored_resource. A
   // name is '_', ASCII letters, digits, or underscores, and a closing '_' (for
   // example "_stored_body_"), so it never matches a field or suffix template.
   // A field may name only an entry here or the default "_stored_", which uses
   // the defaults without one. mode=set replaces the named entries and keeps
-  // the others.
+  // the others. The reserved "_source_" entry is the document source store;
+  // mode=replace_all keeps the current one unless the replacement names it.
   map<string, StoredResourceDef> stored_resources = 4;
+
+  // Selects a registered merge policy and its params. The default is "log"
+  // with the node's --indexing.merge-factor. A request that supplies an unknown
+  // policy or invalid param fails. A mode=set update that omits merge_policy
+  // keeps it without re-checking it. Stored schemas with invalid policies load
+  // with a warning and use the default policy. Changes apply to subsequent
+  // merge decisions.
+  MergePolicyDef merge_policy = 6;
+}
+
+// A merge policy selection (SchemaDef.merge_policy).
+message MergePolicyDef {
+  string name = 1;
+  // Typed params, read by the policy's maker. "log" takes merge_factor:
+  // the number of same-level segments that merge into one (>= 2).
+  map<string, Val> params = 2;
 }
 
 message SchemaRequest {
@@ -2841,4 +3017,7 @@ message SchemaResponse {
   string commit = 2; // exact snapshot published by a schema update
   SchemaDef schema = 1;         // the resulting schema after the operation
   ReplicaResult replicas = 3;
+  // Settings a schema update dropped without naming them, e.g.
+  // "index_sort_cleared" when a REPLACE_ALL omits the current index_sort.
+  repeated Warning warnings = 4;
 }

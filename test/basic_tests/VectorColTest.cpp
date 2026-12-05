@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <deque>
 #include <filesystem>
+#include <fcntl.h>
 #include <limits>
 #include <unistd.h>
 
@@ -187,6 +188,9 @@ TEST_F(VectorColTest, payloadUsesStagedCheckout) {
 TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
   constexpr size_t VECTOR_VALUES =
       PostingsWriter::RAM_SPILL_BYTES / sizeof(float) + 512;
+  int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+  if (full < 0) GTEST_SKIP() << "/dev/full is unavailable";
+  auto close = scope_guard([&] { ::close(full); });
   std::string pathTemplate =
       (std::filesystem::temp_directory_path() / "luxir_vector_io_XXXXXX").string();
   ASSERT_NE(nullptr, ::mkdtemp(pathTemplate.data()));
@@ -224,18 +228,21 @@ TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
       return message.result.ok();
     };
 
-    std::string firstFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
-    std::filesystem::path failingTmp = path / (firstFile + ".tmp");
-    std::filesystem::create_symlink("/dev/full", failingTmp);
-
-    EXPECT_FALSE(submit(false));
-    iw.updateGraph->wait_for_all();
+    {
+      auto firstFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
+      Signal::listen("fsFileOpened", [&](void*, void* name, void* fd) -> void* {
+        if (*(std::string_view*)name == firstFile) {
+          EXPECT_GE(::dup2(full, *(int*)fd), 0);
+        }
+        return nullptr;
+      });
+      auto unlisten = scope_guard([] { Signal::unlisten("fsFileOpened"); });
+      EXPECT_FALSE(submit(false));
+      iw.updateGraph->wait_for_all();
+    }
     EXPECT_TRUE(iw.segInfos.empty());
     EXPECT_TRUE(iw.idleInverters.empty());
 
-    // FSDirectory intentionally ignores non-regular entries during its prefix
-    // sweep. Remove the test-only device symlink before the healthy request.
-    std::filesystem::remove(failingTmp);
     EXPECT_TRUE(submit(true));
     iw.updateGraph->wait_for_all();
     EXPECT_EQ(1, iw.snapshots.readers.getReader()->maxDoc());

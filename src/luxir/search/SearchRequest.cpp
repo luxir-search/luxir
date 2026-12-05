@@ -3,6 +3,9 @@
 
 #include "SearchRequest.h"
 #include "luxir/query/QueryPruning.h"
+#include "luxir/query/ReadDeclarer.h"
+#include "luxir/reader/SkipStats.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 #include <cassert>
 
@@ -10,6 +13,7 @@
 #include "OwnershipRelation.h"
 #include "luxir/api/build.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/ops/SearchOp.h"
 
 namespace luxir {
 
@@ -24,14 +28,10 @@ const std::shared_ptr<IndexReader>& SearchRequest::pinView(std::string_view path
   // A view shares the request's segment observations once the request has them.
   auto uses = filterUses ? std::make_shared<FilterCache::UseRegistry>(scoped->filterCache(), *scoped, *filterUses)
       : std::make_shared<FilterCache::UseRegistry>(scoped->filterCache(), *scoped);
-  return scopedStates->emplace(std::string(path), ScopedState{std::move(scoped), std::move(uses), {}}).first->second.reader;
-}
-
-const std::shared_ptr<FilterCache::UseRegistry>& SearchRequest::uses(IndexReader& scoped) {
-  if (&scoped == reader.get()) return filterUses;
-  pinView(scoped.path());
-  const std::lock_guard lock(mutex);
-  return scopedStates->find(scoped.path())->second.uses;
+  auto& state = scopedStates->try_emplace(std::string(path)).first->second;
+  state.reader = std::move(scoped);
+  state.uses = std::move(uses);
+  return state.reader;
 }
 
 OwnershipRelation& SearchRequest::ownershipRelation(IndexReader& many, IndexReader& one) {
@@ -45,19 +45,137 @@ OwnershipRelation& SearchRequest::ownershipRelation(IndexReader& many, IndexRead
   auto found = state.relations.find(key);
   if (found != state.relations.end()) return *found->second;
   auto* relation = arenaCreate<OwnershipRelation>(arena, many, one, memoryTracker);
+  if (stage == Stage::LOGICAL) {
+    addMaterializationStep<&OwnershipRelation::bindMappers>(*relation);
+  } else {
+    // Standalone query planning has no logical op tree or step list to run.
+    relation->bindMappers();
+  }
   state.relations.emplace(std::move(key), relation);
   return *relation;
 }
 
 Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) {
+  ScopedState* scoped = nullptr;
+  if (&view != reader.get()) {
+    const auto& pinned = pinView(view.path());
+    assert(pinned.get() == &view);
+    const std::lock_guard lock(mutex);
+    scoped = &scopedStates->find(pinned->path())->second;
+  }
   Query::PlanningContext::Limits limits;
   limits.multiTermBudget = &multiTermBudget;
   auto* planning = arenaCreate<Query::PlanningContext>(arena, requestPool, view, limits, &warnings,
       FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone},
-      uses(view), &memoryTracker, proto.profile ? this : nullptr);
+      scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? this : nullptr);
   planning->pruning = pruning;
   planning->proofNotes = resolvedFields;
+  planning->sharedTermFacts = scoped ? &scoped->termFacts : &termFacts;
+  planning->termReadCheckpoint = {this, checkTermRead};
+  planning->termReadBatch = &termReadBatch;
+#ifndef NDEBUG
+  planning->requestStage = &stage;
+#endif
   return planning;
+}
+
+void SearchRequest::checkTermRead(void* request) {
+  auto& req = *static_cast<SearchRequest*>(request);
+  if (req.waitCancellation.stop_requested() || oneapi::tbb::is_current_task_group_canceling()) {
+    throw RequestError("request cancelled");
+  }
+}
+
+void SearchRequest::addMaterializationStep(SearchOp& op) {
+  assert(stage == Stage::LOGICAL);
+  static constexpr MaterializationActions actions{
+    [](void* object) { static_cast<SearchOp*>(object)->materialize(); },
+    [](void* object, SourceSelectionTiming timing) { static_cast<SearchOp*>(object)->selectSources(timing); },
+    [](void* object, ReadDeclarer& reads) { static_cast<SearchOp*>(object)->declareReads(reads); },
+  };
+  materializationSteps.push_back({&op, &actions});
+}
+
+void SearchRequest::materialize() {
+  assert(stage == Stage::LOGICAL && logicalRoot != nullptr);
+  stage = Stage::MATERIALIZING;
+  auto flags = reader->readFlags();
+  if ((flags & IndexReader::LIVE_ADVICE_PENDING) && reader->path().empty()) {
+    checkTermRead(this);
+    reader->adviseSmallLiveDocs();
+  }
+  if (flags & IndexReader::BASE) materializeCached();
+  else runMaterializationSteps(false);
+  stage = Stage::MATERIALIZED;
+}
+
+void SearchRequest::materializeCached() {
+  assert(currentReadScope == &readScope);
+  checkTermRead(this);
+  skipCount(SkipStats::termSourceSelectionSweeps);
+  for (const auto& step : materializationSteps) {
+    checkTermRead(this);
+    if (step.actions->select) step.actions->select(step.owner, SourceSelectionTiming::EARLY);
+  }
+  termReadBatch.owner = this;
+  termReadBatch.onMiss = [](void* request, const TermReadBatch::Demand& initiating) {
+    static_cast<SearchRequest*>(request)->resolveRemainingTermReads(initiating);
+  };
+  auto disarm = scope_guard([&] { termReadBatch.onMiss = nullptr; });
+  runMaterializationSteps(true);
+}
+
+void SearchRequest::runMaterializationSteps([[maybe_unused]] bool cachedBase) {
+  for (; materializationCursor < materializationSteps.size(); ++materializationCursor) {
+    const auto& step = materializationSteps[materializationCursor];
+#ifndef NDEBUG
+    if (Query::verifyReadDeclarationsForTests) {
+      std::optional<ReadVerification> local;
+      auto* reads = ReadVerification::active();
+      if (!reads) reads = &local.emplace();
+      ReadVerification::OwnerScope owner(*reads);
+      if (step.actions->declare) {
+        if (step.actions->select && !cachedBase) {
+          step.actions->select(step.owner, SourceSelectionTiming::ORDERED);
+        }
+        step.actions->declare(step.owner, *reads);
+      }
+      step.actions->run(step.owner);
+      continue;
+    }
+#endif
+    step.actions->run(step.owner);
+  }
+}
+
+void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initiating) {
+  assert(currentReadScope == &readScope && !termReadBatch.onMiss);
+  TermReadResolver::Checkpoint checkpoint{this, checkTermRead};
+  checkpoint();
+  RequestMemResource projectionMemory(memoryTracker, "term reads", "term read projection");
+  ReadDeclarer reads(&projectionMemory);
+  {
+#ifndef NDEBUG
+    termReadBatch.projecting = true;
+    auto reset = scope_guard([&] { termReadBatch.projecting = false; });
+#endif
+    for (size_t i = materializationCursor; i < materializationSteps.size(); ++i) {
+      checkpoint();
+      const auto& step = materializationSteps[i];
+      if (step.actions->declare) {
+        skipCount(SkipStats::termReadProjections);
+        step.actions->declare(step.owner, reads);
+      }
+    }
+  }
+  boost::container::small_vector<TermFactsCache*, 1> caches;
+  if (termFacts) caches.push_back(&*termFacts);
+  if (scopedStates) {
+    for (auto& [path, state] : *scopedStates) {
+      if (state.termFacts) caches.push_back(&*state.termFacts);
+    }
+  }
+  TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()}, checkpoint, &initiating, &reads);
 }
 
 // One profile op for the request and one run per calculator that actually skips.
@@ -75,6 +193,35 @@ void SearchRequest::recordPrunedSegment(ExecutionProfileRun*& run, IndexReader::
   piece.complete = true;
 }
 
+void SearchRequest::ReadPins::setLimit(uint64_t bytes) {
+  if (retained.load(std::memory_order_relaxed)) throw std::logic_error("set pin limit before acquiring reads");
+  limit = bytes;
+}
+
+void SearchRequest::ReadPins::charge(uint64_t bytes) {
+  auto current = retained.load(std::memory_order_relaxed);
+  uint64_t total;
+  do {
+    if (bytes > UINT64_MAX - current || (limit && (current > limit || bytes > limit - current))) {
+      throw ResourceExhaustedError(std::format(
+          "request pin limit exceeded: retained={} bytes, requested={} bytes, ceiling={} bytes (0 is unlimited)",
+          current, bytes, limit), "request_pin_limit_exceeded");
+    }
+    total = current + bytes;
+  } while (!retained.compare_exchange_weak(current, total, std::memory_order_relaxed));
+}
+
+void SearchRequest::ReadPins::release(uint64_t bytes) noexcept {
+  auto current = retained.load(std::memory_order_relaxed);
+  do {
+    assert(current >= bytes);
+    auto peak = highWater.load(std::memory_order_relaxed);
+    while (peak < current && !highWater.compare_exchange_weak(peak, current, std::memory_order_relaxed)) {}
+    // Publish this peak before its decrement; retry also captures charges racing the release.
+  } while (!retained.compare_exchange_weak(current, current - bytes,
+      std::memory_order_release, std::memory_order_relaxed));
+}
+
 SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
                              google::protobuf::Arena& arena,
                              std::chrono::steady_clock::time_point startTime)
@@ -88,7 +235,10 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
           .maxPostings = searchConfig.multiterm_max_postings,
       }),
       pruning(std::make_shared<QueryPruning>()),
-      proto(proto), arena(arena), dateMathNowEpochMillis(
+      proto(proto), arena(arena),
+      readPins(engine.requestPinBytes()),
+      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
+      dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),
       timeZone(resolveTimeZone(proto.time_zone)) {

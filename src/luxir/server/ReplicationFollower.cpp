@@ -294,8 +294,8 @@ struct ReplicationFollower::Impl {
     }
     binding.source = "http://" + source.authority;
     metadata = node.collections().storage().directory(StorageRoot::NODE_PRIVATE, "");
-    if (auto stored = metadata->openFile("replication.json")) {
-      auto existing = ReplicationState::read(*stored);
+    if (auto stored = metadata->readAll("replication.json")) {
+      auto existing = ReplicationState::read(std::move(*stored));
       existing.source = binding.source;
       binding = std::move(existing);
     } else {
@@ -822,7 +822,7 @@ struct ReplicationFollower::Impl {
     std::set<std::string> unique;
     for (const auto& file : snapshot.files) {
       if (file.name.empty() || file.name == "." || file.name == ".." || file.name.find_first_of("/\\") != std::string::npos
-          || file.name.starts_with(Manifest::kPrefix) || file.name.ends_with(".tmp") || !unique.insert(file.name).second) throw std::runtime_error("invalid snapshot file name");
+          || file.name.starts_with(Manifest::kPrefix) || !unique.insert(file.name).second) throw std::runtime_error("invalid snapshot file name");
       bool suspect = std::ranges::binary_search(observed.suspects, file.name);
       if (suspect && durableNames.contains(file.name))
         throw std::runtime_error("cannot replace suspect file in serving snapshot: " + file.name + "; unload and repair the collection");

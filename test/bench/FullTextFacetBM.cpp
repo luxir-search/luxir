@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
+#include "test/BenchmarkReadIndex.h"
 #include "test/StorageTestUtils.h"
 #include <algorithm>
 #include <array>
@@ -157,6 +159,7 @@ int64_t scoreTopKFingerprint(std::span<const ScoreDoc> docs) {
 ScoreTopKResult runFullTextScoreTopK(IndexReader& reader, std::string_view qterm,
                                      int32_t topK, bool skip,
                                      bool useFrontierBound = true) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   TermQuery query("body_w", qterm, 1.0f, useFrontierBound);
@@ -198,6 +201,7 @@ ScoreTopKResult runFullTextScoreTopKDisjunction(IndexReader& reader,
                                                 std::string_view rareTerm,
                                                 int32_t topK,
                                                 bool skip, bool disMax = false) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   TermQuery common("body_w", commonTerm);
@@ -243,6 +247,7 @@ ScoreTopKResult runFullTextScoreTopKDisjunction(IndexReader& reader,
 ScoreTopKResult runCrossSegmentAccumulatorTopK(IndexReader& reader, int32_t topK,
                                                bool allowPruning,
                                                MaxScoreAccumulator* accumulator) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   TermQuery query("body_w", "needle");
@@ -272,6 +277,7 @@ ScoreTopKResult runCrossSegmentAccumulatorTopK(IndexReader& reader, int32_t topK
 }
 
 ScoreTopKResult runMsmWandTopK(IndexReader& reader, int32_t topK, MsmWandMode mode) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   TermQuery a("body_w", "wand_a");
@@ -328,6 +334,7 @@ ScoreTopKResult runMsmWandTopK(IndexReader& reader, int32_t topK, MsmWandMode mo
 
 ScoreTopKResult runClusteredDisjunctionTopK(IndexReader& reader, int32_t topK,
                                             DisjunctionMaxScoreMode mode) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   TermQuery common("body_w", "common");
@@ -740,6 +747,7 @@ ScoreTopKResult runMultiTermDisjunctionTopK(IndexReader& reader,
                                             const std::vector<std::string>& terms,
                                             int32_t topK, bool useFrontier,
                                             bool skip = true) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   std::vector<TermQuery> queries;
@@ -805,6 +813,7 @@ ScoreTopKResult runBulkOrPullDisjunctionTopK(IndexReader& reader,
                                              int32_t topK, bool useBulk,
                                              int32_t domainStep = 0,
                                              bool domainArray = false) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   std::vector<TermQuery> queries;
@@ -904,6 +913,7 @@ void buildPhraseFilterBenchIndex(CollectionHelper& helper, int64_t nDocs,
 }
 
 ScoreTopKResult runPhraseFilterConjunctionTopK(IndexReader& reader, int32_t topK) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   std::vector<std::string_view> terms = {"alpha", "beta"};
@@ -1025,6 +1035,7 @@ void buildFullTextBenchIndex(CollectionHelper& helper, int64_t nDocs, std::span<
 //
 static void BM_FullTextFacet(benchmark::State& state, int64_t nDocs, std::string_view shape,
                              std::string_view qterm, bool para) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
 
   if (luxir::unit_tests) {
@@ -1108,6 +1119,7 @@ static void BM_FullTextFacet(benchmark::State& state, int64_t nDocs, std::string
 //
 static void BM_FullTextScoreTopK(benchmark::State& state, int64_t nDocs, std::string_view shape,
                                  std::string_view qterm, bool skip) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
   constexpr int32_t topK = 100;
 
@@ -1124,7 +1136,9 @@ static void BM_FullTextScoreTopK(benchmark::State& state, int64_t nDocs, std::st
     buildFullTextBenchIndex(helper, nDocs, docsPerSeg);
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
 
   ScoreTopKResult exhaustive = runFullTextScoreTopK(*reader, qterm, topK, false);
   ScoreTopKResult pruned = runFullTextScoreTopK(*reader, qterm, topK, true);
@@ -1167,6 +1181,7 @@ static void BM_FullTextScoreTopKDisjunction(benchmark::State& state, int64_t nDo
                                             std::string_view commonTerm,
                                             std::string_view rareTerm,
                                             bool skip, bool disMax = false) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;  // TODO: actually get from IW?
   constexpr int32_t topK = 100;
 
@@ -1183,7 +1198,9 @@ static void BM_FullTextScoreTopKDisjunction(benchmark::State& state, int64_t nDo
     buildFullTextBenchIndex(helper, nDocs, docsPerSeg);
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
 
   ScoreTopKResult exhaustive = runFullTextScoreTopKDisjunction(*reader, commonTerm, rareTerm, topK, false, disMax);
   ScoreTopKResult pruned = runFullTextScoreTopKDisjunction(*reader, commonTerm, rareTerm, topK, true, disMax);
@@ -1227,6 +1244,7 @@ static void BM_FullTextScoreTopKDisjunction(benchmark::State& state, int64_t nDo
 //
 static void BM_FullTextScoreTopKDisjunctionClustered(benchmark::State& state,
                                                      DisjunctionMaxScoreMode mode) {
+  luxir::test::TestReadScope reads;
   int64_t clusteredDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
       : 1'000'000;
@@ -1241,7 +1259,9 @@ static void BM_FullTextScoreTopKDisjunctionClustered(benchmark::State& state,
     builtShape = docsPerSeg;
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
 
   ScoreTopKResult exhaustive = runClusteredDisjunctionTopK(
     *reader, topK, DisjunctionMaxScoreMode::Exhaustive);
@@ -1294,14 +1314,18 @@ static bool ensureDisMaxMultiFieldIndex(CollectionHelper& helper, int64_t nDocs)
 // Plain summing disjunctions: collectTopK drives the pull scorer with a rising
 // floor, including its essential/non-essential split and candidate probes.
 static void BM_FullTextScoreTopKPullOr(benchmark::State& state, int clauses) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 10;
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2'000) : 500'000;
   CollectionHelper helper("dismax_multifield_bm");
   bool reuseIndex = ensureDisMaxMultiFieldIndex(helper, nDocs);
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
   const char* terms[] = {"t1", "t80", "t600", "t4000", "t12", "t300", "t1200", "t9000"};
 
   auto runQuery = [&](bool pruning) {
+    BenchmarkReadRequest readRequest;
     MemPool pool;
     Query::Context context(pool, *reader);
     auto optional = pool.make_span<Query*>(clauses);
@@ -1354,6 +1378,7 @@ static void BM_FullTextScoreTopKPullOr(benchmark::State& state, int clauses) {
 //
 static void BM_DisMaxMultiField(benchmark::State& state, float tie, bool forward,
                                 bool headTerms = false, bool singleTerm = false) {
+  luxir::test::TestReadScope reads;
   using DisMaxScorer = BooleanQuery::MaxScoreDisjunctionScorerT<true>;
   constexpr int32_t topK = 10;
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2'000) : 500'000;
@@ -1362,6 +1387,7 @@ static void BM_DisMaxMultiField(benchmark::State& state, float tie, bool forward
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
 
   auto runQuery = [&](bool pruning) {
+    BenchmarkReadRequest readRequest;
     MemPool pool;
     Query::Context context(pool, *reader);
     auto fieldClause = [&](const char* field, std::span<const char* const> terms) -> Query* {
@@ -1524,12 +1550,14 @@ static std::string clauseFloorRoute(Query::Scorer* scorer, int64_t& visits) {
 
 static void BM_ClauseFloorForwarding(benchmark::State& state, ClauseFloorQuery shape,
                                      bool forward, bool bulk = false) {
+  luxir::test::TestReadScope reads;
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2'000) : 500'000;
   CollectionHelper helper("dismax_multifield_bm");
   ensureDisMaxMultiFieldIndex(helper, nDocs);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   std::string route;
   auto runQuery = [&](bool pruning, bool inspect) {
+    BenchmarkReadRequest readRequest;
     MemPool pool;
     Query::Context context(pool, *reader);
     auto* query = clauseFloorQuery(pool, shape);
@@ -1602,6 +1630,7 @@ static void BM_ClauseFloorForwarding(benchmark::State& state, ClauseFloorQuery s
 //
 static void BM_FullTextScoreTopKCrossSegmentAccumulator(benchmark::State& state,
                                                         CrossSegmentAccumulatorMode mode) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   std::vector<int32_t> docsPerSeg;
   if (luxir::unit_tests) {
@@ -1618,7 +1647,9 @@ static void BM_FullTextScoreTopKCrossSegmentAccumulator(benchmark::State& state,
     builtShape = docsPerSeg;
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
 
   ScoreTopKResult exhaustive = runCrossSegmentAccumulatorTopK(*reader, topK, false, nullptr);
   ScoreTopKResult local = runCrossSegmentAccumulatorTopK(*reader, topK, true, nullptr);
@@ -1667,6 +1698,7 @@ static void BM_FullTextScoreTopKCrossSegmentAccumulator(benchmark::State& state,
 // driving once the top-k threshold rises.
 //
 static void BM_FullTextScoreTopKMsmWand(benchmark::State& state, MsmWandMode mode) {
+  luxir::test::TestReadScope reads;
   int64_t msmDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
       : 1'000'003;
@@ -1681,7 +1713,9 @@ static void BM_FullTextScoreTopKMsmWand(benchmark::State& state, MsmWandMode mod
     builtMsmDocs = msmDocs;
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
 
   ScoreTopKResult exhaustive = runMsmWandTopK(*reader, topK, MsmWandMode::Exhaustive);
   ScoreTopKResult wand = runMsmWandTopK(*reader, topK, MsmWandMode::Wand);
@@ -1722,6 +1756,7 @@ static void BM_FullTextScoreTopKMsmWand(benchmark::State& state, MsmWandMode mod
 // have similar norms, so per-block minNorm should be a useful pruning bound.
 //
 static void BM_FullTextScoreTopKClustered(benchmark::State& state, bool skip) {
+  luxir::test::TestReadScope reads;
   int64_t clusteredDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(1'000)
       : 1'000'000;
@@ -1731,7 +1766,9 @@ static void BM_FullTextScoreTopKClustered(benchmark::State& state, bool skip) {
   CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
   IndexWriter iw(iwSnapshots);
   buildClusteredScoreTopKIndex(iw, clusteredDocs);
-  auto reader = iw.snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(iw);
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
 
   ScoreTopKResult exhaustive = runFullTextScoreTopK(*reader, "hot", topK, false);
   ScoreTopKResult pruned = runFullTextScoreTopK(*reader, "hot", topK, true);
@@ -1771,6 +1808,7 @@ static void BM_FullTextScoreTopKClustered(benchmark::State& state, bool skip) {
 //
 static void BM_FullTextScoreTopKMultiTermFrontier(benchmark::State& state,
                                                   FrontierBoundMode mode, bool zipf) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
@@ -1795,7 +1833,9 @@ static void BM_FullTextScoreTopKMultiTermFrontier(benchmark::State& state,
     builtZipf = zipf;
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
   ScoreTopKResult t2 = runMultiTermDisjunctionTopK(*reader, terms, topK, true);
   ScoreTopKResult t1 = runMultiTermDisjunctionTopK(*reader, terms, topK, false);
   assertSameTopK(t2, t1);
@@ -1856,6 +1896,7 @@ enum class SkipQueryClass {
 static void BM_SkipEffectiveness(benchmark::State& state,
                                  SkipQueryClass queryClass,
                                  int32_t topK, bool useFrontier) {
+  luxir::test::TestReadScope reads;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(2'000)
       : 1'000'000;
@@ -2007,6 +2048,7 @@ static LadderResult runTermLadder(const std::string& text, LadderOp op, int32_t 
 static ScoreTopKResult exhaustiveTermLadder(IndexReader& reader,
                                             std::span<const std::string_view> terms,
                                             LadderOp op, int32_t topK) {
+  BenchmarkReadRequest readRequest;
   MemPool pool;
   Query::Context qContext(pool, reader);
   std::vector<TermQuery> queries;
@@ -2044,6 +2086,7 @@ static ScoreTopKResult exhaustiveTermLadder(IndexReader& reader,
 static void BM_TermLadder(benchmark::State& state, int64_t nDocs, std::string_view shape,
                           LadderOp op, int32_t rungs, int32_t topK, int64_t countLimit,
                           LadderCache cacheMode = LadderCache::Default) {
+  luxir::test::TestReadScope reads;
   int mergeFactor = 10;
   std::vector<int32_t> docsPerSeg;
   if (luxir::unit_tests) {
@@ -2131,6 +2174,7 @@ static void BM_FullTextScoreTopKBulkDisjunction(benchmark::State& state,
                                                 BulkDisjunctionCorpus corpus, bool useBulk,
                                                 int32_t domainStep,
                                                 bool domainArray) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   int64_t nDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(1'000)
@@ -2156,7 +2200,9 @@ static void BM_FullTextScoreTopKBulkDisjunction(benchmark::State& state,
     builtTerms = numTerms;
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
   ScoreTopKResult pull = runBulkOrPullDisjunctionTopK(
     *reader, terms, topK, false, domainStep, domainArray);
   ScoreTopKResult bulk = runBulkOrPullDisjunctionTopK(
@@ -2218,6 +2264,7 @@ LUXIR_NOINLINE static int64_t observeResultFp(const ScoreTopKResult& r) {
 }
 
 static void BM_FullTextScoreTopKPhraseFilterConjunction(benchmark::State& state, bool twoPhase) {
+  luxir::test::TestReadScope reads;
   constexpr int32_t topK = 100;
   constexpr int32_t filterStep = 64;
   constexpr int32_t adjacencyStep = 8;
@@ -2241,7 +2288,9 @@ static void BM_FullTextScoreTopKPhraseFilterConjunction(benchmark::State& state,
     builtAdjacencyStep = adjacencyStep;
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
 
   // Two-phase only changes WHEN positions are verified, not the match set, so it
   // must be byte-identical to the eager path. Verify that once, outside timing.
@@ -2299,6 +2348,7 @@ static void BM_FullTextScoreTopKPhraseFilterConjunction(benchmark::State& state,
 static void BM_FullTextScoreTopKFrontierBounds(benchmark::State& state,
                                                FrontierCorpus corpus,
                                                FrontierBoundMode mode) {
+  luxir::test::TestReadScope reads;
   int64_t corpusDocs = luxir::unit_tests
       ? LuxirTest::scaleTestWork(1'000)
       : 1'000'000;
@@ -2344,7 +2394,9 @@ static void BM_FullTextScoreTopKFrontierBounds(benchmark::State& state,
     qterm = "t100";
   }
 
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
+  auto reader = benchmarkReads.reader();
+  auto checkWarm = scope_guard([&] { if (!benchmarkReads.stayedWarm()) state.SkipWithError("cache fetched during warm measurement"); });
   ScoreTopKResult exhaustive = runFullTextScoreTopK(*reader, qterm, topK, false, true);
   ScoreTopKResult corner = runFullTextScoreTopK(*reader, qterm, topK, true, false);
   ScoreTopKResult frontier = runFullTextScoreTopK(*reader, qterm, topK, true, true);

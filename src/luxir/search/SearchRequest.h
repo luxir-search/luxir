@@ -12,6 +12,8 @@
 #include <memory_resource>
 #include <mutex>
 
+#include <boost/container/small_vector.hpp>
+
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/build.h"
 #include "luxir/LuxirConfig.h"
@@ -20,6 +22,7 @@
 #include "luxir/index/CommitSnapshot.h"
 #include "FilterCache.h"
 #include "RequestMemTracker.h"
+#include "luxir/store/ReadScope.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ExecutionWarnings.h"
 #include "luxir/query/MultiTermBudget.h"
@@ -33,8 +36,12 @@ namespace luxir {
 
 class FanoutScope;
 class SearchEngine;
+class SearchOp;
 class SearchResponse;
 class OwnershipRelation;
+class ProtobufSearchParser;
+class RootOp;
+enum class SourceSelectionTiming { ORDERED, EARLY };
 
 // Cumulative count of emitter pauses caused by reply() flow control.
 // Process-wide; read by tests and (eventually) server stats.
@@ -60,15 +67,63 @@ namespace build = luxir::api::build;
 // The top-level request for the SearchEngine.
 class Collection;
 class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
+  using Stage = Query::PlanningContext::Stage;
+
+  struct MaterializationActions {
+    void (*run)(void*);
+    void (*select)(void*, SourceSelectionTiming) = nullptr;
+    void (*declare)(void*, ReadDeclarer&) = nullptr;
+  };
+  struct MaterializationStep {
+    // An arena-owned op or domain plan.
+    void* owner;
+    const MaterializationActions* actions;
+  };
+  // The parser appends in execution construction order, including bindings.
+  boost::container::small_vector<MaterializationStep, 1> materializationSteps;
+  // The first unfinished step, including a failed step.
+  size_t materializationCursor = 0;
+  // Published after logical construction and kept through failure cleanup.
+  RootOp* logicalRoot = nullptr;
+  // INACTIVE permits standalone query planning before any op tree is parsed.
+  Stage stage = Stage::INACTIVE;
+  TermReadBatch termReadBatch;
+
+  class ReadPins final : public PinAccount {
+    std::atomic<uint64_t> retained = 0;
+    std::atomic<uint64_t> highWater = 0;
+    uint64_t limit = 0;  // Independent of the heap breaker; zero means unlimited.
+  public:
+    explicit ReadPins(uint64_t limit) : limit(limit) {}
+    ~ReadPins() override { assert(bytes() == 0); }
+    bool hasLimit() const { return limit != 0; }
+    bool allowsResidentRead() const noexcept override { return !hasLimit(); }
+    uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
+    uint64_t peak() const {
+      auto current = retained.load(std::memory_order_acquire);
+      return std::max(current, highWater.load(std::memory_order_relaxed));
+    }
+    void setLimit(uint64_t bytes);
+    void charge(uint64_t bytes) override;
+    void release(uint64_t bytes) noexcept override;
+  };
+
   struct ScopedState {
     std::shared_ptr<IndexReader> reader;
     std::shared_ptr<FilterCache::UseRegistry> uses;
+    // Engaged by a declaration or a Context using this view.
+    std::optional<TermFactsCache> termFacts;
     // Request-arena owned; the pair of paths fixes the direction of reduction.
     std::map<std::pair<std::string, std::string>, OwnershipRelation*> relations;
   };
   friend class SearchEngine;
+  friend class ProtobufSearchParser;
   void count(MetricOutcome outcome, std::chrono::steady_clock::time_point end);
   void settleFilterUses(bool completed) noexcept;
+  static void checkTermRead(void* request);
+  void runMaterializationSteps(bool cachedBase);
+  void materializeCached();
+  void resolveRemainingTermReads(const TermReadBatch::Demand& initiating);
 
 public:
   std::stop_source waitCancellation{std::nostopstate};
@@ -85,6 +140,9 @@ public:
   // An explain is prepared but never dispatched, so it does not count.
   std::chrono::steady_clock::time_point submitted;
   bool counting = false;
+  // Every returned document must have a stored _source (an export): one without
+  // fails the request instead of coming back null.
+  bool requireSource = false;
   SearchEngine& engine;
   const SearchConfig searchConfig;
   RequestMemTracker memoryTracker;
@@ -96,6 +154,10 @@ public:
   const ReqProto& proto;            // borrowed non-owning view over the request bytes
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
+private:
+  ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
+public:
+  ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
   // cache disabled: duplicate filters in separate operation trees share the
   // same borrowed or owned raw value and request-composed sets (admission also
@@ -118,8 +180,9 @@ public:
   std::string timeZoneError;
   MemPool requestPool;
 private:
-  // Registries can retain request memory charges. Destroy them before the
-  // request pool and tracker, and before releasing their reader pins.
+  // Lazy term facts for the root view, using requestPool.
+  std::optional<TermFactsCache> termFacts;
+  // Destroy the view caches and registries before the request pool and tracker.
   std::unique_ptr<std::map<std::string, ScopedState, std::less<>>> scopedStates;
 public:
   FanoutScope* tg = nullptr; // optional top-level fan-out scope for this request.
@@ -156,6 +219,7 @@ public:
   // is the engine seam that replaced the force_prepare wire arm (debug
   // machinery does not belong on the public API); nothing wire-facing sets it.
   bool testForcePrepare = false;
+  bool testForceOrdinalPoints = false; // Exercise point costs with all inputs resident.
 
   SearchRequest(SearchEngine& engine, const ReqProto& proto,
                 google::protobuf::Arena& arena,
@@ -163,11 +227,38 @@ public:
 
   virtual ~SearchRequest();
 
+  ReadScope makeReadScope() {
+    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins));
+  }
+
+  uint64_t readPinnedBytes() const { return readPins.bytes(); }
+  uint64_t readPinnedPeak() const { return readPins.peak(); }
+  bool hasReadPinLimit() const { return readPins.hasLimit(); }
+  // Set before submitting the request or pinning any parts; zero means unlimited.
+  void setReadPinLimit(uint64_t bytes) { readPins.setLimit(bytes); }
+
+  void addMaterializationStep(SearchOp& op);
+
+  template <auto Run, auto Declare = nullptr, typename Owner>
+  void addMaterializationStep(Owner& owner) {
+    assert(stage == Stage::LOGICAL);
+    static constexpr auto actions = [] {
+      MaterializationActions result{[](void* object) { (static_cast<Owner*>(object)->*Run)(); }};
+      if constexpr (Declare != nullptr) {
+        result.declare = [](void* object, ReadDeclarer& reads) { (static_cast<Owner*>(object)->*Declare)(reads); };
+      }
+      return result;
+    }();
+    materializationSteps.push_back({&owner, &actions});
+  }
+
+  // Run the logical plan's recorded steps serially with readScope bound.
+  void materialize();
+
   // Parsing and returned fields pin each additional view once, under mutex.
   // The map has no allocation until
   // a request crosses a space boundary; registry identities never cross it.
   const std::shared_ptr<IndexReader>& pinView(std::string_view path);
-  const std::shared_ptr<FilterCache::UseRegistry>& uses(IndexReader& view);
   OwnershipRelation& ownershipRelation(IndexReader& many, IndexReader& one);
   Query::PlanningContext* createPlanningContext(IndexReader& view);
   size_t scopedViewCountForTests() const noexcept { return scopedStates ? scopedStates->size() : 0; }
@@ -323,6 +414,11 @@ inline void SearchRequest::fillExecutionProfile(SearchResponse& response) {
   if (!proto.profile) return;
 
   auto& profile = response.proto.profile.emplace();
+  profile.heap_bytes = memoryTracker.bytes();
+  profile.heap_peak_bytes = memoryTracker.peak();
+  profile.pinned_bytes = readPinnedBytes();
+  profile.pinned_peak_bytes = readPinnedPeak();
+  profile.pin_protection = readScope.protection();
   auto* outOps = build::allocArray(profile.ops, executionProfileOps.size(), response.mr);
   for (std::size_t opIndex = 0; opIndex < executionProfileOps.size(); opIndex++) {
     auto& state = *executionProfileOps[opIndex];

@@ -21,13 +21,16 @@ public:
     if (every) return;
     auto bitmap = fieldInfo.docsBitmap();
     assert(bitmap);
-    if (!bits.set(reader.core().slice(bitmap)) || bits.empty()) {
+    if (!bits.set(reader.core().slice(bitmap, PartKind::DOCS_BITMAP)) || bits.empty()) {
       segmentReadContext(reader.core(), fieldInfo, bitmap.location.filenum()).invalid("invalid docs bitmap");
     }
   }
 
   // Standalone columns have one value per doc and no docs bitmap.
   explicit DocsReader(int32_t docsWithField) : count(docsWithField), every(docsWithField != 0) {}
+
+  // A bound DOC_ID column carries presence in its values.
+  DocsReader(int32_t docsWithField, int32_t maxDoc) : count(docsWithField), every(count == maxDoc) {}
 
   int32_t docsWithField() const noexcept { return count; }
   bool noRows() const noexcept { return count == 0; }

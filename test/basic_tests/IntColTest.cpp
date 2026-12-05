@@ -1,18 +1,22 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/PostingsReader.h"
 #include "gtest/gtest.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestIndex.h"
 #include "test/TestUtils.h"
 #include <numeric>
+#include <random>
 #include <vector>
 
 #include "luxir/index/IntColWriter.h"
+#include "luxir/search/ops/DomainIter.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -426,9 +430,10 @@ TEST_F(IntColTest, linearPackFormatCorners) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("numeric");
-    auto hold = in->acquire({0, in->size()});
-    InputStream input = hold.stream();
-    IntColReader reader(input.ptr(data.columnLoc),
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream input = InputStream(hold.data(), hold.data() + hold.size());
+    IntColReader reader(std::span(input.ptr(data.columnLoc), data.blocksBytes),
                         std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                         data.numValues);
     EXPECT_EQ(reader.numValues(), (int64_t)expected.size());
@@ -562,9 +567,10 @@ TEST_F(IntColTest, leafVisitOrders) {
   out.close();
   dir.finishFile(*file);
   auto in = dir.openFile("numeric");
-  auto hold = in->acquire({0, in->size()});
-  InputStream input = hold.stream();
-  IntColReader reader(input.ptr(data.columnLoc),
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream input = InputStream(hold.data(), hold.data() + hold.size());
+  IntColReader reader(std::span(input.ptr(data.columnLoc), data.blocksBytes),
                       std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                       data.numValues);
 
@@ -583,31 +589,39 @@ TEST_F(IntColTest, leafVisitOrders) {
   EXPECT_EQ((field_parts::ScalarBounds{-2, 12}), data.bounds);
 }
 
-// Merges rewrite columns through the writer, so a merged column carries
-// orders over its merged leaves, not either input's.
+// A copied block carries its payload and zones. The leaf orders and sketch
+// span the concatenated output, including the tail that needs encoding.
 TEST_F(IntColTest, leafVisitOrdersAfterMerge) {
   TestIndex testIndex;
-  TestField f(testIndex, "foo_i");
-  for (int32_t seg = 0; seg < 2; seg++) {
-    f.startIndexing();
-    for (int32_t doc = 0; doc < 3000 + 700 * seg; doc++) {
-      f.add(doc, (int64_t)(((uint32_t)(doc + 5000 * seg) * 2654435761u)
-                           % 100000));
+  TestField field(testIndex, "foo_i");
+  std::vector<int64_t> expected;
+  constexpr int block = IntColWriter::BLOCK_SIZE;
+  for (int seg = 0; seg < 2; ++seg) {
+    field.startIndexing();
+    SplitMix64 random(157 + seg);
+    for (int doc = 0; doc < block * 3 + seg * 99; ++doc) {
+      int64_t value = doc < block ? 0 : doc < block * 2 ? doc * 13 : (int64_t)random();
+      field.add(doc, value);
+      expected.push_back(value);
     }
     testIndex.flush();
   }
+  int64_t copied = 0;
+  Signal::listen("mergeNumericBlocksCopied", [&](void* blocks, void*, void*) -> void* {
+    copied += *(int64_t*)blocks;
+    return nullptr;
+  });
+  auto clean = scope_guard([] { Signal::unlisten("mergeNumericBlocksCopied"); });
   testIndex.iw->mergeSegments();
-  f.startReading();
-  ASSERT_TRUE(f.nextSegment());
+  ASSERT_EQ(6, copied);
+  field.startReading();
+  ASSERT_TRUE(field.nextSegment());
   ASSERT_EQ(1, testIndex.reader->segments().size());
-  ASSERT_EQ(6700, f.colReader->numValues());
-  expectLeafVisitOrders(*f.colReader);
-  std::vector<int64_t> merged;
-  IntColReader::SparseValues values(*f.colReader);
-  for (int64_t rank = 0; rank < 6700; rank++) {
-    merged.push_back(values.valueAt(rank));
-  }
-  expectValueSketch(*f.colReader, merged);
+  ASSERT_EQ(expected.size(), field.colReader->numValues());
+  expectLeafVisitOrders(*field.colReader);
+  IntColReader::SparseValues values(*field.colReader);
+  for (size_t rank = 0; rank < expected.size(); ++rank) ASSERT_EQ(expected[rank], values.valueAt(rank)) << rank;
+  expectValueSketch(*field.colReader, expected);
 }
 
 // Sketch estimates: exact on a column the tails cover, ties included; on a
@@ -627,9 +641,10 @@ TEST_F(IntColTest, valueSketchEstimates) {
     out.close();
     dir.finishFile(*file);
     auto in = dir.openFile("numeric");
-    auto hold = in->acquire({0, in->size()});
-    InputStream input = hold.stream();
-    IntColReader reader(input.ptr(data.columnLoc),
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream input = InputStream(hold.data(), hold.data() + hold.size());
+    IntColReader reader(std::span(input.ptr(data.columnLoc), data.blocksBytes),
                         std::span(input.ptr(data.columnLoc + data.columnMetaOff), data.indexBytes),
                         data.numValues);
     auto sorted = expectValueSketch(reader, values);
@@ -709,7 +724,7 @@ TEST_F(IntColTest, valueSketchEstimates) {
 TEST_F(IntColTest, valueSketchOnlyForSortableColumns) {
   CollectionHelper helper("sketch_presence");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   for (int32_t seg = 0; seg < 2; seg++) {
     std::vector<Doc> docs;
     for (int64_t v = 0; v < 700; v++) {
@@ -940,8 +955,9 @@ TEST_F(IntColTest, testMono) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("mono");
-    auto hold = in->acquire({0, in->size()});
-    InputStream is = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream is = InputStream(hold.data(), hold.data() + hold.size());
     MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
 
     ASSERT_EQ(data.numValues, r.numValues());
@@ -965,8 +981,9 @@ TEST_F(IntColTest, testMono) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("mono");
-    auto hold = in->acquire({0, in->size()});
-    InputStream is = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream is = InputStream(hold.data(), hold.data() + hold.size());
     //   MonoReader(InputStream& columnIS, int64_t loc, int64_t metaOff, int64_t nValues) : nValues(nValues)
 
     MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
@@ -1008,8 +1025,9 @@ TEST_F(IntColTest, testMonoRepeatedValues) {
   dir.finishFile(*file);
   
   auto in = dir.openFile("mono");
-  auto hold = in->acquire({0, in->size()});
-  InputStream is = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream is = InputStream(hold.data(), hold.data() + hold.size());
   MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
   
   ASSERT_EQ(data.numValues, r.numValues());
@@ -1041,8 +1059,9 @@ TEST_F(IntColTest, monoValuesAtSpansBlockBoundaries) {
   dir.finishFile(*file);
 
   auto in = dir.openFile("mono");
-  auto hold = in->acquire({0, in->size()});
-  InputStream input = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream input = InputStream(hold.data(), hold.data() + hold.size());
   MonoReader reader(input, data.columnLoc, data.columnMetaOff, data.numValues);
 
   EXPECT_EQ(reader.valuesAt(0),
@@ -1071,8 +1090,9 @@ TEST_F(IntColTest, monoFractionalSlope) {
   dir.finishFile(*file);
 
   auto in = dir.openFile("mono");
-  auto hold = in->acquire({0, in->size()});
-  InputStream input = hold.stream();
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  InputStream input = InputStream(hold.data(), hold.data() + hold.size());
   NumBlockInfo info;
   memcpy(&info,
          input.ptr(data.columnLoc + data.columnMetaOff), sizeof(info));
@@ -1123,8 +1143,9 @@ TEST_F(IntColTest, testMonoBig) {
     dir.finishFile(*file);
 
     auto in = dir.openFile("mono");
-    auto hold = in->acquire({0, in->size()});
-    InputStream is = hold.stream();
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+    InputStream is = InputStream(hold.data(), hold.data() + hold.size());
     MonoReader r(is, data.columnLoc, data.columnMetaOff, data.numValues);
 
     // confirm stateless value retrieval
@@ -1164,7 +1185,7 @@ TEST_F(IntColTest, testMonoBig) {
 TEST_F(IntColTest, denseAfterFlushAndMerge) {
   CollectionHelper helper("dense_int");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   auto expectDense = [&](std::vector<bool> dense, int64_t sum) {
     auto reader = writer->snapshots.readers.getReader();
     ASSERT_EQ(dense.size(), reader->segments().size());
@@ -1175,6 +1196,7 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
         auto* fieldInfo = segment.postingsReader().fieldInfo(field);
         ASSERT_TRUE(fieldInfo != nullptr);
         IntColReader column(segment.postingsReader(), *fieldInfo);
+        EXPECT_EQ(field == "x_i", column.leafMeta().leafSum(0).has_value());
         EXPECT_EQ(dense[s], column.docsReader().allRows()) << field << " " << s;
         EXPECT_EQ(dense[s], column.docsWithField() == maxDoc) << field;
       }
@@ -1221,4 +1243,130 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
                            UpdateMessage::COMMIT).success);
   ASSERT_TRUE(mergeAll());
   expectDense({true}, 18);
+}
+
+TEST_F(IntColTest, exactLeafSumsFollowTheSketch) {
+  constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
+  std::mt19937_64 random(7);
+  std::vector<int64_t> values(2 * IntColReader::BLOCK_SIZE + 37);
+  for (auto& value : values) value = (int64_t)random();
+  std::fill_n(values.begin(), LEAF, INT64_MAX);
+  std::fill_n(values.begin() + LEAF, LEAF, INT64_MIN);
+  RAMDir dir;
+  auto file = dir.createFile("numeric");
+  OutputStream out(file.get());
+  IntColWriter writer(out, true, true);
+  for (int64_t value : values) writer.addInt64(value);
+  auto data = writer.finish();
+  out.close();
+  dir.finishFile(*file);
+  auto in = dir.openFile("numeric");
+  OperationReadScope holdReads;
+  auto bytes = holdReads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::COLUMN).whole());
+  std::span index(bytes.data() + data.columnLoc + data.columnMetaOff, data.indexBytes);
+  IntColReader reader(bytes.subspan(data.columnLoc, data.blocksBytes), index, data.numValues);
+  expectLeafVisitOrders(reader);
+  expectValueSketch(reader, values);
+  const auto& leaves = reader.leafMeta();
+  for (int64_t i = 0; i < leaves.numLeafZones(); i++) {
+    __int128 expected = 0;
+    for (int64_t rank = i * LEAF; rank < std::min((i + 1) * LEAF, data.numValues); rank++) {
+      expected += values[rank];
+    }
+    ASSERT_TRUE(leaves.leafSum(i).has_value());
+    EXPECT_EQ(expected, *leaves.leafSum(i));
+  }
+  // The full trailer can be omitted. A partial trailer is corrupt.
+  ASSERT_FALSE(NumColumnFormat::LeafMeta::decode(index.first(index.size() - 1), data.numValues));
+  auto noSums = NumColumnFormat::LeafMeta::decode(
+      index.first(index.size() - leaves.numLeafZones() * sizeof(NumColumnFormat::LeafSum)), data.numValues);
+  ASSERT_TRUE(noSums);
+  EXPECT_FALSE(noSums->leafSum(0));
+}
+
+// forEachIntColBatch hands over exactly the values, and the missing count,
+// of the doc walk, in its order, whatever the domain covers of each frame.
+TEST_F(IntColTest, batchWalkMatchesDocWalk) {
+  constexpr int32_t N = 3 * 4096 + 777;
+  auto build = [](TestIndex& index, TestField& field, bool sparse) {
+    field.startIndexing();
+    for (int32_t doc = 0; doc < N; doc++) {
+      if (!sparse || doc % 3 != 0) field.add(doc, (int64_t)doc * 31 % 1009 - 500);
+    }
+    index.flush();
+    field.startReading();
+    EXPECT_NE(-1, field.nextDoc());
+  };
+  TestIndex denseIndex, sparseIndex;
+  TestField dense(denseIndex, "dense_i"), sparse(sparseIndex, "sparse_i");
+  build(denseIndex, dense, false);
+  build(sparseIndex, sparse, true);
+  ASSERT_TRUE(dense.colReader->leafBounded());
+  ASSERT_FALSE(sparse.colReader->leafBounded());
+
+  auto walk = [](DocSet* domain, IntColReader& col, bool batch) {
+    std::vector<int64_t> values;
+    int64_t missing = 0;
+    if (!batch) {
+      forEachIntColValue(domain, col, N, missing,
+                         [&](int32_t, int64_t v) { values.push_back(v); });
+    } else {
+      forEachIntColBatch(domain, col, N, missing, [&](std::span<const int64_t> span) {
+        EXPECT_LE(span.size(), 1024u);
+        values.insert(values.end(), span.begin(), span.end());
+      });
+    }
+    return std::pair(std::move(values), missing);
+  };
+
+  RAMBitDocSet all(N), half(N), runs(N);
+  for (int32_t doc = 0; doc < N; doc++) {
+    all.mutableBits().set(doc);
+    if (doc % 2 == 0) half.mutableBits().set(doc);
+    // Whole frames in, whole frames out, and one frame with a hole.
+    if ((doc / 128) % 3 != 0 && doc != 300) runs.mutableBits().set(doc);
+  }
+  for (DocSet* domain : std::initializer_list<DocSet*>{nullptr, &all, &half, &runs}) {
+    auto expected = walk(domain, *dense.colReader, false);
+    EXPECT_EQ(expected, walk(domain, *dense.colReader, true));
+  }
+  auto expected = walk(nullptr, *sparse.colReader, false);
+  EXPECT_EQ(expected, walk(nullptr, *sparse.colReader, true));
+
+  ArrDocSet array(std::vector<int32_t>{0, 127, 4096, N - 1});
+  EXPECT_EQ(walk(&array, *dense.colReader, false), walk(&array, *dense.colReader, true));
+  EXPECT_EQ(walk(&half, *sparse.colReader, false), walk(&half, *sparse.colReader, true));
+}
+
+TEST_F(IntColTest, arrayValuesSpanBatchBoundaries) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& field = schema.field("values_is");
+  field.type = api::FieldDef::FieldClass::INT;
+  field.multi = api::FieldDef::MultiMode::ARRAY;
+  schema.set(helper.collection());
+
+  // An unsorted array with equal values straddling both batch boundaries.
+  std::vector<int64_t> expected;
+  for (int i = 0; i < 2053; ++i) expected.push_back(((i + 1) / 2) * 17 % 61);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "values_is", expected), flatdoc("id", "b")},
+                              UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  auto& postings = segment.postingsReader();
+  IntColReader col(postings, *postings.fieldInfo("values_is"));
+
+  ArrDocSet both(std::vector<int32_t>{0, 1});
+  for (DocSet* domain : std::initializer_list<DocSet*>{nullptr, &both}) {
+    int64_t missing = 0;
+    std::vector<size_t> sizes;
+    std::vector<int64_t> values;
+    forEachIntColBatch(domain, col, segment.maxDoc(), missing, [&](std::span<const int64_t> batch) {
+      sizes.push_back(batch.size());
+      values.insert(values.end(), batch.begin(), batch.end());
+    });
+    EXPECT_EQ((std::vector<size_t>{1024, 1024, 5}), sizes);
+    EXPECT_EQ(expected, values);
+    EXPECT_EQ(1, missing);
+  }
 }

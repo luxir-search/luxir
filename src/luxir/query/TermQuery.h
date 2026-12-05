@@ -33,6 +33,7 @@ public:
 
   class Scorer;
   class TermBulkScorer;
+  static inline bool disableScoredBulkForTests = false;
   static inline bool disableCandidateLeapfrogForTests = false;
 
   TermQuery(std::string_view field, std::string_view term, float boost = 1.0f,
@@ -107,6 +108,8 @@ public:
     return hasInjectedTermStats ? injectedTermStats : cachedTermInfo.termStats;
   }
 
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
+
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
 
@@ -129,7 +132,8 @@ public:
       if (!needScores) traits |= IS_CONSTANT_SCORING;
       cachedFieldInfo = context.getCachedFieldInfo(query.getField());
       if (cachedFieldInfo != nullptr) {
-        cachedTermInfo = context.getCachedTerminfo(*cachedFieldInfo, query.getTerm());
+        cachedTermInfo = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerm(),
+            TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
       }
       // Only set up the BM25 sim scorer when this clause's score is actually
       // read. FuzzyQuery injects blended stats per clause, so those scorers are
@@ -186,6 +190,9 @@ public:
       auto* fieldInfo = cachedFieldInfo->segInfos.at(segment.ord); // this fieldInfo can't be null at this point
       luxir::NormsReader* normsReader = nullptr;
       if (fieldInfo->norms()) {
+#ifndef NDEBUG
+        cachedFieldInfo->assertNormsReady((size_t)segment.ord);
+#endif
         normsReader = targetPool.make<luxir::NormsReader>(segment.postingsReader(), *fieldInfo);
       } else if (FieldType::storage(fieldInfo->type) == FieldType::Storage::TEXT) {
         // A text segment written without norms (norms: false or index_options: docs).
@@ -318,6 +325,7 @@ public:
           };
         }
         if (bulkContext.requireFilterConsumption || cost() == 0) return {};
+        if (disableScoredBulkForTests && use == BulkUse::SCORED_WINDOWS) return {};
         BulkPlan plan{
           BulkAnswer::YES,
           BulkAnswer::YES,
@@ -452,6 +460,7 @@ public:
                                                       competitiveGroupCursor);
         competitiveGroupCursor = landing.group;
         if (landing.doc == PostingsReader::END) {
+          docsEnum.discardRemaining();
           return PostingsReader::END;
         }
         competitiveUpTo = landing.lastDoc;
@@ -484,10 +493,6 @@ public:
 
     int32_t nextCompetitive() {
       return competitivePosting(docsEnum.nextDoc());
-    }
-
-    int32_t advanceCompetitive(int32_t target) {
-      return competitivePosting(docsEnum.advance(target));
     }
 
     int32_t next() override {
@@ -719,27 +724,25 @@ public:
       return write;
     }
 
-    int32_t fillScoreBlockScalar(int32_t* docs, float* scores, int32_t count, int32_t upTo,
-                                 bool includeCurrent) {
-      assert(count >= 0);
-      int32_t filled = 0;
+    int32_t firstUnvisitedCompetitive() {
       int32_t doc = docsEnum.docId();
-      if (doc < 0) {
-        doc = nextCompetitive();
-      } else if (!includeCurrent) {
-        if (doc >= PostingsReader::END - 1) {
-          return 0;
-        }
-        doc = advanceCompetitive(doc + 1);
+      if (doc < 0 || docsEnum.currentDocConsumed()) {
+        return nextCompetitive();
       }
+      return doc;
+    }
+
+    int32_t fillScoreBlockScalar(int32_t* docs, float* scores, int32_t count, int32_t upTo) {
+      assert(count > 0);
+      int32_t filled = 0;
+      int32_t doc = firstUnvisitedCompetitive();
       while (filled < count && doc < upTo) {
         docs[filled] = doc;
         if (simScorer == nullptr) {
           scores[filled] = 0.0f;
         } else {
           int32_t tf = docsEnum.termFreq();
-          auto encodedNorm = lookupNorm(doc);
-          scores[filled] = boost * simScorer->score((float) tf, encodedNorm);
+          scores[filled] = scoreFreqWithNorm(tf, lookupNorm(doc));
         }
         filled++;
         doc = nextCompetitive();
@@ -749,11 +752,8 @@ public:
 
     // normBuf is bounded by the postings block size.
     LUXIR_NO_STACK_PROTECTOR
-    void fillScoresFromSpans(int32_t* docs, float* scores, std::span<const int32_t> blockDocs,
-                             std::span<const int32_t> blockFreqs, int32_t count) {
-      for (int32_t i = 0; i < count; i++) {
-        docs[i] = blockDocs[(size_t) i];
-      }
+    void fillScoresFromSpans(float* scores, const int32_t* docs, const int32_t* freqs,
+                             int32_t count) {
       if (simScorer == nullptr) {
         std::fill(scores, scores + count, 0.0f);
         return;
@@ -762,16 +762,13 @@ public:
         assert(count <= Postings::DOCS_BLOCK_SIZE);
         uint8_t normBuf[Postings::DOCS_BLOCK_SIZE];
         for (int32_t i = 0; i < count; i++) {
-          int32_t doc = blockDocs[(size_t) i];
-          normBuf[i] = flatNormsBase[doc];
+          normBuf[i] = flatNormsBase[docs[i]];
         }
-        simScorer->scoreBlock(blockFreqs.data(), normBuf, boost, scores, count);
+        simScorer->scoreBlock(freqs, normBuf, boost, scores, count);
         return;
       }
       for (int32_t i = 0; i < count; i++) {
-        int32_t doc = blockDocs[(size_t) i];
-        auto encodedNorm = lookupNorm(doc);
-        scores[i] = boost * simScorer->score((float) blockFreqs[(size_t) i], encodedNorm);
+        scores[i] = scoreFreqWithNorm(freqs[i], lookupNorm(docs[i]));
       }
     }
 
@@ -784,7 +781,7 @@ public:
       // The scalar path owns exact impact-threshold skipping. The block span
       // path is used by BS1, which does not push child term thresholds.
       if (hasImpacts() && minCompetitiveScore > 0.0f) {
-        return fillScoreBlockScalar(docs, scores, count, upTo, true);
+        return fillScoreBlockScalar(docs, scores, count, upTo);
       }
 
       int32_t filled = 0;
@@ -808,13 +805,73 @@ public:
         if (used == 0) {
           break;
         }
-        fillScoresFromSpans(docs + filled, scores + filled, blockDocs, blockFreqs, used);
+        std::copy_n(blockDocs.data(), used, docs + filled);
+        fillScoresFromSpans(scores + filled, blockDocs.data(), blockFreqs.data(), used);
         docsEnum.consumeDocFreqBlock(used);
         filled += used;
 
         if (used < available) {
           break;
         }
+      }
+      return filled;
+    }
+
+    int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count,
+                                   int32_t upTo, DocSetProbe& accepted) override {
+      assert(count >= 0);
+      if (count == 0) return 0;
+      const bool competitive = hasImpacts() && minCompetitiveScore > 0.0f;
+      if (competitive && firstUnvisitedCompetitive() >= upTo) {
+        return 0;
+      }
+
+      int32_t filled = 0;
+      while (filled < count) {
+        auto [blockDocs, blockFreqs] = docsEnum.peekDocFreqBlock();
+        if (blockDocs.empty()) break;
+
+        int32_t end = upTo;
+        if (competitive) {
+          // Scalar fill includes the current posting even if it has no
+          // certificate. Subsequent postings must pass nextCompetitive().
+          int32_t certified = std::max(blockDocs.front(), competitiveUpTo);
+          if (certified < end) end = certified + 1;
+        }
+        auto span = blockDocs;
+        if (span.back() >= end) {
+          auto after = screaming::gallopLowerBound(span.data(), span.data() + span.size(), end);
+          span = span.first((size_t) (after - span.data()));
+        }
+        if (span.empty()) break;
+
+        int32_t slots = count - filled;
+        int32_t scratchDocs[Postings::DOCS_BLOCK_SIZE];
+        int32_t freqs[Postings::DOCS_BLOCK_SIZE];
+        // Intersect the whole span, even when only one output slot remains.
+        // Use scratch docs only when matches could overflow the output.
+        int32_t* matches = slots >= (int32_t) span.size() ? docs + filled : scratchDocs;
+        int32_t n = 0;
+        accepted.intersect(span, [&](int32_t doc, int32_t index) LUXIR_INLINE {
+          matches[n] = doc;
+          freqs[n++] = blockFreqs[(size_t) index];
+        });
+        int32_t used = (int32_t) span.size();
+        if (matches == scratchDocs) {
+          if (n >= slots) {
+            n = slots;
+            const int32_t* last = screaming::gallopLowerBound(
+                span.data(), span.data() + span.size(), matches[n - 1]);
+            used = (int32_t) (last - span.data()) + 1;
+          }
+          std::copy_n(matches, n, docs + filled);
+        }
+        if (n != 0) {
+          fillScoresFromSpans(scores + filled, docs + filled, freqs, n);
+          filled += n;
+        }
+        docsEnum.consumeDocFreqBlock(used);
+        if (competitive ? nextCompetitive() >= upTo : span.size() < blockDocs.size()) break;
       }
       return filled;
     }
@@ -1153,14 +1210,11 @@ public:
     int32_t windowStart = 0;
     int32_t windowEnd = 0;
     float minCompetitiveScore = std::numeric_limits<float>::lowest();
+    ArrayDocSetCursor candidates;
 
     void setWindowBounds(int32_t start, int32_t max) {
       windowStart = start;
-      int32_t requestedEnd = windowStart + kWindowSize;
-      if (requestedEnd < windowStart) {
-        requestedEnd = max;
-      }
-      windowEnd = std::min(std::min(requestedEnd, max), maxDoc);
+      windowEnd = start + std::min(kWindowSize, max - start);
     }
 
     void clearWindowBits() {
@@ -1200,10 +1254,7 @@ public:
       return total;
     }
 
-    bool acceptsDoc(DocSet* filter, int32_t doc) {
-      if (filter != nullptr && !filter->get(doc)) {
-        return false;
-      }
+    bool acceptsDoc(int32_t doc) {
       return windowFilter == nullptr
           || (windowFilter->probes() ? windowFilter->acceptsProbe(doc)
                                      : windowFilter->accepts(doc));
@@ -1217,12 +1268,81 @@ public:
       out.scores = outScores;
     }
 
+    bool hasFillFilter() const {
+      return windowFilter != nullptr && !windowFilter->probes();
+    }
+
+    bool prepareWindowFilter() {
+      return !hasFillFilter() || windowFilter->prepare(windowStart, windowEnd) != 0;
+    }
+
+    void compactScores(ScoreWindow& out, int32_t size) {
+      for (int32_t i = 0; i < size; i++) {
+        int32_t doc = outDocs[(size_t) i];
+        float score = outScores[(size_t) i];
+        if (acceptsDoc(doc) && score >= minCompetitiveScore) {
+          outDocs[(size_t) out.size] = doc;
+          outScores[(size_t) out.size] = score;
+          out.size++;
+        }
+      }
+    }
+
+    int32_t scoreArrayWindow(ScoreWindow& out, const ArrDocSet& filter,
+                             int32_t min, int32_t max) {
+      // A previous batch may have sought past its end. Keep that landing
+      // eligible when it is in range, and skip array IDs before it.
+      min = std::max(min, scorer->docId());
+      if (min >= max) {
+        out.max = max;
+        return PostingsReader::END;
+      }
+      int32_t n = candidates.take(filter, min, max, outDocs, windowEnd,
+                                  hasFillFilter() ? kWindowSize : max - min);
+      windowStart = n == 0 ? min : outDocs.front();
+      prepareOutputWindow(out);
+      skipCount(SkipStats::termArrayLeadWindows);
+      int32_t next = windowEnd >= max ? PostingsReader::END : windowEnd;
+      if (n == 0) return PostingsReader::END;
+      if (minCompetitiveScore > 0.0f && scorer->hasImpacts()) {
+        scorer->advanceShallow(windowStart);
+        if (scorer->getMaxScore(windowEnd - 1) < minCompetitiveScore) return next;
+      }
+      if (!prepareWindowFilter()) return next;
+      // Candidate scoring adds to its seed. Preserve negative zero when
+      // producing scores and use positive zero for unscored candidates.
+      std::fill_n(outScores.begin(), n, scorer->simScorer != nullptr ? -0.0f : 0.0f);
+      n = scorer->applyToCandidates(outDocs.data(), outScores.data(), n, true);
+      compactScores(out, n);
+      return next;
+    }
+
+    int32_t fillFilteredScores(const DocSet& filter, int32_t end) {
+      skipCount(SkipStats::termPostingsLeadWindows);
+      DocSetProbe accepted(&filter);
+      return scorer->fillAcceptedScoreBlock(outDocs.data(), outScores.data(),
+                                            kWindowSize, end, accepted);
+    }
+
+    int32_t scoreMatchBoundedWindow(ScoreWindow& out, const DocSet& filter,
+                                    int32_t doc, int32_t max) {
+      windowStart = doc;
+      windowEnd = max;
+      int32_t n = fillFilteredScores(filter, max);
+      if (n == kWindowSize) {
+        // Resume after the last accepted posting without decoding ahead.
+        windowEnd = outDocs[(size_t) n - 1] + 1;
+      }
+      prepareOutputWindow(out);
+      compactScores(out, n);
+      return windowEnd >= max ? PostingsReader::END : windowEnd;
+    }
+
     // Shared fill for the exhaustive window paths: term bits, then the
     // incoming DocSet, then the attached WindowFilter. Returns false when the
     // window filter proves the window empty before the term is consulted.
     bool fillFilteredWindowBits(DocSet* filter) {
-      if (windowFilter != nullptr && !windowFilter->probes()
-          && windowFilter->prepare(windowStart, windowEnd) == 0) {
+      if (!prepareWindowFilter()) {
         return false;
       }
       clearWindowBits();
@@ -1277,6 +1397,7 @@ public:
       // Leave the first posting unconsumed for intoBitSet. Its existing
       // block seek handles target on the first window.
       if (windowFilter != nullptr) windowFilter->reset();
+      candidates = {};
       windowStart = windowEnd = 0;
       minCompetitiveScore = std::numeric_limits<float>::lowest();
     }
@@ -1374,17 +1495,20 @@ public:
         scorer->setMinCompetitiveScore(minCompetitiveScore);
       }
 
+      if (filter != nullptr && filter->type == DocSet::ARRAY) {
+        return scoreArrayWindow(out, *(const ArrDocSet*) filter, min, max);
+      }
+
       int32_t doc = scorer->docId();
       if (doc < min) {
         doc = scorer->advanceCompetitiveFrom(min);
       }
+      if (filter != nullptr && doc < max && !hasFillFilter()
+          && this->minCompetitiveScore == std::numeric_limits<float>::lowest()) {
+        return scoreMatchBoundedWindow(out, *filter, doc, max);
+      }
       while (doc < max) {
-        windowStart = doc;
-        int32_t requestedEnd = windowStart + kWindowSize;
-        if (requestedEnd < windowStart) {
-          requestedEnd = max;
-        }
-        windowEnd = std::min(std::min(requestedEnd, max), maxDoc);
+        setWindowBounds(doc, max);
 
         int32_t upTo = scorer->advanceShallow(doc);
         if (upTo != PostingsReader::END) {
@@ -1407,8 +1531,13 @@ public:
         }
 
         prepareOutputWindow(out);
-        if (windowFilter != nullptr && !windowFilter->probes()
-            && windowFilter->prepare(windowStart, windowEnd) == 0) {
+        if (!prepareWindowFilter()) {
+          return windowEnd >= max ? PostingsReader::END : windowEnd;
+        }
+        if (filter != nullptr) {
+          compactScores(out, fillFilteredScores(*filter, windowEnd));
+          // The block cursor may still point at its last consumed posting.
+          // Resume at the range boundary, independent of the enum position.
           return windowEnd >= max ? PostingsReader::END : windowEnd;
         }
         int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
@@ -1419,7 +1548,7 @@ public:
           for (int32_t i = 0; i < n; i++) {
             int32_t matchedDoc = blockDocs[i];
             float score = blockScores[i];
-            if (acceptsDoc(filter, matchedDoc)
+            if (acceptsDoc(matchedDoc)
                 && score >= this->minCompetitiveScore) {
               assert(out.size < kWindowSize);
               out.docs[(size_t) out.size] = matchedDoc;

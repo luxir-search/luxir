@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/index/SegmentMerger.h"
 #include <oneapi/tbb/task_arena.h>
@@ -43,8 +44,8 @@ namespace {
 // The digest of the reference index written by IndexFormat::VERSION. A byte
 // change requires reviewing the format version. Writer choices among layouts
 // already supported by that version can change the digest within the version.
-constexpr uint64_t kReferenceVersion = 21;
-constexpr uint64_t kReferenceDigest = 0x39d7a563174c07de;
+constexpr uint64_t kReferenceVersion = 27;
+constexpr uint64_t kReferenceDigest = 0x502be0786e5143f1;
 
 constexpr IdFilter::Options REFERENCE_ID_FILTER = {.kind = IdFilter::Kind::BLOOM};
 
@@ -177,19 +178,22 @@ uint64_t buildMergedReferenceDigest() {
   CollectionHelper ch(node, "main");
   buildReferenceIndex(ch);
   auto reader = ch.getIndexWriter()->snapshots.readers.getReader();
-  std::vector<std::shared_ptr<SegmentCore>> inputs;
-  std::vector<LiveDocs*> live;
+  std::vector<MergeInput> inputs;
   for (const auto& segment : reader->segments()) {
-    inputs.push_back(segment.segmentCoreShared());
-    live.push_back(segment.liveDocs());
+    inputs.push_back({segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort});
   }
   RAMDir output;
   IndexRamBudget budget;
-  budget.setTotalBytes(1);
+  Signal::listen("mergeSerialLane", [&](void* pool, void* bytes, void*) -> void* {
+    if (pool == &budget) budget.setTotalBytes(budget.reservedBytes() + *(int64_t*)bytes + (64 << 10));
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("mergeSerialLane"); });
   StoredDictionaryRegistry dictionaries;
   PostingsWriter writer(output, 3, 1);
   writer.idFilterOptions = REFERENCE_ID_FILTER;
-  SegmentMerger merger(inputs, live, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
+  MergeReservations reserves(budget);
+  SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
   oneapi::tbb::task_arena serial(1);
   serial.execute([&] { merger.merge(); });
   std::vector<FileDescriptor> files;
@@ -228,6 +232,14 @@ void storeInt(std::string& bytes, size_t at, int32_t value) {
   std::memcpy(bytes.data() + at, &value, sizeof(value));
 }
 
+void installNextManifest(Directory& dir, api::IndexInfo& info) {
+  ++info.index_gen;
+  std::vector<std::byte> bytes;
+  ASSERT_TRUE(api::encode(info, bytes));
+  Manifest::write(dir, info.index_gen, bytes, info.writer_epoch);
+  IncarnationState::install(dir, Manifest::tip(info.index_gen, info.writer_epoch));
+}
+
 // Rehashes a deliberately changed catalog, so its decoder rather than the hash check sees it.
 void rehashCatalog(std::string_view file, api::CatalogRange& range) {
   if (range.offset <= file.size()) range.xxh3 = XXH3_64bits(file.data() + range.offset, file.size() - range.offset);
@@ -248,7 +260,7 @@ TEST_F(IndexFormatTest, referenceIndexBytesMatchFormatVersion) {
 TEST_F(IndexFormatTest, serialRootMergeBytesMatchReference) {
   auto digest = buildMergedReferenceDigest();
   ASSERT_EQ(digest, buildMergedReferenceDigest()) << "the serial merge is not deterministic";
-  EXPECT_EQ(0xfdd7089fdffbec8cULL, digest) << std::format("merged digest {:#x}", digest);
+  EXPECT_EQ(0xeaa142bc9b906475ULL, digest) << std::format("merged digest {:#x}", digest);
 }
 
 TEST_F(IndexFormatTest, otherFormatVersionFailsToLoad) {
@@ -319,7 +331,7 @@ TEST_F(IndexFormatTest, catalogSurvivesPublicationDeleteAndMerge) {
   LuxirNode node(config);
   CollectionHelper helper(node, "main");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "n_i", 11), flatdoc("id", "b", "n_i", 22)},
                               UpdateMessage::COMMIT).success);
   auto before = writer->snapshots.readers.getReader();
@@ -398,8 +410,9 @@ TEST_F(IndexFormatTest, malformedSegmentMetadataThrows) {
   auto wireFiles = toWire(files, arena);
   segment.files = wireFiles;
   auto originalBytes = original.openFile(file);
-  auto hold = originalBytes->acquire({0, originalBytes->size()});
-  std::string_view bytes(hold.bytes());
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*originalBytes, 0, originalBytes->size(), PartKind::CONTROL).whole());
+  std::string_view bytes(hold);
   auto footer = bytes.size() - sizeof(uint64_t);
   auto length = loadUnaligned<uint64_t>(bytes.data() + footer);
   InputStream in(bytes.data() + footer - length, bytes.data() + footer);
@@ -497,8 +510,9 @@ TEST_F(IndexFormatTest, invalidSpacePathAndRootCount) {
   ASSERT_TRUE(writer.finish());
 
   auto file = dir.openFile(Postings::getIndexFileName(Postings::segmentKey(1, 1), Postings::PRIMARY_FILE));
-  auto hold = file->acquire({0, file->size()});
-  std::string_view original(hold.bytes());
+  OperationReadScope holdReads;
+  auto hold = holdReads.scope.pin(ReadPart(*file, 0, file->size(), PartKind::CONTROL).whole());
+  std::string_view original(hold);
   auto footer = original.size() - sizeof(uint64_t);
   auto length = loadUnaligned<uint64_t>(original.data() + footer);
   auto directoryStart = footer - length;
@@ -535,8 +549,9 @@ TEST_F(IndexFormatTest, opensCatalogFromCopiedRange) {
   std::string bytes;
   {
     auto file = dir.openFile(name);
-    auto hold = file->acquire({range.offset, range.length});
-    bytes.assign(hold.getData(), hold.getLength());
+    OperationReadScope holdReads;
+    auto hold = holdReads.scope.pin(ReadPart(*file, range.offset, range.length, PartKind::CONTROL).whole());
+    bytes.assign(hold.data(), hold.size());
   }
 
   auto head = SegmentCatalog::readDirectory(bytes, range, source.files[0]);
@@ -564,9 +579,7 @@ TEST_F(IndexFormatTest, catalogHashMismatchIsCorruption) {
   auto range = catalogRangeFromManifest(segment.catalog);
   auto name = Postings::getIndexFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch), 0);
   auto readWhole = [&](const std::string& file) {
-    auto input = dir.openFile(file);
-    auto hold = input->acquire({0, input->size()});
-    return std::string(hold.getData(), hold.getLength());
+    return dir.readAll(file).value();
   };
   std::string bytes = readWhole(name);
   bytes[range.offset + range.length / 2] ^= 1;
@@ -612,9 +625,7 @@ TEST_F(IndexFormatTest, liveDocsCountDifferingFromManifestIsCorruption) {
   std::vector<Directory::FileInfo> files;
   dir.listFiles(files);
   for (const auto& descriptor : files) {
-    auto input = dir.openFile(descriptor.name);
-    auto hold = input->acquire({0, input->size()});
-    std::string bytes(hold.getData(), hold.getLength());
+    auto bytes = dir.readAll(descriptor.name).value();
     // The live count follows the magic, the format and maxDoc.
     if (descriptor.name == live) storeInt(bytes, Postings::LUXIR_HEADER.size() + sizeof(uint64_t) + sizeof(int32_t), 2);
     writeFile(copy, descriptor.name, bytes);
@@ -644,23 +655,50 @@ TEST_F(IndexFormatTest, manifestLiveCountAndSizeAreCheckedAtOpen) {
     std::vector<Directory::FileInfo> files;
     dir.listFiles(files);
     for (const auto& descriptor : files) {
-      auto input = dir.openFile(descriptor.name);
-      auto hold = input->acquire({0, input->size()});
-      std::string bytes(hold.getData(), hold.getLength());
+      auto bytes = dir.readAll(descriptor.name).value();
       if (descriptor.name == live) bytes.push_back('x');
       writeFile(copy, descriptor.name, bytes);
     }
     expectCorrupt([&] { IndexReader reader(copy); }, live, "differs from the manifest's");
   }
+  IndexReader previous(dir);
   for (int32_t count : {-1, 2}) {
     segment.live_docs = count;
     root.info.segments = std::span(&segment, 1);
-    root.info.index_gen++;
-    std::vector<std::byte> bytes;
-    ASSERT_TRUE(api::encode(root.info, bytes));
-    Manifest::write(dir, root.info.index_gen, bytes, root->writer_epoch);
-    IncarnationState::install(dir, Manifest::tip(root->index_gen, root->writer_epoch));
-    expectCorrupt([&] { IndexReader reader(dir); }, name, std::format("manifest records {} live of 2 rows", count));
+    installNextManifest(dir, root.info);
+    expectCorrupt([&] { IndexReader reader(dir, &previous); }, name, std::format("manifest records {} live of 2 rows", count));
+  }
+}
+
+TEST_F(IndexFormatTest, reopenRequiresLiveDescriptorBeforePublishing) {
+  LuxirNode node;
+  CollectionHelper ch(node);
+  ASSERT_TRUE(ch.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(ch.deleteById("a", UpdateMessage::COMMIT).success);
+  auto writer = ch.getIndexWriter();
+  writer->close();
+  auto& dir = writer->dir;
+  auto root = readDurableIndexInfo(dir);
+  ASSERT_EQ(1u, root->segments.size());
+  auto segment = root->segments.front();
+  auto original = segment.files;
+  auto name = Postings::getLiveDocsFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch),
+                                            segment.live_gen, segment.live_epoch);
+  root.info.segments = std::span(&segment, 1);
+  for (std::string_view fault : {"missing", "zero-sized", "duplicate"}) {
+    SCOPED_TRACE(fault);
+    std::vector<api::FileDescriptor> files(original.begin(), original.end());
+    auto it = std::ranges::find(files, name, &api::FileDescriptor::name);
+    ASSERT_NE(files.end(), it);
+    if (fault == "missing") files.erase(it);
+    else if (fault == "zero-sized") it->size = 0;
+    else files.push_back(*it);
+    segment.files = files;
+    installNextManifest(dir, root.info);
+    CommitSnapshotRegistry registry(dir);
+    expectCorrupt([&] { IndexWriter reopened(registry); }, name, "live docs descriptor");
+    EXPECT_EQ(nullptr, registry.snapshot());
+    expectCorrupt([&] { IndexReader reader(dir); }, name, "live docs descriptor");
   }
 }
 
@@ -678,9 +716,7 @@ TEST_F(IndexFormatTest, corruptFieldPrefixRespectsVerificationPolicy) {
   std::vector<Directory::FileInfo> files;
   dir.listFiles(files);
   for (const auto& descriptor : files) {
-    auto input = dir.openFile(descriptor.name);
-    auto hold = input->acquire({0, input->size()});
-    std::string bytes(hold.getData(), hold.getLength());
+    auto bytes = dir.readAll(descriptor.name).value();
     if (descriptor.name == file) {
       field = bytes.substr(entry + 1, (uint8_t)bytes[entry]);
       bytes[entry + 1 + field.size()] = 0x7f; // invalid field type, after the still-readable name

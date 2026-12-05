@@ -5,6 +5,7 @@
 #include "luxir/api/luxir_index.hpp"
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <memory>
 #include <memory_resource>
 #include <map>
 #include <stdexcept>
@@ -14,9 +15,13 @@
 #include "FieldType.h"
 #include "FieldSignature.h"
 #include "SchemaBinding.h"
+#include "SourceSettings.h"
+#include "IndexSort.h"
 #include "luxir/store/OutputStream.h"
 
 namespace luxir {
+
+class MergePolicySpec;
 
 // A user error in a schema definition (unknown parent, bad analyzer name,
 // reserved-field violation, ...): INVALID_REQUEST / invalid_schema.
@@ -69,8 +74,19 @@ public:
   FileDescriptor file;
   uint64_t gen_ = 0;          // schema generation, set when persisted
   std::string sourceDef_;     // serialized authored SchemaDef, before inheritance
+  SourceSettings source;      // the document source store, from stored_resources._source_
+  // SchemaDef.index_sort: the order merges write their documents in (see
+  // SegmentMerger). Null keeps arrival order.
+  IndexSortPtr indexSort;
   // Introduction generations for declared concrete and template representations.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
+  // The authored merge_policy selection. Null selects the default policy.
+  // The writer builds its policy from this spec.
+  std::shared_ptr<const MergePolicySpec> mergePolicy;
+  // Nonfatal notes from the schema update that produced this schema, for its
+  // response (code, message); not persisted.
+  std::vector<std::pair<std::string, std::string>> updateWarnings;
+  std::span<const api::Warning> responseWarnings(std::pmr::memory_resource& arena) const;
 
 private:
   using logical_map = boost::unordered_flat_map<std::string, std::shared_ptr<const LogicalField>,

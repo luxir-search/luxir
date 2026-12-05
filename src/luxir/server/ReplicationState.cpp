@@ -6,10 +6,8 @@
 
 namespace luxir {
 
-ReplicationState ReplicationState::read(InputFile& file) {
+ReplicationState ReplicationState::read(std::string text) {
   ReplicationState state;
-  auto hold = file.acquire({0, file.size()});
-  std::string text(hold.getData(), hold.getLength()); // the parser reads up to a terminator
   if (glz::read_json(state, text)) throw std::runtime_error("Invalid follower state");
   return state;
 }

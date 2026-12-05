@@ -81,7 +81,7 @@ Query::Weight* AutomatonQuery::createWeight(
     if (rewritten == nullptr) return MultiTermQuery::createWeight(context, flags, multiplier);
     auto* filter = context.pool.make<ConstantScoreQuery>(rewritten);
     filter->markPlannerGenerated();
-    return filter->createWeight(context, flags, multiplier);
+    return context.buildChildWeight(*this, *filter, flags, multiplier);
   }
   if (rewritten == nullptr) rewritten = rewriteCaseVariants(context);
 #ifndef NDEBUG
@@ -89,7 +89,7 @@ Query::Weight* AutomatonQuery::createWeight(
     rewritten->validateLogical(context.planningContext(), multiplier);
   }
 #endif
-  return rewritten->createWeight(context, flags, multiplier);
+  return context.buildChildWeight(*this, *rewritten, flags, multiplier);
 }
 
 Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
@@ -114,7 +114,7 @@ Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
         if (++segmentVariants > budget.maxExpansions()) {
           budget.throwTooManyExpansions(describe());
         }
-        segmentPostings += filtered->terms().postingsState().docFreq;
+        segmentPostings += filtered->terms().docFreq();
         variants.emplace(filtered->termView());
       }
       if (filtered->stoppedAtVisitLimit()) budget.throwTermsExamined(describe());
@@ -154,7 +154,7 @@ Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
 
 Query::Weight* BoostQuery::createWeight(Context& context, int32_t flags,
                                         float multiplier) {
-  return child->createWeight(context, flags, multiplier * boost);
+  return context.buildChildWeight(*this, *child, flags, multiplier * boost);
 }
 
 Query::Weight* ConstantScoreQuery::createWeight(Context& context, int32_t flags,
@@ -265,7 +265,7 @@ Query::Weight* CombinedFieldQuery::createWeight(
     rewritten->validateLogical(context.planningContext(), multiplier);
   }
 #endif
-  return rewritten->createWeight(context, flags, multiplier);
+  return context.buildChildWeight(*this, *rewritten, flags, multiplier);
 }
 
 Query& FuzzyQuery::logicalRewrite(Context& context) const {
@@ -288,7 +288,7 @@ Query::Weight* FuzzyQuery::createWeight(
     rewritten->validateLogical(context.planningContext(), multiplier);
   }
 #endif
-  return rewritten->createWeight(context, flags, multiplier);
+  return context.buildChildWeight(*this, *rewritten, flags, multiplier);
 }
 
 Query::Weight* GeoBoxQuery::createWeight(Context& context, int32_t flags,

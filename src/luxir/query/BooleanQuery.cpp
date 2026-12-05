@@ -7,12 +7,12 @@ namespace luxir {
 
 Query::Weight* BooleanQuery::createWeight(Context& context, int32_t flags,
                                           float multiplier) {
-  CompiledBoolean& plan = logicalPlan(context.planningContext());
-  if (plan.singleChild != nullptr) {
-    return plan.singleChild->createWeight(context, flags, multiplier);
-  }
-  return context.pool.make<BooleanQuery::Weight>(
-      context, *this, plan, flags, multiplier, ScorePolicy{});
+  return dispatchWeight(context.planningContext(), [&](Query& child) {
+    return context.buildChildWeight(*this, child, flags, multiplier);
+  }, [&](CompiledBoolean& plan) -> Query::Weight* {
+    return context.pool.make<BooleanQuery::Weight>(
+        context, *this, plan, flags, multiplier, ScorePolicy{});
+  });
 }
 
 Query::Weight* BooleanQuery::makeDisjunctionWeight(
@@ -24,6 +24,10 @@ Query::Weight* BooleanQuery::makeDisjunctionWeight(
   plan.minShouldMatch = 1;
   return context.pool.make<BooleanQuery::Weight>(
       context, owner, plan, flags, multiplier, policy);
+}
+
+void BooleanQuery::finishExclusionRouting(ExclusionRouting& routing) {
+  Weight::finishExclusionRouting(routing);
 }
 
 } // namespace luxir

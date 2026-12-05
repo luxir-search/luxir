@@ -4,6 +4,7 @@
 #include "test/LuxirTest.h"
 #include "test/StorageTestUtils.h"
 #include "test/CollectionHelper.h"
+#include "luxir/index/SegmentMerger.h"
 #include "luxir/reader/OwnershipShape.h"
 #include "test/HttpReq.h"
 #include "test/SchemaBuilder.h"
@@ -316,6 +317,95 @@ TEST_F(ReplicationFollowerTest, restartsBindingAndAcknowledgment) {
   EXPECT_THROW(LuxirNode invalid(unbound), std::invalid_argument);
 }
 
+// A segment written by an index-sorting merge survives a source restart
+// (manifest and schema round trip) and installs on a follower in its merged
+// order. The FS source also spills the merge's stored-field scratch.
+TEST_F(ReplicationFollowerTest, reorderedMergeRestartsAndReplicates) {
+  auto idleMs = IndexWriter::sortPassIdleMs.exchange(-1);
+  auto restoreIdle = scope_guard([&] { IndexWriter::sortPassIdleMs = idleMs; });
+  auto saved = SegmentMerger::storedRunBodyBytes;
+  SegmentMerger::storedRunBodyBytes = 64;
+  bool reordered = false, spilled = false;
+  Signal::listen("mergeReorder", [&](void* merged, void*, void*) -> void* { reordered |= *(bool*)merged; return nullptr; });
+  Signal::listen("storedFieldsReorderScratch", [&](void*, void* spill, void*) -> void* { spilled |= *(bool*)spill; return nullptr; });
+  auto restore = scope_guard([&] {
+    SegmentMerger::storedRunBodyBytes = saved;
+    Signal::unlisten("mergeReorder");
+    Signal::unlisten("storedFieldsReorderScratch");
+  });
+  // "id:k_i" in index order.
+  auto order = [](int port) {
+    auto res = httpRequest(port, http::verb::post, "/collections/main/_search",
+                           R"({"query":{"all":true},"sort":"_docid_","limit":-1,"fields":["id","k_i"]})");
+    EXPECT_EQ(200, (int)res.result_int()) << res.body();
+    std::vector<std::string> docs;
+    const std::string& body = res.body();
+    for (size_t at = body.find("\"id\":\""); at != std::string::npos; at = body.find("\"id\":\"", at + 1)) {
+      size_t end = body.find('"', at + 6);
+      size_t key = body.find("\"k_i\":", at);
+      docs.push_back(body.substr(at + 6, end - at - 6) + ":" + std::to_string(std::stoi(body.substr(key + 6))));
+    }
+    return docs;
+  };
+  startSource(); startFollower();
+  {
+    CollectionHelper h(*source, "main");
+    h.getIndexWriter()->setMergeFactor(1000);
+    SchemaBuilder original;
+    auto& historical = original.templ("_tag");
+    historical.type = api::FieldDef::FieldClass::STRING;
+    historical.column = false;
+    original.set(h.collection());
+    for (int segment = 0; segment < 3; segment++) {
+      std::vector<Doc> batch;
+      for (int i = 0; i < 20; i++) {
+        int n = segment * 20 + i;
+        batch.push_back(flatdoc("id", "d" + std::to_string(n), "k_i", (int64_t)((n * 7) % 13),
+                                "body_t", "doc " + std::to_string(n), "key_tag", "old"));
+      }
+      ASSERT_TRUE(h.indexAll(batch, UpdateMessage::COMMIT).success);
+    }
+    SchemaBuilder b;
+    auto& tag = b.field("key_tag");
+    tag.type = api::FieldDef::FieldClass::STRING;
+    tag.column = true;
+    b.indexSort("k_i");
+    b.indexSort("key_tag");
+    b.set(h.collection());
+    CollectionHelper::UpdateBuilder merge;
+    merge.commit(true, 1);
+    ASSERT_TRUE(h.submit(merge).success);
+    ASSERT_EQ(1u, h.durableSegmentCount());
+  }
+  EXPECT_TRUE(reordered);
+  EXPECT_TRUE(spilled);
+  std::vector<std::string> expected;
+  for (int key = 0; key < 13; ++key) {
+    for (int n = 0; n < 60; ++n) {
+      if (n * 7 % 13 == key) expected.push_back("d" + std::to_string(n) + ":" + std::to_string(key));
+    }
+  }
+  EXPECT_EQ(expected, order(sourcePort));
+  ASSERT_TRUE(caughtUp());
+  EXPECT_EQ(expected, order(followerServer->getPort()));
+  {
+    auto reader = follower->getCollection("main")->getReaderManager().getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    const auto& sort = reader->segments()[0].segInfo.sort;
+    ASSERT_TRUE(sort);
+    ASSERT_EQ(1u, sort->keys.size());
+    EXPECT_EQ("k_i", sort->keys.front().field);
+    EXPECT_EQ(FieldType::INT, sort->keys.front().type);
+  }
+  stopFollower();
+  stopSource(); startSource();
+  EXPECT_EQ("k_i,key_tag", describe(source->getCollection("main")->getSchema()->indexSort));
+  auto reopened = source->getCollection("main")->getReaderManager().getReader();
+  ASSERT_EQ(1u, reopened->segments().size());
+  EXPECT_EQ("k_i", describe(reopened->segments()[0].segInfo.sort));
+  EXPECT_EQ(expected, order(sourcePort));
+}
+
 TEST_F(ReplicationFollowerTest, ramRestartKeepsOldUntilRealCommitAndOrphanDelete) {
   sourceConfig.store.backend = "ram";
   startSource(); startFollower();
@@ -454,9 +544,7 @@ TEST_P(ReplicationMatrixTest, corruptDownloadLeavesOldReaderServing) {
     std::lock_guard lock(mutex);
     if (!name.empty()) return nullptr;
     name = ((FileDescriptor*)descriptor)->name;
-    auto file = dir.openFile(name);
-    auto hold = file->acquire({0, file->size()});
-    original.assign(hold.getData(), hold.getLength());
+    original = dir.readAll(name).value();
     auto corrupt = original;
     if (!corrupt.empty()) { corrupt[0] ^= 1; write(corrupt); }
     return nullptr;
@@ -946,7 +1034,7 @@ TEST_F(ReplicationFollowerTest, promotionRebuildsInvalidRecordedTargets) {
     followerConfig.store.data_dir = (path / damage).string();
     ASSERT_EQ(0, pull().first);
     FSDirectory metadata(std::filesystem::path(followerConfig.store.data_dir) / "node");
-    auto state = ReplicationState::read(*metadata.openFile("replication.json"));
+    auto state = ReplicationState::read(metadata.readAll("replication.json").value());
     std::string target;
     {
       FSDirFactory factory(followerConfig.store.data_dir);
@@ -994,7 +1082,7 @@ TEST_F(ReplicationFollowerTest, promotionRetriesOnlyUnpromotedCollections) {
   ASSERT_TRUE(std::filesystem::exists(path / "follower" / "node" / "replication.json"));
   EXPECT_THROW(LuxirNode writer(config), std::runtime_error);
   FSDirectory metadata(std::filesystem::path(followerConfig.store.data_dir) / "node");
-  auto target = ReplicationState::read(*metadata.openFile("replication.json")).collection(CollectionId::of("main")).promoted;
+  auto target = ReplicationState::read(metadata.readAll("replication.json").value()).collection(CollectionId::of("main")).promoted;
   ASSERT_FALSE(target.empty());
   fail = false;
   ASSERT_EQ(0, promote().first);
@@ -1688,7 +1776,7 @@ TEST_F(ReplicationFollowerTest, narrowerRestartOrphansCopiesAndDropsBarrierMembe
   follower->getFollower()->stats(stats, arena);
   EXPECT_FALSE(std::ranges::any_of(stats.collections, [](const auto& row) { return row.tenant == "beta"; }));
   FSDirectory dir(std::filesystem::path(followerConfig.store.data_dir) / "node");
-  EXPECT_FALSE(ReplicationState::read(*dir.openFile("replication.json")).tenants.contains("beta"));
+  EXPECT_FALSE(ReplicationState::read(dir.readAll("replication.json").value()).tenants.contains("beta"));
 }
 
 TEST_F(ReplicationFollowerTest, reinclusionRestoresDeletedLocalCopy) {
@@ -1717,7 +1805,7 @@ TEST_F(ReplicationFollowerTest, excludedHistorySurvivesUntilReinclusion) {
   startFollower(); ASSERT_TRUE(caughtUp(beta));
   auto saved = [&] {
     FSDirectory dir(std::filesystem::path(followerConfig.store.data_dir) / "node");
-    return ReplicationState::read(*dir.openFile("replication.json")).collection(beta);
+    return ReplicationState::read(dir.readAll("replication.json").value()).collection(beta);
   };
   ASSERT_TRUE(until([&] { return !saved().boot.empty(); }));
   stopFollower();
@@ -2365,7 +2453,7 @@ TEST_F(ReplicationFollowerTest, promotionPreservesIncompatibleSavedTarget) {
     root = Manifest::name(info.index_gen, info.writer_epoch);
     ASSERT_TRUE(directory->publishFile(root, Manifest::withFooter(bytes), Directory::PublishMode::REPLACE));
     auto metadata = factory.directory(StorageRoot::NODE_PRIVATE, "");
-    auto state = ReplicationState::read(*metadata->openFile("replication.json"));
+    auto state = ReplicationState::read(metadata->readAll("replication.json").value());
     state.incarnation("t0", selected).promoted = target;
     state.write(*metadata);
   }

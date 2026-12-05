@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "luxir/util/ApiError.h"
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -17,6 +18,27 @@
 #include <boost/container/small_vector.hpp>
 
 namespace luxir {
+
+class MergeBudgetBusy : public ResourceExhaustedError {
+public:
+  const int64_t minimum;
+  const int64_t demand;
+
+  MergeBudgetBusy(int64_t minimum, int64_t demand)
+    : ResourceExhaustedError("serial merge reservation unavailable (" + std::to_string(minimum)
+          + " bytes)", "index_sort_order_budget"), minimum(minimum), demand(demand) {}
+};
+
+class MergeBudgetLimit : public ResourceExhaustedError {
+public:
+  const int64_t required;
+  const int64_t limit;
+
+  MergeBudgetLimit(int64_t required, int64_t limit, const char* code = "merge_posting_workspace_limit", std::string_view resource = "serial merge")
+    : ResourceExhaustedError(std::string(resource) + " requires " + std::to_string(required)
+          + " bytes; configured limit is " + std::to_string(limit), code),
+      required(required), limit(limit) {}
+};
 
 // A shared pool of indexing RAM that concurrent work reserves against before
 // launching.  There is NO blocking acquire, condition variable, or thread that
@@ -60,16 +82,8 @@ namespace luxir {
 // operationally identical.  The comparison is performed by subtraction to
 // avoid overflow.
 //
-// The cap is deliberately soft: forceAcquire() overdraws so a client that has
-// nothing in flight can always make progress (and so a single reservation larger
-// than the whole budget still runs, alone).  The overshoot is bounded at one
-// force-admitted batch plus retained row maps per active merge, so it still
-// scales with the number of active collections.  The demand/admission registry added here is groundwork
-// for a node-wide overdraft token, but the token remains deferred: an idle
-// MergeAdmissionDriver that loses it has no task for task_group::wait() to wait
-// on.  Passing the token without spinning or parking a TBB worker first requires
-// a continuation-owned driver lifetime, not just another registry bit.
-//
+// Inverters and retained delete work can resynchronize an existing reservation.
+// A merge's serial workspace and extra parallel lanes must fit before use.
 // Reservation clients include merge row maps, field merges, inverters,
 // retained delete packets and delete-application scratch.
 // Future reclaimable clients, such as vector index builds, can use the same
@@ -102,6 +116,9 @@ class IndexRamBudget {
   struct MergeDemandEntry {
     std::shared_ptr<CallbackSlot> callback;
     int64_t bytes = 0;
+    int64_t requiredLimit = 0;
+    int64_t minimumFree = 0;
+    uint64_t waitingSince = 0;
     bool registered = true;
   };
 
@@ -143,9 +160,17 @@ public:
 
     ~MergeDemandRegistration() { reset(); }
 
-    void publish(int64_t bytes) {
+    void publish(int64_t bytes, int64_t minimumFree = 0) {
       assert(bytes >= 0);
-      if (budget != nullptr) budget->publishDemand(entry, bytes);
+      if (budget != nullptr) budget->publishDemand(entry, bytes, minimumFree);
+    }
+
+    // Subscribe and read the cap in one critical section. Ordinary capacity
+    // releases wake only consumers that also published outstanding demand.
+    int64_t watchLimit(int64_t required) {
+      const std::lock_guard lock(budget->registryMutex);
+      entry->requiredLimit = required;
+      return budget->totalBytes();
     }
 
     void reset() noexcept {
@@ -262,6 +287,19 @@ public:
       }
     }
 
+    Guard splitWork(int64_t amount) {
+      assert(kind == Kind::Work && !drainingBytes && !deleteBytes && amount >= 0 && amount <= bytes);
+      bytes -= amount;
+      return Guard(*budget, amount);
+    }
+
+    void transferWorkTo(Guard& target, int64_t amount) {
+      assert(budget == target.budget && kind == Kind::Work && target.kind == Kind::Work);
+      assert(!deleteBytes && !target.deleteBytes && amount >= 0 && amount <= bytes);
+      bytes -= amount;
+      target.bytes += amount;
+    }
+
     bool tryResize(int64_t newBytes) {
       assert(newBytes >= 0);
       assert(budget != nullptr);
@@ -375,6 +413,7 @@ private:
   std::vector<std::shared_ptr<MergeDemandEntry>> mergeDemands;
   std::vector<std::shared_ptr<PressureEntry>> pressureListeners;
   int64_t drainingBytes = 0;
+  uint64_t nextWaiter = 0;
 
   using CallbackList = boost::container::small_vector<std::shared_ptr<CallbackSlot>, 8>;
 
@@ -402,18 +441,38 @@ private:
     return current - drainingBytes + projectedDeltaLocked();
   }
 
+  bool completionNeedsSpaceLocked(int64_t cap) const {
+    int64_t freeAfterDraining = cap - (reservedBytes() - drainingBytes - retirableDeleteBytes.load(std::memory_order_relaxed));
+    return std::ranges::any_of(mergeDemands, [&](const auto& entry) {
+      return entry->bytes && entry->minimumFree > 0 && entry->minimumFree <= cap
+          && entry->minimumFree > freeAfterDraining;
+    });
+  }
+
   bool pressureNeededLocked() const {
     int64_t cap = total.load(std::memory_order_relaxed);
     if (cap == 0) return false;
     int64_t live = liveLocked();
-    if (live > cap) return true;
+    if (live > cap || completionNeedsSpaceLocked(cap)) return true;
     return effectiveDemandLocked(mergeDemandPressureCap(cap)) > cap - live;
+  }
+
+  MergeDemandEntry* firstFeasibleCompletionLocked() const {
+    auto cap = totalBytes();
+    auto free = cap ? cap - reservedBytes() : INT64_MAX;
+    MergeDemandEntry* first = nullptr;
+    for (const auto& entry : mergeDemands) {
+      if (entry->minimumFree && entry->minimumFree <= free &&
+          (!first || entry->waitingSince < first->waitingSince)) first = entry.get();
+    }
+    return first;
   }
 
   void collectAdmissionCallbacksLocked(CallbackList& callbacks) const {
     callbacks.reserve(callbacks.size() + mergeDemands.size());
+    auto* first = firstFeasibleCompletionLocked();
     for (const auto& entry : mergeDemands) {
-      if (entry->registered && entry->bytes != 0) {
+      if (entry->registered && entry->bytes != 0 && (!entry->minimumFree || entry.get() == first)) {
         callbacks.push_back(entry->callback);
       }
     }
@@ -463,17 +522,17 @@ private:
       if (newBytes != oldBytes) notifyCapacityReleased();
       return true;
     }
-    int64_t cap = total.load(std::memory_order_relaxed);
-    int64_t cur = reserved.load(std::memory_order_relaxed);
-    do {
-      assert(cur >= oldBytes);
-      int64_t withoutGuard = cur - oldBytes;
-      if (cap != 0 && (withoutGuard > cap || newBytes > cap - withoutGuard)) {
-        return false;
-      }
-    } while (!reserved.compare_exchange_weak(cur, cur - oldBytes + newBytes,
-                                             std::memory_order_relaxed));
+    if (!reserveGrowth(newBytes - oldBytes)) return false;
     notifyAfterReservationGrowth();
+    return true;
+  }
+
+  bool reserveGrowth(int64_t bytes) {
+    int64_t cap = totalBytes();
+    auto current = reservedBytes();
+    do {
+      if (cap && (current > cap || bytes > cap - current)) return false;
+    } while (!reserved.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed));
     return true;
   }
 
@@ -569,29 +628,42 @@ private:
     }
   }
 
-  void publishDemand(const std::shared_ptr<MergeDemandEntry>& entry, int64_t bytes) {
+  void publishDemand(const std::shared_ptr<MergeDemandEntry>& entry, int64_t bytes, int64_t minimumFree) {
     CallbackList pressure;
+    std::shared_ptr<CallbackSlot> ready;
     {
       const std::lock_guard<std::mutex> lock(registryMutex);
       if (!entry->registered) return;
       if ((entry->bytes == 0) != (bytes == 0)) {
         nonzeroDemands.fetch_add(bytes != 0 ? 1 : -1, std::memory_order_relaxed);
       }
+      bool wasWaiting = entry->minimumFree != 0;
       entry->bytes = bytes;
+      if (minimumFree && !entry->minimumFree) entry->waitingSince = ++nextWaiter;
+      entry->minimumFree = minimumFree;
+      if (minimumFree || wasWaiting) {
+        if (auto* first = firstFeasibleCompletionLocked()) ready = first->callback;
+      }
       if (pressureNeededLocked()) collectPressureCallbacksLocked(pressure);
     }
     notifyCallbacks(pressure);
+    if (ready) ready->notify();
   }
 
   void unregisterDemand(const std::shared_ptr<MergeDemandEntry>& entry) noexcept {
     try {
-      const std::lock_guard<std::mutex> lock(registryMutex);
-      if (entry->bytes != 0) {
-        nonzeroDemands.fetch_sub(1, std::memory_order_relaxed);
+      std::shared_ptr<CallbackSlot> ready;
+      {
+        const std::lock_guard lock(registryMutex);
+        if (entry->bytes) nonzeroDemands.fetch_sub(1, std::memory_order_relaxed);
+        entry->bytes = 0;
+        entry->registered = false;
+        std::erase(mergeDemands, entry);
+        if (entry->minimumFree) {
+          if (auto* first = firstFeasibleCompletionLocked()) ready = first->callback;
+        }
       }
-      entry->bytes = 0;
-      entry->registered = false;
-      std::erase(mergeDemands, entry);
+      if (ready) ready->notify();
     } catch (...) {
     }
   }
@@ -618,6 +690,24 @@ public:
   bool tryAcquire(int64_t bytes) {
     assert(bytes >= 0);
     return tryResize(0, bytes);
+  }
+
+  // At a capacity wake the oldest feasible parked writer claims its whole
+  // completion path atomically. Resizing its phase leases spends that credit.
+  std::optional<Guard> claimCompletion(MergeDemandRegistration& owner, int64_t& wanted) {
+    {
+      const std::lock_guard lock(registryMutex);
+      auto& entry = *owner.entry;
+      wanted = entry.minimumFree;
+      auto cap = totalBytes();
+      if (!wanted || (cap && wanted > cap)) return Guard(*this, 0);
+      if (&entry != firstFeasibleCompletionLocked()) return {};
+      if (!reserveGrowth(wanted)) return {};
+      entry.bytes = entry.minimumFree = 0;
+      nonzeroDemands.fetch_sub(1, std::memory_order_relaxed);
+    }
+    notifyAfterReservationGrowth();
+    return Guard(*this, wanted);
   }
 
   std::optional<Guard> tryAcquireGuard(int64_t bytes) {
@@ -676,10 +766,16 @@ public:
 
   // True when the predicate's live term exceeds the cap (never when
   // uncapped): pressure that holds without any merge demand.
-  bool liveOverBudget() const {
+  bool needsImmediateRelief() const {
     const std::lock_guard<std::mutex> lock(registryMutex);
-    int64_t cap = total.load(std::memory_order_relaxed);
-    return cap != 0 && liveLocked() > cap;
+    int64_t cap = totalBytes();
+    return cap && liveLocked() > cap;
+  }
+
+  bool needsCompletionSpace() const {
+    const std::lock_guard lock(registryMutex);
+    auto cap = totalBytes();
+    return cap && completionNeedsSpaceLocked(cap);
   }
 
   // Conservative lock-free pre-check: false only when pressure is provably
@@ -708,7 +804,10 @@ public:
       int64_t old = total.load(std::memory_order_relaxed);
       total.store(totalBytes, std::memory_order_relaxed);
       if (totalBytes == 0 || (old != 0 && totalBytes > old)) {
-        collectAdmissionCallbacksLocked(admissions);
+        for (const auto& entry : mergeDemands) {
+          if (entry->bytes || (entry->requiredLimit > old && (totalBytes == 0 || totalBytes >= entry->requiredLimit)))
+            admissions.push_back(entry->callback);
+        }
       }
       if (pressureNeededLocked()) collectPressureCallbacksLocked(pressure);
     }

@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <string>
 #include <mutex>
@@ -17,8 +18,12 @@
 #include "luxir/index/AuxInfo.h"
 #include "CommitSnapshotRegistry.h"
 #include "luxir/index/IndexRamBudget.h"
+#include "luxir/index/IndexSortEligibility.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/index/MergeCostModel.h"
+#include "luxir/index/MergePolicy.h"
+#include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/index/LogMergePolicy.h"
 #include "luxir/store/Directory.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/search/IndexReader.h"
@@ -26,12 +31,16 @@
 #include "luxir/server/LuxirError.h"
 #include "luxir/util/DeadlineScheduler.h"
 #include "Inverter.h"
+#include "SourceMerge.h"
 #include "StoredDictionaryRegistry.h"
 #include "UpdateMessage.h"
 #include "VectorIndexBuilder.h"
 
 
 namespace luxir {
+
+class MergeOrder;
+class MergeReservations;
 
 // The writer is closed: the collection is being deleted or the node is
 // shutting down (UNAVAILABLE).
@@ -49,16 +58,23 @@ public:
 // this is currently outside of the IW class just so we can format it in loggin.
   class SegInfo {
   public:
+    // A live docs generation as the writer recorded it: its live count and its
+    // file's size, so opening the file makes no size request.
+    struct LiveRecord {
+      uint64_t gen;
+      int32_t numLive;
+      uint64_t size;
+    };
+
     uint64_t segId;
     uint64_t creatorEpoch;
     uint64_t initialLiveGen = 0;
     uint64_t initialLiveEpoch;
-    uint64_t liveEpoch;
     int32_t maxDoc;            // one-past-highest-doc (doesn't count deletes)
     int32_t liveDocs = 0;      // number of live documents in latest liveGen.
     int32_t mergeRows;         // largest physical row space, for merge sizing
-    int32_t mergeLevel = -1;  // maintained by the MergePolicy.
     uint64_t liveGen = 0;  // the latest version of the deletes that this segment contains, or 0 if no deletes.
+    uint64_t sourceGen = 0;  // generation of the segment's source map, or 0 if its documents keep no source.
     int64_t mergedLiveGen = -1;  // source generation covered by the merge
     int64_t mergeDiffLiveGen = -1; // generation pinned while loading a swap diff, protected by indexMutex
     uint32_t preparationPins = 0; // protected by indexMutex
@@ -74,7 +90,7 @@ public:
     // build); kept until the segment is retired. Shared both ways with readers: filled from the
     // published IndexReader when that holds the segment, and handed to readers that open a
     // snapshot this writer published (CommitSnapshot::openCores). Atomic: commit and merge
-    // threads fill it without a lock (IndexWriter::getSegmentCore).
+    // threads fill it without a lock (IndexWriter::cacheSegmentCore).
     std::atomic<std::shared_ptr<SegmentCore>> sharedSegmentCore = nullptr;
 
     // Null until known; once populated, the physical dictionary's bounds never change.
@@ -83,6 +99,18 @@ public:
 
     // Oldest input schema binding; merging does not backfill fields.
     SchemaBinding schema;
+
+    // The index sort the segment's docs are in (SegmentInfo.index_sort); null
+    // when they are in no recorded order. Set before the segment is registered.
+    IndexSortPtr sort;
+    // This SegInfo owns one immutable physical segment. Only the serial merge worker
+    // reads or replaces its cached classification while the segment is pinned.
+    struct SortInspection {
+      uint64_t liveGen;
+      IndexSortPtr keys;
+      IndexSortEligibility result;
+    };
+    std::optional<SortInspection> sortInspection;
 
     // info about the min and max versions of documents in this segment, derived from the update message sequence number.
     // this can help us determine if we can skip applying deletes to this segment from another segment.
@@ -101,6 +129,15 @@ public:
     std::vector<FileDescriptor> baseFiles;
     CatalogRange catalog;
     std::optional<FileDescriptor> liveFile;
+    // The files in `baseFiles` that are not under this segment's name prefix:
+    // files held by reference (today the source files, "v<seq>.<epoch>"), which a
+    // merge output inherits from its inputs instead of copying. Their lifetime
+    // follows the segments listing them, not a name: a committed one is retired
+    // when no segment of the next snapshot lists it (the commit's set
+    // difference), and one a never-committed segment held is retired when that
+    // segment dies without passing it on (unreferencedSharedFilesLocked). Set
+    // once, when the segment is flushed, loaded or merged, and never changed after.
+    std::vector<FileDescriptor> sharedFiles;
 
     // Segment-local aux overlays recorded in SegmentInfo.overlays.  Vector
     // ANN entries are carried by segment liveness; coreGen does not
@@ -110,8 +147,15 @@ public:
 
     uint64_t liveEpochFor(uint64_t gen, uint64_t writerEpoch) const { return gen == initialLiveGen ? initialLiveEpoch : writerEpoch; }
 
+    // The latest generation's record. Read under indexMutex, or on the thread
+    // that applies this segment's deletes.
+    LiveRecord liveRecord() const {
+      assert(liveGen == 0 || (liveFile && liveFile->size > 0));
+      return {liveGen, liveDocs, liveGen > 0 ? liveFile->size : 0};
+    }
+
     SegInfo(uint64_t segId, uint64_t creatorEpoch, int nDocs)
-      : segId(segId), creatorEpoch(creatorEpoch), initialLiveEpoch(creatorEpoch), liveEpoch(creatorEpoch),
+      : segId(segId), creatorEpoch(creatorEpoch), initialLiveEpoch(creatorEpoch),
         maxDoc(nDocs), liveDocs(nDocs), mergeRows(nDocs) {}
 
     // Forced selection estimates child survival from the live root fraction.
@@ -128,7 +172,7 @@ public:
 
 
 inline std::string format_as(const SegInfo& seg) {
-  return fmt::format("(seg={} max={} live={} lgen={} mlevel={} merging={} mlgen={} mto={} ctime={} minV={} maxV={} sgen={} pdel={})", seg.name(), seg.maxDoc, seg.liveDocs, seg.liveGen, seg.mergeLevel, seg.merging,
+  return fmt::format("(seg={} max={} live={} lgen={} merging={} mlgen={} mto={} ctime={} minV={} maxV={} sgen={} pdel={})", seg.name(), seg.maxDoc, seg.liveDocs, seg.liveGen, seg.merging,
                      seg.mergedLiveGen, seg.mergedIntoSegId, seg.lastCommitTime, seg.minVersion, seg.maxVersion, seg.schema.generation(), seg.personalDeletes.size());
 }
 
@@ -196,150 +240,6 @@ public:
     uint64_t deleteOnlyFlushCap = 0;
   };
 
-  // TODO: if we don't need to expose MergePolicy, this could also be moved to the cpp file
-  // if we add a method to IndexWriter to get/set the merge factor or other configurable things.
-  class MergePolicy {
-    std::vector<SegInfo*> segsCopy;
-    std::vector<int32_t> levelCounts;
-    int32_t segCount = 0;  // a sanity check that we are in-sync with segments in the IndexWriter.
-  public:
-    static constexpr int32_t DEFAULT_MERGE_FACTOR = 10;
-    IndexWriter& iw;
-    int32_t outstandingMerges = 0;
-    int32_t mergeFactor = DEFAULT_MERGE_FACTOR;
-    // TODO: Hmmm, a high merge floor can lead to some O^N2 behavior: see https://issues.apache.org/jira/browse/LUCENE-10574
-    // Perhaps an alternative would be to remove the floor and then kick off merges like normal, *but*
-    // when a merge happens at tier 3, sweep up all the smaller segments as well.  I'm not sure this
-    // really makes sense though since it would only occasionally fix the "many small segments" problem, and
-    // it is the indexing pattern that is causing the issue.  Perhaps this should be fixed by the user
-    // through an API that requests a more aggressive merge to sweep up small segments.
-
-    // Methods with _ prefix should be called with the indexMutex already locked.
-    MergePolicy(IndexWriter& iw) : iw(iw) {}
-
-    void setMergeFactor(int32_t mergeFactor) {
-      this->mergeFactor = std::max(2,mergeFactor);
-    }
-
-    // re-calculate the merges from scratch (i.e. not incrementally)
-    // does not kick off any merges.
-    void refresh() {
-      std::lock_guard<std::mutex> lock(iw.indexMutex);
-      _refresh();
-    }
-
-    void _refresh() {
-      segCount = 0;
-      levelCounts.clear();
-      for (auto& [segId, seg] : iw.segInfos) {
-        _update(seg.get());
-      }
-    }
-
-    void _sanityCheck() {
-      if ((size_t)segCount != iw.segInfos.size()) {
-        LOG_ERROR(
-                "Internal Error, please report. MergePolicy segCount {} does not match live segment count of {}.",
-                segCount, iw.segInfos.size());
-        _refresh();  // Fix the bug.  This currently no longer triggers, but is left here for defensive reasons.
-      }
-    }
-
-    // TODO: deletes are not considered.  The level comes from physical rows and a merge
-    // needs mergeFactor segments at one level, so a mostly-deleted segment keeps
-    // its level and its dead docs are reclaimed only once that level fills;
-    // overwrite-heavy loads grow the index until then.
-    //
-    // Integer arithmetic: a floating-point log ratio rounds exact powers of the
-    // merge factor (e.g. 100 docs for factor 10) down a level.
-    int32_t _mergeLevelForRows(int32_t rows) const {
-      int32_t level = 0;
-      for (int64_t bound = mergeFactor; rows >= bound; bound *= mergeFactor) {
-        level++;
-      }
-      return level;
-    }
-
-    // Reserve any merge-policy storage needed by _update(seg) before the
-    // caller mutates segment ownership.  Call with indexMutex locked.
-    void _prepareUpdate(SegInfo* seg) {
-      int32_t mergeLevel = _mergeLevelForRows(seg->mergeRows);
-      if (mergeLevel >= (int)levelCounts.size()) {
-        levelCounts.resize(mergeLevel + 1);
-      }
-    }
-
-    // Update the merge level of a segment and return the segment level to merge, or -1 if no merge needed.
-    // If seg is nullptr, then we check all segment levels for a merge.
-    // Call with indexMutex locked.
-    int32_t _update(SegInfo* seg) {
-      // assert that the index mutex is locked
-      int32_t mergeLevel = -1;
-
-      if (seg != nullptr) {
-        segCount++;
-
-        // For MERGE_FACTOR 10, rows 0-9 = level 0, 10-99 = level 1, etc.
-        seg->mergeLevel = _mergeLevelForRows(seg->mergeRows);
-        if (seg->mergeLevel >= (int) levelCounts.size()) {
-          levelCounts.resize(seg->mergeLevel + 1);
-        }
-        if (++levelCounts[seg->mergeLevel] >= mergeFactor) {
-          mergeLevel = seg->mergeLevel;
-        }
-        INDEX_DEBUG("merge level update: seg={} segLevel={} segLevelCount={} mergeLevel={}", *seg, !seg?-1:seg->mergeLevel, !seg?-1:levelCounts[seg->mergeLevel], mergeLevel);
-      } else {
-        // check all levels
-        for (auto i = 0u; i < levelCounts.size(); i++) {
-          if (levelCounts[i] >= mergeFactor) {
-            mergeLevel = i;
-            break;
-          }
-        }
-        INDEX_DEBUG("merge level update: seg=ALL mergeLevel={}", mergeLevel);
-      }
-
-
-      return mergeLevel;
-    }
-
-    // Call with indexMutex locked.
-    void _remove(SegInfo* seg) {
-      segCount--;
-      if (seg->mergeLevel >= 0) {
-        levelCounts[seg->mergeLevel]--;
-      }
-    }
-
-    // Call with indexMutex locked, returns true if new merge message was sent.
-    bool _maybeMergeSegments(SegInfo* seg) {
-      int mergeLevel = -1;
-      {
-        // const std::lock_guard<std::mutex> lock(iw.indexMutex);
-        mergeLevel = _update(seg);
-        if (mergeLevel < 0 || outstandingMerges > 0 || iw._forceMergePendingLocked()) {
-          return false;
-        }
-      }
-
-      class MyMergeMessage : public MergeMessage {
-      public:
-        void handle(IndexWriter& iw) override { unused(iw); }
-        void done(IndexWriter& iw) override {
-          unused(iw);
-          delete this;
-        }
-      };
-
-      auto msg = std::make_unique<MyMergeMessage>();
-      msg->mergeLevel = mergeLevel;
-      if (!iw._submitMergeLocked(msg.get())) {
-        return false;
-      }
-      msg.release();
-      return true;
-    }
-  };  // end MergePolicy
 
   Directory& dir;
   std::unique_ptr<IndexRamBudget> privateIndexRamBudget;
@@ -348,18 +248,56 @@ public:
 
   // the last segId generated. Atomic since we don't grab any lock in the merge code to generate a new segment id.
   std::atomic_uint64_t lastSegId;
+  std::atomic_uint64_t nextSourceSeq{0};  // sequence number of the next source file ("v<seq>.<epoch>")
 
   CommitSnapshotRegistry& snapshots;
   CommitId openingCommit; // Captured before this writer becomes externally visible.
   std::atomic<std::shared_ptr<const CommitSnapshot>> lastSnapshot;
 
-  std::unique_ptr<MergePolicy> mergePolicy;
+  // Counted policy opportunities and physical force merges. The policy message
+  // keeps its hold through successor selection. Protected by indexMutex.
+  int32_t outstandingMerges = 0;
+  // Only an off-lock singleton probe needs to notice intervening changes to
+  // the ordinary policy's inputs. Ordinary selection and marking share a lock.
+  uint64_t policyInputsGeneration = 0;
+  bool sortWaitingForInverters = false;
+  // Under indexMutex. An idle swap can add debt while an earlier layout is publishing.
+  // A singleton swap can replace precisely this committed source generation.
+  struct IdleReplacement { uint64_t source, coveredGen, output, outputGen; };
+  std::vector<IdleReplacement> idleReplacements;
+  uint64_t ordinaryLayoutDue = 0; // Latest ordinary swap still owed a covering data commit.
+  bool layoutPublishing = false;
+  bool idleLayoutDue = false; // New swap or failed publication. A deferred generation waits for a data commit.
+  // The node's --indexing.merge-factor, the default for the schema's merge
+  // policy (MergePolicyContext::nodeMergeFactor). Protected by indexMutex.
+  int32_t mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR;
 
   // Tracks current segments in the index.  Keyed by uint64_t segId.
   // There needs to be higher level protection for transactions like replacing N segments with a new merged segment.
   // protected by indexMutex
   using SegMap = boost::unordered_flat_map<uint64_t, std::unique_ptr<SegInfo>>;
   SegMap segInfos;
+  // Policy selections that stalled, keyed by sorted (segId, liveGen) pairs.
+  // Protected by indexMutex.
+  using MergeSourceSet = std::vector<std::pair<uint64_t, uint64_t>>;
+  struct ScratchBackoff {
+    // Disk-full episodes can recover with time. A fixed posting workspace
+    // can change only with its source set, typed order or configured budget.
+    std::optional<uint64_t> policyGeneration;
+    DeadlineScheduler::Clock::time_point retry;
+    int64_t requiredLimit = 0;
+    std::exception_ptr truncation; // First premature EOF on these physical inputs and typed keys.
+  };
+  struct StalledMerge {
+    MergeSourceSet sources;
+    bool proposal; // admission could not select a usable source set
+    IndexSortPtr order; // an order violation expires on an effective sort change
+    std::optional<ScratchBackoff> scratch{};
+    // A larger proposal that admission reduced to these same stalled inputs.
+    MergeSourceSet votedProposal{};
+    std::weak_ptr<const Schema> voteSchema{};
+  };
+  std::vector<StalledMerge> stalledMerges;
   // boost::unordered::unordered_flat_set<std::unique_ptr<SegInfo>, SegIdHash, SegIdEqual> segInfos;
   // boost::unordered::unordered_flat_set can't currently be used because it lacks an extract() method, which is
   // the only way of removing a move-only object from the set.
@@ -491,8 +429,8 @@ public:
   static constexpr std::chrono::milliseconds DELETE_PASS_RETRY_MIN{100};
   static constexpr std::chrono::milliseconds DELETE_PASS_RETRY_MAX{5000};
   std::chrono::milliseconds deletePassBackoff{0}; // indexMutex
-  bool deletePassHeld = false; // indexMutex
-  DeadlineScheduler::Slot deletePassRetrySlot{[this] { deletePassRetryFired(); }};
+  std::optional<DeadlineScheduler::Clock::time_point> deletePassRetryDue; // indexMutex
+  DeadlineScheduler::Slot deletePassRetrySlot{[this] { postDeadlineWake(WriterWake::DELETE_RETRY, deletePassRetrySlot); }};
   // Every pending batch at or below this has left pressure as retirable: one
   // registering at or below it is marked then, and markRetirableLocked marks
   // the rest as the frontier, which never falls, passes them. indexMutex.
@@ -548,6 +486,14 @@ public:
                                       // commit watermark covers it, so a FAILED
                                       // commit leaves the deadline to retry
   DeadlineScheduler::Slot autoCommitSlot{[this] { autoCommitTimerFired(); }};
+  // Sort passes wait for ingest to go quiet: the time of the last flush
+  // (the writer's open counts as one, so a reopened collection gets the same
+  // quiet time before its first pass), and the timer that asks for a pass
+  // once sortPassIdleMs have gone by since. Protected by indexMutex.
+  DeadlineScheduler::Clock::time_point lastFlush = DeadlineScheduler::Clock::now();
+  DeadlineScheduler::Clock::time_point lastIngest{};
+  DeadlineScheduler::Slot completionReclaimSlot{[this] { postDeadlineWake(WriterWake::PRESSURE, completionReclaimSlot); }};
+  DeadlineScheduler::Slot sortPassSlot{[this] { postDeadlineWake(WriterWake::SORT, sortPassSlot); }};
 
   // TBB flow graph nodes for processing updates.
   using UpdateMessageFunc = tbb::flow::function_node<UpdateMessage*, UpdateMessage*>;
@@ -577,9 +523,14 @@ public:
 
   using ContinueMultiFunc =
       tbb::flow::multifunction_node<tbb::flow::continue_msg, std::tuple<void*>>;
-  std::unique_ptr<ContinueMultiFunc> pressureCheckNode;
+  enum class WriterWake { PRESSURE, SORT, DELETE_RETRY };
+  using WakeNode = tbb::flow::multifunction_node<WriterWake, std::tuple<tbb::flow::continue_msg>>;
+  std::unique_ptr<WakeNode> wakeNode;
   std::atomic<bool> pressureCheckQueued = false;
   IndexRamBudget::PressureRegistration pressureRegistration;
+  IndexRamBudget::MergeDemandRegistration parkedPlans;
+  MergeSourceSet parkedSources;
+  IndexSortPtr parkedOrder;
 
   // Drops retired segments' readers.  That unmaps their files, which for a
   // large merge's sources can take most of a second (on tmpfs the unmap frees
@@ -604,10 +555,15 @@ public:
   // writer consumes it; without one, it claims and loads the root itself.
   explicit IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Schema> schema = {},
                        IndexRamBudget* indexRamBudget = nullptr,
-                       int mergeFactor = MergePolicy::DEFAULT_MERGE_FACTOR, std::string initialIncarnation = {},
+                       int mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR, std::string initialIncarnation = {},
                        oneapi::tbb::task_arena* arena = nullptr, std::optional<WriterOpen> opened = {});
   ~IndexWriter();
   void close();
+
+  // Sets the node default merge factor (as --indexing.merge-factor does);
+  // the next merge decision uses it unless the schema's merge_policy sets
+  // its own. Tests use it to force or hold off merges.
+  void setMergeFactor(int32_t factor);
 
   // Per-inverter auto-flush caps, evaluated once at the end of each update batch
   // (ProtoUpdateMessage::handle): an inverter past either cap is flushed to a
@@ -839,9 +795,85 @@ private:
   void completeForceMergeOrigins(const std::vector<UpdateMessage*>& origins);
   void enqueueForceMerge(UpdateMessage& origin);
   void completeForceMerge(MergeMessage& msg);
-  void _resumePolicyMergesLocked();
+
+  // The policy in force: built from the published schema's merge_policy and
+  // mergeFactor, rebuilt when either changes. Protected by indexMutex.
+  struct ActiveMergePolicy {
+    std::shared_ptr<const MergePolicySpec> spec;
+    int32_t nodeMergeFactor = 0;
+    std::unique_ptr<MergePolicy> policy;
+  } activeMergePolicy;
+  // Answers MergeSegmentSummary from the root row space of the segment's core.
+  class PolicySegmentSummary;
+  // Caller must hold indexMutex. Never throws: a policy that cannot be built
+  // from the schema (a plugin's maker failing at reopen) falls back to the
+  // default policy.
+  MergePolicy& _mergePolicyLocked();
+  struct MergeSource {
+    SegInfo* seg;
+    std::shared_ptr<SegmentCore> core;
+    SegInfo::LiveRecord initial;
+    SegInfo::LiveRecord current{};
+    uint64_t coveredGen = initial.gen;
+  };
+  struct PolicyMergeSelection {
+    std::vector<MergeSource> segments;
+    MergeSourceSet sources;
+    bool sortPass = false;  // one segment, rewritten in the schema's index sort order
+  };
+  // Retry failed physical reads after the current counted opportunity drains.
+  struct SelectionFailures {
+    struct Probe { uint64_t id; bool timedRetry; };
+    std::vector<Probe> probes;
+    bool retryAtCutoff = false;
+    int64_t capacityDemand = 0, minimumFree = 0;
+    MergeSourceSet capacitySources;
+    IndexSortPtr capacityOrder;
+    std::vector<MergeSourceSet> proposals; // reads that failed before admission
+    std::vector<MergeSourceSet> reads;
+    DeadlineScheduler::Clock::time_point scratchWake = DeadlineScheduler::Clock::time_point::max();
+
+    bool blockedBy(const StalledMerge& stall) {
+      if (!stall.scratch) return true;
+      if (stall.scratch->retry <= DeadlineScheduler::Clock::now()) return false;
+      scratchWake = std::min(scratchWake, stall.scratch->retry);
+      return true;
+    }
+  };
+  std::vector<MergeSource> _admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton);
+  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton, SelectionFailures& skipped);
+  // Asks the policy over segments in segId order and returns the first spec
+  // with at least two usable sources after trimming. A stalled source set
+  // becomes eligible when a source leaves the live set or changes liveGen.
+  // Caller must hold indexMutex.
+  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
+  // Release the lock for inspection and reacquire it before returning.
+  // A missing result means the captured input changed.
+  std::optional<bool> inspectSortCandidate(std::unique_lock<std::mutex>& lock, SegInfo& seg,
+                                           const IndexSortPtr& keys, bool& retire);
+  // A sort pass: the largest live segment that is not in the schema's index
+  // sort order, to be rewritten alone as a single-source merge. Chosen only
+  // when the policy has no merge to run and no segment has been flushed for
+  // sortPassIdleMs, so a segment an ordinary merge is about to absorb is not
+  // written twice; until then the timer below asks again. A segment can get
+  // another pass when its live rows make more of the requested order attainable.
+  PolicyMergeSelection selectPolicyMerge(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
+  std::vector<SegInfo*> selectForceMerge(std::unique_lock<std::mutex>& lock, size_t target, bool& retire);
+  bool _sortPassQuietLocked();
+  void _wakeQuietSortLocked();
+  void postDeadlineWake(WriterWake reason, DeadlineScheduler::Slot& slot);
+  // Submit or join an immediate counted opportunity before dropping a flush hold.
+  void _requestMergeCheckLocked();
+  void _armMergeRetryLocked();
+  // The policy's level for `seg` (stats, the mergeStart signal). Caller must
+  // hold indexMutex.
+  int32_t _mergeLevelLocked(SegInfo& seg);
+  void publishIdleReplacements(UpdateMessage& msg);
+  void finishLayoutPublication(bool idleOnly, bool published);
+  void segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std::pmr::memory_resource& arena);
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
   void segmentFlushBody(Inverter& inverter);
+  void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);
   bool finishCommitBody(UpdateMessage& msg);
   void deletePassBody();
   template <class Visit> bool forEachPassPacketLocked(uint64_t frontier, Visit&& visit);
@@ -851,10 +883,10 @@ private:
   uint64_t retirePendingLocked(const DeleteApplication& app);
   uint64_t deleteFrontierLocked() const;
   bool passMayRetireLocked(const SortedDeletes& packet, uint64_t frontier) const;
+  void armDeletePassRetryLocked() noexcept;
   void requestDeletePassLocked() noexcept;
   void markRetirableLocked();
   void deletePassFinished(bool succeeded);
-  void deletePassRetryFired();
   uint64_t minDocumentVersionLocked() const;
   uint64_t deleteOnlyFlushCapLocked() const;
   void flushPinningInverterLocked() noexcept;
@@ -872,17 +904,41 @@ private:
                             std::vector<std::string>& outFilesToSync);
   // The published reader's copy of `seg`, or null; `reader` keeps it valid.
   const Segment* publishedSegment(const SegInfo& seg, std::shared_ptr<IndexReader>& reader);
-  // Live docs generation `gen` of `seg`: the published reader's when it holds that
-  // generation, else loaded from its file.
-  std::shared_ptr<LiveDocs> loadLiveDocs(const SegInfo& seg, uint64_t gen, uint64_t epoch);
-  // The segment's core: its slot's, else the published reader's, else a new one; the
-  // slot keeps it.
+  // Live docs generation `live.gen` of `seg`: the published reader's when it holds
+  // that generation, else loaded from its file at its recorded size.
+  std::shared_ptr<LiveDocs> loadLiveDocs(const SegInfo& seg, const SegInfo::LiveRecord& live,
+                                         const std::function<void(size_t)>& reserve = {});
+  // The segment's core: its slot's, else the published reader's, else a new one.
+  // The slot is left as it was.
+  std::shared_ptr<SegmentCore> acquireSegmentCore(const SegInfo& seg);
+  // acquireSegmentCore, and the slot keeps it.
+  std::shared_ptr<SegmentCore> cacheSegmentCore(SegInfo& seg);
+  // Also fills the ID dictionary stats if needed.
   std::shared_ptr<SegmentCore> getSegmentCore(SegInfo& seg);
+public:
+  static bool takeDueDeleteRetry(std::optional<DeadlineScheduler::Clock::time_point>& deadline,
+                                 DeadlineScheduler::Clock::time_point now) {
+    if (!deadline || now < *deadline) return false;
+    deadline.reset();
+    return true;
+  }
+
+  // How long after the last flush a sort pass may start; negative disables
+  // sort passes. Non-const so tests can run or hold them.
+  void activateIndexSort();
+  static inline std::atomic<int64_t> sortPassIdleMs{5000};
+  static inline std::chrono::milliseconds scratchRecheckDelay{30000};
+private:
+  // The schema's index sort when the flushed segment's arrival order already
+  // satisfies it, else null.
+  IndexSortEligibility inspectIndexSort(SegInfo& seg, const SegInfo::LiveRecord& live, const IndexSortPtr& keys,
+                                       SegmentCore& core, const LiveDocs* captured);
+  IndexSortPtr flushedIndexSort(SegInfo& seg, const Schema& schema);
   void seedActiveVectorOverlayNamesFromManifestLocked();
   void activateVectorOverlayNames(std::span<const std::string> names);
   // Builds outstanding active names and matches new in-flight selectors on the
   // private output. Failed names are attempted only once per merge.
-  void prepareMergedVectorOverlays(SegInfo& output,
+  void prepareMergedVectorOverlays(SegInfo& output, MergeReservations& reservations,
                                    boost::unordered_flat_set<std::string>& attempted,
                                    boost::unordered_flat_set<std::string>& matchedSelectors,
                                    const char*& phase);
@@ -893,20 +949,32 @@ private:
       std::span<const std::string> overlayNames,
       const Schema& schema,
       VectorIndexBuilder::BuildSite buildSite,
-      std::vector<std::string>& outFiles);
+      std::vector<std::string>& outFiles, MergeReservations* reservations = nullptr);
   void deleteStagedOverlayFiles(std::span<const std::string> files,
                                 std::string_view context) noexcept;
   // Release writer ownership; snapshot pins can retain the retired files.
   void tryDeleteSegments();
   std::vector<std::unique_ptr<SegInfo>> takeDeletableSegmentsLocked();
-  void retireSegments(std::vector<std::unique_ptr<SegInfo>>& segments);
+  void retireSegments(std::vector<std::unique_ptr<SegInfo>>& segments, std::vector<std::string>& names,
+                      std::vector<std::string> sharedFiles);
   void releaseSegments(std::vector<std::unique_ptr<SegInfo>>& segments);
   void moveSegmentToDelete(uint64_t segId);
-  uint64_t applyDeletes(SegInfo& seg, std::span<const SortedDeletes::EntrySpan> spans);
-  bool finishMergeTail(bool allowSyntheticCommit, bool chainNextMerge = true);
-  bool mergeSegmentsBody(MergeMessage& msg);
+  struct SegmentDeletes;
+  void prepareDeletes(SegmentDeletes& target);
+  uint64_t applyDeletes(const SegmentDeletes& target);
+  enum class MergeNext { SELECT, PUBLISH, DONE };
+  MergeNext _drainMergeLocked(MergeMessage& msg);
+  MergeNext mergeSegmentsBody(MergeMessage& msg, SelectionFailures& skipped);
+  std::once_flag sourceDictionaryRecovered;
+  std::optional<StoredDictionaryRegistry::Token> sourceSeedToken;  // set at open, then read-only
+  void seedSourceDictionary(std::vector<FileDescriptor> files);
+  void mergeSourceFiles(const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
+                        const Schema& schema, SegInfo& out, std::string& relocatedFile);
+  std::vector<std::string> unreferencedSharedFilesLocked(const std::vector<std::unique_ptr<SegInfo>>& dead);
 
 public:
+  // Recovers the source dictionary trained before the writer opened.
+  void recoverSourceDictionary();
   /// THIS SECTION ONLY FOR TEST CODE!
 
 

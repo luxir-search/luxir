@@ -33,6 +33,7 @@
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
+#include "test/TestReadScope.h"
 
 namespace luxir::test {
 
@@ -54,7 +55,7 @@ protected:
     node = std::make_unique<LuxirNode>(config);
     helper = std::make_unique<CollectionHelper>(*node, "share");
     writer = helper->getIndexWriter();
-    writer->mergePolicy->setMergeFactor(100);
+    writer->setMergeFactor(100);
   }
 
   void TearDown() override {
@@ -87,6 +88,7 @@ protected:
   // doc has n_i equal to the id, within its leaf's bounds. Returns the live
   // docs seen.
   static int64_t readAll(IndexReader& reader) {
+    TestReadScope reads;
     int64_t live = 0;
     for (auto& segment : reader.segments()) {
       auto& postingsReader = segment.postingsReader();
@@ -323,7 +325,7 @@ TEST_F(SegmentSharingTest, newIncarnationSharesNothing) {
   writer.reset();
   helper = std::make_unique<CollectionHelper>(*node, "share");
   writer = helper->getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   nextId = 0;
   addSegment(900);
   auto snapshot = writer->snapshots.snapshot();

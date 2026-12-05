@@ -129,7 +129,8 @@ public:
                           IndexReader::Segment& segment) {
       auto* resource = segment.postingsReader().fieldInfo(query.storedResource);
       if (resource == nullptr) return nullptr;
-      auto reader = std::make_unique<StoredFieldsReader>(segment.postingsReader(), *resource);
+      auto reader = std::make_unique<StoredFieldsReader>(segment.postingsReader(), *resource,
+          StoredFieldsReader::Access::STREAM_CHUNKS);
       int32_t fid = reader->fieldId(query.storedField);
       if (fid < 0) return nullptr;
       return luxir::arenaCreate<Verifier>(arena, query, std::move(reader), fid);
@@ -393,6 +394,8 @@ public:
     return FilterKeyScope::SEGMENT_STABLE;
   }
 
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
   Weight* createWeight(Context& context, int32_t flags, float multiplier = 1.0f) override;
 
   class Weight final : public Query::Weight {

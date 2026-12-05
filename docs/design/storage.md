@@ -53,6 +53,24 @@ A tenant not mentioning the id is stamped lazily: a zombie that first touches a
 tenant the replacement never touched holds it until the replacement restarts.
 Exclusive startup resets the map to just its current node and lifetime.
 
+## Local STATE publication
+
+A writer installs an immutable manifest before publishing its tip in STATE
+against the predecessor's version. A backend certificate from the first
+conditional write lets the writer discard the candidate and use a fresh
+generation if that write cannot apply. An unknown outcome can be observed and
+replayed with the same predecessor and bytes within the backend's budget. Only
+one conditional write can apply, and a refused condition leaves read-only
+recovery. The writer can confirm a visible candidate by syncing it. If a new
+owner retained the tip, confirmation leaves the old version fenced. A
+durability barrier failure after possible installation, or during confirmation,
+fails the writer and retains the candidate and its dependencies. An unresolved
+outcome also fails the writer and retains those files.
+
+CATALOG updates and STATE creation, claims, and follower installs can accept
+an observed publication after a failed durability barrier if the bytes match
+and a subsequent sync succeeds.
+
 ## Local storage and the cache
 
 Once a file is published, its local copy is a cache entry and can be
@@ -87,149 +105,90 @@ for the next startup.
 
 ## Reading from the store
 
-Readers acquire the byte ranges they use (see held ranges below); on RAM and
-mmap a hold is a plain view into the buffer or mapping, and FAISS IVF lists are
-scanned in place. For step 4 that means:
+`Directory::openFile` returns an `InputFile` image: a RAM allocation, a file
+mapping, or an image backed by a cache and a positional `ReadSource`.
+`Directory::openSource` opens the immutable source, with its size and identity;
+RAM sources retain the allocation and pread sources retain the opened file.
+Source operations fill caller-owned destinations and complete independently.
+The cache handles residency, concurrent fill sharing and eviction.
 
-- The cache is charged to the node's budgets and evicts: on local disk under
-  the page cache, or in RAM charged to the memory budget on a node without
-  disk.
-- A reader uses only bytes that are local. A first implementation can fetch
-  a segment's files whole before the segment opens. Later ones fetch just the
-  ranges a query needs, as described below. Checking fetched bytes against their digests is optional, as
-  `--store.verify-on-open` is for local files today.
-- A segment's set of files does not depend on the storage backend.
-- A required fetch that still fails after bounded retries within the request
-  deadline fails the query with an error. A partial-results option would first
-  need a definition of what counts, facets and ranking mean with segments
-  missing.
+The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
+`--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range
+cache shared by its directory views. It preserves backend ownership and
+freshness policy, and sits inside the checked and read-only wrappers. RAM and
+FS remain direct without it; shared_fs still uses mmap by default. Cached
+views advertise `CACHED` instead of `MEMORY_MAPPED`, preserving `REMOTE` for
+shared_fs. Positional sources and atomic publication reads bypass the cache;
+checksum verification streams from the source and hands its opened handle to
+the later cached image.
 
-Residency works at three levels:
+Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
+range or a checked subrange. Kinds describe structures such as term blocks,
+block offsets, the trie, docs and positions; they do not change the bytes or
+choose their lifetime. Logical parts and physical cache chunks are separate.
+Most readers currently pin whole parts. Postings streams open only when a found
+term needs them, and a vector overlay retains its mapped lists for its lifetime.
+`Directory::readAll` copies control files into owned bytes, distinguishing a
+missing file from an empty one; its operation scopes bound each read to 4 MiB.
 
-- A collection can be closed: no reader, nothing local beyond its manifest.
-  It opens on the first query that does not skip it, and closes again when
-  idle. Many rolled-over collections, most of them cold, cost little until
-  they are searched.
-- A segment can be skipped from its catalog, or cached whole.
-- A segment can be partly resident, with only the byte ranges that queries
-  have used held locally.
-
-The default unit of caching is the whole segment, fetched through the same
-install path followers use, so readers do not change. It suits queries that
-touch most of a segment. Range reads are also planned, for large segments
-under selective queries. A large collection keeps its segment count low
-because every segment adds per-query cost, so its segments are large and
-mostly partly resident.
-
-Range reads fit the segment format. A reader does not chase arbitrary
-pointers through a file. It reaches data through a fixed set of per-field
-regions recorded in the segment catalog (term index, terms, doc postings,
-positions, column, points, norms), and within a region through offsets it
-has just decoded. Those are the points where a reader fetches and pins a
-range before using it:
-
-- IVF lists are already acquired and released per list during a scan.
-- A term's postings slice is known once the term dictionary seek returns.
-- A column or points region can be fetched whole for its field, or by block
-  from the region's metadata.
-
-Fetching at those points, rather than on a page fault, lets a query collect
-the ranges it needs first, merge nearby ones, and issue them together.
-Object stores charge per request and each request has high latency, so
-faults served one at a time would be both slow and expensive.
+`SegmentCore::slice(part, kind)` returns a direct pointer on RAM and mmap before
+consulting a scope. On cached images it requires `currentReadScope`, which
+requests and explicit operations bind and propagate through task fan-out.
+A missing binding is a logic error. `adjacentSlices` asserts catalog adjacency,
+checks one covering extent on direct images and returns a view per part. On
+cached images it pins the covering extent once; if cold, one round keeps the
+individual part kinds for the reads.
 
 ### Held ranges
 
-`InputFile::acquire({offset, length})` checks the range against the file size
-and returns a move-only `HeldRange`. The bytes stay valid until the hold is
-released, and a hold must be released before its `InputFile`. RAM and mmap
-return null-owner views valid for the file's lifetime and report `holdsFree()`;
-other backends release through the hold's `HoldOwner`.
+`ReadView` is a non-owning span. A `ReadScope` retains cached coverage for a
+request, an operation or a persistent resource, and releases its pins together.
+Re-asking for resident coverage performs no I/O. Copying or destroying a view
+does not change ownership. Keep the scope and the file owner alive while using
+borrowed views, and join their users before destroying the scope. Direct RAM
+and mmap pins allocate no ledger, register nothing and charge no pin account.
 
-- A hold also makes readable the next 16 bytes of the file, as far as the file
-  extends, with unspecified contents, because SIMD decoders over-read by up to
-  that much. The format guarantees those bytes exist wherever a decoder reads
-  past a part: the writer pads every data-only file by 16 bytes, and the
-  catalog follows the data in file 0.
-- The data address is congruent to the file offset modulo 16, so alignment the
-  writer gave a structure in the file holds in memory.
+Nonempty ranges protect the next 16 readable bytes up to EOF. Addresses are
+congruent to their file offsets modulo 16. Writers pad data-only files, and the
+catalog follows the data in file 0, so decoder over-reads have backing bytes.
+Empty ranges pin nothing. Cached views keep stable addresses for overlapping
+asks; a pin protects both the requested bytes and their readable slack.
 
-`InputFile::acquireBatch(ranges, done)` acquires a batch of ranges together,
-so a backend can merge them and issue them at once. It never throws: it
-calls `done` exactly once, possibly inline, from any thread, with one hold
-per range in the order requested or with an error and no holds, and every
-failure, including one to issue the batch, arrives that way. The holds
-follow the single-acquire contract. The default acquires each range in turn
-and completes inline, and `acquireAll(ranges)` blocks on the batch and
-returns its holds.
+`ReadScope::tryPin` returns a resident view or a miss, or throws on admission
+failure; `pin` also fetches missing bytes. A `ReadRound` collects required and advisory
+ranges across files, submits them before waiting, and records a result for
+each required slot. `wait()` drains required work; callers inspect `ok`,
+`view` and `error`. `adopt()` transfers successful coverage into the scope.
+Destroying an unadopted round drains its required reads and drops its pins,
+including during exception unwinding. Advisory fills belong to the cache,
+never pin into the scope, and can finish after the round is gone. Advisory I/O
+failure does not fail required work. Direct advisory ranges use mmap advice.
 
-A completion runs on a backend thread and takes the locks of whatever keeps
-the holds, such as a segment's holds lock. A caller must not hold, across a
-backend call, any lock that a batch completion takes: a backend that serves
-blocking acquires and completes batches on the same threads would deadlock.
-`SegmentCore::retain()` therefore acquires outside its holds lock.
+Snapshot open puts headers and catalogs from all new segments in one transient
+round. It drains started reads and reports the lowest failing segment's error.
+Each core pins only its validated catalog into a dedicated persistent scope;
+headers are released with the round. Lazy resources own separate persistent
+scopes: versions, ownership columns, stored names and metadata, dictionaries,
+dense live docs and vector overlays. Sparse live docs release their operation
+pins after decoding. Failed builders publish nothing, and published objects
+never borrow the constructing request's pins.
 
-A segment reads every part through `SegmentCore::slice()`. Its
-`acquireSlices()` acquires parts ahead in one batch per file, skipping parts
-already held, and keeps the holds the same way. A manifest open acquires
-each file's header and the catalog range and nothing else, never a whole
-segment file. It opens every file the manifest lists, then issues one batch
-per file: file 0's header with the catalog, every other file's header
-alone. A snapshot open issues the batches of all its new segments before it
-waits on any, so a backend that completes batches asynchronously serves
-every header and catalog in one round. A header's hold is released once
-checked. Each segment's batches report failure to that segment, and the
-segments fail in order as if opened one at a time: the lowest failing
-segment's error surfaces, naming the segment, whichever batch completed
-first. The open takes the same path on every backend; files with free
-holds (RAM, mmap) differ only in that `slice()` retains nothing for them
-and `acquireSlices()` issues no batch. For now the segment keeps the holds
-it hands out until it closes, so nothing held is evicted; releasing holds
-when a request ends comes with a bounded cache.
-
-Everything else a reader needs from a segment or snapshot waits for its first
-use:
-
-- The version runs are acquired and checked by the first reader that needs
-  them, such as a query returning `_version_`, a delete or a merge.
-- An ownership shape is built when a nested query, a mapping or a child live
-  view first uses it. Its first use acquires its columns together with those
-  of the unbuilt shapes above it, in one batch.
-- A snapshot opens each live docs file but decodes the bitmap on first use.
-  Live counts come from the manifest's `live_docs`, so counting rows reads
-  nothing; a decoded count that differs is a `SegmentCorruptError`.
-- A snapshot opens each segment overlay's files and opens the overlay's reader
-  (a vector index, for example) on first use, from those files. A kind's
-  open reports invalid bytes as `SegmentCorruptError`, and the kind's policy
-  decides what that means: a required overlay fails its use, and an advisory
-  one, an accelerator with an exact fallback, reads as absent from then on,
-  as on a segment that never had one. Vector indexes are required.
-- The open `InputFile` keeps the bytes readable until it is released (see
-  `Directory::openFile`), so a later first use does not race the writer
-  retiring files of an older commit.
-- A build that fails publishes nothing. A failed read fails that use with the
-  backend's error and the next use reads again; bytes that fail validation
-  throw `SegmentCorruptError` on every use. The scrubber still checks every
-  file of a snapshot, read or not.
-
-Two more properties of the open path:
-
-- A manifest open passes each file's recorded size to `Directory::openFile`
-  and checks it against `size()` once per file; after a sized open, `size()`
-  makes no request. A remote directory can keep a cached listing of its
-  prefix (names, sizes, ETags), answer `openFile` and `size()` from it, and
-  list again when a name is missing, so neither existence nor size costs a
-  request per file. With a passed size it needs the listing only for
-  existence.
-- Each acquire carries a `ReadClass`. `METADATA` marks what a reader navigates
-  by: file headers, the catalog, version runs, term block offsets and tries,
-  the id filter, the stored-field chunk index, and the directories and
-  indexes over column and point blocks. Everything else, term blocks
-  included, is `DATA`.
-  Whoever keeps a hold decides how long it lives: the segment for what it
-  keeps, a request for what it uses. The class is a hint a cache or backend
-  may use for residency and scheduling after release, and it never changes
-  the bytes returned. A part has one class whichever reader acquires it.
+Allocation accounts charge cache data and bookkeeping through `StorageMemory`
+using bounded, non-reclaiming reservations. File allocations belong to their
+incarnation and tenant under the node account; shared engine bookkeeping belongs
+to the node. RAM sources retain their original charged allocation without a
+second charge at open. The cache cap includes its data and bookkeeping, not the
+OS page cache or virtual-memory overhead. Pin accounts charge retained coverage
+separately from request heap memory; `cache.request-pin-bytes` is an optional
+request ceiling, unlimited by default. A cache hard cap can
+reject required work and drop advice. An opened source keeps its immutable
+identity when a name is replaced. Local descriptors normally survive unlink;
+a proved post-open loss, such as NFS ESTALE, is a `ReadExpiredError`, not an
+ordinary missing-name result. At the API it is `UNAVAILABLE` /
+`storage_read_expired`, with identity and cause. Failed cache admission maps to
+`RESOURCE_EXHAUSTED` / `cache_memory_limit`; a request pin ceiling maps to
+`RESOURCE_EXHAUSTED` / `request_pin_limit_exceeded`. Expiry does not substitute
+a snapshot already bound to a request.
 
 The manifest identifies the segment catalog at the end of file 0 by offset,
 length and xxh3, and rejects a segment without that range. Every open from
@@ -284,6 +243,16 @@ physical endpoint pairs. The state byte carries the segment-specific
 `MAY_HAVE_FITTED` flag and records the presence of bounds and an explicit
 column value count. The field type determines the bounds kind.
 
+Every field with frequencies stores impact frontiers in block headers,
+at each group, and in the term dictionary. A field without norms uses norm 0,
+so each frontier is a single point with the span's maximum term frequency.
+Headerless tails and pulsed terms have only the term frontier. A group table
+entry is 9 bytes for the last doc and body offset, plus 6 bytes of cumulative
+term frequency when positions are indexed, plus 4 bytes for the packed frontier
+end offset when frequencies are indexed. The dictionary stores the total
+group-frontier byte count for ranged reads of the group metadata. DOCS fields
+have implicit frequency 1 and no impact data.
+
 The first step-4 work is a prototype of range reads against MinIO or S3. It
 should show that eviction stays bounded with more data than the cache holds
 and that fetch failures propagate correctly. Its measurements set chunk
@@ -325,6 +294,15 @@ needs:
 - the syncer reporting which files are published, so that eviction knows
   what it may drop.
 
+Delete application uses at most two potentially nonempty prefetch rounds for
+base-file reads after the target cores are open. Core opens, live docs and
+retries after a failed batch are outside that count. The first round acquires
+whole id filters across segments. For segments with a surviving id, the second
+acquires routing data, the whole dictionary, run streams and version runs.
+The core retains these whole parts, including speculative reads a lookup may
+never use. RAM and mmap follow the same selection and declaration stages with
+no prefetch submissions. Sparse reads for cold updates are future work.
+
 ## Pruning metadata
 
 Field record headers in the catalog hold per-segment bounds, counts, and
@@ -333,6 +311,21 @@ numeric extrema, dictionary endpoints, and geo and interval extrema.
 Dictionary endpoints can be rounded to a prefix lower bound or an
 exclusive prefix successor upper bound. Each endpoint uses one length byte
 followed by its bytes.
+
+A numeric column's index holds per-block metadata, min/max zones per
+4096-value block and per 512-value leaf, the leaf visit orders, and a counted
+value sketch. Scalar INT, DATE, BOOLEAN and DECIMAL columns append the exact
+sum of each leaf's stored integers. Each sum occupies 10 bytes (an unsigned
+low 64 bits followed by a signed high 16 bits). The counted sketch fixes the
+trailer offset. A nonempty trailer must contain one sum per leaf.
+
+Integer sums and averages and numeric extrema can use this metadata for
+fully selected leaves. A filtered request can select by value rank on a dense
+single-valued column. Partial leaves are decoded, as are floating maxima
+whose bounds mix NaN and other values. The field record alone answers
+whole-column integer sums and averages over a constant field and most
+whole-column extrema. Floating sums and averages use the
+ordered additions of the ordinary value walk.
 
 A planner can use the header without touching column or dictionary data.
 On a cold node the manifest's `SegmentInfo` identifies the catalog bytes

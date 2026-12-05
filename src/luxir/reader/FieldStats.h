@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <variant>
 
 #include "luxir/schema/FieldType.h"
@@ -35,6 +36,35 @@ struct DictionaryBounds {
         && lower == other.lower && (upperMode == Upper::UNBOUNDED || upper == other.upper);
   }
 };
+
+// Whether `bounds` prove no dictionary term lies in the range. A missing
+// side is unbounded.
+inline bool boundsExcludeTermRange(const DictionaryBounds& bounds,
+                                   std::optional<std::string_view> lower, bool lowerInclusive,
+                                   std::optional<std::string_view> upper, bool upperInclusive) noexcept {
+  if (upper) {
+    // Matching terms are <= upper (< when exclusive); every dictionary term is
+    // >= its lower bound (> when ROUNDED).
+    auto dictLower = std::string_view(bounds.lower);
+    bool strict = !upperInclusive || bounds.lowerMode == DictionaryBounds::Lower::ROUNDED;
+    if (*upper < dictLower || (*upper == dictLower && strict)) return true;
+  }
+  if (lower) {
+    switch (bounds.upperMode) {
+      case DictionaryBounds::Upper::INCLUSIVE: {
+        auto dictUpper = std::string_view(bounds.upper);
+        if (*lower > dictUpper || (*lower == dictUpper && !lowerInclusive)) return true;
+        break;
+      }
+      case DictionaryBounds::Upper::EXCLUSIVE:
+        if (*lower >= std::string_view(bounds.upper)) return true;
+        break;
+      case DictionaryBounds::Upper::UNBOUNDED:
+        break;
+    }
+  }
+  return false;
+}
 
 // Inclusive [min, max] of values along one axis. Starts empty (min > max) and
 // grows with include().

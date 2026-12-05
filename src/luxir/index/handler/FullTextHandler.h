@@ -33,7 +33,7 @@ public:
     : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType, space),
       termsHash(inverter.pool, 4),
       docs(inverter.pool),
-      hasNorms(FieldType::hasNorms(fieldType->segmentFlags())) {
+      hasNorms(fieldType->hasNorms()) {
 
     // Future optimization: cache the analyzer for the type if it isn't field-specific
     // This can help with memory consumption when the same analyzer can be used for many fields.

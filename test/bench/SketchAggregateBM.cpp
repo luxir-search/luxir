@@ -1,9 +1,11 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -23,12 +25,13 @@ namespace {
 struct SketchAggregateCase {
   std::string_view json;
   int32_t filterUpper = -1;
-  int32_t buckets = 0;
+  std::string_view facetOp{};
+  std::optional<size_t> fixedBuckets{}; // Size facets use the observed values in the fixture.
 };
 
 // Keep the complete requests together so alternate API surfaces can use the
 // same corpus, execution loop, and registrations.
-constexpr std::array<SketchAggregateCase, 18> cases{{
+constexpr std::array<SketchAggregateCase, 19> cases{{
   {R"json({"ops":{"metric":"cardinality(user_s)"}})json"},
   {R"json({"ops":{"metric":"cardinality(size_i)"}})json"},
   {R"json({"ops":{"metric":"percentile(latency_d,99)"}})json"},
@@ -36,10 +39,10 @@ constexpr std::array<SketchAggregateCase, 18> cases{{
   {R"json({"ops":{"p50":"percentile(latency_d,50)","p95":"percentile(latency_d,95)","p99":"percentile(latency_d,99)"}})json"},
   {R"json({"query":"size_i:[0 TO 4999]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(user_s)"}})json", 4999},
   {R"json({"query":"size_i:[0 TO 4999]","limit":0,"count_limit":-1,"ops":{"metric":"percentile(latency_d,99)"}})json", 4999},
-  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":10,"ops":{"metric":"cardinality(user_s)"}}}}})json", -1, 10},
-  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":10,"ops":{"metric":"percentile(latency_d,99)"}}}}})json", -1, 10},
-  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":-1,"ops":{"metric":"cardinality(user_s)"}}}}})json", -1, 100},
-  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":-1,"ops":{"metric":"percentile(latency_d,99)"}}}}})json", -1, 100},
+  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":10,"ops":{"metric":"cardinality(user_s)"}}}}})json", -1, "hosts", 10},
+  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":10,"ops":{"metric":"percentile(latency_d,99)"}}}}})json", -1, "hosts", 10},
+  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":-1,"ops":{"metric":"cardinality(user_s)"}}}}})json", -1, "hosts", 100},
+  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":-1,"ops":{"metric":"percentile(latency_d,99)"}}}}})json", -1, "hosts", 100},
   {R"json({"ops":{"metric":"cardinality(id)"}})json"},
   {R"json({"ops":{"metric":"cardinality(user_s,40000)"}})json"},
   {R"json({"ops":{"metric":"cardinality(host_s)"}})json"},
@@ -47,6 +50,8 @@ constexpr std::array<SketchAggregateCase, 18> cases{{
   {R"json({"query":"size_i:[0 TO 9]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(user_s)"}})json", 9},
   {R"json({"query":"size_i:[0 TO 49]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(user_s)"}})json", 49},
   {R"json({"query":"size_i:[0 TO 49]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(id)"}})json", 49},
+  // Many small digests: about 20 values per bucket, all in the exact window.
+  {R"json({"ops":{"sizes":{"field_facet":{"field":"size_i","limit":-1,"ops":{"metric":"percentile(latency_d,99)"}}}}})json", -1, "sizes"},
 }};
 
 struct SketchAggregateValues {
@@ -93,7 +98,7 @@ struct SketchAggregateFixture {
     helper = CollectionHelper(node, collectionName);
     auto writer = helper.getIndexWriter();
     // Eight explicit flushes cannot trigger a background merge at this factor.
-    writer->mergePolicy->setMergeFactor(1000);
+    writer->setMergeFactor(1000);
     std::array<std::string, 100> hosts;
     for (size_t i = 0; i < hosts.size(); i++) hosts[i] = "host-" + std::to_string(i);
 
@@ -153,6 +158,7 @@ void BM_SketchAggregate(benchmark::State& state, size_t caseIndex) {
   // steady-state request, including JSON parsing and response construction.
   int64_t domain = fixture.numDocs;
   size_t peakBytes = 0;
+  size_t bucketCount = 0;
   {
     auto req = run();
     ASSERT_TRUE(req->ok()) << req->errorMsg();
@@ -165,9 +171,12 @@ void BM_SketchAggregate(benchmark::State& state, size_t caseIndex) {
       ASSERT_EQ(expected, domain);
     }
     peakBytes = req->memoryTracker.peak();
-    if (entry.buckets) {
-      const auto& facet = *req->responses[0]->proto.ops.at("hosts")->facetResult();
-      ASSERT_EQ(entry.buckets, facet.counts.size());
+    if (!entry.facetOp.empty()) {
+      const auto& facet = *req->responses[0]->proto.ops.at(entry.facetOp)->facetResult();
+      bucketCount = facet.counts.size();
+      size_t expected = entry.fixedBuckets ? *entry.fixedBuckets
+          : (size_t)std::ranges::count_if(fixture.sizeCounts, [](int64_t count) { return count != 0; });
+      ASSERT_EQ(expected, bucketCount);
     }
   }
 
@@ -181,14 +190,14 @@ void BM_SketchAggregate(benchmark::State& state, size_t caseIndex) {
   for (auto field : {"user_s", "id", "host_s"}) {
     if (entry.json.find(std::string("cardinality(") + field) != std::string_view::npos) {
       int64_t ords = fixture.reader->getOrdMap(field)->numOrds();
-      int64_t values = entry.buckets ? fixture.numDocs / 100 : domain;
+      int64_t values = bucketCount ? fixture.numDocs / 100 : domain;
       state.counters["values_per_ord"] = (double)values / (double)std::max<int64_t>(1, ords);
     }
   }
   state.counters["docs"] = (double)fixture.numDocs;
   state.counters["domain"] = (double)domain;
   state.counters["segments"] = (double)fixture.reader->segments().size();
-  if (entry.buckets) state.counters["buckets"] = (double)entry.buckets;
+  if (!entry.facetOp.empty()) state.counters["buckets"] = (double)bucketCount;
   state.counters["rate"] = benchmark::Counter((double)state.iterations(), benchmark::Counter::kIsRate);
   state.SetItemsProcessed((int64_t)state.iterations() * domain);
 }
@@ -211,5 +220,6 @@ LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_0_cardinality_user, 14
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_9_cardinality_user, 15);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_user, 16);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_id, 17);
+LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, facet_size_percentile_99, 18);
 
 } // namespace

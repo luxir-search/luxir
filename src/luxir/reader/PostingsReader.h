@@ -38,7 +38,8 @@ class PostingsReader {
   // Ordinals follow the sorted field table. The array of page pointers is
   // allocated at open. Pages and field records are published on first use.
   struct FieldPage;
-  using OpenedField = std::atomic<const NumColumnFormat::LeafMeta*>;
+  struct LeafResource;
+  using OpenedField = std::atomic<const LeafResource*>;
   struct StoredResource;
   std::atomic<StoredResource*> storedResources = nullptr;  // Published resource states, keyed by field ordinal.
   static constexpr size_t FIELDS_PER_PAGE = 64;
@@ -103,9 +104,8 @@ public:
 
   // Acquired views are shared for the reader's lifetime.
   const NumColumnFormat::LeafMeta* openNumericLeafMeta(const DecodedFieldRecord& fieldInfo);
-  const StoredFieldsMetadata* openStoredMetadata(const DecodedFieldRecord& fieldInfo);
-  const StoredDecompressionDictionary* openStoredDictionary(const field_parts::Stored& stored,
-                                                             const StoredFieldsMetadata& metadata);
+  const StoredFieldsMetadata* openStoredMetadata(const DecodedFieldRecord& fieldInfo,
+                                                bool residentOnly = false);
 
   // Allocations owned by this row space's field cache.
   struct FieldCacheStats {

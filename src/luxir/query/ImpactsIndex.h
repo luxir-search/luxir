@@ -19,8 +19,9 @@ namespace luxir {
 // skip doc blocks that cannot beat the collector's min-competitive score.
 //
 // Production build is term-frontier first: construction scores only the
-// dictionary's whole-term frontier for the global max. L1 group headers are
-// parsed into a prefix on first touch, and a group's 32 per-block frontiers are
+// dictionary's whole-term frontier for the global max. Group headers are read
+// directly from the fixed-width table on first touch.
+// A group's 32 per-block frontiers are
 // BM25-scored only the first time a query resolves a block inside it.
 // Never walk the whole postings up front - a "the"-sized term has ~35K block
 // headers and queries touch a handful. The forced eager path is kept as the
@@ -57,6 +58,12 @@ private:
     int32_t* minNorms = nullptr;
   };
 
+  struct GroupLocation {
+    int32_t group = -1;
+    int32_t afterDoc = DocsEnumMeta::END;  // Exclusive lower endpoint of the containing interval.
+    int32_t lastDoc = -1;
+  };
+
   MemPool* pool = nullptr;
   const DocsEnumMeta* docsEnum = nullptr;
   Similarity::BM25Scorer* simScorer = nullptr;
@@ -67,16 +74,14 @@ private:
 
   int32_t count = 0;       // total blocks
   int32_t groupCount = 0;
-  mutable int32_t groupHeadersParsed = 0;
-  int32_t* groupLastDocs = nullptr;
-  int32_t* groupBaseLastDocs = nullptr;
-  int64_t* groupBodyOffs = nullptr;
-  float* groupUpper = nullptr;       // frontier bound per group
-  float* groupSuffixUpper = nullptr; // eager path: max of groupUpper[g..]
+  mutable int32_t unscoredGroups = 0;
+  mutable int32_t headerlessLastDoc = -1;
+  float* groupUpper = nullptr;       // Frontier bound per group, negative until scored.
+  mutable float* groupSuffixUpper = nullptr; // max of groupUpper[g..], once all are known
   int32_t* groupMaxTfs = nullptr;
   int32_t* groupMinNorms = nullptr;
   mutable Chunk** chunks = nullptr;  // lazily parsed per group
-  mutable DocsEnumMeta::GroupImpactCursor groupCursor;
+  mutable GroupLocation lastSearch;  // Cached containing interval for repeated probes in one group.
 
   static constexpr int32_t GROUP = DocsEnumMeta::L1_PERIOD;
 
@@ -88,7 +93,7 @@ private:
     return boost * simScorer->score((float) tf, (int64_t) norm);
   }
 
-  float scoreFrontier(const DocsEnumMeta::GroupImpactHeader& header) const {
+  float scoreFrontier(const DocsEnumMeta::GroupImpactBounds& header) const {
     if (useFrontierBound && !header.frontierNorms.empty()) {
       return simScorer->scoreFrontier(header.frontierNorms, header.frontierTfBytes,
                                       header.frontierTfWidth, boost);
@@ -96,84 +101,59 @@ private:
     return scoreImpact(header.spanMaxTf, header.spanMinNorm);
   }
 
-  void ensureGroupHeadersThrough(int32_t g) const {
-    if (!lazyGroupHeaders || groupCount == 0) {
-      return;
-    }
-    if (g < 0) {
-      return;
-    }
-    if (g >= groupCount) {
-      g = groupCount - 1;
-    }
-    if (g < groupHeadersParsed) {
-      return;
-    }
-    docsEnum->readGroupImpactHeadersThrough(
-        groupCursor, g, true,
-        [&](const DocsEnumMeta::GroupImpactHeader& header) {
-          int32_t idx = groupHeadersParsed;
-          assert(header.group == idx);
-          groupLastDocs[idx] = header.lastDoc;
-          groupBaseLastDocs[idx] = header.baseLastDoc;
-          groupBodyOffs[idx] = header.bodyOffset;
-          groupUpper[idx] = scoreFrontier(header);
-          groupMaxTfs[idx] = header.spanMaxTf;
-          groupMinNorms[idx] = header.spanMinNorm;
-          chunks[idx] = nullptr;
-          groupHeadersParsed++;
-        });
-    assert(g < groupHeadersParsed);
+  void scoreGroup(int32_t g) const {
+    auto bounds = docsEnum->groupImpactBounds(g);
+    float upper = scoreFrontier(bounds);
+    if (lazyGroupHeaders) upper = std::min(upper, globalMax);
+    groupUpper[g] = upper;
+    groupMaxTfs[g] = bounds.spanMaxTf;
+    groupMinNorms[g] = bounds.spanMinNorm;
+    unscoredGroups--;
   }
 
-  void ensureGroupHeadersCoverDoc(int32_t target) const {
-    if (!lazyGroupHeaders || groupCount == 0) {
-      return;
-    }
-    while (groupHeadersParsed < groupCount) {
-      if (groupHeadersParsed > 0 && target <= groupLastDocs[groupHeadersParsed - 1]) {
-        return;
-      }
-      ensureGroupHeadersThrough(groupHeadersParsed);
+  void ensureGroupHeader(int32_t g) const {
+    if (!lazyGroupHeaders || groupUpper[g] >= 0.0f) return;
+    skipCount(SkipStats::impactGroupHeaderParses);
+    scoreGroup(g);
+  }
+
+  [[gnu::noinline]] void buildGroupSuffix() const {
+    assert(unscoredGroups == 0);
+    groupSuffixUpper = pool->make_arr<float>((size_t) groupCount);
+    float running = 0.0f;
+    for (int32_t g = groupCount - 1; g >= 0; g--) {
+      running = std::max(running, groupUpper[g]);
+      groupSuffixUpper[g] = running;
     }
   }
 
-  // Forward gallop over groupLastDocs[fromGroup, limit) for a monotone
-  // caller; fromGroup must already be a valid lower bracket for target.
-  int32_t gallopGroupContaining(int32_t fromGroup, int32_t target,
-                                int32_t limit) const {
-    int32_t lo = fromGroup;
-    int32_t step = 1;
-    while (lo < limit && groupLastDocs[lo] < target) {
-      lo += step;
-      step <<= 1;
+  float groupSuffixBound(int32_t group) const {
+    if (groupSuffixUpper) return groupSuffixUpper[group];
+    if (group == groupCount - 1) {
+      ensureGroupHeader(group);
+      return groupUpper[group];
     }
-    if (lo >= limit) {
-      lo = limit;
-    }
-    int32_t bracketLo = std::max(fromGroup, lo - (step >> 1));
-    const int32_t* begin = groupLastDocs + bracketLo;
-    const int32_t* end = groupLastDocs + std::min(lo + 1, limit);
-    const int32_t* it = std::lower_bound(begin, end, target);
-    return (int32_t) (it - groupLastDocs);
+    if (unscoredGroups != 0) return globalMax;
+    buildGroupSuffix();
+    return groupSuffixUpper[group];
   }
 
-  float maxParsedGroupUpper(int32_t fromGroup, int32_t toGroup) const {
-    assert(fromGroup >= 0 && fromGroup <= toGroup);
-    assert(toGroup < groupHeadersParsed);
+  float maxParsedGroupUpper(int32_t from, int32_t to) const {
     float bound = 0.0f;
-    for (int32_t g = fromGroup; g <= toGroup; g++) {
+    for (int32_t g = from; g <= to; g++) {
+      ensureGroupHeader(g);
       bound = std::max(bound, groupUpper[g]);
+      if (bound == globalMax) break;
     }
     return bound;
   }
 
   const Chunk& ensureGroup(int32_t g) const {
     assert(g >= 0 && g < groupCount);
-    ensureGroupHeadersThrough(g);
     if (chunks[g] != nullptr) {
       return *chunks[g];
     }
+    ensureGroupHeader(g);
     skipCount(SkipStats::impactL0GroupParses);
     auto* chunk = pool->make<Chunk>();
     chunk->blockCount = blockCountForGroup(g);
@@ -185,7 +165,7 @@ private:
 
     DocsEnumMeta::GroupBlockImpactScratch scratch;
     docsEnum->visitGroupBlockImpacts(
-        g, groupBodyOffs[g], groupBaseLastDocs[g], scratch,
+        g, scratch,
         [&](int32_t block, int32_t lastDoc, int32_t maxTf, int32_t minNorm,
             std::span<const int32_t> tfs, std::span<const int32_t> norms,
             bool frontierSpilled) {
@@ -223,81 +203,37 @@ public:
     simScorer = &simScorer_;
     boost = boost_;
     useFrontierBound = useFrontierBound_;
-    lazyGroupHeaders = false;
     globalMax = 0.0f;
     count = docsEnum_.numImpactBlocks();
     groupCount = docsEnum_.numImpactGroups();
-    groupHeadersParsed = 0;
-    groupCursor = {};
-
-    if (useFrontierBound && docsEnum_.hasTermImpacts() && !forceEagerForTests) {
+    lastSearch = {};
+    headerlessLastDoc = -1;
+    groupSuffixUpper = nullptr;
+    unscoredGroups = groupCount;
+    lazyGroupHeaders = useFrontierBound && docsEnum_.hasTermImpacts() && !forceEagerForTests;
+    if (lazyGroupHeaders || (useFrontierBound && !docsEnum_.hasGroupTable())) {
       docsEnum_.visitTermImpactFrontier([&](int32_t tf, int32_t norm) {
         globalMax = std::max(globalMax, scoreImpact(tf, norm));
       });
-      if (groupCount == 0) {
-        return;
-      }
-      groupLastDocs = pool->make_arr<int32_t>((size_t) groupCount);
-      groupBaseLastDocs = pool->make_arr<int32_t>((size_t) groupCount);
-      groupBodyOffs = pool->make_arr<int64_t>((size_t) groupCount);
-      groupUpper = pool->make_arr<float>((size_t) groupCount);
-      groupSuffixUpper = nullptr;
-      groupMaxTfs = pool->make_arr<int32_t>((size_t) groupCount);
-      groupMinNorms = pool->make_arr<int32_t>((size_t) groupCount);
-      chunks = pool->make_arr<Chunk*>((size_t) groupCount);
-      for (int32_t g = 0; g < groupCount; g++) {
-        chunks[g] = nullptr;
-      }
-      lazyGroupHeaders = true;
-      return;
     }
+    if (groupCount == 0) return;
 
-    static thread_local DocsEnumMeta::GroupImpacts groups;  // reused; reset by readGroupImpacts
-    docsEnum_.readGroupImpacts(groups);
-    if (groups.lastDocs.empty()) {
-      return;
-    }
-
-    groupCount = (int32_t) groups.lastDocs.size();
-    groupLastDocs = pool->make_arr<int32_t>((size_t) groupCount);
-    groupBaseLastDocs = pool->make_arr<int32_t>((size_t) groupCount);
-    groupBodyOffs = pool->make_arr<int64_t>((size_t) groupCount);
     groupUpper = pool->make_arr<float>((size_t) groupCount);
-    groupSuffixUpper = pool->make_arr<float>((size_t) groupCount);
     groupMaxTfs = pool->make_arr<int32_t>((size_t) groupCount);
     groupMinNorms = pool->make_arr<int32_t>((size_t) groupCount);
     chunks = pool->make_arr<Chunk*>((size_t) groupCount);
     for (int32_t g = 0; g < groupCount; g++) {
-      groupLastDocs[g] = groups.lastDocs[(size_t) g];
-      groupBaseLastDocs[g] = groups.baseLastDocs[(size_t) g];
-      groupBodyOffs[g] = groups.bodyOffsets[(size_t) g];
-      groupMaxTfs[g] = groups.spanMaxTfs[(size_t) g];
-      groupMinNorms[g] = groups.spanMinNorms[(size_t) g];
-      int32_t fStart = groups.frontiers.offsets[(size_t) g];
-      int32_t fEnd = groups.frontiers.offsets[(size_t) g + 1];
-      if (useFrontierBound && fStart < fEnd) {
-        // Stored group frontier: real (norm, tf) pairs, so the bound is what
-        // some doc in the group can actually score - no cross-doc corner slack.
-        float maxImpact = 0.0f;
-        for (int32_t j = fStart; j < fEnd; j++) {
-          maxImpact = std::max(
-              maxImpact, scoreImpact(groups.frontiers.tfs[(size_t) j],
-                                     groups.frontiers.norms[(size_t) j]));
-        }
-        groupUpper[g] = maxImpact;
-      } else {
-        groupUpper[g] = scoreImpact(groups.spanMaxTfs[(size_t) g],
-                                    groups.spanMinNorms[(size_t) g]);
-      }
       chunks[g] = nullptr;
+      groupUpper[g] = -1.0f;
     }
-    float running = 0.0f;
-    for (int32_t g = groupCount - 1; g >= 0; g--) {
-      running = std::max(running, groupUpper[g]);
-      groupSuffixUpper[g] = running;
+    if (lazyGroupHeaders) return;
+
+    for (int32_t g = 0; g < groupCount; g++) scoreGroup(g);
+    if (useFrontierBound && !docsEnum_.hasGroupTable() && docsEnum_.hasTermImpacts()) {
+      groupUpper[0] = globalMax; // The headerless group's frontier is the term frontier.
     }
+    buildGroupSuffix();
     globalMax = groupSuffixUpper[0];
-    groupHeadersParsed = groupCount;
   }
 
   bool empty() const {
@@ -320,29 +256,24 @@ public:
     if (groupCount == 0) {
       return 0;
     }
-    int32_t limit = groupCount;
-    if (lazyGroupHeaders) {
-      ensureGroupHeadersCoverDoc(target);
-      limit = groupHeadersParsed;
+    if (target > lastSearch.afterDoc && target <= lastSearch.lastDoc) return lastSearch.group;
+    if (!docsEnum->hasGroupTable()) return target <= groupLastDoc(0) ? 0 : 1;
+    if (fromGroup < 0 || fromGroup > groupCount
+        || (fromGroup > 0 && target <= docsEnum->groupLastDoc(fromGroup - 1))) {
+      fromGroup = 0;
     }
-    if (fromGroup < 0 || fromGroup >= limit) {
-      if (fromGroup >= limit && fromGroup >= 0 && !lazyGroupHeaders) {
-        return groupCount;
-      }
-      const int32_t* it = std::lower_bound(groupLastDocs, groupLastDocs + limit, target);
-      return (int32_t) (it - groupLastDocs);
-    }
-    if (fromGroup > 0 && target <= groupLastDocs[fromGroup - 1]) {
-      const int32_t* it = std::lower_bound(groupLastDocs, groupLastDocs + limit, target);
-      return (int32_t) (it - groupLastDocs);
-    }
-    return gallopGroupContaining(fromGroup, target, limit);
+    if (target > lastSearch.lastDoc) fromGroup = std::max(fromGroup, lastSearch.group + 1);
+    int32_t group = docsEnum->groupContainingFrom(fromGroup, target);
+    lastSearch = {group, group == 0 ? -1 : docsEnum->groupLastDoc(group - 1),
+                  group == groupCount ? DocsEnumMeta::END : docsEnum->groupLastDoc(group)};
+    return group;
   }
 
   int32_t groupLastDoc(int32_t group) const {
     assert(group >= 0 && group < groupCount);
-    ensureGroupHeadersThrough(group);
-    return groupLastDocs[group];
+    if (docsEnum->hasGroupTable()) return docsEnum->groupLastDoc(group);
+    if (headerlessLastDoc < 0) headerlessLastDoc = docsEnum->groupLastDoc(0);
+    return headerlessLastDoc;
   }
 
   bool groupParsed(int32_t group) const {
@@ -387,33 +318,15 @@ public:
     assert(group >= 0 && group < groupCount);
     skipCount(SkipStats::impactGroupBoundCalls);
     skipCount(SkipStats::impactGroupBoundNoL0);
-    ensureGroupHeadersThrough(group);
-    if (lazyGroupHeaders) {
-      float bound = maxParsedGroupUpper(group, groupHeadersParsed - 1);
-      if (groupHeadersParsed < groupCount) {
-        bound = std::max(bound, globalMax);
-      }
-      return bound;
-    }
-    return groupSuffixUpper[group];
+    return groupSuffixBound(group);
   }
 
   float maxGroupImpactInRange(int32_t fromGroup, int32_t toGroup) const {
     assert(fromGroup >= 0 && fromGroup <= toGroup && toGroup < groupCount);
     skipCount(SkipStats::impactGroupBoundCalls);
     skipCount(SkipStats::impactGroupBoundNoL0);
-    ensureGroupHeadersThrough(toGroup);
-    if (lazyGroupHeaders) {
-      return maxParsedGroupUpper(fromGroup, toGroup);
-    }
-    if (toGroup == groupCount - 1) {
-      return groupSuffixUpper[fromGroup];
-    }
-    float bound = 0.0f;
-    for (int32_t g = fromGroup; g <= toGroup; g++) {
-      bound = std::max(bound, groupUpper[g]);
-    }
-    return bound;
+    if (toGroup == groupCount - 1 && unscoredGroups == 0) return groupSuffixBound(fromGroup);
+    return maxParsedGroupUpper(fromGroup, toGroup);
   }
 
   int32_t lastDoc(int32_t block) const {
@@ -434,16 +347,7 @@ public:
     const Chunk& chunk = ensureGroup(g);
     float bound = chunk.suffixWithin[block % GROUP];
     if (g + 1 < groupCount) {
-      if (lazyGroupHeaders) {
-        if (groupHeadersParsed > g + 1) {
-          bound = std::max(bound, maxParsedGroupUpper(g + 1, groupHeadersParsed - 1));
-        }
-        if (groupHeadersParsed < groupCount) {
-          bound = std::max(bound, globalMax);
-        }
-      } else {
-        bound = std::max(bound, groupSuffixUpper[g + 1]);
-      }
+      bound = std::max(bound, groupSuffixBound(g + 1));
     }
     return bound;
   }
@@ -464,10 +368,7 @@ public:
     }
     const Chunk& head = ensureGroup(gFrom);
     float bound = head.suffixWithin[fromBlock % GROUP];
-    ensureGroupHeadersThrough(gTo);
-    for (int32_t g = gFrom + 1; g < gTo; g++) {
-      bound = std::max(bound, groupUpper[g]);
-    }
+    if (gFrom + 1 < gTo) bound = std::max(bound, maxParsedGroupUpper(gFrom + 1, gTo - 1));
     const Chunk& tail = ensureGroup(gTo);
     for (int32_t i = 0; i <= toBlock % GROUP; i++) {
       bound = std::max(bound, tail.impacts[i]);
@@ -476,14 +377,14 @@ public:
   }
 
   // Raw score-independent envelope over blocks [fromBlock, toBlock]. Fully
-  // covered middle groups use the L1 span header; edge groups use their
+  // covered middle groups use the L1 group frontier; edge groups use their
   // decoded L0 block corners. Sloppy phrases combine these once at the common
   // phrase scorer, avoiding unsafe sums of already-rounded float impacts.
   RawRange rawRangeInRange(int32_t fromBlock, int32_t toBlock) const {
     assert(fromBlock >= 0 && fromBlock <= toBlock && toBlock < count);
     int32_t gFrom = fromBlock / GROUP;
     int32_t gTo = toBlock / GROUP;
-    ensureGroupHeadersThrough(gTo);
+    ensureGroupHeader(gTo);
     RawRange range;
     auto addBlocks = [&](int32_t group, int32_t first, int32_t last) {
       const Chunk& chunk = ensureGroup(group);
@@ -499,6 +400,7 @@ public:
     }
     addBlocks(gFrom, fromBlock, groupLastBlock(gFrom));
     for (int32_t g = gFrom + 1; g < gTo; g++) {
+      ensureGroupHeader(g);
       range.maxTf = std::max(range.maxTf, groupMaxTfs[g]);
       range.minNorm = std::min(range.minNorm, groupMinNorms[g]);
     }
@@ -513,13 +415,13 @@ public:
     assert(fromBlock >= 0 && fromBlock <= toBlock && toBlock < count);
     int32_t gFrom = fromBlock / GROUP;
     int32_t gTo = toBlock / GROUP;
-    ensureGroupHeadersThrough(gTo);
     float bound = 0.0f;
     bool usedGroupBound = false;
     for (int32_t g = gFrom; g <= gTo; g++) {
       int32_t first = std::max(fromBlock, groupFirstBlock(g));
       int32_t last = std::min(toBlock, groupLastBlock(g));
       if (chunks[g] == nullptr) {
+        ensureGroupHeader(g);
         bound = std::max(bound, groupUpper[g]);
         usedGroupBound = true;
         continue;
@@ -542,7 +444,7 @@ public:
     assert(fromBlock >= 0 && fromBlock <= toBlock && toBlock < count);
     int32_t gFrom = fromBlock / GROUP;
     int32_t gTo = toBlock / GROUP;
-    ensureGroupHeadersThrough(gTo);
+    ensureGroupHeader(gTo);
     float bound = 0.0f;
     for (int32_t g = gFrom; g <= gTo; g++) {
       const Chunk& chunk = ensureGroup(g);
@@ -579,7 +481,7 @@ public:
               groupCount};
     }
     for (;;) {
-      ensureGroupHeadersThrough(g);
+      ensureGroupHeader(g);
       if (groupUpper[g] >= minScore) {
         const Chunk& chunk = ensureGroup(g);
         const int32_t* bit =
@@ -587,7 +489,7 @@ public:
         int32_t i = (int32_t) (bit - chunk.lastDocs);
         for (; i < chunk.blockCount; i++) {
           if (chunk.impacts[i] >= minScore) {
-            int32_t blockStart = i == 0 ? (g == 0 ? 0 : groupLastDocs[g - 1] + 1)
+            int32_t blockStart = i == 0 ? (g == 0 ? 0 : groupLastDoc(g - 1) + 1)
                                         : chunk.lastDocs[i - 1] + 1;
             return {std::max(doc, blockStart), chunk.lastDocs[i],
                     chunk.impacts[i], g};
@@ -601,7 +503,7 @@ public:
         return {DocsEnumMeta::END, DocsEnumMeta::END,
                 std::numeric_limits<float>::infinity(), groupCount};
       }
-      doc = groupLastDocs[g] + 1;
+      doc = groupLastDoc(g) + 1;
       g++;
     }
   }
@@ -609,7 +511,7 @@ public:
   // Index of the block containing target (the first block whose lastDoc >=
   // target); blockCount() when target is past the last block, or when the
   // index is empty.
-  int32_t blockContaining(int32_t target) const {
+  LUXIR_INLINE int32_t blockContaining(int32_t target) const {
     int32_t g = groupContainingFrom(-1, target);
     if (g >= groupCount) {
       return count;
@@ -626,13 +528,18 @@ public:
     if (from < 0 || from >= count) {
       return from >= count && from >= 0 ? count : blockContaining(target);
     }
-    int32_t hitGroup = groupContainingFrom(from / GROUP, target);
+    int32_t fromGroup = from / GROUP;
+    int32_t hitGroup = groupContainingFrom(fromGroup, target);
     if (hitGroup >= groupCount) {
       return count;
     }
     const Chunk& chunk = ensureGroup(hitGroup);
-    const int32_t* bit =
-        std::lower_bound(chunk.lastDocs, chunk.lastDocs + chunk.blockCount, target);
+    const int32_t* first = chunk.lastDocs;
+    const int32_t* end = first + chunk.blockCount;
+    int32_t blockInGroup = from % GROUP;
+    const int32_t* bit = hitGroup == fromGroup && (blockInGroup == 0 || first[blockInGroup - 1] < target)
+        ? screaming::gallopLowerBound(first + blockInGroup, end, target)
+        : std::lower_bound(first, end, target);
     return hitGroup * GROUP + (int32_t) (bit - chunk.lastDocs);
   }
 };

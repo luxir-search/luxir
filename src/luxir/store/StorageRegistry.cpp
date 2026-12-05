@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "luxir/api/build.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 
 namespace luxir {
 
@@ -99,6 +100,13 @@ std::unique_ptr<DirectoryFactory> StorageRegistry::makeLayer(std::string_view na
 }
 
 void registerBuiltinStorage(StorageRegistry& registry) {
+  registry.addLayer("cache", [](std::unique_ptr<DirectoryFactory> inner, const StorageContext& ctx) {
+    auto bytes = ctx.params.getBytes("bytes", 0);
+    auto pins = ctx.params.getBytes("request-pin-bytes", 0);
+    if (!bytes) ctx.params.fail("bytes", "must be positive (required when the cache layer is enabled)");
+    return std::make_unique<CacheDirFactory>(std::move(inner), bytes, pins,
+        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0));
+  });
   registry.addBackend("ram", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (ctx.config.read_only) {
       throw std::runtime_error("--read-only requires a persistent --store.backend such as fs; there is no "

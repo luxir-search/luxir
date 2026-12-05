@@ -162,10 +162,15 @@ TEST_F(JsonResponseTest, executionProfileShape) {
   op.name = "cats";
   op.pieces = {&piece, 1};
   luxir::api::SearchResponse resp;
-  resp.profile.emplace().ops = {&op, 1};
+  auto& profile = resp.profile.emplace();
+  profile.ops = {&op, 1};
+  profile.heap_bytes = 11;
+  profile.heap_peak_bytes = 29;
+  profile.pinned_bytes = 65536;
+  profile.pinned_peak_bytes = 131072;
 
   EXPECT_EQ(
-      R"({"profile":{"ops":[{"name":"cats","pieces":[{"kind":"segment","segment":2,"max_doc":11,"strategy":"hash","cardinality":64,"domain_size":1,"thread_id":123,"elapsed_us":7,"details":["all-docs domain, bulk column scan","want=hash, found=skinny"]}]}]}})",
+      R"({"profile":{"ops":[{"name":"cats","pieces":[{"kind":"segment","segment":2,"max_doc":11,"strategy":"hash","cardinality":64,"domain_size":1,"thread_id":123,"elapsed_us":7,"details":["all-docs domain, bulk column scan","want=hash, found=skinny"]}]}],"heap_bytes":11,"heap_peak_bytes":29,"pinned_bytes":65536,"pinned_peak_bytes":131072}})",
       renderSearchResponseBody(resp));
 }
 
@@ -486,7 +491,7 @@ TEST_F(JsonResponseTest, integerStringOptionCoversDocsHeadersAndScalarCounts) {
   auto& docs = api::build::opsSlot(response.ops, 1, "q", mr)->kind.emplace<api::DocList>();
   docs.found = INT64_MAX;
   docs.found_docs = 1;
-  auto runs = renderDocRuns(response, {.int64Str = true});
+  auto runs = renderDocRuns(response, false, {.int64Str = true});
   ASSERT_EQ(1u, runs.size());
   DocLinesState state;
   std::string marker;
@@ -515,7 +520,7 @@ TEST_F(JsonResponseTest, integerStringOptionCoversFacetBoundsGroupKeysAndRanks) 
                     R"("metric":"9007199254740992")"}) {
     EXPECT_NE(std::string::npos, text.find(part)) << text;
   }
-  auto runs = renderDocRuns(response, {.int64Str = true});
+  auto runs = renderDocRuns(response, false, {.int64Str = true});
   ASSERT_EQ(1u, runs.size());
   EXPECT_NE(std::string::npos, runs[0].body.find(R"("rank":["9007199254740992"])"));
 }

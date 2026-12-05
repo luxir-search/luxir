@@ -405,7 +405,7 @@ TEST_F(FieldMetadataTest, corruptBitmapNamesItsSpillFile) {
   auto* fieldInfo = reader.fieldInfo("tag");
   ASSERT_NE(nullptr, fieldInfo);
   ASSERT_NO_THROW(DocsReader(reader, *fieldInfo));
-  auto bytes = core.slice(bitmap);
+  auto bytes = core.slice(bitmap, PartKind::DOCS_BITMAP);
   std::memset(const_cast<char*>(bytes.data()) + bytes.size() - sizeof(uint16_t), 0, sizeof(uint16_t));
   auto expected = Postings::getIndexFileName(core.segmentName(), bitmap.location.filenum());
   try {
@@ -461,18 +461,28 @@ TEST_F(FieldMetadataTest, untouchedFieldsStayUnallocated) {
 
 TEST_F(FieldMetadataTest, missingTermKeepsDictionaryAlive) {
   test::CollectionHelper helper;
-  ASSERT_TRUE(helper.index(test::flatdoc("id", "one", "name_s", "present"),
-                           UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll(std::array{
+      test::flatdoc("id", "one", "name_s", "early"),
+      test::flatdoc("id", "two", "name_s", "present"),
+  }, UpdateMessage::COMMIT).success);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   MemPool pool;
   Query::Context context(pool, *reader);
   auto* field = context.getCachedFieldInfo("name_s");
   ASSERT_NE(nullptr, field);
-  EXPECT_EQ(nullptr, context.getCachedTerminfo(*field, "missing"));
+  EXPECT_EQ(nullptr, context.getCachedTerminfo(*field, "missing", TERM_STATS | TERM_DOCS));
   pool.make_span_zeroed<std::byte>(16384);
-  auto* term = context.getCachedTerminfo(*field, "present");
+  auto* term = context.getCachedTerminfo(*field, "present", TERM_STATS | TERM_DOCS);
   ASSERT_NE(nullptr, term);
   EXPECT_EQ(1, term->termStats.docFreq);
+
+  Query::Context standalone(pool, *reader);
+  auto* otherField = standalone.getCachedFieldInfo("name_s");
+  ASSERT_NE(nullptr, otherField);
+  auto* otherTerm = standalone.getCachedTerminfo(*otherField, "present", TERM_STATS | TERM_DOCS);
+  ASSERT_NE(nullptr, otherTerm);
+  EXPECT_NE(term, otherTerm);
+  EXPECT_EQ(term->termStats.docFreq, otherTerm->termStats.docFreq);
 }
 
 TEST_F(FieldMetadataTest, coreNamesAreSharedAndLazy) {
@@ -553,6 +563,48 @@ TEST_F(FieldMetadataTest, namesStayFoundWhileTheTableGrows) {
     EXPECT_EQ(std::format("f{:05}_i", i), views[0][i].name());
     for (int t = 1; t < THREADS; t++) EXPECT_EQ(views[0][i], views[t][i]);
   }
+}
+
+TEST_F(PostingsReaderTest, startPositionsClampsWideTermFreq) {
+  RAMDir dir;
+  MemPool pool;
+  PostingsWriter postings(dir, 0, 1, 2);
+  {
+    TextWriter writer(postings);
+    auto& field = postings.addField(SpaceOrdinal::ROOT, "f");
+    field.header.type = FieldType::TEXT;
+    field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+    writer.startField(field.space, field);
+    const std::array<uint8_t, 2> norms{1, 1};
+    writer.setNorms(TextNormsView(norms, nullptr));
+    TermRef term(pool, "wide");
+    writer.startTerm(term);
+    writer.startDoc(0);
+    writer.addPositionDelta(1);
+    writer.endDoc(0);
+    writer.startDoc(1);
+    writer.addPositionDelta(2);
+    for (int32_t i = 2; i < Postings::POSITIONS_BLOCK_SIZE; i++) writer.addPositionDelta(1);
+    // Only the first encoded block is needed to exercise the clamp at slot 1.
+    writer.addDoc(1, INT32_MAX);
+    writer.endTerm(term);
+    field.setPostings(writer.endField());
+    test::writeFieldPresence(postings, field, std::views::iota(0, 2));
+  }
+  test::writeUnversionedRuns(postings);
+  postings.finish();
+  SegmentCore core(dir, 0, 1);
+  auto& reader = core.rootReader();
+  TermsEnum terms(pool, reader, *reader.fieldInfo("f"));
+  ASSERT_TRUE(terms.seek("wide"));
+  DocsPosEnum docs(terms);
+  PosEnum positions(docs);
+  ASSERT_EQ(1, docs.advance(1));
+  ASSERT_EQ(INT32_MAX, docs.termFreq());
+  positions.startPositions();
+  auto first = positions.nextPositionDeltaSpan();
+  ASSERT_EQ(Postings::POSITIONS_BLOCK_SIZE - 1, first.size());
+  EXPECT_EQ(2, first.front());
 }
 
 } // end namespace

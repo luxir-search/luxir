@@ -40,7 +40,7 @@ protected:
       field.metric = api::VectorMetric::L2; field.dims = 4; field.ann = ann;
     }
     schema.set(helper.collection());
-    helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+    helper.getIndexWriter()->setMergeFactor(100);
   }
 
   void add(std::string_view json, bool commit = false) {
@@ -171,6 +171,56 @@ TEST_F(OwnerKnnTest, exactMatchesDistinctOwnerModelAtEveryView) {
       auto floor = search("", "items.parts.v", 10, true, -1, R"(,"similarity":2)");
       EXPECT_EQ(model("", true, 10, -1, phase > 0, score(2)), hits(*floor));
     }
+  }
+}
+
+TEST_F(OwnerKnnTest, fullOwnerFilterUsesUnfilteredDescendantSearch) {
+  ForceIvfGuard force;
+  IvfTestGuard ivf(8);
+  generate(17, pqAnn(2, 2, 1));
+  helper.commit({"vec.items.v"});
+  auto expected = hits(*search("", "items.v", 5, false));
+  KnnQuery::Stats stats;
+  SearchOverridesGuard guard(KnnQuery::statsForTests);
+  KnnQuery::statsForTests = &stats;
+  auto full = request(R"({"limit":5,"fields":["label_s"],"get_scores":true,"filter":["eligible_i:>=0"],"query":)"
+      + query("items.v", 5, false) + '}');
+  EXPECT_EQ(expected, hits(*full));
+  EXPECT_GT(stats.work.selectorNone, 0);
+  EXPECT_EQ(0, stats.work.selectorBitmap);
+}
+
+TEST_F(OwnerKnnTest, ownerSubsetCoveringEveryChildSearchesUnfiltered) {
+  ForceIvfGuard force;
+  IvfTestGuard ivf(8);
+  schema(true, pqAnn(2, 2, 1));
+  // The excluded roots own no item.
+  for (int root = 0; root < 100; root++) {
+    add(std::format(R"({{"id":"r{0}","label_s":"r{0}","eligible_i":0,"items":[{{"label_s":"i{0}","v":[[{0},0,0,0]]}}]}})", root));
+  }
+  for (int root = 100; root < 180; root++) {
+    add(std::format(R"({{"id":"r{0}","label_s":"r{0}","eligible_i":1,"items":[]}})", root), root == 179);
+  }
+  helper.commit({"vec.items.v"});
+  for (bool deletes : {false, true}) {
+    if (deletes) { ASSERT_TRUE(helper.deleteById("r0", UpdateMessage::COMMIT).success); }
+    KnnQuery::Stats stats;
+    SearchOverridesGuard guard(KnnQuery::statsForTests);
+    KnnQuery::statsForTests = &stats;
+    // Exhaust the list in one pass so pooled exclusion never needs a bitmap.
+    auto actual = hits(*search("", "items.v", 5, false, 0,
+        R"(,"refine_candidates":100,"ivf":{"min_scan_fraction":1})"));
+    ASSERT_EQ(5u, actual.size());
+    if (deletes) {
+      EXPECT_GT(stats.work.selectorBitmap, 0);
+      EXPECT_EQ(0, stats.work.foldDocs);
+      EXPECT_EQ(0, stats.work.resolveMono);
+    } else {
+      EXPECT_GT(stats.work.selectorNone, 0);
+      EXPECT_EQ(0, stats.work.selectorBitmap);
+    }
+    EXPECT_EQ(hits(*search("", "items.v", 5)), actual);
+    EXPECT_EQ(hits(*search("", "items.v", 5, false)), hits(*search("", "items.v", 5, false, 0)));
   }
 }
 

@@ -38,12 +38,17 @@ public:
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     return delegate->openFile(name, options);
   }
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    return delegate->openSource(name, options);
+  }
   void expectSynced(std::span<const FileDescriptor> files) override { delegate->expectSynced(files); }
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
     return delegate->openChecksum(name, direct);
   }
   Directory& underlying() override { return delegate->underlying(); }
   Capabilities capabilities() const override { return delegate->capabilities(); }
+
+  // No writes reach the backend's disk, scratch included.
 
   std::unique_ptr<File> createFile(std::string_view name) override {
     reject(std::string("createFile(") + std::string(name) + ")");
@@ -67,6 +72,9 @@ public:
 
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte>, PublishCondition) override {
     reject(std::string("publishFile(") + std::string(name) + ")");
+  }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate->publicationRetryDelay(rounds);
   }
 
   std::optional<Publication> readPublished(std::string_view name) override { return delegate->readPublished(name); }

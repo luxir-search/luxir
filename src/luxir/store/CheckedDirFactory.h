@@ -39,9 +39,20 @@ class CheckedDirectory : public Directory {
     }
   }
 
+  void checkOpen(std::string_view name, OpenOptions options, std::string_view operation) {
+    if (options.expectSynced) {
+      std::lock_guard lock(mu_);
+      auto it = unsyncedFiles_.find(std::string(name));
+      if (it != unsyncedFiles_.end()) {
+        reportUnsynced(std::string("expectSynced ") + std::string(operation), *it);
+      }
+    }
+    if (verbose_) LOG_DEBUG("CheckedDirectory: {}({}, expectSynced={})", operation, name, options.expectSynced);
+  }
+
 public:
   CheckedDirectory(std::shared_ptr<Directory> inner, CheckedDirMode mode, bool verbose = false)
-      : delegate(std::move(inner)), mode_(mode), verbose_(verbose) {}
+      : Directory(inner->privateTemps), delegate(std::move(inner)), mode_(mode), verbose_(verbose) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
   Directory& underlying() override { return delegate->underlying(); }
@@ -51,15 +62,13 @@ public:
   }
 
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
-    if (options.expectSynced) {
-      std::lock_guard lock(mu_);
-      auto it = unsyncedFiles_.find(std::string(name));
-      if (it != unsyncedFiles_.end()) {
-        reportUnsynced("expectSynced openFile", *it);
-      }
-    }
-    if (verbose_) LOG_DEBUG("CheckedDirectory: openFile({}, expectSynced={})", name, options.expectSynced);
+    checkOpen(name, options, "openFile");
     return delegate->openFile(name, options);
+  }
+
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
+    checkOpen(name, options, "openSource");
+    return delegate->openSource(name, options);
   }
 
   // Readers share an open segment rather than reopening it, so most reads
@@ -70,6 +79,7 @@ public:
       if (unsyncedFiles_.contains(file.name)) reportUnsynced("publication", file.name);
     }
   }
+
 
   std::unique_ptr<File> createFile(std::string_view name) override {
     // A non-null test listener result injects a file creation failure.
@@ -121,6 +131,7 @@ public:
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
     std::optional<PublicationVersion> applied;
     try { applied = delegate->publishFile(name, bytes, condition); }
+    catch (const PublicationNotApplied&) { throw; }
     catch (...) {
       std::lock_guard lock(mu_);
       unsyncedFiles_.insert(std::string(name)); // installation may have preceded the failure
@@ -132,6 +143,9 @@ public:
     }
     if (verbose_) LOG_DEBUG("CheckedDirectory: publishFile({}, applied={})", name, applied.has_value());
     return applied;
+  }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate->publicationRetryDelay(rounds);
   }
 
   std::optional<Publication> readPublished(std::string_view name) override { return delegate->readPublished(name); }

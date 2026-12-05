@@ -4,10 +4,12 @@
 #pragma once
 
 #include <cassert>
+#include <array>
 
 #include "MonoReader.h"
 #include "Space.h"
 #include "SkipStats.h"
+#include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/screaming.h"
 
 namespace luxir {
@@ -16,6 +18,8 @@ class SegmentCore;
 // Immediate ownership in parent-major row order. Empty lists repeat an end;
 // field presence and field-local value multiplicity are independent of this.
 class OwnershipShape {
+  std::array<std::shared_ptr<InputFile>, 2> files; // Retain the exact files behind ends and optional owners.
+  ResourceReadScope reads;
   int32_t nParents;
   int32_t nChildren;
   MonoReader ends;
@@ -36,7 +40,7 @@ public:
   };
 
   OwnershipShape(SegmentCore& core, const OwnershipDescriptor& descriptor,
-                 int32_t parentCount, int32_t childCount);
+                 int32_t parentCount, int32_t childCount, std::span<const ReadPart> advisory = {});
 
   int32_t parentCount() const noexcept { return nParents; }
   int32_t childCount() const noexcept { return nChildren; }

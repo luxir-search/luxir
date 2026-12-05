@@ -209,16 +209,40 @@ The maker receives a `PluginOpContext` while the request is parsed and returns a
 - `node()` returns the request's node by reference. Its `pluginState<T>(name)`
   accesses the same state that query makers and HTTP handlers see.
 - `parseQuery(...)` lowers and validates a query against the op's `planning()`
-  context; `weightContext()` is the `Query::Context` for `createWeight`, and
-  `planning().getFilterUse(query)` its filter cache entry.
+  context. Keep the returned query and the `Query::PlanningContext&` on the op.
+  The `PluginOpContext` and its `ParseContext` expire when the maker returns.
 - `parseSource(name, val)` parses a TopDocs-shaped param as a source the op runs
   itself, as `FusionOp` runs its sources: set its `rankingSink` and `parent`,
   create its calculator under the op's own, dispatch it per segment and receive
-  the merged collector.
+  the merged collector. The returned source is logical. Inspect its execution
+  state in the plugin op's `materialize()`, after the source's step has run.
 - `addSubs(op)` parses the nested ops into `op.subOps`. They run over whatever
   domain the op hands their calculators (`acceptAll` with one `DomainHandle` per
   segment; an empty set, never null, for a segment with no documents), and may not
   declare their own `domain`.
+
+A maker constructs the op from parsed, validated inputs. Override
+`SearchOp::materialize()` to create execution contexts, weights, and filter
+uses. The engine finishes logical parsing for the request before running
+materialization in recorded order. The hook runs once, serially, before
+`init()` and after the sources the maker parsed.
+The debug phase check covers contexts built from the request's planning state.
+A maker still violates the lifecycle by constructing a private standalone
+`Query::Context` during parsing, which the debug check cannot detect.
+
+`releaseSegmentState()` can be called if the op's `materialize()` never ran or
+threw partway through. It must tolerate unset execution state.
+
+For example, `query_count` stores the parsed query and planning context in its
+maker and builds the unscored weight in its materialization hook.
+
+```cpp
+void materialize() override {
+  auto* context = luxir::Query::Context::create(&req.arena, planning);
+  weight = context->createRootWeight(query, 0);
+  if (weight->needsPrepare()) throw luxir::RequestError("query_count requires a segment-local query");
+}
+```
 
 The op's calculator follows the `SearchOp::Calculator` contract (see
 `src/luxir/search/ops/SearchOp.h` and `FusionOp.h`). Results are a `Val` in the
@@ -235,7 +259,7 @@ field list to omit that physical field or select the extra by name. `_score_`
 and `_version_` are reserved output names and cannot be extras. Duplicate extra
 names are a plugin error (`std::logic_error`); field clashes are `RequestError`s.
 All checks run during resolution, before any column or loader is created.
-A free-form result is a `Map`. Nested op
+A plugin can also return a scalar or a `Map`. Nested op
 results go in the `DocList`'s `ops` (route them in `getTargetForSub`). `format=docs`
 accepts only `top_docs` and `fusion` ops.
 
@@ -279,11 +303,84 @@ r.http.add("POST", "/collections/{collection}/_sample",
 and `unscoped_value` to test rejection of a PLUGIN query without the base.
 It also registers a `sample_docs` search op
 (rank columns named by `rank_names`, defaulting to `_rank`, and nested ops over
-its documents), two HTTP routes and a per-node state with query, op and route
-counters. The makers and handlers reach that state through their contexts.
+its documents), and a `query_count` leaf op that counts a segment-local query
+within its input domain. The plugin has two HTTP routes and a per-node state
+with query, op and route counters. The makers and handlers reach that state
+through their contexts.
+Its `example_bounds_overlap` merge policy is covered by `MergePolicyPluginTest`.
 `PluginExtensionTest` and `PluginQueryTest` exercise the plugin end to end,
 including independent live nodes; `PluginTest` covers registry validation and
 state creation/destruction order.
+
+## Merge policies
+
+`Registries::mergePolicies` (`src/luxir/index/MergePolicyRegistry.h`) maps names to
+merge policy makers. `log` (`LogMergePolicy`) is built in and is the default.
+A schema request that supplies `merge_policy` builds it once with the built-in
+default merge factor. An unknown name or a param the maker refuses is an
+`invalid_schema` error. A `mode=set` update that omits `merge_policy` keeps it
+without re-checking it. Stored schemas with invalid policies load with a warning
+and use the default policy. Each writer caches its policy instance by the
+schema's policy spec and the node merge factor.
+
+The maker receives a `MergePolicyContext` with `params` (a `ParamReader`) and
+`nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime). It returns
+a `std::unique_ptr<MergePolicy>`. The registry rejects any unread params.
+
+A policy (`src/luxir/index/MergePolicy.h`) implements one call:
+
+```cpp
+std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const;
+```
+
+`segments` are the collection's live segments in segId order, each with `maxDoc`,
+`liveDocs`, `rows` (the largest physical row space: `maxDoc`, or more for nested child
+rows), `bytes`, the update version range (`minVersion`/`maxVersion`, which follows
+ingest order), `firstCommitTime` and a `summary`. `summary->field(name)` reads a
+root-level physical field's `FieldRecordHeader` from the catalog. It returns
+`nullopt` for an unavailable field, including fields of nested child rows.
+The header has the persisted type, flags, counts and typed bounds. Its counts
+and bounds include deleted documents. The bounds are conservative for live
+documents and are `std::monostate` when the field has no values to bound or its
+type keeps no bounds. Copy the `PackedTerm` name and dictionary endpoint bytes
+if you need them after the policy call. The first lookup can open the segment
+core, which the writer caches.
+
+Each `MergeSpec` lists segment ids to merge into one, most urgent first. The
+optional `level(segment)` is reported as the segment's `merge_level` in stats.
+
+The writer asks after a flush, a merge, force-merge resume, or a change to the
+published policy selection or node merge factor. It asks again when a scheduled
+merge starts. It runs one merge at a time, trying specs in policy order. It
+trims unknown, empty, merging and duplicate sources and skips sets left with
+fewer than two segments. If admission leaves fewer than two sources or the
+merge fails, the writer skips that source set until a member leaves the live
+set or its deletes change.
+
+Calls hold the writer's index lock, so keep them to in-memory work beyond the
+summary reads. A policy that throws is logged and treated as choosing nothing.
+Names are `[a-z0-9_]+`. The registry rejects duplicates and built-in names.
+To extend the built-in, build it inside your maker with
+`MergePolicyRegistry::global().make("log", params, ...)` or construct
+`LogMergePolicy` and delegate to it.
+
+The example plugin registers `example_bounds_overlap`. The `field` param names
+a root-level numeric or indexed string field. The policy groups segments whose
+bounds overlap and merges groups of at least `min_segments`. It compares
+numeric bounds in encoded order and string dictionary endpoints bytewise,
+including rounded, exclusive and unbounded endpoints.
+
+```cpp
+r.mergePolicies.add("example_bounds_overlap", [](const luxir::MergePolicyContext& ctx) {
+  std::string field(ctx.params.requireString("field"));
+  int64_t minSegments = ctx.params.getInt("min_segments", 2);
+  if (minSegments < 2) ctx.params.fail("min_segments", "must be at least 2");
+  return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments);
+});
+```
+
+`MergePolicyPluginTest` selects it per collection, checks which segments it merges,
+switches the collection to `log` and checks the error for an unknown name.
 
 ## Analysis components
 
@@ -422,7 +519,10 @@ setting `positionLength`.
 ## Storage backends and layers
 
 `Registries::storage` (`src/luxir/store/StorageRegistry.h`) holds named storage
-backends and layers. `ram`, `fs` and `shared_fs` are built in and registered before plugins.
+backends and layers. The `ram`, `fs` and `shared_fs` backends and the `cache`
+layer are built in and registered before plugins. A source backend can use
+`--store.layer=cache --store.option cache.bytes=SIZE`; do not register that name
+again in a plugin.
 
 - A **backend** builds the root `DirectoryFactory` from the node configuration. It
   is selected by `--store.backend NAME`.
@@ -447,11 +547,12 @@ preserves a numeric string (the shell quotes keep the JSON quotes intact).
 as CLI size options, with binary units (`KB` is 1024 bytes).
 
 After the makers return, `Collections` calls `rejectUnknown()` on their readers.
-An unknown key names its component and lists the keys the maker read; `ram` and
-`fs` take no parameters. Options for an unconfigured component fail startup and
-list the configured components. Repeated layers receive the same component's
-options, and each maker call validates them independently. Repeated assignments
-to a component key use the last value. Unknown backend or layer names list the
+An unknown key names its component and lists the keys the maker read; the
+built-in backends take no component parameters. Options for an unconfigured
+component fail startup and list the configured components. Repeated layers receive the same component's
+options, and each maker call validates them independently; the built-in cache
+rejects repeated placement. Repeated assignments to a component key use the last
+value. Unknown backend or layer names list the
 registered names.
 
 ```cpp
@@ -459,8 +560,8 @@ void registerComponents(luxir::Registries& r) override {
   r.storage.addBackend("s3", [](const luxir::StorageContext& ctx) {
     return std::make_unique<S3DirFactory>(std::string(ctx.params.getString("bucket")), ctx.config.read_only);
   });
-  r.storage.addLayer("cache", [](std::unique_ptr<luxir::DirectoryFactory> inner, const luxir::StorageContext& ctx) {
-    return std::make_unique<CacheLayer>(std::move(inner), ctx.params.getBytes("bytes", 1ULL << 30));
+  r.storage.addLayer("counting", [](std::unique_ptr<luxir::DirectoryFactory> inner, const luxir::StorageContext&) {
+    return std::make_unique<CountingLayer>(std::move(inner));
   });
 }
 ```
@@ -493,53 +594,45 @@ wrappers and the example `counting` layer forward it; `counting_ram` is exclusiv
 
 ### Reading files
 
-`Directory::openFile` returns an `InputFile` with `size()`, advisory
-`prefetch(offset, length)`, and `acquire({offset, length})`. Reject ranges
-outside the file and return a move-only `HeldRange` for valid ranges. Its data
-address must be congruent to the file offset modulo 16. Make the next 16 bytes
-after the range readable up to EOF, with unspecified contents.
+Implement `Directory::openSource(name, OpenOptions)` to return a positional
+`ReadSource`. Return null for a missing name. Preserve `expectSynced` checks
+and the manifest's nonzero size hint through wrappers; `size()` after opening
+must not issue a request. `openFile` remains the image entry point: direct
+backends supply RAM or mmap images, while a cache-backed `InputFile` is built
+from a cache engine, source and allocation account.
 
-Keep each range readable until its hold is released. If all holds are
-null-owner views valid for the lifetime of the file, as in RAM and mmap,
-return true from `holdsFree()`. Otherwise give the hold a `HoldOwner` and any
-token needed to release it. Destruction or replacement of the hold calls
-`HoldOwner::release(const HeldRange&)`, which must be thread-safe and
-`noexcept`. The caller releases the hold before destroying its `InputFile`.
+A source implements:
 
-`openFile(name, OpenOptions)` returns null when the file does not exist,
-whether or not a size was given. A nonzero `OpenOptions::size` is the size
-the manifest records; after such an open, `size()` must not make a request.
-Answer it from the given size or from a cached listing. Wrappers forward the
-options.
+- `size()`: the immutable file's byte length.
+- `identity()`: its immutable `ReadIdentity` (backend, namespace, incarnation
+  and file version). A replacement under the same name needs a new identity;
+  wrappers preserve the original identity and size.
+- `shape()`: preferred bytes (zero means no preference), maximum bytes (zero
+  means no limit), and concurrency of at least one. Bound work across files too.
+- `read(span<ReadOp>, ReadDone) noexcept`: each operation names an offset,
+  length and destination. Fill the entire destination or report an error.
+  Complete every supplied operation exactly once, including invalid ranges,
+  zero-length operations and enqueue failures, with its submission index and
+  an exception pointer (null on success). Completions may run inline, in any
+  order and concurrently; the callback must not throw. Copy descriptors needed
+  after return. The caller keeps the destinations and source alive through
+  completion. An empty submission has no callbacks.
 
-Keep an open `InputFile` readable until it is destroyed, even after its file
-is deleted. A snapshot opens its live docs and overlay files and reads them on
-first use, which may come after the writer has retired them for a newer
-commit. Local files get this from the open descriptor or mapping; a remote
-backend can pin the object, for example with a count of open readers.
+Retain the same opened immutable object; never reopen its pathname to satisfy
+a read. `ChecksumReader::source()` hands off that same verified object.
+Handle short reads, EINTR and premature EOF; bound transient retries. Report
+proved loss after opening as `ReadExpiredError` (for example ESTALE), distinct
+from a name missing at open. Retention and reader freshness bound remote
+snapshot lifetime; opening a source does not create a remote lease.
 
-A remote directory can keep a cached listing of its prefix (names, sizes,
-ETags) and answer `openFile` and `size()` from it, listing again when a name
-is missing, so neither existence nor size costs a request per file. With a
-passed size it needs the listing only for existence.
-
-Each `ByteRange` also carries a `ReadClass`, `METADATA` or `DATA`. Whoever
-keeps a hold decides how long it lives: the segment for what it keeps, a
-request for what it uses. The class is a hint a cache or backend may use for
-residency and scheduling after release, and it never changes the bytes
-returned.
-
-`acquireBatch(ranges, done)` takes a batch of ranges on one file. The
-default acquires each range in turn and calls `done` inline, so a local
-backend needs nothing more. A remote backend can override it to merge the
-ranges and issue them as one round of requests. It reports every outcome
-through `done`, which it calls exactly once, possibly before returning, from
-any thread: with one hold per range in the order requested and a null error,
-or with no holds and the error. `acquireBatch` is `noexcept`, so a failure to
-issue the batch (a bad range, an allocation) also goes to `done`, and `done`
-does not throw. The ranges are valid only during the call, so copy what the
-completion needs. Wrappers forward the batch to their delegate rather than
-splitting it, so the backend sees it whole.
+Readers use typed `ReadPart` ranges, `ReadScope` pins and `ReadRound` batches.
+The cache supplies contiguous, stable `ReadView` addresses, preserves file
+offsets modulo 16 and protects 16 bytes of readable slack up to EOF. A source
+only fills the requested destination bytes; it does not implement pinning or
+reader lifetimes. Direct images provide the same view guarantees from their
+retained allocation or mapping. Advisory reads use `ReadRound::advise`; mmap
+images retain their kernel advice path. `Directory::readAll` returns optional
+owned bytes for copying callers, with missing distinct from empty.
 
 ### Storage layers
 
@@ -547,7 +640,7 @@ A layer derives from `DelegatingDirFactory` and overrides what it changes, usual
 `directory()` to hand out `DelegatingDirectory` subclasses. Both
 bases forward their other virtuals, including `createFile` with options, `expectSynced`,
 `publishFile`, `readPublished`, `deleteDurably`, `deletePrefix`, `sync`,
-`underlying`, `linkFile`, `openChecksum` and `capabilities`.
+`underlying`, `linkFile`, `openFile`, `openSource`, `openChecksum` and `capabilities`.
 Core wrappers that refuse or track mutations implement the bare interface;
 layers derive from the delegating bases. `ReadOnlyDirectory`, `ReadOnlyDirFactory`
 and `CheckedDirectory` therefore implement their interfaces explicitly. New pure
@@ -591,11 +684,13 @@ opens and creates). Each factory owns its counters; directory views share the
 layer's counters. `StorageExampleTest` reaches `CountingRamBackend` and
 `CountingLayer` through `find<T>()` and verifies that two nodes count independently.
 
-Run `luxir_test --store.layer=strict` to check readers against isolated range
-buffers with varying garbage in the slack. It reports acquisition counts
-(total and metadata), size requests on files opened without a size, and peak
-live holds and bytes. A part acquired from one open file under both read
-classes is an error in either mode. The default
+Run `luxir_test --store.layer=strict` to check readers through real source
+fills on the reference cache engine; add `--strict-production-cache` to select
+the production engine. Views have stable addresses, including overlapping
+ranges and slack. Strict storage reports logical checks, physical source reads,
+unique parts (including metadata), whole-file reads and size requests. A part
+read as both metadata and data is an error; that classification comes from its
+`PartKind`. The default
 `strict.whole_segment_files=count` allows whole-file reads for tests that copy
 or replicate files. Use
 `--store.option strict.whole_segment_files=deny` in focused reader tests to
@@ -606,10 +701,20 @@ last part.
 
 ## Result decorators
 
-`Registries::hitDecorators` registers a maker receiving a `DecoratorContext`
-(request, query parse context, and original ranking queries with execution
-contexts) and a `ParamReader`. Return a shared `HitDecorator` with a unique output column name.
-Register during startup; the registry is frozen with the other registries.
+`Registries::hitDecorators` registers a logical maker receiving a
+`DecoratorContext` and a `ParamReader`. The context provides the request, the
+query parse context, and original ranking queries with their planning contexts.
+Validate parameters and return a shared `HitDecorator` with a fixed, unique
+`columnName()` so parsing can check name collisions. The maker context and
+source span expire when the maker returns. Register during startup before the
+registries freeze.
+
+`HitDecorator::bind(sources)` is called once, serially, before execution and
+after both request-wide logical validation and source materialization. Each
+source supplies its original ranking query and execution context. A cache-resident
+source that omitted its weight gets an execution context on demand. Binding can inspect
+the existing queries and copy borrowed data. Query parsing belongs in the
+maker. The default binding does nothing, which is sufficient for `label`.
 
 TopDocs and Fusion accept `decorate: {"registered_name": {params...}}` on the
 wire. JSON also accepts a registered name directly as a list key. Unknown names,
@@ -626,15 +731,15 @@ ADAPTIVE placement and streaming paths.
 
 Keep mutable readers and forward-only iterators call-local: sorting is per batch,
 and a later ranked batch can contain lower document IDs. Immutable per-request
-plans may be shared with synchronization during initialization. Decorators cannot
+plans may be shared by concurrent calls after binding. Decorators cannot
 change membership, order or scores. The output name must not collide with another
 extra column. Decorators are also invoked for nested top-doc lists, collapsed
 heads, and diversified lists.
 
 ### Inspecting the ranking queries
 
-In the maker, call `source.query->visit(visitor, source.context)` for each entry
-in `DecoratorContext::queries`; a null query means browse. `QueryVisitor`
+In `bind()`, call `source.query->visit(visitor, source.context)` for each
+source with a query. A null query means browse. `QueryVisitor`
 (`luxir/query/QueryVisitor.h`) reports indexed bytes through `term(field, text,
 boost)`. `sub(occur, parent)` chooses the visitor for a composite's children or
 returns null to skip them; the default skips MUST_NOT. Inspectors interested only
@@ -642,12 +747,12 @@ in ranking terms should also skip FILTER. `leaf(query)` means the term picture
 is incomplete. Plugin queries can override the protected `Query::visitImpl`
 to participate without exposing their concrete tree.
 
-Inspection runs only during serial planning, in the maker. It may expand fuzzy
+Inspection runs during serial binding. It may expand fuzzy
 terms, cache the expansion shared with execution, and throw the request's
 multi-term budget errors. Never call visit from concurrent `decorate()` calls.
 Term views borrow query/context storage; copy what decorate needs into the
-decorator. The example `ranking_terms` decorator does this (it lists request
-ranking terms, not the terms matched by each hit).
+decorator. The example `ranking_terms` decorator lists the terms of the request's
+ranking queries.
 
 Traversal preserves raw Boolean occurrences and authored dis_max disjuncts.
 Boosts mirror logical validation and execution: filter children reset the

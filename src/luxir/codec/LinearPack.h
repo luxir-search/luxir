@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "luxir/store/OutputStream.h"
+#include "luxir/store/ReadTypes.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -20,9 +21,10 @@ public:
   // read up to 10 bytes past the final value at 11-12 bits; select's u64 load
   // needs only 7. Pad to the larger so both stay in bounds at a file tail.
   static constexpr uint8_t TAIL_PAD = 10;
+  static constexpr uint8_t MAX_BITS = 57;  // An unaligned value fits in one u64 load.
 
   static constexpr uint64_t packedByteSize(uint64_t count, uint8_t bits) {
-    assert(bits <= 57);
+    assert(bits <= MAX_BITS);
     return (count * bits + 7) >> 3;
   }
 
@@ -36,9 +38,38 @@ public:
   }
 
   static constexpr uint64_t mask64(uint8_t bits) {
-    assert(bits <= 57);
+    assert(bits <= MAX_BITS);
     return bits == 0 ? 0 : (1ull << bits) - 1;
   }
+
+  struct Window;
+
+  class PackedView {
+    friend struct Window;
+    const char* data;
+    uint64_t first, end;
+    uint64_t mask;
+    uint8_t bits, firstBit;
+
+    PackedView(ReadView view, const Window& window);
+
+  public:
+    uint64_t select64(uint64_t index) const {
+      assert(index >= first && index < end);
+      if (!bits) return 0;
+      return select64AtBit(data, firstBit + (index - first) * bits, mask);
+    }
+  };
+
+  struct Window {
+    uint64_t first, end; // Element interval at the original packed origin.
+    uint64_t offset, bytes; // Byte interval relative to that origin.
+    uint8_t bits, firstBit;
+
+    PackedView bind(ReadView view) const;
+  };
+
+  static Window window(uint64_t count, uint64_t first, uint64_t end, uint8_t bits);
 
   class Writer {
     OutputStream* out = nullptr;
@@ -64,17 +95,17 @@ public:
 
   public:
     Writer(OutputStream& out, uint8_t bits) : out(&out), bits(bits) {
-      assert(bits <= 57);
+      assert(bits <= MAX_BITS);
     }
 
     Writer(char* target, uint8_t bits) : target(target), bits(bits) {
       assert(target != nullptr);
-      assert(bits <= 57);
+      assert(bits <= MAX_BITS);
     }
 
     Writer(std::vector<char>& target, uint8_t bits)
         : vectorTarget(&target), bits(bits) {
-      assert(bits <= 57);
+      assert(bits <= MAX_BITS);
     }
 
     void append(uint64_t value) {
@@ -126,9 +157,12 @@ public:
 
   static uint64_t select64(const char* base, uint64_t idx, uint8_t bits,
                            uint64_t mask) {
-    assert(bits <= 57);
+    assert(bits <= MAX_BITS);
     if (bits == 0) return 0;
-    uint64_t bitPos = idx * bits;
+    return select64AtBit(base, idx * bits, mask);
+  }
+
+  static uint64_t select64AtBit(const char* base, uint64_t bitPos, uint64_t mask) {
     uint64_t word = loadUnaligned<uint64_t>(base + (bitPos >> 3));
     return (word >> (bitPos & 7)) & mask;
   }

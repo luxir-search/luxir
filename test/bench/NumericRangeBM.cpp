@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "test/TestReadScope.h"
 #include "luxir/reader/SegmentCore.h"
 #include "test/StorageTestUtils.h"
 #include <benchmark/benchmark.h>
@@ -194,6 +195,7 @@ int32_t fullScanCount(NumericRangeBenchIndex& fixture, const FieldSpec& field,
 
 void BM_NumericRangePoints(benchmark::State& state, FieldShape shape,
                            BenchArm arm) {
+  luxir::test::TestReadScope reads;
   int32_t perMille = (int32_t)state.range(0);
   if (luxir::unit_tests && !unitTestSelectivity(perMille)) {
     state.SkipWithMessage("reduced unit-test selectivity sweep");
@@ -229,6 +231,7 @@ void BM_NumericRangePoints(benchmark::State& state, FieldShape shape,
 }
 
 void BM_NumericRangePointsSize(benchmark::State& state, FieldShape shape) {
+  luxir::test::TestReadScope reads;
   auto& fixture = benchIndex();
   const FieldSpec& field = FIELDS[(size_t)shape];
   uint64_t bytes = 0;
@@ -304,6 +307,7 @@ TimestampBenchIndex& timestampIndex() {
 
 // state.range(0) disjoint ranges tile the middle half of the value domain.
 void BM_NumericRangeTimestamp(benchmark::State& state, bool shuffled, BenchArm arm) {
+  luxir::test::TestReadScope reads;
   auto& fixture = timestampIndex();
   std::string_view field = shuffled ? TimestampBenchIndex::SHUFFLED_FIELD
                                     : TimestampBenchIndex::SORTED_FIELD;
