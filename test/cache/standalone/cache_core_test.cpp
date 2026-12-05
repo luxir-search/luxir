@@ -536,8 +536,8 @@ TEST(item_record_reuse_reads_a_retired_chunk_without_taking_it_back) {
   auto* again = items.tryBindScratch(2 * kChunk + 16, 32);
   CHECK(again == first + 16);
   CHECK_EQ(stateAt(pinFile(*o.file)->states, 2), RETIRED);
-  reused.release();
   CHECK(again && checkPattern(again, 2 * kChunk + 16, 32));
+  reused.release();
   pass.join();
   CHECK_EQ(freed, 7 * kChunk);
   CHECK_EQ(o.fx.cache->stats().rescues, rescues);

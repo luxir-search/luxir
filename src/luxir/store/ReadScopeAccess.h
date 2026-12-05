@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
+
 #include "InputFile.h"
 #include "ReadScope.h"
 #include "ScopeOwner.h"
@@ -58,6 +60,8 @@ public:
     template<bool Promote>
     const char* bindRecorded(const ReadPart& part, uint64_t start, uint64_t bytes);
 
+    void open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent);
+
     struct Decline {
       const char* operator()() const noexcept { return nullptr; }
     };
@@ -82,6 +86,8 @@ public:
   public:
     ItemRead() = default;
     ItemRead(ReadScopeAccess& pins, InputFile& input, uint32_t slots = 2) { open(pins, input, slots); }
+    // Select one slot only if the adjacent parts fit, including on a short final chunk.
+    ItemRead(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second, uint32_t chunkLimit);
     ItemRead(const ItemRead&) = delete;
     ItemRead& operator=(const ItemRead&) = delete;
 
@@ -96,6 +102,9 @@ public:
                                                      Fallback fallback = {}) {
       return tryBind<false>(part, start, bytes, fallback);
     }
+
+    // Check each kind separately and bind both views in one scratch slot.
+    std::optional<std::array<ReadView, 2>> tryBindAdjacent(const ReadRange& first, const ReadRange& second);
 
     // For two-slot readers. A successful promotion survives scratch binds; a failure preserves
     // the previous current view. The fallback runs only for an empty ItemRead.

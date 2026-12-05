@@ -3,6 +3,7 @@
 #include "ReadScopeAccess.h"
 #include "CacheRound.h"
 #include "InputFile.h"
+#include "ResidentRead.h"
 #include "StorageReadError.h"
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
@@ -68,7 +69,16 @@ std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
   } catch (...) { rethrowStorageReadError(); }
 }
 
-void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots) try {
+void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots) {
+  open(pins, input, slots, false);
+}
+
+ReadScopeAccess::ItemRead::ItemRead(ReadScopeAccess& pins, const ReadRange& first, const ReadRange& second,
+                                    uint32_t chunkLimit) {
+  if (ResidentRead::fitsAdjacent(first, second, chunkLimit)) open(pins, first.file(), 1, true);
+}
+
+void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent) try {
   assert(!file && (slots == 1 || slots == 2));
   auto* image = input.pinImage;
   if (!pins.allowsResidentRead() || !image) return;
@@ -78,12 +88,36 @@ void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, ui
   if (image->nodes != nodes) throw std::invalid_argument("cache: file belongs to another cache");
   if (image->size != input.imageBytes) throw std::invalid_argument("cache: the extent names another file size");
   if (entry.headroom()) headroom = image;
-  // A record never covers a chunk larger than its bound: such a file keeps ordinary pins.
-  else if (image->chunkBytes() > cache::kResidentReadBytes || !entry.pin ||
+  // Exact reads use ordinary pins on oversized chunks. A fitted union may use just the tail.
+  else if ((!fittingAdjacent && image->chunkBytes() > cache::kResidentReadBytes) || !entry.pin ||
            !records.tryCheckout(*entry.ledger, *input.imageState, slots)) return;
   file = &input;
   checksParts = dynamic_cast<CachedInputFile*>(&input) == nullptr;
 } catch (...) { rethrowStorageReadError(); }
+
+std::optional<std::array<ReadView, 2>> ReadScopeAccess::ItemRead::tryBindAdjacent(
+    const ReadRange& first, const ReadRange& second) try {
+  if (!file) return std::nullopt;
+  const auto& a = first.extent();
+  const auto& b = second.extent();
+  if (&first.file() != file || &second.file() != file || a.end() != b.offset()) {
+    if (records) records.resetScratch();
+    return std::nullopt;
+  }
+  if (b.end() == a.offset()) {
+    if (records) records.resetScratch();
+    return std::array<ReadView, 2>();
+  }
+  ReadScopeAccess::checkPart(*file, a, first.kind());
+  ReadScopeAccess::checkPart(*file, b, second.kind());
+  const char* data = headroom ? cache::residentAddress(*headroom, a.offset(), b.end())
+                              : records.tryBindScratch(a.offset(), b.end() - a.offset());
+  if (!data) return std::nullopt;
+  return std::array{ReadView(data, (size_t)a.length()), ReadView(data + a.length(), (size_t)b.length())};
+} catch (...) {
+  if (records) records.resetScratch();
+  rethrowStorageReadError();
+}
 
 template<bool Promote>
 const char* ReadScopeAccess::ItemRead::bindRecorded(const ReadPart& part, uint64_t start, uint64_t bytes) try {
