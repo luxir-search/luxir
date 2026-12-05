@@ -84,6 +84,22 @@ locations, browse `src/luxir/<area>/`.
      store an order-preserving encoded int64. End-value ranks in the record
      describe the column layout. A singleton column can omit them even when
      the schema permits multiple values. Interval endpoints always carry ranks.
+     Each 4096-value block of a field value column takes the smallest of
+     its kinds (`NumBlockKind` in `codec/NumColumnFormat.h`, chosen by
+     `codec/NumBlockPlanner.h`): FOR (min + gcd + endpoint
+     linear fit, or raw), FOR_PATCHED (FOR with a few outliers patched),
+     DICT (sorted
+     per-block dictionary + codes), RUNS (`codec/BlockRuns.h` run layout +
+     packed run values) and, for FLOAT/DOUBLE, ALP decimal
+     scaling with patched exceptions. All decode to the same int64s;
+     internal point-read columns (monotonic sidecars, OrdMap columns) stay
+     FOR. Range queries compare FOR residuals, DICT codes and the ALP
+     integers of blocks without exceptions against bounds mapped into the
+     block's slot domain (`NumBlockInfo::slotComparable`), and settle RUNS
+     blocks per run. `walkIntColZones` (`search/ops/DomainIter.h`)
+     hands constant blocks and runs to its visitors whole
+     (`valueRun`, or `zone(v, v)` then `run`) and DICT code counts to
+     visitors with `valueCount`.
    - `PointsReader` reads the optional 1-D sorted-leaf points index of a
      `RANGE`-indexed numeric field (value-sorted leaves + fence directory;
      exact ordinal counts). `BasicBKDReader<PointTraits>` shares 2-D tree

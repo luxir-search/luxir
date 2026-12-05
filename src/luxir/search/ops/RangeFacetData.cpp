@@ -235,6 +235,11 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
           if constexpr (Floating) if (!calc.finite(value)) return;
           window.add(value);
         }
+        // A DICT block's values, counted per dictionary value.
+        void valueCount(int64_t value, int64_t count) {
+          if constexpr (Floating) if (!calc.finite(value)) return;
+          window.add(value, count);
+        }
       } counter{*this, *range.grid, data.window};
       if (range.facetSegIntZones(domain, segnum, data.missing_num, counter)) return;
       // observe() may rebase the directory. Dedup by the stable cell key,

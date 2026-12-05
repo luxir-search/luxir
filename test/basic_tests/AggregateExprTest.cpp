@@ -2305,9 +2305,14 @@ TEST_F(AggregateExprTest, columnNaNsAreMissingAndInfinitiesReachAggregates) {
   collection.expr("bucket_minimum", "min(min(low_d), 0)");
   collection.expr("without_nan", "min(nan_d)");
   collection.expr("total", "sum(total_d)");
+  // count() decodes only a column that can hold NaN: infinities count.
+  collection.expr("nan_count", "sum(count(nan_d))");
+  collection.expr("low_count", "sum(count(low_d))");
   req->execute(false);
 
   ASSERT_TRUE(req->ok()) << req->errorMsg();
+  EXPECT_EQ(1, req->scalar<int64_t>("nan_count"));
+  EXPECT_EQ(2, req->scalar<int64_t>("low_count"));
   EXPECT_EQ(-std::numeric_limits<double>::infinity(),
             req->scalar<double>("minimum"));
   EXPECT_EQ(-std::numeric_limits<double>::infinity(),

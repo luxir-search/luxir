@@ -407,7 +407,14 @@ public:
     uint8_t leafCrossing = 0;
     // Classification already establishes the domain of the residual bounds.
     // Do not re-read codec metadata and query kind for every crossing value.
+    // The residuals are the block's packed slots (NumBlockInfo::
+    // slotComparable): FOR residuals, DICT codes, or the ALP scaled
+    // integers of a block without exceptions. Other blocks (patched ones
+    // among them) decode their CROSSES values and compare those.
     bool residualComparable = false;
+    // A RUNS block whose matching runs are not adjacent: CROSSES values are
+    // compared a run at a time (CrossingValues::runMask), never decoded.
+    bool runs = false;
     // In-block ranks outside [checkBegin, checkEnd) cannot match; ranks in
     // [insideBegin, insideEnd) all match.
     uint16_t checkBegin = 0;
@@ -656,6 +663,40 @@ public:
     }
   };
 
+  void classifyRuns(const IntColReader& reader, int64_t blockNum, uint32_t count,
+                    BlockPlan& plan) const {
+    constexpr uint32_t LEAF = BlockPlan::LEAF_SIZE;
+    int64_t blockStart = blockNum * (int64_t)IntColReader::BLOCK_SIZE;
+    uint8_t leafMatch = 0;
+    uint8_t leafMiss = 0;
+    uint32_t first = count;
+    uint32_t last = 0;
+    bool adjacent = true;
+    reader.valueColumn().forEachRun(blockStart, blockStart + count,
+        [&](int64_t from, int64_t to, int64_t value) {
+          uint32_t begin = (uint32_t)(from - blockStart);
+          uint32_t end = (uint32_t)(to - blockStart);
+          uint8_t leaves = (uint8_t)((2u << ((end - 1) / LEAF)) - (1u << (begin / LEAF)));
+          if (!matchesValue(value)) {
+            leafMiss |= leaves;
+            return;
+          }
+          leafMatch |= leaves;
+          if (first == count) first = begin;
+          else if (last != begin) adjacent = false;
+          last = end;
+        });
+    plan.leafInside = leafMatch & ~leafMiss;
+    plan.leafCrossing = leafMatch & leafMiss;
+    if (adjacent) {
+      if (first == count) first = last = 0;
+      plan.checkBegin = plan.insideBegin = (uint16_t)first;
+      plan.checkEnd = plan.insideEnd = (uint16_t)last;
+    } else {
+      plan.runs = true;
+    }
+  }
+
   BlockPlan classifyBlock(const IntColReader& reader, int64_t blockNum) const {
     BlockPlan plan;
     NumBlockZone zone = reader.blockZone(blockNum);
@@ -687,7 +728,13 @@ public:
       plan.leafCrossing = (uint8_t)((1u << leaves) - 1);
     }
 
-    if (plan.leafCrossing != 0) {
+    if (plan.leafCrossing != 0
+        && reader.blockInfo(blockNum).kind() == NumBlockKind::RUNS) {
+      // A RUNS block settles from its runs, one compare per run: the leaves
+      // exactly, and when the matching runs are adjacent (a sorted or
+      // clustered block) the whole block as one inside interval.
+      classifyRuns(reader, blockNum, count, plan);
+    } else if (plan.leafCrossing != 0) {
       if (auto bounds = reader.rankBounds(blockNum, envelope.lo, envelope.hi)) {
         plan.checkBegin = (uint16_t)bounds->checkBegin;
         plan.checkEnd = (uint16_t)bounds->checkEnd;
@@ -718,18 +765,21 @@ public:
     }
 
     if (!anyCrossing || isExactSet()) return plan;
-    auto block = reader.blockInfo(blockNum);
-    if (block.residualComparable()) {
-      auto bounds = NumColumnFormat::residualBounds(
-          block, envelope.lo, envelope.hi);
-      // No lattice point falls in the range, so nothing in the block matches.
-      if (bounds.lower > bounds.upper) {
-        assert(!anyInside);
-        return BlockPlan();
+    // Every slotComparable kind decodes nondecreasingly in its slot, so the
+    // range maps to one slot interval. A block with exceptions (patched
+    // kinds) decodes and compares, as sloped or wide FOR blocks do.
+    const NumBlockInfo& info = reader.blockInfo(blockNum);
+    if (info.exceptions() == 0) {
+      if (auto bounds = reader.slotBounds(blockNum, envelope.lo, envelope.hi)) {
+        // No slot falls in the range, so nothing in the block matches.
+        if (bounds->lower > bounds->upper) {
+          assert(!anyInside);
+          return BlockPlan();
+        }
+        plan.residualLower = bounds->lower;
+        plan.residualWidth = bounds->upper - bounds->lower;
+        plan.residualComparable = true;
       }
-      plan.residualLower = bounds.lower;
-      plan.residualWidth = bounds.upper - bounds.lower;
-      plan.residualComparable = true;
     }
     return plan;
   }
@@ -760,6 +810,30 @@ public:
 
     LUXIR_NOINLINE void decodeRaw(int64_t rank) {
       rawStart = reader.decodeValueSubBlock(rank, raw, rawCount);
+    }
+
+    // mask() for a RUNS block: each matching run sets its bits at once.
+    LUXIR_NOINLINE uint64_t runMask(int64_t rank, uint32_t n,
+                                    const NumericPredicateQuery& query) const {
+      uint64_t bits = 0;
+      reader.valueColumn().forEachRun(rank, rank + n,
+          [&](int64_t from, int64_t to, int64_t value) {
+            if (!query.matchesValue(value)) return;
+            uint32_t width = (uint32_t)(to - from);
+            uint64_t ones = width == 64 ? ~0ULL : (1ULL << width) - 1;
+            bits |= ones << (from - rank);
+          });
+      return bits;
+    }
+
+    // any() for a RUNS block.
+    LUXIR_NOINLINE bool anyRun(int64_t rank, int64_t end,
+                               const NumericPredicateQuery& query) const {
+      bool found = false;
+      reader.valueColumn().forEachRun(rank, end, [&](int64_t, int64_t, int64_t value) {
+        found = found || query.matchesValue(value);
+      });
+      return found;
     }
 
     LUXIR_INLINE const uint32_t* residualsAt(int64_t rank) {
@@ -853,6 +927,9 @@ public:
         }
         return bits;
       }
+      // Only blocks that decode reach here, so the runs test stays off the
+      // slot compare path.
+      if (plan.runs) [[unlikely]] return runMask(rank, n, query);
       const int64_t* values = rawAt(rank);
       assert(rank + n <= rawStart + (int64_t)rawCount);
 #pragma GCC novector
@@ -879,6 +956,7 @@ public:
             }
           }
         } else {
+          if (plan.runs) [[unlikely]] return anyRun(rank, end, query);
           const int64_t* values = rawAt(rank);
           frameEnd = std::min<int64_t>(end, rawStart + (int64_t)rawCount);
 #pragma GCC novector

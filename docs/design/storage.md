@@ -308,6 +308,49 @@ sum of each leaf's stored integers. Each sum occupies 10 bytes (an unsigned
 low 64 bits followed by a signed high 16 bits). The counted sketch fixes the
 trailer offset. A nonempty trailer must contain one sum per leaf.
 
+### Numeric block kinds
+
+Each block of a field value column takes the smallest of these kinds
+(`NumBlockKind`, chosen per block at flush and merge by
+`codec/NumBlockPlanner.h`, deterministically from the block's values). The
+kind sits in the top 4 bits of the descriptor's offset word, so the 32-byte
+descriptor and the one-compare FOR test stay. Every kind decodes to the same
+int64s, and zones, leaf sums and sketches are computed on those.
+
+| kind | payload | targets |
+| --- | --- | --- |
+| FOR | base + gcd * (slope term + residual), or raw int64s; width 0 with no slope is a constant block with no payload | anything |
+| FOR_PATCHED | constant FOR over all but up to 128 least or greatest values, which are uint16 rank + int64 exceptions | outliers |
+| DICT | sorted dictionary of at most 256 int64s, then packed codes | low cardinality |
+| ALP_DOUBLE, ALP_FLOAT | decimal-scaled integers, FOR-packed, with patched exceptions | decimal-origin floats and doubles |
+| RUNS | a uint16 first-run entry per 128-value frame, uint16 run ends, then the run values FOR-packed (or plain int64s when too wide) | sorted and clustered columns |
+
+Every kind but FOR point-reads slower, which sorts and sparse walks feel, so
+each is chosen only when it saves a minimum over the FOR plan, scaled to its
+point-read cost: DICT 1 bit per value (its read goes through the code),
+FOR_PATCHED 2 (exceptions are searched only at a 0 slot) and ALP 8 (a
+division per value). RUNS needs runs of 8 values on average; its point read
+searches only the runs of its 128-value frame through the skip entry.
+Monotonic sidecars, version and ownership columns and OrdMap columns stay
+FOR.
+
+Readers use a kind's structure rather than decoding where they can. Range
+filters compare FOR residuals, DICT codes, RUNS run values and the ALP
+integers of a block without exceptions against bounds mapped into the slot
+domain once per block, and settle a RUNS block's leaves one compare per run
+(a block whose matching runs are adjacent as one interval); patched blocks
+decode the values they must check. Zone walks (`walkIntColZones`, used
+by metrics, range facets and date histograms, and int term facets) hand a
+constant block or a RUNS block's runs to the consumer whole, as a value with
+its in-domain count or documents, and a DICT block's values as its
+dictionary entries with code counts. Under an array domain too sparse for
+a block's runs, a walk point-reads a DICT or RUNS block through a reader
+opened once per block (`NumBlockPointReader`): a DICT read is a code and an
+entry load, and a RUNS block of at most 32 runs counts its run ends in
+vector registers instead of searching them. The run layout
+(`codec/BlockRuns.h`) is independent of what a run holds, for reuse by other
+column kinds.
+
 Integer sums and averages and numeric extrema can use this metadata for
 fully selected leaves. A filtered request can select by value rank on a dense
 single-valued column. Partial leaves are decoded, as are floating maxima
