@@ -42,7 +42,7 @@ protected:
         for (int32_t i = 0; i < n; i++) {
           int32_t doc = i * docStep;
           int32_t tf = 1 + i % 3;
-          if (flags == FieldType::INDEX_DOCS_FREQS_POSITIONS) {
+          if (FieldType::hasPositions(flags)) {
             writer.startDoc(doc);
             for (int32_t j = 0; j < tf; j++) writer.addPositionDelta(j == 0 ? 2 + i % 17 : 1);
             writer.endDoc(doc, tf);
@@ -146,26 +146,31 @@ TEST_F(PostingsGroupTableTest, sequentialIgnoresTableAndFrontiers) {
 
 TEST_F(PostingsGroupTableTest, positionsAfterGroupSeeks) {
   constexpr int32_t count = 65 * 4096 + 77;
-  writeTerms(FieldType::INDEX_DOCS_FREQS_POSITIONS, {count});
-  SegmentCore core(dir, 0, 1);
-  TermsEnum terms(pool, core.rootReader(), *core.rootReader().fieldInfo("f"));
-  ASSERT_TRUE(terms.seek(std::format("t{:08}", count)));
-  DocsPosEnum docs(terms);
-  PosEnum positions(docs);
-  for (int32_t target : {7, 4096 * 3, 4096 * 3 + 1001, 32 * 4096 * 3 + 7, 64 * 4096 * 3 + 101, (count - 3) * 3}) {
-    ASSERT_EQ(expected(target, count), docs.advance(target));
-    for (int32_t i = 0; i < 2; i++) {
-      int32_t ordinal = docs.docId() / 3;
-      ASSERT_EQ(1 + ordinal % 3, docs.termFreq());
-      positions.startPositions();
-      int32_t n = ordinal + 1;
-      EXPECT_EQ(6LL * (n / 3) + (n % 3) * (n % 3 + 1) / 2,
-                docs.cumulativeTermFreqForTests());
-      for (int32_t j = 0; j < docs.termFreq(); j++) EXPECT_EQ(1 + ordinal % 17 + j, positions.nextPosition());
-      docs.nextDoc();
+  constexpr auto positionsFlags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+  for (auto flags : {positionsFlags, positionsFlags | FieldType::OMIT_NORMS}) {
+    SCOPED_TRACE(flags);
+    dir = RAMDir();
+    writeTerms(flags, {count});
+    SegmentCore core(dir, 0, 1);
+    TermsEnum terms(pool, core.rootReader(), *core.rootReader().fieldInfo("f"));
+    ASSERT_TRUE(terms.seek(std::format("t{:08}", count)));
+    DocsPosEnum docs(terms);
+    PosEnum positions(docs);
+    for (int32_t target : {7, 4096 * 3, 4096 * 3 + 1001, 32 * 4096 * 3 + 7, 64 * 4096 * 3 + 101, (count - 3) * 3}) {
+      ASSERT_EQ(expected(target, count), docs.advance(target));
+      for (int32_t i = 0; i < 2; i++) {
+        int32_t ordinal = docs.docId() / 3;
+        ASSERT_EQ(1 + ordinal % 3, docs.termFreq());
+        positions.startPositions();
+        int32_t n = ordinal + 1;
+        EXPECT_EQ(6LL * (n / 3) + (n % 3) * (n % 3 + 1) / 2,
+                  docs.cumulativeTermFreqForTests());
+        for (int32_t j = 0; j < docs.termFreq(); j++) EXPECT_EQ(1 + ordinal % 17 + j, positions.nextPosition());
+        docs.nextDoc();
+      }
     }
+    EXPECT_EQ(DocsEnumMeta::END, docs.advance(DocsEnumMeta::END));
   }
-  EXPECT_EQ(DocsEnumMeta::END, docs.advance(DocsEnumMeta::END));
 }
 
 TEST_F(PostingsGroupTableTest, tableOffsetsStayInTerm) {

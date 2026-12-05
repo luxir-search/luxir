@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/StoredPhraseQuery.h"
+#include "luxir/reader/IntColReader.h"
+#include "luxir/reader/PosEnum.h"
 #include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <format>
@@ -320,6 +325,176 @@ TEST_F(IndexOptionsTest, freqsScoresLikePositions) {
     auto pos = scores(std::string("pos:") + term);
     EXPECT_FALSE(pos.empty()) << term;
     EXPECT_EQ(pos, scores(std::string("freq:") + term)) << term;
+  }
+}
+
+TEST_F(IndexOptionsTest, postingsAndTopKAcrossLayoutsAndMerges) {
+  constexpr int32_t total = 2 * PostingsGroupTable::DOCS_PER_GROUP + 11;
+  const std::array words{std::pair{"common", total}, std::pair{"block", Postings::DOCS_BLOCK_SIZE},
+                         std::pair{"tail", 9}, std::pair{"solo", 1}};
+  using Field = std::pair<std::string_view, FieldType::flag_type>;
+  constexpr auto pos = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+  constexpr auto freq = FieldType::INDEX_DOCS_FREQS;
+  constexpr auto omit = FieldType::OMIT_NORMS;
+  const std::array fields{Field{"d", FieldType::INDEX_DOCS}, Field{"f", freq}, Field{"fn", freq | omit},
+                          Field{"p", pos}, Field{"pn", pos | omit}, Field{"lower", pos}, Field{"drop", pos}};
+  auto tfAt = [](int32_t row) { return 2 + row % 4; };
+  for (bool partitioned : {false, true}) {
+    SCOPED_TRACE(partitioned);
+    std::string name = partitioned ? "layout_sorted" : "layout_serial";
+    CollectionHelper target(*luxirNode, name);
+    target.clear();
+    auto writer = target.getIndexWriter();
+    writer->termPartitionMinBytes = partitioned ? 1 : INT64_MAX;
+    writer->termPartitionMinRangeBytes = 1;
+    writer->termPartitionMaxRanges = 4;
+    SchemaBuilder schema;
+    for (auto [field, flags] : fields) {
+      auto& def = schema.field(field);
+      def.type = api::FieldDef::FieldClass::TEXT;
+      def.stored = false;
+      using Options = api::FieldDef::IndexOptions;
+      def.index_options = FieldType::hasPositions(flags) ? Options::POSITIONS
+          : FieldType::hasFreqs(flags) ? Options::FREQS : Options::DOCS;
+      def.norms = FieldType::hasNorms(FieldType::TEXT, flags);
+    }
+    if (partitioned) schema.indexSort("key_i");
+    schema.set(target.collection());
+
+    std::vector<Doc> batch;
+    for (int32_t row = 0; row < total; ++row) {
+      std::string body;
+      for (auto [term, df] : words) {
+        if (row < df) for (int j = 0; j < tfAt(row); ++j) body += std::string(term) + " ";
+      }
+      body += std::format("r{}", row);
+      Doc doc = flatdoc("id", std::to_string(2 * row), "key_i", 2 * row);
+      for (const auto& field : fields) doc.push_back({std::string(field.first), body});
+      batch.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(target.indexAll(batch, UpdateMessage::COMMIT).success);
+    SchemaBuilder edit;
+    auto& lower = edit.field("lower");
+    lower.type = api::FieldDef::FieldClass::TEXT;
+    lower.index_options = api::FieldDef::IndexOptions::FREQS;
+    lower.stored = false;
+    auto& drop = edit.field("drop");
+    drop.type = api::FieldDef::FieldClass::TEXT;
+    drop.norms = false;
+    drop.stored = false;
+    edit.set(target.collection());
+    batch.clear();
+    for (int32_t row = 0; row < 17; row++) {
+      Doc doc = flatdoc("id", std::to_string(2 * row + 1), "key_i", 2 * row + 1);
+      if (row % 2 == 0) {
+        for (const auto& field : fields) doc.push_back({std::string(field.first), std::string("common common other")});
+      }
+      batch.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(target.indexAll(batch, UpdateMessage::COMMIT).success);
+
+    // The current definition asks for both capabilities again. The second
+    // source still limits what the merge can write.
+    schema.set(target.collection());
+    auto verify = [&](bool merged) {
+      SCOPED_TRACE(merged);
+      auto reader = writer->snapshots.readers.getReader();
+      ASSERT_EQ(merged ? 1u : 2u, reader->segments().size());
+      int32_t maxDoc = total + (merged ? 17 : 0);
+      auto leaf = std::ranges::find_if(reader->segments(), [maxDoc](const auto& segment) {
+        return segment.maxDoc() == maxDoc;
+      });
+      ASSERT_NE(reader->segments().end(), leaf);
+      auto& postings = leaf->postingsReader();
+      IntColReader keys(postings, *postings.fieldInfo("key_i"));
+      IntColReader::SparseValues rowKeys(keys);
+      MemPool pool;
+      for (auto [field, flags] : fields) {
+        SCOPED_TRACE(field);
+        if (merged && field == "lower") flags = freq;
+        if (merged && field == "drop") flags = pos | omit;
+        const auto* info = postings.fieldInfo(field);
+        ASSERT_NE(nullptr, info);
+        EXPECT_EQ(flags, info->flags & (pos | omit));
+        EXPECT_EQ(FieldType::hasNorms(FieldType::TEXT, flags), info->norms() != nullptr);
+        EXPECT_EQ(total + (merged ? 9 : 0), info->docsWithField);
+        TermsEnum terms(pool, postings, *info);
+        for (size_t t = 0; t < words.size(); ++t) {
+          auto [term, df] = words[t];
+          SCOPED_TRACE(term);
+          ASSERT_TRUE(terms.seek(term));
+          int32_t extra = t == 0 ? 9 : 0;
+          int32_t leafDf = df + (merged ? extra : 0);
+          ASSERT_EQ(leafDf, terms.docFreq());
+          auto state = terms.postingsState();
+          int32_t groups = PostingsGroupTable::groupCount(leafDf);
+          uint32_t frontierBytes = groups && state.hasFreqs
+              ? (uint32_t)PostingsGroupTable::read<4>(state.docIS.ptr(state.docsEnd - 4)) : 0;
+          EXPECT_EQ((int64_t)groups * (9 + 6 * state.hasPositions + 4 * state.hasFreqs) + frontierBytes,
+                    terms.groupMetadataBytes());
+
+          DocsPosEnum docs(state);
+          std::optional<PosEnum> positions;
+          if (state.hasPositions) positions.emplace(docs);
+          for (int32_t doc = 0; doc < postings.maxDoc(); ++doc) {
+            int32_t key = (int32_t)rowKeys.valueAt(doc);
+            int32_t row = key / 2;
+            bool second = key % 2 != 0;
+            if (second ? !(t == 0 && row % 2 == 0) : row >= df) continue;
+            ASSERT_EQ(doc, docs.nextDoc());
+            EXPECT_EQ(state.hasFreqs ? (second ? 2 : tfAt(row)) : 1, docs.termFreq());
+            if (positions) {
+              positions->startPositions();
+              for (int32_t i = 0; i < docs.termFreq(); i++) {
+                EXPECT_EQ((int32_t)t * tfAt(row) + i, positions->nextPosition());
+              }
+            }
+          }
+          EXPECT_EQ(PostingsReader::END, docs.nextDoc());
+
+          auto all = localReq(target.getSearchEngine());
+          all->collection(name).topDocs("q").matchQuery(field, term).fields({"id"})
+              .limit(-1).withStats();
+          all->execute();
+          ASSERT_TRUE(all->ok()) << all->errorMsg();
+          ASSERT_NE(nullptr, all->docList());
+          // The unlimited request streams all ranks. The first batch
+          // contains the prefix used for the top-k comparison.
+          ASSERT_EQ((size_t)(df + extra), all->getAllDocs().size());
+          auto top = localReq(target.getSearchEngine());
+          top->collection(name).topDocs("q").matchQuery(field, term).fields({"id"}).limit(5).getScores();
+          top->execute();
+          ASSERT_TRUE(top->ok()) << top->errorMsg();
+          ASSERT_NE(nullptr, top->docList());
+          ASSERT_EQ(std::min(5, df), top->docList()->row_count);
+          auto ids = [](const api::DocList& list) { return std::get<api::ColStr>(list.columns.at("id").kind).v; };
+          auto scores = [](const api::DocList& list) { return std::get<api::ColFloat>(list.columns.at("_score_").kind).v; };
+          auto topIds = ids(*top->docList());
+          ASSERT_LE(topIds.size(), (size_t)all->docList()->row_count);
+          EXPECT_TRUE(std::ranges::equal(topIds, ids(*all->docList()).first(topIds.size())));
+          auto topScores = scores(*top->docList());
+          auto allScores = scores(*all->docList());
+          for (size_t i = 0; i < topScores.size(); i++) EXPECT_FLOAT_EQ(allScores[i], topScores[i]);
+        }
+      }
+    };
+    verify(false);
+
+    std::atomic<int> ranges = 0;
+    std::atomic<bool> reordered = false;
+    Signal::listen("termRangeStreamsCheckedOut", [&](void*, void*, void*) -> void* { ++ranges; return nullptr; });
+    Signal::listen("mergeReorder", [&](void* yes, void*, void*) -> void* {
+      if (*(bool*)yes) reordered = true;
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] {
+      Signal::unlisten("mergeReorder");
+      Signal::unlisten("termRangeStreamsCheckedOut");
+    });
+    mergeAll(target);
+    EXPECT_EQ(partitioned, ranges.load() > 1);
+    EXPECT_EQ(partitioned, reordered.load());
+    verify(true);
   }
 }
 
