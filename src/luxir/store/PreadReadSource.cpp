@@ -54,7 +54,7 @@ void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
           std::exception_ptr failure;
           try { file->read(op, options); } catch (...) { failure = std::current_exception(); }
           (*completion)(i, failure);
-        })) throw std::system_error(EAGAIN, std::generic_category(), "read I/O queue is full");
+        })) throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
         continue;
       }
     } catch (...) { error = std::current_exception(); }

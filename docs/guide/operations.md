@@ -122,10 +122,27 @@ positive, and accepts bytes or binary size suffixes (`MiB`, `G`, etc.). Without
 the layer, `shared_fs` and `fs` keep mmap reads and `ram` keeps direct reads.
 There is no automatic cache selection. The layer cannot be repeated.
 
-FS sources use a bounded pool of blocking preads on the opened file descriptor;
+FS sources use a pool of blocking preads on the opened file descriptor;
 RAM sources retain and copy from their immutable allocation. Readers pin cached
 bytes until their request, operation or persistent resource releases them.
 Concurrent reads share fills and resident chunks.
+
+These options tune how the cache reads its sources:
+
+- `cache.io-threads` (default `4`): threads of the `fs` and `shared_fs`
+  backends' pread pool. Each cached file keeps at most this many reads in
+  flight. The pool queues every read it is handed, so a cold request over many
+  files waits for threads instead of failing. Other backends ignore it.
+- `cache.max-read-bytes` (default `4MiB`): the largest single source read,
+  merged runs included. A source's own preference can lower it (pread prefers
+  256 KiB).
+- `cache.merge-amplification` (default `1.25`): how far one read may stretch
+  across chunks nobody asked for, as bytes read over bytes asked. At least 1.
+- `cache.transient-budget-ms` (default `2000`): how long a fill keeps retrying a
+  source that refuses with EAGAIN (a full queue, or throttling). Retries back
+  off from 1 ms, doubling up to 100 ms. Once the budget has passed since the
+  first refusal, the fill fails with the source's error. `0` fails at the first
+  refusal.
 
 `--store.option cache.headroom=true` is the default. Until pressure requires
 reclamation, request reads check residency without recording or charging pins.

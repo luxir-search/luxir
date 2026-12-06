@@ -104,8 +104,21 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     auto bytes = ctx.params.getBytes("bytes", 0);
     auto pins = ctx.params.getBytes("request-pin-bytes", 0);
     if (!bytes) ctx.params.fail("bytes", "must be positive (required when the cache layer is enabled)");
+    CacheSourceTuning tuning;
+    tuning.maxReadBytes = ctx.params.getBytes("max-read-bytes", tuning.maxReadBytes);
+    if (!tuning.maxReadBytes || tuning.maxReadBytes > (1ULL << 30)) ctx.params.fail("max-read-bytes", "must be between 1 and 1GiB");
+    tuning.mergeAmplification = ctx.params.getDouble("merge-amplification", tuning.mergeAmplification);
+    if (!(tuning.mergeAmplification >= 1.0 && tuning.mergeAmplification <= 64.0)) {
+      ctx.params.fail("merge-amplification", "must be between 1 and 64");
+    }
+    int64_t budget = ctx.params.getInt("transient-budget-ms", tuning.transientBudget.count());
+    if (budget < 0 || budget > 3600000) ctx.params.fail("transient-budget-ms", "must be between 0 and 3600000");
+    tuning.transientBudget = std::chrono::milliseconds(budget);
+    int64_t threads = ctx.params.getInt("io-threads", tuning.ioThreads);
+    if (threads < 1 || threads > 1024) ctx.params.fail("io-threads", "must be between 1 and 1024");
+    tuning.ioThreads = (uint32_t)threads;
     return std::make_unique<CacheDirFactory>(std::move(inner), bytes, pins,
-        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0));
+        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), tuning);
   });
   registry.addBackend("ram", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (ctx.config.read_only) {

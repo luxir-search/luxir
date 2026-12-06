@@ -196,6 +196,8 @@ public:
   bool exclusive() const override { return mode == Mode::EXCLUSIVE && lock.has_value(); }
   bool sharedReads() override { return mode == Mode::SHARED; }
   std::string diskPath() const override { return basePath.string(); }
+  // Threads of the positional read pool, before the first source is opened.
+  void setReadThreads(uint32_t count) { reads->setThreads(count); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view relative, ViewOptions options = {}) override {
     auto path = pathOf(root, relative);
     ReadIdentity identity{mode == Mode::SHARED ? "shared_fs" : "fs", rootPath(root).string(), checkedPath(root, relative), ""};
