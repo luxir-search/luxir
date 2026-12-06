@@ -1195,6 +1195,12 @@ class StrColComparator : public FieldComparator {
   std::vector<uint8_t> missing;
   int sortMultiplier; // 1 for ascending, -1 for descending
   int missingCmp; // missing vs present, in final order (direction applied)
+  // In a dictionary segment, where the bottom slot's value falls among the
+  // sorted entries, so a candidate compares by its entry alone.
+  int32_t bottomSlot = -1;
+  int64_t bottomEntry = 0;  // The first entry not below the bottom value.
+  bool bottomExact = false;  // Whether that entry is the bottom value.
+  bool dictionarySegment = false;
 
 public:
   StrColComparator(bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields)
@@ -1204,6 +1210,8 @@ public:
 
   void setSegment(const IndexReader::Segment& segment) override {
     // Reset reader and iterator
+    bottomSlot = -1;
+    dictionarySegment = false;
     docValues.reset();
     iter.reset();
     reader.reset();
@@ -1215,6 +1223,7 @@ public:
         reader.emplace(segment.postingsReader(), fieldInfo);
         iter.emplace(*reader);
         multiValued = reader->multiValued();
+        dictionarySegment = reader->dictionaryEncoded();
         if (multiValued) docValues.emplace(*reader);
       }
     }
@@ -1227,24 +1236,30 @@ public:
     }
   }
 
-  std::optional<std::string_view> getDocValue(int32_t docid) {
+  // Positions the iterator on docid; false when the doc has no value.
+  LUXIR_INLINE bool seekDoc(int32_t docid) {
     if (!iter.has_value()) {
-      return std::nullopt;
+      return false;
     }
 
     // Advance iterator to docid if needed
     if (iter->docId() < docid) {
       int32_t foundDoc = iter->advance(docid);
       if (foundDoc == StrColReader::Iterator::ENDDOC || foundDoc > docid) {
-        return std::nullopt;
+        return false;
       }
     } else if (iter->docId() > docid) {
-      return std::nullopt;
+      return false;
     }
+    return true;
+  }
 
-    return multiValued
-        ? reader->selectedValue(iter->rank(), sortMultiplier < 0, *docValues)
-        : iter->value();
+  // Plain: the caller knows the segment's column is not a dictionary.
+  template <bool Plain = false>
+  std::optional<std::string_view> getDocValue(int32_t docid) {
+    if (!seekDoc(docid)) return std::nullopt;
+    if (multiValued) return reader->selectedValue(iter->rank(), sortMultiplier < 0, *docValues);
+    return Plain ? reader->plainSingleValueAt(iter->rank()) : iter->value();
   }
 
   int compareValues(bool missingA, std::string_view valA,
@@ -1264,9 +1279,24 @@ public:
   // NOINLINE: see SimpleNumericFieldComparator::compareBottom.
   LUXIR_NOINLINE int compareBottom(int32_t bottomSlot, segdoc bottomDoc, segdoc newDoc) override {
     assert(bottomSlot >= 0 && bottomSlot < (int32_t)values.size());
-    auto newVal = getDocValue(newDoc.docId());
+    if (dictionarySegment) [[unlikely]] return compareBottomEntry(bottomSlot, newDoc.docId());
+    auto newVal = getDocValue<true>(newDoc.docId());
     return compareValues(missing[bottomSlot], values[bottomSlot],
                          !newVal.has_value(), newVal.value_or(std::string_view()));
+  }
+
+  // compareBottom in a dictionary segment: the candidate's entry against where
+  // the bottom value falls among the entries.
+  LUXIR_NOINLINE int compareBottomEntry(int32_t slot, int32_t docid) {
+    if (!seekDoc(docid)) return compareValues(missing[slot], {}, true, {});
+    if (missing[slot]) return compareValues(true, {}, false, {});
+    if (bottomSlot != slot) {
+      std::tie(bottomEntry, bottomExact) = reader->lowerBoundEntry(values[slot]);
+      bottomSlot = slot;
+    }
+    int64_t entry = reader->selectedEntry(iter->rank(), sortMultiplier < 0);
+    int cmp = bottomExact && entry == bottomEntry ? 0 : entry < bottomEntry ? 1 : -1;
+    return sortMultiplier * cmp;
   }
 
   void copy(int32_t slot, segdoc doc) override {
@@ -1274,6 +1304,7 @@ public:
     auto value = getDocValue(doc.docId());
     values[slot] = std::string(value.value_or(std::string_view()));
     missing[slot] = !value.has_value();
+    if (slot == bottomSlot) bottomSlot = -1;
   }
 
   int compare(int32_t slotA, segdoc docA, FieldComparator& other, int32_t slotB, segdoc docB) override {
@@ -1294,6 +1325,7 @@ public:
     assert(otherSlot >= 0 && otherSlot < (int32_t)otherStr->values.size());
     values[slot] = otherStr->values[otherSlot];
     missing[slot] = otherStr->missing[otherSlot];
+    if (slot == bottomSlot) bottomSlot = -1;
   }
 
   // Retained variable-width payload; fixed slot arrays are accounted by the

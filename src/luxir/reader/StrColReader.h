@@ -12,6 +12,8 @@
 #include "PostingsReader.h"
 #include "IntColReader.h"
 #include "luxir/codec/Codec.h"
+#include "luxir/codec/LinearPack.h"
+#include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/store/InputStream.h"
 #include "luxir/schema/FieldType.h"
 
@@ -20,7 +22,8 @@ namespace luxir {
 /// Reader for string/binary column data written by StrColHandler.
 ///
 /// Layout:
-///   - column bytes: concatenated raw value bytes.
+///   - column bytes: concatenated raw value bytes, or for a dictionary column
+///     the sorted distinct values, with the entry ordinal of each value rank.
 /// End byte offsets delimit variable-size strings, and end value ranks delimit
 /// multi-valued docs. A single-valued doc holds the value at its doc rank.
 class StrColReader {
@@ -36,6 +39,11 @@ private:
   bool arrayMode = false;
   int64_t values = 0;  // Number of values in the column.
   int32_t fixedSize = -1;                     // -1 for variable size, >= 0 for fixed size
+  bool dictionary = false;
+  // Dictionary state follows the plain fields so their placement is unchanged.
+  int64_t strings = 0;  // Number of byte strings stored: values, or dictionary entries.
+  const char* ordBlocks = nullptr;  // Dictionary: packed entry ordinals by value rank.
+  const char* ordMeta = nullptr;    // Dictionary: their predicted block descriptors.
 
 public:
   StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* window = nullptr)
@@ -45,6 +53,13 @@ public:
         values(fieldInfo.numValues) {
     const auto* bytes = fieldInfo.bytesColumn();
     if (!bytes) missingColumn(fieldInfo, "bytes");
+    strings = bytes->storedStrings(values);
+    dictionary = bytes->dictionary();
+    if (bytes->ords) {
+      // The ordinals are small beside the entries, so even a windowed reader holds them whole.
+      ordBlocks = reader.core().slice(bytes->ords, PartKind::COLUMN).data();
+      ordMeta = ordBlocks + bytes->ords.bytes - OrdColumnFormat::metadataBytes((uint64_t)values);
+    }
     if (window) window->bind(reader.core().part(bytes->values, valueKind));
     valuesData = window ? nullptr : reader.core().slice(bytes->values, valueKind).data();
     valuesInput = reader.core().getFile(bytes->values.location.filenum());
@@ -53,7 +68,7 @@ public:
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
     if (bytes->endOffsets) {
       auto context = segmentReadContext(reader.core(), fieldInfo, bytes->endOffsets.location.filenum());
-      endOffsetReader = MonoReader(reader.core(), bytes->endOffsets, values, PartKind::COLUMN_INDEX, context.field);
+      endOffsetReader = MonoReader(reader.core(), bytes->endOffsets, strings, PartKind::COLUMN_INDEX, context.field);
       endOffsetReader.requireLast((int64_t)bytes->values.bytes, context, "last end offset differs from the bytes column length");
     } else {
       fixedSize = fieldInfo.bytesStride();
@@ -100,6 +115,74 @@ public:
     return !endOffsetReader.has_value();
   }
 
+  /// Whether the column stores sorted distinct values and an entry ordinal per value.
+  bool dictionaryEncoded() const { return dictionary; }
+
+  /// Number of byte strings stored: the values, or the dictionary entries.
+  int64_t storedStrings() const { return strings; }
+
+  /// The dictionary entry of a value rank; the value rank itself in a plain column.
+  int64_t entryOf(int64_t valueRank) const {
+    assert(valueRank >= 0 && valueRank < values);
+    if (!dictionary) return valueRank;
+    if (!ordBlocks) return 0;
+    uint64_t block = (uint64_t)valueRank / OrdColumnFormat::BLOCK_SIZE;
+    uint32_t rankInBlock = (uint32_t)((uint64_t)valueRank % OrdColumnFormat::BLOCK_SIZE);
+    OrdColumnFormat::PredictedBlockInfo info;
+    memcpy(&info, ordMeta + block * sizeof(info), sizeof(info));
+    uint32_t residual = LinearPack::select32(ordBlocks + info.payloadOffset, rankInBlock, info.bits,
+                                             LinearPack::mask32(info.bits));
+    int64_t entry = OrdColumnFormat::predict(info, rankInBlock) + residual;
+    assert(entry >= 0 && entry < strings);
+    return entry;
+  }
+
+  /// A stored string: a value of a plain column, an entry of a dictionary.
+  std::string_view stringAt(int64_t index) const {
+    auto [start, end] = stringOffsets(index);
+    return std::string_view(valuesData + start, end - start);
+  }
+
+  /// The entry a dictionary doc selects for sorting: its smallest value's, or
+  /// with `maximum` its largest's. Entries sort as their bytes do.
+  int64_t selectedEntry(int32_t docRank, bool maximum) const {
+    assert(dictionary);
+    if (!multiValued()) return entryOf(docRank);
+    auto [start, end] = getStartEndValueRank(docRank);
+    assert(start < end);
+    if (multiSet()) return entryOf(maximum ? end - 1 : start);
+    int64_t selected = entryOf(start);
+    for (int64_t rank = start + 1; rank < end; rank++) {
+      int64_t entry = entryOf(rank);
+      if (maximum ? entry > selected : entry < selected) selected = entry;
+    }
+    return selected;
+  }
+
+  /// The first dictionary entry not below `value`, and whether it equals it.
+  std::pair<int64_t, bool> lowerBoundEntry(std::string_view value) const {
+    assert(dictionary);
+    int64_t lo = 0, hi = strings;
+    while (lo < hi) {
+      int64_t mid = lo + (hi - lo) / 2;
+      if (stringAt(mid) < value) lo = mid + 1;
+      else hi = mid;
+    }
+    return {lo, lo < strings && stringAt(lo) == value};
+  }
+
+  /// Byte range of the dictionary entry a value rank selects.
+  LUXIR_NOINLINE std::pair<int64_t, int64_t> entryOffsets(int64_t valueRank) const {
+    return stringOffsets(entryOf(valueRank));
+  }
+
+  /// Byte range of a stored string: a value of a plain column, an entry of a dictionary.
+  LUXIR_INLINE std::pair<int64_t, int64_t> stringOffsets(int64_t index) const {
+    assert(index >= 0 && index < strings);
+    if (endOffsetReader) return endOffsetReader.valuesAt(index);
+    return {index * fixedSize, (index + 1) * fixedSize};
+  }
+
   /// For multi-valued fields, returns the endValueRanks which maps per-doc-rank ->
   /// end value rank (cumulative count).  Use MonoReader::valuesAt(docRank) to get
   /// [startValueRank, endValueRank) for a doc.  Returns nullptr for single-valued fields.
@@ -141,16 +224,22 @@ public:
     return std::string_view(valuesData + start, end - start);
   }
 
-  std::pair<int64_t, int64_t> valueOffsets(int64_t rank) const {
-    assert(rank >= 0 && rank < values);
-    if (endOffsetReader) return endOffsetReader.valuesAt(rank);
-    return {rank * fixedSize, (rank + 1) * fixedSize};
+  LUXIR_INLINE std::pair<int64_t, int64_t> valueOffsets(int64_t rank) const {
+    if (dictionary) [[unlikely]] return entryOffsets(rank);
+    return stringOffsets(rank);
   }
 
   /// For single-valued fields, get the value for the doc at a given doc rank.
   std::string_view singleValueAt(int32_t docRank) const {
     assert(!multiValued());
     return valueAt(docRank);
+  }
+
+  /// singleValueAt for a caller that knows the column is plain.
+  LUXIR_INLINE std::string_view plainSingleValueAt(int32_t docRank) const {
+    assert(!multiValued() && !dictionary);
+    auto [start, end] = stringOffsets(docRank);
+    return std::string_view(valuesData + start, end - start);
   }
 
   /// For multi-valued fields, get the [startValueRank, endValueRank) range for a doc.
@@ -176,12 +265,13 @@ public:
   /// slot); callers that need concurrent access should construct one per thread.
   class DocValues {
     std::optional<MonoReader::BulkValues> offsets;  // absent for fixed-size
+    const StrColReader& reader;
     const char* valuesData;
     int64_t values;  // Number of values in the column.
     int32_t fixedSize;
   public:
     DocValues(const StrColReader& reader)
-      : valuesData(reader.valuesData), values(reader.values), fixedSize(reader.fixedSize) {
+      : reader(reader), valuesData(reader.valuesData), values(reader.values), fixedSize(reader.fixedSize) {
       if (reader.endOffsetReader) {
         offsets.emplace(reader.endOffsetReader);
       }
@@ -191,6 +281,9 @@ public:
 
     std::string_view valueAt(int64_t valueRank) {
       assert(valueRank >= 0 && valueRank < values);
+      // A dictionary's entries are not in value-rank order, so its offsets are
+      // read where the entry lands rather than through the bulk window.
+      if (reader.dictionary) return reader.valueAt(valueRank);
       if (!offsets) {
         int64_t startOffset = valueRank * fixedSize;
         return std::string_view(valuesData + startOffset, fixedSize);
