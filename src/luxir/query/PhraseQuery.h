@@ -862,7 +862,7 @@ public:
 
     template<class S>
     int32_t doNextPosition(S& scorer, int32_t target) {
-      const auto& posEnums = scorer.slotPosEnums;
+      std::span posEnums(scorer.slotPosEnums);  // Local copy: keeps the data pointer out of the scorer in this loop.
       auto positions = scorer.positions;
       outer:
       for (;;) {
@@ -895,7 +895,7 @@ public:
 
     template<class S>
     int32_t doNextPositionRepeats(S& scorer, int32_t target) {
-      const auto& posEnums = scorer.slotPosEnums;
+      std::span posEnums(scorer.slotPosEnums);  // Local copy: keeps the data pointer out of the scorer in this loop.
       auto positions = scorer.positions;
       outer:
       for (;;) {
