@@ -937,7 +937,21 @@ public:
     }
   }
 
+  // The same size from a cardinality, branch-free so a directory scan can vectorize it.
+  template<class UInt>
+  static constexpr UInt blockBytes(UInt cardinality) {
+    return cardinality <= BUCKET_SPARSE_MAX
+        ? (cardinality * (UInt)sizeof(uint16_t) + BLOCK_ALIGN - 1) & ~(UInt)(BLOCK_ALIGN - 1)
+        : DENSE_CONTAINER_SIZE;
+  }
+
 };
+
+static_assert(BitSet::blockBytes(BitSet::BucketDescriptor{0, 0, 0}) == (int)BitSet::blockBytes(1u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 4094, 0}) == (int)BitSet::blockBytes(4095u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 4095, 0}) == (int)BitSet::blockBytes(4096u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 4096, 0}) == (int)BitSet::blockBytes(4097u)
+    && BitSet::blockBytes(BitSet::BucketDescriptor{0, 65535, 0}) == (int)BitSet::blockBytes(65536u));
 
 
 // Out-of-line so the by-value BitSet member has a complete type.  Still a nested

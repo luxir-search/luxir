@@ -500,7 +500,7 @@ TEST_F(ScreamingTest, RejectsMalformedDetachedBitmap) {
   size_t directory = bytes.size() - 2 - 2 * sizeof(screaming::BitSet::BucketDescriptor);
   BitmapLocator locator(bytes.size(), 65536 + 4112, 4099, 4099, {});
   std::array docs = {1, 65536 + 512};
-  for (auto [offset, value] : {std::pair(bytes.size() - 2, 3), std::pair(directory + 4, 8),
+  for (auto [offset, value] : {std::pair(bytes.size() - 2, 3), std::pair(directory + 4, 4),
                               std::pair(directory + 10, 65535), std::pair(2uL, 1),
                               std::pair(8uL + screaming::BitSet::RANK_INDEX_OFFSET + 2, 0)}) {
     SCOPED_TRACE(offset);
@@ -511,11 +511,80 @@ TEST_F(ScreamingTest, RejectsMalformedDetachedBitmap) {
     BitmapLocator::RankOrder order;
     auto doc = [&](size_t row) { return docs[row]; };
     auto read = [&] {
-      locator.visitBuckets(locator.tail().in(view), docs.size(), doc, [&](auto bucket, size_t first, size_t end) {
+      // Directory entries after the last requested doc are still checked.
+      auto rows = offset >= directory ? 1u : docs.size();
+      locator.visitBuckets(locator.tail().in(view), rows, doc, [&](auto bucket, size_t first, size_t end) {
         locator.visitContainer(bucket, bucket.extent.in(view), first, end, order, doc, [](auto, auto) {});
       });
     };
     EXPECT_THROW(read(), SegmentCorruptError);
+  }
+}
+
+TEST_F(ScreamingTest, RejectsRowsThatRouteBackwards) {
+  std::ostringstream out;
+  screaming::StringStreamBuilder builder(out);
+  for (int bucket = 0; bucket < 3; ++bucket) builder.add(bucket * 65536 + 7);
+  builder.flush();
+  auto bytes = out.str();
+  ReadView view(bytes);
+  BitmapLocator locator(bytes.size(), 3 * 65536, 3, 3, {});
+  for (auto docs : {std::array{2 * 65536 + 7, 7}, std::array{65536 + 7, 65536 - 1}}) {
+    auto doc = [&](size_t row) { return docs[row]; };
+    EXPECT_THROW(locator.visitBuckets(locator.tail().in(view), docs.size(), doc, [](auto, size_t, size_t) {}),
+                 SegmentCorruptError);
+  }
+}
+
+TEST_F(ScreamingTest, RejectsCorruptionInUnvisitedBitmapDescriptors) {
+  using Bitmap = screaming::BitSet;
+  using Descriptor = Bitmap::BucketDescriptor;
+  constexpr uint32_t maxDoc = 100'000'000;
+  constexpr uint32_t width = Bitmap::BUCKET_SIZE;
+  constexpr uint32_t lastId = maxDoc / width;
+  constexpr uint32_t lastSize = maxDoc % width;
+  constexpr uint32_t lastEntry = lastId - 5;
+  constexpr uint32_t members = lastEntry * 5 + lastSize;
+  static_assert(lastEntry % 16 == 0);
+  std::ostringstream out;
+  screaming::StringStreamBuilder builder(out);
+  for (uint32_t id = 0; id <= lastId; ++id) {
+    if (id && id <= 5) continue;
+    for (uint32_t i = 0; i < (id == lastId ? lastSize : 5); ++i) builder.add(id * width + i);
+  }
+  builder.flush();
+  auto bytes = out.str();
+  size_t directory = bytes.size() - sizeof(uint16_t) - (lastEntry + 1) * sizeof(Descriptor);
+  std::array docs = {1u, 2 * width, 6 * width + 4};
+  auto read = [&](ReadView view, uint32_t cardinality) {
+    BitmapLocator locator(view.size(), maxDoc, cardinality, cardinality, {});
+    BitmapLocator::RankOrder order;
+    std::array ranks = {-1, -1, -1};
+    auto doc = [&](size_t row) { return docs[row]; };
+    locator.visitBuckets(locator.tail().in(view), docs.size(), doc, [&](auto bucket, size_t first, size_t end) {
+      locator.visitContainer(bucket, bucket.extent.in(view), first, end, order, doc,
+                             [&](size_t row, uint32_t rank) { ranks[row] = (int)rank; });
+    });
+    return ranks;
+  };
+  EXPECT_EQ((std::array{1, -1, 9}), read(bytes, members));
+  enum { ORDER, CHAIN, END, DOMAIN, TOTAL };
+  for (auto check : {ORDER, CHAIN, END, DOMAIN, TOTAL}) {
+    SCOPED_TRACE(check);
+    auto damaged = bytes;
+    auto index = check == END || check == DOMAIN ? lastEntry : 64;
+    char* address = damaged.data() + directory + index * sizeof(Descriptor);
+    auto entry = loadUnaligned<Descriptor>(address);
+    uint32_t cardinality = members;
+    switch (check) {
+      case ORDER: --entry.upperBits; break;
+      case CHAIN: entry.offset += Bitmap::BLOCK_ALIGN; break;
+      case END: entry.size = 4095; cardinality -= lastSize - 4096; break;
+      case DOMAIN: ++entry.size; ++cardinality; break;
+      case TOTAL: ++entry.size; break; // Five and six IDs have the same padded size.
+    }
+    std::memcpy(address, &entry, sizeof(entry));
+    EXPECT_THROW(read(damaged, cardinality), SegmentCorruptError);
   }
 }
 
@@ -528,23 +597,27 @@ TEST_F(ScreamingTest, ChecksUnvisitedSparseIds) {
   builder.flush();
   auto bytes = out.str();
   BitmapLocator locator(bytes.size(), maxDoc, count, count, {});
-  auto rank = [&](ReadView view) {
+  auto ranks = [&](ReadView view, int target) {
     BitmapLocator::RankOrder order;
-    int actual = -1;
-    auto doc = [](size_t) { return 2; };
-    locator.visitBuckets(locator.tail().in(view), 1, doc, [&](auto bucket, size_t first, size_t end) {
+    std::array actual = {-1, -1};
+    auto doc = [&](size_t) { return target; };
+    locator.visitBuckets(locator.tail().in(view), actual.size(), doc, [&](auto bucket, size_t first, size_t end) {
       locator.visitIds(bucket, bucket.ids().in(view), first, end, order, doc,
-                       [&](size_t, uint32_t rank) { actual = (int)rank; });
+                       [&](size_t row, uint32_t rank) { actual[row] = (int)rank; });
     });
     return actual;
   };
-  EXPECT_EQ(1, rank(bytes));
+  for (auto [target, expected] : {std::pair(0, 0), {2, 1}, {3, -1}, {258, 129}, {260, 130}, {261, -1}}) {
+    SCOPED_TRACE(target);
+    EXPECT_EQ((std::array{expected, expected}), ranks(bytes, target));
+  }
   for (auto [position, value] : {std::pair(32, 62), {64, 125}, {count - 1, maxDoc}}) {
     SCOPED_TRACE(position);
     auto damaged = bytes;
     auto id = (uint16_t)value;
     std::memcpy(damaged.data() + position * sizeof(id), &id, sizeof(id));
-    EXPECT_THROW(rank(damaged), SegmentCorruptError);
+    EXPECT_THROW(ranks(damaged, 2), SegmentCorruptError);
+    EXPECT_THROW(ranks(damaged, 3), SegmentCorruptError);
   }
 }
 

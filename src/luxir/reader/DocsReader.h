@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <bit>
+
 #include "luxir/reader/SegmentCore.h"
 #include "PostingsReader.h"
 #include "ReaderErrors.h"
@@ -63,6 +65,7 @@ public:
 // provisional until the visit returns.
 class BitmapLocator {
   using Bitmap = screaming::BitSet;
+  using Descriptor = Bitmap::BucketDescriptor;
   using Word = Bitmap::Bits::word_type;
   static constexpr uint32_t wordBits = sizeof(Word) * 8;
   static constexpr uint32_t groupWords = 1 << Bitmap::RANK_INDEX_SHIFT;
@@ -78,6 +81,39 @@ class BitmapLocator {
   static size_t lower(size_t first, size_t end, uint32_t doc, auto&& at) {
     return (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)end, doc,
         [&](int64_t i) { return (uint32_t)at((size_t)i); });
+  }
+
+  [[gnu::noinline]] std::pair<uint32_t, uint32_t>
+  validateDirectory(const char* directory, uint32_t count, uint64_t payloadEnd) const {
+    static_assert(sizeof(Descriptor) == 8 && offsetof(Descriptor, upperBits) == 0 &&
+                  offsetof(Descriptor, size) == 2 && offsetof(Descriptor, offset) == 4 &&
+                  std::endian::native == std::endian::little);
+    auto first = loadUnaligned<Descriptor>(directory);
+    const char* lastAddress = directory + (count - 1) * sizeof(Descriptor);
+    auto last = loadUnaligned<Descriptor>(lastAddress);
+    uint32_t lastBase = (uint32_t)last.upperBits << Bitmap::BUCKET_BITS;
+    if (lastBase >= maxDoc) context.invalid("invalid sparse bitmap bucket order");
+    if ((uint32_t)last.size + 1 > maxDoc - lastBase) context.invalid("invalid sparse bitmap cardinality");
+    if (first.offset || (uint64_t)last.offset + Bitmap::blockBytes(last) != payloadEnd) {
+      context.invalid("invalid sparse bitmap container extent");
+    }
+    // An exact chain of positive padded extents from zero to payloadEnd also
+    // proves alignment and bounds for every intermediate offset.
+    uint64_t badOrder = 0;
+    uint64_t badExtent = 0;
+    uint64_t total = (uint32_t)last.size + 1;
+    for (const char* p = directory; p != lastAddress; p += sizeof(Descriptor)) {
+      auto current = loadUnaligned<uint64_t>(p);
+      auto next = loadUnaligned<uint64_t>(p + sizeof(Descriptor));
+      uint64_t card = ((current >> 16) & UINT16_MAX) + 1;
+      badOrder |= (current & UINT16_MAX) >= (next & UINT16_MAX);
+      badExtent |= (next >> 32) - (current >> 32) != Bitmap::blockBytes(card);
+      total += card;
+    }
+    if (badOrder) context.invalid("invalid sparse bitmap bucket order");
+    if (badExtent) context.invalid("invalid sparse bitmap container extent");
+    if (total != cardinality) context.invalid("invalid sparse bitmap totals");
+    return {first.upperBits, last.upperBits};
   }
 
 public:
@@ -122,53 +158,73 @@ public:
 
   // Copy just the buckets intersecting the sorted rows. Gaps leave rows missing.
   void visitBuckets(ReadView tailView, size_t rows, auto&& doc, auto&& visit) const {
-    static_assert(sizeof(Bitmap::BucketDescriptor) == 8);
     if (tailView.size() != tail().bytes) context.invalid("short sparse bitmap tail");
     const char* footer = tailView.data() + tailView.size() - sizeof(uint16_t);
     auto count = loadUnaligned<uint16_t>(footer);
-    uint64_t length = count * sizeof(Bitmap::BucketDescriptor);
+    uint64_t length = count * sizeof(Descriptor);
     if (!count || count > maxEntries() || length > tailView.size() - sizeof(uint16_t)) {
       context.invalid("invalid sparse bitmap bucket count");
     }
-    uint64_t payloadEnd = bytes - length - sizeof(uint16_t);
     const char* directory = footer - length;
-    uint64_t offset = 0;
-    uint32_t prefix = 0;
-    int previous = -1;
-    size_t at = 0;
-    if (rows && (uint32_t)doc(rows - 1) >= maxDoc) context.invalid("doc outside sparse bitmap");
-    auto nextDoc = [&] { return at < rows ? (uint32_t)doc(at) : maxDoc; };
-    uint32_t next = nextDoc();
-    for (uint32_t i = 0; i < count; ++i) {
-      auto entry = loadUnaligned<Bitmap::BucketDescriptor>(directory + i * sizeof(Bitmap::BucketDescriptor));
-      uint32_t base = (uint32_t)entry.upperBits << Bitmap::BUCKET_BITS;
-      if (entry.upperBits <= previous || base >= maxDoc) context.invalid("invalid sparse bitmap bucket order");
-      uint32_t domain = std::min(Bitmap::BUCKET_SIZE, maxDoc - base);
-      uint32_t card = (uint32_t)entry.size + 1;
-      if (card > domain || card > cardinality - prefix) context.invalid("invalid sparse bitmap cardinality");
-      auto padded = (uint64_t)Bitmap::blockBytes(entry);
-      if (entry.offset != offset || offset % Bitmap::BLOCK_ALIGN || padded > payloadEnd - offset) {
-        context.invalid("invalid sparse bitmap container extent");
-      }
-      uint32_t endDoc = base + domain;
-      if (next < base) {
-        at = lower(at + 1, rows, base, doc);
-        next = nextDoc();
-      }
-      if (next < endDoc) {
-        auto first = at++;
-        next = nextDoc();
-        if (next < endDoc) {
-          at = lower(at + 1, rows, endDoc, doc);
-          next = nextDoc();
-        }
-        visit(Bucket{base, domain, prefix, card, {offset, padded}}, first, at);
-      }
-      offset += padded;
-      prefix += card;
-      previous = entry.upperBits;
+    auto [firstId, lastId] = validateDirectory(directory, count, bytes - length - sizeof(uint16_t));
+    if (!rows) return;
+    uint32_t lastDoc = doc(rows - 1);
+    if (lastDoc >= maxDoc) context.invalid("doc outside sparse bitmap");
+    if ((lastDoc >> Bitmap::BUCKET_BITS) > lastId) {
+      rows = lower(0, rows, (lastId + 1) << Bitmap::BUCKET_BITS, doc);
+      if (!rows) return;
     }
-    if (offset != payloadEnd || prefix != cardinality) context.invalid("invalid sparse bitmap totals");
+    uint32_t lastDocId = maxDoc >> Bitmap::BUCKET_BITS;
+    uint32_t lastDomain = maxDoc & (Bitmap::BUCKET_SIZE - 1);
+    uint32_t prefix = 0;
+    size_t at = 0;
+    uint32_t next = doc(0);
+    const char* cursor = directory;
+    auto idAt = [&](size_t i) { return loadUnaligned<uint16_t>(directory + i * sizeof(Descriptor)); };
+    do {
+      uint32_t base = next & ~(Bitmap::BUCKET_SIZE - 1);
+      uint32_t id = base >> Bitmap::BUCKET_BITS;
+      // Strict order makes the clamped index guess an upper bound, even with gaps.
+      size_t index = std::min(id - firstId, (uint32_t)count - 1);
+      const char* address = directory + index * sizeof(Descriptor);
+      // Sorted rows never route behind the cursor. Mapped rows can if their map is damaged.
+      if (address < cursor) [[unlikely]] context.invalid("sparse bitmap rows out of order");
+      auto entry = loadUnaligned<Descriptor>(address);
+      if (entry.upperBits != id) [[unlikely]] {
+        index = lower((cursor - directory) / sizeof(Descriptor), index, id, idAt);
+        address = directory + index * sizeof(Descriptor);
+        entry = loadUnaligned<Descriptor>(address);
+        if (entry.upperBits != id) {
+          at = lower(at + 1, rows, (uint32_t)entry.upperBits << Bitmap::BUCKET_BITS, doc);
+          if (at == rows) return;
+          next = doc(at);
+          continue;
+        }
+      }
+      if (address == cursor + sizeof(Descriptor)) {
+        prefix += (uint32_t)loadUnaligned<uint16_t>(cursor + offsetof(Descriptor, size)) + 1;
+      } else if (cursor != address) {
+        // Sum the stored sizes in contiguous lanes, then add one per entry.
+        uint64_t sizes = 0;
+        for (const char* p = cursor; p != address; p += sizeof(Descriptor)) {
+          sizes += loadUnaligned<uint64_t>(p) & 0xffff0000u;
+        }
+        prefix += (uint32_t)(sizes >> 16) + (address - cursor) / sizeof(Descriptor);
+      }
+      uint32_t card = (uint32_t)entry.size + 1;
+      uint32_t domain = id == lastDocId ? lastDomain : Bitmap::BUCKET_SIZE;
+      auto first = at++;
+      if (at < rows) {
+        next = doc(at);
+        if ((next >> Bitmap::BUCKET_BITS) == id) [[unlikely]] {
+          at = lower(at + 1, rows, base + Bitmap::BUCKET_SIZE, doc);
+          if (at < rows) next = doc(at);
+        }
+      }
+      visit(Bucket{base, domain, prefix, card, {entry.offset, (uint64_t)Bitmap::blockBytes(card)}}, first, at);
+      prefix += card;
+      cursor = address + sizeof(Descriptor);
+    } while (at < rows);
   }
 
   void visitGroups(const Bucket& bucket, size_t first, size_t end, auto&& doc, auto&& visit) const {
@@ -198,18 +254,40 @@ public:
     emit(row, rank);
   }
 
-  void checkIds(const Bucket& bucket, auto&& id) const {
+  template<bool Locate = false>
+  auto checkIds(const Bucket& bucket, auto&& id, uint16_t target = 0) const {
     // Strict increase makes the final ID a bound for the entire array.
     // The reduction lets the compiler compare adjacent lanes in parallel.
-    uint16_t nonIncreasing = 0;
-    for (size_t i = 1; i < bucket.count; ++i) nonIncreasing |= (uint16_t)(id(i - 1) >= id(i));
-    if (nonIncreasing || id(bucket.count - 1) >= bucket.domain) context.invalid("invalid sparse bitmap ID array");
+    uint16_t flags = 0;
+    uint16_t rank = 0;
+    for (size_t i = 1; i < bucket.count; ++i) {
+      uint16_t prior = id(i - 1);
+      flags |= (uint16_t)(prior >= id(i));
+      if constexpr (Locate) {
+        rank += (uint16_t)(prior < target);
+        flags |= (uint16_t)((prior == target) << 1);
+      }
+    }
+    uint16_t last = id(bucket.count - 1);
+    if ((flags & 1) || last >= bucket.domain) context.invalid("invalid sparse bitmap ID array");
+    if constexpr (Locate) return std::pair((uint32_t)rank + (last < target), (flags & 2) || last == target);
   }
 
   void visitIds(const Bucket& bucket, ReadView ids, size_t first, size_t end, RankOrder& order,
                 auto&& doc, auto&& emit) const {
     if (ids.size() != bucket.ids().bytes) context.invalid("short sparse bitmap ID array");
     auto id = [&](size_t i) { return loadUnaligned<uint16_t>(ids.data() + i * sizeof(uint16_t)); };
+    if (first < end) {
+      uint32_t target = doc(first);
+      uint32_t low = target - bucket.base;
+      if (low < bucket.domain && (first + 1 == end || target == (uint32_t)doc(end - 1))) {
+        auto [rank, found] = checkIds<true>(bucket, id, (uint16_t)low);
+        if (found) {
+          for (size_t row = first; row < end; ++row) emitRank(bucket, order, target, rank, row, emit);
+        }
+        return;
+      }
+    }
     checkIds(bucket, id);
     size_t at = 0;
     while (first < end) {
