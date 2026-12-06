@@ -35,6 +35,13 @@ public:
 
   static MonoReader openEndValueRanks(PostingsReader& reader, const DecodedFieldRecord& fieldInfo);
 
+  // Reads the values at `ranks` (ascending, repeats allowed) of the index in
+  // `slice` without pinning it whole: one round pins the descriptors of the
+  // blocks holding them, a second those blocks' payloads. For an index on a
+  // cached image.
+  static void readRanks(SegmentCore& core, field_parts::Slice slice, int64_t numValues, SegmentReadContext context,
+                        std::span<const int64_t> ranks, std::span<int64_t> out);
+
   // Checks the block used for an endpoint read before touching its payload.
   int64_t checkedValueAt(int64_t rank, SegmentReadContext context) const;
   void requireLast(int64_t expected, SegmentReadContext context, const char* reason) const;

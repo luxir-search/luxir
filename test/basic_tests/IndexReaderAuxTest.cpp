@@ -157,7 +157,11 @@ TEST_F(IndexReaderAuxTest, opensVectorAuxAfterBuild) {
   EXPECT_EQ(idx->metric_type, faiss::METRIC_L2);
 }
 
-TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestAndReplacement) {
+// A cached overlay pins nothing while it lives: its load reads the FAISS
+// header, the list sizes and the footer in one round and releases them, and
+// FAISS's own list reads copy what they pin. After its bytes are evicted it
+// reads them again and answers as before.
+TEST_F(IndexReaderAuxTest, cachedOverlayPinsNothingAfterLoadOrSearch) {
   IvfTestGuard guard;
   for (const auto& ann : {pqAnn(2, 1, 1), rabitqAnn(2), rabitqAnn(2, 4)}) {
     CollectionHelper h("main");
@@ -183,48 +187,51 @@ TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestA
     };
     write();
     ReferenceStorage storage;
-    auto source = copy.openSource("overlay");
-    auto identity = source->identity();
-    auto file = storage.open(std::move(source));
+    auto file = storage.open(copy.openSource("overlay"));
     std::weak_ptr<InputFile> original = file;
     std::shared_ptr<VectorAuxReader> aux;
     std::array<float, 4> query{}, distances{};
     std::array<faiss::idx_t, 4> labels{};
     std::vector<uint8_t> codes;
     std::vector<float> amplitudes;
+    auto listAmplitudes = [&](size_t list) {
+      return aux->getLists().withList(list, [](const OverlayInvertedLists::List& l) {
+        return std::vector<float>(l.amplitudes, l.amplitudes + l.count);
+      });
+    };
+    auto expectNothingPinned = [&] {
+      for (const auto& chunk : referenceResidentChunks(storage.engine())) EXPECT_EQ(0u, chunk.pins);
+    };
     {
       ResourceReadScope request(ReadRole::REQUEST);
       ReadScopeBinding binding(&request.scope);
       aux = VectorAuxReader::open(std::move(file), info);
+      EXPECT_TRUE(referenceResidentChunks(storage.engine()).empty());  // the open reads nothing
       auto* index = dynamic_cast<faiss::IndexIVF*>(aux->getFaissIndex());
       ASSERT_TRUE(index);
       EXPECT_FALSE(index->own_invlists);
+      expectNothingPinned();
       const auto& lists = aux->getLists();
       for (size_t i = 0; i < lists.nlist; ++i) {
-        const auto* p = lists.get_codes(i);
-        codes.insert(codes.end(), p, p + lists.list_size(i) * lists.code_size);
+        faiss::InvertedLists::ScopedCodes listCodes(&lists, i);
+        codes.insert(codes.end(), listCodes.get(), listCodes.get() + lists.list_size(i) * lists.code_size);
         if (aux->isRaBitQ()) {
-          auto values = aux->getAmplitudes().list(i);
+          auto values = listAmplitudes(i);
+          EXPECT_EQ(values.size(), lists.list_size(i));
           amplitudes.insert(amplitudes.end(), values.begin(), values.end());
         }
       }
       index->search(1, query.data(), labels.size(), distances.data(), labels.data());
     }
     ASSERT_FALSE(original.expired());
+    expectNothingPinned();
     ASSERT_TRUE(copy.deleteFile("overlay"));
     write();
     auto replacement = VectorAuxReader::open(storage.open(copy.openSource("overlay")), info);
     EXPECT_NE(aux->getFaissIndex(), replacement->getFaissIndex());
     replacement.reset();
-    auto chunks = referenceResidentChunks(storage.engine());
-    ASSERT_FALSE(chunks.empty());
-    size_t retained = 0;
-    for (const auto& chunk : chunks) {
-      EXPECT_EQ(chunk.identity == identity ? 1u : 0u, chunk.pins);
-      retained += chunk.pins;
-    }
-    EXPECT_GT(retained, 0u);
     discardReferenceUnpinned(storage.engine());
+    EXPECT_TRUE(referenceResidentChunks(storage.engine()).empty());
     {
       ResourceReadScope request(ReadRole::REQUEST);
       ReadScopeBinding binding(&request.scope);
@@ -232,10 +239,11 @@ TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestA
       size_t codeOffset = 0, amplitudeOffset = 0;
       for (size_t i = 0; i < lists.nlist; ++i) {
         auto length = lists.list_size(i) * lists.code_size;
-        EXPECT_EQ(0, std::memcmp(codes.data() + codeOffset, lists.get_codes(i), length));
+        faiss::InvertedLists::ScopedCodes listCodes(&lists, i);
+        EXPECT_EQ(0, std::memcmp(codes.data() + codeOffset, listCodes.get(), length));
         codeOffset += length;
         if (aux->isRaBitQ()) {
-          for (float value : aux->getAmplitudes().list(i)) EXPECT_EQ(amplitudes[amplitudeOffset++], value);
+          for (float value : listAmplitudes(i)) EXPECT_EQ(amplitudes[amplitudeOffset++], value);
         }
       }
       std::array<float, 4> repeatedDistances{};
@@ -244,13 +252,16 @@ TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestA
       EXPECT_EQ(labels, repeatedLabels);
       EXPECT_EQ(distances, repeatedDistances);
     }
+    expectNothingPinned();
     aux.reset();
     EXPECT_TRUE(original.expired());
-    for (const auto& chunk : referenceResidentChunks(storage.engine())) EXPECT_EQ(0u, chunk.pins);
   }
 }
 
-TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnOpen) {
+// A list's amplitudes are validated on its first use, not at open: a corrupt
+// amplitude fails every use of its list, and the other lists still read.
+// Opened for a segment, it is that segment's corruption.
+TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnFirstListUse) {
   IvfTestGuard guard;
   for (int bits : {1, 4}) {
     CollectionHelper h("main");
@@ -269,20 +280,36 @@ TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnOpen) {
     EXPECT_EQ(footer.amplitudeCount, 1);
     EXPECT_THROW(VectorAuxListsFooter::fromFileTail(payload.data(), payload.size() - 4, info.name),
                  std::runtime_error);
+    // The first non-empty list's first amplitude.
+    const int64_t* sizes = (const int64_t*)(payload.data() + footer.sizesOffset());
+    size_t corrupt = 0;
+    uint64_t offset = footer.listsOffset();
+    while (sizes[corrupt] == 0) offset += footer.listBytes((uint64_t)sizes[corrupt++]);
+    offset += footer.amplitudesOffsetIn((uint64_t)sizes[corrupt]);
     auto copied = info.files[0];
     copied.name = "invalid-amplitude";
     info.files = std::span(&copied, 1);
+    auto use = [](const VectorAuxReader& aux, size_t list) {
+      aux.getLists().withList(list, [&](const OverlayInvertedLists::List& l) { aux.amplitudes(list, l); });
+    };
     for (float bad : {-1.0f, INFINITY, NAN}) {
-      std::memcpy(payload.data() + footer.amplitudesOffset(), &bad, sizeof(bad));
+      std::memcpy(payload.data() + offset, &bad, sizeof(bad));
       auto out = dir.createFile("invalid-amplitude");
       OutputStream os;
       os.setFile(&*out);
       os.write(payload.data(), payload.size());
       os.close();
       dir.finishFile(*out);
-      EXPECT_THROW(VectorAuxReader::open(dir, info, false), std::runtime_error);
-      // Opened for a segment, invalid bytes are that segment's corruption.
-      EXPECT_THROW(VectorAuxReader::open(dir.openFile("invalid-amplitude"), info, "s1"), SegmentCorruptError);
+      std::string synced[] = {"invalid-amplitude"};
+      dir.sync(synced);
+      auto aux = VectorAuxReader::open(dir, info, false);
+      ASSERT_NE(aux->getFaissIndex(), nullptr);
+      for (int attempt = 0; attempt < 2; attempt++) EXPECT_THROW(use(*aux, corrupt), std::runtime_error);
+      for (size_t list = 0; list < (size_t)footer.nlist; list++) {
+        if (list != corrupt) { EXPECT_NO_THROW(use(*aux, list)); }
+      }
+      auto owned = VectorAuxReader::open(dir.openFile("invalid-amplitude"), info, "s1");
+      EXPECT_THROW(use(*owned, corrupt), SegmentCorruptError);
       dir.deleteFile("invalid-amplitude");
     }
   }
@@ -320,10 +347,16 @@ TEST_F(IndexReaderAuxTest, vectorHeaderMustMatchCopiedMetadata) {
           FAIL() << "Accepted mismatched metadata";
         } catch (const std::runtime_error& e) {
           std::string message = e.what();
-          EXPECT_NE(message.find(bits ? "RaBitQ bits mismatch" : "nlist mismatch"), std::string::npos);
           EXPECT_NE(message.find(original.name), std::string::npos);
-          EXPECT_NE(message.find("index has " + std::to_string(bits ? meta.rabitqBits : meta.nlist)), std::string::npos);
-          EXPECT_NE(message.find("opaque_meta says " + std::to_string(bits ? changed.rabitqBits : changed.nlist)), std::string::npos);
+          if (bits) {
+            EXPECT_NE(message.find("RaBitQ bits mismatch"), std::string::npos);
+            EXPECT_NE(message.find("index has " + std::to_string(meta.rabitqBits)), std::string::npos);
+            EXPECT_NE(message.find("opaque_meta says " + std::to_string(changed.rabitqBits)), std::string::npos);
+          } else {
+            // The footer records nlist too, and is checked first.
+            EXPECT_NE(message.find("does not match its metadata"), std::string::npos);
+            EXPECT_NE(message.find("nlist=" + std::to_string(changed.nlist) + ")"), std::string::npos);
+          }
         }
       }
       // Opened for a segment, a header found invalid at first search is that segment's corruption.
@@ -339,26 +372,90 @@ TEST_F(IndexReaderAuxTest, vectorHeaderMustMatchCopiedMetadata) {
       auto aux = VectorAuxReader::open(dir, copied, false);
       EXPECT_THROW(aux->getFaissIndex(), std::runtime_error);
     }
+    // The metadata places the open's reads; a header length that disagrees
+    // with the footer fails the load.
+    {
+      auto changed = meta;
+      changed.faissHeaderBytes += 8;
+      std::string bytes = changed.toBytes();
+      auto copied = original;
+      copied.opaque_meta = std::as_bytes(std::span(bytes.data(), bytes.size()));
+      EXPECT_THROW(VectorAuxReader::open(dir, copied, false)->getFaissIndex(), std::runtime_error);
+      auto owned = VectorAuxReader::open(dir.openFile(copied.files[0].name, {.expectSynced = true}), copied, "s1");
+      EXPECT_THROW(owned->getFaissIndex(), SegmentCorruptError);
+    }
     auto healthy = VectorAuxReader::open(dir, original, false);
     EXPECT_NE(healthy->getFaissIndex(), nullptr);
     auto payload = dir.readAll(original.files[0].name, {.expectSynced = true}).value();
     auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), original.name);
-    EXPECT_EQ(footer.expectedFileBytes(), payload.size());
+    EXPECT_EQ(footer.faissHeaderBytes, meta.faissHeaderBytes);
     for (int corrupt = 0; corrupt < 4; corrupt++) {
       auto bad = footer;
       if (corrupt == 0) bad.version--;
       if (corrupt == 1) bad.amplitudeCount = 3;
       if (corrupt == 2) bad.ntotal = INT64_MAX;
       if (corrupt == 3) bad.codeSize = INT64_MAX;
-      std::memcpy(payload.data() + payload.size() - sizeof(bad), &bad, sizeof(bad));
-      EXPECT_THROW(VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), original.name), std::runtime_error);
+      auto damaged = payload;
+      std::memcpy(damaged.data() + damaged.size() - sizeof(bad), &bad, sizeof(bad));
+      EXPECT_THROW(VectorAuxListsFooter::fromFileTail(damaged.data(), damaged.size(), original.name), std::runtime_error);
     }
   }
 }
 
+// An overlay of another layout version, whether its metadata or its footer
+// says so, fails the same way: a runtime_error outside a segment, and the
+// segment's SegmentCorruptError within one, so the first use of a REQUIRED
+// overlay fails its queries either way.
+TEST_F(IndexReaderAuxTest, vectorLayoutVersionMismatchFailsAlike) {
+  IvfTestGuard guard;
+  CollectionHelper h("main");
+  enableL2OnVecSuffix(h.collection(), rabitqAnn(2), 4);
+  for (int i = 0; i < 40; i++) {
+    h.index(flatdoc("id", std::to_string(i), "embedding_v", std::vector<float>{(float)i, 1, 2, 3}));
+  }
+  h.commit({"*"});
+  auto& dir = h.getIndexWriter()->dir;
+  auto durable = readDurableIndexInfo(dir);
+  const auto& original = onlyVectorOverlay(durable.info);
+  auto meta = VectorAuxMeta::fromBytes(std::string_view(
+      (const char*)original.opaque_meta.data(), original.opaque_meta.size()), original.name);
+  auto firstUse = [&](const api::AuxIndexInfo& info, std::string_view segment) {
+    auto file = dir.openFile(info.files[0].name, {.expectSynced = true});
+    VectorAuxReader::open(std::move(file), info, segment)->getFaissIndex();
+  };
+  // The metadata's version.
+  auto oldMeta = meta;
+  oldMeta.version--;
+  std::string bytes = oldMeta.toBytes();
+  auto metaCopy = original;
+  metaCopy.opaque_meta = std::as_bytes(std::span(bytes.data(), bytes.size()));
+  EXPECT_THROW(firstUse(metaCopy, {}), std::runtime_error);
+  EXPECT_THROW(firstUse(metaCopy, "s1"), SegmentCorruptError);
+  // The footer's version.
+  auto payload = dir.readAll(original.files[0].name, {.expectSynced = true}).value();
+  auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), original.name);
+  footer.version--;
+  std::memcpy(payload.data() + payload.size() - sizeof(footer), &footer, sizeof(footer));
+  auto out = dir.createFile("old-footer");
+  OutputStream os;
+  os.setFile(&*out);
+  os.write(payload.data(), payload.size());
+  os.close();
+  dir.finishFile(*out);
+  std::string synced[] = {"old-footer"};
+  dir.sync(synced);
+  auto renamed = original.files[0];
+  renamed.name = "old-footer";
+  auto footerCopy = original;
+  footerCopy.files = std::span(&renamed, 1);
+  EXPECT_THROW(firstUse(footerCopy, {}), std::runtime_error);
+  EXPECT_THROW(firstUse(footerCopy, "s1"), SegmentCorruptError);
+  EXPECT_NO_THROW(firstUse(original, "s1"));
+}
+
 // mmap residency: only the IVF header (coarse quantizer + PQ codebooks) is
 // deserialized into RAM; the list payloads are served zero-copy from the aux
-// file's memory view through MmapInvertedLists.  Guards against silently
+// file's memory view through OverlayInvertedLists.  Guards against silently
 // falling back to a RAM-resident ArrayInvertedLists, and verifies the list
 // payloads written in Luxir's own layout round-trip (every segment-local
 // valueRank appears exactly once across the lists).
@@ -382,13 +479,15 @@ TEST_F(IndexReaderAuxTest, ivfListsAreServedFromFileView) {
 
   auto* ivf = dynamic_cast<faiss::IndexIVF*>(vaux->getFaissIndex());
   ASSERT_NE(ivf, nullptr);
-  auto* lists = dynamic_cast<MmapInvertedLists*>(ivf->invlists);
+  auto* lists = dynamic_cast<OverlayInvertedLists*>(ivf->invlists);
   ASSERT_NE(lists, nullptr);  // ArrayInvertedLists here = deserialized copy
   EXPECT_EQ((int64_t)lists->compute_ntotal(), (int64_t)N);
 
   std::vector<int> seen(N, 0);
   for (size_t l = 0; l < lists->nlist; l++) {
-    auto ids = lists->ids32(l);
+    auto ids = lists->withList(l, [](const OverlayInvertedLists::List& list) {
+      return std::vector<uint32_t>(list.ids, list.ids + list.count);
+    });
     faiss::InvertedLists::ScopedIds wide(lists, l);
     for (size_t j = 0; j < ids.size(); j++) {
       ASSERT_LT(ids[j], (uint32_t)N);
@@ -401,9 +500,9 @@ TEST_F(IndexReaderAuxTest, ivfListsAreServedFromFileView) {
     EXPECT_EQ(seen[i], 1) << "valueRank " << i;
   }
 
-  // 81 four-byte ids leave 4 pad bytes before the 8-aligned codes. The 81
-  // one-byte codes end unaligned, so the footer's exact-size check rejects a
-  // file written without that padding.
+  // Each list is contiguous: an odd count of four-byte ids leaves 4 pad bytes
+  // before its 8-aligned codes, and its one-byte codes are padded to 8 before
+  // the next list, so the lists end exactly at the footer.
   auto& dir = h.getIndexWriter()->dir;
   auto durable = readDurableIndexInfo(dir);
   const auto& info = onlyVectorOverlay(durable.info);
@@ -413,7 +512,12 @@ TEST_F(IndexReaderAuxTest, ivfListsAreServedFromFileView) {
   auto footer = VectorAuxListsFooter::fromFileTail(hold.data(), hold.size(), info.name);
   EXPECT_EQ(footer.ntotal, N);
   EXPECT_EQ(footer.codeSize, 1);
-  EXPECT_EQ(footer.codesOffset(), footer.idsOffset() + N * sizeof(uint32_t) + 4);
+  EXPECT_EQ(footer.codesOffsetIn(81), 81 * sizeof(uint32_t) + 4);
+  EXPECT_EQ(footer.listBytes(81), 81 * sizeof(uint32_t) + 4 + 88);
+  const int64_t* sizes = (const int64_t*)(hold.data() + footer.sizesOffset());
+  uint64_t end = footer.listsOffset();
+  for (int64_t l = 0; l < footer.nlist; l++) end += footer.listBytes((uint64_t)sizes[l]);
+  EXPECT_EQ(end, hold.size() - sizeof(VectorAuxListsFooter));
 }
 
 // Pins the per-index RAM contract the memory story relies on: faiss::read_index
