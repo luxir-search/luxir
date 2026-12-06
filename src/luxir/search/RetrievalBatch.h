@@ -57,6 +57,7 @@ private:
   struct StoredState;
   struct OrdinalRun;
   struct OrdinalState;
+  struct SparsePresence;
   struct NumericRun;
   struct NumericState;
   struct DeleteNumeric { void operator()(NumericState* state) const noexcept; };
@@ -72,11 +73,25 @@ private:
 
   void resolveSpills();
   void resolveNumeric();
+  struct RankedRow {
+    uint32_t row, rank;
+  };
+  using RankedRows = std::pmr::vector<RankedRow>;
+  struct SparseNumericInput {
+    PostingsReader& reader;
+    const DecodedFieldRecord& field;
+    std::span<const uint32_t> rows; // Output positions in segment doc order.
+    std::span<const segdoc> docs;
+    RankedRows& ranks; // Filled with present destinations and copied ranks.
+  };
+  bool readSparsePresenceWhole(ReadScopeAccess& pins, const SparseNumericInput& input);
+  void resolveSparsePresence(std::span<const SparseNumericInput> runs);
   using NumericWriter = void (*)(const void*, uint32_t, int64_t);
   template<class Writer>
   static void writeNumeric(const void* state, uint32_t row, int64_t value) {
     (*static_cast<const Writer*>(state))(row, value);
   }
+  bool readSparseNumericWhole(const SparseNumericInput& input, const void* writer, NumericWriter write);
   size_t readNumericLocal(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                           std::span<const segdoc> docs, const void* writer, NumericWriter write);
   std::exception_ptr settle(Frontier& reads, Frontier* persistent = nullptr, bool retryPinLimit = false) const;
@@ -164,6 +179,15 @@ public:
                           std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
                           std::pmr::memory_resource& output, uint64_t flags);
   static bool cachedNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field);
+  static bool cachedSparseNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field);
+  template<class Writer>
+  void loadSparseNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                               std::span<const segdoc> docs, Writer writer) {
+    RankedRows ranked(&scratch);
+    if (!readSparseNumericWhole({reader, field, rows, docs, ranked}, &writer, writeNumeric<Writer>)) {
+      enqueueNumeric(reader, field, rows, docs, numericOutput(std::move(writer)), std::move(ranked));
+    }
+  }
   struct NumericSource {
     std::optional<std::array<ReadView, 2>> whole; // Headroom views for the dense bulk loop.
     bool local = false; // Recording can fill a prefix before handing off to the coordinator.
@@ -180,7 +204,9 @@ public:
     return {std::move(state), writeNumeric<Writer>};
   }
   void deferNumeric(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
-                    std::span<const segdoc> docs, NumericOutput output);
+                    std::span<const segdoc> docs, NumericOutput output) {
+    enqueueNumeric(reader, field, rows, docs, std::move(output), RankedRows(&scratch));
+  }
   template<class Writer>
   void loadNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                          std::span<const segdoc> docs, bool local, Writer writer) {
@@ -188,6 +214,11 @@ public:
     if (!rows.empty()) deferNumeric(reader, field, rows, docs, numericOutput(std::move(writer)));
   }
 
+private:
+  void enqueueNumeric(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                      std::span<const segdoc> docs, NumericOutput output, RankedRows&& ranked);
+
+public:
   class OrdinalSource {
     friend class RetrievalBatch;
     std::optional<ReadScopeAccess::ItemRead> cover; // A one-slot recording loan through this run's decode.

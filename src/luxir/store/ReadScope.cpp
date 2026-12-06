@@ -80,6 +80,12 @@ bool fitsItemRange(const cache::PinFile& image, uint64_t offset, uint64_t end, u
 }
 }
 
+bool ReadScopeAccess::fitsOneChunk(const ReadRange& range) noexcept {
+  auto* image = range.file().pinImage;
+  const auto& extent = range.extent();
+  return image && fitsItemRange(*image, extent.offset(), extent.end(), 1);
+}
+
 bool ReadScopeAccess::ItemRead::fitsSlot(const ReadRange& range) noexcept {
   auto* image = range.file().pinImage;
   auto extent = range.extent();

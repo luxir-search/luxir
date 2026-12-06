@@ -11,27 +11,6 @@
 
 namespace luxir {
 
-namespace {
-
-struct NumericRead {
-  ReadView resident;
-  std::optional<size_t> slot;
-
-  NumericRead(ReadScopeAccess& pins, auto& frontier, const ReadRange& range, bool probe) {
-    if (probe) {
-      if (auto view = pins.tryPin(range)) {
-        resident = *view;
-        return;
-      }
-    }
-    slot = frontier.require(range);
-  }
-
-  ReadView view(const auto& frontier) const { return slot ? frontier.view(*slot) : resident; }
-};
-
-} // namespace
-
 struct RetrievalBatch::NumericRun {
   PostingsReader& reader;
   const DecodedFieldRecord& field;
@@ -59,100 +38,125 @@ struct RetrievalBatch::NumericRun {
     return {(const NumBlockInfo*)view.data(), (size_t)(bytes / sizeof(NumBlockInfo))};
   }
 
+  size_t size() const { return rows.size(); }
+  uint32_t row(size_t i) const { return rows[i]; }
   uint32_t rank(size_t i) const { return (uint32_t)docs[rows[i]].docId(); }
+  decltype(auto) withInput(auto&& use) const { return use(*this); }
 
+  template<class Run>
   struct Values {
-    const NumericRun& run;
+    const Run& run;
     NumericPointBlock block;
     LinearPack::Window window;
     size_t first, end; // Positions in the sorted row permutation.
     ReadRange range;
 
     std::optional<std::array<Values, 2>> split() const {
-      auto doc = [&](int64_t at) { return run.rank((size_t)at); };
-      auto middle = run.rank(first + (end - first) / 2);
-      auto begin = (int64_t)first;
-      auto last = (int64_t)end;
-      auto boundary = (size_t)screaming::gallopLowerBound(begin, last,
-          middle == run.rank(first) ? middle + 1 : middle, doc);
-      if (boundary == end) return {};
+      return run.withInput([&](const auto& input) -> std::optional<std::array<Values, 2>> {
+        auto rank = [&](int64_t at) { return input.rank((size_t)at); };
+        auto middle = input.rank(first + (end - first) / 2);
+        auto boundary = (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)end,
+            middle == input.rank(first) ? middle + 1 : middle, rank);
+        if (boundary == end) return {};
 
-      auto subwindow = [&](size_t from, size_t to) {
-        constexpr uint32_t blockSize = NumColumnFormat::BLOCK_SIZE;
-        auto part = ReadPart(range.file(), range.extent().offset(), range.extent().length(), range.kind());
-        auto sub = block.window(run.rank(from) % blockSize, run.rank(to - 1) % blockSize + 1);
-        return Values{run, block, sub, from, to, part.subrange(sub.offset - window.offset, sub.bytes)};
-      };
-      return std::array{subwindow(first, boundary), subwindow(boundary, end)};
+        auto subwindow = [&](size_t from, size_t to) {
+          constexpr uint32_t blockSize = NumColumnFormat::BLOCK_SIZE;
+          auto part = ReadPart(range.file(), range.extent().offset(), range.extent().length(), range.kind());
+          auto sub = block.window(input.rank(from) % blockSize, input.rank(to - 1) % blockSize + 1);
+          return Values{run, block, sub, from, to, part.subrange(sub.offset - window.offset, sub.bytes)};
+        };
+        return std::array{subwindow(first, boundary), subwindow(boundary, end)};
+      });
     }
 
     void copy(ReadView bytes, auto&& write) const {
-      block.decode(bytes, window, [&](auto decode) {
-        uint32_t lastRank = UINT32_MAX;
-        int64_t value = 0;
-        for (size_t i = first; i < end; ++i) {
-          uint32_t rank = run.rank(i) % NumColumnFormat::BLOCK_SIZE;
-          if (rank != lastRank) {
-            value = decode(rank);
-            lastRank = rank;
+      run.withInput([&](const auto& input) {
+        block.decode(bytes, window, [&](auto decode) {
+          uint32_t lastRank = UINT32_MAX;
+          int64_t value = 0;
+          for (size_t i = first; i < end; ++i) {
+            uint32_t rank = input.rank(i) % NumColumnFormat::BLOCK_SIZE;
+            if (rank != lastRank) {
+              value = decode(rank);
+              lastRank = rank;
+            }
+            write(input.row(i), value);
           }
-          write(run.rows[i], value);
-        }
+        });
       });
     }
   };
 
-  void visitBlocks(ReadView view, auto&& visit) const {
+  void visitBlocks(ReadView view, const auto& input, auto&& visit) const {
     auto table = descriptors(view);
     auto slice = field.numberColumn()->blocks();
     auto context = segmentReadContext(reader.core(), field, slice.location.filenum());
     constexpr uint32_t blockSize = NumColumnFormat::BLOCK_SIZE;
-    for (size_t first = 0; first < rows.size();) {
-      uint32_t start = rank(first);
+    for (size_t first = 0; first < input.size();) {
+      uint32_t start = input.rank(first);
       uint32_t block = start / blockSize;
       if (block >= table.size() || start >= (uint64_t)field.numValues) context.invalid("numeric rank outside column");
       uint32_t base = block * blockSize;
       uint32_t count = (uint32_t)std::min<int64_t>(blockSize, field.numValues - base);
-      size_t end = (size_t)screaming::gallopLowerBound((int64_t)first + 1, (int64_t)rows.size(), base + blockSize,
-          [&](int64_t i) { return rank((size_t)i); });
-      if (rank(end - 1) >= base + count) context.invalid("numeric rank outside block");
+      size_t end = (size_t)screaming::gallopLowerBound((int64_t)first + 1, (int64_t)input.size(), base + blockSize,
+          [&](int64_t i) { return input.rank((size_t)i); });
+      if (input.rank(end - 1) >= base + count) context.invalid("numeric rank outside block");
       NumericPointBlock locator(table[block], count, slice.bytes, context);
       if (!visit(first, end, base, locator)) return;
       first = end;
     }
   }
 
-  size_t walk(ReadView view, auto&& visit) const {
-    auto part = reader.core().part(field.numberColumn()->blocks(), PartKind::COLUMN);
-    size_t unfilled = rows.size();
-    visitBlocks(view, [&](size_t first, size_t end, uint32_t base, const NumericPointBlock& locator) {
-      auto range = [&](const LinearPack::Window& window) {
-        return part.subrange(locator.payloadOffset() + window.offset, window.bytes);
-      };
-      for (size_t at = first; at < end;) {
-        uint32_t from = rank(at) - base;
-        uint32_t to = from + 1;
-        size_t next = at + 1;
-        for (; next < end; ++next) {
-          uint32_t target = rank(next) - base;
-          if (!locator.touches(to, target)) break;
-          to = target + 1;
+  size_t walk(this const auto& run, ReadView view, auto&& visit) {
+    using Run = std::remove_cvref_t<decltype(run)>;
+    return run.withInput([&](const auto& input) {
+      auto part = run.reader.core().part(run.field.numberColumn()->blocks(), PartKind::COLUMN);
+      size_t unfilled = input.size();
+      run.visitBlocks(view, input, [&](size_t first, size_t end, uint32_t base, const NumericPointBlock& locator) {
+        auto range = [&](const LinearPack::Window& window) {
+          return part.subrange(locator.payloadOffset() + window.offset, window.bytes);
+        };
+        for (size_t at = first; at < end;) {
+          uint32_t from = input.rank(at) - base;
+          uint32_t to = from + 1;
+          size_t next = at + 1;
+          for (; next < end; ++next) {
+            uint32_t target = input.rank(next) - base;
+            if (!locator.touches(to, target)) break;
+            to = target + 1;
+          }
+          auto window = locator.window(from, to);
+          if (!visit(Values<Run>{run, locator, window, at, next, range(window)}, part)) {
+            unfilled = at;
+            return false;
+          }
+          at = next;
         }
-        auto window = locator.window(from, to);
-        if (!visit(Values{*this, locator, window, at, next, range(window)}, part)) {
-          unfilled = at;
-          return false;
-        }
-        at = next;
-      }
-      return true;
+        return true;
+      });
+      return unfilled;
     });
-    return unfilled;
   }
 };
 
 struct RetrievalBatch::NumericState {
-  std::pmr::vector<NumericRun> runs;
+  struct RankedInput {
+    std::span<const RankedRow> rows;
+    size_t size() const { return rows.size(); }
+    uint32_t row(size_t i) const { return rows[i].row; }
+    uint32_t rank(size_t i) const { return rows[i].rank; }
+  };
+
+  struct Run : NumericRun {
+    RankedRows ranked; // Copied presence ranks, empty for dense or unresolved sparse input.
+
+    decltype(auto) withInput(auto&& use) const {
+      if (ranked.empty()) return NumericRun::withInput(use);
+      return use(RankedInput{ranked});
+    }
+  };
+
+  std::pmr::vector<Run> runs;
   explicit NumericState(std::pmr::memory_resource* memory) : runs(memory) {}
 };
 
@@ -164,6 +168,45 @@ bool RetrievalBatch::cachedNumericPoints(PostingsReader& reader, const DecodedFi
       number && field.docsWithField == field.numValues && field.numValues == reader.maxDoc() &&
       !field.docsBitmap() && !field.endValueRanks() && reader.core().isCached(number->index());
 }
+
+bool RetrievalBatch::readSparseNumericWhole(const SparseNumericInput& input,
+                                            const void* writer, NumericWriter write) try {
+  checkCancelled();
+  if (req.hasReadPinLimit()) return false;
+  ReadScopeAccess pins(req.readScope);
+  if (!readSparsePresenceWhole(pins, input)) return false;
+  checkCancelled();
+  if (input.ranks.empty()) return true;
+
+  auto& core = input.reader.core();
+  const auto& number = *input.field.numberColumn();
+  auto index = number.index();
+  auto indexPart = core.part(index, PartKind::COLUMN_INDEX);
+  auto indexRange = indexPart.whole();
+  if (!indexPart.directlyMapped() && !pins.owner(indexRange.file()).headroom()) return false;
+  auto probe = [&](const ReadRange& range) {
+    auto view = pins.tryPin(range);
+    if (view) {
+      auto typed = range;
+      Signal::emit("retrievalNumericView", &req, &typed);
+    }
+    return view;
+  };
+  auto values = probe(core.part(number.blocks(), PartKind::COLUMN).whole());
+  if (!values) return false;
+  auto directory = probe(indexRange);
+  if (!directory) return false;
+
+  NumericRun run{input.reader, input.field, input.rows, input.docs, {}};
+  auto table = run.descriptorRange();
+  auto ranks = NumericState::RankedInput{input.ranks};
+  run.visitBlocks(directory->first(table.extent().length()), ranks, [](auto...) { return true; });
+  NumColumn column(values->data(), directory->data(), input.field.numValues);
+  NumColumn::Bulk bulk(column);
+  checkCancelled();
+  for (auto [row, rank] : input.ranks) write(writer, row, bulk.valueAt(rank));
+  return true;
+} catch (...) { rethrowStorageReadError(); }
 
 RetrievalBatch::NumericSource RetrievalBatch::numericSource(PostingsReader& reader,
     const DecodedFieldRecord& field, std::span<const uint32_t> rows, std::span<const segdoc> docs) try {
@@ -188,7 +231,8 @@ RetrievalBatch::NumericSource RetrievalBatch::numericSource(PostingsReader& read
   if (!directory) return {};
   NumericRun run{reader, field, rows, docs, {}};
   auto table = run.descriptorRange();
-  run.visitBlocks(directory->first(table.extent().length()), [](auto...) { return true; });
+  run.visitBlocks(directory->first(table.extent().length()), run,
+                  [](auto...) { return true; });
   return {.whole = std::array{*values, *directory}};
 } catch (...) { rethrowStorageReadError(); }
 
@@ -200,7 +244,7 @@ size_t RetrievalBatch::readNumericLocal(PostingsReader& reader, const DecodedFie
   auto table = tablePart.whole();
   auto walk = [&](ReadView descriptors, auto&& bind) {
     Signal::emit("retrievalNumericView", &req, &table);
-    return run.walk(descriptors, [&](const NumericRun::Values& item, const ReadPart& part) {
+    return run.walk(descriptors, [&](const NumericRun::Values<NumericRun>& item, const ReadPart& part) {
       checkCancelled();
       ReadView values;
       auto bytes = item.range.extent().length();
@@ -222,7 +266,7 @@ size_t RetrievalBatch::readNumericLocal(PostingsReader& reader, const DecodedFie
     ReadScopeAccess pins(scope);
     auto view = pins.tryPin(table);
     if (!view) return 0;
-    return walk(*view, [&](const NumericRun::Values& item, const ReadPart& part, uint64_t bytes) {
+    return walk(*view, [&](const NumericRun::Values<NumericRun>& item, const ReadPart& part, uint64_t bytes) {
       return bind(pins, item, part, bytes);
     });
   };
@@ -230,17 +274,17 @@ size_t RetrievalBatch::readNumericLocal(PostingsReader& reader, const DecodedFie
   ReadScopeAccess pins(req.readScope);
   ReadScopeAccess::ItemRead itemRead(pins, table.file(), 2);
   if (!itemRead) {
-    return withOrdinaryTable([](ReadScopeAccess& ordinary, const NumericRun::Values& item, const ReadPart&, uint64_t) {
+    return withOrdinaryTable([](ReadScopeAccess& ordinary, const NumericRun::Values<NumericRun>& item, const ReadPart&, uint64_t) {
       auto view = ordinary.tryPin(item.range);
       return view ? view->data() : nullptr;
     });
   }
 
-  auto bindValue = [&](const NumericRun::Values& item, const ReadPart& part, uint64_t bytes) {
+  auto bindValue = [&](const NumericRun::Values<NumericRun>& item, const ReadPart& part, uint64_t bytes) {
     return itemRead.tryBindScratch(part, item.block.payloadOffset() + item.window.offset, bytes);
   };
   if (!ReadScopeAccess::ItemRead::fitsSlot(table)) {
-    return withOrdinaryTable([&](ReadScopeAccess&, const NumericRun::Values& item, const ReadPart& part, uint64_t bytes) {
+    return withOrdinaryTable([&](ReadScopeAccess&, const NumericRun::Values<NumericRun>& item, const ReadPart& part, uint64_t bytes) {
       return bindValue(item, part, bytes);
     });
   }
@@ -249,12 +293,13 @@ size_t RetrievalBatch::readNumericLocal(PostingsReader& reader, const DecodedFie
   return data ? walk(ReadView(data, bytes), bindValue) : 0;
 }
 
-void RetrievalBatch::deferNumeric(PostingsReader& reader, const DecodedFieldRecord& field,
-                                  std::span<const uint32_t> rows, std::span<const segdoc> docs, NumericOutput output) {
+void RetrievalBatch::enqueueNumeric(PostingsReader& reader, const DecodedFieldRecord& field,
+                                  std::span<const uint32_t> rows, std::span<const segdoc> docs,
+                                  NumericOutput output, RankedRows&& ranked) {
   if (rows.empty()) return;
   std::lock_guard lock(mutex);
   if (!numeric) numeric.reset(new NumericState(&scratch));
-  numeric->runs.push_back({reader, field, rows, docs, std::move(output)});
+  numeric->runs.push_back({{reader, field, rows, docs, std::move(output)}, std::move(ranked)});
 }
 
 void RetrievalBatch::resolveNumeric() {
@@ -263,13 +308,14 @@ void RetrievalBatch::resolveNumeric() {
   auto scatter = [](const NumericOutput& output, uint32_t row, int64_t value) {
     output.write(output.state.get(), row, value);
   };
-  using Values = NumericRun::Values;
+  using Run = NumericState::Run;
+  using Values = NumericRun::Values<Run>;
 
-  auto resolve = [&](std::span<const NumericRun> group, ReadScope& scope) -> std::exception_ptr {
+  auto resolve = [&](std::span<const Run> group, ReadScope& scope) -> std::exception_ptr {
     checkCancelled();
     ReadScopeAccess pins(scope);
     Frontier descriptors(scope, scratch);
-    std::pmr::vector<NumericRead> inputs(&scratch);
+    std::pmr::vector<Frontier::Probe> inputs(&scratch);
     inputs.reserve(group.size());
     for (const auto& run : group) inputs.emplace_back(pins, descriptors, run.descriptorRange(), !limited);
     if (auto refusal = settle(descriptors, nullptr, limited)) return refusal;
@@ -287,7 +333,7 @@ void RetrievalBatch::resolveNumeric() {
     auto readValues = [&](std::span<const Values> batch, auto&& write) -> std::exception_ptr {
       checkCancelled();
       Frontier values(scope, scratch);
-      std::pmr::vector<NumericRead> reads(&scratch);
+      std::pmr::vector<Frontier::Probe> reads(&scratch);
       for (const auto& item : batch) {
         if (item.range.extent().length()) reads.emplace_back(pins, values, item.range, !limited);
       }
@@ -343,12 +389,28 @@ void RetrievalBatch::resolveNumeric() {
   };
 
   auto runs = std::span(state->runs);
+  std::pmr::vector<Run> selected(&scratch);
+  auto needsPresence = [](const Run& run) { return run.field.docsBitmap() && run.ranked.empty(); };
+  if (std::ranges::any_of(runs, needsPresence)) {
+    std::pmr::vector<SparseNumericInput> inputs(&scratch);
+    inputs.reserve(runs.size());
+    for (auto& run : runs) {
+      if (needsPresence(run)) inputs.push_back({run.reader, run.field, run.rows, run.docs, run.ranked});
+    }
+    resolveSparsePresence(inputs);
+    selected.reserve(runs.size());
+    for (auto& run : runs) {
+      if (!needsPresence(run)) selected.push_back(std::move(run));
+    }
+    runs = selected;
+  }
+  if (runs.empty()) return;
   if (!limited) {
     auto scope = req.makeReadScope();
     resolve(runs, scope);
     return;
   }
-  auto resolveRuns = [&](this auto&& retry, std::span<const NumericRun> group) -> void {
+  auto resolveRuns = [&](this auto&& retry, std::span<const Run> group) -> void {
     auto refusal = resolve(group, req.readScope);
     if (!refusal) return;
     checkCancelled();

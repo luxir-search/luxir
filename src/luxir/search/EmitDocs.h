@@ -554,6 +554,10 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
           }
           return;
         }
+        if (RetrievalBatch::cachedSparseNumericPoints(postingsReader, *info)) {
+          retrieval->loadSparseNumericPoints(postingsReader, *info, idxSpan, segDocs, std::move(write));
+          return;
+        }
       }
       IntColReader::getSingleValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
     } else {

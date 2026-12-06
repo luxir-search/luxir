@@ -4353,6 +4353,333 @@ TEST_P(RetrievalBatchTest, DenseNumericPointOutput) {
   }
 }
 
+TEST_P(RetrievalBatchTest, SparseNumericProjection) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(4);
+  for (int seg = 0; seg < 2; ++seg) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 24; ++i) {
+      auto doc = flatdoc("id", std::format("{}-{}", seg, i), "order_i", (int64_t)(i % 5));
+      if (i % 2 == 0) doc.emplace_back("sparse_i", (int64_t)(i == 0 ? 0 : seg * 100 - i));
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  for (bool headroom : {false, true}) {
+    auto counts = cache(headroom);
+    MixedDirectory directory(source, counts, std::string(direct->segments()[0].segmentCore().segmentName()));
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS}) {
+      auto query = [&](const auto& reader) {
+        auto req = localReq(helper.getSearchEngine());
+        req->reader = reader;
+        auto& top = req->topDocs().allQuery().fields({"id", "sparse_i"}).limit(48).documentFormat(format);
+        qb::sort(top, "order_i", qb::DESC);
+        req->execute(-1);
+        return req;
+      };
+      auto expected = query(direct);
+      auto actual = query(cached);
+      ASSERT_OK(expected);
+      ASSERT_OK(actual);
+      auto output = actual->getAllDocs();
+      EXPECT_EQ(rows(expected->getAllDocs()), rows(output));
+      int zero = 0, missing = 0;
+      for (const auto& doc : output) {
+        if (auto* value = find(doc, "sparse_i")) zero += *value == FieldVal((int64_t)0);
+        else ++missing;
+      }
+      EXPECT_EQ(2, zero);
+      EXPECT_EQ(24, missing);
+    }
+  }
+}
+
+TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
+  CollectionHelper helper;
+  auto dir = std::make_shared<RAMDir>();
+  constexpr int bucketSize = screaming::BitSet::BUCKET_SIZE;
+  constexpr int container = screaming::BitSet::DENSE_CONTAINER_SIZE;
+  constexpr int cardinality = 8192;
+  int stride = (int)(2 * CHUNK / container) + 1;
+  int buckets = 4 * stride + 2;
+  int docs = buckets * bucketSize;
+  PostingsWriter writer(*dir, 1, 1, docs);
+  auto pad = [&] {
+    auto out = writer.getOutputStream();
+    out->writeBytes(std::string(2 * CHUNK, 'x'));
+    writer.finishStream(std::move(out));
+  };
+  pad();
+  // Cap staging for the value stream to force it through a real spill file.
+  writer.setOutputAccounting([](int64_t delta, bool staging) { return !staging || delta <= 0; });
+  auto& field = writer.addField(SpaceOrdinal::ROOT, "sparse_i");
+  field.header.type = FieldType::INT;
+  field.header.flags = FieldType::COLUMN_STORED;
+  auto out = writer.getOutputStream();
+  IntColWriter numbers(*out, field.header, false);
+  auto number = [](int rank) { return (int64_t)SplitMix64((uint64_t)rank)(); };
+  for (int i = 0; i < buckets * cardinality; ++i) numbers.addInt64(number(i));
+  auto written = numbers.finish(writer, std::move(out));
+  writer.setOutputAccounting({});
+  MemPool pool;
+  auto presence = PresenceWriter::write(pool, writer, SpaceOrdinal::ROOT, buckets * cardinality, [&](auto doc) {
+    for (int bucket = 0; bucket < buckets; ++bucket) {
+      for (int i = 0; i < cardinality; ++i) doc(bucket * bucketSize + i * 2);
+    }
+  });
+  field.setColumn(WrittenColumn{written.column, written.numValues, presence, {}, {}, written.bounds});
+  pad();
+  writeUnversionedRuns(writer);
+  std::vector<FileDescriptor> files;
+  ASSERT_TRUE(writer.finish(nullptr, &files));
+  auto source = SegmentCore::source(1, 1, writer.catalogRange(), docs, files);
+  enum class Case { COLD, LATE_HOLE, EMPTY, CANCEL, RECLAIM, FINITE, REFUSED };
+  for (auto scenario : {Case::COLD, Case::LATE_HOLE, Case::EMPTY, Case::CANCEL, Case::RECLAIM, Case::FINITE, Case::REFUSED}) {
+    SCOPED_TRACE((int)scenario);
+    auto counts = cache(scenario == Case::LATE_HOLE && GetParam());
+    StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+    auto core = SegmentCore::create(directory, 1, 1, source);
+    auto& postings = core->rootReader();
+    const auto& info = *postings.fieldInfo("sparse_i");
+    auto bitmap = info.docsBitmap();
+    ASSERT_NE(bitmap.location.filenum(), info.numberColumn()->index().location.filenum());
+    auto bitmapPart = core->part(bitmap, PartKind::DOCS_BITMAP);
+    if (scenario == Case::LATE_HOLE) {
+      TestReadScope warm;
+      auto length = buckets * sizeof(screaming::BitSet::BucketDescriptor) + sizeof(uint16_t);
+      currentReadScope->pin(bitmapPart.subrange(bitmap.bytes - length, length));
+      currentReadScope->pin(core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole());
+    }
+    auto req = localReq(helper.getSearchEngine());
+    req->waitCancellation = std::stop_source();
+    if (scenario == Case::FINITE) req->setReadPinLimit(2 * CHUNK);
+    if (scenario == Case::REFUSED) req->setReadPinLimit(1);
+    int firstDoc = stride * bucketSize;
+    std::array hits = {segdoc(0, firstDoc + (scenario == Case::EMPTY)), segdoc(0, firstDoc + 1),
+                       segdoc(0, firstDoc), segdoc(0, 3 * stride * bucketSize), segdoc(0, 2 * stride * bucketSize)};
+    std::array<RowIndex, 5> rows{2, 0, 1, 4, 3};
+    std::span<const RowIndex> selected(rows);
+    if (scenario == Case::EMPTY) selected = selected.subspan(1, 2);
+    if (scenario == Case::LATE_HOLE) selected = selected.first(3);
+    std::array<int, 5> writes{};
+    unsigned waves = 0;
+    uint64_t bitmapDemand = 0;
+    unsigned numberDemand = 0;
+    counts->observeRounds([&](auto reads) {
+      ++waves;
+      for (const auto& read : reads) {
+        if (read.kind == PartKind::DOCS_BITMAP) bitmapDemand += read.extent.length();
+        if (read.kind == PartKind::COLUMN || read.kind == PartKind::COLUMN_INDEX) ++numberDemand;
+      }
+    });
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+      if ((scenario == Case::RECLAIM && waves == 2) || (scenario == Case::LATE_HOLE && waves == 0)) {
+        EXPECT_EQ(0u, req->readPinnedBytes());
+      }
+      if (scenario == Case::RECLAIM && waves == 2) {
+        EXPECT_GT(counts->discardUnpinned(), 0u);
+        EXPECT_FALSE(req->readScope.tryPin(bitmapPart.subrange(bitmap.bytes - 2, 2)));
+      }
+      return nullptr;
+    });
+    Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
+      auto kind = static_cast<ReadRange*>(arg)->kind();
+      if (scenario == Case::EMPTY) {
+        EXPECT_EQ(PartKind::DOCS_BITMAP, kind);
+      }
+      if (scenario == Case::CANCEL && kind == PartKind::DOCS_BITMAP) {
+        req->waitCancellation.request_stop();
+      }
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] {
+      Signal::unlisten("retrievalReadWave");
+      Signal::unlisten("retrievalNumericView");
+    });
+    RetrievalBatch batch(*req);
+    batch.loadSparseNumericPoints(postings, info, selected, hits, [&](uint32_t row, int64_t value) {
+      EXPECT_EQ(number((hits[row].docId() / bucketSize) * cardinality), value);
+      ++writes[row];
+    });
+    if (scenario == Case::CANCEL) {
+      EXPECT_THROW(batch.resolve(), RequestError);
+      EXPECT_EQ(0u, numberDemand);
+    } else if (scenario == Case::REFUSED) {
+      try {
+        batch.resolve();
+        ADD_FAILURE() << "expected a pin-limit refusal";
+      } catch (const ResourceExhaustedError& error) {
+        EXPECT_EQ("request_pin_limit_exceeded", error.code);
+      }
+      EXPECT_EQ(0u, numberDemand);
+      EXPECT_EQ((std::array<int, 5>{}), writes);
+    } else {
+      batch.resolve();
+      if (scenario == Case::EMPTY) {
+        EXPECT_EQ(0u, numberDemand);
+        EXPECT_EQ(2u, waves);
+      } else if (scenario == Case::LATE_HOLE) {
+        EXPECT_EQ((std::array<int, 5>{1, 0, 1, 0, 0}), writes);
+        EXPECT_GT(bitmapDemand, 0u);
+        EXPECT_LE(bitmapDemand, sizeof(uint16_t) + sizeof(uint64_t));
+      } else {
+        EXPECT_EQ((std::array<int, 5>{1, 0, 1, 1, 1}), writes);
+        if (scenario == Case::COLD) {
+          EXPECT_EQ(4u, waves);
+        }
+        if (scenario == Case::FINITE) {
+          EXPECT_GT(waves, 4u);
+        }
+      }
+    }
+    EXPECT_EQ(0u, req->readPinnedBytes());
+  }
+
+  // The reference engine has no headroom owner.
+  if (!GetParam()) return;
+  enum class Warm { EMPTY, CANCEL_EMPTY, CANCEL_PRESENT, CANCEL_VALUES, NUMBER_HOLE };
+  for (auto scenario : {Warm::EMPTY, Warm::CANCEL_EMPTY, Warm::CANCEL_PRESENT, Warm::CANCEL_VALUES, Warm::NUMBER_HOLE}) {
+    SCOPED_TRACE((int)scenario);
+    auto bitmapCounts = cache(true);
+    auto numberCounts = cache(scenario != Warm::EMPTY && scenario != Warm::CANCEL_EMPTY);
+    auto numberFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), written.column.index().location.filenum());
+    auto numberDirectory = std::make_shared<StrictDirectory>(dir, numberCounts, StrictWholeFiles::DENY);
+    MixedDirectory directory(numberDirectory, bitmapCounts, numberFile);
+    auto core = SegmentCore::create(directory, 1, 1, source);
+    auto& postings = core->rootReader();
+    const auto& info = *postings.fieldInfo("sparse_i");
+    auto bitmap = core->part(info.docsBitmap(), PartKind::DOCS_BITMAP).whole();
+    auto payload = core->part(info.numberColumn()->blocks(), PartKind::COLUMN).whole();
+    auto index = core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole();
+    ASSERT_NE(&bitmap.file(), &index.file());
+    {
+      TestReadScope warm;
+      currentReadScope->pin(bitmap);
+      if (scenario == Warm::CANCEL_PRESENT || scenario == Warm::CANCEL_VALUES) {
+        currentReadScope->pin(payload);
+        currentReadScope->pin(index);
+      }
+    }
+
+    auto req = localReq(helper.getSearchEngine());
+    req->waitCancellation = std::stop_source();
+    bool missing = scenario == Warm::EMPTY || scenario == Warm::CANCEL_EMPTY;
+    bool cancelAtBitmap = scenario == Warm::CANCEL_EMPTY || scenario == Warm::CANCEL_PRESENT;
+    std::array hits = {segdoc(0, stride * bucketSize + missing)};
+    std::array<RowIndex, 1> selected = {0};
+    unsigned bitmapViews = 0, numberViews = 0, writes = 0;
+    Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
+      auto kind = static_cast<ReadRange*>(arg)->kind();
+      if (kind == PartKind::DOCS_BITMAP) ++bitmapViews;
+      else ++numberViews;
+      if ((cancelAtBitmap && kind == PartKind::DOCS_BITMAP) ||
+          (scenario == Warm::CANCEL_VALUES && kind == PartKind::COLUMN_INDEX)) {
+        req->waitCancellation.request_stop();
+      }
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("retrievalNumericView"); });
+    auto before = numberCounts->readCounts().ledgers;
+    auto load = [&](RetrievalBatch& batch) {
+      batch.loadSparseNumericPoints(postings, info, selected, hits, [&](uint32_t row, int64_t value) {
+        EXPECT_EQ(0u, row);
+        EXPECT_EQ(number(stride * cardinality), value);
+        ++writes;
+      });
+    };
+    RetrievalBatch batch(*req);
+    if (cancelAtBitmap || scenario == Warm::CANCEL_VALUES) {
+      try {
+        load(batch);
+        ADD_FAILURE() << "expected synchronous cancellation";
+      } catch (const RequestError& error) {
+        EXPECT_STREQ("request cancelled", error.what());
+      }
+    } else {
+      load(batch);
+      batch.resolve();
+    }
+    EXPECT_EQ(1u, bitmapViews);
+    EXPECT_EQ(scenario == Warm::NUMBER_HOLE ? 1u : 0u, writes);
+    if (missing || cancelAtBitmap) {
+      EXPECT_EQ(0u, numberViews);
+      EXPECT_EQ(before, numberCounts->readCounts().ledgers);
+    } else {
+      EXPECT_GT(numberViews, 0u);
+    }
+    EXPECT_EQ(0u, req->readPinnedBytes());
+  }
+}
+
+TEST_P(RetrievalBatchTest, SparseNumericCopiesOversizedIdArray) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  CollectionHelper helper;
+  auto dir = std::make_shared<RAMDir>();
+  constexpr int count = screaming::BitSet::BUCKET_SPARSE_MAX;
+  constexpr int docs = screaming::BitSet::BUCKET_SIZE;
+  PostingsWriter writer(*dir, 1, 1, docs);
+  auto& field = writer.addField(SpaceOrdinal::ROOT, "sparse_i");
+  field.header.type = FieldType::INT;
+  field.header.flags = FieldType::COLUMN_STORED;
+  auto out = writer.getOutputStream();
+  IntColWriter numbers(*out, field.header, false);
+  for (int i = 0; i < count; ++i) numbers.addInt64(i * 3);
+  auto written = numbers.finish(writer, std::move(out));
+  auto pad = writer.getOutputStream();
+  pad->writeBytes(std::string(CHUNK / 2, 'x'));
+  writer.finishStream(std::move(pad));
+  MemPool pool;
+  auto presence = PresenceWriter::write(pool, writer, SpaceOrdinal::ROOT, count, [&](auto add) {
+    for (int i = 0; i < count; ++i) add(i * 2);
+  });
+  field.setColumn(WrittenColumn{written.column, written.numValues, presence, {}, {}, written.bounds});
+  writeUnversionedRuns(writer);
+  std::vector<FileDescriptor> files;
+  ASSERT_TRUE(writer.finish(nullptr, &files));
+  auto counts = cache();
+  StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(directory, 1, 1, SegmentCore::source(1, 1, writer.catalogRange(), docs, files));
+  auto& postings = core->rootReader();
+  const auto& info = *postings.fieldInfo("sparse_i");
+  auto ids = core->part(info.docsBitmap(), PartKind::DOCS_BITMAP).subrange(0, count * sizeof(uint16_t));
+  ASSERT_EQ(2 * CHUNK, ids.extent().length());
+  auto start = ids.extent().offset();
+  auto last = start + ids.extent().protectedLength() - 1;
+  ASSERT_EQ(start / CHUNK + 2, last / CHUNK);
+
+  auto req = localReq(helper.getSearchEngine());
+  req->setReadPinLimit(2 * CHUNK);
+  std::array hits = {segdoc(0, 8190), segdoc(0, 1), segdoc(0, 0), segdoc(0, 4096), segdoc(0, 4096)};
+  std::array<RowIndex, 5> selected = {2, 1, 3, 4, 0};
+  std::array<int64_t, 5> values;
+  values.fill(-1);
+  unsigned fragments = 0;
+  Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
+    auto& range = *static_cast<ReadRange*>(arg);
+    if (range.kind() == PartKind::DOCS_BITMAP && range.extent().length() == CHUNK) {
+      EXPECT_EQ(start + fragments * CHUNK, range.extent().offset());
+      ++fragments;
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("retrievalNumericView"); });
+  RetrievalBatch batch(*req);
+  batch.loadSparseNumericPoints(postings, info, selected, hits, [&](uint32_t row, int64_t value) {
+    EXPECT_EQ(-1, values[row]);
+    values[row] = value;
+  });
+  batch.resolve();
+  EXPECT_EQ((std::array<int64_t, 5>{4095 * 3, -1, 0, 2048 * 3, 2048 * 3}), values);
+  EXPECT_EQ(2u, fragments);
+  EXPECT_EQ(2 * CHUNK, req->readPinnedPeak());
+  EXPECT_EQ(0u, req->readPinnedBytes());
+}
+
 INSTANTIATE_TEST_SUITE_P(Engines, RetrievalBatchTest, ::testing::Bool(),
     [](const auto& info) { return info.param ? "Production" : "Reference"; });
 

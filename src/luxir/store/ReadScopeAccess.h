@@ -126,6 +126,9 @@ public:
     void reset() noexcept { records.reset(); }
   };
 
+  // Check protected geometry without enrolling the file's cache owner.
+  static bool fitsOneChunk(const ReadRange& range) noexcept;
+
   static ReadExtent extent(InputFile& file, uint64_t offset, uint64_t bytes) {
     return ReadExtent(file.imageBytes, offset, bytes);
   }
