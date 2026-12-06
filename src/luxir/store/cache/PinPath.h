@@ -253,7 +253,7 @@ public:
     const Table* current = table.load(std::memory_order_relaxed);
     return current != &empty.head && ((uint64_t)current->used + promised + more) * 4 <= ((uint64_t)3 << current->bits);
   }
-  // The slot that holds the key, or the empty slot where it would go. Needs roomFor(1).
+  // The slot that holds the key, or the empty slot where it would go. Needs room or a promise for one entry.
   Slot* probe(uint64_t key) noexcept {
     Table* current = table.load(std::memory_order_relaxed);
     Slot* slots = current->slots();
@@ -540,8 +540,8 @@ inline void removeRecord(Node* node, uint32_t slot) noexcept {
 // the lock. Charges the account for what the record newly retains, then publishes it: in `slot`, the
 // index's place for the key, when that is empty. When the ledger already has a record for the same
 // start that ends earlier, that record grows in place and this one goes: one record per start,
-// however the asks arrived. Returns whether the record stays. A throw (the account's refusal, or
-// MetaFull from its cover set) removes the record.
+// however the asks arrived. Returns whether the record stays. On a throw the accounting rolls
+// back and the caller still owns the pending record.
 //
 // Growing the older record moves protection to another node, which a running pass may already have
 // read. It is safe here because the look at the chunk states is in this same critical section: a pass
@@ -561,7 +561,6 @@ inline bool commitRecord(PinLedger& ledger, PinFile& file, Node* node, uint32_t 
       }
     } catch (...) {
       if (added) group.cover.remove(file.id, range.first, range.last);
-      removeRecord(node, at);
       throw;
     }
   }
@@ -626,6 +625,7 @@ inline PinStep pinResident(PinLedger& ledger, PinFile& file, const ChunkRange& r
     try {
       kept = commitRecord(ledger, file, head, at, range, slot);
     } catch (...) {
+      removeRecord(head, at);
       if (promised) ledger.parentIndex->unpromise(1);
       group.mu.unlock();
       throw;

@@ -117,6 +117,18 @@ void Engine::demandDone(Demand& demand, std::exception_ptr error) noexcept {
   deferredTail = &demand;
 }
 
+template <class Lock>
+bool Engine::reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept {
+  if (!opts.evict || demand.attempted) return false;
+  demand.attempted = true;
+  lock.unlock();
+  auto attempt = reclaimFor(needed);
+  demand.observedPinned = attempt.restoredBytes;
+  demand.drainBlocked = attempt.drainBlocked;
+  lock.lock();
+  return true;
+}
+
 // Everything the slot waited for has completed. Exactly once per slot.
 void Engine::settle(Demand& demand) noexcept {
   Submission* owner = demand.owner;
@@ -127,26 +139,30 @@ void Engine::settle(Demand& demand) noexcept {
   std::exception_ptr error = demand.error;
   if (demand.node) {
     FileImpl& file = *demand.file;
-    SpinGuard lock(ledger.pin.group->mu);
-    // The record gives back the room it held in its ledger's index; what follows uses it or does not.
-    ledger.pin.index.unpromise(1);
-    bool kept = false;
+    std::unique_lock lock(ledger.pin.group->mu);
     ChunkRange range = {demand.first, demand.last, CoverIndex::key(file.pin.id, demand.first)};
-    // The index's place for the key: the room just given back guarantees there is one.
-    CoverIndex::Slot* slot = ledger.pin.index.probe(range.key);
-    if (error) {
-      removeRecord(demand.node, demand.rec);
-    } else if ((slot->key() == range.key && slot->last() >= range.last) ||
-               (ledger.pin.parentIndex && ledger.pin.parentIndex->covers(range.key, range.last))) {
-      removeRecord(demand.node, demand.rec);  // The ledger, or its parent, validated the same coverage meanwhile.
-    } else if (!file.pin.residentOrRescue(range.first, range.last)) {
-      removeRecord(demand.node, demand.rec);
-      error = std::make_exception_ptr(std::logic_error("cache: loaded coverage is not resident"));
-    } else {
+    // Keep the pending record and both promises through reclaim. The record protects the loaded
+    // bytes, and the index may have moved or gained coverage while the group lock was dropped.
+    while (!error) {
+      auto* slot = ledger.pin.index.probe(range.key);
+      if ((slot->key() == range.key && slot->last() >= range.last) ||
+          (ledger.pin.parentIndex && ledger.pin.parentIndex->covers(range.key, range.last))) break;
+      if (!file.pin.residentOrRescue(range.first, range.last)) {
+        error = std::make_exception_ptr(std::logic_error("cache: loaded coverage is not resident"));
+        break;
+      }
       try {
         // The same step that ends a pin of resident bytes: charge, then publish or fold.
-        kept = commitRecord(ledger.pin, file.pin, demand.node, demand.rec, range, slot);
+        bool kept = commitRecord(ledger.pin, file.pin, demand.node, demand.rec, range, slot);
+        ledger.pin.index.unpromise(1);
+        if (demand.promised) {
+          if (kept) ++ledger.pin.promises;
+          else ledger.pin.parentIndex->unpromise(1);
+        }
+        demand.node = nullptr;
+        break;
       } catch (const MetaFull& full) {
+        if (reclaimDemand(demand, full.bytes, lock)) continue;
         try {
           throwFull(full.bytes, demand.observedPinned, demand.attempted, demand.drainBlocked);
         } catch (...) {
@@ -156,10 +172,7 @@ void Engine::settle(Demand& demand) noexcept {
         error = std::current_exception();
       }
     }
-    if (demand.promised) {  // A kept record keeps its promise of room in the parent's index.
-      if (kept) ++ledger.pin.promises;
-      else ledger.pin.parentIndex->unpromise(1);
-    }
+    if (demand.node) dropPending(ledger, demand);
   }
   if (!error && demand.length && ledger.unrecorded &&
       !demand.file->pin.rangeResident(demand.first, demand.last)) {
@@ -180,6 +193,16 @@ void Engine::settle(Demand& demand) noexcept {
 // Throws to fail a required ask; whatever was claimed before still loads.
 void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
                      Demand* demand, const std::shared_ptr<FileState>& handle) {
+  auto attachDemand = [&](Fetch& fetch) {
+    try {
+      attach(budget, fetch, *demand);
+      return true;
+    } catch (const MetaFull& full) {
+      // A retry must find the fetch again. Even an external fetch can complete while unlocked.
+      if (reclaimDemand(*demand, full.bytes, lock)) return false;
+      throwFull(full.bytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
+    }
+  };
   uint64_t* states = file.pin.states;
   for (uint64_t at = first; at <= last;) {
     uint32_t c = (uint32_t)at;
@@ -210,7 +233,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     if (seen == LOADING) {
       Fetch* fetch = file.fetchAt(c);
       if (demand) {
-        attach(budget, *fetch, *demand);
+        if (!attachDemand(*fetch)) continue;
         if (fetch != plan.tail) counters.joins.fetch_add(1, std::memory_order_relaxed);
       }
       at = (uint64_t)fetch->first + fetch->count;
@@ -270,16 +293,8 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         counters.advisoryDropped.fetch_add(1, std::memory_order_relaxed);
         return;
       }
-      if (opts.evict && !demand->attempted) {
-        // The one bounded attempt, sized to what the ask still lacks. No waiting for capacity after it.
-        demand->attempted = true;
-        lock.unlock();
-        auto attempt = reclaimFor(file.pin.chargeFor(c, last + 1) + kFetchBytes);
-        demand->observedPinned = attempt.restoredBytes;
-        demand->drainBlocked = attempt.drainBlocked;
-        lock.lock();
-        continue;  // The states may have changed: look at this chunk again.
-      }
+      // Size the one attempt to what the ask still lacks. Look at this chunk again on retry.
+      if (reclaimDemand(*demand, file.pin.chargeFor(c, last + 1) + kFetchBytes, lock)) continue;
       throwFull(need + kFetchBytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
     }
     if (!extend) {
@@ -333,7 +348,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     fetch->asked += claimed > c ? claimed - c : 0;
     loadingBytes.fetch_add(claimedBytes);
     if (gapBytes) counters.gapBytes.fetch_add(gapBytes, std::memory_order_relaxed);
-    if (demand && claimed > c) attach(budget, *fetch, *demand);
+    if (demand && claimed > c && !attachDemand(*fetch)) continue;
     at = std::max<uint64_t>(claimed, at);
   }
 }
@@ -452,15 +467,6 @@ void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required
         const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
         try {
           planAsk(file, lock, plan, ask.first, ask.last, demand, handle);
-        } catch (const MetaFull& full) {
-          // Bookkeeping for the ask could not be reserved under the lock.
-          if (demand) {
-            try {
-              throwFull(full.bytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
-            } catch (...) {
-              failDemand(*demand, std::current_exception());
-            }
-          }
         } catch (...) {
           if (demand) failDemand(*demand, std::current_exception());
         }
