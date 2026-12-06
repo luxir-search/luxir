@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <format>
 #include <map>
+#include <random>
 #include <set>
 
 namespace luxir::test {
@@ -210,6 +211,50 @@ TEST_F(IndexOptionsTest, storedPhraseSlopMatchesIndexedPositionsAcrossValues) {
     EXPECT_EQ(expected, ids("pos", slop));
     EXPECT_EQ(expected, ids("frq", slop));
   }
+}
+
+// Indexed positions and stored verification feed the same matchers from
+// different position sources, so random phrases (repeated terms, stop-word
+// holes, several values) must select the same documents.
+TEST_F(IndexOptionsTest, storedPhraseMatchesIndexedPositionsOnRandomPhrases) {
+  put(R"({"templates":{"_tokens":{"type":"text","multi":true,
+    "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf",{"name":"stop","params":{"words":["the"]}}]}}},
+    "fields":{"pos":{"parent":"_tokens"},"frq":{"parent":"_tokens","index_options":"freqs","stored_phrases":true}}})");
+  std::mt19937 rng(20);
+  const std::array<std::string_view, 4> words{"a", "b", "c", "the"};
+  auto text = [&](int maxWords) {
+    std::string out;
+    for (int n = 1 + (int)(rng() % maxWords); n > 0; --n) out += std::string(words[rng() % words.size()]) + " ";
+    return out;
+  };
+  std::vector<Doc> docs;
+  for (int i = 0; i < 200; ++i) {
+    std::vector<std::string> values;
+    for (int n = 1 + (int)(rng() % 3); n > 0; --n) values.push_back(text(8));
+    docs.push_back(flatdoc("id", std::to_string(i), "pos", values, "frq", values));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto ids = [&](std::string_view field, const std::string& phrase, int slop) {
+    // An unlimited request streams its ranks in batches; read all of them.
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").exprQuery(std::format(R"({}:"{}"~{})", field, phrase, slop))
+        .fields({"id"}).limit(-1);
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::set<std::string> result;
+    if (req->ok()) for (const auto& doc : req->getAllDocs()) result.insert(std::get<std::string>(*find(doc, "id")));
+    return result;
+  };
+  const std::array slops{0, 0, 1, 2, 3, 5, 100, 101, 250};
+  size_t hits = 0;
+  for (int i = 0; i < 300; ++i) {
+    std::string phrase = text(4);
+    int slop = slops[rng() % slops.size()];
+    auto indexed = ids("pos", phrase, slop);
+    hits += indexed.size();
+    EXPECT_EQ(indexed, ids("frq", phrase, slop)) << '"' << phrase << "\"~" << slop;
+  }
+  EXPECT_GT(hits, 0u);
 }
 
 TEST_F(IndexOptionsTest, storedPhraseRejectsValueTheIndexerWouldReject) {
