@@ -557,6 +557,22 @@ TEST_F(IntColTest, CheckedMonotonicEndpointWindows) {
   EXPECT_THROW(gap.observe(ends.size() - 1, ends.back() - 1), SegmentCorruptError);
 }
 
+TEST_F(IntColTest, NumericPointWindowAboveUint32Ranks) {
+  uint64_t rank = (1ULL << 32) + 3 * NumColumnFormat::BLOCK_SIZE + 1;
+  auto base = NumericPointBlock::blockBase(rank);
+  ASSERT_EQ(rank - 1, base);
+  NumBlockInfo info;
+  info.setPayload(0, NumBlockInfo::RAW_BITS);
+  std::array<int64_t, 3> values = {-7, 42, 17};
+  NumericPointBlock block(info, values.size(), sizeof(values), {});
+  auto window = block.window((uint32_t)(rank - base), (uint32_t)(rank - base + 2));
+  auto bytes = ReadView((const char*)values.data(), sizeof(values)).subspan(window.offset, window.bytes);
+  block.decode(bytes, window, [&](auto read) {
+    EXPECT_EQ(42, read((uint32_t)(rank - base)));
+    EXPECT_EQ(17, read((uint32_t)(rank + 1 - base)));
+  });
+}
+
 TEST_F(IntColTest, NumericPointWindowGuard) {
 #if defined(__unix__) || defined(__APPLE__)
   auto page = (size_t)sysconf(_SC_PAGESIZE);

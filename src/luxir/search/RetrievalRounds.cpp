@@ -837,7 +837,10 @@ std::exception_ptr RetrievalBatch::settle(Frontier& reads, Frontier* persistent,
     reads.submit();
     if (persistent) persistent->submit();
     auto refusal = reads.wait(retryPinLimit);
-    if (persistent) persistent->wait(false);
+    if (persistent) {
+      auto otherRefusal = persistent->wait(retryPinLimit);
+      if (!refusal) refusal = otherRefusal;
+    }
     checkCancelled();
     return refusal;
   }

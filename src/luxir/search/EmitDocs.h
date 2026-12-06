@@ -473,6 +473,34 @@ struct ColumnDecode {
   auto operator()(int64_t raw) const { return Emit::decode(raw); }
 };
 
+template<class Emit, class Decode>
+struct NumericArrayOutput {
+  using Element = typename Emit::value_type;
+  std::span<Element> scalar; // Holds array variants for generic value output.
+  std::span<typename Emit::arr_type> arrays;
+  std::pmr::memory_resource& memory;
+  Decode decode;
+
+  typename Emit::arr_type& target(size_t row) const {
+    if constexpr (std::is_same_v<Element, api::Val>) return std::get<api::ArrVal>(scalar[row].kind);
+    else return arrays[row];
+  }
+
+  Element* allocate(size_t count) const {
+    std::span<const Element> unpublished;
+    return build::allocArray(unpublished, count, memory);
+  }
+
+  void write(Element* values, size_t offset, int64_t raw) const {
+    if constexpr (std::is_same_v<Element, api::Val>) values[offset].kind = decode(raw);
+    else values[offset] = decode(raw);
+  }
+
+  void publish(size_t row, const Element* values, size_t count) const {
+    target(row).v = std::span(values, count);
+  }
+};
+
 // The caller finishes the batch and waits before releasing loader resources.
 template <typename Emit, typename Decode = ColumnDecode<Emit>>
 inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos, FieldType& fieldType,
@@ -561,6 +589,13 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
       }
       IntColReader::getSingleValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
     } else {
+      if constexpr (Cached) {
+        if (RetrievalBatch::cachedNumericArrays(postingsReader, *info)) {
+          retrieval->loadNumericArrays(postingsReader, *info, idxSpan, segDocs,
+                                       NumericArrayOutput<Emit, Decode>{starget, mtarget, mr, decode});
+          return;
+        }
+      }
       auto valHandler = [&](size_t idx, int32_t doc, int64_t val, int64_t valIdx, int64_t numValues) {
         assert(segDocs[idxSpan[idx]].docId() == doc);
         typename Emit::arr_type& target = [&]() -> typename Emit::arr_type& {

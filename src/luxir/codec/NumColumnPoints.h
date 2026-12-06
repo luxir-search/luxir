@@ -33,6 +33,10 @@ public:
 
   uint64_t payloadOffset() const { return info.payloadOffset(); }
 
+  static uint64_t blockBase(uint64_t rank) {
+    return rank - rank % NumColumnFormat::BLOCK_SIZE;
+  }
+
   // The exclusive end and next sorted rank belong to the same validated block.
   bool touches(uint32_t end, uint32_t next) const {
     assert(end <= count && next < count);
@@ -48,6 +52,11 @@ public:
   }
 
   void decode(ReadView bytes, const LinearPack::Window& window, auto&& ranks) const {
+    decode(info, bytes, window, ranks);
+  }
+
+  // The planner has already checked the descriptor and built the window.
+  static void decode(const NumBlockInfo& info, ReadView bytes, const LinearPack::Window& window, auto&& ranks) {
     if (info.forPacked()) {
       auto packed = window.bind(bytes);
       ranks([&](uint32_t rank) { return NumColumn::reconstruct(info, rank, packed.select64(rank)); });

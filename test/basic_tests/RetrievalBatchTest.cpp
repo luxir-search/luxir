@@ -9,6 +9,7 @@
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/IntColReader.h"
+#include "luxir/reader/MonotonicPoints.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/search/EmitDocs.h"
@@ -4351,6 +4352,311 @@ TEST_P(RetrievalBatchTest, DenseNumericPointOutput) {
       }
     }
   }
+}
+
+TEST_P(RetrievalBatchTest, NumericArrayProjection) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  for (auto name : {"ordered", "sorted"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::INT;
+    field.column = true;
+    field.multi = name == std::string_view("ordered") ? api::FieldDef::MultiMode::ARRAY : api::FieldDef::MultiMode::SET;
+  }
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(5);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "ordered", vec_i(9, 0, 9), "sorted", vec_i(9, 0, 9)),
+                               flatdoc("id", "b"),
+                               flatdoc("id", "c", "ordered", vec_i(4, 0, -2), "sorted", vec_i(4, 0, -2))},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "d", "ordered", vec_i(0), "sorted", vec_i(3))},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "e")}, UpdateMessage::COMMIT).success);
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ(3u, direct->segments().size());
+  auto& first = direct->segments()[0].postingsReader();
+  ASSERT_TRUE(first.fieldInfo("ordered")->endValueRanks());
+  ASSERT_TRUE(first.fieldInfo("ordered")->docsBitmap());
+  ASSERT_FALSE(direct->segments()[1].postingsReader().fieldInfo("ordered")->endValueRanks());
+  auto query = [&](const auto& index, api::DocFormat format) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    auto& op = req->topDocs().allQuery().fields({"ordered", "sorted"}).limit(5).documentFormat(format);
+    qb::sort(op, "id", qb::DESC);
+    req->execute(-2);
+    return req;
+  };
+  for (bool headroom : {false, true}) {
+    auto counts = cache(headroom);
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS}) {
+      auto expected = query(direct, format);
+      auto actual = query(cached, format);
+      ASSERT_OK(expected);
+      ASSERT_OK(actual);
+      EXPECT_EQ(rows(expected->getAllDocs()), rows(actual->getAllDocs()));
+      auto before = counts->sourceReads();
+      auto warm = query(cached, format);
+      ASSERT_OK(warm);
+      EXPECT_EQ(rows(expected->getAllDocs()), rows(warm->getAllDocs()));
+      EXPECT_EQ(before, counts->sourceReads());
+    }
+  }
+}
+
+TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
+  CollectionHelper helper;
+  auto dir = std::make_shared<RAMDir>();
+  PostingsWriter writer(*dir, 1, 1, 4);
+  auto padding = writer.getOutputStream();
+  padding->writeBytes(std::string(2 * CHUNK, 'x'));
+  writer.finishStream(std::move(padding));
+  auto& field = writer.addField(SpaceOrdinal::ROOT, "array_i");
+  field.header.type = FieldType::INT;
+  field.header.flags = FieldType::COLUMN_STORED | FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY;
+  writer.setOutputAccounting([](int64_t delta, bool staging) { return !staging || delta <= 0; });
+  auto output = writer.getOutputStream();
+  IntColWriter numbers(*output, field.header, false);
+  auto prefix = (size_t)std::max<uint64_t>(CHUNK / sizeof(int64_t), NumColumnFormat::BLOCK_SIZE) - 128;
+  auto longRow = (size_t)(5 * CHUNK / sizeof(int64_t) + 17'000);
+  std::vector<int64_t> values(prefix + 1024 + longRow);
+  SplitMix64 rng(82);
+  for (auto& value : values) {
+    value = (int64_t)rng();
+    numbers.addInt64(value);
+  }
+  auto written = numbers.finish(writer, std::move(output));
+  ASSERT_EQ(values.size() * sizeof(int64_t), written.column.blocksBytes);
+  ASSERT_NE(prefix / NumColumnFormat::BLOCK_SIZE, (prefix + 1023) / NumColumnFormat::BLOCK_SIZE);
+  auto start = written.column.location.offset() + prefix * sizeof(int64_t);
+  ASSERT_NE(start / CHUNK, (start + 1023 * sizeof(int64_t)) / CHUNK);
+  writer.setOutputAccounting({});
+  MemPool pool;
+  auto present = PresenceWriter::write(pool, writer, SpaceOrdinal::ROOT, 3, [&](auto add) {
+    add(0);
+    add(2);
+    add(3);
+  });
+  auto beforeEnds = writer.getOutputStream();
+  beforeEnds->writeBytes(std::string(2 * CHUNK, 'p'));
+  writer.finishStream(std::move(beforeEnds));
+  auto endpoints = writer.getOutputStream();
+  MonoWriter ends(pool, *endpoints);
+  for (auto count : {prefix, prefix + 1024, values.size()}) ends.addInt64((int64_t)count);
+  auto sidecar = ends.finish(writer, std::move(endpoints));
+  auto afterEnds = writer.getOutputStream();
+  afterEnds->writeBytes(std::string(2 * CHUNK, 'p'));
+  writer.finishStream(std::move(afterEnds));
+  field.setColumn(WrittenColumn{written.column, written.numValues, present, sidecar, {}, written.bounds});
+  writeUnversionedRuns(writer);
+  std::vector<FileDescriptor> files;
+  ASSERT_TRUE(writer.finish(nullptr, &files));
+  auto segment = SegmentCore::source(1, 1, writer.catalogRange(), 4, files);
+
+  enum class Scenario { COLD, FINITE, CANCEL, EMPTY, LATE_HOLE };
+  for (auto scenario : {Scenario::COLD, Scenario::FINITE, Scenario::CANCEL, Scenario::EMPTY, Scenario::LATE_HOLE}) {
+    SCOPED_TRACE((int)scenario);
+    auto counts = cache(scenario == Scenario::LATE_HOLE && GetParam());
+    StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+    auto core = SegmentCore::create(directory, 1, 1, segment);
+    auto& postings = core->rootReader();
+    const auto& info = *postings.fieldInfo("array_i");
+    ASSERT_NE(info.docsBitmap().location.filenum(), info.numberColumn()->location.filenum());
+    if (scenario == Scenario::LATE_HOLE) {
+      TestReadScope warm;
+      core->slice(info.docsBitmap(), PartKind::DOCS_BITMAP);
+      core->slice(info.endValueRanks(), PartKind::COLUMN_INDEX);
+      core->slice(info.numberColumn()->index(), PartKind::COLUMN_INDEX);
+      auto payload = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
+      // The selected row starts in a warm block and continues into a hole.
+      currentReadScope->pin(payload.subrange(prefix * sizeof(int64_t), 128 * sizeof(int64_t)));
+    }
+    auto req = localReq(helper.getSearchEngine());
+    req->waitCancellation = std::stop_source();
+    if (scenario == Scenario::FINITE) req->setReadPinLimit(2 * CHUNK);
+    std::array docs = {segdoc(0, 3), segdoc(0, 1), segdoc(0, 2), segdoc(0, 2)};
+    std::array<uint32_t, 4> order = {1, 3, 2, 0};
+    std::array<std::span<const int64_t>, 4> actual;
+    std::pmr::monotonic_buffer_resource memory;
+    size_t allocations = 0;
+    size_t writes = 0;
+    struct Output {
+      using Element = int64_t;
+      std::pmr::memory_resource& memory;
+      std::array<std::span<const int64_t>, 4>& actual;
+      size_t& allocations;
+      size_t& writes;
+      Element* allocate(size_t n) const {
+        ++allocations;
+        std::span<const int64_t> unpublished;
+        return api::build::allocArray(unpublished, n, memory);
+      }
+      void write(Element* data, size_t i, int64_t value) const {
+        ++writes;
+        data[i] = value;
+      }
+      void publish(uint32_t row, const int64_t* data, size_t n) const {
+        EXPECT_TRUE(actual[row].empty());
+        actual[row] = std::span(data, n);
+      }
+    };
+    size_t demands = 0;
+    size_t numericViews = 0;
+    bool checkedEndpointRelease = false;
+    auto endpointRange = core->part(info.endValueRanks(), PartKind::COLUMN_INDEX).whole();
+    ASSERT_NE(&endpointRange.file(), &core->part(info.numberColumn()->blocks(), PartKind::COLUMN).whole().file());
+    counts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) {
+        if (read.kind == PartKind::COLUMN || read.kind == PartKind::COLUMN_INDEX) ++demands;
+      }
+    });
+    Signal::listen("retrievalNumericView", [&](void*, void* data, void*) -> void* {
+      const auto& range = *(const ReadRange*)data;
+      if (range.kind() == PartKind::COLUMN || range.kind() == PartKind::COLUMN_INDEX) ++numericViews;
+      if (GetParam() && scenario == Scenario::COLD && !checkedEndpointRelease && range.kind() == PartKind::COLUMN) {
+        checkedEndpointRelease = true;
+        EXPECT_GT(counts->discardUnpinned(), 0u);
+        EXPECT_FALSE(ReadScopeAccess(req->readScope).tryPin(endpointRange));
+      }
+      if (scenario == Scenario::CANCEL && range.kind() == PartKind::COLUMN) req->waitCancellation.request_stop();
+      return nullptr;
+    });
+    auto clear = scope_guard([&] {
+      counts->observeRounds({});
+      Signal::unlisten("retrievalNumericView");
+    });
+    RetrievalBatch batch(*req);
+    auto rows = std::span(order);
+    batch.loadNumericArrays(postings, info, scenario == Scenario::EMPTY ? rows.first(1) : rows, docs,
+                            Output{memory, actual, allocations, writes});
+    if (scenario == Scenario::CANCEL) {
+      EXPECT_THROW(batch.resolve(), RequestError);
+      for (const auto& result : actual) { EXPECT_TRUE(result.empty()); }
+    } else {
+      batch.resolve();
+      if (scenario == Scenario::EMPTY) {
+        EXPECT_EQ(0u, demands);
+        EXPECT_EQ(0u, numericViews);
+        EXPECT_EQ(0u, allocations);
+      } else {
+        EXPECT_EQ(3u, allocations);
+        EXPECT_EQ(2 * 1024 + longRow, writes);
+        EXPECT_TRUE(actual[1].empty());
+        EXPECT_TRUE(std::ranges::equal(actual[0], std::span(values).last(longRow)));
+        for (size_t row : {2u, 3u}) {
+          EXPECT_TRUE(std::ranges::equal(actual[row], std::span(values).subspan(prefix, 1024)));
+        }
+        EXPECT_GT(demands, 0u);
+      }
+    }
+    if (GetParam() && scenario == Scenario::COLD) { EXPECT_TRUE(checkedEndpointRelease); }
+    EXPECT_EQ(0u, req->readPinnedBytes());
+    if (scenario == Scenario::FINITE) { EXPECT_LE(req->readPinnedPeak(), 2 * CHUNK); }
+  }
+}
+
+TEST_P(RetrievalBatchTest, NumericArrayWideRanksAndGroupedDescriptors) {
+  CollectionHelper helper;
+  auto dir = std::make_shared<RAMDir>();
+  constexpr uint32_t docsWithField = 1025;
+  constexpr uint64_t wide = 1ULL << 32;
+  constexpr uint64_t tail = 16 * 1024 + docsWithField;
+  constexpr uint64_t total = wide + tail;
+  constexpr uint64_t blockSize = NumColumnFormat::BLOCK_SIZE;
+  PostingsWriter writer(*dir, 1, 1, docsWithField);
+  auto& field = writer.addField(SpaceOrdinal::ROOT, "array_i");
+  field.header.type = FieldType::INT;
+  field.header.flags = FieldType::COLUMN_STORED | FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY;
+  auto out = writer.getOutputStream();
+  std::vector<int64_t> values(tail);
+  std::iota(values.begin(), values.end(), (int64_t)700);
+  out->writeBytes(std::string_view((const char*)values.data(), tail * sizeof(int64_t)));
+  auto tableBytes = NumColumnFormat::descriptorBytes(total);
+  out->writeBytes(std::string(tableBytes - NumColumnFormat::descriptorBytes(tail), '\0'));
+  for (uint64_t base = 0; base < tail; base += blockSize) {
+    NumBlockInfo info;
+    info.setPayload(base * sizeof(int64_t), NumBlockInfo::RAW_BITS);
+    out->writeBytes(std::string_view((const char*)&info, sizeof(info)));
+  }
+  // The catalog requires room for statistics. The checked projection reads descriptors only.
+  auto indexBytes = NumColumnFormat::LeafMeta::minimumIndexBytes(total);
+  const std::string zeroes(1 << 20, '\0');
+  for (uint64_t left = indexBytes - tableBytes; left;) {
+    auto bytes = std::min<uint64_t>(left, zeroes.size());
+    out->writeBytes(std::string_view(zeroes).substr(0, bytes));
+    left -= bytes;
+  }
+  auto column = writer.finishStream(std::move(out));
+  MemPool pool;
+  auto endOut = writer.getOutputStream();
+  MonoWriter ends(pool, *endOut);
+  ends.addInt64(wide);
+  for (uint32_t i = 1; i < docsWithField; ++i) ends.addInt64(wide + 16 * 1024 + i + 1);
+  auto sidecar = ends.finish(writer, std::move(endOut));
+  field.setColumn(WrittenColumn{field_parts::NumberColumn{column.location, tail * sizeof(int64_t), indexBytes},
+      (int64_t)total, WrittenPresence{(int32_t)docsWithField, {}}, sidecar, {},
+      field_parts::ScalarBounds{0, values.back()}});
+  writeUnversionedRuns(writer);
+  std::vector<FileDescriptor> files;
+  ASSERT_TRUE(writer.finish(nullptr, &files));
+  auto segment = SegmentCore::source(1, 1, writer.catalogRange(), docsWithField, files);
+  auto counts = cache();
+  StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(directory, 1, 1, segment);
+  auto& postings = core->rootReader();
+  const auto& info = *postings.fieldInfo("array_i");
+  auto req = localReq(helper.getSearchEngine());
+  req->setReadPinLimit(3 * CHUNK);
+  std::vector<segdoc> docs;
+  std::vector<uint32_t> rows;
+  for (uint32_t doc = 1; doc < docsWithField; doc += 2) {
+    rows.push_back((uint32_t)docs.size());
+    docs.emplace_back(0, doc);
+  }
+  std::vector<std::span<const int64_t>> actual(rows.size());
+  std::pmr::monotonic_buffer_resource memory;
+  struct Output {
+    using Element = int64_t;
+    std::pmr::memory_resource& memory;
+    std::span<std::span<const int64_t>> actual;
+    Element* allocate(size_t n) const {
+      std::span<const int64_t> unpublished;
+      return api::build::allocArray(unpublished, n, memory);
+    }
+    void write(Element* data, size_t offset, int64_t value) const { data[offset] = value; }
+    void publish(uint32_t row, const int64_t* data, size_t n) const { actual[row] = std::span(data, n); }
+  };
+  auto table = core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole().extent();
+  size_t descriptorRounds = 0;
+  size_t narrowDescriptors = 0;
+  counts->observeRounds([&](auto reads) {
+    bool narrow = false;
+    for (const auto& read : reads) {
+      if (read.kind == PartKind::COLUMN_INDEX && read.extent.offset() >= table.offset() &&
+          read.extent.offset() < table.end() && read.extent.length() == sizeof(NumBlockInfo)) {
+        ++narrowDescriptors;
+        narrow = true;
+      }
+    }
+    descriptorRounds += narrow;
+  });
+  auto clear = scope_guard([&] { counts->observeRounds({}); });
+  RetrievalBatch batch(*req);
+  batch.loadNumericArrays(postings, info, rows, docs, Output{memory, actual});
+  batch.resolve();
+  ASSERT_TRUE(std::ranges::equal(actual.front(), std::span(values).first(16 * 1024 + 2)));
+  for (size_t row = 1; row < rows.size(); ++row) {
+    ASSERT_EQ(1u, actual[row].size());
+    EXPECT_EQ(values[16 * 1024 + 2 * row + 1], actual[row].front());
+  }
+  EXPECT_GE(narrowDescriptors, 5u);
+  EXPECT_LT(descriptorRounds, 12u);
+  EXPECT_LT(descriptorRounds, narrowDescriptors);
+  EXPECT_EQ(0u, req->readPinnedBytes());
 }
 
 TEST_P(RetrievalBatchTest, SparseNumericProjection) {

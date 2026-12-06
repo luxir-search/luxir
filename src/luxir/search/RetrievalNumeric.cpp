@@ -177,7 +177,8 @@ struct RetrievalBatch::NumericState {
   };
 
   std::pmr::vector<Run> runs;
-  explicit NumericState(std::pmr::memory_resource* memory) : runs(memory) {}
+  std::pmr::vector<ArrayNumericInput> arrays;
+  explicit NumericState(std::pmr::memory_resource* memory) : runs(memory), arrays(memory) {}
 };
 
 void RetrievalBatch::DeleteNumeric::operator()(NumericState* state) const noexcept { delete state; }
@@ -369,6 +370,13 @@ void RetrievalBatch::enqueueNumeric(PostingsReader& reader, const DecodedFieldRe
   numeric->runs.push_back({{reader, field, rows, docs, std::move(output)}, std::move(ranked)});
 }
 
+void RetrievalBatch::enqueueArrayNumeric(PostingsReader& reader, const DecodedFieldRecord& field,
+    std::span<const uint32_t> rows, std::span<const segdoc> docs, ArrayOutput output) {
+  std::lock_guard lock(mutex);
+  if (!numeric) numeric.reset(new NumericState(&scratch));
+  numeric->arrays.push_back({reader, field, rows, docs, std::move(output), RankedRows(&scratch)});
+}
+
 void RetrievalBatch::resolveNumeric() {
   auto state = std::move(numeric);
   bool limited = req.hasReadPinLimit();
@@ -458,9 +466,13 @@ void RetrievalBatch::resolveNumeric() {
   auto runs = std::span(state->runs);
   std::pmr::vector<Run> selected(&scratch);
   auto needsPresence = [](const Run& run) { return run.field.docsBitmap() && !run.rows.empty(); };
-  if (std::ranges::any_of(runs, needsPresence)) {
+  auto& arrays = state->arrays;
+  if (!arrays.empty() || std::ranges::any_of(runs, needsPresence)) {
     std::pmr::vector<SparseNumericInput> inputs(&scratch);
-    inputs.reserve(runs.size());
+    inputs.reserve(runs.size() + arrays.size());
+    for (auto& run : arrays) {
+      if (run.field.docsBitmap()) inputs.push_back({run.reader, run.field, run.rows, run.docs, run.ranked});
+    }
     for (auto& run : runs) {
       if (needsPresence(run)) inputs.push_back({run.reader, run.field, run.rows, run.docs, run.ranked});
     }
@@ -471,6 +483,7 @@ void RetrievalBatch::resolveNumeric() {
     }
     runs = selected;
   }
+  resolveArrayNumeric(arrays);
   if (runs.empty()) return;
   if (!limited) {
     auto scope = req.makeReadScope();
