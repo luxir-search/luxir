@@ -15,6 +15,7 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 #include "FacetEmit.h"
 #include "FacetExecution.h"
+#include "FacetKeyWalk.h"
 #include "FacetOp.h"
 #include "SkinnyCounter.h"
 #include "luxir/search/SearchOverrides.h"
@@ -136,6 +137,10 @@ class StrFacetOp : public FieldFacetReq {
   // term_filter resolved over this facet's global ords; FieldFacetReq's
   // termFilter points here. Unset when no filter (or one that keeps all).
   std::optional<FacetOrdFilter> resolvedTermFilter;
+  // Where a key walk starts (FacetKeyWalk::page): the first term the filter
+  // keeps, ascending, or the term past the last one, descending. Unset starts
+  // at the dictionary's end.
+  std::optional<std::string> walkFrom;
 
 public:
   class MergeableStrData : public luxir::MergeableData {
@@ -367,8 +372,22 @@ public:
       if (termFilterSpec) {
         resolvedTermFilter = FacetOrdFilter::resolve(std::move(*termFilterSpec), lookup,
             ordMap ? ordMap->numOrds() : 0);
-        // With limit 0 there are no ordinary buckets for it to choose.
-        if (resolvedTermFilter && limit != 0) termFilter = &*resolvedTermFilter;
+        if (resolvedTermFilter && !resolvedTermFilter->ranges().empty()) {
+          // bindOrdinals runs before init() resolves the sort keys.
+          auto ranges = resolvedTermFilter->ranges();
+          bool descending = !fieldFacet.sort.empty() && fieldFacet.sort[0].expr == "_key"
+              && fieldFacet.sort[0].dir == luxir::api::SortSpec_::SortDir::DESC;
+          if (!descending) {
+            walkFrom = std::string(lookup.ordToStr(ranges.front().lo));
+          } else if (ranges.back().hi < ordMap->numOrds()) {
+            walkFrom = std::string(lookup.ordToStr(ranges.back().hi));
+          }
+        }
+        // With limit 0 there are no ordinary buckets for it to choose, but
+        // other_count still counts only the terms it keeps.
+        if (resolvedTermFilter && (limit != 0 || fieldFacet.other_count)) {
+          termFilter = &*resolvedTermFilter;
+        }
       }
     }
     termFilterSpec.reset();
@@ -430,13 +449,27 @@ public:
   // over a 10M-doc domain would otherwise allocate and fill tens of MB per
   // request to return one page.
   class OrdCountSink {
+    using Order = CountKeyBucketOrder<std::less<int64_t>>;
     const StrFacetOp& op;
-    FieldBucketFinalizer<int64_t, std::monostate,
-                         decltype(countFieldBucketOrder)> finalizer;
-    // Zero-count padding (mincount=0) is only needed while the counted ords do
-    // not fill the page, so only that many of them are remembered.
+    FieldBucketFinalizer<int64_t, std::monostate, Order> finalizer;
+    Order order;
+    // The default order, whose floor test below is spelled out.
+    bool countDescending;
+    // other_count: every ord is tested and summed, so none skips past the
+    // floor; total is the sum of the counts that passed term_filter.
+    bool countOther;
+    int64_t total = 0;
+    int64_t pageCount = 0;
+    // Zero-count padding (mincount=0). Under count descending it is only
+    // needed while the counted ords do not fill the page, so only that many of
+    // them are remembered; any other order can rank a zero count on the page,
+    // so it always pads and remembers every counted ord.
     size_t paddingTarget = 0;
-    std::vector<int64_t> countedOrds;
+    bool padAlways = false;
+    // Padding remembers counted ords, every one of them when it pads
+    // always: request memory.
+    RequestMemResource padResource;
+    std::pmr::vector<int64_t> countedOrds{&padResource};
     size_t counted = 0;
     // Once the page is full, the bucket a newcomer must beat. Nearly every
     // counted ord of a high-cardinality field loses to it, so that comparison
@@ -466,9 +499,13 @@ public:
 
     LUXIR_NOINLINE void addSlow(int64_t ord, int64_t count) {
       if (filter != nullptr && !accepts(ord)) return;
-      if (counted < paddingTarget) countedOrds.push_back(ord);
+      total += count;
+      if (counted < paddingTarget || padAlways) countedOrds.push_back(ord);
       counted++;
       finalizer.add({ord, count, {}});
+      // other_count and always-padded pages see every ord, so they never
+      // skip past the floor.
+      if (countOther || padAlways) return;
       if (const auto* worst = finalizer.worst()) {
         full = true;
         floorCount = worst->count;
@@ -476,20 +513,38 @@ public:
       }
     }
 
-    LUXIR_NOINLINE void padFiltered(const boost::unordered_flat_set<int64_t>& present) {
-      size_t emitted = counted;
+    using OrdSet = boost::unordered_flat_set<int64_t, boost::hash<int64_t>, std::equal_to<int64_t>,
+        std::pmr::polymorphic_allocator<int64_t>>;
+
+    LUXIR_NOINLINE void padFiltered(const OrdSet& present) {
+      // Accepted ords come in ascending order: with value descending every
+      // one is a candidate, otherwise the first `limit` zero counts win.
+      size_t emitted = padAlways ? 0 : counted;
       auto pad = [&](int64_t ord) {
         if (present.contains(ord)) return true;
         finalizer.add({ord, 0, {}});
-        return ++emitted < paddingTarget;
+        return order.order.keyDescending || ++emitted < paddingTarget;
       };
       if (sharedTerms == nullptr) {
         ownTerms->forEachAccepted(pad);
         return;
       }
-      for (size_t i = 0; emitted < paddingTarget; i++) {
+      for (size_t i = 0; order.order.keyDescending || emitted < paddingTarget; i++) {
         auto ord = sharedTerms->acceptedAt(i);
         if (!ord || !pad(*ord)) break;
+      }
+    }
+
+    // Unfiltered padding: the first `paddingTarget` absent ords in value
+    // order are the best zero counts.
+    LUXIR_NOINLINE void padAll(const OrdSet& present) {
+      int64_t numGlobalOrds = op.ordMap ? op.ordMap->numOrds() : 0;
+      size_t emitted = padAlways ? 0 : counted;
+      for (int64_t i = 0; i < numGlobalOrds && emitted < paddingTarget; i++) {
+        int64_t ord = order.order.keyDescending ? numGlobalOrds - 1 - i : i;
+        if (present.contains(ord)) continue;
+        finalizer.add({ord, 0, {}});
+        emitted++;
       }
     }
 
@@ -498,7 +553,12 @@ public:
                  const FacetOrdFilter::Selection* selection = nullptr,
                  FacetOrdFilter::Terms* terms = nullptr)
       : op(op),
-        finalizer(op.minCount, 0, op.limit, countFieldBucketOrder),
+        finalizer(op.minCount, 0, op.limit, Order{op.countOrder, {}}),
+        order{op.countOrder, {}},
+        countDescending(op.countOrder.countDescending()),
+        countOther(op.otherCount),
+        padResource(op.req.memoryTracker, std::format("facet '{}'", op.facetName),
+                    "facet zero-count padding"),
         filter(op.termFilter), selection(selection), sharedTerms(terms) {
       if (filter != nullptr && sharedTerms == nullptr) {
         if (filter->hasTermTier()) {
@@ -510,16 +570,19 @@ public:
       if (allowZeroPadding && op.minCount == 0) {
         int64_t numGlobalOrds = op.ordMap ? op.ordMap->numOrds() : 0;
         paddingTarget = op.limit < 0 ? (size_t)numGlobalOrds : (size_t)op.limit;
+        padAlways = op.countOrder.count >= 0;
       }
     }
 
     LUXIR_INLINE void add(int64_t ord, int64_t count) {
-      // countFieldBucketOrder: a newcomer must beat the page's worst bucket
+      // A newcomer must beat the page's worst bucket: under count descending,
       // on count, or tie it with a smaller ord. Losing implies a full page,
       // so counted already covers paddingTarget and the ord needs neither
       // remembering nor a term_filter test.
-      if (full && (count < floorCount
-                   || (count == floorCount && ord > floorOrd))) {
+      if (full && (countDescending
+                   ? (count < floorCount || (count == floorCount && ord > floorOrd))
+                   : !order(FacetCandidate<int64_t>{ord, count, {}},
+                            FacetCandidate<int64_t>{floorOrd, floorCount, {}}))) {
         counted++;
         return;
       }
@@ -537,23 +600,23 @@ public:
     // how many are set.
     std::vector<FinalizedFacetBucket<int64_t>> finish(
         std::span<const int64_t> pinCounts = {}) {
-      if (counted < paddingTarget) {
-        boost::unordered_flat_set<int64_t> present(
-            countedOrds.begin(), countedOrds.end());
-        if (filter != nullptr) {
-          padFiltered(present);
-        } else {
-          int64_t numGlobalOrds = op.ordMap ? op.ordMap->numOrds() : 0;
-          size_t emitted = counted;
-          for (int64_t ord = 0;
-               ord < numGlobalOrds && emitted < paddingTarget; ord++) {
-            if (present.contains(ord)) continue;
-            finalizer.add({ord, 0, {}});
-            emitted++;
-          }
-        }
+      if (counted < paddingTarget || (padAlways && paddingTarget != 0)) {
+        OrdSet present(countedOrds.begin(), countedOrds.end(), 0, boost::hash<int64_t>{},
+                       std::equal_to<int64_t>{}, &padResource);
+        if (filter != nullptr) padFiltered(present);
+        else padAll(present);
       }
-      return op.finishPage(finalizer.finish(), pinCounts);
+      auto page = finalizer.finish();
+      pageCount = facetPageCount(page);
+      return op.finishPage(std::move(page), pinCounts);
+    }
+
+    // other_count once finish() has run: the counts the filter kept, less the
+    // ordinary page. `total` replaces the summed counts when the caller knows
+    // them without visiting every ord.
+    std::optional<int64_t> other(std::optional<int64_t> knownTotal = std::nullopt) const {
+      if (!op.otherCount) return std::nullopt;
+      return knownTotal.value_or(total) - pageCount;
     }
   };
 
@@ -604,6 +667,9 @@ public:
     std::atomic<int32_t> gatheredDomainsSeen{0};
     int64_t inlineExpectedValues = -1;
     bool inlinePlanResolved = false;
+    // A page in key order, gathered across segments and read from the term
+    // dictionaries (walkKeys) when that costs less than counting.
+    bool keyWalk = false;
 
     static int64_t scaleExpectedValues(
         int64_t domainSize, int64_t segmentValues, int32_t maxDoc) {
@@ -629,7 +695,9 @@ public:
       // An inline-all candidate always starts with feed ops, so this also
       // covers its gather.
       assert(!thisOp().inlineAllCandidate || !feedOps.empty());
-      if (!feedOps.empty()) input.resize(op.view->segments().size());
+      keyWalk = thisOp().keyWalkCandidate() && thisOp().ordMap != nullptr
+          && !thisOp().inlineAllCandidate;
+      if (!feedOps.empty() || keyWalk) input.resize(op.view->segments().size());
       topTermsSegments.resize(op.view->segments().size());
       inlineDriver.setCreator([this]() {
         return createInlineData(inlineOps,
@@ -718,12 +786,120 @@ public:
 
     void calcAll(FanoutScope* tg,
                  std::span<const DomainHandle> domains) override {
+      if (keyWalk && !domains.empty()) {
+        // Result children read the gathered domains.
+        if (domains.data() != input.data()) std::copy(domains.begin(), domains.end(), input.begin());
+        if (walkKeys(input)) {
+          if (feedOps.empty()) input.clear();
+          return;
+        }
+      }
       resolveInlinePlan(domains);
       dispatchSegments(tg, domains);
     }
 
+    // The walk's cost bound: about what counting the domain would cost, in
+    // FacetKeyWalk's units. A unit (a term visited, about 25ns) measured
+    // close to one counted document value (with its share of selection) on
+    // the 1M-value bench field, so the bound is the values to count, or the
+    // terms of an all-docs segment's dictionary walk.
+    double keyWalkBudget(std::span<const DomainHandle> domains) {
+      if (forcedFacetKeyWalk == FacetKeyWalkMode::ALWAYS) return -1;
+      auto& facet = thisOp();
+      double budget = 1024;
+      double values = 0;
+      for (size_t segnum = 0; segnum < domains.size(); segnum++) {
+        const auto* info = facet.ordFieldInfo((int32_t)segnum);
+        if (info == nullptr) continue;
+        auto& segment = facet.reader.segments()[segnum];
+        int32_t maxDoc = segment.maxDoc();
+        DocSet* domain = domains[segnum].get(segment);
+        int64_t card = domain != nullptr ? domain->card() : maxDoc;
+        double segmentValues = (double)card * (double)info->numValues / std::max<int32_t>(maxDoc, 1);
+        values += segmentValues;
+        budget += card == maxDoc ? 0.75 * (double)info->indexedTotals().numTerms : segmentValues;
+      }
+      // A page needs about limit * terms / values terms walked when values
+      // spread evenly over the terms; past the bound, skip the walk's setup.
+      double expected = (double)facet.limit * (double)facet.ordMap->numOrds() / std::max(values, 1.0);
+      return expected > budget ? 0 : budget;
+    }
+
+    // The key-ordered page from the term dictionaries. False when the walk
+    // would cost more than counting; the caller then counts.
+    bool walkKeys(std::span<const DomainHandle> domains) {
+      auto& facet = thisOp();
+      double budget = keyWalkBudget(domains);
+      if (budget == 0) return false;
+      std::vector<std::unique_ptr<ExecutionProfileScope>> profiles;
+      auto profileDetail = [&](const std::string& detail) {
+        if (profileRun == nullptr) return;
+        for (auto& piece : profileRun->pieces) piece.details.emplace_back(detail);
+      };
+      if (profileRun != nullptr) {
+        for (size_t segnum = 0; segnum < domains.size(); segnum++) {
+          auto& piece = profileRun->pieces[segnum];
+          profiles.push_back(std::make_unique<ExecutionProfileScope>(&piece, (int32_t)segnum));
+          piece.wire.max_doc = facet.reader.segments()[segnum].maxDoc();
+          piece.wire.strategy = "key-walk";
+          piece.wire.cardinality = facet.ordMap->numOrds();
+        }
+      }
+      auto poolGuard = MemPool::threadLocalPoolGuard();
+      const FacetOrdFilter* filter = facet.termFilter;
+      FacetKeyWalk walk(facet.reader, poolGuard.pool(), facet.segInfos, domains);
+      std::vector<FacetCandidate<int64_t>> page;
+      // A filter that keeps nothing leaves nothing to walk.
+      if (filter == nullptr || !filter->ranges().empty()) {
+        std::vector<OrdMap::SegToGlobal> mappings(domains.size());
+        for (size_t segnum = 0; segnum < domains.size(); segnum++) {
+          mappings[segnum] = facet.ordMap->getSegToGlobal((int32_t)segnum);
+        }
+        auto walked = walk.page(facet.walkFrom, facet.countOrder.keyDescending, facet.limit,
+            facet.minCount, budget,
+            [&](int32_t segnum, int64_t localOrd, std::string_view) {
+              return mappings[(size_t)segnum].globalOrd(localOrd);
+            },
+            [&](int64_t ord, std::string_view term) {
+              return filter == nullptr || (filter->containsOrd(ord)
+                  && (!filter->hasTermTier() || filter->acceptsTerm(term)));
+            });
+        if (!walked) {
+          profileDetail(std::format("key walk over budget {:.0f}, counting", budget));
+          profiles.clear();
+          return false;
+        }
+        page = std::move(*walked);
+      }
+      std::vector<int64_t> pinCounts;
+      pinCounts.reserve(facet.pinnedBuckets.size());
+      for (const auto& pin : facet.pinnedBuckets) {
+        pinCounts.push_back(pin.ord ? walk.countTerm(pin.key) : 0);
+      }
+      int64_t missing = facet.missing ? walk.missing(facet.segInfos, domains) : 0;
+      profileDetail("parent-count=key-walk");
+      profileDetail(std::format("walk cost {:.0f}", walk.cost()));
+      profiles.clear();
+      std::vector<FinalizedFacetBucket<int64_t>> finalized;
+      finalized.reserve(page.size());
+      for (const auto& bucket : page) finalized.push_back({.key = bucket.key, .count = bucket.count, .payload = {}});
+      emitPage(facet.finishPage(std::move(finalized), pinCounts), missing, std::nullopt);
+      return true;
+    }
+
     void calc(FanoutScope* tg, int32_t segnum,
               DomainHandle domainHandle) override {
+      if (keyWalk) {
+        if (segnum == -1) {
+          calcSegment(tg, -1, {});
+          return;
+        }
+        assert(domainHandle.isDeliverable());
+        input[(size_t)segnum] = std::move(domainHandle);
+        int32_t seen = gatheredDomainsSeen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (seen == (int32_t)input.size()) calcAll(tg, input);
+        return;
+      }
       if (thisOp().inlineAllCandidate) {
         if (segnum == -1) {
           std::span<const DomainHandle> noDomains;
@@ -918,6 +1094,7 @@ public:
                 .domainHasBitset = domainView.bits != nullptr,
                 .missingRequested = thisOp().missing,
                 .topTermsLegal = allowTopTerms && thisOp().termFilter == nullptr && thisOp().ordMap
+                    && thisOp().countOrder.countDescending()
                     && domainView.compCard == 0 && thisOp().reader.liveDocs() == thisOp().reader.maxDoc()
                     && thisOp().limit >= 0
                     && (int64_t)thisOp().ordMap->topTerms().entries.size() >= thisOp().limit,
@@ -1428,12 +1605,14 @@ public:
         }
         // Collect nonzero counts first. Explicit mincount=0 pads zero-count
         // buckets after sorting/truncating the competitive nonzero buckets.
-        auto min = std::max<int64_t>(thisOp().minCount, 1);
+        // other_count sums counts below mincount too; the page drops them.
+        auto min = thisOp().otherCount ? 1 : std::max<int64_t>(thisOp().minCount, 1);
+        bool shortcuts = thisOp().pageFloorShortcuts();
 
         if (thisOp().termFilter != nullptr) {
           // TOP_TERMS is never planned under a filter (countSegment).
           assert(!allTopTerms);
-          collectFiltered(*mergedData, *thisOp().termFilter, min, limit, ordCounts);
+          collectFiltered(*mergedData, *thisOp().termFilter, min, shortcuts ? limit : -1, ordCounts);
         } else if (allTopTerms) {
           assert(thisOp().ordMap != nullptr);
           for (const auto& entry : thisOp().ordMap->topTerms().entries) {
@@ -1465,9 +1644,7 @@ public:
 
           // if we are sorting by count descending and have a limit, we can stop if the overflow
           // counts are enough to fill the limit.
-          bool sortingByCountDesc = true;  // FUTURE
-
-          if (sortingByCountDesc && limit != -1
+          if (shortcuts && limit != -1
               && (int64_t)ordCounts.size() >= limit) {
             // already have enough counts, from overflow, and they are guaranteed to be larger than anything that didn't overflow.
           } else {
@@ -1479,7 +1656,7 @@ public:
             }
           }
         } else if (spanCounts) {
-          collectSparseCounts(*spanCounts, min, limit, ordCounts);
+          collectSparseCounts(*spanCounts, min, limit, ordCounts, shortcuts);
         } else {
           assert(false);
         }
@@ -1515,7 +1692,17 @@ public:
       }
 
       mergedData.reset();
-      emitPage(ordCounts.finish(pinCounts), missing_count);
+      auto page = ordCounts.finish(pinCounts);
+      std::optional<int64_t> total;
+      if (allTopTerms && thisOp().otherCount) {
+        // The page came from the index-wide list: no deletes and no filter,
+        // so every value's count is its document frequency.
+        total = 0;
+        for (int32_t segnum = 0; segnum < numSegments; segnum++) {
+          if (const auto* info = thisOp().ordFieldInfo(segnum)) *total += info->indexedTotals().sumDocFreq;
+        }
+      }
+      emitPage(std::move(page), missing_count, ordCounts.other(total));
     }
 
     // Streams the counted ords term_filter can keep into the sink, which
@@ -1579,11 +1766,11 @@ public:
     }
 
     void emitPage(std::vector<FinalizedFacetBucket<int64_t>> finalized,
-                  int64_t missingCount) {
+                  int64_t missingCount, std::optional<int64_t> other) {
 
       auto pool = MemPool::threadLocalPoolGuard();
       OrdMapStr labels(pool.pool(), thisOp().ordMap.get(), thisOp().reader, thisOp().segInfos);
-      emitCountPage<std::string>(finalized, missingCount,
+      emitCountPage<std::string>(finalized, missingCount, other,
           [&](const auto& bucket) { return std::string(bucket.pinned()
               ? thisOp().pinnedBuckets[bucket.pinIndex].key : labels.ordToStr(*bucket.key)); },
           [this](auto& buckets) { executeResultChildren(buckets); });
@@ -2151,7 +2338,8 @@ public:
       const FacetChildContext& context) override {
     if (inputDomain != nullptr || bucketDomain != nullptr || needsStructuralScope) return nullptr;
     if (countDistinct != nullptr || context.stringColumn == nullptr || ordMap == nullptr
-        || !subOps.empty() || !inlineSubOps.empty() || !fieldFacet.sort.empty()) {
+        || !subOps.empty() || !inlineSubOps.empty() || !fieldFacet.sort.empty()
+        || fieldFacet.other_count) {
       return nullptr;
     }
     for (const auto& bucket : context.stringColumn->buckets) {

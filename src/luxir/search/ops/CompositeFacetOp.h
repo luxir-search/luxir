@@ -1,0 +1,343 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <atomic>
+#include <cmath>
+#include <map>
+#include <memory_resource>
+#include <optional>
+#include <string>
+#include <vector>
+#include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
+
+#include "FacetOp.h"
+#include "luxir/search/Collapse.h"
+#include "luxir/search/OrdMapStr.h"
+#include "luxir/util/NumericUtils.h"
+
+namespace luxir {
+
+// A composite field facet (FieldFacet.sources): each bucket is a tuple with
+// one key per source, and the page is the first `limit` tuples after the
+// request's after-tuple in the sources' order, each source in its own
+// direction.
+//
+// The keys come from the sources' columns through a collapse key plan, as a
+// collapsed list reads them (string keys as global ords, which follow term
+// order). Histogram sources floor their values to the bucket's lower bound.
+// With mincount 1 the walk keeps only the page: a tuple that orders after a
+// full page's last one cannot be on the page, and every tuple a document
+// brings either lands on the page or costs that one comparison, so state is
+// O(limit) whatever the cardinality. A larger mincount keeps every tuple
+// after the start until the counts are final.
+class CompositeFacetReq : public FacetReq {
+public:
+  struct Source {
+    std::string_view field;
+    FieldType::Type type = FieldType::NONE;
+    ValueNature nature = ValueNature::NUMBER;
+    bool descending = false;
+    bool missingBucket = false;
+    bool histogram = false;
+    // INT and DATE histograms step in field units; FLOAT and DOUBLE ones in
+    // doubles, keyed by their sortable double bits.
+    int64_t intInterval = 0;
+    int64_t intOffset = 0;
+    double interval = 0;
+    double offset = 0;
+
+    bool doubleKeys() const {
+      return histogram && (type == FieldType::FLOAT || type == FieldType::DOUBLE);
+    }
+  };
+
+  // One component of the after-tuple. A string absent from the index sits
+  // just before `value`, the ord of the next indexed term (exact false).
+  struct Bound {
+    bool present = false;
+    bool exact = true;
+    int64_t value = 0;
+    std::string term;  // string sources: resolved to `value` by bindAfter
+  };
+
+  using Tuple = boost::container::small_vector<CollapseKey::Component, 4>;
+
+  CollapsePlan& plan;
+  std::vector<Source> sources;
+  std::optional<std::vector<Bound>> after;
+
+  CompositeFacetReq(SearchRequest& req, const std::shared_ptr<IndexReader>& view,
+                    std::string_view facetName, int64_t limit, int64_t minCount,
+                    CollapsePlan& plan, std::vector<Source> sources,
+                    std::optional<std::vector<Bound>> after)
+      : FacetReq(req, view, "", facetName, limit, minCount, false),
+        plan(plan), sources(std::move(sources)), after(std::move(after)) {}
+
+  // String after-components become positions in the global ord order.
+  void bindAfter() {
+    if (!after) return;
+    auto poolGuard = MemPool::threadLocalPoolGuard();
+    for (size_t i = 0; i < sources.size(); i++) {
+      auto& bound = (*after)[i];
+      if (!bound.present || !plan.fields[i].ordinal()) continue;
+      OrdMapStr lookup(poolGuard.pool(), plan.fields[i].ords.get(), reader, plan.fields[i].segments);
+      bound.value = lookup.ceilOrd(bound.term);
+      bound.exact = lookup.strToOrd(bound.term) == bound.value;
+    }
+  }
+
+  bool canEmitAsBucketChild() const override { return true; }
+
+  size_t facetBucketResidentBytes() const override {
+    return saturatingAdd(sizeof(Calc),
+        saturatingMultiply(reader.segments().size(), sizeof(DomainHandle)));
+  }
+
+  // <0, 0, >0 as a orders before, with, or after b. A null key orders first
+  // ascending, so last descending.
+  int compare(const Tuple& a, const Tuple& b) const {
+    for (size_t i = 0; i < sources.size(); i++) {
+      int c = 0;
+      if (a[i].present != b[i].present) c = a[i].present ? 1 : -1;
+      else if (a[i].present && a[i].value != b[i].value) c = a[i].value < b[i].value ? -1 : 1;
+      if (c != 0) return sources[i].descending ? -c : c;
+    }
+    return 0;
+  }
+
+  bool afterStart(const Tuple& tuple) const {
+    if (!after) return true;
+    for (size_t i = 0; i < sources.size(); i++) {
+      const auto& bound = (*after)[i];
+      int c = 0;
+      if (tuple[i].present != bound.present) c = tuple[i].present ? 1 : -1;
+      else if (tuple[i].present) {
+        if (tuple[i].value < bound.value) c = -1;
+        else if (tuple[i].value > bound.value || !bound.exact) c = 1;
+      }
+      if (c != 0) return sources[i].descending ? c < 0 : c > 0;
+    }
+    return false;
+  }
+
+  // The tuple of a document's collapse key, or false when the document has
+  // no bucket (a source without missing_bucket has no value).
+  bool tupleOf(const CollapseKey& key, Tuple& tuple) const {
+    tuple.resize(sources.size());
+    for (size_t i = 0; i < sources.size(); i++) {
+      const auto& source = sources[i];
+      auto component = key.components[i];
+      if (!component.present) {
+        if (!source.missingBucket) return false;
+      } else if (source.histogram) {
+        if (source.doubleKeys()) {
+          double value = source.type == FieldType::FLOAT
+              ? (double)sortableInt32ToFloat((int32_t)component.value)
+              : sortableInt64ToDouble(component.value);
+          double lower = std::floor((value - source.offset) / source.interval) * source.interval
+              + source.offset;
+          component.value = doubleToSortableInt64(lower);
+        } else {
+          __int128 shifted = (__int128)component.value - source.intOffset;
+          __int128 bucket = shifted / source.intInterval;
+          if (shifted % source.intInterval < 0) bucket--;
+          component.value = (int64_t)(bucket * source.intInterval + source.intOffset);
+        }
+      }
+      tuple[i] = component;
+    }
+    return true;
+  }
+
+  class Calc : public Calculator {
+    struct Less {
+      const CompositeFacetReq* facet;
+      bool operator()(const Tuple& a, const Tuple& b) const { return facet->compare(a, b) < 0; }
+    };
+    struct Hash {
+      size_t operator()(const Tuple& tuple) const {
+        size_t hash = 0;
+        for (auto component : tuple) {
+          boost::hash_combine(hash, component.present);
+          boost::hash_combine(hash, component.value);
+        }
+        return hash;
+      }
+    };
+    struct Equal {
+      bool operator()(const Tuple& a, const Tuple& b) const {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end());
+      }
+    };
+    using Page = std::pmr::map<Tuple, int64_t, Less>;
+    using Counts = boost::unordered_flat_map<Tuple, int64_t, Hash, Equal,
+        std::pmr::polymorphic_allocator<std::pair<const Tuple, int64_t>>>;
+
+    std::vector<DomainHandle> input;
+    std::atomic<int32_t> gathered{0};
+
+    CompositeFacetReq& facet() { return (CompositeFacetReq&)getOp(); }
+
+    // Calls visit(doc, tuple) for every document of the segment's domain
+    // that has a bucket.
+    template <typename Visit>
+    void forEachTuple(int32_t segnum, DocSet* domain, Visit&& visit) {
+      auto& op = facet();
+      CollapseKeyReader keys(op.plan);
+      Tuple tuple;
+      int32_t maxDoc = op.reader.segments()[(size_t)segnum].maxDoc();
+      keys.withKeyWalk(segnum, domain, [&](auto read) {
+        forEachDomainDoc(domain, maxDoc, [&](int32_t doc) {
+          const CollapseKey* key = read(doc);
+          if (key != nullptr && op.tupleOf(*key, tuple)) visit(doc, tuple);
+        });
+      });
+    }
+
+    std::vector<std::pair<Tuple, int64_t>> selectPage() {
+      auto& op = facet();
+      RequestMemResource resource(op.req.memoryTracker, op.facetName, "composite facet buckets");
+      std::vector<std::pair<Tuple, int64_t>> page;
+      int64_t limit = op.limit;
+      if (op.minCount <= 1) {
+        // Only the page's tuples are kept; see the class comment.
+        Page kept(Less{&op}, &resource);
+        for (size_t segnum = 0; segnum < input.size(); segnum++) {
+          forEachTuple((int32_t)segnum, input[segnum].get(), [&](int32_t, const Tuple& tuple) {
+            if (limit >= 0 && (int64_t)kept.size() == limit
+                && (limit == 0 || op.compare(tuple, std::prev(kept.end())->first) > 0)) return;
+            if (!op.afterStart(tuple)) return;
+            auto [it, inserted] = kept.try_emplace(tuple, 0);
+            it->second++;
+            if (inserted && limit >= 0 && (int64_t)kept.size() > limit) kept.erase(std::prev(kept.end()));
+          });
+        }
+        page.assign(kept.begin(), kept.end());
+        return page;
+      }
+      Counts counts(0, Hash{}, Equal{}, &resource);
+      for (size_t segnum = 0; segnum < input.size(); segnum++) {
+        forEachTuple((int32_t)segnum, input[segnum].get(), [&](int32_t, const Tuple& tuple) {
+          if (op.afterStart(tuple)) counts[tuple]++;
+        });
+      }
+      for (auto& [tuple, count] : counts) {
+        if (count >= op.minCount) page.emplace_back(tuple, count);
+      }
+      auto better = [&](const auto& a, const auto& b) { return op.compare(a.first, b.first) < 0; };
+      if (limit >= 0 && (size_t)limit < page.size()) {
+        std::partial_sort(page.begin(), page.begin() + limit, page.end(), better);
+        page.resize((size_t)limit);
+      } else {
+        std::sort(page.begin(), page.end(), better);
+      }
+      return page;
+    }
+
+    void emit(const std::vector<std::pair<Tuple, int64_t>>& page) {
+      auto& op = facet();
+      auto& mr = op.req.lastResponse->mr;
+      auto& out = *slotArm<api::FacetResult>(nullptr);
+      size_t n = page.size();
+      auto& ids = out.bucket_ids.emplace().kind.emplace<api::ColVal>();
+      api::Val* tuples = build::allocArray(ids.v, n, mr);
+      int64_t* counts = build::allocArray(out.counts, n, mr);
+      std::vector<api::Val*> components(n);
+      for (size_t b = 0; b < n; b++) {
+        auto& arr = tuples[b].kind.emplace<api::ArrVal>();
+        components[b] = build::allocArray(arr.v, op.sources.size(), mr);
+        counts[b] = page[b].second;
+      }
+      auto poolGuard = MemPool::threadLocalPoolGuard();
+      for (size_t i = 0; i < op.sources.size(); i++) {
+        const auto& source = op.sources[i];
+        const auto& field = op.plan.fields[i];
+        std::optional<OrdMapStr> strings;
+        if (field.ordinal()) strings.emplace(poolGuard.pool(), field.ords.get(), op.reader, field.segments);
+        for (size_t b = 0; b < n; b++) {
+          auto component = page[b].first[i];
+          auto& value = components[b][i];
+          if (!component.present) value.kind = google::protobuf::NullValue::NULL_VALUE;
+          else if (strings) value.kind = build::arenaStr(mr, strings->ordToStr(component.value));
+          else if (source.doubleKeys()) value.kind = sortableInt64ToDouble(component.value);
+          else if (source.type == FieldType::DOUBLE) value.kind = sortableInt64ToDouble(component.value);
+          else if (source.type == FieldType::FLOAT) {
+            value.kind = (double)sortableInt32ToFloat((int32_t)component.value);
+          } else value.kind = component.value;
+        }
+        if (source.type == FieldType::FLOAT || source.type == FieldType::DOUBLE) continue;
+        withNatureOutput(source.nature, op.flags, mr, [&] { return source.field; }, [&](auto output) {
+          if constexpr (!std::is_same_v<decltype(output), NativeValueOutput>) {
+            for (size_t b = 0; b < n; b++) renderValue(components[b][i], output);
+          }
+        });
+      }
+      executeChildren(page);
+    }
+
+    void executeChildren(const std::vector<std::pair<Tuple, int64_t>>& page) {
+      auto& op = facet();
+      if (op.subOps.empty() || page.empty()) return;
+      std::vector<SearchOp*> children;
+      for (auto& [name, child] : op.subOps) children.push_back(child);
+      std::vector<SelectedFacetBucket<int64_t>> buckets;
+      buckets.reserve(page.size());
+      for (size_t i = 0; i < page.size(); i++) {
+        buckets.push_back({(int64_t)i, FacetBucketId{(int64_t)i}, page[i].second,
+            FacetOwnerSlot{(int32_t)i}, FacetOutputSlot{(int32_t)i}});
+      }
+      FacetBucketBlockExecutor::execute<int64_t>(*this, children, buckets, op.reader,
+          FacetBucketProducer::JOINT,
+          [&](size_t segnum, std::span<const SelectedFacetBucket<int64_t>> block, FacetBucketFeed feed) {
+            auto& segment = op.reader.segments()[segnum];
+            feedFacetBucketDomainChunks(segment.maxDoc(), block, FACET_BUCKET_DOMAIN_BYTES, feed,
+                [&](auto chunk) {
+                  boost::unordered_flat_map<Tuple, int32_t, Hash, Equal> owner;
+                  for (size_t i = 0; i < chunk.size(); i++) {
+                    owner.emplace(page[(size_t)chunk[i].key].first, (int32_t)i);
+                  }
+                  return buildFacetBucketDomains(segment, chunk.size(), [&](auto&& accept) {
+                    forEachTuple((int32_t)segnum, input[segnum].get(), [&](int32_t doc, const Tuple& tuple) {
+                      auto found = owner.find(tuple);
+                      if (found != owner.end()) accept(doc, (int64_t)found->second);
+                    });
+                  }, [](int64_t bucket) { return (int32_t)bucket; });
+                });
+          },
+          FacetBucketBlockExecutor::BINDING_BYTES, input);
+    }
+
+  public:
+    Calc(SearchOp& op, Calculator* parent, int64_t slot, int64_t numSlots,
+         const StructuralConstraint* structural = nullptr)
+        : Calculator(op, parent, slot, numSlots, structural),
+          input(op.view->segments().size()) {}
+
+    void calc(FanoutScope* tg, int32_t segnum, DomainHandle domain) override {
+      unused(tg);
+      if (segnum >= 0) {
+        input[(size_t)segnum] = std::move(domain);
+        if (gathered.fetch_add(1, std::memory_order_acq_rel) + 1 < (int32_t)input.size()) return;
+      }
+      emit(selectPage());
+    }
+
+    luxir::api::Val* getTargetForSub(SearchResponse* resp, SearchOp& sub) override {
+      auto* ourVal = parent->getTargetForSub(resp, op);
+      luxir::api::Val* target = nullptr;
+      routeTarget<luxir::api::ArrVal>(*ourVal, resp->mr, [&](luxir::api::Val& val) { target = &val; });
+      auto& result = oneofMut<luxir::api::FacetResult>(*target);
+      return build::opsSlot(result.ops, facet().subOps.size(), sub.name, resp->mr);
+    }
+  };
+
+  Calculator* createCalculator(Calculator* parent, int64_t slot, int64_t numSlots = -1,
+                               const StructuralConstraint* structural = nullptr) override {
+    return new Calc(*this, parent, slot, numSlots, structural);
+  }
+};
+
+} // namespace luxir
