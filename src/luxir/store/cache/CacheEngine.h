@@ -181,7 +181,7 @@ struct Demand {
   Node* node = nullptr;    // Where the slot's pending record sits; null when it needs none.
   uint32_t rec = 0;
   bool promised = false;   // The record holds a promise of room in the parent's index.
-  bool attempted = false;  // The one reclaim attempt is spent. Planning thread only.
+  bool attempted = false;  // One attempt shared by planning and settlement, handed off through outstanding.
   bool drainBlocked = false; // The attempt could not scan, even if the drain has since completed.
   uint64_t observedPinned = 0;  // What that attempt's scan found pinned.
   std::atomic<uint32_t> outstanding = 1;  // Fetches still awaited, plus one while submit() plans the slot.
@@ -426,6 +426,7 @@ class Engine {
 
   // Loading.
   struct Plan;
+  template <class Lock> bool reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept;
   void planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
                Demand* demand, const std::shared_ptr<FileState>& handle);
   void pump(FileImpl& file) noexcept;

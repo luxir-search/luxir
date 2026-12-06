@@ -8,6 +8,7 @@
 #include "luxir/index/OrdColWriter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/OrdColReader.h"
+#include "luxir/reader/IntColReader.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/search/EmitDocs.h"
@@ -50,6 +51,31 @@ public:
     uint64_t total = 0;
     for (const auto& [name, source] : sources) total += source->snapshot().calls;
     return total;
+  }
+};
+
+class SourceFailureDirectory : public DelegatingDirectory {
+  class Source : public ReadSource {
+    std::shared_ptr<ReadSource> inner;
+    GatedReadSource gated;
+    const bool& refuse;
+  public:
+    Source(std::shared_ptr<ReadSource> inner, const bool& refuse)
+        : inner(std::move(inner)), gated(this->inner), refuse(refuse) { gated.setEnqueueLimit(0); }
+    uint64_t size() const override { return inner->size(); }
+    const ReadIdentity& identity() const override { return inner->identity(); }
+    Shape shape() const override { return inner->shape(); }
+    void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
+      (refuse ? static_cast<ReadSource&>(gated) : *inner).read(ops, std::move(done));
+    }
+  };
+public:
+  using DelegatingDirectory::DelegatingDirectory;
+  bool refuse = false;
+  std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options) override {
+    auto source = delegate->openSource(name, options);
+    if (!source) return {};
+    return std::make_shared<Source>(std::move(source), refuse);
   }
 };
 
@@ -3365,6 +3391,1405 @@ TEST_P(RetrievalBatchTest, StoredAncestorDuplicates) {
   ASSERT_OK(actual);
   EXPECT_EQ(rows(direct->getAllDocs()), rows(actual->getAllDocs()));
   EXPECT_EQ(1, decodes);
+}
+
+constexpr int denseNumericDocsPerSegment = 8 * NumColumnFormat::BLOCK_SIZE + 7;
+constexpr int denseNumericSegments = 2;
+
+bool indexDenseNumericFixture(CollectionHelper& helper) {
+  helper.getIndexWriter()->setMergeFactor(denseNumericSegments + 2);
+  SplitMix64 rng(18);
+  for (int seg = 0; seg < denseNumericSegments; ++seg) {
+    std::vector<Doc> docs;
+    docs.reserve(denseNumericDocsPerSegment);
+    for (int doc = 0; doc < denseNumericDocsPerSegment; ++doc) {
+      auto value = doc == 0 ? INT64_MIN : (doc == 1 ? INT64_MAX : (int64_t)rng());
+      docs.push_back(flatdoc("id", std::to_string(seg * denseNumericDocsPerSegment + doc), "sample_i", value));
+    }
+    if (!helper.indexAll(docs, UpdateMessage::COMMIT).success) return false;
+  }
+  return true;
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericPointWaves) {
+  CollectionHelper helper;
+  ASSERT_TRUE(indexDenseNumericFixture(helper));
+  auto writer = helper.getIndexWriter();
+  constexpr int docsPerSegment = denseNumericDocsPerSegment;
+  constexpr int segments = denseNumericSegments;
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto oracle = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ((size_t)segments, oracle->segments().size());
+
+  auto run = [&](uint64_t chunk, int segmentCount, int hits, PartKind warm, bool cancel, bool limited) {
+    auto counts = cache(false, chunk);
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto index = std::make_shared<IndexReader>(directory, snapshot);
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    if (limited) req->setReadPinLimit(2 * chunk);
+    if (cancel) req->waitCancellation = std::stop_source();
+    std::vector<segdoc> docs;
+    std::vector<std::vector<RowIndex>> rows(segmentCount);
+    std::vector<int64_t> expected(segmentCount * hits), actual(expected.size());
+    for (int seg = 0; seg < segmentCount; ++seg) {
+      auto& direct = oracle->segments()[seg].postingsReader();
+      auto& postings = index->segments()[seg].postingsReader();
+      const auto& field = *postings.fieldInfo("sample_i");
+      const auto& number = *field.numberColumn();
+      IntColReader reader(direct, *direct.fieldInfo("sample_i"));
+      IntColReader::SparseValues values(reader);
+      int tail = docsPerSegment - 1 - (warm == PartKind::COLUMN ? (int)(chunk / 8 + 8) : 0);
+      for (int i = hits - 1; i >= 0; --i) {
+        // Reversed destinations, repeated docs, distant values and the short tail.
+        int doc = i < 2 ? 0 : (i == hits - 1 ? tail : tail / hits * i);
+        docs.emplace_back(seg, doc);
+        auto row = (RowIndex)docs.size() - 1;
+        rows[seg].push_back(row);
+        expected[row] = values.valueAt(doc);
+      }
+      std::ranges::reverse(rows[seg]);
+      if (warm == PartKind::COLUMN_INDEX) {
+        TestReadScope held;
+        postings.core().slice(number.index().subSlice(0, NumColumnFormat::descriptorBytes(field.numValues)), warm);
+      }
+      if (warm == PartKind::COLUMN) {
+        TestReadScope held;
+        auto table = number.index().location.offset() / chunk * chunk;
+        auto values = number.blocks();
+        postings.core().slice(values.subSlice(0, table - values.location.offset() - kReadViewSlack), warm);
+      }
+    }
+
+    std::vector<std::pair<PartKind, uint64_t>> demand;
+    counts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) demand.emplace_back(read.kind, read.extent.length());
+    });
+    int waves = 0;
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* { ++waves; return nullptr; });
+    if (cancel) {
+      Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
+        EXPECT_EQ(PartKind::COLUMN_INDEX, static_cast<ReadRange*>(arg)->kind());
+        req->waitCancellation.request_stop();
+        return nullptr;
+      });
+    }
+    auto clear = scope_guard([] {
+      Signal::unlisten("retrievalReadWave");
+      Signal::unlisten("retrievalNumericView");
+    });
+    auto read = [&] {
+      RetrievalBatch batch(*req);
+      for (int seg = 0; seg < segmentCount; ++seg) {
+        auto& postings = index->segments()[seg].postingsReader();
+        batch.deferNumeric(postings, *postings.fieldInfo("sample_i"), rows[seg], docs,
+            batch.numericOutput([&](uint32_t row, int64_t value) { actual[row] = value; }));
+      }
+      batch.resolve();
+    };
+    if (cancel) {
+      EXPECT_THROW(read(), RequestError);
+      EXPECT_EQ(1, waves);
+      EXPECT_EQ(0u, req->readPinnedBytes());
+      return;
+    }
+    read();
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(0u, req->readPinnedBytes());
+    if (limited) {
+      EXPECT_LE(req->readPinnedPeak(), 2 * chunk);
+      EXPECT_GT(waves, 2);
+      return;
+    }
+
+    EXPECT_EQ((int)(warm == PartKind::CONTROL ? 2 : 1), waves);
+    auto tableBytes = NumColumnFormat::descriptorBytes(docsPerSegment);
+    size_t tables = 0;
+    bool seenValues = false;
+    for (auto [kind, bytes] : demand) {
+      if (kind == PartKind::COLUMN_INDEX) {
+        EXPECT_FALSE(seenValues);
+        EXPECT_EQ(tableBytes, bytes);
+        ++tables;
+      } else {
+        EXPECT_EQ(PartKind::COLUMN, kind);
+        EXPECT_LE(bytes, 2 * sizeof(int64_t));
+        seenValues = true;
+      }
+    }
+    if (warm == PartKind::COLUMN_INDEX) {
+      EXPECT_EQ(0u, tables);
+    } else {
+      // A descriptor can share a cache chunk with a catalog part opened by IndexReader.
+      EXPECT_GT(tables, 0u);
+      EXPECT_LE(tables, (size_t)segmentCount);
+    }
+    EXPECT_EQ(warm != PartKind::COLUMN, seenValues);
+    auto fetches = counts->sourceReads();
+    waves = 0;
+    std::ranges::fill(actual, 41);
+    read();
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(0, waves);
+    EXPECT_EQ(fetches, counts->sourceReads());
+    EXPECT_EQ(0u, req->readPinnedBytes());
+    EXPECT_GT(counts->discardUnpinned(), 0u);
+  };
+
+  for (uint64_t chunk : std::set<uint64_t>{CHUNK, 65536}) {
+    run(chunk, 1, 10, PartKind::CONTROL, false, false);
+    run(chunk, segments, 100, PartKind::CONTROL, false, false);
+  }
+  run(CHUNK, 1, 10, PartKind::COLUMN_INDEX, false, false);
+  run(CHUNK, 1, 10, PartKind::COLUMN, false, false);
+  run(CHUNK, 1, 10, PartKind::CONTROL, true, false);
+  run(CHUNK, 1, 10, PartKind::CONTROL, false, true);
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
+  CollectionHelper helper;
+  ASSERT_TRUE(indexDenseNumericFixture(helper));
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  IndexReader direct(*source, snapshot);
+  auto& directPostings = direct.segments().front().postingsReader();
+  IntColReader oracle(directPostings, *directPostings.fieldInfo("sample_i"));
+  IntColReader::SparseValues expected(oracle);
+
+  enum class Case { TABLE_HOLE, VALUE_HOLE, WARM, CANCEL, THROW };
+  for (auto scenario : {Case::TABLE_HOLE, Case::VALUE_HOLE, Case::WARM, Case::CANCEL, Case::THROW}) {
+    SCOPED_TRACE((int)scenario);
+    auto counts = cache();
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto index = std::make_shared<IndexReader>(directory, snapshot);
+    auto& postings = index->segments().front().postingsReader();
+    const auto& field = *postings.fieldInfo("sample_i");
+    auto table = postings.core().part(field.numberColumn()->index(), PartKind::COLUMN_INDEX)
+        .subrange(0, NumColumnFormat::descriptorBytes(field.numValues));
+    auto part = postings.core().part(field.numberColumn()->blocks(), PartKind::COLUMN);
+    auto value = [&](int doc) {
+      auto block = oracle.blockInfo(doc / NumColumnFormat::BLOCK_SIZE);
+      EXPECT_EQ(NumBlockInfo::RAW_BITS, block.bits());
+      return part.subrange(block.payloadOffset() + doc % NumColumnFormat::BLOCK_SIZE * sizeof(int64_t),
+                           sizeof(int64_t));
+    };
+    constexpr int gap = 2 * NumColumnFormat::BLOCK_SIZE;
+    std::array docs = {segdoc(0, 3 * gap), segdoc(0, 0), segdoc(0, 2 * gap), segdoc(0, 2 * gap), segdoc(0, 1)};
+    std::array<RowIndex, 5> order{1, 4, 3, 2, 0};
+    std::shared_ptr<cache::FileState> imageState;
+    counts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::COLUMN) imageState = read.file;
+    });
+    {
+      TestReadScope warm;
+      if (scenario != Case::TABLE_HOLE) currentReadScope->pin(table);
+      currentReadScope->pin(value(0));
+      currentReadScope->pin(value(1));
+      currentReadScope->pin(value(gap));
+      if (scenario != Case::VALUE_HOLE) currentReadScope->pin(value(2 * gap));
+      currentReadScope->pin(value(3 * gap));
+    }
+    auto liveLoans = [&] {
+      if (!GetParam()) return 0;
+      auto& nodes = *cache::pinFile(*imageState)->nodes;
+      int live = 0;
+      for (uint32_t i = 0, size = nodes.count.load(); i < size; ++i) {
+        auto* node = nodes.at(i);
+        live += node->lock.load() == &node->itemLock;
+      }
+      return live;
+    };
+    ASSERT_TRUE(imageState);
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    req->waitCancellation = std::stop_source();
+    std::array<int, 5> writes{};
+    int numericWaves = 0;
+    counts->observeRounds([&](auto reads) {
+      ++numericWaves;
+      for (const auto& read : reads) {
+        EXPECT_TRUE(read.kind == PartKind::COLUMN_INDEX ||
+                    read.extent.offset() == value(2 * gap).extent().offset());
+        EXPECT_EQ(read.kind == PartKind::COLUMN_INDEX ? table.extent().length() : sizeof(int64_t),
+                  read.extent.length());
+      }
+    });
+    auto run = [&](bool reclaim, bool firstAttempt = false) {
+      RetrievalBatch batch(*req);
+      auto load = [&] {
+        auto selection = batch.numericSource(postings, field, order, docs);
+        EXPECT_TRUE(selection.local);
+        batch.loadNumericPoints(postings, field, order, docs, selection.local, [&](RowIndex row, int64_t decoded) {
+          EXPECT_EQ(expected.valueAt(docs[row].docId()), decoded);
+          ++writes[row];
+          if (row != 1) return;
+          if (reclaim) {
+            EXPECT_EQ((int)GetParam(), liveLoans());
+            EXPECT_GT(counts->discardUnpinned(), 0u);
+            if (GetParam()) {
+              auto& image = *cache::pinFile(*imageState);
+              EXPECT_TRUE(image.rangeResident((uint32_t)(value(0).extent().offset() / CHUNK),
+                                              (uint32_t)(value(0).extent().offset() / CHUNK)));
+              EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, (uint32_t)(value(gap).extent().offset() / CHUNK)));
+            }
+          }
+          if (scenario == Case::CANCEL) req->waitCancellation.request_stop();
+          if (scenario == Case::THROW) throw std::logic_error("numeric writer failed");
+        });
+      };
+      if (scenario == Case::CANCEL) {
+        EXPECT_THROW(load(), RequestError);
+      } else if (scenario == Case::THROW) {
+        EXPECT_THROW(load(), std::logic_error);
+      } else {
+        load();
+      }
+      EXPECT_EQ(0, liveLoans());
+      EXPECT_EQ(0u, req->readPinnedBytes());
+      if (scenario == Case::VALUE_HOLE && firstAttempt) {
+        EXPECT_EQ((std::array<int, 5>{0, 1, 0, 0, 1}), writes);
+        EXPECT_EQ(0, numericWaves);
+      }
+      if (scenario == Case::TABLE_HOLE && firstAttempt) {
+        EXPECT_EQ((std::array<int, 5>{}), writes);
+        EXPECT_EQ(0, numericWaves);
+      }
+      if (!reclaim || scenario == Case::WARM) batch.resolve();
+      EXPECT_EQ(0, liveLoans());
+      EXPECT_EQ(0u, req->readPinnedBytes());
+    };
+    bool fails = scenario == Case::CANCEL || scenario == Case::THROW;
+    run(fails, true);
+    if (fails) {
+      EXPECT_EQ((std::array<int, 5>{0, 1, 0, 0, scenario == Case::CANCEL}), writes);
+      EXPECT_EQ(0, numericWaves);
+      EXPECT_GT(counts->discardUnpinned(), 0u);
+      TestReadScope check;
+      EXPECT_FALSE(currentReadScope->tryPin(value(0)));
+      continue;
+    }
+    EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
+    EXPECT_EQ((int)(scenario == Case::TABLE_HOLE || scenario == Case::VALUE_HOLE), numericWaves);
+    auto sourceReads = counts->sourceReads();
+    numericWaves = 0;
+    writes.fill(0);
+    run(false);
+    EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
+    EXPECT_EQ(sourceReads, counts->sourceReads());
+    EXPECT_EQ(0, numericWaves);
+    if (scenario == Case::WARM) {
+      TestReadScope keep;
+      ASSERT_TRUE(currentReadScope->tryPin(value(2 * gap)));
+      ASSERT_TRUE(currentReadScope->tryPin(value(3 * gap)));
+      writes.fill(0);
+      run(true);
+      EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
+      EXPECT_EQ(0, numericWaves);
+      EXPECT_GT(counts->discardUnpinned(), 0u);
+      EXPECT_FALSE(currentReadScope->tryPin(value(0)));
+    }
+  }
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericLocalTableSlotGeometry) {
+  if (!GetParam()) GTEST_SKIP() << "checks native item slots";
+  CollectionHelper helper;
+  enum class Case { FIT, STRADDLE, OVERSIZE, ZERO_WIDTH };
+  for (auto scenario : {Case::FIT, Case::STRADDLE, Case::OVERSIZE, Case::ZERO_WIDTH}) {
+    SCOPED_TRACE((int)scenario);
+    constexpr uint64_t limit = cache::kResidentReadBytes;
+    constexpr uint64_t descriptorBytes = sizeof(NumBlockInfo);
+    bool zero = scenario == Case::ZERO_WIDTH;
+    bool fit = scenario == Case::FIT || zero;
+    uint64_t tableBytes = zero ? descriptorBytes :
+        (scenario == Case::OVERSIZE ? limit + descriptorBytes : limit - descriptorBytes);
+    int32_t docs = (int32_t)(tableBytes / descriptorBytes * NumColumnFormat::BLOCK_SIZE);
+    auto dir = std::make_shared<RAMDir>();
+    PostingsWriter writer(*dir, 1, 1, docs);
+    auto pad = [&](size_t bytes) {
+      auto padding = writer.getOutputStream();
+      std::vector<char> data(bytes);
+      padding->write(data.data(), data.size());
+      return writer.finishStream(std::move(padding));
+    };
+    auto header = alignUp(Postings::LUXIR_HEADER.size(), MAX_ALIGN);
+    auto leading = pad(2 * CHUNK - header);
+    ASSERT_EQ(2 * CHUNK, leading.end().offset());
+    std::vector<NumBlockInfo> descriptors(tableBytes / descriptorBytes);
+    uint64_t rawBytes = NumColumnFormat::BLOCK_SIZE * sizeof(int64_t);
+    uint64_t blockBytes = zero ? 0 : alignUp(rawBytes, CHUNK);
+    if (scenario == Case::STRADDLE) blockBytes += descriptorBytes;
+    for (auto& descriptor : descriptors) {
+      descriptor.baseBits = 7;
+      descriptor.setPayload(blockBytes, 0);
+    }
+    auto stream = writer.getOutputStream();
+    if (!zero) {
+      descriptors.front().setPayload(0, NumBlockInfo::RAW_BITS);
+      std::vector<char> payload(blockBytes);
+      std::array<int64_t, 2> first{17, -31};
+      std::memcpy(payload.data(), first.data(), sizeof(first));
+      stream->write(payload.data(), payload.size());
+    }
+    stream->write(descriptors.data(), tableBytes);
+    int64_t leaves = NumColumnFormat::LeafMeta::leafCount(docs);
+    std::vector<NumBlockZone> zones(descriptors.size() + leaves, NumBlockZone{7, 7});
+    if (!zero) {
+      zones.front() = {-31, 17};
+      std::fill_n(zones.begin() + descriptors.size(), NumColumnFormat::LEAVES_PER_BLOCK, NumBlockZone{0, 0});
+      zones[descriptors.size()] = {-31, 17};
+    }
+    stream->write(zones.data(), zones.size() * sizeof(NumBlockZone));
+    std::vector<uint32_t> orderByZone(leaves);
+    for (bool descending : {false, true}) {
+      NumColumnFormat::leafVisitOrder(std::span(zones).last(leaves), descending, orderByZone);
+      stream->write(orderByZone.data(), orderByZone.size() * sizeof(uint32_t));
+    }
+    stream->writeInt(0);
+    auto indexBytes = NumColumnFormat::LeafMeta::minimumIndexBytes(docs);
+    ASSERT_EQ(blockBytes + indexBytes, stream.pos());
+    auto slice = writer.finishStream(std::move(stream));
+    auto& written = writer.addField(SpaceOrdinal::ROOT, "sample_i");
+    written.header.type = FieldType::INT;
+    written.header.flags = FieldType::COLUMN_STORED;
+    written.setColumn(WrittenColumn{field_parts::NumberColumn{slice.location, blockBytes, indexBytes},
+                                   docs, WrittenPresence{docs, {}}, {}, {},
+                                   zero ? field_parts::ScalarBounds{7, 7} : field_parts::ScalarBounds{-31, 17}});
+    pad(CHUNK);
+    writeUnversionedRuns(writer);
+    std::vector<FileDescriptor> files;
+    ASSERT_TRUE(writer.finish(nullptr, &files));
+
+    auto counts = cache();
+    StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+    auto source = SegmentCore::source(1, 1, writer.catalogRange(), docs, files);
+    auto core = SegmentCore::create(directory, 1, 1, source);
+    auto& postings = core->rootReader();
+    const auto& field = *postings.fieldInfo("sample_i");
+    auto table = core->part(field.numberColumn()->index(), PartKind::COLUMN_INDEX).subrange(0, tableBytes);
+    auto values = core->part(field.numberColumn()->blocks(), PartKind::COLUMN).whole();
+    auto unrelated = core->part(leading.subSlice(CHUNK, 1), PartKind::CONTROL).whole();
+    EXPECT_EQ(fit, ReadScopeAccess::ItemRead::fitsSlot(table));
+    std::shared_ptr<cache::FileState> state;
+    counts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::COLUMN_INDEX) state = read.file;
+    });
+    {
+      TestReadScope warm;
+      currentReadScope->pin(table);
+      currentReadScope->pin(values);
+      currentReadScope->pin(unrelated);
+    }
+    ASSERT_TRUE(state);
+    auto& image = *cache::pinFile(*state);
+    auto [first, last] = image.protectedChunks(table.extent().offset(), table.extent().end());
+    auto charge = image.chargeFor(first, last + 1);
+    EXPECT_EQ(zero ? CHUNK : (fit ? limit : limit + CHUNK), charge);
+    auto req = localReq(helper.getSearchEngine());
+    RetrievalBatch batch(*req);
+    std::array hits = {segdoc(0, 0), segdoc(0, 1)};
+    std::array<RowIndex, 2> order{0, 1};
+    ASSERT_TRUE(RetrievalBatch::cachedNumericPoints(postings, field));
+    ASSERT_TRUE(batch.numericSource(postings, field, order, hits).local);
+    auto before = counts->readCounts();
+    auto reads = counts->sourceReads();
+    int writes = 0;
+    batch.loadNumericPoints(postings, field, order, hits, true, [&](RowIndex row, int64_t value) {
+      EXPECT_EQ(zero ? 7 : (row ? -31 : 17), value);
+      EXPECT_EQ(fit ? 0 : charge, req->readPinnedBytes());
+      if (writes++ != 0) return;
+      int slots = 0;
+      for (uint32_t i = 0, n = image.nodes->count.load(); i < n; ++i) {
+        auto* node = image.nodes->at(i);
+        if (node->lock.load() != &node->itemLock) continue;
+        cache::SpinGuard guard(node->itemLock);
+        for (uint32_t j = 0; j < node->used; ++j) slots += node->recs[j].file == image.id;
+      }
+      EXPECT_EQ(scenario == Case::FIT ? 2 : 1, slots);
+      EXPECT_GT(counts->discardUnpinned(), 0u);
+      EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, (uint32_t)(unrelated.extent().offset() / CHUNK)));
+      EXPECT_TRUE(image.rangeResident(first, last));
+      if (!zero) {
+        auto chunk = (uint32_t)(values.extent().offset() / CHUNK);
+        EXPECT_TRUE(image.rangeResident(chunk, chunk));
+      }
+    });
+    EXPECT_EQ(2, writes);
+    batch.resolve();
+    EXPECT_EQ(0u, req->readPinnedBytes());
+    EXPECT_EQ(reads, counts->sourceReads());
+    EXPECT_EQ(before.rounds, counts->readCounts().rounds);
+    EXPECT_EQ(fit, before.ledgers == counts->readCounts().ledgers);
+    EXPECT_GT(counts->discardUnpinned(), 0u);
+    EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, first));
+  }
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericLocalRefusedCheckout) {
+  if (!GetParam()) GTEST_SKIP() << "checks native item node checkout";
+  CollectionHelper helper;
+  ASSERT_TRUE(indexDenseNumericFixture(helper));
+  auto writer = helper.getIndexWriter();
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  auto memory = std::make_shared<StorageMemory>(budget);
+  auto counts = cache(false, CHUNK, std::make_shared<StorageAllocationAccount>(memory));
+  StrictDirectory directory(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+  auto index = std::make_shared<IndexReader>(directory, reopenSnapshot(*writer));
+  auto& postings = index->segments().front().postingsReader();
+  const auto& field = *postings.fieldInfo("sample_i");
+  auto table = postings.core().part(field.numberColumn()->index(), PartKind::COLUMN_INDEX)
+      .subrange(0, NumColumnFormat::descriptorBytes(field.numValues));
+  auto value = postings.core().part(field.numberColumn()->blocks(), PartKind::COLUMN).subrange(0, sizeof(int64_t));
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = index;
+  ReadScopeAccess access(req->readScope);
+  ReadScopeAccess::owner(req->readScope, table.file());
+  uint64_t tableCharge = 0;
+  {
+    auto warm = req->makeReadScope();
+    warm.pin(table);
+    tableCharge = req->readPinnedBytes();
+    warm.pin(value);
+    ASSERT_GT(req->readPinnedBytes(), tableCharge);
+  }
+  auto charge = StorageCharge(memory, budget - memory->bytes() - (sizeof(cache::Node) - 1));
+  std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
+  while (true) {
+    auto loan = std::make_unique<ReadScopeAccess::ItemRead>(access, value.file(), 1);
+    if (!*loan) break;
+    loans.push_back(std::move(loan));
+  }
+  ASSERT_FALSE(loans.empty());
+  int tableProbes = 0;
+  counts->observeChecks([&](std::string_view, ReadExtent, PartKind kind) {
+    if (kind == PartKind::COLUMN_INDEX && ++tableProbes == 1) {
+      // The failed checkout has already happened. Give the ordinary scope one pooled node.
+      loans.pop_back();
+    }
+  });
+  auto clear = scope_guard([&] { counts->observeChecks({}); });
+  auto before = counts->sourceReads();
+  auto rounds = counts->readCounts().rounds;
+  std::array docs = {segdoc(0, 0)};
+  std::array<RowIndex, 1> order{0};
+  RetrievalBatch batch(*req);
+  int writes = 0;
+  auto selection = batch.numericSource(postings, field, order, docs);
+  ASSERT_TRUE(selection.local);
+  batch.loadNumericPoints(postings, field, order, docs, selection.local, [&](RowIndex row, int64_t decoded) {
+    EXPECT_EQ(0u, row);
+    EXPECT_EQ(INT64_MIN, decoded);
+    EXPECT_GT(req->readPinnedBytes(), tableCharge);
+    ++writes;
+  });
+  EXPECT_EQ(1, writes);
+  EXPECT_EQ(1, tableProbes);
+  EXPECT_EQ(0u, req->readPinnedBytes());
+  batch.resolve();
+  EXPECT_EQ(before, counts->sourceReads());
+  EXPECT_EQ(rounds, counts->readCounts().rounds);
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericSourceErrorWinsOverPinRefusal) {
+  CollectionHelper helper;
+  ASSERT_TRUE(indexDenseNumericFixture(helper));
+  auto writer = helper.getIndexWriter();
+  auto source = std::make_shared<SourceFailureDirectory>(sourceDirectory(writer));
+  auto counts = cache();
+  StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+  auto index = std::make_shared<IndexReader>(directory, reopenSnapshot(*writer));
+  auto& postings = index->segments().front().postingsReader();
+  const auto& field = *postings.fieldInfo("sample_i");
+  auto table = postings.core().part(field.numberColumn()->index(), PartKind::COLUMN_INDEX)
+      .subrange(0, NumColumnFormat::descriptorBytes(field.numValues));
+  auto values = postings.core().part(field.numberColumn()->blocks(), PartKind::COLUMN);
+  constexpr int coldDoc = 6 * NumColumnFormat::BLOCK_SIZE;
+  auto first = values.subrange(0, sizeof(int64_t));
+  auto second = values.subrange(coldDoc * sizeof(int64_t), sizeof(int64_t));
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = index;
+  uint64_t cap = 0;
+  {
+    auto measure = req->makeReadScope();
+    measure.pin(table);
+    cap = req->readPinnedBytes();
+  }
+  req->setReadPinLimit(cap);
+  req->readScope.pin(table);
+  {
+    TestReadScope warm;
+    currentReadScope->pin(first);
+    ASSERT_FALSE(currentReadScope->tryPin(second));
+  }
+  source->refuse = true;
+  ReadRound round(req->readScope);
+  auto firstSlot = round.require(first);
+  auto secondSlot = round.require(second);
+  round.submit();
+  round.wait();
+  ASSERT_FALSE(round.ok(firstSlot));
+  ASSERT_FALSE(round.ok(secondSlot));
+  try {
+    std::rethrow_exception(round.error(firstSlot));
+  } catch (const ResourceExhaustedError& e) {
+    EXPECT_EQ("request_pin_limit_exceeded", e.code);
+  }
+  EXPECT_THROW(std::rethrow_exception(round.error(secondSlot)), std::system_error);
+  auto submitted = counts->readCounts().rounds;
+  std::array docs = {segdoc(0, 0), segdoc(0, coldDoc)};
+  std::array<RowIndex, 2> order{0, 1};
+  RetrievalBatch batch(*req);
+  batch.deferNumeric(postings, field, order, docs, batch.numericOutput([](RowIndex, int64_t) {
+    ADD_FAILURE() << "the failed wave must not scatter";
+  }));
+  try {
+    batch.resolve();
+    ADD_FAILURE() << "expected the second slot's source error";
+  } catch (const std::system_error& e) {
+    EXPECT_EQ(std::errc::resource_unavailable_try_again, e.code());
+  }
+  EXPECT_EQ(cap, req->readPinnedBytes());
+  RecordProperty("mixed_errors_rounds", (int)(counts->readCounts().rounds - submitted));
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericPinLimits) {
+  CollectionHelper helper;
+  ASSERT_TRUE(indexDenseNumericFixture(helper));
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto oracle = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ((size_t)denseNumericSegments, oracle->segments().size());
+
+  auto finiteRuns = [&] {
+    auto counts = cache();
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto index = std::make_shared<IndexReader>(directory, snapshot);
+    auto child = [&](int seg) -> PostingsReader& { return index->segments()[seg].postingsReader(); };
+    auto table = [&](int seg) {
+      const auto& field = *child(seg).fieldInfo("sample_i");
+      return child(seg).core().part(field.numberColumn()->index(), PartKind::COLUMN_INDEX)
+          .subrange(0, NumColumnFormat::descriptorBytes(field.numValues));
+    };
+    auto value = [&](int seg) {
+      return child(seg).core().part(child(seg).fieldInfo("sample_i")->numberColumn()->blocks(), PartKind::COLUMN)
+          .subrange(0, sizeof(int64_t));
+    };
+    auto charge = [&](auto... ranges) {
+      auto req = localReq(helper.getSearchEngine());
+      (req->readScope.pin(ranges), ...);
+      return req->readPinnedBytes();
+    };
+    uint64_t firstTable = charge(table(0));
+    uint64_t bothTables = charge(table(0), table(1));
+    uint64_t oneRun = charge(table(0), value(0));
+    uint64_t cap = std::max(oneRun, charge(table(1), value(1)));
+    ASSERT_GT(charge(table(0), table(1), value(0)), cap);
+
+    auto finite = [&](const char* label, int runCount, uint64_t limit, bool retain, bool refused) {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = index;
+      req->setReadPinLimit(limit);
+      if (retain) req->readScope.pin(table(0));
+      auto before = req->readPinnedBytes();
+      auto submitted = counts->readCounts().rounds;
+      std::array docs = {segdoc(0, 0), segdoc(1, 0)};
+      std::array<RowIndex, 2> order{0, 1};
+      std::vector<int64_t> actual;
+      RetrievalBatch batch(*req);
+      auto output = batch.numericOutput([&](uint32_t, int64_t value) { actual.push_back(value); });
+      for (int seg = 0; seg < runCount; ++seg) {
+        batch.deferNumeric(child(seg), *child(seg).fieldInfo("sample_i"),
+                           std::span(order).subspan(seg, 1), docs, output);
+      }
+      if (refused) {
+        try {
+          batch.resolve();
+          ADD_FAILURE() << "expected a storage pin-limit error";
+        } catch (const ResourceExhaustedError& e) {
+          EXPECT_EQ("request_pin_limit_exceeded", e.code);
+          EXPECT_NE(std::string_view(e.what()).find("retained="), std::string_view::npos);
+        }
+        EXPECT_TRUE(actual.empty());
+      } else {
+        batch.resolve();
+        EXPECT_EQ(std::vector<int64_t>(runCount, INT64_MIN), actual);
+      }
+      EXPECT_EQ(before, req->readPinnedBytes());
+      EXPECT_LE(req->readPinnedPeak(), limit);
+      auto attempts = counts->readCounts().rounds - submitted;
+      RecordProperty(label, (int)attempts);
+    };
+    // If both tables fit, the combined value attempt and its first singleton
+    // must also be refused before the two runs can resolve independently.
+    finite("two_runs", 2, cap, false, false);
+    finite("preheld_table", 1, oneRun, true, false);
+    finite("irreducible_value", 1, firstTable, true, true);
+
+    // The right scalar spans a chunk boundary because of its readable slack.
+    auto right = child(1).core().part(child(1).fieldInfo("sample_i")->numberColumn()->blocks(), PartKind::COLUMN);
+    auto start = right.whole().extent().offset();
+    int32_t rightDoc = (int32_t)((CHUNK - start % CHUNK) / sizeof(int64_t) - 1);
+    ASSERT_GE(rightDoc, 0);
+    auto rightValue = right.subrange(rightDoc * sizeof(int64_t), sizeof(int64_t));
+    auto stagedCap = charge(table(0), table(1), value(0));
+    ASSERT_GE(stagedCap, bothTables);
+    ASSERT_GE(stagedCap, charge(table(1), rightValue));
+    ASSERT_LT(stagedCap, charge(table(0), table(1), rightValue));
+    auto staged = [&] {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = index;
+      req->setReadPinLimit(stagedCap);
+      auto submitted = counts->readCounts().rounds;
+      std::array docs = {segdoc(0, 0), segdoc(1, rightDoc)};
+      std::array<RowIndex, 2> order{0, 1};
+      std::array<int, 2> writes{};
+      bool stagedWithBothTables = false;
+      Signal::listen("retrievalNumericView", [&](void*, void* range, void*) -> void* {
+        const auto& read = *static_cast<ReadRange*>(range);
+        if (read.kind() == PartKind::COLUMN && &read.file() == &value(0).file() &&
+            req->readPinnedBytes() == stagedCap) {
+          EXPECT_EQ((std::array<int, 2>{}), writes);
+          stagedWithBothTables = true;
+        }
+        return nullptr;
+      });
+      auto clear = scope_guard([] { Signal::unlisten("retrievalNumericView"); });
+      RetrievalBatch batch(*req);
+      auto output = batch.numericOutput([&](uint32_t row, int64_t actual) {
+        auto& direct = oracle->segments()[row].postingsReader();
+        IntColReader reader(direct, *direct.fieldInfo("sample_i"));
+        EXPECT_EQ(IntColReader::SparseValues(reader).valueAt(docs[row].docId()), actual);
+        ++writes[row];
+      });
+      for (int seg = 0; seg < 2; ++seg) {
+        batch.deferNumeric(child(seg), *child(seg).fieldInfo("sample_i"),
+                           std::span(order).subspan(seg, 1), docs, output);
+      }
+      batch.resolve();
+      EXPECT_EQ((std::array<int, 2>{1, 1}), writes);
+      EXPECT_TRUE(stagedWithBothTables);
+      RecordProperty("staged_left", (int)(counts->readCounts().rounds - submitted));
+      EXPECT_EQ(0u, req->readPinnedBytes());
+    };
+    staged();
+
+    // At 64 KiB a RAW block and its slack need at most two chunks.
+    if (CHUNK <= 16384) {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = index;
+      req->setReadPinLimit(firstTable + 2 * CHUNK);
+      req->readScope.pin(table(0));
+      auto before = req->readPinnedBytes();
+      auto submitted = counts->readCounts().rounds;
+      auto& postings = child(0);
+      constexpr int rows = NumColumnFormat::BLOCK_SIZE;
+      std::vector<segdoc> docs;
+      std::vector<RowIndex> order;
+      for (int i = 0; i <= rows; ++i) {
+        docs.emplace_back(0, std::max(0, i - 1)); // Repeat rank zero without leaving a byte gap.
+        order.push_back((RowIndex)i);
+      }
+      uint64_t firstPayloadBytes = 0;
+      counts->observeRounds([&](auto reads) {
+        for (const auto& read : reads) {
+          if (read.kind == PartKind::COLUMN && !firstPayloadBytes) firstPayloadBytes = read.extent.length();
+        }
+      });
+      auto clear = scope_guard([&] { counts->observeRounds({}); });
+      auto& direct = oracle->segments().front().postingsReader();
+      IntColReader reader(direct, *direct.fieldInfo("sample_i"));
+      IntColReader::SparseValues expected(reader);
+      RetrievalBatch batch(*req);
+      RowIndex written = 0;
+      batch.deferNumeric(postings, *postings.fieldInfo("sample_i"), order, docs,
+          batch.numericOutput([&](RowIndex row, int64_t value) {
+            EXPECT_EQ(written++, row);
+            EXPECT_EQ(expected.valueAt(docs[row].docId()), value);
+          }));
+      batch.resolve();
+      EXPECT_EQ((RowIndex)docs.size(), written);
+      EXPECT_EQ(rows * sizeof(int64_t), firstPayloadBytes);
+      auto attempts = counts->readCounts().rounds - submitted;
+      EXPECT_GT(attempts, 2u);
+      RecordProperty("merged_window", (int)attempts);
+      EXPECT_EQ(before, req->readPinnedBytes());
+      EXPECT_LE(req->readPinnedPeak(), firstTable + 2 * CHUNK);
+    }
+  };
+  finiteRuns();
+
+  if (!GetParam()) return;
+  auto oneByte = [&](bool headroom, bool hole) {
+    auto counts = cache(headroom);
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto index = std::make_shared<IndexReader>(directory, snapshot);
+    auto& postings = index->segments().front().postingsReader();
+    const auto& field = *postings.fieldInfo("sample_i");
+    const auto& number = *field.numberColumn();
+    auto table = postings.core().part(number.index(), PartKind::COLUMN_INDEX)
+        .subrange(0, NumColumnFormat::descriptorBytes(field.numValues));
+    int32_t doc = denseNumericDocsPerSegment / 2 + 4;
+    auto& direct = oracle->segments().front().postingsReader();
+    IntColReader reader(direct, *direct.fieldInfo("sample_i"));
+    auto info = reader.blockInfo(doc / NumColumnFormat::BLOCK_SIZE);
+    ASSERT_EQ(NumBlockInfo::RAW_BITS, info.bits());
+    auto value = postings.core().part(number.blocks(), PartKind::COLUMN).subrange(
+        info.payloadOffset() + doc % NumColumnFormat::BLOCK_SIZE * sizeof(int64_t), sizeof(int64_t));
+    auto expected = IntColReader::SparseValues(reader).valueAt(doc);
+    {
+      TestReadScope warm;
+      currentReadScope->pin(table);
+      if (!hole) currentReadScope->pin(value);
+    }
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    req->setReadPinLimit(1);
+    if (headroom) {
+      EXPECT_EQ(!hole, req->readScope.tryPin(value).has_value());
+      EXPECT_STREQ("headroom", req->readScope.protection());
+    }
+    auto fetches = counts->sourceReads();
+    auto submitted = counts->readCounts().rounds;
+    std::array docs = {segdoc(0, doc)};
+    std::array<RowIndex, 1> order{0};
+    std::vector<int64_t> output;
+    RetrievalBatch batch(*req);
+    batch.deferNumeric(postings, field, order, docs,
+        batch.numericOutput([&](uint32_t, int64_t value) { output.push_back(value); }));
+    if (headroom) {
+      batch.resolve();
+      EXPECT_EQ(std::vector<int64_t>{expected}, output);
+      EXPECT_EQ(fetches + hole, counts->sourceReads());
+      EXPECT_STREQ("headroom", req->readScope.protection());
+    } else {
+      try {
+        batch.resolve();
+        ADD_FAILURE() << "expected a storage pin-limit error";
+      } catch (const ResourceExhaustedError& e) {
+        EXPECT_EQ("request_pin_limit_exceeded", e.code);
+      }
+      EXPECT_TRUE(output.empty());
+    }
+    auto attempts = counts->readCounts().rounds - submitted;
+    EXPECT_EQ(headroom ? 2u : 1u, attempts);
+    RecordProperty(headroom ? (hole ? "headroom_hole" : "headroom_warm") : "recording_one_byte", (int)attempts);
+    EXPECT_EQ(0u, req->readPinnedBytes());
+    EXPECT_EQ(0u, req->readPinnedPeak());
+  };
+  oneByte(true, false);
+  oneByte(true, true);
+  oneByte(false, false);
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericPackedWindowsAndResidentDamage) {
+  CollectionHelper helper;
+  constexpr int count = NumColumnFormat::BLOCK_SIZE + 12;
+  std::vector<Doc> docs;
+  for (int i = 0; i < count; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "packed_i", (int64_t)(i % 4), "zero_i", (int64_t)7));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ(1u, direct->segments().size());
+  auto& oracle = direct->segments().front().postingsReader();
+  const auto& packed = *oracle.fieldInfo("packed_i");
+  const auto& zero = *oracle.fieldInfo("zero_i");
+  auto info = IntColReader(oracle, packed).blockInfo(0);
+  ASSERT_EQ(2, info.bits());
+  ASSERT_EQ(0, IntColReader(oracle, zero).blockInfo(0).bits());
+
+  {
+    auto counts = cache();
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto index = std::make_shared<IndexReader>(directory, snapshot);
+    auto& postings = index->segments().front().postingsReader();
+    std::array hits = {segdoc(0, 16), segdoc(0, 1), segdoc(0, 1), segdoc(0, 2), segdoc(0, 4),
+                       segdoc(0, 5), segdoc(0, 6), segdoc(0, 7), segdoc(0, 8), segdoc(0, 9)};
+    std::array<RowIndex, hits.size()> order{1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
+    using Span = std::pair<uint64_t, uint64_t>;
+    std::vector<Span> demanded;
+    counts->observeRounds([&](auto reads) {
+      for (auto& read : reads) {
+        if (read.kind == PartKind::COLUMN) demanded.emplace_back(read.extent.offset(), read.extent.length());
+      }
+    });
+    for (std::string_view name : {"packed_i", "zero_i"}) {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = index;
+      req->setReadPinLimit(16 * CHUNK);
+      RetrievalBatch batch(*req);
+      std::vector<int64_t> output(hits.size(), -1);
+      auto submitted = counts->readCounts().rounds;
+      batch.deferNumeric(postings, *postings.fieldInfo(name), order, hits,
+          batch.numericOutput([&](uint32_t row, int64_t value) { output[row] = value; }));
+      batch.resolve();
+      if (name == "packed_i") {
+        auto offset = packed.numberColumn()->blocks().location.offset() + info.payloadOffset();
+        EXPECT_EQ((std::vector<Span>{{offset, 3}, {offset + 4, 1}}), demanded);
+        for (size_t i = 0; i < hits.size(); ++i) EXPECT_EQ(hits[i].docId() % 4, output[i]);
+        EXPECT_EQ(2u, counts->readCounts().rounds - submitted);
+      } else {
+        EXPECT_TRUE(demanded.empty());
+        EXPECT_EQ(std::vector<int64_t>(hits.size(), 7), output);
+        EXPECT_EQ(1u, counts->readCounts().rounds - submitted);
+      }
+      EXPECT_EQ(0u, req->readPinnedBytes());
+      demanded.clear();
+    }
+  }
+
+  if (!GetParam()) return; // The warm dense bulk projection uses native headroom.
+  auto& core = oracle.core();
+  auto descriptor = packed.numberColumn()->index().location;
+  auto name = Postings::getIndexFileName(core.segmentName(), descriptor.filenum());
+  auto damaged = std::make_shared<RAMDir>();
+  for (const auto& file : snapshot.files) {
+    if (file.name != name) {
+      damaged->copyFile(*source, file.name);
+      continue;
+    }
+    auto original = source->openFile(name, {.size = file.size});
+    TestReadScope read;
+    auto bytes = currentReadScope->pin(ReadPart::wholeFile(*original, PartKind::CONTROL).whole());
+    auto copy = damaged->createFile(name);
+    OutputStream stream(copy.get());
+    auto offset = descriptor.offset();
+    info.setPayload(info.payloadOffset(), 63);
+    stream.write(bytes.data(), offset);
+    stream.write((const char*)&info, sizeof(info));
+    stream.write(bytes.data() + offset + sizeof(info), bytes.size() - offset - sizeof(info));
+    stream.close();
+    damaged->finishFile(*copy);
+  }
+  auto counts = cache(true);
+  StrictDirectory directory(damaged, counts, StrictWholeFiles::DENY);
+  auto index = std::make_shared<IndexReader>(directory, snapshot);
+  auto& postings = index->segments().front().postingsReader();
+  const auto& field = *postings.fieldInfo("packed_i");
+  {
+    TestReadScope warm;
+    postings.core().slice(field.numberColumn()->blocks(), PartKind::COLUMN);
+    postings.core().slice(field.numberColumn()->index(), PartKind::COLUMN_INDEX);
+  }
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = index;
+  RetrievalBatch batch(*req);
+  std::array<RowIndex, 1> order{0};
+  auto fetches = counts->sourceReads();
+  try {
+    batch.numericSource(postings, field, order, std::array{segdoc(0, 0)});
+    ADD_FAILURE() << "expected a corrupt numeric descriptor";
+  } catch (const SegmentCorruptError& e) {
+    std::string_view message = e.what();
+    EXPECT_NE(message.find("invalid numeric block width"), std::string_view::npos);
+    EXPECT_NE(message.find("field 'packed_i'"), std::string_view::npos);
+    EXPECT_NE(message.find(std::format("file '{}'", name)), std::string_view::npos);
+    EXPECT_NE(message.find(std::format("Segment '{}'", core.segmentName())), std::string_view::npos);
+  }
+  int32_t good = NumColumnFormat::BLOCK_SIZE + 1;
+  auto views = batch.numericSource(postings, field, order, std::array{segdoc(0, good)}).whole;
+  ASSERT_TRUE(views);
+  int64_t value = -1;
+  IntColReader::projectDense((*views)[0], (*views)[1], count, std::array{good},
+      [&](size_t, int32_t, int64_t decoded) { value = decoded; });
+  EXPECT_EQ(good % 4, value);
+  EXPECT_EQ(fetches, counts->sourceReads());
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericPointOutput) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(5);
+  for (int seg = 0; seg < 3; ++seg) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 12; ++i) {
+      auto id = std::format("{}-{}", seg, i);
+      auto doc = flatdoc("id", id, "order_i", (int64_t)(i % 3));
+      if (seg != 1) {
+        doc.emplace_back("sample_i", i % 2 ? INT64_MIN + i : INT64_MAX - i);
+        doc.emplace_back("sample_f", i < 2 ? std::bit_cast<float>((uint32_t)i << 31) : (float)i / 13);
+      }
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ(3u, direct->segments().size());
+  auto prefix = direct->segments().front().segmentCore().segmentName();
+  for (bool headroom : {false, true}) {
+    auto counts = cache(headroom);
+    MixedDirectory directory(source, counts, std::string(prefix));
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    auto query = [&](const auto& index, api::DocFormat format) {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = index;
+      auto& op = req->topDocs().allQuery().fields({"sample_i", "sample_f"}).limit(36).documentFormat(format);
+      qb::sort(op, "order_i", qb::DESC);
+      req->execute(-1);
+      return req;
+    };
+    for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS}) {
+      auto expected = query(direct, format);
+      auto actual = query(cached, format);
+      ASSERT_OK(expected);
+      ASSERT_OK(actual);
+      EXPECT_EQ(36, actual->docList()->row_count);
+      EXPECT_EQ(rows(expected->getAllDocs()), rows(actual->getAllDocs()));
+      if (format == api::DocFormat::COLUMNS) {
+        auto values = [](const auto& req) { return std::get<api::ColFloat>(req->docList()->columns.at("sample_f").kind).v; };
+        EXPECT_TRUE(std::ranges::equal(values(expected), values(actual), [](float a, float b) {
+          return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
+        }));
+      }
+    }
+  }
+}
+
+TEST_P(RetrievalBatchTest, SparseNumericProjection) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(4);
+  constexpr std::array density = {1, 10, 100, 500, 990};
+  constexpr std::array<std::string_view, 5> names = {"tiny_i", "thin_i", "sparse_i", "half_i", "near_i"};
+  for (int seg = 0; seg < 2; ++seg) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1000; ++i) {
+      auto doc = flatdoc("id", std::format("{}-{:04}", seg, i), "order_i", (int64_t)((i * 113) % 1000));
+      for (size_t f = 0; f < names.size(); ++f) {
+        if (i % (1000 / density[f]) == 0 && (density[f] != 990 || i % 100 != 99)) {
+          doc.emplace_back(std::string(names[f]), (int64_t)(i == 0 ? 0 : seg * 100 - i));
+        }
+      }
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  for (bool headroom : {false, true}) {
+    auto counts = cache(headroom);
+    MixedDirectory directory(source, counts, std::string(direct->segments()[1].segmentCore().segmentName()));
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS}) {
+      for (bool scatter : {false, true}) {
+        auto query = [&](const auto& reader) {
+          auto req = localReq(helper.getSearchEngine());
+          req->reader = reader;
+          auto& top = req->topDocs().allQuery().fields(
+              {"id", "tiny_i", "thin_i", "sparse_i", "half_i", "near_i"}).limit(100).documentFormat(format);
+          qb::sort(top, scatter ? "order_i" : "id", qb::ASC);
+          req->execute(-1);
+          return req;
+        };
+        auto expected = query(direct);
+        auto actual = query(cached);
+        ASSERT_OK(expected);
+        ASSERT_OK(actual);
+        EXPECT_EQ(rows(expected->getAllDocs()), rows(actual->getAllDocs()));
+        auto before = counts->sourceReads();
+        auto repeat = query(cached);
+        ASSERT_OK(repeat);
+        EXPECT_EQ(rows(expected->getAllDocs()), rows(repeat->getAllDocs()));
+        EXPECT_EQ(before, counts->sourceReads());
+      }
+    }
+  }
+}
+
+TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
+  CollectionHelper helper;
+  auto dir = std::make_shared<RAMDir>();
+  constexpr int bucketSize = screaming::BitSet::BUCKET_SIZE;
+  constexpr int container = screaming::BitSet::DENSE_CONTAINER_SIZE;
+  constexpr int cardinality = 8192;
+  int stride = (int)(2 * CHUNK / container) + 1;
+  int buckets = 4 * stride + 2;
+  int docs = buckets * bucketSize;
+  PostingsWriter writer(*dir, 1, 1, docs);
+  auto pad = [&] {
+    auto out = writer.getOutputStream();
+    out->writeBytes(std::string(2 * CHUNK, 'x'));
+    writer.finishStream(std::move(out));
+  };
+  pad();
+  // Cap staging for the value stream to force it through a real spill file.
+  writer.setOutputAccounting([](int64_t delta, bool staging) { return !staging || delta <= 0; });
+  auto& field = writer.addField(SpaceOrdinal::ROOT, "sparse_i");
+  field.header.type = FieldType::INT;
+  field.header.flags = FieldType::COLUMN_STORED;
+  auto out = writer.getOutputStream();
+  IntColWriter numbers(*out, field.header, false);
+  auto number = [](int rank) { return (int64_t)SplitMix64((uint64_t)rank)(); };
+  for (int i = 0; i < buckets * cardinality; ++i) numbers.addInt64(number(i));
+  auto written = numbers.finish(writer, std::move(out));
+  writer.setOutputAccounting({});
+  MemPool pool;
+  auto presence = PresenceWriter::write(pool, writer, SpaceOrdinal::ROOT, buckets * cardinality, [&](auto doc) {
+    for (int bucket = 0; bucket < buckets; ++bucket) {
+      for (int i = 0; i < cardinality; ++i) doc(bucket * bucketSize + i * 2);
+    }
+  });
+  field.setColumn(WrittenColumn{written.column, written.numValues, presence, {}, {}, written.bounds});
+  pad();
+  writeUnversionedRuns(writer);
+  std::vector<FileDescriptor> files;
+  ASSERT_TRUE(writer.finish(nullptr, &files));
+  auto source = SegmentCore::source(1, 1, writer.catalogRange(), docs, files);
+  auto direct = SegmentCore::create(*dir, 1, 1, source);
+  auto& directPostings = direct->rootReader();
+  IntColReader oracle(directPostings, *directPostings.fieldInfo("sparse_i"));
+  enum class Case { COLD, LATE_HOLE, PRESENCE_PREFIX, VALUE_PREFIX, EMPTY, CANCEL, RECLAIM, FINITE, REFUSED };
+  for (auto scenario : {Case::COLD, Case::LATE_HOLE, Case::PRESENCE_PREFIX, Case::VALUE_PREFIX,
+                        Case::EMPTY, Case::CANCEL, Case::RECLAIM, Case::FINITE, Case::REFUSED}) {
+    SCOPED_TRACE((int)scenario);
+    auto counts = cache(scenario == Case::LATE_HOLE && GetParam());
+    StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+    auto core = SegmentCore::create(directory, 1, 1, source);
+    auto& postings = core->rootReader();
+    const auto& info = *postings.fieldInfo("sparse_i");
+    auto bitmap = info.docsBitmap();
+    ASSERT_NE(bitmap.location.filenum(), info.numberColumn()->index().location.filenum());
+    auto bitmapPart = core->part(bitmap, PartKind::DOCS_BITMAP);
+    if (scenario == Case::LATE_HOLE || scenario == Case::PRESENCE_PREFIX || scenario == Case::VALUE_PREFIX) {
+      TestReadScope warm;
+      auto length = buckets * sizeof(screaming::BitSet::BucketDescriptor) + sizeof(uint16_t);
+      currentReadScope->pin(bitmapPart.subrange(bitmap.bytes - length, length));
+      if (scenario == Case::PRESENCE_PREFIX) {
+        currentReadScope->pin(bitmapPart.subrange(stride * container, container));
+      } else {
+        currentReadScope->pin(core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole());
+      }
+      if (scenario == Case::VALUE_PREFIX) {
+        currentReadScope->pin(bitmapPart.whole());
+        int rank = stride * cardinality;
+        auto block = oracle.blockInfo(rank / NumColumnFormat::BLOCK_SIZE);
+        ASSERT_EQ(NumBlockInfo::RAW_BITS, block.bits());
+        auto part = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
+        currentReadScope->pin(part.subrange(block.payloadOffset(), sizeof(int64_t)));
+      }
+    }
+    auto req = localReq(helper.getSearchEngine());
+    req->waitCancellation = std::stop_source();
+    if (scenario == Case::FINITE) req->setReadPinLimit(2 * CHUNK);
+    if (scenario == Case::REFUSED) req->setReadPinLimit(1);
+    int firstDoc = stride * bucketSize;
+    std::array hits = {segdoc(0, firstDoc + (scenario == Case::EMPTY)), segdoc(0, firstDoc + 1),
+                       segdoc(0, firstDoc), segdoc(0, 3 * stride * bucketSize), segdoc(0, 2 * stride * bucketSize)};
+    std::array<RowIndex, 5> rows{2, 0, 1, 4, 3};
+    std::span<const RowIndex> selected(rows);
+    if (scenario == Case::EMPTY) selected = selected.subspan(1, 2);
+    if (scenario == Case::LATE_HOLE) selected = selected.first(3);
+    std::array<int, 5> writes{};
+    unsigned waves = 0;
+    uint64_t bitmapDemand = 0;
+    unsigned numberDemand = 0;
+    counts->observeRounds([&](auto reads) {
+      ++waves;
+      for (const auto& read : reads) {
+        if (read.kind == PartKind::DOCS_BITMAP) bitmapDemand += read.extent.length();
+        if (read.kind == PartKind::COLUMN || read.kind == PartKind::COLUMN_INDEX) ++numberDemand;
+      }
+    });
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+      if ((scenario == Case::RECLAIM && waves == 2) || (scenario == Case::LATE_HOLE && waves == 0)) {
+        EXPECT_EQ(0u, req->readPinnedBytes());
+      }
+      if (scenario == Case::RECLAIM && waves == 2) {
+        EXPECT_GT(counts->discardUnpinned(), 0u);
+        EXPECT_FALSE(req->readScope.tryPin(bitmapPart.subrange(bitmap.bytes - 2, 2)));
+      }
+      return nullptr;
+    });
+    Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
+      auto kind = static_cast<ReadRange*>(arg)->kind();
+      if (scenario == Case::EMPTY) {
+        EXPECT_EQ(PartKind::DOCS_BITMAP, kind);
+      }
+      if (scenario == Case::CANCEL && kind == PartKind::DOCS_BITMAP) {
+        req->waitCancellation.request_stop();
+      }
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] {
+      Signal::unlisten("retrievalReadWave");
+      Signal::unlisten("retrievalNumericView");
+    });
+    RetrievalBatch batch(*req);
+    batch.loadSparseNumericPoints(postings, info, selected, hits, [&](uint32_t row, int64_t value) {
+      EXPECT_EQ(number((hits[row].docId() / bucketSize) * cardinality), value);
+      ++writes[row];
+    });
+    if (scenario == Case::PRESENCE_PREFIX || scenario == Case::VALUE_PREFIX) {
+      auto expected = scenario == Case::VALUE_PREFIX ? std::array<int, 5>{1, 0, 1, 0, 0} : std::array<int, 5>{};
+      EXPECT_EQ(expected, writes);
+      EXPECT_EQ(0u, waves);
+      EXPECT_EQ(0u, req->readPinnedBytes());
+    }
+    if (scenario == Case::CANCEL) {
+      EXPECT_THROW(batch.resolve(), RequestError);
+      EXPECT_EQ(0u, numberDemand);
+    } else if (scenario == Case::REFUSED) {
+      try {
+        batch.resolve();
+        ADD_FAILURE() << "expected a pin-limit refusal";
+      } catch (const ResourceExhaustedError& error) {
+        EXPECT_EQ("request_pin_limit_exceeded", error.code);
+      }
+      EXPECT_EQ(0u, numberDemand);
+      EXPECT_EQ((std::array<int, 5>{}), writes);
+    } else {
+      batch.resolve();
+      if (scenario == Case::EMPTY) {
+        EXPECT_EQ(0u, numberDemand);
+        EXPECT_EQ(2u, waves);
+      } else if (scenario == Case::LATE_HOLE) {
+        EXPECT_EQ((std::array<int, 5>{1, 0, 1, 0, 0}), writes);
+        EXPECT_GT(bitmapDemand, 0u);
+        EXPECT_LE(bitmapDemand, sizeof(uint16_t) + sizeof(uint64_t));
+      } else {
+        EXPECT_EQ((std::array<int, 5>{1, 0, 1, 1, 1}), writes);
+        if (scenario == Case::COLD) {
+          EXPECT_EQ(4u, waves);
+        }
+        if (scenario == Case::VALUE_PREFIX) {
+          EXPECT_EQ(0u, bitmapDemand);
+          EXPECT_EQ(1u, waves);
+        }
+        if (scenario == Case::PRESENCE_PREFIX) {
+          EXPECT_GT(bitmapDemand, 0u);
+          EXPECT_LT(bitmapDemand, (uint64_t)container);
+        }
+        if (scenario == Case::FINITE) {
+          EXPECT_GT(waves, 4u);
+        }
+      }
+    }
+    EXPECT_EQ(0u, req->readPinnedBytes());
+  }
+
+  // The reference engine has no headroom owner.
+  if (!GetParam()) return;
+  enum class Warm { EMPTY, CANCEL_EMPTY, CANCEL_PRESENT, CANCEL_VALUES, NUMBER_HOLE, RECLAIM, THROW, REFUSE_LOAN };
+  constexpr std::pair<Warm, bool> warmCases[] = {
+      {Warm::EMPTY, false}, {Warm::CANCEL_EMPTY, false}, {Warm::CANCEL_PRESENT, false},
+      {Warm::CANCEL_VALUES, false}, {Warm::RECLAIM, false}, {Warm::THROW, false}, {Warm::REFUSE_LOAN, false},
+      {Warm::EMPTY, true}, {Warm::CANCEL_EMPTY, true}, {Warm::CANCEL_PRESENT, true}, {Warm::CANCEL_VALUES, true},
+      {Warm::NUMBER_HOLE, true},
+  };
+  for (auto [scenario, headroom] : warmCases) {
+    SCOPED_TRACE((int)scenario);
+    SCOPED_TRACE(headroom);
+    bool missing = scenario == Warm::EMPTY || scenario == Warm::CANCEL_EMPTY;
+    constexpr uint64_t budget = 8ULL << 20;
+    auto memory = std::make_shared<StorageMemory>(budget);
+    auto bitmapCounts = cache(headroom, CHUNK, std::make_shared<StorageAllocationAccount>(memory));
+    auto numberCounts = cache(headroom && !missing);
+    auto numberFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), written.column.index().location.filenum());
+    auto numberDirectory = std::make_shared<StrictDirectory>(dir, numberCounts, StrictWholeFiles::DENY);
+    MixedDirectory directory(numberDirectory, bitmapCounts, numberFile);
+    auto core = SegmentCore::create(directory, 1, 1, source);
+    auto& postings = core->rootReader();
+    const auto& info = *postings.fieldInfo("sparse_i");
+    auto bitmap = core->part(info.docsBitmap(), PartKind::DOCS_BITMAP).whole();
+    auto payload = core->part(info.numberColumn()->blocks(), PartKind::COLUMN).whole();
+    auto index = core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole();
+    ASSERT_NE(&bitmap.file(), &index.file());
+    std::shared_ptr<cache::FileState> images[2];
+    bitmapCounts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::DOCS_BITMAP) images[0] = read.file;
+    });
+    numberCounts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::COLUMN) images[1] = read.file;
+    });
+    {
+      TestReadScope warm;
+      currentReadScope->pin(bitmap);
+      if (scenario == Warm::CANCEL_PRESENT || scenario == Warm::CANCEL_VALUES ||
+          scenario == Warm::RECLAIM || scenario == Warm::THROW || scenario == Warm::REFUSE_LOAN) {
+        currentReadScope->pin(payload);
+        currentReadScope->pin(index);
+      }
+    }
+    auto loans = [&](int file) {
+      if (!images[file]) return 0;
+      auto& nodes = *cache::pinFile(*images[file])->nodes;
+      int live = 0;
+      for (uint32_t i = 0, end = nodes.count.load(); i < end; ++i) {
+        auto* node = nodes.at(i);
+        live += node->lock.load() == &node->itemLock;
+      }
+      return live;
+    };
+
+    auto req = localReq(helper.getSearchEngine());
+    req->waitCancellation = std::stop_source();
+    std::optional<StorageCharge> charge;
+    std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> borrowed;
+    bool ordinaryProbe = false;
+    if (scenario == Warm::REFUSE_LOAN) {
+      ReadScopeAccess access(req->readScope);
+      access.owner(bitmap.file());
+      auto first = std::make_unique<ReadScopeAccess::ItemRead>(access, bitmap.file(), 1);
+      ASSERT_TRUE(*first);
+      borrowed.push_back(std::move(first));
+      charge.emplace(memory, budget - memory->bytes() - (sizeof(cache::Node) - 1));
+      for (;;) {
+        auto loan = std::make_unique<ReadScopeAccess::ItemRead>(access, bitmap.file(), 1);
+        if (!*loan) break;
+        borrowed.push_back(std::move(loan));
+      }
+      bitmapCounts->observeChecks([&](std::string_view, ReadExtent, PartKind kind) {
+        if (!ordinaryProbe && kind == PartKind::DOCS_BITMAP) {
+          // The local checkout has failed. Return a pooled node before the ordinary pin.
+          borrowed.pop_back();
+          ordinaryProbe = true;
+        }
+      });
+    }
+    auto uncheck = scope_guard([&] { bitmapCounts->observeChecks({}); });
+    bool cancelAtBitmap = scenario == Warm::CANCEL_EMPTY || scenario == Warm::CANCEL_PRESENT;
+    std::array hits = {segdoc(0, stride * bucketSize + missing)};
+    std::array<RowIndex, 1> selected = {0};
+    unsigned bitmapViews = 0, numberViews = 0, writes = 0;
+    Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
+      auto kind = static_cast<ReadRange*>(arg)->kind();
+      if (kind == PartKind::DOCS_BITMAP) {
+        ++bitmapViews;
+        if (scenario == Warm::RECLAIM && bitmapViews == 2) {
+          EXPECT_EQ(1, loans(0));
+          EXPECT_GT(bitmapCounts->discardUnpinned(), 0u);
+        }
+      } else {
+        ++numberViews;
+      }
+      if ((cancelAtBitmap && kind == PartKind::DOCS_BITMAP) ||
+          (scenario == Warm::CANCEL_VALUES && kind == PartKind::COLUMN_INDEX)) {
+        req->waitCancellation.request_stop();
+      }
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("retrievalNumericView"); });
+    auto before = numberCounts->readCounts().ledgers;
+    auto load = [&](RetrievalBatch& batch) {
+      batch.loadSparseNumericPoints(postings, info, selected, hits, [&](uint32_t row, int64_t value) {
+        EXPECT_EQ(0u, row);
+        EXPECT_EQ(number(stride * cardinality), value);
+        ++writes;
+        if (scenario == Warm::RECLAIM || scenario == Warm::THROW) {
+          EXPECT_EQ(0, loans(0));
+          EXPECT_EQ(1, loans(1));
+          EXPECT_GT(numberCounts->discardUnpinned(), 0u);
+        }
+        if (scenario == Warm::THROW) throw std::logic_error("sparse writer");
+      });
+    };
+    auto sourceReads = bitmapCounts->sourceReads() + numberCounts->sourceReads();
+    RetrievalBatch batch(*req);
+    if (cancelAtBitmap || scenario == Warm::CANCEL_VALUES) {
+      try {
+        load(batch);
+        ADD_FAILURE() << "expected synchronous cancellation";
+      } catch (const RequestError& error) {
+        EXPECT_STREQ("request cancelled", error.what());
+      }
+    } else if (scenario == Warm::THROW) {
+      EXPECT_THROW(load(batch), std::logic_error);
+    } else {
+      load(batch);
+      batch.resolve();
+    }
+    EXPECT_EQ(headroom ? 1u : 2u, bitmapViews);
+    bool wrote = scenario == Warm::NUMBER_HOLE || scenario == Warm::RECLAIM || scenario == Warm::THROW ||
+        scenario == Warm::REFUSE_LOAN;
+    EXPECT_EQ(wrote ? 1u : 0u, writes);
+    if (scenario == Warm::REFUSE_LOAN) {
+      EXPECT_TRUE(ordinaryProbe);
+      EXPECT_EQ(sourceReads, bitmapCounts->sourceReads() + numberCounts->sourceReads());
+      borrowed.clear();
+    }
+    EXPECT_EQ(0, loans(0));
+    EXPECT_EQ(0, loans(1));
+    if (missing || cancelAtBitmap) {
+      EXPECT_EQ(0u, numberViews);
+      EXPECT_EQ(before, numberCounts->readCounts().ledgers);
+    } else {
+      EXPECT_GT(numberViews, 0u);
+    }
+    EXPECT_EQ(0u, req->readPinnedBytes());
+  }
+}
+
+TEST_P(RetrievalBatchTest, SparseNumericCopiesOversizedIdArray) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  CollectionHelper helper;
+  auto dir = std::make_shared<RAMDir>();
+  constexpr int count = screaming::BitSet::BUCKET_SPARSE_MAX;
+  constexpr int docs = screaming::BitSet::BUCKET_SIZE;
+  PostingsWriter writer(*dir, 1, 1, docs);
+  auto& field = writer.addField(SpaceOrdinal::ROOT, "sparse_i");
+  field.header.type = FieldType::INT;
+  field.header.flags = FieldType::COLUMN_STORED;
+  auto out = writer.getOutputStream();
+  IntColWriter numbers(*out, field.header, false);
+  for (int i = 0; i < count; ++i) numbers.addInt64(i * 3);
+  auto written = numbers.finish(writer, std::move(out));
+  auto pad = writer.getOutputStream();
+  pad->writeBytes(std::string(CHUNK / 2, 'x'));
+  writer.finishStream(std::move(pad));
+  MemPool pool;
+  auto presence = PresenceWriter::write(pool, writer, SpaceOrdinal::ROOT, count, [&](auto add) {
+    for (int i = 0; i < count; ++i) add(i * 2);
+  });
+  field.setColumn(WrittenColumn{written.column, written.numValues, presence, {}, {}, written.bounds});
+  writeUnversionedRuns(writer);
+  std::vector<FileDescriptor> files;
+  ASSERT_TRUE(writer.finish(nullptr, &files));
+  auto counts = cache();
+  StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(directory, 1, 1, SegmentCore::source(1, 1, writer.catalogRange(), docs, files));
+  auto& postings = core->rootReader();
+  const auto& info = *postings.fieldInfo("sparse_i");
+  auto ids = core->part(info.docsBitmap(), PartKind::DOCS_BITMAP).subrange(0, count * sizeof(uint16_t));
+  ASSERT_EQ(2 * CHUNK, ids.extent().length());
+  auto start = ids.extent().offset();
+  auto last = start + ids.extent().protectedLength() - 1;
+  ASSERT_EQ(start / CHUNK + 2, last / CHUNK);
+
+  auto req = localReq(helper.getSearchEngine());
+  req->setReadPinLimit(2 * CHUNK);
+  std::array hits = {segdoc(0, 8190), segdoc(0, 1), segdoc(0, 0), segdoc(0, 4096), segdoc(0, 4096)};
+  std::array<RowIndex, 5> selected = {2, 1, 3, 4, 0};
+  std::array<int64_t, 5> values;
+  values.fill(-1);
+  unsigned fragments = 0;
+  Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
+    auto& range = *static_cast<ReadRange*>(arg);
+    if (range.kind() == PartKind::DOCS_BITMAP && range.extent().length() == CHUNK) {
+      EXPECT_EQ(start + fragments * CHUNK, range.extent().offset());
+      ++fragments;
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("retrievalNumericView"); });
+  RetrievalBatch batch(*req);
+  batch.loadSparseNumericPoints(postings, info, selected, hits, [&](uint32_t row, int64_t value) {
+    EXPECT_EQ(-1, values[row]);
+    values[row] = value;
+  });
+  batch.resolve();
+  EXPECT_EQ((std::array<int64_t, 5>{4095 * 3, -1, 0, 2048 * 3, 2048 * 3}), values);
+  EXPECT_EQ(2u, fragments);
+  EXPECT_EQ(2 * CHUNK, req->readPinnedPeak());
+  EXPECT_EQ(0u, req->readPinnedBytes());
 }
 
 INSTANTIATE_TEST_SUITE_P(Engines, RetrievalBatchTest, ::testing::Bool(),

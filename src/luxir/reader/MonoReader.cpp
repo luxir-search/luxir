@@ -41,7 +41,7 @@ int64_t MonoReader::checkedValueAt(int64_t rank, SegmentReadContext context) con
     context.invalid("invalid monotonic endpoint block encoding");
   }
   auto count = values.valuesInBlock(block);
-  auto bytes = bits == NumBlockInfo::RAW_BITS ? count * sizeof(int64_t) : LinearPack::packedByteSize(count, bits);
+  auto bytes = encodedNumericBlockBytes(info, count);
   auto limit = values.payloadBytes();
   if (info.payloadOffset() > limit || bytes > limit - info.payloadOffset()) {
     context.invalid("monotonic endpoint block payload exceeds its index");

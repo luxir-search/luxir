@@ -447,6 +447,7 @@ public:
   static constexpr uint32_t RANK_INDEX_SHIFT = 3; // for a dense (bitset) block, store a cumulative popcnt every 8 words
   static constexpr uint32_t RANK_INDEX_ENTRIES = Bits::fixedNumWords >> RANK_INDEX_SHIFT; // uint16 entries in a dense block's rank index
   static constexpr uint32_t RANK_INDEX_SIZE = RANK_INDEX_ENTRIES * sizeof(uint16_t);
+  static constexpr uint32_t RANK_INDEX_OFFSET = Bits::sizeInBytes;
   static constexpr uint32_t SPARSE_CONTAINER_SIZE = Bits::sizeInBytes;
   static constexpr uint32_t DENSE_CONTAINER_SIZE = Bits::sizeInBytes + RANK_INDEX_SIZE;
 
@@ -469,10 +470,10 @@ public:
   // Iterator::rank(), selectInBucket(), and the writer all locate it through here.
   // A pure reinterpret_cast, so it inlines to nothing - no cost to the rank() hot path.
   static const uint16_t* denseRankIndex(const Bits::word_type* words) {
-    return reinterpret_cast<const uint16_t*>(words + Bits::fixedNumWords);
+    return reinterpret_cast<const uint16_t*>((const char*)words + RANK_INDEX_OFFSET);
   }
   static uint16_t* denseRankIndex(Bits::word_type* words) {
-    return reinterpret_cast<uint16_t*>(words + Bits::fixedNumWords);
+    return reinterpret_cast<uint16_t*>((char*)words + RANK_INDEX_OFFSET);
   }
 
 
@@ -923,7 +924,6 @@ public:
 #endif
   }
 
-protected:
   // The number of bytes taken up by a block, including its alignment padding
   // (every block occupies a multiple of BLOCK_ALIGN bytes - see the invariant
   // comment above; the builder's flushBucket writes matching padding).
