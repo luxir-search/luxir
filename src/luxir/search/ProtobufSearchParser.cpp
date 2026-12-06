@@ -582,6 +582,7 @@ public:
         options.fieldResolver = &parseView.fields;
         options.view = &parseView;
         options.shareProducers = !disableAggregateSharingForTests;
+        options.memoryTracker = &req.memoryTracker;
         AggregateProgram* program =
             AggregateExprParser(options, req.arena).parse(exprOp.expr);
         auto fields = resolveAggregateFields(*program, req.requestPool, *view());

@@ -340,6 +340,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
   (`cardinality`), `percentile`, and exact `percentile_rank` over value
   expressions (`sum(price_f * qty_i) / sum(qty_i)`), at query level or per
   bucket; facets can sort by a named metric.
+- [Mergeable sketch states](guide/faceting.md#mergeable-sketch-states):
+  `percentile_state` and `cardinality_state` export versioned t-digest and
+  distinct-count states, and `percentile_merge` / `cardinality_merge` merge
+  states from other collections or shards server-side.
 - Easy [multi-select navigation](guide/faceting.md#easy-multi-select-with-selected):
   put choices in each facet's `selected` array. Luxir builds the filters and
   automatically counts alternatives with the other facets' selections applied.

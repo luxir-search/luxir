@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory_resource>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -16,10 +18,13 @@
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/schema/Schema.h"
+#include "luxir/search/RequestMemTracker.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/Cursor.h"
 #include "luxir/util/proto.h"
 #include "luxir/value/AggregateExpr.h"
 #include "luxir/value/AggregateFunctionRegistry.h"
+#include "luxir/value/AggregateSketchState.h"
 #include "luxir/value/ValueExprGrammar.h"
 #include "luxir/value/ValueExprParser.h"
 #include "luxir/value/ValueLex.h"
@@ -34,6 +39,8 @@ struct AggregateExprOptions {
   FieldResolver* fieldResolver = nullptr;
   bool shareProducers = true;
   ParseView* view = nullptr;
+  // Charged for the working memory of $var state merges, when set.
+  RequestMemTracker* memoryTracker = nullptr;
 };
 
 class AggregateExprParser {
@@ -45,6 +52,7 @@ class AggregateExprParser {
   AggregateProgram* program = nullptr;
   int localBudget = DEFAULT_NESTING_BUDGET;
   int* budget;
+  bool stateMerges = false;
 
 public:
   using Node = uint32_t;
@@ -67,7 +75,7 @@ public:
     program->rootNode = grammar.parseExpression();
     cur->skipWs();
     if (!cur->atEnd()) fail(cur->position(), "unexpected trailing input");
-    if (program->leaves.empty()) {
+    if (program->leaves.empty() && !stateMerges) {
       fail(0, "expression contains no aggregate function");
     }
     cur = nullptr;
@@ -115,6 +123,9 @@ public:
     if (cur->peek() != '(') {
       fail(pos, fmt::format("bucket expression leaf '{}' must be an aggregate call", name));
     }
+    if (const StateMergeFunction* merge = findStateMerge(name)) {
+      return parseStateMerge(grammar, *merge, pos);
+    }
     ExpressionFunctionLookup lookup = ExpressionFunctionRegistry::find(name);
     if (lookup.aggregate != nullptr
         && !(lookup.value != nullptr
@@ -154,6 +165,9 @@ private:
     std::array<ResolvedValue, VALUE_MAX_ARITY> args{};
     for (size_t i = 0; i < children.size(); i++) {
       const AggregateNode& child = program->nodes[children[i]];
+      if (child.type == BucketValueType::BYTES) {
+        fail(child.sourcePos, "a serialized aggregate state must be the whole expression");
+      }
       args[i] = {
           child.type == BucketValueType::DOUBLE
               ? ValueType::DOUBLE : ValueType::INT64,
@@ -318,6 +332,65 @@ private:
     node.nature = resolved.nature;
     node.aggregate = leafIndex;
     node.sourcePos = pos;
+    return program->addNode(node);
+  }
+
+  // A merge of the serialized states in a $var: merged once here, it is a
+  // constant of the bucket expression.
+  template <class Grammar>
+  uint32_t parseStateMerge(Grammar& grammar, const StateMergeFunction& function, size_t pos) {
+    // Decoded states and merge buffers are charged to the request and
+    // released with `scratch`; only the result stays, in the arena.
+    std::optional<RequestMemResource> charged;
+    if (opts.memoryTracker != nullptr) {
+      charged.emplace(*opts.memoryTracker, fmt::format("op '{}' {}()", opts.opName, function.name),
+                      "aggregate state merge");
+    }
+    std::pmr::monotonic_buffer_resource scratch(
+        charged ? (std::pmr::memory_resource*)&*charged : std::pmr::get_default_resource());
+    std::vector<std::string_view> states;
+    std::vector<AggregateConstant> trailing;
+    grammar.parseArguments(
+        function.name, pos, function.minArguments, function.maxArguments,
+        [&](uint8_t argument) {
+          if (argument != 0) {
+            trailing.push_back(parseAggregateConstant());
+            return;
+          }
+          cur->skipWs();
+          size_t at = cur->position();
+          if (cur->peek() != '$') {
+            fail(at, fmt::format("{}() takes its states as a $variable", function.name));
+          }
+          std::string_view name = value::lex::scanVariable(*cur);
+          if (name.empty()) fail(at, "'$' must be followed by a variable name");
+          const auto* view = opts.vars.find(name);
+          if (view == nullptr) fail(at, fmt::format("undefined variable ${}", name));
+          try {
+            collectStates(**view, scratch, states);
+          } catch (const ResourceExhaustedError&) {
+            throw;
+          } catch (const std::runtime_error& error) {
+            fail(at, fmt::format("variable ${}: {}", name, error.what()));
+          }
+        });
+    BucketScalar result;
+    try {
+      result = mergeStates(function, states, trailing, program->resource, scratch);
+    } catch (const ResourceExhaustedError&) {
+      throw;
+    } catch (const std::runtime_error& error) {
+      fail(pos, error.what());
+    }
+    auto* value = new (program->resource.allocate(sizeof(BucketScalar), alignof(BucketScalar)))
+        BucketScalar(result);
+    AggregateNode node;
+    node.kind = AggregateNodeKind::CONSTANT;
+    node.type = result.type;
+    node.nature = result.nature;
+    node.value = value;
+    node.sourcePos = pos;
+    stateMerges = true;
     return program->addNode(node);
   }
 

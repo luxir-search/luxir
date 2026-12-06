@@ -394,8 +394,11 @@ shortest form is a bare expression string in an operation position:
 "average_price": "avg(price_f)"
 ```
 
-The aggregates are `avg`, `sum`, `min`, `max`, `cardinality`, `percentile`, and
-`percentile_rank`. Their value arguments use the same expression language as
+The aggregates are `avg`, `sum`, `min`, `max`, `cardinality`, `percentile`,
+`percentile_rank`, and the [mergeable sketch states](#mergeable-sketch-states)
+`cardinality_state` and `percentile_state`, whose states
+[merge](#merging-states) with `cardinality_merge`, `percentile_merge`, and
+their `_state` forms. Their value arguments use the same expression language as
 [sort expressions](searching.md#sorting):
 arithmetic, parentheses, `def`, unary math, and per-document array reducers.
 `sum(count(field))` counts values, like Elasticsearch `value_count`, for
@@ -432,8 +435,12 @@ POST /collections/books/_search
 | `cardinality(x [, threshold])` | int64 distinct count. | `threshold` defaults to 3000; an integer in [0, 40000]. |
 | `percentile(x, p [, compression])` | Double p-th percentile. | `p` in [0, 100]; `compression` defaults to 100, in [20, 1000]. |
 | `percentile_rank(x, v)` | Exact double percentage of values <= `v`. | `v` is the bound. |
+| `cardinality_state(x [, threshold])` | Bytes: serialized distinct-count sketch. | As `cardinality`. |
+| `percentile_state(x [, compression])` | Bytes: serialized t-digest. | As `percentile`. |
 
 Trailing arguments must be finite numeric constants or scalar `$vars`.
+The merge functions take their states as a `$var`; see
+[Merging states](#merging-states).
 
 The explicit forms are `{"expr_op":"avg(price_f)"}` and
 `{"expr_op":{"expr":"avg(price_f)","vars":{...}}}`; the object form takes a
@@ -495,8 +502,11 @@ bucket whose metric is missing or failed sorts last either way. See
 
 The typing rules:
 
-- `cardinality` accepts numeric, boolean, or date expressions and indexed STRING/ID
-  columns, and flattens multi-valued inputs.
+- `cardinality` and `cardinality_state` accept numeric, boolean, or date
+  expressions and indexed STRING/ID columns.
+- `cardinality`, `percentile`, `percentile_rank`, and their state forms take
+  every value of a multi-valued input: `percentile(prices_fs, 50)` is the
+  median of all prices, not of one value per document.
 - Other aggregates require one scalar per document. Reduce multi-valued
   columns first: `avg(avg(prices_fs))` averages each document's prices,
   then averages those across the bucket.
@@ -540,12 +550,171 @@ no strict error bound. The minimum and maximum
 (`p` = 0 and 100) are exact. Results are deterministic for a fixed set of
 segments; segment merges can change estimates.
 
+A multi-valued input contributes each of its values, so a document with three
+prices adds three values to `percentile` and three to the `percentile_rank`
+denominator.
+
 Each bucket has its own state. Calls with the same function, input, and
 `compression` or `threshold` share one sketch within an expression, and
 sibling metrics that use exactly the same sketches share them too: `p50`,
 `p95`, and `p99` metrics on one field build a single t-digest. Sketch
 allocations count against the request memory limit. `percentile_rank` uses
 two counters and is exact regardless of the number of values.
+
+### Mergeable sketch states
+
+`cardinality_state` and `percentile_state` return the sketch behind
+`cardinality` and `percentile` as bytes instead of a number, so a caller that
+queries several collections or shards can merge the states and read one
+distinct count or quantile. A state must be the whole metric expression; it
+cannot be an operand of a bucket function or a facet sort key. With no
+contributing values the result is `null`. JSON responses carry the bytes as
+base64.
+
+```json
+"ops": {
+  "users": "cardinality_state(user_s)",
+  "latency": "percentile_state(latency_d, 200)"
+}
+```
+
+#### Merging states
+
+The merge functions take serialized states in a `$var` and read no
+documents: the request merges the states once, and the call is a constant
+of the expression, so any collection can serve the request.
+
+| Function | Result |
+|---|---|
+| `percentile_merge($s, p)` | Double p-th percentile of the merged digests, `p` in [0, 100]. |
+| `cardinality_merge($s)` | int64 distinct count of the merged states. |
+| `percentile_merge_state($s)` | Bytes: the merged `percentile_state`. |
+| `cardinality_merge_state($s)` | Bytes: the merged `cardinality_state`. |
+
+`$s` holds one state or an array of states: bytes (`Val.bin` or
+`ArrBin` over gRPC) or base64 strings (JSON). `null` entries, as an empty
+bucket's state returns, are skipped. With no states `cardinality_merge`
+returns 0 and the other functions return `null`.
+
+```json
+"ops": {
+  "p99": {"expr_op": {
+    "expr": "percentile_merge($s, 99)",
+    "vars": {"s": ["AQEAAQAAAAAAAFlA...", "AQEAAQAAAAAAAFlA...", null]}
+  }},
+  "users": {"expr_op": {
+    "expr": "cardinality_merge($u)",
+    "vars": {"u": ["AQIDAAAMuAsAAA...", "AQIDAAAMuAsAAA..."]}
+  }}
+}
+```
+
+A merge result combines with other bucket expressions like a constant:
+`cardinality_merge($u) + cardinality(user_s)` adds a local count, and a merge
+under a facet is the same value in every bucket. `*_merge_state` results,
+like states, must be the whole expression. To merge state from many sources
+in stages, merge groups with `*_merge_state` and merge the results.
+
+Merge rules:
+
+- Every state is validated (version, kind, lengths, parameters, value
+  ordering, finite values and weights). A malformed state, a state of the
+  other kind, or states of different value domains is a request error.
+- The value domain is part of the state. Percentile states are numbers,
+  `date_ms`, or `date_ns`; a date merge returns a date in that unit.
+  Distinct-count states record how values were hashed (integer, double, or
+  term bytes) and their nature (number, date unit, decimal scale, boolean,
+  IP, geo point). An integer field and an integer expression share a domain;
+  `5`, `5.0`, and the term `"5"` are different domains and do not merge.
+- Distinct-count states with different thresholds merge at the smallest
+  threshold: exact hash sets are unioned and stay exact while the union has
+  at most that many hashes; otherwise registers of a larger precision fold
+  down to the smaller one, which gives the registers that one sketch at the
+  smaller precision would hold. Union, register maximum, and folding are
+  commutative and associative, so merged distinct-count states are identical
+  for every order and grouping of the inputs, and merging the states of
+  disjoint or overlapping parts gives the state of the whole.
+- Percentile states with different compressions merge at the smallest
+  compression. One merge collects every value and centroid of its inputs and
+  folds them once in sorted order, so its result does not depend on input
+  order. If every input is exact and the inputs hold fewer than 5 x
+  `compression` values in total, the result is exact and equals `percentile`
+  over all the values. Otherwise the result is a t-digest of the inputs, and
+  merging in stages gives results that agree within the sketch's rank error,
+  not bit for bit.
+- A merge's decoded states and working buffers count against the request
+  memory limit while it runs; an oversized merge is a request error.
+
+#### State layouts
+
+Both layouts are little-endian with no padding and describe the sketch's
+contents and parameters only. Byte 0 is the format version (1) and byte 1
+the kind. Readers reject other versions.
+
+`percentile_state` (kind 1):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | version, 1 |
+| 1 | u8 | kind, 1 |
+| 2 | u8 | domain: 0 number, 1 date ms, 2 date ns |
+| 3 | u8 | form: 0 raw values, 1 centroids |
+| 4 | f64 | compression, in [20, 1000] |
+| 12 | f64 | minimum value |
+| 20 | f64 | maximum value |
+| 28 | u32 | n >= 1 |
+| 32 | form 0: n x f64 | the values, ascending |
+| 32 | form 1: n x (f64, f64) | centroid mean and integer weight, ascending by mean |
+
+An exact digest (fewer than 5 x `compression` values) writes its values;
+the quantile then interpolates linearly between adjacent ranks, as
+`percentile` does. The total count is n for form 0 and the sum of the
+weights for form 1. Values are plain numbers: decimals are decoded, dates
+are in their field's unit.
+
+`cardinality_state` (kind 2):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | version, 1 |
+| 1 | u8 | kind, 2 |
+| 2 | u8 | lane: 1 integer, 2 double, 3 term bytes |
+| 3 | u8 | nature: 0 number, 1 date ms, 2 date ns, 3 geo point, 4 boolean, 5 IP, 16 + s decimal of scale s |
+| 4 | u8 | form: 0 exact hashes, 1 registers |
+| 5 | u8 | precision p, derived from the threshold |
+| 6 | u32 | threshold, in [0, 40000] |
+| 10 | form 0: u32 n, then n x u64 | n <= threshold distinct hashes, strictly ascending |
+| 10 | form 1: 2^p x u8 | the registers, each at most 65 - p |
+
+The hash of a value is:
+
+- an integer, date, or boolean `v`: `fmix64(v)`, the MurmurHash3 64-bit
+  finalizer of its two's complement bits; a decimal hashes its scaled
+  integer;
+- a double `v`: `fmix64` of its IEEE 754 bits, with -0.0 hashed as 0.0;
+  NaN and infinity are skipped;
+- a STRING, ID, or IP term: `XXH3_64bits` (seed 0) of the term's bytes, so
+  states from different collections agree on a term's hash.
+
+A register state adds a hash `h` to register `h >> (64 - p)` with the value
+`min(clz(h << p) + 1, 64 - p + 1)` and keeps the maximum per register. The
+distinct count of an exact state is n; a register state uses Ertl's improved
+raw estimator, as `cardinality` does. A numeric `cardinality` over the same
+values equals the count of the merged state; for STRING/ID inputs beyond the
+threshold the two can differ, because `cardinality` hashes reader-local
+ordinals.
+
+Memory and cost: a string `cardinality_state` collects a bucket's distinct
+ordinals as `cardinality` does, in a short buffer and then a bitset over the
+field's ordinals when that takes at most 256 KB; otherwise it keeps distinct
+ordinals up to the threshold and then hashes deduplicated batches into the
+sketch. Each state is bounded by the threshold and that cap. Ordinals become
+term hashes through one table per metric and request (8 bytes per term of
+the field), so each term is read and hashed at most once per request; a
+bucket covering a large part of the dictionary fills the table in one
+sequential pass. All of it counts against the request memory limit; the
+table is held until the request ends, and if the limit refuses it, terms
+are looked up per bucket instead.
 
 ## Nested facets
 
@@ -1145,7 +1314,8 @@ primary, the bare field name counts words without needing `__self`.
 
 ## Limits
 
-- Facets cannot yet sort by metrics containing `cardinality` or `percentile`.
+- Facets cannot sort by metrics containing `cardinality`, `percentile`, or
+  their state forms.
 - Field facet sorting takes one key, which must be a metric operation of that facet.
   Custom count or bucket-value sort orders are not yet supported; omit `sort`
   for the default count order.
