@@ -24,10 +24,19 @@ void ScopeOwner::releaseOthers() noexcept {
     delete held;
   }
 }
+ScopeOwner* ScopeOwner::findOther(const std::shared_ptr<CacheCore>& target) const {
+  for (auto* owner = others; owner; owner = owner->next) if (owner->core == target) return owner;
+  return nullptr;
+}
+ScopeOwner* ScopeOwner::find(const std::shared_ptr<CacheCore>& target) {
+  if (core == target) return this;
+  std::lock_guard lock(mutex);
+  return findOther(target);
+}
 ScopeOwner& ScopeOwner::other(ReadRole role, const std::shared_ptr<PinAccount>& account,
                               const std::shared_ptr<CacheCore>& target) {
   std::lock_guard lock(mutex);
-  for (auto* owner = others; owner; owner = owner->next) if (owner->core == target) return *owner;
+  if (auto* owner = findOther(target)) return *owner;
   auto* owner = target->admit(target, role, account);
   owner->next = others;
   others = owner;

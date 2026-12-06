@@ -34,6 +34,20 @@ public:
     return *lastOwner;
   }
 
+  // A speculative whole probe can use a direct view or an existing headroom ticket.
+  bool canProbeWhole(const ReadPart& part) {
+    const auto& file = *part.input;
+    if (file.directImage) return true;
+    if (!lastOwner || lastOwner->core != file.imageCore) {
+      auto* state = scope.impl.load(std::memory_order_acquire);
+      if ((uintptr_t)state <= 2) return false;
+      auto* entry = state->find(file.imageCore);
+      if (!entry) return false;
+      lastOwner = entry;
+    }
+    return lastOwner->headroom();
+  }
+
   std::optional<ReadView> tryPin(const ReadRange& range);
 
   // One native file for a synchronous cursor. The request and open input outlive node return.

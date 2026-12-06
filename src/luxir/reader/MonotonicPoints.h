@@ -57,7 +57,7 @@ public:
 
   // Ranks are the increasing, distinct output of endpointRanks. Bind each
   // descriptor once and separate gaps that would otherwise demand extra bytes.
-  void walk(std::span<const uint32_t> ranks, auto&& descriptor, auto&& visit) const {
+  bool walk(std::span<const uint32_t> ranks, auto&& descriptor, auto&& visit) const {
     constexpr auto blockSize = NumColumnFormat::BLOCK_SIZE;
     for (size_t at = 0; at < ranks.size();) {
       uint32_t index = ranks[at] / blockSize;
@@ -72,9 +72,10 @@ public:
         while (at < limit && locator.touches(last, ranks[at] - base)) {
           last = ranks[at++] - base + 1;
         }
-        visit(index, info, locator.window(ranks[first] - base, last), first, at);
+        if (!visit(index, info, locator.window(ranks[first] - base, last), first, at)) return false;
       } while (at < limit);
     }
+    return true;
   }
 
   class Check {

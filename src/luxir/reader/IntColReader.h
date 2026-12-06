@@ -105,6 +105,21 @@ public:
     values = NumColumn(blocks.data(), index.data(), numValues);
   }
 
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& field, ReadView bitmap,
+               ReadView ends, ReadView directory, ReadView blocks)
+      : docs(bitmap, field.docsWithField, reader.maxDoc(),
+             segmentReadContext(reader.core(), field, field.docsBitmap().location.filenum())),
+        values(blocks.data(), directory.data(), field.numValues), payload(blocks), payloadSize(blocks.size()),
+        leaves(readNumericLeafMeta(directory, field.numValues,
+            segmentReadContext(reader.core(), field, field.numberColumn()->location.filenum()))),
+        arrayMode((field.flags & FieldType::MULTI_ARRAY) != 0) {
+    if (field.endValueRanks()) {
+      auto context = segmentReadContext(reader.core(), field, field.endValueRanks().location.filenum());
+      endValueRanks = MonoReader(ends, field.docsWithField, context);
+      endValueRanks.requireLast(field.numValues, context, "last end-value rank differs from the number of values");
+    }
+  }
+
   const DocsReader& docsReader() const noexcept {
     return docs;
   }
@@ -467,7 +482,11 @@ public:
   static void getValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedIds, auto&& callback) {
     IntColReader intColReader(postingsReader, fieldInfo);
-    IntColReader::Iterator iter(intColReader);
+    intColReader.projectValues(sortedIds, callback);
+  }
+
+  void projectValues(std::ranges::input_range auto&& sortedIds, auto&& callback) {
+    IntColReader::Iterator iter(*this);
 
     int32_t foundid = -1;
     size_t idx = 0;
@@ -476,11 +495,11 @@ public:
         foundid = iter.advance(docid);
       }
       if (foundid == docid) {
-        if (!intColReader.multiValued()) {
+        if (!multiValued()) {
           auto val = iter.value();
           callback(idx, docid, val, 0, 1);
         } else {
-          auto [start, end] = intColReader.getStartEndValueRank(iter.rank());
+          auto [start, end] = getStartEndValueRank(iter.rank());
           auto n = end - start;
           for (int64_t vrank = 0; vrank < n; vrank++) {
             auto val = iter.values().valueAt(start + vrank);

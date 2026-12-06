@@ -542,6 +542,7 @@ TEST_F(IntColTest, CheckedMonotonicEndpointWindows) {
         check.observe(rank, actual);
       }
     });
+    return true;
   });
   check.finish();
 

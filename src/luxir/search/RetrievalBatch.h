@@ -61,6 +61,8 @@ private:
   struct NumericRun;
   struct NumericState;
   struct NumericArrays;
+  struct NumericArrayPlan;
+  struct NumericArrayLocal;
   struct DeleteNumeric { void operator()(NumericState* state) const noexcept; };
 
   SearchRequest& req;
@@ -92,19 +94,27 @@ private:
     std::shared_ptr<const void> state; // Owns the converter and response destinations.
     size_t elementBytes;
     void* (*allocate)(const void*, size_t);
-    void (*write)(const void*, void*, size_t, int64_t);
+    void (*write)(const void*, void*, size_t, std::span<const int64_t>);
     void (*publish)(const void*, uint32_t, const void*, size_t);
+  };
+  struct ArrayInterval {
+    size_t first, last; // All destinations for this document in sorted input order.
+    uint32_t docRank;
+    uint64_t begin = 0, end = 0; // Global value ranks, set after endpoint validation.
   };
   struct ArrayNumericInput {
     PostingsReader& reader;
     const DecodedFieldRecord& field;
-    std::span<const uint32_t> rows; // Output positions in segment doc order.
+    std::span<const uint32_t> rows; // Unclassified output positions for sparse runs.
     std::span<const segdoc> docs;
     ArrayOutput output;
     RankedRows ranked; // Copied only for sparse membership.
+    std::pmr::vector<ArrayInterval> intervals; // Nonempty at handoff only after validation.
+    std::pmr::vector<void*> destinations; // Private until the entire run has decoded.
+    size_t filledInterval = 0;
+    uint64_t filledThrough = 0; // First unfilled value rank, possibly inside a row.
   };
-  void enqueueArrayNumeric(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
-                           std::span<const segdoc> docs, ArrayOutput output);
+  void enqueueArrayNumeric(ArrayNumericInput&& input);
   void resolveArrayNumeric(std::span<ArrayNumericInput> runs);
   using NumericWriter = void (*)(const void*, uint32_t, int64_t);
   template<class Writer>
@@ -202,20 +212,7 @@ public:
   static bool cachedNumericArrays(PostingsReader& reader, const DecodedFieldRecord& field);
   template<class Writer>
   void loadNumericArrays(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
-                         std::span<const segdoc> docs, Writer writer) {
-    checkCancelled();
-    if (rows.empty()) return;
-    auto state = std::allocate_shared<Writer>(std::pmr::polymorphic_allocator<Writer>(&scratch), std::move(writer));
-    enqueueArrayNumeric(reader, field, rows, docs, {
-        std::move(state), sizeof(typename Writer::Element),
-        [](const void* s, size_t count) { return (void*)static_cast<const Writer*>(s)->allocate(count); },
-        [](const void* s, void* data, size_t i, int64_t value) {
-          static_cast<const Writer*>(s)->write((typename Writer::Element*)data, i, value);
-        },
-        [](const void* s, uint32_t row, const void* data, size_t count) {
-          static_cast<const Writer*>(s)->publish(row, (const typename Writer::Element*)data, count);
-        }});
-  }
+                         std::span<const segdoc> docs, Writer writer);
   static bool cachedSparseNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field);
   template<class Writer>
   void loadSparseNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,

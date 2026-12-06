@@ -82,14 +82,16 @@ public:
 
 class MixedDirectory : public StrictDirectory {
   std::string directPrefix;
+  std::string secondPrefix; // A second file routed through the same delegate.
 public:
   MixedDirectory(std::shared_ptr<Directory> source, std::shared_ptr<StrictStorageCounters> counts,
-                 std::string directPrefix)
+                 std::string directPrefix, std::string secondPrefix = {})
       : StrictDirectory(std::move(source), std::move(counts), StrictWholeFiles::DENY),
-        directPrefix(std::move(directPrefix)) {}
+        directPrefix(std::move(directPrefix)), secondPrefix(std::move(secondPrefix)) {}
 
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options) override {
-    if (!directPrefix.empty() && name.starts_with(directPrefix)) return delegate->openFile(name, options);
+    if ((!directPrefix.empty() && name.starts_with(directPrefix)) ||
+        (!secondPrefix.empty() && name.starts_with(secondPrefix))) return delegate->openFile(name, options);
     return StrictDirectory::openFile(name, options);
   }
 };
@@ -4380,6 +4382,9 @@ TEST_P(RetrievalBatchTest, NumericArrayProjection) {
   auto& first = direct->segments()[0].postingsReader();
   ASSERT_TRUE(first.fieldInfo("ordered")->endValueRanks());
   ASSERT_TRUE(first.fieldInfo("ordered")->docsBitmap());
+  auto& array = *first.fieldInfo("ordered");
+  ASSERT_EQ(array.docsBitmap().location.filenum(), array.endValueRanks().location.filenum());
+  ASSERT_EQ(array.docsBitmap().location.filenum(), array.numberColumn()->location.filenum());
   ASSERT_FALSE(direct->segments()[1].postingsReader().fieldInfo("ordered")->endValueRanks());
   auto query = [&](const auto& index, api::DocFormat format) {
     auto req = localReq(helper.getSearchEngine());
@@ -4405,6 +4410,156 @@ TEST_P(RetrievalBatchTest, NumericArrayProjection) {
       EXPECT_EQ(rows(expected->getAllDocs()), rows(warm->getAllDocs()));
       EXPECT_EQ(before, counts->sourceReads());
     }
+  }
+}
+
+struct NumericArrayTestOutput {
+  using Element = int64_t;
+  std::pmr::memory_resource& memory;
+  std::span<std::span<const int64_t>> actual;
+  size_t& allocations;
+  size_t& writes;
+  std::stop_source* cancel = nullptr; // Used by the exact-decode cancellation case.
+
+  Element* allocate(size_t n) const {
+    ++allocations;
+    std::span<const int64_t> unpublished;
+    return api::build::allocArray(unpublished, n, memory);
+  }
+  void write(Element* data, size_t offset, std::span<const int64_t> values) const {
+    writes += values.size();
+    std::ranges::copy(values, data + offset);
+    if (cancel) cancel->request_stop();
+  }
+  void publish(uint32_t row, const int64_t* data, size_t n) const {
+    EXPECT_TRUE(actual[row].empty());
+    actual[row] = std::span(data, n);
+  }
+  void writeDirect(size_t row, int64_t value, int64_t offset, int64_t count) const {
+    if (offset == 0) publish(row, allocate((size_t)count), (size_t)count);
+    write(const_cast<Element*>(actual[row].data()), (size_t)offset, std::span(&value, 1));
+  }
+};
+
+TEST_P(RetrievalBatchTest, NumericArrayWholeChecks) {
+  CollectionHelper helper;
+  enum class Case { DENSE, SPARSE, GAP, TERMINAL, BITMAP, LEAF, END_ENCODING, VALUE_ENCODING };
+  constexpr std::pair<Case, bool> cases[] = {
+      {Case::DENSE, true}, {Case::SPARSE, true}, {Case::TERMINAL, true}, {Case::BITMAP, true}, {Case::LEAF, true},
+      {Case::GAP, false}, {Case::TERMINAL, false}, {Case::BITMAP, false},
+      {Case::END_ENCODING, false}, {Case::VALUE_ENCODING, false},
+  };
+  for (auto [test, headroom] : cases) {
+    if (headroom && !GetParam()) continue;
+    SCOPED_TRACE((int)test);
+    SCOPED_TRACE(headroom);
+    bool sparse = test != Case::DENSE;
+    int32_t docs = sparse ? 5 : 4;
+    auto dir = std::make_shared<RAMDir>();
+    PostingsWriter posting(*dir, 1, 1, docs);
+    auto& field = posting.addField(SpaceOrdinal::ROOT, "whole_i");
+    field.header.type = FieldType::INT;
+    field.header.flags = FieldType::COLUMN_STORED | FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY;
+    auto output = posting.getOutputStream();
+    constexpr int64_t data[] = {1, 90, 91, 30, 31, 30, -10, 70};
+    constexpr int64_t total = std::size(data);
+    output->writeBytes(std::string_view((const char*)data, sizeof(data)));
+    NumBlockInfo values;
+    values.setPayload(0, test == Case::VALUE_ENCODING ? 63 : NumBlockInfo::RAW_BITS);
+    output->writeBytes(std::string_view((const char*)&values, sizeof(values)));
+    auto indexBytes = NumColumnFormat::LeafMeta::minimumIndexBytes(total);
+    output->writeBytes(std::string(indexBytes - sizeof(values) - sizeof(uint32_t), '\0'));
+    output->writeInt(test == Case::LEAF ? (int32_t)total + 1 : 0);
+    auto number = posting.finishStream(std::move(output));
+    auto ends = posting.getOutputStream();
+    int64_t endpoints[] = {1, test == Case::GAP ? 0 : 3, 6, test == Case::TERMINAL ? 7 : total};
+    ends->writeBytes(std::string_view((const char*)endpoints, sizeof(endpoints)));
+    NumBlockInfo mono;
+    mono.setPayload(0, NumBlockInfo::RAW_BITS);
+    if (test == Case::END_ENCODING) mono.gcd = 2;
+    ends->writeBytes(std::string_view((const char*)&mono, sizeof(mono)));
+    auto sidecar = posting.finishStream(std::move(ends));
+    MemPool pool;
+    auto presence = sparse ? PresenceWriter::write(pool, posting, SpaceOrdinal::ROOT, 4, [&](auto add) {
+      for (int32_t doc : {0, 2, 3, 4}) add(doc);
+    }) : WrittenPresence{4, {}};
+    if (test == Case::BITMAP) {
+      auto broken = posting.getOutputStream();
+      broken->writeBytes(std::string(presence.bitmap.bytes, '\0'));
+      presence.bitmap = posting.finishStream(std::move(broken));
+    }
+    field.setColumn(WrittenColumn{field_parts::NumberColumn{number.location, sizeof(data), indexBytes}, total,
+        presence, sidecar, {}, field_parts::ScalarBounds{-10, 91}});
+    writeUnversionedRuns(posting);
+    std::vector<FileDescriptor> files;
+    ASSERT_TRUE(posting.finish(nullptr, &files));
+    auto segment = SegmentCore::source(1, 1, posting.catalogRange(), docs, files);
+
+    auto counts = cache(headroom);
+    StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+    auto core = SegmentCore::create(directory, 1, 1, segment);
+    auto& reader = core->rootReader();
+    auto& info = *reader.fieldInfo("whole_i");
+    {
+      TestReadScope warm;
+      if (info.docsBitmap()) core->slice(info.docsBitmap(), PartKind::DOCS_BITMAP);
+      core->slice(info.endValueRanks(), PartKind::COLUMN_INDEX);
+      core->slice(info.numberColumn()->index(), PartKind::COLUMN_INDEX);
+      core->slice(info.numberColumn()->blocks(), PartKind::COLUMN);
+    }
+
+    int32_t doc = sparse ? 2 : 1;
+    std::array hits = {segdoc(0, doc), segdoc(0, doc), segdoc(0, docs - 1)};
+    std::array<uint32_t, 3> order = {1, 0, 2};
+    std::array<std::span<const int64_t>, 3> actual;
+    std::pmr::monotonic_buffer_resource memory;
+    size_t allocations = 0, writes = 0, views = 0;
+    auto req = localReq(helper.getSearchEngine());
+    auto before = counts->sourceReads();
+    RetrievalBatch batch(*req);
+    auto load = [&] {
+      batch.loadNumericArrays(reader, info, order, hits, NumericArrayTestOutput{memory, actual, allocations, writes});
+    };
+    auto direct = SegmentCore::create(*dir, 1, 1, segment);
+    auto& oracle = direct->rootReader();
+    std::array<std::vector<int64_t>, 3> expected;
+    auto projectDirect = [&] {
+      TestReadScope reads;
+      IntColReader::getValues(pool, oracle, *oracle.fieldInfo("whole_i"), std::array{doc, doc, docs - 1},
+          [&](size_t i, int32_t, int64_t value, int64_t, int64_t) { expected[order[i]].push_back(value); });
+    };
+    if (test == Case::DENSE || test == Case::SPARSE) {
+      projectDirect();
+      Signal::listen("retrievalNumericView", [&](void*, void*, void*) -> void* { ++views; return nullptr; });
+      auto clear = scope_guard([] { Signal::unlisten("retrievalNumericView"); });
+      load();
+      for (size_t row = 0; row < order.size(); ++row) EXPECT_TRUE(std::ranges::equal(actual[row], expected[row]));
+      EXPECT_EQ(order.size(), allocations);
+      auto readViews = views;
+      batch.resolve();
+      EXPECT_EQ(readViews, views);
+      EXPECT_EQ(order.size(), allocations);
+    } else {
+      const char* reason = test == Case::GAP ? "invalid monotonic endpoint gap"
+          : test == Case::TERMINAL ? "last end-value rank"
+          : test == Case::BITMAP ? (headroom ? "invalid docs bitmap" : "invalid sparse bitmap bucket count")
+          : test == Case::LEAF ? "invalid numeric sketch size"
+          : test == Case::END_ENCODING ? "invalid monotonic endpoint block encoding"
+          : "invalid numeric block width";
+      auto corrupt = [&](auto&& run) {
+        try {
+          run();
+          ADD_FAILURE() << "expected " << reason;
+        } catch (const SegmentCorruptError& e) {
+          EXPECT_NE(std::string_view(e.what()).find(reason), std::string_view::npos) << e.what();
+        }
+      };
+      if (headroom) corrupt(projectDirect);
+      corrupt([&] { load(); batch.resolve(); });
+      EXPECT_EQ(0u, writes);
+      for (const auto& row : actual) EXPECT_TRUE(row.empty());
+    }
+    EXPECT_EQ(before, counts->sourceReads());
   }
 }
 
@@ -4441,85 +4596,143 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
     add(2);
     add(3);
   });
-  auto beforeEnds = writer.getOutputStream();
-  beforeEnds->writeBytes(std::string(2 * CHUNK, 'p'));
-  writer.finishStream(std::move(beforeEnds));
+  writer.setOutputAccounting([](int64_t delta, bool staging) { return !staging || delta <= 0; });
+  auto occupyNumbersFile = writer.getOutputStream();
+  occupyNumbersFile->writeBytes("p");
   auto endpoints = writer.getOutputStream();
   MonoWriter ends(pool, *endpoints);
   for (auto count : {prefix, prefix + 1024, values.size()}) ends.addInt64((int64_t)count);
   auto sidecar = ends.finish(writer, std::move(endpoints));
-  auto afterEnds = writer.getOutputStream();
-  afterEnds->writeBytes(std::string(2 * CHUNK, 'p'));
-  writer.finishStream(std::move(afterEnds));
+  writer.finishStream(std::move(occupyNumbersFile));
+  writer.setOutputAccounting({});
   field.setColumn(WrittenColumn{written.column, written.numValues, present, sidecar, {}, written.bounds});
   writeUnversionedRuns(writer);
   std::vector<FileDescriptor> files;
   ASSERT_TRUE(writer.finish(nullptr, &files));
   auto segment = SegmentCore::source(1, 1, writer.catalogRange(), 4, files);
 
-  enum class Scenario { COLD, FINITE, CANCEL, EMPTY, LATE_HOLE };
-  for (auto scenario : {Scenario::COLD, Scenario::FINITE, Scenario::CANCEL, Scenario::EMPTY, Scenario::LATE_HOLE}) {
+  enum class Scenario { COLD, FINITE, CANCEL, EMPTY, SAME_OWNER_EMPTY, LATE_HOLE, WARM, WARM_CANCEL, OVERFLOW };
+  constexpr std::pair<Scenario, bool> cases[] = {
+      {Scenario::COLD, false}, {Scenario::FINITE, false}, {Scenario::CANCEL, false},
+      {Scenario::EMPTY, false}, {Scenario::EMPTY, true}, {Scenario::SAME_OWNER_EMPTY, true},
+      {Scenario::LATE_HOLE, false}, {Scenario::LATE_HOLE, true}, {Scenario::WARM, false}, {Scenario::WARM, true},
+      {Scenario::WARM_CANCEL, false}, {Scenario::WARM_CANCEL, true}, {Scenario::OVERFLOW, false},
+  };
+  for (auto [scenario, headroom] : cases) {
+    if (headroom && !GetParam()) continue;
     SCOPED_TRACE((int)scenario);
-    auto counts = cache(scenario == Scenario::LATE_HOLE && GetParam());
-    StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+    SCOPED_TRACE(headroom);
+    auto counts = cache(headroom);
+    bool empty = scenario == Scenario::EMPTY || scenario == Scenario::SAME_OWNER_EMPTY;
+    bool sameOwner = headroom && scenario != Scenario::EMPTY;
+    auto numbers = sameOwner ? counts : cache();
+    auto endpoints = sameOwner ? counts : cache(headroom);
+    auto numberFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), written.column.location.filenum());
+    auto numberDirectory = std::make_shared<StrictDirectory>(dir, numbers, StrictWholeFiles::DENY);
+    auto endpointFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), sidecar.location.filenum());
+    auto endpointDirectory = std::make_shared<MixedDirectory>(numberDirectory, endpoints, numberFile);
+    MixedDirectory directory(endpointDirectory, counts, numberFile, endpointFile);
     auto core = SegmentCore::create(directory, 1, 1, segment);
     auto& postings = core->rootReader();
     const auto& info = *postings.fieldInfo("array_i");
     ASSERT_NE(info.docsBitmap().location.filenum(), info.numberColumn()->location.filenum());
-    if (scenario == Scenario::LATE_HOLE) {
+    ASSERT_NE(info.docsBitmap().location.filenum(), info.endValueRanks().location.filenum());
+    ASSERT_NE(info.endValueRanks().location.filenum(), info.numberColumn()->location.filenum());
+    bool warmValues = scenario == Scenario::WARM || scenario == Scenario::WARM_CANCEL;
+    if (warmValues || scenario == Scenario::LATE_HOLE || empty || scenario == Scenario::OVERFLOW) {
       TestReadScope warm;
       core->slice(info.docsBitmap(), PartKind::DOCS_BITMAP);
-      core->slice(info.endValueRanks(), PartKind::COLUMN_INDEX);
-      core->slice(info.numberColumn()->index(), PartKind::COLUMN_INDEX);
-      auto payload = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
-      // The selected row starts in a warm block and continues into a hole.
-      currentReadScope->pin(payload.subrange(prefix * sizeof(int64_t), 128 * sizeof(int64_t)));
+      if (!empty) core->slice(info.endValueRanks(), PartKind::COLUMN_INDEX);
+      if (warmValues || scenario == Scenario::LATE_HOLE) {
+        core->slice(info.numberColumn()->index(), PartKind::COLUMN_INDEX);
+        auto payload = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
+        if (warmValues) currentReadScope->pin(payload.whole());
+        // The selected row starts in a warm block and continues into a hole.
+        else currentReadScope->pin(payload.subrange(prefix * sizeof(int64_t), 128 * sizeof(int64_t)));
+      }
+    }
+    if (scenario == Scenario::OVERFLOW) {
+      // The first run validates its warm endpoints, then misses the value table.
+      // Give the fresh run a cold endpoint engine and keep its numeric parts shared.
+      auto coldCounts = cache();
+      auto coldEndpoints = std::make_shared<MixedDirectory>(numberDirectory, coldCounts, numberFile);
+      MixedDirectory coldDirectory(coldEndpoints, counts, numberFile, endpointFile);
+      auto coldCore = SegmentCore::create(coldDirectory, 1, 1, segment);
+      auto& cold = coldCore->rootReader();
+      const auto& coldInfo = *cold.fieldInfo("array_i");
+      auto req = localReq(helper.getSearchEngine());
+      RetrievalBatch batch(*req);
+      std::array docs = {segdoc(0, 2), segdoc(0, 2), segdoc(0, 2)};
+      std::array<uint32_t, 3> rows = {0, 1, 2};
+      size_t allocations = 0;
+      struct Output {
+        // Each 1,024-value destination fits. Three including the duplicate overflow the page.
+        struct Element { char bytes[SIZE_MAX / (3 * 1024) + 1]; };
+        size_t& allocations;
+        Element* allocate(size_t) const {
+          ++allocations;
+          throw std::logic_error("array allocation before aggregate size check");
+        }
+        void write(Element*, size_t, std::span<const int64_t>) const {}
+        void publish(uint32_t, const Element*, size_t) const {}
+        void writeDirect(size_t, int64_t, int64_t, int64_t) const { allocate(1); }
+      };
+      auto& endsFile = core->part(info.endValueRanks(), PartKind::COLUMN_INDEX).whole().file();
+      auto& coldEndsFile = coldCore->part(coldInfo.endValueRanks(), PartKind::COLUMN_INDEX).whole().file();
+      ASSERT_NE(&endsFile, &coldEndsFile);
+      coldCounts->discardUnpinned();
+      size_t reads = 0;
+      Signal::listen("retrievalNumericView", [&](void*, void* data, void*) -> void* {
+        auto* file = &((const ReadRange*)data)->file();
+        if (file == &endsFile || file == &coldEndsFile) ++reads;
+        return nullptr;
+      });
+      auto clear = scope_guard([] { Signal::unlisten("retrievalNumericView"); });
+      batch.loadNumericArrays(postings, info, std::span(rows).first(2), docs, Output{allocations});
+      EXPECT_GT(reads, 0u);
+      auto before = reads;
+      auto beforeSource = coldCounts->sourceReads();
+      batch.loadNumericArrays(cold, coldInfo, std::span(rows).last(1), docs, Output{allocations});
+      EXPECT_EQ(before, reads);
+      EXPECT_THROW(batch.resolve(), std::bad_array_new_length);
+      EXPECT_GT(coldCounts->sourceReads(), beforeSource);
+      EXPECT_EQ(0u, allocations);
+      continue;
     }
     auto req = localReq(helper.getSearchEngine());
     req->waitCancellation = std::stop_source();
     if (scenario == Scenario::FINITE) req->setReadPinLimit(2 * CHUNK);
     std::array docs = {segdoc(0, 3), segdoc(0, 1), segdoc(0, 2), segdoc(0, 2)};
     std::array<uint32_t, 4> order = {1, 3, 2, 0};
+    if (headroom && scenario == Scenario::WARM_CANCEL) docs[2] = docs[3] = docs[0];
     std::array<std::span<const int64_t>, 4> actual;
     std::pmr::monotonic_buffer_resource memory;
     size_t allocations = 0;
     size_t writes = 0;
-    struct Output {
-      using Element = int64_t;
-      std::pmr::memory_resource& memory;
-      std::array<std::span<const int64_t>, 4>& actual;
-      size_t& allocations;
-      size_t& writes;
-      Element* allocate(size_t n) const {
-        ++allocations;
-        std::span<const int64_t> unpublished;
-        return api::build::allocArray(unpublished, n, memory);
-      }
-      void write(Element* data, size_t i, int64_t value) const {
-        ++writes;
-        data[i] = value;
-      }
-      void publish(uint32_t row, const int64_t* data, size_t n) const {
-        EXPECT_TRUE(actual[row].empty());
-        actual[row] = std::span(data, n);
-      }
-    };
     size_t demands = 0;
     size_t numericViews = 0;
+    size_t bitmapViews = 0;
     bool checkedEndpointRelease = false;
     auto endpointRange = core->part(info.endValueRanks(), PartKind::COLUMN_INDEX).whole();
     ASSERT_NE(&endpointRange.file(), &core->part(info.numberColumn()->blocks(), PartKind::COLUMN).whole().file());
-    counts->observeRounds([&](auto reads) {
+    auto observeRounds = [&](auto reads) {
       for (const auto& read : reads) {
         if (read.kind == PartKind::COLUMN || read.kind == PartKind::COLUMN_INDEX) ++demands;
+        if (scenario == Scenario::LATE_HOLE && read.kind == PartKind::COLUMN) {
+          EXPECT_LT(read.extent.length(), info.numberColumn()->blocksBytes);
+        }
       }
-    });
+    };
+    counts->observeRounds(observeRounds);
+    numbers->observeRounds(observeRounds);
+    endpoints->observeRounds(observeRounds);
     Signal::listen("retrievalNumericView", [&](void*, void* data, void*) -> void* {
       const auto& range = *(const ReadRange*)data;
+      if (range.kind() == PartKind::DOCS_BITMAP) ++bitmapViews;
       if (range.kind() == PartKind::COLUMN || range.kind() == PartKind::COLUMN_INDEX) ++numericViews;
       if (GetParam() && scenario == Scenario::COLD && !checkedEndpointRelease && range.kind() == PartKind::COLUMN) {
         checkedEndpointRelease = true;
-        EXPECT_GT(counts->discardUnpinned(), 0u);
+        EXPECT_GT(endpoints->discardUnpinned(), 0u);
         EXPECT_FALSE(ReadScopeAccess(req->readScope).tryPin(endpointRange));
       }
       if (scenario == Scenario::CANCEL && range.kind() == PartKind::COLUMN) req->waitCancellation.request_stop();
@@ -4527,30 +4740,77 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
     });
     auto clear = scope_guard([&] {
       counts->observeRounds({});
+      numbers->observeRounds({});
+      endpoints->observeRounds({});
       Signal::unlisten("retrievalNumericView");
     });
     RetrievalBatch batch(*req);
     auto rows = std::span(order);
-    batch.loadNumericArrays(postings, info, scenario == Scenario::EMPTY ? rows.first(1) : rows, docs,
-                            Output{memory, actual, allocations, writes});
-    if (scenario == Scenario::CANCEL) {
-      EXPECT_THROW(batch.resolve(), RequestError);
-      for (const auto& result : actual) { EXPECT_TRUE(result.empty()); }
+    auto before = counts->sourceReads() + numbers->sourceReads() + endpoints->sourceReads();
+    auto admissions = numbers->readCounts().ledgers;
+    auto converted = longRow + 2 * 1024;
+    auto load = [&] {
+      batch.loadNumericArrays(postings, info, empty ? rows.first(1) : rows, docs,
+                              NumericArrayTestOutput{memory, actual, allocations, writes,
+                                  scenario == Scenario::WARM_CANCEL ? &req->waitCancellation : nullptr});
+    };
+    if (scenario == Scenario::CANCEL || scenario == Scenario::WARM_CANCEL) {
+      if (scenario == Scenario::WARM_CANCEL) {
+        EXPECT_THROW(load(), RequestError);
+        EXPECT_GT(writes, 0u);
+        EXPECT_LE(writes, NumColumnFormat::BULK_SIZE);
+        if (headroom) { EXPECT_EQ(1u, allocations); }
+      } else {
+        EXPECT_THROW({ load(); batch.resolve(); }, RequestError);
+      }
+      if (!headroom) {
+        for (const auto& result : actual) EXPECT_TRUE(result.empty());
+      }
     } else {
+      load();
+      if (scenario == Scenario::WARM) {
+        EXPECT_EQ(3u, allocations);
+        EXPECT_EQ(converted, writes);
+        EXPECT_FALSE(actual[0].empty());
+      }
+      if (scenario == Scenario::LATE_HOLE) {
+        for (const auto& result : actual) EXPECT_TRUE(result.empty());
+        if (headroom) {
+          EXPECT_EQ(0u, writes);
+        } else {
+          EXPECT_GT(writes, 0u);
+          EXPECT_LT(writes, 2 * 1024 + longRow);
+          if (GetParam()) {
+            auto part = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
+            auto completed = part.subrange(prefix * sizeof(int64_t), 128 * sizeof(int64_t));
+            EXPECT_GT(numbers->discardUnpinned(), 0u);
+            EXPECT_FALSE(ReadScopeAccess(req->readScope).tryPin(completed));
+          }
+        }
+      }
       batch.resolve();
-      if (scenario == Scenario::EMPTY) {
+      if (headroom && scenario == Scenario::LATE_HOLE) { EXPECT_EQ(1u, bitmapViews); }
+      if (empty) {
+        if (headroom) { EXPECT_EQ(0u, req->readPinnedPeak()); }
+        if (!sameOwner) { EXPECT_EQ(admissions, numbers->readCounts().ledgers); }
         EXPECT_EQ(0u, demands);
         EXPECT_EQ(0u, numericViews);
         EXPECT_EQ(0u, allocations);
+        EXPECT_EQ(before, counts->sourceReads() + numbers->sourceReads() + endpoints->sourceReads());
       } else {
         EXPECT_EQ(3u, allocations);
-        EXPECT_EQ(2 * 1024 + longRow, writes);
+        EXPECT_EQ(converted, writes);
         EXPECT_TRUE(actual[1].empty());
         EXPECT_TRUE(std::ranges::equal(actual[0], std::span(values).last(longRow)));
         for (size_t row : {2u, 3u}) {
           EXPECT_TRUE(std::ranges::equal(actual[row], std::span(values).subspan(prefix, 1024)));
         }
-        EXPECT_GT(demands, 0u);
+        if (scenario == Scenario::WARM) {
+          EXPECT_EQ(0u, demands);
+          EXPECT_EQ(before, counts->sourceReads() + numbers->sourceReads() + endpoints->sourceReads());
+        } else {
+          EXPECT_GT(demands, 0u);
+        }
       }
     }
     if (GetParam() && scenario == Scenario::COLD) { EXPECT_TRUE(checkedEndpointRelease); }
@@ -4619,17 +4879,7 @@ TEST_P(RetrievalBatchTest, NumericArrayWideRanksAndGroupedDescriptors) {
   }
   std::vector<std::span<const int64_t>> actual(rows.size());
   std::pmr::monotonic_buffer_resource memory;
-  struct Output {
-    using Element = int64_t;
-    std::pmr::memory_resource& memory;
-    std::span<std::span<const int64_t>> actual;
-    Element* allocate(size_t n) const {
-      std::span<const int64_t> unpublished;
-      return api::build::allocArray(unpublished, n, memory);
-    }
-    void write(Element* data, size_t offset, int64_t value) const { data[offset] = value; }
-    void publish(uint32_t row, const int64_t* data, size_t n) const { actual[row] = std::span(data, n); }
-  };
+  size_t allocations = 0, writes = 0;
   auto table = core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole().extent();
   size_t descriptorRounds = 0;
   size_t narrowDescriptors = 0;
@@ -4646,7 +4896,7 @@ TEST_P(RetrievalBatchTest, NumericArrayWideRanksAndGroupedDescriptors) {
   });
   auto clear = scope_guard([&] { counts->observeRounds({}); });
   RetrievalBatch batch(*req);
-  batch.loadNumericArrays(postings, info, rows, docs, Output{memory, actual});
+  batch.loadNumericArrays(postings, info, rows, docs, NumericArrayTestOutput{memory, actual, allocations, writes});
   batch.resolve();
   ASSERT_TRUE(std::ranges::equal(actual.front(), std::span(values).first(16 * 1024 + 2)));
   for (size_t row = 1; row < rows.size(); ++row) {

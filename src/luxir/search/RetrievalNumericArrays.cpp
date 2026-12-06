@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "RetrievalFrontier.h"
+#include "RetrievalNumericArrayPlan.h"
 
 #include "Collector.h"
 #include "SearchRequest.h"
-#include "luxir/reader/MonotonicPoints.h"
-#include "luxir/reader/MonoReader.h"
 #include "luxir/util/Signal.h"
 
 namespace luxir {
@@ -19,135 +18,204 @@ bool RetrievalBatch::cachedNumericArrays(PostingsReader& reader, const DecodedFi
       (field.endValueRanks() && core.isCached(field.endValueRanks()));
 }
 
+RetrievalBatch::NumericArrayPlan::Window RetrievalBatch::NumericArrayPlan::nextWindow(
+    Cursor& cursor, uint32_t& remaining, const NumBlockInfo& info) {
+  auto& at = cursor.interval;
+  size_t firstInterval = at;
+  uint64_t first = std::max(cursor.next, intervals[at].begin);
+  uint64_t base = NumericPointBlock::blockBase(first);
+  auto locator = block(base, info);
+  auto consume = [&](uint64_t start) {
+    uint64_t end = std::min({intervals[at].end, base + blockSize, start + remaining});
+    remaining -= (uint32_t)(end - start);
+    if (end == intervals[at].end) ++at;
+    return (uint32_t)(end - base);
+  };
+  uint32_t end = consume(first);
+  while (remaining && end < blockSize && at < intervals.size() && intervals[at].begin < base + blockSize) {
+    auto start = intervals[at].begin;
+    if (!locator.touches(end, (uint32_t)(start - base))) break;
+    end = consume(start);
+  }
+  cursor.next = base + end;
+  return {this, info, base, first, cursor.next, firstInterval, locator.window((uint32_t)(first - base), end)};
+}
+
+RetrievalBatch::NumericArrayLocal::Ordinary::Ordinary(SearchRequest& req)
+    : scope(req.makeReadScope()), pins(scope) {}
+
+RetrievalBatch::NumericArrayLocal::NumericArrayLocal(RetrievalBatch& batch, ArrayNumericInput& input)
+    : batch(batch), input(input), cancellation(batch.req.waitCancellation), requestPins(batch.req.readScope) {}
+
+void RetrievalBatch::NumericArrayLocal::switchFile(InputFile& file) {
+  if (loanFile == &file) return;
+  loan.reset();
+  loanFile = &file;
+}
+
+void RetrievalBatch::NumericArrayLocal::select(InputFile& file) {
+  switchFile(file);
+  if (!loan) loan.emplace(requestPins, file, 2);
+}
+
+bool RetrievalBatch::NumericArrayLocal::usesWhole(const ReadPart& part) {
+  return part.directlyMapped() || requestPins.owner(part.whole().file()).headroom();
+}
+
+std::optional<ReadView> RetrievalBatch::NumericArrayLocal::probeWhole(const ReadPart& part) {
+  auto range = part.whole();
+  auto view = requestPins.tryPin(range);
+  if (view) Signal::emit("retrievalNumericView", &batch.req, &range);
+  return view;
+}
+
+const char* RetrievalBatch::NumericArrayLocal::pin(ReadRange range, std::optional<Ordinary>& fallback) {
+  if (!fallback) fallback.emplace(batch.req);
+  auto view = fallback->pins.tryPin(range);
+  return view ? view->data() : nullptr;
+}
+
+std::optional<ReadView> RetrievalBatch::NumericArrayLocal::bindTable(const ReadPart& part,
+                                                                    std::optional<Ordinary>& fallback) {
+  auto range = part.whole();
+  auto bytes = range.extent().length();
+  assert(loan && bytes);
+  auto* data = *loan && ReadScopeAccess::ItemRead::fitsSlot(range)
+      ? loan->tryBindCurrent(part, 0, bytes) : pin(range, fallback);
+  if (!data) return {};
+  Signal::emit("retrievalNumericView", &batch.req, &range);
+  return ReadView(data, bytes);
+}
+
+std::optional<ReadView> RetrievalBatch::NumericArrayLocal::bindScratch(const ReadPart& part, uint64_t start,
+    uint64_t bytes, std::optional<Ordinary>& fallback) {
+  if (!bytes) return ReadView();
+  assert(loan);
+  auto* data = loan->tryBindScratch(part, start, bytes, [&] { return pin(part.subrange(start, bytes), fallback); });
+  if (!data) return {};
+  if (Signal::observed()) {
+    auto range = part.subrange(start, bytes);
+    Signal::emit("retrievalNumericView", &batch.req, &range);
+  }
+  return ReadView(data, bytes);
+}
+
+bool RetrievalBatch::NumericArrayLocal::readEnds() {
+  const auto& ends = *plan->ends;
+  auto sidecar = plan->core.part(input.field.endValueRanks(), PartKind::COLUMN_INDEX);
+  auto slice = ends.descriptors();
+  auto table = plan->core.part(slice, PartKind::COLUMN_INDEX);
+  auto payload = plan->core.part(ends.payload(), PartKind::COLUMN_INDEX);
+  auto decode = [&](ReadView directory, auto&& read) {
+    auto descriptors = ends.table(directory);
+    return ends.walk(plan->endpointRanks, [&](uint32_t i) -> const NumBlockInfo& { return descriptors[i]; },
+        [&](uint32_t, const NumBlockInfo& info, LinearPack::Window window, size_t first, size_t end) {
+      batch.checkCancelled();
+      auto bytes = read(info.payloadOffset() + window.offset, window.bytes);
+      if (!bytes) return false;
+      NumericPointBlock::decode(info, *bytes, window, [&](auto select) {
+        for (size_t i = first; i < end; ++i) plan->endpoints[i] = select(plan->endpointRanks[i] % plan->blockSize);
+      });
+      return true;
+    });
+  };
+
+  switchFile(sidecar.whole().file());
+  if (usesWhole(sidecar)) {
+    auto bytes = probeWhole(sidecar);
+    if (!bytes) return false;
+    auto offset = ends.payload().bytes;
+    return decode(bytes->subspan(offset), [&](uint64_t start, size_t length) {
+      return std::optional(bytes->subspan(start, length));
+    });
+  }
+
+  std::optional<Ordinary> fallback;
+  select(table.whole().file());
+  auto directory = bindTable(table, fallback);
+  if (!directory) return false;
+  bool hit = decode(*directory, [&](uint64_t start, size_t length) { return bindScratch(payload, start, length, fallback); });
+  if (loan) loan->reset();
+  return hit;
+}
+
+std::optional<bool> RetrievalBatch::NumericArrayLocal::prepareWhole(const ReadPart* bitmap) {
+  auto& core = input.reader.core();
+  const auto& number = *input.field.numberColumn();
+  auto index = core.part(number.index(), PartKind::COLUMN_INDEX);
+  auto endpointSlice = input.field.endValueRanks();
+  auto eligible = [&](const ReadPart& part) {
+    return bitmap ? requestPins.canProbeWhole(part) : usesWhole(part);
+  };
+  if (!eligible(index) || (endpointSlice && !eligible(core.part(endpointSlice, PartKind::COLUMN_INDEX)))) return {};
+  auto descriptors = probeWhole(index);
+  if (!descriptors) return false;
+  auto values = probeWhole(core.part(number.blocks(), PartKind::COLUMN));
+  if (!values) return false;
+  ReadView ends;
+  if (endpointSlice) {
+    auto sidecar = probeWhole(core.part(endpointSlice, PartKind::COLUMN_INDEX));
+    if (!sidecar) return false;
+    ends = *sidecar;
+  }
+  // A numeric hole goes straight to exact demand, which will resolve presence.
+  ReadView presence;
+  if (bitmap) {
+    auto view = probeWhole(*bitmap);
+    if (!view) return false;
+    presence = *view;
+  }
+  whole = Whole{ends, *descriptors, *values, presence};
+  return true;
+}
+
+bool RetrievalBatch::NumericArrayLocal::prepare() {
+  if (batch.req.hasReadPinLimit()) return false;
+  auto& core = input.reader.core();
+  if (input.field.docsBitmap()) {
+    auto bitmap = core.part(input.field.docsBitmap(), PartKind::DOCS_BITMAP);
+    SparseNumericInput presence{input.reader, input.field, input.rows, input.docs, input.ranked};
+    size_t pending = input.rows.size();
+    if (usesWhole(bitmap)) {
+      if (auto result = prepareWhole(&bitmap)) return *result;
+      if (!batch.readSparsePresenceWhole(requestPins, bitmap, presence)) return false;
+    } else {
+      select(bitmap.whole().file());
+      pending = batch.readSparsePresenceLocal(bitmap, *loan, presence);
+      loan->reset();
+    }
+    batch.checkCancelled();
+    input.rows = input.rows.subspan(pending);
+    if (!input.rows.empty()) return false;
+    if (input.ranked.empty()) return true;
+  } else if (auto result = prepareWhole()) {
+    return *result;
+  }
+
+  plan.emplace(input, batch.scratch);
+  if (plan->ends && !readEnds()) {
+    input.intervals.clear();
+    return false;
+  }
+  size_t bytes = 0;
+  plan->validateIntervals(bytes);
+  batch.checkCancelled();
+  auto table = plan->table.whole();
+  select(table.file());
+  auto view = bindTable(plan->table, ordinary);
+  if (!view) return false;
+  plan->valueTable = *view;
+  return true;
+}
+
 struct RetrievalBatch::NumericArrays {
   static constexpr size_t maxWindows = 128;
   static constexpr uint32_t maxValues = 16 * 1024;
   static constexpr uint32_t blockSize = NumColumnFormat::BLOCK_SIZE;
 
-  struct Interval {
-    size_t first, last; // All destinations for this document in sorted input order.
-    uint32_t docRank;
-    uint64_t begin = 0, end = 0; // Global value ranks, set after endpoint validation.
-  };
-
-  struct Plan {
-    ArrayNumericInput& input;
-    SegmentCore& core;
-    SegmentReadContext context; // Number-column corruption context.
-    ReadPart values;
-    ReadPart table;
-    std::optional<MonotonicPoints> ends;
-    std::pmr::vector<Interval> intervals;
-    std::pmr::vector<uint32_t> endpointRanks;
-    std::pmr::vector<int64_t> endpoints;
-    std::pmr::vector<void*> destinations; // Unpublished inner arrays in input order.
-    ReadView valueTable; // Live only while its stage is held.
-    std::optional<ReadView> wholeValues; // Headroom bulk decode, when fully resident.
-
-    static ReadPart valueDescriptors(SegmentCore& core, const DecodedFieldRecord& field, SegmentReadContext context) {
-      auto slice = field.numberColumn()->index();
-      uint64_t bytes = NumColumnFormat::descriptorBytes(field.numValues);
-      if (bytes > slice.bytes || slice.location.offset() % alignof(NumBlockInfo)) {
-        context.invalid("invalid numeric descriptor table");
-      }
-      return core.part(slice.subSlice(0, bytes), PartKind::COLUMN_INDEX);
-    }
-
-    Plan(ArrayNumericInput& input, std::pmr::memory_resource& memory)
-        : input(input), core(input.reader.core()),
-          context(segmentReadContext(core, input.field, input.field.numberColumn()->location.filenum())),
-          values(core.part(input.field.numberColumn()->blocks(), PartKind::COLUMN)),
-          table(valueDescriptors(core, input.field, context)),
-          intervals(&memory), endpointRanks(&memory), endpoints(&memory), destinations(&memory) {
-      const auto& field = input.field;
-      if (field.docsWithField <= 0 || field.numValues < field.docsWithField) context.invalid("invalid array dimensions");
-      if (field.endValueRanks()) {
-        auto slice = field.endValueRanks();
-        ends.emplace(slice, field.docsWithField, segmentReadContext(core, field, slice.location.filenum()));
-      } else if (field.docsWithField != field.numValues) {
-        context.invalid("missing end-value ranks for an array column");
-      }
-      auto collect = [&](size_t size, const auto& rankAt) {
-        for (size_t at = 0; at < size; ++at) {
-          uint32_t rank = rankAt(at);
-          if (rank >= (uint32_t)field.docsWithField || (!intervals.empty() && rank < intervals.back().docRank)) {
-            context.invalid("array document rank outside column or out of order");
-          }
-          if (!intervals.empty() && rank == intervals.back().docRank) intervals.back().last = at + 1;
-          else intervals.push_back({at, at + 1, rank});
-        }
-        destinations.resize(size);
-      };
-      if (field.docsBitmap()) {
-        collect(input.ranked.size(), [&](size_t i) { return input.ranked[i].rank; });
-      } else {
-        if (field.docsWithField != input.reader.maxDoc()) context.invalid("missing array docs bitmap");
-        collect(input.rows.size(), [&](size_t i) { return (uint32_t)input.docs[input.rows[i]].docId(); });
-      }
-      if (ends) {
-        ends->endpointRanks(intervals.size(), [&](size_t i) { return intervals[i].docRank; },
-                           [&](uint32_t rank) { endpointRanks.push_back(rank); });
-        endpoints.resize(endpointRanks.size());
-      }
-    }
-
-    void validateIntervals(size_t& totalBytes) {
-      if (ends) {
-        MonotonicPoints::Check check(*ends, input.field.numValues);
-        for (size_t i = 0; i < endpoints.size(); ++i) check.observe(endpointRanks[i], endpoints[i]);
-        check.finish();
-      }
-      size_t current = 0;
-      auto endpoint = [&](uint32_t rank) -> uint64_t {
-        if (endpointRanks[current] != rank) ++current;
-        assert(endpointRanks[current] == rank);
-        return endpoints[current];
-      };
-      for (auto& interval : intervals) {
-        auto rank = interval.docRank;
-        interval.begin = !ends ? rank : rank ? endpoint(rank - 1) : 0;
-        interval.end = !ends ? (uint64_t)rank + 1 : endpoint(rank);
-        uint64_t n = interval.end - interval.begin;
-        auto elementBytes = input.output.elementBytes;
-        auto copies = interval.last - interval.first;
-        if (n > (SIZE_MAX - totalBytes) / elementBytes / copies) throw std::bad_array_new_length();
-        totalBytes += (size_t)n * elementBytes * copies;
-      }
-    }
-
-    uint32_t row(size_t i) const { return input.field.docsBitmap() ? input.ranked[i].row : input.rows[i]; }
-
-    NumBlockInfo descriptor(ReadView view, uint64_t offset) const {
-      if (offset > view.size() || sizeof(NumBlockInfo) > view.size() - offset ||
-          (uintptr_t)(view.data() + offset) % alignof(NumBlockInfo)) {
-        context.invalid("invalid numeric descriptor view");
-      }
-      return loadUnaligned<NumBlockInfo>(view.data() + offset);
-    }
-
-    NumericPointBlock block(uint64_t base, const NumBlockInfo& info) const {
-      auto total = (uint64_t)input.field.numValues;
-      if (base >= total) context.invalid("numeric rank outside column");
-      auto size = (uint32_t)std::min<uint64_t>(blockSize, total - base);
-      return NumericPointBlock(info, size, values.whole().extent().length(), context);
-    }
-
-    void allocate() {
-      for (const auto& interval : intervals) {
-        for (size_t i = interval.first; i < interval.last; ++i) {
-          destinations[i] = input.output.allocate(input.output.state.get(), (size_t)(interval.end - interval.begin));
-        }
-      }
-    }
-
-    void publish() const {
-      for (const auto& interval : intervals) {
-        for (size_t i = interval.first; i < interval.last; ++i) {
-          input.output.publish(input.output.state.get(), row(i), destinations[i], (size_t)(interval.end - interval.begin));
-        }
-      }
-    }
-  };
+  using Plan = NumericArrayPlan;
+  using Window = Plan::Window;
+  using Cursor = Plan::Cursor;
 
   struct EndpointWindow {
     Plan& plan;
@@ -171,61 +239,11 @@ struct RetrievalBatch::NumericArrays {
     }
   };
 
-  struct Window {
-    Plan* plan;
-    NumBlockInfo descriptor;
-    uint64_t base, begin, end; // Block base and exact enclosing window in global ranks.
-    size_t first; // First interval intersecting the window.
-    LinearPack::Window extent; // Exact checked payload bytes and bit phase.
-
-    NumericPointBlock block() const { return plan->block(base, descriptor); }
-    void narrow() { extent = block().window((uint32_t)(begin - base), (uint32_t)(end - base)); }
-    ReadRange range() const {
-      return plan->values.subrange(descriptor.payloadOffset() + extent.offset, extent.bytes);
-    }
-
-    void copy(auto&& read) const {
-      const auto& output = plan->input.output;
-      for (size_t j = first; j < plan->intervals.size() && plan->intervals[j].begin < end; ++j) {
-        const auto& interval = plan->intervals[j];
-        for (uint64_t rank = std::max(begin, interval.begin); rank < std::min(end, interval.end); ++rank) {
-          auto value = read(rank);
-          for (size_t i = interval.first; i < interval.last; ++i) {
-            output.write(output.state.get(), plan->destinations[i], (size_t)(rank - interval.begin), value);
-          }
-        }
-      }
-    }
-
-    std::array<Window, 2> split() const {
-      uint64_t mid = begin + (end - begin) / 2;
-      auto left = *this;
-      auto right = *this;
-      for (size_t i = first; i < plan->intervals.size(); ++i) {
-        const auto& interval = plan->intervals[i];
-        if (interval.begin < mid) left.end = std::min(mid, interval.end);
-        if (interval.end > mid) {
-          right.begin = std::max(mid, interval.begin);
-          right.first = i;
-          break;
-        }
-      }
-      assert(left.end > left.begin && right.end > right.begin);
-      left.narrow();
-      right.narrow();
-      return {left, right};
-    }
-  };
-
-  struct Cursor {
-    size_t run = 0, interval = 0;
-    uint64_t next = 0; // Zero at the start of a run, otherwise next selected rank.
-  };
-
   RetrievalBatch& batch;
   bool limited;
   std::pmr::vector<Plan> plans;
   std::pmr::vector<EndpointWindow> endpoints;
+  size_t run = 0; // Current plan in the batch.
   Cursor cursor;
 
   NumericArrays(RetrievalBatch& batch, std::span<ArrayNumericInput> runs)
@@ -263,11 +281,12 @@ struct RetrievalBatch::NumericArrays {
     plan.ends->walk(ranks, descriptor,
         [&](uint32_t index, const NumBlockInfo& info, LinearPack::Window extent, size_t first, size_t end) {
       endpoints.push_back({plan, info, index, first + offset, end + offset, extent});
+      return true;
     });
   }
 
   ReadRange endTable(const Plan& plan) {
-    return plan.core.part(plan.ends->descriptors(), PartKind::COLUMN_INDEX).whole();
+    return plan.endTable();
   }
 
   // Copy checked descriptors before releasing a finite round. Only settled
@@ -369,33 +388,7 @@ struct RetrievalBatch::NumericArrays {
     size_t totalBytes = 0;
     for (auto& plan : plans) plan.validateIntervals(totalBytes);
     batch.checkCancelled();
-    for (auto& plan : plans) plan.allocate();
-  }
-
-  void probeWhole(Plan& plan, ReadScopeAccess& pins) {
-    auto probe = [&](ReadPart part) -> std::optional<ReadView> {
-      auto range = part.whole();
-      if (!part.directlyMapped() && !pins.owner(range.file()).headroom()) return {};
-      auto view = pins.tryPin(range);
-      if (view) observe(range);
-      return view;
-    };
-    auto values = probe(plan.values);
-    if (!values) return;
-    auto table = probe(plan.table);
-    if (!table) return;
-    if (plan.ends) {
-      auto slice = plan.input.field.endValueRanks();
-      auto sidecar = probe(plan.core.part(slice, PartKind::COLUMN_INDEX));
-      if (!sidecar) return;
-      auto context = segmentReadContext(plan.core, plan.input.field, slice.location.filenum());
-      MonoReader ends(*sidecar, plan.input.field.docsWithField, context);
-      for (size_t i = 0; i < plan.endpointRanks.size(); ++i) {
-        plan.endpoints[i] = ends.checkedValueAt(plan.endpointRanks[i], context);
-      }
-    }
-    plan.valueTable = *table;
-    plan.wholeValues = *values;
+    for (auto& plan : plans) plan.allocate(ErasedWriter{plan.input.output});
   }
 
   // Enumerate a bounded candidate set from a copy of the interval cursor.
@@ -422,19 +415,19 @@ struct RetrievalBatch::NumericArrays {
     std::array<NumBlockInfo, maxWindows> copied;
     size_t nextDescriptor = 0;
     size_t descriptorCount = 0;
-    while (remaining && windows.size() < maxWindows && cursor.run < plans.size()) {
+    while (remaining && windows.size() < maxWindows && run < plans.size()) {
       batch.checkCancelled();
-      auto& plan = plans[cursor.run];
+      auto& plan = plans[run];
       const auto& intervals = plan.intervals;
       auto& at = cursor.interval;
       if (at == intervals.size()) {
-        cursor = {cursor.run + 1, 0, 0};
+        ++run;
+        cursor = run == plans.size() ? Cursor() : Cursor{plans[run].input.filledInterval, plans[run].input.filledThrough};
         descriptorCount = 0;
         continue;
       }
       uint64_t first = std::max(cursor.next, intervals[at].begin);
       uint64_t index = first / blockSize;
-      uint64_t base = index * blockSize;
       NumBlockInfo info;
       if (!plan.valueTable.empty()) {
         info = plan.descriptor(plan.valueTable, index * sizeof(info));
@@ -449,23 +442,7 @@ struct RetrievalBatch::NumericArrays {
         assert(nextDescriptor < descriptorCount && indexes[nextDescriptor] == index);
         info = copied[nextDescriptor];
       }
-      auto block = plan.block(base, info);
-      size_t firstInterval = at;
-      auto consume = [&](uint64_t start) {
-        uint64_t end = std::min({intervals[at].end, base + blockSize, start + remaining});
-        remaining -= (uint32_t)(end - start);
-        if (end == intervals[at].end) ++at;
-        return (uint32_t)(end - base);
-      };
-      uint32_t end = consume(first);
-      while (remaining && end < blockSize && at < intervals.size() && intervals[at].begin < base + blockSize) {
-        uint32_t from = (uint32_t)(intervals[at].begin - base);
-        if (!block.touches(end, from)) break;
-        end = consume(intervals[at].begin);
-      }
-      windows.push_back({&plan, info, base, first, base + end, firstInterval,
-                         block.window((uint32_t)(first - base), end)});
-      cursor.next = base + end;
+      windows.push_back(plan.nextWindow(cursor, remaining, info));
     }
   }
 
@@ -473,32 +450,15 @@ struct RetrievalBatch::NumericArrays {
     if (windows.empty()) return;
     std::pmr::vector<ReadRange> ranges(&batch.scratch);
     for (const auto& window : windows) {
-      if (window.plan->wholeValues) continue;
       auto range = window.range();
       if (range.extent().length()) ranges.push_back(range);
     }
     auto error = read(ranges, [&](auto view) {
       size_t readIndex = 0;
-      Plan* current = nullptr;
-      std::optional<NumColumn> column;
-      std::optional<NumColumn::Bulk> bulk;
       for (const auto& window : windows) {
         batch.checkCancelled();
-        auto& plan = *window.plan;
-        if (plan.wholeValues) {
-          if (&plan != current) {
-            column.emplace(plan.wholeValues->data(), plan.valueTable.data(), plan.input.field.numValues);
-            bulk.emplace(*column);
-            current = &plan;
-          }
-          window.copy([&](uint64_t rank) { return bulk->valueAt((int64_t)rank); });
-        } else {
-          auto extent = window.extent;
-          auto bytes = extent.bytes ? view(readIndex++) : ReadView();
-          NumericPointBlock::decode(window.descriptor, bytes, extent, [&](auto value) {
-            window.copy([&](uint64_t rank) { return value((uint32_t)(rank - window.base)); });
-          });
-        }
+        auto bytes = window.extent.bytes ? view(readIndex++) : ReadView();
+        window.copy(bytes, ErasedWriter{window.plan->input.output}, [&] { batch.checkCancelled(); });
       }
     });
     if (!error) return;
@@ -513,18 +473,22 @@ struct RetrievalBatch::NumericArrays {
     }
   }
 
+  struct ErasedWriter {
+    const ArrayOutput& output;
+
+    void* allocate(size_t n) const { return output.allocate(output.state.get(), n); }
+    void write(void* data, size_t offset, std::span<const int64_t> values) const {
+      output.write(output.state.get(), data, offset, values);
+    }
+    void publish(uint32_t row, const void* data, size_t n) const { output.publish(output.state.get(), row, data, n); }
+  };
+
   void resolve() {
     if (plans.empty()) return;
-    if (!limited) {
-      ReadScopeAccess pins(batch.req.readScope);
-      for (auto& plan : plans) {
-        batch.checkCancelled();
-        probeWhole(plan, pins);
-      }
-    }
+    cursor = {plans.front().input.filledInterval, plans.front().input.filledThrough};
     std::pmr::vector<Plan*> withEndpoints(&batch.scratch);
     for (auto& plan : plans) {
-      if (plan.ends && !plan.wholeValues) withEndpoints.push_back(&plan);
+      if (plan.ends && !plan.endpointsReady()) withEndpoints.push_back(&plan);
     }
     endTables(withEndpoints);
     batch.checkCancelled();
@@ -546,7 +510,7 @@ struct RetrievalBatch::NumericArrays {
       Frontier tableReads(tableScope, batch.scratch);
       std::pmr::vector<Frontier::Probe> tableProbes(&batch.scratch);
       for (auto& plan : plans) {
-        if (!plan.wholeValues) tableProbes.emplace_back(tablePins, tableReads, plan.table.whole(), !limited);
+        tableProbes.emplace_back(tablePins, tableReads, plan.table.whole(), !limited);
       }
 
       {
@@ -571,7 +535,6 @@ struct RetrievalBatch::NumericArrays {
 
       size_t tableIndex = 0;
       for (auto& plan : plans) {
-        if (plan.wholeValues) continue;
         observe(plan.table.whole());
         plan.valueTable = tableProbes[tableIndex++].view(tableReads);
       }
@@ -591,7 +554,7 @@ struct RetrievalBatch::NumericArrays {
     }
     if (limited) finishTiles();
     batch.checkCancelled();
-    for (auto& plan : plans) plan.publish();
+    for (auto& plan : plans) plan.publish(ErasedWriter{plan.input.output});
   }
 };
 

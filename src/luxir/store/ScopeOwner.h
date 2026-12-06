@@ -21,6 +21,7 @@ private:
   ScopeOwner* others = nullptr; // Stable owners of additional engines, inserted under mutex.
   ScopeOwner* next = nullptr; // Intrusive link owned by the first scope owner; no second node allocation.
   void releaseOthers() noexcept;
+  ScopeOwner* findOther(const std::shared_ptr<CacheCore>& target) const; // Caller holds the mutex.
   ScopeOwner& other(ReadRole role, const std::shared_ptr<PinAccount>& account,
                     const std::shared_ptr<CacheCore>& core);
 protected:
@@ -34,6 +35,7 @@ public:
   virtual std::optional<ReadView> tryPin(FileState& file, ReadExtent extent, PartKind kind);
   virtual void advise(std::span<const CacheRead> reads) noexcept;
   const char* protection();
+  ScopeOwner* find(const std::shared_ptr<CacheCore>& target);
   ScopeOwner& get(ReadRole role, const std::shared_ptr<PinAccount>& account,
                   const std::shared_ptr<CacheCore>& target) {
     if (core == target) return *this;

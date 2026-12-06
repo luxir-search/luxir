@@ -370,11 +370,10 @@ void RetrievalBatch::enqueueNumeric(PostingsReader& reader, const DecodedFieldRe
   numeric->runs.push_back({{reader, field, rows, docs, std::move(output)}, std::move(ranked)});
 }
 
-void RetrievalBatch::enqueueArrayNumeric(PostingsReader& reader, const DecodedFieldRecord& field,
-    std::span<const uint32_t> rows, std::span<const segdoc> docs, ArrayOutput output) {
+void RetrievalBatch::enqueueArrayNumeric(ArrayNumericInput&& input) {
   std::lock_guard lock(mutex);
   if (!numeric) numeric.reset(new NumericState(&scratch));
-  numeric->arrays.push_back({reader, field, rows, docs, std::move(output), RankedRows(&scratch)});
+  numeric->arrays.push_back(std::move(input));
 }
 
 void RetrievalBatch::resolveNumeric() {
@@ -471,7 +470,7 @@ void RetrievalBatch::resolveNumeric() {
     std::pmr::vector<SparseNumericInput> inputs(&scratch);
     inputs.reserve(runs.size() + arrays.size());
     for (auto& run : arrays) {
-      if (run.field.docsBitmap()) inputs.push_back({run.reader, run.field, run.rows, run.docs, run.ranked});
+      if (run.field.docsBitmap() && !run.rows.empty()) inputs.push_back({run.reader, run.field, run.rows, run.docs, run.ranked});
     }
     for (auto& run : runs) {
       if (needsPresence(run)) inputs.push_back({run.reader, run.field, run.rows, run.docs, run.ranked});

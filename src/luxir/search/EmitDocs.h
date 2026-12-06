@@ -49,6 +49,7 @@
 #include "luxir/reader/VectorReader.h"
 #include "luxir/search/Collector.h"
 #include "luxir/search/RetrievalBatch.h"
+#include "luxir/search/RetrievalNumericArrayPlan.h"
 #include "luxir/search/SearchRequest.h"
 #include "luxir/search/ValueOutput.h"
 #include "luxir/util/MemPool.h"
@@ -496,6 +497,16 @@ struct NumericArrayOutput {
     else values[offset] = decode(raw);
   }
 
+  void write(Element* values, size_t offset, std::span<const int64_t> raw) const {
+    for (auto value : raw) write(values, offset++, value);
+  }
+
+  void writeDirect(size_t row, int64_t value, int64_t offset, int64_t count) const {
+    auto& output = target(row);
+    if (offset == 0) build::allocArray(output.v, count, memory);
+    write(const_cast<Element*>(output.v.data()), (size_t)offset, value);
+  }
+
   void publish(size_t row, const Element* values, size_t count) const {
     target(row).v = std::span(values, count);
   }
@@ -596,21 +607,8 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
           return;
         }
       }
-      auto valHandler = [&](size_t idx, int32_t doc, int64_t val, int64_t valIdx, int64_t numValues) {
-        assert(segDocs[idxSpan[idx]].docId() == doc);
-        typename Emit::arr_type& target = [&]() -> typename Emit::arr_type& {
-          if constexpr (std::is_same_v<typename Emit::value_type, api::Val>) {
-            return std::get<api::ArrVal>(starget[idxSpan[idx]].kind);
-          } else return mtarget[idxSpan[idx]];
-        }();
-        if (valIdx == 0) {
-          build::allocArray(target.v, numValues, mr);
-        }
-        auto& value = const_cast<typename Emit::value_type*>(target.v.data())[valIdx];
-        if constexpr (std::is_same_v<typename Emit::value_type, api::Val>) value.kind = decode(val);
-        else value = decode(val);
-      };
-      IntColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
+      IntColReader column(postingsReader, *info);
+      projectNumericArrayRows(column, idxSpan, segDocs, NumericArrayOutput<Emit, Decode>{starget, mtarget, mr, decode});
     }
   };
   if (retrieval) {

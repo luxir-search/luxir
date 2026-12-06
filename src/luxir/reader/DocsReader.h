@@ -28,6 +28,11 @@ public:
     }
   }
 
+  DocsReader(ReadView bitmap, int32_t docsWithField, int32_t maxDoc, SegmentReadContext context)
+      : count(docsWithField), every(count == maxDoc) {
+    if (!every && (!bits.set(bitmap) || bits.empty())) context.invalid("invalid docs bitmap");
+  }
+
   // Standalone columns have one value per doc and no docs bitmap.
   explicit DocsReader(int32_t docsWithField) : count(docsWithField), every(docsWithField != 0) {}
 
