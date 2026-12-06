@@ -72,15 +72,26 @@ void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, ui
   open(pins, input, slots, false);
 }
 
+namespace {
+bool fitsItemRange(const cache::PinFile& image, uint64_t offset, uint64_t end, uint64_t chunkLimit) noexcept {
+  if (offset == end) return true;
+  auto [first, last] = image.protectedChunks(offset, end);
+  return last - first < chunkLimit && image.chargeFor(first, last + 1) <= cache::kResidentReadBytes;
+}
+}
+
+bool ReadScopeAccess::ItemRead::fitsSlot(const ReadRange& range) noexcept {
+  auto* image = range.file().pinImage;
+  auto extent = range.extent();
+  return image && fitsItemRange(*image, extent.offset(), extent.end(), UINT64_MAX);
+}
+
 bool ReadScopeAccess::ItemRead::fitsAdjacent(const ReadRange& first, const ReadRange& second, uint32_t chunkLimit) noexcept {
   auto* image = first.file().pinImage;
   const auto& a = first.extent();
   const auto& b = second.extent();
   if (!image || &first.file() != &second.file() || a.end() != b.offset()) return false;
-  const auto& tail = b.length() ? b : a;
-  if (!tail.length()) return true;
-  auto [begin, last] = image->protectedChunks(a.offset(), tail.end());
-  return last - begin < chunkLimit && image->chargeFor(begin, last + 1) <= cache::kResidentReadBytes;
+  return fitsItemRange(*image, a.offset(), b.end(), chunkLimit);
 }
 
 void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent) try {

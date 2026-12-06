@@ -546,10 +546,11 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
       };
       if constexpr (Cached) {
         if (RetrievalBatch::cachedNumericPoints(postingsReader, *info)) {
-          if (auto views = retrieval->tryNumericWhole(postingsReader, *info, idxSpan, segDocs)) {
+          auto source = retrieval->numericSource(postingsReader, *info, idxSpan, segDocs);
+          if (const auto& views = source.whole) {
             IntColReader::projectDense((*views)[0], (*views)[1], postingsReader.maxDoc(), sortedDocs, valHandler);
           } else {
-            retrieval->deferNumeric(postingsReader, *info, idxSpan, segDocs, retrieval->numericOutput(std::move(write)));
+            retrieval->loadNumericPoints(postingsReader, *info, idxSpan, segDocs, source.local, std::move(write));
           }
           return;
         }

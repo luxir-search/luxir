@@ -104,7 +104,9 @@ public:
     using AdjacentViews = std::array<ReadView, 2>;
     enum class AdjacentDecline { SKIPPED, CHECKED_MISS };
 
-    // Count protected chunks and their actual charge without admitting an owner.
+    // Check the physical charge, including readable slack, without admitting an owner.
+    static bool fitsSlot(const ReadRange& range) noexcept;
+    // Also enforce the caller's chunk limit for an adjacent union.
     static bool fitsAdjacent(const ReadRange& first, const ReadRange& second, uint32_t chunkLimit) noexcept;
 
     // On an unopened reader, check each kind and bind the union in one scratch slot.

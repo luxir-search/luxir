@@ -3547,6 +3547,351 @@ TEST_P(RetrievalBatchTest, DenseNumericPointWaves) {
   run(CHUNK, 1, 10, PartKind::CONTROL, false, true);
 }
 
+TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
+  CollectionHelper helper;
+  ASSERT_TRUE(indexDenseNumericFixture(helper));
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  IndexReader direct(*source, snapshot);
+  auto& directPostings = direct.segments().front().postingsReader();
+  IntColReader oracle(directPostings, *directPostings.fieldInfo("sample_i"));
+  IntColReader::SparseValues expected(oracle);
+
+  enum class Case { TABLE_HOLE, VALUE_HOLE, WARM, CANCEL, THROW };
+  for (auto scenario : {Case::TABLE_HOLE, Case::VALUE_HOLE, Case::WARM, Case::CANCEL, Case::THROW}) {
+    SCOPED_TRACE((int)scenario);
+    auto counts = cache();
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto index = std::make_shared<IndexReader>(directory, snapshot);
+    auto& postings = index->segments().front().postingsReader();
+    const auto& field = *postings.fieldInfo("sample_i");
+    auto table = postings.core().part(field.numberColumn()->index(), PartKind::COLUMN_INDEX)
+        .subrange(0, NumColumnFormat::descriptorBytes(field.numValues));
+    auto part = postings.core().part(field.numberColumn()->blocks(), PartKind::COLUMN);
+    auto value = [&](int doc) {
+      auto block = oracle.blockInfo(doc / NumColumnFormat::BLOCK_SIZE);
+      EXPECT_EQ(NumBlockInfo::RAW_BITS, block.bits());
+      return part.subrange(block.payloadOffset() + doc % NumColumnFormat::BLOCK_SIZE * sizeof(int64_t),
+                           sizeof(int64_t));
+    };
+    constexpr int gap = 2 * NumColumnFormat::BLOCK_SIZE;
+    std::array docs = {segdoc(0, 3 * gap), segdoc(0, 0), segdoc(0, 2 * gap), segdoc(0, 2 * gap), segdoc(0, 1)};
+    std::array<RowIndex, 5> order{1, 4, 3, 2, 0};
+    std::shared_ptr<cache::FileState> imageState;
+    counts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::COLUMN) imageState = read.file;
+    });
+    {
+      TestReadScope warm;
+      if (scenario != Case::TABLE_HOLE) currentReadScope->pin(table);
+      currentReadScope->pin(value(0));
+      currentReadScope->pin(value(1));
+      currentReadScope->pin(value(gap));
+      if (scenario != Case::VALUE_HOLE) currentReadScope->pin(value(2 * gap));
+      currentReadScope->pin(value(3 * gap));
+    }
+    auto liveLoans = [&] {
+      if (!GetParam()) return 0;
+      auto& nodes = *cache::pinFile(*imageState)->nodes;
+      int live = 0;
+      for (uint32_t i = 0, size = nodes.count.load(); i < size; ++i) {
+        auto* node = nodes.at(i);
+        live += node->lock.load() == &node->itemLock;
+      }
+      return live;
+    };
+    ASSERT_TRUE(imageState);
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    req->waitCancellation = std::stop_source();
+    std::array<int, 5> writes{};
+    int numericWaves = 0;
+    counts->observeRounds([&](auto reads) {
+      ++numericWaves;
+      for (const auto& read : reads) {
+        EXPECT_TRUE(read.kind == PartKind::COLUMN_INDEX ||
+                    read.extent.offset() == value(2 * gap).extent().offset());
+        EXPECT_EQ(read.kind == PartKind::COLUMN_INDEX ? table.extent().length() : sizeof(int64_t),
+                  read.extent.length());
+      }
+    });
+    auto run = [&](bool reclaim, bool firstAttempt = false) {
+      RetrievalBatch batch(*req);
+      auto load = [&] {
+        auto selection = batch.numericSource(postings, field, order, docs);
+        EXPECT_TRUE(selection.local);
+        batch.loadNumericPoints(postings, field, order, docs, selection.local, [&](RowIndex row, int64_t decoded) {
+          EXPECT_EQ(expected.valueAt(docs[row].docId()), decoded);
+          ++writes[row];
+          if (row != 1) return;
+          if (reclaim) {
+            EXPECT_EQ((int)GetParam(), liveLoans());
+            EXPECT_GT(counts->discardUnpinned(), 0u);
+            if (GetParam()) {
+              auto& image = *cache::pinFile(*imageState);
+              EXPECT_TRUE(image.rangeResident((uint32_t)(value(0).extent().offset() / CHUNK),
+                                              (uint32_t)(value(0).extent().offset() / CHUNK)));
+              EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, (uint32_t)(value(gap).extent().offset() / CHUNK)));
+            }
+          }
+          if (scenario == Case::CANCEL) req->waitCancellation.request_stop();
+          if (scenario == Case::THROW) throw std::logic_error("numeric writer failed");
+        });
+      };
+      if (scenario == Case::CANCEL) {
+        EXPECT_THROW(load(), RequestError);
+      } else if (scenario == Case::THROW) {
+        EXPECT_THROW(load(), std::logic_error);
+      } else {
+        load();
+      }
+      EXPECT_EQ(0, liveLoans());
+      EXPECT_EQ(0u, req->readPinnedBytes());
+      if (scenario == Case::VALUE_HOLE && firstAttempt) {
+        EXPECT_EQ((std::array<int, 5>{0, 1, 0, 0, 1}), writes);
+        EXPECT_EQ(0, numericWaves);
+      }
+      if (scenario == Case::TABLE_HOLE && firstAttempt) {
+        EXPECT_EQ((std::array<int, 5>{}), writes);
+        EXPECT_EQ(0, numericWaves);
+      }
+      if (!reclaim || scenario == Case::WARM) batch.resolve();
+      EXPECT_EQ(0, liveLoans());
+      EXPECT_EQ(0u, req->readPinnedBytes());
+    };
+    bool fails = scenario == Case::CANCEL || scenario == Case::THROW;
+    run(fails, true);
+    if (fails) {
+      EXPECT_EQ((std::array<int, 5>{0, 1, 0, 0, scenario == Case::CANCEL}), writes);
+      EXPECT_EQ(0, numericWaves);
+      EXPECT_GT(counts->discardUnpinned(), 0u);
+      TestReadScope check;
+      EXPECT_FALSE(currentReadScope->tryPin(value(0)));
+      continue;
+    }
+    EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
+    EXPECT_EQ((int)(scenario == Case::TABLE_HOLE || scenario == Case::VALUE_HOLE), numericWaves);
+    auto sourceReads = counts->sourceReads();
+    numericWaves = 0;
+    writes.fill(0);
+    run(false);
+    EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
+    EXPECT_EQ(sourceReads, counts->sourceReads());
+    EXPECT_EQ(0, numericWaves);
+    if (scenario == Case::WARM) {
+      TestReadScope keep;
+      ASSERT_TRUE(currentReadScope->tryPin(value(2 * gap)));
+      ASSERT_TRUE(currentReadScope->tryPin(value(3 * gap)));
+      writes.fill(0);
+      run(true);
+      EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
+      EXPECT_EQ(0, numericWaves);
+      EXPECT_GT(counts->discardUnpinned(), 0u);
+      EXPECT_FALSE(currentReadScope->tryPin(value(0)));
+    }
+  }
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericLocalTableSlotGeometry) {
+  if (!GetParam()) GTEST_SKIP() << "checks native item slots";
+  CollectionHelper helper;
+  enum class Case { FIT, STRADDLE, OVERSIZE, ZERO_WIDTH };
+  for (auto scenario : {Case::FIT, Case::STRADDLE, Case::OVERSIZE, Case::ZERO_WIDTH}) {
+    SCOPED_TRACE((int)scenario);
+    constexpr uint64_t limit = cache::kResidentReadBytes;
+    constexpr uint64_t descriptorBytes = sizeof(NumBlockInfo);
+    bool zero = scenario == Case::ZERO_WIDTH;
+    bool fit = scenario == Case::FIT || zero;
+    uint64_t tableBytes = zero ? descriptorBytes :
+        (scenario == Case::OVERSIZE ? limit + descriptorBytes : limit - descriptorBytes);
+    int32_t docs = (int32_t)(tableBytes / descriptorBytes * NumColumnFormat::BLOCK_SIZE);
+    auto dir = std::make_shared<RAMDir>();
+    PostingsWriter writer(*dir, 1, 1, docs);
+    auto pad = [&](size_t bytes) {
+      auto padding = writer.getOutputStream();
+      std::vector<char> data(bytes);
+      padding->write(data.data(), data.size());
+      return writer.finishStream(std::move(padding));
+    };
+    auto header = alignUp(Postings::LUXIR_HEADER.size(), MAX_ALIGN);
+    auto leading = pad(2 * CHUNK - header);
+    ASSERT_EQ(2 * CHUNK, leading.end().offset());
+    std::vector<NumBlockInfo> descriptors(tableBytes / descriptorBytes);
+    uint64_t rawBytes = NumColumnFormat::BLOCK_SIZE * sizeof(int64_t);
+    uint64_t blockBytes = zero ? 0 : alignUp(rawBytes, CHUNK);
+    if (scenario == Case::STRADDLE) blockBytes += descriptorBytes;
+    for (auto& descriptor : descriptors) {
+      descriptor.baseBits = 7;
+      descriptor.setPayload(blockBytes, 0);
+    }
+    auto stream = writer.getOutputStream();
+    if (!zero) {
+      descriptors.front().setPayload(0, NumBlockInfo::RAW_BITS);
+      std::vector<char> payload(blockBytes);
+      std::array<int64_t, 2> first{17, -31};
+      std::memcpy(payload.data(), first.data(), sizeof(first));
+      stream->write(payload.data(), payload.size());
+    }
+    stream->write(descriptors.data(), tableBytes);
+    int64_t leaves = NumColumnFormat::LeafMeta::leafCount(docs);
+    std::vector<NumBlockZone> zones(descriptors.size() + leaves, NumBlockZone{7, 7});
+    if (!zero) {
+      zones.front() = {-31, 17};
+      std::fill_n(zones.begin() + descriptors.size(), NumColumnFormat::LEAVES_PER_BLOCK, NumBlockZone{0, 0});
+      zones[descriptors.size()] = {-31, 17};
+    }
+    stream->write(zones.data(), zones.size() * sizeof(NumBlockZone));
+    std::vector<uint32_t> orderByZone(leaves);
+    for (bool descending : {false, true}) {
+      NumColumnFormat::leafVisitOrder(std::span(zones).last(leaves), descending, orderByZone);
+      stream->write(orderByZone.data(), orderByZone.size() * sizeof(uint32_t));
+    }
+    stream->writeInt(0);
+    auto indexBytes = NumColumnFormat::LeafMeta::minimumIndexBytes(docs);
+    ASSERT_EQ(blockBytes + indexBytes, stream.pos());
+    auto slice = writer.finishStream(std::move(stream));
+    auto& written = writer.addField(SpaceOrdinal::ROOT, "sample_i");
+    written.header.type = FieldType::INT;
+    written.header.flags = FieldType::COLUMN_STORED;
+    written.setColumn(WrittenColumn{field_parts::NumberColumn{slice.location, blockBytes, indexBytes},
+                                   docs, WrittenPresence{docs, {}}, {}, {},
+                                   zero ? field_parts::ScalarBounds{7, 7} : field_parts::ScalarBounds{-31, 17}});
+    pad(CHUNK);
+    writeUnversionedRuns(writer);
+    std::vector<FileDescriptor> files;
+    ASSERT_TRUE(writer.finish(nullptr, &files));
+
+    auto counts = cache();
+    StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
+    auto source = SegmentCore::source(1, 1, writer.catalogRange(), docs, files);
+    auto core = SegmentCore::create(directory, 1, 1, source);
+    auto& postings = core->rootReader();
+    const auto& field = *postings.fieldInfo("sample_i");
+    auto table = core->part(field.numberColumn()->index(), PartKind::COLUMN_INDEX).subrange(0, tableBytes);
+    auto values = core->part(field.numberColumn()->blocks(), PartKind::COLUMN).whole();
+    auto unrelated = core->part(leading.subSlice(CHUNK, 1), PartKind::CONTROL).whole();
+    EXPECT_EQ(fit, ReadScopeAccess::ItemRead::fitsSlot(table));
+    std::shared_ptr<cache::FileState> state;
+    counts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::COLUMN_INDEX) state = read.file;
+    });
+    {
+      TestReadScope warm;
+      currentReadScope->pin(table);
+      currentReadScope->pin(values);
+      currentReadScope->pin(unrelated);
+    }
+    ASSERT_TRUE(state);
+    auto& image = *cache::pinFile(*state);
+    auto [first, last] = image.protectedChunks(table.extent().offset(), table.extent().end());
+    auto charge = image.chargeFor(first, last + 1);
+    EXPECT_EQ(zero ? CHUNK : (fit ? limit : limit + CHUNK), charge);
+    auto req = localReq(helper.getSearchEngine());
+    RetrievalBatch batch(*req);
+    std::array hits = {segdoc(0, 0), segdoc(0, 1)};
+    std::array<RowIndex, 2> order{0, 1};
+    ASSERT_TRUE(RetrievalBatch::cachedNumericPoints(postings, field));
+    ASSERT_TRUE(batch.numericSource(postings, field, order, hits).local);
+    auto before = counts->readCounts();
+    auto reads = counts->sourceReads();
+    int writes = 0;
+    batch.loadNumericPoints(postings, field, order, hits, true, [&](RowIndex row, int64_t value) {
+      EXPECT_EQ(zero ? 7 : (row ? -31 : 17), value);
+      EXPECT_EQ(fit ? 0 : charge, req->readPinnedBytes());
+      if (writes++ != 0) return;
+      int slots = 0;
+      for (uint32_t i = 0, n = image.nodes->count.load(); i < n; ++i) {
+        auto* node = image.nodes->at(i);
+        if (node->lock.load() != &node->itemLock) continue;
+        cache::SpinGuard guard(node->itemLock);
+        for (uint32_t j = 0; j < node->used; ++j) slots += node->recs[j].file == image.id;
+      }
+      EXPECT_EQ(scenario == Case::FIT ? 2 : 1, slots);
+      EXPECT_GT(counts->discardUnpinned(), 0u);
+      EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, (uint32_t)(unrelated.extent().offset() / CHUNK)));
+      EXPECT_TRUE(image.rangeResident(first, last));
+      if (!zero) {
+        auto chunk = (uint32_t)(values.extent().offset() / CHUNK);
+        EXPECT_TRUE(image.rangeResident(chunk, chunk));
+      }
+    });
+    EXPECT_EQ(2, writes);
+    batch.resolve();
+    EXPECT_EQ(0u, req->readPinnedBytes());
+    EXPECT_EQ(reads, counts->sourceReads());
+    EXPECT_EQ(before.rounds, counts->readCounts().rounds);
+    EXPECT_EQ(fit, before.ledgers == counts->readCounts().ledgers);
+    EXPECT_GT(counts->discardUnpinned(), 0u);
+    EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, first));
+  }
+}
+
+TEST_P(RetrievalBatchTest, DenseNumericLocalRefusedCheckout) {
+  if (!GetParam()) GTEST_SKIP() << "checks native item node checkout";
+  CollectionHelper helper;
+  ASSERT_TRUE(indexDenseNumericFixture(helper));
+  auto writer = helper.getIndexWriter();
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  auto memory = std::make_shared<StorageMemory>(budget);
+  auto counts = cache(false, CHUNK, std::make_shared<StorageAllocationAccount>(memory));
+  StrictDirectory directory(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+  auto index = std::make_shared<IndexReader>(directory, reopenSnapshot(*writer));
+  auto& postings = index->segments().front().postingsReader();
+  const auto& field = *postings.fieldInfo("sample_i");
+  auto table = postings.core().part(field.numberColumn()->index(), PartKind::COLUMN_INDEX)
+      .subrange(0, NumColumnFormat::descriptorBytes(field.numValues));
+  auto value = postings.core().part(field.numberColumn()->blocks(), PartKind::COLUMN).subrange(0, sizeof(int64_t));
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = index;
+  ReadScopeAccess access(req->readScope);
+  ReadScopeAccess::owner(req->readScope, table.file());
+  uint64_t tableCharge = 0;
+  {
+    auto warm = req->makeReadScope();
+    warm.pin(table);
+    tableCharge = req->readPinnedBytes();
+    warm.pin(value);
+    ASSERT_GT(req->readPinnedBytes(), tableCharge);
+  }
+  auto charge = StorageCharge(memory, budget - memory->bytes() - (sizeof(cache::Node) - 1));
+  std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
+  while (true) {
+    auto loan = std::make_unique<ReadScopeAccess::ItemRead>(access, value.file(), 1);
+    if (!*loan) break;
+    loans.push_back(std::move(loan));
+  }
+  ASSERT_FALSE(loans.empty());
+  int tableProbes = 0;
+  counts->observeChecks([&](std::string_view, ReadExtent, PartKind kind) {
+    if (kind == PartKind::COLUMN_INDEX && ++tableProbes == 1) {
+      // The failed checkout has already happened. Give the ordinary scope one pooled node.
+      loans.pop_back();
+    }
+  });
+  auto clear = scope_guard([&] { counts->observeChecks({}); });
+  auto before = counts->sourceReads();
+  auto rounds = counts->readCounts().rounds;
+  std::array docs = {segdoc(0, 0)};
+  std::array<RowIndex, 1> order{0};
+  RetrievalBatch batch(*req);
+  int writes = 0;
+  auto selection = batch.numericSource(postings, field, order, docs);
+  ASSERT_TRUE(selection.local);
+  batch.loadNumericPoints(postings, field, order, docs, selection.local, [&](RowIndex row, int64_t decoded) {
+    EXPECT_EQ(0u, row);
+    EXPECT_EQ(INT64_MIN, decoded);
+    EXPECT_GT(req->readPinnedBytes(), tableCharge);
+    ++writes;
+  });
+  EXPECT_EQ(1, writes);
+  EXPECT_EQ(1, tableProbes);
+  EXPECT_EQ(0u, req->readPinnedBytes());
+  batch.resolve();
+  EXPECT_EQ(before, counts->sourceReads());
+  EXPECT_EQ(rounds, counts->readCounts().rounds);
+}
+
 TEST_P(RetrievalBatchTest, DenseNumericSourceErrorWinsOverPinRefusal) {
   CollectionHelper helper;
   ASSERT_TRUE(indexDenseNumericFixture(helper));
@@ -3937,7 +4282,7 @@ TEST_P(RetrievalBatchTest, DenseNumericPackedWindowsAndResidentDamage) {
   std::array<RowIndex, 1> order{0};
   auto fetches = counts->sourceReads();
   try {
-    batch.tryNumericWhole(postings, field, order, std::array{segdoc(0, 0)});
+    batch.numericSource(postings, field, order, std::array{segdoc(0, 0)});
     ADD_FAILURE() << "expected a corrupt numeric descriptor";
   } catch (const SegmentCorruptError& e) {
     std::string_view message = e.what();
@@ -3947,7 +4292,7 @@ TEST_P(RetrievalBatchTest, DenseNumericPackedWindowsAndResidentDamage) {
     EXPECT_NE(message.find(std::format("Segment '{}'", core.segmentName())), std::string_view::npos);
   }
   int32_t good = NumColumnFormat::BLOCK_SIZE + 1;
-  auto views = batch.tryNumericWhole(postings, field, order, std::array{segdoc(0, good)});
+  auto views = batch.numericSource(postings, field, order, std::array{segdoc(0, good)}).whole;
   ASSERT_TRUE(views);
   int64_t value = -1;
   IntColReader::projectDense((*views)[0], (*views)[1], count, std::array{good},

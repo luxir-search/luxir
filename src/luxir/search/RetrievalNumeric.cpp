@@ -39,14 +39,16 @@ struct RetrievalBatch::NumericRun {
   std::span<const segdoc> docs;
   NumericOutput output;
 
-  ReadRange descriptorRange() const {
+  ReadPart descriptorPart() const {
     auto index = field.numberColumn()->index();
     auto bytes = NumColumnFormat::descriptorBytes(field.numValues);
     if (bytes > index.bytes || index.location.offset() % alignof(NumBlockInfo)) {
       segmentReadContext(reader.core(), field, index.location.filenum()).invalid("invalid numeric descriptor table");
     }
-    return reader.core().part(index, PartKind::COLUMN_INDEX).subrange(0, bytes);
+    return reader.core().part(index.subSlice(0, bytes), PartKind::COLUMN_INDEX);
   }
+
+  ReadRange descriptorRange() const { return descriptorPart().whole(); }
 
   std::span<const NumBlockInfo> descriptors(ReadView view) const {
     auto index = field.numberColumn()->index();
@@ -94,7 +96,7 @@ struct RetrievalBatch::NumericRun {
             value = decode(rank);
             lastRank = rank;
           }
-          write(run.output, run.rows[i], value);
+          write(run.rows[i], value);
         }
       });
     }
@@ -115,13 +117,14 @@ struct RetrievalBatch::NumericRun {
           [&](int64_t i) { return rank((size_t)i); });
       if (rank(end - 1) >= base + count) context.invalid("numeric rank outside block");
       NumericPointBlock locator(table[block], count, slice.bytes, context);
-      visit(first, end, base, locator);
+      if (!visit(first, end, base, locator)) return;
       first = end;
     }
   }
 
-  void plan(ReadView view, auto&& add) const {
+  size_t walk(ReadView view, auto&& visit) const {
     auto part = reader.core().part(field.numberColumn()->blocks(), PartKind::COLUMN);
+    size_t unfilled = rows.size();
     visitBlocks(view, [&](size_t first, size_t end, uint32_t base, const NumericPointBlock& locator) {
       auto range = [&](const LinearPack::Window& window) {
         return part.subrange(locator.payloadOffset() + window.offset, window.bytes);
@@ -137,10 +140,15 @@ struct RetrievalBatch::NumericRun {
           if (scalar.offset > window.offset + window.bytes) break;
           window = locator.window(from, target + 1);
         }
-        add(Values{*this, locator, window, at, next, range(window)});
+        if (!visit(Values{*this, locator, window, at, next, range(window)}, part)) {
+          unfilled = at;
+          return false;
+        }
         at = next;
       }
+      return true;
     });
+    return unfilled;
   }
 };
 
@@ -158,14 +166,15 @@ bool RetrievalBatch::cachedNumericPoints(PostingsReader& reader, const DecodedFi
       !field.docsBitmap() && !field.endValueRanks() && reader.core().isCached(number->index());
 }
 
-std::optional<std::array<ReadView, 2>> RetrievalBatch::tryNumericWhole(PostingsReader& reader,
+RetrievalBatch::NumericSource RetrievalBatch::numericSource(PostingsReader& reader,
     const DecodedFieldRecord& field, std::span<const uint32_t> rows, std::span<const segdoc> docs) try {
+  checkCancelled();
   if (req.hasReadPinLimit()) return {};
   auto& core = reader.core();
   const auto& number = *field.numberColumn();
   auto index = core.part(number.index(), PartKind::COLUMN_INDEX).whole();
   auto& owner = ReadScopeAccess::owner(req.readScope, index.file());
-  if (!owner.headroom()) return {};
+  if (!owner.headroom()) return {.whole = {}, .local = true};
   auto tryPart = [&](ReadRange range) {
     auto extent = range.extent();
     if (!extent.length()) return std::optional(ReadView());
@@ -180,9 +189,66 @@ std::optional<std::array<ReadView, 2>> RetrievalBatch::tryNumericWhole(PostingsR
   if (!directory) return {};
   NumericRun run{reader, field, rows, docs, {}};
   auto table = run.descriptorRange();
-  run.visitBlocks(directory->first(table.extent().length()), [](auto...) {});
-  return std::array{*values, *directory};
+  run.visitBlocks(directory->first(table.extent().length()), [](auto...) { return true; });
+  return {.whole = std::array{*values, *directory}};
 } catch (...) { rethrowStorageReadError(); }
+
+size_t RetrievalBatch::readNumericLocal(PostingsReader& reader, const DecodedFieldRecord& field,
+    std::span<const uint32_t> rows, std::span<const segdoc> docs, const void* writer, NumericWriter write) {
+  checkCancelled();
+  NumericRun run{reader, field, rows, docs, {}};
+  auto tablePart = run.descriptorPart();
+  auto table = tablePart.whole();
+  auto walk = [&](ReadView descriptors, auto&& bind) {
+    Signal::emit("retrievalNumericView", &req, &table);
+    return run.walk(descriptors, [&](const NumericRun::Values& item, const ReadPart& part) {
+      checkCancelled();
+      ReadView values;
+      auto bytes = item.range.extent().length();
+      if (bytes) {
+        auto* data = bind(item, part, bytes);
+        if (!data) return false;
+        values = ReadView(data, bytes);
+        if (Signal::observed()) {
+          auto range = item.range;
+          Signal::emit("retrievalNumericView", &req, &range);
+        }
+      }
+      item.copy(values, [&](uint32_t row, int64_t value) { write(writer, row, value); });
+      return true;
+    });
+  };
+  auto withOrdinaryTable = [&](auto&& bind) -> size_t {
+    auto scope = req.makeReadScope();
+    ReadScopeAccess pins(scope);
+    auto view = pins.tryPin(table);
+    if (!view) return 0;
+    return walk(*view, [&](const NumericRun::Values& item, const ReadPart& part, uint64_t bytes) {
+      return bind(pins, item, part, bytes);
+    });
+  };
+
+  ReadScopeAccess pins(req.readScope);
+  ReadScopeAccess::ItemRead itemRead(pins, table.file(), 2);
+  if (!itemRead) {
+    return withOrdinaryTable([](ReadScopeAccess& ordinary, const NumericRun::Values& item, const ReadPart&, uint64_t) {
+      auto view = ordinary.tryPin(item.range);
+      return view ? view->data() : nullptr;
+    });
+  }
+
+  auto bindValue = [&](const NumericRun::Values& item, const ReadPart& part, uint64_t bytes) {
+    return itemRead.tryBindScratch(part, item.block.payloadOffset() + item.window.offset, bytes);
+  };
+  if (!ReadScopeAccess::ItemRead::fitsSlot(table)) {
+    return withOrdinaryTable([&](ReadScopeAccess&, const NumericRun::Values& item, const ReadPart& part, uint64_t bytes) {
+      return bindValue(item, part, bytes);
+    });
+  }
+  auto bytes = table.extent().length();
+  auto* data = itemRead.tryBindCurrent(tablePart, 0, bytes);
+  return data ? walk(ReadView(data, bytes), bindValue) : 0;
+}
 
 void RetrievalBatch::deferNumeric(PostingsReader& reader, const DecodedFieldRecord& field,
                                   std::span<const uint32_t> rows, std::span<const segdoc> docs, NumericOutput output) {
@@ -213,7 +279,10 @@ void RetrievalBatch::resolveNumeric() {
     for (size_t i = 0; i < group.size(); ++i) {
       auto range = group[i].descriptorRange();
       Signal::emit("retrievalNumericView", &req, &range);
-      group[i].plan(inputs[i].view(descriptors), [&](auto window) { windows.push_back(window); });
+      group[i].walk(inputs[i].view(descriptors), [&](auto window, const ReadPart&) {
+        windows.push_back(window);
+        return true;
+      });
     }
 
     auto readValues = [&](std::span<const Values> batch, auto&& write) -> std::exception_ptr {
@@ -227,13 +296,13 @@ void RetrievalBatch::resolveNumeric() {
 
       size_t read = 0;
       for (const auto& item : batch) {
+        ReadView view;
         if (item.range.extent().length()) {
           auto range = item.range;
           Signal::emit("retrievalNumericView", &req, &range);
-          item.copy(reads[read++].view(values), write);
-        } else {
-          item.copy({}, write);
+          view = reads[read++].view(values);
         }
+        item.copy(view, [&](uint32_t row, int64_t value) { write(item.run.output, row, value); });
       }
       return {};
     };

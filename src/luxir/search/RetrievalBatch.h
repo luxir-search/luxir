@@ -72,6 +72,13 @@ private:
 
   void resolveSpills();
   void resolveNumeric();
+  using NumericWriter = void (*)(const void*, uint32_t, int64_t);
+  template<class Writer>
+  static void writeNumeric(const void* state, uint32_t row, int64_t value) {
+    (*static_cast<const Writer*>(state))(row, value);
+  }
+  size_t readNumericLocal(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                          std::span<const segdoc> docs, const void* writer, NumericWriter write);
   std::exception_ptr settle(Frontier& reads, Frontier* persistent = nullptr, bool retryPinLimit = false) const;
   void enqueueStored(StoredRun&& run);
   void enqueueOrdinal(OrdinalRun&& run);
@@ -157,21 +164,29 @@ public:
                           std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
                           std::pmr::memory_resource& output, uint64_t flags);
   static bool cachedNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field);
-  std::optional<std::array<ReadView, 2>> tryNumericWhole(PostingsReader& reader,
+  struct NumericSource {
+    std::optional<std::array<ReadView, 2>> whole; // Headroom views for the dense bulk loop.
+    bool local = false; // Recording can fill a prefix before handing off to the coordinator.
+  };
+  NumericSource numericSource(PostingsReader& reader,
       const DecodedFieldRecord& field, std::span<const uint32_t> rows, std::span<const segdoc> docs);
   struct NumericOutput {
     std::shared_ptr<const void> state; // Owns the conversion and destination through batch completion.
-    void (*write)(const void*, uint32_t, int64_t);
+    NumericWriter write;
   };
   template<class Writer>
   NumericOutput numericOutput(Writer writer) {
     auto state = std::allocate_shared<Writer>(std::pmr::polymorphic_allocator<Writer>(&scratch), std::move(writer));
-    return {std::move(state), [](const void* state, uint32_t row, int64_t value) {
-      (*static_cast<const Writer*>(state))(row, value);
-    }};
+    return {std::move(state), writeNumeric<Writer>};
   }
   void deferNumeric(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                     std::span<const segdoc> docs, NumericOutput output);
+  template<class Writer>
+  void loadNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                         std::span<const segdoc> docs, bool local, Writer writer) {
+    if (local) rows = rows.subspan(readNumericLocal(reader, field, rows, docs, &writer, writeNumeric<Writer>));
+    if (!rows.empty()) deferNumeric(reader, field, rows, docs, numericOutput(std::move(writer)));
+  }
 
   class OrdinalSource {
     friend class RetrievalBatch;
