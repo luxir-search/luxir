@@ -7,6 +7,7 @@
 #include <vector>
 #include <random>
 #include "test/LuxirTest.h"
+#include "luxir/reader/DocsReader.h"
 #include "luxir/util/screaming.h"
 #include "luxir/index/ScreamingBuilder.h"
 
@@ -428,6 +429,135 @@ TEST_F(ScreamingTest, intersectionCardinalityAcrossBuckets) {
 }
 
 TEST_F(ScreamingTest, debug) {
+}
+
+TEST_F(ScreamingTest, DetachedBitmapRanks) {
+  constexpr int bucket = screaming::BitSet::BUCKET_SIZE;
+  constexpr int maxDoc = 4 * bucket + 4112;
+  std::ostringstream out;
+  screaming::StringStreamBuilder builder(out);
+  std::vector<int32_t> members;
+  for (auto [base, count] : {std::pair(0, 4096), std::pair(2 * bucket, 4097),
+                            std::pair(3 * bucket, bucket), std::pair(4 * bucket, 4097)}) {
+    for (int i = 0; i < count; ++i) {
+      auto doc = base + i + (base == 4 * bucket && i >= 511 ? 3 : 0);
+      builder.add(doc);
+      members.push_back(doc);
+    }
+  }
+  builder.flush();
+  auto bytes = out.str();
+  ReadView view(bytes);
+  auto cardinality = (uint32_t)members.size();
+  BitmapLocator locator(view.size(), maxDoc, cardinality, cardinality, {});
+  auto tail = locator.tail();
+  auto detached = std::string(tail.in(view).data(), tail.bytes);
+  // The upper bound includes the absent bucket and hence starts in a container.
+  EXPECT_LT(tail.offset, view.size() - 4 * sizeof(screaming::BitSet::BucketDescriptor) - 2);
+  std::array docs = {0, 0, 4095, 4096, bucket, bucket + 1, 2 * bucket + 511, 2 * bucket + 512,
+                     2 * bucket + 4096, 3 * bucket + 63, 3 * bucket + 64, 4 * bucket - 1,
+                     4 * bucket + 510, 4 * bucket + 511, 4 * bucket + 512, 4 * bucket + 514, maxDoc - 1};
+  auto doc = [&](size_t i) { return docs[i]; };
+  std::array<int32_t, docs.size()> expected;
+  expected.fill(-1);
+  screaming::BitSet bitmap;
+  ASSERT_TRUE(bitmap.set(view));
+  screaming::BitSet::Iterator it(bitmap);
+  size_t from = 0;
+  for (size_t i = 0; i < docs.size(); ++i) {
+    from = (size_t)screaming::gallopLowerBound((int64_t)from, (int64_t)members.size(), docs[i],
+        [&](int64_t at) { return members[at]; });
+    if (from < members.size() && members[from] == docs[i]) expected[i] = (int32_t)from;
+    if (it.val() < docs[i]) it.advance(docs[i]);
+    EXPECT_EQ(expected[i], it.val() == docs[i] ? it.rank() : -1);
+  }
+  for (bool narrow : {false, true}) {
+    std::array<int32_t, docs.size()> actual;
+    actual.fill(-1);
+    auto emit = [&](size_t row, uint32_t rank) { actual[row] = (int32_t)rank; };
+    BitmapLocator::RankOrder order;
+    locator.visitBuckets(ReadView(detached), docs.size(), doc, [&](auto bucket, size_t first, size_t end) {
+      if (!narrow || bucket.sparse()) {
+        locator.visitContainer(bucket, bucket.extent.in(view), first, end, order, doc, emit);
+      } else {
+        locator.visitGroups(bucket, first, end, doc, [&](auto group, size_t from, size_t to) {
+          locator.visitDense(bucket, group, group.checkpoint.in(view), group.words.in(view), from, to, order, doc, emit);
+        });
+      }
+    });
+    EXPECT_EQ(expected, actual);
+  }
+}
+
+TEST_F(ScreamingTest, RejectsMalformedDetachedBitmap) {
+  std::ostringstream out;
+  screaming::StringStreamBuilder builder(out);
+  builder.add(1);
+  builder.add(3);
+  for (int i = 0; i < 4097; ++i) builder.add(65536 + i);
+  builder.flush();
+  auto bytes = out.str();
+  size_t directory = bytes.size() - 2 - 2 * sizeof(screaming::BitSet::BucketDescriptor);
+  BitmapLocator locator(bytes.size(), 65536 + 4112, 4099, 4099, {});
+  std::array docs = {1, 65536 + 512};
+  for (auto [offset, value] : {std::pair(bytes.size() - 2, 3), std::pair(directory + 4, 8),
+                              std::pair(directory + 10, 65535), std::pair(2uL, 1),
+                              std::pair(8uL + screaming::BitSet::RANK_INDEX_OFFSET + 2, 0)}) {
+    SCOPED_TRACE(offset);
+    auto damaged = bytes;
+    auto written = (uint16_t)value;
+    std::memcpy(damaged.data() + offset, &written, sizeof(written));
+    ReadView view(damaged);
+    BitmapLocator::RankOrder order;
+    auto doc = [&](size_t row) { return docs[row]; };
+    auto read = [&] {
+      locator.visitBuckets(locator.tail().in(view), docs.size(), doc, [&](auto bucket, size_t first, size_t end) {
+        locator.visitContainer(bucket, bucket.extent.in(view), first, end, order, doc, [](auto, auto) {});
+      });
+    };
+    EXPECT_THROW(read(), SegmentCorruptError);
+  }
+}
+
+TEST_F(ScreamingTest, DenseCheckpointMustAgreeWithConsumedWords) {
+  constexpr int count = 8192;
+  std::ostringstream out;
+  screaming::StringStreamBuilder builder(out);
+  builder.add(511);
+  builder.add(512);
+  for (int i = 0; i < count - 2; ++i) builder.add(1024 + i);
+  builder.flush();
+  auto bytes = out.str();
+  BitmapLocator locator(bytes.size(), screaming::BitSet::BUCKET_SIZE, count, count, {});
+
+  for (bool narrow : {false, true}) {
+    for (int firstDoc : {510, 511}) {
+      SCOPED_TRACE(firstDoc);
+      SCOPED_TRACE(narrow);
+      auto read = [&](ReadView view) {
+        BitmapLocator::RankOrder order;
+        std::array ranks = {-1, -1};
+        auto doc = [&](size_t at) { return at == 0 ? firstDoc : 512; };
+        auto emit = [&](size_t row, uint32_t rank) { ranks[row] = (int)rank; };
+        locator.visitBuckets(locator.tail().in(view), ranks.size(), doc, [&](auto bucket, size_t first, size_t end) {
+          if (narrow) {
+            locator.visitGroups(bucket, first, end, doc, [&](auto group, size_t from, size_t to) {
+              locator.visitDense(bucket, group, group.checkpoint.in(view), group.words.in(view),
+                                 from, to, order, doc, emit);
+            });
+          } else {
+            locator.visitContainer(bucket, bucket.extent.in(view), first, end, order, doc, emit);
+          }
+        });
+        return ranks;
+      };
+      EXPECT_EQ((std::array{firstDoc == 511 ? 0 : -1, 1}), read(ReadView(bytes)));
+      auto damaged = bytes;
+      uint16_t wrong = 2;
+      std::memcpy(damaged.data() + screaming::BitSet::RANK_INDEX_OFFSET + sizeof(wrong), &wrong, sizeof(wrong));
+      EXPECT_THROW(read(ReadView(damaged)), SegmentCorruptError);
+    }
+  }
 }
 
 TEST_F(ScreamingTest, basic) {
