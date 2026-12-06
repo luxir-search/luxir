@@ -18,6 +18,7 @@
 #include "luxir/util/proto.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/OrdMap.h"
+#include "luxir/value/ValueCounts.h"
 #include "luxir/value/ValueExpr.h"
 
 namespace luxir {
@@ -147,6 +148,10 @@ struct AggregateStateOps {
   using AccumulateColumnRange = bool (*)(void* state, FieldType::Type type,
       NumBlockZone bounds, uint64_t count, std::optional<__int128> sum);
   AccumulateColumnRange accumulateColumnRange = nullptr;
+  // The aggregate needs only how many values each document holds. A bare
+  // column input then binds to its shape (BoundValueCounts), and every raw
+  // input (point, batch, keyed) is a per-document value count, not a value.
+  bool countsValues = false;
 };
 
 // Optional packed state for a bare, single-valued column that is present on
@@ -189,6 +194,11 @@ struct AggregateProducer {
   uint32_t stateOffset = 0;
 
   bool sameState(const AggregateProducer& other) const;
+
+  // Reads per-document value counts from a column shape (see countsValues).
+  bool countsColumnValues() const {
+    return resolved.state.countsValues && input->root().kind == ValueNodeKind::COLUMN;
+  }
 };
 
 struct AggregateLeaf {
@@ -236,7 +246,11 @@ public:
   uint32_t addProducer(AggregateProducer producer, bool sharing = true);
   // Before binding or creating state; refresh resolved fields after adoption.
   // Source inputs/arguments must outlive this program; unequal sets are unchanged.
-  bool adoptProducers(const AggregateProgram& source);
+  // With subset, the source may also hold producers this program lacks.
+  bool adoptProducers(const AggregateProgram& source, bool subset = false);
+  // Appends the producers of other that this program lacks, keeping existing
+  // producer indexes and state offsets. Same lifetime rules as adoption.
+  void absorbProducers(const AggregateProgram& other);
 
   uint32_t addNode(AggregateNode node) {
     nodes.push_back(node);
@@ -334,6 +348,9 @@ struct BoundAggregateInput {
   const AggregateProducer* producer = nullptr;
   OrdMap::SegToGlobal ordMapping;
   IntColReader::BulkIterator* columnIterator = nullptr;
+  // Set for a countsColumnValues() producer, which is then a bareColumn whose
+  // raw point is the document's value count.
+  BoundValueCounts* valueCounts = nullptr;
   AggregateStateOps::AccumulateRawPoint accumulateRawPoint = nullptr;
   std::span<const AggregateConstant> arguments;
   uint32_t producerStateOffset = 0;
@@ -379,8 +396,13 @@ struct BoundAggregateInput {
   }
 
   bool readRawPoint(int32_t docid, int64_t& raw) {
-    assert(bareColumn && scalar());
-    if (columnIterator == nullptr) return false;
+    assert(bareColumn && (scalar() || valueCounts != nullptr));
+    if (columnIterator == nullptr) {
+      if (valueCounts == nullptr) return false;
+      // A document without values counts 0: the state still sees it.
+      raw = valueCounts->count(docid);
+      return true;
+    }
     IntColReader::BulkIterator& iterator = *columnIterator;
     if (iterator.docId() < docid) iterator.advance(docid);
     if (iterator.docId() != docid) return false;
@@ -398,7 +420,7 @@ struct BoundAggregateInput {
   }
 
   void accumulatePoint(void* aggregateState, int32_t docid) {
-    assert(scalar());
+    assert(scalar() || valueCounts != nullptr);
     void* producerState = static_cast<std::byte*>(aggregateState)
         + producerStateOffset;
     if (bareColumn) {

@@ -31,9 +31,12 @@ uint32_t AggregateProgram::addProducer(AggregateProducer producer, bool sharing)
   return (uint32_t)producers.size() - 1;
 }
 
-bool AggregateProgram::adoptProducers(const AggregateProgram& source) {
+bool AggregateProgram::adoptProducers(const AggregateProgram& source, bool subset) {
   if (this == &source) return true;
-  if (producers.size() != source.producers.size()) return false;
+  if (subset ? producers.size() > source.producers.size()
+             : producers.size() != source.producers.size()) {
+    return false;
+  }
   std::vector<uint32_t> remap;
   std::vector<bool> used(source.producers.size());
   remap.reserve(producers.size());
@@ -51,6 +54,11 @@ bool AggregateProgram::adoptProducers(const AggregateProgram& source) {
   stateBytes = source.stateBytes;
   hasIndirectStates = source.hasIndirectStates;
   return true;
+}
+
+void AggregateProgram::absorbProducers(const AggregateProgram& other) {
+  if (this == &other) return;
+  for (const AggregateProducer& producer : other.producers) addProducer(producer, true);
 }
 
 std::string_view aggregateFailureReason(AggregateFailure failure) {
@@ -337,7 +345,8 @@ void bindAggregateOrdinals(const AggregateProgram& program, IndexReader& reader,
   assert(fields.size() == program.producers.size());
   for (size_t i = 0; i < fields.size(); i++) {
     const ValueProgram& input = *program.producers[i].input;
-    if (input.root().type == ValueType::COLUMN_ONLY) {
+    // A value count reads only the column shape, never an ordinal.
+    if (input.root().type == ValueType::COLUMN_ONLY && !program.producers[i].countsColumnValues()) {
       fields[i].ords = (input.root().source ? *input.root().source : reader).getOrdMap(input.root().text).get();
     }
   }
@@ -362,12 +371,18 @@ BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32
   }
   bool columnScan = root.kind == ValueNodeKind::COLUMN && !root.source && (!strings || root.columnIndexed);
   bool bareColumn = columnScan && !strings && !valueArray(root.type);
+  BoundValueCounts* valueCounts = nullptr;
+  if (producer.countsColumnValues()) {
+    valueCounts = bindValueCounts(pool, *producer.input, *values, segment, fields.values);
+    bareColumn = true;
+  }
   return {
       .values = values,
       .producer = &producer,
       .ordMapping = ordMapping,
-      .columnIterator = bareColumn && rootBinding.bulkIterator
+      .columnIterator = bareColumn && !valueCounts && rootBinding.bulkIterator
           ? &*rootBinding.bulkIterator : nullptr,
+      .valueCounts = valueCounts,
       .accumulateRawPoint = producer.resolved.state.accumulateRawPoint,
       .arguments = producer.arguments,
       .producerStateOffset = (uint32_t)sizeof(AggregateFailure)

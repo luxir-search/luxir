@@ -394,12 +394,30 @@ shortest form is a bare expression string in an operation position:
 "average_price": "avg(price_f)"
 ```
 
-The aggregates are `avg`, `sum`, `min`, `max`, `cardinality`, `percentile`, and
-`percentile_rank`. Their value arguments use the same expression language as
-[sort expressions](searching.md#sorting):
+The aggregates are `avg`, `sum`, `min`, `max`, `value_count`, `cardinality`,
+`percentile`, and `percentile_rank`. Their value arguments use the same expression
+language as [sort expressions](searching.md#sorting):
 arithmetic, parentheses, `def`, unary math, and per-document array reducers.
-`sum(count(field))` counts values, like Elasticsearch `value_count`, for
-numeric, boolean, date, STRING, ID and GEO_POINT fields alike.
+
+`value_count(field)` counts the values of the matching documents, for
+numeric, boolean, date, IP, decimal, STRING, ID and GEO_POINT fields alike: a
+multi-valued document adds each value it stores and a document without the
+field adds nothing. It counts what `count` counts, so it equals
+`sum(count(field))`: an array keeps repeats and `["a", "a"]` counts 2 (a
+[set](schema.md#multi-valued-modes) already holds a repeated value once).
+Elasticsearch counts a repeated `keyword` or `ip` value once; use a set field
+for that. A nested row is its own document. A NaN in a FLOAT or DOUBLE field is
+not a value. The count is an int64; it is `0` when matching documents lack the
+field and null when no document matches. On a bare field it reads only how many
+values each document holds, never the values: a whole segment answers from
+metadata, and a filter or deletes intersect the field's documents or walk their
+value ranks. A FLOAT or DOUBLE segment that holds NaN reads its values instead.
+Either way it joins the fused per-facet column pass beside `avg`, `sum`, `min`,
+and `max`. Over any other expression it counts the present values the
+expression yields per document.
+
+`sum(count(field))` over a bare field runs as `value_count(field)`. Any other
+`count()` argument (`sum(count(price_i * 2))`) is evaluated per document.
 A composite metric is a single expression:
 
 ```json
@@ -546,6 +564,28 @@ sibling metrics that use exactly the same sketches share them too: `p50`,
 `p95`, and `p99` metrics on one field build a single t-digest. Sketch
 allocations count against the request memory limit. `percentile_rank` uses
 two counters and is exact regardless of the number of values.
+
+Sibling metrics over the same documents whose inputs are bare numeric
+columns, or `sum(count(field))` of one, read each column they share in one
+pass: `sum(count(x))`, `min(x)`, `max(x)`, `avg(x)` and `sum(x)` walk `x`
+once instead of five times. Metrics a segment's stored column summary can
+answer on its own, such as `min` and `max` over every document, still take
+that shortcut first, and over a filtered domain a block of 512 values wholly
+inside it is read from its summary by the metrics that can use one and decoded
+once for the others. This applies at the request root, under a document
+list (with or without a query or filters), to metrics with the same `domain`,
+and under query facets. Results and failures stay per metric.
+
+Below field and range facets, metrics whose inputs are bare single-valued
+numeric columns (or `sum(count(field))` of one) are computed in the facet's
+own counting pass rather than over a document set per returned bucket. Every
+such metric of the facet shares one read of each column per batch of
+documents. Range facets and date histograms do this for every bucket. Field
+facets do it when the page holds much of the facet: an integer field with no
+`limit`, a sort by a metric, or values spanning at most four pages of the
+`limit`; a string field with at most 256 values within four pages of the
+`limit`. Other metrics, such as expression inputs or sketches, still run over
+each returned bucket's documents.
 
 ## Nested facets
 
@@ -778,6 +818,8 @@ step per run rather than one per value. This holds for explicit and `data`
 bounds alike. Filtered facets, sub-operation facets and segments with deleted
 documents get this when the field has one stored value in every
 document of the segment; other shapes, and distinct counts, walk documents.
+Metrics computed in the counting pass take such a run's documents as one
+batch, with no bucket lookup per document.
 
 ### Data-derived bounds
 
