@@ -4,6 +4,7 @@
 #pragma once
 
 #include "luxir/reader/SegmentCore.h"
+#include <algorithm>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -45,6 +46,9 @@ namespace luxir {
 ///     different chunk will overwrite those bytes.  Callers that need the
 ///     value beyond the callback must copy into their own storage.
 ///
+/// The chunks region is acquired whole on the first chunk read, unless
+/// prefetch() switched the reader to reading by chunk (see there).
+///
 /// Not thread-safe.
 ///
 class StoredFieldsReader {
@@ -53,7 +57,7 @@ private:
   const StoredFieldsMetadata* metadata;
   const field_parts::Stored* stored;  // Resource descriptor in the cached field record.
   const StoredDecompressionDictionary* dictionaryDecoder;
-  const char* chunks = nullptr;
+  const char* chunks = nullptr;  // the whole region, once acquired
   int32_t maxdoc = 0;
   MonoReader firstDocCol;     // chunkN -> firstDocID
   MonoReader chunkOffsetCol;  // chunkN -> file offset (numChunks+1 entries)
@@ -62,6 +66,9 @@ private:
   std::vector<std::string_view> valueSpanScratch;
   int32_t cachedChunkNum = -1;
   StoredChunkDecompressor decompressor;
+  // Set by prefetch(): each chunk is a part of its own, held by the segment
+  // as slice() holds parts, and the region is never acquired whole.
+  bool byChunk = false;
 
   struct ChunkLookup {
     int32_t chunkNum;
@@ -81,8 +88,6 @@ public:
       maxdoc(fieldInfo.docsWithField)
   {
     assert(stored);
-    chunks = reader.core().slice(stored->chunks()).data();
-
     auto context = segmentReadContext(reader.core(), fieldInfo, stored->chunkOffsets.location.filenum());
     // The chunk index routes a doc to its chunk, so it is metadata.
     firstDocCol = MonoReader(reader.core(), stored->firstDocs, stored->numChunks, context.field, ReadClass::METADATA);
@@ -230,6 +235,30 @@ public:
 
   int32_t numChunks() const { return stored->numChunks; }
 
+  // On storage whose holds are not free (remote or cached), acquires the
+  // chunks holding `docs` that the segment does not hold yet, in one batch,
+  // so the reads that follow neither wait for each chunk nor acquire the
+  // whole region: from here on the reader reads by chunk, and a chunk not
+  // prefetched is acquired alone. The segment keeps the chunks held, so a
+  // repeat acquires nothing. Does nothing when the region is held already or
+  // its file hands out free views.
+  void prefetch(std::span<const int32_t> docs) {
+    if (chunks || postings.core().held(stored->chunks())) return;
+    byChunk = true;
+    std::vector<int32_t> wanted;
+    wanted.reserve(docs.size());
+    for (int32_t doc : docs) {
+      assert(doc >= 0 && doc < maxdoc);
+      wanted.push_back(findChunk(doc).chunkNum);
+    }
+    std::ranges::sort(wanted);
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    std::vector<field_parts::Slice> parts;
+    parts.reserve(wanted.size());
+    for (int32_t chunkNum : wanted) parts.push_back(chunkPart(chunkNum));
+    if (!parts.empty()) postings.core().acquireSlices(parts);
+  }
+
   // Whether a doc without values for field `fid` may hold them in its
   // _source_ record (see StoredFieldsWriter::markSourceBacked).
   bool sourceBacked(int32_t fid) const { return fid >= 0 && metadata->sourceBacked((size_t)fid); }
@@ -282,7 +311,7 @@ public:
   // Raw access to the contiguous chunks region ([int32 uncompressedSize]
   // [compressed bytes] per chunk, metadata excluded), for verbatim copy by
   // merges.
-  const char* chunkRegionPtr() const { return chunks; }
+  const char* chunkRegionPtr() { return region(); }
   int64_t chunkRegionBytes() const { return stored->chunksBytes; }
 
   // Copy out the chunk directory: per-chunk first docID and file offset
@@ -349,6 +378,19 @@ private:
     return {guess, firstDoc};
   }
 
+  // The whole chunks region, acquired on first use.
+  const char* region() {
+    if (!chunks) chunks = postings.core().slice(stored->chunks()).data();
+    return chunks;
+  }
+
+  // Chunk `chunkNum` within the region, header included.
+  field_parts::Slice chunkPart(int32_t chunkNum) const {
+    int64_t off = chunkOffsetCol.valueAt(chunkNum);
+    int64_t nextOff = chunkOffsetCol.valueAt(chunkNum + 1);
+    return stored->chunks().subSlice((uint64_t)off, (uint64_t)(nextOff - off));
+  }
+
   void decompressChunk(int32_t chunkNum) {
     if (chunkNum == cachedChunkNum) {
       return;
@@ -356,7 +398,7 @@ private:
     int64_t off = chunkOffsetCol.valueAt(chunkNum);
     int64_t nextOff = chunkOffsetCol.valueAt(chunkNum + 1);
 
-    const char* chunkPtr = chunks + off;
+    const char* chunkPtr = byChunk ? postings.core().slice(chunkPart(chunkNum)).data() : region() + off;
     int32_t uncompressedSize;
     memcpy(&uncompressedSize, chunkPtr, sizeof(int32_t));
     chunkPtr += sizeof(int32_t);

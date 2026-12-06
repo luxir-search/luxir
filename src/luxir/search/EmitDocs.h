@@ -868,6 +868,14 @@ inline void loadStoredFields(SearchRequest& req, IndexReader& reader, IndexReade
     }
 
     if (sfrReqs.empty()) return;
+    {
+      // On lazy storage, acquire the run's chunks in one batch rather than
+      // the segment's whole chunks region.
+      std::vector<int32_t> docs;
+      docs.reserve(idxSpan.size());
+      for (auto idx : idxSpan) docs.push_back(segDocs[idx].docId());
+      sfr->prefetch(docs);
+    }
     // Fields this segment may have left to the docs' source (FieldDef.stored_copy).
     std::vector<const StoredReq*> sourceReqs;
     for (auto* r : sfrReqs) {

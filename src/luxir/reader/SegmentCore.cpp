@@ -117,6 +117,14 @@ void SegmentCore::acquireSlices(std::span<const field_parts::Slice> parts, ReadC
   join.wait();
 }
 
+bool SegmentCore::held(field_parts::Slice part) {
+  auto number = part.location.filenum();
+  assert(number < files.size() && files[number].file);
+  if (files[number].holdsFree) return true;
+  std::lock_guard lock(holdsMutex);
+  return holds.contains({part.location.raw(), part.bytes});
+}
+
 std::span<const char> SegmentCore::retain(InputFile& file, field_parts::Slice part, ReadClass readClass) {
   auto key = std::pair(part.location.raw(), part.bytes);
   {

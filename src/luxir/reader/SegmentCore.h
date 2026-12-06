@@ -75,6 +75,8 @@ private:
   const OwnershipShape* buildOwnership(SpaceOrdinal child) const;
 
 public:
+  // Whether the part is held already, or its file hands out free views.
+  bool held(field_parts::Slice part);
   static Source source(uint64_t id, uint64_t epoch, CatalogRange range, int32_t maxDoc,
                        std::span<const FileDescriptor> files);
   static std::shared_ptr<SegmentCore> create(Directory& dir, const api::SegmentInfo& segment,

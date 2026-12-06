@@ -1878,6 +1878,76 @@ TEST_F(StoredFieldsSearchTest, returnsStoredTextInSearch) {
   ch.collection().setSchema(Schema::createDefaultSchema());
 }
 
+// On storage whose holds are not free (remote or cached), returning a few
+// hits' stored fields acquires only the chunks holding those hits, in one
+// batch, never the segment's whole chunks region.
+TEST_F(StoredFieldsSearchTest, lazyStorageReadsOnlyTheHitChunks) {
+  using namespace luxir::test;
+  CollectionHelper ch;
+  auto iw = ch.getIndexWriter();
+  // Authored, so the reader over the strict directory reopens it.
+  SchemaBuilder b;
+  auto& body = b.field("body");
+  body.type = api::FieldDef::FieldClass::TEXT;
+  body.stored = true;
+  auto& resource = b.storedResource(Postings::STORED_DEFAULT_RESOURCE);
+  resource.codec = api::StoredResourceDef::Codec::ZSTD;
+  resource.chunk_size_bytes = 1024;
+  resource.max_docs_per_chunk = 4;
+  ch.collection().setSchema(b.build(Schema::createDefaultSchema().get()));
+
+  constexpr int kDocs = 600, kEvery = 60;
+  std::vector<Doc> docs, expected;
+  for (int i = 0; i < kDocs; i++) {
+    auto id = std::to_string(i);
+    auto body = "body of doc " + id + " " + std::string(100, (char)('a' + i % 26));
+    bool pick = i % kEvery == 7;
+    docs.push_back(flatdoc("id", id, "pick_s", std::string(pick ? "yes" : "no"), "body", body));
+    if (pick) expected.push_back(flatdoc("id", id, "body", body));
+  }
+  ASSERT_TRUE(ch.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  auto direct = std::make_shared<IndexReader>(iw->dir);
+  ASSERT_EQ(1u, direct->segments().size());
+  auto& postings = direct->segments()[0].postingsReader();
+  const auto& record = *postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+  auto region = record.stored()->chunks();
+  ASSERT_GT(StoredFieldsReader(postings, record).numChunks(), 4 * (int32_t)expected.size());
+  auto file = Postings::getIndexFileName(postings.core().segmentName(), region.location.filenum());
+
+  auto counters = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
+  auto lazy = std::make_shared<IndexReader>(dir);
+  auto search = [&] {
+    auto req = localReq(ch.getSearchEngine());
+    req->collection("main").topDocs("q").matchQuery("pick_s", "yes").fields({"id", "body"}).limit(10);
+    req->execute(lazy);
+    EXPECT_OK(req);
+    auto got = req->getDocs();
+    EXPECT_EQ(expected.size(), got.size());
+    for (const auto& doc : expected) EXPECT_TRUE(containsDoc(got, doc));
+  };
+  search();
+
+  auto stats = counters->fileStats(file);
+  EXPECT_EQ(0u, stats.wholeFileAccesses);
+  uint64_t chunkParts = 0, chunkBytes = 0;
+  auto begin = region.location.offset(), end = begin + region.bytes;
+  for (auto [offset, length] : stats.parts) {
+    if (offset + length <= begin || offset >= end) continue;
+    EXPECT_FALSE(stats.metadataParts.contains({offset, length}));
+    chunkParts++;
+    chunkBytes += length;
+  }
+  EXPECT_EQ(expected.size(), chunkParts);  // each hit lies in its own chunk
+  EXPECT_LT(chunkBytes * 4, region.bytes);
+
+  search();  // the segment still holds the chunks, so a repeat acquires none
+  EXPECT_EQ(stats.acquires, counters->fileStats(file).acquires);
+
+  ch.collection().setSchema(Schema::createDefaultSchema());
+}
+
 // The default `_t` dynamic suffix should produce a TEXT field that is
 // STORED, so values come back in search results out of the box with no
 // schema customization.
