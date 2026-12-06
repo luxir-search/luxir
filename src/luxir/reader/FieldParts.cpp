@@ -35,10 +35,11 @@ Slice ordBlockMetadata(const OrdColumn& column, uint64_t count) {
 
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept {
   if (column.endOffsets) return -1;
-  assert(numValues > 0);
+  auto strings = column.storedStrings(numValues);
+  if (strings <= 0) return -1;
   auto bytes = column.values.bytes;
-  auto stride = bytes / (uint64_t)numValues;
-  if (stride > INT32_MAX || bytes % (uint64_t)numValues) return -1;
+  auto stride = bytes / (uint64_t)strings;
+  if (stride > INT32_MAX || bytes % (uint64_t)strings) return -1;
   return (int32_t)stride;
 }
 
