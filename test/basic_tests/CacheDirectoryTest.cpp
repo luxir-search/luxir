@@ -286,6 +286,36 @@ TEST(CacheDirectoryTest, SourceThrottlingRetriesInsideTheSharedFetch) {
   EXPECT_EQ(1u, f.cache->engine()->stats().fetchRetries);
 }
 
+TEST(CacheDirectoryTest, ASourceGapOrTheKnobMergesScatteredAsksIntoOneRead) {
+  class GapSource final : public ReadSource {
+    std::shared_ptr<ReadSource> inner;
+    uint64_t gap;
+  public:
+    GapSource(std::shared_ptr<ReadSource> inner, uint64_t gap) : inner(std::move(inner)), gap(gap) {}
+    uint64_t size() const override { return inner->size(); }
+    const ReadIdentity& identity() const override { return inner->identity(); }
+    Shape shape() const override { auto shape = inner->shape(); shape.gapBytes = gap; return shape; }
+    void read(std::span<const ReadOp> ops, ReadDone done) noexcept override { inner->read(ops, std::move(done)); }
+  };
+  // Source gap, knob, ops for eight asks on every other chunk. A set knob wins, even under a chunk.
+  for (auto [gap, knob, ops] : {std::tuple{0ul, 0ul, 8ul}, {CHUNK, 0ul, 1ul}, {0ul, CHUNK, 1ul}, {4 * CHUNK, CHUNK / 2, 8ul}}) {
+    auto settings = options();
+    settings.mergeGapBytes = knob;
+    Fixture f(settings);
+    put(*f.ram, "f", std::string(16 * CHUNK, 'x'));
+    auto counted = std::make_shared<CountingReadSource>(f.ram->openSource("f"));
+    f.sources->sources["f"] = std::make_shared<GapSource>(counted, gap);
+    auto file = f.dir.openFile("f"); auto part = ReadPart::wholeFile(*file, PartKind::DOCS);
+    ReadScope scope(ReadRole::REQUEST, {});
+    ReadRound round(scope);
+    for (uint64_t i = 0; i < 8; ++i) round.require(part.subrange(i * 2 * CHUNK, 1));
+    round.submit(); round.wait();
+    for (size_t i = 0; i < 8; ++i) { ASSERT_TRUE(round.ok(i)) << i; EXPECT_EQ('x', round.view(i)[0]); }
+    EXPECT_EQ(ops, counted->snapshot().ops) << gap << " " << knob;
+    EXPECT_EQ(ops == 1 ? 7 * CHUNK : 0, f.cache->engine()->stats().gapBytes);
+  }
+}
+
 TEST(CacheDirectoryTest, ManyColdFilesOnPreadQueueOnTheReadPoolWithoutRefusals) {
   std::string path = "/tmp/luxir-cache-pool-XXXXXX";
   ASSERT_NE(nullptr, ::mkdtemp(path.data()));

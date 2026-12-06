@@ -1294,6 +1294,48 @@ TEST(runs_merge_only_across_owned_missing_chunks) {
   fx.cache->release(*ledger);
 }
 
+TEST(runs_merge_across_the_source_gap) {
+  CacheOptions options = smallOptions();
+  options.maxReadBytes = kChunk * 16;
+  for (bool knob : {false, true}) {
+    if (knob) options.mergeGapBytes = kChunk * 2;  // Overrides a source that declares no gap.
+    Fixture fx(options);
+    auto source = std::make_shared<GateSource>("gap", kChunk * 256);
+    source->form = {0, 0, 64, knob ? 0 : kChunk * 2};  // Reads through up to two missing chunks.
+    auto file = fx.open(source);
+    auto pins = std::make_shared<CountingPins>();
+    auto ledger = fx.ledger(pins);
+    // One chunk at each of count places, stride chunks apart: the ops the round issued.
+    auto asks = [&](uint64_t first, size_t count, uint64_t stride) {
+      Round round(count);
+      std::vector<CacheRead> reads;
+      for (size_t i = 0; i < count; ++i) reads.push_back(fx.want(file, *source, (first + i * stride) * kChunk, kChunk - 16));
+      fx.cache->submit(*ledger, reads, {}, round.done());
+      for (size_t i = 0; i < count; ++i) CHECK(viewOk(round.slots[i], (first + i * stride) * kChunk, kChunk - 16));
+      auto log = source->log();
+      source->clearLog();
+      return log;
+    };
+    {  // Every other chunk: one op, where a ratio of 1.25 would issue eight. Only the asked chunks pin.
+      auto log = asks(0, 8, 2);
+      CHECK(log.size() == 1 && log[0].offset == 0 && log[0].length == kChunk * 15);
+      CHECK_EQ(fx.cache->stats().gapBytes, kChunk * 7);
+      CHECK_EQ(pins->held.load(), kChunk * 8);
+    }
+    CHECK_EQ(asks(20, 4, 4).size(), (size_t)4);  // A three-chunk gap is past the limit.
+    {  // A resident chunk in the gap ends the merge.
+      fx.warm(file, *source, kChunk * 41, 8);
+      source->clearLog();
+      CHECK_EQ(asks(40, 2, 2).size(), (size_t)2);
+    }
+    {  // Merged runs still split at the size cap.
+      auto log = asks(100, 16, 2);
+      CHECK(log.size() == 2 && log[0].length == kChunk * 15 && log[1].length == kChunk * 15);
+    }
+    fx.cache->release(*ledger);
+  }
+}
+
 TEST(source_concurrency_is_respected) {
   Fixture fx;
   auto source = std::make_shared<GateSource>("conc", kChunk * 64);

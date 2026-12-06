@@ -232,7 +232,8 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     }
     if (end == c) continue;  // The coordinator took it between the two looks.
 
-    // Grow the plan's last fetch when the run touches it, or lies a small gap of absent chunks past it.
+    // Grow the plan's last fetch when the run touches it, or lies a small gap of absent chunks past it:
+    // within the source's gap, or within the amplification allowed for what the fetch was asked.
     Fetch* fetch = plan.tail;
     uint32_t runFirst = c;
     bool extend = false;
@@ -242,7 +243,8 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
       if (tailEnd <= c && merged <= file.readChunks) {
         if (tailEnd == c) {
           extend = true;
-        } else if ((double)merged <= opts.mergeAmplification * (double)(fetch->asked + (end - c))) {
+        } else if (c - tailEnd <= file.gapChunks
+                   || (double)merged <= opts.mergeAmplification * (double)(fetch->asked + (end - c))) {
           extend = true;
           for (uint32_t gap = tailEnd; gap < c && extend; ++gap) extend = stateAt(states, gap) == ABSENT;
           if (extend) runFirst = tailEnd;

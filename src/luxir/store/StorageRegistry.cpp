@@ -111,6 +111,8 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     if (!(tuning.mergeAmplification >= 1.0 && tuning.mergeAmplification <= 64.0)) {
       ctx.params.fail("merge-amplification", "must be between 1 and 64");
     }
+    tuning.mergeGapBytes = ctx.params.getBytes("merge-gap-bytes", tuning.mergeGapBytes);
+    if (tuning.mergeGapBytes > (1ULL << 30)) ctx.params.fail("merge-gap-bytes", "must be at most 1GiB");
     int64_t budget = ctx.params.getInt("transient-budget-ms", tuning.transientBudget.count());
     if (budget < 0 || budget > 3600000) ctx.params.fail("transient-budget-ms", "must be between 0 and 3600000");
     tuning.transientBudget = std::chrono::milliseconds(budget);

@@ -138,6 +138,13 @@ These options tune how the cache reads its sources:
   256 KiB).
 - `cache.merge-amplification` (default `1.25`): how far one read may stretch
   across chunks nobody asked for, as bytes read over bytes asked. At least 1.
+- `cache.merge-gap-bytes` (default `0`): a gap of chunks nobody asked for that
+  one read always stretches across to reach the next missing run, whatever the
+  amplification, within `cache.max-read-bytes`. `0` uses the gap the source
+  declares: zero for the built-in fs and RAM sources, so local reads do not
+  change; a remote source plugin may declare its own. Set it to override the
+  source, for example to the per-request latency times the throughput of the
+  storage behind it.
 - `cache.transient-budget-ms` (default `2000`): how long a fill keeps retrying a
   source that refuses with EAGAIN (a full queue, or throttling). Retries back
   off from 1 ms, doubling up to 100 ms. Once the budget has passed since the

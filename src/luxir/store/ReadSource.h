@@ -39,6 +39,9 @@ public:
     uint64_t preferredBytes;  // Zero means no preference.
     uint64_t maxBytes;  // Zero means no limit.
     uint32_t concurrency;  // At least one; the source also bounds work across files.
+    // The widest run of unasked bytes the source would rather read through than pay a second request
+    // for: roughly its per-request latency times its throughput. Zero never reads through for it.
+    uint64_t gapBytes = 0;
   };
   virtual ~ReadSource() = default;
   virtual uint64_t size() const = 0;

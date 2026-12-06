@@ -10,6 +10,7 @@ namespace luxir {
 struct CacheSourceTuning {
   uint64_t maxReadBytes = cache::CacheOptions().maxReadBytes;  // Largest source op, merged runs included.
   double mergeAmplification = cache::CacheOptions().mergeAmplification;
+  uint64_t mergeGapBytes = cache::CacheOptions().mergeGapBytes;  // Zero: each source's own gap.
   std::chrono::milliseconds transientBudget = cache::CacheOptions().transientBudget;
   uint32_t ioThreads = 4;  // Positional read threads of an fs or shared_fs backend.
 };

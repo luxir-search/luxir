@@ -124,9 +124,16 @@ the later cached image.
 
 The cache keeps at most a source's declared concurrency of reads in flight per
 file, and merges each file's missing runs up to `cache.max-read-bytes` (or the
-source's smaller preference) and `cache.merge-amplification`. Concurrency is
-per file, so a cold request over many files can hand a backend many reads at
-once. The fs pread pool (`cache.io-threads`) therefore queues without a bound
+source's smaller preference) across gaps of missing chunks. A gap is read
+through when it is within `cache.merge-amplification` of what the read was
+asked, or no wider than the source's declared gap (`ReadSource::Shape::gapBytes`,
+overridden by `cache.merge-gap-bytes`). A ratio fits a local disk, whose cost
+is per byte; a remote source pays per request, so for it a scattered ask set
+(every other chunk, say) should be one request, not one per run. Gap chunks
+become resident but unpinned, and a gap through a resident or loading chunk is
+never read through; the bytes read through count in the `gapBytes` stat.
+Concurrency is per file, so a cold request over many files can hand a backend
+many reads at once. The fs pread pool (`cache.io-threads`) therefore queues without a bound
 rather than refusing: what it holds is bounded by files times per-file
 concurrency. A source that does refuse, with EAGAIN, gets that one fetch back
 off and reissued: 1 ms doubling to 100 ms, until `cache.transient-budget-ms`
