@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <span>
 #include <optional>
 
 #include "DocsReader.h"
@@ -29,6 +32,48 @@ public:
 
   bool multiValued() const noexcept { return endValueRanks.has_value(); }
 
+  const DocsReader& docsReader() const noexcept { return docs; }
+
+  // Values held by all documents of the segment.
+  int64_t numValues() const {
+    if (!endValueRanks) return docs.docsWithField();
+    return docs.docsWithField() == 0 ? 0 : endValueRanks.valueAt(docs.docsWithField() - 1);
+  }
+
+  // Visits (doc, first, end) for every document holding a value, in document
+  // order, where [first, end) are its value ranks. End value ranks decode a
+  // frame at a time and a sparse column walks its docs bitmap once.
+  template <typename Visit>
+  void forEachDoc(Visit&& visit) const {
+    if (docs.allRows()) {
+      forEachDocIn([](int32_t rank, screaming::BitSet::Iterator&) { return rank; }, visit);
+    } else if (!docs.noRows()) {
+      forEachDocIn([](int32_t, screaming::BitSet::Iterator& iter) { return iter.next(); }, visit);
+    }
+  }
+
+private:
+  template <typename DocAt, typename Visit>
+  void forEachDocIn(DocAt&& docAt, Visit& visit) const {
+    int32_t numDocs = docs.docsWithField();
+    auto iter = docs.bitmapIterator();
+    if (!endValueRanks) {
+      for (int32_t rank = 0; rank < numDocs; rank++) visit(docAt(rank, iter), (int64_t)rank, (int64_t)rank + 1);
+      return;
+    }
+    std::array<int64_t, 128> ends;
+    int64_t first = 0;
+    for (int32_t rank = 0; rank < numDocs; rank += (int32_t)ends.size()) {
+      size_t count = std::min(ends.size(), (size_t)(numDocs - rank));
+      endValueRanks.readValues(rank, std::span<int64_t>(ends.data(), count));
+      for (size_t i = 0; i < count; i++) {
+        visit(docAt(rank + (int32_t)i, iter), first, ends[i]);
+        first = ends[i];
+      }
+    }
+  }
+
+public:
   // Seeks documents in any order: repeating a target is free, and a target
   // behind the previous one restarts the scan.
   class Cursor {
