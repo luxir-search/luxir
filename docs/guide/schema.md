@@ -430,6 +430,7 @@ publication advances the schema generation.
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
 | `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
 | `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
+| `stored_phrases` | `text` only: verify phrases against the logical field's stored source in segments without positions. Inherits from the parent, defaulting to `false` |
 | `unit` | `date` only: `ms` (default) or `ns`. Inherits from the parent and is part of the field signature. An existing date definition cannot change its resolved unit. |
 | `variants` | Map from label to another field definition receiving the same input value; bare type strings work here too; see [Field variants](#field-variants) |
 | `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings; see [Default bindings for variants](#default-bindings-for-variants) |
@@ -843,31 +844,36 @@ collections.
 | Value | Records | Phrase queries | Term scoring |
 |---|---|---|---|
 | `positions` (default) | documents, term frequencies, positions | yes | BM25 |
-| `freqs` | documents, term frequencies | verified against the stored source | BM25 |
-| `docs` | documents only | verified against the stored source | every match counts one occurrence; no norms |
+| `freqs` | documents, term frequencies | verified when `stored_phrases` is on | BM25 |
+| `docs` | documents only | verified when `stored_phrases` is on | every match counts one occurrence, with no norms |
 
 `norms: false` drops the per-document length norm. BM25 then scores every
 document as if it had the average field length, so a short and a long value
-with the same term frequency score alike. Norms need term frequencies: `docs`
-never keeps them and rejects `norms: true`.
+with the same term frequency score alike. `norms: true` is unsupported at
+the `docs` level.
 
 Term, match, prefix, wildcard, regex, fuzzy, and exists queries work at every
 level. Positions are usually the largest part of a text field's postings, so
 dropping them saves the most space and indexing time.
 
-A phrase on a field whose definition lacks positions is verified against the
-logical field's stored source (`stored`, on by default for `text`), as
-Elasticsearch's `match_only_text` does. Documents containing every phrase term
-are the candidates. Each candidate that passes the query's other clauses has
-its stored value(s) re-analyzed with the field's analyzer and must contain the
-phrase under the same slop and multi-valued position gap rules as an indexed
-phrase. This applies to `phrase` queries and to phrases written in `expr` and
-`simple_query` strings. A verified phrase scores like the conjunction of its
-terms: matches are not ranked by phrase frequency. Verification reads and
-re-analyzes each candidate, so it costs far more per document than an indexed
-phrase; put selective filters beside it. Segments that have no stored source
-for the field match nothing. Without a stored source, a phrase on the field
-fails with an error.
+A phrase uses indexed positions wherever the segment has them. A segment
+without positions can match only when `stored_phrases: true` is set. The
+option requires the logical field to have a stored source (`stored` is on by
+default for `text`) and takes effect at query time, with no reindex. Segments
+without usable stored values for the field contribute no verified matches.
+
+If the current definition has no positions and `stored_phrases` is off, a
+phrase with two or more analyzed slots returns a capability error. A phrase
+that analyzes to zero slots matches nothing, and one slot becomes a term
+query. These rules apply to `phrase` queries and phrases in `expr` and
+`simple_query` strings.
+
+Documents containing every phrase term are candidates for stored verification.
+The verifier uses the field's current analyzer and applies the same slop
+and multi-valued position rules as the indexed matcher. Verified hits score as
+the conjunction of their distinct terms. Indexed hits use phrase frequency,
+so scores can differ across segments. Verification reads and re-analyzes
+candidates, so selective filters can reduce its cost.
 
 ### Choosing a level
 
@@ -1381,18 +1387,18 @@ pinned, retain it in the `defaults` object and omit only the other. Older
 documents without a new `author__s` variant will not match its exact queries
 or appear in its facet buckets.
 
-Changing `index_options` or `norms` applies to newly indexed documents; older
-segments are queried as written. While the definition has positions, a
-phrase finds no matches in segments written without them; once it drops
-positions, every segment is verified against the stored source. Segments
+Changing `index_options` or `norms` applies to newly indexed documents.
+Each segment retains the postings and norms it was written with. Segments
 without norms score without length normalization. Segments written at `docs`
 count each match as one occurrence in the field's length statistics, which
-lowers the average length that segments with norms are scored against until
-those segments merge into the new level. A merge keeps a level or norms only
-when the current definition and every merged segment have them. Lowering a
-setting therefore shrinks older segments as they merge, while raising one
-reaches merged segments only once every merged segment already has it:
-reindex older documents to upgrade them.
+lowers the average length used by segments with norms.
+
+A merge keeps positions or norms only when the current definition and
+every indexed input segment have them. During an upgrade to `positions`,
+a merge that includes a positionless input drops the positions from newer
+documents too. An in-place reindex can therefore need repeating until all
+segments have positions. With `stored_phrases: true` and stored source
+values, phrases keep matching throughout an upgrade or downgrade.
 
 Schema edits are not checked for compatibility with existing data. To change
 a field's type or analysis, use a new field or variant label and reindex.
