@@ -72,6 +72,8 @@ struct OrdOptions {
 constexpr uint8_t HAS_END_OFFSETS = 1u << 0;
 // A vector column in an encoding other than f32 carries the encoding byte.
 constexpr uint8_t HAS_VECTOR_ENCODING = 1u << 1;
+// A dictionary bytes column carries its entry count, plain size and ordinals.
+constexpr uint8_t HAS_DICTIONARY = 1u << 2;
 // Sparse norm bytes are indexed by docs-with-field rank.
 constexpr uint8_t SPARSE_NORMS = 1u << 0;
 
@@ -432,13 +434,36 @@ public:
       if (stride <= 0 || vcodec::dimsFromBytes((VectorEncoding)column.vectorEncoding, stride) <= 0) {
         io.invalid("vector stride is not a whole vector in the column's encoding");
       }
+      if (column.dictionary()) io.invalid("dictionary-encoded vector column");
     } else if (column.vectorEncoding) {
       io.invalid("vector encoding on a non-vector column");
-    } else if (column.endOffsets) {
-      mono(io, column.endOffsets, header.numValues, "end offsets index layout");
-    } else if (bytesStride(column, header.numValues) < 0) {
-      io.invalid("fixed bytes column size or stride");
+    } else {
+      auto strings = column.storedStrings(header.numValues);
+      if (column.dictionary()) stringDictionary(io, column);
+      if (column.endOffsets) {
+        mono(io, column.endOffsets, strings, "end offsets index layout");
+      } else if (bytesStride(column, header.numValues) < 0) {
+        io.invalid("fixed bytes column size or stride");
+      }
     }
+  }
+
+  // Entries are distinct, so there are at most as many as values. The ordinals
+  // hold one predicted block descriptor per block after a payload no larger
+  // than the directly packed ordinals.
+  void stringDictionary(const Errors& io, const BytesColumn& column) {
+    auto values = (uint64_t)header.numValues;
+    if (column.entries > values) io.invalid("more dictionary entries than values");
+    if (column.entries == 1) {
+      if (column.ords) io.invalid("ordinals for a single dictionary entry");
+      return;
+    }
+    auto metadata = OrdColumnFormat::metadataBytes(values);
+    auto direct = OrdColumnFormat::directBytes(values, dictionaryOrdWidth(column.entries));
+    if (column.ords.bytes < metadata || column.ords.bytes - metadata > direct) {
+      io.invalid("dictionary ordinals size");
+    }
+    extents.add(io, column.ords);
   }
 
   void part(const Errors& io, const Points& points) {
@@ -641,14 +666,21 @@ void readOrdColumn(Reader& in, OrdColumn& column, const FieldRecordHeader& heade
 }
 
 void writePart(Writer& out, const BytesColumn& column) {
-  out.writeByte((column.endOffsets ? HAS_END_OFFSETS : 0) | (column.vectorEncoding ? HAS_VECTOR_ENCODING : 0));
+  out.writeByte((column.endOffsets ? HAS_END_OFFSETS : 0) | (column.vectorEncoding ? HAS_VECTOR_ENCODING : 0)
+      | (column.dictionary() ? HAS_DICTIONARY : 0));
   if (column.vectorEncoding) out.writeByte(column.vectorEncoding);
   writeSlice(out, column.values);
   if (column.endOffsets) writeSlice(out, column.endOffsets);
+  if (column.dictionary()) {
+    out.writeVarUInt(column.entries);
+    out.writeVarUInt(column.valueBytes);
+    // A single entry needs no ordinals.
+    if (column.entries > 1) writeSlice(out, column.ords);
+  }
 }
 
 void readPart(Reader& in, BytesColumn& column) {
-  auto options = in.readOptions(HAS_END_OFFSETS | HAS_VECTOR_ENCODING);
+  auto options = in.readOptions(HAS_END_OFFSETS | HAS_VECTOR_ENCODING | HAS_DICTIONARY);
   if (options & HAS_VECTOR_ENCODING) {
     // f32 is recorded by leaving the byte out; the shared check validates the rest.
     column.vectorEncoding = in.readByte();
@@ -656,6 +688,12 @@ void readPart(Reader& in, BytesColumn& column) {
   }
   column.values = readSlice(in);
   if (options & HAS_END_OFFSETS) column.endOffsets = readSlice(in);
+  if (options & HAS_DICTIONARY) {
+    column.entries = in.readVarUInt();
+    if (!column.entries) in.invalid("empty string dictionary");
+    column.valueBytes = in.readVarUInt();
+    if (column.entries > 1) column.ords = readSlice(in);
+  }
 }
 
 void writePart(Writer& out, const Points& points) {

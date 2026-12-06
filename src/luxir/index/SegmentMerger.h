@@ -30,6 +30,7 @@
 #include "luxir/reader/PointsReader.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/StrColReader.h"
+#include "luxir/index/StringDictionaryWriter.h"
 #include "luxir/reader/SourceReader.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/schema/Schema.h"
@@ -1219,6 +1220,16 @@ private:
     if (fields.front().record->bytesColumn()) {
       // Different fixed strides can also require an output end-offset column.
       reorderBytes += MonoWriter::workspaceBytes(numValues);
+      // Strings may build a dictionary (mergeStrDictionary).
+      if (storage == FieldType::Storage::TERMS) {
+        uint64_t plainBytes = 0, entries = 0;
+        for (const auto& field : fields) {
+          const auto& column = *field.record->bytesColumn();
+          plainBytes += column.plainBytes();
+          entries += column.dictionary() ? column.entries : (uint64_t)field.record->numValues;
+        }
+        reorderBytes += (int64_t)StringDictionary::buildBytesBound(plainBytes, entries);
+      }
       if (allFlags & FieldType::MULTI_VALUED) {
         reorderBytes += MonoWriter::workspaceBytes(docsWithField);
         if (std::ranges::any_of(fields, [](const auto& f) { return (bool)f.record->owners(); }))
@@ -2514,7 +2525,8 @@ private:
           vectors.emplace(name, schema.getFieldTypePtr(name), encodings);
         }
       }
-      if (auto column = mergeStrCol(space, sortedFields, allFlags, vectors ? &*vectors : nullptr)) {
+      if (auto column = mergeStrCol(space, sortedFields, allFlags, vectors ? &*vectors : nullptr,
+                                    storage == FieldType::Storage::TERMS)) {
         outputFieldInfo.setColumn(*column);
       }
     } else {
@@ -2864,19 +2876,135 @@ private:
       postingsWriter.addStoredField(space.ordinal, name, space.maxDoc, *stored);
   }
 
-  // Merges non-indexed string/binary columns written by StrColHandler.
-  // Rebuilds the value bytes, end offsets for variable-size values and end value
-  // ranks for multi-valued docs.  A vector column's values pass through
-  // vectors, which also chooses the column's encoding.
-  std::optional<WrittenColumn<field_parts::BytesColumn>> mergeStrCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                                                                     int32_t flags, VectorTranscoder* vectors) {
-    assert(sortedFields.size() == space.segs.size());
+  // Merges string columns into a sorted dictionary when that pays
+  // (StringDictionary::pays). A first pass over the merged rows collects the
+  // live values' distinct entries and their plain size, reading each input
+  // dictionary entry once; a second writes the entries, ordinals and rank
+  // indexes. Returns nothing, having written nothing, when the dictionary
+  // would not pay or outgrows its limit, or when inputs that kept their values
+  // plain hold most of the bytes: the caller then writes a plain column.
+  std::optional<WrittenColumn<field_parts::BytesColumn>> mergeStrDictionary(
+      const Space& space, std::span<MergeFieldInfo*> sortedFields, bool multiValued) {
+    uint64_t inputBytes = 0, plainInputBytes = 0;
+    for (auto* f : sortedFields) {
+      if (!f || !f->record->bytesColumn()) continue;
+      const auto& column = *f->record->bytesColumn();
+      inputBytes += column.plainBytes();
+      if (!column.dictionary()) plainInputBytes += column.plainBytes();
+    }
+    if (plainInputBytes * 2 > inputBytes) return {};
 
     auto poolGuard = MemPool::threadLocalPoolGuard();
     auto& pool = poolGuard.pool();
+    StringDictionary dictionary(inputBytes / 2);
+    struct Input {
+      OperationReadScope pins;
+      ColumnRange bytes;
+      StrColReader column;
+      explicit Input(MergeFieldInfo& f)
+          : column(withReadScope(&pins.scope, [&] { return StrColReader(*f.seg->postingsReader, *f.record, &bytes); })) {}
+      std::string_view string(int64_t index) {
+        auto [lo, hi] = column.stringOffsets(index);
+        auto view = bytes.read(lo, hi - lo);
+        return {view.data(), view.size()};
+      }
+      std::pair<int64_t, int64_t> valueRanks(int64_t rank) const {
+        return column.multiValued() ? column.getStartEndValueRank(rank) : std::pair{rank, rank + 1};
+      }
+    };
+    std::vector<std::unique_ptr<Input>> inputs(space.segs.size());
+    // An input dictionary entry's insertion id, filled when the entry is first seen.
+    constexpr uint32_t UNSEEN = UINT32_MAX;
+    std::vector<std::vector<uint32_t>> entryIds(space.segs.size());
+    ColumnRows rows(inputs.size(), reorder ? &order : nullptr);
+    auto open = [&](int32_t i) {
+      auto* field = sortedFields[i];
+      if (!field || !field->record->bytesColumn()) return;
+      auto& input = inputs[i] = std::make_unique<Input>(*field);
+      if (input->column.dictionaryEncoded() && entryIds[i].empty())
+        entryIds[i].assign((size_t)input->column.storedStrings(), UNSEEN);
+      withReadScope(&input->pins.scope, [&] { rows.add(*field->seg, input->column.docsReader()); });
+    };
+    auto close = [&](int32_t i) {
+      rows.release(i);
+      inputs[i].reset();
+    };
 
+    uint64_t plainBytes = 0;
+    int64_t totalValues = 0;
+    while (rows.next(open, close)) {
+      auto source = rows.sourceOrd();
+      auto& input = *inputs[source];
+      auto [start, end] = input.valueRanks(rows.populatedRank());
+      for (auto r = start; r < end; ++r) {
+        auto entry = input.column.entryOf(r);
+        auto [lo, hi] = input.column.stringOffsets(entry);
+        plainBytes += (uint64_t)(hi - lo);
+        totalValues++;
+        if (input.column.dictionaryEncoded()) {
+          auto& id = entryIds[source][(size_t)entry];
+          if (id != UNSEEN) continue;
+          auto added = dictionary.add(input.string(entry));
+          if (!added) return {};
+          id = *added;
+        } else if (!dictionary.add(input.string(entry))) {
+          return {};
+        }
+      }
+    }
+    if (!totalValues || !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)totalValues, plainBytes)) {
+      return {};
+    }
+    dictionary.finish();
+
+    PresenceWriter docsWriter(pool, postingsWriter, space.ordinal);
+    u_ptr<MonoWriter> endValueRankWriter;
+    OutputStreamPtr endValueRankOut;
+    if (multiValued) {
+      endValueRankOut = postingsWriter.getOutputStream();
+      endValueRankWriter = pool.make_unique_align<MonoWriter>(8, pool, *endValueRankOut);
+    }
+    rows.rewind();
+    int64_t written = 0;
+    auto bytes = writeStringDictionary(postingsWriter, pool, dictionary, plainBytes, [&](auto&& add) {
+      while (rows.next(open, close)) {
+        auto source = rows.sourceOrd();
+        auto& input = *inputs[source];
+        auto [start, end] = input.valueRanks(rows.populatedRank());
+        for (auto r = start; r < end; ++r) {
+          auto entry = input.column.entryOf(r);
+          auto id = input.column.dictionaryEncoded() ? entryIds[source][(size_t)entry]
+                                                     : *dictionary.find(input.string(entry));
+          add(dictionary.ord(id));
+        }
+        written += end - start;
+        if (endValueRankWriter) endValueRankWriter->addInt64(written);
+        docsWriter.startDoc(rows.doc());
+      }
+    });
+    assert(written == totalValues);
+    field_parts::Slice endValueRanks;
+    if (endValueRankWriter) endValueRanks = endValueRankWriter->finish(postingsWriter, std::move(endValueRankOut));
+    return WrittenColumn{bytes, totalValues, docsWriter.finish(), endValueRanks, field_parts::Slice{}, {}};
+  }
+
+  // Merges non-indexed string/binary columns written by StrColHandler.
+  // Rebuilds the value bytes, end offsets for variable-size values and end value
+  // ranks for multi-valued docs.  A vector column's values pass through
+  // vectors, which also chooses the column's encoding. Strings may be written
+  // as a dictionary instead (mergeStrDictionary).
+  std::optional<WrittenColumn<field_parts::BytesColumn>> mergeStrCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
+                                                                     int32_t flags, VectorTranscoder* vectors,
+                                                                     bool strings) {
+    assert(sortedFields.size() == space.segs.size());
     assert(!(flags & FieldType::INDEX_DOCS));
     bool multiValued = (flags & FieldType::MULTI_VALUED) != 0;
+    if (strings && !vectors) {
+      if (auto dictionary = mergeStrDictionary(space, sortedFields, multiValued)) return dictionary;
+    }
+
+    auto poolGuard = MemPool::threadLocalPoolGuard();
+    auto& pool = poolGuard.pool();
 
     // Output stream for the concatenated value bytes.
     OutputStreamPtr valuesOut = postingsWriter.getOutputStream();
@@ -3006,8 +3134,10 @@ private:
     }
 
     auto presence = docsWriter.finish();
-    field_parts::BytesColumn bytes{postingsWriter.finishStream(std::move(valuesOut)), endOffsets,
-                                   vectors ? (uint8_t)vectors->outputEncoding() : (uint8_t)0};
+    field_parts::BytesColumn bytes;
+    bytes.values = postingsWriter.finishStream(std::move(valuesOut));
+    bytes.endOffsets = endOffsets;
+    bytes.vectorEncoding = vectors ? (uint8_t)vectors->outputEncoding() : (uint8_t)0;
     return WrittenColumn{bytes, totalValues, presence, endValueRanks, owners, {}};
   }
 

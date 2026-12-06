@@ -428,6 +428,14 @@ public:
     }
   }
 
+  /// Visits the written bytes in order, one buffer at a time. Flush the
+  /// stream writing to this file first.
+  void forEachBuffer(auto&& visit) const {
+    for (const auto& buffer : buffers) {
+      if (buffer.used) visit(std::string_view(buffer.data.get(), buffer.used));
+    }
+  }
+
   /// appends the input RAMFile by stealing its buffers.
   /// TODO: if further writes will happen to this file, we could pass the OutputStreams as well and
   /// set our OutputStream to the other file's OutputStream (or somehow avoid extra flushes and allocations).

@@ -216,6 +216,45 @@ TEST(FieldRecordCodecTest, presentEmptySliceAtFileEnd) {
   EXPECT_EQ(0u, decoded->bytesColumn()->values.bytes);
 }
 
+TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
+  RAMDir dir;
+  PostingsWriter writer(dir, 1, 1, 2);
+  auto& field = writer.addField(ROOT, "dictionary");
+  field.header.type = FieldType::STRING;
+  field.header.flags = FieldType::COLUMN_STORED;
+  auto offset = Postings::LUXIR_HEADER.size();
+  // Two 3-byte entries, then the ordinals: one descriptor after at most one payload byte.
+  field_parts::BytesColumn column;
+  column.values = {{0, offset}, 6};
+  column.ords = {{0, offset + 6}, OrdColumnFormat::metadataBytes(2) + 1};
+  column.entries = 2;
+  column.valueBytes = 6;
+  std::array<uint64_t, 1> files{offset + 64};
+  auto decode = [&](const field_parts::BytesColumn& candidate) {
+    field.setColumn(WrittenColumn{candidate, 2, {2, {}}, {}, {}, {}});
+    EncodedFieldRecord record(field, 2);
+    return FieldRecordCodec::decode(record.bytes, 2, files, -1);
+  };
+  auto decoded = decode(column);
+  ASSERT_TRUE(decoded->bytesColumn());
+  EXPECT_EQ(column, *decoded->bytesColumn());
+  EXPECT_EQ(3, decoded->bytesStride());
+
+  auto single = column;
+  single.entries = 1;
+  single.ords = {};
+  single.values.bytes = 3;
+  EXPECT_EQ(single, *decode(single)->bytesColumn());
+
+  auto tooMany = column;
+  tooMany.entries = 3;
+  tooMany.values.bytes = 9;
+  EXPECT_ANY_THROW(decode(tooMany));
+  auto oversized = column;
+  oversized.ords.bytes += 1;
+  EXPECT_ANY_THROW(decode(oversized));
+}
+
 TEST(FieldRecordCodecTest, zeroDocRecordIsRejectedAndOmitted) {
   RAMDir dir;
   PostingsWriter writer(dir, 1, 1, 2);

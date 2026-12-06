@@ -15,6 +15,7 @@
 #include "luxir/reader/PostingsReader.h"
 #include <algorithm>
 #include <array>
+#include <map>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -1349,4 +1350,183 @@ TEST_F(StrColTest, singleColumnEmptyStringSortsBeforeMissingDescending) {
   ASSERT_OK(req);
   auto ids = std::get<api::ColStr>(req->docList("q")->columns.at("id").kind).v;
   EXPECT_EQ((vecs("value", "empty", "missing")), std::vector<std::string>(ids.begin(), ids.end()));
+}
+
+namespace {
+
+// Each segment's column of `field`.
+std::vector<field_parts::BytesColumn> bytesColumns(CollectionHelper& helper, std::string_view field) {
+  std::vector<field_parts::BytesColumn> columns;
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  for (const auto& segment : reader->segments()) {
+    const auto* info = segment.postingsReader().fieldInfo(field);
+    if (info && info->bytesColumn()) columns.push_back(*info->bytesColumn());
+  }
+  return columns;
+}
+
+// Every live doc's values of `field`, by id.
+std::map<std::string, std::vector<std::string>> fetchValues(CollectionHelper& helper, std::string_view field) {
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main").topDocs("q").allQuery().limit(10000).fields({"id", std::string(field)});
+  req->execute(false);
+  EXPECT_OK(req);
+  std::map<std::string, std::vector<std::string>> values;
+  for (const auto& batch : req->responses) {
+    const auto* list = batch->proto.ops.at("q")->docList();
+    auto ids = std::get<api::ColStr>(list->columns.at("id").kind).v;
+    const auto& column = list->columns.at(field).kind;
+    for (size_t i = 0; i < ids.size(); i++) {
+      auto& row = values[std::string(ids[i])];
+      if (const auto* single = std::get_if<api::ColStr>(&column)) {
+        row.emplace_back(single->v[i]);
+      } else {
+        for (auto value : std::get<api::ArrArrStr>(column).v[i].v) row.emplace_back(value);
+      }
+    }
+  }
+  return values;
+}
+
+}  // namespace
+
+TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
+  CollectionHelper helper;
+  std::map<std::string, std::map<std::string, std::vector<std::string>>> expected;
+  const std::vector<std::string> tags = vecs("t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9");
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = segment * 2000; i < (segment + 1) * 2000; i++) {
+      auto id = std::to_string(i);
+      auto path = std::string((size_t)(i % 7 + 1), (char)('a' + i % 7));
+      auto flag = std::string(1, (char)('x' + i % 3));
+      auto unique = "u" + std::to_string(i * 7919);
+      std::vector<std::string> set{tags[(size_t)i % 10], tags[(size_t)(i / 10) % 10]};
+      std::ranges::sort(set);
+      set.erase(std::unique(set.begin(), set.end()), set.end());
+      auto doc = flatdoc("id", id, "path_sc", path, "flag_sc", flag, "same_sc", "same",
+                         "unique_sc", unique, "tags_ssc", set, "path_s", path, "tags_ss", set);
+      if (i % 4) {
+        auto optional = std::to_string(i % 3);
+        appendFlat(doc, "opt_sc", optional, "opt_s", optional);
+      }
+      docs.push_back(std::move(doc));
+      expected["path_sc"][id] = {path};
+      expected["flag_sc"][id] = {flag};
+      expected["same_sc"][id] = {"same"};
+      expected["unique_sc"][id] = {unique};
+      expected["tags_ssc"][id] = set;
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  auto check = [&](size_t segments) {
+    for (const auto& column : bytesColumns(helper, "path_sc")) {
+      EXPECT_EQ(7u, column.entries);
+      EXPECT_TRUE(column.endOffsets);  // Entries of different sizes.
+      EXPECT_TRUE(column.ords);
+    }
+    for (const auto& column : bytesColumns(helper, "flag_sc")) {
+      EXPECT_EQ(3u, column.entries);
+      EXPECT_FALSE(column.endOffsets);  // One fixed stride.
+    }
+    for (const auto& column : bytesColumns(helper, "same_sc")) {
+      EXPECT_EQ(1u, column.entries);
+      EXPECT_FALSE(column.ords);  // A single entry needs no ordinals.
+    }
+    for (const auto& column : bytesColumns(helper, "unique_sc")) EXPECT_FALSE(column.dictionary());
+    for (const auto& column : bytesColumns(helper, "tags_ssc")) EXPECT_EQ(10u, column.entries);
+    EXPECT_EQ(segments, bytesColumns(helper, "path_sc").size());
+    for (const auto& [field, values] : expected) EXPECT_EQ(values, fetchValues(helper, field)) << field;
+    // A full top-k compares candidates with its bottom by entry; the indexed
+    // copies of the same values sort by term ordinal.
+    for (auto [column, indexed] : {std::pair{"path_sc", "path_s"}, {"tags_ssc", "tags_ss"}, {"opt_sc", "opt_s"}}) {
+      for (auto dir : {qb::ASC, qb::DESC}) {
+        auto top = [&](const char* field) {
+          auto req = localReq(helper.getSearchEngine());
+          auto& q = req->collection("main").topDocs("q").allQuery().limit(25).fields({"id"});
+          qb::sort(q, field, dir);
+          req->execute(false);
+          EXPECT_OK(req);
+          auto ids = std::get<api::ColStr>(req->docList("q")->columns.at("id").kind).v;
+          return std::vector<std::string>(ids.begin(), ids.end());
+        };
+        EXPECT_EQ(top(indexed), top(column)) << column << (dir == qb::ASC ? " asc" : " desc");
+      }
+    }
+  };
+  check(3);
+
+  std::vector<std::string> deletes;
+  for (int i = 0; i < 6000; i += 5) {
+    deletes.push_back(std::to_string(i));
+    for (auto& [field, values] : expected) values.erase(std::to_string(i));
+  }
+  ASSERT_TRUE(helper.deleteByIds(deletes, UpdateMessage::COMMIT).success);
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  check(1);
+
+  // Sorting reads entries in their byte order.
+  auto req = localReq(helper.getSearchEngine());
+  auto& top = req->collection("main").topDocs("q").allQuery().limit(10000).fields({"path_sc"});
+  qb::sort(top, "path_sc", qb::DESC);
+  req->execute(false);
+  ASSERT_OK(req);
+  std::vector<std::string> sorted;
+  for (const auto& batch : req->responses) {
+    for (auto value : std::get<api::ColStr>(batch->proto.ops.at("q")->docList()->columns.at("path_sc").kind).v)
+      sorted.emplace_back(value);
+  }
+  ASSERT_EQ(expected["path_sc"].size(), sorted.size());
+  EXPECT_TRUE(std::ranges::is_sorted(sorted, std::greater<>()));
+}
+
+TEST_F(StrColTest, mergeKeepsOnlyTheEntriesOfLiveValues) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 1000; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "value_sc", i < 10 ? "rare" : "common"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "last", "value_sc", "common"), UpdateMessage::COMMIT).success);
+  ASSERT_EQ(2u, bytesColumns(helper, "value_sc")[0].entries);
+  std::vector<std::string> rare;
+  for (int i = 0; i < 10; i++) rare.push_back(std::to_string(i));
+  ASSERT_TRUE(helper.deleteByIds(rare, UpdateMessage::COMMIT).success);
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  auto columns = bytesColumns(helper, "value_sc");
+  ASSERT_EQ(1u, columns.size());
+  EXPECT_EQ(1u, columns[0].entries);
+  EXPECT_EQ(991u * 6, columns[0].valueBytes);
+  auto values = fetchValues(helper, "value_sc");
+  EXPECT_EQ(991u, values.size());
+  EXPECT_EQ(vecs("common"), values["last"]);
+}
+
+TEST_F(StrColTest, mergeFoldsSmallPlainInputsIntoADictionary) {
+  CollectionHelper helper;
+  // Two distinct values do not pay for a dictionary alone.
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "value_sc", "alpha"), UpdateMessage::NO_COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "b", "value_sc", "beta"), UpdateMessage::COMMIT).success);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 1000; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "value_sc", i % 2 ? "gamma" : "alpha"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto columns = bytesColumns(helper, "value_sc");
+  ASSERT_EQ(2u, columns.size());
+  EXPECT_FALSE(columns[0].dictionary());
+  EXPECT_TRUE(columns[1].dictionary());
+
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  columns = bytesColumns(helper, "value_sc");
+  ASSERT_EQ(1u, columns.size());
+  EXPECT_EQ(3u, columns[0].entries);
+  auto values = fetchValues(helper, "value_sc");
+  EXPECT_EQ(vecs("alpha"), values["a"]);
+  EXPECT_EQ(vecs("beta"), values["b"]);
+  EXPECT_EQ(vecs("gamma"), values["1"]);
 }

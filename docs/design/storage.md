@@ -316,6 +316,21 @@ whole-column integer sums and averages over a constant field and most
 whole-column extrema. Floating sums and averages use the
 ordered additions of the ordinary value walk.
 
+A column-only string column is plain or a dictionary, chosen per segment. A
+plain column concatenates the values in rank order, with monotonic end offsets
+unless every value has one size. A dictionary column stores each distinct value
+once, sorted, with end offsets of its own, and the entry ordinal of every value
+rank in 4096-value predicted blocks (the ordinal column's layout), followed by
+one 32-byte block descriptor each. A single entry stores no ordinals. The record
+keeps the entry count and the values' plain size. Flush and merge write a
+dictionary when its entries and ordinals take at most half the plain bytes, and
+stop building one past 2^20 entries or 16 MiB of entry bytes. Flush also stops
+when more than 7/8 of the first sixteenth of the values are distinct, the shape
+of ids and UUIDs. A merge whose plain inputs hold most of the bytes stays plain
+without trying. Vector columns are always plain. Because entries sort as their
+bytes do, a top-k sort compares a candidate with its bottom by entry ordinal,
+after one binary search per bottom value.
+
 A planner can use the header without touching column or dictionary data.
 On a cold node the manifest's `SegmentInfo` identifies the catalog bytes
 for a range read. The catalog directory points to the separate version runs.
