@@ -137,16 +137,34 @@ struct OrdColumn {
 Slice ordBlockMetadata(const OrdColumn& column, uint64_t count);
 
 // Column of concatenated byte strings, opened by StrColReader and VectorReader.
+// A plain column stores every value in rank order. A dictionary column stores
+// its distinct values once, sorted, and the entry ordinal of each value rank.
 struct BytesColumn {
-  Slice values;      // All values in rank order.
-  Slice endOffsets;  // Monotonic end byte offsets, null for fixed stride.
+  Slice values;      // Plain: all values in rank order. Dictionary: the sorted entries.
+  Slice endOffsets;  // Monotonic end byte offsets of `values`, null for fixed stride.
   uint8_t vectorEncoding = 0;  // VECTOR only: the values' VectorEncoding, as written for this segment.
+  // Dictionary only: the entry ordinal of each value rank, in OrdColumnFormat
+  // predicted blocks followed by their descriptors. Null for a single entry.
+  Slice ords{};
+  uint64_t entries = 0;     // Dictionary entries, 0 for a plain column.
+  uint64_t valueBytes = 0;  // Dictionary only: the bytes of all values, as a plain column holds them.
 
+  bool dictionary() const noexcept { return entries != 0; }
+  // Number of byte strings in `values`.
+  int64_t storedStrings(int64_t numValues) const noexcept { return entries ? (int64_t)entries : numValues; }
+  // Bytes of all values as a plain column holds them.
+  uint64_t plainBytes() const noexcept { return entries ? valueBytes : values.bytes; }
   bool operator==(const BytesColumn&) const = default;
 };
 
-// Fixed stride in bytes, or -1 for variable offsets or an invalid fixed size.
+// Fixed stride in bytes of the stored strings, or -1 for variable offsets or
+// an invalid fixed size.
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept;
+
+// Width of a dictionary column's entry ordinals.
+inline uint8_t dictionaryOrdWidth(uint64_t entries) noexcept {
+  return entries > 1 ? (uint8_t)std::bit_width(entries - 1) : 0;
+}
 
 // The kinds of column. A field has at most one column.
 enum class ColumnKind : uint8_t { NONE, NUMBER, ORD, BYTES };
