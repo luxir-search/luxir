@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/codec/NumColumnPoints.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/PostingsWriter.h"
@@ -415,6 +416,62 @@ TEST_F(IntColTest, residualBoundsProofs) {
   info.setPayload(0, NumBlockInfo::MAX_PACKED_BITS);
   info.gcd = std::numeric_limits<uint64_t>::max();
   EXPECT_FALSE(NumColumnFormat::linearRankBounds(info, 0, 1, MIN, MAX));
+}
+
+TEST_F(IntColTest, DenseNumericPointBlocks) {
+  constexpr int blockSize = NumColumnFormat::BLOCK_SIZE;
+  RAMDir dir;
+  auto file = dir.createFile("numeric-points");
+  OutputStream out(file.get());
+  IntColWriter writer(out, true);
+  SplitMix64 rng(17);
+  std::vector<int64_t> values;
+  for (int i = 0; i < 4 * blockSize + 7; ++i) {
+    int64_t value = 0;
+    switch (i / blockSize) {
+      case 0: value = i == 0 ? INT64_MIN : (i == 1 ? INT64_MAX : (int64_t)rng()); break;
+      case 1: value = (int64_t)(rng() & 7); break;
+      case 2: value = (int64_t)(rng() & ((1ULL << 54) - 1)); break;
+      case 3: value = i * 300 + i % 3 * 3; break;
+      case 4: value = i * 300; break;
+    }
+    writer.addInt64(value);
+    values.push_back(value);
+  }
+  auto encoded = writer.finish();
+  out.close();
+  dir.finishFile(*file);
+  auto in = dir.openFile("numeric-points");
+  OperationReadScope scope;
+  auto image = scope.scope.pin(ReadPart(*in, 0, in->size(), PartKind::CONTROL).whole());
+  auto bytes = image.subspan(encoded.columnLoc, encoded.blocksBytes);
+  auto index = image.subspan(encoded.columnLoc + encoded.columnMetaOff, encoded.indexBytes);
+  NumColumn full(bytes.data(), index.data(), (int64_t)values.size());
+  EXPECT_EQ(64, full.blockInfo(0).bits());
+  EXPECT_EQ(3, full.blockInfo(1).bits());
+  EXPECT_GT(full.blockInfo(2).bits(), 32);
+  EXPECT_TRUE(full.blockInfo(2).forPacked());
+  EXPECT_GT(full.blockInfo(3).gcd, 1u);
+  EXPECT_TRUE(full.blockInfo(3).linearFit());
+  EXPECT_EQ(0, full.blockInfo(4).bits());
+  EXPECT_NE(0, full.blockInfo(4).scaledSlope);
+  for (int b = 0; b < 5; ++b) {
+    auto count = (uint32_t)full.valuesInBlock(b);
+    NumericPointBlock points(full.blockInfo(b), count, bytes.size(), {});
+    auto last = points.window(count - 3, count);
+    points.decode(bytes.subspan(points.payloadOffset() + last.offset, last.bytes), last, [&](auto valueAt) {
+      for (uint32_t rank = count - 3; rank < count; ++rank) {
+        EXPECT_EQ(values[b * blockSize + rank], valueAt(rank));
+      }
+    });
+  }
+  for (int damage = 0; damage < 3; ++damage) {
+    auto info = full.blockInfo(0);
+    if (damage == 0) info.setPayload(info.payloadOffset(), 63);
+    if (damage == 1) info.setPayload(bytes.size() - 8, 64); // First scalar fits, whole block does not.
+    if (damage == 2) info.gcd = 0;
+    EXPECT_THROW(NumericPointBlock(info, blockSize, bytes.size(), {}), SegmentCorruptError);
+  }
 }
 
 TEST_F(IntColTest, linearPackFormatCorners) {

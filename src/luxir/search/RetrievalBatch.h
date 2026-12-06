@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <exception>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
@@ -56,17 +57,22 @@ private:
   struct StoredState;
   struct OrdinalRun;
   struct OrdinalState;
+  struct NumericRun;
+  struct NumericState;
+  struct DeleteNumeric { void operator()(NumericState* state) const noexcept; };
 
   SearchRequest& req;
   RequestMemResource scratch; // Charges lookup spills and reusable stored decode buffers.
   std::mutex mutex;
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
+  std::unique_ptr<NumericState, DeleteNumeric> numeric; // Created on the first dense point run.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
   void resolveSpills();
-  void settle(Frontier& reads, Frontier* persistent = nullptr) const;
+  void resolveNumeric();
+  std::exception_ptr settle(Frontier& reads, Frontier* persistent = nullptr, bool retryPinLimit = false) const;
   void enqueueStored(StoredRun&& run);
   void enqueueOrdinal(OrdinalRun&& run);
   void resolveLimitedStored(std::pmr::vector<StoredRun>& runs, StoredScratch& buffers);
@@ -150,6 +156,23 @@ public:
   void deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
                           std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
                           std::pmr::memory_resource& output, uint64_t flags);
+  static bool cachedNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field);
+  std::optional<std::array<ReadView, 2>> tryNumericWhole(PostingsReader& reader,
+      const DecodedFieldRecord& field, std::span<const uint32_t> rows, std::span<const segdoc> docs);
+  struct NumericOutput {
+    std::shared_ptr<const void> state; // Owns the conversion and destination through batch completion.
+    void (*write)(const void*, uint32_t, int64_t);
+  };
+  template<class Writer>
+  NumericOutput numericOutput(Writer writer) {
+    auto state = std::allocate_shared<Writer>(std::pmr::polymorphic_allocator<Writer>(&scratch), std::move(writer));
+    return {std::move(state), [](const void* state, uint32_t row, int64_t value) {
+      (*static_cast<const Writer*>(state))(row, value);
+    }};
+  }
+  void deferNumeric(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                    std::span<const segdoc> docs, NumericOutput output);
+
   class OrdinalSource {
     friend class RetrievalBatch;
     std::optional<ReadScopeAccess::ItemRead> cover; // A one-slot recording loan through this run's decode.
@@ -191,6 +214,7 @@ public:
   void finish(Dictionary& dictionary);
   // Reads what the loaders deferred. A page whose lookups were all resident pays one load.
   void resolve() {
+    if (numeric) resolveNumeric();
     if (deferred.load(std::memory_order_acquire)) resolveSpills();
   }
 };

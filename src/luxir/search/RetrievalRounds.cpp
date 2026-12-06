@@ -1,7 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "RetrievalBatch.h"
+#include "RetrievalFrontier.h"
 
 #include <map>
 #include <ranges>
@@ -72,21 +72,6 @@ public:
 
 } // namespace
 
-class RetrievalBatch::Frontier {
-  using Key = std::tuple<uintptr_t, PartKind, uint64_t, uint64_t>;
-  ReadScope& scope;
-  std::optional<ReadRound> round;
-  std::pmr::map<Key, size_t> slots;
-
-public:
-  Frontier(ReadScope& scope, std::pmr::memory_resource& scratch) : scope(scope), slots(&scratch) {}
-  size_t require(ReadRange range);
-  bool pending() const { return round.has_value(); }
-  void submit();
-  void wait();
-  ReadView view(size_t slot) const { return round->view(slot); }
-  void adopt() { round->adopt(); }
-};
 
 
 namespace {
@@ -827,24 +812,36 @@ void RetrievalBatch::Frontier::submit() {
   if (round) round->submit();
 }
 
-void RetrievalBatch::Frontier::wait() {
-  if (!round) return;
+std::exception_ptr RetrievalBatch::Frontier::wait(bool retryPinLimit) {
+  if (!round) return {};
   round->wait();
+  std::exception_ptr refusal;
   for (const auto& [key, slot] : slots) {
-    if (!round->ok(slot)) std::rethrow_exception(round->error(slot));
+    if (round->ok(slot)) continue;
+    auto error = round->error(slot);
+    if (!retryPinLimit) std::rethrow_exception(error);
+    try {
+      std::rethrow_exception(error);
+    } catch (const ResourceExhaustedError& e) {
+      if (e.code != "request_pin_limit_exceeded") throw;
+      if (!refusal) refusal = error;
+    }
   }
+  return refusal;
 }
 
-void RetrievalBatch::settle(Frontier& reads, Frontier* persistent) const {
+std::exception_ptr RetrievalBatch::settle(Frontier& reads, Frontier* persistent, bool retryPinLimit) const {
   checkCancelled();
   if (reads.pending() || (persistent && persistent->pending())) {
     Signal::emit("retrievalReadWave");
     reads.submit();
     if (persistent) persistent->submit();
-    reads.wait();
-    if (persistent) persistent->wait();
+    auto refusal = reads.wait(retryPinLimit);
+    if (persistent) persistent->wait(false);
     checkCancelled();
+    return refusal;
   }
+  return {};
 }
 
 RetrievalBatch::RetrievalBatch(SearchRequest& req)

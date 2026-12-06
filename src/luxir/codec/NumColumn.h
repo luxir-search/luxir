@@ -8,6 +8,10 @@
 
 namespace luxir {
 
+inline size_t encodedNumericBlockBytes(const NumBlockInfo& info, size_t count) noexcept {
+  return info.forPacked() ? LinearPack::packedByteSize(count, info.bits()) : count * sizeof(int64_t);
+}
+
 // Shared numeric-column physical decode layer. Descriptors are read in place.
 //
 // The block-meta array must be 8-aligned - NumBlockInfo is a naturally aligned
@@ -29,6 +33,8 @@ public:
   static constexpr int64_t ENDINDEX = std::numeric_limits<int64_t>::max();
 
 private:
+  friend class NumericPointBlock;
+
   const char* blocks = nullptr;
   const char* blockMeta = nullptr;
   int64_t nValues = 0;

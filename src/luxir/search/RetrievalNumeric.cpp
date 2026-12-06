@@ -1,0 +1,295 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "RetrievalFrontier.h"
+
+#include "Collector.h"
+#include "SearchRequest.h"
+#include "luxir/codec/NumColumnPoints.h"
+#include "luxir/util/Signal.h"
+#include "luxir/util/screaming.h"
+
+namespace luxir {
+
+namespace {
+
+struct NumericRead {
+  ReadView resident;
+  std::optional<size_t> slot;
+
+  NumericRead(ReadScopeAccess& pins, auto& frontier, const ReadRange& range, bool probe) {
+    if (probe) {
+      if (auto view = pins.tryPin(range)) {
+        resident = *view;
+        return;
+      }
+    }
+    slot = frontier.require(range);
+  }
+
+  ReadView view(const auto& frontier) const { return slot ? frontier.view(*slot) : resident; }
+};
+
+} // namespace
+
+struct RetrievalBatch::NumericRun {
+  PostingsReader& reader;
+  const DecodedFieldRecord& field;
+  std::span<const uint32_t> rows; // Sorted by doc ID with indexes into the output.
+  std::span<const segdoc> docs;
+  NumericOutput output;
+
+  ReadRange descriptorRange() const {
+    auto index = field.numberColumn()->index();
+    auto bytes = NumColumnFormat::descriptorBytes(field.numValues);
+    if (bytes > index.bytes || index.location.offset() % alignof(NumBlockInfo)) {
+      segmentReadContext(reader.core(), field, index.location.filenum()).invalid("invalid numeric descriptor table");
+    }
+    return reader.core().part(index, PartKind::COLUMN_INDEX).subrange(0, bytes);
+  }
+
+  std::span<const NumBlockInfo> descriptors(ReadView view) const {
+    auto index = field.numberColumn()->index();
+    auto bytes = NumColumnFormat::descriptorBytes(field.numValues);
+    if (view.size() != bytes || (uintptr_t)view.data() % alignof(NumBlockInfo)) {
+      segmentReadContext(reader.core(), field, index.location.filenum()).invalid("invalid numeric descriptor view");
+    }
+    return {(const NumBlockInfo*)view.data(), (size_t)(bytes / sizeof(NumBlockInfo))};
+  }
+
+  uint32_t rank(size_t i) const { return (uint32_t)docs[rows[i]].docId(); }
+
+  struct Values {
+    const NumericRun& run;
+    NumericPointBlock block;
+    LinearPack::Window window;
+    size_t first, end; // Positions in the sorted row permutation.
+    ReadRange range;
+
+    std::optional<std::array<Values, 2>> split() const {
+      auto doc = [&](int64_t at) { return run.rank((size_t)at); };
+      auto middle = run.rank(first + (end - first) / 2);
+      auto begin = (int64_t)first;
+      auto last = (int64_t)end;
+      auto boundary = (size_t)screaming::gallopLowerBound(begin, last,
+          middle == run.rank(first) ? middle + 1 : middle, doc);
+      if (boundary == end) return {};
+
+      auto subwindow = [&](size_t from, size_t to) {
+        constexpr uint32_t blockSize = NumColumnFormat::BLOCK_SIZE;
+        auto part = ReadPart(range.file(), range.extent().offset(), range.extent().length(), range.kind());
+        auto sub = block.window(run.rank(from) % blockSize, run.rank(to - 1) % blockSize + 1);
+        return Values{run, block, sub, from, to, part.subrange(sub.offset - window.offset, sub.bytes)};
+      };
+      return std::array{subwindow(first, boundary), subwindow(boundary, end)};
+    }
+
+    void copy(ReadView bytes, auto&& write) const {
+      block.decode(bytes, window, [&](auto decode) {
+        uint32_t lastRank = UINT32_MAX;
+        int64_t value = 0;
+        for (size_t i = first; i < end; ++i) {
+          uint32_t rank = run.rank(i) % NumColumnFormat::BLOCK_SIZE;
+          if (rank != lastRank) {
+            value = decode(rank);
+            lastRank = rank;
+          }
+          write(run.output, run.rows[i], value);
+        }
+      });
+    }
+  };
+
+  void visitBlocks(ReadView view, auto&& visit) const {
+    auto table = descriptors(view);
+    auto slice = field.numberColumn()->blocks();
+    auto context = segmentReadContext(reader.core(), field, slice.location.filenum());
+    constexpr uint32_t blockSize = NumColumnFormat::BLOCK_SIZE;
+    for (size_t first = 0; first < rows.size();) {
+      uint32_t start = rank(first);
+      uint32_t block = start / blockSize;
+      if (block >= table.size() || start >= (uint64_t)field.numValues) context.invalid("numeric rank outside column");
+      uint32_t base = block * blockSize;
+      uint32_t count = (uint32_t)std::min<int64_t>(blockSize, field.numValues - base);
+      size_t end = (size_t)screaming::gallopLowerBound((int64_t)first + 1, (int64_t)rows.size(), base + blockSize,
+          [&](int64_t i) { return rank((size_t)i); });
+      if (rank(end - 1) >= base + count) context.invalid("numeric rank outside block");
+      NumericPointBlock locator(table[block], count, slice.bytes, context);
+      visit(first, end, base, locator);
+      first = end;
+    }
+  }
+
+  void plan(ReadView view, auto&& add) const {
+    auto part = reader.core().part(field.numberColumn()->blocks(), PartKind::COLUMN);
+    visitBlocks(view, [&](size_t first, size_t end, uint32_t base, const NumericPointBlock& locator) {
+      auto range = [&](const LinearPack::Window& window) {
+        return part.subrange(locator.payloadOffset() + window.offset, window.bytes);
+      };
+      for (size_t at = first; at < end;) {
+        uint32_t from = rank(at) - base;
+        auto window = locator.window(from, from + 1);
+        size_t next = at + 1;
+        for (; next < end; ++next) {
+          uint32_t target = rank(next) - base;
+          if (target < window.end) continue; // A repeated rank uses the same value.
+          auto scalar = locator.window(target, target + 1);
+          if (scalar.offset > window.offset + window.bytes) break;
+          window = locator.window(from, target + 1);
+        }
+        add(Values{*this, locator, window, at, next, range(window)});
+        at = next;
+      }
+    });
+  }
+};
+
+struct RetrievalBatch::NumericState {
+  std::pmr::vector<NumericRun> runs;
+  explicit NumericState(std::pmr::memory_resource* memory) : runs(memory) {}
+};
+
+void RetrievalBatch::DeleteNumeric::operator()(NumericState* state) const noexcept { delete state; }
+
+bool RetrievalBatch::cachedNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field) {
+  const auto* number = field.numberColumn();
+  return FieldType::isNumericColumn(field.type) && !(field.flags & FieldType::MULTI_VALUED) &&
+      number && field.docsWithField == field.numValues && field.numValues == reader.maxDoc() &&
+      !field.docsBitmap() && !field.endValueRanks() && reader.core().isCached(number->index());
+}
+
+std::optional<std::array<ReadView, 2>> RetrievalBatch::tryNumericWhole(PostingsReader& reader,
+    const DecodedFieldRecord& field, std::span<const uint32_t> rows, std::span<const segdoc> docs) try {
+  if (req.hasReadPinLimit()) return {};
+  auto& core = reader.core();
+  const auto& number = *field.numberColumn();
+  auto index = core.part(number.index(), PartKind::COLUMN_INDEX).whole();
+  auto& owner = ReadScopeAccess::owner(req.readScope, index.file());
+  if (!owner.headroom()) return {};
+  auto tryPart = [&](ReadRange range) {
+    auto extent = range.extent();
+    if (!extent.length()) return std::optional(ReadView());
+    ReadScopeAccess::check(range.file(), extent, range.kind());
+    auto view = ReadScopeAccess::tryChecked(owner, range.file(), extent, range.kind());
+    if (view) Signal::emit("retrievalNumericView", &req, &range);
+    return view;
+  };
+  auto values = tryPart(core.part(number.blocks(), PartKind::COLUMN).whole());
+  if (!values) return {};
+  auto directory = tryPart(index);
+  if (!directory) return {};
+  NumericRun run{reader, field, rows, docs, {}};
+  auto table = run.descriptorRange();
+  run.visitBlocks(directory->first(table.extent().length()), [](auto...) {});
+  return std::array{*values, *directory};
+} catch (...) { rethrowStorageReadError(); }
+
+void RetrievalBatch::deferNumeric(PostingsReader& reader, const DecodedFieldRecord& field,
+                                  std::span<const uint32_t> rows, std::span<const segdoc> docs, NumericOutput output) {
+  if (rows.empty()) return;
+  std::lock_guard lock(mutex);
+  if (!numeric) numeric.reset(new NumericState(&scratch));
+  numeric->runs.push_back({reader, field, rows, docs, std::move(output)});
+}
+
+void RetrievalBatch::resolveNumeric() {
+  auto state = std::move(numeric);
+  bool limited = req.hasReadPinLimit();
+  auto scatter = [](const NumericOutput& output, uint32_t row, int64_t value) {
+    output.write(output.state.get(), row, value);
+  };
+  using Values = NumericRun::Values;
+
+  auto resolve = [&](std::span<const NumericRun> group, ReadScope& scope) -> std::exception_ptr {
+    checkCancelled();
+    ReadScopeAccess pins(scope);
+    Frontier descriptors(scope, scratch);
+    std::pmr::vector<NumericRead> inputs(&scratch);
+    inputs.reserve(group.size());
+    for (const auto& run : group) inputs.emplace_back(pins, descriptors, run.descriptorRange(), !limited);
+    if (auto refusal = settle(descriptors, nullptr, limited)) return refusal;
+
+    std::pmr::vector<Values> windows(&scratch);
+    for (size_t i = 0; i < group.size(); ++i) {
+      auto range = group[i].descriptorRange();
+      Signal::emit("retrievalNumericView", &req, &range);
+      group[i].plan(inputs[i].view(descriptors), [&](auto window) { windows.push_back(window); });
+    }
+
+    auto readValues = [&](std::span<const Values> batch, auto&& write) -> std::exception_ptr {
+      checkCancelled();
+      Frontier values(scope, scratch);
+      std::pmr::vector<NumericRead> reads(&scratch);
+      for (const auto& item : batch) {
+        if (item.range.extent().length()) reads.emplace_back(pins, values, item.range, !limited);
+      }
+      if (auto refusal = settle(values, nullptr, limited)) return refusal;
+
+      size_t read = 0;
+      for (const auto& item : batch) {
+        if (item.range.extent().length()) {
+          auto range = item.range;
+          Signal::emit("retrievalNumericView", &req, &range);
+          item.copy(reads[read++].view(values), write);
+        } else {
+          item.copy({}, write);
+        }
+      }
+      return {};
+    };
+
+    auto refusal = readValues(windows, scatter);
+    if (!refusal) return {};
+
+    struct Decoded {
+      const NumericOutput* output; // Owned by the run until scatter.
+      uint32_t row;
+      int64_t value;
+    };
+    std::pmr::vector<Decoded> decoded(&scratch);
+    auto stage = [&](const NumericOutput& output, uint32_t row, int64_t value) {
+      decoded.push_back({&output, row, value});
+    };
+    // A smaller value batch can succeed before a later scalar proves the
+    // descriptor group too large. Stage those values until the group succeeds.
+    auto retryValues = [&](this auto&& retry, std::span<const Values> batch,
+                           std::exception_ptr error = {}) -> std::exception_ptr {
+      checkCancelled();
+      if (!error) error = readValues(batch, stage);
+      if (!error) return {};
+      if (batch.size() > 1) {
+        auto middle = batch.size() / 2;
+        if (auto left = retry(batch.first(middle))) return left;
+        return retry(batch.subspan(middle));
+      }
+      auto split = batch.front().split();
+      if (!split) return error;
+      auto halves = std::span(*split);
+      if (auto left = retry(halves.first(1))) return left;
+      return retry(halves.last(1));
+    };
+
+    if (auto error = retryValues(windows, refusal)) return error;
+    for (const auto& item : decoded) scatter(*item.output, item.row, item.value);
+    return {};
+  };
+
+  auto runs = std::span(state->runs);
+  if (!limited) {
+    auto scope = req.makeReadScope();
+    resolve(runs, scope);
+    return;
+  }
+  auto resolveRuns = [&](this auto&& retry, std::span<const NumericRun> group) -> void {
+    auto refusal = resolve(group, req.readScope);
+    if (!refusal) return;
+    checkCancelled();
+    if (group.size() == 1) std::rethrow_exception(refusal);
+    auto middle = group.size() / 2;
+    retry(group.first(middle));
+    retry(group.subspan(middle));
+  };
+  resolveRuns(runs);
+}
+
+} // namespace luxir

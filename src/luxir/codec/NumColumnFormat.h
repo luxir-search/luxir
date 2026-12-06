@@ -122,6 +122,10 @@ struct NumColumnFormat {
     return numValues / BLOCK_SIZE + (numValues % BLOCK_SIZE != 0);
   }
 
+  static uint64_t descriptorBytes(int64_t numValues) noexcept {
+    return (uint64_t)blockCount(numValues) * sizeof(NumBlockInfo);
+  }
+
   static bool validBlockBytes(uint64_t bytes, int64_t numValues) noexcept {
     // Raw blocks use eight bytes per value plus alignment padding.
     return bytes <= (__uint128_t)numValues * sizeof(int64_t)
@@ -136,7 +140,7 @@ struct NumColumnFormat {
   // Length of the padded values extent before the monotonic metadata suffix.
   static std::optional<uint64_t> monotonicSplit(uint64_t offset, uint64_t bytes, int64_t numValues) noexcept {
     if (numValues < 0 || bytes > UINT64_MAX - offset) return {};
-    uint64_t metadataBytes = (uint64_t)blockCount(numValues) * sizeof(NumBlockInfo);
+    uint64_t metadataBytes = descriptorBytes(numValues);
     if (metadataBytes > bytes) return {};
     auto valuesBytes = bytes - metadataBytes;
     // The metadata start is aligned, including for a zero-value index.

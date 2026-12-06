@@ -134,7 +134,7 @@ public:
   std::span<const char> encodedBlock(int64_t block) const {
     auto info = blockInfo(block);
     auto count = (size_t)valuesInBlock(block);
-    size_t bytes = info.forPacked() ? LinearPack::packedByteSize(count, info.bits()) : count * sizeof(int64_t);
+    size_t bytes = encodedNumericBlockBytes(info, count);
     auto start = info.payloadOffset();
     if (start > payloadSize || bytes > payloadSize - start)
       throw SegmentCorruptError("numeric block exceeds its encoded column");
@@ -492,6 +492,15 @@ public:
       }
       idx++;
     }
+  }
+
+  // Project sorted doc IDs from dense views whose selected blocks were validated.
+  static void projectDense(ReadView payload, ReadView descriptors, int32_t count,
+                           std::ranges::input_range auto&& docs, auto&& write) {
+    NumColumn column(payload.data(), descriptors.data(), count);
+    NumColumn::Bulk values(column);
+    size_t row = 0;
+    for (int32_t doc : docs) write(row++, doc, values.valueAt(doc));
   }
 
   /// docids is a sorted range of docids to load values for in a multi-valued field.
