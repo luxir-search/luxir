@@ -3330,8 +3330,9 @@ TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
   auto guard = facetAggregateOverrides();
   auto stats = [](std::string_view f) {
     std::string s(f);
-    return "{\"n\":\"sum(count(" + s + "))\",\"lo\":\"min(" + s + ")\",\"hi\":\"max(" + s
-        + ")\",\"mean\":\"avg(" + s + ")\",\"total\":\"sum(" + s + ")\"}";
+    // sum(count(f)) and value_count(f) both run as value counts of f.
+    return "{\"n\":\"sum(count(" + s + "))\",\"vc\":\"value_count(" + s + ")\",\"lo\":\"min(" + s
+        + ")\",\"hi\":\"max(" + s + ")\",\"mean\":\"avg(" + s + ")\",\"total\":\"sum(" + s + ")\"}";
   };
   auto facet = [](std::string_view body, const std::string& ops, std::string_view query = "") {
     return std::string("{") + (query.empty() ? "" : "\"query\":\"" + std::string(query) + "\",")
