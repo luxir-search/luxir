@@ -273,14 +273,18 @@ private:
     return (TextFieldType&)fieldType;
   }
 
-  TextFieldType& positionalTextFieldType(const ResolvedFieldHandle& target) {
-    const auto& field = target.physicalName;
-    TextFieldType& fieldType = textFieldType(target);
-    if (!fieldType.hasPositions()) {
-      throw std::runtime_error(std::format(
-          "Phrase query requires indexed positions on field: {}", field));
+  // The distinct terms provide both candidates and scores for stored verification.
+  Query& buildPhraseConjunction(std::string_view field, std::span<std::string_view> terms) {
+    std::vector<Query*> clauses;
+    for (size_t i = 0; i < terms.size(); i++) {
+      auto before = terms.first(i);
+      if (std::ranges::find(before, terms[i]) == before.end()) {
+        clauses.push_back(pool.make<TermQuery>(field, terms[i]));
+      }
     }
-    return fieldType;
+    if (clauses.size() == 1) return *clauses[0];
+    return *pool.make<BooleanQuery>(pool.copy_span(std::span<Query*>(clauses)),
+                                    std::span<Query*>{}, std::span<Query*>{}, std::span<Query*>{});
   }
 
   static void validatePositions(std::span<const int32_t> positions,
@@ -354,7 +358,6 @@ private:
     if (slop < 0) {
       throw std::runtime_error("Phrase query slop must be nonnegative");
     }
-    positionalTextFieldType(target);
     if (inputTerms.size() != inputPositions.size()) {
       throw std::runtime_error("Phrase query internal term/position size mismatch");
     }
@@ -390,11 +393,23 @@ private:
     if (terms.size() == 1) {
       return pool.make<TermQuery>(field, terms[0], boost);
     }
-    auto* phrase = pool.make<PhraseQuery>(
-        field,
-        pool.copy_span(std::span<std::string_view>(terms.data(), terms.size())),
-        pool.copy_span(std::span<int32_t>(positions.data(), positions.size())),
-        slop);
+    auto& type = textFieldType(target);
+    if (!type.hasPositions() && !type.storedPhrases) {
+      throw std::runtime_error(std::format(
+          "Phrase query on field '{}' requires indexed positions or stored_phrases: true", field));
+    }
+    auto termSpan = pool.copy_span(std::span<std::string_view>(terms.data(), terms.size()));
+    auto positionSpan = pool.copy_span(std::span<int32_t>(positions.data(), positions.size()));
+    std::optional<PhraseQuery::StoredSource> stored;
+    if (type.storedPhrases) {
+      const auto& source = *(target.owner ? target.owner->primary.get() : target.fieldType);
+      if (!source.hasStoredPhraseSource()) {
+        throw std::runtime_error(std::format("stored_phrases requires a stored source for field: {}", field));
+      }
+      stored.emplace(type, poolCopy(target.logicalName), poolCopy(source.storedResource_),
+                     buildPhraseConjunction(field, termSpan));
+    }
+    Query* phrase = pool.make<PhraseQuery>(field, termSpan, positionSpan, slop, stored);
     if (boost == 1.0f) return phrase;
     return pool.make<BoostQuery>(phrase, boost);
   }
@@ -1097,9 +1112,10 @@ public:
     return pool.make<BooleanQuery>(none, clauses, none, none, k);
   }
 
-  // Fields with the same expanded analyzer definition and long-term policy share
-  // one analysis pass and one BM25F query per term. Group order follows physical
-  // field order, independent of request order and the query text.
+  // Fields with the same expanded analyzer definition and long-term policy
+  // share one analysis pass and one BM25F query per term. Group
+  // order follows physical field order, independent of request order and the
+  // query text.
   Query* createMultiMatchCombined(std::span<const ResolvedWeightedField> resolved,
                                   std::string_view text, Operator op, int minMatch,
                                   float tie = 1.0f) {
@@ -1269,7 +1285,7 @@ public:
     if (slop < 0) {
       throw std::runtime_error("Phrase query slop must be nonnegative");
     }
-    positionalTextFieldType(target);
+    textFieldType(target);
     auto* chain = fields.chain(target);
     TokenChain& tc = *chain;
     Token& tok = tc.getToken();
@@ -1334,7 +1350,7 @@ public:
 
   Query* createPhraseFromTerms(const ResolvedFieldHandle& target, std::span<std::string_view> terms,
                                std::span<const int32_t> positions, int32_t slop = 0) {
-    positionalTextFieldType(target);
+    textFieldType(target);
     validatePositions(positions, terms.size(), "terms");
     if (slop < 0) {
       throw std::runtime_error("Phrase query slop must be nonnegative");

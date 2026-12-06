@@ -428,6 +428,9 @@ publication advances the schema generation.
 | `analyzer` | `text` only: `{"char_filters": [...], "tokenizer": <component>, "filters": [...]}`, or the name of a registered analyzer such as `"english"`; see [Text analysis](#text-analysis) |
 | `normalizer` | `string` only: a list of filter components applied to each whole value, with no tokenizer; see [STRING normalization and length](#string-normalization-and-length) |
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
+| `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
+| `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
+| `stored_phrases` | `text` only: verify phrases against the logical field's stored source in segments without positions. Inherits from the parent, defaulting to `false` |
 | `unit` | `date` only: `ms` (default) or `ns`. Inherits from the parent and is part of the field signature. An existing date definition cannot change its resolved unit. |
 | `variants` | Map from label to another field definition receiving the same input value; bare type strings work here too; see [Field variants](#field-variants) |
 | `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings; see [Default bindings for variants](#default-bindings-for-variants) |
@@ -833,6 +836,76 @@ the name in `analyzer_preset`. A schema naming an analyzer or component that thi
 does not have is rejected on write; a collection already holding such a schema
 fails to load with that message while the node keeps serving its other
 collections.
+
+## Postings detail and norms
+
+`index_options` chooses what a `text` field records for each term:
+
+| Value | Records | Phrase queries | Term scoring |
+|---|---|---|---|
+| `positions` (default) | documents, term frequencies, positions | yes | BM25 |
+| `freqs` | documents, term frequencies | verified when `stored_phrases` is on | BM25 |
+| `docs` | documents only | verified when `stored_phrases` is on | every match counts one occurrence, with no norms |
+
+`norms: false` drops the per-document length norm. BM25 then scores every
+document as if it had the average field length, so a short and a long value
+with the same term frequency score alike. `norms: true` is unsupported at
+the `docs` level.
+
+Term, match, prefix, wildcard, regex, fuzzy, and exists queries work at every
+level. Positions are usually the largest part of a text field's postings, so
+dropping them saves the most space and indexing time.
+
+A phrase uses indexed positions wherever the segment has them. A segment
+without positions can match only when `stored_phrases: true` is set. The
+option requires the logical field to have a stored source (`stored` is on by
+default for `text`) and takes effect at query time, with no reindex. Segments
+without usable stored values for the field contribute no verified matches.
+
+If the current definition has no positions and `stored_phrases` is off, a
+phrase with two or more analyzed slots returns a capability error. A phrase
+that analyzes to zero slots matches nothing, and one slot becomes a term
+query. These rules apply to `phrase` queries and phrases in `expr` and
+`simple_query` strings.
+
+Documents containing every phrase term are candidates for stored verification.
+The verifier uses the field's current analyzer and applies the same slop
+and multi-valued position rules as the indexed matcher. Verified hits score as
+the conjunction of their distinct terms. Indexed hits use phrase frequency,
+so scores can differ across segments. Verification reads and re-analyzes
+candidates, so selective filters can reduce its cost.
+
+### Choosing a level
+
+- **Text that never gets phrase or proximity queries:** set
+  `index_options: "freqs"`. It drops positions, usually the largest part of a
+  text field's index, and keeps BM25 scoring unchanged: term frequencies and
+  length norms stay, so term and match scores are identical to `positions`.
+- **Text that is matched but not ranked** (log messages, labels, tags kept as
+  text): use the match-only recipe, which also drops term frequencies and
+  norms.
+
+```json
+{"fields": {
+  "description": {"type": "text", "index_options": "freqs"},
+  "message": {"type": "text", "index_options": "docs", "norms": false}
+}}
+```
+
+Measured on 2000 synthetic documents with one unstored text field, merged to
+one segment (whole-segment bytes, `IndexOptionsTest.lowerIndexOptionsAreSmaller`):
+
+| Corpus | `positions` | `freqs` | `docs`, `norms: false` |
+|---|---|---|---|
+| short log lines (about 10 tokens) | 87,432 | 73,114 (-16%) | 50,798 (-42%) |
+| 30-word lines from a 20-word vocabulary | 66,564 | 33,701 (-49%) | 24,847 (-63%) |
+
+Positions cost more the longer the field and the more often a term repeats
+within a document. Both corpora are synthetic, so check the effect on your own
+data.
+
+See [Changes to a live collection](#changes-to-a-live-collection) for what
+happens to existing segments when these settings change.
 
 ## Field variants
 
@@ -1262,11 +1335,13 @@ GET /collections/authors/_schema?view=resolved
           "column": false,
           "coverage_complete": false,
           "index": "match",
+          "index_options": "positions",
           "introduced_generation": 1,
           "long_terms": "hash128",
           "multi": false,
           "name": "inherited",
           "normalizer": null,
+          "norms": true,
           "oldest_generation": 0,
           "stored": true,
           "stored_resource": "_stored_",
@@ -1311,6 +1386,19 @@ Reindex from your source data, then select the new variant explicitly or set
 pinned, retain it in the `defaults` object and omit only the other. Older
 documents without a new `author__s` variant will not match its exact queries
 or appear in its facet buckets.
+
+Changing `index_options` or `norms` applies to newly indexed documents.
+Each segment retains the postings and norms it was written with. Segments
+without norms score without length normalization. Segments written at `docs`
+count each match as one occurrence in the field's length statistics, which
+lowers the average length used by segments with norms.
+
+A merge keeps positions or norms only when the current definition and
+every indexed input segment have them. During an upgrade to `positions`,
+a merge that includes a positionless input drops the positions from newer
+documents too. An in-place reindex can therefore need repeating until all
+segments have positions. With `stored_phrases: true` and stored source
+values, phrases keep matching throughout an upgrade or downgrade.
 
 Schema edits are not checked for compatibility with existing data. To change
 a field's type or analysis, use a new field or variant label and reindex.

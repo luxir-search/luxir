@@ -28,6 +28,7 @@ namespace luxir {
 using FieldClass = luxir::api::FieldDef_::FieldClass;
 using IndexMode = luxir::api::FieldDef_::IndexMode;
 using LongTerms = luxir::api::FieldDef_::LongTerms;
+using IndexOptions = luxir::api::FieldDef_::IndexOptions;
 using ApiDateUnit = luxir::api::FieldDef_::DateUnit;
 using StoredCodec = luxir::api::StoredResourceDef_::Codec;
 using VectorMetric = luxir::api::VectorMetric;
@@ -49,6 +50,9 @@ struct ResolvedField {
   bool hasIndex = false;
   IndexMode index = IndexMode::NONE;
   std::optional<LongTerms> longTerms;
+  std::optional<IndexOptions> indexOptions;
+  std::optional<bool> norms;
+  std::optional<bool> storedPhrases;
   std::optional<ApiDateUnit> dateUnit;
   std::optional<int32_t> scale;
   bool hasColumn = false;
@@ -259,6 +263,14 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
   }
 
   r.scale = def.scale ? def.scale : parentResolved.scale;
+  r.indexOptions = def.index_options ? def.index_options : parentResolved.indexOptions;
+  if (r.indexOptions && *r.indexOptions != IndexOptions::DOCS && *r.indexOptions != IndexOptions::FREQS
+      && *r.indexOptions != IndexOptions::POSITIONS) {
+    throw SchemaError("unknown index_options value " + std::to_string((int)*r.indexOptions) +
+                      " (field: " + std::string(name) + "); valid: docs, freqs, positions");
+  }
+  r.norms = def.norms ? def.norms : parentResolved.norms;
+  r.storedPhrases = def.stored_phrases ? def.stored_phrases : parentResolved.storedPhrases;
   r.dateUnit = def.unit ? def.unit : parentResolved.dateUnit;
   if (r.dateUnit && *r.dateUnit != ApiDateUnit::MS && *r.dateUnit != ApiDateUnit::NS) {
     throw SchemaError("unknown unit value " + std::to_string((int)*r.dateUnit) +
@@ -657,6 +669,17 @@ struct FieldCompiler {
       }
     }
 
+    // Postings shape for analyzed text. Like long_terms, TEXT accepts these
+    // independently of its index mode so templates can carry them.
+    if ((r.indexOptions || r.norms || r.storedPhrases) && r.type != FieldClass::TEXT) {
+      const char* option = r.indexOptions ? "index_options" : r.norms ? "norms" : "stored_phrases";
+      throw SchemaError(std::string(option) + " is only valid for text fields (field: " + std::string(name) + ")");
+    }
+    IndexOptions indexOptions = r.indexOptions.value_or(IndexOptions::POSITIONS);
+    if (indexOptions == IndexOptions::DOCS && r.norms.value_or(false)) {
+      throw SchemaError("norms: true is unsupported at index_options docs (field: " + std::string(name) + ")");
+    }
+
     // Reject index modes the engine cannot honor. RANGE covers 1-D numeric
     // ranges and 2-D GEO_POINT boxes; both require a column in this phase.
     bool numericClass = r.type == FieldClass::INT || r.type == FieldClass::FLOAT ||
@@ -716,7 +739,12 @@ struct FieldCompiler {
     FieldType::flag_type flags = 0;
     if (index == IndexMode::MATCH) {
       if (r.type == FieldClass::TEXT) {
-        flags |= FieldType::INDEX_DOCS_FREQS_POSITIONS;
+        switch (indexOptions) {
+          case IndexOptions::DOCS: flags |= FieldType::INDEX_DOCS; break;
+          case IndexOptions::FREQS: flags |= FieldType::INDEX_DOCS_FREQS; break;
+          case IndexOptions::POSITIONS: flags |= FieldType::INDEX_DOCS_FREQS_POSITIONS; break;
+        }
+        if (indexOptions != IndexOptions::DOCS && !r.norms.value_or(true)) flags |= FieldType::OMIT_NORMS;
       } else {
         flags |= FieldType::INDEX_DOCS;
       }
@@ -765,7 +793,9 @@ struct FieldCompiler {
             throw SchemaError(std::string(e.what()) + " (field: " + std::string(name) + ")");
           }
         }
-        ft = std::make_shared<TextFieldType>(name, flags, analyzer);
+        auto text = std::make_shared<TextFieldType>(name, flags, analyzer);
+        text->storedPhrases = r.storedPhrases.value_or(false);
+        ft = std::move(text);
         break;
       }
       case FieldClass::INT:
@@ -1247,6 +1277,13 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     auto logical = std::make_unique<LogicalField>();
     logical->name = e.name;
     logical->primary = compiler.create(e.name, r, owned);
+    auto validateStoredPhrases = [&](FieldType& field) {
+      if (field.type() == FieldType::TEXT && ((const TextFieldType&) field).storedPhrases
+          && !logical->primary->hasStoredPhraseSource()) {
+        throw SchemaError("stored_phrases requires a stored source for field: " + std::string(field.name()));
+      }
+    };
+    validateStoredPhrases(*logical->primary);
     const auto& resourceName = logical->primary->storedResource_;
     if (resourceName == Postings::SOURCE_RESOURCE) {
       throw SchemaError("stored_resource '" + resourceName + "' is the document source store (field: " +
@@ -1304,6 +1341,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         }
         branch.isTemplate = e.isTemplate;
         auto ft = compiler.create(name, branch, owned, true);
+        validateStoredPhrases(*ft);
         logical->variants.emplace(label, std::move(ft));
       }
     }

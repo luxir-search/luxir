@@ -229,7 +229,7 @@ MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const De
 
   codes.docsSize = termsIS.readVint();
   codes.packedBlocks = termsIS.readVint();
-  if (FieldType::hasPositions(fieldInfo.flags)) codes.groupFrontiers = termsIS.readVint();
+  if (FieldType::hasFreqs(fieldInfo.flags)) codes.groupFrontiers = termsIS.readVint();
   codes.df = termsIS.readVint();
   if (FieldType::hasFreqs(fieldInfo.flags)) {
     codes.ttfCode = termsIS.readVint();
@@ -237,8 +237,7 @@ MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const De
   if (FieldType::hasPositions(fieldInfo.flags)) {
     codes.posOff = termsIS.readVint();
   }
-  if (FieldType::hasFreqs(fieldInfo.flags)
-      && FieldType::hasPositions(fieldInfo.flags)) {
+  if (FieldType::hasFreqs(fieldInfo.flags)) {
     codes.termImpact = termsIS.readVint();
   }
   codes.pulsed = termsIS.readVint();
@@ -800,7 +799,10 @@ TEST_F(TermsDictTest, StagedExactMatchesWholeAcrossBlocksAndPartialRuns) {
     if (i % 3 == 2) terms.back().docs.push_back({doc + 3, 2});
   }
   for (int32_t i = 1; i <= 256; i++) terms.back().docs.push_back({850000 + i * 3, 2});
-  for (auto flags : {FieldType::INDEX_DOCS, FieldType::INDEX_DOCS_FREQS, FieldType::INDEX_DOCS_FREQS_POSITIONS}) {
+  constexpr auto freq = FieldType::INDEX_DOCS_FREQS;
+  constexpr auto pos = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+  constexpr auto omit = FieldType::OMIT_NORMS;
+  for (auto flags : {FieldType::INDEX_DOCS, freq, freq | omit, pos, pos | omit}) {
     for (int32_t blockTerms : {32, 7}) {
       SCOPED_TRACE(std::format("flags {}, block terms {}", flags, blockTerms));
       auto saved = TextWriter::setRunSplitBytesForTests(blockTerms == 7 ? 0 : UINT64_MAX);
@@ -1452,14 +1454,12 @@ TEST_F(TermsDictTest, SingleDocTermsPulseWithAnyTf) {
         EXPECT_EQ(0, start);
         EXPECT_EQ(0, end);
       }
-      if (hasPositions) {
-        std::vector<int32_t> norms;
-        std::vector<int32_t> tfs;
-        ASSERT_GT(tenum.readTermImpactFrontier(norms, tfs), 0);
-        int32_t maxTf = 0;
-        for (const RawDocSpec& doc : term.docs) maxTf = std::max(maxTf, doc.tf);
-        EXPECT_EQ(tfs.back(), maxTf);
-      }
+      std::vector<int32_t> norms;
+      std::vector<int32_t> tfs;
+      ASSERT_GT(tenum.readTermImpactFrontier(norms, tfs), 0);
+      int32_t maxTf = 0;
+      for (const RawDocSpec& doc : term.docs) maxTf = std::max(maxTf, doc.tf);
+      EXPECT_EQ(tfs.back(), maxTf);
 
       DocsPosEnum docsEnum(state);
       std::unique_ptr<PosEnum> posEnum;
@@ -1650,10 +1650,7 @@ TEST_F(TermsDictTest, PostingsShapesAcrossBlockBoundaries) {
             if (df < Postings::DOCS_BLOCK_SIZE) {
               EXPECT_EQ(blockLastDocs[(size_t) b], docs.back());
               EXPECT_EQ(groups.lastDocs[0], docs.back());
-              // With a term frontier the bound is exact.
-              if (hasPositions) {
-                EXPECT_EQ(blockMaxTf[(size_t) b], blockTf);
-              }
+              EXPECT_EQ(blockMaxTf[(size_t) b], blockTf);
             } else {
               EXPECT_EQ(blockLastDocs[(size_t) b], docs[(size_t) last]);
             }

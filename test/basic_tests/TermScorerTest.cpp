@@ -5288,56 +5288,71 @@ TEST_F(TermScorerTest, termImpactGroupBoundsHandleFinalPartialGroup) {
                   scorer->impacts.maxImpactInRange(fromBlock, toBlock));
 }
 
-TEST_F(TermScorerTest, termImpactGroupBoundsHandleFreqOnlyScalarHeaders) {
-  const int32_t N = DocsEnumMeta::L1_DOCS + 19;
-  RAMDir dir;
-  MemPool pool;
-  PostingsWriter postingsWriter(dir, 0, 1, N + 16);
-  {
-    TextWriter writer(postingsWriter);
-    auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
-    finfo.header.type = FieldType::TEXT;
-    finfo.header.flags = FieldType::INDEX_DOCS_FREQS;
-    writer.startField(finfo.space, finfo);
-    TermRef hot(pool, "hot", 3);
-    writer.startTerm(hot);
-    for (int32_t doc = 0; doc < N; doc++) {
-      writer.addDoc(doc, 1 + (doc % 9));
-    }
-    writer.endTerm(hot);
-    finfo.setPostings(writer.endField());
-    luxir::test::writeFieldPresence(postingsWriter, finfo, std::views::iota(0, N));
+TEST_F(TermScorerTest, normFreeImpactsAreLazyAndTightenBlockBounds) {
+  CollectionHelper target("norm_free_impacts");
+  target.clear();
+  auto writer = target.getIndexWriter();
+  SchemaBuilder schema;
+  auto& freq = schema.field("freq");
+  freq.type = api::FieldDef::FieldClass::TEXT;
+  freq.index_options = api::FieldDef::IndexOptions::FREQS;
+  freq.norms = false;
+  freq.stored = false;
+  auto& pos = schema.field("pos");
+  pos.type = api::FieldDef::FieldClass::TEXT;
+  pos.index_options = api::FieldDef::IndexOptions::POSITIONS;
+  pos.norms = false;
+  pos.stored = false;
+  schema.set(target.collection());
+
+  constexpr int32_t numDocs = 8 * DocsEnumMeta::L1_DOCS + 19;
+  Inverter& inverter = writer->obtainInverter();
+  auto& id = inverter.getIndexHandler("id");
+  auto& freqHandler = inverter.getIndexHandler("freq");
+  auto& posHandler = inverter.getIndexHandler("pos");
+  for (int32_t doc = 0; doc < numDocs; ++doc) {
+    std::string_view body = doc == Postings::DOCS_BLOCK_SIZE ? "hot hot hot hot" : "hot";
+    inverter.startDoc();
+    id.index(inverter, std::to_string(doc));
+    freqHandler.index(inverter, body);
+    posHandler.index(inverter, body);
+    inverter.finishDoc();
   }
-  luxir::test::writeUnversionedRuns(postingsWriter);
-  postingsWriter.finish();
+  writer->releaseInverter(inverter, true);
+  target.commit();
 
-  SegmentCore readerCore(dir, 0, 1);
-  auto& reader = readerCore.rootReader();
-  FieldCursor fieldCursor(reader);
-  ASSERT_TRUE(fieldCursor.next());
-  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
-  TermsEnum tenum(pool, reader, fieldInfo);
-  ASSERT_TRUE(tenum.seek("hot"));
-  DocsFreqEnum denum(tenum);
-  EXPECT_FALSE(denum.hasTermImpacts());
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(reader->segments().size(), 1u);
+  auto& segment = reader->segments()[0];
+  for (const char* field : {"freq", "pos"}) {
+    SCOPED_TRACE(field);
+    MemPool pool;
+    SkipStatsGuard stats;
+    Query::Context context(pool, *reader);
+    TermQuery query(field, "hot");
+    auto* weight = query.createWeight(context, Query::NEED_SCORES);
+    auto* scorer = dynamic_cast<TermQuery::Scorer*>(weight->createScorer(pool, segment));
+    ASSERT_NE(scorer, nullptr);
+    ASSERT_TRUE(scorer->hasImpacts());
+    ASSERT_GT(scorer->impacts.numGroups(), 8);
+    EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
+    float termBound = scorer->getMaxScoreForSetup(PostingsReader::END);
+    ASSERT_TRUE(std::isfinite(termBound));
+    EXPECT_EQ(1, scorer->docsEnum.visitTermImpactFrontier([](int32_t tf, int32_t norm) {
+      EXPECT_EQ(tf, 4);
+      EXPECT_EQ(norm, 0);
+    }));
+    EXPECT_EQ(scorer->advanceShallowForSetup(0), DocsEnumMeta::L1_DOCS - 1);
+    EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
 
-  Similarity::FieldStats fieldStats;
-  fieldStats.sumTotalTermFreq = tenum.sumTotalTermFreq();
-  fieldStats.sumDocFreq = tenum.sumDocFreq();
-  fieldStats.docsWithField = fieldInfo.docsWithField;
-  fieldStats.maxDoc = reader.maxDoc();
-  Similarity::TermStats termStats;
-  termStats.docFreq = denum.numDocs();
-  termStats.totalTermFreq = denum.totalTermFreq();
-  Similarity sim;
-  auto simScorer = sim.getScorer(1.0f, fieldStats, termStats);
-  SkipStatsGuard stats;
-  ImpactsIndex impacts;
-  impacts.build(pool, denum, simScorer, 1.0f, true);
-  ASSERT_FALSE(impacts.empty());
-  EXPECT_FLOAT_EQ(impacts.maxGroupImpactFrom(0),
-                  impacts.maxImpactInRange(0, impacts.blockCount() - 1));
-  EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
+    ASSERT_EQ(scorer->next(), 0);
+    EXPECT_FLOAT_EQ(scorer->impacts.maxGroupImpactInRange(0, 0), termBound);
+    EXPECT_EQ(SkipStats::impactGroupHeaderParses, 1);
+    EXPECT_LT(scorer->impacts.maxGroupImpactInRange(1, 1), termBound);
+    float blockBound = scorer->impacts.impact(0);
+    EXPECT_LT(blockBound, termBound);
+    EXPECT_FLOAT_EQ(blockBound, scorer->score());
+  }
 }
 
 TEST_F(TermScorerTest, termImpactFrontierTopKMatchesCornerAndExhaustive) {

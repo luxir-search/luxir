@@ -1050,7 +1050,7 @@ private:
   // term dictionary can store the term's impact frontier: a scorer's global
   // max score must come from stored data, never a walk of the postings.
   NormSurface termSurface;
-  std::vector<char> termImpactRun;  // per-term encoded frontiers for the current term block
+  std::vector<char> termImpactRun;  // Encoded frontiers for the current term block.
   static inline bool disableL0CheckpointWrite =
       std::getenv("LUXIR_DISABLE_L0_CHECKPOINT_WRITE") != nullptr;
   DocsFileBytes docsFileBytes;  // this term run's tally, see DocsFileBytes
@@ -1150,22 +1150,18 @@ private:  // some internal utility methods... not for use by indexers
   }
 
   uint32_t normForDoc(int32_t docid) const {
-    return norms.normForDoc(docid);
+    return hasNorms ? norms.normForDoc(docid) : 0;
   }
 
-  uint32_t buildImpactFrontier(uint32_t docCount) {
+  void buildImpactFrontier(uint32_t docCount, uint32_t maxTf) {
     frontierNorms.resize(0);
     frontierTfs.resize(0);
+    if (!hasFreqs) return;
     if (!hasNorms) {
-      return 0;
-    }
-
-    uint32_t minNorm = 255;
-    if (!hasFreqs) {
-      for (uint32_t i = 0; i < docCount; i++) {
-        minNorm = std::min(minNorm, normForDoc(docs[i]));
-      }
-      return minNorm;
+      frontierNorms.push_back(0);
+      frontierTfs.push_back(maxTf);
+      termSurface.raise(0, maxTf);
+      return;
     }
 
     blockSurface.clear();
@@ -1173,7 +1169,6 @@ private:  // some internal utility methods... not for use by indexers
       uint32_t norm = normForDoc(docs[i]);
       assert(norm <= 255);
       uint32_t tf = (uint32_t) tfreqs[i];
-      minNorm = std::min(minNorm, norm);
       blockSurface.raise(norm, tf);
       termSurface.raise(norm, tf);
     }
@@ -1182,12 +1177,11 @@ private:  // some internal utility methods... not for use by indexers
       frontierNorms.push_back(norm);
       frontierTfs.push_back(tf);
     });
-    return minNorm;
   }
 
   // Encode the Pareto frontier of a (norm -> maxTf) surface as
   // [count vint][(norm u8, tf-delta vint)*], the same staircase the L0
-  // headers use.  count == 0 only for fields without freqs+norms.
+  // headers use. Called only for frequency-bearing terms.
   static void appendImpactFrontier(std::vector<char>& out, const NormSurface& surface) {
     uint32_t count = 0;
     surface.forEachFrontierPoint([&](uint32_t, uint32_t) { count++; });
@@ -1222,7 +1216,7 @@ private:  // some internal utility methods... not for use by indexers
 
   void appendL0Header(std::vector<char>& out, uint32_t lastDoc, uint32_t base,
                       uint64_t blockByteLen, uint32_t docCount, uint64_t tfSum,
-                      uint32_t maxTf, uint32_t minNorm, uint64_t posByteOff) {
+                      uint64_t posByteOff) {
     header_output.resize(0);
     assert(lastDoc >= base);
     appendVint15(header_output, lastDoc - base);
@@ -1241,7 +1235,7 @@ private:  // some internal utility methods... not for use by indexers
       // reader already tracks via the tfSum chain.
       appendVlong(header_output, posByteOff);
     }
-    if (hasFreqs && hasNorms) {
+    if (hasFreqs) {
       assert(!frontierTfs.empty());
       assert(frontierTfs.size() == frontierNorms.size());
       appendVint(header_output, (uint32_t) frontierTfs.size());
@@ -1258,12 +1252,6 @@ private:  // some internal utility methods... not for use by indexers
         appendVint(header_output, tf - prevTf);
         prevTf = tf;
       }
-    } else if (hasFreqs) {
-      assert(maxTf > 0);
-      appendVint(header_output, maxTf);
-    } else if (hasNorms) {
-      assert(minNorm <= 255);
-      appendVint(header_output, minNorm);
     }
     appendVint(out, (uint32_t) header_output.size());
     appendBytes(out, header_output.data(), header_output.size());
@@ -1393,7 +1381,7 @@ private:  // some internal utility methods... not for use by indexers
   }
 
   void appendL0Block(uint32_t lastDoc, uint32_t base, uint64_t blockByteLen,
-                     uint32_t docCount, uint64_t tfSum, uint32_t maxTf, uint32_t minNorm) {
+                     uint32_t docCount, uint64_t tfSum, uint32_t maxTf) {
     assert(l1GroupBlockCount >= 0 && l1GroupBlockCount < L1_PERIOD);
     l1BlockLastDocs[(size_t) l1GroupBlockCount] = lastDoc;
     l1BlockBodyOffsets[(size_t) l1GroupBlockCount] =
@@ -1403,8 +1391,7 @@ private:  // some internal utility methods... not for use by indexers
     uint64_t posByteOff = hasPositions
         ? (uint64_t) (pendingBlockPosByteOff - locOfPositionsForTerm) : 0;
     size_t headerStart = group_output.size();
-    appendL0Header(group_output, lastDoc, base, blockByteLen, docCount, tfSum, maxTf, minNorm,
-                   posByteOff);
+    appendL0Header(group_output, lastDoc, base, blockByteLen, docCount, tfSum, posByteOff);
     docsFileBytes.l0Headers += group_output.size() - headerStart;
     appendBytes(group_output, compressed_output.data(), blockByteLen);
     l1GroupLastDoc = lastDoc;
@@ -1414,8 +1401,6 @@ private:  // some internal utility methods... not for use by indexers
     }
     if (hasFreqs) {
       l1GroupMaxTf = std::max(l1GroupMaxTf, maxTf);
-    }
-    if (hasFreqs && hasNorms) {
       // Merge this block's frontier (still live from buildImpactFrontier) into
       // the group surface; dominated points fall out when the group frontier is
       // re-extracted at flush.
@@ -1457,7 +1442,7 @@ private:  // some internal utility methods... not for use by indexers
         previousKey = key;
       }
     }
-    if (hasFreqs && hasNorms) {
+    if (hasFreqs) {
       appendL1ImpactFrontier(groupFrontiers, l1GroupSurface, l1GroupMaxTf);
     }
     using Table = PostingsGroupTable;
@@ -1465,10 +1450,8 @@ private:  // some internal utility methods... not for use by indexers
     Table::append<5>(groupEntries, (uint64_t) (docOutput.size() - locOfDocsForTerm));
     if (hasPositions) {
       Table::append<6>(groupEntries, groupCumTf);
-      Table::append<4>(groupEntries, groupFrontiers.size());
-    } else if (hasFreqs) {
-      Table::append<4>(groupEntries, l1GroupMaxTf);
     }
+    if (hasFreqs) Table::append<4>(groupEntries, groupFrontiers.size());
     groupCumTf += l1GroupTfSum;
     accountGroupRam();
     docOutput.write(header_output.data(), header_output.size());
@@ -1549,7 +1532,7 @@ public:
     this->flags = flags;
     hasFreqs = FieldType::hasFreqs(flags);
     hasPositions = FieldType::hasPositions(flags);
-    hasNorms = hasPositions;
+    hasNorms = FieldType::hasNorms(type, flags);
     termsLoc = termOutput.size();
     docsLoc = docOutput.size();
     posLoc = posOutput.size();
@@ -1617,7 +1600,7 @@ public:
         maxTf = std::max(maxTf, (uint32_t) tf);
       }
     }
-    uint32_t minNorm = buildImpactFrontier(Postings::DOCS_BLOCK_SIZE);
+    buildImpactFrontier(Postings::DOCS_BLOCK_SIZE, maxTf);
 
     // Doc-part encoding decision (token byte + body; see Postings::DOC_BLOCK_*
     // and the postings reader). Dense blocks store doc ids as a bitset over (base, lastDoc]
@@ -1685,7 +1668,7 @@ public:
       docsFileBytes.fullFreqs += compressedSize;
     }
 
-    appendL0Block(lastDoc, base, blockByteLen, Postings::DOCS_BLOCK_SIZE, tfSum, maxTf, minNorm);
+    appendL0Block(lastDoc, base, blockByteLen, Postings::DOCS_BLOCK_SIZE, tfSum, maxTf);
     prevDocBlockLast = lastDoc;
 
     docsFlushed += docs.size();
@@ -1773,7 +1756,7 @@ public:
   //       Number of full doc blocks encoded with DOC_BLOCK_PACKED for every
   //       term in the block.  Pulsed terms and tail blocks are 0.
   //       Default: every value is 0.
-  //     [groupFrontiers: StreamVByte run, only when the field indexes positions]
+  //     [groupFrontiers: StreamVByte run, only when the field indexes freqs]
   //       Bytes of packed group frontiers, only for terms with an L1 group.
   //       Empty when no term in the block has a group.
   //     [df: StreamVByte run]
@@ -1788,10 +1771,10 @@ public:
   //       term with one inline position has an empty extent; a pulsed term
   //       with ttf > 1 keeps its positions in the stream like any other term.
   //       Default: all n + 1 offsets are 0, so the block has no external positions.
-  //     [termImpact: frontier run, only when the field indexes freqs+norms]
-  //       Per term, the whole-term (norm, maxTf) Pareto frontier as
-  //       [count vint][(norm u8, tf-delta vint)*] - the stored source for a
-  //       scorer's global max score.  Never default-coded.
+  //     [termImpact: frontier run, only when the field indexes freqs]
+  //       The (norm, maxTf) Pareto frontier as [count vint][(norm u8, tf-delta vint)*],
+  //       the stored source for a scorer's global max score. Fields without norms
+  //       use norm 0, so each frontier has a single point. Never default-coded.
   //     [pulsed: optional vint base, then a StreamVByte run]
   //       Values for pulsed terms only, in term order.  Each pulsed term stores
   //       its doc, and also a pos slot when positions are indexed: the
@@ -1938,7 +1921,6 @@ public:
       appendVlongDeltaRun(posOffRun, termPosOffsets);
     }
     bool pulsedHasBase = appendPulsedRun(pulsedRun);
-    bool hasTermImpacts = hasFreqs && hasNorms;
 
     if (!termGroupFrontierBytes.empty()) appendSVBRun(groupFrontierRun, termGroupFrontierBytes);
     bool packedBlocksDefault = allUInt32Equal(termPackedBlocks, 0);
@@ -1948,7 +1930,7 @@ public:
 
     writeMetadataRunLen(docsSizeRun.size());
     writeMetadataRunLen(packedBlocksDefault ? 0 : packedBlocksRun.size());
-    if (hasPositions) writeMetadataRunLen(groupFrontierRun.size());
+    if (hasFreqs) writeMetadataRunLen(groupFrontierRun.size());
     writeMetadataRunLen(dfDefault ? 0 : dfRun.size());
     if (hasFreqs) {
       writeMetadataRunLen(ttfDefault ? 0 : ttfRun.size());
@@ -1956,7 +1938,7 @@ public:
     if (hasPositions) {
       writeMetadataRunLen(posOffDefault ? 0 : posOffRun.size());
     }
-    if (hasTermImpacts) {
+    if (hasFreqs) {
       writeMetadataRunLen(termImpactRun.size());
     }
     writeMetadataRunLen(pulsedRun.size(), pulsedHasBase);
@@ -1965,7 +1947,7 @@ public:
     if (!packedBlocksDefault) {
       termOutput.write(packedBlocksRun.data(), packedBlocksRun.size());
     }
-    if (hasPositions) termOutput.write(groupFrontierRun.data(), groupFrontierRun.size());
+    if (hasFreqs) termOutput.write(groupFrontierRun.data(), groupFrontierRun.size());
     if (!dfDefault) {
       termOutput.write(dfRun.data(), dfRun.size());
     }
@@ -1975,7 +1957,7 @@ public:
     if (hasPositions && !posOffDefault) {
       termOutput.write(posOffRun.data(), posOffRun.size());
     }
-    if (hasTermImpacts) {
+    if (hasFreqs) {
       termOutput.write(termImpactRun.data(), termImpactRun.size());
     }
     termOutput.write(pulsedRun.data(), pulsedRun.size());
@@ -2062,7 +2044,7 @@ public:
       assert(blockTermOrd >= 0 && blockTermOrd < Postings::TERMS_BLOCK_SIZE);
       termPulsedMask |= 1u << (uint32_t) blockTermOrd;
       docsFileBytes.pulsedTerms++;
-      if (hasFreqs && hasNorms) {
+      if (hasFreqs) {
         // single-doc term: exact one-point frontier from its norm and tf
         termSurface.clear();
         termSurface.raise(normForDoc(docs[0]), (uint32_t) totalTermFreq);
@@ -2104,7 +2086,7 @@ public:
             maxTf = std::max(maxTf, (uint32_t) tf);
           }
         }
-        [[maybe_unused]] uint32_t minNorm = buildImpactFrontier(n);
+        buildImpactFrontier(n, maxTf);
         compressed_output.resize(PackedTail::MAX_BYTES);
         uint32_t tailBytes = PackedTail::encode(docs.data(), hasFreqs ? tfreqs.data() : nullptr,
                                                 n, prevDoc, (uint8_t*) compressed_output.data());
@@ -2121,7 +2103,7 @@ public:
           // and with a single block there is nothing to skip to.
           docOutput.write(compressed_output.data(), compressed_output.size());
         } else {
-          appendL0Block(lastDoc, base, compressed_output.size(), n, tfSum, maxTf, minNorm);
+          appendL0Block(lastDoc, base, compressed_output.size(), n, tfSum, maxTf);
         }
         prevDocBlockLast = lastDoc;
       }
@@ -2149,7 +2131,7 @@ public:
       // for a pulsed term whose only position is inlined.
       termPosOffsets.push_back((uint64_t) (locOfPositionsForTerm - locOfPositionsForTermBlock));
     }
-    if (hasFreqs && hasNorms) {
+    if (hasFreqs) {
       appendImpactFrontier(termImpactRun, termSurface);
     }
     assert(groupEntries.size() == (size_t) PostingsGroupTable::groupCount(docfreq)

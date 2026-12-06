@@ -1415,6 +1415,91 @@ TEST_F(SchemaTest, longTermsRequiresEligibleTypeAndKnownPolicy) {
   EXPECT_NO_THROW(schemaJson(R"({"fields":{"body":{"type":"text","index":"none","long_terms":"reject"}}})"));
 }
 
+TEST_F(SchemaTest, indexOptionsAndNormsMapToPostingFlags) {
+  auto s = schemaJson(R"({"templates":{"_m":{"type":"text","index_options":"docs","norms":false}},
+    "fields":{
+      "body":"text",
+      "docs":{"type":"text","index_options":"docs"},
+      "freqs":{"type":"text","index_options":"freqs","norms":false},
+      "lean":{"type":"text","norms":false},
+      "child":{"parent":"_m","index_options":"positions"}
+    }})");
+  auto flags = [&](std::string_view name) { return s->physical(name)->segmentFlags(); };
+  EXPECT_TRUE(FieldType::hasPositions(flags("body")));
+  EXPECT_TRUE(FieldType::hasNorms(FieldType::TEXT, flags("body")));
+  EXPECT_FALSE(FieldType::hasFreqs(flags("docs")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("docs")));
+  EXPECT_FALSE(FieldType::hasFreqs(flags("log_m")));
+  // norms: false adds nothing at docs, so both fields are physically identical.
+  EXPECT_EQ(flags("docs"), flags("log_m"));
+  EXPECT_TRUE(FieldType::hasFreqs(flags("freqs")));
+  EXPECT_FALSE(FieldType::hasPositions(flags("freqs")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("freqs")));
+  EXPECT_TRUE(FieldType::hasPositions(flags("lean")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("lean")));
+  EXPECT_TRUE(FieldType::hasPositions(flags("child")));
+  EXPECT_FALSE(FieldType::hasNorms(FieldType::TEXT, flags("child")));
+  EXPECT_EQ("\"docs\"", s->signatures().at("docs").properties.at("index_options"));
+  EXPECT_EQ("false", s->signatures().at("lean").properties.at("norms"));
+  EXPECT_NE(schemaJson(R"({"fields":{"body":"text"}})")->signatures().at("body").properties,
+            schemaJson(R"({"fields":{"body":{"type":"text","norms":false}}})")->signatures().at("body").properties);
+
+  auto json = authoredJson(*s);
+  EXPECT_NE(std::string::npos, json.find("\"index_options\":\"docs\""));
+  EXPECT_NE(std::string::npos, json.find("\"norms\":false"));
+  EXPECT_EQ(s->sourceDef_, schemaJson(json)->sourceDef_);
+}
+
+TEST_F(SchemaTest, indexOptionsAndNormsAreTextOnly) {
+  for (auto property : {R"("index_options":"docs")", R"("norms":false)", R"("stored_phrases":false)"}) {
+    for (auto type : {"string", "int", "date", "vector", "geo_point"}) {
+      auto json = std::format(R"({{"fields":{{"bad":{{"type":"{}",{}}}}}}})", type, property);
+      SCOPED_TRACE(json);
+      EXPECT_THROW(schemaJson(json), SchemaError);
+    }
+  }
+  EXPECT_THROW(schemaJson(R"({"fields":{"bad":{"type":"text","index_options":"docs","norms":true}}})"),
+               SchemaError);
+  EXPECT_THROW(schemaJson(R"({"fields":{"bad":{"type":"text","index_options":"offsets"}}})"),
+               std::runtime_error);
+  SchemaBuilder b;
+  b.field("bad").type = FieldClass::TEXT;
+  b.field("bad").index_options = (api::FieldDef::IndexOptions) 7;
+  EXPECT_THROW(b.build(), SchemaError);
+}
+
+TEST_F(SchemaTest, storedPhrasesInheritAndAffectOnlyTheSchemaSignature) {
+  const auto enabled = R"({"templates":{"_text":{"type":"text","index_options":"freqs","stored_phrases":true}},
+    "fields":{"msg":{"parent":"_text"},"off":{"parent":"_text","stored_phrases":false},"default":"text",
+              "raw":{"type":"string","stored":true,"variants":{"text":{"parent":"_text"}}}}})";
+  auto schema = schemaJson(enabled);
+  auto properties = schema->signatures();
+  EXPECT_EQ("true", properties.at("msg").properties.at("stored_phrases"));
+  EXPECT_EQ("true", properties.at("raw__text").properties.at("stored_phrases"));
+  EXPECT_EQ("false", properties.at("off").properties.at("stored_phrases"));
+  EXPECT_EQ("false", properties.at("default").properties.at("stored_phrases"));
+  auto changed = schemaJson(R"({"fields":{"msg":{"type":"text","index_options":"freqs"}}})", schema.get());
+  EXPECT_EQ(schema->physical("msg")->segmentFlags(), changed->physical("msg")->segmentFlags());
+  EXPECT_NE(properties.at("msg").properties, changed->signatures().at("msg").properties);
+  EXPECT_EQ(schema->sourceDef_, schemaJson(authoredJson(*schema))->sourceDef_);
+}
+
+TEST_F(SchemaTest, storedPhrasesRequireTheLogicalStoredSource) {
+  for (auto json : {
+      R"({"fields":{"msg":{"type":"text","stored":false,"stored_phrases":true}}})",
+      R"({"fields":{"raw":{"type":"string","variants":{"text":{"type":"text","stored_phrases":true}}}}})",
+  }) {
+    EXPECT_THROW(schemaJson(json), SchemaError) << json;
+  }
+  CollectionHelper target("stored_phrases_schema");
+  SchemaBuilder schema;
+  auto& field = schema.field("msg");
+  field.type = api::FieldDef::FieldClass::TEXT;
+  field.stored = false;
+  field.stored_phrases = true;
+  EXPECT_THROW(schema.set(target.collection()), SchemaError);
+}
+
 TEST_F(SchemaTest, indexSortValidationRoundTripAndSetSemantics) {
   auto s = schemaJson(R"({"templates":{"_i":"int","_nested":"nested"},"fields":{"ts":"date","name":"string","price":"float",
     "body":"text","loc":"geo_point","vec":{"type":"vector","dims":2},"raw":{"type":"string","index":"none"}},

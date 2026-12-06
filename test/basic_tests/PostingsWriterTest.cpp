@@ -415,7 +415,7 @@ TEST_F(PostingsTest, levelLadder) {
         writer.endTerm(tref);
       }
       finfo.setPostings(writer.endField());
-      test::writeFieldPresence(postingsWriter, finfo, std::views::iota(0, nBlockDocs));
+      test::writeTextFieldPresence(postingsWriter, finfo, std::views::iota(0, nBlockDocs));
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();

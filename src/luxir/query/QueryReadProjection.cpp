@@ -19,9 +19,10 @@ void TermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int
   reads.term(planning, field, term, TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
 }
 
-void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float) const {
+void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const {
   uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
   for (auto term : getTerms()) reads.term(planning, getField(), term, products);
+  if (storedSource) reads.child(storedSource->conjunction, planning, flags, multiplier);
 }
 
 void BoostQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
@@ -60,8 +61,8 @@ void ToParentQuery::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t 
 void CombinedFieldQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                       float) const {
   if (flags & NEED_SCORES) {
-    // A hit in any field wants all the lengths. This conservative field
-    // union may over-fetch if every triggering term is absent.
+    // A hit in one field needs lengths from all fields. A field-only
+    // request includes sparse presence even when the field omits norms.
     for (auto field : fields) reads.field(planning, field, FIELD_NORMS);
   }
   for (const auto& term : terms) reads.term(planning, fields[term.field], term.text, TERM_STATS | TERM_DOCS);

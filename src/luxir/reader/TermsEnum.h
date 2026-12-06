@@ -523,7 +523,7 @@ public:
   }
 
   bool hasTermImpacts() const {
-    return FieldType::hasFreqs(flags) && FieldType::hasPositions(flags);
+    return FieldType::hasFreqs(flags);
   }
 
   EncodedImpactFrontier currentTermImpactFrontierSpan() {
@@ -694,7 +694,7 @@ protected:
     const char* p = metadataRuns;
     docsSizeRunLen = readMetadataRunLen(p, end);
     packedBlocksRunLen = readMetadataRunLen(p, end);
-    groupFrontierRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
+    groupFrontierRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
     dfRunLen = readMetadataRunLen(p, end);
     ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
     posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;

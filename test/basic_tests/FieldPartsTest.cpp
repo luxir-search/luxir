@@ -76,7 +76,7 @@ void checkCorruptRecord(const EncodedFieldRecord& record, std::vector<uint64_t> 
     EXPECT_THROW(FieldRecordCodec::fieldHeader(corrupt, NUM_DOCS), std::runtime_error) << (int)level;
   }
   ASSERT_EQ(FieldType::NUM_TOKENS_EXACT, record.field.header.flags & FieldType::NUM_TOKENS_EXACT);
-  for (auto bit : {FieldType::NUM_TOKENS_APPROX, 1 << 10, FieldType::ABSTRACT, FieldType::DERIVED}) {
+  for (auto bit : {FieldType::NUM_TOKENS_APPROX, 1 << 11, FieldType::ABSTRACT, FieldType::DERIVED}) {
     corrupt = record.bytes;
     std::array<char, MAX_VLONG_SIZE> encoded;
     auto* end = writeVLong(encoded.data(), flagsValue | bit);
@@ -245,6 +245,34 @@ TEST(FieldRecordCodecTest, zeroDocFieldWithPartsIsWriterMisuse) {
   field.setNorms({seg_location(0, IndexFormat::HEADER.size()), field_parts::NormsMode::FLAT});
   writeUnversionedRuns(writer);
   EXPECT_THROW(writer.finish(), std::logic_error);
+}
+
+TEST(FieldRecordCodecTest, textNormsPartMustMatchFlags) {
+  MemPool pool;
+  const auto offset = IndexFormat::HEADER.size();
+  const std::array<uint64_t, 1> files{offset + 1};
+  for (bool hasNorms : {false, true}) {
+    SCOPED_TRACE(hasNorms);
+    IndexFieldInfo field;
+    field.header = {.name = PackedTerm(pool, "text"), .type = FieldType::TEXT,
+                    .flags = FieldType::INDEX_DOCS_FREQS | FieldType::NUM_TOKENS_EXACT,
+                    .parts = {}, .docsWithField = 1, .indexedTotals = {}, .bounds = {}};
+    if (hasNorms) field.setNorms({seg_location(0, offset), field_parts::NormsMode::FLAT});
+    else field.header.flags |= FieldType::OMIT_NORMS;
+    EncodedFieldRecord valid(field, 1);
+    valid.check(1, files);
+
+    field.header.flags ^= FieldType::OMIT_NORMS;
+    EXPECT_THROW(EncodedFieldRecord(field, 1), std::logic_error);
+    // Both flag values have a two-byte encoding. Flip OMIT_NORMS in the
+    // second byte to keep the valid record's parts and their bytes intact.
+    InputStream input(valid.bytes.data(), valid.bytes.data() + valid.bytes.size());
+    input.checkedPackedTerm();
+    input.checkedVint();  // Type.
+    valid.bytes[(size_t)input.offset() + 1] ^= (char)(FieldType::OMIT_NORMS >> 7);
+    EXPECT_THROW(FieldRecordCodec::fieldHeader(valid.bytes, 1), SegmentCorruptError);
+    EXPECT_THROW(FieldRecordCodec::decode(valid.bytes, 1, files, 0), SegmentCorruptError);
+  }
 }
 
 TEST(FieldRecordCodecTest, intervalValuesRequireBounds) {
@@ -544,7 +572,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   ASSERT_TRUE(norms);
   termsField.setNorms(*norms);
 
-  auto& plain = addField("no_positions", FieldType::TEXT, FieldType::INDEX_DOCS_FREQS);
+  auto& plain = addField("no_positions", FieldType::TEXT, FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS);
   TextWriter noPositions(writer);
   noPositions.startField(ROOT, plain);
   noPositions.startTerm(term);

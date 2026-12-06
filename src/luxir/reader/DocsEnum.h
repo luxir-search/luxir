@@ -44,7 +44,6 @@ protected:
   InputStream docIS;
   bool hasFreqs;
   bool hasPositions;
-  bool hasNorms;
   int32_t docfreq;
   int64_t ttf;
   int64_t docsSize;
@@ -273,7 +272,7 @@ protected:
 
   explicit DocsEnumMeta(const TermsEnum::PostingsState& state)
       : docIS(state.docIS), hasFreqs(state.hasFreqs),
-        hasPositions(state.hasPositions), hasNorms(state.hasPositions),
+        hasPositions(state.hasPositions),
         docfreq(state.docFreq), ttf(state.totalTermFreq),
         docsSize((int64_t) ((uint64_t) state.docsEnd - (uint64_t) state.docsStart)),
         startOfDocs(state.docsStart),
@@ -300,8 +299,8 @@ protected:
     if (entriesOffset <= startOfDocs) {
       throw SegmentCorruptError("postings group table outside term range");
     }
-    uint32_t frontierBytes = hasPositions
-        ? (uint32_t) PostingsGroupTable::read<4>(docIS.ptr(endOfDocs - 4))
+    uint32_t frontierBytes = hasFreqs
+        ? PostingsGroupTable::frontierEnd(docIS.ptr(endOfDocs))
         : 0;
     if (frontierBytes >= (uint64_t) (entriesOffset - startOfDocs)) {
       throw SegmentCorruptError("postings group frontiers outside term range");
@@ -409,9 +408,8 @@ protected:
     return PackedTail::lastDoc(p, PackedTail::readHeader(p), (uint32_t) docfreq, UINT32_MAX);
   }
 
-  // (maxTf, minNorm) corner of a headerless term's synthesized block.  With
-  // a term frontier it is the frontier's corner; a freqs-only field bounds
-  // maxTf by ttf - (docFreq - 1), since every other doc has tf >= 1.
+  // A headerless block uses the term frontier's (maxTf, minNorm) corner.
+  // DOCS-only fields have no frontier and use (1, 0).
   void headerlessImpactCorner(int32_t& maxTf, int32_t& minNorm) const {
     assert(headerless());
     maxTf = 1;
@@ -425,8 +423,6 @@ protected:
         }
         maxTf = tf;
       });
-    } else if (hasFreqs) {
-      maxTf = (int32_t) std::min<int64_t>(INT32_MAX, ttf - docfreq + 1);
     }
   }
 
@@ -543,13 +539,11 @@ public:
     if (group < 0 || group >= docGroupCount()) {
       throw SegmentCorruptError("postings impact group outside table");
     }
-    const char* entry = groupEntry(group);
-    if (hasPositions) {
-      uint64_t first = group == 0 ? 0 : PostingsGroupTable::read<4>(entry - 4);
-      uint64_t last = PostingsGroupTable::read<4>(entry + 15);
+    if (hasFreqs) {
+      const char* entry = groupEntry(group);
+      uint64_t first = group == 0 ? 0 : PostingsGroupTable::frontierEnd(entry);
+      uint64_t last = PostingsGroupTable::frontierEnd(entry + groupEntryBytes());
       decodeGroupFrontier(first, last, bounds);
-    } else if (hasFreqs) {
-      bounds.spanMaxTf = (int32_t) PostingsGroupTable::read<4>(entry + 9);
     }
     return bounds;
   }
@@ -606,7 +600,7 @@ public:
 
   // Read stored impact data without decoding postings bodies.  DOCS-only fields
   // do not store impact fields, so their per-block maxTf and group span impacts are
-  // synthesized as 1; fields without norms synthesize minNorm/spanMinNorm as 0.
+  // synthesized as 1. Fields without norms store 0 as the frontier norm.
   void readBlockMaxTf(std::vector<int32_t>& blockMaxTf,
                       std::vector<int32_t>* groupSpanImpacts = nullptr,
                       std::vector<int32_t>* blockLastDocs = nullptr,
@@ -710,7 +704,7 @@ public:
         if (impactFrontiers != nullptr) {
           impactFrontiers->offsets.push_back((int32_t) impactFrontiers->tfs.size());
         }
-        if (hasFreqs && hasNorms) {
+        if (hasFreqs) {
           uint32_t frontierCount = InputStream::readVint(p, headerEnd);
           assert(frontierCount > 0);
           int32_t tf = 0;
@@ -730,10 +724,6 @@ public:
               impactFrontiers->tfs.push_back(tf);
             }
           }
-        } else if (hasFreqs) {
-          maxTf = (int32_t) InputStream::readVint(p, headerEnd);
-        } else if (hasNorms) {
-          minNorm = (int32_t) InputStream::readVint(p, headerEnd);
         }
         assert(p == headerEnd);
         blockMaxTf.push_back(maxTf);
@@ -867,7 +857,7 @@ public:
       int32_t minNorm = 0;
       int32_t frontierStored = 0;
       bool frontierSpilled = false;
-      if (hasFreqs && hasNorms) {
+      if (hasFreqs) {
         uint32_t frontierCount = InputStream::readVint(p, headerEnd);
         frontierSpilled =
             frontierCount > (uint32_t) GroupBlockImpactScratch::FRONTIER_CAP;
@@ -891,10 +881,6 @@ public:
             frontierStored++;
           }
         }
-      } else if (hasFreqs) {
-        maxTf = (int32_t) InputStream::readVint(p, headerEnd);
-      } else if (hasNorms) {
-        minNorm = (int32_t) InputStream::readVint(p, headerEnd);
       }
       assert(p == headerEnd);
       visitor(i, (int32_t) blockLastDocValue, maxTf, minNorm,

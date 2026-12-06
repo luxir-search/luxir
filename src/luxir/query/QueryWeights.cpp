@@ -352,6 +352,7 @@ Query::Weight* RescoreQuery::createWeight(
       context, *this, flags, multiplier);
 }
 
+
 FilteredTermsEnum* TermInSetQuery::createFilteredEnum(MemPool& pool,
                                                       TermsEnum& te) {
   return pool.make<ExplicitTermsEnum>(te, terms);

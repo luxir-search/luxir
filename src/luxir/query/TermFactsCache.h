@@ -114,6 +114,10 @@ struct CachedFieldInfo {
 
   explicit CachedFieldInfo(MemPool& pool, size_t initialMapSize=4) : termInfos(initialMapSize, pool.getAllocator()) {}
 
+  static bool normFree(const DecodedFieldRecord& info) {
+    return info.type == FieldType::TEXT && info.norms() == nullptr;
+  }
+
   ColdState& coldState(MemPool& pool) {
     if (!cold) cold = pool.make<ColdState>();
     return *cold;

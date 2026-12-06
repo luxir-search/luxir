@@ -237,10 +237,22 @@ Each field record encodes the schema flags as an unsigned vint, excluding
 `ABSTRACT` and `DERIVED`. Bits 0-2 encode the cumulative postings level
 (0, 1, 3 or 7). Bits 3-7 are `COLUMN_STORED`, `MULTI_VALUED`, `STORED`,
 `INDEX_RANGE` and `MULTI_ARRAY`. Bits 8 and 9 are `NUM_TOKENS_APPROX` and
-`NUM_TOKENS_EXACT`. Intervals set the multi-valued and array bits for their
+`NUM_TOKENS_EXACT`. Bit 10 is `OMIT_NORMS`. A text field with frequencies
+and this bit clear requires a norms part. All other fields omit that part.
+Intervals set the multi-valued and array bits for their
 physical endpoint pairs. The state byte carries the segment-specific
 `MAY_HAVE_FITTED` flag and records the presence of bounds and an explicit
 column value count. The field type determines the bounds kind.
+
+Every field with frequencies stores impact frontiers in block headers,
+at each group, and in the term dictionary. A field without norms uses norm 0,
+so each frontier is a single point with the span's maximum term frequency.
+Headerless tails and pulsed terms have only the term frontier. A group table
+entry is 9 bytes for the last doc and body offset, plus 6 bytes of cumulative
+term frequency when positions are indexed, plus 4 bytes for the packed frontier
+end offset when frequencies are indexed. The dictionary stores the total
+group-frontier byte count for ranged reads of the group metadata. DOCS fields
+have implicit frequency 1 and no impact data.
 
 The first step-4 work is a prototype of range reads against MinIO or S3. It
 should show that eviction stays bounded with more data than the cache holds
@@ -343,7 +355,8 @@ errors. Weight construction checks the fields that execution uses.
 
 | Query | Proof of absence |
 | --- | --- |
-| term, term set, phrase, combined fields | a term is absent if its field has no record or no indexed terms, or its dictionary bounds exclude the term. One absent term excludes a phrase. Every alternative must be absent for a term set or combined-field query. |
+| term, term set, combined fields | a term is absent if its field has no record or no indexed terms, or its dictionary bounds exclude the term. Every alternative must be absent for a term set or combined-field query. |
+| phrase | an absent term, or a segment without positions where verification is disabled or the stored resource is absent. The field's absence within a stored resource is found on open. |
 | prefix, term range | no record, no indexed terms, or dictionary bounds disjoint from the prefix or range |
 | fuzzy and other expansions | no record or no indexed terms |
 | numeric range or value set | no record or no admitted value inside the scalar bounds |
