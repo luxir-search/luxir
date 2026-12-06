@@ -595,6 +595,8 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   if (shape.preferredBytes && shape.preferredBytes < readBytes) readBytes = shape.preferredBytes;
   if (shape.maxBytes && shape.maxBytes < readBytes) readBytes = shape.maxBytes;
   file->readChunks = (uint32_t)std::max<uint64_t>(1, readBytes >> shift);
+  uint64_t gapBytes = opts.mergeGapBytes ? opts.mergeGapBytes : shape.gapBytes;
+  file->gapChunks = (uint32_t)std::min<uint64_t>(file->readChunks, gapBytes >> shift);
   // A preference may be rounded up to a chunk. The source's maximum may not: a chunk is then read
   // with several ops and published when the last has completed.
   if (shape.maxBytes && shape.maxBytes < opts.chunkBytes) file->maxOpBytes = shape.maxBytes;

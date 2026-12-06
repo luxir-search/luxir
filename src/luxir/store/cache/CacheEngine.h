@@ -146,6 +146,7 @@ public:
   Engine* engine = nullptr;    // For a reissue from the retry timer, which only has the fetch.
   uint32_t concurrency = 1;
   uint32_t readChunks = 1;     // Chunks one fetch may span.
+  uint32_t gapChunks = 0;      // Missing chunks a fetch reads through to reach the next run.
   uint64_t maxOpBytes = 0;     // The source's limit for one op when it is under a chunk; else zero.
   uint64_t mapBytes = 0;
   void* meta = nullptr;        // One allocation behind states, ages, summary and blockPopulated.

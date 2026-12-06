@@ -23,6 +23,7 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   options.reclaimReserveBytes = std::min(options.reclaimReserveBytes, bytes / 16);
   options.maxReadBytes = tuning.maxReadBytes;
   options.mergeAmplification = tuning.mergeAmplification;
+  options.mergeGapBytes = tuning.mergeGapBytes;
   options.transientBudget = tuning.transientBudget;
   storage = std::make_shared<CacheStorage>(options, std::move(account));
   if (auto* fs = delegate->find<FSDirFactory>()) fs->setReadThreads(tuning.ioThreads);
@@ -40,6 +41,7 @@ std::string CacheDirFactory::describe() const {
   return "cache[bytes=" + std::to_string(capacity) + ",request-pin-bytes=" + std::to_string(pinLimit)
       + ",headroom=" + (headroom ? "true" : "false") + ",headroom-reserve-bytes=" + std::to_string(reserve)
       + ",max-read-bytes=" + std::to_string(tuning.maxReadBytes) + ",merge-amplification=" + amplification
+      + ",merge-gap-bytes=" + std::to_string(tuning.mergeGapBytes)
       + ",transient-budget-ms=" + std::to_string(tuning.transientBudget.count())
       + ",io-threads=" + std::to_string(tuning.ioThreads) + "](" + delegate->describe() + ")";
 }

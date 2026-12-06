@@ -608,7 +608,13 @@ A source implements:
   and file version). A replacement under the same name needs a new identity;
   wrappers preserve the original identity and size.
 - `shape()`: preferred bytes (zero means no preference), maximum bytes (zero
-  means no limit), and concurrency of at least one. Bound work across files too.
+  means no limit), concurrency of at least one, and `gapBytes`. Bound work
+  across files too. `gapBytes` (default zero) is the widest run of unasked
+  bytes the source would rather read through than pay a second request for,
+  roughly its per-request latency times its throughput. A remote source such
+  as an object store sets it: at 25 ms and 40 MB/s, about 1 MiB. The cache then
+  merges missing runs of one round across such gaps, within the maximum read
+  size, so a scattered set of asks costs one request instead of one each.
 - `read(span<ReadOp>, ReadDone) noexcept`: each operation names an offset,
   length and destination. Fill the entire destination or report an error.
   Complete every supplied operation exactly once, including invalid ranges,
