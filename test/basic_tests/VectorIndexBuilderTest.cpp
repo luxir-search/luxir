@@ -1992,3 +1992,21 @@ TEST_F(VectorIndexBuilderTest, overlayGenerationSurvivesPublishedDropAndRestart)
   EXPECT_EQ(1u, onlyVectorOverlay(info).gen);
   EXPECT_NE(oldName, onlyVectorOverlay(info).files.front().name);
 }
+
+TEST_F(VectorIndexBuilderTest, defaultPolicyBuildsRaBitQOverlaysFromTrainingFloor) {
+  CollectionHelper h("main");
+  enableL2OnVecSuffix(h.collection(), rabitqAnn(), 4);
+  std::mt19937 rng(11);
+  std::normal_distribution<float> gauss;
+  // Committed one segment at a time: below the RaBitQ floor, then above it.
+  for (int n : {(int)VectorIndexBuilder::ivfRaBitQMinTrainingVectors - 1,
+                (int)VectorIndexBuilder::ivfRaBitQMinTrainingVectors}) {
+    for (int i = 0; i < n; i++) h.index(flatdoc("id", std::to_string(n) + "_" + std::to_string(i),
+        "embedding_v", std::vector<float>{gauss(rng), gauss(rng), gauss(rng), gauss(rng)}));
+    h.commit({"*"});
+  }
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(reader->segments().size(), 2u);
+  EXPECT_EQ(reader->segments()[0].getAuxReader("vec.embedding_v"), nullptr);
+  EXPECT_NE(reader->segments()[1].getAuxReader("vec.embedding_v"), nullptr);
+}

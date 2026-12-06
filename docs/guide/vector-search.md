@@ -811,12 +811,15 @@ carry it forward and delete-only commits keep it (deleted documents are
 filtered out at query time).
 
 Whether a segment gets an overlay is size based. An overlay is built only
-when the segment has enough vectors (8192 for RaBitQ, about 10,000 for PQ,
-which must train its codebooks) and enough scan cost to justify it; smaller
-segments stay on the exact column scan, which is faster than an index at that
-size and exact. A single query routinely uses
-the index for large segments and exact scan for small ones, with the same
-results contract either way. A merged segment gets fresh
+when the segment has enough vectors to train it (1024 for RaBitQ, about
+10,000 for PQ, which must train its codebooks); smaller segments stay on the
+exact column scan. A field with fewer than 8192 live vectors in total is
+always scanned exactly, so small collections keep exact results. In a larger
+collection the planner chooses per segment, and a single query routinely
+uses the index for some segments and exact scan for others, with the same
+results contract either way. At default effort a segment under 8192 vectors
+probes a minimum number of its lists, because its few coarse lists would
+otherwise lose recall. A merged segment gets fresh
 overlays for the fields being built, when it passes the same
 thresholds. If a merge-time build fails, the merged segment is published
 without the overlay and that field is served by exact scan until a later

@@ -146,6 +146,7 @@ public:
 
 class KnnQueryTest : public LuxirTest {
 protected:
+  SmallIvfQueryGuard smallIvf;
   struct TopDocsFilterFoldGuard {
     bool saved;
 
@@ -6054,4 +6055,48 @@ TEST_F(KnnQueryTest, candidateCapStillAdmitsLaterExactHits) {
   EXPECT_EQ((std::vector<std::string>{"flat"}), resultIds(*req));
   ASSERT_EQ(1u, resultScores(*req).size());
   EXPECT_FLOAT_EQ(1 + 1.0f / 101, resultScores(*req)[0]);
+}
+
+TEST_F(KnnQueryTest, smallFieldsScanExactlyAndSmallSegmentsProbeMinimumLists) {
+  IvfTestGuard ivf;
+  SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::tuning.routing,
+                             KnnQuery::tuning.segmentMinListMaxVectors);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(), 4);
+  std::mt19937 rng(5);
+  std::normal_distribution<float> gauss;
+  for (int n : {2000, 200}) {
+    for (int i = 0; i < n; i++) h.index(flatdoc("id", std::to_string(n) + "_" + std::to_string(i),
+        "embedding_v", std::vector<float>{gauss(rng), gauss(rng), gauss(rng), gauss(rng)}));
+    h.commit({"*"});
+  }
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(reader->segments().size(), 2u);
+  ASSERT_EQ(reader->segments()[1].maxDoc(), 200);
+  auto run = [&]() {
+    auto stats = std::make_unique<KnnQuery::Stats>();
+    KnnQuery::statsForTests = stats.get();
+    auto req = localReq(h.getSearchEngine());
+    configKnn(req->collection("main").topDocs("q"), "embedding_v", {0, 0, 0, 0}, 5, 0, 0);
+    req->execute();
+    EXPECT_OK(req);
+    KnnQuery::statsForTests = nullptr;
+    return stats;
+  };
+
+  // Both segments have overlays, but the field is under exactBelowVectors.
+  KnnQuery::tuning.routing = KnnQuery::Routing::AUTO;
+  KnnQuery::tuning.exactBelowVectors = 8192;
+  auto small = run();
+  EXPECT_EQ(small->plannedExact.load(), 2);
+  EXPECT_EQ(small->plannedIvf.load(), 0);
+
+  // On IVF the small segment probes ceil(2 * sqrt(14)) = 8 of its 14 lists
+  // (dimFactor 1 at 4 dims); the shared budget alone gives it fewer.
+  KnnQuery::tuning.routing = KnnQuery::Routing::FORCE_IVF;
+  KnnQuery::tuning.segmentMinListMaxVectors = 1000;
+  KnnQuery::tuning.segmentMinListScale = 2;
+  EXPECT_EQ(run()->segmentWork[1].listSetups, 8);
+  KnnQuery::tuning.segmentMinListScale = 0;
+  EXPECT_LT(run()->segmentWork[1].listSetups, 8);
 }
