@@ -16,6 +16,11 @@
 #include <random>
 #include <vector>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include "luxir/index/IntColWriter.h"
 #include "luxir/search/ops/DomainIter.h"
 
@@ -426,7 +431,7 @@ TEST_F(IntColTest, DenseNumericPointBlocks) {
   IntColWriter writer(out, true);
   SplitMix64 rng(17);
   std::vector<int64_t> values;
-  for (int i = 0; i < 4 * blockSize + 7; ++i) {
+  for (int i = 0; i < 5 * blockSize + 103; ++i) {
     int64_t value = 0;
     switch (i / blockSize) {
       case 0: value = i == 0 ? INT64_MIN : (i == 1 ? INT64_MAX : (int64_t)rng()); break;
@@ -434,6 +439,7 @@ TEST_F(IntColTest, DenseNumericPointBlocks) {
       case 2: value = (int64_t)(rng() & ((1ULL << 54) - 1)); break;
       case 3: value = i * 300 + i % 3 * 3; break;
       case 4: value = i * 300; break;
+      case 5: value = (int64_t)(rng() & 7); break;
     }
     writer.addInt64(value);
     values.push_back(value);
@@ -455,15 +461,26 @@ TEST_F(IntColTest, DenseNumericPointBlocks) {
   EXPECT_TRUE(full.blockInfo(3).linearFit());
   EXPECT_EQ(0, full.blockInfo(4).bits());
   EXPECT_NE(0, full.blockInfo(4).scaledSlope);
-  for (int b = 0; b < 5; ++b) {
+  EXPECT_EQ(3, full.blockInfo(5).bits());
+  for (int b = 0; b < 6; ++b) {
+    SCOPED_TRACE(b);
     auto count = (uint32_t)full.valuesInBlock(b);
     NumericPointBlock points(full.blockInfo(b), count, bytes.size(), {});
-    auto last = points.window(count - 3, count);
-    points.decode(bytes.subspan(points.payloadOffset() + last.offset, last.bytes), last, [&](auto valueAt) {
-      for (uint32_t rank = count - 3; rank < count; ++rank) {
-        EXPECT_EQ(values[b * blockSize + rank], valueAt(rank));
+    for (auto [from, to] : {std::pair(0u, count), std::pair(1u, 101u), std::pair(count - 99, count)}) {
+      auto window = points.window(from, to);
+      points.decode(bytes.subspan(points.payloadOffset() + window.offset, window.bytes), window, [&](auto valueAt) {
+        for (uint32_t rank = from; rank < to; ++rank) {
+          EXPECT_EQ(values[b * blockSize + rank], valueAt(rank));
+        }
+      });
+    }
+    for (uint32_t end = 1; end < 16; ++end) {
+      for (uint32_t next = end - 1; next < end + 9; ++next) {
+        auto left = points.window(0, end);
+        auto right = points.window(next, next + 1);
+        EXPECT_EQ(right.offset <= left.offset + left.bytes, points.touches(end, next));
       }
-    });
+    }
   }
   for (int damage = 0; damage < 3; ++damage) {
     auto info = full.blockInfo(0);
@@ -472,6 +489,44 @@ TEST_F(IntColTest, DenseNumericPointBlocks) {
     if (damage == 2) info.gcd = 0;
     EXPECT_THROW(NumericPointBlock(info, blockSize, bytes.size(), {}), SegmentCorruptError);
   }
+}
+
+TEST_F(IntColTest, NumericPointWindowGuard) {
+#if defined(__unix__) || defined(__APPLE__)
+  auto page = (size_t)sysconf(_SC_PAGESIZE);
+  void* mapping = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  auto unmap = scope_guard([&] { munmap(mapping, 2 * page); });
+  auto* guard = (char*)mapping + page;
+  ASSERT_EQ(0, mprotect(guard, page, PROT_NONE));
+
+  constexpr uint32_t count = 301;
+  for (uint8_t bits : {(uint8_t)3, (uint8_t)55}) {
+    std::vector<char> payload;
+    LinearPack::Writer pack(payload, bits);
+    SplitMix64 rng(42);
+    std::array<uint64_t, count> expected;
+    for (auto& value : expected) {
+      value = rng() & LinearPack::mask64(bits);
+      pack.append(value);
+    }
+    pack.finish();
+    NumBlockInfo info;
+    info.setPayload(0, bits);
+    NumericPointBlock block(info, count, payload.size(), {});
+    for (auto [first, end] : {std::pair(1u, 101u), std::pair(count - 99, count)}) {
+      auto window = block.window(first, end);
+      ASSERT_LE(window.bytes + kReadViewSlack, page);
+      auto* data = guard - kReadViewSlack - window.bytes;
+      std::memcpy(data, payload.data() + window.offset, window.bytes);
+      block.decode(ReadView(data, window.bytes), window, [&](auto valueAt) {
+        for (uint32_t rank = first; rank < end; ++rank) EXPECT_EQ(expected[rank], (uint64_t)valueAt(rank));
+      });
+    }
+  }
+#else
+  GTEST_SKIP() << "guard-page allocation requires mmap";
+#endif
 }
 
 TEST_F(IntColTest, linearPackFormatCorners) {

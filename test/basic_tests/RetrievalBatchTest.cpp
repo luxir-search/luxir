@@ -4209,8 +4209,9 @@ TEST_P(RetrievalBatchTest, DenseNumericPackedWindowsAndResidentDamage) {
     StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
     auto index = std::make_shared<IndexReader>(directory, snapshot);
     auto& postings = index->segments().front().postingsReader();
-    std::array hits = {segdoc(0, 0), segdoc(0, 0), segdoc(0, 1), segdoc(0, 4), segdoc(0, 16)};
-    std::array<RowIndex, hits.size()> order{0, 1, 2, 3, 4};
+    std::array hits = {segdoc(0, 16), segdoc(0, 1), segdoc(0, 1), segdoc(0, 2), segdoc(0, 4),
+                       segdoc(0, 5), segdoc(0, 6), segdoc(0, 7), segdoc(0, 8), segdoc(0, 9)};
+    std::array<RowIndex, hits.size()> order{1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
     using Span = std::pair<uint64_t, uint64_t>;
     std::vector<Span> demanded;
     counts->observeRounds([&](auto reads) {
@@ -4223,15 +4224,15 @@ TEST_P(RetrievalBatchTest, DenseNumericPackedWindowsAndResidentDamage) {
       req->reader = index;
       req->setReadPinLimit(16 * CHUNK);
       RetrievalBatch batch(*req);
-      std::vector<int64_t> output;
+      std::vector<int64_t> output(hits.size(), -1);
       auto submitted = counts->readCounts().rounds;
       batch.deferNumeric(postings, *postings.fieldInfo(name), order, hits,
-          batch.numericOutput([&](uint32_t, int64_t value) { output.push_back(value); }));
+          batch.numericOutput([&](uint32_t row, int64_t value) { output[row] = value; }));
       batch.resolve();
       if (name == "packed_i") {
         auto offset = packed.numberColumn()->blocks().location.offset() + info.payloadOffset();
-        EXPECT_EQ((std::vector<Span>{{offset, 2}, {offset + 4, 1}}), demanded);
-        EXPECT_EQ((std::vector<int64_t>{0, 0, 1, 0, 0}), output);
+        EXPECT_EQ((std::vector<Span>{{offset, 3}, {offset + 4, 1}}), demanded);
+        for (size_t i = 0; i < hits.size(); ++i) EXPECT_EQ(hits[i].docId() % 4, output[i]);
         EXPECT_EQ(2u, counts->readCounts().rounds - submitted);
       } else {
         EXPECT_TRUE(demanded.empty());

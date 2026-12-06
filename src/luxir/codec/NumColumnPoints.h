@@ -27,6 +27,14 @@ public:
 
   uint64_t payloadOffset() const { return info.payloadOffset(); }
 
+  // The exclusive end and next sorted rank belong to the same validated block.
+  bool touches(uint32_t end, uint32_t next) const {
+    assert(end <= count && next < count);
+    if (next <= end) return true;
+    auto bits = info.bits();
+    return info.forPacked() && (next * bits >> 3) <= LinearPack::packedByteSize(end, bits);
+  }
+
   LinearPack::Window window(uint32_t first, uint32_t end) const {
     assert(first < end && end <= count);
     if (info.forPacked()) return LinearPack::window(count, first, end, info.bits());

@@ -131,15 +131,14 @@ struct RetrievalBatch::NumericRun {
       };
       for (size_t at = first; at < end;) {
         uint32_t from = rank(at) - base;
-        auto window = locator.window(from, from + 1);
+        uint32_t to = from + 1;
         size_t next = at + 1;
         for (; next < end; ++next) {
           uint32_t target = rank(next) - base;
-          if (target < window.end) continue; // A repeated rank uses the same value.
-          auto scalar = locator.window(target, target + 1);
-          if (scalar.offset > window.offset + window.bytes) break;
-          window = locator.window(from, target + 1);
+          if (!locator.touches(to, target)) break;
+          to = target + 1;
         }
+        auto window = locator.window(from, to);
         if (!visit(Values{*this, locator, window, at, next, range(window)}, part)) {
           unfilled = at;
           return false;
