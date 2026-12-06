@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/CombinedFieldQuery.h"
-#include "luxir/query/StoredPhraseQuery.h"
+#include "luxir/query/PhraseQuery.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/PosEnum.h"
 #include "luxir/util/Signal.h"
@@ -123,8 +123,9 @@ TEST_F(IndexOptionsTest, docsWithoutNormsScoresMatchesAlike) {
 }
 
 TEST_F(IndexOptionsTest, positionlessPhrasesVerifyAgainstStoredSource) {
-  put(R"({"fields":{"msg":{"type":"text","index_options":"docs","norms":false},
-                    "lines":{"type":"text","index_options":"freqs","multi":true},
+  put(R"({"stored_resources":{"_stored_":{"max_docs_per_chunk":1}},
+          "fields":{"msg":{"type":"text","index_options":"docs","norms":false,"stored_phrases":true},
+                    "lines":{"type":"text","index_options":"freqs","multi":true,"stored_phrases":true},
                     "kind":"string"}})");
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "msg", "disk full on host", "kind", "rare"),
                                flatdoc("id", "b", "msg", "full disk on host", "kind", "common"),
@@ -142,15 +143,24 @@ TEST_F(IndexOptionsTest, positionlessPhrasesVerifyAgainstStoredSource) {
   EXPECT_EQ(Ids({"a", "b", "c"}), ids("msg:\"disk full\"~2"));
   EXPECT_EQ(Ids({"d"}), ids("msg:\"disk disk\""));
   EXPECT_EQ(Ids({"a", "b"}), ids("msg:\"on host\""));
+  EXPECT_FLOAT_EQ(scores(R"(msg:"disk full")").at("a"), scores("msg:disk AND msg:full").at("a"));
+  EXPECT_FLOAT_EQ(scores(R"(msg:"disk disk")").at("d"), scores("msg:disk").at("d"));
   // Values sit 100 positions apart, as in an indexed phrase.
   EXPECT_EQ(Ids(), ids("lines:\"disk full\"~99"));
   EXPECT_EQ(Ids({"d"}), ids("lines:\"disk full\"~100"));
 
   // Verification runs only on candidates the cheaper clause accepts: a, not
   // all three docs holding both terms.
-  StoredPhraseQuery::Verifier::matchCallsForTests = 0;
-  EXPECT_EQ(Ids({"a"}), ids("kind:rare AND msg:\"disk full\"~2"));
-  EXPECT_LT(StoredPhraseQuery::Verifier::matchCallsForTests.load(), 3);
+  std::atomic<uint32_t> decodedChunks = 0;
+  {
+    Signal::listen("storedChunkDecoded", [&](void*, void*, void* number) -> void* {
+      decodedChunks.fetch_or(1u << *(int32_t*)number, std::memory_order_relaxed);
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("storedChunkDecoded"); });
+    EXPECT_EQ(Ids({"a"}), ids(R"(kind:rare AND msg:"disk full"~2)"));
+  }
+  EXPECT_EQ(1u, decodedChunks.load());
 
   auto req = localReq(helper.getSearchEngine());
   req->collection("main").topDocs("q").simpleQuery("\"full disk\"", {"msg"}).fields({"id"}).limit(-1);
@@ -160,13 +170,105 @@ TEST_F(IndexOptionsTest, positionlessPhrasesVerifyAgainstStoredSource) {
   EXPECT_EQ("b", std::get<std::string>(*find(req->getDocs()[0], "id")));
 }
 
-TEST_F(IndexOptionsTest, positionlessPhraseWithoutStoredSourceFails) {
-  put(R"({"fields":{"msg":{"type":"text","index_options":"docs","norms":false,"stored":false}}})");
+TEST_F(IndexOptionsTest, positionlessPhraseCapabilityCheckedAfterAnalysis) {
+  put(R"({"fields":{"msg":{"type":"text","index_options":"freqs","stored":false,
+    "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf",{"name":"stop","params":{"words":["the"]}}]}}}})");
   ASSERT_TRUE(helper.index(flatdoc("id", "a", "msg", "disk full"), UpdateMessage::COMMIT).success);
-  EXPECT_EQ(1u, scores("msg:disk").size());
+  auto term = scores("msg:disk");
+  ASSERT_EQ(1u, term.size());
+  EXPECT_EQ(term, scores(R"(msg:"disk")"));
+  EXPECT_EQ(term, scores(R"(msg:"the disk")"));
+  EXPECT_TRUE(scores(R"(msg:"the")").empty());
   std::string error;
-  EXPECT_TRUE(scores("msg:\"disk full\"", &error).empty());
-  EXPECT_NE(std::string::npos, error.find("requires indexed positions or a stored source")) << error;
+  EXPECT_TRUE(scores(R"(msg:"disk full")", &error).empty());
+  EXPECT_NE(std::string::npos, error.find("field 'msg'")) << error;
+  EXPECT_NE(std::string::npos, error.find("stored_phrases: true")) << error;
+  put(R"({"fields":{"msg":{"type":"text","index_options":"freqs"}}})");
+  EXPECT_TRUE(scores(R"(msg:"disk full")", &error).empty());
+  EXPECT_NE(std::string::npos, error.find("stored_phrases: true")) << error;
+}
+
+TEST_F(IndexOptionsTest, storedPhraseSlopMatchesIndexedPositionsAcrossValues) {
+  put(R"({"templates":{"_tokens":{"type":"text","multi":true,
+    "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf",{"name":"stop","params":{"words":["the"]}}]}}},
+    "fields":{"pos":{"parent":"_tokens"},"frq":{"parent":"_tokens","index_options":"freqs","stored_phrases":true}}})");
+  ASSERT_TRUE(helper.indexAll({
+    flatdoc("id", "split", "pos", vecs("disk the", "full"), "frq", vecs("disk the", "full")),
+    flatdoc("id", "exact", "pos", vecs("disk full", "the"), "frq", vecs("disk full", "the")),
+  }, UpdateMessage::COMMIT).success);
+  auto ids = [&](std::string_view field, int32_t slop) {
+    std::set<std::string> result;
+    for (const auto& [id, score] : scores(std::format(R"({}:"disk full"~{})", field, slop))) {
+      result.insert(id);
+    }
+    return result;
+  };
+  for (int32_t slop : {0, 99, 100, 101}) {
+    SCOPED_TRACE(slop);
+    std::set<std::string> expected{"exact"};
+    if (slop == 101) expected.insert("split");
+    EXPECT_EQ(expected, ids("pos", slop));
+    EXPECT_EQ(expected, ids("frq", slop));
+  }
+}
+
+TEST_F(IndexOptionsTest, storedPhraseRejectsValueTheIndexerWouldReject) {
+  put(R"({"fields":{"msg":{"type":"text","index_options":"freqs","stored_phrases":true}}})");
+  ASSERT_TRUE(helper.index(flatdoc("id", "old", "msg", "disk full " + std::string(256, 'x')),
+                           UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, scores(R"(msg:"disk full")").size());
+  put(R"({"fields":{"msg":{"type":"text","index_options":"freqs","stored_phrases":true,"long_terms":"reject"}}})");
+  ASSERT_EQ(1u, scores("msg:disk AND msg:full").size());
+  EXPECT_TRUE(scores(R"(msg:"disk full")").empty());
+}
+
+TEST_F(IndexOptionsTest, storedPhraseReadsSourceBackedValues) {
+  put(R"({"stored_resources":{"_source_":{},"_stored_":{"stored_copy":false}},
+    "fields":{"msg":{"type":"text","index_options":"freqs","stored_phrases":true}}})");
+  CollectionHelper::UpdateBuilder batch;
+  batch.addRaw([](api::Map& doc, std::pmr::memory_resource& mr) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"a","msg":"disk full"})", mr));
+  }).commit();
+  ASSERT_TRUE(helper.submit(batch).success);
+  EXPECT_EQ(1u, scores(R"(msg:"disk full")").size());
+}
+
+TEST_F(IndexOptionsTest, repeatedFirstTermVerificationWalksForward) {
+  constexpr int32_t repeats = 16384;
+  std::string value;
+  std::vector<int32_t> first;
+  for (int32_t i = 0; i < repeats; ++i) {
+    value += "a ";
+    first.push_back(i);
+  }
+  value += "c b";
+  put(R"({"fields":{"msg":{"type":"text","index_options":"freqs","stored_phrases":true}}})");
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "msg", value), UpdateMessage::COMMIT).success);
+  EXPECT_TRUE(scores(R"(msg:"a b")").empty());
+  ASSERT_EQ(1u, scores(R"(msg:"a b"~1)").size());
+
+  struct Cursor {
+    std::span<const int32_t> positions;
+    size_t index = 0;
+    size_t examined = 0;
+    int32_t advancePosition(int32_t target) {
+      for (; index < positions.size(); ++index) {
+        ++examined;
+        if (positions[index] >= target) return positions[index];
+      }
+      return PostingsReader::END;
+    }
+  };
+  int32_t last = repeats + 1;
+  Cursor a{first}, b{{&last, 1}};
+  struct Slots {
+    std::array<Cursor*, 2> slotPosEnums;
+    std::array<int32_t, 2> positions{0, 1};
+  } slots{{&a, &b}};
+  PhraseQuery::ExactMatcher matcher(0);
+  matcher.init(slots);
+  EXPECT_FALSE(matcher.firstPositionMatch(slots));
+  EXPECT_LE(a.examined + b.examined, (size_t)repeats + 2);
 }
 
 TEST_F(IndexOptionsTest, normsFalseIgnoresLengthButKeepsFreqsAndPhrases) {
@@ -238,6 +340,59 @@ TEST_F(IndexOptionsTest, upgradeSkipsPositionlessSegmentsForPhrases) {
   EXPECT_TRUE(scores("msg:\"disk full\"").empty());
 }
 
+TEST_F(IndexOptionsTest, phraseVerificationSurvivesLiveLevelChangesAndMerge) {
+  for (bool upgrade : {true, false}) {
+    SCOPED_TRACE(upgrade);
+    const char* name = upgrade ? "phrase_upgrade" : "phrase_downgrade";
+    CollectionHelper target(*luxirNode, name);
+    target.clear();
+    auto setLevel = [&](bool positions, bool storedPhrases) {
+      SchemaBuilder schema;
+      auto& field = schema.field("msg");
+      field.type = api::FieldDef::FieldClass::TEXT;
+      field.index_options = positions ? api::FieldDef::IndexOptions::POSITIONS : api::FieldDef::IndexOptions::FREQS;
+      field.stored_phrases = storedPhrases;
+      schema.set(target.collection());
+    };
+    auto ids = [&] {
+      auto req = localReq(target.getSearchEngine());
+      req->collection(name).topDocs().exprQuery(R"(msg:"disk full")")
+          .fields({"id"}).limit(-1);
+      req->execute();
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      std::set<std::string> ids;
+      if (req->ok()) for (const auto& doc : req->getDocs()) ids.insert(std::get<std::string>(*find(doc, "id")));
+      return ids;
+    };
+    setLevel(!upgrade, true);
+    ASSERT_TRUE(target.index(flatdoc("id", "old", "msg", "disk full"), UpdateMessage::COMMIT).success);
+    EXPECT_EQ((std::set<std::string>{"old"}), ids());
+    setLevel(upgrade, true);
+    EXPECT_EQ((std::set<std::string>{"old"}), ids());
+    ASSERT_TRUE(target.index(flatdoc("id", "new", "msg", "disk full"), UpdateMessage::COMMIT).success);
+    EXPECT_EQ((std::set<std::string>{"old", "new"}), ids());
+    CollectionHelper::UpdateBuilder merge;
+    merge.commit(true, 1);
+    ASSERT_TRUE(target.submit(merge).success);
+    EXPECT_EQ((std::set<std::string>{"old", "new"}), ids());
+    if (upgrade) {
+      setLevel(true, false);
+      EXPECT_TRUE(ids().empty());
+      setLevel(true, true);
+      EXPECT_EQ((std::set<std::string>{"old", "new"}), ids());
+    }
+  }
+}
+
+TEST_F(IndexOptionsTest, positionedSegmentsNeedNoStoredValuesAfterDowngrade) {
+  put(R"({"fields":{"msg":{"type":"text","stored":false}}})");
+  ASSERT_TRUE(helper.index(flatdoc("id", "old", "msg", "disk full"), UpdateMessage::COMMIT).success);
+  const auto original = scores(R"(msg:"disk full")");
+  ASSERT_EQ(1u, original.size());
+  put(R"({"fields":{"msg":{"type":"text","index_options":"freqs","stored_phrases":true}}})");
+  EXPECT_EQ(original, scores(R"(msg:"disk full")"));
+}
+
 TEST_F(IndexOptionsTest, unindexedSourceKeepsMergedPositionsAndNorms) {
   put(R"({"fields":{"msg":{"type":"text","index":"none"}}})");
   ASSERT_TRUE(helper.index(flatdoc("id", "old", "msg", "disk full"), UpdateMessage::COMMIT).success);
@@ -278,7 +433,7 @@ TEST_F(IndexOptionsTest, partitionedMergeDowngrades) {
                            std::format("disk w{} x{} w{} full", i, i, i % 7)));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
-  put(R"({"fields":{"msg":{"type":"text","index_options":"docs","norms":false}}})");
+  put(R"({"fields":{"msg":{"type":"text","index_options":"docs","norms":false,"stored_phrases":true}}})");
   ASSERT_TRUE(helper.index(flatdoc("id", "new", "msg", "disk full after a long write"),
                            UpdateMessage::COMMIT).success);
   std::atomic<int> ranges = 0;

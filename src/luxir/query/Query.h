@@ -80,7 +80,6 @@ enum class QueryKind : uint8_t {
   NONE,
   RESCORE,
   RANGE_FIELD,
-  STORED_PHRASE,
   MIN_SCORE,
   COMBINED_FIELDS,
   DIS_MAX,

@@ -1316,6 +1316,56 @@ TEST_P(StagedTermLookupTest, ColdProjectionLeavesPrivateToParentProofOpen) {
   EXPECT_EQ(expected.totalTermFreq, term.termStats.totalTermFreq);
 }
 
+TEST_P(StagedTermLookupTest, StoredPhraseReadsOnlyTheCandidateChunk) {
+  CollectionHelper collection("stored_phrase_ranged");
+  collection.clear();
+  SchemaBuilder schema;
+  auto& body = schema.field("body");
+  body.type = api::FieldDef::FieldClass::TEXT;
+  body.index_options = api::FieldDef::IndexOptions::FREQS;
+  body.stored_phrases = true;
+  schema.storedResource(Postings::STORED_DEFAULT_RESOURCE).max_docs_per_chunk = 1;
+  schema.set(collection.collection());
+  ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body", "disk full"),
+                                   flatdoc("id", "b", "body", "disk"),
+                                   flatdoc("id", "c", "body", "other")}, UpdateMessage::COMMIT).success);
+
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  TestReadScope reads;
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  auto& segment = index.reader.segments().front();
+  auto& reader = segment.postingsReader();
+  auto* resource = reader.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+  ASSERT_TRUE(resource && resource->stored());
+  const auto& stored = *resource->stored();
+  ASSERT_EQ(3, stored.numChunks);
+  TermQuery disk("body", "disk"), full("body", "full");
+  Query* required[] = {&disk, &full};
+  BooleanQuery conjunction(required, {}, {}, {});
+  std::string_view terms[] = {"disk", "full"};
+  int32_t positions[] = {0, 1};
+  const auto& type = (const TextFieldType&)*index.reader.schema()->physical("body");
+  PhraseQuery query("body", terms, positions, 0,
+                    PhraseQuery::StoredSource{type, "body", Postings::STORED_DEFAULT_RESOURCE, conjunction});
+
+  auto& planning = context.planningContext();
+  query.validateLogical(planning);
+  auto verify = std::exchange(Query::verifyReadDeclarationsForTests, true);
+  auto restore = scope_guard([&] { Query::verifyReadDeclarationsForTests = verify; });
+  ReadVerification declarations(false);
+  declarations.root(query, planning, 0);
+  auto* scorer = context.createRootWeight(query, 0)->createScorer(pool, segment);
+  ASSERT_NE(nullptr, scorer);
+  EXPECT_EQ(0, scorer->next());
+  EXPECT_EQ(PostingsReader::END, scorer->next());
+  auto& core = segment.segmentCore();
+  MonoReader offsets(core, stored.chunkOffsets, (int64_t)stored.numChunks + 1, PartKind::STORED_INDEX);
+  EXPECT_TRUE(asked(*counts, core, stored.chunks().subSlice(0, offsets.valueAt(1))));
+  EXPECT_FALSE(asked(*counts, core, stored.chunks()));
+}
+
 TEST_P(StagedTermLookupTest, RepeatedPhraseTermsUnderPartialMask) {
   CollectionHelper collection;
   collection.getIndexWriter()->setMergeFactor(4);

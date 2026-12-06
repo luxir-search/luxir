@@ -16,7 +16,7 @@
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/QueryPruning.h"
-#include "luxir/query/StoredPhraseQuery.h"
+#include "luxir/query/PhraseQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/IndexReader.h"
@@ -1106,6 +1106,7 @@ TEST_F(SegmentPruningTest, storedPhraseProvesAbsenceFromItsTerms) {
   msg.type = api::FieldDef::FieldClass::TEXT;
   msg.index_options = api::FieldDef::IndexOptions::DOCS;
   msg.stored = true;
+  msg.stored_phrases = true;
   schema.set(helper->collection());
   indexJson({R"({"id":"a","msg":"aardvark common"})"});
   indexJson({R"({"id":"k","msg":"common kiwi"})"});
@@ -1121,7 +1122,10 @@ TEST_F(SegmentPruningTest, storedPhraseProvesAbsenceFromItsTerms) {
   ASSERT_EQ(1u, req->getDocs().size());
   EXPECT_EQ("z", std::get<std::string>(*find(req->getDocs()[0], "id")));
 
-  // Without the stored resource no row can verify.
+  msg.index_options = api::FieldDef::IndexOptions::POSITIONS;
+  schema.set(helper->collection());
+  indexJson({R"({"id":"p","msg":"common zebra"})"});
+
   auto reader = currentReader();
   MemPool pool;
   Query::PlanningContext planning(pool, *reader);
@@ -1129,12 +1133,16 @@ TEST_F(SegmentPruningTest, storedPhraseProvesAbsenceFromItsTerms) {
   std::array<std::string_view, 2> terms{"common", "zebra"};
   std::array<int32_t, 2> positions{0, 1};
   TermQuery conjunction("msg", "common");
-  StoredPhraseQuery stored(&conjunction, nullptr, "msg", "msg", Postings::STORED_DEFAULT_RESOURCE,
-                           terms, positions, 0);
-  StoredPhraseQuery unstored(&conjunction, nullptr, "msg", "msg", "no_such_resource", terms, positions, 0);
+  const auto& type = (const TextFieldType&)*reader->schema()->physical("msg");
+  PhraseQuery stored("msg", terms, positions, 0,
+                     PhraseQuery::StoredSource{type, "msg", Postings::STORED_DEFAULT_RESOURCE, conjunction});
+  PhraseQuery unstored("msg", terms, positions, 0,
+                       PhraseQuery::StoredSource{type, "msg", "no_such_resource", conjunction});
   std::string reason;
-  CatalogSummaryView view(pruning, planning, 2, &reason);
-  EXPECT_EQ(Query::MatchState::UNKNOWN, stored.mayMatch(view));
-  EXPECT_EQ(Query::MatchState::EMPTY, unstored.mayMatch(view));
+  CatalogSummaryView positionless(pruning, planning, 2, &reason);
+  EXPECT_EQ(Query::MatchState::UNKNOWN, stored.mayMatch(positionless));
+  EXPECT_EQ(Query::MatchState::EMPTY, unstored.mayMatch(positionless));
   EXPECT_EQ("stored source absent", reason);
+  CatalogSummaryView positioned(pruning, planning, 3, &reason);
+  EXPECT_EQ(Query::MatchState::UNKNOWN, unstored.mayMatch(positioned));
 }

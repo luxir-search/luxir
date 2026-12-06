@@ -11,7 +11,6 @@
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/RescoreQuery.h"
-#include "luxir/query/StoredPhraseQuery.h"
 #include "luxir/query/ToParentQuery.h"
 
 namespace luxir {
@@ -20,14 +19,10 @@ void TermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int
   reads.term(planning, field, term, TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
 }
 
-void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float) const {
+void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const {
   uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
   for (auto term : getTerms()) reads.term(planning, getField(), term, products);
-}
-
-void StoredPhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
-                                     float multiplier) const {
-  reads.child(*conjunction, planning, flags, multiplier);
+  if (storedSource) reads.child(storedSource->conjunction, planning, flags, multiplier);
 }
 
 void BoostQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
