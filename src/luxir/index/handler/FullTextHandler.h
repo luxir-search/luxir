@@ -5,6 +5,7 @@
 
 #include "luxir/util/ApiError.h"
 
+#include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/index/DocStream.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/NormsWriter.h"
@@ -101,43 +102,22 @@ public:
     }
     if (vals.empty()) return;
 
-    TokenChain& tc = *tokenChain;
-    Token& tok = tc.getToken();
-    TokenStream& tail = *tc.tail;
     int docid = inverter.getDoc();
-
     int numTokens = 0;
-    int pos = -1;
-    bool first = true;
-    PackedTerm::TermBuffer scratch;
-    for (std::string_view val : vals) {
-      if (!first) {
-        pos += POSITION_INCREMENT_GAP;
+    TextTokenWalk walk;
+    try {
+      for (std::string_view value : vals) {
+        walk.value(*tokenChain, value, fieldType->longTerms, std::string_view(fieldName),
+                   [&](std::string_view term, int32_t pos) {
+          ++numTokens;
+          auto [entry, inserted] = termsHash.try_emplace(term, termsHash.getMemPool(), docid, pos);
+          if (!inserted) entry->val().addDoc(termsHash.getMemPool(), docid, pos);
+        });
       }
-      first = false;
-      tc.setValue(val);
-      tc.reset();
-      for (;;) {
-        bool hasNext = tail.incrementToken();
-        if (!hasNext) break;
-        // The token bytes are transient (the chain may reuse the buffer on the
-        // next pull); try_emplace copies them into the MemPool below.
-        auto term = PackedTerm::fitTerm(fieldType->longTerms, tok.text, scratch);
-        if (!term) {
-          // Rollback marks the doc deleted but retains earlier postings. They
-          // still need a norm at flush, and their table memory must be charged.
-          finishValues(inverter, numTokens);
-          throw DocumentError(fmt::format("Field '{}': text token is {} bytes after analysis; maximum is {}",
-                                          std::string_view(fieldName), tok.text.size(), PackedTerm::MAX_LEN));
-        }
-        ++numTokens;
-        pos += tok.positionIncrement;
-        auto [entry, inserted] = termsHash.try_emplace(*term, termsHash.getMemPool(), docid, pos);
-        if (!inserted) {
-          entry->val().addDoc(termsHash.getMemPool(), docid, pos);
-        }
-      }
-      pos += tc.end();
+    } catch (const DocumentError&) {
+      // Rollback deletes the doc and leaves earlier postings to be flushed.
+      finishValues(inverter, numTokens);
+      throw;
     }
 
     finishValues(inverter, numTokens);
