@@ -246,6 +246,16 @@ public:
     // much, each released before the next, which bounds what it pins.
     // Set from knn.rescore-round-bytes; it does not change results.
     int64_t rescoreRoundBytes = 64 << 20;
+    // Default effort only: an IVF segment with fewer than
+    // segmentMinListMaxVectors live vectors probes at least
+    // ceil(segmentMinListScale * dimFactor * sqrt(nlist)) of its best lists,
+    // outside the shared budget. A small segment has few, coarse lists, so
+    // the shared fraction alone loses recall on it. 0 is off.
+    double segmentMinListScale = 0.5;
+    int64_t segmentMinListMaxVectors = 8192;
+    // Under AUTO routing a field with fewer live vectors than this is scanned
+    // exactly: the whole scan is cheap and exact recall is kept.
+    int64_t exactBelowVectors = 8192;
   };
   static Tuning tuning;
   static constexpr double FLAT_RANGE_POINT_DENSITY = 1.0 / 128.0;
@@ -1276,8 +1286,9 @@ public:
         .nprobe = query.getNProbe(), .referenceBreadth = defaultIvfNList(liveNTotal),
         .minScanFraction = query.getMinScanFraction(), .dimFactor = defaultAnnBreadthDimFactor(dims),
         .alpha = tuning.filteredCoverageAlpha, .flatDensity = tuning.flatDomainDensityThreshold, .selector = tuning.selector};
+      bool smallField = tuning.routing == Routing::AUTO && liveNTotal < tuning.exactBelowVectors;
       auto plan = KnnPlanner::choose(planSegments, planRequest, tuning.plannerCosts,
-                                    query.getExact() ? Routing::FORCE_EXACT : tuning.routing);
+                                    query.getExact() || smallField ? Routing::FORCE_EXACT : tuning.routing);
       ExecutionProfileRun* profile = context.planningContext().profiles
           ? context.planningContext().profiles->addQueryProfile(std::format("knn({})", query.getField())) : nullptr;
 
@@ -1411,6 +1422,7 @@ public:
         if (ivf != nullptr && input.bounded) boundedEligibleDocs += docs;
         if (reasons[i] == nullptr) {
           reasons[i] = query.getExact() ? "exact request" : vaux == nullptr ? "no overlay"
+              : smallField ? "small field"
               : tuning.routing == Routing::FORCE_EXACT ? "forced exact" : tuning.routing == Routing::FORCE_IVF ? "forced IVF"
               : plan.ivf[i] ? "lowest modeled configuration" : "cheaper exact configuration";
         }
@@ -1546,7 +1558,8 @@ public:
       int64_t eligibleExamined = 0;
       VectorSearchRound round = VectorSearchRound::BREADTH;
       auto baseEngine = std::make_unique<CompositeVectorEngine<Groups, Owned>>(std::move(slots), ivfLiveTotal, kDocs,
-            metric, ctx.fanout, query.groups, v2dSpan, intervals, workBySeg);
+            metric, ctx.fanout, query.groups, v2dSpan, intervals, workBySeg,
+            query.getNProbe() > 0 ? 0 : tuning.segmentMinListScale * executionEffort.dimFactor);
       VectorEngine* engine = baseEngine.get();
       std::unique_ptr<VectorEngine> wrapperEngine;
       if (engineWrapperForTests) {
@@ -3014,6 +3027,7 @@ public:
       int64_t kDocs;
       int32_t metric;
       FanoutScope* fanout;
+      double minListScale = 0; // Lists per sqrt(nlist) each slot probes first; 0 is off.
 
       struct CoarseRun {
         std::vector<faiss::idx_t> listIds;
@@ -3098,6 +3112,19 @@ public:
           workBySeg[(size_t)slots[i].segOrd].coarseDims += (int64_t)ivf->getNList() * request.dims;
           while (allocation.cursors[i] < runs[i].listIds.size() && runs[i].listIds[allocation.cursors[i]] < 0)
             allocation.cursors[i]++;
+          if (minListScale > 0 && slots[i].liveVectorCount < tuning.segmentMinListMaxVectors) {
+            auto minLists = (size_t)std::ceil(minListScale * std::sqrt((double)ivf->getNList()));
+            auto& pos = allocation.cursors[i];
+            while (selectedListIds[i].size() < minLists && pos < runs[i].listIds.size()) {
+              int64_t live = liveSize(i, pos);
+              selectedListIds[i].push_back(runs[i].listIds[pos]);
+              selectedCentroidDists[i].push_back(runs[i].centroidDists[pos]);
+              selectedListLiveSizes[i].push_back(live);
+              // Outside the shared budget: charging it would starve the
+              // large slots of the fraction they get today.
+              do { pos++; } while (pos < runs[i].listIds.size() && runs[i].listIds[pos] < 0);
+            }
+          }
           if (allocation.cursors[i] >= runs[i].listIds.size()) continue;
           allocation.heads[i] = makeHead((int32_t)i, allocation);
           allocation.heapIndexes.push_back((int32_t)i);
@@ -3194,9 +3221,10 @@ public:
                             int64_t ivfLiveTotal, int64_t kDocs, int32_t metric,
                             FanoutScope* fanout, const CollapsePlan* groupPlan,
                             std::span<const Binding<Owned>> groupV2d, KnnIntervalCollector<Groups>& intervals,
-                            std::span<VectorSearchWork> workBySeg) noexcept
+                            std::span<VectorSearchWork> workBySeg, double minListScale = 0) noexcept
         : intervals(intervals), groupPlan(groupPlan), groupV2d(groupV2d), slots(std::move(slots)),
-          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout) {}
+          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout),
+          minListScale(minListScale) {}
 
       double coveredFraction() const { return std::min(1.0, allocation.cost); }
       std::vector<size_t> listsProbedBySegment() const {
