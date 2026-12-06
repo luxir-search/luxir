@@ -592,6 +592,17 @@ sees only the documents in its parent bucket:
 Nesting is not limited to one level, and metrics sit beside sub-facets in the
 same `ops` map.
 
+Sub-ops that are not computed during the parent's own counting pass run after
+the parent selects its buckets. When the request runs in parallel (the
+default) and the buckets hold enough documents to pay for it, metrics run
+concurrently across ranges of buckets, each bucket still reading its segments
+in order, so results match a serial run exactly; leaf sub-facets run
+concurrently across segments. `max_parallel: 1` runs them serially, and so
+does a request near its memory limit. A sub-op with sub-ops of its own, one
+that needs every segment at once (such as `top_docs`), a metric with its own
+`domain`, or metrics mixed with sub-facets keep their level serial, while
+their own children may still run in parallel.
+
 ## Top documents per bucket
 
 A `top_docs` (or `fusion`) operation under a facet returns a ranked document

@@ -10,8 +10,11 @@
 #include <string>
 #include <string_view>
 
+#include <oneapi/tbb/info.h>
+
 #include "bench/luxir_bench.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/search/OrdMap.h"
 #include "luxir/search/SearchOverrides.h"
 #include "test/CollectionHelper.h"
@@ -201,6 +204,69 @@ void BM_SketchAggregate(benchmark::State& state, size_t caseIndex) {
   state.counters["rate"] = benchmark::Counter((double)state.iterations(), benchmark::Counter::kIsRate);
   state.SetItemsProcessed((int64_t)state.iterations() * domain);
 }
+
+// Result-stage bucket children (sub-ops fed after the parent selects its
+// buckets) in the default execution mode. Thread counts come from the
+// process affinity: run under taskset with 1, 2, 4 and 8 cores to measure
+// scaling. Each case checks its response against a serial run.
+constexpr std::array<std::string_view, 8> bucketChildCases{{
+  // Many buckets, cheap children: 50000 sizes of about 20 documents.
+  R"json({"ops":{"f":{"field_facet":{"field":"size_i","limit":-1,"ops":{"c":"cardinality(host_s)"}}}}})json",
+  // A hundred buckets of 10000 documents.
+  R"json({"ops":{"f":{"field_facet":{"field":"host_s","limit":-1,"ops":{"p":"percentile(latency_d,50)"}}}}})json",
+  // Few buckets, expensive children.
+  R"json({"ops":{"f":{"field_facet":{"field":"host_s","limit":10,"ops":{"c":"cardinality(user_s)","p":"percentile(latency_d,99)"}}}}})json",
+  // Two levels: hosts under each half of the sizes, metrics under each host.
+  R"json({"ops":{"r":{"range_facet":{"field":"size_i","start":0,"end":50000,"gap":25000,"ops":{"h":{"field_facet":{"field":"host_s","limit":10,"ops":{"c":"cardinality(user_s)","p":"percentile(latency_d,99)"}}}}}}}})json",
+  // Several metrics per bucket; max and avg are fused into the parent pass.
+  // (A plain double sum would be too, and that pass's parallel merge can
+  // round it differently from the serial run this case checks against.)
+  R"json({"ops":{"f":{"field_facet":{"field":"host_s","limit":-1,"ops":{"c":"cardinality(user_s)","p":"percentile(latency_d,50)","m":"max(latency_d)","a":"avg(size_i)"}}}}})json",
+  // Filtered to a fifth of the documents.
+  R"json({"query":"size_i:[0 TO 9999]","ops":{"f":{"field_facet":{"field":"host_s","limit":-1,"ops":{"c":"cardinality(user_s)"}}}}})json",
+  // A small request: about 1000 documents, below the fan-out threshold.
+  R"json({"query":"size_i:[0 TO 49]","ops":{"f":{"field_facet":{"field":"host_s","limit":10,"ops":{"c":"cardinality(user_s)"}}}}})json",
+  // Leaf facet children run by segment.
+  R"json({"ops":{"f":{"field_facet":{"field":"host_s","limit":-1,"ops":{"h":{"range_facet":{"field":"size_i","start":0,"end":50000,"gap":5000}}}}}}})json",
+}};
+
+void BM_FacetBucketChildren(benchmark::State& state, size_t caseIndex) {
+  SketchAggregateFixture fixture;
+  std::string_view json = bucketChildCases.at(caseIndex);
+  auto run = [&](int32_t maxParallel) {
+    auto req = localReq(fixture.helper.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection(SketchAggregateFixture::collectionName);
+    req->execute(maxParallel);
+    return req;
+  };
+  size_t peakBytes = 0;
+  {
+    auto serial = run(1);
+    ASSERT_TRUE(serial->ok()) << serial->errorMsg();
+    auto req = run(0);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    ASSERT_EQ(renderSearchResponseBody(serial->responses[0]->proto),
+              renderSearchResponseBody(req->responses[0]->proto));
+    peakBytes = req->memoryTracker.peak();
+  }
+  for (auto _ : state) {
+    auto req = run(0);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    benchmark::DoNotOptimize(req->responses[0]->proto);
+  }
+  state.counters["peak_bytes"] = (double)peakBytes;
+  state.counters["threads"] = (double)oneapi::tbb::info::default_concurrency();
+}
+
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, many_buckets_cheap, 0);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, hosts_percentile, 1);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, few_buckets_expensive, 2);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, nested_two_levels, 3);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, metrics, 4);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, filtered, 5);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, small_request, 6);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetBucketChildren, leaf_facet_children, 7);
 
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, root_cardinality_user, 0);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, root_cardinality_size, 1);
