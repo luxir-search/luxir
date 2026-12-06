@@ -237,6 +237,9 @@ public:
   bool hasPositions() { return hasPositions(flags_); }
 
   bool hasNorms() const { return hasNorms(type_, flags_); }
+  bool hasStoredPhraseSource() const {
+    return isStored() && (type_ == TEXT || type_ == STRING || type_ == ID);
+  }
 
   bool multiValued() { return (bool) (flags_ & MULTI_VALUED); }
   bool multiArray() const { return (flags_ & MULTI_ARRAY) != 0; }
@@ -245,7 +248,7 @@ public:
 
   bool hasColumn() const { return (bool) (flags_ & COLUMN_STORED); }
 
-  bool isStored() { return (bool) (flags_ & STORED); }
+  bool isStored() const { return (bool) (flags_ & STORED); }
 
   // ---- Val -> field-native coercion ----
   // One contract shared by ingest and query build so both sides coerce
@@ -327,6 +330,7 @@ public:
   // The compiled plan (analysis/Analyzer.h), shared by fields inheriting the same
   // authored definition; equal inline definitions may have separate plans.
   std::shared_ptr<const Analyzer> analyzer_;
+  bool storedPhrases = false;
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:

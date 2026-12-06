@@ -2747,11 +2747,10 @@ message FieldDef {
   optional LongTerms long_terms = 16; // absent: inherit from parent, else hash128
 
   // TEXT only: what the postings record per term. Lower levels are smaller and
-  // index faster. Phrases use indexed positions at POSITIONS; at lower levels
-  // they are verified against the field's stored source, and fail when the
-  // field is not stored. At DOCS every match scores with term frequency 1. A
-  // change applies to newly indexed documents; a merge keeps only what both
-  // the current schema and every merged segment have.
+  // index faster. Phrases use positions in any segment that has them. At
+  // DOCS every match scores with term frequency 1. A change applies to newly
+  // indexed documents; a merge keeps only what both the current schema and
+  // every merged segment have. See stored_phrases for positionless segments.
   enum IndexOptions {
     DOCS = 0;      // doc ids only; every match has term frequency 1, no norms
     FREQS = 1;     // doc ids and term frequencies
@@ -2760,8 +2759,8 @@ message FieldDef {
   optional IndexOptions index_options = 17; // absent: inherit from parent, else positions
 
   // TEXT only: keep per-document length norms for BM25. false scores every
-  // document as if it had the average field length. Requires FREQS or
-  // POSITIONS. Absent: inherit from parent, else true (false at DOCS).
+  // document as if it had the average field length. True is unsupported at
+  // DOCS. Absent: inherit from parent, else true (false at DOCS).
   optional bool norms = 18;
 
   // VECTOR only. Keep the first truncate_dims components of every indexed
@@ -2813,6 +2812,15 @@ message FieldDef {
   // NESTED only. Store child-to-owner row lookups in segments written later.
   // Unset inherits, else true. Changing it does not rewrite existing segments.
   optional bool reverse_map = 30;
+
+  // TEXT only: allow phrase verification against the logical field's stored
+  // source in segments without positions. Requires a stored source. Absent:
+  // inherit from parent, else false. Off skips those segments. A multi-slot
+  // phrase is an error if the current definition has no positions and this
+  // option is off. Zero or one analyzed slots still yield match-none or a
+  // term query. Verified hits score as the conjunction of their distinct
+  // terms. Changes take effect at query time and need no reindex.
+  optional bool stored_phrases = 32;
 }
 
 // Chunk settings for one stored-field group (a FieldDef stored_resource).

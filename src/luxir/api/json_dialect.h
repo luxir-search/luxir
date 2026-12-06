@@ -913,6 +913,8 @@ struct from<JSON, luxir::api::FieldDef> {
             util::from_json<V>(value.index_options, ctx, vit, vend);
           } else if (key == "norms") {
             util::from_json<V>(value.norms, ctx, vit, vend);
+          } else if (key == "stored_phrases") {
+            util::from_json<V>(value.stored_phrases, ctx, vit, vend);
           } else if (key == "unit") {
             util::from_json<V>(value.unit, ctx, vit, vend);
           } else if (key == "column") {

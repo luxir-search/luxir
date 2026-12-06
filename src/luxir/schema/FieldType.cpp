@@ -32,6 +32,7 @@ void TextFieldType::signatureProps(SignatureProps& out) const {
     out["index_options"] = hasPositions(flags_) ? "\"positions\"" : hasFreqs(flags_) ? "\"freqs\"" : "\"docs\"";
     out["norms"] = hasNorms() ? "true" : "false";
   }
+  out["stored_phrases"] = storedPhrases ? "true" : "false";
   out["analyzer"] = analyzer_->canonical;
 }
 
