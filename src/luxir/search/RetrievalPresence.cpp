@@ -31,8 +31,12 @@ struct RetrievalBatch::SparsePresence {
 
     Input(const SparseNumericInput& run, ReadPart part)
         : run(run), part(part),
-          locator(part.whole().extent().length(), run.reader.maxDoc(), run.field.docsWithField, run.field.numValues,
+          locator(part.whole().extent().length(), run.reader.maxDoc(), run.field.docsWithField,
                   segmentReadContext(run.reader.core(), run.field, run.field.docsBitmap().location.filenum())) {
+      if (!run.field.endValueRanks() && run.field.docsWithField != run.field.numValues) {
+        segmentReadContext(run.reader.core(), run.field, run.field.docsBitmap().location.filenum())
+            .invalid("invalid sparse bitmap dimensions");
+      }
       if (!run.ranks.empty()) {
         const auto& last = run.ranks.back();
         order.doc = (uint32_t)run.docs[last.row].docId();

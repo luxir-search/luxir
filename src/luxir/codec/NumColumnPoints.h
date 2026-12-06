@@ -25,6 +25,12 @@ public:
     }
   }
 
+  static NumericPointBlock monotonic(const NumBlockInfo& info, uint32_t count, uint64_t payloadBytes,
+                                    const SegmentReadContext& context) {
+    if (info.gcd != 1) context.invalid("invalid monotonic endpoint block encoding");
+    return NumericPointBlock(info, count, payloadBytes, context);
+  }
+
   uint64_t payloadOffset() const { return info.payloadOffset(); }
 
   // The exclusive end and next sorted rank belong to the same validated block.

@@ -6,6 +6,7 @@
 #include "luxir/index/Inverter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/MonotonicPoints.h"
 #include "gtest/gtest.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
@@ -489,6 +490,71 @@ TEST_F(IntColTest, DenseNumericPointBlocks) {
     if (damage == 2) info.gcd = 0;
     EXPECT_THROW(NumericPointBlock(info, blockSize, bytes.size(), {}), SegmentCorruptError);
   }
+}
+
+TEST_F(IntColTest, CheckedMonotonicEndpointWindows) {
+  constexpr uint32_t blockSize = NumColumnFormat::BLOCK_SIZE;
+  RAMDir dir;
+  auto file = dir.createFile("endpoints");
+  OutputStream out(file.get());
+  MemPool pool;
+  MonoWriter writer(pool, out);
+  std::vector<int64_t> ends;
+  int64_t value = 0;
+  for (uint32_t i = 0; i < 2 * blockSize + 9; ++i) {
+    value += i < blockSize ? 1 : i == 2 * blockSize + 1 ? 1LL << 60 : 1 + i % 3;
+    ends.push_back(value);
+    writer.addInt64(value);
+  }
+  auto encoded = writer.finish();
+  out.close();
+  dir.finishFile(*file);
+  auto in = dir.openFile("endpoints");
+  OperationReadScope hold;
+  auto image = hold.scope.pin(ReadPart(*in, 0, in->size(), PartKind::CONTROL).whole());
+  auto bytes = image.subspan(encoded.columnLoc, encoded.columnMetaOff + encoded.indexBytes);
+  MonotonicPoints points({seg_location(0, encoded.columnLoc), bytes.size()}, ends.size(), {});
+  MonoReader whole(bytes, ends.size(), {});
+  auto table = points.table(bytes.last(points.descriptors().bytes));
+  ASSERT_EQ(0, table[0].bits());
+  ASSERT_TRUE(table[1].forPacked());
+  ASSERT_GT(table[1].bits(), 0);
+  ASSERT_EQ(NumBlockInfo::RAW_BITS, table[2].bits());
+
+  std::array<uint32_t, 6> selected = {0, blockSize - 1, blockSize, blockSize, blockSize + 9, 2 * blockSize + 2};
+  std::vector<uint32_t> ranks;
+  points.endpointRanks(selected.size(), [&](size_t i) { return selected[i]; },
+                       [&](uint32_t rank) { ranks.push_back(rank); });
+  EXPECT_EQ((std::vector<uint32_t>{0, blockSize - 2, blockSize - 1, blockSize, blockSize + 8,
+                                  blockSize + 9, 2 * blockSize + 1, 2 * blockSize + 2, 2 * blockSize + 8}), ranks);
+  MonotonicPoints::Check check(points, ends.back());
+  points.walk(ranks, [&](uint32_t index) -> const auto& { return table[index]; },
+      [&](uint32_t index, const NumBlockInfo& info, auto window, size_t first, size_t end) {
+    if (index == 0) { EXPECT_EQ(0u, window.bytes); }
+    if (index == 2 && end - first == 2) { EXPECT_EQ(16u, window.bytes); }
+    auto block = points.block(index, info);
+    block.decode(bytes.subspan(block.payloadOffset() + window.offset, window.bytes), window, [&](auto decode) {
+      for (size_t i = first; i < end; ++i) {
+        auto rank = ranks[i];
+        auto actual = decode(rank % blockSize);
+        EXPECT_EQ(ends[rank], actual);
+        EXPECT_EQ(whole.valueAt(rank), actual);
+        check.observe(rank, actual);
+      }
+    });
+  });
+  check.finish();
+
+  auto damaged = table[2];
+  damaged.gcd = 2;
+  EXPECT_THROW(points.block(2, damaged), SegmentCorruptError);
+  damaged = table[2];
+  damaged.setPayload(points.payload().bytes - 8, NumBlockInfo::RAW_BITS);
+  EXPECT_THROW(points.block(2, damaged), SegmentCorruptError);
+  MonotonicPoints::Check gap(points, ends.back());
+  gap.observe(0, 1);
+  EXPECT_THROW(gap.observe(blockSize, blockSize), SegmentCorruptError);
+  EXPECT_THROW(gap.observe(ends.size() - 1, ends.back() - 1), SegmentCorruptError);
 }
 
 TEST_F(IntColTest, NumericPointWindowGuard) {

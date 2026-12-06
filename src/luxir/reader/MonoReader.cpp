@@ -3,6 +3,7 @@
 
 #include "MonoReader.h"
 #include "SegmentCore.h"
+#include "luxir/codec/NumColumnPoints.h"
 
 namespace luxir {
 
@@ -36,16 +37,7 @@ MonoReader MonoReader::openEndValueRanks(PostingsReader& reader, const DecodedFi
 int64_t MonoReader::checkedValueAt(int64_t rank, SegmentReadContext context) const {
   auto block = rank / BLOCK_SIZE;
   const auto& info = values.blockInfo(block);
-  auto bits = info.bits();
-  if (info.gcd != 1 || (bits > NumBlockInfo::MAX_PACKED_BITS && bits != NumBlockInfo::RAW_BITS)) {
-    context.invalid("invalid monotonic endpoint block encoding");
-  }
-  auto count = values.valuesInBlock(block);
-  auto bytes = encodedNumericBlockBytes(info, count);
-  auto limit = values.payloadBytes();
-  if (info.payloadOffset() > limit || bytes > limit - info.payloadOffset()) {
-    context.invalid("monotonic endpoint block payload exceeds its index");
-  }
+  NumericPointBlock::monotonic(info, values.valuesInBlock(block), values.payloadBytes(), context);
   return valueAt(rank);
 }
 

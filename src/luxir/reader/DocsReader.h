@@ -145,9 +145,9 @@ public:
     } dense;
   };
 
-  BitmapLocator(uint64_t bytes, uint32_t maxDoc, uint32_t docsWithField, uint64_t values, SegmentReadContext context)
+  BitmapLocator(uint64_t bytes, uint32_t maxDoc, uint32_t docsWithField, SegmentReadContext context)
       : bytes(bytes), maxDoc(maxDoc), cardinality(docsWithField), context(context) {
-    if (!cardinality || cardinality >= maxDoc || maxDoc > INT32_MAX || cardinality != values ||
+    if (!cardinality || cardinality >= maxDoc || maxDoc > INT32_MAX ||
         bytes < sizeof(uint16_t)) context.invalid("invalid sparse bitmap dimensions");
   }
 
