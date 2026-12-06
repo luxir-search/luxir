@@ -147,7 +147,9 @@ from memory, a cold one faults in on demand.
 - Postings and numeric data are compressed with SIMD codecs (FastPFOR-based
   bit-packing, StreamVByte).
 - Document sets use Screaming bitsets, a roaring-style two-level bitmap
-  tuned for the engine's access patterns.
+  tuned for the engine's access patterns. Each 64K-doc bucket is an array, a
+  bitmap, a list of runs, or nothing when full, and readers can take a set
+  range by range instead of doc by doc.
 - Hot lookup paths use branchless binary search where measurement shows it
   wins.
 - Relevance scoring is written so the hot loops auto-vectorize (BM25 over

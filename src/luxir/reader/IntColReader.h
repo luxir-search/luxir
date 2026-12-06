@@ -387,7 +387,14 @@ public:
       return valueIter.valueAt(docRank);
     }
 
-    // TODO: directly expose docsIter (or the screaming set) here to enable bulk / direct operations on them?
+    // Exclusive end of the docs with the field contiguous from docId() that
+    // the docs bitmap knows of without scanning: the end of a run, else
+    // docId() + 1 (BitSet::Iterator::rangeEnd). Their ranks follow rank().
+    // Only for a column without allRows(), positioned on a doc.
+    int32_t presentRangeEnd() const {
+      assert(!dense);
+      return docsIter.rangeEnd();
+    }
 
     // Always inlined: the facet and stats column walks call this once per
     // document, and its dense branch is a few instructions. Leaving it to the

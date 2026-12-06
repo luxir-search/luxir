@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 #include <span>
@@ -86,11 +87,21 @@ int64_t gallopLowerBound(int64_t lo, int64_t hi, const T& key,
 
 
 // Bucket descriptor:
-//   2:[high 16 bits]  2:[cardinality-1] 4:[ byte offset to container ]
-// if cardinality is max, store nothing (offset is meaningless)
+//   2:[high 16 bits]  2:[cardinality-1] 4:[ byte offset to container | kind flag ]
+// Container offsets are multiples of BLOCK_ALIGN, so the low bits of the offset
+// are free; bit 0 (RUN_FLAG) marks a run container.  Each bucket is one of:
+//   SPARSE:   card <= 4096, sorted uint16 values.
+//   DENSE:    card > 4096, an 8 KB bitmap followed by a rank index.
+//   RUN:      RUN_FLAG set, any card < 65536.  nRuns uint16 run starts, then
+//             nRuns uint16 counts of the values before each run (so rank is
+//             arithmetic), zero padding, and nRuns as the block's last uint16
+//             (found through the next block's offset, or the descriptors for
+//             the last bucket).  A run's length is the next run's count (or
+//             the bucket card for the last run) minus its own.
+//   ALL_ONES: card == 65536, no payload.
+// The builder picks the container (Builder::flushBucket): runs only where they
+// are smaller than the array or bitmap.
 // if cardinality is 1 or 2, we could inline those values in the offset. (set the pointer to the offset itself... no need to change nextValue code)
-// if cardinality is 65536-(1 or 2) then we could inline the negative in the offset
-// since offsets will always be even, we have a spare bit there if we need it.
 //
 // Idea: if the bucket list itself is very dense, we could go ahead and make it direct mapped so random lookups would be faster.
 // We would just need an extra bucket to signify that it's an empty bucket.
@@ -440,7 +451,6 @@ public:
   static constexpr uint32_t BUCKET_SIZE = 1 << BUCKET_BITS; // buckets should be 65536 wide, with all vals sharing top 16 bits
   static constexpr uint32_t BUCKET_MASK_UPPERBITS = 0xFFFFFFFF << BUCKET_BITS; // 0xFFFF0000
   static constexpr uint32_t BUCKET_SPARSE_MAX = BUCKET_SIZE / 8 / sizeof(uint16_t);   // max cardinality to express as sparse bucket
-  static constexpr uint32_t BUCKET_NEG_MIN = BUCKET_SIZE - BUCKET_SIZE / 8; // min cardinality to express as neg set
   using Bits = OpenBitSet<BUCKET_SIZE, uint64_t, uint32_t>; // type for the bits only of a bit bucket
   static constexpr int32_t END = std::numeric_limits<int32_t>::max();
 
@@ -464,6 +474,33 @@ public:
   static_assert(DENSE_CONTAINER_SIZE % BLOCK_ALIGN == 0,
                 "dense blocks must preserve the block alignment invariant");
 
+  // Low bit of BucketDescriptor::offset that marks a run container.
+  static constexpr uint32_t RUN_FLAG = 1;
+  static_assert(RUN_FLAG < BLOCK_ALIGN, "the kind flag must fit below the block alignment");
+  // Most runs a bucket stores as a run container instead of a bitmap. Up to
+  // here a run container is at most half a bitmap's size, and advance() over
+  // it gallops a short array; past it the bitmap's word scan is the faster
+  // lookup for a modest size difference.  The builder stages the runs in its
+  // 8 KB array buffer, which this also bounds.
+  static constexpr uint32_t RUN_MAX = 1024;
+
+  enum Kind : uint8_t {
+    SPARSE,
+    DENSE,
+    RUN,
+    ALL_ONES
+  };
+
+  // Bytes of a run container with nRuns runs, including padding.
+  static constexpr uint32_t runBlockBytes(uint32_t nRuns) {
+    return (nRuns * 2 * sizeof(uint16_t) + sizeof(uint16_t) + BLOCK_ALIGN - 1) & ~(BLOCK_ALIGN - 1);
+  }
+
+  // Bytes of a sparse (array) container with card values, including padding.
+  static constexpr uint32_t sparseBlockBytes(uint32_t card) {
+    return (card * sizeof(uint16_t) + BLOCK_ALIGN - 1) & ~(BLOCK_ALIGN - 1);
+  }
+
   // A dense bucket stores its bitset words immediately followed by a
   // cumulative-popcount rank index (RANK_INDEX_ENTRIES uint16s; see
   // Builder::flushBucket).  This is the single source of where that index lives:
@@ -480,25 +517,37 @@ public:
   typedef struct {
     uint16_t upperBits; // upper 16 bits of all values in this bucket
     uint16_t size;      // cardinality of this bucket minus 1
-    uint32_t offset;    // location of the data for this bucket
+    uint32_t offset;    // location of the data for this bucket, ORed with RUN_FLAG for a run container
   } BucketDescriptor;
+
+  // A full bucket of 65536 values needs no container.  Iterators walk it as a
+  // run container holding this one run (start 0, no values before it).
+  static constexpr uint16_t ALL_ONES_RUN[2] = {0, 0};
+
+  static constexpr Kind kindOf(const BucketDescriptor& desc) {
+    if (desc.offset & RUN_FLAG) return RUN;
+    uint32_t card = (uint32_t)desc.size + 1;
+    if (card <= BUCKET_SPARSE_MAX) return SPARSE;
+    return card == BUCKET_SIZE ? ALL_ONES : DENSE;
+  }
 
   static bool validSize(uint64_t start, uint64_t bytes, uint32_t docs, uint32_t maxDoc) {
     constexpr auto footer = sizeof(uint16_t);
     constexpr auto descriptor = sizeof(BucketDescriptor);
     auto minBuckets = luxir::ceilDiv(docs, (uint32_t)BUCKET_SIZE);
     auto maxBuckets = std::min(docs, luxir::ceilDiv(maxDoc, (uint32_t)BUCKET_SIZE));
-    // A bucket takes at least one aligned block. Full dense buckets minimize
-    // the number of payload bytes per represented doc.
-    auto minPayload = luxir::ceilDiv((uint64_t)docs * DENSE_CONTAINER_SIZE, (uint64_t)BUCKET_SIZE);
-    auto minBytes = footer + minBuckets * descriptor
-        + std::max(minPayload, (uint64_t)minBuckets * BLOCK_ALIGN);
+    // A full bucket has no payload. No container is larger than a bitmap, or
+    // than 8 bytes per value (an array, or runs, which are only chosen when
+    // smaller than the array).
+    auto minBytes = footer + minBuckets * descriptor;
     auto maxBytes = footer + maxBuckets * descriptor
         + std::min((uint64_t)maxBuckets * DENSE_CONTAINER_SIZE, (uint64_t)docs * BLOCK_ALIGN);
     if (maxBuckets == 1) {
-      auto payload = docs <= BUCKET_SPARSE_MAX
+      bool full = docs == BUCKET_SIZE;
+      auto payload = full ? 0 : docs <= BUCKET_SPARSE_MAX
           ? luxir::alignUp(docs * sizeof(uint16_t), BLOCK_ALIGN) : DENSE_CONTAINER_SIZE;
-      minBytes = maxBytes = footer + descriptor + payload;
+      maxBytes = footer + descriptor + payload;
+      minBytes = footer + descriptor + (full ? 0 : BLOCK_ALIGN);
     }
     return start % BLOCK_ALIGN == 0 && bytes >= minBytes && bytes <= maxBytes
         && (bytes - footer) % BLOCK_ALIGN == 0;
@@ -507,6 +556,21 @@ public:
   const char* start;
   const BucketDescriptor* descriptors;
   uint16_t nBuckets;
+
+  Kind bucketKind(int32_t bi) const {
+    return kindOf(descriptors[bi]);
+  }
+
+  const char* container(const BucketDescriptor& desc) const {
+    return start + (desc.offset & ~(BLOCK_ALIGN - 1));
+  }
+
+  // Run count of the run container in bucket bi.  The count is the block's
+  // last uint16, so it sits just before the next block (or the descriptors).
+  uint32_t runCount(int32_t bi) const {
+    const char* end = bi + 1 < nBuckets ? container(descriptors[bi + 1]) : (const char*)descriptors;
+    return ((const uint16_t*)end)[-1];
+  }
 
   BitSet() {
     // if nBuckets==0, none of the other pointers are touched
@@ -534,7 +598,10 @@ public:
     }
     // the size of all the buckets is the offset of the last bucket plus the size of that bucket
     auto lastDescriptor = descriptors[nBuckets - 1];
-    auto sizeOfAllBuckets = lastDescriptor.offset + blockBytes(lastDescriptor);
+    uint32_t lastBytes = kindOf(lastDescriptor) == RUN
+        ? runBlockBytes(((const uint16_t*)descriptors)[-1])
+        : blockBytes(lastDescriptor);
+    auto sizeOfAllBuckets = (lastDescriptor.offset & ~(BLOCK_ALIGN - 1)) + lastBytes;
     start = ((char*)descriptors) - sizeOfAllBuckets;
     assert((reinterpret_cast<uintptr_t>(start) & (BLOCK_ALIGN - 1)) == 0);
   }
@@ -550,7 +617,18 @@ public:
     if (count) {
       BucketDescriptor last;
       memcpy(&last, bytes.data() + payload + (count - 1) * sizeof(last), sizeof(last));
-      if (last.offset > payload || (size_t)blockBytes(last) != payload - last.offset) return false;
+      size_t offset = last.offset & ~(BLOCK_ALIGN - 1);
+      if ((last.offset & (BLOCK_ALIGN - 1) & ~RUN_FLAG) != 0 || offset > payload) return false;
+      size_t lastBytes = blockBytes(last);
+      if (kindOf(last) == RUN) {
+        // the run count is the payload's last uint16
+        if (payload - offset < BLOCK_ALIGN) return false;
+        uint16_t nRuns;
+        memcpy(&nRuns, bytes.data() + payload - sizeof(nRuns), sizeof(nRuns));
+        if (nRuns == 0 || nRuns > (uint32_t)last.size + 1) return false;
+        lastBytes = runBlockBytes(nRuns);
+      }
+      if (lastBytes != payload - offset) return false;
     } else if (payload != 0) {
       return false;
     }
@@ -586,9 +664,21 @@ public:
       // uint8_t wordShift;  // how much currWord as been right shifted already
     } DenseBucket;
 
+    // Also used for ALL_ONES buckets, as one run over ALL_ONES_RUN.
+    // 16 bytes, no bigger than SparseBucket: a larger union grows every
+    // iterator, and the array walks measurably slowed with it.
+    typedef struct {
+      const uint16_t *starts;  // run starts; the counts before each run follow at starts + nRuns
+      int32_t end;             // exclusive absolute end of the current run
+      int16_t index;           // current run, -1 before the first
+      uint16_t nRuns;
+    } RunBucket;
+    static_assert(sizeof(RunBucket) <= sizeof(SparseBucket));
+
     union Bucket {
       SparseBucket sparse;
       DenseBucket bits;
+      RunBucket run;
 
       Bucket() : sparse{nullptr, -1} {}
 
@@ -599,12 +689,17 @@ public:
       void setDense(Bits::word_type* words) {
         std::construct_at(&bits, DenseBucket{Bits(words)});
       }
+
+      void setRun(const uint16_t* starts, int32_t nRuns, int32_t end) {
+        std::construct_at(&run, RunBucket{starts, end, -1, (uint16_t)nRuns});
+      }
     } bucket;
 
     // enum that takes 16 bits
     enum BucketType : std::uint8_t {
       SPARSE,
-      DENSE
+      DENSE,
+      RUN
     };
 
     BucketType bucketType;
@@ -627,68 +722,146 @@ public:
       return curr;
     }
 
+    // The array and bitmap paths stay inline; entering a run or a run bucket
+    // is out of line (see nextBucket).
     int32_t next() {
-      switch (bucketType) {
-        case SPARSE:
-          if (bucket.sparse.index + 1 >= bucketSize) {  // this will trigger on first call
-            return nextBucket();
-          }
-          return sparseNext();
-        case DENSE:
-          return denseNextMaybe();
+      if (bucketType == SPARSE) {
+        if (bucket.sparse.index + 1 >= bucketSize) {  // this will trigger on first call
+          return nextBucket();
+        }
+        return sparseNext();
       }
-      std::unreachable();
+      if (bucketType == DENSE) {
+        return denseNextMaybe();
+      }
+      return runNext();
+    }
+
+    int32_t runNext() {
+      if (curr + 1 < bucket.run.end) {
+        return ++curr;
+      }
+      return runNextRun();
+    }
+
+    // Exclusive end of the members contiguous from val(), as far as the
+    // current container says so without scanning: the end of the current run
+    // in a run (or full) bucket, else val() + 1.  Lets a doc-at-a-time caller
+    // take a run in one step; advance(rangeEnd()) or next() then leaves it.
+    int32_t rangeEnd() const {
+      assert(curr >= 0 && curr != END);
+      return bucketType == RUN ? bucket.run.end : curr + 1;
+    }
+
+    // ORs the members in [min, max) at or after val() into words, bit 0
+    // standing for min, and leaves the iterator on the first member at or
+    // after max (END past the last), as a next() loop would. Arrays set a bit
+    // per member, bitmaps copy word-wise, runs fill whole words. The cursor
+    // carries over between consecutive windows, so no lookup repeats.
+    void fillWindow(std::span<uint64_t> words, int32_t min, int32_t max) {
+      assert((int64_t)words.size() * 64 >= (int64_t)max - min);
+      int32_t doc = curr;
+      if (doc >= max) return;
+      if (doc < min) doc = advance(min);
+      while (doc < max) {
+        int32_t hi = (int32_t)std::min<int64_t>(max, (int64_t)bucketBase + BUCKET_SIZE);
+        if (bucketType == SPARSE) {
+          int32_t i = bucket.sparse.index;
+          int32_t shift = bucketBase - min;
+          int32_t local = hi - bucketBase;
+          for (; i < bucketSize && bucket.sparse.values[i] < local; i++) {
+            int32_t bit = bucket.sparse.values[i] + shift;
+            words[(size_t)bit >> 6] |= 1ULL << (bit & 63);
+          }
+          bucket.sparse.index = i - 1;
+          doc = i < bucketSize ? sparseNext() : nextBucket();
+        } else if (bucketType == DENSE) {
+          orBits(words.data(), doc - min, bucket.bits.obs.words, doc - bucketBase, hi - doc);
+          curr = hi - 1;
+          doc = denseNextMaybe();
+        } else {
+          int32_t end = std::min(bucket.run.end, hi);
+          setBits(words.data(), doc - min, end - min);
+          if (bucket.run.end > hi) {
+            // the run goes on past the window
+            curr = doc = hi;
+            break;
+          }
+          curr = end - 1;
+          doc = runNextRun();
+        }
+      }
     }
 
     // Out of line: inlined into a caller's per-candidate loop, the bucket
     // advance and gallop crowd out the loop's registers, and whether GCC
     // inlines it there flips with unrelated code in the translation unit.
-    [[gnu::noinline]] int32_t advance(int32_t target) {
+    // noipa, not just noinline: interprocedural tuning to one caller made
+    // the copy the linker kept up to 50% slower for another.
+    [[gnu::noipa]] int32_t advance(int32_t target) {
       // If it would make it faster, we could also implement skipping-only iterators where we don't mix next() and advance()
       // We could also build a bucket index if the set will be used many times for skipping.
       // We could also try using interpolation to estimate where the value may lie.
       assert(target > curr);
       int32_t targetBase = target & BUCKET_MASK_UPPERBITS;
-      if (targetBase != bucketBase) {
-        if (!advanceBucket(targetBase)) {
-          curr = END;
-          return curr;
-        }
-        if (bucketBase > targetBase) {
-          // the current block we advanced to is larger than the target, so just return first doc of that block.
-          return next();
-        }
+      if (targetBase != bucketBase) [[unlikely]] {
+        return advanceToBucket(target);
       }
 
+      return advanceInBucket(target);
+    }
+
+    // advance() within the current bucket, which holds target's range.
+    int32_t advanceInBucket(int32_t target) {
       // now we are in the current block, but need to advance to the specific target within the block
-      switch (bucketType) {
-        case SPARSE: {
-          // Galloping search from the cursor: a forward iterator usually skips a
-          // small distance, so the target sits next to startPtr and gallop finds
-          // it in O(log skip) touching only warm nearby lines (see gallopLowerBound).
-          int lowerIdx = bucket.sparse.index + 1;
-          auto startPtr = bucket.sparse.values + lowerIdx;
-          auto endPtr = bucket.sparse.values + bucketSize;
-          uint16_t lowerBits = (uint16_t) target;
-          auto lowerBound = gallopLowerBound(startPtr, endPtr, lowerBits);
-          if (lowerBound == endPtr) {
-            // not found, so return the next val in the next bucket.
-            return nextBucket();
-          }
-          bucket.sparse.index = lowerIdx + (lowerBound - startPtr) - 1; // back up one so we can use sparseNext()
-          return sparseNext();
+      if (bucketType == SPARSE) [[likely]] {
+        // Galloping search from the cursor: a forward iterator usually skips a
+        // small distance, so the target sits next to startPtr and gallop finds
+        // it in O(log skip) touching only warm nearby lines (see gallopLowerBound).
+        int lowerIdx = bucket.sparse.index + 1;
+        auto startPtr = bucket.sparse.values + lowerIdx;
+        auto endPtr = bucket.sparse.values + bucketSize;
+        uint16_t lowerBits = (uint16_t) target;
+        auto lowerBound = gallopLowerBound(startPtr, endPtr, lowerBits);
+        if (lowerBound == endPtr) {
+          // not found, so return the next val in the next bucket.
+          return nextBucketFromAdvance();
         }
-        case DENSE:
-          curr = target - 1;
-          return denseNextMaybe();
+        bucket.sparse.index = lowerIdx + (lowerBound - startPtr) - 1; // back up one so we can use sparseNext()
+        return sparseNext();
       }
-      std::unreachable();
+      if (bucketType == DENSE) {
+        // A scalar scan: forward skips are short, and the vectorized
+        // nextSetBit loop inlined here costs the array path above ~10%.
+        auto local = (uint32_t)(target - bucketBase);
+        const Bits::word_type* words = bucket.bits.obs.words;
+        uint32_t w = local >> Bits::wordShift;
+        Bits::word_type word = words[w] >> (local & Bits::wordMask);
+        if (word != 0) {
+          curr = target + std::countr_zero(word);
+          return curr;
+        }
+#pragma GCC novector
+        for (w++; w < Bits::fixedNumWords; w++) {
+          if (words[w] != 0) {
+            curr = bucketBase + (int32_t)(w << Bits::wordShift) + std::countr_zero(words[w]);
+            return curr;
+          }
+        }
+        return nextBucketFromAdvance();
+      }
+      if (target < bucket.run.end) {
+        // still inside the current run (target > curr >= its start)
+        curr = target;
+        return curr;
+      }
+      return runAdvance(target);
     }
 
 
     // only valid if we are in a sparse bucket and there are more values to read in that bucket
     int32_t sparseNext() {
-      uint16_t nextInBucket = bucket.sparse.values[++bucket.sparse.index];
+      uint16_t nextInBucket = bucket.sparse.values[(uint32_t)++bucket.sparse.index];  // unsigned: a zero-extending index move is free, a sign extension is not
       curr = bucketBase + nextInBucket;
       return curr;
     }
@@ -718,16 +891,71 @@ public:
       return nextBucket();
     }
 
+    // Moves to the first value of the next run, or the next bucket. Once per
+    // run, so out of line.
+    [[gnu::noinline]] int32_t runNextRun() {
+      int32_t i = bucket.run.index + 1;
+      if (i >= bucket.run.nRuns) {
+        return nextBucket();
+      }
+      enterRun(i);
+      curr = bucketBase + bucket.run.starts[i];
+      return curr;
+    }
+
+    // target is in this run bucket and at or past the current run's end.
+    // Gallop the run starts from the cursor for the last run starting at or
+    // before target.
+    [[gnu::noinline]] int32_t runAdvance(int32_t target) {
+      int32_t from = bucket.run.index + 1;
+      const uint16_t* starts = bucket.run.starts;
+      const uint16_t* endPtr = starts + bucket.run.nRuns;
+      auto low = (uint16_t) target;
+      int32_t i = (int32_t)(gallopLowerBound(starts + from, endPtr, low) - starts);
+      if (i < bucket.run.nRuns && starts[i] == low) {
+        enterRun(i);
+        curr = target;
+        return curr;
+      }
+      if (i > from) {
+        // run i-1 starts before target; it may still cover it
+        enterRun(i - 1);
+        if (target < bucket.run.end) {
+          curr = target;
+          return curr;
+        }
+      }
+      if (i < bucket.run.nRuns) {
+        enterRun(i);
+        curr = bucketBase + starts[i];
+        return curr;
+      }
+      return nextBucketFromAdvance();
+    }
+
+    void enterRun(int32_t i) {
+      const uint16_t* counts = bucket.run.starts + bucket.run.nRuns;
+      int32_t nextCount = i + 1 < bucket.run.nRuns ? counts[i + 1] : bucketSize;
+      bucket.run.index = (int16_t)i;
+      bucket.run.end = bucketBase + bucket.run.starts[i] + nextCount - counts[i];
+    }
+
     // NOTE: if one is calling next() followed by rank(), it's more efficient to just increment the previous rank by 1.
     // This is only useful in conjunction with advance.
     int32_t rank() {
       // If we always want rank on every advance, we could do this more efficiently by updating the rank
       // in the advance method.
 
-      switch (bucketType) {
-        case SPARSE:
-          return bucketRank + bucket.sparse.index;
-        case DENSE:
+      if (bucketType == SPARSE) {
+        return bucketRank + bucket.sparse.index;
+      }
+      if (bucketType == RUN) [[unlikely]] {
+        // values before the run, plus the offset within it
+        int32_t i = bucket.run.index;
+        const uint16_t* counts = bucket.run.starts + bucket.run.nRuns;
+        return bucketRank + counts[i] + (curr - bucketBase - bucket.run.starts[i]);
+      }
+      {
           // if bit buckets were 64 byte aligned, then every miniblock of 8 words would be exactly a cache line.
           auto localIndex = uint16_t(curr);
           auto rankIdx = localIndex >> (Bits::wordShift + RANK_INDEX_SHIFT);
@@ -752,11 +980,13 @@ public:
           rankBase += std::popcount(bitsToTheRight);
           return bucketRank + rankBase;
       }
-      std::unreachable();
     }
 
 
   protected:
+    // Array and bitmap buckets are entered inline, as next() always did;
+    // run buckets out of line, so next() stays small enough to need no stack
+    // frame (a frame on every call cost the array walk ~20%).
     int32_t nextBucket() {
       if (bucketIdx+1 >= set->nBuckets) {
         curr = END;
@@ -768,18 +998,57 @@ public:
       const BucketDescriptor& desc = set->descriptors[bucketIdx];
       bucketBase = desc.upperBits << BUCKET_BITS;
       bucketSize = desc.size + 1;
+      if ((desc.offset & RUN_FLAG) || (uint32_t)bucketSize == BUCKET_SIZE) {
+        return enterRunBucket();
+      }
       if ((uint32_t)bucketSize <= BUCKET_SPARSE_MAX) {
         bucketType = SPARSE;
         bucket.setSparse((uint16_t*)(set->start + desc.offset));
         return sparseNext();
-      } else {
-        bucketType = DENSE;
-        assert((reinterpret_cast<uintptr_t>(set->start + desc.offset)
-                & (BLOCK_ALIGN - 1)) == 0);
-        bucket.setDense((Bits::word_type*)(set->start + desc.offset));
-        curr = bucketBase - 1;
-        return denseNext();
       }
+      bucketType = DENSE;
+      assert((reinterpret_cast<uintptr_t>(set->start + desc.offset)
+              & (BLOCK_ALIGN - 1)) == 0);
+      bucket.setDense((Bits::word_type*)(set->start + desc.offset));
+      curr = bucketBase - 1;
+      return denseNext();
+    }
+
+    // The rest of nextBucket() for a run or full bucket.
+    [[gnu::noinline]] int32_t enterRunBucket() {
+      bucketSetup(bucketIdx);
+      return firstInBucket();
+    }
+
+    // The first value of a bucket just set up (bucketSetup).
+    int32_t firstInBucket() {
+      if (bucketType == SPARSE) return sparseNext();
+      if (bucketType == DENSE) return denseNext();
+      enterRun(0);
+      curr = bucketBase + bucket.run.starts[0];
+      return curr;
+    }
+
+    // advance() to a target in a later bucket. Out of line, as are the other
+    // bucket changes below, so advance() keeps its registers for the search
+    // within a bucket.
+    [[gnu::noinline]] int32_t advanceToBucket(int32_t target) {
+      int32_t targetBase = target & BUCKET_MASK_UPPERBITS;
+      if (!advanceBucket(targetBase)) {
+        curr = END;
+        return curr;
+      }
+      if (bucketBase > targetBase) {
+        // the current block we advanced to is larger than the target, so just return first doc of that block.
+        return firstInBucket();
+      }
+      return advanceInBucket(target);
+    }
+
+    // nextBucket() for advance(), which is out of line already: inlined
+    // there, it crowds the registers of advance's own search.
+    [[gnu::noinline]] int32_t nextBucketFromAdvance() {
+      return nextBucket();
     }
 
     bool advanceBucket(int32_t targetBase) {
@@ -796,46 +1065,334 @@ public:
       return false;
     }
 
+    // Enters bucket bucketIndex positioned before its first value.
     void bucketSetup(int bucketIndex) {
       bucketIdx = bucketIndex;
       const BucketDescriptor& desc = set->descriptors[bucketIdx];
       bucketBase = desc.upperBits << BUCKET_BITS;
       bucketSize = desc.size + 1;
-      if ((uint32_t)bucketSize <= BUCKET_SPARSE_MAX) {
-        bucketType = SPARSE;
-        bucket.setSparse((uint16_t*)(set->start + desc.offset));
-      } else {
-        bucketType = DENSE;
-        assert((reinterpret_cast<uintptr_t>(set->start + desc.offset)
-                & (BLOCK_ALIGN - 1)) == 0);
-        bucket.setDense((Bits::word_type*)(set->start + desc.offset));
-        curr = bucketBase - 1;
+      curr = bucketBase - 1;
+      const char* data = set->container(desc);
+      switch (kindOf(desc)) {
+        case Kind::SPARSE:
+          bucketType = SPARSE;
+          bucket.setSparse((uint16_t*)data);
+          return;
+        case Kind::DENSE:
+          bucketType = DENSE;
+          assert((reinterpret_cast<uintptr_t>(data) & (BLOCK_ALIGN - 1)) == 0);
+          bucket.setDense((Bits::word_type*)data);
+          return;
+        case Kind::RUN:
+          bucketType = RUN;
+          bucket.setRun((const uint16_t*)data, (int32_t)set->runCount(bucketIdx), bucketBase);
+          return;
+        case Kind::ALL_ONES:
+          bucketType = RUN;
+          bucket.setRun(ALL_ONES_RUN, 1, bucketBase);
+          return;
       }
+      std::unreachable();
     }
 
   }; // end Iterator
 
+  // Word helpers for the range operations below. Bit i of a word array is
+  // bit (i & 63) of word i >> 6.
+
+  // Sets bits [from, to).
+  static void setBits(uint64_t* words, int64_t from, int64_t to) {
+    assert(from <= to);
+    if (from == to) return;
+    int64_t first = from >> 6;
+    int64_t last = (to - 1) >> 6;
+    uint64_t firstMask = ~0ULL << (from & 63);
+    uint64_t lastMask = ~0ULL >> (63 - ((to - 1) & 63));
+    if (first == last) {
+      words[first] |= firstMask & lastMask;
+      return;
+    }
+    words[first] |= firstMask;
+    for (int64_t w = first + 1; w < last; w++) words[w] = ~0ULL;
+    words[last] |= lastMask;
+  }
+
+  // Set bits in [from, to).
+  static int32_t countBits(const uint64_t* words, int64_t from, int64_t to) {
+    assert(from <= to);
+    if (from == to) return 0;
+    int64_t first = from >> 6;
+    int64_t last = (to - 1) >> 6;
+    uint64_t firstMask = ~0ULL << (from & 63);
+    uint64_t lastMask = ~0ULL >> (63 - ((to - 1) & 63));
+    if (first == last) return std::popcount(words[first] & firstMask & lastMask);
+    int32_t count = std::popcount(words[first] & firstMask);
+    for (int64_t w = first + 1; w < last; w++) count += std::popcount(words[w]);
+    return count + std::popcount(words[last] & lastMask);
+  }
+
+  // ORs n bits of src from srcBit into dest from destBit. Reads no src word
+  // past the last source bit.
+  static void orBits(uint64_t* dest, int64_t destBit, const uint64_t* src, int64_t srcBit, int64_t n) {
+    for (int64_t i = 0; i < n; i += 64) {
+      int64_t s = srcBit + i;
+      int64_t sw = s >> 6;
+      int32_t sh = (int32_t)(s & 63);
+      uint64_t v = src[sw] >> sh;
+      if (sh != 0 && (sw + 1) * 64 < srcBit + n) v |= src[sw + 1] << (64 - sh);
+      int64_t take = std::min<int64_t>(64, n - i);
+      if (take < 64) v &= (1ULL << take) - 1;
+      int64_t d = destBit + i;
+      int64_t dw = d >> 6;
+      int32_t dh = (int32_t)(d & 63);
+      dest[dw] |= v << dh;
+      if (dh != 0 && take > 64 - dh) dest[dw + 1] |= v >> (64 - dh);
+    }
+  }
+
+  // Whether any bucket is a run or full container: whether a range walk can
+  // take more than a doc at a time anywhere in the set.
+  bool hasRuns() const {
+    for (int32_t i = 0; i < nBuckets; i++) {
+      Kind kind = kindOf(descriptors[i]);
+      if (kind == RUN || kind == ALL_ONES) return true;
+    }
+    return false;
+  }
+
+  // Index of the first bucket holding values at or after doc, or nBuckets.
+  int32_t bucketAtOrAfter(int32_t doc) const {
+    auto upper = (uint16_t)((uint32_t)doc >> BUCKET_BITS);
+    int32_t lo = 0, hi = nBuckets;
+    while (lo < hi) {
+      int32_t mid = (lo + hi) >> 1;
+      if (descriptors[mid].upperBits < upper) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  // Calls fn(begin, end) for the ranges of consecutive members of bucket bi
+  // within its local [lo, hi), in order, with absolute doc ids. Ranges are
+  // maximal within the bucket, except that a bitmap reports them per word
+  // group it scans (adjacent ranges may touch).
+  template <class F>
+  void forEachBucketRange(int32_t bi, int32_t lo, int32_t hi, F&& fn) const {
+    const BucketDescriptor& desc = descriptors[bi];
+    int32_t base = (int32_t)desc.upperBits << BUCKET_BITS;
+    int32_t card = (int32_t)desc.size + 1;
+    const char* data = container(desc);
+    switch (kindOf(desc)) {
+      case SPARSE: {
+        const auto* values = (const uint16_t*)data;
+        int32_t i = (int32_t)(std::lower_bound(values, values + card, (uint16_t)lo) - values);
+        if (i >= card || values[i] >= hi) return;
+        int32_t begin = values[i], last = begin;
+        for (i++; i < card; i++) {
+          int32_t v = values[i];
+          if (v >= hi) break;
+          if (v != last + 1) {
+            fn(base + begin, base + last + 1);
+            begin = v;
+          }
+          last = v;
+        }
+        fn(base + begin, base + last + 1);
+        return;
+      }
+      case DENSE: {
+        const auto* words = (const uint64_t*)data;
+        int32_t runBegin = -1;
+        for (int32_t w = lo >> 6; w <= (hi - 1) >> 6; w++) {
+          uint64_t word = words[w];
+          if (w == lo >> 6) word &= ~0ULL << (lo & 63);
+          if (w == (hi - 1) >> 6) word &= ~0ULL >> (63 - ((hi - 1) & 63));
+          int32_t bit = 0;
+          while (bit < 64) {
+            if (runBegin < 0) {
+              uint64_t rest = word >> bit;
+              if (rest == 0) break;
+              bit += std::countr_zero(rest);
+              runBegin = w * 64 + bit;
+            }
+            uint64_t rest = ~word >> bit;
+            if (rest == 0) break;  // the run continues into the next word
+            bit += std::countr_zero(rest);
+            fn(base + runBegin, base + w * 64 + bit);
+            runBegin = -1;
+          }
+        }
+        if (runBegin >= 0) fn(base + runBegin, base + hi);
+        return;
+      }
+      case RUN: {
+        int32_t nRuns = (int32_t)runCount(bi);
+        const auto* starts = (const uint16_t*)data;
+        const auto* counts = starts + nRuns;
+        // the last run starting at or before lo may cover it
+        int32_t r = (int32_t)(std::upper_bound(starts, starts + nRuns, (uint16_t)lo) - starts);
+        if (r > 0) r--;
+        for (; r < nRuns && starts[r] < hi; r++) {
+          int32_t len = (r + 1 < nRuns ? counts[r + 1] : card) - counts[r];
+          int32_t begin = std::max<int32_t>(starts[r], lo);
+          int32_t end = std::min<int32_t>(starts[r] + len, hi);
+          if (begin < end) fn(base + begin, base + end);
+        }
+        return;
+      }
+      case ALL_ONES:
+        fn(base + lo, base + hi);
+        return;
+    }
+    std::unreachable();
+  }
+
+  // Calls fn(begin, end) for each maximal range [begin, end) of consecutive
+  // members in [min, max), in order. The range-level view of the set: a run
+  // or full bucket is one call however many members it has, so a consumer
+  // that can act on a doc range (fill words, sum a value span) skips the
+  // per-doc walk. Arrays and bitmaps yield their own runs, often one doc.
+  template <class F>
+  void forEachRange(int32_t min, int32_t max, F&& fn) const {
+    if (min >= max) return;
+    // Ranges are maximal within a bucket; only a range ending a bucket can
+    // continue into the next one. Buckets that cannot join call fn directly.
+    int32_t pendingBegin = -1, pendingEnd = -1;
+    auto emit = [&](int32_t begin, int32_t end) {
+      if (begin == pendingEnd) {
+        pendingEnd = end;
+        return;
+      }
+      if (pendingBegin >= 0) fn(pendingBegin, pendingEnd);
+      pendingBegin = begin;
+      pendingEnd = end;
+    };
+    for (int32_t bi = bucketAtOrAfter(min); bi < nBuckets; bi++) {
+      int32_t base = (int32_t)descriptors[bi].upperBits << BUCKET_BITS;
+      if (base >= max) break;
+      int32_t lo = std::max(min, base) - base;
+      int32_t hi = (int32_t)std::min<int64_t>(max, (int64_t)base + BUCKET_SIZE) - base;
+      bool joins = hi == (int32_t)BUCKET_SIZE && bi + 1 < nBuckets
+          && descriptors[bi + 1].upperBits == descriptors[bi].upperBits + 1
+          && (int64_t)base + BUCKET_SIZE < max
+          && holdsLocal(bi, BUCKET_SIZE - 1) && holdsLocal(bi + 1, 0);
+      if (pendingBegin < 0 && !joins) {
+        forEachBucketRange(bi, lo, hi, fn);
+        continue;
+      }
+      forEachBucketRange(bi, lo, hi, emit);
+      if (!joins) {
+        fn(pendingBegin, pendingEnd);
+        pendingBegin = pendingEnd = -1;
+      }
+    }
+    if (pendingBegin >= 0) fn(pendingBegin, pendingEnd);
+  }
+
+  // Whether bucket bi holds local value 0 or BUCKET_SIZE - 1 (its ends).
+  bool holdsLocal(int32_t bi, uint32_t local) const {
+    const BucketDescriptor& desc = descriptors[bi];
+    int32_t card = (int32_t)desc.size + 1;
+    const char* data = container(desc);
+    switch (kindOf(desc)) {
+      case SPARSE: {
+        const auto* values = (const uint16_t*)data;
+        return values[local == 0 ? 0 : card - 1] == local;
+      }
+      case DENSE:
+        return Bits((Bits::word_type*)data).get(local);
+      case RUN: {
+        int32_t nRuns = (int32_t)runCount(bi);
+        const auto* starts = (const uint16_t*)data;
+        if (local == 0) return starts[0] == 0;
+        // the last run ends at the bucket end
+        return starts[nRuns - 1] + card - starts[2 * nRuns - 1] == (int32_t)BUCKET_SIZE;
+      }
+      case ALL_ONES:
+        return true;
+    }
+    std::unreachable();
+  }
+
+  template <class F>
+  void forEachRange(F&& fn) const {
+    forEachRange(0, END, std::forward<F>(fn));
+  }
+
+  // ORs the members in [min, max) into words, bit 0 standing for base (min by
+  // default; base <= min). Bitmaps copy word-wise, run and full buckets fill
+  // whole words, arrays set bits.
+  void orWindow(std::span<uint64_t> words, int32_t min, int32_t max) const {
+    orWindow(words, min, max, min);
+  }
+
+  void orWindow(std::span<uint64_t> words, int32_t min, int32_t max, int32_t base) const {
+    assert(base <= min && min <= max);
+    assert((int64_t)words.size() * 64 >= (int64_t)max - base);
+    if (min >= max) return;
+    for (int32_t bi = bucketAtOrAfter(min); bi < nBuckets; bi++) {
+      const BucketDescriptor& desc = descriptors[bi];
+      int32_t bucketBase = (int32_t)desc.upperBits << BUCKET_BITS;
+      if (bucketBase >= max) break;
+      int32_t lo = std::max(min, bucketBase) - bucketBase;
+      int32_t hi = (int32_t)std::min<int64_t>(max, (int64_t)bucketBase + BUCKET_SIZE) - bucketBase;
+      switch (kindOf(desc)) {
+        case SPARSE: {
+          const auto* values = (const uint16_t*)container(desc);
+          int32_t card = (int32_t)desc.size + 1;
+          int32_t shift = bucketBase - base;
+          for (int32_t i = (int32_t)(std::lower_bound(values, values + card, (uint16_t)lo) - values);
+               i < card && values[i] < hi; i++) {
+            int32_t bit = values[i] + shift;
+            words[(size_t)bit >> 6] |= 1ULL << (bit & 63);
+          }
+          break;
+        }
+        case DENSE:
+          orBits(words.data(), (int64_t)bucketBase + lo - base, (const uint64_t*)container(desc), lo, hi - lo);
+          break;
+        default:
+          forEachBucketRange(bi, lo, hi, [&](int32_t begin, int32_t end) {
+            setBits(words.data(), begin - base, end - base);
+          });
+      }
+    }
+  }
+
   // Count an intersection without expanding compressed buckets. Dense
-  // buckets AND words; sparse buckets probe only their stored members.
+  // buckets AND words, sparse buckets probe their stored members, and run
+  // and full buckets count other's bits over each run.
   int32_t intersectionCardinality(const FixedBitSet& other) const {
     int32_t count = 0;
+    int32_t size = other.size();
     for (int32_t i = 0; i < nBuckets; i++) {
       const auto& desc = descriptors[i];
       int32_t base = (int32_t)desc.upperBits << BUCKET_BITS;
-      if (base >= other.size()) break;
-      int32_t card = (int32_t)desc.size + 1;
-      if (card <= (int32_t)BUCKET_SPARSE_MAX) {
-        const auto* values = (const uint16_t*)(start + desc.offset);
-        for (int32_t j = 0; j < card; j++) {
-          int32_t doc = base + values[j];
-          if (doc >= other.size()) break;
-          count += other.get(doc) != 0;
+      if (base >= size) break;
+      switch (kindOf(desc)) {
+        case SPARSE: {
+          int32_t card = (int32_t)desc.size + 1;
+          const auto* values = (const uint16_t*)container(desc);
+          for (int32_t j = 0; j < card; j++) {
+            int32_t doc = base + values[j];
+            if (doc >= size) break;
+            count += other.get(doc) != 0;
+          }
+          break;
         }
-      } else {
-        const auto* words = (const uint64_t*)(start + desc.offset);
-        int32_t offset = base >> 6;
-        int32_t end = std::min((int32_t)Bits::fixedNumWords, (int32_t)FixedBitSet::sizeInWords(other.size()) - offset);
-        for (int32_t j = 0; j < end; j++) count += std::popcount(words[j] & other.words[offset + j]);
+        case DENSE: {
+          const auto* words = (const uint64_t*)container(desc);
+          int32_t offset = base >> 6;
+          int32_t end = std::min((int32_t)Bits::fixedNumWords, (int32_t)FixedBitSet::sizeInWords(size) - offset);
+          for (int32_t j = 0; j < end; j++) count += std::popcount(words[j] & other.words[offset + j]);
+          break;
+        }
+        default: {
+          int32_t hi = (int32_t)std::min<int64_t>(size, (int64_t)base + BUCKET_SIZE) - base;
+          forEachBucketRange(i, 0, hi, [&](int32_t begin, int32_t end) {
+            count += countBits(other.words, begin, end);
+          });
+        }
       }
     }
     return count;
@@ -884,18 +1441,34 @@ protected:
     int32_t bucketBase = (int32_t)desc.upperBits << BUCKET_BITS;
     int32_t card = (int32_t)desc.size + 1;
     assert(localRank >= 0 && localRank < card);
-    if (card <= (int32_t)BUCKET_SPARSE_MAX) {
-      // Sparse bucket: a sorted uint16 array, so the localRank-th value is direct.
-      const uint16_t* vals = (const uint16_t*)(start + desc.offset);
-      return bucketBase + (int32_t)vals[localRank];
+    (void)card;
+    switch (kindOf(desc)) {
+      case SPARSE: {
+        // Sparse bucket: a sorted uint16 array, so the localRank-th value is direct.
+        const uint16_t* vals = (const uint16_t*)container(desc);
+        return bucketBase + (int32_t)vals[localRank];
+      }
+      case ALL_ONES:
+        return bucketBase + localRank;
+      case RUN: {
+        // The owning run is the last one whose count of earlier values is <= localRank.
+        int32_t nRuns = (int32_t)runCount(bi);
+        const uint16_t* starts = (const uint16_t*)container(desc);
+        const uint16_t* counts = starts + nRuns;
+        auto* up = luxir::BranchlessIndex<uint16_t>::upperBound(counts, (size_t)nRuns, localRank);
+        int32_t r = (int32_t)(up - counts) - 1;
+        return bucketBase + (int32_t)starts[r] + localRank - (int32_t)counts[r];
+      }
+      case DENSE:
+        break;
     }
     // Dense bucket: a bitset block followed by the cumulative-popcount rank index
     // (one uint16 per 1<<RANK_INDEX_SHIFT words; entry m == popcount of the words
     // before mini-block m, with the final mini-block intentionally uncounted).
     // Binary-search the index to the owning mini-block, scan its words to the
     // owning word, then select within that word.  Mirrors Iterator::rank().
-    assert((reinterpret_cast<uintptr_t>(start + desc.offset) & (BLOCK_ALIGN - 1)) == 0);
-    const Bits::word_type* words = (const Bits::word_type*)(start + desc.offset);
+    assert((reinterpret_cast<uintptr_t>(container(desc)) & (BLOCK_ALIGN - 1)) == 0);
+    const Bits::word_type* words = (const Bits::word_type*)container(desc);
     const uint16_t* rankIndexArr = denseRankIndex(words);
     // largest m with rankIndexArr[m] <= localRank == (first m with rankIndexArr[m] > localRank) - 1
     auto* up = luxir::BranchlessIndex<uint16_t>::upperBound(rankIndexArr, RANK_INDEX_ENTRIES, localRank);
@@ -924,21 +1497,26 @@ public:
 #endif
   }
 
-  // The number of bytes taken up by a block, including its alignment padding
-  // (every block occupies a multiple of BLOCK_ALIGN bytes - see the invariant
-  // comment above; the builder's flushBucket writes matching padding).
+  // The number of bytes taken up by a non-run block, including its alignment
+  // padding (every block occupies a multiple of BLOCK_ALIGN bytes - see the
+  // invariant comment above; the builder's flushBucket writes matching padding).
+  // A run block's size depends on its run count; see runBlockBytes().
   // NOTE: this requires knowing if a rank index is being used for dense blocks!
-  static constexpr int blockBytes(const BucketDescriptor& desc) {
-    int sz = (int)desc.size + 1;
-    if ((uint32_t)sz <= BUCKET_SPARSE_MAX) {
-      return (int)((sz * sizeof(uint16_t) + BLOCK_ALIGN - 1) & ~(size_t)(BLOCK_ALIGN - 1));
-    } else {
-      return DENSE_CONTAINER_SIZE;
+  static constexpr uint32_t blockBytes(const BucketDescriptor& desc) {
+    switch (kindOf(desc)) {
+      case SPARSE: return sparseBlockBytes((uint32_t)desc.size + 1);
+      case DENSE: return DENSE_CONTAINER_SIZE;
+      case ALL_ONES: return 0;
+      case RUN: break;
     }
+    return 0;  // a run block's size needs its run count
   }
 
 };
 
+
+static_assert(BitSet::runBlockBytes(BitSet::RUN_MAX) * 2 <= BitSet::DENSE_CONTAINER_SIZE);
+static_assert(BitSet::RUN_MAX * 2 * sizeof(uint16_t) <= BitSet::SPARSE_CONTAINER_SIZE);
 
 // Out-of-line so the by-value BitSet member has a complete type.  Still a nested
 // class of BitSet, so it retains access to BitSet::selectInBucket.  The scratch
@@ -1123,53 +1701,45 @@ protected:
     desc.size = bucketSize - 1;
     desc.offset = bucketStart;
 
-    if (bucketSize <= BitSet::BUCKET_SPARSE_MAX) {
-      // TODO: if (nVals <= 2) {}
-      writeSize = bucketSize * sizeof(uint16_t);
-      write((void *) values, writeSize);
-      // Pad every block to BLOCK_ALIGN so dense-bucket words (and the trailing
-      // descriptor array) stay 8-aligned; blockBytes() reports the padded size.
-      static constexpr char zeros[BitSet::BLOCK_ALIGN] = {};
-      uint32_t pad = (BitSet::BLOCK_ALIGN - (writeSize & (BitSet::BLOCK_ALIGN - 1)))
-                     & (BitSet::BLOCK_ALIGN - 1);
-      if (pad > 0) {
-        write((void *) zeros, pad);
-        writeSize += pad;
+    // Runs replace the array or bitmap only where they are smaller (and, for
+    // a bitmap, at most RUN_MAX runs; see there). Ties keep the array/bitmap.
+    if (bucketSize == BitSet::BUCKET_SIZE) {
+      // ALL_ONES: the descriptor alone says it all
+      writeSize = 0;
+    } else if (bucketSize <= BitSet::BUCKET_SPARSE_MAX) {
+      uint32_t nRuns = sparseRunCount();
+      if (BitSet::runBlockBytes(nRuns) < BitSet::sparseBlockBytes(bucketSize)) {
+        // the bitmap buffer is unused for a sparse bucket, so stage the runs there
+        auto* runs = (uint16_t*)bits.words;
+        sparseRuns(runs, nRuns);
+        writeSize = writeRuns(runs, nRuns);
+        desc.offset |= BitSet::RUN_FLAG;
+      } else {
+        // TODO: if (nVals <= 2) {}
+        writeSize = bucketSize * sizeof(uint16_t);
+        write((void *) values, writeSize);
+        // Pad every block to BLOCK_ALIGN so dense-bucket words (and the trailing
+        // descriptor array) stay 8-aligned; blockBytes() reports the padded size.
+        uint32_t pad = BitSet::sparseBlockBytes(bucketSize) - writeSize;
+        if (pad > 0) {
+          write((void *) zeros, pad);
+          writeSize += pad;
+        }
       }
     } else {
       // fill in the rest of the bits from the buffered values
       for (uint32_t i=0; i < BitSet::BUCKET_SPARSE_MAX; i++) {
         bits.set(values[i]);
       }
-
-      // TODO: store as negative set if too big
-      writeSize = Bits::sizeInBytes;
-
-      if (rankIndex) {
-        writeSize = BitSet::DENSE_CONTAINER_SIZE;
-        uint16_t* rankIndexArr = BitSet::denseRankIndex(bits.words);
-        uint16_t cumulativeRank = 0;
-        constexpr uint32_t wordsPerCount = (1<<BitSet::RANK_INDEX_SHIFT);
-        // The count represents the cumulative popcnt of the *previous* block, i.e. the first is 0.
-        // We could get rid of that count, at the cost of extra logic.  For iterators, we could also calculate rank
-        // from the nearest count (i.e. not always rounding down), but that logic would likely make things slower
-        // rather than faster. POPCNT on modern processors is fast and the extra branch mispredictions
-        // and code complexity prob wouldn't be worth it.
-        rankIndexArr[0] = 0;
-        // Don't count the last block... it would never be used in our current round-down scheme in the iterator.
-        // This also prevents cumulativeRank from overflowing 16 bits.  The other way to prevent it is to
-        // implement the all-bits-set optimization of skipping the block entirely.
-        for (uint32_t i=0; i<bits.fixedNumWords - wordsPerCount; i += wordsPerCount) {
-          int rank = 0;
-          for (uint32_t j=i; j < i + wordsPerCount; j++) {
-            rank += std::popcount(bits.words[j]);
-          }
-          cumulativeRank += rank;
-          rankIndexArr[(i>>BitSet::RANK_INDEX_SHIFT) + 1] = cumulativeRank;
-        }
+      uint32_t nRuns = denseRunCount();
+      if (nRuns <= BitSet::RUN_MAX) {
+        // the values are now in the bitmap, so stage the runs in their buffer
+        denseRuns(values, nRuns);
+        writeSize = writeRuns(values, nRuns);
+        desc.offset |= BitSet::RUN_FLAG;
+      } else {
+        writeSize = denseWrite();
       }
-
-      write(bits.words, writeSize);
     }
 
     numBuckets++;
@@ -1177,6 +1747,114 @@ protected:
     bucketSize = 0;
   }
 
+
+
+  static constexpr char zeros[BitSet::BLOCK_ALIGN] = {};
+
+  // Writes the bitmap container plus its rank index.
+  uint32_t denseWrite() {
+    uint32_t writeSize = Bits::sizeInBytes;
+
+    if (rankIndex) {
+      writeSize = BitSet::DENSE_CONTAINER_SIZE;
+      uint16_t* rankIndexArr = BitSet::denseRankIndex(bits.words);
+      uint16_t cumulativeRank = 0;
+      constexpr uint32_t wordsPerCount = (1<<BitSet::RANK_INDEX_SHIFT);
+      // The count represents the cumulative popcnt of the *previous* block, i.e. the first is 0.
+      // We could get rid of that count, at the cost of extra logic.  For iterators, we could also calculate rank
+      // from the nearest count (i.e. not always rounding down), but that logic would likely make things slower
+      // rather than faster. POPCNT on modern processors is fast and the extra branch mispredictions
+      // and code complexity prob wouldn't be worth it.
+      rankIndexArr[0] = 0;
+      // Don't count the last block... it would never be used in our current round-down scheme in the iterator.
+      // This also prevents cumulativeRank from overflowing 16 bits.
+      for (uint32_t i=0; i<bits.fixedNumWords - wordsPerCount; i += wordsPerCount) {
+        int rank = 0;
+        for (uint32_t j=i; j < i + wordsPerCount; j++) {
+          rank += std::popcount(bits.words[j]);
+        }
+        cumulativeRank += rank;
+        rankIndexArr[(i>>BitSet::RANK_INDEX_SHIFT) + 1] = cumulativeRank;
+      }
+    }
+
+    write(bits.words, writeSize);
+    return writeSize;
+  }
+
+  uint32_t sparseRunCount() const {
+    uint32_t nRuns = 1;
+    for (uint32_t i = 1; i < bucketSize; i++) {
+      nRuns += (uint32_t)values[i] != (uint32_t)values[i - 1] + 1;
+    }
+    return nRuns;
+  }
+
+  // A run starts at each set bit whose lower neighbor is clear.
+  uint32_t denseRunCount() const {
+    uint32_t nRuns = 0;
+    uint64_t carry = 0;
+    for (uint32_t i = 0; i < Bits::fixedNumWords; i++) {
+      uint64_t word = bits.words[i];
+      nRuns += std::popcount(word & ~((word << 1) | carry));
+      carry = word >> 63;
+    }
+    return nRuns;
+  }
+
+  // Fills runs[0, nRuns) with run starts and runs[nRuns, 2 * nRuns) with the
+  // number of values before each run.
+  void sparseRuns(uint16_t* runs, uint32_t nRuns) const {
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < bucketSize; i++) {
+      if (i == 0 || (uint32_t)values[i] != (uint32_t)values[i - 1] + 1) {
+        runs[k] = values[i];
+        runs[nRuns + k] = (uint16_t)i;
+        k++;
+      }
+    }
+    assert(k == nRuns);
+  }
+
+  void denseRuns(uint16_t* runs, [[maybe_unused]] uint32_t nRuns) const {
+    uint32_t k = 0, rank = 0, runStart = 0;
+    uint64_t carry = 0;
+    for (uint32_t i = 0; i < Bits::fixedNumWords; i++) {
+      uint64_t word = bits.words[i];
+      uint64_t lower = (word << 1) | carry;  // bit j holds bit j-1
+      uint64_t startBits = word & ~lower;
+      uint64_t endBits = ~word & lower;       // first clear bit after a run
+      carry = word >> 63;
+      // starts and ends alternate in bit order
+      for (uint64_t events = startBits | endBits; events != 0; events &= events - 1) {
+        uint32_t pos = (i << Bits::wordShift) + (uint32_t)std::countr_zero(events);
+        if (startBits & events & (~events + 1)) {
+          runStart = pos;
+          runs[k] = (uint16_t)pos;
+          runs[nRuns + k] = (uint16_t)rank;
+          k++;
+        } else {
+          rank += pos - runStart;
+        }
+      }
+    }
+    assert(k == nRuns);
+  }
+
+  // Writes a run container staged by sparseRuns/denseRuns: both arrays, zero
+  // padding, then the run count as the block's last uint16.
+  uint32_t writeRuns(uint16_t* runs, uint32_t nRuns) {
+    uint32_t arrayBytes = nRuns * 2 * sizeof(uint16_t);
+    uint32_t blockBytes = BitSet::runBlockBytes(nRuns);
+    write((void *) runs, arrayBytes);
+    uint32_t pad = blockBytes - arrayBytes - sizeof(uint16_t);
+    if (pad > 0) {
+      write((void *) zeros, pad);
+    }
+    auto count = (uint16_t)nRuns;
+    write(&count, sizeof(uint16_t));
+    return blockBytes;
+  }
 
   /* functions that need to be implemented by derived class
   void writeBytes(void* ptr, uint32_t nbytes) {

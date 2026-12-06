@@ -1904,11 +1904,7 @@ public:
         if (reader.docsReader().allRows()) {
           PointsMaterialize::setRun(bits, 0, segment.maxDoc());
         } else if (const auto* bitmap = reader.docsReader().bitset()) {
-          screaming::BitSet::Iterator iter(*bitmap);
-          for (int32_t doc = iter.next(); doc != screaming::BitSet::END;
-               doc = iter.next()) {
-            bits.set(doc);
-          }
+          bitmap->orWindow(words, 0, segment.maxDoc());
         }
 
         auto docScratch = pool.make_span<uint32_t>(points->maxPointsPerLeaf());

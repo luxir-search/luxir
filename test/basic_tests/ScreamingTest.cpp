@@ -3,6 +3,8 @@
 
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <iterator>
 #include <iostream>
 #include <vector>
 #include <random>
@@ -54,6 +56,7 @@ public:
     int base = 0; // the base of the current bucket
     int curr = -1;  // the current value added
     int nAdds = 0;
+    std::vector<int32_t> added;  // every value, in order
 
     explicit BldBase(const Rng& rng = LuxirTest::rng) : rng(rng) {
       buf.resize(screaming::BitSet::Bits::fixedNumWords);
@@ -72,6 +75,7 @@ public:
       curr = val;
       addHash = addHash * 31 + val;
       virtAdd(val);
+      added.push_back(val);
       nAdds++;
     }
 
@@ -142,11 +146,38 @@ public:
           // just over the number of entries to transition to a bitmap
           int card = (int) (screaming::BitSet::BUCKET_SPARSE_MAX + 1 + rng.rint(3));
           addSmallBucket(card);
-        } else {
+        } else if (r < 75) {
           // random bucket
           addMidBucket();
+        } else if (r < 90) {
+          addRunBucket(1 + rng.rint(3000));
+        } else {
+          addFullBucket(rng.rint(3));
         }
       }
+    }
+
+    // nRuns runs of random length at random spots, one per equal slice of the bucket.
+    void addRunBucket(int nRuns) {
+      if (base < 0) return;
+      int64_t slice = 65536 / nRuns;
+      for (int64_t r = 0; r < nRuns; r++) {
+        int64_t first = base + r * slice + rng.rint(slice / 2 + 1);
+        int64_t len = 1 + rng.rint(slice / 2 + 1);
+        for (int64_t v = first; v < first + len && v <= bucketMax(); v++) add((int)v);
+      }
+      nextBucket();
+    }
+
+    // The whole bucket, minus a few random holes.
+    void addFullBucket(int holes = 0) {
+      if (base < 0) return;
+      std::vector<int> skip;
+      for (int i = 0; i < holes; i++) skip.push_back(base + rng.rint(65536));
+      for (int64_t v = base; v <= bucketMax(); v++) {
+        if (std::find(skip.begin(), skip.end(), (int)v) == skip.end()) add((int)v);
+      }
+      nextBucket();
     }
 
     void addMidBucket() {
@@ -721,10 +752,9 @@ TEST_F(ScreamingTest, denseBucketAlignment) {
                   & (screaming::BitSet::BLOCK_ALIGN - 1), 0u);
     int denseSeen = 0;
     for (int i = 0; i < bs.nBuckets; i++) {
-      const auto& desc = bs.descriptors[i];
-      if ((uint32_t)desc.size + 1 > screaming::BitSet::BUCKET_SPARSE_MAX) {
+      if (bs.bucketKind(i) == screaming::BitSet::DENSE) {
         denseSeen++;
-        ASSERT_EQ(reinterpret_cast<uintptr_t>(bs.start + desc.offset)
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(bs.container(bs.descriptors[i]))
                       & (screaming::BitSet::BLOCK_ALIGN - 1), 0u);
       }
     }
@@ -827,6 +857,297 @@ TEST_F(ScreamingTest, select) {
   set.addSmallBucket((int)(screaming::BitSet::BUCKET_SPARSE_MAX + 1 + rng.rint(3))); // just-dense
   set.finishBuild();
   ASSERT_TRUE(set.verifyIteratorSkips());
+}
+
+// Each bucket gets the smallest container: array, bitmap, runs, or nothing
+// for a full bucket. Ties keep the array/bitmap, and a bitmap with more than
+// RUN_MAX runs stays a bitmap.
+TEST_F(ScreamingTest, containerKinds) {
+  using BS = screaming::BitSet;
+  auto addRange = [](BldBase& set, int first, int len) {
+    for (int v = first; v < first + len; v++) set.add(v);
+  };
+  SStreamBuilder set;
+  std::vector<BS::Kind> expected;
+  auto bucket = [&](BS::Kind kind, auto fill) {
+    fill();
+    set.nextBucket();
+    expected.push_back(kind);
+  };
+  bucket(BS::SPARSE, [&] { for (int i = 0; i < 100; i++) set.add(set.base + i * 7); });
+  bucket(BS::SPARSE, [&] { addRange(set, set.base, 4); });                // run 8 bytes == array 8
+  bucket(BS::RUN, [&] { addRange(set, set.base + 9, 5); });               // run 8 < array 16
+  bucket(BS::SPARSE, [&] { addRange(set, set.base, 2); addRange(set, set.base + 9, 2); }); // 16 vs 8
+  bucket(BS::RUN, [&] { addRange(set, set.base + 100, 3000); addRange(set, set.base + 5000, 1000); });
+  bucket(BS::DENSE, [&] { for (int i = 0; i < 65536; i += 2) set.add(set.base + i); });
+  bucket(BS::RUN, [&] { for (int i = 0; i < (int)BS::RUN_MAX; i++) addRange(set, set.base + i * 31, 5); });
+  bucket(BS::DENSE, [&] { for (int i = 0; i <= (int)BS::RUN_MAX; i++) addRange(set, set.base + i * 31, 5); });
+  // an array-sized bucket is not capped at RUN_MAX runs
+  bucket(BS::RUN, [&] { for (int i = 0; i < 1300; i++) addRange(set, set.base + i * 31, 3); });
+  bucket(BS::ALL_ONES, [&] { addRange(set, set.base, 65536); });
+  bucket(BS::RUN, [&] { addRange(set, set.base, 65535); });               // full but the last value
+  bucket(BS::RUN, [&] { addRange(set, set.base + 1, 65535); });           // full but the first value
+  bucket(BS::RUN, [&] { addRange(set, set.base, 300); addRange(set, set.base + 301, 65235); });
+  bucket(BS::ALL_ONES, [&] { addRange(set, set.base, 65536); });          // last bucket has no payload
+  set.finishBuild();
+
+  ASSERT_EQ((int)set.bitset->nBuckets, (int)expected.size());
+  for (int i = 0; i < (int)expected.size(); i++) {
+    EXPECT_EQ(expected[i], set.bitset->bucketKind(i)) << "bucket " << i;
+  }
+  ASSERT_TRUE(set.verifyIteratorSkips());
+
+  // Values of a run bucket and their neighbors, via advance from a fresh iterator.
+  for (int32_t target : {(4 << 16) + 99, (4 << 16) + 100, (4 << 16) + 3100, (4 << 16) + 4999,
+                         (4 << 16) + 5999, (4 << 16) + 6000, (12 << 16) + 300}) {
+    BS::Iterator it(*set.bitset);
+    auto lb = std::lower_bound(set.added.begin(), set.added.end(), target);
+    ASSERT_EQ(*lb, it.advance(target));
+    EXPECT_EQ((int32_t)(lb - set.added.begin()), it.rank());
+  }
+}
+
+namespace {
+
+using BS = screaming::BitSet;
+
+// Sorted values of one bucket at base whose container is `kind`.
+std::vector<int32_t> bucketOfKind(BS::Kind kind, int32_t base, Rng& rng) {
+  std::vector<int32_t> values;
+  switch (kind) {
+    case BS::SPARSE:
+      // isolated values: runs would cost twice the array
+      for (int32_t v = rng.rint(3); v < 65536; v += 2 + rng.rint(300)) values.push_back(base + v);
+      break;
+    case BS::DENSE:
+      // about half the bits, so thousands of runs
+      for (int32_t v = 0; v < 65536; v++) {
+        if (rng.rbool()) values.push_back(base + v);
+      }
+      break;
+    case BS::RUN: {
+      // a few long runs, one touching each end of the bucket some of the time
+      int32_t v = rng.rbool() ? 0 : rng.rint(500);
+      while (v < 65536) {
+        int32_t len = 1 + rng.rint(5000);
+        for (int32_t i = v; i < std::min(v + len, 65536); i++) values.push_back(base + i);
+        v += len + 1 + rng.rint(5000);
+      }
+      if (rng.rbool() && values.back() != base + 65535) {
+        for (int32_t i = 65000; i < 65536; i++) {
+          if (i > values.back() - base) values.push_back(base + i);
+        }
+      }
+      if (values.size() == 65536) values.pop_back();
+      break;
+    }
+    case BS::ALL_ONES:
+      for (int32_t v = 0; v < 65536; v++) values.push_back(base + v);
+      break;
+  }
+  return values;
+}
+
+struct KindSet {
+  std::string bytes;
+  BS set;
+  std::vector<int32_t> values;
+  std::vector<bool> member;  // reference, over [0, maxDoc)
+
+  KindSet(const std::vector<BS::Kind>& kinds, int32_t maxDoc, Rng& rng) : member((size_t)maxDoc) {
+    std::ostringstream out;
+    screaming::StringStreamBuilder builder(out);
+    for (size_t b = 0; b < kinds.size(); b++) {
+      for (int32_t v : bucketOfKind(kinds[b], (int32_t)b << 16, rng)) {
+        builder.add(v);
+        values.push_back(v);
+        member[(size_t)v] = true;
+      }
+    }
+    builder.flush();
+    bytes = out.str();
+    EXPECT_TRUE(set.set(std::span<const char>(bytes)));
+    EXPECT_TRUE(BS::validSize(0, bytes.size(), (uint32_t)values.size(), (uint32_t)maxDoc));
+    for (size_t b = 0; b < kinds.size(); b++) EXPECT_EQ(kinds[b], set.bucketKind((int32_t)b)) << b;
+  }
+};
+
+} // namespace
+
+// Every operation on every pair of container kinds (array, bitmap, runs,
+// full), against a std::vector<bool> reference: two sets whose bucket i holds
+// kinds (X, Y) for each pair.
+TEST_F(ScreamingTest, operationsAcrossContainerKinds) {
+  const std::vector<BS::Kind> all = {BS::SPARSE, BS::DENSE, BS::RUN, BS::ALL_ONES};
+  std::vector<BS::Kind> kindsA, kindsB;
+  for (BS::Kind a : all) {
+    for (BS::Kind b : all) {
+      kindsA.push_back(a);
+      kindsB.push_back(b);
+    }
+  }
+  int32_t maxDoc = (int32_t)kindsA.size() << 16;
+  Rng rng(17);
+  KindSet a(kindsA, maxDoc, rng), b(kindsB, maxDoc, rng);
+
+  // b as a FixedBitSet, filled through orWindow over odd-sized windows
+  screaming::RAMFixedBitSet bBits(maxDoc);
+  for (int32_t from = 0; from < maxDoc;) {
+    int32_t to = std::min(maxDoc, from + 1 + rng.rint(20000));
+    std::vector<uint64_t> window((size_t)(to - from + 63) / 64);
+    b.set.orWindow(window, from, to);
+    for (int32_t doc = from; doc < to; doc++) {
+      bool bit = (window[(size_t)(doc - from) >> 6] >> ((doc - from) & 63)) & 1;
+      ASSERT_EQ((bool)b.member[(size_t)doc], bit) << doc;
+      if (bit) bBits.set(doc);
+    }
+    from = to;
+  }
+
+  // Iterator::fillWindow over consecutive and gapped windows
+  for (KindSet* s : {&a, &b}) {
+    BS::Iterator it(s->set);
+    for (int32_t from = 0; from < maxDoc;) {
+      int32_t to = std::min(maxDoc, from + 1 + (int32_t)rng.rint(20000));
+      std::vector<uint64_t> window((size_t)(to - from + 63) / 64);
+      it.fillWindow(window, from, to);
+      for (int32_t doc = from; doc < to; doc++) {
+        bool bit = (window[(size_t)(doc - from) >> 6] >> ((doc - from) & 63)) & 1;
+        ASSERT_EQ((bool)s->member[(size_t)doc], bit) << doc;
+      }
+      auto next = std::lower_bound(s->values.begin(), s->values.end(), to);
+      ASSERT_EQ(next == s->values.end() ? BS::END : *next, it.val()) << to;
+      if (it.val() != BS::END) {
+        ASSERT_EQ((int32_t)(next - s->values.begin()), it.rank());
+      }
+      from = to + (rng.rbool() ? 0 : (int32_t)rng.rint(3000));
+    }
+  }
+
+  // iteration, rank, select and rangeEnd
+  for (KindSet* s : {&a, &b}) {
+    BS::Iterator it(s->set);
+    for (size_t i = 0; i < s->values.size(); i++) {
+      ASSERT_EQ(s->values[i], it.next());
+      ASSERT_EQ((int32_t)i, it.rank());
+      ASSERT_EQ(s->values[i], s->set.select((int32_t)i));
+      int32_t end = it.rangeEnd();
+      ASSERT_GT(end, s->values[i]);
+      ASSERT_LE(end - s->values[i], (int32_t)(s->values.size() - i));
+      ASSERT_EQ(s->values[i + (size_t)(end - s->values[i]) - 1], end - 1);
+    }
+    ASSERT_EQ(BS::END, it.next());
+    ASSERT_EQ((int32_t)s->values.size(), s->set.cardinality());
+  }
+
+  // advance to random targets, from a fresh and a walking iterator
+  for (KindSet* s : {&a, &b}) {
+    BS::Iterator walk(s->set);
+    int32_t target = 0;
+    while (true) {
+      target += 1 + rng.rint(rng.rbool() ? 40 : 9000);
+      if (target >= maxDoc) break;
+      auto lb = std::lower_bound(s->values.begin(), s->values.end(), target);
+      int32_t expected = lb == s->values.end() ? BS::END : *lb;
+      BS::Iterator fresh(s->set);
+      ASSERT_EQ(expected, fresh.advance(target)) << target;
+      if (walk.val() < target) {
+        ASSERT_EQ(expected, walk.advance(target)) << target;
+      }
+      if (expected == BS::END) break;
+      ASSERT_EQ((int32_t)(lb - s->values.begin()), fresh.rank());
+      ASSERT_EQ((int32_t)(lb - s->values.begin()), walk.rank());
+      target = walk.val();
+    }
+  }
+
+  // forEachRange: whole set and random windows, maximal ranges
+  for (KindSet* s : {&a, &b}) {
+    for (int trial = 0; trial < 40; trial++) {
+      int32_t min = trial == 0 ? 0 : rng.rint(maxDoc);
+      int32_t max = trial == 0 ? maxDoc : min + rng.rint(maxDoc - min + 1);
+      std::vector<bool> got((size_t)maxDoc);
+      int32_t lastEnd = -1;
+      s->set.forEachRange(min, max, [&](int32_t begin, int32_t end) {
+        ASSERT_LT(lastEnd, begin);  // maximal: never touching the previous range
+        ASSERT_LT(begin, end);
+        ASSERT_LE(min, begin);
+        ASSERT_LE(end, max);
+        for (int32_t d = begin; d < end; d++) got[(size_t)d] = true;
+        lastEnd = end;
+      });
+      for (int32_t d = min; d < max; d++) ASSERT_EQ((bool)s->member[(size_t)d], (bool)got[(size_t)d]) << d;
+    }
+  }
+
+  // intersections: leapfrog, union, and intersectionCardinality, whole and truncated
+  std::vector<int32_t> expected;
+  std::set_intersection(a.values.begin(), a.values.end(), b.values.begin(), b.values.end(),
+                        std::back_inserter(expected));
+  std::vector<int32_t> got;
+  BS::Iterator ia(a.set), ib(b.set);
+  int32_t x = ia.next(), y = ib.next();
+  while (x != BS::END && y != BS::END) {
+    if (x < y) {
+      x = ia.advance(y);
+    } else if (y < x) {
+      y = ib.advance(x);
+    } else {
+      got.push_back(x);
+      x = ia.next();
+      y = ib.next();
+    }
+  }
+  EXPECT_EQ(expected, got);
+  EXPECT_EQ((int32_t)expected.size(), a.set.intersectionCardinality(bBits));
+  for (int32_t size : {1, 65536, 65537, 5 * 65536 + 77, maxDoc - 1}) {
+    screaming::RAMFixedBitSet prefix(size);
+    for (int32_t doc = 0; doc < size; doc++) {
+      if (bBits.get(doc)) prefix.set(doc);
+    }
+    int32_t count = (int32_t)(std::lower_bound(expected.begin(), expected.end(), size) - expected.begin());
+    EXPECT_EQ(count, a.set.intersectionCardinality(prefix)) << size;
+  }
+
+  std::vector<int32_t> expectedUnion;
+  std::set_union(a.values.begin(), a.values.end(), b.values.begin(), b.values.end(),
+                 std::back_inserter(expectedUnion));
+  got.clear();
+  BS::Iterator ua(a.set), ub(b.set);
+  x = ua.next();
+  y = ub.next();
+  while (x != BS::END || y != BS::END) {
+    int32_t v = std::min(x, y);
+    got.push_back(v);
+    if (x == v) x = ua.next();
+    if (y == v) y = ub.next();
+  }
+  EXPECT_EQ(expectedUnion, got);
+}
+
+// A run container's count trailer is validated when the set is opened.
+TEST_F(ScreamingTest, runTrailerValidation) {
+  SStreamBuilder set;
+  for (int v = 10; v < 5000; v++) set.add(v);
+  set.finishBuild();
+  ASSERT_EQ(BS::RUN, set.bitset->bucketKind(0));
+  std::string bytes = set.resultStr;
+  BS bits;
+  EXPECT_TRUE(bits.set(std::span<const char>(bytes)));
+  size_t trailer = bytes.size() - sizeof(uint16_t) - sizeof(BS::BucketDescriptor) - sizeof(uint16_t);
+  for (uint16_t nRuns : {0, 2, 9}) {
+    std::string bad = bytes;
+    memcpy(&bad[trailer], &nRuns, sizeof(nRuns));
+    EXPECT_FALSE(bits.set(std::span<const char>(bad))) << nRuns;
+  }
+  // full buckets carry no payload
+  SStreamBuilder full;
+  for (int v = 0; v < 2 * 65536; v++) full.add(v);
+  full.finishBuild();
+  EXPECT_EQ(2 + 2 * sizeof(BS::BucketDescriptor), full.resultStr.size());
+  EXPECT_TRUE(BS::validSize(0, full.resultStr.size(), 2 * 65536, 3 * 65536));
+  EXPECT_TRUE(bits.set(std::span<const char>(full.resultStr)));
+  EXPECT_TRUE(full.verifyIteratorSkips());
 }
 
 TEST_F(ScreamingTest, selectSingleValue) {
