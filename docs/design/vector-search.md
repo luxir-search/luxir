@@ -377,24 +377,42 @@ The Cohere-768 cosine comparison motivating PQ's automatic `m=96` is:
 ## Build Policy
 
 Build policy is per segment and size based. An IVF overlay is attempted only
-when the segment has enough vectors to satisfy the codec's training floor and
-enough `N * dims` scan cost to justify an ANN index. Segments below either
-threshold stay on the flat-over-column path. This mixed composition is normal:
-a query can use FAISS for large segments and exact column scan for small
-segments.
+when the segment has enough vectors to satisfy the codec's training floor.
+Segments below it stay on the flat-over-column path. This mixed composition is
+normal: a query can use FAISS for large segments and exact column scan for
+small segments.
 
-The floors differ per codec for different reasons. PQ must train 2^bits
-centroids per sub-quantizer, and FAISS wants 39 points per centroid, so 8-bit
-PQ needs about 10k vectors. RaBitQ trains only the IVF centroids, which 39
-points each cover from about 1.5k vectors, but training is not what binds. The
-original floor calibration also predates the dimensions-scaled probe policy:
-at `nlist = sqrt(N)`, `sqrt(nlist)` lists probed at every dimensionality and
-about 194 candidates rescored for k=10, a single-threaded standalone FAISS
-measurement found the exact scan faster than an IVF+RaBitQ probe plus rescore below
-roughly 8k vectors, at both 768 dims (4k vectors: 0.25 ms exact vs 0.61 ms
-IVF; 16k: 1.74 ms vs 0.38 ms) and 128 dims (4k: 0.04 ms vs 0.07 ms; 8k:
-0.10 ms vs 0.06 ms). The retained RaBitQ floor is 8192 vectors, close to the
-PQ floor, and the exact path keeps small segments exact.
+The floors differ per codec. PQ must train 2^bits centroids per sub-quantizer,
+and FAISS wants 39 points per centroid, so 8-bit PQ needs about 10k vectors.
+RaBitQ trains only the IVF centroids, which 39 points each cover from about
+1.5k vectors; its floor is 1024. There is no separate `N * dims` scan-cost
+threshold.
+
+An earlier RaBitQ floor of 8192 came from a standalone single-index
+measurement: below about 8k vectors an exact scan beat an IVF+RaBitQ probe
+plus rescore, because one probe pays the request's whole fixed IVF cost. Inside
+a larger collection that cost is already paid, and a small exact segment
+costs far more than its probe. A log-merge layout leaves up to nine segments
+per level unmerged, so after loading a large index typically carries tens of
+thousands of vectors in sub-8k segments. Scanned exactly they dominated kNN
+CPU. Per query at default effort, before and after this floor
+(`Tuning/BM_VectorKnnLayout`, one large segment plus log-merge tiers):
+4.11 ms vs 0.45 ms on Cohere 768-d (100k vectors, nine 5k segments), 7.32 ms
+vs 2.51 ms on GIST 960-d (1M, tiers of 49k, 4.7k and 443) and 0.98 ms vs
+0.61 ms on SIFT 128-d (same shape), with recall@10 equal or higher
+(0.957 vs 0.966, 0.965 vs 0.967, 0.969 vs 0.970). A merged index and
+segments that already had overlays do the same work as before.
+
+Two query-side rules keep small data at its previous recall. A field with
+fewer than `Tuning::exactBelowVectors` (8192) live vectors is routed exactly
+under AUTO routing, so a small collection keeps exact results. At default
+effort, an IVF segment under `Tuning::segmentMinListMaxVectors` (8192)
+vectors probes at least `segmentMinListScale * dimFactor * sqrt(nlist)` of its
+best lists (scale 0.5), outside the shared scan budget. The shared fraction
+is merge-stable in cost but not in recall: a small segment's few coarse lists
+approximate the query's neighborhood worse than a large index's many lists,
+so at the same fraction scanned it loses recall. Larger segments, and merged
+indexes, keep the shared fraction unchanged.
 
 The training set is a strided sample across the segment's vector values, not
 a prefix sample. This avoids training only on the oldest values when data
