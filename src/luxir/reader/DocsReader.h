@@ -59,6 +59,8 @@ public:
 };
 
 // Interprets a persisted BitSet using a detached tail and checked container views.
+// A visit can emit ranks and then throw on a later check, so emitted ranks are
+// provisional until the visit returns.
 class BitmapLocator {
   using Bitmap = screaming::BitSet;
   using Word = Bitmap::Bits::word_type;
@@ -135,6 +137,8 @@ public:
     int previous = -1;
     size_t at = 0;
     if (rows && (uint32_t)doc(rows - 1) >= maxDoc) context.invalid("doc outside sparse bitmap");
+    auto nextDoc = [&] { return at < rows ? (uint32_t)doc(at) : maxDoc; };
+    uint32_t next = nextDoc();
     for (uint32_t i = 0; i < count; ++i) {
       auto entry = loadUnaligned<Bitmap::BucketDescriptor>(directory + i * sizeof(Bitmap::BucketDescriptor));
       uint32_t base = (uint32_t)entry.upperBits << Bitmap::BUCKET_BITS;
@@ -146,11 +150,19 @@ public:
       if (entry.offset != offset || offset % Bitmap::BLOCK_ALIGN || padded > payloadEnd - offset) {
         context.invalid("invalid sparse bitmap container extent");
       }
-      if (at < rows && (uint32_t)doc(at) < base + domain) {
-        auto first = lower(at, rows, base, doc);
-        auto end = lower(first, rows, base + domain, doc);
-        if (first < end) visit(Bucket{base, domain, prefix, card, {offset, padded}}, first, end);
-        at = end;
+      uint32_t endDoc = base + domain;
+      if (next < base) {
+        at = lower(at + 1, rows, base, doc);
+        next = nextDoc();
+      }
+      if (next < endDoc) {
+        auto first = at++;
+        next = nextDoc();
+        if (next < endDoc) {
+          at = lower(at + 1, rows, endDoc, doc);
+          next = nextDoc();
+        }
+        visit(Bucket{base, domain, prefix, card, {offset, padded}}, first, at);
       }
       offset += padded;
       prefix += card;
@@ -164,7 +176,9 @@ public:
     while (first < end) {
       uint32_t group = ((uint32_t)doc(first) - bucket.base) / groupBits;
       uint32_t word = group * groupWords;
-      auto next = lower(first + 1, end, bucket.base + (group + 1) * groupBits, doc);
+      auto next = first + 1;
+      uint32_t limit = bucket.base + (group + 1) * groupBits;
+      if (next < end && (uint32_t)doc(next) < limit) next = lower(next + 1, end, limit, doc);
       auto words = ((uint32_t)doc(next - 1) - bucket.base) / wordBits - word + 1;
       visit(Group{word,
                   {bucket.extent.offset + Bitmap::RANK_INDEX_OFFSET + group * sizeof(uint16_t), sizeof(uint16_t)},
@@ -184,23 +198,27 @@ public:
     emit(row, rank);
   }
 
+  void checkIds(const Bucket& bucket, auto&& id) const {
+    // Strict increase makes the final ID a bound for the entire array.
+    // The reduction lets the compiler compare adjacent lanes in parallel.
+    uint16_t nonIncreasing = 0;
+    for (size_t i = 1; i < bucket.count; ++i) nonIncreasing |= (uint16_t)(id(i - 1) >= id(i));
+    if (nonIncreasing || id(bucket.count - 1) >= bucket.domain) context.invalid("invalid sparse bitmap ID array");
+  }
+
   void visitIds(const Bucket& bucket, ReadView ids, size_t first, size_t end, RankOrder& order,
                 auto&& doc, auto&& emit) const {
     if (ids.size() != bucket.ids().bytes) context.invalid("short sparse bitmap ID array");
     auto id = [&](size_t i) { return loadUnaligned<uint16_t>(ids.data() + i * sizeof(uint16_t)); };
-    int previous = -1;
-    for (size_t i = 0; i < bucket.count; ++i) {
-      auto next = id(i);
-      if (next <= previous || next >= bucket.domain) context.invalid("invalid sparse bitmap ID array");
-      previous = next;
-    }
+    checkIds(bucket, id);
     size_t at = 0;
     while (first < end) {
       uint32_t target = doc(first);
-      auto next = lower(first + 1, end, target + 1, doc);
       uint32_t low = target - bucket.base;
       at = lower(at, bucket.count, low, id);
       if (at == bucket.count) return;
+      auto next = first + 1;
+      if (next < end && (uint32_t)doc(next) == target) next = lower(next + 1, end, target + 1, doc);
       if (id(at) == low) {
         for (size_t row = first; row < next; ++row) emitRank(bucket, order, target, (uint32_t)at, row, emit);
       }
@@ -225,28 +243,32 @@ public:
         (start < observed.end || prefix < observed.count || prefix - observed.count > start - observed.end)) {
       context.invalid("sparse bitmap checkpoint contradicts observed words");
     }
+    auto nextDoc = [&] { return first < end ? (uint32_t)doc(first) - bucket.base : UINT32_MAX; };
+    uint32_t target = nextDoc();
     uint32_t wordIndex = group.firstWord;
     uint32_t wordCount = (uint32_t)(words.size() / sizeof(Word));
+    uint32_t lastBase = (wordIndex + wordCount - 1) * wordBits;
+    if (lastBase >= bucket.domain) context.invalid("sparse bitmap word outside bucket");
+    uint32_t lastUsed = std::min(wordBits, bucket.domain - lastBase);
+    if (lastUsed < wordBits && (loadUnaligned<Word>(words.data() + words.size() - sizeof(Word)) >> lastUsed)) {
+      context.invalid("invalid sparse bitmap rank group cardinality");
+    }
     for (uint32_t i = 0; i < wordCount; ++i, ++wordIndex) {
       uint32_t base = wordIndex * wordBits;
-      if (base >= bucket.domain) context.invalid("sparse bitmap word outside bucket");
       Word word = loadUnaligned<Word>(words.data() + i * sizeof(Word));
-      uint32_t used = std::min(wordBits, bucket.domain - base);
-      uint32_t after = prefix + std::popcount(word);
-      if ((used < wordBits && (word >> used)) || !possible(after, base + used)) {
-        context.invalid("invalid sparse bitmap rank group cardinality");
+      while (target - base < wordBits) {
+        Word bit = Word(1) << (target - base);
+        if (word & bit) emitRank(bucket, order, bucket.base + target, prefix + std::popcount(word & (bit - 1)), first, emit);
+        ++first;
+        target = nextDoc();
       }
-      for (; first < end; ++first) {
-        uint32_t target = doc(first);
-        uint32_t low = target - bucket.base - base;
-        if (low >= wordBits) break;
-        Word bit = Word(1) << low;
-        if (word & bit) emitRank(bucket, order, target, prefix + std::popcount(word & (bit - 1)), first, emit);
-      }
-      prefix = after;
+      prefix += std::popcount(word);
     }
+    uint32_t observedEnd = lastBase + lastUsed;
+    // Consumed ones and zeros only increase. Check both cumulative limits once.
+    if (!possible(prefix, observedEnd)) context.invalid("invalid sparse bitmap rank group cardinality");
     if (first != end) context.invalid("sparse bitmap rank group does not cover docs");
-    order.dense = {bucket.base, std::min(wordIndex * wordBits, bucket.domain), prefix};
+    order.dense = {bucket.base, observedEnd, prefix};
   }
 
   void visitContainer(const Bucket& bucket, ReadView container, size_t first, size_t end,

@@ -519,6 +519,58 @@ TEST_F(ScreamingTest, RejectsMalformedDetachedBitmap) {
   }
 }
 
+TEST_F(ScreamingTest, ChecksUnvisitedSparseIds) {
+  constexpr int count = 131;
+  constexpr int maxDoc = 512;
+  std::ostringstream out;
+  screaming::StringStreamBuilder builder(out);
+  for (int i = 0; i < count; ++i) builder.add(i * 2);
+  builder.flush();
+  auto bytes = out.str();
+  BitmapLocator locator(bytes.size(), maxDoc, count, count, {});
+  auto rank = [&](ReadView view) {
+    BitmapLocator::RankOrder order;
+    int actual = -1;
+    auto doc = [](size_t) { return 2; };
+    locator.visitBuckets(locator.tail().in(view), 1, doc, [&](auto bucket, size_t first, size_t end) {
+      locator.visitIds(bucket, bucket.ids().in(view), first, end, order, doc,
+                       [&](size_t, uint32_t rank) { actual = (int)rank; });
+    });
+    return actual;
+  };
+  EXPECT_EQ(1, rank(bytes));
+  for (auto [position, value] : {std::pair(32, 62), {64, 125}, {count - 1, maxDoc}}) {
+    SCOPED_TRACE(position);
+    auto damaged = bytes;
+    auto id = (uint16_t)value;
+    std::memcpy(damaged.data() + position * sizeof(id), &id, sizeof(id));
+    EXPECT_THROW(rank(damaged), SegmentCorruptError);
+  }
+}
+
+TEST_F(ScreamingTest, DenseLastWordChecksDomainAndCardinality) {
+  constexpr int count = 4097;
+  std::ostringstream out;
+  screaming::StringStreamBuilder builder(out);
+  for (int i = 0; i < count; ++i) builder.add(i);
+  builder.flush();
+  auto bytes = out.str();
+  BitmapLocator locator(bytes.size(), 4112, count, count, {});
+  auto read = [&](ReadView view) {
+    BitmapLocator::RankOrder order;
+    auto doc = [](size_t) { return 4096; };
+    locator.visitBuckets(locator.tail().in(view), 1, doc, [&](auto bucket, size_t first, size_t end) {
+      locator.visitContainer(bucket, bucket.extent.in(view), first, end, order, doc, [](auto, auto) {});
+    });
+  };
+  EXPECT_NO_THROW(read(bytes));
+  for (auto word : {uint64_t(1) | (uint64_t(1) << 8), uint64_t(1) | (uint64_t(1) << 16)}) {
+    auto damaged = bytes;
+    std::memcpy(damaged.data() + 4096 / 8, &word, sizeof(word));
+    EXPECT_THROW(read(damaged), SegmentCorruptError);
+  }
+}
+
 TEST_F(ScreamingTest, DenseCheckpointMustAgreeWithConsumedWords) {
   constexpr int count = 8192;
   std::ostringstream out;

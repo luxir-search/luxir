@@ -4357,11 +4357,17 @@ TEST_P(RetrievalBatchTest, SparseNumericProjection) {
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(4);
+  constexpr std::array density = {1, 10, 100, 500, 990};
+  constexpr std::array<std::string_view, 5> names = {"tiny_i", "thin_i", "sparse_i", "half_i", "near_i"};
   for (int seg = 0; seg < 2; ++seg) {
     std::vector<Doc> docs;
-    for (int i = 0; i < 24; ++i) {
-      auto doc = flatdoc("id", std::format("{}-{}", seg, i), "order_i", (int64_t)(i % 5));
-      if (i % 2 == 0) doc.emplace_back("sparse_i", (int64_t)(i == 0 ? 0 : seg * 100 - i));
+    for (int i = 0; i < 1000; ++i) {
+      auto doc = flatdoc("id", std::format("{}-{:04}", seg, i), "order_i", (int64_t)((i * 113) % 1000));
+      for (size_t f = 0; f < names.size(); ++f) {
+        if (i % (1000 / density[f]) == 0 && (density[f] != 990 || i % 100 != 99)) {
+          doc.emplace_back(std::string(names[f]), (int64_t)(i == 0 ? 0 : seg * 100 - i));
+        }
+      }
       docs.push_back(std::move(doc));
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
@@ -4371,30 +4377,30 @@ TEST_P(RetrievalBatchTest, SparseNumericProjection) {
   auto direct = std::make_shared<IndexReader>(*source, snapshot);
   for (bool headroom : {false, true}) {
     auto counts = cache(headroom);
-    MixedDirectory directory(source, counts, std::string(direct->segments()[0].segmentCore().segmentName()));
+    MixedDirectory directory(source, counts, std::string(direct->segments()[1].segmentCore().segmentName()));
     auto cached = std::make_shared<IndexReader>(directory, snapshot);
     for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS}) {
-      auto query = [&](const auto& reader) {
-        auto req = localReq(helper.getSearchEngine());
-        req->reader = reader;
-        auto& top = req->topDocs().allQuery().fields({"id", "sparse_i"}).limit(48).documentFormat(format);
-        qb::sort(top, "order_i", qb::DESC);
-        req->execute(-1);
-        return req;
-      };
-      auto expected = query(direct);
-      auto actual = query(cached);
-      ASSERT_OK(expected);
-      ASSERT_OK(actual);
-      auto output = actual->getAllDocs();
-      EXPECT_EQ(rows(expected->getAllDocs()), rows(output));
-      int zero = 0, missing = 0;
-      for (const auto& doc : output) {
-        if (auto* value = find(doc, "sparse_i")) zero += *value == FieldVal((int64_t)0);
-        else ++missing;
+      for (bool scatter : {false, true}) {
+        auto query = [&](const auto& reader) {
+          auto req = localReq(helper.getSearchEngine());
+          req->reader = reader;
+          auto& top = req->topDocs().allQuery().fields(
+              {"id", "tiny_i", "thin_i", "sparse_i", "half_i", "near_i"}).limit(100).documentFormat(format);
+          qb::sort(top, scatter ? "order_i" : "id", qb::ASC);
+          req->execute(-1);
+          return req;
+        };
+        auto expected = query(direct);
+        auto actual = query(cached);
+        ASSERT_OK(expected);
+        ASSERT_OK(actual);
+        EXPECT_EQ(rows(expected->getAllDocs()), rows(actual->getAllDocs()));
+        auto before = counts->sourceReads();
+        auto repeat = query(cached);
+        ASSERT_OK(repeat);
+        EXPECT_EQ(rows(expected->getAllDocs()), rows(repeat->getAllDocs()));
+        EXPECT_EQ(before, counts->sourceReads());
       }
-      EXPECT_EQ(2, zero);
-      EXPECT_EQ(24, missing);
     }
   }
 }
@@ -4438,8 +4444,12 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
   std::vector<FileDescriptor> files;
   ASSERT_TRUE(writer.finish(nullptr, &files));
   auto source = SegmentCore::source(1, 1, writer.catalogRange(), docs, files);
-  enum class Case { COLD, LATE_HOLE, EMPTY, CANCEL, RECLAIM, FINITE, REFUSED };
-  for (auto scenario : {Case::COLD, Case::LATE_HOLE, Case::EMPTY, Case::CANCEL, Case::RECLAIM, Case::FINITE, Case::REFUSED}) {
+  auto direct = SegmentCore::create(*dir, 1, 1, source);
+  auto& directPostings = direct->rootReader();
+  IntColReader oracle(directPostings, *directPostings.fieldInfo("sparse_i"));
+  enum class Case { COLD, LATE_HOLE, PRESENCE_PREFIX, VALUE_PREFIX, EMPTY, CANCEL, RECLAIM, FINITE, REFUSED };
+  for (auto scenario : {Case::COLD, Case::LATE_HOLE, Case::PRESENCE_PREFIX, Case::VALUE_PREFIX,
+                        Case::EMPTY, Case::CANCEL, Case::RECLAIM, Case::FINITE, Case::REFUSED}) {
     SCOPED_TRACE((int)scenario);
     auto counts = cache(scenario == Case::LATE_HOLE && GetParam());
     StrictDirectory directory(dir, counts, StrictWholeFiles::DENY);
@@ -4449,11 +4459,23 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
     auto bitmap = info.docsBitmap();
     ASSERT_NE(bitmap.location.filenum(), info.numberColumn()->index().location.filenum());
     auto bitmapPart = core->part(bitmap, PartKind::DOCS_BITMAP);
-    if (scenario == Case::LATE_HOLE) {
+    if (scenario == Case::LATE_HOLE || scenario == Case::PRESENCE_PREFIX || scenario == Case::VALUE_PREFIX) {
       TestReadScope warm;
       auto length = buckets * sizeof(screaming::BitSet::BucketDescriptor) + sizeof(uint16_t);
       currentReadScope->pin(bitmapPart.subrange(bitmap.bytes - length, length));
-      currentReadScope->pin(core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole());
+      if (scenario == Case::PRESENCE_PREFIX) {
+        currentReadScope->pin(bitmapPart.subrange(stride * container, container));
+      } else {
+        currentReadScope->pin(core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole());
+      }
+      if (scenario == Case::VALUE_PREFIX) {
+        currentReadScope->pin(bitmapPart.whole());
+        int rank = stride * cardinality;
+        auto block = oracle.blockInfo(rank / NumColumnFormat::BLOCK_SIZE);
+        ASSERT_EQ(NumBlockInfo::RAW_BITS, block.bits());
+        auto part = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
+        currentReadScope->pin(part.subrange(block.payloadOffset(), sizeof(int64_t)));
+      }
     }
     auto req = localReq(helper.getSearchEngine());
     req->waitCancellation = std::stop_source();
@@ -4506,6 +4528,12 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
       EXPECT_EQ(number((hits[row].docId() / bucketSize) * cardinality), value);
       ++writes[row];
     });
+    if (scenario == Case::PRESENCE_PREFIX || scenario == Case::VALUE_PREFIX) {
+      auto expected = scenario == Case::VALUE_PREFIX ? std::array<int, 5>{1, 0, 1, 0, 0} : std::array<int, 5>{};
+      EXPECT_EQ(expected, writes);
+      EXPECT_EQ(0u, waves);
+      EXPECT_EQ(0u, req->readPinnedBytes());
+    }
     if (scenario == Case::CANCEL) {
       EXPECT_THROW(batch.resolve(), RequestError);
       EXPECT_EQ(0u, numberDemand);
@@ -4532,6 +4560,14 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
         if (scenario == Case::COLD) {
           EXPECT_EQ(4u, waves);
         }
+        if (scenario == Case::VALUE_PREFIX) {
+          EXPECT_EQ(0u, bitmapDemand);
+          EXPECT_EQ(1u, waves);
+        }
+        if (scenario == Case::PRESENCE_PREFIX) {
+          EXPECT_GT(bitmapDemand, 0u);
+          EXPECT_LT(bitmapDemand, (uint64_t)container);
+        }
         if (scenario == Case::FINITE) {
           EXPECT_GT(waves, 4u);
         }
@@ -4542,11 +4578,21 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
 
   // The reference engine has no headroom owner.
   if (!GetParam()) return;
-  enum class Warm { EMPTY, CANCEL_EMPTY, CANCEL_PRESENT, CANCEL_VALUES, NUMBER_HOLE };
-  for (auto scenario : {Warm::EMPTY, Warm::CANCEL_EMPTY, Warm::CANCEL_PRESENT, Warm::CANCEL_VALUES, Warm::NUMBER_HOLE}) {
+  enum class Warm { EMPTY, CANCEL_EMPTY, CANCEL_PRESENT, CANCEL_VALUES, NUMBER_HOLE, RECLAIM, THROW, REFUSE_LOAN };
+  constexpr std::pair<Warm, bool> warmCases[] = {
+      {Warm::EMPTY, false}, {Warm::CANCEL_EMPTY, false}, {Warm::CANCEL_PRESENT, false},
+      {Warm::CANCEL_VALUES, false}, {Warm::RECLAIM, false}, {Warm::THROW, false}, {Warm::REFUSE_LOAN, false},
+      {Warm::EMPTY, true}, {Warm::CANCEL_EMPTY, true}, {Warm::CANCEL_PRESENT, true}, {Warm::CANCEL_VALUES, true},
+      {Warm::NUMBER_HOLE, true},
+  };
+  for (auto [scenario, headroom] : warmCases) {
     SCOPED_TRACE((int)scenario);
-    auto bitmapCounts = cache(true);
-    auto numberCounts = cache(scenario != Warm::EMPTY && scenario != Warm::CANCEL_EMPTY);
+    SCOPED_TRACE(headroom);
+    bool missing = scenario == Warm::EMPTY || scenario == Warm::CANCEL_EMPTY;
+    constexpr uint64_t budget = 8ULL << 20;
+    auto memory = std::make_shared<StorageMemory>(budget);
+    auto bitmapCounts = cache(headroom, CHUNK, std::make_shared<StorageAllocationAccount>(memory));
+    auto numberCounts = cache(headroom && !missing);
     auto numberFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), written.column.index().location.filenum());
     auto numberDirectory = std::make_shared<StrictDirectory>(dir, numberCounts, StrictWholeFiles::DENY);
     MixedDirectory directory(numberDirectory, bitmapCounts, numberFile);
@@ -4557,26 +4603,74 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
     auto payload = core->part(info.numberColumn()->blocks(), PartKind::COLUMN).whole();
     auto index = core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole();
     ASSERT_NE(&bitmap.file(), &index.file());
+    std::shared_ptr<cache::FileState> images[2];
+    bitmapCounts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::DOCS_BITMAP) images[0] = read.file;
+    });
+    numberCounts->observeRounds([&](auto reads) {
+      for (const auto& read : reads) if (read.kind == PartKind::COLUMN) images[1] = read.file;
+    });
     {
       TestReadScope warm;
       currentReadScope->pin(bitmap);
-      if (scenario == Warm::CANCEL_PRESENT || scenario == Warm::CANCEL_VALUES) {
+      if (scenario == Warm::CANCEL_PRESENT || scenario == Warm::CANCEL_VALUES ||
+          scenario == Warm::RECLAIM || scenario == Warm::THROW || scenario == Warm::REFUSE_LOAN) {
         currentReadScope->pin(payload);
         currentReadScope->pin(index);
       }
     }
+    auto loans = [&](int file) {
+      if (!images[file]) return 0;
+      auto& nodes = *cache::pinFile(*images[file])->nodes;
+      int live = 0;
+      for (uint32_t i = 0, end = nodes.count.load(); i < end; ++i) {
+        auto* node = nodes.at(i);
+        live += node->lock.load() == &node->itemLock;
+      }
+      return live;
+    };
 
     auto req = localReq(helper.getSearchEngine());
     req->waitCancellation = std::stop_source();
-    bool missing = scenario == Warm::EMPTY || scenario == Warm::CANCEL_EMPTY;
+    std::optional<StorageCharge> charge;
+    std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> borrowed;
+    bool ordinaryProbe = false;
+    if (scenario == Warm::REFUSE_LOAN) {
+      ReadScopeAccess access(req->readScope);
+      access.owner(bitmap.file());
+      auto first = std::make_unique<ReadScopeAccess::ItemRead>(access, bitmap.file(), 1);
+      ASSERT_TRUE(*first);
+      borrowed.push_back(std::move(first));
+      charge.emplace(memory, budget - memory->bytes() - (sizeof(cache::Node) - 1));
+      for (;;) {
+        auto loan = std::make_unique<ReadScopeAccess::ItemRead>(access, bitmap.file(), 1);
+        if (!*loan) break;
+        borrowed.push_back(std::move(loan));
+      }
+      bitmapCounts->observeChecks([&](std::string_view, ReadExtent, PartKind kind) {
+        if (!ordinaryProbe && kind == PartKind::DOCS_BITMAP) {
+          // The local checkout has failed. Return a pooled node before the ordinary pin.
+          borrowed.pop_back();
+          ordinaryProbe = true;
+        }
+      });
+    }
+    auto uncheck = scope_guard([&] { bitmapCounts->observeChecks({}); });
     bool cancelAtBitmap = scenario == Warm::CANCEL_EMPTY || scenario == Warm::CANCEL_PRESENT;
     std::array hits = {segdoc(0, stride * bucketSize + missing)};
     std::array<RowIndex, 1> selected = {0};
     unsigned bitmapViews = 0, numberViews = 0, writes = 0;
     Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
       auto kind = static_cast<ReadRange*>(arg)->kind();
-      if (kind == PartKind::DOCS_BITMAP) ++bitmapViews;
-      else ++numberViews;
+      if (kind == PartKind::DOCS_BITMAP) {
+        ++bitmapViews;
+        if (scenario == Warm::RECLAIM && bitmapViews == 2) {
+          EXPECT_EQ(1, loans(0));
+          EXPECT_GT(bitmapCounts->discardUnpinned(), 0u);
+        }
+      } else {
+        ++numberViews;
+      }
       if ((cancelAtBitmap && kind == PartKind::DOCS_BITMAP) ||
           (scenario == Warm::CANCEL_VALUES && kind == PartKind::COLUMN_INDEX)) {
         req->waitCancellation.request_stop();
@@ -4590,8 +4684,15 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
         EXPECT_EQ(0u, row);
         EXPECT_EQ(number(stride * cardinality), value);
         ++writes;
+        if (scenario == Warm::RECLAIM || scenario == Warm::THROW) {
+          EXPECT_EQ(0, loans(0));
+          EXPECT_EQ(1, loans(1));
+          EXPECT_GT(numberCounts->discardUnpinned(), 0u);
+        }
+        if (scenario == Warm::THROW) throw std::logic_error("sparse writer");
       });
     };
+    auto sourceReads = bitmapCounts->sourceReads() + numberCounts->sourceReads();
     RetrievalBatch batch(*req);
     if (cancelAtBitmap || scenario == Warm::CANCEL_VALUES) {
       try {
@@ -4600,12 +4701,23 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
       } catch (const RequestError& error) {
         EXPECT_STREQ("request cancelled", error.what());
       }
+    } else if (scenario == Warm::THROW) {
+      EXPECT_THROW(load(batch), std::logic_error);
     } else {
       load(batch);
       batch.resolve();
     }
-    EXPECT_EQ(1u, bitmapViews);
-    EXPECT_EQ(scenario == Warm::NUMBER_HOLE ? 1u : 0u, writes);
+    EXPECT_EQ(headroom ? 1u : 2u, bitmapViews);
+    bool wrote = scenario == Warm::NUMBER_HOLE || scenario == Warm::RECLAIM || scenario == Warm::THROW ||
+        scenario == Warm::REFUSE_LOAN;
+    EXPECT_EQ(wrote ? 1u : 0u, writes);
+    if (scenario == Warm::REFUSE_LOAN) {
+      EXPECT_TRUE(ordinaryProbe);
+      EXPECT_EQ(sourceReads, bitmapCounts->sourceReads() + numberCounts->sourceReads());
+      borrowed.clear();
+    }
+    EXPECT_EQ(0, loans(0));
+    EXPECT_EQ(0, loans(1));
     if (missing || cancelAtBitmap) {
       EXPECT_EQ(0u, numberViews);
       EXPECT_EQ(before, numberCounts->readCounts().ledgers);

@@ -67,7 +67,7 @@ private:
   std::mutex mutex;
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
-  std::unique_ptr<NumericState, DeleteNumeric> numeric; // Created on the first dense point run.
+  std::unique_ptr<NumericState, DeleteNumeric> numeric; // Created on the first deferred numeric run.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
@@ -84,14 +84,15 @@ private:
     std::span<const segdoc> docs;
     RankedRows& ranks; // Filled with present destinations and copied ranks.
   };
-  bool readSparsePresenceWhole(ReadScopeAccess& pins, const SparseNumericInput& input);
+  bool readSparsePresenceWhole(ReadScopeAccess& pins, ReadPart part, const SparseNumericInput& input);
+  size_t readSparsePresenceLocal(ReadPart part, ReadScopeAccess::ItemRead& item, const SparseNumericInput& input);
   void resolveSparsePresence(std::span<const SparseNumericInput> runs);
   using NumericWriter = void (*)(const void*, uint32_t, int64_t);
   template<class Writer>
   static void writeNumeric(const void* state, uint32_t row, int64_t value) {
     (*static_cast<const Writer*>(state))(row, value);
   }
-  bool readSparseNumericWhole(const SparseNumericInput& input, const void* writer, NumericWriter write);
+  size_t readSparseNumeric(const SparseNumericInput& input, const void* writer, NumericWriter write);
   size_t readNumericLocal(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                           std::span<const segdoc> docs, const void* writer, NumericWriter write);
   std::exception_ptr settle(Frontier& reads, Frontier* persistent = nullptr, bool retryPinLimit = false) const;
@@ -184,8 +185,9 @@ public:
   void loadSparseNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                                std::span<const segdoc> docs, Writer writer) {
     RankedRows ranked(&scratch);
-    if (!readSparseNumericWhole({reader, field, rows, docs, ranked}, &writer, writeNumeric<Writer>)) {
-      enqueueNumeric(reader, field, rows, docs, numericOutput(std::move(writer)), std::move(ranked));
+    auto pending = readSparseNumeric({reader, field, rows, docs, ranked}, &writer, writeNumeric<Writer>);
+    if (pending < rows.size() || !ranked.empty()) {
+      enqueueNumeric(reader, field, rows.subspan(pending), docs, numericOutput(std::move(writer)), std::move(ranked));
     }
   }
   struct NumericSource {
