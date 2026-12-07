@@ -15,8 +15,11 @@ struct PreadOptions;
 class FSReadContext {
   std::mutex mutex;
   std::shared_ptr<ReadIOPool> ioPool;
+  uint32_t threads = 4;
 public:
   std::shared_ptr<ReadIOPool> pool();
+  // Before the first source is opened: the pool's size, which is also each source's concurrency.
+  void setThreads(uint32_t count);
 };
 
 // The same descriptor and immutable identity serve positional reads, checksums and mapping.

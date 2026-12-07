@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <future>
 #include <barrier>
+#include <fstream>
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/store/StorageAllocationAccount.h"
 #include "luxir/store/StorageReadError.h"
@@ -53,8 +54,9 @@ struct Fixture {
   std::shared_ptr<CacheStorage> cache;
   std::shared_ptr<Sources> sources = std::make_shared<Sources>(ram);
   CacheDirectory dir;
-  explicit Fixture(uint64_t budget = 4ULL << 20)
-      : cache(std::make_shared<CacheStorage>(options(budget), node)), dir(sources, cache, incarnation) {}
+  explicit Fixture(uint64_t budget = 4ULL << 20) : Fixture(options(budget)) {}
+  explicit Fixture(const cache::CacheOptions& settings)
+      : cache(std::make_shared<CacheStorage>(settings, node)), dir(sources, cache, incarnation) {}
 };
 
 TEST(CacheDirectoryTest, ReservationsAreBoundedNonReclaimingAndRollBackTheHierarchy) {
@@ -282,6 +284,86 @@ TEST(CacheDirectoryTest, SourceThrottlingRetriesInsideTheSharedFetch) {
   EXPECT_EQ('x', scope.pin(part.subrange(0, 1))[0]);
   EXPECT_EQ('x', scope.pin(part.subrange(2 * CHUNK, 1))[0]);
   EXPECT_EQ(1u, f.cache->engine()->stats().fetchRetries);
+}
+
+TEST(CacheDirectoryTest, ManyColdFilesOnPreadQueueOnTheReadPoolWithoutRefusals) {
+  std::string path = "/tmp/luxir-cache-pool-XXXXXX";
+  ASSERT_NE(nullptr, ::mkdtemp(path.data()));
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  // Four ranges per file, each past the 256 KiB merge limit of the last: four fetches, all issued at once
+  // to one pool of four threads. 64 files queue 256 ops there.
+  const int files = 64, ranges = 4;
+  const uint64_t stride = 512 * 1024;
+  for (int i = 0; i < files; ++i) {
+    auto name = std::filesystem::path(path) / std::to_string(i);
+    std::ofstream out(name, std::ios::binary);
+    for (int r = 0; r < ranges; ++r) { out.seekp((std::streamoff)(r * stride)); out.put((char)('a' + (i + r) % 26)); }
+    out.close();
+    std::filesystem::resize_file(name, (ranges - 1) * stride + CHUNK);  // Sparse.
+  }
+  auto cache = std::make_shared<CacheStorage>(options(64ULL << 20), std::make_shared<StorageMemory>());
+  CacheDirectory dir(std::make_shared<FSDirectory>(path), cache);
+  std::vector<std::shared_ptr<InputFile>> opened;
+  for (int i = 0; i < files; ++i) opened.push_back(dir.openFile(std::to_string(i)));
+  ReadScope scope(ReadRole::REQUEST, {});
+  ReadRound round(scope);
+  for (auto& file : opened) {
+    for (int r = 0; r < ranges; ++r) round.require(ReadPart(*file, r * stride, 1, PartKind::DOCS).whole());
+  }
+  round.submit(); round.wait();
+  for (int i = 0; i < files * ranges; ++i) {
+    ASSERT_TRUE(round.ok(i)) << i;
+    EXPECT_EQ((char)('a' + (i / ranges + i % ranges) % 26), round.view(i)[0]);
+  }
+  auto stats = cache->engine()->stats();
+  EXPECT_EQ(0u, stats.fetchRetries);
+  EXPECT_EQ(0u, stats.fetchFailures);
+  EXPECT_EQ((uint64_t)(files * ranges), stats.fetches);
+}
+
+TEST(CacheDirectoryTest, ThrottledSourceBacksOffWithoutHoldingItsCompletionThreads) {
+  auto settings = options();
+  settings.retryDelay = 50ms;  // A completion thread that waited it out would show here.
+  settings.maxRetryDelay = 50ms;
+  Fixture f(settings);
+  put(*f.ram, "f", std::string(64 * CHUNK, 'x'));
+  auto source = std::make_shared<DelayingReadSource>(f.ram->openSource("f"),
+      ReadDelay{.latency = 1ms, .concurrency = 4, .throttleEvery = 2});
+  f.sources->sources["f"] = source;
+  auto file = f.dir.openFile("f"); auto part = ReadPart::wholeFile(*file, PartKind::DOCS);
+  ReadScope scope(ReadRole::REQUEST, {});
+  ReadRound round(scope);
+  for (uint64_t i = 0; i < 16; ++i) round.require(part.subrange(i * 4 * CHUNK, 1));  // Too far apart to merge.
+  round.submit(); round.wait();
+  for (size_t i = 0; i < 16; ++i) { ASSERT_TRUE(round.ok(i)) << i; EXPECT_EQ('x', round.view(i)[0]); }
+  auto stats = f.cache->engine()->stats();
+  EXPECT_GT(stats.fetchRetries, 0u);
+  EXPECT_EQ(0u, stats.fetchFailures);
+  EXPECT_LT(source->longestCompletion(), 25ms);
+}
+
+TEST(CacheDirectoryTest, PermanentThrottlingFailsAfterTheBudgetWithTheSourceError) {
+  auto settings = options();
+  settings.transientBudget = 50ms;
+  Fixture f(settings);
+  put(*f.ram, "f", std::string(4 * CHUNK, 'x'));
+  f.sources->sources["f"] = std::make_shared<DelayingReadSource>(f.ram->openSource("f"), ReadDelay{.throttleEvery = 1});
+  auto file = f.dir.openFile("f"); auto part = ReadPart::wholeFile(*file, PartKind::DOCS);
+  ReadScope scope(ReadRole::REQUEST, {});
+  auto start = std::chrono::steady_clock::now();
+  try {
+    scope.pin(part.subrange(0, 1));
+    FAIL() << "a source that always refuses filled the cache";
+  } catch (const std::system_error& error) {
+    EXPECT_EQ(EAGAIN, error.code().value());
+  }
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_GE(elapsed, 50ms);
+  EXPECT_LT(elapsed, 2s);
+  auto stats = f.cache->engine()->stats();
+  EXPECT_GT(stats.fetchRetries, 3u);
+  EXPECT_EQ(1u, stats.fetchFailures);
+  EXPECT_EQ(0u, stats.loadingBytes);
 }
 
 TEST(CacheDirectoryTest, NodeRefusalAtConstructionIsAnAPIResourceError) {

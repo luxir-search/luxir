@@ -122,6 +122,22 @@ shared_fs. Positional sources and atomic publication reads bypass the cache;
 checksum verification streams from the source and hands its opened handle to
 the later cached image.
 
+The cache keeps at most a source's declared concurrency of reads in flight per
+file, and merges each file's missing runs up to `cache.max-read-bytes` (or the
+source's smaller preference) and `cache.merge-amplification`. Concurrency is
+per file, so a cold request over many files can hand a backend many reads at
+once. The fs pread pool (`cache.io-threads`) therefore queues without a bound
+rather than refusing: what it holds is bounded by files times per-file
+concurrency. A source that does refuse, with EAGAIN, gets that one fetch back
+off and reissued: 1 ms doubling to 100 ms, until `cache.transient-budget-ms`
+(2 s) has passed since its first refusal; then the fill fails with the source's
+error. The reissue waits on one process-wide timer thread, never on the thread
+that completed the refused read, which may be a plugin source's callback
+thread. Until a refused file completes another read, nothing new is issued to
+it. A fetch waiting on the timer holds its file's handle, so the file and the
+engine stay alive until it is reissued; if the file expired meanwhile, it fails
+at that point instead.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or

@@ -66,8 +66,12 @@ struct CacheOptions {
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
   double mergeAmplification = 1.25;  // Bytes read over bytes asked that a merge across a gap may reach.
-  uint32_t transientRetries = 3;  // Reissues of one shared fetch whose op reported EAGAIN.
-  std::chrono::microseconds retryDelay = std::chrono::microseconds(1000);  // Before a reissue no completion paces.
+  // A fetch whose op reported EAGAIN is reissued after a delay that starts at retryDelay and doubles up
+  // to maxRetryDelay, from a timer rather than the completing thread. It fails with the source's error
+  // once transientBudget has passed since its first refusal; zero fails at the first refusal.
+  std::chrono::milliseconds transientBudget = std::chrono::milliseconds(2000);
+  std::chrono::microseconds retryDelay = std::chrono::microseconds(1000);
+  std::chrono::microseconds maxRetryDelay = std::chrono::microseconds(100000);
   std::function<void(HookPoint)> testHook;  // Called at each HookPoint when set.
   std::function<bool()> testFailDiscard;    // When set and true, the next discard of chunk memory fails.
 };

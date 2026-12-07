@@ -151,6 +151,7 @@ struct DelayingReadSource::State {
   uint64_t submitted = 0;
   uint32_t active = 0;
   uint32_t peak = 0;
+  std::chrono::nanoseconds longest{0};
 
   State(std::shared_ptr<ReadSource> inner, ReadDelay delay) : inner(std::move(inner)), delay(delay) {}
 
@@ -198,7 +199,7 @@ DelayingReadSource::DelayingReadSource(std::shared_ptr<ReadSource> inner, ReadDe
   if (!state->inner || delay.latency.count() < 0 || delay.latency > std::chrono::hours(24)) {
     throw std::invalid_argument("invalid delaying source options");
   }
-  pool = std::make_shared<ReadIOPool>(delay.concurrency, delay.queuedOps);
+  pool = std::make_shared<ReadIOPool>(delay.concurrency);
 }
 
 DelayingReadSource::~DelayingReadSource() = default;
@@ -213,6 +214,11 @@ ReadSource::Shape DelayingReadSource::shape() const {
 uint32_t DelayingReadSource::peakConcurrency() const {
   std::lock_guard lock(state->mutex);
   return state->peak;
+}
+
+std::chrono::nanoseconds DelayingReadSource::longestCompletion() const {
+  std::lock_guard lock(state->mutex);
+  return state->longest;
 }
 
 void DelayingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept {
@@ -244,8 +250,12 @@ void DelayingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
           std::lock_guard lock(state->mutex);
           --state->active;
         }
+        auto start = std::chrono::steady_clock::now();
         (*completion)(i, failure);
-      })) throw std::system_error(EAGAIN, std::generic_category(), "delaying source queue is full");
+        auto held = std::chrono::steady_clock::now() - start;
+        std::lock_guard lock(state->mutex);
+        state->longest = std::max<std::chrono::nanoseconds>(state->longest, held);
+      })) throw std::system_error(ECANCELED, std::generic_category(), "delaying source is stopping");
       continue;
     } catch (...) { error = std::current_exception(); }
     (*completion)(i, error);

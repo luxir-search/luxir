@@ -14,8 +14,15 @@ namespace luxir {
 
 std::shared_ptr<ReadIOPool> FSReadContext::pool() {
   std::lock_guard lock(mutex);
-  if (!ioPool) ioPool = std::make_shared<ReadIOPool>(4, 128);
+  if (!ioPool) ioPool = std::make_shared<ReadIOPool>(threads);
   return ioPool;
+}
+
+void FSReadContext::setThreads(uint32_t count) {
+  if (!count) throw std::invalid_argument("read pool needs threads");
+  std::lock_guard lock(mutex);
+  if (ioPool && count != threads) throw std::logic_error("read pool size is fixed once a source is open");
+  threads = count;
 }
 
 FSReadHandle::~FSReadHandle() { if (fd >= 0) ::close(fd); }

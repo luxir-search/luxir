@@ -22,9 +22,10 @@ want() { [ -z "${ONLY:-}" ] || [ "$ONLY" = "$1" ]; }
 
 objects=""
 pids=""
-for file in "$core"/CacheEngine.cpp "$core"/CacheLoad.cpp "$core"/CacheReclaim.cpp "$core"/CacheHeadroom.cpp "$core"/CoverSet.cpp \
+for file in "$core"/CacheEngine.cpp "$core"/CacheLoad.cpp "$core"/CacheRetry.cpp "$core"/CacheReclaim.cpp "$core"/CacheHeadroom.cpp "$core"/CoverSet.cpp \
     "$src"/luxir/store/ScopeOwner.cpp "$src"/luxir/store/ReadSource.cpp "$src"/luxir/store/RAMReadSource.cpp \
     "$src"/luxir/store/PreadReadSource.cpp "$src"/luxir/store/FSReadHandle.cpp "$src"/luxir/store/ReadIOPool.cpp; do
+  case $file in */CacheRetry.cpp) [ -f "$file" ] || continue;; esac  # An older SRC tree has none.
   object="$out/$(basename "$file" .cpp).o"
   $cxx $flags -c "$file" -o "$object" &
   pids="$pids $!"

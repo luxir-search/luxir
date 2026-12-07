@@ -547,7 +547,7 @@ int main(int argc, char** argv) {
   if (useCore) {
     // Threads inherit the creator's affinity: read workers share the cold CPUs, the coordinator gets its own.
     if (cfg.pin) pinCpus(16, 14);
-    pool = std::make_shared<ReadIOPool>((uint32_t)cfg.io, 4096);
+    pool = std::make_shared<ReadIOPool>((uint32_t)cfg.io);
     PreadOptions pread;
     pread.direct = cfg.direct != 0;
     auto source = std::make_shared<PreadReadSource>(cfg.file, pool, ReadIdentity{"fs", "bench", "1", ""}, pread);

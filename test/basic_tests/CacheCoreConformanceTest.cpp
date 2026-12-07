@@ -188,7 +188,7 @@ struct Harness {
     for (uint64_t i = 0; i < size; ++i) out.put(expected(i));
     out.close();
     if (!out) throw std::runtime_error("cache test file write");
-    return std::make_shared<PreadReadSource>(path, std::make_shared<ReadIOPool>(4, 16),
+    return std::make_shared<PreadReadSource>(path, std::make_shared<ReadIOPool>(4),
         ReadIdentity{"conformance", temp.string(), "incarnation", ""});
   }
   std::shared_ptr<FileState> open(const std::shared_ptr<ReadSource>& source) {

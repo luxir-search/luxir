@@ -36,7 +36,7 @@
 //
 // Lock order: reclaimMu, then filesMu. A file's loadMu, then a chunk group stripe. An account bucket,
 // then a pin group. Cold protection adoption takes protectionMu before any pin group.
-// A shard's pool lock is taken alone, or under selfMu when the engine is let go.
+// A shard's pool lock is taken alone, or under selfMu when the engine is let go. So is the retry timer's.
 // Account calls run under locks and must not call back into the core: PinAccount::charge under the
 // pin group's lock; a file's AllocationAccount under that file's loadMu, under filesMu or under
 // reclaimMu; and the engine's own AllocationAccount, which every piece of bookkeeping is reserved
@@ -106,6 +106,11 @@ struct Fetch {
   uint64_t issued = 0;     // Bytes of the op in flight.
   bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
   uint64_t metaBytes = 0;  // Reserved for this object, its place in the file's map and its waiters.
+  // Transient refusals: the first one, when the next reissue is due, and the timer's list. Written by
+  // the thread that completes the refused op, then read by the timer once the fetch is listed.
+  std::chrono::steady_clock::time_point refusedAt{};
+  std::chrono::steady_clock::time_point due{};
+  Fetch* timerNext = nullptr;
   Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
   std::vector<Demand*> waiters;   // Required slots that settle after this fetch. Under the file's loadMu.
   Fetch(FileImpl& file, std::shared_ptr<FileState> handle, uint32_t first) noexcept
@@ -129,10 +134,11 @@ public:
   Fetch* queueHead = nullptr;
   Fetch* queueTail = nullptr;
   uint32_t inflight = 0;       // Ops issued and not completed.
-  bool hold = false;           // A queue-full retry waits for the next completion of this file.
+  bool hold = false;           // After a transient refusal, nothing more is issued until the next completion.
   std::exception_ptr expired;  // Set once the source proves the file gone: missing chunks stay missing.
 
   // Fixed at open.
+  Engine* engine = nullptr;    // For a reissue from the retry timer, which only has the fetch.
   uint32_t concurrency = 1;
   uint32_t readChunks = 1;     // Chunks one fetch may span.
   uint64_t maxOpBytes = 0;     // The source's limit for one op when it is under a chunk; else zero.
@@ -281,6 +287,7 @@ inline constexpr uint32_t kAccountBucketBits = 11;
 class Engine {
   template <class T> friend struct ProtectionAllocator;
   friend class ItemRecords;
+  friend class RetryTimer;
   struct alignas(64) Shard {
     SpinLock mu;
     std::atomic<Node*> freeNodes = nullptr;    // Pooled nodes. Changed under mu; peeked without it.
@@ -431,6 +438,9 @@ class Engine {
                Demand* demand, const std::shared_ptr<FileState>& handle);
   void pump(FileImpl& file) noexcept;
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
+  // A refused op's fetch goes to the retry timer. False when its budget is spent: it fails instead.
+  bool retryLater(Fetch& fetch) noexcept;
+  void reissue(Fetch* fetch) noexcept;  // From the timer: back into its file's queue.
   void deleteFetch(Fetch* fetch) noexcept;
   static void failDemand(Demand& demand, std::exception_ptr error) noexcept;
   void demandDone(Demand& demand, std::exception_ptr error) noexcept;
