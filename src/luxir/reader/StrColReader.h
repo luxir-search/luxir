@@ -164,6 +164,26 @@ public:
     return entry;
   }
 
+  /// Number of ordinal blocks of a dictionary column, 0 when it keeps none.
+  uint64_t ordBlockCount() const {
+    if (!dictionary || !ordMeta) return 0;
+    return ((uint64_t)values + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE;
+  }
+
+  /// Bounds [lo, hi] on the entries of ordinal block `block`, from its
+  /// descriptor alone: the prediction's endpoints, the top one plus the
+  /// largest residual.
+  std::pair<int64_t, int64_t> ordBlockBounds(uint64_t block) const {
+    assert(block < ordBlockCount());
+    OrdColumnFormat::PredictedBlockInfo info;
+    memcpy(&info, ordMeta + block * sizeof(info), sizeof(info));
+    auto count = std::min<uint64_t>(OrdColumnFormat::BLOCK_SIZE, (uint64_t)values - block * OrdColumnFormat::BLOCK_SIZE);
+    int64_t first = OrdColumnFormat::predict(info, 0), last = OrdColumnFormat::predict(info, count - 1);
+    int64_t lo = std::max<int64_t>(0, std::min(first, last));
+    int64_t hi = std::min<int64_t>(strings - 1, std::max(first, last) + (int64_t)LinearPack::mask32(info.bits));
+    return {lo, hi};
+  }
+
   /// A stored string: a value of a plain column, an entry of a dictionary.
   /// Works on a windowed reader too, where the view lasts until its next read.
   std::string_view stringAt(int64_t index) const {

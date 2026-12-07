@@ -365,6 +365,21 @@ public:
     return OrdIntervalStatus::UNSUPPORTED;
   }
 
+  // Optional: the next doc range at or after `from` in the current segment
+  // that the column's block bounds cannot prove loses to
+  // slot `bottomSlot` (-1 while the heap fills: no bound). begin ==
+  // PostingsReader::END: no later doc can compete. The end is a re-consult
+  // hint. nullopt: no bounds for this segment. Equal-to-bottom blocks are
+  // kept, so any sort clause list stays exact.
+  struct DocRange {
+    int32_t begin;
+    int32_t end;
+  };
+  virtual std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, int32_t from) {
+    unused(bottomSlot, from);
+    return std::nullopt;
+  }
+
   enum MissingValue {
     MISSING_FIRST,
     MISSING_LAST
@@ -1295,6 +1310,31 @@ public:
   // Any slot may be compared, as collapsed routes do: each keeps its own entry.
   int compareCurrent(int32_t slot, segdoc oldDoc, segdoc newDoc) override {
     return compareBottom(slot, oldDoc, newDoc);
+  }
+
+  // Dense single-valued dictionary segments: a value rank is a doc, so an
+  // ordinal block's entry bounds bound 4096 docs.
+  std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, int32_t from) override {
+    if (!dictionarySegment || multiValued || !reader->docsReader().allRows()) return std::nullopt;
+    uint64_t blocks = reader->ordBlockCount();
+    if (blocks == 0) return std::nullopt;
+    constexpr int64_t SIZE = OrdColumnFormat::BLOCK_SIZE;
+    int64_t docs = reader->numValues();
+    if (from >= docs) return DocRange{PostingsReader::END, PostingsReader::END};
+    auto blockEnd = [&](int64_t block) { return (int32_t)std::min(docs, (block + 1) * SIZE); };
+    int64_t block = from / SIZE;
+    if (bottomSlot < 0 || missing[(size_t)bottomSlot]) return DocRange{from, blockEnd(block)};
+    auto& place = entries[(size_t)bottomSlot];
+    if (place.segment != currentSegment) {
+      std::tie(place.entry, place.exact) = reader->lowerBoundEntry(values[(size_t)bottomSlot]);
+      place.segment = currentSegment;
+    }
+    for (; block < (int64_t)blocks; block++) {
+      auto [lo, hi] = reader->ordBlockBounds((uint64_t)block);
+      bool competitive = sortMultiplier > 0 ? lo < place.entry + (place.exact ? 1 : 0) : hi >= place.entry;
+      if (competitive) return DocRange{std::max<int32_t>(from, (int32_t)(block * SIZE)), blockEnd(block)};
+    }
+    return DocRange{PostingsReader::END, PostingsReader::END};
   }
 
   // compareBottom in a dictionary segment: the candidate's entry against where
