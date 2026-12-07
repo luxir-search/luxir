@@ -153,6 +153,8 @@ public:
   Stats stats(bool expire = true);
   void expire();
   void retire(std::span<const std::string> names);
+  // True while a pin or a time hold tracks this name.
+  bool holds(std::string_view name);
   void retirePrefix(std::string_view prefix);
   // Quiescent tests only; retains the owner's identity and joins all cleanup.
   void testReset();
