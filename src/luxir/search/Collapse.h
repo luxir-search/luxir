@@ -17,6 +17,7 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/OrdMapStr.h"
 #include "luxir/search/ops/DomainIter.h"
+#include "luxir/util/RadixDistinctSet.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -699,6 +700,10 @@ public:
   using Plan = CollapsePlan;
   static constexpr bool isDiversified = false;
   std::vector<uint64_t> seenOrds;
+  // A single numeric key: present values, plus whether the null key occurred.
+  bool numericKey = false;
+  RadixDistinctSet<int64_t> seenValues;
+  bool seenNull = false;
   boost::unordered_flat_set<CollapseKey, CollapseKeyHash> seenKeys;
   int64_t singletons = 0;
 
@@ -706,7 +711,7 @@ public:
     if (plan.getNumber && plan.fields.size() == 1 && plan.fields[0].ordinal()) {
       const auto& ords = plan.fields[0].ordinalMap();
       seenOrds.resize((size_t)(((ords ? ords->numOrds() : 0) + 1 + 63) / 64));
-    }
+    } else numericKey = plan.getNumber && plan.fields.size() == 1;
   }
 
   void count(const CollapseKey& key) {
@@ -716,11 +721,14 @@ public:
       // Bit zero is the null key; present ord zero occupies bit one.
       int64_t ord = key.components[0].present ? key.components[0].value + 1 : 0;
       seenOrds[(size_t)(ord >> 6)] |= 1ULL << (ord & 63);
+    } else if (numericKey) {
+      if (key.components[0].present) seenValues.insert(key.components[0].value);
+      else seenNull = true;
     } else seenKeys.insert(key);
   }
 
   int64_t totalGroups() const {
-    int64_t count = singletons + (int64_t)seenKeys.size();
+    int64_t count = singletons + (int64_t)seenKeys.size() + (int64_t)seenValues.distinctCount() + seenNull;
     for (uint64_t word : seenOrds) count += std::popcount(word);
     return count;
   }
@@ -729,6 +737,8 @@ public:
     singletons += other.singletons;
     for (size_t i = 0; i < seenOrds.size(); i++) seenOrds[i] |= other.seenOrds[i];
     seenKeys.insert(other.seenKeys.begin(), other.seenKeys.end());
+    seenValues.merge(other.seenValues);
+    seenNull |= other.seenNull;
   }
 
 };

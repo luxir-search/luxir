@@ -108,11 +108,8 @@ void DistinctFacetCounts::considerHash(size_t extra) {
 }
 
 void DistinctFacetCounts::convertToHash() {
-  Set<FacetPair, FacetPairHash> converted(&resource);
+  RadixDistinctSet<FacetPair, FacetPairHash> converted(&resource);
   Set<int64_t> missing(&resource);
-  size_t count = 0;
-  eachRow([&](int64_t, uint64_t** row) { count += (size_t)rowCount(row); });
-  converted.reserve(count);
   missing.reserve((size_t)rowCount(missingRow));
   eachRow([&](int64_t value, uint64_t** row) {
     eachGroup(row, [&](int64_t group) { converted.insert({value, group}); });
@@ -134,7 +131,7 @@ DistinctFacetCounts* DistinctFacetCounts::mergeGrowing(DistinctFacetCounts* a, D
   if (b->mode == DistinctFacetMode::HASH && a->mode != DistinctFacetMode::HASH) std::swap(a, b);
   else if (a->mode == b->mode) {
     if (a->mode == DistinctFacetMode::HASH) {
-      if ((!a->tuples.empty() || !b->tuples.empty()) ? a->tuples.size() < b->tuples.size() : a->pairs.size() < b->pairs.size()) std::swap(a, b);
+      if ((!a->tuples.empty() || !b->tuples.empty()) ? a->tuples.size() < b->tuples.size() : a->pairs.entries() < b->pairs.entries()) std::swap(a, b);
     } else if (a->window->size() < b->window->size()) std::swap(a, b);
   }
   bool paged = a->mode == DistinctFacetMode::PAGED && b->mode == DistinctFacetMode::PAGED;
@@ -171,10 +168,11 @@ DistinctFacetCounts* DistinctFacetCounts::mergeGrowing(DistinctFacetCounts* a, D
   } else if (a->mode == DistinctFacetMode::HASH) {
     std::pmr::vector<int64_t> remap(b->tuples.size(), 0, &a->resource);
     for (const auto& [key, id] : b->tuples) remap[(size_t)id] = a->intern(key);
-    for (auto pair : b->pairs) {
-      if (!remap.empty()) pair.group = remap[(size_t)pair.group];
+    if (remap.empty()) a->pairs.merge(b->pairs);
+    else b->pairs.forEachEntry([&](FacetPair pair) {
+      pair.group = remap[(size_t)pair.group];
       a->pairs.insert(pair);
-    }
+    });
     for (auto group : b->missingGroups) a->missingGroups.insert(remap.empty() ? group : remap[(size_t)group]);
   } else {
     assert(a->mode == DistinctFacetMode::RUN && b->mode == DistinctFacetMode::RUN);
