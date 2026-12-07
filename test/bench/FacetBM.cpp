@@ -13,6 +13,7 @@
 #include "bench/luxir_bench.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/FacetOp.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -954,6 +955,85 @@ LUXIR_BENCHMARK_CAPTURE(BM_Facet, sparse_s,         nDocs, shape, "all", "sparse
 LUXIR_BENCHMARK_CAPTURE(BM_Facet, lim0_u10_i,       nDocs, shape, "all", "u10_i", false, 0);
 LUXIR_BENCHMARK_CAPTURE(BM_Facet, lim0_u1m_s,       nDocs, shape, "all", "short_u1m_s", false, 0);
 LUXIR_BENCHMARK_CAPTURE(BM_Facet, lim0_bigD_u10_i,  nDocs, shape, "short_u10_s", "u10_i", false, 0);
+
+// One page of 100 buckets in a non-default order over the 1M-value string
+// field (values 0..999999 in decimal, so key order is byte order) and the
+// 10M-value int field, as a paging client issues it: the first page, a page
+// from the middle (after "5" / 5000000) and the last (after "999899" /
+// 9999899). `walk` forces the key walk off (NEVER) to measure the counting
+// route the walk replaces. `sources` makes it a composite facet over those
+// fields; `after` is then a tuple.
+static void BM_FacetPage(benchmark::State& state, std::string_view domain, std::string_view field,
+                         std::string_view sort, std::string_view after, FacetKeyWalkMode walk,
+                         std::string_view sources = "") {
+  luxir::test::TestReadScope reads;
+  int64_t docs = luxir::unit_tests ? LuxirTest::scaleTestWork(200) : nDocs;
+  std::vector<int32_t> docsPerSeg;
+  CollectionHelper::calcSegSizes(docs, 10, shape, docsPerSeg);
+  CollectionHelper helper;
+  if (!helper.indexMatchesShape(docsPerSeg)) buildBenchIndex(helper, docs, docsPerSeg);
+  SearchOverridesGuard guard(forcedFacetKeyWalk);
+  forcedFacetKeyWalk = walk;
+  std::string facet = sources.empty()
+      ? std::format(R"({{"field":"{}","limit":100,"sort":["{}"]{}}})", field, sort,
+                    after.empty() ? "" : std::format(R"(,"after":{})", after))
+      : std::format(R"({{"limit":100,"sources":{}{}}})", sources,
+                    after.empty() ? "" : std::format(R"(,"after":{})", after));
+  std::string json = std::format(R"({{"ops":{{"f":{{"field_facet":{}{}}}}}}})", facet,
+      domain.empty() ? "" : std::format(R"(,"domain":{{"query":"{}"}})", domain));
+  int64_t buckets = 0;
+  for (auto _ : state) {
+    auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main");
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    const auto& counts = req->responses[0]->proto.ops.at("f")->facetResult()->counts;
+    buckets = (int64_t)counts.size();
+    benchmark::DoNotOptimize(counts.data());
+  }
+  state.counters["buckets"] = (double)buckets;
+}
+
+constexpr auto WALK = FacetKeyWalkMode::AUTO;
+constexpr auto COUNT = FacetKeyWalkMode::NEVER;
+// Default order, for the regression check against the counting route.
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_count_desc,      "", "short_u1m_s", "_count desc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_count_asc,       "", "short_u1m_s", "_count asc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_desc_count,  "", "short_u1m_s", "_key desc", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_desc_walk,   "", "short_u1m_s", "_key desc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_first_count, "", "short_u1m_s", "_key", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_first_walk,  "", "short_u1m_s", "_key", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_mid_count,   "", "short_u1m_s", "_key", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_mid_walk,    "", "short_u1m_s", "_key", R"("5")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_last_count,  "", "short_u1m_s", "_key", R"("999899")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_last_walk,   "", "short_u1m_s", "_key", R"("999899")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_first_count, "sparse_u1k_s:*", "short_u1m_s", "_key", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_first_walk,  "sparse_u1k_s:*", "short_u1m_s", "_key", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_mid_count,   "sparse_u1k_s:*", "short_u1m_s", "_key", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_mid_walk,    "sparse_u1k_s:*", "short_u1m_s", "_key", R"("5")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_last_count,  "sparse_u1k_s:*", "short_u1m_s", "_key", R"("999899")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_last_walk,   "sparse_u1k_s:*", "short_u1m_s", "_key", R"("999899")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, bigD_s_key_mid_count,   "short_u10_s:0", "short_u1m_s", "_key", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, bigD_s_key_mid_walk,    "short_u10_s:0", "short_u1m_s", "_key", R"("5")", WALK);
+// ~10 matching docs: the walk prices itself out and counts.
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, tinyD_s_key_mid_count,  "short_u1m_s:0", "short_u1m_s", "_key", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, tinyD_s_key_mid_walk,   "short_u1m_s:0", "short_u1m_s", "_key", R"("5")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_first_count, "", "u10m_i", "_key", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_first_walk,  "", "u10m_i", "_key", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_mid_count,   "", "u10m_i", "_key", "5000000", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_mid_walk,    "", "u10m_i", "_key", "5000000", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_i_key_mid_count, "sparse_u1k_s:*", "u10m_i", "_key", "5000000", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_i_key_mid_walk,  "sparse_u1k_s:*", "u10m_i", "_key", "5000000", WALK);
+// Composite: a 10 x 1M tuple space and a 10 x 10K one, first and middle pages.
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, comp_u10_u1m_first, "", "", "", "", WALK,
+                        R"([{"field":"u10_i"},{"field":"short_u1m_s"}])");
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, comp_u10_u1m_mid,   "", "", "", R"([5,"5"])", WALK,
+                        R"([{"field":"u10_i"},{"field":"short_u1m_s"}])");
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, comp_u10_u10k_mid,  "", "", "", R"([5,"5"])", WALK,
+                        R"([{"field":"u10_i"},{"field":"short_u10k_s"}])");
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_comp_u10_u1m_mid, "sparse_u1k_s:*", "", "", R"([5,"5"])", WALK,
+                        R"([{"field":"u10_i"},{"field":"short_u1m_s"}])");
 
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, points,      nDocs, shape, false);
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, forced_walk, nDocs, shape, true);

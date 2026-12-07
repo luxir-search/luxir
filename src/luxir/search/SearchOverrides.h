@@ -227,6 +227,14 @@ enum class FacetFeedStrategy {
   AUTO, BUCKET_DOMAINS, STRING_COLUMN_REPLAY
 };
 
+// Whether a field facet page in key order walks the term dictionaries from its
+// start key (FacetKeyWalk) instead of counting the domain
+// (LUXIR_FACET_KEY_WALK=always|never). AUTO walks within the cost of the
+// ordinary count and falls back past it; ALWAYS walks without that bound.
+enum class FacetKeyWalkMode {
+  AUTO, ALWAYS, NEVER
+};
+
 // How the bucket-domain feed builds the one domain per returned bucket that it
 // hands its result children (LUXIR_FACET_BUCKET_DOMAIN).  POSTINGS seeks each
 // bucket's term and intersects its postings with the incoming domain, so it
@@ -293,6 +301,13 @@ inline FieldFacetStrategy parseFieldFacetStrategyEnv() {
     }
   }
   return FieldFacetStrategy::AUTO;
+}
+
+inline FacetKeyWalkMode parseFacetKeyWalkEnv() {
+  const char* e = std::getenv("LUXIR_FACET_KEY_WALK");
+  if (e != nullptr && std::string_view(e) == "always") return FacetKeyWalkMode::ALWAYS;
+  if (e != nullptr && std::string_view(e) == "never") return FacetKeyWalkMode::NEVER;
+  return FacetKeyWalkMode::AUTO;
 }
 
 inline FacetFeedStrategy parseFacetFeedStrategyEnv() {
@@ -405,6 +420,7 @@ inline FacetCounterMode parseFacetCounterModeEnv() {
 inline FacetCounterMode forcedFacetCounterMode = parseFacetCounterModeEnv();
 inline FieldFacetStrategy forcedFieldFacetStrategy = parseFieldFacetStrategyEnv();
 inline FacetFeedStrategy forcedFacetFeedStrategy = parseFacetFeedStrategyEnv();
+inline FacetKeyWalkMode forcedFacetKeyWalk = parseFacetKeyWalkEnv();
 inline FacetBucketDomainSource forcedFacetBucketDomainSource =
     parseFacetBucketDomainSourceEnv();
 inline FacetSubOpInlineMode forcedFacetSubOpInline = parseFacetSubOpInlineEnv();

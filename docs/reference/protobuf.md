@@ -99,6 +99,7 @@ defaults and constraints are described in the comments and guides.
 - [`CollectionStats`](#message-luxir.collectionstats)
 - [`Column`](#message-luxir.column)
 - [`CommitParams`](#message-luxir.commitparams)
+- [`CompositeSource`](#message-luxir.compositesource)
 - [`ConstantScoreQuery`](#message-luxir.constantscorequery)
 - [`CpuTimes`](#message-luxir.cputimes)
 - [`CreateCollectionRequest`](#message-luxir.createcollectionrequest)
@@ -799,6 +800,22 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.commitparams.wait_for_replicas"></a>[`wait_for_replicas`](#field-luxir.commitparams.wait_for_replicas) | 5 | [`ReplicaRequirement`](#message-luxir.replicarequirement) | singular | Forces an immediate commit. All captures live followers at commit completion; members that go non-live stop counting. |
 | <a id="field-luxir.commitparams.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.commitparams.wait_for_replicas_timeout_ms) | 6 | `uint64` | optional | Visibility wait deadline. Absent defaults to 30000; timeout never undoes commit. |
 
+<a id="message-luxir.compositesource"></a>
+
+### luxir.CompositeSource
+
+One key of a composite field facet's tuple. The field must be single-valued with a column, as a collapse key.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.compositesource.field"></a>[`field`](#field-luxir.compositesource.field) | 1 | `string` | singular | the key's field |
+| <a id="field-luxir.compositesource.order"></a>[`order`](#field-luxir.compositesource.order) | 2 | [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir) | singular | DESC sorts this key descending; otherwise ascending |
+| <a id="field-luxir.compositesource.missing_bucket"></a>[`missing_bucket`](#field-luxir.compositesource.missing_bucket) | 3 | `bool` | singular | Documents without a value get a null key, ordered first ascending and last descending. Otherwise they are left out of every bucket. |
+| <a id="field-luxir.compositesource.interval"></a>[`interval`](#field-luxir.compositesource.interval) | 4 | `double` | singular | Positive: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field. The key is offset + k \* interval, the lower bound of the bucket holding the value. INT and DATE take whole field units (DATE ticks, UTC). |
+| <a id="field-luxir.compositesource.offset"></a>[`offset`](#field-luxir.compositesource.offset) | 5 | `double` | singular | histogram origin, in the interval's units; default 0 |
+
 <a id="message-luxir.constantscorequery"></a>
 
 ### luxir.ConstantScoreQuery
@@ -1079,6 +1096,7 @@ An expression in the Luxir query language, with strict syntax and precise parse 
 | <a id="field-luxir.facetresult.missing"></a>[`missing`](#field-luxir.facetresult.missing) | 4 | `int64` | optional | the number of documents that do not have this field |
 | <a id="field-luxir.facetresult.ops"></a>[`ops`](#field-luxir.facetresult.ops) | 22 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | sub-operation results performed per bucket, like a sub-facet or statistics. |
 | <a id="field-luxir.facetresult.offset"></a>[`offset`](#field-luxir.facetresult.offset) | 6 | `int64` | singular |  |
+| <a id="field-luxir.facetresult.other_count"></a>[`other_count`](#field-luxir.facetresult.other_count) | 7 | `int64` | optional | With FieldFacet.other\_count: the summed counts of the values that could be ordinary buckets (passing term\_filter and after, at any count) but are not on the ordinary page. Selected buckets appended after the page count here. |
 
 <a id="message-luxir.fielddef"></a>
 
@@ -1136,7 +1154,7 @@ Default representations for bare field names. Each binding names "self" or a loc
 
 ### luxir.FieldFacet
 
-Buckets of distinct field values, using the field's value binding. STRING/ID, INT/DATE/FLOAT/DOUBLE, and TEXT support counts, limits, mincount, missing, selections, sub-operations, and metric sorts. Distinct counts are supported except on TEXT; metric sorts with distinct counts are unsupported.
+Buckets of distinct field values, using the field's value binding. STRING/ID, INT/DATE/FLOAT/DOUBLE, and TEXT support counts, limits, mincount, missing, selections, sub-operations, and sorts. Distinct counts are supported except on TEXT; metric sorts with distinct counts are unsupported.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -1146,13 +1164,16 @@ Buckets of distinct field values, using the field's value binding. STRING/ID, IN
 | <a id="field-luxir.fieldfacet.limit"></a>[`limit`](#field-luxir.fieldfacet.limit) | 2 | `sint64` | optional | Maximum ordinary buckets. Unset = 5; 0 = none; -1 = all. Selected buckets outside the ordinary page are appended after it. |
 | <a id="field-luxir.fieldfacet.mincount"></a>[`mincount`](#field-luxir.fieldfacet.mincount) | 3 | `int64` | optional | Minimum bucket count. Unset includes only buckets with matches. STRING/ID/TEXT also accept 0 to include indexed terms absent from the domain. INT/DATE/FLOAT/DOUBLE require a positive value when set. |
 | <a id="field-luxir.fieldfacet.missing"></a>[`missing`](#field-luxir.fieldfacet.missing) | 4 | `bool` | singular | Return the count without a value, in the chosen count unit. |
-| <a id="field-luxir.fieldfacet.sort"></a>[`sort`](#field-luxir.fieldfacet.sort) | 5 | [`SortSpec`](#message-luxir.sortspec) | repeated | One metric sub-operation name. Unset sorts by count descending, then bucket value ascending. |
+| <a id="field-luxir.fieldfacet.sort"></a>[`sort`](#field-luxir.fieldfacet.sort) | 5 | [`SortSpec`](#message-luxir.sortspec) | repeated | Order of the ordinary buckets. Each key's expr is \`\_count\` (the bucket count), \`\_key\` (the bucket value), or the name of a metric sub-operation; dir DESC sorts descending, otherwise ascending. Later keys break ties, and the bucket value ascending breaks any tie left. A key may appear once. Unset sorts by count descending, then bucket value ascending. Strings order by indexed bytes; numbers, dates, and booleans by value. |
 | <a id="field-luxir.fieldfacet.ops"></a>[`ops`](#field-luxir.fieldfacet.ops) | 6 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-facets or search operations performed per bucket |
 | <a id="field-luxir.fieldfacet.selected"></a>[`selected`](#field-luxir.fieldfacet.selected) | 7 | [`Val`](#message-luxir.val) | singular | Scalar or array of selected values, coerced as AnyOfQuery values. Selected buckets missing from the ordinary page append in input order with exact counts, even below mincount or absent from the index. Null is an error. |
 | <a id="field-luxir.fieldfacet.selection_mode"></a>[`selection_mode`](#field-luxir.fieldfacet.selection_mode) | 8 | [`SelectionMode`](#enum-luxir.selectionmode) | singular | ALL requires a nonempty selection |
 | <a id="field-luxir.fieldfacet.count_unit"></a>[`count_unit`](#field-luxir.fieldfacet.count_unit) | 9 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | Unset inherits a parent facet's measure, or counts groups beneath a collapsed list; entering group ops defaults to docs. Explicit GROUPS uses the nearest enclosing collapse, including inside a group. Controls count, count order, mincount, and missing; metrics still fold documents. |
 | <a id="field-luxir.fieldfacet.count_distinct"></a>[`count_distinct`](#field-luxir.fieldfacet.count_distinct) | 10 | [`Collapse`](#message-luxir.collapse) | singular | Exact distinct keys per bucket, also usable without collapse. Same key types and missing policies as Collapse. Conflicting measures are errors. |
 | <a id="field-luxir.fieldfacet.term_filter"></a>[`term_filter`](#field-luxir.fieldfacet.term_filter) | 11 | [`TermFilter`](#message-luxir.termfilter) | singular | STRING/ID only. Restricts which terms can be ordinary buckets while counts stay exact; see TermFilter. It applies to the ordinary page and to mincount=0 padding. \`missing\` still counts every document in the domain without a value, and selected buckets are returned whether or not they pass the filter. |
+| <a id="field-luxir.fieldfacet.after"></a>[`after`](#field-luxir.fieldfacet.after) | 12 | [`Val`](#message-luxir.val) | singular | Starts the ordinary page after this bucket value, for paging in value order: requires sort to begin with \`\_key\`, and keeps only values after it in that key's direction. Coerced as a selected value; the value need not exist. |
+| <a id="field-luxir.fieldfacet.other_count"></a>[`other_count`](#field-luxir.fieldfacet.other_count) | 13 | `bool` | singular | Return FacetResult.other\_count. |
+| <a id="field-luxir.fieldfacet.sources"></a>[`sources`](#field-luxir.fieldfacet.sources) | 14 | [`CompositeSource`](#message-luxir.compositesource) | repeated | A composite facet when set, and \`field\` must then be empty: each bucket is a tuple of the sources' keys, one per source, and bucket\_ids holds one array per bucket. Buckets order by the first source, then the next, each in its own direction; \`after\` is a whole tuple (an array, null for a missing component) and the page holds the tuples after it. limit, mincount (positive), and ops apply to the tuple buckets; sort, missing, selected, term\_filter, other\_count, and distinct counts are unsupported. |
 
 <a id="message-luxir.fieldmetadatastats"></a>
 
@@ -2729,7 +2750,7 @@ TCP counters for this network namespace (/proc/net/snmp).
 
 ### luxir.TermFilter
 
-Restricts which terms of a STRING or ID field can become ordinary buckets of a FieldFacet. Every set condition must hold (AND). Counts are exact: the filter chooses buckets after counting and never narrows the query domain, so it is not the same as adding a filter to the search. Terms are tested as indexed: prefix, regex, include, and exclude values are normalized the way the field normalizes query text, and ID fields use them verbatim.
+Restricts which terms of a STRING or ID field can become ordinary buckets of a FieldFacet. Every set condition must hold (AND). Counts are exact: the filter chooses buckets after counting and never narrows the query domain, so it is not the same as adding a filter to the search. Terms are tested as indexed: prefix, regex, include, and exclude values are normalized the way the field normalizes query text, and ID fields use them verbatim. INT/DATE/FLOAT/DOUBLE fields accept only include and exclude, whose values are coerced as the field's query values (a DATE value may be a date string).
 
 [Source](../../protos/luxir_types.proto)
 
