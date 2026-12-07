@@ -777,7 +777,14 @@ public:
         && (batch = clauses[0].comparator->keyBatch()) != nullptr) {
       blockSize = batch->keyBlockSize();
     }
-    if (blockSize == 0) return candidateRange(segment, from);
+    if (blockSize == 0) {
+      if (topCount > 0 && clauses[0].comparator != nullptr && !disableKeyGatherForTests) {
+        if (auto range = clauses[0].comparator->competitiveBlocks(heapFull() ? pq.top().slot : -1, from)) {
+          return {range->begin, range->end};
+        }
+      }
+      return candidateRange(segment, from);
+    }
     // Every leaf bounded before the key floor: no bound in this segment can
     // prove anything, so the rest of it is one competitive range, and range
     // ends need no re-consulting.

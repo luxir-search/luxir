@@ -17,6 +17,7 @@
 #include "luxir/store/OperationReadScope.h"
 #include <algorithm>
 #include <array>
+#include <format>
 #include <map>
 #include <numeric>
 #include <random>
@@ -1629,5 +1630,39 @@ TEST_F(StrColTest, collapsedSortOnADictionaryMatchesTheIndexedCopy) {
     auto indexed = top("host_s");
     EXPECT_EQ(20u, indexed.size());
     EXPECT_EQ(indexed, top("host_sc")) << dir;
+  }
+}
+
+TEST_F(StrColTest, dictionarySortSkipsBlocksAndMatchesTheIndexedCopy) {
+  // Hosts clustered by doc: most 4096-row blocks hold none of the best hosts.
+  CollectionHelper helper;
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int i = segment * 20000; i < (segment + 1) * 20000; i++) {
+      auto host = std::format("web-{:03}", (i / 1000 + i % 3) % 300);
+      docs.push_back(flatdoc("id", std::to_string(i), "host_sc", host, "host_s", host));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  std::vector<std::string> deletes;
+  for (int i = 0; i < 40000; i += 3) deletes.push_back(std::to_string(i));
+  ASSERT_TRUE(helper.deleteByIds(deletes, UpdateMessage::COMMIT).success);
+  for (const auto& column : bytesColumns(helper, "host_sc")) ASSERT_TRUE(column.dictionary());
+  for (auto dir : {"asc", "desc"}) {
+    for (int limit : {1, 25, 100}) {
+      auto top = [&](std::string_view field) {
+        auto req = localReq(helper.getSearchEngine());
+        auto json = std::format(R"({{"ops":{{"q":{{"top_docs":{{"query":{{"all":true}},"limit":{},)"
+                                R"("fields":["id"],"sort":["{} {}","id desc"]}}}}}}}})", limit, field, dir);
+        parseQueryRequest(json, req->rawRequest(), req->mr);
+        req->collection("main").execute();
+        EXPECT_OK(req);
+        auto ids = std::get<api::ColStr>(req->docList("q")->columns.at("id").kind).v;
+        return std::vector<std::string>(ids.begin(), ids.end());
+      };
+      auto indexed = top("host_s");
+      EXPECT_EQ((size_t)limit, indexed.size());
+      EXPECT_EQ(indexed, top("host_sc")) << dir << " " << limit;
+    }
   }
 }
