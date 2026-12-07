@@ -314,12 +314,15 @@ bool VectorIndexBuilder::buildFaissAuxIndexes = true;
 int64_t VectorIndexBuilder::ivfPqMinTrainingVectors =
     MIN_TRAINING_POINTS_PER_CENTROID * 256;
 // RaBitQ trains no codebook, only the IVF centroids (nlist = sqrt(N) by
-// default, so 39 points per centroid holds from N ~ 1.5k).  Training is not
-// what binds: below ~8k vectors the exact column scan measured faster than an
-// IVF+RaBitQ probe plus rescore at 128 and 768 dims, and it is exact (see
+// default, so 39 points per centroid holds from N ~ 1.5k).  A standalone
+// small index is faster scanned exactly, but inside a larger collection the
+// request's fixed IVF costs are already paid and a small exact segment costs
+// far more than its IVF probe. The planner keeps exact routing wherever it is
+// cheaper, and a field under KnnQuery::Tuning::exactBelowVectors is scanned
+// exactly, so the floor only bounds training quality (see
 // docs/design/vector-search.md).
-int64_t VectorIndexBuilder::ivfRaBitQMinTrainingVectors = 8192;
-int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 1'000'000;
+int64_t VectorIndexBuilder::ivfRaBitQMinTrainingVectors = 1024;
+int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 0;
 std::atomic<int64_t> VectorIndexBuilder::ivfBuildCountForTests{0};
 std::atomic<int64_t> VectorIndexBuilder::ivfMergeBuildCountForTests{0};
 int64_t VectorIndexBuilder::ivfTrainingPointsPerCentroid = 100;
