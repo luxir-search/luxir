@@ -10,6 +10,7 @@
 #include "luxir/index/Inverter.h"
 #include "luxir/index/OrdCollector.h"
 #include "luxir/index/OrdColWriter.h"
+#include "luxir/index/StringDictionaryWriter.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/util/TermValHash.h"
 
@@ -21,6 +22,8 @@ namespace luxir::handler {
 /// If the string is indexed and stored, see StrHandler.
 /// Binary values use the same concatenated byte stream. Variable-width
 /// values have an end-offset index, and multi-valued fields have an end-rank index.
+/// Buffered string columns that repeat enough values are written as a sorted
+/// dictionary with an entry ordinal per value (see StringDictionary::pays).
 class StrColHandler : public Inverter::IndexHandler {
   friend Inverter;
   StringValue<false> stringValue;
@@ -221,11 +224,15 @@ public:
     // minSize was never updated.  Treat that as fixed-size 0.
     bool fixedSize = (numValues == 0) || (minSize == maxSize);
 
-    auto values = writeValues(postingsWriter);
-    field_parts::Slice endOffsets;
+    field_parts::BytesColumn bytes;
+    if (auto dictionary = writeDictionary(inverter)) {
+      bytes = *dictionary;
+    } else {
+      bytes.values = writeValues(postingsWriter);
+    }
 
-    // A variable-width column needs an offset for each value.
-    if (!fixedSize) {
+    // A variable-width plain column needs an offset for each value.
+    if (!fixedSize && !bytes.dictionary()) {
       auto guard = tmpPool.rewindScopeGuard();
       OutputStreamPtr out = postingsWriter.getOutputStream();
       MonoWriter endOffsetWriter(tmpPool, *out);
@@ -234,7 +241,7 @@ public:
         endOffset += val;
         endOffsetWriter.addInt64(endOffset);
       });
-      endOffsets = endOffsetWriter.finish(postingsWriter, std::move(out));
+      bytes.endOffsets = endOffsetWriter.finish(postingsWriter, std::move(out));
     }
 
     // Single-valued fields use the row rank as the value rank.
@@ -276,11 +283,67 @@ public:
 
     auto presence = PresenceWriter::write(tmpPool, postingsWriter, space, docsWithField,
         [&](auto&& accept) { docs.forEachDoc(inverter.pool, accept); });
-    field_parts::BytesColumn bytes{values, endOffsets};
     return {bytes, numValues, presence, endValueRanks, owners, {}};
   }
 
 private:
+  // Writes the buffered values as a sorted dictionary and entry ordinals when
+  // that pays (StringDictionary::pays); otherwise writes nothing. Vectors,
+  // which stream their values, always stay plain.
+  std::optional<field_parts::BytesColumn> writeDictionary(Inverter& inverter) {
+    if (valueStorage != ValueStorage::BUFFERED || fieldType->type() == FieldType::VECTOR || numValues < 2) {
+      return std::nullopt;
+    }
+    bufferedValuesOut.flush(true);
+    uint64_t plainBytes = valuesFile.size();
+    StringDictionary dictionary(StringDictionary::budget(plainBytes));
+    std::vector<std::string_view> buffers;
+    valuesFile.forEachBuffer([&](std::string_view buffer) { buffers.push_back(buffer); });
+    size_t buffer = 0;
+    size_t pos = 0;
+    std::string spanning;  // A value split across buffers.
+    auto next = [&](size_t size) -> std::string_view {
+      if (size == 0) return {};
+      while (pos == buffers[buffer].size()) {
+        buffer++;
+        pos = 0;
+      }
+      if (buffers[buffer].size() - pos >= size) {
+        pos += size;
+        return buffers[buffer].substr(pos - size, size);
+      }
+      spanning.clear();
+      while (spanning.size() < size) {
+        if (pos == buffers[buffer].size()) {
+          buffer++;
+          pos = 0;
+        }
+        size_t take = std::min(size - spanning.size(), buffers[buffer].size() - pos);
+        spanning.append(buffers[buffer].substr(pos, take));
+        pos += take;
+      }
+      return spanning;
+    };
+    bool stopped = false;
+    std::vector<uint32_t> ids;
+    ids.reserve((size_t)numValues);
+    valSizeStream.visitValues(inverter.pool, [&](auto size) {
+      if (stopped) return;
+      auto id = dictionary.add(next((size_t)size));
+      if (id) ids.push_back(*id);
+      stopped = !id || dictionary.nearUnique(ids.size(), (uint64_t)numValues);
+    });
+    if (stopped ||
+        !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)numValues, plainBytes)) {
+      return std::nullopt;
+    }
+    dictionary.finish();
+    return writeStringDictionary(inverter.getPostingsWriter(), MemPool::threadLocal(), dictionary, plainBytes,
+                                 [&](auto&& add) {
+                                   for (uint32_t id : ids) add(dictionary.ord(id));
+                                 });
+  }
+
   field_parts::Slice writeValues(PostingsWriter& postingsWriter) {
     if (valueStorage == ValueStorage::BUFFERED) {
       bufferedValuesOut.flush(true);
