@@ -16,7 +16,8 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 
-#include <system_error>
+#include <exception>
+#include <mutex>
 #include <thread>
 
 namespace luxir {
@@ -676,20 +677,32 @@ std::vector<Collections::Opened> Collections::open(Role role) {
   // descriptors it holds. A follower seeds its downloads one at a time.
   size_t width = role == Role::FOLLOWER || verifyOnOpen ? 1 : std::max<size_t>(1, config.store.open_threads);
   width = std::min(width, rows.size());
+  // Every thread started is joined whatever happens; anything but a failed
+  // open (which is registered and kept in the result) stops further opens
+  // and is rethrown here, as the one-at-a-time loop let it escape.
   std::atomic<size_t> next{0};
-  auto run = [&] {
-    for (size_t i; (i = next.fetch_add(1)) < rows.size();) {
-      try { openOne(rows[i], role); }
-      catch (const std::exception&) {} // The failed row is registered and kept in the result.
+  std::mutex failedMutex;
+  std::exception_ptr failed;
+  auto run = [&]() noexcept {
+    try {
+      for (size_t i; (i = next.fetch_add(1)) < rows.size();) {
+        try { openOne(rows[i], role); }
+        catch (const std::exception&) {} // The failed row is registered and kept in the result.
+      }
+    } catch (...) {
+      next.store(rows.size());
+      std::lock_guard lock(failedMutex);
+      if (!failed) failed = std::current_exception();
     }
   };
   std::vector<std::thread> threads;
-  for (size_t t = 1; t < width; t++) {
-    try { threads.emplace_back(run); }
-    catch (const std::system_error&) { break; } // No thread to spare: fewer at a time.
-  }
+  try {
+    threads.reserve(width);
+    for (size_t t = 1; t < width; t++) threads.emplace_back(run);
+  } catch (...) {} // No thread (or memory) to spare: fewer at a time.
   run();
   for (auto& thread : threads) thread.join();
+  if (failed) std::rethrow_exception(failed);
   return rows;
 }
 
