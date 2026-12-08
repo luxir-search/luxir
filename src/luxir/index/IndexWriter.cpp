@@ -2552,6 +2552,8 @@ void IndexWriter::collectSyncDependencies(std::span<SegInfo* const> segs, std::v
 // called from the commitFinishNode which has concurrency==1 (single-threaded)
 bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   INDEX_DEBUG("finishCommitBody: msg={}", (void*)&msg);
+  using Clock = std::chrono::steady_clock;
+  const auto started = Clock::now();
   // A commit's claims end with it on every path; packets it did not retire
   // return to passes.
   auto endClaims = scope_guard([this, version = msg.updateVersion] {
@@ -2602,6 +2604,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
               app.targets.size(), app.segs.size());
   applyDeletes(app);
   reconcileDeletes(app);
+  const auto deletesApplied = Clock::now();
 
   // Collect filenames that need to be fsynced before the commit point.
   std::vector<std::string> filesToSync;
@@ -2666,10 +2669,12 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
 
   // Make all dependencies durable before a root can reference them. Keep data
   // I/O outside publicationMutex so schema updates can publish independently.
+  const auto prepared = Clock::now();
   Signal::emit("commitDataSync", this);
   if (!filesToSync.empty()) {
     dir.sync(filesToSync);
   }
+  const auto synced = Clock::now();
   // Only manifest assembly and publication serialize with schema changes.
   // The schema may have advanced while these segments/overlays were built.
   std::unique_lock publicationLock(publicationMutex);
@@ -2692,6 +2697,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     deletePassRetryDue.reset();
   }
   publicationLock.unlock();
+  const auto published = Clock::now();
   // publishOnly commits publish a merge layout without flushing later-arrived
   // inverter state, so they must not satisfy deferred-commit deadlines.
   if (!msg.publishOnly) deferredCommitPublished(msg.updateVersion);
@@ -2716,6 +2722,17 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   // Delete segment files only after the IndexInfo file is written.
   app.unpin();
   tryDeleteSegments();
+
+  const auto finished = Clock::now();
+  const auto admitted = msg.commitInfo->admitted;
+  if (finished - admitted >= SLOW_COMMIT) {
+    auto ms = [](Clock::duration d) { return std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+    // queued: flushes, merge waits and earlier commits. publish: manifest write and sync.
+    LOG_INFO("slow commit: index_gen={} total_ms={} queued_ms={} deletes_ms={} prepare_ms={} sync_ms={} "
+             "sync_files={} publish_ms={} cleanup_ms={}", msg.resultingCommit->index_gen, ms(finished - admitted),
+             ms(started - admitted), ms(deletesApplied - started), ms(prepared - deletesApplied),
+             ms(synced - prepared), filesToSync.size(), ms(published - synced), ms(finished - published));
+  }
 
   if (msg.maxSegments > 0) {
     enqueueForceMerge(msg); // completion ownership transfers here; don't access msg below.

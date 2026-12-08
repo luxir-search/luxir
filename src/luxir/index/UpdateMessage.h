@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include "CommitSnapshot.h"
 #include "Inverter.h"
@@ -32,7 +33,8 @@ public:
   // making this an atomic is not enough to avoid race conditions since we also depend on coordination with
   // inverter->updateMessage, among other things.
   uint32_t leftToFlush = 0;
-
+  // Constructed when the commit is admitted, for the slow-commit log.
+  std::chrono::steady_clock::time_point admitted = std::chrono::steady_clock::now();
 };
 
 // An update message to be processed by the TBB update flow graph.

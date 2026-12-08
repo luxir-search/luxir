@@ -348,6 +348,9 @@ public:
   // Next session-local tag for updateSequencerNode.
   uint64_t updateOrdinal = 0;
 
+  // A commit this long from admission to cleanup logs its phase timings.
+  static constexpr std::chrono::seconds SLOW_COMMIT{5};
+
   // Used for sequencing update messages containing commits.
   // Not used for index_gen since not every commit will end up changing the index.
   uint64_t commitNumber = 0;
