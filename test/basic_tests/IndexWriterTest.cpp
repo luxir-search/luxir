@@ -4212,6 +4212,45 @@ TEST_F(IndexWriterTest, shadowFrontierWaitsForCompletedHandlers) {
   EXPECT_EQ(0, stats.frontierHeldDeleteBytes);
 }
 
+// A batch stuck in indexing, on a slow disk write say, delays no other reply.
+// A commit still waits for it, and covers the batches replied to before.
+TEST_F(IndexWriterTest, slowUpdateDoesNotDelayLaterReplies) {
+  using namespace luxir::test;
+  class HeldUpdate final : public ProtoUpdateMessage {
+  public:
+    std::latch release{1};
+    std::promise<void> completed;
+    using ProtoUpdateMessage::ProtoUpdateMessage;
+    void handle(IndexWriter& iw) override {
+      release.wait();
+      ProtoUpdateMessage::handle(iw);
+    }
+    void done(IndexWriter&) override { completed.set_value(); }
+  };
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  CollectionHelper::UpdateBuilder slowRequest, laterRequest;
+  slowRequest.add(flatdoc("id", "slow"));
+  laterRequest.add(flatdoc("id", "later"));
+  HeldUpdate slow(&slowRequest.finish()), later(&laterRequest.finish());
+  later.release.count_down();
+  TimedCommitMessage commit;
+  auto cleanup = scope_guard([&] {
+    if (!slow.release.try_wait()) slow.release.count_down();
+    iw->updateGraph->wait_for_all();
+  });
+  ASSERT_TRUE(iw->submitUpdate(&slow));
+  ASSERT_TRUE(iw->submitUpdate(&later));
+  ASSERT_EQ(std::future_status::ready, later.completed.get_future().wait_for(5s));
+  ASSERT_TRUE(iw->submitUpdate(&commit));
+  EXPECT_FALSE(commit.waitFor(100ms));
+  slow.release.count_down();
+  ASSERT_TRUE(commit.waitFor(5s));
+  ASSERT_FALSE(commit.result.errored());
+  EXPECT_EQ((std::multiset<std::string>{"later", "slow"}), publishedIds(helper));
+}
+
 TEST_F(IndexWriterTest, mergeLevelsBreakAtExactPowersOfMergeFactor) {
   for (int32_t factor = 2; factor <= 32; factor++) {
     LogMergePolicy policy(factor);

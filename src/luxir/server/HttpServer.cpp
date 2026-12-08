@@ -376,12 +376,12 @@ struct HttpStreamUpdateState {
   std::size_t docsSeen = 0;
   std::size_t docsIndexedSoFar = 0;
   // Batches are admitted while fewer than maxIndexing are decoding or being
-  // indexed, which bounds staging memory and inverter concurrency.  The graph
-  // completes batches in stream order, so if a batch held its slot until it
-  // completed, one slow batch would hold every slot behind it and idle the
-  // workers.  An indexed batch frees its slot and keeps only its envelope and
-  // result, and the stream runs at most kCompletionLag windows ahead of its
-  // oldest incomplete batch.
+  // indexed, which bounds staging memory and inverter concurrency.  Results
+  // are folded in stream order, so if a batch held its slot until then, one
+  // slow batch would hold every slot behind it and idle the workers.  An
+  // indexed batch frees its slot and keeps only its envelope and result, and
+  // the stream runs at most kCompletionLag windows ahead of its oldest
+  // unfolded batch.
   static constexpr std::size_t kCompletionLag = 16;
   std::size_t inFlight = 0;   // submitted, not yet completed
   std::size_t indexing = 0;   // submitted, not yet indexed
@@ -424,8 +424,8 @@ struct HttpStreamUpdateState {
   }
 
   bool canAdmit() const {
-    return indexing < maxIndexing && inFlight < maxInFlight && !barrierPending &&
-           !admissionHalted;
+    return indexing < maxIndexing && nextSubmitOrdinal - nextFoldOrdinal < maxInFlight &&
+           !barrierPending && !admissionHalted;
   }
 };
 
@@ -886,7 +886,7 @@ private:
     }
 
     // Hands the batch's admission slot back as soon as it is indexed; done()
-    // follows in stream order.  If the handoff fails, completion frees the slot.
+    // follows.  If the handoff fails, completion frees the slot.
     void indexed(bool ok) noexcept {
       try {
         net::post(session_->stream_.get_executor(),
@@ -3739,7 +3739,7 @@ private:
     return true;
   }
 
-  // A batch is indexed: its slot admits the next one while its completion
+  // A batch is indexed: its slot admits the next one while its result
   // waits for the batches before it.  A failed batch keeps its slot and halts
   // admission; its completion ends the stream.
   void onStreamBatchIndexed(const std::shared_ptr<HttpStreamUpdateState>& state,
