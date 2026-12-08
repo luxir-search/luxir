@@ -509,6 +509,7 @@ TEST_F(PluginExtensionTest, decoratorInspectsBrowseNestedAndFusionSources) {
 
 TEST_F(PluginExtensionTest, decoratorBindsWithAContextForAResidentSource) {
   CollectionHelper resident("decorator_resident");
+  resident.clear();  // the collection outlives the test, as under --gtest_repeat
   auto writer = resident.getIndexWriter();
   writer->snapshots.readers.filterCache = std::make_shared<FilterCache>(
       FilterCacheConfig{.minSegmentDocs = 0});
