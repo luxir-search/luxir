@@ -16,6 +16,9 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 
+#include <system_error>
+#include <thread>
+
 namespace luxir {
 
 static constexpr std::string_view DELETING_REASON = "being deleted";
@@ -664,12 +667,29 @@ std::vector<Collections::Opened> Collections::open(Role role) {
   auto names = TenantCatalog::collections(*factory);
   if (names.empty() && role != Role::FOLLOWER) names.push_back(CollectionId::of(kDefaultCollectionName));
   std::vector<Opened> rows;
-  for (const auto& name : names) {
-    Opened row{name, nullptr, std::nullopt, {}};
-    try { openOne(row, role); }
-    catch (const std::exception&) {} // The failed row is registered and kept in the result.
-    rows.push_back(std::move(row));
+  rows.reserve(names.size());
+  for (const auto& name : names) rows.push_back(Opened{name, nullptr, std::nullopt, {}});
+  // Several at a time: on a remote store an open is a series of round trips,
+  // and nothing ties one collection's open to another's (each has its own
+  // name, map slot and incarnation; catalog changes are conditional). Full
+  // verification stays one collection at a time, which bounds the checksum
+  // descriptors it holds. A follower seeds its downloads one at a time.
+  size_t width = role == Role::FOLLOWER || verifyOnOpen ? 1 : std::max<size_t>(1, config.store.open_threads);
+  width = std::min(width, rows.size());
+  std::atomic<size_t> next{0};
+  auto run = [&] {
+    for (size_t i; (i = next.fetch_add(1)) < rows.size();) {
+      try { openOne(rows[i], role); }
+      catch (const std::exception&) {} // The failed row is registered and kept in the result.
+    }
+  };
+  std::vector<std::thread> threads;
+  for (size_t t = 1; t < width; t++) {
+    try { threads.emplace_back(run); }
+    catch (const std::system_error&) { break; } // No thread to spare: fewer at a time.
   }
+  run();
+  for (auto& thread : threads) thread.join();
   return rows;
 }
 

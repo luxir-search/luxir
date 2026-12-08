@@ -211,6 +211,12 @@ read-only and checked wrappers remain outside the configured layers.
 
 ### Retention and freshness
 
+At startup the node opens its collections `--store.open-threads` at a time
+(default `8`; `1` opens them one after another), each on its own thread. On a
+remote store an open is a series of round trips, so this keeps a restart from
+growing with the number of collections times the store's latency. With
+`--store.verify-on-open=full` they open one at a time.
+
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older
 commit gets a full window. It defaults to 0 on exclusive stores and 300000

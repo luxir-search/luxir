@@ -224,6 +224,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Startup check of committed files: none, or full (size and xxh3 of every file)")
       ->default_val(store.verify_on_open)
       ->check(CLI::IsMember({"none", "full"}));
+  app.add_option("--store.open-threads", store.open_threads,
+                 "Collections opened at a time at startup (1 = one after another; "
+                 "--store.verify-on-open=full opens one at a time)")
+      ->default_val(store.open_threads)
+      ->check(CLI::Range(1u, 256u));
   app.add_option("--store.retention-ms", store.retention_ms,
                  "Keep superseded commits for this many milliseconds (0 disables retention)")
       ->check(CLI::Range((int64_t)0, INT64_MAX / 1000))
