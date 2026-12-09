@@ -90,6 +90,12 @@ void ReadRound::advise(ReadRange range) {
   impl->building();
   auto& file = range.file();
   if (!range.extent().length()) return;
+  // Operation scopes opened under a request charge that request's budget.
+  auto* budget = impl->scope.adviceBudget;
+  if (!budget) {
+    if (auto* ambient = currentReadScope()) budget = ambient->adviceBudget;
+  }
+  if (budget && !budget->take(range.extent().length())) return;  // Over the cap: read on demand.
   if (file.directImage) {
     try { impl->directAdvice.push_back(range); }
     catch (...) { /* Advice is optional, including its plan allocation. */ }
