@@ -4006,7 +4006,8 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       Signal::emit("mergeOrderStart", this);
       SegmentMerger merger(inputs, pwriter, reservations,
                            termPartitionMinBytes, termPartitionMinRangeBytes,
-                           termPartitionMaxRanges, *mergeSchema, storedDictionaries);
+                           termPartitionMaxRanges, *mergeSchema, storedDictionaries,
+                           ordMapSpillMinBytes);
       bool hasSources = std::ranges::any_of(sources, [](const auto& input) { return input.seg->sourceGen != 0; });
       if (hasSources && !mergeSchema->source.enabled) {
         // Open a discarded source only if a stored resource needs its values.
