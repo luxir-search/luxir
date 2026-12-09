@@ -179,11 +179,15 @@ public:
         });
   }
 
-  enum class ColumnRead : uint8_t { NONE, VALUES, COUNT };
+  enum class ColumnRead : uint8_t { NONE, VALUES, COUNT, PRESENT };
 
   // How a producer reads a bare numeric column of the request's row space:
   // its raw values (a bare column input), or, for sum(count(column)), only
-  // how many non-NaN values each document holds. Sets node to the column node.
+  // how many non-NaN values each document holds. A value count over a bare
+  // column (countsColumnValues: value_count, or sum(count(column)) as the
+  // parser lowers it) reads PRESENT: the same per-document count, which a
+  // column walk leaves to the value count route (accumulateValueCounts).
+  // Sets node to the column node.
   static ColumnRead columnRead(const AggregateProducer& producer, uint32_t& node) {
     const ValueProgram& input = *producer.input;
     auto numericColumn = [](const ValueNode& column) {
@@ -200,6 +204,11 @@ public:
       }
     };
     const ValueNode& root = input.root();
+    if (producer.countsColumnValues()) {
+      if (!numericColumn(root)) return ColumnRead::NONE;
+      node = input.rootNode;
+      return ColumnRead::PRESENT;
+    }
     if (numericColumn(root)) {
       node = input.rootNode;
       return ColumnRead::VALUES;
@@ -305,7 +314,8 @@ public:
       const AggregateProducer& producer = aggregate.producers[index];
       uint32_t node;
       ColumnRead read = columnRead(producer, node);
-      if (read == ColumnRead::NONE) continue;
+      // A value count reads the column shape alone (accumulateValueCounts).
+      if (read == ColumnRead::NONE || read == ColumnRead::PRESENT) continue;
       const ValueNode& column = producer.input->nodes[node];
       auto walk = std::ranges::find_if(columnWalks, [&](const ColumnWalk& candidate) {
         return candidate.column == column.text && candidate.columnType == column.columnType
@@ -769,6 +779,10 @@ public:
     BucketValueType resultType;
     uint32_t entryBytes;
     bool keyedBatches;
+    // keyedBatches, or every input of this segment a bare column with a keyed
+    // raw batch (such as the value count of a string or multi-valued column),
+    // read through its own binding.
+    bool segmentKeyedBatches;
 
     ExprStatsOp& thisOp() { return (ExprStatsOp&)getOp(); }
 
@@ -877,7 +891,8 @@ public:
           entryBytes(op.inlineEntryBytes()),
           keyedBatches(static_cast<ExprStatsOp&>(op).inlinesAsColumnBatch()
               && (denseFacetState == nullptr
-                  || denseFacetState->accumulateKeyedRawBatch != nullptr)) {
+                  || denseFacetState->accumulateKeyedRawBatch != nullptr)),
+          segmentKeyedBatches(keyedBatches) {
       if (inlineAggregateStatsForTests != nullptr) {
         inlineAggregateStatsForTests->stateBytesPerBucket.store(
             entryBytes, std::memory_order_relaxed);
@@ -907,7 +922,7 @@ public:
       else addGenericDoc(entry, docid);
     }
 
-    bool acceptsKeyedBatches() const override { return keyedBatches; }
+    bool acceptsKeyedBatches() const override { return segmentKeyedBatches; }
 
     void initEntry(void* entry) override {
       if (denseFacetState != nullptr) {
@@ -946,12 +961,56 @@ public:
                           keyed.node->column ? &*keyed.node->column : nullptr, keyed.iterator());
     }
 
+    // A segment that takes keyed batches through its bindings alone
+    // (segmentKeyedBatches without keyedBatches: every input a bare column,
+    // such as a value count of a string or multi-valued column): each binding
+    // reads its raw point per batch doc.
+    void updateBindingsKeyed(char* states, size_t stride, std::span<const int64_t> keys,
+                             std::span<const int32_t> docs) {
+      // Values are staged in stack chunks: stores into members could alias
+      // the column iterator's own state and force reloads per document.
+      static constexpr size_t CHUNK = 256;
+      int64_t chunkKeys[CHUNK];
+      int64_t chunkValues[CHUNK];
+      for (BoundAggregateInput& binding : bindings) {
+        assert(binding.bareColumn);
+        for (size_t start = 0; start < docs.size(); start += CHUNK) {
+          size_t end = std::min(docs.size(), start + CHUNK);
+          size_t present = 0;
+          for (size_t i = start; i < end; i++) {
+            int64_t raw;
+            if (binding.readRawPoint(docs[i], raw)) {
+              chunkKeys[present] = keys[i];
+              chunkValues[present++] = raw;
+            }
+          }
+          if (present == 0) continue;
+          binding.producer->resolved.state.accumulateKeyedRawBatch(
+              states + binding.producerStateOffset, stride,
+              std::span<const int64_t>(chunkKeys, present),
+              std::span<const int64_t>(chunkValues, present), binding.columnType,
+              binding.arguments);
+        }
+      }
+    }
+
+    void updateBindingsEntries(std::span<char* const> entries, size_t offset,
+                               std::span<const int32_t> docs) {
+      for (BoundAggregateInput& binding : bindings) {
+        for (size_t i = 0; i < docs.size(); i++) binding.accumulatePoint(entries[i] + offset, docs[i]);
+      }
+    }
+
     void updateKeyedBatch(char* states, size_t stride,
                           std::span<const int64_t> keys,
                           InlineColumnBatch& columns) override {
-      assert(keyedBatches);
+      assert(segmentKeyedBatches);
       if (segmentFailure != AggregateFailure::NONE) {
         for (int64_t key : keys) failState(states + (size_t)key * stride);
+        return;
+      }
+      if (!keyedBatches) {
+        updateBindingsKeyed(states, stride, keys, columns.docs());
         return;
       }
       for (const KeyedRead& keyed : keyedReads) {
@@ -978,9 +1037,13 @@ public:
 
     void updateEntryBatch(std::span<char* const> entries, size_t offset,
                           InlineColumnBatch& columns) override {
-      assert(keyedBatches);
+      assert(segmentKeyedBatches);
       if (segmentFailure != AggregateFailure::NONE) {
         for (char* entry : entries) failState(entry + offset);
+        return;
+      }
+      if (!keyedBatches) {
+        updateBindingsEntries(entries, offset, columns.docs());
         return;
       }
       for (const KeyedRead& keyed : keyedReads) {
@@ -1011,9 +1074,16 @@ public:
     }
 
     void updateRun(char* entry, InlineColumnBatch& columns) override {
-      assert(keyedBatches);
+      assert(segmentKeyedBatches);
       if (segmentFailure != AggregateFailure::NONE) {
         failState(entry);
+        return;
+      }
+      if (!keyedBatches) {
+        std::array<char*, InlineColumnBatch::MAX_DOCS> entries;
+        entries.fill(entry);
+        updateBindingsEntries(std::span<char* const>(entries.data(), columns.docs().size()), 0,
+                              columns.docs());
         return;
       }
       static constexpr std::array<int64_t, InlineColumnBatch::MAX_DOCS> ZERO_KEYS{};
@@ -1103,6 +1173,13 @@ public:
         bindings.clear();
         segmentFailure = AggregateFailure::VALUE_EVALUATION;
       }
+      segmentKeyedBatches = keyedBatches || (denseFacetState == nullptr
+          && !thisOp().aggregate.hasIndirectStates && !bindings.empty()
+          && std::ranges::all_of(bindings, [](const BoundAggregateInput& binding) {
+               const auto& state = binding.producer->resolved.state;
+               return binding.bareColumn && state.inlineCapable
+                   && state.accumulateKeyedRawBatch != nullptr;
+             }));
       if (!keyedBatches) return;
       keyedReads.reserve(bindings.size());
       for (BoundAggregateInput& binding : bindings) {
@@ -1112,7 +1189,8 @@ public:
         const ValueNode& column = binding.producer->input->nodes[node];
         keyedReads.push_back({column.text, column.columnType, &binding.values->nodes[node],
                               &binding.producer->resolved.state, binding.arguments,
-                              binding.producerStateOffset, how == ColumnRead::COUNT});
+                              binding.producerStateOffset,
+                              how == ColumnRead::COUNT || how == ColumnRead::PRESENT});
       }
     }
 
@@ -1138,6 +1216,7 @@ public:
       bindings.clear();
       keyedReads.clear();
       segmentFailure = AggregateFailure::NONE;
+      segmentKeyedBatches = keyedBatches;
     }
 
     void fillResult(std::span<char*> entries,

@@ -2237,7 +2237,8 @@ TEST_F(AggregateExprTest, siblingColumnMetricsShareOneColumnWalk) {
     "mean":"avg(x_d)","total":"sum(x_d)","p":"percentile(x_d,50)",
     "bn":"sum(count(big_d))","bmin":"min(big_d)","bsum":"sum(big_d)","bavg":"avg(big_d)",
     "ny":"sum(count(y_i))","my":"max(y_i)","ratio":"sum(y_i)/sum(count(y_i))",
-    "card":"cardinality(n_is)","nn":"sum(count(n_is))","other":"sum(x_d*2)"})json";
+    "card":"cardinality(n_is)","nn":"sum(count(n_is))","other":"sum(x_d*2)",
+    "vx":"value_count(x_d)","vy":"value_count(y_i)","vn":"value_count(n_is)"})json";
   std::string domains = R"json({"a":{"expr_op":"min(y_i)","domain":{"filter":["cat_s:a"]}},
     "b":{"expr_op":"max(y_i)","domain":{"filter":["cat_s:a"]}},
     "c":{"expr_op":"sum(y_i)","domain":{"filter":["cat_s:b"]}}})json";
@@ -2301,6 +2302,29 @@ TEST_F(AggregateExprTest, siblingColumnMetricsShareOneColumnWalk) {
   EXPECT_EQ(nValues, integer("nn"));
   EXPECT_EQ(5, integer("card"));
   EXPECT_EQ(12, integer("my"));
+  // value_count agrees with the per-occurrence counts on these columns.
+  EXPECT_EQ(xValues, integer("vx"));
+  EXPECT_EQ(yValues, integer("vy"));
+  EXPECT_EQ(nValues, integer("vn"));
+
+  // Over an empty domain value_count is 0 where sum(count(f)) is null, in the
+  // shared walk as in the separate routes.
+  for (bool shared : {false, true}) {
+    disableAggregateSharingForTests = !shared;
+    AggregateExecutionStats emptyStats;
+    auto empty = runSharedSketchRequest(helper,
+        R"json({"ops":{"q":{"top_docs":{"limit":0,"query":"cat_s:absent","ops":)json" + stats + "}}}}",
+        emptyStats).values;
+    for (const char* op : {"vx", "vy", "vn"}) {
+      SCOPED_TRACE(op);
+      EXPECT_EQ(0, (int64_t)empty.at(std::string("/q/") + op).at(1));
+    }
+    for (const char* op : {"n", "ny", "nn"}) {
+      SCOPED_TRACE(op);
+      EXPECT_EQ(1u, empty.at(std::string("/q/") + op).size());
+    }
+  }
+  disableAggregateSharingForTests = false;
 }
 
 TEST_F(AggregateExprTest, siblingSketchGroupsRequireEqualIndirectProducerSets) {
@@ -3393,8 +3417,9 @@ TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
   auto guard = facetAggregateOverrides();
   auto stats = [](std::string_view f) {
     std::string s(f);
-    return "{\"n\":\"sum(count(" + s + "))\",\"lo\":\"min(" + s + ")\",\"hi\":\"max(" + s
-        + ")\",\"mean\":\"avg(" + s + ")\",\"total\":\"sum(" + s + ")\"}";
+    // sum(count(f)) and value_count(f) both run as value counts of f.
+    return "{\"n\":\"sum(count(" + s + "))\",\"vc\":\"value_count(" + s + ")\",\"lo\":\"min(" + s
+        + ")\",\"hi\":\"max(" + s + ")\",\"mean\":\"avg(" + s + ")\",\"total\":\"sum(" + s + ")\"}";
   };
   auto facet = [](std::string_view body, const std::string& ops, std::string_view query = "") {
     return std::string("{") + (query.empty() ? "" : "\"query\":\"" + std::string(query) + "\",")
