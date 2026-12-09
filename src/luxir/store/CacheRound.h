@@ -17,13 +17,14 @@ class Round {
   std::shared_ptr<Ledger> ledger;
   std::shared_ptr<Results> results;
   CacheDone completion;  // Prepared before issue so submit cannot fail constructing its callback.
+  ReadContextPtr context;
   std::vector<CacheRead> required;
   std::vector<CacheRead> advisory;
   Phase phase = Phase::BUILDING;
   void checkSettled() const;
 public:
   Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-        ReadRole role, std::shared_ptr<PinAccount> account);
+        ReadRole role, std::shared_ptr<PinAccount> account, ReadContextPtr context = {});
   ~Round() noexcept;
   Round(const Round&) = delete;
   Round& operator=(const Round&) = delete;

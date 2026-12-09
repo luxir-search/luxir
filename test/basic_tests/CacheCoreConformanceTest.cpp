@@ -133,6 +133,7 @@ struct Scope {
   std::shared_ptr<Pins> account;
   std::shared_ptr<Ledger> ledger;
   ReadRole role;
+  ReadContextPtr context;
   Scope(std::shared_ptr<CacheCore> core, std::shared_ptr<Pins> account = std::make_shared<Pins>(),
         ReadRole role = ReadRole::REQUEST)
       : core(std::move(core)), account(std::move(account)),
@@ -144,7 +145,7 @@ struct Scope {
   Scope(const Scope&) = delete;
   Scope& operator=(const Scope&) = delete;
   void close() { if (ledger) { core->release(*ledger); ledger.reset(); } }
-  Round round() { return Round(core, ledger, role, account); }
+  Round round() { return Round(core, ledger, role, account, context); }
   ReadView pin(CacheRead read) {
     auto round = this->round();
     auto slot = round.require(std::move(read));
@@ -522,6 +523,81 @@ TEST_P(CacheCoreConformance, DemandJoiningQueuedAdviceIssuesARequiredOp) {
   EXPECT_TRUE(counts.submissions[1].metadata) << "[cache contract] the joining demand reads metadata";
 }
 
+TEST_P(CacheCoreConformance, OpsCarryTheContextOfTheFillTheyServe) {
+  Harness h(GetParam());
+  auto count = std::make_shared<CountingReadSource>(h.ram(3 * CHUNK));
+  auto file = h.open(count);
+  auto demand = std::make_shared<ReadContext>(), advice = std::make_shared<ReadContext>();
+  Scope scope(h);
+  auto issued = [&](size_t ops) {
+    await([&] { return count->snapshot().submissions.size() == ops; });
+    return count->snapshot().submissions.back();
+  };
+  scope.pin(range(file, count->size(), 0, 1));
+  EXPECT_EQ(nullptr, issued(1).context) << "[cache contract] a scope without a context gives its ops none";
+  scope.context = demand;
+  scope.pin(range(file, count->size(), CHUNK, 1));
+  EXPECT_EQ(demand.get(), issued(2).context) << "[cache contract] a required fill carries its round's context";
+  scope.context = advice;
+  { auto round = scope.round(); round.advise(range(file, count->size(), 2 * CHUNK, 1)); round.submit(); }
+  EXPECT_EQ(advice.get(), issued(3).context) << "[cache contract] advice carries its round's context";
+}
+
+TEST_P(CacheCoreConformance, FirstDemandToJoinUnissuedAdviceTakesItsContext) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(h.ram(4 * CHUNK));
+  auto count = std::make_shared<CountingReadSource>(gate);
+  auto file = h.open(count);
+  ASSERT_EQ(1u, count->shape().concurrency);
+  auto first = std::make_shared<ReadContext>(), advice = std::make_shared<ReadContext>();
+  auto demand = std::make_shared<ReadContext>(), later = std::make_shared<ReadContext>();
+  Scope scope(h);
+  scope.context = first;
+  auto blocking = scope.round();
+  scope.context = demand;
+  auto joining = scope.round();
+  scope.context = later;
+  auto joiningLater = scope.round();
+  DrainGate drain{gate};
+  blocking.require(range(file, count->size(), 0, 1)); blocking.submit();
+  await([&] { return gate->pending().size() == 1; });
+  scope.context = advice;
+  { auto round = scope.round(); round.advise(range(file, count->size(), 2 * CHUNK, 1)); round.submit(); }
+  joining.require(range(file, count->size(), 2 * CHUNK, 1)); joining.submit();
+  joiningLater.require(range(file, count->size(), 2 * CHUNK, 1)); joiningLater.submit();
+  gate->complete(gate->pending()[0]);
+  blocking.wait(); ASSERT_TRUE(blocking.ok(0));
+  await([&] { return gate->pending().size() == 1; });
+  gate->complete(gate->pending()[0]);
+  joining.wait(); ASSERT_TRUE(joining.ok(0));
+  joiningLater.wait(); ASSERT_TRUE(joiningLater.ok(0));
+  auto counts = count->snapshot();
+  ASSERT_EQ(2u, counts.submissions.size());
+  EXPECT_EQ(first.get(), counts.submissions[0].context);
+  EXPECT_EQ(demand.get(), counts.submissions[1].context)
+      << "[cache contract] the first demand to join unissued advice takes it over";
+}
+
+TEST_P(CacheCoreConformance, FillRetainsItsContextUntilItsOpsComplete) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
+  auto file = h.open(gate);
+  DrainGate drain{gate};
+  std::weak_ptr<const ReadContext> lifetime;
+  {
+    Scope scope(h);
+    auto context = std::make_shared<ReadContext>();
+    lifetime = context;
+    scope.context = std::move(context);
+    auto round = scope.round();
+    round.advise(range(file, CHUNK, 0, 1)); round.submit();
+  }
+  await([&] { return gate->pending().size() == 1; });
+  EXPECT_FALSE(lifetime.expired()) << "[cache contract] an op in flight keeps its context";
+  gate->complete(gate->pending()[0]);
+  await([&] { return lifetime.expired(); });
+}
+
 TEST_P(CacheCoreConformance, AdvisoryAloneNeverChargesPinsOrReportsFailure) {
   Harness h(GetParam());
   auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
@@ -691,7 +767,7 @@ TEST_P(CacheCoreConformance, HardCapDropsAdviceAndFailsDemandWithAllDataPinned) 
   EXPECT_LE(h.allocations->bytes(), budget);
   auto calls = count->snapshot().calls;
   CacheRead missing = range(file, count->size(), offset, 1);
-  h.core->submit(*advice.ledger, {}, std::span(&missing, 1), [](size_t, ReadView, std::exception_ptr) noexcept { ADD_FAILURE(); });
+  h.core->submit(*advice.ledger, {}, std::span(&missing, 1), [](size_t, ReadView, std::exception_ptr) noexcept { ADD_FAILURE(); }, {});
   pending.require(missing); pending.submit(); pending.wait();
   ASSERT_FALSE(pending.ok(0));
   EXPECT_EQ(calls, count->snapshot().calls);
@@ -974,7 +1050,7 @@ TEST_P(CacheCoreConformance, CompletionCanReenterTheEngine) {
     auto again = h.core->tryPin(*scope.ledger, *file, read.extent, read.kind);
     EXPECT_TRUE(again); if (again) { EXPECT_EQ(view.data(), again->data()); }
     complete.set_value();
-  });
+  }, {});
   done.get();
 }
 
@@ -997,9 +1073,9 @@ TEST_P(CacheCoreConformance, CompletionCanSubmitColdWorkWithoutWaiting) {
       EXPECT_FALSE(failure);
       if (!failure) { EXPECT_EQ(expected(CHUNK), view[0]); }
       complete.set_value();
-    });
+    }, {});
     returned.set_value();
-  });
+  }, {});
   await([&] { return !gate->pending().empty(); });
   gate->complete(gate->pending()[0]);
   returnedFuture.get();

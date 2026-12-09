@@ -245,7 +245,7 @@ struct Fixture {
            uint64_t length) {
     Round round(1);
     CacheRead read = want(file, source, offset, length);
-    cache->submit(ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    cache->submit(ledger, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
     CHECK_EQ(round.slots[0].calls, 1);
     return round.slots[0];
   }
@@ -254,7 +254,7 @@ struct Fixture {
                uint64_t length) {
     SyncRound round(1);
     CacheRead read = want(file, source, offset, length);
-    cache->submit(ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    cache->submit(ledger, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
     round.wait();
     if (round.slots[0].calls != 1) failed(__FILE__, __LINE__, "slot did not settle exactly once");
     return round.slots[0];
@@ -337,7 +337,7 @@ TEST(wrong_file_size_is_rejected) {
   CHECK(threw);
   Round round(2);
   CacheRead reads[2] = {CacheRead{file, ReadExtent(kChunk * 5, 0, 10), PartKind::DOCS}, fx.want(file, *source, 100, 10)};
-  fx.cache->submit(*ledger, reads, {}, round.done());
+  fx.cache->submit(*ledger, reads, {}, round.done(), {});
   CHECK_EQ(round.slots[0].calls, 1);
   CHECK(failedWith<std::invalid_argument>(round.slots[0].error));
   CHECK_EQ(round.slots[1].calls, 1);
@@ -677,7 +677,7 @@ TEST(order_required_ask_waits_out_a_freeing_chunk) {
     o.asked = true;
     asker = std::thread([&] {
       CacheRead read = Fixture::want(o.file, *o.source, kChunk * 2 + 10, 100);
-      o.fx.cache->submit(*o.asker, std::span<const CacheRead>(&read, 1), {}, round.done());
+      o.fx.cache->submit(*o.asker, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
     });
     // Give the ask time to reach the freeing chunk. Either order is correct; this one is the wait.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1123,7 +1123,7 @@ TEST(admission_under_an_all_pinned_cache) {
   CacheRead advice = fx.want(file, *source, 40 * kChunk, 100);
   auto idle = fx.ledger();
   uint64_t attempts = fx.cache->stats().admissionAttempts;
-  fx.cache->submit(*idle, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+  fx.cache->submit(*idle, {}, std::span<const CacheRead>(&advice, 1), nullptr, {});
   CHECK_EQ(fx.cache->stats().advisoryDropped, (uint64_t)1);
   CHECK_EQ(fx.cache->stats().admissionAttempts, attempts);
   // What was pinned is intact, and once it is unpinned the same ask fits after one attempt.
@@ -1207,9 +1207,9 @@ TEST(concurrent_demand_joins_one_read) {
   Round a(1), b(1), c(1);
   CacheRead read = fx.want(file, *source, kChunk * 3 + 5, 100);
   // Advice starts the read; two demands meet it in flight.
-  fx.cache->submit(*first, {}, std::span<const CacheRead>(&read, 1), nullptr);
-  fx.cache->submit(*first, std::span<const CacheRead>(&read, 1), {}, a.done());
-  fx.cache->submit(*second, std::span<const CacheRead>(&read, 1), {}, b.done());
+  fx.cache->submit(*first, {}, std::span<const CacheRead>(&read, 1), nullptr, {});
+  fx.cache->submit(*first, std::span<const CacheRead>(&read, 1), {}, a.done(), {});
+  fx.cache->submit(*second, std::span<const CacheRead>(&read, 1), {}, b.done(), {});
   CHECK_EQ(source->ops(), (uint64_t)1);
   CHECK_EQ(a.slots[0].calls + b.slots[0].calls, 0);
   CHECK(!fx.tryPin(*third, file, *source, kChunk * 3 + 5, 100).has_value());  // Loading coverage is a miss.
@@ -1238,7 +1238,7 @@ TEST(runs_merge_only_across_owned_missing_chunks) {
     Round round(3);
     CacheRead reads[3] = {fx.want(file, *source, kChunk * 2, kChunk - 16), fx.want(file, *source, 0, kChunk - 16),
                           fx.want(file, *source, kChunk, kChunk - 16)};
-    fx.cache->submit(*ledger, reads, {}, round.done());
+    fx.cache->submit(*ledger, reads, {}, round.done(), {});
     auto log = ops();
     CHECK_EQ(log.size(), (size_t)1);
     CHECK(log.size() == 1 && log[0].offset == 0 && log[0].length == kChunk * 3);
@@ -1247,7 +1247,7 @@ TEST(runs_merge_only_across_owned_missing_chunks) {
   {  // A one-chunk gap between two four-chunk runs: 9 read for 8 asked is within 1.25.
     Round round(2);
     CacheRead reads[2] = {fx.want(file, *source, kChunk * 10, kChunk * 4 - 16), fx.want(file, *source, kChunk * 15, kChunk * 4 - 16)};
-    fx.cache->submit(*ledger, reads, {}, round.done());
+    fx.cache->submit(*ledger, reads, {}, round.done(), {});
     auto log = ops();
     CHECK(log.size() == 1 && log[0].offset == kChunk * 10 && log[0].length == kChunk * 9);
     CHECK_EQ(fx.cache->stats().gapBytes, kChunk);
@@ -1258,7 +1258,7 @@ TEST(runs_merge_only_across_owned_missing_chunks) {
   {  // A wider gap is not read through.
     Round round(2);
     CacheRead reads[2] = {fx.want(file, *source, kChunk * 30, kChunk - 16), fx.want(file, *source, kChunk * 33, kChunk - 16)};
-    fx.cache->submit(*ledger, reads, {}, round.done());
+    fx.cache->submit(*ledger, reads, {}, round.done(), {});
     CHECK_EQ(ops().size(), (size_t)2);
   }
   {  // Never through a resident chunk: chunk 45 is already here.
@@ -1273,10 +1273,10 @@ TEST(runs_merge_only_across_owned_missing_chunks) {
   {  // Never through a loading chunk: the ask waits for the other fetch and reads around it.
     source->gated = true;
     CacheRead advice = fx.want(file, *source, kChunk * 65, 8);
-    fx.cache->submit(*ledger, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+    fx.cache->submit(*ledger, {}, std::span<const CacheRead>(&advice, 1), nullptr, {});
     Round round(1);
     CacheRead read = fx.want(file, *source, kChunk * 60, kChunk * 10 - 16);
-    fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
     auto log = ops();
     CHECK(log.size() == 3 && log[0].offset == kChunk * 65 && log[0].length == kChunk
           && log[1].offset == kChunk * 60 && log[1].length == kChunk * 5
@@ -1304,7 +1304,7 @@ TEST(source_concurrency_is_respected) {
   auto ledger = fx.ledger();
   Round round(1);
   CacheRead read = fx.want(file, *source, 0, kChunk * 8 - 16);
-  fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
   CHECK_EQ(source->held(), (size_t)2);  // The other six stay queued inside the core.
   for (int done = 0; done < 8; ++done) {
     CHECK_EQ(round.slots[0].calls, 0);
@@ -1332,7 +1332,7 @@ TEST(partial_fill_failure) {
   };
   Round round(2);
   CacheRead reads[2] = {fx.want(file, *source, 0, kChunk * 6 - 16), fx.want(file, *source, kChunk * 20, 100)};
-  fx.cache->submit(*ledger, reads, {}, round.done());
+  fx.cache->submit(*ledger, reads, {}, round.done(), {});
   CHECK_EQ(round.slots[0].calls, 1);  // Once, though two of its three reads succeeded.
   CHECK(failedWith<std::runtime_error>(round.slots[0].error));
   CHECK_EQ(round.slots[1].calls, 1);
@@ -1371,8 +1371,8 @@ TEST(failure_reaches_every_waiter_once) {
   auto second = fx.ledger();
   Round a(1), b(1);
   CacheRead read = fx.want(file, *source, kChunk, 100);
-  fx.cache->submit(*first, std::span<const CacheRead>(&read, 1), {}, a.done());
-  fx.cache->submit(*second, std::span<const CacheRead>(&read, 1), {}, b.done());
+  fx.cache->submit(*first, std::span<const CacheRead>(&read, 1), {}, a.done(), {});
+  fx.cache->submit(*second, std::span<const CacheRead>(&read, 1), {}, b.done(), {});
   CHECK_EQ(source->release(), (size_t)1);
   CHECK(a.slots[0].calls == 1 && failedWith<std::runtime_error>(a.slots[0].error));
   CHECK(b.slots[0].calls == 1 && failedWith<std::runtime_error>(b.slots[0].error));
@@ -1417,7 +1417,7 @@ TEST(retries_wait_for_a_completion_when_ops_are_in_flight) {
   source->gated = true;
   Round round(1);
   CacheRead read = fx.want(file, *source, 0, kChunk * 3 - 16);
-  fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
   CHECK_EQ(source->held(), (size_t)3);
   // The first completion is a refusal: with two ops still in flight it is requeued, not reissued at once.
   source->fault = [](const ReadOp&, uint64_t number) -> std::exception_ptr {
@@ -1448,7 +1448,7 @@ TEST(expiry_is_terminal_for_missing_chunks_only) {
   source->fault = [&](const ReadOp&, uint64_t) { return readSourceError(source->identity(), ESTALE); };
   Round round(2);
   CacheRead reads[2] = {fx.want(file, *source, kChunk * 4, kChunk * 3 - 16), fx.want(file, *source, kChunk * 20, 100)};
-  fx.cache->submit(*ledger, reads, {}, round.done());
+  fx.cache->submit(*ledger, reads, {}, round.done(), {});
   CHECK_EQ(source->held(), (size_t)1);
   uint64_t issued = source->ops();
   CHECK_EQ(source->release(), (size_t)1);
@@ -1491,7 +1491,7 @@ TEST(advisory_work_never_pins_and_outlives_its_round) {
     CacheRead advice = fx.want(file, *source, kChunk * 2, kChunk * 2 - 16);
     bool called = false;
     fx.cache->submit(*round, {}, std::span<const CacheRead>(&advice, 1),
-                     [&](size_t, ReadView, std::exception_ptr) { called = true; });
+                     [&](size_t, ReadView, std::exception_ptr) { called = true; }, {});
     CHECK(!called);
     CHECK_EQ(fx.cache->ledgerRecords(*round), (size_t)0);
     fx.cache->release(*round);
@@ -1506,7 +1506,7 @@ TEST(advisory_work_never_pins_and_outlives_its_round) {
   source->fault = [](const ReadOp&, uint64_t) { return std::make_exception_ptr(std::runtime_error("injected")); };
   CacheRead advice = fx.want(file, *source, kChunk * 9, 100);
   auto round = fx.ledger();
-  fx.cache->submit(*round, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+  fx.cache->submit(*round, {}, std::span<const CacheRead>(&advice, 1), nullptr, {});
   CHECK_EQ(source->release(), (size_t)1);
   CHECK(!fx.tryPin(*round, file, *source, kChunk * 9, 100).has_value());
   fx.cache->release(*round);
@@ -1688,7 +1688,7 @@ TEST(a_read_in_flight_keeps_the_file_state_alive) {
   source->gated = true;
   auto ledger = fx.ledger();
   CacheRead advice = fx.want(file, *source, kChunk, 100);
-  fx.cache->submit(*ledger, {}, std::span<const CacheRead>(&advice, 1), nullptr);
+  fx.cache->submit(*ledger, {}, std::span<const CacheRead>(&advice, 1), nullptr, {});
   advice.file.reset();
   file.reset();
   CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
@@ -1733,7 +1733,7 @@ TEST(a_retry_keeps_the_file_while_it_sleeps) {
     paused.store(true);
     paused.notify_all();
     resume.wait(false);  // The failed read's completion pauses here, its op already out of the in-flight count.
-  });
+  }, {});
   CHECK_EQ(source->held(), (size_t)2);
   source->gated = false;  // What is reissued from here on completes inside read().
   need.file.reset();
@@ -2052,7 +2052,7 @@ TEST(expiry_discards_what_a_retried_read_wrote) {
   source->gated = true;
   Round round(2);
   CacheRead reads[2] = {fx.want(file, *source, kChunk * 4, 100), fx.want(file, *source, kChunk * 9, 100)};
-  fx.cache->submit(*ledger, reads, {}, round.done());
+  fx.cache->submit(*ledger, reads, {}, round.done(), {});
   CHECK_EQ(source->held(), (size_t)2);
   uint64_t issued = source->ops();
   source->fault = [&](const ReadOp& op, uint64_t) -> std::exception_ptr {
@@ -2100,7 +2100,7 @@ TEST(ledgers_and_reads_may_outlive_the_cache_object) {
     auto ledger = cache->createLedger(ReadRole::REQUEST, pins);
     Round round(1);
     CacheRead read = Fixture::want(file, *source, kChunk * 2, 300);
-    cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
     CHECK(viewOk(round.slots[0], kChunk * 2, 300));
     read.file.reset();
     file.reset();
@@ -2122,7 +2122,7 @@ TEST(ledgers_and_reads_may_outlive_the_cache_object) {
     source->gated = true;
     Round round(1);
     CacheRead read = Fixture::want(file, *source, kChunk * 5, 300);
-    cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done());
+    cache->submit(*ledger, std::span<const CacheRead>(&read, 1), {}, round.done(), {});
     read.file.reset();
     file.reset();
     cache.reset();
@@ -2320,9 +2320,9 @@ TEST(a_completion_can_read_the_same_file_again) {
     ++calls;
     CHECK(!error);
     if (slot != 1) return;
-    fx.cache->submit(*ledger, std::span<const CacheRead>(&inner, 1), {}, nested.done());
+    fx.cache->submit(*ledger, std::span<const CacheRead>(&inner, 1), {}, nested.done(), {});
     completedInside = nested.slots[0].calls == 1;
-  });
+  }, {});
   CHECK_EQ(source->held(), (size_t)1);
   source->gated = false;                   // The queued read will complete inside read().
   CHECK_EQ(source->release(1), (size_t)1); // Completing the first issues the second.
@@ -2575,7 +2575,7 @@ TEST(rounds_adoption_and_background_reclaim_under_pressure) {
             reads.push_back(Fixture::want(files[f], *sources[f], offset, length));
             if (i == 0) advice.push_back(Fixture::want(files[f], *sources[f], offset + kChunk * 4, kChunk));
           }
-          fx.cache->submit(*round, reads, advice, slots.done());
+          fx.cache->submit(*round, reads, advice, slots.done(), {});
           slots.wait();
           bool keep = random() % 4 != 0;
           for (int i = 0; i < 6; ++i) {
@@ -2832,7 +2832,7 @@ TEST(a_completion_on_another_engines_stack_settles_through_its_own) {
     uint64_t lengthB = extending ? kChunk + 100 : 100;
     Round roundB(1);
     CacheRead readB = Fixture::want(fileB, *sourceB, offsetB, lengthB);
-    b.cache->submit(*ledgerB, std::span<const CacheRead>(&readB, 1), {}, roundB.done());
+    b.cache->submit(*ledgerB, std::span<const CacheRead>(&readB, 1), {}, roundB.done(), {});
     CHECK_EQ(roundB.slots[0].calls, 0);
     CHECK(b.engine->used.load() > idleB);
     int delivered = 0;
@@ -2843,7 +2843,7 @@ TEST(a_completion_on_another_engines_stack_settles_through_its_own) {
     };
     Round roundA(1);
     CacheRead readA = Fixture::want(fileA, *sourceA, kChunk * (5 + 4 * (uint64_t)extending), 100);
-    a.cache->submit(*ledgerA, std::span<const CacheRead>(&readA, 1), {}, roundA.done());
+    a.cache->submit(*ledgerA, std::span<const CacheRead>(&readA, 1), {}, roundA.done(), {});
     sourceA->fault = nullptr;
     CHECK_EQ(delivered, 1);
     CHECK(viewOk(roundA.slots[0], kChunk * (5 + 4 * (uint64_t)extending), 100));
@@ -2885,8 +2885,8 @@ TEST(a_cancelled_refill_of_a_stale_chunk_gives_its_memory_back_first) {
   Round refill(1);
   CacheRead readOther = fx.want(file, *source, kChunk * 8, 100);
   CacheRead readRefill = fx.want(file, *source, 0, 100);
-  fx.cache->submit(*ledger, std::span<const CacheRead>(&readOther, 1), {}, other.done());
-  fx.cache->submit(*ledger, std::span<const CacheRead>(&readRefill, 1), {}, refill.done());
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&readOther, 1), {}, other.done(), {});
+  fx.cache->submit(*ledger, std::span<const CacheRead>(&readRefill, 1), {}, refill.done(), {});
   CHECK_EQ(source->held(), (size_t)1);
   CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)0);
   CHECK_EQ(fx.alloc->used.load(), charged + kChunk);  // The other read's chunk; the refill reserved nothing.
@@ -3099,7 +3099,7 @@ TEST(a_fetch_reserves_its_new_waiter_list_whole) {
     return headroomFor(fx, [&] {
       rounds.push_back(std::make_unique<Round>(1));
       CacheRead read = Fixture::want(file, *source, kChunk * 5, 100);
-      fx.cache->submit(*ledgers[who], std::span<const CacheRead>(&read, 1), {}, rounds.back()->done());
+      fx.cache->submit(*ledgers[who], std::span<const CacheRead>(&read, 1), {}, rounds.back()->done(), {});
       if (rounds.back()->slots[0].calls == 0) return true;  // Waiting on the read: it joined.
       CHECK(failedWith<CacheFullError>(rounds.back()->slots[0].error));
       rounds.pop_back();
@@ -3473,7 +3473,7 @@ TEST(a_reservation_goes_back_only_after_its_memory) {
       countingNews = how == 1 || how == 2;
       newCalls = 0;
       failNewAt = how;  // 1: the Submission. 2: its slots. Otherwise none (allocation 0 is the list).
-      fx.cache->submit(*ledger, reads, {}, std::move(done));
+      fx.cache->submit(*ledger, reads, {}, std::move(done), {});
       countingNews = false;
       failNewAt = -1;
       if (later) {
@@ -3541,7 +3541,7 @@ TEST(any_one_allocation_may_fail) {
           rounds.push_back(std::make_unique<Round>(1));
           CacheRead read = Fixture::want(file, *source, offset, length);
           CacheDone done = rounds.back()->done();
-          core([&] { fx.cache->submit(into, std::span<const CacheRead>(&read, 1), {}, std::move(done)); });
+          core([&] { fx.cache->submit(into, std::span<const CacheRead>(&read, 1), {}, std::move(done), {}); });
           Slot& slot = rounds.back()->slots[0];
           if (slot.calls != 1) ++bad;
           if (!slot.error && !checkPattern(slot.view.data(), offset, length)) ++bad;

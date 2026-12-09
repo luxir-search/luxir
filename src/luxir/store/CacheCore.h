@@ -63,8 +63,9 @@ public:
   // an enrolled headroom request instead prevents eviction until its protection lifetime ends.
   virtual std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) = 0;
   // Borrow spans only for this call; advisory work must retain no ledger or callback references.
+  // A fill this call starts carries `context` (which may be null) to its source ops; see ReadContext.
   virtual void submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, CacheDone done) noexcept = 0;
+      std::span<const CacheRead> advisory, CacheDone done, const ReadContextPtr& context) noexcept = 0;
   // Transfer stable nodes without allocation or accounting changes; same role/account/engine only.
   // A child with a declared parent can only be adopted by that parent, after its own children finish.
   virtual void adopt(Ledger& parent, Ledger& round) noexcept = 0;

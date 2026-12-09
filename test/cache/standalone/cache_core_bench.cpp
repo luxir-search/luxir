@@ -272,7 +272,7 @@ const char* demand(Target& target, Ledger& ledger, uint64_t off, uint64_t len, b
     settled.error = error;
     settled.done.store(1);
     settled.done.notify_one();
-  });
+  }, {});
   settled.done.wait(0);
   refused = false;
   if (!settled.error) return settled.view.data();

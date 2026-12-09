@@ -107,6 +107,7 @@ struct Fetch {
   bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
   bool advisory = true;    // No required slot waits on it yet; the next op it issues says so. Under loadMu.
   bool metadata = false;   // Some ask it serves reads metadata. Under loadMu.
+  ReadContextPtr context;  // Its starter's, or the first demand's to join it as unissued advice. Under loadMu.
   uint64_t metaBytes = 0;  // Reserved for this object, its place in the file's map and its waiters.
   Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
   std::vector<Demand*> waiters;   // Required slots that settle after this fetch. Under the file's loadMu.
@@ -430,7 +431,8 @@ class Engine {
   struct Plan;
   template <class Lock> bool reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept;
   void planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-               Demand* demand, bool metadata, const std::shared_ptr<FileState>& handle);
+               Demand* demand, bool metadata, const ReadContextPtr& context,
+               const std::shared_ptr<FileState>& handle);
   void pump(FileImpl& file) noexcept;
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
   void deleteFetch(Fetch* fetch) noexcept;
@@ -478,7 +480,7 @@ public:
   }
   [[noreturn]] static void throwSizeMismatch();
   void submit(LedgerImpl* ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
-              CacheDone done) noexcept;
+              CacheDone done, const ReadContextPtr& context) noexcept;
   void adopt(LedgerImpl& parent, LedgerImpl& round) noexcept;
   void release(LedgerImpl& ledger) noexcept;
   void forgetLedger(LedgerImpl& ledger) noexcept;  // From its destructor: gives back what it reserved.

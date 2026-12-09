@@ -949,7 +949,8 @@ public:
     return core->tryPin(ledger, file, extent, kind);
   }
   void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-              std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+              std::span<const cache::CacheRead> advisory, cache::CacheDone done,
+              const ReadContextPtr& context) noexcept override {
     if (measured && !required.empty()) {
       auto trace = std::make_shared<std::vector<Demand>>();
       trace->reserve(required.size());
@@ -961,7 +962,7 @@ public:
       };
     }
     uint64_t before = dispatch->calls.load();
-    core->submit(ledger, required, advisory, std::move(done));
+    core->submit(ledger, required, advisory, std::move(done), context);
     uint64_t calls = dispatch->calls.load() - before;
     ++rounds;
     sourceRounds += calls != 0;

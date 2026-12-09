@@ -55,7 +55,7 @@ public:
       std::shared_ptr<Ledger> parent = {}) override;
   std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) override;
   void submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, CacheDone done) noexcept override;
+      std::span<const CacheRead> advisory, CacheDone done, const ReadContextPtr& context) noexcept override;
   void adopt(Ledger& parent, Ledger& round) noexcept override;
   void release(Ledger& ledger) noexcept override;
 
