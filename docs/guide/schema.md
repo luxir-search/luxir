@@ -607,6 +607,12 @@ in `_summary_` with its default policy, and let the article body use the source
 via `"stored_copy": false` in `_stored_`. Turning `_source_` off moves
 source-backed values into stored fields as merges drop the sources.
 
+A `string` field with `"index": "none"` and `"column": false` (and no stored
+copy) is a *source-only* field: it exists only in each document's source, is
+returned when a request names it, and a [patch](indexing.md#source-only-fields)
+that changes only such fields rewrites the source without reindexing the
+document.
+
 `mode=set` adds or
 replaces the entry like any other resource. `mode=replace_all` keeps the current
 `_source_` entry unless the replacement names it, because dropping it would make

@@ -116,4 +116,8 @@ message SegmentInfo {
   // significant; empty when they are in no recorded order. It is the order
   // the segment was written in, whatever the schema's index_sort says now.
   repeated IndexSortKey index_sort = 16;
+
+  // The source map records versions of documents a patch replaced without
+  // reindexing them (their _version_), so retrieving _version_ reads the map.
+  bool source_versions = 31;
 }
