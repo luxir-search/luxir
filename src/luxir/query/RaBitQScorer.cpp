@@ -3,6 +3,7 @@
 #include "RaBitQScorer.h"
 
 #include "luxir/util/luxir_util.h"
+#include <faiss/impl/RaBitQUtils.h>
 #include <faiss/utils/distances.h>
 
 #include <algorithm>
@@ -33,7 +34,9 @@ struct Kernels {
   // The last SIMD chunk may be partial, so there are no scalar tail words.
   bool maskedChunks;
   void (*setList)(State&, const float*);
+  void (*prepareExtended)(State&);
   Counts (*counts)(const State&, const uint8_t*);
+  Counts (*extendedCounts)(State&, const uint8_t*, const uint8_t*);
   void (*score)(const State&, const uint8_t*, size_t, const uint16_t*, size_t, float*);
   void (*scoreSelected)(const State&, const uint8_t*, size_t, const uint16_t*, size_t, float*);
 };
@@ -349,12 +352,13 @@ std::span<const RaBitQScorer::Level> RaBitQScorer::supported() {
 #endif
 }
 
-RaBitQScorer::RaBitQScorer(int32_t dims, int32_t queryBits, bool innerProduct, const float* query, Level level)
+RaBitQScorer::RaBitQScorer(int32_t dims, int32_t queryBits, bool innerProduct, const float* query, Level level,
+                         int32_t codeBits)
     : kernels(selectKernels(level, ((size_t)dims + 7) / 8)),
-      state{.query = query, .dims = (size_t)dims, .codeBytes = ((size_t)dims + 7) / 8, .queryBits = queryBits,
+      state{.query = query, .dims = (size_t)dims, .codeBytes = ((size_t)dims + 7) / 8, .queryBits = queryBits, .codeBits = codeBits,
             .innerProduct = innerProduct, .invSqrtDims = 1.0f / std::sqrt((float)dims),
-            .maxCode = (float)((1 << queryBits) - 1), .factors = {}} {
-  assert(dims > 0 && queryBits >= 1 && queryBits <= 8);
+            .maxCode = (float)((1 << queryBits) - 1), .factors = {}, .extendedFactors = {}} {
+  assert(dims > 0 && queryBits >= 1 && queryBits <= 8 && codeBits >= 1 && codeBits <= 9);
   size_t chunk = kernels->chunkBytes;
   if (chunk != 0) state.chunks = (state.codeBytes + (kernels->maskedChunks ? chunk - 1 : 0)) / chunk;
   if (!kernels->maskedChunks) state.tailWords = (state.codeBytes - state.chunks * chunk + 7) / 8;
@@ -362,13 +366,19 @@ RaBitQScorer::RaBitQScorer(int32_t dims, int32_t queryBits, bool innerProduct, c
   size_t residualBytes = (state.dims * sizeof(float) + ALIGN - 1) & ~(ALIGN - 1);
   // Whole 64-bit groups, so packPlanes can load past the last dimension.
   size_t quantizedBytes = (state.dims + 7 + ALIGN - 1) & ~(ALIGN - 1);
-  size_t planeBytes = ((state.chunks * chunk + state.tailWords * 8) * (size_t)queryBits + ALIGN - 1) & ~(ALIGN - 1);
-  storage = std::make_unique_for_overwrite<uint8_t[]>(residualBytes + quantizedBytes + planeBytes + ALIGN);
+  size_t positionBytes = state.chunks * chunk + state.tailWords * 8;
+  size_t planeBytes = (positionBytes * (size_t)queryBits + ALIGN - 1) & ~(ALIGN - 1);
+  bool ownExtended = codeBits > 1 && queryBits != EXTENDED_QUERY_BITS;
+  size_t extendedBytes = ownExtended ? quantizedBytes + positionBytes * EXTENDED_QUERY_BITS : 0;
+  storage = std::make_unique_for_overwrite<uint8_t[]>(
+      residualBytes + quantizedBytes + planeBytes + extendedBytes + ALIGN);
   uint8_t* base = storage.get() + (ALIGN - (uintptr_t)storage.get() % ALIGN) % ALIGN;
   state.residual = (float*)base;
   state.quantized = base + residualBytes;
   state.planes = state.quantized + quantizedBytes;
-  std::memset(state.quantized, 0, quantizedBytes + planeBytes);
+  state.extendedQuantized = ownExtended ? state.planes + planeBytes : state.quantized;
+  state.extendedPlanes = ownExtended ? state.extendedQuantized + quantizedBytes : state.planes;
+  std::memset(state.quantized, 0, quantizedBytes + planeBytes + extendedBytes);
   if (innerProduct) state.factors.queryNormSqr = faiss::fvec_norm_L2sqr(query, state.dims);
 }
 
@@ -384,6 +394,31 @@ uint8_t RaBitQScorer::planeByte(int32_t plane, size_t index) const {
 
 void RaBitQScorer::setList(const float* centroid) {
   kernels->setList(state, centroid);
+}
+
+void RaBitQScorer::prepareExtended() {
+  kernels->prepareExtended(state);
+}
+
+RaBitQScorer::Counts RaBitQScorer::extendedCounts(const uint8_t* sign, const uint8_t* extra) {
+  return kernels->extendedCounts(state, sign, extra);
+}
+
+// FAISS: base + f_add_ex + f_rescale_ex * sum_i r_i * (code_i - top / 2), with
+// top = 2^codeBits - 1. Here r_i = low + delta * q_i, which expands to half of
+// delta * (2 * dot - top * sum q) + low * (2 * sum code - top * dims), exact
+// in integers up to each product's float rounding.
+float RaBitQScorer::extended(const uint8_t* sign, const uint8_t* extra) {
+  auto [dot, sum] = extendedCounts(sign, extra);
+  const auto& e = state.extendedFactors;
+  int32_t codeBits = state.codeBits;
+  int64_t top = ((int64_t)1 << codeBits) - 1;
+  int64_t queryTerm = 2 * (int64_t)dot - top * (int64_t)e.sum;
+  int64_t codeTerm = 2 * (int64_t)sum - top * (int64_t)state.dims;
+  float ip = 0.5f * (e.delta * (float)queryTerm + e.low * (float)codeTerm);
+  faiss::rabitq_utils::ExtraBitsFactors f;
+  std::memcpy(&f, extra + (codeBits == 9 ? state.dims : (size_t)(codeBits - 1) * state.codeBytes), sizeof(f));
+  return e.base + f.f_add_ex + f.f_rescale_ex * ip;
 }
 
 RaBitQScorer::Counts RaBitQScorer::counts(const uint8_t* code) const {
