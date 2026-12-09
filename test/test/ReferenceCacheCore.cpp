@@ -202,6 +202,8 @@ struct Fetch {
   uint64_t completed = 0;
   unsigned retries = 0;
   Phase phase = Phase::QUEUED;
+  bool advisory = true;  // Until a required slot plans it; its next op says so.
+  bool metadata = false;
   Clock::time_point due;
   Fetch(std::shared_ptr<File> file, size_t chunk)
       : file(std::move(file)), chunk(chunk), charge(this->file->resource, this->file->chunkBytes) {}
@@ -294,7 +296,7 @@ struct State : std::enable_shared_from_this<State> {
     // Dropping the last parent handle can release that ledger; do it outside the mutex.
   }
   void prune(RefLedger& round, const RefLedger& parent) noexcept;
-  void plan(const std::shared_ptr<File>& file, ReadExtent extent);
+  void plan(const std::shared_ptr<File>& file, ReadExtent extent, bool required, bool metadata);
   void collect(SlotList& ready) noexcept;
   static void publish(SlotList& ready) noexcept {
     while (!ready.empty()) {
@@ -384,14 +386,21 @@ void State::prune(RefLedger& round, const RefLedger& parent) noexcept {
   }
 }
 
-void State::plan(const std::shared_ptr<File>& file, ReadExtent extent) {
+void State::plan(const std::shared_ptr<File>& file, ReadExtent extent, bool required, bool metadata) {
   if (!extent.length() || resident(*file, extent)) return;
   if (file->expired) std::rethrow_exception(file->expired);
   auto [first, last] = file->chunkRange(extent);
+  auto serve = [&](Fetch& fetch) noexcept {
+    if (required) fetch.advisory = false;
+    if (metadata) fetch.metadata = true;
+  };
   FetchList prepared(root.get());
   for (size_t i = first; i <= last; ++i) {
-    if (file->chunks[i].status != Residency::ABSENT) continue;
+    auto& chunk = file->chunks[i];
+    if (chunk.status == Residency::LOADING && chunk.fetch) serve(*chunk.fetch);
+    if (chunk.status != Residency::ABSENT) continue;
     prepared.push_back(allocated<Fetch>(file->resource, file, i));
+    serve(*prepared.back());
   }
   // The whole plan rolls back on reservation/allocation failure before any chunk is published.
   for (auto it = prepared.begin(); it != prepared.end(); ++it) {
@@ -512,7 +521,7 @@ std::shared_ptr<Batch> State::batch(const std::shared_ptr<Fetch>& first) {
     uint64_t length = std::min(chunkBytes - fetch->completed, file->size - offset);
     if (shape.maxBytes) length = std::min(length, shape.maxBytes);
     result->jobs.push_back({fetch});
-    result->ops.push_back({offset, length, file->base + offset});
+    result->ops.push_back({offset, length, file->base + offset, fetch->advisory, fetch->metadata});
     --available;
   }
   result->position = batches.insert(batches.end(), result);
@@ -683,7 +692,7 @@ public:
         if (!file) throw std::invalid_argument("foreign cache file");
         state->check(*file, required[i].extent);
         state->slots.push_back({submission, owner, file, required[i].extent, i, {}, {}});
-        try { state->plan(file, required[i].extent); }
+        try { state->plan(file, required[i].extent, true, isMetadata(required[i].kind)); }
         catch (...) { state->slots.back().error = std::current_exception(); }
         continue;
       } catch (...) { error = std::current_exception(); }
@@ -695,7 +704,7 @@ public:
         auto file = std::dynamic_pointer_cast<File>(read.file);
         if (!file) throw std::invalid_argument("foreign advisory file");
         state->check(*file, read.extent);
-        state->plan(file, read.extent);
+        state->plan(file, read.extent, false, isMetadata(read.kind));
       } catch (...) { /* Advisory admission and read failures have no recipient. */ }
     }
     state->collect(ready);
