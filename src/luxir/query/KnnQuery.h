@@ -40,6 +40,8 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/reader/ColumnShape.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/search/OwnershipRelation.h"
@@ -229,6 +231,21 @@ public:
     // 4-6% slower than compaction at 87.5-90%, equal at 96%, 2-4% faster from
     // 98%). 33 always compacts.
     int pqInPlace32nds = 31;
+    // A flat scan that reads most of a cached (non-mapped) vector column reads
+    // it in windows of scanWindowBytes, rounded down to whole vectors (at least
+    // one), and advises the windows of the next scanAheadBytes before it needs
+    // them, so their fills run together while it scores. Mapped and RAM files
+    // scan their image. Set from knn.scan-window-bytes and
+    // knn.scan-ahead-bytes; they do not change results.
+    int64_t scanWindowBytes = 8 << 20;
+    int64_t scanAheadBytes = 64 << 20;
+    // The exact rescoring of approximate candidates on cached columns reads
+    // each stage's rows of every segment in one round. A stage whose rows
+    // cover more than rescoreRoundBytes (counted in RESCORE_ROUND_CHUNK
+    // chunks, at least one row) reads them in consecutive rounds of at most
+    // that much, each released before the next, which bounds what it pins.
+    // Set from knn.rescore-round-bytes; it does not change results.
+    int64_t rescoreRoundBytes = 64 << 20;
   };
   static Tuning tuning;
   static constexpr double FLAT_RANGE_POINT_DENSITY = 1.0 / 128.0;
@@ -320,6 +337,13 @@ public:
   // own task only at or above this many pooled candidates; smaller buckets
   // fold inline on the calling thread.  Mutable for tests.
   static inline int64_t rescoreTaskGrainCandidates = 256;
+  // Cached columns: rescoreRoundBytes is counted in chunks of this size (the
+  // cache's default chunk), and the seed stage advises the max(k, this many)
+  // rows the next stage most likely reads.  Mutable for tests.
+  static constexpr uint64_t RESCORE_ROUND_CHUNK = 64 << 10;
+  static inline int64_t rescoreAdviceRows = 64;
+  // Rounds the terminal rescore submitted on cached columns.
+  static inline std::atomic<int64_t> rescoreRoundsForTests{0};
 
   // Cover the vectors whose estimate error can swap them with the k-th
   // neighbor; that band holds sublinearly more vectors as k grows. Constants
@@ -1131,7 +1155,7 @@ public:
         if (const auto* info = segInfos.at(i); info && info->bytesColumn()) {
           // Fixed-stride vector column. numVectors == #docs-with-field for
           // single-valued, or the total vector count for multi-valued.
-          VectorReader vr(reader.segments()[i].postingsReader(), *info);
+          VectorReader vr(reader.segments()[i].postingsReader(), *info, VectorReader::Values::DEFERRED);
           segCount = vr.numVectors();
           if (segCount > 0) {
             if (!VectorScorer::isScorable(vr.encoding(), metric)) {
@@ -1331,7 +1355,7 @@ public:
               auto live = seg.liveDocsShared();
               const auto& bitmap = live->rankLiveBitmap(query.getField(), [&]() {
                 const auto& info = *segInfos.at(i);
-                VectorReader vr(seg.postingsReader(), info);
+                VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
                 return buildRankLiveBitmap(seg, vr, segCount);
               });
               rankLivePerSeg[i] = std::shared_ptr<const RankLiveBitmap>(std::move(live), &bitmap);
@@ -1472,7 +1496,7 @@ public:
         auto& seg = reader.segments()[i];
         DocSet* domain = sourceDomain[i];
         const auto& info = *segInfos.at(i);
-        VectorReader vr(seg.postingsReader(), info);
+        VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
         if (KnnPlanner::borrowDomain(planSegments[i])) {
           static_assert(std::endian::native == std::endian::little);
           ranks.bits = {(const uint8_t*)((BitDocSet*)domain)->bits().words,
@@ -2475,6 +2499,86 @@ public:
       int32_t metric;
       bool normalizeColumnOnCosineRescore;
 
+      // The vectors as a scan reads them. A direct column (RAM, a mapping) is
+      // one window over its image (RowReadAhead advises its pages ahead). A
+      // deferred column (a cached image) is read one of two ways. A scan that
+      // expects to read at least half of the vectors reads windows of
+      // tuning.scanWindowBytes, whole vectors, aligned to multiples of the
+      // window: loading a window pins it in its own operation scope, which the
+      // next window replaces, and advises the windows of the next
+      // tuning.scanAheadBytes, so their fills run together and overlap
+      // scoring. Ranks may move anywhere; an ascending scan loads each window
+      // once. A sparser walk reads vector by vector, and RowReadAhead advises
+      // the vectors of each batch ahead, so it fills only what it reads rather
+      // than windows it mostly skips.
+      class ScanWindows {
+        VectorReader& vr;
+        int64_t stride;
+        int64_t numVals;
+        int64_t rows;
+        int64_t aheadWindows;
+        bool perVector;
+        int64_t begin = 0, end = 0, advised = -1;
+        const char* base = nullptr;
+        std::unique_ptr<OperationReadScope> pins;  // the loaded window
+
+        ReadRange windowRange(int64_t window) const {
+          int64_t from = window * rows;
+          return vr.rowRange(from, std::min(numVals, from + rows));
+        }
+
+        LUXIR_NOINLINE void load(int64_t rank) {
+          int64_t window = rank / rows, last = (numVals - 1) / rows;
+          // A backward move starts the advice again: what it advised may be gone.
+          if (window * rows < begin) advised = window;
+          base = nullptr;
+          pins.reset();
+          pins = std::make_unique<OperationReadScope>();
+          ReadRound round(pins->scope);
+          size_t slot = round.require(windowRange(window));
+          for (int64_t w = std::max(advised, window) + 1; w <= std::min(last, window + aheadWindows); w++) {
+            round.advise(windowRange(w));
+            advised = w;
+          }
+          round.submit();
+          round.wait();
+          if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
+          base = round.view(slot).data();
+          round.adopt();
+          begin = window * rows;
+          end = std::min(numVals, begin + rows);
+        }
+
+      public:
+        // expectedVectors: how many vectors the scan reads, at most numVectors().
+        ScanWindows(VectorReader& vr, int64_t expectedVectors)
+          : vr(vr), stride(std::max<int64_t>(1, vr.valueBytes())), numVals(vr.numVectors()),
+            rows(std::max<int64_t>(1, tuning.scanWindowBytes / stride)),
+            aheadWindows(std::max<int64_t>(1, tuning.scanAheadBytes / (rows * stride))),
+            perVector(vr.deferred() && expectedVectors * 2 < numVals) {
+          if (!vr.deferred()) {
+            rows = numVals;
+            end = numVals;
+            if (numVals > 0) base = vr.rowAtRank(0).data();
+          }
+        }
+
+        // How the scan's RowReadAhead works with these reads: unchanged on a
+        // direct column and for vector-by-vector reads (it advises each
+        // batch's vectors on a cached image), and off for windows (load()
+        // advises them).
+        void readAhead(RowReadAhead& ahead) {
+          if (vr.deferred() && !perVector) ahead.disable();
+        }
+
+        // The view is valid until the next call (a deferred reader's rule).
+        LUXIR_INLINE std::string_view at(int64_t rank) {
+          if (perVector) return vr.rowAtRank(rank);
+          if ((uint64_t)(rank - begin) >= (uint64_t)(end - begin)) [[unlikely]] load(rank);
+          return std::string_view(base + (size_t)(rank - begin) * (size_t)stride, (size_t)stride);
+        }
+      };
+
       // Keep each shape/arm in its own function so read-ahead and domain
       // dispatch cannot consume the sequential loop's inlining budget.
       static LUXIR_INLINE bool pooledInRun(std::span<const uint8_t> elig, int64_t begin, int64_t end) {
@@ -2484,16 +2588,16 @@ public:
         return false;
       }
       template <bool Multi, class Emit>
-      LUXIR_INLINE void scoreRun(VectorReader& vr, const VectorScorer& scorer, Emit& emit,
+      LUXIR_INLINE void scoreRun(ScanWindows& vectors, const VectorScorer& scorer, Emit& emit,
                                 int64_t& scored, int32_t doc, int64_t begin, int64_t end) {
         emit(doc, [&]() LUXIR_INLINE {
           scored += end - begin;
           if constexpr (Multi) {
             auto [rank, score] = bestInRun(begin, end, [&](int64_t r) LUXIR_INLINE {
-              return scorer.score(vr.rowAtRank(r), 0.0f);
+              return scorer.score(vectors.at(r), 0.0f);
             });
             return VectorEngineHit{score, segOrd, rank};
-          } else return VectorEngineHit{scorer.score(vr.rowAtRank(begin), 0.0f), segOrd, begin};
+          } else return VectorEngineHit{scorer.score(vectors.at(begin), 0.0f), segOrd, begin};
         });
       }
       template <bool Multi, bool Sparse, class Emit>
@@ -2503,6 +2607,9 @@ public:
         RowReadAhead::Gate gate;
         int64_t count = domain->card(), vectorsScored = 0, sparseMaps = 0, multiMaps = 0;
         if (!count) return {};
+        // Domain docs with this field hold about this many vectors.
+        ScanWindows vectors(vr, (int64_t)((double)std::min<int64_t>(count, vr.docsWithField())
+            * ((double)vr.numVectors() / std::max(1, vr.docsWithField()))));
         const auto* bits = domain->type == DocSet::BITSET ? &((const BitDocSet*)domain)->bits() : nullptr;
         std::span<const int32_t> docs = domain->type == DocSet::ARRAY
             ? ((const ArrDocSet*)domain)->docs() : std::span<const int32_t>{};
@@ -2533,6 +2640,7 @@ public:
         // its ranges so the end-rank stream is decoded once, in order.
         std::optional<std::deque<QueuedRange>> queuedRanges;
         RowReadAhead ahead(gate, col);
+        vectors.readAhead(ahead);
         // Probe at most two domain members once, then let the gate
         // observe faults. Probing must not move the read-ahead cursor.
         auto probeFieldDocs = col.docsReader().bitmapIterator();
@@ -2592,7 +2700,7 @@ public:
               multiMaps++;
               auto run = queuedRanges->front();
               queuedRanges->pop_front();
-              if (!pooledInRun(elig, run.begin, run.end)) scoreRun<true>(vr, scorer, emit, vectorsScored, doc, run.begin, run.end);
+              if (!pooledInRun(elig, run.begin, run.end)) scoreRun<true>(vectors, scorer, emit, vectorsScored, doc, run.begin, run.end);
               return;
             }
           }
@@ -2600,7 +2708,7 @@ public:
           if (rank < 0) return;
           if constexpr (Multi) multiMaps++;
           auto [begin, end] = valueRange(rank);
-          if (!pooledInRun(elig, begin, end)) scoreRun<Multi>(vr, scorer, emit, vectorsScored, doc, begin, end);
+          if (!pooledInRun(elig, begin, end)) scoreRun<Multi>(vectors, scorer, emit, vectorsScored, doc, begin, end);
         });
         VectorSearchWork work;
         work.domainDocs = count; work.exactVectors = vectorsScored;
@@ -2612,11 +2720,13 @@ public:
                                                     std::span<const uint8_t> elig, Emit emit) {
         auto& col = vr.strColReader();
         int64_t numVectors = vr.numVectors(), vectorsScored = 0, domainProbes = 0, sparseMaps = 0, multiMaps = 0;
+        ScanWindows vectors(vr, numVectors);
         RowReadAhead::Gate gate;
         // The dense arm walks ranks sequentially. Independent forward
         // probes keep array domains linear for both scoring and read-ahead.
         DocSetProbe probe(domain), aheadProbe(domain);
         RowReadAhead ahead(gate, col);
+        vectors.readAhead(ahead);
         std::optional<MonoReader::BulkValues> aheadOwners;
         if (Filtered && Multi) aheadOwners.emplace(*v2d.mono);
         int32_t aheadDoc = -1;
@@ -2650,7 +2760,7 @@ public:
               owners.next();
             } while (end < numVectors && (int32_t)owners.value() == doc);
             readAhead(rank);
-            if (eligibleDoc(doc) && !pooledInRun(elig, rank, end)) scoreRun<true>(vr, scorer, emit, vectorsScored, doc, rank, end);
+            if (eligibleDoc(doc) && !pooledInRun(elig, rank, end)) scoreRun<true>(vectors, scorer, emit, vectorsScored, doc, rank, end);
             rank = end;
           }
         } else {
@@ -2661,7 +2771,7 @@ public:
             if (pooledInRun(elig, rank, rank + 1)) continue;
             if constexpr (Sparse) sparseMaps++;
             int32_t doc = Sparse ? v2d.resolve(rank) : (int32_t)rank;
-            if (eligibleDoc(doc)) scoreRun<false>(vr, scorer, emit, vectorsScored, doc, rank, rank + 1);
+            if (eligibleDoc(doc)) scoreRun<false>(vectors, scorer, emit, vectorsScored, doc, rank, rank + 1);
           }
         }
         VectorSearchWork work;
@@ -2679,6 +2789,11 @@ public:
           OwnershipMapper::Cursor families(*v2d.owners, guard.pool());
           RowReadAhead::Gate gate;
           RowReadAhead ahead(gate, vr.strColReader());
+          // A selective walk of families reads few of the vectors: estimate from the unit domain.
+          int64_t expected = v2d.unitDomain && v2d.units > 0
+              ? (int64_t)((double)v2d.unitDomain->card() * ((double)vr.numVectors() / v2d.units)) : vr.numVectors();
+          ScanWindows vectors(vr, expected);
+          vectors.readAhead(ahead);
           int64_t scored = 0, visits = 0;
           auto visit = [&](int32_t unit) {
             visits++;
@@ -2686,7 +2801,7 @@ public:
             auto [begin, end] = values.range(family.first, family.end);
             if (begin == end || pooledInRun(elig, begin, end)) return;
             ahead.scanAt(begin);
-            scoreRun<true>(vr, scorer, emit, scored, unit, begin, end);
+            scoreRun<true>(vectors, scorer, emit, scored, unit, begin, end);
           };
           if (v2d.unitDomain) v2d.unitDomain->forEach(visit);
           else for (int32_t unit = 0; unit < v2d.units; unit++) visit(unit);
@@ -2738,7 +2853,7 @@ public:
           result.boundedSelection = VectorSelection::COMPLETE;
           return result;
         }
-        VectorReader vr(seg.postingsReader(), *segInfo);
+        VectorReader vr(seg.postingsReader(), *segInfo, VectorReader::Values::DEFERRED);
         int64_t numVectors = vr.numVectors();
         if (numVectors == 0) {
           result.boundedSelection = VectorSelection::COMPLETE;
@@ -3411,7 +3526,7 @@ private:
       std::optional<VectorReader::Iterator> docs;
       if constexpr (Groups) if (!exact) {
         const auto& info = *segInfos.at((size_t)segOrd);
-        column.emplace(reader.segments()[(size_t)segOrd].postingsReader(), info);
+        column.emplace(reader.segments()[(size_t)segOrd].postingsReader(), info, VectorReader::Values::DEFERRED);
         if (column->multiValued()) docs.emplace(column->strColReader());
       }
       auto guard = MemPool::threadLocalPoolGuard();
@@ -3466,6 +3581,32 @@ private:
     for (size_t i : seeds) records[i].selected = true;
     float pessimisticFloor = collector.floorScore();
 
+    // Cached segments read their candidates' rows in shared rounds: a stage
+    // requires every bucket's rows in one ReadRound on one operation scope, so
+    // it waits on one round over any number of segments (or one per
+    // tuning.rescoreRoundBytes). The scope is released once those rows are
+    // scored; nothing is pinned into the request. Direct images (RAM,
+    // mappings) read in place. Looked up lazily, by segment.
+    struct CachedRows {
+      std::optional<ReadPart> part;  // nullopt: a direct image
+      uint64_t stride = 0;
+      bool known = false;
+    };
+    std::pmr::vector<CachedRows> cachedRows(v2dPerSeg.size(), resource);
+    auto rowsOf = [&](int32_t segOrd) -> const CachedRows& {
+      auto& rows = cachedRows[(size_t)segOrd];
+      if (!rows.known) {
+        const auto& info = *segInfos.at((size_t)segOrd);
+        rows.part = VectorReader::deferredValues(reader.segments()[(size_t)segOrd].postingsReader(), info);
+        rows.stride = (uint64_t)info.bytesStride();
+        rows.known = true;
+      }
+      return rows;
+    };
+    auto rowRange = [](const CachedRows& rows, int64_t rank) {
+      return rows.part->subrange((uint64_t)rank * rows.stride, rows.stride);
+    };
+
     auto readStage = [&](bool seed, float floor) {
       std::pmr::vector<size_t> selected(resource);
       for (size_t i = 0; i < records.size(); i++) {
@@ -3475,64 +3616,174 @@ private:
           selected.push_back(i);
         }
       }
-      std::pmr::vector<std::pair<size_t, size_t>> buckets(resource);
+      // Other values of a unit, including values in another segment, may
+      // already have established a better exact member. Members only improve,
+      // so a record skipped once stays skipped.
+      auto wanted = [&](const auto& record) {
+        return seed || record.upper >= record.unit->exact.load(std::memory_order_relaxed);
+      };
+      // Scores selected[b, e), all of one segment, through `column`.
+      auto scoreRun = [&](VectorReader& column, size_t b, size_t e, RowReadAhead* ahead) {
+        if (column.dims() != dims) {
+          throw std::runtime_error(std::format(
+            "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));
+        }
+        VectorScorer scorer(queryPtr, dims, metric, normalizeColumnOnCosineRescore, column.encoding());
+        auto rankAt = [&](int64_t i) { return records[selected[b + (size_t)i]].hit.valueRank; };
+        int64_t count = (int64_t)(e - b), reads = 0;
+        if (ahead) ahead->probe({rankAt(count / 4), rankAt(count / 2 + count / 4)});
+        for (size_t i = b; i < e; i++) {
+          auto& record = records[selected[i]];
+          if (!wanted(record)) continue;
+          if (ahead) ahead->sparseAt((int64_t)(i - b), count, [&](int64_t pos) { auto rank = rankAt(pos); ahead->queueRows(rank, rank + 1); });
+          float score = scorer.score(column.rowAtRank(record.hit.valueRank), record.hit.score);
+          record.hit.score = score;
+          record.exact = true;
+          float best = record.unit->exact.load(std::memory_order_relaxed);
+          while (score > best && !record.unit->exact.compare_exchange_weak(best, score, std::memory_order_relaxed)) {}
+          reads++;
+        }
+        return reads;
+      };
+      // A run scores selected[b, e) of one segment; on a cached column it reads
+      // through views [first, last) of its round.
+      struct Run { size_t b, e, first, last; };
+      std::pmr::vector<Run> runs(resource);
+      std::pmr::vector<int64_t> readsByRun(resource);
+      // Runs body(i) for every run (large ones as tasks), then accounts their reads.
+      auto fan = [&](auto&& body) {
+        readsByRun.assign(runs.size(), 0);
+        std::pmr::vector<size_t> tasks(resource), local(resource);
+        for (size_t i = 0; i < runs.size(); i++) {
+          if (fanout && fanout->publishesEvery() && ((int64_t)(runs[i].e - runs[i].b) >= rescoreTaskGrainCandidates
+                           || i + 1 == runs.size())) tasks.push_back(i);
+          else local.push_back(i);
+        }
+        FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
+        task_group_fanout(tasks.size() > 1 ? &runner : nullptr, tasks.size(),
+                         [&](size_t i) { return [&, run = tasks[i]]() { readsByRun[run] = body(run); }; });
+        for (size_t i : local) readsByRun[i] = body(i);
+        runner.join();
+        for (size_t i = 0; i < runs.size(); i++) {
+          int32_t segOrd = records[selected[runs[i].b]].hit.segOrd;
+          auto& work = workBySeg[(size_t)segOrd];
+          (seed ? work.seedReads : work.remainingReads) += readsByRun[i];
+          work.scoreBytes += readsByRun[i] * (int64_t)segInfos.at((size_t)segOrd)->bytesStride();
+        }
+      };
+
+      // One bucket per segment. A direct image's bucket reads in place.
+      std::pmr::vector<std::pair<size_t, size_t>> cachedBuckets(resource);
       for (size_t b = 0; b < selected.size();) {
+        int32_t segOrd = records[selected[b]].hit.segOrd;
         size_t e = b + 1;
-        while (e < selected.size() && records[selected[e]].hit.segOrd == records[selected[b]].hit.segOrd) e++;
-        buckets.emplace_back(b, e);
+        while (e < selected.size() && records[selected[e]].hit.segOrd == segOrd) e++;
+        if (rowsOf(segOrd).part) cachedBuckets.emplace_back(b, e);
+        else runs.push_back({b, e, 0, 0});
         b = e;
       }
-      std::vector<int64_t> readsByBucket(buckets.size()), bytesByBucket(buckets.size());
-      auto readBucket = [&](size_t bucket) {
-        return [&, bucket]() {
-          auto [b, e] = buckets[bucket];
+      if (!runs.empty()) {
+        fan([&](size_t run) {
+          auto [b, e, first, last] = runs[run];
           int32_t segOrd = records[selected[b]].hit.segOrd;
-          const auto& info = *segInfos.at((size_t)segOrd);
-          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), info);
-          if (column.dims() != dims) {
-            throw std::runtime_error(std::format(
-              "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));
-          }
-          VectorScorer scorer(queryPtr, dims, metric, normalizeColumnOnCosineRescore, column.encoding());
+          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), *segInfos.at((size_t)segOrd),
+                              VectorReader::Values::DEFERRED);
           RowReadAhead::Gate gate;
           RowReadAhead ahead(gate, column.strColReader());
-          auto rankAt = [&](int64_t i) { return records[selected[b + (size_t)i]].hit.valueRank; };
-          int64_t count = (int64_t)(e - b), reads = 0;
-          ahead.probe({rankAt(count / 4), rankAt(count / 2 + count / 4)});
-          for (size_t i = b; i < e; i++) {
-            auto& record = records[selected[i]];
-            // Other values of this unit, including values in another segment,
-            // may already have established a better exact member.
-            if (!seed && record.upper < record.unit->exact.load(std::memory_order_relaxed)) continue;
-            ahead.sparseAt((int64_t)(i - b), count, [&](int64_t pos) { auto rank = rankAt(pos); ahead.queueRows(rank, rank + 1); });
-            float score = scorer.score(column.rowAtRank(record.hit.valueRank), record.hit.score);
-            record.hit.score = score;
-            record.exact = true;
-            float best = record.unit->exact.load(std::memory_order_relaxed);
-            while (score > best && !record.unit->exact.compare_exchange_weak(best, score, std::memory_order_relaxed)) {}
-            reads++;
+          return scoreRun(column, b, e, &ahead);
+        });
+        runs.clear();
+      }
+
+      // The seed stage also advises the rows the next stage most likely reads:
+      // the highest upper bounds the seeds leave unread that reach the seeds'
+      // floor. Their fills join the seeds' round; when they cover what the next
+      // stage selects, its round finds them resident and waits on nothing.
+      // Only a seed stage that reads cached rows advises, so direct images
+      // skip this pass.
+      std::pmr::vector<ReadRange> advice(resource);
+      if (seed && !cachedBuckets.empty()) {
+        std::pmr::vector<size_t> likely(resource);
+        for (size_t i = 0; i < records.size(); i++) {
+          const auto& record = records[i];
+          if (!record.exact && !record.selected && record.upper >= pessimisticFloor && rowsOf(record.hit.segOrd).part) {
+            likely.push_back(i);
           }
-          readsByBucket[bucket] = reads;
-          bytesByBucket[bucket] = reads * (int64_t)column.valueBytes();
-        };
+        }
+        size_t n = std::min(likely.size(), (size_t)std::max<int64_t>(kDocs, rescoreAdviceRows));
+        std::partial_sort(likely.begin(), likely.begin() + (ptrdiff_t)n, likely.end(),
+                          [&](size_t a, size_t b) { return records[a].upper > records[b].upper; });
+        likely.resize(n);
+        std::sort(likely.begin(), likely.end());  // records are in segment and rank order
+        for (size_t i : likely) advice.push_back(rowRange(rowsOf(records[i].hit.segOrd), records[i].hit.valueRank));
+      }
+
+      // Cached buckets: their wanted rows in one round, split into consecutive
+      // sub-rounds of at most rescoreRoundBytes (counted in whole cache chunks,
+      // at least one row each). A sub-round is read, scored and released
+      // before the next one is required.
+      std::pmr::vector<ReadRange> ranges(resource);
+      std::pmr::vector<std::pair<uint64_t, ReadView>> views(resource);
+      auto flush = [&] {
+        OperationReadScope pins;
+        views.clear();
+        if (!ranges.empty() || !advice.empty()) {
+          ReadRound round(pins.scope);
+          std::pmr::vector<size_t> slots(resource);
+          slots.reserve(ranges.size());
+          for (const auto& range : ranges) slots.push_back(round.require(range));
+          for (const auto& range : advice) round.advise(range);
+          advice.clear();
+          round.submit();
+          round.wait();
+          for (size_t i = 0; i < ranges.size(); i++) {
+            if (!round.ok(slots[i])) std::rethrow_exception(round.error(slots[i]));
+            views.emplace_back(ranges[i].extent().offset(), round.view(slots[i]));
+          }
+          round.adopt();
+          rescoreRoundsForTests.fetch_add(1, std::memory_order_relaxed);
+        }
+        fan([&](size_t run) {
+          auto [b, e, first, last] = runs[run];
+          int32_t segOrd = records[selected[b]].hit.segOrd;
+          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), *segInfos.at((size_t)segOrd),
+                              VectorReader::Values::DEFERRED);
+          column.bind(std::vector<std::pair<uint64_t, ReadView>>(views.begin() + (ptrdiff_t)first,
+                                                                 views.begin() + (ptrdiff_t)last));
+          return scoreRun(column, b, e, nullptr);
+        });
+        runs.clear();
+        ranges.clear();
       };
-      std::pmr::vector<size_t> tasks(resource), local(resource);
-      for (size_t i = 0; i < buckets.size(); i++) {
-        if (fanout && fanout->publishesEvery() && ((int64_t)(buckets[i].second - buckets[i].first) >= rescoreTaskGrainCandidates
-                         || i + 1 == buckets.size())) tasks.push_back(i);
-        else local.push_back(i);
+      const uint64_t capChunks = std::max<uint64_t>(1, (uint64_t)std::max<int64_t>(tuning.rescoreRoundBytes, 0) / RESCORE_ROUND_CHUNK);
+      uint64_t roundChunks = 0;
+      for (auto [b, e] : cachedBuckets) {
+        const auto& rows = rowsOf(records[selected[b]].hit.segOrd);
+        size_t start = b, first = ranges.size();
+        uint64_t counted = 0;  // one past the last chunk of this column the round counts
+        for (size_t i = b; i < e; i++) {
+          const auto& record = records[selected[i]];
+          if (!wanted(record)) continue;
+          ReadRange range = rowRange(rows, record.hit.valueRank);
+          // The chunks the row's pin covers, its slack included.
+          uint64_t from = range.extent().offset() / RESCORE_ROUND_CHUNK;
+          uint64_t to = (range.extent().end() + kReadViewSlack - 1) / RESCORE_ROUND_CHUNK + 1;
+          uint64_t added = to - std::min(to, std::max(from, counted));
+          if (roundChunks && roundChunks + added > capChunks) {
+            if (i > start) runs.push_back({start, i, first, ranges.size()});
+            flush();
+            start = i;
+            first = 0;
+            roundChunks = 0;
+            added = to - from;
+          }
+          ranges.push_back(range);
+          roundChunks += added;
+          counted = std::max(counted, to);
+        }
+        runs.push_back({start, e, first, ranges.size()});
       }
-      FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-      task_group_fanout(tasks.size() > 1 ? &runner : nullptr, tasks.size(),
-                       [&](size_t i) { return readBucket(tasks[i]); });
-      for (size_t i : local) readBucket(i)();
-      runner.join();
-      for (size_t i = 0; i < buckets.size(); i++) {
-        int32_t segOrd = records[selected[buckets[i].first]].hit.segOrd;
-        auto& work = workBySeg[(size_t)segOrd];
-        (seed ? work.seedReads : work.remainingReads) += readsByBucket[i];
-        work.scoreBytes += bytesByBucket[i];
-      }
+      if (!runs.empty() || !advice.empty()) flush();
     };
     readStage(true, KnnIntervalCollector<Groups>::NO_FLOOR);
     std::pmr::vector<float> exactWitnesses(resource);
