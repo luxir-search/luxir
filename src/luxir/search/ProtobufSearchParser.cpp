@@ -104,6 +104,73 @@ std::vector<double> resolveSourceWeights(
   return resolved;
 }
 
+// Validate one linear-fusion normalization spec (LinearFusion or a
+// SourceNormalization entry; `what` names it in errors) into a Normalizer.
+// Parameters belong to their normalization: min and max to fixed, which
+// requires both, and scale and midpoint to sigmoid.
+template <class Spec>
+FusionOp::Normalizer resolveNormalizer(std::string_view fusionName, const std::string& what,
+                                       const Spec& spec) {
+  using Normalization = FusionOp::Normalization;
+  auto fail = [&](const std::string& msg) {
+    throw std::runtime_error(fusionPrefix(fusionName) + what + msg);
+  };
+  FusionOp::Normalizer n;
+  n.kind = spec.normalization;
+  if ((int)n.kind < (int)Normalization::MIN_MAX || (int)n.kind > (int)Normalization::SIGMOID) {
+    fail(" has unsupported normalization " + std::to_string((int)n.kind));
+  }
+  bool fixed = n.kind == Normalization::FIXED;
+  bool sigmoid = n.kind == Normalization::SIGMOID;
+  if (!fixed && (spec.min.has_value() || spec.max.has_value())) {
+    fail(": min and max apply only to fixed normalization");
+  }
+  if (!sigmoid && (spec.scale.has_value() || spec.midpoint.has_value())) {
+    fail(": scale and midpoint apply only to sigmoid normalization");
+  }
+  auto inFloatRange = [](double x) {
+    return std::isfinite(x) && std::abs(x) <= (double)std::numeric_limits<float>::max();
+  };
+  if (fixed) {
+    if (!spec.min.has_value() || !spec.max.has_value()) {
+      fail(": fixed normalization requires min and max");
+    }
+    n.min = *spec.min;
+    n.max = *spec.max;
+    if (!inFloatRange(n.min) || !inFloatRange(n.max) || !(n.max > n.min)) {
+      fail(": fixed min and max must be finite, within float range, and max > min");
+    }
+  }
+  if (sigmoid) {
+    n.scale = spec.scale.value_or(1.0);
+    n.midpoint = spec.midpoint.value_or(0.0);
+    if (!std::isfinite(n.scale) || !(n.scale > 0)) {
+      fail(": sigmoid scale must be finite and > 0");
+    }
+    if (!std::isfinite(n.midpoint)) fail(": sigmoid midpoint must be finite");
+  }
+  return n;
+}
+
+// One Normalizer per source, aligned with `sourceNames`: LinearFusion's own
+// spec, replaced by a per_source entry where one names the source.
+std::vector<FusionOp::Normalizer> resolveSourceNormalizers(
+    std::string_view fusionName, const luxir::api::LinearFusion& linear,
+    std::span<const std::string_view> sourceNames) {
+  std::vector<FusionOp::Normalizer> resolved(
+      sourceNames.size(), resolveNormalizer(fusionName, "linear", linear));
+  for (const auto& [key, spec] : lastWins(linear.per_source)) {
+    auto it = std::ranges::find(sourceNames, key);
+    if (it == sourceNames.end()) {
+      throw std::runtime_error(fusionPrefix(fusionName)
+          + "linear.per_source names unknown source '" + std::string(key) + "'");
+    }
+    resolved[(size_t)(it - sourceNames.begin())] = resolveNormalizer(
+        fusionName, "linear.per_source '" + std::string(key) + "'", **spec);
+  }
+  return resolved;
+}
+
 // Also used before ops are constructed: domains and selections belong to the
 // child's options even though its parent pointer does not exist yet.
 struct OpParseContext {
@@ -2232,15 +2299,8 @@ public:
         throw std::runtime_error(fusionPrefix(name) + "RrfFusion.k must be >= 0");
       }
       rrfK = rrf->k.value_or(60);
-    } else if (const auto* linear =
-                   std::get_if<luxir::api::LinearFusion>(&fusionProto.method)) {
-      using Normalization = luxir::api::LinearFusion::Normalization;
-      if (linear->normalization != Normalization::MIN_MAX) {
-        throw std::runtime_error(fusionPrefix(name)
-            + "unsupported LinearFusion.normalization "
-            + std::to_string((int)linear->normalization));
-      }
-      method = FusionOp::Method::LINEAR_MIN_MAX;
+    } else if (std::holds_alternative<luxir::api::LinearFusion>(fusionProto.method)) {
+      method = FusionOp::Method::LINEAR;
     } else {
       throw std::runtime_error(fusionPrefix(name)
           + "requires a fusion method (rrf or linear)");
@@ -2251,6 +2311,10 @@ public:
     sourceNames.reserve(sourceEntries.size());
     for (const auto& entry : sourceEntries) sourceNames.push_back(entry.first);
     auto weights = resolveSourceWeights(name, fusionProto.weights, sourceNames);
+    std::vector<FusionOp::Normalizer> normalizers;
+    if (const auto* linear = std::get_if<luxir::api::LinearFusion>(&fusionProto.method)) {
+      normalizers = resolveSourceNormalizers(name, *linear, sourceNames);
+    }
 
     // Build each source as a full TopDocsReq, wired to deliver its merged
     // collector back to the FusionOp::Calc instead of self-emitting.  The
@@ -2262,6 +2326,7 @@ public:
     // reach the fused list, found, or the ops domain.
     std::vector<TopDocsReq*> sources;
     std::vector<double> sourceWeights;
+    std::vector<FusionOp::Normalizer> sourceNormalizers;
     sources.reserve(sourceEntries.size());
     sourceWeights.reserve(sourceEntries.size());
     for (size_t i = 0; i < sourceEntries.size(); i++) {
@@ -2288,6 +2353,7 @@ public:
       };
       sources.push_back(src);
       sourceWeights.push_back(weights[i]);
+      if (!normalizers.empty()) sourceNormalizers.push_back(normalizers[i]);
     }
 
     auto parseContext = createParseContext(name);
@@ -2309,6 +2375,7 @@ public:
       std::move(sourceWeights), topCount, sharedFilters,
       method, rrfK);
     req.addMaterializationStep(*fusion);
+    fusion->sourceNormalizers = std::move(sourceNormalizers);
 
     fusion->collapse = collapse;
     if (collapse && !fusionProto.collapse->head_sort.empty()) {
