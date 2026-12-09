@@ -276,6 +276,43 @@ std::shared_ptr<LiveDocs> LiveDocs::create(Directory& dir, uint64_t segId, uint6
   return live.file ? decode(std::move(live.file), size, live.name, live.segment, maxDoc, numLive, reserve) : nullptr;
 }
 
+std::vector<IndexReader::ListedPart> IndexReader::listParts(std::span<const std::string_view> dataFields,
+                                                            bool allData) {
+  std::vector<ListedPart> parts;
+  auto data = [&](std::string_view, std::string_view field) {
+    return allData || std::ranges::find(dataFields, field) != dataFields.end();
+  };
+  for (auto& segment : segments()) {
+    auto& core = segment.segmentCore();
+    auto name = core.segmentName();
+    core.listParts(data, [&](const SegmentCore::ListedPart& part) {
+      parts.push_back({Postings::getIndexFileName(name, part.slice.location.filenum()), part.slice.location.offset(),
+                       part.slice.bytes, part.kind, std::string(part.space), std::string(part.field)});
+    });
+  }
+  return parts;
+}
+
+size_t IndexReader::warm(std::span<const std::string_view> dataFields, bool allData) {
+  size_t advised = 0;
+  auto data = [&](std::string_view, std::string_view field) {
+    return allData || std::ranges::find(dataFields, field) != dataFields.end();
+  };
+  OperationReadScope operation;
+  ReadRound round(operation.scope);
+  for (auto& segment : segments()) {
+    auto& core = segment.segmentCore();
+    core.listParts(data, [&](const SegmentCore::ListedPart& part) {
+      try {
+        round.advise(core.part(part.slice, part.kind).whole());
+        ++advised;
+      } catch (...) { /* A failed hint leaves the demand path available. */ }
+    });
+  }
+  round.submit();
+  return advised;
+}
+
 std::shared_ptr<LiveDocs> SegmentLive::shared() {
   return value.getOrCreate([this] {
     auto docs = LiveDocs::decode(file, fileSize, name, segment, maxDoc, liveCount);

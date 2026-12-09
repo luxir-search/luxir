@@ -6,6 +6,7 @@
 #include "luxir/store/ReadScopeAccess.h"
 
 #include <algorithm>
+#include <tuple>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -430,6 +431,70 @@ void SegmentCore::initializeSpaces() {
     auto child = std::make_unique<ChildSpace>(*this, (SpaceOrdinal)i, *parent);
     child->reader.initialize(space.maxDoc, space.fields.size());
     children.push_back(std::move(child));
+  }
+}
+
+void SegmentCore::listParts(const std::function<bool(std::string_view space, std::string_view field)>& data,
+                            const std::function<void(const ListedPart&)>& visit) {
+  // A part with no bytes asks nothing. A null location is not tested: file 0's
+  // header and any part at file 0 offset 0 are real parts.
+  auto emit = [&](field_parts::Slice slice, PartKind kind, std::string_view space, std::string_view field = {}) {
+    if (slice.bytes) visit({slice, kind, space, field});
+  };
+  forEachBaseFile([&](uint32_t number, uint64_t) { emit(headerOf(number), PartKind::HEADER, {}); });
+  emit({{Postings::PRIMARY_FILE, range.offset}, range.length}, PartKind::CATALOG, {});
+  emit(catalog.versionRuns().slice, PartKind::VERSIONS, {});
+  std::vector<std::tuple<std::string_view, int32_t, const DecodedFieldRecord*>> selected;
+  for (size_t ordinal = 0; ordinal < spaces().size(); ++ordinal) {
+    const auto& space = spaces()[ordinal];
+    std::string_view path = space.path;
+    emit(space.ownership.ends, PartKind::COLUMN_INDEX, path);
+    emit(space.ownership.owners, PartKind::COLUMN_INDEX, path);
+    auto* reader = spaceReader((SpaceOrdinal)ordinal);
+    for (int32_t i = 0; i < reader->numFields(); ++i) {
+      const auto* record = reader->fieldInfo(i);
+      if (!record) continue;
+      std::string_view name(record->name);
+      auto navigation = [&](field_parts::Slice slice, PartKind kind) { emit(slice, kind, path, name); };
+      navigation(record->termBlockOffsets(), PartKind::TERM_OFFSETS);
+      navigation(record->termTrie(), PartKind::TERM_TRIE);
+      if (const auto* number = record->numberColumn()) navigation(number->index(), PartKind::COLUMN_INDEX);
+      navigation(record->ordBlockMetadata(space.maxDoc), PartKind::COLUMN_INDEX);
+      navigation(record->endValueRanks(), PartKind::COLUMN_INDEX);
+      navigation(record->owners(), PartKind::COLUMN_INDEX);
+      if (record->points()) navigation(record->pointsDirectory(), PartKind::POINTS_INDEX);
+      if (const auto* stored = record->stored()) {
+        navigation(stored->names(), PartKind::STORED_INDEX);
+        navigation(stored->firstDocs, PartKind::STORED_INDEX);
+        navigation(stored->chunkOffsets, PartKind::STORED_INDEX);
+      }
+      navigation(record->idFilter(), PartKind::ID_FILTER);
+      if (data(path, name)) selected.emplace_back(path, space.maxDoc, record);
+    }
+  }
+  for (const auto& [path, maxDoc, record] : selected) {
+    std::string_view name(record->name);
+    auto extent = [&](field_parts::Slice slice, PartKind kind) { emit(slice, kind, path, name); };
+    if (const auto* terms = record->terms()) {
+      extent(terms->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+      for (const auto& run : terms->runs) {
+        extent(run.docs, PartKind::DOCS);
+        extent(run.positions, PartKind::POSITIONS);
+      }
+    }
+    extent(record->docsBitmap(), PartKind::DOCS_BITMAP);
+    extent(record->normsValues(maxDoc), PartKind::NORMS);
+    if (const auto* number = record->numberColumn()) extent(number->blocks(), PartKind::COLUMN);
+    if (const auto* ord = record->ordColumn()) extent(ord->values(), PartKind::COLUMN);
+    if (const auto* bytes = record->bytesColumn()) {
+      extent(bytes->values, record->type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN);
+      extent(bytes->endOffsets, PartKind::COLUMN_INDEX);
+    }
+    if (const auto* points = record->points()) extent(points->leaves(), PartKind::POINTS);
+    if (const auto* stored = record->stored()) {
+      extent(stored->chunks(), PartKind::STORED);
+      extent(stored->dictionary(), PartKind::STORED);
+    }
   }
 }
 
