@@ -24,10 +24,17 @@ struct ReadIdentityHash {
   size_t operator()(const ReadIdentity& identity) const noexcept;
 };
 
+// Why the bytes are read: scheduling hints only, never a change to what the op must deliver. A
+// source may order or throttle work by them, but completes every op it accepts.
 struct ReadOp {
   uint64_t offset;
   uint64_t length;
   char* dest;
+  // No required read waited on these bytes when the op was issued: advice or readahead. A
+  // required read can join an advisory op already in flight, so it is not safe to drop or stall.
+  bool advisory = false;
+  // The bytes include metadata, which readers navigate by before they read data; see isMetadata.
+  bool metadata = false;
 };
 
 // Nonempty, nonthrowing callback; exactly once per supplied op, possibly inline and concurrent.

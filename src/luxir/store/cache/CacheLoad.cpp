@@ -189,7 +189,12 @@ bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, Req
 // A required ask (demand set) waits on each fetch it needs; an advisory one only starts what fits.
 // Throws to fail a required ask; whatever was claimed before still loads.
 void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-                     Demand* demand, const std::shared_ptr<FileState>& handle, RequestControl* caller) {
+                     Demand* demand, bool metadata, const std::shared_ptr<FileState>& handle, RequestControl* caller) {
+  // What the ask brings to a fetch it starts, grows or joins: ops the fetch has yet to issue say so.
+  auto serve = [&](Fetch& fetch) noexcept {
+    if (demand) fetch.advisory = false;
+    if (metadata) fetch.metadata = true;
+  };
   const uint64_t fetchMetaBytes = kFetchBytes + file.queuedBytes;
   const uint64_t estimatedFetchBytes = fetchMetaBytes + kOutcomeEstimate;
   auto retry = [&](uint64_t needed, uint64_t target) {
@@ -257,6 +262,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         demand->addDependency(fetch->outcome);
         if (fetch != plan.tail) counters.joins.fetch_add(1, std::memory_order_relaxed);
       }
+      serve(*fetch);
       at = (uint64_t)fetch->first + fetch->count;
       continue;
     }
@@ -381,6 +387,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     loadingBytes.fetch_add(claimedBytes);
     if (gapBytes) counters.gapBytes.fetch_add(gapBytes, std::memory_order_relaxed);
     if (claimed > c && needsDependency(fetch)) demand->addDependency(fetch->outcome);
+    serve(*fetch);
     at = std::max<uint64_t>(claimed, at);
   }
 }
@@ -394,6 +401,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     uint32_t last;
     uint32_t index;
     bool advisory;
+    bool metadata;
   };
   // The call's own bookkeeping is reserved like everything else: the list of asks for its duration,
   // the slots until the last has settled. What the list reserved goes back when the list is gone:
@@ -468,7 +476,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
             (!ledger->unrecorded && !ledger->pin.holds(range.key, range.last))) {
           demand.handle = read.file;
           if (!ledger->unrecorded) appendPending(*ledger, demand);
-          asks.push_back(Ask{file, demand.first, demand.last, (uint32_t)i, false});
+          asks.push_back(Ask{file, demand.first, demand.last, (uint32_t)i, false, isMetadata(read.kind)});
           planned = true;
         }
       }
@@ -487,7 +495,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     uint64_t protectedBytes = read.extent.protectedLength();
     if (!protectedBytes) continue;
     ChunkRange range = chunksOf(file->pin, read.extent.offset(), protectedBytes);
-    asks.push_back(Ask{file, range.first, range.last, (uint32_t)i, true});
+    asks.push_back(Ask{file, range.first, range.last, (uint32_t)i, true, isMetadata(read.kind)});
   }
 
   // By file, then by offset: neighbouring runs of different asks become one op.
@@ -506,7 +514,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
         Demand* demand = ask.advisory ? nullptr : &owner->demands[ask.index];
         const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
         try {
-          planAsk(file, lock, plan, ask.first, ask.last, demand, handle, caller);
+          planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, handle, caller);
         } catch (const RequestInterrupted&) {
           break;
         } catch (...) {
@@ -570,7 +578,7 @@ void Engine::pump(FileImpl& file) noexcept {
       if (file.maxOpBytes && bytes > file.maxOpBytes) bytes = file.maxOpBytes;
       fetch->issued = bytes;
       fetch->wrote = true;
-      ReadOp op = {offset, bytes, file.pin.base + offset};
+      ReadOp op = {offset, bytes, file.pin.base + offset, fetch->advisory, fetch->metadata};
       lock.unlock();
       // The source may complete the op before read() returns, on this thread.
       // std::function stores a reference_wrapper without allocating. Completion may delete it.
