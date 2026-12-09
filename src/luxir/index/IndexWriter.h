@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+
+#include <set>
 #include "luxir/util/Metrics.h"
 
 #include <atomic>
@@ -344,6 +346,9 @@ public:
   // increment needs no lock.  Relaxed atomic solely so stats() can read it while
   // an update is in flight without a formal data race.
   std::atomic<uint64_t> updateNumber = 0;
+  // How far a writer reopening an index advances its update versions past the
+  // manifest's (see the constructor).
+  static constexpr uint64_t VERSION_CLAIM_GAP = (uint64_t)1 << 32;
 
   // Next session-local tag for updateSequencerNode.
   uint64_t updateOrdinal = 0;
@@ -417,6 +422,14 @@ public:
   // Smallest minDocVersion over busy, idle and flushing inverters: lowered at
   // release, recomputed when the inverter holding it leaves. indexMutex.
   uint64_t minInverterDocVersion = UINT64_MAX;
+  // Update versions of messages whose patches are not yet indexed and
+  // published. Each holds delete packets newer than it from retiring: its
+  // commit indexes the patched documents under its own version, and a newer
+  // overwrite or delete of that id must still reach them. indexMutex.
+  std::multiset<uint64_t> pinnedPatchVersions;
+  uint64_t patchPinFloorLocked() const {
+    return pinnedPatchVersions.empty() ? UINT64_MAX : *pinnedPatchVersions.begin();
+  }
   // Version of the newest commit to complete, published or not. Commits
   // complete in version order: startUpdateNode is serial and assigns versions
   // and ordinals together, and initiateCommit assigns commitNum in ordinal
@@ -451,6 +464,9 @@ public:
     MultiDeletesData selected;     // pending and carried packets
     MultiDeletesData pending;      // the selected batches from pendingDeletes
     uint64_t retireThrough = 0;
+    // An earlier application of the same commit: a packet it applied to one
+    // of its segments is not applied to that segment again.
+    const DeleteApplication* after = nullptr;
     bool pinned = false;
 
     explicit DeleteApplication(IndexWriter& owner) : writer(owner) {}
@@ -652,7 +668,9 @@ public:
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }
 
   // Releases an inverter back to the pool.
-  void releaseInverter(Inverter& inverter, bool flush=false);
+  // flushHere: the caller flushes it with segmentFlushBody instead of the
+  // flush node (flush must be true).
+  void releaseInverter(Inverter& inverter, bool flush=false, bool flushHere=false);
 
   // Asynchronous commit that calls the callback when the commit is finished.  This should be preferred over blocking.
   void commit(std::function <void()>&& callback, UpdateMessage::CommitType commitType=UpdateMessage::COMMIT);
@@ -672,6 +690,17 @@ private:
     void handle(IndexWriter& iw) override { unused(iw); }
     void done(IndexWriter& iw) override;
   };
+
+  void pinPatches(UpdateMessage& msg);
+  void unpinPatches(UpdateMessage& msg);
+  // Resolves msg's patches against the application's segments (after its
+  // deletes): fills msg.patchOutcomes and msg.patchedDocs.
+  void resolvePatches(UpdateMessage& msg, DeleteApplication& app);
+  void speculatePatchesOf(UpdateMessage& msg);  // speculatePatches without its catch
+  // Indexes msg.patchedDocs under msg's update version into an inverter of
+  // their own and flushes it on the calling (commit) thread, registering its
+  // segment and overwrite deletes. Throws when indexing or the flush fails.
+  void flushPatchedDocs(UpdateMessage& msg);
 
   class MergeCommitMessage final : public UpdateMessage {
   public:
@@ -728,6 +757,8 @@ private:
   void processUpdateBody(UpdateMessage& msg) {
     INDEX_DEBUG("processUpdateBody: msg={}", (void*)&msg);
     try {
+      // Before the message completes, so the delete frontier cannot pass it.
+      if (!msg.patches.empty()) pinPatches(msg);
       msg.handle(*this);
     } catch (std::exception& e) {
       // setException logs the failure at the level its classification deserves.
@@ -764,6 +795,7 @@ private:
     }
 
     if (doneWithMessage) {
+      unpinPatches(msg);
       try {
         msg.done(*this);
       } catch (const std::exception& e) {
@@ -872,7 +904,10 @@ private:
   void finishLayoutPublication(bool idleOnly, bool published);
   void segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std::pmr::memory_resource& arena);
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
-  void segmentFlushBody(Inverter& inverter);
+  // Returns the failure of an aborted flush, null otherwise.
+  std::exception_ptr segmentFlushBody(Inverter& inverter);
+  // A new busy inverter at updateVersion. Caller holds indexMutex.
+  Inverter& newInverterLocked(uint64_t updateVersion, std::shared_ptr<Schema> schema);
   void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);
   bool finishCommitBody(UpdateMessage& msg);
   void deletePassBody();
@@ -975,6 +1010,11 @@ private:
 public:
   // Recovers the source dictionary trained before the writer opened.
   void recoverSourceDictionary();
+  // Resolves msg's patches against the published documents, on the thread
+  // that handles msg, into msg.patchSpeculations: the resolving commit then
+  // only checks that each id's base is still the same document. Never throws;
+  // an id it cannot resolve is left to the commit.
+  void speculatePatches(UpdateMessage& msg);
   /// THIS SECTION ONLY FOR TEST CODE!
 
 
