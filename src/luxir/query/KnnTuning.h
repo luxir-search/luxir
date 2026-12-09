@@ -17,4 +17,8 @@ void setKnnScanWindows(int64_t windowBytes, int64_t aheadBytes);
 /// never changes results.
 void setKnnRescoreRoundBytes(int64_t bytes);
 
+/// Sets the most a round of IVF list reads reads on cached storage (see
+/// KnnQuery::Tuning::listRoundBytes). Process-wide; never changes results.
+void setKnnListRoundBytes(int64_t bytes);
+
 } // namespace luxir
