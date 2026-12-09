@@ -191,8 +191,9 @@ public:
                               IndexReader::Segment& segment, DocSet* domain) {
     const AggregateProducer& producer = aggregate.producers[index];
     const ValueNode& root = producer.input->root();
+    // A value count takes the column shape route (accumulateValueCounts).
     if (root.kind != ValueNodeKind::COLUMN || root.source || root.columnMultiValued
-        || !producer.resolved.state.accumulateColumnRange
+        || !producer.resolved.state.accumulateColumnRange || producer.countsColumnValues()
         || disableColumnSummaryAggregatesForTests || disableColumnBatchWalkForTests) return false;
     const auto* info = fields[index].values[producer.input->rootNode].at(segment);
     const auto* number = info ? info->numberColumn() : nullptr;
@@ -316,6 +317,18 @@ public:
       if (count != 0) flush();
     }
 
+    // A value count over the domain, mostly from the column shape (see
+    // BoundValueCounts::countDomain). A domain holding a document adds its
+    // total even when that is 0; an empty one leaves the state unseen.
+    void accumulateValueCounts(AggregateAccumulator& accumulator,
+                               BoundAggregateInput& binding, DocSet* domain,
+                               int32_t maxDoc) {
+      if ((domain == nullptr ? maxDoc : domain->card()) == 0) return;
+      int64_t total = binding.valueCounts->countDomain(domain, maxDoc);
+      accumulator.addRawBatch(binding.producerIndex,
+                              std::span<const int64_t>(&total, 1), FieldType::INT);
+    }
+
     void accumulateExpression(AggregateAccumulator& accumulator,
                               BoundAggregateInput& binding, DocSet* domain,
                               int32_t maxDoc) {
@@ -407,7 +420,9 @@ public:
             if (thisOp().accumulateColumnRanges(accumulator, i, segment, domain)) continue;
             auto binding = bindAggregateInput(thisOp().aggregate.producers[i], i,
                                               pool, segment, thisOp().fields[i]);
-            if (binding.columnScan
+            if (binding.valueCounts != nullptr) {
+              accumulateValueCounts(accumulator, binding, domain, maxDoc);
+            } else if (binding.columnScan
                 && !(disableOrdinalAggregateBatchesForTests
                      && binding.producer->input->root().type == ValueType::COLUMN_ONLY)) {
               accumulateColumn(
@@ -829,6 +844,14 @@ public:
         if (docCount == 0) return;
         std::span<const int32_t> docBatch(docs.data(), docCount);
         for (BoundAggregateInput& binding : bindings) {
+          if (binding.valueCounts != nullptr) {
+            for (size_t i = 0; i < docCount; i++) {
+              for (size_t owner = ownerOffsets[i]; owner < ownerOffsets[i + 1]; owner++) {
+                binding.accumulatePoint(stateStorage(ownerIds[owner]), docs[i]);
+              }
+            }
+            continue;
+          }
           if (!binding.scalar()) {
             for (size_t i = 0; i < docCount; i++) {
               auto owners = std::span<const int32_t>(ownerIds).subspan(
@@ -1077,20 +1100,23 @@ public:
     return !aggregate.hasIndirectStates
         && std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {
       return producer.resolved.state.inlineCapable
-          && producer.input->root().type != ValueType::COLUMN_ONLY
-          && !valueArray(producer.input->root().type);
+          && (producer.countsColumnValues()
+              || (producer.input->root().type != ValueType::COLUMN_ONLY
+                  && !valueArray(producer.input->root().type)));
     });
   }
 
-  // Every producer a bare scalar column with a keyed raw batch accumulator: the
-  // inline calculator then reads its values straight from the column per batch.
+  // Every producer a bare scalar column, or the value count of any bare
+  // column, with a keyed raw batch accumulator: the inline calculator then
+  // reads its values (or value counts) straight from the column per batch.
   bool inlinesAsColumnBatch() const override {
     return !aggregate.hasIndirectStates
         && std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {
       const ValueNode& input = producer.input->root();
       return producer.resolved.state.inlineCapable
-          && input.kind == ValueNodeKind::COLUMN && !valueArray(input.type)
-          && input.type != ValueType::COLUMN_ONLY
+          && (producer.countsColumnValues()
+              || (input.kind == ValueNodeKind::COLUMN && !valueArray(input.type)
+                  && input.type != ValueType::COLUMN_ONLY))
           && producer.resolved.state.accumulateKeyedRawBatch != nullptr;
     });
   }
