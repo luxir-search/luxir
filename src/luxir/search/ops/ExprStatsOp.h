@@ -184,6 +184,16 @@ public:
 
   bool canEmitAsBucketChild() const override { return true; }
 
+  // A binding owns its accumulators and binds immutable columns per call, so
+  // bindings may run side by side, each fed its segments in order: floating
+  // sums then round exactly as in a serial pass. Not SEGMENTS: an unordered
+  // merge of per-task accumulators would change how double sums round.
+  // Input-domain variants hold per-segment query state, so they stay serial.
+  FacetBucketConcurrency facetBucketConcurrency() const override {
+    return facetBucketSegmentLocal() && inputDomain == nullptr
+        ? FacetBucketConcurrency::BUCKETS : FacetBucketConcurrency::SERIAL;
+  }
+
   // Try the field record first, then the column index. Only a contributing
   // partial leaf or inconclusive bound needs the value payload. A filtered
   // rank walk requires a dense scalar column, where ranks equal doc ids.
