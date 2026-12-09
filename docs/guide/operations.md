@@ -177,6 +177,17 @@ charged eviction entitlement, not bytes accessed: a headroom-only request
 reports zero current and peak pin bytes while physical cache memory remains
 charged to storage.
 
+Profiles also count the cached reads a request waited for: `read_rounds` is
+the number of cache rounds it submitted with at least one range its scopes did
+not already protect, `read_ranges` those ranges and `read_bytes` their lengths.
+They cover every thread and streamed batch of the request. A range counts
+whether the cache then finds it resident, joins another request's fill or reads
+it from the source, so on a warm cache they show how often a request left its
+fast path rather than source traffic. Reads into shared reader state, such as a
+segment's catalog, do not count, and RAM and mmap storage, whose views cost
+nothing, count zero. Node stats sum them over finished searches as
+`service.search_read_rounds`, `search_read_ranges` and `search_read_bytes`.
+
 Node stats expose `memory.range_cache`: `mode`, `draining`,
 `headroom_requests`, `headroom_reserve_bytes` (the effective switch gap),
 `switch_time_ns` (steady-clock timestamp, not Unix time), `switch_reason`
@@ -703,6 +714,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_searches_total`, `luxir_searches_in_flight`, `luxir_search_duration_seconds` | Searches the engine accepted, by `outcome`, from submission to the final response. A gRPC `Search` call can carry many searches, so this is its per-search view; `cancelled` means the search ended without a final response. |
 | `luxir_search_execution_duration_seconds` | Search-body execution, excluding scheduler/visibility waits and later streaming drains. |
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
+| `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
 | `luxir_search_fanout_parallel_searches_total`, `luxir_search_fanout_decisions_total`, `luxir_search_fanout_shares_total` | What the adaptive fan-out (`max_parallel: 0`) decided; see [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
 | `luxir_index_batches_total`, `luxir_index_batches_in_flight`, `luxir_index_batch_duration_seconds` | Index-batch processing inside the engine, excluding queueing and commit work. HTTP NDJSON can produce many batches per request. A batch fails only when none of it applied. |
 | `luxir_ingest_documents_total`, `luxir_ingest_delete_ids_total` | Documents accepted into indexing or rejected/rolled back, and accepted delete IDs. Acceptance does not mean durability; commits can still fail. Deletes count submitted IDs, not matched documents. |

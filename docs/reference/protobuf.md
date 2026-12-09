@@ -998,6 +998,9 @@ Execution details for instrumented operations. STRING/ID field facets provide pr
 | <a id="field-luxir.executionprofile.pinned_bytes"></a>[`pinned_bytes`](#field-luxir.executionprofile.pinned_bytes) | 4 | `uint64` | singular | Charged eviction entitlement; zero on a headroom-only request. |
 | <a id="field-luxir.executionprofile.pinned_peak_bytes"></a>[`pinned_peak_bytes`](#field-luxir.executionprofile.pinned_peak_bytes) | 5 | `uint64` | singular |  |
 | <a id="field-luxir.executionprofile.pin_protection"></a>[`pin_protection`](#field-luxir.executionprofile.pin_protection) | 6 | `string` | singular | none, headroom, recorded or mixed; pinned bytes are charged entitlement. |
+| <a id="field-luxir.executionprofile.read_rounds"></a>[`read_rounds`](#field-luxir.executionprofile.read_rounds) | 7 | `uint64` | singular | Cached reads the whole request waited for, from all of its threads and streamed batches: ranges its read scopes did not already protect, read in rounds through the cache. Zero on RAM and mmap storage, whose views cost nothing. A range still resident in the cache counts, as does one that joins another request's fill; reads into shared reader state do not.<br><br>Rounds submitted with at least one such range. |
+| <a id="field-luxir.executionprofile.read_ranges"></a>[`read_ranges`](#field-luxir.executionprofile.read_ranges) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.executionprofile.read_bytes"></a>[`read_bytes`](#field-luxir.executionprofile.read_bytes) | 9 | `uint64` | singular | The ranges' lengths, before chunk rounding. |
 
 <a id="message-luxir.executionprofileop"></a>
 
@@ -2484,6 +2487,9 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 | <a id="field-luxir.servicestats.search_execution"></a>[`search_execution`](#field-luxir.servicestats.search_execution) | 7 | [`HistogramStats`](#message-luxir.histogramstats) | singular | Search body execution, excluding scheduler waits and streaming drains. |
 | <a id="field-luxir.servicestats.search_resource_exhausted"></a>[`search_resource_exhausted`](#field-luxir.servicestats.search_resource_exhausted) | 8 | `uint64` | singular |  |
 | <a id="field-luxir.servicestats.search_warnings"></a>[`search_warnings`](#field-luxir.servicestats.search_warnings) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.servicestats.search_read_rounds"></a>[`search_read_rounds`](#field-luxir.servicestats.search_read_rounds) | 34 | `uint64` | singular | Finished searches' ExecutionProfile read\_\* counts, counted with or without a profile. |
+| <a id="field-luxir.servicestats.search_read_ranges"></a>[`search_read_ranges`](#field-luxir.servicestats.search_read_ranges) | 35 | `uint64` | singular |  |
+| <a id="field-luxir.servicestats.search_read_bytes"></a>[`search_read_bytes`](#field-luxir.servicestats.search_read_bytes) | 36 | `uint64` | singular |  |
 | <a id="field-luxir.servicestats.index_batches"></a>[`index_batches`](#field-luxir.servicestats.index_batches) | 10 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.documents_accepted"></a>[`documents_accepted`](#field-luxir.servicestats.documents_accepted) | 11 | `uint64` | singular | Accepted into indexing (not durably acknowledged) or rejected/rolled back. |
 | <a id="field-luxir.servicestats.documents_rejected"></a>[`documents_rejected`](#field-luxir.servicestats.documents_rejected) | 12 | `uint64` | singular |  |

@@ -576,6 +576,35 @@ TEST(ReadFacadeTest, RoundsIssueAcrossEnginesAndKeepIndependentResults) {
   EXPECT_EQ(metadata, a.allocations->bytes.load());
 }
 
+TEST(ReadFacadeTest, ScopesCountTheCachedReadsTheyWaitFor) {
+  Cached h;
+  RAMDir ram;
+  auto output = ram.createFile("d");
+  OutputStream out(output.get());
+  out.writeBytes("direct");
+  out.close(); ram.finishFile(*output);
+  auto direct = ram.openFile("d");
+  ReadCounts counts;
+  ReadScope scope(ReadRole::REQUEST, h.pins, &counts);
+  auto expect = [&](uint64_t rounds, uint64_t ranges, uint64_t bytes) {
+    EXPECT_EQ(rounds, counts.rounds.load()); EXPECT_EQ(ranges, counts.ranges.load()); EXPECT_EQ(bytes, counts.bytes.load());
+  };
+  scope.pin(h.range(4, 3));
+  scope.pin(h.range(4, 3));  // Already protected: no round.
+  scope.pin(ReadPart::wholeFile(*direct, PartKind::DOCS).whole());
+  expect(1, 1, 3);
+  {
+    ReadRound round(scope);
+    round.require(h.range(CHUNK, 5)); round.require(h.range(2 * CHUNK, 2));
+    round.require(ReadPart::wholeFile(*direct, PartKind::DOCS).whole());
+    round.advise(h.range(3 * CHUNK, 1));
+    round.submit(); round.wait(); round.adopt();
+  }
+  expect(2, 3, 10);
+  { ReadRound advice(scope); advice.advise(h.range(0, 1)); advice.submit(); }
+  expect(2, 3, 10);
+}
+
 TEST(ReadFacadeTest, AdviceOutlivesRoundAndDemandJoinsItsFetch) {
   auto gate = std::make_shared<GatedReadSource>(testSource());
   Cached h(gate);
