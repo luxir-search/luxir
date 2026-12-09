@@ -101,7 +101,8 @@ struct CachedFieldInfo {
     ReadDemand* requested = nullptr; // Field products independent of any term's presence.
     std::span<uint8_t> normsReady = {}; // Whole values and presence bitmap readiness per segment.
     std::span<uint8_t> exactBlockOnly = {}; // Whole-dictionary co-fetch previously failed.
-    bool requestedReady = false; // Unconditional norms declaration is ready.
+    std::span<uint8_t> dictionaryReady = {}; // Routing data and term blocks held per segment.
+    bool requestedReady = false; // Unconditional norms and dictionary declarations are ready.
     bool unresolved = false; // Declared field metadata opens only on a weight lookup.
     bool staged = false; // At least one field image needs range-cache acquisition.
   };
@@ -408,6 +409,9 @@ public:
   }
 
   void bindFieldNorms(CachedFieldInfo& field, SegmentSet segments = {});
+  // Holds the routing data and every term block of a staged field in the
+  // bound scope, so a dictionary scan in these segments reads nothing more.
+  void bindDictionaries(CachedFieldInfo& field, SegmentSet segments = {});
 
   bool lookupTermStats(std::string_view field, std::string_view term, Similarity::TermStats& result) {
     CachedFieldInfo* cachedFieldInfo = getCachedFieldInfo(field);

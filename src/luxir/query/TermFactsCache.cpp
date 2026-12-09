@@ -152,8 +152,23 @@ void TermFactsCache::bindNorms(CachedFieldInfo& field, SegmentSet segments) {
   if (TermReadResolver::bindNorms(*scope, *this, field, segments) == TermReadResolver::BindResult::NeedsBatch) {
     auto onMiss = std::exchange(batch->onMiss, nullptr);
     extendDemand(*field.cold, FIELD_NORMS, segments);
-    onMiss(batch->owner, {*this, field, nullptr, segments});
+    onMiss(batch->owner, {*this, field, nullptr, segments, FIELD_NORMS});
     bindNorms(field, segments);
+  }
+}
+
+void TermFactsCache::bindDictionaries(CachedFieldInfo& field, SegmentSet segments) {
+  assert(!batch || !batch->projecting);
+  // An unbound scope reads on demand: holding the dictionary first only saves rounds.
+  auto* scope = currentReadScope;
+  if (!field.staged() || segments.none() || !scope || TermReadResolver::disableDictionariesForTests) return;
+  checkpoint();
+  if (field.cold->requestedReady && field.cold->requested->covers(TERM_DICTIONARY, segments)) return;
+  if (TermReadResolver::bindDictionaries(*scope, *this, field, segments) == TermReadResolver::BindResult::NeedsBatch) {
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    extendDemand(*field.cold, TERM_DICTIONARY, segments);
+    onMiss(batch->owner, {*this, field, nullptr, segments, TERM_DICTIONARY});
+    bindDictionaries(field, segments);
   }
 }
 

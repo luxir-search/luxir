@@ -1758,6 +1758,16 @@ public:
       termFacts.bindFieldNorms(field, consumerSegments);
     }
 
+    // A query that scans the field's dictionary holds it first, in one
+    // round across segments with the request's other declared reads.
+    void bindDictionaries(CachedFieldInfo& field) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), std::nullopt, TERM_DICTIONARY);
+#endif
+      termFacts.bindDictionaries(field, consumerSegments);
+    }
+
     void bindDeferredFieldNorms(const Query& owner, CachedFieldInfo& field) {
       assertTermPlanning();
 #ifndef NDEBUG
