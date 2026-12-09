@@ -237,7 +237,7 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
       pruning(std::make_shared<QueryPruning>()),
       proto(proto), arena(arena),
       readPins(engine.requestPinBytes()),
-      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
+      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), &readCounts),
       dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),
@@ -311,6 +311,21 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
     auto end = std::chrono::steady_clock::now();
     lastResponse->proto.took_us = microsSince(startTime, end);
     if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
+    // Every task and stream has ended: the read counts are final.
+    uint64_t readRounds = readCounts.rounds.load(std::memory_order_relaxed);
+    uint64_t readRanges = readCounts.ranges.load(std::memory_order_relaxed);
+    uint64_t readBytes = readCounts.bytes.load(std::memory_order_relaxed);
+    if (auto& profile = lastResponse->proto.profile) {
+      profile->read_rounds = readRounds;
+      profile->read_ranges = readRanges;
+      profile->read_bytes = readBytes;
+    }
+    if (readRounds) {
+      auto& metrics = engine.metrics();
+      metrics.add(MetricCounter::SEARCH_READ_ROUNDS, readRounds);
+      metrics.add(MetricCounter::SEARCH_READ_RANGES, readRanges);
+      metrics.add(MetricCounter::SEARCH_READ_BYTES, readBytes);
+    }
     if (counting) count(lastResponse->proto.error ? MetricOutcome::ERROR : MetricOutcome::OK, end);
     reply(*lastResponse);  // may delete *this*; nothing after this call
   }

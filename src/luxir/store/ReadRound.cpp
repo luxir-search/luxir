@@ -27,6 +27,8 @@ struct ReadRound::Impl {
   std::vector<Group> groups;
   std::vector<Slot> slots;
   std::vector<ReadRange> directAdvice;  // Borrows files through submission, like direct required views.
+  uint64_t cachedRanges = 0;  // Required slots handed to a cache, for the scope's ReadCounts.
+  uint64_t cachedBytes = 0;
   explicit Impl(ReadScope& scope) : scope(scope) {}
   void building() const {
     if (phase != Phase::BUILDING) throw std::logic_error("round already submitted");
@@ -70,6 +72,8 @@ size_t ReadRound::require(ReadRange range) try {
   if (slot.round) {
     try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind()}); }
     catch (...) { impl->slots.pop_back(); throw; }
+    impl->cachedRanges++;
+    impl->cachedBytes += extent.length();
   }
   return impl->slots.size() - 1;
 } catch (...) { rethrowStorageReadError(); }
@@ -91,6 +95,7 @@ void ReadRound::advise(ReadRange range) {
 void ReadRound::submit() noexcept {
   assert(impl->phase == Impl::Phase::BUILDING);
   impl->phase = Impl::Phase::SUBMITTED;
+  if (impl->cachedRanges && impl->scope.counts) impl->scope.counts->count(impl->cachedRanges, impl->cachedBytes);
   for (auto range : impl->directAdvice) {
     try { range.file().adviseDirect(range.extent()); }
     catch (...) { /* A failed hint never fails the round. */ }

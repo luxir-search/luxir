@@ -219,6 +219,47 @@ TEST(CacheLayerConfigurationTest, ReadOnlySharedNodeQueriesThroughTheCacheAndFol
   EXPECT_GT(reader.collections().storage().find<CacheDirFactory>()->cacheStorage()->engine()->stats().fetches, fetches);
 }
 
+TEST(CacheLayerConfigurationTest, SearchProfilesAndServiceStatsCountColdReads) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-reads-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig("shared_fs", path.string());
+  config.store.layers.clear(); config.store.options.clear();
+  LuxirNode writer(config, LuxirNode::Mode::PULL);
+  {
+    // Larger than a few cache chunks, so the request reads more than the reader's open did.
+    std::vector<Doc> docs;
+    for (int i = 0; i < 30000; i++) docs.push_back(flatdoc("id", std::to_string(i), "text_w", "w" + std::to_string(i)));
+    CollectionHelper h(writer, "main");
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  config = cachedConfig("shared_fs", path.string());
+  config.read_only = true; config.node.id = "cache-reader";
+  LuxirNode reader(config, LuxirNode::Mode::PULL);
+  auto service = [&](LuxirNode& node) {
+    std::pmr::monotonic_buffer_resource resource;
+    api::StatsResponse response;
+    gatherStats(node, {}, response, resource);
+    auto& s = *response.service;
+    return std::array{s.search_read_rounds, s.search_read_ranges, s.search_read_bytes};
+  };
+  auto profiled = [&](LuxirNode& node) {
+    auto req = localReq(node.getSearchEngine());
+    req->collection("main").profile();
+    req->topDocs("q").matchQuery("text_w", "w29999").fields({"id"});
+    req->execute(-2);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    auto& p = *req->responses.back()->proto.profile;
+    return std::array{p.read_rounds, p.read_ranges, p.read_bytes};
+  };
+  auto cold = profiled(reader);
+  EXPECT_GT(cold[0], 0u); EXPECT_GE(cold[1], cold[0]); EXPECT_GE(cold[2], cold[1]);
+  EXPECT_EQ(cold, service(reader));
+  EXPECT_EQ((std::array<uint64_t, 3>{}), profiled(reader));  // Warm: the cache holds it all.
+  EXPECT_EQ(cold, service(reader));
+  EXPECT_EQ((std::array<uint64_t, 3>{}), profiled(writer));  // Direct images read nothing in rounds.
+  EXPECT_EQ((std::array<uint64_t, 3>{}), service(writer));
+}
+
 TEST(CacheLayerConfigurationTest, SourceWrappersFillTheCacheAndExpiryKeepsItsIdentity) {
   auto observed = std::make_unique<ObservedFactory>();
   auto* observer = observed.get();

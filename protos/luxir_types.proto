@@ -1115,6 +1115,13 @@ message ExecutionProfile {
   uint64 pinned_bytes = 4; // Charged eviction entitlement; zero on a headroom-only request.
   uint64 pinned_peak_bytes = 5;
   string pin_protection = 6; // none, headroom, recorded or mixed; pinned bytes are charged entitlement.
+  // Cached reads the whole request waited for, from all of its threads and streamed batches:
+  // ranges its read scopes did not already protect, read in rounds through the cache. Zero on
+  // RAM and mmap storage, whose views cost nothing. A range still resident in the cache counts,
+  // as does one that joins another request's fill; reads into shared reader state do not.
+  uint64 read_rounds = 7; // Rounds submitted with at least one such range.
+  uint64 read_ranges = 8;
+  uint64 read_bytes = 9; // The ranges' lengths, before chunk rounding.
 }
 
 message ExecutionProfileOp {
@@ -1756,6 +1763,10 @@ message ServiceStats {
   HistogramStats search_execution = 7;
   uint64 search_resource_exhausted = 8;
   uint64 search_warnings = 9;
+  // Finished searches' ExecutionProfile read_* counts, counted with or without a profile.
+  uint64 search_read_rounds = 34;
+  uint64 search_read_ranges = 35;
+  uint64 search_read_bytes = 36;
   ActivityStats index_batches = 10;
   // Accepted into indexing (not durably acknowledged) or rejected/rolled back.
   uint64 documents_accepted = 11;

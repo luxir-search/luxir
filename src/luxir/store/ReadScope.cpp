@@ -38,7 +38,8 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
   }
 }
 
-ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account) : scopeRole(role), account(std::move(account)) {}
+ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadCounts* counts)
+    : scopeRole(role), account(std::move(account)), counts(counts) {}
 ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
 
 const char* ReadScope::protection() const {
@@ -167,6 +168,7 @@ ReadView ReadScope::pin(ReadRange range) {
 ReadView ReadScopeAccess::fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind) {
   cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account);
   auto slot = round.require({file.imageState, extent, kind});
+  if (scope.counts) scope.counts->count(1, extent.length());
   round.submit();
   round.wait();
   if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
