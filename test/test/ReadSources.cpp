@@ -23,7 +23,7 @@ void CountingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
     counts.ops += ops.size();
     for (auto op : ops) {
       counts.bytes += op.length;
-      counts.submissions.push_back({round, op.offset, op.length});
+      counts.submissions.push_back({round, op.offset, op.length, op.advisory, op.metadata});
     }
   } catch (...) {
     auto error = std::current_exception();

@@ -110,6 +110,8 @@ struct Fetch {
   uint64_t done = 0;       // Bytes read so far: a source whose op limit is under a chunk needs several ops.
   uint64_t issued = 0;     // Bytes of the op in flight.
   bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
+  bool advisory = true;    // No required slot waits on it yet; the next op it issues says so. Under loadMu.
+  bool metadata = false;   // Some ask it serves reads metadata. Under loadMu.
   uint64_t metaBytes = 0;  // Reserved for the fetch and one source work item.
   Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
   std::shared_ptr<FetchOutcome> outcome;  // Shared with demands that joined this fill.
@@ -479,7 +481,7 @@ class Engine {
   struct Plan;
   template <class Lock> bool reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept;
   void planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-               Demand* demand, const std::shared_ptr<FileState>& handle, RequestControl* caller);
+               Demand* demand, bool metadata, const std::shared_ptr<FileState>& handle, RequestControl* caller);
   void pump(FileImpl& file) noexcept;
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
   void failFetch(FileImpl& file, Fetch* fetch, bool inFlight, const std::exception_ptr& error) noexcept;
