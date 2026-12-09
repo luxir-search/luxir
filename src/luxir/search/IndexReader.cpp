@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "IndexReader.h"
+#include "luxir/index/SegmentOverlayRegistry.h"
+#include "luxir/reader/TermMembership.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/index/CommitSnapshot.h"
 #include "luxir/index/LiveDocsWriter.h"
@@ -107,6 +109,37 @@ std::shared_ptr<AuxReader> SegmentOverlay::get() {
       return nullptr;
     }
   });
+}
+
+bool SegmentOverlay::provesTerms() const noexcept {
+  return row->plugin != nullptr && row->plugin->termMembership;
+}
+
+bool Segment::membershipProvesAbsent(std::string_view field, std::string_view term, FailedOverlays& failed,
+                                     std::string* why) const noexcept {
+  try {
+    for (const auto& overlay : sharedOverlays) {
+      if (!overlay->provesTerms() || failed.contains(overlay.get())) continue;
+      std::shared_ptr<AuxReader> reader;
+      try {
+        reader = overlay->get();  // null: advisory overlay with invalid bytes
+      } catch (const std::bad_alloc&) {
+        throw;
+      } catch (const std::exception& e) {
+        LOG_DEBUG("Overlay '{}' proves nothing for this request: {}", overlay->name(), e.what());
+        failed.insert(overlay.get());
+      } catch (...) {
+        failed.insert(overlay.get());
+      }
+      const auto* membership = reader ? reader->termMembership() : nullptr;
+      if (membership == nullptr || !membership->provesAbsent(field, term)) continue;
+      if (why != nullptr) why->assign(membership->label());
+      return true;
+    }
+  } catch (const std::bad_alloc&) {
+    // Out of memory proves nothing, and is not remembered.
+  }
+  return false;
 }
 
 LiveDocs::LiveDocs(std::shared_ptr<InputFile> file, uint64_t bitmapOffset, int32_t maxDoc, int32_t numLive)

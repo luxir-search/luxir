@@ -715,8 +715,10 @@ public:
   // Whether this query can match any document in the segment. EMPTY proves
   // absence over live and deleted rows alike. UNKNOWN is always legal;
   // NONEMPTY gives no proof of absence. Proofs read the physical fields'
-  // catalog records. An EMPTY node supplies its reason with view.prove()
-  // or forwards its child's proof. Queries without a rule return UNKNOWN.
+  // catalog records, and never a segment's data; a term membership overlay
+  // behind the view may read its own bytes. An EMPTY node supplies its reason
+  // with view.prove() or forwards its child's proof. Queries without a rule
+  // return UNKNOWN.
   //
   // Only absence is proven today. The opposite proof, that every row of the
   // segment matches (ALL_ROWS: exists on a field every row has, a range that
@@ -1811,6 +1813,13 @@ public:
     // The node and its bound streams live through execution in the request's read view.
     const CachedTermInfo* boundTerm(std::string_view field, std::string_view term) const {
       return termFacts.findTerm(field, term);
+    }
+
+    // Whether the catalogs or membership overlays prove `term` absent from
+    // every segment. False without a membership overlay. Reads no segment data.
+    bool termAbsentEverywhere(CachedFieldInfo& field, std::string_view term) {
+      assertTermPlanning();
+      return termFacts.termAbsentEverywhere(field, term);
     }
 
     // These binds may retain allocations for sibling weights. A caller must
