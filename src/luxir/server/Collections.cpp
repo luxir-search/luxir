@@ -50,8 +50,7 @@ std::string Collection::getUnavailableReason() const {
 
 std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const luxir::api::SchemaDef& def,
                                                  luxir::api::SchemaRequest_::Mode mode) {
-  if (!shard->iw) throw ReadOnlyError("collection has no writer");
-  return shard->iw->updateSchema([&](const Schema* current) {
+  return shard->requireIndexWriter()->updateSchema([&](const Schema* current) {
     bool replace = mode != api::SchemaRequest_::Mode::SET;
     std::pmr::monotonic_buffer_resource arena;
     api::SchemaDef replacement = def;
@@ -79,8 +78,7 @@ std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const luxir::api:
 }
 
 void Collection::setSchema(std::shared_ptr<Schema> newSchema) {
-  if (!shard->iw) throw ReadOnlyError("collection has no writer");
-  shard->iw->setSchema(std::move(newSchema));
+  shard->requireIndexWriter()->setSchema(std::move(newSchema));
 }
 
 void Collections::validateName(std::string_view name, std::string_view kind) {
@@ -214,15 +212,17 @@ void Collections::refreshShared() {
       current = map.get(name);
       auto selection = storage.find(name.name);
       auto shard = current ? current->getShard() : nullptr;
-      if (!selection || selection->state != "active" || (!config.read_only && selection->node != config.node.id)) {
+      // A read-only attach on a writer node follows the catalog selection like a read-only node.
+      bool viewer = config.read_only || (shard && !shard->iw && config.replication.source.empty());
+      if (!selection || selection->state != "active" || (!viewer && selection->node != config.node.id)) {
         if (shard) shard->getReaderManager().close();
         continue;
       }
       auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
       bool replace = !previous || previous->id.incarnation != selection->id
-          || (config.read_only && shard->getReaderManager().isClosed());
+          || (viewer && shard->getReaderManager().isClosed());
       if (replace && shard) shard->getReaderManager().close();
-      if (!config.read_only && replace) continue;
+      if (!viewer && replace) continue;
       if (current && current->isFailed() && !replace) continue;
       // The local transition lock serializes map changes, never authoritative remote writers.
       auto next = replace ? openCollection(name, Role::READ_ONLY, selection) : current;
@@ -230,9 +230,9 @@ void Collections::refreshShared() {
       auto selected = [&] {
         auto confirmed = storage.find(name.name);
         return confirmed && confirmed->state == "active" && confirmed->id == selection->id
-            && (config.read_only || confirmed->node == config.node.id) && map.get(name) == current;
+            && (viewer || confirmed->node == config.node.id) && map.get(name) == current;
       };
-      if (!registry.refreshShared(started, selected, !config.read_only)) {
+      if (!registry.refreshShared(started, selected, !viewer)) {
         registry.readers.observationFailed();
         continue;
       }
@@ -469,10 +469,12 @@ void Collections::observe(const CollectionId& name, Collection& collection) {
     auto started = now();
     auto& registry = collection.getShard()->getSnapshots();
     auto snapshot = registry.snapshot();
+    // As in refreshShared: a read-only attach on a writer node is not bound to the assignment.
+    bool viewer = config.read_only || (!collection.getShard()->iw && config.replication.source.empty());
     auto selected = [&] {
       auto entry = catalog(name.tenant).find(name.name);
       return entry && entry->state == "active" && entry->id == snapshot->id.incarnation
-          && (config.read_only || entry->node == config.node.id);
+          && (viewer || entry->node == config.node.id);
     };
     if (!registry.refreshShared(started, selected, collection.getShard()->getIndexWriter() != nullptr)) {
       registry.readers.observationFailed();
@@ -849,11 +851,14 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   auto snapshot = shard->snapshots->snapshot();
   if (!snapshot || snapshot->id.incarnation != entry->id) throw CollectionUnavailableError("loaded incarnation is no longer selected");
   std::exception_ptr commitFailure;
-  if (auto failure = shard->iw->getFailureReason()) {
-    LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
-  } else {
-    try { shard->iw->commit(); }
-    catch (...) { commitFailure = std::current_exception(); }
+  // A demoted writer committed and closed already.
+  if (!shard->readOnly.load(std::memory_order_acquire)) {
+    if (auto failure = shard->iw->getFailureReason()) {
+      LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
+    } else {
+      try { shard->iw->commit(); }
+      catch (...) { commitFailure = std::current_exception(); }
+    }
   }
   try { shard->iw->close(); }
   catch (...) { if (!commitFailure) commitFailure = std::current_exception(); }
@@ -878,8 +883,63 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   if (commitFailure) std::rethrow_exception(commitFailure);
 }
 
-std::shared_ptr<Collection> Collections::attach(const CollectionId& key, bool force) {
-  if (config.read_only || !config.replication.source.empty()) throw ReadOnlyError("cannot attach collections on a read-only node or follower");
+void Collections::close(const CollectionId& key) {
+  if (!config.replication.source.empty()) throw ReadOnlyError("cannot close collections on a follower");
+  validate(key);
+  Transition transition(*this, key);
+  auto collection = map.get(key);
+  auto shard = collection ? collection->getShard() : nullptr;
+  if (!shard) throw CollectionNotFoundError("collection '" + key.label() + "' is not loaded here");
+  {
+    std::lock_guard lock(slotsMutex);
+    if (!slots[key].leased.empty()) throw CollectionUnavailableError("collection '" + key.label() + "' has a staged replacement");
+  }
+  std::exception_ptr commitFailure;
+  // A demoted writer committed and closed already. Otherwise refuse new
+  // updates before the final commit, as demote does, so nothing is
+  // admitted between the commit and the close and then dropped. A writer
+  // that has already failed cannot publish: its unpublished updates are
+  // dropped, as on any writer failure, and close succeeds.
+  if (shard->iw && !shard->readOnly.exchange(true, std::memory_order_acq_rel)) {
+    if (!shard->iw->getFailureReason()) {
+      try { shard->iw->commit(); }
+      catch (...) { commitFailure = std::current_exception(); }
+    }
+    try { shard->iw->close(); }
+    catch (...) { if (!commitFailure) commitFailure = std::current_exception(); }
+  }
+  unload(transition, collection, "collection '" + key.label() + "' was closed on this node");
+  LOG_INFO("Closed collection: {}", key.label());
+  if (commitFailure) std::rethrow_exception(commitFailure);
+}
+
+void Collections::demote(const CollectionId& key) {
+  validate(key);
+  Transition transition(*this, key);
+  auto collection = map.get(key);
+  if (!collection) throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
+  auto shard = collection->getShard();
+  if (!shard || !shard->iw || shard->readOnly.load(std::memory_order_acquire)) return;
+  // Refuse new updates first, then make what was accepted durable, then
+  // let the writer go. The registry and its readers stay: searches go on.
+  shard->readOnly.store(true, std::memory_order_release);
+  // An update admitted before the flag was set may still land between the
+  // commit and the close; the close fails or drops it, never a later commit.
+  try { shard->iw->commit(); }
+  catch (...) {
+    shard->readOnly.store(false, std::memory_order_release);
+    throw;
+  }
+  // Once the close has begun the writer is unusable, so the flag stays set.
+  shard->iw->close();
+  LOG_INFO("Demoted collection to read-only: {}", key.label());
+}
+
+std::shared_ptr<Collection> Collections::attach(const CollectionId& key, Role role, bool force) {
+  if (role == Role::FOLLOWER) throw std::invalid_argument("attach opens a writer or a read-only collection");
+  if (!config.replication.source.empty() || (config.read_only && role == Role::WRITER)) {
+    throw ReadOnlyError("cannot attach collections on a read-only node or follower");
+  }
   validate(key);
   Transition transition(*this, key);
   auto& storage = catalog(key.tenant);
@@ -887,12 +947,13 @@ std::shared_ptr<Collection> Collections::attach(const CollectionId& key, bool fo
   if (!entry || entry->state != "active") throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
   auto expected = map.get(key);
   if (expected && expected->getShard()) throw CollectionExistsError("collection '" + key.label() + "' is already loaded");
-  if (entry->node != config.node.id) {
+  if (role == Role::WRITER && entry->node != config.node.id) {
     if (!force) throw CollectionServedByError(entry->node);
     if (!storage.assign(entry->id, entry->node, config.node.id)) throw CollectionUnavailableError("collection assignment changed before attach");
   }
-  Opened row{key, nullptr, entry->id, {}};
-  openOne(row, Role::WRITER, expected);
+  // A read-only view follows the catalog selection; owned() would refuse another node's incarnation.
+  Opened row{key, nullptr, role == Role::WRITER ? std::optional(entry->id) : std::nullopt, {}};
+  openOne(row, role, expected);
   return row.collection;
 }
 

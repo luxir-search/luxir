@@ -262,3 +262,18 @@ TEST_F(SnapshotFreshnessTest, PolicyOrderingAndLocalOptOut) {
   timeMs += 100'000;
   EXPECT_NO_THROW(manager().getReader());
 }
+
+TEST_F(SnapshotFreshnessTest, ReadOnlyAttachOnAWriterNodeFollowsTheSharedSelection) {
+  auto cfg = config(false);
+  cfg.node.id = "other";
+  LuxirNode other(cfg, LuxirNode::Mode::PULL, clock());
+  auto view = other.attachCollection(CollectionId::of("main"), Collections::Role::READ_ONLY);
+  EXPECT_TRUE(view->getReaderManager().freshnessStats().admissible);
+  CollectionHelper h(*writer, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
+  timeMs += 1500;
+  other.collections().refreshSharedStorage(other.getControlExecutor()).get();
+  EXPECT_FALSE(view->getReaderManager().isClosed()); // not closed for lacking the assignment
+  EXPECT_TRUE(view->getReaderManager().freshnessStats().admissible);
+  EXPECT_EQ(2, view->getReaderManager().getReader()->liveDocs());
+}
