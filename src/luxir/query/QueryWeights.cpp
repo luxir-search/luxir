@@ -100,6 +100,7 @@ Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
       context.planningContext().memoryTracker, field, "multi-term selection");
   std::pmr::set<std::pmr::string> variants(&variantMemory);
   if (auto* fieldInfo = context.getCachedFieldInfo(field)) {
+    context.bindDictionaries(*fieldInfo);
     for (auto& segment : context.topReader.segments()) {
       const auto* segInfo = fieldInfo->segInfos.at(segment);
       if (segInfo == nullptr) continue;
@@ -214,6 +215,7 @@ Query::Weight* ForcePrepareQuery::createWeight(Context& context, int32_t flags,
 Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {
   CachedFieldInfo* cachedFieldInfo = context.getCachedFieldInfo(getField());
   if (cachedFieldInfo == nullptr) return context.pool.make<MatchNoDocsQuery>();
+  context.bindDictionaries(*cachedFieldInfo);
 
   MemPool scratch;
   auto candidates = collectCandidates(context, scratch, *cachedFieldInfo);

@@ -376,7 +376,8 @@ TEST_F(ReadDeclarationTest, MissingSiblingDemandIsCaughtAfterExemptRewrite) {
     EXPECT_TRUE(std::string_view(error.what()).ends_with("term alpha")) << error.what();
   }
   EXPECT_GT(reads.countsFor(QueryKind::FUZZY).lookupsExempt, 0u);
-  EXPECT_GT(reads.countsFor(QueryKind::PREFIX).lookupsExempt, 0u);
+  // A prefix declares the dictionary it scans, so its lookups are checked.
+  EXPECT_GT(reads.countsFor(QueryKind::PREFIX).lookupsChecked, 0u);
 }
 
 TEST_F(ReadDeclarationTest, DirectWeightBuildRequiresRootScope) {

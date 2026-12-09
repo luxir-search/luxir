@@ -35,6 +35,8 @@ thread_local const TermReadResolver::Observer* waveObserver = nullptr;
 constexpr size_t NO_SLOT = SIZE_MAX;
 constexpr size_t FAILED_SLOT = NO_SLOT - 1;
 constexpr uint8_t NORMS_VALUES = 1, NORMS_BITMAP = 2, NORMS_READY = NORMS_VALUES | NORMS_BITMAP;
+constexpr uint8_t DICTIONARY_OFFSETS = 1, DICTIONARY_TRIE = 2, DICTIONARY_BLOCKS = 4,
+    DICTIONARY_READY = DICTIONARY_OFFSETS | DICTIONARY_TRIE | DICTIONARY_BLOCKS;
 
 using Status = CachedTermInfo::SegmentFacts::Status;
 using Navigation = std::array<ReadView, 2>;
@@ -55,6 +57,7 @@ struct Seed {
   std::span<Target> terms;
   SegmentSet norms;
   std::span<uint8_t> guardedNorms = {}; // Released field-only norms per segment.
+  SegmentSet dictionary = SegmentSet::empty(); // Segments whose whole dictionary is held.
 };
 
 struct FieldSegment {
@@ -118,9 +121,10 @@ struct BlockJob {
 
 struct Install {
   FieldSegment field;
-  const Target* target; // Null for norms.
-  uint8_t product;
+  const Target* target; // Null for norms and dictionaries.
+  uint8_t product; // A stream product, or a norms or dictionary component.
   size_t slot;
+  bool dictionary = false;
 };
 
 struct RangeKey {
@@ -225,6 +229,7 @@ private:
   void fail(std::exception_ptr error, FailureOrigin origin = FailureOrigin::PROBE);
   void queueStream(const Lookup& lookup, uint8_t product, size_t slot);
   void queueNorm(const FieldSegment& field, uint8_t& ready, uint8_t component, size_t slot);
+  void queueDictionary(const FieldSegment& field, uint8_t component, size_t slot);
 
 public:
   Probe(ReadScope& scope, DriverSlot& driver, TermFactsCache* cache = nullptr)
@@ -281,6 +286,46 @@ public:
     auto& ready = seed.field->cold->normsReady;
     if (ready.empty()) ready = seed.cache->pool.make_span_zeroed<uint8_t>(seed.cache->numSegments());
     return ready;
+  }
+
+  static std::span<uint8_t> dictionaryBits(const Seed& seed) {
+    auto& ready = seed.field->cold->dictionaryReady;
+    if (ready.empty()) ready = seed.cache->pool.make_span_zeroed<uint8_t>(seed.cache->numSegments());
+    return ready;
+  }
+
+  // The routing data and the term blocks a scan reads, retained in the scope.
+  // A block an exact lookup asked for in the same wave is retained with them.
+  void dictionary(const FieldSegment& field, uint8_t& ready) {
+    auto* terms = field.info ? field.info->terms() : nullptr;
+    if (!terms) {
+      ready = DICTIONARY_READY;
+      return;
+    }
+    auto offsets = field.info->termBlockOffsets();
+    const std::array<std::tuple<field_parts::Slice, PartKind, uint8_t>, 3> parts{{
+        {offsets, PartKind::TERM_OFFSETS, DICTIONARY_OFFSETS},
+        {field_parts::termTrie(offsets, terms->trieBytes), PartKind::TERM_TRIE, DICTIONARY_TRIE},
+        {terms->dictionaryBlocks(), PartKind::TERM_BLOCKS, DICTIONARY_BLOCKS}}};
+    for (const auto& [part, kind, component] : parts) {
+      if (ready & component) continue;
+      if (!part.bytes) {
+        ready |= component;
+        continue;
+      }
+      ReadView view;
+      size_t slot = acquire(field.reader->core().part(part, kind).whole(), view);
+      if (slot == NO_SLOT) ready |= component;
+      else if (slot != FAILED_SLOT) queueDictionary(field, component, slot);
+    }
+  }
+
+  void dictionaries(const Seed& seed) {
+    auto bits = dictionaryBits(seed);
+    for (size_t i = 0; i < bits.size(); ++i) {
+      if (bits[i] == DICTIONARY_READY || !seed.dictionary.test(i)) continue;
+      if (auto field = fieldSegment(seed, i)) dictionary(*field, bits[i]);
+    }
   }
 
   static void publishStream(CachedTermInfo& term, size_t segment,
@@ -516,6 +561,10 @@ class TermReadResolver::Driver {
   }
 
   static void install(const Install& product, ReadView view) {
+    if (product.dictionary) {
+      Probe::dictionaryBits(*product.field.seed)[product.field.segment] |= product.product;
+      return;
+    }
     if (!product.target) {
       Probe::normBits(*product.field.seed)[product.field.segment] |= product.product;
       return;
@@ -799,10 +848,13 @@ class TermReadResolver::Driver {
       }
       auto normBits = seed.field->cold->normsReady;
       auto hasNorms = [&](size_t i) { return !normBits.empty() && normBits[i] == NORMS_READY; };
+      auto dictionaryBits = seed.field->cold->dictionaryReady;
+      auto hasDictionary = [&](size_t i) { return !dictionaryBits.empty() && dictionaryBits[i] == DICTIONARY_READY; };
       if (seed.field->cold->requested && !seed.field->cold->requestedReady) {
         bool ready = true;
         for (size_t i = 0; i < seed.cache->numSegments() && ready; ++i) {
-          ready = !fieldState.requested->norms.test(i) || hasNorms(i);
+          ready = (!fieldState.requested->norms.test(i) || hasNorms(i))
+              && (!fieldState.requested->dictionary.test(i) || hasDictionary(i));
         }
         seed.field->cold->requestedReady = ready;
       }
@@ -1000,9 +1052,18 @@ public:
     // Term demands already join start() with their unioned masks. Field-only
     // norms normally wait for routing, so queue the blocking subset now.
     Seed initialNorms = {};
-    if (initiating && !initiating->term) {
+    if (initiating && !initiating->term && (initiating->products & FIELD_NORMS)) {
       initialNorms = {&initiating->cache, &initiating->field, {}, initiating->segments};
       probe.norms(initialNorms);
+    }
+    // Dictionaries join the first wave, with the routing data of exact terms.
+    Seed initialDictionaries = {};
+    if (initiating && !initiating->term && (initiating->products & TERM_DICTIONARY)) {
+      initialDictionaries = {&initiating->cache, &initiating->field, {}, SegmentSet::empty(), {}, initiating->segments};
+      probe.dictionaries(initialDictionaries);
+    }
+    for (const auto& seed : seeds) {
+      if (!seed.dictionary.none()) probe.dictionaries(seed);
     }
     unconditionalNorms();
     finish();
@@ -1062,10 +1123,12 @@ public:
             group.push_back({term, &info, *info.cold->requested});
           }
         }
-        auto norms = state->requested && !state->requestedReady ? state->requested->norms : SegmentSet::empty();
-        if (group.empty() && norms.none() && !guardedFields.contains(&field)) continue;
+        bool pending = state->requested && !state->requestedReady;
+        auto norms = pending ? state->requested->norms : SegmentSet::empty();
+        auto dictionary = pending && !disableDictionariesForTests ? state->requested->dictionary : SegmentSet::empty();
+        if (group.empty() && norms.none() && dictionary.none() && !guardedFields.contains(&field)) continue;
         std::ranges::sort(group, {}, &Target::key);
-        input.push_back({cache, &field, group, norms});
+        input.push_back({cache, &field, group, norms, {}, dictionary});
       }
     }
     std::pmr::vector<Guard> activeGuards(memory());
@@ -1158,6 +1221,12 @@ void TermReadResolver::Probe::queueStream(const Lookup& lookup, uint8_t product,
   driver->misses->pending().installs.push_back({lookup.field, lookup.target, product, slot});
 }
 
+void TermReadResolver::Probe::queueDictionary(const FieldSegment& field, uint8_t component, size_t slot) {
+  auto& wave = driver->misses->pending();
+  wave.frontier[slot].transient = false;
+  wave.installs.push_back({field, nullptr, component, slot, true});
+}
+
 void TermReadResolver::Probe::queueNorm(
     const FieldSegment& field, uint8_t& ready, uint8_t component, size_t slot) {
   auto& wave = driver->misses->pending();
@@ -1240,6 +1309,15 @@ TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFa
       if (probe.needsLookup(lookup)) probe.exact(lookup);
     }
   }
+  return driver ? driver->finish(cache.batch) : BindResult::Done;
+}
+
+TermReadResolver::BindResult TermReadResolver::bindDictionaries(ReadScope& scope, TermFactsCache& cache,
+                                                              CachedFieldInfo& field, SegmentSet segments) {
+  Seed seed{&cache, &field, {}, SegmentSet::empty(), {}, segments};
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver, &cache);
+  probe.dictionaries(seed);
   return driver ? driver->finish(cache.batch) : BindResult::Done;
 }
 

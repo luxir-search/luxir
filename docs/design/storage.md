@@ -164,6 +164,15 @@ including during exception unwinding. Advisory fills belong to the cache,
 never pin into the scope, and can finish after the round is gone. Advisory I/O
 failure does not fail required work. Direct advisory ranges use mmap advice.
 
+A search over cached images reads its exact terms in waves. When the first
+weight misses, the request projects the reads its remaining queries declare
+and resolves them together: routing data, then term blocks, then postings and
+norms. Prefix, term range, wildcard, regexp and fuzzy queries scan their
+dictionaries, so they declare each segment's routing data and term blocks
+whole. Those join the first wave and stay pinned for the request, and the
+scans then read nothing more from the dictionaries. The terms a scan finds,
+and their docs streams, are read on demand. A scan never reads positions.
+
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
 Each core pins only its validated catalog into a dedicated persistent scope;

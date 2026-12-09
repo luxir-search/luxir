@@ -26,8 +26,9 @@ struct TermReadBatch {
   struct Demand {
     TermFactsCache& cache;
     CachedFieldInfo& field;
-    CachedTermInfo* term; // Null for independently requested field norms.
+    CachedTermInfo* term; // Null for a field-wide demand.
     SegmentSet segments;
+    uint8_t products = 0; // A field-wide demand's FIELD_NORMS or TERM_DICTIONARY.
   };
 
   void* owner = nullptr;
@@ -47,6 +48,8 @@ class TermReadResolver {
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
   static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, RootTermReads& root);
   static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
+  static BindResult bindDictionaries(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
+                                     SegmentSet segments);
 
 public:
   struct Checkpoint {
@@ -85,6 +88,8 @@ public:
 
   using Observer = std::function_ref<void(const WaveEvent&)>;
   static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
+  // Leaves scanned dictionaries to the scans' on-demand reads, for comparisons.
+  static inline bool disableDictionariesForTests = false;
 
   // Scope protects the views of all consumers, including certified cache hits.
   // Pass each cache once. Distinct caches may refer to the same dictionary.

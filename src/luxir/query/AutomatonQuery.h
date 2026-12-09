@@ -105,6 +105,7 @@ public:
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
+  bool scansDictionary() const override { return true; }
 
   const DfaScanPlan& getScanPlan() const { return scanPlan; }
 

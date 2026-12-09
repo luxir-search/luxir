@@ -583,8 +583,15 @@ public:
     return capturePostings<true>();
   }
 
+  // For docs-only consumers: the run's positions stream is neither read nor
+  // bound, so the state supports only a DOCS-tier enum.
+  PostingsState docsState() {
+    assert(termsIS.ptr() != nullptr);
+    return capturePostings<true, false>();
+  }
+
 protected:
-  template<bool BindWhole>
+  template<bool BindWhole, bool BindPositions = true>
   [[gnu::always_inline]] PostingsState capturePostings() {
     assert(ordInBlock >= 0);
     decodePostings();
@@ -635,7 +642,7 @@ protected:
       state.docIS.seek(state.docsStart);
     }
     if (state.hasPositions && !inlinePosition) {
-      if constexpr (BindWhole) {
+      if constexpr (BindWhole && BindPositions) {
         if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, PartKind::POSITIONS, runPositionsHeld);
         state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
         state.posIS = runPositions;

@@ -61,6 +61,7 @@ public:
   }
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
+  bool scansDictionary() const override { return true; }
 };
 
 } // namespace luxir
