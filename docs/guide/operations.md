@@ -319,6 +319,16 @@ session cache policy for a later re-attach. If the old owner is dead, use
 `target.attachCollection(id, true)` to take over its assignment and fence its
 writer. Without force, attach requires the assignment to name this node.
 These are writer-node engine hooks; read-only nodes and followers refuse them.
+`demoteCollection(id)` instead stops only the writer: it commits, closes, and keeps
+serving reads. `closeCollection(id)` commits, closes and unloads the collection
+on this node and keeps its assignment. A writer that had already failed (its
+collection answers "unavailable") skips that commit: close drops its
+unpublished updates and succeeds, leaving no placeholder behind.
+`attachCollection(id, Collections::Role::READ_ONLY)` serves a
+collection without a writer or an assignment and is allowed on read-only nodes.
+Such a view serves the snapshot it opened until a publisher advances it. On
+shared storage the shared-store refresh does that, as on a read-only node;
+otherwise the engine does not fetch newer commits for it.
 
 ## Collection lifecycle
 
