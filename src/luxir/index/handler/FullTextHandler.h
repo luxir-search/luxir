@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <limits>
+
 #include "luxir/util/ApiError.h"
 
+#include "luxir/analysis/PositionCheckpoints.h"
 #include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/index/DocStream.h"
 #include "luxir/index/Inverter.h"
@@ -28,6 +31,13 @@ class FullTextHandlerT : public Inverter::IndexHandler {
   Stream normBytes;
   DocStream docs;
   int32_t docsWithField = 0;
+  // Position checkpoints of the current document, when the field's value is
+  // stored (see PositionCheckpoints.h).
+  bool recordingCheckpoints = false;
+  int32_t checkpointDoc = -1;
+  std::vector<PositionCheckpoint> checkpoints;
+  std::string checkpointBytes;
+  std::string checkpointName;
   bool hasNorms;
 public:
   FullTextHandlerT(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
@@ -47,6 +57,17 @@ public:
   ~FullTextHandlerT() override = default;
 
   static constexpr int POSITION_INCREMENT_GAP = TextFieldType::POSITION_INCREMENT_GAP;
+
+  void recordCheckpoints() override {
+    recordingCheckpoints = true;
+    checkpointName = PositionCheckpoints::storedName(std::string_view(fieldName));
+  }
+
+  void storeCheckpoints(Inverter& inverter, StoredFieldsWriter& writer) override {
+    if (checkpointDoc != inverter.getDoc() || checkpoints.empty()) return;
+    PositionCheckpoints::encode(checkpoints, checkpointBytes);
+    writer.addValue(checkpointDoc, checkpointName, checkpointBytes);
+  }
 
   void index(Inverter& inverter, const IndexVal& val) override {
     // expected kinds first, coercions last
@@ -104,7 +125,11 @@ public:
 
     int docid = inverter.getDoc();
     int numTokens = 0;
-    TextTokenWalk walk;
+    if (recordingCheckpoints) {
+      checkpoints.clear();
+      checkpointDoc = docid;
+    }
+    TextTokenWalk walk(recordingCheckpoints ? &checkpoints : nullptr);
     try {
       for (std::string_view value : vals) {
         walk.value(*tokenChain, value, fieldType->longTerms, std::string_view(fieldName),
@@ -139,7 +164,8 @@ private:
 
     // termsHash values (posting streams) live in inverter.pool; only its heap table
     // is outside-pool. Account the table growth (usually a no-op: it rehashes rarely).
-    accountExtraRam(inverter, termsHash.memSize());
+    accountExtraRam(inverter, termsHash.memSize() + checkpointBytes.capacity()
+                    + checkpoints.capacity() * sizeof(PositionCheckpoint));
   }
 
 public:
