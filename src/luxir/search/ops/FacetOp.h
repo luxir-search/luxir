@@ -1021,6 +1021,38 @@ public:
     return {useVector, globalMin, useVector ? (uint64_t)globalMax - (uint64_t)globalMin + 1 : 0};
   }
 
+  // Fused column metrics: bare-column metrics join the count pass, read once
+  // per batch of documents for all of them (InlineColumnBatch), instead of a
+  // domain per returned bucket that each metric walks again. That pays when
+  // the returned buckets hold much of the domain: every bucket (no limit),
+  // a value range within a few pages of the limit, or a sort by a metric,
+  // which already folds that metric in the count pass. Refittable.
+  static constexpr int64_t FUSED_METRICS_MAX_PAGES = 4;
+
+  void init() override {
+    FieldFacetReq::init();
+    if (countDistinct != nullptr || subOps.empty()
+        || forcedFacetSubOpInline != FacetSubOpInlineMode::AUTO) {
+      return;
+    }
+    auto batched = [](const auto& subOp) {
+      return subOp.second->canInlineInBucket() && subOp.second->inlinesAsColumnBatch();
+    };
+    // An inline op that cannot take batches turns the walk per document.
+    if (!std::ranges::all_of(inlineSubOps, batched)) return;
+    int64_t width = useVector ? globalMax - globalMin + 1 : 0;
+    bool pays = limit < 0 || !inlineSubOps.empty()
+        || (useVector && width <= FUSED_METRICS_MAX_PAGES * limit);
+    if (!pays) return;
+    std::vector<std::string_view> moved;
+    for (auto& subOp : subOps) {
+      if (!batched(subOp)) continue;
+      inlineSubOps.push_back(subOp);
+      moved.push_back(subOp.first);
+    }
+    for (auto name : moved) subOps.erase(name);
+  }
+
   bool canEmitAsBucketChild() const override {
     return true;
   }
@@ -1105,7 +1137,9 @@ public:
           int64_t keyBase = thisOp().useVector ? thisOp().globalMin : 0;
           thisOp().withIntColumn(domain, segnum, data.missing_num,
               [&](IntColReader& column, int32_t maxDoc) {
-                if (!column.multiValued() || column.multiSet()) {
+                if (!column.multiValued() && data.counts.acceptsKeyedBatches()) {
+                  addKeyedValues(data, domain, column, maxDoc, keyBase);
+                } else if (!column.multiValued() || column.multiSet()) {
                   forEachIntColValue(domain, column, maxDoc, data.missing_num,
                       [&](int32_t docid, int64_t value) LUXIR_INLINE {
                         data.counts.add(value - keyBase, docid);
@@ -1144,6 +1178,29 @@ public:
 
     void countSegment(MergeableIntFacet& data, int32_t segnum, DocSet* domain,
                       ExecutionProfilePieceState* profile);
+
+    // The count pass as keyed batches: each batch of (value key, doc) goes to
+    // the inline calculators whole, which share one read per metric column.
+    LUXIR_NOINLINE void addKeyedValues(MergeableFieldFacetInline& data, DocSet* domain,
+                                       IntColReader& column, int32_t maxDoc, int64_t keyBase) {
+      static constexpr size_t BATCH = InlineColumnBatch::MAX_DOCS;
+      std::array<int64_t, BATCH> keys;
+      std::array<int32_t, BATCH> docs;
+      size_t count = 0;
+      forEachIntColValue(domain, column, maxDoc, data.missing_num,
+          [&](int32_t docid, int64_t value) LUXIR_INLINE {
+            keys[count] = value - keyBase;
+            docs[count++] = docid;
+            if (count == BATCH) {
+              data.counts.addKeyedBatch(keys, docs);
+              count = 0;
+            }
+          });
+      if (count != 0) {
+        data.counts.addKeyedBatch(std::span<const int64_t>(keys.data(), count),
+                                  std::span<const int32_t>(docs.data(), count));
+      }
+    }
 
     void facetResult(MergeableIntFacet& merged) {
       auto lookup = [&](int64_t selected) -> int64_t {
@@ -1595,12 +1652,30 @@ class FixedBucketFacetReq : public FacetReq {
   size_t numBuckets;
   std::span<const size_t> selectedBuckets;
 
+protected:
+  // Sub-ops folded in the count pass, into an entry per bucket (init()),
+  // instead of run over a domain per emitted bucket.
+  std::vector<std::pair<const std::string_view, SearchOp*>> inlineSubOps;
+
 public:
+  using InlineData = FieldFacetReq::MergeableFieldFacetInline;
   struct CountView { std::span<const int64_t> counts; int64_t missing_num; };
+
+  // Merges b's inline entries into a's, keeping the result in a.
+  static void mergeInlineData(std::unique_ptr<InlineData>& a, std::unique_ptr<InlineData>& b) {
+    if (a && b) {
+      InlineData* kept = InlineData::merge(a.get(), b.get());
+      if (kept != a.get()) std::swap(a, b);
+    } else if (b) {
+      std::swap(a, b);
+    }
+  }
+
   class MergeableFixedBuckets : public MergeableData {
   public:
     std::vector<int64_t> counts;
     int64_t missing_num = 0;
+    std::unique_ptr<InlineData> inlineData;
 
     static MergeableFixedBuckets* merge(
         MergeableFixedBuckets* a, MergeableFixedBuckets* b) {
@@ -1613,7 +1688,76 @@ public:
         }
       }
       a->missing_num += b->missing_num;
+      mergeInlineData(a->inlineData, b->inlineData);
       return a;
+    }
+  };
+
+  // Buffers a facet walk's (key, doc) pairs into keyed batches for an inline
+  // entry table, and feeds whole zones (all their docs in one bucket) as
+  // runs. Without keyed batches, each doc goes to the table on its own.
+  class InlineFeed {
+    static constexpr size_t BATCH = InlineColumnBatch::MAX_DOCS;
+    FacetEntryTable& table;
+    std::array<int64_t, BATCH> keys;
+    std::array<int32_t, BATCH> docs;
+    size_t count = 0;
+
+  public:
+    const bool keyed;
+    explicit InlineFeed(FacetEntryTable& table) : table(table), keyed(table.acceptsKeyedBatches()) {}
+
+    LUXIR_INLINE void add(int64_t key, int32_t doc) {
+      if (!keyed) {
+        table.add(key, doc);
+        return;
+      }
+      keys[count] = key;
+      docs[count++] = doc;
+      if (count == BATCH) flush();
+    }
+
+    void flush() {
+      if (count == 0) return;
+      table.addKeyedBatch(std::span<const int64_t>(keys.data(), count),
+                          std::span<const int32_t>(docs.data(), count));
+      count = 0;
+    }
+
+    // The in-domain docs of a WHOLE zone over a leafBounded() column, where
+    // value ranks are docs; keyed feeds only.
+    LUXIR_NOINLINE void run(int64_t key, const IntZoneRun& run) {
+      assert(keyed);
+      flush();
+      std::array<int32_t, BATCH> runDocs;
+      size_t n = 0;
+      auto emit = [&](int32_t doc) LUXIR_INLINE {
+        runDocs[n++] = doc;
+        if (n == BATCH) {
+          table.addRun(key, runDocs);
+          n = 0;
+        }
+      };
+      switch (run.kind) {
+        case IntZoneRun::Kind::ALL:
+          for (int64_t doc = run.begin; doc < run.end; doc++) emit((int32_t)doc);
+          break;
+        case IntZoneRun::Kind::BITS:
+          // run.words starts at the word of doc run.begin, a multiple of 64.
+          assert(run.begin % 64 == 0);
+          for (int64_t base = run.begin; base < run.end; base += 64) {
+            uint64_t word = run.words[(base - run.begin) / 64];
+            if (run.end - base < 64) word &= (1ULL << (run.end - base)) - 1;
+            for (; word != 0; word &= word - 1) {
+              emit((int32_t)(base + std::countr_zero(word)));
+            }
+          }
+          break;
+        case IntZoneRun::Kind::ARRAY:
+          for (int32_t doc : run.docs) emit(doc);
+          break;
+      }
+      if (n != 0) table.addRun(key, std::span<const int32_t>(runDocs.data(), n));
     }
   };
 
@@ -1634,6 +1778,13 @@ public:
             distinctBindingBytes({true, 0, (uint64_t)numBuckets}));
     if (!subOps.empty() || requiresWholeReaderDomain()) {
       bytes = saturatingAdd(bytes, FacetBucketBlockExecutor::inputDomainBytes(reader).wholeReader);
+    }
+    if (!inlineSubOps.empty()) {
+      size_t stride = sizeof(int64_t);
+      for (auto& [name, child] : inlineSubOps) {
+        stride = saturatingAdd(stride, child->inlineEntryBytes());
+      }
+      bytes = saturatingAdd(bytes, FacetEntryTable::residentBytes(stride, (int64_t)numBuckets));
     }
     return bytes;
   }
@@ -1713,6 +1864,8 @@ public:
     SegmentMergeDriver<Data> driver;
     DistinctFacetMode mode = DistinctFacetMode::AUTO;
     std::atomic<int32_t> gatheredDomainsSeen{0};
+    // The merged inline entries while the result is built.
+    InlineData* inlineResult = nullptr;
 
   protected:
     // Per-segment incoming domains, kept only while something later reads
@@ -1770,7 +1923,80 @@ public:
       fixedOp().checkEmittedBucketCount(emitted.size());
       auto* result = slotArm<luxir::api::FacetResult>(nullptr);
       storage.emit(fixedOp(), *result, merged, emitted, mr);
+      fillInlineResults(emitted);
       executeResultChildren(merged, emitted, pinned);
+    }
+
+    // The emitted buckets' inline sub-op values, from the merged entries; a
+    // bucket no document reached has no entry, and its metrics are null.
+    void fillInlineResults(std::span<const size_t> emitted) {
+      if (fixedOp().inlineSubOps.empty() || emitted.empty()) return;
+      std::unique_ptr<InlineData> empty;
+      InlineData* data = inlineResult;
+      if (data == nullptr) {
+        empty.reset(createInlineData());
+        data = empty.get();
+      }
+      boost::unordered_flat_map<int64_t, char*> entries;
+      entries.reserve(data->counts.size());
+      data->counts.forEachEntry([&](int64_t key, char* entry) { entries.emplace(key, entry); });
+      std::vector<char*> states;
+      std::vector<int64_t> counts;
+      states.reserve(emitted.size());
+      counts.reserve(emitted.size());
+      for (size_t bucket : emitted) {
+        // A growing layout keys entries by the bucket's lower fence, which
+        // stays put while the directory grows; a fixed one by bucket index.
+        int64_t key;
+        if constexpr (Storage::growing) key = storage.layout[bucket];
+        else key = (int64_t)bucket;
+        auto found = entries.find(key);
+        char* entry = found == entries.end() ? nullptr : found->second;
+        states.push_back(entry ? FacetEntryTable::metricState(entry) : nullptr);
+        counts.push_back(entry ? loadUnaligned<int64_t>(entry) : 0);
+      }
+      for (auto* calc : data->inlineCalcs) calc->fillResult(states, counts);
+    }
+
+    InlineData* createInlineData() {
+      auto data = std::make_unique<InlineData>();
+      auto& ops = fixedOp().inlineSubOps;
+      data->inlineCalcs.reserve(ops.size());
+      for (auto& [key, subop] : ops) {
+        data->inlineCalcs.push_back(subop->createInlineCalculator(this, -1, -1));
+      }
+      std::string detail = data->inlineCalcs.size() == 1
+          ? std::format("facet '{}' metric '{}'", fixedOp().facetName,
+                        data->inlineCalcs.front()->getOp().name)
+          : std::format("facet '{}' inline metrics", fixedOp().facetName);
+      // A growing layout's cells key by lower fence: sparse entries.
+      int64_t keySpace = Storage::growing ? 0 : (int64_t)fixedOp().bucketCount();
+      data->counts.configure(data->inlineCalcs, op.req.memoryTracker, keySpace,
+                             std::move(detail), inlineFacetEntryStatsForTests);
+      return data.release();
+    }
+
+    // Runs walk(inlineData, feed) with the inline calculators bound to the
+    // segment, then flushes the feed.
+    template <typename Walk>
+    void withInlineSegment(std::unique_ptr<InlineData>& slot, int32_t segnum,
+                           DocSet* domain, Walk&& walk) {
+      if (!slot) slot.reset(createInlineData());
+      InlineData& data = *slot;
+      int32_t maxDoc = fixedOp().reader.segments()[(size_t)segnum].maxDoc();
+      data.counts.initialize(domain ? domain->card() : maxDoc,
+          forcedInlineFacetEntryMode == InlineFacetEntryMode::FORCE_DENSE,
+          forcedInlineFacetEntryMode == InlineFacetEntryMode::FORCE_SPARSE);
+      auto poolGuard = MemPool::threadLocalPoolGuard();
+      auto& calcs = data.inlineCalcs;
+      size_t started = 0;
+      auto endSegments = scope_guard([&]() noexcept {
+        for (size_t i = 0; i < started; i++) calcs[i]->endSeg(segnum);
+      });
+      for (; started < calcs.size(); started++) calcs[started]->startSeg(segnum);
+      InlineFeed feed(data.counts);
+      walk(data, feed);
+      feed.flush();
     }
 
     // Post-selection sub-op execution sizes each bucket block from the child
@@ -1822,6 +2048,9 @@ public:
       : Calculator(op, parent, slot, numSlots, structural),
         driver(op.view->segments().size(),
                [this](std::unique_ptr<Data> merged) {
+                 if constexpr (requires { merged->inlineData; }) {
+                   inlineResult = merged->inlineData.get();
+                 }
                  if constexpr (Storage::growing) {
                    auto release = scope_guard([&]() noexcept { input.clear(); });
                    storage.finish(fixedOp(), *merged, [this](CountView counts) { facetResult(counts); });
@@ -1857,8 +2086,8 @@ public:
       routeTarget<luxir::api::ArrVal>(*ourVal, resp->mr,
           [&](luxir::api::Val& val) { target = &val; });
       auto& result = oneofMut<luxir::api::FacetResult>(*target);
-      return build::opsSlot(
-          result.ops, fixedOp().subOps.size(), sub.name, resp->mr);
+      return build::opsSlot(result.ops,
+          fixedOp().subOps.size() + fixedOp().inlineSubOps.size(), sub.name, resp->mr);
     }
 
     void calc(FanoutScope* tg, int32_t segnum,
@@ -2154,8 +2383,25 @@ public:
   }
 
   void checkEmittedBucketCount(size_t count) const override {
-    if (!subOps.empty() && count > 1024) throw RequestError(
+    if ((!subOps.empty() || !inlineSubOps.empty()) && count > 1024) throw RequestError(
         "facet '" + std::string(name) + "': range facets with sub-ops are limited to 1024 buckets");
+  }
+
+  // Fused column metrics: bare-column metrics join the count pass, read once
+  // per batch of documents for all of them (InlineColumnBatch), with a zone
+  // inside one bucket fed as one run, instead of a domain per emitted bucket
+  // that each metric walks again. Entries are indexed by bucket over fixed
+  // fences, and keyed by lower fence over bounds:data, whose directory grows.
+  void init() override {
+    FixedBucketFacetReq::init();
+    if (countDistinct != nullptr || forcedFacetSubOpInline != FacetSubOpInlineMode::AUTO) return;
+    std::vector<std::string_view> moved;
+    for (auto& subOp : subOps) {
+      if (!subOp.second->canInlineInBucket() || !subOp.second->inlinesAsColumnBatch()) continue;
+      inlineSubOps.push_back(subOp);
+      moved.push_back(subOp.first);
+    }
+    for (auto name : moved) subOps.erase(name);
   }
 
   std::vector<size_t> emittedBuckets(
@@ -2234,6 +2480,10 @@ public:
                   [&](int32_t doc) { missingBucket(group(doc)); });
             });
       } else {
+      if (!rangeOp().inlineSubOps.empty()) {
+        collectInline(data, segnum, domain);
+        return;
+      }
       int64_t start = rangeOp().fences.front();
       int64_t end = rangeOp().fences.back();
       auto& segment = rangeOp().reader.segments()[segnum];
@@ -2298,6 +2548,47 @@ public:
             counts[(size_t)bucket]++;
           });
       }
+    }
+
+    // Counts and inline metrics in one walk of the segment's values. Over a
+    // dense single-valued column, a zone inside one bucket counts without a
+    // decode and feeds its docs to the metrics as one run.
+    LUXIR_NOINLINE void collectInline(typename Base::Data& data, int32_t segnum, DocSet* domain) {
+      auto& range = rangeOp();
+      std::span<int64_t> counts(data.counts);
+      this->withInlineSegment(data.inlineData, segnum, domain,
+          [&](InlineData&, InlineFeed& feed) {
+            if (feed.keyed) {
+              struct Visitor {
+                static constexpr bool needsDocs() { return true; }
+                BucketLayout layout;
+                std::span<int64_t> counts;
+                InlineFeed& feed;
+                IntZoneVerdict zone(int64_t min, int64_t max) { return layout.zone(min, max); }
+                void run(const IntZoneRun& run) {
+                  counts[layout.lo] += run.count;
+                  feed.run((int64_t)layout.lo, run);
+                  skipCount(SkipStats::rangeFacetZoneRuns);
+                }
+                LUXIR_INLINE void value(int64_t doc, int64_t val) {
+                  if (!layout.inRange(val)) return;
+                  size_t bucket = layout.zoneBucketOf(val);
+                  counts[bucket]++;
+                  feed.add((int64_t)bucket, (int32_t)doc);
+                }
+              } visitor{range.fixedLayout(), counts, feed};
+              if (range.facetSegIntZones(domain, segnum, data.missing_num, visitor)) return;
+            }
+            range.facetSegIntBuckets(domain, segnum, data.missing_num,
+                [layout = range.fixedLayout()](int64_t value) mutable LUXIR_INLINE
+                    -> std::optional<int64_t> {
+                  if (!layout.inRange(value)) return std::nullopt;
+                  return (int64_t)layout.bucketOf(value);
+                }, [&](int32_t doc, int64_t bucket) LUXIR_INLINE {
+                  counts[(size_t)bucket]++;
+                  feed.add(bucket, doc);
+                });
+          });
     }
 
     void feedBucketDomains(size_t segnum,
