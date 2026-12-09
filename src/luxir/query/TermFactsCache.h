@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <span>
@@ -39,6 +40,9 @@ struct CachedTermInfo {
     bool hasAbsence = false; // At least one segment has an exact miss.
     bool requestedReady = false; // All dependencies of the declaration union are ready.
     ReadDemand* requested = nullptr; // Declaration union, distinct from each consumer's binding mask.
+    // Direct lookups, per segment once asked: 1 a membership overlay proves the
+    // term absent, 2 no proof. Empty until a segment with such an overlay is asked.
+    std::span<uint8_t> membershipAbsence = {};
   };
   Similarity::TermStats termStats = {};
   // Scored ordinary terms can reuse this view-wide, unit-boost scorer.
@@ -333,9 +337,34 @@ private:
   }
 
   // A term outside this segment's catalog bounds contributes zero frequency.
-  bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term);
+  // `node`, the term's cache entry, memoizes the answer when given.
+  bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node = nullptr);
+
+  // Whether a membership overlay of the segment proves `term` absent from the
+  // field. Reads only the overlay's own bytes, synchronously. `node`, the
+  // term's cache entry, memoizes the answer when given.
+  bool membershipAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node);
 
 public:
+  // Whether every segment's catalog or membership overlay proves `term` absent,
+  // so the term matches nothing and no segment need be opened for it.
+  bool termAbsentEverywhere(CachedFieldInfo& field, std::string_view term) {
+    CachedTermInfo* node = nullptr;
+    if (std::ranges::any_of(reader.segments(), &IndexReader::Segment::hasTermMembership)) {
+      // The answers are kept on the term's entry, which resolves later as usual.
+      auto iter = field.termInfos.find(term);
+      if (iter == field.termInfos.end()) {
+        iter = field.termInfos.try_emplace(ownKey(term)).first;
+        iter->second.unresolved = true;
+      }
+      node = &iter->second;
+    }
+    for (size_t i = 0; i < numSegments(); ++i) {
+      if (!termAbsent(field, i, term, node)) return false;
+    }
+    return true;
+  }
+
   // A shared staged bind can retain request-pool allocations for sibling weights.
   // Callers must not rewind the request pool across any staged bind.
   CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term,
@@ -353,7 +382,7 @@ public:
       // Keep the term node and dictionary cursors below the savepoint. Only
       // the temporary postings data is rewound when the term is absent.
       for (size_t i = 0; i < numSegs; i++) {
-        if (!termAbsent(cachedFieldInfo, i, term)) getTermsEnum(cachedFieldInfo, i);
+        if (!termAbsent(cachedFieldInfo, i, term, &result)) getTermsEnum(cachedFieldInfo, i);
       }
       auto savepoint = pool.getSavePoint();
       bool found = false;
@@ -362,7 +391,7 @@ public:
         // Statistics cover the whole view. Only a proof about this term's
         // absence can skip a segment, regardless of the root's other predicates.
         auto* termsEnum = cachedFieldInfo.termsEnums[i];
-        if (!termsEnum || termAbsent(cachedFieldInfo, i, term) || !termsEnum->seek(term)) {
+        if (!termsEnum || termAbsent(cachedFieldInfo, i, term, &result) || !termsEnum->seek(term)) {
           postingsStates[i] = nullptr;
           continue;
         }

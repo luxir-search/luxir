@@ -4,6 +4,7 @@
 #include "luxir/util/Signal.h"
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,7 @@
 #include "ExampleQuery.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/reader/ReaderErrors.h"
+#include "luxir/reader/TermMembership.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/store/InputFile.h"
 #include "luxir/store/ResourceReadScope.h"
@@ -376,6 +378,69 @@ std::shared_ptr<AuxReader> openFieldList(std::span<const std::shared_ptr<InputFi
 
 }  // namespace
 
+namespace {
+
+// Claims every term with its prefix is absent from the covered fields, true or
+// not: the tests use it to show what pruning does with a proof. The proof
+// reads the overlay's own file, which must hold the byte it was built with.
+class AbsentPrefixOverlay final : public SegmentOverlayKind {
+  std::string prefix;
+
+public:
+  explicit AbsentPrefixOverlay(std::string prefix) : prefix(std::move(prefix)) {}
+  std::optional<SegmentOverlayOutput> build(const SegmentOverlayBuild& request) const override {
+    auto file = request.dir.createFile(request.fileName(0));
+    OutputStream os;
+    os.setFile(&*file);
+    os.write("-", 1);
+    os.close();
+    request.dir.finishFile(*file);
+    SegmentOverlayOutput output;
+    output.files.push_back(file->descriptor());
+    output.meta.assign((const std::byte*)prefix.data(), (const std::byte*)prefix.data() + prefix.size());
+    return output;
+  }
+};
+
+class AbsentPrefixReader final : public AuxReader, public TermMembership {
+  std::string name;
+  std::string prefix;
+  std::shared_ptr<InputFile> file;
+  mutable std::mutex mutex;
+  mutable int verified = 0;  // 0 not yet read, 1 the file holds its byte, 2 it does not
+
+public:
+  AbsentPrefixReader(const api::AuxIndexInfo& info, std::shared_ptr<InputFile> file)
+      : AuxReader(info.gen, info.built_core_gen), name(info.name),
+        prefix((const char*)info.opaque_meta.data(), info.opaque_meta.size()), file(std::move(file)) {}
+  std::string_view getKind() const override { return "example_absent_prefix"; }
+  std::string_view getName() const override { return name; }
+  const TermMembership* termMembership() const noexcept override { return this; }
+  bool provesAbsent(std::string_view, std::string_view term) const noexcept override {
+    try {
+      std::lock_guard lock(mutex);
+      if (verified == 0) {
+        // The integrity check: a synchronous read of the overlay's own byte.
+        ResourceReadScope reads(ReadRole::PERSISTENT);
+        ReadView bytes = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::CONTROL).whole());
+        verified = bytes.size() == 1 && bytes[0] == '-' ? 1 : 2;
+      }
+      return verified == 1 && term.starts_with(prefix);
+    } catch (...) {
+      return false;
+    }
+  }
+  std::string_view label() const noexcept override { return "example absent prefix"; }
+};
+
+std::shared_ptr<AuxReader> openAbsentPrefix(std::span<const std::shared_ptr<InputFile>> files, const api::AuxIndexInfo& info) {
+  if (overlayOpenMode == 1) throw SegmentCorruptError("example_absent_prefix: invalid bytes");
+  if (overlayOpenMode == 2) throw std::runtime_error("example_absent_prefix: storage failure");
+  return std::make_shared<AbsentPrefixReader>(info, files.front());
+}
+
+}  // namespace
+
 // Test-only plugin that exercises the plugin framework: analysis components,
 // query types, search ops, HTTP routes, the node lifecycle, and storage
 // backends and layers.
@@ -495,6 +560,14 @@ public:
       },
       .open = openFieldList,
       .policy = OverlayPolicy::REQUIRED,
+    });
+
+    r.segmentOverlays.add("example_absent_prefix", {
+      .maker = [](const SegmentOverlayContext& ctx) -> std::unique_ptr<SegmentOverlayKind> {
+        return std::make_unique<AbsentPrefixOverlay>(std::string(ctx.params.requireString("prefix")));
+      },
+      .open = openAbsentPrefix,
+      .termMembership = true,
     });
 
     r.query.add("doc_ids", ::example::docIdsDef());
