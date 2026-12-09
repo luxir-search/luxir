@@ -742,18 +742,26 @@ public:
 
 namespace {
 
-MergeSegment mergeSegmentOf(const SegInfo& seg, const MergeSegmentSummary& summary) {
+MergeSegment mergeSegmentOf(const SegInfo& seg, const MergeSegmentSummary& summary, const MergeLimits& limits) {
   MergeSegment out;
   out.segId = seg.segId;
   out.maxDoc = seg.maxDoc;
   out.liveDocs = seg.liveDocs;
   out.rows = seg.mergeRows;
-  for (const auto& file : seg.baseFiles) out.bytes += file.size;
+  out.bytes = seg.mergeBytes();
   out.minVersion = seg.minVersion;
   out.maxVersion = seg.maxVersion;
   out.firstCommitTime = seg.firstCommitTime;
+  out.terminal = limits.terminal(out.liveBytes(), out.liveDocs);
   out.summary = &summary;
   return out;
+}
+
+bool hasVectorField(const Schema* schema) {
+  if (!schema) return false;
+  return std::ranges::any_of(schema->fieldTypeMap, [](const auto& entry) {
+    return entry.second && entry.second->type() == FieldType::VECTOR;
+  });
 }
 
 class PolicyMergeMessage : public MergeMessage {
@@ -778,21 +786,32 @@ void IndexWriter::setMergeFactor(int32_t factor) {
 
 MergePolicy& IndexWriter::_mergePolicyLocked() {
   auto snapshot = lastSnapshot.load();
-  std::shared_ptr<const MergePolicySpec> spec = snapshot && snapshot->schema ? snapshot->schema->mergePolicy : nullptr;
+  std::shared_ptr<const Schema> schema = snapshot ? snapshot->schema : nullptr;
   auto& active = activeMergePolicy;
-  if (!active.policy || active.spec != spec || active.nodeMergeFactor != mergeFactor) {
+  if (active.policy && active.schema == schema && active.nodeMergeFactor == mergeFactor) return *active.policy;
+  std::shared_ptr<const MergePolicySpec> spec = schema ? schema->mergePolicy : nullptr;
+  bool vectors = hasVectorField(schema.get());
+  active.schema = schema;
+  if (!active.policy || active.spec != spec || active.vectors != vectors || active.nodeMergeFactor != mergeFactor) {
+    MergeLimits limits = resolveMergeLimits(spec ? &spec->def : nullptr,
+                                            (dir.capabilities() & Directory::REMOTE) != 0, vectors);
     std::unique_ptr<MergePolicy> policy;
     try {
-      policy = MergePolicyRegistry::global().make(spec.get(), mergeFactor);
+      policy = MergePolicyRegistry::global().make(spec.get(), mergeFactor, limits);
     } catch (const std::exception& e) {
       // The schema was validated when it was set; a maker can still refuse
       // it later (a plugin changed between restarts). Keep merging.
       LOG_ERROR("Merge policy '{}' could not be built; using the default: {}", spec ? spec->def.name : "",
                 e.what());
-      policy = std::make_unique<LogMergePolicy>(mergeFactor);
+      policy = std::make_unique<LogMergePolicy>(mergeFactor, limits);
     }
+    // Admission depends on the limits: let proposals it could not use try
+    // again.
+    if (active.policy) std::erase_if(stalledMerges, [](const StalledMerge& stall) { return stall.proposal; });
     active.spec = std::move(spec);
+    active.vectors = vectors;
     active.nodeMergeFactor = mergeFactor;
+    active.limits = limits;
     active.policy = std::move(policy);
   }
   return *active.policy;
@@ -846,8 +865,12 @@ namespace {
 struct VectorVoteChanged {};
 }
 
-std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton) {
+std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton,
+                                                                    bool force) {
   std::vector<MergeSource> sources;
+  // Read before the lock can drop: a schema change while it is released
+  // restarts selection.
+  const MergeLimits limits = _mergeLimitsLocked();
   // Pick a side for each vector field before admission, so an early
   // minority segment cannot keep the majority from merging.
   struct EncodingVote {
@@ -980,10 +1003,26 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
   // Vector fields are summed by values (deleted ones included) against
   // MAX_SEGMENT_VECTORS, which multi-valued fields can reach before the
   // doc cap.
+  //
+  // A policy merge also respects the collection's MergeLimits, taking
+  // sources in order and stopping at the first that would carry the output
+  // past a cap (a later, smaller source would leapfrog it and interleave the
+  // segments' version ranges), and the merge working-set limit on its most
+  // expensive field. A client force merge is warned about instead. The first
+  // source always enters: rewriting it alone does not grow it.
+  int64_t workingSetLimit = maxMergeWorkingSetBytes > 0 ? maxMergeWorkingSetBytes
+      : indexRamBudget != nullptr ? indexRamBudget->totalBytes() : 0;
+  int64_t workingSet = 0;
+  uint64_t mergedBytes = 0;
   int64_t mergedDocs = 0;
   boost::unordered_flat_map<std::string, int64_t> ordTermSums;
   boost::unordered_flat_map<std::string, int64_t> vectorSums;
   boost::unordered_flat_map<std::string, int64_t> pathRows;
+  // Admitted sources' field infos per (row space path, field), to price each
+  // field's merge working set as candidates join. The records live in the
+  // candidates' cores.
+  boost::unordered_flat_map<std::string, std::vector<SegmentMerger::FieldCostSource>> sourceInfos;
+  const bool filesystemTemps = !dir.privateTemps.empty();
   sources.reserve(segs.size());
   for (size_t i = 0; i < segs.size(); ++i) {
     auto* seg = segs[i];
@@ -1001,12 +1040,25 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
                   seg->name());
       continue;
     }
+    uint64_t segBytes = seg->liveMergeBytes();
+    if (!force && !sources.empty() && !limits.fits(mergedBytes + segBytes, mergedDocs + seg->liveDocs)) {
+      INDEX_DEBUG("mergeSegmentsBody: stopping before segment {} because the merged segment would exceed the merge caps",
+                  seg->name());
+      break;
+    }
     const auto& postingsReaderCore = candidate.core;
     boost::unordered_flat_map<std::string, int64_t> additions;
     boost::unordered_flat_map<std::string, int64_t> vectorAdditions;
-    auto fieldsFit = [&](PostingsReader& reader) {
+    std::vector<std::pair<std::string, SegmentMerger::FieldCostSource>> candidateInfos;
+    auto fieldsFit = [&](PostingsReader& reader, std::string_view path, int32_t rows) {
       for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
         auto header = reader.fieldHeader(ordinal);
+        if (const auto* record = reader.fieldInfo(ordinal); !record->stored()) {
+          std::string key(path);
+          key += '\0';
+          key += std::string_view(header.name);
+          candidateInfos.emplace_back(std::move(key), SegmentMerger::FieldCostSource{record, record->numValues, rows});
+        }
         if (FieldType::storage(header.type) == FieldType::Storage::VECTOR) {
           std::string name(std::string_view(header.name));
           int64_t next = vectorAdditions[name] + header.numValues;
@@ -1029,7 +1081,7 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
       }
       return true;
     };
-    bool fits = fieldsFit(postingsReaderCore->rootReader());
+    bool fits = fieldsFit(postingsReaderCore->rootReader(), {}, seg->maxDoc);
     std::vector<std::pair<std::string, int64_t>> nextRows;
     for (size_t j = 1; fits && j < postingsReaderCore->spaces().size(); j++) {
       const auto& space = postingsReaderCore->spaces()[j];
@@ -1038,7 +1090,7 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
       // can be skipped.
       int64_t next = pathRows[std::string(space.path)] + space.maxDoc;
       fits = MergeCostModel::docsFit(0, next)
-          && fieldsFit(*postingsReaderCore->spaceReader(space.path));
+          && fieldsFit(*postingsReaderCore->spaceReader(space.path), space.path, space.maxDoc);
       nextRows.emplace_back(space.path, next);
     }
     if (!fits) {
@@ -1046,11 +1098,48 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
                   seg->name());
       continue;
     }
+    int64_t candidateWorkingSet = workingSet;
+    std::vector<SegmentMerger::FieldCostSource> fieldSources;
+    for (const auto& [key, info] : candidateInfos) {
+      std::string_view path(key.data(), key.find('\0'));
+      auto rows = std::ranges::find(nextRows, path, &std::pair<std::string, int64_t>::first);
+      int64_t spaceDocs = path.empty() ? mergedDocs + seg->liveDocs
+          : rows != nextRows.end() ? rows->second : pathRows[std::string(path)];
+      auto admittedInfos = sourceInfos.find(key);
+      fieldSources.clear();
+      if (admittedInfos != sourceInfos.end()) fieldSources = admittedInfos->second;
+      fieldSources.push_back(info);
+      SegmentMerger::FieldCostContext context;
+      context.mergedMaxDoc = spaceDocs;
+      context.rootSpace = path.empty();
+      context.rootMaxDoc = mergedDocs + seg->liveDocs;
+      context.filesystemTemps = filesystemTemps;
+      context.ordMapSpillMinBytes = ordMapSpillMinBytes;
+      context.idFilter = idFilterOptions;
+      candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCost(fieldSources, context));
+    }
+    if (!force && workingSetLimit > 0 && !sources.empty() && candidateWorkingSet > workingSetLimit) {
+      INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merge working set would reach {} bytes, over {}",
+                  seg->name(), candidateWorkingSet, workingSetLimit);
+      continue;
+    }
+    for (auto& [key, info] : candidateInfos) sourceInfos[key].push_back(info);
+    workingSet = candidateWorkingSet;
     for (const auto& [field, terms] : additions) ordTermSums[field] += terms;
     for (const auto& [field, vectors] : vectorAdditions) vectorSums[field] += vectors;
     for (const auto& [path, rows] : nextRows) pathRows[path] = rows;
+    mergedBytes += segBytes;
     mergedDocs += seg->liveDocs;
     sources.push_back({seg, candidate.core, seg->liveRecord()});
+  }
+  if (force && sources.size() > 1) {
+    if (!limits.fits(mergedBytes, mergedDocs)) {
+      LOG_WARN("Force merge builds a segment of {} live docs and about {} live bytes, over the collection's merge caps ({} docs, {} bytes; 0 is unlimited)",
+               mergedDocs, mergedBytes, limits.maxMergedSegmentDocs, limits.maxMergedSegmentBytes);
+    }
+    if (workingSetLimit > 0 && workingSet > workingSetLimit) {
+      LOG_WARN("Force merge has an estimated per-field working set of {} bytes, over {}", workingSet, workingSetLimit);
+    }
   }
   if (sources.size() < 2 && !singleton) sources.clear();
   std::ranges::sort(sources, {}, [](const MergeSource& source) { return source.seg->segId; });
@@ -1177,19 +1266,21 @@ std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMer
     live.push_back(seg.get());
   }
   std::ranges::sort(live, {}, &SegInfo::segId);
+  auto& policy = _mergePolicyLocked();
+  const MergeLimits& limits = activeMergePolicy.limits;
   std::vector<PolicySegmentSummary> summaries;
   summaries.reserve(live.size());
   std::vector<MergeSegment> segments;
   segments.reserve(live.size());
   for (SegInfo* seg : live) {
     summaries.emplace_back(*this, *seg);
-    segments.push_back(mergeSegmentOf(*seg, summaries.back()));
+    segments.push_back(mergeSegmentOf(*seg, summaries.back(), limits));
   }
 
   std::vector<MergeSpec> merges;
   try {
     Signal::emit("mergePolicyCall", this);
-    merges = _mergePolicyLocked().findMerges(segments);
+    merges = policy.findMerges(segments);
   } catch (const std::exception& e) {
     auto error = std::current_exception();
     skipped.retryAtCutoff |= classifyMergeFailure(error) == MergeFailureKind::RETRY;
@@ -1301,6 +1392,17 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
   skipped.scratchWake = DeadlineScheduler::Clock::time_point::max();
   auto ordinary = _selectOrdinaryMergeLocked(lock, retire, skipped);
   if (!ordinary || !ordinary->segments.empty()) return std::move(ordinary).value_or(PolicyMergeSelection{});
+  // No policy merge is due: rewrite segments the policy no longer merges if
+  // enough of them is deleted. Even one source: rewriting it drops its deletes.
+  if (auto reclaim = _selectReclaimMergeLocked(); !reclaim.empty()) {
+    auto admitted = _admitPolicyProposalLocked(lock, retire, reclaim, true, skipped);
+    if (!admitted.segments.empty()) {
+      admitted.sortPass = false;
+      admitted.reclaim = true;
+      return admitted;
+    }
+    if (!maySelect()) return {};
+  }
   while (_sortPassQuietLocked()) {
     const auto keys = getSchema()->indexSort;
     std::vector<std::pair<int32_t, uint64_t>> candidates;
@@ -1390,7 +1492,70 @@ void IndexWriter::postDeadlineWake(WriterWake reason, DeadlineScheduler::Slot& s
 
 int32_t IndexWriter::_mergeLevelLocked(SegInfo& seg) {
   PolicySegmentSummary summary(*this, seg);
-  return _mergePolicyLocked().level(mergeSegmentOf(seg, summary));
+  auto& policy = _mergePolicyLocked();
+  return policy.level(mergeSegmentOf(seg, summary, activeMergePolicy.limits));
+}
+
+std::vector<SegInfo*> IndexWriter::_selectReclaimMergeLocked() {
+  const MergeLimits& limits = _mergeLimitsLocked();
+  // A rewrite reads the whole segment: on a REMOTE directory that is a fetch
+  // of cold data.
+  // TODO: reclaim resident segments once the writer can tell which are.
+  if (limits.deletesPctAllowed >= 100 || (dir.capabilities() & Directory::REMOTE) != 0) return {};
+  std::vector<SegInfo*> live;
+  live.reserve(segInfos.size());
+  for (auto& [segId, seg] : segInfos) {
+    unused(segId);
+    if (seg->liveDocs > 0) live.push_back(seg.get());
+  }
+  std::ranges::sort(live, {}, &SegInfo::segId);
+  struct Candidate {
+    SegInfo* seg;
+    MergeSegment view;
+    bool eligible;
+  };
+  std::vector<PolicySegmentSummary> summaries;
+  summaries.reserve(live.size());
+  std::vector<Candidate> candidates;
+  candidates.reserve(live.size());
+  for (SegInfo* seg : live) {
+    summaries.emplace_back(*this, *seg);
+    MergeSegment view = mergeSegmentOf(*seg, summaries.back(), limits);
+    int64_t deleted = (int64_t)view.maxDoc - view.liveDocs;
+    // A segment that is not terminal drops its deletes in policy merges.
+    bool eligible = view.terminal && !seg->merging && !reclaimFailedSegIds.contains(seg->segId)
+        && deleted * 100 > (int64_t)limits.deletesPctAllowed * view.maxDoc;
+    candidates.push_back({seg, view, eligible});
+  }
+  auto deadBytes = [](const MergeSegment& view) { return view.bytes - view.liveBytes(); };
+  size_t best = candidates.size();
+  for (size_t i = 0; i < candidates.size(); i++) {
+    if (!candidates[i].eligible) continue;
+    if (best == candidates.size() || deadBytes(candidates[i].view) > deadBytes(candidates[best].view)) best = i;
+  }
+  if (best == candidates.size()) return {};
+  // Neighbors in segId order join while the output fits, so two half-dead
+  // terminal segments become one full one.
+  uint64_t bytes = candidates[best].view.liveBytes();
+  int64_t docs = candidates[best].view.liveDocs;
+  size_t lo = best, hi = best;
+  auto tryJoin = [&](size_t i) {
+    if (!candidates[i].eligible) return false;
+    uint64_t nextBytes = bytes + candidates[i].view.liveBytes();
+    int64_t nextDocs = docs + candidates[i].view.liveDocs;
+    if (!limits.fits(nextBytes, nextDocs)) return false;
+    bytes = nextBytes;
+    docs = nextDocs;
+    return true;
+  };
+  for (bool grew = true; grew;) {
+    grew = false;
+    if (lo > 0 && tryJoin(lo - 1)) { lo--; grew = true; }
+    if (hi + 1 < candidates.size() && tryJoin(hi + 1)) { hi++; grew = true; }
+  }
+  std::vector<SegInfo*> selected;
+  for (size_t i = lo; i <= hi; i++) selected.push_back(candidates[i].seg);
+  return selected;
 }
 
 void IndexWriter::_armMergeRetryLocked() {
@@ -1405,7 +1570,9 @@ void IndexWriter::_armMergeRetryLocked() {
 void IndexWriter::_requestMergeCheckLocked() {
   if (!mergeSegmentsNode || isClosed() || outstandingMerges > 0 || _forceMergePendingLocked()) return;
   try {
-    if (!ordinaryLayoutDue && !idleLayoutDue && (segInfos.empty() || (segInfos.size() == 1 && (sortPassIdleMs.load() < 0 || !getSchema()->indexSort)))) return;
+    // A lone segment can still need a sort pass or a delete reclaim.
+    if (!ordinaryLayoutDue && !idleLayoutDue && (segInfos.empty() || (segInfos.size() == 1 && (sortPassIdleMs.load() < 0 || !getSchema()->indexSort)
+                                                                      && _selectReclaimMergeLocked().empty()))) return;
     auto msg = std::make_unique<PolicyMergeMessage>();
     if (_submitMergeLocked(msg.get())) {
       msg.release();
@@ -3859,6 +4026,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
   bool clientOrigin = msg.forcedBy != nullptr;
   int32_t mergeLevel = -1;  // the policy level of a policy merge, for the mergeStart signal
   bool sortPass = false;  // a policy-idle rewrite of one segment into index sort order
+  bool reclaim = false;   // a delete-reclaim rewrite (_selectReclaimMergeLocked)
   bool outputPublished = false;
   bool swapCommitted = false;
   MergeFailureKind failureKind = MergeFailureKind::TERMINAL;
@@ -3917,12 +4085,13 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           if (clientOrigin) {
             assert(msg.maxSegments > 0);
             auto segs = selectForceMerge(lock, (size_t)msg.maxSegments, retire);
-            sources = _admitMergeLocked(lock, retire, segs, segs.size() == 1);
+            sources = _admitMergeLocked(lock, retire, segs, segs.size() == 1, true);
           } else {
             auto selection = selectPolicyMerge(lock, retire, skipped);
             sources = std::move(selection.segments);
             admittedSources = std::move(selection.sources);
             sortPass = selection.sortPass;
+            reclaim = selection.reclaim;
             if (!sources.empty()) mergeLevel = _mergeLevelLocked(*sources.front().seg);
           }
           break;
@@ -3936,6 +4105,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         }
       }
       mergeSchema = getSchema();
+      if (reclaim && !sources.empty()) reclaimMerges++;
       // Finish selection before marking any segment: the mark pins it through swap.
       for (const auto& source : sources) {
         INDEX_DEBUG("mergeSegmentsBody: will merge {}", *source.seg);
@@ -4334,6 +4504,12 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           if (!recheck) Signal::emit("scratchRetryParked", this);
         }
       } else {
+        // A reclaim that failed outright would fail the same way on its
+        // unchanged sources whatever their later deletes: never select them
+        // for a reclaim again.
+        if (reclaim && failureKind == MergeFailureKind::TERMINAL) {
+          for (const auto& source : admittedSources) reclaimFailedSegIds.insert(source.first);
+        }
         IndexSortPtr order = failureKind == MergeFailureKind::ORDER ? mergeSchema->indexSort : nullptr;
         auto current = getSchema()->indexSort;
         if (!order || (current && *current == *order))
@@ -4557,6 +4733,7 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
     out.updateVersion = updateNumber.load(std::memory_order_relaxed);
     out.schemaGen = schemaGen_;
     out.activeMerges = (uint64_t)outstandingMerges;
+    out.reclaimMerges = reclaimMerges;
     static_cast<DeletePassStats&>(out) = deletePassStats;
     out.completedUpdateVersion = completedUpdateVersion;
     out.minInverterDocVersion = minInverterDocVersion;
@@ -4615,6 +4792,7 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
       dst.liveDocs = seg->liveDocs;
       dst.mergeLevel = std::max(0, _mergeLevelLocked(*seg));
       dst.merging = seg->merging;
+      dst.terminal = _mergeLimitsLocked().terminal(seg->liveMergeBytes(), seg->liveDocs);
     }
   }
 

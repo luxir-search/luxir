@@ -985,7 +985,9 @@ private:
                                     [&](int32_t row) { return seg.isLive(row); });
   }
 
-  static void batchTypeAndFlags(std::span<const MergeFieldInfo> fields, FieldType::Type& type, int32_t& allFlags) {
+  // Over MergeFieldInfo or FieldCostSource: both name the record `record`.
+  template <class Fields>
+  static void batchTypeAndFlags(const Fields& fields, FieldType::Type& type, int32_t& allFlags) {
     type = FieldType::Type::NONE;
     allFlags = 0;
     bool allIndexed = true;
@@ -1180,6 +1182,56 @@ private:
     FieldType::Type type;
     int32_t allFlags;
     batchTypeAndFlags(fields, type, allFlags);
+    bool points = hasOneDimensionalPoints(type, allFlags);
+    std::vector<FieldCostSource> sources;
+    sources.reserve(fields.size());
+    for (const auto& field : fields) {
+      sources.push_back({field.record.get(),
+                         points ? (refine ? survivingPointBound(field) : pointValueBound(field)) : field.record->numValues,
+                         field.seg->postingsReader->maxDoc(), field.seg->arbitrary()});
+    }
+    FieldCostContext context;
+    context.mergedMaxDoc = space.maxDoc;
+    context.rootSpace = space.ordinal == SpaceOrdinal::ROOT;
+    context.rootMaxDoc = root.maxDoc;
+    context.reorder = reorder;
+    context.filesystemTemps = !postingsWriter.getDirectory().privateTemps.empty();
+    if (refine && !context.filesystemTemps && pricesTermDictionary(type, allFlags))
+      context.longestTerm = longestDictionaryTerm(fields);
+    context.ordMapSpillMinBytes = ordMapSpillMinBytes;
+    context.idFilter = postingsWriter.idFilterOptions;
+    return estimateFieldCost(sources, context);
+  }
+
+public:
+  // One source of a field's merge, as its cost estimate sees it.
+  struct FieldCostSource {
+    const DecodedFieldRecord* record;
+    int64_t pointValues;  // point values the merge may emit; numValues bounds them
+    int32_t maxDoc;       // the source's rows in this space
+    bool arbitrary = false;  // its rows land out of source order (an index sort)
+  };
+
+  // Merge-wide inputs to a field's cost.
+  struct FieldCostContext {
+    int64_t mergedMaxDoc = 0;  // the merged row space
+    bool rootSpace = false;
+    int64_t rootMaxDoc = 0;  // merged root rows: a reordered text field's norms
+    bool reorder = false;    // the merge writes rows in a planned order
+    bool filesystemTemps = false;
+    size_t longestTerm = PackedTerm::MAX_LEN;  // bounds the term dictionary trie
+    int64_t ordMapSpillMinBytes = MergeCostModel::ORD_MAP_SPILL_MIN_BYTES;
+    IdFilter::Options idFilter;
+  };
+
+  // RAM a non-stored field's merge holds at its peak, from its sources'
+  // field infos. estimateCost prices a merger's batches with it; merge
+  // selection prices candidates with it before a merger exists.
+  static int64_t estimateFieldCost(std::span<const FieldCostSource> fields, const FieldCostContext& context) {
+    assert(!fields.empty());
+    FieldType::Type type;
+    int32_t allFlags;
+    batchTypeAndFlags(fields, type, allFlags);
     auto storage = FieldType::storage(type);
 
     int64_t numValues = 0;
@@ -1192,27 +1244,25 @@ private:
       ordColumn = ordColumn && mergesOrdColumn(*field.record);
       replay = replay || replaysOrdColumn(*field.record);
       docsWithField += field.record->docsWithField;
-      auto values = field.record->numValues;
-      if (hasOneDimensionalPoints(type, allFlags))
-        values = refine ? survivingPointBound(field) : pointValueBound(field);
+      auto values = hasOneDimensionalPoints(type, allFlags) ? field.pointValues : field.record->numValues;
       numValues += values;
       if (!field.record->points()) {
         synthesizedPointValues += values;
-      } else if (field.seg->arbitrary()) {
+      } else if (field.arbitrary) {
         arbitraryPointValues += values;
       }
     }
     // The field or lexical range adds its posting workspace to this codec cost.
     int64_t reorderBytes = 0;
-    if (reorder) {
-      if (type == FieldType::TEXT) reorderBytes = root.maxDoc * MergeCostModel::REORDER_NORM_BYTES;
+    if (context.reorder) {
+      if (type == FieldType::TEXT) reorderBytes = context.rootMaxDoc * MergeCostModel::REORDER_NORM_BYTES;
       else if (fields.front().record->numberColumn() || fields.front().record->bytesColumn() || (ordColumn && replay)) {
         for (const auto& field : fields) {
-          auto maxDoc = field.seg->postingsReader->maxDoc();
-          if (field.seg->arbitrary() && field.record->docsWithField < maxDoc)
+          auto maxDoc = field.maxDoc;
+          if (field.arbitrary && field.record->docsWithField < maxDoc)
             reorderBytes += sizeof(int32_t) * (1 + ceilDiv((uint32_t)maxDoc, screaming::BitSet::BUCKET_SIZE));
         }
-      } else reorderBytes = (int64_t)space.maxDoc * MergeCostModel::REORDER_RANK_BYTES;
+      } else reorderBytes = context.mergedMaxDoc * MergeCostModel::REORDER_RANK_BYTES;
     }
     if (fields.front().record->numberColumn()) {
       auto blocks = ceilDiv((uint64_t)numValues, (uint64_t)NumColumnFormat::BLOCK_SIZE);
@@ -1248,8 +1298,8 @@ private:
     }
     int64_t rebuiltBytes = hasGeoPoints(type, allFlags) ? MergeCostModel::geoPointsBytes(numValues)
         : hasRangePoints(type, allFlags) ? MergeCostModel::rangePointsBytes(numValues) : 0;
-    if (type == FieldType::ID && space.ordinal == SpaceOrdinal::ROOT) {
-      rebuiltBytes += (int64_t)IdFilter::buildBytes(postingsWriter.idFilterOptions, (uint64_t)space.maxDoc);
+    if (type == FieldType::ID && context.rootSpace) {
+      rebuiltBytes += (int64_t)IdFilter::buildBytes(context.idFilter, (uint64_t)context.mergedMaxDoc);
     }
 
     int64_t routing = 0;
@@ -1257,12 +1307,11 @@ private:
       uint64_t terms = 0;
       for (const auto& field : fields) terms += field.record->indexedTotals().numTerms;
       auto blocks = ceilDiv(terms, (uint64_t)Postings::TERMS_BLOCK_SIZE);
-      bool filesystem = !postingsWriter.getDirectory().privateTemps.empty();
-      auto length = refine && !filesystem ? longestDictionaryTerm(fields) : PackedTerm::MAX_LEN;
-      routing = 3 * blocks * sizeof(uint64_t) + TrieBuilder::encodedWorkspace(blocks, filesystem, length);
+      routing = 3 * blocks * sizeof(uint64_t)
+          + TrieBuilder::encodedWorkspace(blocks, context.filesystemTemps, context.longestTerm);
     }
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) && ordColumn) {
-      auto slots = std::max<int64_t>(space.maxDoc, numValues);
+      auto slots = std::max<int64_t>(context.mergedMaxDoc, numValues);
       auto ordPlans = 3 * ((slots + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE)
           * (int64_t)sizeof(OrdColumnFormat::PredictedBlockPlan);
       // Multi-valued columns are replayed from the source columns and hold
@@ -1271,7 +1320,7 @@ private:
         int64_t mapBytes = 0;
         for (const auto& field : fields) mapBytes += (field.record->indexedTotals().numTerms + 1) * sizeof(uint32_t);
         // Spilled maps are mapped page cache; the heap keeps a write buffer each.
-        if (mapBytes >= ordMapSpillMinBytes) {
+        if (mapBytes >= context.ordMapSpillMinBytes) {
           mapBytes = (int64_t)fields.size() * (int64_t)ScratchFile::DEFAULT_BUFFER_BYTES;
         }
         // Mapped source runs stream directly; only maps and codec plans grow.
@@ -1283,7 +1332,7 @@ private:
       // Single-valued columns hold the term-order -> doc-order transposition
       // in RAM until the postings pass finishes: OrdCollector's
       // ords[mergedMaxDoc] (int32).
-      return (int64_t)space.maxDoc * sizeof(uint32_t) + std::max(routing, ordPlans)
+      return context.mergedMaxDoc * (int64_t)sizeof(uint32_t) + std::max(routing, ordPlans)
           + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
     if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
@@ -1304,6 +1353,7 @@ private:
     return routing + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
   }
 
+private:
   // In postings and values processed. A merged term is a heap step over the
   // sources plus per-term encoding, worth many postings.
   static int64_t estimateWork(std::span<const MergeFieldInfo> fields) {
