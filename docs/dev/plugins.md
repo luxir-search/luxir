@@ -634,6 +634,36 @@ retained allocation or mapping. Advisory reads use `ReadRound::advise`; mmap
 images retain their kernel advice path. `Directory::readAll` returns optional
 owned bytes for copying callers, with missing distinct from empty.
 
+### Warming a snapshot
+
+`IndexReader::listParts(fields, allData)` lists the parts of every segment of
+a snapshot without reading anything from storage; it walks the decoded
+catalogs. Each entry gives the file name, offset and length, the `PartKind`
+the readers read it with, the row space and the field. `isMetadata(kind)`
+separates navigation from data. Navigation is every file header, the catalog,
+version runs, ownership columns, and each field's term routing data, column
+and block indexes, points directory, stored indexes and id filter. Data is
+the dictionary, postings, norms, columns, points leaves and stored chunks of
+the fields named in `fields` (physical names, in any row space), or of every
+field with `allData`. These are the ranges reads ask for, and they may
+overlap (a run's postings lie within the field's data). A part at file 0
+offset 0, such as that file's header, is listed like any other; only a part
+with no bytes is left out.
+
+`IndexReader::warm(fields, allData)` advises exactly those parts through one
+`ReadRound::advise` on an operation scope and returns the number advised. It
+is best effort and does not wait: the cache fills in the background under its
+normal budget, and a search that follows finds the parts resident or loading.
+
+```cpp
+auto reader = collection.getReaderManager().getReader();
+std::string_view fields[] = {"title", "body"};
+reader->warm(fields);        // all navigation, plus the data of two fields
+for (const auto& part : reader->listParts(fields)) {
+  // part.file, part.offset, part.length, part.kind, part.space, part.field
+}
+```
+
 ### Storage layers
 
 A layer derives from `DelegatingDirFactory` and overrides what it changes, usually

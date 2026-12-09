@@ -8,6 +8,7 @@
 #include "CatalogRange.h"
 #include "IdFilter.h"
 #include "VersionRuns.h"
+#include <functional>
 #include <span>
 #include <array>
 #include "luxir/store/Directory.h"
@@ -138,6 +139,23 @@ public:
   // The root "id" field's membership filter, or none when the segment wrote no
   // filter part. Throws SegmentCorruptError when the part does not parse.
   std::optional<IdFilter> idFilter();
+
+  // A part of the segment's files, as listParts() lists it.
+  struct ListedPart {
+    field_parts::Slice slice;
+    PartKind kind;
+    std::string_view space;  // Row space path, empty for the root.
+    std::string_view field;  // Empty for a part of the segment rather than of a field.
+  };
+  // Visits the file headers, the catalog and version runs, each row space's
+  // ownership columns, and each field's navigation parts (isMetadata kinds);
+  // with `data` accepting a field, also its data parts. Built on the decoded
+  // catalog, so it reads nothing from storage. A slice is listed when
+  // Slice::has_value(), so a header at file 0 offset 0 is listed while an
+  // absent part is not. Parts may overlap (a run's docs lie within a field's
+  // postings).
+  void listParts(const std::function<bool(std::string_view space, std::string_view field)>& data,
+                 const std::function<void(const ListedPart&)>& visit);
 
   void forEachBaseFile(auto&& visit) const {
     for (uint32_t number = 0; number < files.size(); ++number) {
