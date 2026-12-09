@@ -94,7 +94,14 @@ private:
           open = pieces.size() - 1;
         }
       }
+      // A patched record's version follows its doc. A merge may reorder docs
+      // (index sort), so the table is sorted once every input is in.
+      for (const auto& [doc, version] : map->versions) {
+        int32_t mapped = docMap(i, doc);
+        if (mapped >= 0) result.map.versions.emplace_back(mapped, version);
+      }
     }
+    std::ranges::sort(result.map.versions);
   }
 
   // Estimated bytes of the file's records that are still live.
@@ -313,15 +320,20 @@ private:
 // The normalization copy coexists with the pieces and the output runs. At
 // serialization only the output table, wire image and output buffer remain.
 int64_t sourceMapWorkspace(size_t maxPieces, std::span<const SourceMap* const> inputs) {
-  int64_t names = 64, refs = 1; // include the one possible relocation file
+  int64_t names = 64, refs = 1, versions = 0; // include the one possible relocation file
   for (auto* input : inputs) if (input) {
     refs += input->files.size();
     for (const auto& file : input->files) names += file.name.size() + 1;
+    versions += input->versions.size();
   }
   int64_t runs = (int64_t)maxPieces * sizeof(SourceRun);
-  int64_t wire = 32 + 16 * refs + names + runs;
+  // Varint image: at most 25 bytes plus the name per file, 20 per run and 15
+  // per version.
+  int64_t wire = 64 + 25 * refs + names + 20 * (int64_t)maxPieces + 15 * versions;
   int64_t fileTables = refs * (2 * sizeof(FileUse) + 2 * sizeof(SourceFileRef) + 128) + 6 * names;
-  return fileTables + std::max<int64_t>((int64_t)maxPieces * sizeof(Piece) + 2 * runs,
+  // The output version table lives from collection through serialization.
+  int64_t versionTable = versions * (int64_t)sizeof(std::pair<int32_t, uint64_t>);
+  return fileTables + versionTable + std::max<int64_t>((int64_t)maxPieces * sizeof(Piece) + 2 * runs,
       runs + wire + 1 + std::clamp<int64_t>(2 * wire, 1024, File::NORMAL_WRITE_BUFFER));
 }
 

@@ -724,15 +724,23 @@ inline void loadVersionRuns(SearchRequest& req, IndexReader& reader, std::span<c
   };
   addFieldLoader(loaders, runs, [&req, &reader, segDocs, target](std::span<RowIndex> indices) {
     auto segment = segDocs[indices[0]].segment();
-    auto& core = reader.segments()[segment].segmentCore();
+    auto& seg = reader.segments()[segment];
+    auto& core = seg.segmentCore();
     VersionRuns::Cursor cursor(core.versionRuns());
+    // A doc whose record a patch replaced without reindexing it has the
+    // patch's version, which its source map records.
+    const SourceMap* patched = seg.segInfo.source_versions && seg.source() ? seg.source()->sourceMap() : nullptr;
+    auto version = [&](int32_t doc) {
+      uint64_t recorded = patched ? patched->version(doc) : 0;
+      return (int64_t)(recorded ? recorded : cursor.birth(doc));
+    };
     if (reader.path().empty()) {
-      for (auto index : indices) target[index] = (int64_t)cursor.birth(segDocs[index].docId());
+      for (auto index : indices) target[index] = version(segDocs[index].docId());
     } else {
       OwnershipMapper mapper(core, "", reader.path());
       MemPool pool;
       OwnershipMapper::Cursor owners(mapper, pool);
-      for (auto index : indices) target[index] = (int64_t)cursor.birth(owners.owner(segDocs[index].docId()).owner);
+      for (auto index : indices) target[index] = version(owners.owner(segDocs[index].docId()).owner);
     }
   });
 }
@@ -857,14 +865,9 @@ inline bool hasStoredValue(const StoredReq& r, size_t slot) {
 // them when it holds its field values at all (source::holdsFieldValues), and
 // they are read back out of it as ingest stored them.  A doc whose record does
 // not hold them had them stored, so it has none.
-inline void loadSourceBackedValues(SourceReader& source, const StoredFieldsMetadata& metadata,
-                                   std::span<const StoredReq> fieldsToLoad, std::span<RowIndex> idxSpan,
-                                   std::span<const segdoc> segDocs, std::pmr::memory_resource& mr) {
-  std::vector<const StoredReq*> reqs;
-  for (const auto& r : fieldsToLoad) {
-    int32_t fid = metadata.fieldId(r.fieldName);
-    if (fid >= 0 && metadata.sourceBacked((size_t)fid)) reqs.push_back(&r);
-  }
+inline void loadValuesFromSource(SourceReader& source, std::span<const StoredReq* const> reqs,
+                                 std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs,
+                                 std::pmr::memory_resource& mr) {
   if (reqs.empty()) return;
   SourceReader::Cursor cursor;
   SourceReader::Fields fields;
@@ -902,10 +905,32 @@ inline void loadSourceBackedValues(SourceReader& source, const StoredFieldsMetad
     }
   }
 }
+inline void loadSourceBackedValues(SourceReader& source, const StoredFieldsMetadata& metadata,
+                                   std::span<const StoredReq> fieldsToLoad, std::span<RowIndex> idxSpan,
+                                   std::span<const segdoc> segDocs, std::pmr::memory_resource& mr) {
+  std::vector<const StoredReq*> reqs;
+  for (const auto& r : fieldsToLoad) {
+    int32_t fid = metadata.fieldId(r.fieldName);
+    if (fid >= 0 && metadata.sourceBacked((size_t)fid)) reqs.push_back(&r);
+  }
+  loadValuesFromSource(source, reqs, idxSpan, segDocs, mr);
+}
 void loadCachedStoredFields(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos,
                             const std::vector<StoredReq>& reqs, std::span<const segdoc> segDocs, SegmentRuns runs,
                             FieldLoaders* loaders, std::pmr::memory_resource& mr, uint64_t flags,
                             RetrievalBatch& retrieval);
+
+// A source-only field (STRING-like with no index, column or stored copy) is
+// read from each doc's _source_ record, as a source-backed one is.
+inline void loadSourceOnlyValues(IndexReader& reader, StoredReq r, std::span<const segdoc> segDocs, SegmentRuns runs,
+                                 FieldLoaders* loaders, std::pmr::memory_resource& mr) {
+  addFieldLoader(loaders, runs, [&reader, r, segDocs, &mr](std::span<RowIndex> idxSpan) {
+    const StoredReq* reqs[] = {&r};
+    // A segment flushed without the store has no source: its docs have no value.
+    SourceReader* source = reader.segments()[segDocs[idxSpan[0]].segment()].source();
+    if (source) loadValuesFromSource(*source, reqs, idxSpan, segDocs, mr);
+  });
+}
 
 // Dispatch stored-fields retrieval for all fields that share one
 // resource.  Each segment run launches a single task that opens one
@@ -1506,6 +1531,14 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
           recordStoredReq(fieldType.storedResource_);
         } else if (fieldType.hasColumn() && columnSize != 0) {
           loadStrCol(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr, flags, retrieval);
+        } else if (!fieldType.hasColumn() && !fieldType.indexed() && fieldType.type() != FieldType::ID &&
+                   sourceReader.path().empty() && columnSize != 0) {
+          std::span<std::string_view> starget;
+          std::span<luxir::api::ArrStr> mtarget;
+          uint8_t* present = allocStringColumn(outputColumn(), columnSize, fieldType.multiValued(), starget, mtarget,
+                                               pendingCols, mr);
+          loadSourceOnlyValues(sourceReader, {field, &fieldType, rf.infos, fieldType.multiValued(), starget, mtarget, present},
+                               sourceDocs, runs, pendingLoaders, mr);
         }
         break;
       }

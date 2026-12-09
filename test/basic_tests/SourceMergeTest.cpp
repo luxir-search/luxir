@@ -84,6 +84,23 @@ TEST(SourceMergeTest, referencesLiveFilesAndRelocatesMostlyDeletedOnes) {
   EXPECT_EQ("vout", result.written->name);
 }
 
+// A record a patch replaced: its run points into the patch file and its
+// version follows the doc through the merge; the replaced record is garbage.
+TEST(SourceMergeTest, carriesPatchedRecordsAndVersions) {
+  SourceFileRef file{"v1", 4, 4000}, patch{"v2", 1, 4000};
+  auto a = mapOf(file, 4);
+  a.replace(2, a.fileIndex(patch), 0, 77);
+  const SourceMap* inputs[] = {&a};
+  CountingRelocation relocation;
+  auto result = mergeSources(settings(0.5, 0), inputs, sequential({{-1, 0, 1, 2}}), relocation);
+  uint32_t at = 0, ordinal = 0;
+  ASSERT_TRUE(result.map.locate(1, at, ordinal));
+  EXPECT_EQ("v2", result.map.files[at].name);
+  EXPECT_EQ(0u, ordinal);
+  EXPECT_EQ((std::vector<std::pair<int32_t, uint64_t>>{{1, 77}}), result.map.versions);
+  EXPECT_EQ(0u, result.map.version(0));
+}
+
 TEST(SourceMergeTest, followsAReorderingDocMap) {
   SourceFileRef file{"v1", 4, 4000};
   auto a = mapOf(file, 4);
@@ -101,6 +118,20 @@ TEST(SourceMergeTest, followsAReorderingDocMap) {
   ASSERT_TRUE(result.map.locate(1, file0, ordinal));
   EXPECT_EQ(3u, ordinal);
   EXPECT_TRUE(relocation.copied.empty());
+}
+
+// Versions follow a reordering doc map and come out sorted by merged doc.
+TEST(SourceMergeTest, versionsFollowAReorderingDocMap) {
+  SourceFileRef file{"v1", 4, 4000}, patch{"v2", 2, 4000};
+  auto a = mapOf(file, 4);
+  a.replace(0, a.fileIndex(patch), 0, 5);
+  a.replace(3, a.fileIndex(patch), 1, 9);
+  const SourceMap* inputs[] = {&a};
+  CountingRelocation relocation;
+  auto result = mergeSources(settings(), inputs, sequential({{2, 0, 3, 1}}), relocation);
+  EXPECT_EQ((std::vector<std::pair<int32_t, uint64_t>>{{1, 9}, {2, 5}}), result.map.versions);
+  EXPECT_EQ(5u, result.map.version(2));
+  EXPECT_EQ(0u, result.map.version(0));
 }
 
 TEST(SourceMergeTest, unverifiableFileStaysReferenced) {
