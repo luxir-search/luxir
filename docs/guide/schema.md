@@ -747,6 +747,10 @@ A tokenizer is followed by the configured token filters:
 | `kstem` | Filter: KStem English stemming; optional `possessive` parameter. |
 | `stop` | Filter: remove tokens in the required non-empty `params.words` list. |
 
+A field's analyzer runs at both index and query time. A query can analyze its
+text with another field's or template's analyzer, or a built-in one, through
+the [query-time analyzer](query-reference.md#query-time-analyzer) option.
+
 Prefer `nfkc_cf` to `lowercase` on Unicode-segmented text: bare lowercasing
 leaves equal-looking strings unequal (composed versus decomposed forms, final
 sigma), while NFKC case folding makes them compare equal. It also removes

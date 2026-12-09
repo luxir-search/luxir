@@ -122,6 +122,11 @@ public:
   // absent declared fields and variants of observed roots are included.
   std::vector<std::string> searchableFields(std::span<const std::string_view> physicalNames = {},
                                              std::string_view path = {}) const;
+  // The analyzer a query names with its "analyzer" option: a TEXT field,
+  // variant, or template of this schema by physical name, else a built-in
+  // analyzer (analysis/Analyzer.h).  Schema names take precedence.  Throws
+  // RequestError (unknown_analyzer) for anything else.
+  const Analyzer& queryAnalyzer(std::string_view name) const;
 
   FieldSignatures signatures(bool includeTemplates = false) const;
   void inheritIntroductions(const Schema* previous);
