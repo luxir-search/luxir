@@ -155,6 +155,7 @@ public:
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
 private:
+  AdviceBudget adviceBudget;  // search.read-ahead-max-bytes, shared by every scope of the request.
   ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
 public:
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
@@ -228,8 +229,10 @@ public:
   virtual ~SearchRequest();
 
   ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins));
+    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins),
+                     &adviceBudget);
   }
+  uint64_t adviceDeclaredBytes() const { return adviceBudget.bytes(); }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }

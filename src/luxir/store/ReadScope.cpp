@@ -38,7 +38,8 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
   }
 }
 
-ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account) : scopeRole(role), account(std::move(account)) {}
+ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, AdviceBudget* adviceBudget)
+    : scopeRole(role), account(std::move(account)), adviceBudget(adviceBudget) {}
 ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
 
 const char* ReadScope::protection() const {

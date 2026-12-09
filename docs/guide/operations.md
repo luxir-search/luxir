@@ -1046,11 +1046,18 @@ Search has its own limits:
 ./luxir \
   --search.request-memory-max-bytes=0 \
   --search.max-op-depth=8 \
+  --search.read-ahead-max-bytes=256MiB \
   --query-cache-bytes=64MB
 ```
 
 - `search.request-memory-max-bytes` is a per-request breaker for query memory
   such as facet aggregate state and prefix top-term selection; `0` (the default) is unlimited.
+- `search.read-ahead-max-bytes` caps the bytes one request may declare for
+  read-ahead (advisory reads) across all its rounds; the default is 256 MiB and
+  `0` is unlimited. Once the cap is reached the request stops declaring and
+  reads on demand: results are identical and required reads are never refused.
+  It is a per-request total on top of `cache.request-pin-bytes`, which bounds
+  retained chunks.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators
