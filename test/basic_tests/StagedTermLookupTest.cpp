@@ -18,6 +18,7 @@
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/ToParentQuery.h"
 #include "luxir/search/OwnershipRelation.h"
@@ -1584,6 +1585,58 @@ TEST_P(StagedTermLookupTest, ParentAndDomainViewsDoNotInheritTheTopDocsMask) {
     for (auto& segment : reader->segments()) {
       auto& postings = segment.postingsReader();
       EXPECT_TRUE(asked(*counts, postings.core(), postings.fieldInfo("child_nested.body_w")->normsValues(2)));
+    }
+  }
+}
+
+// On cached storage a term set binds its terms as term queries do, in one
+// batch of rounds; a set past MAX_DECLARED_TERMS walks the dictionary. Either
+// way, roots and filters match the resident reader, misses and repeats
+// included.
+TEST_P(StagedTermLookupTest, TermSetsMatchResidentResults) {
+  auto verify = std::exchange(Query::verifyReadDeclarationsForTests, true);
+  auto restoreVerify = scope_guard([&] { Query::verifyReadDeclarationsForTests = verify; });
+  CollectionHelper collection;
+  for (int seg = 0; seg < 3; ++seg) {
+    std::vector<Doc> docs;
+    for (int n = seg * 400; n < seg * 400 + 400; ++n) {
+      docs.push_back(flatdoc("id", std::to_string(n), "tag_s", std::format("tag{:05d}", n % 700),
+                             "body_w", n % 2 ? "odd" : "even"));
+    }
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto counts = counters();
+  CachedIndex index(collection, counts);
+  std::shared_ptr<IndexReader> cached(std::shared_ptr<IndexReader>(), &index.reader);
+  auto resident = collection.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_TRUE(cached->hasCachedBaseImages());
+  std::vector<std::string> large;
+  for (size_t i = 0; i <= TermInSetQuery::MAX_DECLARED_TERMS; ++i) large.push_back(std::format("tag{:05d}", i * 7));
+  // Each set with the term batches its root makes: none for terms the
+  // dictionary bounds exclude, nor for a set that walks the dictionary.
+  std::vector<std::pair<std::vector<std::string>, int>> sets = {
+      {{"tag00001", "tag00007", "nope", "tag00699", "tag00007"}, 1}, {{"tag00450", "tag00650"}, 1}, {{"none", "zzz"}, 0}, {large, 0}};
+  for (const auto& [set, batches] : sets) {
+    for (bool filter : {false, true}) {
+      SCOPED_TRACE(std::format("{} terms, filter {}", set.size(), filter));
+      auto run = [&](const std::shared_ptr<IndexReader>& reader) {
+        auto req = localReq(collection.getSearchEngine());
+        req->reader = reader;
+        auto anyOf = qb::anyOf(req->mr, "tag_s", set);
+        req->topDocs().countLimit().limit(2000).rawQuery() = filter
+            ? qb::boolean(req->mr, {qb::match(req->mr, "body_w", "odd")}, {}, {}, {anyOf}) : anyOf;
+        req->execute(1);
+        EXPECT_OK(req);
+        std::vector<std::string> ids;
+        for (const auto& doc : req->getDocs()) ids.push_back(std::get<std::string>(*find(doc, "id")));
+        std::ranges::sort(ids);
+        return std::pair(req->getMatchCount(), ids);
+      };
+      counts->discardUnpinned();
+      SkipStatsScope stats;
+      auto actual = run(cached);
+      if (!filter) { EXPECT_EQ(batches, SkipStats::termReadBatches); }
+      EXPECT_EQ(run(resident), actual);
     }
   }
 }

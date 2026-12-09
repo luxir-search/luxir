@@ -22,6 +22,7 @@
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
@@ -151,6 +152,27 @@ TEST_F(ReadDeclarationTest, ScoredMandatoryCacheAndDisMax) {
     EXPECT_EQ(TERM_STATS | TERM_DOCS | (flags ? FIELD_NORMS : 0),
               products(reads, *dismax, planning, flags, "alpha"));
     context.createRootWeight(*dismax, flags);
+  }
+}
+
+TEST_F(ReadDeclarationTest, TermSetDeclaresItsTermsUntilTheCap) {
+  auto view = reader();
+  MemPool pool;
+  Query::Context context(pool, *view);
+  auto& planning = context.planningContext();
+  std::string_view few[] = {"alpha", "gamma", "zeta"};
+  std::vector<std::string> names;
+  for (size_t i = 0; i <= TermInSetQuery::MAX_DECLARED_TERMS; ++i) names.push_back(std::format("beta{:05d}", i));
+  std::vector<std::string_view> many(names.begin(), names.end());
+  TermInSetQuery small("body_w", few), large("body_w", many);
+  ReadVerification reads(false);
+  for (auto* query : {&small, &large}) {
+    query->validateLogical(planning);
+    reads.root(*query, planning, Query::NEED_SCORES);
+    const auto& demands = reads.demands(*query, planning, Query::NEED_SCORES);
+    EXPECT_TRUE(demands.contains({&planning, "body_w", std::nullopt}));
+    EXPECT_EQ(query == &small ? TERM_STATS | TERM_DOCS : 0, products(reads, *query, planning, Query::NEED_SCORES, "zeta"));
+    context.createRootWeight(*query, Query::NEED_SCORES);
   }
 }
 
