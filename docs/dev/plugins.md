@@ -617,6 +617,14 @@ A source implements:
   order and concurrently; the callback must not throw. Copy descriptors needed
   after return. The caller keeps the destinations and source alive through
   completion. An empty submission has no callbacks.
+- Each operation also says why it is read. `advisory` means no required read
+  waited on the bytes when the operation was issued (cache advice or
+  readahead). `metadata` means the bytes include structures that readers navigate
+  before data, as `isMetadata(PartKind)` classifies them. Use them to order
+  or throttle work, for example to send metadata ahead of data and to queue
+  advice behind demand. They never change what must be delivered. A required
+  read can join advice already in flight, so complete advisory operations like
+  any other rather than dropping or parking them.
 
 Retain the same opened immutable object; never reopen its pathname to satisfy
 a read. `ChecksumReader::source()` hands off that same verified object.
