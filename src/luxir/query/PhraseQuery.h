@@ -672,6 +672,16 @@ public:
         return;
       }
 
+      // With membership overlays, a term no segment can hold empties the phrase: ask for all of them
+      // before the statistics lookups, which seek the others in each segment.
+      // Not for multi-term slots (above): there a term is one of several.
+      for (std::string_view term : query.getTerms()) {
+        if (context.termAbsentEverywhere(*cachedFieldInfo, term)) {
+          cachedFieldInfo = nullptr;
+          return;
+        }
+      }
+
       cachedTermInfos = context.pool.make_span<CachedTermInfo*>(query.getTerms().size());
       for (size_t i = 0; i < cachedTermInfos.size(); i++) {
         cachedTermInfos[i] = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerms()[i],
