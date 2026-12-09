@@ -63,6 +63,13 @@ public:
   // the request size already bounds them; the scan budgets still apply.
   virtual bool capsExpansions() const { return true; }
 
+  // The terms the request names, sorted and unique, when the query declares
+  // them as exact lookups (TermInSetQuery). On a field read through the range
+  // cache the weight then binds them through the request's term facts, read
+  // in the same rounds as term queries, instead of walking the dictionary.
+  // Empty when the query enumerates the dictionary.
+  virtual std::span<const std::string_view> declaredTerms() const { return {}; }
+
   // Names the query in limit errors, e.g. "prefix query 'ab' on field 'f'".
   virtual std::string describe() const = 0;
 
@@ -202,6 +209,9 @@ public:
 
     MultiTermQuery& query;
     CachedFieldInfo* cachedFieldInfo = nullptr;
+    // Bound facts of the query's declared terms in term order, null for a
+    // term no segment holds. Empty when expansions walk the dictionary.
+    std::span<CachedTermInfo*> declaredTerms;
     float boost;
     bool canUseLazy;
     google::protobuf::Arena& memoArena;
@@ -278,6 +288,15 @@ public:
             ? budget.maxExpansions() : std::numeric_limits<int32_t>::max()) {
       traits |= IS_CONSTANT_SCORING;  // every match scores the same
       cachedFieldInfo = context.getCachedFieldInfo(query.getField());
+      // A resident dictionary is walked forward; a cached one would read a
+      // block per term on demand, so the declared terms bind as a term query's.
+      if (cachedFieldInfo != nullptr && cachedFieldInfo->staged() && query.maxExpansions == 0) {
+        auto terms = query.declaredTerms();
+        declaredTerms = context.pool.make_span<CachedTermInfo*>(terms.size());
+        for (size_t i = 0; i < terms.size(); ++i) {
+          declaredTerms[i] = context.getDeferredTermInfo(query, *cachedFieldInfo, terms[i], TERM_STATS | TERM_DOCS);
+        }
+      }
       // A disjoint count can supply completeness separately from bounded
       // first-K ranking, including when whole-membership caching is bypassed.
       if (needsScores() && !allowsPruning() && cachedFieldInfo != nullptr) {
@@ -386,6 +405,23 @@ public:
       return nullptr;
     }
 
+    // The next declared term the segment holds, in term order, from the
+    // postings its bind published.
+    bool nextDeclaredState(IndexReader::Segment& segment, size_t& next,
+                           TermsEnum::PostingsState& out) const {
+      while (next < declaredTerms.size()) {
+        auto* term = declaredTerms[next++];
+        if (term == nullptr) continue;
+        if (auto* state = term->postingsStates[segment.ord]) {
+          out = *state;
+          return true;
+        }
+        // Throws unless the segment lacks the term; builds no enum otherwise.
+        term->useDocsEnum<DocsEnumTier::DOCS>(context.pool, segment);
+      }
+      return false;
+    }
+
     bool fillExpansionMemo(
         MemPool& scratchPool, IndexReader::Segment& segment,
         const Query::PlanContext& buildContext) {
@@ -415,12 +451,14 @@ public:
         auto* fieldInfo = cachedFieldInfo->segInfos.at(segment.ord);
         if (fieldInfo != nullptr) {
           auto scratchGuard = scratchPool.rewindScopeGuard();
-          auto* termsEnum = scratchPool.make<TermsEnum>(
-              scratchPool, segment.postingsReader(), *fieldInfo);
-          FilteredTermsEnum* fenum =
-              query.createFilteredEnum(scratchPool, *termsEnum);
+          FilteredTermsEnum* fenum = nullptr;
+          if (declaredTerms.empty()) {
+            auto* termsEnum = scratchPool.make<TermsEnum>(
+                scratchPool, segment.postingsReader(), *fieldInfo);
+            fenum = query.createFilteredEnum(scratchPool, *termsEnum);
+            fenum->setAllowance(budget.scanAllowance());
+          }
           int64_t unchargedPostings = 0;
-          fenum->setAllowance(budget.scanAllowance());
           skipCount(SkipStats::multitermExpansions);
           std::optional<RequestMemResource> selectionMemory;
           if (query.maxExpansions > 0) {
@@ -432,7 +470,9 @@ public:
             selectTopTerms(*fenum, (size_t) query.maxExpansions, topTerms);
           }
           size_t nextTop = 0;
+          size_t nextDeclared = 0;
           auto nextState = [&](TermsEnum::PostingsState& out) {
+            if (!fenum) return nextDeclaredState(segment, nextDeclared, out);
             if (query.maxExpansions > 0) {
               if (nextTop == topTerms.size()) return false;
               out = topTerms[nextTop++].state;
@@ -477,7 +517,7 @@ public:
             // No state views have escaped; return all heap blocks at spill.
             facts->statePool.rewind(facts->stateStart, 0);
           }
-          if (fenum->stoppedAtVisitLimit()) {
+          if (fenum && fenum->stoppedAtVisitLimit()) {
             budget.throwTermsExamined(query.describe());
           }
           if (!budget.chargePostings(unchargedPostings)) {

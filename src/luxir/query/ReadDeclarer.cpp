@@ -21,7 +21,6 @@ bool undeclaredKind(QueryKind kind) {
     case QueryKind::AUTOMATON:
     case QueryKind::PREFIX:
     case QueryKind::TERM_RANGE:
-    case QueryKind::TERM_IN_SET:
     case QueryKind::EXISTS:
     case QueryKind::GEO_BOX:
     case QueryKind::GEO_DISTANCE:

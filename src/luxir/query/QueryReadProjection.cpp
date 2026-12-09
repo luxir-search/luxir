@@ -11,12 +11,21 @@
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/RescoreQuery.h"
+#include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/ToParentQuery.h"
 
 namespace luxir {
 
 void TermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float) const {
   reads.term(planning, field, term, TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
+}
+
+// Each named term is an exact lookup; a set past MAX_DECLARED_TERMS reads only
+// its field up front and walks the dictionary on demand.
+void TermInSetQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  auto declared = declaredTerms();
+  if (declared.empty()) return reads.field(planning, field);
+  for (auto term : declared) reads.term(planning, field, term, TERM_STATS | TERM_DOCS);
 }
 
 void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const {

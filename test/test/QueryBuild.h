@@ -58,6 +58,20 @@ inline api::Query match(std::pmr::memory_resource& mr, std::string_view field,
   return q;
 }
 
+// any_of over string values, copied into `mr`.
+inline api::Query anyOf(std::pmr::memory_resource& mr, std::string_view field,
+                        std::span<const std::string> values) {
+  api::Query q;
+  auto& a = q.kind.emplace<api::AnyOfQuery>();
+  a.field = build::arenaStr(mr, field);
+  auto* v = (api::Val*)mr.allocate(sizeof(api::Val), alignof(api::Val));
+  new (v) api::Val();
+  auto* strings = build::allocArray(v->kind.emplace<api::ArrStr>().v, values.size(), mr);
+  for (size_t i = 0; i < values.size(); ++i) strings[i] = build::arenaStr(mr, values[i]);
+  a.values = v;
+  return q;
+}
+
 inline api::Query prefix(std::pmr::memory_resource& mr, std::string_view field,
                          std::string_view prefix) {
   api::Query q;
