@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace luxir {
@@ -16,6 +17,24 @@ public:
   virtual void charge(uint64_t bytes) = 0;  // All or nothing; may throw, and never invokes reclaim.
   virtual void release(uint64_t bytes) noexcept = 0;
   virtual bool allowsResidentRead() const noexcept { return false; }
+};
+
+// Per-request cap on the bytes that advisory (read-ahead) declarations may ask for, across rounds.
+// Required reads never consult it; past the cap, advice is dropped and the data is read on demand.
+class AdviceBudget {
+  std::atomic<uint64_t> declared = 0;
+  uint64_t limit;  // Zero means unlimited.
+public:
+  explicit AdviceBudget(uint64_t limit = 0) : limit(limit) {}
+  bool take(uint64_t bytes) noexcept {
+    if (limit == 0) return true;
+    auto before = declared.load(std::memory_order_relaxed);
+    do {
+      if (before >= limit || bytes > limit - before) return false;
+    } while (!declared.compare_exchange_weak(before, before + bytes, std::memory_order_relaxed));
+    return true;
+  }
+  uint64_t bytes() const noexcept { return declared.load(std::memory_order_relaxed); }
 };
 
 // Actual data, metadata and staging allocations, independent of any request's pin entitlement.

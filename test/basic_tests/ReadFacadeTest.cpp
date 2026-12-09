@@ -1,5 +1,6 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include <CLI/CLI.hpp>
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/StorageReadError.h"
 #include <future>
@@ -607,6 +608,45 @@ TEST(ReadFacadeTest, AdvisoryLedgerAdmissionDropsWhileRequiredAdmissionFails) {
   EXPECT_THROW(scope.pin(h.range(4, 3)), std::runtime_error);
   h.allocations->admit = true;
   EXPECT_EQ("efg", std::string_view(scope.pin(h.range(4, 3))));
+}
+
+TEST(ReadFacadeTest, AdviceBudgetDropsAdviceOverTheCapAndNeverRefusesDemand) {
+  Cached h;
+  AdviceBudget budget(4);
+  ReadScope scope(ReadRole::REQUEST, h.pins, &budget);
+  {
+    ReadRound round(scope);
+    round.advise(h.range(4, 3));  // 3 of 4 bytes
+    round.advise(h.range(0, 2));  // would reach 5: dropped
+    round.submit(); round.wait();
+  }
+  EXPECT_EQ(3u, budget.bytes());
+  ReadRound demand(scope);
+  auto slot = demand.require(h.range(0, 2));  // required reads ignore the cap
+  demand.submit(); demand.wait();
+  EXPECT_TRUE(demand.ok(slot));
+  EXPECT_EQ(3u, budget.bytes());
+}
+
+TEST(ReadFacadeTest, AdviceBudgetZeroIsUnlimited) {
+  AdviceBudget budget(0);
+  EXPECT_TRUE(budget.take(uint64_t(1) << 40));
+  EXPECT_TRUE(budget.take(uint64_t(1) << 40));
+  AdviceBudget capped(10);
+  EXPECT_TRUE(capped.take(10));
+  EXPECT_FALSE(capped.take(1));
+}
+
+TEST(ReadFacadeTest, RequestReadAheadCapComesFromSearchConfig) {
+  CollectionHelper helper;
+  auto request = localReq(helper.getSearchEngine());
+  EXPECT_EQ(256u << 20, request->searchConfig.read_ahead_max_bytes);
+  EXPECT_EQ(0u, request->adviceDeclaredBytes());
+  LuxirConfig config;
+  CLI::App app;
+  config.addOptions(app);
+  app.parse("--search.read-ahead-max-bytes 1MiB");
+  EXPECT_EQ(1u << 20, config.search.read_ahead_max_bytes);
 }
 
 TEST(ReadFacadeTest, DestroyedRoundDrainsAndReleasesUnadoptedPins) {
