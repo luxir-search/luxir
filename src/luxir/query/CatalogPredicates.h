@@ -92,6 +92,9 @@ inline MatchState termMatch(const CatalogSummaryView& view, std::string_view fie
     view.prove("term outside term bounds");
     return MatchState::EMPTY;
   }
+  // A membership overlay reads only its own bytes, so it is asked before the
+  // exact dictionary facts, and in the catalog walk.
+  if (view.membershipExcludes(field, term)) return MatchState::EMPTY;
   if (view.excludesExactTerm(field, term)) {
     view.prove("term absent from dictionary");
     return MatchState::EMPTY;
