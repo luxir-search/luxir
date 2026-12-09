@@ -226,8 +226,11 @@ TEST_F(NumericTermsFacetTest, mixedSegmentDictionaries) {
   }
   ASSERT_EQ(2u, helper.durableSegmentCount());
   FacetShape shape{3, 0, true, true};
-  SearchOverridesGuard guard(forcedFieldFacetStrategy);
+  SearchOverridesGuard guard(forcedFieldFacetStrategy, forcedFacetSubOpInline);
   forcedFieldFacetStrategy = FieldFacetStrategy::COLUMN_COMPLEMENT;
+  // The sum stays on bucket domains, whose source is under test, rather than
+  // joining the count pass.
+  forcedFacetSubOpInline = FacetSubOpInlineMode::SORT_KEY_ONLY;
   auto expected = facetBytes(helper, "n", Domain::ALL, shape);
   std::string details;
   EXPECT_EQ(expected, facetBytes(helper, "m", Domain::ALL, shape, &details));
