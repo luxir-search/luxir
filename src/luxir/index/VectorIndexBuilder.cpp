@@ -100,8 +100,8 @@ public:
 // Swaps an empty set of inverted lists into an IVF index for the duration of
 // faiss::write_index, so the serialized blob carries only the index "header"
 // (params + coarse quantizer + PQ codebooks); the list payloads are written
-// separately in Luxir's own layout (VectorAuxListsFooter) and served
-// zero-copy from the mmapped file by MmapInvertedLists at read time.  RAII:
+// separately in Luxir's own layout (VectorAuxListsFooter) and read per list
+// by OverlayInvertedLists at query time.  RAII:
 // the real lists pointer is restored even if write_index throws (the index
 // must never own the stack-resident empty lists).
 struct EmptyInvlistsSwap {
@@ -754,64 +754,58 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   outFilesToSync.push_back(faissFile);
 
   FileDescriptor descriptor;
+  int64_t faissHeaderBytes;
   {
     auto file = dir_.createFile(faissFile);
     OutputStream os;
     os.setFile(&*file);
     FaissOutAdapter adapter(os);
-    int64_t faissHeaderBytes;
     {
       EmptyInvlistsSwap swap(*index);
       faiss::write_index(index.get(), &adapter);
       faissHeaderBytes = (int64_t)os.size();
     }
 
-    // List payloads in the layout VectorAuxListsFooter documents: sizes, ids,
-    // codes, amplitudes, footer. Sections land 8-aligned in the file so the
-    // reader's in-memory view can be indexed directly. Ids are value ranks
-    // below ntotal (checked against MAX_SEGMENT_VECTORS above), narrowed to uint32.
+    // List payloads in the layout VectorAuxListsFooter documents: sizes, then
+    // each list contiguous (ids, codes, amplitudes), then the footer. Sections
+    // land 8-aligned in the file so a list's bytes can be indexed directly.
+    // Ids are value ranks below ntotal (checked against MAX_SEGMENT_VECTORS
+    // above), narrowed to uint32.
     os.align(8);
     const faiss::InvertedLists& lists = *index->invlists;
     for (size_t i = 0; i < lists.nlist; i++) {
       os.writeLong((int64_t)lists.list_size(i));
     }
-    {
-      std::array<uint32_t, 4096> buffer;
-      for (size_t i = 0; i < lists.nlist; i++) {
-        size_t sz = lists.list_size(i);
-        if (sz == 0) continue;
-        faiss::InvertedLists::ScopedIds ids(&lists, i);
-        for (size_t off = 0; off < sz; off += buffer.size()) {
-          size_t count = std::min(buffer.size(), sz - off);
-          for (size_t row = 0; row < count; row++) {
-            assert(ids[off + row] >= 0 && ids[off + row] < ntotal);
-            buffer[row] = (uint32_t)ids[off + row];
-          }
-          os.write(buffer.data(), count * sizeof(uint32_t));
-        }
-      }
-    }
-    os.align(8);
+    std::array<uint32_t, 4096> idBuffer;
+    std::array<float, 4096> amplitudeBuffer;
     for (size_t i = 0; i < lists.nlist; i++) {
       size_t sz = lists.list_size(i);
       if (sz == 0) continue;
-      faiss::InvertedLists::ScopedCodes codes(&lists, i);
-      os.write(codes.get(), sz * lists.code_size);
-    }
-    os.align(8);
-    if (!amplitudes.empty()) {
-      // Encode in value-rank order, serialize beside each code's list position.
-      std::array<float, 4096> buffer;
-      for (size_t i = 0; i < lists.nlist; i++) {
-        faiss::InvertedLists::ScopedIds ids(&lists, i);
-        for (size_t off = 0; off < lists.list_size(i); off += buffer.size()) {
-          size_t count = std::min(buffer.size(), lists.list_size(i) - off);
-          for (size_t row = 0; row < count; row++) buffer[row] = amplitudes[ids[off + row]];
-          os.write(buffer.data(), count * sizeof(float));
+      faiss::InvertedLists::ScopedIds ids(&lists, i);
+      for (size_t off = 0; off < sz; off += idBuffer.size()) {
+        size_t count = std::min(idBuffer.size(), sz - off);
+        for (size_t row = 0; row < count; row++) {
+          assert(ids[off + row] >= 0 && ids[off + row] < ntotal);
+          idBuffer[row] = (uint32_t)ids[off + row];
         }
+        os.write(idBuffer.data(), count * sizeof(uint32_t));
+      }
+      os.align(8);
+      {
+        faiss::InvertedLists::ScopedCodes codes(&lists, i);
+        os.write(codes.get(), sz * lists.code_size);
+      }
+      os.align(8);
+      if (!amplitudes.empty()) {
+        // Encoded in value-rank order, serialized beside each code's list position.
+        for (size_t off = 0; off < sz; off += amplitudeBuffer.size()) {
+          size_t count = std::min(amplitudeBuffer.size(), sz - off);
+          for (size_t row = 0; row < count; row++) amplitudeBuffer[row] = amplitudes[ids[off + row]];
+          os.write(amplitudeBuffer.data(), count * sizeof(float));
+        }
+        os.align(8);
       }
     }
-    os.align(8);
     VectorAuxListsFooter footer;
     footer.faissHeaderBytes = faissHeaderBytes;
     footer.nlist = (int64_t)lists.nlist;
@@ -844,6 +838,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
     meta.rabitqBits = rabitq ? rabitqBits : 0;
     meta.rotationKind = rabitq ? VectorRotation::FHT_KAC : 0;
     meta.rotationSeed = rabitq ? RABITQ_ROTATION_SEED : 0;
+    meta.faissHeaderBytes = faissHeaderBytes;
     std::string bytes = meta.toBytes();
     info.opaque_meta.assign((const std::byte*)bytes.data(),
                             (const std::byte*)bytes.data() + bytes.size());

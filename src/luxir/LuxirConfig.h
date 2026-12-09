@@ -232,6 +232,11 @@ struct KnnConfig {
   // vector), each released before the next. Applied to
   // KnnQuery::tuning.rescoreRoundBytes; it never changes results.
   int64_t rescore_round_bytes = 64 * 1024 * 1024;
+  // An IVF round on cached storage reads the inverted lists it scans, of
+  // every segment, in one round, in rounds of at most this many bytes (whole
+  // 64 KiB chunks, at least one scan unit), each released once scanned.
+  // Applied to KnnQuery::tuning.listRoundBytes; it never changes results.
+  int64_t list_round_bytes = 64 * 1024 * 1024;
 };
 
 struct ReplicationConfig {

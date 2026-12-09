@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <format>
 #include <map>
 #include <set>
@@ -27,6 +28,7 @@
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
+#include "test/DurableIndexInfo.h"
 #include "test/KnnTestUtils.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -490,9 +492,10 @@ LuxirConfig rescoreConfig(const std::filesystem::path& path, bool cached) {
 }
 
 // `segments` segments: iv_v on every doc, two iv_vs vectors on one doc in four,
-// g_s groups of three docs; IVF overlays on both fields; then deletes of docs
-// near the query.
-void indexRescoreCorpus(const LuxirConfig& config, int segments) {
+// g_s groups of three docs; IVF overlays of `ann` on both fields; then, with
+// `deletes`, deletes of docs near the query.
+void indexRescoreCorpus(const LuxirConfig& config, int segments, const api::VectorAnnDef& ann = rabitqAnn(4),
+                        bool deletes = true) {
   LuxirNode node(config);
   CollectionHelper h(node, "main");
   SchemaBuilder schema;
@@ -502,7 +505,7 @@ void indexRescoreCorpus(const LuxirConfig& config, int segments) {
     f.column = true;
     f.dims = kRescoreDims;
     f.metric = api::VectorMetric::L2;
-    f.ann = rabitqAnn(4);
+    f.ann = ann;
     if (std::string_view(suffix) == "_vs") f.multi = api::FieldDef::MultiMode::DEFAULT;
   }
   schema.set(h.collection());
@@ -516,7 +519,7 @@ void indexRescoreCorpus(const LuxirConfig& config, int segments) {
     ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
   }
   h.commit({"vec.iv_v", "vec.iv_vs"});
-  ASSERT_TRUE(h.deleteByIds({"d123", "d164"}, UpdateMessage::COMMIT).success);
+  if (deletes) { ASSERT_TRUE(h.deleteByIds({"d123", "d164"}, UpdateMessage::COMMIT).success); }
   ASSERT_EQ((size_t)segments, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
 }
 
@@ -532,6 +535,8 @@ struct RescoreRun {
 struct RescoreCase {
   std::string field, knn, request;  // extra knn and request members
   int k = 5;
+  std::string ivf = R"({"min_scan_fraction":0.5})";
+  int near = 123;  // the doc whose vector is the query
 };
 const std::vector<RescoreCase> kRescoreCases = {
     {"iv_v", "", ""},
@@ -545,8 +550,8 @@ const std::vector<RescoreCase> kRescoreCases = {
 RescoreRun rescoreKnn(LuxirNode& node, const RescoreCase& c) {
   auto req = localReq(node.getSearchEngine());
   std::string json = std::string(R"({"collection":"main","get_scores":true,"document_format":"rows","fields":["id"],)")
-      + std::format(R"("limit":{},"query":{{"knn":{{"field":"{}","query":{},"k":{},"ivf":{{"min_scan_fraction":0.5}})",
-                    c.k, c.field, vectorJson(rescoreVector(123)), c.k)
+      + std::format(R"("limit":{},"query":{{"knn":{{"field":"{}","query":{},"k":{},"ivf":{})",
+                    c.k, c.field, vectorJson(rescoreVector(c.near)), c.k, c.ivf)
       + c.knn + "}}" + c.request + "}";
   if (!api::read_json(req->rawRequest(), json, req->mr)) throw std::runtime_error(json);
   req->execute(true);
@@ -561,11 +566,12 @@ RescoreRun rescoreKnn(LuxirNode& node, const RescoreCase& c) {
   return run;
 }
 
-// The mapped files' answers to kRescoreCases.
-std::vector<RescoreRun> directRescores(const std::filesystem::path& path) {
+// The mapped files' answers to `cases`.
+std::vector<RescoreRun> directRescores(const std::filesystem::path& path,
+                                       const std::vector<RescoreCase>& cases = kRescoreCases) {
   LuxirNode direct(rescoreConfig(path, false));
   std::vector<RescoreRun> runs;
-  for (const auto& c : kRescoreCases) {
+  for (const auto& c : cases) {
     runs.push_back(rescoreKnn(direct, c));
     EXPECT_TRUE(runs.back().ok);
     EXPECT_FALSE(runs.back().rows.empty());
@@ -573,11 +579,12 @@ std::vector<RescoreRun> directRescores(const std::filesystem::path& path) {
   return runs;
 }
 
-// Waves of column reads (see SourceLog) on the given columns' files while in scope.
+// Waves of reads (see SourceLog) on the given columns' or other files while in scope.
 struct WatchedColumns {
-  explicit WatchedColumns(const std::vector<Column>& cols) {
+  explicit WatchedColumns(const std::vector<Column>& cols, const std::vector<std::string>& files = {}) {
     std::lock_guard lock(sourceLog().mutex);
     for (const auto& column : cols) sourceLog().watched.insert(column.name);
+    for (const auto& file : files) sourceLog().watched.insert(file);
     sourceLog().delay = std::chrono::milliseconds(5);
   }
   ~WatchedColumns() {
@@ -680,20 +687,23 @@ TEST(KnnScanWindowTest, ivfRescoreRoundsAreBoundedAndFailCleanly) {
     EXPECT_GT(KnnQuery::rescoreRoundsForTests.load() - rounds, 4 * (int64_t)kRescoreCases.size());
   }
   // A cache too small to pin the k=40 search's second stage at once still
-  // serves it in rounds of two chunks.
+  // serves it in rounds of two chunks. Overlay lists are read in rounds of
+  // two chunks too, so the rescore's rounds are what the cache bounds.
   const auto& wide = kRescoreCases.back();
   auto small = rescoreConfig(path, true);
-  small.store.options["cache"]["bytes"] = "4MiB";
+  small.store.options["cache"]["bytes"] = "2MiB";
+  KnnQuery::tuning.listRoundBytes = 2 * KnnQuery::LIST_ROUND_CHUNK;
   {
     KnnQuery::tuning.rescoreRoundBytes = 2 * KnnQuery::RESCORE_ROUND_CHUNK;
     LuxirNode node(small);
     EXPECT_EQ(expected.back(), rescoreKnn(node, wide));
   }
-  KnnQuery::tuning = saved;
+  KnnQuery::tuning.rescoreRoundBytes = saved.rescoreRoundBytes;
   {
     LuxirNode node(small);
     EXPECT_FALSE(rescoreKnn(node, wide).ok);
   }
+  KnnQuery::tuning = saved;
   LuxirNode node(rescoreConfig(path, true));
   auto cols = columns(node, "iv_v");
   ASSERT_EQ(10u, cols.size());
@@ -701,6 +711,266 @@ TEST(KnnScanWindowTest, ivfRescoreRoundsAreBoundedAndFailCleanly) {
   EXPECT_FALSE(rescoreKnn(node, kRescoreCases[0]).ok);
   sourceLog().fail(cols[3].name, false);
   EXPECT_EQ(expected[0], rescoreKnn(node, kRescoreCases[0]));
+}
+
+namespace {
+
+struct OverlayFile {
+  std::string name;
+  uint64_t size;
+};
+
+// The IVF overlay files of `field`, one per segment.
+std::vector<OverlayFile> overlayFiles(LuxirNode& node, std::string_view field) {
+  CollectionHelper h(node, "main");
+  auto durable = readDurableIndexInfo(h.getIndexWriter()->dir);
+  std::string name = "vec." + std::string(field);
+  std::vector<OverlayFile> files;
+  for (const auto& segment : durable->segments) {
+    for (const auto& overlay : segment.overlays) {
+      if (overlay.name == name) files.push_back({std::string(overlay.files[0].name), overlay.files[0].size});
+    }
+  }
+  return files;
+}
+
+std::vector<std::string> namesOf(const std::vector<OverlayFile>& files) {
+  std::vector<std::string> names;
+  for (const auto& file : files) names.push_back(file.name);
+  return names;
+}
+
+// The path of a file under `root`.
+std::filesystem::path findFile(const std::filesystem::path& root, std::string_view name) {
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+    if (entry.path().filename() == name) return entry.path();
+  }
+  throw std::runtime_error(std::format("no file {}", name));
+}
+
+std::string readFile(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+// A low-nprobe search: one breadth round over few lists.
+const RescoreCase kNarrowCase{"iv_v", "", "", 5, R"({"nprobe":2})"};
+
+// Loads every segment's iv_v overlay through the node's reader, as a search would.
+void loadOverlays(LuxirNode& node) {
+  CollectionHelper h(node, "main");
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  for (auto& segment : reader->segments()) {
+    auto aux = segment.getAuxReader("vec.iv_v");
+    ASSERT_NE(nullptr, dynamic_cast<VectorAuxReader*>(aux.get()));
+    dynamic_cast<VectorAuxReader*>(aux.get())->getFaissIndex();
+  }
+}
+
+}  // namespace
+
+// An IVF search over cached overlays reads every overlay's FAISS header, list
+// sizes and footer in one round, then the lists a breadth round scans, of
+// every segment, in one round: without deletes, at most two waves of overlay reads
+// whatever the number of segments, and at most four with the rescore's. It
+// reads the probed lists rather than the files, nothing when warm, and
+// returns what the mapped files return, deletes, filters, multi-valued fields
+// and groups included.
+TEST(KnnScanWindowTest, ivfOverlayReadsProbedListsInSharedRounds) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(/*minTraining=*/16);
+  std::vector<RescoreCase> cases = kRescoreCases;
+  cases.push_back(kNarrowCase);
+  struct Corpus {
+    api::VectorAnnDef ann;
+    int segments;
+    bool deletes;
+  };
+  for (const auto& corpus : std::vector<Corpus>{{rabitqAnn(16, 4), 1, false}, {rabitqAnn(16, 4), 2, false},
+                                                {rabitqAnn(16, 4), 10, false}, {pqAnn(16, 64, 4), 10, false},
+                                                {rabitqAnn(16, 4), 10, true}, {pqAnn(16, 64, 4), 10, true}}) {
+    bool rabitq = corpus.ann.codec == api::VectorAnnDef::Codec::RABITQ;
+    SCOPED_TRACE(std::format("{} {} segments deletes {}", rabitq ? "rabitq" : "pq", corpus.segments, corpus.deletes));
+    auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+    auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+    indexRescoreCorpus(rescoreConfig(path, false), corpus.segments, corpus.ann, corpus.deletes);
+    auto expected = directRescores(path, cases);
+    std::vector<OverlayFile> files;
+    std::vector<std::string> columnFiles;
+    {
+      LuxirNode node(rescoreConfig(path, false));
+      files = overlayFiles(node, "iv_v");
+      for (const auto& column : columns(node, "iv_v")) columnFiles.push_back(column.name);
+    }
+    ASSERT_EQ((size_t)corpus.segments, files.size());
+    auto watchedFiles = namesOf(files);
+    watchedFiles.insert(watchedFiles.end(), columnFiles.begin(), columnFiles.end());
+    {
+      // The whole request, overlays and columns: two waves of overlay reads
+      // and at most two of the rescore's.
+      LuxirNode cold(rescoreConfig(path, true));  // nothing resident
+      WatchedColumns watch({}, watchedFiles);
+      sourceLog().clear();
+      EXPECT_EQ(expected.back(), rescoreKnn(cold, kNarrowCase));
+      EXPECT_LE(watch.waves(), corpus.deletes ? 6 : 4);
+    }
+    {
+      // The overlays alone: the open's round, then the breadth round's (under
+      // deletes, its live-size passes too).
+      LuxirNode cold(rescoreConfig(path, true));
+      WatchedColumns watch({}, namesOf(files));
+      KnnQuery::Stats stats;
+      SearchOverridesGuard statsGuard(KnnQuery::statsForTests);
+      KnnQuery::statsForTests = &stats;
+      sourceLog().clear();
+      EXPECT_EQ(expected.back(), rescoreKnn(cold, kNarrowCase));
+      // A small file's lists can share the open's chunks: one wave.
+      EXPECT_GE(watch.waves(), 1);
+      EXPECT_LE(watch.waves(), corpus.deletes ? 4 : 2);
+      // Each file's header, list sizes and footer chunks, plus the chunks of
+      // the lists scanned; at low nprobe, under half of 4-bit RaBitQ files.
+      uint64_t read = 0, size = 0, bound = 0, entryBytes = 0;
+      for (const auto& file : files) {
+        auto ops = sourceLog().within(file.name, 0, file.size);
+        expectEachByteOnce(ops);
+        read += bytesOf(ops);
+        size += file.size;
+        auto bytes = readFile(findFile(path, file.name));
+        auto footer = VectorAuxListsFooter::fromFileTail(bytes.data(), bytes.size(), file.name);
+        bound += (footer.listsOffset() / kChunkBytes + 2) * kChunkBytes;
+        entryBytes = footer.listBytes(1);
+      }
+      bound += (uint64_t)stats.codesVisited.load() * entryBytes + (uint64_t)stats.lists.load() * 2 * kChunkBytes;
+      EXPECT_LE(read, bound);
+      if (rabitq) { EXPECT_LT(read * 2, size); }
+    }
+    // Warm: nothing read.
+    LuxirNode node(rescoreConfig(path, true));
+    EXPECT_EQ(expected.back(), rescoreKnn(node, kNarrowCase));
+    sourceLog().clear();
+    EXPECT_EQ(expected.back(), rescoreKnn(node, kNarrowCase));
+    for (const auto& file : files) EXPECT_TRUE(sourceLog().within(file.name, 0, file.size).empty());
+    for (size_t i = 0; i < cases.size(); i++) {
+      EXPECT_EQ(expected[i], rescoreKnn(node, cases[i])) << cases[i].knn << cases[i].request << cases[i].ivf;
+    }
+  }
+}
+
+// A tiny listRoundBytes reads the lists in many bounded rounds and returns the
+// same answers. Overlays are never pinned past a round, so a cache smaller
+// than all of them still serves searches. A failed overlay read, at load or of
+// a list, fails the search, and the next search succeeds.
+TEST(KnnScanWindowTest, ivfOverlayRoundsAreBoundedAndFailCleanly) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(/*minTraining=*/16);
+  auto saved = KnnQuery::tuning;
+  auto restore = scope_guard([&] { KnnQuery::tuning = saved; });
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  indexRescoreCorpus(rescoreConfig(path, false), 10, rabitqAnn(16, 4));
+  std::vector<RescoreCase> cases = kRescoreCases;
+  cases.push_back(kNarrowCase);
+  auto expected = directRescores(path, cases);
+  uint64_t defaultPeak;
+  {
+    LuxirNode node(rescoreConfig(path, true));
+    KnnQuery::listRoundPeakChunksForTests = 0;
+    for (size_t i = 0; i < cases.size(); i++) EXPECT_EQ(expected[i], rescoreKnn(node, cases[i])) << i;
+    defaultPeak = KnnQuery::listRoundPeakChunksForTests.load();
+  }
+  {
+    // A round per list.
+    KnnQuery::tuning.listRoundBytes = 1;
+    SearchOverridesGuard grain(KnnQuery::scanTaskGrainVectors);
+    KnnQuery::scanTaskGrainVectors = 1;
+    LuxirNode node(rescoreConfig(path, true));
+    KnnQuery::listRoundPeakChunksForTests = 0;
+    int64_t rounds = KnnQuery::listRoundsForTests.load();
+    for (size_t i = 0; i < cases.size(); i++) EXPECT_EQ(expected[i], rescoreKnn(node, cases[i])) << i;
+    EXPECT_GT(KnnQuery::listRoundsForTests.load() - rounds, 4 * (int64_t)cases.size());
+    EXPECT_LE(KnnQuery::listRoundPeakChunksForTests.load(), 4u);
+    EXPECT_LT(KnnQuery::listRoundPeakChunksForTests.load(), defaultPeak);
+  }
+  KnnQuery::tuning = saved;
+  auto small = rescoreConfig(path, true);
+  small.store.options["cache"]["bytes"] = "4MiB";
+  {
+    LuxirNode node(small);
+    uint64_t overlays = 0;
+    for (const auto& file : overlayFiles(node, "iv_v")) overlays += file.size;
+    EXPECT_GT(overlays, 4u << 20);
+    EXPECT_EQ(expected.back(), rescoreKnn(node, kNarrowCase));
+    KnnQuery::tuning.listRoundBytes = 1 << 20;
+    KnnQuery::tuning.rescoreRoundBytes = 2 * KnnQuery::RESCORE_ROUND_CHUNK;
+    EXPECT_EQ(expected[0], rescoreKnn(node, cases[0]));
+    KnnQuery::tuning = saved;
+  }
+  std::vector<OverlayFile> files;
+  auto failAll = [&](bool fail) { for (const auto& file : files) sourceLog().fail(file.name, fail); };
+  {
+    LuxirNode node(rescoreConfig(path, true));
+    files = overlayFiles(node, "iv_v");
+    failAll(true);
+    EXPECT_FALSE(rescoreKnn(node, kNarrowCase).ok);  // the overlays' load
+    failAll(false);
+    EXPECT_EQ(expected.back(), rescoreKnn(node, kNarrowCase));
+  }
+  LuxirNode loaded(rescoreConfig(path, true));
+  loadOverlays(loaded);
+  failAll(true);
+  EXPECT_FALSE(rescoreKnn(loaded, kNarrowCase).ok);  // the lists
+  failAll(false);
+  EXPECT_EQ(expected.back(), rescoreKnn(loaded, kNarrowCase));
+}
+
+// A list's RaBitQ amplitudes are validated on its first scan: a corrupt one
+// fails every search that reaches its list, on mapped and cached files, and
+// searches of other lists still succeed.
+TEST(KnnScanWindowTest, corruptAmplitudeFailsOnlySearchesReachingItsList) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(/*minTraining=*/16);
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  indexRescoreCorpus(rescoreConfig(path, false), 1, rabitqAnn(16), /*deletes=*/false);
+  std::filesystem::path file;
+  {
+    LuxirNode node(rescoreConfig(path, false));
+    auto files = overlayFiles(node, "iv_v");
+    ASSERT_EQ(1u, files.size());
+    file = findFile(path, files[0].name);
+  }
+  // Doc 123 is rank 123. Corrupt the first amplitude of its list, and find a
+  // doc in another list.
+  auto bytes = readFile(file);
+  auto footer = VectorAuxListsFooter::fromFileTail(bytes.data(), bytes.size(), "iv_v");
+  const int64_t* sizes = (const int64_t*)(bytes.data() + footer.sizesOffset());
+  uint64_t offset = footer.listsOffset(), corrupt = 0;
+  int other = -1;
+  for (int64_t list = 0; list < footer.nlist; list++) {
+    auto n = (uint64_t)sizes[list];
+    const uint32_t* ids = (const uint32_t*)(bytes.data() + offset);
+    if (std::find(ids, ids + n, 123u) != ids + n) corrupt = offset + footer.amplitudesOffsetIn(n);
+    else if (n > 0 && other < 0) other = (int)ids[0];
+    offset += footer.listBytes(n);
+  }
+  ASSERT_NE(0u, corrupt);
+  ASSERT_GE(other, 0);
+  float bad = -1;
+  std::memcpy(bytes.data() + corrupt, &bad, sizeof(bad));
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), (std::streamsize)bytes.size());
+  }
+  const RescoreCase reaching{"iv_v", "", "", 5, R"({"nprobe":1})", 123};
+  const RescoreCase elsewhere{"iv_v", "", "", 5, R"({"nprobe":1})", other};
+  for (bool cached : {false, true}) {
+    SCOPED_TRACE(cached ? "cached" : "mapped");
+    LuxirNode node(rescoreConfig(path, cached));
+    EXPECT_TRUE(rescoreKnn(node, elsewhere).ok);
+    EXPECT_FALSE(rescoreKnn(node, reaching).ok);
+    EXPECT_FALSE(rescoreKnn(node, reaching).ok);
+    EXPECT_TRUE(rescoreKnn(node, elsewhere).ok);
+  }
 }
 
 // Returning a vector field from a cached file pins only the returned docs'
