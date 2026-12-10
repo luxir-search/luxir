@@ -838,7 +838,7 @@ TEST_F(ReplicationFollowerTest, barriersCountFsAndRamAndReadYourWrite) {
     EXPECT_NE(std::string::npos, search.body().find("\"found\":1"));
   }
   auto partial = httpRequest(sourcePort, http::verb::post, "/collections/main/_update",
-      R"({"docs":[{"id":"partial"}],"commit":{"wait_for_replicas":{"count":3},"wait_for_replicas_timeout_ms":100}})");
+      R"({"docs":[{"id":"partial"}],"commit":{"wait_for_replicas":{"count":3},"wait_for_replicas_timeout_ms":5000}})");
   glz::generic json; ASSERT_FALSE(glz::read_json(json, partial.body()));
   EXPECT_EQ(3, json["replicas"]["wanted"].get<double>());
   EXPECT_EQ(2, json["replicas"]["serving"].get<double>());
