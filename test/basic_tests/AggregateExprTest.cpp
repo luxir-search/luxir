@@ -19,6 +19,8 @@
 #include "luxir/util/HyperLogLog.h"
 #include "luxir/util/TDigest.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
+#include "luxir/value/ValueExprParser.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -3406,4 +3408,139 @@ TEST_F(AggregateExprTest, doubleExtremesOrderSignedZeros) {
   ASSERT_NE(nullptr, result);
   EXPECT_TRUE(std::signbit(std::get<api::ArrVal>(result->ops.at("min")->kind).v.at(0).asDouble()));
   EXPECT_FALSE(std::signbit(std::get<api::ArrVal>(result->ops.at("max")->kind).v.at(0).asDouble()));
+}
+
+// A multi-valued numeric column holding one value per document in a segment
+// binds its reducers (sum, min, max, avg) to that value. Results match the
+// per-document array path and a single-valued field with the same data, at
+// the root, per facet bucket (every inline mode and feed), and in value
+// programs used for sorting and rescoring; a segment with a document holding
+// two values falls back.
+TEST_F(AggregateExprTest, singleValueSegmentsBindReducersToTheColumn) {
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  int next = 0;
+  auto addSegment = [&](int docs, bool twoValues) {
+    std::vector<Doc> batch;
+    for (int i = 0; i < docs; i++, next++) {
+      Doc doc = flatdoc("id", std::to_string(next), "cat_s", next % 3 == 0 ? "a" : next % 3 == 1 ? "b" : "c");
+      if (next % 7 != 3) {  // some documents lack the fields
+        double x = next % 11 == 5 ? -0.0 : (next % 2 ? -1.0 : 1.0) * (0.1 * next + 1e-3 * (next % 13));
+        int64_t n = (next % 2 ? -1 : 1) * (int64_t)next * 1000003;
+        float f = (float)x;
+        doc.push_back({"a_d", x});
+        doc.push_back({"n_i", n});
+        doc.push_back({"f_f", (double)f});
+        bool two = twoValues && i == docs / 2;
+        doc.push_back({"a_ds", two ? std::vector<double>{x, x + 0.5} : std::vector<double>{x}});
+        doc.push_back({"n_is", two ? vec_i(n, n + 7) : vec_i(n)});
+        doc.push_back({"f_fs", two ? std::vector<double>{(double)f, (double)f + 0.5} : std::vector<double>{(double)f}});
+      }
+      batch.push_back(doc);
+    }
+    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  };
+  addSegment(40, false);
+  addSegment(25, false);
+  addSegment(30, false);
+  ASSERT_TRUE(helper.deleteByIds({"2", "45", "80"}, UpdateMessage::COMMIT).success);
+
+  // {multi-valued expression, single-valued expression}
+  const std::vector<std::pair<std::string, std::string>> metrics{
+      {"sum(sum(a_ds))", "sum(a_d)"},
+      {"sum(sum(a_ds)) / sum(count(a_ds))", "sum(a_d) / sum(count(a_d))"},
+      {"max(max(a_ds))", "max(a_d)"},
+      {"min(min(a_ds))", "min(a_d)"},
+      {"avg(sum(a_ds))", "avg(a_d)"},
+      {"sum(avg(a_ds))", "sum(a_d + 0.0)"},
+      {"max(min(a_ds) * 2 + 1)", "max(a_d * 2 + 1)"},
+      {"sum(sum(n_is))", "sum(n_i)"},
+      {"max(max(n_is))", "max(n_i)"},
+      {"min(min(n_is))", "min(n_i)"},
+      {"avg(max(n_is))", "avg(n_i)"},
+      {"sum(sum(f_fs))", "sum(f_f)"},
+      {"max(max(f_fs))", "max(f_f)"},
+  };
+  auto opsJson = [&](bool multi) {
+    std::string ops;
+    for (size_t i = 0; i < metrics.size(); i++) {
+      if (i) ops += ",";
+      ops += "\"m" + std::to_string(i) + "\":\"" + (multi ? metrics[i].first : metrics[i].second) + "\"";
+    }
+    return "{" + ops + "}";
+  };
+  auto run = [&](bool multi, bool fast, FacetSubOpInlineMode mode, FacetFeedStrategy feed) {
+    SearchOverridesGuard guard(forcedFacetSubOpInline, forcedFacetFeedStrategy);
+    forcedFacetSubOpInline = mode;
+    forcedFacetFeedStrategy = feed;
+    BoundValueProgram::disableSingleValueColumnsForTests = !fast;
+    auto ops = opsJson(multi);
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(api::build::arenaStr(req->mr, R"({"limit":0,"ops":)" + ops.substr(0, ops.size() - 1)
+        + R"(,"f":{"field_facet":{"field":"cat_s","limit":-1,"ops":)" + ops + "}}}}"),
+        req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    BoundValueProgram::disableSingleValueColumnsForTests = false;
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->ok() ? renderSearchResponseBody(req->responses[0]->proto) : std::string();
+  };
+  using Mode = FacetSubOpInlineMode;
+  using Feed = FacetFeedStrategy;
+  const std::vector<std::pair<Mode, Feed>> routes{
+      {Mode::AUTO, Feed::AUTO}, {Mode::ALL, Feed::AUTO},
+      {Mode::SORT_KEY_ONLY, Feed::BUCKET_DOMAINS}, {Mode::SORT_KEY_ONLY, Feed::STRING_COLUMN_REPLAY}};
+  auto sortAndRescore = [&](std::string_view sort, std::string_view rescore, bool fast) {
+    BoundValueProgram::disableSingleValueColumnsForTests = !fast;
+    auto req = localReq(helper.getSearchEngine());
+    auto& root = req->collection("main");
+    auto& sorted = root.topDocs("sorted").allQuery().limit(-1).fields({"id"});
+    qb::sort(sorted, sort, qb::DESC);
+    qb::sort(sorted, "id", qb::ASC);
+    root.topDocs("rescored").exprQuery(
+        "rescore(n_i:*, expr=" + std::string(rescore) + ")").limit(-1).fields({"id"}).getScores();
+    req->execute(false);
+    BoundValueProgram::disableSingleValueColumnsForTests = false;
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->ok() ? renderSearchResponseBody(req->responses[0]->proto) : std::string();
+  };
+  auto boundSingle = [&](std::string_view expression) {
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    google::protobuf::Arena arena;
+    ValueExprOptions options{helper.collection().getSchema().get(), {}};
+    auto* program = ValueExprParser(options, arena).parse(expression);
+    MemPool pool;
+    std::vector<bool> single;
+    for (auto& segment : reader->segments()) {
+      auto* bound = program->bind(pool, segment, program->resolveFields(pool, *reader));
+      single.push_back(bound->nodes[program->rootNode].singleValueColumn != UINT32_MAX);
+    }
+    return single;
+  };
+
+  EXPECT_EQ((std::vector<bool>{true, true, true}), boundSingle("max(a_ds)"));
+  EXPECT_EQ((std::vector<bool>{true, true, true}), boundSingle("sum(n_is)"));
+  for (auto [mode, feed] : routes) {
+    SCOPED_TRACE((int)mode * 10 + (int)feed);
+    auto expected = run(true, false, mode, feed);
+    EXPECT_EQ(expected, run(true, true, mode, feed));
+    EXPECT_EQ(expected, run(false, true, mode, feed));
+  }
+  // The single-valued sort keys are expressions too, so both sort the same way.
+  for (auto [multi, single] : {std::pair{"max(a_ds)", "max(a_d, a_d)"}, {"sum(n_is)", "(n_i + 0)"}}) {
+    SCOPED_TRACE(multi);
+    auto expected = sortAndRescore(multi, std::string(multi) + " * 2 + 1", false);
+    EXPECT_EQ(expected, sortAndRescore(multi, std::string(multi) + " * 2 + 1", true));
+    EXPECT_EQ(expected, sortAndRescore(single, std::string(single) + " * 2 + 1", true));
+  }
+
+  // A segment where one document holds two values reads the arrays.
+  addSegment(20, true);
+  EXPECT_EQ((std::vector<bool>{true, true, true, false}), boundSingle("max(a_ds)"));
+  for (auto [mode, feed] : routes) {
+    SCOPED_TRACE((int)mode * 10 + (int)feed);
+    EXPECT_EQ(run(true, false, mode, feed), run(true, true, mode, feed));
+  }
+  EXPECT_EQ(sortAndRescore("max(a_ds)", "avg(a_ds) * 2 + 1", false),
+            sortAndRescore("max(a_ds)", "avg(a_ds) * 2 + 1", true));
 }
