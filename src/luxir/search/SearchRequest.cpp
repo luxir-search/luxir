@@ -284,11 +284,12 @@ void SearchRequest::logIfSlow(std::chrono::steady_clock::time_point end) {
     }
   }
   const auto& error = lastResponse->proto.error;
-  LOG_WARN("slow search: tenant='{}' collection='{}' request_id='{}' took={:.1f}ms queued={:.1f}ms "
-           "outcome={} segments={} max_parallel={} ops=[{}] warnings={} request={}",
-           tenant, proto.collection, proto.request_id, logs::millis(nanos), logs::millis(queuedNanos),
-           error ? std::string(error->code) : std::string("ok"), reader ? reader->segments().size() : 0,
-           maxParallel, ops, warnings.size(), source);
+  LOG_DEFERRED(&deferredLogs, warn,
+               "slow search: tenant='{}' collection='{}' request_id='{}' took={:.1f}ms queued={:.1f}ms "
+               "outcome={} segments={} max_parallel={} ops=[{}] warnings={} request={}",
+               tenant, proto.collection, proto.request_id, logs::millis(nanos), logs::millis(queuedNanos),
+               error ? std::string(error->code) : std::string("ok"), reader ? reader->segments().size() : 0,
+               maxParallel, ops, warnings.size(), source);
 }
 
 void SearchRequest::replyCallback(SearchResponse& response) {
@@ -346,6 +347,11 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
     if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
     if (counting) count(lastResponse->proto.error ? MetricOutcome::ERROR : MetricOutcome::OK, end);
     logIfSlow(end);
+    // Log lines are formatted now but written after the reply: a log write
+    // can block on a contended disk, and the client must not wait on it.
+    // reply() may delete *this*, so the lines move to a local first.
+    logs::DeferredLog afterReply;
+    deferredLogs.moveTo(afterReply);
     reply(*lastResponse);  // may delete *this*; nothing after this call
   }
 }

@@ -30,6 +30,7 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/util/Clock.h"
 #include "luxir/util/DateTime.h"
+#include "luxir/util/log.h"
 #include "luxir/util/proto.h"
 
 namespace luxir {
@@ -195,6 +196,10 @@ public:
   // copied onto the FINAL response's SearchResponse.warnings.  Message views
   // point into requestPool, which outlives response serialization.
   std::vector<api::Warning> warnings;
+  // Log lines about this request (slow search, failure, slow reader refresh),
+  // written only after its final reply is sent so a blocked log write never
+  // delays the response.
+  logs::DeferredLog deferredLogs;
   // Optional sink for explain; filled by actual parse/lowering, never execution.
   std::vector<std::string>* resolvedFields = nullptr;
 

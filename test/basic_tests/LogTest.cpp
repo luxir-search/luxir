@@ -10,9 +10,13 @@
 #include "luxir/server/LuxirNode.h"
 #include "luxir/server/NodeSummary.h"
 #include "luxir/util/log.h"
+#include "spdlog/sinks/callback_sink.h"
 #include "spdlog/sinks/ostream_sink.h"
+#include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
 
 using namespace luxir;
+using namespace luxir::test;
 
 namespace {
 
@@ -109,4 +113,33 @@ TEST(LogTest, nodeSummaryReportsTheInterval) {
   EXPECT_TRUE(line.starts_with("node summary ")) << line;
   EXPECT_NE(line.find("search n=0 "), std::string::npos) << line;
   EXPECT_NE(line.find(" index_ram="), std::string::npos) << line;
+}
+
+// A log write can block on a contended disk: the slow-search line is written
+// only after the final reply, so it never delays the response.
+TEST(LogTest, slowSearchIsLoggedAfterTheReply) {
+  CollectionHelper helper;
+  helper.index(flatdoc("id", std::string("1"), "foo_w", "brown cow"), UpdateMessage::COMMIT);
+  auto& settings = logs::settings();
+  int64_t saved = settings.slowSearchMs;
+  settings.slowSearchMs = 0;  // every search is slow
+  auto previous = spdlog::default_logger();
+  LocalReq* current = nullptr;
+  std::vector<size_t> repliesAtLog;  // replies the request had sent when its line was written
+  spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+      "captured", std::make_shared<spdlog::sinks::callback_sink_mt>([&](const spdlog::details::log_msg& msg) {
+        if (std::string_view(msg.payload.data(), msg.payload.size()).starts_with("slow search: "))
+          repliesAtLog.push_back(current->responses.size());
+      })));
+  {
+    auto req = localReq(helper.getSearchEngine());
+    current = &*req;
+    req->collection("main").requestId("slow-1");
+    req->topDocs("q").matchQuery("foo_w", "brown").limit(10);
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+  }
+  spdlog::set_default_logger(previous);
+  settings.slowSearchMs = saved;
+  EXPECT_EQ(repliesAtLog, std::vector<size_t>{1});
 }

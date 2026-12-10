@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Haven't settled on what type of logger to use... but need something better in the meantime just for debugging.
@@ -90,6 +91,53 @@ public:
   }
 };
 
+// Log lines formatted on a request's path but written only once its response
+// is out (LOG_DEFERRED). A log write can block: under disk pressure a write to
+// the log file waits on the filesystem journal for seconds, and a request
+// thread that logs before replying holds its client that long. Whatever still
+// holds lines when it is destroyed writes them then, in the order added.
+class DeferredLog {
+  struct Line {
+    spdlog::source_loc loc;
+    spdlog::level::level_enum level;
+    std::string text;
+  };
+  std::mutex mtx;
+  std::vector<Line> lines;  // guarded by mtx
+
+  std::vector<Line> take() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return std::exchange(lines, {});
+  }
+
+public:
+  DeferredLog() = default;
+  DeferredLog(const DeferredLog&) = delete;
+  DeferredLog& operator=(const DeferredLog&) = delete;
+  ~DeferredLog() { write(); }
+
+  void add(spdlog::source_loc loc, spdlog::level::level_enum level, std::string text) {
+    std::lock_guard<std::mutex> lock(mtx);
+    lines.push_back({loc, level, std::move(text)});
+  }
+  // Hands the held lines to `to`, after any it holds: an object about to be
+  // freed (a request, by its own reply) passes them to a local.
+  void moveTo(DeferredLog& to) {
+    auto taken = take();
+    std::lock_guard<std::mutex> lock(to.mtx);
+    for (auto& line : taken) to.lines.push_back(std::move(line));
+  }
+  // Writes the held lines now.
+  void write() noexcept {
+    for (const auto& line : take()) {
+      try {
+        spdlog::default_logger_raw()->log(line.loc, line.level, line.text);
+      } catch (...) {
+      }
+    }
+  }
+};
+
 // Line formats for the default logger: "text" (one human-readable line) or
 // "json" (one JSON object per line). Timestamps are UTC, ISO 8601 with
 // microseconds. Throws std::invalid_argument for any other name.
@@ -110,6 +158,32 @@ void appendJsonEscaped(std::string& out, std::string_view text);
       if (luxirLogSkipped_) LOG_MACRO(fmt_ " (+{} similar held back)" __VA_OPT__(,) __VA_ARGS__,   \
                                       luxirLogSkipped_);                                            \
       else LOG_MACRO(fmt_ __VA_OPT__(,) __VA_ARGS__);                                               \
+    }                                                                                               \
+  } while (0)
+
+// Formats a line at spdlog level LEVEL (info, warn, err, ...) into a
+// DeferredLog* now and writes it once that log is written; a null log writes
+// it at once.
+#define LOG_DEFERRED(deferred_, LEVEL, ...)                                                         \
+  do {                                                                                              \
+    if (spdlog::should_log(spdlog::level::LEVEL)) {                                                 \
+      ::spdlog::source_loc luxirLogLoc_{__FILE__, __LINE__, SPDLOG_FUNCTION};                       \
+      if (::luxir::logs::DeferredLog* luxirDeferred_ = (deferred_))                                 \
+        luxirDeferred_->add(luxirLogLoc_, spdlog::level::LEVEL, fmt::format(__VA_ARGS__));          \
+      else spdlog::default_logger_raw()->log(luxirLogLoc_, spdlog::level::LEVEL, __VA_ARGS__);      \
+    }                                                                                               \
+  } while (0)
+
+// LOG_LIMITED for LOG_DEFERRED: the rate limit applies when the line is
+// formatted.
+#define LOG_LIMITED_DEFERRED(deferred_, LEVEL, fmt_, ...)                                          \
+  do {                                                                                              \
+    static ::luxir::logs::RateLimit luxirLogLimit_;                                                \
+    uint64_t luxirLogSkipped_ = 0;                                                                  \
+    if (luxirLogLimit_.allow(luxirLogSkipped_)) {                                                   \
+      if (luxirLogSkipped_) LOG_DEFERRED(deferred_, LEVEL, fmt_ " (+{} similar held back)"          \
+                                         __VA_OPT__(,) __VA_ARGS__, luxirLogSkipped_);              \
+      else LOG_DEFERRED(deferred_, LEVEL, fmt_ __VA_OPT__(,) __VA_ARGS__);                          \
     }                                                                                               \
   } while (0)
 
