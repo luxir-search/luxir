@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <vector>
 #include "CacheCore.h"
 
@@ -22,6 +23,7 @@ class Round {
   std::vector<CacheRead> advisory;
   Phase phase = Phase::BUILDING;
   void checkSettled() const;
+  bool reread(std::unique_lock<std::mutex>& lock) noexcept;
 public:
   Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
         ReadRole role, std::shared_ptr<PinAccount> account, ReadContextPtr context = {});

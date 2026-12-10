@@ -1978,9 +1978,9 @@ private:
     auto& engine = node_.getSearchEngine();
     auto* sreq = luxir::arenaCreate<HttpSearchRequest>(
         *arena, engine, std::move(requestState), shared_from_this(), *arena, requestStart_);
-    if (!sreq->proto.min_commit.empty()) {
-      sreq->waitCancellation = waitCancellation;
-    }
+    // The session's stop source fires when the connection fails or closes, or the server stops:
+    // it ends a min_commit wait and the search's reads.
+    sreq->bindCancellation(waitCancellation);
     sreq->format = format;
     sreq->requireSource = docsSource_;
     sreq->docsState.multiOp = docsMultiOp;

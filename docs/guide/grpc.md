@@ -91,6 +91,12 @@ One request contains:
   `--search.fanout-sibling-grain-us` sets the minimum share with only idle SMT
   siblings (default 1000 us); `-1` disables publication in that tier.
 
+A call deadline bounds the cold storage reads of every search on the call:
+with the range cache layer, reads not started by then are given up and the
+search fails `UNAVAILABLE` / `deadline_exceeded`. Cancelling the call ends its
+searches' reads the same way. The deadline does not yet bound other work; see
+[operations](operations.md#opt-in-range-cache).
+
 Unlike HTTP, gRPC does not have the root `top_docs` shorthand. Populate the
 `ops` map explicitly. It also does not use HTTP's document-line
 `response_format=docs`; gRPC messages are already framed.

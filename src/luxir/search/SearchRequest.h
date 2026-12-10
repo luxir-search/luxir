@@ -156,6 +156,9 @@ public:
   std::shared_ptr<IndexReader> reader;
 private:
   ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
+  // The request's deadline and stop token, for the sources of every fill its read scopes start.
+  // Set by bindCancellation before dispatch; fills keep it alive after the request ends.
+  std::shared_ptr<ReadContext> readContext;
 public:
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
@@ -228,8 +231,21 @@ public:
   virtual ~SearchRequest();
 
   ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins));
+    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext);
   }
+
+  // The transport's cancellation (client gone, server stopping) and call deadline; set before
+  // dispatch. Cancellation ends a min_commit wait and term reads as before. Both reach the sources
+  // of the request's cold reads, which give up an op nobody waits for any more, so a read round
+  // ends soon after the deadline or a cancel (only transfers under way finish).
+  void bindCancellation(std::stop_source cancellation,
+                        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) {
+    waitCancellation = std::move(cancellation);
+    readContext->stop = waitCancellation.get_token();
+    readContext->deadline = deadline;
+  }
+  // When the transport stops waiting for the request; max() for none.
+  std::chrono::steady_clock::time_point deadline() const noexcept { return readContext->deadline; }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }

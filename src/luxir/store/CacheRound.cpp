@@ -69,8 +69,40 @@ void Round::wait() noexcept {
   assert(phase != Phase::BUILDING);
   if (phase != Phase::SUBMITTED) return;
   std::unique_lock lock(results->mutex);
-  results->changed.wait(lock, [&] { return results->settled == results->slots.size(); });
+  do results->changed.wait(lock, [&] { return results->settled == results->slots.size(); });
+  while (reread(lock));
   phase = Phase::SETTLED;
+}
+
+// A slot that joined a fill whose source gave up on another reader's expired context failed for that
+// reader, not this one: while this round's own context holds, read such slots again in a new fill.
+bool Round::reread(std::unique_lock<std::mutex>& lock) noexcept {
+  if (context && context->expired()) return false;
+  try {
+    std::vector<size_t> slots;
+    for (size_t i = 0; i < results->slots.size(); ++i) {
+      auto& error = results->slots[i].error;
+      if (!error) continue;
+      try { std::rethrow_exception(error); }
+      catch (const ReadAbandonedError&) { slots.push_back(i); }
+      catch (...) {}
+    }
+    if (slots.empty()) return false;
+    std::vector<CacheRead> again;
+    again.reserve(slots.size());
+    for (auto slot : slots) again.push_back(required[slot]);
+    CacheDone done = [results = results, slots](size_t slot, ReadView view, std::exception_ptr error) noexcept {
+      results->complete(slots[slot], view, error);
+    };
+    for (auto slot : slots) results->slots[slot] = {};
+    results->settled -= slots.size();
+    lock.unlock();  // The core may complete inline.
+    core->submit(*ledger, again, {}, std::move(done), context);
+    lock.lock();
+    return true;
+  } catch (...) {
+    return false;  // Allocation failed before any slot was reset: the abandoned errors stand.
+  }
 }
 
 void Round::checkSettled() const {

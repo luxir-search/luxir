@@ -170,6 +170,14 @@ struct DelayingReadSource::State {
       nextByte = begin + duration;
       due = nextByte;
     }
+    if (op.context) {
+      // Latency is waiting to start: past the reader's deadline or stop, give the op up (ReadContext).
+      std::mutex waiting;
+      std::condition_variable_any woken;
+      std::unique_lock lock(waiting);
+      woken.wait_until(lock, op.context->stop, std::min(due, op.context->deadline), [] { return false; });
+      op.context->check();
+    }
     std::this_thread::sleep_until(due);
     if (delay.throttleEvery && (sequence + 1) % delay.throttleEvery == 0) {
       throw std::system_error(EAGAIN, std::generic_category(), "injected read throttling");

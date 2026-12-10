@@ -208,6 +208,15 @@ read-only and checked wrappers remain outside the configured layers.
   the original error. Retry the request after freshness catches up; the failed
   request never substitutes a newer snapshot. This is distinct from replication's
   `NOT_FOUND` / `snapshot_expired`.
+- `UNAVAILABLE` / `deadline_exceeded`: a search's cold reads did not finish
+  before its gRPC call deadline. A cancelled call, a closed HTTP connection or a
+  stopping server instead fails the search like other cancelled searches
+  (`request cancelled`). A source
+  gives up reads it has not started for such a search; a transfer already under
+  way finishes, so the search ends shortly after its deadline or cancel rather
+  than exactly at it. Another search that shares the abandoned fill reads the
+  range again. Requests without a cache layer read directly and are not bounded
+  this way.
 
 ### Retention and freshness
 

@@ -631,7 +631,9 @@ A source implements:
   called. Past its `deadline`, or once `stop` is requested, nobody is waiting
   for the bytes on its behalf: do not start or keep waiting to start work for
   the operation (connection or admission waits, retries) and complete it with
-  an error, though a transfer already under way may finish. Count the requests
+  the `ReadAbandonedError` that `ReadContext::check()` throws, though a
+  transfer already under way may finish. Other reads that joined the fill read
+  the range again under their own context. Count the requests
   and bytes the source sends or receives into `requests` and `bytes`.
 
 Retain the same opened immutable object; never reopen its pathname to satisfy

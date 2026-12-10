@@ -890,3 +890,121 @@ TEST(ReadFacadeTest, ConcurrentFirstPinsWaitForOneInitializerAndRetryAfterFailur
     EXPECT_EQ(CHUNK, pins->bytes.load());
   }
 }
+
+namespace {
+// A cold file on the production cache over `source`, its ops counted.
+struct ColdFile {
+  std::shared_ptr<Allocations> allocations = std::make_shared<Allocations>();
+  std::shared_ptr<cache::RangeCache> core = productionCore(allocations);
+  std::shared_ptr<Pins> pins = std::make_shared<Pins>();
+  std::shared_ptr<CountingReadSource> counted;
+  std::shared_ptr<InputFile> file;
+  explicit ColdFile(std::shared_ptr<ReadSource> source)
+      : counted(std::make_shared<CountingReadSource>(std::move(source))),
+        file(std::make_shared<InputFile>(core, counted, allocations)) {}
+  ReadRange at(uint64_t offset) { return ReadPart(*file, 0, file->size(), PartKind::DOCS).subrange(offset, 1); }
+};
+char byteAt(uint64_t offset) { return (char)('a' + offset % 26); }
+std::shared_ptr<ReadSource> slowSource(std::chrono::milliseconds latency) {
+  return std::make_shared<DelayingReadSource>(testSource(), ReadDelay{.latency = latency});
+}
+std::shared_ptr<ReadContext> readContext(std::chrono::steady_clock::time_point deadline, std::stop_token stop = {}) {
+  auto context = std::make_shared<ReadContext>();
+  context->deadline = deadline;
+  context->stop = std::move(stop);
+  return context;
+}
+std::string errorCode(std::exception_ptr error) {
+  try { std::rethrow_exception(error); }
+  catch (const ApiError& e) { return e.code; }
+  catch (...) {}
+  return "unclassified";
+}
+} // namespace
+
+TEST(ReadFacadeTest, ADeadlineEndsAColdRoundWaitingOnASlowSource) {
+  ColdFile h(slowSource(500ms));
+  auto started = std::chrono::steady_clock::now();
+  {
+    ReadScope scope(ReadRole::REQUEST, h.pins, readContext(started + 20ms));
+    ReadRound round(scope);
+    auto slot = round.require(h.at(CHUNK));
+    round.submit(); round.wait();
+    ASSERT_FALSE(round.ok(slot));
+    EXPECT_EQ("deadline_exceeded", errorCode(round.error(slot)));
+    EXPECT_LT(std::chrono::steady_clock::now() - started, 400ms);
+  }
+  EXPECT_EQ(0u, h.pins->bytes.load());
+  ReadScope later(ReadRole::REQUEST, h.pins);  // The abandoned fill gave its chunk back.
+  EXPECT_EQ(byteAt(CHUNK), later.pin(h.at(CHUNK)).data()[0]);
+}
+
+TEST(ReadFacadeTest, ACancelEndsAColdPinWaitingOnASlowSource) {
+  ColdFile h(slowSource(10s));
+  std::stop_source stop;
+  ReadScope scope(ReadRole::REQUEST, h.pins, readContext(std::chrono::steady_clock::time_point::max(), stop.get_token()));
+  std::jthread cancel([&] { std::this_thread::sleep_for(20ms); stop.request_stop(); });
+  try { scope.pin(h.at(0)); FAIL() << "pin outlived its cancel"; }
+  catch (const RequestError& e) { EXPECT_STREQ("request cancelled", e.what()); }
+}
+
+TEST(ReadFacadeTest, AReadJoiningAnAbandonedFillReadsTheRangeAgain) {
+  ColdFile h(slowSource(200ms));
+  auto context = readContext(std::chrono::steady_clock::now() + 20ms);
+  ReadScope expiring(ReadRole::REQUEST, h.pins, context), patient(ReadRole::REQUEST, h.pins);
+  ReadRound first(expiring), second(patient);
+  auto a = first.require(h.at(CHUNK)), b = second.require(h.at(CHUNK));
+  first.submit(); second.submit();
+  first.wait(); second.wait();
+  EXPECT_FALSE(first.ok(a));
+  ASSERT_TRUE(second.ok(b));
+  EXPECT_EQ(byteAt(CHUNK), second.view(b).data()[0]);
+  auto ops = h.counted->snapshot().submissions;  // One shared fill, then the patient reader's own.
+  ASSERT_EQ(2u, ops.size());
+  EXPECT_EQ(context.get(), ops[0].context);
+  EXPECT_EQ(nullptr, ops[1].context);
+}
+
+TEST(ReadFacadeTest, PreadSourcesNeverStartOpsPastTheirDeadlineOrCancel) {
+  std::string path = (std::filesystem::temp_directory_path() / "luxir-deadline-XXXXXX").string();
+  ASSERT_NE(nullptr, ::mkdtemp(path.data()));
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  FSDirectory fs(path);
+  auto output = fs.createFile("f");
+  OutputStream out(output.get());
+  std::string data(2 * CHUNK, 0);
+  for (uint64_t i = 0; i < data.size(); ++i) data[i] = byteAt(i);
+  out.writeBytes(data);
+  out.close(); fs.finishFile(*output);
+  ColdFile h(fs.openSource("f"));
+  std::stop_source stop;
+  stop.request_stop();
+  for (auto context : {readContext(std::chrono::steady_clock::now()), readContext(std::chrono::steady_clock::time_point::max(), stop.get_token())}) {
+    ReadScope scope(ReadRole::REQUEST, h.pins, context);
+    ReadRound round(scope);
+    auto slot = round.require(h.at(CHUNK));
+    round.submit(); round.wait();
+    ASSERT_FALSE(round.ok(slot));
+    EXPECT_EQ(context->stop.stop_requested() ? "invalid_request" : "deadline_exceeded", errorCode(round.error(slot)));
+  }
+  ReadScope later(ReadRole::REQUEST, h.pins);
+  EXPECT_EQ(byteAt(CHUNK), later.pin(h.at(CHUNK)).data()[0]);
+}
+
+TEST(ReadFacadeTest, ASearchHandsItsDeadlineAndCancellationToEveryReadScope) {
+  CollectionHelper helper;
+  auto req = localReq(helper.getSearchEngine());
+  EXPECT_EQ(std::chrono::steady_clock::time_point::max(), req->deadline());
+  std::stop_source stop;
+  auto deadline = std::chrono::steady_clock::now() + 1h;
+  req->bindCancellation(stop, deadline);
+  auto& context = req->readScope.context();
+  ASSERT_NE(nullptr, context);
+  EXPECT_EQ(deadline, req->deadline());
+  EXPECT_EQ(deadline, context->deadline);
+  EXPECT_EQ(context, req->makeReadScope().context());
+  EXPECT_FALSE(context->expired());
+  stop.request_stop();
+  EXPECT_TRUE(req->waitCancellation.stop_requested());
+  EXPECT_TRUE(context->expired());
+}
