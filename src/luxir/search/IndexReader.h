@@ -188,15 +188,18 @@ public:
 class SegmentOverlay {
   AuxInfo info;
   OverlayPolicy policy;
+  bool membership;  // its reader proves terms absent (TermMembership)
   std::string segment;
   std::vector<std::shared_ptr<InputFile>> files;
   SharedLazyCell<AuxReader> reader;
   std::atomic<bool> unusable = false;  // An advisory overlay whose bytes were found invalid.
+  std::atomic<bool> cannotProve = false;  // A term membership overlay whose open failed: proves nothing for this snapshot.
 
 public:
-  SegmentOverlay(AuxInfo info, OverlayPolicy policy, std::string segment,
+  SegmentOverlay(AuxInfo info, OverlayPolicy policy, bool membership, std::string segment,
                  std::vector<std::shared_ptr<InputFile>> files)
-      : info(std::move(info)), policy(policy), segment(std::move(segment)), files(std::move(files)) {}
+      : info(std::move(info)), policy(policy), membership(membership), segment(std::move(segment)),
+        files(std::move(files)) {}
 
   // Whether readers open overlays of this kind; others are left out.
   static bool knownKind(std::string_view kind);
@@ -210,6 +213,12 @@ public:
   uint64_t gen() const noexcept { return info.gen; }
   uint64_t builtCoreGen() const noexcept { return info.built_core_gen; }
   OverlayPolicy openPolicy() const noexcept { return policy; }
+  bool provesTerms() const noexcept { return membership; }
+  // The term membership overlay's reader; null when it cannot prove terms:
+  // invalid bytes, or an open that failed (remembered, so a failing overlay
+  // does not retry its reads for every term and segment of every query).
+  // Running out of memory propagates and is not remembered.
+  std::shared_ptr<AuxReader> membershipReader();
   bool isOpen() const noexcept { return reader.peek() != nullptr; }
   bool isUnusable() const noexcept { return unusable.load(std::memory_order_relaxed); }
   // The reader, opened on first use; null for an advisory overlay whose bytes are invalid.
@@ -241,6 +250,7 @@ public:
     const std::shared_ptr<ChildLiveDocs> childLiveDocs;
     const std::vector<std::shared_ptr<SegmentOverlay>> sharedOverlays;
     const std::shared_ptr<SourceReader> sharedSource;
+    const bool termMembership;  // some overlay can prove terms absent
   public:
     friend class IndexReader;
 
@@ -271,6 +281,7 @@ public:
                 sharedLiveDocs(std::move(liveDocs)),
                 childLiveDocs(std::move(childLiveDocs)),
                 sharedOverlays(std::move(overlays)), sharedSource(std::move(source)),
+                termMembership(std::ranges::any_of(sharedOverlays, [](const auto& overlay) { return overlay->provesTerms(); })),
                 segInfo(segInfo), base(base), ord(ord) {
       assert(!sharedLiveDocs || sharedLiveDocs->size() == rowCount);
     }
@@ -336,6 +347,14 @@ public:
     std::span<const std::shared_ptr<SegmentOverlay>> overlays() const noexcept {
       return sharedOverlays;
     }
+
+    // Whether an overlay of this segment can prove terms absent.
+    bool hasTermMembership() const noexcept { return termMembership; }
+    // Whether an overlay proves `term` (dictionary form) absent from the
+    // physical `field`. Fills `why` with the proof's label when it does. Never
+    // throws: an overlay that fails to open or to answer proves nothing.
+    // The probe reads the overlay's own bytes synchronously, outside any read round.
+    bool membershipProvesAbsent(std::string_view field, std::string_view term, std::string* why = nullptr) const noexcept;
 
     // The overlay `name`, opened on first use. Null when the segment has none,
     // or has an advisory one whose bytes are invalid. Throws when its open

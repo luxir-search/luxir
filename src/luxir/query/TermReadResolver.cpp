@@ -408,6 +408,12 @@ public:
     }
     auto* info = lookup.field.info;
     bool excluded = !QueryPruning::disableForTests && proof::recordExcludesTerm(info, lookup.target->key);
+    // A membership overlay's proof reads the overlay's own bytes synchronously,
+    // so a proven-absent segment declares no dictionary, block or postings reads.
+    if (!excluded && info && info->terms()) {
+      auto& seed = *lookup.field.seed;
+      excluded = seed.cache->membershipAbsent(*seed.field, lookup.field.segment, lookup.target->key, lookup.target->info);
+    }
     if (!info || !info->terms() || (excluded && !QueryPruning::verifyTermAbsenceForTests)) {
       commit(lookup, Status::ABSENT);
       return false;

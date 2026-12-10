@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "IndexReader.h"
+#include "luxir/reader/TermMembership.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/index/CommitSnapshot.h"
 #include "luxir/index/LiveDocsWriter.h"
@@ -115,7 +116,9 @@ std::shared_ptr<SegmentOverlay> SegmentOverlay::open(Directory& dir, const luxir
     }
     files.push_back(std::move(file));
   }
-  return std::make_shared<SegmentOverlay>(fromWire(entry), overlayPolicyOf(entry.kind), std::move(segment),
+  const auto* registered = SegmentOverlayRegistry::global().find(entry.kind);
+  bool membership = registered != nullptr && registered->termMembership;
+  return std::make_shared<SegmentOverlay>(fromWire(entry), overlayPolicyOf(entry.kind), membership, std::move(segment),
                                           std::move(files));
 }
 
@@ -146,6 +149,36 @@ std::shared_ptr<AuxReader> SegmentOverlay::get() {
       return nullptr;
     }
   });
+}
+
+std::shared_ptr<AuxReader> SegmentOverlay::membershipReader() {
+  if (cannotProve.load(std::memory_order_relaxed)) return nullptr;
+  try {
+    return get();  // null: advisory overlay with invalid bytes
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    LOG_DEBUG("Overlay '{}' proves nothing for this snapshot: {}", name(), e.what());
+  } catch (...) {
+  }
+  cannotProve.store(true, std::memory_order_relaxed);
+  return nullptr;
+}
+
+bool Segment::membershipProvesAbsent(std::string_view field, std::string_view term, std::string* why) const noexcept {
+  try {
+    for (const auto& overlay : sharedOverlays) {
+      if (!overlay->provesTerms()) continue;
+      auto reader = overlay->membershipReader();
+      const auto* membership = reader ? reader->termMembership() : nullptr;
+      if (membership == nullptr || !membership->provesAbsent(field, term)) continue;
+      if (why != nullptr) why->assign(membership->label());
+      return true;
+    }
+  } catch (const std::bad_alloc&) {
+    // Out of memory proves nothing, and is not remembered.
+  }
+  return false;
 }
 
 LiveDocs::LiveDocs(std::shared_ptr<InputFile> file, uint64_t bitmapOffset, int32_t maxDoc, int32_t numLive)

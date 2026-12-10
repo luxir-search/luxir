@@ -583,6 +583,34 @@ A kind (`SegmentOverlayKindInfo`) has:
   `ADVISORY` overlay for the life of that snapshot.
 - `policy`: an `OverlayPolicy`. `ADVISORY` (the default) overlays with invalid bytes read
   as absent instead of taking the segment out of service; `REQUIRED` ones fail every use.
+- `termMembership`: the opened reader implements `TermMembership`
+  (`src/luxir/reader/TermMembership.h`) and can prove a term absent from its segment's
+  dictionary. The kind must be `ADVISORY`; `add()` rejects anything else.
+
+### Term membership
+
+A term membership overlay joins the catalog's term bounds in pruning. Term, phrase,
+terms-in-set, combined-field, dis-max and Boolean queries get it through their existing
+composition: a segment proven to lack a term is pruned, contributes no statistics (BM25
+scoring is unchanged) and is never opened for it, and a phrase with a term absent from every
+segment stops before the statistics lookups of its other terms. `provesAbsent(field, term)`
+takes the physical field and the term in dictionary form, may read only the overlay's own
+bytes, and answers true only when certain: it must cover every dictionary term of the
+field, deleted documents included. A wrong "absent" silently loses hits, so an uncovered
+field, a failed read or a checksum mismatch must answer false. An overlay that fails to open,
+or whose bytes are invalid, proves nothing and the segment is searched as without it.
+
+Probes are synchronous: `provesAbsent` runs on the thread planning the query and reads the
+overlay's own bytes there, outside the request's staged read rounds. Where a store stages a
+field's term reads, the probe runs before a segment's lookup is declared, so a proven-absent
+segment declares no dictionary, block or postings reads; the overlay's bytes themselves are
+not prefetched with a round. Keep what a probe reads small, or held after its first read.
+
+Opening the overlay is part of its first probe: it runs the kind's `open` on the requesting
+thread, a synchronous read of whatever `open` reads (keep it to a small header). An open that
+fails is remembered for the life of the snapshot, so a failing overlay costs one attempt, not
+one per term and segment; running out of memory is not remembered. Each answer is asked for
+once per term and segment in a request.
 
 Overlays are built when a merge finishes and, at commits, for segments that lack one: at
 most 8 builds per commit, newest segments first, skipping segments that are inputs of a

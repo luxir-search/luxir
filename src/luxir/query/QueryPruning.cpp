@@ -179,6 +179,23 @@ QueryPruning::Verdict QueryPruning::refine(const Query& query, const Query::Plan
   return checkPending ? Verdict::PENDING : Verdict::POSSIBLE;
 }
 
+bool CatalogSummaryView::membershipExcludes(std::string_view field, std::string_view term) const {
+  const auto& segment = planning.topReader.segments()[(size_t)ord];
+  if (QueryPruning::disableForTests || !segment.hasTermMembership() || !record(field).value_or(nullptr)) return false;
+  // record() resolved the field, so its memo holds the physical name. A term is
+  // asked about once per segment and field for the request.
+  std::string key(fields.find(field)->second->name());
+  key.append(1, '\0').append(term).append(1, '\0').append((const char*)&ord, sizeof(ord));
+  auto [entry, inserted] = pruning.membershipProofs.try_emplace(std::move(key));
+  if (inserted) {
+    std::string label;
+    entry->second.absent = segment.membershipProvesAbsent(fields.find(field)->second->name(), term, &label);
+    entry->second.label = std::move(label);
+  }
+  if (entry->second.absent && reason != nullptr) reason->assign(entry->second.label);
+  return entry->second.absent;
+}
+
 std::optional<const DecodedFieldRecord*> CatalogSummaryView::record(std::string_view field) const {
   auto [entry, inserted] = fields.try_emplace(field);
   try {
@@ -193,9 +210,29 @@ std::optional<const DecodedFieldRecord*> CatalogSummaryView::record(std::string_
   return std::nullopt;
 }
 
-bool TermFactsCache::termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term) {
-  if (QueryPruning::disableForTests || !proof::recordExcludesTerm(field.segInfos.at(segnum), term)) return false;
-  if (QueryPruning::verifyTermAbsenceForTests) {
+bool TermFactsCache::membershipAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node) {
+  const auto& segment = reader.segments()[segnum];
+  if (QueryPruning::disableForTests || !segment.hasTermMembership() || field.segInfos.at(segnum) == nullptr) return false;
+  uint8_t* memo = nullptr;
+  if (node != nullptr) {
+    // Allocated while the term entry is still below any savepoint that may be rewound.
+    auto& answers = node->coldState(pool).membershipAbsence;
+    if (answers.empty()) answers = pool.make_span_zeroed<uint8_t>(numSegments());
+    memo = &answers[segnum];
+    if (*memo != 0) return *memo == 1;
+  }
+  bool proven = segment.membershipProvesAbsent(field.segInfos.name(), term);
+  if (memo != nullptr) *memo = proven ? 1 : 2;
+  return proven;
+}
+
+bool TermFactsCache::termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node) {
+  if (QueryPruning::disableForTests) return false;
+  if (!proof::recordExcludesTerm(field.segInfos.at(segnum), term) && !membershipAbsent(field, segnum, term, node)) {
+    return false;
+  }
+  // Staged fields keep no dictionary cursors; their lookups verify proofs themselves.
+  if (QueryPruning::verifyTermAbsenceForTests && !field.staged()) {
     auto* terms = getTermsEnum(field, segnum);
     if (terms && terms->seek(term)) {
       throw std::logic_error(std::format("term '{}' of field '{}' found in segment {} proven to lack it",
