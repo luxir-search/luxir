@@ -1004,6 +1004,29 @@ public:
       return true;
     }
 
+    // A pruning disjunction adds its non-essential clauses after the essential
+    // ones, so a pruned sum can round differently from the clause-ordered sum
+    // that exhaustive ranking and exact-count composition produce. Equal docs
+    // would then tie on one route and not on another, and ties break by
+    // (seg, docid) only when every route ranks by the same score bits. Rescore
+    // the pruned survivors in the canonical order with an independent scorer.
+    BulkScorer* canonicalRescorer(MemPool& pool, int32_t segnum,
+                                  BulkScorer& rankingBulk, bool allowPruning) {
+      if (!allowPruning || !rankingBulk.supportsExactCandidateScoring()) return nullptr;
+      auto& seg = thisOp().planning.topReader.segments()[segnum];
+      auto* supplier = mainScorerSupplier(pool, seg);
+      if (supplier == nullptr) return nullptr;
+      Query::ScorerSupplier::BulkScorerContext bulkContext;
+      auto plan = supplier->planBulk(
+          Query::ScorerSupplier::BulkUse::EXACT_CANDIDATE_SCORING, bulkContext);
+      if (plan.available != Query::ScorerSupplier::BulkAnswer::YES
+          || plan.supportsExactCandidateScoring != Query::ScorerSupplier::BulkAnswer::YES) {
+        return nullptr;
+      }
+      auto* rescorer = supplier->buildBulk(pool, plan);
+      return rescorer != nullptr && rescorer->supportsExactCandidateScoring() ? rescorer : nullptr;
+    }
+
     void rankTopK(
         MemPool& pool, int32_t segnum,
         Query::ScorerSupplier* rankingSupplier, DocSet* collectorFilter,
@@ -1023,6 +1046,9 @@ public:
               bulkContext, plan);
         }
         if (rankingBulk != nullptr) {
+          if (exactScorer == nullptr) {
+            exactScorer = canonicalRescorer(pool, segnum, *rankingBulk, allowPruning);
+          }
           collectTopKWindowed(
               segnum, rankingBulk, collectorFilter, collector,
               accumulator, maxDoc, allowPruning, exactScorer);
@@ -2633,7 +2659,8 @@ public:
                   collectTopKWindowed(
                       segnum, bulk, collectorFilter, *scoreCollector,
                       checkedRankingBound(allowPruning ? &scoreAccumulator : nullptr),
-                      seg.maxDoc(), allowPruning);
+                      seg.maxDoc(), allowPruning,
+                      canonicalRescorer(poolGuard.pool(), segnum, *bulk, allowPruning));
                 }
               } else {
                 auto* scorer = constantRoute

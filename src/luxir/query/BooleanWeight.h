@@ -4814,6 +4814,10 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
   // bound in the prefix (see scoreCurrentDoc).
   std::span<int32_t> neOrder;
   std::span<double> nePrefix;
+  // Scores of the current doc's matched clauses, to add them in `scorers`
+  // order once a pruned visit has probed them out of that order.
+  std::span<int32_t> matchedClauses;
+  std::span<float> matchedScores;
 
   // TODO: OPT: heapifying with virtual methods prob isn't a good idea... pull out and save the docid.
   constexpr static auto idComparator = [](Query::Scorer& a, Query::Scorer& b) { return b.docId() < a.docId(); };
@@ -5009,26 +5013,51 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     }
   }
 
+  // The recorded clause scores added in ascending clause order.
+  float canonicalSum(size_t matched) {
+    for (size_t i = 1; i < matched; i++) {
+      int32_t clause = matchedClauses[i];
+      float score = matchedScores[i];
+      size_t j = i;
+      for (; j > 0 && matchedClauses[j - 1] > clause; j--) {
+        matchedClauses[j] = matchedClauses[j - 1];
+        matchedScores[j] = matchedScores[j - 1];
+      }
+      matchedClauses[j] = clause;
+      matchedScores[j] = score;
+    }
+    float sum = 0.0f;
+    for (size_t i = 0; i < matched; i++) sum += matchedScores[i];
+    return sum;
+  }
+
   void scoreCurrentDoc() {
     // Essential clauses sit on the heap at docid: sum them first, then probe
     // the demoted clauses from the largest bound down, abandoning the doc as
     // soon as the unprobed bounds cannot lift it over the threshold (the
     // bulk scorer's scoreCandidate shape).  An abandoned doc keeps its
     // partial score, which is below the pushed threshold, so the collector
-    // discards it. Summation order varies across execution paths, so score
-    // bits are not guaranteed identical.
+    // discards it. Probed clauses are summed again in `scorers` order, the
+    // order an unpruned visit adds them in, so a doc's score bits do not
+    // depend on the partition at the time it was visited.
+    size_t matched = 0;
+    auto record = [&](size_t clause, float score) {
+      matchedClauses[matched] = (int32_t) clause;
+      matchedScores[matched++] = score;
+    };
     if constexpr (DISMAX) {
       float sum = 0.0f;
       float best = -std::numeric_limits<float>::infinity();
       double partialClampedSum = 0.0;
-      auto add = [&](float score) {
+      auto add = [&](size_t clause, float score) {
+        record(clause, score);
         sum += score;
         best = std::max(best, score);
         partialClampedSum += (double) optionalUpperBound(score);
       };
       for (size_t i = 0; i < scorers.size(); i++) {
         if (isEssential[i] && scorers[i]->docId() == docid) {
-          add(scorers[i]->score());
+          add(i, scorers[i]->score());
         }
       }
       for (size_t s = splitIndex; s-- > 0; ) {
@@ -5044,30 +5073,36 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
         auto* scorer = scorers[(size_t) neOrder[s]];
         nonEssentialLookups++;
         if (scorer->docId() < docid) scorer->advance(docid);
-        if (scorer->docId() == docid) add(scorer->score());
+        if (scorer->docId() == docid) add(idx, scorer->score());
       }
+      if (tie != 0.0f && splitIndex > 0) sum = canonicalSum(matched);
       currentScore = tie == 0.0f ? best : (1.0f - tie) * best + tie * sum;
     } else {
       float sum = 0.0f;
       for (size_t i = 0; i < scorers.size(); i++) {
         if (isEssential[i] && scorers[i]->docId() == docid) {
-          sum += scorers[i]->score();
+          float score = scorers[i]->score();
+          record(i, score);
+          sum += score;
         }
       }
       for (size_t s = splitIndex; s-- > 0; ) {
         if (((double) sum + nePrefix[s]) * scoreBoundFactor < (double) minCompetitiveScore) {
           break;
         }
-        auto* scorer = scorers[(size_t) neOrder[s]];
+        size_t idx = (size_t) neOrder[s];
+        auto* scorer = scorers[idx];
         nonEssentialLookups++;
         if (scorer->docId() < docid) {
           scorer->advance(docid);
         }
         if (scorer->docId() == docid) {
-          sum += scorer->score();
+          float score = scorer->score();
+          record(idx, score);
+          sum += score;
         }
       }
-      currentScore = sum;
+      currentScore = splitIndex > 0 ? canonicalSum(matched) : sum;
     }
     visitedCandidates++;
   }
@@ -5186,6 +5221,8 @@ public:
             essentialPointers(pool.make_arr<Scorer*>(scorers.size()), scorers.size()),
             neOrder(pool.make_arr<int32_t>(scorers.size()), scorers.size()),
             nePrefix(pool.make_arr<double>(scorers.size()), scorers.size()),
+            matchedClauses(pool.make_arr<int32_t>(scorers.size()), scorers.size()),
+            matchedScores(pool.make_arr<float>(scorers.size()), scorers.size()),
             pq(essentialPointers, (size_t) 0),
             maxDoc(maxDoc),
             windowSize(normalizeWindowSize(windowSize)),
