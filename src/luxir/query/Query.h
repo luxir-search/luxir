@@ -118,6 +118,10 @@ struct ScoreWindow {
   int32_t size = 0;
   std::span<int32_t> docs = {};
   std::span<float> scores = {};
+  // Set by a bulk scorer that supports exact candidate scoring when every
+  // score in the window is the sum its scoreCandidatesExact would produce, so
+  // rescoring cannot change it. The caller clears it before each call.
+  bool canonicalScores = false;
 };
 
 // NOTE: no virtual destructor, so subclasses should not be owned or deleted through this type.

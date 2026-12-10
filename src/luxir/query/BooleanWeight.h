@@ -5013,7 +5013,8 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     }
   }
 
-  // The recorded clause scores added in ascending clause order.
+  // The recorded clause scores added from the last clause down, the order an
+  // unpruned visit adds them in (and the bulk scorer's canonical order).
   float canonicalSum(size_t matched) {
     for (size_t i = 1; i < matched; i++) {
       int32_t clause = matchedClauses[i];
@@ -5027,7 +5028,7 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
       matchedScores[j] = score;
     }
     float sum = 0.0f;
-    for (size_t i = 0; i < matched; i++) sum += matchedScores[i];
+    for (size_t i = matched; i-- > 0; ) sum += matchedScores[i];
     return sum;
   }
 
@@ -5037,9 +5038,9 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     // soon as the unprobed bounds cannot lift it over the threshold (the
     // bulk scorer's scoreCandidate shape).  An abandoned doc keeps its
     // partial score, which is below the pushed threshold, so the collector
-    // discards it. Probed clauses are summed again in `scorers` order, the
-    // order an unpruned visit adds them in, so a doc's score bits do not
-    // depend on the partition at the time it was visited.
+    // discards it. Probed clauses are summed again from the last of `scorers`
+    // down, the order an unpruned visit adds them in, so a doc's score bits
+    // do not depend on the partition at the time it was visited.
     size_t matched = 0;
     auto record = [&](size_t clause, float score) {
       matchedClauses[matched] = (int32_t) clause;
@@ -5055,7 +5056,7 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
         best = std::max(best, score);
         partialClampedSum += (double) optionalUpperBound(score);
       };
-      for (size_t i = 0; i < scorers.size(); i++) {
+      for (size_t i = scorers.size(); i-- > 0; ) {
         if (isEssential[i] && scorers[i]->docId() == docid) {
           add(i, scorers[i]->score());
         }
@@ -5079,7 +5080,7 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
       currentScore = tie == 0.0f ? best : (1.0f - tie) * best + tie * sum;
     } else {
       float sum = 0.0f;
-      for (size_t i = 0; i < scorers.size(); i++) {
+      for (size_t i = scorers.size(); i-- > 0; ) {
         if (isEssential[i] && scorers[i]->docId() == docid) {
           float score = scorers[i]->score();
           record(i, score);
@@ -6540,7 +6541,7 @@ private:
   bool scoreDomainDoc(int32_t doc, float& score) {
     float sum = 0.0f;
     bool matched = false;
-    for (size_t i = 0; i < scorers.size(); i++) {
+    for (size_t i = scorers.size(); i-- > 0; ) {
       auto* scorer = scorers[i];
       if (scorer->docId() < doc) {
         scorer->advance(doc);
@@ -6633,16 +6634,16 @@ private:
 
   // Essential clauses drive via the block-fill API rather than per-doc
   // next()/score(): whole decoded blocks land at once and text terms score
-  // through the vectorized flat-norms kernel. Scores may differ from the
-  // doc-at-a-time paths in the last bit due to vectorized versus scalar
-  // rounding.
+  // through the vectorized flat-norms kernel, which matches the scalar clause
+  // score bit for bit (BM25Scorer::scoreBlock), so a window's sums are the
+  // canonical ones when its clauses are added in canonical order.
   // No clause-level threshold is ever pushed by this bulk scorer, so the
   // block fills below cannot skip docs.
   void fillEssentialCandidates(DocSet* filter, const FixedBitSet* domainBits) {
     clearWindowBits();
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
-    for (size_t i = 0; i < scorers.size(); i++) {
+    for (size_t i = scorers.size(); i-- > 0; ) {
       if (!isEssential[i]) {
         continue;
       }
@@ -6668,7 +6669,7 @@ private:
     clearWindowBits();
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
-    for (size_t i = 0; i < scorers.size(); i++) {
+    for (size_t i = scorers.size(); i-- > 0; ) {
       auto* scorer = scorers[i];
       int32_t doc = scorer->docId();
       if (doc < windowStart) {
@@ -7075,9 +7076,11 @@ public:
     return true;
   }
 
-  // An exhaustive pure disjunction keeps every clause essential, so each
-  // window adds clause scores in `scorers` order. Rescoring in that order
-  // reproduces its sums exactly.
+  // The canonical score of a pure disjunction adds the matched clause scores
+  // from the last of `scorers` (the largest global bound) down to the first.
+  // An exhaustive window adds them in that order, and so does a pruned window
+  // whose non-essential clauses are the leading ones: its essential sums come
+  // first and its sweeps run from the last non-essential clause down.
   bool supportsExactCandidateScoring() const override {
     return exclusionScorers.empty() && requiredScorers.empty();
   }
@@ -7087,10 +7090,19 @@ public:
     assert(docs.size() == scores.size());
     assert(supportsExactCandidateScoring());
     std::fill(scores.begin(), scores.end(), 0.0f);
-    for (auto* scorer : scorers) {
-      scorer->applyToCandidates(
+    for (size_t i = scorers.size(); i-- > 0; ) {
+      scorers[i]->applyToCandidates(
           docs.data(), scores.data(), (int32_t) docs.size(), false);
     }
+  }
+
+  // The window's sweeps visit `scorers` from splitIndex - 1 down to 0, after
+  // the essential sums, which is the canonical order.
+  bool nonEssentialAreLeadingClauses() const {
+    for (size_t s = 0; s < splitIndex; s++) {
+      if (windowOrder[s] != (int32_t) s) return false;
+    }
+    return true;
   }
 
   bool attachWindowFilter(WindowFilter* filter) override {
@@ -7145,6 +7157,7 @@ public:
         return windowEnd >= max ? PostingsReader::END : windowEnd;
       }
       fillDomainDrivenCandidates(out, filter);
+      out.canonicalScores = true;  // scoreDomainDoc adds in canonical order
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
 
@@ -7154,6 +7167,7 @@ public:
     }
 
     setupWindow(min, max);
+    out.canonicalScores = nonEssentialAreLeadingClauses();
     if (splitIndex < scorers.size() && useBs1ForWindow()) {
       if (!prepareFilterWindow(out)) {
         return windowEnd >= max ? PostingsReader::END : windowEnd;
