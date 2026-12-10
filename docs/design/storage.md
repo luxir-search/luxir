@@ -119,7 +119,11 @@ counters for the requests and bytes sources spend. A fill passes the context of
 the read that started it (or of the first demand to join it as unissued advice)
 to its operations and keeps it alive until they complete. The cache enforces
 neither the deadline nor the stop token; they tell a remote source when to stop
-waiting for connections, admission or retries on a reader's behalf.
+waiting for connections, admission or retries on a reader's behalf. A source
+gives such an op up with `ReadAbandonedError` (the pread source does so for ops
+still queued), and a round whose own context still holds reads the slots that
+joined that fill again. A search's scopes carry its gRPC call deadline and its
+transport's stop token.
 
 The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
 `--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range

@@ -52,7 +52,10 @@ void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
       if (op.length) {
         if (!pool->enqueue([file = file, options = options, op, completion, i]() noexcept {
           std::exception_ptr failure;
-          try { file->read(op, options); } catch (...) { failure = std::current_exception(); }
+          try {
+            if (op.context) op.context->check();  // Queued past its reader's deadline: never started.
+            file->read(op, options);
+          } catch (...) { failure = std::current_exception(); }
           (*completion)(i, failure);
         })) throw std::system_error(EAGAIN, std::generic_category(), "read I/O queue is full");
         continue;

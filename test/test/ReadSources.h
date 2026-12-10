@@ -66,6 +66,7 @@ struct ReadDelay {
   uint64_t throttleEvery = 0;  // Every Nth op fails with EAGAIN; zero disables injection.
 };
 
+// An op whose context expires during its latency fails with ReadAbandonedError, as a remote source would.
 class DelayingReadSource final : public ReadSource {
   struct State;
   std::shared_ptr<State> state;

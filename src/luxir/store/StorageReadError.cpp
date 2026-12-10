@@ -21,6 +21,12 @@ std::exception_ptr storageReadError(std::exception_ptr error) noexcept {
     try { std::rethrow_exception(error); }
     catch (const ReadExpiredError& expired) { throw StorageReadExpiredError(expired, error); }
     catch (const cache::CacheFullError& full) { throw CacheMemoryLimitError(full, error); }
+    catch (const ReadAbandonedError& abandoned) {
+      // Classified like the request's other waits: a cancelled one ends as a cancelled term read
+      // does, and a deadline as a min_commit timeout does.
+      if (abandoned.cancelled) throw RequestError("request cancelled");
+      throw ApiError(ErrorKind::UNAVAILABLE, "deadline_exceeded", "storage reads did not finish before the request deadline");
+    }
     catch (...) { return error; }
   } catch (...) { return std::current_exception(); }
 }
