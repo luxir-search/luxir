@@ -263,6 +263,7 @@ public:
     r.query.add("unscoped_value", ::example::unscopedDef());
     r.searchOps.add("sample_docs", ::example::makeSampleDocs);
     r.searchOps.add("query_count", ::example::makeQueryCount);
+    r.searchOps.add("domain_count", ::example::makeDomainCount);
     // Adds a "label" column holding the configured text to every emitted hit.
     r.hitDecorators.add("label", [](DecoratorContext&, const ParamReader& params) {
       struct Label : HitDecorator {
