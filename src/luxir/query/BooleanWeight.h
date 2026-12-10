@@ -4417,12 +4417,17 @@ public:
 struct BooleanQuery::DisjunctionTestFlags {
   static inline bool disableDisjTwoPhaseForTests = false;
   static inline bool disableTwoWayForTests = false;
+  // Keep dis_max (tie > 0) disjuncts as opaque clauses instead of flattening
+  // their SUM-disjunction clauses into one grouped MaxScore.
+  static inline bool disableDisMaxFlatteningForTests = false;
 };
 
 // At tie 0 the best disjunct is the score: a disjunct below theta either
 // cannot win or is irrelevant to the winning score. Every disjunct gets theta
 // unchanged. At positive tie every matched disjunct contributes, so forwarding
-// would need the others' maxima; deriving those floors showed no gain.
+// would need the others' maxima; deriving those floors showed no gain. The
+// MaxScore dis_max prunes positive tie by flattening SUM disjuncts instead
+// (MaxScoreDisjunctionScorerT::flatten).
 // Floor setters retain the positioned doc; only subsequent navigation moves it.
 inline void forwardDisMaxFloor(std::span<Query::Scorer* const> clauses, float theta) {
   for (auto* clause : clauses) clause->setMinCompetitiveScore(theta);
@@ -4814,6 +4819,27 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
   // bound in the prefix (see scoreCurrentDoc).
   std::span<int32_t> neOrder;
   std::span<double> nePrefix;
+  // Scores of the current doc's matched clauses, to add them in `scorers`
+  // order once a pruned visit has probed them out of that order.
+  std::span<int32_t> matchedClauses;
+  std::span<float> matchedScores;
+  // Grouped dis_max (tie > 0, empty otherwise). A disjunct that is itself a
+  // SUM MaxScore disjunction contributes its clauses here instead of one
+  // opaque clause, so a demoted term of one field no longer has to be visited
+  // because its field's disjunct is essential. groupClauses lists every clause
+  // in canonical order: groups in the order this scorer would have sorted the
+  // disjuncts, and inside a group the disjunct's own clause order.
+  // canonicalIndex maps a clause of `scorers` to its position there and
+  // canonicalGroup a position to its group. Summing each group from its last
+  // clause down, and the groups from the last down, reproduces the score
+  // bits of the unflattened dis_max over the disjuncts' canonical sums.
+  std::span<int32_t> canonicalIndex;
+  std::span<int32_t> canonicalGroup;
+  std::span<int32_t> groupStart;
+  std::span<Scorer*> groupClauses;
+  std::span<double> groupAcc;
+  // nePrefixGroup[s * groups + g]: group g's share of nePrefix[s].
+  std::span<double> nePrefixGroup;
 
   // TODO: OPT: heapifying with virtual methods prob isn't a good idea... pull out and save the docid.
   constexpr static auto idComparator = [](Query::Scorer& a, Query::Scorer& b) { return b.docId() < a.docId(); };
@@ -4858,14 +4884,17 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     for (size_t i = 1; i < scorers.size(); i++) {
       Scorer* scorer = scorers[i];
       float maxScore = clauseMax[i];
+      int32_t canonical = canonicalIndex.empty() ? 0 : canonicalIndex[i];
       size_t j = i;
       while (j > 0 && lessMaxScore(maxScore, clauseMax[j - 1])) {
         scorers[j] = scorers[j - 1];
         clauseMax[j] = clauseMax[j - 1];
+        if (!canonicalIndex.empty()) canonicalIndex[j] = canonicalIndex[j - 1];
         j--;
       }
       scorers[j] = scorer;
       clauseMax[j] = maxScore;
+      if (!canonicalIndex.empty()) canonicalIndex[j] = canonical;
     }
   }
 
@@ -4904,7 +4933,39 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
       acc += (double) clauseMax[s];
       nePrefix[s] = acc;
     }
+    fillGroupPrefix(clauseMax);
     pq.reset(essentialCount);
+  }
+
+  void resetGroupAcc() {
+    for (double& acc : groupAcc) acc = 0.0;
+  }
+
+  void fillGroupPrefix(std::span<const float> bounds) {
+    if (canonicalIndex.empty()) return;
+    size_t groups = groupAcc.size();
+    resetGroupAcc();
+    for (size_t s = 0; s < splitIndex; s++) {
+      size_t idx = (size_t) neOrder[s];
+      groupAcc[(size_t) canonicalGroup[(size_t) canonicalIndex[idx]]] += (double) bounds[idx];
+      std::copy(groupAcc.begin(), groupAcc.end(), nePrefixGroup.begin() + (std::ptrdiff_t) (s * groups));
+    }
+  }
+
+  // The dis_max best of a demoted prefix once clause `clause` (bound `upper`)
+  // joins it. Ungrouped, the prefix is ascending, so its last bound is the
+  // largest. Grouped, a group's bound is the sum of its clauses' bounds.
+  double prefixBest(size_t clause, float upper, double best) {
+    if (canonicalIndex.empty()) return (double) upper;
+    double& acc = groupAcc[(size_t) canonicalGroup[(size_t) canonicalIndex[clause]]];
+    acc += (double) upper;
+    return std::max(best, acc);
+  }
+
+  // Whether every match of clause i scores exactly `bound`.
+  bool isConstant(size_t i, float bound) const {
+    auto constant = scorers[i]->constantContribution();
+    return constant.has_value() && *constant == bound;
   }
 
   void updateGlobalSplit() {
@@ -4912,15 +4973,24 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     // is the prefix maximum, so both SUM and DISMAX prefix bounds are monotone.
     // Only demote a prefix whose rounded bound is strictly below the threshold.
     double sum = 0.0;
+    double best = 0.0;
+    FloatSumBound bound;
+    resetGroupAcc();
     size_t newSplit = 0;
     for (; newSplit < scorers.size(); newSplit++) {
       if (!std::isfinite(clauseMax[newSplit])) break;
       double nextSum = sum + (double) clauseMax[newSplit];
       if constexpr (DISMAX) {
-        if (!(disMaxUpperBound(clauseMax[newSplit], nextSum, tie, scoreBoundFactor)
+        best = prefixBest(newSplit, clauseMax[newSplit], best);
+        if (!(disMaxUpperBound(best, nextSum, tie, scoreBoundFactor)
               < minCompetitiveScore)) break;
       } else {
-        if (!(nextSum * scoreBoundFactor < (double) minCompetitiveScore)) break;
+        // Exact for constant scores, so top hits that tie at the largest
+        // possible score demote every clause and end the scorer.
+        FloatSumBound next = bound;
+        next.add(clauseMax[newSplit], isConstant(newSplit, clauseMax[newSplit]));
+        if (!(next.upper(scoreBoundFactor) < (double) minCompetitiveScore)) break;
+        bound = next;
       }
       sum = nextSum;
     }
@@ -4932,18 +5002,25 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
 
   // Largest non-essential prefix whose combined window bound stays under the
   // threshold, accumulated in double (conservative, as in updateGlobalSplit).
-  size_t computeWindowSplit() const {
+  size_t computeWindowSplit() {
     double sum = 0.0;
+    double best = 0.0;
+    FloatSumBound bound;
+    resetGroupAcc();
     size_t s = 0;
     for (; s < scorers.size(); s++) {
       float maxScore = windowMax[(size_t) windowOrder[s]];
       if (!std::isfinite(maxScore)) break;
       double nextSum = sum + (double) maxScore;
       if constexpr (DISMAX) {
-        if (!(disMaxUpperBound(maxScore, nextSum, tie, scoreBoundFactor)
+        best = prefixBest((size_t) windowOrder[s], maxScore, best);
+        if (!(disMaxUpperBound(best, nextSum, tie, scoreBoundFactor)
               < minCompetitiveScore)) break;
       } else {
-        if (!(nextSum * scoreBoundFactor < (double) minCompetitiveScore)) break;
+        FloatSumBound next = bound;
+        next.add(maxScore, isConstant((size_t) windowOrder[s], maxScore));
+        if (!(next.upper(scoreBoundFactor) < (double) minCompetitiveScore)) break;
+        bound = next;
       }
       sum = nextSum;
     }
@@ -4966,6 +5043,7 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
       acc += (double) windowMax[(size_t) windowOrder[s]];
       nePrefix[s] = acc;
     }
+    fillGroupPrefix(windowMax);
     pq.reset(essentialCount);
   }
 
@@ -5009,26 +5087,134 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     }
   }
 
+  // The recorded clause scores added from the last clause down, the order an
+  // unpruned visit adds them in (and the bulk scorer's canonical order).
+  float canonicalSum(size_t matched) {
+    for (size_t i = 1; i < matched; i++) {
+      int32_t clause = matchedClauses[i];
+      float score = matchedScores[i];
+      size_t j = i;
+      for (; j > 0 && matchedClauses[j - 1] > clause; j--) {
+        matchedClauses[j] = matchedClauses[j - 1];
+        matchedScores[j] = matchedScores[j - 1];
+      }
+      matchedClauses[j] = clause;
+      matchedScores[j] = score;
+    }
+    float sum = 0.0f;
+    for (size_t i = matched; i-- > 0; ) sum += matchedScores[i];
+    return sum;
+  }
+
+  // The grouped dis_max of the recorded clause scores: each group summed from
+  // its last canonical clause down, then the groups combined like the
+  // unflattened dis_max, from the last group down.
+  float groupedCanonicalScore(size_t matched) {
+    for (size_t i = 1; i < matched; i++) {
+      int32_t clause = matchedClauses[i];
+      float score = matchedScores[i];
+      size_t j = i;
+      for (; j > 0 && matchedClauses[j - 1] > clause; j--) {
+        matchedClauses[j] = matchedClauses[j - 1];
+        matchedScores[j] = matchedScores[j - 1];
+      }
+      matchedClauses[j] = clause;
+      matchedScores[j] = score;
+    }
+    float sum = 0.0f;
+    float best = -std::numeric_limits<float>::infinity();
+    int32_t group = -1;
+    float groupSum = 0.0f;
+    for (size_t i = matched; i-- > 0; ) {
+      int32_t next = canonicalGroup[(size_t) matchedClauses[i]];
+      if (next != group) {
+        if (group >= 0) {
+          sum += groupSum;
+          best = std::max(best, groupSum);
+        }
+        group = next;
+        groupSum = 0.0f;
+      }
+      groupSum += matchedScores[i];
+    }
+    if (group >= 0) {
+      sum += groupSum;
+      best = std::max(best, groupSum);
+    }
+    return (1.0f - tie) * best + tie * sum;
+  }
+
+  // scoreCurrentDoc for a grouped dis_max. The probe bound adds each group's
+  // unprobed demoted bounds to that group's partial sum.
+  void scoreCurrentDocGrouped() {
+    size_t matched = 0;
+    double best = 0.0;
+    double total = 0.0;
+    size_t groups = groupAcc.size();
+    resetGroupAcc();
+    auto add = [&](size_t clause, float score) {
+      int32_t canonical = canonicalIndex[clause];
+      matchedClauses[matched] = canonical;
+      matchedScores[matched++] = score;
+      double clamped = (double) optionalUpperBound(score);
+      double& acc = groupAcc[(size_t) canonicalGroup[(size_t) canonical]];
+      acc += clamped;
+      best = std::max(best, acc);
+      total += clamped;
+    };
+    for (size_t i = scorers.size(); i-- > 0; ) {
+      if (isEssential[i] && scorers[i]->docId() == docid) add(i, scorers[i]->score());
+    }
+    for (size_t s = splitIndex; s-- > 0; ) {
+      double bestBound = best;
+      for (size_t g = 0; g < groups; g++) {
+        bestBound = std::max(bestBound, groupAcc[g] + nePrefixGroup[s * groups + g]);
+      }
+      if (disMaxUpperBound(bestBound, total + nePrefix[s], tie, scoreBoundFactor)
+          < minCompetitiveScore) {
+        break;
+      }
+      size_t idx = (size_t) neOrder[s];
+      auto* scorer = scorers[idx];
+      nonEssentialLookups++;
+      if (scorer->docId() < docid) scorer->advance(docid);
+      if (scorer->docId() == docid) add(idx, scorer->score());
+    }
+    currentScore = groupedCanonicalScore(matched);
+    visitedCandidates++;
+  }
+
   void scoreCurrentDoc() {
     // Essential clauses sit on the heap at docid: sum them first, then probe
     // the demoted clauses from the largest bound down, abandoning the doc as
     // soon as the unprobed bounds cannot lift it over the threshold (the
     // bulk scorer's scoreCandidate shape).  An abandoned doc keeps its
     // partial score, which is below the pushed threshold, so the collector
-    // discards it. Summation order varies across execution paths, so score
-    // bits are not guaranteed identical.
+    // discards it. Probed clauses are summed again from the last of `scorers`
+    // down, the order an unpruned visit adds them in, so a doc's score bits
+    // do not depend on the partition at the time it was visited.
+    size_t matched = 0;
+    auto record = [&](size_t clause, float score) {
+      matchedClauses[matched] = (int32_t) clause;
+      matchedScores[matched++] = score;
+    };
     if constexpr (DISMAX) {
+      if (!canonicalIndex.empty()) {
+        scoreCurrentDocGrouped();
+        return;
+      }
       float sum = 0.0f;
       float best = -std::numeric_limits<float>::infinity();
       double partialClampedSum = 0.0;
-      auto add = [&](float score) {
+      auto add = [&](size_t clause, float score) {
+        record(clause, score);
         sum += score;
         best = std::max(best, score);
         partialClampedSum += (double) optionalUpperBound(score);
       };
-      for (size_t i = 0; i < scorers.size(); i++) {
+      for (size_t i = scorers.size(); i-- > 0; ) {
         if (isEssential[i] && scorers[i]->docId() == docid) {
-          add(scorers[i]->score());
+          add(i, scorers[i]->score());
         }
       }
       for (size_t s = splitIndex; s-- > 0; ) {
@@ -5044,30 +5230,36 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
         auto* scorer = scorers[(size_t) neOrder[s]];
         nonEssentialLookups++;
         if (scorer->docId() < docid) scorer->advance(docid);
-        if (scorer->docId() == docid) add(scorer->score());
+        if (scorer->docId() == docid) add(idx, scorer->score());
       }
+      if (tie != 0.0f && splitIndex > 0) sum = canonicalSum(matched);
       currentScore = tie == 0.0f ? best : (1.0f - tie) * best + tie * sum;
     } else {
       float sum = 0.0f;
-      for (size_t i = 0; i < scorers.size(); i++) {
+      for (size_t i = scorers.size(); i-- > 0; ) {
         if (isEssential[i] && scorers[i]->docId() == docid) {
-          sum += scorers[i]->score();
+          float score = scorers[i]->score();
+          record(i, score);
+          sum += score;
         }
       }
       for (size_t s = splitIndex; s-- > 0; ) {
         if (((double) sum + nePrefix[s]) * scoreBoundFactor < (double) minCompetitiveScore) {
           break;
         }
-        auto* scorer = scorers[(size_t) neOrder[s]];
+        size_t idx = (size_t) neOrder[s];
+        auto* scorer = scorers[idx];
         nonEssentialLookups++;
         if (scorer->docId() < docid) {
           scorer->advance(docid);
         }
         if (scorer->docId() == docid) {
-          sum += scorer->score();
+          float score = scorer->score();
+          record(idx, score);
+          sum += score;
         }
       }
-      currentScore = sum;
+      currentScore = splitIndex > 0 ? canonicalSum(matched) : sum;
     }
     visitedCandidates++;
   }
@@ -5152,8 +5344,34 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     }
   }
 
+  std::span<Scorer*> groupAt(size_t group) const {
+    return groupClauses.subspan((size_t) groupStart[group],
+                                (size_t) (groupStart[group + 1] - groupStart[group]));
+  }
+
+  size_t groupCount() const {
+    return groupStart.empty() ? 0 : groupStart.size() - 1;
+  }
+
+  // A group's bound as its disjunct would report it: the float sum of its
+  // clauses' clamped bounds (the SUM disjunction's getMaxScore).
+  float groupMaxScoreAt(size_t group, int32_t upTo, bool refined) const {
+    float sum = 0.0f;
+    for (auto* scorer : groupAt(group)) {
+      float maxScore = optionalUpperBound(
+          refined ? scorer->refineMaxScore(upTo) : scorer->getMaxScore(upTo));
+      if (!std::isfinite(maxScore)) return std::numeric_limits<float>::infinity();
+      sum += maxScore;
+    }
+    return sum;
+  }
+
   float disMaxMaxScoreAt(int32_t upTo, bool refined) {
     DisMaxBounds bounds;
+    if (!canonicalIndex.empty()) {
+      for (size_t g = 0; g < groupCount(); g++) bounds.add(groupMaxScoreAt(g, upTo, refined));
+      return bounds.upper(tie, scoreBoundFactor);
+    }
     for (auto* scorer : scorers) {
       bounds.add(refined ? scorer->refineMaxScore(upTo) : scorer->getMaxScore(upTo));
     }
@@ -5162,10 +5380,87 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
 
   ScoreBounds disMaxScoreBoundsAt(int32_t upTo, bool refined) {
     DisMaxBounds bounds;
+    if (!canonicalIndex.empty()) {
+      for (size_t g = 0; g < groupCount(); g++) {
+        bounds.add(sumOptionalScoreBounds(groupAt(g), upTo, refined));
+      }
+      return bounds.bounds(tie, scoreBoundFactor);
+    }
     for (auto* scorer : scorers) {
       bounds.add(refined ? scorer->refineScoreBounds(upTo) : scorer->getScoreBounds(upTo));
     }
     return bounds.bounds(tie, scoreBoundFactor);
+  }
+
+  struct Flattened {
+    std::span<Scorer*> scorers;
+    std::span<int32_t> canonicalIndex;
+    std::span<int32_t> canonicalGroup;
+    std::span<int32_t> groupStart;
+    std::span<Scorer*> groupClauses;
+  };
+
+  // Flatten a dis_max with tie > 0 whose disjuncts include SUM MaxScore
+  // disjunctions (per-field multi_match, best_fields with a tie breaker). The
+  // unflattened scorer cannot prune inside a disjunct: at positive tie every
+  // matched disjunct adds to the score, so no floor reaches the disjuncts, and
+  // every doc matching any term of any field is scored. Leaves anything else
+  // as given.
+  static Flattened flatten(luxir::MemPool& pool, std::span<Scorer*> scorers, float tie) {
+    using SumScorer = MaxScoreDisjunctionScorerT<false>;
+    Flattened out{scorers, {}, {}, {}, {}};
+    if (!DISMAX || tie == 0.0f || DisjunctionTestFlags::disableDisMaxFlatteningForTests) return out;
+    size_t total = 0;
+    bool any = false;
+    for (auto* scorer : scorers) {
+      if (auto* sum = dynamic_cast<SumScorer*>(scorer)) {
+        total += sum->canonicalClauses().size();
+        any = true;
+      } else {
+        total++;
+      }
+    }
+    if (!any) return out;
+    // Order the disjuncts as the unflattened constructor's sortByClauseMax
+    // would (a stable insertion sort by global bound).
+    size_t groups = scorers.size();
+    auto order = pool.make_span<Scorer*>(groups);
+    auto orderMax = pool.make_span<float>(groups);
+    for (size_t i = 0; i < groups; i++) {
+      Scorer* scorer = scorers[i];
+      float maxScore = optionalUpperBound(scorer->getMaxScoreForSetup(PostingsReader::END));
+      size_t j = i;
+      while (j > 0 && lessMaxScore(maxScore, orderMax[j - 1])) {
+        order[j] = order[j - 1];
+        orderMax[j] = orderMax[j - 1];
+        j--;
+      }
+      order[j] = scorer;
+      orderMax[j] = maxScore;
+    }
+    out.scorers = pool.make_span<Scorer*>(total);
+    out.groupClauses = pool.make_span<Scorer*>(total);
+    out.canonicalIndex = pool.make_span<int32_t>(total);
+    out.canonicalGroup = pool.make_span<int32_t>(total);
+    out.groupStart = pool.make_span<int32_t>(groups + 1);
+    size_t next = 0;
+    for (size_t g = 0; g < groups; g++) {
+      out.groupStart[g] = (int32_t) next;
+      auto add = [&](Scorer* clause) {
+        out.groupClauses[next] = clause;
+        out.scorers[next] = clause;
+        out.canonicalIndex[next] = (int32_t) next;
+        out.canonicalGroup[next] = (int32_t) g;
+        next++;
+      };
+      if (auto* sum = dynamic_cast<SumScorer*>(order[g])) {
+        for (auto* clause : sum->canonicalClauses()) add(clause);
+      } else {
+        add(order[g]);
+      }
+    }
+    out.groupStart[groups] = (int32_t) next;
+    return out;
   }
 
 public:
@@ -5178,7 +5473,14 @@ public:
                             int32_t maxDoc, int32_t windowSize = DocsEnumMeta::L1_DOCS,
                             float tie = 0.0f, std::span<const uint8_t> floorPays = {},
                             bool forwardFloors = true)
-          : scorers(scorers),
+          : MaxScoreDisjunctionScorerT(pool, flatten(pool, scorers, tie), maxDoc, windowSize,
+                                       tie, floorPays, forwardFloors) {}
+
+  MaxScoreDisjunctionScorerT(luxir::MemPool& pool, Flattened flat,
+                            int32_t maxDoc, int32_t windowSize,
+                            float tie, std::span<const uint8_t> floorPays,
+                            bool forwardFloors)
+          : scorers(flat.scorers),
             clauseMax(pool.make_arr<float>(scorers.size()), scorers.size()),
             windowMax(pool.make_arr<float>(scorers.size()), scorers.size()),
             windowOrder(pool.make_arr<int32_t>(scorers.size()), scorers.size()),
@@ -5186,6 +5488,14 @@ public:
             essentialPointers(pool.make_arr<Scorer*>(scorers.size()), scorers.size()),
             neOrder(pool.make_arr<int32_t>(scorers.size()), scorers.size()),
             nePrefix(pool.make_arr<double>(scorers.size()), scorers.size()),
+            matchedClauses(pool.make_arr<int32_t>(scorers.size()), scorers.size()),
+            matchedScores(pool.make_arr<float>(scorers.size()), scorers.size()),
+            canonicalIndex(flat.canonicalIndex),
+            canonicalGroup(flat.canonicalGroup),
+            groupStart(flat.groupStart),
+            groupClauses(flat.groupClauses),
+            groupAcc(pool.make_span<double>(groupStart.empty() ? 0 : groupStart.size() - 1)),
+            nePrefixGroup(pool.make_span<double>(groupAcc.size() * scorers.size())),
             pq(essentialPointers, (size_t) 0),
             maxDoc(maxDoc),
             windowSize(normalizeWindowSize(windowSize)),
@@ -5195,7 +5505,8 @@ public:
     scoreBoundFactor = 1.0 + (double) scorers.size() * 0x1p-24;
     if constexpr (DISMAX) {
       this->tie = tie;
-      scoreBoundFactor += 4.0 * 0x1p-24;
+      // Grouped, the group sums add one more float addition per group.
+      scoreBoundFactor += (4.0 + (double) groupAcc.size()) * 0x1p-24;
     }
     for (size_t i = 0; i < scorers.size(); i++) {
       clauseMax[i] = optionalUpperBound(
@@ -5292,6 +5603,11 @@ public:
 
   int64_t visited() const {
     return visitedCandidates;
+  }
+
+  // The clauses in the order score() adds them, from the last down.
+  std::span<Scorer*> canonicalClauses() const {
+    return scorers;
   }
 
   int64_t nonEssentialLookupCount() const {
@@ -6503,7 +6819,7 @@ private:
   bool scoreDomainDoc(int32_t doc, float& score) {
     float sum = 0.0f;
     bool matched = false;
-    for (size_t i = 0; i < scorers.size(); i++) {
+    for (size_t i = scorers.size(); i-- > 0; ) {
       auto* scorer = scorers[i];
       if (scorer->docId() < doc) {
         scorer->advance(doc);
@@ -6596,16 +6912,16 @@ private:
 
   // Essential clauses drive via the block-fill API rather than per-doc
   // next()/score(): whole decoded blocks land at once and text terms score
-  // through the vectorized flat-norms kernel. Scores may differ from the
-  // doc-at-a-time paths in the last bit due to vectorized versus scalar
-  // rounding.
+  // through the vectorized flat-norms kernel, which matches the scalar clause
+  // score bit for bit (BM25Scorer::scoreBlock), so a window's sums are the
+  // canonical ones when its clauses are added in canonical order.
   // No clause-level threshold is ever pushed by this bulk scorer, so the
   // block fills below cannot skip docs.
   void fillEssentialCandidates(DocSet* filter, const FixedBitSet* domainBits) {
     clearWindowBits();
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
-    for (size_t i = 0; i < scorers.size(); i++) {
+    for (size_t i = scorers.size(); i-- > 0; ) {
       if (!isEssential[i]) {
         continue;
       }
@@ -6631,7 +6947,7 @@ private:
     clearWindowBits();
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
-    for (size_t i = 0; i < scorers.size(); i++) {
+    for (size_t i = scorers.size(); i-- > 0; ) {
       auto* scorer = scorers[i];
       int32_t doc = scorer->docId();
       if (doc < windowStart) {
@@ -7038,9 +7354,11 @@ public:
     return true;
   }
 
-  // An exhaustive pure disjunction keeps every clause essential, so each
-  // window adds clause scores in `scorers` order. Rescoring in that order
-  // reproduces its sums exactly.
+  // The canonical score of a pure disjunction adds the matched clause scores
+  // from the last of `scorers` (the largest global bound) down to the first.
+  // An exhaustive window adds them in that order, and so does a pruned window
+  // whose non-essential clauses are the leading ones: its essential sums come
+  // first and its sweeps run from the last non-essential clause down.
   bool supportsExactCandidateScoring() const override {
     return exclusionScorers.empty() && requiredScorers.empty();
   }
@@ -7050,10 +7368,19 @@ public:
     assert(docs.size() == scores.size());
     assert(supportsExactCandidateScoring());
     std::fill(scores.begin(), scores.end(), 0.0f);
-    for (auto* scorer : scorers) {
-      scorer->applyToCandidates(
+    for (size_t i = scorers.size(); i-- > 0; ) {
+      scorers[i]->applyToCandidates(
           docs.data(), scores.data(), (int32_t) docs.size(), false);
     }
+  }
+
+  // The window's sweeps visit `scorers` from splitIndex - 1 down to 0, after
+  // the essential sums, which is the canonical order.
+  bool nonEssentialAreLeadingClauses() const {
+    for (size_t s = 0; s < splitIndex; s++) {
+      if (windowOrder[s] != (int32_t) s) return false;
+    }
+    return true;
   }
 
   bool attachWindowFilter(WindowFilter* filter) override {
@@ -7108,6 +7435,7 @@ public:
         return windowEnd >= max ? PostingsReader::END : windowEnd;
       }
       fillDomainDrivenCandidates(out, filter);
+      out.canonicalScores = true;  // scoreDomainDoc adds in canonical order
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
 
@@ -7117,6 +7445,7 @@ public:
     }
 
     setupWindow(min, max);
+    out.canonicalScores = nonEssentialAreLeadingClauses();
     if (splitIndex < scorers.size() && useBs1ForWindow()) {
       if (!prepareFilterWindow(out)) {
         return windowEnd >= max ? PostingsReader::END : windowEnd;

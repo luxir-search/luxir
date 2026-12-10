@@ -1004,6 +1004,32 @@ public:
       return true;
     }
 
+    // A pruning disjunction adds its non-essential clauses after the essential
+    // ones, so a pruned sum can round differently from the clause-ordered sum
+    // that exhaustive ranking and exact-count composition produce. Equal docs
+    // would then tie on one route and not on another, and ties break by
+    // (seg, docid) only when every route ranks by the same score bits. A
+    // pruned bulk pass rescores its competitive candidates in that canonical
+    // order with an independent scorer, built only once one needs it.
+    static bool canRescoreCanonically(BulkScorer& rankingBulk, bool allowPruning) {
+      return allowPruning && rankingBulk.supportsExactCandidateScoring();
+    }
+
+    BulkScorer* canonicalRescorer(MemPool& pool, int32_t segnum) {
+      auto& seg = thisOp().planning.topReader.segments()[segnum];
+      auto* supplier = mainScorerSupplier(pool, seg);
+      if (supplier == nullptr) return nullptr;
+      Query::ScorerSupplier::BulkScorerContext bulkContext;
+      auto plan = supplier->planBulk(
+          Query::ScorerSupplier::BulkUse::EXACT_CANDIDATE_SCORING, bulkContext);
+      if (plan.available != Query::ScorerSupplier::BulkAnswer::YES
+          || plan.supportsExactCandidateScoring != Query::ScorerSupplier::BulkAnswer::YES) {
+        return nullptr;
+      }
+      auto* rescorer = supplier->buildBulk(pool, plan);
+      return rescorer != nullptr && rescorer->supportsExactCandidateScoring() ? rescorer : nullptr;
+    }
+
     void rankTopK(
         MemPool& pool, int32_t segnum,
         Query::ScorerSupplier* rankingSupplier, DocSet* collectorFilter,
@@ -1023,9 +1049,16 @@ public:
               bulkContext, plan);
         }
         if (rankingBulk != nullptr) {
-          collectTopKWindowed(
-              segnum, rankingBulk, collectorFilter, collector,
-              accumulator, maxDoc, allowPruning, exactScorer);
+          if (exactScorer == nullptr && canRescoreCanonically(*rankingBulk, allowPruning)) {
+            collectTopKWindowed(
+                segnum, rankingBulk, collectorFilter, collector,
+                accumulator, maxDoc, allowPruning,
+                [&] { return canonicalRescorer(pool, segnum); });
+          } else {
+            collectTopKWindowed(
+                segnum, rankingBulk, collectorFilter, collector,
+                accumulator, maxDoc, allowPruning, exactScorer);
+          }
         } else {
           auto* rankingScorer = buildPullScorer(pool, *rankingSupplier);
           if (rankingScorer != nullptr) {
@@ -2629,6 +2662,12 @@ public:
                       poolGuard.pool(), segnum, bulk, rankingSupplier,
                       collectorFilter, builderPtr, *scoreCollector,
                       seg.maxDoc(), allowPruning);
+                } else if (canRescoreCanonically(*bulk, allowPruning)) {
+                  collectTopKWindowed(
+                      segnum, bulk, collectorFilter, *scoreCollector,
+                      checkedRankingBound(allowPruning ? &scoreAccumulator : nullptr),
+                      seg.maxDoc(), allowPruning,
+                      [&] { return canonicalRescorer(poolGuard.pool(), segnum); });
                 } else {
                   collectTopKWindowed(
                       segnum, bulk, collectorFilter, *scoreCollector,
