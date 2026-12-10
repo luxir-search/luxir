@@ -37,6 +37,7 @@
 #include "luxir/util/geo.h"
 #include "luxir/util/heap.h"
 #include "luxir/store/ScratchBytes.h"
+#include "luxir/util/BackgroundGate.h"
 
 #include <algorithm>
 #include <array>
@@ -266,22 +267,25 @@ class SegmentMerger {
       SerialLane* borrowed = nullptr;
       int64_t logicalBytes = 0;
       int32_t streams = 0;
+      bool helper = false;  // holds a BackgroundGate permit
 
       friend class MergeAdmissionDriver;
 
     public:
       BatchAdmission() = default;
       BatchAdmission(MergeAdmissionDriver& driver, IndexRamBudget::Guard&& guard, SerialLane* borrowed,
-                     int64_t cost, int32_t streams)
-        : driver(&driver), ramGuard(std::move(guard)), borrowed(borrowed), logicalBytes(cost), streams(streams) {}
+                     int64_t cost, int32_t streams, bool helper = false)
+        : driver(&driver), ramGuard(std::move(guard)), borrowed(borrowed), logicalBytes(cost), streams(streams),
+          helper(helper) {}
       BatchAdmission(const BatchAdmission&) = delete;
       BatchAdmission& operator=(const BatchAdmission&) = delete;
 
       BatchAdmission(BatchAdmission&& other) noexcept
         : driver(other.driver), ramGuard(std::move(other.ramGuard)), borrowed(other.borrowed),
-          logicalBytes(other.logicalBytes), streams(other.streams) {
+          logicalBytes(other.logicalBytes), streams(other.streams), helper(other.helper) {
         other.driver = nullptr;
         other.streams = 0;
+        other.helper = false;
       }
 
       BatchAdmission& operator=(BatchAdmission&& other) noexcept {
@@ -292,8 +296,10 @@ class SegmentMerger {
           borrowed = other.borrowed;
           logicalBytes = other.logicalBytes;
           streams = other.streams;
+          helper = other.helper;
           other.driver = nullptr;
           other.streams = 0;
+          other.helper = false;
         }
         return *this;
       }
@@ -324,6 +330,7 @@ class SegmentMerger {
         int32_t releasedStreams = streams;
         driver = nullptr;
         streams = 0;
+        if (std::exchange(helper, false)) BackgroundGate::release();
 
         ramGuard.release();
 
@@ -505,9 +512,16 @@ class SegmentMerger {
             hypotheticalStreams += streams;
             hypotheticalBatches++;
 
+            // A batch beyond the first in flight is a helper: while searches
+            // run it needs a BackgroundGate permit. Refused, admission stops
+            // until a running batch completes and admits again; with none in
+            // flight the next batch needs no permit, so the merge progresses.
+            bool helper = inFlight > 0;
+            if (helper && !BackgroundGate::tryAcquire()) break;
             auto guard = borrow ? std::optional<IndexRamBudget::Guard>(std::in_place, budget, 0)
                                 : budget.tryAcquireGuard(candidate.cost);
             if (!guard) {
+              if (helper) BackgroundGate::release();
               // Pending is longest-work-first.  A RAM-starved candidate consumes
               // virtual stream slots just as if it had admitted, so a cheaper
               // later batch cannot steal the slots being reclaimed for the head
@@ -526,7 +540,8 @@ class SegmentMerger {
             inFlight++;
             inFlightStreams += streams;
             if (borrow) batch.lane->busy = true;
-            admission = BatchAdmission(*this, std::move(*guard), borrow ? batch.lane : nullptr, batch.cost, streams);
+            admission = BatchAdmission(*this, std::move(*guard), borrow ? batch.lane : nullptr, batch.cost, streams,
+                                    helper);
             haveBatch = true;
             admittedAny = true;
             break;

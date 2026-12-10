@@ -6,9 +6,9 @@
 #include "luxir/store/ReadScopeBinding.h"
 #include "MergeReservations.h"
 #include "MergeCostModel.h"
+#include "luxir/util/BackgroundGate.h"
 #include "luxir/util/thread.h"
 
-#include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 #include <faiss/Clustering.h>
 #include <faiss/IndexFlat.h>
@@ -186,8 +186,9 @@ int64_t buildMinRowsPerTask(int32_t dims) {
 // each at least minRows rows, up to four per compute slot for balance; fewer
 // than two tasks' worth of rows runs inline.  OpenBLAS is serial, so GEMM
 // parallelism comes from these tasks. FAISS OpenMP is pinned to one thread
-// by the arena observer. The caller is isolated: while it waits it must not
-// pick up an unrelated merge or flush.
+// by the arena observer. Helpers beyond the caller run under BackgroundGate
+// permits, so the build narrows while searches run (backgroundFor isolates
+// the caller: while it waits it must not pick up an unrelated merge or flush).
 template <typename Fn>
 void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
   auto* readScope = currentReadScope;
@@ -197,13 +198,11 @@ void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
     withReadScope(readScope, [&] { fn((int64_t)0, n); });
     return;
   }
-  oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::parallel_for((int64_t)0, tasks, [&, readScope](int64_t task) {
-      ReadScopeBinding binding(readScope);
-      int64_t begin = n * task / tasks;
-      int64_t end = n * (task + 1) / tasks;
-      fn(begin, end);
-    });
+  backgroundFor(tasks, width, [&, readScope](int64_t task) {
+    ReadScopeBinding binding(readScope);
+    int64_t begin = n * task / tasks;
+    int64_t end = n * (task + 1) / tasks;
+    fn(begin, end);
   });
 }
 
@@ -236,19 +235,18 @@ public:
     assert(pq.train_type == faiss::ProductQuantizer::Train_default);
     assert(pq.assign_index == nullptr);
     assert(!do_polysemous_training && polysemous_training == nullptr);
-    oneapi::tbb::this_task_arena::isolate([&] {
-      oneapi::tbb::parallel_for((size_t)0, pq.M, [&](size_t m) {
-        std::vector<float> slice((size_t)n * pq.dsub);
-        for (faiss::idx_t j = 0; j < n; j++) {
-          std::memcpy(slice.data() + j * pq.dsub, x + j * d + m * pq.dsub,
-                      pq.dsub * sizeof(float));
-        }
-        faiss::Clustering clus((int)pq.dsub, (int)pq.ksub, pq.cp);
-        if (pq.verbose) clus.verbose = true;
-        faiss::IndexFlatL2 flat((int)pq.dsub);
-        clus.train(n, slice.data(), flat);
-        pq.set_params(clus.centroids.data(), m);
-      });
+    int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
+    backgroundFor((int64_t)pq.M, width, [&](int64_t m) {
+      std::vector<float> slice((size_t)n * pq.dsub);
+      for (faiss::idx_t j = 0; j < n; j++) {
+        std::memcpy(slice.data() + j * pq.dsub, x + j * d + m * pq.dsub,
+                    pq.dsub * sizeof(float));
+      }
+      faiss::Clustering clus((int)pq.dsub, (int)pq.ksub, pq.cp);
+      if (pq.verbose) clus.verbose = true;
+      faiss::IndexFlatL2 flat((int)pq.dsub);
+      clus.train(n, slice.data(), flat);
+      pq.set_params(clus.centroids.data(), m);
     });
     if (by_residual) precompute_table();
   }

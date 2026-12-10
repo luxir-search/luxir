@@ -823,7 +823,9 @@ without the overlay and that field is served by exact scan until a later
 explicit build succeeds.
 
 Builds run as indexing tasks, so their parallelism is bounded by the indexing
-arena, sized by `--server.workers` (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
+arena, sized by `--server.workers`. While searches are running a build narrows
+to `--indexing.background-threads` threads (default half the workers) and
+widens again once they stop (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
 
 ### Index settings
 

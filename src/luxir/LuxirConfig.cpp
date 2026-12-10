@@ -258,6 +258,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->default_val(index.merge_factor)
       ->check(CLI::PositiveNumber)
       ->check(CLI::Range(2, (std::numeric_limits<int>::max)()));
+  app.add_option("--indexing.background-threads", index.background_threads,
+                 "Threads a vector index build or a merge may use while searches are running, "
+                 "its own included; every worker when no search ran in the last 250 ms "
+                 "(0 = half of --server.workers, at least 1; -1 = never narrowed)")
+      ->default_val(index.background_threads)
+      ->check(CLI::Range(-1, (std::numeric_limits<int>::max)()));
   app.add_flag("--indexing.source-default,!--no-indexing.source-default", index.source_default,
                "Keep every document as submitted (the _source_ stored resource) in new collections "
                "whose schema does not declare _source_; existing collections are unaffected")

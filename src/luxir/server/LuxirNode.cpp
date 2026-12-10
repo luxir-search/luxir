@@ -3,6 +3,7 @@
 
 #include "luxir/server/ReplicationSource.h"
 #include "CommitWaits.h"
+#include "luxir/util/BackgroundGate.h"
 #include "LuxirNode.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
@@ -125,6 +126,8 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
   this->config.node.validate();
   if (!this->config.read_only) lifetime = newUuid();
   ensureWorkerPool(workers + 1);
+  // Process-wide, like the worker pool: the last node constructed sets it.
+  BackgroundGate::configure(this->config.index.resolveBackgroundThreads(workers));
   control = std::make_unique<ControlExecutor>(controlThreads);
   if (following() && this->config.read_only) throw std::invalid_argument("replication.source cannot be combined with read-only");
   // A config assembled in code (tests, embedding) has not been through
