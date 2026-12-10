@@ -236,6 +236,9 @@ void SearchEngine::getResources(SearchRequest& req) {
     constexpr uint64_t maxUs = std::numeric_limits<uint64_t>::max();
     uint64_t freshnessUs = request.freshness_ms > maxUs / 1000
         ? maxUs : request.freshness_ms * 1000;
+    // No request deadline reaches this yet, so a search waits out a reopen.
+    // Once one does, it bounds this wait only: the min_commit retry below
+    // needs the new view and waits for it.
     req.reader = collection->getReaderManager().getReader(freshnessUs);
     if (!request.min_commit.empty()) {
       auto floor = CommitId::parse(request.min_commit);

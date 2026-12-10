@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 #include "luxir/server/Stats.h"
 #include "luxir/server/Prometheus.h"
@@ -261,4 +262,35 @@ TEST_F(SnapshotFreshnessTest, PolicyOrderingAndLocalOptOut) {
   EXPECT_FALSE(reader->collections().storage().freshness.enabled());
   timeMs += 100'000;
   EXPECT_NO_THROW(manager().getReader());
+}
+
+TEST_F(SnapshotFreshnessTest, SearchWaitsForTheReopenInProgress) {
+  auto& readers = manager();
+  auto waits = [&] { return readers.metrics->counts().activities[metricActivity(MetricStage::READER_WAIT)].started; };
+  auto base = waits();
+  readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{}));
+  SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  auto waiter = std::async(std::launch::async, [&] { return readers.getReader(); });
+  for (int i = 0; i < 10000 && waits() == base; i++) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(base + 1, waits());
+  held.open();
+  auto fresh = opener.get();
+  EXPECT_EQ(fresh, waiter.get());
+}
+
+TEST_F(SnapshotFreshnessTest, PastDeadlineSearchNeverAdmitsAnOlderReader) {
+  auto original = manager().getReader();
+  CollectionHelper h(*writer, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
+  refresh();
+  manager().indexReader.store(original);
+  try {
+    manager().getReader(0, std::chrono::steady_clock::now());
+    ADD_FAILURE() << "expected reader_opening";
+  } catch (const ApiError& e) {
+    EXPECT_EQ("reader_opening", e.code);
+  }
+  EXPECT_EQ(2, manager().getReader()->liveDocs());
 }
