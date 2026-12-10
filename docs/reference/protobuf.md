@@ -981,6 +981,7 @@ A failure. The same shape everywhere an error appears: SearchResponse.error, Upd
 | <a id="field-luxir.error.kind"></a>[`kind`](#field-luxir.error.kind) | 1 | [`Error.Kind`](#enum-luxir.error.kind) | singular |  |
 | <a id="field-luxir.error.code"></a>[`code`](#field-luxir.error.code) | 2 | `string` | singular |  |
 | <a id="field-luxir.error.message"></a>[`message`](#field-luxir.error.message) | 3 | `string` | singular |  |
+| <a id="field-luxir.error.fields"></a>[`fields`](#field-luxir.error.fields) | 4 | map&lt;`string`, `string`&gt; | map | Named values a caller acts on, part of the contract like code (for example the node a refused update should be sent to). Absent for most errors. HTTP renders them as the error's "fields" object. |
 
 <a id="message-luxir.executionprofile"></a>
 
