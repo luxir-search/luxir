@@ -67,6 +67,7 @@ struct ReadDelay {
   std::function<void(const ReadOp&)> onStart = nullptr;  // Runs on the worker before the simulated delay.
 };
 
+// An op whose context expires during its latency fails with ReadAbandonedError, as a remote source would.
 class DelayingReadSource final : public ReadSource {
   struct State;
   std::shared_ptr<State> state;

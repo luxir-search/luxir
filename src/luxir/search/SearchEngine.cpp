@@ -97,6 +97,9 @@ Metrics& SearchEngine::metrics() const { return *node.metrics; }
 
 void SearchEngine::submitBody(SearchRequest& req) {
   req.inflight.phase(InflightPhase::RUNNING);
+  // Before any read: the sources of this request's cold reads see its deadline and stop token.
+  req.readContext->stop = req.control.stopToken();
+  req.readContext->deadline = req.control.stopDeadline();
   MetricScope execution(*node.metrics, metricActivity(MetricStage::SEARCH_EXECUTION));
   LoadScope load(LoadKind::REQUEST);
   std::optional<FanoutCreditScope> credit;
