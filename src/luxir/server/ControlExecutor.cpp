@@ -12,7 +12,7 @@
 
 namespace luxir {
 
-ControlExecutor::ControlExecutor(int n, int reserved) {
+ControlExecutor::ControlExecutor(int n, int reserved, const char* prefix) : prefix(prefix) {
   n = std::max(1, n);
   this->reserved = std::clamp(reserved, 0, n - 1);
   width = n;
@@ -38,7 +38,7 @@ void ControlExecutor::push(std::move_only_function<void()> run, bool urgent) {
 
 void ControlExecutor::runThread(int index) {
   char name[16];
-  snprintf(name, sizeof(name), "luxir_ctl_%d", index);
+  snprintf(name, sizeof(name), "%s%d", prefix, index);
   nameThisThread(name);
   bool priorityOnly = index < reserved;
   std::unique_lock lock(mutex);
