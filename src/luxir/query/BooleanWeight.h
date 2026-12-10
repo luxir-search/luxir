@@ -4876,11 +4876,18 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     pq.reset(essentialCount);
   }
 
+  // Whether every match of clause i scores exactly `bound`.
+  bool isConstant(size_t i, float bound) const {
+    auto constant = scorers[i]->constantContribution();
+    return constant.has_value() && *constant == bound;
+  }
+
   void updateGlobalSplit() {
     // Accumulate clamped bounds in double. In ascending order, the last bound
     // is the prefix maximum, so both SUM and DISMAX prefix bounds are monotone.
     // Only demote a prefix whose rounded bound is strictly below the threshold.
     double sum = 0.0;
+    FloatSumBound bound;
     size_t newSplit = 0;
     for (; newSplit < scorers.size(); newSplit++) {
       if (!std::isfinite(clauseMax[newSplit])) break;
@@ -4889,7 +4896,12 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
         if (!(disMaxUpperBound(clauseMax[newSplit], nextSum, tie, scoreBoundFactor)
               < minCompetitiveScore)) break;
       } else {
-        if (!(nextSum * scoreBoundFactor < (double) minCompetitiveScore)) break;
+        // Exact for constant scores, so top hits that tie at the largest
+        // possible score demote every clause and end the scorer.
+        FloatSumBound next = bound;
+        next.add(clauseMax[newSplit], isConstant(newSplit, clauseMax[newSplit]));
+        if (!(next.upper(scoreBoundFactor) < (double) minCompetitiveScore)) break;
+        bound = next;
       }
       sum = nextSum;
     }
@@ -4903,6 +4915,7 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
   // threshold, accumulated in double (conservative, as in updateGlobalSplit).
   size_t computeWindowSplit() const {
     double sum = 0.0;
+    FloatSumBound bound;
     size_t s = 0;
     for (; s < scorers.size(); s++) {
       float maxScore = windowMax[(size_t) windowOrder[s]];
@@ -4912,7 +4925,10 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
         if (!(disMaxUpperBound(maxScore, nextSum, tie, scoreBoundFactor)
               < minCompetitiveScore)) break;
       } else {
-        if (!(nextSum * scoreBoundFactor < (double) minCompetitiveScore)) break;
+        FloatSumBound next = bound;
+        next.add(maxScore, isConstant((size_t) windowOrder[s], maxScore));
+        if (!(next.upper(scoreBoundFactor) < (double) minCompetitiveScore)) break;
+        bound = next;
       }
       sum = nextSum;
     }
