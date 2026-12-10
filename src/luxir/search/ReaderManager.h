@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include "IndexReader.h"
 #include "FilterCache.h"
@@ -41,7 +42,12 @@ private:
     int64_t time() const { return std::chrono::duration_cast<std::chrono::milliseconds>(now().time_since_epoch()).count(); }
   };
   Directory& dir;
+  // Guards storing indexReader, `opening` and `changes`. A reader open reads
+  // storage, possibly a store round trip or more, so it never holds this.
   std::mutex indexReaderMutex;
+  std::condition_variable readerChanged;  // a reopen ended, a reader was stored, or close()
+  bool opening = false;                   // a search-side reopen is in progress
+  uint64_t changes = 0;                   // indexReader stores under indexReaderMutex
   std::atomic<std::shared_ptr<const CommitSnapshot>> published;
   // These read-only query hints must not share the snapshot or reader lock bit.
   alignas(64) std::atomic<uint8_t> admission = 0; // 0: local open, 1: closed, 2: shared-store admission.
@@ -140,8 +146,8 @@ private:
   void publishReader(std::shared_ptr<IndexReader> reader);
   bool stale(const IndexReader& reader, uint64_t freshness_us, bool checkPublished) const;
   bool schemaChanged(const IndexReader& reader) const;
-  std::shared_ptr<IndexReader> openReader(uint64_t freshness_us);
-  std::shared_ptr<IndexReader> getFreshReader();
+  std::shared_ptr<IndexReader> openReader(uint64_t freshness_us, Clock::time_point deadline);
+  std::shared_ptr<IndexReader> getFreshReader(Clock::time_point deadline);
   void requireFresh();
 
 public:
@@ -154,9 +160,18 @@ public:
   void cacheStats(CacheStats& out) const;
   explicit ReaderManager(Directory& dir, FilterCacheConfig config = {});
   // Searches take the published reader without a lock when it satisfies their
-  // freshness and schema. Otherwise one thread reopens under indexReaderMutex
-  // and the others that need the new snapshot wait for it (READER_WAIT).
-  std::shared_ptr<IndexReader> getReader(uint64_t freshness_us = 0);
+  // freshness and schema. Otherwise one thread reopens, outside
+  // indexReaderMutex, and the others that need the new snapshot wait for it
+  // (READER_WAIT) until it or a publish() provides it, the manager closes, or
+  // `deadline` passes (none for a min_commit request, which needs the new
+  // view). At the deadline a waiter searches the published reader, counted as
+  // a cancelled READER_WAIT, but fails UNAVAILABLE reader_opening when none is
+  // published, the published one predates a schema change, or shared-store
+  // admission requires the published snapshot. The opener waits for the open
+  // it performs: every waiter shares it, so it runs under no request's read
+  // scope. A caller past its deadline with a reader and no open in progress
+  // takes the reader without opening.
+  std::shared_ptr<IndexReader> getReader(uint64_t freshness_us = 0, Clock::time_point deadline = Clock::time_point::max());
   std::shared_ptr<const CommitSnapshot> snapshot() const { return published.load(); }
   std::shared_ptr<Schema> getSchema() const { return snapshot()->schema; }
   // Whether a search ran within idleAfterUs, so a writer publication opens
@@ -177,7 +192,13 @@ public:
   // prepare), the first search that needs it reopens.
   void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {});
   std::string resolvedSchema();
-  void close() noexcept { admission.store(1, std::memory_order_release); }
+  void close() noexcept {
+    {
+      std::lock_guard lock(indexReaderMutex);  // a waiter then sees it before it sleeps
+      admission.store(1, std::memory_order_release);
+    }
+    readerChanged.notify_all();
+  }
   bool isClosed() const { return admission.load(std::memory_order_acquire) == 1; }
   // Tests only: the next search opens its reader with this cache.
   void testSetFilterCache(std::shared_ptr<FilterCache> cache);
