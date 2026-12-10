@@ -1361,6 +1361,18 @@ message UpdateRequest {
   // the same path syntax. Ignored by a collection that does not store sources.
   repeated string source_includes = 13;
   repeated string source_excludes = 14;
+
+  // A writer precondition, opaque to the engine, that a storage plugin checks
+  // before the request is admitted: for example the writer generation
+  // (epoch) the caller expects this node to hold for the collection. Empty:
+  // none. A plugin that recognizes the value refuses the request when it does
+  // not hold (FAILED_PRECONDITION, with a code of the plugin's), so nothing of
+  // it (documents, deletes, commit) is applied; a value no plugin on the node
+  // checks is refused too (writer_precondition_unchecked). A commit carrying
+  // it runs only on the writer the caller expects, never on a later writer of
+  // the collection (the same node after a restart) that did not see the
+  // caller's earlier updates.
+  string writer_precondition = 16;
 }
 
 // The response to an update request.  In streaming mode the server sends exactly one

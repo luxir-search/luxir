@@ -127,6 +127,48 @@ Both SERVE and PULL nodes create states. `node.getMode()` returns
 `LuxirNode::Mode::SERVE` or `PULL`, so a state can decide which resources to start.
 The example plugin records its node's mode in its state.
 
+### Writer preconditions
+
+An update request may carry `writer_precondition` (`UpdateRequest`, gRPC and
+HTTP alike, and an NDJSON stream's group header): a value opaque to the engine
+that names what the caller expects of the collection's writer on this node,
+such as the writer generation (epoch) a storage plugin that coordinates
+writers between nodes assigned. Before the request is admitted (before its
+collection is even resolved, and again once its writer is held),
+`LuxirNode::checkWriterPrecondition` offers it to
+each node state's `PluginNodeState::checkWriterPrecondition(id, precondition)`
+in registration order. A state returns false for a value that is not its own,
+true for one of its own that holds, and throws an `ApiError` (usually
+`FAILED_PRECONDITION` with a code of its own) for one that does not: the
+request is refused with that error and nothing of it (documents, deletes,
+commit) is applied. A value that no state claims is refused too
+(`FAILED_PRECONDITION writer_precondition_unchecked`): a precondition is never
+ignored. A node with an update gate (below) checks the gate first, then the
+precondition.
+
+A refusal names the writer the request missed with the same codes an update
+gate uses, both `FAILED_PRECONDITION` and HTTP 409: `not_writer` when this
+node is not the collection's writer, and `epoch_stale` when it is, at another
+generation, with that generation in the error's `epoch` field:
+
+    {"error": {"kind": "failed_precondition", "code": "epoch_stale",
+               "message": "...", "fields": {"epoch": "2"}}}
+
+The point is a commit that must cover updates the caller sent earlier: when
+the node restarted (or otherwise opened the collection again under a new
+writer generation) after those updates, the new writer never saw them, and a
+commit it makes would confirm writes that are in no commit. With the
+generation in the commit request, the plugin refuses it instead. A plugin must
+report a writer's new generation before that writer can be resolved, so that
+the second check sees it; a writer the plugin lets go of after admission is
+closed, so a request admitted to it fails rather than commits on a successor.
+An NDJSON group is checked before each batch, a group that submits nothing
+when it closes, and the `?commit=true` commit at the end of the stream against
+every precondition its groups set for that collection. The check runs on
+transport threads, so it must not wait on storage. The
+example plugin checks `example:<generation>` against a counter in its node
+state and refuses another generation with `epoch_stale`.
+
 ## Query types
 
 `Registries::query` (`src/luxir/query/QueryRegistry.h`) adds query types next to the
@@ -728,7 +770,9 @@ and in an `UpdateResponse.error` reported in-band):
     {"error": {"kind": "failed_precondition", "code": "not_writer",
                "message": "...", "fields": {"successor": "node-2", "epoch": "7"}}}
 
-The code `not_writer` answers HTTP 409; other codes take their kind's status.
+The codes `not_writer` and `epoch_stale` (a writer precondition's refusal, see
+[Writer preconditions](#writer-preconditions)) answer HTTP 409; other codes take
+their kind's status.
 
 ### Capabilities
 

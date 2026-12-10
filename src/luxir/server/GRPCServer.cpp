@@ -843,11 +843,17 @@ static void handleUpdate(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 
   try {
     // The update gate first: a collection its writer failed on (superseded)
-    // answers the gate's refusal rather than unavailable.
-    call.server.getLuxirNode().collections().checkUpdateGate(LuxirNode::target(kCallerTenant, request->proto.collection));
+    // answers the gate's refusal rather than unavailable. Then the writer
+    // precondition, also before resolution: a refused request creates nothing.
+    auto requested = LuxirNode::target(kCallerTenant, request->proto.collection);
+    call.server.getLuxirNode().collections().checkUpdateGate(requested);
+    call.server.getLuxirNode().checkWriterPrecondition(requested, request->proto.writer_precondition);
     auto collection = resolveUpdateCollection(call.server, request->proto);
     auto shard = collection->getShard();
     auto iw = shard->requireIndexWriter();
+    // Again with the writer in hand: one opened since the check above must not
+    // take a request meant for its predecessor.
+    call.server.getLuxirNode().checkWriterPrecondition(requested, request->proto.writer_precondition);
 
     if (request->proto.commit && request->proto.commit->wait_for_replicas.has_value()) call.enableWaitCancellation();
     Update* updateMessage = new Update(std::move(request), &call, startTime);

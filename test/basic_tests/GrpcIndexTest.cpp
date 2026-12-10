@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 #include <gtest/gtest.h>
+#include "plugins/example/ExampleNodeState.h"
 #include "test/GrpcClient.h"
 #include "oneapi/tbb/task_group.h"
 #include "test/GrpcLuxirTest.h"
@@ -28,6 +29,7 @@
 #include "test/SchemaBuilder.h"
 #include "luxir/server/RpcStatus.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/luxir_util.h"
 
 // TODO - use a different logger for RPC stuff some point
 // redefine DEBUG to TRACE level which shouldn't currently be logged!
@@ -855,6 +857,49 @@ TEST_F(GrpcIndexTest, geoPointFormatsOverProtobuf) {
   for (const auto& doc : req->getDocs()) ids.push_back(std::get<std::string>(*find(doc, "id")));
   std::ranges::sort(ids);
   EXPECT_EQ((std::vector<std::string>{"geojson", "obj", "strs"}), ids);
+}
+
+// A writer precondition no plugin holds refuses the update before admission,
+// with the plugin's code in the status details (the example plugin checks
+// "example:<generation>"; the node holds generation 1).
+TEST_F(GrpcIndexTest, writerPreconditionRefusal) {
+  auto call = [&](std::string_view precondition, grpc::Status& status) {
+    std::pmr::monotonic_buffer_resource mr;
+    api::UpdateRequest request;
+    std::string error;
+    EXPECT_TRUE(api::read_json(request, std::format(R"({{"docs":[{{"id":"grpc-wp"}}],"commit":{{}},"writer_precondition":"{}"}})", precondition), mr, &error)) << error;
+    Reply<api::UpdateResponse> response;
+    grpc::ClientContext context;
+    status = hppUnaryCall(channel.get(), rpc::Update, &context, request, &response);
+    return response.msg.status;
+  };
+  for (auto [precondition, code] : {std::pair{"example:7", "epoch_stale"},
+                                    std::pair{"unknown:1", "writer_precondition_unchecked"}}) {
+    grpc::Status status;
+    call(precondition, status);
+    EXPECT_EQ(grpc::StatusCode::FAILED_PRECONDITION, status.error_code()) << precondition;
+    std::pmr::monotonic_buffer_resource arena;
+    luxir::api::Error detail;
+    ASSERT_TRUE(decodeRpcStatusDetails(status.error_details(), detail, arena));
+    EXPECT_EQ(code, detail.code);
+    if (detail.code == "epoch_stale") {
+      ASSERT_NE(nullptr, detail.fields.find("epoch"));
+      EXPECT_EQ("1", *detail.fields.find("epoch"));
+    }
+  }
+  grpc::Status status;
+  EXPECT_EQ(api::UpdateResponse_::Status::OK, call("example:1", status));
+  EXPECT_TRUE(status.ok()) << status.error_message();
+
+  // Replaced between the first check and the capture of the writer.
+  auto* state = luxirNode->pluginState<example::NodeState>("example");
+  auto reset = scope_guard([state]() {
+    state->checksUntilMove.store(0);
+    state->writerGeneration.store(1);
+  });
+  state->checksUntilMove.store(1);
+  call("example:1", status);
+  EXPECT_EQ(grpc::StatusCode::FAILED_PRECONDITION, status.error_code()) << status.error_message();
 }
 
 TEST_F(GrpcIndexTest, unsafeCollectionNameIsInvalidArgument) {

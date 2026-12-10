@@ -409,6 +409,119 @@ TEST_F(PluginExtensionTest, httpRoutes) {
   EXPECT_NE(std::string::npos, badSample.body().find("unknown parameter 'idz'")) << badSample.body();
 }
 
+// A writer precondition is checked by the plugin that recognizes it before
+// the update is admitted: a refused one applies nothing, commit included.
+TEST_F(PluginExtensionTest, writerPreconditionGatesUpdates) {
+  auto* state = luxirNode->pluginState<example::NodeState>("example");
+  auto reset = scope_guard([state]() { state->writerGeneration.store(1); });
+  auto found = [&](std::string_view id) {
+    auto res = search(std::format(R"({{"ops":{{"q":{{"top_docs":{{"query":"id:{}","fields":["id"]}}}}}}}})", id));
+    EXPECT_EQ(200, res.result_int()) << res.body();
+    return res.body().find(std::format(R"("id":"{}")", id)) != std::string::npos;
+  };
+  auto held = post("/collections/main/_update",
+                   R"({"docs":[{"id":"wp1"}],"commit":{},"writer_precondition":"example:1"})");
+  EXPECT_EQ(200, held.result_int()) << held.body();
+  EXPECT_TRUE(found("wp1"));
+
+  // The node holds the collection at a later generation (it restarted): an
+  // update and a commit sent for the earlier one are refused.
+  state->writerGeneration.store(2);
+  auto stale = post("/collections/main/_update",
+                    R"({"docs":[{"id":"wp2"}],"commit":{},"writer_precondition":"example:1"})");
+  EXPECT_EQ(409, stale.result_int()) << stale.body();
+  EXPECT_NE(std::string::npos, stale.body().find(R"("code":"epoch_stale")")) << stale.body();
+  EXPECT_NE(std::string::npos, stale.body().find(R"("fields":{"epoch":"2"})")) << stale.body();
+  auto unchecked = post("/collections/main/_update", R"({"commit":{},"writer_precondition":"other:2"})");
+  EXPECT_EQ(403, unchecked.result_int()) << unchecked.body();
+  EXPECT_NE(std::string::npos, unchecked.body().find("writer_precondition_unchecked")) << unchecked.body();
+  auto commit = post("/collections/main/_update", R"({"commit":{}})");
+  EXPECT_EQ(200, commit.result_int()) << commit.body();
+  EXPECT_FALSE(found("wp2"));
+  auto current = post("/collections/main/_update",
+                      R"({"docs":[{"id":"wp2"}],"commit":{},"writer_precondition":"example:2"})");
+  EXPECT_EQ(200, current.result_int()) << current.body();
+  EXPECT_TRUE(found("wp2"));
+
+  // An NDJSON stream refused on its first batch creates no collection either.
+  auto streamed = httpRequest(server->getPort(), http::verb::post, "/collections/wp_stream/_update",
+                              "{\"_update_\":{\"writer_precondition\":\"example:1\"}}\n{\"id\":\"wp3\"}\n",
+                              "application/x-ndjson");
+  EXPECT_EQ(409, streamed.result_int()) << streamed.body();
+  EXPECT_NE(std::string::npos, streamed.body().find(R"("code":"epoch_stale")")) << streamed.body();
+  EXPECT_THROW(luxirNode->getCollection("wp_stream"), CollectionNotFoundError);
+
+  // The group header's precondition covers the commit its _end_ makes.
+  auto stream = [&](std::string body) {
+    return httpRequest(server->getPort(), http::verb::post, "/collections/main/_update", std::move(body),
+                       "application/x-ndjson");
+  };
+  auto staleCommit = stream("{\"_update_\":{\"writer_precondition\":\"example:1\"}}\n{\"_end_\":{\"commit\":{}}}\n");
+  EXPECT_EQ(409, staleCommit.result_int()) << staleCommit.body();
+  EXPECT_NE(std::string::npos, staleCommit.body().find(R"("code":"epoch_stale")")) << staleCommit.body();
+  auto heldStream = stream(
+      "{\"_update_\":{\"writer_precondition\":\"example:2\"}}\n{\"id\":\"wp3\"}\n{\"_end_\":{\"commit\":{}}}\n");
+  EXPECT_EQ(200, heldStream.result_int()) << heldStream.body();
+  EXPECT_TRUE(found("wp3"));
+}
+
+// A group that submits nothing still has its precondition checked, and under
+// ?commit=true it is that group's collection the stream commits, conditioned.
+TEST_F(PluginExtensionTest, writerPreconditionOfAnEmptyStreamGroup) {
+  auto* state = luxirNode->pluginState<example::NodeState>("example");
+  auto reset = scope_guard([state]() { state->writerGeneration.store(1); });
+  auto stream = [&](std::string_view target, std::string body) {
+    return httpRequest(server->getPort(), http::verb::post, target, std::move(body), "application/x-ndjson");
+  };
+  auto pending = post("/collections/main/_update", R"({"docs":[{"id":"uncommitted"}]})");
+  ASSERT_EQ(200, pending.result_int()) << pending.body();
+  auto mainCommit = [&] { return luxirNode->getCollection("main")->getShard()->getSnapshots().snapshot()->id.token(); };
+  std::string before = mainCommit();
+
+  for (std::string_view target : {"/collections/main/_update?commit=true", "/collections/main/_update"}) {
+    for (std::string end : {"", "{\"_end_\":{}}\n", "{\"_update_\":{}}\n"}) {
+      auto stale = stream(target, "{\"_update_\":{\"writer_precondition\":\"example:2\"}}\n" + end);
+      EXPECT_EQ(409, stale.result_int()) << target << " " << end << ": " << stale.body();
+      EXPECT_NE(std::string::npos, stale.body().find(R"("code":"epoch_stale")")) << stale.body();
+    }
+  }
+  EXPECT_EQ(before, mainCommit()) << "a refused stream committed";
+
+  auto held = stream("/collections/main/_update?commit=true",
+                     "{\"_update_\":{\"collection\":\"wp_other\",\"writer_precondition\":\"example:1\"}}\n");
+  EXPECT_EQ(200, held.result_int()) << held.body();
+  EXPECT_NE(std::string::npos, held.body().find("wp_other")) << held.body();
+  EXPECT_EQ(before, mainCommit()) << "the default collection was committed instead of the group's";
+}
+
+// A writer replaced between the first check and the capture of the writer, or
+// between a stream's batches and its EOF commit, refuses what was meant for
+// its predecessor.
+TEST_F(PluginExtensionTest, writerPreconditionIsCheckedAgainOnceTheWriterIsHeld) {
+  auto* state = luxirNode->pluginState<example::NodeState>("example");
+  auto reset = scope_guard([state]() {
+    state->checksUntilMove.store(0);
+    state->writerGeneration.store(1);
+  });
+  state->checksUntilMove.store(1);
+  auto buffered = post("/collections/main/_update",
+                       R"({"docs":[{"id":"late"}],"commit":{},"writer_precondition":"example:1"})");
+  EXPECT_EQ(409, buffered.result_int()) << buffered.body();
+  EXPECT_NE(std::string::npos, buffered.body().find(R"("code":"epoch_stale")")) << buffered.body();
+
+  // The stream's one batch is checked twice (before and after its writer is
+  // resolved); the writer moves before the EOF commit.
+  state->writerGeneration.store(1);
+  state->checksUntilMove.store(2);
+  auto mainCommit = [&] { return luxirNode->getCollection("main")->getShard()->getSnapshots().snapshot()->id.token(); };
+  std::string before = mainCommit();
+  auto streamed = httpRequest(server->getPort(), http::verb::post, "/collections/main/_update?commit=true",
+                              "{\"_update_\":{\"writer_precondition\":\"example:1\"}}\n{\"id\":\"streamed\"}\n",
+                              "application/x-ndjson");
+  EXPECT_NE(std::string::npos, streamed.body().find(R"("code":"epoch_stale")")) << streamed.body();
+  EXPECT_EQ(before, mainCommit()) << "the EOF commit ran for a writer the stream did not mean";
+}
+
 TEST(PluginQueryTest, makersReachTheirOwnNodeState) {
   LuxirNode first, second;
   auto* a = first.pluginState<example::NodeState>("example");

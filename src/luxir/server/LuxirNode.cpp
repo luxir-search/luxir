@@ -7,6 +7,7 @@
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
 #include "luxir/plugin/Plugin.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/log.h"
@@ -43,6 +44,23 @@ PluginNodeState* PluginNodeStates::find(std::string_view name) const {
     if (key == name) return state.get();
   }
   return nullptr;
+}
+
+bool PluginNodeStates::checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const {
+  for (const auto& [key, state] : states) {
+    if (state && state->checkWriterPrecondition(id, precondition)) return true;
+  }
+  return false;
+}
+
+void LuxirNode::checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const {
+  if (precondition.empty()) return;
+  if (!pluginStates.checkWriterPrecondition(id, precondition)) {
+    // Nothing here can tell whether it holds: admitting the request could
+    // apply it on a writer the caller did not mean.
+    throw ApiError(ErrorKind::FAILED_PRECONDITION, "writer_precondition_unchecked",
+                   "no plugin on this node checks the writer precondition of collection '" + id.label() + "'");
+  }
 }
 
 // One arena slot per thread that enters the task arena from outside: each
