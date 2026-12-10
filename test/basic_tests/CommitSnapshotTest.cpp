@@ -717,3 +717,29 @@ TEST_F(CommitSnapshotTest, base36TmpEpochNamesAreIndexFiles) {
     EXPECT_EQ(epoch, Manifest::fileEpoch(file)) << file;
   }
 }
+
+namespace {
+struct ManifestDeletesFailWhile : DelegatingDirectory {
+  bool failing = false;
+  using DelegatingDirectory::DelegatingDirectory;
+  bool deleteFile(std::string_view name) override {
+    if (failing && name.starts_with(Manifest::kPrefix)) throw FileIOException("injected delete failure");
+    return delegate->deleteFile(name);
+  }
+};
+}
+
+TEST_F(CommitSnapshotTest, failedUnlinkIsRetriedByTheNextRetirement) {
+  auto ram = std::make_shared<RAMDir>();
+  ManifestDeletesFailWhile dir(ram);
+  CommitSnapshotRegistry snapshots(reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto first = snapshots.snapshot();
+  dir.failing = true;
+  writer.setSchema(Schema::createDefaultSchema());
+  EXPECT_TRUE(ram->openFile(first->manifestName()));
+  dir.failing = false;
+  writer.setSchema(Schema::createDefaultSchema());
+  EXPECT_FALSE(ram->openFile(first->manifestName()));
+  EXPECT_TRUE(ram->openFile(snapshots.snapshot()->manifestName()));
+}
