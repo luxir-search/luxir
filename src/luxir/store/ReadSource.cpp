@@ -17,6 +17,15 @@ size_t ReadIdentityHash::operator()(const ReadIdentity& identity) const noexcept
   return result;
 }
 
+ReadAbandonedError::ReadAbandonedError(bool cancelled)
+    : std::runtime_error(cancelled ? "read abandoned: request cancelled" : "read abandoned: request deadline passed"),
+      cancelled(cancelled) {}
+
+void ReadContext::check() const {
+  if (stop.stop_requested()) throw ReadAbandonedError(true);
+  if (Clock::now() >= deadline) throw ReadAbandonedError(false);
+}
+
 ReadExpiredError::ReadExpiredError(ReadIdentity identity, int error)
     : std::system_error(error, std::generic_category(), "opened read source expired"), fileIdentity(std::move(identity)) {}
 

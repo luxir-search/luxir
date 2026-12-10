@@ -293,7 +293,10 @@ read-only and checked wrappers remain outside the configured layers.
   `NOT_FOUND` / `snapshot_expired`.
 - `UNAVAILABLE` / `deadline_exceeded`: the gRPC call deadline passed before the
   search finished. A cancelled call, a connection the server has closed or a
-  stopping server ends the search as `request_cancelled`.
+  stopping server ends the search as `request_cancelled`. With the range cache
+  layer, the storage source also gives up reads it has not started for such a
+  search; a transfer already under way finishes. Another search that shares an
+  abandoned fill reads the range again.
 
 ### Retention and freshness
 
