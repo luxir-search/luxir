@@ -468,15 +468,31 @@ CommitSnapshotRegistry::Stats CommitSnapshotRegistry::stats(bool expire) {
 }
 
 void CommitSnapshotRegistry::retire(std::span<const std::string> names) {
-  std::vector<std::string> retired;
+  std::vector<std::string> retired, retries;
   retired.reserve(names.size());
-  auto cleanup = scope_guard([&] { unlink(retired); });
+  auto cleanup = scope_guard([&] {
+    unlink(retired);
+    if (retries.empty()) return;
+    std::lock_guard retirementLock(retirementMutex);
+    {
+      std::lock_guard lock(mutex);
+      if (closed) return;
+    }
+    unlinkFiles(retries);
+  });
   std::lock_guard lock(mutex);
   if (closed) return;
   expireLocked(retired);
-#ifndef NDEBUG
   auto published = snapshot();
-#endif
+  if (!unlinkFailures.empty()) {
+    // Names are never reused, but never unlink one a snapshot holds again.
+    boost::unordered_flat_set<std::string_view> current;
+    if (published) for (const auto& file : published->files) current.insert(file.name);
+    for (auto& name : unlinkFailures) {
+      if (!files.contains(name) && !current.contains(name)) retries.push_back(std::move(name));
+    }
+    unlinkFailures.clear();
+  }
   for (const auto& name : names) {
     assert(!published || std::ranges::none_of(published->files,
         [&](const auto& file) { return file.name == name; }));
@@ -529,15 +545,22 @@ void CommitSnapshotRegistry::unlink(std::span<const std::string> names) noexcept
     std::lock_guard lock(mutex);
     if (closed) return;
   }
-  unlinkFiles(names);
+  unlinkFiles(names, true);
 }
 
-void CommitSnapshotRegistry::unlinkFiles(std::span<const std::string> names) noexcept {
+void CommitSnapshotRegistry::unlinkFiles(std::span<const std::string> names, bool recordFailures) noexcept {
   for (const auto& name : names) {
     try {
       dir.deleteFile(name);
     } catch (const std::exception& e) {
       LOG_WARN("Snapshot file cleanup failed for {}: {}", name, e.what());
+      // The next retire() tries once more; a writer's next open sweep also
+      // finds what is still left. Bounded so a dead store cannot grow it.
+      if (!recordFailures) continue;
+      try {
+        std::lock_guard lock(mutex);
+        if (!closed && unlinkFailures.size() < kMaxUnlinkRetries) unlinkFailures.push_back(name);
+      } catch (...) {}
     }
   }
 }
@@ -564,6 +587,7 @@ void CommitSnapshotRegistry::detach() noexcept {
     retired.swap(files);
     historyDeadline.reset();
     nextExpiry.reset();
+    unlinkFailures.clear();
     counters.retainedBytes = 0;
     // Admitted metadata requests can still hold the collection after close.
     // Keep its immutable current snapshot until the owner is destroyed.

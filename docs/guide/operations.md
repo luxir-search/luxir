@@ -469,6 +469,8 @@ The first sweep after startup (a writer's at open, a follower's after its first
 advance) holds older manifests and their files for one full retention window;
 later sweeps do not extend it. Writer startup sweeps unreferenced index files
 from fenced, older epochs; it leaves files of newer epochs alone.
+A removal that fails is retried once with the next retirement; whatever is
+still left goes with the next writer startup's sweep.
 Exclusive startup adopts the catalog and cleans up abandoned trees. Shared
 startup cleans up only this node's entries and logs uncataloged trees.
 Once retention is due, removal durably deletes `STATE` first, fencing existing
