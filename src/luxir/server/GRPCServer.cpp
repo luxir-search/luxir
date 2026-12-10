@@ -246,6 +246,9 @@ static grpc::Status grpcStatus(const ErrorInfo& info) {
   wire.kind = (luxir::api::Error::Kind)info.kind;
   wire.code = info.code;
   wire.message = info.message;
+  std::vector<std::pair<std::string_view, std::string_view>> fields(info.fields.begin(), info.fields.end());
+  wire.fields = luxir::api::map_view<std::string_view, std::string_view>(
+      std::span<const std::pair<std::string_view, std::string_view>>(fields));
   return grpc::Status(code, info.message, encodeRpcStatusDetails((int32_t)code, info.message, wire));
 }
 
@@ -839,6 +842,9 @@ static void handleUpdate(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   };
 
   try {
+    // The update gate first: a collection its writer failed on (superseded)
+    // answers the gate's refusal rather than unavailable.
+    call.server.getLuxirNode().collections().checkUpdateGate(LuxirNode::target(kCallerTenant, request->proto.collection));
     auto collection = resolveUpdateCollection(call.server, request->proto);
     auto shard = collection->getShard();
     auto iw = shard->requireIndexWriter();
@@ -998,7 +1004,11 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         };
         auto state = std::make_shared<State>();
         auto& proto = request->proto;
-        auto collection = call.server.getLuxirNode().getOrCreateCollection(LuxirNode::target(proto.tenant, proto.collection));
+        auto target = LuxirNode::target(proto.tenant, proto.collection);
+        // A schema change is an update: the gate refuses it before the
+        // collection is resolved (or created), as it refuses an update.
+        call.server.getLuxirNode().collections().checkUpdateGate(target);
+        auto collection = call.server.getLuxirNode().getOrCreateCollection(target);
         auto newSchema = collection->updateSchema(*proto.schema, proto.mode);
         newSchema->schema->toProto(&state->response.schema.emplace(), state->arena);
         state->response.commit = api::build::arenaStr(state->arena, newSchema->id.token());

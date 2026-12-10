@@ -317,8 +317,9 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       try {
         this->startUpdateBody(*msg);
       } catch (const std::exception& e) {
-        // Only a closed writer throws here.  The message took no sequence number, so
-        // it must complete here rather than flow on to the sequencer nodes.
+        // A closed writer, or a refused request (admission).  The message took no
+        // sequence number, so it must complete here rather than flow on to the
+        // sequencer nodes.
         msg->result.setException(e);
         msg->done(*this);
         return;
@@ -1457,9 +1458,10 @@ void IndexWriter::setSchema(std::shared_ptr<Schema> schema) {
 }
 
 std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
-    std::function<std::shared_ptr<Schema>(const Schema*)> change) {
+    std::function<std::shared_ptr<Schema>(const Schema*)> change, bool request) {
   std::unique_lock lock(publicationMutex);
   if (isClosed()) throw IndexWriterClosedError("index writer is closed");
+  if (request) checkAdmission();
   auto previous = getSchema();
   auto schema = change(previous.get());
   if (!schema) throw std::invalid_argument("Schema change returned no schema");
@@ -3493,6 +3495,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
     if (retainCandidate) {
       try { throw; } catch (const WriterSupersededError&) {
         failure = std::move(superseded);
+        supersededFailure.store(true, std::memory_order_release);
         try { if (onSuperseded) onSuperseded(); } catch (...) {}
       } catch (...) {}
       failureReason = std::move(failure);

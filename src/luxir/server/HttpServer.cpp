@@ -113,6 +113,8 @@ struct ShardPin {
 // for conditions with an HTTP idiom of their own.
 static http::status httpStatusFor(const ErrorInfo& info) {
   if (info.code == "commit_incarnation_mismatch") return http::status::conflict;
+  // An update gate's refusal: another node writes the collection now.
+  if (info.code == "not_writer") return http::status::conflict;
   if (info.code == "method_not_allowed") return http::status::method_not_allowed;
   if (info.code == "request_too_large") return http::status::payload_too_large;
   if (info.code == "snapshot_expired") return http::status::gone;
@@ -2087,7 +2089,11 @@ private:
     try {
       auto admission = std::make_unique<BufferedUpdate>(self, std::move(state), shardPin, startTime);
       fallback = ErrorKind::INTERNAL;
-      auto collection = self->node_.getOrCreateCollection(LuxirNode::target(tenant, admission->req->collection));
+      // The update gate first: a collection its writer failed on (superseded)
+      // answers the gate's refusal rather than unavailable.
+      auto requested = LuxirNode::target(tenant, admission->req->collection);
+      self->node_.collections().checkUpdateGate(requested);
+      auto collection = self->node_.getOrCreateCollection(requested);
       admission->target = collection->getId();
       auto iw = collection->getShard()->requireIndexWriter();
       admission->captureRawDocs(iw->getSchema()->source.enabled);
@@ -2781,6 +2787,9 @@ private:
     auto shardPin = makeShardPin();
     node_.getControlExecutor().enqueue([self = shared_from_this(), state, shardPin, mode, wait, target = LuxirNode::target(tenant_, coll)] {
       try {
+        // A schema change is an update: the gate refuses it before the
+        // collection is resolved (or created), as it refuses an update.
+        self->node_.collections().checkUpdateGate(target);
         auto collection = self->node_.getOrCreateCollection(target);
         auto newSchema = collection->updateSchema(state->def, mode);
         self->respondPublished(shardPin, collection->getId(), newSchema->id, wait, ReplicationSource::Members::SERVING,
@@ -3333,7 +3342,9 @@ private:
     if (!inserted) return &it->second;
 
     try {
-      it->second.collection = node_.getOrCreateCollection(LuxirNode::target(state->tenant, collectionName));
+      auto requested = LuxirNode::target(state->tenant, collectionName);
+      node_.collections().checkUpdateGate(requested);
+      it->second.collection = node_.getOrCreateCollection(requested);
       it->second.indexWriter = it->second.collection->getShard()->requireIndexWriter();
     } catch (...) {
       err = currentExceptionInfo(ErrorKind::INTERNAL);
@@ -3371,6 +3382,14 @@ private:
     // The stream holds a cached writer, so a collection deleted mid-stream is only
     // visible here.  A batch that races the close is instead rejected inside the
     // graph and folded as a batch error; the batch after it ends the stream here.
+    // The update gate and a stopped admission are checked per batch for the same
+    // reason: the batches admitted before them stand, the stream ends here.
+    try {
+      target->indexWriter->checkAdmission();
+    } catch (...) {
+      failStreamingUpdate(currentExceptionInfo(ErrorKind::INTERNAL));
+      return false;
+    }
     if (target->indexWriter->isClosed()) {
       failStreamingUpdate({ErrorKind::UNAVAILABLE, "writer_closed",
                            "NDJSON batch rejected: index writer for collection '" +

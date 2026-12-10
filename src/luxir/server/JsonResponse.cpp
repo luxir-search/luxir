@@ -419,19 +419,34 @@ void appendWarnings(std::string& out, std::span<const luxir::api::Warning> warni
   out += ']';
 }
 
+// The error object; `fields` (pairs of name and value) render as its
+// "fields" object when there are any.
+template <class Fields>
 void appendError(std::string& out, std::string_view kind, std::string_view code,
-                 std::string_view message) {
+                        std::string_view message, const Fields& fields) {
   out += R"({"kind":)";
   appendJsonString(out, kind);
   out += R"(,"code":)";
   appendJsonString(out, code);
   out += R"(,"message":)";
   appendJsonString(out, message);
+  if (!fields.empty()) {
+    out += R"(,"fields":{)";
+    bool first = true;
+    for (const auto& [name, value] : fields) {
+      if (!first) out += ',';
+      first = false;
+      appendJsonString(out, name);
+      out += ':';
+      appendJsonString(out, value);
+    }
+    out += '}';
+  }
   out += '}';
 }
 
 void appendError(std::string& out, const luxir::api::Error& error) {
-  appendError(out, luxir::errorKindName((luxir::ErrorKind)error.kind), error.code, error.message);
+  appendError(out, luxir::errorKindName((luxir::ErrorKind)error.kind), error.code, error.message, error.fields);
 }
 
 template <bool Int64Str>
@@ -865,7 +880,7 @@ std::string renderErrorBody(const ErrorInfo& info, std::string_view requestId) {
     out += ',';
   }
   out += R"("error":)";
-  appendError(out, errorKindName(info.kind), info.code, info.message);
+  appendError(out, errorKindName(info.kind), info.code, info.message, info.fields);
   out += '}';
   return out;
 }

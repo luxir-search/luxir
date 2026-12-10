@@ -1104,6 +1104,10 @@ message Error {
   Kind kind = 1;
   string code = 2;
   string message = 3;
+  // Named values a caller acts on, part of the contract like code (for
+  // example the node a refused update should be sent to). Absent for most
+  // errors. HTTP renders them as the error's "fields" object.
+  map<string, string> fields = 4;
 }
 
 // Execution details for instrumented operations. STRING/ID field facets

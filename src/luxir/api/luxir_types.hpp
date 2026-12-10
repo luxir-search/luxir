@@ -216,6 +216,7 @@ struct CommitParams {
 
 struct Error {
   using Kind = luxir::api::Error_::Kind;
+  map_view<std::string_view, std::string_view> fields;
   std::string_view code;
   std::string_view message;
   Kind kind = Kind::UNKNOWN;                                    // align 4 (enum)
