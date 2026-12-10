@@ -2317,6 +2317,12 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
         && theta > std::numeric_limits<float>::lowest()) {
       collector.countIncomplete = true;
     }
+    if (exactScorer != nullptr && theta > std::numeric_limits<float>::lowest()) {
+      // A pruned sum can round a few ulps below its canonical rescore. Keep
+      // candidates within that margin so a canonical tie at theta survives;
+      // the collector applies the exact threshold to the rescored value.
+      theta -= std::fabs(theta) * 0x1p-16f;
+    }
     int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc, theta);
 
     if (exactScorer != nullptr && window.size > 0) {
