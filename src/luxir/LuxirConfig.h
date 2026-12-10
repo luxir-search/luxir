@@ -103,6 +103,9 @@ struct StoreConfig {
   // file sizes; full also reads every file the committed snapshot lists and
   // checks its size and xxh3, failing only that collection on a mismatch.
   std::string verify_on_open = "none";   // none, full
+  // Collections opened at a time at startup (each on its own thread); 1 opens
+  // them one after another. verify_on_open=full always opens one at a time.
+  uint32_t open_threads = 8;
   // Background re-verification of every published snapshot's files; a
   // mismatch makes the collection unavailable. Zero disables it.
   uint64_t scrub_interval_s = 0;
