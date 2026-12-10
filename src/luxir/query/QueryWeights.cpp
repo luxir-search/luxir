@@ -385,7 +385,7 @@ void TermQuery::visitImpl(QueryVisitor& visitor, Context&, float multiplier) con
 }
 
 void PhraseQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
-  for (auto term : terms) visitor.term(field, term, boost);
+  visitor.phrase(field, terms, positions, slop, boost);
 }
 
 void BooleanQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
