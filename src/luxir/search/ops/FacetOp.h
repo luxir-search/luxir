@@ -1231,8 +1231,36 @@ public:
           domainDocs, selectedDocs, maxDocs, (int64_t)buckets.size());
     }
 
+    // Result children that walk the facet's column themselves, every bucket
+    // in one pass (FacetChildExecutor), instead of bucket domains: taken when
+    // every child binds and either column replay is forced or, with one
+    // child, its binding dominates the bucket domains.
+    bool replayResultChildren(std::span<const SelectedFacetBucket<int64_t>> buckets) {
+      bool forced = forcedFacetFeedStrategy == FacetFeedStrategy::STRING_COLUMN_REPLAY;
+      if (!forced && (forcedFacetFeedStrategy != FacetFeedStrategy::AUTO || thisOp().subOps.size() != 1)) {
+        return false;
+      }
+      NumericFacetColumnSource source{.segInfos = thisOp().segInfos, .domains = input, .buckets = buckets};
+      FacetChildContext context{.parent = *this, .numericColumn = &source};
+      std::vector<std::unique_ptr<FacetChildExecutor>> bindings;
+      bindings.reserve(thisOp().subOps.size());
+      for (auto& [name, child] : thisOp().subOps) {
+        unused(name);
+        std::unique_ptr<FacetChildExecutor> binding(child->bindFacetChild(context));
+        if (binding == nullptr || binding->feedKind() != FacetFeedKind::NUMERIC_COLUMN_REPLAY) return false;
+        if (!forced && !binding->dominatesBucketDomains()) return false;
+        bindings.push_back(std::move(binding));
+      }
+      if (profileRun) {
+        for (auto& piece : profileRun->pieces) piece.details.emplace_back("result-feed=numeric-column-replay");
+      }
+      for (auto& binding : bindings) binding->execute();
+      return true;
+    }
+
     void executeResultChildren(std::span<const SelectedFacetBucket<int64_t>> buckets) {
       if (thisOp().subOps.empty() || buckets.empty()) return;
+      if (replayResultChildren(buckets)) return;
       bool postings = postingsBucketDomains(buckets);
       if (profileRun) {
         for (auto& piece : profileRun->pieces) {

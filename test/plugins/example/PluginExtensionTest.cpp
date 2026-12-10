@@ -6,12 +6,16 @@
 
 #include <gtest/gtest.h>
 
+#include <format>
+
 #include "ExampleQuery.h"
 #include "ExampleNodeState.h"
+#include "ExampleSearch.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/TermQuery.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
@@ -304,6 +308,39 @@ TEST_F(PluginExtensionTest, queryCountUsesMaterializedWeightAndInputDomain) {
   EXPECT_EQ(2, req->responses.back()->proto.ops.at("n")->asInt());
   ASSERT_NE(nullptr, req->docList("q"));
   EXPECT_EQ(1, req->docList("q")->ops.at("n")->asInt());
+}
+
+// A numeric field facet's result child that binds to the facet's value
+// column counts what it counts over bucket domains: single- and
+// multi-valued fields (a repeated value counts a document once), deletes,
+// fewer buckets returned than values, and a filtered domain.
+TEST_F(PluginExtensionTest, numericFacetChildReplaysTheColumn) {
+  helper.indexAll({flatdoc("id", "n1", "v_i", 1, "vs_is", std::vector<int64_t>{1, 2, 2}),
+                   flatdoc("id", "n2", "v_i", 2, "vs_is", std::vector<int64_t>{3}),
+                   flatdoc("id", "n3", "v_i", 1, "vs_is", std::vector<int64_t>{1, 3}),
+                   flatdoc("id", "n4", "cat_s", "x")}, UpdateMessage::COMMIT);
+  helper.indexAll({flatdoc("id", "n5", "v_i", 3, "vs_is", std::vector<int64_t>{2, 1}),
+                   flatdoc("id", "n6", "v_i", 1, "vs_is", std::vector<int64_t>{4})}, UpdateMessage::COMMIT);
+  helper.deleteById("n3", UpdateMessage::COMMIT);
+  for (std::string_view field : {"v_i", "vs_is"}) {
+    for (std::string_view query : {R"({"all":true})", R"("-id:n6")"}) {
+      std::string body = std::format(R"({{"query":{},"limit":0,"ops":{{"f":{{"field_facet":{{"field":"{}","limit":2,)"
+                                     R"("ops":{{"n":{{"domain_count":{{}}}}}}}}}}}}}})",
+                                     query, field);
+      SearchOverridesGuard guard(forcedFacetFeedStrategy);
+      forcedFacetFeedStrategy = FacetFeedStrategy::BUCKET_DOMAINS;
+      auto domains = search(body);
+      ASSERT_EQ(200, domains.result_int()) << domains.body();
+      int64_t before = example::DomainCountOp::replays.load();
+      forcedFacetFeedStrategy = FacetFeedStrategy::AUTO;
+      auto replayed = search(body);
+      ASSERT_EQ(200, replayed.result_int()) << replayed.body();
+      EXPECT_EQ(before + 1, example::DomainCountOp::replays.load()) << body;
+      auto facet = [](const std::string& text) { return text.substr(std::min(text.size(), text.find(R"("f":)"))); };
+      EXPECT_EQ(facet(domains.body()), facet(replayed.body())) << body;
+      EXPECT_NE(std::string::npos, replayed.body().find(R"("n":)")) << replayed.body();
+    }
+  }
 }
 
 TEST_F(PluginExtensionTest, hitDecoratorAddsColumnToEmittedHits) {

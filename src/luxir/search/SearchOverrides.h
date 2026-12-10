@@ -223,6 +223,10 @@ enum class FieldFacetStrategy {
   AUTO, TOP_TERMS, COLUMN_DOMAIN, COLUMN_COMPLEMENT, TERM_DRIVEN
 };
 
+// How a field facet feeds its result children (LUXIR_FACET_FEED).
+// STRING_COLUMN_REPLAY binds them to the facet's column wherever they bind
+// (FacetChildExecutor): the string facets' ord column, and the numeric
+// facets' value column as well.
 enum class FacetFeedStrategy {
   AUTO, BUCKET_DOMAINS, STRING_COLUMN_REPLAY
 };

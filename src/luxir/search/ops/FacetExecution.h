@@ -41,7 +41,8 @@ enum class FacetBucketFlags : uint8_t {
 
 enum class FacetFeedKind : uint8_t {
   BUCKET_DOMAINS,
-  STRING_COLUMN_REPLAY
+  STRING_COLUMN_REPLAY,
+  NUMERIC_COLUMN_REPLAY
 };
 
 template <typename Key>
@@ -66,9 +67,19 @@ struct StringFacetColumnSource {
   std::span<const SelectedFacetBucket<std::string_view>> buckets;
 };
 
+// The same for a numeric field facet: a bucket holds the in-domain documents
+// with a value of the field's column equal to its key (keys are the
+// column's stored values; a pinned value absent from the index holds none).
+struct NumericFacetColumnSource {
+  IndexReader::FieldSegments segInfos;
+  std::span<const DomainHandle> domains;
+  std::span<const SelectedFacetBucket<int64_t>> buckets;
+};
+
 struct FacetChildContext {
   SearchOp::Calculator& parent;
   const StringFacetColumnSource* stringColumn = nullptr;
+  const NumericFacetColumnSource* numericColumn = nullptr;
 };
 
 // Child-owned executable binding. The virtual call is at the whole binding
