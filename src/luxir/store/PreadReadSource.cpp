@@ -20,7 +20,10 @@ void checkPreadOp(ReadOp op, uint64_t size) {
 }
 
 std::exception_ptr preadOp(FSReadHandle& file, const PreadOptions& options, ReadOp op) noexcept {
-  try { file.read(op, options); } catch (...) { return std::current_exception(); }
+  try {
+    if (op.context) op.context->check();  // Queued past its reader's deadline: never started.
+    file.read(op, options);
+  } catch (...) { return std::current_exception(); }
   return nullptr;
 }
 

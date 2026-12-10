@@ -21,6 +21,12 @@ std::exception_ptr storageReadError(std::exception_ptr error) noexcept {
     try { std::rethrow_exception(error); }
     catch (const ReadExpiredError& expired) { throw StorageReadExpiredError(expired, error); }
     catch (const cache::CacheFullError& full) { throw CacheMemoryLimitError(full, error); }
+    catch (const ReadAbandonedError& abandoned) {
+      // Classified like an interrupted search. A search that binds its control to the read sees that
+      // interruption instead; this covers reads with a context and no caller.
+      if (abandoned.cancelled) throw ApiError(ErrorKind::UNAVAILABLE, "request_cancelled", "request cancelled");
+      throw ApiError(ErrorKind::UNAVAILABLE, "deadline_exceeded", "request deadline exceeded");
+    }
     catch (...) { return error; }
   } catch (...) { return std::current_exception(); }
 }
