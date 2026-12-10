@@ -485,6 +485,13 @@ public:
                                       // publication clears pending only once a
                                       // commit watermark covers it, so a FAILED
                                       // commit leaves the deadline to retry
+  // Earliest window of the updates registered after autoCommitDeadline had
+  // passed: the commit that answers that deadline may not cover them, so a
+  // publication that leaves pending set moves the deadline here.
+  DeadlineScheduler::Clock::time_point autoCommitLateDeadline = DeadlineScheduler::Clock::time_point::max();
+  bool autoCommitPublished = false;  // a commit published since the in-flight
+                                     // auto-commit was fired; tells its completion
+                                     // a new window from a failed commit's retry
   DeadlineScheduler::Slot autoCommitSlot{[this] { autoCommitTimerFired(); }};
   // Sort passes wait for ingest to go quiet: the time of the last flush
   // (the writer's open counts as one, so a reopened collection gets the same

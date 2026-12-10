@@ -65,6 +65,8 @@ public:
   static uint64_t incarnationNumber(std::string_view id);
 
   std::unique_lock<std::recursive_mutex> transition() { return std::unique_lock(lifecycle); }
+  // Background sweeps skip a tenant whose lifecycle change is still running.
+  std::unique_lock<std::recursive_mutex> tryTransition() { return std::unique_lock(lifecycle, std::try_to_lock); }
   State read();
   bool hasPendingRetirements() const { return pendingRetirements.load(std::memory_order_relaxed) != 0; }
   void recover(bool follower);

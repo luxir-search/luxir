@@ -6,6 +6,7 @@
 #include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
+#include <atomic>
 #include <future>
 #include <latch>
 #include <memory_resource>
@@ -116,6 +117,31 @@ TEST_F(CollectionsTest, creationOwnsItsNameUntilAnnounced) {
   EXPECT_EQ(created, collections.get(CollectionId::of("other")));
   collections.remove(CollectionId::of("other"));
   EXPECT_FALSE(collections.get(CollectionId::of("other")));
+}
+
+// A delete that blocks in storage (slow fsyncs) must not take the periodic
+// retirement sweep with it: the sweep shares the small control pool.
+TEST_F(CollectionsTest, retirementSweepSkipsATenantWithADeleteInProgress) {
+  collections.create(CollectionId::of("other"));
+  std::atomic<bool> blocked{false};
+  std::latch removing(1), resume(1);
+  Signal::listen("incarnationStateRemoved", [&](void*, void*, void*) -> void* {
+    if (!blocked.exchange(true)) { removing.count_down(); resume.wait(); }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("incarnationStateRemoved"); });
+  auto deletion = std::async(std::launch::async, [&] { collections.remove(CollectionId::of("other")); });
+  removing.wait();
+  EXPECT_TRUE(storage.hasPendingRetirements());
+  auto sweep = std::async(std::launch::async, [&] { collections.expireRetirements(); });
+  auto status = sweep.wait_for(std::chrono::seconds(10));
+  resume.count_down();
+  deletion.get();
+  sweep.get();
+  EXPECT_EQ(std::future_status::ready, status);
+  EXPECT_FALSE(collections.get(CollectionId::of("other")));
+  collections.expireRetirements();
+  EXPECT_FALSE(storage.hasPendingRetirements());
 }
 
 TEST_F(CollectionsTest, tenantsSeparateSameNamedCollections) {
