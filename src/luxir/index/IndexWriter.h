@@ -184,6 +184,8 @@ class IndexWriter {
   // Set once when closing, never cleared.
   std::atomic<bool> closed = false;
   std::atomic<bool> failed = false;
+  std::atomic<bool> admissionStopped = false;  // stopAdmission
+  std::atomic<bool> supersededFailure = false;  // failed because another writer took over
   std::shared_ptr<const std::string> failureReason; // immutable once failed is published
   std::mutex closeMutex;
   std::mutex publicationMutex; // held only while constructing and publishing a manifest
@@ -199,6 +201,12 @@ class IndexWriter {
 public:
 
   std::function<void()> onSuperseded; // Diagnostic only; failures cannot mask the fencing error.
+  // Checked when an update request (UpdateMessage::fromRequest) is admitted,
+  // before its sequence numbers are assigned: a throw refuses the whole
+  // request with the exception's error, nothing of it applied. Set by the
+  // collection that opens this writer, before any update. It runs on the
+  // writer's serial admission node: it must be cheap and must not block.
+  std::function<void()> admissionCheck;
   // The node's and the collection's counters; set by the collection that opens
   // this writer.
   std::shared_ptr<Metrics> metrics = Metrics::detached();
@@ -624,6 +632,27 @@ public:
     return startUpdateNode->try_put(msg);
   }
 
+  // From now on every update request is refused at admission (ReadOnlyError),
+  // ordered against this writer's commits: a request is either sequenced
+  // before a commit submitted after this call, and so is in it, or refused
+  // whole. Internal commits and merges go on. For a caller that is about to
+  // commit and close the writer.
+  void stopAdmission() noexcept { admissionStopped.store(true, std::memory_order_release); }
+  // Undoes stopAdmission (the final commit failed and the writer stays).
+  void resumeAdmission() noexcept { admissionStopped.store(false, std::memory_order_release); }
+  // What admission checks for an update request: admissionCheck, then
+  // stopAdmission. Transports also call it before submitting, so a refusal
+  // reaches the client before anything is decoded or queued.
+  void checkAdmission() const {
+    if (admissionCheck) admissionCheck();
+    if (admissionStopped.load(std::memory_order_acquire)) {
+      throw ReadOnlyError("collection no longer accepts updates on this node");
+    }
+  }
+  // The writer failed because another writer took over its incarnation
+  // (its commit's publication found itself superseded).
+  bool wasSuperseded() const { return supersededFailure.load(std::memory_order_acquire); }
+
   std::shared_ptr<const std::string> getFailureReason() const {
     return failed.load(std::memory_order_acquire) ? failureReason : nullptr;
   }
@@ -648,7 +677,12 @@ public:
   // Publish over the last physical snapshot without waiting for commit preparation.
   const CommitId& initialCommit() const { return openingCommit; }
   void setSchema(std::shared_ptr<Schema> schema);
-  std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change);
+  // A schema change asked for by a client (`request`) is checked like an
+  // update at admission (checkAdmission), under the publication mutex: the
+  // update gate or stopAdmission refuses it whole, ordered against the
+  // commits, so none is published once updates are refused.
+  std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change,
+                                                     bool request = false);
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }
 
   // Releases an inverter back to the pool.
@@ -691,10 +725,15 @@ private:
     // Rejection must come before the sequence numbers are assigned: they must stay
     // dense for the sequencer nodes. Merge continuations belong to already
     // admitted work, including automatic merges whose commits also flush.
+    // This node is serial, so a request admitted here is ordered against every
+    // commit: one admitted after stopAdmission() is refused here instead. A
+    // closed writer keeps its own answer.
+    if (msg.fromRequest && admissionCheck) admissionCheck();
     if (failed.load(std::memory_order_acquire) || (closed.load(std::memory_order_relaxed)
         && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr)) {
       throw IndexWriterClosedError("index writer is closed");
     }
+    if (msg.fromRequest) checkAdmission();
     msg.schema = lastSnapshot.load()->schema;
     // Sequences must start at 0 for the sequencer nodes.
     msg.updateVersion = updateNumber.fetch_add(1, std::memory_order_relaxed) + 1;

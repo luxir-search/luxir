@@ -61,6 +61,11 @@ public:
   T* pluginState(std::string_view pluginName) const {
     return dynamic_cast<T*>(pluginStates.find(pluginName));
   }
+  // Checks an update request's writer precondition (empty: none) with the
+  // plugins' node states before the request is admitted: a plugin's refusal
+  // propagates, and one no plugin checks is refused
+  // (FAILED_PRECONDITION writer_precondition_unchecked).
+  void checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const;
   Clock::time_point now() const { return clock(); }
   ReplicationFollower* getFollower() { return follower.get(); }
   // Checksum scrub of published snapshots; runs periodically only when

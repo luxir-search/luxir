@@ -216,6 +216,7 @@ struct CommitParams {
 
 struct Error {
   using Kind = luxir::api::Error_::Kind;
+  map_view<std::string_view, std::string_view> fields;
   std::string_view code;
   std::string_view message;
   Kind kind = Kind::UNKNOWN;                                    // align 4 (enum)
@@ -1380,6 +1381,8 @@ struct UpdateRequest {                                         // needs CommitPa
   // Source includes/excludes for this request's docs, replacing the collection's.
   std::span<const std::string_view> source_includes;
   std::span<const std::string_view> source_excludes;
+  // Checked by a plugin before admission (LuxirNode::checkWriterPrecondition).
+  std::string_view writer_precondition;
   bool allow_dups = false;
   bool all_or_none = false;
   bool return_ids = false;

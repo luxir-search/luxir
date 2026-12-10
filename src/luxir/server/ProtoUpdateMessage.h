@@ -61,6 +61,7 @@ public:
   const int64_t dateMathNowEpochMillis;
   explicit ProtoUpdateMessage(const RequestProto* req)
     : req(req), dateMathNowEpochMillis(currentEpochMillis()) {
+    fromRequest = true;
     if (req->commit.has_value()) {
       commit = COMMIT;
       const auto& params = *req->commit;

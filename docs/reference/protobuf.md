@@ -981,6 +981,7 @@ A failure. The same shape everywhere an error appears: SearchResponse.error, Upd
 | <a id="field-luxir.error.kind"></a>[`kind`](#field-luxir.error.kind) | 1 | [`Error.Kind`](#enum-luxir.error.kind) | singular |  |
 | <a id="field-luxir.error.code"></a>[`code`](#field-luxir.error.code) | 2 | `string` | singular |  |
 | <a id="field-luxir.error.message"></a>[`message`](#field-luxir.error.message) | 3 | `string` | singular |  |
+| <a id="field-luxir.error.fields"></a>[`fields`](#field-luxir.error.fields) | 4 | map&lt;`string`, `string`&gt; | map | Named values a caller acts on, part of the contract like code (for example the node a refused update should be sent to). Absent for most errors. HTTP renders them as the error's "fields" object. |
 
 <a id="message-luxir.executionprofile"></a>
 
@@ -2822,6 +2823,7 @@ Index or delete documents, with an optional commit.
 | <a id="field-luxir.updaterequest.drop_unmapped"></a>[`drop_unmapped`](#field-luxir.updaterequest.drop_unmapped) | 12 | `bool` | singular | If true, doc keys not present in field\_map are dropped instead of indexed. Requires a non-empty field\_map (note "id" is dropped too unless mapped). |
 | <a id="field-luxir.updaterequest.source_includes"></a>[`source_includes`](#field-luxir.updaterequest.source_includes) | 13 | `string` | repeated | Override the collection's source includes/excludes (SourceDef) for this request's docs: setting either replaces both. At most one of the two, with the same path syntax. Ignored by a collection that does not store sources. |
 | <a id="field-luxir.updaterequest.source_excludes"></a>[`source_excludes`](#field-luxir.updaterequest.source_excludes) | 14 | `string` | repeated |  |
+| <a id="field-luxir.updaterequest.writer_precondition"></a>[`writer_precondition`](#field-luxir.updaterequest.writer_precondition) | 16 | `string` | singular | A writer precondition, opaque to the engine, that a storage plugin checks before the request is admitted: for example the writer generation (epoch) the caller expects this node to hold for the collection. Empty: none. A plugin that recognizes the value refuses the request when it does not hold (FAILED\_PRECONDITION, with a code of the plugin's), so nothing of it (documents, deletes, commit) is applied; a value no plugin on the node checks is refused too (writer\_precondition\_unchecked). A commit carrying it runs only on the writer the caller expects, never on a later writer of the collection (the same node after a restart) that did not see the caller's earlier updates. |
 
 <a id="message-luxir.updateresponse"></a>
 

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -145,6 +147,12 @@ private:
   std::mutex listingMutex;
   std::map<std::string, std::map<std::string, std::shared_ptr<Collection>>, std::less<>> listing;
 
+  // The installed update gate, shared with the writers that check it.
+  struct UpdateGateSlot {
+    std::atomic<std::shared_ptr<const std::function<void(const CollectionId&)>>> gate;
+  };
+  std::shared_ptr<UpdateGateSlot> updateGate = std::make_shared<UpdateGateSlot>();
+
   std::shared_ptr<Collection> makeCollection(const CollectionId& id, std::shared_ptr<Directory> directory);
   std::shared_ptr<Schema> newCollectionSchema(const api::SchemaDef* requested) const;
   void openOne(Opened& row, Role role, const std::shared_ptr<Collection>& expected = {});
@@ -209,6 +217,26 @@ public:
   // Tenants with an announced collection, in order.
   std::vector<std::string> tenants();
 
+  // The update gate: a node-wide check of every update request, for a plugin
+  // that coordinates which node writes a collection. It throws (an ApiError,
+  // with fields to tell the caller where to go) to refuse the update to the
+  // named collection, or returns to let it through. The transports check it
+  // when a request starts, with the requested id before the collection is
+  // resolved (so a read-only, demoted or failed collection, or one not loaded
+  // here, answers with the gate's error), and each
+  // writer checks it again when it admits the request, before any of it is
+  // sequenced: a gate that closes in between still refuses the request whole.
+  // A schema change is checked the same way: by the transports, and by the
+  // writer under its publication mutex before the change is published.
+  // Requests admitted before the gate closed are applied as usual. It runs
+  // on the writer's serial admission node: it must be cheap and must not
+  // block. Null removes it.
+  using UpdateGate = std::function<void(const CollectionId&)>;
+  void setUpdateGate(UpdateGate gate);
+  void checkUpdateGate(const CollectionId& id) const {
+    if (auto gate = updateGate->gate.load(std::memory_order_acquire)) (*gate)(id);
+  }
+
   // Writers. getOrCreate() creates only when `autoCreate`.
   std::shared_ptr<Collection> getOrCreate(const CollectionId& id, bool autoCreate);
   std::shared_ptr<Collection> create(const CollectionId& id, const api::SchemaDef* schema = nullptr);
@@ -217,6 +245,8 @@ public:
   // still removes leftover storage. Refused while a candidate is staged.
   void remove(const CollectionId& id, bool mustExist = true);
   // Final commit (best effort), close, and hand off the existing incarnation.
+  // Update requests are refused (ReadOnlyError) from before the final commit,
+  // so each is in it or refused whole (IndexWriter::stopAdmission).
   // A commit failure is thrown after the handoff; assignment failures also unload.
   void detach(const CollectionId& id, std::string_view target);
   // Final commit of a writer (best effort, skipped when demoted), close, and
@@ -226,8 +256,9 @@ public:
   // is thrown after the unload.
   void close(const CollectionId& id);
   // Closes the writer of a registered collection after a commit and keeps
-  // serving its last snapshot read-only (updates get ReadOnlyError). The
-  // first half of a writer handoff. Idempotent.
+  // serving its last snapshot read-only (updates get ReadOnlyError). Every
+  // update request is in that commit or refused whole, as for detach and
+  // close. The first half of a writer handoff. Idempotent.
   void demote(const CollectionId& id);
   // Open an active catalog entry. As WRITER, optionally taking its assignment
   // first. As READ_ONLY the selected snapshot is served without a writer and

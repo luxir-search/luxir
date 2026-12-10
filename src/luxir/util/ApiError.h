@@ -5,6 +5,9 @@
 // Error classification.  Every failure that can reach a client resolves to an
 // ErrorInfo {kind, code, message}: kind is the coarse class that picks the
 // transport status, code is the stable machine key, message is human detail.
+// An error may also carry named fields: values a caller acts on (for
+// example the node to send a refused update to), rendered as the error's
+// "fields" object (HTTP JSON) and luxir.Error.fields (protobuf).
 // The value is owning and transport-independent, so it can cross threads (the
 // update graph, streaming accumulators) and be rendered by HTTP, gRPC, and the
 // in-band response messages alike.  Exceptions are one way to produce it: an
@@ -18,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace luxir {
 
@@ -57,10 +61,15 @@ constexpr std::string_view errorKindName(ErrorKind kind) {
   return "unknown";
 }
 
+// Named values an error carries beyond its kind, code and message, in the
+// order they are rendered. Names are snake_case; values are strings.
+using ErrorFields = std::vector<std::pair<std::string, std::string>>;
+
 struct ErrorInfo {
   ErrorKind kind = ErrorKind::INTERNAL;
   std::string code;     // stable machine key, snake_case ("collection_not_found")
   std::string message;  // human detail; wording is not part of the contract
+  ErrorFields fields = {};  // part of the contract, like code
 
   // An error of `kind` with no more specific code than the kind itself.
   static ErrorInfo of(ErrorKind kind, std::string message) {
@@ -74,11 +83,13 @@ class ApiError : public std::runtime_error {
 public:
   ErrorKind kind;
   std::string code;
+  ErrorFields fields;
 
-  ApiError(ErrorKind kind, std::string code, const std::string& message)
-    : std::runtime_error(message), kind(kind), code(std::move(code)) {}
+  ApiError(ErrorKind kind, std::string code, const std::string& message, ErrorFields fields = {})
+    : std::runtime_error(message), kind(kind), code(std::move(code)), fields(std::move(fields)) {}
+  explicit ApiError(const ErrorInfo& info) : ApiError(info.kind, info.code, info.message, info.fields) {}
 
-  ErrorInfo info() const { return {kind, code, what()}; }
+  ErrorInfo info() const { return {kind, code, what(), fields}; }
 };
 
 // The request as written cannot be served.

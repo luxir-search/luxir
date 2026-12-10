@@ -127,6 +127,48 @@ Both SERVE and PULL nodes create states. `node.getMode()` returns
 `LuxirNode::Mode::SERVE` or `PULL`, so a state can decide which resources to start.
 The example plugin records its node's mode in its state.
 
+### Writer preconditions
+
+An update request may carry `writer_precondition` (`UpdateRequest`, gRPC and
+HTTP alike, and an NDJSON stream's group header): a value opaque to the engine
+that names what the caller expects of the collection's writer on this node,
+such as the writer generation (epoch) a storage plugin that coordinates
+writers between nodes assigned. Before the request is admitted (before its
+collection is even resolved, and again once its writer is held),
+`LuxirNode::checkWriterPrecondition` offers it to
+each node state's `PluginNodeState::checkWriterPrecondition(id, precondition)`
+in registration order. A state returns false for a value that is not its own,
+true for one of its own that holds, and throws an `ApiError` (usually
+`FAILED_PRECONDITION` with a code of its own) for one that does not: the
+request is refused with that error and nothing of it (documents, deletes,
+commit) is applied. A value that no state claims is refused too
+(`FAILED_PRECONDITION writer_precondition_unchecked`): a precondition is never
+ignored. A node with an update gate (below) checks the gate first, then the
+precondition.
+
+A refusal names the writer the request missed with the same codes an update
+gate uses, both `FAILED_PRECONDITION` and HTTP 409: `not_writer` when this
+node is not the collection's writer, and `epoch_stale` when it is, at another
+generation, with that generation in the error's `epoch` field:
+
+    {"error": {"kind": "failed_precondition", "code": "epoch_stale",
+               "message": "...", "fields": {"epoch": "2"}}}
+
+The point is a commit that must cover updates the caller sent earlier: when
+the node restarted (or otherwise opened the collection again under a new
+writer generation) after those updates, the new writer never saw them, and a
+commit it makes would confirm writes that are in no commit. With the
+generation in the commit request, the plugin refuses it instead. A plugin must
+report a writer's new generation before that writer can be resolved, so that
+the second check sees it; a writer the plugin lets go of after admission is
+closed, so a request admitted to it fails rather than commits on a successor.
+An NDJSON group is checked before each batch, a group that submits nothing
+when it closes, and the `?commit=true` commit at the end of the stream against
+every precondition its groups set for that collection. The check runs on
+transport threads, so it must not wait on storage. The
+example plugin checks `example:<generation>` against a counter in its node
+state and refuses another generation with `epoch_stale`.
+
 ## Query types
 
 `Registries::query` (`src/luxir/query/QueryRegistry.h`) adds query types next to the
@@ -683,6 +725,54 @@ itself closes on one node and opens on another with `attachCollection(id,
 Collections::Role::WRITER, true)`, which takes the assignment.
 `CommitWaits::setParkHook` runs a callback whenever a commit wait parks on a
 collection, so such a publisher can fetch at once instead of on its next interval.
+
+`demoteCollection`, `closeCollection` and `detachCollection` refuse update requests
+before their final commit, at the writer's admission (`IndexWriter::stopAdmission`):
+each update, streamed batches included, is either in that commit or refused whole
+with `read_only`. None is acknowledged and then dropped by the close.
+
+#### The update gate
+
+`Collections::setUpdateGate(gate)` installs a node-wide check of update requests,
+for a plugin that coordinates which node writes a collection (one that hands a
+collection off, or knows its node may no longer write). `gate(id)` throws to refuse
+an update to collection `id`, or returns to let it through; `nullptr` removes it.
+
+```cpp
+node.collections().setUpdateGate([&state](const luxir::CollectionId& id) {
+  if (auto next = state.writerOf(id)) {
+    throw luxir::ApiError(luxir::ErrorKind::FAILED_PRECONDITION, "not_writer",
+                          "collection '" + id.label() + "' is written by another node",
+                          {{"successor", *next}});
+  }
+});
+```
+
+- The gate is checked when an update request starts (HTTP buffered and NDJSON,
+  gRPC), with the requested id before the collection is resolved: a demoted,
+  read-only or failed collection, or one not loaded (or not yet created) here,
+  answers with the gate's error rather than `read_only` or `unavailable`. An
+  NDJSON stream checks it again before each batch.
+- Each writer checks it again when it admits a request (`UpdateMessage::fromRequest`),
+  before any of it is sequenced, so a gate that closes between the two still
+  refuses the update whole: nothing of it is indexed or published. An update
+  admitted before the gate closed is applied as usual. To have every admitted
+  update in a final commit, close the gate first, then demote or close.
+- It runs on the writer's serial admission node: it must be cheap (an atomic load,
+  a short lock) and must never block on I/O.
+- Commits, merges and maintenance the engine submits itself are not gated.
+
+The error's fields (`ApiError::fields`, `ErrorInfo::fields`: names and string
+values) are part of its contract, like the code. HTTP renders them as the error's
+`fields` object, gRPC carries them in `luxir.Error.fields` (in the status details,
+and in an `UpdateResponse.error` reported in-band):
+
+    {"error": {"kind": "failed_precondition", "code": "not_writer",
+               "message": "...", "fields": {"successor": "node-2", "epoch": "7"}}}
+
+The codes `not_writer` and `epoch_stale` (a writer precondition's refusal, see
+[Writer preconditions](#writer-preconditions)) answer HTTP 409; other codes take
+their kind's status.
 
 ### Capabilities
 

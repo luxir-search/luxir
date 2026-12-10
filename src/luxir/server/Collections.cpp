@@ -74,7 +74,7 @@ std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const luxir::api:
           "REPLACE_ALL without index_sort cleared the index sort; future merges keep arrival order");
     }
     return schema;
-  });
+  }, /*request=*/true);
 }
 
 void Collection::setSchema(std::shared_ptr<Schema> newSchema) {
@@ -573,6 +573,12 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
     std::move(initialSchema), &indexRamBudget,
     config.index.merge_factor, creating ? selected : std::string{}, &arena, std::move(opened));
   col->shard->iw->onSuperseded = storage.supersededLogger(selected);
+  // Renames change the collection's name: the gate is asked with the current one.
+  col->shard->iw->admissionCheck = [slot = updateGate, collection = std::weak_ptr<Collection>(col)] {
+    auto gate = slot->gate.load(std::memory_order_acquire);
+    if (!gate) return;
+    if (auto current = collection.lock()) (*gate)(current->getId());
+  };
   col->shard->iw->metrics = metrics;
   col->shard->iw->collectionMetrics = col->metrics;
   col->shard->iw->perInverterRamBytes = (size_t)config.index.max_inverter_ram_mb * 1024 * 1024;
@@ -851,8 +857,12 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   auto snapshot = shard->snapshots->snapshot();
   if (!snapshot || snapshot->id.incarnation != entry->id) throw CollectionUnavailableError("loaded incarnation is no longer selected");
   std::exception_ptr commitFailure;
-  // A demoted writer committed and closed already.
-  if (!shard->readOnly.load(std::memory_order_acquire)) {
+  // A demoted writer committed and closed already. Otherwise refuse new
+  // updates before the final commit (as demote does), so each is in it or
+  // refused whole, never admitted after it and then dropped by the close.
+  bool demoted = shard->readOnly.exchange(true, std::memory_order_acq_rel);
+  shard->iw->stopAdmission();
+  if (!demoted) {
     if (auto failure = shard->iw->getFailureReason()) {
       LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
     } else {
@@ -901,6 +911,8 @@ void Collections::close(const CollectionId& key) {
   // that has already failed cannot publish: its unpublished updates are
   // dropped, as on any writer failure, and close succeeds.
   if (shard->iw && !shard->readOnly.exchange(true, std::memory_order_acq_rel)) {
+    // Requests that passed the flag check are refused at admission from here.
+    shard->iw->stopAdmission();
     if (!shard->iw->getFailureReason()) {
       try { shard->iw->commit(); }
       catch (...) { commitFailure = std::current_exception(); }
@@ -913,6 +925,11 @@ void Collections::close(const CollectionId& key) {
   if (commitFailure) std::rethrow_exception(commitFailure);
 }
 
+void Collections::setUpdateGate(UpdateGate gate) {
+  updateGate->gate.store(gate ? std::make_shared<const UpdateGate>(std::move(gate)) : nullptr,
+                         std::memory_order_release);
+}
+
 void Collections::demote(const CollectionId& key) {
   validate(key);
   Transition transition(*this, key);
@@ -922,11 +939,14 @@ void Collections::demote(const CollectionId& key) {
   if (!shard || !shard->iw || shard->readOnly.load(std::memory_order_acquire)) return;
   // Refuse new updates first, then make what was accepted durable, then
   // let the writer go. The registry and its readers stay: searches go on.
+  // The flag refuses requests that start from now; stopAdmission refuses, at
+  // the writer's admission, those that passed it already: an update is
+  // sequenced before the final commit (and is in it) or refused whole.
   shard->readOnly.store(true, std::memory_order_release);
-  // An update admitted before the flag was set may still land between the
-  // commit and the close; the close fails or drops it, never a later commit.
+  shard->iw->stopAdmission();
   try { shard->iw->commit(); }
   catch (...) {
+    shard->iw->resumeAdmission();
     shard->readOnly.store(false, std::memory_order_release);
     throw;
   }
