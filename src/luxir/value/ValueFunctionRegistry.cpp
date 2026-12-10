@@ -43,6 +43,45 @@ ValueResult decodeScalarColumnValue(const ValueNode& node, int64_t raw) {
   return ValueResult::integer(raw);
 }
 
+bool sumFunction(const ValueNode& node) {
+  return node.kind == ValueNodeKind::FUNCTION && node.opcode == ValueOpcode::NONE
+      && node.function != nullptr && node.function->name == "sum";
+}
+
+// A one-argument array reducer that a single value reduces to itself (up to
+// the sum's finite check and its 0.0 + v).
+bool singleValueReducer(const ValueNode& node) {
+  if (node.kind != ValueNodeKind::FUNCTION || node.childCount != 1 || valueArray(node.type)) return false;
+  return node.opcode == ValueOpcode::MIN || node.opcode == ValueOpcode::MAX
+      || node.opcode == ValueOpcode::AVG || sumFunction(node);
+}
+
+// The reducer `node` over a document's one column value `raw`, with the same
+// arithmetic evalSumPoint and evalReducerPoint apply to a one-element array.
+ValueResult reduceSingleValue(const ValueNode& node, const ValueNode& column,
+                              int64_t raw, int32_t docid) {
+  ValueResult value = decodeScalarColumnValue(column, raw);
+  if (!value.valid) return ValueResult::missing(node.type);
+  if (node.opcode == ValueOpcode::MIN || node.opcode == ValueOpcode::MAX) {
+    return promote(value, node.type);
+  }
+  if (node.opcode == ValueOpcode::AVG) {
+    double sum = 0.0;
+    __int128 intSum = 0;
+    if (value.type == ValueType::DOUBLE) sum += value.doubleValue;
+    else intSum += (__int128)value.intValue;
+    double out = sum + (double)intSum;
+    if (!std::isfinite(out)) runtimeInvalid(node, docid, "produced NaN or infinity");
+    return ValueResult::floating(out);
+  }
+  if (node.type == ValueType::DOUBLE) {
+    double sum = 0.0;
+    sum += value.type == ValueType::DOUBLE ? value.doubleValue : (double)value.intValue;
+    return std::isfinite(sum) ? ValueResult::floating(sum) : ValueResult::missing(node.type);
+  }
+  return ValueResult::integer(value.intValue);
+}
+
 ResolvedValue unaryDemote(std::span<const ResolvedValue> args) {
   requireNumeric(args);
   return {args[0].type, ValueNature::NUMBER};
@@ -610,6 +649,11 @@ bool reducerOpcode(ValueOpcode opcode) {
 
 ValueResult evalSumPoint(BoundValueProgram& program, const ValueNode& node,
                          int32_t docid, float score) {
+  // Parse-time constant analysis binds no nodes.
+  uint32_t index = nodeIndex(program, node);
+  if (index < program.nodes.size() && program.nodes[index].singleValueColumn != UINT32_MAX) {
+    return program.evalSingleValue(index, docid, score, false);
+  }
   ValueResult input = program.evalNode(node.children[0], docid, score);
   if (!input.valid || input.array.size == 0) {
     return ValueResult::missing(node.type);
@@ -715,6 +759,11 @@ ValueResult evalBinaryPoint(BoundValueProgram& program, const ValueNode& node,
 
 ValueResult evalReducerPoint(BoundValueProgram& program, const ValueNode& node,
                              int32_t docid, float score) {
+  // Parse-time constant analysis binds no nodes.
+  uint32_t index = nodeIndex(program, node);
+  if (index < program.nodes.size() && program.nodes[index].singleValueColumn != UINT32_MAX) {
+    return program.evalSingleValue(index, docid, score, false);
+  }
   ValueResult first = program.evalNode(node.children[0], docid, score);
   if (!first.valid || first.array.size == 0) return ValueResult::missing(node.type);
   if (node.opcode != ValueOpcode::AVG
@@ -2120,6 +2169,16 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
             : pool.make<ColumnShape>(source.postingsReader(), *fieldInfo);
         bound.mapping = pool.make<BoundColumnRange>(pool, mapper, *shape);
       }
+    } else if (singleValueReducer(node) && !disableSingleValueColumnsForTests) {
+      // Children bind first. A column without end value ranks holds at most
+      // one value per document in this segment, so the reducer is that value.
+      uint32_t child = node.children[0];
+      const ValueNode& column = program.nodes[child];
+      const BoundValueNode& input = nodes[child];
+      if (column.kind == ValueNodeKind::COLUMN && valueArray(column.type) && !column.source
+          && input.column && input.mapping == nullptr && !input.column->multiValued()) {
+        bound.singleValueColumn = child;
+      }
     }
   }
   propagateBounds(ValueBounds::unbounded(ValueType::DOUBLE));
@@ -2313,11 +2372,30 @@ bool BoundValueProgram::readColumnSequential(
   return true;
 }
 
+ValueResult BoundValueProgram::evalSingleValue(uint32_t index, int32_t docid,
+                                               float score, bool sequential) {
+  const ValueNode& node = program.nodes[index];
+  uint32_t column = nodes[index].singleValueColumn;
+  assert(column != UINT32_MAX);
+  int64_t raw;
+  if (sequential) {
+    if (!readColumnSequential(column, docid, raw)) return ValueResult::missing(node.type);
+  } else {
+    if (!evalColumn(column, docid, score).valid) return ValueResult::missing(node.type);
+    BoundValueNode& bound = nodes[column];
+    raw = bound.iterator->values().valueAt(bound.valueStart);
+  }
+  return reduceSingleValue(node, program.nodes[column], raw, docid);
+}
+
 ValueResult BoundValueProgram::evalSequentialPoint(int32_t docid,
                                                    float score) {
   const ValueNode& root = program.root();
   if (root.kind == ValueNodeKind::COLUMN && !valueArray(root.type)) {
     return evalColumnSequential(program.rootNode, docid, score);
+  }
+  if (!nodes.empty() && nodes[program.rootNode].singleValueColumn != UINT32_MAX) {
+    return evalSingleValue(program.rootNode, docid, score, true);
   }
   return evalPoint(docid, score);
 }
@@ -2326,6 +2404,11 @@ bool BoundValueProgram::evalSequentialInt64(int32_t docid, int64_t& value) {
   const ValueNode& root = program.root();
   if (root.kind == ValueNodeKind::COLUMN && root.type == ValueType::INT64) {
     return readColumnSequential(program.rootNode, docid, value);
+  }
+  // An integer sum, min or max of one integer is that integer.
+  if (root.type == ValueType::INT64 && !nodes.empty()
+      && nodes[program.rootNode].singleValueColumn != UINT32_MAX) {
+    return readColumnSequential(nodes[program.rootNode].singleValueColumn, docid, value);
   }
   ValueResult result = evalSequentialPoint(docid, 0.0f);
   if (!result.valid) return false;

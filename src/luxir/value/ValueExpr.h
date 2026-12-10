@@ -208,6 +208,11 @@ struct BoundValueNode {
   int64_t valueStart = 0;
   int64_t valueEnd = 0;
   int32_t bulkLastDoc = -1;
+  // A one-argument sum/min/max/avg over a multi-valued numeric column that
+  // holds at most one value per document in this segment (no end value
+  // ranks): the column node, whose one value the reducer returns. UINT32_MAX
+  // otherwise.
+  uint32_t singleValueColumn = UINT32_MAX;
   bool cachedPresent = false;
 };
 
@@ -234,6 +239,13 @@ public:
   bool evalSequentialInt64(int32_t docid, int64_t& value);
   bool evalSequentialDouble(int32_t docid, double& value);
   ValueResult evalNode(uint32_t node, int32_t docid, float score);
+  // Test seam: bind no reducer to a single-valued segment column
+  // (BoundValueNode::singleValueColumn).
+  static inline bool disableSingleValueColumnsForTests = false;
+  // A reducer node with singleValueColumn set: its value for `docid`, read
+  // from the column's one value with the reducer's exact arithmetic.
+  // `sequential` reads with the bulk decoder (ascending documents).
+  ValueResult evalSingleValue(uint32_t node, int32_t docid, float score, bool sequential);
   void evalBatch(std::span<const int32_t> docids, std::span<const float> scores,
                  std::span<ValueResult> results);
   void evalScalarBatch(std::span<const int32_t> docids,

@@ -338,6 +338,10 @@ struct BoundAggregateInput {
   std::span<const AggregateConstant> arguments;
   uint32_t producerStateOffset = 0;
   uint32_t producerIndex = 0;
+  // The program node a column scan reads: the root, or for a reducer over a
+  // column holding one value per document in this segment
+  // (BoundValueNode::singleValueColumn), that column.
+  uint32_t columnNode = 0;
   FieldType::Type columnType = FieldType::NONE;
   bool columnScan = false;
   bool bareColumn = false;
