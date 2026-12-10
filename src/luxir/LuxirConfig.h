@@ -44,6 +44,12 @@ struct ServerConfig {
   // At least 1.
   int control_threads = 2;
 
+  // Threads of the executor that runs plugin HTTP routes registered with
+  // HttpRouteExecutor::CONTROL. Separate from control_threads, so engine
+  // control work never queues behind a plugin route blocked on storage.
+  // At least 1.
+  int plugin_control_threads = 4;
+
   int resolveWorkers() const {
     if (workers > 0) return workers;
     int cores = std::max(1, oneapi::tbb::info::default_concurrency());

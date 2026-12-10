@@ -6,6 +6,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <format>
+#include <future>
+#include <mutex>
+#include <thread>
+
 #include "ExampleQuery.h"
 #include "ExampleNodeState.h"
 #include "luxir/plugin/Registries.h"
@@ -46,6 +53,10 @@ protected:
   http::response<http::string_body> post(std::string_view target, std::string body) {
     return httpRequest(server->getPort(), http::verb::post, target, std::move(body));
   }
+  // Bounded, so a route that never answers fails the test instead of hanging it.
+  http::response<http::string_body> get(std::string_view target) {
+    return httpRequest(server->getPort(), http::verb::get, target, {}, "application/json", std::chrono::seconds(5));
+  }
   http::response<http::string_body> search(std::string body) {
     return post("/collections/main/_search", std::move(body));
   }
@@ -69,6 +80,34 @@ protected:
 };
 
 void noop(HttpPluginRequest&, HttpPluginResponse&) {}
+
+// Holds n threads of an executor (each runs a task that waits) until
+// release() or destruction.
+class HeldThreads {
+  std::shared_ptr<std::atomic<int>> held = std::make_shared<std::atomic<int>>(0);
+  std::promise<void> released;
+  std::shared_future<void> wait = released.get_future().share();
+  std::once_flag once;
+  int n;
+
+public:
+  template <class Enqueue>
+  HeldThreads(int n, Enqueue enqueue) : n(n) {
+    for (int i = 0; i < n; i++) {
+      enqueue([held = held, wait = wait] {
+        (*held)++;
+        wait.wait();
+      });
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!all() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  ~HeldThreads() { release(); }
+  bool all() const { return held->load() == n; }
+  void release() { std::call_once(once, [this] { released.set_value(); }); }
+};
 
 }  // namespace
 
@@ -407,6 +446,56 @@ TEST_F(PluginExtensionTest, httpRoutes) {
   auto badSample = post("/collections/main/_sample", R"({"idz":["d2"]})");
   EXPECT_EQ(400, badSample.result_int()) << badSample.body();
   EXPECT_NE(std::string::npos, badSample.body().find("unknown parameter 'idz'")) << badSample.body();
+}
+
+TEST_F(PluginExtensionTest, httpRoutesOffTheArenaAnswerWhileItsWorkersAreHeld) {
+  HeldThreads held(luxirNode->getWorkers(), [&](auto task) { luxirNode->getTaskArena().enqueue(std::move(task)); });
+  ASSERT_TRUE(held.all());
+  auto onArena = std::async(std::launch::async, [port = server->getPort()] {
+    // Bounded, so an early return (which releases the workers after this
+    // future is destroyed) cannot hang the test.
+    return httpRequest(port, http::verb::get, "/_plugins/example/ping", {}, "application/json",
+                       std::chrono::seconds(20));
+  });
+  EXPECT_EQ(std::future_status::timeout, onArena.wait_for(std::chrono::milliseconds(300)));
+  for (std::string_view path : {"/_plugins/example/io_ping", "/_plugins/example/control_ping"}) {
+    auto res = get(path);
+    EXPECT_EQ(200, res.result_int()) << path << ": " << res.body();
+    EXPECT_EQ(R"({"pong":""})", res.body()) << path;
+  }
+  held.release();
+  ASSERT_EQ(std::future_status::ready, onArena.wait_for(std::chrono::seconds(10)));
+  EXPECT_EQ(200, onArena.get().result_int());
+}
+
+// Plugin control routes and the engine's own control work have separate
+// threads: either answers while every thread of the other is held.
+TEST_F(PluginExtensionTest, pluginControlRoutesDoNotShareTheEngineControlThreads) {
+  {
+    auto& control = luxirNode->getControlExecutor();
+    HeldThreads held((int)control.stats().threads, [&](auto task) { control.enqueue(std::move(task)); });
+    ASSERT_TRUE(held.all());
+    auto res = get("/_plugins/example/control_ping");
+    EXPECT_EQ(200, res.result_int()) << res.body();
+  }
+  auto& pluginControl = luxirNode->getPluginControlExecutor();
+  HeldThreads held((int)pluginControl.stats().threads, [&](auto task) { pluginControl.enqueue(std::move(task)); });
+  ASSERT_TRUE(held.all());
+  auto created = httpRequest(server->getPort(), http::verb::post, "/collections/_create", R"({"name":"plugin_ctl"})",
+                             "application/json", std::chrono::seconds(5));
+  EXPECT_EQ(200, created.result_int()) << created.body();
+  auto deleted = httpRequest(server->getPort(), http::verb::post, "/collections/_delete", R"({"name":"plugin_ctl"})",
+                             "application/json", std::chrono::seconds(5));
+  EXPECT_EQ(200, deleted.result_int()) << deleted.body();
+}
+
+// Whatever a handler throws, on any executor, the request gets an answer.
+TEST_F(PluginExtensionTest, httpRouteHandlerThrowingANonStdExceptionAnswers500) {
+  for (std::string_view path : {"/_plugins/example/ping", "/_plugins/example/control_ping", "/_plugins/example/io_ping"}) {
+    auto res = get(std::string(path) + "?throw=1");
+    EXPECT_EQ(500, res.result_int()) << path << ": " << res.body();
+    EXPECT_NE(std::string::npos, res.body().find("unknown exception")) << path << ": " << res.body();
+  }
 }
 
 TEST(PluginQueryTest, makersReachTheirOwnNodeState) {

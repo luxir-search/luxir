@@ -46,10 +46,31 @@ struct HttpPluginResponse {
   std::string searchCollection;
 };
 
-// Runs on a task-arena worker, off the connection's I/O thread, so it may
-// block on engine work. Throw RequestError (or any ApiError) to answer with
-// that error; other exceptions answer 500.
+// Runs where the route's HttpRouteExecutor says. Throw RequestError (or any
+// ApiError) to answer with that error; anything else thrown answers 500.
 using HttpHandler = std::function<void(HttpPluginRequest& request, HttpPluginResponse& response)>;
+
+// Where a route's handler runs. Each choice trades isolation for promptness:
+// pick the one that matches what the handler waits on.
+enum class HttpRouteExecutor {
+  // A worker of the node's search arena (the default): for work that
+  // computes, as a search does. Searches, update submission and, through
+  // the shared worker pool, indexing and commits use the same workers, so
+  // the handler can queue behind them, and a handler that blocks holds a
+  // worker they need.
+  ARENA,
+  // A plugin control thread (LuxirNode::getPluginControlExecutor,
+  // server.plugin_control_threads): for a handler that waits on storage, a
+  // writer's close or a lock. A long wait there takes no worker from
+  // searches or indexing, and no thread from the engine's own control work;
+  // the handler can queue behind other plugin control routes.
+  CONTROL,
+  // The connection's I/O thread, without a hop: for a cheap handler that
+  // only reads in-memory state (a status) and must answer while every
+  // worker and control thread is busy. It must not block: while it runs,
+  // the other connections on that thread wait.
+  IO,
+};
 
 struct HttpRoute {
   std::string method;
@@ -57,6 +78,7 @@ struct HttpRoute {
   std::vector<std::string> segments;  // pattern split on '/', "{name}" for a capture
   HttpHandler handler;
   bool mutating = false;  // refused on a read-only node
+  HttpRouteExecutor executor = HttpRouteExecutor::ARENA;
 };
 
 // Plugin HTTP routes. A pattern is either under /_plugins/ (node level) or
@@ -82,7 +104,8 @@ public:
 
   // Throws std::invalid_argument on a bad method, pattern, duplicate or
   // overlapping pattern, or a null handler, std::logic_error after freeze.
-  void add(std::string method, std::string pattern, HttpHandler handler, bool mutating = false);
+  void add(std::string method, std::string pattern, HttpHandler handler, bool mutating = false,
+           HttpRouteExecutor executor = HttpRouteExecutor::ARENA);
   // The routes whose pattern matches `path`, or nullopt.
   std::optional<Match> match(std::string_view path) const;
   const std::vector<HttpRoute>& routes() const { return list; }

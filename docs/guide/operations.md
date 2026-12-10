@@ -918,6 +918,12 @@ lock still wait for the drain.
 ./luxir --server.control-threads=4
 ```
 
+Plugin HTTP routes that wait on storage or locks (registered as control
+routes) run on a separate pool, `--server.plugin-control-threads` (default `4`,
+minimum `1`), so a plugin route blocked on slow storage never holds a thread
+the engine's control work needs. Raise it when a plugin's control routes queue
+behind each other, for instance many concurrent detaches during a storage stall.
+
 `--server.stream_buffer_bytes` sets the per-HTTP-connection and per-gRPC-call
 high-water mark for serialized responses (default 1 MiB). Producers pause above
 it and resume after the buffer drains below half. Increase it only when more

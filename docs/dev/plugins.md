@@ -283,15 +283,30 @@ r.http.add("POST", "/collections/{collection}/_sample",
 });
 ```
 
-- The handler runs on a task-arena worker, so it may block on engine work through
-  `request.node`, which also supplies `pluginState<T>(name)`. It answers with
+- `add`'s last argument, a `HttpRouteExecutor`, says where the handler runs:
+  - `ARENA` (the default): a worker of the node's search arena, for work that
+    computes, as a search does. It shares the workers with searches, update
+    submission and (through the worker pool) indexing and commits, so it can
+    queue behind them, and while it blocks it holds a worker they need.
+  - `CONTROL`: a plugin control thread (`--server.plugin-control-threads`,
+    default 4). For a handler that waits on storage, a writer's close or a
+    lock: the wait takes no worker from searches or indexing, and no thread
+    from the engine's own control executor, so collection administration and
+    replication timers never queue behind a blocked plugin route. Plugin
+    control routes can queue behind each other.
+  - `IO`: the connection's I/O thread, without a hop. For a cheap handler that
+    only reads in-memory state (a status) and must answer while every worker is
+    busy, for instance while commits wait on slow storage. It must not block:
+    while it runs, the other connections on that thread wait.
+- The handler reaches the engine through `request.node`, which also supplies
+  `pluginState<T>(name)`. It answers with
   `status`, `contentType` and `body`, or sets
   `searchBody` to have the server run that body as a search with default URL
   options and answer as `_search` would (streaming, errors). The request's URL
   parameters are not applied to that search; they reach the handler as
   `queryParams`, so a route that wants `count_limit` or the like folds it into
   the body itself.
-- A thrown `ApiError` answers with its classification; other exceptions are 500.
+- A thrown `ApiError` answers with its classification; anything else thrown is 500.
 - A path with routes but not for the request's method answers 405 with `Allow`.
   Routes added with `mutating = true` are refused on a read-only node.
 
