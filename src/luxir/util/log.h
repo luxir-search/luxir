@@ -12,10 +12,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <climits>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Haven't settled on what type of logger to use... but need something better in the meantime just for debugging.
@@ -36,6 +40,152 @@ namespace luxir {
 #define LOG_TRACE SPDLOG_TRACE
 #define LOG_WARN SPDLOG_WARN
 #define LOG_ERROR SPDLOG_ERROR
+
+namespace luxir::logs {
+
+// Operational logging knobs (--log.*), set by LuxirConfig::apply() and read
+// lock-free on hot paths, plugins included. A negative threshold disables its
+// lines; zero logs every occurrence.
+struct Settings {
+  std::atomic<int64_t> slowSearchMs{1000};           // whole search, submit to final response
+  std::atomic<int64_t> slowSearchSourceChars{1024};  // request JSON in a slow-search line; 0 omits it
+  std::atomic<int64_t> slowIndexMs{5000};            // flush, commit, delete pass, merge, vector build, reader refresh
+  std::atomic<int64_t> slowStorageMs{1000};          // one remote storage request; read by storage plugins
+  std::atomic<int64_t> rateLimitMs{10000};           // gap between two lines of one rate-limited call site
+};
+
+inline Settings& settings() {
+  static Settings instance;
+  return instance;
+}
+
+inline bool slow(const std::atomic<int64_t>& thresholdMs, uint64_t nanos) {
+  int64_t ms = thresholdMs.load(std::memory_order_relaxed);
+  return ms >= 0 && nanos >= (uint64_t)ms * 1'000'000;
+}
+
+inline double millis(uint64_t nanos) { return (double)nanos / 1e6; }
+inline double mib(uint64_t bytes) { return (double)bytes / (1024.0 * 1024.0); }
+
+// Lets one call site log at most once per settings().rateLimitMs and counts
+// the occurrences it held back, so a storm (a misbehaving client, a throttling
+// remote store) leaves a trail without burying everything else.
+class RateLimit {
+  std::atomic<int64_t> next{INT64_MIN};  // steady-clock ms before which lines are held back
+  std::atomic<uint64_t> held{0};
+
+public:
+  // True when this occurrence should be logged; `skipped` receives how many
+  // were held back since the previous logged one.
+  bool allow(uint64_t& skipped) noexcept {
+    int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t due = next.load(std::memory_order_relaxed);
+    if (now < due || !next.compare_exchange_strong(due, now + settings().rateLimitMs.load(std::memory_order_relaxed),
+                                                   std::memory_order_relaxed)) {
+      held.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    skipped = held.exchange(0, std::memory_order_relaxed);
+    return true;
+  }
+};
+
+// Log lines formatted on a request's path but written only once its response
+// is out (LOG_DEFERRED). A log write can block: under disk pressure a write to
+// the log file waits on the filesystem journal for seconds, and a request
+// thread that logs before replying holds its client that long. Whatever still
+// holds lines when it is destroyed writes them then, in the order added.
+class DeferredLog {
+  struct Line {
+    spdlog::source_loc loc;
+    spdlog::level::level_enum level;
+    std::string text;
+  };
+  std::mutex mtx;
+  std::vector<Line> lines;  // guarded by mtx
+
+  std::vector<Line> take() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return std::exchange(lines, {});
+  }
+
+public:
+  DeferredLog() = default;
+  DeferredLog(const DeferredLog&) = delete;
+  DeferredLog& operator=(const DeferredLog&) = delete;
+  ~DeferredLog() { write(); }
+
+  void add(spdlog::source_loc loc, spdlog::level::level_enum level, std::string text) {
+    std::lock_guard<std::mutex> lock(mtx);
+    lines.push_back({loc, level, std::move(text)});
+  }
+  // Hands the held lines to `to`, after any it holds: an object about to be
+  // freed (a request, by its own reply) passes them to a local.
+  void moveTo(DeferredLog& to) {
+    auto taken = take();
+    std::lock_guard<std::mutex> lock(to.mtx);
+    for (auto& line : taken) to.lines.push_back(std::move(line));
+  }
+  // Writes the held lines now.
+  void write() noexcept {
+    for (const auto& line : take()) {
+      try {
+        spdlog::default_logger_raw()->log(line.loc, line.level, line.text);
+      } catch (...) {
+      }
+    }
+  }
+};
+
+// Line formats for the default logger: "text" (one human-readable line) or
+// "json" (one JSON object per line). Timestamps are UTC, ISO 8601 with
+// microseconds. Throws std::invalid_argument for any other name.
+void setFormat(std::string_view format);
+
+// Appends `text` to `out` escaped for a JSON string body.
+void appendJsonEscaped(std::string& out, std::string_view text);
+
+} // namespace luxir::logs
+
+// LOG_* at most once per rate-limit interval from this call site; a line that
+// follows held-back ones says how many. The format must be a string literal.
+#define LOG_LIMITED(LOG_MACRO, fmt_, ...)                                                          \
+  do {                                                                                              \
+    static ::luxir::logs::RateLimit luxirLogLimit_;                                                \
+    uint64_t luxirLogSkipped_ = 0;                                                                  \
+    if (luxirLogLimit_.allow(luxirLogSkipped_)) {                                                   \
+      if (luxirLogSkipped_) LOG_MACRO(fmt_ " (+{} similar held back)" __VA_OPT__(,) __VA_ARGS__,   \
+                                      luxirLogSkipped_);                                            \
+      else LOG_MACRO(fmt_ __VA_OPT__(,) __VA_ARGS__);                                               \
+    }                                                                                               \
+  } while (0)
+
+// Formats a line at spdlog level LEVEL (info, warn, err, ...) into a
+// DeferredLog* now and writes it once that log is written; a null log writes
+// it at once.
+#define LOG_DEFERRED(deferred_, LEVEL, ...)                                                         \
+  do {                                                                                              \
+    if (spdlog::should_log(spdlog::level::LEVEL)) {                                                 \
+      ::spdlog::source_loc luxirLogLoc_{__FILE__, __LINE__, SPDLOG_FUNCTION};                       \
+      if (::luxir::logs::DeferredLog* luxirDeferred_ = (deferred_))                                 \
+        luxirDeferred_->add(luxirLogLoc_, spdlog::level::LEVEL, fmt::format(__VA_ARGS__));          \
+      else spdlog::default_logger_raw()->log(luxirLogLoc_, spdlog::level::LEVEL, __VA_ARGS__);      \
+    }                                                                                               \
+  } while (0)
+
+// LOG_LIMITED for LOG_DEFERRED: the rate limit applies when the line is
+// formatted.
+#define LOG_LIMITED_DEFERRED(deferred_, LEVEL, fmt_, ...)                                          \
+  do {                                                                                              \
+    static ::luxir::logs::RateLimit luxirLogLimit_;                                                \
+    uint64_t luxirLogSkipped_ = 0;                                                                  \
+    if (luxirLogLimit_.allow(luxirLogSkipped_)) {                                                   \
+      if (luxirLogSkipped_) LOG_DEFERRED(deferred_, LEVEL, fmt_ " (+{} similar held back)"          \
+                                         __VA_OPT__(,) __VA_ARGS__, luxirLogSkipped_);              \
+      else LOG_DEFERRED(deferred_, LEVEL, fmt_ __VA_OPT__(,) __VA_ARGS__);                          \
+    }                                                                                               \
+  } while (0)
 
 namespace luxir {
 

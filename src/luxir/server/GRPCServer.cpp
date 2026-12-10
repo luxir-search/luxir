@@ -452,13 +452,20 @@ public:
   // or immediately if the call has already drained or errored (the resumed
   // producer's next respondRaw then observes the error).
   void whenDrained(std::function<void()> resume) {
+    bool paused = false;
     {
       const std::lock_guard<std::mutex> lock(mutex);
       if (!errored && queuedBytes > lowWater) {
         server.getLuxirNode().metrics->add(MetricTransportCounter::STREAM_PAUSES, MetricTransport::GRPC);
         drainWaiters.push_back(std::move(resume));
-        return;
+        paused = true;
       }
+    }
+    if (paused) {
+      // Outside the lock: the cq thread drains under it, and a log write can block.
+      LOG_LIMITED(LOG_INFO, "gRPC response stream paused: a client reads slower than its results are produced "
+                  "(buffer full at server.stream-buffer-bytes)");
+      return;
     }
     enqueueResume(std::move(resume));
   }
