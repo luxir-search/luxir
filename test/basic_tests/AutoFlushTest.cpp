@@ -641,6 +641,79 @@ TEST(PressureShedDirectTest, concurrentShedsWithInFlightDiscount) {
   }
 }
 
+// Update admission: while the budget is over its cap with a flush draining,
+// a batch that adds documents is held (pressure alone discounts draining
+// inverters, so without the hold each new generation of inverters fills while
+// the old ones drain, without bound). A commit submitted behind it waits too,
+// so it still covers the batch; both run once the flush releases its RAM.
+TEST(PressureShedDirectTest, fullBudgetHoldsDocumentBatchesUntilFlushDrains) {
+  RAMDir dir;
+  auto schema = std::make_shared<Schema>();
+  schema->fieldTypeMap["body"] = std::make_shared<TextFieldType>(
+      "body", FieldType::INDEX_DOCS_FREQS_POSITIONS, "whitespace");
+
+  class DocBatch final : public UpdateMessage {
+  public:
+    int docs;
+    bool flush;
+    std::atomic<bool> finished{false};
+    DocBatch(int docs, bool flush) : docs(docs), flush(flush) {}
+    bool addsDocuments() const override { return true; }
+    void handle(IndexWriter& iw) override {
+      auto& inverter = iw.obtainInverter(updateVersion, schema);
+      for (int i = 0; i < docs; i++) {
+        inverter.startDoc();
+        inverter.getIndexHandler("body").index(inverter, std::string_view("some repeated body text for sizing"));
+        inverter.finishDoc();
+      }
+      iw.releaseInverter(inverter, flush);
+    }
+    void done(IndexWriter& iw) override {
+      unused(iw);
+      finished.store(true);
+    }
+  };
+  auto await = [](auto&& done) {
+    for (int i = 0; i < 5000 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return done();
+  };
+
+  IndexRamBudget budget(1);  // any accounted inverter RAM overdraws the cap
+  std::atomic<int> flushesStarted{0};
+  std::atomic<bool> releaseFlushes{false};
+  Signal::listen("segmentFlushBody", [&](void*, void*, void*) -> void* {
+    flushesStarted.fetch_add(1);
+    while (!releaseFlushes.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return nullptr;
+  });
+  auto cleanup = luxir::scope_guard([]() { Signal::unlisten("segmentFlushBody"); });
+
+  {
+    CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
+    IndexWriter iw(iwSnapshots, schema, &budget);
+    DocBatch first(30, true), second(30, false);
+    ASSERT_TRUE(iw.submitUpdate(&first));
+    ASSERT_TRUE(await([&] { return first.finished.load() && flushesStarted.load() == 1; }));
+    ASSERT_TRUE(budget.admissionHeld()) << "test premise: over cap with a flush draining";
+
+    ASSERT_TRUE(iw.submitUpdate(&second));
+    std::atomic<bool> committed{false};
+    iw.commit([&] { committed.store(true); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(iw.heldUpdateBatches(), 2u);
+    EXPECT_FALSE(second.finished.load()) << "a document batch must wait while the flush drains";
+    EXPECT_FALSE(committed.load()) << "a commit must not overtake the batch held before it";
+
+    releaseFlushes.store(true);
+    ASSERT_TRUE(await([&] { return committed.load(); }));
+    EXPECT_TRUE(second.finished.load());
+    EXPECT_EQ(iw.heldUpdateBatches(), 0u);
+    int64_t totalDocs = 0;
+    for (const auto& seg : iw.snapshots.readers.getReader()->segments()) totalDocs += seg.maxDoc();
+    EXPECT_EQ(totalDocs, 60);
+  }
+}
+
 // Demand publication itself must wake an idle writer.  There is deliberately
 // no releaseInverter call after demand appears: without the pressure-listener
 // registry this inverter would pin the pool forever and the merge driver would

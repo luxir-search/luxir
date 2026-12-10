@@ -51,6 +51,7 @@ public:
   void clearIds() { ids_.clear(); }
 
   const RequestProto* req;  // The request object may become unavailable after the callback is called
+  bool addsDocuments() const override { return req != nullptr && !req->docs.empty(); }
   // The bytes each of req->docs arrived as (JSON), when the transport kept them
   // for a collection that stores its source; empty otherwise, or when the count
   // does not match. They must outlive handle().

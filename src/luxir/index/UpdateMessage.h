@@ -49,6 +49,11 @@ public:
   // Consumers of UpdateMessage will not touch it after this call.
   virtual void done(IndexWriter& iw) = 0;
 
+  // Whether handling this message adds documents to an inverter.  Such a
+  // message may be held back while the indexing RAM budget is full
+  // (IndexWriter::submitUpdate); commits and deletes never are.
+  virtual bool addsDocuments() const { return false; }
+
   // Internal commit-kind enum.  The proto API exposes commit-or-not via presence of
   // luxir::api::CommitParams; SILENT_COMMIT and CONSISTENT_COMMIT are placeholders for future
   // wiring (no internal branches act on them yet).
