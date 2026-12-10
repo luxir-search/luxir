@@ -43,6 +43,7 @@ private:
   bool stopping = false;
   int width = 0;
   int live = 0;  // threads not yet exited
+  const char* prefix;
   std::atomic<uint64_t> busy{0};
   std::atomic<uint64_t> completed{0};
   std::vector<std::thread> threads;
@@ -51,7 +52,9 @@ private:
   void runThread(int index);
 
 public:
-  explicit ControlExecutor(int n);  // threads, at least one
+  // n threads, at least one, named <prefix><index> (the prefix at most 10
+  // characters, to fit the 15 a thread name allows).
+  explicit ControlExecutor(int n, const char* prefix = "luxir_ctl_");
   ~ControlExecutor() { stop(); }
   ControlExecutor(const ControlExecutor&) = delete;
   ControlExecutor& operator=(const ControlExecutor&) = delete;

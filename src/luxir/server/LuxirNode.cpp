@@ -117,15 +117,18 @@ static std::string defaultNodeId(const ServerConfig& server, bool& random) {
 LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
   : config(std::move(config)), mode(mode), clock(std::move(clock)), workers(std::max(1, this->config.server.resolveWorkers())),
     controlThreads(std::max(1, this->config.server.control_threads)),
+    pluginControlThreads(std::max(1, this->config.server.plugin_control_threads)),
     reservedSlots(reservedArenaSlots(this->config)),
     taskArena(workers + reservedSlots, reservedSlots,
               oneapi::tbb::task_arena::priority::normal, oneapi::tbb::task_arena::leave_policy::fast),
-    indexArena(workers + 1 + controlThreads, 1 + controlThreads, oneapi::tbb::task_arena::priority::low) {
+    indexArena(workers + 1 + controlThreads + pluginControlThreads, 1 + controlThreads + pluginControlThreads,
+               oneapi::tbb::task_arena::priority::low) {
   if (this->config.node.id.empty()) this->config.node.id = defaultNodeId(this->config.server, this->config.node.random);
   this->config.node.validate();
   if (!this->config.read_only) lifetime = newUuid();
   ensureWorkerPool(workers + 1);
   control = std::make_unique<ControlExecutor>(controlThreads);
+  pluginControl = std::make_unique<ControlExecutor>(pluginControlThreads, "luxir_pctl_");
   if (following() && this->config.read_only) throw std::invalid_argument("replication.source cannot be combined with read-only");
   // A config assembled in code (tests, embedding) has not been through
   // normalize(), so resolve the RAM sentinels here too - before the writers
@@ -191,6 +194,8 @@ LuxirNode::~LuxirNode() {
   // task registering a wait during the drain gets an immediate cancellation.
   commitWaits->close();
   // Drain before tearing down the node state used by queued control work.
+  // Plugin routes first: one may still queue engine control work.
+  pluginControl->stop();
   collections_->stopRefresh();
   control->stop();
   pluginStates.clear();

@@ -174,6 +174,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "and detailed stats, outside the search and indexing workers")
       ->default_val(server.control_threads)
       ->check(CLI::PositiveNumber);
+  app.add_option("--server.plugin-control-threads", server.plugin_control_threads,
+                 "Threads for plugin HTTP routes that wait on storage or locks (control routes), "
+                 "separate from --server.control-threads")
+      ->default_val(server.plugin_control_threads)
+      ->check(CLI::PositiveNumber);
   app.add_option("--server.stream_buffer_bytes", server.stream_buffer_bytes,
                  "Per-connection buffered response bytes before streaming producers pause")
       ->default_val(server.stream_buffer_bytes);

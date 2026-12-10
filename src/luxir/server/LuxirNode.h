@@ -126,6 +126,9 @@ public:
   // Administration, collection lifecycle, schema changes, replication
   // transfers and timers, and detailed stats run off the search arena.
   ControlExecutor& getControlExecutor() { return *control; }
+  // Plugin HTTP routes registered with HttpRouteExecutor::CONTROL run here
+  // (server.plugin_control_threads), apart from the engine's control work.
+  ControlExecutor& getPluginControlExecutor() { return *pluginControl; }
 
   // The task arena's worker threads (server.workers, resolved).
   int getWorkers() const { return workers; }
@@ -175,6 +178,7 @@ private:
   // the search engine so they outlive the work those run in them.
   int workers;
   int controlThreads;
+  int pluginControlThreads;
   int reservedSlots;
   std::atomic<int> arenaEntrants{1};  // the embedding thread; see ArenaEntrants
   oneapi::tbb::task_arena taskArena;
@@ -211,9 +215,9 @@ private:
   // than either arena uses, so a query hop finds a free worker at once even
   // while indexing holds all of its own.  Reserved seats for threads waiting
   // on a graph: one for the embedding thread (tests), one per control thread
-  // (a collection's close).
+  // and plugin control thread (a collection's close).
   oneapi::tbb::task_arena indexArena;
-  ArenaThreadNamer indexThreadNamer{indexArena, "luxir_idx_", 1 + controlThreads, true};
+  ArenaThreadNamer indexThreadNamer{indexArena, "luxir_idx_", 1 + controlThreads + pluginControlThreads, true};
 
   IndexRamBudget indexRamBudget;
   std::shared_ptr<ReplicationSource> replication;
@@ -225,6 +229,7 @@ private:
   std::unique_ptr<SearchEngine> searchEngine;
   // Drained before tearing down the node state used by its tasks.
   std::unique_ptr<ControlExecutor> control;
+  std::unique_ptr<ControlExecutor> pluginControl;
   PluginNodeStates pluginStates;
 };
 

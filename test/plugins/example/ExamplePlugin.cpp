@@ -313,9 +313,20 @@ public:
     });
     r.http.add("GET", "/_plugins/example/ping", [](HttpPluginRequest& request, HttpPluginResponse& response) {
       request.node.pluginState<::example::NodeState>("example")->routes++;
+      if (request.queryParam("throw")) throw 42;  // not a std::exception
       const std::string* echo = request.queryParam("echo");
       response.body = R"({"pong":")" + (echo ? *echo : std::string()) + R"("})";
     });
+    // The same answer from a control thread and from the connection's I/O
+    // thread, so the tests can tell where each route runs.
+    for (auto [path, executor] : {std::pair{"/_plugins/example/control_ping", HttpRouteExecutor::CONTROL},
+                                  std::pair{"/_plugins/example/io_ping", HttpRouteExecutor::IO}}) {
+      r.http.add("GET", path, [](HttpPluginRequest& request, HttpPluginResponse& response) {
+        request.node.pluginState<::example::NodeState>("example")->routes++;
+        if (request.queryParam("throw")) throw 42;  // not a std::exception
+        response.body = R"({"pong":""})";
+      }, false, executor);
+    }
     // A collection route answered by a search: POST {"ids": [...]} runs sample_docs.
     r.http.add("POST", "/collections/{collection}/_sample", [](HttpPluginRequest& request, HttpPluginResponse& response) {
       response.searchCollection = *request.pathParam("collection");

@@ -1783,9 +1783,9 @@ private:
     }
   }
 
-  // A plugin route runs its handler on the search arena, then answers on
-  // the connection's executor: the handler's body, or the search it asked for
-  // (which runs where any search does).
+  // A plugin route runs its handler where the route asks (HttpRouteExecutor),
+  // then answers on the connection's executor: the handler's body, or the
+  // search it asked for (which runs where any search does).
   void handlePluginRoute(const HttpRoute& route, http::request<http::string_body>& req, std::string_view target) {
     struct Call {
       std::string method;
@@ -1793,6 +1793,8 @@ private:
       std::string body;
       std::vector<std::pair<std::string, std::string>> pathParams;
       std::vector<std::pair<std::string, std::string>> queryParams;
+      HttpPluginResponse response;
+      std::optional<ErrorInfo> failure;
     };
     auto call = std::make_shared<Call>();
     call->method = std::string(http::to_string(req.method()));
@@ -1800,32 +1802,44 @@ private:
     call->body = std::move(req.body());
     call->pathParams = route_.plugin->params;
     for (const auto& param : urlParams_) call->queryParams.emplace_back(param.key, param.value);
-    auto shardPin = makeShardPin();
-    node_.getTaskArena().enqueue([self = shared_from_this(), &route, call, tenant = tenant_, shardPin] {
-      HttpPluginResponse response;
-      std::optional<ErrorInfo> failure;
+    auto run = [&node = node_, &route, call, tenant = tenant_] {
       try {
-        HttpPluginRequest request{self->node_, call->method, call->path, tenant, call->body,
+        HttpPluginRequest request{node, call->method, call->path, tenant, call->body,
                                   call->pathParams, call->queryParams};
-        route.handler(request, response);
+        route.handler(request, call->response);
       } catch (const std::exception& e) {
-        failure = classifyException(e, ErrorKind::INTERNAL);
+        call->failure = classifyException(e, ErrorKind::INTERNAL);
+      } catch (...) {
+        call->failure = ErrorInfo::of(ErrorKind::INTERNAL, "plugin route handler failed: unknown exception");
       }
-      net::post(self->stream_.get_executor(),
-                [self, shardPin, failure = std::move(failure), response = std::move(response)]() mutable {
-                  if (failure) {
-                    self->respondError(*failure);
-                  } else if (response.searchBody) {
-                    // A search with default URL options: the request's own URL
-                    // parameters belong to the plugin, not to the search.
-                    self->handleSearch(*response.searchBody, response.searchCollection,
-                                       HttpSearchFormat::ENVELOPE, SearchUrlOverlay{});
-                  } else {
-                    self->respondSimple((http::status)response.status, response.contentType,
-                                        std::move(response.body));
-                  }
-                });
-    });
+    };
+    auto answer = [self = shared_from_this(), call] {
+      if (call->failure) {
+        self->respondError(*call->failure);
+      } else if (call->response.searchBody) {
+        // A search with default URL options: the request's own URL
+        // parameters belong to the plugin, not to the search.
+        self->handleSearch(*call->response.searchBody, call->response.searchCollection,
+                           HttpSearchFormat::ENVELOPE, SearchUrlOverlay{});
+      } else {
+        self->respondSimple((http::status)call->response.status, call->response.contentType,
+                            std::move(call->response.body));
+      }
+    };
+    if (route.executor == HttpRouteExecutor::IO) {
+      run();
+      answer();
+      return;
+    }
+    auto offIo = [self = shared_from_this(), shardPin = makeShardPin(), run, answer] {
+      run();
+      net::post(self->stream_.get_executor(), [shardPin, answer] { answer(); });
+    };
+    if (route.executor == HttpRouteExecutor::CONTROL) {
+      node_.getPluginControlExecutor().enqueue(std::move(offIo));
+    } else {
+      node_.getTaskArena().enqueue(std::move(offIo));
+    }
   }
 
   static void setCollectionTarget(std::string_view& collection,
