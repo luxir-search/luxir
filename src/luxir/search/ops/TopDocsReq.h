@@ -1008,11 +1008,14 @@ public:
     // ones, so a pruned sum can round differently from the clause-ordered sum
     // that exhaustive ranking and exact-count composition produce. Equal docs
     // would then tie on one route and not on another, and ties break by
-    // (seg, docid) only when every route ranks by the same score bits. Rescore
-    // the pruned survivors in the canonical order with an independent scorer.
-    BulkScorer* canonicalRescorer(MemPool& pool, int32_t segnum,
-                                  BulkScorer& rankingBulk, bool allowPruning) {
-      if (!allowPruning || !rankingBulk.supportsExactCandidateScoring()) return nullptr;
+    // (seg, docid) only when every route ranks by the same score bits. A
+    // pruned bulk pass rescores its competitive candidates in that canonical
+    // order with an independent scorer, built only once one needs it.
+    static bool canRescoreCanonically(BulkScorer& rankingBulk, bool allowPruning) {
+      return allowPruning && rankingBulk.supportsExactCandidateScoring();
+    }
+
+    BulkScorer* canonicalRescorer(MemPool& pool, int32_t segnum) {
       auto& seg = thisOp().planning.topReader.segments()[segnum];
       auto* supplier = mainScorerSupplier(pool, seg);
       if (supplier == nullptr) return nullptr;
@@ -1046,12 +1049,16 @@ public:
               bulkContext, plan);
         }
         if (rankingBulk != nullptr) {
-          if (exactScorer == nullptr) {
-            exactScorer = canonicalRescorer(pool, segnum, *rankingBulk, allowPruning);
+          if (exactScorer == nullptr && canRescoreCanonically(*rankingBulk, allowPruning)) {
+            collectTopKWindowed(
+                segnum, rankingBulk, collectorFilter, collector,
+                accumulator, maxDoc, allowPruning,
+                [&] { return canonicalRescorer(pool, segnum); });
+          } else {
+            collectTopKWindowed(
+                segnum, rankingBulk, collectorFilter, collector,
+                accumulator, maxDoc, allowPruning, exactScorer);
           }
-          collectTopKWindowed(
-              segnum, rankingBulk, collectorFilter, collector,
-              accumulator, maxDoc, allowPruning, exactScorer);
         } else {
           auto* rankingScorer = buildPullScorer(pool, *rankingSupplier);
           if (rankingScorer != nullptr) {
@@ -2655,12 +2662,17 @@ public:
                       poolGuard.pool(), segnum, bulk, rankingSupplier,
                       collectorFilter, builderPtr, *scoreCollector,
                       seg.maxDoc(), allowPruning);
-                } else {
+                } else if (canRescoreCanonically(*bulk, allowPruning)) {
                   collectTopKWindowed(
                       segnum, bulk, collectorFilter, *scoreCollector,
                       checkedRankingBound(allowPruning ? &scoreAccumulator : nullptr),
                       seg.maxDoc(), allowPruning,
-                      canonicalRescorer(poolGuard.pool(), segnum, *bulk, allowPruning));
+                      [&] { return canonicalRescorer(poolGuard.pool(), segnum); });
+                } else {
+                  collectTopKWindowed(
+                      segnum, bulk, collectorFilter, *scoreCollector,
+                      checkedRankingBound(allowPruning ? &scoreAccumulator : nullptr),
+                      seg.maxDoc(), allowPruning);
                 }
               } else {
                 auto* scorer = constantRoute

@@ -20,6 +20,20 @@
 
 namespace luxir {
 
+// A clause score rounded on its own before any caller adds it. Without the
+// barrier the compiler contracts `sum += boost * score` into an fma, which
+// skips the product's rounding, so a boosted clause would add a different
+// value on a rescoring path than on a block fill or a pull visit.
+inline float roundedClauseScore(float score) {
+#if defined(__has_builtin) && __has_builtin(__builtin_assoc_barrier)
+  return __builtin_assoc_barrier(score);
+#elif defined(__has_builtin) && __has_builtin(__arithmetic_fence)
+  return __arithmetic_fence(score);
+#else
+  return score;
+#endif
+}
+
 class TermQuery final : public luxir::Query {
 protected:
   std::string_view field;
@@ -515,7 +529,7 @@ public:
       }
       int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[target]
                                                      : advanceNorm(target);
-      score = boost * simScorer->score((float) tf, encodedNorm);
+      score = roundedClauseScore(boost * simScorer->score((float) tf, encodedNorm));
       return true;
     }
 
@@ -575,7 +589,7 @@ public:
       // which is the inliner-sensitive code pulled into score().
       int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[docid]
                                                      : advanceNorm(docid);
-      return boost * simScorer->score((float) tf, encodedNorm);
+      return roundedClauseScore(boost * simScorer->score((float) tf, encodedNorm));
     }
 
     static void markCandidate(std::span<uint64_t> matchedWords, int32_t index) {
@@ -627,7 +641,7 @@ public:
           int32_t tf = docsEnum.termFreq();
           int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[target]
                                                          : advanceNorm(target);
-          scores[i] += boost * simScorer->score((float) tf, encodedNorm);
+          scores[i] += roundedClauseScore(boost * simScorer->score((float) tf, encodedNorm));
         }
         if (required && matched) {
           if (write != i) {
@@ -726,7 +740,7 @@ public:
         } else {
           int32_t tf = docsEnum.termFreq();
           auto encodedNorm = lookupNorm(doc);
-          scores[filled] = boost * simScorer->score((float) tf, encodedNorm);
+          scores[filled] = roundedClauseScore(boost * simScorer->score((float) tf, encodedNorm));
         }
         filled++;
         doc = nextCompetitive();
@@ -758,7 +772,8 @@ public:
       for (int32_t i = 0; i < count; i++) {
         int32_t doc = blockDocs[(size_t) i];
         auto encodedNorm = lookupNorm(doc);
-        scores[i] = boost * simScorer->score((float) blockFreqs[(size_t) i], encodedNorm);
+        scores[i] = roundedClauseScore(
+            boost * simScorer->score((float) blockFreqs[(size_t) i], encodedNorm));
       }
     }
 
@@ -854,7 +869,7 @@ public:
 
     float scoreFreqWithNorm(int32_t freq, int64_t encodedNorm) const {
       assert(simScorer != nullptr);
-      return boost * simScorer->score((float) freq, encodedNorm);
+      return roundedClauseScore(boost * simScorer->score((float) freq, encodedNorm));
     }
 
     void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,

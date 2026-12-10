@@ -78,7 +78,11 @@ public:
 TEST_F(TieOrderTest, everyRouteRanksTiesAlike) {
   for (std::string_view q : {"match(w1 w5 w9 w20 w33 w47, field=body_w)",
                              "multi_match(w2 w7 w30 w44, fields=[title_w, body_w], mode=per_field, tie=0)",
-                             "dis_max(queries=[match(w3 w11 w25, field=title_w), match(w3 w11 w25 w40, field=body_w)])"}) {
+                             "dis_max(queries=[match(w3 w11 w25, field=title_w), match(w3 w11 w25 w40, field=body_w)])",
+                             // A repeated term is one boosted clause.
+                             "match(w1 w1 w1 w4 w8 w15 w27 w39, field=body_w)",
+                             // Enough clauses for the shared-row window fill.
+                             "match(w0 w2 w4 w6 w8 w10 w12 w14 w16 w18 w20 w22 w24 w26 w28 w30 w32, field=body_w)"}) {
     // The first, cold run takes the exact-count composition.
     auto expected = run(q, -1, 1);
     ASSERT_EQ(100u, expected.size());
