@@ -20,6 +20,20 @@
 
 namespace luxir {
 
+// A clause score rounded on its own before any caller adds it. Without the
+// barrier the compiler contracts `sum += boost * score` into an fma, which
+// skips the product's rounding, so a boosted clause would add a different
+// value on a rescoring path than on a block fill or a pull visit.
+inline float roundedClauseScore(float score) {
+#if defined(__has_builtin) && __has_builtin(__builtin_assoc_barrier)
+  return __builtin_assoc_barrier(score);
+#elif defined(__has_builtin) && __has_builtin(__arithmetic_fence)
+  return __arithmetic_fence(score);
+#else
+  return score;
+#endif
+}
+
 class TermQuery final : public luxir::Query {
 protected:
   std::string_view field;
@@ -605,7 +619,7 @@ public:
 
     float LUXIR_NOINLINE scoreWithoutFlatNorms(int32_t doc, int32_t tf) {
       if (simScorer->isFeature()) return simScorer->feature().score(tf, boost);
-      return boost * simScorer->bm25().score((float) tf, lookupNorm(doc));
+      return roundedClauseScore(boost * simScorer->bm25().score((float) tf, lookupNorm(doc)));
     }
 
     float score() override {
@@ -619,7 +633,8 @@ public:
     // inline) does not test the scorer kind.
     LUXIR_INLINE float scoreDoc(int32_t doc, int32_t tf) {
       if (flatNormsBase != nullptr) {
-        return boost * simScorer->bm25().score((float) tf, flatNormsBase[doc]);
+        return roundedClauseScore(
+            boost * simScorer->bm25().score((float) tf, flatNormsBase[doc]));
       }
       return scoreWithoutFlatNorms(doc, tf);
     }
@@ -954,7 +969,7 @@ public:
 
     float scoreFreqWithNorm(int32_t freq, int64_t encodedNorm) const {
       assert(simScorer != nullptr);
-      return simScorer->score(freq, encodedNorm, boost);
+      return roundedClauseScore(simScorer->score(freq, encodedNorm, boost));
     }
 
     void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
