@@ -62,10 +62,11 @@ public:
     // [min, max] interval (RangeFieldType); the column holds two encoded
     // int64 values per document, min then max.
     INTERVAL,
-    LAST_TYPE = INTERVAL
+    SPARSE_VECTOR, // f16-in-freq postings
+    LAST_TYPE = SPARSE_VECTOR
   };
 
-  enum class Storage { NONE, TERMS, TEXT, BIN, INT64, VECTOR };
+  enum class Storage { NONE, TERMS, TEXT, BIN, INT64, VECTOR, SPARSE };
 
   static constexpr Storage storage(Type type) {
     switch (type) {
@@ -73,6 +74,7 @@ public:
       case STRING: case ID: case IP: return Storage::TERMS;
       case TEXT: return Storage::TEXT;
       case BIN: return Storage::BIN;
+      case SPARSE_VECTOR: return Storage::SPARSE;
       case INT: case FLOAT: case DOUBLE: case DATE: case GEO_POINT: case BOOLEAN: case DECIMAL: case INTERVAL: return Storage::INT64;
       case VECTOR: return Storage::VECTOR;
     }
@@ -603,6 +605,14 @@ public:
   IntWindow coerceIngestBound(const api::Val& val, LiteralUse use, std::string_view fieldName,
       const CoerceContext& context) const;
 
+};
+
+// Learned sparse vector field (SPLADE, BGE-M3, BM42). Each term's weight is
+// stored as an f16 bit pattern in the postings freq slot (INDEX_DOCS_FREQS).
+class SparseVectorFieldType : public FieldType {
+public:
+  SparseVectorFieldType(std::string_view name, int flags = INDEX_DOCS_FREQS)
+    : FieldType(name, FieldType::SPARSE_VECTOR, flags) {}
 };
 
 // Unique id field
