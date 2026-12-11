@@ -151,7 +151,7 @@ whole machine. Designed from the start for parallelism on modern hardware.
   can be customized and combined with explicit field definitions, which take
   precedence.
 - Field types: analyzed text, string, int, float, double, date (ISO-8601 in,
-  epoch-millis storage), id, vector, geo point.
+  epoch-millis storage), id, vector, sparse vector, geo point.
 - Explicit schema API over HTTP/JSON and gRPC. `GET` returns the authored
   schema, and the output is itself a valid write body; `POST` sets the named
   definitions (`mode=set`) or replaces the whole schema (`mode=replace_all`;
@@ -259,7 +259,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Request `min_score` (Elasticsearch-style): documents scoring below it are
   dropped from the returned list, the exact count, and facet and metric
   domains alike.
-- `knn` vector search, `geo_box`, `geo_distance`, and `geo_polygon`.
+- `knn` dense vector search, `sparse` dot-product search, `geo_box`,
+  `geo_distance`, and `geo_polygon`.
 - `multi_match`: search one text across weighted fields. `combined`
   (default) scores TEXT fields sharing an analyzer and long-term policy as
   one field with BM25F; weights scale term frequency and length at every
@@ -282,8 +283,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   and comparisons (`year_i:>=1960`), exact values
   (`category_s:=(classic, fiction)`), field groups (`title_t:(a OR b)`),
   per-clause boosts, and function forms for most structured query types
-  (`fuzzy(smith, field=name_s, max_edits=2)`; vector and geo queries stay
-  structured). Special characters act only
+  (`fuzzy(smith, field=name_s, max_edits=2)`; vector, sparse, and geo queries
+  stay structured). Special characters act only
   where they mean something, so most values need no escaping. Strict grammar
   with byte-offset errors; `$vars` substitute values without re-parsing them,
   so user input cannot inject operators.
@@ -375,6 +376,12 @@ Anywhere a query goes, it can be a structured object or an expression string.
   semantics: below-threshold neighbors leave results, counts, and facets.
 - Deterministic: parallel vector search returns bit-identical results to a
   serial run.
+- Sparse vector fields (`sparse_vector`) for learned sparse representations
+  (SPLADE, BGE-M3, BM42): positive weights are quantized to IEEE 754 f16 and
+  stored in postings frequency slots, accepting string-keyed maps or
+  integer-indexed parallel arrays in separate term namespaces. `sparse`
+  queries score matching terms by dot product with exact f16 block-max WAND
+  pruning. See [Sparse vector](guide/query-reference.md#sparse-vector).
 
 ## Geo
 

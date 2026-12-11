@@ -841,6 +841,110 @@ A bare JSON string is sugar for `expr.q`. Variables are substituted as values,
 not parsed as query syntax. See [Query language](query-language.md) for the full
 grammar and the function-call subset.
 
+## Sparse vector
+
+The `sparse` arm ([`SparseQuery`](../reference/protobuf.md#message-luxir.sparsequery))
+computes a dot product over a `sparse_vector` field, for learned sparse
+representations such as SPLADE, BGE-M3, and BM42.
+
+### Schema declaration
+
+Declare a `sparse_vector` field explicitly (there is no built-in suffix
+template):
+
+```http
+POST /collections/main/_schema
+
+{"fields": {"splade": "sparse_vector"}}
+```
+
+The object form `{"type": "sparse_vector"}` is equivalent. `sparse_vector`
+defaults to `index: "match"` (postings with document IDs and frequency slots),
+`column: false`, and `stored: false`. It rejects `column: true`, `index: "none"`,
+`index: "range"`, and `long_terms`.
+
+### Indexing format
+
+In HTTP JSON and Protobuf (`Val.map`), each document supplies a map in either
+of two formats:
+
+- **String-keyed map:** non-empty token strings mapped to numeric weights
+  (`int`, `float`, or `double`).
+- **Integer-indexed parallel arrays:** an object with exactly two keys,
+  `indices` (array of non-negative 32-bit integers in `[0, 2147483647]`) and
+  `values` (array of `float`, `double`, or `int` weights of equal length).
+
+```json
+{"id": "1", "splade": {"apple": 1.42, "orchard": 0.85}}
+{"id": "2", "splade": {"indices": [104, 2050], "values": [1.42, 0.85]}}
+```
+
+String keys and integer indices live in separate internal term namespaces, so
+both formats can coexist in the same field without colliding. Parallel-array
+mode is selected only when the map has the two array-valued keys `indices` and
+`values`; a string-keyed map containing scalar keys literally named `"indices"`
+or `"values"` is still indexed as string keys.
+
+Weight and quantization rules at index time:
+
+- Weights must be finite numbers `>= 0`. Negative weights, `NaN`, and infinity
+  fail the document.
+- Zero weights (`0` or `0.0`) are silently skipped. Empty maps (`{}`), empty
+  parallel arrays, and `null` values are accepted and index no terms.
+- Empty string keys, mismatched `indices`/`values` lengths, out-of-range
+  indices, and duplicate terms or indices within the same document fail the
+  document.
+- Positive document weights are quantized to IEEE 754 half-precision (`f16`,
+  round to nearest, ties to even) and stored in the postings frequency slot.
+  Tiny positive weights that would round to f16 zero clamp to the smallest
+  positive subnormal (`0x0001`, `2^-24`); weights above `65504` clamp to
+  `65504` (`0x7BFF`).
+
+### Query syntax and scoring
+
+Query with either `vector` (string-keyed map) or `indices` and `values`
+(parallel arrays):
+
+```json
+{
+  "sparse": {
+    "field": "splade",
+    "vector": {"apple": 1.5, "orchard": 0.5}
+  }
+}
+```
+
+```json
+{
+  "sparse": {
+    "field": "splade",
+    "indices": [104, 2050],
+    "values": [1.5, 0.5]
+  }
+}
+```
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `field` | string | required | Target `sparse_vector` field. Querying any other field type is an error. |
+| `vector` | `map<string, float>` | unset | String-keyed query weights. Mutually exclusive with `indices`/`values`. |
+| `indices` | `int32[]` | unset | Non-negative, unique integer term indices. Must match `values` length. |
+| `values` | `float[]` | unset | Query weights corresponding to `indices`. |
+
+Provide either `vector` or `indices`/`values`, not both and not neither. Query
+weights must be finite and `>= 0`; zero weights are skipped (a query with only
+zero weights matches no documents), and negative, `NaN`, or infinite weights
+are rejected. Empty string keys and duplicate or negative indices are rejected.
+String-keyed queries match only string-keyed postings, and integer-indexed
+queries match only integer-indexed postings.
+
+Each matching document is scored by the dot product over shared terms:
+`sum(query_weight * decode_f16(doc_weight))`, using full `float32` query
+weights against the `f16`-decoded document weights. Because positive `f16` bit
+patterns preserve numeric order, block-max frequency bounds provide exact upper
+bounds for WAND and MaxScore pruning. `sparse` composes like any other query
+node under `boolean`, `filter`, `boost`, `rescore`, and `fusion`.
+
 ## Vector and geo
 
 Vector and geographic queries use the same `Query` node and are documented
@@ -857,9 +961,9 @@ in their own guides:
 
 ## Limits
 
-- `knn`, `geo_box`, `geo_distance`, and `geo_polygon` are structured-only:
-  expression functions cannot currently represent vector or coordinate-list
-  arguments, so use the objects shown in the vector and geo guides.
+- `knn`, `sparse`, `geo_box`, `geo_distance`, and `geo_polygon` are structured-only:
+  expression functions cannot currently represent vector, sparse-map, or
+  coordinate-list arguments, so use the structured query objects.
 - New structured arms are not automatically callable from the query language
   until their expression behavior is declared.
 - `except_ops` routing is not accepted on Fusion filters or Fusion source
