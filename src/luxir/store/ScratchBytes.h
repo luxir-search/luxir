@@ -29,7 +29,9 @@ public:
       : FileIOException(transient(error) ? ErrorKind::UNAVAILABLE : ErrorKind::INTERNAL,
                         "merge_scratch_read", "scratch read in " + dir.string() + ": "
                         + (error ? std::string(strerror(error)) + " (errno " + std::to_string(error) + ")"
-                                 : "premature EOF")), error(error) {}
+                                 : "premature EOF")), error(error) {
+    redact = true;  // names the scratch directory: clients get the kind and code
+  }
 };
 
 // A task owns the descriptor from the first spill through its last offset read.
@@ -45,7 +47,11 @@ class ScratchBytes {
 
   [[noreturn]] void fail(const char* operation, int error) const {
     auto message = "scratch " + std::string(operation) + " in " + dir.string() + ": " + strerror(error);
-    if (error == ENOSPC) throw ResourceExhaustedError(message, "merge_scratch_full");
+    if (error == ENOSPC) {
+      ResourceExhaustedError full(message, "merge_scratch_full");
+      full.redact = true;  // names the scratch directory: clients get the kind and code
+      throw full;
+    }
     throw FileIOException(message);
   }
   void open() {
