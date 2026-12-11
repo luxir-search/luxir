@@ -40,6 +40,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/ReaderErrors.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ShortReadScope.h"
 #include "luxir/reader/ColumnShape.h"
@@ -1245,10 +1246,12 @@ public:
             input.cosine = metric == (int32_t)api::VectorMetric::COSINE;
             input.sparse = vr.strColReader().docsReader().bitset() != nullptr; input.multi = vr.multiValued();
             if (auto* vaux = vauxPerSeg[i]) {
-              if (vaux->getDims() != dims) throw std::runtime_error(std::format(
+              // The column already matched the query's dims, so these name a
+              // segment whose vector index disagrees with its own column or field.
+              if (vaux->getDims() != dims) throw SegmentCorruptError(std::format(
                   "KnnQuery: query vector dims {} do not match segment index dims {} for field '{}'",
                   dims, vaux->getDims(), query.getField()));
-              if (vaux->getMetric() != metric) throw std::runtime_error(std::format(
+              if (vaux->getMetric() != metric) throw SegmentCorruptError(std::format(
                   "KnnQuery: segment index metric {} does not match field metric {} for field '{}'",
                   vaux->getMetric(), metric, query.getField()));
               input.codec = vaux->isRaBitQ() ? KnnPlanner::Codec::RABITQ : KnnPlanner::Codec::PQ;
