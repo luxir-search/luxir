@@ -12,8 +12,18 @@
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/ToParentQuery.h"
+#include "luxir/query/SparseQuery.h"
 
 namespace luxir {
+
+void SparseTermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  reads.term(planning, field, term, TERM_STATS | TERM_DOCS);
+}
+
+void SparseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  for (auto term : terms) reads.term(planning, field, term, TERM_STATS | TERM_DOCS);
+}
+
 
 void TermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float) const {
   reads.term(planning, field, term, TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));

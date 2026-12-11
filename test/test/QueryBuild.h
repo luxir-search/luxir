@@ -394,4 +394,35 @@ inline OpCursor& sortVar(OpCursor& cur, std::string_view expr,
   return cur;
 }
 
+// SparseQuery from a string-keyed map: {term -> weight}.
+inline api::Query sparse(std::pmr::memory_resource& mr, std::string_view field,
+                         std::initializer_list<std::pair<std::string_view, float>> entries) {
+  api::Query q;
+  auto& sq = q.kind.emplace<api::SparseQuery>();
+  sq.field = build::arenaStr(mr, field);
+  using Pair = std::pair<std::string_view, float>;
+  Pair* a = (Pair*)mr.allocate(sizeof(Pair) * entries.size(), alignof(Pair));
+  std::size_t i = 0;
+  for (const auto& [term, weight] : entries) {
+    a[i++] = {build::arenaStr(mr, term), weight};
+  }
+  sq.vector = api::map_view<std::string_view, float>(
+      std::span<const Pair>(a, entries.size()));
+  return q;
+}
+
+// SparseQuery from parallel int indices + float values arrays.
+inline api::Query sparseArrays(std::pmr::memory_resource& mr, std::string_view field,
+                               std::span<const int32_t> indices,
+                               std::span<const float> values) {
+  api::Query q;
+  auto& sq = q.kind.emplace<api::SparseQuery>();
+  sq.field = build::arenaStr(mr, field);
+  int32_t* ia = build::allocArray(sq.indices, indices.size(), mr);
+  std::copy(indices.begin(), indices.end(), ia);
+  float* va = build::allocArray(sq.values, values.size(), mr);
+  std::copy(values.begin(), values.end(), va);
+  return q;
+}
+
 }  // namespace luxir::test::qb

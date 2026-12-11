@@ -75,7 +75,7 @@ void VectorFieldType::signatureProps(SignatureProps& out) const {
 
 std::string_view FieldType::typeName(Type type) {
   static constexpr std::string_view names[] = {
-    "none", "string", "text", "bin", "int", "float", "double", "id", "vector", "date", "geo_point", "boolean", "decimal", "ip", "nested", "interval"
+    "none", "string", "text", "bin", "int", "float", "double", "id", "vector", "date", "geo_point", "boolean", "decimal", "ip", "nested", "interval", "sparse_vector"
   };
   return (unsigned)type < std::size(names) ? names[(unsigned)type] : "unknown";
 }
@@ -117,7 +117,7 @@ const char* FieldType::typeParametersError(Type type, uint32_t parameters) noexc
           : typeParametersError(element, parameters >> RangeFieldType::ELEMENT_PARAMETERS_SHIFT);
     }
     case NONE: case STRING: case TEXT: case BIN: case INT: case FLOAT:
-    case DOUBLE: case ID: case VECTOR: case GEO_POINT: case BOOLEAN: case IP:
+    case DOUBLE: case ID: case VECTOR: case GEO_POINT: case BOOLEAN: case IP: case SPARSE_VECTOR:
       return parameters == 0 ? nullptr : "unexpected parameters for persisted field type";
   }
   return "unknown persisted field type";

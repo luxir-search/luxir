@@ -247,7 +247,9 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
   if (header.segFlags & ~FieldSegmentFlags::ALL) errors.invalid("unknown segment flags");
   if ((header.segFlags & FieldSegmentFlags::MAY_HAVE_FITTED) && !lexical) errors.invalid("fitted flag on nonlexical field");
   if (flags & FieldType::INDEX_DOCS) {
-    if (!lexical && (!FieldType::isNumericColumn(type) || level != FieldType::INDEX_DOCS)) {
+    if (type == FieldType::SPARSE_VECTOR) {
+      if (level != FieldType::INDEX_DOCS_FREQS) errors.invalid("sparse vector requires frequency postings");
+    } else if (!lexical && (!FieldType::isNumericColumn(type) || level != FieldType::INDEX_DOCS)) {
       errors.invalid("postings level for field type");
     }
     const auto& [terms, df, ttf] = header.indexedTotals;

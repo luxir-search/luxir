@@ -18,6 +18,7 @@
 #include "luxir/index/handler/IntColHandler.h"
 #include "luxir/index/handler/StrHandler.h"
 #include "luxir/index/handler/FullTextHandler.h"
+#include "luxir/index/handler/SparseVectorHandler.h"
 
 namespace luxir {
 
@@ -172,6 +173,8 @@ Inverter::IndexHandler* Inverter::createPhysicalHandler(
   if (fieldType->type() == FieldType::ID) {
     fieldHandler = pool.make_unique<handler::IdHandler>(*this, name, fieldType, space);
     idHandler_ = fieldHandler.get();
+  } else if (fieldType->type() == FieldType::SPARSE_VECTOR) {
+    fieldHandler = pool.make_unique<handler::SparseVectorHandler>(*this, name, fieldType, space);
   } else if (fieldType->type() == FieldType::NESTED) {
     if (!nested) nested = std::make_unique<NestedState>(*this);
     fieldHandler = pool.make_unique<handler::NestedHandler>(*this, name, fieldType, space,
