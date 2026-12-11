@@ -1329,7 +1329,7 @@ private:
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0) {
       return MergeCostModel::ORD_COL_STREAMS;
     }
-    if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
+    if ((storage == FieldType::Storage::TEXT || type == FieldType::SPARSE_VECTOR) && (allFlags & FieldType::INDEX_DOCS) != 0) {
       return MergeCostModel::TEXT_STREAMS;
     }
     if ((storage == FieldType::Storage::TERMS || storage == FieldType::Storage::VECTOR)
@@ -2538,7 +2538,7 @@ private:
       OrdColWriter ordsWriter(pool, postingsWriter, space.ordinal, allFlags, ordCollector.value());
       auto column = ordsWriter.finish(outputFieldInfo.header.indexedTotals.numTerms);
       outputFieldInfo.setColumn(column);
-    } else if (isIndexedTerms) {
+    } else if (isIndexedTerms || type == FieldType::SPARSE_VECTOR) {
       outputFieldInfo.setPresence(mergeDocsWithField(compactFields, space.ordinal, pool));
     } else if (isText) {
       outputFieldInfo.setPresence(preparedNorms.presence);

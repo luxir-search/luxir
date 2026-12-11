@@ -1194,6 +1194,8 @@ struct from<JSON, luxir::api::Query> {
             arm(std::in_place_type<api::MultiMatchQuery>);
           } else if (key == "dis_max") {
             arm(std::in_place_type<api::DisMaxQuery>);
+          } else if (key == "sparse") {
+            arm(std::in_place_type<api::SparseQuery>);
           } else if (key == "plugin") {
             arm(std::in_place_type<api::PluginQuery>);
           } else if (api::isPluginQueryArm(key)) {

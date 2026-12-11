@@ -204,6 +204,7 @@ defaults and constraints are described in the comments and guides.
 - [`SimpleQuery`](#message-luxir.simplequery)
 - [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats)
 - [`SortSpec`](#message-luxir.sortspec)
+- [`SparseQuery`](#message-luxir.sparsequery)
 - [`StatsRequest`](#message-luxir.statsrequest)
 - [`StatsResponse`](#message-luxir.statsresponse)
 - [`StatsTotals`](#message-luxir.statstotals)
@@ -1942,6 +1943,7 @@ An unset kind selects all documents, same as \`all\`.
 | <a id="field-luxir.query.dis_max"></a>[`dis_max`](#field-luxir.query.dis_max) | 25 | [`DisMaxQuery`](#message-luxir.dismaxquery) | oneof [`kind`](#oneof-luxir.query.kind) | best query score plus tie times the other scores |
 | <a id="field-luxir.query.plugin"></a>[`plugin`](#field-luxir.query.plugin) | 26 | [`PluginQuery`](#message-luxir.pluginquery) | oneof [`kind`](#oneof-luxir.query.kind) | a query type registered by a compiled-in plugin |
 | <a id="field-luxir.query.to_parent"></a>[`to_parent`](#field-luxir.query.to_parent) | 27 | [`ToParentQuery`](#message-luxir.toparentquery) | oneof [`kind`](#oneof-luxir.query.kind) | reduces child matches onto their owners |
+| <a id="field-luxir.query.sparse"></a>[`sparse`](#field-luxir.query.sparse) | 29 | [`SparseQuery`](#message-luxir.sparsequery) | oneof [`kind`](#oneof-luxir.query.kind) | sparse dot-product query over f16 postings |
 
 <a id="message-luxir.querybucket"></a>
 
@@ -2577,6 +2579,21 @@ Shared stores only: how recently this node confirmed the selected snapshot.
 | <a id="field-luxir.sortspec.vars"></a>[`vars`](#field-luxir.sortspec.vars) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
 | <a id="field-luxir.sortspec.dir"></a>[`dir`](#field-luxir.sortspec.dir) | 10 | [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir) | singular |  |
 
+<a id="message-luxir.sparsequery"></a>
+
+### luxir.SparseQuery
+
+Sparse dot-product query over a sparse\_vector field. Each term's weight is f16-encoded in the postings freq slot; the scorer computes sum(q\_w \* decode\_f16(doc\_freq)). Accepts either a string-keyed map ({"field": "splade", "vector": {"apple": 1.42}}) or integer-indexed parallel arrays ({"field": "splade", "indices": \[104\], "values": \[1.42\]}).
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.sparsequery.field"></a>[`field`](#field-luxir.sparsequery.field) | 1 | `string` | singular |  |
+| <a id="field-luxir.sparsequery.vector"></a>[`vector`](#field-luxir.sparsequery.vector) | 2 | map&lt;`string`, `float`&gt; | map |  |
+| <a id="field-luxir.sparsequery.indices"></a>[`indices`](#field-luxir.sparsequery.indices) | 3 | `int32` | repeated |  |
+| <a id="field-luxir.sparsequery.values"></a>[`values`](#field-luxir.sparsequery.values) | 4 | `float` | repeated |  |
+
 <a id="message-luxir.statsrequest"></a>
 
 ### luxir.StatsRequest
@@ -3112,6 +3129,7 @@ DATE only: unit of numeric ingest and stored epoch values. ISO-8601 text is conv
 | <a id="value-luxir.fielddef.fieldclass.long_range"></a>[`LONG_RANGE`](#value-luxir.fielddef.fieldclass.long_range) | 18 | Single-valued intervals written as {"gte"\|"gt": a, "lte"\|"lt": b}; either side may be omitted for an open end. Ingest rejects fractional long endpoints, out-of-domain endpoints, NaN, and empty intervals. Partial dates name their whole granule, in UTC without an explicit offset. index=range adds a query index; index=none is the default. match and explicit multi\_match selectors are supported; wildcard field selectors do not select range fields. Multi-valued ranges are unsupported.<br><br>int64 endpoints |
 | <a id="value-luxir.fielddef.fieldclass.double_range"></a>[`DOUBLE_RANGE`](#value-luxir.fielddef.fieldclass.double_range) | 19 | double endpoints |
 | <a id="value-luxir.fielddef.fieldclass.date_range"></a>[`DATE_RANGE`](#value-luxir.fielddef.fieldclass.date_range) | 20 | DATE endpoints (epoch millis, ISO-8601 or date math) |
+| <a id="value-luxir.fielddef.fieldclass.sparse_vector"></a>[`SPARSE_VECTOR`](#value-luxir.fielddef.fieldclass.sparse_vector) | 10 | learned sparse weights (SPLADE, BGE-M3) |
 
 <a id="enum-luxir.fielddef.indexmode"></a>
 

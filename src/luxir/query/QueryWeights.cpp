@@ -30,6 +30,7 @@
 #include "luxir/query/RangeFieldQuery.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TermInSetQuery.h"
+#include "luxir/query/SparseQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/TermRangeQuery.h"
 
@@ -461,5 +462,23 @@ void TermInSetQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) con
 // ALL and NONE have a complete, empty term picture.
 void AllQuery::visitImpl(QueryVisitor&, Context&, float) const {}
 void MatchNoDocsQuery::visitImpl(QueryVisitor&, Context&, float) const {}
+
+Query::Weight* SparseTermQuery::createWeight(Context& context, int32_t flags,
+                                             float multiplier) {
+  return context.pool.make<SparseTermQuery::Weight>(context, *this, flags, multiplier);
+}
+
+Query::Scorer* SparseTermQuery::Weight::createScorerImpl(
+    MemPool& targetPool, IndexReader::Segment& segment) {
+  if (cachedTermInfo == nullptr) return nullptr;
+  DocsFreqEnum* docsEnum = cachedTermInfo->useDocsEnum<DocsEnumTier::FREQS>(
+      targetPool, segment);
+  if (docsEnum == nullptr) return nullptr;
+
+  if ((inputFlags & NEED_SCORES) == 0) {
+    return targetPool.make<SparseTermQuery::Scorer>(*docsEnum, 0.0f);
+  }
+  return targetPool.make<SparseTermQuery::Scorer>(targetPool, *docsEnum, boost);
+}
 
 } // namespace luxir

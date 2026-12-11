@@ -83,6 +83,10 @@ enum class QueryKind : uint8_t {
   MIN_SCORE,
   COMBINED_FIELDS,
   DIS_MAX,
+  // Single-term sparse weight scorer: scores via f16-decoded freq * queryWeight.
+  SPARSE_TERM,
+  // Top-level multi-term sparse query (lowers to a scored disjunction).
+  SPARSE,
   // Every query a plugin query type builds (QueryRegistry). Shape questions
   // get the conservative answers, as for TEST.
   PLUGIN,
