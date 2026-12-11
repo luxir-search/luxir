@@ -283,7 +283,8 @@ r.http.add("POST", "/collections/{collection}/_sample",
 });
 ```
 
-- `add`'s last argument, a `HttpRouteExecutor`, says where the handler runs:
+- `add`'s trailing arguments are `mutating`, `admin` and `executor`, in that
+  order. The `executor`, a `HttpRouteExecutor`, says where the handler runs:
   - `ARENA` (the default): a worker of the node's search arena, for work that
     computes, as a search does. It shares the workers with searches, update
     submission and (through the worker pool) indexing and commits, so it can
@@ -306,7 +307,13 @@ r.http.add("POST", "/collections/{collection}/_sample",
   parameters are not applied to that search; they reach the handler as
   `queryParams`, so a route that wants `count_limit` or the like folds it into
   the body itself.
-- A thrown `ApiError` answers with its classification; anything else thrown is 500.
+- `admin = false` (the default) serves the route on the data listener (HTTP
+  9400), `admin = true` on the admin listener (HTTP 9402); the other listener
+  answers it with 404 `wrong_listener`. With `--server.admin.combined` one
+  listener serves both.
+- A thrown `ApiError` answers with its classification; anything else thrown is
+  500 with a log reference in place of its text (`internal error (ref ...)`).
+  An `ApiError` marked `redact` keeps its kind and code but not its text.
 - A path with routes but not for the request's method answers 405 with `Allow`.
   Routes added with `mutating = true` are refused on a read-only node.
 

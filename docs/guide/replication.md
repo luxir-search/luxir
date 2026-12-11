@@ -172,13 +172,14 @@ The outcome is `satisfied`, `timed_out` or `cancelled`, and
 whatever the outcome. To retry a wait that timed out, commit again with
 `wait_for_replicas` and no documents: the new commit includes the earlier one.
 
-Creating a collection or updating a schema takes the same parameters. For a
+Creating a collection or updating a schema, on the admin listener, takes the
+same parameters. For a
 new collection, which no follower serves yet, `all` counts the live followers
 of its tenant that already serve another collection:
 
 ```http
 POST /collections/_create?wait_for_replicas=all
-Host: localhost:9400
+Host: localhost:9402
 
 {"name": "products"}
 ```
