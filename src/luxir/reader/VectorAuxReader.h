@@ -460,7 +460,7 @@ class VectorAuxReader : public AuxReader {
     } catch (const ApiError&) {
       throw;
     } catch (const std::exception& e) {
-      corruptSegment(segment, std::format("overlay '{}': {}", name, e.what()));
+      corruptSegmentFrom(e, segment, std::format("overlay '{}': {}", name, e.what()));
     }
   }
   template <class Step>
