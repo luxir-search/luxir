@@ -11,6 +11,8 @@
 #include <vector>
 #include <oneapi/tbb/info.h>
 
+#include "luxir/index/MergePolicy.h"
+
 namespace CLI { class App; }
 
 namespace luxir {
@@ -223,6 +225,18 @@ struct IndexConfig {
   int64_t parallel_update_chunk_docs = 250;
   int parallel_update_max_chunks = 8;
   int merge_factor = 10;
+  // Node default merge size caps (0 = unlimited), by collection kind; a
+  // collection's merge_policy fields override them.  Read at launch.
+  uint64_t merge_max_bytes = MergeLimits::DEFAULT_MAX_BYTES;
+  int64_t merge_max_docs = MergeLimits::DEFAULT_MAX_DOCS;
+  uint64_t merge_max_bytes_vector = MergeLimits::VECTOR_MAX_BYTES;
+  int64_t merge_max_docs_vector = MergeLimits::VECTOR_MAX_DOCS;
+  uint64_t merge_max_bytes_remote = MergeLimits::REMOTE_MAX_BYTES;
+  int64_t merge_max_docs_remote = MergeLimits::REMOTE_MAX_DOCS;
+  MergeLimitDefaults mergeLimitDefaults() const {
+    return {merge_max_bytes, merge_max_docs, merge_max_bytes_vector, merge_max_docs_vector,
+            merge_max_bytes_remote, merge_max_docs_remote};
+  }
   // Threads a vector index build or a merge may use while searches are
   // running (its own thread included); with no search in the last 250 ms it
   // uses every worker. 0 = auto: half of server.workers, at least 1. -1 =

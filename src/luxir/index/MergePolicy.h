@@ -101,6 +101,18 @@ struct MergeLimits {
   }
 };
 
+// Node-level defaults for the caps above, by collection kind (0 = unlimited).
+// Set from --indexing.merge-max-* at launch; an explicit MergePolicyDef field
+// still wins. The initial values are the MergeLimits constants.
+struct MergeLimitDefaults {
+  uint64_t maxBytes = MergeLimits::DEFAULT_MAX_BYTES;
+  int64_t maxDocs = MergeLimits::DEFAULT_MAX_DOCS;
+  uint64_t vectorMaxBytes = MergeLimits::VECTOR_MAX_BYTES;
+  int64_t vectorMaxDocs = MergeLimits::VECTOR_MAX_DOCS;
+  uint64_t remoteMaxBytes = MergeLimits::REMOTE_MAX_BYTES;
+  int64_t remoteMaxDocs = MergeLimits::REMOTE_MAX_DOCS;
+};
+
 // Ids of the segments to merge into one.
 using MergeSpec = std::vector<uint64_t>;
 

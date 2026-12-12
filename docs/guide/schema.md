@@ -635,6 +635,9 @@ merges build:
 | `max_merged_segment_docs` | 50,000,000; 8,000,000 with a vector field; 10,000,000 on remote storage | Live docs a merge may produce, at most 2147483647. `0` is unlimited |
 | `deletes_pct_allowed` | 20 | Deleted share (percent, 1 to 100) past which a segment that no longer merges is rewritten; `100` never rewrites |
 
+The two size defaults can be changed per node with the
+[`--indexing.merge-max-*` flags](operations.md).
+
 A segment's bytes are its data files without its live docs file, prorated by
 its live docs. A merge takes its sources in segment order and stops before the
 first that would carry it past a cap. A segment over half of either cap is

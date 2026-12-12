@@ -832,6 +832,13 @@ void IndexWriter::setMergeFactor(int32_t factor) {
   _requestMergeCheckLocked();
 }
 
+void IndexWriter::setMergeLimitDefaults(const MergeLimitDefaults& defaults) {
+  const std::lock_guard<std::mutex> lock(indexMutex);
+  mergeLimitDefaults = defaults;
+  activeMergePolicy.policy.reset();  // rebuilt with the new limits
+  ++policyInputsGeneration;
+}
+
 MergePolicy& IndexWriter::_mergePolicyLocked() {
   auto snapshot = lastSnapshot.load();
   std::shared_ptr<const Schema> schema = snapshot ? snapshot->schema : nullptr;
@@ -842,7 +849,7 @@ MergePolicy& IndexWriter::_mergePolicyLocked() {
   active.schema = schema;
   if (!active.policy || active.spec != spec || active.vectors != vectors || active.nodeMergeFactor != mergeFactor) {
     MergeLimits limits = resolveMergeLimits(spec ? &spec->def : nullptr,
-                                            (dir.capabilities() & Directory::REMOTE) != 0, vectors);
+                                            (dir.capabilities() & Directory::REMOTE) != 0, vectors, mergeLimitDefaults);
     std::unique_ptr<MergePolicy> policy;
     try {
       policy = MergePolicyRegistry::global().make(spec.get(), mergeFactor, limits);

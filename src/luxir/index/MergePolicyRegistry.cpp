@@ -59,14 +59,17 @@ std::unique_ptr<MergePolicy> MergePolicyRegistry::make(const MergePolicySpec* sp
   return make(spec->def.name, spec->def.params, nodeMergeFactor, limits);
 }
 
-MergeLimits resolveMergeLimits(const api::MergePolicyDef* def, bool remote, bool vectors) {
+MergeLimits resolveMergeLimits(const api::MergePolicyDef* def, bool remote, bool vectors,
+                               const MergeLimitDefaults& defaults) {
   MergeLimits limits;
+  limits.maxMergedSegmentBytes = defaults.maxBytes;
+  limits.maxMergedSegmentDocs = defaults.maxDocs;
   if (remote) {
-    limits.maxMergedSegmentBytes = MergeLimits::REMOTE_MAX_BYTES;
-    limits.maxMergedSegmentDocs = MergeLimits::REMOTE_MAX_DOCS;
+    limits.maxMergedSegmentBytes = defaults.remoteMaxBytes;
+    limits.maxMergedSegmentDocs = defaults.remoteMaxDocs;
   } else if (vectors) {
-    limits.maxMergedSegmentBytes = MergeLimits::VECTOR_MAX_BYTES;
-    limits.maxMergedSegmentDocs = MergeLimits::VECTOR_MAX_DOCS;
+    limits.maxMergedSegmentBytes = defaults.vectorMaxBytes;
+    limits.maxMergedSegmentDocs = defaults.vectorMaxDocs;
   }
   if (def) {
     if (def->max_merged_segment_bytes) limits.maxMergedSegmentBytes = *def->max_merged_segment_bytes;
