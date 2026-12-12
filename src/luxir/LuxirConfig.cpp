@@ -389,6 +389,30 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->default_val(index.merge_factor)
       ->check(CLI::PositiveNumber)
       ->check(CLI::Range(2, (std::numeric_limits<int>::max)()));
+  app.add_option("--indexing.merge-max-bytes", index.merge_max_bytes,
+                 "Largest merged segment, bytes, on local disk (0 = unlimited; a collection's merge_policy overrides)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("5GiB");
+  app.add_option("--indexing.merge-max-docs", index.merge_max_docs,
+                 "Largest merged segment, docs, on local disk (0 = unlimited; a collection's merge_policy overrides)")
+      ->default_val(index.merge_max_docs)
+      ->check(CLI::Range((int64_t)0, (int64_t)INT32_MAX));
+  app.add_option("--indexing.merge-max-bytes-vector", index.merge_max_bytes_vector,
+                 "Largest merged segment, bytes, with a vector field (0 = unlimited; a collection's merge_policy overrides)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("32GiB");
+  app.add_option("--indexing.merge-max-docs-vector", index.merge_max_docs_vector,
+                 "Largest merged segment, docs, with a vector field (0 = unlimited; a collection's merge_policy overrides)")
+      ->default_val(index.merge_max_docs_vector)
+      ->check(CLI::Range((int64_t)0, (int64_t)INT32_MAX));
+  app.add_option("--indexing.merge-max-bytes-remote", index.merge_max_bytes_remote,
+                 "Largest merged segment, bytes, on a remote (S3) directory (0 = unlimited; a collection's merge_policy overrides)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("1GiB");
+  app.add_option("--indexing.merge-max-docs-remote", index.merge_max_docs_remote,
+                 "Largest merged segment, docs, on a remote (S3) directory (0 = unlimited; a collection's merge_policy overrides)")
+      ->default_val(index.merge_max_docs_remote)
+      ->check(CLI::Range((int64_t)0, (int64_t)INT32_MAX));
   app.add_option("--indexing.background-threads", index.background_threads,
                  "Threads a vector index build or a merge may use while searches are running, "
                  "its own included; every worker when no search ran in the last 250 ms "

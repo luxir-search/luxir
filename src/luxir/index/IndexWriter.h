@@ -297,6 +297,7 @@ public:
   // The node's --indexing.merge-factor, the default for the schema's merge
   // policy (MergePolicyContext::nodeMergeFactor). Protected by indexMutex.
   int32_t mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR;
+  MergeLimitDefaults mergeLimitDefaults;  // protected by indexMutex
 
   // Tracks current segments in the index.  Keyed by uint64_t segId.
   // There needs to be higher level protection for transactions like replacing N segments with a new merged segment.
@@ -605,6 +606,10 @@ public:
   // the next merge decision uses it unless the schema's merge_policy sets
   // its own. Tests use it to force or hold off merges.
   void setMergeFactor(int32_t factor);
+  // Sets the node default merge size caps (--indexing.merge-max-*); a schema's
+  // merge_policy fields win. For a writer still being opened: the next merge
+  // decision uses them, but none is requested here.
+  void setMergeLimitDefaults(const MergeLimitDefaults& defaults);
 
   // Per-inverter auto-flush caps, evaluated once at the end of each update batch
   // (ProtoUpdateMessage::handle): an inverter past either cap is flushed to a

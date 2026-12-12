@@ -11,6 +11,7 @@
 #include <format>
 #include <numeric>
 
+#include "luxir/server/LuxirNode.h"
 #include "luxir/index/MergePolicyRegistry.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
@@ -265,4 +266,41 @@ TEST_F(MergeLimitsTest, naturalMergesRespectMaxMergeWorkingSet) {
   EXPECT_EQ((std::vector<int32_t>{2, 2, 2, 2}), liveDocs(helper));
   forceMergeToOne(helper);
   EXPECT_EQ(std::vector<int32_t>{8}, liveDocs(helper));
+}
+
+TEST_F(MergeLimitsTest, nodeDefaultsReplaceConstantsButNotExplicitFields) {
+  MergeLimitDefaults node;
+  node.maxBytes = 7;
+  node.maxDocs = 70;
+  node.vectorMaxBytes = 8;
+  node.vectorMaxDocs = 80;
+  node.remoteMaxBytes = 9;
+  node.remoteMaxDocs = 90;
+  auto generic = resolveMergeLimits(nullptr, false, false, node);
+  EXPECT_EQ(7u, generic.maxMergedSegmentBytes);
+  EXPECT_EQ(70, generic.maxMergedSegmentDocs);
+  auto vectors = resolveMergeLimits(nullptr, false, true, node);
+  EXPECT_EQ(8u, vectors.maxMergedSegmentBytes);
+  EXPECT_EQ(80, vectors.maxMergedSegmentDocs);
+  auto remote = resolveMergeLimits(nullptr, true, true, node);
+  EXPECT_EQ(9u, remote.maxMergedSegmentBytes);
+  EXPECT_EQ(90, remote.maxMergedSegmentDocs);
+  api::MergePolicyDef def;
+  def.max_merged_segment_docs = 5;
+  auto explicitLimits = resolveMergeLimits(&def, true, false, node);
+  EXPECT_EQ(9u, explicitLimits.maxMergedSegmentBytes);
+  EXPECT_EQ(5, explicitLimits.maxMergedSegmentDocs);
+}
+
+// --indexing.merge-max-* reaches the writers a node opens. The default schema
+// declares vector suffixes, so its collections take the vector caps.
+TEST_F(MergeLimitsTest, nodeDefaultsCapAWritersMerges) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.index.merge_factor = 2;
+  config.index.merge_max_docs_vector = 8;
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  addSegments(helper, "a", 8);
+  EXPECT_EQ((std::vector<int32_t>{8, 8}), liveDocs(helper));
 }

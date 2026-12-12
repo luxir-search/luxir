@@ -1259,6 +1259,14 @@ the node unlimited. The resolved values are logged at startup.
   merge. A force merge over the limit still runs, with a warning. The size of
   the segments merges build is set per collection, in the schema's
   `merge_policy` (see [Merge policy](schema.md#merge-policy)).
+- `indexing.merge-max-bytes` and `indexing.merge-max-docs` set this node's
+  default caps on merged segments; the `-vector` forms (for example
+  `indexing.merge-max-bytes-vector`) apply to schemas with a vector field and
+  the `-remote` forms to remote storage, which takes precedence. `0` is
+  unlimited. The defaults are those in [Merge policy](schema.md#merge-policy),
+  and a collection's `merge_policy` fields override them. The default schema
+  declares vector suffixes (`_v`, `_vs`), so its collections take the
+  `-vector` caps.
 
 `--indexing.source-default` (default off) keeps every document as submitted
 (the `_source_` stored resource) in each new collection whose schema does not
