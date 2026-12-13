@@ -4165,3 +4165,86 @@ TEST_F(AggregateExprTest, singleValueSegmentsBindReducersToTheColumn) {
   EXPECT_EQ(sortAndRescore("max(a_ds)", "avg(a_ds) * 2 + 1", false),
             sortAndRescore("max(a_ds)", "avg(a_ds) * 2 + 1", true));
 }
+
+// A range facet folds the reducers a stats aggregation sends for a
+// multi-valued numeric field (min(min(f)), sum(sum(f)), sum(count(f)), ...)
+// into its count pass: keyed batches in the segments where f holds one value
+// per document, per document where a document holds several, and the result
+// of the bucket-domain feed either way, serial or parallel. A floating sum,
+// whose segment merges round by schedule, keeps the bucket-domain feed.
+TEST_F(AggregateExprTest, countPassFoldsReducersOverSingleValueSegments) {
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  int next = 0;
+  auto addSegment = [&](int docs, bool twoValues) {
+    std::vector<Doc> batch;
+    for (int i = 0; i < docs; i++, next++) {
+      Doc doc = flatdoc("id", std::to_string(next), "b_i", (int64_t)(next % 6));
+      if (next % 7 != 3) {  // some documents lack the fields
+        int64_t n = (next % 2 ? -1 : 1) * (int64_t)next * 1000003;
+        double x = 0.25 * (next % 17) - 2;  // sums are exact in any order
+        bool two = twoValues && i == docs / 2;
+        doc.push_back({"n_is", two ? vec_i(n, n + 7) : vec_i(n)});
+        doc.push_back({"a_ds", two ? std::vector<double>{x, x + 0.5} : std::vector<double>{x}});
+      }
+      batch.push_back(doc);
+    }
+    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  };
+  addSegment(300, false);
+  addSegment(200, false);
+  ASSERT_TRUE(helper.deleteByIds({"2", "45", "280"}, UpdateMessage::COMMIT).success);
+
+  auto guard = facetAggregateOverrides();
+  auto stats = [](std::string_view f) {
+    std::string s(f);
+    return "{\"lo\":\"min(min(" + s + "))\",\"hi\":\"max(max(" + s + "))\",\"total\":\"sum(sum(" + s
+        + "))\",\"n\":\"sum(count(" + s + "))\",\"mean\":\"sum(sum(" + s + ")) / sum(count(" + s + "))\"}";
+  };
+  struct Run {
+    SketchResults values;
+    size_t tables;
+    size_t batches;
+  };
+  auto run = [&](const std::string& json, FacetSubOpInlineMode mode, int parallel) {
+    SearchOverridesGuard modeGuard(forcedFacetSubOpInline, inlineFacetEntryStatsForTests);
+    forcedFacetSubOpInline = mode;
+    InlineFacetEntryStats entryStats;
+    inlineFacetEntryStatsForTests = &entryStats;
+    AggregateExecutionStats executionStats;
+    auto values = runSharedSketchRequest(helper, json, executionStats, parallel).values;
+    return Run{std::move(values), entryStats.denseTables.load() + entryStats.sparseTables.load(),
+               entryStats.keyedBatches.load()};
+  };
+  const std::vector<std::string> facets{
+      R"("range_facet":{"field":"b_i","start":0,"end":6,"gap":2)",
+      R"("range_facet":{"field":"b_i","bounds":"data","gap":1)",
+      R"("field_facet":{"field":"b_i","limit":-1)"};
+  auto check = [&](bool keyed) {
+    for (const auto& facet : facets) {
+      for (auto field : {"n_is", "a_ds"}) {
+        std::string json = "{\"ops\":{\"f\":{" + facet + ",\"ops\":" + stats(field) + "}}}}";
+        SCOPED_TRACE(json);
+        Run domains = run(json, FacetSubOpInlineMode::SORT_KEY_ONLY, 1);
+        Run fused = run(json, FacetSubOpInlineMode::AUTO, 1);
+        EXPECT_FALSE(fused.values.empty());
+        EXPECT_EQ(domains.values, fused.values);
+        EXPECT_EQ(domains.values, run(json, FacetSubOpInlineMode::AUTO, -1).values);
+        EXPECT_EQ(0u, domains.tables);
+        EXPECT_GT(fused.tables, 0u);
+        EXPECT_EQ(keyed, fused.batches > 0);
+      }
+    }
+  };
+  check(true);
+  // One document with two values: that segment folds per document.
+  addSegment(100, true);
+  check(true);
+  // Every segment with such a document: no keyed batch is left.
+  helper.clear();
+  next = 0;
+  addSegment(120, true);
+  addSegment(80, true);
+  check(false);
+}
