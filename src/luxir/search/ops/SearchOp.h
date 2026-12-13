@@ -429,6 +429,12 @@ public:
   // low-cardinality facet can fold it into its single ord pass.
   virtual bool inlinesAsColumnBatch() const { return false; }
 
+  // Whether this op's inline calculator takes keyed batches in the segments
+  // whose columns hold one value per document, and folds per document in the
+  // others, with a result that does not depend on the order segments merge
+  // in: a count pass may fold the op without knowing what the segments hold.
+  virtual bool inlinesAsSegmentColumnBatch() const { return false; }
+
   // Packed state size belongs to the resolved plan, so scheduling can budget
   // inline buckets without constructing their runtime calculators.
   virtual uint32_t inlineEntryBytes() const { return 0; }

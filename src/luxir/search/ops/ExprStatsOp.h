@@ -183,6 +183,20 @@ public:
 
   enum class ColumnRead : uint8_t { NONE, VALUES, COUNT };
 
+  static bool numericColumn(const ValueNode& column) {
+    if (column.kind != ValueNodeKind::COLUMN || column.type == ValueType::COLUMN_ONLY
+        || column.source != nullptr) {
+      return false;
+    }
+    switch (column.columnType) {
+      case FieldType::INT: case FieldType::FLOAT: case FieldType::DOUBLE:
+      case FieldType::DATE: case FieldType::BOOLEAN: case FieldType::DECIMAL:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   // How a producer reads a bare numeric column of the request's row space:
   // its raw values (a bare column input), or, for a value count
   // (countsColumnValues: value_count, and sum(count(column)) as the parser
@@ -190,19 +204,6 @@ public:
   // the column node.
   static ColumnRead columnRead(const AggregateProducer& producer, uint32_t& node) {
     const ValueProgram& input = *producer.input;
-    auto numericColumn = [](const ValueNode& column) {
-      if (column.kind != ValueNodeKind::COLUMN || column.type == ValueType::COLUMN_ONLY
-          || column.source != nullptr) {
-        return false;
-      }
-      switch (column.columnType) {
-        case FieldType::INT: case FieldType::FLOAT: case FieldType::DOUBLE:
-        case FieldType::DATE: case FieldType::BOOLEAN: case FieldType::DECIMAL:
-          return true;
-        default:
-          return false;
-      }
-    };
     if (!numericColumn(input.root())) return ColumnRead::NONE;
     node = input.rootNode;
     return producer.countsColumnValues() ? ColumnRead::COUNT : ColumnRead::VALUES;
@@ -226,6 +227,30 @@ public:
       uint32_t node;
       return columnRead(producer, node) != ColumnRead::NONE;
     });
+  }
+
+  // A one-argument sum, min or max over a multi-valued numeric column of the
+  // request's row space, into a raw-capable state: in a segment where the
+  // column holds one value per document, the producer binds to the raw
+  // column (bindAggregateInput). Sets node to the column node.
+  static bool singleValueReducerRead(const AggregateProducer& producer, uint32_t& node) {
+    const AggregateStateOps& state = producer.resolved.state;
+    if (state.countsValues || state.accumulateRawPoint == nullptr
+        || state.accumulateRawBatch == nullptr) {
+      return false;
+    }
+    const ValueProgram& input = *producer.input;
+    const ValueNode& root = input.root();
+    if (root.kind != ValueNodeKind::FUNCTION || root.childCount != 1 || valueArray(root.type)) {
+      return false;
+    }
+    bool sum = root.opcode == ValueOpcode::NONE && root.function != nullptr
+        && root.function->name == "sum";
+    if (!sum && root.opcode != ValueOpcode::MIN && root.opcode != ValueOpcode::MAX) return false;
+    const ValueNode& column = input.nodes[root.children[0]];
+    if (!numericColumn(column) || !valueArray(column.type)) return false;
+    node = root.children[0];
+    return true;
   }
 
   bool readsColumnOf(const ExprStatsOp& other) const {
@@ -279,6 +304,7 @@ public:
   // any order: extremes, cardinality, and integer (or decimal)
   // sums and averages. A floating sum rounds by the order of its merges.
   static bool mergesExactly(const AggregateProducer& producer) {
+    if (producer.countsColumnValues()) return true;
     if (producer.function == nullptr) return false;
     std::string_view name = producer.function->name;
     if (name == "min" || name == "max" || name == "cardinality") return true;
@@ -1599,6 +1625,32 @@ public:
           || producer.resolved.state.accumulateKeyedRawBatch == nullptr
           || producer.resolved.state.accumulateRawPoint == nullptr) return false;
       return producer.countsColumnValues() || sharedRead(producer) != ColumnRead::NONE;
+    });
+  }
+
+  // Every producer reads a numeric column that may hold one value per
+  // document in a segment though the field is multi-valued: a reducer over
+  // it (singleValueReducerRead), its value count, or a single-valued column.
+  // The inline calculator takes keyed batches in the segments where that
+  // holds and folds per document in the others (InlineCalc::startSeg), so a
+  // count pass may fold the op whatever the segments hold. Only states that
+  // merge exactly qualify: the count pass merges segments in schedule order,
+  // while a result-stage binding folds them in segment order.
+  bool inlinesAsSegmentColumnBatch() const override {
+    return !producerLeader && members.empty() && !aggregate.hasIndirectStates
+        && std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {
+      const AggregateStateOps& state = producer.resolved.state;
+      if (!state.inlineCapable || state.accumulateKeyedRawBatch == nullptr
+          || state.accumulateRawPoint == nullptr || !mergesExactly(producer)) {
+        return false;
+      }
+      uint32_t node = 0;
+      switch (columnRead(producer, node)) {
+        case ColumnRead::VALUES: return !producer.input->nodes[node].columnMultiValued;
+        case ColumnRead::COUNT: return false;
+        case ColumnRead::NONE: return singleValueReducerRead(producer, node);
+      }
+      return false;
     });
   }
 

@@ -1190,7 +1190,8 @@ public:
       return;
     }
     auto batched = [](const auto& subOp) {
-      return subOp.second->canInlineInBucket() && subOp.second->inlinesAsColumnBatch();
+      return subOp.second->canInlineInBucket() && (subOp.second->inlinesAsColumnBatch()
+          || subOp.second->inlinesAsSegmentColumnBatch());
     };
     // An inline op that cannot take batches turns the walk per document.
     if (!std::ranges::all_of(inlineSubOps, batched)) return;
@@ -2728,7 +2729,12 @@ public:
     if (countDistinct != nullptr || forcedFacetSubOpInline != FacetSubOpInlineMode::AUTO) return;
     std::vector<std::string_view> moved;
     for (auto& subOp : subOps) {
-      if (!subOp.second->canInlineInBucket() || !subOp.second->inlinesAsColumnBatch()) continue;
+      // A reducer over a multi-valued field (min(min(f)), sum(sum(f)), the
+      // value count of f) joins too: it takes the same batches in the
+      // segments where f holds one value per document, and folds per document
+      // where a document holds several.
+      if (!subOp.second->canInlineInBucket() || !(subOp.second->inlinesAsColumnBatch()
+          || subOp.second->inlinesAsSegmentColumnBatch())) continue;
       inlineSubOps.push_back(subOp);
       moved.push_back(subOp.first);
     }
