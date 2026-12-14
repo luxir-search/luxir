@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace luxir {
@@ -16,6 +17,15 @@ public:
   // affect frequency before saturation, not the final score linearly.
   // Views are borrowed from the query/context pool.
   virtual void term(std::string_view field, std::string_view text, float boost) = 0;
+  // A phrase (indexed, or verified against stored text): its terms at their
+  // query positions, within slop. The default reports each term, so a
+  // visitor that only collects terms needs no override.
+  virtual void phrase(std::string_view field, std::span<const std::string_view> terms,
+                      std::span<const int32_t> positions, int32_t slop, float boost) {
+    (void)positions;
+    (void)slop;
+    for (auto text : terms) term(field, text, boost);
+  }
   // Select the visitor for children under this occurrence, or null to skip.
   // The default visits everything except MUST_NOT.
   virtual QueryVisitor* sub(Occur occur, const Query& /*parent*/) {
