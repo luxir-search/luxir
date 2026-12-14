@@ -259,6 +259,9 @@ struct ReplicationFollower::Impl {
     std::string targetIncarnation;
     std::optional<Collections::Candidate> candidate;
     std::map<std::string, FileDescriptor> verified;
+    // The next advance sweeps unreferenced files: the first one in this
+    // process, or one after an advance that staged files and did not publish.
+    bool sweep = true;
     bool needsAck() const {
       return serving && selectedName == name.name && acknowledged != serving && advertised && advertised->incarnation == serving->incarnation;
     }
@@ -793,9 +796,11 @@ struct ReplicationFollower::Impl {
 
   // Verifies every file of `snapshot` in the target directory, downloading what
   // is missing or suspect, and makes them durable. Returns the target markers read.
+  // `held`: the registry serving from `dir`, whose older snapshots may still hold files.
   std::vector<std::string> stageFiles(Clients& clients, const Key& key, const CollectionId& name, Directory& dir,
                                       const std::shared_ptr<const CommitSnapshot>& previous,
-                                      const CommitSnapshot& snapshot, const std::shared_ptr<Collection>& active) {
+                                      const CommitSnapshot& snapshot, const std::shared_ptr<Collection>& active,
+                                      CommitSnapshotRegistry* held = nullptr) {
     auto observed = CorruptionMarker::read(dir);
     std::map<std::string, FileDescriptor> verified;
     { std::lock_guard lock(mutex); verified = states[key].verified; }
@@ -839,8 +844,10 @@ struct ReplicationFollower::Impl {
         }
         if (local) {
           reuse = local->matches(file);
-          if (!reuse && previous) {
-            for (const auto& live : previous->files) if (live.name == file.name) throw std::runtime_error("source changed immutable file: " + file.name);
+          // A pin or time hold of an older snapshot may still read this name.
+          if (!reuse && ((previous && std::ranges::contains(previous->files, file.name, &FileDescriptor::name))
+                         || (held && held->holds(file.name)))) {
+            throw std::runtime_error("source changed immutable file: " + file.name);
           }
         }
       }
@@ -883,10 +890,12 @@ struct ReplicationFollower::Impl {
     };
     // This worker owns the incarnation's transfer state while busy.
     std::shared_ptr<Collection> installed;
+    bool sweep = false;
     if (decision.advance) {
       auto& registry = decision.active->getShard()->getSnapshots();
       auto previous = registry.snapshot();
-      stageFiles(clients, key, name, registry.dir, previous, *snapshot, decision.active);
+      { std::lock_guard lock(mutex); sweep = std::exchange(transfer->sweep, true); }
+      stageFiles(clients, key, name, registry.dir, previous, *snapshot, decision.active, &registry);
       snapshot = registry.resolve(snapshot->bytes);
       auto opened = registry.readers.prepare(*snapshot);
       stillAdvertised();
@@ -912,11 +921,16 @@ struct ReplicationFollower::Impl {
       state.error.clear();
       return;
     }
-    try { installed->getShard()->getSnapshots().sweepOrphans(); }
-    catch (const std::exception& e) { LOG_WARN("Follower retirement failed: {}", e.what()); }
+    // commit() retired what only the previous snapshot referenced. A full
+    // listing is needed only for files staged by an attempt that never published.
+    if (sweep) {
+      try { installed->getShard()->getSnapshots().sweepOrphans(); sweep = false; }
+      catch (const std::exception& e) { LOG_WARN("Follower retirement failed: {}", e.what()); }
+    }
     {
       std::lock_guard lock(mutex);
       auto& state = states[key];
+      state.sweep = sweep;
       if (state.selectedName && state.local == installed && !installed->isFailed()) {
         state.serving = snapshot->id; state.unreadable.reset();
       } else state.serving.reset(); // Remapping may have unbound this worker's copy.

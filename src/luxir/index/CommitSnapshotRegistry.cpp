@@ -490,6 +490,11 @@ void CommitSnapshotRegistry::retire(std::span<const std::string> names) {
   enforceBudgetLocked(retired);
 }
 
+bool CommitSnapshotRegistry::holds(std::string_view name) {
+  std::lock_guard lock(mutex);
+  return files.contains(std::string(name));
+}
+
 void CommitSnapshotRegistry::testReset() {
   close();
   std::lock_guard lock(mutex);
