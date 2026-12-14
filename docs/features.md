@@ -316,7 +316,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   per line over one connection, with no cursor, scroll state, or page size.
   The output pipes straight back into NDJSON ingest.
 - Hybrid fusion: weighted reciprocal rank fusion, or weighted linear fusion
-  of min-max normalized scores, over named sources with shared and
+  of normalized scores (min-max, L1, L2, max, z-score, DBSF, fixed bounds,
+  sigmoid, or raw, set per source), over named sources with shared and
   per-source filters, `limit` and `offset` over the fused list, and facets and
   metrics over the fused candidate set.
 - A warnings channel: declared degradations (a clamped fuzzy distance, a
