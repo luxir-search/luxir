@@ -803,8 +803,9 @@ OpenSearch's `z_score` and Qdrant's distribution-based score fusion (DBSF).
 - `l2`, `l1`, and `max` divide by a norm of the list and keep signs, so a
   negative score stays negative: a list of negative dot products maps into
   `[-1, 0)`, and a document absent from the source (which contributes `0`)
-  then outranks one the source scored. `max` keeps the best positive score at
-  `1`; `l2` and `l1` shrink every score as the list grows.
+  then outranks one the source scored. `max` puts the score of largest
+  magnitude at `1` or `-1`; `l2` and `l1` shrink every score as the list
+  grows.
 - `z_score` measures each score in standard deviations from its list's
   mean, which suits sources whose score spreads differ, and adds `2`. A
   document a source did not return contributes `0`; with a plain z-score
@@ -814,16 +815,19 @@ OpenSearch's `z_score` and Qdrant's distribution-based score fusion (DBSF).
   shift instead places missing documents two standard deviations below the
   mean, the estimate Montague and Aslam use for unretrieved documents in
   "Relevance Score Normalization for Metasearch" (CIKM 2001); under a
-  weighted sum this ranks exactly as giving them `-2`. Results are floored
-  at `0`, which only touches scores more than two standard deviations below
-  the mean, so they are never negative and a returned document never ranks
-  under a missing one. OpenSearch's `z_score` differs: it floors every score
-  below the mean to `0.001`, which discards the order of the lower half of
-  each list.
-- `dbsf` is min-max between `mean - 3 stddev` and `mean + 3 stddev`. It
-  tolerates outliers better than `min_max`: one extreme score no longer
-  compresses the rest of the list. Scores beyond three standard deviations
-  clamp to `0` or `1`; Qdrant leaves them outside `[0, 1]`.
+  weighted sum this ranks as giving them `-2` would. Results are floored
+  at `0`, so they are never negative and a returned document never ranks
+  under a missing one. The floor reaches only scores more than two standard
+  deviations below the mean; those tie at `0`, which is where the ranking
+  departs from a plain z-score. OpenSearch's `z_score` differs: it floors
+  every score below the mean to `0.001`, which discards the order of the
+  lower half of each list.
+- `dbsf` is min-max between `mean - 3 stddev` and `mean + 3 stddev`. One
+  extreme score sets the whole range of `min_max`; here it only widens the
+  stddev, which compresses the rest of the list less once the list has a few
+  dozen scores, and leaves the rest near `0.5` rather than near `0`. Scores
+  beyond three standard deviations clamp to `0` or `1`; Qdrant leaves them
+  outside `[0, 1]`.
 - `fixed` and `sigmoid` look at no other document, so a document's
   normalized score does not change with the source's `limit`, its other
   matches, or the page. Use `fixed` when the score range is known (cosine
