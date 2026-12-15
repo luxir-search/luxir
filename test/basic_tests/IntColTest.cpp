@@ -513,7 +513,8 @@ TEST_F(IntColTest, CheckedMonotonicEndpointWindows) {
   OperationReadScope hold;
   auto image = hold.scope.pin(ReadPart(*in, 0, in->size(), PartKind::CONTROL).whole());
   auto bytes = image.subspan(encoded.columnLoc, encoded.columnMetaOff + encoded.indexBytes);
-  MonotonicPoints points({seg_location(0, encoded.columnLoc), bytes.size()}, ends.size(), {});
+  using Points = MonotonicPoints<uint32_t>;
+  Points points({seg_location(0, encoded.columnLoc), bytes.size()}, (uint32_t)ends.size(), {});
   MonoReader whole(bytes, ends.size(), {});
   auto table = points.table(bytes.last(points.descriptors().bytes));
   ASSERT_EQ(0, table[0].bits());
@@ -527,7 +528,7 @@ TEST_F(IntColTest, CheckedMonotonicEndpointWindows) {
                        [&](uint32_t rank) { ranks.push_back(rank); });
   EXPECT_EQ((std::vector<uint32_t>{0, blockSize - 2, blockSize - 1, blockSize, blockSize + 8,
                                   blockSize + 9, 2 * blockSize + 1, 2 * blockSize + 2, 2 * blockSize + 8}), ranks);
-  MonotonicPoints::Check check(points, ends.back());
+  Points::Check check(points, ends.back(), Points::Increment::ONE);
   points.walk(ranks, [&](uint32_t index) -> const auto& { return table[index]; },
       [&](uint32_t index, const NumBlockInfo& info, auto window, size_t first, size_t end) {
     if (index == 0) { EXPECT_EQ(0u, window.bytes); }
@@ -552,10 +553,44 @@ TEST_F(IntColTest, CheckedMonotonicEndpointWindows) {
   damaged = table[2];
   damaged.setPayload(points.payload().bytes - 8, NumBlockInfo::RAW_BITS);
   EXPECT_THROW(points.block(2, damaged), SegmentCorruptError);
-  MonotonicPoints::Check gap(points, ends.back());
+  Points::Check gap(points, ends.back(), Points::Increment::ONE);
   gap.observe(0, 1);
   EXPECT_THROW(gap.observe(blockSize, blockSize), SegmentCorruptError);
   EXPECT_THROW(gap.observe(ends.size() - 1, ends.back() - 1), SegmentCorruptError);
+}
+
+TEST_F(IntColTest, MonotonicOffsetsAllowEqualEndsAndWideRanks) {
+  using Points = MonotonicPoints<uint64_t>;
+  constexpr uint64_t rank = (1ULL << 45) + 1;
+  constexpr int64_t count = (int64_t)rank + 2;
+  constexpr auto blockSize = NumColumnFormat::BLOCK_SIZE;
+  Points points({seg_location(0, 0), NumColumnFormat::descriptorBytes(count)}, (uint64_t)count, {});
+  NumBlockInfo info;
+  std::vector<uint64_t> ranks;
+  points.endpointRanks(1, [](size_t) { return rank; }, [&](uint64_t end) { ranks.push_back(end); });
+  EXPECT_EQ((std::vector<uint64_t>{rank - 1, rank, rank + 1}), ranks);
+  Points::Check zero(points, 0, Points::Increment::ZERO);
+  points.walk(ranks, [&](uint64_t index) -> const NumBlockInfo& {
+    EXPECT_EQ(rank / blockSize, index);
+    EXPECT_EQ(index * sizeof(info), points.descriptorOffset(index));
+    EXPECT_GT(points.descriptorOffset(index), 1ULL << 32);
+    return info;
+  }, [&](uint64_t, const NumBlockInfo& descriptor, LinearPack::Window window, size_t first, size_t end) {
+    EXPECT_EQ(0u, window.bytes);
+    NumericPointBlock::decode(descriptor, {}, window, [&](auto select) {
+      for (size_t i = first; i < end; ++i) zero.observe(ranks[i], select((uint32_t)(ranks[i] % blockSize)));
+    });
+    return true;
+  });
+  zero.finish();
+  Points::Check equal(points, 7, Points::Increment::ZERO);
+  equal.observe(rank - 1, 7);
+  equal.observe(rank, 7);
+  EXPECT_THROW(equal.observe(rank + 1, 6), SegmentCorruptError);
+  equal.observe(rank + 1, 7);
+  equal.finish();
+  Points::Check shortEnd(points, 7, Points::Increment::ZERO);
+  EXPECT_THROW(shortEnd.observe(rank + 1, 6), SegmentCorruptError);
 }
 
 TEST_F(IntColTest, NumericPointWindowAboveUint32Ranks) {

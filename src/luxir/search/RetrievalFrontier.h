@@ -43,4 +43,16 @@ public:
   void adopt() { round->adopt(); }
 };
 
+// The frontier is gone before a refused attempt returns to its caller.
+template<class Prepare, class Consume>
+std::exception_ptr RetrievalBatch::readAttempt(ReadScope& scope, bool retryPinLimit,
+                                                const Prepare& prepare, const Consume& consume) {
+  checkCancelled();
+  Frontier reads(scope, scratch);
+  prepare(reads);
+  if (auto refusal = settle(reads, nullptr, retryPinLimit)) return refusal;
+  consume(reads);
+  return {};
+}
+
 } // namespace luxir

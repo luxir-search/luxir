@@ -1064,19 +1064,19 @@ void RetrievalBatch::resolveSpills() {
   };
   auto finiteReads = [&]<class Item>(std::span<Item> items, auto&& range, auto&& consume) {
     auto attempt = [&](std::span<Item> batch) -> std::exception_ptr {
-      Frontier reads(req.readScope, memory);
       std::pmr::vector<size_t> slots(&memory);
-      slots.reserve(batch.size());
-      for (auto& item : batch) {
-        if (!(slots.size() & 127)) checkCancelled();
-        slots.push_back(reads.require(range(item)));
-      }
-      if (auto refusal = settle(reads, nullptr, true)) return refusal;
-      for (size_t i = 0; i < batch.size(); ++i) {
-        if (!(i & 127)) checkCancelled();
-        consume(batch[i], reads.view(slots[i]));
-      }
-      return {};
+      return readAttempt(req.readScope, true, [&](Frontier& reads) {
+        slots.reserve(batch.size());
+        for (auto& item : batch) {
+          if (!(slots.size() & 127)) checkCancelled();
+          slots.push_back(reads.require(range(item)));
+        }
+      }, [&](const Frontier& reads) {
+        for (size_t i = 0; i < batch.size(); ++i) {
+          if (!(i & 127)) checkCancelled();
+          consume(batch[i], reads.view(slots[i]));
+        }
+      });
     };
     auto visit = [&](auto&& self, std::span<Item> batch) -> void {
       if (batch.empty()) return;

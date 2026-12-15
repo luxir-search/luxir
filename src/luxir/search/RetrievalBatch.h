@@ -51,6 +51,8 @@ private:
   };
 
   class Frontier;
+  template<class Prepare, class Consume>
+  std::exception_ptr readAttempt(ReadScope& scope, bool retryPinLimit, const Prepare& prepare, const Consume& consume);
   struct StoredRun;
   struct StoredScratch;
   struct StoredState;
@@ -63,6 +65,7 @@ private:
   struct NumericArrays;
   struct NumericArrayPlan;
   struct NumericArrayLocal;
+  struct ValueIntervals;
   struct DeleteNumeric { void operator()(NumericState* state) const noexcept; };
 
   SearchRequest& req;
@@ -100,22 +103,25 @@ private:
     void (*write)(const void*, void*, size_t, std::span<const int64_t>);
     void (*publish)(const void*, uint32_t, const void*, size_t);
   };
-  struct ArrayInterval {
-    size_t first, last; // All destinations for this document in sorted input order.
+  struct ValueInterval {
+    uint64_t firstOccurrence, pastOccurrence; // Destinations in sorted input order.
     uint32_t docRank;
-    uint64_t begin = 0, end = 0; // Global value ranks, set after endpoint validation.
+    uint64_t begin = 0, end = 0; // Checked positions in the selected value stream.
   };
-  struct ArrayNumericInput {
+  struct IntervalInput {
     PostingsReader& reader;
     const DecodedFieldRecord& field;
     std::span<const uint32_t> rows; // Unclassified output positions for sparse runs.
     std::span<const segdoc> docs;
-    ArrayOutput output;
     RankedRows ranked; // Copied only for sparse membership.
-    std::pmr::vector<ArrayInterval> intervals; // Nonempty at handoff only after validation.
-    std::pmr::vector<void*> destinations; // Private until the entire run has decoded.
-    size_t filledInterval = 0;
+    std::pmr::vector<ValueInterval> intervals;
+    bool intervalsReady = false; // Ends can legally be zero.
+    uint64_t filledInterval = 0;
     uint64_t filledThrough = 0; // First unfilled value rank, possibly inside a row.
+  };
+  struct ArrayNumericInput : IntervalInput {
+    ArrayOutput output;
+    std::pmr::vector<void*> destinations; // Private until the entire run has decoded.
   };
   void enqueueArrayNumeric(ArrayNumericInput&& input);
   void resolveArrayNumeric(std::span<ArrayNumericInput> runs);
