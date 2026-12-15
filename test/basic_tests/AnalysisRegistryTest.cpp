@@ -89,7 +89,7 @@ TEST_F(AnalysisRegistryTest, builtinNamesAreListedSorted) {
   EXPECT_EQ((std::vector<std::string>{"english_possessive", "fold", "kstem", "lowercase", "nfkc_cf", "stop"}),
             registry.filterNames());
   EXPECT_EQ((std::vector<std::string>{"html_strip", "mapping", "nfkc_cf"}), registry.charFilterNames());
-  EXPECT_EQ((std::vector<std::string>{"english", "standard"}), registry.analyzerNames());
+  EXPECT_EQ((std::vector<std::string>{"english", "keyword", "standard", "whitespace"}), registry.analyzerNames());
 }
 
 TEST_F(AnalysisRegistryTest, duplicatesAndBadNamesThrow) {
@@ -140,7 +140,7 @@ TEST_F(AnalysisRegistryTest, unknownNamesListValidOnesSorted) {
             compileError(registry, R"({"tokenizer":"standard"})"));
   EXPECT_EQ("unknown char filter 'html'; valid char filters: html_strip, mapping, nfkc_cf",
             compileError(registry, R"({"char_filters":["html"]})"));
-  EXPECT_EQ("unknown analyzer 'french'; valid analyzers: english, standard",
+  EXPECT_EQ("unknown analyzer 'french'; valid analyzers: english, keyword, standard, whitespace",
             compileError(registry, R"("french")"));
   EXPECT_NE(std::string::npos, compileError(registry, R"({"filters":[{"params":{}}]})").find("has no name"));
 }
@@ -201,6 +201,18 @@ TEST_F(AnalysisRegistryTest, namedAnalyzerExpandsToTheAuthoredCanonicalForm) {
       R"({"char_filters":["strip_x"],"tokenizer":"whitespace","filters":["lowercase","example_reverse"]})")->canonical);
 }
 
+TEST_F(AnalysisRegistryTest, frozenPresetsShareCompiledPlans) {
+  AnalysisRegistry registry;
+  EXPECT_FALSE(registry.compiledAnalyzer("english"));
+  registry.freeze();
+  const Analyzer* english = registry.compiledAnalyzer("english").get();
+  ASSERT_NE(nullptr, english);
+  EXPECT_EQ(english, registry.compiledAnalyzer("english").get());
+  EXPECT_EQ(english, compileWith(registry, R"("english")").get());
+  EXPECT_NE(english, compileWith(registry, R"({"name":"english","char_filters":["html_strip"]})").get());
+  EXPECT_FALSE(registry.compiledAnalyzer("missing"));
+}
+
 TEST_F(AnalysisRegistryTest, namedAnalyzerTakesOnlyCharFilters) {
   AnalysisRegistry registry;
   const std::string expected = "analyzer 'english' is a named analyzer; it takes no tokenizer or filters";
@@ -237,6 +249,16 @@ TEST_F(AnalysisRegistryTest, freezeRejectsPresetWithMissingComponent) {
         << e.what();
   }
   EXPECT_FALSE(registry.frozen());
+}
+
+TEST_F(AnalysisRegistryTest, freezePreparesPresetFilters) {
+  AnalysisRegistry registry;
+  std::pmr::monotonic_buffer_resource arena;
+  api::AnalyzerDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"filters":[{"name":"stop","params":{"words":["two words"]}}]})", arena));
+  registry.addAnalyzer("bad_stop", def);
+  EXPECT_THROW(registry.freeze(), std::invalid_argument);
+  EXPECT_FALSE(registry.compiledAnalyzer("bad_stop"));
 }
 
 TEST_F(AnalysisRegistryTest, addAnalyzerCopiesTheDefinition) {
@@ -297,6 +319,43 @@ TEST_F(AnalysisRegistryTest, pluginComponentsIndexAndMatchEndToEnd) {
   // built-in preset by bare name: possessive and plural stemming
   EXPECT_EQ(2, matches(helper, "en", "pony winter"));
   EXPECT_EQ(1, matches(helper, "en", "winter"));
+
+  auto req = localReq(helper.getSearchEngine());
+  // only the whole example chain (strip x, reverse) turns dxef into the indexed fed
+  EXPECT_EQ(0, matches(helper, "rv", "dxef"));
+  auto& cursor = req->collection("main").topDocs("q").matchQuery("rv", "dxef").withStats();
+  std::get<api::Match>(cursor.rawQuery().kind).analyzer = "example";
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  EXPECT_EQ(1, req->getMatchCount());
+}
+
+TEST_F(AnalysisRegistryTest, namedTokenizersInSchemaAndQuery) {
+  CollectionHelper helper;
+  putSchema(helper.collection(), R"({"fields":{
+    "keyword":{"type":"text","analyzer":"whitespace","variants":{"folded":{"type":"text","analyzer":"standard"}}},
+    "whole":{"type":"text","analyzer":"keyword"}
+  }})");
+  ASSERT_TRUE(helper.index(flatdoc("id", "d1", "keyword", "Red Fox", "whole", "Red Fox"),
+                           UpdateMessage::COMMIT).success);
+  EXPECT_EQ(1, matches(helper, "keyword", "Fox"));
+  EXPECT_EQ(1, matches(helper, "keyword__folded", "FOX"));
+  EXPECT_EQ(0, matches(helper, "whole", "Fox"));
+
+  for (std::string_view name : {"keyword", "keyword__folded"}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cursor = req->collection("main").topDocs("q").matchQuery("whole", "Red Fox").withStats();
+    std::get<api::Match>(cursor.rawQuery().kind).analyzer = name;
+    req->execute();
+    if (name == "keyword") {
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(1, req->getMatchCount());
+    } else {
+      EXPECT_EQ("unknown_analyzer", req->errorCode()) << req->errorMsg();
+      EXPECT_NE(std::string::npos, req->errorMsg().find("valid analyzers: ")) << req->errorMsg();
+      EXPECT_NE(std::string::npos, req->errorMsg().find("whitespace")) << req->errorMsg();
+    }
+  }
 }
 
 // A collection whose schema names a component this binary lacks (a plugin that

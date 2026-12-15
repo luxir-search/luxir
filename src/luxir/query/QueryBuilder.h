@@ -129,8 +129,8 @@ class QueryBuilder {
   std::string_view opName;
   std::vector<api::Warning>* warnings;
   int32_t minLiteralPrefix;
-  // Query-named analyzer for TEXT match/phrase input (empty = the field's).
-  std::string_view analyzer;
+  // Analyzer override for TEXT match/phrase input (null = the field's).
+  const Analyzer* analyzer = nullptr;
 
   // Per-codepoint approximation of field folding for automaton literals.
   // Combining-sequence patterns may not compose exactly like whole terms.
@@ -311,11 +311,11 @@ private:
   // The chain that analyzes TEXT match/phrase input: the query-named
   // analyzer when one is set, else the field's own.
   TokenChain& textChain(const ResolvedFieldHandle& target) {
-    return analyzer.empty() ? *fields.chain(target) : fields.namedChain(analyzer);
+    return analyzer ? fields.analyzerChain(*analyzer) : *fields.chain(target);
   }
 
   void requireTextForAnalyzer(const ResolvedFieldHandle& target) {
-    if (!analyzer.empty() && FieldType::storage(target.fieldType->type()) != FieldType::Storage::TEXT) {
+    if (analyzer && FieldType::storage(target.fieldType->type()) != FieldType::Storage::TEXT) {
       throw RequestError(std::format(
           "Match 'analyzer' applies only to text fields; field '{}' is not text",
           target.physicalName), "invalid_analyzer");
@@ -443,14 +443,8 @@ public:
       coerceContext(coerceContext), opName(opName),
       warnings(warnings), minLiteralPrefix(minLiteralPrefix) {}
 
-  // Analyze subsequent TEXT match/phrase input with a query-named analyzer
-  // (Schema::queryAnalyzer) instead of the field's.  Empty restores the
-  // field's analyzer.  Validates the name now, so an unknown one is an error
-  // even when no clause ends up analyzed.
-  void useAnalyzer(std::string_view name) {
-    analyzer = name;
-    if (!name.empty()) fields.namedChain(name);
-  }
+  // Null uses the field's analyzer.
+  void useAnalyzer(const Analyzer* override) { analyzer = override; }
 
   Query* matchNoDocs() {
     return pool.make<MatchNoDocsQuery>();
@@ -799,8 +793,8 @@ private:
                                      compiled.fittedPolicy, maxExpansions);
   }
 
-  // An already-normalized literal, escaped and compiled without a field folder
-  // so non-idempotent normalizers run only once. Prefix adds the wildcard last.
+  // Expand simple Unicode case from the supplied literal without field
+  // normalization. Prefix adds the wildcard after escaping the literal.
   Query* makeCaseInsensitiveTerm(AutomatonQuery::Kind kind, const ResolvedFieldHandle& target,
                                  std::string_view field, std::string_view term, float boost = 1.0f,
                                  int32_t maxExpansions = 0) {
@@ -944,8 +938,8 @@ private:
           }
           return combineAnalyzedClauses(clauses, op, minMatch);
         }
-        // A query-named analyzer only chooses the tokens; case expansion
-        // follows the field's own folding, which shaped the indexed terms.
+        // The field's folding can make case expansion redundant. Otherwise
+        // expand simple Unicode case directly from the analyzed token.
         auto* chain = fields.chain(target);
         FieldCodepointFolder folder(chain);
         auto makeTerm = [&](std::string_view term) -> Query* {

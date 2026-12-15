@@ -945,6 +945,12 @@ void AnalysisRegistry::registerBuiltins() {
   std::array<api::AnalyzerComponent, 3> englishFilters{nfkc, fold, kstem};
   english.filters = englishFilters;
   addAnalyzer("english", english);
+  api::AnalyzerDef whitespace;
+  whitespace.tokenizer.emplace().name = "whitespace";
+  addAnalyzer("whitespace", whitespace);
+  api::AnalyzerDef keyword;
+  keyword.tokenizer.emplace().name = "keyword";
+  addAnalyzer("keyword", keyword);
 }
 
 std::unique_ptr<const TokenizerFactory> makeTokenizerFactory(const api::AnalyzerComponent& def) {
@@ -972,16 +978,11 @@ std::shared_ptr<const Analyzer> Analyzer::compile(const api::AnalyzerDef& author
       throw std::invalid_argument("analyzer '" + std::string(authored.name) +
                                   "' is a named analyzer; it takes no tokenizer or filters");
     }
-    const api::AnalyzerDef* preset = registry.findAnalyzer(authored.name);
-    if (!preset) {
-      std::string valid;
-      for (const auto& name : registry.analyzerNames()) {
-        if (!valid.empty()) valid += ", ";
-        valid += name;
-      }
-      throw std::invalid_argument("unknown analyzer '" + std::string(authored.name) + "'; valid analyzers: " +
-                                  (valid.empty() ? "none" : valid));
+    if (authored.char_filters.empty()) {
+      if (const auto& compiled = registry.compiledAnalyzer(authored.name)) return compiled;
     }
+    const api::AnalyzerDef* preset = registry.findAnalyzer(authored.name);
+    if (!preset) throw std::invalid_argument(registry.unknownAnalyzerMessage(authored.name));
     // char_filters next to a name replace the preset's, as they do when a
     // field sets only char_filters under an inherited analyzer.
     def = *preset;
@@ -1033,52 +1034,6 @@ Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
       fusedLowercase(tokenizer->name == "unicode_word" && !filters.empty() && filters[0]->name == "lowercase"),
       stateful(tokenizer->stateful ||
                std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })) {}
-
-namespace {
-struct BuiltinAnalyzer {
-  std::string_view name;
-  std::shared_ptr<const Analyzer> analyzer;
-};
-
-std::shared_ptr<const Analyzer> compileBuiltin(std::string_view tokenizer,
-                                               std::initializer_list<std::string_view> filters) {
-  std::vector<api::AnalyzerComponent> components(filters.size());
-  size_t i = 0;
-  for (std::string_view filter : filters) components[i++].name = filter;
-  api::AnalyzerDef def;
-  def.tokenizer.emplace().name = tokenizer;
-  def.filters = std::span<const api::AnalyzerComponent>(components);
-  return Analyzer::compile(def);
-}
-
-const std::vector<BuiltinAnalyzer>& builtinAnalyzers() {
-  static const std::vector<BuiltinAnalyzer> table = {
-    {"standard", compileBuiltin("unicode_word", {"nfkc_cf"})},
-    {"whitespace", compileBuiltin("whitespace", {})},
-    {"keyword", compileBuiltin("keyword", {})},
-  };
-  return table;
-}
-}  // namespace
-
-const Analyzer* builtinAnalyzer(std::string_view name) {
-  for (const auto& entry : builtinAnalyzers()) {
-    if (entry.name == name) return entry.analyzer.get();
-  }
-  return nullptr;
-}
-
-std::string_view builtinAnalyzerNames() {
-  static const std::string names = [] {
-    std::string out;
-    for (const auto& entry : builtinAnalyzers()) {
-      if (!out.empty()) out += ", ";
-      out += entry.name;
-    }
-    return out;
-  }();
-  return names;
-}
 
 std::unique_ptr<TokenChain> Analyzer::createChain() const {
   std::unique_ptr<Tokenizer> head =

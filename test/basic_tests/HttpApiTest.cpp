@@ -402,21 +402,23 @@ TEST_F(HttpApiTest, prettySearchError) {
 }
 
 TEST_F(HttpApiTest, matchAnalyzer) {
-  helper.index(flatdoc("id", "a1", "title_un", "Dune Messiah"), UpdateMessage::COMMIT);
+  ASSERT_TRUE(helper.index(flatdoc("id", "a1", "title_un", "Pony"), UpdateMessage::COMMIT).success);
   auto search = [&](std::string_view analyzer) {
     return httpRequest(port(), http::verb::post, "/collections/main/_search",
-        std::string(R"({"query":{"match":{"title_un":"DUNE","analyzer":")") +
+        std::string(R"({"query":{"match":{"title_un":"PONIES","analyzer":")") +
             std::string(analyzer) + R"("}}})");
   };
-  auto res = search("standard");
+  auto res = search("english");
   ASSERT_EQ(200, res.result_int()) << res.body();
   EXPECT_NE(std::string::npos, res.body().find("\"a1\"")) << res.body();
-  res = search("whitespace");
+  res = search("standard");
   ASSERT_EQ(200, res.result_int()) << res.body();
   EXPECT_EQ(std::string::npos, res.body().find("\"a1\"")) << res.body();
-  res = search("nope");
+  res = search("title_un");
   ASSERT_EQ(400, res.result_int()) << res.body();
-  EXPECT_NE(std::string::npos, res.body().find("Unknown analyzer 'nope'")) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("unknown_analyzer")) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("unknown analyzer 'title_un'")) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("valid analyzers: ")) << res.body();
 }
 
 TEST_F(HttpApiTest, prettyNdjsonIngest) {

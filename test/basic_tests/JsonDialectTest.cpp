@@ -382,9 +382,10 @@ TEST(JsonDialect, MatchSugar) {
   EXPECT_EQ(m.min_match, 1);
 
   m = {};
-  ASSERT_TRUE(P::read_json(m, R"({"title_t":"dune","analyzer":"whitespace"})", mr));
-  EXPECT_EQ(m.field, "title_t");
-  EXPECT_EQ(m.analyzer, "whitespace");
+  ASSERT_TRUE(P::read_json(m, R"({"analyzer":"english","keyword":"dune"})", mr));
+  EXPECT_EQ(m.field, "keyword");
+  EXPECT_EQ(m.analyzer, "english");
+  EXPECT_EQ(std::get<std::string_view>(m.val->kind), "dune");
 
   // two unknown keys / sugar mixed with explicit field or val are rejected
   EXPECT_FALSE(P::read_json(m, R"({"a":"x","b":"y"})", mr));

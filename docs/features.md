@@ -194,8 +194,8 @@ whole machine. Designed from the start for parallelism on modern hardware.
   normalizer (filters only, applied to the whole value).
 - Query-time analysis matches index-time analysis, so `match` finds what was
   indexed. `match`, `phrase`, and `simple_query` can name a different
-  analyzer (a schema text field or template, or `standard`, `whitespace`,
-  `keyword`) to analyze the query text.
+  registered analyzer (`standard`, `english`, `whitespace`, `keyword`, or one
+  a plugin provides) to analyze the query text.
 
 ## Indexing and ingest
 

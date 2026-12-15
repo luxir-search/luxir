@@ -748,8 +748,8 @@ A tokenizer is followed by the configured token filters:
 | `stop` | Filter: remove tokens in the required non-empty `params.words` list. |
 
 A field's analyzer runs at both index and query time. A query can analyze its
-text with another field's or template's analyzer, or a built-in one, through
-the [query-time analyzer](query-reference.md#query-time-analyzer) option.
+text with a [named analyzer](#named-analyzers) instead through the
+[query-time analyzer](query-reference.md#query-time-analyzer) option.
 
 Prefer `nfkc_cf` to `lowercase` on Unicode-segmented text: bare lowercasing
 leaves equal-looking strings unequal (composed versus decomposed forms, final
@@ -830,6 +830,8 @@ just as setting only `char_filters` does under an inherited analyzer. Built in:
 |---|---|
 | `standard` | `unicode_word` + `["nfkc_cf"]` |
 | `english` | `unicode_word` + `["nfkc_cf", "fold", "kstem"]`, the same chain as `_t`, with kstem's default `possessive=true` |
+| `whitespace` | `whitespace` tokenizer with no filters |
+| `keyword` | `keyword` tokenizer with no filters |
 
 Plugins can register more (a language bundle, for example). The schema stores
 the name, and expands it through the registry each time the collection loads,

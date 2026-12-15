@@ -415,7 +415,8 @@ class AnalysisRegistry;
 namespace api { struct AnalyzerComponent; struct AnalyzerDef; }  // authored definitions (api/luxir_types.hpp)
 
 // Component factories, Lucene's TokenizerFactory / TokenFilterFactory split:
-// one factory per configured component, built ONCE at schema-build time from
+// one factory per configured component, built ONCE per compiled definition
+// (at registry freeze for a named analyzer, at schema build otherwise) from
 // the authored name + params by the registry below, creating a fresh
 // non-thread-safe stage per chain.  Expensive shared state (a stop set, a
 // synonym map) belongs in the factory, which the compiled Analyzer below
@@ -520,8 +521,8 @@ private:
 
 
 // The compiled analysis plan for one effective AnalyzerDef (Lucene's Analyzer):
-// immutable and thread-safe. Schema::fromProto shares it per authored definition;
-// equal inline definitions compile separately.
+// immutable and thread-safe. Named presets without overrides are shared by
+// the frozen registry. Schemas share inline analyzers per authored definition.
 // compile() runs the component registry, so an Analyzer only exists for a
 // fully validated definition and owns everything it needs (the authored
 // views may be freed right after); createChain() instantiates a fresh
@@ -577,14 +578,5 @@ private:
            std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
            std::string presetName);
 };
-
-// Built-in analyzers a query can name without a schema definition (the
-// query-time "analyzer" option): "standard" (unicode_word + nfkc_cf),
-// "whitespace", and "keyword".  Compiled once, immutable, process-lifetime.
-// Null for any other name.
-const Analyzer* builtinAnalyzer(std::string_view name);
-// The built-in names, comma-separated, for teaching error messages.
-std::string_view builtinAnalyzerNames();
-
 
 } // end namespace

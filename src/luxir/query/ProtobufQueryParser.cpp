@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <variant>
 
+#include "luxir/analysis/AnalysisRegistry.h"
+
 // Reached through the `luxir/...` path (not dir-relative quotes) so they resolve via the
 // -isystem src include, matching how every other TU sees them. A dir-relative quote makes
 // them non-system headers and surfaces pre-existing -Wsign-compare noise the tree suppresses
@@ -60,6 +62,15 @@ std::string_view ProtobufQueryParser::getString(const luxir::api::Val& val) {
   return {};
 }
 
+// The registered analyzer a query names with its "analyzer" option; null for
+// no name.
+static const Analyzer* queryAnalyzer(std::string_view name) {
+  if (name.empty()) return nullptr;
+  const auto& registry = globalAnalysisRegistry();
+  if (const auto& analyzer = registry.compiledAnalyzer(name)) return analyzer.get();
+  throw RequestError(registry.unknownAnalyzerMessage(name), "unknown_analyzer");
+}
+
 luxir::Query* ProtobufQueryParser::parseMatch(const luxir::api::Match& matchQuery, const ResolvedFieldHandle& target) {
 
   if (matchQuery.min_match < 0) {
@@ -72,7 +83,7 @@ luxir::Query* ProtobufQueryParser::parseMatch(const luxir::api::Match& matchQuer
 
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
-  builder.useAnalyzer(matchQuery.analyzer);
+  builder.useAnalyzer(queryAnalyzer(matchQuery.analyzer));
   if (matchQuery.val.has_value()) {
     // Val goes through the coercion contract: a numeric val against a
     // text/string field matches its canonical rendering (it used to
@@ -149,7 +160,7 @@ luxir::Query* ProtobufQueryParser::parsePhrase(const luxir::api::PhraseQuery& ph
       "Phrase query 'analyzer' cannot be combined with already-analyzed 'terms' / 'terms_bin'",
       "invalid_analyzer");
   }
-  builder.useAnalyzer(phraseQuery.analyzer);
+  builder.useAnalyzer(queryAnalyzer(phraseQuery.analyzer));
 
   if (hasText) {
     if (!positions.empty()) {
@@ -438,10 +449,8 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
   options.allowed_fields = sq.allowed_fields;
   options.operator_ = sq.operator_;
   options.min_match = sq.min_match;
-  if (!sq.analyzer.empty()) {
-    context.fields.namedChain(sq.analyzer);  // an unknown name is an error even with no TEXT clause
-    options.analyzer = sq.analyzer;
-  }
+  queryAnalyzer(sq.analyzer);  // an unknown name is an error even with no TEXT clause
+  options.analyzer = sq.analyzer;
 
   SimpleQueryResult result = luxir::parseSimpleQuery(sq.q, options, pool);
   for (const auto& w : result.warnings) {
