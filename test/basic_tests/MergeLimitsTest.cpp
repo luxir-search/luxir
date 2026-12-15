@@ -13,8 +13,10 @@
 
 #include "luxir/server/LuxirNode.h"
 #include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/reader/Postings.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -151,6 +153,40 @@ TEST_F(MergeLimitsTest, naturalMergesRespectMaxMergedSegmentBytes) {
   uint64_t largest = 0;
   for (const auto& [segId, seg] : iw->segInfos) largest = std::max(largest, seg->mergeBytes());
   EXPECT_GT(largest, cap);
+}
+
+// The source files a segment references are carried by a merge, not rewritten:
+// they stay out of the size the caps and the log policy levels see, for a
+// flushed segment and for a merged one that lists its inputs' files.
+TEST_F(MergeLimitsTest, mergeBytesLeaveOutSharedSourceFiles) {
+  CollectionHelper helper("merge_limits_shared_sources");
+  auto iw = helper.getIndexWriter();
+  iw->setMergeFactor(100);
+  {
+    SchemaBuilder b;
+    auto& source = b.storedResource(Postings::SOURCE_RESOURCE);
+    source.min_file_bytes = 0;  // a merge references the inputs' files as they are
+    source.max_files = 100;
+    b.set(helper.collection());
+  }
+  auto check = [&](size_t expectedSegments) {
+    ASSERT_EQ(expectedSegments, iw->segInfos.size());
+    for (const auto& [segId, seg] : iw->segInfos) {
+      ASSERT_FALSE(seg->sharedFiles.empty()) << segId;
+      uint64_t all = 0, shared = 0;
+      for (const auto& file : seg->baseFiles) all += file.size;
+      for (const auto& file : seg->sharedFiles) shared += file.size;
+      ASSERT_GT(shared, 0u) << segId;
+      EXPECT_EQ(all - shared, seg->mergeBytes()) << segId;
+      EXPECT_EQ(seg->mergeBytes(), seg->liveMergeBytes()) << segId;
+    }
+  };
+  addSegment(helper, "a");
+  addSegment(helper, "b");
+  check(2);
+  forceMergeToOne(helper);
+  check(1);
+  EXPECT_EQ(2u, iw->segInfos.begin()->second->sharedFiles.size());
 }
 
 // A segment's deletes bring it back under half of the cap, and lower its
