@@ -771,7 +771,12 @@ heads, and diversified lists.
 In `bind()`, call `source.query->visit(visitor, source.context)` for each
 source with a query. A null query means browse. `QueryVisitor`
 (`luxir/query/QueryVisitor.h`) reports indexed bytes through `term(field, text,
-boost)`. `sub(occur, parent)` chooses the visitor for a composite's children or
+boost)`. A phrase arrives whole through `phrase(field, terms, positions, slop,
+boost)`: its terms with their query positions, and the slop. The default
+reports each of its terms through `term()`, so a visitor that only collects
+terms overrides nothing; one that needs the terms together (a highlighter)
+overrides `phrase()` and is then not called through `term()` for them.
+`sub(occur, parent)` chooses the visitor for a composite's children or
 returns null to skip them; the default skips MUST_NOT. Inspectors interested only
 in ranking terms should also skip FILTER. `leaf(query)` means the term picture
 is incomplete. Plugin queries can override the protected `Query::visitImpl`
@@ -789,8 +794,9 @@ Boosts mirror logical validation and execution: filter children reset the
 multiplier; rescore and min_score inspect their matching child at multiplier 1.
 Rescore value expressions are not term queries and are not inspected. Combined
 field weights multiply term frequency before BM25 saturation; the reported
-path/field/term product is not a linear final-score contribution. Phrase terms
-omit positions. Explicit TermInSet terms are enumerable in query-size time.
+path/field/term product is not a linear final-score contribution. A phrase
+carries one boost for all of its terms. Explicit TermInSet terms are enumerable
+in query-size time.
 ALL and NONE report no terms and no leaf. Other opaque queries report leaf.
 Case-insensitive MATCH shows execution's representation: leaf until a scored
 weight has populated the shared case-variant rewrite, then its variant terms.
