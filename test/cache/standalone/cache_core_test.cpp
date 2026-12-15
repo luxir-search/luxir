@@ -1137,6 +1137,79 @@ TEST(admission_under_an_all_pinned_cache) {
   fx.cache->release(*idle);
 }
 
+TEST(one_reclaim_pass_covers_all_remaining_fetch_charges) {
+  enum class SecondChunk { ABSENT, RESIDENT, STALE };
+  for (SecondChunk second : {SecondChunk::ABSENT, SecondChunk::RESIDENT, SecondChunk::STALE}) {
+    bool cold = second == SecondChunk::ABSENT;
+    bool stale = second == SecondChunk::STALE;
+    bool failDiscard = false;
+    CacheOptions options = smallOptions();
+    options.reclaimBatchBytes = (cold ? 18 : 1) * kChunk;
+    options.testFailDiscard = [&] { return failDiscard; };
+    Fixture fx(options);
+    auto source = std::make_shared<GateSource>("fetch charges", 64 * kChunk);
+    source->form = {0, kChunk, 4, 104};
+    auto file = fx.cache->open(source->identity(), source->size(), source, fx.engine);
+    auto ledger = fx.ledger();
+    uint64_t anchor = 63 * kChunk;  // The setup record is past the unpinned victim run.
+    CHECK(viewOk(fx.pin(*ledger, file, *source, anchor, 100), anchor, 100));
+    uint64_t warmFirst = stale ? 2 : 1;
+    uint64_t warmEnd = cold ? 23 : 4;
+    fx.warm(file, *source, warmFirst * kChunk, (warmEnd - warmFirst) * kChunk - 16);
+    if (stale) {
+      failDiscard = true;
+      source->fault = [](const ReadOp&, uint64_t) { return std::make_exception_ptr(std::runtime_error("injected")); };
+      CHECK(failedWith<std::runtime_error>(fx.pin(*ledger, file, *source, kChunk, 100).error));
+      CHECK_EQ(fx.cache->stats().staleChunks, (uint64_t)1);
+      source->fault = nullptr;
+      failDiscard = false;
+    }
+    // One shared account caps data and metadata. A resident submit prices the slot setup alone.
+    fx.engine->peak.store(fx.engine->used.load());
+    CHECK(viewOk(fx.pin(*ledger, file, *source, anchor, 100), anchor, 100));
+    fx.engine->limit = fx.engine->peak.load();
+
+    auto before = fx.cache->stats();
+    auto issued = source->ops();
+    // The mixed asks can restore a resident chunk or lose a stale chunk's data charge during reclaim.
+    uint64_t start = cold ? 32 * kChunk : 0;
+    uint64_t length = (cold ? 18 : 2) * kChunk - 16;
+    CHECK(viewOk(fx.pin(*ledger, file, *source, start, length), start, length));
+    auto after = fx.cache->stats();
+    uint64_t discarded = cold ? 20 : 2;
+    uint64_t restored = second == SecondChunk::RESIDENT;
+    CHECK_EQ(after.admissionAttempts, before.admissionAttempts + 1);
+    CHECK_EQ(after.retiredChunks, before.retiredChunks + discarded + restored);
+    CHECK_EQ(after.restoredChunks, before.restoredChunks + restored);
+    CHECK_EQ(after.discardedChunks, before.discardedChunks + discarded);
+    CHECK_EQ(after.staleChunks, (uint64_t)0);
+    CHECK_EQ(source->ops(), issued + (cold ? 18 : 1 + stale));
+    fx.cache->release(*ledger);
+  }
+}
+
+TEST(a_failed_contiguous_extension_reports_its_data_charge) {
+  CacheOptions options = smallOptions();
+  options.evict = false;
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("extension charge", 8 * kChunk);
+  source->form = {0, 2 * kChunk, 4, 104};
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  fx.alloc->limit = fx.alloc->used.load() + kChunk;
+  CacheRead reads[] = {fx.want(file, *source, 0, 100), fx.want(file, *source, kChunk, 100)};
+  Round round(2);
+  fx.cache->submit(*ledger, reads, {}, round.done());
+  CHECK(viewOk(round.slots[0], 0, 100));
+  CHECK(failedWith<CacheFullError>(round.slots[1].error));
+  try {
+    if (round.slots[1].error) std::rethrow_exception(round.slots[1].error);
+  } catch (const CacheFullError& error) {
+    CHECK_EQ(error.needed(), kChunk);
+  }
+  fx.cache->release(*ledger);
+}
+
 TEST(eviction_off_enforces_the_cap_and_evicts_nothing) {
   CacheOptions options = smallOptions();
   options.capacityBytes = capForTwentyChunks(options);

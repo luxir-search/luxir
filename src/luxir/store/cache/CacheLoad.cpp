@@ -295,9 +295,16 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         counters.advisoryDropped.fetch_add(1, std::memory_order_relaxed);
         return;
       }
-      // Size the one attempt to what the ask still lacks. Look at this chunk again on retry.
-      if (reclaimDemand(*demand, file.pin.chargeFor(c, last + 1) + fetchMetaBytes, lock)) continue;
-      throwFull(need + fetchMetaBytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
+      uint64_t needed = need + (extend ? 0 : fetchMetaBytes);
+      // Include the full remaining span: the pass can select protected pages or discard stale ones.
+      uint64_t target = file.pin.chargeFor(c, last + 1);
+      uint64_t remaining = (uint64_t)last + 1 - end;
+      uint64_t fetches = (!extend) + (remaining + file.readChunks - 1) / file.readChunks;
+      uint64_t fetchCharges;
+      if (__builtin_mul_overflow(fetches, fetchMetaBytes, &fetchCharges) ||
+          __builtin_add_overflow(target, fetchCharges, &target)) target = UINT64_MAX;
+      if (reclaimDemand(*demand, target, lock)) continue;
+      throwFull(needed, demand->observedPinned, demand->attempted, demand->drainBlocked);
     }
     if (!extend) {
       try {
