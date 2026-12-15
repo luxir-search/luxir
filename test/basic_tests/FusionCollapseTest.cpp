@@ -97,7 +97,7 @@ TEST_F(FusionCollapseTest, exhaustiveOracle) {
     for (int shape : {0, 1, 2}) for (std::string policy : {"expand", "group", "drop"}) {
       for (auto [sourceCollapse, fusionCollapse] : {
                std::pair{true, false}, {false, true}, {true, true}}) {
-        std::map<int64_t, float> rrf;
+        std::map<int64_t, double> sums;  // fusion sums in double and narrows once
         std::string sourceJson;
         for (size_t s = 0; s < sources.size(); s++) {
           std::set<Key> seen;
@@ -107,7 +107,7 @@ TEST_F(FusionCollapseTest, exhaustiveOracle) {
               auto identity = key(records.at(id), s == 0 ? shape : 1, policy);
               if (identity.empty() || !seen.insert(identity).second) continue;
             }
-            rrf[id] += 1.0f / (61 + rank++);
+            sums[id] += 1.0 / (61 + rank++);
             if (rank == 12) break;
           }
           if (s) sourceJson += ',';
@@ -115,6 +115,8 @@ TEST_F(FusionCollapseTest, exhaustiveOracle) {
           if (sourceCollapse) sourceJson += R"(,"collapse":)" + spec(s == 0 ? shape : 1, policy);
           sourceJson += '}';
         }
+        std::map<int64_t, float> rrf;
+        for (auto [id, sum] : sums) rrf[id] = (float)sum;
         std::vector<int64_t> ranked;
         int64_t eligible = 0;
         for (auto [id, score] : rrf) {

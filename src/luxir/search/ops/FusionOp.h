@@ -573,11 +573,14 @@ public:
       // every method.  A possible opt-in on fusion.collapse could instead fuse
       // each source's best rank per group, giving a product credit when its
       // text and vector matches land on different variants.
-      boost::unordered_flat_map<segdoc, float, SegdocHash> fused;
-      auto addRanks = [&](const auto& ranked, float weight) {
+      // Sums are kept in double and narrowed once below: a weight and a
+      // normalized score are finite floats, so no product or sum of them
+      // leaves the double range.
+      boost::unordered_flat_map<segdoc, double, SegdocHash> fused;
+      auto addRanks = [&](const auto& ranked, double weight) {
         for (int32_t rank = 0; rank < (int32_t)ranked.size(); rank++) {
           // 1-based rank; weighted RRF: weight / (k + rank).
-          fused[ranked[rank].doc] += weight / (float)((int64_t)op.rrfK + rank + 1);
+          fused[ranked[rank].doc] += weight / (double)((int64_t)op.rrfK + rank + 1);
         }
       };
       std::vector<float> normalized;
@@ -585,16 +588,8 @@ public:
         normalized.clear();
         for (auto& sd : scoreDocs) normalized.push_back(sd.score);
         normalize(op.sourceNormalizers[source], normalized);
-        // Saturating float sums: unbounded normalizations (none, z_score)
-        // can carry scores of either sign near the float limits, and an
-        // infinite sum could meet one of the other sign and turn NaN.
-        constexpr double big = std::numeric_limits<float>::max();
         double weight = op.sourceWeights[source];
-        for (size_t i = 0; i < scoreDocs.size(); i++) {
-          float& slot = fused[scoreDocs[i].doc];
-          float add = (float)std::clamp(weight * (double)normalized[i], -big, big);
-          slot = (float)std::clamp((double)slot + (double)add, -big, big);
-        }
+        for (size_t i = 0; i < scoreDocs.size(); i++) fused[scoreDocs[i].doc] += weight * (double)normalized[i];
       };
       [[maybe_unused]] std::vector<RankedHead> heads;
       for (size_t s = 0; s < op.sources.size(); s++) {
@@ -605,7 +600,7 @@ public:
           if (op.sources[s]->collapse != nullptr || op.sources[s]->diversify != nullptr) {
             heads.clear();
             appendCollapsedSource(*mc, heads);
-            if (op.method == Method::RRF) addRanks(heads, (float)weight);
+            if (op.method == Method::RRF) addRanks(heads, weight);
             else addScores(heads, s);
             continue;
           }
@@ -614,9 +609,9 @@ public:
           // Field-sorted collectors carry no relevance score; only RRF
           // accepts them.
           assert(op.method == Method::RRF);
-          addRanks(mc->fieldCollector->sort(), (float)weight);
+          addRanks(mc->fieldCollector->sort(), weight);
         } else if (op.method == Method::RRF) {
-          addRanks(mc->scoreCollector->sort(), (float)weight);
+          addRanks(mc->scoreCollector->sort(), weight);
         } else {
           assert(op.method == Method::LINEAR);
           addScores(mc->scoreCollector->sort(), s);
@@ -625,9 +620,12 @@ public:
 
       // Sort by fused score desc, segdoc asc as a stable tiebreaker.  A Calc
       // member (not a local): the emitter's getDoc/getScore callbacks read it,
-      // and a flow-controlled emitter can outlive this function.
+      // and a flow-controlled emitter can outlive this function.  Unbounded
+      // normalizations (none, z_score) can sum past the float range; the
+      // emitted score saturates at the largest finite float of its sign.
+      constexpr double big = std::numeric_limits<float>::max();
       fusedList.reserve(fused.size());
-      for (auto& [d, score] : fused) fusedList.emplace_back(d, score);
+      for (auto& [d, score] : fused) fusedList.emplace_back(d, (float)std::clamp(score, -big, big));
       std::sort(fusedList.begin(), fusedList.end(),
                 [](const auto& a, const auto& b) {
                   if (a.second != b.second) return a.second > b.second;

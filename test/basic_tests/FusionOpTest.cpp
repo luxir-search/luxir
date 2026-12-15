@@ -1441,6 +1441,16 @@ TEST_F(LinearFusionTest, normalizationsRankDifferently) {
                {"b", "a", "c", "d"}, {1.75f, 1.0f / 3 + 0.875f, 2.0f / 3 + 0.25f, 0.5f});
 }
 
+// A product past the float range does not cap the sum: lex puts b at 6e38
+// and vec brings it back to 3e38, above a's 5e37.  A total past the range
+// saturates, and c and d then tie.
+TEST_F(LinearFusionTest, sumsNarrowOnce) {
+  indexCorpus("main", 5);
+  constexpr float big = std::numeric_limits<float>::max();
+  expectResult(*run(join(LEX, VEC), R"("weights":{"lex":2e37,"vec":3e38},"linear":{"normalization":"none"})"),
+               {"b", "a", "c", "d"}, {3e38f, 5e37f, -big, -big});
+}
+
 TEST_F(LinearFusionTest, normalizationValidation) {
   indexCorpus("main", 5);
   auto expectError = [&](std::string_view linear, std::string_view msg) {
