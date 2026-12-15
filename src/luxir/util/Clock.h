@@ -5,8 +5,28 @@
 
 #include <chrono>
 #include <cstdint>
+#ifdef __APPLE__
+#include <time.h>
+#endif
 
 namespace luxir {
+
+// Monotonic clock for pricing short work in nanoseconds.
+#ifdef __APPLE__
+// libstdc++'s steady_clock reads CLOCK_MONOTONIC, which Darwin serves in whole microseconds.
+struct FineClock {
+  using duration = std::chrono::nanoseconds;
+  using rep = duration::rep;
+  using period = duration::period;
+  using time_point = std::chrono::time_point<FineClock>;
+  static constexpr bool is_steady = true;
+  static time_point now() noexcept {
+    return time_point(duration((rep)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)));
+  }
+};
+#else
+using FineClock = std::chrono::steady_clock;
+#endif
 
 inline int64_t currentEpochMillis() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -30,6 +30,7 @@
 #include "luxir/reader/Space.h"
 #include "luxir/search/FilterKey.h"
 #include "luxir/search/RequestMemTracker.h"
+#include "luxir/util/Clock.h"
 #include "luxir/util/Striped.h"
 
 namespace luxir {
@@ -513,7 +514,7 @@ public:
     void chargeLedger(Ledger& ledger, Accounting& accounting, std::mutex& mutex, Work work);
     void deferPopulation(size_t segmentOrd, Deferral reason = Deferral::FUNDING);
     void deferReaderPopulation(Deferral reason = Deferral::FUNDING);
-    void settle(size_t segmentOrd, uint64_t nanos, std::chrono::steady_clock::time_point started);
+    void settle(size_t segmentOrd, uint64_t nanos, FineClock::time_point started);
 
   public:
     ~Use();
@@ -624,7 +625,7 @@ public:
     struct Observation {
       std::unique_ptr<Timing[]> timing;
       std::shared_ptr<const void> snapshot;
-      std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+      FineClock::time_point started = FineClock::now();
 
       explicit Observation(size_t segments) : timing(std::make_unique<Timing[]>(segments)) {}
     };
@@ -649,7 +650,7 @@ public:
       Observation* previousObservation;
       size_t previousSegment;
       bool outermost;
-      std::chrono::steady_clock::time_point started;
+      FineClock::time_point started;
 
     public:
       SegmentScope(UseRegistry& registry, size_t segmentOrd);
@@ -734,7 +735,7 @@ private:
     };
     Mean absent;
     Mean served;
-    std::chrono::steady_clock::time_point completed;
+    FineClock::time_point completed;
     std::atomic_flag transition = ATOMIC_FLAG_INIT;
 
     void lock() {
