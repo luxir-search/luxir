@@ -13,6 +13,9 @@ namespace luxir::test {
 // Unset keeps the existing benchmark fixture; selected modes reopen the same immutable snapshot.
 std::string_view benchmarkReadMode();
 
+// Persist the fixture's segment layout across writer reopen and benchmark cells.
+void setBenchmarkSnapshotSchema(Collection& collection, api::SchemaDef schema = {});
+
 class BenchmarkReadIndex {
   std::filesystem::path temporary;
   std::shared_ptr<StorageMemory> node;

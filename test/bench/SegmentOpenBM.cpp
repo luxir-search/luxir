@@ -322,10 +322,12 @@ void BM_ExactTermRead(benchmark::State& state) {
 // Times weight/pool cleanup; instruction counts also include read-scope cleanup.
 void BM_ExactWeight(benchmark::State& state, int mode) {
   TestReadScope reads;
-  LuxirNode node;
-  CollectionHelper helper(node);
   int docsPerSegment = unit_tests ? 128 : 4096;
-  ASSERT_NO_FATAL_FAILURE(addSegments(helper, 2, docsPerSegment, 3, false, 0, "needle neighbor"));
+  CollectionHelper helper(std::format("bench_exact_v2_s2_d{}", docsPerSegment));
+  if (!helper.indexMatchesShape(std::vector<int32_t>(2, docsPerSegment))) {
+    setBenchmarkSnapshotSchema(helper.collection());
+    ASSERT_NO_FATAL_FAILURE(addSegments(helper, 2, docsPerSegment, 3, false, 0, "needle neighbor"));
+  }
   auto writer = helper.getIndexWriter();
   BenchmarkReadIndex benchmarkReads(*writer);
   auto reader = benchmarkReads.reader();
@@ -376,18 +378,20 @@ BENCHMARK_CAPTURE(BM_ExactWeight, combined_filter, 6)->UseManualTime();
 
 void BM_ExactRequest(benchmark::State& state, int mode) {
   TestReadScope reads;
-  LuxirNode node;
-  CollectionHelper helper(node);
   int segments = mode == 4 ? 10 : 2;
-  if (mode == 4) helper.getIndexWriter()->setMergeFactor(segments + 2);
-  ASSERT_NO_FATAL_FAILURE(addSegments(helper, segments, unit_tests ? 128 : 4096, 3, false, 0, "needle neighbor"));
+  int docsPerSegment = unit_tests ? 128 : 4096;
+  CollectionHelper helper(std::format("bench_exact_v2_s{}_d{}", segments, docsPerSegment));
+  if (!helper.indexMatchesShape(std::vector<int32_t>(segments, docsPerSegment))) {
+    setBenchmarkSnapshotSchema(helper.collection());
+    ASSERT_NO_FATAL_FAILURE(addSegments(helper, segments, docsPerSegment, 3, false, 0, "needle neighbor"));
+  }
   BenchmarkReadIndex benchmarkReads(*helper.getIndexWriter());
   ASSERT_EQ((size_t)segments, benchmarkReads.reader()->segments().size());
   InstructionCounter instructions;
   for (auto _ : state) {
     BenchTimer timer(state);
     {
-      auto request = localReq(node.getSearchEngine());
+      auto request = localReq(helper.getSearchEngine());
       request->reader = benchmarkReads.reader();
       if (mode == 3) request->topDocs("term").matchQuery("field0_w", "needle").fields({"id", "_score_"}).limit(5).getScores();
       else if (mode == 0 || mode == 2) request->topDocs("term").matchQuery("field0_w", "needle").fields({"_score_"}).limit(5).getScores();

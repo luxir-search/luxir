@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "bench/luxir_bench.h"
+#include "bench/ThreadPerf.h"
 #include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/index/OrdColWriter.h"
 #include "luxir/reader/OrdinalReadObserver.h"
@@ -18,6 +19,7 @@
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/random.h"
 #include "luxir/util/Signal.h"
+#include "test/BenchmarkReadIndex.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -1286,9 +1288,10 @@ Footprints baselineFootprints(const BaselineCell& cell, const BaselineExtents& e
       bool oldStored = cell.stored && (name == "stored_chunks" || name == "stored_first_docs"
           || name == "stored_offsets" || name == "stored_names" || name == "stored_dictionary");
       bool oldId = idPage && name == "id_ordinals";
-      bool deadTerm = cell.dead(extents.segments.at(file))
+      bool deadTerm = (cell.dead(extents.segments.at(file)) || cell.shape == Shape::OR_ABSENT_PHRASE)
           && (name == "first_docs" || name == "second_docs" || name == "norms" || name == "presence"
-              || (cell.shape == Shape::ABSENT_PHRASE && (name == "first_pos" || name == "second_pos")));
+              || ((cell.shape == Shape::ABSENT_PHRASE || cell.shape == Shape::OR_ABSENT_PHRASE)
+                  && (name == "first_pos" || name == "second_pos")));
       if (oldStored || oldId || deadTerm) {
         ReadExtent extent(sizes.at(file), part.offset, part.bytes);
         addChunks(parentProjected, file, part.offset, extent.protectedLength(), chunk);
@@ -2237,6 +2240,620 @@ void BM_DeepColdQueue(benchmark::State& state) {
   }
 }
 
+constexpr int intersectionDocs = 1 << 18;
+constexpr uint64_t intersectionChunk = 4096;
+constexpr std::string_view intersectionBody = "postings_w";
+constexpr std::string_view intersectionLead = "lead_w";
+constexpr std::string_view commonA = "common_a";
+constexpr std::string_view commonB = "common_b";
+constexpr std::string_view missingPhrase = "phrase_missing";
+constexpr std::string_view presentPhrase = "phrase_present";
+
+enum class IntersectionShape { AND2, AND3, FILTER, FAR_DOCS, FAR, PHRASE, OR, DEAD_OR, PRESENT_OR };
+
+struct IntersectionCell {
+  IntersectionShape shape;
+  const char* name;
+  int df = 4;
+  bool spread = true;
+
+  bool scores() const { return shape >= IntersectionShape::FAR; }
+  std::string lead() const { return std::format("lead_{}_{}", df, spread ? "spread" : "clustered"); }
+};
+
+constexpr IntersectionCell intersectionCells[] = {
+    {IntersectionShape::AND2, "and2_docs"}, {IntersectionShape::AND3, "and3_docs"},
+    {IntersectionShape::FILTER, "filter_docs", 4, false}, {IntersectionShape::FAR_DOCS, "far_seek_docs"},
+    {IntersectionShape::FAR, "far_seek"}, {IntersectionShape::PHRASE, "phrase"},
+    {IntersectionShape::OR, "or"}, {IntersectionShape::DEAD_OR, "or_absent_phrase"},
+    {IntersectionShape::PRESENT_OR, "or_present_phrase"}};
+
+std::vector<int32_t> leadDocs(int df, bool spread) {
+  std::vector<int32_t> docs;
+  for (int i = 0; i < df; ++i) {
+    int band = spread ? i / (df / 4) : 0;
+    docs.push_back(513 + band * (intersectionDocs / 4 + 1) + i % (spread ? df / 4 : df));
+  }
+  return docs;
+}
+
+bool containsA(int32_t doc) { return doc % 4 != 0; }
+bool containsB(int32_t doc) { return doc % 4 == 1 || doc % 4 == 2; }
+
+void buildIntersection(CollectionHelper& helper, int segments, bool large) {
+  auto writer = helper.getIndexWriter();
+  std::vector<int32_t> shape(segments, intersectionDocs);
+  if (helper.indexMatchesShape(shape)) return;
+  require(writer->snapshots.readers.getReader()->segments().empty(), "unexpected existing intersection snapshot");
+  SchemaBuilder schema;
+  for (auto name : {intersectionBody, intersectionLead}) {
+    auto& field = schema.field(std::string(name));
+    field.type = api::FieldDef::FieldClass::TEXT;
+    field.stored = false;
+    schema.analyzer(field, "whitespace");
+  }
+  setBenchmarkSnapshotSchema(helper.collection(), schema.def());
+  writer->perInverterRamBytes = 256ULL << 20;
+
+  std::vector<std::string> leads(intersectionDocs);
+  for (int df : {4, 128, 1024}) {
+    for (bool spread : {false, true}) {
+      IntersectionCell geometry{IntersectionShape::AND2, "and2_docs", df, spread};
+      auto term = geometry.lead();
+      for (int doc : leadDocs(df, spread)) leads[doc] += term + " ";
+    }
+  }
+  std::array<std::string, 64> text;
+  for (int i = 0; i < (int)text.size(); ++i) {
+    if (containsA(i)) for (int rep = 0; rep < 1 + i / 8; ++rep) text[i] += " common_a";
+    if (containsB(i)) for (int rep = 0; rep < 1 + i / 16; ++rep) text[i] += " common_b";
+  }
+  std::vector<std::string> deletes;
+  for (int segment = 0; segment < segments; ++segment) {
+    SplitMix64 frequencies(17);
+    SplitMix64 vocabulary(71);
+    for (int start = 0; start < intersectionDocs; start += 1024) {
+      std::vector<Doc> batch;
+      batch.reserve(1024);
+      for (int doc = start; doc < start + 1024; ++doc) {
+        auto row = flatdoc("id", docId(segment, doc));
+        auto bodyText = text[(doc % 8) + (frequencies() % 8) * 8];
+        if (doc == 513 || doc == 514) {
+          bodyText += " common_a phrase_present";
+          // Keep the single-segment cell dead and give multi-segment cells a live twin.
+          if (segment == segments - 1 && segments > 1) bodyText += " common_a phrase_missing";
+        }
+        if (doc < (large ? 8192 : 512)) {
+          std::format_to(std::back_inserter(bodyText), " t{:016x}{:016x}", vocabulary(), vocabulary());
+        }
+        if (!bodyText.empty()) row.emplace_back(std::string(intersectionBody), std::move(bodyText));
+        auto leadText = leads[doc];
+        if (doc % 8 < 4) leadText += " aa_spacing aa_spacing aa_spacing";
+        if (doc < (large ? 8192 : 512)) {
+          std::format_to(std::back_inserter(leadText), " t{:016x}{:016x}", vocabulary(), vocabulary());
+        }
+        if (!leadText.empty()) row.emplace_back(std::string(intersectionLead), std::move(leadText));
+        batch.push_back(std::move(row));
+      }
+      auto result = helper.indexAll(batch);
+      require(result.success && !result.total_errors, "failed to write intersection fixture: " + result.error_message);
+    }
+    helper.commit();
+    deletes.push_back(docId(segment, 513));
+  }
+  auto result = helper.deleteByIds(deletes);
+  require(result.success && !result.total_errors, "failed to delete fixture matches: " + result.error_message);
+  helper.commit();
+}
+
+LocalReqHandle intersectionRequest(SearchEngine& engine, const std::shared_ptr<IndexReader>& reader,
+                                   const IntersectionCell& cell, bool ids = false) {
+  auto req = localReq(engine);
+  req->reader = reader;
+  auto& top = req->topDocs().countLimit().documentFormat(api::DocFormat::COLUMNS);
+  int64_t idLimit = (2 * cell.df + 4) * (int64_t)reader->segments().size();
+  if (cell.scores()) {
+    top.limit(ids ? idLimit : 10).getScores();
+    if (ids) top.fields({"id", "_score_"});
+    else top.fields({"_score_"});
+  } else top.limit(ids ? idLimit : 0);
+  if (ids && !cell.scores()) {
+    top.fields({"id"});
+    qb::sort(top, "id");
+  }
+  auto& mr = top.mr();
+  auto lead = qb::match(mr, intersectionLead, cell.lead());
+  auto a = qb::match(mr, intersectionBody, commonA);
+  auto b = qb::match(mr, intersectionBody, commonB);
+  auto phrase = qb::phraseWords(mr, intersectionBody,
+      {commonA, cell.shape == IntersectionShape::DEAD_OR ? missingPhrase : presentPhrase});
+  switch (cell.shape) {
+    case IntersectionShape::AND2:
+      top.rawQuery() = qb::boolean(mr, {lead, a});
+      break;
+    case IntersectionShape::AND3:
+      top.rawQuery() = qb::boolean(mr, {a, b, lead});
+      break;
+    case IntersectionShape::FILTER:
+    case IntersectionShape::FAR_DOCS:
+    case IntersectionShape::FAR:
+      top.rawQuery() = lead;
+      top.filter(a);
+      break;
+    case IntersectionShape::PHRASE:
+      top.rawQuery() = phrase;
+      break;
+    case IntersectionShape::OR:
+      top.rawQuery() = qb::boolean(mr, {}, {lead, qb::match(mr, intersectionLead, "lead_4_clustered")}, {}, {}, 1);
+      break;
+    case IntersectionShape::DEAD_OR:
+    case IntersectionShape::PRESENT_OR:
+      top.rawQuery() = qb::boolean(mr, {}, {phrase, lead}, {}, {}, 1);
+      break;
+  }
+  return req;
+}
+
+std::set<std::string> intersectionIds(const IntersectionCell& cell, int segments) {
+  auto leads = leadDocs(cell.df, cell.spread);
+  std::set<std::string> expected;
+  for (int segment = 0; segment < segments; ++segment) {
+    auto add = [&](int doc) {
+      if (doc != 513) expected.insert(docId(segment, doc));
+    };
+    for (int doc : leads) {
+      if (cell.shape == IntersectionShape::OR || cell.shape == IntersectionShape::DEAD_OR
+          || cell.shape == IntersectionShape::PRESENT_OR) add(doc);
+      else if (cell.shape != IntersectionShape::PHRASE && containsA(doc)
+               && (cell.shape != IntersectionShape::AND3 || containsB(doc))) add(doc);
+    }
+    if (cell.shape == IntersectionShape::OR) {
+      for (int doc : leadDocs(4, false)) add(doc);
+    }
+    if (cell.shape == IntersectionShape::PHRASE || cell.shape == IntersectionShape::PRESENT_OR
+        || (cell.shape == IntersectionShape::DEAD_OR && segments > 1 && segment == segments - 1)) add(514);
+  }
+  return expected;
+}
+
+void checkIntersectionIds(LocalReq& request, const std::set<std::string>& expected) {
+  require(request.ok(), request.errorMsg());
+  std::set<std::string> ids;
+  size_t rows = 0;
+  for (const auto* response : request.responses) {
+    auto* list = response->proto.ops.at("q")->docList();
+    if (!list->row_count) continue;
+    auto values = std::get<api::ColStr>(list->columns.at("id").kind).v;
+    rows += values.size();
+    ids.insert(values.begin(), values.end());
+  }
+  require(ids == expected && rows == expected.size() && request.getMatchCount("q") == (int64_t)expected.size(),
+          "intersection answer differs from the writer's ids");
+}
+
+using IntersectionRange = std::tuple<std::string, PartKind, uint64_t, uint64_t>;
+using IntersectionRanges = std::set<IntersectionRange>;
+
+struct IntersectionOracle {
+  IntersectionRanges whole;
+  IntersectionRanges window;
+  uint64_t wholeBytes = 0;
+  uint64_t windowBytes = 0;
+  size_t landings = 0;
+};
+
+bool intersectionProduct(PartKind kind) {
+  return kind == PartKind::DOCS || kind == PartKind::POSITIONS ||
+      kind == PartKind::NORMS || kind == PartKind::DOCS_BITMAP;
+}
+
+// The first posting at or after a target determines the landing group, even
+// in a gap. The ranks come from the fixture writer and never from a query cursor.
+void intersectionGroups(IntersectionOracle& oracle, const IntersectionRange& whole, const TermsEnum::PostingsState& state,
+                        std::span<const int32_t> written, std::span<const int32_t> targets, bool spread) {
+  require((size_t)state.docFreq == written.size(), "common term changed df");
+  int groups = PostingsGroupTable::groupCount(state.docFreq);
+  int width = PostingsGroupTable::entryBytes(state.hasFreqs, state.hasPositions);
+  uint64_t entries = groups * width;
+  const auto& [file, kind, start, size] = whole;
+  require(groups >= 16 && entries < size, "common term needs at least 16 groups");
+  const char* table = state.docIS.ptr(state.docsEnd - entries);
+  uint64_t frontier = state.hasFreqs ? PostingsGroupTable::frontierEnd(table + entries) : 0;
+  require(frontier < size - entries, "bad group frontier length");
+  for (int group = 0; group < groups; ++group) {
+    size_t rank = std::min((size_t)(group + 1) * PostingsGroupTable::DOCS_PER_GROUP, written.size()) - 1;
+    require(PostingsGroupTable::read<4>(table + group * width) == (uint32_t)written[rank],
+            "docs are not in writer rank order");
+  }
+  auto offset = [&](int group) {
+    return group == groups ? size - entries - frontier : PostingsGroupTable::read<5>(table + group * width + 4);
+  };
+  oracle.window.emplace(file, kind, start + size - entries, entries);
+  int prevGroup = -1;
+  uint64_t prevEndChunk = 0;
+  const int32_t* rank = written.data();
+  size_t landings = 0;
+  for (int32_t target : targets) {
+    rank = screaming::gallopLowerBound(rank, written.data() + written.size(), target);
+    if (rank == written.data() + written.size()) break;
+    int group = (int)(rank - written.data()) / PostingsGroupTable::DOCS_PER_GROUP;
+    if (group == prevGroup) continue;
+    uint64_t begin = start + offset(group);
+    uint64_t end = start + offset(group + 1);
+    require(begin < end && end <= start + size - entries - frontier, "group outside term body");
+    require(prevGroup < 0 || begin / intersectionChunk > prevEndChunk + 1,
+            "spread groups need at least one intervening cache chunk");
+    oracle.window.emplace(file, kind, begin, end - begin);
+    prevGroup = group;
+    prevEndChunk = (end + 15) / intersectionChunk;
+    ++landings;
+  }
+  require(landings == (spread ? 4 : 1), "wrong number of distinct lead landing groups");
+  oracle.landings += landings;
+}
+
+IntersectionOracle intersectionOracle(IndexReader& reader, const IntersectionCell& cell, bool large) {
+  TestReadScope scope;
+  IntersectionOracle oracle;
+  auto leads = leadDocs(cell.df, cell.spread);
+  std::vector<int32_t> writtenA, writtenB;
+  for (int32_t doc = 0; doc < intersectionDocs; ++doc) {
+    if (containsA(doc)) writtenA.push_back(doc);
+    if (containsB(doc)) writtenB.push_back(doc);
+  }
+  const auto lead = cell.lead();
+  const bool phrase = cell.shape == IntersectionShape::PHRASE || cell.shape >= IntersectionShape::DEAD_OR;
+  const bool hasA = cell.shape != IntersectionShape::OR;
+  size_t phraseSegments = 0;
+  for (auto& segment : reader.segments()) {
+    require(segment.maxDoc() == intersectionDocs, "intersection segment size changed");
+    auto& postings = segment.postingsReader();
+    auto& core = segment.segmentCore();
+    auto range = [&](PartKind kind, field_parts::Slice slice) {
+      return IntersectionRange{Postings::getIndexFileName(core.segmentName(), slice.location.filenum()),
+                               kind, slice.location.offset(), slice.bytes};
+    };
+    auto add = [&](PartKind kind, field_parts::Slice slice) {
+      if (!slice.bytes) return;
+      auto extent = range(kind, slice);
+      oracle.whole.insert(extent);
+      oracle.window.insert(std::move(extent));
+    };
+    for (auto name : {intersectionBody, intersectionLead}) {
+      const auto* field = postings.fieldInfo(name);
+      require(field && field->terms() && field->terms()->runs.size() == 1, "intersection field layout changed");
+      require((field->terms()->dictionaryBlocks().bytes > TermReadResolver::SMALL_DICTIONARY_BYTES) == large,
+              "intersection dictionary took the wrong routing branch");
+      MemPool pool;
+      TermsEnum terms(pool, postings, *field);
+      auto term = [&](std::string_view word, bool positions, bool landings = false) {
+        if (!terms.seek(word)) {
+          require(word == missingPhrase, "required intersection term missing");
+          return false;
+        }
+        auto state = terms.postingsState();
+        const auto& run = field->terms()->runs.front();
+        auto docs = run.docs.subSlice(state.docsStart, state.docsEnd - state.docsStart);
+        if (word == lead) require(state.docFreq == cell.df, "lead df changed");
+        if (docs.bytes && landings) {
+          auto whole = range(PartKind::DOCS, docs);
+          oracle.whole.insert(whole);
+          intersectionGroups(oracle, whole, state, word == commonA ? writtenA : writtenB, leads, cell.spread);
+        } else add(PartKind::DOCS, docs);
+        if (positions) {
+          auto [start, end] = terms.positionsExtent();
+          add(PartKind::POSITIONS, run.positions.subSlice(start, end - start));
+        }
+        return true;
+      };
+      if (name == intersectionBody && hasA) {
+        term(commonA, phrase, !cell.scores());
+        if (cell.shape == IntersectionShape::AND3) term(commonB, false, true);
+        if (phrase) {
+          bool found = term(cell.shape == IntersectionShape::DEAD_OR ? missingPhrase : presentPhrase, true);
+          phraseSegments += found;
+          add(PartKind::NORMS, field->normsValues(segment.maxDoc()));
+          if (field->docsWithField != segment.maxDoc()) add(PartKind::DOCS_BITMAP, field->docsBitmap());
+        }
+      }
+      if (name == intersectionLead && cell.shape != IntersectionShape::PHRASE) {
+        term(lead, false);
+        if (cell.shape == IntersectionShape::OR) term("lead_4_clustered", false);
+        if (cell.scores()) {
+          add(PartKind::NORMS, field->normsValues(segment.maxDoc()));
+          if (field->docsWithField != segment.maxDoc()) add(PartKind::DOCS_BITMAP, field->docsBitmap());
+        }
+      }
+    }
+  }
+  if (phrase) {
+    size_t expected = cell.shape == IntersectionShape::DEAD_OR ? reader.segments().size() > 1 : reader.segments().size();
+    require(phraseSegments == expected, "missing/present phrase witness changed");
+  }
+  for (const auto& extent : oracle.whole) oracle.wholeBytes += std::get<3>(extent);
+  for (const auto& extent : oracle.window) oracle.windowBytes += std::get<3>(extent);
+  return oracle;
+}
+
+void intersectionGeometry(benchmark::State& state, const IntersectionOracle& oracle) {
+  state.counters["whole_product_bytes"] = oracle.wholeBytes;
+  state.counters["projected_product_bytes"] = oracle.windowBytes;
+  state.counters["landing_groups"] = oracle.landings;
+}
+
+void checkIntersectionRoute(const LocalReq& request, const IntersectionCell& cell, int segments) {
+  require(request.ok(), request.errorMsg());
+  require(SkipStats::docBlocksDecoded || SkipStats::groupTableConsults ||
+          (cell.shape == IntersectionShape::OR || cell.shape == IntersectionShape::PHRASE ||
+           (cell.shape == IntersectionShape::DEAD_OR && segments == 1)),
+          "intersection skipped the postings reader");
+}
+
+void warmIntersection(benchmark::State& state, IntersectionCell cell) {
+  CollectionHelper helper("bench_docs_intersection_v2_s1_small");
+  buildIntersection(helper, 1, false);
+  auto& writer = *helper.getIndexWriter();
+  BenchmarkReadIndex direct(writer, "mmap", intersectionChunk);
+  auto oracle = intersectionOracle(*direct.reader(), cell, false);
+  intersectionGeometry(state, oracle);
+  auto mode = benchmarkReadMode();
+  if (mode.empty()) mode = "mmap";
+  BenchmarkReadIndex measured(writer, mode, intersectionChunk);
+  auto expected = intersectionIds(cell, 1);
+  auto& engine = helper.getSearchEngine();
+  {
+    auto reference = intersectionRequest(engine, direct.reader(), cell, true);
+    reference->execute(-2);
+    checkIntersectionIds(*reference, expected);
+    auto ids = intersectionRequest(engine, measured.reader(), cell, true);
+    ids->execute(-2);
+    checkIntersectionIds(*ids, expected);
+    if (cell.scores()) require(answer(*ids, "q", true) == answer(*reference, "q", true), "ordered scores differ");
+  }
+  {
+    SkipStatsScope stats;
+    auto probe = intersectionRequest(engine, measured.reader(), cell);
+    probe->execute(-2);
+    checkIntersectionRoute(*probe, cell, 1);
+    require(probe->getMatchCount("q") == (int64_t)expected.size(), "wrong measured count");
+    auto protection = !measured.engine() ? "none" : env("LUXIR_BENCH_HEADROOM") == "0" ? "recorded" : "headroom";
+    require(std::string_view(probe->readScope.protection()) == protection, "wrong warm read protection");
+    state.counters["decoded_doc_blocks"] = SkipStats::docBlocksDecoded;
+    state.counters["group_consults"] = SkipStats::groupTableConsults;
+  }
+#ifdef __linux__
+  PerfCounts perf;
+  bool counting = perf.start();
+#endif
+  for (auto _ : state) {
+    auto req = intersectionRequest(engine, measured.reader(), cell);
+    req->execute(-2);
+    benchmark::DoNotOptimize(req->docList());
+  }
+#ifdef __linux__
+  if (counting) {
+    auto sample = perf.stop();
+    if (sample.running) state.counters["instructions/request"] = sample.instructions * sample.scale() / state.iterations();
+  }
+#endif
+  require(measured.stayedWarm(), "measured reader fetched from source");
+}
+
+// Files pack several kinds. Charge each kind the overlap with its submitted
+// ranges and count calls/ops that overlap it. The file totals include padding.
+void collectIntersectionSourceKinds(const IntersectionRanges& submitted,
+                                    const MeasuredDirectory::Mark& open, const MeasuredDirectory::Mark& cold,
+                                    std::map<std::string, double>& totals) {
+  using Extents = std::vector<std::pair<uint64_t, uint64_t>>;
+  std::map<std::pair<std::string, PartKind>, Extents> byKind;
+  for (const auto& [file, kind, offset, bytes] : submitted) byKind[{file, kind}].emplace_back(offset, offset + bytes);
+  for (const auto& [key, extents] : byKind) {
+    const auto& [file, kind] = key;
+    const auto& after = cold.at(file);
+    const auto& before = open.at(file);
+    auto prefix = std::string(logicalKindNames[(size_t)kind]) + "_source_";
+    std::set<uint64_t> calls;
+    for (size_t i = before.submissions.size(); i < after.submissions.size(); ++i) {
+      auto op = after.submissions[i];
+      uint64_t next = op.offset;
+      for (auto [start, end] : extents) {
+        start = std::max(start, next);
+        end = std::min(end, op.offset + op.length);
+        if (start < end) {
+          totals[prefix + "bytes"] += end - start;
+          next = end;
+        }
+      }
+      if (next != op.offset) {
+        totals[prefix + "ops"]++;
+        calls.insert(op.round);
+      }
+    }
+    totals[prefix + "calls"] += calls.size();
+  }
+}
+
+void coldIntersection(benchmark::State& state, IntersectionCell cell, int segments, bool large) {
+  CollectionHelper helper(std::format("bench_docs_intersection_v2_s{}_{}", segments, large ? "large" : "small"));
+  buildIntersection(helper, segments, large);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto mode = env("LUXIR_BENCH_COLD_SOURCE", "ram");
+  require(mode == "ram" || mode == "fs", "intersection cold source must be ram or fs");
+  std::optional<SourceDirectory> fs;
+  if (mode == "fs") fs.emplace();
+  auto below = fs ? fs->directory : std::make_shared<RAMDir>();
+  uint64_t indexBytes = 0;
+  for (const auto& file : snapshot.files) {
+    below->copyFile(writer->dir, file.name);
+    indexBytes += file.size;
+  }
+  auto direct = std::make_shared<IndexReader>(*below, snapshot);
+  require(direct->segments().size() == (size_t)segments &&
+          direct->liveDocs() == (int64_t)segments * (intersectionDocs - 1), "lost segments or deletes");
+  auto oracle = intersectionOracle(*direct, cell, large);
+  intersectionGeometry(state, oracle);
+  auto& engine = helper.getSearchEngine();
+  auto ids = intersectionIds(cell, segments);
+  auto identity = intersectionRequest(engine, direct, cell, true);
+  identity->execute(-2);
+  checkIntersectionIds(*identity, ids);
+  auto reference = intersectionRequest(engine, direct, cell);
+  reference->execute(-2);
+  require(reference->ok() && reference->getMatchCount("q") == (int64_t)ids.size(), "unexpected direct count");
+  auto check = [&](const LocalReq& req) {
+    require(req.ok(), req.errorMsg());
+    require(req.getMatchCount("q") == (int64_t)ids.size(), "wrong intersection count");
+    if (cell.scores()) require(answer(req, "q", false) == answer(*reference, "q", false), "scored answer changed");
+  };
+
+  ReadDelay delay;
+  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
+  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  require(delay.concurrency > 0, "source concurrency must be positive");
+  cache::CacheOptions options;
+  options.capacityBytes = 2 * indexBytes + (64ULL << 20);
+  options.chunkBytes = intersectionChunk;
+  options.headroom = false;
+  options.reclaimReserveBytes = 0;
+  std::map<std::string, double> totals;
+  for (auto _ : state) {
+    auto counted = std::make_shared<MeasuredDirectory>(below, snapshot.files, delay);
+    auto memory = std::make_shared<StorageMemory>();
+    auto storage = std::make_shared<CacheStorage>(options, memory);
+    auto core = std::make_shared<RoundCountingCore>(storage->engine(), counted->dispatch, counted.get());
+    auto trace = std::make_shared<LogicalTrace>();
+    TracedCacheDirectory directory(counted, trace, core, memory);
+    auto reader = std::make_shared<IndexReader>(directory, snapshot);
+    {
+      TestReadScope liveScope;
+      for (const auto& segment : reader->segments()) require(segment.liveDocs() != nullptr, "missing fixture delete");
+    }
+    auto open = counted->mark();
+    core->demands.clear();
+    core->rounds = core->sourceRounds = core->accountedCalls = 0;
+    trace->clear();
+    counted->dispatch->resetPeak();
+    uint64_t waits = 0;
+    uint64_t callsInWaves = 0;
+    uint64_t waveStart = 0;
+    auto onWave = [&](const TermReadResolver::WaveEvent& event) {
+      uint64_t calls = counted->dispatch->calls.load();
+      if (event.phase == TermReadResolver::WaveEvent::Phase::SEALED) waveStart = calls;
+      else {
+        callsInWaves += calls - waveStart;
+        waits += calls != waveStart;
+      }
+    };
+    TermReadResolver::Observer observer(onWave);
+    {
+      auto req = intersectionRequest(engine, reader, cell);
+      SkipStatsScope stats;
+      auto* old = TermReadResolver::setObserverForTests(&observer);
+      auto restore = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
+      auto start = std::chrono::steady_clock::now();
+      req->execute(-2);
+      state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+      check(*req);
+      checkIntersectionRoute(*req, cell, segments);
+      require(std::string_view(req->readScope.protection()) == "recorded", "cold request escaped recording");
+    }
+    auto cold = counted->mark();
+    uint64_t engineSubmits = core->rounds;
+    IntersectionRanges asks, submitted, allSubmitted;
+    for (const auto& ask : trace->entries()) {
+      if (intersectionProduct(ask.kind) && ask.extent.length())
+        asks.emplace(ask.file, ask.kind, ask.extent.offset(), ask.extent.length());
+    }
+    for (const auto& round : core->demands) {
+      for (const auto& demand : *round) {
+        allSubmitted.emplace(demand.file, demand.kind, demand.extent.offset(), demand.extent.length());
+        if (intersectionProduct(demand.kind)) {
+          require(demand.guarded, "failed intersection product read");
+          submitted.emplace(demand.file, demand.kind, demand.extent.offset(), demand.extent.length());
+        }
+      }
+    }
+    require(asks == oracle.whole, "logical products differ from independent whole-term oracle");
+    require(std::ranges::includes(oracle.whole, submitted), "unexpected submitted product extent");
+    for (const auto& [file, kind, offset, bytes] : submitted) {
+      totals[std::string(logicalKindNames[(size_t)kind]) + "_submitted_bytes"] += bytes;
+    }
+
+    {
+      auto req = intersectionRequest(engine, reader, cell);
+      req->execute(-2);
+      check(*req);
+    }
+    Sample sample;
+    std::map<std::string_view, uint64_t> unused;
+    collect(sample, open, cold, counted->mark(), cell.name, false, {}, unused);
+    require(sample.warmCalls == 0, "warm intersection made source reads");
+    require(callsInWaves == sample.calls, "intersection source call escaped a resolver wave");
+    require(waits == (large ? 3 : 2), "unexpected cold dependency depth");
+    auto cachedIds = intersectionRequest(engine, reader, cell, true);
+    cachedIds->execute(-2);
+    checkIntersectionIds(*cachedIds, ids);
+    if (cell.scores()) require(answer(*cachedIds, "q", true) == answer(*identity, "q", true), "ordered scores differ");
+    collectIntersectionSourceKinds(allSubmitted, open, cold, totals);
+    totals["dependent_waits"] += waits;
+    totals["engine_submits"] += engineSubmits;
+    totals["calls"] += sample.calls;
+    totals["ops"] += sample.ops;
+    totals["bytes"] += sample.bytes;
+    totals["warm_calls"] += sample.warmCalls;
+    for (const auto& [file, after] : cold) {
+      auto suffix = file.substr(file.rfind('_') + 1);
+      auto& before = open.at(file);
+      totals["file_" + suffix + "_calls"] += after.calls - before.calls;
+      totals["file_" + suffix + "_ops"] += after.ops - before.ops;
+      totals["file_" + suffix + "_bytes"] += after.bytes - before.bytes;
+    }
+  }
+  for (const auto& [name, value] : totals) state.counters[name] = value / state.iterations();
+}
+
+void registerIntersectionCells() {
+  auto wrap = [](benchmark::State& state, auto run) {
+    try {
+      run();
+    } catch (const std::exception& error) {
+      state.SkipWithError(error.what());
+      if (unit_tests) ADD_FAILURE() << error.what();
+    }
+  };
+  auto warm = [=](IntersectionCell cell, std::string name) {
+    benchmark::RegisterBenchmark("BM_DocsIntersection/" + name, [=](benchmark::State& state) {
+      wrap(state, [&] { warmIntersection(state, cell); });
+    })->UseRealTime();
+  };
+  auto cold = [=](IntersectionCell cell, std::string name) {
+    for (int segments : {1, 2, 10}) {
+      for (bool large : {false, true}) {
+        auto label = std::format("BM_ColdRequest/{}/segments:{}/dict:{}/intersection",
+            name, segments, large ? "large" : "small");
+        benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+          wrap(state, [&] { coldIntersection(state, cell, segments, large); });
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+  };
+  for (auto cell : intersectionCells) {
+    warm(cell, cell.name);
+    cold(cell, cell.name);
+  }
+  for (int df : {4, 128, 1024}) {
+    for (bool spread : {true, false}) {
+      if (df == 4 && spread) continue;
+      IntersectionCell cell{IntersectionShape::AND2, "and2_docs", df, spread};
+      auto name = std::format("{}/df:{}/{}", cell.name, df, spread ? "spread" : "clustered");
+      warm(cell, name);
+      cold(cell, name);
+    }
+  }
+}
+
 void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids,
                     OrdFormat idFormat = OrdFormat::AUTO) {
   try {
@@ -2260,6 +2877,7 @@ const bool registered = [] {
     }
     benchmark::RegisterBenchmark("Tuning/BM_DeepColdQueue", BM_DeepColdQueue)->UseRealTime()->Unit(benchmark::kMillisecond);
   }
+  registerIntersectionCells();
   const std::pair<const char*, Shape> shapes[] = {
       {"term", Shape::TERM}, {"phrase", Shape::PHRASE}, {"or4", Shape::OR4}, {"and2", Shape::AND2},
       {"two_ops", Shape::TWO_OPS}, {"term_range", Shape::TERM_RANGE}, {"count", Shape::COUNT}};

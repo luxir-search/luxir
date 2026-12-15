@@ -9,6 +9,8 @@
 #include <tbb/task_group.h>
 
 #include "bench/luxir_bench.h"
+#include "bench/ThreadPerf.h"
+#include "test/BenchmarkReadIndex.h"
 #include "luxir/search/OrdMap.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -357,10 +359,16 @@ static void BM_QueryConj(benchmark::State& state, int64_t nDocs, std::string_vie
     buildBenchIndex(helper, nDocs, docsPerSeg);
   }
 
+  BenchmarkReadIndex index(*helper.getIndexWriter());
+#ifdef __linux__
+  PerfCounts perf;
+  bool counting = perf.start();
+#endif
   int64_t fp = -1;
   for (auto _ : state) {
     auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
     req->collection("main");
+    if (!benchmarkReadMode().empty()) req->reader = index.reader();
     auto& topDocs = req->topDocs("q");
 
     // field1:0 AND field2:0 (both required/scoring).  Clause order is irrelevant;
@@ -385,6 +393,13 @@ static void BM_QueryConj(benchmark::State& state, int64_t nDocs, std::string_vie
     fp = ret;
   }
 
+#ifdef __linux__
+  if (counting) {
+    auto sample = perf.stop();
+    if (sample.running) state.counters["instructions/request"] = sample.instructions * sample.scale() / state.iterations();
+  }
+#endif
+  if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
   state.counters["matches"] = fp;
   state.counters["reused"] = reuseIndex;
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
