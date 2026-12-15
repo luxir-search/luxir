@@ -838,10 +838,13 @@ TEST_F(ReplicationFollowerTest, barriersCountFsAndRamAndReadYourWrite) {
     EXPECT_NE(std::string::npos, search.body().find("\"found\":1"));
   }
   auto partial = httpRequest(sourcePort, http::verb::post, "/collections/main/_update",
-      R"({"docs":[{"id":"partial"}],"commit":{"wait_for_replicas":{"count":3},"wait_for_replicas_timeout_ms":5000}})");
+      R"({"docs":[{"id":"partial"}],"commit":{"wait_for_replicas":{"count":3},"wait_for_replicas_timeout_ms":100}})");
   glz::generic json; ASSERT_FALSE(glz::read_json(json, partial.body()));
   EXPECT_EQ(3, json["replicas"]["wanted"].get<double>());
-  EXPECT_EQ(2, json["replicas"]["serving"].get<double>());
+  // Three of two can never serve, so the barrier always runs out its timeout;
+  // how many replicas caught up inside it depends on load. The count-2 barrier
+  // below checks that both serve.
+  EXPECT_LE(json["replicas"]["serving"].get<double>(), 2);
   EXPECT_EQ("timed_out", json["replicas"]["outcome"].get<std::string>());
   auto ndjson = httpRequest(sourcePort, http::verb::post, "/collections/main/_update",
       "{\"id\":\"end\"}\n{\"_end_\":{\"commit\":{\"wait_for_replicas\":{\"count\":2},\"commit_within_ms\":60000}}}\n", "application/x-ndjson");
