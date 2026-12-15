@@ -339,7 +339,7 @@ struct RetrievalBatch::OrdinalRun {
   struct Input {
     field_parts::Slice slice;
     LinearPack::Window window;
-    OrdColReader::PredictedBlockInfo prediction{};
+    std::optional<OrdColReader::Points::CheckedBlock> prediction;
     size_t first = 0, end = 0; // Interval of rows served by this input.
     size_t slot = 0;
 
@@ -358,8 +358,8 @@ struct RetrievalBatch::OrdinalRun {
 
   OrdinalRun(PostingsReader& reader, const DecodedFieldRecord& field, OrdinalOutput output,
              std::pmr::memory_resource& scratch)
-      : reader(&reader), field(&field), points(field, reader.maxDoc()), output(output),
-        knownPresent(points.allPresent()), hits(&scratch), inputs(&scratch) {}
+      : reader(&reader), field(&field), points(field, reader.core(), reader.maxDoc()), output(output),
+        knownPresent(points.allDocsPresent()), hits(&scratch), inputs(&scratch) {}
 
   ReadRange range(const Input& input) const { return reader->core().part(input.slice, PartKind::COLUMN).whole(); }
 
@@ -369,7 +369,7 @@ struct RetrievalBatch::OrdinalRun {
 
   bool pending() const { return needsMetadata || !inputs.empty(); }
 
-  void addInput(size_t index, const OrdColReader::PredictedBlockInfo& prediction) {
+  void addInput(size_t index, const std::optional<OrdColReader::Points::CheckedBlock>& prediction) {
     int32_t doc = hits[index].doc;
     bool predicted = points.predicted();
     if (!inputs.empty()) {
@@ -382,7 +382,7 @@ struct RetrievalBatch::OrdinalRun {
         return;
       }
     }
-    auto [window, slice] = predicted ? points.residualWindow(doc, prediction) : points.directWindow(doc);
+    auto [window, slice] = predicted ? points.residualWindow(doc % OrdColReader::BLOCK_SIZE, *prediction) : points.directWindow(doc);
     inputs.push_back({slice, window, prediction, index, index + 1});
   }
 
@@ -399,7 +399,7 @@ struct RetrievalBatch::OrdinalRun {
       auto hit = hitAt(i);
       if (hit.doc != lastDoc) {
         ord = points.predicted()
-            ? points.predictedOrd(hit.doc, input.prediction, values.select64(hit.doc % OrdColReader::BLOCK_SIZE))
+            ? points.predictedOrd(hit.doc % OrdColReader::BLOCK_SIZE, *input.prediction, values.select64(hit.doc % OrdColReader::BLOCK_SIZE))
             : points.directOrd(hit.doc, values);
         lastDoc = hit.doc;
       }
@@ -418,15 +418,16 @@ struct RetrievalBatch::OrdinalRun {
       return;
     }
     auto predictions = points.bindMetadata(metadata);
+    std::optional<OrdColReader::Points::CheckedBlock> previous;
     for (size_t i = 0; i < count;) {
       uint64_t block = hitAt(i).doc / OrdColReader::BLOCK_SIZE;
-      auto info = predictions.blockAt(block);
+      previous = predictions.blockAt(block, previous ? &*previous : nullptr);
       int64_t start = block * OrdColReader::BLOCK_SIZE;
       size_t end = before(i + 1, count, start + OrdColReader::BLOCK_SIZE, hitAt);
       while (i < end) {
-        auto [window, slice] = points.residualWindow(hitAt(i).doc, info);
+        auto [window, slice] = points.residualWindow(hitAt(i).doc % OrdColReader::BLOCK_SIZE, *previous);
         size_t next = before(i + 1, end, start + window.end, hitAt);
-        visit(Input{slice, window, info, i, next});
+        visit(Input{slice, window, previous, i, next});
         i = next;
       }
     }
@@ -468,10 +469,10 @@ struct RetrievalBatch::OrdinalRun {
         auto metadata = reads.view(metadataSlot);
         if (unlimited) {
           ReadScopeAccess pins(batch.req.readScope);
-          OrdColReader::Points::Cursor cursor(points, reader->core(), pins, metadata);
+          OrdColReader::Points::Cursor::Bound cursor(reader->core(), pins, points.bindMetadata(metadata));
           for (size_t i = 0; i < hits.size(); ++i) {
             auto hit = hits[i];
-            int32_t ord = cursor.ordAt<true>(hit.doc);
+            int32_t ord = cursor.ordAt(hit.doc);
             if (ord == OrdColReader::Points::Cursor::MISS) addInput(i, cursor.prediction());
             else if (ord) writeValue(hit, ord);
           }
@@ -507,7 +508,7 @@ RetrievalBatch::OrdinalSource RetrievalBatch::ordinalSource(PostingsReader& read
 RetrievalBatch::OrdinalSource::OrdinalSource(RetrievalBatch& batch, PostingsReader& reader,
                                              const DecodedFieldRecord& field, size_t rows) try {
   int32_t maxDoc = reader.maxDoc();
-  if (!OrdColReader::Points::supports(field, maxDoc)) return;
+  if (!OrdColReader::Points::addressableByDoc(field, maxDoc)) return;
   auto& req = batch.req;
   points = true;
   if (req.hasReadPinLimit() || req.testForceOrdinalPoints) return;
@@ -593,7 +594,7 @@ void RetrievalBatch::OrdinalSource::dropCover() noexcept {
 void RetrievalBatch::OrdinalMisses::Delete::operator()(OrdinalRun* run) const noexcept { delete run; }
 
 void RetrievalBatch::deferOrdinalPoint(OrdinalMisses& misses, PostingsReader& reader, const DecodedFieldRecord& field,
-    int32_t doc, uint32_t row, const OrdColumnFormat::PredictedBlockInfo& prediction, OrdinalOutput output) {
+    int32_t doc, uint32_t row, const std::optional<OrdColReader::Points::CheckedBlock>& prediction, OrdinalOutput output) {
   if (!misses.run) misses.run.reset(new OrdinalRun(reader, field, output, scratch));
   auto& run = *misses.run;
   size_t index = run.hits.size();

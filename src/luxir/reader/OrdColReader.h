@@ -83,9 +83,9 @@ private:
     uint64_t block = (uint64_t)index / BLOCK_SIZE;
     uint32_t rankInBlock = (uint32_t)((uint64_t)index % BLOCK_SIZE);
     PredictedBlockInfo info = blockInfo(block);
-    uint32_t residual = LinearPack::select32(blocks + info.payloadOffset,
-                                             rankInBlock, info.bits,
-                                             LinearPack::mask32(info.bits));
+    uint32_t residual = info.bits ? LinearPack::select32(blocks + info.payloadOffset,
+                                                        rankInBlock, info.bits,
+                                                        LinearPack::mask32(info.bits)) : 0;
     int64_t value = OrdColumnFormat::predict(info, rankInBlock) + residual;
     assert(value >= 0 && value <= INT32_MAX);
     return (uint32_t)value;
@@ -480,28 +480,48 @@ public:
 
 };
 
-// Catalog-only access to single-valued ordinal columns addressed by doc ID.
+// Catalog-only geometry and validation for points in the encoded ordinal stream.
 class OrdColReader::Points {
   field_parts::Slice values;
   field_parts::Slice metadata;
   uint64_t count;
-  int32_t numTerms;
+  SegmentReadContext context;
+  uint32_t minOrdinal; // Zero is reserved unless DOC_ID encodes missing entries.
+  uint32_t ordinalRange; // Inclusive upper bound after subtracting minOrdinal.
   uint8_t width;
   bool dense;
 
-  static uint64_t coveredEnd(uint64_t count, uint64_t index, uint8_t width) {
-    if (!width) return count;
-    uint64_t bits = (index + 1) * width;
-    return std::min(count, (bits + 7) / 8 * 8 / width);
+  [[noreturn]] void invalid(std::string_view reason) const {
+    context.invalid(reason, "ordinal column");
+  }
+
+  uint64_t checkedIndex(int64_t index) const {
+    if ((uint64_t)index >= count) [[unlikely]] invalid("encoded index outside the column");
+    return index;
   }
 
   static LinearPack::Window pointWindow(uint64_t count, uint64_t index, uint8_t width) {
-    return LinearPack::window(count, index, coveredEnd(count, index, width), width);
+    if (!width) return LinearPack::window(count, index, count, width);
+    uint64_t lastBit = (index + 1) * width;
+    uint64_t end = std::min(count, (lastBit + 7) / 8 * 8 / width);
+    return LinearPack::window(count, index, end, width);
   }
 
-  int32_t checkedOrd(int64_t ordinal) const {
-    assert(ordinal >= 0 && ordinal <= numTerms && (ordinal || !dense));
+  [[gnu::always_inline]] int32_t checkedOrd(uint64_t ordinal) const {
+    if (ordinal - minOrdinal > ordinalRange) [[unlikely]] {
+      invalid("encoded ordinal outside the dictionary");
+    }
     return (int32_t)ordinal;
+  }
+
+  [[gnu::always_inline]] static uint64_t reconstruct(
+      const PredictedBlockInfo& info, uint32_t rank, uint32_t residual) {
+    // The scaled term has magnitude <= 2^61, and the intercept <= 2^63.
+    // Adding a uint32 residual therefore cannot wrap a negative result into
+    // the legal uint32 range. Only the low word of the shifted product is needed.
+    static_assert(BLOCK_SIZE <= 1u << (OrdColumnFormat::BLOCK_SLOPE_SHIFT - 2));
+    return (uint64_t)(((__int128)rank * info.scaledSlope) >> OrdColumnFormat::BLOCK_SLOPE_SHIFT)
+        + (uint64_t)info.intercept + residual;
   }
 
 public:
@@ -512,73 +532,123 @@ public:
     field_parts::Slice slice;
   };
 
-  static bool supports(const DecodedFieldRecord& field, int32_t maxDoc) {
+  static bool addressableByDoc(const DecodedFieldRecord& field, int32_t maxDoc) {
     return field.ordColumn() && !field.endValueRanks() &&
         (field.docsWithField == maxDoc || field.ordColumn()->indexing == field_parts::OrdIndexing::DOC_ID);
   }
 
-  Points(const DecodedFieldRecord& field, int32_t maxDoc)
-      : values(field.ordColumn()->values()), metadata(field.ordBlockMetadata(maxDoc)),
-        count(maxDoc), numTerms((int32_t)field.indexedTotals().numTerms),
-        width(OrdColumnFormat::width(numTerms)), dense(field.docsWithField == maxDoc) {
-    assert(supports(field, maxDoc));
+  Points(const field_parts::OrdColumn& column, int32_t maxDoc, int32_t docsWithField,
+         int64_t numValues, uint32_t numTerms, SegmentReadContext context = {})
+      : values(column.values()), count(field_parts::OrdColumn::encodedCount(column.indexing, maxDoc, numValues)),
+        context(context), minOrdinal(docsWithField == maxDoc || column.indexing == field_parts::OrdIndexing::RANK),
+        ordinalRange(numTerms ? numTerms - minOrdinal : 0), width(OrdColumnFormat::width(numTerms)), dense(docsWithField == maxDoc) {
+    if (count && minOrdinal && !numTerms) [[unlikely]] invalid("ordinal column has no terms");
+    metadata = field_parts::ordBlockMetadata(column, count);
   }
 
-  bool allPresent() const { return dense; }
+  Points(const DecodedFieldRecord& field, const SegmentCore& core, int32_t maxDoc)
+      : Points(*field.ordColumn(), maxDoc, field.docsWithField, field.numValues,
+               (uint32_t)field.indexedTotals().numTerms,
+               segmentReadContext(core, field, field.ordColumn()->location.filenum())) {}
+
+  bool allDocsPresent() const { return dense; }
+  bool positiveEntries() const { return minOrdinal != 0; }
   bool predicted() const { return metadata.has_value(); }
 
   Value directWindow(int64_t index) const {
-    auto window = pointWindow(count, index, width);
+    if (width && count > (UINT64_MAX - 7) / width) [[unlikely]] invalid("packed bit extent overflows");
+    auto window = pointWindow(count, checkedIndex(index), width);
     return {window, values.subSlice(window.offset, window.bytes)};
   }
 
   field_parts::Slice metadataSlice() const { return metadata; }
 
+  field_parts::Slice recordSlice(uint64_t block) const {
+    if (block >= metadata.bytes / sizeof(PredictedBlockInfo)) [[unlikely]] invalid("prediction block outside the column");
+    return metadata.subSlice(block * sizeof(PredictedBlockInfo), sizeof(PredictedBlockInfo));
+  }
+
+  class CheckedBlock {
+    friend class Points;
+    PredictedBlockInfo info;
+    uint64_t number;
+    uint64_t endOffset;
+
+    CheckedBlock(PredictedBlockInfo info, uint64_t number, uint64_t endOffset)
+        : info(info), number(number), endOffset(endOffset) {}
+
+  public:
+    const PredictedBlockInfo& record() const { return info; }
+    uint64_t block() const { return number; }
+  };
+
+  CheckedBlock decodeRecord(uint64_t block, ReadView record, const CheckedBlock* previous = nullptr) const {
+    if (block >= metadata.bytes / sizeof(PredictedBlockInfo) ||
+        record.size() != sizeof(PredictedBlockInfo) || !record.data()) [[unlikely]] {
+      invalid("prediction record view does not match its extent");
+    }
+    PredictedBlockInfo info;
+    memcpy(&info, record.data(), sizeof(info));
+    if (info.bits > 32 || info.payloadOffset > values.bytes) [[unlikely]] {
+      invalid("invalid prediction width or payload offset");
+    }
+    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - block * BLOCK_SIZE);
+    uint64_t bytes = LinearPack::packedByteSize(span, info.bits);
+    if (bytes > values.bytes - info.payloadOffset) [[unlikely]] {
+      invalid("prediction block exceeds the payload");
+    }
+    uint64_t end = info.payloadOffset + bytes;
+    if ((!block && info.payloadOffset) ||
+        (block + 1 == metadata.bytes / sizeof(info) && end != values.bytes) ||
+        (previous &&
+         ((previous->number + 1 == block && previous->endOffset != info.payloadOffset) ||
+          (block + 1 == previous->number && end != previous->info.payloadOffset)))) [[unlikely]] {
+      invalid("discontinuous prediction payload");
+    }
+    return CheckedBlock(info, block, end);
+  }
+
   class Predictions {
     friend class Points;
     const Points& points;
-    const char* records;
+    const char* records; // Base of the validated whole table.
 
-    Predictions(const Points& points, ReadView metadata) : points(points), records(metadata.data()) {}
+    Predictions(const Points& points, const char* records) : points(points), records(records) {}
 
   public:
-    PredictedBlockInfo blockAt(uint64_t block) const {
-      uint64_t first = block * BLOCK_SIZE;
-      assert(block < (points.count + BLOCK_SIZE - 1) / BLOCK_SIZE);
-      PredictedBlockInfo info;
-      memcpy(&info, records + block * sizeof(info), sizeof(info));
-      uint64_t span = std::min<uint64_t>(BLOCK_SIZE, points.count - first);
-      if (info.bits > 32 || info.payloadOffset > points.values.bytes ||
-          LinearPack::packedByteSize(span, info.bits) > points.values.bytes - info.payloadOffset) {
-        throw SegmentCorruptError("ordinal prediction record exceeds its payload");
+    const Points& geometry() const { return points; }
+
+    CheckedBlock blockAt(uint64_t block, const CheckedBlock* previous = nullptr) const {
+      if (block >= points.metadata.bytes / sizeof(PredictedBlockInfo)) [[unlikely]] {
+        points.invalid("prediction block outside the column");
       }
-      return info;
+      return points.decodeRecord(block, ReadView(records + block * sizeof(PredictedBlockInfo), sizeof(PredictedBlockInfo)),
+                                 previous);
     }
   };
 
   Predictions bindMetadata(ReadView view) const {
-    if (!predicted() || view.size() != metadata.bytes || !view.data()) {
-      throw std::out_of_range("invalid ordinal prediction metadata view");
+    if (!predicted() || view.size() != metadata.bytes || !view.data()) [[unlikely]] {
+      invalid("prediction table view does not match its extent");
     }
-    return Predictions(*this, view);
+    return Predictions(*this, view.data());
   }
 
-  Value residualWindow(int64_t index, const PredictedBlockInfo& info) const {
-    assert(index >= 0 && (uint64_t)index < count && info.bits <= 32);
-    uint64_t rank = index % BLOCK_SIZE;
-    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - (index - rank));
-    auto window = pointWindow(span, rank, info.bits);
-    return {window, values.subSlice(info.payloadOffset + window.offset, window.bytes)};
+  Value residualWindow(uint32_t rank, const CheckedBlock& block) const {
+    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - block.number * BLOCK_SIZE);
+    if (rank >= span) [[unlikely]] invalid("encoded index outside the prediction block");
+    auto window = pointWindow(span, rank, block.info.bits);
+    return {window, values.subSlice(block.info.payloadOffset + window.offset, window.bytes)};
   }
 
   int32_t directOrd(int64_t index, const LinearPack::PackedView& view) const {
     return checkedOrd(view.select64(index));
   }
 
-  int32_t predictedOrd(int64_t index, const PredictedBlockInfo& info, uint32_t residual = 0) const {
-    auto prediction = OrdColumnFormat::predict(info, index % BLOCK_SIZE);
-    assert(prediction <= INT64_MAX - residual);
-    return checkedOrd(prediction + residual);
+  int32_t predictedOrd(uint32_t rank, const CheckedBlock& block, uint32_t residual = 0) const {
+    // Callers select a local rank from a checked point window or cursor.
+    if (rank >= BLOCK_SIZE) [[unlikely]] invalid("encoded index outside the prediction block");
+    return checkedOrd(reconstruct(block.info, rank, residual));
   }
 };
 

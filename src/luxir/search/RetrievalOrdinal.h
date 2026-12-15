@@ -46,7 +46,7 @@ template<class Output>
 }
 
 template<bool Multiple, auto Read, class Output, class Miss>
-inline bool loadOrdinalRows(auto& ordinals, const Miss& miss, FieldType& fieldType,
+[[gnu::always_inline]] inline bool loadOrdinalRows(auto& ordinals, const Miss& miss, FieldType& fieldType,
     std::span<uint32_t> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
     std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
     const Output& output, RetrievalBatch& retrieval, RetrievalBatch::Dictionary& dictionary) {

@@ -49,7 +49,7 @@ static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord
     };
     if (whole) {
       // A bound column has one ordinal per present doc and is dense or indexed by doc ID.
-      assert(OrdColReader::Points::supports(info, postings.maxDoc()));
+      assert(OrdColReader::Points::addressableByDoc(info, postings.maxDoc()));
       OrdColReader::PointOrds values(ordinals);
       if (info.ordColumn()->mode == field_parts::OrdMode::DIRECT) {
         load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::DIRECT>>(values);

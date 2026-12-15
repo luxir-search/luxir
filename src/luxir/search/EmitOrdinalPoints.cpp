@@ -8,13 +8,13 @@
 
 namespace luxir::retrieval {
 
-template<bool Predicted, class Output>
-static bool loadPointRows(OrdColReader::Points::Cursor& cursor, RetrievalBatch::OrdinalMisses& misses,
+template<class Cursor, class Output>
+[[gnu::always_inline]] static inline bool loadPointRows(Cursor& cursor, RetrievalBatch::OrdinalMisses& misses,
     PostingsReader& postings, const DecodedFieldRecord& info, FieldType& fieldType,
     std::span<uint32_t> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
     std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr, const Output& output,
     RetrievalBatch& retrieval, RetrievalBatch::Dictionary& dictionary) {
-  constexpr auto read = &OrdColReader::Points::Cursor::ordAt<Predicted>;
+  constexpr auto read = &Cursor::ordAt;
   auto miss = [&](int32_t doc, uint32_t row) {
     retrieval.deferOrdinalPoint(misses, postings, info, doc, row, cursor.prediction(),
         {single, multiple, present, &mr, ordinalWriter<Output>(),
@@ -43,7 +43,7 @@ void loadPointOrdinals(SearchRequest& req, PostingsReader& postings, const Decod
     retrieval.deferOrdinalRows(postings, info, rows, segDocs, deferredOutput());
     return;
   }
-  OrdColReader::Points points(info, postings.maxDoc());
+  OrdColReader::Points points(info, postings.core(), postings.maxDoc());
   ReadScopeAccess pins(req.readScope);
   ReadView metadata;
   if (points.predicted()) {
@@ -62,12 +62,13 @@ void loadPointOrdinals(SearchRequest& req, PostingsReader& postings, const Decod
   RetrievalBatch::OrdinalMisses misses;
   bool knownPresent;
   {
-    OrdColReader::Points::Cursor cursor(points, postings.core(), pins, metadata);
     if (points.predicted()) {
-      knownPresent = loadPointRows<true>(cursor, misses, postings, info, fieldType, rows, segDocs, single, multiple,
+      OrdColReader::Points::Cursor::Bound cursor(postings.core(), pins, points.bindMetadata(metadata));
+      knownPresent = loadPointRows(cursor, misses, postings, info, fieldType, rows, segDocs, single, multiple,
                                         present, mr, output, retrieval, dictionary);
     } else {
-      knownPresent = loadPointRows<false>(cursor, misses, postings, info, fieldType, rows, segDocs, single, multiple,
+      OrdColReader::Points::Cursor cursor(points, postings.core(), pins);
+      knownPresent = loadPointRows(cursor, misses, postings, info, fieldType, rows, segDocs, single, multiple,
                                          present, mr, output, retrieval, dictionary);
     }
   }

@@ -769,13 +769,13 @@ TEST_P(RetrievalBatchTest, OrdinalCoverGeometryAndLifetime) {
     auto& postings = cached->segments().front().postingsReader();
     auto& core = postings.core();
     const auto& field = *postings.fieldInfo(name);
-    ASSERT_TRUE(OrdColReader::Points::supports(field, postings.maxDoc()));
+    ASSERT_TRUE(OrdColReader::Points::addressableByDoc(field, postings.maxDoc()));
     auto values = field.ordColumn()->values();
     auto range = core.part(values, PartKind::COLUMN).whole();
     uint64_t first = values.location.offset() / chunk;
     uint64_t last = (range.extent().offset() + range.extent().protectedLength() - 1) / chunk;
     size_t chunks = last - first + 1;
-    OrdColReader::Points points(field, postings.maxDoc());
+    OrdColReader::Points points(field, postings.core(), postings.maxDoc());
     size_t hitCount = 64;
     if (useRowBound) {
       ASSERT_GT(chunks, 2u);
@@ -1725,7 +1725,7 @@ TEST_P(RetrievalBatchTest, FiniteMultivalueSpillUsesTheExtentFromWarmOffsets) {
   auto& oracle = direct->segments().front().postingsReader();
   const auto& field = *oracle.fieldInfo("labels");
   ASSERT_TRUE(field.endValueRanks());
-  ASSERT_FALSE(OrdColReader::Points::supports(field, oracle.maxDoc()));
+  ASSERT_FALSE(OrdColReader::Points::addressableByDoc(field, oracle.maxDoc()));
   auto values = field.ordColumn()->values();
   auto table = field.termBlockOffsets();
   constexpr uint64_t cap = 48 * 1024;
@@ -1912,9 +1912,9 @@ TEST_P(RetrievalBatchTest, ColdResidualAndLocatedBlocksShareTheSecondWave) {
   ASSERT_GT(field.terms()->dictionaryBytes, 65536u);
   {
     TestReadScope read;
-    OrdColReader::Points points(field, postings.maxDoc());
+    OrdColReader::Points points(field, postings.core(), postings.maxDoc());
     auto predictions = points.bindMetadata(postings.core().slice(points.metadataSlice(), PartKind::COLUMN_INDEX));
-    EXPECT_EQ(0, predictions.blockAt(residualHits[1] / OrdColReader::BLOCK_SIZE).bits);
+    EXPECT_EQ(0, predictions.blockAt(residualHits[1] / OrdColReader::BLOCK_SIZE).record().bits);
   }
   for (bool headroom : {false, true}) {
     if (headroom && !GetParam()) continue;
@@ -2078,7 +2078,7 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
         const auto& field = *postings.fieldInfo(name);
         auto values = field.ordColumn()->values();
         postings.core().slice(values, PartKind::COLUMN);
-        auto inlineRead = GetParam() ? values : OrdColReader::Points(field, postings.maxDoc()).directWindow(0).slice;
+        auto inlineRead = GetParam() ? values : OrdColReader::Points(field, postings.core(), postings.maxDoc()).directWindow(0).slice;
         expectedViews.emplace_back(inlineRead.location.offset(), inlineRead.bytes);
       }
     }
@@ -2251,7 +2251,7 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
     auto direct = std::make_shared<IndexReader>(*source, snapshot);
     auto& oracle = direct->segments().front().postingsReader();
     const auto& field = *oracle.fieldInfo("label_s");
-    OrdColReader::Points points(field, oracle.maxDoc());
+    OrdColReader::Points points(field, oracle.core(), oracle.maxDoc());
     ASSERT_EQ(predicted, points.predicted());
     auto metadata = points.metadataSlice();
     std::vector<field_parts::Slice> windows;
@@ -2260,7 +2260,7 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
       for (int doc : hits) {
         if (predicted) {
           auto records = points.bindMetadata(oracle.core().slice(metadata, PartKind::COLUMN_INDEX));
-          windows.push_back(points.residualWindow(doc, records.blockAt(doc / OrdColReader::BLOCK_SIZE)).slice);
+          windows.push_back(points.residualWindow(doc % OrdColReader::BLOCK_SIZE, records.blockAt(doc / OrdColReader::BLOCK_SIZE)).slice);
         } else {
           windows.push_back(points.directWindow(doc).slice);
         }

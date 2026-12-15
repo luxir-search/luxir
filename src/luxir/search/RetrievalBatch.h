@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-#include "luxir/codec/OrdColumnFormat.h"
+#include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/store/ReadScopeAccess.h"
 #include "luxir/search/RequestMemTracker.h"
@@ -284,7 +284,7 @@ public:
     explicit operator bool() const noexcept { return run != nullptr; }
   };
   void deferOrdinalPoint(OrdinalMisses& misses, PostingsReader& reader, const DecodedFieldRecord& field,
-                         int32_t doc, uint32_t row, const OrdColumnFormat::PredictedBlockInfo& prediction,
+                         int32_t doc, uint32_t row, const std::optional<OrdColReader::Points::CheckedBlock>& prediction,
                          OrdinalOutput output);
   void deferOrdinalRows(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                         std::span<const segdoc> segDocs, OrdinalOutput output);

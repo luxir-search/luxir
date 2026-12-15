@@ -1,9 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include <mutex>
-#include <set>
 #include <array>
+#include <mutex>
 #include <barrier>
 #include <cstdlib>
 #include <ctime>
@@ -500,7 +499,7 @@ static void BM_FieldLoad(benchmark::State& state, const std::vector<std::string>
   for (auto& segment : index.reader()->segments()) {
     auto& postings = segment.postingsReader();
     auto add = [&](const DecodedFieldRecord* field) {
-      if (field && OrdColReader::Points::supports(*field, postings.maxDoc())) {
+      if (field && OrdColReader::Points::addressableByDoc(*field, postings.maxDoc())) {
         auto values = field->ordColumn()->values();
         if (values.bytes) columns.push_back(postings.core().part(values, PartKind::COLUMN).whole());
       }
@@ -623,6 +622,243 @@ template<class Request>
 static void measurePage(benchmark::State& state, const BenchmarkReadIndex& index, const Request& request) {
   measurePage(state, [&] { return request(index.reader()); });
   if (!index.stayedWarm()) state.SkipWithError("cache fetched during warm measurement");
+}
+
+using OrdFixtureFormat = OrdColWriter::FormatOverride;
+
+static constexpr int32_t stringShapeDocs = 49160;
+
+static int32_t stringShapePageIndex(int32_t doc, bool shuffled) {
+  if (!shuffled) return doc;
+  return ((doc / 10 * 2399) % (stringShapeDocs / 10)) * 10 + doc % 10;
+}
+
+static bool stringShapePresent(std::string_view field, int32_t doc) {
+  if (field == "rank_low") return doc % 10 == 0;
+  if (field == "rank_near") return (doc % 100 * 37) % 100 < 49;
+  if (field == "rank_half") return doc % 10 < 5;
+  if (field == "tags_array") return doc % 10 == 0;
+  return true;
+}
+
+static void buildStringShape(CollectionHelper& helper, OrdFixtureFormat format) {
+  if (helper.indexMatchesShape(std::array{stringShapeDocs})) return;
+  helper.clear();
+  SchemaBuilder schema;
+  for (auto name : {"rank_low", "rank_near", "rank_half", "tags_set", "tags_array"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::STRING;
+    field.column = true;
+    if (std::string_view(name) == "tags_set") field.multi = api::FieldDef::MultiMode::SET;
+    if (std::string_view(name) == "tags_array") field.multi = api::FieldDef::MultiMode::ARRAY;
+  }
+  schema.set(helper.collection());
+  std::vector<Doc> docs;
+  docs.reserve(stringShapeDocs);
+  for (int32_t doc = 0; doc < stringShapeDocs; ++doc) {
+    auto id = std::format("{:05}", doc);
+    int32_t shuffled = stringShapePageIndex(doc, true);
+    auto row = flatdoc("id", id, "cluster10_s", doc < 10 ? "yes" : "no",
+                       "cluster100_s", doc < 100 ? "yes" : "no",
+                       "shuffle10_s", shuffled < 10 ? "yes" : "no",
+                       "shuffle100_s", shuffled < 100 ? "yes" : "no",
+                       "num_i", (int64_t)(doc % 1024), "label_s", id.substr(0, 2));
+    if (stringShapePresent("rank_low", doc)) row.emplace_back("rank_low", doc ? id : std::string());
+    if (stringShapePresent("rank_near", doc)) {
+      row.emplace_back("rank_near", std::format("{:05}", doc * 2399 % stringShapeDocs));
+    }
+    if (stringShapePresent("rank_half", doc)) row.emplace_back("rank_half", id);
+    if (format == OrdFixtureFormat::AUTO) {
+      row.emplace_back("tags_set", doc % 10 ? vecs("a") : vecs("z", "a", "c", "b"));
+      if (stringShapePresent("tags_array", doc)) {
+        int32_t count = doc == 0 ? 8193 : doc == 10 ? 1024 : doc % 30 == 0 ? 32 : 4;
+        std::vector<std::string> tags;
+        for (int32_t i = 0; i < count; ++i) tags.push_back(std::to_string((i & 1) ? 1 : (doc + 17) % 731));
+        row.emplace_back("tags_array", std::move(tags));
+      }
+    }
+    docs.push_back(std::move(row));
+  }
+  auto previous = OrdColWriter::setFormatOverrideForTests(format);
+  auto restore = scope_guard([&] { OrdColWriter::setFormatOverrideForTests(previous); });
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+}
+
+static void BM_FieldLoad(benchmark::State& state, const char* name, OrdFixtureFormat encoding,
+                         bool shuffled, bool mixed, api::DocFormat format, int32_t hits) {
+  auto suffix = encoding == OrdFixtureFormat::DIRECT ? "direct" :
+      encoding == OrdFixtureFormat::PREDICTED ? "predicted" : "auto";
+  CollectionHelper helper(std::string("bench_string_shapes_") + suffix);
+  buildStringShape(helper, encoding);
+  auto writer = helper.getIndexWriter();
+  auto direct = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, direct->segments().size());
+  auto& postings = direct->segments().front().postingsReader();
+  const auto* info = postings.fieldInfo(name);
+  ASSERT_TRUE(info && info->ordColumn());
+  const auto& ord = *info->ordColumn();
+  bool tags = std::string_view(name).starts_with("tags_");
+  bool docIndexed = std::string_view(name) == "rank_half";
+  ASSERT_EQ(tags, info->endValueRanks().has_value());
+  ASSERT_EQ(docIndexed ? field_parts::OrdIndexing::DOC_ID : field_parts::OrdIndexing::RANK, ord.indexing);
+  bool predicted = encoding == OrdFixtureFormat::PREDICTED ||
+      (encoding == OrdFixtureFormat::AUTO && !tags);
+  ASSERT_EQ(predicted ? field_parts::OrdMode::PREDICTED : field_parts::OrdMode::DIRECT, ord.mode);
+  DocsReader docs(postings, *info);
+  OrdColReader values(postings, *info);
+  std::vector<int32_t> selected;
+  int32_t present = 0;
+  bool differentRank = false;
+  std::set<int64_t> blocks;
+  int32_t total = 0;
+  std::vector<std::vector<std::string>> expectedValues;
+  for (int32_t doc = 0; doc < stringShapeDocs; ++doc) {
+    bool expected = stringShapePresent(name, doc);
+    total += expected;
+    if (stringShapePageIndex(doc, shuffled) >= hits) continue;
+    selected.push_back(doc);
+    auto& row = expectedValues.emplace_back();
+    int32_t rank = docs.rankOf(doc);
+    ASSERT_EQ(expected, rank >= 0);
+    if (!expected) continue;
+    ++present;
+    differentRank |= rank != doc;
+    if (tags) {
+      if (std::string_view(name) == "tags_set") {
+        row = doc % 10 ? vecs("a") : vecs("a", "b", "c", "z");
+      } else {
+        int32_t count = doc == 0 ? 8193 : doc == 10 ? 1024 : doc % 30 == 0 ? 32 : 4;
+        for (int32_t i = 0; i < count; ++i) row.push_back(std::to_string((i & 1) ? 1 : (doc + 17) % 731));
+      }
+      auto [begin, end] = values.getStartEndValueRank(rank);
+      ASSERT_EQ(row.size(), end - begin);
+      for (auto i = begin / values.BLOCK_SIZE; i <= (end - 1) / values.BLOCK_SIZE; ++i) blocks.insert(i);
+    } else {
+      row.push_back(std::string_view(name) == "rank_near" ? std::format("{:05}", doc * 2399 % stringShapeDocs) :
+                    doc == 0 && std::string_view(name) == "rank_low" ? std::string() : std::format("{:05}", doc));
+      blocks.insert((docIndexed ? doc : rank) / values.BLOCK_SIZE);
+    }
+  }
+  ASSERT_EQ(total, info->docsWithField);
+  ASSERT_EQ((size_t)hits, selected.size());
+  std::string_view field(name);
+  size_t expectedBlocks = 1;
+  int32_t expectedPresent = hits;
+  if (field == "rank_low") {
+    expectedBlocks = shuffled ? 2 : 1;
+    expectedPresent = hits / 10;
+  } else if (field == "rank_near") {
+    expectedBlocks = shuffled ? 3 : 1;
+    expectedPresent = shuffled ? 51 : 6;
+  } else if (field == "rank_half") {
+    expectedBlocks = 4;
+    expectedPresent = 50;
+  } else if (field == "tags_array") {
+    expectedBlocks = 7;
+    expectedPresent = 10;
+  }
+  ASSERT_EQ(expectedPresent, present);
+  ASSERT_EQ(field != "tags_set" && !(hits == 10 && field == "rank_low"), differentRank);
+  ASSERT_EQ(expectedBlocks, blocks.size());
+  auto metadata = info->ordBlockMetadata(postings.maxDoc());
+  uint8_t maxWidth = 0;
+  if (predicted) {
+    auto table = postings.core().slice(metadata, PartKind::COLUMN_INDEX);
+    for (auto block : blocks) {
+      OrdColumnFormat::PredictedBlockInfo record;
+      memcpy(&record, table.data() + block * sizeof(record), sizeof(record));
+      if (field == "rank_low") {
+        ASSERT_EQ(0, record.bits);
+      } else {
+        ASSERT_EQ(15, record.bits);
+      }
+      maxWidth = std::max(maxWidth, record.bits);
+    }
+  }
+
+  BenchmarkReadIndex index(*writer);
+  std::vector<std::string> fields = {name};
+  if (mixed) fields.insert(fields.end(), {"id", "num_i", "label_s"});
+  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    const char* page = shuffled ? (hits == 10 ? "shuffle10_s" : "shuffle100_s") :
+                                 (hits == 10 ? "cluster10_s" : "cluster100_s");
+    req->topDocs().matchQuery(page, "yes").fields(fields).limit(hits).documentFormat(format);
+    req->execute(-2);
+    return req;
+  };
+  auto extract = [&](const api::DocList& list) {
+    std::vector<std::vector<std::string_view>> rows;
+    if (format == api::DocFormat::ROWS) {
+      for (const auto& row : list.docs) {
+        auto* entry = row.fields.find(name);
+        if (!entry) rows.emplace_back();
+        else if (tags) {
+          auto v = std::get<api::ArrStr>((*entry)->kind).v;
+          rows.emplace_back(v.begin(), v.end());
+        } else rows.push_back({std::get<std::string_view>((*entry)->kind)});
+      }
+    } else if (tags) {
+      for (const auto& row : std::get<api::ArrArrStr>(list.columns.at(name).kind).v) {
+        rows.emplace_back(row.v.begin(), row.v.end());
+      }
+    } else {
+      const auto& col = std::get<api::ColStr>(list.columns.at(name).kind);
+      for (auto v : col.v) rows.push_back(v == col.missing_val ? std::vector<std::string_view>() :
+                                                               std::vector<std::string_view>{v});
+    }
+    return rows;
+  };
+  {
+    auto expected = request(direct);
+    auto actual = request(index.reader());
+    ASSERT_OK(expected);
+    ASSERT_OK(actual);
+    auto assertPage = [&](const api::DocList& page) {
+      auto rows = extract(page);
+      ASSERT_EQ(expectedValues.size(), rows.size());
+      for (size_t i = 0; i < rows.size(); ++i) {
+        ASSERT_TRUE(std::ranges::equal(expectedValues[i], rows[i]));
+        if (!mixed) continue;
+        auto id = std::format("{:05}", selected[i]);
+        auto label = id.substr(0, 2);
+        if (format == api::DocFormat::ROWS) {
+          const auto& fields = page.docs[i].fields;
+          ASSERT_EQ(id, std::get<std::string_view>((*fields.find("id"))->kind));
+          ASSERT_EQ(label, std::get<std::string_view>((*fields.find("label_s"))->kind));
+          ASSERT_EQ(selected[i] % 1024, std::get<int64_t>((*fields.find("num_i"))->kind));
+        } else {
+          ASSERT_EQ(id, std::get<api::ColStr>(page.columns.at("id").kind).v[i]);
+          ASSERT_EQ(label, std::get<api::ColStr>(page.columns.at("label_s").kind).v[i]);
+          ASSERT_EQ(selected[i] % 1024, std::get<api::ColInt>(page.columns.at("num_i").kind).v[i]);
+        }
+      }
+    };
+    assertPage(*expected->docList());
+    assertPage(*actual->docList());
+  }
+  if (field == "rank_low" && hits == 10 && encoding == OrdFixtureFormat::DIRECT) {
+    for (const auto& view : {direct, index.reader()}) {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = view;
+      req->topDocs().matchQuery("cluster100_s", "yes").fields(fields).offset(10).limit(10).documentFormat(format);
+      req->execute(-2);
+      ASSERT_OK(req);
+      auto rows = extract(*req->docList());
+      ASSERT_EQ(10u, rows.size());
+      ASSERT_EQ(1u, rows[0].size());
+      ASSERT_EQ("00010", rows[0][0]);
+      for (size_t i = 1; i < rows.size(); ++i) ASSERT_TRUE(rows[i].empty());
+    }
+  }
+  state.counters["present_rows"] = present;
+  state.counters["encoded_blocks"] = blocks.size();
+  state.counters["predicted"] = predicted;
+  state.counters["selected_max_residual_bits"] = maxWidth;
+  state.counters["prediction_bytes"] = metadata.bytes;
+  state.counters["payload_bytes"] = ord.valuesBytes;
+  measurePage(state, index, request);
 }
 
 static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false,
@@ -1577,7 +1813,7 @@ static void threadedPredictedCover(benchmark::State& state) {
   ASSERT_EQ(1u, index.reader()->segments().size());
   auto& postings = index.reader()->segments().front().postingsReader();
   auto& field = *postings.fieldInfo("id");
-  ASSERT_TRUE(OrdColReader::Points::supports(field, postings.maxDoc()));
+  ASSERT_TRUE(OrdColReader::Points::addressableByDoc(field, postings.maxDoc()));
   const auto& column = *field.ordColumn();
   ASSERT_EQ(field_parts::OrdMode::PREDICTED, column.mode);
   ASSERT_GT(field.terms()->dictionaryBytes, cache::kResidentReadBytes);
@@ -2043,6 +2279,27 @@ LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, str_cols, FIELDS_STR, COLS);
 LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, str_rows, FIELDS_STR, ROWS);
 LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, mixed4_cols, FIELDS_MIXED, COLS);
 LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, mixed4_rows, FIELDS_MIXED, ROWS);
+
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_direct_clustered10_cols,
+    "rank_low", OrdFixtureFormat::DIRECT, false, false, COLS, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_direct_shuffled100_mixed_rows,
+    "rank_near", OrdFixtureFormat::DIRECT, true, true, ROWS, 100);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_zero_clustered100_rows,
+    "rank_low", OrdFixtureFormat::PREDICTED, false, false, ROWS, 100);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_zero_shuffled100_mixed_cols,
+    "rank_low", OrdFixtureFormat::PREDICTED, true, true, COLS, 100);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_residual_clustered10_mixed_cols,
+    "rank_near", OrdFixtureFormat::PREDICTED, false, true, COLS, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_residual_shuffled100_cols,
+    "rank_near", OrdFixtureFormat::PREDICTED, true, false, COLS, 100);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_auto_shuffled100_rows,
+    "rank_low", OrdFixtureFormat::AUTO, true, false, ROWS, 100);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, rank_half_doc_id_shuffled100_cols,
+    "rank_half", OrdFixtureFormat::DIRECT, true, false, COLS, 100);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, tags_set_clustered10_cols,
+    "tags_set", OrdFixtureFormat::AUTO, false, false, COLS, 10);
+LUXIR_BENCHMARK_CAPTURE(BM_FieldLoad, tags_array_shuffled100_mixed_rows,
+    "tags_array", OrdFixtureFormat::AUTO, true, true, ROWS, 100);
 
 LUXIR_BENCHMARK_CAPTURE(BM_NestedFieldLoad, whole_rows, NestedSelection::WHOLE, ROWS)->Arg(8)->Arg(4096);
 LUXIR_BENCHMARK_CAPTURE(BM_NestedFieldLoad, whole_cols, NestedSelection::WHOLE, COLS)->Arg(8)->Arg(4096);
