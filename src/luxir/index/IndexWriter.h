@@ -4,6 +4,7 @@
 #pragma once
 #include "luxir/util/Metrics.h"
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -159,10 +160,14 @@ public:
       : segId(segId), creatorEpoch(creatorEpoch), initialLiveEpoch(creatorEpoch),
         maxDoc(nDocs), liveDocs(nDocs), mergeRows(nDocs) {}
 
-    // The data files a merge rewrites: the base files, not the live docs file.
+    // The data files a merge rewrites: the base files, not the live docs file
+    // and not the shared files (sources), which a merge references rather
+    // than copies.
     uint64_t mergeBytes() const {
       uint64_t bytes = 0;
-      for (const auto& file : baseFiles) bytes += file.size;
+      for (const auto& file : baseFiles) {
+        if (!std::ranges::contains(sharedFiles, file.name, &FileDescriptor::name)) bytes += file.size;
+      }
       return bytes;
     }
     // The live share of mergeBytes: what a merge copies.
