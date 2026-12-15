@@ -5813,12 +5813,12 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
   ASSERT_TRUE(writer.finish(nullptr, &files));
   auto segment = SegmentCore::source(1, 1, writer.catalogRange(), 4, files);
 
-  enum class Scenario { COLD, FINITE, CANCEL, EMPTY, SAME_OWNER_EMPTY, LATE_HOLE, WARM, WARM_CANCEL, OVERFLOW };
+  enum class Scenario { COLD, FINITE, CANCEL, EMPTY, SAME_OWNER_EMPTY, LATE_HOLE, WARM, WARM_CANCEL, PIN_OVERFLOW };
   constexpr std::pair<Scenario, bool> cases[] = {
       {Scenario::COLD, false}, {Scenario::FINITE, false}, {Scenario::CANCEL, false},
       {Scenario::EMPTY, false}, {Scenario::EMPTY, true}, {Scenario::SAME_OWNER_EMPTY, true},
       {Scenario::LATE_HOLE, false}, {Scenario::LATE_HOLE, true}, {Scenario::WARM, false}, {Scenario::WARM, true},
-      {Scenario::WARM_CANCEL, false}, {Scenario::WARM_CANCEL, true}, {Scenario::OVERFLOW, false},
+      {Scenario::WARM_CANCEL, false}, {Scenario::WARM_CANCEL, true}, {Scenario::PIN_OVERFLOW, false},
   };
   for (auto [scenario, headroom] : cases) {
     if (headroom && !GetParam()) continue;
@@ -5841,7 +5841,7 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
     ASSERT_NE(info.docsBitmap().location.filenum(), info.endValueRanks().location.filenum());
     ASSERT_NE(info.endValueRanks().location.filenum(), info.numberColumn()->location.filenum());
     bool warmValues = scenario == Scenario::WARM || scenario == Scenario::WARM_CANCEL;
-    if (warmValues || scenario == Scenario::LATE_HOLE || empty || scenario == Scenario::OVERFLOW) {
+    if (warmValues || scenario == Scenario::LATE_HOLE || empty || scenario == Scenario::PIN_OVERFLOW) {
       TestReadScope warm;
       core->slice(info.docsBitmap(), PartKind::DOCS_BITMAP);
       if (!empty) core->slice(info.endValueRanks(), PartKind::COLUMN_INDEX);
@@ -5853,7 +5853,7 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
         else currentReadScope()->pin(payload.subrange(prefix * sizeof(int64_t), 128 * sizeof(int64_t)));
       }
     }
-    if (scenario == Scenario::OVERFLOW) {
+    if (scenario == Scenario::PIN_OVERFLOW) {
       // The first run validates its warm endpoints, then misses the value table.
       // Give the fresh run a cold endpoint engine and keep its numeric parts shared.
       auto coldCounts = cache();
