@@ -38,12 +38,18 @@ public:
   struct Shape {
     uint64_t preferredBytes;  // Zero means no preference.
     uint64_t maxBytes;  // Zero means no limit.
-    uint32_t concurrency;  // At least one; the source also bounds work across files.
+    uint32_t concurrency;  // At least one per file. The source bounds active work across files.
+    // Upper bound on additional retained bytes per cache op. Zero if inline or budgeted by the source.
+    uint32_t queuedBytes = 0;
   };
   virtual ~ReadSource() = default;
   virtual uint64_t size() const = 0;
   virtual const ReadIdentity& identity() const = 0;
-  // Copies the descriptors it needs; caller retains destinations and source through completion.
+  // Caller budgets pending work and retains destinations and source through completion.
+  // Copy needed descriptors and never wait for a worker slot. Do not report ordinary queue depth as EAGAIN.
+  // Before invoking done on any outcome, stop accessing the destination, free the storage counted in
+  // queuedBytes and release locks needed for resubmission. The cache may reuse the reservation, reissue
+  // the range or destroy the fetch inside done.
   virtual void read(std::span<const ReadOp> ops, ReadDone done) noexcept = 0;
   virtual Shape shape() const = 0;
 };

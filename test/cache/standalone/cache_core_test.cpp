@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 #include "TestSupport.h"
+#include "luxir/store/PreadReadSource.h"
 #include "luxir/store/cache/CoverSet.h"
 #include "luxir/store/cache/PinPath.h"
 #include "luxir/store/cache/RangeCache.h"
@@ -32,6 +33,7 @@
 
 #include <new>
 #include <sys/mman.h>
+#include <unistd.h>
 
 using namespace luxir;
 using namespace luxir::cache;
@@ -1434,6 +1436,150 @@ TEST(retries_wait_for_a_completion_when_ops_are_in_flight) {
   fx.cache->release(*ledger);
 }
 
+TEST(queued_source_bytes_are_reserved_once_per_planned_fetch) {
+  const uint64_t fetches = 32;
+  const uint32_t queuedBytes = 112;
+  auto run = [&](uint32_t extra) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("queued bytes", fetches * kChunk);
+    source->form = {0, kChunk / 2, 4, extra};
+    source->gated = true;
+    auto file = fx.open(source);
+    source->form.queuedBytes = 0;  // The reservation uses the shape captured at open.
+    auto first = fx.ledger(), second = fx.ledger();
+    std::vector<CacheRead> reads;
+    for (uint64_t i = 0; i < fetches; ++i) reads.push_back(fx.want(file, *source, i * kChunk, 1));
+    Round round(fetches), join(1);
+    auto before = fx.engine->used.load();
+    fx.cache->submit(*first, reads, {}, round.done());
+    CHECK_EQ(source->held(), 4u);
+    CHECK_EQ(fx.cache->stats().loadingBytes, fetches * kChunk);
+    uint64_t planned = fx.engine->used.load() - before;
+    CHECK_EQ(fx.engine->used.load(), fx.cache->stats().engineBytes);
+    fx.cache->submit(*second, std::span(reads).first(1), {}, join.done());
+    auto joined = fx.engine->used.load() - before;
+    source->fault = [](const ReadOp&, uint64_t n) {
+      return n == 0 ? std::make_exception_ptr(std::system_error(EAGAIN, std::generic_category())) : nullptr;
+    };
+    CHECK_EQ(source->release(2), 2u);  // Requeue a refused op and complete one half of another fetch.
+    CHECK_EQ(fx.cache->stats().fetchRetries, 1u);
+    CHECK_EQ(fx.cache->stats().loadingBytes, fetches * kChunk);
+    CHECK_EQ(fx.engine->used.load(), before + joined);
+    source->release();
+    CHECK_EQ(source->ops(), 2 * fetches + 1);
+    CHECK_EQ(fx.cache->stats().loadingBytes, 0u);
+    uint64_t settled = fx.engine->used.load() - before;
+    CHECK_EQ(join.slots[0].calls, 1);
+    CHECK(viewOk(join.slots[0], 0, 1));
+    for (uint64_t i = 0; i < fetches; ++i) {
+      CHECK_EQ(round.slots[i].calls, 1);
+      CHECK(viewOk(round.slots[i], i * kChunk, 1));
+    }
+    fx.cache->release(*first);
+    fx.cache->release(*second);
+    first.reset(); second.reset(); reads.clear(); file.reset();
+    fx.cache.reset();
+    CHECK_EQ(fx.charged(), 0u);
+    return std::array{planned, joined, settled};
+  };
+  auto base = run(0), charged = run(queuedBytes);
+  CHECK_EQ(charged[0] - base[0], fetches * queuedBytes);
+  CHECK_EQ(charged[1] - base[1], fetches * queuedBytes);
+  CHECK_EQ(charged[2], base[2]);
+}
+
+TEST(refused_source_metadata_rolls_back_data_reservation) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("metadata refusal", 4 * kChunk);
+  source->form.queuedBytes = 1 << 20;
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  auto before = fx.cache->stats();
+  auto fileBytes = fx.alloc->used.load();
+  fx.engine->limit = before.engineBytes + (1 << 18);
+  Slot slot = fx.pin(*ledger, file, *source, 0, 1);
+  CHECK(failedWith<CacheFullError>(slot.error));
+  if (failedWith<CacheFullError>(slot.error)) {
+    try { std::rethrow_exception(slot.error); }
+    catch (const CacheFullError& error) { CHECK(error.needed() > source->form.queuedBytes + kChunk); }
+  }
+  CHECK_EQ(source->ops(), 0u);
+  CHECK_EQ(fx.cache->stats().loadingBytes, 0u);
+  auto after = fx.cache->stats();
+  CHECK_EQ(fx.alloc->used.load(), fileBytes);
+  CHECK_EQ(fx.charged(), after.chargedBytes);
+  CHECK(after.engineBytes - before.engineBytes < source->form.queuedBytes);
+  fx.cache->release(*ledger);
+}
+
+TEST(pread_node_allocation_failure_keeps_the_completion) {
+  char path[] = "/tmp/luxir-pread-node-XXXXXX";
+  int fd = ::mkstemp(path);
+  CHECK(fd >= 0);
+  if (fd < 0) return;
+  CHECK_EQ(::ftruncate(fd, 1), 0);
+  ::close(fd);
+  auto pool = std::make_shared<ReadIOPool>(1, 1);
+  PreadReadSource source(path, pool, {"test", "ns", "1", ""});
+  ::unlink(path);
+  char dest = '?';
+  ReadOp op = {0, 1, &dest};
+  int calls = 0;
+  size_t index = 1;
+  std::exception_ptr error;
+  ReadDone done = [&](size_t i, std::exception_ptr failure) noexcept {
+    ++calls;
+    index = i;
+    error = std::move(failure);
+  };
+  newCalls = 0;
+  failNewAt = 0;
+  countingNews = true;
+  source.read(std::span(&op, 1), std::move(done));
+  countingNews = false;
+  failNewAt = -1;
+  CHECK_EQ(newCalls, 1u);
+  CHECK_EQ(calls, 1);
+  CHECK_EQ(index, 0u);
+  CHECK(failedWith<std::bad_alloc>(error));
+  CHECK_EQ(dest, '?');
+}
+
+TEST(pread_releases_its_reported_queue_node_before_completion) {
+  char path[] = "/tmp/luxir-pread-node-XXXXXX";
+  int fd = ::mkstemp(path);
+  CHECK(fd >= 0);
+  if (fd < 0) return;
+  CHECK_EQ(::ftruncate(fd, 1), 0);
+  ::close(fd);
+  std::binary_semaphore parked(0), resume(0);
+  char dest = '?';
+  size_t remaining = 1;
+  {
+    auto pool = std::make_shared<ReadIOPool>(1, 1);
+    PreadReadSource source(path, pool, {"test", "ns", "1", ""});
+    ::unlink(path);
+    if (!pool->enqueue([&] { parked.release(); resume.acquire(); })) {
+      CHECK(false);
+      return;
+    }
+    parked.acquire();
+    ReadOp op = {0, 1, &dest};
+    ReadDone done = [&](size_t i, std::exception_ptr error) noexcept {
+      remaining = trackedCount;
+      CHECK(i == 0 && !error);
+    };
+    trackingNews = true;
+    source.read(std::span(&op, 1), std::move(done));
+    trackingNews = false;
+    CHECK_EQ(trackedCount, 1u);
+    CHECK_EQ(trackedBytes, source.shape().queuedBytes);
+    resume.release();
+  }
+  CHECK_EQ(remaining, 0u);
+  CHECK_EQ(dest, '\0');
+}
+
 TEST(expiry_is_terminal_for_missing_chunks_only) {
   Fixture fx;
   auto source = std::make_shared<GateSource>("expire", kChunk * 64);
@@ -2041,7 +2187,7 @@ TEST(records_follow_starts_not_asks) {
 TEST(expiry_discards_what_a_retried_read_wrote) {
   Fixture fx;
   auto source = std::make_shared<GateSource>("retryexpire", kChunk * 16);
-  source->form = {0, kChunk, 2};
+  source->form = {0, kChunk, 2, 112};
   auto file = fx.open(source);
   auto ledger = fx.ledger();
   Slot anchor = fx.pin(*ledger, file, *source, 0, 100);
@@ -3193,6 +3339,7 @@ TEST(waiter_growth_retries_after_extending_an_unissued_fetch) {
   auto run = [](uint64_t limit) {
     Fixture fx;
     auto source = std::make_shared<GateSource>("planned fetch retry", 8 * kChunk);
+    source->form.queuedBytes = 112;
     auto file = fx.cache->open(source->identity(), source->size(), source, fx.engine);
     auto ledger = fx.ledger();
     CHECK(viewOk(fx.pin(*ledger, file, *source, 0, 100), 0, 100));
@@ -3509,6 +3656,7 @@ TEST(any_one_allocation_may_fail) {
     {
       Fixture fx(smallOptions(), false);
       auto source = std::make_shared<GateSource>("oom", kChunk * 512);
+      source->form.queuedBytes = 112;
       source->logging = false;
       auto pins = std::make_shared<CountingPins>();
       std::shared_ptr<FileState> file;

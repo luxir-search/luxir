@@ -203,6 +203,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
       throwFull(full.bytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
     }
   };
+  const uint64_t fetchMetaBytes = kFetchBytes + file.queuedBytes;
   uint64_t* states = file.pin.states;
   for (uint64_t at = first; at <= last;) {
     uint32_t c = (uint32_t)at;
@@ -275,7 +276,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     uint64_t gapBytes = runFirst != c ? file.pin.chargeFor(runFirst, c) : 0;
     auto reserveRun = [&]() noexcept {
       if (!reserve(file, need + gapBytes)) return false;
-      if (!extend && !budget.tryReserveMeta(kFetchBytes)) {
+      if (!extend && !budget.tryReserveMeta(fetchMetaBytes)) {
         unreserve(file, need + gapBytes);
         return false;
       }
@@ -294,22 +295,22 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         return;
       }
       // Size the one attempt to what the ask still lacks. Look at this chunk again on retry.
-      if (reclaimDemand(*demand, file.pin.chargeFor(c, last + 1) + kFetchBytes, lock)) continue;
-      throwFull(need + kFetchBytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
+      if (reclaimDemand(*demand, file.pin.chargeFor(c, last + 1) + fetchMetaBytes, lock)) continue;
+      throwFull(need + fetchMetaBytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
     }
     if (!extend) {
       try {
         plan.created.reserve(plan.created.size() + 1);
-        std::unique_ptr<Fetch> fresh(new Fetch(file, handle, c));
+        std::unique_ptr<Fetch> fresh(new Fetch(*this, handle, c));
         fresh->waiters.reserve(2);
         file.active.emplace(c, fresh.get());
         fetch = fresh.release();
       } catch (...) {
         unreserve(file, need);
-        budget.releaseMeta(kFetchBytes);
+        budget.releaseMeta(fetchMetaBytes);
         throw;
       }
-      fetch->metaBytes = kFetchBytes;
+      fetch->metaBytes = fetchMetaBytes;
     }
     // Claim. The gap and the absent chunks are certain; a stale chunk the coordinator took in the
     // meantime ends the run, and what was reserved for the chunks after it goes back.
@@ -513,9 +514,8 @@ void Engine::pump(FileImpl& file) noexcept {
       ReadOp op = {offset, bytes, file.pin.base + offset};
       lock.unlock();
       // The source may complete the op before read() returns, on this thread.
-      file.source->read(std::span<const ReadOp>(&op, 1), [this, fetch](size_t, std::exception_ptr error) {
-        onRead(fetch, std::move(error));
-      });
+      // std::function stores a reference_wrapper without allocating. Completion may delete it.
+      file.source->read(std::span<const ReadOp>(&op, 1), std::ref(*fetch));
       lock.lock();
     }
   }
@@ -537,11 +537,15 @@ void Engine::deleteFetch(Fetch* fetch) noexcept {
   budget.releaseMeta(bytes);
 }
 
+void Fetch::operator()(size_t, std::exception_ptr error) noexcept {
+  engine.onRead(this, std::move(error));
+}
+
 void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
   // Held to the end of this call: once the fetch is back in the queue another thread can finish and
   // delete it, and its handle may be the last thing that keeps the file's state alive.
   std::shared_ptr<FileState> keep = fetch->handle;
-  FileImpl& file = *fetch->file;
+  FileImpl& file = static_cast<FileImpl&>(*keep);
   uint32_t first = fetch->first;
   uint32_t count = fetch->count;
   uint64_t bytes = file.pin.chargeFor(first, first + count);

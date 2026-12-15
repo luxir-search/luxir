@@ -133,6 +133,7 @@ TEST_F(ReadSourceTest, RAMAndPreadAgreeIncludingBufferedFallback) {
   write("data", bytes);
   auto pool = std::make_shared<ReadIOPool>(2, 16);
   auto memory = ram();
+  EXPECT_EQ(0u, memory->shape().queuedBytes);
   for (bool direct : {false, true}) {
     PreadReadSource source(dir / "data", pool, identity(), {.direct = direct});
     std::array<char, 80> disk;
@@ -149,6 +150,7 @@ TEST_F(ReadSourceTest, RAMAndPreadAgreeIncludingBufferedFallback) {
       if (op.length) { EXPECT_EQ(0, std::memcmp(op.dest, resident.data(), (size_t)op.length)); }
     }
     EXPECT_EQ(2, source.shape().concurrency);
+    EXPECT_GT(source.shape().queuedBytes, 0u);
   }
 }
 
@@ -170,6 +172,17 @@ TEST_F(ReadSourceTest, ShortReadThenEOFAndRangeFailures) {
   EXPECT_EQ(bytes.substr(0, 7), dest.substr(0, 7));
   EXPECT_EQ('?', dest[7]);
   EXPECT_THROW(std::rethrow_exception(result.errors[0]), std::runtime_error);
+  for (size_t i = 0; i < ops.size(); ++i) {
+    Completions single(1);
+    source.read(std::span(&ops[i], 1), single.callback());
+    single.wait();
+    EXPECT_EQ(i != 1, (bool)single.errors[0]);
+    if (i == 0) {
+      ASSERT_TRUE(single.errors[0]);
+      try { std::rethrow_exception(single.errors[0]); }
+      catch (const std::runtime_error& error) { EXPECT_STREQ("premature EOF in immutable read source", error.what()); }
+    }
+  }
 }
 
 TEST_F(ReadSourceTest, PoolRejectionAndDestinationLifetime) {
@@ -182,6 +195,8 @@ TEST_F(ReadSourceTest, PoolRejectionAndDestinationLifetime) {
   auto dest = std::make_shared<std::array<char, 4>>();
   std::weak_ptr<std::array<char, 4>> weak = dest;
   Completions result(4);
+  Completions single(1);
+  char byte = '?';
   {
     std::array ops = {ReadOp{0, 1, &(*dest)[0]}, ReadOp{1, 1, &(*dest)[1]},
         ReadOp{2, 1, &(*dest)[2]}, ReadOp{3, 1, &(*dest)[3]}};
@@ -189,15 +204,22 @@ TEST_F(ReadSourceTest, PoolRejectionAndDestinationLifetime) {
       done(slot, error);
     });
   }
+  ReadOp op = {4, 1, &byte};
+  source->read(std::span(&op, 1), single.callback());
   dest.reset();
   EXPECT_FALSE(weak.expired());
   resume.release();
   result.wait();
+  single.wait();
   source.reset();
   pool.reset();
   EXPECT_TRUE(weak.expired());
   EXPECT_FALSE(result.errors[0]);
   for (size_t i = 1; i < result.errors.size(); ++i) EXPECT_TRUE(result.errors[i]);
+  ASSERT_TRUE(single.errors[0]);
+  try { std::rethrow_exception(single.errors[0]); }
+  catch (const std::system_error& error) { EXPECT_EQ(EAGAIN, error.code().value()); }
+  EXPECT_EQ('?', byte);
 }
 
 TEST_F(ReadSourceTest, DescriptorAndIdentitySurviveNameReplacement) {

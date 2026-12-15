@@ -608,7 +608,11 @@ A source implements:
   and file version). A replacement under the same name needs a new identity;
   wrappers preserve the original identity and size.
 - `shape()`: preferred bytes (zero means no preference), maximum bytes (zero
-  means no limit), and concurrency of at least one. Bound work across files too.
+  means no limit), and concurrency of at least one per file. Bound active work
+  across files too. The cache snapshots `queuedBytes` at open as the upper
+  bound on extra retained bytes for one op, including wrapper storage and
+  separately allocated callback targets. Use zero for inline work or storage
+  budgeted by the source.
 - `read(span<ReadOp>, ReadDone) noexcept`: each operation names an offset,
   length and destination. Fill the entire destination or report an error.
   Complete every supplied operation exactly once, including invalid ranges,
@@ -617,6 +621,12 @@ A source implements:
   order and concurrently; the callback must not throw. Copy descriptors needed
   after return. The caller keeps the destinations and source alive through
   completion. An empty submission has no callbacks.
+
+The caller budgets pending work. Never wait for a worker slot in `read` or
+report ordinary queue depth as EAGAIN. Before invoking `done` on any outcome,
+stop accessing the destination, free the storage counted in `queuedBytes`
+and release locks needed for resubmission. The cache may reuse the reservation,
+reissue the range or destroy the fetch inside `done`.
 
 Retain the same opened immutable object; never reopen its pathname to satisfy
 a read. `ChecksumReader::source()` hands off that same verified object.

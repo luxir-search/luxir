@@ -3,7 +3,6 @@
 #include "ReadIOPool.h"
 
 #include <condition_variable>
-#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -13,7 +12,9 @@ namespace luxir {
 struct ReadIOPool::State {
   std::mutex mutex;
   std::condition_variable ready;
-  std::deque<std::function<void()>> queue;
+  Work* head = nullptr;
+  Work* tail = nullptr;
+  size_t queued = 0;
   size_t capacity;
   bool stopping = false;
   explicit State(size_t capacity) : capacity(capacity) {}
@@ -26,15 +27,17 @@ ReadIOPool::ReadIOPool(uint32_t threads, size_t queuedOps) : state(std::make_sha
     for (uint32_t i = 0; i < threads; ++i) {
       workers.emplace_back([state = state]() noexcept {
         for (;;) {
-          std::function<void()> task;
+          Work* work;
           {
             std::unique_lock lock(state->mutex);
-            state->ready.wait(lock, [&] { return state->stopping || !state->queue.empty(); });
-            if (state->queue.empty()) return;
-            task = std::move(state->queue.front());
-            state->queue.pop_front();
+            state->ready.wait(lock, [&] { return state->stopping || state->head; });
+            work = state->head;
+            if (!work) return;
+            state->head = work->next;
+            if (!state->head) state->tail = nullptr;
+            --state->queued;
           }
-          task();
+          work->run();
         }
       });
     }
@@ -58,11 +61,17 @@ ReadIOPool::~ReadIOPool() { stop(); }
 
 bool ReadIOPool::enqueue(std::function<void()> task) {
   if (!task) throw std::invalid_argument("empty read pool task");
-  {
-    std::lock_guard lock(state->mutex);
-    if (state->stopping || state->queue.size() == state->capacity) return false;
-    state->queue.push_back(std::move(task));
-  }
+  return tryEnqueue(task);
+}
+
+bool ReadIOPool::publish(Work* work) {
+  std::lock_guard lock(state->mutex);
+  if (state->stopping || state->queued == state->capacity) return false;
+  if (state->tail) state->tail->next = work;
+  else state->head = work;
+  state->tail = work;
+  ++state->queued;
+  // A worker may destroy the pool as soon as we unlock.
   state->ready.notify_one();
   return true;
 }

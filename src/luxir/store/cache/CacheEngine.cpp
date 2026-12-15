@@ -585,6 +585,7 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   file->source = std::move(source);
   ReadSource::Shape shape = file->source->shape();
   file->concurrency = std::max<uint32_t>(1, shape.concurrency);
+  file->queuedBytes = shape.queuedBytes;
   uint64_t readBytes = opts.maxReadBytes;
   if (shape.preferredBytes && shape.preferredBytes < readBytes) readBytes = shape.preferredBytes;
   if (shape.maxBytes && shape.maxBytes < readBytes) readBytes = shape.maxBytes;

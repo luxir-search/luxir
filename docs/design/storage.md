@@ -122,6 +122,13 @@ shared_fs. Positional sources and atomic publication reads bypass the cache;
 checksum verification streams from the source and hands its opened handle to
 the later cached image.
 
+The cache reserves the source's `queuedBytes` with the bookkeeping for each
+new fetch. Before calling completion on any outcome, the source stops
+accessing the destination and frees the storage counted in `queuedBytes`.
+Completion can reuse the reservation, reissue the range or destroy the fetch.
+The FS pread source reports one queue node per cache op. Inline RAM adds zero
+bytes.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or

@@ -96,7 +96,7 @@ inline constexpr uint32_t kPooledLedgers = 64;
 // One source read at a time for a run of chunks this fetch moved to LOADING: it publishes them
 // resident, or gives them back.
 struct Fetch {
-  FileImpl* file;
+  Engine& engine;                    // Kept alive by the handle.
   std::shared_ptr<FileState> handle;  // Keeps the file's cache state alive until the fetch is gone.
   uint32_t first;
   uint32_t count = 0;
@@ -105,11 +105,12 @@ struct Fetch {
   uint64_t done = 0;       // Bytes read so far: a source whose op limit is under a chunk needs several ops.
   uint64_t issued = 0;     // Bytes of the op in flight.
   bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
-  uint64_t metaBytes = 0;  // Reserved for this object, its place in the file's map and its waiters.
+  uint64_t metaBytes = 0;  // Reserved for the fetch, waiters and one source work item.
   Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
   std::vector<Demand*> waiters;   // Required slots that settle after this fetch. Under the file's loadMu.
-  Fetch(FileImpl& file, std::shared_ptr<FileState> handle, uint32_t first) noexcept
-      : file(&file), handle(std::move(handle)), first(first) {}
+  Fetch(Engine& engine, std::shared_ptr<FileState> handle, uint32_t first) noexcept
+      : engine(engine), handle(std::move(handle)), first(first) {}
+  void operator()(size_t, std::exception_ptr error) noexcept;
 };
 
 class alignas(64) FileImpl final : public FileState {
@@ -140,6 +141,7 @@ public:
   void* meta = nullptr;        // One allocation behind states, ages, summary and blockPopulated.
   uint64_t metaBytes = 0;
   bool metaMapped = false;
+  uint32_t queuedBytes = 0;    // Extra source storage reserved once per fetch.
   uint64_t stateCharge = 0;    // What open reserved for this object, its state and its identity.
   ReadIdentity identity;
   std::shared_ptr<ReadSource> source;
@@ -281,6 +283,7 @@ inline constexpr uint32_t kAccountBucketBits = 11;
 class Engine {
   template <class T> friend struct ProtectionAllocator;
   friend class ItemRecords;
+  friend void Fetch::operator()(size_t, std::exception_ptr) noexcept;
   struct alignas(64) Shard {
     SpinLock mu;
     std::atomic<Node*> freeNodes = nullptr;    // Pooled nodes. Changed under mu; peeked without it.
