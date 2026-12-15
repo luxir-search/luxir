@@ -628,7 +628,7 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
       lock.unlock();
       // From here the fetch is not this call's any more.
       if (alone) {
-        std::this_thread::sleep_for(opts.retryDelay);
+        hook(HookPoint::RETRY_QUEUED);
         pump(file);
       }
       return;

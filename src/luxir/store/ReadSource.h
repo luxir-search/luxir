@@ -50,6 +50,7 @@ public:
   // Before invoking done on any outcome, stop accessing the destination, free the storage counted in
   // queuedBytes and release locks needed for resubmission. The cache may reuse the reservation, reissue
   // the range or destroy the fetch inside done.
+  // A source that needs time between attempts is responsible for that delay.
   virtual void read(std::span<const ReadOp> ops, ReadDone done) noexcept = 0;
   virtual Shape shape() const = 0;
 };

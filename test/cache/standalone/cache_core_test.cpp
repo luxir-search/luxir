@@ -1458,10 +1458,9 @@ TEST(failure_reaches_every_waiter_once) {
   fx.cache->release(*second);
 }
 
-TEST(a_full_source_queue_is_retried_a_bounded_number_of_times) {
+TEST(a_transient_read_is_retried_a_bounded_number_of_times) {
   CacheOptions options = smallOptions();
   options.transientRetries = 3;
-  options.retryDelay = std::chrono::microseconds(100);
   Fixture fx(options);
   auto source = std::make_shared<GateSource>("again", kChunk * 16);
   auto file = fx.open(source);
@@ -1930,52 +1929,44 @@ bool inCore(const char* address) {
   return ::mincore(page, 4096, &state) == 0 && (state & 1);
 }
 
-// Review item 1. A fetch that is requeued for a retry can be reissued, completed and deleted by
-// another thread while the retrying thread sleeps; that thread must still have a file to wake up to.
-TEST(a_retry_keeps_the_file_while_it_sleeps) {
-  CacheOptions options = smallOptions();
-  options.retryDelay = std::chrono::milliseconds(300);
-  Fixture fx(options);
+TEST(a_retry_keeps_the_file_alive_during_reentry) {
+  Fixture fx;
   auto source = std::make_shared<GateSource>("retrylife", kChunk * 16);
-  source->form = {0, kChunk, 4};
   auto file = fx.open(source);
   auto ledger = fx.ledger();
+  CacheRead advice = fx.want(file, *source, kChunk, 100);
   source->gated = true;
-  std::atomic<bool> paused = false, resume = false;
-  int calls = 0;
-  CacheRead need = fx.want(file, *source, 0, 100);             // Fails, so it leaves no record.
-  CacheRead advice = fx.want(file, *source, kChunk * 5, 100);  // Advisory, so nothing waits on it.
-  fx.cache->submit(*ledger, std::span<const CacheRead>(&need, 1), std::span<const CacheRead>(&advice, 1),
-                   [&](size_t, ReadView, std::exception_ptr error) {
-    ++calls;
-    CHECK(error != nullptr);
-    paused.store(true);
-    paused.notify_all();
-    resume.wait(false);  // The failed read's completion pauses here, its op already out of the in-flight count.
-  });
-  CHECK_EQ(source->held(), (size_t)2);
-  source->gated = false;  // What is reissued from here on completes inside read().
-  need.file.reset();
-  advice.file.reset();
-  file.reset();           // Only the two fetches keep the state now.
-  source->fault = [](const ReadOp& op, uint64_t number) -> std::exception_ptr {
-    if (op.offset == 0) return std::make_exception_ptr(std::runtime_error("injected"));
-    return number == 1 ? queueFull() : nullptr;  // The advisory read: refused once, fine when reissued.
+  source->fault = [](const ReadOp&, uint64_t number) { return number == 0 ? queueFull() : nullptr; };
+  fx.cache->submit(*ledger, {}, std::span(&advice, 1), nullptr);
+  CHECK_EQ(source->held(), (size_t)1);
+  source->gated = false;
+
+  std::binary_semaphore queued(0), proceed(0);
+  fx.onHook = [&](HookPoint point) {
+    if (point == HookPoint::RETRY_QUEUED) {
+      queued.release();
+      proceed.acquire();
+    }
   };
-  std::thread failing([&] { source->release(1); });
-  paused.wait(false);
-  std::thread retrying([&] { source->release(1); });  // Refused with nothing in flight: requeues, then sleeps.
-  while (fx.cache->stats().fetchRetries == 0) std::this_thread::yield();
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  resume.store(true);
-  resume.notify_all();  // The paused completion goes on: it reissues the requeued fetch, which completes.
-  failing.join();
-  // Both fetches are gone and the retrying thread still sleeps. The state must be there for it.
-  CHECK_EQ(fx.cache->stats().files, (uint64_t)1);
+  std::thread retrying([&] { CHECK_EQ(source->release(1), (size_t)1); });
+  bool reached = queued.try_acquire_for(std::chrono::seconds(10));
+  CHECK(reached);
+  if (reached) {
+    // This submit issues and finishes the requeued fetch while the first completion is paused.
+    fx.cache->submit(*ledger, {}, std::span(&advice, 1), nullptr);
+    CHECK_EQ(fx.cache->stats().fetches, 1u);
+    CHECK_EQ(fx.cache->stats().loadingBytes, 0u);
+    advice.file.reset();
+    file.reset();
+    CHECK_EQ(fx.cache->stats().files, 1u);  // Only the paused completion keeps the file open.
+  }
+  proceed.release();
   retrying.join();
-  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
-  CHECK_EQ(calls, 1);
-  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+  if (reached) {
+    CHECK_EQ(fx.cache->stats().files, 0u);
+    CHECK_EQ(fx.alloc->used.load(), 0u);
+  }
+  CHECK_EQ(source->ops(), 2u);
   fx.cache->release(*ledger);
 }
 
