@@ -4,7 +4,6 @@
 #pragma once
 
 #include <chrono>
-#include <stop_token>
 
 #include <atomic>
 #include <functional>
@@ -23,6 +22,7 @@
 #include "FilterCache.h"
 #include "RequestMemTracker.h"
 #include "luxir/store/ReadScope.h"
+#include "luxir/store/RequestControl.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ExecutionWarnings.h"
 #include "luxir/query/MultiTermBudget.h"
@@ -126,7 +126,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   void resolveRemainingTermReads(const TermReadBatch::Demand& initiating);
 
 public:
-  std::stop_source waitCancellation{std::nostopstate};
+  RequestControl control;  // Outlives the read scope and all request tasks.
   // The request's tenant, owned for asynchronous resolution; empty is the
   // default tenant.
   std::string tenant;

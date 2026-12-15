@@ -70,7 +70,7 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
       size_t position = 0;
       for (auto row : rows) {
         // Check cancellation between rows, including empty families.
-        if (op.req.waitCancellation.get_token().stop_requested()
+        if (op.req.control.stopRequested()
             || oneapi::tbb::is_current_task_group_canceling()) {
           throw RequestError("request cancelled");
         }

@@ -16,6 +16,7 @@
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/log.h"
@@ -299,6 +300,7 @@ size_t IndexReader::warm(std::span<const std::string_view> dataFields, bool allD
     return allData || std::ranges::find(dataFields, field) != dataFields.end();
   };
   OperationReadScope operation;
+  ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
   ReadRound round(operation.scope);
   for (auto& segment : segments()) {
     auto& core = segment.segmentCore();
@@ -741,6 +743,7 @@ void IndexReader::adviseSmallLiveDocs() const noexcept {
   if (!(core.readFlags.fetch_and((uint8_t)~LIVE_ADVICE_PENDING, std::memory_order_relaxed) & LIVE_ADVICE_PENDING)) return;
   try {
     OperationReadScope operation;
+    ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
     ReadRound round(operation.scope);
     for (int32_t ord : core.liveAdviceOrds) {
       try {
@@ -890,7 +893,11 @@ IndexReader::FieldSegments IndexReader::field(std::string_view name) const {
 std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
   auto fields = field(name);
   if (!fields.exists()) return {};
-  return fields.entry->ordMap.getOrCreate([&] { return OrdMap::build(fields, *this); });
+  return fields.entry->ordMap.getOrCreate([&] {
+    OperationReadScope operation;
+    ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
+    return OrdMap::build(fields, *this);
+  });
 }
 
 std::string_view IndexReader::FieldSegments::name() const noexcept {
@@ -971,6 +978,7 @@ bool IndexReader::FieldSegments::hasNormFreeText() const {
 
 void IndexReader::SpaceState::buildFieldNameLists() {
   callOnce(fieldNamesOnce, [this] {
+    ReadFrameBinding binding(ReadFrame::independent());
     // Both name sources are views into segment files held open by the
     // segment core's space reader: the field table and the stored
     // resource's cached metadata. No copies needed.

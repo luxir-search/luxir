@@ -1653,7 +1653,7 @@ public:
     void bindCachedParts() {
       if (!cachedConsumers.settled()) return;
       std::call_once(cachedPartsBound, [this] {
-        auto* scope = currentReadScope;
+        auto* scope = currentReadScope();
         if (!scope) return;
         try {
           SharedPartRound round(*scope);

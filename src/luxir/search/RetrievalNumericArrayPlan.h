@@ -6,6 +6,7 @@
 #include "RetrievalBatch.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/MonotonicPoints.h"
+#include "luxir/store/RequestControl.h"
 #include "luxir/store/StorageReadError.h"
 
 namespace luxir {
@@ -232,7 +233,7 @@ struct RetrievalBatch::NumericArrayLocal {
 
   RetrievalBatch& batch;
   ArrayNumericInput& input;
-  const std::stop_source& cancellation; // Polled while copying the decoded frames.
+  const RequestControl& control; // Polled while copying the decoded frames.
   ReadScopeAccess requestPins;
   std::optional<Ordinary> ordinary; // Created only for the first ordinary value or descriptor pin.
   std::optional<ReadScopeAccess::ItemRead> loan;
@@ -255,7 +256,7 @@ struct RetrievalBatch::NumericArrayLocal {
                                       std::optional<Ordinary>& fallback);
 
   void check() const {
-    if (cancellation.stop_requested()) [[unlikely]] batch.checkCancelled();
+    if (control.stopRequested()) [[unlikely]] batch.checkCancelled();
   }
 
   template<class Writer>
@@ -272,7 +273,7 @@ struct RetrievalBatch::NumericArrayLocal {
         writer.writeDirect(row, value, offset, n);
       }
     };
-    if (cancellation.stop_possible()) {
+    if (control.stopToken().stop_possible()) {
       projectNumericArrayRows(column, input.rows, input.docs, Output{writer, *this});
     } else {
       projectNumericArrayRows(column, input.rows, input.docs, writer);

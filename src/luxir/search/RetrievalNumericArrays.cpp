@@ -45,7 +45,7 @@ RetrievalBatch::NumericArrayLocal::Ordinary::Ordinary(SearchRequest& req)
     : scope(req.makeReadScope()), pins(scope) {}
 
 RetrievalBatch::NumericArrayLocal::NumericArrayLocal(RetrievalBatch& batch, ArrayNumericInput& input)
-    : batch(batch), input(input), cancellation(batch.req.waitCancellation), requestPins(batch.req.readScope) {}
+    : batch(batch), input(input), control(batch.req.control), requestPins(batch.req.readScope) {}
 
 void RetrievalBatch::NumericArrayLocal::switchFile(InputFile& file) {
   if (loanFile == &file) return;

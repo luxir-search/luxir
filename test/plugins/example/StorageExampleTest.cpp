@@ -51,7 +51,7 @@ protected:
     auto req = localReq(collection.getSearchEngine());
     req->reader = std::make_shared<IndexReader>(dir, snapshot);
     req->schema = req->reader->schema();
-    ReadScopeBinding binding(&req->readScope);
+    ReadFrameBinding binding({&req->readScope, &req->control});
     ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr));
 
     auto asks = [&] { return counters->totalChecks(); };

@@ -1744,9 +1744,8 @@ public:
   void produce() override;
 
 private:
-  // Returns true when the stream is over (all batches produced, or cancelled);
-  // false when paused (a resume callback re-enters produce()).  May throw.
-  bool produceBatches(ReadScopeBinding& binding);
+  // A non-final response leaves a batch to produce after reply().
+  SearchResponse* produceBatch();
 };
 
 template <typename GetDocList, typename GetDoc, typename GetScore>
@@ -1756,102 +1755,87 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
   // escaping exception would leave the stream registered and the final
   // response unsendable.  Record the error on the final response instead
   // (mirrors submitBody's catch) and end the stream normally.
-  bool finished = true;
-  ReadScopeBinding binding(&req.readScope);
   try {
-    finished = produceBatches(binding);
+    while (auto* response = produceBatch()) {
+      auto status = req.reply(*response);
+      if (status == SearchRequest::ReplyStatus::PAUSE) {
+        streamPauseCount++;
+        req.resumeWhenDrained([this] { produce(); });
+        return;  // An inline resume may have ended the stream and deleted the request.
+      }
+      if (status == SearchRequest::ReplyStatus::CANCEL) break;
+    }
   } catch (...) {
     // Emission is execution: an unclassified failure is the engine's.  The
     // request-authored cases (an unknown returned field, an expression that
     // cannot be evaluated) throw ApiErrors and keep their classification.
     req.setError(currentExceptionInfo(ErrorKind::INTERNAL));
   }
-  if (finished) {
-    // The final batch (assembled into req.lastResponse by produceBatches) is
-    // sent by the completion protocol; this may delete the request.
-    binding.restore();
-    req.streamEnded();
-  }
+  req.streamEnded();  // The final reply may delete the request.
 }
 
 template <typename GetDocList, typename GetDoc, typename GetScore>
-bool DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatches(ReadScopeBinding& binding) {
-  // An empty page still produces exactly one final DocList. Resumption only
-  // happens after a non-final batch, with ranked documents left to emit.
-  do {
-    // A request that already failed (a sibling op threw while this stream
-    // was paused) emits nothing more; the error goes out in the final response.
-    {
-      std::lock_guard<std::mutex> lock(req.mutex);
-      if (req.lastResponse->proto.error.has_value()) return true;
-    }
-    int64_t batchEnd = batchStart + std::min<int64_t>(maxBatchSize, numCollected - batchStart);
-    int64_t batchSizeLocal = batchEnd - batchStart;
+SearchResponse* DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatch() {
+  ReadFrameBinding binding({&req.readScope, &req.control});
+  // An empty page still produces exactly one final DocList.
+  // A request that already failed (a sibling op threw while this stream
+  // was paused) emits nothing more; the error goes out in the final response.
+  {
+    std::lock_guard<std::mutex> lock(req.mutex);
+    if (req.lastResponse->proto.error.has_value()) return nullptr;
+  }
+  int64_t batchEnd = batchStart + std::min<int64_t>(maxBatchSize, numCollected - batchStart);
+  int64_t batchSizeLocal = batchEnd - batchStart;
 
-    bool lastResponse = batchEnd >= numCollected;
-    auto& response = lastResponse ? *req.lastResponse : *SearchResponse::create(req, lastResponse);
-    // A non-final batch has its own arena, released by reply()'s cleanup.  Until
-    // reply() takes over, this guard owns it so a throwing field lookup/loader
-    // (caught in produce()) does not leak the arena.
-    struct BatchArenaGuard {
-      google::protobuf::Arena* arena = nullptr;
-      ~BatchArenaGuard() { if (arena) releaseArena(arena); }
-    } batchArenaGuard;
-    if (!lastResponse) batchArenaGuard.arena = &response.arena;
-    auto& docListProto = getDocList(&response);
-    auto& mr = response.mr;  // arena backing this response's column data
-    // Absolute rank of this batch's first row. An empty page (offset past the
-    // collected list) echoes the requested offset instead.
-    docListProto.offset = std::max(offset, batchStart);
-    if (!lastResponse) {
-      docListProto.more = true;
-      response.proto.more = true;  // also set at the response level for easier client handling.
-    }
+  bool lastResponse = batchEnd >= numCollected;
+  auto& response = lastResponse ? *req.lastResponse : *SearchResponse::create(req, lastResponse);
+  // A non-final batch has its own arena, released by reply()'s cleanup.  Until
+  // reply() takes over, this guard owns it so a throwing field lookup/loader
+  // (caught in produce()) does not leak the arena.
+  struct BatchArenaGuard {
+    google::protobuf::Arena* arena = nullptr;
+    ~BatchArenaGuard() { if (arena) releaseArena(arena); }
+  } batchArenaGuard;
+  if (!lastResponse) batchArenaGuard.arena = &response.arena;
+  auto& docListProto = getDocList(&response);
+  auto& mr = response.mr;  // arena backing this response's column data
+  // Absolute rank of this batch's first row. An empty page (offset past the
+  // collected list) echoes the requested offset instead.
+  docListProto.offset = std::max(offset, batchStart);
+  if (!lastResponse) {
+    docListProto.more = true;
+    response.proto.more = true;  // also set at the response level for easier client handling.
+  }
 
-    if (emitCount) {
-      docListProto.found = totalHits;
-      docListProto.found_gte = foundGte;
-      docListProto.found_estimated = foundEstimated;
-    }
+  if (emitCount) {
+    docListProto.found = totalHits;
+    docListProto.found_gte = foundGte;
+    docListProto.found_estimated = foundEstimated;
+  }
 
-    // Materialize just this batch's docs from getDoc.  Field loaders need a
-    // contiguous span; the per-batch alloc is what the original code did too.
-    std::vector<segdoc> batchSegDocs;
-    batchSegDocs.reserve(batchSizeLocal);
-    for (int64_t i = batchStart; i < batchEnd; i++) {
-      batchSegDocs.push_back(getDoc(i));
-    }
-    std::span<const segdoc> segDocs(batchSegDocs);
-    int columnSize = (int)segDocs.size();
-    docListProto.row_count = columnSize;
-    if (columnSize > 0 && !fieldMetadataResolved) {
-      resolveReturnFieldMetadata(reader, fields);
-      fieldMetadataResolved = true;
-    }
-    if (metadata) metadata(docListProto, batchStart, batchEnd, mr);
+  // Materialize just this batch's docs from getDoc.  Field loaders need a
+  // contiguous span; the per-batch alloc is what the original code did too.
+  std::vector<segdoc> batchSegDocs;
+  batchSegDocs.reserve(batchSizeLocal);
+  for (int64_t i = batchStart; i < batchEnd; i++) {
+    batchSegDocs.push_back(getDoc(i));
+  }
+  std::span<const segdoc> segDocs(batchSegDocs);
+  int columnSize = (int)segDocs.size();
+  docListProto.row_count = columnSize;
+  if (columnSize > 0 && !fieldMetadataResolved) {
+    resolveReturnFieldMetadata(reader, fields);
+    fieldMetadataResolved = true;
+  }
+  if (metadata) metadata(docListProto, batchStart, batchEnd, mr);
 
-    loadDocuments(response, reader, segDocs, fields, docListProto, mr,
-                  {flags, fanout, placement, colCap, batchStart, getScores}, getScore, scratch);
+  loadDocuments(response, reader, segDocs, fields, docListProto, mr,
+                {flags, fanout, placement, colCap, batchStart, getScores}, getScore, scratch);
 
-    batchStart = batchEnd;
-    if (!lastResponse) {
-      batchArenaGuard.arena = nullptr;  // reply() owns the arena release from here
-      binding.restore();
-      switch (req.reply(response)) {
-        case SearchRequest::ReplyStatus::OK:
-          break;
-        case SearchRequest::ReplyStatus::PAUSE:
-          streamPauseCount++;
-          req.resumeWhenDrained([this] { produce(); });
-          return false;  // paused: the stream is NOT over; resume re-enters produce()
-        case SearchRequest::ReplyStatus::CANCEL:
-          batchStart = numCollected;  // client is gone; skip the remaining batches
-          break;
-      }
-      currentReadScope = &req.readScope;
-    }
-  } while (batchStart < numCollected);
-  return true;
+  batchStart = batchEnd;
+  if (lastResponse) return nullptr;
+  batchArenaGuard.arena = nullptr;  // reply() owns the arena release from here.
+  return &response;
 }
 
 // Resolve the request's returned-field selectors.  An empty list projects the

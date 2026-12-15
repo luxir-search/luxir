@@ -4,6 +4,7 @@
 #include "ReaderManager.h"
 #include "luxir/reader/OwnershipShape.h"
 #include "luxir/store/Manifest.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/Signal.h"
 
@@ -17,6 +18,7 @@ void ReaderManager::throwClosed() {
 }
 
 std::shared_ptr<IndexReader> ReaderManager::prepare(const CommitSnapshot& snapshot, Directory& source) {
+  ReadFrameBinding binding(ReadFrame::independent());
   MetricWork metric(*metrics, MetricStage::READER_REFRESH);
   std::lock_guard lock(indexReaderMutex);
   checkOpen();
@@ -90,6 +92,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us) {
   const std::lock_guard<std::mutex> readerLock(indexReaderMutex);
   auto reader = indexReader.load(std::memory_order_acquire);
   if (!reader || stale(*reader, freshness_us, true) || schemaChanged(*reader)) {
+    ReadFrameBinding binding(ReadFrame::independent());
     MetricWork metric(*metrics, MetricStage::READER_REFRESH);
     auto openPublished = [&](IndexReader* previous) {
       for (;;) {

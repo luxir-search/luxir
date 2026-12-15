@@ -9,6 +9,7 @@
 #include <utility>
 #include <tbb/task_arena.h>
 #include <tbb/task_group.h>
+#include "luxir/store/ReadScopeBinding.h"
 #include "Signal.h"
 
 namespace luxir {
@@ -59,6 +60,7 @@ public:
       try {
         // A nested wait must not steal a task that joins this suspended build.
         value = tbb::this_task_arena::isolate([&] {
+          ReadFrameBinding binding(ReadFrame::independent());
 #ifndef NDEBUG
           ActiveBuild active(this);
 #endif

@@ -61,7 +61,7 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
   req->maxParallel = proto.max_parallel;
   req->tenant = std::move(tenant);
   req->resolvedFields = &notes;
-  ReadScopeBinding binding(&req->readScope);
+  ReadFrameBinding binding({&req->readScope, &req->control});
   prepare(*req);
   return notes;
 }
@@ -69,88 +69,88 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
 Metrics& SearchEngine::metrics() const { return *node.metrics; }
 
 void SearchEngine::submitBody(SearchRequest& req) {
-  ReadScopeBinding binding(&req.readScope);
   MetricScope execution(*node.metrics, metricActivity(MetricStage::SEARCH_EXECUTION));
   LoadScope load(LoadKind::REQUEST);
   std::optional<FanoutCreditScope> credit;
-  if (req.tg) credit.emplace(execution.startNs());
-  // Until the calculators start, an unclassified failure is the request's
-  // fault: parsers and planners reject authored input with bare exceptions.
-  // Once execution is under way it is the engine's.  Throw sites that know
-  // better say so with an ApiError, which classifies itself in either phase.
-  ErrorKind fallback = ErrorKind::INVALID_REQUEST;
-  try {
-    auto* root = prepare(req);
-    root->init();
-    std::unique_ptr<RootOp::Calc> calc(root->createCalculator(nullptr, -1));
-    // The request owns the calculator tree: a flow-controlled emitter can
-    // outlive this function, and its callbacks reach into collector output and
-    // the getTarget chain.  Released in done().
-    auto* rootCalc = calc.get();
-    req.rootCalc = std::move(calc);
-    fallback = ErrorKind::INTERNAL;
-    auto wait = [&] {
-      bool published = req.tg->published();
-      uint64_t start = published ? TaskClock{}() : 0;
-      auto finish = scope_guard([&] {
-        if (published) {
-          fanoutShareWaitNsSum.fetch_add(TaskClock{}() - start, std::memory_order_relaxed);
-          fanoutShareWaitCount.fetch_add(1, std::memory_order_relaxed);
-        }
-      });
-      req.tg->join();
-    };
-    rootCalc->start(req.tg);
+  {
+    ReadFrameBinding binding({&req.readScope, &req.control});
+    if (req.tg) credit.emplace(execution.startNs());
+    // Until the calculators start, an unclassified failure is the request's
+    // fault: parsers and planners reject authored input with bare exceptions.
+    // Once execution is under way it is the engine's.  Throw sites that know
+    // better say so with an ApiError, which classifies itself in either phase.
+    ErrorKind fallback = ErrorKind::INVALID_REQUEST;
+    try {
+      auto* root = prepare(req);
+      root->init();
+      std::unique_ptr<RootOp::Calc> calc(root->createCalculator(nullptr, -1));
+      // The request owns the calculator tree: a flow-controlled emitter can
+      // outlive this function, and its callbacks reach into collector output and
+      // the getTarget chain.  Released in done().
+      auto* rootCalc = calc.get();
+      req.rootCalc = std::move(calc);
+      fallback = ErrorKind::INTERNAL;
+      auto wait = [&] {
+        bool published = req.tg->published();
+        uint64_t start = published ? TaskClock{}() : 0;
+        auto finish = scope_guard([&] {
+          if (published) {
+            fanoutShareWaitNsSum.fetch_add(TaskClock{}() - start, std::memory_order_relaxed);
+            fanoutShareWaitCount.fetch_add(1, std::memory_order_relaxed);
+          }
+        });
+        req.tg->join();
+      };
+      rootCalc->start(req.tg);
 
-    if (req.tg) {
-      LOG_TRACE("SearchRequest: waiting for task group to finish for req={}", (void*)&req);
-      wait();
-      LOG_TRACE("SearchRequest: DONE! will call reply next. req={}", (void*)&req);
-      if (req.tg->getPolicy() == FanoutPolicy::ADAPTIVE && req.tg->published()) {
-        fanoutParallelSearches.fetch_add(1, std::memory_order_relaxed);
+      if (req.tg) {
+        LOG_TRACE("SearchRequest: waiting for task group to finish for req={}", (void*)&req);
+        wait();
+        LOG_TRACE("SearchRequest: DONE! will call reply next. req={}", (void*)&req);
+        if (req.tg->getPolicy() == FanoutPolicy::ADAPTIVE && req.tg->published()) {
+          fanoutParallelSearches.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    } catch (std::exception& e) {
+      // Cancel and drain in-flight tasks before tearing down their response.
+      // Swallow any parked task exception so the original error is preserved.
+      if (req.tg) {
+        req.tg->cancel();
+        try { req.tg->join(); } catch (...) {}
+      }
+      ErrorInfo info = classifyException(e, fallback);
+      if (info.kind == ErrorKind::INTERNAL) {
+        LOG_ERROR("Search request failed: {}", info.message);
+      } else {
+        LOG_WARN("Search request rejected ({}): {}", info.code, info.message);
+      }
+      req.setError(info);
+    }
+
+    if (req.logicalRoot != nullptr) {
+      for (auto& segment : req.reader->segments()) req.logicalRoot->releaseSegmentState(segment);
+    }
+
+    // Profile slots are written only by segment tasks. Materialize the shared
+    // wire view after those tasks have drained (including the error path above).
+    req.fillExecutionProfile(*req.lastResponse);
+
+    // Declared degradations ride on the final response (streaming responses
+    // with more=true do not carry them).
+    if (!req.warnings.empty()) {
+      auto* warnings = luxir::api::build::allocArray(req.lastResponse->proto.warnings,
+                                                     req.warnings.size(), req.lastResponse->mr);
+      for (size_t i = 0; i < req.warnings.size(); i++) {
+        warnings[i] = req.warnings[i];
       }
     }
-  } catch (std::exception& e) {
-    // Cancel and drain in-flight tasks before tearing down their response.
-    // Swallow any parked task exception so the original error is preserved.
-    if (req.tg) {
-      req.tg->cancel();
-      try { req.tg->join(); } catch (...) {}
-    }
-    ErrorInfo info = classifyException(e, fallback);
-    if (info.kind == ErrorKind::INTERNAL) {
-      LOG_ERROR("Search request failed: {}", info.message);
-    } else {
-      LOG_WARN("Search request rejected ({}): {}", info.code, info.message);
-    }
-    req.setError(info);
+
+    // The fan-out scope is stack-owned; the read scope belongs to the request.
+    req.tg = nullptr;
+    execution.finish();
   }
-
-  if (req.logicalRoot != nullptr) {
-    for (auto& segment : req.reader->segments()) req.logicalRoot->releaseSegmentState(segment);
-  }
-
-  // Profile slots are written only by segment tasks. Materialize the shared
-  // wire view after those tasks have drained (including the error path above).
-  req.fillExecutionProfile(*req.lastResponse);
-
-  // Declared degradations ride on the final response (streaming responses
-  // with more=true do not carry them).
-  if (!req.warnings.empty()) {
-    auto* warnings = luxir::api::build::allocArray(req.lastResponse->proto.warnings,
-                                                   req.warnings.size(), req.lastResponse->mr);
-    for (size_t i = 0; i < req.warnings.size(); i++) {
-      warnings[i] = req.warnings[i];
-    }
-  }
-
-  // Send back the final response - or, if a flow-controlled emitter is still
-  // paused with batches to produce, hand off: the last stream to end sends it.
-  // Do not access req after this point as it may be asynchronously deleted.
-  // The fan-out scope is stack-owned; the read scope belongs to the request.
-  req.tg = nullptr;
-  execution.finish();
-  binding.restore();
+  // A paused emitter hands off to the last stream. Otherwise this call sends
+  // the final response and may delete the request.
   req.bodyDone();
 }
 
@@ -178,7 +178,7 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
       auto collection = LuxirNode::target(req.tenant, req.proto.collection);
       auto& waits = node.getCommitWaits();
       waits.awaitCommit(std::move(collection), std::move(floor),
-          waits.deadlineAfter(req.proto.min_commit_timeout_ms.value_or(30000)), req.waitCancellation.get_token(),
+          waits.deadlineAfter(req.proto.min_commit_timeout_ms.value_or(30000)), req.control.stopToken(),
           [this, &req, maxParallel](CommitWaits::CommitResult result) {
             if (!result.error) {
               req.floorCollection = result.collection;

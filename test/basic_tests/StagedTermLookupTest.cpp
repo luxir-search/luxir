@@ -117,7 +117,7 @@ struct ProjectedWeight {
       auto& fixture = *static_cast<ProjectedWeight*>(owner);
       ++fixture.handoffs;
       TermFactsCache* caches[] = {&fixture.cache.value()};
-      TermReadResolver::resolveDeclared(*currentReadScope, caches, {}, &demand, &fixture.projection);
+      TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, &demand, &fixture.projection);
     };
   }
 };
@@ -188,7 +188,7 @@ TEST_P(StagedTermLookupTest, ColdAndWarmCodecParityAcrossPartialBlocksAndRunSpli
       IndexReader reader(dir, rawTermSnapshot(*original));
       for (int pass = 0; pass < 2; ++pass) {
         OperationReadScope reads;
-        ReadScopeBinding binding(&reads.scope);
+        ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
         MemPool pool;
         TermFactsCache cache(pool, reader);
         auto& field = *cache.getCachedFieldInfo("f");
@@ -225,7 +225,7 @@ TEST_P(StagedTermLookupTest, SingleBlockZeroWidthOffsetsAndInlineOrExternalPulse
     auto* field = core.rootReader().fieldInfo("f");
     EXPECT_EQ(0u, field->terms()->blockOffsets(1).bytes);
     OperationReadScope reads;
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     TermFactsCache cache(pool, reader);
     auto& cachedField = *cache.getCachedFieldInfo("f");
     auto* state = resolveTerm(cache, cachedField, term.name);
@@ -253,7 +253,7 @@ TEST_P(StagedTermLookupTest, ColdFrontierSurvivesReclamationBeforeStreamBinding)
     counts->discardUnpinned();
     auto* field = core.rootReader().fieldInfo("f");
     OperationReadScope reads;
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     TermFactsCache cache(pool, reader);
     auto& cachedField = *cache.getCachedFieldInfo("f");
     auto* term = cache.getCachedTerminfo(cachedField, terms[500].name, TERM_STATS);
@@ -308,7 +308,7 @@ TEST_P(StagedTermLookupTest, WarmBlockIsBorrowedWithNoRoundAndOneRoutingPin) {
   auto before = counts->readCounts();
   auto sources = counts->sourceReads();
   auto checks = counts->totalChecks();
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   TermFactsCache cache(pool, reader);
   auto& cachedField = *cache.getCachedFieldInfo("f");
   auto* state = resolveTerm(cache, cachedField, terms[2].name);
@@ -464,7 +464,7 @@ TEST_P(StagedTermLookupTest, SmallDictionaryJoinsColdRoutingAtThePolicyBoundary)
       for (const auto& ask : asks) rounds.back().push_back(ask.kind);
     });
     auto clear = scope_guard([&] { counts->observeRounds({}); });
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     TermFactsCache cache(pool, reader);
     auto& cachedField = *cache.getCachedFieldInfo("body_w");
     ASSERT_TRUE(resolveTerm(cache, cachedField, rawTerms(1, true)[0].name, 0));
@@ -526,7 +526,7 @@ TEST_P(StagedTermLookupTest, SourceFailureDrainsAndTheNextDemandRetries) {
   TermFactsCache cache(pool, *reader);
   auto& field = *cache.getCachedFieldInfo("f");
   auto work = [&] {
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     auto* state = resolveTerm(cache, field, terms[500].name);
     ASSERT_TRUE(state);
     checkDocs(*state, terms[500]);
@@ -1145,7 +1145,7 @@ TEST_P(StagedTermLookupTest, ExactRootPruningPreservesSharedRecordedDemand) {
   }
   auto& membership = planning.pruning->membership(rootA, planning).mask;
   TermFactsCache* caches[] = {&request.cache.value()};
-  TermReadResolver::resolveDeclared(*currentReadScope, caches);
+  TermReadResolver::resolveDeclared(*currentReadScope(), caches);
   auto& term = request.cache->getCachedFieldInfo("body_w")->termInfos.at("alpha");
   ASSERT_TRUE(term.cold->requestedReady);
   ASSERT_EQ(membership.consumers(), term.cold->requested->docs);
@@ -1221,7 +1221,7 @@ TEST_P(StagedTermLookupTest, IndependentWitnessDropsColdSiblingStreams) {
     }
     {
       OperationReadScope read;
-      ReadScopeBinding binding(&read.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&read.scope));
       MemPool pool;
       TermFactsCache main(pool, index.reader);
       TermFactsCache sourceFacts(pool, source);

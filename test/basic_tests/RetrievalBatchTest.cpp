@@ -13,6 +13,7 @@
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/search/EmitDocs.h"
+#include "luxir/search/OrdMap.h"
 #include "luxir/search/RetrievalBatch.h"
 #include "luxir/search/RetrievalBatchParts.h"
 #include "luxir/store/CacheCore.h"
@@ -123,6 +124,96 @@ CommitSnapshot reopenSnapshot(IndexWriter& writer) {
 
 std::shared_ptr<Directory> sourceDirectory(const std::shared_ptr<IndexWriter>& writer) {
   return std::shared_ptr<Directory>(writer, &writer->dir);
+}
+
+TEST_P(RetrievalBatchTest, ColdStoredCatalogIsIndependentOfItsCaller) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& body = schema.field("body");
+  body.type = api::FieldDef::FieldClass::TEXT;
+  body.stored = true;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "one", "body", "stored text")}, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  OperationReadScope ambient;
+  RequestControl caller;
+  ReadFrameBinding binding({&ambient.scope, &caller});
+  for (bool catalog : {true, false}) {
+    auto counts = cache();
+    StrictDirectory dir(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+    IndexReader reader(dir, reopenSnapshot(*writer));
+    int checks = 0;
+    counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
+      if (kind != PartKind::STORED_INDEX || !extent.length()) return;
+      EXPECT_EQ(catalog ? nullptr : &ambient.scope, currentReadScope());
+      EXPECT_EQ(catalog ? nullptr : &caller, currentReadFrame.caller);
+      ++checks;
+    });
+    auto clear = scope_guard([&] { counts->observeChecks({}); });
+    if (catalog) {
+      auto fields = reader.projectableFields();
+      EXPECT_TRUE(std::ranges::any_of(fields, [](const auto& field) { return field.name == "body"; }));
+    } else {
+      auto& postings = reader.segments().front().postingsReader();
+      auto* field = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+      ASSERT_NE(nullptr, field);
+      ASSERT_NE(nullptr, postings.openStoredMetadata(*field));
+    }
+    EXPECT_GT(checks, 0);
+    EXPECT_EQ(&ambient.scope, currentReadScope());
+    EXPECT_EQ(&caller, currentReadFrame.caller);
+  }
+}
+
+TEST_P(RetrievalBatchTest, ColdOrdMapUsesOperationPinsUnderARequestLimit) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "one", "name_s", "apple")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "two", "name_s", "pear")}, UpdateMessage::COMMIT).success);
+  auto counts = cache();
+  StrictDirectory dir(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = std::make_shared<IndexReader>(dir, reopenSnapshot(*writer));
+  ASSERT_EQ(2u, req->reader->segments().size());
+  req->setReadPinLimit(1);
+  ReadFrameBinding binding({&req->readScope, &req->control});
+  auto peak = req->readPinnedPeak();
+
+  int builds = 0, dictionaryPins = 0;
+  ReadScope* operation = nullptr;
+  Signal::listen("ordMapBuild", [&](void*, void*, void*) -> void* {
+    ++builds;
+    operation = currentReadScope();
+    EXPECT_NE(nullptr, operation);
+    EXPECT_NE(&req->readScope, operation);
+    EXPECT_EQ(nullptr, currentReadFrame.caller);
+    return nullptr;
+  });
+  counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
+    // Navigation is checked after this segment's dictionary has been pinned.
+    if (kind != PartKind::TERM_TRIE || !extent.length()) return;
+    EXPECT_EQ(operation, currentReadScope());
+    EXPECT_EQ(nullptr, currentReadFrame.caller);
+    ASSERT_NE(nullptr, currentReadScope());
+    EXPECT_STREQ("recorded", currentReadScope()->protection());
+    ++dictionaryPins;
+  });
+  auto clear = scope_guard([&] {
+    counts->observeChecks({});
+    Signal::unlisten("ordMapBuild");
+  });
+  auto map = req->reader->getOrdMap("name_s");
+  ASSERT_NE(nullptr, map);
+  EXPECT_EQ(2, map->numOrds());
+  EXPECT_EQ(0, map->getSegToGlobal(0).globalOrd(0));
+  EXPECT_EQ(1, map->getSegToGlobal(1).globalOrd(0));
+  EXPECT_EQ(map, req->reader->getOrdMap("name_s"));
+  EXPECT_EQ(1, builds);
+  EXPECT_GE(dictionaryPins, 2);
+  EXPECT_EQ(peak, req->readPinnedPeak());
+  EXPECT_EQ(&req->readScope, currentReadScope());
+  EXPECT_EQ(&req->control, currentReadFrame.caller);
 }
 
 TEST_P(RetrievalBatchTest, CachedOrdinalWithDirectDictionaryFitsPinLimit) {
@@ -739,7 +830,7 @@ TEST_P(RetrievalBatchTest, OrdinalCoverGeometryAndLifetime) {
       counts->observeRounds({});
       auto req = localReq(helper.getSearchEngine());
       req->reader = cached;
-      ReadScopeBinding binding(&req->readScope);
+      ReadFrameBinding binding({&req->readScope, &req->control});
       RetrievalBatch batch(*req);
       bool throwOnRead = false;
       int views = 0;
@@ -810,7 +901,7 @@ TEST_P(RetrievalBatchTest, OrdinalCoverGeometryAndLifetime) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = cached;
     req->schema = cached->schema();
-    ReadScopeBinding binding(&req->readScope);
+    ReadFrameBinding binding({&req->readScope, &req->control});
     RetrievalBatch batch(*req.get());
     std::vector<segdoc> hits;
     std::vector<RowIndex> order;
@@ -1769,7 +1860,7 @@ TEST_P(RetrievalBatchTest, OrdinalCoverReportsBothTypedParts) {
   });
   auto req = localReq(helper.getSearchEngine());
   req->reader = cached;
-  ReadScopeBinding binding(&req->readScope);
+  ReadFrameBinding binding({&req->readScope, &req->control});
   RetrievalBatch batch(*req);
   auto reads = counts->sourceReads();
   {
@@ -2246,7 +2337,7 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
           docs[i] = segdoc(0, hits[i / 2]);
           ordRows[i] = (RowIndex)i;
         }
-        ReadScopeBinding binding(&req->readScope);
+        ReadFrameBinding binding({&req->readScope, &req->control});
         RetrievalBatch batch(*req.get());
         std::pmr::monotonic_buffer_resource memory;
         loadCachedStrColForSegment(*req.get(), *cached,
@@ -2457,8 +2548,8 @@ TEST_P(RetrievalBatchTest, CancelBetweenOrdinalAndDictionaryWaves) {
     req->reader = std::make_shared<IndexReader>(dir, snapshot);
     if (!headroom) req->setReadPinLimit(24 * 1024);
     req->testForceOrdinalPoints = headroom;
-    req->waitCancellation = std::stop_source();
-    auto stop = req->waitCancellation;
+    std::stop_source stop;
+    req->control.setStopToken(stop.get_token());
     int waves = 0;
     Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* { ++waves; return nullptr; });
     counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
@@ -2605,10 +2696,10 @@ TEST_P(RetrievalBatchTest, StoredPagesReadAndReleaseOnlyHitChunks) {
     ASSERT_OK(expected);
     int waves = 0;
     std::multiset<int> decoded;
-    SearchRequest* cancelAtWait = nullptr;
+    std::stop_source* cancelAtWait = nullptr;
     Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
       ++waves;
-      if (cancelAtWait) cancelAtWait->waitCancellation.request_stop();
+      if (cancelAtWait) cancelAtWait->request_stop();
       return nullptr;
     });
     Signal::listen("retrievalStoredChunkDecoded", [&](void*, void*, void* chunk) -> void* {
@@ -2656,8 +2747,9 @@ TEST_P(RetrievalBatchTest, StoredPagesReadAndReleaseOnlyHitChunks) {
     decoded.clear();
     EXPECT_GT(counts->discardUnpinned(), 0u);
     auto cancelled = request(cached);
-    cancelled->waitCancellation = std::stop_source();
-    cancelAtWait = &*cancelled;
+    std::stop_source stop;
+    cancelled->control.setStopToken(stop.get_token());
+    cancelAtWait = &stop;
     cancelled->execute(-2);
     EXPECT_FALSE(cancelled->ok());
     EXPECT_TRUE(std::string_view(cancelled->errorMsg()).contains("cancelled"));
@@ -3432,7 +3524,8 @@ TEST_P(RetrievalBatchTest, DenseNumericPointWaves) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = index;
     if (limited) req->setReadPinLimit(2 * chunk);
-    if (cancel) req->waitCancellation = std::stop_source();
+    std::stop_source stopSource;
+    if (cancel) req->control.setStopToken(stopSource.get_token());
     std::vector<segdoc> docs;
     std::vector<std::vector<RowIndex>> rows(segmentCount);
     std::vector<int64_t> expected(segmentCount * hits), actual(expected.size());
@@ -3474,7 +3567,7 @@ TEST_P(RetrievalBatchTest, DenseNumericPointWaves) {
     if (cancel) {
       Signal::listen("retrievalNumericView", [&](void*, void* arg, void*) -> void* {
         EXPECT_EQ(PartKind::COLUMN_INDEX, static_cast<ReadRange*>(arg)->kind());
-        req->waitCancellation.request_stop();
+        stopSource.request_stop();
         return nullptr;
       });
     }
@@ -3587,12 +3680,12 @@ TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
     });
     {
       TestReadScope warm;
-      if (scenario != Case::TABLE_HOLE) currentReadScope->pin(table);
-      currentReadScope->pin(value(0));
-      currentReadScope->pin(value(1));
-      currentReadScope->pin(value(gap));
-      if (scenario != Case::VALUE_HOLE) currentReadScope->pin(value(2 * gap));
-      currentReadScope->pin(value(3 * gap));
+      if (scenario != Case::TABLE_HOLE) currentReadScope()->pin(table);
+      currentReadScope()->pin(value(0));
+      currentReadScope()->pin(value(1));
+      currentReadScope()->pin(value(gap));
+      if (scenario != Case::VALUE_HOLE) currentReadScope()->pin(value(2 * gap));
+      currentReadScope()->pin(value(3 * gap));
     }
     auto liveLoans = [&] {
       if (!GetParam()) return 0;
@@ -3607,7 +3700,8 @@ TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
     ASSERT_TRUE(imageState);
     auto req = localReq(helper.getSearchEngine());
     req->reader = index;
-    req->waitCancellation = std::stop_source();
+    std::stop_source stopSource;
+    req->control.setStopToken(stopSource.get_token());
     std::array<int, 5> writes{};
     int numericWaves = 0;
     counts->observeRounds([&](auto reads) {
@@ -3638,7 +3732,7 @@ TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
               EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, (uint32_t)(value(gap).extent().offset() / CHUNK)));
             }
           }
-          if (scenario == Case::CANCEL) req->waitCancellation.request_stop();
+          if (scenario == Case::CANCEL) stopSource.request_stop();
           if (scenario == Case::THROW) throw std::logic_error("numeric writer failed");
         });
       };
@@ -3670,7 +3764,7 @@ TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
       EXPECT_EQ(0, numericWaves);
       EXPECT_GT(counts->discardUnpinned(), 0u);
       TestReadScope check;
-      EXPECT_FALSE(currentReadScope->tryPin(value(0)));
+      EXPECT_FALSE(currentReadScope()->tryPin(value(0)));
       continue;
     }
     EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
@@ -3684,14 +3778,14 @@ TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
     EXPECT_EQ(0, numericWaves);
     if (scenario == Case::WARM) {
       TestReadScope keep;
-      ASSERT_TRUE(currentReadScope->tryPin(value(2 * gap)));
-      ASSERT_TRUE(currentReadScope->tryPin(value(3 * gap)));
+      ASSERT_TRUE(currentReadScope()->tryPin(value(2 * gap)));
+      ASSERT_TRUE(currentReadScope()->tryPin(value(3 * gap)));
       writes.fill(0);
       run(true);
       EXPECT_EQ((std::array<int, 5>{1, 1, 1, 1, 1}), writes);
       EXPECT_EQ(0, numericWaves);
       EXPECT_GT(counts->discardUnpinned(), 0u);
-      EXPECT_FALSE(currentReadScope->tryPin(value(0)));
+      EXPECT_FALSE(currentReadScope()->tryPin(value(0)));
     }
   }
 }
@@ -3781,9 +3875,9 @@ TEST_P(RetrievalBatchTest, DenseNumericLocalTableSlotGeometry) {
     });
     {
       TestReadScope warm;
-      currentReadScope->pin(table);
-      currentReadScope->pin(values);
-      currentReadScope->pin(unrelated);
+      currentReadScope()->pin(table);
+      currentReadScope()->pin(values);
+      currentReadScope()->pin(unrelated);
     }
     ASSERT_TRUE(state);
     auto& image = *cache::pinFile(*state);
@@ -3923,8 +4017,8 @@ TEST_P(RetrievalBatchTest, DenseNumericSourceErrorWinsOverPinRefusal) {
   req->readScope.pin(table);
   {
     TestReadScope warm;
-    currentReadScope->pin(first);
-    ASSERT_FALSE(currentReadScope->tryPin(second));
+    currentReadScope()->pin(first);
+    ASSERT_FALSE(currentReadScope()->tryPin(second));
   }
   source->refuse = true;
   ReadRound round(req->readScope);
@@ -4144,8 +4238,8 @@ TEST_P(RetrievalBatchTest, DenseNumericPinLimits) {
     auto expected = IntColReader::SparseValues(reader).valueAt(doc);
     {
       TestReadScope warm;
-      currentReadScope->pin(table);
-      if (!hole) currentReadScope->pin(value);
+      currentReadScope()->pin(table);
+      if (!hole) currentReadScope()->pin(value);
     }
     auto req = localReq(helper.getSearchEngine());
     req->reader = index;
@@ -4259,7 +4353,7 @@ TEST_P(RetrievalBatchTest, DenseNumericPackedWindowsAndResidentDamage) {
     }
     auto original = source->openFile(name, {.size = file.size});
     TestReadScope read;
-    auto bytes = currentReadScope->pin(ReadPart::wholeFile(*original, PartKind::CONTROL).whole());
+    auto bytes = currentReadScope()->pin(ReadPart::wholeFile(*original, PartKind::CONTROL).whole());
     auto copy = damaged->createFile(name);
     OutputStream stream(copy.get());
     auto offset = descriptor.offset();
@@ -4646,9 +4740,9 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
       if (warmValues || scenario == Scenario::LATE_HOLE) {
         core->slice(info.numberColumn()->index(), PartKind::COLUMN_INDEX);
         auto payload = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
-        if (warmValues) currentReadScope->pin(payload.whole());
+        if (warmValues) currentReadScope()->pin(payload.whole());
         // The selected row starts in a warm block and continues into a hole.
-        else currentReadScope->pin(payload.subrange(prefix * sizeof(int64_t), 128 * sizeof(int64_t)));
+        else currentReadScope()->pin(payload.subrange(prefix * sizeof(int64_t), 128 * sizeof(int64_t)));
       }
     }
     if (scenario == Scenario::OVERFLOW) {
@@ -4700,7 +4794,8 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
       continue;
     }
     auto req = localReq(helper.getSearchEngine());
-    req->waitCancellation = std::stop_source();
+    std::stop_source stopSource;
+    req->control.setStopToken(stopSource.get_token());
     if (scenario == Scenario::FINITE) req->setReadPinLimit(2 * CHUNK);
     std::array docs = {segdoc(0, 3), segdoc(0, 1), segdoc(0, 2), segdoc(0, 2)};
     std::array<uint32_t, 4> order = {1, 3, 2, 0};
@@ -4735,7 +4830,7 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
         EXPECT_GT(endpoints->discardUnpinned(), 0u);
         EXPECT_FALSE(ReadScopeAccess(req->readScope).tryPin(endpointRange));
       }
-      if (scenario == Scenario::CANCEL && range.kind() == PartKind::COLUMN) req->waitCancellation.request_stop();
+      if (scenario == Scenario::CANCEL && range.kind() == PartKind::COLUMN) stopSource.request_stop();
       return nullptr;
     });
     auto clear = scope_guard([&] {
@@ -4752,7 +4847,7 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
     auto load = [&] {
       batch.loadNumericArrays(postings, info, empty ? rows.first(1) : rows, docs,
                               NumericArrayTestOutput{memory, actual, allocations, writes,
-                                  scenario == Scenario::WARM_CANCEL ? &req->waitCancellation : nullptr});
+                                  scenario == Scenario::WARM_CANCEL ? &stopSource : nullptr});
     };
     if (scenario == Scenario::CANCEL || scenario == Scenario::WARM_CANCEL) {
       if (scenario == Scenario::WARM_CANCEL) {
@@ -5018,23 +5113,24 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
     if (scenario == Case::LATE_HOLE || scenario == Case::PRESENCE_PREFIX || scenario == Case::VALUE_PREFIX) {
       TestReadScope warm;
       auto length = buckets * sizeof(screaming::BitSet::BucketDescriptor) + sizeof(uint16_t);
-      currentReadScope->pin(bitmapPart.subrange(bitmap.bytes - length, length));
+      currentReadScope()->pin(bitmapPart.subrange(bitmap.bytes - length, length));
       if (scenario == Case::PRESENCE_PREFIX) {
-        currentReadScope->pin(bitmapPart.subrange(stride * container, container));
+        currentReadScope()->pin(bitmapPart.subrange(stride * container, container));
       } else {
-        currentReadScope->pin(core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole());
+        currentReadScope()->pin(core->part(info.numberColumn()->index(), PartKind::COLUMN_INDEX).whole());
       }
       if (scenario == Case::VALUE_PREFIX) {
-        currentReadScope->pin(bitmapPart.whole());
+        currentReadScope()->pin(bitmapPart.whole());
         int rank = stride * cardinality;
         auto block = oracle.blockInfo(rank / NumColumnFormat::BLOCK_SIZE);
         ASSERT_EQ(NumBlockInfo::RAW_BITS, block.bits());
         auto part = core->part(info.numberColumn()->blocks(), PartKind::COLUMN);
-        currentReadScope->pin(part.subrange(block.payloadOffset(), sizeof(int64_t)));
+        currentReadScope()->pin(part.subrange(block.payloadOffset(), sizeof(int64_t)));
       }
     }
     auto req = localReq(helper.getSearchEngine());
-    req->waitCancellation = std::stop_source();
+    std::stop_source stopSource;
+    req->control.setStopToken(stopSource.get_token());
     if (scenario == Case::FINITE) req->setReadPinLimit(2 * CHUNK);
     if (scenario == Case::REFUSED) req->setReadPinLimit(1);
     int firstDoc = stride * bucketSize;
@@ -5071,7 +5167,7 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
         EXPECT_EQ(PartKind::DOCS_BITMAP, kind);
       }
       if (scenario == Case::CANCEL && kind == PartKind::DOCS_BITMAP) {
-        req->waitCancellation.request_stop();
+        stopSource.request_stop();
       }
       return nullptr;
     });
@@ -5168,11 +5264,11 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
     });
     {
       TestReadScope warm;
-      currentReadScope->pin(bitmap);
+      currentReadScope()->pin(bitmap);
       if (scenario == Warm::CANCEL_PRESENT || scenario == Warm::CANCEL_VALUES ||
           scenario == Warm::RECLAIM || scenario == Warm::THROW || scenario == Warm::REFUSE_LOAN) {
-        currentReadScope->pin(payload);
-        currentReadScope->pin(index);
+        currentReadScope()->pin(payload);
+        currentReadScope()->pin(index);
       }
     }
     auto loans = [&](int file) {
@@ -5187,7 +5283,8 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
     };
 
     auto req = localReq(helper.getSearchEngine());
-    req->waitCancellation = std::stop_source();
+    std::stop_source stopSource;
+    req->control.setStopToken(stopSource.get_token());
     std::optional<StorageCharge> charge;
     std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> borrowed;
     bool ordinaryProbe = false;
@@ -5229,7 +5326,7 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
       }
       if ((cancelAtBitmap && kind == PartKind::DOCS_BITMAP) ||
           (scenario == Warm::CANCEL_VALUES && kind == PartKind::COLUMN_INDEX)) {
-        req->waitCancellation.request_stop();
+        stopSource.request_stop();
       }
       return nullptr;
     });

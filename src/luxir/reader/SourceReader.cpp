@@ -9,6 +9,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/padded_input.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/SourceFiles.h"
 #include "luxir/util/log.h"
 
@@ -67,6 +68,7 @@ SourceReader::SourceReader(Directory& dir, std::string mapName, int32_t maxDoc,
 
 void SourceReader::load() const {
   callOnce(loaded, [&] {
+    ReadFrameBinding binding(ReadFrame::independent());
     if (!map) {
       if (mapInput) {
         try {
@@ -119,6 +121,7 @@ std::optional<source::FileReader> SourceReader::openByRange(InputFile& input, Re
 
 const source::FileReader* SourceReader::OpenFile::get(const std::string& name, ReadScope* seeds) const {
   callOnce(parsed, [&] {
+    ReadFrameBinding binding(ReadFrame::independent());
     if (!input) return;
     std::string error;
     if (readsByRange(*input)) {

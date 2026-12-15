@@ -39,12 +39,12 @@ public:
 // Use the actual request entitlement, with fresh pins for each query, also in the direct baseline.
 class BenchmarkReadRequest {
   std::optional<LocalReqHandle> request;
-  std::optional<ReadScopeBinding> binding;
+  std::optional<ReadFrameBinding> binding;
 public:
   BenchmarkReadRequest() {
     if (!benchmarkReadMode().empty()) {
       request.emplace(localReq(LuxirTest::luxirNode->getSearchEngine()));
-      binding.emplace(&(*request)->readScope);
+      binding.emplace(ReadFrame{&(*request)->readScope, &(*request)->control});
     }
   }
 };

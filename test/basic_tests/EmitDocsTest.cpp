@@ -40,7 +40,10 @@ public:
   using LocalReq::LocalReq;
 
   ReplyStatus reply(SearchResponse& response) override {
-    if (response.last) { EXPECT_NE(&readScope, currentReadScope); }
+    if (response.last) {
+      EXPECT_NE(&readScope, currentReadScope());
+      EXPECT_NE(&control, currentReadFrame.caller);
+    }
     LocalReq::reply(response);
     if (!response.last && !paused) {
       paused = true;
@@ -372,7 +375,8 @@ TEST_F(EmitDocsTest, resumedColdIdPageChecksOnlyTheRequestStopToken) {
     auto* paused = arenaCreate<PausingReq>(*arena, helper.getSearchEngine(), *arena);
     auto req = LocalReqHandle(paused);
     req->reader = std::make_shared<IndexReader>(directory, snapshot);
-    req->waitCancellation = std::stop_source();
+    std::stop_source stopSource;
+    req->control.setStopToken(stopSource.get_token());
     req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(2).batchSize(1)
         .documentFormat(api::DocFormat::COLUMNS);
     helper.getSearchEngine().dispatch(*req.get(), -2, SearchEngine::Receiver::MAY_EXECUTE);
@@ -386,7 +390,7 @@ TEST_F(EmitDocsTest, resumedColdIdPageChecksOnlyTheRequestStopToken) {
     counts->observeRounds([&](std::span<const cache::CacheRead> required) {
       auto& kinds = rounds.emplace_back();
       for (const auto& read : required) kinds.push_back(read.kind);
-      if (stop && std::ranges::contains(kinds, PartKind::TERM_OFFSETS)) req->waitCancellation.request_stop();
+      if (stop && std::ranges::contains(kinds, PartKind::TERM_OFFSETS)) stopSource.request_stop();
     });
     auto clear = scope_guard([&] { counts->observeRounds({}); });
     oneapi::tbb::task_group_context context(oneapi::tbb::task_group_context::isolated);
@@ -431,7 +435,8 @@ TEST_F(EmitDocsTest, resumedBatchesBindTheRequestAndRestoreTheResumer) {
   std::atomic<int> loads = 0;
   Signal::listen("emitDocsColumnsWait", [&](void* request, void*, void*) -> void* {
     EXPECT_EQ(req.get(), request);
-    EXPECT_EQ(&req->readScope, currentReadScope);
+    EXPECT_EQ(&req->readScope, currentReadScope());
+    EXPECT_EQ(&req->control, currentReadFrame.caller);
     ++loads;
     return nullptr;
   });
@@ -440,10 +445,12 @@ TEST_F(EmitDocsTest, resumedBatchesBindTheRequestAndRestoreTheResumer) {
   auto resume = std::move(paused->resume);
   ASSERT_TRUE(resume);
   std::thread resumer([&] {
-    TestReadScope unrelated;
-    auto* previous = currentReadScope;
+    OperationReadScope unrelated;
+    RequestControl control;
+    ReadFrameBinding binding({&unrelated.scope, &control});
     resume();
-    EXPECT_EQ(previous, currentReadScope);
+    EXPECT_EQ(&unrelated.scope, currentReadScope());
+    EXPECT_EQ(&control, currentReadFrame.caller);
   });
   resumer.join();
   EXPECT_GT(loads, before);
@@ -459,6 +466,7 @@ TEST_F(EmitDocsTest, inlineResumeCanDestroyTheRequestWithNoBoundPointer) {
   addDocsOp(*builder.get(), "q", 7);
   struct State {
     std::function<void()> resume;
+    ReadFrame resumer;
     bool parked = false;
     bool destroyed = false;
     int replies = 0;
@@ -469,32 +477,88 @@ TEST_F(EmitDocsTest, inlineResumeCanDestroyTheRequestWithNoBoundPointer) {
     DeletingRequest(SearchEngine& engine, const ReqProto& proto, google::protobuf::Arena& arena, State& state)
         : SearchRequest(engine, proto, arena), state(state) {}
     ~DeletingRequest() override {
-      EXPECT_NE(&readScope, currentReadScope);
+      EXPECT_EQ(state.resumer.scope, currentReadScope());
+      EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
       state.destroyed = true;
     }
     ReplyStatus reply(SearchResponse& response) override {
       bool last = response.last;
       ++state.replies;
-      if (last) { EXPECT_NE(&readScope, currentReadScope); }
+      if (state.parked) {
+        EXPECT_EQ(state.resumer.scope, currentReadScope());
+        EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
+      }
       replyCallback(response);
       return last ? ReplyStatus::OK : ReplyStatus::PAUSE;
     }
     void resumeWhenDrained(std::function<void()> resume) override {
-      if (state.parked) resume();  // A resumed batch immediately resumes again and sends the final reply.
-      else { state.parked = true; state.resume = std::move(resume); }
+      if (state.parked) {
+        EXPECT_EQ(state.resumer.scope, currentReadScope());
+        EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
+        resume();
+      } else {
+        state.parked = true;
+        state.resume = std::move(resume);
+      }
     }
   };
   auto* arena = createArena();
   auto* req = arenaCreate<DeletingRequest>(*arena, helper.getSearchEngine(), builder->rawRequest(), *arena, state);
   helper.getSearchEngine().submit(*req, -2);
   ASSERT_TRUE(state.resume);
-  EXPECT_FALSE(state.destroyed);
-  auto* previous = currentReadScope;
+  ASSERT_FALSE(state.destroyed);
+  OperationReadScope resumerReads;
+  RequestControl resumerControl;
+  state.resumer = {&resumerReads.scope, &resumerControl};
+  ReadFrameBinding binding(state.resumer);
   auto resume = std::move(state.resume);
   resume();
   EXPECT_TRUE(state.destroyed);
   EXPECT_EQ(4, state.replies);
-  EXPECT_EQ(previous, currentReadScope);
+  EXPECT_EQ(state.resumer.scope, currentReadScope());
+  EXPECT_EQ(state.resumer.caller, currentReadFrame.caller);
+}
+
+TEST_F(EmitDocsTest, synchronousBodyDoneRestoresTheCallerBeforeDeleting) {
+  CollectionHelper helper;
+  indexDocs(helper, 1);
+  auto builder = localReq(helper.getSearchEngine());
+  builder->collection(helper.collection().getId().name);
+  addDocsOp(*builder.get(), "q", 1);
+  OperationReadScope ambient;
+  RequestControl caller;
+  ReadFrame sentinel(&ambient.scope, &caller);
+  bool destroyed = false;
+  class DeletingRequest final : public SearchRequest {
+    ReadFrame sentinel;
+    bool& destroyed;
+  public:
+    DeletingRequest(SearchEngine& engine, const ReqProto& proto, google::protobuf::Arena& arena,
+                    ReadFrame sentinel, bool& destroyed)
+        : SearchRequest(engine, proto, arena), sentinel(sentinel), destroyed(destroyed) {}
+    ~DeletingRequest() override {
+      EXPECT_EQ(sentinel.scope, currentReadScope());
+      EXPECT_EQ(sentinel.caller, currentReadFrame.caller);
+      destroyed = true;
+    }
+    ReplyStatus reply(SearchResponse& response) override {
+      if (response.last) {
+        EXPECT_FALSE(response.proto.error);
+        EXPECT_EQ(sentinel.scope, currentReadScope());
+        EXPECT_EQ(sentinel.caller, currentReadFrame.caller);
+      }
+      replyCallback(response);
+      return ReplyStatus::OK;
+    }
+  };
+  ReadFrameBinding binding(sentinel);
+  auto* arena = createArena();
+  auto* req = arenaCreate<DeletingRequest>(*arena, helper.getSearchEngine(), builder->rawRequest(),
+                                           *arena, sentinel, destroyed);
+  helper.getSearchEngine().submit(*req, -2);
+  EXPECT_TRUE(destroyed);
+  EXPECT_EQ(sentinel.scope, currentReadScope());
+  EXPECT_EQ(sentinel.caller, currentReadFrame.caller);
 }
 
 // A col_val column (a type with no typed arm) follows the same placement as

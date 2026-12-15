@@ -581,7 +581,7 @@ class SegmentMerger {
       mutable BatchAdmission admission;
 
       void operator()() const {
-        ReadScopeBinding binding(&driver->merger.reads.scope);
+        ReadFrameBinding binding(ReadFrame::independent(&driver->merger.reads.scope));
         Signal::emit("mergeFieldLane", &batch.name, admission.borrowed);
         batch.body(*driver, batch, admission);
         Signal::emit("segmentMergeBody");
@@ -688,7 +688,7 @@ public:
 
   std::optional<IndexSortEligibility> merge() {
     const auto& plan = order.evidence();
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     auto guard = MemPool::threadLocalPoolGuard();
     prepareRoot();
     // Set maxDoc to total number of live documents
@@ -1018,7 +1018,7 @@ private:
     auto& info = *field.record;
     if (!seg.hasDeletes() || info.numValues == info.docsWithField) return pointValueBound(field);
     OperationReadScope reads;
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     ColumnShape shape(*seg.postingsReader, info);
     ColumnShape::Cursor cursor(shape);
     const int32_t maxDoc = seg.postingsReader->maxDoc();
@@ -1130,7 +1130,7 @@ private:
       auto count = field.record->indexedTotals().numTerms;
       if (!count) continue;
       OperationReadScope reads;
-      ReadScopeBinding binding(&reads.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       MemPool pool;
       TermsEnum terms(pool, *field.seg->postingsReader, *field.record, TermsEnum::Exact{});
       TermsEnum::OrdinalCursor block;
@@ -1652,7 +1652,7 @@ private:
     for (auto* field : compactFields) {
       if (!field->record->terms()) continue;
       OperationReadScope sample;
-      ReadScopeBinding binding(&sample.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&sample.scope));
       TermsEnum terms(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
       for (auto& block : terms.estimateTermBlocks(stride)) sourceBlocks.push_back(std::move(block));
     }
@@ -1839,7 +1839,7 @@ private:
                      const std::optional<std::string>& upper) const {
     int64_t cost = 0;
     OperationReadScope reads;
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     MemPool pool;
     bool resident = postingsWriter.getDirectory().privateTemps.empty();
     Signal::emit("mergePostingPriceWalk", &postingsWriter.getDirectory());
@@ -2643,7 +2643,7 @@ private:
           }
           if (source != seg.ord) {
             reader.reset();
-            ReadScopeBinding binding(&sourceReads.emplace().scope);
+            ReadFrameBinding binding(ReadFrame::independent(&sourceReads.emplace().scope));
             reader = std::make_unique<StoredFieldsReader>(*seg.postingsReader, *field, StoredFieldsReader::Access::STREAM_CHUNKS);
             source = seg.ord;
           }
@@ -2800,7 +2800,7 @@ private:
       if (!seg.arbitrary()) continue;
       auto& source = sources[seg.ord];
       OperationReadScope reads;
-      ReadScopeBinding binding(&reads.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       StoredFieldsReader reader(*seg.postingsReader, *field.record, Access::STREAM_CHUNKS);
       source.names = reader.fieldNames();
       bodyBound = std::max(bodyBound, (size_t)reader.maxChunkBytes());
@@ -2822,7 +2822,7 @@ private:
       auto* info = infos[seg.ord];
       if (!info || !seg.numLive) return;
       OperationReadScope reads;
-      ReadScopeBinding binding(&reads.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       bool layout = copyable(seg);
       auto names = metadata(seg)->fieldNames();
       // Deleted rows can be the only owners of a field name. Learn IDs
@@ -2896,7 +2896,7 @@ private:
           emit(seg, dest, local, {body.data(), body.size()}, source.names);
         } else {
           if (!source.reader) {
-            ReadScopeBinding binding(&source.indexReads.emplace().scope);
+            ReadFrameBinding binding(ReadFrame::independent(&source.indexReads.emplace().scope));
             source.reader = std::make_unique<StoredFieldsReader>(*seg.postingsReader, *info, Access::STREAM_CHUNKS);
           }
           emit(seg, dest, local, source.reader->encodedDoc(local), source.reader->fieldNames());
@@ -3063,7 +3063,7 @@ private:
     Segment& segment = *field.seg;
     const auto& info = *field.record;
     OperationReadScope pins;
-    ReadScopeBinding binding(&pins.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&pins.scope));
     ColumnRange bytes;
     IntColReader reader(*segment.postingsReader, info, &bytes);
     IntColReader::BlockValues values(reader, false);

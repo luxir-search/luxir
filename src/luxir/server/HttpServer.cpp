@@ -1979,7 +1979,7 @@ private:
     auto* sreq = luxir::arenaCreate<HttpSearchRequest>(
         *arena, engine, std::move(requestState), shared_from_this(), *arena, requestStart_);
     if (!sreq->proto.min_commit.empty()) {
-      sreq->waitCancellation = waitCancellation;
+      sreq->control.setStopToken(waitCancellation.get_token());
     }
     sreq->format = format;
     sreq->requireSource = docsSource_;

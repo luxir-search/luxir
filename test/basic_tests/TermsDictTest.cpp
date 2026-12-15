@@ -890,7 +890,7 @@ TEST_F(TermsDictTest, StagedDescriptorsAndDecodingNeverAskStorage) {
   auto& field = *core->rootReader().fieldInfo("body_t");
   OperationReadScope reads;
   auto& scope = reads.scope;
-  ReadScopeBinding unbound(nullptr);
+  ReadFrameBinding unbound(ReadFrame::independent());
   auto checks = counters->totalChecks();
   MemPool pool;
   TermsEnum exact(pool, core->rootReader(), field, TermsEnum::Exact{});

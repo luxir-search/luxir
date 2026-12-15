@@ -194,7 +194,7 @@ TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestA
     std::vector<float> amplitudes;
     {
       ResourceReadScope request(ReadRole::REQUEST);
-      ReadScopeBinding binding(&request.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&request.scope));
       aux = VectorAuxReader::open(std::move(file), info);
       auto* index = dynamic_cast<faiss::IndexIVF*>(aux->getFaissIndex());
       ASSERT_TRUE(index);
@@ -227,7 +227,7 @@ TEST_F(IndexReaderAuxTest, cachedOverlayOwnsFaissListsAndAmplitudesAfterRequestA
     discardReferenceUnpinned(storage.engine());
     {
       ResourceReadScope request(ReadRole::REQUEST);
-      ReadScopeBinding binding(&request.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&request.scope));
       const auto& lists = aux->getLists();
       size_t codeOffset = 0, amplitudeOffset = 0;
       for (size_t i = 0; i < lists.nlist; ++i) {

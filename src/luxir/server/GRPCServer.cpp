@@ -774,7 +774,7 @@ static void handleSearch(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   req.parent = &call;
   if (!req.proto.min_commit.empty()) {
     call.enableWaitCancellation();
-    req.waitCancellation = call.waitCancellation;
+    req.control.setStopToken(call.waitCancellation.get_token());
   }
   // Every search leaves this completion-queue thread for the task arena (see
   // SearchEngine::Receiver): gRPC offers a connection's new calls to its

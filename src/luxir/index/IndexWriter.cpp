@@ -177,6 +177,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     privateIndexRamBudget(sharedIndexRamBudget == nullptr ? std::make_unique<IndexRamBudget>() : nullptr),
     indexRamBudget(sharedIndexRamBudget == nullptr ? privateIndexRamBudget.get() : sharedIndexRamBudget),
     snapshots(snapshots) {
+  ReadFrameBinding binding(ReadFrame::independent());
   this->mergeFactor = std::max(2, mergeFactor);
   bool openedHere = !opened;
   if (!opened) opened.emplace(dir, IncarnationState::claim(dir));
@@ -314,6 +315,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   startUpdateNode = std::make_unique<UpdateMessageMultiFunc>(*updateGraph, 1,
     [this](UpdateMessage* msg,
     UpdateMessageMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       try {
         this->startUpdateBody(*msg);
       } catch (const std::exception& e) {
@@ -329,6 +331,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   // next, the node to actually process the update, indexing documents, etc.
   processUpdateNode = std::make_unique<UpdateMessageFunc>(*updateGraph, tbb::flow::unlimited,
     [this](UpdateMessage* msg) -> UpdateMessage* {
+      ReadFrameBinding binding(ReadFrame::independent());
       // exceptions handled in processUpdateBody()
       this->processUpdateBody(*msg);
       return msg;
@@ -346,6 +349,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   updateFinishNode = std::make_unique<UpdateMessageMultiFunc>(*updateGraph, 1,
     [this](UpdateMessage* msg,
     UpdateMessageMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       // exceptions handled in finishUpdateBody()
       this->finishUpdateBody(*msg);
@@ -367,6 +371,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   segmentFlushNode = std::make_unique<InverterMultiFunc>(*updateGraph, tbb::flow::unlimited,
     [this](Inverter* inverter,
     InverterMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       // TODO: handle exceptions
       this->segmentFlushBody(*inverter);
@@ -410,6 +415,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   commitFinishNode = std::make_unique<UpdateMessageMultiFunc>(*updateGraph, 1,
     [this](UpdateMessage* msg,
     UpdateMessageMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       bool dispatchCompletion = true;
       // Delete passes share this serial node with commits, not their metrics.
@@ -460,6 +466,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   mergeSegmentsNode = std::make_unique<MergeMessageMultiFunc>(*updateGraph, 1,
     [this](MergeMessage* msg,
     MergeMessageMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       INDEX_DEBUG("mergeSegmentsNode: msg={}", (void*)&msg,  msg->commitNum);
       SelectionFailures skipped;
@@ -932,7 +939,7 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
             if (hasLiveFieldValue(reader, *field, captured[i].numLive, rootLive)) return false;
           } else {
             OperationReadScope reads;
-            ReadScopeBinding binding(&reads.scope);
+            ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
             std::vector<OwnershipShape::Cursor> parents;
             for (; !path.empty(); path = spaceParentPath(path)) parents.emplace_back(*core.ownership(path));
             DocsReader docs(reader, *field);
@@ -1224,7 +1231,7 @@ IndexSortEligibility IndexWriter::inspectIndexSort(SegInfo& seg, const SegInfo::
   const auto& cached = seg.sortInspection;
   if (cached && cached->liveGen == live.gen && (cached->keys == keys || *cached->keys == *keys)) return cached->result;
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::optional<IndexRamBudget::Guard> inspectionRam;
   std::shared_ptr<LiveDocs> loaded;
   auto membership = [&]() -> const LiveDocs& {
@@ -3330,7 +3337,7 @@ IndexSortPtr IndexWriter::flushedIndexSort(SegInfo& seg, const Schema& schema) {
   if (!schema.indexSort || seg.maxDoc == 0) return nullptr;
   try {
     OperationReadScope reads;
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     auto core = cacheSegmentCore(seg);
     if (std::ranges::any_of(core->spaces().subspan(1), [](const auto& space) { return space.maxDoc > 0; })) return {};
     return indexSortPrefix(schema.indexSort, scanIndexSortPrefix(core->rootReader(), schema.indexSort->keys));
@@ -4053,7 +4060,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         auto verified = inspectMergeRead(MergeReadOrigin::PRIVATE_OUTPUT, [&] {
           Signal::emit("verifyIndexSort", this);
           OperationReadScope reads;
-          ReadScopeBinding binding(&reads.scope);
+          ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
           auto output = cacheSegmentCore(*newSegInfo);
           return scanIndexSortPrefix(output->rootReader(), std::span(keys->keys).first(plan->prefix), plan->populated);
         });
@@ -4707,7 +4714,7 @@ struct IndexWriter::SegmentDeletes {
 // it left unheld are acquired on use.
 uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::atomic<uint64_t> applications = 0;
   // Apply deletes to segments in parallel.  Each task writes new liveDocs
   // filenames into its own segment's unsyncedFiles (single owner per task, no
@@ -4737,7 +4744,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
     // A core open or filter retry can block. Keep each segment in its own task.
     const oneapi::tbb::simple_partitioner perSegment;
     oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
-      ReadScopeBinding binding(&reads.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       prepareDeletes(work[i]);
     }, perSegment);
 
@@ -4775,7 +4782,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
       if (target.field) require(target.field->idFilter(), PartKind::ID_FILTER);
     });
     oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
-      ReadScopeBinding binding(&reads.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       auto& target = work[i];
       if (!target.field) return;
       // The id filter proves most absent ids absent: those skip the dictionary,
@@ -4796,7 +4803,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
     oneapi::tbb::task_group tg;
     for (const auto& target : work) {
       if (target.lookup) tg.run([this, &target, &applications, readScope = &reads.scope] {
-        ReadScopeBinding binding(readScope);
+        ReadFrameBinding binding(ReadFrame::independent(readScope));
         applications.fetch_add(applyDeletes(target), std::memory_order_relaxed);
       });
     }
@@ -4887,9 +4894,9 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
     newDeletesCount.fetch_add(cleared, std::memory_order_relaxed);
     hits.clear();
   };
-  auto* readScope = currentReadScope;
+  auto* readScope = currentReadScope();
   auto apply = [&](SortedDeletes::EntrySpan span) {
-    ReadScopeBinding binding(readScope);
+    ReadFrameBinding binding(ReadFrame::independent(readScope));
     auto guard = MemPool::threadLocalPoolGuard();
     TermsEnum termsEnum(guard.pool(), reader, *target.field);
     std::vector<DeleteCandidate> hits;

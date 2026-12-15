@@ -311,7 +311,7 @@ TEST(ReadFacadeTest, CachedSegmentSlicesReachTheInlinePinPath) {
   auto pins = std::make_shared<Pins>();
   {
     ReadScope request(ReadRole::REQUEST, pins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     EXPECT_EQ(whole.data(), core->slice(part.subSlice(0, 1), PartKind::COLUMN).data());
     observed->calls = 0;
     auto piece = part.subSlice(CHUNK + 3, 5);
@@ -750,7 +750,7 @@ TEST(ReadFacadeTest, AdjacentResidentPartsTakeOneChargeAndPreserveIdentity) {
   auto pins = std::make_shared<Pins>();
   {
     ReadScope request(ReadRole::REQUEST, pins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     std::array parts{
         SegmentCore::TypedSlice{part.subSlice(0, CHUNK), PartKind::TERM_OFFSETS},
         SegmentCore::TypedSlice{part.subSlice(CHUNK, CHUNK), PartKind::TERM_TRIE},

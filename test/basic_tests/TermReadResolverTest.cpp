@@ -780,7 +780,7 @@ TEST_P(TermReadResolverTest, StatsOnlyInitiatorJoinsFirstSeal) {
   cache.declareTerm("large_w", sibling, TERM_STATS);
   batch.onMiss = [](void*, const TermReadBatch::Demand& initiating) {
     TermFactsCache* caches[] = {&initiating.cache};
-    TermReadResolver::resolveDeclared(*currentReadScope, caches, {}, &initiating);
+    TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, &initiating);
   };
   Trace trace(reader, *sources);
   Similarity::TermStats stats;
@@ -981,7 +981,8 @@ TEST_P(TermReadResolverTest, EngineCancellationDrainsIssuedReads) {
   req->reader = std::make_shared<IndexReader>(dir, corpus.snapshot);
   rawTerm(*req, "a", "large_w", corpus.large[80].name);
   rawPhrase(*req, "b", "small_w", corpus.small[80].name, corpus.small[81].name);
-  req->waitCancellation = std::stop_source();
+  std::stop_source stopSource;
+  req->control.setStopToken(stopSource.get_token());
   counts->discardUnpinned();
   sources->gated = true;
   auto future = std::async(std::launch::async, [&] {
@@ -1004,7 +1005,7 @@ TEST_P(TermReadResolverTest, EngineCancellationDrainsIssuedReads) {
       return !entry.second->gate.pending().empty();
     }) >= 2;
   }));
-  req->waitCancellation.request_stop();
+  stopSource.request_stop();
   EXPECT_EQ(std::future_status::timeout, future.wait_for(std::chrono::milliseconds(10)));
   ASSERT_TRUE(waitForCache([&] {
     release();
@@ -1278,7 +1279,7 @@ TEST_P(TermReadResolverTest, PhysicalWavesAndFreshWarmRequests) {
         }
         if (useLarge && !statsOnly) declared.reads.field(declared.planning, "large_w", FIELD_NORMS);
         auto before = counts->sourceReads(), checks = counts->totalChecks();
-        declared.resolve(*currentReadScope);
+        declared.resolve(*currentReadScope());
         if (warm) {
           EXPECT_TRUE(trace.waves.empty());
           EXPECT_EQ(before, counts->sourceReads());
@@ -1376,11 +1377,11 @@ TEST_P(TermReadResolverTest, BoundedMergeCannotSkipAPresentKeyAfterACollidingMis
   for (bool residentBlock : {false, true}) {
     counts->discardUnpinned();
     TestReadScope scope;
-    if (residentBlock) currentReadScope->pin(cachedCore.part(slice, PartKind::TERM_BLOCKS).whole());
+    if (residentBlock) currentReadScope()->pin(cachedCore.part(slice, PartKind::TERM_BLOCKS).whole());
     Trace trace(cached, *sources);
     Declarations declared(cached);
     for (auto key : {lower, miss, terms[81].name, upper}) declared.reads.term(declared.planning, "large_w", key, TERM_STATS);
-    declared.resolve(*currentReadScope);
+    declared.resolve(*currentReadScope());
     ASSERT_EQ(residentBlock ? 1u : 2u, trace.waves.size());
     const auto& decoded = trace.waves.back();
     EXPECT_EQ(1u, decoded.decoded);
@@ -1419,7 +1420,7 @@ TEST_P(TermReadResolverTest, MixedWaveRetainsStreamsAndCopiedFrontiers) {
   declared.cache.emplace(declared.pool, reader);
   declared.cache->declareTerm("small_w", small, TERM_STATS | TERM_DOCS, first);
   declared.reads.term(declared.planning, "large_w", large, TERM_STATS | TERM_DOCS | TERM_POSITIONS);
-  declared.resolve(*currentReadScope);
+  declared.resolve(*currentReadScope());
   ASSERT_EQ(3u, trace.waves.size());
   EXPECT_TRUE(std::ranges::any_of(trace.waves[1].asks, [](const auto& ask) {
     return std::get<1>(ask) == PartKind::DOCS;
@@ -1461,7 +1462,7 @@ TEST_P(TermReadResolverTest, MixedWaveRetainsStreamsAndCopiedFrontiers) {
   declared.cache->declareTerm("small_w", small, TERM_DOCS | TERM_POSITIONS);
   EXPECT_FALSE(smallTerm.cold->requestedReady);
   size_t waves = trace.waves.size();
-  declared.resolve(*currentReadScope);
+  declared.resolve(*currentReadScope());
   ASSERT_GT(trace.waves.size(), waves);
   for (const auto& wave : std::span(trace.waves).subspan(waves)) {
     for (const auto& ask : wave.asks) {
@@ -1504,7 +1505,7 @@ TEST_P(TermReadResolverTest, RootAndChildWeightsConsumeDeclaredFactsAndNorms) {
   children.reads.root(child, children.planning, flags);
   roots.reads.field(roots.planning, "sparse_w", FIELD_NORMS);
   TermFactsCache* caches[] = {&roots.cache.value(), &children.cache.value()};
-  TermReadResolver::resolveDeclared(*currentReadScope, caches);
+  TermReadResolver::resolveDeclared(*currentReadScope(), caches);
   auto before = counts->sourceReads();
   auto& sparse = *roots.cache->getCachedFieldInfo("sparse_w");
   ASSERT_TRUE(sparse.cold->requestedReady);
@@ -1561,11 +1562,11 @@ TEST_P(TermReadResolverTest, IndependentFilesAreIssuedBeforeCompletionAndCancell
       auto key = corpus.large[80].name;
       declared.reads.term(declared.planning, "large_w", key, TERM_STATS | TERM_DOCS);
       if (cancel) {
-        EXPECT_THROW(declared.resolve(*currentReadScope, checkpoint), RequestError);
+        EXPECT_THROW(declared.resolve(*currentReadScope(), checkpoint), RequestError);
         EXPECT_EQ(1u, trace.waves.size());
         return;
       }
-      declared.resolve(*currentReadScope);
+      declared.resolve(*currentReadScope());
       auto& field = *declared.cache->getCachedFieldInfo("large_w");
       auto& term = field.termInfos.at(key);
       EXPECT_TRUE(term.unresolved);
@@ -1651,7 +1652,7 @@ TEST_P(TermReadResolverTest, PartialEnqueueSettlesWithoutAnExtraWave) {
     for (auto n : {80, 280, 480}) {
       declared.reads.term(declared.planning, "large_w", corpus.large[n].name, TERM_STATS);
     }
-    declared.resolve(*currentReadScope);
+    declared.resolve(*currentReadScope());
     EXPECT_EQ(2u, trace.waves.size());
     auto& field = *declared.cache->getCachedFieldInfo("large_w");
     for (auto n : {80, 280, 480}) {
@@ -1705,7 +1706,7 @@ TEST_P(TermReadResolverTest, UnusedStorageErrorLeavesOtherTermsUsable) {
     if (file.starts_with(prefix)) source->failureAt = TrackedSources::FAIL_FILE;
   }
   Trace trace(reader, *sources);
-  ASSERT_NO_THROW(declared.resolve(*currentReadScope));
+  ASSERT_NO_THROW(declared.resolve(*currentReadScope()));
   ASSERT_EQ(1u, trace.waves.size());
   EXPECT_EQ(2u, trace.waves[0].slots.size());
   EXPECT_EQ(1u, trace.waves[0].failed);
@@ -1785,7 +1786,7 @@ TEST_P(TermReadResolverTest, FailedNormComponentIsAskedOnlyOncePerInvocation) {
     if (synchronous) counts->failNextRounds(1);
     else source->failureAt = part.location.offset();
     Trace trace(reader, *sources);
-    ASSERT_NO_THROW(declared.resolve(*currentReadScope));
+    ASSERT_NO_THROW(declared.resolve(*currentReadScope()));
     EXPECT_FALSE(field.cold->requestedReady);
     EXPECT_FALSE(field.termInfos.at(first).cold->requestedReady);
     EXPECT_FALSE(field.termInfos.at(second).unresolved);
@@ -1821,7 +1822,7 @@ TEST_P(TermReadResolverTest, FailedSecondMaskUnionPreservesTheCertificate) {
   cache.declareTerm("large_w", key, TERM_DOCS, docs);
   cache.declareTerm("large_w", key, TERM_POSITIONS, positions);
   TermFactsCache* views[] = {&cache};
-  TermReadResolver::resolveDeclared(*currentReadScope, views);
+  TermReadResolver::resolveDeclared(*currentReadScope(), views);
   auto& field = *cache.getCachedFieldInfo("large_w");
   auto& term = field.termInfos.at(key);
   ASSERT_TRUE(term.cold->requestedReady);
@@ -1889,7 +1890,7 @@ TEST_P(TermReadResolverTest, HeapBreakerPropagatesBeforeAnySpeculativeSubmission
   cache.declareTerm("large_w", corpus.large[80].name, TERM_STATS);
   TermFactsCache* input[] = {&cache};
   auto before = counts->readCounts();
-  EXPECT_THROW(TermReadResolver::resolveDeclared(*currentReadScope, input), ResourceExhaustedError);
+  EXPECT_THROW(TermReadResolver::resolveDeclared(*currentReadScope(), input), ResourceExhaustedError);
   EXPECT_EQ(before.rounds, counts->readCounts().rounds);
   EXPECT_EQ(0u, memory.bytes());
 }
@@ -1911,8 +1912,8 @@ TEST_P(TermReadResolverTest, DocsStayPublishedWhenQueueingPositionsTripsHeapBrea
   auto* term = cache.getCachedTerminfo(field, key, TERM_STATS);
   ASSERT_NE(nullptr, term);
   const auto& facts = term->cold->segments[0].facts;
-  currentReadScope->pin(core.part(facts.docs, PartKind::DOCS).whole());
-  ASSERT_FALSE(currentReadScope->tryPin(core.part(facts.positions, PartKind::POSITIONS).whole()));
+  currentReadScope()->pin(core.part(facts.docs, PartKind::DOCS).whole());
+  ASSERT_FALSE(currentReadScope()->tryPin(core.part(facts.positions, PartKind::POSITIONS).whole()));
   auto rest = memory.ceiling() - memory.bytes();
   memory.charge(rest, "test", "leave no space for pending positions");
   auto release = scope_guard([&] { memory.release(rest); });
@@ -1961,7 +1962,7 @@ TEST_P(TermReadResolverTest, CorruptBlockParksOnlyItsTermsUntilDemand) {
   Declarations declared(reader);
   declared.reads.term(declared.planning, "large_w", bad, TERM_STATS);
   declared.reads.term(declared.planning, "large_w", good, TERM_STATS | TERM_DOCS);
-  declared.resolve(*currentReadScope);
+  declared.resolve(*currentReadScope());
   auto& cached = *declared.cache->getCachedFieldInfo("large_w");
   EXPECT_TRUE(cached.termInfos.at(bad).unresolved);
   EXPECT_TRUE(cached.termInfos.at(good).cold->requestedReady);
@@ -1986,7 +1987,7 @@ TEST_P(TermReadResolverTest, OverCapTermPreservesOtherResolvedFacts) {
   counts->discardUnpinned();
   auto account = std::make_shared<Pins>();
   ReadScope scope(ReadRole::REQUEST, account);
-  ReadScopeBinding binding(&scope);
+  ReadFrameBinding binding(ReadFrame::independent(&scope));
   Declarations declared(reader);
   auto key = corpus.large[80].name;
   auto& cache = declared.cache.emplace(declared.pool, reader);
@@ -2019,7 +2020,7 @@ TEST(TermReadResolverPressureTest, HeadroomDrainIsReturnedToTheDemandedTerm) {
   {
     TestReadScope scope;
     postings.core().slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
-    currentReadScope->pin(trie);
+    currentReadScope()->pin(trie);
   }
   // Leave a request in headroom while an independent range drives the real cache into drain.
   ReadScope old(ReadRole::REQUEST, {});
@@ -2041,7 +2042,7 @@ TEST(TermReadResolverPressureTest, HeadroomDrainIsReturnedToTheDemandedTerm) {
     }
   }
   ReadScope scope(ReadRole::REQUEST, {});
-  ReadScopeBinding binding(&scope);
+  ReadFrameBinding binding(ReadFrame::independent(&scope));
   Declarations declared(reader);
   auto key = corpus.large[80].name;
   declared.reads.term(declared.planning, "large_w", key, TERM_STATS);

@@ -81,7 +81,7 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
 
 void SearchRequest::checkTermRead(void* request) {
   auto& req = *static_cast<SearchRequest*>(request);
-  if (req.waitCancellation.stop_requested() || oneapi::tbb::is_current_task_group_canceling()) {
+  if (req.control.stopRequested() || oneapi::tbb::is_current_task_group_canceling()) {
     throw RequestError("request cancelled");
   }
 }
@@ -110,7 +110,7 @@ void SearchRequest::materialize() {
 }
 
 void SearchRequest::materializeCached() {
-  assert(currentReadScope == &readScope);
+  assert(currentReadScope() == &readScope);
   checkTermRead(this);
   skipCount(SkipStats::termSourceSelectionSweeps);
   for (const auto& step : materializationSteps) {
@@ -149,7 +149,7 @@ void SearchRequest::runMaterializationSteps([[maybe_unused]] bool cachedBase) {
 }
 
 void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initiating) {
-  assert(currentReadScope == &readScope && !termReadBatch.onMiss);
+  assert(currentReadScope() == &readScope && !termReadBatch.onMiss);
   TermReadResolver::Checkpoint checkpoint{this, checkTermRead};
   checkpoint();
   RequestMemResource projectionMemory(memoryTracker, "term reads", "term read projection");
@@ -305,7 +305,7 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
     }
   }
   if (send) {
-    settleFilterUses(!lastResponse->proto.error.has_value() && !waitCancellation.stop_requested());
+    settleFilterUses(!lastResponse->proto.error.has_value() && !control.stopRequested());
     // The only clock read at the end of a request: no other thread touches
     // lastResponse once finalSent is decided.
     auto end = std::chrono::steady_clock::now();

@@ -73,7 +73,7 @@ const CachedTermInfo::SegmentFacts* TermFactsCache::exactFacts(
   for (;;) {
     if (!term.unresolved && (!term.termStats.docFreq || !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))
         || segments.none() || (term.cold->requestedReady && term.cold->requested->covers(products, segments)))) return;
-    auto* scope = currentReadScope;
+    auto* scope = currentReadScope();
     if (!scope) throw std::logic_error("cached exact lookup requires a bound ReadScope");
     if (TermReadResolver::bindTerm(*scope, *this, field, key, term, products, segments)
         == TermReadResolver::BindResult::Done) return;
@@ -134,7 +134,7 @@ void TermFactsCache::bindFieldNorms(CachedFieldInfo& field, SegmentSet segments)
 void TermFactsCache::bindProducts(RootTermReads& root) {
   if (root.products.empty() || root.mask.none()) return;
   assert(root.mask.proofFinal());
-  auto* scope = currentReadScope;
+  auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached products require a bound ReadScope");
   auto products = std::span(root.products.data(), root.products.size());
   for (auto& product : products.subspan(TermReadResolver::tryProducts(*scope, *this, root))) {
@@ -147,7 +147,7 @@ void TermFactsCache::bindNorms(CachedFieldInfo& field, SegmentSet segments) {
   assert(!batch || !batch->projecting);
   checkpoint();
   if (segments.none() || (field.cold->requestedReady && field.cold->requested->covers(FIELD_NORMS, segments))) return;
-  auto* scope = currentReadScope;
+  auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached field norms require a bound ReadScope");
   if (TermReadResolver::bindNorms(*scope, *this, field, segments) == TermReadResolver::BindResult::NeedsBatch) {
     auto onMiss = std::exchange(batch->onMiss, nullptr);

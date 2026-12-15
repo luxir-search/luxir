@@ -113,7 +113,7 @@ SegmentCore::SegmentCore(uint64_t segId, uint64_t creatorEpoch)
 SegmentCore::~SegmentCore() = default;
 
 ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKind kind) {
-  auto* scope = currentReadScope;
+  auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
   try {
     return ReadScopeAccess::pin(*scope, file,
@@ -170,7 +170,7 @@ bool SegmentCore::tryAdjacentSlices(ReadScopeAccess& pins, std::span<const Typed
 }
 
 void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
-  auto* scope = currentReadScope;
+  auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
   if (tryAdjacentSlices(parts, views, [&](InputFile& input) -> auto& { return ReadScopeAccess::owner(*scope, input); })) return;
   // Cold parts retain individual kinds and failure slots; successful slots are still adopted.

@@ -190,7 +190,7 @@ int64_t buildMinRowsPerTask(int32_t dims) {
 // pick up an unrelated merge or flush.
 template <typename Fn>
 void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
-  auto* readScope = currentReadScope;
+  auto* readScope = currentReadScope();
   int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
   int64_t tasks = std::min(n / std::max<int64_t>(1, minRows), width * 4);
   if (tasks <= 1) {
@@ -199,7 +199,7 @@ void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
   }
   oneapi::tbb::this_task_arena::isolate([&] {
     oneapi::tbb::parallel_for((int64_t)0, tasks, [&, readScope](int64_t task) {
-      ReadScopeBinding binding(readScope);
+      ReadFrameBinding binding(ReadFrame::independent(readScope));
       int64_t begin = n * task / tasks;
       int64_t end = n * (task + 1) / tasks;
       fn(begin, end);
@@ -398,7 +398,7 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
                           std::vector<std::string>& outFilesToSync,
                           BuildSite buildSite) {
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::vector<AuxInfo> result;
   if (selectors.empty()) return result;
   if (!buildFaissAuxIndexes) {
@@ -430,7 +430,7 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
 std::vector<std::string>
 VectorIndexBuilder::matchingOverlayNames(const std::vector<std::string>& selectors) {
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::vector<std::string> out;
   if (selectors.empty()) return out;
 

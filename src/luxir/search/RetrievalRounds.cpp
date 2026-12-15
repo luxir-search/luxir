@@ -853,7 +853,7 @@ RetrievalBatch::RetrievalBatch(SearchRequest& req)
 }
 
 void RetrievalBatch::checkCancelled() const {
-  if (req.waitCancellation.stop_requested()) {
+  if (req.control.stopRequested()) {
     throw RequestError("request cancelled");
   }
 }

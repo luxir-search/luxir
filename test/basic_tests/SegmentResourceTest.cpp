@@ -292,7 +292,7 @@ TEST(SegmentResourceTest, PersistentResourcesOutliveTheBuildingRequestAndUnpinne
   auto requestPins = std::make_shared<RequestPins>();
   {
     ReadScope request(ReadRole::REQUEST, requestPins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     core = SegmentCore::create(dir, bundle.info());
     request.pin(ReadPart::wholeFile(*core->getFile(0), PartKind::CONTROL).whole());
     versionPart = core->versionRunsPart();
@@ -309,7 +309,7 @@ TEST(SegmentResourceTest, PersistentResourcesOutliveTheBuildingRequestAndUnpinne
   EXPECT_GT(discardReferenceUnpinned(*dir.core), 0u);
   {
     ReadScope request(ReadRole::REQUEST, requestPins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     EXPECT_EQ(versions, &core->versionRuns());
     VersionRuns::Cursor cursor(*versions);
     EXPECT_EQ(11u, cursor.birth(0)); EXPECT_EQ(27u, cursor.birth(1)); EXPECT_EQ(14u, cursor.birth(2));
@@ -374,7 +374,7 @@ TEST(SegmentResourceTest, ConcurrentLazyWaitersShareFailureThenRetryWithoutReque
       auto unlisten = scope_guard([] { Signal::unlisten("sharedLazyBuildWait"); });
       auto get = [&]() -> const void* {
         ReadScope request(ReadRole::REQUEST, requestPins);
-        ReadScopeBinding binding(&request);
+        ReadFrameBinding binding(ReadFrame::independent(&request));
         try { return version ? (const void*)&core->versionRuns() : (const void*)core->ownership("items"); }
         catch (const std::runtime_error&) { if (!fail) throw; return nullptr; }
       };
@@ -411,7 +411,7 @@ TEST(SegmentResourceTest, FieldResourcesOutliveRequestsAndRawDictionaryDoesNotBu
   std::string_view dictionary;
   {
     ReadScope request(ReadRole::REQUEST, requestPins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     core = SegmentCore::create(dir, bundle.info());
     request.pin(ReadPart::wholeFile(*core->getFile(0), PartKind::CONTROL).whole());
     auto& reader = core->rootReader();
@@ -438,7 +438,7 @@ TEST(SegmentResourceTest, FieldResourcesOutliveRequestsAndRawDictionaryDoesNotBu
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (attempt) discardReferenceUnpinned(*dir.core);
     ReadScope request(ReadRole::REQUEST, requestPins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     EXPECT_EQ(leaves, reader.openNumericLeafMeta(*number));
     EXPECT_EQ(4, leaves->leafZone(0).min);
     EXPECT_EQ(29, leaves->leafZone(0).max);
@@ -510,7 +510,7 @@ TEST(SegmentResourceTest, ConcurrentFieldResourceCandidatesKeepOnlyPublishedPins
   for (size_t i = 0; i < THREADS; ++i) {
     threads.emplace_back([&, i] {
       ReadScope request(ReadRole::REQUEST, requestPins);
-      ReadScopeBinding binding(&request);
+      ReadFrameBinding binding(ReadFrame::independent(&request));
       start.arrive_and_wait();
       leaves[i] = reader.openNumericLeafMeta(*number);
       metadata[i] = reader.openStoredMetadata(*storedField);
@@ -566,7 +566,7 @@ TEST(SegmentResourceTest, LiveDocsKeepIdentityAndOnlyDenseBytesStayPinned) {
     std::shared_ptr<LiveDocs> docs;
     {
       ReadScope request(ReadRole::REQUEST, requestPins);
-      ReadScopeBinding binding(&request);
+      ReadFrameBinding binding(ReadFrame::independent(&request));
       docs = lazy->shared();
     }
     lazy.reset();
@@ -576,7 +576,7 @@ TEST(SegmentResourceTest, LiveDocsKeepIdentityAndOnlyDenseBytesStayPinned) {
     discardReferenceUnpinned(*dir.core);
     {
       ReadScope request(ReadRole::REQUEST, requestPins);
-      ReadScopeBinding binding(&request);
+      ReadFrameBinding binding(ReadFrame::independent(&request));
       EXPECT_FALSE(docs->bitset().get(0));
       EXPECT_TRUE(docs->bitset().get(1));
       EXPECT_EQ(dense ? MAX_DOC / 2 : MAX_DOC - 1, docs->numLive());
@@ -615,7 +615,7 @@ TEST(SegmentResourceTest, TestOverlayRetainsOpenedIdentityAcrossReplacementAndRe
   std::shared_ptr<AuxReader> published;
   {
     ReadScope request(ReadRole::REQUEST, requestPins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     published = overlay->get(); // The old handle still contains the valid payload.
   }
   overlay.reset();
@@ -625,7 +625,7 @@ TEST(SegmentResourceTest, TestOverlayRetainsOpenedIdentityAcrossReplacementAndRe
   discardReferenceUnpinned(*dir.core);
   {
     ReadScope request(ReadRole::REQUEST, requestPins);
-    ReadScopeBinding binding(&request);
+    ReadFrameBinding binding(ReadFrame::independent(&request));
     EXPECT_EQ(TestOverlayAuxReader::PAYLOAD.size(), dynamic_cast<TestOverlayAuxReader&>(*published).size());
     auto replacement = std::make_shared<InputFile>(dir.core, ram->openSource("overlay"), dir.allocations);
     EXPECT_THROW(TestOverlayAuxReader::open(replacement, info, "s1"), SegmentCorruptError);
@@ -645,7 +645,7 @@ TEST(SegmentResourceTest, ReaderSlicesRequireOnlyTheCallingScope) {
   auto part = field->numberColumn()->blocks();
   auto baseline = pins(dir);
   {
-    ReadScopeBinding missing(nullptr);
+    ReadFrameBinding missing(ReadFrame::independent());
     EXPECT_THROW(core->slice(part, PartKind::COLUMN), std::logic_error);
     auto direct = SegmentCore::create(*ram, bundle.info());
     EXPECT_EQ(part.bytes, direct->slice(part, PartKind::COLUMN).size());
@@ -654,7 +654,7 @@ TEST(SegmentResourceTest, ReaderSlicesRequireOnlyTheCallingScope) {
   std::string copy;
   {
     ReadScope scope(ReadRole::REQUEST, account);
-    ReadScopeBinding binding(&scope);
+    ReadFrameBinding binding(ReadFrame::independent(&scope));
     auto first = core->slice(part, PartKind::COLUMN);
     auto repeat = core->slice(part, PartKind::COLUMN);
     EXPECT_EQ(first.data(), repeat.data());
@@ -666,7 +666,7 @@ TEST(SegmentResourceTest, ReaderSlicesRequireOnlyTheCallingScope) {
   EXPECT_GT(discardReferenceUnpinned(*dir.core), 0u);
   {
     OperationReadScope reads;
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     auto view = core->slice(part, PartKind::COLUMN);
     EXPECT_EQ(copy, std::string_view(view.data(), view.size()));
   }
@@ -679,7 +679,7 @@ TEST(SegmentResourceTest, WholeReaderPartOverBudgetFails) {
   SourceDirectory dir(ram, false, 1 << 20);
   auto core = SegmentCore::create(dir, bundle.info());
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   bool checked = false;
   core->forEachBaseFile([&](uint32_t number, uint64_t bytes) {
     if (bytes <= (1 << 20)) return;
@@ -710,7 +710,7 @@ TEST(SegmentResourceTest, AdjacentDirectPartsNeedNoScopeOrAllocation) {
         SegmentCore::TypedSlice{part.subSlice(0, 1), PartKind::COLUMN},
         SegmentCore::TypedSlice{part.subSlice(1, 0), PartKind::COLUMN_INDEX},
         SegmentCore::TypedSlice{part.subSlice(1, part.bytes - 1), PartKind::COLUMN}};
-    ReadScopeBinding missing(nullptr);
+    ReadFrameBinding missing(ReadFrame::independent());
     std::array<ReadView, 3> views;
     long allocated;
     {
@@ -744,11 +744,11 @@ TEST(SegmentResourceTest, AdjacentCachedPartsShareOneMissRoundAndKeepTheirKinds)
       SegmentCore::TypedSlice{{{number, 2 * chunk}, chunk}, PartKind::TERM_TRIE},
       SegmentCore::TypedSlice{{{number, 3 * chunk}, chunk}, PartKind::COLUMN}};
   {
-    ReadScopeBinding missing(nullptr);
+    ReadFrameBinding missing(ReadFrame::independent());
     EXPECT_THROW(core->adjacentSlices(parts), std::logic_error);
   }
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   // The first part becomes a warm hit; the other kinds must still be issued together.
   auto first = core->slice(parts[0].slice, parts[0].kind);
   size_t rounds = 0;
@@ -787,7 +787,7 @@ TEST(SegmentResourceTest, AdjacentFailedRoundDrainsAndAdoptsSuccessfulParts) {
       SegmentCore::TypedSlice{{{number, 2 * CHUNK}, CHUNK}, PartKind::TERM_TRIE}};
   OperationReadScope reads;
   auto task = std::async(std::launch::async, [&] {
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     try { core->adjacentSlices(parts); return std::exception_ptr{}; }
     catch (...) { return std::current_exception(); }
   });

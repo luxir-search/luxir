@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheEngine.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 #include <algorithm>
 #include <cassert>
@@ -180,7 +181,7 @@ void Engine::settle(Demand& demand) noexcept {
   }
   ReadView view;
   if (!error) view = ReadView(demand.file->pin.base + demand.offset, (size_t)demand.length);
-  owner->done(demand.slot, view, error);
+  withReadFrame(ReadFrame::independent(), [&] { owner->done(demand.slot, view, error); });
   if (owner->live.fetch_sub(1) == 1) {
     uint64_t bytes = owner->metaBytes;
     delete owner;
@@ -395,6 +396,7 @@ void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required
     if (reserved) budget.releaseMeta(slotBytes);  // The slots, if they were made at all, are gone again.
     if (required.empty()) counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
     std::exception_ptr error = std::current_exception();
+    ReadFrameBinding binding(ReadFrame::independent());
     for (size_t i = 0; i < required.size(); ++i) done(i, ReadView(), error);
     return;
   }
@@ -494,6 +496,7 @@ void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required
 // Issues queued fetches up to the source's concurrency. The caller keeps the file alive.
 void Engine::pump(FileImpl& file) noexcept {
   if (pumpingFile == &file) return;  // An inline completion: the loop below, further up this stack, goes on.
+  ReadFrameBinding binding(ReadFrame::independent());
   FileImpl* outer = pumpingFile;
   pumpingFile = &file;
   ++pumpDepth;
@@ -542,6 +545,7 @@ void Fetch::operator()(size_t, std::exception_ptr error) noexcept {
 }
 
 void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
+  ReadFrameBinding binding(ReadFrame::independent());
   // Held to the end of this call: once the fetch is back in the queue another thread can finish and
   // delete it, and its handle may be the last thing that keeps the file's state alive.
   std::shared_ptr<FileState> keep = fetch->handle;
