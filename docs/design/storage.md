@@ -129,6 +129,11 @@ Completion can reuse the reservation, reissue the range or destroy the fetch.
 The FS pread source reports one queue node per cache op. Inline RAM adds zero
 bytes.
 
+The cache issues up to the advertised concurrency per file, with at most one
+operation outstanding per fetch. The shared FS pread pool uses four workers
+and queues ordinary bursts without waiting for a worker slot. It drains
+accepted reads and reports stopping as ECANCELED.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or

@@ -14,14 +14,11 @@ struct ReadIOPool::State {
   std::condition_variable ready;
   Work* head = nullptr;
   Work* tail = nullptr;
-  size_t queued = 0;
-  size_t capacity;
   bool stopping = false;
-  explicit State(size_t capacity) : capacity(capacity) {}
 };
 
-ReadIOPool::ReadIOPool(uint32_t threads, size_t queuedOps) : state(std::make_shared<State>(queuedOps)) {
-  if (!threads || !queuedOps) throw std::invalid_argument("read pool needs threads and queue capacity");
+ReadIOPool::ReadIOPool(uint32_t threads) : state(std::make_shared<State>()) {
+  if (!threads) throw std::invalid_argument("read pool needs threads");
   workers.reserve(threads);
   try {
     for (uint32_t i = 0; i < threads; ++i) {
@@ -35,7 +32,6 @@ ReadIOPool::ReadIOPool(uint32_t threads, size_t queuedOps) : state(std::make_sha
             if (!work) return;
             state->head = work->next;
             if (!state->head) state->tail = nullptr;
-            --state->queued;
           }
           work->run();
         }
@@ -66,11 +62,10 @@ bool ReadIOPool::enqueue(std::function<void()> task) {
 
 bool ReadIOPool::publish(Work* work) {
   std::lock_guard lock(state->mutex);
-  if (state->stopping || state->queued == state->capacity) return false;
+  if (state->stopping) return false;
   if (state->tail) state->tail->next = work;
   else state->head = work;
   state->tail = work;
-  ++state->queued;
   // A worker may destroy the pool as soon as we unlock.
   state->ready.notify_one();
   return true;

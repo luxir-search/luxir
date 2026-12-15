@@ -1519,7 +1519,7 @@ TEST(pread_node_allocation_failure_keeps_the_completion) {
   if (fd < 0) return;
   CHECK_EQ(::ftruncate(fd, 1), 0);
   ::close(fd);
-  auto pool = std::make_shared<ReadIOPool>(1, 1);
+  auto pool = std::make_shared<ReadIOPool>(1);
   PreadReadSource source(path, pool, {"test", "ns", "1", ""});
   ::unlink(path);
   char dest = '?';
@@ -1556,7 +1556,7 @@ TEST(pread_releases_its_reported_queue_node_before_completion) {
   char dest = '?';
   size_t remaining = 1;
   {
-    auto pool = std::make_shared<ReadIOPool>(1, 1);
+    auto pool = std::make_shared<ReadIOPool>(1);
     PreadReadSource source(path, pool, {"test", "ns", "1", ""});
     ::unlink(path);
     if (!pool->enqueue([&] { parked.release(); resume.acquire(); })) {

@@ -131,7 +131,7 @@ TEST_F(ReadSourceTest, ReversedFailuresAndPartialEnqueueCompleteOnce) {
 
 TEST_F(ReadSourceTest, RAMAndPreadAgreeIncludingBufferedFallback) {
   write("data", bytes);
-  auto pool = std::make_shared<ReadIOPool>(2, 16);
+  auto pool = std::make_shared<ReadIOPool>(2);
   auto memory = ram();
   EXPECT_EQ(0u, memory->shape().queuedBytes);
   for (bool direct : {false, true}) {
@@ -156,7 +156,7 @@ TEST_F(ReadSourceTest, RAMAndPreadAgreeIncludingBufferedFallback) {
 
 TEST_F(ReadSourceTest, ShortReadThenEOFAndRangeFailures) {
   write("data", bytes);
-  auto pool = std::make_shared<ReadIOPool>(1, 8);
+  auto pool = std::make_shared<ReadIOPool>(1);
   PreadReadSource source(dir / "data", pool, identity());
   std::filesystem::resize_file(dir / "data", 7);
   std::string dest(bytes.size(), '?');
@@ -185,9 +185,9 @@ TEST_F(ReadSourceTest, ShortReadThenEOFAndRangeFailures) {
   }
 }
 
-TEST_F(ReadSourceTest, PoolRejectionAndDestinationLifetime) {
+TEST_F(ReadSourceTest, PoolQueuesBeyondItsThreadsAndRetainsTheCompletion) {
   write("data", bytes);
-  auto pool = std::make_shared<ReadIOPool>(1, 1);
+  auto pool = std::make_shared<ReadIOPool>(1);
   auto source = std::make_shared<PreadReadSource>(dir / "data", pool, identity());
   std::binary_semaphore started(0), resume(0);
   ASSERT_TRUE(pool->enqueue([&]() noexcept { started.release(); resume.acquire(); }));
@@ -214,17 +214,14 @@ TEST_F(ReadSourceTest, PoolRejectionAndDestinationLifetime) {
   source.reset();
   pool.reset();
   EXPECT_TRUE(weak.expired());
-  EXPECT_FALSE(result.errors[0]);
-  for (size_t i = 1; i < result.errors.size(); ++i) EXPECT_TRUE(result.errors[i]);
-  ASSERT_TRUE(single.errors[0]);
-  try { std::rethrow_exception(single.errors[0]); }
-  catch (const std::system_error& error) { EXPECT_EQ(EAGAIN, error.code().value()); }
-  EXPECT_EQ('?', byte);
+  for (auto error : result.errors) EXPECT_FALSE(error);  // Queued behind the busy thread, not refused.
+  EXPECT_FALSE(single.errors[0]);
+  EXPECT_EQ(bytes[4], byte);
 }
 
 TEST_F(ReadSourceTest, DescriptorAndIdentitySurviveNameReplacement) {
   write("data", "old");
-  auto pool = std::make_shared<ReadIOPool>(2, 8);
+  auto pool = std::make_shared<ReadIOPool>(2);
   auto original = std::make_shared<PreadReadSource>(dir / "data", pool, identity());
   PreadReadSource same(dir / "data", pool, identity());
   EXPECT_EQ(original->identity(), same.identity());
@@ -267,7 +264,7 @@ TEST_F(ReadSourceTest, ExpiryIsDistinctFromAnOpenFailure) {
       EXPECT_EQ(identity("version"), error.identity());
     }
   }
-  auto pool = std::make_shared<ReadIOPool>(1, 1);
+  auto pool = std::make_shared<ReadIOPool>(1);
   try {
     PreadReadSource source(dir / "missing", pool, identity());
     FAIL() << "missing source opened";
@@ -359,8 +356,7 @@ TEST_F(ReadSourceTest, PartsRangesAndSlackAreChecked) {
 }
 
 TEST_F(ReadSourceTest, InvalidPoolAndSourceOptions) {
-  EXPECT_THROW(ReadIOPool(0, 1), std::invalid_argument);
-  EXPECT_THROW(ReadIOPool(1, 0), std::invalid_argument);
+  EXPECT_THROW(ReadIOPool(0), std::invalid_argument);
   EXPECT_THROW(RAMReadSource(nullptr, 1, identity()), std::invalid_argument);
   EXPECT_THROW(PreadReadSource(dir / "data", nullptr, identity()), std::invalid_argument);
   EXPECT_THROW(DelayingReadSource(ram(), {.concurrency = 0}), std::invalid_argument);
@@ -368,7 +364,7 @@ TEST_F(ReadSourceTest, InvalidPoolAndSourceOptions) {
 
 TEST_F(ReadSourceTest, EmptyFilesAndPoolShutdownDrain) {
   write("empty", "");
-  auto pool = std::make_shared<ReadIOPool>(1, 8);
+  auto pool = std::make_shared<ReadIOPool>(1);
   auto disk = std::make_unique<PreadReadSource>(dir / "empty", pool, identity());
   RAMReadSource memory(nullptr, 0, identity("empty"));
   ReadOp zero = {0, 0, nullptr};
@@ -387,6 +383,34 @@ TEST_F(ReadSourceTest, EmptyFilesAndPoolShutdownDrain) {
   result.wait();
   EXPECT_EQ(bytes.substr(0, 4), std::string(dest.data(), dest.size()));
   for (auto error : result.errors) EXPECT_FALSE(error);
+}
+
+TEST_F(ReadSourceTest, LastOwnerOnWorkerDrainsAcceptedReads) {
+  write("data", bytes);
+  auto pool = std::make_shared<ReadIOPool>(1);
+  auto source = std::make_shared<PreadReadSource>(dir / "data", pool, identity());
+  auto gate = std::make_shared<std::binary_semaphore>(0);
+  ASSERT_TRUE(pool->enqueue([gate] { gate->acquire(); }));
+  std::weak_ptr<ReadIOPool> weak = pool;
+  std::array<char, 2> dest;
+  ReadOp first = {0, 1, &dest[0]}, second = {1, 1, &dest[1]};
+  Completions result(2);
+  ReadDone done = result.callback();
+  source->read(std::span(&first, 1), [last = source, done](size_t, std::exception_ptr error) mutable noexcept {
+    last.reset();
+    done(0, std::move(error));
+  });
+  source->read(std::span(&second, 1), [done, weak](size_t, std::exception_ptr error) noexcept {
+    EXPECT_TRUE(weak.expired());
+    done(1, std::move(error));
+  });
+  source.reset();
+  pool.reset();
+  gate->release();
+  result.wait();
+  EXPECT_FALSE(result.errors[0]);
+  EXPECT_FALSE(result.errors[1]);
+  EXPECT_EQ(bytes.substr(0, 2), std::string(dest.data(), dest.size()));
 }
 
 } // namespace
