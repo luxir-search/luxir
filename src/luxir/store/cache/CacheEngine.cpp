@@ -533,6 +533,8 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     if (std::shared_ptr<FileState> found = existing()) return found;
   }
 
+  ReadSource::Shape shape = source->shape();
+
   // Built outside the lock: its reservations may run a reclaim pass. Everything is reserved before
   // it is allocated: the object and its chunk state from the file's account, its place in the file
   // table from the engine's.
@@ -583,7 +585,6 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   file->pin.rescues = &counters.rescues;
   file->pin.nodes = &nodes;
   file->source = std::move(source);
-  ReadSource::Shape shape = file->source->shape();
   file->concurrency = std::max<uint32_t>(1, shape.concurrency);
   file->queuedBytes = shape.queuedBytes;
   uint64_t readBytes = opts.maxReadBytes;

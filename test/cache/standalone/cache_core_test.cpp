@@ -1906,6 +1906,24 @@ TEST(a_retry_keeps_the_file_while_it_sleeps) {
   fx.cache->release(*ledger);
 }
 
+TEST(a_throwing_shape_leaves_open_accounts_unchanged) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("shape", kChunk * 16);
+  uint64_t fileBytes = fx.alloc->used.load();
+  uint64_t engineBytes = fx.engine->used.load();
+  source->failShape = true;
+  bool threw = false;
+  try {
+    fx.open(source);
+  } catch (const std::runtime_error& error) {
+    threw = std::string_view(error.what()) == "injected shape failure";
+  }
+  CHECK(threw);
+  CHECK_EQ(fx.cache->stats().files, 0u);
+  CHECK_EQ(fx.alloc->used.load(), fileBytes);
+  CHECK_EQ(fx.engine->used.load(), engineBytes);
+}
+
 #ifndef CACHE_TEST_OLD_CORE
 // Review item 3, second half. Two opens of one identity that both found nothing: the one that
 // publishes second must check the size against the winner, as the first lookup does.
