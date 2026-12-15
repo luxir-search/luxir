@@ -502,7 +502,21 @@ void Engine::pump(FileImpl& file) noexcept {
   ++pumpDepth;
   {
     std::unique_lock<std::mutex> lock(file.loadMu);
-    while (!file.hold && file.inflight < file.concurrency && file.queueHead) {
+    while (file.queueHead) {
+      if (file.expired) {
+        Fetch* cancelled = file.queueHead;
+        file.queueHead = file.queueTail = nullptr;
+        std::exception_ptr error = file.expired;
+        lock.unlock();
+        while (cancelled) {
+          Fetch* queued = cancelled;
+          cancelled = queued->next;
+          failFetch(file, queued, false, error);
+          deleteFetch(queued);
+        }
+        break;
+      }
+      if (file.hold || file.inflight >= file.concurrency) break;
       Fetch* fetch = file.queueHead;
       file.queueHead = fetch->next;
       if (!file.queueHead) file.queueTail = nullptr;
@@ -589,85 +603,72 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
   }
 
   Failure failure = classify(error);
-  if (failure == Failure::TRANSIENT && fetch->retries < opts.transientRetries) {
-    // One bounded policy for the shared fetch, however many slots wait on it.
-    ++fetch->retries;
-    counters.fetchRetries.fetch_add(1, std::memory_order_relaxed);
-    bool alone;
-    {
-      std::lock_guard<std::mutex> lock(file.loadMu);
+  std::exception_ptr savedExpiry;
+  if (failure != Failure::OTHER) {
+    std::unique_lock<std::mutex> lock(file.loadMu);
+    if (failure == Failure::EXPIRED && !file.expired) file.expired = error;
+    savedExpiry = file.expired;
+    if (!savedExpiry && fetch->retries < opts.transientRetries) {
+      // One bounded policy for the shared fetch, however many slots wait on it.
+      ++fetch->retries;
+      counters.fetchRetries.fetch_add(1, std::memory_order_relaxed);
       --file.inflight;
       fetch->next = file.queueHead;
       file.queueHead = fetch;
       if (!file.queueTail) file.queueTail = fetch;
-      alone = file.inflight == 0;
+      bool alone = file.inflight == 0;
       file.hold = !alone;  // With ops in flight, the next completion reissues it.
+      lock.unlock();
+      // From here the fetch is not this call's any more.
+      if (alone) {
+        std::this_thread::sleep_for(opts.retryDelay);
+        pump(file);
+      }
+      return;
     }
-    // From here the fetch is not this call's any more.
-    if (alone) {
-      std::this_thread::sleep_for(opts.retryDelay);
-      pump(file);
-    }
-    return;
   }
+  if (savedExpiry) error = std::move(savedExpiry);  // A source exception can run cleanup on destruction.
 
-  // Partial data is never resident. A fetch that fails gives its chunks back: their memory is
-  // discarded first, and a chunk whose memory would not go stays charged and becomes STALE.
-  auto giveUp = [&](Fetch* failed, bool inFlight) noexcept {
-    uint32_t from = failed->first;
-    uint32_t chunks = failed->count;
-    uint64_t charge = file.pin.chargeFor(from, from + chunks);
-    bool gone = !failed->wrote || discard(file, from, chunks);
-    std::vector<Demand*> waiting;
-    {
-      std::lock_guard<std::mutex> lock(file.loadMu);
-      for (uint32_t x = 0; x < chunks; ++x) moveOwnedState(file.pin.states, from + x, LOADING, gone ? ABSENT : STALE);
-      if (!gone) {
-        for (uint32_t x = 0; x < chunks; ++x) {
-          std::atomic_ref<uint32_t> populated(file.blockPopulated[(from + x) >> kBlockShift]);
-          populated.fetch_add(1, std::memory_order_relaxed);
-        }
-        file.populatedChunks.fetch_add(chunks, std::memory_order_relaxed);
-      }
-      file.active.erase(from);
-      if (inFlight) {
-        --file.inflight;
-        file.hold = false;
-      }
-      waiting.swap(failed->waiters);
-    }
-    loadingBytes.fetch_sub(charge);
-    if (gone) {
-      unreserve(file, charge);
-    } else {
-      counters.discardFailures.fetch_add(1, std::memory_order_relaxed);
-      counters.staleChunks.fetch_add(chunks, std::memory_order_relaxed);
-      file.staleChunks.fetch_add(chunks, std::memory_order_relaxed);
-    }
-    for (Demand* demand : waiting) demandDone(*demand, error);
-  };
-  Fetch* cancelled = nullptr;
-  if (failure == Failure::EXPIRED) {
-    // Terminal for the file's missing chunks: what is queued fails now, and later asks fail at once.
-    std::lock_guard<std::mutex> lock(file.loadMu);
-    if (!file.expired) {
-      file.expired = error;
-      cancelled = file.queueHead;
-      file.queueHead = file.queueTail = nullptr;
-    }
-  }
   counters.fetchFailures.fetch_add(1, std::memory_order_relaxed);
-  giveUp(fetch, true);
-  while (cancelled) {
-    // A queued fetch may be one that was issued before and is waiting for its retry: giveUp() discards
-    // whatever such a read wrote before the reservation goes back.
-    Fetch* queued = cancelled;
-    cancelled = queued->next;
-    giveUp(queued, false);
-    deleteFetch(queued);
-  }
+  failFetch(file, fetch, true, error);
   pump(file);
   deleteFetch(fetch);
+}
+
+// Partial data is never resident. A fetch that fails gives its chunks back: their memory is
+// discarded first, and a chunk whose memory would not go stays charged and becomes STALE.
+void Engine::failFetch(FileImpl& file, Fetch* failed, bool inFlight, const std::exception_ptr& error) noexcept {
+  uint32_t from = failed->first;
+  uint32_t chunks = failed->count;
+  uint64_t charge = file.pin.chargeFor(from, from + chunks);
+  bool gone = !failed->wrote || discard(file, from, chunks);
+  std::vector<Demand*> waiting;
+  {
+    std::lock_guard<std::mutex> lock(file.loadMu);
+    for (uint32_t x = 0; x < chunks; ++x) moveOwnedState(file.pin.states, from + x, LOADING, gone ? ABSENT : STALE);
+    if (!gone) {
+      for (uint32_t x = 0; x < chunks; ++x) {
+        std::atomic_ref<uint32_t> populated(file.blockPopulated[(from + x) >> kBlockShift]);
+        populated.fetch_add(1, std::memory_order_relaxed);
+      }
+      file.populatedChunks.fetch_add(chunks, std::memory_order_relaxed);
+    }
+    file.active.erase(from);
+    if (inFlight) {
+      --file.inflight;
+      file.hold = false;
+    }
+    waiting.swap(failed->waiters);
+  }
+  loadingBytes.fetch_sub(charge);
+  if (gone) {
+    unreserve(file, charge);
+  } else {
+    counters.discardFailures.fetch_add(1, std::memory_order_relaxed);
+    counters.staleChunks.fetch_add(chunks, std::memory_order_relaxed);
+    file.staleChunks.fetch_add(chunks, std::memory_order_relaxed);
+  }
+  for (Demand* demand : waiting) demandDone(*demand, error);
 }
 
 } // namespace luxir::cache

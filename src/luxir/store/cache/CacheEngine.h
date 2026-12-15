@@ -434,6 +434,7 @@ class Engine {
                Demand* demand, const std::shared_ptr<FileState>& handle);
   void pump(FileImpl& file) noexcept;
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
+  void failFetch(FileImpl& file, Fetch* fetch, bool inFlight, const std::exception_ptr& error) noexcept;
   void deleteFetch(Fetch* fetch) noexcept;
   static void failDemand(Demand& demand, std::exception_ptr error) noexcept;
   void demandDone(Demand& demand, std::exception_ptr error) noexcept;

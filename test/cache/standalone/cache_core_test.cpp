@@ -2182,38 +2182,94 @@ TEST(records_follow_starts_not_asks) {
   CHECK_EQ(pins->held.load(), (uint64_t)0);
 }
 
-// Review item 6. A read that was refused, requeued for its retry and then cancelled by the file's
-// expiry has written to its chunk: that memory has to go before the reservation does.
-TEST(expiry_discards_what_a_retried_read_wrote) {
+TEST(expiry_discards_partial_reads_in_either_completion_order) {
+  for (bool expiryFirst : {false, true}) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("retryexpire", kChunk * 16);
+    source->form = {0, kChunk, 2, 112};
+    auto file = fx.open(source);
+    auto ledger = fx.ledger();
+    Slot anchor = fx.pin(*ledger, file, *source, 0, 100);
+    CHECK(viewOk(anchor, 0, 100));
+    const char* base = anchor.view.data();
+    uint64_t fileBytes = fx.alloc->used.load();
+    uint64_t engineBytes = fx.engine->used.load();
+    source->gated = true;
+    Round round(3);
+    CacheRead reads[] = {fx.want(file, *source, kChunk * 4, 100), fx.want(file, *source, kChunk * 9, 100),
+                         fx.want(file, *source, kChunk * 4, 100)};
+    fx.cache->submit(*ledger, reads, {}, round.done());
+    CHECK_EQ(source->held(), (size_t)2);
+    uint64_t issued = source->ops();
+    auto expired = readSourceError(source->identity(), ESTALE);
+    source->fault = [&](const ReadOp& op, uint64_t) { return op.offset == kChunk * 4 ? queueFull() : expired; };
+    CHECK_EQ(source->release(1, expiryFirst), (size_t)1);
+    if (!expiryFirst) CHECK(inCore(base + kChunk * 4));  // The refused read is waiting for its retry.
+    CHECK_EQ(source->release(1), (size_t)1);
+    CHECK_EQ(source->ops(), issued);
+    CHECK_EQ(fx.cache->stats().fetchRetries, expiryFirst ? 0u : 1u);
+    for (const auto& slot : round.slots) CHECK(slot.calls == 1 && slot.error == expired);
+    CHECK(!inCore(base + kChunk * 4) && !inCore(base + kChunk * 9));
+    CHECK(inCore(base));
+    CHECK_EQ(fx.cache->stats().loadingBytes, 0u);
+    CHECK_EQ(fx.alloc->used.load(), fileBytes);
+    CHECK_EQ(fx.engine->used.load(), engineBytes);
+    source->fault = [expired](const ReadOp&, uint64_t) { return expired; };
+    source->release();  // Drain an unexpected reissue on regression.
+    fx.cache->release(*ledger);
+  }
+}
+
+TEST(expiry_cancels_a_split_remainder) {
   Fixture fx;
-  auto source = std::make_shared<GateSource>("retryexpire", kChunk * 16);
+  auto source = std::make_shared<GateSource>("splitexpire", kChunk * 16);
+  source->form = {0, kChunk / 2, 2, 112};
+  auto file = fx.open(source);
+  auto ledger = fx.ledger();
+  source->gated = true;
+  auto expired = readSourceError(source->identity(), ESTALE);
+  source->fault = [&](const ReadOp& op, uint64_t) { return op.offset ? nullptr : expired; };
+  Round round(2);
+  CacheRead reads[] = {fx.want(file, *source, 0, 100), fx.want(file, *source, kChunk, 100)};
+  fx.cache->submit(*ledger, reads, {}, round.done());
+  CHECK_EQ(source->release(), (size_t)2);
+  CHECK_EQ(source->ops(), 2u);
+  for (const auto& slot : round.slots) CHECK(slot.calls == 1 && slot.error == expired);
+  CHECK_EQ(fx.cache->stats().loadingBytes, 0u);
+  fx.cache->release(*ledger);
+}
+
+TEST(expiry_cancels_a_plan_published_after_reclaim) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("planexpire", 16 * kChunk);
   source->form = {0, kChunk, 2, 112};
   auto file = fx.open(source);
   auto ledger = fx.ledger();
-  Slot anchor = fx.pin(*ledger, file, *source, 0, 100);
-  CHECK(viewOk(anchor, 0, 100));
-  const char* base = anchor.view.data();
-  CHECK(inCore(base) && !inCore(base + kChunk * 4));
-  uint64_t charged = fx.alloc->used.load();
+  CHECK(viewOk(fx.pin(*ledger, file, *source, 12 * kChunk, 100), 12 * kChunk, 100));
+  uint64_t fileBytes = fx.alloc->used.load();
+  uint64_t engineBytes = fx.engine->used.load();
   source->gated = true;
-  Round round(2);
-  CacheRead reads[2] = {fx.want(file, *source, kChunk * 4, 100), fx.want(file, *source, kChunk * 9, 100)};
-  fx.cache->submit(*ledger, reads, {}, round.done());
-  CHECK_EQ(source->held(), (size_t)2);
+  auto expired = readSourceError(source->identity(), ESTALE);
+  source->fault = [expired](const ReadOp&, uint64_t) { return expired; };
+  CacheRead advice = fx.want(file, *source, 0, 100);
+  fx.cache->submit(*ledger, {}, std::span(&advice, 1), nullptr);
+
   uint64_t issued = source->ops();
-  source->fault = [&](const ReadOp& op, uint64_t) -> std::exception_ptr {
-    return op.offset == kChunk * 4 ? queueFull() : readSourceError(source->identity(), ESTALE);
+
+  // The second chunk runs out of room while the first is still in the private plan.
+  fx.alloc->limit = fx.alloc->used.load() + kChunk;
+  fx.onHook = [&](HookPoint point) {
+    if (point == HookPoint::ADMISSION_RECLAIMED) CHECK_EQ(source->release(1), (size_t)1);
   };
-  CHECK_EQ(source->release(1), (size_t)1);   // Refused after a partial write; waits for the other completion.
-  CHECK(inCore(base + kChunk * 4));
-  CHECK_EQ(source->release(1), (size_t)1);   // The other read proves the file gone.
-  CHECK_EQ(source->ops(), issued);           // The retry is cancelled, not reissued.
-  CHECK(round.slots[0].calls == 1 && failedWith<ReadExpiredError>(round.slots[0].error));
-  CHECK(round.slots[1].calls == 1 && failedWith<ReadExpiredError>(round.slots[1].error));
-  CHECK(!inCore(base + kChunk * 4));         // What the refused read wrote is discarded,
-  CHECK(!inCore(base + kChunk * 9));
-  CHECK_EQ(fx.alloc->used.load(), charged);  // and only then uncharged.
-  CHECK(inCore(base));
+  Round round(1);
+  CacheRead read = fx.want(file, *source, 4 * kChunk, 2 * kChunk - 16);
+  fx.cache->submit(*ledger, std::span(&read, 1), {}, round.done());
+  CHECK_EQ(source->ops(), issued);
+  CHECK(round.slots[0].calls == 1 && round.slots[0].error == expired);
+  CHECK_EQ(fx.cache->stats().loadingBytes, 0u);
+  CHECK_EQ(fx.alloc->used.load(), fileBytes);
+  CHECK_EQ(fx.engine->used.load(), engineBytes);
+  source->release();  // Drain an unexpected late issue on regression.
   fx.cache->release(*ledger);
 }
 
