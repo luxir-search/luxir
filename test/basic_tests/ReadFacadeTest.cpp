@@ -105,9 +105,9 @@ public:
   }
   std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent,
       PartKind kind) override { ++calls; return inner->tryPin(unwrap(ledger), file, extent, kind); }
-  void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
-    inner->submit(unwrap(ledger), required, advisory, std::move(done));
+  cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results) noexcept override {
+    return inner->submit(unwrap(ledger), required, advisory, results);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(unwrap(parent), unwrap(round)); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(unwrap(ledger)); }
@@ -609,23 +609,81 @@ TEST(ReadFacadeTest, AdvisoryLedgerAdmissionDropsWhileRequiredAdmissionFails) {
   EXPECT_EQ("efg", std::string_view(scope.pin(h.range(4, 3))));
 }
 
-TEST(ReadFacadeTest, DestroyedRoundDrainsAndReleasesUnadoptedPins) {
-  for (bool unwind : {false, true}) {
-    auto gate = std::make_shared<GatedReadSource>(testSource());
-    Cached h(gate);
-    ReadScope scope(ReadRole::PERSISTENT, h.pins);
-    auto finished = std::async(std::launch::async, [&] {
-      ReadRound round(scope);
-      round.require(h.range(0, 1)); round.submit();
-      if (unwind) throw std::runtime_error("consumer failed after submission");
-    });
-    Drain drain{gate};
-    awaitPending(*gate, 1);
-    EXPECT_EQ(std::future_status::timeout, finished.wait_for(1ms));
-    gate->complete(gate->pending().front());
-    if (unwind) { EXPECT_THROW(finished.get(), std::runtime_error); }
-    else finished.get();
-    EXPECT_EQ(0u, h.pins->bytes.load());
+TEST(ReadFacadeTest, DestroyedRoundDiscardsDuringUnwind) {
+  auto gate = std::make_shared<GatedReadSource>(testSource());
+  Cached h(gate);
+  ReadScope scope(ReadRole::PERSISTENT, h.pins);
+  auto finished = std::async(std::launch::async, [&] {
+    ReadRound round(scope);
+    round.require(h.range(0, 1)); round.submit();
+    throw std::runtime_error("consumer failed after submission");
+  });
+  Drain drain{gate};
+  awaitPending(*gate, 1);
+  ASSERT_EQ(std::future_status::ready, finished.wait_for(5s));
+  EXPECT_THROW(finished.get(), std::runtime_error);
+  EXPECT_EQ(0u, h.pins->bytes.load());
+  EXPECT_EQ(1u, gate->pending().size());
+}
+
+TEST(ReadFacadeTest, JoinedFillOutlivesTheStartingRequestAndItsEmbeddedPinAccount) {
+  CollectionHelper helper("discarded_read_owner");
+  for (bool recordingCore : {true, false}) {
+    for (bool fail : {false, true}) {
+      auto allocations = std::make_shared<Allocations>();
+      std::shared_ptr<cache::CacheCore> core = recordingCore ? productionCore(allocations)
+          : makeReferenceCacheCore(16ULL << 20, CHUNK, allocations);
+      auto gate = std::make_shared<GatedReadSource>(testSource());
+      auto counted = std::make_shared<CountingReadSource>(gate);
+      InputFile file(core, counted, allocations);
+      auto read = ReadPart::wholeFile(file, PartKind::DOCS).subrange(4, 3);
+      std::promise<void> leave;
+      auto canLeave = leave.get_future();
+      auto starter = std::async(std::launch::async, [&] {
+        google::protobuf::Arena arena;
+        std::optional<LocalReq> request;
+        std::optional<ReadRound> started;
+        auto submit = [&] {
+          request.emplace(helper.getSearchEngine(), arena);
+          started.emplace(request->readScope);
+          started->require(read); started->submit();
+        };
+        submit();
+        auto* original = &*request;
+        auto* originalRound = &*started;
+        canLeave.wait();
+        started.reset();
+        request.reset();
+        arena.Reset();
+        submit();
+        EXPECT_EQ(original, &*request);
+        EXPECT_EQ(originalRound, &*started);
+      });
+      Drain drain{gate};
+      bool leaving = false;
+      auto allowLeave = scope_guard([&] { if (!leaving) leave.set_value(); });
+      awaitPending(*gate, 1);
+      auto joiner = localReq(helper.getSearchEngine());
+      ReadRound round(joiner->readScope);
+      round.require(read); round.submit();
+      leave.set_value();
+      leaving = true;
+      if (starter.wait_for(5s) != std::future_status::ready) {
+        gate->setEnqueueLimit(0);
+        for (auto ticket : gate->pending()) gate->complete(ticket, readSourceError(gate->identity(), ECANCELED));
+        starter.get();
+        FAIL() << "destruction needed source progress";
+      }
+      starter.get();
+      ASSERT_EQ(1u, gate->pending().size());
+      auto error = fail ? readSourceError(gate->identity(), EIO) : std::exception_ptr();
+      gate->complete(gate->pending().front(), error);
+      round.wait();
+      ASSERT_EQ(!fail, round.ok(0));
+      if (fail) EXPECT_EQ(error, round.error(0));
+      else EXPECT_EQ("efg", std::string_view(round.view(0)));
+      EXPECT_EQ(1u, counted->snapshot().ops);
+    }
   }
 }
 

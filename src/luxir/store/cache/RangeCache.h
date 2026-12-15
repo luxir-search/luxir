@@ -18,13 +18,8 @@ class Engine;
 // File handles, ledgers and reads in flight each keep the engine's state alive: any of them may
 // outlive the RangeCache object, which then only stops the background coordinator.
 //
-// Completions (CacheDone). A required slot's callback runs exactly once: before submit() returns, on
-// a source thread, or on another submitter's thread that completed a read the slot shared. No lock of
-// the core is held, and a completion that falls due while a core is issuing reads on this thread is
-// delivered after that issuing has returned, through the engine the slot belongs to; so a callback
-// may call tryPin and submit, also for the same file. That is what this core tolerates, not an
-// invitation: the contract in CacheCore.h stands, a callback publishes and returns and never waits
-// for source I/O.
+// A completed fill publishes its outcome independently of the owning round. Only the owner
+// finishes required slots or discards their pending protection.
 class RangeCache final : public CacheCore {
   std::shared_ptr<Engine> engine;
 public:
@@ -54,8 +49,8 @@ public:
   std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
       std::shared_ptr<Ledger> parent = {}) override;
   std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) override;
-  void submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, CacheDone done) noexcept override;
+  SubmitResult submit(Ledger& round, std::span<const CacheRead> required,
+      std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept override;
   void adopt(Ledger& parent, Ledger& round) noexcept override;
   void release(Ledger& ledger) noexcept override;
 

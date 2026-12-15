@@ -131,6 +131,8 @@ struct Rec {
 
 // A stable block of pin records, entered once in the engine's node table and read by the coordinator.
 // Ledgers chain them and can adopt them. An item loan owns a detached node.
+struct PinLedger;
+
 struct alignas(64) Node {
   std::atomic<SpinLock*> lock = nullptr;  // The owning group or private lock; null while pooled.
   uint32_t id = 0;             // Its place in the node table: with a slot, the name of a record.
@@ -140,6 +142,8 @@ struct alignas(64) Node {
   Node* next = nullptr;        // The owning ledger's chain, or the pool's free list.
   Rec recs[kNodeRecs];
   SpinLock itemLock;           // In tail padding, with a stable address even after recycle.
+  Node** link = nullptr;       // Points to this node from its ledger list for constant-time removal.
+  PinLedger* host = nullptr;   // Owns the node regardless of whose records occupy its slots.
 };
 static_assert(sizeof(Node) == 1024);
 
@@ -248,6 +252,8 @@ public:
   }
 
   // Everything below: writers, under the group lock.
+
+  uint32_t reservations() const noexcept { return promised; }
 
   // True when `more` entries, beyond what children were promised, fit without a larger table.
   bool roomFor(uint32_t more) const noexcept {
@@ -487,8 +493,10 @@ public:
 // The recorded state, absent altogether on the facade's warm headroom path.
 struct PinLedger {
   Group* group = nullptr;
-  Node* head = nullptr; // Newest node, where records are appended. Under the group lock.
-  PinLedger* host = this; // Immutable: a child's records occupy its parent's nodes until adoption or release.
+  // Owned nodes can coexist with records borrowed from the parent.
+  Node* room = nullptr; // Owned nodes with an appendable slot, under the group lock.
+  Node* full = nullptr; // Owned nodes that move back to room when their first slot is freed.
+  PinLedger* host = this; // Immutable host of newly appended records: this ledger or its immediate parent.
   CoverIndex* parentIndex = nullptr; // Coverage the child may borrow, and room promised for adoption.
   const NodeTable* nodes = nullptr; // Engine identity and stable node lookup.
   uint32_t promises = 0; // Entries promised in the parent's index, under the group lock.
@@ -534,8 +542,27 @@ inline ChunkRange chunksOf(const PinFile& file, uint64_t offset, uint64_t protec
 // appendRecord(), removeRecord() and commitRecord() run under the group lock of the ledger they work
 // for; pinResident() takes it.
 
-inline bool hasRecordRoom(const Node* node) noexcept {
-  return node && (node->used < kNodeRecs || node->freeHead != kNoRec);
+inline void unlinkNode(Node* node) noexcept {
+  *node->link = node->next;
+  if (node->next) node->next->link = node->link;
+  node->next = nullptr;
+  node->link = nullptr;
+  node->host = nullptr;
+}
+
+inline void linkNode(PinLedger& host, Node* node) noexcept {
+  Node*& list = node->live < kNodeRecs ? host.room : host.full;
+  node->host = &host;
+  node->link = &list;
+  node->next = list;
+  if (list) list->link = &node->next;
+  list = node;
+}
+
+inline void relinkNode(Node* node) noexcept {
+  PinLedger& host = *node->host;
+  unlinkNode(node);
+  linkNode(host, node);
 }
 
 // Puts a record in a node that has room, and returns its slot. From the moment the lock is dropped
@@ -549,14 +576,14 @@ inline uint32_t appendRecord(Node* node, uint32_t file, uint32_t first, uint32_t
     at = node->used++;
   }
   node->recs[at] = Rec{file, first, last};
-  ++node->live;
+  if (++node->live == kNodeRecs) relinkNode(node);
   return at;
 }
 
 inline void removeRecord(Node* node, uint32_t slot) noexcept {
   node->recs[slot] = Rec{kNoFile, node->freeHead, 0};
   node->freeHead = slot;
-  --node->live;
+  if (node->live-- == kNodeRecs) relinkNode(node);
 }
 
 // The record is in its node and its chunks were seen resident after that, under this same hold of
@@ -612,9 +639,9 @@ enum class PinStep : uint8_t {
 inline PinStep pinResident(PinLedger& ledger, PinFile& file, const ChunkRange& range) {
   Group& group = *ledger.group;
   group.mu.lock();
-  Node* head = ledger.host->head;
+  Node* head = ledger.host->room;
   // Whatever needs memory is settled before the record goes in.
-  if (!hasRecordRoom(head) || !ledger.index.makeRoom(1)) {
+  if (!head || !ledger.index.makeRoom(1)) {
     group.mu.unlock();
     return PinStep::SLOW;
   }
@@ -702,5 +729,8 @@ inline std::optional<ReadView> tryPinHeadroom(
 // object is not a recorded RangeCache owner. The two must come from the same RangeCache.
 PinFile* pinFile(FileState& state) noexcept;
 PinLedger* pinLedger(Ledger& ledger) noexcept;
+#ifndef NDEBUG
+uint64_t ledgerLiveSubmissions(Ledger& ledger) noexcept;
+#endif
 
 } // namespace luxir::cache

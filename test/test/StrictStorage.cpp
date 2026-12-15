@@ -74,19 +74,17 @@ public:
     ++observer->pins;
     return inner->tryPin(ledger, file, extent, kind);
   }
-  void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+  cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results) noexcept override {
     try {
       ++observer->rounds;
       std::lock_guard lock(observer->mutex);
       if (observer->observe) observer->observe(required);
       if (observer->advice && !advisory.empty()) observer->advice(advisory);
     } catch (...) {
-      auto error = std::current_exception();
-      for (size_t i = 0; i < required.size(); ++i) done(i, {}, error);
-      return;
+      return {{}, std::current_exception()};
     }
-    inner->submit(ledger, required, advisory, std::move(done));
+    return inner->submit(ledger, required, advisory, results);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }

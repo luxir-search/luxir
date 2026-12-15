@@ -6,6 +6,7 @@
 #include <barrier>
 #include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <latch>
 #ifdef __linux__
 #include <sched.h>
@@ -153,6 +154,7 @@ static void runThreaded(benchmark::State& state, const BenchmarkReadIndex& index
 struct ReclaimPressure {
   uint64_t bytesPerSecond; // Offered byte rate before scanner and reserve limits.
   uint64_t capacity = 0; // Nonzero selects rotation through a bounded index cache.
+  unsigned pages = 1; // Rotation repeats each page eight times before moving on.
 };
 
 static bool pinBenchmarkThread(int cpu) {
@@ -178,6 +180,8 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   constexpr uint64_t chunk = 64 * 1024;
   constexpr uint64_t mib = 1024 * 1024;
   constexpr uint64_t victimPool = 256; // Chunks of synthetic cold data cycled through the cache.
+  const char* tightPins = std::getenv("LUXIR_BENCH_TWO_CHUNK_PINS");
+  uint64_t pinLimit = tightPins && std::string_view(tightPins) == "1" ? 2 * chunk : 0;
   uint64_t nextVictim = 0;
   auto engine = index.engine();
   ASSERT_TRUE(engine && !engine->stats().headroom);
@@ -209,11 +213,12 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   }
   auto before = engine->stats();
   auto work = (uint64_t)state.max_iterations;
+  enum { success, pinError, cacheError, otherError, wrongResult, outcomeCount };
+  using Outcomes = std::array<uint64_t, outcomeCount>;
   struct alignas(64) Worker {
     std::vector<uint64_t> nanos; // Execute latency for successful, verified requests.
-    uint64_t failed = 0;
-    uint64_t cacheErrors = 0;
-    uint64_t wrong = 0;
+    std::vector<Outcomes> pages;
+    uint64_t pinPeak = 0;
     bool placed = false;
   };
   struct Reclaimer {
@@ -224,7 +229,10 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
     bool placed = false;
   } scan;
   std::vector<Worker> samples(threads);
-  for (auto& sample : samples) sample.nanos.reserve(work);
+  for (auto& sample : samples) {
+    sample.nanos.reserve(work);
+    sample.pages.resize(pressure.pages);
+  }
   std::atomic<bool> done = false;
   Clock::time_point begin;
   std::barrier start((ptrdiff_t)threads + 2, [&]() noexcept { begin = Clock::now(); });
@@ -277,28 +285,32 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
       sample.placed = pinBenchmarkThread(cpus[thread % cpus.size()]);
       start.arrive_and_wait();
       for (uint64_t i = 0; i < work; ++i) {
+        unsigned page = pressure.pages == 1 ? 0 : (unsigned)((thread * pressure.pages / threads + i / 8) % pressure.pages);
+        auto& counts = sample.pages[page];
         try {
           auto started = Clock::now();
-          auto req = request(index.reader(), thread, i);
+          auto req = request(index.reader(), thread, page, pinLimit);
           auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
           auto* docs = req->docList();
+          sample.pinPeak = std::max(sample.pinPeak, req->readPinnedPeak());
           if (!req->ok()) {
-            ++sample.failed;
-            sample.cacheErrors += req->errorCode() == "cache_memory_limit";
-          } else if (!docs || !validate(*docs, thread, i)) {
-            ++sample.wrong;
+            auto code = req->errorCode();
+            if (code == "cache_memory_limit") ++counts[cacheError];
+            else if (code == "request_pin_limit_exceeded") ++counts[pinError];
+            else ++counts[otherError];
+          } else if (!docs || !validate(*docs, thread, page)) {
+            ++counts[wrongResult];
           } else {
+            ++counts[success];
             sample.nanos.push_back(nanos);
           }
           benchmark::DoNotOptimize(req->docList());
         } catch (const CacheMemoryLimitError&) {
-          ++sample.failed;
-          ++sample.cacheErrors;
+          ++counts[cacheError];
         } catch (const cache::CacheFullError&) {
-          ++sample.failed;
-          ++sample.cacheErrors;
+          ++counts[cacheError];
         } catch (const std::exception&) {
-          ++sample.failed;
+          ++counts[otherError];
         }
       }
     });
@@ -317,14 +329,31 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   uint64_t churnReads = source ? source->snapshot().ops : 0;
   uint64_t passes = after.passes - before.passes;
   uint64_t scanned = after.scannedRecords - before.scannedRecords;
-  uint64_t failures = 0, cacheErrors = 0, wrong = 0;
+  uint64_t pinPeak = 0;
+  Outcomes totals = {};
+  std::vector<Outcomes> pages(pressure.pages);
   std::vector<uint64_t> latency;
   latency.reserve(work * threads);
   for (auto& sample : samples) {
     latency.append_range(sample.nanos);
-    failures += sample.failed;
-    cacheErrors += sample.cacheErrors;
-    wrong += sample.wrong;
+    pinPeak = std::max(pinPeak, sample.pinPeak);
+    for (unsigned page = 0; page < pressure.pages; ++page) {
+      for (size_t outcome = 0; outcome < outcomeCount; ++outcome) {
+        auto count = sample.pages[page][outcome];
+        pages[page][outcome] += count;
+        totals[outcome] += count;
+      }
+    }
+  }
+  if (const char* path = std::getenv("LUXIR_BENCH_PRESSURE_PAGES"); path && pressure.pages > 1) {
+    std::ofstream report(path, std::ios::app);
+    for (unsigned page = 0; page < pressure.pages; ++page) {
+      report << threads << ',' << pressure.bytesPerSecond << ',' << pinLimit << ',' << page;
+      for (auto count : pages[page]) report << ',' << count;
+      report << '\n';
+    }
+    report.close();
+    ASSERT_TRUE(report);
   }
   auto percentile = [&](size_t pct) {
     if (latency.empty()) return 0ULL;
@@ -336,6 +365,7 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   state.counters["offered_bytes_per_s"] = pressure.bytesPerSecond;
   state.counters["attempted_bytes_per_s"] = scan.attempted / elapsed;
   state.counters["achieved_bytes_per_s"] = scan.freed / elapsed;
+  state.counters["scanner_freed_bytes"] = scan.freed;
   state.counters["reclaimer_cpu_ns_per_mib"] = scan.freed ? (double)scan.cpuNanos * mib / scan.freed : 0;
   state.counters["reclaimer_errors"] = scan.errors;
   state.counters["reclaimer_cpu"] = reclaimerCpu;
@@ -344,17 +374,34 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   state.counters["scanned_records"] = scanned;
   state.counters["scanned_slots_per_pass"] = passes ? (double)scanned / passes : 0;
   state.counters["discarded_chunks"] = after.discardedChunks - before.discardedChunks;
+  state.counters["scanned_records_per_request"] = (double)scanned / (work * threads);
+  state.counters["scanned_nodes_per_request"] = (double)(after.scannedNodes - before.scannedNodes) / (work * threads);
+  state.counters["restored_chunks"] = after.restoredChunks - before.restoredChunks;
+  state.counters["rescues"] = after.rescues - before.rescues;
   state.counters["demand_reclaim_attempts"] = after.admissionAttempts - before.admissionAttempts;
   state.counters["admission_failures"] = after.admissionFailures - before.admissionFailures;
   state.counters["fetch_joins"] = after.joins - before.joins;
   state.counters["index_source_reads"] = after.fetches - before.fetches - churnReads;
   state.counters["requests_per_second"] = latency.size() / elapsed;
-  state.counters["request_errors"] = failures;
-  state.counters["request_cache_errors"] = cacheErrors;
-  state.counters["wrong_results"] = wrong;
+  state.counters["request_errors"] = totals[cacheError] + totals[pinError] + totals[otherError];
+  state.counters["request_cache_errors"] = totals[cacheError];
+  state.counters["request_pin_errors"] = totals[pinError];
+  state.counters["request_pin_peak_bytes"] = pinPeak;
+  state.counters["request_pin_limit_bytes"] = pinLimit;
+  state.counters["cache_peak_bytes"] = after.peakChargedBytes;
+  state.counters["loading_bytes_after"] = after.loadingBytes;
+  state.counters["wrong_results"] = totals[wrongResult];
   state.counters["request_p50_ns"] = percentile(50);
   state.counters["request_p99_ns"] = percentile(99);
-  EXPECT_EQ(0u, wrong);
+  EXPECT_EQ(0u, totals[wrongResult]);
+  EXPECT_EQ(0u, after.loadingBytes);
+#ifndef NDEBUG
+  // The worker join follows destruction of each request's scope and the ReadPins zero-balance assertion.
+  state.counters["checked_request_pin_balance"] = 1;
+#endif
+  if (pinLimit) {
+    EXPECT_LE(pinPeak, pinLimit);
+  }
   if (pressure.capacity) {
     EXPECT_GT(state.counters["index_source_reads"].value, 0);
   } else {
@@ -1887,18 +1934,22 @@ static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
   BenchmarkReadIndex index(*writer);
   ASSERT_EQ((size_t)segments, index.reader()->segments().size());
   uint64_t directories = 0;
-  for (const auto& segment : index.reader()->segments()) {
-    const auto& part = *segment.postingsReader().fieldInfo(Postings::STORED_DEFAULT_RESOURCE)->stored();
-    directories += part.firstDocs.bytes + part.chunkOffsets.bytes;
+  {
+    TestReadScope scope;
+    for (const auto& segment : index.reader()->segments()) {
+      const auto& part = *segment.postingsReader().fieldInfo(Postings::STORED_DEFAULT_RESOURCE)->stored();
+      directories += part.firstDocs.bytes + part.chunkOffsets.bytes;
+    }
   }
   state.counters["directory_bytes"] = directories;
   state.counters["hit_chunks"] = scattered ? hits : segments;
   std::vector<std::string> fields{"text"};
   if (withId) fields.push_back("id");
   if (withSecond) fields.push_back("other");
-  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+  auto request = [&](const std::shared_ptr<IndexReader>& reader, uint64_t pinLimit = 0) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = reader;
+    if (pinLimit) req->setReadPinLimit(pinLimit);
     req->topDocs().matchQuery("body_w", "needle").fields(std::span<const std::string>(fields))
         .limit(hits).documentFormat(api::DocFormat::COLUMNS);
     req->execute(-2);
@@ -1924,9 +1975,11 @@ static void BM_StoredPage(benchmark::State& state, int segments, bool scattered,
   if (threads) {
     if (index.engine()) { ASSERT_EQ(scattered ? hits : segments, state.counters["released_frames"].value); }
     if (pressureRate) {
-      runThreadedPressure(state, index, [&](const auto& reader, unsigned, uint64_t) { return request(reader); },
-                          [&](const api::DocList& docs, unsigned, uint64_t) { return docs.row_count == hits; },
-                          threads, ReclaimPressure{pressureRate});
+      auto expected = fingerprintDocList(*direct->docList());
+      runThreadedPressure(state, index,
+          [&](const auto& reader, unsigned, uint64_t, uint64_t pinLimit) { return request(reader, pinLimit); },
+          [&](const api::DocList& docs, unsigned, uint64_t) { return fingerprintDocList(docs) == expected; },
+          threads, ReclaimPressure{pressureRate});
     } else {
       runThreaded(state, index, request, threads, reclaim);
     }
@@ -2083,8 +2136,9 @@ THREADED_CELL(dictionary100_reclaim, "dictionary100", true);
 
 static bool recordingPressure(benchmark::State& state) {
   const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
-  if (benchmarkReadMode() == "cache-ram" && headroom && std::string_view(headroom) == "0") return true;
-  state.SkipWithError("reclaim pressure requires LUXIR_BENCH_READ=cache-ram and LUXIR_BENCH_HEADROOM=0");
+  auto mode = benchmarkReadMode();
+  if ((mode == "cache-ram" || mode == "cache-fs") && headroom && std::string_view(headroom) == "0") return true;
+  state.SkipWithError("reclaim pressure requires LUXIR_BENCH_READ=cache-ram or cache-fs and LUXIR_BENCH_HEADROOM=0");
   return false;
 }
 
@@ -2133,23 +2187,27 @@ static void BM_StoredPressure(benchmark::State& state, const char* cell) {
   docs.clear();
   auto direct = writer->snapshots.readers.getReader();
   ASSERT_EQ(1u, direct->segments().size());
-  auto& oracle = direct->segments().front().postingsReader();
-  auto& info = *oracle.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
-  StoredFieldsReader stored(oracle, info);
   std::set<uint64_t> chunks;
-  for (int frame = 0; frame < stored.numChunks(); ++frame) {
-    int first = stored.chunkDocBoundary(frame);
-    int last = stored.chunkDocBoundary(frame + 1) - 1;
-    if (first % pageDocs >= hits && first / pageDocs == last / pageDocs) continue;
-    auto start = info.stored()->location.offset() + stored.chunkByteBoundary(frame);
-    auto end = info.stored()->location.offset() + stored.chunkByteBoundary(frame + 1);
-    for (auto at = start / chunk; at <= (end - 1) / chunk; ++at) chunks.insert(at);
+  {
+    TestReadScope scope;
+    auto& oracle = direct->segments().front().postingsReader();
+    auto& info = *oracle.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
+    StoredFieldsReader stored(oracle, info);
+    for (int frame = 0; frame < stored.numChunks(); ++frame) {
+      int first = stored.chunkDocBoundary(frame);
+      int last = stored.chunkDocBoundary(frame + 1) - 1;
+      if (first % pageDocs >= hits && first / pageDocs == last / pageDocs) continue;
+      auto start = info.stored()->location.offset() + stored.chunkByteBoundary(frame);
+      auto end = info.stored()->location.offset() + stored.chunkByteBoundary(frame + 1);
+      for (auto at = start / chunk; at <= (end - 1) / chunk; ++at) chunks.insert(at);
+    }
   }
   ASSERT_GT(chunks.size() * chunk, capacity);
 
-  auto read = [&](const std::shared_ptr<IndexReader>& reader, unsigned page) {
+  auto read = [&](const std::shared_ptr<IndexReader>& reader, unsigned page, uint64_t pinLimit = 0) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = reader;
+    if (pinLimit) req->setReadPinLimit(pinLimit);
     req->topDocs().matchQuery("body_w", terms[page]).fields(std::span(fields))
         .limit(hits).documentFormat(api::DocFormat::COLUMNS);
     req->execute(-2);
@@ -2167,35 +2225,31 @@ static void BM_StoredPressure(benchmark::State& state, const char* cell) {
   }
 
   BenchmarkReadIndex index(*writer, benchmarkReadMode(), chunk, capacity);
-  const auto pageFor = [&](unsigned worker, uint64_t step) {
-    // Reuse each small page briefly before moving to disjoint regions of the larger working set.
-    return (unsigned)((worker * pages / threads + step / 8) % pages);
-  };
   state.counters["cache_capacity_bytes"] = capacity;
   state.counters["body_working_set_bytes"] = chunks.size() * chunk;
-  runThreadedPressure(state, index, [&](const auto& reader, unsigned worker, uint64_t step) {
-    return read(reader, pageFor(worker, step));
-  }, [&](const api::DocList& docs, unsigned worker, uint64_t step) {
+  runThreadedPressure(state, index, [&](const auto& reader, unsigned, unsigned page, uint64_t pinLimit) {
+    return read(reader, page, pinLimit);
+  }, [&](const api::DocList& docs, unsigned, unsigned page) {
     if (docs.row_count != hits) return false;
     for (size_t i = 0; i < std::size(fields); ++i) {
       auto found = docs.columns.find(fields[i]);
       if (!found) return false;
       auto* values = std::get_if<api::ColStr>(&found->kind);
-      if (!values || !std::ranges::equal(expected[pageFor(worker, step)][i], values->v)) return false;
+      if (!values || !std::ranges::equal(expected[page][i], values->v)) return false;
     }
     return true;
-  }, threads, ReclaimPressure{rate, capacity});
+  }, threads, ReclaimPressure{rate, capacity, pages});
 }
 
 #define STORED_PRESSURE(name) \
   TUNING_BENCHMARK_CAPTURE(BM_StoredPressure, name, #name) \
-      ->Args({8, 2048})->Args({8, 3072})->Args({8, 5120}) \
+      ->Args({1, 2048})->Args({8, 2048})->Args({8, 3072})->Args({8, 5120}) \
       ->Args({32, 2048})->Args({32, 3072})->Args({32, 5120})->Iterations(30'000)->UseManualTime()
 STORED_PRESSURE(scattered1);
 STORED_PRESSURE(two_fields);
 #undef STORED_PRESSURE
 TUNING_BENCHMARK_CAPTURE(BM_StoredPressure, two_fields_rotation, "two_fields_rotation")
-    ->Args({8, 2048})->Args({32, 2048})->Iterations(6'000)->UseManualTime();
+    ->Args({1, 2048})->Args({8, 2048})->Args({32, 2048})->Iterations(6'000)->UseManualTime();
 
 static void dictionaryCoverWorkload(benchmark::State& state, int hits, bool reclaim, uint64_t rate) {
   constexpr int docsCount = 2048;
@@ -2227,27 +2281,32 @@ static void dictionaryCoverWorkload(benchmark::State& state, int hits, bool recl
   docs.clear();
   auto direct = writer->snapshots.readers.getReader();
   ASSERT_EQ(1u, direct->segments().size());
-  auto& postings = direct->segments().front().postingsReader();
-  auto* field = postings.fieldInfo(fieldName);
-  ASSERT_NE(nullptr, field);
-  ASSERT_TRUE(field->terms());
-  ASSERT_TRUE(field->ordColumn());
-  auto blocks = postings.core().part(field->terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole();
-  auto offsets = postings.core().part(field->termBlockOffsets(), PartKind::TERM_OFFSETS).whole();
-  auto tail = offsets.extent();
-  ASSERT_EQ(&blocks.file(), &offsets.file());
-  ASSERT_EQ(blocks.extent().end(), tail.offset());
-  ASSERT_GT(tail.length(), 0u);
-  uint64_t first = blocks.extent().offset() / chunk;
-  uint64_t last = (tail.offset() + tail.protectedLength() - 1) / chunk;
-  uint64_t count = last - first + 1;
-  ASSERT_GT(count, 1u);
-  ASSERT_LE(count * chunk, cache::kResidentReadBytes);
-  ASSERT_LE(count, 2 * (uint64_t)std::min({64, hits, field->termBlockCount()}));
+  uint64_t count;
+  {
+    TestReadScope scope;
+    auto& postings = direct->segments().front().postingsReader();
+    auto* field = postings.fieldInfo(fieldName);
+    ASSERT_NE(nullptr, field);
+    ASSERT_TRUE(field->terms());
+    ASSERT_TRUE(field->ordColumn());
+    auto blocks = postings.core().part(field->terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole();
+    auto offsets = postings.core().part(field->termBlockOffsets(), PartKind::TERM_OFFSETS).whole();
+    auto tail = offsets.extent();
+    ASSERT_EQ(&blocks.file(), &offsets.file());
+    ASSERT_EQ(blocks.extent().end(), tail.offset());
+    ASSERT_GT(tail.length(), 0u);
+    uint64_t first = blocks.extent().offset() / chunk;
+    uint64_t last = (tail.offset() + tail.protectedLength() - 1) / chunk;
+    count = last - first + 1;
+    ASSERT_GT(count, 1u);
+    ASSERT_LE(count * chunk, cache::kResidentReadBytes);
+    ASSERT_LE(count, 2 * (uint64_t)std::min({64, hits, field->termBlockCount()}));
+  }
 
-  auto request = [&](const auto& reader) {
+  auto request = [&](const auto& reader, uint64_t pinLimit = 0) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = reader;
+    if (pinLimit) req->setReadPinLimit(pinLimit);
     req->topDocs().matchQuery("body_w", "needle").fields({fieldName}).limit(hits)
         .documentFormat(api::DocFormat::COLUMNS);
     req->execute(-2);
@@ -2295,7 +2354,8 @@ static void dictionaryCoverWorkload(benchmark::State& state, int hits, bool recl
     runThreaded(state, index, request, workers, reclaim);
     return;
   }
-  runThreadedPressure(state, index, [&](const auto& reader, unsigned, uint64_t) { return request(reader); },
+  runThreadedPressure(state, index,
+                      [&](const auto& reader, unsigned, uint64_t, uint64_t pinLimit) { return request(reader, pinLimit); },
                       [&](const api::DocList& docs, unsigned, uint64_t) { return valid(docs); },
                       workers, ReclaimPressure{rate});
 }
@@ -2307,7 +2367,7 @@ static void BM_DictionaryPressure(benchmark::State& state, int hits) {
 
 #define DICTIONARY_PRESSURE(name, hits) \
   TUNING_BENCHMARK_CAPTURE(BM_DictionaryPressure, name, hits) \
-      ->Args({8, 2048})->Args({8, 3072})->Args({8, 5120}) \
+      ->Args({1, 2048})->Args({8, 2048})->Args({8, 3072})->Args({8, 5120}) \
       ->Args({32, 2048})->Args({32, 3072})->Args({32, 5120})->Iterations(30'000)->UseManualTime()
 DICTIONARY_PRESSURE(cover10, 10);
 DICTIONARY_PRESSURE(cover100, 100);

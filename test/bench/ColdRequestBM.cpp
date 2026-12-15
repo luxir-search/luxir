@@ -9,6 +9,7 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/store/CacheRound.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/FSReadHandle.h"
 #include "luxir/store/PreadReadSource.h"
@@ -36,6 +37,7 @@
 #include <numeric>
 #include <semaphore>
 #include <set>
+#include <thread>
 
 namespace luxir::test {
 namespace {
@@ -922,7 +924,20 @@ public:
     PartKind kind;
     bool guarded = false; // Successful cache round result.
   };
-  std::vector<std::shared_ptr<std::vector<Demand>>> demands; // Per-round storage also owned by completion.
+private:
+  struct TracedSubmission final : cache::CacheSubmission {
+    cache::SubmissionHandle pending;
+    std::shared_ptr<std::vector<Demand>> trace;
+    explicit TracedSubmission(std::shared_ptr<std::vector<Demand>> trace) : trace(std::move(trace)) {}
+    void finish(size_t slot, cache::CacheResult& result) noexcept override {
+      pending->finish(slot, result);
+      (*trace)[slot].guarded = !result.error;
+    }
+    void dropPending() noexcept override { pending->dropPending(); }
+    void discard() noexcept override { delete this; }
+  };
+public:
+  std::vector<std::shared_ptr<std::vector<Demand>>> demands;
   uint64_t rounds = 0;
   uint64_t sourceRounds = 0;
   uint64_t accountedCalls = 0;
@@ -954,24 +969,33 @@ public:
                                 ReadExtent extent, PartKind kind) override {
     return core->tryPin(ledger, file, extent, kind);
   }
-  void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-              std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
-    if (measured && !required.empty()) {
-      auto trace = std::make_shared<std::vector<Demand>>();
-      trace->reserve(required.size());
-      for (const auto& slot : required) trace->push_back({names.at(slot.file.get()), slot.extent, slot.kind});
-      demands.push_back(trace);
-      done = [trace, done = std::move(done)](size_t slot, ReadView view, std::exception_ptr error) {
-        (*trace)[slot].guarded = !error;
-        done(slot, view, std::move(error));
-      };
-    }
+  cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results) noexcept override {
+    std::unique_ptr<TracedSubmission> traced;
+    try {
+      if (measured && !required.empty()) {
+        auto trace = std::make_shared<std::vector<Demand>>();
+        trace->reserve(required.size());
+        for (const auto& slot : required) trace->push_back({names.at(slot.file.get()), slot.extent, slot.kind});
+        traced = std::make_unique<TracedSubmission>(trace);
+        demands.push_back(std::move(trace));
+      }
+    } catch (...) { return {{}, std::current_exception()}; }
     uint64_t before = dispatch->calls.load();
-    core->submit(ledger, required, advisory, std::move(done));
+    auto submitted = core->submit(ledger, required, advisory, results);
     uint64_t calls = dispatch->calls.load() - before;
     ++rounds;
     sourceRounds += calls != 0;
     accountedCalls += calls;
+    if (traced && !submitted.error) {
+      if (submitted.pending) {
+        traced->pending = std::move(submitted.pending);
+        submitted.pending.reset(traced.release());
+      } else {
+        for (size_t i = 0; i < results.size(); ++i) (*traced->trace)[i].guarded = !results[i].error;
+      }
+    }
+    return submitted;
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { core->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { core->release(ledger); }
@@ -1943,7 +1967,7 @@ void numericPage(benchmark::State& state, int segments, bool sparse, bool constr
   ReadDelay delay;
   delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
   delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
-  uint64_t waits = 0, bytes = 0, failures = 0;
+  uint64_t waits = 0, calls = 0, bytes = 0, warmCalls = 0, failures = 0;
   for (auto _ : state) {
     auto counted = std::make_shared<MeasuredDirectory>(source, snapshot.files, delay);
     cache::CacheOptions options;
@@ -1970,10 +1994,19 @@ void numericPage(benchmark::State& state, int segments, bool sparse, bool constr
     }
     require(std::ranges::equal(values(*actual), values(*expected)), "numeric page differs from direct");
     waits += core->sourceRounds;
-    for (const auto& [file, after] : counted->mark()) bytes += after.bytes - before.at(file).bytes;
+    auto cold = counted->mark();
+    for (const auto& [file, after] : cold) {
+      calls += after.calls - before.at(file).calls;
+      bytes += after.bytes - before.at(file).bytes;
+    }
+    auto warm = run(cached);
+    require(warm->ok() && std::ranges::equal(values(*warm), values(*expected)), "warm numeric page differs from direct");
+    for (const auto& [file, after] : counted->mark()) warmCalls += after.calls - cold.at(file).calls;
   }
   double ok = (double)std::max<uint64_t>(1, state.iterations() - failures);
   state.counters["waits"] = (double)waits / ok;
+  state.counters["calls"] = (double)calls / ok;
+  state.counters["warm_calls"] = (double)warmCalls / ok;
   state.counters["bytes"] = (double)bytes / ok;
   state.counters["failures"] = (double)failures;
 }
@@ -2034,26 +2067,10 @@ public:
   }
 };
 
-struct ColdCompletion {
-  std::atomic<size_t> remaining;
-  std::atomic<bool> failed = false;
-  std::binary_semaphore ready;
-  ColdClock::time_point finished;
-
-  explicit ColdCompletion(size_t count) : remaining(count), ready(0) {}
-};
-
-std::shared_ptr<ColdCompletion> submitCold(cache::RangeCache& cache, cache::Ledger& ledger,
-                                         std::span<const cache::CacheRead> reads) {
-  auto result = std::make_shared<ColdCompletion>(reads.size());
-  cache.submit(ledger, reads, {}, [result](size_t, ReadView view, std::exception_ptr error) {
-    if (error || !view.size() || view.data()[0] != 'x') result->failed = true;
-    if (result->remaining.fetch_sub(1) == 1) {
-      result->finished = ColdClock::now();
-      result->ready.release();
-    }
-  });
-  return result;
+void checkCold(cache::Round& round, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    require(round.ok(i) && !round.view(i).empty() && round.view(i)[0] == 'x', "cold executor read failed");
+  }
 }
 
 template <class Submit>
@@ -2114,46 +2131,65 @@ void BM_LateColdRead(benchmark::State& state, bool usePread, bool late) {
     double startMs = 0, smallMs = 0, largeMs = 0;
     auto millis = [](auto elapsed) { return std::chrono::duration<double, std::milli>(elapsed).count(); };
     for (auto _ : state) {
-      cache::RangeCache cache(options);
-      auto smallLedger = cache.createLedger(ReadRole::REQUEST, {});
-      auto largeLedger = cache.createLedger(ReadRole::REQUEST, {});
-      auto open = [&](const auto& source) { return cache.open(source->identity(), source->size(), source, {}); };
-      cache::CacheRead small = {open(sources.front()), ReadExtent(bytes, 0, 1), PartKind::DOCS};
-      std::vector<cache::CacheRead> large;
+      auto cache = std::make_shared<cache::RangeCache>(options);
+      auto smallLedger = cache->createLedger(ReadRole::REQUEST, {});
+      auto largeLedger = cache->createLedger(ReadRole::REQUEST, {});
+      cache::Round small(cache, smallLedger, ReadRole::REQUEST, {});
+      cache::Round large(cache, largeLedger, ReadRole::REQUEST, {});
+      auto open = [&](const auto& source) { return cache->open(source->identity(), source->size(), source, {}); };
+      small.require({open(sources.front()), ReadExtent(bytes, 0, 1), PartKind::DOCS});
       for (size_t i = 1; i < sources.size(); ++i) {
-        large.push_back({open(sources[i]), ReadExtent(bytes, 0, bytes), PartKind::DOCS});
+        large.require({open(sources[i]), ReadExtent(bytes, 0, bytes), PartKind::DOCS});
       }
-      ColdClock::time_point largeStart, smallStart;
-      std::shared_ptr<ColdCompletion> largeDone, smallDone;
+      ColdClock::time_point largeStart, smallStart, largeFinished;
+      std::binary_semaphore finishLarge(0);
+      bool largeSubmitted = false;
+      std::jthread largeOwner;
+      if (late) {
+        largeOwner = std::jthread([&] {
+          finishLarge.acquire();
+          if (largeSubmitted) {
+            large.wait();
+            largeFinished = ColdClock::now();
+          }
+        });
+      }
+      auto wakeOwner = scope_guard([&] {
+        if (late && !largeSubmitted) finishLarge.release();
+      });
       bool allQueued = true;
       auto submit = [&] {
         if (late) {
           largeStart = ColdClock::now();
-          largeDone = submitCold(cache, *largeLedger, large);
-          allQueued = cache.stats().loadingBytes == coldFiles * bytes;
+          large.submit();
+          allQueued = cache->stats().loadingBytes == coldFiles * bytes;
         }
         smallStart = ColdClock::now();
-        smallDone = submitCold(cache, *smallLedger, std::span(&small, 1));
+        small.submit();
       };
-      {
-        auto drain = scope_guard([&] {
-          if (smallDone) smallDone->ready.acquire();
-          if (largeDone) largeDone->ready.acquire();
-        });
-        if (usePread && late) withParkedReadWorkers(*pool, submit);
-        else submit();
+      if (usePread && late) withParkedReadWorkers(*pool, submit);
+      else submit();
+      if (late) {
+        largeSubmitted = true;
+        finishLarge.release();
       }
-      auto stats = cache.stats();
-      require(allQueued && !smallDone->failed && (!largeDone || !largeDone->failed), "cold executor read failed");
-      require(!stats.loadingBytes && stats.fetches == 1 + (late ? coldFiles * fetchesPerFile : 0),
+      small.wait();
+      auto smallFinished = ColdClock::now();
+      if (late) {
+        largeOwner.join();
+        largeMs += millis(largeFinished - largeStart);
+        checkCold(large, sources.size() - 1);
+      }
+      checkCold(small, 1);
+      auto stats = cache->stats();
+      require(allQueued && !stats.loadingBytes && stats.fetches == 1 + (late ? coldFiles * fetchesPerFile : 0),
               "unexpected cold executor fetch count");
       auto started = first.load();
-      require(started >= smallStart && smallDone->finished >= started, "small read did not start on its worker");
+      require(started >= smallStart && smallFinished >= started, "small read did not start on its worker");
       if (delayDispatch && late) require(delayDispatch->peakConcurrency() == coldWorkers, "delayed pool did not fill");
       startMs += millis(started - smallStart);
-      smallMs += millis(smallDone->finished - smallStart);
-      if (largeDone) largeMs += millis(largeDone->finished - largeStart);
-      state.SetIterationTime(std::chrono::duration<double>(smallDone->finished - smallStart).count());
+      smallMs += millis(smallFinished - smallStart);
+      state.SetIterationTime(std::chrono::duration<double>(smallFinished - smallStart).count());
     }
     state.counters["small_start_ms"] = startMs / state.iterations();
     state.counters["small_done_ms"] = smallMs / state.iterations();
@@ -2173,24 +2209,23 @@ void BM_DeepColdQueue(benchmark::State& state) {
     auto pool = std::make_shared<ReadIOPool>(coldWorkers);
     auto file = coldPreadFile(dir, "deep", std::string(bytes, 'x'));
     for (auto _ : state) {
-      cache::RangeCache cache(options);
+      auto cache = std::make_shared<cache::RangeCache>(options);
       auto pread = std::make_shared<PreadReadSource>(file, pool);
       auto counted = std::make_shared<CountingReadSource>(pread);
-      auto opened = cache.open(counted->identity(), bytes, counted, {});
-      auto ledger = cache.createLedger(ReadRole::REQUEST, {});
-      cache::CacheRead read = {opened, ReadExtent(bytes, 0, bytes), PartKind::DOCS};
-      std::shared_ptr<ColdCompletion> done;
+      auto opened = cache->open(counted->identity(), bytes, counted, {});
+      auto ledger = cache->createLedger(ReadRole::REQUEST, {});
+      cache::Round round(cache, ledger, ReadRole::REQUEST, {});
+      round.require({opened, ReadExtent(bytes, 0, bytes), PartKind::DOCS});
       uint64_t planned = 0, issued = 0;
-      {
-        auto drain = scope_guard([&] { if (done) done->ready.acquire(); });
-        withParkedReadWorkers(*pool, [&] {
-          done = submitCold(cache, *ledger, std::span(&read, 1));
-          planned = cache.stats().loadingBytes / options.chunkBytes;
-          issued = counted->snapshot().ops;
-        });
-      }
-      auto stats = cache.stats();
-      require(!done->failed && !stats.loadingBytes && stats.fetches == planned && planned == deepFetches
+      withParkedReadWorkers(*pool, [&] {
+        round.submit();
+        planned = cache->stats().loadingBytes / options.chunkBytes;
+        issued = counted->snapshot().ops;
+      });
+      round.wait();
+      checkCold(round, 1);
+      auto stats = cache->stats();
+      require(!stats.loadingBytes && stats.fetches == planned && planned == deepFetches
               && issued == coldWorkers, "unexpected deep pread plan");
       uint64_t nodeBytes = pread->shape().queuedBytes;
       // With all workers parked, each issued op has its node and each planned fetch keeps its charge.

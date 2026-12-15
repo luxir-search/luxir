@@ -166,15 +166,22 @@ catalog follows the data in file 0, so decoder over-reads have backing bytes.
 Empty ranges pin nothing. Cached views keep stable addresses for overlapping
 asks; a pin protects both the requested bytes and their readable slack.
 
-`ReadScope::tryPin` returns a resident view or a miss, or throws on admission
-failure; `pin` also fetches missing bytes. A `ReadRound` collects required and advisory
-ranges across files, submits them before waiting, and records a result for
-each required slot. `wait()` drains required work; callers inspect `ok`,
-`view` and `error`. `adopt()` transfers successful coverage into the scope.
-Destroying an unadopted round drains its required reads and drops its pins,
-including during exception unwinding. Advisory fills belong to the cache,
-never pin into the scope, and can finish after the round is gone. Advisory I/O
-failure does not fail required work. Direct advisory ranges use mmap advice.
+`ReadScope::tryPin` returns a resident view or a miss and throws on admission
+failure. `pin` also fetches missing bytes. A `ReadRound` collects required and
+advisory ranges across files and submits them before waiting. `wait()` drains
+the required fills, including live fills joined before a planning error, and
+settles pins on the owner's thread. Each fetch publishes its outcome at once,
+on the thread that brings it to a terminal state, so a completed read never
+waits behind the issuer's next source call. Within a slot a planning error takes
+precedence, followed by the first failing dependency in extent order and then
+any error from settling the pin. Callers inspect
+`ok`, `view` and `error`. `adopt()` transfers successful coverage into the scope.
+Destroying an unadopted round drops pending protection and releases its pins,
+including during exception unwinding. Call `wait()` explicitly to drain. The cache
+can continue submitted fills after their owners leave. Advisory reads fill the
+cache without charging scope pins. Advice has no result slot. A required slot
+that joins an advisory fill receives that fill's error if it fails.
+Direct advisory ranges use mmap advice.
 
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.

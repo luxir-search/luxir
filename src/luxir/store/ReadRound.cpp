@@ -112,6 +112,9 @@ void ReadRound::submit() noexcept {
 void ReadRound::wait() noexcept {
   assert(impl->phase != Impl::Phase::BUILDING);
   if (impl->phase != Impl::Phase::SUBMITTED) return;
+  if (impl->groups.size() > 1) {
+    for (const auto& slot : impl->slots) if (slot.round) slot.round->finish(slot.index);
+  }
   for (auto& group : impl->groups) if (group.round) group.round->wait();
   impl->phase = Impl::Phase::SETTLED;
 }

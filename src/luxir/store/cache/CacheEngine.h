@@ -27,7 +27,7 @@
 // states the entry/scan argument; all retirement and file teardown pass through that same gate.
 // Pin mode is immutable and is distinct from protection ownership: a recording owner may adopt a
 // headroom ticket, and a headroom owner may adopt recorded coverage and its charges. Each owner
-// releases both kinds of protection after all users, required I/O and descendants have joined.
+// releases both kinds of protection after all users and descendants have joined and submissions are gone.
 // Children borrow their active parent's protection, as CacheCore requires; there is no early-parent
 // release or descendant counter. Ordinary ledgers carry no ticket fields; the parent ownership slot
 // carries a ticket control block only after headroom enrollment or adoption. Independent tickets
@@ -40,9 +40,10 @@
 // Account calls run under locks and must not call back into the core: PinAccount::charge under the
 // pin group's lock; a file's AllocationAccount under that file's loadMu, under filesMu or under
 // reclaimMu; and the engine's own AllocationAccount, which every piece of bookkeeping is reserved
-// from, under any of the core's locks. No lock is held across a source read, a completion callback or
+// from, under any of the core's locks. No lock is held across a source read, outcome publication or
 // PinAccount::release, nor across a test hook except those the hook points name.
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,7 @@
 #include "CacheOptions.h"
 #include "PinPath.h"
 #include "Headroom.h"
+#include "luxir/store/FetchOutcome.h"
 
 namespace luxir::cache {
 
@@ -82,6 +84,9 @@ public:
   ReadRole role;
   bool released = false;  // Released, or adopted by a parent that now owns the nodes.
   bool unrecorded = false; // Immutable pin mode; protection may include either kind after adoption.
+#ifndef NDEBUG
+  std::atomic<uint64_t> liveSubmissions = 0; // Live submissions borrowing this ledger, for tests.
+#endif
   PinLedger pin;
   LedgerImpl(Engine& engine, ReadRole role, std::shared_ptr<PinAccount> account) noexcept
       : engine(&engine), account(std::move(account)), role(role) {}
@@ -105,9 +110,9 @@ struct Fetch {
   uint64_t done = 0;       // Bytes read so far: a source whose op limit is under a chunk needs several ops.
   uint64_t issued = 0;     // Bytes of the op in flight.
   bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
-  uint64_t metaBytes = 0;  // Reserved for the fetch, waiters and one source work item.
+  uint64_t metaBytes = 0;  // Reserved for the fetch and one source work item.
   Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
-  std::vector<Demand*> waiters;   // Required slots that settle after this fetch. Under the file's loadMu.
+  std::shared_ptr<FetchOutcome> outcome;  // Shared with demands that joined this fill.
   Fetch(Engine& engine, std::shared_ptr<FileState> handle, uint32_t first) noexcept
       : engine(engine), handle(std::move(handle)), first(first) {}
   void operator()(size_t, std::exception_ptr error) noexcept;
@@ -168,13 +173,17 @@ public:
   Fetch* fetchAt(uint32_t chunk) noexcept;
 };
 
-struct Submission;
+struct LoadSubmission;
 
-// One required slot of a submit() call.
+// One required slot of a submit() call, touched only by its owner.
 struct Demand {
-  Submission* owner = nullptr;
-  uint32_t slot = 0;
-  std::shared_ptr<FileState> handle;  // Keeps the file's cache state alive until the slot settles.
+  static constexpr size_t inlineCapacity = 2;
+  static constexpr uint8_t spilled = inlineCapacity + 1;
+  using Dependency = std::shared_ptr<FetchOutcome>;
+  using Inline = std::array<Dependency, inlineCapacity>;
+  using Overflow = std::vector<Dependency, MetaAllocator<Dependency>>;
+
+  std::shared_ptr<FileState> handle;  // Keeps the file's cache state alive through settlement.
   FileImpl* file = nullptr;
   uint64_t offset = 0;
   uint64_t length = 0;
@@ -183,22 +192,60 @@ struct Demand {
   Node* node = nullptr;    // Where the slot's pending record sits; null when it needs none.
   uint32_t rec = 0;
   bool promised = false;   // The record holds a promise of room in the parent's index.
-  bool attempted = false;  // One attempt shared by planning and settlement, handed off through outstanding.
+  bool attempted = false;  // One reclaim attempt shared by fetch planning and settlement.
   bool drainBlocked = false; // The attempt could not scan, even if the drain has since completed.
+  uint8_t inlineSize = 0;  // Number of live inline entries, or spilled when overflow is active.
   uint64_t observedPinned = 0;  // What that attempt's scan found pinned.
-  std::atomic<uint32_t> outstanding = 1;  // Fetches still awaited, plus one while submit() plans the slot.
-  SpinLock errorMu;
-  std::exception_ptr error;  // The first failure. Under errorMu until outstanding reaches zero.
-  Demand* deferred = nullptr;  // Slots that settled inside a pump wait here until the pump has returned.
-};
+  std::exception_ptr error;  // The first failure.
+  union {  // Distinct fetch outcomes in extent order.
+    Inline local = {};
+    Overflow overflow;
+  };
 
-// The required slots of one submit() call. Dies when the last slot has settled.
-struct Submission {
-  LedgerImpl* ledger = nullptr;
-  CacheDone done;
-  std::atomic<uint32_t> live = 0;  // Slots not yet settled, plus one while submit() runs.
-  uint64_t metaBytes = 0;          // Reserved for this object and its slots.
-  std::unique_ptr<Demand[]> demands;
+  Demand() noexcept {}
+  Demand(const Demand&) = delete;
+  ~Demand() {
+    if (inlineSize == spilled) std::destroy_at(&overflow);
+    else std::destroy_at(&local);
+  }
+
+  std::span<const Dependency> dependencies() const noexcept {
+    if (inlineSize == spilled) return overflow;
+    return std::span(local.data(), inlineSize);
+  }
+
+  void reserveDependency(Budget& budget) {
+    if (inlineSize == spilled) {
+      if (overflow.size() == overflow.capacity()) overflow.reserve(overflow.size() * 2);
+    } else if (inlineSize == inlineCapacity) {
+      auto fresh = Overflow(MetaAllocator<Dependency>(budget));
+      fresh.reserve(2 * inlineCapacity);
+      for (auto& dependency : local) fresh.push_back(std::move(dependency));
+      std::destroy_at(&local);
+      std::construct_at(&overflow, std::move(fresh));
+      inlineSize = spilled;
+    }
+  }
+
+  void addDependency(const Dependency& dependency) noexcept {
+    if (inlineSize == spilled) {
+      assert(overflow.size() < overflow.capacity());
+      overflow.push_back(dependency);
+    } else {
+      assert(inlineSize < inlineCapacity);
+      local[inlineSize++] = dependency;
+    }
+  }
+
+  void clearDependencies() noexcept {
+    if (inlineSize == spilled) {
+      std::destroy_at(&overflow);
+      std::construct_at(&local);
+    } else {
+      for (size_t i = 0; i < inlineSize; ++i) local[i].reset();
+    }
+    inlineSize = 0;
+  }
 };
 
 struct PassResult {
@@ -283,6 +330,7 @@ inline constexpr uint32_t kAccountBucketBits = 11;
 class Engine {
   template <class T> friend struct ProtectionAllocator;
   friend class ItemRecords;
+  friend struct LoadSubmission;
   friend void Fetch::operator()(size_t, std::exception_ptr) noexcept;
   struct alignas(64) Shard {
     SpinLock mu;
@@ -436,9 +484,7 @@ class Engine {
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
   void failFetch(FileImpl& file, Fetch* fetch, bool inFlight, const std::exception_ptr& error) noexcept;
   void deleteFetch(Fetch* fetch) noexcept;
-  static void failDemand(Demand& demand, std::exception_ptr error) noexcept;
-  void demandDone(Demand& demand, std::exception_ptr error) noexcept;
-  void settle(Demand& demand) noexcept;
+  void settle(LedgerImpl& ledger, Demand& demand, CacheResult& result) noexcept;
   void waitFreeing(const uint64_t* states, uint32_t chunk) noexcept;
   void wakeFreeing() noexcept;
 
@@ -479,8 +525,8 @@ public:
     return pinSlow(ledger, file, extent);
   }
   [[noreturn]] static void throwSizeMismatch();
-  void submit(LedgerImpl* ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
-              CacheDone done) noexcept;
+  SubmitResult submit(LedgerImpl* ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
+                      std::span<CacheResult> results) noexcept;
   void adopt(LedgerImpl& parent, LedgerImpl& round) noexcept;
   void release(LedgerImpl& ledger) noexcept;
   void forgetLedger(LedgerImpl& ledger) noexcept;  // From its destructor: gives back what it reserved.

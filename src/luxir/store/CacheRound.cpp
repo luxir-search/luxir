@@ -3,53 +3,38 @@
 #include "CacheRound.h"
 
 #include <cassert>
-#include <condition_variable>
-#include <mutex>
 #include <stdexcept>
 #include <utility>
 
 namespace luxir::cache {
 
-struct Round::Results {
-  struct Slot {
-    ReadView view;
-    std::exception_ptr error;
-    bool done = false;
-  };
-  std::mutex mutex;
-  std::condition_variable changed;
-  std::vector<Slot> slots;
-  size_t settled = 0;
-
-  void complete(size_t slot, ReadView view, std::exception_ptr error) noexcept {
-    std::lock_guard lock(mutex);
-    if (slot >= slots.size() || slots[slot].done) std::terminate();
-    slots[slot] = {view, error, true};
-    ++settled;
-    changed.notify_all();
-  }
-};
-
 Round::Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
              ReadRole role, std::shared_ptr<PinAccount> account)
-    : core(std::move(core)), parent(std::move(parent)), results(std::make_shared<Results>()) {
+    : core(std::move(core)), parent(std::move(parent)) {
   if (!this->core || !this->parent) throw std::invalid_argument("round needs an engine and parent ledger");
-  completion = [results = results](size_t slot, ReadView view, std::exception_ptr error) noexcept {
-    results->complete(slot, view, error);
-  };
   ledger = this->core->createLedger(role, std::move(account), this->parent);
 }
 
-Round::~Round() noexcept {
-  if (phase == Phase::SUBMITTED) wait();
-  if (phase != Phase::ADOPTED) core->release(*ledger);
+Round::~Round() noexcept { discard(); }
+
+void Round::discard() noexcept {
+  if (phase == Phase::DISCARDED) return;
+  bool adopted = phase == Phase::ADOPTED;
+  phase = Phase::DISCARDED;
+  if (pending) pending->dropPending();
+  if (!adopted) core->release(*ledger);
+  pending.reset();
+  required.clear();
+  advisory.clear();
+  ledger.reset();
+  parent.reset();
 }
 
 size_t Round::require(CacheRead read) {
   if (phase != Phase::BUILDING) throw std::logic_error("require after round submission");
-  results->slots.emplace_back();
+  results.emplace_back();
   try { required.push_back(std::move(read)); }
-  catch (...) { results->slots.pop_back(); throw; }
+  catch (...) { results.pop_back(); throw; }
   return required.size() - 1;
 }
 
@@ -61,14 +46,24 @@ void Round::advise(CacheRead read) {
 void Round::submit() noexcept {
   assert(phase == Phase::BUILDING);
   phase = Phase::SUBMITTED;
-  core->submit(*ledger, required, advisory, std::move(completion));
+  auto submitted = core->submit(*ledger, required, advisory, results);
+  if (submitted.error) {
+    for (auto& slot : results) slot.error = submitted.error;
+  }
+  pending = std::move(submitted.pending);
+}
+
+void Round::finish(size_t slot) noexcept {
+  if (!pending) return;
+  assert(phase == Phase::SUBMITTED && slot == nextSlot);
+  pending->finish(slot, results[slot]);
+  if (++nextSlot == results.size()) pending.reset();
 }
 
 void Round::wait() noexcept {
   assert(phase != Phase::BUILDING);
   if (phase != Phase::SUBMITTED) return;
-  std::unique_lock lock(results->mutex);
-  results->changed.wait(lock, [&] { return results->settled == results->slots.size(); });
+  while (pending) finish(nextSlot);
   phase = Phase::SETTLED;
 }
 
@@ -78,21 +73,21 @@ void Round::checkSettled() const {
 
 bool Round::ok(size_t slot) const {
   checkSettled();
-  return !results->slots.at(slot).error;
+  return !results.at(slot).error;
 }
 
 ReadView Round::view(size_t slot) const {
   if (!ok(slot)) throw std::logic_error("failed round slot has no view");
-  return results->slots.at(slot).view;
+  return results.at(slot).view;
 }
 
 std::exception_ptr Round::error(size_t slot) const {
   if (ok(slot)) throw std::logic_error("successful round slot has no error");
-  return results->slots.at(slot).error;
+  return results.at(slot).error;
 }
 
 void Round::adopt() noexcept {
-  assert(phase == Phase::SETTLED);
+  if (phase != Phase::SETTLED) std::terminate();
   core->adopt(*parent, *ledger);
   phase = Phase::ADOPTED;
 }

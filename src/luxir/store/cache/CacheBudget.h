@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <new>
 #include "luxir/store/ReadAccounts.h"
 
@@ -100,6 +101,27 @@ private:
     if (pressure) pressure(pressureOwner);
     return true;
   }
+};
+
+// Exact charge for an allocation, including shared control blocks and overlapping vector capacities.
+template <class T>
+struct MetaAllocator {
+  using value_type = T;
+  Budget* budget;
+  explicit MetaAllocator(Budget& budget) noexcept : budget(&budget) {}
+  template <class U> MetaAllocator(const MetaAllocator<U>& other) noexcept : budget(other.budget) {}
+  T* allocate(size_t count) {
+    if (count > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
+    size_t bytes = count * sizeof(T);
+    if (!budget->tryReserveMeta(bytes)) throw MetaFull(bytes);
+    try { return std::allocator<T>().allocate(count); }
+    catch (...) { budget->releaseMeta(bytes); throw; }
+  }
+  void deallocate(T* pointer, size_t count) noexcept {
+    std::allocator<T>().deallocate(pointer, count);
+    budget->releaseMeta(count * sizeof(T));
+  }
+  template <class U> bool operator==(const MetaAllocator<U>& other) const noexcept { return budget == other.budget; }
 };
 
 } // namespace luxir::cache

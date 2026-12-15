@@ -20,8 +20,52 @@
 namespace luxir::cache {
 
 struct Engine::Plan {
-  Fetch* tail = nullptr;        // The fetch this plan created last. Not yet issued, so it can still grow.
-  std::vector<Fetch*> created;  // In the order they are issued.
+  Fetch* head = nullptr;  // Private queue of claimed work, spliced into the file queue under loadMu.
+  Fetch* tail = nullptr;  // Can still grow until the plan is queued.
+};
+
+struct LoadSubmission final : CacheSubmission {
+  LedgerImpl& ledger;  // Borrowed from the owner through finish or discard.
+  uint64_t metaBytes;  // Storage for this object and its demand array.
+  size_t pending = 0;  // Slots with dependencies that have yet to finish.
+  std::vector<Demand> demands;  // Fixed at construction. Live demand storage never moves.
+
+  LoadSubmission(LedgerImpl& ledger, uint64_t metaBytes, size_t slots)
+      : ledger(ledger), metaBytes(metaBytes), demands(slots) {}
+
+  void finish(size_t slot, CacheResult& result) noexcept override {
+    Demand& demand = demands[slot];
+    if (demand.dependencies().empty()) return;
+    // Keep a planning error first, then the first failing dependency in extent order.
+    for (const auto& dependency : demand.dependencies()) {
+      auto error = dependency->wait();
+      if (!demand.error) demand.error = std::move(error);
+    }
+    ledger.engine->settle(ledger, demand, result);
+    demand.clearDependencies();
+    demand.handle.reset();
+    --pending;
+  }
+
+  void dropPending() noexcept override {
+    if (pending && !ledger.unrecorded) {
+      SpinGuard lock(ledger.pin.group->mu);
+      for (auto& demand : demands) if (demand.node) ledger.engine->dropPending(ledger, demand);
+    }
+    pending = 0;
+  }
+
+  void discard() noexcept override {
+    dropPending();
+    LedgerImpl& owner = ledger;
+    Engine& engine = *owner.engine;
+    uint64_t bytes = metaBytes;
+    delete this;
+    engine.budget.releaseMeta(bytes);
+#ifndef NDEBUG
+    owner.liveSubmissions.fetch_sub(1, std::memory_order_relaxed);
+#endif
+  }
 };
 
 namespace {
@@ -40,46 +84,18 @@ Failure classify(const std::exception_ptr& error) noexcept {
   }
 }
 
-// What one fetch reserves of the engine's bookkeeping: itself, its place in the file's map, room for
-// two waiters and its place in the plan that creates it.
-constexpr uint64_t kFetchBytes = sizeof(Fetch) + 64 + 2 * sizeof(Demand*) + 3 * sizeof(Fetch*);
-
-// The slot settles only after this fetch completes. Throws MetaFull when the list cannot grow.
-void attach(Budget& budget, Fetch& fetch, Demand& demand) {
-  if (!fetch.waiters.empty() && fetch.waiters.back() == &demand) return;
-  if (fetch.waiters.size() == fetch.waiters.capacity()) {
-    // The whole new list is reserved: the old one exists until its entries are copied.
-    uint64_t old = (uint64_t)fetch.waiters.capacity() * sizeof(Demand*);
-    size_t grown = std::max<size_t>(2, fetch.waiters.capacity() * 2);
-    uint64_t bytes = (uint64_t)grown * sizeof(Demand*);
-    if (!budget.tryReserveMeta(bytes)) throw MetaFull(bytes);
-    try {
-      fetch.waiters.reserve(grown);
-    } catch (...) {
-      budget.releaseMeta(bytes);
-      throw;
-    }
-    budget.releaseMeta(old);
-    fetch.metaBytes += bytes - old;
-  }
-  fetch.waiters.push_back(&demand);
-  demand.outstanding.fetch_add(1);
-}
+// Allowance for the fetch and its active map entry. The outcome allocation is charged separately
+// at its exact size. Include its estimated size when sizing a reclaim pass.
+constexpr uint64_t kFetchBytes = sizeof(Fetch) + 64;
+constexpr uint64_t kOutcomeEstimate = sizeof(FetchOutcome) + 4 * sizeof(void*);
 
 uint64_t fetchBytes(const FileImpl& file, const Fetch& fetch) noexcept {
   uint64_t offset = (uint64_t)fetch.first << file.pin.shift;
   return std::min((uint64_t)fetch.count << file.pin.shift, file.pin.size - offset);
 }
 
-// Per thread, and for every engine at once, since one engine's source may complete another engine's
-// read on this stack: the file whose queue this thread is issuing from, how deep it is in pump()
-// calls, and the slots that settled meanwhile. A slot that settles inside a pump is not completed
-// there: its callback runs after the outermost pump has returned, with nothing of any core on the
-// stack below it, and through the engine the slot belongs to.
+// The inline completion for this file lets its outer issuer continue the loop.
 thread_local FileImpl* pumpingFile = nullptr;
-thread_local uint32_t pumpDepth = 0;
-thread_local Demand* deferredHead = nullptr;
-thread_local Demand* deferredTail = nullptr;
 
 } // namespace
 
@@ -100,24 +116,6 @@ void Engine::wakeFreeing() noexcept {
   }
 }
 
-void Engine::failDemand(Demand& demand, std::exception_ptr error) noexcept {
-  SpinGuard lock(demand.errorMu);
-  if (!demand.error) demand.error = std::move(error);
-}
-
-void Engine::demandDone(Demand& demand, std::exception_ptr error) noexcept {
-  if (error) failDemand(demand, std::move(error));
-  if (demand.outstanding.fetch_sub(1) != 1) return;
-  if (!pumpDepth) {
-    settle(demand);
-    return;
-  }
-  demand.deferred = nullptr;
-  if (deferredTail) deferredTail->deferred = &demand;
-  else deferredHead = &demand;
-  deferredTail = &demand;
-}
-
 template <class Lock>
 bool Engine::reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept {
   if (!opts.evict || demand.attempted) return false;
@@ -130,14 +128,9 @@ bool Engine::reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept
   return true;
 }
 
-// Everything the slot waited for has completed. Exactly once per slot.
-void Engine::settle(Demand& demand) noexcept {
-  Submission* owner = demand.owner;
-  LedgerImpl& ledger = *owner->ledger;
-  // To the end of this call: the callback may let go of the ledger and of every other handle, and
-  // what follows it still uses the engine.
-  std::shared_ptr<FileState> keep = std::move(demand.handle);
-  std::exception_ptr error = demand.error;
+// All dependencies are ready. Only the owner may settle its pending record.
+void Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result) noexcept {
+  std::exception_ptr error = std::move(demand.error);
   if (demand.node) {
     FileImpl& file = *demand.file;
     std::unique_lock lock(ledger.pin.group->mu);
@@ -179,14 +172,8 @@ void Engine::settle(Demand& demand) noexcept {
       !demand.file->pin.rangeResident(demand.first, demand.last)) {
     error = std::make_exception_ptr(std::logic_error("cache: loaded headroom coverage is not resident"));
   }
-  ReadView view;
-  if (!error) view = ReadView(demand.file->pin.base + demand.offset, (size_t)demand.length);
-  withReadFrame(ReadFrame::independent(), [&] { owner->done(demand.slot, view, error); });
-  if (owner->live.fetch_sub(1) == 1) {
-    uint64_t bytes = owner->metaBytes;
-    delete owner;
-    budget.releaseMeta(bytes);
-  }
+  if (error) result.error = std::move(error);
+  else if (demand.length) result.view = ReadView(demand.file->pin.base + demand.offset, (size_t)demand.length);
 }
 
 // Walks one ask's chunks under the file's loadMu and makes every missing one somebody's to load.
@@ -194,17 +181,35 @@ void Engine::settle(Demand& demand) noexcept {
 // Throws to fail a required ask; whatever was claimed before still loads.
 void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
                      Demand* demand, const std::shared_ptr<FileState>& handle) {
-  auto attachDemand = [&](Fetch& fetch) {
+  const uint64_t fetchMetaBytes = kFetchBytes + file.queuedBytes;
+  const uint64_t estimatedFetchBytes = fetchMetaBytes + kOutcomeEstimate;
+  auto retry = [&](uint64_t needed, uint64_t target) {
+    if (reclaimDemand(*demand, target, lock)) return;
+    throwFull(needed, demand->observedPinned, demand->attempted, demand->drainBlocked);
+  };
+  auto retryRun = [&](uint64_t needed, uint32_t c, uint32_t end, bool extend) {
+    // Include the full remaining span: the pass can select protected pages or discard stale ones.
+    uint64_t target = file.pin.chargeFor(c, last + 1);
+    uint64_t remaining = (uint64_t)last + 1 - end;
+    uint64_t fetches = (!extend) + (remaining + file.readChunks - 1) / file.readChunks;
+    uint64_t fetchCharges;
+    if (__builtin_mul_overflow(fetches, estimatedFetchBytes, &fetchCharges) ||
+        __builtin_add_overflow(target, fetchCharges, &target)) target = UINT64_MAX;
+    retry(needed, target);
+  };
+  auto needsDependency = [&](const Fetch* fetch) {
+    return demand && (!fetch || demand->dependencies().empty() || demand->dependencies().back() != fetch->outcome);
+  };
+  auto prepareDependency = [&] {
     try {
-      attach(budget, fetch, *demand);
+      demand->reserveDependency(budget);
       return true;
     } catch (const MetaFull& full) {
-      // A retry must find the fetch again. Even an external fetch can complete while unlocked.
-      if (reclaimDemand(*demand, full.bytes, lock)) return false;
-      throwFull(full.bytes, demand->observedPinned, demand->attempted, demand->drainBlocked);
+      // An existing fill can complete while unlocked. Start again at the same chunk.
+      retry(full.bytes, full.bytes);
+      return false;
     }
   };
-  const uint64_t fetchMetaBytes = kFetchBytes + file.queuedBytes;
   uint64_t* states = file.pin.states;
   for (uint64_t at = first; at <= last;) {
     uint32_t c = (uint32_t)at;
@@ -234,8 +239,9 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     }
     if (seen == LOADING) {
       Fetch* fetch = file.fetchAt(c);
-      if (demand) {
-        if (!attachDemand(*fetch)) continue;
+      if (needsDependency(fetch)) {
+        if (!prepareDependency()) continue;
+        demand->addDependency(fetch->outcome);
         if (fetch != plan.tail) counters.joins.fetch_add(1, std::memory_order_relaxed);
       }
       at = (uint64_t)fetch->first + fetch->count;
@@ -258,22 +264,22 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     if (end == c) continue;  // The coordinator took it between the two looks.
 
     // Grow the plan's last fetch when the run touches it, or lies a small gap of absent chunks past it.
-    Fetch* fetch = plan.tail;
     uint32_t runFirst = c;
     bool extend = false;
-    if (fetch) {
-      uint32_t tailEnd = fetch->first + fetch->count;
-      uint32_t merged = end - fetch->first;
+    if (const Fetch* tail = plan.tail) {
+      uint32_t tailEnd = tail->first + tail->count;
+      uint32_t merged = end - tail->first;
       if (tailEnd <= c && merged <= file.readChunks) {
         if (tailEnd == c) {
           extend = true;
-        } else if ((double)merged <= opts.mergeAmplification * (double)(fetch->asked + (end - c))) {
+        } else if ((double)merged <= opts.mergeAmplification * (double)(tail->asked + (end - c))) {
           extend = true;
           for (uint32_t gap = tailEnd; gap < c && extend; ++gap) extend = stateAt(states, gap) == ABSENT;
           if (extend) runFirst = tailEnd;
         }
       }
     }
+    if (needsDependency(extend ? plan.tail : nullptr) && !prepareDependency()) continue;
     uint64_t gapBytes = runFirst != c ? file.pin.chargeFor(runFirst, c) : 0;
     auto reserveRun = [&]() noexcept {
       if (!reserve(file, need + gapBytes)) return false;
@@ -288,6 +294,8 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
       runFirst = c;
       extend = false;
       gapBytes = 0;
+      // The fresh run can need a dependency even if the extension did not.
+      if (demand && !prepareDependency()) continue;
       reserved = reserveRun();
     }
     if (!reserved) {
@@ -295,24 +303,25 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         counters.advisoryDropped.fetch_add(1, std::memory_order_relaxed);
         return;
       }
-      uint64_t needed = need + (extend ? 0 : fetchMetaBytes);
-      // Include the full remaining span: the pass can select protected pages or discard stale ones.
-      uint64_t target = file.pin.chargeFor(c, last + 1);
-      uint64_t remaining = (uint64_t)last + 1 - end;
-      uint64_t fetches = (!extend) + (remaining + file.readChunks - 1) / file.readChunks;
-      uint64_t fetchCharges;
-      if (__builtin_mul_overflow(fetches, fetchMetaBytes, &fetchCharges) ||
-          __builtin_add_overflow(target, fetchCharges, &target)) target = UINT64_MAX;
-      if (reclaimDemand(*demand, target, lock)) continue;
-      throwFull(needed, demand->observedPinned, demand->attempted, demand->drainBlocked);
+      retryRun(need + (extend ? 0 : estimatedFetchBytes), c, end, extend);
+      continue;
     }
+    Fetch* fetch = extend ? plan.tail : nullptr;
     if (!extend) {
       try {
-        plan.created.reserve(plan.created.size() + 1);
-        std::unique_ptr<Fetch> fresh(new Fetch(*this, handle, c));
-        fresh->waiters.reserve(2);
+        auto fresh = std::make_unique<Fetch>(*this, handle, c);
+        fresh->outcome = std::allocate_shared<FetchOutcome>(MetaAllocator<FetchOutcome>(budget));
         file.active.emplace(c, fresh.get());
         fetch = fresh.release();
+      } catch (const MetaFull& full) {
+        unreserve(file, need);
+        budget.releaseMeta(fetchMetaBytes);
+        if (!demand) {
+          counters.advisoryDropped.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        retryRun(need + fetchMetaBytes + full.bytes, c, end, false);
+        continue;
       } catch (...) {
         unreserve(file, need);
         budget.releaseMeta(fetchMetaBytes);
@@ -349,7 +358,8 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
       continue;
     }
     if (!extend) {
-      plan.created.push_back(fetch);
+      if (plan.tail) plan.tail->next = fetch;
+      else plan.head = fetch;
       plan.tail = fetch;
     }
     uint64_t claimedBytes = file.pin.chargeFor(runFirst, claimed);
@@ -357,13 +367,14 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     fetch->asked += claimed > c ? claimed - c : 0;
     loadingBytes.fetch_add(claimedBytes);
     if (gapBytes) counters.gapBytes.fetch_add(gapBytes, std::memory_order_relaxed);
-    if (demand && claimed > c && !attachDemand(*fetch)) continue;
+    if (claimed > c && needsDependency(fetch)) demand->addDependency(fetch->outcome);
     at = std::max<uint64_t>(claimed, at);
   }
 }
 
-void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
-                    CacheDone done) noexcept {
+SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> required,
+    std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept {
+  assert(required.size() == results.size() && (required.empty() || ledger));
   struct Ask {
     FileImpl* file;
     uint32_t first;
@@ -379,49 +390,43 @@ void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required
     uint64_t bytes = 0;
     ~AskHold() { budget.releaseMeta(bytes); }
   } askHold{budget};
-  Submission* owner = nullptr;
+  SubmitResult submitted;
+  LoadSubmission* owner = nullptr;
   std::vector<Ask> asks;
   uint64_t askBytes = (uint64_t)(required.size() + advisory.size()) * sizeof(Ask);
-  uint64_t slotBytes = required.empty() ? 0 : sizeof(Submission) + (uint64_t)required.size() * sizeof(Demand);
+  uint64_t slotBytes = required.empty() ? 0 : sizeof(LoadSubmission) + (uint64_t)required.size() * sizeof(Demand);
   bool reserved = false;
   try {
     if (required.empty()) {
       if (!budget.tryReserveMeta(askBytes)) {
         counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
-        return;
+        return {};
       }
     } else reserveMeta(askBytes + slotBytes);
     reserved = true;
     askHold.bytes = askBytes;
     asks.reserve(required.size() + advisory.size());
     if (!required.empty()) {
-      std::unique_ptr<Submission> fresh(new Submission());
-      fresh->demands.reset(new Demand[required.size()]);
+      auto fresh = std::make_unique<LoadSubmission>(*ledger, slotBytes, required.size());
       owner = fresh.release();
+#ifndef NDEBUG
+      ledger->liveSubmissions.fetch_add(1, std::memory_order_relaxed);
+#endif
+      submitted.pending.reset(owner);
     }
   } catch (...) {
-    if (reserved) budget.releaseMeta(slotBytes);  // The slots, if they were made at all, are gone again.
-    if (required.empty()) counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
-    std::exception_ptr error = std::current_exception();
-    ReadFrameBinding binding(ReadFrame::independent());
-    for (size_t i = 0; i < required.size(); ++i) done(i, ReadView(), error);
-    return;
-  }
-  if (owner) {
-    assert(ownerLedger);
-    owner->ledger = ownerLedger;
-    owner->done = std::move(done);
-    owner->metaBytes = slotBytes;
-    owner->live.store((uint32_t)required.size() + 1);
+    if (reserved) budget.releaseMeta(slotBytes);
+    if (required.empty()) {
+      counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
+      return {};
+    }
+    return {{}, std::current_exception()};
   }
 
   // Recorded slots publish protection before reading state; headroom slots use their inherited ticket.
   // A slot with nothing to load settles here.
   for (size_t i = 0; i < required.size(); ++i) {
-    LedgerImpl& ledger = *ownerLedger;
     Demand& demand = owner->demands[i];
-    demand.owner = owner;
-    demand.slot = (uint32_t)i;
     const CacheRead& read = required[i];
     bool planned = false;
     try {
@@ -437,18 +442,18 @@ void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required
         ChunkRange range = chunksOf(file->pin, demand.offset, protectedBytes);
         demand.first = range.first;
         demand.last = range.last;
-        if ((ledger.unrecorded && !file->pin.rangeResident(range.first, range.last)) ||
-            (!ledger.unrecorded && !ledger.pin.holds(range.key, range.last))) {
+        if ((ledger->unrecorded && !file->pin.rangeResident(range.first, range.last)) ||
+            (!ledger->unrecorded && !ledger->pin.holds(range.key, range.last))) {
           demand.handle = read.file;
-          if (!ledger.unrecorded) appendPending(ledger, demand);
+          if (!ledger->unrecorded) appendPending(*ledger, demand);
           asks.push_back(Ask{file, demand.first, demand.last, (uint32_t)i, false});
           planned = true;
         }
       }
     } catch (...) {
-      failDemand(demand, std::current_exception());
+      demand.error = std::current_exception();
     }
-    if (!planned) demandDone(demand, nullptr);
+    if (!planned) settle(*ledger, demand, results[i]);
   }
   for (size_t i = 0; i < advisory.size(); ++i) {
     const CacheRead& read = advisory[i];
@@ -478,26 +483,27 @@ void Engine::submit(LedgerImpl* ownerLedger, std::span<const CacheRead> required
         try {
           planAsk(file, lock, plan, ask.first, ask.last, demand, handle);
         } catch (...) {
-          if (demand) failDemand(*demand, std::current_exception());
+          if (demand) demand->error = std::current_exception();
         }
       }
-      for (Fetch* fetch : plan.created) {
-        if (file.queueTail) file.queueTail->next = fetch;
-        else file.queueHead = fetch;
-        file.queueTail = fetch;
+      if (plan.head) {
+        if (file.queueTail) file.queueTail->next = plan.head;
+        else file.queueHead = plan.head;
+        file.queueTail = plan.tail;
       }
     }
     pump(file);
     for (size_t k = begin; k < end; ++k) {
-      if (!asks[k].advisory) demandDone(owner->demands[asks[k].index], nullptr);  // Planning is over.
+      const Ask& ask = asks[k];
+      if (ask.advisory) continue;
+      Demand& demand = owner->demands[ask.index];
+      if (demand.dependencies().empty()) settle(*ledger, demand, results[ask.index]);
+      else ++owner->pending;
     }
     begin = end;
   }
-  if (owner && owner->live.fetch_sub(1) == 1) {
-    uint64_t bytes = owner->metaBytes;
-    delete owner;
-    budget.releaseMeta(bytes);
-  }
+  if (owner && !owner->pending) submitted.pending.reset();
+  return submitted;
 }
 
 // Issues queued fetches up to the source's concurrency. The caller keeps the file alive.
@@ -506,7 +512,6 @@ void Engine::pump(FileImpl& file) noexcept {
   ReadFrameBinding binding(ReadFrame::independent());
   FileImpl* outer = pumpingFile;
   pumpingFile = &file;
-  ++pumpDepth;
   {
     std::unique_lock<std::mutex> lock(file.loadMu);
     while (file.queueHead) {
@@ -519,7 +524,6 @@ void Engine::pump(FileImpl& file) noexcept {
           Fetch* queued = cancelled;
           cancelled = queued->next;
           failFetch(file, queued, false, error);
-          deleteFetch(queued);
         }
         break;
       }
@@ -544,15 +548,6 @@ void Engine::pump(FileImpl& file) noexcept {
     }
   }
   pumpingFile = outer;
-  if (--pumpDepth) return;
-  // Completions wait until nothing of any file's issuing is on the stack: a callback may then submit
-  // another read of the same file like any other caller. A slot in this queue may be another
-  // engine's: it settles through its own, which its handle keeps alive until it has.
-  while (Demand* demand = deferredHead) {
-    deferredHead = demand->deferred;
-    if (!deferredHead) deferredTail = nullptr;
-    demand->owner->ledger->engine->settle(*demand);
-  }
 }
 
 void Engine::deleteFetch(Fetch* fetch) noexcept {
@@ -574,7 +569,6 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
   uint32_t first = fetch->first;
   uint32_t count = fetch->count;
   uint64_t bytes = file.pin.chargeFor(first, first + count);
-  std::vector<Demand*> waiters;
   if (!error) {
     bool more;
     {
@@ -592,7 +586,6 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
         publish(file, first, first + count);
         hook(HookPoint::FILL_PUBLISHED);
         file.active.erase(first);
-        waiters.swap(fetch->waiters);
       }
     }
     if (more) {
@@ -602,10 +595,10 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
     loadingBytes.fetch_sub(bytes);
     counters.fetches.fetch_add(1, std::memory_order_relaxed);
     counters.fetchBytes.fetch_add(bytes, std::memory_order_relaxed);
-    for (Demand* demand : waiters) demandDone(*demand, nullptr);
-    std::vector<Demand*>().swap(waiters);  // The fetch's list, which its reservation still stands for.
-    pump(file);
+    auto outcome = std::move(fetch->outcome);
     deleteFetch(fetch);
+    outcome->publish();
+    pump(file);
     return;
   }
 
@@ -639,7 +632,6 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
   counters.fetchFailures.fetch_add(1, std::memory_order_relaxed);
   failFetch(file, fetch, true, error);
   pump(file);
-  deleteFetch(fetch);
 }
 
 // Partial data is never resident. A fetch that fails gives its chunks back: their memory is
@@ -649,7 +641,6 @@ void Engine::failFetch(FileImpl& file, Fetch* failed, bool inFlight, const std::
   uint32_t chunks = failed->count;
   uint64_t charge = file.pin.chargeFor(from, from + chunks);
   bool gone = !failed->wrote || discard(file, from, chunks);
-  std::vector<Demand*> waiting;
   {
     std::lock_guard<std::mutex> lock(file.loadMu);
     for (uint32_t x = 0; x < chunks; ++x) moveOwnedState(file.pin.states, from + x, LOADING, gone ? ABSENT : STALE);
@@ -665,7 +656,6 @@ void Engine::failFetch(FileImpl& file, Fetch* failed, bool inFlight, const std::
       --file.inflight;
       file.hold = false;
     }
-    waiting.swap(failed->waiters);
   }
   loadingBytes.fetch_sub(charge);
   if (gone) {
@@ -675,7 +665,9 @@ void Engine::failFetch(FileImpl& file, Fetch* failed, bool inFlight, const std::
     counters.staleChunks.fetch_add(chunks, std::memory_order_relaxed);
     file.staleChunks.fetch_add(chunks, std::memory_order_relaxed);
   }
-  for (Demand* demand : waiting) demandDone(*demand, error);
+  auto outcome = std::move(failed->outcome);
+  deleteFetch(failed);
+  outcome->publish(error);
 }
 
 } // namespace luxir::cache

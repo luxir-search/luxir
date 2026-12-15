@@ -859,8 +859,7 @@ std::expected<ReadView, ResidentBorrow::Decline> ResidentBorrow::tryBind(
   if (ledger.holds(file, first, last)) return view;
   if (!entitled || !file.fitsResidentSlot(first, last)) return std::unexpected(Decline::NEEDS_CHARGE);
   SpinGuard lock(ledger.group->mu);
-  Node* available = ledger.host->head;
-  while (available && !hasRecordRoom(available)) available = available->next;
+  Node* available = ledger.host->room;  // Only nodes with a free record are on this list.
   if (!available) return std::unexpected(Decline::MISS);
   uint32_t at = appendRecord(available, file.id, first, last);
   if (!file.residentOrRescue(first, last)) {
@@ -1108,7 +1107,7 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
   ledger->pin.group = group;
   if (node) {  // Ready for the first record. Its lock pointer is set before it can hold one.
     node->lock.store(&group->mu);
-    ledger->pin.head = node;
+    linkNode(ledger->pin, node);
     node = nullptr;
   }
   if (fresh) putBack();  // The account already had its group.
@@ -1136,8 +1135,7 @@ void Engine::prepareLedger(LedgerImpl& ledger) {
   uint32_t parentBits = 0;
   {
     SpinGuard lock(group.mu);
-    Node* head = host.head;
-    needNode = !head || (head->used == kNodeRecs && head->freeHead == kNoRec);
+    needNode = !host.room;
     if (!ledger.pin.index.roomFor(1)) {
       ownBits = ledger.pin.index.bitsToGrow();
       if (!ownBits) ledger.pin.index.useFirst();
@@ -1153,12 +1151,8 @@ void Engine::prepareLedger(LedgerImpl& ledger) {
     bool linked;
     {
       SpinGuard lock(group.mu);
-      Node* head = host.head;
-      linked = !head || (head->used == kNodeRecs && head->freeHead == kNoRec);
-      if (linked) {
-        fresh->next = head;
-        host.head = fresh;
-      }
+      linked = !host.room;
+      if (linked) linkNode(host, fresh);
     }
     if (!linked) {  // Another thread of the ledger made room first.
       fresh->lock.store(nullptr);
@@ -1196,8 +1190,8 @@ void Engine::appendPending(LedgerImpl& ledger, Demand& demand) {
   for (;;) {
     {
       SpinGuard lock(group.mu);
-      Node* head = ledger.pin.host->head;
-      if (hasRecordRoom(head) && ledger.pin.index.promise()) {
+      Node* head = ledger.pin.host->room;
+      if (head && ledger.pin.index.promise()) {
         if (!ledger.pin.parentIndex || ledger.pin.parentIndex->promise()) {
           demand.node = head;
           demand.rec = appendRecord(head, demand.file->pin.id, demand.first, demand.last);
@@ -1312,40 +1306,34 @@ void Engine::adopt(LedgerImpl& parent, LedgerImpl& round) noexcept {
   into->mu.lock();
   if (from != into) from->mu.lock();
   if (round.pin.parentIndex) {
-    // A child: its records are already in the parent's nodes. They only change hands, entry by entry,
-    // into the room the child was promised when it pinned.
+    // The promises cover records the child wrote into the parent's nodes.
     parent.pin.index.unpromise(round.pin.promises);
     round.pin.promises = 0;
     round.pin.index.each([&](CoverIndex::Slot& entry) {
-      absorbLocked(parent, *into, nodes.at(entry.ref >> kNodeSlotBits), entry.ref & ((1u << kNodeSlotBits) - 1));
+      auto* node = nodes.at(entry.ref >> kNodeSlotBits);
+      if (node->host == &parent.pin) {
+        absorbLocked(parent, *into, node, entry.ref & ((1u << kNodeSlotBits) - 1));
+      }
     });
-  } else {
-    if (!parent.pin.index.roomFor(0)) parent.pin.index.useFirst();
-    Node* node = round.pin.head;
-    round.pin.head = nullptr;
-    while (node) {
-      Node* next = node->next;
-      for (uint32_t i = 0; i < node->used; ++i) {
-        if (node->recs[i].file != kNoFile) absorbLocked(parent, *into, node, i);
-      }
-      if (!node->live) {
-        node->used = 0;
-        node->freeHead = kNoRec;
-        node->lock.store(nullptr);
-        node->next = idle;
-        idle = node;
-      } else {
-        // The node stays in the table and keeps its records; only its owner, and so its lock, changes.
-        if (from != into) node->lock.store(&into->mu);
-        if (parent.pin.head) {
-          node->next = parent.pin.head->next;
-          parent.pin.head->next = node;
-        } else {
-          node->next = nullptr;
-          parent.pin.head = node;
-        }
-      }
-      node = next;
+  }
+  // A child can own nodes through earlier adoptions. Transfer their records here, including any
+  // that did not fit in the donor's index.
+  if ((round.pin.room || round.pin.full) && !parent.pin.index.roomFor(0)) parent.pin.index.useFirst();
+  while (Node* node = round.pin.room ? round.pin.room : round.pin.full) {
+    for (uint32_t i = 0; i < node->used; ++i) {
+      if (node->recs[i].file != kNoFile) absorbLocked(parent, *into, node, i);
+    }
+    unlinkNode(node);
+    if (!node->live) {
+      node->used = 0;
+      node->freeHead = kNoRec;
+      node->lock.store(nullptr);
+      node->next = idle;
+      idle = node;
+    } else {
+      // The node keeps its record IDs when ownership and the group's lock change.
+      if (from != into) node->lock.store(&into->mu);
+      linkNode(parent.pin, node);
     }
   }
   if (from == into) --into->ledgers;
@@ -1381,11 +1369,9 @@ void Engine::release(LedgerImpl& ledger) noexcept {
   bool watching = closedFiles.load() != 0;
   bool namesClosed = false;
   bool recycle = false;  // The group has no ledger left.
-  Node* chain;
+  Node* chain = nullptr;
   {
     SpinGuard lock(group->mu);
-    chain = ledger.pin.head;
-    ledger.pin.head = nullptr;
     if (ledger.pin.parentIndex) {
       // A child that was not adopted: its records come out of the parent's nodes, one per entry of
       // its index, and the room it was promised in the parent's index is free again.
@@ -1405,7 +1391,7 @@ void Engine::release(LedgerImpl& ledger) noexcept {
       });
     }
     bool alone = account && group->ledgers == 1;  // Nothing else of the account retains anything.
-    for (Node* node = chain; node; node = node->next) {
+    while (Node* node = ledger.pin.room ? ledger.pin.room : ledger.pin.full) {
       if ((account && !alone) || watching) {
         for (uint32_t i = 0; i < node->used; ++i) {
           const Rec& record = node->recs[i];
@@ -1418,10 +1404,13 @@ void Engine::release(LedgerImpl& ledger) noexcept {
           if (watching && file->closing.load(std::memory_order_relaxed)) namesClosed = true;
         }
       }
+      unlinkNode(node);
       node->used = 0;
       node->live = 0;
       node->freeHead = kNoRec;
       node->lock.store(nullptr, std::memory_order_release);
+      node->next = chain;
+      chain = node;
     }
     if (alone) {
       freed = group->charged;
@@ -1463,16 +1452,19 @@ size_t Engine::ledgerNodes(const LedgerImpl& ledger) {
   if (!ledger.pin.group) return 0;
   SpinGuard lock(ledger.pin.group->mu);
   size_t count = 0;
-  for (Node* node = ledger.pin.head; node; node = node->next) ++count;
+  for (auto* head : {ledger.pin.room, ledger.pin.full}) {
+    for (Node* node = head; node; node = node->next) ++count;
+  }
   return count;
 }
 
 size_t Engine::ledgerRecords(const LedgerImpl& ledger) {
   if (!ledger.pin.group) return 0;
   SpinGuard lock(ledger.pin.group->mu);
-  if (ledger.pin.parentIndex) return ledger.pin.index.entries();  // A child's records sit in its parent's nodes.
-  size_t count = 0;
-  for (Node* node = ledger.pin.head; node; node = node->next) count += node->live;
+  size_t count = ledger.pin.promises;  // The child's records in its parent's nodes.
+  for (auto* head : {ledger.pin.room, ledger.pin.full}) {
+    for (Node* node = head; node; node = node->next) count += node->live;
+  }
   return count;
 }
 
@@ -1537,6 +1529,12 @@ PinLedger* pinLedger(Ledger& ledger) noexcept {
   LedgerImpl* impl = dynamic_cast<LedgerImpl*>(&ledger);
   return impl && !impl->unrecorded ? &impl->pin : nullptr;
 }
+
+#ifndef NDEBUG
+uint64_t ledgerLiveSubmissions(Ledger& ledger) noexcept {
+  return static_cast<LedgerImpl&>(ledger).liveSubmissions.load(std::memory_order_relaxed);
+}
+#endif
 
 namespace {
 // The recording allocation stays at the pre-headroom size and contains no ticket state.
@@ -1624,9 +1622,9 @@ std::optional<ReadView> RangeCache::tryPin(Ledger& ledger, FileState& file, Read
   return engine->tryPin(static_cast<LedgerImpl&>(ledger), static_cast<FileImpl&>(file), extent);
 }
 
-void RangeCache::submit(Ledger& round, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
-                        CacheDone done) noexcept {
-  engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, std::move(done));
+SubmitResult RangeCache::submit(Ledger& round, std::span<const CacheRead> required,
+    std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept {
+  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results);
 }
 
 void RangeCache::adopt(Ledger& parent, Ledger& round) noexcept {

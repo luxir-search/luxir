@@ -8,13 +8,13 @@
 
 namespace luxir {
 
-// One owner builds, submits, settles, then adopts or discards; only slot completion is concurrent.
+// One owner builds, submits, settles, then adopts or discards. The cache owns concurrent fills.
 class ReadRound {
   struct Impl;
   std::unique_ptr<Impl> impl;
 public:
   explicit ReadRound(ReadScope& scope);
-  ~ReadRound() noexcept;  // Drains required work; independent advisory work belongs to the cache.
+  ~ReadRound() noexcept;  // Discards unadopted pins. Call wait() to drain required work.
   ReadRound(const ReadRound&) = delete;
   ReadRound& operator=(const ReadRound&) = delete;
   ReadRound(ReadRound&&) = delete;

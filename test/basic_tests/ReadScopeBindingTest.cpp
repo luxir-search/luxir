@@ -3,6 +3,7 @@
 #include <barrier>
 #include <future>
 #include <thread>
+#include "luxir/store/CacheRound.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -303,26 +304,27 @@ TEST(ReadScopeBindingTest, CrossEngineInlineCompletionUsesAnEmptyFrame) {
     expectFrame(nullptr, nullptr);
     ++firstPublications;
   };
-  RangeCache first(firstOptions);
-  auto firstLedger = first.createLedger(ReadRole::OPERATION, {});
-  auto firstFile = first.open(source->identity(), bytes, gated, {});
+  auto first = std::make_shared<RangeCache>(firstOptions);
+  auto firstLedger = first->createLedger(ReadRole::OPERATION, {});
+  auto firstFile = first->open(source->identity(), bytes, gated, {});
   OperationReadScope firstScope, secondScope;
   RequestControl firstControl, secondControl;
-  int firstCallbacks = 0, secondCallbacks = 0;
   auto submitFirst = [&](uint64_t offset) {
     ReadFrameBinding binding({&firstScope.scope, &firstControl});
-    CacheRead read = {firstFile, ReadExtent(bytes, offset, 1), PartKind::DOCS};
-    first.submit(*firstLedger, std::span(&read, 1), {}, [&, offset](size_t, ReadView view, std::exception_ptr error) {
-      expectFrame(nullptr, nullptr);
-      EXPECT_FALSE(error);
-      if (!error) {
-        EXPECT_EQ(image[offset], view[0]);
-      }
-      ++firstCallbacks;
-    });
+    auto round = std::make_unique<Round>(first, firstLedger, ReadRole::OPERATION, nullptr);
+    round->require({firstFile, ReadExtent(bytes, offset, 1), PartKind::DOCS});
+    round->submit();
+    expectFrame(&firstScope.scope, &firstControl);
+    return round;
+  };
+  auto finishFirst = [&](Round& round, char value) {
+    ReadFrameBinding binding({&firstScope.scope, &firstControl});
+    round.wait();
+    ASSERT_TRUE(round.ok(0));
+    EXPECT_EQ(value, round.view(0)[0]);
     expectFrame(&firstScope.scope, &firstControl);
   };
-  submitFirst(0);
+  auto firstRound = submitFirst(0);
   auto pending = gated->pending();
   ASSERT_EQ(1u, pending.size());
   CacheOptions options;
@@ -331,24 +333,21 @@ TEST(ReadScopeBindingTest, CrossEngineInlineCompletionUsesAnEmptyFrame) {
     expectFrame(nullptr, nullptr);
     gated->complete(pending.front());
   };
-  RangeCache second(options);
-  auto secondLedger = second.createLedger(ReadRole::OPERATION, {});
-  CacheRead secondRead = {second.open(source->identity(), bytes, source, {}), ReadExtent(bytes, 0, 1), PartKind::DOCS};
+  auto second = std::make_shared<RangeCache>(options);
+  auto secondLedger = second->createLedger(ReadRole::OPERATION, {});
   {
     ReadFrameBinding binding({&secondScope.scope, &secondControl});
-    second.submit(*secondLedger, std::span(&secondRead, 1), {}, [&](size_t, ReadView view, std::exception_ptr error) {
-      expectFrame(nullptr, nullptr);
-      EXPECT_FALSE(error);
-      if (!error) {
-        EXPECT_EQ('x', view[0]);
-      }
-      ++secondCallbacks;
-    });
-    EXPECT_EQ(1, firstCallbacks);
-    EXPECT_EQ(1, secondCallbacks);
+    Round round(second, secondLedger, ReadRole::OPERATION, {});
+    round.require({second->open(source->identity(), bytes, source, {}), ReadExtent(bytes, 0, 1), PartKind::DOCS});
+    round.submit();
+    EXPECT_EQ(1, firstPublications);
+    round.wait();
+    ASSERT_TRUE(round.ok(0));
+    EXPECT_EQ('x', round.view(0)[0]);
     expectFrame(&secondScope.scope, &secondControl);
   }
-  submitFirst(chunk);
+  finishFirst(*firstRound, 'x');
+  firstRound = submitFirst(chunk);
   pending = gated->pending();
   ASSERT_EQ(1u, pending.size());
   EXPECT_EQ(3, source->entries);
@@ -357,11 +356,9 @@ TEST(ReadScopeBindingTest, CrossEngineInlineCompletionUsesAnEmptyFrame) {
     ReadFrameBinding sentinel({&secondScope.scope, &secondControl});
     gated->complete(pending.front());
     EXPECT_EQ(2, firstPublications);
-    EXPECT_EQ(2, firstCallbacks);
     expectFrame(&secondScope.scope, &secondControl);
   }
-  second.release(*secondLedger);
-  first.release(*firstLedger);
+  finishFirst(*firstRound, 'y');
 }
 
 TEST(ReadScopeBindingTest, RequestEntryOverridesAmbientForExplainSerialAndQueued) {

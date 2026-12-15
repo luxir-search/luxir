@@ -77,9 +77,9 @@ public:
   std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent, PartKind kind) override {
     return inner->tryPin(ledger, file, extent, kind);
   }
-  void submit(cache::Ledger& round, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
-    inner->submit(round, required, advisory, std::move(done));
+  cache::SubmitResult submit(cache::Ledger& round, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results) noexcept override {
+    return inner->submit(round, required, advisory, results);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }

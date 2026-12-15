@@ -10,13 +10,13 @@ namespace luxir::cache {
 
 // One engine's frontier; the public ReadRound will group these across engines.
 class Round {
-  enum class Phase { BUILDING, SUBMITTED, SETTLED, ADOPTED };
-  struct Results;
+  enum class Phase { BUILDING, SUBMITTED, SETTLED, ADOPTED, DISCARDED };
   std::shared_ptr<CacheCore> core;
   std::shared_ptr<Ledger> parent;
   std::shared_ptr<Ledger> ledger;
-  std::shared_ptr<Results> results;
-  CacheDone completion;  // Prepared before issue so submit cannot fail constructing its callback.
+  std::vector<CacheResult> results;
+  SubmissionHandle pending;
+  size_t nextSlot = 0;  // Earlier slots have been finished in declaration order.
   std::vector<CacheRead> required;
   std::vector<CacheRead> advisory;
   Phase phase = Phase::BUILDING;
@@ -32,7 +32,9 @@ public:
   size_t require(CacheRead read);
   void advise(CacheRead read);
   void submit() noexcept;
+  void finish(size_t slot) noexcept;
   void wait() noexcept;
+  void discard() noexcept;
   bool ok(size_t slot) const;
   ReadView view(size_t slot) const;
   std::exception_ptr error(size_t slot) const;

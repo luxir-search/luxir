@@ -16,6 +16,7 @@
 #include "luxir/store/RAMReadSource.h"
 #include "test/ReadSources.h"
 #include "test/ReferenceCacheCore.h"
+#include "luxir/store/cache/PinPath.h"
 #include "luxir/store/cache/RangeCache.h"
 
 namespace luxir::test {
@@ -218,7 +219,7 @@ template<class Predicate> void await(Predicate&& predicate) {
   }
 }
 
-// Declare after a pending round/future so failures drain gates before a waiting destructor runs.
+// Declare after a waiting future so failures release the gate before joining it.
 struct DrainGate {
   std::shared_ptr<GatedReadSource> source;
   ~DrainGate() {
@@ -248,14 +249,20 @@ public:
 class LimitedSource final : public ReadSource {
   std::shared_ptr<ReadSource> inner;
   uint64_t maximum;
+  uint32_t concurrency;  // Upper bound on issued ops for gated tests.
+  mutable std::atomic<unsigned> shapeCalls = 0;
   std::exception_ptr tooLarge = std::make_exception_ptr(std::length_error("source op exceeds maximum"));
 public:
-  LimitedSource(std::shared_ptr<ReadSource> inner, uint64_t maximum) : inner(std::move(inner)), maximum(maximum) {}
+  LimitedSource(std::shared_ptr<ReadSource> inner, uint64_t maximum, uint32_t concurrency = UINT32_MAX)
+      : inner(std::move(inner)), maximum(maximum), concurrency(concurrency) {}
   uint64_t size() const override { return inner->size(); }
   const ReadIdentity& identity() const override { return inner->identity(); }
+  unsigned shapeQueries() const { return shapeCalls.load(std::memory_order_relaxed); }
   Shape shape() const override {
+    shapeCalls.fetch_add(1, std::memory_order_relaxed);
     auto shape = inner->shape();
     shape.maxBytes = shape.maxBytes ? std::min(shape.maxBytes, maximum) : maximum;
+    shape.concurrency = std::min(shape.concurrency, concurrency);
     return shape;
   }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
@@ -374,11 +381,7 @@ TEST_P(CacheCoreConformance, ReclaimWhileTheSecondChunkIsFilling) {
   await([&] { return !gate->pending().empty(); });
   previous.close();
   if (auto* engine = dynamic_cast<RangeCache*>(h.core.get())) engine->reclaim(UINT64_MAX, true);
-  else if (discardReferenceUnpinned(*h.core)) {
-    // Settle the pending half on failure so the round destructor can drain.
-    gate->complete(gate->pending().front(), readSourceError(gate->identity(), ECANCELED));
-    FAIL() << "evicted part of an outstanding required extent";
-  }
+  else EXPECT_EQ(0u, discardReferenceUnpinned(*h.core));
   gate->complete(gate->pending().front());
   both.wait();
   ASSERT_TRUE(both.ok(0));
@@ -429,23 +432,212 @@ TEST_P(CacheCoreConformance, RoundLifecycleAndIndependentOutcomes) {
   scope.close(); scope.account->checkDrained();
 }
 
-TEST_P(CacheCoreConformance, RoundDestructionDrainsRequiredAndDropsUnadoptedPins) {
+TEST_P(CacheCoreConformance, ColdSlotsCommitInDeclarationOrder) {
+  Harness h(GetParam());
+  std::array gates{std::make_shared<GatedReadSource>(h.ram(CHUNK)),
+                   std::make_shared<GatedReadSource>(h.ram(CHUNK)),
+                   std::make_shared<GatedReadSource>(h.ram(CHUNK))};
+  Scope scope(h);
+  scope.account->limit(2 * CHUNK);
+  auto round = scope.round();
+  for (size_t i = 0; i < gates.size(); ++i) round.require(range(h.open(gates[i]), CHUNK, i, 1));
+  round.submit();
+  std::array drains{DrainGate{gates[0]}, DrainGate{gates[1]}, DrainGate{gates[2]}};
+  for (auto it = gates.rbegin(); it != gates.rend(); ++it) {
+    await([&] { return (*it)->pending().size() == 1; });
+    (*it)->complete((*it)->pending()[0]);
+  }
+  EXPECT_EQ(0u, scope.account->bytes());
+  round.wait();
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(round.ok(i));
+    checkBytes(round.view(i), i);
+  }
+  EXPECT_EQ(!scope.recorded, round.ok(2));
+  EXPECT_EQ(scope.expected(2 * CHUNK), scope.account->bytes());
+}
+
+static void discardAndCheck(Harness& h, Scope& scope, std::span<const CacheRead> reads) {
+  auto child = h.core->createLedger(scope.role, scope.account, scope.ledger);
+  std::vector<CacheResult> results(reads.size());
+  auto submitted = h.core->submit(*child, reads, {}, results);
+  ASSERT_FALSE(submitted.error);
+  ASSERT_TRUE(submitted.pending);
+  auto* core = dynamic_cast<RangeCache*>(h.core.get());
+  if (core) {
+#ifndef NDEBUG
+    EXPECT_EQ(1u, ledgerLiveSubmissions(*child));
+#endif
+    if (scope.recorded) {
+      EXPECT_EQ(reads.size(), core->ledgerRecords(*scope.ledger));
+    }
+  } else {
+    auto pending = referencePending(*reads.front().file);
+    EXPECT_EQ(1u, pending.submissions);
+    EXPECT_EQ(reads.size(), pending.references);
+  }
+  submitted.pending->dropPending();
+  submitted.pending.reset();
+  if (core) {
+#ifndef NDEBUG
+    EXPECT_EQ(0u, ledgerLiveSubmissions(*child));
+#endif
+    EXPECT_EQ(0u, core->ledgerRecords(*scope.ledger));
+    EXPECT_EQ(0u, core->ledgerRecords(*child));
+    if (auto* pins = pinLedger(*child)) {
+      SpinGuard lock(pins->group->mu);
+      EXPECT_EQ(0u, pins->index.reservations());
+      EXPECT_EQ(0u, pins->host->index.reservations());
+    }
+  } else {
+    auto pending = referencePending(*reads.front().file);
+    EXPECT_EQ(0u, pending.submissions);
+    EXPECT_EQ(0u, pending.references);
+  }
+  h.core->release(*child);
+}
+
+TEST_P(CacheCoreConformance, DiscardedOwnersLeaveOneJoinableFill) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
+  auto count = std::make_shared<CountingReadSource>(gate);
+  auto file = h.open(count);
+  auto read = range(file, CHUNK, 0, 1);
+  // A starts the fill. Every owner below, including A, leaves before the gate opens.
+  auto owners = std::async(std::launch::async, [&] {
+    {
+      Scope scope(h);
+      auto round = scope.round();
+      round.require(read);
+      round.submit();
+      round.discard();
+      round.discard();
+      EXPECT_THROW(round.view(0), std::logic_error);
+    }
+    auto joinAndDiscard = [&] {
+      Pins account;
+      auto pins = std::shared_ptr<Pins>(std::shared_ptr<Pins>(), &account);
+      Scope scope(h, pins);
+      discardAndCheck(h, scope, std::span(&read, 1));
+    };
+    await([&] { return gate->pending().size() == 1; });
+    for (int i = 0; i < 16; ++i) joinAndDiscard();
+    auto warm = h.allocations->bytes();
+    for (int i = 0; i < 2048; ++i) joinAndDiscard();
+    EXPECT_EQ(warm, h.allocations->bytes());
+  });
+  DrainGate drain{gate};
+  await([&] { return gate->pending().size() == 1; });
+  ASSERT_EQ(std::future_status::ready, owners.wait_for(5s)) << "an owner needed source progress to exit";
+  owners.get();
+  EXPECT_EQ(1u, count->snapshot().ops);
+  if (auto* core = dynamic_cast<RangeCache*>(h.core.get())) {
+    auto stats = core->stats();
+    EXPECT_EQ(CHUNK, stats.loadingBytes);
+    EXPECT_EQ(0u, stats.headroomRequests);
+    EXPECT_EQ(2064u, stats.joins);
+  }
+
+  Scope late(h);
+  auto round = late.round();
+  round.require(read); round.submit();
+  gate->complete(gate->pending()[0]);
+  round.wait();
+  ASSERT_TRUE(round.ok(0));
+  checkBytes(round.view(0), 0);
+  EXPECT_EQ(1u, count->snapshot().ops);
+  round.discard();
+  if (!dynamic_cast<RangeCache*>(h.core.get())) {
+    EXPECT_EQ(1u, discardReferenceUnpinned(*h.core));
+  }
+}
+
+TEST_P(CacheCoreConformance, RepeatedDiscardReusesTheRetainedHostsNodes) {
+  Harness h(GetParam());
+  auto* core = dynamic_cast<RangeCache*>(h.core.get());
+  Scope host(h);
+  if (!core || !host.recorded) GTEST_SKIP() << "requires a recorded host with nodes";
+  Scope keeper(h);
+  auto anchor = h.ram(CHUNK);
+  keeper.pin(range(h.open(anchor), CHUNK, 0, 1));
+  auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
+  auto count = std::make_shared<CountingReadSource>(gate);
+  auto read = range(h.open(count), CHUNK, 0, 1);
+  std::vector<CacheRead> reads(kNodeRecs + 1, read);
+  auto owners = std::async(std::launch::async, [&] {
+    for (int i = 0; i < 16; ++i) discardAndCheck(h, host, reads);
+    auto scan = [&] {
+      auto before = core->stats();
+      EXPECT_EQ(0u, core->reclaim(CHUNK, true));
+      auto after = core->stats();
+      return std::pair(after.scannedNodes - before.scannedNodes, after.scannedRecords - before.scannedRecords);
+    };
+    auto work = scan();
+    auto warm = core->stats();
+    EXPECT_EQ(2u, core->ledgerNodes(*host.ledger));
+    EXPECT_GE(work.second, reads.size());
+    for (int i = 0; i < 2048; ++i) discardAndCheck(h, host, reads);
+    EXPECT_EQ(work, scan());
+    EXPECT_EQ(2u, core->ledgerNodes(*host.ledger));
+    EXPECT_EQ(warm.ledgerNodes, core->stats().ledgerNodes);
+    EXPECT_EQ(warm.chargedBytes, core->stats().chargedBytes);
+    host.account->checkDrained();
+  });
+  DrainGate drain{gate};
+  await([&] { return gate->pending().size() == 1; });
+  ASSERT_EQ(std::future_status::ready, owners.wait_for(5s)) << "discard needed source progress";
+  owners.get();
+  auto round = host.round();
+  round.require(read); round.submit();
+  gate->complete(gate->pending()[0]);
+  round.wait();
+  ASSERT_TRUE(round.ok(0));
+  checkBytes(round.view(0), 0);
+  EXPECT_EQ(1u, count->snapshot().ops);
+}
+
+TEST_P(CacheCoreConformance, ProducerProgressWithAnUnfinishedOwner) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(std::make_shared<LimitedSource>(h.ram(2 * CHUNK), CHUNK));
+  auto file = h.open(gate);
+  Scope stalled(h), active(h);
+  auto first = stalled.round();
+  first.require(range(file, gate->size(), 0, 1)); first.submit();
+  std::future<void> next;
+  DrainGate drain{gate};
+  await([&] { return gate->pending().size() == 1; });
+  gate->complete(gate->pending()[0]);
+
+  next = std::async(std::launch::async, [&] {
+    checkBytes(active.pin(range(file, gate->size(), CHUNK, 1)), CHUNK);
+  });
+  await([&] { return gate->pending().size() == 1; });
+  gate->complete(gate->pending()[0]);
+  ASSERT_EQ(std::future_status::ready, next.wait_for(5s));
+  next.get();
+  EXPECT_EQ(0u, stalled.account->bytes());
+  first.wait();
+  ASSERT_TRUE(first.ok(0));
+  checkBytes(first.view(0), 0);
+}
+
+TEST_P(CacheCoreConformance, ExplicitWaitDrainsRequiredWork) {
   Harness h(GetParam());
   auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
   auto file = h.open(gate);
   Scope scope(h);
-  auto round = std::make_unique<Round>(h.core, scope.ledger, scope.role, scope.account);
-  round->require(range(file, CHUNK, 0, 1)); round->submit();
-  auto destructor = std::async(std::launch::async, [round = std::move(round)]() mutable { round.reset(); });
+  auto draining = std::async(std::launch::async, [&] {
+    auto round = scope.round();
+    round.require(range(file, CHUNK, 0, 1)); round.submit(); round.wait();
+    ASSERT_TRUE(round.ok(0));
+    checkBytes(round.view(0), 0);
+  });
   DrainGate drain{gate};
   await([&] { return gate->pending().size() == 1; });
-  EXPECT_EQ(std::future_status::timeout, destructor.wait_for(10ms));
+  EXPECT_EQ(std::future_status::timeout, draining.wait_for(10ms));
   gate->complete(gate->pending()[0]);
-  destructor.get();
+  draining.get();
   scope.account->checkDrained();
-  // Release drops pins, not cache residency; the reference cannot prove that an evictor reclaims them.
-  ASSERT_TRUE(h.core->tryPin(*scope.ledger, *file, ReadExtent(CHUNK, 0, 1), PartKind::DOCS));
-  EXPECT_EQ(scope.expected(CHUNK), scope.account->bytes());
 }
 
 TEST_P(CacheCoreConformance, AdvisorySurvivesRoundAndDemandJoinsOneFetch) {
@@ -638,7 +830,7 @@ TEST_P(CacheCoreConformance, HardCapDropsAdviceAndFailsDemandWithAllDataPinned) 
   EXPECT_LE(h.allocations->bytes(), budget);
   auto calls = count->snapshot().calls;
   CacheRead missing = range(file, count->size(), offset, 1);
-  h.core->submit(*advice.ledger, {}, std::span(&missing, 1), [](size_t, ReadView, std::exception_ptr) noexcept { ADD_FAILURE(); });
+  EXPECT_FALSE(h.core->submit(*advice.ledger, {}, std::span(&missing, 1), {}).pending);
   pending.require(missing); pending.submit(); pending.wait();
   ASSERT_FALSE(pending.ok(0));
   EXPECT_EQ(calls, count->snapshot().calls);
@@ -692,6 +884,185 @@ TEST_P(CacheCoreConformance, ExpiredSourceIsTerminalButResidentBytesRemainUsable
     EXPECT_LE(count->snapshot().ops - before, 1);  // Remembering terminal expiry is optional; retrying it is not.
     auto view = h.core->tryPin(*scope.ledger, *file, ReadExtent(count->size(), 0, 1), PartKind::DOCS);
     ASSERT_TRUE(view); EXPECT_EQ(saved.data(), view->data()); EXPECT_EQ(expected(0), (*view)[0]);
+  }
+}
+
+TEST_P(CacheCoreConformance, ExpiryPublishesEveryQueuedOutcome) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(std::make_shared<LimitedSource>(h.ram(3 * CHUNK), CHUNK));
+  auto count = std::make_shared<CountingReadSource>(gate);
+  auto file = h.open(count);
+  Scope scope(h);
+  auto round = scope.round();
+  for (size_t i = 0; i < 3; ++i) round.require(range(file, gate->size(), i * CHUNK, 1));
+  round.submit();
+  DrainGate drain{gate};
+  await([&] { return gate->pending().size() == 1; });
+  auto expiry = readSourceError(gate->identity(), ESTALE);
+  gate->complete(gate->pending()[0], expiry);
+  round.wait();
+  for (size_t i = 0; i < 3; ++i) {
+    ASSERT_FALSE(round.ok(i));
+    EXPECT_EQ(expiry, round.error(i));
+  }
+  EXPECT_EQ(1u, count->snapshot().ops);
+  scope.account->checkDrained();
+}
+
+TEST_P(CacheCoreConformance, IssuedResultsAfterExpiry) {
+  Harness h(GetParam());
+  for (int second : {EAGAIN, ENOENT, EIO, 0}) {
+    SCOPED_TRACE(second);
+    auto source = std::make_shared<LimitedSource>(h.pread(3 * CHUNK), CHUNK, 2);
+    auto gate = std::make_shared<GatedReadSource>(source);
+    auto count = std::make_shared<CountingReadSource>(gate);
+    auto file = h.open(count);
+    EXPECT_EQ(file, h.open(count));
+    Scope scope(h);
+    auto round = scope.round();
+    for (size_t i = 0; i < 3; ++i) round.require(range(file, gate->size(), i * CHUNK, 1));
+    DrainGate drain{gate};
+    round.submit();
+    await([&] { return gate->pending().size() == 2; });
+    auto tickets = gate->pending();
+    auto expiry = readSourceError(gate->identity(), ESTALE);
+    auto later = second ? readSourceError(gate->identity(), second) : std::exception_ptr();
+    gate->complete(tickets[0], expiry);
+    gate->complete(tickets[1], later);
+    round.wait();
+    ASSERT_FALSE(round.ok(0));
+    EXPECT_EQ(expiry, round.error(0));
+    ASSERT_FALSE(round.ok(2));
+    EXPECT_EQ(expiry, round.error(2));
+    ASSERT_EQ(second == 0, round.ok(1));
+    if (second) {
+      EXPECT_EQ(second == EIO ? later : expiry, round.error(1));
+    } else {
+      checkBytes(round.view(1), CHUNK);
+    }
+    EXPECT_EQ(2u, count->snapshot().ops);
+    EXPECT_EQ(1u, source->shapeQueries());
+  }
+}
+
+TEST_P(CacheCoreConformance, SlotErrorFollowsExtentOrder) {
+  Harness h(GetParam());
+  for (bool upperFirst : {true, false}) {
+    SCOPED_TRACE(upperFirst);
+    auto gate = std::make_shared<GatedReadSource>(std::make_shared<LimitedSource>(h.pread(2 * CHUNK), CHUNK, 2));
+    Scope scope(h);
+    auto round = scope.round();
+    round.require(range(h.open(gate), gate->size(), 0, gate->size()));
+    DrainGate drain{gate};
+    round.submit();
+    await([&] { return gate->pending().size() == 2; });
+    auto tickets = gate->pending();
+    std::array errors{readSourceError(gate->identity(), EIO), readSourceError(gate->identity(), ESTALE)};
+    size_t first = upperFirst ? 1 : 0;
+    gate->complete(tickets[first], errors[first]);
+    gate->complete(tickets[1 - first], errors[1 - first]);
+    round.wait();
+    ASSERT_FALSE(round.ok(0));
+    EXPECT_EQ(errors.front(), round.error(0));
+  }
+}
+
+TEST_P(CacheCoreConformance, PlanningErrorWinsAfterDrainingAPublishedJoin) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(std::make_shared<LimitedSource>(h.ram(2 * CHUNK), CHUNK));
+  auto file = h.open(gate);
+  Scope scope(h);
+  auto a = scope.round();
+  auto b = scope.round();
+  auto read = range(file, gate->size(), 0, 1);
+  a.require(read);
+  b.require(range(file, gate->size(), 0, gate->size()));
+  std::future<std::exception_ptr> waiter;
+  DrainGate drain{gate};
+  a.submit();
+  await([&] { return gate->pending().size() == 1; });
+  h.allocations->allowLarge(0);
+  b.submit();
+  std::promise<void> started;
+  auto starting = started.get_future();
+  waiter = std::async(std::launch::async, [&] {
+    started.set_value();
+    b.wait();
+    return b.ok(0) ? std::exception_ptr() : b.error(0);
+  });
+  starting.wait();
+  EXPECT_EQ(std::future_status::timeout, waiter.wait_for(50ms));
+  auto joinedError = readSourceError(gate->identity(), EIO);
+  gate->complete(gate->pending()[0], joinedError);
+  auto error = waiter.get();
+  ASSERT_TRUE(error);
+  EXPECT_NE(joinedError, error);
+  try {
+    std::rethrow_exception(error);
+  } catch (const CacheFullError&) {
+    EXPECT_TRUE(dynamic_cast<RangeCache*>(h.core.get()));
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find("cache resource exhausted"));
+  }
+  a.wait();
+  ASSERT_FALSE(a.ok(0));
+  EXPECT_EQ(joinedError, a.error(0));
+}
+
+TEST_P(CacheCoreConformance, ReferenceRollbackKeepsInterleavedPublishedJoins) {
+  Harness h(GetParam());
+  if (dynamic_cast<RangeCache*>(h.core.get())) GTEST_SKIP() << "reference-only private plan rollback";
+  for (bool upperFirst : {false, true}) {
+    SCOPED_TRACE(upperFirst);
+    auto source = std::make_shared<CountingReadSource>(std::make_shared<LimitedSource>(h.pread(5 * CHUNK), CHUNK, 2));
+    auto gate = std::make_shared<GatedReadSource>(source);
+    auto file = h.open(gate);
+    Scope scope(h);
+    auto a = scope.round();
+    auto b = scope.round();
+    a.require(range(file, gate->size(), CHUNK, 1));
+    a.require(range(file, gate->size(), 3 * CHUNK, 1));
+    b.require(range(file, gate->size(), 0, gate->size()));
+    std::future<std::exception_ptr> waiter;
+    DrainGate drain{gate};
+    a.submit();
+    await([&] { return gate->pending().size() == 2; });
+    h.allocations->allowLarge(2 * CHUNK);  // Private, live, private, live, then denied.
+    b.submit();
+    h.allocations->allowLarge(UINT64_MAX);
+    auto tickets = gate->pending();
+    ASSERT_EQ(2u, tickets.size());
+    auto pending = referencePending(*file);
+    EXPECT_EQ(2u, pending.submissions);
+    EXPECT_EQ(7u, pending.references);
+    std::promise<void> started;
+    auto starting = started.get_future();
+    waiter = std::async(std::launch::async, [&] {
+      started.set_value();
+      b.wait();
+      return b.error(0);
+    });
+    starting.wait();
+    size_t first = upperFirst ? 1 : 0;
+    gate->complete(tickets[first]);
+    EXPECT_EQ(std::future_status::timeout, waiter.wait_for(50ms));
+    gate->complete(tickets[1 - first]);
+    ASSERT_EQ(std::future_status::ready, waiter.wait_for(5s));
+    auto error = waiter.get();
+    ASSERT_TRUE(error);
+    try {
+      std::rethrow_exception(error);
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find("cache resource exhausted"));
+    }
+    a.wait();
+    ASSERT_TRUE(a.ok(0) && a.ok(1));
+    checkBytes(a.view(0), CHUNK);
+    checkBytes(a.view(1), 3 * CHUNK);
+    EXPECT_EQ(2u, source->snapshot().ops);
+    pending = referencePending(*file);
+    EXPECT_EQ(0u, pending.submissions);
+    EXPECT_EQ(0u, pending.references);
   }
 }
 
@@ -909,51 +1280,16 @@ TEST_P(CacheCoreConformance, ChildLedgerValidatesAndRetainsParent) {
   EXPECT_TRUE(rejected(h.core, ReadRole::REQUEST, account)) << "[cache contract] a released parent cannot lend coverage";
 }
 
-TEST_P(CacheCoreConformance, CompletionCanReenterTheEngine) {
+TEST_P(CacheCoreConformance, OwnerCanReenterForResidentAndColdReads) {
   Harness h(GetParam());
-  auto file = h.open(h.ram(CHUNK));
+  auto file = h.open(std::make_shared<LimitedSource>(h.ram(2 * CHUNK), CHUNK));
   Scope scope(h);
-  auto read = range(file, CHUNK, 0, 1);
-  std::promise<void> complete;
-  auto done = complete.get_future();
-  h.core->submit(*scope.ledger, std::span(&read, 1), {}, [&](size_t slot, ReadView view, std::exception_ptr error) noexcept {
-    EXPECT_EQ(0, slot); EXPECT_FALSE(error);
-    auto again = h.core->tryPin(*scope.ledger, *file, read.extent, read.kind);
-    EXPECT_TRUE(again); if (again) { EXPECT_EQ(view.data(), again->data()); }
-    complete.set_value();
-  });
-  done.get();
-}
-
-TEST_P(CacheCoreConformance, CompletionCanSubmitColdWorkWithoutWaiting) {
-  Harness h(GetParam());
-  auto gate = std::make_shared<GatedReadSource>(h.ram(2 * CHUNK));
-  auto file = h.open(gate);
-  Scope first(h), second(h);
-  auto a = range(file, gate->size(), 0, 1);
-  auto b = range(file, gate->size(), CHUNK, 1);
-  std::promise<void> returned, complete;
-  auto returnedFuture = returned.get_future();
-  auto completeFuture = complete.get_future();
-  DrainGate drain{gate};
-  h.core->submit(*first.ledger, std::span(&a, 1), {}, [&](size_t, ReadView, std::exception_ptr error) noexcept {
-    EXPECT_FALSE(error);
-    EXPECT_FALSE(h.core->tryPin(*second.ledger, *file, b.extent, b.kind));
-    // Rule 12: publish/submit here, then return; a cold pin or wait here is explicitly unsupported.
-    h.core->submit(*second.ledger, std::span(&b, 1), {}, [&](size_t, ReadView view, std::exception_ptr failure) noexcept {
-      EXPECT_FALSE(failure);
-      if (!failure) { EXPECT_EQ(expected(CHUNK), view[0]); }
-      complete.set_value();
-    });
-    returned.set_value();
-  });
-  await([&] { return !gate->pending().empty(); });
-  gate->complete(gate->pending()[0]);
-  returnedFuture.get();
-  EXPECT_EQ(std::future_status::timeout, completeFuture.wait_for(0ms));
-  await([&] { return !gate->pending().empty(); });
-  gate->complete(gate->pending()[0]);
-  completeFuture.get();
+  auto read = range(file, 2 * CHUNK, 0, 1);
+  auto kept = scope.pin(read);
+  auto again = h.core->tryPin(*scope.ledger, *file, read.extent, read.kind);
+  ASSERT_TRUE(again);
+  EXPECT_EQ(kept.data(), again->data());
+  checkBytes(scope.pin(range(file, 2 * CHUNK, CHUNK, 1)), CHUNK);
 }
 
 TEST_P(CacheCoreConformance, EvictionReclaimsReleasedDataButProtectsSlack) {
