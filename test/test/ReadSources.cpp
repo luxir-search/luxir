@@ -155,6 +155,7 @@ struct DelayingReadSource::State {
   State(std::shared_ptr<ReadSource> inner, ReadDelay delay) : inner(std::move(inner)), delay(delay) {}
 
   void read(ReadOp op, uint64_t sequence) {
+    if (delay.onStart) delay.onStart(op);
     auto due = std::chrono::steady_clock::now() + delay.latency;
     if (delay.bytesPerSecond) {
       double seconds = (double)op.length / (double)delay.bytesPerSecond;

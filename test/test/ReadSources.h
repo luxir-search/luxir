@@ -3,6 +3,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -60,6 +61,7 @@ struct ReadDelay {
   uint64_t bytesPerSecond = 0;  // Zero means unlimited aggregate bandwidth.
   uint32_t concurrency = 1;
   uint64_t throttleEvery = 0;  // Every Nth op fails with EAGAIN; zero disables injection.
+  std::function<void(const ReadOp&)> onStart = nullptr;  // Runs on the worker before the simulated delay.
 };
 
 class DelayingReadSource final : public ReadSource {

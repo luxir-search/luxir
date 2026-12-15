@@ -10,6 +10,9 @@
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/store/FSDirectory.h"
+#include "luxir/store/FSReadHandle.h"
+#include "luxir/store/PreadReadSource.h"
+#include "luxir/store/RAMReadSource.h"
 #include "luxir/store/StorageAllocationAccount.h"
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/random.h"
@@ -26,10 +29,12 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <semaphore>
 #include <set>
 
 namespace luxir::test {
@@ -82,6 +87,7 @@ public:
     }
   }
   ~SourceDirectory() { cleanup(); }
+  const std::filesystem::path& path() const { return temporary; }
 private:
   void cleanup() noexcept {
     directory.reset();
@@ -1972,6 +1978,230 @@ void numericPage(benchmark::State& state, int segments, bool sparse, bool constr
   state.counters["failures"] = (double)failures;
 }
 
+using ColdClock = std::chrono::steady_clock;
+constexpr uint32_t coldWorkers = 4;
+constexpr size_t coldFiles = 64;
+constexpr size_t fetchesPerFile = 4;
+
+cache::CacheOptions executorCacheOptions() {
+  cache::CacheOptions options;
+  options.capacityBytes = 64ULL << 20;
+  options.chunkBytes = (uint64_t)::getpagesize();
+  options.maxReadBytes = options.chunkBytes;
+  options.headroom = false;
+  options.reclaimReserveBytes = 0;
+  options.transientRetries = 0;
+  return options;
+}
+
+std::shared_ptr<FSReadHandle> coldPreadFile(const SourceDirectory& dir, std::string name,
+                                          std::string_view contents) {
+  auto path = dir.path() / name;
+  std::ofstream out(path, std::ios::binary);
+  out.write(contents.data(), (std::streamsize)contents.size());
+  out.close();
+  require((bool)out, "could not write cold read fixture");
+  auto file = FSReadHandle::open(path, {"bench", "executor", std::move(name), ""});
+  require(file != nullptr, "could not open cold read fixture");
+  return file;
+}
+
+// Only the small request uses this probe. It reads through the same handle primitive and pool as pread.
+class TimedPread final : public ReadSource {
+  std::shared_ptr<FSReadHandle> file;
+  ReadIOPool& pool;
+  std::atomic<ColdClock::time_point>& started;
+public:
+  TimedPread(std::shared_ptr<FSReadHandle> file, ReadIOPool& pool, std::atomic<ColdClock::time_point>& started)
+      : file(std::move(file)), pool(pool), started(started) {}
+  uint64_t size() const override { return file->size(); }
+  const ReadIdentity& identity() const override { return file->identity(); }
+  Shape shape() const override { return {0, 0, 1}; }  // The benchmark owns its one probe allocation.
+  void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
+    for (size_t i = 0; i < ops.size(); ++i) {
+      try {
+        ReadOp op = ops[i];
+        checkReadOp(op, size());
+        if (pool.enqueue([this, op, done, i]() noexcept {
+          started = ColdClock::now();
+          std::exception_ptr error;
+          try { file->read(op, PreadOptions{}); } catch (...) { error = std::current_exception(); }
+          done(i, error);
+        })) continue;
+        throw std::runtime_error("probe enqueue refused");
+      } catch (...) { done(i, std::current_exception()); }
+    }
+  }
+};
+
+struct ColdCompletion {
+  std::atomic<size_t> remaining;
+  std::atomic<bool> failed = false;
+  std::binary_semaphore ready;
+  ColdClock::time_point finished;
+
+  explicit ColdCompletion(size_t count) : remaining(count), ready(0) {}
+};
+
+std::shared_ptr<ColdCompletion> submitCold(cache::RangeCache& cache, cache::Ledger& ledger,
+                                         std::span<const cache::CacheRead> reads) {
+  auto result = std::make_shared<ColdCompletion>(reads.size());
+  cache.submit(ledger, reads, {}, [result](size_t, ReadView view, std::exception_ptr error) {
+    if (error || !view.size() || view.data()[0] != 'x') result->failed = true;
+    if (result->remaining.fetch_sub(1) == 1) {
+      result->finished = ColdClock::now();
+      result->ready.release();
+    }
+  });
+  return result;
+}
+
+template <class Submit>
+void withParkedReadWorkers(ReadIOPool& pool, Submit&& submit) {
+  struct Gates {
+    std::counting_semaphore<coldWorkers> parked;
+    std::counting_semaphore<coldWorkers> resume;
+    Gates() : parked(0), resume(0) {}
+  };
+  auto gates = std::make_shared<Gates>();
+  uint32_t count = 0;
+  auto resume = scope_guard([&] { gates->resume.release(count); });
+  for (; count < pool.concurrency(); ++count) {
+    require(pool.enqueue([gates] {
+      gates->parked.release();
+      gates->resume.acquire();
+    }), "worker gate enqueue refused");
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    require(gates->parked.try_acquire_for(std::chrono::seconds(10)), "worker gate timed out");
+  }
+  submit();
+}
+
+void BM_LateColdRead(benchmark::State& state, bool usePread, bool late) {
+  try {
+    auto options = executorCacheOptions();
+    uint64_t bytes = fetchesPerFile * options.chunkBytes;
+    std::atomic<ColdClock::time_point> first = ColdClock::time_point();
+    std::shared_ptr<ReadIOPool> pool;
+    std::shared_ptr<SourceDispatch> delayDispatch;
+    std::vector<std::shared_ptr<ReadSource>> sources;
+    std::unique_ptr<SourceDirectory> dir;
+    std::string contents(bytes, 'x');
+    if (usePread) {
+      dir = std::make_unique<SourceDirectory>();
+      pool = std::make_shared<ReadIOPool>(coldWorkers);
+      sources.push_back(std::make_shared<TimedPread>(coldPreadFile(*dir, "small", contents), *pool, first));
+      for (size_t i = 0; late && i < coldFiles; ++i) {
+        auto file = coldPreadFile(*dir, std::to_string(i), contents);
+        sources.push_back(std::make_shared<PreadReadSource>(std::move(file), pool));
+      }
+    } else {
+      ReadDelay delay;
+      delay.latency = std::chrono::milliseconds(25);
+      delay.concurrency = coldWorkers;
+      delay.onStart = [&](const ReadOp& op) { if (op.offset == 0) first = ColdClock::now(); };
+      delayDispatch = std::make_shared<SourceDispatch>(std::move(delay));
+      auto data = std::make_shared<char[]>(bytes);
+      std::memcpy(data.get(), contents.data(), bytes);
+      for (size_t i = 0; i <= (late ? coldFiles : 0); ++i) {
+        auto ram = std::make_shared<RAMReadSource>(data, bytes, ReadIdentity{"bench", "executor", std::to_string(i), ""});
+        sources.push_back(std::make_shared<MeasuredFile>(std::move(ram), delayDispatch));
+      }
+      delayDispatch->resetPeak();
+    }
+
+    double startMs = 0, smallMs = 0, largeMs = 0;
+    auto millis = [](auto elapsed) { return std::chrono::duration<double, std::milli>(elapsed).count(); };
+    for (auto _ : state) {
+      cache::RangeCache cache(options);
+      auto smallLedger = cache.createLedger(ReadRole::REQUEST, {});
+      auto largeLedger = cache.createLedger(ReadRole::REQUEST, {});
+      auto open = [&](const auto& source) { return cache.open(source->identity(), source->size(), source, {}); };
+      cache::CacheRead small = {open(sources.front()), ReadExtent(bytes, 0, 1), PartKind::DOCS};
+      std::vector<cache::CacheRead> large;
+      for (size_t i = 1; i < sources.size(); ++i) {
+        large.push_back({open(sources[i]), ReadExtent(bytes, 0, bytes), PartKind::DOCS});
+      }
+      ColdClock::time_point largeStart, smallStart;
+      std::shared_ptr<ColdCompletion> largeDone, smallDone;
+      bool allQueued = true;
+      auto submit = [&] {
+        if (late) {
+          largeStart = ColdClock::now();
+          largeDone = submitCold(cache, *largeLedger, large);
+          allQueued = cache.stats().loadingBytes == coldFiles * bytes;
+        }
+        smallStart = ColdClock::now();
+        smallDone = submitCold(cache, *smallLedger, std::span(&small, 1));
+      };
+      {
+        auto drain = scope_guard([&] {
+          if (smallDone) smallDone->ready.acquire();
+          if (largeDone) largeDone->ready.acquire();
+        });
+        if (usePread && late) withParkedReadWorkers(*pool, submit);
+        else submit();
+      }
+      auto stats = cache.stats();
+      require(allQueued && !smallDone->failed && (!largeDone || !largeDone->failed), "cold executor read failed");
+      require(!stats.loadingBytes && stats.fetches == 1 + (late ? coldFiles * fetchesPerFile : 0),
+              "unexpected cold executor fetch count");
+      auto started = first.load();
+      require(started >= smallStart && smallDone->finished >= started, "small read did not start on its worker");
+      if (delayDispatch && late) require(delayDispatch->peakConcurrency() == coldWorkers, "delayed pool did not fill");
+      startMs += millis(started - smallStart);
+      smallMs += millis(smallDone->finished - smallStart);
+      if (largeDone) largeMs += millis(largeDone->finished - largeStart);
+      state.SetIterationTime(std::chrono::duration<double>(smallDone->finished - smallStart).count());
+    }
+    state.counters["small_start_ms"] = startMs / state.iterations();
+    state.counters["small_done_ms"] = smallMs / state.iterations();
+    if (late) state.counters["large_done_ms"] = largeMs / state.iterations();
+  } catch (const std::exception& error) {
+    state.SkipWithError(error.what());
+  }
+}
+
+void BM_DeepColdQueue(benchmark::State& state) {
+  try {
+    auto options = executorCacheOptions();
+    constexpr uint64_t deepFetches = 4096;
+    uint64_t bytes = deepFetches * options.chunkBytes;
+    options.capacityBytes = 2 * bytes;
+    SourceDirectory dir;
+    auto pool = std::make_shared<ReadIOPool>(coldWorkers);
+    auto file = coldPreadFile(dir, "deep", std::string(bytes, 'x'));
+    for (auto _ : state) {
+      cache::RangeCache cache(options);
+      auto pread = std::make_shared<PreadReadSource>(file, pool);
+      auto counted = std::make_shared<CountingReadSource>(pread);
+      auto opened = cache.open(counted->identity(), bytes, counted, {});
+      auto ledger = cache.createLedger(ReadRole::REQUEST, {});
+      cache::CacheRead read = {opened, ReadExtent(bytes, 0, bytes), PartKind::DOCS};
+      std::shared_ptr<ColdCompletion> done;
+      uint64_t planned = 0, issued = 0;
+      {
+        auto drain = scope_guard([&] { if (done) done->ready.acquire(); });
+        withParkedReadWorkers(*pool, [&] {
+          done = submitCold(cache, *ledger, std::span(&read, 1));
+          planned = cache.stats().loadingBytes / options.chunkBytes;
+          issued = counted->snapshot().ops;
+        });
+      }
+      auto stats = cache.stats();
+      require(!done->failed && !stats.loadingBytes && stats.fetches == planned && planned == deepFetches
+              && issued == coldWorkers, "unexpected deep pread plan");
+      uint64_t nodeBytes = pread->shape().queuedBytes;
+      // With all workers parked, each issued op has its node and each planned fetch keeps its charge.
+      state.counters["reserved_node_bytes"] = planned * nodeBytes;
+      state.counters["live_node_bytes"] = issued * nodeBytes;
+    }
+  } catch (const std::exception& error) {
+    state.SkipWithError(error.what());
+  }
+}
+
 void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int segments, bool large, bool ids,
                     OrdFormat idFormat = OrdFormat::AUTO) {
   try {
@@ -1983,6 +2213,18 @@ void BM_ColdRequest(benchmark::State& state, Shape shape, const char* name, int 
 }
 
 const bool registered = [] {
+  // A delayed burst takes over a second per sample. Opt in with LUXIR_BENCH_COLD_EXECUTOR=1.
+  if (env("LUXIR_BENCH_COLD_EXECUTOR") == "1") {
+    for (bool pread : {true, false}) {
+      for (bool late : {false, true}) {
+        auto name = std::format("Tuning/BM_LateColdRead/{}_{}", pread ? "pread" : "delayed", late ? "late" : "alone");
+        benchmark::RegisterBenchmark(name, [=](benchmark::State& state) {
+          BM_LateColdRead(state, pread, late);
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+    benchmark::RegisterBenchmark("Tuning/BM_DeepColdQueue", BM_DeepColdQueue)->UseRealTime()->Unit(benchmark::kMillisecond);
+  }
   const std::pair<const char*, Shape> shapes[] = {
       {"term", Shape::TERM}, {"phrase", Shape::PHRASE}, {"or4", Shape::OR4}, {"and2", Shape::AND2},
       {"two_ops", Shape::TWO_OPS}, {"term_range", Shape::TERM_RANGE}, {"count", Shape::COUNT}};
