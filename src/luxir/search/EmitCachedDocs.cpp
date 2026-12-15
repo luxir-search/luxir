@@ -1,12 +1,131 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Column loaders for cached images. They stay out of EmitDocs.h so the direct loaders
-// compile the same with or without them.
+// The whole ordinal projection is shared by direct and headroom readers.
+// Exact cached reads use the point and dictionary cursors.
 #include "EmitDocs.h"
 #include "RetrievalOrdinal.h"
+#include "luxir/reader/OrdinalReadObserver.h"
 
 namespace luxir {
+
+namespace retrieval {
+
+struct RankOrdinalViews {
+  ReadView bitmap;
+  std::array<ReadView, 2> ordinals; // Payload and prediction records.
+  std::array<ReadView, 2> dictionary; // Blocks and packed offsets.
+};
+
+static std::optional<RankOrdinalViews> openRankViews(PostingsReader& reader, const DecodedFieldRecord& field,
+                                                     ReadScopeAccess* pins = nullptr) {
+  auto& core = reader.core();
+  auto bitmap = field.docsBitmap();
+  auto bitmapPart = core.part(bitmap, PartKind::DOCS_BITMAP);
+  RankOrdinalViews views;
+  if (pins) {
+    if (!bitmapPart.directlyMapped() && !pins->owner(bitmapPart.whole().file()).headroom()) return {};
+    auto view = pins->tryPin(bitmapPart.whole());
+    if (!view) return {};
+    views.bitmap = *view;
+  } else {
+    views.bitmap = core.slice(bitmap, PartKind::DOCS_BITMAP);
+  }
+  auto read = [&](std::array<SegmentCore::TypedSlice, 2> parts, std::array<ReadView, 2>& result) {
+    size_t first = parts[0].slice.bytes ? 0 : 1;
+    size_t end = parts[1].slice.bytes ? 2 : 1;
+    if (first == end) return true;
+    if (pins) {
+      auto& [slice, kind] = parts[first];
+      return (slice.location.filenum() == bitmap.location.filenum() || pins->canProbeWhole(core.part(slice, kind))) &&
+          core.tryAdjacentSlices(*pins, std::span(parts).subspan(first, end - first),
+                                 std::span(result).subspan(first, end - first));
+    }
+    for (size_t i = first; i < end; ++i) result[i] = core.slice(parts[i].slice, parts[i].kind);
+    return true;
+  };
+  if (!read({{{field.ordColumn()->values(), PartKind::COLUMN},
+              {field.ordBlockMetadata(reader.maxDoc()), PartKind::COLUMN_INDEX}}}, views.ordinals) ||
+      !read({{{field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS},
+              {field.termBlockOffsets(), PartKind::TERM_OFFSETS}}}, views.dictionary)) return {};
+  return views;
+}
+
+template<bool Multiple, class Output>
+[[gnu::noinline]] void projectOrdinalRows(SearchRequest& req, PostingsReader& postings,
+    const DecodedFieldRecord& field, const RankOrdinalViews& views, std::span<const RowIndex> rows,
+    std::span<const segdoc> docs, std::span<std::string_view> single, std::span<api::ArrStr> multiple,
+    uint8_t* present, std::pmr::memory_resource& memory, const Output& output) {
+  auto& core = postings.core();
+  auto context = segmentReadContext(core, field, field.docsBitmap().location.filenum());
+  DocsReader membership(views.bitmap, field.docsWithField, postings.maxDoc(), context);
+  auto iter = membership.bitmapIterator();
+  OrdColReader::Points points(field, core, postings.maxDoc());
+  auto pool = MemPool::threadLocalPoolGuard();
+  TermsEnum terms(pool.pool(), postings, field, TermsEnum::Exact());
+  auto checkCancelled = [&] {
+    if (req.control.stopRequested()) throw RequestError("request cancelled");
+  };
+  int32_t found = -1;
+  auto project = [&](auto& ordinals, std::span<const RowIndex> page) {
+    for (auto row : page) {
+      int32_t doc = docs[row].docId();
+      if (found < doc) found = iter.advance(doc);
+      if (found != doc) continue;
+      int32_t ord = ordinals.ordAt((uint32_t)iter.rank());
+      terms.seekOrdCovered(ord - 1, views.dictionary[0].data(), views.dictionary[1].data());
+      ordinalSlot<Multiple>(row, single, multiple, memory) =
+          outputTerm((std::string_view)terms.term(), memory, output);
+      if constexpr (!Multiple) if (present) present[row] = 1;
+    }
+  };
+  auto walk = [&](auto& ordinals) {
+    if (rows.size() <= 128 || !req.control.stopToken().stop_possible()) {
+      project(ordinals, rows);
+    } else {
+      while (!rows.empty()) {
+        checkCancelled();
+        size_t count = std::min<size_t>(128, rows.size());
+        project(ordinals, rows.first(count));
+        rows = rows.subspan(count);
+      }
+    }
+  };
+  if (points.predicted()) {
+    OrdColReader::Points::Projection::Bound ordinals(points.bindMetadata(views.ordinals[1]), views.ordinals[0]);
+    walk(ordinals);
+  } else {
+    OrdColReader::Points::Projection ordinals(points, views.ordinals[0]);
+    walk(ordinals);
+  }
+  checkCancelled();
+}
+
+template<class Output>
+static void projectRankViews(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
+    const RankOrdinalViews& views, std::span<const RowIndex> rows, std::span<const segdoc> docs,
+    std::span<std::string_view> single, std::span<api::ArrStr> multiple, uint8_t* present,
+    std::pmr::memory_resource& memory, const Output& output) {
+  auto project = multiple.empty() ? &projectOrdinalRows<false, Output> : &projectOrdinalRows<true, Output>;
+  project(req, postings, field, views, rows, docs, single, multiple, present, memory, output);
+}
+
+template<class Output>
+void loadMappedRankOrdinals(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& memory, const Output& output) {
+  auto views = openRankViews(postings, field);
+  projectRankViews(req, postings, field, *views, rows, docs, single, multiple, present, memory, output);
+}
+
+template void loadMappedRankOrdinals<NativeValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
+    std::span<const RowIndex>, std::span<const segdoc>, std::span<std::string_view>, std::span<api::ArrStr>,
+    uint8_t*, std::pmr::memory_resource&, const NativeValueOutput&);
+template void loadMappedRankOrdinals<IpValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
+    std::span<const RowIndex>, std::span<const segdoc>, std::span<std::string_view>, std::span<api::ArrStr>,
+    uint8_t*, std::pmr::memory_resource&, const IpValueOutput&);
+
+} // namespace retrieval
 
 // Keep array emission out of the scalar ID loader's inlining budget.
 [[gnu::noinline]] static void loadCachedArrays(PostingsReader& postings, const DecodedFieldRecord& info,
@@ -20,48 +139,107 @@ namespace luxir {
   }, readMetadata);
 }
 
+template<bool Dense>
+class CheckedDirectDoc {
+  OrdColReader::PointOrds values;
+  uint32_t range;
+  SegmentReadContext context;
+
+public:
+  CheckedDirectDoc(const OrdColReader& column, PostingsReader& postings, const DecodedFieldRecord& info)
+      : values(column), range((uint32_t)info.indexedTotals().numTerms - Dense),
+        context{&postings.core(), info.name, info.ordColumn()->location.filenum()} {}
+
+  [[gnu::always_inline]] int32_t ordAt(int32_t doc) const {
+    uint32_t ord = values.valueAt<field_parts::OrdMode::DIRECT>(doc);
+    return OrdColReader::Points::checkSelectedOrd(ord, Dense, range, [&] {
+      context.invalid("encoded ordinal outside the dictionary", "ordinal column");
+    });
+  }
+};
+
 template<class Output>
-static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord& info, FieldType& fieldType,
-    std::span<RowIndex> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
+[[gnu::noinline]] static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord& info,
+    FieldType& fieldType, std::span<RowIndex> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
     std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
-    const Output& output, RetrievalBatch& retrieval, RetrievalBatch::OrdinalSource& source) {
-  const char* whole = source.whole;
+    const Output& output, RetrievalBatch& retrieval, RetrievalBatch::OrdinalSource* source, bool dense) {
   auto pool = MemPool::threadLocalPoolGuard();
   RetrievalBatch::Dictionary dictionary(retrieval, pool.pool(), postings, info, rows.size());
   auto readMetadata = [&](field_parts::Slice metadata) {
     return retrieval.readOrdinalMetadata(dictionary, metadata);
   };
-  if (fieldType.multiValued() && !whole) {
+  if (!source) {
     auto docs = rows | std::views::transform([&](RowIndex row) { return segDocs[row].docId(); });
     loadCachedArrays(postings, info, rows, multiple, mr, docs, readMetadata, [&](int32_t ord, std::string_view& slot) {
       retrieval::writeOrdinal(retrieval, dictionary, ord, slot, mr, output, [&] { return fieldType.name(); });
     });
   } else {
-    OrdColReader ordinals(postings, info, readMetadata, whole);
-    auto load = [&]<auto Read>(auto& values) {
-      if (fieldType.multiValued()) {
-        retrieval::loadOrdinalRows<true, Read>(values, nullptr, fieldType, rows, segDocs, single, multiple,
-                                               present, mr, output, retrieval, dictionary);
+    OrdColReader ordinals(postings, info, readMetadata, source->whole);
+    auto indexed = retrieval::docOrdinalRows(rows, segDocs);
+    auto load = [&]<auto Read, bool Positive = false> [[gnu::always_inline]] (auto& values) {
+      if (multiple.empty()) {
+        retrieval::loadOrdinalRows<false, Read, Positive>(values, nullptr, fieldType, indexed, single, multiple,
+                                                          present, mr, output, retrieval, dictionary);
       } else {
-        retrieval::loadOrdinalRows<false, Read>(values, nullptr, fieldType, rows, segDocs, single, multiple,
-                                                present, mr, output, retrieval, dictionary);
+        retrieval::loadOrdinalRows<true, Read, Positive>(values, nullptr, fieldType, indexed, single, multiple,
+                                                         present, mr, output, retrieval, dictionary);
       }
     };
-    if (whole) {
-      // A bound column has one ordinal per present doc and is dense or indexed by doc ID.
-      assert(OrdColReader::Points::addressableByDoc(info, postings.maxDoc()));
+    if (info.ordColumn()->mode == field_parts::OrdMode::PREDICTED) {
       OrdColReader::PointOrds values(ordinals);
-      if (info.ordColumn()->mode == field_parts::OrdMode::DIRECT) {
-        load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::DIRECT>>(values);
-      } else {
-        load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::PREDICTED>>(values);
-      }
+      load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::PREDICTED>>(values);
+    } else if (dense) {
+      CheckedDirectDoc<true> values(ordinals, postings, info);
+      load.template operator()<&CheckedDirectDoc<true>::ordAt, true>(values);
     } else {
-      load.template operator()<&OrdColReader::ordAt>(ordinals);
+      CheckedDirectDoc<false> values(ordinals, postings, info);
+      load.template operator()<&CheckedDirectDoc<false>::ordAt>(values);
+    }
+    source->releaseCover();
+  }
+  retrieval.finish(dictionary);
+  retrieval.checkCancelled();
+}
+
+template<class Output>
+[[gnu::noinline]] static void loadCachedRankOrArray(SearchRequest& req, PostingsReader& postings,
+    const DecodedFieldRecord& info, FieldType& fieldType, std::span<RowIndex> rows, std::span<const segdoc> segDocs,
+    std::span<std::string_view> single, std::span<api::ArrStr> multiple, uint8_t* present,
+    std::pmr::memory_resource& mr, const Output& output, RetrievalBatch& retrieval, field_parts::Slice ends) {
+  auto& core = postings.core();
+  auto bitmap = info.docsBitmap();
+  bool cached = core.isCached(info.terms()->dictionaryBlocks()) || core.isCached(info.ordColumn()->values()) ||
+      (bitmap.bytes && core.isCached(bitmap));
+  if (ends) {
+    if (cached || core.isCached(ends)) {
+      return loadWholeOrdinals(postings, info, fieldType, rows, segDocs, single, multiple,
+                               present, mr, output, retrieval, nullptr, false);
+    }
+    return loadMappedStrColForSegment(postings, info, fieldType, rows, segDocs, single, multiple, present, mr, output);
+  }
+  if (!cached) {
+    return retrieval::loadMappedRankOrdinals(req, postings, info, rows, segDocs, single, multiple, present, mr, output);
+  }
+  if (!req.hasReadPinLimit() && !req.testForceOrdinalPoints) {
+    ReadScopeAccess pins(req.readScope);
+    try {
+      auto views = retrieval::openRankViews(postings, info, &pins);
+      if (views) {
+        retrieval::projectRankViews(req, postings, info, *views, rows, segDocs, single, multiple, present, mr, output);
+        return;
+      }
+    } catch (...) {
+      rethrowStorageReadError();
     }
   }
-  source.releaseCover();
-  retrieval.finish(dictionary);
+  auto presence = retrieval.ordinalPresence(postings, info, rows, segDocs);
+  if (presence.consumed != rows.size()) {
+    retrieval.deferOrdinalPresence(postings, info, rows.subspan(presence.consumed), segDocs,
+        retrieval::ordinalDestination<Output>(fieldType, single, multiple, present, mr), std::move(presence.ranked));
+  } else if (!presence.ranked.empty()) {
+    retrieval::loadRankedPointOrdinals(req, postings, info, fieldType, std::move(presence.ranked),
+                                       single, multiple, present, mr, output, retrieval);
+  }
 }
 
 template <typename Output>
@@ -72,21 +250,25 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
   if (!info) return;
   auto& postings = reader.segments()[segDocs[rows.front()].segment()].postingsReader();
   auto* column = info->ordColumn();
-  if (!column || !info->terms() ||
-      (!postings.core().isCached(info->terms()->dictionaryBlocks()) &&
-       !postings.core().isCached(column->values()))) {
-    loadStrColForSegment(req, reader, info, fieldType, rows, segDocs, single, multiple, present, mr, output);
-    return;
+  if (column && info->terms()) {
+    auto ends = info->endValueRanks();
+    bool dense = info->docsWithField == postings.maxDoc();
+    if (ends || (!dense && column->indexing == field_parts::OrdIndexing::RANK)) [[unlikely]] {
+      return loadCachedRankOrArray(req, postings, *info, fieldType, rows, segDocs, single, multiple,
+                                   present, mr, output, retrieval, ends);
+    }
+    auto& core = postings.core();
+    if (core.isCached(info->terms()->dictionaryBlocks()) || core.isCached(column->values())) {
+      auto source = retrieval.ordinalSource(postings, *info, rows.size());
+      if (source.whole) {
+        return loadWholeOrdinals(postings, *info, fieldType, rows, segDocs, single, multiple,
+                                 present, mr, output, retrieval, &source, dense);
+      }
+      return retrieval::loadPointOrdinals(req, postings, *info, fieldType, rows, segDocs, single, multiple,
+                                          present, mr, output, retrieval);
+    }
   }
-
-  auto source = retrieval.ordinalSource(postings, *info, rows.size());
-  if (source.points) {
-    retrieval::loadPointOrdinals(req, postings, *info, fieldType, rows, segDocs, single, multiple,
-                                 present, mr, output, retrieval);
-  } else {
-    loadWholeOrdinals(postings, *info, fieldType, rows, segDocs, single, multiple,
-                      present, mr, output, retrieval, source);
-  }
+  loadMappedStrColForSegment(postings, *info, fieldType, rows, segDocs, single, multiple, present, mr, output);
 }
 
 template void loadCachedStrColForSegment<NativeValueOutput>(SearchRequest&, IndexReader&,

@@ -508,10 +508,7 @@ class OrdColReader::Points {
   }
 
   [[gnu::always_inline]] int32_t checkedOrd(uint64_t ordinal) const {
-    if (ordinal - minOrdinal > ordinalRange) [[unlikely]] {
-      invalid("encoded ordinal outside the dictionary");
-    }
-    return (int32_t)ordinal;
+    return checkSelectedOrd(ordinal, minOrdinal, ordinalRange, [&] { invalid("encoded ordinal outside the dictionary"); });
   }
 
   [[gnu::always_inline]] static uint64_t reconstruct(
@@ -526,6 +523,7 @@ class OrdColReader::Points {
 
 public:
   class Cursor;
+  class Projection;
 
   struct Value {
     LinearPack::Window window;
@@ -568,19 +566,34 @@ public:
     return metadata.subSlice(block * sizeof(PredictedBlockInfo), sizeof(PredictedBlockInfo));
   }
 
+  ReadView checkedRecordExtent(ReadView view, uint64_t bytes) const {
+    if (view.size() != bytes || !view.data()) [[unlikely]] invalid("prediction record view does not match its extent");
+    return view;
+  }
+
   class CheckedBlock {
     friend class Points;
+    friend class Cursor;
+    friend class Projection;
     PredictedBlockInfo info;
-    uint64_t number;
-    uint64_t endOffset;
+    uint64_t number = UINT64_MAX; // Sentinel for an unbound cursor only.
+    uint32_t bitsMask;
 
-    CheckedBlock(PredictedBlockInfo info, uint64_t number, uint64_t endOffset)
-        : info(info), number(number), endOffset(endOffset) {}
+    CheckedBlock() = default;
+    CheckedBlock(PredictedBlockInfo info, uint64_t number)
+        : info(info), number(number), bitsMask(LinearPack::mask32(info.bits)) {}
 
   public:
     const PredictedBlockInfo& record() const { return info; }
     uint64_t block() const { return number; }
+    uint32_t mask() const { return bitsMask; }
+    const CheckedBlock* previous() const { return number == UINT64_MAX ? nullptr : this; }
   };
+
+  uint64_t predictionEnd(const CheckedBlock& block) const {
+    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - block.number * BLOCK_SIZE);
+    return block.info.payloadOffset + LinearPack::packedByteSize(span, block.info.bits);
+  }
 
   CheckedBlock decodeRecord(uint64_t block, ReadView record, const CheckedBlock* previous = nullptr) const {
     if (block >= metadata.bytes / sizeof(PredictedBlockInfo) ||
@@ -601,11 +614,11 @@ public:
     if ((!block && info.payloadOffset) ||
         (block + 1 == metadata.bytes / sizeof(info) && end != values.bytes) ||
         (previous &&
-         ((previous->number + 1 == block && previous->endOffset != info.payloadOffset) ||
+         ((previous->number + 1 == block && predictionEnd(*previous) != info.payloadOffset) ||
           (block + 1 == previous->number && end != previous->info.payloadOffset)))) [[unlikely]] {
       invalid("discontinuous prediction payload");
     }
-    return CheckedBlock(info, block, end);
+    return CheckedBlock(info, block);
   }
 
   class Predictions {
@@ -625,6 +638,10 @@ public:
       return points.decodeRecord(block, ReadView(records + block * sizeof(PredictedBlockInfo), sizeof(PredictedBlockInfo)),
                                  previous);
     }
+    [[gnu::always_inline]] void seek(CheckedBlock& current, uint64_t block) const {
+      if (current.block() != block) [[unlikely]] current = blockAt(block, current.previous());
+    }
+
   };
 
   Predictions bindMetadata(ReadView view) const {
@@ -645,10 +662,59 @@ public:
     return checkedOrd(view.select64(index));
   }
 
+  static int32_t checkSelectedOrd(uint64_t ordinal, uint32_t minimum, uint32_t range, auto&& invalid) {
+    if (ordinal - minimum > range) [[unlikely]] invalid();
+    return (int32_t)ordinal;
+  }
+
   int32_t predictedOrd(uint32_t rank, const CheckedBlock& block, uint32_t residual = 0) const {
     // Callers select a local rank from a checked point window or cursor.
     if (rank >= BLOCK_SIZE) [[unlikely]] invalid("encoded index outside the prediction block");
     return checkedOrd(reconstruct(block.info, rank, residual));
+  }
+};
+
+// A checked ordinal stream backed by supplied whole views.
+class OrdColReader::Points::Projection {
+protected:
+  const Points& points;
+  ReadView payload;
+  uint32_t mask;
+
+  Projection(const Points& points, ReadView payload, uint32_t mask)
+      : points(points), payload(payload), mask(mask) {
+    if (payload.size() != points.values.bytes) [[unlikely]] points.invalid("ordinal payload view does not match its extent");
+  }
+
+public:
+  class Bound;
+
+  Projection(const Points& points, ReadView payload)
+      : Projection(points, payload, LinearPack::mask32(points.width)) {
+    if (points.predicted()) [[unlikely]] points.invalid("direct projection requires a direct column");
+  }
+
+  [[gnu::always_inline]] int32_t ordAt(uint32_t index) const {
+    points.checkedIndex(index);
+    return points.checkedOrd(LinearPack::select32(payload.data(), index, points.width, mask));
+  }
+};
+
+class OrdColReader::Points::Projection::Bound : private Projection {
+  Predictions table;
+  CheckedBlock current;
+
+public:
+  Bound(Predictions table, ReadView payload) : Projection(table.geometry(), payload, 0), table(table) {}
+
+  [[gnu::always_inline]] int32_t ordAt(uint32_t index) {
+    points.checkedIndex(index);
+    table.seek(current, index / BLOCK_SIZE);
+    uint32_t rank = index % BLOCK_SIZE;
+    const auto& info = current.record();
+    uint32_t residual = info.bits
+        ? LinearPack::select32(payload.data() + info.payloadOffset, rank, info.bits, current.mask()) : 0;
+    return points.predictedOrd(rank, current, residual);
   }
 };
 

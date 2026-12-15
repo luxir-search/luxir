@@ -242,44 +242,44 @@ inline uint8_t* allocStringColumn(luxir::api::Column& fieldCol, size_t columnSiz
 // segment and writes values into starget (single) or mtarget (multi).
 // No-op if the field isn't in the segment.  Extracted so the stored-fields
 // path can fall back here when a segment predates the STORED flag.
-template <typename Output>
-inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const DecodedFieldRecord* info, FieldType& fieldType,
-                                 std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs,
-                                 std::span<std::string_view> starget, std::span<luxir::api::ArrStr> mtarget,
-                                 uint8_t* present, std::pmr::memory_resource& mr, const Output& output)
-{
-  auto sortedSegDocs = idxSpan | std::views::transform([&segDocs](auto idx) { return segDocs[idx]; });
-  auto segNum = sortedSegDocs[0].segment();
-  auto sortedDocs = sortedSegDocs | std::views::transform([](const auto& sd) { return sd.docId(); });
+namespace retrieval {
+template<class Output>
+void loadMappedRankOrdinals(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& memory, const Output& output);
+}
 
-  if (!info) return;
-  const auto* ord = info->ordColumn();
-  const auto* bytes = info->bytesColumn();
-  if (!ord && !bytes) return;
-  auto& postingsReader = reader.segments()[segNum].postingsReader();
+
+template <typename Output>
+inline void loadMappedStrColForSegment(PostingsReader& postingsReader, const DecodedFieldRecord& info, FieldType& fieldType,
+    std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs, std::span<std::string_view> starget,
+    std::span<api::ArrStr> mtarget, uint8_t* present, std::pmr::memory_resource& mr, const Output& output) {
+  const auto* ord = info.ordColumn();
+  if (!ord && !info.bytesColumn()) return;
+  auto sortedDocs = idxSpan | std::views::transform([segDocs](RowIndex row) { return segDocs[row].docId(); });
   auto poolGuard = MemPool::threadLocalPoolGuard();
 
   if (!fieldType.multiValued()) {
     if (ord) {
-      TermsEnum tenum(poolGuard.pool(), postingsReader, *info);
+      TermsEnum tenum(poolGuard.pool(), postingsReader, info);
       auto valHandler = [&](size_t idx, int32_t doc, int32_t val) {
         assert(segDocs[idxSpan[idx]].docId() == doc && val > 0);
         tenum.seekOrd((int32_t) val - 1);
         starget[idxSpan[idx]] = outputTerm((std::string_view)tenum.term(), mr, output);
         if (present) present[idxSpan[idx]] = 1;
       };
-      OrdColReader::getSingleValues(postingsReader, *info, sortedDocs, valHandler);
+      OrdColReader::getSingleValues(postingsReader, info, sortedDocs, valHandler);
     } else {
       auto valHandler = [&](size_t idx, int32_t doc, std::string_view val) {
         assert(segDocs[idxSpan[idx]].docId() == doc);
         starget[idxSpan[idx]] = outputTerm(val, mr, output);
         if (present) present[idxSpan[idx]] = 1;
       };
-      StrColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
+      StrColReader::getValues(poolGuard.pool(), postingsReader, info, sortedDocs, valHandler);
     }
   } else {
     if (ord) {
-      TermsEnum tenum(poolGuard.pool(), postingsReader, *info);
+      TermsEnum tenum(poolGuard.pool(), postingsReader, info);
       auto valHandler = [&](size_t idx, int32_t doc, int32_t val, int64_t valIdx, int64_t numValues) {
         assert(segDocs[idxSpan[idx]].docId() == doc && val > 0);
         luxir::api::ArrStr& target = mtarget[idxSpan[idx]];
@@ -287,7 +287,7 @@ inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const 
         tenum.seekOrd((int32_t) val - 1);
         const_cast<std::string_view*>(target.v.data())[valIdx] = outputTerm((std::string_view)tenum.term(), mr, output);
       };
-      OrdColReader::getValues(postingsReader, *info, sortedDocs, valHandler);
+      OrdColReader::getValues(postingsReader, info, sortedDocs, valHandler);
     } else {
       auto valHandler = [&](size_t idx, int32_t doc, std::string_view val, int64_t valIdx, int64_t numValues) {
         assert(segDocs[idxSpan[idx]].docId() == doc);
@@ -295,9 +295,24 @@ inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const 
         if (valIdx == 0) build::allocArray(target.v, numValues, mr);
         const_cast<std::string_view*>(target.v.data())[valIdx] = outputTerm(val, mr, output);
       };
-      StrColReader::getMultiValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
+      StrColReader::getMultiValues(poolGuard.pool(), postingsReader, info, sortedDocs, valHandler);
     }
   }
+}
+
+template <typename Output>
+inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const DecodedFieldRecord* info, FieldType& fieldType,
+    std::span<RowIndex> rows, std::span<const segdoc> docs, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr, const Output& output) {
+  if (!info) return;
+  auto& postings = reader.segments()[docs[rows.front()].segment()].postingsReader();
+  auto* column = info->ordColumn();
+  if (column && !info->endValueRanks() && info->docsWithField != postings.maxDoc() &&
+      column->indexing == field_parts::OrdIndexing::RANK) [[unlikely]] {
+    retrieval::loadMappedRankOrdinals(req, postings, *info, rows, docs, single, multiple, present, mr, output);
+    return;
+  }
+  loadMappedStrColForSegment(postings, *info, fieldType, rows, docs, single, multiple, present, mr, output);
 }
 
 // The same load for a reader with cached images: dictionary lookups go through the batch.

@@ -14,6 +14,7 @@ class RetrievalBatch::Frontier {
   using Key = std::tuple<uintptr_t, PartKind, uint64_t, uint64_t>;
   ReadScope& scope;
   std::optional<ReadRound> round;
+  bool submitted = false; // A retained view can outlive the wave that filled it.
   std::pmr::map<Key, size_t> slots;
 
 public:
@@ -22,22 +23,20 @@ public:
     std::optional<size_t> slot; // Required range when the inline view was unavailable.
 
   public:
-    Probe(ReadScopeAccess& pins, Frontier& frontier, const ReadRange& range, bool probe) {
-      if (probe) {
-        if (auto view = pins.tryPin(range)) {
-          resident = *view;
-          return;
-        }
-      }
-      slot = frontier.require(range);
+    Probe(std::optional<ReadView> view, Frontier& frontier, const ReadRange& range) {
+      if (view) resident = *view;
+      else slot = frontier.require(range);
     }
+
+    Probe(ReadScopeAccess& pins, Frontier& frontier, const ReadRange& range, bool probe)
+        : Probe(probe ? pins.tryPin(range) : std::nullopt, frontier, range) {}
 
     ReadView view(const Frontier& frontier) const { return slot ? frontier.view(*slot) : resident; }
   };
 
   Frontier(ReadScope& scope, std::pmr::memory_resource& scratch) : scope(scope), slots(&scratch) {}
   size_t require(ReadRange range);
-  bool pending() const { return round.has_value(); }
+  bool pending() const { return round && !submitted; }
   void submit();
   std::exception_ptr wait(bool retryPinLimit);
   ReadView view(size_t slot) const { return round->view(slot); }

@@ -31,6 +31,13 @@ constexpr RetrievalBatch::Destination::Writer ordinalWriter() {
 }
 
 template<class Output>
+inline RetrievalBatch::OrdinalOutput ordinalDestination(FieldType& fieldType, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& memory) {
+  return {single, multiple, present, &memory, ordinalWriter<Output>(),
+          std::is_same_v<Output, IpValueOutput> ? fieldType.name() : std::string_view()};
+}
+
+template<class Output>
 [[gnu::always_inline]] inline void writeOrdinal(RetrievalBatch& batch, RetrievalBatch::Dictionary& dict,
     int32_t ord, std::string_view& slot, std::pmr::memory_resource& memory, const Output& output,
     auto&& schemaSource) {
@@ -45,25 +52,25 @@ template<class Output>
   }
 }
 
-template<bool Multiple, auto Read, class Output, class Miss>
-[[gnu::always_inline]] inline bool loadOrdinalRows(auto& ordinals, const Miss& miss, FieldType& fieldType,
-    std::span<uint32_t> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
-    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
-    const Output& output, RetrievalBatch& retrieval, RetrievalBatch::Dictionary& dictionary) {
-  using Ordinals = std::remove_cvref_t<decltype(ordinals)>;
+template<bool Multiple, auto Read, bool Positive, bool Poll, class Output, class Miss>
+[[gnu::always_inline]] inline bool scatterOrdinalRows(auto& ordinals, const Miss& miss, FieldType& fieldType,
+    auto&& rows, std::span<std::string_view> single, std::span<api::ArrStr> multiple, uint8_t* present,
+    std::pmr::memory_resource& mr, const Output& output, RetrievalBatch& retrieval,
+    RetrievalBatch::Dictionary& dictionary) {
   constexpr bool point = !std::is_same_v<Miss, std::nullptr_t>;
   bool knownPresent = false;
-  for (auto row : rows) {
-    int32_t doc = segDocs[row].docId();
-    int32_t ord = (ordinals.*Read)(doc);
+  uint32_t pos = 0;
+  for (auto [row, index] : rows) {
+    if constexpr (Poll) if (!(pos++ & 127)) retrieval.checkCancelled();
+    int32_t ord = (ordinals.*Read)(index);
     if constexpr (point) {
-      if (ord == 0 || ord == Ordinals::MISS) [[unlikely]] {
-        if (ord) miss(doc, row);
+      if (ord <= 0) [[unlikely]] {
+        if (ord) miss(index, row);
         continue;
       }
       knownPresent = true;
-    } else if (!ord) {
-      continue;
+    } else if constexpr (!Positive) {
+      if (!ord) continue;
     }
     auto& slot = ordinalSlot<Multiple>(row, single, multiple, mr);
     writeOrdinal(retrieval, dictionary, ord, slot, mr, output, [&] { return fieldType.name(); });
@@ -71,6 +78,38 @@ template<bool Multiple, auto Read, class Output, class Miss>
   }
   return knownPresent;
 }
+
+template<bool Multiple, auto Read, bool Positive>
+[[gnu::noinline]] bool pollOrdinalRows(auto&&... args) {
+  return scatterOrdinalRows<Multiple, Read, Positive, true>(args...);
+}
+
+template<bool Multiple, auto Read, bool Positive = false>
+[[gnu::always_inline]] inline bool loadOrdinalRows(auto& ordinals, const auto& miss, FieldType& fieldType,
+    auto&& rows, std::span<std::string_view> single, std::span<api::ArrStr> multiple, uint8_t* present,
+    std::pmr::memory_resource& mr, const auto& output, RetrievalBatch& retrieval, RetrievalBatch::Dictionary& dictionary) {
+  if (rows.size() > 128 && retrieval.cancellable()) [[unlikely]] {
+    return pollOrdinalRows<Multiple, Read, Positive>(ordinals, miss, fieldType, rows, single, multiple, present,
+                                                     mr, output, retrieval, dictionary);
+  }
+  return scatterOrdinalRows<Multiple, Read, Positive, false>(ordinals, miss, fieldType, rows, single, multiple,
+                                                              present, mr, output, retrieval, dictionary);
+}
+
+struct OrdinalRow {
+  uint32_t row;
+  int32_t index;
+};
+
+inline auto docOrdinalRows(std::span<const uint32_t> rows, std::span<const segdoc> docs) {
+  return rows | std::views::transform([docs](auto row) { return OrdinalRow{row, docs[row].docId()}; });
+}
+
+template<class Output>
+void loadRankedPointOrdinals(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& info,
+    FieldType& fieldType, RetrievalBatch::RankedRows&& rows, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
+    const Output& output, RetrievalBatch& retrieval);
 
 template<class Output>
 void loadPointOrdinals(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& info,

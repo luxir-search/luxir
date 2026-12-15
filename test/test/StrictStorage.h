@@ -51,6 +51,8 @@ public:
   explicit StrictStorageCounters(uint64_t chunkBytes = 64ULL << 10, double mergeAmplification = 1.25,
                                  bool headroom = false, std::shared_ptr<AllocationAccount> account = {});
   uint64_t sourceReads() const;
+  uint64_t sourceCalls() const;
+  uint64_t sourceBytes() const;
   ReadCounts readCounts() const;
   uint64_t discardUnpinned(); // Reference churn or a forced production eviction pass; returns bytes discarded.
   void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);

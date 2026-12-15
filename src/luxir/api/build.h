@@ -58,7 +58,7 @@ T* allocArray(std::span<const T>& target, std::size_t n, std::pmr::memory_resour
 }
 
 // Copy a transient string/bytes range into the arena and return a stable view.
-inline std::string_view arenaStr(std::pmr::memory_resource& mr, std::string_view s) {
+[[gnu::always_inline]] inline std::string_view arenaStr(std::pmr::memory_resource& mr, std::string_view s) {
   if (s.empty()) return {};
   char* p = (char*)mr.allocate(s.size(), 1);
   std::memcpy(p, s.data(), s.size());

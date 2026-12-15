@@ -26,7 +26,20 @@ class ReadScopeAccess {
     return create(scope, core);
   }
   static ReadView fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind);
+  Entry* enrolledOwner(const InputFile& file) {
+    if (!lastOwner || lastOwner->core != file.imageCore) {
+      auto* state = scope.impl.load(std::memory_order_acquire);
+      if ((uintptr_t)state <= 2) return nullptr;
+      auto* entry = state->find(file.imageCore);
+      if (!entry) return nullptr;
+      lastOwner = entry;
+    }
+    return lastOwner;
+  }
 public:
+  struct LocalRead;
+  struct ScopedPin;
+
   explicit ReadScopeAccess(ReadScope& scope) : scope(scope) {}
 
   Entry& owner(InputFile& file) {
@@ -38,16 +51,12 @@ public:
   bool canProbeWhole(const ReadPart& part) {
     const auto& file = *part.input;
     if (file.directImage) return true;
-    if (!lastOwner || lastOwner->core != file.imageCore) {
-      auto* state = scope.impl.load(std::memory_order_acquire);
-      if ((uintptr_t)state <= 2) return false;
-      auto* entry = state->find(file.imageCore);
-      if (!entry) return false;
-      lastOwner = entry;
-    }
-    return lastOwner->headroom();
+    auto* entry = enrolledOwner(file);
+    return entry && entry->headroom();
   }
 
+  // Borrow an already protected view for the lifetime of this scope.
+  std::optional<ReadView> tryHeld(const ReadRange& range);
   std::optional<ReadView> tryPin(const ReadRange& range);
 
   // One native file for a synchronous cursor. The request and open input outlive node return.
@@ -135,6 +144,16 @@ public:
                                                      Fallback fallback = {}) {
       return tryBind<true>(part, start, bytes, fallback);
     }
+    // A fitted native miss is final. Empty loans and oversized ranges use the scoped path.
+    template<bool Promote = false>
+    [[gnu::always_inline]] const char* tryBindScoped(ReadScopeAccess& pins, ScopedPin& fallback,
+                                                    const ReadPart& part, uint64_t start, uint64_t bytes) {
+      if (auto* data = tryBind<Promote>(part, start, bytes, Decline())) return data;
+      return bindScoped(pins, fallback, part, start, bytes);
+    }
+    // The slow continuation after a failed native bind.
+    const char* bindScoped(ReadScopeAccess& pins, ScopedPin& fallback, const ReadPart& part,
+                           uint64_t start, uint64_t bytes);
     // End the scratch borrow without returning the loan or clearing a current view.
     void resetScratch() noexcept { if (records) records.resetScratch(); }
     void reset() noexcept { records.reset(); }
@@ -178,6 +197,27 @@ public:
     if (auto view = tryChecked(entry, file, extent, kind)) return *view;
     return fill(scope, entry, file, extent, kind);
   }
+};
+
+// Replaceable pins for readers whose file lacks native item loans.
+struct ReadScopeAccess::LocalRead {
+  ReadScope scope;
+  ReadScopeAccess access;
+
+  explicit LocalRead(ReadScopeAccess& request)
+      : scope(request.scope.scopeRole, request.scope.account), access(scope) {}
+};
+
+// A cursor owns each fallback view until replacement or release.
+struct ReadScopeAccess::ScopedPin {
+  std::optional<LocalRead> local;
+  cache::ResidentBorrow borrowed;
+
+  void reset() noexcept {
+    borrowed.reset();
+    local.reset();
+  }
+  std::optional<ReadView> tryPin(ReadScopeAccess& pins, const ReadRange& range);
 };
 
 } // namespace luxir

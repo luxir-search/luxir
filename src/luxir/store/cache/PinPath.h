@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <memory>
 #include <new>
 #include <optional>
@@ -358,6 +359,9 @@ struct PinFile {
   uint64_t chargeFor(CoverSet::Delta delta, uint32_t last) const noexcept {
     return ((uint64_t)delta.chunks << shift) - (delta.last && last + 1 == chunks ? chunkBytes() - tailCharge : 0);
   }
+  bool fitsResidentSlot(uint32_t first, uint32_t last) const noexcept {
+    return last - first < (kResidentReadBytes >> shift) || chargeFor(first, last + 1) <= kResidentReadBytes;
+  }
   bool statesResident(uint32_t first, uint32_t last) const noexcept {
     uint64_t word = first >> 3;
     uint64_t lastWord = last >> 3;
@@ -412,7 +416,6 @@ class ItemRecords {
   PinFile* image = nullptr; // Immutable native geometry for the bound file.
   Node* node = nullptr; // Non-null while this cursor owns the node's loan.
   uint32_t home = 0; // The worker's pool shard, independent of the request ledger's shard.
-  uint32_t maxChunks = 0; // Full chunks that fit the byte limit.
   uint32_t spare = 0; // The slot that can be replaced without losing the current view.
 
   struct Published {
@@ -426,8 +429,6 @@ class ItemRecords {
   Published published[2]; // Single-writer copies of the successfully published slots.
 
   [[gnu::cold]] const char* declineScratch() noexcept;
-  // The caller holds the node lock and has already published the scratch record.
-  [[gnu::cold]] bool rescueScratch(uint32_t first, uint32_t last) noexcept;
 
   template<bool Promote>
   [[gnu::always_inline]] const char* tryBind(uint64_t offset, uint64_t bytes) noexcept {
@@ -444,14 +445,16 @@ class ItemRecords {
       if constexpr (Promote) spare ^= 1;
       return file.base + offset;
     }
-    if (last - first >= maxChunks && file.chargeFor(first, last + 1) > kResidentReadBytes) [[unlikely]] {
+    if (!file.fitsResidentSlot(first, last)) [[unlikely]] {
       return declineScratch();
     }
     {
       SpinGuard guard(node->itemLock);
       node->recs[spare] = {file.id, first, last};
-      if (first != last || stateAt(file.states, first) != RESIDENT) [[unlikely]] {
-        if (!rescueScratch(first, last)) return nullptr;
+      if (!file.residentOrRescue(first, last)) [[unlikely]] {
+        node->recs[spare].file = kNoFile;
+        published[spare].first = UINT32_MAX;
+        return nullptr;
       }
     }
     published[spare] = {first, last};
@@ -495,6 +498,26 @@ struct PinLedger {
   bool holds(uint64_t key, uint32_t last) const noexcept {
     return index.covers(key, last) || (parentIndex && parentIndex->covers(key, last));
   }
+  bool holds(const PinFile& file, uint32_t first, uint32_t last) const noexcept {
+    return holds(CoverIndex::key(file.id, first), last);
+  }
+};
+
+// Temporary resident coverage using a free record in an enrolled request ledger.
+class ResidentBorrow {
+  Group* group = nullptr; // The parent request outlives the borrow.
+  Node* node = nullptr; // A borrowed record stays outside the ledger's coverage index.
+  uint32_t slot = 0;
+
+public:
+  ResidentBorrow() = default;
+  ResidentBorrow(const ResidentBorrow&) = delete;
+  ResidentBorrow& operator=(const ResidentBorrow&) = delete;
+  ~ResidentBorrow() { reset(); }
+
+  enum class Decline { MISS, NEEDS_CHARGE };
+  void reset() noexcept;
+  std::expected<ReadView, Decline> tryBind(PinLedger& ledger, PinFile& file, const ReadExtent& extent, bool entitled);
 };
 
 // The chunks an extent's protected bytes lie in, and the key of a record that starts there.

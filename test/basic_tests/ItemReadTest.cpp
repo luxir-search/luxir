@@ -161,6 +161,54 @@ TEST(ItemReadTest, RefusedCheckoutLeavesOrdinaryPinsAvailable) {
   EXPECT_EQ(before.fetches, cache->stats().fetches);
 }
 
+TEST(ItemReadTest, ExhaustedCheckoutCannotPublishSlackAcrossTwoChunks) {
+  constexpr uint64_t physical = cache::kResidentReadBytes;
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  auto metadata = std::make_shared<StorageMemory>(budget);
+  cache::CacheOptions options;
+  options.headroom = false;
+  options.chunkBytes = physical;
+  options.reclaimReserveBytes = 0;
+  auto cache = std::make_shared<cache::RangeCache>(options, std::make_shared<StorageAllocationAccount>(metadata));
+  auto bytes = std::make_shared<char[]>(3 * physical);
+  auto account = std::make_shared<Entitlement>();
+  auto source = std::make_shared<RAMReadSource>(bytes, 3 * physical, ReadIdentity{"test", "item", "record", "1"});
+  CachedInputFile file(cache, source, nullptr);
+  ReadPart part = ReadPart::wholeFile(file, PartKind::COLUMN_INDEX);
+  auto crossing = part.subrange(2 * physical - 32, 32);
+  ASSERT_FALSE(ReadScopeAccess::ItemRead::fitsSlot(crossing));
+  ReadScope request(ReadRole::REQUEST, account);
+  ReadScopeAccess pins(request);
+  request.pin(part.subrange(0, 1));
+  {
+    ReadScope warm(ReadRole::OPERATION, {});
+    warm.pin(crossing);
+  }
+  StorageCharge reserve(metadata, budget - metadata->bytes());
+  std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
+  for (;;) {
+    auto loan = std::make_unique<ReadScopeAccess::ItemRead>(pins, file, 1);
+    if (!*loan) break;
+    loans.push_back(std::move(loan));
+  }
+  auto handle = cache->open(source->identity(), source->size(), source, {});
+  auto& image = *cache::pinFile(*handle);
+  {
+    ReadScopeAccess::ScopedPin active;
+    ASSERT_TRUE(active.tryPin(pins, part.subrange(physical, 32)));
+    cache::ResidentBorrow crossingBorrow;
+    // The host slot path cannot publish this record even though both chunks are resident.
+    auto result = crossingBorrow.tryBind(*pins.owner(file).pin, image, crossing.extent(), true);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(cache::ResidentBorrow::Decline::NEEDS_CHARGE, result.error());
+    EXPECT_EQ(physical, cache->reclaim(3 * physical, true));
+    EXPECT_EQ(cache::RESIDENT, cache::stateAt(image.states, 1));
+    EXPECT_EQ(cache::ABSENT, cache::stateAt(image.states, 2));
+  }
+  EXPECT_EQ(physical, cache->reclaim(3 * physical, true));
+  EXPECT_EQ(cache::RESIDENT, cache::stateAt(image.states, 0));
+}
+
 TEST(ItemReadTest, AdjacentViewsShareOneRecord) {
   CacheImage f;
   f.warm();

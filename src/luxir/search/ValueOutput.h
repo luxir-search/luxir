@@ -130,7 +130,8 @@ void renderValue(api::Val& value, const Output& output) {
 }
 
 template <typename Output>
-std::string_view outputTerm(std::string_view value, std::pmr::memory_resource& mr, const Output& output) {
+[[gnu::always_inline]] inline std::string_view outputTerm(
+    std::string_view value, std::pmr::memory_resource& mr, const Output& output) {
   if constexpr (std::is_same_v<Output, NativeValueOutput>) return api::build::arenaStr(mr, value);
   else return output(value);
 }

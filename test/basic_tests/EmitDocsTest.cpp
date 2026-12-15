@@ -387,12 +387,20 @@ TEST_F(EmitDocsTest, resumedColdIdPageChecksOnlyTheRequestStopToken) {
     counts->discardUnpinned();
     auto sourceBefore = counts->sourceReads();
     std::vector<std::vector<PartKind>> rounds;
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+      rounds.emplace_back();
+      return nullptr;
+    });
     counts->observeRounds([&](std::span<const cache::CacheRead> required) {
-      auto& kinds = rounds.emplace_back();
+      ASSERT_FALSE(rounds.empty());
+      auto& kinds = rounds.back();
       for (const auto& read : required) kinds.push_back(read.kind);
       if (stop && std::ranges::contains(kinds, PartKind::TERM_OFFSETS)) stopSource.request_stop();
     });
-    auto clear = scope_guard([&] { counts->observeRounds({}); });
+    auto clear = scope_guard([&] {
+      counts->observeRounds({});
+      Signal::unlisten("retrievalReadWave");
+    });
     oneapi::tbb::task_group_context context(oneapi::tbb::task_group_context::isolated);
     oneapi::tbb::task_group group(context);
     EXPECT_EQ(oneapi::tbb::canceled, group.run_and_wait([&] {

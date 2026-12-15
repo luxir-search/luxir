@@ -24,13 +24,15 @@ struct RetrievalBatch::SparsePresence {
   using Group = BitmapLocator::Group;
 
   struct Input {
-    const SparseNumericInput& run;
+    RetrievalBatch& batch;
+    const PresenceInput& run;
     ReadPart part; // Original typed bitmap extent, used for all subranges.
     BitmapLocator locator;
     BitmapLocator::RankOrder order;
+    uint32_t visited = 0; // Membership probes and emitted destinations.
 
-    Input(const SparseNumericInput& run, ReadPart part)
-        : run(run), part(part),
+    Input(RetrievalBatch& batch, const PresenceInput& run, ReadPart part)
+        : batch(batch), run(run), part(part),
           locator(part.whole().extent().length(), run.reader.maxDoc(), run.field.docsWithField,
                   segmentReadContext(run.reader.core(), run.field, run.field.docsBitmap().location.filenum())) {
       if (!run.field.endValueRanks() && run.field.docsWithField != run.field.numValues) {
@@ -40,15 +42,17 @@ struct RetrievalBatch::SparsePresence {
       if (!run.ranks.empty()) {
         const auto& last = run.ranks.back();
         order.doc = (uint32_t)run.docs[last.row].docId();
-        order.rank = last.rank;
+        order.rank = last.index;
       }
     }
 
     ReadRange range(Range range) const { return part.subrange(range.offset, range.bytes); }
     uint32_t doc(size_t i) const { return (uint32_t)run.docs[run.rows[i]].docId(); }
-    auto docs() const { return [this](size_t i) { return doc(i); }; }
+    void poll() { if (!(++visited & 127)) batch.checkCancelled(); }
+    auto docs() { return [this](size_t i) { poll(); return doc(i); }; }
     auto emit() {
       return [this](size_t i, uint32_t rank) {
+        poll();
         auto& ranks = run.ranks;
         // Size the first allocation from density, only once a row is present.
         if (ranks.empty()) {
@@ -325,59 +329,59 @@ struct RetrievalBatch::SparsePresence {
   }
 };
 
-bool RetrievalBatch::readSparsePresenceWhole(ReadScopeAccess& pins, ReadPart part, const SparseNumericInput& input) {
+bool RetrievalBatch::readSparsePresenceWhole(ReadScopeAccess& pins, ReadPart part, const PresenceInput& input) {
   auto range = part.whole();
   auto view = pins.tryPin(range);
   if (!view) return false;
   Signal::emit("retrievalNumericView", &req, &range);
-  SparsePresence::Input(input, part).whole(*view);
+  SparsePresence::Input(*this, input, part).whole(*view);
   return true;
 }
 
 size_t RetrievalBatch::readSparsePresenceLocal(ReadPart part, ReadScopeAccess::ItemRead& item,
-                                                const SparseNumericInput& input) {
-  SparsePresence::Input presence(input, part);
-  bool whole = ReadScopeAccess::fitsOneChunk(part.whole());
-  auto observe = [&](BitmapLocator::Range range) {
+                                                const PresenceInput& input) {
+  SparsePresence::Input presence(*this, input, part);
+  ReadScopeAccess pins(req.readScope);
+  ReadScopeAccess::ScopedPin directory, container;
+  auto probe = [&]<bool Directory>(ReadScopeAccess::ScopedPin& pin, BitmapLocator::Range range) -> std::optional<ReadView> {
+    auto* bytes = item.tryBindScoped<Directory>(pins, pin, part, range.offset, range.bytes);
+    if (!bytes) return {};
     if (Signal::observed()) {
       auto typed = presence.range(range);
       Signal::emit("retrievalNumericView", &req, &typed);
     }
+    return ReadView(bytes, range.bytes);
   };
-  if (item) {
-    auto tailRead = [&](BitmapLocator::Range range) -> std::optional<ReadView> {
-      // Hold the directory while each copied descriptor drives a scratch bind.
-      auto* data = item.tryBindCurrent(part, range.offset, range.bytes);
-      if (!data) return {};
-      observe(range);
-      return ReadView(data, range.bytes);
-    };
-    auto scratchRead = [&](BitmapLocator::Range range) -> std::optional<ReadView> {
-      auto* data = item.tryBindScratch(part, range.offset, range.bytes);
-      if (!data) return {};
-      observe(range);
-      return ReadView(data, range.bytes);
-    };
-    return presence.resident(whole, tailRead, scratchRead);
-  }
-  auto scope = req.makeReadScope();
-  ReadScopeAccess pins(scope);
-  auto probe = [&](BitmapLocator::Range range) {
-    auto view = pins.tryPin(presence.range(range));
-    if (view) observe(range);
-    return view;
-  };
-  return presence.resident(whole, probe, probe);
+  return presence.resident(ReadScopeAccess::fitsOneChunk(part.whole()),
+      [&](auto range) { return probe.template operator()<true>(directory, range); },
+      [&](auto range) {
+        container.reset();
+        return probe.template operator()<false>(container, range);
+      });
 }
 
-void RetrievalBatch::resolveSparsePresence(std::span<const SparseNumericInput> runs) {
+RetrievalBatch::OrdinalPresence RetrievalBatch::ordinalPresence(PostingsReader& reader,
+    const DecodedFieldRecord& field, std::span<const uint32_t> rows, std::span<const segdoc> docs) {
+  OrdinalPresence presence{RankedRows(&scratch), 0};
+  if (!req.hasReadPinLimit()) {
+    ReadScopeAccess pins(req.readScope);
+    auto part = reader.core().part(field.docsBitmap(), PartKind::DOCS_BITMAP);
+    ReadScopeAccess::ItemRead item;
+    if (!part.directlyMapped()) item.open(pins, part.whole().file());
+    presence.consumed = readSparsePresenceLocal(part, item, {reader, field, rows, docs, presence.ranked});
+  }
+  checkCancelled();
+  return presence;
+}
+
+void RetrievalBatch::resolveSparsePresence(std::span<const PresenceInput> runs) {
   std::pmr::vector<SparsePresence::Input> inputs(&scratch);
   std::pmr::vector<SparsePresence::Tail> tails(&scratch);
   inputs.reserve(runs.size());
   tails.reserve(runs.size());
   for (const auto& run : runs) {
     auto part = run.reader.core().part(run.field.docsBitmap(), PartKind::DOCS_BITMAP);
-    auto& input = inputs.emplace_back(run, part);
+    auto& input = inputs.emplace_back(*this, run, part);
     tails.push_back({&input, ReadScopeAccess::fitsOneChunk(part.whole())});
   }
   SparsePresence(*this).run(tails);

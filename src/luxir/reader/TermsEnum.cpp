@@ -26,6 +26,13 @@ field_parts::Slice runExtent(field_parts::Slice run, int64_t base, uint64_t star
 
 } // namespace
 
+void TermsEnum::bindCoveredBlock(int32_t ordinal, const char* blocks, const char* offsets) {
+  auto block = blockForOrd(ordinal);
+  auto [start, bytes] = blockExtent(block.ordinal, offsets, offsetBit(block.ordinal));
+  bindBlock(block, ReadView(blocks + start, (size_t)bytes));
+  advanceOrdInBlock(ordinal);
+}
+
 void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
   if (targetOrd < 0 || targetOrd >= totals.numTerms) throw SegmentCorruptError("column ordinal exceeds dictionary");
   if (targetOrd < startingOrd || targetOrd > startingOrd + maxOrdInBlock) {

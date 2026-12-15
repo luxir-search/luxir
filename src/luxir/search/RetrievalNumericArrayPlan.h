@@ -72,7 +72,7 @@ struct RetrievalBatch::NumericArrayPlan {
       }
     };
     if (field.docsBitmap()) {
-      collect(input.ranked.size(), [&](size_t i) { return input.ranked[i].rank; });
+      collect(input.ranked.size(), [&](size_t i) { return input.ranked[i].index; });
     } else {
       if (field.docsWithField != input.reader.maxDoc()) context.invalid("missing array docs bitmap");
       collect(input.rows.size(), [&](size_t i) { return (uint32_t)input.docs[input.rows[i]].docId(); });

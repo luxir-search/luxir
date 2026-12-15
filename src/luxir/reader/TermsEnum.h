@@ -46,7 +46,7 @@ class TermsEnum {
   static constexpr size_t COPY_SLACK = 16;
   static constexpr size_t TERM_BUFFER_BYTES =
       PackedTerm::getMemSize(PackedTerm::MAX_BYTES) + COPY_SLACK;
-  void copyIntoTerm(char* dst, const char* src, size_t len) {
+  LUXIR_INLINE void copyIntoTerm(char* dst, const char* src, size_t len) {
     assert(dst >= (char*) currTerm.ptr()
            && dst + std::max(len, COPY_SLACK) <= (char*) currTerm.ptr() + TERM_BUFFER_BYTES);
     if (len <= COPY_SLACK) memcpy(dst, src, COPY_SLACK);
@@ -253,8 +253,17 @@ public:
     return {firstBit / 8, (endBit + 7) / 8 - firstBit / 8};
   }
 
+  struct BlockExtent {
+    uint64_t start = 0;
+    uint64_t bytes = 0; // Zero denotes an unresolved extent.
+  };
+
+  BlockExtent blockExtent(int32_t blockOrdinal, const char* offsets) const {
+    return blockExtent(blockOrdinal, offsets, offsetBit(blockOrdinal));
+  }
+
   // Offsets were checked when pinned. Return a validated extent relative to the blocks part.
-  std::pair<uint64_t, uint64_t> blockExtent(int32_t blockOrdinal, const char* offsets, uint64_t firstBit) const {
+  BlockExtent blockExtent(int32_t blockOrdinal, const char* offsets, uint64_t firstBit) const {
     uint64_t dictionaryBytes = termData->dictionaryBytes;
     uint64_t start = 0;
     uint64_t end = dictionaryBytes;
@@ -1254,13 +1263,27 @@ public:
 
   // Positions at a zero-based ordinal at or after the cursor in the bound block.
   void advanceOrdInBlock(int64_t targetOrd) {
-    assert(targetOrd >= ord() && targetOrd <= startingOrd + maxOrdInBlock);
-    while (ord() < targetOrd) {
-      readNextTermInBlock();
-    }
-    sharedLen = 0;
-    assert(ord() == targetOrd);
+    int64_t local = targetOrd - startingOrd;
+    assert(local >= ordInBlock && local <= maxOrdInBlock);
+    advanceLocalOrd(local);
   }
+
+private:
+  [[gnu::always_inline]] void advanceLocalOrd(int64_t local) {
+    while (ordInBlock < local) readNextTermInBlock();
+    sharedLen = 0;
+    assert(ordInBlock == local);
+  }
+
+public:
+
+  // The caller owns the complete dictionary views for this cursor.
+  void seekOrdCovered(int32_t ordinal, const char* blocks, const char* offsets) {
+    if (seekOrdInBoundBlock(ordinal)) return;
+    bindCoveredBlock(ordinal, blocks, offsets);
+  }
+
+  void bindCoveredBlock(int32_t ordinal, const char* blocks, const char* offsets);
 
   // Reposition using only the bound block, including a rewind to its saved first term.
   [[gnu::always_inline]] bool seekOrdInBoundBlock(int64_t targetOrd) {
@@ -1272,7 +1295,7 @@ public:
       ordInBlock = 0;
       suffixCursor = suffixBlob;
     }
-    advanceOrdInBlock(targetOrd);
+    advanceLocalOrd(local);
     return true;
   }
 

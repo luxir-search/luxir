@@ -26,7 +26,9 @@
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/OrdinalReadObserver.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/search/EmitDocs.h"
 #include "luxir/search/RetrievalBatch.h"
+#include "luxir/search/RetrievalBatchParts.h"
 #include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/cache/CacheDirectory.h"
@@ -38,6 +40,7 @@
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
 #include "test/TestReadScope.h"
+#include "test/StrictStorage.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -860,6 +863,177 @@ static void BM_FieldLoad(benchmark::State& state, const char* name, OrdFixtureFo
   state.counters["payload_bytes"] = ord.valuesBytes;
   measurePage(state, index, request);
 }
+
+// Retrieval-only source measurements. Build outside timing and verify every warm repeat.
+static void BM_ColdRankPage(benchmark::State& state, OrdFixtureFormat encoding, const char* field,
+                            bool wide, bool mixed, bool mappedDictionary = false) {
+  if (luxir::unit_tests) {
+    state.SkipWithMessage("cold rank source matrix runs in benchmark mode");
+    return;
+  }
+  int32_t segments = (int32_t)state.range(0);
+  int32_t segmentDocs = wide ? 491520 : 49152;
+  auto name = std::format("cold_rank_{}_{}", (int)encoding, wide);
+  CollectionHelper helper(name);
+  auto writer = helper.getIndexWriter();
+  std::vector<int32_t> shape(10, segmentDocs);
+  if (!helper.indexMatchesShape(shape)) {
+    helper.clear();
+    writer = helper.getIndexWriter();
+    writer->setMergeFactor(32);
+    writer->perInverterRamBytes = 512ULL << 20;
+    auto previous = OrdColWriter::setFormatOverrideForTests(encoding);
+    auto restore = scope_guard([&] { OrdColWriter::setFormatOverrideForTests(previous); });
+    std::vector<Doc> docs;
+    docs.reserve(segmentDocs);
+    for (int32_t doc = 0; doc < segmentDocs; ++doc) {
+      auto row = flatdoc("id", std::to_string(doc));
+      if (doc % 4 == 0) {
+        int32_t key = (doc / 4 * 2399) % (segmentDocs / 4);
+        SplitMix64 random(key);
+        row.emplace_back("small_s", std::format("{:04}", key % 1024));
+        auto term = std::format("{:05}-{:016x}{:016x}", key, random(), random());
+        if (wide) std::format_to(std::back_inserter(term), "{:016x}{:016x}", random(), random());
+        row.emplace_back("large_s", std::move(term));
+      }
+      docs.push_back(std::move(row));
+    }
+    for (int32_t segment = 0; segment < 10; ++segment) {
+      for (int32_t doc = 0; doc < segmentDocs; ++doc) docs[doc][0].val = std::to_string(segment * segmentDocs + doc);
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+  }
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto source = std::shared_ptr<Directory>(writer, &writer->dir);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ(10u, direct->segments().size());
+  auto& oracle = direct->segments().front().postingsReader();
+  auto& info = *oracle.fieldInfo(field);
+  bool dense = std::string_view(field) == "id";
+  bool predicted = encoding == OrdFixtureFormat::PREDICTED;
+  ASSERT_EQ(predicted, info.ordColumn()->mode == field_parts::OrdMode::PREDICTED);
+  ASSERT_FALSE(info.endValueRanks());
+  if (!dense) {
+    ASSERT_EQ(field_parts::OrdIndexing::RANK, info.ordColumn()->indexing);
+    ASSERT_EQ(std::string_view(field) == "small_s",
+              retrieval::demandWholeDictionary(info.terms()->dictionaryBlocks(), info.termBlockOffsets()));
+    ASSERT_EQ(!wide || std::string_view(field) == "small_s", info.termBlockOffsets().bytes <= retrieval::WHOLE_OFFSETS_BYTES);
+  }
+
+  std::vector<segdoc> hits;
+  std::array<RowIndex, 10> order;
+  std::iota(order.begin(), order.end(), 0);
+  for (int32_t i = 0; i < 10; ++i) hits.emplace_back(i * segments / 10, segmentDocs / 3 + i * 640);
+  auto project = [&](const auto& index, bool cached) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    ReadFrameBinding binding({&req->readScope, &req->control});
+    RetrievalBatch batch(*req);
+    std::array<std::string_view, 20> values{};
+    std::array<uint8_t, 20> present{};
+    size_t output = 0;
+    for (auto fieldName : {mixed ? "id" : field, mixed ? field : ""}) {
+      if (!*fieldName) break;
+      auto& type = *index->schema()->getFieldTypePtr(fieldName);
+      for (int32_t segment = 0; segment < segments; ++segment) {
+        auto selected = std::span(order).subspan(segment * 10 / segments, 10 / segments);
+        auto* record = index->segments()[segment].postingsReader().fieldInfo(fieldName);
+        auto target = std::span(values).subspan(output, 10);
+        if (cached) {
+          loadCachedStrColForSegment(*req, *index, record, type, selected, hits, target, {}, present.data() + output,
+                                     req->mr, NativeValueOutput(), batch);
+        } else {
+          loadStrColForSegment(*req, *index, record, type, selected, hits, target, {}, present.data() + output,
+                               req->mr, NativeValueOutput());
+        }
+      }
+      output += 10;
+    }
+    batch.resolve();
+    EXPECT_EQ(0u, req->readPinnedBytes());
+    EXPECT_TRUE(std::ranges::all_of(std::span(present).first(output), [](uint8_t flag) { return flag == 1; }));
+    return std::vector<std::string>(values.begin(), values.begin() + output);
+  };
+  auto expected = project(direct, false);
+
+  class SourceDirectory : public StrictDirectory {
+    std::string mapped;
+  public:
+    SourceDirectory(std::shared_ptr<Directory> source, std::shared_ptr<StrictStorageCounters> counts, std::string mapped)
+        : StrictDirectory(std::move(source), std::move(counts), StrictWholeFiles::DENY), mapped(std::move(mapped)) {}
+    std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options) override {
+      return name == mapped ? delegate->openFile(name, options) : StrictDirectory::openFile(name, options);
+    }
+  };
+  std::string mapped;
+  if (mappedDictionary) {
+    auto file = info.terms()->dictionaryBlocks().location.filenum();
+    ASSERT_NE(file, info.ordColumn()->location.filenum());
+    ASSERT_NE(file, info.docsBitmap().location.filenum());
+    mapped = Postings::getIndexFileName(oracle.core().segmentName(), file);
+  }
+  uint64_t waves = 0, waits = 0, calls = 0, ops = 0, bytes = 0;
+  for (auto _ : state) {
+    state.PauseTiming();
+    auto old = std::exchange(StrictStorageCounters::productionEngine, true);
+    auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+    StrictStorageCounters::productionEngine = old;
+    SourceDirectory directory(source, counts, mapped);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    uint64_t beforeCalls = counts->sourceCalls(), beforeOps = counts->sourceReads(), beforeBytes = counts->sourceBytes();
+    std::vector<uint64_t> submitted;
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+      submitted.push_back(counts->sourceReads());
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("retrievalReadWave"); });
+    state.ResumeTiming();
+    auto actual = project(cached, true);
+    state.PauseTiming();
+    EXPECT_EQ(expected, actual);
+    waves += submitted.size();
+    submitted.push_back(counts->sourceReads());
+    waits += std::ranges::count_if(submitted | std::views::pairwise, [](const auto& pair) {
+      return std::get<0>(pair) != std::get<1>(pair);
+    });
+    calls += counts->sourceCalls() - beforeCalls;
+    ops += counts->sourceReads() - beforeOps;
+    bytes += counts->sourceBytes() - beforeBytes;
+    auto warmCalls = counts->sourceCalls(), warmBytes = counts->sourceBytes();
+    EXPECT_EQ(expected, project(cached, true));
+    EXPECT_EQ(warmCalls, counts->sourceCalls());
+    EXPECT_EQ(warmBytes, counts->sourceBytes());
+    state.ResumeTiming();
+  }
+  state.counters["waves"] = (double)waves / state.iterations();
+  state.counters["waits"] = (double)waits / state.iterations();
+  state.counters["source_calls"] = (double)calls / state.iterations();
+  state.counters["source_ops"] = (double)ops / state.iterations();
+  state.counters["source_bytes"] = (double)bytes / state.iterations();
+}
+
+#define COLD_RANK(Name, Mode, Field, Wide, Mixed) \
+  LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, Name, OrdFixtureFormat::Mode, Field, Wide, Mixed, false)->Arg(1)->Arg(10)
+COLD_RANK(direct_small, DIRECT, "small_s", false, false);
+COLD_RANK(direct_offsets, DIRECT, "large_s", false, false);
+COLD_RANK(direct_wide, DIRECT, "large_s", true, false);
+COLD_RANK(predicted_small, PREDICTED, "small_s", false, false);
+COLD_RANK(predicted_offsets, PREDICTED, "large_s", false, false);
+COLD_RANK(predicted_wide, PREDICTED, "large_s", true, false);
+#undef COLD_RANK
+LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, predicted_mapped_dictionary,
+    OrdFixtureFormat::PREDICTED, "large_s", true, false, true)->Arg(1);
+LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, direct_dense_control,
+    OrdFixtureFormat::DIRECT, "id", false, false, false)->Arg(10);
+LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, direct_mixed,
+    OrdFixtureFormat::DIRECT, "small_s", false, true, false)->Arg(10);
+LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, predicted_dense_control,
+    OrdFixtureFormat::PREDICTED, "id", false, false, false)->Arg(10);
+LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, predicted_mixed,
+    OrdFixtureFormat::PREDICTED, "large_s", false, true, false)->Arg(10);
+LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, predicted_wide_mixed,
+    OrdFixtureFormat::PREDICTED, "large_s", true, true, false)->Arg(10);
 
 static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false,
                       bool residual = false, bool forcePoints = false,

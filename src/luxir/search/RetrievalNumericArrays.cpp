@@ -174,7 +174,7 @@ bool RetrievalBatch::NumericArrayLocal::prepare() {
   auto& core = input.reader.core();
   if (input.field.docsBitmap()) {
     auto bitmap = core.part(input.field.docsBitmap(), PartKind::DOCS_BITMAP);
-    SparseNumericInput presence{input.reader, input.field, input.rows, input.docs, input.ranked};
+    PresenceInput presence{input.reader, input.field, input.rows, input.docs, input.ranked};
     size_t pending = input.rows.size();
     if (usesWhole(bitmap)) {
       if (auto result = prepareWhole(&bitmap)) return *result;

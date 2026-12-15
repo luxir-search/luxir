@@ -844,6 +844,36 @@ void Engine::recycleNode(Node* node, uint32_t home) noexcept {
   shard.freeNodes.store(node, std::memory_order_relaxed);
 }
 
+void ResidentBorrow::reset() noexcept {
+  if (!node) return;
+  SpinGuard lock(group->mu);
+  removeRecord(node, slot);
+  node = nullptr;
+}
+
+std::expected<ReadView, ResidentBorrow::Decline> ResidentBorrow::tryBind(
+    PinLedger& ledger, PinFile& file, const ReadExtent& extent, bool entitled) {
+  assert(!node && extent.length() && file.nodes == ledger.nodes && file.size == extent.fileSize());
+  auto [first, last] = file.protectedChunks(extent.offset(), extent.end());
+  ReadView view(file.base + extent.offset(), extent.length());
+  if (ledger.holds(file, first, last)) return view;
+  if (!entitled || !file.fitsResidentSlot(first, last)) return std::unexpected(Decline::NEEDS_CHARGE);
+  SpinGuard lock(ledger.group->mu);
+  Node* available = ledger.host->head;
+  while (available && !hasRecordRoom(available)) available = available->next;
+  if (!available) return std::unexpected(Decline::MISS);
+  uint32_t at = appendRecord(available, file.id, first, last);
+  if (!file.residentOrRescue(first, last)) {
+    removeRecord(available, at);
+    return std::unexpected(Decline::MISS);
+  }
+  group = ledger.group;
+  node = available;
+  slot = at;
+  file.touch(first, last);
+  return view;
+}
+
 bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) noexcept {
   assert(!node);
   assert(slots == 1 || slots == 2);
@@ -855,7 +885,6 @@ bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) n
   node = engine->acquireNode(home, Engine::NodeGrowth::OPTIONAL);
   if (!node) return false;
   image = pin;
-  maxChunks = (uint32_t)(kResidentReadBytes >> pin->shift);
   SpinGuard guard(node->itemLock);
   assert(!node->lock.load() && !node->used && !node->live && node->freeHead == kNoRec && !node->next);
   node->recs[0] = node->recs[1] = {kNoFile, 0, 0};
@@ -867,13 +896,6 @@ bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) n
 const char* ItemRecords::declineScratch() noexcept {
   resetScratch();
   return nullptr;
-}
-
-bool ItemRecords::rescueScratch(uint32_t first, uint32_t last) noexcept {
-  if (image->rangeResidentOrRescue(first, last)) return true;
-  node->recs[spare].file = kNoFile;
-  published[spare].first = UINT32_MAX;
-  return false;
 }
 
 void ItemRecords::reset() noexcept {

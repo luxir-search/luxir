@@ -4,10 +4,12 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <xxhash.h>
 
 #include "luxir/index/OrdColWriter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/OrdColReader.h"
+#include "luxir/reader/CatalogIO.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/MonotonicPoints.h"
 #include "luxir/reader/OrdinalReadObserver.h"
@@ -16,7 +18,9 @@
 #include "luxir/search/OrdMap.h"
 #include "luxir/search/RetrievalBatch.h"
 #include "luxir/search/RetrievalBatchParts.h"
+#include "luxir/search/RetrievalOrdinal.h"
 #include "luxir/store/CacheCore.h"
+#include "luxir/store/Manifest.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/StorageAllocationAccount.h"
 #include "luxir/store/cache/PinPath.h"
@@ -216,6 +220,91 @@ TEST_P(RetrievalBatchTest, ColdOrdMapUsesOperationPinsUnderARequestLimit) {
   EXPECT_EQ(&req->control, currentReadFrame.caller);
 }
 
+struct RelocatedPart {
+  std::shared_ptr<RAMDir> dir = std::make_shared<RAMDir>();
+  SegmentCore::Source manifest;
+  uint32_t file;
+  std::string name;
+  std::string primaryName;
+
+  RelocatedPart(Directory& source, const CommitSnapshot& snapshot, PostingsReader& reader,
+                std::span<const ReadView> parts, uint64_t start)
+      : manifest(SegmentCore::source(reader.core().id(), reader.core().epoch(), reader.core().catalogRange(),
+                                    reader.maxDoc(), snapshot.files)),
+        file(manifest.files.size()), name(Postings::getIndexFileName(reader.core().segmentName(), file)),
+        primaryName(Postings::getIndexFileName(reader.core().segmentName(), Postings::PRIMARY_FILE)) {
+    for (const auto& descriptor : snapshot.files) {
+      if (descriptor.name != primaryName) dir->copyFile(source, descriptor.name);
+    }
+    // Extend the real catalog inventory with the additional test file.
+    TestReadScope read;
+    auto primary = currentReadScope()->pin(
+        ReadPart::wholeFile(*reader.core().getFile(Postings::PRIMARY_FILE), PartKind::CONTROL).whole());
+    size_t footer = primary.size() - sizeof(uint64_t);
+    size_t directoryStart = footer - loadUnaligned<uint64_t>(primary.data() + footer);
+    catalog_io::Reader input(primary.subspan(directoryStart, footer - directoryStart),
+                             catalog_io::Errors("test segment catalog", {}));
+    input.readVarUInt();
+    input.readVarUInt();
+    auto inventory = input.remaining();
+    uint64_t count = input.readVarUInt();
+    for (uint64_t i = 0; i < count; ++i) input.readVarUInt();
+    auto suffix = input.remaining();
+    auto main = dir->createFile(primaryName);
+    OutputStream primaryOut(main.get());
+    catalog_io::Writer catalog(&primaryOut, "test segment catalog");
+    primaryOut.write(primary.data(), inventory.data() - primary.data());
+    catalog.writeVarUInt(count + 1);
+    for (uint32_t number = 0; number < manifest.files.size(); ++number) {
+      if (manifest.files[number]) catalog.writeVarUInt(number);
+    }
+    catalog.writeVarUInt(file);
+    primaryOut.write(suffix.data(), suffix.size());
+    catalog.writeLittleEndian((uint64_t)(primaryOut.size() - directoryStart));
+    manifest.files[Postings::PRIMARY_FILE] = primaryOut.size();
+    manifest.range.length = primaryOut.size() - manifest.range.offset;
+    primaryOut.close();
+    dir->finishFile(*main);
+    auto catalogFile = dir->openFile(primaryName, {.size = manifest.files[Postings::PRIMARY_FILE]});
+    auto catalogBytes = currentReadScope()->pin(ReadPart(*catalogFile, manifest.range.offset, manifest.range.length,
+                                                       PartKind::CATALOG).whole());
+    manifest.range.xxh3 = XXH3_64bits(catalogBytes.data(), catalogBytes.size());
+
+    auto target = dir->createFile(name);
+    OutputStream stream(target.get());
+    auto header = Postings::LUXIR_HEADER;
+    stream.write(header.data(), header.size());
+    std::vector<char> padding(start - header.size());
+    stream.write(padding.data(), padding.size());
+    for (auto part : parts) stream.write(part.data(), part.size());
+    std::array<char, kReadViewSlack> slack{};
+    stream.write(slack.data(), slack.size());
+    manifest.files.push_back(stream.size());
+    stream.close();
+    dir->finishFile(*target);
+  }
+
+  std::shared_ptr<IndexReader> open(Directory& directory, const CommitSnapshot& snapshot,
+                                    const std::shared_ptr<SegmentCore>& core) const {
+    std::pmr::monotonic_buffer_resource arena;
+    auto manifest = Manifest::decode(snapshot.bytes, arena);
+    auto segment = manifest.segments[0];
+    std::vector<api::FileDescriptor> files(segment.files.begin(), segment.files.end());
+    for (auto& file : files) {
+      if (file.name == primaryName) file.size = this->manifest.files[Postings::PRIMARY_FILE];
+    }
+    files.push_back({name, this->manifest.files[file], 0});
+    segment.files = files;
+    segment.catalog = catalogRangeToManifest(this->manifest.range);
+    manifest.segments = std::span(&segment, 1);
+    auto bytes = std::make_shared<std::vector<std::byte>>();
+    if (!api::encode(manifest, *bytes)) throw std::logic_error("cannot encode relocated test manifest");
+    auto changed = *CommitSnapshot::fromBytes(bytes, snapshot.schema);
+    changed.openCores = {core};
+    return std::make_shared<IndexReader>(directory, changed);
+  }
+};
+
 TEST_P(RetrievalBatchTest, CachedOrdinalWithDirectDictionaryFitsPinLimit) {
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
@@ -383,7 +472,9 @@ TEST_P(RetrievalBatchTest, SuppliedOffsetsAndOrdinalParity) {
       auto offsets = req->readScope.pin(offsetPart.subrange(offsetStart, offsetBytes));
       auto [start, bytes] = exact.blockExtent(block.ordinal, offsets.data(), bit % 8);
       EXPECT_EQ(whole.blockPart(block.ordinal).slice, blocks.subSlice(start, bytes));
-      EXPECT_EQ(std::pair(start, bytes), exact.blockExtent(block.ordinal, allOffsets.data(), bit));
+      auto fullExtent = exact.blockExtent(block.ordinal, allOffsets.data());
+      EXPECT_EQ(start, fullExtent.start);
+      EXPECT_EQ(bytes, fullExtent.bytes);
       exact.bindBlock(block, req->readScope.pin(blockPart.subrange(start, bytes)));
       ASSERT_TRUE(exact.seekOrdInBoundBlock(ord));
       whole.seekOrd(ord);
@@ -453,10 +544,14 @@ TEST_P(RetrievalBatchTest, ColdIdsAcrossSegments) {
       std::atomic<int> waves = 0;
       std::vector<Wave> submitted;
       Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* { ++batches; return nullptr; });
-      Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* { ++waves; return nullptr; });
+      Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+        ++waves;
+        if (batches.load()) submitted.emplace_back();
+        return nullptr;
+      });
       counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
         if (!batches.load() || reads.empty()) return;
-        auto& round = submitted.emplace_back();
+        auto& round = submitted.back();
         for (const auto& read : reads) round.emplace(read.kind, read.extent.offset(), read.extent.length());
       });
       auto clear = scope_guard([&] {
@@ -498,7 +593,10 @@ TEST_P(RetrievalBatchTest, ColdIdsAcrossSegments) {
           auto& core = cached->segments()[i].segmentCore();
           if (warmOffsets) core.slice(offsets, PartKind::TERM_OFFSETS);
           if (warmBlock) core.slice(selected, PartKind::TERM_BLOCKS);
-          if (!predicted) {
+          if (predicted) {
+            constexpr uint64_t record = sizeof(OrdColumnFormat::PredictedBlockInfo);
+            column = column.subSlice(hit / OrdColumnFormat::BLOCK_SIZE * record, record);
+          } else {
             uint64_t width = std::bit_width((uint64_t)field.indexedTotals().numTerms);
             uint64_t start = hit * width / 8;
             column = column.subSlice(start, ((hit + 1) * width + 7) / 8 - start);
@@ -681,10 +779,14 @@ TEST_P(RetrievalBatchTest, WholeDictionaryTypedWaves) {
         return nullptr;
       });
       Signal::listen("ordinalCoverMiss", [&](void*, void*, void*) -> void* { ++coverMisses; return nullptr; });
-      Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* { ++waves; return nullptr; });
+      Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+        ++waves;
+        if (retrieving) submitted.emplace_back();
+        return nullptr;
+      });
       counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
         if (!retrieving || reads.empty()) return;
-        auto& round = submitted.emplace_back();
+        auto& round = submitted.back();
         for (const auto& read : reads) round.emplace(read.kind, read.extent.offset(), read.extent.length());
       });
       auto clear = scope_guard([&] {
@@ -707,7 +809,7 @@ TEST_P(RetrievalBatchTest, WholeDictionaryTypedWaves) {
       }
       std::vector<Wave> expectedWaves{std::move(dictionary)};
       EXPECT_EQ(expectedWaves, submitted);
-      int expectedCoverProbes = predicted || GetParam();
+      int expectedCoverProbes = GetParam();
       EXPECT_EQ(expectedCoverProbes, coverMisses);
       EXPECT_EQ(1, waves);
       retrieving = false;
@@ -725,7 +827,7 @@ TEST_P(RetrievalBatchTest, WholeDictionaryTypedWaves) {
       auto clearChecks = scope_guard([&] { counts->observeChecks({}); });
       auto reads = counts->sourceReads();
       EXPECT_EQ(expected, query(cached));
-      EXPECT_EQ(expectedCoverProbes, wholeChecks);
+      EXPECT_EQ(predicted || GetParam(), wholeChecks);
       EXPECT_EQ(reads, counts->sourceReads());
       EXPECT_EQ(expectedWaves, submitted);
       EXPECT_EQ(expectedCoverProbes, coverMisses);
@@ -1009,11 +1111,13 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
 
   for (bool headroom : {false, true}) {
     SCOPED_TRACE(headroom);
-    for (uint64_t hole : std::array<uint64_t, 7>{0, unrelated, target, offsetHole, refusal, UINT64_MAX - 1, UINT64_MAX}) {
-      if (headroom && hole == refusal) continue;
+    for (uint64_t hole : std::array<uint64_t, 8>{0, unrelated, target, offsetHole, refusal - 1, refusal, UINT64_MAX - 1, UINT64_MAX}) {
+      bool precovered = hole == refusal - 1;
+      bool pressure = precovered || hole == refusal;
+      if (headroom && pressure) continue;
       SCOPED_TRACE(hole);
       auto counted = std::make_shared<CountingDirectory>(source);
-      auto memory = hole == refusal ? std::make_shared<StorageMemory>(budget) : nullptr;
+      auto memory = pressure ? std::make_shared<StorageMemory>(budget) : nullptr;
       auto counts = cache(headroom, CHUNK, memory ? std::make_shared<StorageAllocationAccount>(memory) : nullptr);
       StrictDirectory dir(counted, counts, StrictWholeFiles::DENY);
       auto reader = std::make_shared<IndexReader>(dir, snapshot);
@@ -1021,7 +1125,7 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
       auto& core = postings.core();
       bool metadataWait = hole >= UINT64_MAX - 1;
       bool offsetsCold = hole == offsetHole;
-      uint64_t firstHole = offsetsCold ? target : hole;
+      uint64_t firstHole = offsetsCold ? target : pressure ? 0 : hole;
       std::shared_ptr<cache::FileState> handle;
       counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
         for (const auto& read : reads) if (read.kind == PartKind::TERM_BLOCKS) handle = read.file;
@@ -1055,68 +1159,105 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
       ASSERT_TRUE(handle);
       auto& image = *cache::pinFile(*handle);
       auto stateAt = [&](uint64_t offset) { return cache::stateAt(image.states, (uint32_t)(offset / CHUNK)); };
-      if (hole && hole < refusal) { ASSERT_EQ(cache::ABSENT, stateAt(hole)); }
+      if (hole && !pressure && !metadataWait) { ASSERT_EQ(cache::ABSENT, stateAt(hole)); }
 
-      if (offsetsCold || hole == refusal) {
+      if (offsetsCold || pressure) {
         auto req = localReq(helper.getSearchEngine());
         req->reader = reader;
         ReadScopeAccess pins(req->readScope);
         auto range = core.part(offsets, PartKind::TERM_OFFSETS).whole();
-        std::optional<StorageCharge> charge;
-        std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
-        if (memory) {
-          req->readScope.pin(range);
-          charge.emplace(memory, budget - memory->bytes());
-          while (true) {
-            auto loan = std::make_unique<ReadScopeAccess::ItemRead>(pins, range.file(), 1);
-            if (!*loan) break;
-            loans.push_back(std::move(loan));
+        for (int spare = 0; spare <= (precovered ? 1 : 0); ++spare) {
+          SCOPED_TRACE(spare);
+          std::optional<StorageCharge> charge;
+          std::optional<ReadScopeAccess::ItemRead> lastSpare;
+          std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
+          if (memory) {
+            req->readScope.pin(range);
+            if (precovered) {
+              req->readScope.pin(core.part(firstHit, PartKind::TERM_BLOCKS).whole());
+              auto second = terms.blockPart(terms.blockForOrd(first + Postings::TERMS_BLOCK_SIZE).ordinal).slice;
+              req->readScope.pin(core.part(second, PartKind::TERM_BLOCKS).whole());
+            }
+            if (spare) {
+              ASSERT_TRUE(lastSpare.emplace(pins, range.file(), 1));
+            }
+            charge.emplace(memory, budget - memory->bytes());
+            while (true) {
+              auto loan = std::make_unique<ReadScopeAccess::ItemRead>(pins, range.file(), 1);
+              if (!*loan) break;
+              loans.push_back(std::move(loan));
+            }
+            lastSpare.reset();
           }
-        }
-        uint64_t pinned = req->readPinnedBytes();
-        auto fetches = counts->sourceReads();
-        int checked = 0, guarded = 0;
-        std::vector<std::tuple<PartKind, uint64_t, uint64_t>> asks;
-        counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
-          if (kind == PartKind::TERM_BLOCKS && extent.length() == blocks.bytes) ++checked;
-        });
-        counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
-          for (const auto& read : reads) asks.emplace_back(read.kind, read.extent.offset(), read.extent.length());
-        });
-        Signal::listen("retrievalDictionaryGuarded", [&](void*, void*, void*) -> void* {
-          ++guarded;
-          return nullptr;
-        });
-        auto clear = scope_guard([&] {
-          Signal::unlisten("retrievalDictionaryGuarded");
-          counts->observeChecks({});
-          counts->observeRounds({});
-        });
-        RetrievalBatch batch(*req);
-        MemPool pool;
-        RetrievalBatch::Dictionary dict(batch, pool, postings, *postings.fieldInfo("id"), hits);
-        std::string_view value;
-        auto copy = +[](std::string_view term, std::pmr::memory_resource& mr) {
-          return api::build::arenaStr(mr, term);
-        };
-        if (dict.seekOrd(first)) value = copy(dict.term(), req->mr);
-        else batch.defer(dict, first, {&value, &req->mr, copy});
-        if (hole == refusal) {
+          uint64_t pinned = req->readPinnedBytes();
+          auto fetches = counts->sourceReads();
+          auto ledgers = counts->readCounts().ledgers;
+          int checked = 0, guarded = 0;
+          std::vector<std::tuple<PartKind, uint64_t, uint64_t>> asks;
+          counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
+            if (kind == PartKind::TERM_BLOCKS && extent.length() == blocks.bytes) ++checked;
+          });
+          counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+            for (const auto& read : reads) asks.emplace_back(read.kind, read.extent.offset(), read.extent.length());
+          });
+          Signal::listen("retrievalDictionaryGuarded", [&](void*, void*, void*) -> void* {
+            ++guarded;
+            return nullptr;
+          });
+          auto clear = scope_guard([&] {
+            Signal::unlisten("retrievalDictionaryGuarded");
+            counts->observeChecks({});
+            counts->observeRounds({});
+          });
+          RetrievalBatch batch(*req);
+          MemPool pool;
+          RetrievalBatch::Dictionary dict(batch, pool, postings, *postings.fieldInfo("id"), precovered ? 1 : hits);
+          std::string_view value;
+          auto copy = +[](std::string_view term, std::pmr::memory_resource& mr) {
+            return api::build::arenaStr(mr, term);
+          };
+          if (dict.seekOrd(first)) value = copy(dict.term(), req->mr);
+          else batch.defer(dict, first, {&value, &req->mr, copy});
+          if (pressure) {
+            EXPECT_EQ(ids[first], value);
+            ASSERT_TRUE(dict.seekOrd(first + Postings::TERMS_BLOCK_SIZE));
+            EXPECT_EQ(ids[first + Postings::TERMS_BLOCK_SIZE], dict.term());
+            if (!precovered) {
+              int next = first + 4 * Postings::TERMS_BLOCK_SIZE;
+              auto second = terms.blockPart(terms.blockForOrd(next).ordinal).slice;
+              uint64_t secondChunk = second.location.offset() / CHUNK * CHUNK;
+              ASSERT_NE(target, secondChunk);
+              ASSERT_TRUE(dict.seekOrd(next));
+              ASSERT_GT(counts->discardUnpinned(), 0u);
+              EXPECT_EQ(cache::ABSENT, stateAt(target));
+              ASSERT_EQ(cache::RESIDENT, stateAt(secondChunk));
+              EXPECT_EQ(ids[next], dict.term());
+              counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
+                if (kind == PartKind::TERM_BLOCKS && extent.offset() == firstHit.location.offset()) {
+                  throw SegmentCorruptError("test rejected a replacement term block");
+                }
+              });
+              EXPECT_THROW(dict.seekOrd(first), SegmentCorruptError);
+              EXPECT_TRUE(dict.term().empty());
+              EXPECT_GT(counts->discardUnpinned(), 0u);
+              EXPECT_EQ(cache::ABSENT, stateAt(secondChunk));
+            }
+          }
+          batch.finish(dict);
+          batch.resolve();
           EXPECT_EQ(ids[first], value);
-        }
-        batch.finish(dict);
-        batch.resolve();
-        EXPECT_EQ(ids[first], value);
-        EXPECT_EQ(0, guarded);
-        EXPECT_EQ(offsetsCold ? 1 : 0, checked);
-        if (offsetsCold) {
-          auto table = std::tuple(PartKind::TERM_OFFSETS, offsets.location.offset(), offsets.bytes);
-          auto block = std::tuple(PartKind::TERM_BLOCKS, firstHit.location.offset(), firstHit.bytes);
-          EXPECT_EQ((std::vector{table, block}), asks);
-        } else {
-          EXPECT_TRUE(asks.empty());
-          EXPECT_EQ(fetches, counts->sourceReads());
-          EXPECT_GT(req->readPinnedBytes(), pinned);
+          EXPECT_EQ(0, guarded);
+          EXPECT_EQ(offsetsCold ? 1 : 0, checked);
+          if (offsetsCold) {
+            auto table = std::tuple(PartKind::TERM_OFFSETS, offsets.location.offset(), offsets.bytes);
+            auto block = std::tuple(PartKind::TERM_BLOCKS, firstHit.location.offset(), firstHit.bytes);
+            EXPECT_EQ((std::vector{table, block}), asks);
+          } else {
+            EXPECT_TRUE(asks.empty());
+            EXPECT_EQ(fetches, counts->sourceReads());
+            EXPECT_EQ(req->readPinnedBytes(), pinned);
+            EXPECT_EQ(ledgers, counts->readCounts().ledgers);
+          }
         }
         continue;
       }
@@ -1298,6 +1439,75 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
   }
 }
 
+TEST_P(RetrievalBatchTest, WholeDictionarySpillReusesRequestPinsUnderPressure) {
+  if (!GetParam()) GTEST_SKIP() << "checks native ledger checkout";
+  CollectionHelper helper;
+  constexpr int32_t key = 1024;
+  SplitMix64 rng(42);
+  std::string expected;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < 2048; ++doc) {
+    auto id = std::format("{:04}-{:016x}", doc, rng());
+    if (doc == key) expected = id;
+    docs.push_back(flatdoc("id", id));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  auto memory = std::make_shared<StorageMemory>(budget);
+  auto counts = cache(false, CHUNK, std::make_shared<StorageAllocationAccount>(memory));
+  StrictDirectory dir(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = std::make_shared<IndexReader>(dir, reopenSnapshot(*writer));
+  auto& postings = req->reader->segments().front().postingsReader();
+  auto& core = postings.core();
+  const auto& field = *postings.fieldInfo("id");
+  auto blocks = field.terms()->dictionaryBlocks();
+  auto offsets = field.termBlockOffsets();
+  ASSERT_TRUE(retrieval::demandWholeDictionary(blocks, offsets));
+  ASSERT_GT(offsets.bytes, 0u);
+  auto blockRange = core.part(blocks, PartKind::TERM_BLOCKS).whole();
+  auto offsetRange = core.part(offsets, PartKind::TERM_OFFSETS).whole();
+  counts->discardUnpinned();
+
+  RetrievalBatch batch(*req);
+  MemPool pool;
+  RetrievalBatch::Dictionary dict(batch, pool, postings, field);
+  std::string_view value;
+  auto copy = +[](std::string_view term, std::pmr::memory_resource& mr) {
+    return api::build::arenaStr(mr, term);
+  };
+  ASSERT_FALSE(dict.seekOrd(key));
+  batch.defer(dict, key, {&value, &req->mr, copy});
+  batch.finish(dict);
+
+  req->readScope.pin(blockRange);
+  req->readScope.pin(offsetRange);
+  counts->discardUnpinned();
+  ASSERT_LT(memory->bytes(), budget);
+  StorageCharge charge(memory, budget - memory->bytes());
+  ReadScopeAccess pins(req->readScope);
+  std::vector<std::unique_ptr<ReadScopeAccess::ItemRead>> loans;
+  for (;;) {
+    auto loan = std::make_unique<ReadScopeAccess::ItemRead>(pins, blockRange.file(), 1);
+    if (!*loan) break;
+    loans.push_back(std::move(loan));
+  }
+
+  auto before = counts->readCounts();
+  auto reads = counts->sourceReads();
+  auto sourceBytes = counts->sourceBytes();
+  auto pinned = req->readPinnedBytes();
+  batch.resolve();
+  EXPECT_EQ(expected, value);
+  EXPECT_EQ(before.ledgers, counts->readCounts().ledgers);
+  EXPECT_EQ(before.rounds, counts->readCounts().rounds);
+  EXPECT_EQ(reads, counts->sourceReads());
+  EXPECT_EQ(sourceBytes, counts->sourceBytes());
+  EXPECT_EQ(pinned, req->readPinnedBytes());
+  EXPECT_EQ(budget, memory->bytes());
+}
+
 TEST_P(RetrievalBatchTest, WarmIdPageReadsOversizedCacheChunks) {
   if (!GetParam()) GTEST_SKIP() << "checks native recording and headroom";
   CollectionHelper helper;
@@ -1373,9 +1583,8 @@ TEST_P(RetrievalBatchTest, WarmIdPageReadsOversizedCacheChunks) {
   req->reader = cached;
   RetrievalBatch batch(*req.get());
   auto sourceView = batch.ordinalSource(reader, field, 1);
-  EXPECT_FALSE(sourceView.points);
-  EXPECT_NE(nullptr, sourceView.whole);
-  EXPECT_GT(req->readPinnedBytes(), cache::kResidentReadBytes);
+  EXPECT_EQ(nullptr, sourceView.whole);
+  EXPECT_EQ(0u, req->readPinnedBytes());
 }
 
 TEST_P(RetrievalBatchTest, ExactDictionaryKeepsTheBoundBlockAndCarriesMissExtents) {
@@ -1696,15 +1905,135 @@ TEST_P(RetrievalBatchTest, FinitePinLimitUsesExactBlocks) {
   }
 }
 
-TEST_P(RetrievalBatchTest, FiniteMultivalueSpillUsesTheExtentFromWarmOffsets) {
-  SKIP_UNLESS_4K_CACHE_CHUNKS();
-  CollectionHelper helper;
+void labelsSchema(CollectionHelper& helper) {
   SchemaBuilder schema;
   auto& labels = schema.field("labels");
   labels.type = api::FieldDef::FieldClass::STRING;
   labels.multi = api::FieldDef::MultiMode::ARRAY;
   labels.column = true;
   schema.set(helper.collection());
+}
+
+struct OrdinalRoundCapture {
+  using Ask = std::tuple<PartKind, uint64_t, uint64_t>;
+  StrictStorageCounters& cache;
+  bool retrieving = false;
+  std::vector<std::vector<Ask>> rounds;
+
+  OrdinalRoundCapture(StrictStorageCounters& cache, bool ordinalsOnly) : cache(cache) {
+    Signal::listen("retrievalBatch", [this](void*, void*, void*) -> void* {
+      retrieving = true;
+      return nullptr;
+    });
+    cache.observeRounds([this, ordinalsOnly](std::span<const cache::CacheRead> reads) {
+      if (!retrieving) return;
+      std::vector<Ask> asks;
+      for (const auto& read : reads) {
+        if (!ordinalsOnly || isOrdinalRead(read.kind)) {
+          asks.emplace_back(read.kind, read.extent.offset(), read.extent.length());
+        }
+      }
+      if (!ordinalsOnly || !asks.empty()) rounds.push_back(std::move(asks));
+    });
+  }
+
+  ~OrdinalRoundCapture() {
+    cache.observeRounds({});
+    Signal::unlisten("retrievalBatch");
+  }
+};
+
+TEST_P(RetrievalBatchTest, FiniteSparseSingletonUsesTheExtentFromWarmOffsets) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  CollectionHelper helper;
+  labelsSchema(helper);
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(OrdColWriterSettings::FormatOverride::DIRECT);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  SplitMix64 rng(53);
+  std::vector<Doc> docs;
+  constexpr int hit = 2048;
+  std::string hitTerm;
+  for (int doc = 0; doc < 16000; ++doc) {
+    auto row = flatdoc("id", std::to_string(doc), "body_w", doc == hit ? "needle" : "filler");
+    if (doc % 4 == 0) {
+      auto term = std::format("{:05}-{:016x}{:016x}", doc, rng(), rng());
+      if (doc == hit) hitTerm = term;
+      row.emplace_back("labels", vecs(std::move(term)));
+    }
+    docs.push_back(std::move(row));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto& oracle = direct->segments().front().postingsReader();
+  const auto& field = *oracle.fieldInfo("labels");
+  ASSERT_FALSE(field.endValueRanks());
+  ASSERT_FALSE(OrdColReader::Points::addressableByDoc(field, oracle.maxDoc()));
+  auto point = OrdColReader::Points(field, oracle.core(), oracle.maxDoc()).directWindow(hit / 4).slice;
+  auto table = field.termBlockOffsets();
+  constexpr uint64_t cap = 48 * 1024;
+  ASSERT_GT(field.terms()->dictionaryBytes, cap);
+  ASSERT_LE(table.bytes, retrieval::WHOLE_OFFSETS_BYTES);
+  MemPool pool;
+  TermsEnum terms(pool, oracle, field);
+  ASSERT_TRUE(terms.seek(hitTerm));
+  auto blockOrd = terms.blockForOrd((int32_t)terms.ord()).ordinal;
+  auto block = terms.blockPart(blockOrd).slice;
+  auto [offset, bytes] = terms.offsetWindow(blockOrd, terms.offsetBit(blockOrd));
+  auto pair = table.subSlice(offset, bytes);
+
+  auto counts = cache();
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, snapshot);
+  auto& core = cached->segments().front().segmentCore();
+  {
+    TestReadScope warm;
+    core.slice(table, PartKind::TERM_OFFSETS);
+  }
+  auto query = [&](const auto& reader, bool project, uint64_t limit = 0) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->setReadPinLimit(limit);
+    req->topDocs().matchQuery("body_w", "needle").fields({project ? "labels" : "_score_"}).limit(1);
+    req->execute(-2);
+    EXPECT_OK(req);
+    if (limit) {
+      EXPECT_GE(req->readPinnedPeak(), CHUNK);
+      EXPECT_LE(req->readPinnedPeak(), limit);
+    }
+    return rows(req->getAllDocs());
+  };
+  query(cached, false);
+  auto expected = query(direct, true);
+  ASSERT_EQ(1u, expected.size());
+  OrdinalRoundCapture capture(*counts, true);
+  using Ask = OrdinalRoundCapture::Ask;
+  EXPECT_EQ(expected, query(cached, true, cap));
+  std::vector<std::vector<Ask>> expectedRounds{
+      {{PartKind::COLUMN, point.location.offset(), point.bytes}},
+      {{PartKind::TERM_OFFSETS, pair.location.offset(), pair.bytes}},
+      {{PartKind::TERM_BLOCKS, block.location.offset(), block.bytes}}};
+  EXPECT_EQ(expectedRounds, capture.rounds);
+
+  ASSERT_GT(counts->discardUnpinned(), 0u);
+  query(cached, false);
+  {
+    TestReadScope warm;
+    core.slice(table, PartKind::TERM_OFFSETS);
+    core.slice(field.docsBitmap(), PartKind::DOCS_BITMAP);
+    core.slice(point, PartKind::COLUMN);
+  }
+  capture.rounds.clear();
+  EXPECT_EQ(expected, query(cached, true));
+  EXPECT_EQ((std::vector<std::vector<Ask>>{{{PartKind::TERM_BLOCKS, block.location.offset(), block.bytes}}}), capture.rounds);
+}
+
+TEST_P(RetrievalBatchTest, FiniteMultivalueSpillUsesTheExtentFromWarmOffsets) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  CollectionHelper helper;
+  labelsSchema(helper);
   auto saved = OrdColWriterSettings::setFormatOverrideForTests(OrdColWriterSettings::FormatOverride::DIRECT);
   auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
   SplitMix64 rng(53);
@@ -1761,38 +2090,24 @@ TEST_P(RetrievalBatchTest, FiniteMultivalueSpillUsesTheExtentFromWarmOffsets) {
   query(cached, false);
   auto expected = query(direct, true);
   ASSERT_EQ(1u, expected.size());
-  using Ask = std::tuple<PartKind, uint64_t, uint64_t>;
-  std::vector<std::vector<Ask>> rounds;
-  bool retrieving = false;
+  OrdinalRoundCapture capture(*counts, false);
+  using Ask = OrdinalRoundCapture::Ask;
   int routedTables = 0;
   auto offsetPart = core.part(table, PartKind::TERM_OFFSETS).whole();
   OrdinalReadObserver observer = [&](const ReadRange& range) {
-    if (retrieving && &range.file() == &offsetPart.file() && range.kind() == PartKind::TERM_OFFSETS &&
+    if (capture.retrieving && &range.file() == &offsetPart.file() && range.kind() == PartKind::TERM_OFFSETS &&
         range.extent().offset() == table.location.offset() && range.extent().length() == table.bytes) {
       ++routedTables;
     }
   };
-  auto clear = scope_guard([&] {
-    counts->observeRounds({});
-    ordinalReadObserver.store(nullptr, std::memory_order_release);
-    Signal::unlisten("retrievalBatch");
-  });
-  Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* {
-    retrieving = true;
-    return nullptr;
-  });
   ordinalReadObserver.store(&observer, std::memory_order_release);
-  counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
-    if (!retrieving) return;
-    auto& asks = rounds.emplace_back();
-    for (const auto& read : reads) asks.emplace_back(read.kind, read.extent.offset(), read.extent.length());
-  });
+  auto clear = scope_guard([] { ordinalReadObserver.store(nullptr, std::memory_order_release); });
   EXPECT_EQ(expected, query(cached, true, cap));
   EXPECT_EQ(1, routedTables);
   std::vector<std::vector<Ask>> expectedRounds{
       {{PartKind::COLUMN, values.location.offset(), values.bytes}},
       {{PartKind::TERM_BLOCKS, block.location.offset(), block.bytes}}};
-  EXPECT_EQ(expectedRounds, rounds);
+  EXPECT_EQ(expectedRounds, capture.rounds);
 }
 
 constexpr std::array residualHits{201, 8201};
@@ -1812,6 +2127,7 @@ bool indexResidualIds(CollectionHelper& helper, bool storedFallback = false) {
       row.emplace_back("aaa_i", (int64_t)rng());
       row.emplace_back("jumbo_i", (int64_t)rng());
       row.emplace_back("label", std::format("label-{:05}", doc));
+      if (doc % 4 == 1) row.emplace_back("late", std::format("late-{:05}", key * 2399 % 12288));
       row.emplace_back("payload", std::format("{:016x}{:016x}", rng(), rng()));
     }
     docs.push_back(std::move(row));
@@ -1865,7 +2181,6 @@ TEST_P(RetrievalBatchTest, OrdinalCoverReportsBothTypedParts) {
   auto reads = counts->sourceReads();
   {
     auto bound = batch.ordinalSource(postings, field, 64);
-    EXPECT_TRUE(bound.points);
     EXPECT_EQ(nullptr, bound.whole);
   }
   EXPECT_EQ(1, missed);
@@ -1880,7 +2195,6 @@ TEST_P(RetrievalBatchTest, OrdinalCoverReportsBothTypedParts) {
   hits.clear();
   reads = counts->sourceReads();
   auto bound = batch.ordinalSource(postings, field, 64);
-  EXPECT_FALSE(bound.points);
   EXPECT_NE(nullptr, bound.whole);
   EXPECT_EQ(1, missed);
   EXPECT_EQ(expected, hits);
@@ -1925,20 +2239,85 @@ TEST_P(RetrievalBatchTest, ColdResidualAndLocatedBlocksShareTheSecondWave) {
     bool retrieving = false;
     std::vector<std::set<PartKind>> waves;
     Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* { retrieving = true; return nullptr; });
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+      if (retrieving) waves.emplace_back();
+      return nullptr;
+    });
     counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
       if (!retrieving || reads.empty()) return;
-      auto& wave = waves.emplace_back();
+      auto& wave = waves.back();
       for (const auto& read : reads) wave.insert(read.kind);
     });
     auto clear = scope_guard([&] {
       counts->observeRounds({});
       Signal::unlisten("retrievalBatch");
+      Signal::unlisten("retrievalReadWave");
     });
     EXPECT_EQ(expected, query(cached));
     EXPECT_EQ((std::vector<std::set<PartKind>>{{PartKind::COLUMN_INDEX, PartKind::TERM_OFFSETS},
                                             {PartKind::COLUMN, PartKind::TERM_BLOCKS},
                                             {PartKind::TERM_BLOCKS}}), waves);
   }
+}
+
+TEST_P(RetrievalBatchTest, CompletedOrdinalRunReleasesDictionaryBeforeSiblingResidual) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  if (!GetParam()) GTEST_SKIP() << "checks native recording reclamation";
+  CollectionHelper helper;
+  ASSERT_TRUE(indexResidualIds(helper));
+  auto writer = helper.getIndexWriter();
+  auto format = OrdColWriter::setFormatOverrideForTests(OrdColWriter::FormatOverride::PREDICTED);
+  auto restore = scope_guard([&] { OrdColWriter::setFormatOverrideForTests(format); });
+  std::vector<Doc> quick;
+  SplitMix64 random(73);
+  std::string expected;
+  for (int32_t doc = 0; doc < 1536; ++doc) {
+    auto id = std::format("quick-{:04}-{:016x}", doc, random());
+    if (doc == 1024) expected = id;
+    quick.push_back(flatdoc("id", std::move(id)));
+  }
+  ASSERT_TRUE(helper.indexAll(quick, UpdateMessage::COMMIT).success);
+  auto counts = cache();
+  StrictDirectory dir(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, reopenSnapshot(*writer));
+  ASSERT_EQ(2u, cached->segments().size());
+  int32_t quickSegment = cached->segments().front().postingsReader().maxDoc() == (int32_t)quick.size() ? 0 : 1;
+  auto& completed = cached->segments()[quickSegment].postingsReader();
+  const auto& field = *completed.fieldInfo("id");
+  ASSERT_EQ(0u, field.ordColumn()->valuesBytes);
+  ASSERT_TRUE(retrieval::demandWholeDictionary(field.terms()->dictionaryBlocks(), field.termBlockOffsets()));
+  auto dictionary = completed.core().part(field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole();
+  std::array docs{segdoc(quickSegment, 1024), segdoc(1 - quickSegment, residualHits[0])};
+  std::array<RowIndex, 2> order{0, 1};
+  std::array<std::string_view, 2> output{};
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = cached;
+  req->testForceOrdinalPoints = true;
+  ReadFrameBinding binding({&req->readScope, &req->control});
+  RetrievalBatch batch(*req);
+  auto& type = *cached->schema()->getFieldTypePtr("id");
+  for (auto row : order) {
+    auto& postings = cached->segments()[docs[row].segment()].postingsReader();
+    loadCachedStrColForSegment(*req, *cached, postings.fieldInfo("id"), type, std::span(order).subspan(row, 1),
+                               docs, output, {}, nullptr, req->mr, NativeValueOutput(), batch);
+  }
+  int32_t waves = 0;
+  bool reclaimed = false;
+  Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
+    if (++waves != 2) return nullptr;
+    EXPECT_EQ(expected, output[0]);
+    EXPECT_TRUE(output[1].empty());
+    EXPECT_GT(counts->discardUnpinned(), 0u);
+    TestReadScope probe;
+    reclaimed = !currentReadScope()->tryPin(dictionary);
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("retrievalReadWave"); });
+  batch.resolve();
+  EXPECT_EQ(expected, output[0]);
+  EXPECT_FALSE(output[1].empty());
+  EXPECT_TRUE(reclaimed);
+  EXPECT_EQ(0u, req->readPinnedBytes());
 }
 
 TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
@@ -1952,12 +2331,18 @@ TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
   label.index = api::FieldDef::IndexMode::MATCH;
   label.column = true;
   label.stored = false;
+  auto& late = schema.field("late");
+  late.type = api::FieldDef::FieldClass::STRING;
+  late.index = api::FieldDef::IndexMode::MATCH;
+  late.column = true;
+  late.stored = false;
   auto& payload = schema.field("payload");
   payload.type = api::FieldDef::FieldClass::TEXT;
   payload.stored = true;
   schema.set(helper.collection());
   ASSERT_TRUE(indexResidualIds(helper, true));
   label.stored = true;
+  late.stored = true;
   schema.set(helper.collection());
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "next", "label", "label-next", "payload", "next")},
                               UpdateMessage::COMMIT).success);
@@ -1967,6 +2352,7 @@ TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
   auto direct = std::make_shared<IndexReader>(*source, snapshot);
   auto& old = direct->segments().front().postingsReader();
   const auto& id = *old.fieldInfo("id");
+  ASSERT_EQ(field_parts::OrdIndexing::RANK, old.fieldInfo("late")->ordColumn()->indexing);
   auto labelRecords = old.fieldInfo("label")->ordBlockMetadata(old.maxDoc());
   auto idValues = id.ordColumn()->values();
   ASSERT_GT(idValues.bytes, CHUNK);
@@ -1977,7 +2363,7 @@ TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
   auto query = [&](const auto& index) {
     auto req = localReq(helper.getSearchEngine());
     req->reader = index;
-    req->topDocs().matchQuery("body_w", "needle").fields({"id", "label", "payload"}).limit(2);
+    req->topDocs().matchQuery("body_w", "needle").fields({"id", "label", "late", "payload"}).limit(2);
     req->execute(-2);
     EXPECT_OK(req);
     return rows(req->getAllDocs());
@@ -1986,6 +2372,7 @@ TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
   ASSERT_EQ(2u, expected.size());
   ASSERT_TRUE(expected[0].contains("label"));
   ASSERT_TRUE(expected[0].contains("payload"));
+  ASSERT_TRUE(expected[0].contains("late"));
   bool retrieving = false;
   bool sharedWave = false;
   std::vector<std::vector<std::tuple<int, uint64_t, uint64_t>>> submitted;
@@ -1999,7 +2386,8 @@ TEST_P(RetrievalBatchTest, ColdStoredFallbackJoinsPendingResiduals) {
       idResidual |= read.kind == PartKind::COLUMN && read.extent.offset() >= idValues.location.offset()
           && read.extent.end() <= idValues.end().offset();
       fallbackRecords |= read.kind == PartKind::COLUMN_INDEX &&
-          read.extent.offset() == labelRecords.location.offset() && read.extent.length() == labelRecords.bytes;
+          read.extent.offset() >= labelRecords.location.offset() &&
+          read.extent.end() <= labelRecords.end().offset();
     }
     sharedWave |= idResidual && fallbackRecords;
   });
@@ -2094,6 +2482,726 @@ TEST_P(RetrievalBatchTest, SparseOrdinalPointsAndIpOutput) {
     std::ranges::sort(observed);
     EXPECT_EQ(expectedViews, observed);
   }
+}
+
+TEST_P(RetrievalBatchTest, SparseRankOrdinalPointsAndIpOutput) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& labels = schema.field("labels");
+  labels.type = api::FieldDef::FieldClass::STRING;
+  labels.multi = api::FieldDef::MultiMode::ARRAY;
+  labels.column = true;
+  schema.set(helper.collection());
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(OrdColWriterSettings::FormatOverride::DIRECT);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  SplitMix64 rng(43);
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 4096; ++doc) {
+    auto row = flatdoc("id", std::format("{:04}", doc), "order_i", (int64_t)doc,
+                       "body_w", doc == 1 ? "needle missing" : doc < 3 ? "needle" : "filler", "tail_i", (int64_t)rng());
+    if (doc == 2 || doc % 4 == 0) {
+      auto val = doc == 0 ? "" : "z";
+      row.emplace_back("code_s", val);
+      row.emplace_back("labels", vecs(val));
+      row.emplace_back("addr_ip", doc == 2 ? "2001:0db8::1" : "::ffff:10.0.0.1");
+    }
+    docs.push_back(std::move(row));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto& oracle = direct->segments().front().postingsReader();
+  for (auto name : {"code_s", "labels", "addr_ip"}) {
+    const auto& field = *oracle.fieldInfo(name);
+    ASSERT_EQ(field_parts::OrdIndexing::RANK, field.ordColumn()->indexing);
+    ASSERT_FALSE(field.endValueRanks());
+    ASSERT_LT(field.docsWithField, oracle.maxDoc());
+  }
+  auto query = [&](const auto& index, bool force = true, bool missing = false) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    req->testForceOrdinalPoints = force;
+    auto& op = req->topDocs().matchQuery("body_w", missing ? "missing" : "needle").fields({"code_s", "labels", "addr_ip"}).limit(3);
+    qb::sort(op, "order_i", qb::DESC);
+    req->execute(-2);
+    EXPECT_OK(req);
+    return rows(req->getAllDocs());
+  };
+  auto expected = query(direct);
+  ASSERT_EQ(rows({flatdoc("code_s", "z", "labels", vecs("z"), "addr_ip", "2001:db8::1"),
+                  Doc{}, flatdoc("code_s", "", "labels", vecs(""), "addr_ip", "10.0.0.1")}), expected);
+  for (bool headroom : {false, true}) {
+    if (headroom && !GetParam()) continue;
+    auto counts = cache(headroom);
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    {
+      bool retrieving = false;
+      Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* { retrieving = true; return nullptr; });
+      counts->observeChecks([&](std::string_view, ReadExtent, PartKind kind) {
+        if (retrieving) { EXPECT_EQ(PartKind::DOCS_BITMAP, kind); }
+      });
+      auto clear = scope_guard([&] {
+        Signal::unlisten("retrievalBatch");
+        counts->observeChecks({});
+      });
+      EXPECT_EQ(rows({Doc{}}), query(cached, true, true));
+    }
+    EXPECT_EQ(expected, query(cached));
+    auto reads = counts->sourceReads();
+    EXPECT_EQ(expected, query(cached));
+    EXPECT_EQ(reads, counts->sourceReads());
+    EXPECT_EQ(expected, query(cached, false));
+    EXPECT_EQ(reads, counts->sourceReads());
+  }
+  if (GetParam()) {
+    class SplitDirectory : public StrictDirectory {
+      StrictDirectory second;
+      std::string dictionary;
+    public:
+      SplitDirectory(std::shared_ptr<Directory> source, std::shared_ptr<StrictStorageCounters> first,
+                     std::shared_ptr<StrictStorageCounters> other, std::string dictionary)
+          : StrictDirectory(source, first, StrictWholeFiles::DENY),
+            second(std::move(source), std::move(other), StrictWholeFiles::DENY), dictionary(std::move(dictionary)) {}
+      std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options) override {
+        return name == dictionary ? second.openFile(name, options) : StrictDirectory::openFile(name, options);
+      }
+    };
+    auto first = cache(true);
+    auto second = cache(true);
+    const auto& field = *oracle.fieldInfo("code_s");
+    auto& original = oracle.core();
+    auto data = original.slice(field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+    auto offsets = original.slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    auto trie = original.slice(field.termTrie(), PartKind::TERM_TRIE);
+    auto parts = std::array{data, offsets, trie};
+    uint64_t start = Postings::LUXIR_HEADER.size();
+    RelocatedPart relocated(*source, snapshot, oracle, parts, start);
+    SplitDirectory dir(relocated.dir, first, second, relocated.name);
+    auto core = SegmentCore::create(dir, original.id(), original.epoch(), relocated.manifest);
+    auto& postings = core->rootReader();
+    auto& terms = *const_cast<field_parts::Terms*>(postings.fieldInfo("code_s")->terms());
+    terms.location = seg_location(relocated.file, start);
+    auto cached = relocated.open(dir, snapshot, core);
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = cached;
+    auto& type = *cached->schema()->getFieldTypePtr("code_s");
+    ReadFrameBinding binding({&req->readScope, &req->control});
+    RetrievalBatch batch(*req);
+    std::array<RowIndex, 1> order{0};
+    std::array docs{segdoc(0, 1)};
+    std::array<std::string_view, 1> output;
+    uint8_t present = 0;
+    auto admissions = second->readCounts().ledgers;
+    auto reads = second->sourceReads();
+    loadCachedStrColForSegment(*req, *cached, postings.fieldInfo("code_s"), type, order, docs,
+                               output, {}, &present, req->mr, NativeValueOutput(), batch);
+    batch.resolve();
+    EXPECT_EQ(0, present);
+    EXPECT_EQ(admissions, second->readCounts().ledgers);
+    EXPECT_EQ(reads, second->sourceReads());
+  }
+
+}
+
+TEST_P(RetrievalBatchTest, ColdRankOrdinalPage) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  CollectionHelper helper;
+  auto saved = OrdColWriter::setFormatOverrideForTests(OrdColWriter::FormatOverride::PREDICTED);
+  auto restore = scope_guard([&] { OrdColWriter::setFormatOverrideForTests(saved); });
+  SplitMix64 random(53);
+  std::vector<Doc> corpus;
+  for (int32_t doc = 0; doc < 20000; ++doc) {
+    auto row = flatdoc("id", std::to_string(doc));
+    if (doc % 4 == 0) {
+      row.emplace_back("code_s", std::format("{:04}-{:016x}{:016x}", doc / 4 * 2399 % 5000, random(), random()));
+    }
+    corpus.push_back(std::move(row));
+  }
+  ASSERT_TRUE(helper.indexAll(corpus, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto rows = std::array<RowIndex, 5>{0, 1, 2, 3, 4};
+  auto docs = std::array{segdoc(0, 12), segdoc(0, 20), segdoc(0, 20), segdoc(0, 21), segdoc(0, 16500)};
+  constexpr uint64_t cap = 2 * 4096;
+  auto project = [&](const auto& reader, uint64_t limit, bool refuse) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->setReadPinLimit(limit);
+    ReadFrameBinding binding({&req->readScope, &req->control});
+    RetrievalBatch batch(*req);
+    auto& postings = reader->segments().front().postingsReader();
+    const auto* field = postings.fieldInfo("code_s");
+    auto& type = *reader->schema()->getFieldTypePtr("code_s");
+    std::array<std::string_view, 5> values{};
+    std::array<uint8_t, 5> present{};
+    auto entry = req->readPinnedBytes();
+    auto load = [&] {
+      loadCachedStrColForSegment(*req, *reader, field, type, rows, docs, values, {}, present.data(),
+                                 req->mr, NativeValueOutput(), batch);
+      batch.resolve();
+    };
+    if (refuse) {
+      try {
+        load();
+        ADD_FAILURE() << "expected a pin limit error";
+      } catch (const ResourceExhaustedError& error) {
+        EXPECT_EQ("request_pin_limit_exceeded", error.code);
+      }
+    } else {
+      load();
+      EXPECT_EQ((std::array<uint8_t, 5>{1, 1, 1, 0, 1}), present);
+      EXPECT_EQ(values[1], values[2]);
+    }
+    EXPECT_EQ(entry, req->readPinnedBytes());
+    if (limit) { EXPECT_LE(req->readPinnedPeak(), limit); }
+    return std::vector<std::string>(values.begin(), values.end());
+  };
+  auto expected = project(direct, 0, false);
+  for (uint64_t limit : {0u, (unsigned)cap, 1u}) {
+    auto counts = cache();
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    uint64_t reads = counts->sourceReads();
+    if (limit == 1) {
+      project(cached, limit, true);
+      continue;
+    }
+    EXPECT_EQ(expected, project(cached, limit, false));
+    EXPECT_GT(counts->sourceReads(), reads);
+    reads = counts->sourceReads();
+    EXPECT_EQ(expected, project(cached, limit, false));
+    EXPECT_EQ(reads, counts->sourceReads());
+  }
+  auto& oracle = direct->segments().front().postingsReader();
+  const auto& field = *oracle.fieldInfo("code_s");
+  OrdColReader::Points points(field, oracle.core(), oracle.maxDoc());
+  auto bitmap = field.docsBitmap();
+  auto metadata = points.metadataSlice();
+  auto offsets = field.termBlockOffsets();
+  ASSERT_GT(field.terms()->dictionaryBytes, 64 * 1024u);
+  ASSERT_LE(offsets.bytes, retrieval::WHOLE_OFFSETS_BYTES);
+  for (PartKind hole : {PartKind::COLUMN_INDEX, PartKind::COLUMN, PartKind::TERM_BLOCKS}) {
+    SCOPED_TRACE((int)hole);
+    auto counts = cache();
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    auto& core = cached->segments().front().segmentCore();
+    {
+      TestReadScope warm;
+      core.slice(bitmap, PartKind::DOCS_BITMAP);
+      core.slice(offsets, PartKind::TERM_OFFSETS);
+      if (hole != PartKind::COLUMN_INDEX) {
+        auto table = points.bindMetadata(core.slice(metadata, PartKind::COLUMN_INDEX));
+        if (hole == PartKind::TERM_BLOCKS) {
+          for (uint32_t index : {3u, 5u, 4125u}) {
+            auto block = table.blockAt(index / OrdColReader::BLOCK_SIZE);
+            auto slice = points.residualWindow(index % OrdColReader::BLOCK_SIZE, block).slice;
+            if (slice.bytes) core.slice(slice, PartKind::COLUMN);
+          }
+        }
+      }
+    }
+    std::vector<PartKind> asked;
+    counts->observeRounds([&](std::span<const cache::CacheRead> ranges) {
+      for (const auto& range : ranges) if (isOrdinalRead(range.kind)) asked.push_back(range.kind);
+    });
+    auto unlisten = scope_guard([&] { counts->observeRounds({}); });
+    EXPECT_EQ(expected, project(cached, 0, false));
+    EXPECT_TRUE(std::ranges::contains(asked, hole));
+    EXPECT_FALSE(std::ranges::contains(asked, PartKind::TERM_OFFSETS));
+    if (hole != PartKind::COLUMN_INDEX) { EXPECT_FALSE(std::ranges::contains(asked, PartKind::COLUMN_INDEX)); }
+    if (hole == PartKind::TERM_BLOCKS) { EXPECT_FALSE(std::ranges::contains(asked, PartKind::COLUMN)); }
+    EXPECT_GT(counts->discardUnpinned(), 0u);
+  }
+
+  if (GetParam()) {
+    // Relocate the writer's real ordinal stream so record zero and its slack end at a chunk boundary.
+    constexpr uint64_t chunk = cache::kResidentReadBytes;
+    constexpr uint64_t recordBytes = sizeof(OrdColumnFormat::PredictedBlockInfo);
+    auto& original = oracle.core();
+    auto values = field.ordColumn()->values();
+    uint64_t boundary = chunk;
+    uint64_t start = boundary - recordBytes - kReadViewSlack - values.bytes;
+    const std::array parts{original.slice(values, PartKind::COLUMN),
+                           original.slice(metadata, PartKind::COLUMN_INDEX)};
+    RelocatedPart relocated(*source, snapshot, oracle, parts, start);
+    auto counts = cache(false, chunk);
+    StrictDirectory dir(relocated.dir, counts, StrictWholeFiles::DENY);
+    auto core = SegmentCore::create(dir, original.id(), original.epoch(), relocated.manifest);
+    auto& postings = core->rootReader();
+    const auto& relocatedField = *postings.fieldInfo("code_s");
+    auto& column = *const_cast<field_parts::OrdColumn*>(relocatedField.ordColumn());
+    column.location = seg_location(relocated.file, start);
+    OrdColReader::Points relocatedPoints(relocatedField, *core, postings.maxDoc());
+    auto table = core->part(relocatedPoints.metadataSlice(), PartKind::COLUMN_INDEX).whole();
+    auto record = relocatedPoints.recordSlice(0);
+    ASSERT_FALSE(ReadScopeAccess::ItemRead::fitsSlot(table));
+    {
+      TestReadScope warm;
+      auto bytes = core->slice(record, PartKind::COLUMN_INDEX);
+      auto predictor = relocatedPoints.decodeRecord(0, bytes);
+      auto payload = relocatedPoints.residualWindow(3, predictor).slice;
+      if (payload.bytes) core->slice(payload, PartKind::COLUMN);
+      core->slice(relocatedField.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+      core->slice(relocatedField.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    }
+    auto unselected = core->part(relocatedPoints.recordSlice(1), PartKind::COLUMN_INDEX).whole();
+    auto stillCold = [&] {
+      TestReadScope scope;
+      return !currentReadScope()->tryPin(unselected);
+    };
+    ASSERT_TRUE(stillCold());
+    auto req = localReq(helper.getSearchEngine());
+    RetrievalBatch batch(*req);
+    RetrievalBatch::RankedRows ranks(std::pmr::get_default_resource());
+    ranks.push_back({0, 3});
+    std::array<std::string_view, 1> output;
+    auto& type = *snapshot.schema->getFieldTypePtr("code_s");
+    auto reads = counts->sourceReads();
+    auto rounds = counts->readCounts().rounds;
+    retrieval::loadRankedPointOrdinals(*req, postings, relocatedField, type, std::move(ranks), output,
+                                      {}, nullptr, req->mr, NativeValueOutput(), batch);
+    batch.resolve();
+    EXPECT_EQ(expected.front(), output.front());
+    EXPECT_EQ(reads, counts->sourceReads());
+    EXPECT_EQ(rounds, counts->readCounts().rounds);
+    EXPECT_TRUE(stillCold());
+    EXPECT_EQ(0u, req->readPinnedBytes());
+  }
+
+}
+
+TEST_P(RetrievalBatchTest, SelectedPredictionCorruptionAndDenseRecordDemand) {
+  if (!GetParam()) GTEST_SKIP() << "checks native headroom and recording";
+  CollectionHelper helper;
+  using Format = OrdColWriterSettings::FormatOverride;
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(Format::PREDICTED);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  constexpr int32_t block = OrdColumnFormat::BLOCK_SIZE;
+  constexpr uint64_t chunk = cache::kResidentReadBytes;
+  constexpr uint64_t bytes = sizeof(OrdColumnFormat::PredictedBlockInfo);
+  std::vector<Doc> corpus;
+  for (int32_t doc = 0; doc < 8 * block + 4; ++doc) {
+    auto row = flatdoc("id", std::to_string(doc));
+    if (doc % 4 == 0) row.emplace_back("code_s", doc % 12 ? "blue" : "red");
+    corpus.push_back(std::move(row));
+  }
+  ASSERT_TRUE(helper.indexAll(corpus, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  IndexReader mapped(*source, snapshot);
+  auto& oracle = mapped.segments().front().postingsReader();
+  auto& original = oracle.core();
+
+  enum class Path { MAPPED, HEADROOM, SELECTED, COLD, FINITE, DENSE_COLD };
+  for (auto path : {Path::MAPPED, Path::HEADROOM, Path::SELECTED, Path::COLD, Path::FINITE, Path::DENSE_COLD}) {
+    SCOPED_TRACE((int)path);
+    bool dense = path == Path::DENSE_COLD;
+    const auto& field = *oracle.fieldInfo(dense ? "id" : "code_s");
+    ASSERT_EQ(dense, OrdColReader::Points::addressableByDoc(field, oracle.maxDoc()));
+    ASSERT_EQ(field_parts::OrdMode::PREDICTED, field.ordColumn()->mode);
+    auto values = field.ordColumn()->values();
+    auto metadata = original.slice(field.ordBlockMetadata(oracle.maxDoc()), PartKind::COLUMN_INDEX);
+    std::vector<char> records(metadata.begin(), metadata.end());
+    if (!dense) {
+      ASSERT_GE(records.size(), 3 * bytes);
+      OrdColumnFormat::PredictedBlockInfo record;
+      memcpy(&record, records.data() + bytes, bytes);
+      record.bits = 33;
+      memcpy(records.data() + bytes, &record, bytes);
+    }
+    uint64_t start = 2 * chunk - values.bytes - bytes - (dense ? kReadViewSlack : 0);
+    ASSERT_GT(start, chunk);
+    const std::array parts{original.slice(values, PartKind::COLUMN), ReadView(records)};
+    RelocatedPart relocated(*source, snapshot, oracle, parts, start);
+    auto counts = cache(path == Path::HEADROOM, chunk);
+    StrictDirectory directory(relocated.dir, counts, StrictWholeFiles::DENY);
+    Directory& input = path == Path::MAPPED ? static_cast<Directory&>(*relocated.dir) : static_cast<Directory&>(directory);
+    auto core = SegmentCore::create(input, original.id(), original.epoch(), relocated.manifest);
+    auto& postings = core->rootReader();
+    const auto& changed = *postings.fieldInfo(std::string_view(field.name));
+    const_cast<field_parts::OrdColumn*>(changed.ordColumn())->location = seg_location(relocated.file, start);
+    auto index = relocated.open(input, snapshot, core);
+    OrdColReader::Points geometry(changed, *core, postings.maxDoc());
+    auto recordRange = [&](uint64_t number) { return core->part(geometry.recordSlice(number), PartKind::COLUMN_INDEX).whole(); };
+    {
+      OperationReadScope warm;
+      if (path == Path::HEADROOM || path == Path::SELECTED) {
+        warm.scope.pin(core->part(changed.docsBitmap(), PartKind::DOCS_BITMAP).whole());
+      }
+      if (path == Path::HEADROOM) {
+        warm.scope.pin(core->part(changed.ordColumn()->values(), PartKind::COLUMN).whole());
+        warm.scope.pin(core->part(geometry.metadataSlice(), PartKind::COLUMN_INDEX).whole());
+        warm.scope.pin(core->part(changed.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole());
+        warm.scope.pin(core->part(changed.termBlockOffsets(), PartKind::TERM_OFFSETS).whole());
+      } else if (path == Path::SELECTED) {
+        ASSERT_FALSE(ReadScopeAccess::ItemRead::fitsSlot(core->part(geometry.metadataSlice(), PartKind::COLUMN_INDEX).whole()));
+        warm.scope.pin(recordRange(1));
+      } else if (dense) {
+        ASSERT_FALSE(warm.scope.tryPin(recordRange(0)));
+      }
+    }
+    std::vector<uint64_t> recordAsks;
+    counts->observeRounds([&](std::span<const cache::CacheRead> asks) {
+      for (const auto& ask : asks) if (ask.kind == PartKind::COLUMN_INDEX) recordAsks.push_back(ask.extent.length());
+    });
+    std::vector<uint64_t> residentRecords;
+    OrdinalReadObserver observer = [&](const ReadRange& range) {
+      if (range.kind() == PartKind::COLUMN_INDEX) residentRecords.push_back(range.extent().length());
+    };
+    ordinalReadObserver.store(&observer, std::memory_order_release);
+    auto clear = scope_guard([&] {
+      ordinalReadObserver.store(nullptr, std::memory_order_release);
+      counts->observeRounds({});
+    });
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    if (path == Path::FINITE) req->setReadPinLimit(4 * chunk);
+    ReadFrameBinding binding({&req->readScope, &req->control});
+    RetrievalBatch batch(*req);
+    std::array<RowIndex, 2> order{0, 1};
+    std::array docs{segdoc(0, dense ? 12 : 4 * block), segdoc(0, 8 * block)};
+    std::array<std::string_view, 2> output{};
+    std::array<uint8_t, 2> present{};
+    auto& type = *index->schema()->getFieldTypePtr(std::string_view(field.name));
+    auto load = [&](std::span<RowIndex> rows) {
+      loadCachedStrColForSegment(*req, *index, &changed, type, rows, docs, output, {}, present.data(),
+                                 req->mr, NativeValueOutput(), batch);
+      batch.resolve();
+    };
+    if (dense) {
+      load(std::span(order).first(1));
+      EXPECT_EQ("12", output[0]);
+      EXPECT_EQ((std::vector<uint64_t>{bytes}), recordAsks);
+      OperationReadScope probe;
+      EXPECT_FALSE(probe.scope.tryPin(recordRange(1)));
+    } else {
+      try {
+        load(order);
+        ADD_FAILURE() << "expected selected record corruption";
+      } catch (const SegmentCorruptError& error) {
+        std::string_view message(error.what());
+        for (const auto& part : {std::string("invalid prediction width"), std::string("field 'code_s'"),
+                                 std::format("Segment '{}'", core->segmentName()), std::format("file '{}'", relocated.name)}) {
+          EXPECT_NE(message.find(part), std::string_view::npos) << message;
+        }
+      }
+      EXPECT_EQ((std::array<std::string_view, 2>{}), output);
+      EXPECT_EQ((std::array<uint8_t, 2>{}), present);
+      if (path == Path::HEADROOM) {
+        EXPECT_EQ((std::vector<uint64_t>{metadata.size()}), residentRecords);
+      } else if (path == Path::SELECTED) {
+        EXPECT_EQ((std::vector<uint64_t>{bytes}), residentRecords);
+      } else if (path == Path::COLD) {
+        EXPECT_EQ((std::vector<uint64_t>{2 * bytes}), recordAsks);
+      } else if (path == Path::FINITE) {
+        EXPECT_EQ((std::vector<uint64_t>{bytes, bytes}), recordAsks);
+      }
+    }
+  }
+}
+
+TEST_P(RetrievalBatchTest, RankPrefixSurvivesTheNextBitmapBucketHole) {
+  if (!GetParam()) GTEST_SKIP() << "checks native local presence and reclaim";
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  CollectionHelper helper;
+  using Format = OrdColWriterSettings::FormatOverride;
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(Format::DIRECT);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  constexpr int32_t next = 65536;
+  constexpr int32_t count = next + 4 * 4160;
+  auto term = [](int32_t doc) {
+    constexpr std::array terms{"red", "blue", "green", "yellow", "black", "white", "orange"};
+    return terms[(doc / 4) % terms.size()];
+  };
+  std::vector<Doc> corpus;
+  for (int32_t doc = 0; doc < count; ++doc) {
+    auto row = flatdoc("id", std::to_string(doc));
+    if (doc % 4 == 0) row.emplace_back("code_s", term(doc));
+    corpus.push_back(std::move(row));
+  }
+  auto writer = helper.getIndexWriter();
+  writer->perInverterRamBytes = 512ULL << 20;
+  ASSERT_TRUE(helper.indexAll(corpus, UpdateMessage::COMMIT).success);
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  IndexReader oracle(*source, snapshot);
+  auto& mapped = oracle.segments().front().postingsReader();
+  const auto& original = *mapped.fieldInfo("code_s");
+  auto view = mapped.core().slice(original.docsBitmap(), PartKind::DOCS_BITMAP);
+  BitmapLocator locator(view.size(), mapped.maxDoc(), original.docsWithField, {});
+  std::array docs{segdoc(0, next + 4), segdoc(0, 5), segdoc(0, 4), segdoc(0, next + 12),
+                  segdoc(0, next + 5), segdoc(0, 4), segdoc(0, next + 4), segdoc(0, 40)};
+  std::array<RowIndex, 8> sorted{2, 5, 1, 7, 0, 6, 4, 3};
+  auto tail = locator.tail();
+  std::vector<BitmapLocator::Bucket> buckets;
+  locator.visitBuckets(tail.in(view), sorted.size(), [&](size_t i) { return docs[sorted[i]].docId(); },
+                       [&](auto bucket, size_t, size_t) { buckets.push_back(bucket); });
+  ASSERT_EQ(2u, buckets.size());
+  ASSERT_FALSE(buckets[0].sparse());
+  ASSERT_FALSE(buckets[1].sparse());
+
+  auto counts = cache();
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  auto index = std::make_shared<IndexReader>(dir, snapshot);
+  auto& postings = index->segments().front().postingsReader();
+  const auto& field = *postings.fieldInfo("code_s");
+  ASSERT_FALSE(OrdColReader::Points::addressableByDoc(field, postings.maxDoc()));
+  auto part = postings.core().part(field.docsBitmap(), PartKind::DOCS_BITMAP);
+  auto prefix = part.subrange(buckets[0].extent.offset, buckets[0].extent.bytes);
+  {
+    OperationReadScope warm;
+    warm.scope.pin(part.subrange(tail.offset, tail.bytes));
+    warm.scope.pin(prefix);
+    EXPECT_FALSE(warm.scope.tryPin(part.subrange(buckets[1].extent.offset, buckets[1].extent.bytes)));
+  }
+
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = index;
+  ReadFrameBinding binding({&req->readScope, &req->control});
+  RetrievalBatch batch(*req);
+  std::array<std::string_view, 8> output{};
+  std::array<uint8_t, 8> present{};
+  static thread_local unsigned writes;
+  writes = 0;
+  auto copy = +[](std::string_view term, std::pmr::memory_resource& memory) {
+    ++writes;
+    return api::build::arenaStr(memory, term);
+  };
+  auto entry = req->readPinnedBytes();
+  {
+    std::vector<RowIndex> order(sorted.begin(), sorted.end());
+    auto local = batch.ordinalPresence(postings, field, order, docs);
+    ASSERT_EQ(4u, local.consumed);
+    ASSERT_EQ(3u, local.ranked.size());
+    EXPECT_EQ(2u, local.ranked[0].row);
+    EXPECT_EQ(5u, local.ranked[1].row);
+    EXPECT_EQ(7u, local.ranked[2].row);
+    EXPECT_EQ(1u, local.ranked[0].index);
+    EXPECT_EQ(1u, local.ranked[1].index);
+    EXPECT_EQ(10u, local.ranked[2].index);
+    batch.deferOrdinalPresence(postings, field, std::span(order).subspan(local.consumed), docs,
+                               {output, {}, present.data(), &req->mr, copy, {}}, std::move(local.ranked));
+    std::ranges::fill(order, UINT32_MAX);
+  }
+  ASSERT_GT(counts->discardUnpinned(), 0u);
+  size_t bitmapReads = 0;
+  counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+    for (const auto& read : reads) {
+      if (read.kind != PartKind::DOCS_BITMAP) continue;
+      ++bitmapReads;
+      EXPECT_TRUE(read.extent.end() <= prefix.extent().offset() || read.extent.offset() >= prefix.extent().end());
+    }
+  });
+  auto clear = scope_guard([&] { counts->observeRounds({}); });
+  batch.resolve();
+  EXPECT_GT(bitmapReads, 0u);
+  EXPECT_EQ(6u, writes);
+  EXPECT_EQ((std::array<uint8_t, 8>{1, 0, 1, 1, 0, 1, 1, 1}), present);
+  for (size_t i = 0; i < docs.size(); ++i) {
+    auto doc = docs[i].docId();
+    EXPECT_EQ(doc % 4 ? std::string_view() : std::string_view(term(doc)), output[i]);
+  }
+  EXPECT_EQ(entry, req->readPinnedBytes());
+}
+
+TEST_P(RetrievalBatchTest, CoveredDirectKeysCheckDenseAndSparseZero) {
+  if (!GetParam()) GTEST_SKIP() << "checks a native recorded cover";
+  CollectionHelper helper;
+  using Format = OrdColWriterSettings::FormatOverride;
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(Format::DIRECT);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  std::vector<Doc> corpus;
+  for (int doc = 0; doc < 4; ++doc) {
+    auto row = flatdoc("id", std::to_string(doc), "dense_s", doc % 2 ? "a" : "b");
+    if (doc != 2) row.emplace_back("sparse_s", doc % 2 ? "a" : "b");
+    corpus.push_back(std::move(row));
+  }
+  ASSERT_TRUE(helper.indexAll(corpus, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  IndexReader mapped(*source, snapshot);
+  auto& oracle = mapped.segments().front().postingsReader();
+  const auto& field = *oracle.fieldInfo("dense_s");
+  auto values = oracle.core().slice(field.ordColumn()->values(), PartKind::COLUMN);
+  ASSERT_EQ(1u, values.size());
+  ASSERT_EQ(2, field.indexedTotals().numTerms);
+  char damaged = (char)((values[0] & 0xf0) | 0x0c); // Doc zero is zero and doc one is the unused code 3.
+  uint64_t start = Postings::LUXIR_HEADER.size();
+  RelocatedPart relocated(*source, snapshot, oracle, std::array{ReadView(&damaged, 1)}, start);
+  auto counts = cache();
+  StrictDirectory dir(relocated.dir, counts, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(dir, oracle.core().id(), oracle.core().epoch(), relocated.manifest);
+  auto& postings = core->rootReader();
+  const auto* dense = postings.fieldInfo("dense_s");
+  const auto* sparse = postings.fieldInfo("sparse_s");
+  const_cast<field_parts::OrdColumn*>(dense->ordColumn())->location = seg_location(relocated.file, start);
+  ASSERT_EQ(field_parts::OrdIndexing::DOC_ID, sparse->ordColumn()->indexing);
+  auto index = relocated.open(dir, snapshot, core);
+  {
+    OperationReadScope warm;
+    for (auto* info : {dense, sparse}) warm.scope.pin(core->part(info->ordColumn()->values(), PartKind::COLUMN).whole());
+  }
+  auto reads = counts->sourceReads();
+  for (int doc : {0, 1, 2}) {
+    SCOPED_TRACE(doc);
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = index;
+    ReadFrameBinding binding({&req->readScope, &req->control});
+    RetrievalBatch batch(*req);
+    auto* info = doc < 2 ? dense : sparse;
+    auto& type = *index->schema()->getFieldTypePtr(doc < 2 ? "dense_s" : "sparse_s");
+    std::array<RowIndex, 1> order{0};
+    std::array docs{segdoc(0, doc)};
+    std::array<std::string_view, 1> output{};
+    uint8_t present = 0;
+    auto load = [&] {
+      loadCachedStrColForSegment(*req, *index, info, type, order, docs, output, {}, &present, req->mr, NativeValueOutput(), batch);
+      batch.resolve();
+    };
+    if (doc < 2) {
+      EXPECT_THROW(load(), SegmentCorruptError);
+    } else {
+      load();
+    }
+    EXPECT_TRUE(output[0].empty());
+    EXPECT_EQ(0, present);
+    EXPECT_EQ(reads, counts->sourceReads());
+    EXPECT_EQ(0u, req->readPinnedBytes());
+  }
+}
+
+TEST_P(RetrievalBatchTest, CancelDuringDictionaryGroupingOrFanout) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll(std::vector<Doc>{flatdoc("id", "term")}, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  for (bool grouping : {true, false}) {
+    SCOPED_TRACE(grouping);
+    auto req = localReq(helper.getSearchEngine());
+    auto counts = cache();
+    StrictDirectory dir(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
+    req->reader = std::make_shared<IndexReader>(dir, reopenSnapshot(*writer));
+    std::stop_source stopSource;
+    req->control.setStopToken(stopSource.get_token());
+    ReadFrameBinding binding({&req->readScope, &req->control});
+    auto& postings = req->reader->segments().front().postingsReader();
+    RetrievalBatch batch(*req);
+    MemPool pool;
+    RetrievalBatch::Dictionary dictionary(batch, pool, postings, *postings.fieldInfo("id"));
+    std::array<std::string_view, 257> slots{};
+    static thread_local std::stop_source* stop;
+    static thread_local uint64_t readsAtStop;
+    static thread_local StrictStorageCounters* observed;
+    stop = &stopSource;
+    observed = counts.get();
+    auto copy = +[](std::string_view term, std::pmr::memory_resource& memory) {
+      readsAtStop = observed->sourceReads();
+      stop->request_stop();
+      return api::build::arenaStr(memory, term);
+    };
+    if (grouping) {
+      Signal::listen("retrievalDictionaryGrouping", [&](void* request, void*, void*) -> void* {
+        if (request == req.get()) {
+          readsAtStop = observed->sourceReads();
+          stop->request_stop();
+        }
+        return nullptr;
+      });
+    }
+    auto clear = scope_guard([&] { if (grouping) Signal::unlisten("retrievalDictionaryGrouping"); });
+    for (auto& slot : slots) batch.defer(dictionary, 0, {&slot, &req->mr, copy});
+    batch.finish(dictionary);
+    EXPECT_THROW(batch.resolve(), RequestError);
+    EXPECT_TRUE(stopSource.stop_requested());
+    EXPECT_EQ(readsAtStop, counts->sourceReads());
+    auto written = std::ranges::count(slots, std::string_view("term"));
+    if (grouping) {
+      EXPECT_EQ(0, written);
+    } else {
+      EXPECT_GT(written, 0);
+      EXPECT_LE(written, 128);
+    }
+    EXPECT_EQ(slots.size(), written + std::ranges::count(slots, std::string_view()));
+  }
+}
+
+TEST_P(RetrievalBatchTest, CancelDuringResidualReplayAcrossZeroWidthBlocks) {
+  if (!GetParam()) GTEST_SKIP() << "checks native recording";
+  CollectionHelper helper;
+  using Format = OrdColWriterSettings::FormatOverride;
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(Format::PREDICTED);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  constexpr int32_t block = OrdColumnFormat::BLOCK_SIZE;
+  std::vector<Doc> corpus;
+  for (int32_t doc = 0; doc < 4 * block; ++doc) {
+    bool positiveWidth = (doc / block) % 2;
+    corpus.push_back(flatdoc("id", std::to_string(doc), "code_s", positiveWidth && doc % 2 ? "b" : "a"));
+  }
+  ASSERT_TRUE(helper.indexAll(corpus, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  IndexReader mapped(*source, snapshot);
+  auto& oracle = mapped.segments().front().postingsReader();
+  auto& original = oracle.core();
+  const auto& field = *oracle.fieldInfo("code_s");
+  ASSERT_EQ(field_parts::OrdMode::PREDICTED, field.ordColumn()->mode);
+  ASSERT_EQ(oracle.maxDoc(), field.docsWithField);
+  auto values = field.ordColumn()->values();
+  auto records = original.slice(field.ordBlockMetadata(oracle.maxDoc()), PartKind::COLUMN_INDEX);
+  using Record = OrdColumnFormat::PredictedBlockInfo;
+  ASSERT_EQ(4 * sizeof(Record), records.size());
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ((bool)(i & 1), loadUnaligned<Record>(records.data() + i * sizeof(Record)).bits > 0);
+  }
+  // Keep the residual bytes in a different chunk from the prediction records.
+  ASSERT_LT(values.bytes, CHUNK);
+  uint64_t start = 2 * CHUNK - values.bytes;
+  const std::array parts{original.slice(values, PartKind::COLUMN), records};
+  RelocatedPart relocated(*source, snapshot, oracle, parts, start);
+  auto counts = cache();
+  StrictDirectory dir(relocated.dir, counts, StrictWholeFiles::DENY);
+  auto core = SegmentCore::create(dir, original.id(), original.epoch(), relocated.manifest);
+  auto& postings = core->rootReader();
+  const auto& changed = *postings.fieldInfo("code_s");
+  const_cast<field_parts::OrdColumn*>(changed.ordColumn())->location = seg_location(relocated.file, start);
+
+  auto req = localReq(helper.getSearchEngine());
+  std::stop_source stopSource;
+  req->control.setStopToken(stopSource.get_token());
+  req->readScope.pin(core->part(changed.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole());
+  req->readScope.pin(core->part(changed.termBlockOffsets(), PartKind::TERM_OFFSETS).whole());
+  auto rounds = counts->readCounts().rounds;
+  RetrievalBatch batch(*req);
+  RetrievalBatch::RankedRows ranks(std::pmr::get_default_resource());
+  std::array<std::string_view, 256> output{};
+  for (uint32_t i = 0; i < 4; ++i) {
+    uint32_t copies = i % 2 ? 127 : 1;
+    uint32_t index = i * block + i % 2;
+    for (uint32_t j = 0; j < copies; ++j) ranks.push_back({(uint32_t)ranks.size(), index});
+  }
+  static thread_local std::stop_source* stop;
+  stop = &stopSource;
+  auto copy = +[](std::string_view term, std::pmr::memory_resource& memory) {
+    if (term == "b") stop->request_stop();
+    return api::build::arenaStr(memory, term);
+  };
+  batch.deferOrdinalRows(postings, changed, std::move(ranks), {output, {}, nullptr, &req->mr, copy, {}});
+  EXPECT_THROW(batch.resolve(), RequestError);
+  EXPECT_TRUE(stopSource.stop_requested());
+  EXPECT_EQ(rounds + 2, counts->readCounts().rounds);
+  EXPECT_EQ("a", output[0]);
+  EXPECT_EQ("a", output[128]);
+  auto delayedWrites = std::ranges::count(output, std::string_view("b"));
+  EXPECT_GT(delayedWrites, 0);
+  EXPECT_LE(delayedWrites, 128);
 }
 
 TEST_P(RetrievalBatchTest, OrdinalPointsReuseLogicalByteButNotSlack) {

@@ -16,7 +16,7 @@ namespace luxir::test {
 
 class StrictReadObserver {
 public:
-  std::atomic<uint64_t> sourceReads = 0;
+  std::atomic<uint64_t> sourceReads = 0, sourceCalls = 0, sourceBytes = 0;
   std::atomic<uint64_t> pins = 0, rounds = 0, ledgers = 0;
   std::mutex mutex;
   std::function<void(std::span<const cache::CacheRead>)> observe;
@@ -45,6 +45,10 @@ class ObservedCore final : public cache::CacheCore {
     Shape shape() const override { return inner->shape(); }
     void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
       observer->sourceReads += ops.size();
+      ++observer->sourceCalls;
+      uint64_t bytes = 0;
+      for (const auto& op : ops) bytes += op.length;
+      observer->sourceBytes += bytes;
       inner->read(ops, std::move(done));
     }
   };
@@ -110,6 +114,8 @@ std::shared_ptr<InputFile> StrictStorageCounters::image(std::shared_ptr<ReadSour
   return std::make_shared<InputFile>(core, std::move(source), allocations);
 }
 uint64_t StrictStorageCounters::sourceReads() const { return observer->sourceReads.load(); }
+uint64_t StrictStorageCounters::sourceCalls() const { return observer->sourceCalls.load(); }
+uint64_t StrictStorageCounters::sourceBytes() const { return observer->sourceBytes.load(); }
 StrictStorageCounters::ReadCounts StrictStorageCounters::readCounts() const {
   return {observer->pins.load(), observer->rounds.load(), observer->ledgers.load()};
 }
