@@ -157,6 +157,7 @@ public:
 private:
   ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
 public:
+  ReadCounts readCounts;  // Cached reads every scope of the request waited for; outlives them.
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
   // cache disabled: duplicate filters in separate operation trees share the
@@ -228,7 +229,8 @@ public:
   virtual ~SearchRequest();
 
   ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins));
+    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins),
+                     &readCounts);
   }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }

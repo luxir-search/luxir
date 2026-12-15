@@ -488,6 +488,12 @@ void appendExecutionProfile(std::string& out, const luxir::api::ExecutionProfile
   appendInt<Int64Str>(out, profile.pinned_bytes);
   out += R"(,"pinned_peak_bytes":)";
   appendInt<Int64Str>(out, profile.pinned_peak_bytes);
+  out += R"(,"read_rounds":)";
+  appendInt<Int64Str>(out, profile.read_rounds);
+  out += R"(,"read_ranges":)";
+  appendInt<Int64Str>(out, profile.read_ranges);
+  out += R"(,"read_bytes":)";
+  appendInt<Int64Str>(out, profile.read_bytes);
   if (!profile.pin_protection.empty()) {
     out += R"(,"pin_protection":)";
     appendJsonString(out, profile.pin_protection);
