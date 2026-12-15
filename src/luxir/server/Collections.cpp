@@ -1035,10 +1035,13 @@ void Collections::applyMapping(std::string_view tenant, const std::map<std::stri
     std::lock_guard lock(slotsMutex);
     for (const auto& key : keys) slots[key].retained.clear();
   }
-  for (const auto& entry : catalog(tenant).read().entries) if (entry.state == "retiring" && std::ranges::find(retained, entry.id) == retained.end()) {
-    try { catalog(tenant).removeIncarnation(entry.id); }
-    catch (const std::exception& e) { LOG_WARN("Follower retirement failed: {}", e.what()); }
-  }
+  // Once the mapping is published, retirement failures cannot undo it.
+  try {
+    for (const auto& entry : catalog(tenant).read().entries) if (entry.state == "retiring" && std::ranges::find(retained, entry.id) == retained.end()) {
+      try { catalog(tenant).removeIncarnation(entry.id); }
+      catch (const std::exception& e) { LOG_WARN("Follower retirement failed: {}", e.what()); }
+    }
+  } catch (const std::exception& e) { LOG_WARN("Cannot list retired follower incarnations: {}", e.what()); }
 }
 
 Collections::Candidate Collections::stage(const CollectionId& key, std::string_view incarnation) {

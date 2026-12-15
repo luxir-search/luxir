@@ -234,7 +234,6 @@ struct ReplicationFollower::Impl {
     std::optional<std::string> selectedName;
     std::shared_ptr<Collection> local;
     std::unique_ptr<Collections::Prepared> prepared;
-    std::optional<CommitId> ready;
     // advertised: the source's current commit; serving: installed locally;
     // acknowledged: last serving commit the source accepted. Independent.
     std::optional<CommitId> advertised, serving, acknowledged;
@@ -262,6 +261,12 @@ struct ReplicationFollower::Impl {
     // The next advance sweeps unreferenced files: the first one in this
     // process, or one after an advance that staged files and did not publish.
     bool sweep = true;
+    bool needsSync(const Mapping& mapping) const {
+      return advertised && advertised != serving && !waiting && !prepared && !mapping.applying;
+    }
+    bool needsRemoval() const {
+      return retiring || (remove && !selectedName && !advertised);
+    }
     bool needsAck() const {
       return serving && selectedName == name.name && acknowledged != serving && advertised && advertised->incarnation == serving->incarnation;
     }
@@ -280,6 +285,7 @@ struct ReplicationFollower::Impl {
   std::condition_variable_any changed;
   std::map<Key, State> states;
   std::map<std::string, Mapping> mappings;
+  bool mappingPending = false; // a pass was skipped while another ran; an idle worker runs it
   std::mutex mappingMutex;
   bool connected = false, discovered = false;
   uint64_t lastContact = 0;
@@ -395,7 +401,7 @@ struct ReplicationFollower::Impl {
     std::lock_guard lock(mutex);
     auto& state = states[key];
     state.serving.reset(); state.acknowledged.reset(); state.unreadable.reset();
-    state.local.reset(); state.selectedName.reset(); state.ready.reset(); state.prepared.reset();
+    state.local.reset(); state.selectedName.reset();
     state.verified.clear(); state.targetIncarnation.clear(); state.remove = state.retiring = false;
   }
 
@@ -418,11 +424,12 @@ struct ReplicationFollower::Impl {
       auto name = active->getId();
       if (active != failed) node.collections().fail(name, active, repair->reason, suspects);
       node.collections().unload(name, active, repair->reason);
+      std::unique_ptr<Collections::Prepared> discarded;
       std::lock_guard lock(mutex);
       auto& state = states[key];
       state.local = node.collections().get(name);
       state.unreadable = snapshot ? snapshot->id.incarnation : "";
-      state.serving.reset(); state.acknowledged.reset(); state.ready.reset(); state.prepared.reset();
+      state.serving.reset(); state.acknowledged.reset(); discarded = std::move(state.prepared);
       state.verified.clear(); state.targetIncarnation.clear(); state.error = repair->reason;
     }
     {
@@ -549,11 +556,21 @@ struct ReplicationFollower::Impl {
   // Ready bindings advance independently. A lagging name may keep its old
   // incarnation only if the source has not assigned that data to another name.
   // Storage I/O holds neither the scheduler mutex nor any lookup lock.
+  // A pass skipped because another is running is left for an idle worker, so
+  // a change the running pass read too early does not wait for the source.
   void applyMappings() {
     std::unique_lock applyLock(mappingMutex, std::try_to_lock);
-    if (!applyLock) return;
+    if (!applyLock) {
+      { std::lock_guard lock(mutex); mappingPending = true; }
+      Signal::emit("replicationMappingDeferred");
+      return;
+    }
     std::vector<std::string> tenants;
-    { std::lock_guard lock(mutex); for (const auto& [tenant, mapping] : mappings) tenants.push_back(tenant); }
+    {
+      std::lock_guard lock(mutex);
+      mappingPending = false;
+      for (const auto& [tenant, mapping] : mappings) tenants.push_back(tenant);
+    }
     for (const auto& tenant : tenants) {
       std::map<std::string, std::string> names, desired;
       std::vector<Collections::Prepared> prepared;
@@ -564,12 +581,14 @@ struct ReplicationFollower::Impl {
         if (!mapping.available || mapping.applying) continue;
         desired = mapping.names;
         std::map<std::string, std::string> current, owners;
+        // A worker hands its preparation over when it stops being busy.
+        auto activates = [](const State& state) { return state.prepared && !state.busy; };
         for (const auto& entry : node.collections().entries(tenant)) current[entry.id.name] = {};
         for (const auto& [key, state] : states) if (key.tenant == tenant && state.selectedName) current[*state.selectedName] = key.incarnation;
         for (const auto& [name, id] : mapping.names) if (!id.empty()) owners[id] = name;
         for (const auto& [name, id] : mapping.names) {
           auto it = states.find({tenant, id});
-          bool ready = it != states.end() && (it->second.prepared ||
+          bool ready = it != states.end() && (activates(it->second) ||
               (it->second.local && !it->second.local->isFailed() && it->second.serving));
           if (ready) names[name] = id;
           else {
@@ -581,19 +600,25 @@ struct ReplicationFollower::Impl {
         for (const auto& [key, state] : states) if (key.tenant == tenant && state.selectedName && !state.advertised && !state.remove
             && !names.contains(*state.selectedName) && !owners.contains(key.incarnation))
           names[*state.selectedName] = key.incarnation; // orphan after a source reboot
+        // A route kept as a fallback or an orphan may have a repair prepared too.
         bool changed = current != names;
-        for (const auto& [name, id] : names) if (!id.empty() && states.at({tenant, id}).prepared) changed = true;
+        for (const auto& [name, id] : names) if (!id.empty() && activates(states.at({tenant, id}))) changed = true;
         if (!changed) continue;
+        // Transfer owners release their candidates before retirement can remove their directories.
+        for (const auto& [key, state] : states) if (key.tenant == tenant && (state.busy || state.candidate || state.prepared))
+          retained.push_back(key.incarnation);
+        prepared.reserve(names.size()); // nothing may throw once the tenant is marked
         mapping.applying = true;
-        for (const auto& [key, state] : states) if (key.tenant == tenant && state.busy) retained.push_back(key.incarnation);
         for (const auto& [name, id] : names) if (!id.empty()) {
           auto& state = states.at({tenant, id});
-          if (state.prepared) { prepared.push_back(std::move(*state.prepared)); state.prepared.reset(); }
+          if (activates(state)) { prepared.push_back(std::move(*state.prepared)); state.prepared.reset(); }
         }
       }
       try {
+        // The activation scope releases the candidates even if the hook throws.
+        auto activating = std::move(prepared);
         Signal::emit("replicationMappingReady", (void*)&tenant);
-        node.collections().applyMapping(tenant, names, desired, std::move(prepared), retained);
+        node.collections().applyMapping(tenant, names, desired, std::move(activating), retained);
         std::map<std::string, std::string> selected;
         for (const auto& [name, id] : names) if (!id.empty()) selected[id] = name;
         std::lock_guard lock(mutex);
@@ -615,7 +640,7 @@ struct ReplicationFollower::Impl {
             auto shard = state.local->getShard();
             if (shard) {
               state.serving = shard->getSnapshots().snapshot()->id;
-              if (installed) { state.ready.reset(); state.unreadable.reset(); state.error.clear(); state.verified.clear(); }
+              if (installed) { state.unreadable.reset(); state.error.clear(); state.verified.clear(); }
             }
           }
         }
@@ -625,7 +650,7 @@ struct ReplicationFollower::Impl {
         mappings[tenant].applying = false;
         for (const auto& [name, id] : names) if (!id.empty()) {
           auto& state = states.at({tenant, id});
-          state.ready.reset(); state.error = e.what();
+          state.error = e.what();
         }
       }
     }
@@ -914,11 +939,13 @@ struct ReplicationFollower::Impl {
       if (stopping.stop_requested()) return;
       // An unregistered candidate's publication is invisible until activation.
       auto prepared = node.collections().prepare(*state.candidate, snapshot, markers);
-      { std::lock_guard lock(mutex); state.candidate.reset(); }
-      std::lock_guard lock(mutex);
-      state.prepared = std::make_unique<Collections::Prepared>(std::move(prepared));
-      state.ready = snapshot->id;
-      state.error.clear();
+      {
+        std::lock_guard lock(mutex);
+        state.candidate.reset();
+        state.prepared = std::make_unique<Collections::Prepared>(std::move(prepared));
+        state.error.clear();
+      }
+      Signal::emit("replicationPrepared", &name);
       return;
     }
     // commit() retired what only the previous snapshot referenced. A full
@@ -968,7 +995,7 @@ struct ReplicationFollower::Impl {
           catch (const PinGone&) { if (attempt == 2) throw; result.downloaded += state.downloaded; }
         }
         persistState();
-        if (state.serving != state.advertised && state.ready != state.advertised) throw std::runtime_error("waiting for source data before replacing the local snapshot");
+        if (state.waiting) throw std::runtime_error("waiting for source data before replacing the local snapshot");
       } catch (const std::exception& e) { clients.source.reset(); result.error = errorMessage(e); }
       if (announced) {
         const auto& state = states[result.key]; result.downloaded += state.downloaded; result.reused = state.reused;
@@ -1000,15 +1027,18 @@ struct ReplicationFollower::Impl {
     while (!stopping.stop_requested()) {
       Key key;
       uint64_t progress = 0;
+      bool retryMapping;
       {
         std::unique_lock lock(mutex);
         auto ready = [&] {
           State* selected = nullptr;
           for (auto& [candidate, state] : states) {
-            if (!includes({candidate.tenant, ""}) || mappings[candidate.tenant].applying) continue;
-            bool cleanup = state.retiring || (state.remove && !state.selectedName && !state.advertised);
-            bool work = cleanup || (connected && ((state.corrupt && (state.selectedName || !state.advertised)) || (state.advertised && ((state.advertised != state.serving && state.advertised != state.ready && !state.waiting)
-                    || state.needsAck()))));
+            if (!includes({candidate.tenant, ""})) continue;
+            const auto& mapping = mappings[candidate.tenant];
+            if (mapping.applying) continue;
+            bool cleanup = state.needsRemoval();
+            bool work = cleanup || (connected && ((state.corrupt && (state.selectedName || !state.advertised))
+                || state.needsSync(mapping) || state.needsAck()));
             if (!state.busy && (!state.unavailable || cleanup) && work && node.now() >= state.retry && (!selected || std::max(state.readySince, state.retry) < std::max(selected->readySince, selected->retry))) {
               key = candidate; selected = &state;
             }
@@ -1023,29 +1053,33 @@ struct ReplicationFollower::Impl {
         for (const auto& [key, state] : states) if (state.retry > now) recheck = std::min(recheck, state.retry - now);
         changed.wait_for(lock, stopping.get_token(), recheck, ready);
         if (stopping.stop_requested()) break;
-        if (key.incarnation.empty()) continue;
+        retryMapping = key.incarnation.empty() && std::exchange(mappingPending, false);
+      }
+      if (key.incarnation.empty()) {
+        if (retryMapping) applyMappings();
+        continue;
       }
       std::string error;
       try {
-        bool cleanup, needsSync;
+        bool remove;
         std::shared_ptr<const Repair> corrupt;
-        std::optional<CommitId> serving;
         {
           std::lock_guard lock(mutex);
           auto& state = states[key]; corrupt = state.corrupt;
-          cleanup = state.retiring || (state.remove && !state.selectedName && !state.advertised);
+          remove = state.needsRemoval();
         }
-        if (corrupt && !cleanup) unloadCorrupt(key, corrupt);
-        {
-          std::lock_guard lock(mutex);
-          auto& state = states[key];
-          needsSync = state.advertised && state.advertised != state.serving && state.advertised != state.ready && !state.waiting;
-        }
-        if (cleanup) eraseLocal(key);
+        if (remove) eraseLocal(key);
         else {
+          if (corrupt) unloadCorrupt(key, corrupt);
+          bool needsSync;
+          {
+            std::lock_guard lock(mutex);
+            needsSync = states[key].needsSync(mappings.at(key.tenant));
+          }
           auto acknowledge = [&] {
             std::string ackBoot;
             CollectionId name;
+            std::optional<CommitId> serving;
             {
               std::lock_guard lock(mutex);
               auto& state = states[key];
