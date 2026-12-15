@@ -91,7 +91,7 @@ bool RetrievalBatch::NumericArrayLocal::prepare() {
   }
 
   plan.emplace(input, batch.scratch);
-  if (plan->ends && !readEnds(*plan)) {
+  if (plan->ends && !readWholeEnds(*plan)) {
     input.intervals.clear();
     return false;
   }
@@ -140,7 +140,7 @@ struct RetrievalBatch::NumericArrays {
     size_t totalBytes = 0;
     for (auto& plan : plans) plan.validateLengths(totalBytes);
     batch.checkCancelled();
-    for (auto& plan : plans) plan.allocate(ErasedWriter{plan.input.output});
+    for (auto& plan : plans) plan.allocate(ErasedWriter{plan.numericInput().output});
   }
 
   // Enumerate a bounded candidate set from a copy of the interval cursor.
@@ -170,7 +170,7 @@ struct RetrievalBatch::NumericArrays {
       auto& at = cursor.interval;
       if (at == intervals.size()) {
         ++run;
-        cursor = run == plans.size() ? Cursor() : Cursor{plans[run].input.filledInterval, plans[run].input.filledThrough};
+        cursor = run == plans.size() ? Cursor() : Cursor{plans[run].selection.filledInterval, plans[run].selection.filledThrough};
         descriptorCount = 0;
         continue;
       }
@@ -206,7 +206,7 @@ struct RetrievalBatch::NumericArrays {
       for (const auto& window : windows) {
         batch.checkCancelled();
         auto bytes = window.extent.bytes ? view(readIndex++) : ReadView();
-        window.copy(bytes, ErasedWriter{window.plan->input.output}, [&] { batch.checkCancelled(); });
+        window.copy(bytes, ErasedWriter{window.plan->numericInput().output}, [&] { batch.checkCancelled(); });
       }
     });
     if (!error) return;
@@ -233,12 +233,12 @@ struct RetrievalBatch::NumericArrays {
 
   void resolve() {
     if (plans.empty()) return;
-    cursor = {plans.front().input.filledInterval, plans.front().input.filledThrough};
+    cursor = {plans.front().selection.filledInterval, plans.front().selection.filledThrough};
     std::pmr::vector<ValueIntervals*> withEndpoints(&batch.scratch);
     for (auto& plan : plans) {
       if (plan.ends && !plan.endpointsReady()) withEndpoints.push_back(&plan);
     }
-    ValueIntervals::readEndTables(batch, limited, withEndpoints, endpoints);
+    ValueIntervals::readWholeEndTables(batch, limited, withEndpoints, endpoints);
     batch.checkCancelled();
 
     std::pmr::vector<Window> windows(&batch.scratch);
@@ -297,7 +297,7 @@ struct RetrievalBatch::NumericArrays {
     }
     if (limited) finishTiles();
     batch.checkCancelled();
-    for (auto& plan : plans) plan.publish(ErasedWriter{plan.input.output});
+    for (auto& plan : plans) plan.publish(ErasedWriter{plan.numericInput().output});
   }
 };
 

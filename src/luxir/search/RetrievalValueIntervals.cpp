@@ -9,6 +9,17 @@
 
 namespace luxir {
 
+RetrievalBatch::ValueIntervals::ValueIntervals(IntervalInput& input, SegmentReadContext context, EndProgress& progress)
+    : selection(input), core(input.reader.core()), context(context), intervals(input.intervals),
+      endpointRanks(std::move(progress.ranks)), endpoints(std::move(progress.raw)) {
+  auto sidecar = input.field.endValueRanks();
+  if (!sidecar || intervals.empty() || input.intervalsReady || endpointRanks.empty() ||
+      endpointRanks.size() != endpoints.size() || progress.next > endpointRanks.size()) {
+    context.invalid("invalid suspended end-value ranks");
+  }
+  ends.emplace(sidecar, input.field.docsWithField, segmentReadContext(core, input.field, sidecar.location.filenum()));
+}
+
 RetrievalBatch::ValueIntervals::LocalRead::Ordinary::Ordinary(SearchRequest& req)
     : scope(req.makeReadScope()), pins(scope) {}
 
@@ -68,41 +79,81 @@ std::optional<ReadView> RetrievalBatch::ValueIntervals::LocalRead::bindScratch(c
   return ReadView(data, bytes);
 }
 
-bool RetrievalBatch::ValueIntervals::LocalRead::readEnds(ValueIntervals& plan) {
+bool RetrievalBatch::ValueIntervals::LocalRead::readWholeEnds(ValueIntervals& plan) {
+  size_t next = 0;
+  return readEndsImpl<false>(plan, EndMode::Whole, next);
+}
+
+bool RetrievalBatch::ValueIntervals::LocalRead::readEnds(ValueIntervals& plan, EndMode mode, size_t& next) {
+  return readEndsImpl<true>(plan, mode, next);
+}
+
+template<bool Resume>
+bool RetrievalBatch::ValueIntervals::LocalRead::readEndsImpl(ValueIntervals& plan, EndMode mode, size_t& next) {
   const auto& ends = *plan.ends;
   auto sidecar = plan.core.part(plan.selection.field.endValueRanks(), PartKind::COLUMN_INDEX);
   auto slice = ends.descriptors();
   auto table = plan.core.part(slice, PartKind::COLUMN_INDEX);
   auto payload = plan.core.part(ends.payload(), PartKind::COLUMN_INDEX);
-  auto decode = [&](ReadView directory, auto&& read) {
-    auto descriptors = ends.table(directory);
-    return ends.walk(plan.endpointRanks, [&](uint32_t i) -> const NumBlockInfo& { return descriptors[i]; },
+  auto ranks = std::span(plan.endpointRanks);
+  auto decode = [&](size_t start, size_t past, auto&& descriptor, auto&& read) {
+    return ends.walk(ranks.subspan(start, past - start), descriptor,
         [&](uint32_t, const NumBlockInfo& info, LinearPack::Window window, size_t first, size_t end) {
       batch.checkCancelled();
       auto bytes = read(info.payloadOffset() + window.offset, window.bytes);
       if (!bytes) return false;
       NumericPointBlock::decode(info, *bytes, window, [&](auto select) {
-        for (size_t i = first; i < end; ++i) plan.endpoints[i] = select(plan.endpointRanks[i] % plan.blockSize);
+        for (size_t i = start + first; i < start + end; ++i) plan.endpoints[i] = select(ranks[i] % plan.blockSize);
       });
+      if constexpr (Resume) next = start + end;
       return true;
     });
   };
-
-  switchFile(sidecar.whole().file());
-  if (usesWhole(sidecar)) {
-    auto bytes = probeWhole(sidecar);
-    if (!bytes) return false;
-    auto offset = ends.payload().bytes;
-    return decode(bytes->subspan(offset), [&](uint64_t start, size_t length) {
-      return std::optional(bytes->subspan(start, length));
-    });
+  auto decodeTable = [&](ReadView directory, auto&& read) {
+    auto descriptors = ends.table(directory);
+    return decode(next, ranks.size(), [&](uint32_t i) -> const NumBlockInfo& { return descriptors[i]; }, read);
+  };
+  if constexpr (!Resume) {
+    switchFile(sidecar.whole().file());
+    if (mode == EndMode::Whole && usesWhole(sidecar)) {
+      auto bytes = probeWhole(sidecar);
+      if (!bytes) return false;
+      return decodeTable(bytes->subspan(ends.payload().bytes), [&](uint64_t start, size_t length) {
+        return std::optional(bytes->subspan(start, length));
+      });
+    }
   }
 
   std::optional<Ordinary> fallback;
   select(table.whole().file());
+  if (mode == EndMode::Selected) {
+    for (size_t first = next; first < ranks.size();) {
+      auto block = plan.selectedEndBlock(first);
+      fallback.reset();
+      auto view = bindScratch(table, ends.descriptorOffset(block.index), sizeof(NumBlockInfo), fallback);
+      if (!view) return false;
+      auto info = plan.descriptor(*view, 0);
+      if (!decode(first, block.past, [&](uint32_t) -> const NumBlockInfo& { return info; },
+                  [&](uint64_t start, size_t length) {
+        fallback.reset();
+        return bindScratch(payload, start, length, fallback);
+      })) return false;
+      first = block.past;
+    }
+    if (loan) loan->reset();
+    return true;
+  }
   auto directory = bindTable(table, fallback);
   if (!directory) return false;
-  bool hit = decode(*directory, [&](uint64_t start, size_t length) { return bindScratch(payload, start, length, fallback); });
+  std::optional<Ordinary> scratch;
+  bool hit = decodeTable(*directory, [&](uint64_t start, size_t length) {
+    if constexpr (Resume) {
+      scratch.reset();
+      return bindScratch(payload, start, length, scratch);
+    } else {
+      return bindScratch(payload, start, length, fallback);
+    }
+  });
   if (loan) loan->reset();
   return hit;
 }
@@ -125,6 +176,56 @@ void RetrievalBatch::ValueIntervals::observe(RetrievalBatch& batch, ReadRange ra
   Signal::emit("retrievalNumericView", &batch.req, &range);
 }
 
+RetrievalBatch::ValueIntervals::EndBlock RetrievalBatch::ValueIntervals::selectedEndBlock(size_t first) const {
+  uint32_t index = endpointRanks[first] / blockSize;
+  auto past = (size_t)screaming::gallopLowerBound((int64_t)first + 1, (int64_t)endpointRanks.size(),
+      (uint64_t)(index + 1) * blockSize, [&](int64_t i) { return endpointRanks[i]; });
+  return {index, first, past};
+}
+
+RetrievalBatch::ValueIntervals::EndRead RetrievalBatch::ValueIntervals::wholeEndRead(size_t first) {
+  return {*this, endTable(), EndMode::Whole, 0, first, endpointRanks.size()};
+}
+
+void RetrievalBatch::ValueIntervals::EndRead::consume(ReadView view, std::pmr::vector<EndpointWindow>& windows) const {
+  auto ranks = std::span(plan.endpointRanks).subspan(first, past - first);
+  if (mode == EndMode::Whole) {
+    auto table = plan.ends->table(view);
+    plan.planEndpoints(ranks, first, [&](uint32_t index) -> const auto& { return table[index]; }, windows);
+  } else {
+    plan.planEndpoints(ranks, first, [&](uint32_t index) {
+      return plan.descriptor(view, (uint64_t)(index - firstBlock) * sizeof(NumBlockInfo));
+    }, windows);
+  }
+}
+
+void RetrievalBatch::ValueIntervals::planEndTables(std::span<const EndSelection> selections,
+                                                   std::pmr::vector<EndRead>& reads) {
+  for (const auto& selection : selections) {
+    auto& plan = selection.plan;
+    auto count = plan.endpointRanks.size();
+    if (selection.first == count) continue;
+    if (selection.mode == EndMode::Whole) {
+      reads.push_back(plan.wholeEndRead(selection.first));
+      continue;
+    }
+    auto table = plan.core.part(plan.ends->descriptors(), PartKind::COLUMN_INDEX);
+    for (auto first = selection.first; first < count;) {
+      auto block = plan.selectedEndBlock(first);
+      auto last = block;
+      while (last.past < count) {
+        auto next = plan.selectedEndBlock(last.past);
+        if (next.index != last.index + 1) break;
+        last = next;
+      }
+      auto start = plan.ends->descriptorOffset(block.index);
+      auto bytes = (uint64_t)(last.index - block.index + 1) * sizeof(NumBlockInfo);
+      reads.push_back({plan, table.subrange(start, bytes), EndMode::Selected, block.index, first, last.past});
+      first = last.past;
+    }
+  }
+}
+
 // Copy checked descriptors before releasing the attempt that owns the views.
 void RetrievalBatch::ValueIntervals::readDescriptors(RetrievalBatch& batch, bool limited,
     const ValueIntervals& plan, ReadPart table, std::span<const uint64_t> indexes, std::span<NumBlockInfo> result) {
@@ -142,22 +243,22 @@ void RetrievalBatch::ValueIntervals::readDescriptors(RetrievalBatch& batch, bool
   readDescriptors(batch, limited, plan, table, indexes.subspan(mid), result.subspan(mid));
 }
 
-void RetrievalBatch::ValueIntervals::readEndTables(RetrievalBatch& batch, bool limited,
+void RetrievalBatch::ValueIntervals::readWholeEndTables(RetrievalBatch& batch, bool limited,
     std::span<ValueIntervals*> runs, std::pmr::vector<EndpointWindow>& windows) {
   if (runs.empty()) return;
   std::pmr::vector<ReadRange> ranges(&batch.scratch);
   for (auto* plan : runs) ranges.push_back(plan->endTable());
   auto error = readRanges(batch, limited, ranges, [&](auto view) {
     for (size_t i = 0; i < runs.size(); ++i) {
-      runs[i]->planEndpoints(view(i), windows);
+      runs[i]->wholeEndRead(0).consume(view(i), windows);
     }
   });
   if (!error) return;
   batch.checkCancelled();
   if (runs.size() > 1) {
     auto middle = runs.size() / 2;
-    readEndTables(batch, limited, runs.first(middle), windows);
-    readEndTables(batch, limited, runs.subspan(middle), windows);
+    readWholeEndTables(batch, limited, runs.first(middle), windows);
+    readWholeEndTables(batch, limited, runs.subspan(middle), windows);
     return;
   }
   auto& plan = *runs.front();
@@ -169,10 +270,9 @@ void RetrievalBatch::ValueIntervals::readEndTables(RetrievalBatch& batch, bool l
     size_t size = 0;
     size_t end = first;
     while (end < ranks.size() && size < indexes.size()) {
-      uint32_t index = ranks[end] / blockSize;
-      indexes[size++] = index;
-      end = (size_t)screaming::gallopLowerBound((int64_t)end + 1, (int64_t)ranks.size(), (uint64_t)(index + 1) * blockSize,
-          [&](int64_t i) { return ranks[i]; });
+      auto block = plan.selectedEndBlock(end);
+      indexes[size++] = block.index;
+      end = block.past;
     }
     readDescriptors(batch, limited, plan, part, std::span(indexes).first(size), std::span(copied).first(size));
     size_t at = 0;

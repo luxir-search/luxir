@@ -23,6 +23,12 @@ struct RetrievalBatch::ValueIntervals {
   std::pmr::vector<uint32_t> endpointRanks; // Deduplicated start, end and terminal positions.
   std::pmr::vector<int64_t> endpoints;
 
+  struct EndProgress {
+    std::pmr::vector<uint32_t> ranks;
+    std::pmr::vector<int64_t> raw;
+    size_t next; // Only the preceding raw endpoints have been decoded.
+  };
+
   ValueIntervals(IntervalInput& input, std::pmr::memory_resource& memory, SegmentReadContext context)
       : selection(input), core(input.reader.core()), context(context),
         intervals(input.intervals), endpointRanks(&memory), endpoints(&memory) {
@@ -59,6 +65,12 @@ struct RetrievalBatch::ValueIntervals {
                          [&](uint32_t rank) { endpointRanks.push_back(rank); });
       endpoints.resize(endpointRanks.size());
     }
+  }
+
+  ValueIntervals(IntervalInput& input, SegmentReadContext context, EndProgress& progress);
+
+  EndProgress suspendEnds(size_t next) {
+    return {std::move(endpointRanks), std::move(endpoints), next};
   }
 
   void validateIntervals(size_t& totalBytes, size_t elementBytes, auto&& allocations) {
@@ -152,13 +164,35 @@ struct RetrievalBatch::ValueIntervals {
     });
   }
 
-  void planEndpoints(ReadView view, std::pmr::vector<EndpointWindow>& windows) {
-    auto table = ends->table(view);
-    planEndpoints(endpointRanks, 0, [&](uint32_t index) -> const auto& { return table[index]; }, windows);
-  }
+  enum class EndMode { Whole, Selected };
 
-  static void readEndTables(RetrievalBatch& batch, bool limited, std::span<ValueIntervals*> plans,
-                            std::pmr::vector<EndpointWindow>& windows);
+  struct EndSelection {
+    ValueIntervals& plan;
+    EndMode mode;
+    size_t first; // First undecoded index in the plan's rank list.
+  };
+
+  struct EndBlock {
+    uint32_t index;
+    size_t first, past; // Rank-list indices for one descriptor.
+  };
+
+  EndBlock selectedEndBlock(size_t first) const;
+
+  struct EndRead {
+    ValueIntervals& plan;
+    ReadRange range;
+    EndMode mode;
+    uint32_t firstBlock;
+    size_t first, past; // Rank-list indices covered by this descriptor range.
+
+    void consume(ReadView view, std::pmr::vector<EndpointWindow>& windows) const;
+  };
+
+  EndRead wholeEndRead(size_t first);
+  static void planEndTables(std::span<const EndSelection> selections, std::pmr::vector<EndRead>& reads);
+  static void readWholeEndTables(RetrievalBatch& batch, bool limited, std::span<ValueIntervals*> plans,
+                                 std::pmr::vector<EndpointWindow>& windows);
   static void readEndpoints(RetrievalBatch& batch, bool limited, std::span<const EndpointWindow> windows);
   static void readDescriptors(RetrievalBatch& batch, bool limited, const ValueIntervals& plan, ReadPart table,
                               std::span<const uint64_t> indexes, std::span<NumBlockInfo> result);
@@ -210,11 +244,15 @@ struct RetrievalBatch::ValueIntervals {
     void select(InputFile& file);
     bool usesWhole(const ReadPart& part);
     std::optional<ReadView> probeWhole(const ReadPart& part);
-    bool readEnds(ValueIntervals& plan);
+    bool readWholeEnds(ValueIntervals& plan);
+    bool readEnds(ValueIntervals& plan, EndMode mode, size_t& next);
     const char* pin(ReadRange range, std::optional<Ordinary>& fallback);
     std::optional<ReadView> bindTable(const ReadPart& part, std::optional<Ordinary>& fallback);
     std::optional<ReadView> bindScratch(const ReadPart& part, uint64_t start, uint64_t bytes,
                                        std::optional<Ordinary>& fallback);
+  private:
+    template<bool Resume>
+    bool readEndsImpl(ValueIntervals& plan, EndMode mode, size_t& next);
   };
 };
 

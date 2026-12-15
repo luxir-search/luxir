@@ -20,7 +20,6 @@ template<class Writer>
 }
 
 struct RetrievalBatch::NumericArrayPlan : ValueIntervals {
-  ArrayNumericInput& input;
   ReadPart values;
   ReadPart table;
   ReadView valueTable; // Live only while its stage is held.
@@ -39,22 +38,24 @@ struct RetrievalBatch::NumericArrayPlan : ValueIntervals {
   NumericArrayPlan(ArrayNumericInput& input, std::pmr::memory_resource& memory)
       : ValueIntervals(input, memory,
             segmentReadContext(input.reader.core(), input.field, input.field.numberColumn()->location.filenum())),
-        input(input), values(core.part(input.field.numberColumn()->blocks(), PartKind::COLUMN)),
+        values(core.part(input.field.numberColumn()->blocks(), PartKind::COLUMN)),
         table(valueDescriptors(core, input.field, context)) {}
 
+  ArrayNumericInput& numericInput() const { return static_cast<ArrayNumericInput&>(selection); }
+
   NumericPointBlock block(uint64_t base, const NumBlockInfo& info) const {
-    auto total = (uint64_t)input.field.numValues;
+    auto total = (uint64_t)selection.field.numValues;
     if (base >= total) context.invalid("numeric rank outside column");
     auto size = (uint32_t)std::min<uint64_t>(blockSize, total - base);
     return NumericPointBlock(info, size, values.whole().extent().length(), context);
   }
 
   void allocate(const auto& writer) {
-    if (!input.destinations.empty()) return;
-    input.destinations.resize(intervals.back().pastOccurrence);
+    if (!numericInput().destinations.empty()) return;
+    numericInput().destinations.resize(intervals.back().pastOccurrence);
     for (const auto& interval : intervals) {
       for (size_t i = interval.firstOccurrence; i < interval.pastOccurrence; ++i) {
-        input.destinations[i] = writer.allocate((size_t)(interval.end - interval.begin));
+        numericInput().destinations[i] = writer.allocate((size_t)(interval.end - interval.begin));
       }
     }
   }
@@ -62,7 +63,7 @@ struct RetrievalBatch::NumericArrayPlan : ValueIntervals {
   void publish(const auto& writer) const {
     for (const auto& interval : intervals) {
       for (size_t i = interval.firstOccurrence; i < interval.pastOccurrence; ++i) {
-        writer.publish(row(i), input.destinations[i], (size_t)(interval.end - interval.begin));
+        writer.publish(row(i), numericInput().destinations[i], (size_t)(interval.end - interval.begin));
       }
     }
   }
@@ -77,7 +78,7 @@ struct RetrievalBatch::NumericArrayPlan : ValueIntervals {
       for (size_t i = 0; i < n; ++i) decoded[i] = read(begin + i);
       for (size_t row = interval.firstOccurrence; row < interval.pastOccurrence; ++row) {
         check();
-        writer.write(input.destinations[row], (size_t)(begin - interval.begin), std::span(decoded).first(n));
+        writer.write(numericInput().destinations[row], (size_t)(begin - interval.begin), std::span(decoded).first(n));
       }
       begin += n;
     }
@@ -120,7 +121,7 @@ struct RetrievalBatch::NumericArrayPlan : ValueIntervals {
   };
 
   void validateLengths(size_t& totalBytes) {
-    validateIntervals(totalBytes, input.output.elementBytes, [](const ValueInterval& interval) {
+    validateIntervals(totalBytes, numericInput().output.elementBytes, [](const ValueInterval& interval) {
       return interval.pastOccurrence - interval.firstOccurrence;
     });
   }

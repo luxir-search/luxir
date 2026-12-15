@@ -593,6 +593,51 @@ TEST_F(IntColTest, MonotonicOffsetsAllowEqualEndsAndWideRanks) {
   EXPECT_THROW(shortEnd.observe(rank + 1, 6), SegmentCorruptError);
 }
 
+TEST_F(IntColTest, MonotonicWindowCrossesWideBlockBoundary) {
+  using Points = MonotonicPoints<uint64_t>;
+  constexpr uint64_t boundary = 1ULL << 45;
+  constexpr uint64_t block = boundary / NumColumnFormat::BLOCK_SIZE;
+  constexpr uint64_t firstBytes = NumColumnFormat::BLOCK_SIZE * sizeof(int64_t);
+  constexpr int64_t count = (int64_t)boundary + 3;
+  uint64_t bytes = NumColumnFormat::indexOffset(firstBytes + 3 * sizeof(int64_t));
+  Points points({seg_location(0, 0), bytes + NumColumnFormat::descriptorBytes(count)}, (uint64_t)count, {});
+  const std::array ranks{boundary - 1, boundary, boundary + 1, boundary + 2};
+  const std::array<int64_t, 4> values{5, 8, 9, 12};
+  NumBlockInfo left;
+  left.setPayload(0, NumBlockInfo::RAW_BITS);
+  NumBlockInfo right;
+  right.setPayload(firstBytes, NumBlockInfo::RAW_BITS);
+  int binds = 0;
+  int windows = 0;
+  Points::Check check(points, values.back(), Points::Increment::ZERO);
+  points.walk(ranks, [&](uint64_t index) -> const NumBlockInfo& {
+    EXPECT_EQ(block - 1 + binds++, index);
+    EXPECT_EQ(index * sizeof(NumBlockInfo), points.descriptorOffset(index));
+    EXPECT_GT(index, 1ULL << 32);
+    return index == block - 1 ? left : right;
+  }, [&](uint64_t index, const NumBlockInfo& descriptor, LinearPack::Window window, size_t first, size_t past) {
+    ++windows;
+    bool tail = index == block;
+    EXPECT_EQ(tail ? 0 : firstBytes - sizeof(int64_t), window.offset);
+    EXPECT_EQ(tail ? 3 : 1, past - first);
+    EXPECT_EQ((past - first) * sizeof(int64_t), window.bytes);
+    auto raw = std::span(values).subspan(first, past - first);
+    NumericPointBlock::decode(descriptor, ReadView((const char*)raw.data(), raw.size_bytes()), window,
+        [&](auto select) {
+      for (size_t i = first; i < past; ++i) {
+        auto actual = select((uint32_t)(ranks[i] % NumColumnFormat::BLOCK_SIZE));
+        EXPECT_EQ(values[i], actual);
+        check.observe(ranks[i], actual);
+      }
+    });
+    return true;
+  });
+  check.finish();
+  EXPECT_EQ(2, binds);
+  EXPECT_EQ(2, windows);
+  EXPECT_THROW(points.block(block + 1, right), SegmentCorruptError);
+}
+
 TEST_F(IntColTest, NumericPointWindowAboveUint32Ranks) {
   uint64_t rank = (1ULL << 32) + 3 * NumColumnFormat::BLOCK_SIZE + 1;
   auto base = NumericPointBlock::blockBase(rank);
