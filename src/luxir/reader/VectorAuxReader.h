@@ -48,11 +48,10 @@ namespace luxir {
 /// segments they describe, never shipped between hosts.
 LUXIR_UNALIGNED_START
 struct VectorAuxMeta {
-  static constexpr int32_t VERSION = 4;
+  static constexpr int32_t VERSION = 5;
   int32_t version = VERSION;
   int32_t dims = 0;
   int32_t metric = 0;       // raw luxir::api::VectorMetric value
-  int32_t cosineNormalizeColumnOnRescore = 0;  // bool: raw cosine column, renorm at rescore
   int32_t engine = 0;       // ENGINE_IVFPQ or ENGINE_IVFRABITQ: the overlay's codec
   int32_t nlist = 0;
   int32_t pqM = 0;          // ENGINE_IVFPQ only
@@ -109,7 +108,7 @@ inline int32_t defaultIvfNList(int64_t n) {
   return (int32_t)std::min<int64_t>(derived, n);
 }
 
-static_assert(sizeof(VectorAuxMeta) == 10 * sizeof(int32_t) + sizeof(uint64_t),
+static_assert(sizeof(VectorAuxMeta) == 9 * sizeof(int32_t) + sizeof(uint64_t),
               "VectorAuxMeta layout is an on-disk contract");
 
 // Intern by the disk parameters so each query rotates once per transform.
@@ -406,9 +405,6 @@ public:
   std::string_view getField() const noexcept { return field; }
   int32_t getDims() const noexcept { return meta.dims; }
   int32_t getMetric() const noexcept { return meta.metric; }
-  bool shouldNormalizeColumnOnCosineRescore() const noexcept {
-    return meta.cosineNormalizeColumnOnRescore != 0;
-  }
   int32_t getEngine() const noexcept { return meta.engine; }
   bool isRaBitQ() const noexcept { return meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ; }
   int32_t getNList() const noexcept { return meta.nlist; }

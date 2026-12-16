@@ -148,7 +148,6 @@ TEST_F(IndexReaderAuxTest, opensVectorAuxAfterBuild) {
   EXPECT_EQ(vaux->getField(), "embedding_v");
   EXPECT_EQ(vaux->getDims(), 4);
   EXPECT_EQ(vaux->getMetric(), (int32_t)luxir::api::VectorMetric::L2);
-  EXPECT_FALSE(vaux->shouldNormalizeColumnOnCosineRescore());
 
   auto* idx = vaux->getFaissIndex();
   ASSERT_NE(idx, nullptr);
@@ -482,26 +481,6 @@ TEST_F(IndexReaderAuxTest, cosineSkipsL2PrecomputedTable) {
     EXPECT_EQ(opened.ivfpq->use_precomputed_table, lists == 40 ? 1 : -1);
     EXPECT_EQ(opened.ivfpq->precomputed_table.size(), lists == 40 ? 320u : 0u);
   }
-}
-
-TEST_F(IndexReaderAuxTest, cosineRawColumnSetsRescorePolicy) {
-  IvfTestGuard guard;
-  CollectionHelper h("main");
-  enableCosineOnVecSuffix(h.collection(), false, pqAnn(2, 1, 1), 4);
-
-  for (int i = 0; i < 80; i++) {
-    h.index(flatdoc("id", "doc" + std::to_string(i),
-                    "embedding_v", std::vector<float>{2.0f, (float)(i + 1), 0.0f, 0.0f}));
-  }
-  h.commit({"*"});
-
-  auto reader = std::make_shared<IndexReader>(h.getIndexWriter()->dir);
-  auto aux = firstSegmentAux(*reader, "vec.embedding_v");
-  ASSERT_NE(aux, nullptr);
-  auto* vaux = dynamic_cast<VectorAuxReader*>(aux.get());
-  ASSERT_NE(vaux, nullptr);
-  EXPECT_EQ(vaux->getMetric(), (int32_t)luxir::api::VectorMetric::COSINE);
-  EXPECT_TRUE(vaux->shouldNormalizeColumnOnCosineRescore());
 }
 
 // No aux entries -> reader has no aux readers (default schema, no metric).

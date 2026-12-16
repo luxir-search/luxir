@@ -64,9 +64,10 @@ struct KnnPlanner {
                7.50 / NS_PER_DIM, 17.7 / NS_PER_DIM, 7.50 / NS_PER_DIM};
     double requestCost = 18400 / NS_PER_DIM; // Common to both arms, once per query.
     // EXACT_DIM and TERMINAL_DIM per stored encoding, relative to f32, indexed
-    // [cosine on a non-f32 column][VectorEncoding] (f32, f16, bf16, sq8, bit).
-    // Cosine over a non-f32 column pays a second pass over the row for the
-    // stored norm. The float columns use BM_VectorEncodingExact's exact-scan
+    // [cosine on a non-f32 column not of unit length][VectorEncoding] (f32, f16,
+    // bf16, sq8, bit). Cosine over such a column also computes the stored norm,
+    // for f16 and bf16 in a second pass over the row; a column of unit length
+    // scores cosine as a dot product, like IP. The float columns use BM_VectorEncodingExact's exact-scan
     // time per query relative to f32 (warm cache, one thread, x86 with AVX-512).
     // Row 0 averages L2 and IP, and row 1 uses cosine. The 50k 768-dimensional
     // vectors fit in memory. f32 cosine over a raw column (normalize_on_write
@@ -109,6 +110,7 @@ struct KnnPlanner {
     int32_t dims = 0, nlist = 0, pqM = 0, pqBits = 0, rabitqBits = 0, rabitqQueryBits = 4;
     Codec codec = Codec::FLAT;
     VectorEncoding encoding = VectorEncoding::F32;  // of the column exact and terminal scores read
+    bool unitLength = false;  // that column's rows are unit length (VectorReader::unitLength)
     bool l2 = false, cosine = false, domain = false, arrayDomain = false, unfiltered = true, deletes = false;
     bool sparse = false, multi = false, bounded = false;
     bool vectorsEstimated = false, pqPerListTable = false, forceFaissRaBitQ = false;
@@ -145,7 +147,7 @@ struct KnnPlanner {
 
   // Exact and terminal scoring dimensions of one vector, in f32 equivalents.
   static double scoreDims(const Segment& s) {
-    bool normPass = s.cosine && s.encoding != VectorEncoding::F32;
+    bool normPass = s.cosine && !s.unitLength && s.encoding != VectorEncoding::F32;
     return s.dims * Costs::ENCODING_DIM_COST[normPass][(size_t)s.encoding];
   }
   static bool walkDomain(bool domain, bool sparse, bool multi, int64_t card,

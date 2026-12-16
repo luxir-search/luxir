@@ -26,7 +26,8 @@ namespace luxir::handler {
 /// then stored as fixed-size byte blobs through the binary-column path
 /// inherited from StrColHandler. The column's fixed-size
 /// path captures per-segment dims in the value stride (the encoded value
-/// size); the encoding is recorded on the column descriptor.
+/// size); the encoding, and whether the values were unit vectors, are recorded
+/// on the column descriptor.
 ///
 /// dims_ tracks the stored vector size observed so far in this segment.  If
 /// the owning VectorFieldType declares a non-zero dims, its stored dims seed
@@ -44,6 +45,8 @@ class VectorHandler final : public StrColHandler {
   bool trustNormalized = false;
   bool normalizeOnWrite = false;
   VectorEncoding encoding = VectorEncoding::F32;
+  // Every value to encode is a unit vector (normalized here, or asserted by the caller).
+  bool unit = false;
   // Raw cosine vectors in a non-f32 encoding: check the stored direction.
   bool checkStoredDirection = false;
   std::vector<float> floats;
@@ -64,6 +67,7 @@ public:
     trustNormalized = vft->normalized_;
     normalizeOnWrite = vft->normalizeOnWrite_;
     encoding = vft->encoding_;
+    unit = vft->writesUnitVectors();
     checkStoredDirection = metric == VectorFieldType::METRIC_COSINE && !trustNormalized
         && !normalizeOnWrite && encoding != VectorEncoding::F32;
   }
@@ -77,6 +81,7 @@ protected:
 
   void describeColumn(field_parts::BytesColumn& column) const override {
     column.vectorEncoding = (uint8_t)encoding;
+    column.vectorWrittenUnit = unit;
   }
 
 public:
@@ -202,7 +207,8 @@ private:
     int32_t n = (int32_t)vec.size();
     size_t valueBytes = (size_t)vcodec::bytesPerVector(encoding, n);
     char* out = encoded.data() + views.size() * valueBytes;
-    vcodec::encode(encoding, vec.data(), n, out);
+    if (unit) vcodec::encodeUnit(encoding, vec.data(), n, out);
+    else vcodec::encode(encoding, vec.data(), n, out);
     if (checkStoredDirection) {
       decoded.resize((size_t)n);
       vcodec::decode(encoding, out, n, decoded.data());

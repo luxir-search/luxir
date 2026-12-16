@@ -18,7 +18,9 @@ namespace luxir {
 /// byte blobs as vectors in the segment's VectorEncoding (recorded on the
 /// column descriptor, not taken from the schema).  Dimensions are derived from
 /// the column's fixedValueSize and the encoding; the schema does not need to
-/// declare dims.
+/// declare dims.  writtenUnit() is likewise the segment's own record of
+/// whether its values were written as unit vectors: the schema only says what
+/// new segments get.
 ///
 /// rowAtRank(r) returns the r-th stored value in its encoding (score it with a
 /// VectorScorer), decodeAtRank(r) materializes it as floats.  For multi-valued
@@ -26,6 +28,7 @@ namespace luxir {
 class VectorReader {
   StrColReader column;
   VectorEncoding vectorEncoding;
+  bool unitWhenWritten;
   int32_t dimensions;
 
 public:
@@ -35,9 +38,19 @@ public:
     return (VectorEncoding)(bytes ? bytes->vectorEncoding : 0);
   }
 
+  /// writtenUnit() and unitLength() from a vector field's column descriptor.
+  static bool writtenUnitOf(const DecodedFieldRecord& fieldInfo) {
+    const auto* bytes = fieldInfo.bytesColumn();
+    return bytes && bytes->vectorWrittenUnit;
+  }
+  static bool unitLengthOf(const DecodedFieldRecord& fieldInfo) {
+    return writtenUnitOf(fieldInfo) && vcodec::keepsUnitLength(encodingOf(fieldInfo));
+  }
+
   VectorReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
     : column(reader, fieldInfo),
       vectorEncoding(encodingOf(fieldInfo)),
+      unitWhenWritten(writtenUnitOf(fieldInfo)),
       dimensions(0) {
     dimensions = dimensionsOf(fieldInfo, column.fixedValueSize());
   }
@@ -60,6 +73,17 @@ public:
   int32_t dims() const { return dimensions; }
 
   VectorEncoding encoding() const { return vectorEncoding; }
+
+  /// Every value was a unit vector before it was encoded: normalized on write,
+  /// or asserted unit by the caller.  A merge that re-encodes such a value
+  /// restores its length first.  False when not known, as after a merge with
+  /// values that were not.
+  bool writtenUnit() const { return unitWhenWritten; }
+
+  /// Every stored value is unit length, so cosine over this column is a dot
+  /// product and nothing divides by |x|.  Narrower than writtenUnit(): f16 and
+  /// bf16 rounding changes the length (vcodec::keepsUnitLength).
+  bool unitLength() const { return unitWhenWritten && vcodec::keepsUnitLength(vectorEncoding); }
 
   /// Stored bytes per vector.
   int32_t valueBytes() const { return column.fixedValueSize(); }

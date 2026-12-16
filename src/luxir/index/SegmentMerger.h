@@ -2549,17 +2549,17 @@ private:
                && !(allFlags & FieldType::INDEX_DOCS)) {
       // Non-indexed string/binary column (column-only storage).  Vector columns use
       // the same fixed-size binary blob format (VectorHandler extends StrColHandler),
-      // with values in the encoding VectorTranscoder chooses.
+      // with values in the form VectorTranscoder chooses.
       std::optional<VectorTranscoder> vectors;
       if (storage == FieldType::Storage::VECTOR) {
-        std::vector<VectorEncoding> encodings;
-        encodings.reserve(compactFields.size());
+        std::vector<const DecodedFieldRecord*> inputs;
+        inputs.reserve(compactFields.size());
         for (auto* f : compactFields) {
-          if (f->record->bytesColumn()) encodings.push_back(VectorReader::encodingOf(*f->record));
+          if (f->record->bytesColumn()) inputs.push_back(&*f->record);
         }
-        if (!encodings.empty()) {
+        if (!inputs.empty()) {
           auto name = (std::string_view)compactFields[0]->record->name;
-          vectors.emplace(name, schema.getFieldTypePtr(name), encodings);
+          vectors.emplace(name, schema.getFieldTypePtr(name), inputs);
         }
       }
       if (auto column = mergeStrCol(space, sortedFields, allFlags, vectors ? &*vectors : nullptr)) {
@@ -3055,7 +3055,8 @@ private:
 
     auto presence = docsWriter.finish();
     field_parts::BytesColumn bytes{postingsWriter.finishStream(std::move(valuesOut)), endOffsets,
-                                   vectors ? (uint8_t)vectors->outputEncoding() : (uint8_t)0};
+                                   vectors ? (uint8_t)vectors->outputEncoding() : (uint8_t)0,
+                                   vectors && vectors->outputUnit()};
     return WrittenColumn{bytes, totalValues, presence, endValueRanks, owners, {}};
   }
 

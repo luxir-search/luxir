@@ -278,7 +278,6 @@ TEST_F(VectorIndexBuilderTest, truncatedFieldBuildsOverlayOnPrefix) {
     EXPECT_EQ(meta.dims, 2);
     EXPECT_EQ(meta.engine, *c.ann.codec == api::VectorAnnDef::Codec::PQ
         ? VectorAuxMeta::ENGINE_IVFPQ : VectorAuxMeta::ENGINE_IVFRABITQ);
-    EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, (int32_t)!c.normalizeOnWrite);
 
     auto ids = runKnnIds(h.getSearchEngine(), "embedding_v", {3.0f, 5.0f, 100.0f, -100.0f}, 1,
                          /*nprobe=*/2, /*refineCandidates=*/80);
@@ -470,7 +469,6 @@ TEST_F(VectorIndexBuilderTest, buildAcrossMultipleSegments) {
     EXPECT_EQ(meta.dims, 3);
     EXPECT_EQ(meta.pqM, 3);
     EXPECT_EQ(meta.metric, (int32_t)luxir::api::VectorMetric::L2);
-    EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, 0);
   }
 }
 
@@ -1505,8 +1503,6 @@ TEST_F(VectorIndexBuilderTest, cosineNormalizeOnWriteBuildsInnerProductIndex) {
 
   auto info = readIndexInfo(h.getIndexWriter()->dir);
   auto& aux = onlyVectorOverlay(info);
-  auto meta = readVectorAuxMeta(aux);
-  EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, 0);
   auto idx = readFaissIndex(h.getIndexWriter()->dir, aux.files[0].name);
   EXPECT_EQ(idx->metric_type, faiss::METRIC_INNER_PRODUCT);
   EXPECT_EQ(idx->ntotal, 80);
@@ -1537,8 +1533,6 @@ TEST_F(VectorIndexBuilderTest, normalizedFlagSkipsRenorm) {
 
   auto info = readIndexInfo(h.getIndexWriter()->dir);
   auto& aux = onlyVectorOverlay(info);
-  auto meta = readVectorAuxMeta(aux);
-  EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, 0);
   auto idx = readFaissIndex(h.getIndexWriter()->dir, aux.files[0].name);
   EXPECT_EQ(idx->ntotal, 80);
 }
@@ -1603,7 +1597,6 @@ TEST_F(VectorIndexBuilderTest, cosineTransformChunkBoundaries) {
     auto& dir = h.getIndexWriter()->dir;
     auto info = readIndexInfo(dir);
     auto aux = VectorAuxReader::open(dir, onlyVectorOverlay(info), false);
-    ASSERT_TRUE(aux->shouldNormalizeColumnOnCosineRescore());
     auto* index = aux->getFaissIndex();
     ASSERT_EQ(index->ntotal, 80);
     ASSERT_NE(aux->getRotation(), nullptr);

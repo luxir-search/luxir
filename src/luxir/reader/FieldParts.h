@@ -141,6 +141,9 @@ struct BytesColumn {
   Slice values;      // All values in rank order.
   Slice endOffsets;  // Monotonic end byte offsets, null for fixed stride.
   uint8_t vectorEncoding = 0;  // VECTOR only: the values' VectorEncoding, as written for this segment.
+  // VECTOR only, never BIT: every value was a unit vector when it was written
+  // (see VectorReader::writtenUnit).
+  bool vectorWrittenUnit = false;
 
   bool operator==(const BytesColumn&) const = default;
 };
