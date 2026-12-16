@@ -303,6 +303,15 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Sorting by column values, query score, value expressions
   (`popularity_i + score * $weight`), and reader order; ascending or
   descending; lexicographic over several keys; `offset` and `limit` paging.
+- [Grouping](guide/searching.md#collapsing-results): `collapse` returns one
+  document per distinct key (one result per product, for example), with exact
+  group and document totals on request. The displayed member can differ from
+  the ranking one (`head_sort`), and groups can be ordered by their own metrics,
+  such as lowest price. Each returned group can carry a member count, metrics,
+  facets, and its top documents.
+- [Diversified lists](guide/searching.md#diversifying-a-document-list):
+  `diversify` keeps at most `max_per_key` documents per key in an ordinary
+  document list.
 - Field projection: named fields, `*` wildcard patterns, or every retrievable
   field when `fields` is omitted. Row- or column-oriented documents per
   request (`document_format`): HTTP defaults to rows (a missing field is an
@@ -347,20 +356,36 @@ Anywhere a query goes, it can be a structured object or an expression string.
   put choices in each facet's `selected` array. Luxir builds the filters and
   automatically counts alternatives with the other facets' selections applied.
   `domain` overrides and `except_ops` routing allow custom filtering behavior.
+- [Group counts](guide/faceting.md#counting-groups-and-distinct-keys): under a
+  collapsed list, facets count distinct groups by default (products rather than
+  variants), including multi-select counts; `count_unit` selects documents
+  instead.
 - Facet controls: limit, mincount, and a missing bucket. Counts are exact by
   default.
 
 ## Vector search
 
-- Dense float32 vector fields, single- or multi-valued; the column store is
+- Dense vector fields, single- or multi-valued; the column store is
   the source of truth, so there is no separate vector store to keep in sync
   and deletes, updates, and merges apply to vectors as they do to text.
-  Metrics: L2, inner product, cosine (normalize-on-write by default).
-- Exact kNN (full-precision column scan) and approximate search through
-  per-segment IVF indexes (PQ codes by default, or opt-in RaBitQ, configured per
+  Metrics: L2, inner product, cosine (normalize-on-write by default), and
+  Hamming for binary vectors.
+- [Column encodings](guide/vector-search.md#column-encoding) per field: `f32`
+  (default), `f16`, `bf16`, or `sq8` (per-vector scalar quantization, one byte
+  per dimension plus 8 bytes). At 768 dimensions, `sq8` takes about a quarter
+  of the space of `f32`. Changing the encoding needs no reindex: merges
+  re-encode existing segments.
+- [Binary vectors](guide/vector-search.md#binary-vectors): one bit per
+  dimension, compared by Hamming distance with an exact scan. Float embeddings
+  are binarized by sign.
+- [Matryoshka truncation](guide/vector-search.md#truncate-matryoshka-embeddings):
+  `truncate_dims` stores and searches only the leading dimensions, and accepts
+  full or already truncated vectors.
+- Exact kNN (a scan of the stored column) and approximate search through
+  per-segment IVF indexes (RaBitQ codes by default, or PQ, configured per
   field), mixed per segment by a size gate. Approximate
-  candidates are rescored at full precision straight from the column, so the
-  recall recovery costs no extra storage.
+  candidates are rescored against the stored column, so the recall recovery
+  costs no extra storage.
 - Filtered kNN applies filters inside the vector search and adaptively deepens
   ANN breadth instead of post-filtering. Each segment chooses between its index
   and an exact scan of the filtered vectors by modeled cost, and switches to
@@ -369,6 +394,9 @@ Anywhere a query goes, it can be a structured object or an expression string.
   measuring recall.
 - Multi-valued vector fields collapse to one hit per document at its best
   similarity, with adaptive over-fetch so `k` documents still come back.
+- [Nearest groups](guide/vector-search.md#nearest-groups): with
+  `unit: "groups"`, `k` counts distinct collapse keys, so many close neighbors
+  from one product or document take only one place.
 - ANN indexes are segment overlays: built at commit from the vector column and
   carried through merges automatically, without reindexing documents.
 - Effort knobs: `k`, `refine_candidates`, `exact`, and per-engine knobs under
@@ -420,6 +448,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Crash-safe commits: after a crash, Luxir reopens the last durable commit.
 - One writer per data directory, enforced by a lock; `--read-only` nodes serve
   a directory that another process is writing.
+- [Replication](guide/replication.md): followers keep a verified, continuously
+  updated copy of a writer's collections and serve searches from it. Writes can
+  wait until followers serve them, and reads can wait for a given commit.
+  Failover is manual (`luxir promote`).
 - Background merging that parallelizes inside a single merge, admitted
   against a node-wide indexing-RAM budget. `--max-ram-mb` sizes the whole node
   from one number (25% of system or cgroup RAM by default).
@@ -435,8 +467,7 @@ Anywhere a query goes, it can be a structured object or an expression string.
 ## Status
 
 Luxir is pre-1.0 and moving fast; interfaces can change without
-back-compat. It is a single-node engine with no replication, distributed
-query execution, authentication, or TLS. Benchmark results are not yet
-published. This page lists shipped
-capabilities; the [operations guide](guide/operations.md) states the
-deployment boundary and the current limitations.
+back-compat. Each query runs on one node, and failover between replicas is
+manual. There is no distributed query execution, authentication, or TLS. This
+page lists shipped capabilities; the [operations guide](guide/operations.md)
+states the deployment boundary and the current limitations.
