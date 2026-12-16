@@ -183,8 +183,7 @@ public:
       if ((inputFlags & NEED_SCORES) == 0) {
         // Matching does not need norms or BM25 when score() is never read.
         return targetPool.make<TermQuery::Scorer>(
-            *docsEnum, (luxir::NormsReader*)nullptr,
-            (luxir::Similarity::BM25Scorer*)nullptr, boost);
+            *docsEnum, nullptr, nullptr, boost);
       }
 
       auto* fieldInfo = cachedFieldInfo->segInfos.at(segment.ord); // this fieldInfo can't be null at this point
@@ -356,11 +355,11 @@ public:
   class Scorer final : public Query::Scorer {
   public:
     luxir::DocsFreqEnum& docsEnum;
-    // Text fields use normsIter; non-text fields configure BM25 without norms.
+    // The linear kind and norm-free BM25 have no norms iterator.
     // simScorer is absent when scores are not needed; score() is then 0.
     std::optional<luxir::NormsReader::Iterator> normsIter;
     const uint8_t* flatNormsBase = nullptr;
-    luxir::Similarity::BM25Scorer* simScorer;
+    const luxir::Similarity::TermScorer* simScorer;
     ImpactsIndex impacts;
     float minCompetitiveScore = 0.0f;
     enum class ShallowGranularity { NONE, GROUP, BLOCK };
@@ -388,7 +387,7 @@ public:
     int32_t competitiveGroupCursor = -1;
 
     Scorer(luxir::DocsFreqEnum& docsEnum, luxir::NormsReader* normsReader,
-           luxir::Similarity::BM25Scorer* simScorer, float boost = 1.0f,
+           const luxir::Similarity::TermScorer* simScorer, float boost = 1.0f,
            bool useFrontierBound = true)
             : docsEnum(docsEnum), simScorer(simScorer), boost(boost) {
       unused(useFrontierBound);
@@ -401,7 +400,7 @@ public:
     }
 
     Scorer(luxir::MemPool& pool, luxir::DocsFreqEnum& docsEnum, luxir::NormsReader* normsReader,
-           luxir::Similarity::BM25Scorer* simScorer, float boost = 1.0f,
+           const luxir::Similarity::TermScorer* simScorer, float boost = 1.0f,
            bool useFrontierBound = true)
             : Scorer(docsEnum, normsReader, simScorer, boost, useFrontierBound) {
       buildImpacts(pool, useFrontierBound);
@@ -531,9 +530,7 @@ public:
       if (!docsEnum.matchScoredProbe(target, tf)) {
         return false;
       }
-      int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[target]
-                                                     : advanceNorm(target);
-      score = boost * simScorer->score((float) tf, encodedNorm);
+      score = scoreDoc(target, tf);
       return true;
     }
 
@@ -550,10 +547,10 @@ public:
       return doc < min ? docsEnum.advanceDocOnly(min) : doc;
     }
 
-    // Keep the norms advance out-of-line at the per-doc score() call site.
+    // Keep scoring without flat norms out-of-line at the per-doc score() call site.
     //
     // score() is the vtable target the per-doc disjunction path calls once per
-    // matching doc. Keep norm lookup out-of-line here so scorer code size stays
+    // matching doc. Keep the norm iterator out-of-line here so scorer code size stays
     // stable. Block scoring (fillScoresFromSpans) deliberately does NOT use this
     // helper, so the block/throughput path still inlines the lookup.
     //
@@ -580,20 +577,25 @@ public:
       return 0;
     }
 
-    int64_t LUXIR_NOINLINE advanceNorm(int32_t doc) {
-      return lookupNorm(doc);
+    float LUXIR_NOINLINE scoreWithoutFlatNorms(int32_t doc, int32_t tf) {
+      if (simScorer->isLinear()) return simScorer->score(tf, 0, boost);
+      return boost * simScorer->bm25().score((float) tf, lookupNorm(doc));
     }
 
     float score() override {
       if (simScorer == nullptr) return 0.0f;
       auto docid = docsEnum.docId();
       int32_t tf = docsEnum.termFreq();
-      // Keep the flat-norms load inline (it is one indexed byte read); the
-      // NOINLINE advanceNorm wrapper stays for the sparse iterator walk only,
-      // which is the inliner-sensitive code pulled into score().
-      int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[docid]
-                                                     : advanceNorm(docid);
-      return boost * simScorer->score((float) tf, encodedNorm);
+      return scoreDoc(docid, tf);
+    }
+
+    // Only BM25 has norms, so the flat-norms path (one indexed byte read, kept
+    // inline) does not test the scorer kind.
+    LUXIR_INLINE float scoreDoc(int32_t doc, int32_t tf) {
+      if (flatNormsBase != nullptr) {
+        return boost * simScorer->bm25().score((float) tf, flatNormsBase[doc]);
+      }
+      return scoreWithoutFlatNorms(doc, tf);
     }
 
     static void markCandidate(std::span<uint64_t> matchedWords, int32_t index) {
@@ -643,9 +645,7 @@ public:
         }
         if (matched && simScorer != nullptr) {
           int32_t tf = docsEnum.termFreq();
-          int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[target]
-                                                         : advanceNorm(target);
-          scores[i] += boost * simScorer->score((float) tf, encodedNorm);
+          scores[i] += scoreDoc(target, tf);
         }
         if (required && matched) {
           if (write != i) {
@@ -742,7 +742,7 @@ public:
           scores[filled] = 0.0f;
         } else {
           int32_t tf = docsEnum.termFreq();
-          scores[filled] = scoreFreqWithNorm(tf, lookupNorm(doc));
+          scores[filled] = scoreDoc(doc, tf);
         }
         filled++;
         doc = nextCompetitive();
@@ -764,7 +764,11 @@ public:
         for (int32_t i = 0; i < count; i++) {
           normBuf[i] = flatNormsBase[docs[i]];
         }
-        simScorer->scoreBlock(freqs, normBuf, boost, scores, count);
+        simScorer->bm25().scoreBlock(freqs, normBuf, boost, scores, count);
+        return;
+      }
+      if (simScorer->isLinear()) {
+        Similarity::LinearScorer::scoreBlock(freqs, boost, scores, count);
         return;
       }
       for (int32_t i = 0; i < count; i++) {
@@ -924,7 +928,7 @@ public:
 
     float scoreFreqWithNorm(int32_t freq, int64_t encodedNorm) const {
       assert(simScorer != nullptr);
-      return boost * simScorer->score((float) freq, encodedNorm);
+      return simScorer->score(freq, encodedNorm, boost);
     }
 
     void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,

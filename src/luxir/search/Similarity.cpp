@@ -32,7 +32,7 @@ constinit const std::array<float, 256> SmallFloat::byteToLength{
 
 Similarity::BM25Scorer::BM25Scorer(float boost, float k1, float b, float idf, float avgdl,
                                  bool hasNorms)
-  : weight(boost*idf), boost(boost), k1(k1), b(b), idf(idf), avgdl(avgdl)
+  : TermScorer(Kind::BM25), weight(boost*idf), boost(boost), k1(k1), b(b), idf(idf), avgdl(avgdl)
 {
   if (!hasNorms) {
     invNorm.fill(1.0f / k1);

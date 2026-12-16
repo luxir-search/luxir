@@ -12,6 +12,7 @@
 #include <cstring>
 #include <span>
 #include "luxir/reader/Postings.h"
+#include "luxir/util/Binary16.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -151,19 +152,21 @@ public:
   };
 
 
-  /// Term-specific BM25 scorer for this Similarity.
-  /// Because this scorer partially precomputes scores, it needs to be different for each term.
-  ///
-  /// NOTE: This is a big object because of the norm cache (~1KB RAM)
-  class BM25Scorer {
-    // a cache of byte-encoded-field-length to inverse norm
-    std::array<float,256> invNorm{};
-    const float weight;
-    const float boost;
-    const float k1;
-    const float b;
-    const float idf;
-    const float avgdl;
+  class BM25Scorer;
+
+  /// Scores one term's postings: BM25 over term frequencies, or a linear
+  /// feature whose freq slot holds a binary16 weight. Dispatch is a branch on
+  /// the kind, not a virtual call, so the BM25 paths still inline.
+  class TermScorer {
+  protected:
+    enum class Kind : uint8_t { BM25, LINEAR };
+
+  private:
+    const Kind kind;
+
+  protected:
+    explicit TermScorer(Kind kind) : kind(kind) {}
+    TermScorer(const TermScorer&) = default;
 
     static uint32_t readU16LE(const char* p) {
       uint8_t b[2];
@@ -179,13 +182,37 @@ public:
     }
 
   public:
+    bool isLinear() const { return kind == Kind::LINEAR; }
+    // Block scoring differs in its inputs (only BM25 reads norms), so callers
+    // pick the concrete loop.
+    const BM25Scorer& bm25() const;
+    float score(int32_t tf, int64_t norm, float boost) const;
+    float scoreFrontier(std::span<const uint8_t> norms, std::span<const char> tfBytes,
+                        uint32_t tfWidth, float boost) const;
+  };
+
+  /// Term-specific BM25 scorer for this Similarity.
+  /// Because this scorer partially precomputes scores, it needs to be different for each term.
+  ///
+  /// NOTE: This is a big object because of the norm cache (~1KB RAM)
+  class BM25Scorer : public TermScorer {
+    // a cache of byte-encoded-field-length to inverse norm
+    std::array<float,256> invNorm{};
+    const float weight;
+    const float boost;
+    const float k1;
+    const float b;
+    const float idf;
+    const float avgdl;
+
+  public:
     // Without norms, score as fieldLength == avgdl: the same scale as a text
     // field at average length. The constant LUT keeps scalar, block and impact
     // scoring on the same path.
     BM25Scorer(float boost, float k1, float b, float idf, float avgdl,
                bool hasNorms = true);
 
-    float score(float termFreq, int64_t encodedNorm) {
+    float score(float termFreq, int64_t encodedNorm) const {
       luxir::unused(boost,k1,b,idf,avgdl); // already folded in
       // Adapted from lucene, see BM25Similarity.java for more details.
       auto normInverse = invNorm[ (uint8_t)encodedNorm ];
@@ -210,7 +237,7 @@ public:
     // frequencies of a combined-field query (with boost 1, as in score()).
     template<class Tf>
     void scoreBlock(const Tf* tf, const uint8_t* norms, float boost, float* out,
-                    int32_t count) {
+                    int32_t count) const {
       assert(count >= 0 && count <= Postings::DOCS_BLOCK_SIZE);
       float factor[Postings::DOCS_BLOCK_SIZE];
       for (int32_t i = 0; i < count; i++) {
@@ -260,6 +287,32 @@ public:
     float internalWeight() const { return weight; }
   };
 
+  /// boost * weight. The code order is the weight order, so the largest tf in a
+  /// span gives that span's exact bound.
+  class LinearScorer : public TermScorer {
+  public:
+    LinearScorer() : TermScorer(Kind::LINEAR) {}
+
+    static float score(int32_t tf, float boost) {
+      return boost * decodeBinary16((uint16_t) tf);
+    }
+
+    static void scoreBlock(const int32_t* tf, float boost, float* out, int32_t count) {
+      for (int32_t i = 0; i < count; i++) {
+        out[i] = score(tf[i], boost);
+      }
+    }
+
+    static float scoreFrontier(std::span<const char> tfBytes, uint32_t tfWidth, float boost) {
+      assert(tfWidth == 2 || tfWidth == 4);
+      assert(tfBytes.size() >= tfWidth);
+      // The frontier ends at the largest tf, which is also the largest weight.
+      const char* last = tfBytes.data() + tfBytes.size() - tfWidth;
+      uint32_t maxTf = tfWidth == 2 ? readU16LE(last) : readU32LE(last);
+      return score((int32_t) maxTf, boost);
+    }
+  };
+
 
   // Pass in field stats and term stats to get a scorer for this Similarity
   BM25Scorer getScorer(float boost, const FieldStats& fieldStats, const TermStats& termStats,
@@ -303,7 +356,22 @@ public:
 
 };
 
+inline const Similarity::BM25Scorer& Similarity::TermScorer::bm25() const {
+  assert(!isLinear());
+  return static_cast<const BM25Scorer&>(*this);
+}
 
+inline float Similarity::TermScorer::score(int32_t tf, int64_t norm, float boost) const {
+  if (isLinear()) return LinearScorer::score(tf, boost);
+  return boost * bm25().score((float) tf, norm);
+}
+
+inline float Similarity::TermScorer::scoreFrontier(std::span<const uint8_t> norms,
+                                                   std::span<const char> tfBytes,
+                                                   uint32_t tfWidth, float boost) const {
+  if (isLinear()) return LinearScorer::scoreFrontier(tfBytes, tfWidth, boost);
+  return bm25().scoreFrontier(norms, tfBytes, tfWidth, boost);
+}
 
 
 }
