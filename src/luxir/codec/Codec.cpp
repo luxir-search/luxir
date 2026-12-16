@@ -90,9 +90,13 @@ public:
   // lane + count from the block header (not read from the stream). `in` need
   // not be word-aligned: the SIMD unpacker loads unaligned, and every scalar
   // group is first copied into the word-aligned scratch buffer.
+  template <bool Checked>
   const char* readLane(const char* in, uint32_t lane, uint32_t count) {
     const uint32_t k = lane;
     assert(count <= SIZE);
+    if constexpr (Checked) {
+      if (k >= 32) return in; // checkedBlockBytes rejects it; the compiler cannot see that.
+    }
     sizes[k] = count;
     uint32_t j = 0;
     for (; j + 128 <= count; j += 128) {
@@ -107,6 +111,14 @@ public:
     // final partial group: copy just its words into the scratch buffer so the
     // scalar unpack (which consumes 32 values worth of input) can't over-read.
     uint32_t remaining = count - j;
+    if constexpr (Checked) {
+      if (remaining == 0) return in;
+      uint32_t bytes = (remaining * (k + 1) + 31) / 32 * sizeof(uint32_t);
+      std::fill_n(buffer, k + 1, 0u);
+      memcpy(buffer, in, bytes);
+      FastPForLib::fastunpack(buffer, &data[k][j], k + 1);
+      return in + bytes;
+    }
     memcpy(buffer, in, (remaining * (k + 1) + 31) / 32 * sizeof(uint32_t));
     uint32_t* bpointer = buffer;
     in += ((count + 31) / 32 * 32 - j) / 32 * (k + 1) * sizeof(uint32_t);
@@ -290,6 +302,7 @@ void encodeBlockPFor(uint32_t* in, char* outc, uint32_t& outSz) {
 }
 
 // Single-block PForDelta decode (hand-rolled, stack bit packer). Returns bytes read.
+template <bool Checked = false>
 uint32_t decodeBlockPFor(const char* inc, uint32_t* out) {
   const uint8_t* h = reinterpret_cast<const uint8_t*>(inc);
   const uint8_t bestb = h[0];
@@ -316,7 +329,7 @@ uint32_t decodeBlockPFor(const char* inc, uint32_t* out) {
       }
     } else {
       LuxirBitPacker bpacker;
-      in = bpacker.readLane(in, maxb - bestb - 1, cexcept);
+      in = bpacker.readLane<Checked>(in, maxb - bestb - 1, cexcept);
       const uint32_t* vals = bpacker.get(maxb - bestb - 1);
       for (uint32_t k = 0; k < cexcept; ++k) {
         out[positions[k]] |= vals[k] << bestb;
@@ -604,6 +617,26 @@ uint32_t LuxirPFOR::skipBlock(const char* in, uint32_t inSz) {
   return skipped;
 }
 
+uint32_t LuxirPFOR::checkedBlockBytes(std::span<const char> in) {
+  if (in.size() < 2) return 0;
+  uint32_t baseBits = (uint8_t) in[0];
+  uint32_t exceptions = (uint8_t) in[1];
+  if (baseBits > 32 || exceptions > BLOCK_SIZE) return 0;
+  if (exceptions) {
+    if (in.size() < 3 + exceptions) return 0;
+    uint32_t maxBits = (uint8_t) in[2];
+    if (maxBits <= baseBits || maxBits > 32) return 0;
+    int32_t previous = -1;
+    for (uint32_t i = 0; i < exceptions; ++i) {
+      int32_t position = (uint8_t) in[3 + i];
+      if (position <= previous || position >= (int32_t) BLOCK_SIZE) return 0;
+      previous = position;
+    }
+  }
+  uint32_t bytes = skipBlockPFor(in.data());
+  return bytes <= in.size() ? bytes : 0;
+}
+
 // --- LuxirPFORd (documents, delta) ---
 
 void LuxirPFORd::encodeBlock(uint32_t* in, uint32_t inSz, char* out, uint32_t& outSz, uint32_t base) {
@@ -621,6 +654,21 @@ uint32_t LuxirPFORd::decodeBlock(const char* in, uint32_t inSz, uint32_t* out, u
   auto ret = decodeBlockPFor(in, out);
   t4InverseDelta(out, base);  // lane-parallel prefix sum + un-transpose -> ascending docids
   return ret;
+}
+
+uint32_t LuxirPFORd::decodeCheckedBlock(std::span<const char> in, uint32_t* out,
+                                       uint32_t base, uint32_t lastDoc, bool first) {
+  uint32_t size = LuxirPFOR::checkedBlockBytes(in);
+  if (!size || decodeBlockPFor<true>(in.data(), out) != size) return 0;
+  // The physical T4 permutation preserves the gap sum and keeps the first gap at index 0.
+  uint64_t end = base;
+  for (uint32_t i = 0; i < BLOCK_SIZE; ++i) {
+    if (out[i] == 0 && !(i == 0 && first)) return 0;
+    end += out[i];
+  }
+  if (end != lastDoc) return 0;
+  t4InverseDelta(out, base);
+  return size;
 }
 
 // --- IndexCodec statics ---
