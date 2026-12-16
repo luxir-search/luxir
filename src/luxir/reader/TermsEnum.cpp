@@ -4,6 +4,9 @@
 #include "TermsEnum.h"
 
 #include <stdexcept>
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+#include <immintrin.h>
+#endif
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -56,33 +59,116 @@ void TermsEnum::bindUnprovedOrdinalBlock(ReadView blocks, const char* offsets, B
                   pulsedMask, suffixBytesTotal, blockPrefixLen};
 }
 
-void TermsEnum::advanceUnprovedLocalOrd(int32_t local) {
-  assert(ordInBlock < local && local <= maxOrdInBlock);
-  const char* suffix = suffixCursor;
-  const char* end = suffixBlob + suffixBytesTotal;
-  auto* term = (char*)currTerm.data();
-  uint32_t length = currTerm.size();
-  uint32_t pendingStart = length;
-  const char* pending = suffix;
-  for (int32_t ordinal = ordInBlock; ordinal < local; ++ordinal) {
-    uint32_t retained = blockPrefixLen + (uint8_t)prefixLens[ordinal];
-    uint32_t bytes = (uint8_t)suffixLens[ordinal];
-    if (retained > length || retained + bytes > PackedTerm::MAX_LEN || bytes > (uint64_t)(end - suffix)) [[unlikely]] {
+template<bool Check>
+void TermsEnum::advanceLocalOrd(int32_t local) {
+  assert(ordInBlock <= local && local <= maxOrdInBlock);
+  const int32_t first = ordInBlock;
+  if (local == first) return;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  uint32_t count = (uint32_t)(local - first);
+  if (count >= 8) {
+    auto lanes = (__mmask32)((1u << count) - 1);
+    auto* prefixes = prefixLens + first;
+    auto* suffixes = suffixLens + first;
+    auto prefix = _mm256_maskz_loadu_epi8(lanes, prefixes);
+    auto suffix = _mm256_maskz_loadu_epi8(lanes, suffixes);
+    auto zero = _mm256_setzero_si256();
+    auto sumBytes = [zero](__m256i values) {
+      auto sums = _mm256_sad_epu8(values, zero);
+      auto halves = _mm_add_epi64(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+      return (uint32_t)_mm_cvtsi128_si32(_mm_add_epi64(halves, _mm_srli_si128(halves, 8)));
+    };
+    uint32_t bytes = sumBytes(suffix);
+    if constexpr (Check) {
+      uint32_t firstLength = currTerm.size() - blockPrefixLen;
+      auto lengths = _mm256_add_epi8(prefix, suffix);
+      // Shift the factored lengths up a lane, including across the 128-bit boundary.
+      auto previous = _mm256_alignr_epi8(lengths, _mm256_permute2x128_si256(lengths, lengths, 0x08), 15);
+      previous = _mm256_mask_set1_epi8(previous, 1, (char)firstLength);
+      auto maxLength = _mm256_set1_epi8((char)(PackedTerm::MAX_LEN - blockPrefixLen));
+      auto available = _mm256_subs_epu8(maxLength, prefix);
+      uint32_t bad = _mm256_mask_cmpgt_epu8_mask(lanes, prefix, previous)
+                   | _mm256_mask_cmpgt_epu8_mask(lanes, suffix, available)
+                   | _mm256_mask_cmpgt_epu8_mask(lanes, prefix, maxLength);
+      if (firstLength > PackedTerm::MAX_LEN || bad ||
+          bytes > (uint64_t)(metadataRuns - suffixCursor)) [[unlikely]] {
+        throw SegmentCorruptError("term length exceeds its view");
+      }
+    }
+
+    // Find each previous writer of the prefix, then copy only its surviving bytes.
+    auto* blob = suffixCursor;
+    auto* term = (char*)currTerm.data() + blockPrefixLen;
+    uint32_t needed = (uint8_t)prefixes[count - 1];
+    uint32_t lastBytes = (uint8_t)suffixes[count - 1];
+    suffixCursor += bytes;
+    copyIntoTerm(term + needed, suffixCursor - lastBytes, lastBytes);
+    currTerm.setSize(blockPrefixLen + needed + lastBytes);
+
+    auto earlier = (__mmask32)(lanes >> 1);
+    while (uint32_t writes = _mm256_mask_cmplt_epu8_mask(earlier, prefix, _mm256_set1_epi8((char)needed))) {
+      uint32_t index = std::bit_width(writes) - 1;
+      earlier = (__mmask32)((1u << index) - 1);
+      auto* src = blob + sumBytes(_mm256_maskz_mov_epi8(earlier, suffix));
+      uint32_t kept = (uint8_t)prefixes[index];
+      uint32_t length = needed - kept;
+      if (length <= COPY_SLACK) {
+        auto mask = (__mmask16)((1u << length) - 1);
+        _mm_mask_storeu_epi8(term + kept, mask, _mm_maskz_loadu_epi8(mask, src));
+      } else {
+        memcpy(term + kept, src, length);
+      }
+      needed = kept;
+    }
+    ordInBlock = local;
+    sharedLen = 0;
+    return;
+  }
+#endif
+  uint32_t total = 0;
+  uint32_t previous = currTerm.size();
+  uint32_t bad = 0;
+  for (int32_t i = first; i < local; ++i) {
+    uint32_t bytes = (uint8_t)suffixLens[i];
+    total += bytes;
+    if constexpr (Check) {
+      uint32_t retained = blockPrefixLen + (uint8_t)prefixLens[i];
+      uint32_t length = retained + bytes;
+      bad |= (previous - retained) | (PackedTerm::MAX_LEN - length);
+      previous = length;
+    }
+  }
+  if constexpr (Check) {
+    if ((bad >> 31) || total > (uint64_t)(metadataRuns - suffixCursor)) [[unlikely]] {
       throw SegmentCorruptError("term length exceeds its view");
     }
-    // Copy the part of the previous suffix that survives the next term.
-    if (retained > pendingStart) copyIntoTerm(term + pendingStart, pending, retained - pendingStart);
-    pending = suffix;
-    pendingStart = retained;
-    suffix += bytes;
-    length = retained + bytes;
   }
-  copyIntoTerm(term + pendingStart, pending, length - pendingStart);
-  currTerm.setSize(length);
-  suffixCursor = suffix;
+
+  // Restore from right to left. A suffix contributes only when it begins
+  // before the part already restored. Each earlier copy stops at that part.
+  auto* term = (char*)currTerm.data() + blockPrefixLen;
+  auto* end = suffixCursor + total;
+  uint32_t needed = (uint8_t)prefixLens[local - 1];
+  uint32_t bytes = (uint8_t)suffixLens[local - 1];
+  auto* source = end - bytes;
+  copyIntoTerm(term + needed, source, bytes);
+  currTerm.setSize(blockPrefixLen + needed + bytes);
+
+  for (int32_t i = local - 2; i >= first && needed; --i) {
+    source -= (uint8_t)suffixLens[i];
+    uint32_t retained = (uint8_t)prefixLens[i];
+    if (retained < needed) {
+      memcpy(term + retained, source, needed - retained);
+      needed = retained;
+    }
+  }
+  suffixCursor = end;
   ordInBlock = local;
   sharedLen = 0;
 }
+
+template void TermsEnum::advanceLocalOrd<true>(int32_t local);
+template void TermsEnum::advanceLocalOrd<false>(int32_t local);
 
 void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
   if (targetOrd < 0 || targetOrd >= totals.numTerms) throw SegmentCorruptError("column ordinal exceeds dictionary");
@@ -94,11 +180,8 @@ void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
     discardBlock();
     block.bytes = block.pin.emplace().scope.pin(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole());
     bindBlock(target, block.bytes);
-  } else if (targetOrd < ord()) {
-    InputStream input(block.bytes.data(), block.bytes.data() + block.bytes.size());
-    decodeTermBlock(input, block.bytes.data() + block.bytes.size());
   }
-  seekOrd(targetOrd);
+  seekOrdInBoundBlock(targetOrd);
 }
 
 void TermsEnum::bindRouting(ReadView offsets, ReadView trie) {

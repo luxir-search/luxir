@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <random>
 #include <set>
 
 #include "luxir/reader/SegmentCore.h"
@@ -1887,4 +1888,49 @@ TEST_F(TermsDictTest, SeeksAcrossPackedBlockOffsets) {
   int64_t sum = 0;
   next.forEachDocFreq([&](int64_t, int32_t df) { sum += df; });
   EXPECT_EQ(count, sum);
+}
+
+// An ordinal jump copies only the suffix bytes that survive. Compare every jump within a block to the terms.
+TEST_F(TermsDictTest, OrdinalJumpsMatchEveryStep) {
+  std::mt19937 random(17);
+  constexpr size_t count = 4 * Postings::TERMS_BLOCK_SIZE + 9;
+  // Terms that extend, cut back and replace long shared prefixes, up to the maximum length.
+  std::set<std::string> names;
+  std::string name = "m";
+  while (names.size() < count) {
+    if (random() % 8 == 0) name.resize(1 + random() % name.size());
+    name.resize(1 + random() % name.size() / 2 + name.size() / 2);
+    size_t grow = 1 + random() % (random() % 4 ? 5 : 60);
+    while (grow-- && name.size() < PackedTerm::MAX_LEN) name += (char)('a' + random() % 3);
+    names.insert(name);
+  }
+  std::vector<RawTermSpec> terms;
+  for (const auto& term : names) terms.push_back({term, {{(int32_t)terms.size(), 1}}});
+  RAMDir dir;
+  MemPool pool;
+  std::unique_ptr<SegmentCore> reader;
+  buildRawField(dir, pool, FieldType::INDEX_DOCS, terms, reader);
+  const auto& field = *reader->rootReader().fieldInfo("f");
+  TermsEnum walk(pool, reader->rootReader(), field);
+  auto blocks = reader->slice(field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+  auto offsets = reader->slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+  for (int32_t from = 0; from < (int32_t)count; from++) {
+    int32_t last = std::min((int32_t)count - 1, from | (Postings::TERMS_BLOCK_SIZE - 1));
+    for (int32_t to = from; to <= last; to++) {
+      SCOPED_TRACE(testing::Message() << from << " to " << to);
+      walk.seekOrd(from);
+      walk.seekOrd(to);
+      ASSERT_EQ(terms[(size_t)to].name, (std::string_view)walk.term());
+      TermsEnum checked(pool, reader->rootReader(), field);
+      TermsEnum::BoundedOrdinals bounds;
+      checked.seekOrdBounded(from, blocks, offsets.data(), bounds);
+      checked.seekOrdBounded(to, blocks, offsets.data(), bounds);
+      ASSERT_EQ(terms[(size_t)to].name, (std::string_view)checked.term());
+      // The jump leaves the cursor where a step can go on.
+      ASSERT_EQ(to + 1 < (int32_t)count, walk.nextTerm());
+      if (to + 1 < (int32_t)count) {
+        ASSERT_EQ(terms[(size_t)to + 1].name, (std::string_view)walk.term());
+      }
+    }
+  }
 }

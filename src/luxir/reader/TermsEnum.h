@@ -76,9 +76,8 @@ class TermsEnum {
   const char* prefixLens = nullptr;
   const char* suffixLens = nullptr;
   const char* suffixBlob = nullptr;
-  // Start of the suffix bytes for the next in-block advance.  Suffixes are
-  // stored back to back in dictionary order and every in-block movement steps
-  // exactly one ord, so a running cursor replaces a prefix-summed start table.
+  // Start of the next suffix. Advances consume consecutive suffix lengths
+  // and carry this cursor instead of keeping a table of starts.
   const char* suffixCursor = nullptr;
   const char* metadataRuns = nullptr;  // Start of the metadata run lengths.
   const char* blockLimit = nullptr;  // End of the supplied block: bounds the metadata runs.
@@ -1071,7 +1070,6 @@ public:
 
 protected:
   // reads the next term in the block with no checking if one runs off the end of the block.
-  template<bool Bounded = false>
   LUXIR_INLINE void readNextTermInBlock() {
     assert(ordInBlock < maxOrdInBlock);
     ordInBlock++;
@@ -1091,7 +1089,7 @@ protected:
     assert(prefixLen <= factoredLen);
     assert(blockPrefixLen + prefixLen + suffixLen <= PackedTerm::MAX_LEN);
     // The shared prefix ends at a differing byte or the end of the preceding term.
-    if constexpr (!Bounded) assert(prefixLen == factoredLen || data[blockPrefixLen + prefixLen] != *suffix);
+    assert(prefixLen == factoredLen || data[blockPrefixLen + prefixLen] != *suffix);
 
     copyIntoTerm(const_cast<char*>(data + blockPrefixLen + prefixLen), suffix, suffixLen);
     currTerm.setSize(blockPrefixLen + prefixLen + suffixLen);
@@ -1199,23 +1197,11 @@ protected:
     char hash = (char)XXH3_64bits(target.data(), target.size());
     int lastOrd = ordInBlock - 1; // check the current term we are on.
     for(;;) {
-      int matchOrd;
-      // find the first matching hash
-      for(matchOrd = lastOrd+1; matchOrd <= maxOrdInBlock; matchOrd++) {
-        if (termHashes[matchOrd] == hash) break;
-      }
-      if (matchOrd > maxOrdInBlock) {
-        return false;  // we got lucky and no more hashes matched!
-      }
-
-      // Hash code matched for the matchOrd term.
-      // If we had a different term block structure, it might be easier to skip.  For now,
-      // just call nextTerm and we get to skip the compare.
-      while (ordInBlock < matchOrd) {
-        readNextTermInBlock();
-        // NOTE: there is one case where we do more work here than we should by skipping comparisons.
-        // if the term does not exist, we could return earlier if we hit a term larger.
-      }
+      const char* first = termHashes + (lastOrd + 1);
+      auto* match = (const char*)memchr(first, (uint8_t)hash, (size_t)(maxOrdInBlock - lastOrd));
+      if (!match) return false;
+      int32_t matchOrd = (int32_t)(match - termHashes);
+      if (ordInBlock < matchOrd) stepOrJump(matchOrd);
 
       // Since the hash code matched, do actual comparison.  A test for equality would be faster if it's a match, but
       // we also want to handle the case where we went too far.
@@ -1268,29 +1254,29 @@ public:
 
   // Positions at an existing zero-based term ordinal.
   void seekOrd(int64_t targetOrd) {
-    if (targetOrd < ord() || targetOrd > startingOrd + maxOrdInBlock) {
-      // even if we were in the right block, we don't have the capability to go backwards or rewind
-      if (!seekBlockOf(targetOrd)) return;
-    }
-    advanceOrdInBlock(targetOrd);
+    if (seekOrdInBoundBlock(targetOrd)) return;
+    if (seekBlockOf(targetOrd)) advanceOrdInBlock(targetOrd);
   }
 
   // Positions at a zero-based ordinal at or after the cursor in the bound block.
   void advanceOrdInBlock(int64_t targetOrd) {
     int64_t local = targetOrd - startingOrd;
     assert(local >= ordInBlock && local <= maxOrdInBlock);
-    advanceLocalOrd(local);
+    stepOrJump((int32_t)local);
   }
 
 private:
-  template<bool Bounded = false>
-  [[gnu::always_inline]] void advanceLocalOrd(int64_t local) {
-    while (ordInBlock < local) readNextTermInBlock<Bounded>();
-    sharedLen = 0;
-    assert(ordInBlock == local);
-  }
+  template<bool Check = false>
+  void advanceLocalOrd(int32_t local);
 
-  void advanceUnprovedLocalOrd(int32_t local);
+  // Up to this many steps cost less than setting up a jump.
+  static constexpr int32_t MAX_STEPS = 4;
+
+  [[gnu::always_inline]] void stepOrJump(int32_t local) {
+    if (local - ordInBlock > MAX_STEPS) advanceLocalOrd(local);
+    else while (ordInBlock < local) readNextTermInBlock();
+    sharedLen = 0;
+  }
 
 public:
 
@@ -1374,10 +1360,10 @@ public:
     if (local < ordInBlock) rewindBoundBlock();
     auto& through = bounds.current->through;
     if (local <= through) {
-      advanceLocalOrd<true>(local);
+      advanceLocalOrd<false>((int32_t)local);
     } else {
-      if (ordInBlock < through) advanceLocalOrd<true>(through);
-      advanceUnprovedLocalOrd((int32_t)local);
+      if (ordInBlock < through) advanceLocalOrd<false>(through);
+      advanceLocalOrd<true>((int32_t)local);
       through = (int32_t)local;
     }
   }
@@ -1411,7 +1397,6 @@ private:
     suffixBytesTotal = header.suffixBytes;
     blockPrefixLen = header.blockPrefix;
     rewindBoundBlock();
-    sharedLen = 0;
     statsDecoded = false;
     postingsDecoded = false;
     metadataRunsParsed = false;
@@ -1421,16 +1406,16 @@ private:
     copyIntoTerm((char*)currTerm.ptr(), (const char*)startingTerm.ptr(), startingTerm.memorySize());
     ordInBlock = 0;
     suffixCursor = suffixBlob;
+    sharedLen = 0;
   }
 
 public:
   // Reposition using only the bound block, including a rewind to its saved first term.
   [[gnu::always_inline]] bool seekOrdInBoundBlock(int64_t targetOrd) {
-    int64_t local = targetOrd - startingOrd;
-    if ((uint64_t)local >= (uint64_t)(maxOrdInBlock + 1)) return false;
-    if (local == ordInBlock) return true;
-    if (local < ordInBlock) rewindBoundBlock();
-    advanceLocalOrd(local);
+    uint64_t local = (uint64_t)targetOrd - (uint64_t)startingOrd;
+    if (local >= (uint64_t)(maxOrdInBlock + 1)) return false;
+    if ((int32_t)local < ordInBlock) rewindBoundBlock();
+    stepOrJump((int32_t)local);
     return true;
   }
 
