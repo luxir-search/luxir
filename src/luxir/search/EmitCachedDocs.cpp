@@ -64,7 +64,7 @@ template<bool Multiple, class Output>
   auto pool = MemPool::threadLocalPoolGuard();
   TermsEnum terms(pool.pool(), postings, field, TermsEnum::Exact());
   auto checkCancelled = [&] {
-    if (req.control.stopRequested()) throw RequestError("request cancelled");
+    if (req.control.stopRequested()) [[unlikely]] req.control.check();
   };
   int32_t found = -1;
   auto project = [&](auto& ordinals, std::span<const RowIndex> page) {
@@ -155,12 +155,12 @@ struct ArrayMembership {
   bool exhausted() const { return cursor.val() == screaming::BitSet::END; }
 
   std::span<const RowIndex> firstPresent(ReadView view, std::span<const RowIndex> rows,
-      std::span<const segdoc> docs, const RequestControl& control) {
+      std::span<const segdoc> docs, RequestControl& control) {
     if (!bitmap.setBounded(view) || bitmap.empty()) throw SegmentCorruptError("invalid bitmap directory");
     size_t i = 0;
     for (; i < rows.size() && !contains(docs[rows[i]].docId()); ++i) {
       if (exhausted()) return {};
-      if (!(i & 127) && control.stopRequested()) throw RequestError("request cancelled");
+      if (!(i & 127) && control.stopRequested()) [[unlikely]] control.check();
     }
     return rows.subspan(i);
   }
@@ -185,7 +185,7 @@ template<class Output>
   const auto dictionaryBlocks = views.dictionary[0];
   const char* dictionaryOffsets = views.dictionary[1].data();
   auto check = [&] {
-    if (req.control.stopRequested()) throw RequestError("request cancelled");
+    if (req.control.stopRequested()) [[unlikely]] req.control.check();
   };
   auto project = [&]<bool Sparse, bool Poll> {
     uint32_t visited = 0;
@@ -250,7 +250,7 @@ void loadMappedDirectArrays(SearchRequest& req, PostingsReader& reader, const De
   if (auto bitmap = field.docsBitmap()) {
     rows = membership.firstPresent(core.slice(bitmap, PartKind::DOCS_BITMAP), rows, docs, req.control);
     if (rows.empty()) {
-      if (req.control.stopRequested()) throw RequestError("request cancelled");
+      if (req.control.stopRequested()) [[unlikely]] req.control.check();
       return;
     }
   }

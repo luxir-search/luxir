@@ -110,6 +110,8 @@ void GatedReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
       };
       {
         std::lock_guard lock(state->mutex);
+        // A drain lowers the limit, then completes the tickets it can see. Add none after that.
+        if (i >= state->accepted) throw std::system_error(EAGAIN, std::generic_category(), "gated enqueue failure");
         state->pending.emplace(state->nextTicket++, pending);
       }
       inner->read(ops.subspan(i, 1), std::move(callback));

@@ -1330,6 +1330,7 @@ public:
             if (seg.hasDeletes()) {
               auto live = seg.liveDocsShared();
               const auto& bitmap = live->rankLiveBitmap(query.getField(), [&]() {
+                ReadFrameBinding binding(ReadFrame::independent(currentReadScope()));
                 const auto& info = *segInfos.at(i);
                 VectorReader vr(seg.postingsReader(), info);
                 return buildRankLiveBitmap(seg, vr, segCount);
@@ -3525,7 +3526,7 @@ private:
       FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
       task_group_fanout(tasks.size() > 1 ? &runner : nullptr, tasks.size(),
                        [&](size_t i) { return readBucket(tasks[i]); });
-      for (size_t i : local) readBucket(i)();
+      task_group_fanout(nullptr, local.size(), [&](size_t i) { return readBucket(local[i]); });
       runner.join();
       for (size_t i = 0; i < buckets.size(); i++) {
         int32_t segOrd = records[selected[buckets[i].first]].hit.segOrd;

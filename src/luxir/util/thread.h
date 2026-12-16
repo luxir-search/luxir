@@ -12,6 +12,7 @@
 #include <vector>
 #include "TaskWork.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/RequestControl.h"
 #include "LoadSignal.h"
 #include "luxir_util.h"
 #include <pthread.h>
@@ -116,7 +117,15 @@ public:
         ReadFrameBinding binding(frame);
         auto previous = std::exchange(currentArena, taskArena);
         auto restore = scope_guard([&] { currentArena = previous; });
-        f();
+        try { f(); }
+        catch (const RequestInterrupted& stop) {
+          if (frame.caller) frame.caller->taskFailed(stop);
+          throw;
+        }
+        catch (...) {
+          if (frame.caller) frame.caller->taskFailed(std::current_exception());
+          throw;
+        }
       });
     });
   }
@@ -240,7 +249,7 @@ inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
 /// state, and returns a callable that owns its captures. Returns shares published.
 template <typename SizeOf, typename MakeTask>
 size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
-                         SizeOf&& sizeOf, MakeTask&& makeTask) {
+                         SizeOf&& sizeOf, MakeTask&& makeTask) try {
   auto frame = currentReadFrame;
   if (!tg) {
     for (size_t i = 0; i < n; i++) detail::runFanoutTask(frame, makeTask, i);
@@ -355,11 +364,17 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
     markEnd = end;
   }
   return published;
+} catch (const RequestInterrupted& stop) {
+  if (auto* caller = currentReadFrame.caller) caller->taskFailed(stop);
+  throw;
+} catch (...) {
+  if (auto* caller = currentReadFrame.caller) caller->taskFailed(std::current_exception());
+  throw;
 }
 
 /// Unsized sites publish only under EVERY; all others run forward.
 template <typename MakeTask>
-size_t task_group_fanout(FanoutScope* tg, size_t n, MakeTask&& makeTask) {
+size_t task_group_fanout(FanoutScope* tg, size_t n, MakeTask&& makeTask) try {
   auto frame = currentReadFrame;
   if (!tg || n < 2 || !tg->publishesEvery()) {
     for (size_t i = 0; i < n; i++) detail::runFanoutTask(frame, makeTask, i);
@@ -370,6 +385,12 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, MakeTask&& makeTask) {
   });
   detail::runFanoutTask(frame, makeTask, n - 1);
   return n - 1;
+} catch (const RequestInterrupted& stop) {
+  if (auto* caller = currentReadFrame.caller) caller->taskFailed(stop);
+  throw;
+} catch (...) {
+  if (auto* caller = currentReadFrame.caller) caller->taskFailed(std::current_exception());
+  throw;
 }
 
 

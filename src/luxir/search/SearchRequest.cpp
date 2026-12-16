@@ -81,9 +81,8 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
 
 void SearchRequest::checkTermRead(void* request) {
   auto& req = *static_cast<SearchRequest*>(request);
-  if (req.control.stopRequested() || oneapi::tbb::is_current_task_group_canceling()) {
-    throw RequestError("request cancelled");
-  }
+  req.control.check();
+  if (oneapi::tbb::is_current_task_group_canceling()) [[unlikely]] req.control.taskCancelled();
 }
 
 void SearchRequest::addMaterializationStep(SearchOp& op) {
@@ -311,13 +310,53 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
     auto end = std::chrono::steady_clock::now();
     lastResponse->proto.took_us = microsSince(startTime, end);
     if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
-    if (counting) count(lastResponse->proto.error ? MetricOutcome::ERROR : MetricOutcome::OK, end);
+    if (counting) {
+      const auto& error = lastResponse->proto.error;
+      auto outcome = !error ? MetricOutcome::OK
+          : error->code == "request_cancelled" ? MetricOutcome::CANCELLED : MetricOutcome::ERROR;
+      count(outcome, end);
+    }
     reply(*lastResponse);  // may delete *this*; nothing after this call
   }
 }
 
+static ErrorInfo failureInfo(const RequestControl& control, ErrorKind fallback,
+                             const std::exception_ptr& escape, const std::exception* caught) {
+  using Reason = RequestControl::StopReason;
+  auto reason = control.latchedReason();
+  assert(reason != Reason::NONE);
+  if (reason == Reason::DEADLINE) {
+    return {ErrorKind::UNAVAILABLE, "deadline_exceeded", "request deadline exceeded"};
+  }
+  if (reason == Reason::SIBLING_FAILURE) {
+    if (auto primary = control.primaryFailure()) {
+      if (primary != escape) {
+        try { std::rethrow_exception(primary); }
+        catch (const std::exception& e) { return classifyException(e, fallback); }
+        catch (...) {}
+      } else if (caught) return classifyException(*caught, fallback);
+      return ErrorInfo::of(fallback, "unknown non-standard exception");
+    }
+  }
+  // Ambient scheduler cancellation without a primary has the cancelled result.
+  return {ErrorKind::UNAVAILABLE, "request_cancelled", "request cancelled"};
+}
+
+std::optional<ErrorInfo> SearchRequest::setFailure(ErrorKind fallback, const std::exception_ptr& escape,
+                                                  const std::exception* caught) {
+  std::lock_guard lock(mutex);
+  if (lastResponse && lastResponse->proto.error) return std::nullopt;
+  auto info = failureInfo(control, fallback, escape, caught);
+  setErrorLocked(info);
+  return info;
+}
+
 void SearchRequest::setError(const ErrorInfo& info) {
   std::lock_guard<std::mutex> lock(mutex);
+  setErrorLocked(info);
+}
+
+void SearchRequest::setErrorLocked(const ErrorInfo& info) {
   if (lastResponse == nullptr) lastResponse = SearchResponse::create(*this, true);
   if (lastResponse->proto.error.has_value()) return;  // the first failure wins
   if (info.kind == ErrorKind::RESOURCE_EXHAUSTED)

@@ -10,8 +10,10 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 #include "luxir/store/CacheRound.h"
+#include "luxir/store/FetchOutcome.h"
 #include "luxir/store/PreadReadSource.h"
 #include "luxir/store/RAMReadSource.h"
 #include "test/ReadSources.h"
@@ -457,10 +459,11 @@ TEST_P(CacheCoreConformance, ColdSlotsCommitInDeclarationOrder) {
   EXPECT_EQ(scope.expected(2 * CHUNK), scope.account->bytes());
 }
 
-static void discardAndCheck(Harness& h, Scope& scope, std::span<const CacheRead> reads) {
+static void discardAndCheck(Harness& h, Scope& scope, std::span<const CacheRead> reads,
+                            RequestControl* caller = nullptr) {
   auto child = h.core->createLedger(scope.role, scope.account, scope.ledger);
   std::vector<CacheResult> results(reads.size());
-  auto submitted = h.core->submit(*child, reads, {}, results);
+  auto submitted = h.core->submit(*child, reads, {}, results, caller);
   ASSERT_FALSE(submitted.error);
   ASSERT_TRUE(submitted.pending);
   auto* core = dynamic_cast<RangeCache*>(h.core.get());
@@ -476,6 +479,7 @@ static void discardAndCheck(Harness& h, Scope& scope, std::span<const CacheRead>
     EXPECT_EQ(1u, pending.submissions);
     EXPECT_EQ(reads.size(), pending.references);
   }
+  if (caller) { EXPECT_THROW(submitted.pending->finish(0, results[0], caller), RequestInterrupted); }
   submitted.pending->dropPending();
   submitted.pending.reset();
   if (core) {
@@ -493,6 +497,7 @@ static void discardAndCheck(Harness& h, Scope& scope, std::span<const CacheRead>
     auto pending = referencePending(*reads.front().file);
     EXPECT_EQ(0u, pending.submissions);
     EXPECT_EQ(0u, pending.references);
+    EXPECT_EQ(0u, pending.sleepers);
   }
   h.core->release(*child);
 }
@@ -550,6 +555,117 @@ TEST_P(CacheCoreConformance, DiscardedOwnersLeaveOneJoinableFill) {
   if (!dynamic_cast<RangeCache*>(h.core.get())) {
     EXPECT_EQ(1u, discardReferenceUnpinned(*h.core));
   }
+}
+
+TEST_P(CacheCoreConformance, DepartedSleepersLeaveOneJoinableFill) {
+  Harness h(GetParam());
+  auto gate = std::make_shared<GatedReadSource>(h.ram(CHUNK));
+  auto source = std::make_shared<CountingReadSource>(gate);
+  auto file = h.open(source);
+  auto read = range(file, CHUNK, 0, 1);
+  auto* native = dynamic_cast<RangeCache*>(h.core.get());
+  auto sleepers = [&] {
+    if (native) return native->parkedWaitersForTests(*file);
+    return referencePending(*file).sleepers;
+  };
+  std::array<std::stop_source, 2> both;
+  std::array<std::future<void>, 2> work;
+  std::future<void> fresh;
+  DrainGate drain{gate};
+  for (int i : {0, 1}) {
+    work[i] = std::async(std::launch::async, [&, i] {
+      RequestControl control;
+      control.bindCancellation(both[i].get_token());
+      Scope scope(h);
+      Round round(scope.core, scope.ledger, scope.role, scope.account, &control);
+      round.require(read);
+      round.submit();
+      EXPECT_THROW(round.wait(), RequestInterrupted);
+      scope.account->checkDrained();
+    });
+    await([&] { return sleepers() == (size_t)i + 1; });
+  }
+  await([&] { return gate->pending().size() == 1; });
+  for (auto& stop : both) stop.request_stop();
+  for (auto& owner : work) {
+    ASSERT_EQ(std::future_status::ready, owner.wait_for(5s)) << "wait needed producer progress to leave";
+    owner.get();
+  }
+  ASSERT_EQ(0u, sleepers());
+  ASSERT_EQ(1u, gate->pending().size());
+
+  std::binary_semaphore starting(0), done(0);
+  std::counting_semaphore<> resume(0), next(0);
+  std::atomic<bool> exit = false;
+  std::vector<std::stop_source> stops(16 + 2048);
+  auto finish = scope_guard([&] {
+    exit = true;
+    for (auto& stop : stops) stop.request_stop();
+    resume.release();
+    next.release();
+    if (fresh.valid()) {
+      gate->setEnqueueLimit(0);
+      for (auto ticket : gate->pending()) gate->complete(ticket, readSourceError(gate->identity(), ECANCELED));
+      fresh.wait();
+    }
+  });
+  fresh = std::async(std::launch::async, [&] {
+    using Outcome = FetchOutcome;
+    struct Registration {
+      std::binary_semaphore& starting;
+      std::counting_semaphore<>& resume;
+    } registration{starting, resume};
+    Outcome::WaitProbe probe = {&registration, [](void* context, Outcome::WaitPoint point) noexcept {
+      if (point != Outcome::WaitPoint::REGISTERED) return;
+      auto& gate = *static_cast<Registration*>(context);
+      gate.starting.release();
+      gate.resume.acquire();
+    }};
+    Outcome::waitProbeForTests = &probe;
+    auto unprobe = scope_guard([] { Outcome::waitProbeForTests = nullptr; });
+    for (auto& stop : stops) {
+      if (exit) break;
+      RequestControl control;
+      control.bindCancellation(stop.get_token());
+      Pins account;
+      auto pins = std::shared_ptr<Pins>(std::shared_ptr<Pins>(), &account);
+      {
+        Scope scope(h, pins);
+        discardAndCheck(h, scope, std::span(&read, 1), &control);
+      }
+      account.checkDrained();
+      done.release();
+      next.acquire();
+    }
+  });
+  uint64_t warm = 0;
+  for (size_t i = 0; i < stops.size(); ++i) {
+    ASSERT_TRUE(starting.try_acquire_for(5s));
+    EXPECT_EQ(1u, sleepers());
+    stops[i].request_stop();
+    resume.release();
+    ASSERT_TRUE(done.try_acquire_for(5s)) << "a fresh owner needed the producer to leave";
+    EXPECT_EQ(0u, sleepers());
+    if (native) {
+      auto stats = native->stats();
+      EXPECT_EQ(CHUNK, stats.loadingBytes);
+      EXPECT_EQ(0u, stats.headroomRequests);
+    }
+    if (i == 15) warm = h.allocations->bytes();
+    if (i > 15) { EXPECT_EQ(warm, h.allocations->bytes()); }
+    next.release();
+  }
+  fresh.get();
+  Scope late(h);
+  auto round = late.round();
+  round.require(read);
+  round.submit();
+  ASSERT_EQ(1u, gate->pending().size());
+  gate->complete(gate->pending().front());
+  round.wait();
+  ASSERT_TRUE(round.ok(0));
+  checkBytes(round.view(0), 0);
+  EXPECT_EQ(1u, source->snapshot().ops);
 }
 
 TEST_P(CacheCoreConformance, RepeatedDiscardReusesTheRetainedHostsNodes) {

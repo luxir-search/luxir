@@ -242,7 +242,7 @@ struct Submission final : CacheSubmission {
   size_t pending = 0;  // Slots whose owner still needs to finish.
 
   Submission(RefLedger& ledger, std::span<const CacheRead> required);
-  void finish(size_t slot, CacheResult& result) noexcept override;
+  void finish(size_t slot, CacheResult& result, RequestControl* caller) override;
   void dropPending() noexcept override;
   void discard() noexcept override;
 };
@@ -320,7 +320,7 @@ struct State : std::enable_shared_from_this<State> {
     // Dropping the last parent handle can release that ledger; do it outside the mutex.
   }
   void prune(RefLedger& round, const RefLedger& parent) noexcept;
-  void plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand = nullptr);
+  void plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller);
   void fail(Fetch& fetch) noexcept;
   void finish(const std::shared_ptr<Batch>& batch, size_t op, std::exception_ptr error) noexcept;
   std::shared_ptr<Batch> batch(const std::shared_ptr<Fetch>& first);
@@ -348,13 +348,14 @@ Submission::Submission(RefLedger& ledger, std::span<const CacheRead> required)
   state.liveSubmissions.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Submission::finish(size_t slot, CacheResult& result) noexcept {
+void Submission::finish(size_t slot, CacheResult& result, RequestControl* caller) {
   auto& demand = demands[slot];
   if (demand.dependencies.empty()) return;
   for (const auto& dependency : demand.dependencies) {
-    auto error = dependency->wait();
+    auto error = dependency->wait(caller);
     if (!result.error) result.error = std::move(error);
   }
+  if (caller) caller->check();
   {
     std::lock_guard lock(state.mutex);
     if (!result.error) {
@@ -451,12 +452,13 @@ void State::prune(RefLedger& round, const RefLedger& parent) noexcept {
   }
 }
 
-void State::plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand) {
-  if (!extent.length() || resident(*file, extent)) return;
+void State::plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller) {
+  if (!extent.length()) return;
   auto [first, last] = file->chunkRange(extent);
   FetchList prepared(root.get());
   try {
     for (size_t i = first; i <= last; ++i) {
+      if (caller) caller->check();
       auto& chunk = file->chunks[i];
       if (chunk.status == Residency::RESIDENT) continue;
       auto fetch = chunk.fetch;
@@ -764,9 +766,15 @@ public:
     return state->pin(owner, input.shared_from_this(), extent);
   }
   SubmitResult submit(Ledger& ledger, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept override {
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller) noexcept override {
     assert(required.size() == results.size());
     SubmitResult submitted;
+    auto interrupted = [&] {
+      if (!caller) return false;
+      submitted.interruption = caller->observe();
+      return submitted.interruption != RequestControl::StopReason::NONE;
+    };
+    if (interrupted()) return submitted;
     Submission* submission = nullptr;
     auto& resource = *state->root;
     try {
@@ -782,14 +790,17 @@ public:
 
     std::unique_lock lock(state->mutex);
     for (size_t i = 0; i < required.size(); ++i) {
+      if (interrupted()) break;
       auto& demand = submission->demands[i];
       try {
         state->check(submission->ledger);
         if (!demand.file) throw std::invalid_argument("foreign cache file");
         state->check(*demand.file, demand.extent);
         demand.protect();
-        state->plan(demand.file, demand.extent, &demand);
+        state->plan(demand.file, demand.extent, &demand, caller);
         if (demand.dependencies.empty()) results[i].view = state->pin(submission->ledger, demand.file, demand.extent);
+      } catch (const RequestInterrupted& stop) {
+        submitted.interruption = stop.reason;
       } catch (...) {
         results[i].error = std::current_exception();
       }
@@ -797,11 +808,15 @@ public:
       else ++submission->pending;
     }
     for (const auto& read : advisory) {
+      if (interrupted()) break;
       try {
         auto file = std::dynamic_pointer_cast<File>(read.file);
         if (!file) throw std::invalid_argument("foreign advisory file");
         state->check(*file, read.extent);
-        state->plan(file, read.extent);
+        state->plan(file, read.extent, nullptr, caller);
+      } catch (const RequestInterrupted& stop) {
+        submitted.interruption = stop.reason;
+        break;
       } catch (...) { /* Advisory admission and read failures have no recipient. */ }
     }
     state->changed.notify_all();
@@ -847,8 +862,12 @@ ReferencePending referencePending(cache::FileState& input) {
   auto& file = dynamic_cast<File&>(input);
   std::lock_guard lock(file.owner->mutex);
   size_t references = 0;
-  for (const auto& chunk : file.chunks) references += chunk.pending;
-  return {file.owner->liveSubmissions.load(std::memory_order_relaxed), references};
+  size_t sleepers = 0;
+  for (const auto& chunk : file.chunks) {
+    references += chunk.pending;
+    if (chunk.fetch) sleepers += chunk.fetch->outcome->parkedCountForTests();
+  }
+  return {file.owner->liveSubmissions.load(std::memory_order_relaxed), references, sleepers};
 }
 
 std::shared_ptr<CacheCore> makeReferenceCacheCore(uint64_t budget, uint64_t chunkBytes,

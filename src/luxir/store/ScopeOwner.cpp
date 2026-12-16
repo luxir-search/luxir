@@ -45,8 +45,8 @@ ScopeOwner& ScopeOwner::other(ReadRole role, const std::shared_ptr<PinAccount>& 
 std::optional<ReadView> ScopeOwner::tryPin(FileState& file, ReadExtent extent, PartKind kind) {
   return core->tryPin(*ledger, file, extent, kind);
 }
-void ScopeOwner::advise(std::span<const CacheRead> reads) noexcept {
-  (void)core->submit(*ledger, {}, reads, {});
+void ScopeOwner::advise(std::span<const CacheRead> reads, RequestControl* caller) noexcept {
+  (void)core->submit(*ledger, {}, reads, {}, caller);
 }
 const char* ScopeOwner::protection() {
   unsigned modes = headroom() ? 1 : 2;

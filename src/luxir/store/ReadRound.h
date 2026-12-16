@@ -22,7 +22,8 @@ public:
   size_t require(ReadRange range);
   void advise(ReadRange range);
   void submit() noexcept;
-  void wait() noexcept;
+  void wait();
+  void discard() noexcept;
   bool ok(size_t slot) const;
   ReadView view(size_t slot) const;
   std::exception_ptr error(size_t slot) const;

@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -29,7 +28,9 @@
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/PointsReader.h"
 #include "luxir/reader/SharedPartRound.h"
+#include "luxir/store/RequestControl.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/Once.h"
 #include "CatalogPredicates.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/util/NumericUtils.h"
@@ -1480,7 +1481,7 @@ public:
     // The first supplier binds all of their parts in one shared round.
     IndexReader* cachedView = nullptr;
     Context::ConsumerSegments cachedConsumers;
-    std::once_flag cachedPartsBound;
+    OnceFlag cachedPartsBound;
 
     // Crossing values cost about 2x a dense scan. Require at least
     // half the values to be structurally prunable before using zone maps.
@@ -1652,7 +1653,8 @@ public:
     // execution visits, so a pruned segment reads nothing.
     void bindCachedParts() {
       if (!cachedConsumers.settled()) return;
-      std::call_once(cachedPartsBound, [this] {
+      callOnce(cachedPartsBound, [this] {
+        if (auto* caller = currentReadFrame.caller) caller->check();
         auto* scope = currentReadScope();
         if (!scope) return;
         try {
@@ -1662,6 +1664,8 @@ public:
             if (const auto* info = segmentInfo(segment)) addSupplierParts(round, segment, *info);
           }
           if (round.finish()) skipCount(SkipStats::numericPartRounds);
+        } catch (const RequestInterrupted&) {
+          throw;
         } catch (...) {
           // Best effort: each supplier still reads its own parts on demand.
         }

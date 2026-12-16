@@ -20,10 +20,13 @@ class Round {
   std::vector<CacheRead> required;
   std::vector<CacheRead> advisory;
   Phase phase = Phase::BUILDING;
+  RequestControl* caller;  // Borrowed by the owner through planning and wait.
+  RequestControl::StopReason interrupted = RequestControl::StopReason::NONE;
+  void interrupt(RequestControl::StopReason reason) noexcept;
   void checkSettled() const;
 public:
   Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-        ReadRole role, std::shared_ptr<PinAccount> account);
+        ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller = nullptr);
   ~Round() noexcept;
   Round(const Round&) = delete;
   Round& operator=(const Round&) = delete;
@@ -32,8 +35,8 @@ public:
   size_t require(CacheRead read);
   void advise(CacheRead read);
   void submit() noexcept;
-  void finish(size_t slot) noexcept;
-  void wait() noexcept;
+  void finish(size_t slot);
+  void wait();
   void discard() noexcept;
   bool ok(size_t slot) const;
   ReadView view(size_t slot) const;

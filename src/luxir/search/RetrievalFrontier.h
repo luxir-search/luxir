@@ -38,6 +38,7 @@ public:
   size_t require(ReadRange range);
   bool pending() const { return round && !submitted; }
   void submit();
+  void discard() noexcept { if (round) round->discard(); }
   std::exception_ptr wait(bool retryPinLimit);
   ReadView view(size_t slot) const { return round->view(slot); }
   void adopt() { round->adopt(); }

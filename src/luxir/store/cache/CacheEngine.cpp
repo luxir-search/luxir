@@ -1579,7 +1579,9 @@ public:
     if (extent.fileSize() != file.pin.size) Engine::throwSizeMismatch();
     return tryPinHeadroom(engine->pinNodes(), file.pin, extent);
   }
-  void advise(std::span<const CacheRead> reads) noexcept override { engine->submit(nullptr, {}, reads, {}); }
+  void advise(std::span<const CacheRead> reads, RequestControl* caller) noexcept override {
+    engine->submit(nullptr, {}, reads, {}, caller);
+  }
 };
 // Enrollment, ticket construction and its unwind state are absent from the closed-gate path.
 [[gnu::noinline]] ScopeOwner* admitHeadroom(const std::shared_ptr<CacheCore>& core, Engine& engine,
@@ -1623,8 +1625,8 @@ std::optional<ReadView> RangeCache::tryPin(Ledger& ledger, FileState& file, Read
 }
 
 SubmitResult RangeCache::submit(Ledger& round, std::span<const CacheRead> required,
-    std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept {
-  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results);
+    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller) noexcept {
+  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results, caller);
 }
 
 void RangeCache::adopt(Ledger& parent, Ledger& round) noexcept {
@@ -1642,6 +1644,13 @@ size_t RangeCache::ledgerNodes(const Ledger& ledger) const {
 }
 size_t RangeCache::ledgerRecords(const Ledger& ledger) const {
   return Engine::ledgerRecords(static_cast<const LedgerImpl&>(ledger));
+}
+size_t RangeCache::parkedWaitersForTests(FileState& input) const {
+  auto& file = static_cast<FileImpl&>(input);
+  std::lock_guard lock(file.loadMu);
+  size_t count = 0;
+  for (auto& [first, fetch] : file.active) count += fetch->outcome->parkedCountForTests();
+  return count;
 }
 
 } // namespace luxir::cache

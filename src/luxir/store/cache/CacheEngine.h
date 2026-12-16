@@ -479,12 +479,12 @@ class Engine {
   struct Plan;
   template <class Lock> bool reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept;
   void planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-               Demand* demand, const std::shared_ptr<FileState>& handle);
+               Demand* demand, const std::shared_ptr<FileState>& handle, RequestControl* caller);
   void pump(FileImpl& file) noexcept;
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
   void failFetch(FileImpl& file, Fetch* fetch, bool inFlight, const std::exception_ptr& error) noexcept;
   void deleteFetch(Fetch* fetch) noexcept;
-  void settle(LedgerImpl& ledger, Demand& demand, CacheResult& result) noexcept;
+  bool settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller) noexcept;
   void waitFreeing(const uint64_t* states, uint32_t chunk) noexcept;
   void wakeFreeing() noexcept;
 
@@ -526,7 +526,7 @@ public:
   }
   [[noreturn]] static void throwSizeMismatch();
   SubmitResult submit(LedgerImpl* ledger, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
-                      std::span<CacheResult> results) noexcept;
+                      std::span<CacheResult> results, RequestControl* caller = nullptr) noexcept;
   void adopt(LedgerImpl& parent, LedgerImpl& round) noexcept;
   void release(LedgerImpl& ledger) noexcept;
   void forgetLedger(LedgerImpl& ledger) noexcept;  // From its destructor: gives back what it reserved.

@@ -12,17 +12,20 @@
 #include "test/StrictStorage.h"
 #include "test/TestReadScope.h"
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/query/ReadDeclarer.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/reader/PosEnum.h"
 #include "luxir/store/FileIOException.h"
+#include "luxir/store/FetchOutcome.h"
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/cache/CacheDirectory.h"
 
 #include <future>
+#include <semaphore>
 #include <set>
 
 namespace luxir::test {
@@ -40,7 +43,7 @@ public:
   struct Source : ReadSource {
     CountingReadSource count;
     GatedReadSource gate;
-    const std::atomic<bool>& gated;
+    std::shared_ptr<const std::atomic<bool>> gated;  // A fill can outlive the directory.
     bool partial;
     bool split;
     bool failOnce = false;
@@ -48,9 +51,10 @@ public:
     std::atomic<uint64_t> rejected = 0;
     std::atomic<bool> rejectSingle = false;
 
-    Source(std::shared_ptr<ReadSource> source, const std::atomic<bool>& gated, bool partial, bool split)
+    Source(std::shared_ptr<ReadSource> source, std::shared_ptr<const std::atomic<bool>> gated, bool partial,
+           bool split)
         : count(std::move(source)), gate(std::shared_ptr<ReadSource>(std::shared_ptr<ReadSource>(), &count)),
-          gated(gated), partial(partial), split(split) {
+          gated(std::move(gated)), partial(partial), split(split) {
       if (partial) gate.setEnqueueLimit(1);
     }
     uint64_t size() const override { return count.size(); }
@@ -69,7 +73,7 @@ public:
         }
         return;
       }
-      if (gated) {
+      if (*gated) {
         // The production engine issues one op per call. Reject one enqueue
         // there and use the bounded batch gate for the reference engine.
         if (ops.size() == 1 && rejectSingle.exchange(false)) {
@@ -90,7 +94,7 @@ public:
     }
   };
 
-  std::atomic<bool> gated = false;
+  std::shared_ptr<std::atomic<bool>> gated = std::make_shared<std::atomic<bool>>(false);
   bool partial;
   bool split;
   std::map<std::string, std::shared_ptr<Source>, std::less<>> sources;
@@ -1390,7 +1394,14 @@ TEST_P(TermReadResolverTest, EngineResidentFilterOmitsReadsAndFreezesSharedKey) 
   }
 }
 
-TEST_P(TermReadResolverTest, EngineCancellationDrainsIssuedReads) {
+static auto onOutcomeRegistration(std::atomic<bool>& registered) {
+  using Outcome = cache::FetchOutcome;
+  return Outcome::WaitProbe{&registered, [](void* context, Outcome::WaitPoint point) noexcept {
+    if (point == Outcome::WaitPoint::REGISTERED) static_cast<std::atomic<bool>*>(context)->store(true);
+  }};
+}
+
+TEST_P(TermReadResolverTest, EngineCancellationLeavesIssuedReads) {
   Corpus corpus(2);
   LuxirNode node;
   auto sources = std::make_shared<TrackedSources>(corpus.ram);
@@ -1403,8 +1414,12 @@ TEST_P(TermReadResolverTest, EngineCancellationDrainsIssuedReads) {
   std::stop_source stopSource;
   req->control.setStopToken(stopSource.get_token());
   counts->discardUnpinned();
-  sources->gated = true;
+  *sources->gated = true;
+  std::atomic<bool> registered = false;
   auto future = std::async(std::launch::async, [&] {
+    auto probe = onOutcomeRegistration(registered);
+    cache::FetchOutcome::waitProbeForTests = &probe;
+    auto unprobe = scope_guard([] { cache::FetchOutcome::waitProbeForTests = nullptr; });
     Trace trace(*req->reader, *sources);
     req->execute(-2);
     EXPECT_EQ(1u, trace.waves.size());
@@ -1420,20 +1435,184 @@ TEST_P(TermReadResolverTest, EngineCancellationDrainsIssuedReads) {
     if (future.valid()) future.wait();
   });
   ASSERT_TRUE(waitForCache([&] {
-    return std::ranges::count_if(sources->sources, [](const auto& entry) {
+    return registered.load() && std::ranges::count_if(sources->sources, [](const auto& entry) {
       return !entry.second->gate.pending().empty();
     }) >= 2;
   }));
   stopSource.request_stop();
-  EXPECT_EQ(std::future_status::timeout, future.wait_for(std::chrono::milliseconds(10)));
-  ASSERT_TRUE(waitForCache([&] {
-    release();
-    return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-  }));
+  ASSERT_EQ(std::future_status::ready, future.wait_for(std::chrono::seconds(5)))
+      << "search needed source progress to leave";
+  EXPECT_GE(std::ranges::count_if(sources->sources, [](const auto& entry) {
+    return !entry.second->gate.pending().empty();
+  }), 2);
   future.get();
   EXPECT_FALSE(req->ok());
   EXPECT_EQ(1u, req->responses.size());
-  EXPECT_EQ("request cancelled", req->errorMsg());
+  EXPECT_EQ("request_cancelled", req->errorCode());
+  EXPECT_EQ(ErrorKind::UNAVAILABLE, req->errorKind());
+}
+
+static void buildNumericPartRound(CollectionHelper& helper) {
+  SchemaBuilder schema;
+  auto& numeric = schema.field("number_i");
+  numeric.type = api::FieldDef::FieldClass::INT;
+  numeric.index = api::FieldDef::IndexMode::RANGE;
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(10);
+  for (int seg : {0, 1}) {
+    std::vector<Doc> rows;
+    for (int i = 0; i < 3000; ++i) {
+      rows.push_back(flatdoc("id", std::format("s{}d{}", seg, i), "number_i", (int64_t)((i * 7919 + seg) % 6000)));
+    }
+    ASSERT_TRUE(helper.indexAll(rows).success);
+    helper.commit();
+  }
+}
+
+TEST_P(TermReadResolverTest, EngineLeavesSharedNumericPartRound) {
+  CollectionHelper helper("cancel_numeric_part_round");
+  ASSERT_NO_FATAL_FAILURE(buildNumericPartRound(helper));
+  auto writer = helper.getIndexWriter();
+  auto directory = std::shared_ptr<Directory>(writer, &writer->dir);
+  auto sources = std::make_shared<TrackedSources>(directory);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  std::optional<LocalReqHandle> owner(localReq(helper.getSearchEngine()));
+  auto& req = *owner;
+  req->reader = std::make_shared<IndexReader>(dir);
+  auto& top = req->topDocs();
+  auto& mr = top.mr();
+  top.limit(5).countLimit().fields({"_score_"});
+  top.rawQuery() = qb::range(mr, "number_i", qb::valI64(mr, 1000), nullptr, nullptr, qb::valI64(mr, 2500));
+  counts->discardUnpinned();
+  auto rounds = counts->readCounts().rounds;
+  std::atomic<bool> numericRound = false;
+  counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+    if (std::ranges::any_of(reads, [](const auto& read) {
+          return read.kind == PartKind::COLUMN || read.kind == PartKind::POINTS;
+        })) numericRound = true;
+  });
+  auto unobserve = scope_guard([&] { counts->observeRounds({}); });
+  *sources->gated = true;
+  std::stop_source stop;
+  req->control.bindCancellation(stop.get_token());
+  std::atomic<bool> registered = false;
+  auto work = std::async(std::launch::async, [&] {
+    auto probe = onOutcomeRegistration(registered);
+    cache::FetchOutcome::waitProbeForTests = &probe;
+    auto unprobe = scope_guard([] { cache::FetchOutcome::waitProbeForTests = nullptr; });
+    req->execute(-2);
+  });
+  auto drain = scope_guard([&] {
+    for (auto& [name, file] : sources->sources) {
+      file->gate.setEnqueueLimit(0);
+      for (auto ticket : file->gate.pending()) file->gate.complete(ticket);
+    }
+    if (work.valid()) work.wait();
+  });
+  ASSERT_TRUE(waitForCache([&] {
+    return registered.load() && std::ranges::any_of(sources->sources, [](const auto& entry) {
+      return !entry.second->gate.pending().empty();
+    });
+  }));
+  stop.request_stop();
+  ASSERT_EQ(std::future_status::ready, work.wait_for(std::chrono::seconds(5)))
+      << "the shared part round needed source progress to leave";
+  work.get();
+  EXPECT_EQ("request_cancelled", req->errorCode());
+  EXPECT_EQ(1u, counts->readCounts().rounds - rounds);
+  EXPECT_TRUE(numericRound.load());
+  EXPECT_TRUE(req->responses.front()->proto.ops.empty());
+  owner.reset();
+  EXPECT_TRUE(std::ranges::any_of(sources->sources, [](const auto& entry) {
+    return !entry.second->gate.pending().empty();
+  }));
+}
+
+TEST_P(TermReadResolverTest, SharedNumericSuppliersUnwindOneInitializer) {
+  using namespace std::chrono_literals;
+  CollectionHelper helper("cancel_two_numeric_suppliers");
+  ASSERT_NO_FATAL_FAILURE(buildNumericPartRound(helper));
+  auto writer = helper.getIndexWriter();
+  auto sources = std::make_shared<TrackedSources>(std::shared_ptr<Directory>(writer, &writer->dir));
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = std::make_shared<IndexReader>(dir);
+  auto& reader = *req->reader;
+  ASSERT_GE(reader.segments().size(), 2u);
+  std::stop_source stop;
+  req->control.bindCancellation(stop.get_token());
+  MemPool pool;
+  Query::Context context(pool, reader);
+  NumericPredicateQuery query("number_i", 1000, 2500);
+  Query::Weight* weight;
+  {
+    auto planning = req->makeReadScope();
+    ReadFrameBinding binding({&planning, &req->control});
+    query.validateLogical(context.planningContext());
+    weight = context.createRootWeight(query, Query::NEED_SCORES);
+  }
+  counts->discardUnpinned();
+  auto rounds = counts->readCounts().rounds;
+  *sources->gated = true;
+  auto supplier = [&](int segment) {
+    MemPool scratch;
+    ReadFrameBinding binding({&req->readScope, &req->control});
+    EXPECT_THROW(weight->scorerSupplier(scratch, reader.segments()[segment]), RequestInterrupted);
+  };
+
+  std::binary_semaphore parked(0), secondEntered(0);
+  std::counting_semaphore<> resume(0);
+  std::future<void> first, second;
+  auto drain = scope_guard([&] {
+    stop.request_stop();
+    resume.release();
+    for (auto& [name, file] : sources->sources) {
+      file->gate.setEnqueueLimit(0);
+      for (auto ticket : file->gate.pending()) file->gate.complete(ticket);
+    }
+    if (first.valid()) first.wait();
+    if (second.valid()) second.wait();
+  });
+  first = std::async(std::launch::async, [&] {
+    using Outcome = cache::FetchOutcome;
+    struct Registration {
+      std::binary_semaphore& parked;
+      std::counting_semaphore<>& resume;
+    } registration{parked, resume};
+    Outcome::WaitProbe probe = {&registration, [](void* context, Outcome::WaitPoint point) noexcept {
+      if (point != Outcome::WaitPoint::REGISTERED) return;
+      auto& gate = *static_cast<Registration*>(context);
+      gate.parked.release();
+      gate.resume.acquire();
+    }};
+    Outcome::waitProbeForTests = &probe;
+    auto unprobe = scope_guard([] { Outcome::waitProbeForTests = nullptr; });
+    supplier(0);
+  });
+  ASSERT_TRUE(parked.try_acquire_for(5s));
+  ASSERT_TRUE(waitForCache([&] {
+    return std::ranges::any_of(sources->sources, [](const auto& entry) { return !entry.second->gate.pending().empty(); });
+  }));
+  second = std::async(std::launch::async, [&] {
+#ifndef NDEBUG
+    OnceFlag::contendedForTests = &secondEntered;
+    auto unprobe = scope_guard([] { OnceFlag::contendedForTests = nullptr; });
+#else
+    secondEntered.release();
+#endif
+    supplier(1);
+  });
+  ASSERT_TRUE(secondEntered.try_acquire_for(5s));
+  stop.request_stop();
+  resume.release();
+  ASSERT_EQ(std::future_status::ready, first.wait_for(5s));
+  ASSERT_EQ(std::future_status::ready, second.wait_for(5s));
+  first.get();
+  second.get();
+  EXPECT_EQ(1u, counts->readCounts().rounds - rounds);
 }
 
 TEST_P(TermReadResolverTest, EngineSpeculativeFailureRetriesOnlyIfRequired) {
@@ -1969,7 +2148,7 @@ TEST_P(TermReadResolverTest, IndependentFilesAreIssuedBeforeCompletionAndCancell
     StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
     IndexReader reader(dir, corpus.snapshot);
     counts->discardUnpinned();
-    sources->gated = true;
+    *sources->gated = true;
     std::atomic<bool> stopped = false;
     auto checkpoint = TermReadResolver::Checkpoint{&stopped, [](void* context) {
       if (static_cast<std::atomic<bool>*>(context)->load()) throw RequestError("checkpoint expired");
@@ -1994,7 +2173,7 @@ TEST_P(TermReadResolverTest, IndependentFilesAreIssuedBeforeCompletionAndCancell
       EXPECT_EQ(TERM_STATS | TERM_DOCS, term.available(1));
       EXPECT_EQ(0, term.available(0));
       auto earlier = trace.waves.size();
-      sources->gated = false;
+      *sources->gated = false;
       if (expire) {
         auto before = counts->sourceReads();
         EXPECT_THROW(declared.cache->getCachedTerminfo(field, key, TERM_STATS | TERM_DOCS), StorageReadExpiredError);
@@ -2063,7 +2242,7 @@ TEST_P(TermReadResolverTest, PartialEnqueueSettlesWithoutAnExtraWave) {
   if (GetParam()) {
     for (const auto& [name, file] : sources->sources) file->rejectSingle = true;
   }
-  sources->gated = true;
+  *sources->gated = true;
   auto future = std::async(std::launch::async, [&] {
     TestReadScope scope;
     Trace trace(reader, *sources);

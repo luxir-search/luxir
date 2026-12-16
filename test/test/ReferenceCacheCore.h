@@ -25,6 +25,7 @@ size_t discardReferenceUnpinned(cache::CacheCore& core);
 struct ReferencePending {
   size_t submissions;
   size_t references;
+  size_t sleepers;
 };
 ReferencePending referencePending(cache::FileState& file);
 

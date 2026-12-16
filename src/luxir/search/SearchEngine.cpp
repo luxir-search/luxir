@@ -80,7 +80,25 @@ void SearchEngine::submitBody(SearchRequest& req) {
     // Once execution is under way it is the engine's.  Throw sites that know
     // better say so with an ApiError, which classifies itself in either phase.
     ErrorKind fallback = ErrorKind::INVALID_REQUEST;
+    auto report = [&](const std::exception_ptr& escape = {}, const std::exception* caught = nullptr) {
+      if (auto info = req.setFailure(fallback, escape, caught)) {
+        if (info->kind == ErrorKind::INTERNAL) {
+          LOG_ERROR("Search request failed: {}", info->message);
+        } else {
+          LOG_WARN("Search request rejected ({}): {}", info->code, info->message);
+        }
+      }
+    };
+    auto drain = [&] {
+      // The handler has recorded the escape before joining any sibling on a fill.
+      if (!req.tg) return;
+      req.tg->cancel();
+      try { req.tg->join(); }
+      catch (const RequestInterrupted& stop) { req.control.taskFailed(stop); }
+      catch (...) { req.control.taskFailed(std::current_exception()); }
+    };
     try {
+      req.control.check();
       auto* root = prepare(req);
       root->init();
       std::unique_ptr<RootOp::Calc> calc(root->createCalculator(nullptr, -1));
@@ -111,20 +129,21 @@ void SearchEngine::submitBody(SearchRequest& req) {
           fanoutParallelSearches.fetch_add(1, std::memory_order_relaxed);
         }
       }
-    } catch (std::exception& e) {
-      // Cancel and drain in-flight tasks before tearing down their response.
-      // Swallow any parked task exception so the original error is preserved.
-      if (req.tg) {
-        req.tg->cancel();
-        try { req.tg->join(); } catch (...) {}
-      }
-      ErrorInfo info = classifyException(e, fallback);
-      if (info.kind == ErrorKind::INTERNAL) {
-        LOG_ERROR("Search request failed: {}", info.message);
-      } else {
-        LOG_WARN("Search request rejected ({}): {}", info.code, info.message);
-      }
-      req.setError(info);
+      if (req.control.observe() != RequestControl::StopReason::NONE) [[unlikely]] report();
+    } catch (const RequestInterrupted& stop) {
+      req.control.taskFailed(stop);
+      drain();
+      report();
+    } catch (const std::exception& caught) {
+      auto error = std::current_exception();
+      req.control.taskFailed(error);
+      drain();
+      report(error, &caught);
+    } catch (...) {
+      auto error = std::current_exception();
+      req.control.taskFailed(error);
+      drain();
+      report(error);
     }
 
     if (req.logicalRoot != nullptr) {

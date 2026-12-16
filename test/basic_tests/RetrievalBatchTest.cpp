@@ -3100,18 +3100,18 @@ TEST_P(RetrievalBatchTest, DirectArrayCancellationAndPublication) {
         }));
         break;
       case Mode::PLANNING:
-        EXPECT_THROW(project(), RequestError);
+        EXPECT_THROW(project(), RequestInterrupted);
         EXPECT_TRUE(copies.empty());
         EXPECT_TRUE(std::ranges::all_of(output, [](const auto& row) { return row.v.empty(); }));
         break;
       case Mode::MID_ROW:
-        EXPECT_THROW(project(), RequestError);
+        EXPECT_THROW(project(), RequestInterrupted);
         EXPECT_GT(copies.size(), 128u);
         EXPECT_LE(copies.size(), 256u);
         EXPECT_TRUE(std::ranges::all_of(output, [](const auto& row) { return row.v.empty(); }));
         break;
       case Mode::FANOUT:
-        EXPECT_THROW(project(), RequestError);
+        EXPECT_THROW(project(), RequestInterrupted);
         EXPECT_EQ(terms.size(), copies.size());
         EXPECT_TRUE(std::ranges::all_of(std::span(output).first(128), [&](const auto& row) {
           return row.v.data() == output.front().v.data() && std::ranges::equal(terms, row.v);
@@ -3257,7 +3257,7 @@ TEST_P(RetrievalBatchTest, DirectArrayLateTermHoleKeepsBoundedProgress) {
                                req->mr, NativeValueOutput(), batch);
     EXPECT_TRUE(output[0].v.empty());
     if (cancel) {
-      EXPECT_THROW(batch.resolve(), RequestError);
+      EXPECT_THROW(batch.resolve(), RequestInterrupted);
       EXPECT_EQ(1u, submits);
       EXPECT_TRUE(output[0].v.empty());
       EXPECT_TRUE(output[1].v.empty());
@@ -3642,7 +3642,7 @@ TEST_P(RetrievalBatchTest, DirectArrayWarmDictionaryUnderDataPressure) {
     loadCachedStrColForSegment(*req, *index, &record, type, order, docsToRead, {}, output, nullptr,
                                req->mr, NativeValueOutput(), batch);
     if (cancel) {
-      EXPECT_THROW(batch.resolve(), RequestError);
+      EXPECT_THROW(batch.resolve(), RequestInterrupted);
       EXPECT_TRUE(output[0].v.empty());
       EXPECT_EQ(2u, iterations);
     } else {
@@ -4799,7 +4799,7 @@ TEST_P(RetrievalBatchTest, CancelDuringDictionaryGroupingOrFanout) {
     auto clear = scope_guard([&] { if (grouping) Signal::unlisten("retrievalDictionaryGrouping"); });
     for (auto& slot : slots) batch.defer(dictionary, 0, {&slot, &req->mr, copy});
     batch.finish(dictionary);
-    EXPECT_THROW(batch.resolve(), RequestError);
+    EXPECT_THROW(batch.resolve(), RequestInterrupted);
     EXPECT_TRUE(stopSource.stop_requested());
     EXPECT_EQ(readsAtStop, counts->sourceReads());
     auto written = std::ranges::count(slots, std::string_view("term"));
@@ -4875,7 +4875,7 @@ TEST_P(RetrievalBatchTest, CancelDuringResidualReplayAcrossZeroWidthBlocks) {
     return api::build::arenaStr(memory, term);
   };
   batch.deferOrdinalRows(postings, changed, std::move(ranks), {output, {}, nullptr, &req->mr, copy, {}});
-  EXPECT_THROW(batch.resolve(), RequestError);
+  EXPECT_THROW(batch.resolve(), RequestInterrupted);
   EXPECT_TRUE(stopSource.stop_requested());
   EXPECT_EQ(rounds + 2, counts->readCounts().rounds);
   EXPECT_EQ("a", output[0]);
@@ -6378,7 +6378,7 @@ TEST_P(RetrievalBatchTest, DenseNumericPointWaves) {
       batch.resolve();
     };
     if (cancel) {
-      EXPECT_THROW(read(), RequestError);
+      EXPECT_THROW(read(), RequestInterrupted);
       EXPECT_EQ(1, waves);
       EXPECT_EQ(0u, req->readPinnedBytes());
       return;
@@ -6530,7 +6530,7 @@ TEST_P(RetrievalBatchTest, DenseNumericLocalHandoffAndRelease) {
         });
       };
       if (scenario == Case::CANCEL) {
-        EXPECT_THROW(load(), RequestError);
+        EXPECT_THROW(load(), RequestInterrupted);
       } else if (scenario == Case::THROW) {
         EXPECT_THROW(load(), std::logic_error);
       } else {
@@ -7644,12 +7644,12 @@ TEST_P(RetrievalBatchTest, NumericArrayTilesAndPinLimits) {
     };
     if (scenario == Scenario::CANCEL || scenario == Scenario::WARM_CANCEL) {
       if (scenario == Scenario::WARM_CANCEL) {
-        EXPECT_THROW(load(), RequestError);
+        EXPECT_THROW(load(), RequestInterrupted);
         EXPECT_GT(writes, 0u);
         EXPECT_LE(writes, NumColumnFormat::BULK_SIZE);
         if (headroom) { EXPECT_EQ(1u, allocations); }
       } else {
-        EXPECT_THROW({ load(); batch.resolve(); }, RequestError);
+        EXPECT_THROW({ load(); batch.resolve(); }, RequestInterrupted);
       }
       if (!headroom) {
         for (const auto& result : actual) EXPECT_TRUE(result.empty());
@@ -7980,7 +7980,7 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
       EXPECT_EQ(0u, req->readPinnedBytes());
     }
     if (scenario == Case::CANCEL) {
-      EXPECT_THROW(batch.resolve(), RequestError);
+      EXPECT_THROW(batch.resolve(), RequestInterrupted);
       EXPECT_EQ(0u, numberDemand);
     } else if (scenario == Case::REFUSED) {
       try {
@@ -8144,8 +8144,8 @@ TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
       try {
         load(batch);
         ADD_FAILURE() << "expected synchronous cancellation";
-      } catch (const RequestError& error) {
-        EXPECT_STREQ("request cancelled", error.what());
+      } catch (const RequestInterrupted& error) {
+        EXPECT_EQ(RequestControl::StopReason::EXTERNAL_STOP, error.reason);
       }
     } else if (scenario == Warm::THROW) {
       EXPECT_THROW(load(batch), std::logic_error);

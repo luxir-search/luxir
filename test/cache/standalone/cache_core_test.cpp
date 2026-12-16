@@ -25,6 +25,8 @@
 #include <thread>
 #include <vector>
 #include "TestSupport.h"
+#include "luxir/store/CacheRound.h"
+#include "luxir/store/FetchOutcome.h"
 #include "luxir/store/PreadReadSource.h"
 #include "luxir/store/cache/CoverSet.h"
 #include "luxir/store/cache/PinPath.h"
@@ -3841,6 +3843,248 @@ TEST(dependency_growth_reserves_before_claim_and_can_spend_the_reclaim_pass) {
     }
     fx.cache->release(*ledger);
   }
+}
+
+template<class IsReady>
+bool waitUntil(IsReady ready) {
+  using namespace std::chrono_literals;
+  auto until = std::chrono::steady_clock::now() + 5s;
+  while (!ready() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(100us);
+  return ready();
+}
+
+struct OutcomeWaitGate {
+  FetchOutcome::WaitPoint point;
+  std::binary_semaphore entered = std::binary_semaphore(0);
+  std::binary_semaphore resume = std::binary_semaphore(0);
+  std::binary_semaphore acquiring = std::binary_semaphore(0);
+  std::binary_semaphore acquire = std::binary_semaphore(0);
+};
+
+TEST(stopped_outcome_wait_skips_registration) {
+  for (bool ready : {false, true}) {
+    FetchOutcome outcome;
+    if (ready) outcome.publish();
+    std::stop_source stop;
+    RequestControl control;
+    control.bindCancellation(stop.get_token());
+    stop.request_stop();
+    try { outcome.wait(&control); CHECK(false); }
+    catch (const RequestInterrupted& e) { CHECK(e.reason == RequestControl::StopReason::EXTERNAL_STOP); }
+    CHECK_EQ(0u, outcome.parkedCountForTests());
+  }
+}
+
+TEST(controlled_outcome_wait_races_exchange_and_post) {
+  using namespace std::chrono_literals;
+  using Reason = RequestControl::StopReason;
+  using Point = FetchOutcome::WaitPoint;
+  auto error = std::make_exception_ptr(std::runtime_error("late read failure"));
+  for (auto point : {Point::BEFORE_REGISTER, Point::REGISTERED, Point::ACQUIRED}) {
+    for (bool stopWins : {false, true}) {
+      FetchOutcome outcome;
+      RequestControl control;
+      std::stop_source stop;
+      control.bindCancellation(stop.get_token());
+      OutcomeWaitGate gate{point};
+      std::binary_semaphore left(0);
+      std::jthread other([&] { CHECK(outcome.wait() == error); });
+      CHECK(waitUntil([&] { return outcome.parkedCountForTests() == 1; }));
+      std::jthread waiter([&] {
+        FetchOutcome::WaitProbe probe = {&gate, [](void* context, Point seen) noexcept {
+          auto& gate = *static_cast<OutcomeWaitGate*>(context);
+          if (seen == Point::BEFORE_ACQUIRE && gate.point == Point::ACQUIRED) {
+            gate.acquiring.release();
+            gate.acquire.acquire();
+          }
+          if (seen == gate.point) {
+            gate.entered.release();
+            gate.resume.acquire();
+          }
+        }};
+        FetchOutcome::waitProbeForTests = &probe;
+        try {
+          CHECK(outcome.wait(&control) == error);
+          CHECK(!stopWins);
+        } catch (const RequestInterrupted& e) {
+          CHECK(stopWins && e.reason == Reason::EXTERNAL_STOP);
+        }
+        FetchOutcome::waitProbeForTests = nullptr;
+        left.release();
+      });
+      auto leave = [&] {
+        if (stopWins) stop.request_stop();
+        gate.resume.release();
+        CHECK(left.try_acquire_for(5s));
+        if (!stopWins) stop.request_stop();
+      };
+      if (point == Point::ACQUIRED) {
+        CHECK(gate.acquiring.try_acquire_for(5s));
+        CHECK_EQ(2u, outcome.parkedCountForTests());
+        outcome.publish(error);
+        gate.acquire.release();
+        CHECK(gate.entered.try_acquire_for(5s));
+        leave();
+      } else {
+        CHECK(gate.entered.try_acquire_for(5s));
+        CHECK_EQ(point == Point::REGISTERED ? 2u : 1u, outcome.parkedCountForTests());
+        outcome.publish(error, leave);
+      }
+      CHECK(outcome.wait() == error);
+    }
+  }
+}
+
+TEST(parked_owner_leaves_during_lane_publication) {
+  using namespace std::chrono_literals;
+  for (auto point : {HookPoint::FILL_PUBLISHING, HookPoint::FILL_PUBLISHED}) {
+    Fixture fx;
+    auto source = std::make_shared<GateSource>("publication while stopping", kChunk);
+    source->gated = true;
+    auto file = fx.open(source);
+    std::stop_source stop;
+    std::binary_semaphore left(0);
+    fx.onHook = [&](HookPoint observed) {
+      if (observed == point) {
+        stop.request_stop();
+        CHECK(left.try_acquire_for(5s));  // The producer still holds loadMu.
+      }
+    };
+    std::jthread waiter([&] {
+      auto ledger = fx.ledger();
+      RequestControl control;
+      control.bindCancellation(stop.get_token());
+      {
+        auto core = std::shared_ptr<CacheCore>(std::shared_ptr<CacheCore>(), fx.cache.get());
+        luxir::cache::Round round(core, ledger, ReadRole::REQUEST, {}, &control);
+        round.require(fx.want(file, *source, 0, 1));
+        round.submit();
+        try {
+          round.wait();
+          CHECK(false);
+        } catch (const RequestInterrupted& e) {
+          CHECK(e.reason == RequestControl::StopReason::EXTERNAL_STOP);
+        }
+        CHECK_EQ(fx.cache->ledgerRecords(*ledger), 0u);
+      }
+      fx.cache->release(*ledger);
+      left.release();
+    });
+    bool registered = waitUntil([&] { return fx.cache->parkedWaitersForTests(*file) == 1 && source->held() == 1; });
+    CHECK(registered);
+    if (!registered) stop.request_stop();
+    CHECK_EQ(1u, source->release());
+    waiter.join();
+    fx.onHook = nullptr;
+    auto later = fx.ledger();
+    CHECK(viewOk(fx.pin(*later, file, *source, 0, 1), 0, 1));
+    CHECK_EQ(1u, source->ops());
+    fx.cache->release(*later);
+  }
+}
+
+TEST(admission_reclaim_observes_stop_before_claiming_again) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("stop during reclaim", 2 * kChunk);
+  source->form = {0, kChunk, 1, 0};
+  auto file = fx.open(source);
+  fx.warm(file, *source, kChunk, 1);
+  fx.alloc->limit = fx.alloc->used.load();
+  auto ledger = fx.ledger();
+  std::stop_source stop;
+  RequestControl control;
+  control.bindCancellation(stop.get_token());
+  fx.onHook = [&](HookPoint point) {
+    if (point == HookPoint::ADMISSION_RECLAIMED) stop.request_stop();
+  };
+  auto core = std::shared_ptr<CacheCore>(std::shared_ptr<CacheCore>(), fx.cache.get());
+  {
+    luxir::cache::Round round(core, ledger, ReadRole::REQUEST, {}, &control);
+    round.require(fx.want(file, *source, 0, 1));
+    round.submit();
+    try { round.wait(); CHECK(false); }
+    catch (const RequestInterrupted& e) { CHECK(e.reason == RequestControl::StopReason::EXTERNAL_STOP); }
+  }
+  CHECK_EQ(1u, source->ops());
+  CHECK_EQ(0u, fx.cache->stats().loadingBytes);
+  CHECK_EQ(0u, fx.cache->ledgerRecords(*ledger));
+  fx.cache->release(*ledger);
+}
+
+TEST(stopped_owner_leaves_charge_to_the_failed_discard) {
+  using namespace std::chrono_literals;
+  CacheOptions options = smallOptions();
+  options.testFailDiscard = [] { return true; };
+  Fixture fx(options);
+  auto source = std::make_shared<GateSource>("failed discard after departure", kChunk);
+  source->gated = true;
+  auto file = fx.open(source);
+  auto idle = fx.alloc->used.load();
+  std::stop_source stop;
+  std::binary_semaphore left(0);
+  std::jthread waiter([&] {
+    auto ledger = fx.ledger();
+    RequestControl control;
+    control.bindCancellation(stop.get_token());
+    auto core = std::shared_ptr<CacheCore>(std::shared_ptr<CacheCore>(), fx.cache.get());
+    {
+      luxir::cache::Round round(core, ledger, ReadRole::REQUEST, {}, &control);
+      round.require(fx.want(file, *source, 0, 1));
+      round.submit();
+      try { round.wait(); CHECK(false); }
+      catch (const RequestInterrupted& e) { CHECK(e.reason == RequestControl::StopReason::EXTERNAL_STOP); }
+    }
+    fx.cache->release(*ledger);
+    left.release();
+  });
+  CHECK(waitUntil([&] { return fx.cache->parkedWaitersForTests(*file) == 1; }));
+  CHECK(waitUntil([&] { return source->held() == 1; }));
+  stop.request_stop();
+  CHECK(left.try_acquire_for(5s));
+  source->fault = [&](auto&, uint64_t) { return readSourceError(source->identity(), EIO); };
+  CHECK_EQ(1u, source->release());
+  waiter.join();
+  CHECK_EQ(idle + kChunk, fx.alloc->used.load());
+  CHECK_EQ(1u, fx.cache->stats().staleChunks);
+  CHECK_EQ(0u, fx.cache->stats().loadingBytes);
+  source->fault = nullptr;
+  source->gated = false;
+  auto later = fx.ledger();
+  CHECK(viewOk(fx.pin(*later, file, *source, 0, 1), 0, 1));
+  CHECK_EQ(idle + kChunk, fx.alloc->used.load());
+  fx.cache->release(*later);
+}
+
+TEST(resident_borrow_reuses_the_last_slot_on_the_room_list) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("borrow last record", 81 * kChunk);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, 80 * kChunk - 16);
+  auto ledger = fx.ledger();
+  for (uint64_t at = 0; at < 79 * kChunk; at += kChunk) CHECK(fx.tryPin(*ledger, file, *source, at, 1));
+  auto& pin = *pinLedger(*ledger);
+  auto* node = pin.room;
+  CHECK(node && !pin.full);
+  CHECK_EQ(79u, fx.cache->ledgerRecords(*ledger));
+  ResidentBorrow first, second;
+  auto tryBorrow = [&](ResidentBorrow& borrow, uint64_t chunk) {
+    return borrow.tryBind(pin, *pinFile(*file), ReadExtent(source->size(), chunk * kChunk, 1), true);
+  };
+  auto miss = tryBorrow(first, 80);
+  CHECK(!miss && miss.error() == ResidentBorrow::Decline::MISS);
+  CHECK(pin.room == node && !pin.full);
+  CHECK(tryBorrow(first, 79));
+  CHECK(!pin.room && pin.full == node);
+  auto full = tryBorrow(second, 79);
+  CHECK(!full && full.error() == ResidentBorrow::Decline::MISS);
+  first.reset();
+  CHECK(pin.room == node && !pin.full);
+  CHECK(tryBorrow(second, 79));
+  CHECK(!pin.room && pin.full == node);
+  second.reset();
+  CHECK_EQ(79u, fx.cache->ledgerRecords(*ledger));
+  CHECK(pin.room == node && !pin.full);
+  fx.cache->release(*ledger);
 }
 
 TEST(attachment_relooks_up_a_fetch_after_unlocked_reclaim) {

@@ -18,7 +18,7 @@ void SharedPartRound::add(SegmentCore& core, field_parts::Slice slice, PartKind 
   }
 }
 
-size_t SharedPartRound::finish() noexcept {
+size_t SharedPartRound::finish() {
   if (!required) return 0;
   round->submit();
   round->wait();

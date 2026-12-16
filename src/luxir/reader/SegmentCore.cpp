@@ -44,6 +44,8 @@ field_parts::Slice headerOf(uint32_t fileNumber) {
   };
   try {
     std::rethrow_exception(error);
+  } catch (const RequestInterrupted&) {
+    throw;
   } catch (const std::bad_alloc&) {
     throw;
   } catch (const ApiError& e) {
@@ -368,6 +370,7 @@ void SegmentCore::openPending(Directory& dir, std::span<PendingOpen> opens, bool
       pending.firstSlot = round.slots;
       bool opened = false;
       try { opened = pending.core->beginOpen(dir, pending, missingFileOK, expectSynced, round); }
+      catch (const RequestInterrupted&) { throw; }
       catch (...) { thrown = std::current_exception(); }
       pending.endSlot = round.slots;
       if (opened) continue;

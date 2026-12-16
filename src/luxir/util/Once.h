@@ -4,6 +4,9 @@
 #pragma once
 #include <atomic>
 #include <mutex>
+#ifndef NDEBUG
+#include <semaphore>
+#endif
 #include <utility>
 
 namespace luxir {
@@ -17,6 +20,12 @@ class OnceFlag {
 
   template <typename F>
   friend void callOnce(OnceFlag& flag, F&& f);
+
+#ifndef NDEBUG
+public:
+  // Signals when a test caller encounters an initializer holding the mutex.
+  inline static thread_local std::binary_semaphore* contendedForTests = nullptr;
+#endif
 };
 
 /// Runs f unless an earlier call returned normally; a call that throws leaves
@@ -24,6 +33,12 @@ class OnceFlag {
 template <typename F>
 void callOnce(OnceFlag& flag, F&& f) {
   if (flag.done.load(std::memory_order_acquire)) return;
+#ifndef NDEBUG
+  if (auto* contended = OnceFlag::contendedForTests) {
+    if (flag.mutex.try_lock()) flag.mutex.unlock();
+    else contended->release();
+  }
+#endif
   std::lock_guard lock(flag.mutex);
   if (flag.done.load(std::memory_order_relaxed)) return;
   std::forward<F>(f)();

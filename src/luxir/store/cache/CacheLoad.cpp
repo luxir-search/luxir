@@ -33,26 +33,31 @@ struct LoadSubmission final : CacheSubmission {
   LoadSubmission(LedgerImpl& ledger, uint64_t metaBytes, size_t slots)
       : ledger(ledger), metaBytes(metaBytes), demands(slots) {}
 
-  void finish(size_t slot, CacheResult& result) noexcept override {
+  void finish(size_t slot, CacheResult& result, RequestControl* caller) override {
     Demand& demand = demands[slot];
     if (demand.dependencies().empty()) return;
     // Keep a planning error first, then the first failing dependency in extent order.
     for (const auto& dependency : demand.dependencies()) {
-      auto error = dependency->wait();
+      auto error = dependency->wait(caller);
       if (!demand.error) demand.error = std::move(error);
     }
-    ledger.engine->settle(ledger, demand, result);
+    if (caller) caller->check();
+    if (!ledger.engine->settle(ledger, demand, result, caller)) caller->check();
     demand.clearDependencies();
     demand.handle.reset();
     --pending;
   }
 
-  void dropPending() noexcept override {
-    if (pending && !ledger.unrecorded) {
+  void dropPrepared() noexcept {
+    if (!ledger.unrecorded) {
       SpinGuard lock(ledger.pin.group->mu);
       for (auto& demand : demands) if (demand.node) ledger.engine->dropPending(ledger, demand);
     }
     pending = 0;
+  }
+
+  void dropPending() noexcept override {
+    if (pending) dropPrepared();
   }
 
   void discard() noexcept override {
@@ -129,7 +134,7 @@ bool Engine::reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept
 }
 
 // All dependencies are ready. Only the owner may settle its pending record.
-void Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result) noexcept {
+bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller) noexcept {
   std::exception_ptr error = std::move(demand.error);
   if (demand.node) {
     FileImpl& file = *demand.file;
@@ -156,7 +161,10 @@ void Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result) noe
         demand.node = nullptr;
         break;
       } catch (const MetaFull& full) {
-        if (reclaimDemand(demand, full.bytes, lock)) continue;
+        if (reclaimDemand(demand, full.bytes, lock)) {
+          if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
+          continue;
+        }
         try {
           throwFull(full.bytes, demand.observedPinned, demand.attempted, demand.drainBlocked);
         } catch (...) {
@@ -174,17 +182,21 @@ void Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result) noe
   }
   if (error) result.error = std::move(error);
   else if (demand.length) result.view = ReadView(demand.file->pin.base + demand.offset, (size_t)demand.length);
+  return true;
 }
 
 // Walks one ask's chunks under the file's loadMu and makes every missing one somebody's to load.
 // A required ask (demand set) waits on each fetch it needs; an advisory one only starts what fits.
 // Throws to fail a required ask; whatever was claimed before still loads.
 void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-                     Demand* demand, const std::shared_ptr<FileState>& handle) {
+                     Demand* demand, const std::shared_ptr<FileState>& handle, RequestControl* caller) {
   const uint64_t fetchMetaBytes = kFetchBytes + file.queuedBytes;
   const uint64_t estimatedFetchBytes = fetchMetaBytes + kOutcomeEstimate;
   auto retry = [&](uint64_t needed, uint64_t target) {
-    if (reclaimDemand(*demand, target, lock)) return;
+    if (reclaimDemand(*demand, target, lock)) {
+      if (caller) caller->check();
+      return;
+    }
     throwFull(needed, demand->observedPinned, demand->attempted, demand->drainBlocked);
   };
   auto retryRun = [&](uint64_t needed, uint32_t c, uint32_t end, bool extend) {
@@ -218,6 +230,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
       ++at;
       continue;
     }
+    if (caller) caller->check();
     if (seen == RETIRED) {
       // The slot's record is in place, so it may take the chunk back. An advisory ask holds nothing.
       if (!demand) ++at;
@@ -373,7 +386,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
 }
 
 SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> required,
-    std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept {
+    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller) noexcept {
   assert(required.size() == results.size() && (required.empty() || ledger));
   struct Ask {
     FileImpl* file;
@@ -392,6 +405,15 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
   } askHold{budget};
   SubmitResult submitted;
   LoadSubmission* owner = nullptr;
+  auto interrupted = [&] {
+    if (!caller) return false;
+    submitted.interruption = caller->observe();
+    if (submitted.interruption == RequestControl::StopReason::NONE) return false;
+    // Drop every pending record on abandon, including asks beyond the planning cursor.
+    if (owner) owner->dropPrepared();
+    return true;
+  };
+  if (interrupted()) return submitted;
   std::vector<Ask> asks;
   uint64_t askBytes = (uint64_t)(required.size() + advisory.size()) * sizeof(Ask);
   uint64_t slotBytes = required.empty() ? 0 : sizeof(LoadSubmission) + (uint64_t)required.size() * sizeof(Demand);
@@ -453,7 +475,10 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     } catch (...) {
       demand.error = std::current_exception();
     }
-    if (!planned) settle(*ledger, demand, results[i]);
+    if (!planned && !settle(*ledger, demand, results[i], caller)) {
+      interrupted();
+      return submitted;
+    }
   }
   for (size_t i = 0; i < advisory.size(); ++i) {
     const CacheRead& read = advisory[i];
@@ -481,7 +506,9 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
         Demand* demand = ask.advisory ? nullptr : &owner->demands[ask.index];
         const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
         try {
-          planAsk(file, lock, plan, ask.first, ask.last, demand, handle);
+          planAsk(file, lock, plan, ask.first, ask.last, demand, handle, caller);
+        } catch (const RequestInterrupted&) {
+          break;
         } catch (...) {
           if (demand) demand->error = std::current_exception();
         }
@@ -493,12 +520,16 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
       }
     }
     pump(file);
+    if (interrupted()) return submitted;
     for (size_t k = begin; k < end; ++k) {
       const Ask& ask = asks[k];
       if (ask.advisory) continue;
       Demand& demand = owner->demands[ask.index];
-      if (demand.dependencies().empty()) settle(*ledger, demand, results[ask.index]);
-      else ++owner->pending;
+      if (!demand.dependencies().empty()) ++owner->pending;
+      else if (!settle(*ledger, demand, results[ask.index], caller)) {
+        interrupted();
+        return submitted;
+      }
     }
     begin = end;
   }

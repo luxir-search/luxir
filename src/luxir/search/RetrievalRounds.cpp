@@ -875,9 +875,12 @@ std::exception_ptr RetrievalBatch::Frontier::wait(bool retryPinLimit) {
   return refusal;
 }
 
-std::exception_ptr RetrievalBatch::settle(std::span<Frontier* const> frontiers, bool retryPinLimit) const {
-  checkCancelled();
-  if (!std::ranges::any_of(frontiers, [](auto* frontier) { return frontier && frontier->pending(); })) return {};
+std::exception_ptr RetrievalBatch::settle(std::span<Frontier* const> frontiers, bool retryPinLimit) const try {
+  if (!std::ranges::any_of(frontiers, [](auto* frontier) { return frontier && frontier->pending(); })) {
+    checkCancelled();
+    return {};
+  }
+  req.control.check();
   Signal::emit("retrievalReadWave");
   for (auto* frontier : frontiers) if (frontier) frontier->submit();
   std::exception_ptr failure;
@@ -887,13 +890,18 @@ std::exception_ptr RetrievalBatch::settle(std::span<Frontier* const> frontiers, 
     try {
       auto error = frontier->wait(retryPinLimit);
       if (!refusal) refusal = error;
+    } catch (const RequestInterrupted&) {
+      throw;
     } catch (...) {
       if (!failure) failure = std::current_exception();
     }
   }
-  checkCancelled();
+  req.control.check();
   if (failure) std::rethrow_exception(failure);
   return refusal;
+} catch (const RequestInterrupted&) {
+  for (auto* frontier : frontiers) if (frontier) frontier->discard();
+  throw;
 }
 
 RetrievalBatch::RetrievalBatch(SearchRequest& req)
@@ -904,9 +912,7 @@ RetrievalBatch::RetrievalBatch(SearchRequest& req)
 bool RetrievalBatch::cancellable() const { return req.control.stopToken().stop_possible(); }
 
 void RetrievalBatch::checkCancelled() const {
-  if (req.control.stopRequested()) {
-    throw RequestError("request cancelled");
-  }
+  if (req.control.stopRequested()) [[unlikely]] req.control.check();
 }
 
 ReadView RetrievalBatch::readOrdinalMetadata(Dictionary& dict, field_parts::Slice metadata) {

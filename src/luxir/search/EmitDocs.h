@@ -1605,11 +1605,22 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     floatColProto.missing_val = pickMissingVal<ColEmit<float>>({scores, (size_t)columnSize}, present);
   }
 
-  loadFields(tg, loaders, runs);
-  if (tg != nullptr) {
-    Signal::emit("emitDocsColumnsWait", &req, tg);
-    tg->join();
-  }
+  auto loadAndJoin = [&](SegmentRuns work, const char* signal) {
+    try {
+      loadFields(tg, loaders, work);
+      if (tg) {
+        Signal::emit(signal, &req, tg);
+        tg->join();
+      }
+    } catch (const RequestInterrupted& stop) {
+      req.control.taskFailed(stop);
+      throw;
+    } catch (...) {
+      req.control.taskFailed(std::current_exception());
+      throw;
+    }
+  };
+  loadAndJoin(runs, "emitDocsColumnsWait");
 
   if (retrieval) retrieval->resolve();
 
@@ -1657,11 +1668,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     if (fittedIdx.empty()) continue;
     repaired = true;
     loadStoredFields(req, sourceReader, group.infos, reqs, sourceDocs, fittedRuns, pendingLoaders, mr, flags, retrieval);
-    loadFields(tg, loaders, fittedRuns);
-    if (tg != nullptr) {
-      Signal::emit("emitDocsStoredWait", &req, tg);
-      tg->join();
-    }
+    loadAndJoin(fittedRuns, "emitDocsStoredWait");
   }
   if (retrieval && repaired) retrieval->resolve();
 
@@ -1789,11 +1796,17 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
       }
       if (status == SearchRequest::ReplyStatus::CANCEL) break;
     }
+  } catch (const RequestInterrupted& stop) {
+    req.control.taskFailed(stop);
+    req.setFailure(ErrorKind::INTERNAL);
+  } catch (const std::exception& caught) {
+    auto error = std::current_exception();
+    req.control.taskFailed(error);
+    req.setFailure(ErrorKind::INTERNAL, error, &caught);
   } catch (...) {
-    // Emission is execution: an unclassified failure is the engine's.  The
-    // request-authored cases (an unknown returned field, an expression that
-    // cannot be evaluated) throw ApiErrors and keep their classification.
-    req.setError(currentExceptionInfo(ErrorKind::INTERNAL));
+    auto error = std::current_exception();
+    req.control.taskFailed(error);
+    req.setFailure(ErrorKind::INTERNAL, error);
   }
   req.streamEnded();  // The final reply may delete the request.
 }
@@ -1801,6 +1814,7 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
 template <typename GetDocList, typename GetDoc, typename GetScore>
 SearchResponse* DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatch() {
   ReadFrameBinding binding({&req.readScope, &req.control});
+  req.control.check();
   // An empty page still produces exactly one final DocList.
   // A request that already failed (a sibling op threw while this stream
   // was paused) emits nothing more; the error goes out in the final response.
@@ -1856,6 +1870,7 @@ SearchResponse* DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatch() {
   loadDocuments(response, reader, segDocs, fields, docListProto, mr,
                 {flags, fanout, placement, colCap, batchStart, getScores}, getScore, scratch);
 
+  req.control.check();
   batchStart = batchEnd;
   if (lastResponse) return nullptr;
   batchArenaGuard.arena = nullptr;  // reply() owns the arena release from here.

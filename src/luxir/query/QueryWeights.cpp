@@ -6,6 +6,7 @@
 // docs/dev/codebase-map.md.
 
 #include <set>
+#include <type_traits>
 
 #include "luxir/query/AllQuery.h"
 #include "luxir/query/AutomatonQuery.h"
@@ -337,7 +338,12 @@ Query::Weight* MultiTermQuery::createWeight(Context& context, int32_t flags,
 Query::Weight* NumericPredicateQuery::createWeight(Context& context, int32_t flags,
                                                    float multiplier) {
   float score = constantWhenScored(flags, multiplier);
-  return context.pool.make<Weight>(context, *this, flags, score);
+  if constexpr (std::is_trivially_destructible_v<Weight>) {
+    return context.pool.make<Weight>(context, *this, flags, score);
+  } else {
+    // Some standard libraries destroy the mutex in OnceFlag.
+    return arenaCreate<Weight>(context.arena(), context, *this, flags, score);
+  }
 }
 
 Query::Weight* PhraseQuery::createWeight(Context& context, int32_t flags,

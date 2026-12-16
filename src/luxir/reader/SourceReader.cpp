@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "SourceReader.h"
+#include "luxir/store/RequestControl.h"
 
 #include <algorithm>
 #include <memory_resource>
@@ -34,6 +35,7 @@ SourceReader::SourceReader(Directory& dir, std::string mapName, int32_t maxDoc,
   };
   if (segmentFiles.empty()) {
     // No manifest listing: the map names the files, so it is read now.
+    ReadFrameBinding binding(ReadFrame::independent());
     try {
       map = SourceMap::read(dir, this->mapName, maxDoc);
     } catch (const std::exception& e) {
@@ -187,12 +189,16 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
         round.submit();
         round.wait();
         round.adopt();  // failed slots are read again below
+      } catch (const RequestInterrupted&) {
+        throw;
       } catch (const std::exception&) {
         // Left for the reads below.
       }
       for (uint32_t fileIndex : unread) {
         try {
           files[fileIndex]->get(map->files[fileIndex].name, &seeds.scope);
+        } catch (const RequestInterrupted&) {
+          throw;
         } catch (const std::exception&) {
           // Left for the fetch, which reads the index again.
         }
@@ -209,6 +215,8 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
       const source::FileReader* reader = nullptr;
       try {
         reader = files[fileIndex]->get(map->files[fileIndex].name);
+      } catch (const RequestInterrupted&) {
+        throw;
       } catch (const std::exception&) {
       }
       size_t end = first;
@@ -236,6 +244,9 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
       cursor.prefetched[i].bytes = std::string_view(view.data(), view.size());
     }
     round.adopt();
+  } catch (const RequestInterrupted&) {
+    cursor.prefetched.clear();
+    throw;
   } catch (const std::exception&) {
     // Left for the fetches, which read their blocks again.
     cursor.prefetched.clear();

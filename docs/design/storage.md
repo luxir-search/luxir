@@ -183,6 +183,16 @@ cache without charging scope pins. Advice has no result slot. A required slot
 that joins an advisory fill receives that fill's error if it fails.
 Direct advisory ranges use mmap advice.
 
+A round captures the caller at its first nonempty cached declaration, including advice.
+The caller and the scope are independent borrows. A signaled caller leaves
+an unpublished round by throwing RequestInterrupted and dropping all its
+unadopted protection, including settled slots. Repeated waits report the
+same interruption. The shared fill continues with its cache-owned outcome.
+A controlled wait sleeps for up to 32 ms at a time, clipped to its steady
+deadline. This bounds extra pin retention while asleep after a stop or
+sibling failure. Scheduling and cleanup follow the wake. Completion wakes registered
+owners immediately. Independent operations use an unbounded wait.
+
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
 Each core pins only its validated catalog into a dedicated persistent scope;

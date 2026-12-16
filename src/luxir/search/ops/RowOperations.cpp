@@ -70,10 +70,8 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
       size_t position = 0;
       for (auto row : rows) {
         // Check cancellation between rows, including empty families.
-        if (op.req.control.stopRequested()
-            || oneapi::tbb::is_current_task_group_canceling()) {
-          throw RequestError("request cancelled");
-        }
+        if (op.req.control.stopRequested()) [[unlikely]] op.req.control.check();
+        if (oneapi::tbb::is_current_task_group_canceling()) [[unlikely]] op.req.control.taskCancelled();
         skipCount(SkipStats::rowOperationRows);
         auto bounds = ranges[position++];
         if (bounds == previous) {

@@ -9,6 +9,7 @@
 #include "ReadAccounts.h"
 #include "ReadSource.h"
 #include "ReadTypes.h"
+#include "RequestControl.h"
 
 namespace luxir::cache {
 class ScopeOwner;
@@ -48,7 +49,7 @@ struct CacheResult {
 class CacheSubmission {
 public:
   // Called in declaration order with the matching result slot from submit.
-  virtual void finish(size_t slot, CacheResult& result) noexcept = 0;
+  virtual void finish(size_t slot, CacheResult& result, RequestControl* caller = nullptr) = 0;
   virtual void dropPending() noexcept = 0;  // Remove pending protection before releasing the ledger.
   virtual void discard() noexcept = 0;  // Drops pending protection and destroys the submission.
 protected:
@@ -64,6 +65,8 @@ using SubmissionHandle = std::unique_ptr<CacheSubmission, DiscardSubmission>;
 struct SubmitResult {
   SubmissionHandle pending;
   std::exception_ptr error;  // Common setup failure.
+  // A planning interruption must match the caller's latched cause, including for advice.
+  RequestControl::StopReason interruption = RequestControl::StopReason::NONE;
 };
 
 // Both the independent test engine and the production core implement this protocol-neutral seam.
@@ -87,9 +90,9 @@ public:
   virtual std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) = 0;
   // Fill immediate results and return the owner handle for unresolved slots, if any.
   // Provide one fresh, value-initialized result slot per required declaration, in declaration order.
-  // Borrow spans only for this call. Advice retains neither a ledger nor a submission.
+  // Borrow spans and caller only for this call. Advice retains neither a ledger nor a submission.
   virtual SubmitResult submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept = 0;
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr) noexcept = 0;
   // Transfer stable nodes without allocation or accounting changes; same role/account/engine only.
   // A child with a declared parent can only be adopted by that parent, after its own children finish.
   virtual void adopt(Ledger& parent, Ledger& round) noexcept = 0;

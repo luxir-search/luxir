@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TermReadResolver.h"
+#include "luxir/store/RequestControl.h"
 
 #include <algorithm>
 #include <atomic>
@@ -176,6 +177,8 @@ enum class FailureOrigin { SLOT, PROBE, CATALOG };
 void checkFailure(std::exception_ptr error, FailureOrigin origin) {
   try {
     std::rethrow_exception(error);
+  } catch (const RequestInterrupted&) {
+    throw;
   } catch (const std::bad_alloc&) {
     throw;
   } catch (const std::logic_error&) {
@@ -970,6 +973,8 @@ class TermReadResolver::Driver {
       try {
         registrations[i] = round.require(entry.range);
         ++registered;
+      } catch (const RequestInterrupted&) {
+        throw;
       } catch (...) {
         results[i].error = std::current_exception();
       }

@@ -26,6 +26,7 @@ class IndexReader;
 class segdoc;
 struct StoredReq;
 namespace api { struct ArrStr; }
+namespace test { struct RetrievalFrontierTest; }
 
 class RetrievalBatch {
 public:
@@ -40,6 +41,7 @@ public:
   };
 
 private:
+  friend struct test::RetrievalFrontierTest;
   using BlockExtent = TermsEnum::BlockExtent;
 
   struct Miss {

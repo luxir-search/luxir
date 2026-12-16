@@ -138,14 +138,10 @@ protected:
     addDocsOp(*req.get(), "b", count, stored);
     oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 2);
     auto caller = std::this_thread::get_id();
-    std::string emitter;
     std::latch loadersPublished{1}, failed{1};
     std::atomic<int> waits{0};
-    Signal::listen("searchRootChildStart", [&](void* ptr, void*, void*) -> void* {
-      if ((std::this_thread::get_id() == caller) == onCaller) {
-        emitter = std::string(((SearchOp::Calculator*)ptr)->getOp().name);
-        return nullptr;
-      }
+    Signal::listen("searchRootChildStart", [&](void*, void*, void*) -> void* {
+      if ((std::this_thread::get_id() == caller) == onCaller) return nullptr;
       loadersPublished.wait();
       // Cancel before releasing the held wait so queued loaders cannot race
       // the sibling's cancellation. The exception still follows submitBody.
@@ -160,6 +156,12 @@ protected:
         // until this wait; the other thread is held in the sibling op.
         loadersPublished.count_down();
         failed.wait();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (req->control.observe() == RequestControl::StopReason::NONE &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::yield();
+        }
+        EXPECT_EQ(RequestControl::StopReason::SIBLING_FAILURE, req->control.observe());
       }
       return nullptr;
     });
@@ -167,11 +169,7 @@ protected:
     Signal::unlisten(signal);
     Signal::unlisten("searchRootChildStart");
     ASSERT_GE(waits.load(), 1);
-    if (finalBatch) EXPECT_EQ(1u, req->responses.size());
-    else EXPECT_EQ(3u, req->responses.size());
-    for (const auto* response : req->responses) {
-      if (response->proto.more) assertBatch(*response, emitter, stored);
-    }
+    EXPECT_EQ(1u, req->responses.size());
     assertError(*req.get());
   }
 };
@@ -411,12 +409,13 @@ TEST_F(EmitDocsTest, resumedColdIdPageChecksOnlyTheRequestStopToken) {
     auto& final = *req->responses.back();
     EXPECT_TRUE(final.last);
     EXPECT_FALSE(final.proto.more);
-    EXPECT_GT(counts->sourceReads(), sourceBefore);
+    // The reference can still issue work claimed before the stop.
+    if (!stop) { EXPECT_GT(counts->sourceReads(), sourceBefore); }
     ASSERT_FALSE(rounds.empty());
     EXPECT_EQ((std::vector{PartKind::COLUMN_INDEX, PartKind::TERM_OFFSETS}), rounds.front());
     if (stop) {
       EXPECT_EQ(1u, rounds.size());
-      EXPECT_EQ("invalid_request", errorCode(final.proto));
+      EXPECT_EQ("request_cancelled", errorCode(final.proto));
       EXPECT_EQ("request cancelled", errorMessage(final.proto));
       EXPECT_TRUE(final.proto.ops.empty());
     } else {

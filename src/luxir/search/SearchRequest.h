@@ -119,6 +119,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   friend class SearchEngine;
   friend class ProtobufSearchParser;
   void count(MetricOutcome outcome, std::chrono::steady_clock::time_point end);
+  void setErrorLocked(const ErrorInfo& info);
   void settleFilterUses(bool completed) noexcept;
   static void checkTermRead(void* request);
   void runMaterializationSteps(bool cachedBase);
@@ -197,9 +198,10 @@ public:
   // Optional sink for explain; filled by actual parse/lowering, never execution.
   std::vector<std::string>* resolvedFields = nullptr;
 
-  // Record the request's failure on its final response; the first failure
-  // wins.  Takes `mutex`: a paused emitter may be assembling its final batch
-  // into lastResponse concurrently.  A failed request reports no op results.
+  // Record the latched cause once on the final response. A paused emitter may
+  // be assembling that response, so both entry points take mutex.
+  std::optional<ErrorInfo> setFailure(ErrorKind fallback, const std::exception_ptr& escape = {},
+                                     const std::exception* caught = nullptr);
   void setError(const ErrorInfo& info);
   // Empty, with no backing allocation, unless an instrumented op observes
   // proto.profile=true during parsing.

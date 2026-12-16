@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "ReadScopeAccess.h"
+#include "ReadScopeBinding.h"
 #include "CacheRound.h"
 #include "InputFile.h"
 #include "StorageReadError.h"
@@ -250,7 +251,9 @@ ReadView ReadScope::pin(ReadRange range) {
 }
 
 ReadView ReadScopeAccess::fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind) {
-  cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account);
+  auto* caller = currentReadFrame.caller;
+  if (caller) caller->check();
+  cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account, caller);
   auto slot = round.require({file.imageState, extent, kind});
   round.submit();
   round.wait();

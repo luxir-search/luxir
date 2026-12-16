@@ -50,7 +50,7 @@ public:
   const ReadIdentity& identity() const override { return inner->identity(); }
   Shape shape() const override { return inner->shape(); }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
-  void setEnqueueLimit(size_t accepted);  // Per submission; excess ops fail inline without issue.
+  void setEnqueueLimit(size_t accepted);  // Excess ops fail inline without issue. Lowering applies to a submission under way.
   std::vector<uint64_t> pending() const;
   // Waits for the underlying op, then delivers its completion, optionally replacing its error.
   void complete(uint64_t ticket, std::exception_ptr error = {});

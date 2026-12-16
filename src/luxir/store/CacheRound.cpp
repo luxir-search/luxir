@@ -9,8 +9,8 @@
 namespace luxir::cache {
 
 Round::Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-             ReadRole role, std::shared_ptr<PinAccount> account)
-    : core(std::move(core)), parent(std::move(parent)) {
+             ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller)
+    : core(std::move(core)), parent(std::move(parent)), caller(caller) {
   if (!this->core || !this->parent) throw std::invalid_argument("round needs an engine and parent ledger");
   ledger = this->core->createLedger(role, std::move(account), this->parent);
 }
@@ -46,25 +46,44 @@ void Round::advise(CacheRead read) {
 void Round::submit() noexcept {
   assert(phase == Phase::BUILDING);
   phase = Phase::SUBMITTED;
-  auto submitted = core->submit(*ledger, required, advisory, results);
+  auto submitted = core->submit(*ledger, required, advisory, results, caller);
+  pending = std::move(submitted.pending);
+  if (submitted.interruption != RequestControl::StopReason::NONE) {
+    assert(caller && caller->latchedReason() == submitted.interruption);
+    interrupt(submitted.interruption);
+    return;
+  }
   if (submitted.error) {
     for (auto& slot : results) slot.error = submitted.error;
   }
-  pending = std::move(submitted.pending);
 }
 
-void Round::finish(size_t slot) noexcept {
+void Round::interrupt(RequestControl::StopReason reason) noexcept {
+  interrupted = reason;
+  discard();
+}
+
+void Round::finish(size_t slot) try {
+  if (interrupted != RequestControl::StopReason::NONE) throw RequestInterrupted(interrupted);
   if (!pending) return;
   assert(phase == Phase::SUBMITTED && slot == nextSlot);
-  pending->finish(slot, results[slot]);
+  pending->finish(slot, results[slot], caller);
   if (++nextSlot == results.size()) pending.reset();
+} catch (const RequestInterrupted& stop) {
+  interrupt(stop.reason);
+  throw;
 }
 
-void Round::wait() noexcept {
+void Round::wait() try {
+  if (interrupted != RequestControl::StopReason::NONE) throw RequestInterrupted(interrupted);
   assert(phase != Phase::BUILDING);
   if (phase != Phase::SUBMITTED) return;
   while (pending) finish(nextSlot);
+  if (caller) caller->check();
   phase = Phase::SETTLED;
+} catch (const RequestInterrupted& stop) {
+  interrupt(stop.reason);
+  throw;
 }
 
 void Round::checkSettled() const {

@@ -50,7 +50,7 @@ public:
       std::shared_ptr<Ledger> parent = {}) override;
   std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) override;
   SubmitResult submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, std::span<CacheResult> results) noexcept override;
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr) noexcept override;
   void adopt(Ledger& parent, Ledger& round) noexcept override;
   void release(Ledger& ledger) noexcept override;
 
@@ -63,6 +63,7 @@ public:
   // The ledger's nodes and live records, for tests of the memory bound.
   size_t ledgerNodes(const Ledger& ledger) const;
   size_t ledgerRecords(const Ledger& ledger) const;
+  size_t parkedWaitersForTests(FileState& file) const;
   // Which of the account buckets an account falls in, for tests that need accounts to share one.
   static size_t accountBucket(const PinAccount* account) noexcept;
 };

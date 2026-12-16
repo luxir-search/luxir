@@ -29,7 +29,7 @@ public:
 
   void add(SegmentCore& core, field_parts::Slice slice, PartKind kind) noexcept;
   // Submits the misses, waits for them and adopts what arrived. Returns the parts required.
-  size_t finish() noexcept;
+  size_t finish();
 };
 
 } // namespace luxir
