@@ -208,6 +208,9 @@ read-only and checked wrappers remain outside the configured layers.
   the original error. Retry the request after freshness catches up; the failed
   request never substitutes a newer snapshot. This is distinct from replication's
   `NOT_FOUND` / `snapshot_expired`.
+- `UNAVAILABLE` / `deadline_exceeded`: the gRPC call deadline passed before the
+  search finished. A cancelled call, a connection the server has closed or a
+  stopping server ends the search as `request_cancelled`.
 
 ### Retention and freshness
 

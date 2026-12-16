@@ -36,8 +36,9 @@ private:
   }
 
   StopReason observePolicy() noexcept {
-    if (stopRequested()) return latch(StopReason::EXTERNAL_STOP);
+    // Deadline first: a transport may also signal a stop when its call expires.
     if (deadline != Clock::time_point::max() && Clock::now() >= deadline) return latch(StopReason::DEADLINE);
+    if (stopRequested()) return latch(StopReason::EXTERNAL_STOP);
     return StopReason::NONE;
   }
 

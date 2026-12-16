@@ -353,6 +353,7 @@ public:
     metricErrorKind.compare_exchange_strong(none, (int)kind, std::memory_order_relaxed);
   }
 
+  // A cancelled call or a stopping server ends the call's work.
   void enableWaitCancellation() {
     if (serverCancellation) return;
     waitCancellation = std::stop_source{};
@@ -681,6 +682,14 @@ static void finishWithException(GenericCallData& call, const std::exception& e,
 
 // ---- per-method handlers -------------------------------------------------
 
+// A call deadline on the steady clock. gRPC reports a call without one as the far future.
+static std::chrono::steady_clock::time_point steadyDeadline(std::chrono::system_clock::time_point deadline) {
+  using Steady = std::chrono::steady_clock;
+  auto remaining = deadline - std::chrono::system_clock::now();
+  if (remaining > std::chrono::years(1)) return Steady::time_point::max();
+  return Steady::now() + std::chrono::duration_cast<Steady::duration>(remaining);
+}
+
 //   rpc Search(stream SearchRequest) returns (stream SearchResponse)
 static void handleSearch(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   // SearchRequest subclass whose reply() serializes to ByteBuffer and drops eagerly.
@@ -772,10 +781,8 @@ static void handleSearch(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto& req = *luxir::arenaCreate<GRPCSearchRequest>(*arena, engine, requestState->proto, *arena, startTime);
   req.requestState = std::move(requestState);
   req.parent = &call;
-  if (!req.proto.min_commit.empty()) {
-    call.enableWaitCancellation();
-    req.control.setStopToken(call.waitCancellation.get_token());
-  }
+  call.enableWaitCancellation();
+  req.control.bindCancellation(call.waitCancellation.get_token(), steadyDeadline(call.genericCtx.deadline()));
   // Every search leaves this completion-queue thread for the task arena (see
   // SearchEngine::Receiver): gRPC offers a connection's new calls to its
   // preferred cq first, so a query run here would serialize the concurrent

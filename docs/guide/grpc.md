@@ -91,6 +91,10 @@ One request contains:
   `--search.fanout-sibling-grain-us` sets the minimum share with only idle SMT
   siblings (default 1000 us); `-1` disables publication in that tier.
 
+Cancelling a call, letting its deadline pass or stopping the server stops the
+call's searches and ends their waits for cold storage reads. Another search that
+shares such a read still gets its bytes.
+
 Unlike HTTP, gRPC does not have the root `top_docs` shorthand. Populate the
 `ops` map explicitly. It also does not use HTTP's document-line
 `response_format=docs`; gRPC messages are already framed.
