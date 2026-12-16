@@ -250,7 +250,8 @@ TEST_F(VectorEncodingTest, bf16RoundsToNearestEven) {
 // every metric, at widths that exercise SIMD blocks, partial tails and wide
 // accumulation, from an unaligned row.  FAISS's 16-bit computers and the sq8
 // kernels sum in another order than the f32 kernels, within a few float
-// roundings of the terms.
+// roundings of the terms.  An L2 score is at most 1 whatever the terms, so its
+// tolerance is relative to the score.
 TEST_F(VectorEncodingTest, encodedScoreMatchesDecodedScore) {
   for (int32_t dims : {8, 40, 400}) {
     Vec q((size_t)dims), v((size_t)dims);
@@ -271,7 +272,50 @@ TEST_F(VectorEncodingTest, encodedScoreMatchesDecodedScore) {
         VectorScorer encoded(q.data(), dims, (int32_t)metric, true, e);
         VectorScorer f32(q.data(), dims, (int32_t)metric, true, VectorEncoding::F32);
         float expected = f32.score(decodedView, 0), actual = encoded.score(rowView, 0);
-        EXPECT_NEAR(expected, actual, 1e-6 * terms) << vcodec::name(e) << " " << dims << " " << (int)metric;
+        double tolerance = metric == api::VectorMetric::L2 ? 1e-5 * expected : 1e-6 * terms;
+        EXPECT_NEAR(expected, actual, tolerance) << vcodec::name(e) << " " << dims << " " << (int)metric;
+      }
+    }
+  }
+}
+
+// f16 and bf16 rows are scored against the float32 query, and L2 subtracts
+// before it squares.  Every row here is exact in both encodings, so a wrong
+// score comes from the arithmetic.  FAISS's bf16 arithmetic, which
+// VectorScorer::makeComputer avoids, fails these wherever it applies: on
+// AVX512_SPR CPUs, at dims that are a multiple of 16.
+TEST_F(VectorEncodingTest, sixteenBitScoresKeepTheFloat32Query) {
+  auto score = [](VectorEncoding e, api::VectorMetric metric, const Vec& q, const Vec& x) {
+    std::vector<char> row((size_t)vcodec::bytesPerVector(e, (int32_t)x.size()));
+    vcodec::encode(e, x.data(), (int32_t)x.size(), row.data());
+    VectorScorer scorer(q.data(), (int32_t)q.size(), (int32_t)metric, true, e);
+    return scorer.score(std::string_view(row.data(), row.size()), 0);
+  };
+  for (int32_t dims : {3, 8, 16, 17, 32, 48, 400, 401, 768}) {
+    for (int32_t at : {0, dims - 3}) {
+      // Three values at offset `at`, zeros elsewhere.
+      auto vec = [&](float a, float b, float c) {
+        Vec v((size_t)dims);
+        v[(size_t)at] = a;
+        v[(size_t)at + 1] = b;
+        v[(size_t)at + 2] = c;
+        return v;
+      };
+      for (auto e : {VectorEncoding::F16, VectorEncoding::BF16}) {
+        SCOPED_TRACE(std::format("{} dims {} at {}", vcodec::name(e), dims, at));
+        // Squared distance 1 between long vectors: |q|^2 - 2 q.x + |x|^2 in
+        // float32 is -8.
+        EXPECT_FLOAT_EQ(0.5f, score(e, api::VectorMetric::L2, vec(8192, 0, 2), vec(8192, 0, 3)));
+        // 1025 is not a bf16 value.  Rounded to 1024, the query matches this
+        // row exactly, and ties the row (1, -1, 0) below with a zero vector.
+        EXPECT_FLOAT_EQ(0.5f, score(e, api::VectorMetric::L2, vec(1025, 0, 0), vec(1024, 0, 0)));
+        Vec q = vec(1025, 1024, 0.5f);
+        EXPECT_FLOAT_EQ(1.0f, score(e, api::VectorMetric::IP, q, vec(1, -1, 0)));
+        EXPECT_FLOAT_EQ(0.5f, score(e, api::VectorMetric::IP, q, vec(0, 0, 1)));
+        float length = std::sqrt(1025.0f * 1025.0f + 1024.0f * 1024.0f + 0.25f);
+        Vec unit = vec(1025 / length, 1024 / length, 0.5f / length);
+        EXPECT_GT(score(e, api::VectorMetric::COSINE, unit, vec(1, -1, 0)),
+                  score(e, api::VectorMetric::COSINE, unit, vec(0, 0, 1)));
       }
     }
   }

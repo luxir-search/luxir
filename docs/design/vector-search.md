@@ -104,7 +104,11 @@ Exact scoring means exact over the stored values. `VectorScorer` is the single
 place a float query is scored against a stored row, used by the flat column
 engine and the terminal candidate rescore. `f16` and `bf16` rows are scored in
 place by FAISS's `ScalarQuantizer` distance computers (`QT_fp16` and
-`QT_bf16` read the layouts written here and need no training); cosine takes
+`QT_bf16` read the layouts written here and need no training). On CPUs with
+AVX512_BF16 and AVX512_FP16 (Sapphire Rapids and later) FAISS would score
+`bf16` in bf16 arithmetic, which rounds the query too and expands the squared
+distance into terms that cancel for near neighbors, so the scorer asks for
+FAISS's AVX-512 computers there (`VectorScorer::makeComputer`). Cosine takes
 the dot from an inner-product computer and `|x|^2` from an L2 computer against
 an all-zero query, a second pass over the row. `sq8` rows are scored in
 registers (`query/Sq8Kernel.h`): each code is widened and decoded as
