@@ -294,28 +294,16 @@ void RetrievalBatch::ValueIntervals::prepareEndpointPayloads(std::span<const End
 
 void RetrievalBatch::ValueIntervals::readEndpoints(RetrievalBatch& batch, bool limited,
     std::span<const EndpointWindow> windows) {
-  std::pmr::vector<ReadRange> ranges(&batch.scratch);
-  for (const auto& window : windows) {
-    auto range = window.range();
-    if (range.extent().length()) ranges.push_back(range);
-  }
-  auto error = readRanges(batch, limited, ranges, [&](auto view) { decodeEndpoints(batch, windows, view); });
-  if (!error) return;
-  batch.checkCancelled();
-  if (windows.size() > 1) {
-    auto middle = windows.size() / 2;
-    readEndpoints(batch, limited, windows.first(middle));
-    readEndpoints(batch, limited, windows.subspan(middle));
-  } else {
-    auto left = windows.front();
-    auto right = left;
-    if (left.end - left.first == 1) std::rethrow_exception(error);
-    left.end = right.first = left.first + (left.end - left.first) / 2;
-    left.narrow();
-    right.narrow();
-    readEndpoints(batch, limited, std::span(&left, 1));
-    readEndpoints(batch, limited, std::span(&right, 1));
-  }
+  auto attempt = [&](std::span<const EndpointWindow> group) {
+    std::pmr::vector<ReadRange> ranges(&batch.scratch);
+    for (const auto& window : group) {
+      auto range = window.range();
+      if (range.extent().length()) ranges.push_back(range);
+    }
+    return readRanges(batch, limited, ranges, [&](auto view) { decodeEndpoints(batch, group, view); });
+  };
+  splitRefusedRead(windows, attempt, [](const EndpointWindow& window) { return window.split(); },
+                   [&] { batch.checkCancelled(); });
 }
 
 } // namespace luxir

@@ -972,7 +972,7 @@ protected:
   }
 
   // Both entries decode the supplied stream; its end bounds the metadata runs.
-  template<bool Bounded = false, bool KnownBounds = false>
+  template<bool Bounded = false>
   [[gnu::always_inline]] void decodeTermBlock(InputStream& input, const char* end) {
     blockLimit = end;
     if (termBlockIndex < run->firstBlockOrd
@@ -986,20 +986,20 @@ protected:
 
     // see TextWriter::flushTerms
     auto vlong = [&] {
-      if constexpr (Bounded && !KnownBounds) return input.checkedVlong();
+      if constexpr (Bounded) return input.checkedVlong();
       else return input.readVlong();
     };
-    startingTerm = (Bounded && !KnownBounds) ? input.checkedPackedTerm() : input.readPackedTerm();
+    startingTerm = (Bounded) ? input.checkedPackedTerm() : input.readPackedTerm();
     locOfDocsForTermBlock = (int64_t)vlong();
     locOfPositionsForTermBlock = 0;
     if (FieldType::hasPositions(flags)) {
       locOfPositionsForTermBlock = (int64_t)vlong();
     }
-    if constexpr (Bounded && !KnownBounds) input.require(2);
+    if constexpr (Bounded) input.require(2);
     blockPrefixLen = (uint8_t) input.readByte();
     uint8_t pulsedMaskCode = (uint8_t) input.readByte();
     if (pulsedMaskCode == Postings::PULSED_MASK_EXPLICIT) {
-      if constexpr (Bounded && !KnownBounds) input.require(sizeof(pulsedMask));
+      if constexpr (Bounded) input.require(sizeof(pulsedMask));
       memcpy(&pulsedMask, input.ptr(), sizeof(pulsedMask));
       input.skip(sizeof(pulsedMask));
     } else {
@@ -1008,8 +1008,8 @@ protected:
       }
       pulsedMask = pulsedMaskCode == Postings::PULSED_MASK_ALL ? validPulsedMask() : 0;
     }
-    suffixBytesTotal = (Bounded && !KnownBounds) ? input.checkedVint() : input.readVint();
-    if constexpr (Bounded && !KnownBounds) input.require(3 * maxOrdInBlock + 1 + (int64_t)suffixBytesTotal);
+    suffixBytesTotal = (Bounded) ? input.checkedVint() : input.readVint();
+    if constexpr (Bounded) input.require(3 * maxOrdInBlock + 1 + (int64_t)suffixBytesTotal);
 
     copyIntoTerm((char*) currTerm.ptr(), (const char*) startingTerm.ptr(), startingTerm.memorySize());
     // The block's first term is not delta-coded against anything, so nothing is
@@ -1068,20 +1068,13 @@ public:
 
 protected:
   // reads the next term in the block with no checking if one runs off the end of the block.
-  template<bool Bounded = false, bool KnownBounds = false>
+  template<bool Bounded = false>
   LUXIR_INLINE void readNextTermInBlock() {
     assert(ordInBlock < maxOrdInBlock);
     ordInBlock++;
     uint32_t prefixLen = (uint8_t) prefixLens[ordInBlock - 1];
     uint32_t suffixLen = (uint8_t) suffixLens[ordInBlock - 1];
     const char* suffix = suffixCursor;
-    if constexpr (Bounded && !KnownBounds) {
-      auto retained = blockPrefixLen + prefixLen;
-      if (suffixLen > (uint64_t)(suffixBlob + suffixBytesTotal - suffix) ||
-          retained > currTerm.size() || retained + suffixLen > PackedTerm::MAX_LEN) [[unlikely]] {
-        throw SegmentCorruptError("term length exceeds its view");
-      }
-    }
     assert(suffix >= suffixBlob && suffix + suffixLen <= suffixBlob + suffixBytesTotal);
     suffixCursor = suffix + suffixLen;
 
@@ -1287,12 +1280,14 @@ public:
   }
 
 private:
-  template<bool Bounded = false, bool KnownBounds = false>
+  template<bool Bounded = false>
   [[gnu::always_inline]] void advanceLocalOrd(int64_t local) {
-    while (ordInBlock < local) readNextTermInBlock<Bounded, KnownBounds>();
+    while (ordInBlock < local) readNextTermInBlock<Bounded>();
     sharedLen = 0;
     assert(ordInBlock == local);
   }
+
+  void advanceUnprovedLocalOrd(int32_t local);
 
 public:
 
@@ -1304,66 +1299,119 @@ public:
 
   void bindCoveredBlock(int32_t ordinal, const char* blocks, const char* offsets);
 
-  // Proofs for recently addressed blocks of the same immutable dictionary views.
+  // Pair one fresh TermsEnum with one BoundedOrdinals and fixed whole views, with no intervening ordinary seeks.
   struct BoundedOrdinals {
+    struct Header {
+      PackedTerm firstTerm;
+      const char* hashes;
+      const char* prefixLengths;
+      const char* suffixLengths;
+      const char* suffixes;
+      const char* metadata;
+      const char* end;
+      int64_t firstOrdinal;
+      int64_t docsBase;
+      int64_t positionsBase;
+      int32_t lastLocalOrdinal;
+      uint32_t pulsed;
+      uint32_t suffixBytes;
+      uint8_t blockPrefix;
+    };
+
     struct Block {
       int32_t ordinal = -1;
       int32_t through = -1; // Last term proved to fit, including the header at zero.
+      Header header; // Read only after the header has been proved.
     };
 
     std::array<Block, 8> blocks;
     Block* current = nullptr;
+#ifndef NDEBUG
+    const TermsEnum* reader = nullptr;
+    ReadView blocksView;
+    const char* offsetsView = nullptr;
+    int32_t lastLocalOrdinal = -1;
+#endif
 
-    void select(int32_t ordinal) {
+    Block& select(int32_t ordinal) {
       current = &blocks[(uint32_t)ordinal % blocks.size()];
-      if (current->ordinal != ordinal) *current = {ordinal, -1};
+      if (current->ordinal != ordinal) {
+        current->ordinal = ordinal;
+        current->through = -1;
+        current->header.end = nullptr;
+      }
+      return *current;
     }
   };
 
   // The immutable whole views include readable slack for short term copies.
   [[gnu::always_inline]] void seekOrdBounded(
       int32_t ordinal, ReadView blocks, const char* offsets, BoundedOrdinals& bounds) {
+#ifndef NDEBUG
+    if (!bounds.reader) {
+      assert(termBlockIndex == -1);
+      bounds.reader = this;
+      bounds.blocksView = blocks;
+      bounds.offsetsView = offsets;
+    }
+    assert(bounds.reader == this && bounds.blocksView.data() == blocks.data() &&
+           bounds.blocksView.size() == blocks.size() && bounds.offsetsView == offsets);
+    assert(bounds.lastLocalOrdinal == ordInBlock);
+    assert(!bounds.current || bounds.current->ordinal == termBlockIndex);
+#endif
     int64_t local = ordinal - startingOrd;
     if ((uint64_t)local >= (uint64_t)(maxOrdInBlock + 1)) {
       bindBoundedBlock(ordinal, blocks, offsets, bounds);
       local = ordinal - startingOrd;
     }
+#ifndef NDEBUG
+    bounds.lastLocalOrdinal = (int32_t)local;
+#endif
     if (local == ordInBlock) return;
     if (local < ordInBlock) rewindBoundBlock();
     auto& through = bounds.current->through;
     if (local <= through) {
-      advanceLocalOrd<true, true>(local);
-    } else {
-      if (ordInBlock < through) advanceLocalOrd<true, true>(through);
       advanceLocalOrd<true>(local);
+    } else {
+      if (ordInBlock < through) advanceLocalOrd<true>(through);
+      advanceUnprovedLocalOrd((int32_t)local);
       through = (int32_t)local;
     }
   }
 
 private:
+  void bindUnprovedOrdinalBlock(ReadView blocks, const char* offsets, BoundedOrdinals::Block& proof);
+
   [[gnu::always_inline]] void bindBoundedBlock(
       int32_t ordinal, ReadView blocks, const char* offsets, BoundedOrdinals& bounds) {
     auto block = blockForOrd(ordinal);
-    uint64_t start = 0;
-    uint64_t end = blocks.size();
-    if (blockOffsetBits) {
-      start = LinearPack::select64AtBit(offsets, offsetBit(block.ordinal), blockOffsetMask);
-      if (block.ordinal + 1 < numTermBlocks) {
-        end = LinearPack::select64AtBit(offsets, offsetBit(block.ordinal + 1), blockOffsetMask);
-      }
-    }
-    bounds.select(block.ordinal);
-    bool known = bounds.current->through >= 0;
-    if (!known && (start >= end || end > blocks.size())) [[unlikely]] invalidBlockOffsets();
+    auto& proof = bounds.select(block.ordinal);
     if (run != block.run) [[unlikely]] selectRun(block.run);
     termBlockIndex = block.ordinal;
-    InputStream input(blocks.data() + start, blocks.data() + end);
-    if (known) {
-      decodeTermBlock<true, true>(input, blocks.data() + end);
-    } else {
-      decodeTermBlock<true>(input, blocks.data() + end);
-      bounds.current->through = 0;
+    if (!proof.header.end) {
+      bindUnprovedOrdinalBlock(blocks, offsets, proof);
+      return;
     }
+    const auto& header = proof.header;
+    startingTerm = header.firstTerm;
+    termHashes = header.hashes;
+    prefixLens = header.prefixLengths;
+    suffixLens = header.suffixLengths;
+    suffixBlob = header.suffixes;
+    metadataRuns = header.metadata;
+    blockLimit = header.end;
+    startingOrd = header.firstOrdinal;
+    locOfDocsForTermBlock = header.docsBase;
+    locOfPositionsForTermBlock = header.positionsBase;
+    maxOrdInBlock = header.lastLocalOrdinal;
+    pulsedMask = header.pulsed;
+    suffixBytesTotal = header.suffixBytes;
+    blockPrefixLen = header.blockPrefix;
+    rewindBoundBlock();
+    sharedLen = 0;
+    statsDecoded = false;
+    postingsDecoded = false;
+    metadataRunsParsed = false;
   }
 
   void rewindBoundBlock() {

@@ -33,6 +33,57 @@ void TermsEnum::bindCoveredBlock(int32_t ordinal, const char* blocks, const char
   advanceOrdInBlock(ordinal);
 }
 
+void TermsEnum::bindUnprovedOrdinalBlock(ReadView blocks, const char* offsets, BoundedOrdinals::Block& proof) {
+  uint64_t start = 0;
+  uint64_t end = blocks.size();
+  if (blockOffsetBits) {
+    auto firstBit = offsetBit(termBlockIndex);
+    start = LinearPack::select64AtBit(offsets, firstBit, blockOffsetMask);
+    if (termBlockIndex + 1 < numTermBlocks) {
+      end = LinearPack::select64AtBit(offsets, firstBit + blockOffsetBits, blockOffsetMask);
+    }
+  }
+  if (start >= end || end > blocks.size()) [[unlikely]] invalidBlockOffsets();
+  InputStream input(blocks.data() + start, blocks.data() + end);
+  decodeTermBlock<true>(input, blocks.data() + end);
+  if (proof.through < 0) {
+    proof.through = 0;
+    return;
+  }
+  // Keep the parsed header once this block survives a switch and is used again.
+  proof.header = {startingTerm, termHashes, prefixLens, suffixLens, suffixBlob, metadataRuns, blockLimit,
+                  startingOrd, locOfDocsForTermBlock, locOfPositionsForTermBlock, maxOrdInBlock,
+                  pulsedMask, suffixBytesTotal, blockPrefixLen};
+}
+
+void TermsEnum::advanceUnprovedLocalOrd(int32_t local) {
+  assert(ordInBlock < local && local <= maxOrdInBlock);
+  const char* suffix = suffixCursor;
+  const char* end = suffixBlob + suffixBytesTotal;
+  auto* term = (char*)currTerm.data();
+  uint32_t length = currTerm.size();
+  uint32_t pendingStart = length;
+  const char* pending = suffix;
+  for (int32_t ordinal = ordInBlock; ordinal < local; ++ordinal) {
+    uint32_t retained = blockPrefixLen + (uint8_t)prefixLens[ordinal];
+    uint32_t bytes = (uint8_t)suffixLens[ordinal];
+    if (retained > length || retained + bytes > PackedTerm::MAX_LEN || bytes > (uint64_t)(end - suffix)) [[unlikely]] {
+      throw SegmentCorruptError("term length exceeds its view");
+    }
+    // Copy the part of the previous suffix that survives the next term.
+    if (retained > pendingStart) copyIntoTerm(term + pendingStart, pending, retained - pendingStart);
+    pending = suffix;
+    pendingStart = retained;
+    suffix += bytes;
+    length = retained + bytes;
+  }
+  copyIntoTerm(term + pendingStart, pending, length - pendingStart);
+  currTerm.setSize(length);
+  suffixCursor = suffix;
+  ordInBlock = local;
+  sharedLen = 0;
+}
+
 void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
   if (targetOrd < 0 || targetOrd >= totals.numTerms) throw SegmentCorruptError("column ordinal exceeds dictionary");
   if (targetOrd < startingOrd || targetOrd > startingOrd + maxOrdInBlock) {

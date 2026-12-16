@@ -24,13 +24,9 @@ RetrievalBatch::NumericArrayPlan::Window RetrievalBatch::NumericArrayPlan::nextW
   uint64_t first = cursor.begin(intervals);
   uint64_t base = NumericPointBlock::blockBase(first);
   auto locator = block(base, info);
-  uint32_t end = (uint32_t)(cursor.take(intervals, base + blockSize, remaining) - base);
-  while (remaining && end < blockSize && cursor.interval < intervals.size() &&
-         intervals[cursor.interval].begin < base + blockSize) {
-    auto start = intervals[cursor.interval].begin;
-    if (!locator.touches(end, (uint32_t)(start - base))) break;
-    end = (uint32_t)(cursor.take(intervals, base + blockSize, remaining) - base);
-  }
+  auto end = (uint32_t)(cursor.takeTouching(intervals, base + blockSize, remaining, [&](uint64_t end, uint64_t start) {
+    return locator.touches((uint32_t)(end - base), (uint32_t)(start - base));
+  }) - base);
   return {this, info, base, first, cursor.next, firstInterval, locator.window((uint32_t)(first - base), end)};
 }
 

@@ -140,6 +140,18 @@ struct RetrievalBatch::ValueIntervals {
       return next;
     }
 
+    template<class Touches>
+    uint64_t takeTouching(std::span<const ValueInterval> intervals, uint64_t limit, uint32_t& remaining,
+                          Touches&& touches) {
+      auto end = take(intervals, limit, remaining);
+      while (remaining && end < limit && interval < intervals.size()) {
+        auto start = begin(intervals);
+        if (start >= limit || !touches(end, start)) break;
+        end = take(intervals, limit, remaining);
+      }
+      return end;
+    }
+
     std::pair<uint64_t, Cursor> split(std::span<const ValueInterval> intervals, uint64_t end) const;
   };
 
@@ -153,6 +165,15 @@ struct RetrievalBatch::ValueIntervals {
     NumericPointBlock block() const { return plan.ends->block((uint32_t)index, descriptor); }
     void narrow() {
       extent = block().window(plan.endpointRanks[first] % blockSize, plan.endpointRanks[end - 1] % blockSize + 1);
+    }
+    std::optional<std::array<EndpointWindow, 2>> split() const {
+      if (end == first + 1) return {};
+      auto left = *this;
+      auto right = left;
+      left.end = right.first = first + (end - first) / 2;
+      left.narrow();
+      right.narrow();
+      return std::array{left, right};
     }
     ReadRange range() const {
       return plan.core.part(plan.ends->payload(), PartKind::COLUMN_INDEX)

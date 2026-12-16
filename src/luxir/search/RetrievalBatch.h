@@ -44,32 +44,42 @@ private:
   friend struct test::RetrievalFrontierTest;
   using BlockExtent = TermsEnum::BlockExtent;
 
-  struct Miss {
+  struct TermKey {
     PostingsReader* reader;
     const DecodedFieldRecord* field;
     int32_t block;
     int32_t ordinal;
     Destination destination;
+  };
+
+  struct Miss : TermKey {
     BlockExtent extent;
-    bool array = false; // Part of the coordinator's bounded DIRECT tile.
+
+    Miss(PostingsReader* reader, const DecodedFieldRecord* field, int32_t block, int32_t ordinal,
+         Destination destination, BlockExtent extent)
+        : TermKey{reader, field, block, ordinal, destination}, extent(extent) {}
   };
 
   class Frontier;
-  struct DirectArrayRun;
-  struct DirectArrayState;
+  struct OrdinalArrayRun;
+  struct OrdinalArrayState;
+  class OrdinalArrayTile;
   class ArrayReadBudget;
-  using DirectArrayRuns = std::pmr::list<DirectArrayRun>;
-  struct DeleteDirectArrays { void operator()(DirectArrayState* state) const noexcept; };
-  void enqueueDirectArrays(DirectArrayRun&& run);
-  template<class Item, class Range, class Consume, class Split>
-  void readArrayStage(std::span<const Item> items, const Range& range, const Consume& consume, const Split& split);
-  void resolveArrayEnds(DirectArrayRuns& arrays);
+  using OrdinalArrayRuns = std::pmr::list<OrdinalArrayRun>;
+  struct DeleteOrdinalArrays { void operator()(OrdinalArrayState* state) const noexcept; };
+  void enqueueOrdinalArrays(OrdinalArrayRun&& run);
+  template<class Item, class Range, class Consume, class Split, class Probe = std::nullptr_t>
+  void readArrayStage(std::span<const Item> items, const Range& range, const Consume& consume, const Split& split,
+                      const Probe& probe = {});
+  void resolveArrayEnds(OrdinalArrayRuns& arrays);
   template<class Prepare, class Consume>
   std::exception_ptr readAttempt(ReadScope& scope, bool retryPinLimit, const Prepare& prepare, const Consume& consume);
   struct StoredRun;
   struct StoredScratch;
   struct StoredState;
   struct OrdinalRun;
+  void resolveFiniteOrdinals(std::pmr::vector<OrdinalRun>& points, OrdinalArrayTile& tile,
+                             std::pmr::vector<Miss>& misses);
   struct OrdinalState;
   struct OrdinalPreload;
   struct SparsePresence;
@@ -87,7 +97,7 @@ private:
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
   std::unique_ptr<NumericState, DeleteNumeric> numeric; // Created on the first deferred numeric run.
-  std::unique_ptr<DirectArrayState, DeleteDirectArrays> directArrays; // Allocated on the first array handoff.
+  std::unique_ptr<OrdinalArrayState, DeleteOrdinalArrays> ordinalArrays; // Allocated on the first array handoff.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
@@ -158,14 +168,14 @@ private:
   void prepareStored(StoredRun& run, Frontier& reads, Frontier* persistent);
   bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
   void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored,
-             std::pmr::vector<OrdinalRun>& ordinals, DirectArrayRuns& arrays);
-  void writePoints(TermsEnum& terms, std::span<const Miss> points);
+             std::pmr::vector<OrdinalRun>& ordinals, OrdinalArrayRuns& arrays);
+  void writePoints(TermsEnum& terms, std::span<const Miss> points, std::span<const TermKey> array = {});
 
 public:
   // One field/run on the loader's stack. Only its deferred destinations survive the loader.
   class Dictionary {
     friend class RetrievalBatch;
-    friend struct DirectArrayRun;
+    friend struct OrdinalArrayRun;
     PostingsReader& reader;
     const DecodedFieldRecord& field;
     std::optional<ReadScopeAccess::ItemRead> cover; // The cover outlives the enum.
@@ -299,7 +309,7 @@ public:
     Destination::Writer writer; // Null selects IP conversion in deferred work.
     std::string_view source; // Stable schema name for deferred IP conversion.
   };
-  void loadDirectArrays(PostingsReader& reader, const DecodedFieldRecord& field,
+  void loadOrdinalArrays(PostingsReader& reader, const DecodedFieldRecord& field,
                         std::span<const uint32_t> rows, std::span<const segdoc> docs, OrdinalOutput output,
                         bool deferredOnly = false);
   struct OrdinalPresence {
@@ -329,7 +339,6 @@ public:
   void finish(OrdinalMisses misses, bool knownPresent);
   bool cancellable() const;
   void checkCancelled() const;
-  ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
 private:
   Miss missingTerm(Dictionary& dictionary, int32_t ordinal, Destination destination);
 

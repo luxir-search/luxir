@@ -52,7 +52,7 @@ public:
   }
 };
 
-struct RetrievalBatch::DirectArrayRun {
+struct RetrievalBatch::OrdinalArrayRun {
   static constexpr uint32_t tileValues = 4096;
   static constexpr size_t tileWindows = 128;
 
@@ -66,8 +66,9 @@ struct RetrievalBatch::DirectArrayRun {
   std::optional<ValueIntervals> plan; // Constructed only while the run's address is stable.
   std::optional<Miss> firstKey; // The one decoded key at the local dictionary hole.
   Cursor decoded;
+  std::optional<OrdColReader::Points::CheckedBlock> previous; // Last copied prediction, including across handoffs.
 
-  DirectArrayRun(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+  OrdinalArrayRun(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
                  std::span<const segdoc> docs, OrdinalOutput output, std::pmr::memory_resource& memory);
 
   bool membershipPending() const { return input.field.docsBitmap() && !input.rows.empty(); }
@@ -84,43 +85,65 @@ struct RetrievalBatch::DirectArrayRun {
   void ownRows();
 
   struct Window {
-    DirectArrayRun& run;
+    OrdinalArrayRun& run;
     Cursor start;
     uint64_t past;
     OrdColReader::Points::Value packed;
+    std::optional<OrdColReader::Points::CheckedBlock> prediction;
 
+    uint64_t firstBlock() const { return start.begin(run.input.intervals) / OrdColReader::BLOCK_SIZE; }
+    bool needsRecord() const { return run.points.predicted() && !prediction; }
     ReadRange range() const;
+    void copyPrediction(ReadView record);
     std::array<Window, 2> split() const;
 
     bool decode(RetrievalBatch& batch, ReadView bytes, auto&& visit) const {
+      assert(!needsRecord());
       auto view = packed.window.bind(bytes);
-      uint32_t used = 0;
-      auto slices = std::span(run.input.intervals);
-      for (size_t group = start.interval; group < slices.size() && slices[group].begin < past; ++group) {
-        const auto& interval = slices[group];
-        for (auto rank = std::max(start.next, interval.begin); rank < std::min(past, interval.end); ++rank) {
-          if (!(used++ & 127)) batch.checkCancelled();
-          auto destination = run.destination(group, rank);
-          if (!visit(run.points.directOrd((int64_t)rank, view), destination)) return false;
+      auto walk = [&](auto&& ordinalAt) {
+        uint32_t used = 0;
+        auto slices = std::span(run.input.intervals);
+        for (size_t group = start.interval; group < slices.size() && slices[group].begin < past; ++group) {
+          const auto& interval = slices[group];
+          for (auto rank = std::max(start.next, interval.begin); rank < std::min(past, interval.end); ++rank) {
+            if (!(used++ & 127)) batch.checkCancelled();
+            if (!visit(ordinalAt(rank), run.destination(group, rank))) return false;
+          }
         }
+        return true;
+      };
+      if (prediction) {
+        auto base = prediction->block() * OrdColReader::BLOCK_SIZE;
+        return walk([&](uint64_t rank) {
+          auto local = (uint32_t)(rank - base);
+          return run.points.predictedOrd(local, *prediction, view.select64(local));
+        });
       }
-      return true;
+      return walk([&](uint64_t rank) { return run.points.directOrd((int64_t)rank, view); });
     }
   };
 
-  Window nextWindow(RetrievalBatch& batch, Cursor& cursor, uint32_t& remaining);
+  uint64_t blockAt(const Cursor& cursor) const {
+    return cursor.begin(input.intervals) / OrdColReader::BLOCK_SIZE;
+  }
+  bool needsRecord(const Cursor& cursor) const {
+    return points.predicted() && (!previous || previous->block() != blockAt(cursor));
+  }
+  Window selectRecord(RetrievalBatch& batch, Cursor& cursor, uint32_t& remaining);
+  Window nextWindow(RetrievalBatch& batch, Cursor& cursor, uint32_t& remaining,
+                    const OrdColReader::Points::CheckedBlock* prediction, uint64_t limit = UINT64_MAX);
   Destination destination(size_t group, uint64_t rank);
   void advance();
 };
 
-struct RetrievalBatch::DirectArrayState {
-  DirectArrayRuns runs;
-  explicit DirectArrayState(std::pmr::memory_resource& memory) : runs(&memory) {}
+struct RetrievalBatch::OrdinalArrayState {
+  OrdinalArrayRuns runs;
+  explicit OrdinalArrayState(std::pmr::memory_resource& memory) : runs(&memory) {}
 };
 
-template<class Item, class Range, class Consume, class Split>
+template<class Item, class Range, class Consume, class Split, class Probe>
 void RetrievalBatch::readArrayStage(std::span<const Item> items, const Range& range, const Consume& consume,
-                                    const Split& split) {
+                                    const Split& split, const Probe& probe) {
   bool limited = req.hasReadPinLimit();
   auto read = [&](std::span<const Item> group) {
     auto temporary = req.makeReadScope();
@@ -132,7 +155,9 @@ void RetrievalBatch::readArrayStage(std::span<const Item> items, const Range& ra
       for (const auto& item : group) {
         checkCancelled();
         auto part = range(item);
-        auto view = limited ? pins.tryHeld(part) : pins.tryPin(part);
+        bool canProbe = true;
+        if constexpr (!std::is_same_v<Probe, std::nullptr_t>) canProbe = probe(item);
+        auto view = canProbe ? (limited ? pins.tryHeld(part) : pins.tryPin(part)) : std::nullopt;
         probes.emplace_back(view, frontier, part);
       }
     }, [&](const Frontier& frontier) {
@@ -144,23 +169,8 @@ void RetrievalBatch::readArrayStage(std::span<const Item> items, const Range& ra
       }
     });
   };
-  auto visit = [&](this auto&& retry, std::span<const Item> group) -> void {
-    if (auto error = read(group)) {
-      checkCancelled();
-      if (group.size() == 1) {
-        if (auto halves = split(group.front())) {
-          auto pieces = std::span<const Item>(*halves);
-          retry(pieces.first(1));
-          retry(pieces.last(1));
-        } else {
-          std::rethrow_exception(error);
-        }
-      } else {
-        auto middle = group.size() / 2;
-        retry(group.first(middle));
-        retry(group.subspan(middle));
-      }
-    }
+  auto visit = [&](std::span<const Item> group) {
+    splitRefusedRead(group, read, split, [&] { checkCancelled(); });
   };
   auto fitSingle = [&](this auto&& fit, const Item& item) -> void {
     checkCancelled();

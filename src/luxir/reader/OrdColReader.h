@@ -130,42 +130,36 @@ private:
     return present;
   }
 
-  [[gnu::always_inline]] void open(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
-                                  auto&& readMetadata, const char* bound = nullptr) {
+  void openLayout(const DecodedFieldRecord& fieldInfo) {
     const auto* ord = fieldInfo.ordColumn();
     if (!ord) missingColumn(fieldInfo, "ordinal");
     mode = ord->mode;
     indexing = ord->indexing;
     width = OrdColumnFormat::width(fieldInfo.indexedTotals().numTerms);
     mask = LinearPack::mask32(width);
-    if (bound) {
-      assert(fieldInfo.docsWithField == maxDoc || indexing == field_parts::OrdIndexing::DOC_ID);
-      blocks = bound;
-      if (mode == field_parts::OrdMode::PREDICTED) blockMeta = bound + ord->valuesBytes;
-    } else {
-      blocks = reader.core().slice(ord->values(), PartKind::COLUMN).data();
-      if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
-        blockMeta = readMetadata(metadata).data();
-      }
-    }
-    endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
 public:
   OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : docs(reader, fieldInfo), values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
         array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    open(reader, fieldInfo, [&](field_parts::Slice metadata) {
-      return reader.core().slice(metadata, PartKind::COLUMN_INDEX);
-    });
+    openLayout(fieldInfo);
+    blocks = reader.core().slice(fieldInfo.ordColumn()->values(), PartKind::COLUMN).data();
+    if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
+      blockMeta = reader.core().slice(metadata, PartKind::COLUMN_INDEX).data();
+    }
+    endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
-  OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, auto&& readMetadata,
-               const char* bound = nullptr)
-      : docs(bound ? DocsReader(fieldInfo.docsWithField, reader.maxDoc()) : DocsReader(reader, fieldInfo)),
+  // The caller protects the adjacent values and prediction records for this document-addressed read.
+  OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, const char* bound)
+      : docs(fieldInfo.docsWithField, reader.maxDoc()), blocks(bound),
         values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
         array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    open(reader, fieldInfo, readMetadata, bound);
+    openLayout(fieldInfo);
+    assert(bound && !fieldInfo.endValueRanks());
+    assert(fieldInfo.docsWithField == maxDoc || indexing == field_parts::OrdIndexing::DOC_ID);
+    if (mode == field_parts::OrdMode::PREDICTED) blockMeta = bound + fieldInfo.ordColumn()->valuesBytes;
   }
 
   // Raw direct view used by low-level codecs and format tests.
@@ -173,9 +167,6 @@ public:
       : docs(numDocs), blocks(encoded), values(numDocs), maxDoc(numDocs),
         mode(field_parts::OrdMode::DIRECT), indexing(field_parts::OrdIndexing::DOC_ID),
         width(width), mask(LinearPack::mask32(width)) {}
-
-  // A DIRECT encoded value stream with caller-protected payload.
-  OrdColReader(const Points& points, ReadView payload);
 
   int64_t numValues() const noexcept {
     return values;
@@ -316,8 +307,9 @@ public:
     }, docsOut, ordsOut);
   }
 
-  class BulkOrds {
-    const OrdColReader& col;
+  template<class Stream>
+  class BulkValues {
+    const Stream& col;
     int64_t decodedStart = -1;
     int64_t decodedEnd = -1;
     uint32_t decoded[BULK_SIZE];
@@ -329,7 +321,7 @@ public:
     }
 
   public:
-    explicit BulkOrds(const OrdColReader& col) : col(col) {}
+    explicit BulkValues(const Stream& col) : col(col) {}
 
     uint32_t rawAt(int64_t index) {
       assert(index >= 0 && index < col.encodedValues());
@@ -343,6 +335,7 @@ public:
       return (int32_t)ord;
     }
   };
+  using BulkOrds = BulkValues<OrdColReader>;
 
 public:
   static int32_t configuredBulkMinHits() {
@@ -445,43 +438,35 @@ public:
     }
   };
 
-  static void getValues(PostingsReader& postingsReader,
-                        const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedIds,
-                        auto&& callback, auto&&... readMetadata) {
-    OrdColReader reader(postingsReader, fieldInfo, readMetadata...);
-    Iterator iter(reader);
-    int32_t found = -1;
-    size_t inputIndex = 0;
-    for (int32_t doc : sortedIds) {
-      if (found < doc) found = iter.advance(doc);
-      if (found == doc) {
-        if (!reader.multiValued()) {
-          callback(inputIndex, doc, iter.value(), 0, 1);
-        } else {
-          auto [start, end] = reader.getStartEndValueRank(iter.rank());
-          for (int64_t i = 0; i < end - start; i++) {
-            callback(inputIndex, doc, iter.values().valueAt(start + i), i, end - start);
-          }
-        }
-      } else if (found == ENDDOC) {
-        break;
-      }
-      inputIndex++;
-    }
-  }
-
+  template<bool BulkPredicted = false>
   static void getSingleValues(PostingsReader& postingsReader,
                               const DecodedFieldRecord& fieldInfo,
                               std::ranges::input_range auto&& sortedIds,
-                              auto&& callback, auto&&... readMetadata) {
-    OrdColReader reader(postingsReader, fieldInfo, readMetadata...);
+                              auto&& callback) {
+    OrdColReader reader(postingsReader, fieldInfo);
     assert(!reader.multiValued());
-    size_t inputIndex = 0;
-    for (int32_t doc : sortedIds) {
-      int32_t ord = reader.ordAt(doc);
-      if (ord != 0) callback(inputIndex, doc, ord);
-      inputIndex++;
+    auto visit = [&](auto&& valueAt) {
+      size_t inputIndex = 0;
+      for (int32_t doc : sortedIds) {
+        int32_t ord = valueAt(doc);
+        if (ord != 0) callback(inputIndex, doc, ord);
+        inputIndex++;
+      }
+    };
+    if constexpr (BulkPredicted && std::ranges::random_access_range<decltype(sortedIds)> &&
+                  std::ranges::sized_range<decltype(sortedIds)>) {
+      auto size = std::ranges::size(sortedIds);
+      if (reader.mode == field_parts::OrdMode::PREDICTED && reader.indexing == field_parts::OrdIndexing::DOC_ID &&
+          size >= BULK_SIZE / 2) {
+        auto first = std::ranges::begin(sortedIds);
+        if ((uint64_t)(first[size - 1] - *first) + 1 <= 2 * size) {
+          BulkOrds ords(reader);
+          visit([&](int32_t doc) { return ords.valueAt(doc); });
+          return;
+        }
+      }
     }
+    visit([&](int32_t doc) { return reader.ordAt(doc); });
   }
 
 
@@ -532,6 +517,8 @@ class OrdColReader::Points {
 public:
   class Cursor;
   class Projection;
+  class DirectValues;
+  class ArrayPrediction;
 
   struct Value {
     LinearPack::Window window;
@@ -579,6 +566,8 @@ public:
     return {window, values.subSlice(window.offset, window.bytes)};
   }
 
+  uint64_t valueCount() const { return count; }
+
   field_parts::Slice metadataSlice() const { return metadata; }
 
   field_parts::Slice recordSlice(uint64_t block) const {
@@ -595,6 +584,7 @@ public:
     friend class Points;
     friend class Cursor;
     friend class Projection;
+    friend class ArrayPrediction;
     PredictedBlockInfo info;
     uint64_t number = UINT64_MAX; // Sentinel for an unbound cursor only.
     uint32_t bitsMask;
@@ -615,7 +605,7 @@ public:
     return block.info.payloadOffset + LinearPack::packedByteSize(span, block.info.bits);
   }
 
-  CheckedBlock decodeRecord(uint64_t block, ReadView record, const CheckedBlock* previous = nullptr) const {
+  CheckedBlock decodeRecordBounds(uint64_t block, ReadView record) const {
     if (block >= metadata.bytes / sizeof(PredictedBlockInfo) ||
         record.size() != sizeof(PredictedBlockInfo) || !record.data()) [[unlikely]] {
       invalid("prediction record view does not match its extent");
@@ -630,7 +620,13 @@ public:
     if (bytes > values.bytes - info.payloadOffset) [[unlikely]] {
       invalid("prediction block exceeds the payload");
     }
-    uint64_t end = info.payloadOffset + bytes;
+    return CheckedBlock(info, block);
+  }
+
+  CheckedBlock decodeRecord(uint64_t block, ReadView record, const CheckedBlock* previous = nullptr) const {
+    auto current = decodeRecordBounds(block, record);
+    const auto& info = current.record();
+    uint64_t end = predictionEnd(current);
     if ((!block && info.payloadOffset) ||
         (block + 1 == metadata.bytes / sizeof(info) && end != values.bytes) ||
         (previous &&
@@ -638,7 +634,7 @@ public:
           (block + 1 == previous->number && end != previous->info.payloadOffset)))) [[unlikely]] {
       invalid("discontinuous prediction payload");
     }
-    return CheckedBlock(info, block);
+    return current;
   }
 
   class Predictions {
@@ -678,6 +674,14 @@ public:
     return {window, values.subSlice(block.info.payloadOffset + window.offset, window.bytes)};
   }
 
+  Value residualWindow(uint64_t first, uint64_t end, const CheckedBlock& block) const {
+    uint64_t base = block.number * BLOCK_SIZE;
+    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - base);
+    if (first < base || first >= end || end - base > span) [[unlikely]] invalid("invalid residual window");
+    auto window = LinearPack::window(span, first - base, end - base, block.info.bits);
+    return {window, values.subSlice(block.info.payloadOffset + window.offset, window.bytes)};
+  }
+
   int32_t directOrd(int64_t index, const LinearPack::PackedView& view) const {
     return checkedOrd(view.select64(index));
   }
@@ -694,15 +698,29 @@ public:
   }
 };
 
-inline OrdColReader::OrdColReader(const Points& points, ReadView payload)
-    : docs(0), blocks(payload.data()), values((int64_t)points.count), mode(field_parts::OrdMode::DIRECT),
-      indexing(field_parts::OrdIndexing::RANK), width(points.width), mask(LinearPack::mask32(width)) {
-  if (points.predicted() || !points.positiveEntries() || points.count > INT64_MAX ||
-      payload.size() != points.values.bytes ||
-      (width && (points.count > (UINT64_MAX - 7) / width || (points.count * width + 7) / 8 > payload.size()))) [[unlikely]] {
-    points.invalid("invalid bound DIRECT ordinal payload");
+// A value stream over a protected DIRECT payload, independent of document membership.
+class OrdColReader::Points::DirectValues {
+  const Points& points;
+  ReadView payload;
+  uint32_t mask;
+
+public:
+  DirectValues(const Points& points, ReadView payload)
+      : points(points), payload(payload), mask(LinearPack::mask32(points.width)) {
+    if (points.predicted() || !points.positiveEntries() || points.count > INT64_MAX ||
+        payload.size() != points.values.bytes ||
+        (points.width && (points.count > (UINT64_MAX - 7) / points.width ||
+                          (points.count * points.width + 7) / 8 > payload.size()))) [[unlikely]] {
+      points.invalid("invalid bound DIRECT ordinal payload");
+    }
   }
-}
+
+  int64_t encodedValues() const { return (int64_t)points.count; }
+
+  void unpack(int64_t start, uint32_t count, uint32_t* out) const {
+    LinearPack::unpack128(payload.data(), (uint64_t)start, count, points.width, mask, out);
+  }
+};
 
 // A checked ordinal stream backed by supplied whole views.
 class OrdColReader::Points::Projection {

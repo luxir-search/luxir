@@ -9,6 +9,85 @@
 
 namespace luxir {
 
+// Decode the selected value run before visiting the dictionary.
+class OrdColReader::Points::ArrayPrediction {
+  const Points& points;
+  ReadView payload, metadata;
+  CheckedBlock current;
+  uint64_t decodedStart = UINT64_MAX; // Global rank of the cached unpacked run.
+  uint32_t decoded[BULK_SIZE];
+
+  void seek(uint64_t block) {
+    if (current.block() == block) return;
+    if (block >= metadata.size() / sizeof(PredictedBlockInfo)) [[unlikely]] {
+      points.invalid("prediction block outside the column");
+    }
+    auto at = block * sizeof(PredictedBlockInfo);
+    current = points.decodeRecordBounds(block, metadata.subspan(at, sizeof(PredictedBlockInfo)));
+  }
+
+  uint32_t boundedOrdinal(uint64_t value) const {
+    // Defer the check until visitation so only selected ordinals can fail it.
+    return value - 1 <= points.ordinalRange ? (uint32_t)value : 0;
+  }
+
+  void reconstructRun(const PredictedBlockInfo& info, uint32_t rank, uint32_t count) {
+    constexpr uint64_t slopeLimit = INT64_MAX / (BLOCK_SIZE - 1);
+    if ((uint64_t)info.scaledSlope + slopeLimit <= 2 * slopeLimit) {
+      uint64_t intercept = (uint64_t)info.intercept;
+      for (uint32_t i = 0; i < count; ++i) {
+        int64_t prediction = ((int64_t)(rank + i) * info.scaledSlope) >> OrdColumnFormat::BLOCK_SLOPE_SHIFT;
+        decoded[i] = boundedOrdinal(intercept + (uint64_t)prediction + decoded[i]);
+      }
+    } else {
+      for (uint32_t i = 0; i < count; ++i) decoded[i] = boundedOrdinal(reconstruct(info, rank + i, decoded[i]));
+    }
+  }
+
+public:
+  ArrayPrediction(const Points& points, ReadView payload, ReadView metadata)
+      : points(points), payload(payload), metadata(metadata) {
+    if (!points.predicted() || !points.positiveEntries() || payload.size() != points.values.bytes ||
+        metadata.size() != points.metadata.bytes) [[unlikely]] {
+      points.invalid("invalid bound predicted ordinal parts");
+    }
+  }
+
+  [[gnu::noinline]] std::span<const uint32_t> valuesAt(uint64_t first, uint64_t end, bool bulk) {
+    static_assert(BLOCK_SIZE % BULK_SIZE == 0);
+    assert(first < end);
+    if (end > points.count) [[unlikely]] points.invalid("encoded index outside the column");
+    uint64_t runStart = first / BULK_SIZE * BULK_SIZE;
+    uint32_t runOffset = (uint32_t)(first - runStart);
+    if (decodedStart == runStart) return {decoded + runOffset, (size_t)std::min<uint64_t>(end - first, BULK_SIZE - runOffset)};
+
+    seek(first / BLOCK_SIZE);
+    const auto& info = current.record();
+    uint32_t rank = (uint32_t)(first % BLOCK_SIZE);
+    const char* base = info.bits ? payload.data() + info.payloadOffset : nullptr;
+    if (bulk) {
+      uint32_t count = (uint32_t)std::min<uint64_t>(BULK_SIZE, points.count - runStart);
+      uint32_t aligned = rank - runOffset;
+      LinearPack::unpack128(base, aligned, count, info.bits, current.mask(), decoded);
+      reconstructRun(info, aligned, count);
+      decodedStart = runStart;
+      return {decoded + runOffset, (size_t)std::min<uint64_t>(end - first, count - runOffset)};
+    }
+
+    uint32_t count = (uint32_t)std::min<uint64_t>({end - first, BLOCK_SIZE - rank, BULK_SIZE});
+    auto mask = current.mask();
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t residual = info.bits ? LinearPack::select32(base, rank + i, info.bits, mask) : 0;
+      decoded[i] = boundedOrdinal(reconstruct(info, rank + i, residual));
+    }
+    decodedStart = UINT64_MAX;
+    return {decoded, count};
+  }
+
+  [[noreturn]] void invalidOrdinal() const { points.invalid("encoded ordinal outside the dictionary"); }
+};
+
+
 namespace retrieval {
 
 struct RankOrdinalViews {
@@ -125,9 +204,10 @@ template void loadMappedRankOrdinals<IpValueOutput>(SearchRequest&, PostingsRead
     std::span<const RowIndex>, std::span<const segdoc>, std::span<std::string_view>, std::span<api::ArrStr>,
     uint8_t*, std::pmr::memory_resource&, const IpValueOutput&);
 
-struct DirectArrayViews {
+struct OrdinalArrayViews {
   ReadView ends;
   ReadView ordinals;
+  ReadView predictions;
   std::array<ReadView, 2> dictionary;
 };
 
@@ -160,15 +240,15 @@ struct ArrayMembership {
     size_t i = 0;
     for (; i < rows.size() && !contains(docs[rows[i]].docId()); ++i) {
       if (exhausted()) return {};
-      if (!(i & 127) && control.stopRequested()) [[unlikely]] control.check();
+      if (!(i & 127)) control.check();
     }
     return rows.subspan(i);
   }
 };
 
 template<class Output>
-[[gnu::noinline]] static void projectDirectArrays(SearchRequest& req, PostingsReader& reader,
-    const DecodedFieldRecord& field, const DirectArrayViews& views, ArrayMembership& membership,
+[[gnu::noinline]] static void projectOrdinalArrays(SearchRequest& req, PostingsReader& reader,
+    const DecodedFieldRecord& field, const OrdinalArrayViews& views, ArrayMembership& membership,
     std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
     std::pmr::memory_resource& memory, const Output& output) {
   auto& core = reader.core();
@@ -177,17 +257,15 @@ template<class Output>
   ends.requireLast(field.numValues, endContext, "last end-value rank differs from the number of values");
   MonoReader::BoundedPairs endpoints(ends, endContext);
   OrdColReader::Points points(field, core, reader.maxDoc());
-  OrdColReader column(points, views.ordinals);
-  OrdColReader::BulkOrds ordinals(column);
   auto pool = MemPool::threadLocalPoolGuard();
   TermsEnum terms(pool.pool(), reader, field, TermsEnum::Exact());
   TermsEnum::BoundedOrdinals dictionaryBounds;
   const auto dictionaryBlocks = views.dictionary[0];
   const char* dictionaryOffsets = views.dictionary[1].data();
   auto check = [&] {
-    if (req.control.stopRequested()) [[unlikely]] req.control.check();
+    if (req.control.observe() != RequestControl::StopReason::NONE) [[unlikely]] req.control.check();
   };
-  auto project = [&]<bool Sparse, bool Poll> {
+  auto project = [&]<bool Sparse, bool Poll>(auto&& visitValues) {
     uint32_t visited = 0;
     auto poll = [&] {
       if constexpr (Poll) if (!(visited++ & 127)) check();
@@ -216,25 +294,53 @@ template<class Output>
       if ((uint64_t)(end - start) > SIZE_MAX / sizeof(std::string_view)) throw std::bad_array_new_length();
       std::span<const std::string_view> unpublished;
       auto* values = api::build::allocArray(unpublished, (size_t)(end - start), memory);
-      for (auto at = start; at < end; ++at) {
-        poll();
-        int32_t ord = (int32_t)(ordinals.rawAt(at) - 1);
-        terms.seekOrdBounded(ord, dictionaryBlocks, dictionaryOffsets, dictionaryBounds);
+      visitValues((uint64_t)start, (uint64_t)end, poll, [&](int32_t ordinal) {
+        terms.seekOrdBounded(ordinal - 1, dictionaryBlocks, dictionaryOffsets, dictionaryBounds);
         *values++ = outputTerm((std::string_view)terms.term(), memory, output);
-      }
+      });
       if constexpr (Poll) check();
       multiple[row].v = unpublished;
       previousDoc = doc;
       previousRow = row;
     }
   };
-  auto walk = [&]<bool Poll> {
-    if (field.docsBitmap()) project.template operator()<true, Poll>();
-    else project.template operator()<false, Poll>();
+  auto walk = [&]<bool Poll>() {
+    auto run = [&](auto&& visitValues) {
+      if (field.docsBitmap()) project.template operator()<true, Poll>(visitValues);
+      else project.template operator()<false, Poll>(visitValues);
+    };
+    if (points.predicted()) {
+      OrdColReader::Points::ArrayPrediction ordinals(points, views.ordinals, views.predictions);
+      bool clustered = rows.size() >= 16 &&
+          (uint64_t)(docs[rows.back()].docId() - docs[rows.front()].docId()) + 1 <= 2 * rows.size();
+      run([&](uint64_t start, uint64_t end, const auto& poll, const auto& emit) {
+        bool bulk = clustered || end - start >= OrdColReader::BULK_SIZE / 2;
+        while (start < end) {
+          auto values = ordinals.valuesAt(start, end, bulk);
+          for (uint32_t ordinal : values) {
+            poll();
+            if (!ordinal) [[unlikely]] ordinals.invalidOrdinal();
+            emit((int32_t)ordinal);
+          }
+          start += values.size();
+        }
+      });
+    } else {
+      OrdColReader::Points::DirectValues column(points, views.ordinals);
+      OrdColReader::BulkValues ordinals(column);
+      run([&](uint64_t start, uint64_t end, const auto& poll, const auto& emit) {
+        for (auto at = start; at < end; ++at) {
+          poll();
+          emit((int32_t)ordinals.rawAt((int64_t)at));
+        }
+      });
+    }
   };
   try {
-    if (req.control.stopToken().stop_possible()) walk.template operator()<true>();
-    else walk.template operator()<false>();
+    check();
+    if (req.control.stopToken().stop_possible() || req.control.stopDeadline() != RequestControl::Clock::time_point::max()) {
+      walk.template operator()<true>();
+    } else walk.template operator()<false>();
   } catch (const InputStream::DataError& error) {
     throw SegmentCorruptError(error.what());
   }
@@ -242,7 +348,7 @@ template<class Output>
 }
 
 template<class Output>
-void loadMappedDirectArrays(SearchRequest& req, PostingsReader& reader, const DecodedFieldRecord& field,
+void loadMappedOrdinalArrays(SearchRequest& req, PostingsReader& reader, const DecodedFieldRecord& field,
     std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
     std::pmr::memory_resource& memory, const Output& output) {
   auto& core = reader.core();
@@ -250,25 +356,28 @@ void loadMappedDirectArrays(SearchRequest& req, PostingsReader& reader, const De
   if (auto bitmap = field.docsBitmap()) {
     rows = membership.firstPresent(core.slice(bitmap, PartKind::DOCS_BITMAP), rows, docs, req.control);
     if (rows.empty()) {
-      if (req.control.stopRequested()) [[unlikely]] req.control.check();
+      if (req.control.observe() != RequestControl::StopReason::NONE) [[unlikely]] req.control.check();
       return;
     }
   }
-  DirectArrayViews views{core.slice(field.endValueRanks(), PartKind::COLUMN_INDEX),
-                         core.slice(field.ordColumn()->values(), PartKind::COLUMN),
+  auto values = field.ordColumn()->values();
+  auto metadata = field.ordBlockMetadata(reader.maxDoc());
+  OrdinalArrayViews views{core.slice(field.endValueRanks(), PartKind::COLUMN_INDEX),
+                         values ? core.slice(values, PartKind::COLUMN) : ReadView(),
+                         metadata ? core.slice(metadata, PartKind::COLUMN_INDEX) : ReadView(),
                          core.adjacentSlices(arrayDictionary(field))};
-  projectDirectArrays(req, reader, field, views, membership, rows, docs, multiple, memory, output);
+  projectOrdinalArrays(req, reader, field, views, membership, rows, docs, multiple, memory, output);
 }
 
-template void loadMappedDirectArrays<NativeValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
+template void loadMappedOrdinalArrays<NativeValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
     std::span<const RowIndex>, std::span<const segdoc>, std::span<api::ArrStr>, std::pmr::memory_resource&,
     const NativeValueOutput&);
-template void loadMappedDirectArrays<IpValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
+template void loadMappedOrdinalArrays<IpValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
     std::span<const RowIndex>, std::span<const segdoc>, std::span<api::ArrStr>, std::pmr::memory_resource&,
     const IpValueOutput&);
 
 template<class Output>
-static bool tryDirectArrays(SearchRequest& req, PostingsReader& reader, const DecodedFieldRecord& field,
+static bool tryOrdinalArrays(SearchRequest& req, PostingsReader& reader, const DecodedFieldRecord& field,
     std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
     std::pmr::memory_resource& memory, const Output& output) try {
   if (req.hasReadPinLimit() || req.testForceOrdinalPoints) return false;
@@ -283,7 +392,7 @@ static bool tryDirectArrays(SearchRequest& req, PostingsReader& reader, const De
     }
     return ticket;
   };
-  DirectArrayViews views;
+  OrdinalArrayViews views;
   auto bind = [&](field_parts::Slice slice, PartKind kind, ReadView& view) {
     if (!slice.bytes) return true;
     auto part = core.part(slice, kind);
@@ -308,11 +417,25 @@ static bool tryDirectArrays(SearchRequest& req, PostingsReader& reader, const De
     ReadView view;
     if (!bind(bitmap, PartKind::DOCS_BITMAP, view)) return false;
     rows = membership.firstPresent(view, rows, docs, req.control);
-    // A bitmap-only hit still needs the checked walk to establish an empty selection.
-    if (rows.empty()) return false;
+    if (rows.empty()) {
+      req.control.check();
+      return true;
+    }
   }
-  if (!bind(field.endValueRanks(), PartKind::COLUMN_INDEX, views.ends) ||
-      !bind(field.ordColumn()->values(), PartKind::COLUMN, views.ordinals)) return false;
+  if (!bind(field.endValueRanks(), PartKind::COLUMN_INDEX, views.ends)) return false;
+  auto values = field.ordColumn()->values();
+  auto metadata = field.ordBlockMetadata(reader.maxDoc());
+  if (values.bytes && metadata.bytes) {
+    auto part = core.part(values, PartKind::COLUMN);
+    if (!part.directlyMapped() && !ticketFor(part.whole().file())) return false;
+    std::array<ReadView, 2> column;
+    const std::array parts{SegmentCore::TypedSlice{values, PartKind::COLUMN},
+                           SegmentCore::TypedSlice{metadata, PartKind::COLUMN_INDEX}};
+    if (!core.tryAdjacentSlices(pins, parts, column)) return false;
+    views.ordinals = column[0];
+    views.predictions = column[1];
+  } else if (!bind(values, PartKind::COLUMN, views.ordinals) ||
+             !bind(metadata, PartKind::COLUMN_INDEX, views.predictions)) return false;
   auto slices = arrayDictionary(field);
   if (!slices[1].slice.bytes) {
     if (!bind(slices[0].slice, slices[0].kind, views.dictionary[0])) return false;
@@ -321,23 +444,11 @@ static bool tryDirectArrays(SearchRequest& req, PostingsReader& reader, const De
     if (!part.directlyMapped() && !ticketFor(part.whole().file())) return false;
     if (!core.tryAdjacentSlices(pins, slices, views.dictionary)) return false;
   }
-  projectDirectArrays(req, reader, field, views, membership, rows, docs, multiple, memory, output);
+  projectOrdinalArrays(req, reader, field, views, membership, rows, docs, multiple, memory, output);
   return true;
 } catch (...) { rethrowStorageReadError(); }
 
 } // namespace retrieval
-
-// Keep array emission out of the scalar ID loader's inlining budget.
-[[gnu::noinline]] static void loadCachedArrays(PostingsReader& postings, const DecodedFieldRecord& info,
-    std::span<RowIndex> rows, std::span<api::ArrStr> multiple, std::pmr::memory_resource& mr,
-    const auto& docs, auto&& readMetadata, auto&& write) {
-  OrdColReader::getValues(postings, info, docs, [&](size_t idx, int32_t doc, int32_t ord, int64_t valueIdx, int64_t count) {
-    assert(doc == docs[idx] && ord > 0);
-    auto& values = multiple[rows[idx]].v;
-    if (valueIdx == 0) build::allocArray(values, count, mr);
-    write(ord, const_cast<std::string_view*>(values.data())[valueIdx]);
-  }, readMetadata);
-}
 
 template<bool Dense>
 class CheckedDirectDoc {
@@ -362,41 +473,31 @@ template<class Output>
 [[gnu::noinline]] static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord& info,
     FieldType& fieldType, std::span<RowIndex> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
     std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr,
-    const Output& output, RetrievalBatch& retrieval, RetrievalBatch::OrdinalSource* source, bool dense) {
+    const Output& output, RetrievalBatch& retrieval, RetrievalBatch::OrdinalSource& source, bool dense) {
   auto pool = MemPool::threadLocalPoolGuard();
   RetrievalBatch::Dictionary dictionary(retrieval, pool.pool(), postings, info, rows.size());
-  auto readMetadata = [&](field_parts::Slice metadata) {
-    return retrieval.readOrdinalMetadata(dictionary, metadata);
-  };
-  if (!source) {
-    auto docs = rows | std::views::transform([&](RowIndex row) { return segDocs[row].docId(); });
-    loadCachedArrays(postings, info, rows, multiple, mr, docs, readMetadata, [&](int32_t ord, std::string_view& slot) {
-      retrieval::writeOrdinal(retrieval, dictionary, ord, slot, mr, output, [&] { return fieldType.name(); });
-    });
-  } else {
-    OrdColReader ordinals(postings, info, readMetadata, source->whole);
-    auto indexed = retrieval::docOrdinalRows(rows, segDocs);
-    auto load = [&]<auto Read, bool Positive = false> [[gnu::always_inline]] (auto& values) {
-      if (multiple.empty()) {
-        retrieval::loadOrdinalRows<false, Read, Positive>(values, nullptr, fieldType, indexed, single, multiple,
-                                                          present, mr, output, retrieval, dictionary);
-      } else {
-        retrieval::loadOrdinalRows<true, Read, Positive>(values, nullptr, fieldType, indexed, single, multiple,
-                                                         present, mr, output, retrieval, dictionary);
-      }
-    };
-    if (info.ordColumn()->mode == field_parts::OrdMode::PREDICTED) {
-      OrdColReader::PointOrds values(ordinals);
-      load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::PREDICTED>>(values);
-    } else if (dense) {
-      CheckedDirectDoc<true> values(ordinals, postings, info);
-      load.template operator()<&CheckedDirectDoc<true>::ordAt, true>(values);
+  OrdColReader ordinals(postings, info, source.whole);
+  auto indexed = retrieval::docOrdinalRows(rows, segDocs);
+  auto load = [&]<auto Read, bool Positive = false> [[gnu::always_inline]] (auto& values) {
+    if (multiple.empty()) {
+      retrieval::loadOrdinalRows<false, Read, Positive>(values, nullptr, fieldType, indexed, single, multiple,
+                                                        present, mr, output, retrieval, dictionary);
     } else {
-      CheckedDirectDoc<false> values(ordinals, postings, info);
-      load.template operator()<&CheckedDirectDoc<false>::ordAt>(values);
+      retrieval::loadOrdinalRows<true, Read, Positive>(values, nullptr, fieldType, indexed, single, multiple,
+                                                       present, mr, output, retrieval, dictionary);
     }
-    source->releaseCover();
+  };
+  if (info.ordColumn()->mode == field_parts::OrdMode::PREDICTED) {
+    OrdColReader::PointOrds values(ordinals);
+    load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::PREDICTED>>(values);
+  } else if (dense) {
+    CheckedDirectDoc<true> values(ordinals, postings, info);
+    load.template operator()<&CheckedDirectDoc<true>::ordAt, true>(values);
+  } else {
+    CheckedDirectDoc<false> values(ordinals, postings, info);
+    load.template operator()<&CheckedDirectDoc<false>::ordAt>(values);
   }
+  source.releaseCover();
   retrieval.finish(dictionary);
   retrieval.checkCancelled();
 }
@@ -408,23 +509,17 @@ template<class Output>
     std::pmr::memory_resource& mr, const Output& output, RetrievalBatch& retrieval, field_parts::Slice ends) {
   auto& core = postings.core();
   auto bitmap = info.docsBitmap();
+  auto metadata = info.ordBlockMetadata(postings.maxDoc());
   bool cached = core.isCached(info.terms()->dictionaryBlocks()) || core.isCached(info.ordColumn()->values()) ||
-      (bitmap.bytes && core.isCached(bitmap));
+      (metadata.bytes && core.isCached(metadata)) || (bitmap.bytes && core.isCached(bitmap));
   if (ends) {
-    if (info.ordColumn()->mode == field_parts::OrdMode::DIRECT) {
-      if (!cached && !core.isCached(ends)) {
-        retrieval::loadMappedDirectArrays(req, postings, info, rows, segDocs, multiple, mr, output);
-      } else if (!retrieval::tryDirectArrays(req, postings, info, rows, segDocs, multiple, mr, output)) {
-        retrieval.loadDirectArrays(postings, info, rows, segDocs,
-                                   retrieval::ordinalDestination<Output>(fieldType, single, multiple, present, mr));
-      }
-      return;
+    if (!cached && !core.isCached(ends)) {
+      retrieval::loadMappedOrdinalArrays(req, postings, info, rows, segDocs, multiple, mr, output);
+    } else if (!retrieval::tryOrdinalArrays(req, postings, info, rows, segDocs, multiple, mr, output)) {
+      retrieval.loadOrdinalArrays(postings, info, rows, segDocs,
+                                  retrieval::ordinalDestination<Output>(fieldType, single, multiple, present, mr));
     }
-    if (cached || core.isCached(ends)) {
-      return loadWholeOrdinals(postings, info, fieldType, rows, segDocs, single, multiple,
-                               present, mr, output, retrieval, nullptr, false);
-    }
-    return loadMappedStrColForSegment(postings, info, fieldType, rows, segDocs, single, multiple, present, mr, output);
+    return;
   }
   if (!cached) {
     return retrieval::loadMappedRankOrdinals(req, postings, info, rows, segDocs, single, multiple, present, mr, output);
@@ -471,7 +566,7 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
       auto source = retrieval.ordinalSource(postings, *info, rows.size());
       if (source.whole) {
         return loadWholeOrdinals(postings, *info, fieldType, rows, segDocs, single, multiple,
-                                 present, mr, output, retrieval, &source, dense);
+                                 present, mr, output, retrieval, source, dense);
       }
       return retrieval::loadPointOrdinals(req, postings, *info, fieldType, rows, segDocs, single, multiple,
                                           present, mr, output, retrieval);

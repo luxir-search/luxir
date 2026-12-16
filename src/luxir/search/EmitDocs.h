@@ -244,7 +244,7 @@ inline uint8_t* allocStringColumn(luxir::api::Column& fieldCol, size_t columnSiz
 // path can fall back here when a segment predates the STORED flag.
 namespace retrieval {
 template<class Output>
-void loadMappedDirectArrays(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
+void loadMappedOrdinalArrays(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
     std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
     std::pmr::memory_resource& memory, const Output& output);
 
@@ -285,14 +285,13 @@ inline void loadMappedStrColForSegment(PostingsReader& postingsReader, const Dec
   } else {
     if (ord) {
       TermsEnum tenum(poolGuard.pool(), postingsReader, info);
-      auto valHandler = [&](size_t idx, int32_t doc, int32_t val, int64_t valIdx, int64_t numValues) {
+      auto valHandler = [&](size_t idx, int32_t doc, int32_t val) {
         assert(segDocs[idxSpan[idx]].docId() == doc && val > 0);
-        luxir::api::ArrStr& target = mtarget[idxSpan[idx]];
-        if (valIdx == 0) build::allocArray(target.v, numValues, mr);
-        tenum.seekOrd((int32_t) val - 1);
-        const_cast<std::string_view*>(target.v.data())[valIdx] = outputTerm((std::string_view)tenum.term(), mr, output);
+        auto& target = mtarget[idxSpan[idx]];
+        tenum.seekOrd(val - 1);
+        *build::allocArray(target.v, 1, mr) = outputTerm((std::string_view)tenum.term(), mr, output);
       };
-      OrdColReader::getValues(postingsReader, info, sortedDocs, valHandler);
+      OrdColReader::getSingleValues<true>(postingsReader, info, sortedDocs, valHandler);
     } else {
       auto valHandler = [&](size_t idx, int32_t doc, std::string_view val, int64_t valIdx, int64_t numValues) {
         assert(segDocs[idxSpan[idx]].docId() == doc);
@@ -312,8 +311,8 @@ inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const 
   if (!info) return;
   auto& postings = reader.segments()[docs[rows.front()].segment()].postingsReader();
   auto* column = info->ordColumn();
-  if (column && info->endValueRanks() && column->mode == field_parts::OrdMode::DIRECT) [[unlikely]] {
-    retrieval::loadMappedDirectArrays(req, postings, *info, rows, docs, multiple, mr, output);
+  if (column && info->endValueRanks()) [[unlikely]] {
+    retrieval::loadMappedOrdinalArrays(req, postings, *info, rows, docs, multiple, mr, output);
     return;
   }
   if (column && !info->endValueRanks() && info->docsWithField != postings.maxDoc() &&

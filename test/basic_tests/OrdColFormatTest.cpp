@@ -203,15 +203,12 @@ TEST_F(OrdColFormatTest, declaredMultiObservedSingleUsesDocIdWithoutMono) {
 
   std::vector<int32_t> sortedDocs = {0, 1};
   int32_t calls = 0;
-  OrdColReader::getValues(field.currentSegment()->postingsReader(),
-                          field.fieldInfo(), sortedDocs,
-      [&](size_t inputIndex, int32_t doc, int32_t ord,
-          int64_t valIdx, int64_t numValues) {
+  OrdColReader::getSingleValues(field.currentSegment()->postingsReader(),
+                               field.fieldInfo(), sortedDocs,
+      [&](size_t inputIndex, int32_t doc, int32_t ord) {
         EXPECT_EQ((size_t)calls, inputIndex);
         EXPECT_EQ(calls, doc);
         EXPECT_EQ(calls + 1, ord);
-        EXPECT_EQ(0, valIdx);
-        EXPECT_EQ(1, numValues);
         calls++;
       });
   EXPECT_EQ(2, calls);
@@ -527,16 +524,22 @@ TEST_F(OrdColFormatTest, batchedOrdWalkMatchesPerDocValues) {
       using Values = std::vector<std::pair<int32_t, int64_t>>;
       auto expected = [&](const std::vector<int32_t>& docs, int64_t& missing) {
         Values values;
-        int32_t lastDoc = -1;
-        int64_t withValue = 0;
-        OrdColReader::getValues(postings, field.fieldInfo(), docs,
-            [&](size_t, int32_t doc, int32_t ord, int64_t, int64_t) {
-              if (ord == 0) return;
-              values.emplace_back(doc, (int64_t)ord - 1);
-              withValue += doc != lastDoc;
-              lastDoc = doc;
-            });
-        missing = (int64_t)docs.size() - withValue;
+        missing = docs.size();
+        if (!reader.multiValued()) {
+          OrdColReader::getSingleValues(postings, field.fieldInfo(), docs, [&](size_t, int32_t doc, int32_t ord) {
+            values.emplace_back(doc, (int64_t)ord - 1);
+            --missing;
+          });
+        } else {
+          OrdColReader::BulkOrds ordinals(reader);
+          for (int32_t doc : docs) {
+            int32_t rank = reader.docsReader().rankOf(doc);
+            if (rank < 0) continue;
+            auto [first, end] = reader.getStartEndValueRank(rank);
+            for (auto i = first; i < end; ++i) values.emplace_back(doc, (int64_t)ordinals.valueAt(i) - 1);
+            --missing;
+          }
+        }
         return values;
       };
 
