@@ -637,6 +637,21 @@ private:
   }
 
 public:
+#ifndef NDEBUG
+  static const Query::Weight& mandatoryWeightForTests(const Query::Weight& weight, size_t slot);
+#endif
+
+  size_t requiredExactTermCount(const PlanningContext& context) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    if (!plan || !plan->validated || plan->singleChild || !plan->optional.empty() || !plan->prohibited.empty())
+      return 0;
+    auto exact = [](const Query* clause) {
+      return clause->getKind() == QueryKind::TERM;
+    };
+    return std::ranges::all_of(plan->mandatory, exact) && std::ranges::all_of(plan->filter, exact)
+        ? plan->mandatory.size() + plan->filter.size() : 0;
+  }
+
   static inline bool disableBulkDomainDriveForTests = false;
   static inline bool disableWindowDispatchForTests = false;
   static inline bool disablePartitionLatchForTests = false;

@@ -273,6 +273,7 @@ public:
       if (segment.status != Status::FOUND) continue;
       term.termStats.docFreq += segment.facts.state.docFreq;
       term.termStats.totalTermFreq += segment.facts.state.totalTermFreq;
+      cold.hasNoPositions |= !segment.facts.state.hasPositions;
     }
     term.unresolved = false;
   }
@@ -469,12 +470,23 @@ class TermReadResolver::Driver {
     };
 
     const ReadConsumer& consumer;
+    const Guard* parent; // Ancestors have verdicts before this guard releases products.
     std::pmr::vector<Binding> products;
-    std::pmr::vector<uint8_t> waiting; // One unsettled verdict per included segment.
+    std::pmr::vector<QueryPruning::Verdict> verdicts;
+    std::pmr::vector<uint8_t> released;
     bool needsConstruction = false; // A live verdict consulted facts outside the projection.
 
-    Guard(const ReadConsumer& consumer, std::pmr::memory_resource* memory)
-        : consumer(consumer), products(memory), waiting(consumer.planning.topReader.segments().size(), 1, memory) {}
+    Guard(const ReadConsumer& consumer, const Guard* parent, std::pmr::memory_resource* memory)
+        : consumer(consumer), parent(parent), products(memory),
+          verdicts(consumer.planning.topReader.segments().size(), QueryPruning::Verdict::PENDING, memory),
+          released(consumer.products.empty() ? 0 : verdicts.size(), 0, memory) {}
+
+    bool ready(size_t ord) const {
+      for (auto* guard = this; guard; guard = guard->parent) {
+        if (guard->verdicts[ord] != QueryPruning::Verdict::POSSIBLE) return false;
+      }
+      return true;
+    }
   };
   std::span<Guard> guards;
 
@@ -753,20 +765,29 @@ class TermReadResolver::Driver {
     for (auto& guard : guards) {
       auto& consumer = guard.consumer;
       auto& mask = consumer.membership.mask;
-      if (mask.proofFinal()) continue;
-      for (size_t i = 0; i < guard.waiting.size(); ++i) {
-        if (!guard.waiting[i]) continue;
+      using Verdict = QueryPruning::Verdict;
+      for (size_t i = 0; i < guard.verdicts.size(); ++i) {
+        if (guard.verdicts[i] != Verdict::PENDING) continue;
         privateEvidence = false;
-        using Verdict = QueryPruning::Verdict;
-        auto verdict = consumer.planning.pruning->refine(consumer.query, consumer.planning, mask, i, evidence, true);
-        if (verdict == Verdict::PENDING) continue;
-        guard.waiting[i] = 0;
-        if (verdict == Verdict::EMPTY) continue;
-        guard.needsConstruction |= privateEvidence;
+        guard.verdicts[i] = mask.proofFinal() ? (mask.test(i) ? Verdict::POSSIBLE : Verdict::EMPTY)
+            : consumer.planning.pruning->refine(consumer.query, consumer.planning, mask, i, evidence, true);
+        if (guard.verdicts[i] == Verdict::POSSIBLE) guard.needsConstruction |= privateEvidence;
+      }
+      if (!mask.proofFinal() && !guard.needsConstruction &&
+          std::ranges::find(guard.verdicts, Verdict::PENDING) == guard.verdicts.end()) {
+        mask.finishProof();
+      }
+      for (size_t i = 0; i < guard.released.size(); ++i) {
+        if (guard.released[i] || !guard.ready(i)) continue;
+        guard.released[i] = 1;
         for (const auto& product : guard.products) {
-          if (!product.use.membership->test(i)) continue;
           if (!product.target) {
             product.seed->guardedNorms[i] = 1;
+            if (!unconditionalPending) {
+              if (auto field = probe.fieldSegment(*product.seed, i)) {
+                probe.norms(*field, Probe::normBits(*product.seed)[i]);
+              }
+            }
             continue;
           }
           auto& target = *product.target;
@@ -779,9 +800,6 @@ class TermReadResolver::Driver {
             if (auto field = probe.fieldSegment(*product.seed, i)) probe.products({*field, &target, 0}, facts);
           }
         }
-      }
-      if (!guard.needsConstruction && std::ranges::none_of(guard.waiting, [](uint8_t pending) { return pending; })) {
-        mask.finishProof();
       }
     }
   }
@@ -1035,7 +1053,7 @@ public:
     std::pmr::unordered_set<CachedFieldInfo*> guardedFields(memory());
     std::pmr::unordered_set<CachedTermInfo*> guardedTerms(memory());
     if (projection) {
-      for (const auto& [key, consumer] : projection->guardedReads()) {
+      for (const auto& consumer : projection->guardedReads()) {
         for (const auto& product : consumer.products) {
           guardedFields.insert(product.field);
           if (product.term) guardedTerms.insert(product.term);
@@ -1085,8 +1103,12 @@ public:
           if (guardedTerms.contains(target.info)) bindings.try_emplace(target.info, &seed, &target);
         }
       }
-      for (const auto& [key, consumer] : projection->guardedReads()) {
-        auto& guard = activeGuards.emplace_back(consumer, memory());
+      activeGuards.reserve(projection->guardedReads().size());
+      std::pmr::unordered_map<const ReadConsumer*, const Guard*> byConsumer(memory());
+      for (const auto& consumer : projection->guardedReads()) {
+        auto* parent = consumer.parent ? byConsumer.at(consumer.parent) : nullptr;
+        auto& guard = activeGuards.emplace_back(consumer, parent, memory());
+        byConsumer.emplace(&consumer, &guard);
         for (const auto& product : consumer.products) {
           const void* owner = product.term ? (const void*)product.term : (const void*)product.field;
           auto entry = bindings.find(owner);
@@ -1252,7 +1274,7 @@ TermReadResolver::BindResult TermReadResolver::bindNorms(ReadScope& scope, TermF
   return driver ? driver->finish(cache.batch) : BindResult::Done;
 }
 
-size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, RootTermReads& root) {
+size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root) {
   Probe::DriverSlot driver;
   Probe probe(scope, driver, &cache);
   auto readers = cache.reader.segments();
@@ -1260,7 +1282,7 @@ size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, Ro
   try {
     for (const auto& product : root.products) {
       if (product.wanted) {
-        auto segments = product.membership->consumers();
+        auto segments = product.membership->consumers(cache.pool);
         Seed seed{&cache, product.field, {}, segments};
         if (!product.term) {
           if (!probe.norms<true>(seed) || driver) return index;

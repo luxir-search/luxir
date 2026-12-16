@@ -534,7 +534,7 @@ public:
            float multiplier)
       : Query::Weight(context, query, flags), minScore(query.minScore),
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0) {
-      childWeight = context.buildChildWeight(
+      childWeight = context.buildForwardedChildWeight(
           query, *query.child, childFlags(flags),
           1.0f);
       // Only preparation traits carry over: match-all, constant

@@ -41,6 +41,24 @@ uint64_t opaqueOwners = 0;
 uint64_t unscopedLookups = 0;
 uint64_t totalFailures = 0;
 
+std::string formatPath(std::span<const Query::ReadEdge> path) {
+  std::string result = "root";
+  for (auto edge : path) {
+    using Role = Query::ReadEdge::Role;
+    switch (edge.role) {
+      case Role::FORWARD: result += "/forward"; break;
+      case Role::OPTIONAL: result += "/optional"; break;
+      case Role::MANDATORY: result += "/mandatory"; break;
+      case Role::RAW_MANDATORY: result += "/raw-mandatory"; break;
+      case Role::FILTER: result += "/filter"; break;
+      case Role::PROHIBITED: result += "/prohibited"; break;
+      default: result += std::format("/edge-{}", (int)edge.role); break;
+    }
+    result += std::format("[{}]", edge.slot);
+  }
+  return result;
+}
+
 } // namespace
 
 void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
@@ -48,35 +66,63 @@ void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
   auto& membership = planning.pruning->membership(query, planning);
   auto previousPlanning = std::exchange(rootPlanning, &planning);
-  auto previousQuery = std::exchange(rootQuery, &query);
   auto previousMembership = std::exchange(rootMembership, &membership);
+  auto* previousOccurrence = std::exchange(occurrence, nullptr);
+  auto previousPath = std::exchange(declarationPath, {});
+  if ((guardProducts || (trackEdges && planning.topReader.hasCachedBaseImages() && !QueryPruning::disableForTests))
+      && query.getKind() != QueryKind::TERM) {
+    occurrence = &consumers.emplace_back(query, planning, membership, nullptr,
+                                        consumers.get_allocator().resource());
+  }
   auto restore = scope_guard([&] {
     rootPlanning = previousPlanning;
-    rootQuery = previousQuery;
     rootMembership = previousMembership;
+    occurrence = previousOccurrence;
+    declarationPath = std::move(previousPath);
   });
-  if (!membership.mask.none() || query.mayRequirePreparation()) {
-    child(query, planning, flags, multiplier);
+  if ((!membership.mask.none() || query.mayRequirePreparation()) && !suppresses(query)) {
+    query.declareReads(*this, planning, flags, multiplier);
   }
 }
 
 void ReadDeclarer::child(const Query& query, Query::PlanningContext& planning,
-                         int32_t flags, float multiplier) {
+                         int32_t flags, float multiplier, Query::ReadEdge edge) {
+  if (trackEdges) declarationPath.push_back(edge);
+  auto restorePath = scope_guard([&] { if (trackEdges) declarationPath.pop_back(); });
   if (suppresses(query)) return;
   auto previousPlanning = rootPlanning;
   auto previousMembership = rootMembership;
+  auto* previousOccurrence = occurrence;
   if (rootPlanning != &planning) {
     rootPlanning = &planning;
     rootMembership = nullptr;
+    occurrence = nullptr;
+  } else if (occurrence && !edge.inheritsProof() && query.getKind() != QueryKind::TERM) {
+    auto& intrinsic = planning.pruning->membership(query, planning);
+    occurrence = &consumers.emplace_back(query, planning, intrinsic, occurrence,
+                                        consumers.get_allocator().resource());
   }
-  auto restore = scope_guard([&] { rootPlanning = previousPlanning; rootMembership = previousMembership; });
+  auto restore = scope_guard([&] {
+    rootPlanning = previousPlanning;
+    rootMembership = previousMembership;
+    occurrence = previousOccurrence;
+  });
   query.declareReads(*this, planning, flags, multiplier);
 }
 
-void ReadDeclarer::independentChild(const Query& query, Query::PlanningContext& planning, int32_t flags) {
+void ReadDeclarer::independentRoot(const Query& query, Query::PlanningContext& planning, int32_t flags,
+                                   Query::ReadEdge edge) {
+  if (trackEdges) declarationPath.push_back(edge);
+  auto restorePath = scope_guard([&] { if (trackEdges) declarationPath.pop_back(); });
+  root(query, planning, flags);
+}
+
+void ReadDeclarer::independentChild(const Query& query, Query::PlanningContext& planning, int32_t flags,
+                                    Query::ReadEdge edge) {
   auto* previous = std::exchange(rootMembership, nullptr);
-  auto restore = scope_guard([&] { rootMembership = previous; });
-  child(query, planning, flags);
+  auto* previousOccurrence = std::exchange(occurrence, nullptr);
+  auto restore = scope_guard([&] { rootMembership = previous; occurrence = previousOccurrence; });
+  child(query, planning, flags, 1.0f, edge);
 }
 
 void ReadDeclarer::term(Query::PlanningContext& planning, std::string_view field,
@@ -97,17 +143,15 @@ void ReadDeclarer::record(Query::PlanningContext& planning, std::string_view fie
 #ifndef NDEBUG
   cache.assertOwner();
 #endif
-  if (!guardProducts || rootPlanning != &planning || !rootMembership || rootMembership->mask.proofFinal() || segments.none()
-      || rootQuery->getKind() == QueryKind::TERM || QueryPruning::disableForTests || !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))) {
+  if (!occurrence || segments.none() || QueryPruning::disableForTests ||
+      !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))) {
     if (term) cache.declareTerm(field, *term, products, segments);
     else cache.declareField(field, products, segments);
     return;
   }
   auto& fieldInfo = cache.declareField(field);
   auto* termInfo = term ? &cache.declareTerm(field, *term, TERM_STATS) : nullptr;
-  auto entry = consumers.try_emplace(rootMembership, *rootQuery, planning, *rootMembership,
-                                     consumers.get_allocator().resource()).first;
-  addStreamUse(entry->second.products, {&fieldInfo, termInfo, {}, &rootMembership->mask, products});
+  addStreamUse(occurrence->products, {&fieldInfo, termInfo, {}, &occurrence->use, products});
 }
 
 void Query::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t, float) const {
@@ -116,17 +160,31 @@ void Query::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t, float) 
 
 thread_local ReadVerification* ReadVerification::current = nullptr;
 thread_local std::optional<QueryKind> ReadVerification::suppressed;
+thread_local std::optional<size_t> ReadVerification::suppressedIndex;
 
 ReadVerification::ReadVerification(bool aggregate)
-    : previous(std::exchange(current, this)), aggregate(aggregate) {}
+    : ReadDeclarer(nullptr, true), previous(std::exchange(current, this)), aggregate(aggregate) {}
+
+bool ReadVerification::suppresses(const Query& query) const {
+  if (suppressed != query.getKind()) return false;
+  if (!suppressedIndex) return true;
+  if (*suppressedIndex != 0) {
+    --*suppressedIndex;
+    return false;
+  }
+  suppressForTests(std::nullopt);
+  return true;
+}
 
 ReadVerification::~ReadVerification() {
   current = previous;
   if (!aggregate) return;
-  for (auto& [key, demands] : declarations) {
-    auto kind = std::get<1>(key.first)->getKind();
-    for (const auto& [lookup, demand] : demands) {
-      counts[(size_t)kind].unusedTerms += std::get<2>(lookup).has_value() && !demand.lookedUp;
+  for (auto& [key, declaration] : declarations) {
+    auto kind = std::get<1>(std::get<0>(key))->getKind();
+    for (const auto& [path, demands] : declaration.occurrences) {
+      for (const auto& [lookup, demand] : demands) {
+        counts[(size_t)kind].unusedTerms += std::get<2>(lookup).has_value() && !demand.lookedUp;
+      }
     }
   }
   const std::lock_guard lock(totalsMutex);
@@ -160,7 +218,8 @@ bool ReadVerification::report(std::ostream& out) {
 
 void ReadVerification::root(const Query& query, Query::PlanningContext& planning,
                             int32_t flags, float multiplier) {
-  auto [it, inserted] = declarations.try_emplace(RootKey{mode(query, planning, flags, multiplier), activeOwner});
+  auto [it, inserted] = declarations.try_emplace(RootKey{mode(query, planning, flags, multiplier), activeOwner,
+                                                         declarationPath, recording});
   if (!inserted) return;
   auto previousRecording = std::exchange(recording, &it->second);
   auto restore = scope_guard([&] { recording = previousRecording; });
@@ -171,17 +230,32 @@ const ReadVerification::Demands& ReadVerification::demands(
     const Query& query, const Query::PlanningContext& planning, int32_t flags, float multiplier) const {
   auto root = mode(query, planning, flags, multiplier);
   if (!activeOwner) {
-    auto it = declarations.upper_bound({root, nextOwner});
-    if (it != declarations.begin() && (--it)->first.first == root) return it->second;
+    auto it = declarations.lower_bound({root, nextOwner + 1, {}, nullptr});
+    if (it != declarations.begin() && std::get<0>((--it)->first) == root) return it->second.summary;
   }
-  return declarations.at({root, activeOwner});
+  auto it = declarations.lower_bound({root, activeOwner, {}, nullptr});
+  if (it == declarations.end() || std::get<0>(it->first) != root || std::get<1>(it->first) != activeOwner) {
+    throw std::out_of_range("missing read declaration");
+  }
+  return it->second.summary;
 }
 
 void ReadVerification::record(Query::PlanningContext& planning, std::string_view field,
                               std::optional<std::string_view> term, uint8_t products, SegmentSet segments) {
   if (!recording) return;
-  if (term) recording->try_emplace({&planning, field, std::nullopt});
-  (*recording)[{&planning, field, term}].add(planning.pool, products, segments);
+  auto recordInto = [&](Demands& demands) {
+    if (term) demands.try_emplace({&planning, field, std::nullopt});
+    demands[{&planning, field, term}].add(planning.pool, products, segments);
+  };
+  recordInto(recording->summary);
+  auto& entries = recording->occurrences[declarationPath];
+  recordInto(entries);
+  auto& binding = entries.at({&planning, field, term}).binding;
+  binding.proof = declaredUse();
+  binding.segments = planning.topReader.segments().size();
+  binding.path = formatPath(declarationPath);
+  binding.widenPositions = widenPositions && !declarationPath.empty() &&
+      declarationPath.front() == Query::ReadEdge(Query::ReadEdge::Role::OPTIONAL, 0);
 }
 
 void ReadVerification::undeclared(const Query& query) {
@@ -204,20 +278,24 @@ ReadVerification::RootScope::RootScope(const Query& query, const Query::Planning
   if (verification->opaqueOwner) {
     previousReading = std::exchange(verification->reading, nullptr);
     previousExempt = std::exchange(verification->exempt, std::nullopt);
+    previousPath = std::exchange(verification->readingPath, {});
     return;
   }
-  auto found = verification->declarations.find({mode(query, planning, flags, multiplier), verification->activeOwner});
+  auto found = verification->declarations.find({mode(query, planning, flags, multiplier), verification->activeOwner,
+                                                verification->readingPath, verification->reading});
   if (found == verification->declarations.end()) {
     verification->fail(std::format("undeclared root mode {} flags {} in op {}", (int)kind, flags, planning.opName));
   }
   previousReading = std::exchange(verification->reading, &found->second);
   previousExempt = std::exchange(verification->exempt, std::nullopt);
+  previousPath = std::exchange(verification->readingPath, {});
 }
 
 ReadVerification::RootScope::~RootScope() {
   if (verification != nullptr) {
     verification->reading = previousReading;
     verification->exempt = previousExempt;
+    verification->readingPath = std::move(previousPath);
   }
 }
 
@@ -237,28 +315,51 @@ Query::Weight* ReadVerification::buildChild(Query& query, Query::Context& contex
   return query.createWeight(context, flags, multiplier);
 }
 
-void ReadVerification::check(const Query::PlanningContext& planning, std::string_view field,
-                             std::optional<std::string_view> term, uint8_t products, SegmentSet segments) {
+const VerifiedRead* ReadVerification::check(const Query::PlanningContext& planning, std::string_view field,
+                                          std::optional<std::string_view> term, uint8_t products, SegmentSet segments) {
   if (opaqueOwner || (reading != nullptr && exempt)) {
     counts[(size_t)exempt.value_or(building)].lookupsExempt++;
-    return;
+    return nullptr;
   }
   if (reading == nullptr) {
     lookupsUnscoped++;
-    return;
+    return nullptr;
   }
-  auto found = reading->find({&planning, field, term});
-  if (found == reading->end()) {
-    fail(std::format("undeclared lookup in op {}, query kind {}, field {}, term {}",
-                     planning.opName, (int)building, field, term.value_or("<field>")));
+  auto key = Lookup{&planning, field, term};
+  auto occurrence = reading->occurrences.find(readingPath);
+  auto found = occurrence == reading->occurrences.end() ? Demands::iterator() : occurrence->second.find(key);
+  if (occurrence == reading->occurrences.end() || found == occurrence->second.end()) {
+    fail(std::format("undeclared lookup in op {}, query kind {}, field {}, term {}, path {}",
+                     planning.opName, (int)building, field, term.value_or("<field>"), formatPath(readingPath)));
   }
   if (!found->second.covers(products, segments)) {
     fail(std::format("undeclared products or segments in op {}, query kind {}, field {}, term {}",
                      planning.opName, (int)building, field, term.value_or("<field>")));
   }
   found->second.lookedUp = true;
+  reading->summary.at(key).lookedUp = true;
   counts[(size_t)building].lookupsChecked++;
+  return &found->second.binding;
 }
+
+#ifndef NDEBUG
+void VerifiedRead::checkProducts(uint8_t products, SegmentSet actual) const {
+  if (!proof || !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))) return;
+  // Negative fixtures change the submitted positions set at this boundary.
+  auto positions = widenPositions ? SegmentSet() : actual;
+  for (size_t ord = 0; ord < segments; ++ord) {
+    if (proof->test(ord)) continue;
+    auto fail = [&](std::string_view product) {
+      ReadVerification::active()->fail(std::format(
+          "undeclared product use in segment {}, path {}, product {}", ord, path, product));
+    };
+    if ((products & TERM_DOCS) && actual.test(ord)) fail("docs");
+    if ((products & TERM_POSITIONS) && positions.test(ord)) fail("positions");
+    if ((products & FIELD_NORMS) && actual.test(ord)) fail("norms");
+  }
+}
+
+#endif
 
 void ReadVerification::fail(std::string message) {
   failures++;
@@ -272,8 +373,23 @@ Query::Weight* Query::buildCheckedWeight(Context& context, int32_t flags, float 
   return createWeight(context, flags, multiplier);
 }
 
-void Query::Context::checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products) {
-  if (auto* verification = ReadVerification::active()) verification->check(planning, field, term, products, consumerSegments);
+const VerifiedRead* Query::Context::checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products) {
+  if (auto* verification = ReadVerification::active())
+    return verification->check(planning, field, term, products, consumerSegments);
+  return nullptr;
+}
+
+Query::Weight* Query::Context::buildCheckedChildWeight(const Query& owner, Query& child, int32_t flags,
+                                                       float multiplier, ReadEdge edge) {
+  ReadVerification::EdgeScope verify(edge);
+  if (deferredOwner != &owner) return child.buildWeight(*this, flags, multiplier);
+  if (edge.role == ReadEdge::Role::FORWARD) return buildCachedForward(child, flags, multiplier);
+  return buildCachedChild(child, flags, multiplier, edge.inheritsProof());
+}
+
+Query::Weight* Query::Context::buildCheckedRootWeight(Query& query, int32_t flags, ReadEdge edge) {
+  ReadVerification::EdgeScope verify(edge);
+  return createRootWeight(query, flags);
 }
 
 } // namespace luxir

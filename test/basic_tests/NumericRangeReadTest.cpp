@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "luxir/index/IndexWriter.h"
+#include "luxir/query/CatalogPredicates.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/IndexReader.h"
@@ -24,7 +25,7 @@ constexpr const char* body = "body_w";
 constexpr const char* number = "number_i";
 
 // Each segment holds a dense or sparse INT RANGE column with points.
-void buildIndex(CollectionHelper& collection, int segments, bool sparse) {
+void buildIndex(CollectionHelper& collection, int segments, bool sparse, bool lateMiss = false) {
   SchemaBuilder schema;
   auto& text = schema.field(body);
   text.type = api::FieldDef::FieldClass::TEXT;
@@ -41,6 +42,7 @@ void buildIndex(CollectionHelper& collection, int segments, bool sparse) {
       auto id = std::format("s{}d{}", segment, doc);
       // Only the first segment holds "rare".
       std::string word = segment == 0 && doc % 5 == 0 ? "beta rare" : doc % 2 ? "alpha" : "beta";
+      if (lateMiss && doc % 11 == 0) word += " zulu";
       if (sparse && doc % 3 == 0) batch.push_back(flatdoc("id", id, body, word));
       else batch.push_back(flatdoc("id", id, body, word, number, (int64_t)((doc * 7919 + segment) % 6000)));
     }
@@ -137,11 +139,26 @@ TEST(NumericRangeReadTest, ColdRangeReadsAllSegmentsInOneRound) {
 TEST(NumericRangeReadTest, PrunedSegmentsReadNoRangeParts) {
   LuxirNode node;
   CollectionHelper collection(node);
-  ASSERT_NO_FATAL_FAILURE(buildIndex(collection, 4, false));
+  ASSERT_NO_FATAL_FAILURE(buildIndex(collection, 4, false, true));
   auto writer = collection.getIndexWriter();
   auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
   auto direct = std::make_shared<IndexReader>(*shared);
-  auto expected = rangeRequest(collection, direct, true, true, "rare");
+  auto search = [&](const auto& reader, bool unrestricted) {
+    auto req = localReq(collection.getSearchEngine());
+    req->reader = reader;
+    auto& top = req->topDocs().limit(5).countLimit().getScores().fields({"_score_"});
+    auto& mr = top.mr();
+    auto numeric = qb::range(mr, number, qb::valI64(mr, 1000), nullptr, nullptr, qb::valI64(mr, 2500));
+    auto rare = qb::match(mr, body, "rare");
+    auto live = qb::match(mr, body, "alpha");
+    auto branch = qb::boolean(mr, {rare}, {}, {}, {numeric});
+    top.rawQuery() = qb::boolean(mr, {}, {unrestricted ? numeric : branch, live}, {}, {}, 1);
+    req->execute(-2);
+    return req;
+  };
+  for (auto& segment : direct->segments())
+    EXPECT_FALSE(proof::recordExcludesTerm(segment.postingsReader().fieldInfo(body), "rare"));
+  auto expected = search(direct, false);
   ASSERT_TRUE(expected->ok()) << expected->errorMsg();
   ASSERT_GT(expected->getMatchCount(), 0);
 
@@ -149,18 +166,24 @@ TEST(NumericRangeReadTest, PrunedSegmentsReadNoRangeParts) {
   StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
   auto cached = std::make_shared<IndexReader>(dir);
   SkipStatsScope stats;
-  auto cold = rangeRequest(collection, cached, true, true, "rare");
+  auto cold = search(cached, false);
   ASSERT_TRUE(cold->ok()) << cold->errorMsg();
   EXPECT_EQ(expected->getMatchCount(), cold->getMatchCount());
   EXPECT_EQ(1, SkipStats::numericPartRounds);
-  for (auto& segment : cached->segments()) {
+  auto asked = [&](IndexReader::Segment& segment) {
     const auto* info = segment.postingsReader().fieldInfo(number);
-    ASSERT_NE(nullptr, info);
     auto blocks = info->numberColumn()->blocks();
     auto file = Postings::getIndexFileName(segment.segmentCore().segmentName(), blocks.location.filenum());
-    bool asked = counts->fileStats(file).parts.contains({blocks.location.offset(), blocks.bytes});
-    EXPECT_EQ(segment.ord == 0, asked) << segment.ord;
-  }
+    return counts->fileStats(file).parts.contains({blocks.location.offset(), blocks.bytes});
+  };
+  for (auto& segment : cached->segments()) EXPECT_EQ(segment.ord == 0, asked(segment)) << segment.ord;
+  auto unrestricted = search(cached, true);
+  auto control = search(direct, true);
+  ASSERT_TRUE(unrestricted->ok()) << unrestricted->errorMsg();
+  ASSERT_TRUE(control->ok()) << control->errorMsg();
+  EXPECT_EQ(control->getMatchCount(), unrestricted->getMatchCount());
+  EXPECT_EQ(2, SkipStats::numericPartRounds);
+  for (auto& segment : cached->segments()) EXPECT_TRUE(asked(segment)) << segment.ord;
 }
 
 } // namespace luxir::test

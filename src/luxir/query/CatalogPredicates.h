@@ -86,19 +86,24 @@ inline const DictionaryBounds* dictionary(const CatalogSummaryView& view, const 
   return record.dictionaryBounds();
 }
 
-inline MatchState termMatch(const CatalogSummaryView& view, std::string_view field, std::string_view term) {
-  MatchState state;
-  const auto* record = requireField(view, field, state);
-  const auto* bounds = record ? dictionary(view, *record, state) : nullptr;
+inline MatchState termMatch(const CatalogSummaryView& view, std::string_view field, std::string_view term,
+                            const DictionaryBounds* bounds) {
   if (bounds != nullptr && boundsExcludeTerm(*bounds, term)) {
     view.prove("term outside term bounds");
     return MatchState::EMPTY;
   }
-  if (state != MatchState::EMPTY && view.excludesExactTerm(field, term)) {
+  if (view.excludesExactTerm(field, term)) {
     view.prove("term absent from dictionary");
     return MatchState::EMPTY;
   }
-  return state;
+  return MatchState::UNKNOWN;
+}
+
+inline MatchState termMatch(const CatalogSummaryView& view, std::string_view field, std::string_view term) {
+  MatchState state;
+  const auto* record = requireField(view, field, state);
+  const auto* bounds = record ? dictionary(view, *record, state) : nullptr;
+  return state == MatchState::EMPTY ? state : termMatch(view, field, term, bounds);
 }
 
 inline MatchState prefixMatch(const CatalogSummaryView& view, std::string_view field, std::string_view prefix) {

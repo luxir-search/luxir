@@ -23,6 +23,12 @@ struct SkipStats {
 
   static inline bool enabled = false;
 
+  // Catalog probes and words allocated for segment membership in weight planning.
+  static inline int64_t catalogVisits = 0;
+  static inline int64_t segmentMaskWords = 0;
+  static inline int64_t proofMemoEntries = 0;
+  static inline int64_t proofFrames = 0;
+
   // Calls to TermsEnum::seek(), including unsuccessful seeks.
   static inline int64_t termDictionarySeeks = 0;
 
@@ -444,6 +450,9 @@ struct SkipStats {
   static void reset() {
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
+    catalogVisits = 0;
+    segmentMaskWords = 0;
+    proofMemoEntries = proofFrames = 0;
     termDictionarySeeks = 0;
     collapseDocsVisited = 0;
     ownershipReverseReads = 0;

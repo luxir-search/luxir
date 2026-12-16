@@ -28,22 +28,33 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
   auto previousSegments = std::exchange(consumerSegments, mask.consumers());
   auto restoreSegments = scope_guard([&] { consumerSegments = previousSegments; });
   Query::Weight* weight;
+  const SegmentUse* rootUse = nullptr;
   if (emptyWeight) {
-    if (mask.hasExactExclusions() && rootReads) rootReads->noteChildProof(mask);
+    if (mask.hasExactExclusions() && useReads && !useReads->independent) useReads->noteChildProof(mask);
     weight = pool.make<MatchNoDocsQuery::Weight>(*this, query, flags);
   } else if (topReader.hasCachedBaseImages() && !QueryPruning::disableForTests) {
     auto* previousMembership = std::exchange(cachedMembership, &mask);
-    auto restoreMembership = scope_guard([&] { cachedMembership = previousMembership; });
-    weight = !mask.proofFinal() || rootReads
-        ? buildCachedRoot(query, flags, multiplier, mask)
+    auto* previousUse = std::exchange(cachedRootUse, nullptr);
+    auto restoreMembership = scope_guard([&] {
+      cachedMembership = previousMembership;
+      cachedRootUse = previousUse;
+    });
+    weight = !mask.proofFinal() || useReads
+        ? buildCachedUse(query, flags, multiplier, &mask)
         : buildDeferredWeight(query, flags, multiplier);
-    if (rootReads) rootReads->noteChildProof(mask);
+    rootUse = cachedRootUse;
+    if (useReads && !useReads->independent) useReads->noteChildProof(mask);
   } else {
     weight = query.buildWeight(*this, flags, multiplier);
   }
   assert(!weight->needsPrepare() || mayPrepare);
   if (mask.prunesAny()) {
-    weight->membership = &mask;
+#ifndef NDEBUG
+    weight->intrinsicMembership = &mask;
+#endif
+    if (!weight->membership) {
+      weight->membership = rootUse ? rootUse : pool.make<SegmentUse>(SegmentUse{&mask});
+    }
     if (firstWeight && planning.proofNotes) {
       auto segments = planning.topReader.segments();
       if (emptyWeight) {
@@ -67,13 +78,62 @@ Query::Weight* Query::Context::buildDeferredWeight(Query& query, int32_t flags, 
   return query.buildWeight(*this, flags, multiplier);
 }
 
-Query::Weight* Query::Context::buildCachedRoot(Query& query, int32_t flags, float multiplier,
-                                              SegmentMask& mask) {
-  RootTermReads pending(mask, query.getKind() != QueryKind::TERM, rootReads);
-  auto* previous = std::exchange(rootReads, &pending);
-  auto restore = scope_guard([&] { rootReads = previous; });
+Query::Weight* Query::Context::buildCachedForward(Query& query, int32_t flags, float multiplier) {
+  if (!useReads && cachedMembership && !cachedMembership->prunesAny())
+    return buildDeferredWeight(query, flags, multiplier);
+  return buildCachedChild(query, flags, multiplier, true);
+}
+
+Query::Weight* Query::Context::buildCachedChild(Query& query, int32_t flags, float multiplier, bool inheritsProof) {
+  const SegmentUse* inherited = nullptr;
+  if (useReads) {
+    inherited = useReads->retain(pool);
+  } else if (cachedMembership && cachedMembership->prunesAny()) {
+    if (!cachedRootUse) cachedRootUse = pool.make<SegmentUse>(SegmentUse{cachedMembership});
+    inherited = cachedRootUse;
+  }
+  auto kind = query.getKind();
+  if (inheritsProof || kind == QueryKind::TERM) {
+    auto* weight = buildDeferredWeight(query, flags, multiplier);
+    if (!weight->membership) weight->membership = inherited;
+    return weight;
+  }
+  auto* mask = planning.pruning->findMask(query, planning);
+  if (mask && mask->proofFinal() && !mask->prunesAny()) {
+    auto* weight = buildDeferredWeight(query, flags, multiplier);
+    if (!weight->membership) weight->membership = inherited;
+    return weight;
+  }
+  size_t requiredTerms = kind == QueryKind::BOOLEAN ? static_cast<BooleanQuery&>(query).requiredExactTermCount(planning) : 0;
+  if (!mask && kind != QueryKind::PHRASE && !requiredTerms) mask = &planning.pruning->membership(query, planning).mask;
+  return buildCachedUse(query, flags, multiplier, mask, inherited,
+                        useReads ? useReads->bindingOwner : nullptr, requiredTerms);
+}
+
+Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float multiplier,
+                                             SegmentMask* mask, const SegmentUse* inherited,
+                                             TermReadUse* bindingOwner, size_t requiredTermFacts) {
+  TermReadUse pending(mask, inherited, query.getKind() != QueryKind::TERM, useReads, bindingOwner);
+  skipCount(SkipStats::proofFrames);
+  pending.collectRequiredTerms = requiredTermFacts != 0;
+  auto* previous = std::exchange(useReads, &pending);
+  auto restore = scope_guard([&] { useReads = previous; });
   auto* weight = buildDeferredWeight(query, flags, multiplier);
-  if (!mask.proofFinal() && (!pending.absences.empty() || !pending.childProofs.empty())) {
+  const bool haveWitness = !pending.absences.empty() || !pending.childProofs.empty();
+  if (!mask) {
+    // Resolving the last dictionary block can have projected this same use.
+    mask = planning.pruning->findMask(query, planning);
+    using Proof = QueryPruning::InitialProof;
+    if (!mask && requiredTermFacts) {
+      auto proof = pending.completedTermFacts == requiredTermFacts ? Proof::EXACT_TERMS : Proof::CATALOG;
+      mask = &planning.pruning->membership(query, planning, proof).mask;
+    } else if (!mask && (haveWitness || pending.needsCatalog || pending.phraseTermMissing)) {
+      auto proof = pending.phraseTermMissing ? Proof::EMPTY : Proof::CATALOG;
+      mask = &planning.pruning->membership(query, planning, proof).mask;
+    }
+    pending.setIntrinsic(mask);
+  }
+  if (mask && !mask->proofFinal() && haveWitness) {
     auto evidence = [&](const PlanningContext& space, size_t ord, std::string_view field, std::string_view term) {
       using Evidence = QueryPruning::TermEvidence;
       using Status = CachedTermInfo::SegmentFacts::Status;
@@ -94,52 +154,109 @@ Query::Weight* Query::Context::buildCachedRoot(Query& query, int32_t flags, floa
     };
     for (const auto& segment : topReader.segments()) {
       size_t ord = (size_t)segment.ord;
-      if (!mask.test(ord)) continue;
+      if (!mask->test(ord)) continue;
       if (std::ranges::any_of(pending.childProofs, [&](const auto* child) { return child->excludedExactly(ord); })
           || std::ranges::any_of(pending.absences, [&](const auto* witness) {
             auto facts = witness->cold->segments;
             return ord < facts.size() && facts[ord].status == CachedTermInfo::SegmentFacts::Status::ABSENT;
           })) {
-        planning.pruning->refine(query, planning, mask, ord, evidence, false);
+        planning.pruning->refine(query, planning, *mask, ord, evidence, false);
       }
     }
   }
-  if (!mask.proofFinal()) mask.finishProof();
-  termFacts.bindProducts(pending);
-  for (auto* route = pending.routeHead; route; route = route->next) BooleanQuery::finishExclusionRouting(*route);
+  if (mask && !mask->proofFinal()) mask->finishProof();
+  if (pending.retained) pending.retained->settle(pool);
+#ifndef NDEBUG
+  if (mask && mask->prunesAny()) weight->intrinsicMembership = mask;
+#endif
+  if (!weight->membership) weight->membership = mask && mask->prunesAny() ? pending.retain(pool) : inherited;
+  if (!bindingOwner) {
+    termFacts.bindProducts(pending);
+    for (auto* route = pending.routeHead; route; route = route->next) BooleanQuery::finishExclusionRouting(*route);
+  }
   return weight;
 }
 
-Query::Weight* Query::Context::buildPreparationFilter(Query& query, int32_t flags) {
-  if (hasCatalogRestriction()) return createRootWeight(query, flags);
-  return buildIndependentChild(*this, query, flags);
+void Query::Context::bindStagedFieldNorms(const Query& owner, CachedFieldInfo& field
+#ifndef NDEBUG
+                                         , const VerifiedRead* verified
+#endif
+                                         ) {
+  if (deferredOwner != &owner || !useReads || useReads->independent || !useReads->defer) {
+#ifndef NDEBUG
+    if (verified && deferredOwner == &owner && !useReads) verified->checkProducts(FIELD_NORMS, consumerSegments);
+#endif
+    termFacts.bindFieldNorms(field, consumerSegments);
+  } else if (useReads->holdsProducts()) {
+    useReads->add(pool, field, nullptr, {}, FIELD_NORMS
+#ifndef NDEBUG
+                  , verified
+#endif
+                  );
+  } else {
+    auto effective = useReads->use.consumers(pool);
+#ifndef NDEBUG
+    if (verified) verified->checkProducts(FIELD_NORMS, effective);
+#endif
+    termFacts.bindFieldNorms(field, effective);
+  }
 }
 
-Query::Weight* Query::Context::buildIndependentChild(Context& target, Query& query, int32_t flags) {
-  if (!rootReads && !target.cachedMembership && target.consumerSegments.all()) return query.buildWeight(target, flags);
-  auto* pending = rootReads;
-  auto* previous = std::exchange(target.rootReads, pending);
+Query::Weight* Query::Context::buildPreparationFilter(Query& query, int32_t flags, ReadEdge edge) {
+  if (hasCatalogRestriction() || (topReader.hasCachedBaseImages() && query.getKind() != QueryKind::TERM)) {
+#ifndef NDEBUG
+    ReadVerification::EdgeScope verify(edge);
+#endif
+    return createRootWeight(query, flags);
+  }
+  return buildIndependentChild(*this, query, flags, edge);
+}
+
+Query::Weight* Query::Context::buildIndependentChild(Context& target, Query& query, int32_t flags,
+                                                     [[maybe_unused]] ReadEdge edge) {
+#ifndef NDEBUG
+  ReadVerification::EdgeScope verify(edge);
+#endif
+  const bool cachedRoot = &target != this && target.topReader.hasCachedBaseImages();
+  if (!cachedRoot && !useReads && !target.cachedMembership && target.consumerSegments.all()) {
+    return query.buildWeight(target, flags);
+  }
+  auto* pending = useReads;
+  auto* previous = std::exchange(target.useReads, pending);
   auto* previousOwner = std::exchange(target.deferredOwner, nullptr);
   auto previousSegments = std::exchange(target.consumerSegments, SegmentSet());
   auto* previousMembership = std::exchange(target.cachedMembership, nullptr);
+  auto* previousUse = std::exchange(target.cachedRootUse, nullptr);
   bool independent = pending && std::exchange(pending->independent, true);
   auto restore = scope_guard([&] {
     if (pending) pending->independent = independent;
-    target.rootReads = previous;
+    target.useReads = previous;
     target.deferredOwner = previousOwner;
     target.consumerSegments = previousSegments;
     target.cachedMembership = previousMembership;
+    target.cachedRootUse = previousUse;
   });
-  return query.buildWeight(target, flags);
+  return cachedRoot ? target.createRootWeight(query, flags) : query.buildWeight(target, flags);
 }
 
-QueryPruning::Membership& QueryPruning::membership(const Query& query, const Query::PlanningContext& planning) {
+void Query::Context::noteRelatedChildProof(const Query& child, const PlanningContext& source) {
+  if (!useReads || !source.pruning) return;
+  // The mask identifies ordinals to revisit. Only the relation can use its verdict.
+  if (auto* mask = source.pruning->findMask(child, source)) useReads->noteChildProof(*mask);
+}
+
+QueryPruning::Membership& QueryPruning::membership(const Query& query, const Query::PlanningContext& planning,
+                                                   InitialProof proof) {
+  auto segments = planning.topReader.segments();
   auto found = membershipMemo.find({&planning, &query});
   if (found != membershipMemo.end()) return found->second;
-  auto segments = planning.topReader.segments();
   SegmentMask mask(segments.size());
-  if (!disableForTests) {
-    bool describe = planning.proofNotes || planning.profiles;
+  bool describe = planning.proofNotes || planning.profiles;
+  if (proof == InitialProof::EMPTY && !describe) {
+    mask.finishCatalog();
+    for (size_t i = 0; i < segments.size(); ++i) mask.excludeExact(i);
+    mask.finishProof();
+  } else if ((proof != InitialProof::EXACT_TERMS || describe) && !disableForTests) {
     std::string reason;
     for (const auto& segment : segments) {
       reason.clear();
@@ -153,7 +270,8 @@ QueryPruning::Membership& QueryPruning::membership(const Query& query, const Que
       }
     }
   }
-  mask.finishCatalog();
+  if (!mask.proofFinal()) mask.finishCatalog();
+  skipCount(SkipStats::proofMemoEntries);
   return membershipMemo.emplace(PlanKey{&planning, &query}, Membership{std::move(mask)}).first->second;
 }
 
@@ -180,6 +298,7 @@ QueryPruning::Verdict QueryPruning::refine(const Query& query, const Query::Plan
 }
 
 std::optional<const DecodedFieldRecord*> CatalogSummaryView::record(std::string_view field) const {
+  skipCount(SkipStats::catalogVisits);
   auto [entry, inserted] = fields.try_emplace(field);
   try {
     if (inserted) {

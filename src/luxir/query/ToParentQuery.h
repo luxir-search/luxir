@@ -55,7 +55,8 @@ public:
       view.prove("nested space absent");
       return MatchState::EMPTY;
     }
-    return child->mayMatch(*rows) == MatchState::EMPTY ? MatchState::EMPTY : MatchState::UNKNOWN;
+    return rows->childProvenEmpty(*child) || child->mayMatch(*rows) == MatchState::EMPTY
+        ? MatchState::EMPTY : MatchState::UNKNOWN;
   }
 
   bool equalsSameKind(const Query& other) const override {
@@ -153,6 +154,7 @@ public:
       int32_t childFlags = query.childWeightMode(flags, reduction, this->multiplier);
       // Child bindings keep their own row space, but their absences can prove parent emptiness.
       child = context.buildIndependentChild(*childContext, *query.child, childFlags);
+      context.noteRelatedChildProof(*query.child, query.source);
       if (reduction.kind != RowReduction::FIXED && reduction.kind != RowReduction::SUM
           && child->isConstantScoring()) reduction.kind = RowReduction::CONSTANT;
       // Every row of the path is not a set worth materializing or caching.

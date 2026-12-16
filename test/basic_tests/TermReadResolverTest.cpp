@@ -411,7 +411,7 @@ void appendJsonOp(LocalReq& req, std::string_view name, std::string_view json) {
   ASSERT_TRUE(api::read_json(req.rawOp(name), build::arenaStr(req.mr, json), req.mr));
 }
 
-void compareSearch(LocalReq& actual, LocalReq& expected, std::string_view op, int64_t count) {
+void compareSearch(LocalReq& actual, LocalReq& expected, std::string_view op, int64_t count, int64_t limit = 4) {
   ASSERT_TRUE(actual.ok()) << actual.errorMsg();
   ASSERT_TRUE(expected.ok()) << expected.errorMsg();
   EXPECT_EQ(count, actual.getMatchCount(op));
@@ -429,7 +429,7 @@ void compareSearch(LocalReq& actual, LocalReq& expected, std::string_view op, in
     return pairs;
   };
   auto control = hits(expected);
-  EXPECT_EQ((size_t)std::min<int64_t>(count, 4), control.size());
+  EXPECT_EQ((size_t)std::min(count, limit), control.size());
   EXPECT_EQ(control, hits(actual));
 }
 
@@ -439,6 +439,319 @@ bool hasRecipient(const WaveTrace& wave, std::string_view field, std::optional<s
     return owner.field == field && owner.term == term && (!cache || owner.cache == cache)
         && (!segment || owner.segment == *segment);
   });
+}
+
+TEST_P(TermReadResolverTest, DeadPhraseUsesInLiveBooleans) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  SchemaBuilder schema;
+  auto& stored = schema.field("stored_body");
+  stored.type = api::FieldDef::FieldClass::TEXT;
+  stored.index_options = api::FieldDef::IndexOptions::FREQS;
+  stored.stored = true;
+  stored.stored_phrases = true;
+  schema.set(helper.collection());
+  for (int segment = 0; segment < 2; ++segment) {
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < 96; ++doc) {
+      auto row = flatdoc("id", std::format("{}:{}", segment, doc));
+      if (doc % 2 == 0) {
+        std::string body = segment ? "alpha beta alpha zulu" : "alpha zulu";
+        row.emplace_back("body_w", body);
+        row.emplace_back("stored_body", std::move(body));
+      }
+      if (doc % 4 == 0) row.emplace_back("driver_w", "live gate");
+      docs.push_back(std::move(row));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto ram = std::make_shared<RAMDir>();
+  for (const auto& file : snapshot.files) ram->copyFile(writer->dir, file.name);
+  auto direct = std::make_shared<IndexReader>(*ram, snapshot);
+  ASSERT_EQ(2u, direct->segments().size());
+  std::vector<RawTermSpec> alpha{{"alpha", {}}};
+  std::array<std::set<Logical>, 3> parts;
+  addExactRanges(parts, *direct, "body_w", alpha, {0}, TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, true);
+  std::array<std::set<Logical>, 3> storedParts;
+  addExactRanges(storedParts, *direct, "stored_body", alpha, {0}, TERM_DOCS | FIELD_NORMS, true);
+  std::string missingSegment;
+  {
+    TestReadScope scope;
+    for (auto& segment : direct->segments()) {
+      auto& postings = segment.postingsReader();
+      MemPool pool;
+      TermsEnum terms(pool, postings, *postings.fieldInfo("body_w"));
+      if (!terms.seek("beta")) missingSegment = Postings::getIndexFileName(segment.segmentCore().segmentName(), "_");
+    }
+  }
+  ASSERT_FALSE(missingSegment.empty());
+  auto deadRanges = [&](const auto& parts) {
+    std::set<Logical> selected;
+    for (const auto& part : parts[1]) {
+      if (std::get<0>(part).starts_with(missingSegment)) selected.insert(part);
+    }
+    return selected;
+  };
+  auto absentParts = deadRanges(parts);
+  auto storedAbsentParts = deadRanges(storedParts);
+  ASSERT_EQ(4u, absentParts.size());
+  ASSERT_EQ(3u, storedAbsentParts.size());
+
+  enum Mode { DEAD, PRESENT, SHARED, EXCLUSION, MINIMUM, FILTERED, STORED };
+  for (auto mode : {DEAD, PRESENT, SHARED, EXCLUSION, MINIMUM, FILTERED, STORED}) {
+    SCOPED_TRACE(mode);
+    auto sources = std::make_shared<TrackedSources>(ram);
+    auto counts = counters();
+    StrictDirectory directory(sources, counts, StrictWholeFiles::DENY);
+    auto filters = mode == FILTERED ? std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 1}) : nullptr;
+    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, filters);
+    if (filters) {
+      ASSERT_TRUE(filters->onReaderPublished(*cached));
+    }
+    auto search = [&](const auto& reader) {
+      auto req = localReq(node.getSearchEngine());
+      req->reader = reader;
+      auto& top = req->topDocs().limit(96).withStats().documentFormat(api::DocFormat::COLUMNS)
+          .fields({"_version_", "_score_"});
+      auto phrase = qb::phraseWords(req->mr, mode == STORED ? "stored_body" : "body_w",
+                                    {"alpha", mode == PRESENT ? "zulu" : "beta"});
+      auto live = qb::match(req->mr, "driver_w", "live");
+      if (mode == EXCLUSION) top.rawQuery() = qb::boolean(req->mr, {live}, {}, {phrase});
+      else if (mode == MINIMUM) {
+        top.rawQuery() = qb::boolean(req->mr, {}, {phrase, live, qb::match(req->mr, "driver_w", "gate")}, {}, {}, 2);
+      } else {
+        auto other = mode == SHARED ? qb::match(req->mr, "body_w", "alpha") : live;
+        top.rawQuery() = qb::boolean(req->mr, {}, {phrase, other}, {}, {}, 1);
+      }
+      if (mode == FILTERED) top.filter(qb::match(req->mr, "driver_w", "gate"));
+      req->execute(-2);
+      return req;
+    };
+    auto expected = search(direct);
+    ASSERT_TRUE(expected->ok()) << expected->errorMsg();
+    const auto& deadParts = mode == STORED ? storedAbsentParts : absentParts;
+    std::set<Logical> checked;
+    bool usedStoredSource = false;
+    counts->observeChecks([&](std::string_view file, ReadExtent extent, PartKind kind) {
+      Logical ask(std::string(file), kind, extent.offset(), extent.length());
+      if (deadParts.contains(ask)) checked.insert(std::move(ask));
+      if (mode == STORED && kind == PartKind::STORED) {
+        EXPECT_FALSE(file.starts_with(missingSegment));
+        usedStoredSource = true;
+      }
+    });
+    auto clear = scope_guard([&] { counts->observeChecks({}); });
+    int64_t expectedCount = mode == DEAD || mode == STORED ? 72
+        : mode == EXCLUSION ? 24 : mode == MINIMUM || mode == FILTERED ? 48 : 96;
+    for (int attempt = 0; attempt < (filters ? 3 : 1); ++attempt) {
+      checked.clear();
+      auto req = search(cached);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      compareSearch(*req, *expected, "q", expectedCount, 96);
+      for (const auto& part : deadParts) {
+        EXPECT_EQ(mode == PRESENT || (mode == SHARED && std::get<1>(part) != PartKind::POSITIONS),
+                  checked.contains(part));
+      }
+      auto* shared = req->createPlanningContext(*cached)->sharedTermFacts;
+      ASSERT_TRUE(shared && *shared);
+      auto& facts = **shared;
+      auto* field = facts.getCachedFieldInfo(mode == STORED ? "stored_body" : "body_w");
+      ASSERT_NE(nullptr, field);
+      EXPECT_EQ(96, field->termInfos.at("alpha").termStats.docFreq);
+      EXPECT_EQ(144, field->termInfos.at("alpha").termStats.totalTermFreq);
+      const auto& directStats = direct->lookupField(field->segInfos.name()).segments.stats();
+      EXPECT_EQ(directStats.maxDoc, field->fieldStats.maxDoc);
+      EXPECT_EQ(directStats.docsWithField, field->fieldStats.docsWithField);
+      EXPECT_EQ(directStats.sumTotalTermFreq, field->fieldStats.sumTotalTermFreq);
+      EXPECT_EQ(directStats.sumDocFreq, field->fieldStats.sumDocFreq);
+      EXPECT_EQ(288, field->fieldStats.sumTotalTermFreq);
+      if (filters) {
+        auto stats = filters->counters();
+        EXPECT_EQ(attempt > 0 ? 2u : 0u, stats.builds);
+        EXPECT_EQ(attempt == 2 ? 2u : 0u, stats.hits);
+      }
+    }
+    if (mode == STORED) {
+      EXPECT_TRUE(usedStoredSource);
+    }
+  }
+}
+
+TEST_P(TermReadResolverTest, SharedPhraseKeepsEachParentsSegments) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  for (auto side : {"left", "right"}) {
+    ASSERT_TRUE(helper.indexAll({
+        flatdoc("id", std::string(side) + "1", "side_s", side, "body_w", "alpha beta"),
+        flatdoc("id", std::string(side) + "2", "side_s", side, "body_w", "alpha beta")
+    }, UpdateMessage::COMMIT).success);
+  }
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto sources = std::make_shared<TrackedSources>(std::shared_ptr<Directory>(writer, &writer->dir));
+  StrictDirectory directory(sources, counters(), StrictWholeFiles::DENY);
+  IndexReader reader(directory, snapshot);
+  ASSERT_EQ(2u, reader.segments().size());
+  TestReadScope reads;
+  MemPool pool;
+  Query::Context context(pool, reader);
+  std::string_view words[] = {"alpha", "beta"};
+  int32_t positions[] = {0, 1};
+  PhraseQuery phrase("body_w", words, positions);
+  TermQuery left("side_s", "left"), right("side_s", "right");
+  Query* required[] = {&phrase};
+  Query* leftFilter[] = {&left};
+  Query* rightFilter[] = {&right};
+  BooleanQuery leftParent(required, {}, {}, leftFilter);
+  BooleanQuery rightParent(required, {}, {}, rightFilter);
+  Query* options[] = {&leftParent, &rightParent};
+  BooleanQuery query({}, options, {}, {});
+  auto& planning = context.planningContext();
+  query.validateLogical(planning);
+  ReadVerification verification(false);
+  verification.root(query, planning, 0);
+  auto* weight = context.createRootWeight(query, 0);
+  for (auto& segment : reader.segments()) {
+    auto* scorer = weight->createScorer(pool, segment);
+    ASSERT_NE(nullptr, scorer);
+    EXPECT_EQ(0, scorer->next());
+    EXPECT_EQ(1, scorer->next());
+    EXPECT_EQ(PostingsReader::END, scorer->next());
+  }
+}
+
+TEST_P(TermReadResolverTest, SharedOptionalCompoundUsesBothProofs) {
+  CollectionHelper collection;
+  constexpr int rows = 8;
+  for (int segment : {0, 1, 2}) {
+    const char* side = segment == 0 ? "left live" : segment == 1 ? "right live" : "left right live";
+    const char* body = segment == 2 ? "alpha zulu" : "alpha beta zulu";
+    std::vector<Doc> docs;
+    for (int row = 0; row < rows; ++row)
+      docs.push_back(flatdoc("id", std::format("{}:{}", segment, row), "side_w", side, "body_w", body));
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto writer = collection.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto counter = counters();
+  StrictDirectory directory(std::shared_ptr<Directory>(writer, &writer->dir), counter, StrictWholeFiles::DENY);
+  IndexReader reader(directory, snapshot), direct(writer->dir, snapshot);
+  std::string_view words[] = {"alpha", "beta"};
+  int32_t offsets[] = {0, 1};
+  PhraseQuery phrase("body_w", words, offsets);
+  TermQuery zulu("body_w", "zulu");
+  TermQuery left("side_w", "left"), right("side_w", "right"), live("side_w", "live");
+  Query* compoundTerms[] = {&phrase, &zulu};
+  BooleanQuery shared(compoundTerms, {}, {}, {});
+  Query* options[] = {&shared, &live};
+  Query* leftFilters[] = {&left};
+  Query* rightFilters[] = {&right};
+  BooleanQuery a({}, options, {}, leftFilters, 1), b({}, options, {}, rightFilters, 1);
+  Query* parents[] = {&a, &b};
+  BooleanQuery root({}, parents, {}, {}, 1);
+  TestReadScope reads;
+  Declarations declared(reader);
+  ReadDeclarer projection(std::pmr::new_delete_resource());
+  auto& planning = declared.planning;
+  root.validateLogical(planning);
+  projection.root(root, planning, Query::NEED_SCORES);
+  TermFactsCache* caches[] = {&declared.cache.value()};
+  TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, nullptr, &projection);
+  ReadVerification verifier(false);
+  verifier.root(root, planning, Query::NEED_SCORES);
+  auto* context = Query::Context::create(&declared.arena, planning);
+  auto* weight = context->createRootWeight(root, Query::NEED_SCORES);
+  MemPool pool;
+  Query::Context expected(pool, direct);
+  root.validateLogical(expected.planningContext());
+  verifier.root(root, expected.planningContext(), Query::NEED_SCORES);
+  auto* control = expected.createRootWeight(root, Query::NEED_SCORES);
+  auto& alpha = declared.cache->getCachedFieldInfo("body_w")->termInfos.at("alpha");
+  EXPECT_EQ(3 * rows, alpha.termStats.docFreq);
+  for (size_t ord = 0; ord < 3; ++ord) {
+    auto& segment = reader.segments()[ord];
+    auto* actual = weight->createScorer(pool, segment);
+    auto* reference = control->createScorer(pool, direct.segments()[ord]);
+    ASSERT_NE(nullptr, actual);
+    ASSERT_NE(nullptr, reference);
+    for (int row = 0; row < rows; ++row) {
+      ASSERT_EQ(row, actual->next());
+      ASSERT_EQ(row, reference->next());
+      EXPECT_EQ(reference->score(), actual->score());
+    }
+    EXPECT_EQ(PostingsReader::END, actual->next());
+    auto part = alpha.cold->segments[ord].facts.positions;
+    auto name = Postings::getIndexFileName(segment.segmentCore().segmentName(), part.location.filenum());
+    EXPECT_EQ(ord != 2, counter->fileStats(name).parts.contains({part.location.offset(), part.bytes}));
+  }
+}
+
+TEST_P(TermReadResolverTest, ChildViewPrunesItsOwnDeadPhrase) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  for (int segment = 0; segment < 2; ++segment) {
+    CollectionHelper::UpdateBuilder input;
+    for (int i = 0; i < 8; ++i) {
+      input.addRaw([&](auto& doc, auto& arena) {
+        auto json = std::format(
+            R"({{"id":"{}:{}","body_w":"alpha beta","child_nested":[{{"body_w":"alpha {}","driver_w":"live"}},{{"body_w":"alpha zulu"}}]}})",
+            segment, i, segment ? "beta" : "zulu");
+        ASSERT_TRUE(api::read_json(doc, build::arenaStr(arena, json), arena));
+      });
+    }
+    ASSERT_TRUE(helper.submit(input.commit()).success);
+  }
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto direct = std::make_shared<IndexReader>(writer->dir, snapshot);
+  auto sources = std::make_shared<TrackedSources>(std::shared_ptr<Directory>(writer, &writer->dir));
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, snapshot);
+  auto children = direct->view("child_nested");
+  ASSERT_NE(nullptr, children);
+  constexpr std::string_view childField = "child_nested.body_w";
+  for (auto& segment : children->segments()) ASSERT_NE(nullptr, segment.postingsReader().fieldInfo(childField));
+  std::vector<RawTermSpec> alpha{{"alpha", {}}};
+  std::array<std::set<Logical>, 3> parts;
+  addExactRanges(parts, *children, childField, alpha, {0}, TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, true);
+  std::string absent;
+  {
+    TestReadScope scope;
+    for (auto& segment : children->segments()) {
+      auto& postings = segment.postingsReader();
+      MemPool pool;
+      TermsEnum terms(pool, postings, *postings.fieldInfo(childField));
+      if (!terms.seek("beta")) absent = Postings::getIndexFileName(segment.segmentCore().segmentName(), "_");
+    }
+  }
+  ASSERT_FALSE(absent.empty());
+  auto search = [&](const auto& reader) {
+    auto req = localReq(node.getSearchEngine());
+    req->reader = reader;
+    auto inner = qb::boolean(req->mr, {}, {
+        qb::phraseWords(req->mr, "body_w", {"alpha", "beta"}), qb::match(req->mr, "driver_w", "live")
+    }, {}, {}, 1);
+    req->topDocs().limit(16).withStats().documentFormat(api::DocFormat::COLUMNS)
+        .fields({"_version_", "_score_"}).rawQuery() = qb::toParent(req->mr, "child_nested", inner);
+    req->execute(-2);
+    return req;
+  };
+  auto expected = search(direct);
+  counts->observeChecks([&](std::string_view file, ReadExtent range, PartKind kind) {
+    if (file.starts_with(absent)) {
+      EXPECT_FALSE(parts[1].contains({std::string(file), kind, range.offset(), range.length()}));
+    }
+  });
+  auto clear = scope_guard([&] { counts->observeChecks({}); });
+  auto req = search(cached);
+  compareSearch(*req, *expected, "q", 16, 16);
 }
 
 TEST_P(TermReadResolverTest, EngineWavesAndWarmAndDirectBypass) {
@@ -715,6 +1028,112 @@ TEST_P(TermReadResolverTest, PresentAndWithColdLastWitnessWaitsBeforeDocs) {
   ASSERT_EQ(2u, trace.waves.size());
   EXPECT_EQ(b[1], trace.waves[0].asks);
   EXPECT_EQ(a[2], trace.waves[1].asks);
+}
+
+TEST_P(TermReadResolverTest, LiveOrWithLastColdPhraseBlock) {
+  Corpus corpus(1);
+  auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
+  const auto& alpha = corpus.large[80].name;
+  const auto& last = corpus.large[corpus.large.size() - 2].name;
+  std::array<std::set<Logical>, 3> alphaRanges, lastRanges, liveRanges;
+  addExactRanges(alphaRanges, *direct, "large_w", corpus.large, {80}, TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, false);
+  addExactRanges(lastRanges, *direct, "large_w", corpus.large, {(int)corpus.large.size() - 2},
+                 TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, false);
+  addExactRanges(liveRanges, *direct, "small_w", corpus.small, {20}, TERM_DOCS | FIELD_NORMS, true);
+  ASSERT_EQ(1u, lastRanges[1].size());
+  for (int mode : {0, 1, 2, 3, 4, 5, 6, 7}) {
+    bool present = mode % 2 != 0;
+    bool exactTerms = mode >= 2;
+    bool warmProducts = mode >= 4;
+    bool coldDocs = mode >= 6;
+    SCOPED_TRACE(mode);
+    SCOPED_TRACE(present);
+    auto sources = std::make_shared<TrackedSources>(corpus.ram);
+    auto counts = counters();
+    StrictDirectory directory(sources, counts, StrictWholeFiles::DENY);
+    IndexReader reader(directory, corpus.snapshot);
+    auto& core = reader.segments().front().segmentCore();
+    std::map<std::string, InputFile*> files;
+    core.forEachBaseFile([&](uint32_t number, uint64_t) {
+      files.emplace(Postings::getIndexFileName(core.segmentName(), number), core.getFile(number));
+    });
+    auto range = [&](const Logical& ask) {
+      const auto& [name, kind, offset, bytes] = ask;
+      return ReadPart(*files.at(name), offset, bytes, kind).whole();
+    };
+    {
+      OperationReadScope preload;
+      for (auto* wave : {&alphaRanges[0], &alphaRanges[1], &liveRanges[0], &liveRanges[1], &liveRanges[2]}) {
+        for (const auto& ask : *wave) preload.scope.pin(range(ask));
+      }
+      if (warmProducts) {
+        for (auto* group : {&alphaRanges[2], &lastRanges[1], &lastRanges[2]}) {
+          for (const auto& ask : *group) {
+            if (coldDocs && group == &alphaRanges[2] && std::get<1>(ask) == PartKind::DOCS) continue;
+            preload.scope.pin(range(ask));
+          }
+        }
+      } else {
+        ASSERT_FALSE(preload.scope.tryPin(range(*lastRanges[1].begin())));
+      }
+    }
+    std::set<Logical> asks;
+    counts->observeChecks([&](std::string_view name, ReadExtent extent, PartKind kind) {
+      asks.emplace(name, kind, extent.offset(), extent.length());
+    });
+    auto stopChecks = scope_guard([&] { counts->observeChecks({}); });
+    auto missing = last + "x";
+    std::string_view words[] = {alpha, present ? last : missing};
+    int32_t offsets[] = {0, 2};
+    PhraseQuery phrase("large_w", words, offsets);
+    TermQuery first("large_w", words[0]), second("large_w", words[1]);
+    Query* required[] = {&first};
+    Query* filter[] = {&second};
+    BooleanQuery conjunction(required, {}, {}, filter);
+    TermQuery driver("small_w", corpus.small[20].name);
+    Query* alternatives[] = {exactTerms ? (Query*)&conjunction : &phrase, &driver};
+    BooleanQuery root({}, alternatives, {}, {}, 1);
+    TestReadScope read;
+    Declarations declared(reader);
+    auto& planning = declared.planning;
+    root.validateLogical(planning);
+    bool projected = !warmProducts || coldDocs;
+    bool previousVerification = Query::verifyReadDeclarationsForTests;
+    if (!projected) Query::verifyReadDeclarationsForTests = false;
+    auto restoreVerification = scope_guard([&] { Query::verifyReadDeclarationsForTests = previousVerification; });
+    ReadVerification verification(false);
+    Trace trace(reader, *sources);
+    auto* context = Query::Context::create(&declared.arena, planning);
+    for (int flags : {(int)Query::NEED_SCORES, 0}) {
+      if (projected) {
+        verification.root(root, planning, flags);
+        ReadDeclarer projection(std::pmr::new_delete_resource());
+        projection.root(root, planning, flags);
+        TermFactsCache* caches[] = {&declared.cache.value()};
+        TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, nullptr, &projection);
+      }
+      auto* weight = context->createRootWeight(root, flags);
+      auto* scorer = weight->createScorer(declared.pool, reader.segments().front());
+      ASSERT_NE(nullptr, scorer);
+      EXPECT_EQ(0, scorer->next());
+      if (!warmProducts) {
+        EXPECT_EQ(present ? 2u : 1u, trace.waves.size());
+      }
+      if (coldDocs) {
+        EXPECT_EQ(present ? 1u : 0u, trace.waves.size());
+      }
+    }
+    if (!warmProducts) {
+      ASSERT_FALSE(trace.waves.empty());
+      EXPECT_EQ(lastRanges[1], trace.waves.front().asks);
+    }
+    auto& term = declared.cache->getCachedFieldInfo("large_w")->termInfos.at(alpha);
+    EXPECT_EQ(present ? TERM_STATS | TERM_DOCS | (exactTerms ? 0 : TERM_POSITIONS) : TERM_STATS, term.available(0));
+    for (const auto& part : alphaRanges[2]) {
+      const auto& [file, kind, offset, size] = part;
+      EXPECT_EQ(present && (!exactTerms || kind != PartKind::POSITIONS), asks.contains(part));
+    }
+  }
 }
 
 TEST_P(TermReadResolverTest, EngineInitiatingNormsJoinSiblingRouting) {

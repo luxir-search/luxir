@@ -25,6 +25,8 @@
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/CombinedFieldQuery.h"
+#include "luxir/query/ConstantScoreQuery.h"
+#include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/store/ReadAdvice.h"
@@ -375,6 +377,157 @@ BENCHMARK_CAPTURE(BM_ExactWeight, term_pruned, 3)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactWeight, phrase_pruned, 4)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactWeight, combined_score, 5)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactWeight, combined_filter, 6)->UseManualTime();
+
+void BM_NestedWeight(benchmark::State& state, int shape) {
+  int segments = (int)state.range(0);
+  int wrappers = shape == 0 ? (int)state.range(1) : 0;
+  constexpr int rows = 8;
+  constexpr int width = 32;
+  CollectionHelper helper(std::format("bench_nested_weight_s{}", segments));
+  if (!helper.indexMatchesShape(std::vector<int32_t>(segments, rows))) {
+    setBenchmarkSnapshotSchema(helper.collection());
+    std::string terms = "aaa needle live bridge zzz";
+    for (int term = 0; term < width; ++term) terms += std::format(" term{}", term);
+    for (int segment = 0; segment < segments; ++segment) {
+      auto body = terms;
+      if (segment % 3 != 2) body += " fencea";
+      if (segment % 3 != 1) body += " fenceb";
+      std::vector<Doc> docs;
+      for (int row = 0; row < rows; ++row)
+        docs.push_back(flatdoc("id", std::format("{}:{}", segment, row), "body_w", body));
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+  }
+  BenchmarkReadIndex images(*helper.getIndexWriter());
+  auto reader = images.reader();
+  ASSERT_EQ((size_t)segments, reader->segments().size());
+  MemPool queryPool;
+  TermQuery needle("body_w", "needle"), live("body_w", "live"), bridge("body_w", "bridge");
+  TermQuery a("body_w", "fencea"), b("body_w", "fenceb");
+  Query* root = &needle;
+  std::vector<std::string> words;
+  std::vector<Query*> terms, alternatives;
+  Query* options[] = {nullptr, &bridge};
+  Query* required[] = {&a};
+  Query* outer[] = {nullptr, &live};
+  words.reserve(width);
+  for (int i = 0; i < width; ++i) words.push_back(std::format("term{}", i));
+  for (auto& word : words) terms.push_back(queryPool.make<TermQuery>("body_w", word));
+  if (shape == 0) {
+    for (int i = 0; i < wrappers; ++i) {
+      if (i % 2) root = queryPool.make<MinScoreQuery>(root, 0.5f);
+      else root = queryPool.make<ConstantScoreQuery>(root, 1.0f);
+    }
+  } else if (shape == 1) {
+    for (auto* term : terms) {
+      auto pair = queryPool.make_span<Query*>(2);
+      pair[0] = &needle;
+      pair[1] = term;
+      alternatives.push_back(queryPool.make<BooleanQuery>(pair, std::span<Query*>(), std::span<Query*>(), std::span<Query*>()));
+    }
+    root = queryPool.make<BooleanQuery>(std::span<Query*>(), std::span(alternatives),
+                                        std::span<Query*>(), std::span<Query*>());
+  } else {
+    terms.push_back(&b);
+    auto* child = queryPool.make<BooleanQuery>(std::span(terms), std::span<Query*>(),
+                                               std::span<Query*>(), std::span<Query*>());
+    options[0] = child;
+    auto* inner = queryPool.make<BooleanQuery>(std::span(required), std::span(options),
+                                               std::span<Query*>(), std::span<Query*>(), 1);
+    outer[0] = inner;
+    root = queryPool.make<BooleanQuery>(std::span<Query*>(), std::span(outer),
+                                        std::span<Query*>(), std::span<Query*>());
+  }
+  auto build = [&](Query::Context& context) {
+    return context.createRootWeight(*root, Query::NEED_SCORES);
+  };
+  {
+    BenchmarkReadRequest request;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    root->validateLogical(context.planningContext());
+    for (std::string phase : {"first", "subsequent"}) {
+      SkipStatsScope stats;
+      auto* weight = build(context);
+      ASSERT_FALSE(weight->provenEmpty(reader->segments().front()));
+      state.counters[phase + "_catalog_visits"] = SkipStats::catalogVisits;
+      state.counters[phase + "_retained_words"] = SkipStats::segmentMaskWords;
+      state.counters[phase + "_proof_memo_entries"] = SkipStats::proofMemoEntries;
+      state.counters[phase + "_proof_frames"] = SkipStats::proofFrames;
+    }
+    if (!benchmarkReadMode().empty()) {
+      auto* scope = currentReadScope();
+      ASSERT_NE(nullptr, scope);
+      const char* headroom = std::getenv("LUXIR_BENCH_HEADROOM");
+      std::string_view expected = !images.engine() ? "none"
+          : headroom && std::string_view(headroom) == "0" ? "recorded" : "headroom";
+      ASSERT_EQ(expected, scope->protection());
+    }
+  }
+  InstructionCounter instructions;
+  uint64_t first = 0, subsequent = 0;
+  for (auto _ : state) {
+    BenchmarkReadRequest request;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    root->validateLogical(context.planningContext());
+    BenchTimer timer(state);
+    uint64_t start = instructions.sample();
+    benchmark::DoNotOptimize(build(context));
+    uint64_t between = instructions.sample();
+    benchmark::DoNotOptimize(build(context));
+    subsequent += instructions.sample() - between;
+    first += between - start;
+    timer.stop();
+  }
+  instructions.finish(state);
+  state.counters["first_instructions"] = benchmark::Counter((double)first, benchmark::Counter::kAvgIterations);
+  state.counters["subsequent_instructions"] = benchmark::Counter((double)subsequent, benchmark::Counter::kAvgIterations);
+  if (!images.stayedWarm()) state.SkipWithError("cache fetched during nested weight measurement");
+}
+
+BENCHMARK_CAPTURE(BM_NestedWeight, wrappers, 0)->ArgsProduct({{1, 10, 96}, {0, 1, 8, 64}})->UseManualTime();
+BENCHMARK_CAPTURE(BM_NestedWeight, optional_compounds, 1)->Arg(1)->Arg(10)->Arg(96)->UseManualTime();
+BENCHMARK_CAPTURE(BM_NestedWeight, incomparable_masks, 2)->Arg(1)->Arg(10)->Arg(96)->UseManualTime();
+
+void BM_ForwardedRequest(benchmark::State& state) {
+  int wrappers = (int)state.range(0);
+  int docs = unit_tests ? 128 : 4096;
+  CollectionHelper helper(std::format("bench_forwarded_request_d{}", docs));
+  int32_t shape[] = {docs};
+  if (!helper.indexMatchesShape(shape)) {
+    setBenchmarkSnapshotSchema(helper.collection());
+    ASSERT_NO_FATAL_FAILURE(addSegments(helper, 1, docs, 3, false, 0, "needle"));
+  }
+  BenchmarkReadIndex images(*helper.getIndexWriter());
+  auto request = [&] {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = images.reader();
+    api::Query query = qb::match(req->mr, "field0_w", "needle");
+    for (int i = 0; i < wrappers; ++i) query = qb::constantScore(req->mr, query, 1.0f);
+    req->topDocs().getScores().fields({"_score_"}).limit(5).rawQuery() = query;
+    req->execute(-2);
+    return req;
+  };
+  {
+    auto probe = request();
+    ASSERT_TRUE(probe->ok()) << probe->errorMsg();
+    ASSERT_NE(nullptr, probe->docList());
+    ASSERT_GT(probe->docList()->row_count, 0);
+  }
+  InstructionCounter instructions;
+  bool failed = false;
+  for (auto _ : state) {
+    BenchTimer timer(state);
+    auto req = request();
+    failed |= !req->ok();
+    benchmark::DoNotOptimize(req->docList());
+  }
+  instructions.finish(state);
+  if (failed || !images.stayedWarm()) state.SkipWithError("forwarded request failed or fetched source bytes");
+}
+
+BENCHMARK(BM_ForwardedRequest)->Arg(0)->Arg(1)->Arg(8)->Arg(64)->UseManualTime();
 
 void BM_ExactRequest(benchmark::State& state, int mode) {
   TestReadScope reads;

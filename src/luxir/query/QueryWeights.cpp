@@ -153,7 +153,7 @@ Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
 
 Query::Weight* BoostQuery::createWeight(Context& context, int32_t flags,
                                         float multiplier) {
-  return context.buildChildWeight(*this, *child, flags, multiplier * boost);
+  return context.buildForwardedChildWeight(*this, *child, flags, multiplier * boost);
 }
 
 Query::Weight* ConstantScoreQuery::createWeight(Context& context, int32_t flags,
@@ -241,30 +241,33 @@ Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {
       std::span<Query*>{}, std::span<Query*>{});
 }
 
-Query::Weight* CombinedFieldQuery::createWeight(
-    Context& context, int32_t flags, float multiplier) {
-  if ((flags & NEED_SCORES) != 0) {
-    return context.pool.make<CombinedFieldQuery::Weight>(context, *this, flags, multiplier);
-  }
+Query& CombinedFieldQuery::membershipQuery(PlanningContext& planning) const {
   // Unscored: the same match set as a disjunction of the per-field terms,
   // which keeps the term planner's docs-only and window-fill routes.
-  Query* rewritten;
+  Query* query;
   if (terms.size() == 1) {
-    rewritten = context.pool.make<TermQuery>(fields[terms[0].field], terms[0].text);
+    query = planning.pool.make<TermQuery>(fields[terms[0].field], terms[0].text);
   } else {
-    auto clauses = context.pool.make_span<Query*>(terms.size());
+    auto clauses = planning.pool.make_span<Query*>(terms.size());
     for (size_t i = 0; i < terms.size(); i++) {
-      clauses[i] = context.pool.make<TermQuery>(fields[terms[i].field], terms[i].text);
+      clauses[i] = planning.pool.make<TermQuery>(fields[terms[i].field], terms[i].text);
     }
-    rewritten = context.pool.make<BooleanQuery>(
+    query = planning.pool.make<BooleanQuery>(
         std::span<Query*>{}, clauses, std::span<Query*>{}, std::span<Query*>{});
   }
 #ifndef NDEBUG
-  if (context.logicalValidationActive()) {
-    rewritten->validateLogical(context.planningContext(), multiplier);
-  }
+  if (planning.logicalValidationActive()) query->validateLogical(planning);
 #endif
-  return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+  return *query;
+}
+
+Query::Weight* CombinedFieldQuery::createWeight(
+    Context& context, int32_t flags, float multiplier) {
+  if (flags & NEED_SCORES) {
+    return context.pool.make<CombinedFieldQuery::Weight>(context, *this, flags, multiplier);
+  }
+  return context.buildChildWeight(*this, membershipQuery(context.planningContext()), flags, multiplier,
+                                  {ReadEdge::Role::EQUIVALENT});
 }
 
 Query& FuzzyQuery::logicalRewrite(Context& context) const {

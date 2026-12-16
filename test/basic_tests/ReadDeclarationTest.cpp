@@ -373,7 +373,7 @@ TEST_F(ReadDeclarationTest, MissingSiblingDemandIsCaughtAfterExemptRewrite) {
     context.createRootWeight(query, Query::NEED_SCORES);
     FAIL() << "undeclared term lookup succeeded";
   } catch (const std::logic_error& error) {
-    EXPECT_TRUE(std::string_view(error.what()).ends_with("term alpha")) << error.what();
+    EXPECT_NE(std::string_view::npos, std::string_view(error.what()).find("field body_w")) << error.what();
   }
   EXPECT_GT(reads.countsFor(QueryKind::FUZZY).lookupsExempt, 0u);
   EXPECT_GT(reads.countsFor(QueryKind::PREFIX).lookupsExempt, 0u);
@@ -392,6 +392,42 @@ TEST_F(ReadDeclarationTest, DirectWeightBuildRequiresRootScope) {
     FAIL() << "weight built outside a root scope";
   } catch (const std::logic_error& error) {
     EXPECT_TRUE(std::string_view(error.what()).starts_with("weight without a root scope")) << error.what();
+  }
+}
+
+TEST_F(ReadDeclarationTest, RepeatedPhraseRequiresBothDeclarations) {
+  auto view = reader();
+  bool previous = std::exchange(BooleanQuery::disableMandatoryCacheForTests, true);
+  auto restore = scope_guard([&] { BooleanQuery::disableMandatoryCacheForTests = previous; });
+  TermQuery alpha("body_w", "alpha");
+  TermQuery gamma("body_w", "gamma");
+  std::string_view words[] = {"beta", "gamma"};
+  int32_t positions[] = {0, 1};
+  PhraseQuery phrase("body_w", words, positions);
+  Query* leftTerms[] = {&alpha, &phrase};
+  Query* rightTerms[] = {&gamma, &phrase};
+  BooleanQuery left(leftTerms, {}, {}, {});
+  BooleanQuery right(rightTerms, {}, {}, {});
+  Query* alternatives[] = {&left, &right};
+  BooleanQuery query({}, alternatives, {}, {});
+  for (size_t slot : {0, 1}) {
+    SCOPED_TRACE(slot);
+    MemPool attemptPool;
+    Query::Context attempt(attemptPool, *view);
+    auto& attemptPlanning = attempt.planningContext();
+    query.validateLogical(attemptPlanning);
+    ReadVerification reads(false);
+    ReadVerification::suppressForTests(QueryKind::PHRASE, slot);
+    reads.root(query, attemptPlanning, Query::NEED_SCORES);
+    try {
+      attempt.createRootWeight(query, Query::NEED_SCORES);
+      FAIL() << "a repeated phrase used its sibling's declaration";
+    } catch (const std::logic_error& error) {
+      std::string_view message = error.what();
+      EXPECT_TRUE(message.starts_with("undeclared lookup")) << message;
+      EXPECT_NE(std::string_view::npos, message.find(std::format("root/optional[{}]/mandatory[1]", slot))) << message;
+      EXPECT_NE(std::string_view::npos, message.find("field body_w")) << message;
+    }
   }
 }
 
@@ -424,7 +460,7 @@ TEST_F(ReadDeclarationTest, AnotherRootsDeclarationDoesNotCoverLookups) {
     context.createRootWeight(second, 0);
     FAIL() << "undeclared term lookup reused another root's declaration";
   } catch (const std::logic_error& error) {
-    EXPECT_TRUE(std::string_view(error.what()).ends_with("term alpha")) << error.what();
+    EXPECT_NE(std::string_view::npos, std::string_view(error.what()).find("field body_w")) << error.what();
   }
 }
 

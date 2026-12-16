@@ -664,7 +664,117 @@ TEST_P(StagedTermLookupTest, ProhibitedRoutingCannotPublishOutsideItsConsumerMas
   EXPECT_TRUE(second->docSet()->get(2)); EXPECT_FALSE(second->docSet()->get(3));
 }
 
-TEST_P(StagedTermLookupTest, SparseCostHonorsTheRootAndUnboundMaterializationCannotPublish) {
+TEST_P(StagedTermLookupTest, LocalRestrictionLeavesCompoundCacheComplete) {
+  CollectionHelper collection;
+  for (int segment : {0, 1}) {
+    auto id = std::to_string(segment);
+    ASSERT_TRUE(collection.indexAll({
+        flatdoc("id", id + "a", "body_w", "a b", "price_i", segment),
+        flatdoc("id", id + "b", "body_w", "a", "price_i", segment),
+        flatdoc("id", id + "c", "body_w", "a b", "price_i", segment),
+        flatdoc("id", id + "d", "body_w", "live", "price_i", segment),
+    }, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(collection.deleteById("1a", UpdateMessage::COMMIT).success);
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  CachedIndex index(collection, counters(), cache);
+  ASSERT_TRUE(cache->onReaderPublished(index.reader));
+  auto reader = std::shared_ptr<IndexReader>(&index.reader, [](IndexReader*) {});
+  auto direct = collection.getIndexWriter()->snapshots.readers.getReader();
+  FilterKeyContext keys{.schemaGen = collection.collection().getSchema()->gen_, .timeZone = {}};
+  TermQuery a("body_w", "a"), b("body_w", "b"), live("body_w", "live");
+  Query* clauses[] = {&a, &b};
+  BooleanQuery conjunction(clauses, {}, {}, {});
+  ConstantScoreQuery compound(&conjunction);
+  auto run = [&](bool restricted, const std::shared_ptr<IndexReader>& view) {
+    auto req = localReq(collection.getSearchEngine());
+    req->reader = view;
+    auto& mr = req->mr;
+    auto key = qb::constantScore(mr, qb::boolean(mr, {qb::match(mr, "body_w", "a"),
+                                                   qb::match(mr, "body_w", "b")}), 1.0f);
+    auto range = qb::range(mr, "price_i", qb::valI64(mr, 0), nullptr, qb::valI64(mr, 0), nullptr);
+    auto used = restricted ? qb::boolean(mr, {key}, {}, {}, {range})
+        : qb::boolean(mr, {key}, {}, {}, {qb::match(mr, "body_w", "a")});
+    auto& top = req->topDocs().countLimit().limit(10).getScores().fields({"_version_", "_score_"});
+    top.rawQuery() = qb::boolean(mr, {}, {used, qb::match(mr, "body_w", "live")}, {}, {}, 1);
+    req->execute(-2);
+    return req;
+  };
+  auto check = [&](bool restricted) {
+    auto actual = run(restricted, reader);
+    auto expected = run(restricted, direct);
+    ASSERT_TRUE(actual->ok()) << actual->errorMsg();
+    ASSERT_TRUE(expected->ok()) << expected->errorMsg();
+    ASSERT_EQ(restricted ? 4 : 5, actual->getMatchCount());
+    EXPECT_EQ(expected->getMatchCount(), actual->getMatchCount());
+    EXPECT_TRUE(std::ranges::equal(std::get<api::ColFloat>(expected->docList()->columns.at("_score_").kind).v,
+                                   std::get<api::ColFloat>(actual->docList()->columns.at("_score_").kind).v));
+    EXPECT_TRUE(std::ranges::equal(std::get<api::ColInt>(expected->docList()->columns.at("_version_").kind).v,
+                                   std::get<api::ColInt>(actual->docList()->columns.at("_version_").kind).v));
+  };
+  ASSERT_NO_FATAL_FAILURE(check(true));
+  {
+    TestReadScope read;
+    MemPool pool;
+    Query::Context context(pool, index.reader, {}, nullptr, keys);
+    auto* use = context.getFilterUse(compound);
+    ASSERT_NE(nullptr, use);
+    EXPECT_FALSE(use->look(1));
+    EXPECT_EQ(FilterCache::Probe::Kind::BYPASS, use->probe(1, FilterCache::Work::assumed().observedOnly()).kind());
+  }
+  {
+    TestReadScope read;
+    MemPool pool;
+    Query::Context context(pool, index.reader, {}, nullptr, keys);
+    auto& planning = context.planningContext();
+    compound.validateLogical(planning);
+    ReadVerification verification(false);
+    verification.root(compound, planning, Query::NEED_SCORES);
+    verification.root(compound, planning, 0);
+    auto* scored = context.createRootWeight(compound, Query::NEED_SCORES);
+    auto* raw = context.createRootWeight(compound, 0);
+    ASSERT_NE(scored, raw);
+    auto* use = context.getFilterUse(compound);
+    ASSERT_NE(nullptr, use);
+    for (auto& segment : index.reader.segments()) {
+      auto ord = (size_t)segment.ord;
+      auto before = cache->counters();
+      bool hit = use->look(ord).has_value();
+      auto* supplier = QueryPrep::filterSupplier(pool, *scored, use, index.reader, segment,
+          QueryPrep::FilterSupplierMode::EXHAUSTIVE_CLAUSE, 0, Query::SupplierExecutionMode::ORDINARY,
+          FilterCache::Work::nanoseconds(1000000), raw, 1.0f);
+      ASSERT_NE(nullptr, supplier);
+      EXPECT_EQ(before.builds + !hit, cache->counters().builds);
+      auto candidate = use->look(ord);
+      ASSERT_TRUE(candidate) << ord;
+      EXPECT_EQ(2, candidate->card());
+      EXPECT_TRUE(candidate->docSet()->get(0));
+      EXPECT_TRUE(candidate->docSet()->get(2));
+      auto* effective = use->effectiveDocSet(ord, index.reader);
+      ASSERT_NE(nullptr, effective);
+      EXPECT_EQ(ord == 0 ? 2 : 1, effective->card());
+      EXPECT_EQ(ord == 0, effective->get(0));
+      EXPECT_TRUE(effective->get(2));
+    }
+    EXPECT_FALSE(context.getFilterUse(live)->look(1));
+  }
+  for (bool restricted : {true, false, false, true}) {
+    auto hits = cache->counters().hits;
+    ASSERT_NO_FATAL_FAILURE(check(restricted));
+    EXPECT_GT(cache->counters().hits, hits);
+  }
+  {
+    TestReadScope read;
+    MemPool pool;
+    Query::Context context(pool, index.reader, {}, nullptr, keys);
+    auto* use = context.getFilterUse(compound);
+    EXPECT_EQ(FilterCache::Probe::Kind::HIT, use->probe(1).kind());
+    ASSERT_TRUE(use->rawDocSet(1));
+    EXPECT_EQ(2, use->rawDocSet(1)->card());
+  }
+}
+
+TEST_P(StagedTermLookupTest, SparseCostAndChildSourcesHonorInheritedMembership) {
   CollectionHelper collection;
   ASSERT_NO_FATAL_FAILURE(indexRoutingTerms(collection));
   auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
@@ -685,24 +795,24 @@ TEST_P(StagedTermLookupTest, SparseCostHonorsTheRootAndUnboundMaterializationCan
   auto* weight = context.createRootWeight(query, Query::NEED_SCORES | Query::ALLOW_PRUNING);
   auto& excluded = index.reader.segments()[1];
   EXPECT_TRUE(weight->provenEmpty(excluded));
+#ifndef NDEBUG
+  EXPECT_TRUE(weight->rawMembershipComplete(excluded));
+  const auto& inherited = BooleanQuery::mandatoryWeightForTests(*weight, 0);
+  EXPECT_TRUE(inherited.provenEmpty(excluded));
+  EXPECT_FALSE(inherited.rawMembershipComplete(excluded));
+#endif
   EXPECT_EQ(0, weight->sparseFilteredTopKCost(pool, excluded));
   auto* use = context.getFilterUse(b);
   ASSERT_NE(nullptr, use);
   EXPECT_FALSE(use->look(1));
-  // Deliberately bypass the root entry to prove an unbound child cannot publish an empty filter.
+  // The child rejects the segment even when the caller bypasses the root entry.
   auto before = cache->counters();
-  try {
-    weight->sparseFilteredTopKCostImpl(pool, excluded);
-    FAIL() << "unbound filter materialization succeeded";
-  } catch (const ApiError& e) {
-    EXPECT_EQ(ErrorKind::INTERNAL, classifyException(e, ErrorKind::INVALID_REQUEST).kind);
-    EXPECT_EQ("unbound_term_stream", e.code);
-  }
-  EXPECT_GT(cache->counters().buildAttempts, before.buildAttempts);
+  EXPECT_EQ(0, weight->sparseFilteredTopKCostImpl(pool, excluded));
+  EXPECT_EQ(before.buildAttempts, cache->counters().buildAttempts);
   EXPECT_EQ(before.builds, cache->counters().builds);
   EXPECT_FALSE(use->look(1));
   auto probe = use->probe(1);
-  EXPECT_EQ(FilterCache::Probe::Kind::BUILD, probe.kind()); // The failed materialization abandoned its claim.
+  EXPECT_EQ(FilterCache::Probe::Kind::BUILD, probe.kind());
 }
 
 TEST_P(StagedTermLookupTest, LateMissingPhraseTermLeavesEarlierFactsReusable) {
@@ -1281,40 +1391,236 @@ TEST_P(StagedTermLookupTest, ColdProjectionLeavesPrivateToParentProofOpen) {
   CollectionHelper collection;
   Similarity::TermStats expected;
   ASSERT_NO_FATAL_FAILURE(witnessCorpus(collection, true, expected));
-  auto counts = counters();
-  CachedIndex index(collection, counts);
-  auto source = index.reader.view("child_nested");
+  for (int mode : {0, 1, 2, 3}) {
+    SCOPED_TRACE(mode);
+    bool prebuilt = mode != 0;
+    bool liveOr = mode == 3;
+    auto counts = counters();
+    CachedIndex index(collection, counts);
+    auto source = index.reader.view("child_nested");
+    ASSERT_TRUE(source);
+    if (prebuilt) {
+      OperationReadScope read;
+      ReadFrameBinding binding(ReadFrame::independent(&read.scope));
+      MemPool pool;
+      TermFactsCache parentFacts(pool, index.reader), childFacts(pool, *source);
+      Similarity::TermStats stats;
+      ASSERT_TRUE(parentFacts.lookupTermStats("body_w", "alpha", stats));
+      ASSERT_TRUE(childFacts.lookupTermStats("child_nested.witness_w", "alpha", stats));
+      ASSERT_FALSE(childFacts.lookupTermStats("child_nested.witness_w", "mi", stats));
+    }
+    TestReadScope read;
+    ProjectedWeight request(index.reader);
+    auto& planning = request.planning;
+    Query::PlanningContext privatePlanning(request.pool, *source);
+    OwnershipRelation relation(*source, index.reader, planning.memoryTracker);
+    relation.bindMappers();
+    std::string_view words[] = {"alpha", "mi"};
+    int32_t offsets[] = {0, 1};
+    PhraseQuery child("child_nested.witness_w", words, offsets);
+    ToParentQuery join(&child, privatePlanning, relation, RowReduction{});
+    TermQuery common("body_w", "alpha"), live("body_w", "zeta");
+    Query* must[] = {&common, &join};
+    if (mode >= 2) std::swap(must[0], must[1]);
+    BooleanQuery required(must, {}, {}, {});
+    Query* alternatives[] = {&required, &live};
+    BooleanQuery either({}, alternatives, {}, {});
+    Query& root = liveOr ? (Query&)either : (Query&)required;
+    root.validateLogical(planning);
+    ReadVerification verification(false);
+    if (prebuilt) {
+      verification.root(child, privatePlanning, 0);
+      auto* childContext = Query::Context::create(&request.arena, privatePlanning);
+      auto* childWeight = childContext->createRootWeight(child, 0);
+      for (auto& segment : source->segments()) EXPECT_TRUE(childWeight->provenEmpty(segment));
+    }
+    verification.root(root, planning, 0);
+    request.projection.root(root, planning, 0);
+    request.arm();
+    auto* context = Query::Context::create(&request.arena, planning);
+    auto* weight = context->createRootWeight(root, 0);
+    EXPECT_EQ(mode == 1 || mode == 2 ? 0 : 1, request.handoffs);
+    auto& term = request.cache->getCachedFieldInfo("body_w")->termInfos.at("alpha");
+    for (auto& segment : index.reader.segments()) {
+      EXPECT_EQ(!liveOr, weight->provenEmpty(segment));
+      EXPECT_EQ(TERM_STATS, term.available((size_t)segment.ord));
+      EXPECT_FALSE(asked(*counts, segment.segmentCore(), term.cold->segments[(size_t)segment.ord].facts.docs));
+      if (liveOr) {
+        auto* scorer = weight->createScorer(request.pool, segment);
+        ASSERT_NE(nullptr, scorer);
+        for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) ASSERT_EQ(doc, scorer->next());
+        EXPECT_EQ(PostingsReader::END, scorer->next());
+      }
+    }
+    EXPECT_EQ(expected.docFreq, term.termStats.docFreq);
+    EXPECT_EQ(expected.totalTermFreq, term.termStats.totalTermFreq);
+  }
+}
+
+#ifndef NDEBUG
+TEST_P(StagedTermLookupTest, IndependentRootDeclarationBelongsToItsEnclosingMode) {
+  CollectionHelper collection;
+  SchemaBuilder schema;
+  schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+  schema.field("items.text").type = api::FieldDef::FieldClass::TEXT;
+  schema.set(collection.collection());
+  CollectionHelper::UpdateBuilder input;
+  input.addRaw([](auto& doc, auto& mr) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"one","items":{"text":"alpha"}})", mr));
+  });
+  ASSERT_TRUE(collection.submit(input.commit()).success);
+  CachedIndex index(collection, counters());
+  auto source = index.reader.view("items");
   ASSERT_TRUE(source);
   TestReadScope read;
-  ProjectedWeight request(index.reader);
-  auto& planning = request.planning;
-  Query::PlanningContext privatePlanning(request.pool, *source);
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  auto& planning = context.planningContext();
+  Query::PlanningContext privatePlanning(pool, *source);
   OwnershipRelation relation(*source, index.reader, planning.memoryTracker);
   relation.bindMappers();
-  std::string_view words[] = {"alpha", "mi"};
-  int32_t offsets[] = {0, 1};
-  PhraseQuery child("child_nested.witness_w", words, offsets);
-  ToParentQuery join(&child, privatePlanning, relation, RowReduction{});
-  TermQuery common("body_w", "alpha");
-  Query* must[] = {&common, &join};
-  BooleanQuery root(must, {}, {}, {});
+  TermQuery child("items.text", "alpha");
+  RowReduction reduction;
+  reduction.kind = RowReduction::NONE;
+  ToParentQuery root(&child, privatePlanning, relation, reduction);
   root.validateLogical(planning);
+  auto previous = std::exchange(Query::verifyReadDeclarationsForTests, true);
+  auto restore = scope_guard([&] { Query::verifyReadDeclarationsForTests = previous; });
   ReadVerification verification(false);
   verification.root(root, planning, 0);
-  request.projection.root(root, planning, 0);
-  request.arm();
-  auto* context = Query::Context::create(&request.arena, planning);
-  auto* weight = context->createRootWeight(root, 0);
-  EXPECT_EQ(1, request.handoffs);
-  auto& term = request.cache->getCachedFieldInfo("body_w")->termInfos.at("alpha");
-  for (auto& segment : index.reader.segments()) {
-    EXPECT_TRUE(weight->provenEmpty(segment));
-    EXPECT_EQ(TERM_STATS, term.available((size_t)segment.ord));
-    EXPECT_FALSE(asked(*counts, segment.segmentCore(), term.cold->segments[(size_t)segment.ord].facts.docs));
+  ASSERT_NE(nullptr, context.createRootWeight(root, 0));
+  ReadVerification::suppressForTests(QueryKind::TERM, 0);
+  verification.root(root, planning, Query::NEED_SCORES);
+  try {
+    context.createRootWeight(root, Query::NEED_SCORES);
+    FAIL() << "the independent root borrowed the other mode's declaration";
+  } catch (const std::logic_error& error) {
+    EXPECT_TRUE(std::string_view(error.what()).starts_with("undeclared lookup")) << error.what();
+    EXPECT_NE(std::string_view(error.what()).find("field items.text"), std::string_view::npos);
   }
-  EXPECT_EQ(expected.docFreq, term.termStats.docFreq);
-  EXPECT_EQ(expected.totalTermFreq, term.termStats.totalTermFreq);
 }
+
+TEST_P(StagedTermLookupTest, DeclaredProductCannotBorrowSiblingSegments) {
+  CollectionHelper collection;
+  for (int segment : {0, 1}) {
+    ASSERT_TRUE(collection.indexAll({
+        flatdoc("id", std::to_string(segment), "price_i", segment, "body_w", "alpha beta gamma")
+    }, UpdateMessage::COMMIT).success);
+  }
+  for (int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    bool widen = mode != 0;
+    CachedIndex index(collection, counters());
+    TestReadScope read;
+    MemPool pool;
+    Query::Context context(pool, index.reader);
+    auto& planning = context.planningContext();
+    std::string_view words[] = {"alpha", "beta"};
+    int32_t offsets[] = {0, 1};
+    PhraseQuery phrase("body_w", words, offsets);
+    NumericPredicateQuery first("price_i", 0, 0);
+    TermQuery peer("body_w", "gamma");
+    Query* leftTerms[] = {&phrase, &first};
+    Query* rightTerms[] = {&phrase, &peer};
+    BooleanQuery left(leftTerms, {}, {}, {}), right(rightTerms, {}, {}, {});
+    Query* alternatives[] = {&left, &right};
+    BooleanQuery root({}, alternatives, {}, {});
+    root.validateLogical(planning);
+    auto previous = std::exchange(Query::verifyReadDeclarationsForTests, true);
+    auto restore = scope_guard([&] { Query::verifyReadDeclarationsForTests = previous; });
+    ReadVerification verification(false);
+    if (widen) {
+      verification.root(phrase, planning, Query::NEED_SCORES);
+      context.createRootWeight(phrase, Query::NEED_SCORES);
+      if (mode == 2) {
+        verification.root(root, planning, 0);
+        auto* first = context.createRootWeight(root, 0);
+        EXPECT_FALSE(first->provenEmpty(index.reader.segments()[1]));
+        ASSERT_TRUE(planning.pruning->findMask(root, planning)->proofFinal());
+        ASSERT_TRUE(planning.pruning->findMask(left, planning)->proofFinal());
+      }
+      verification.widenFirstOptionalPositionsForTests();
+    }
+    verification.root(root, planning, Query::NEED_SCORES);
+    if (!widen) {
+      auto* weight = context.createRootWeight(root, Query::NEED_SCORES);
+      for (auto& segment : index.reader.segments()) {
+        auto* scorer = weight->createScorer(pool, segment);
+        ASSERT_NE(nullptr, scorer);
+        EXPECT_EQ(0, scorer->next());
+      }
+    } else {
+      try {
+        context.createRootWeight(root, Query::NEED_SCORES);
+        FAIL() << "a widened occurrence used its sibling's declared products";
+      } catch (const std::logic_error& error) {
+        std::string_view message = error.what();
+        EXPECT_TRUE(message.starts_with("undeclared product use in segment 1, path root/optional[0]/")) << message;
+        EXPECT_TRUE(message.ends_with("product positions")) << message;
+      }
+    }
+  }
+}
+
+TEST_P(StagedTermLookupTest, SuppliedProductIsStillCheckedAgainstItsDeclaration) {
+  CollectionHelper collection;
+  for (int segment : {0, 1}) {
+    ASSERT_TRUE(collection.indexAll({
+        flatdoc("id", std::to_string(segment), "price_i", segment, "body_w", "alpha beta gamma")
+    }, UpdateMessage::COMMIT).success);
+  }
+  for (bool widen : {false, true}) {
+    SCOPED_TRACE(widen);
+    auto counts = counters();
+    CachedIndex index(collection, counts);
+    TestReadScope read;
+    ProjectedWeight request(index.reader);
+    auto& planning = request.planning;
+    std::string_view words[] = {"alpha", "beta"};
+    int32_t offsets[] = {0, 1};
+    PhraseQuery phrase("body_w", words, offsets);
+    NumericPredicateQuery first("price_i", 0, 0);
+    TermQuery peer("body_w", "gamma");
+    Query* leftTerms[] = {&phrase, &first};
+    Query* rightTerms[] = {&phrase, &peer};
+    BooleanQuery left(leftTerms, {}, {}, {}), right(rightTerms, {}, {}, {});
+    Query* alternatives[] = {&left, &right};
+    BooleanQuery root({}, alternatives, {}, {});
+    root.validateLogical(planning);
+    auto previous = std::exchange(Query::verifyReadDeclarationsForTests, true);
+    auto restore = scope_guard([&] { Query::verifyReadDeclarationsForTests = previous; });
+    ReadVerification verification(false);
+    // Declare and resolve only the phrase, over both segments.
+    ReadDeclarer reads;
+    verification.root(phrase, planning, Query::NEED_SCORES);
+    reads.root(phrase, planning, Query::NEED_SCORES);
+    TermFactsCache* caches[] = {&request.cache.value()};
+    TermReadResolver::resolveDeclared(*currentReadScope(), caches);
+    for (auto word : words) {
+      auto& term = request.cache->getCachedFieldInfo("body_w")->termInfos.at(word);
+      ASSERT_TRUE(term.cold->requestedReady);
+      ASSERT_TRUE(term.cold->requested->covers(TERM_DOCS | TERM_POSITIONS | FIELD_NORMS, SegmentSet()));
+    }
+    if (widen) verification.widenFirstOptionalPositionsForTests();
+    verification.root(root, planning, Query::NEED_SCORES);
+    auto* context = Query::Context::create(&request.arena, planning);
+    auto positions = counts->checksOf(PartKind::POSITIONS);
+    if (!widen) {
+      context->createRootWeight(root, Query::NEED_SCORES);
+      EXPECT_EQ(positions, counts->checksOf(PartKind::POSITIONS));
+      continue;
+    }
+    try {
+      context->createRootWeight(root, Query::NEED_SCORES);
+      FAIL() << "a supplied product skipped its declaration";
+    } catch (const std::logic_error& error) {
+      std::string_view message = error.what();
+      EXPECT_TRUE(message.starts_with("undeclared product use in segment 1, path root/optional[0]/")) << message;
+      EXPECT_TRUE(message.ends_with("product positions")) << message;
+    }
+  }
+}
+#endif
 
 TEST_P(StagedTermLookupTest, StoredPhraseReadsOnlyTheCandidateChunk) {
   CollectionHelper collection("stored_phrase_ranged");

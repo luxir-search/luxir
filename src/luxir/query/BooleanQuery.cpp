@@ -5,10 +5,16 @@
 
 namespace luxir {
 
+#ifndef NDEBUG
+const Query::Weight& BooleanQuery::mandatoryWeightForTests(const Query::Weight& weight, size_t slot) {
+  return *static_cast<const BooleanQuery::Weight&>(weight).mandatoryWeights[slot];
+}
+#endif
+
 Query::Weight* BooleanQuery::createWeight(Context& context, int32_t flags,
                                           float multiplier) {
   return dispatchWeight(context.planningContext(), [&](Query& child) {
-    return context.buildChildWeight(*this, child, flags, multiplier);
+    return context.buildChildWeight(*this, child, flags, multiplier, {ReadEdge::Role::EQUIVALENT});
   }, [&](CompiledBoolean& plan) -> Query::Weight* {
     return context.pool.make<BooleanQuery::Weight>(
         context, *this, plan, flags, multiplier, ScorePolicy{});

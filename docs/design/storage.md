@@ -405,6 +405,17 @@ cache use still probes its slot and can publish raw empty membership.
 Field totals include every segment. A term's statistics omit a dictionary
 seek only where the field record proves that particular term absent.
 
+On cached files each clause below the root also has a set of segments: its
+parent's set, less those where the clause itself is proven empty. The
+clause reads docs, positions and norms only for that set. The same query
+under two parents has two sets, so a live sibling does not widen what
+another use reads. A conjunction of exact terms takes its proof from its own
+lookups, without another pass over the catalog. Other compound clauses
+check the field records, and an absence found during a lookup narrows the
+set further. Products wait until the set is settled. A segment excluded by
+a parent says nothing about the clause's own matches, so it cannot be
+published as empty raw membership in the filter cache.
+
 If every segment of a nonempty reader excludes a root, the planner selects
 the empty weight unless its context may require whole-index preparation.
 This also proves requests that fall in a gap between segments' bounds. The

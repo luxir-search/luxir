@@ -56,10 +56,11 @@ struct ParsedFilter {
 // Build weights for a filter list after serial logical validation.
 std::span<Query::Weight*> buildFilterWeights(
     std::span<ParsedFilter> filters, Query::Context& qcontext,
-    int32_t requestFlags);
+    int32_t requestFlags, Query::ReadEdge::Role role = Query::ReadEdge::Role::FILTER);
 
 void declareFilterReads(ReadDeclarer& reads, std::span<ParsedFilter> filters,
-                        Query::PlanningContext& planning, int32_t requestFlags);
+                        Query::PlanningContext& planning, int32_t requestFlags,
+                        Query::ReadEdge::Role role = Query::ReadEdge::Role::FILTER);
 
 enum class TopDocsPlacement : uint8_t {
   ROOT_OP,

@@ -84,7 +84,11 @@ const CachedTermInfo::SegmentFacts* TermFactsCache::exactFacts(
 }
 
 CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products,
-                                         SegmentSet segments, RootTermReads* root, bool canWait) {
+                                         SegmentSet segments, TermReadUse* root, bool canWait
+#ifndef NDEBUG
+                                         , const VerifiedRead* declaration
+#endif
+                                         ) {
   assert(!batch || !batch->projecting);
   checkpoint();
   auto iter = field.termInfos.find(term);
@@ -95,21 +99,51 @@ CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_v
   // Projection can rehash termInfos. The node and its owned key stay valid.
   auto& info = iter->second;
   auto key = iter->first;
-  const SegmentMask* mask = canWait && root && root->defer && !root->independent ? &root->mask : nullptr;
-  bool defer = mask && !mask->proofFinal();
+  const SegmentUse* use = canWait && root && root->defer && !root->independent ? &root->use : nullptr;
+  bool defer = use && !use->settled();
   // Eager binds keep their entry view across a handoff. A deferred bind takes the final view.
-  bindKnown(field, key, info, defer ? (uint8_t)TERM_STATS : products, mask && !defer ? mask->consumers() : segments);
+  auto entry = use && !defer ? use->consumers(pool) : segments;
+#ifndef NDEBUG
+  if (declaration && canWait && !defer && (!root || !root->independent)) declaration->checkProducts(products, entry);
+#endif
+  bindKnown(field, key, info, defer ? (uint8_t)TERM_STATS : products, entry);
   if (root && info.cold->hasAbsence) root->noteAbsence(*this, info);
+  if (use && use->awaitingFacts) {
+    if (root->collectRequiredTerms) {
+      if (!info.cold->segments.empty() && info.cold->remaining == 0) ++root->completedTermFacts;
+    } else {
+      root->needsCatalog |= info.cold->hasNoPositions;
+      root->phraseTermMissing |= info.termStats.docFreq == 0;
+    }
+  }
   if (defer) {
-    if (mask->proofFinal()) bindKnown(field, key, info, products, mask->consumers());
-    else if (info.termStats.docFreq) addStreamUse(root->products, {&field, &info, key, mask, products});
+    if (use->settled()) {
+      auto effective = use->consumers(pool);
+#ifndef NDEBUG
+      if (declaration) declaration->checkProducts(products, effective);
+#endif
+      bindKnown(field, key, info, products, effective);
+      return info.termStats.docFreq ? &info : nullptr;
+    }
+    bool supplied = info.cold->requestedReady && info.cold->requested->covers(products, segments);
+#ifndef NDEBUG
+    // The final use still has to be checked against its declaration.
+    if (declaration) supplied = false;
+#endif
+    if (info.termStats.docFreq && !supplied) {
+      root->add(pool, field, &info, key, products
+#ifndef NDEBUG
+                , declaration
+#endif
+                );
+    }
   }
   return info.termStats.docFreq ? &info : nullptr;
 }
 
-void RootTermReads::noteAbsence(TermFactsCache& cache, CachedTermInfo& term) {
+void TermReadUse::noteAbsence(TermFactsCache& cache, CachedTermInfo& term) {
   for (auto* frame = this; frame; frame = frame->proofParent) {
-    if (frame->mask.proofFinal()) continue;
+    if (frame->use.ownProofFinal()) continue;
     // Repeated witnesses are harmless. Bound the linear term search to the inline case.
     auto& absences = frame->absences;
     if (absences.size() <= 4 && std::ranges::find(absences, &term) != absences.end()) continue;
@@ -120,10 +154,10 @@ void RootTermReads::noteAbsence(TermFactsCache& cache, CachedTermInfo& term) {
   }
 }
 
-void RootTermReads::noteChildProof(const SegmentMask& child) {
+void TermReadUse::noteChildProof(const SegmentMask& child) {
   if (!child.hasExactExclusions()) return;
-  for (auto* frame = this; frame; frame = frame->proofParent) {
-    if (!frame->mask.proofFinal()) frame->childProofs.push_back(&child);
+  for (auto* frame = this; frame && !frame->independent; frame = frame->proofParent) {
+    if (!frame->use.ownProofFinal()) frame->childProofs.push_back(&child);
   }
 }
 
@@ -131,15 +165,21 @@ void TermFactsCache::bindFieldNorms(CachedFieldInfo& field, SegmentSet segments)
   if (field.staged()) bindNorms(field, segments);
 }
 
-void TermFactsCache::bindProducts(RootTermReads& root) {
-  if (root.products.empty() || root.mask.none()) return;
-  assert(root.mask.proofFinal());
+void TermFactsCache::bindProducts(TermReadUse& root) {
+  if (root.products.empty() || (root.use.intrinsic && root.use.intrinsic->none())) return;
+  assert(root.use.settled());
   auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached products require a bound ReadScope");
   auto products = std::span(root.products.data(), root.products.size());
+#ifndef NDEBUG
+  for (const auto& product : products) {
+    if (product.declaration) product.declaration->checkProducts(product.wanted, product.membership->consumers(pool));
+  }
+#endif
   for (auto& product : products.subspan(TermReadResolver::tryProducts(*scope, *this, root))) {
-    if (product.term) bindKnown(*product.field, product.key, *product.term, product.wanted, product.membership->consumers());
-    else bindNorms(*product.field, product.membership->consumers());
+    auto segments = product.membership->consumers(pool);
+    if (product.term) bindKnown(*product.field, product.key, *product.term, product.wanted, segments);
+    else bindNorms(*product.field, segments);
   }
 }
 

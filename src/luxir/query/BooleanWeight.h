@@ -7824,6 +7824,9 @@ public:
 }; // MinShouldMatchScorer
 
 class BooleanQuery::Weight final : public Query::Weight {
+#ifndef NDEBUG
+  friend class BooleanQuery;
+#endif
   std::span<Query::Weight*> mandatoryWeights;
   std::span<uint8_t> mandatoryScores;
   struct MandatoryCache {
@@ -7925,7 +7928,7 @@ class BooleanQuery::Weight final : public Query::Weight {
     }
     auto weights = targetPool.make_arr<Query::Weight*>(queries.size());
     for (size_t i = 0; i < queries.size(); ++i) {
-      weights[i] = build(*queries[i]);
+      weights[i] = build(*queries[i], i);
     }
     return {weights, queries.size()};
   }
@@ -7953,7 +7956,8 @@ class BooleanQuery::Weight final : public Query::Weight {
     for (size_t i = 0; i < queries.size(); i++) {
       auto [childFlags, contributes] = mandatoryWeightMode(*queries[i], flags);
       mandatoryScores[i] = contributes ? 1 : 0;
-      mandatoryWeights[i] = context.buildChildWeight(owner, *queries[i], childFlags, multiplier);
+      mandatoryWeights[i] = context.buildChildWeight(owner, *queries[i], childFlags, multiplier,
+                                                     {ReadEdge::Role::MANDATORY, i});
       if (cacheEnabled && mandatoryConstant(*queries[i], *mandatoryWeights[i], contributes)) candidates++;
     }
     if (candidates == 0) return;
@@ -7966,7 +7970,8 @@ class BooleanQuery::Weight final : public Query::Weight {
       if (!use) continue;
       if (mandatoryCache.empty()) mandatoryCache = context.pool.make_span<MandatoryCache>(candidates);
       auto* raw = !weight->needsScores() && !weight->allowsPruning() ? weight
-          : context.buildChildWeight(owner, *queries[i], filterWeightFlags(flags));
+          : context.buildChildWeight(owner, *queries[i], filterWeightFlags(flags), 1.0f,
+                                     {ReadEdge::Role::RAW_MANDATORY, i});
       use->observe();
       mandatoryCache[used++] = {i, weight, raw, use, *constant};
     }
@@ -12922,8 +12927,8 @@ class BooleanQuery::Weight final : public Query::Weight {
       bool anyRouted = false;
       for (auto& segment : context.topReader.segments()) {
         // Suppliers can materialize and publish filters; routing consumes the child's bound streams.
-        if (independentFilters && prohibitedWeight->provenEmpty(segment)) continue;
-        if (!preparationFilters && !context.consumesSegment(segment)) continue;
+        if ((independentFilters || !preparationFilters) && prohibitedWeight->provenEmpty(segment)) continue;
+        if (!preparationFilters && (provenEmpty(segment) || !context.consumesSegment(segment))) continue;
         auto savepoint = routePool.getSavePoint();
         Query::ScorerSupplier* supplier = nullptr;
         bool supplierBuilt = false;
@@ -12998,8 +13003,8 @@ public:
     // "+a b" count-only requests to the single-clause count shortcut.
     // minShouldMatch >= 1 makes the optional group a membership constraint
     // even under a mandatory clause, so it must be kept.
-    optionalWeights = createWeights(context.pool, query.optionalForWeight(flags), [&](Query& child) {
-      return context.buildChildWeight(owner, child, flags, multiplier);
+    optionalWeights = createWeights(context.pool, query.optionalForWeight(flags), [&](Query& child, size_t slot) {
+      return context.buildChildWeight(owner, child, flags, multiplier, {ReadEdge::Role::OPTIONAL, slot});
     });
     uniformConstantCandidate = !optionalWeights.empty()
         && std::all_of(
@@ -13011,12 +13016,12 @@ public:
     bool preparationFilters = (!prohibitedClauses.empty() || !filterClauses.empty())
         && owner.mayRequirePreparation();
     bool independentFilters = preparationFilters && context.hasCatalogRestriction();
-    auto buildFilter = [&](Query& child, int32_t childFlags) {
-      return preparationFilters ? context.buildPreparationFilter(child, childFlags)
-                                : context.buildChildWeight(owner, child, childFlags);
+    auto buildFilter = [&](Query& child, int32_t childFlags, ReadEdge edge) {
+      return preparationFilters ? context.buildPreparationFilter(child, childFlags, edge)
+                                : context.buildChildWeight(owner, child, childFlags, 1.0f, edge);
     };
-    prohibitedWeights = createWeights(context.pool, prohibitedClauses, [&](Query& child) {
-      return buildFilter(child, exclusionWeightFlags(flags));
+    prohibitedWeights = createWeights(context.pool, prohibitedClauses, [&](Query& child, size_t slot) {
+      return buildFilter(child, exclusionWeightFlags(flags), {ReadEdge::Role::PROHIBITED, slot});
     });
     auto* filterCache = context.topReader.filterCache();
     prohibitedCacheEnabled = !QueryPrep::disableProhibitedCacheForTests
@@ -13029,8 +13034,8 @@ public:
         routeProhibited(context, prohibitedClauses, independentFilters, preparationFilters);
       }
     }
-    filterWeights = createWeights(context.pool, filterClauses, [&](Query& child) {
-      return buildFilter(child, filterWeightFlags(flags));
+    filterWeights = createWeights(context.pool, filterClauses, [&](Query& child, size_t slot) {
+      return buildFilter(child, filterWeightFlags(flags), {ReadEdge::Role::FILTER, slot});
     });
     if (!filterClauses.empty()) {
       filterUses = context.pool.make_span<FilterCache::Use*>(filterClauses.size());

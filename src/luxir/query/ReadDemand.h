@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <string>
 #include "SegmentSet.h"
 
 namespace luxir {
@@ -36,6 +37,18 @@ struct ReadDemand {
         && (!(wanted & TERM_POSITIONS) || positions.covers(segments))
         && (!(wanted & FIELD_NORMS) || norms.covers(segments));
   }
+};
+
+struct SegmentUse;
+
+// The declared dependency chain is recorded independently of the weight's use.
+struct VerifiedRead {
+  const SegmentUse* proof = nullptr;
+  size_t segments = 0;
+  std::string path;
+  bool widenPositions = false; // Negative test injects a product with the root's scope.
+
+  void checkProducts(uint8_t products, SegmentSet actual) const;
 };
 
 } // namespace luxir

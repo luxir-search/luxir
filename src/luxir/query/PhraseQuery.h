@@ -356,10 +356,14 @@ public:
 
   // A phrase needs every term: one provably absent term empties the segment.
   MatchState mayMatch(const CatalogSummaryView& view) const override {
+    MatchState state;
+    const auto* record = proof::requireField(view, field, state);
+    const auto* bounds = record ? proof::dictionary(view, *record, state) : nullptr;
+    if (state == MatchState::EMPTY) return state;
     for (std::string_view term : terms) {
-      if (proof::termMatch(view, field, term) == MatchState::EMPTY) return MatchState::EMPTY;
+      if (proof::termMatch(view, field, term, bounds) == MatchState::EMPTY) return MatchState::EMPTY;
     }
-    if (auto record = view.record(field); record && *record && !FieldType::hasPositions((*record)->flags)) {
+    if (record && !FieldType::hasPositions(record->flags)) {
       if (!storedSource) {
         view.prove("phrase positions absent");
         return MatchState::EMPTY;
@@ -509,7 +513,7 @@ public:
         idf += similarity.idf(cachedFieldInfo->fieldStats, cachedTermInfos[i]->termStats);
       }
       if (query.storedSource) {
-        storedWeight = query.storedSource->conjunction.createWeight(context, flags, multiplier);
+        storedWeight = context.buildChildWeight(query, query.storedSource->conjunction, flags, multiplier);
         assert(!storedWeight->needsPrepare());
         arena = &context.arena();
       }

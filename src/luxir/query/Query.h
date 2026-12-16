@@ -395,6 +395,24 @@ public:
   class ScorerSupplier;
   class SegmentSource;
 
+  struct ReadEdge {
+    enum class Role {
+      CHILD, FORWARD, EQUIVALENT, MANDATORY, RAW_MANDATORY, OPTIONAL, PROHIBITED, FILTER,
+      MAIN, ROUTED_MEMBERSHIP, EXHAUSTIVE, COMPOSED_COUNT, COMPOSED_RANKING,
+      EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT
+    };
+    Role role;
+    size_t slot;
+    constexpr ReadEdge(Role role = Role::CHILD, size_t slot = 0) : role(role), slot(slot) {}
+    auto operator<=>(const ReadEdge&) const = default;
+
+    // A same-space parent already checks the intrinsic proof on these edges.
+    constexpr bool inheritsProof() const noexcept {
+      return role == Role::FORWARD || role == Role::EQUIVALENT || role == Role::MANDATORY ||
+          role == Role::RAW_MANDATORY || role == Role::FILTER;
+    }
+  };
+
   /// Input flags for createWeight(). NEED_SCORES is propagated down the query
   /// tree and cleared for clauses whose score the parent never reads.
   static constexpr int32_t NEED_SCORES = 1;
@@ -1212,17 +1230,26 @@ public:
   class SegmentSource {
     friend class Context;
     friend class Weight;
-    const SegmentMask* membership = nullptr;
+    const SegmentUse* membership = nullptr;
+#ifndef NDEBUG
+    const SegmentMask* intrinsicMembership = nullptr; // Proof for this source's own query and raw key.
+#endif
 
   public:
+#ifndef NDEBUG
+    bool rawMembershipComplete(const IndexReader::Segment& segment) const noexcept {
+      return !provenEmpty(segment) || (intrinsicMembership && !intrinsicMembership->test((size_t)segment.ord));
+    }
+#endif
     bool provenEmpty(const IndexReader::Segment& segment) const noexcept {
       return membership && !membership->test((size_t)segment.ord);
     }
     // For a segment this source excludes. Detailed reasons are optional.
     std::string_view proofReason(const IndexReader::Segment& segment) const {
       assert(provenEmpty(segment));
-      if (membership && !membership->reasons.empty()) {
-        const auto& reason = membership->reasons[(size_t)segment.ord];
+      auto* proof = membership ? membership->exclusion((size_t)segment.ord) : nullptr;
+      if (proof && !proof->reasons.empty()) {
+        const auto& reason = proof->reasons[(size_t)segment.ord];
         if (!reason.empty()) return reason;
       }
       return "proven empty";
@@ -1567,8 +1594,9 @@ public:
     TermFactsCache& termFacts;
     SegmentSet consumerSegments; // Membership at weight entry.
     const SegmentMask* cachedMembership = nullptr; // Original catalog boundary for a cached root.
-    RootTermReads* rootReads = nullptr; // Serial cached weight construction only.
-    const Query* deferredOwner = nullptr; // Construction scope may forward the root mask to its children.
+    const SegmentUse* cachedRootUse = nullptr; // Shared source for a settled restricted root.
+    TermReadUse* useReads = nullptr; // Serial cached weight construction only.
+    const Query* deferredOwner = nullptr; // Construction scope may forward its use to its children.
 
     static TermFactsCache& bindTermFacts(google::protobuf::Arena& arena, PlanningContext& planning) {
       if (planning.sharedTermFacts) return planning.useSharedTermFacts();
@@ -1634,30 +1662,55 @@ public:
     }
 
     Weight* createRootWeight(Query& query, int32_t flags, float multiplier = 1.0f);
+    Weight* createRootWeight(Query& query, int32_t flags, [[maybe_unused]] ReadEdge edge) {
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) return buildCheckedRootWeight(query, flags, edge);
+#endif
+      return createRootWeight(query, flags);
+    }
 
-    Weight* buildPreparationFilter(Query& query, int32_t flags);
-    Weight* buildIndependentChild(Context& target, Query& query, int32_t flags);
+    Weight* buildPreparationFilter(Query& query, int32_t flags, ReadEdge edge);
+    Weight* buildIndependentChild(Context& target, Query& query, int32_t flags, ReadEdge edge = ReadEdge());
+    void noteRelatedChildProof(const Query& child, const PlanningContext& source);
 
     // Only opted-in constructors and their explicitly forwarded children may defer.
     bool waitsForTermReads(const Query& owner) const noexcept {
-      return deferredOwner == &owner && rootReads && rootReads->defer;
+      return deferredOwner == &owner && useReads && useReads->defer;
     }
     // Exclusion routing consumes bound child streams, so a waiting root runs it after binding.
     void routeAfterTermReads(ExclusionRouting& routing) noexcept {
-      *rootReads->routeTail = &routing;
-      rootReads->routeTail = &routing.next;
+      auto& binding = *useReads->bindingOwner;
+      *binding.routeTail = &routing;
+      binding.routeTail = &routing.next;
     }
-    Weight* buildChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier = 1.0f) {
-      return deferredOwner == &owner ? buildDeferredWeight(child, flags, multiplier)
-                                     : child.buildWeight(*this, flags, multiplier);
+    Weight* buildChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier = 1.0f,
+                             ReadEdge edge = ReadEdge()) {
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) return buildCheckedChildWeight(owner, child, flags, multiplier, edge);
+#endif
+      if (deferredOwner != &owner) return child.buildWeight(*this, flags, multiplier);
+      return buildCachedChild(child, flags, multiplier, edge.inheritsProof());
     }
 
+    Weight* buildForwardedChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier = 1.0f) {
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests)
+        return buildCheckedChildWeight(owner, child, flags, multiplier, {ReadEdge::Role::FORWARD});
+#endif
+      if (deferredOwner != &owner) return child.buildWeight(*this, flags, multiplier);
+      return buildCachedForward(child, flags, multiplier);
+    }
+
+  private:
+    Weight* buildCheckedRootWeight(Query& query, int32_t flags, ReadEdge edge);
+    Weight* buildCheckedChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier, ReadEdge edge);
+  public:
     PlanningContext& planningContext() const noexcept { return planning; }
     bool hasCatalogRestriction() const noexcept {
       return cachedMembership ? cachedMembership->catalogRestricted() : !consumerSegments.all();
     }
     bool consumesSegment(const IndexReader::Segment& segment) const noexcept {
-      return rootReads && !rootReads->independent ? rootReads->mask.test((size_t)segment.ord)
+      return useReads && !useReads->independent ? useReads->use.test((size_t)segment.ord)
                                                  : consumerSegments.test((size_t)segment.ord);
     }
 
@@ -1665,13 +1718,13 @@ public:
     // its entry membership, narrowed by the proof its cached root settles.
     struct ConsumerSegments {
       SegmentSet entry;
-      const SegmentMask* root = nullptr;
+      const SegmentUse* use = nullptr;
 
-      bool settled() const noexcept { return !root || root->proofFinal(); }
-      bool includes(size_t ord) const noexcept { return entry.test(ord) && (!root || root->test(ord)); }
+      bool settled() const noexcept { return !use || use->settled(); }
+      bool includes(size_t ord) const noexcept { return entry.test(ord) && (!use || use->test(ord)); }
     };
-    ConsumerSegments consumers() const noexcept {
-      return {consumerSegments, rootReads ? &rootReads->mask : cachedMembership};
+    ConsumerSegments consumers() const {
+      return {consumerSegments, useReads && !useReads->independent ? useReads->retain(pool) : nullptr};
     }
 
     MultiTermBudget& multiTermBudget() const noexcept {
@@ -1735,16 +1788,20 @@ public:
 #ifndef NDEBUG
       if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, products);
 #endif
-      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, rootReads);
+      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, useReads);
     }
 
     CachedTermInfo* getDeferredTermInfo(const Query& owner, CachedFieldInfo& field,
                                         std::string_view term, uint8_t products) {
       assertTermPlanning();
 #ifndef NDEBUG
-      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), term, products);
+      auto* verified = verifyReadDeclarationsForTests ? checkRead(field.segInfos.name(), term, products) : nullptr;
 #endif
-      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, rootReads, deferredOwner == &owner);
+      return termFacts.getCachedTerminfo(field, term, products, consumerSegments, useReads, deferredOwner == &owner
+#ifndef NDEBUG
+                                         , verified
+#endif
+                                         );
     }
 
     bool lookupTermStats(CachedFieldInfo& field, std::string_view term, Similarity::TermStats& result) {
@@ -1774,22 +1831,28 @@ public:
     void bindDeferredFieldNorms(const Query& owner, CachedFieldInfo& field) {
       assertTermPlanning();
 #ifndef NDEBUG
-      if (verifyReadDeclarationsForTests) checkRead(field.segInfos.name(), std::nullopt, FIELD_NORMS);
+      auto* verified = verifyReadDeclarationsForTests ? checkRead(field.segInfos.name(), std::nullopt, FIELD_NORMS) : nullptr;
 #endif
-      if (!field.staged()) return;
-      if (deferredOwner != &owner || !rootReads || rootReads->independent || !rootReads->defer) {
-        termFacts.bindFieldNorms(field, consumerSegments);
-      } else if (rootReads->holdsProducts()) {
-        addStreamUse(rootReads->products, {&field, nullptr, {}, &rootReads->mask, FIELD_NORMS});
-      } else {
-        termFacts.bindFieldNorms(field, rootReads->mask.consumers());
-      }
+      if (field.staged()) bindStagedFieldNorms(owner, field
+#ifndef NDEBUG
+                                               , verified
+#endif
+                                               );
     }
 
   private:
     Weight* buildDeferredWeight(Query& query, int32_t flags, float multiplier);
-    Weight* buildCachedRoot(Query& query, int32_t flags, float multiplier, SegmentMask& mask);
-    void checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0);
+    Weight* buildCachedChild(Query& query, int32_t flags, float multiplier, bool inheritsProof);
+    Weight* buildCachedForward(Query& query, int32_t flags, float multiplier);
+    Weight* buildCachedUse(Query& query, int32_t flags, float multiplier, SegmentMask* mask,
+                           const SegmentUse* inherited = nullptr, TermReadUse* bindingOwner = nullptr,
+                           size_t requiredTermFacts = 0);
+    void bindStagedFieldNorms(const Query& owner, CachedFieldInfo& field
+#ifndef NDEBUG
+                             , const VerifiedRead* verified
+#endif
+                             );
+    const VerifiedRead* checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0);
   };
 
   // A weight is created by a query for execution over a specific index
@@ -2010,7 +2073,12 @@ public:
     /// prepared state as read-only.
     std::unique_ptr<PreparedWeight> prepare(PrepareContext& ctx) {
       auto prepared = prepareImpl(ctx);
-      if (prepared) prepared->membership = membership;
+      if (prepared) {
+        prepared->membership = membership;
+#ifndef NDEBUG
+        prepared->intrinsicMembership = intrinsicMembership;
+#endif
+      }
       return prepared;
     }
 

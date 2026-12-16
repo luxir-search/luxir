@@ -27,81 +27,96 @@ void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, i
 
 void BoostQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                               float multiplier) const {
-  reads.child(*child, planning, flags, multiplier * boost);
+  reads.child(*child, planning, flags, multiplier * boost, {ReadEdge::Role::FORWARD});
 }
 
 void ForcePrepareQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                      float multiplier) const {
-  reads.child(*child, planning, flags, multiplier);
+  reads.child(*child, planning, flags, multiplier, {ReadEdge::Role::FORWARD});
 }
 
 void ConstantScoreQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                        float) const {
-  reads.child(*child, planning, childFlags(flags));
+  reads.child(*child, planning, childFlags(flags), 1.0f, {ReadEdge::Role::FORWARD});
 }
 
 void MinScoreQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                   float) const {
-  reads.child(*child, planning, childFlags(flags));
+  reads.child(*child, planning, childFlags(flags), 1.0f, {ReadEdge::Role::FORWARD});
 }
 
 void RescoreQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                  float) const {
-  reads.child(*child, planning, childFlags(flags, childNeedsScore(flags)));
+  reads.child(*child, planning, childFlags(flags, childNeedsScore(flags)), 1.0f, {ReadEdge::Role::FORWARD});
 }
 
 void ToParentQuery::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t flags,
                                  float multiplier) const {
   auto effective = reduction;
   int32_t childFlags = childWeightMode(flags, effective, multiplier);
-  // Changing planning identity clears the parent mask; the child Context also starts unrestricted.
-  reads.child(*child, source, childFlags);
+  if (source.topReader.hasCachedBaseImages()) reads.independentRoot(*child, source, childFlags);
+  else reads.child(*child, source, childFlags);
 }
 
 void CombinedFieldQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
-                                      float) const {
-  if (flags & NEED_SCORES) {
-    // A hit in one field needs lengths from all fields. A field-only
-    // request includes sparse presence even when the field omits norms.
-    for (auto field : fields) reads.field(planning, field, FIELD_NORMS);
+                                      float multiplier) const {
+  if (!(flags & NEED_SCORES)) {
+    reads.child(membershipQuery(planning), planning, flags, multiplier, {ReadEdge::Role::EQUIVALENT});
+    return;
   }
+  // A hit in one field needs lengths from all fields. A field-only
+  // request includes sparse presence even when the field omits norms.
+  for (auto field : fields) reads.field(planning, field, FIELD_NORMS);
   for (const auto& term : terms) reads.term(planning, fields[term.field], term.text, TERM_STATS | TERM_DOCS);
 }
 
 void DisMaxQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                float multiplier) const {
   if (auto* membership = membershipForWeight(flags)) {
-    reads.child(*membership, planning, flags, multiplier);
+    reads.child(*membership, planning, flags, multiplier, {ReadEdge::Role::FORWARD});
   } else {
-    for (auto* disjunct : disjuncts) reads.child(*disjunct, planning, flags, multiplier);
+    for (size_t i = 0; i < disjuncts.size(); ++i) {
+      reads.child(*disjuncts[i], planning, flags, multiplier, {ReadEdge::Role::OPTIONAL, i});
+    }
   }
 }
 
 void BooleanQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                  float multiplier) const {
   dispatchWeight(planning, [&](Query& child) {
-    reads.child(child, planning, flags, multiplier);
+    reads.child(child, planning, flags, multiplier, {ReadEdge::Role::EQUIVALENT});
   }, [&](const CompiledBoolean& plan) {
+    using Role = Query::ReadEdge::Role;
     bool cacheEnabled = mandatoryCacheEnabled(planning.topReader);
-    for (auto* query : plan.mandatory) {
+    for (size_t i = 0; i < plan.mandatory.size(); ++i) {
+      auto* query = plan.mandatory[i];
       int32_t childFlags = mandatoryWeightMode(*query, flags).flags;
-      reads.child(*query, planning, childFlags, multiplier);
+      reads.child(*query, planning, childFlags, multiplier, {Role::MANDATORY, i});
       // Only the built weight can settle whether a second cache weight is needed.
       if (cacheEnabled && (childFlags & (NEED_SCORES | ALLOW_PRUNING))) {
-        reads.child(*query, planning, filterWeightFlags(flags));
+        reads.child(*query, planning, filterWeightFlags(flags), 1.0f, {Role::RAW_MANDATORY, i});
       }
     }
-    for (auto* query : plan.optionalForWeight(flags)) reads.child(*query, planning, flags, multiplier);
-    auto filter = [&](Query& child, int32_t childFlags) {
+    auto optional = plan.optionalForWeight(flags);
+    for (size_t i = 0; i < optional.size(); ++i) {
+      reads.child(*optional[i], planning, flags, multiplier, {Role::OPTIONAL, i});
+    }
+    auto filter = [&](Query& child, int32_t childFlags, ReadEdge edge) {
       if (mayRequirePreparation()) {
-        if (reads.hasCatalogRestriction(planning)) reads.root(child, planning, childFlags);
-        else reads.independentChild(child, planning, childFlags);
+        if (reads.hasCatalogRestriction(planning) ||
+            (planning.topReader.hasCachedBaseImages() && child.getKind() != QueryKind::TERM))
+          reads.independentRoot(child, planning, childFlags, edge);
+        else reads.independentChild(child, planning, childFlags, edge);
       } else {
-        reads.child(child, planning, childFlags);
+        reads.child(child, planning, childFlags, 1.0f, edge);
       }
     };
-    for (auto* query : plan.prohibited) filter(*query, exclusionWeightFlags(flags));
-    for (auto* query : plan.filter) filter(*query, filterWeightFlags(flags));
+    for (size_t i = 0; i < plan.prohibited.size(); ++i) {
+      filter(*plan.prohibited[i], exclusionWeightFlags(flags), {Role::PROHIBITED, i});
+    }
+    for (size_t i = 0; i < plan.filter.size(); ++i) {
+      filter(*plan.filter[i], filterWeightFlags(flags), {Role::FILTER, i});
+    }
   });
 }
 

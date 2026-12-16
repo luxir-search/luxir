@@ -2547,6 +2547,7 @@ IntersectionOracle intersectionOracle(IndexReader& reader, const IntersectionCel
         return true;
       };
       if (name == intersectionBody && hasA) {
+        if (cell.shape == IntersectionShape::DEAD_OR && !terms.seek(missingPhrase)) continue;
         term(commonA, phrase, !cell.scores());
         if (cell.shape == IntersectionShape::AND3) term(commonB, false, true);
         if (phrase) {
@@ -2791,7 +2792,9 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     collect(sample, open, cold, counted->mark(), cell.name, false, {}, unused);
     require(sample.warmCalls == 0, "warm intersection made source reads");
     require(callsInWaves == sample.calls, "intersection source call escaped a resolver wave");
-    require(waits == (large ? 3 : 2), "unexpected cold dependency depth");
+    uint64_t expectedWaits = large ? 3 : 2;
+    require(cell.shape == IntersectionShape::DEAD_OR ? waits > 0 && waits <= expectedWaits : waits == expectedWaits,
+            "unexpected cold dependency depth");
     auto cachedIds = intersectionRequest(engine, reader, cell, true);
     cachedIds->execute(-2);
     checkIntersectionIds(*cachedIds, ids);

@@ -17,7 +17,7 @@ class ReadScope;
 class RequestMemTracker;
 class TermFactsCache;
 class ReadDeclarer;
-struct RootTermReads;
+struct TermReadUse;
 struct CachedFieldInfo;
 struct CachedTermInfo;
 
@@ -45,7 +45,7 @@ class TermReadResolver {
   enum class BindResult { Done, NeedsBatch };
   static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
-  static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, RootTermReads& root);
+  static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root);
   static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
 
 public:
