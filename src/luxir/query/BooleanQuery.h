@@ -798,6 +798,56 @@ public:
     bounds.hi = optionalUpperBound(bounds.hi);
     return bounds;
   }
+
+  struct SumScoreBound {
+    double sum = 0.0;
+    double magnitude = 0.0;
+    size_t count = 0;
+
+    void add(float bound) {
+      sum += (double) bound;
+      magnitude += std::abs((double) bound);
+      ++count;
+    }
+
+    float bound(bool upper) const {
+      constexpr float inf = std::numeric_limits<float>::infinity();
+      if (count <= 1) return (float) sum;
+      if (std::isnan(sum)) return upper ? inf : -inf;
+      // Two float inputs have only one rounded addition, independent of order.
+      if (count == 2 || !std::isfinite(sum)) return (float) sum;
+
+      // Sequential float addition has error at most gamma(count - 1) times
+      // the sum of magnitudes, in any order. Allow for rounding in the double
+      // accumulations and the error calculation as well.
+      double steps = (double) (count - 1) * (0x1p-24 + 0x1p-51);
+      if (steps >= 1.0) return upper ? inf : -inf;
+      double error = magnitude * (steps / (1.0 - steps));
+      if (magnitude + error > (double) std::numeric_limits<float>::max()) {
+        return upper ? inf : -inf;  // An intermediate float sum may overflow.
+      }
+      double outward = upper ? sum + error : sum - error;
+      float rounded = (float) outward;
+      if (upper ? (double) rounded < outward : (double) rounded > outward) {
+        rounded = std::nextafter(rounded, upper ? inf : -inf);
+      }
+      return rounded;
+    }
+  };
+
+  struct SumScoreBounds {
+    SumScoreBound lo;
+    SumScoreBound hi;
+
+    void add(ScoreBounds bounds) {
+      lo.add(bounds.lo);
+      hi.add(bounds.hi);
+    }
+    ScoreBounds bounds() const {
+      return {lo.bound(false), hi.bound(true)};
+    }
+  };
+
   // best and sum are over clamped upper bounds, not signed scores.
   static float disMaxUpperBound(double best, double sum, float tie, double factor) {
     if (tie == 0.0f) return (float) best;
@@ -814,8 +864,7 @@ public:
   struct DisMaxBounds {
     double sum = 0.0;
     float best = 0.0f;
-    float lo = 0.0f;
-    bool any = false;
+    SumScoreBound lo;
 
     void add(float upper) {
       upper = optionalUpperBound(upper);
@@ -824,63 +873,39 @@ public:
     }
     void add(ScoreBounds bounds) {
       bounds = optionalScoreBounds(bounds);
-      lo = any ? addScoreBound(lo, bounds.lo, false) : bounds.lo;
-      any = true;
+      lo.add(bounds.lo);
       add(bounds.hi);
     }
     float upper(float tie, double factor) const {
       return disMaxUpperBound(best, sum, tie, factor);
     }
     ScoreBounds bounds(float tie, double factor) const {
-      return {lo, upper(tie, factor)};
+      // The tie calculation rounds the negative side too.
+      float magnitude = -lo.bound(false);
+      return {-disMaxUpperBound(magnitude, magnitude, tie, factor), upper(tie, factor)};
     }
   };
-  static float addScoreBound(float left, float right, bool upper) {
-    float sum = left + right;
-    if (std::isnan(sum)) {
-      return upper ? std::numeric_limits<float>::infinity()
-                   : -std::numeric_limits<float>::infinity();
+
+  template<bool Optional>
+  static float sumMaxScores(std::span<Query::Scorer*> scorers, int32_t upTo, bool refined) {
+    SumScoreBound sum;
+    for (auto* scorer : scorers) {
+      float bound = refined ? scorer->refineMaxScore(upTo) : scorer->getMaxScore(upTo);
+      if constexpr (Optional) bound = optionalUpperBound(bound);
+      if (bound == std::numeric_limits<float>::infinity()) return bound;
+      sum.add(bound);
     }
-    if (!std::isfinite(sum)) {
-      return sum;
-    }
-    return std::nextafter(
-        sum, upper ? std::numeric_limits<float>::infinity()
-                   : -std::numeric_limits<float>::infinity());
+    return sum.bound(true);
   }
-  static ScoreBounds addScoreBounds(ScoreBounds left, ScoreBounds right) {
-    return {addScoreBound(left.lo, right.lo, false),
-            addScoreBound(left.hi, right.hi, true)};
-  }
-  static ScoreBounds sumRequiredScoreBounds(std::span<Query::Scorer*> scorers,
-                                            int32_t upTo, bool refined) {
-    if (scorers.empty()) {
-      return ScoreBounds::exact(0.0f);
+
+  template<bool Optional>
+  static ScoreBounds sumScoreBounds(std::span<Query::Scorer*> scorers, int32_t upTo, bool refined) {
+    SumScoreBounds sum;
+    for (auto* scorer : scorers) {
+      ScoreBounds bounds = refined ? scorer->refineScoreBounds(upTo) : scorer->getScoreBounds(upTo);
+      sum.add(Optional ? optionalScoreBounds(bounds) : bounds);
     }
-    ScoreBounds sum = refined ? scorers[0]->refineScoreBounds(upTo)
-                              : scorers[0]->getScoreBounds(upTo);
-    for (size_t i = 1; i < scorers.size(); i++) {
-      sum = addScoreBounds(
-          sum, refined ? scorers[i]->refineScoreBounds(upTo)
-                       : scorers[i]->getScoreBounds(upTo));
-    }
-    return sum;
-  }
-  static ScoreBounds sumOptionalScoreBounds(std::span<Query::Scorer*> scorers,
-                                            int32_t upTo, bool refined) {
-    if (scorers.empty()) {
-      return ScoreBounds::exact(0.0f);
-    }
-    ScoreBounds sum = optionalScoreBounds(
-        refined ? scorers[0]->refineScoreBounds(upTo)
-                : scorers[0]->getScoreBounds(upTo));
-    for (size_t i = 1; i < scorers.size(); i++) {
-      sum = addScoreBounds(
-          sum, optionalScoreBounds(
-              refined ? scorers[i]->refineScoreBounds(upTo)
-                      : scorers[i]->getScoreBounds(upTo)));
-    }
-    return sum;
+    return sum.bounds();
   }
   // Scored top-k pull-versus-bulk routing depends on filter density. Below
   // maxDoc/kMaskFilterDensityInverse, the filter is selective enough to lead a
