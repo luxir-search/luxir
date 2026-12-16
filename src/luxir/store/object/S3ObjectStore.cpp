@@ -1,0 +1,845 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+#include "S3ObjectStore.h"
+#include "S3List.h"
+
+#include <algorithm>
+#include <atomic>
+#include <boost/intrusive/list.hpp>
+#include <boost/intrusive/set.hpp>
+#include <charconv>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <curl/curl.h>
+#include <limits>
+#include <mutex>
+#include <random>
+#include <thread>
+
+namespace luxir {
+namespace {
+
+using Kind = ObjectStoreError::Kind;
+using Clock = std::chrono::steady_clock;
+using Time = Clock::time_point;
+using Millis = std::chrono::milliseconds;
+
+class EnvironmentCredentials final : public S3CredentialProvider {
+public:
+  S3Credentials credentials() const override {
+    auto value = [](const char* name) { const char* s = std::getenv(name); return s ? s : ""; };
+    return {value("AWS_ACCESS_KEY_ID"), value("AWS_SECRET_ACCESS_KEY"), value("AWS_SESSION_TOKEN")};
+  }
+};
+
+void checkCredentials(const S3Credentials& credentials) {
+  for (auto* credential : {&credentials.accessKey, &credentials.secretKey, &credentials.sessionToken}) {
+    if (std::ranges::any_of(*credential, [](unsigned char c) { return c < 32 || c == 127; })) {
+      throw ObjectStoreError(Kind::CONFIGURATION, "S3 credentials contain invalid bytes");
+    }
+  }
+  if (credentials.accessKey.empty() || credentials.secretKey.empty()) {
+    throw ObjectStoreError(Kind::CONFIGURATION, "S3 requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
+  }
+}
+
+S3Credentials readCredentials(const S3CredentialProvider& provider) {
+  S3Credentials result;
+  try { result = provider.credentials(); }
+  catch (...) { throw ObjectStoreError(Kind::CONFIGURATION, "S3 credential provider failed"); }
+  checkCredentials(result);
+  return result;
+}
+
+using Url = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
+using Easy = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+using Multi = std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)>;
+
+Easy easyHandle() {
+  return Easy(curl_easy_init(), curl_easy_cleanup);
+}
+
+struct CurlRuntime {
+  CurlRuntime() {
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("curl initialization failed");
+    try {
+      auto info = curl_version_info(CURLVERSION_NOW);
+      if (!(info->features & CURL_VERSION_ASYNCHDNS)) throw std::runtime_error("S3 requires curl with asynchronous DNS");
+      if (!(info->features & CURL_VERSION_SSL)) throw std::runtime_error("S3 requires curl with TLS support");
+      auto easy = easyHandle();
+      if (!easy) throw std::bad_alloc();
+      if (curl_easy_setopt(easy.get(), CURLOPT_AWS_SIGV4, "aws:amz:us-east-1:s3") != CURLE_OK) {
+        throw std::runtime_error("S3 requires curl with SigV4 support");
+      }
+    } catch (...) {
+      curl_global_cleanup();
+      throw;
+    }
+  }
+  ~CurlRuntime() { curl_global_cleanup(); }
+};
+
+std::shared_ptr<const CurlRuntime> curlRuntime() {
+  static auto runtime = std::make_shared<const CurlRuntime>();
+  return runtime;
+}
+
+bool dnsName(std::string_view text, bool dotted) {
+  return !text.empty() && std::ranges::all_of(text, [&](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || (dotted && c == '.');
+  });
+}
+
+void validateOptions(const S3Options& options) {
+  if (!dnsName(options.bucket, true) || !dnsName(options.region, false)) {
+    throw ObjectStoreError(Kind::CONFIGURATION, "invalid S3 bucket or region");
+  }
+  if (!options.activeTransfers || options.activeTransfers > 4096 || !options.maxAttempts || options.maxAttempts > 32) {
+    throw ObjectStoreError(Kind::CONFIGURATION, "invalid S3 transfer or attempt limit");
+  }
+  for (auto duration : {options.timeout, options.connectTimeout, options.retryBase}) {
+    if (duration <= Millis(0) || duration > Millis(INT32_MAX)) {
+      throw ObjectStoreError(Kind::CONFIGURATION, "S3 timeouts and backoff must be positive 32-bit milliseconds");
+    }
+  }
+  if (options.stallTimeout <= std::chrono::seconds(0) || options.stallTimeout > std::chrono::seconds(INT32_MAX)) {
+    throw ObjectStoreError(Kind::CONFIGURATION, "S3 stall timeout must be a positive 32-bit number of seconds");
+  }
+}
+
+std::string bucketUrl(const S3Options& options) {
+  std::string endpoint = options.endpoint.empty() ? "https://s3." + options.region + ".amazonaws.com" : options.endpoint;
+  Url url(curl_url(), curl_url_cleanup);
+  if (!url) throw std::bad_alloc();
+  auto get = [&](CURLUPart part) {
+    char* raw = nullptr;
+    curl_url_get(url.get(), part, &raw, 0);
+    std::unique_ptr<char, decltype(&curl_free)> held(raw, curl_free);
+    return held ? std::string(held.get()) : std::string();
+  };
+  auto invalid = [] { throw ObjectStoreError(Kind::CONFIGURATION, "S3 endpoint must be an HTTP(S) origin without credentials"); };
+  if ((!endpoint.starts_with("https://") && !endpoint.starts_with("http://")) ||
+      endpoint.find_first_of("@?#\r\n\t ") != std::string::npos ||
+      curl_url_set(url.get(), CURLUPART_URL, endpoint.c_str(), (CURLU_DISALLOW_USER | CURLU_PATH_AS_IS)) != CURLUE_OK) invalid();
+  if (get(CURLUPART_PATH) != "/") invalid();
+  auto host = get(CURLUPART_HOST);
+  auto port = get(CURLUPART_PORT);
+  if (host.empty() || (!options.pathStyle && host.starts_with('['))) invalid();
+  auto authority = host + (port.empty() ? "" : ":" + port);
+  auto scheme = get(CURLUPART_SCHEME) + "://";
+  return options.pathStyle ? scheme + authority + '/' + options.bucket + '/'
+                           : scheme + options.bucket + '.' + authority + '/';
+}
+
+std::string_view trimHeader(std::string_view text) {
+  auto first = text.find_first_not_of(" \t\r\n");
+  if (first == text.npos) return {};
+  return text.substr(first, text.find_last_not_of(" \t\r\n") + 1 - first);
+}
+
+bool headerIs(std::string_view actual, std::string_view lower) {
+  return std::ranges::equal(actual, lower, [](char a, char b) {
+    return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+  });
+}
+
+bool number(std::string_view text, uint64_t& result) {
+  if (text.empty()) return false;
+  auto [ptr, error] = std::from_chars(text.data(), text.data() + text.size(), result);
+  return error == std::errc() && ptr == text.data() + text.size();
+}
+
+bool exactRange(std::string_view header, const ObjectStore::Range& range) {
+  if (!header.starts_with("bytes ")) return false;
+  header.remove_prefix(6);
+  auto dash = header.find('-');
+  auto slash = header.find('/');
+  if (dash == header.npos || slash == header.npos || dash >= slash) return false;
+  uint64_t first = 0, last = 0, total = 0;
+  return number(header.substr(0, dash), first) && number(header.substr(dash + 1, slash - dash - 1), last) &&
+      number(header.substr(slash + 1), total) && first == range.op.offset &&
+      last == range.op.offset + range.op.length - 1 && total == range.totalSize;
+}
+
+constexpr size_t kErrorBodyBytes = 4096;
+
+bool diagnosticToken(std::string_view token, bool region = false) {
+  return !token.empty() && token.size() <= 64 && std::ranges::all_of(token, [region](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (region && c == '-');
+  });
+}
+
+std::string tlsTrust(CURL* easy) {
+  char* file = nullptr;
+  char* directory = nullptr;
+  curl_easy_getinfo(easy, CURLINFO_CAINFO, &file);
+  curl_easy_getinfo(easy, CURLINFO_CAPATH, &directory);
+  std::string detail = "TLS verification failed (CA file ";
+  detail += file && *file ? file : "unset";
+  detail += ", CA directory ";
+  detail += directory && *directory ? directory : "unset";
+  detail += ')';
+  return detail;
+}
+
+bool retryNetwork(CURLcode code) {
+  switch (code) {
+  case CURLE_COULDNT_RESOLVE_HOST:
+  case CURLE_COULDNT_CONNECT:
+  case CURLE_SSL_CONNECT_ERROR:
+  case CURLE_OPERATION_TIMEDOUT:
+  case CURLE_SEND_ERROR:
+  case CURLE_RECV_ERROR:
+  case CURLE_GOT_NOTHING:
+  case CURLE_PARTIAL_FILE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+} // namespace
+
+std::shared_ptr<const S3CredentialProvider> S3CredentialProvider::environment() {
+  return std::make_shared<EnvironmentCredentials>();
+}
+
+struct S3ObjectStore::State {
+  struct Attempt;
+  struct Waiter {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool done = false;
+    std::exception_ptr error;
+    std::optional<Reply> reply;
+  };
+  struct Request : boost::intrusive::list_base_hook<> {
+    boost::intrusive::set_member_hook<> timer;
+    Range range = {};                       // Borrowed key, validator and destination for an async range.
+    std::string_view method = "GET";
+    std::string_view query;
+    std::string_view body;              // Borrowed from a synchronous caller.
+    uint64_t limit = 0;
+    bool object = true;                // Require an ETag for successful whole GET and HEAD.
+    Waiter* waiter = nullptr;           // Sync caller waits until the reactor publishes its result.
+    std::unique_ptr<Completion> completion;
+    std::exception_ptr error;
+    std::unique_ptr<Attempt> attempt;   // Only live while this request owns a connection slot.
+    Time deadline;
+    Time wake;                         // Retry due time or deadline, whichever should fire first.
+    uint32_t attempts = 0;
+
+    bool ranged() const { return waiter == nullptr; }
+  };
+  using Queue = boost::intrusive::list<Request>;
+  struct Earlier {
+    bool operator()(const Request& a, const Request& b) const { return a.wake < b.wake; }
+  };
+  using Timers = boost::intrusive::multiset<Request, boost::intrusive::compare<Earlier>,
+      boost::intrusive::member_hook<Request, boost::intrusive::set_member_hook<>, &Request::timer>>;
+
+  struct Attempt {
+    State& state;
+    Request& request;
+    Url url = Url(curl_url(), curl_url_cleanup);  // The easy handle borrows this parsed URL.
+    Easy easy = easyHandle();
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers =
+        std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>(nullptr, curl_slist_free_all);
+    Reply reply;
+    std::string contentRange;
+    std::string errorBody;              // Only the first kErrorBodyBytes from an HTTP error.
+    std::string bucketRegion;           // Retained only when safe to include in a redirect diagnostic.
+    std::optional<uint64_t> length;
+    std::exception_ptr callbackError;
+    const char* invalid = nullptr;       // Protocol error recorded without throwing through curl.
+    uint64_t bytes = 0;                 // Reset on every HTTP response, including an internal retry.
+    long status = 0;
+    bool finalHeaders = false;
+
+    Attempt(State& state, Request& request) : state(state), request(request) {
+      if (!url || !easy) throw std::bad_alloc();
+    }
+    void header(const std::string& line) {
+      auto* first = headers.get();
+      auto* added = curl_slist_append(first, line.c_str());
+      if (!added) throw std::bad_alloc();
+      if (!first) headers.reset(added);
+    }
+    template<class T> void option(CURLoption name, T value) {
+      if (curl_easy_setopt(easy.get(), name, value) != CURLE_OK) {
+        throw state.failure(Kind::CONFIGURATION, request, "cannot configure curl request");
+      }
+    }
+    bool acceptsBody() const {
+      return request.ranged() ? status == 206 : status >= 200 && status < 300;
+    }
+
+    size_t responseHeader(std::string_view line) {
+      if (line.starts_with("HTTP/")) {
+        auto space = line.find(' ');
+        uint64_t code = 0;
+        if (space == line.npos || !number(line.substr(space + 1, 3), code)) return 0;
+        status = (long)code;
+        finalHeaders = false;
+        invalid = nullptr;
+        length.reset();
+        contentRange.clear();
+        errorBody.clear();
+        bucketRegion.clear();
+        reply = Reply();
+        bytes = 0;
+      } else if (trimHeader(line).empty()) {
+        if (status < 200) return line.size();
+        finalHeaders = true;
+        if (request.ranged() && status == 206) {
+          if (!exactRange(contentRange, request.range)) invalid = "unexpected Content-Range interval or total size";
+          else if (length && *length > request.range.op.length) invalid = "oversized range response";
+          else if (!request.range.version.empty() && request.range.version != reply.version) invalid = "unexpected range validator";
+        } else if (acceptsBody() && request.method != "HEAD" && length && *length > request.limit) {
+          invalid = "response exceeds whole-get limit";
+        }
+        if (invalid) return 0;
+      } else if (!finalHeaders) {
+        auto colon = line.find(':');
+        if (colon == line.npos) return line.size();
+        auto name = line.substr(0, colon);
+        auto value = trimHeader(line.substr(colon + 1));
+        if (status == 301 && headerIs(name, "x-amz-bucket-region") && diagnosticToken(value, true)) {
+          bucketRegion = value;
+        }
+        if (!acceptsBody()) return line.size();
+        if (headerIs(name, "content-range")) {
+          if (!contentRange.empty()) invalid = "duplicate Content-Range";
+          else contentRange = value;
+        } else if (headerIs(name, "etag")) {
+          if (!reply.version.empty()) invalid = "duplicate ETag";
+          else reply.version = value;
+        } else if (headerIs(name, "content-length")) {
+          uint64_t count = 0;
+          if (length || !number(value, count)) invalid = "invalid Content-Length";
+          else length = count;
+        }
+      }
+      return line.size();
+    }
+
+    static size_t headerCallback(char* data, size_t unit, size_t count, void* ctx) noexcept {
+      auto& self = *(Attempt*)ctx;
+      try { return self.responseHeader(std::string_view(data, unit * count)); }
+      catch (...) { self.callbackError = std::current_exception(); return 0; }
+    }
+
+    static size_t writeCallback(char* data, size_t unit, size_t count, void* ctx) noexcept {
+      auto& self = *(Attempt*)ctx;
+      size_t length = unit * count;
+      if (!self.acceptsBody()) {
+        if (self.finalHeaders && self.status >= 300) {
+          auto copy = std::min(length, kErrorBodyBytes - self.errorBody.size());
+          try { self.errorBody.append(data, copy); }
+          catch (...) { self.callbackError = std::current_exception(); return 0; }
+        }
+        return length;
+      }
+      if (!self.finalHeaders || self.invalid) return 0;
+      auto& request = self.request;
+      auto limit = request.ranged() ? request.range.op.length : request.limit;
+      if (length > limit - self.bytes) {
+        self.invalid = "oversized response body";
+        return 0;
+      }
+      if (request.ranged()) {
+        std::memcpy(request.range.op.dest + self.bytes, data, length);
+      } else {
+        try { self.reply.bytes.append(data, length); }
+        catch (...) { self.callbackError = std::current_exception(); return 0; }
+      }
+      self.bytes += length;
+      return length;
+    }
+  };
+
+  const std::shared_ptr<const CurlRuntime> runtime; // Survives all curl handles, including on a draining worker.
+  const S3Options options;
+  const std::shared_ptr<const S3CredentialProvider> credentials;
+  const std::string baseUrl;
+  const std::string signature;
+  Multi multi = Multi(curl_multi_init(), curl_multi_cleanup);
+  std::mutex mutex;
+  std::condition_variable completionReady;
+  Queue incoming;                      // Threads submit here under mutex.
+  Queue completed;                     // Reactor hands off callback work under mutex.
+  bool stopping = false;
+  bool ioStopped = false;
+  std::mutex joinMutex;                 // Serializes external shutdown callers.
+  std::thread io;
+  std::thread callbacks;
+  std::thread::id callbackId;
+  Queue ready;                         // Reactor-owned, ordered by admission.
+  Timers timers;                       // One wakeup per queued, delayed or active transfer.
+  uint32_t active = 0;
+  std::minstd_rand random = std::minstd_rand(std::random_device()());
+  std::atomic<uint64_t> requests = 0;
+  std::atomic<uint64_t> attempts = 0;
+  std::atomic<uint64_t> retries = 0;
+  std::atomic<uint64_t> backoffs = 0;
+
+  State(std::shared_ptr<const CurlRuntime> runtime, S3Options options,
+        std::shared_ptr<const S3CredentialProvider> credentials)
+      : runtime(std::move(runtime)), options(std::move(options)), credentials(std::move(credentials)),
+        baseUrl(bucketUrl(this->options)),
+        signature("aws:amz:" + this->options.region + ":s3") {
+    if (!multi) throw std::bad_alloc();
+    auto cap = (long)this->options.activeTransfers;
+    if (curl_multi_setopt(multi.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, cap) != CURLM_OK ||
+        curl_multi_setopt(multi.get(), CURLMOPT_MAX_HOST_CONNECTIONS, cap) != CURLM_OK ||
+        curl_multi_setopt(multi.get(), CURLMOPT_MAXCONNECTS, cap) != CURLM_OK ||
+        curl_multi_setopt(multi.get(), CURLMOPT_PIPELINING, CURLPIPE_NOTHING) != CURLM_OK) {
+      throw std::runtime_error("cannot configure S3 connection pool");
+    }
+  }
+
+  ~State() {
+    // If the last store owner was released by a callback, the workers still own State
+    // until they finish draining. The last worker can reap the other thread here.
+    join(io);
+    join(callbacks);
+  }
+
+  static void join(std::thread& thread) noexcept {
+    if (!thread.joinable()) return;
+    if (thread.get_id() == std::this_thread::get_id()) thread.detach();
+    else thread.join();
+  }
+
+  void start(const std::shared_ptr<State>& self) {
+    callbacks = std::thread([self] { self->deliver(); });
+    callbackId = callbacks.get_id();
+    try { io = std::thread([self] { self->run(); }); }
+    catch (...) {
+      markIoStopped();
+      join(callbacks);
+      throw;
+    }
+  }
+
+  void stop() noexcept {
+    {
+      std::lock_guard lock(mutex);
+      stopping = true;
+      curl_multi_wakeup(multi.get());
+    }
+    if (std::this_thread::get_id() == callbackId) return;
+    std::lock_guard lock(joinMutex);
+    join(io);
+    join(callbacks);
+  }
+
+  bool submit(std::unique_ptr<Request>& request) {
+    requests.fetch_add(1, std::memory_order_relaxed);
+    request->deadline = Clock::now() + options.timeout;
+    std::lock_guard lock(mutex);
+    if (stopping) return false;
+    auto notify = incoming.empty();
+    incoming.push_back(*request.release());
+    if (notify) curl_multi_wakeup(multi.get());
+    return true;
+  }
+
+  ObjectStoreError failure(Kind kind, const Request& request, std::string_view detail) const {
+    return ObjectStoreError(kind, "S3 " + std::string(detail) + " (bucket " + options.bucket +
+                                  ", key " + std::string(request.range.key) + ")");
+  }
+
+  void countAttempt(Request& request) noexcept {
+    attempts.fetch_add(1, std::memory_order_relaxed);
+    if (request.attempts++) retries.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void begin(Request& request, Time now) {
+    auto attempt = std::make_unique<Attempt>(*this, request);
+    auto auth = readCredentials(*credentials);
+    auto url = baseUrl + s3::encode(request.range.key, true) + std::string(request.query);
+    // Parse the object path verbatim before giving it to curl's S3 signer. The
+    // signer rejects CURLOPT_PATH_AS_IS on an easy handle in current curl.
+    if (curl_url_set(attempt->url.get(), CURLUPART_URL, url.c_str(), CURLU_PATH_AS_IS | CURLU_DISALLOW_USER) != CURLUE_OK) {
+      throw failure(Kind::CONFIGURATION, request, "cannot construct the object URL");
+    }
+    attempt->option(CURLOPT_CURLU, attempt->url.get());
+    attempt->option(CURLOPT_PROTOCOLS_STR, options.endpoint.starts_with("http://") ? "http" : "https");
+    attempt->option(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    attempt->option(CURLOPT_FOLLOWLOCATION, 0L);
+    attempt->option(CURLOPT_PROXY, "");
+    attempt->option(CURLOPT_NOSIGNAL, 1L);
+    attempt->option(CURLOPT_SSL_VERIFYPEER, 1L);
+    attempt->option(CURLOPT_SSL_VERIFYHOST, 2L);
+    attempt->option(CURLOPT_HTTP_CONTENT_DECODING, 0L);
+    attempt->option(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+    attempt->option(CURLOPT_AWS_SIGV4, signature.c_str());
+    attempt->option(CURLOPT_USERNAME, auth.accessKey.c_str());
+    attempt->option(CURLOPT_PASSWORD, auth.secretKey.c_str());
+    if (!auth.sessionToken.empty()) attempt->header("x-amz-security-token: " + auth.sessionToken);
+    if (request.ranged()) {
+      auto op = request.range.op;
+      auto interval = std::to_string(op.offset) + '-' + std::to_string(op.offset + op.length - 1);
+      attempt->option(CURLOPT_RANGE, interval.c_str());
+      if (!request.range.version.empty()) attempt->header("If-Match: " + std::string(request.range.version));
+    } else if (request.method == "HEAD") {
+      attempt->option(CURLOPT_NOBODY, 1L);
+    } else if (request.method != "GET") {
+      attempt->option(CURLOPT_CUSTOMREQUEST, std::string(request.method).c_str());
+      if (request.method == "PUT") {
+        attempt->option(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)request.body.size());
+        attempt->option(CURLOPT_POSTFIELDS, request.body.empty() ? "" : request.body.data());
+      }
+    }
+    attempt->option(CURLOPT_HTTPHEADER, attempt->headers.get());
+    attempt->option(CURLOPT_WRITEFUNCTION, &Attempt::writeCallback);
+    attempt->option(CURLOPT_WRITEDATA, attempt.get());
+    attempt->option(CURLOPT_HEADERFUNCTION, &Attempt::headerCallback);
+    attempt->option(CURLOPT_HEADERDATA, attempt.get());
+    attempt->option(CURLOPT_PRIVATE, &request);
+
+    auto remaining = std::chrono::ceil<Millis>(request.deadline - std::max(now, Clock::now()));
+    if (remaining <= Millis(0)) throw failure(Kind::RETRY_EXHAUSTED, request, "request deadline expired");
+    attempt->option(CURLOPT_TIMEOUT_MS, (long)remaining.count());
+    attempt->option(CURLOPT_CONNECTTIMEOUT_MS, (long)std::min(options.connectTimeout, remaining).count());
+    attempt->option(CURLOPT_LOW_SPEED_LIMIT, 1L);
+    attempt->option(CURLOPT_LOW_SPEED_TIME, (long)options.stallTimeout.count());
+    if (curl_multi_add_handle(multi.get(), attempt->easy.get()) != CURLM_OK) {
+      throw failure(Kind::CONFIGURATION, request, "cannot start curl transfer");
+    }
+    countAttempt(request);
+    ++active;
+    request.attempt = std::move(attempt);
+  }
+
+  std::unique_ptr<Attempt> detach(Request& request) noexcept {
+    auto attempt = std::move(request.attempt);
+    if (attempt) {
+      curl_multi_remove_handle(multi.get(), attempt->easy.get());
+      --active;
+    }
+    return attempt;
+  }
+
+  void finish(Request& request, std::exception_ptr error, std::optional<Reply> reply = {}) noexcept {
+    if (request.timer.is_linked()) timers.erase(timers.iterator_to(request));
+    if (request.is_linked()) ready.erase(ready.iterator_to(request));
+    detach(request);
+    if (request.waiter) {
+      std::unique_ptr<Request> owner(&request);
+      auto& waiter = *request.waiter;
+      // Signal a blocked caller directly. There is no callback on this path.
+      std::lock_guard lock(waiter.mutex);
+      waiter.error = std::move(error);
+      waiter.reply = std::move(reply);
+      owner.reset();
+      waiter.done = true;
+      waiter.ready.notify_one();
+    } else {
+      request.error = std::move(error);
+      std::lock_guard lock(mutex);
+      completed.push_back(request);
+      completionReady.notify_one();
+    }
+  }
+
+  void retry(Request& request, Time now, std::string_view detail) {
+    if (request.attempts >= options.maxAttempts || now >= request.deadline) {
+      throw failure(Kind::RETRY_EXHAUSTED, request, std::string(detail) + ": retry budget exhausted");
+    }
+    auto shift = std::min(request.attempts - 1, 5u);
+    auto ceiling = options.retryBase * (1u << shift);
+    auto millis = std::uniform_int_distribution<int64_t>(ceiling.count() / 2, ceiling.count())(random);
+    timers.erase(timers.iterator_to(request));
+    request.wake = std::min(request.deadline, now + Millis(millis));
+    timers.insert(request);
+    backoffs.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void transferDone(Request& request, CURLcode code) noexcept {
+    try {
+      auto attempt = detach(request);
+      auto status = attempt->status;
+      auto headers = attempt->finalHeaders;
+      if (attempt->callbackError) std::rethrow_exception(attempt->callbackError);
+      if (attempt->invalid) throw failure(Kind::DAMAGED, request, attempt->invalid);
+
+      // Error bodies must be complete before their status or S3 code is trusted.
+      if (retryNetwork(code)) {
+        retry(request, Clock::now(), curl_easy_strerror(code));
+        return;
+      }
+
+      if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE) {
+        throw failure(Kind::CONFIGURATION, request, tlsTrust(attempt->easy.get()));
+      }
+      if (code != CURLE_OK) throw failure(Kind::DAMAGED, request, curl_easy_strerror(code));
+
+      auto s3Code = s3::errorCode(attempt->errorBody);
+      if (!diagnosticToken(s3Code)) s3Code = {};
+      auto statusDetail = [&] {
+        auto result = std::to_string(status);
+        if (!s3Code.empty()) result += ' ' + std::string(s3Code);
+        if (!attempt->bucketRegion.empty()) result += " (region " + attempt->bucketRegion + ')';
+        return result;
+      };
+      if (headers && (s3Code == "RequestTimeout" || s3Code == "SlowDown")) {
+        retry(request, Clock::now(), statusDetail());
+        return;
+      }
+      if (headers && s3Code == "NoSuchBucket") throw failure(Kind::CONFIGURATION, request, statusDetail());
+      if (headers && (status == 408 || status == 429 || (status >= 500 && status <= 599))) {
+        retry(request, Clock::now(), statusDetail());
+        return;
+      }
+
+      std::optional<Reply> reply;
+      bool missing = headers && status == 404 && !request.range.key.empty() &&
+          (s3Code.empty() || s3Code == "NoSuchKey" || s3Code == "NoSuchVersion" || s3Code == "NotFound");
+      if (missing) {
+        if (request.ranged()) throw failure(Kind::MISSING, request, statusDetail());
+      } else {
+        if (headers && status == 412 && request.ranged() && !request.range.version.empty()) {
+          throw failure(Kind::VERSION_CHANGED, request, statusDetail());
+        }
+        if (headers && status == 416) throw failure(Kind::DAMAGED, request, statusDetail());
+        if (headers && status >= 300 && status < 500) {
+          throw failure(Kind::CONFIGURATION, request, statusDetail());
+        }
+        // Validate the interval and total first. A short body with valid headers is retryable.
+        bool shortBody = request.ranged() ? headers && status == 206 && attempt->bytes < request.range.op.length
+            : headers && attempt->acceptsBody() && request.method != "HEAD" && attempt->length &&
+              attempt->bytes < *attempt->length;
+        if (headers && request.ranged() && status != 206) {
+          throw failure(Kind::DAMAGED, request, "expected HTTP 206, received " + std::to_string(status));
+        }
+        if (shortBody) {
+          retry(request, Clock::now(), "short body");
+          return;
+        }
+        if (!headers || !attempt->acceptsBody() ||
+            (!request.ranged() && (request.method == "GET" || request.method == "HEAD") && status != 200)) {
+          throw failure(Kind::DAMAGED, request, "unexpected response, HTTP " + std::to_string(status));
+        }
+        if (request.object && !request.ranged() && attempt->reply.version.empty()) {
+          throw failure(Kind::DAMAGED, request, "missing ETag");
+        }
+        if (request.method == "HEAD" && !attempt->length) {
+          throw failure(Kind::DAMAGED, request, "missing object size");
+        }
+        attempt->reply.size = attempt->length.value_or(attempt->bytes);
+        if (!request.ranged()) reply = std::move(attempt->reply);
+      }
+      if (Clock::now() >= request.deadline) throw failure(Kind::RETRY_EXHAUSTED, request, "request deadline expired");
+      attempt.reset(); // No transfer-owned storage survives into the callback queue.
+      finish(request, {}, std::move(reply));
+    } catch (...) {
+      finish(request, std::current_exception());
+    }
+  }
+
+  void deliver() noexcept {
+    for (;;) {
+      std::unique_ptr<Request> request;
+      {
+        std::unique_lock lock(mutex);
+        completionReady.wait(lock, [&] { return ioStopped || !completed.empty(); });
+        if (completed.empty()) return;
+        request.reset(&completed.front());
+        completed.pop_front();
+      }
+      auto callback = std::move(request->completion);
+      auto error = std::move(request->error);
+      request.reset();
+      Completion::finish(std::move(callback), std::move(error));
+    }
+  }
+
+  bool admitIncoming() {
+    Queue accepted;
+    {
+      std::lock_guard lock(mutex);
+      if (stopping) return false;
+      accepted.splice(accepted.end(), incoming);
+    }
+    for (auto& request : accepted) {
+      request.wake = request.deadline;
+      timers.insert(request);
+    }
+    ready.splice(ready.end(), accepted);
+    return true;
+  }
+
+  void expireOrPromote(Time now) noexcept {
+    while (!timers.empty() && timers.begin()->wake <= now) {
+      auto& request = *timers.begin();
+      if (request.deadline <= now) {
+        try { throw failure(Kind::RETRY_EXHAUSTED, request, "request deadline expired"); }
+        catch (...) { finish(request, std::current_exception()); }
+      } else {
+        timers.erase(timers.begin());
+        request.wake = request.deadline;
+        timers.insert(request);
+        ready.push_back(request);
+      }
+    }
+  }
+
+  void eventLoop() {
+    while (admitIncoming()) {
+      auto now = Clock::now();
+      expireOrPromote(now);
+      while (active < options.activeTransfers && !ready.empty()) {
+        auto& request = ready.front();
+        ready.pop_front();
+        try { begin(request, now); }
+        catch (...) { finish(request, std::current_exception()); }
+      }
+      int running = 0;
+      if (curl_multi_perform(multi.get(), &running) != CURLM_OK) throw std::runtime_error("S3 curl multi transfer failed");
+      int left = 0;
+      while (auto* message = curl_multi_info_read(multi.get(), &left)) {
+        if (message->msg != CURLMSG_DONE) continue;
+        char* value = nullptr;
+        curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &value);
+        transferDone(*(Request*)value, message->data.result);
+      }
+      if (!ready.empty() && active < options.activeTransfers) continue;
+      auto wait = Millis(1000);
+      if (!timers.empty()) wait = std::clamp(std::chrono::ceil<Millis>(timers.begin()->wake - Clock::now()), Millis(0), wait);
+      if (curl_multi_poll(multi.get(), nullptr, 0, (int)wait.count(), nullptr) != CURLM_OK) {
+        throw std::runtime_error("S3 curl multi poll failed");
+      }
+    }
+  }
+
+  void markIoStopped() noexcept {
+    std::lock_guard lock(mutex);
+    stopping = true;
+    ioStopped = true;
+    completionReady.notify_all();
+  }
+
+  void run() noexcept {
+    std::exception_ptr error;
+    try {
+      eventLoop();
+      throw ObjectStoreError(Kind::CANCELLED, "S3 store is stopping");
+    } catch (...) { error = std::current_exception(); }
+
+    Queue rest;
+    {
+      std::lock_guard lock(mutex);
+      stopping = true;
+      rest.splice(rest.end(), incoming);
+    }
+    while (!rest.empty()) {
+      auto& request = rest.front();
+      rest.pop_front();
+      finish(request, error);
+    }
+    while (!timers.empty()) finish(*timers.begin(), error);
+    markIoStopped();
+  }
+};
+
+S3ObjectStore::S3ObjectStore(S3Options options, std::shared_ptr<const S3CredentialProvider> credentials) {
+  validateOptions(options);
+  if (!credentials) throw std::invalid_argument("S3 needs a credential provider");
+  readCredentials(*credentials);
+  state = std::make_shared<State>(curlRuntime(), std::move(options), std::move(credentials));
+  state->start(state);
+}
+
+S3ObjectStore::~S3ObjectStore() { shutdown(); }
+
+void S3ObjectStore::shutdown() noexcept { state->stop(); }
+
+std::string S3ObjectStore::nameSpace() const { return state->baseUrl; }
+
+S3ObjectStore::Stats S3ObjectStore::stats() const {
+  return {state->requests.load(std::memory_order_relaxed), state->attempts.load(std::memory_order_relaxed),
+          state->retries.load(std::memory_order_relaxed), state->backoffs.load(std::memory_order_relaxed)};
+}
+
+// A MiB takes about as long to transfer as a request waits for its first byte, so larger reads split into parallel ones.
+ReadSource::Shape S3ObjectStore::rangeShape() const { return {1 << 20, 8 << 20, 16, sizeof(State::Request)}; }
+
+void S3ObjectStore::getRange(Range range, std::unique_ptr<Completion> done) noexcept {
+  std::unique_ptr<State::Request> request;
+  try {
+    checkReadOp(range.op, range.totalSize);
+    if (!range.op.length || range.version.find_first_of("\r\n\0", 0, 3) != std::string_view::npos) {
+      throw std::invalid_argument("invalid S3 range or validator");
+    }
+    request = std::make_unique<State::Request>();
+    request->range = range;
+    request->completion = std::move(done);
+    if (state->submit(request)) return;
+    throw ObjectStoreError(Kind::CANCELLED, "S3 store is stopping");
+  } catch (...) {
+    if (request) done = std::move(request->completion);
+    request.reset();
+    Completion::finish(std::move(done), std::current_exception());
+  }
+}
+
+std::optional<S3ObjectStore::Reply> S3ObjectStore::control(std::string_view method, std::string_view key, uint64_t maxBytes,
+                                                         std::string_view query, std::string_view body, bool object) {
+  State::Waiter waiter;
+  auto request = std::make_unique<State::Request>();
+  request->range.key = key;
+  request->method = method;
+  request->query = query;
+  request->body = body;
+  request->object = object;
+  request->limit = maxBytes;
+  request->waiter = &waiter;
+  if (!state->submit(request)) throw ObjectStoreError(Kind::CANCELLED, "S3 store is stopping");
+  std::unique_lock lock(waiter.mutex);
+  waiter.ready.wait(lock, [&] { return waiter.done; });
+  if (waiter.error) std::rethrow_exception(waiter.error);
+  return std::move(waiter.reply);
+}
+
+std::optional<ObjectStore::Whole> S3ObjectStore::getWhole(std::string_view key, uint64_t maxBytes) {
+  auto reply = control("GET", key, maxBytes);
+  if (!reply) return {};
+  return Whole{std::move(reply->bytes), std::move(reply->version)};
+}
+
+std::optional<ObjectStore::Probe> S3ObjectStore::probe(std::string_view key) {
+  auto reply = control("HEAD", key, 0);
+  if (!reply) return {};
+  return Probe{reply->size, std::move(reply->version)};
+}
+
+ObjectStore::Page S3ObjectStore::listPage(std::string_view prefix, char delimiter, std::optional<std::string_view> token,
+                                        uint32_t maxKeys) {
+  auto query = "?encoding-type=url&list-type=2&max-keys=" + std::to_string(maxKeys) + "&prefix=" + s3::encode(prefix);
+  if (delimiter) query += "&delimiter=" + s3::encode(std::string_view(&delimiter, 1));
+  if (token) query += "&continuation-token=" + s3::encode(*token);
+  auto reply = control("GET", "", 16 << 20, query, "", false);
+  if (!reply) throw ObjectStoreError(Kind::MISSING, "S3 bucket " + state->options.bucket + " missing during listing");
+  auto page = s3::parseList(reply->bytes);
+  for (const auto& entry : page.objects) {
+    if (!entry.key.starts_with(prefix) || (delimiter && entry.key.find(delimiter, prefix.size()) != entry.key.npos)) {
+      throw ObjectStoreError(Kind::DAMAGED, "S3 listing returned a key outside the requested delimiter or prefix");
+    }
+  }
+  for (const auto& key : page.prefixes) {
+    if (!delimiter || !key.starts_with(prefix) || key.size() <= prefix.size() ||
+        key.find(delimiter, prefix.size()) != key.size() - 1) {
+      throw ObjectStoreError(Kind::DAMAGED, "S3 listing returned an invalid common prefix");
+    }
+  }
+  return page;
+}
+
+ObjectStore::Page S3ObjectStore::list(std::string_view prefix, char delimiter, std::optional<std::string_view> token) {
+  return listPage(prefix, delimiter, token, 1000);
+}
+
+} // namespace luxir

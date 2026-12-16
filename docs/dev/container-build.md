@@ -47,6 +47,8 @@ Explorer archive; ARM64 builds the GCC 16.2.0 release source with a recorded
 SHA-512 checksum in its own stage. CMake uses a checksum-verified native archive. Ubuntu packages receive current security updates when that
 apt layer is rebuilt; the Dockerfile is not a bit-for-bit reproducibility claim.
 The vcpkg source pin is `builtin-baseline` in [the manifest](../../deps/vcpkg.json).
+Rebuild the dependency image when adopting the S3 client so both architectures
+get the manifest's OpenSSL libcurl build. The base includes TLS trust roots.
 The FAISS and OpenBLAS overlays retain the upstream port structure; OpenBLAS also
 keeps its upstream patches.
 The jemalloc overlay uses the release tarball, embeds allocator defaults, and

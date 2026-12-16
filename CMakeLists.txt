@@ -326,13 +326,14 @@ include_directories(./src)
 find_package(xxHash CONFIG REQUIRED)
 
 #from clion docs
-find_package(Boost CONFIG REQUIRED COMPONENTS core thread sort)
+find_package(Boost CONFIG REQUIRED COMPONENTS core thread sort intrusive)
 
 find_package(TBB CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
+find_package(CURL CONFIG REQUIRED)
 # JSON (both the proto-JSON dialect and the HTTP envelope) is glaze, which comes in
 # via luxir_proto_concrete. Boost.Beast/Asio (the HTTP transport) are header-only and
 # come with the Boost include dir found above.
@@ -599,7 +600,7 @@ target_link_libraries(luxir_lib PRIVATE absl::time)
 target_link_libraries(luxir_lib PUBLIC spdlog::spdlog)
 target_link_libraries(luxir_lib PRIVATE CLI11::CLI11)
 target_link_libraries(luxir_lib PRIVATE lz4::lz4)
-target_link_libraries(luxir_lib PRIVATE zstd::libzstd)
+target_link_libraries(luxir_lib PRIVATE zstd::libzstd CURL::libcurl Boost::intrusive)
 target_link_libraries(luxir_lib PRIVATE faiss)
 if(NOT APPLE)
   target_link_libraries(luxir_lib PRIVATE OpenBLAS::OpenBLAS)

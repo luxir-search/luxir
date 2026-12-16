@@ -149,7 +149,7 @@ ObjectStore::Page RamObjectStore::list(std::string_view prefix, char delimiter, 
 }
 
 ReadSource::Shape RamObjectStore::rangeShape() const {
-  return {64 << 10, 8 << 20, 16, (uint32_t)ReadIOPool::queuedBytes<RangeTask>()};
+  return {1 << 20, 8 << 20, 16, (uint32_t)ReadIOPool::queuedBytes<RangeTask>()};
 }
 
 void RamObjectStore::getRange(Range range, std::unique_ptr<Completion> done) noexcept {

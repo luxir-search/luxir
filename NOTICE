@@ -26,6 +26,19 @@ under its own license as noted. Their license texts are kept alongside them.
     By Daniel Lemire and contributors (see deps/FastPFOR/AUTHORS)
     Apache License 2.0: deps/FastPFOR/LICENSE
 
+  libcurl (vcpkg)
+    https://curl.se/
+    curl license with ISC and BSD-3-Clause notices
+    License: curl/copyright in the vcpkg package notices
+
+  Boost.Intrusive (vcpkg)
+    https://www.boost.org/libs/intrusive/
+    Boost Software License 1.0
+    License: boost-intrusive/copyright in the vcpkg package notices
+
+The optional versitygw test container is distributed separately under the
+Apache License 2.0. See https://github.com/versity/versitygw.
+
 This product also contains code adapted from:
 
   Apache Lucene KStem (src/luxir/analysis/KStemmer.cpp, KStemData.h,

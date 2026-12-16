@@ -7,6 +7,8 @@
 
 #include "luxir/api/build.h"
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/store/object/S3ObjectStore.h"
 
 namespace luxir {
 
@@ -118,6 +120,25 @@ void registerBuiltinStorage(StorageRegistry& registry) {
   });
   registry.addBackend("fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     return std::make_unique<FSDirFactory>(ctx.config.store.data_dir, ctx.config.read_only);
+  });
+  registry.addBackend("s3", [](const StorageContext& ctx) {
+    S3Options options;
+    options.endpoint = ctx.params.getString("endpoint");
+    options.region = ctx.params.getString("region", options.region);
+    options.bucket = ctx.params.getString("bucket");
+    options.pathStyle = ctx.params.getBool("path-style", options.pathStyle);
+    auto positive = [&](std::string_view key, int64_t fallback) {
+      auto value = ctx.params.getInt(key, fallback);
+      if (value <= 0 || value > INT32_MAX) ctx.params.fail(key, "must be a positive 32-bit integer");
+      return value;
+    };
+    options.activeTransfers = (uint32_t)positive("active-transfers", options.activeTransfers);
+    options.maxAttempts = (uint32_t)positive("max-attempts", options.maxAttempts);
+    options.timeout = std::chrono::milliseconds(positive("timeout-ms", options.timeout.count()));
+    options.stallTimeout = std::chrono::seconds(positive("stall-timeout-s", options.stallTimeout.count()));
+    options.connectTimeout = std::chrono::milliseconds(positive("connect-timeout-ms", options.connectTimeout.count()));
+    auto store = std::make_shared<S3ObjectStore>(std::move(options));
+    return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::string(ctx.params.getString("prefix")));
   });
   registry.addBackend("shared_fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (!ctx.config.replication.source.empty()) throw std::invalid_argument("shared_fs cannot run as a follower");

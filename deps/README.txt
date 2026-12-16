@@ -50,6 +50,10 @@ side independently.
 Libraries
 ---------
 
+- libcurl provides HTTP/1.1, OpenSSL TLS, and AWS SigV4 for S3. The manifest
+  selects its openssl feature and keeps the default threaded asynchronous DNS
+  resolver on native, container, and ARM Linux builds. Curl and Boost.Intrusive
+  license notices are taken from the vcpkg installation by package-release.
 - TBB and tbbmalloc come from the pinned vcpkg port. Luxir retains the static
   allocator entry points needed by TBB.
 - jemalloc is the process allocator, installed via the manifest's jemalloc

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "test/CollectionHelper.h"
+#include "test/ObjectQuery.h"
 #include "test/RamObjectStore.h"
 #include "test/SchemaBuilder.h"
 #include "luxir/reader/SourceReader.h"
@@ -41,22 +42,6 @@ Counts counts(std::span<const Request> requests) {
   Counts result = {};
   for (const auto& request : requests) ++result[request.operation];
   return result;
-}
-
-std::vector<std::string> query(LuxirNode& node, bool phrase = false) {
-  auto req = localReq(node.getSearchEngine());
-  auto& top = req->collection("main").topDocs("q");
-  if (phrase) top.phraseQuery("text_w", {"needle", "thread"});
-  else top.matchQuery("text_w", "needle");
-  top.fields({"id"}).limit(-1);
-  req->execute(-2);
-  EXPECT_TRUE(req->ok()) << req->errorMsg();
-  std::vector<std::string> ids;
-  for (const auto& doc : req->getAllDocs()) {
-    if (const auto* id = find(doc, "id")) ids.push_back(std::get<std::string>(*id));
-  }
-  std::ranges::sort(ids);
-  return ids;
 }
 
 std::exception_ptr readOne(ReadSource& source, ReadOp op) {
@@ -100,19 +85,19 @@ TEST_P(ObjectStoreQueryTest, ColdCountsQueryParityAndRefresh) {
   EXPECT_EQ((Counts{4, 0, 1, 0}), counts(std::span(refresh, requests.end())));
   EXPECT_EQ((Counts{12, 0, 3, 1 + (size_t)GetParam()}), counts(requests));
 
-  auto hits = query(reader);
+  auto hits = objectQueryIds(reader);
   EXPECT_EQ((Counts{0, 0, 0, 0}), counts(store->takeRequests()));
   EXPECT_EQ((size_t)GetParam(), hits.size());
-  EXPECT_EQ(query(writer), hits);
-  EXPECT_EQ(query(writer, true), query(reader, true));
+  EXPECT_EQ(objectQueryIds(writer), hits);
+  EXPECT_EQ(objectQueryIds(writer, true), objectQueryIds(reader, true));
 
   ASSERT_TRUE(collection.index(flatdoc("id", "new", "text_w", "needle added"), UpdateMessage::COMMIT).success);
   store->import(writer.collections().storage(), "export");
-  EXPECT_EQ(hits, query(reader));
+  EXPECT_EQ(hits, objectQueryIds(reader));
   reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
-  auto refreshed = query(reader);
+  auto refreshed = objectQueryIds(reader);
   EXPECT_EQ(hits.size() + 1, refreshed.size());
-  EXPECT_EQ(query(writer), refreshed);
+  EXPECT_EQ(objectQueryIds(writer), refreshed);
 }
 
 INSTANTIATE_TEST_SUITE_P(Segments, ObjectStoreQueryTest, ::testing::Values(1, 10));

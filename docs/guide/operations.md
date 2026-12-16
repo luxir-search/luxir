@@ -95,13 +95,13 @@ restore should start a new lineage.
 
 ### Backends, layers and options
 
-`--store.backend` names the storage backend: `ram`, `fs` and `shared_fs` are built in, and a
+`--store.backend` names the storage backend: `ram`, `fs`, `shared_fs` and `s3` are built in, and a
 plugin build may add more (an unknown name fails startup with the list of
 registered ones). `--store.layer NAME` (repeatable, innermost first) wraps the
 backend in layers. The range `cache` layer is built in; plugins can add others.
 `--store.option COMPONENT.KEY=VALUE` (repeatable) passes settings to the named
 backend or layer. Unknown keys and components that are not configured fail
-startup. The built-in backends take no component options.
+startup.
 
 ```bash
 ./luxir --store.backend=shared_fs --store.data-dir=/srv/luxir/shared --node.id=search-a \
@@ -113,6 +113,21 @@ outside the layers. The effective stack is logged at startup as
 `storage: ...`. Storage plugin authors implement `Directory::openSource` and
 positional `ReadSource` operations; the image and scope layer supplies reader
 views and pinning. See [reading files in a storage plugin](../dev/plugins.md#reading-files).
+
+### S3 (experimental, read-only)
+
+Use `--read-only --store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
+over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
+`s3.prefix`, `s3.region`, `s3.endpoint` and `s3.path-style=true` with
+`--store.option`. The default endpoint is regional AWS HTTPS. Use an explicit
+`http://` endpoint for a local HTTP fixture. HTTPS verifies certificates.
+
+Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
+`AWS_SESSION_TOKEN`. The transport options are `s3.active-transfers`,
+`s3.max-attempts`, `s3.timeout-ms`, `s3.stall-timeout-s` and
+`s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
+and retry delays. The default stall timeout is five seconds below one byte per second.
+Full verification and scrub are unavailable for this backend.
 
 ### Opt-in range cache
 

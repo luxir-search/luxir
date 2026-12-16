@@ -8,6 +8,7 @@
     "boost-sort",
     "boost-thread",
     "boost-beast",
+    "boost-intrusive",
     "gtest",
     "benchmark",
     "xxhash",
@@ -21,6 +22,11 @@
     "lz4",
     "zstd",
     "cli11",
+    {
+      "name": "curl",
+      "default-features": false,
+      "features": ["openssl"]
+    },
     "glaze",
     "faiss",
     "tbb",
