@@ -12,16 +12,17 @@
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/SourceFiles.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/util/log.h"
 
 namespace luxir {
 
 SourceReader::SourceReader(Directory& dir, std::string mapName, int32_t maxDoc,
-                           std::span<const FileDescriptor> segmentFiles)
+                           std::span<const FileDescriptor> segmentFiles, bool bound)
     : mapName(std::move(mapName)), maxDoc(maxDoc) {
   auto open = [&](const std::string& name, uint64_t size) -> std::shared_ptr<InputFile> {
     try {
-      auto input = dir.openFile(name, {.size = size});
+      auto input = dir.openFile(name, {.allowDeferredMissing = bound && !segmentFiles.empty(), .size = size});
       if (!input) LOG_WARN("source file {} is missing", name);
       if (input && size && input->size() != size) {
         LOG_WARN("source file {} is {} bytes, its manifest records {}", name, input->size(), size);
@@ -75,6 +76,8 @@ void SourceReader::load() const {
       if (mapInput) {
         try {
           map = SourceMap::read(*mapInput, mapName, maxDoc);
+        } catch (const ReadRetryExhaustedError&) {
+          throw;
         } catch (const std::exception& e) {
           LOG_WARN("source map unreadable: {}", e.what());
         }
@@ -99,7 +102,10 @@ void SourceReader::load() const {
 }
 
 const SourceMap* SourceReader::sourceMap() const {
-  load();
+  try { load(); }
+  catch (const ReadRetryExhaustedError&) {
+    return nullptr; // Keep the map handle and let the next fetch try again.
+  }
   return map ? &*map : nullptr;
 }
 
@@ -255,7 +261,7 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
   cursor.pins = std::move(pins);
 }
 
-SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Record& out) const {
+SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Record& out) const try {
   if (!sourceMap()) return Status::UNREADABLE;
   uint32_t fileIndex = 0, ordinal = 0;
   if (!map->locate(doc, cursor.run, fileIndex, ordinal)) return Status::NONE;
@@ -293,6 +299,11 @@ SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Re
   }
   out = cursor.decoded.record(ordinal - cursor.decoded.firstOrdinal);
   return out.flags & source::kFlagMissing ? Status::NONE : Status::OK;
+} catch (const StorageReadExpiredError&) {
+  failed = true;
+  return Status::UNREADABLE;
+} catch (const ReadRetryExhaustedError&) {
+  return Status::UNREADABLE;
 }
 
 bool SourceReader::renderJson(const source::Record& record, std::string& out) {

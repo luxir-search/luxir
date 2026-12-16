@@ -23,7 +23,7 @@ class SchemaCache {
   std::shared_ptr<Schema> remember(const Key& key, std::shared_ptr<Schema> schema);
   static Key key(std::string_view incarnation, const SchemaBinding& binding);
 public:
-  std::shared_ptr<Schema> load(Directory& dir, const api::IndexInfo& info);
+  std::shared_ptr<Schema> load(Directory& dir, const api::IndexInfo& info, bool bound = false);
   std::shared_ptr<Schema> publish(Directory& dir, std::string_view incarnation, std::shared_ptr<Schema> schema);
   // Estimated owned payload, separate from RAM backing-file charges. The last
   // schema reference releases its tenant and node charge, even after teardown.

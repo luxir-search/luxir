@@ -1,0 +1,262 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+#include "test/CollectionHelper.h"
+#include "test/RamObjectStore.h"
+#include "test/SchemaBuilder.h"
+#include "luxir/reader/SourceReader.h"
+#include "luxir/server/Scrubber.h"
+#include "luxir/store/SourceFiles.h"
+#include "luxir/store/StorageRegistry.h"
+#include "luxir/store/object/ObjectDirectory.h"
+
+using namespace luxir;
+using namespace luxir::test;
+
+namespace {
+using Op = RamObjectStore::Operation;
+using Request = RamObjectStore::Request;
+using Counts = std::array<size_t, Op::NUM_OPERATIONS>;
+
+constexpr auto root = StorageRoot::AUTHORITATIVE;
+std::weak_ptr<RamObjectStore> testStore;
+
+const bool registered = [] {
+  StorageRegistry::global().addBackend("ram_object", [](const StorageContext&) {
+    return std::make_unique<ObjectDirFactory>(testStore.lock(), "ram_object", newUuid(), "export");
+  });
+  return true;
+}();
+
+LuxirConfig objectConfig(const std::shared_ptr<RamObjectStore>& store) {
+  testStore = store;
+  LuxirConfig config;
+  config.read_only = true;
+  config.store.backend = "ram_object";
+  config.store.layers = {"cache"};
+  config.store.options["cache"]["bytes"] = "32MiB";
+  return config;
+}
+
+Counts counts(std::span<const Request> requests) {
+  Counts result = {};
+  for (const auto& request : requests) ++result[request.operation];
+  return result;
+}
+
+std::vector<std::string> query(LuxirNode& node, bool phrase = false) {
+  auto req = localReq(node.getSearchEngine());
+  auto& top = req->collection("main").topDocs("q");
+  if (phrase) top.phraseQuery("text_w", {"needle", "thread"});
+  else top.matchQuery("text_w", "needle");
+  top.fields({"id"}).limit(-1);
+  req->execute(-2);
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  std::vector<std::string> ids;
+  for (const auto& doc : req->getAllDocs()) {
+    if (const auto* id = find(doc, "id")) ids.push_back(std::get<std::string>(*id));
+  }
+  std::ranges::sort(ids);
+  return ids;
+}
+
+std::exception_ptr readOne(ReadSource& source, ReadOp op) {
+  std::promise<std::exception_ptr> completion;
+  auto result = completion.get_future();
+  source.read(std::span(&op, 1), [&](size_t i, std::exception_ptr error) {
+    EXPECT_EQ(0u, i);
+    completion.set_value(std::move(error));
+  });
+  return result.get();
+}
+
+} // namespace
+
+class ObjectStoreQueryTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(ObjectStoreQueryTest, ColdCountsQueryParityAndRefresh) {
+  LuxirConfig config;
+  config.index.merge_factor = 100;
+  LuxirNode writer(config, LuxirNode::Mode::PULL);
+  CollectionHelper collection(writer);
+  for (int i = 0; i < GetParam(); ++i) {
+    ASSERT_TRUE(collection.index(flatdoc("id", std::to_string(i), "text_w", "needle thread"),
+                                 UpdateMessage::COMMIT).success);
+  }
+  ASSERT_EQ((size_t)GetParam(), collection.durableSegmentCount());
+
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
+  auto requests = store->takeRequests();
+  auto scan = [](const Request& r) { return r.operation == Op::LIST && r.key == "export/t/"; };
+  auto firstScan = std::ranges::find_if(requests, scan);
+  ASSERT_NE(requests.end(), firstScan);
+  ASSERT_GT(requests.end() - firstScan, 2);
+  auto open = firstScan + 2; // Discovery's CATALOG is immediately after its LIST.
+  auto refresh = std::find_if(open, requests.end(), scan);
+  ASSERT_NE(requests.end(), refresh);
+  EXPECT_EQ((Counts{2, 0, 1, 0}), counts(std::span(requests.begin(), open)));
+  EXPECT_EQ((Counts{6, 0, 1, 1 + (size_t)GetParam()}), counts(std::span(open, refresh)));
+  EXPECT_EQ((Counts{4, 0, 1, 0}), counts(std::span(refresh, requests.end())));
+  EXPECT_EQ((Counts{12, 0, 3, 1 + (size_t)GetParam()}), counts(requests));
+
+  auto hits = query(reader);
+  EXPECT_EQ((Counts{0, 0, 0, 0}), counts(store->takeRequests()));
+  EXPECT_EQ((size_t)GetParam(), hits.size());
+  EXPECT_EQ(query(writer), hits);
+  EXPECT_EQ(query(writer, true), query(reader, true));
+
+  ASSERT_TRUE(collection.index(flatdoc("id", "new", "text_w", "needle added"), UpdateMessage::COMMIT).success);
+  store->import(writer.collections().storage(), "export");
+  EXPECT_EQ(hits, query(reader));
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  auto refreshed = query(reader);
+  EXPECT_EQ(hits.size() + 1, refreshed.size());
+  EXPECT_EQ(query(writer), refreshed);
+}
+
+INSTANTIATE_TEST_SUITE_P(Segments, ObjectStoreQueryTest, ::testing::Values(1, 10));
+
+TEST(ObjectStoreTest, BoundSourceDataCanDisappearBeforeItIsRead) {
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  CollectionHelper collection(writer);
+  SchemaBuilder schema;
+  schema.storedResource(Postings::SOURCE_RESOURCE);
+  schema.set(collection.collection());
+  ASSERT_TRUE(collection.index(flatdoc("id", "one"), UpdateMessage::COMMIT).success);
+  auto snapshot = collection.collection().getShard()->getSnapshots().snapshot();
+  auto descriptor = std::ranges::find_if(snapshot->files, [](const auto& f) { return isSourceDataFile(f.name); });
+  ASSERT_NE(snapshot->files.end(), descriptor);
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
+  auto shard = reader.getCollection("main")->getShard();
+  ASSERT_NE(nullptr, shard);
+  auto dir = shard->getDirectory();
+  auto source = dir->openSource(descriptor->name, {.allowDeferredMissing = true, .size = descriptor->size});
+  ASSERT_NE(nullptr, source);
+  auto key = "export/t/" + CollectionId::of("main").tenant + "/i/" + snapshot->id.incarnation + '/' + descriptor->name;
+  EXPECT_EQ(0u, counts(store->takeRequests())[Op::PROBE]);
+  store->erase(key);
+
+  char dest = '!';
+  auto expired = readOne(*source, {0, 1, &dest});
+  ASSERT_TRUE(expired);
+  EXPECT_THROW(std::rethrow_exception(expired), ReadExpiredError);
+  EXPECT_EQ('!', dest);
+  EXPECT_EQ((std::vector<Request>{{Op::RANGE, key, 0, 1}}), store->takeRequests());
+  EXPECT_FALSE(dir->openFile(descriptor->name, {.size = descriptor->size}));
+  EXPECT_EQ((std::vector<Request>{{Op::PROBE, key}}), store->takeRequests());
+
+  auto index = shard->getReaderManager().getReader();
+  ASSERT_EQ(1u, index->segments().size());
+  auto stored = index->segments()[0].source();
+  ASSERT_NE(nullptr, stored);
+  SourceReader::Cursor cursor;
+  source::Record record;
+  EXPECT_EQ(SourceReader::Status::UNREADABLE, stored->fetch(0, cursor, record));
+  EXPECT_FALSE(stored->healthy());
+}
+
+TEST(ObjectStoreTest, BoundedWholeGetAndPagedListing) {
+  RAMDirFactory writer;
+  auto dir = writer.directory(root, "test");
+  for (auto name : {"z", "a", "b"}) {
+    dir->publishFile(name, std::as_bytes(std::span("data", 4)), Directory::PublishMode::CREATE_ONLY);
+  }
+  auto store = std::make_shared<RamObjectStore>(std::chrono::milliseconds(0), 2);
+  store->import(writer);
+  ObjectDirFactory factory(store, "ram_object", "test", "", 3);
+  auto view = factory.directory(root, "test");
+  std::vector<Directory::FileInfo> files;
+  view->listFiles(files);
+  ASSERT_EQ(3u, files.size());
+  EXPECT_EQ("a", files[0].name);
+  EXPECT_EQ("b", files[1].name);
+  EXPECT_EQ("z", files[2].name);
+  EXPECT_EQ((Counts{0, 0, 2, 0}), counts(store->takeRequests()));
+  EXPECT_THROW(view->readPublished("a"), ObjectStoreError);
+  auto object = store->getWhole("test/a", 4);
+  ASSERT_TRUE(object);
+  EXPECT_EQ("data", object->bytes);
+  auto probed = store->probe("test/a");
+  ASSERT_TRUE(probed);
+  EXPECT_EQ(probed->version, object->version);
+  EXPECT_EQ(probed->size, object->bytes.size());
+  auto held = view->openSource("a");
+  ASSERT_NE(nullptr, held);
+  dir->publishFile("a", std::as_bytes(std::span("next", 4)), Directory::PublishMode::REPLACE);
+  store->import(writer);
+  char dest = '!';
+  auto expired = readOne(*held, {0, 1, &dest});
+  ASSERT_TRUE(expired);
+  EXPECT_THROW(std::rethrow_exception(expired), ReadExpiredError);
+  EXPECT_EQ('!', dest);
+  EXPECT_THROW(view->deletePrefix("never"), ReadOnlyError);
+  EXPECT_TRUE(factory.children(StorageRoot::NODE_PRIVATE, "").empty());
+  EXPECT_TRUE(factory.diskPath().empty());
+  EXPECT_FALSE(factory.exclusive());
+  EXPECT_TRUE(factory.sharedReads());
+}
+
+TEST(ObjectStoreTest, SizeMismatchIsTerminalAndShutdownCompletesEachOp) {
+  RAMDirFactory writer;
+  writer.directory(root, "")->publishFile("a", std::as_bytes(std::span("abc", 3)), Directory::PublishMode::CREATE_ONLY);
+  auto store = std::make_shared<RamObjectStore>(std::chrono::milliseconds(1));
+  store->import(writer);
+  ObjectDirFactory factory(store, "ram_object", "test");
+  auto dir = factory.directory(root, "");
+  auto mismatched = dir->openSource("a", {.allowDeferredMissing = true, .size = 2});
+  char dest = '!';
+  auto failure = readOne(*mismatched, {0, 1, &dest});
+  ASSERT_TRUE(failure);
+  try { std::rethrow_exception(failure); }
+  catch (const ObjectStoreError& error) { EXPECT_EQ(ObjectStoreError::Kind::DAMAGED, error.kind()); }
+  EXPECT_EQ('!', dest);
+  EXPECT_EQ((std::vector<Request>{{Op::RANGE, "a", 0, 1}}), store->takeRequests());
+
+  auto source = dir->openSource("a", {.allowDeferredMissing = true, .size = 3});
+  std::array<char, 3> buffer = {};
+  const ReadOp ops[] = {{0, 1, &buffer[0]}, {1, 1, &buffer[1]}, {2, 1, &buffer[2]}};
+  std::array<std::promise<std::exception_ptr>, 3> completed;
+  std::promise<std::exception_ptr> inFlight;
+  ReadOp beforeShutdown = {0, 1, &dest};
+  source->read(std::span(&beforeShutdown, 1), [&](size_t, std::exception_ptr error) {
+    inFlight.set_value(std::move(error));
+  });
+  store->shutdown();
+  if (auto error = inFlight.get_future().get()) {
+    try { std::rethrow_exception(error); }
+    catch (const ObjectStoreError& e) { EXPECT_EQ(ObjectStoreError::Kind::CANCELLED, e.kind()); }
+  } else EXPECT_EQ('a', dest);
+  source->read(ops, [&](size_t i, std::exception_ptr error) { completed.at(i).set_value(std::move(error)); });
+  for (auto& completion : completed) {
+    auto error = completion.get_future().get();
+    ASSERT_TRUE(error);
+    try { std::rethrow_exception(error); }
+    catch (const ObjectStoreError& e) { EXPECT_EQ(ObjectStoreError::Kind::CANCELLED, e.kind()); }
+  }
+  EXPECT_EQ((std::array<char, 3>{}), buffer);
+}
+
+TEST(ObjectStoreTest, RequiresReadOnlyAndCacheAndRefusesVerification) {
+  auto store = std::make_shared<RamObjectStore>();
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  store->import(writer.collections().storage(), "export");
+  auto config = objectConfig(store);
+  config.read_only = false;
+  EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+  config.read_only = true;
+  config.store.layers.clear();
+  config.store.options.clear();
+  EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+  config = objectConfig(store);
+  config.store.verify_on_open = "full";
+  EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+  config.store.verify_on_open = "none";
+  config.store.scrub_interval_s = 1;
+  EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+  config.store.scrub_interval_s = 0;
+  LuxirNode reader(config, LuxirNode::Mode::PULL);
+  EXPECT_THROW(reader.getScrubber().scrub(), ReadOnlyError);
+}

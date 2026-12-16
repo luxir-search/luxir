@@ -554,7 +554,7 @@ TEST(SegmentResourceTest, LiveDocsKeepIdentityAndOnlyDenseBytesStayPinned) {
     auto size = write(0);
     auto name = Postings::getLiveDocsFileName(Postings::segmentKey(1, 1), 1, 1);
     SourceDirectory dir(ram);
-    auto lazy = SegmentLive::open(dir, 1, 1, 1, 1, MAX_DOC, dense ? MAX_DOC / 2 : MAX_DOC - 1, size, false, false);
+    auto lazy = SegmentLive::open(dir, 1, 1, 1, 1, MAX_DOC, dense ? MAX_DOC / 2 : MAX_DOC - 1, size, false, {});
     ASSERT_TRUE(lazy);
     EXPECT_FALSE(lazy->decoded());
     EXPECT_EQ(0u, dir.entries.at(name).counted->snapshot().calls);

@@ -72,9 +72,9 @@ private:
 
   SegmentCore(uint64_t segId, uint64_t creatorEpoch);
   bool openBaseFile(Directory& dir, std::string_view segment, uint32_t number, uint64_t expected,
-                    bool missingFileOK, bool expectSynced);
-  static void openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, bool expectSynced);
-  bool beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, bool expectSynced, OpenRound& round);
+                    bool missingFileOK, OpenOptions options);
+  static void openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, OpenOptions options);
+  bool beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, OpenOptions options, OpenRound& round);
   void finishOpen(const PendingOpen& pending, OpenRound& round);
   bool initializeFromFiles(Directory& dir, bool missingFileOK, bool expectSynced);
   void initializeSpaces();
@@ -103,7 +103,7 @@ public:
   // is set) the entries stay null.
   static void open(Directory& dir, std::span<const api::SegmentInfo> segments,
                    std::span<std::shared_ptr<SegmentCore>> cores, bool missingFileOK = false,
-                   bool expectSynced = false);
+                   OpenOptions options = {});
   explicit SegmentCore(Directory& dir, uint64_t segId, uint64_t creatorEpoch);
   ~SegmentCore();
   SegmentCore(const SegmentCore&) = delete;

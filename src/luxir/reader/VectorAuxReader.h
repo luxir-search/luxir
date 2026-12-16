@@ -525,7 +525,7 @@ public:
   /// IndexInfo and retry).
   static std::shared_ptr<VectorAuxReader> open(Directory& dir,
                                                const luxir::api::AuxIndexInfo& info,
-                                               bool missingFileOK) {
+                                               bool missingFileOK, OpenOptions options = {.expectSynced = true}) {
     // V1 layout: exactly one file per vector aux entry.
     if (info.files.size() != 1) {
       throw std::runtime_error(std::format(
@@ -536,7 +536,8 @@ public:
 
     // expectSynced=true: aux files were fsynced before the IndexInfo that
     // references them was published, same contract as segment files.
-    auto file = dir.openFile(fname, {.expectSynced = true, .size = info.files[0].size});
+    options.size = info.files[0].size;
+    auto file = dir.openFile(fname, options);
     if (file == nullptr) {
       if (missingFileOK) {
         LOG_TRACE("VectorAuxReader::open: file {} missing for aux '{}', will retry",

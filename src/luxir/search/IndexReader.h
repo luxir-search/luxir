@@ -168,7 +168,7 @@ public:
   // the file is missing and missingFileOK is set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentLive> open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                           bool missingFileOK, bool expectSynced);
+                                           bool missingFileOK, OpenOptions options);
 
   int32_t numLive() const noexcept { return liveCount; }
   int32_t size() const noexcept { return maxDoc; }
@@ -203,7 +203,7 @@ public:
   // Opens the entry's files. Null when one is missing and missingFileOK is
   // set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentOverlay> open(Directory& dir, const luxir::api::AuxIndexInfo& entry,
-                                              std::string segment, bool missingFileOK);
+                                              std::string segment, bool missingFileOK, OpenOptions options = {.expectSynced = true});
 
   std::string_view name() const noexcept { return info.name; }
   std::string_view kind() const noexcept { return info.kind; }

@@ -13,7 +13,7 @@ namespace luxir {
 std::shared_ptr<const CommitSnapshot> CommitSnapshotRegistry::resolve(CommitSnapshot::Bytes bytes, Directory& source) {
   std::pmr::monotonic_buffer_resource arena;
   auto info = Manifest::decode(bytes, arena);
-  auto schema = schemas->load(source, info);
+  auto schema = schemas->load(source, info, true);
   return CommitSnapshot::fromBytes(std::move(bytes), std::move(schema));
 }
 
@@ -265,6 +265,7 @@ std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, 
     std::shared_ptr<Pin::OpenFiles> lease;
   };
   auto owner = std::make_shared<PinnedFile>();
+  uint64_t size = 0;
   // Validate against revocation before opening; eviction may then revoke the
   // pin, but cannot unlink until this in-flight open owns its file.
   std::lock_guard retirementLock(retirementMutex);
@@ -275,13 +276,15 @@ std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, 
     expireLocked(retired);
     auto it = pins.find(id);
     if (closed || it == pins.end()) throw SnapshotExpiredError();
-    if (!it->second.files.contains(name)) {
+    auto descriptor = it->second.files.find(name);
+    if (descriptor == it->second.files.end()) {
       throw ApiError(ErrorKind::NOT_FOUND, "file_not_in_snapshot", "file is not in the pinned snapshot");
     }
+    size = descriptor->second->size;
     if (cancellation) *cancellation = it->second.cancellation.get_token();
     owner->lease = it->second.openFiles;
   }
-  auto file = dir.openFile(name, {.expectSynced = true});
+  auto file = dir.openFile(name, {.expectSynced = true, .allowDeferredMissing = true, .size = size});
   if (!file) throw std::runtime_error("pinned snapshot file is missing");
   owner->file = file;
   return std::shared_ptr<InputFile>(std::move(owner), file.get());
@@ -308,7 +311,7 @@ std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const FileDescriptor
   // the check and the open; once open, its bytes outlive an unlink.
   std::lock_guard retirementLock(retirementMutex);
   requireHeld(descriptor);
-  auto file = dir.openFile(descriptor.name, {.expectSynced = true, .size = descriptor.size});
+  auto file = dir.openFile(descriptor.name, {.expectSynced = true, .allowDeferredMissing = true, .size = descriptor.size});
   if (!file) throw std::runtime_error("held snapshot file is missing");
   return file;
 }

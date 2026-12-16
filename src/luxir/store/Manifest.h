@@ -125,7 +125,7 @@ public:
   }
 
   static Bytes read(Directory& dir, uint64_t gen, uint64_t epoch) {
-    auto contents = dir.readAll(name(gen, epoch));
+    auto contents = dir.readControl(name(gen, epoch));
     if (!contents || contents->size() < 16) return {};
     InputStream input(contents->data(), contents->data() + contents->size());
     size_t length = input.size() - 16;

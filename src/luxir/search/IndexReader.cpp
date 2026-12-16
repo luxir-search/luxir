@@ -47,12 +47,12 @@ std::string segmentAuxKey(uint64_t segId, std::string_view name) {
 
 std::shared_ptr<AuxReader> openKnownAux(Directory& dir,
                                         const luxir::api::AuxIndexInfo& info,
-                                        bool missingFileOK) {
+                                        bool missingFileOK, OpenOptions options) {
   if (info.kind == VectorAuxReader::KIND) {
-    return VectorAuxReader::open(dir, info, missingFileOK);
+    return VectorAuxReader::open(dir, info, missingFileOK, options);
   }
   if (info.kind == TestOverlayAuxReader::KIND) {
-    return TestOverlayAuxReader::open(dir, info, missingFileOK);
+    return TestOverlayAuxReader::open(dir, info, missingFileOK, options);
   }
   IREADER_DEBUG("Skipping unknown aux kind '{}' for '{}'", info.kind, info.name);
   return nullptr;
@@ -82,13 +82,14 @@ bool SegmentOverlay::knownKind(std::string_view kind) {
 }
 
 std::shared_ptr<SegmentOverlay> SegmentOverlay::open(Directory& dir, const luxir::api::AuxIndexInfo& entry,
-                                                     std::string segment, bool missingFileOK) {
+                                                     std::string segment, bool missingFileOK, OpenOptions options) {
   assert(knownKind(entry.kind));
   std::vector<std::shared_ptr<InputFile>> files;
   files.reserve(entry.files.size());
   for (const auto& descriptor : entry.files) {
     // Overlay files were synced before the manifest naming them was published.
-    auto file = dir.openFile(descriptor.name, {.expectSynced = true, .size = descriptor.size});
+    options.size = descriptor.size;
+    auto file = dir.openFile(descriptor.name, options);
     if (!file) {
       if (missingFileOK) {
         IREADER_DEBUG("Overlay file {} missing for '{}', will retry", descriptor.name, entry.name);
@@ -186,12 +187,13 @@ struct LiveFile {
 // Opens the live docs file of generation `liveGen`, whose manifest records
 // `size` bytes; a file of another size is corrupt.
 LiveFile openLiveFile(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen, uint64_t liveEpoch,
-                      uint64_t size, bool missingFileOK, bool expectSynced) {
+                      uint64_t size, bool missingFileOK, OpenOptions options) {
   LiveFile live;
   live.segment = Postings::segmentKey(segId, creatorEpoch);
   live.name = Postings::getLiveDocsFileName(live.segment, liveGen, liveEpoch);
   // With the manifest's size, size() needs no request; see Directory::openFile.
-  live.file = dir.openFile(live.name, {.expectSynced = expectSynced, .size = size});
+  options.size = size;
+  live.file = dir.openFile(live.name, options);
   if (!live.file) {
     if (missingFileOK) {
       IREADER_DEBUG("Delete file {} not found for segment s{} (liveGen={})", live.name, live.segment, liveGen);
@@ -261,9 +263,9 @@ void SegmentLive::advise(ReadRound& round) const {
 
 std::shared_ptr<SegmentLive> SegmentLive::open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                                uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                               bool missingFileOK, bool expectSynced) {
+                                               bool missingFileOK, OpenOptions options) {
   assert(liveGen > 0 && maxDoc > 0 && numLive >= 0 && size > 0);
-  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, expectSynced);
+  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, options);
   if (!live.file) return nullptr;
   return std::make_shared<SegmentLive>(std::move(live.file), std::move(live.name), std::move(live.segment),
                                        size, maxDoc, numLive);
@@ -273,7 +275,7 @@ std::shared_ptr<LiveDocs> LiveDocs::create(Directory& dir, uint64_t segId, uint6
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
                                            bool missingFileOK, bool expectSynced, const std::function<void(size_t)>& reserve) {
   assert(liveGen > 0 && maxDoc > 0 && numLive >= 0 && size > 0);
-  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, expectSynced);
+  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, {.expectSynced = expectSynced});
   return live.file ? decode(std::move(live.file), size, live.name, live.segment, maxDoc, numLive, reserve) : nullptr;
 }
 
@@ -420,6 +422,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
                                                 std::shared_ptr<Schema> preferredSchema,
                                                 std::shared_ptr<const std::vector<std::byte>> manifest,
                                                 std::span<const std::weak_ptr<SegmentCore>> published) {
+  const OpenOptions fileOptions = {.expectSynced = true, .allowDeferredMissing = (bool)manifest};
   assert(published.empty() || manifest);  // aligned with that manifest's segments
   auto core = std::make_shared<PhysicalCore>();
   const auto* previous = previousReader ? previousReader->snapshot->core.get() : nullptr;
@@ -489,7 +492,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         schema = previousReader->schema();
       } else {
         SchemaCache schemas; // standalone readers have no node owner
-        schema = schemas.load(dir, indexInfo);
+        schema = schemas.load(dir, indexInfo, fileOptions.allowDeferredMissing);
       }
       indexGen = indexInfo.index_gen;
       core->segmentFiles.clear();
@@ -557,7 +560,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           segmentCore = prevSeg->core;
         }
       }
-      SegmentCore::open(dir, indexInfo.segments, segmentCores, missingFileOK, true);
+      SegmentCore::open(dir, indexInfo.segments, segmentCores, missingFileOK, fileOptions);
 
       segs.reserve(indexInfo.segments.size());
       for (int i = 0; i < (int)indexInfo.segments.size(); i++) {
@@ -583,7 +586,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           liveDocs = prevSeg->live;
         } else if (files.liveDocs) {
           liveDocs = SegmentLive::open(dir, segId, segment.creator_epoch, liveGen, segment.live_epoch, nDocs,
-                                       segment.live_docs, files.liveDocs->size, missingFileOK, true);
+                                       segment.live_docs, files.liveDocs->size, missingFileOK, fileOptions);
           if (!liveDocs) {
             // Failed to create LiveDocs (delete file not found) - trigger retry
             retry = true;
@@ -613,7 +616,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           }
 
           auto overlay = SegmentOverlay::open(dir, info, Postings::segmentKey(segId, segment.creator_epoch),
-                                              missingFileOK);
+                                              missingFileOK, fileOptions);
           if (!overlay) {
             IREADER_DEBUG("Segment overlay file missing for '{}' seg=s{} - triggering retry",
                           info.name, Postings::segmentKey(segId, segment.creator_epoch));
@@ -633,7 +636,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           if (prevSeg && prevSeg->source && prevSeg->source->healthy() && prevSeg->source->name() == mapName) {
             source = prevSeg->source;
           } else {
-            source = std::make_shared<SourceReader>(dir, std::move(mapName), nDocs, files.files);
+            source = std::make_shared<SourceReader>(dir, std::move(mapName), nDocs, files.files, fileOptions.allowDeferredMissing);
           }
         }
 
@@ -679,7 +682,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
 
           // Dispatch by kind.  Unknown kinds are silently skipped so older
           // binaries can read indexes that contain newer aux kinds.
-          std::shared_ptr<AuxReader> aux = openKnownAux(dir, info, missingFileOK);
+          std::shared_ptr<AuxReader> aux = openKnownAux(dir, info, missingFileOK, fileOptions);
           if (!aux && info.kind != VectorAuxReader::KIND
                    && info.kind != TestOverlayAuxReader::KIND) {
             continue;

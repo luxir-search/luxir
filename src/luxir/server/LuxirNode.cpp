@@ -171,10 +171,12 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
     // A follower directory becomes a writer only through offline promotion,
     // which completes for every collection before any writer opens one.
     // Only durable node metadata can outlive a follower process.
-    auto nodeDir = collections_->storage().directory(StorageRoot::NODE_PRIVATE, "");
-    if (!this->config.read_only && nodeDir->openFile("replication.json")) {
-      throw std::runtime_error("Follower data directory (" + collections_->storage().describe()
-                               + "): run 'luxir promote' on it to make it a writer");
+    if (!this->config.read_only) {
+      auto nodeDir = collections_->storage().directory(StorageRoot::NODE_PRIVATE, "");
+      if (nodeDir->openFile("replication.json")) {
+        throw std::runtime_error("Follower data directory (" + collections_->storage().describe()
+                                 + "): run 'luxir promote' on it to make it a writer");
+      }
     }
     collections_->open(this->config.read_only ? Collections::Role::READ_ONLY : Collections::Role::WRITER);
   }

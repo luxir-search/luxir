@@ -290,10 +290,11 @@ SegmentCore::Source SegmentCore::source(uint64_t id, uint64_t epoch, CatalogRang
 }
 
 bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_t number, uint64_t expected,
-                               bool missingFileOK, bool expectSynced) {
+                               bool missingFileOK, OpenOptions options) {
   auto name = Postings::getIndexFileName(segment, number);
   // With the manifest's size, size() needs no request; see Directory::openFile.
-  auto file = dir.openFile(name, {.expectSynced = expectSynced, .size = expected});
+  options.size = expected;
+  auto file = dir.openFile(name, options);
   if (!file) {
     if (missingFileOK) return false;
     throw std::filesystem::filesystem_error(
@@ -314,7 +315,7 @@ bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_
 }
 
 // Name every file's header and file 0's catalog before submitting the shared frontier.
-bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, bool expectSynced,
+bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, OpenOptions options,
                             OpenRound& round) {
   constexpr uint32_t primary = Postings::PRIMARY_FILE;
   const auto& source = pending.source;
@@ -322,7 +323,7 @@ bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFi
   files.resize(source.files.size());
   for (uint32_t number = 0; number < files.size(); ++number) {
     if (!source.files[number]) continue;
-    if (!openBaseFile(dir, pending.name, number, source.files[number], missingFileOK, expectSynced)) {
+    if (!openBaseFile(dir, pending.name, number, source.files[number], missingFileOK, options)) {
       return false;
     }
   }
@@ -365,7 +366,7 @@ void SegmentCore::finishOpen(const PendingOpen& pending, OpenRound& round) {
 // first that cannot open (a throw, or a missing file the caller retries on),
 // and after the wait the lowest segment that failed decides, whichever batch
 // completed first.
-void SegmentCore::openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, bool expectSynced) {
+void SegmentCore::openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, OpenOptions options) {
   size_t stop = opens.size();
   std::exception_ptr thrown;
   {
@@ -374,7 +375,7 @@ void SegmentCore::openPending(Directory& dir, std::span<PendingOpen> opens, bool
       auto& pending = opens[i];
       pending.firstSlot = round.slots;
       bool opened = false;
-      try { opened = pending.core->beginOpen(dir, pending, missingFileOK, expectSynced, round); }
+      try { opened = pending.core->beginOpen(dir, pending, missingFileOK, options, round); }
       catch (const RequestInterrupted&) { throw; }
       catch (...) { thrown = std::current_exception(); }
       pending.endSlot = round.slots;
@@ -400,7 +401,7 @@ bool SegmentCore::initializeFromFiles(Directory& dir, bool missingFileOK, bool e
   constexpr uint32_t primary = Postings::PRIMARY_FILE;
   auto segment = segmentName();
   SegmentReadContext primaryContext{this, PackedTerm(nullptr), primary};
-  if (!openBaseFile(dir, segment, primary, 0, missingFileOK, expectSynced)) return false;
+  if (!openBaseFile(dir, segment, primary, 0, missingFileOK, {.expectSynced = expectSynced})) return false;
   OperationReadScope discovery;
   auto file0 = discovery.scope.pin(ReadPart::wholeFile(*files[primary].file, PartKind::CONTROL).whole());
   validateSegmentFileHeader(file0, segment, primary);
@@ -413,7 +414,7 @@ bool SegmentCore::initializeFromFiles(Directory& dir, bool missingFileOK, bool e
   sizes[primary] = files[primary].size;
   OpenRound round;
   for (auto number : numbers.subspan(1)) {
-    if (!openBaseFile(dir, segment, number, 0, missingFileOK, expectSynced)) return false;
+    if (!openBaseFile(dir, segment, number, 0, missingFileOK, {.expectSynced = expectSynced})) return false;
     sizes[number] = files[number].size;
     round.require(*this, headerOf(number), PartKind::HEADER);
   }
@@ -525,12 +526,12 @@ std::shared_ptr<SegmentCore> SegmentCore::create(Directory& dir, const api::Segm
 std::shared_ptr<SegmentCore> SegmentCore::create(Directory& dir, uint64_t segId, uint64_t creatorEpoch,
                                                  const Source& source, bool missingFileOK, bool expectSynced) {
   PendingOpen pending(segId, creatorEpoch, source);
-  openPending(dir, std::span(&pending, 1), missingFileOK, expectSynced);
+  openPending(dir, std::span(&pending, 1), missingFileOK, {.expectSynced = expectSynced});
   return std::move(pending.core);
 }
 
 void SegmentCore::open(Directory& dir, std::span<const api::SegmentInfo> segments,
-                       std::span<std::shared_ptr<SegmentCore>> cores, bool missingFileOK, bool expectSynced) {
+                       std::span<std::shared_ptr<SegmentCore>> cores, bool missingFileOK, OpenOptions options) {
   assert(segments.size() == cores.size());
   auto missing = (size_t)std::ranges::count(cores, nullptr);
   if (!missing) return;  // A reopen that carries every core over allocates nothing.
@@ -543,7 +544,7 @@ void SegmentCore::open(Directory& dir, std::span<const api::SegmentInfo> segment
                        makeSource(segment.seg_id, segment.creator_epoch, catalogRangeFromManifest(segment.catalog),
                                   segment.max_doc, segment.files), i);
   }
-  openPending(dir, opens, missingFileOK, expectSynced);
+  openPending(dir, opens, missingFileOK, options);
   for (auto& pending : opens) cores[pending.slot] = std::move(pending.core);
 }
 

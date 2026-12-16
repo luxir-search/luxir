@@ -13,6 +13,8 @@
 #include "luxir/store/FileVerifier.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/StorageRegistry.h"
+#include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 
@@ -141,6 +143,14 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
     factory = storage.makeLayer(layer, std::move(factory), {config, readers.back(), [this] { return reclaimStorage(); }});
   }
   for (const auto& reader : readers) reader.rejectUnknown();
+  if (factory->find<ObjectDirFactory>()) {
+    if (!config.read_only || !factory->find<CacheDirFactory>()) {
+      throw std::invalid_argument("object storage requires read-only mode and the cache storage layer");
+    }
+    if (verifyOnOpen || config.store.scrub_interval_s) {
+      throw std::invalid_argument("full verification and scrub are unavailable on object storage");
+    }
+  }
   if (config.store.checked_dir.sync != "off") {
     auto mode = config.store.checked_dir.sync == "throw" ? CheckedDirMode::THROW : CheckedDirMode::WARN;
     factory = std::make_unique<CheckedDirFactory>(std::move(factory), mode);

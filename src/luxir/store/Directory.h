@@ -66,7 +66,9 @@ struct OpenOptions {
   // referenced from a committed index). CheckedDirectory uses this to detect
   // missing fsyncs.
   bool expectSynced = false;
-  // Nonzero: the file's size as a manifest records it.
+  // A caller bound to a verified manifest accepts remote absence at first read.
+  bool allowDeferredMissing = false;
+  // The manifest's recorded size. Zero means unknown unless deferred absence is allowed.
   uint64_t size = 0;
 };
 
@@ -109,6 +111,7 @@ public:
   static constexpr Capabilities MEMORY_MAPPED = 1u << 3;   // openFile returns stable mapped bytes
   static constexpr Capabilities REMOTE = 1u << 4;          // bytes may be fetched over a network
   static constexpr Capabilities CACHED = 1u << 5;          // openFile returns images requiring scoped pins
+  static constexpr Capabilities WHOLE_GET = 1u << 6;       // readPublished is a bounded whole-object get
 
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }
@@ -122,7 +125,7 @@ public:
   // snapshot and entries vanishing mid-scan are skipped, never thrown.
   virtual void listFiles(std::vector<FileInfo> &target) = 0;
 
-  // Open a file for reading; null when it does not exist, sized or not. After
+  // Open a file for reading; null for absence unless allowDeferredMissing is set. After
   // an open with a nonzero options.size, InputFile::size() makes no request:
   // a backend answers it from that size or from a cached listing. A backend
   // that trusts the given size leaves a mismatch to surface at read time.
@@ -130,12 +133,15 @@ public:
   // Holds the opened version after the name changes or is unlinked. Remote
   // storage can expire nonresident bytes after retention; a handle is no lease.
   virtual std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) = 0;
-  // Positional source of the held immutable version; missing at open returns null.
+  // Positional source of the held immutable version, with the same absence contract.
   // A nonzero options.size must agree with the opened source's size.
   // A later read may expire on remote storage even while the handle remains open.
   virtual std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) = 0;
   // Copies through this view's openFile path; absence differs from an empty file.
   std::optional<std::string> readAll(std::string_view name, OpenOptions options = {});
+
+  // Reads layout or snapshot metadata through the publication path on whole-get stores.
+  std::optional<std::string> readControl(std::string_view name);
 
   // The caller asserts that `files` were fsynced: a root about to be published
   // references them (Manifest::commit). CheckedDirectory verifies it.

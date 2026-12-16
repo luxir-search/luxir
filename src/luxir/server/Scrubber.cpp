@@ -7,6 +7,7 @@
 #include "LuxirNode.h"
 #include "ReplicationFollower.h"
 #include "luxir/store/FileVerifier.h"
+#include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/util/thread.h"
 #include <algorithm>
 #include <sys/resource.h>
@@ -57,6 +58,9 @@ void Scrubber::run(std::stop_token stop) {
 }
 
 size_t Scrubber::scrub(std::stop_token stop) {
+  if (node.collections().storage().find<ObjectDirFactory>()) {
+    throw ReadOnlyError("scrub is unavailable on object storage");
+  }
   // Announce first: a background pass yields at its next chunk. The lock
   // orders the announcement before the pass's predicate check, so a notify
   // cannot slip between that check and its wait.
