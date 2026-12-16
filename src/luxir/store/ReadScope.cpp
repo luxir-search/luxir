@@ -67,14 +67,16 @@ std::optional<ReadView> ReadScope::tryPin(ReadRange range) {
   } catch (...) { rethrowStorageReadError(); }
 }
 
-std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
+std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range, ScopedPin* loan) {
+  if (loan) loan->reset();
   auto extent = range.extent();
   if (!extent.length()) return ReadView();
   auto& file = range.file();
   if (file.directImage) return file.directView(extent.offset(), extent.length());
   try {
     check(file, extent, range.kind());
-    auto view = tryChecked(owner(file), file, extent, range.kind());
+    auto view = loan ? loan->tryChecked(*this, file, extent, range.kind())
+                     : tryChecked(owner(file), file, extent, range.kind());
     observeProbe(range, view.has_value());
     return view;
   } catch (...) { rethrowStorageReadError(); }
@@ -126,6 +128,31 @@ std::optional<ReadScopeAccess::ProtectedRange> ReadScopeAccess::protectedRange(c
   auto [first, last] = image->protectedChunks(extent.offset(), extent.end());
   auto begin = (uint64_t)first * image->chunkBytes();
   return ProtectedRange{image, begin, begin + image->chargeFor(first, last + 1), (uint64_t)last - first + 1};
+}
+
+bool ReadScopeAccess::PinAdmission::add(const ReadRange& range) {
+  auto extent = protectedRange(range);
+  if (!extent || !extent->file) return true;
+  auto [first, end] = ranges.equal_range(extent->file);
+  uint64_t charge = extent->past - extent->first;
+  for (auto it = first; it != end; ++it) {
+    auto start = std::max(extent->first, it->second.first);
+    auto past = std::min(extent->past, it->second.past);
+    if (start < past) charge -= past - start;
+  }
+  if (charge > remaining) return false;
+  remaining -= charge;
+  for (auto it = first; it != end;) {
+    if (extent->past < it->second.first || extent->first > it->second.past) {
+      ++it;
+    } else {
+      extent->first = std::min(extent->first, it->second.first);
+      extent->past = std::max(extent->past, it->second.past);
+      it = ranges.erase(it);
+    }
+  }
+  ranges.emplace(extent->file, *extent);
+  return true;
 }
 
 bool ReadScopeAccess::fitsOneChunk(const ReadRange& range) noexcept {
@@ -202,25 +229,20 @@ const char* ReadScopeAccess::ItemRead::bindRecorded(const ReadPart& part, uint64
 template const char* ReadScopeAccess::ItemRead::bindRecorded<false>(const ReadPart&, uint64_t, uint64_t);
 template const char* ReadScopeAccess::ItemRead::bindRecorded<true>(const ReadPart&, uint64_t, uint64_t);
 
-std::optional<ReadView> ReadScopeAccess::ScopedPin::tryPin(ReadScopeAccess& pins, const ReadRange& range) try {
-  reset();
-  const auto& extent = range.extent();
-  auto& file = range.file();
-  if (file.directImage || !extent.length()) return pins.tryPin(range);
-  check(file, extent, range.kind());
-  auto& owner = pins.owner(file);
-  if (owner.headroom()) return ReadScopeAccess::tryChecked(owner, file, extent, range.kind());
-  if (auto* image = file.pinImage; owner.pin && image) {
-    if (image->nodes != owner.pin->nodes || image->size != extent.fileSize()) {
+std::optional<ReadView> ScopedReadPin::tryRecorded(
+    ReadScopeAccess& pins, cache::ScopeOwner& entry, InputFile& file, ReadExtent extent, PartKind kind) try {
+  owner = &entry;
+  if (auto* image = file.pinImage; entry.pin && image) {
+    if (image->nodes != entry.pin->nodes || image->size != extent.fileSize()) {
       throw std::invalid_argument("cache: extent names another file");
     }
-    auto view = borrowed.tryBind(*owner.pin, *image, extent, pins.allowsResidentRead());
+    auto view = borrowed.tryBind(*entry.pin, *image, extent, pins.allowsResidentRead());
     if (view) return *view;
     if (view.error() == cache::ResidentBorrow::Decline::MISS) return {};
   }
-  auto& access = local.emplace(pins).access;
-  auto view = ReadScopeAccess::tryChecked(access.owner(file), file, extent, range.kind());
-  if (!view) local.reset();
+  child = entry.core->createLedger(pins.scope.scopeRole, pins.scope.account, entry.ledger);
+  auto view = entry.core->tryPin(*child, *file.imageState, extent, kind);
+  if (!view) reset();
   return view;
 } catch (...) {
   reset();

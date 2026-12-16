@@ -102,9 +102,17 @@ void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
 }
 
 void TermsEnum::bindRouting(ReadView offsets, ReadView trie) {
+  bindBlockOffsets(offsets);
+  bindTrie(trie);
+}
+
+void TermsEnum::bindBlockOffsets(ReadView offsets) {
   checkView(offsets, termData ? termData->blockOffsets(numTermBlocks).bytes : 0);
-  checkView(trie, termData ? termData->trieBytes : 0);
   blockOffsets = offsets.data();
+}
+
+void TermsEnum::bindTrie(ReadView trie) {
+  checkView(trie, termData ? termData->trieBytes : 0);
   trieBase = trie.data();
 }
 

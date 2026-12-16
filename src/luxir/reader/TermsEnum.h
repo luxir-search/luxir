@@ -230,6 +230,9 @@ public:
   }
 
   void bindRouting(ReadView offsets, ReadView trie);
+  void bindBlockOffsets(ReadView offsets);
+  void bindTrie(ReadView trie);
+  void discardRouting() noexcept { blockOffsets = trieBase = nullptr; }
   int32_t routeBlock(std::string_view target) const;
   BlockPart blockPart(int32_t blockOrdinal) const;
   void bindBlock(const BlockPart& part, ReadView view);

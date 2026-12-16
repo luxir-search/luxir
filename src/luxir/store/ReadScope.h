@@ -20,6 +20,7 @@ class ReadScope {
   std::shared_ptr<PinAccount> account;
   friend class ReadRound;
   friend class ReadScopeAccess;
+  friend struct ScopedReadPin;
 public:
   using Role = ReadRole;
   ReadScope(Role role, std::shared_ptr<PinAccount> account);

@@ -11,7 +11,6 @@
 #include <memory_resource>
 #include <new>
 #include <optional>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -98,21 +97,24 @@ public:
   }
 };
 
-struct Ticket {
-  ReadView view;
-  size_t slot = NO_SLOT;
-};
-
 struct RouteJob {
   Targets targets;
-  std::array<Ticket, 2> routing;
-  RoutingParts parts;
-  size_t whole;
+  std::array<size_t, 2> slots = {NO_SLOT, NO_SLOT};
+  size_t whole = NO_SLOT;
+  bool done = false;
+  std::pmr::vector<int32_t> ordinals; // Only materialized when the trie and offsets settle separately.
+
+  RouteJob(Targets targets, std::pmr::memory_resource* memory)
+      : targets(std::move(targets)), ordinals(memory) {}
+};
+
+struct RoutedBlock {
+  TermsEnum::BlockPart part;
+  std::span<const Lookup> lookups;
 };
 
 struct BlockJob {
   Targets targets;
-  Navigation navigation;
   TermsEnum::BlockPart part;
   size_t slot;
 };
@@ -172,6 +174,17 @@ struct Wave {
   }
 };
 
+bool pinRefused(const std::exception_ptr& error) {
+  if (!error) return false;
+  try {
+    std::rethrow_exception(error);
+  } catch (const ResourceExhaustedError& exhaustion) {
+    return exhaustion.code == "request_pin_limit_exceeded";
+  } catch (...) {
+    return false;
+  }
+}
+
 enum class FailureOrigin { SLOT, PROBE, CATALOG };
 
 void checkFailure(std::exception_ptr error, FailureOrigin origin) {
@@ -202,11 +215,10 @@ void checkFailure(std::exception_ptr error, FailureOrigin origin) {
 struct Misses {
   Wave waves[2]; // The next frontier can fill while the previous one settles.
   unsigned next = 0;
-  std::pmr::vector<RouteJob> retry;
   std::pmr::unordered_map<RangeKey, std::exception_ptr, RangeHash> failed;
 
   explicit Misses(std::pmr::memory_resource* memory)
-      : waves{Wave(memory), Wave(memory)}, retry(memory), failed(memory) {}
+      : waves{Wave(memory), Wave(memory)}, failed(memory) {}
 
   Wave& pending() { return waves[next]; }
 };
@@ -214,14 +226,17 @@ struct Misses {
 } // namespace
 
 class TermReadResolver::Probe {
+  friend class Driver;
 public:
   class DriverSlot;
 
 private:
   ReadScope& scope;
   ReadScopeAccess pins;
+  ReadScopeAccess::ScopedPin dictionaryPin;
   DriverSlot& driver;
   TermFactsCache* cache; // Supplies the demand driver only when a probe needs it.
+  uint64_t ceiling;
   char scratch[TermsEnum::TERM_BUFFER_BYTES]; // Reused by every exact cursor.
 
   Driver& missDriver();
@@ -231,9 +246,12 @@ private:
 
 public:
   Probe(ReadScope& scope, DriverSlot& driver, TermFactsCache* cache = nullptr)
-      : scope(scope), pins(scope), driver(driver), cache(cache) {}
+      : scope(scope), pins(scope), driver(driver), cache(cache), ceiling(pins.pinCeiling()) {}
 
-  ReadScopeAccess& readPins() { return pins; }
+  bool recordingDictionary() const { return dictionaryPin.recorded(); }
+  void releaseDictionary() { dictionaryPin.reset(); }
+  uint64_t pinCeiling() const { return ceiling; }
+  bool bounded(const ReadRange& range) { return pinCeiling() != UINT64_MAX && !pins.borrowsUnrecorded(range.file()); }
   char* termBuffer() { return scratch; }
   size_t acquire(const ReadRange& range, ReadView& view, bool transient = false);
   void exact(const Lookup& lookup);
@@ -433,22 +451,37 @@ public:
     frontier.ptr = copy;
   }
 
-  void publishFound(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts,
-                    ReadView block, bool transient) {
-    if (transient) detach(facts.facts, block, *lookup.field.seed->cache);
+  static void publishFound(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts,
+                           ReadView block, bool transient) {
+    if (transient) {
+      try {
+        detach(facts.facts, block, *lookup.field.seed->cache);
+      } catch (...) {
+        facts.facts.state.termImpactFrontier = {};
+        throw;
+      }
+    }
     commit(lookup, Status::FOUND);
-    if (lookup.products || !lookup.target->guarded.empty()) products(lookup, facts);
   }
 
-  void decodeOne(TermsEnum& cursor, const Lookup& lookup, ReadView block, bool transient) {
+  void foundProducts(const Lookup& lookup) {
+    if (lookup.products || !lookup.target->guarded.empty()) {
+      auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
+      if (facts.status == Status::FOUND) products(lookup, facts);
+    }
+  }
+
+  bool decodeOne(TermsEnum& cursor, const Lookup& lookup, ReadView block, bool transient) {
     if (!cursor.seekInBlock(lookup.target->key)) {
       commit(lookup, Status::ABSENT);
-      return;
+      return false;
     }
     if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
     auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
     cursor.postingsFacts(facts.facts);
     publishFound(lookup, facts, block, transient);
+    if (!transient && (lookup.products || !lookup.target->guarded.empty())) products(lookup, facts);
+    return true;
   }
 };
 
@@ -586,6 +619,7 @@ class TermReadResolver::Driver {
         facts.facts.state.posIS = InputStream();
       }
       probe.publishFound(lookup, facts, block, transient);
+      if (!transient && (lookup.products || !lookup.target->guarded.empty())) probe.products(lookup, facts);
     });
   }
 
@@ -610,50 +644,47 @@ class TermReadResolver::Driver {
     return targets;
   }
 
-  bool readBlock(TermsEnum& cursor, int32_t ordinal, const Navigation& navigation,
-                 ReadView whole, std::span<const Lookup> group) {
-    auto part = cursor.blockPart(ordinal);
-    const auto& field = group.front().field;
-    if (!whole.empty()) {
-      auto base = field.info->terms()->dictionaryBlocks().location.offset();
-      return decode(cursor, part, whole.subspan(part.slice.location.offset() - base, part.slice.bytes), true, group);
-    }
+  void queueBlock(std::span<const Lookup> group, const TermsEnum::BlockPart& part, size_t slot) {
+    misses->pending().blocks.push_back({own(group), part, slot});
+  }
+
+  bool readBlock(TermsEnum& cursor, const RoutedBlock& job) {
+    const auto& field = job.lookups.front().field;
+    auto range = field.reader->core().part(job.part.slice, PartKind::TERM_BLOCKS).whole();
     ReadView block;
-    auto range = field.reader->core().part(part.slice, PartKind::TERM_BLOCKS).whole();
+    auto release = scope_guard([&] { probe.releaseDictionary(); });
     size_t slot = probe.acquire(range, block, true);
-    if (slot == NO_SLOT) return decode(cursor, part, block, false, group);
-    if (slot != FAILED_SLOT) queueBlock(group, navigation, part, slot);
-    return false;
+    if (slot != NO_SLOT) {
+      if (slot != FAILED_SLOT) queueBlock(job.lookups, job.part, slot);
+      return false;
+    }
+    bool recorded = probe.recordingDictionary();
+    bool decoded = decode(cursor, job.part, block, recorded, job.lookups);
+    if (recorded) {
+      probe.releaseDictionary();
+      for (const auto& lookup : job.lookups) probe.foundProducts(lookup);
+    }
+    return decoded;
   }
 
-  void queueBlock(std::span<const Lookup> group, const Navigation& navigation,
-                  const TermsEnum::BlockPart& part, size_t slot) {
-    misses->pending().blocks.push_back({own(group), navigation, part, slot});
-  }
-
-  size_t route(std::span<const Lookup> all, const Navigation& navigation, ReadView whole = {}) {
-    const auto& field = all.front().field;
-    TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
-    cursor.bindRouting(navigation[0], navigation[1]);
-    auto ordinal = cursor.routeBlock(all.front().target->key);
-    size_t decoded = 0;
-    while (!all.empty()) {
-      size_t count = 1;
-      int32_t nextOrdinal = ordinal;
-      while (count < all.size()) {
-        nextOrdinal = cursor.routeBlock(all[count].target->key);
-        if (nextOrdinal != ordinal) break;
-        ++count;
-      }
+  template<class Emit>
+  void route(TermsEnum& cursor, std::span<const Lookup> all, std::span<const int32_t> ordinals, Emit emit) {
+    auto ordinalAt = [&](size_t i) {
+      return ordinals.empty() ? cursor.routeBlock(all[i].target->key) : ordinals[i];
+    };
+    auto ordinal = ordinalAt(0);
+    for (size_t first = 0; first < all.size();) {
+      size_t end = first + 1;
+      int32_t next = ordinal;
+      while (end < all.size() && (next = ordinalAt(end)) == ordinal) ++end;
       try {
-        decoded += readBlock(cursor, ordinal, navigation, whole, all.first(count));
+        emit(RoutedBlock{cursor.blockPart(ordinal), all.subspan(first, end - first)});
       } catch (const SegmentCorruptError&) {
         fail(std::current_exception());
       }
-      all = all.subspan(count);
-      ordinal = nextOrdinal;
+      first = end;
+      ordinal = next;
     }
-    return decoded;
   }
 
   void open(std::span<const Lookup> lookups) {
@@ -663,38 +694,58 @@ class TermReadResolver::Driver {
     auto parts = Probe::routingParts(field);
     Navigation navigation;
     auto pin = probe.tryRouting(field, parts, navigation);
-    if (pin == RoutingPin::HIT) route(lookups, navigation);
-    else if (pin == RoutingPin::MISS) openMissing(lookups, parts);
+    auto release = scope_guard([&] { probe.releaseDictionary(); });
+    if (pin == RoutingPin::HIT) {
+      TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
+      cursor.bindRouting(navigation[0], navigation[1]);
+      if (!probe.recordingDictionary()) {
+        route(cursor, lookups, {}, [&](RoutedBlock block) { readBlock(cursor, block); });
+      } else {
+        std::optional<RoutedBlock> first;
+        std::pmr::vector<RoutedBlock> rest(memory());
+        route(cursor, lookups, {}, [&](RoutedBlock block) {
+          if (first) rest.push_back(block);
+          else first = block;
+        });
+        cursor.discardRouting();
+        probe.releaseDictionary();
+        if (first) readBlock(cursor, *first);
+        for (const auto& block : rest) readBlock(cursor, block);
+      }
+    } else if (pin == RoutingPin::MISS) {
+      probe.releaseDictionary();
+      openMissing(lookups, parts);
+    }
+  }
+
+  bool wholeFits(const Wave& wave, const RouteJob& route, ReadRange whole) {
+    if (!probe.bounded(whole)) return true;
+    ReadScopeAccess::PinAdmission admission(probe.pinCeiling(), memory());
+    for (auto slot : route.slots) {
+      if (slot != NO_SLOT && !admission.add(wave.frontier[slot].range)) return false;
+    }
+    return admission.add(whole);
   }
 
   void openMissing(std::span<const Lookup> lookups, const RoutingParts& parts) {
     const auto& field = lookups.front().field;
     auto& core = field.reader->core();
-    std::array<Ticket, 2> routing;
-    bool missing = false;
-    for (size_t i = 0; i < parts.size(); ++i) {
-      if (!parts[i].slice.bytes) continue;
-      auto range = core.part(parts[i].slice, parts[i].kind).whole();
-      auto& ticket = routing[i];
-      ticket.slot = probe.acquire(range, ticket.view);
-      missing |= ticket.slot < FAILED_SLOT;
-    }
-    if (!missing) {
-      if (routing[0].slot == NO_SLOT && routing[1].slot == NO_SLOT) {
-        route(lookups, {routing[0].view, routing[1].view});
-      }
-      return;
+    auto& state = schedule();
+    auto& wave = state.pending();
+    auto& job = wave.routes.emplace_back(own(lookups), memory());
+    for (size_t i : {1u, 0u}) {
+      auto part = parts[i];
+      if (part.slice.bytes) job.slots[i] = wave.ask(core.part(part.slice, part.kind).whole(), true);
     }
     auto dictionary = field.info->terms()->dictionaryBlocks();
-    size_t whole = NO_SLOT;
     auto exactOnly = field.seed->field->cold->exactBlockOnly;
-    if (routing[0].slot != FAILED_SLOT && routing[1].slot != FAILED_SLOT
-        && (exactOnly.empty() || !exactOnly[field.segment])
+    if ((exactOnly.empty() || !exactOnly[field.segment])
         && dictionary.bytes <= smallDictionaryBytes.load(std::memory_order_relaxed)) {
       auto range = core.part(dictionary, PartKind::TERM_BLOCKS).whole();
-      if (!misses->failed.contains(Wave::key(range))) whole = misses->pending().ask(range, true);
+      if (!state.failed.contains(Wave::key(range)) && wholeFits(wave, job, range)) {
+        job.whole = wave.ask(range, true);
+      }
     }
-    misses->pending().routes.push_back({own(lookups), routing, parts, whole});
   }
 
   static void blockOnly(std::span<const Lookup> lookups) {
@@ -850,14 +901,15 @@ class TermReadResolver::Driver {
     }
   }
 
-  static std::pmr::vector<Recipient> recipients(const Wave& wave, std::pmr::memory_resource* memory) {
+  static std::pmr::vector<Recipient> recipients(const Wave& wave, std::span<const size_t> indices,
+                                                 std::pmr::memory_resource* memory) {
     std::pmr::vector<Recipient> result(memory);
     auto add = [&](const FieldSegment& field, const Target* target, size_t slot) {
-      if (slot < FAILED_SLOT) result.push_back({slot, field.seed->cache, field.segment,
+      if (slot < FAILED_SLOT && indices[slot] != NO_SLOT) result.push_back({indices[slot], field.seed->cache, field.segment,
           field.seed->field->segInfos.name(), target ? &target->key : nullptr});
     };
     for (const auto& job : wave.routes) for (const auto& lookup : job.targets.values()) {
-      for (const auto& part : job.routing) add(lookup.field, lookup.target, part.slot);
+      for (auto slot : job.slots) add(lookup.field, lookup.target, slot);
       add(lookup.field, lookup.target, job.whole);
     }
     for (const auto& job : wave.blocks) for (const auto& lookup : job.targets.values()) {
@@ -867,149 +919,234 @@ class TermReadResolver::Driver {
     return result;
   }
 
-  void retain(const Wave& wave, std::span<SlotResult> results) {
-    // Empty views mark successful slots still awaiting a parent pin.
-    for (const auto& job : wave.routes) {
-      auto a = job.routing[0].slot;
-      auto b = job.routing[1].slot;
-      if (a >= FAILED_SLOT || b >= FAILED_SLOT || results[a].error || results[b].error
-          || !results[a].view.empty() || !results[b].view.empty()) continue;
-      const auto& field = job.targets.values().front().field;
-      Navigation views;
-      try {
-        if (!field.reader->core().tryAdjacentSlices(probe.readPins(), job.parts, views)) {
-          throw std::logic_error("settled adjacent term routing is not resident");
-        }
-        results[a].view = views[0];
-        results[b].view = views[1];
-      } catch (const ResourceExhaustedError& error) {
-        if (error.code != "request_pin_limit_exceeded") {
-          auto failure = std::current_exception();
-          checkFailure(failure, FailureOrigin::PROBE);
-          results[a].error = results[b].error = failure;
-        }
-        // Individual retention can still preserve a half below the request pin ceiling.
-      } catch (...) {
-        auto failure = std::current_exception();
-        checkFailure(failure, FailureOrigin::PROBE);
-        results[a].error = results[b].error = failure;
-      }
-    }
-    for (size_t i = 0; i < results.size(); ++i) {
-      auto& result = results[i];
-      if (wave.frontier[i].transient || result.error || !result.view.empty()) continue;
-      try {
-        auto view = probe.readPins().tryPin(wave.frontier[i].range);
-        if (!view) throw std::logic_error("settled exact read is not resident");
-        result.view = *view;
-      } catch (...) {
-        auto failure = std::current_exception();
-        checkFailure(failure, FailureOrigin::PROBE);
-        result.error = failure;
-      }
-    }
-  }
+  struct Result : SlotResult {
+    bool ready = false;
+    size_t registration = NO_SLOT;
+  };
 
-  size_t settle(Wave& wave, std::span<const SlotResult> results) {
+  size_t settleRoute(RouteJob& job, const auto& results, std::pmr::vector<RoutedBlock>& routed,
+                     std::pmr::vector<std::span<const Lookup>>& found) {
+    static const Result absent{{}, true};
+    const auto& trie = job.slots[1] == NO_SLOT ? absent : results[job.slots[1]];
+    const auto& offsets = job.slots[0] == NO_SLOT ? absent : results[job.slots[0]];
+    auto lookups = job.targets.values();
+    ReadView whole;
+    if (job.whole != NO_SLOT) {
+      const auto& cover = results[job.whole];
+      whole = cover.view;
+      if (cover.error) {
+        blockOnly(lookups);
+        if (speculative && !pinRefused(cover.error)) job.done = true;
+      }
+      if (cover.ready || cover.error) job.whole = NO_SLOT;
+    }
+    for (auto* result : {&trie, &offsets}) if (result->ready && result->error) {
+      requireSuccess(result->error);
+      job.done = true;
+    }
+    if (job.done || !trie.ready) return 0;
+    const auto& field = lookups.front().field;
+    TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
+    if (job.ordinals.empty()) cursor.bindTrie(trie.view);
+    if (!offsets.ready) {
+      if (job.ordinals.empty()) {
+        for (const auto& lookup : lookups) job.ordinals.push_back(cursor.routeBlock(lookup.target->key));
+      }
+      job.slots[1] = NO_SLOT;
+      return 0;
+    }
+    job.done = true;
+    cursor.bindBlockOffsets(offsets.view);
     size_t decoded = 0;
-    for (auto& job : wave.installs) {
-      const auto& result = results[job.slot];
-      if (result.error) requireSuccess(result.error);
-      else install(job, result.view);
-    }
-    for (auto& job : wave.routes) {
-      Navigation navigation;
-      bool failed = false;
-      bool wholeFailed = job.whole != NO_SLOT && results[job.whole].error;
-      if (wholeFailed) blockOnly(job.targets.values());
-      for (size_t i = 0; i < job.routing.size(); ++i) {
-        auto& part = job.routing[i];
-        if (part.slot < FAILED_SLOT) {
-          const auto& result = results[part.slot];
-          if (result.error) {
-            requireSuccess(result.error);
-            part.slot = FAILED_SLOT;
-          } else {
-            part.view = result.view;
-          }
-        }
-        navigation[i] = part.view;
-        failed |= part.slot == FAILED_SLOT;
+    route(cursor, lookups, job.ordinals, [&](RoutedBlock block) {
+      if (whole.empty()) routed.push_back(block);
+      else {
+        auto base = field.info->terms()->dictionaryBlocks().location.offset();
+        auto bytes = whole.subspan(block.part.slice.location.offset() - base, block.part.slice.bytes);
+        decoded += decode(cursor, block.part, bytes, true, block.lookups);
       }
-      if (failed) continue;
-      if (wholeFailed) {
-        if (!speculative) misses->retry.push_back(std::move(job));
-        continue;
-      }
-      decoded += route(job.targets.values(), navigation, job.whole == NO_SLOT ? ReadView() : results[job.whole].view);
-    }
-    for (size_t i = 0; i < wave.blocks.size();) {
-      const auto& field = wave.blocks[i].targets.values().front().field;
-      TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
-      auto& navigation = wave.blocks[i].navigation;
-      cursor.bindRouting(navigation[0], navigation[1]);
-      do {
-        auto& job = wave.blocks[i++];
-        const auto& result = results[job.slot];
-        if (result.error) requireSuccess(result.error);
-        else decoded += decode(cursor, job.part, result.view, true, job.targets.values());
-      } while (i < wave.blocks.size() && wave.blocks[i].targets.values().front().field.info == field.info);
-    }
+    });
+    if (!whole.empty()) found.push_back(lookups);
     return decoded;
   }
 
-  void runWave(Wave& wave) {
-    checkpoint();
-    skipCount(SkipStats::termReadRounds);
-    ReadRound round(scope);
-    auto* allocator = memory();
-    std::pmr::vector<size_t> registrations(wave.frontier.size(), NO_SLOT, allocator);
-    std::pmr::vector<SlotResult> results(wave.frontier.size(), allocator);
-    bool mixed = false;
-    size_t registered = 0;
-    for (size_t i = 0; i < wave.frontier.size(); ++i) {
-      auto& entry = wave.frontier[i];
-      mixed |= entry.transient;
-      try {
-        registrations[i] = round.require(entry.range);
-        ++registered;
-      } catch (const RequestInterrupted&) {
-        throw;
-      } catch (...) {
-        results[i].error = std::current_exception();
-      }
+  // Postings of a term whose dictionary read failed would crowd out its demanded retry.
+  bool parkedProduct(const Wave& wave, const Install& product) {
+    return product.slot != NO_SLOT && product.target && product.target->info->unresolved
+        && probe.bounded(wave.frontier[product.slot].range);
+  }
+
+  // Products in a mixed bounded wave can be fetched before they can be adopted.
+  void settleProducts(Wave& wave, std::span<const Result> results, std::optional<ReadRound>& durable, bool defer) {
+    if (!defer && speculative && probe.pinCeiling() != UINT64_MAX) std::erase_if(wave.installs, [&](const Install& product) {
+      if (!parkedProduct(wave, product)) return false;
+      defer |= results[product.slot].ready && !results[product.slot].error;
+      return true;
+    });
+    if (durable && !defer) durable->adopt();
+    for (auto& product : wave.installs) {
+      if (product.slot == NO_SLOT) continue;
+      const auto& result = results[product.slot];
+      if (result.ready && result.error) requireSuccess(result.error);
+      else if (defer) {
+        auto& next = misses->pending();
+        auto slot = next.ask(wave.frontier[product.slot].range, false);
+        next.installs.push_back({product.field, product.target, product.product, slot});
+      } else if (result.ready) install(product, result.view);
+      else continue;
+      product.slot = NO_SLOT;
     }
-    if (registered) checkpoint();
-    auto submitAndSettle = [&] {
-      if (registered) {
-        round.submit();
-        round.wait();
-        checkpoint();
-        if (!mixed) round.adopt();
-        for (size_t i = 0; i < registrations.size(); ++i) {
-          size_t slot = registrations[i];
-          if (slot == NO_SLOT) continue;
-          if (!round.ok(slot)) results[i].error = round.error(slot);
-          else if (!mixed || wave.frontier[i].transient) results[i].view = round.view(slot);
+  }
+
+  bool pendingReads(Wave& wave) {
+    if (!wave.routes.empty() || !wave.blocks.empty() || probe.pinCeiling() == UINT64_MAX)
+      return !wave.frontier.empty();
+    if (speculative) std::erase_if(wave.installs, [&](const Install& product) { return parkedProduct(wave, product); });
+    if (wave.installs.empty()) return false;
+    checkpoint();
+    std::pmr::vector<Result> results(wave.frontier.size(), memory());
+    for (auto& product : wave.installs) {
+      auto& result = results[product.slot];
+      if (!result.ready) {
+        result.ready = true;
+        const auto& range = wave.frontier[product.slot].range;
+        try {
+          if (auto hit = probe.pins.tryPin(range)) result.view = *hit;
+        } catch (...) {
+          result.error = std::current_exception();
+          reject(range, result.error);
         }
       }
-      for (const auto& result : results) {
-        if (result.error) checkFailure(result.error, FailureOrigin::SLOT);
-      }
-      if (registered && mixed) retain(wave, results);
-      for (size_t i = 0; i < results.size(); ++i) {
-        if (results[i].error) misses->failed.try_emplace(Wave::key(wave.frontier[i].range), results[i].error);
-      }
-      return settle(wave, results);
-    };
-    if (auto* observer = waveObserver) {
-      auto owners = recipients(wave, allocator);
-      (*observer)({WaveEvent::Phase::SEALED, wave.frontier, owners, {}, registered, 0});
-      auto decoded = submitAndSettle();
-      (*observer)({WaveEvent::Phase::SETTLED, wave.frontier, owners, results, registered, decoded});
-    } else {
-      submitAndSettle();
+      if (!result.view.empty()) install(product, result.view);
+      if (!result.view.empty() || result.error) product.slot = NO_SLOT;
     }
+    return std::ranges::any_of(wave.installs, [](const Install& product) { return product.slot != NO_SLOT; });
+  }
+
+  void runWave(Wave& wave) {
+    auto* allocator = memory();
+    std::pmr::vector<size_t> queue(allocator), indices(wave.frontier.size(), NO_SLOT, allocator);
+    std::pmr::vector<FrontierEntry> batch(allocator);
+    std::pmr::vector<Result> results(wave.frontier.size(), allocator);
+    size_t width = wave.frontier.size();
+    bool bounded = std::ranges::any_of(wave.frontier, [&](const auto& entry) { return probe.bounded(entry.range); });
+    do {
+      auto enqueue = [&](size_t slot) {
+        if (slot != NO_SLOT && indices[slot] == NO_SLOT) {
+          indices[slot] = 0;
+          queue.push_back(slot);
+        }
+      };
+      for (const auto& job : wave.routes) if (!job.done) {
+        enqueue(job.slots[1]);
+        enqueue(job.slots[0]);
+        enqueue(job.whole);
+      }
+      for (const auto& job : wave.blocks) enqueue(job.slot);
+      size_t dictionary = queue.size();
+      for (const auto& product : wave.installs) enqueue(product.slot);
+      if (queue.empty()) return;
+      if (!bounded) std::ranges::sort(queue);
+      std::ranges::fill(indices, NO_SLOT);
+      ReadScopeAccess::PinAdmission admission(probe.pinCeiling(), allocator);
+      for (size_t slot : queue) {
+        const auto& entry = wave.frontier[slot];
+        if (batch.size() == width) break;
+        bool fits = !bounded || !probe.bounded(entry.range) || admission.add(entry.range);
+        if (!fits && !batch.empty()) break;
+        indices[slot] = batch.size();
+        batch.push_back(entry);
+        if (!fits) break; // An indivisible over-cap range gets the store's named error.
+      }
+      checkpoint();
+      skipCount(SkipStats::termReadRounds);
+      std::optional<ReadRound> temporary, durable;
+      size_t registered = 0;
+      for (size_t slot : queue) {
+        auto i = indices[slot];
+        if (i == NO_SLOT) continue;
+        auto& entry = batch[i];
+        auto& result = results[slot];
+        auto& round = entry.transient ? temporary : durable;
+        try {
+          if (!round) round.emplace(scope);
+          result.registration = round->require(entry.range);
+          ++registered;
+        } catch (const RequestInterrupted&) {
+          throw;
+        } catch (...) {
+          result.error = std::current_exception();
+        }
+      }
+      checkpoint();
+      std::pmr::vector<Recipient> owners(allocator);
+      std::pmr::vector<SlotResult> observed(allocator);
+      if (waveObserver) {
+        owners = recipients(wave, indices, allocator);
+        (*waveObserver)({WaveEvent::Phase::SEALED, batch, owners, {}, registered, 0});
+        observed.resize(batch.size());
+      }
+      if (durable) durable->submit();
+      if (temporary) temporary->submit();
+      if (temporary) temporary->wait();
+      if (durable) durable->wait();
+      checkpoint();
+      bool refused = false, pendingDictionary = bounded && batch.size() < dictionary;
+      for (size_t slot : queue) {
+        auto i = indices[slot];
+        if (i == NO_SLOT) continue;
+        auto& result = results[slot];
+        if (auto reg = result.registration; reg != NO_SLOT) {
+          auto& round = batch[i].transient ? *temporary : *durable;
+          if (round.ok(reg)) result.view = round.view(reg);
+          else result.error = round.error(reg);
+        }
+        result.ready = true;
+        if (!result.error) continue;
+        if (waveObserver) observed[i].error = result.error;
+        checkFailure(result.error, FailureOrigin::SLOT);
+        if (pinRefused(result.error) && batch.size() > 1) {
+          result.ready = false;
+          refused = true;
+          pendingDictionary |= batch[i].transient;
+        } else misses->failed.try_emplace(Wave::key(batch[i].range), result.error);
+      }
+      std::pmr::vector<RoutedBlock> routed(allocator);
+      std::pmr::vector<std::span<const Lookup>> found(allocator);
+      size_t decoded = 0;
+      for (auto& job : wave.routes) if (!job.done) decoded += settleRoute(job, results, routed, found);
+      for (auto& job : wave.blocks) {
+        if (job.slot == NO_SLOT || !results[job.slot].ready) continue;
+        auto& result = results[job.slot];
+        job.slot = NO_SLOT;
+        if (result.error) requireSuccess(result.error);
+        else {
+          auto lookups = job.targets.values();
+          const auto& field = lookups.front().field;
+          TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
+          decoded += decode(cursor, job.part, result.view, true, lookups);
+          found.push_back(lookups);
+        }
+      }
+
+      bool defer = (bounded || refused) && (pendingDictionary || !routed.empty() ||
+                   !misses->pending().routes.empty() || !misses->pending().blocks.empty());
+      settleProducts(wave, results, durable, defer);
+      std::ranges::fill(results, Result{});
+      temporary.reset();
+      durable.reset();
+      for (const auto& block : routed) {
+        const auto& field = block.lookups.front().field;
+        TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
+        decoded += readBlock(cursor, block);
+      }
+      for (auto lookups : found) for (const auto& lookup : lookups) probe.foundProducts(lookup);
+      if (waveObserver) (*waveObserver)({WaveEvent::Phase::SETTLED, batch, owners, observed, registered, decoded});
+      width = refused ? std::max(size_t(1), batch.size() / 2) : wave.frontier.size();
+      queue.clear();
+      batch.clear();
+      std::ranges::fill(indices, NO_SLOT);
+    } while (!requiredError);
   }
 
 public:
@@ -1033,17 +1170,13 @@ public:
   }
 
   BindResult finish(const TermReadBatch* batch = nullptr) {
-    if (misses && !misses->pending().frontier.empty() && !requiredError && batch && batch->onMiss) {
-      return BindResult::NeedsBatch;
-    }
-    while (misses && !misses->pending().frontier.empty()) {
+    while (misses && pendingReads(misses->pending())) {
+      if (!requiredError && batch && batch->onMiss) return BindResult::NeedsBatch;
       auto& wave = misses->pending();
       misses->next ^= 1;
       runWave(wave);
       wave.clear();
       if (requiredError) break;
-      for (auto& job : misses->retry) route(job.targets.values(), {job.routing[0].view, job.routing[1].view});
-      misses->retry.clear();
       if (speculative) {
         releaseProducts();
         unconditionalNorms();
@@ -1170,13 +1303,18 @@ size_t TermReadResolver::Probe::acquire(const ReadRange& range, ReadView& view, 
     if (slot != NO_SLOT) return slot;
   }
   try {
-    if (auto hit = pins.tryPin(range)) {
-      view = *hit;
-      return NO_SLOT;
+    if (transient || !bounded(range)) {
+      if (auto hit = pins.tryPin(range, transient ? &dictionaryPin : nullptr)) {
+        view = *hit;
+        return NO_SLOT;
+      }
     }
   } catch (...) {
-    missDriver().reject(range, std::current_exception());
-    return FAILED_SLOT;
+    auto error = std::current_exception();
+    if (!transient || !pinRefused(error)) {
+      missDriver().reject(range, std::move(error));
+      return FAILED_SLOT;
+    }
   }
   return missDriver().schedule().pending().ask(range, transient);
 }
@@ -1195,7 +1333,8 @@ void TermReadResolver::Probe::queueNorm(
 RoutingPin TermReadResolver::Probe::tryRouting(
     const FieldSegment& field, const RoutingParts& parts, Navigation& views) {
   try {
-    return field.reader->core().tryAdjacentSlices(pins, parts, views) ? RoutingPin::HIT : RoutingPin::MISS;
+    return field.reader->core().tryAdjacentSlices(pins, parts, views, &dictionaryPin)
+        ? RoutingPin::HIT : RoutingPin::MISS;
   } catch (const ResourceExhaustedError& error) {
     // A covering pin can fail when one of its halves still fits.
     if (error.code == "request_pin_limit_exceeded") return RoutingPin::MISS;
@@ -1212,9 +1351,11 @@ void TermReadResolver::Probe::exact(const Lookup& lookup) {
   auto parts = routingParts(field);
   Navigation navigation;
   auto pin = tryRouting(field, parts, navigation);
-  if (pin == RoutingPin::FAILED) return;
-  if (pin == RoutingPin::MISS) {
-    missDriver().openMissing(std::span(&lookup, 1), parts);
+  auto release = scope_guard([&] { releaseDictionary(); });
+  auto lookups = std::span(&lookup, 1);
+  if (pin != RoutingPin::HIT) {
+    releaseDictionary();
+    if (pin == RoutingPin::MISS) missDriver().openMissing(lookups, parts);
     return;
   }
   TermsEnum cursor(termBuffer(), *field.reader, *field.info);
@@ -1222,14 +1363,22 @@ void TermReadResolver::Probe::exact(const Lookup& lookup) {
   auto ordinal = cursor.routeBlock(lookup.target->key);
   try {
     auto part = cursor.blockPart(ordinal);
+    cursor.discardRouting();
+    releaseDictionary();
     auto range = field.reader->core().part(part.slice, PartKind::TERM_BLOCKS).whole();
     ReadView block;
     size_t slot = acquire(range, block, true);
     if (slot == NO_SLOT) {
       cursor.bindBlock(part, block);
-      decodeOne(cursor, lookup, block, false);
+      bool recorded = recordingDictionary();
+      bool found = decodeOne(cursor, lookup, block, recorded);
+      if (recorded) {
+        cursor.discardBlock();
+        releaseDictionary();
+        if (found) foundProducts(lookup);
+      }
     } else if (slot != FAILED_SLOT) {
-      driver->queueBlock(std::span(&lookup, 1), navigation, part, slot);
+      driver->queueBlock(lookups, part, slot);
     }
   } catch (const SegmentCorruptError&) {
     fail(std::current_exception());
@@ -1267,7 +1416,12 @@ TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFa
       if (probe.needsLookup(lookup)) probe.exact(lookup);
     }
   }
-  return driver ? driver->finish(cache.batch) : BindResult::Done;
+  auto result = driver ? driver->finish(cache.batch) : BindResult::Done;
+  // A caller would read a forgotten segment as an absent term.
+  if (result == BindResult::Done && info.unresolved) [[unlikely]] {
+    throw std::logic_error("exact lookup finished with unresolved segments");
+  }
+  return result;
 }
 
 TermReadResolver::BindResult TermReadResolver::bindNorms(ReadScope& scope, TermFactsCache& cache,
@@ -1276,7 +1430,16 @@ TermReadResolver::BindResult TermReadResolver::bindNorms(ReadScope& scope, TermF
   Probe::DriverSlot driver;
   Probe probe(scope, driver, &cache);
   probe.norms(seed);
-  return driver ? driver->finish(cache.batch) : BindResult::Done;
+  if (!driver) return BindResult::Done;
+  auto result = driver->finish(cache.batch);
+  if (result == BindResult::Done) {
+    auto ready = field.cold->normsReady;
+    for (size_t i = 0; i < ready.size(); ++i) {
+      if (segments.test(i) && ready[i] != NORMS_READY) [[unlikely]]
+        throw std::logic_error("norms lookup finished with unresolved components");
+    }
+  }
+  return result;
 }
 
 size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root) {

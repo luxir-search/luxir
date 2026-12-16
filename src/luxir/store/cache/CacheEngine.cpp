@@ -860,7 +860,7 @@ std::expected<ReadView, ResidentBorrow::Decline> ResidentBorrow::tryBind(
   if (!entitled || !file.fitsResidentSlot(first, last)) return std::unexpected(Decline::NEEDS_CHARGE);
   SpinGuard lock(ledger.group->mu);
   Node* available = ledger.host->room;  // Only nodes with a free record are on this list.
-  if (!available) return std::unexpected(Decline::MISS);
+  if (!available) return std::unexpected(Decline::NEEDS_CHARGE);
   uint32_t at = appendRecord(available, file.id, first, last);
   if (!file.residentOrRescue(first, last)) {
     removeRecord(available, at);

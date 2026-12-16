@@ -4,6 +4,8 @@
 
 #include <array>
 #include <expected>
+#include <memory_resource>
+#include <unordered_map>
 
 #include "InputFile.h"
 #include "ReadScope.h"
@@ -13,9 +15,12 @@
 
 namespace luxir {
 
+struct ScopedReadPin;
+
 // Internal cached path shared by the public facade and the segment convenience seam.
 class ReadScopeAccess {
   using Entry = cache::ScopeOwner;
+  friend struct ScopedReadPin;
   ReadScope& scope;
   Entry* lastOwner = nullptr; // Borrowed until the scope is destroyed.
 
@@ -38,7 +43,7 @@ class ReadScopeAccess {
   }
 public:
   struct LocalRead;
-  struct ScopedPin;
+  using ScopedPin = ScopedReadPin;
 
   explicit ReadScopeAccess(ReadScope& scope) : scope(scope) {}
 
@@ -48,8 +53,8 @@ public:
   }
 
   // A speculative whole probe can use a direct view or an existing headroom ticket.
-  bool canProbeWhole(const ReadPart& part) {
-    const auto& file = *part.input;
+  bool canProbeWhole(const ReadPart& part) { return borrowsUnrecorded(*part.input); }
+  bool borrowsUnrecorded(const InputFile& file) {
     if (file.directImage) return true;
     auto* entry = enrolledOwner(file);
     return entry && entry->headroom();
@@ -57,7 +62,7 @@ public:
 
   // Borrow an already protected view for the lifetime of this scope.
   std::optional<ReadView> tryHeld(const ReadRange& range);
-  std::optional<ReadView> tryPin(const ReadRange& range);
+  std::optional<ReadView> tryPin(const ReadRange& range, ScopedPin* loan = nullptr);
 
   // One native file for a synchronous cursor. The request and open input outlive node return.
   // Headroom borrows its ticket. In recording, each slot protects at most 512 KiB until
@@ -168,6 +173,15 @@ public:
   // Mappings have empty coverage. Opaque cache files have unknown physical geometry.
   static std::optional<ProtectedRange> protectedRange(const ReadRange& range) noexcept;
 
+  // Estimate a batch against the ceiling without promising entitlement.
+  class PinAdmission {
+    std::pmr::unordered_multimap<const void*, ProtectedRange> ranges;
+    uint64_t remaining;
+  public:
+    PinAdmission(uint64_t ceiling, std::pmr::memory_resource* memory) : ranges(memory), remaining(ceiling) {}
+    bool add(const ReadRange& range);
+  };
+
   // Check protected geometry without enrolling the file's cache owner.
   static bool fitsOneChunk(const ReadRange& range) noexcept;
 
@@ -177,6 +191,7 @@ public:
   bool allowsResidentRead() const noexcept {
     return scope.scopeRole == ReadRole::REQUEST && scope.account && scope.account->allowsResidentRead();
   }
+  uint64_t pinCeiling() const noexcept { return scope.account ? scope.account->pinCeiling() : UINT64_MAX; }
   static void check(InputFile& file, ReadExtent extent, PartKind kind) { file.checkRead(extent, kind); }
   static void check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind);
   static void checkPart(InputFile& file, ReadExtent extent, PartKind kind) {
@@ -218,15 +233,37 @@ struct ReadScopeAccess::LocalRead {
 };
 
 // A cursor owns each fallback view until replacement or release.
-struct ReadScopeAccess::ScopedPin {
-  std::optional<LocalRead> local;
+struct ScopedReadPin {
+private:
+  cache::ScopeOwner* owner = nullptr; // Set only in recording mode.
+  std::shared_ptr<cache::Ledger> child;
   cache::ResidentBorrow borrowed;
 
+  std::optional<ReadView> tryRecorded(ReadScopeAccess& pins, cache::ScopeOwner& entry, InputFile& file,
+                                      ReadExtent extent, PartKind kind);
+
+public:
+  ~ScopedReadPin() { reset(); }
+  bool recorded() const noexcept { return owner != nullptr; }
   void reset() noexcept {
+    if (!owner) return;
     borrowed.reset();
-    local.reset();
+    if (child) {
+      owner->core->release(*child);
+      child.reset();
+    }
+    owner = nullptr;
   }
-  std::optional<ReadView> tryPin(ReadScopeAccess& pins, const ReadRange& range);
+  std::optional<ReadView> tryPin(ReadScopeAccess& pins, const ReadRange& range) {
+    return pins.tryPin(range, this);
+  }
+  // Each typed part of the extent has already been checked. The loan is empty on entry.
+  std::optional<ReadView> tryChecked(ReadScopeAccess& pins, InputFile& file, ReadExtent extent, PartKind kind) {
+    assert(!owner);
+    auto& entry = pins.owner(file);
+    if (entry.headroom()) return ReadScopeAccess::tryChecked(entry, file, extent, kind);
+    return tryRecorded(pins, entry, file, extent, kind);
+  }
 };
 
 } // namespace luxir

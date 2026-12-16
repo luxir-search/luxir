@@ -18,6 +18,7 @@
 namespace luxir {
 class OwnershipShape;
 class ReadScopeAccess;
+struct ScopedReadPin;
 namespace api { struct SegmentInfo; }
 
 // Immutable segment bundle. Shared across snapshots and with the writer;
@@ -78,8 +79,8 @@ private:
   bool initializeFromFiles(Directory& dir, bool missingFileOK, bool expectSynced);
   void initializeSpaces();
   ReadView pinSlice(InputFile& file, field_parts::Slice part, PartKind kind);
-  template <typename FindOwner>
-  bool tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, FindOwner&& findOwner);
+  template <typename TryCover>
+  bool tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, TryCover&& tryCover);
   void pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views);
   const VersionRuns& buildVersionRuns() const;
   const OwnershipShape* buildOwnership(SpaceOrdinal child) const;
@@ -188,7 +189,8 @@ public:
   }
 
   // Pins one covering extent without waiting; each adjacent part keeps its own kind check.
-  bool tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views);
+  bool tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views,
+                         ScopedReadPin* loan = nullptr);
 
   // Direct images return their address before any scope or thread-local access.
   ReadView slice(field_parts::Slice part, PartKind kind) {
