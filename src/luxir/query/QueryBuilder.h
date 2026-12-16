@@ -315,7 +315,7 @@ private:
   }
 
   void requireTextForAnalyzer(const ResolvedFieldHandle& target) {
-    if (analyzer && FieldType::storage(target.fieldType->type()) != FieldType::Storage::TEXT) {
+    if (analyzer && target.fieldType->type() != FieldType::TEXT) {
       throw RequestError(std::format(
           "Match 'analyzer' applies only to text fields; field '{}' is not text",
           target.physicalName), "invalid_analyzer");
@@ -926,8 +926,8 @@ private:
       return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
     }
     auto value = window.lo;
-    switch (FieldType::storage(fieldType.type())) {
-      case FieldType::Storage::TEXT: {
+    switch (fieldType.type()) {
+      case FieldType::TEXT: {
         auto terms = caseInsensitive ? analyzeText<false>(target, value) : analyzeText(target, value);
         if (terms.empty()) return matchNoDocs();
         if (!caseInsensitive) {
@@ -956,7 +956,9 @@ private:
         for (size_t i = 0; i < terms.size(); i++) clauses[i] = makeTerm(terms[i]);
         return combineAnalyzedClauses(clauses, op, minMatch);
       }
-      case FieldType::Storage::TERMS:
+      case FieldType::STRING:
+      case FieldType::ID:
+      case FieldType::IP:
         if (caseInsensitive) {
           checkIndexedField("Match", target);
           return makeCaseInsensitiveTerm(AutomatonQuery::Kind::MATCH, target, field,
@@ -964,7 +966,7 @@ private:
         }
         return pool.make<TermQuery>(field, normalizeLiteral(target, value, true), boost);
       default:
-        throw std::logic_error("Unhandled match storage");
+        throw std::logic_error("Unhandled match field type");
     }
   }
 
