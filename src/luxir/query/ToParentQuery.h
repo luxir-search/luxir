@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "BoostQuery.h"
 #include "CatalogSummaryView.h"
 #include "QueryPrep.h"
 #include "luxir/search/RowRelation.h"
@@ -62,10 +63,10 @@ public:
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = (const ToParentQuery&)other;
     return reduction == rhs.reduction && source.topReader.path() == rhs.source.topReader.path()
-        && child->equals(*rhs.child);
+        && sameScoringClause(child, rhs.child);
   }
   uint64_t hashImpl() const override {
-    return mixHash(mixHash(Query::hashImpl(), child->hash()),
+    return mixHash(mixHash(Query::hashImpl(), scoringClauseHash(child)),
         mixHash(Hash::hash(source.topReader.path().data(), source.topReader.path().size()),
             mixHash((int)reduction.kind, mixHash(reduction.min, reduction.max))));
   }
