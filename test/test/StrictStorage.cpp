@@ -92,7 +92,8 @@ public:
 }
 
 StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAmplification, bool headroom,
-                                             std::shared_ptr<AllocationAccount> account)
+                                             std::shared_ptr<AllocationAccount> account,
+                                             std::shared_ptr<AllocationAccount> metadata)
     : allocations(account ? std::move(account) : std::make_shared<StrictAllocations>()),
       observer(std::make_shared<StrictReadObserver>()) {
   constexpr uint64_t budget = 256ULL << 20;
@@ -103,7 +104,7 @@ StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAm
     options.mergeAmplification = mergeAmplification;
     options.capacityBytes = budget;
     options.reclaimReserveBytes = 0;
-    core = std::make_shared<cache::RangeCache>(options, allocations);
+    core = std::make_shared<cache::RangeCache>(options, metadata ? std::move(metadata) : allocations);
   } else core = makeReferenceCacheCore(budget, chunkBytes, allocations);
   engine = core;
   core = std::make_shared<ObservedCore>(std::move(core), observer);

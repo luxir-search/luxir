@@ -172,8 +172,12 @@ bool RetrievalBatch::Dictionary::seekBlock(int32_t ordinal) {
   return true;
 }
 
+RetrievalBatch::Miss RetrievalBatch::missingTerm(Dictionary& dict, int32_t ordinal, Destination destination) {
+  return {&dict.reader, &dict.field, dict.lastAttemptedBlock, ordinal, destination, dict.attemptedExtent};
+}
+
 void RetrievalBatch::defer(Dictionary& dict, int32_t ord, Destination dest) {
-  dict.misses.push_back({&dict.reader, &dict.field, dict.lastAttemptedBlock, ord, dest, dict.attemptedExtent});
+  dict.misses.push_back(missingTerm(dict, ord, dest));
 }
 
 void RetrievalBatch::finish(Dictionary& dict) {

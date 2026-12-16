@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <exception>
+#include <list>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
@@ -48,9 +49,19 @@ private:
     int32_t ordinal;
     Destination destination;
     BlockExtent extent;
+    bool array = false; // Part of the coordinator's bounded DIRECT tile.
   };
 
   class Frontier;
+  struct DirectArrayRun;
+  struct DirectArrayState;
+  class ArrayReadBudget;
+  using DirectArrayRuns = std::pmr::list<DirectArrayRun>;
+  struct DeleteDirectArrays { void operator()(DirectArrayState* state) const noexcept; };
+  void enqueueDirectArrays(DirectArrayRun&& run);
+  template<class Item, class Range, class Consume, class Split>
+  void readArrayStage(std::span<const Item> items, const Range& range, const Consume& consume, const Split& split);
+  void resolveArrayEnds(DirectArrayRuns& arrays);
   template<class Prepare, class Consume>
   std::exception_ptr readAttempt(ReadScope& scope, bool retryPinLimit, const Prepare& prepare, const Consume& consume);
   struct StoredRun;
@@ -74,6 +85,7 @@ private:
   std::pmr::vector<std::pmr::vector<Miss>> spills; // One entry per field/run that deferred lookups.
   std::unique_ptr<StoredState> stored; // Created on the first stored miss.
   std::unique_ptr<NumericState, DeleteNumeric> numeric; // Created on the first deferred numeric run.
+  std::unique_ptr<DirectArrayState, DeleteDirectArrays> directArrays; // Allocated on the first array handoff.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
@@ -95,7 +107,7 @@ private:
   };
   bool readSparsePresenceWhole(ReadScopeAccess& pins, ReadPart part, const PresenceInput& input);
   size_t readSparsePresenceLocal(ReadPart part, ReadScopeAccess::ItemRead& item, const PresenceInput& input);
-  void resolveSparsePresence(std::span<const PresenceInput> runs);
+  void resolveSparsePresence(std::span<const PresenceInput> runs, bool bounded = false);
   struct ArrayOutput {
     std::shared_ptr<const void> state; // Owns the converter and response destinations.
     size_t elementBytes;
@@ -144,13 +156,14 @@ private:
   void prepareStored(StoredRun& run, Frontier& reads, Frontier* persistent);
   bool consumeStored(StoredRun& run, const Frontier& reads, StoredScratch& buffers);
   void drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& stored,
-             std::pmr::vector<OrdinalRun>& ordinals);
+             std::pmr::vector<OrdinalRun>& ordinals, DirectArrayRuns& arrays);
   void writePoints(TermsEnum& terms, std::span<const Miss> points);
 
 public:
   // One field/run on the loader's stack. Only its deferred destinations survive the loader.
   class Dictionary {
     friend class RetrievalBatch;
+    friend struct DirectArrayRun;
     PostingsReader& reader;
     const DecodedFieldRecord& field;
     std::optional<ReadScopeAccess::ItemRead> cover; // The cover outlives the enum.
@@ -284,6 +297,9 @@ public:
     Destination::Writer writer; // Null selects IP conversion in deferred work.
     std::string_view source; // Stable schema name for deferred IP conversion.
   };
+  void loadDirectArrays(PostingsReader& reader, const DecodedFieldRecord& field,
+                        std::span<const uint32_t> rows, std::span<const segdoc> docs, OrdinalOutput output,
+                        bool deferredOnly = false);
   struct OrdinalPresence {
     RankedRows ranked;
     size_t consumed; // First unclassified position in the row permutation.
@@ -312,6 +328,10 @@ public:
   bool cancellable() const;
   void checkCancelled() const;
   ReadView readOrdinalMetadata(Dictionary& dictionary, field_parts::Slice metadata);
+private:
+  Miss missingTerm(Dictionary& dictionary, int32_t ordinal, Destination destination);
+
+public:
   void defer(Dictionary& dictionary, int32_t ord, Destination destination);
   void finish(Dictionary& dictionary);
   // Reads what the loaders deferred. A page whose lookups were all resident pays one load.

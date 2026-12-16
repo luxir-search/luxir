@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "RetrievalDirectArrays.h"
 #include "RetrievalFrontier.h"
 
 #include <deque>
@@ -58,6 +59,11 @@ class WholeRead {
         offsets(probe(offsets), wave, offsets) {}
 
 public:
+  WholeRead(Frontier& wave, ReadRange blocks, ReadRange offsets, bool whole,
+            std::optional<ReadView> blockView, std::optional<ReadView> offsetView)
+      : blocks(whole ? std::optional<typename Frontier::Probe>(std::in_place, blockView, wave, blocks) : std::nullopt),
+        offsets(offsetView, wave, offsets) {}
+
   WholeRead(Frontier& wave, ReadScopeAccess pins, ReadRange blocks, ReadRange offsets)
       : WholeRead(wave, blocks, offsets, true, [&](const ReadRange& range) { return tryOrdinalPart(pins, range); }) {}
 
@@ -142,7 +148,18 @@ struct StoredProjection {
   void loadFallback(const StoredReq& r, SearchRequest& req, IndexReader& index, size_t segment,
                     std::span<RowIndex> rows, std::span<const segdoc> segDocs, uint64_t flags,
                     RetrievalBatch& batch) const {
-    loadStrColForSegment(req, index, r.infos.at(segment), *r.fieldType, rows, segDocs,
+    auto* info = r.infos.at(segment);
+    if (info && info->ordColumn() && info->endValueRanks() &&
+        info->ordColumn()->mode == field_parts::OrdMode::DIRECT) {
+      withNatureOutput<std::string_view>(r.fieldType->valueNature(), flags, output,
+          [&] { return r.fieldType->name(); }, [&](auto conversion) {
+        auto& postings = index.segments()[segment].postingsReader();
+        batch.loadDirectArrays(postings, *info, rows, segDocs,
+            ordinalDestination<decltype(conversion)>(*r.fieldType, r.starget, r.mtarget, r.present, output), true);
+      });
+      return;
+    }
+    loadStrColForSegment(req, index, info, *r.fieldType, rows, segDocs,
                          r.starget, r.mtarget, r.present, output, flags, &batch);
   }
 
@@ -954,7 +971,7 @@ void RetrievalBatch::writePoints(TermsEnum& terms, std::span<const Miss> points)
 }
 
 void RetrievalBatch::drain(std::pmr::vector<Miss>& misses, std::pmr::vector<StoredRun>& runs,
-                           std::pmr::vector<OrdinalRun>& pointRuns) {
+                           std::pmr::vector<OrdinalRun>& pointRuns, DirectArrayRuns& arrays) {
   std::lock_guard lock(mutex);
   deferred.store(false, std::memory_order_relaxed);
   if (misses.empty() && spills.size() == 1) {
@@ -977,6 +994,7 @@ void RetrievalBatch::drain(std::pmr::vector<Miss>& misses, std::pmr::vector<Stor
       ordinals->spills.clear();
     }
   }
+  if (directArrays) arrays.splice(arrays.end(), directArrays->runs);
 }
 
 void RetrievalBatch::resolveSpills() {
@@ -986,11 +1004,12 @@ void RetrievalBatch::resolveSpills() {
   std::pmr::vector<StoredRun> runs(&memory);
   std::pmr::vector<OrdinalRun> pointRuns(&memory);
   StoredScratch buffers(&memory);
-  drain(misses, runs, pointRuns);
+  DirectArrayRuns arrays(&memory);
+  drain(misses, runs, pointRuns, arrays);
   bool allowWhole = !req.hasReadPinLimit();
   if (!allowWhole && !runs.empty()) {
     resolveLimitedStored(runs, buffers);
-    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns);
+    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns, arrays);
   }
   auto dictionaryKey = [](const Miss& point) {
     return std::pair((uintptr_t)point.reader, (uintptr_t)point.field);
@@ -1019,6 +1038,7 @@ void RetrievalBatch::resolveSpills() {
       checkCancelled();
     }
   };
+  auto isArray = [&](const Miss& hit) { checkGrouping(); return hit.array; };
   auto byBlock = [&](auto points) {
     return points | std::views::chunk_by([&](const Miss& a, const Miss& b) {
       checkGrouping();
@@ -1089,6 +1109,172 @@ void RetrievalBatch::resolveSpills() {
     };
     visit(visit, items);
   };
+  std::pmr::vector<Work> blocks(&memory);
+  std::pmr::vector<Miss> blockPoints(&memory);
+  std::pmr::vector<Miss> nextMisses(&memory);
+  auto key = [&](const Miss& point) { return std::tuple(dictionaryKey(point), point.block, point.ordinal); };
+  auto sortArrayKeys = [&](std::span<Miss> hits) {
+    std::ranges::sort(hits, {}, [&](const Miss& hit) {
+      if (cancellable()) checkGrouping();
+      return key(hit);
+    });
+  };
+  struct ArrayRead {
+    DirectArrayRun::Window window;
+    ValueIntervals::Cursor after;
+    std::optional<Frontier::Probe> view;
+    std::optional<WholeRead<Frontier>> preload; // Only the final window for a run can have a preload.
+  };
+  std::pmr::vector<ArrayRead> arrayReads(&memory);
+  std::pmr::vector<Miss> arrayKeys(&memory);
+  size_t nextArrayKey = 0;
+  bool arrayBatchPending = false; // Its keys, possibly routed, still live in the dictionary driver.
+
+  auto planArrayTile = [&](ArrayReadBudget& budget) {
+    uint32_t remaining = DirectArrayRun::tileValues;
+    for (auto& run : arrays) {
+      if (!run.input.intervalsReady) continue;
+      checkCancelled();
+      auto cursor = run.decoded;
+      if (run.firstKey) {
+        arrayKeys.push_back(*run.firstKey);
+        run.firstKey.reset();
+        --remaining;
+      }
+      auto windowLimit = remaining;
+      while (remaining && arrayReads.size() < DirectArrayRun::tileWindows && cursor.interval < run.input.intervals.size()) {
+        auto available = windowLimit;
+        auto next = cursor;
+        auto window = run.nextWindow(*this, next, available);
+        auto used = windowLimit - available;
+        if (!budget.take(window.range(), used == 1)) {
+          if (!arrayReads.empty()) return;
+          // Narrow the first window before allowing one value to exceed the wave budget.
+          windowLimit = used / 2;
+          continue;
+        }
+        arrayReads.push_back({window, next, {}, {}});
+        remaining -= used;
+        windowLimit = remaining;
+        cursor = next;
+      }
+      if (!remaining || arrayReads.size() == DirectArrayRun::tileWindows) break;
+    }
+  };
+  auto prepareArrayTile = [&](ArrayReadBudget& budget, ReadScopeAccess& pins, Frontier& reads) {
+    for (size_t i = 0; i < arrayReads.size(); ++i) {
+      auto& item = arrayReads[i];
+      auto range = item.window.range();
+      auto hit = requestPins.tryHeld(range);
+      if (hit) observeOrdinalRead([&] { return range; });
+      else hit = tryOrdinalPart(pins, range);
+      item.view.emplace(hit, reads, range);
+      auto& run = item.window.run;
+      if (i + 1 < arrayReads.size() && &arrayReads[i + 1].window.run == &run) continue;
+      auto& core = run.input.reader.core();
+      auto values = run.input.field.terms()->dictionaryBlocks();
+      auto offsets = run.input.field.termBlockOffsets();
+      bool whole = demandWholeDictionary(values, offsets);
+      if (!whole && offsets.bytes > WHOLE_OFFSETS_BYTES) continue;
+      auto blockPart = core.part(values, PartKind::TERM_BLOCKS);
+      auto offsetPart = core.part(offsets, PartKind::TERM_OFFSETS);
+      // A ticket keeps covered views resident. Release recording ordinal owners before probing the dictionary.
+      if (!requestPins.canProbeWhole(core.part(item.window.packed.slice, PartKind::COLUMN)) ||
+          (whole && !requestPins.canProbeWhole(blockPart)) ||
+          (offsets.bytes && !requestPins.canProbeWhole(offsetPart))) continue;
+      auto blocks = blockPart.whole();
+      auto starts = offsetPart.whole();
+      auto covering = whole && offsets.bytes
+          ? ReadPart(blocks.file(), blocks.extent().offset(), values.bytes + offsets.bytes, blocks.kind()).whole()
+          : whole ? blocks : starts;
+      if (offsets.bytes && !offsetPart.directlyMapped() && !ReadScopeAccess::ItemRead::fitsSlot(starts)) continue;
+      auto covered = [&](const ReadRange& ask) {
+        auto view = requestPins.tryHeld(ask);
+        if (view && ask.extent().length()) observeOrdinalRead([&] { return ask; });
+        return view;
+      };
+      auto blockView = whole ? covered(blocks) : std::optional<ReadView>();
+      auto offsetView = covered(starts);
+      // Each selected term needs this chunk if it covers the whole ask, including decoder slack.
+      bool requiredChunk = ReadScopeAccess::fitsOneChunk(covering);
+      if ((requiredChunk || (offsetView && (!whole || blockView))) && budget.take(covering)) {
+        item.preload.emplace(reads, blocks, starts, whole, blockView, offsetView);
+      }
+    }
+  };
+  auto decodeArray = [&](const DirectArrayRun::Window& window, ReadView bytes, TermsEnum& terms,
+                         const std::optional<ReadView>& offsets) {
+    window.decode(*this, bytes, [&](int32_t value, Destination destination) {
+      int32_t ordinal = value - 1;
+      auto block = terms.blockForOrd(ordinal);
+      BlockExtent extent;
+      if (offsets) extent = terms.blockExtent(block.ordinal, offsets->data());
+      arrayKeys.push_back({&window.run.input.reader, &window.run.input.field, block.ordinal, ordinal,
+                           destination, extent, true});
+      return true;
+    });
+  };
+  auto consumeArrayTile = [&](const Frontier& reads) {
+    for (auto group : std::span(arrayReads) | std::views::chunk_by([](const ArrayRead& a, const ArrayRead& b) {
+           return &a.window.run == &b.window.run;
+         })) {
+      auto& run = group.front().window.run;
+      auto pool = MemPool::threadLocalPoolGuard();
+      TermsEnum terms(pool.pool(), run.input.reader, run.input.field, TermsEnum::Exact());
+      auto& preload = group.back().preload;
+      std::optional<ReadView> offsets;
+      if (preload) offsets.emplace(checkedView(preload->offsetView(reads), run.input.field.termBlockOffsets().bytes));
+      auto first = arrayKeys.size();
+      for (auto& item : group) {
+        decodeArray(item.window, item.view->view(reads), terms, offsets);
+        run.decoded = item.after;
+      }
+      if (preload && preload->hasBlocks()) {
+        // Fully preloaded groups drain in place under the tile's value and byte limits.
+        auto bytes = run.input.field.terms()->dictionaryBytes;
+        auto view = checkedView(preload->blockView(reads), bytes);
+        auto keys = std::span(arrayKeys).subspan(first);
+        sortArrayKeys(keys);
+        for (auto groupKeys : byBlock(keys)) {
+          auto block = terms.blockForOrd(groupKeys.front().ordinal);
+          auto extent = groupKeys.front().extent;
+          decode(terms, block, view.subspan(extent.start, extent.bytes), groupKeys);
+          terms.discardBlock();
+        }
+        arrayKeys.resize(first);
+      }
+    }
+    arrayReads.clear();
+  };
+  auto queueArrayKeys = [&] {
+    if (arrayBatchPending || nextArrayKey == arrayKeys.size()) return;
+    auto first = nextArrayKey;
+    auto grouped = std::span(arrayKeys).subspan(first) | std::views::chunk_by([&](const Miss& a, const Miss& b) {
+      checkGrouping();
+      return dictionaryKey(a) == dictionaryKey(b) && a.block == b.block;
+    });
+    size_t blocks = 0;
+    for (auto group : grouped) {
+      checkCancelled();
+      nextArrayKey += group.size();
+      if (++blocks == 128) break;
+    }
+    auto keys = std::span(arrayKeys).subspan(first, nextArrayKey - first);
+    misses.insert(misses.end(), keys.begin(), keys.end());
+    arrayBatchPending = true;
+  };
+  auto publishArrayTile = [&] {
+    if (arrayBatchPending && misses.empty() && blocks.empty()) arrayBatchPending = false;
+    if (arrayBatchPending || nextArrayKey < arrayKeys.size()) return false;
+    arrayKeys.clear();
+    nextArrayKey = 0;
+    std::erase_if(arrays, [&](DirectArrayRun& run) {
+      if (!run.input.intervalsReady || !run.finished()) return false;
+      run.publish(*this);
+      return true;
+    });
+    return !arrays.empty();
+  };
   auto finiteOrdinals = [&] {
     auto pool = MemPool::threadLocalPoolGuard();
     using Run = OrdinalRun;
@@ -1118,10 +1304,45 @@ void RetrievalBatch::resolveSpills() {
         values.emplace_back(&sink, &input);
       }
     }
-    finiteReads(std::span(values), [](const Value& value) { return value.first->run.range(*value.second); },
-        [&](const Value& value, ReadView bytes) {
+    auto range = [](const Value& value) { return value.first->run.range(*value.second); };
+    auto consume = [&](const Value& value, ReadView bytes) {
       value.first->run.decodeValues(*this, *value.second, bytes, *value.first);
-    });
+    };
+    if (arrayReads.empty()) {
+      finiteReads(std::span(values), range, consume);
+    } else {
+      using Window = DirectArrayRun::Window;
+      using Input = std::variant<Value, Window>;
+      std::pmr::vector<Input> inputs(&memory);
+      auto append = [&](auto&& input) {
+        if (!(inputs.size() & 127)) checkCancelled();
+        inputs.emplace_back(input);
+      };
+      for (auto value : values) append(value);
+      for (auto& read : arrayReads) append(read.window);
+      readArrayStage(std::span<const Input>(inputs), [&](const Input& input) {
+        if (auto* point = std::get_if<Value>(&input)) return range(*point);
+        return std::get<Window>(input).range();
+      }, [&](const Input& input, ReadView bytes) {
+        if (auto* point = std::get_if<Value>(&input)) consume(*point, bytes);
+        else {
+          auto& window = std::get<Window>(input);
+          auto& run = window.run;
+          TermsEnum terms(pool.pool(), run.input.reader, run.input.field, TermsEnum::Exact());
+          decodeArray(window, bytes, terms, std::nullopt);
+        }
+      }, [](const Input& input) -> std::optional<std::array<Input, 2>> {
+        if (auto* window = std::get_if<Window>(&input); window && window->past > window->start.begin(window->run.input.intervals) + 1) {
+          auto halves = window->split();
+          return std::array{Input(halves[0]), Input(halves[1])};
+        }
+        return {};
+      });
+      for (auto& item : arrayReads) item.window.run.decoded = item.after;
+      arrayReads.clear();
+      sortArrayKeys(arrayKeys);
+      queueArrayKeys();
+    }
     pointRuns.clear();
   };
   auto continueBlock = [&](TermsEnum& terms, SpillBorrow* borrow, const Work& item, ReadView view, const ReadPart& part,
@@ -1132,15 +1353,27 @@ void RetrievalBatch::resolveSpills() {
     }
     auto [start, bytes] = terms.blockExtent(item.block.ordinal, view.data(), *item.firstBit);
     auto range = part.subrange(start, bytes);
+    if (borrow && std::ranges::any_of(item.points, isArray)) {
+      for (auto key : item.points) {
+        checkGrouping();
+        key.extent = {start, bytes};
+        nextMisses.push_back(key);
+      }
+      return;
+    }
     if (borrow && decodeResident(terms, *borrow, item.block, part, start, range, item.points)) return;
     next.push_back({item.points, item.block, 0, bytes, std::nullopt, range});
   };
   auto missAt = [](const Miss& point) -> const Miss& { return point; };
   auto workAt = [](const Work& work) -> const Miss& { return work.points.front(); };
-  std::pmr::vector<Work> blocks(&memory);
-  std::pmr::vector<Miss> blockPoints(&memory);
-  std::pmr::vector<Miss> nextMisses(&memory);
-  while (!misses.empty() || !blocks.empty() || !runs.empty() || !pointRuns.empty()) {
+  while (!misses.empty() || !blocks.empty() || !runs.empty() || !pointRuns.empty() || !arrays.empty()) {
+    if (!arrays.empty()) {
+      Signal::emit("retrievalArrayIteration");
+      checkCancelled();
+    }
+    bool canStartEnds = std::ranges::none_of(pointRuns, [](const OrdinalRun& run) { return (bool)run.preload; });
+    bool planArrays = publishArrayTile();
+    queueArrayKeys();
     std::pmr::vector<PresenceInput> membership(&memory);
     for (auto& run : pointRuns) {
       checkCancelled();
@@ -1148,8 +1381,18 @@ void RetrievalBatch::resolveSpills() {
         membership.push_back({*run.reader, *run.field, run.unclassified, run.docs, run.hits});
       }
     }
+    bool arrayMembership = false;
+    if (canStartEnds) for (auto& run : arrays) {
+      if (run.membershipPending()) {
+        membership.push_back(run.presence());
+        arrayMembership = true;
+      }
+    }
     if (!membership.empty()) {
-      resolveSparsePresence(membership);
+      resolveSparsePresence(membership, arrayMembership);
+      if (arrayMembership) for (auto& run : arrays) {
+        if (run.membershipPending()) run.input.rows = {};
+      }
       for (auto& run : pointRuns) {
         checkCancelled();
         if (run.unclassified.empty()) continue;
@@ -1159,12 +1402,17 @@ void RetrievalBatch::resolveSpills() {
       }
       std::erase_if(pointRuns, [](const OrdinalRun& run) { return !run.pending(); });
     }
-    if (!allowWhole && !pointRuns.empty()) {
+    if (canStartEnds) {
+      std::erase_if(arrays, [](const DirectArrayRun& run) { return !run.membershipPending() && !run.present(); });
+      if (!arrays.empty()) resolveArrayEnds(arrays);
+    }
+    ArrayReadBudget arrayBudget(memory);
+    if (planArrays) planArrayTile(arrayBudget);
+    if (!allowWhole && (!pointRuns.empty() || !arrayReads.empty())) {
       finiteOrdinals();
-      if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns);
+      if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns, arrays);
     }
     auto activeMisses = std::span(misses);
-    auto key = [&](const Miss& point) { return std::tuple(dictionaryKey(point), point.block, point.ordinal); };
     if (cancellable()) {
       uint32_t count = 0;
       std::ranges::sort(activeMisses, {}, [&](const Miss& point) {
@@ -1179,6 +1427,7 @@ void RetrievalBatch::resolveSpills() {
     auto& pins = probes->access;
     Frontier first(req.readScope, memory);
     for (auto& run : pointRuns) run.prepare(*this, first);
+    if (allowWhole && !arrayReads.empty()) prepareArrayTile(arrayBudget, pins, first);
     // Keep an independent persistent owner for lazy names and dictionaries.
     std::optional<ResourceReadScope> staging;
     std::optional<Frontier> persistent;
@@ -1197,22 +1446,47 @@ void RetrievalBatch::resolveSpills() {
       }
     }
     std::pmr::vector<WholeWork> wholeWork(&memory);
+    size_t postponed = 0;
+    bool narrowed = false;
+    auto postpone = [&](std::span<const Miss> points, BlockExtent extent = {}) {
+      postponed += points.size();
+      for (auto key : points) {
+        checkGrouping();
+        if (extent.bytes) {
+          narrowed |= !key.extent.bytes;
+          key.extent = extent;
+        }
+        nextMisses.push_back(key);
+      }
+    };
     byDictionary(activeMisses, missAt, [&](TermsEnum& terms, SpillBorrow& borrow, SegmentCore& core,
                                            auto table, auto points) {
       auto data = points.front().field->terms()->dictionaryBlocks();
       auto blockPart = core.part(data, PartKind::TERM_BLOCKS);
       auto offsetPart = core.part(table, PartKind::TERM_OFFSETS);
-      if (allowWhole && demandWholeDictionary(data, table)) {
+      bool containsArrays = arrayBatchPending && std::ranges::any_of(points, isArray);
+      bool whole = allowWhole && demandWholeDictionary(data, table);
+      bool wholeTable = allowWhole && table.bytes <= WHOLE_OFFSETS_BYTES;
+      if (whole && !containsArrays) {
         wholeWork.push_back({points, WholeRead(first, requestPins, pins, blockPart.whole(), offsetPart.whole())});
         return;
       }
-      bool wholeTable = allowWhole && table.bytes <= WHOLE_OFFSETS_BYTES;
       std::optional<ReadView> wholeView;
       ReadScopeAccess::ScopedPin tablePin;
       bool triedTable = false;
+      auto probeTable = [&] {
+        triedTable = true;
+        auto range = offsetPart.whole();
+        wholeView = tablePin.tryPin(requestPins, range);
+        if (wholeView) {
+          checkedView(*wholeView, table.bytes);
+          observeOrdinalRead([&] { return range; });
+        }
+      };
       for (auto group : byBlock(points)) {
         auto hits = std::span<const Miss>(group);
         auto block = terms.blockForOrd(hits.front().ordinal);
+        bool arrayGroup = containsArrays && std::ranges::any_of(hits, isArray);
         BlockExtent extent;
         for (const auto& point : hits) {
           if (!(++grouped & 127)) checkCancelled();
@@ -1222,52 +1496,91 @@ void RetrievalBatch::resolveSpills() {
           }
         }
         if (!extent.bytes) {
-          if (wholeTable && !triedTable) {
-            triedTable = true;
-            auto range = offsetPart.whole();
-            wholeView = tablePin.tryPin(requestPins, range);
-            if (wholeView) {
-              checkedView(*wholeView, table.bytes);
-              observeOrdinalRead([&] { return range; });
-            }
-          }
           uint64_t firstBit = terms.offsetBit(block.ordinal);
           auto range = offsetPart.whole();
-          auto offsets = wholeView;
-          if (!wholeTable) {
+          std::optional<ReadView> offsets;
+          if (!arrayGroup && wholeTable) {
+            if (!triedTable) probeTable();
+            offsets = wholeView;
+          } else {
             auto [start, bytes] = terms.offsetWindow(block.ordinal, firstBit);
             range = offsetPart.subrange(start, bytes);
             firstBit &= 7;
             if (!bytes) offsets = ReadView();
             else if (allowWhole) {
-              if (auto* data = tryExact(borrow, offsetPart, start, range)) offsets.emplace(data, (size_t)bytes);
+              if (arrayGroup) offsets = requestPins.tryHeld(range);
+              if (!offsets) {
+                if (auto* data = tryExact(borrow, offsetPart, start, range)) offsets.emplace(data, (size_t)bytes);
+              }
             }
           }
           if (!offsets) {
+            if (arrayGroup && allowWhole) {
+              // The exact pair has missed. Follow the existing cold policy where its wider ask fits.
+              auto suffix = offsetPart.whole();
+              bool fitted = wholeTable && (offsetPart.directlyMapped() || ReadScopeAccess::ItemRead::fitsSlot(suffix));
+              if (whole && fitted) {
+                auto covering = ReadPart(blockPart.whole().file(), data.location.offset(), data.bytes + table.bytes,
+                                         PartKind::TERM_BLOCKS).whole();
+                if (arrayBudget.take(covering)) {
+                  wholeWork.push_back({hits, WholeRead(first, requestPins, pins, blockPart.whole(), suffix)});
+                  continue;
+                }
+              }
+              if (fitted && arrayBudget.take(suffix)) {
+                range = suffix;
+                firstBit = terms.offsetBit(block.ordinal);
+              } else if (!arrayBudget.take(range, true)) {
+                postpone(hits);
+                continue;
+              }
+            }
             work.push_back({hits, block, allowWhole ? first.require(range) : 0, range.extent().length(), firstBit,
                             allowWhole ? std::nullopt : std::optional(range)});
             continue;
           }
           extent = terms.blockExtent(block.ordinal, offsets->data(), firstBit);
+          if (arrayGroup && borrow.item) borrow.item->resetScratch();
           borrow.fallback.reset();
         }
         auto blockRange = blockPart.subrange(extent.start, extent.bytes);
         if (!allowWhole) {
           blocks.push_back({hits, block, 0, extent.bytes, std::nullopt, blockRange});
+        } else if (arrayGroup) {
+          if (auto view = requestPins.tryHeld(blockRange)) {
+            decode(terms, block, *view, hits);
+            terms.discardBlock();
+          } else if (!decodeResident(terms, borrow, block, blockPart, extent.start, blockRange, hits)) {
+            if (arrayBudget.take(blockRange, true)) {
+              work.push_back({hits, block, first.require(blockRange), extent.bytes, std::nullopt, std::nullopt});
+            } else {
+              postpone(hits, extent);
+            }
+          }
         } else if (!decodeResident(terms, borrow, block, blockPart, extent.start, blockRange, hits)) {
           work.push_back({hits, block, first.require(blockRange), extent.bytes, std::nullopt, std::nullopt});
         }
       }
     });
+    assert(!postponed || postponed < activeMisses.size() || narrowed || first.pending() || !arrayReads.empty());
     if (!allowWhole) {
-      finiteReads(std::span(work), [](const Work& item) { return *item.blockRange; },
-          [&](const Work& item, ReadView bytes) {
+      auto range = [](const Work& item) { return *item.blockRange; };
+      auto consume = [&](const Work& item, ReadView bytes) {
         const auto& hit = item.points.front();
         auto pool = MemPool::threadLocalPoolGuard();
         TermsEnum terms(pool.pool(), *hit.reader, *hit.field, TermsEnum::Exact());
         auto part = hit.reader->core().part(hit.field->terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
         continueBlock(terms, nullptr, item, checkedView(bytes, item.bytes), part, blocks);
-      });
+      };
+      if (arrayBatchPending || std::ranges::any_of(work, [&](const Work& item) {
+            return std::ranges::any_of(item.points, isArray);
+          })) {
+        readArrayStage(std::span<const Work>(work), range, consume, [](const Work&) {
+          return std::optional<std::array<Work, 2>>();
+        });
+      } else {
+        finiteReads(std::span(work), range, consume);
+      }
       blockPoints.clear();
       if (!blocks.empty()) misses.swap(blockPoints);
       misses.clear();
@@ -1300,12 +1613,16 @@ void RetrievalBatch::resolveSpills() {
       ReadView tableView;
       for (const auto& item : entries) {
         if (!(routed++ & 127)) checkCancelled();
-        auto view = item.firstBit && !tableView.empty() ? tableView : checkedView(first.view(item.slot), item.bytes);
-        if (item.firstBit && table.bytes <= WHOLE_OFFSETS_BYTES) tableView = view;
+        bool wholeOffsets = item.firstBit && item.bytes == table.bytes && table.bytes <= WHOLE_OFFSETS_BYTES;
+        auto view = wholeOffsets && !tableView.empty() ? tableView : checkedView(first.view(item.slot), item.bytes);
+        if (wholeOffsets) tableView = view;
         continueBlock(terms, &borrow, item, view, blockPart, blocks);
       }
     });
     for (auto& run : pointRuns) run.consume(*this, first, nextMisses);
+    if (!arrayReads.empty()) consumeArrayTile(first);
+    if (planArrays && !arrayKeys.empty()) sortArrayKeys(arrayKeys);
+
     std::erase_if(pointRuns, [](const OrdinalRun& run) { return !run.pending(); });
     std::pmr::vector<StoredRun> remaining(&memory);
     for (auto& run : runs) {
@@ -1319,7 +1636,7 @@ void RetrievalBatch::resolveSpills() {
     misses.clear();
     misses.swap(nextMisses);
     probes.reset();
-    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns);
+    if (deferred.load(std::memory_order_relaxed)) drain(misses, runs, pointRuns, arrays);
   }
   checkCancelled();
 }

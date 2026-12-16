@@ -19,6 +19,10 @@ class MonotonicPoints {
 public:
   enum class Increment : uint8_t { ZERO = 0, ONE = 1 };
 
+  static bool validGap(uint64_t ranks, int64_t from, int64_t to, Increment increment) {
+    return to >= from && (increment == Increment::ZERO || (uint64_t)(to - from) >= ranks);
+  }
+
   MonotonicPoints(field_parts::Slice slice, Rank count, SegmentReadContext context)
       : slice(slice), count(count), context(context) {
     if (!count || count > (uint64_t)INT64_MAX) context.invalid("invalid monotonic index count");
@@ -66,7 +70,10 @@ public:
 
   // Ranks are the increasing, distinct output of endpointRanks. Bind each
   // descriptor once and separate gaps that would otherwise demand extra bytes.
-  bool walk(std::span<const Rank> ranks, auto&& descriptor, auto&& visit) const {
+  struct NoPoll { void operator()(size_t) const {} };
+
+  template<class Poll = NoPoll>
+  bool walk(std::span<const Rank> ranks, auto&& descriptor, auto&& visit, Poll poll = {}) const {
     constexpr auto blockSize = NumColumnFormat::BLOCK_SIZE;
     for (size_t at = 0; at < ranks.size();) {
       Rank index = ranks[at] / blockSize;
@@ -77,8 +84,10 @@ public:
       auto locator = block(index, info);
       do {
         size_t first = at++;
+        poll(first);
         uint32_t last = (uint32_t)(ranks[first] - base + 1);
         while (at < limit && locator.touches(last, (uint32_t)(ranks[at] - base))) {
+          poll(at);
           last = (uint32_t)(ranks[at++] - base + 1);
         }
         if (!visit(index, info, locator.window((uint32_t)(ranks[first] - base), last), first, at)) return false;
@@ -99,8 +108,8 @@ public:
         : points(points), limit(limit), increment(increment) {}
 
     void observe(Rank rank, int64_t endpoint) {
-      if (rank >= points.count || rank < prior || endpoint < end || endpoint > limit ||
-          (increment == Increment::ONE && (uint64_t)(endpoint - end) < rank + 1 - prior)) {
+      if (rank >= points.count || rank < prior || endpoint > limit ||
+          !validGap(rank + 1 - prior, end, endpoint, increment)) {
         points.context.invalid("invalid monotonic endpoint gap");
       }
       if (rank + 1 == points.count && endpoint != limit) {

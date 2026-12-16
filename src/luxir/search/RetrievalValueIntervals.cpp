@@ -96,6 +96,9 @@ bool RetrievalBatch::ValueIntervals::LocalRead::readEndsImpl(ValueIntervals& pla
   auto table = plan.core.part(slice, PartKind::COLUMN_INDEX);
   auto payload = plan.core.part(ends.payload(), PartKind::COLUMN_INDEX);
   auto ranks = std::span(plan.endpointRanks);
+  auto poll = [&](size_t i) {
+    if constexpr (Resume) if (!(i & 127)) batch.checkCancelled();
+  };
   auto decode = [&](size_t start, size_t past, auto&& descriptor, auto&& read) {
     return ends.walk(ranks.subspan(start, past - start), descriptor,
         [&](uint32_t, const NumBlockInfo& info, LinearPack::Window window, size_t first, size_t end) {
@@ -103,11 +106,14 @@ bool RetrievalBatch::ValueIntervals::LocalRead::readEndsImpl(ValueIntervals& pla
       auto bytes = read(info.payloadOffset() + window.offset, window.bytes);
       if (!bytes) return false;
       NumericPointBlock::decode(info, *bytes, window, [&](auto select) {
-        for (size_t i = start + first; i < start + end; ++i) plan.endpoints[i] = select(ranks[i] % plan.blockSize);
+        for (size_t i = start + first; i < start + end; ++i) {
+          poll(i);
+          plan.endpoints[i] = select(ranks[i] % plan.blockSize);
+        }
       });
       if constexpr (Resume) next = start + end;
       return true;
-    });
+    }, poll);
   };
   auto decodeTable = [&](ReadView directory, auto&& read) {
     auto descriptors = ends.table(directory);
@@ -187,21 +193,11 @@ RetrievalBatch::ValueIntervals::EndRead RetrievalBatch::ValueIntervals::wholeEnd
   return {*this, endTable(), EndMode::Whole, 0, first, endpointRanks.size()};
 }
 
-void RetrievalBatch::ValueIntervals::EndRead::consume(ReadView view, std::pmr::vector<EndpointWindow>& windows) const {
-  auto ranks = std::span(plan.endpointRanks).subspan(first, past - first);
-  if (mode == EndMode::Whole) {
-    auto table = plan.ends->table(view);
-    plan.planEndpoints(ranks, first, [&](uint32_t index) -> const auto& { return table[index]; }, windows);
-  } else {
-    plan.planEndpoints(ranks, first, [&](uint32_t index) {
-      return plan.descriptor(view, (uint64_t)(index - firstBlock) * sizeof(NumBlockInfo));
-    }, windows);
-  }
-}
-
-void RetrievalBatch::ValueIntervals::planEndTables(std::span<const EndSelection> selections,
+void RetrievalBatch::ValueIntervals::planEndTables(RetrievalBatch& batch, std::span<const EndSelection> selections,
                                                    std::pmr::vector<EndRead>& reads) {
+  size_t walked = 0;
   for (const auto& selection : selections) {
+    batch.checkCancelled();
     auto& plan = selection.plan;
     auto count = plan.endpointRanks.size();
     if (selection.first == count) continue;
@@ -214,6 +210,7 @@ void RetrievalBatch::ValueIntervals::planEndTables(std::span<const EndSelection>
       auto block = plan.selectedEndBlock(first);
       auto last = block;
       while (last.past < count) {
+        if (!(walked++ & 127)) batch.checkCancelled();
         auto next = plan.selectedEndBlock(last.past);
         if (next.index != last.index + 1) break;
         last = next;

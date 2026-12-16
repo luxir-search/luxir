@@ -49,7 +49,8 @@ public:
   static inline bool productionEngine = false;
   // Headroom is off by default: the oracle exercises exact pin entitlement and forced reclamation.
   explicit StrictStorageCounters(uint64_t chunkBytes = 64ULL << 10, double mergeAmplification = 1.25,
-                                 bool headroom = false, std::shared_ptr<AllocationAccount> account = {});
+                                 bool headroom = false, std::shared_ptr<AllocationAccount> account = {},
+                                 std::shared_ptr<AllocationAccount> metadata = {});
   uint64_t sourceReads() const;
   uint64_t sourceCalls() const;
   uint64_t sourceBytes() const;

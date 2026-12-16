@@ -39,6 +39,7 @@ private:
   const char* blockMeta = nullptr;
   int64_t nValues = 0;
 
+  template<bool CheckGcd = true>
   static int64_t reconstruct(const NumBlockInfo& info, uint64_t rankInBlock,
                              uint64_t residual) {
     // Constant blocks are the common case for unordered numeric data, and
@@ -52,7 +53,7 @@ private:
     if constexpr (WithGcd) {
       return (int64_t)(info.baseBits + info.gcd * scaled);
     } else {
-      assert(info.gcd == 1);
+      if constexpr (CheckGcd) assert(info.gcd == 1);
       return (int64_t)(info.baseBits + scaled);
     }
   }
@@ -117,6 +118,7 @@ public:
         (uint32_t)valuesInBlock(blockNum), lo, hi);
   }
 
+  template<bool CheckGcd = true>
   int64_t valueAt(int64_t rank) const {
     assert(rank >= 0 && rank < nValues);
     uint64_t rankInBlock = (uint64_t)rank % BLOCK_SIZE;
@@ -128,13 +130,14 @@ public:
     }
     uint64_t residual = LinearPack::select64(
         payload, rankInBlock, info.bits(), LinearPack::mask64(info.bits()));
-    return reconstruct(info, rankInBlock, residual);
+    return reconstruct<CheckGcd>(info, rankInBlock, residual);
   }
 
   // Values at rank-1 and rank, with rank-1 defined as 0 at rank 0. This is how
   // monotonic columns are actually read - a doc's value range is the adjacent
   // pair - and the two ranks share a block except at a boundary, so resolve the
   // descriptor once instead of paying for it twice.
+  template<bool CheckGcd = true>
   std::pair<int64_t, int64_t> valuesAt(int64_t rank) const {
     assert(rank >= 0 && rank < nValues);
     // Both cases where the pair does not share a descriptor: rank 0, which has
@@ -143,7 +146,7 @@ public:
     // Only rank 0 yields 0; a boundary reads each side normally.
     uint64_t rankInBlock = (uint64_t)rank % BLOCK_SIZE;
     if (rankInBlock == 0) {
-      return {rank > 0 ? valueAt(rank - 1) : 0, valueAt(rank)};
+      return {rank > 0 ? valueAt<CheckGcd>(rank - 1) : 0, valueAt<CheckGcd>(rank)};
     }
     const NumBlockInfo& info =
         blockInfo((int64_t)((uint64_t)rank / BLOCK_SIZE));
@@ -156,8 +159,8 @@ public:
     uint64_t mask = LinearPack::mask64(info.bits());
     uint64_t prev = LinearPack::select64(payload, rankInBlock - 1, info.bits(), mask);
     uint64_t cur = LinearPack::select64(payload, rankInBlock, info.bits(), mask);
-    return {reconstruct(info, rankInBlock - 1, prev),
-            reconstruct(info, rankInBlock, cur)};
+    return {reconstruct<CheckGcd>(info, rankInBlock - 1, prev),
+            reconstruct<CheckGcd>(info, rankInBlock, cur)};
   }
 
   // Decode comparable residuals without restoring the block's base/gcd.

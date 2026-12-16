@@ -16,11 +16,17 @@ class InputStream {
   const char *pos = nullptr;  // these initializations just to suppress maybe-uninitialized warnings with -O3
   const char *start = nullptr;
   const char *end = nullptr;
+
+public:
+  // Bytes that a checked read rejects.
+  struct DataError : std::runtime_error { using std::runtime_error::runtime_error; };
+
+private:
   [[noreturn]] static void invalidVlong(const char* reason) {
-    throw std::runtime_error(std::string("invalid index vint: ") + reason);
+    throw DataError(std::string("invalid index vint: ") + reason);
   }
   [[noreturn]] static void truncated() {
-    throw std::runtime_error("index data is truncated or in an unsupported format");
+    throw DataError("index data is truncated or in an unsupported format");
   }
 
   // Future?

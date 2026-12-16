@@ -159,6 +159,15 @@ public:
     void reset() noexcept { records.reset(); }
   };
 
+  struct ProtectedRange {
+    const void* file; // Native file identity for unioning coverage.
+    uint64_t first, past; // Charged byte positions including slack and a rounded tail.
+    uint64_t chunks;
+  };
+
+  // Mappings have empty coverage. Opaque cache files have unknown physical geometry.
+  static std::optional<ProtectedRange> protectedRange(const ReadRange& range) noexcept;
+
   // Check protected geometry without enrolling the file's cache owner.
   static bool fitsOneChunk(const ReadRange& range) noexcept;
 

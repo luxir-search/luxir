@@ -117,6 +117,16 @@ bool fitsItemRange(const cache::PinFile& image, uint64_t offset, uint64_t end, u
 }
 }
 
+std::optional<ReadScopeAccess::ProtectedRange> ReadScopeAccess::protectedRange(const ReadRange& range) noexcept {
+  const auto& extent = range.extent();
+  if (range.file().directImage || !extent.length()) return ProtectedRange{};
+  auto* image = range.file().pinImage;
+  if (!image) return {};
+  auto [first, last] = image->protectedChunks(extent.offset(), extent.end());
+  auto begin = (uint64_t)first * image->chunkBytes();
+  return ProtectedRange{image, begin, begin + image->chargeFor(first, last + 1), (uint64_t)last - first + 1};
+}
+
 bool ReadScopeAccess::fitsOneChunk(const ReadRange& range) noexcept {
   auto* image = range.file().pinImage;
   const auto& extent = range.extent();

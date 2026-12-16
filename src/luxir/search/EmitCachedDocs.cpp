@@ -125,6 +125,206 @@ template void loadMappedRankOrdinals<IpValueOutput>(SearchRequest&, PostingsRead
     std::span<const RowIndex>, std::span<const segdoc>, std::span<std::string_view>, std::span<api::ArrStr>,
     uint8_t*, std::pmr::memory_resource&, const IpValueOutput&);
 
+struct DirectArrayViews {
+  ReadView ends;
+  ReadView ordinals;
+  std::array<ReadView, 2> dictionary;
+};
+
+static auto arrayDictionary(const DecodedFieldRecord& field) {
+  return std::array{SegmentCore::TypedSlice{field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS},
+                    SegmentCore::TypedSlice{field.termBlockOffsets(), PartKind::TERM_OFFSETS}};
+}
+
+struct ArrayMembership {
+  screaming::BitSet bitmap;
+  screaming::BitSet::Iterator cursor;
+
+  ArrayMembership() : cursor(bitmap) {}
+
+  bool contains(int32_t doc) {
+    auto found = cursor.val();
+    if (found >= doc) return found == doc;
+    try {
+      return cursor.advanceBounded(doc) == doc;
+    } catch (const std::out_of_range&) {
+      throw SegmentCorruptError("bitmap container exceeds its view");
+    }
+  }
+
+  bool exhausted() const { return cursor.val() == screaming::BitSet::END; }
+
+  std::span<const RowIndex> firstPresent(ReadView view, std::span<const RowIndex> rows,
+      std::span<const segdoc> docs, const RequestControl& control) {
+    if (!bitmap.setBounded(view) || bitmap.empty()) throw SegmentCorruptError("invalid bitmap directory");
+    size_t i = 0;
+    for (; i < rows.size() && !contains(docs[rows[i]].docId()); ++i) {
+      if (exhausted()) return {};
+      if (!(i & 127) && control.stopRequested()) throw RequestError("request cancelled");
+    }
+    return rows.subspan(i);
+  }
+};
+
+template<class Output>
+[[gnu::noinline]] static void projectDirectArrays(SearchRequest& req, PostingsReader& reader,
+    const DecodedFieldRecord& field, const DirectArrayViews& views, ArrayMembership& membership,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
+    std::pmr::memory_resource& memory, const Output& output) {
+  auto& core = reader.core();
+  auto endContext = segmentReadContext(core, field, field.endValueRanks().location.filenum());
+  MonoReader ends(views.ends, field.docsWithField, endContext);
+  ends.requireLast(field.numValues, endContext, "last end-value rank differs from the number of values");
+  MonoReader::BoundedPairs endpoints(ends, endContext);
+  OrdColReader::Points points(field, core, reader.maxDoc());
+  OrdColReader column(points, views.ordinals);
+  OrdColReader::BulkOrds ordinals(column);
+  auto pool = MemPool::threadLocalPoolGuard();
+  TermsEnum terms(pool.pool(), reader, field, TermsEnum::Exact());
+  TermsEnum::BoundedOrdinals dictionaryBounds;
+  const auto dictionaryBlocks = views.dictionary[0];
+  const char* dictionaryOffsets = views.dictionary[1].data();
+  auto check = [&] {
+    if (req.control.stopRequested()) throw RequestError("request cancelled");
+  };
+  auto project = [&]<bool Sparse, bool Poll> {
+    uint32_t visited = 0;
+    auto poll = [&] {
+      if constexpr (Poll) if (!(visited++ & 127)) check();
+    };
+    int32_t previousDoc = -1;
+    RowIndex previousRow = 0;
+    for (auto row : rows) {
+      poll();
+      int32_t doc = docs[row].docId();
+      if (doc == previousDoc) {
+        multiple[row].v = multiple[previousRow].v;
+        continue;
+      }
+      uint32_t rank = doc;
+      if constexpr (Sparse) {
+        if (!membership.contains(doc)) {
+          if (membership.exhausted()) break;
+          continue;
+        }
+        rank = (uint32_t)membership.cursor.rank();
+      }
+      auto [start, end] = endpoints.valuesAt(rank);
+      if ((uint64_t)start > (uint64_t)end || (uint64_t)end > (uint64_t)field.numValues) [[unlikely]] {
+        endContext.invalid("array ends exceed the value count");
+      }
+      if ((uint64_t)(end - start) > SIZE_MAX / sizeof(std::string_view)) throw std::bad_array_new_length();
+      std::span<const std::string_view> unpublished;
+      auto* values = api::build::allocArray(unpublished, (size_t)(end - start), memory);
+      for (auto at = start; at < end; ++at) {
+        poll();
+        int32_t ord = (int32_t)(ordinals.rawAt(at) - 1);
+        terms.seekOrdBounded(ord, dictionaryBlocks, dictionaryOffsets, dictionaryBounds);
+        *values++ = outputTerm((std::string_view)terms.term(), memory, output);
+      }
+      if constexpr (Poll) check();
+      multiple[row].v = unpublished;
+      previousDoc = doc;
+      previousRow = row;
+    }
+  };
+  auto walk = [&]<bool Poll> {
+    if (field.docsBitmap()) project.template operator()<true, Poll>();
+    else project.template operator()<false, Poll>();
+  };
+  try {
+    if (req.control.stopToken().stop_possible()) walk.template operator()<true>();
+    else walk.template operator()<false>();
+  } catch (const InputStream::DataError& error) {
+    throw SegmentCorruptError(error.what());
+  }
+  check();
+}
+
+template<class Output>
+void loadMappedDirectArrays(SearchRequest& req, PostingsReader& reader, const DecodedFieldRecord& field,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
+    std::pmr::memory_resource& memory, const Output& output) {
+  auto& core = reader.core();
+  ArrayMembership membership;
+  if (auto bitmap = field.docsBitmap()) {
+    rows = membership.firstPresent(core.slice(bitmap, PartKind::DOCS_BITMAP), rows, docs, req.control);
+    if (rows.empty()) {
+      if (req.control.stopRequested()) throw RequestError("request cancelled");
+      return;
+    }
+  }
+  DirectArrayViews views{core.slice(field.endValueRanks(), PartKind::COLUMN_INDEX),
+                         core.slice(field.ordColumn()->values(), PartKind::COLUMN),
+                         core.adjacentSlices(arrayDictionary(field))};
+  projectDirectArrays(req, reader, field, views, membership, rows, docs, multiple, memory, output);
+}
+
+template void loadMappedDirectArrays<NativeValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
+    std::span<const RowIndex>, std::span<const segdoc>, std::span<api::ArrStr>, std::pmr::memory_resource&,
+    const NativeValueOutput&);
+template void loadMappedDirectArrays<IpValueOutput>(SearchRequest&, PostingsReader&, const DecodedFieldRecord&,
+    std::span<const RowIndex>, std::span<const segdoc>, std::span<api::ArrStr>, std::pmr::memory_resource&,
+    const IpValueOutput&);
+
+template<class Output>
+static bool tryDirectArrays(SearchRequest& req, PostingsReader& reader, const DecodedFieldRecord& field,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
+    std::pmr::memory_resource& memory, const Output& output) try {
+  if (req.hasReadPinLimit() || req.testForceOrdinalPoints) return false;
+  auto& core = reader.core();
+  ReadScopeAccess pins(req.readScope);
+  cache::ScopeOwner* ticket = nullptr;
+  auto ticketFor = [&](InputFile& file) -> cache::ScopeOwner* {
+    auto& owner = pins.owner(file);
+    if (&owner != ticket) {
+      if (!owner.headroom()) return nullptr;
+      ticket = &owner;
+    }
+    return ticket;
+  };
+  DirectArrayViews views;
+  auto bind = [&](field_parts::Slice slice, PartKind kind, ReadView& view) {
+    if (!slice.bytes) return true;
+    auto part = core.part(slice, kind);
+    if (part.directlyMapped()) {
+      view = core.slice(slice, kind);
+      return true;
+    }
+    auto range = part.whole();
+    auto& file = range.file();
+    auto extent = range.extent();
+    auto* owner = ticketFor(file);
+    if (!owner) return false;
+    ReadScopeAccess::checkPart(file, extent, kind);
+    auto hit = ReadScopeAccess::tryChecked(*owner, file, extent, kind);
+    if (!hit) return false;
+    if (kind == PartKind::TERM_BLOCKS) observeOrdinalRead([&] { return range; });
+    view = *hit;
+    return true;
+  };
+  ArrayMembership membership;
+  if (auto bitmap = field.docsBitmap()) {
+    ReadView view;
+    if (!bind(bitmap, PartKind::DOCS_BITMAP, view)) return false;
+    rows = membership.firstPresent(view, rows, docs, req.control);
+    // A bitmap-only hit still needs the checked walk to establish an empty selection.
+    if (rows.empty()) return false;
+  }
+  if (!bind(field.endValueRanks(), PartKind::COLUMN_INDEX, views.ends) ||
+      !bind(field.ordColumn()->values(), PartKind::COLUMN, views.ordinals)) return false;
+  auto slices = arrayDictionary(field);
+  if (!slices[1].slice.bytes) {
+    if (!bind(slices[0].slice, slices[0].kind, views.dictionary[0])) return false;
+  } else {
+    auto part = core.part(slices[0].slice, slices[0].kind);
+    if (!part.directlyMapped() && !ticketFor(part.whole().file())) return false;
+    if (!core.tryAdjacentSlices(pins, slices, views.dictionary)) return false;
+  }
+  projectDirectArrays(req, reader, field, views, membership, rows, docs, multiple, memory, output);
+  return true;
+} catch (...) { rethrowStorageReadError(); }
+
 } // namespace retrieval
 
 // Keep array emission out of the scalar ID loader's inlining budget.
@@ -211,6 +411,15 @@ template<class Output>
   bool cached = core.isCached(info.terms()->dictionaryBlocks()) || core.isCached(info.ordColumn()->values()) ||
       (bitmap.bytes && core.isCached(bitmap));
   if (ends) {
+    if (info.ordColumn()->mode == field_parts::OrdMode::DIRECT) {
+      if (!cached && !core.isCached(ends)) {
+        retrieval::loadMappedDirectArrays(req, postings, info, rows, segDocs, multiple, mr, output);
+      } else if (!retrieval::tryDirectArrays(req, postings, info, rows, segDocs, multiple, mr, output)) {
+        retrieval.loadDirectArrays(postings, info, rows, segDocs,
+                                   retrieval::ordinalDestination<Output>(fieldType, single, multiple, present, mr));
+      }
+      return;
+    }
     if (cached || core.isCached(ends)) {
       return loadWholeOrdinals(postings, info, fieldType, rows, segDocs, single, multiple,
                                present, mr, output, retrieval, nullptr, false);

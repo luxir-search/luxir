@@ -244,6 +244,11 @@ inline uint8_t* allocStringColumn(luxir::api::Column& fieldCol, size_t columnSiz
 // path can fall back here when a segment predates the STORED flag.
 namespace retrieval {
 template<class Output>
+void loadMappedDirectArrays(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
+    std::pmr::memory_resource& memory, const Output& output);
+
+template<class Output>
 void loadMappedRankOrdinals(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
     std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<std::string_view> single,
     std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& memory, const Output& output);
@@ -307,6 +312,10 @@ inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const 
   if (!info) return;
   auto& postings = reader.segments()[docs[rows.front()].segment()].postingsReader();
   auto* column = info->ordColumn();
+  if (column && info->endValueRanks() && column->mode == field_parts::OrdMode::DIRECT) [[unlikely]] {
+    retrieval::loadMappedDirectArrays(req, postings, *info, rows, docs, multiple, mr, output);
+    return;
+  }
   if (column && !info->endValueRanks() && info->docsWithField != postings.maxDoc() &&
       column->indexing == field_parts::OrdIndexing::RANK) [[unlikely]] {
     retrieval::loadMappedRankOrdinals(req, postings, *info, rows, docs, single, multiple, present, mr, output);

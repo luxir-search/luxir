@@ -29,7 +29,10 @@ struct RetrievalBatch::ValueIntervals {
     size_t next; // Only the preceding raw endpoints have been decoded.
   };
 
-  ValueIntervals(IntervalInput& input, std::pmr::memory_resource& memory, SegmentReadContext context)
+  struct NoPoll { void operator()(size_t) const {} };
+
+  template<class Poll = NoPoll>
+  ValueIntervals(IntervalInput& input, std::pmr::memory_resource& memory, SegmentReadContext context, Poll poll = {})
       : selection(input), core(input.reader.core()), context(context),
         intervals(input.intervals), endpointRanks(&memory), endpoints(&memory) {
     const auto& field = selection.field;
@@ -45,6 +48,7 @@ struct RetrievalBatch::ValueIntervals {
     auto collect = [&](size_t size, const auto& rankAt) {
       intervals.reserve(size);
       for (size_t at = 0; at < size; ++at) {
+        poll(at);
         uint32_t rank = rankAt(at);
         if (rank >= (uint32_t)field.docsWithField || (!intervals.empty() && rank < intervals.back().docRank)) {
           context.invalid("array document rank outside column or out of order");
@@ -61,7 +65,7 @@ struct RetrievalBatch::ValueIntervals {
     }
     if (ends) {
       endpointRanks.reserve(2 * intervals.size() + 1);
-      ends->endpointRanks(intervals.size(), [&](size_t i) { return intervals[i].docRank; },
+      ends->endpointRanks(intervals.size(), [&](size_t i) { poll(i); return intervals[i].docRank; },
                          [&](uint32_t rank) { endpointRanks.push_back(rank); });
       endpoints.resize(endpointRanks.size());
     }
@@ -73,11 +77,15 @@ struct RetrievalBatch::ValueIntervals {
     return {std::move(endpointRanks), std::move(endpoints), next};
   }
 
-  void validateIntervals(size_t& totalBytes, size_t elementBytes, auto&& allocations) {
+  template<class Poll = NoPoll>
+  void validateIntervals(size_t& totalBytes, size_t elementBytes, auto&& allocations, Poll poll = {}) {
     bool ready = endpointsReady();
     if (!ready && ends) {
       Points::Check check(*ends, selection.field.numValues, Points::Increment::ONE);
-      for (size_t i = 0; i < endpoints.size(); ++i) check.observe(endpointRanks[i], endpoints[i]);
+      for (size_t i = 0; i < endpoints.size(); ++i) {
+        poll(i);
+        check.observe(endpointRanks[i], endpoints[i]);
+      }
       check.finish();
     }
     size_t current = 0;
@@ -86,7 +94,9 @@ struct RetrievalBatch::ValueIntervals {
       assert(endpointRanks[current] == rank);
       return endpoints[current];
     };
-    for (auto& interval : intervals) {
+    for (size_t i = 0; i < intervals.size(); ++i) {
+      poll(i);
+      auto& interval = intervals[i];
       if (!ready) {
         auto rank = interval.docRank;
         interval.begin = !ends ? rank : rank ? endpoint(rank - 1) : 0;
@@ -148,20 +158,25 @@ struct RetrievalBatch::ValueIntervals {
       return plan.core.part(plan.ends->payload(), PartKind::COLUMN_INDEX)
           .subrange(descriptor.payloadOffset() + extent.offset, extent.bytes);
     }
-    void decode(ReadView bytes) const {
+    template<class Poll = NoPoll>
+    void decode(ReadView bytes, Poll poll = {}) const {
       NumericPointBlock::decode(descriptor, bytes, extent, [&](auto read) {
-        for (size_t i = first; i < end; ++i) plan.endpoints[i] = read(plan.endpointRanks[i] % blockSize);
+        for (size_t i = first; i < end; ++i) {
+          poll(i);
+          plan.endpoints[i] = read(plan.endpointRanks[i] % blockSize);
+        }
       });
     }
   };
 
+  template<class Poll = NoPoll>
   void planEndpoints(std::span<const uint32_t> ranks, uint64_t offset, auto&& descriptor,
-                     std::pmr::vector<EndpointWindow>& windows) {
+                     std::pmr::vector<EndpointWindow>& windows, Poll poll = {}) {
     ends->walk(ranks, descriptor,
         [&](uint32_t index, const NumBlockInfo& info, LinearPack::Window extent, size_t first, size_t end) {
       windows.push_back({*this, info, index, first + offset, end + offset, extent});
       return true;
-    });
+    }, poll);
   }
 
   enum class EndMode { Whole, Selected };
@@ -186,11 +201,23 @@ struct RetrievalBatch::ValueIntervals {
     uint32_t firstBlock;
     size_t first, past; // Rank-list indices covered by this descriptor range.
 
-    void consume(ReadView view, std::pmr::vector<EndpointWindow>& windows) const;
+    template<class Poll = NoPoll>
+    void consume(ReadView view, std::pmr::vector<EndpointWindow>& windows, Poll poll = {}) const {
+      auto ranks = std::span(plan.endpointRanks).subspan(first, past - first);
+      if (mode == EndMode::Whole) {
+        auto table = plan.ends->table(view);
+        plan.planEndpoints(ranks, first, [&](uint32_t index) -> const auto& { return table[index]; }, windows, poll);
+      } else {
+        plan.planEndpoints(ranks, first, [&](uint32_t index) {
+          return plan.descriptor(view, (uint64_t)(index - firstBlock) * sizeof(NumBlockInfo));
+        }, windows, poll);
+      }
+    }
   };
 
   EndRead wholeEndRead(size_t first);
-  static void planEndTables(std::span<const EndSelection> selections, std::pmr::vector<EndRead>& reads);
+  static void planEndTables(RetrievalBatch& batch, std::span<const EndSelection> selections,
+                            std::pmr::vector<EndRead>& reads);
   static void readWholeEndTables(RetrievalBatch& batch, bool limited, std::span<ValueIntervals*> plans,
                                  std::pmr::vector<EndpointWindow>& windows);
   static void readEndpoints(RetrievalBatch& batch, bool limited, std::span<const EndpointWindow> windows);

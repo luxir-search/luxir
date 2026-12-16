@@ -174,6 +174,9 @@ public:
         mode(field_parts::OrdMode::DIRECT), indexing(field_parts::OrdIndexing::DOC_ID),
         width(width), mask(LinearPack::mask32(width)) {}
 
+  // A DIRECT encoded value stream with caller-protected payload.
+  OrdColReader(const Points& points, ReadView payload);
+
   int64_t numValues() const noexcept {
     return values;
   }
@@ -328,10 +331,14 @@ public:
   public:
     explicit BulkOrds(const OrdColReader& col) : col(col) {}
 
-    int32_t valueAt(int64_t index) {
+    uint32_t rawAt(int64_t index) {
       assert(index >= 0 && index < col.encodedValues());
       if (index < decodedStart || index >= decodedEnd) decode(index);
-      uint32_t ord = decoded[index - decodedStart];
+      return decoded[index - decodedStart];
+    }
+
+    int32_t valueAt(int64_t index) {
+      uint32_t ord = rawAt(index);
       assert(ord <= INT32_MAX);
       return (int32_t)ord;
     }
@@ -482,6 +489,7 @@ public:
 
 // Catalog-only geometry and validation for points in the encoded ordinal stream.
 class OrdColReader::Points {
+  friend class OrdColReader;
   field_parts::Slice values;
   field_parts::Slice metadata;
   uint64_t count;
@@ -556,6 +564,18 @@ public:
   Value directWindow(int64_t index) const {
     if (width && count > (UINT64_MAX - 7) / width) [[unlikely]] invalid("packed bit extent overflows");
     auto window = pointWindow(count, checkedIndex(index), width);
+    return {window, values.subSlice(window.offset, window.bytes)};
+  }
+
+  Value directWindow(uint64_t first, uint64_t end) const {
+    if (predicted() || first >= end || end > count ||
+        (width && count > (UINT64_MAX - 7) / width)) [[unlikely]] {
+      invalid("invalid DIRECT ordinal window");
+    }
+    auto window = LinearPack::window(count, first, end, width);
+    if (window.offset > values.bytes || window.bytes > values.bytes - window.offset) [[unlikely]] {
+      invalid("DIRECT ordinal window exceeds the payload");
+    }
     return {window, values.subSlice(window.offset, window.bytes)};
   }
 
@@ -673,6 +693,16 @@ public:
     return checkedOrd(reconstruct(block.info, rank, residual));
   }
 };
+
+inline OrdColReader::OrdColReader(const Points& points, ReadView payload)
+    : docs(0), blocks(payload.data()), values((int64_t)points.count), mode(field_parts::OrdMode::DIRECT),
+      indexing(field_parts::OrdIndexing::RANK), width(points.width), mask(LinearPack::mask32(width)) {
+  if (points.predicted() || !points.positiveEntries() || points.count > INT64_MAX ||
+      payload.size() != points.values.bytes ||
+      (width && (points.count > (UINT64_MAX - 7) / width || (points.count * width + 7) / 8 > payload.size()))) [[unlikely]] {
+    points.invalid("invalid bound DIRECT ordinal payload");
+  }
+}
 
 // A checked ordinal stream backed by supplied whole views.
 class OrdColReader::Points::Projection {
