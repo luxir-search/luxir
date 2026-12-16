@@ -66,15 +66,14 @@ public:
     LAST_TYPE = SPARSE_VECTOR
   };
 
-  enum class Storage { NONE, TERMS, TEXT, BIN, INT64, VECTOR, SPARSE };
+  enum class Storage { NONE, TERMS, TEXT, BIN, INT64, VECTOR };
 
   static constexpr Storage storage(Type type) {
     switch (type) {
       case NONE: case NESTED: return Storage::NONE;
       case STRING: case ID: case IP: return Storage::TERMS;
-      case TEXT: return Storage::TEXT;
+      case TEXT: case SPARSE_VECTOR: return Storage::TEXT;
       case BIN: return Storage::BIN;
-      case SPARSE_VECTOR: return Storage::SPARSE;
       case INT: case FLOAT: case DOUBLE: case DATE: case GEO_POINT: case BOOLEAN: case DECIMAL: case INTERVAL: return Storage::INT64;
       case VECTOR: return Storage::VECTOR;
     }
@@ -146,7 +145,7 @@ public:
   static constexpr flag_type MULTI_ARRAY = (1 << 7);
   static constexpr flag_type NUM_TOKENS_APPROX = (1 << 8);
   static constexpr flag_type NUM_TOKENS_EXACT = (1 << 9);
-  // TEXT only: no per-doc length norms. Fields without freqs never carry norms.
+  // TEXT storage: no per-doc length norms. Fields without freqs never carry norms.
   static constexpr flag_type OMIT_NORMS = (1 << 10);
 
   // Schema-only roles.
@@ -607,12 +606,18 @@ public:
 
 };
 
-// Learned sparse vector field (SPLADE, BGE-M3, BM42). Each term's weight is
-// stored as an f16 bit pattern in the postings freq slot (INDEX_DOCS_FREQS).
 class SparseVectorFieldType : public FieldType {
 public:
-  SparseVectorFieldType(std::string_view name, int flags = INDEX_DOCS_FREQS)
-    : FieldType(name, FieldType::SPARSE_VECTOR, flags) {}
+  static constexpr flag_type FLAGS = INDEX_DOCS_FREQS | OMIT_NORMS;
+
+  explicit SparseVectorFieldType(std::string_view name)
+    : FieldType(name, SPARSE_VECTOR, FLAGS) {
+    longTerms = TermPolicy::REJECT;
+  }
+
+  uint32_t capabilities() const override { return MATCH | ANY_OF; }
+  std::string_view coerceTerm(const api::Val& val, std::string_view fieldName,
+                            std::span<char> buf) const override;
 };
 
 // Unique id field

@@ -270,7 +270,7 @@ private:
     const auto& field = target.physicalName;
     FieldType& fieldType = *target.fieldType;
     if (fieldType.type() != FieldType::Type::TEXT) {
-      throw std::runtime_error(std::format("Phrase query on non-text field: {}", field));
+      throw RequestError(std::format("Phrase query on non-text field: {}", field));
     }
     return (TextFieldType&)fieldType;
   }
@@ -474,12 +474,9 @@ public:
       const ResolvedFieldHandle& target, ValueSequence values,
       bool preserveInputOrder = false) {
     auto field = poolCopy(target.physicalName);
-    if (values.empty()) {
-      return CanonicalValueSet(target);
-    }
-
     FieldType& fieldType = *target.fieldType;
     fieldType.requireCapability(FieldType::ANY_OF, "any_of", field);
+    if (values.empty()) return CanonicalValueSet(target);
     if (FieldType::isNumericColumn(fieldType.type())) {
       std::vector<int64_t> encoded;
       encoded.reserve(values.size());
@@ -956,6 +953,8 @@ private:
         for (size_t i = 0; i < terms.size(); i++) clauses[i] = makeTerm(terms[i]);
         return combineAnalyzedClauses(clauses, op, minMatch);
       }
+      case FieldType::SPARSE_VECTOR:
+        return pool.make<TermQuery>(field, value, boost);
       case FieldType::STRING:
       case FieldType::ID:
       case FieldType::IP:

@@ -1290,8 +1290,8 @@ struct PluginQuery {
 };
 struct SparseQuery {
   std::string_view field;
-  map_view<std::string_view, float> vector;
-  std::span<const int32_t> indices;
+  map_view<std::string_view, float> query;
+  std::span<const uint32_t> indices;
   std::span<const float> values;
 };
 struct ConstantScoreQuery {

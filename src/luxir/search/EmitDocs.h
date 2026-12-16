@@ -1952,7 +1952,9 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
         pushMapped(f);
         return;
       }
-      if (source.fieldType->type() == FieldType::TEXT && !source.fieldType->isStored()) {
+      auto type = source.fieldType->type();
+      if ((type == FieldType::TEXT || type == FieldType::SPARSE_VECTOR)
+          && !source.fieldType->isStored()) {
         auto* primary = source.owner ? source.owner->primary.get() : source.fieldType;
         std::string message = "Field '" + std::string(f) + "' has no retrievable value";
         bool storedSource = primary->isStored() && (primary->type() == FieldType::TEXT ||

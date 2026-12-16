@@ -10,7 +10,6 @@
 
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/search/Similarity.h"
-#include "luxir/util/Float16.h"
 #include "luxir/util/MemPool.h"
 
 namespace luxir {
@@ -70,7 +69,6 @@ private:
   const Similarity::TermScorer* simScorer = nullptr;
   float boost = 1.0f;
   bool useFrontierBound = true;
-  bool sparse = false;
   bool lazyGroupHeaders = false;
   float globalMax = 0.0f;
 
@@ -92,12 +90,10 @@ private:
   }
 
   float scoreImpact(int32_t tf, int32_t norm) const {
-    if (sparse) return boost * decodeF16((uint16_t)tf);
     return simScorer->score(tf, norm, boost);
   }
 
   float scoreFrontier(const DocsEnumMeta::GroupImpactBounds& header) const {
-    if (sparse) return scoreImpact(header.spanMaxTf, header.spanMinNorm);
     if (useFrontierBound && !header.frontierNorms.empty()) {
       return simScorer->scoreFrontier(header.frontierNorms, header.frontierTfBytes,
                                       header.frontierTfWidth, boost);
@@ -208,47 +204,6 @@ public:
     simScorer = &simScorer_;
     boost = boost_;
     useFrontierBound = useFrontierBound_;
-    sparse = false;
-    globalMax = 0.0f;
-    count = docsEnum_.numImpactBlocks();
-    groupCount = docsEnum_.numImpactGroups();
-    lastSearch = {};
-    headerlessLastDoc = -1;
-    groupSuffixUpper = nullptr;
-    unscoredGroups = groupCount;
-    lazyGroupHeaders = useFrontierBound && docsEnum_.hasTermImpacts() && !forceEagerForTests;
-    if (lazyGroupHeaders || (useFrontierBound && !docsEnum_.hasGroupTable())) {
-      docsEnum_.visitTermImpactFrontier([&](int32_t tf, int32_t norm) {
-        globalMax = std::max(globalMax, scoreImpact(tf, norm));
-      });
-    }
-    if (groupCount == 0) return;
-
-    groupUpper = pool->make_arr<float>((size_t) groupCount);
-    groupMaxTfs = pool->make_arr<int32_t>((size_t) groupCount);
-    groupMinNorms = pool->make_arr<int32_t>((size_t) groupCount);
-    chunks = pool->make_arr<Chunk*>((size_t) groupCount);
-    for (int32_t g = 0; g < groupCount; g++) {
-      chunks[g] = nullptr;
-      groupUpper[g] = -1.0f;
-    }
-    if (lazyGroupHeaders) return;
-
-    for (int32_t g = 0; g < groupCount; g++) scoreGroup(g);
-    if (useFrontierBound && !docsEnum_.hasGroupTable() && docsEnum_.hasTermImpacts()) {
-      groupUpper[0] = globalMax; // The headerless group's frontier is the term frontier.
-    }
-    buildGroupSuffix();
-    globalMax = groupSuffixUpper[0];
-  }
-
-  void buildSparse(MemPool& pool_, DocsEnumMeta& docsEnum_, float boost_) {
-    pool = &pool_;
-    docsEnum = &docsEnum_;
-    simScorer = nullptr;
-    boost = boost_;
-    useFrontierBound = true;
-    sparse = true;
     globalMax = 0.0f;
     count = docsEnum_.numImpactBlocks();
     groupCount = docsEnum_.numImpactGroups();

@@ -420,7 +420,7 @@ message Query {
     DisMaxQuery dis_max = 25;       // best query score plus tie times the other scores
     PluginQuery plugin = 26;        // a query type registered by a compiled-in plugin
     ToParentQuery to_parent = 27;   // reduces child matches onto their owners
-    SparseQuery sparse = 29;        // sparse dot-product query over f16 postings
+    SparseQuery sparse = 29;        // sparse dot-product query
   }
 }
 
@@ -666,16 +666,14 @@ message PluginQuery {
   map<string, Val> params = 2;
 }
 
-// Sparse dot-product query over a sparse_vector field.  Each term's weight
-// is f16-encoded in the postings freq slot; the scorer computes
-// sum(q_w * decode_f16(doc_freq)).  Accepts either a string-keyed map
-// ({"field": "splade", "vector": {"apple": 1.42}}) or integer-indexed
-// parallel arrays ({"field": "splade", "indices": [104], "values": [1.42]}).
+// Dot product over a sparse_vector field. Supply either a nonempty query map
+// or nonempty parallel arrays. Weights are finite and nonnegative. Dimensions
+// must be unique, including dimensions with zero weight.
 message SparseQuery {
-  string field = 1;
-  map<string, float> vector = 2;
-  repeated int32 indices = 3;
-  repeated float values = 4;
+  string field = 1; // The sparse_vector field to search.
+  map<string, float> query = 2; // Dimension names and their query weights.
+  repeated uint32 indices = 3; // Dimension ids, equivalent to their shortest decimal names.
+  repeated float values = 4; // Query weights in the same order as indices.
 }
 
 // Matches documents whose field value falls in the given range.  All bounds
@@ -2750,16 +2748,16 @@ message FieldDef {
   optional FieldClass type = 2; // required unless inherited from parent
 
   // Index acceleration. Numeric Match/Range and geographic predicates can
-  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP require MATCH;
-  // STRING columns alone do not provide term-query support.
+  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR require MATCH.
   enum IndexMode {
     NONE = 0;    // no index
-    MATCH = 1;   // term index for STRING/TEXT/ID, including term ranges
+    MATCH = 1;   // term or dimension index
     RANGE = 2;   // numeric Match/Range, GEO_POINT or range-field predicates; requires column=true
   }
 
-  // Unset inherits, falling back to MATCH for STRING/TEXT/ID and NONE
-  // for other types. Other type/mode combinations are rejected.
+  // Unset inherits, falling back to MATCH for STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR, and NONE for other types.
   optional IndexMode index = 3;
 
   optional bool column = 4;      // store values in a per-field column

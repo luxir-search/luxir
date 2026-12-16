@@ -1076,7 +1076,9 @@ private:
         int64_t df = std::min<int64_t>(field.record->docsWithField, totals.sumDocFreq - totals.numTerms + 1);
         if (df > 1) {
           docs += std::min<int64_t>(df, seg.numLive);
-          deltas += externalPositionBound(df, df + totals.sumTotalTermFreq - totals.sumDocFreq);
+          if (FieldType::hasPositions(flags)) {
+            deltas += externalPositionBound(df, df + totals.sumTotalTermFreq - totals.sumDocFreq);
+          }
         }
       } while (i < sorted.size() && (!last || lo(sorted[i]) <= *last));
       if (mixed) maximum = std::max(maximum, postingWorkspaceBytes(flags, i > begin + 1 ? i - begin : 0,
@@ -1309,7 +1311,9 @@ private:
       if (const auto* stored = info.stored()) fieldWork = std::max<int64_t>(fieldWork, stored->numChunks);
       const auto& totals = info.indexedTotals();
       work += totals.numTerms * TERM_WORK;
-      fieldWork = std::max(fieldWork, totals.sumTotalTermFreq);
+      // Only position streams have work proportional to the number of occurrences.
+      fieldWork = std::max(fieldWork, FieldType::hasPositions(info.flags)
+          ? totals.sumTotalTermFreq : totals.sumDocFreq);
       work += fieldWork;
     }
     return work;
@@ -1329,7 +1333,7 @@ private:
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0) {
       return MergeCostModel::ORD_COL_STREAMS;
     }
-    if ((storage == FieldType::Storage::TEXT || type == FieldType::SPARSE_VECTOR) && (allFlags & FieldType::INDEX_DOCS) != 0) {
+    if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
       return MergeCostModel::TEXT_STREAMS;
     }
     if ((storage == FieldType::Storage::TERMS || storage == FieldType::Storage::VECTOR)
@@ -1849,8 +1853,7 @@ private:
         int32_t df = terms.docFreq();
         if (seg.arbitrary() && df > 1) {
           docs += std::min(df, seg.numLive);
-          int64_t tf = terms.totalTermFreq();
-          deltas += externalPositionBound(df, tf);
+          if (FieldType::hasPositions(flags)) deltas += externalPositionBound(df, terms.totalTermFreq());
         } else ++heads;
       });
       if (!mixed) return;
@@ -2534,7 +2537,7 @@ private:
       OrdColWriter ordsWriter(pool, postingsWriter, space.ordinal, allFlags, ordCollector.value());
       auto column = ordsWriter.finish(outputFieldInfo.header.indexedTotals.numTerms);
       outputFieldInfo.setColumn(column);
-    } else if (isIndexedTerms || type == FieldType::SPARSE_VECTOR) {
+    } else if (isIndexedTerms) {
       outputFieldInfo.setPresence(mergeDocsWithField(compactFields, space.ordinal, pool));
     } else if (textStorage) {
       outputFieldInfo.setPresence(preparedNorms.presence);

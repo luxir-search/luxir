@@ -636,7 +636,7 @@ public:
         if (fieldInfos[i] == nullptr) continue;
         const DecodedFieldRecord* segInfo = fieldInfos[i]->segInfos.at(segment);
         if (segInfo == nullptr) continue;
-        assert(FieldType::storage(segInfo->type) == FieldType::Storage::TEXT);
+        assert(segInfo->type == FieldType::TEXT);
 #ifndef NDEBUG
         fieldInfos[i]->assertNormsReady((size_t)segment.ord);
 #endif

@@ -4,881 +4,455 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cmath>
-#include <cstdint>
+#include <array>
+#include <format>
 #include <limits>
-#include <memory_resource>
 #include <numeric>
-#include <string>
-#include <string_view>
-#include <vector>
+#include <random>
+#include <utility>
 
-#include "luxir/api/build.h"
-#include "luxir/api/luxir_types.hpp"
-#include "luxir/util/Float16.h"
+#include "luxir/query/ParseContext.h"
+#include "luxir/query/ProtobufQueryParser.h"
+#include "luxir/reader/SkipStats.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
-#include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
-namespace build = luxir::api::build;
-
-// ---- Float16 unit tests ----
-
-TEST(Float16, roundTripExact) {
-  float exact[] = {1.0f, 0.5f, 2.0f, 0.25f, 65504.0f, 0.00006103515625f};
-  for (float v : exact) {
-    uint16_t bits = encodeF16(v);
-    float decoded = decodeF16(bits);
-    EXPECT_EQ(v, decoded) << "roundtrip failed for " << v;
-  }
-}
-
-TEST(Float16, monotonicity) {
-  uint16_t prev = 0;
-  float prevF = 0.0f;
-  for (uint16_t b = 1; b <= 0x7BFF; b++) {
-    float f = decodeF16(b);
-    ASSERT_GT(f, prevF) << "monotonicity violated at bits=" << b;
-    ASSERT_GT(b, prev);
-    prevF = f;
-    prev = b;
-  }
-}
-
-TEST(Float16, encodeMonotonic) {
-  float vals[] = {1e-7f, 1e-6f, 1e-5f, 1e-4f, 1e-3f, 0.01f, 0.1f, 0.5f,
-                  1.0f, 2.0f, 10.0f, 100.0f, 1000.0f, 65504.0f};
-  uint16_t prevBits = 0;
-  for (float v : vals) {
-    uint16_t bits = encodeF16(v);
-    ASSERT_GT(bits, prevBits) << "encode monotonicity failed at " << v;
-    prevBits = bits;
-  }
-}
-
-TEST(Float16, clampTiny) {
-  uint16_t bits = encodeF16(1e-30f);
-  EXPECT_EQ(0x0001, bits);
-  EXPECT_GT(decodeF16(bits), 0.0f);
-}
-
-TEST(Float16, clampLarge) {
-  uint16_t bits = encodeF16(100000.0f);
-  EXPECT_EQ(0x7BFF, bits);
-  EXPECT_EQ(65504.0f, decodeF16(bits));
-}
-
-TEST(Float16, nearestRounding) {
-  float onePlusEps = std::nextafter(1.0f, 2.0f);
-  uint16_t bits = encodeF16(onePlusEps);
-  EXPECT_EQ(0x3C00, bits);
-}
-
-TEST(Float16, subnormalBoundary) {
-  // 2^-24 is the smallest positive float that encodes to subnormal f16 0x0001
-  float twoNeg24 = std::ldexp(1.0f, -24);
-  uint16_t bits = encodeF16(twoNeg24);
-  EXPECT_EQ(0x0001, bits);
-
-  // 1.5 * 2^-24 rounds to 0x0001 or 0x0002
-  float oneAndHalfNeg24 = 1.5f * twoNeg24;
-  uint16_t bits2 = encodeF16(oneAndHalfNeg24);
-  EXPECT_GE(bits2, 0x0001);
-  EXPECT_LE(bits2, 0x0002);
-
-  // 2^-14 - eps: should be max subnormal (0x03FF) or min normal (0x0400)
-  float twoNeg14 = std::ldexp(1.0f, -14);
-  float justBelow = std::nextafter(twoNeg14, 0.0f);
-  uint16_t bits3 = encodeF16(justBelow);
-  EXPECT_TRUE(bits3 == 0x03FF || bits3 == 0x0400)
-      << "expected max subnormal or min normal, got 0x" << std::hex << bits3;
-
-  // 65504 should encode to 0x7BFF
-  EXPECT_EQ(0x7BFF, encodeF16(65504.0f));
-
-  // 65520 is above 65504, should still clamp to 0x7BFF
-  EXPECT_EQ(0x7BFF, encodeF16(65520.0f));
-}
-
-// ---- Integration tests ----
+using namespace std::string_view_literals;
 
 namespace {
 
-void addJsonDoc(CollectionHelper::UpdateBuilder& update, std::string_view json) {
-  update.addRaw([json](api::Map& doc, std::pmr::memory_resource& mr) {
+using Batch = CollectionHelper::UpdateBuilder;
+using FC = api::FieldDef::FieldClass;
+using Hit = std::pair<std::string, float>;
+
+void addDoc(Batch& batch, std::string_view json) {
+  batch.addRaw([&](api::Map& doc, auto& mr) {
     std::string error;
-    if (!api::read_json(doc, json, mr, &error)) {
-      throw std::runtime_error("bad test JSON: " + error);
-    }
+    ASSERT_TRUE(api::read_json(doc, json, mr, &error)) << error;
   });
 }
 
-struct ScoredDoc {
-  std::string id;
-  float score;
-};
-
-std::vector<ScoredDoc> querySparse(
-    SearchEngine& engine, std::string_view field,
-    std::initializer_list<std::pair<std::string_view, float>> terms,
-    int limit = 10, std::string_view collection = "main") {
-  auto req = localReq(engine);
-  auto& cur = req->collection(collection).topDocs("q");
-  auto& mr = cur.mr();
-
-  auto& sq = cur.rawQuery().kind.emplace<api::SparseQuery>();
-  sq.field = build::arenaStr(mr, field);
-
-  using MapPair = std::pair<std::string_view, float>;
-  size_t n = terms.size();
-  auto* pairs = (MapPair*)mr.allocate(sizeof(MapPair) * n, alignof(MapPair));
-  size_t i = 0;
-  for (auto& [t, w] : terms) {
-    new (&pairs[i]) MapPair(build::arenaStr(mr, t), w);
-    i++;
-  }
-  sq.vector = api::map_view<std::string_view, float>(
-      std::span<const MapPair>(pairs, n));
-
-  cur.getScores().fields({"id"}).limit(limit);
-  req->execute();
-
-  std::vector<ScoredDoc> result;
-  if (!req->ok()) return result;
-
-  const auto* dl = req->docList("q");
-  if (!dl || dl->row_count == 0) return result;
-
-  const auto* idCol = dl->columns.find("id");
-  const auto* scoreCol = dl->columns.find("_score_");
-  if (!idCol || !scoreCol) return result;
-
-  const auto& ids = std::get<api::ColStr>(idCol->kind).v;
-  const auto& scores = std::get<api::ColFloat>(scoreCol->kind).v;
-  for (int j = 0; j < dl->row_count; j++) {
-    result.push_back({std::string(ids[j]), scores[j]});
-  }
-  return result;
-}
-
-std::vector<ScoredDoc> querySparsePar(
-    SearchEngine& engine, std::string_view field,
-    std::span<const int32_t> indices, std::span<const float> values,
-    int limit = 10, std::string_view collection = "main") {
-  auto req = localReq(engine);
-  auto& cur = req->collection(collection).topDocs("q");
-  auto& mr = cur.mr();
-
-  auto& sq = cur.rawQuery().kind.emplace<api::SparseQuery>();
-  sq.field = build::arenaStr(mr, field);
-
-  auto* idxBuf = build::allocArray(sq.indices, indices.size(), mr);
-  std::copy(indices.begin(), indices.end(), idxBuf);
-  auto* valBuf = build::allocArray(sq.values, values.size(), mr);
-  std::copy(values.begin(), values.end(), valBuf);
-
-  cur.getScores().fields({"id"}).limit(limit);
-  req->execute();
-
-  std::vector<ScoredDoc> result;
-  if (!req->ok()) return result;
-
-  const auto* dl = req->docList("q");
-  if (!dl || dl->row_count == 0) return result;
-
-  const auto* idCol = dl->columns.find("id");
-  const auto* scoreCol = dl->columns.find("_score_");
-  if (!idCol || !scoreCol) return result;
-
-  const auto& ids = std::get<api::ColStr>(idCol->kind).v;
-  const auto& scores = std::get<api::ColFloat>(scoreCol->kind).v;
-  for (int j = 0; j < dl->row_count; j++) {
-    result.push_back({std::string(ids[j]), scores[j]});
-  }
-  return result;
-}
-
-std::string queryError(
-    SearchEngine& engine, std::string_view field,
-    std::initializer_list<std::pair<std::string_view, float>> terms,
-    std::string_view collection = "main") {
-  auto req = localReq(engine);
-  auto& cur = req->collection(collection).topDocs("q");
-  auto& mr = cur.mr();
-
-  auto& sq = cur.rawQuery().kind.emplace<api::SparseQuery>();
-  sq.field = build::arenaStr(mr, field);
-
-  using MapPair = std::pair<std::string_view, float>;
-  size_t n = terms.size();
-  auto* pairs = (MapPair*)mr.allocate(sizeof(MapPair) * n, alignof(MapPair));
-  size_t i = 0;
-  for (auto& [t, w] : terms) {
-    new (&pairs[i]) MapPair(build::arenaStr(mr, t), w);
-    i++;
-  }
-  sq.vector = api::map_view<std::string_view, float>(
-      std::span<const MapPair>(pairs, n));
-
-  cur.fields({"id"}).limit(10);
-  req->execute();
-  return req->errorMsg();
-}
-
-float dotProduct(
-    const std::vector<std::pair<std::string, float>>& docVec,
-    const std::vector<std::pair<std::string, float>>& queryVec) {
-  float sum = 0.0f;
-  for (const auto& [qt, qw] : queryVec) {
-    for (const auto& [dt, dw] : docVec) {
-      if (qt == dt) {
-        sum += qw * decodeF16(encodeF16(dw));
-        break;
+void expectHits(LocalReq& req, std::span<const Hit> expected, std::string_view op = "q",
+                size_t limit = SIZE_MAX) {
+  req.execute(1);
+  ASSERT_TRUE(req.ok()) << req.errorMsg();
+  const auto* docs = req.docList(op);
+  ASSERT_NE(nullptr, docs);
+  size_t count = std::min(expected.size(), limit);
+  ASSERT_EQ(count, (size_t)docs->row_count);
+  if (count == 0) return;
+  const auto* idColumn = docs->columns.find("id");
+  const auto* scoreColumn = docs->columns.find("_score_");
+  ASSERT_NE(nullptr, idColumn);
+  ASSERT_NE(nullptr, scoreColumn);
+  auto ids = std::get<api::ColStr>(idColumn->kind).v;
+  auto scores = std::get<api::ColFloat>(scoreColumn->kind).v;
+  ASSERT_EQ(count, ids.size());
+  ASSERT_EQ(count, scores.size());
+  EXPECT_TRUE(std::ranges::is_sorted(scores, std::greater{}));
+  if (limit != SIZE_MAX) {
+    for (size_t i = 0; i < count; ++i) {
+      float score = expected[i].second;
+      EXPECT_EQ(score, scores[i]) << i;
+      if ((i == 0 || expected[i - 1].second != score)
+          && (i + 1 == expected.size() || expected[i + 1].second != score)) {
+        EXPECT_EQ(expected[i].first, ids[i]) << i;
       }
     }
+    return;
   }
-  return sum;
+  std::vector<Hit> actual;
+  for (size_t i = 0; i < count; ++i) actual.emplace_back(ids[i], scores[i]);
+  std::ranges::sort(actual);
+  auto sorted = std::vector<Hit>(expected.begin(), expected.end());
+  std::ranges::sort(sorted);
+  EXPECT_EQ(sorted, actual);
 }
-
-} // namespace
 
 class SparseVectorTest : public LuxirTest {
 protected:
   void SetUp() override {
     LuxirTest::SetUp();
-    SchemaBuilder sb;
-    auto& sv = sb.field("sv");
-    sv.type = api::FieldDef::FieldClass::SPARSE_VECTOR;
-    auto& tag = sb.field("tag_s");
-    tag.type = api::FieldDef::FieldClass::STRING;
-    tag.index = api::FieldDef_::IndexMode::MATCH;
-    auto& body = sb.field("body_w");
-    body.type = api::FieldDef::FieldClass::TEXT;
-    sb.set(*luxirNode->getCollection("main"));
+    CollectionHelper ch;
+    SchemaBuilder schema;
+    schema.field("sv").type = FC::SPARSE_VECTOR;
+    schema.field("items").type = FC::NESTED;
+    schema.field("items.sv").type = FC::SPARSE_VECTOR;
+    schema.set(ch.collection());
+  }
+
+  void search(CollectionHelper& ch, std::string_view json, std::initializer_list<Hit> expected) {
+    auto req = localReq(ch.getSearchEngine());
+    auto& cur = req->topDocs().fields({"id"}).getScores();
+    std::string error;
+    ASSERT_TRUE(api::read_json(cur.rawQuery(), json, cur.mr(), &error)) << error;
+    expectHits(*req, expected);
   }
 };
 
-TEST_F(SparseVectorTest, stringMapBasic) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": 1.0, "banana": 2.0}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"apple": 3.0, "cherry": 1.5}})");
-  addJsonDoc(b, R"({"id": "3", "sv": {"banana": 1.0}})");
-  b.commit();
-  helper.submit(b);
+TEST_F(SparseVectorTest, exhaustiveTopKAndPartitionedMerge) {
+  CollectionHelper ch;
+  auto writer = ch.getIndexWriter();
+  writer->setMergeFactor(1000);
+  writer->termPartitionMinBytes = writer->termPartitionMinRangeBytes = 1;
+  writer->termPartitionMaxRanges = 4;
 
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"apple", 1.0f}});
-  ASSERT_EQ(2u, results.size());
-  EXPECT_EQ("2", results[0].id);
-  EXPECT_EQ("1", results[1].id);
-  EXPECT_NEAR(decodeF16(encodeF16(3.0f)), results[0].score, 1e-3f);
-  EXPECT_NEAR(decodeF16(encodeF16(1.0f)), results[1].score, 1e-3f);
-}
-
-TEST_F(SparseVectorTest, dotProductScoring) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"a": 2.0, "b": 3.0, "c": 1.0}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"a": 1.0, "b": 1.0}})");
-  addJsonDoc(b, R"({"id": "3", "sv": {"c": 5.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv",
-      {{"a", 1.0f}, {"b", 2.0f}, {"c", 0.5f}});
-  ASSERT_EQ(3u, results.size());
-  EXPECT_EQ("1", results[0].id);
-  EXPECT_EQ("2", results[1].id);
-  EXPECT_EQ("3", results[2].id);
-
-  std::vector<std::pair<std::string, float>> qvec = {{"a", 1.0f}, {"b", 2.0f}, {"c", 0.5f}};
-  float expected1 = dotProduct({{"a", 2.0f}, {"b", 3.0f}, {"c", 1.0f}}, qvec);
-  float expected2 = dotProduct({{"a", 1.0f}, {"b", 1.0f}}, qvec);
-  float expected3 = dotProduct({{"c", 5.0f}}, qvec);
-  EXPECT_NEAR(expected1, results[0].score, 0.05f);
-  EXPECT_NEAR(expected2, results[1].score, 0.05f);
-  EXPECT_NEAR(expected3, results[2].score, 0.05f);
-}
-
-TEST_F(SparseVectorTest, parallelArrayFormat) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"indices": [100, 200], "values": [1.5, 2.5]}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"indices": [100, 300], "values": [3.0, 1.0]}})");
-  b.commit();
-  helper.submit(b);
-
-  int32_t indices[] = {100};
-  float values[] = {1.0f};
-  auto results = querySparsePar(helper.getSearchEngine(), "sv",
-      std::span(indices), std::span(values));
-  ASSERT_EQ(2u, results.size());
-  EXPECT_EQ("2", results[0].id);
-  EXPECT_EQ("1", results[1].id);
-}
-
-TEST_F(SparseVectorTest, parallelArrayIntValues) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"indices": [1, 2], "values": [1, 2]}})");
-  b.commit();
-  helper.submit(b);
-
-  int32_t indices[] = {1, 2};
-  float values[] = {1.0f, 1.0f};
-  auto results = querySparsePar(helper.getSearchEngine(), "sv",
-      std::span(indices), std::span(values));
-  ASSERT_EQ(1u, results.size());
-  EXPECT_EQ("1", results[0].id);
-  EXPECT_GT(results[0].score, 0.0f);
-}
-
-TEST_F(SparseVectorTest, emptyVector) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": 1.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"zzz", 1.0f}});
-  EXPECT_EQ(0u, results.size());
-}
-
-TEST_F(SparseVectorTest, nullFieldValue) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": null})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"apple": 1.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"apple", 1.0f}});
-  ASSERT_EQ(1u, results.size());
-  EXPECT_EQ("2", results[0].id);
-}
-
-TEST_F(SparseVectorTest, indexErrorNegativeWeight) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": -1.0}})");
-  b.commit();
-  auto result = helper.submit(b);
-  EXPECT_FALSE(result.success);
-}
-
-TEST_F(SparseVectorTest, indexErrorZeroWeightOmitted) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": 0.0, "banana": 1.0}})");
-  b.commit();
-  auto result = helper.submit(b);
-  EXPECT_TRUE(result.success);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"apple", 1.0f}});
-  EXPECT_EQ(0u, results.size());
-  results = querySparse(helper.getSearchEngine(), "sv", {{"banana", 1.0f}});
-  ASSERT_EQ(1u, results.size());
-}
-
-TEST_F(SparseVectorTest, indexErrorMismatchedLengths) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"indices": [1, 2], "values": [1.0]}})");
-  b.commit();
-  auto result = helper.submit(b);
-  EXPECT_FALSE(result.success);
-}
-
-TEST_F(SparseVectorTest, indexErrorNanWeight) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": "NaN"}})");
-  b.commit();
-  auto result = helper.submit(b);
-  EXPECT_FALSE(result.success);
-}
-
-TEST_F(SparseVectorTest, indexErrorInfWeight) {
-  CollectionHelper helper;
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "1", "sv": {"apple": 1e38}})");
-    b.commit();
-    auto result = helper.submit(b);
-    // 1e38 is a valid finite float, it should succeed (clamped to f16 max)
-    EXPECT_TRUE(result.success);
+  constexpr int dims = 300;
+  constexpr int perSegment = 4096;
+  std::mt19937 docRng(418);
+  std::vector<std::vector<std::pair<uint32_t, int>>> vectors;
+  Batch deletes;
+  size_t live = 0;
+  for (int seg = 0; seg < 3; ++seg) {
+    Batch batch;
+    for (int row = 0; row < perSegment; ++row) {
+      int i = seg * perSegment + row;
+      auto id = std::to_string(i);
+      int peak = i == 1 ? 100 : i == 3 * perSegment - 1 ? 101 : 1;
+      std::string json = std::format(R"({{"id":"{}","tag_s":"{}","sv":{{"peak":{},"base":1)",
+                                     id, i % 3 != 0 ? "keep" : "other", peak);
+      auto& dimsAndWeights = vectors.emplace_back();
+      std::array<bool, dims> seen{};
+      size_t features = 3 + docRng() % 36;
+      while (dimsAndWeights.size() < features) {
+        uint32_t vocabulary = docRng() % 4 == 0 ? dims : 16;
+        uint32_t dim = (uint32_t)(docRng() % vocabulary);
+        if (std::exchange(seen[dim], true)) continue;
+        int weight = 1 + (int)(docRng() % 1024);
+        dimsAndWeights.emplace_back(dim, weight);
+        json += std::format(R"(,"{}":{})", dim, weight);
+      }
+      addDoc(batch, json + "}}");
+      if (i % 103 == 0) deletes.remove(id);
+      else ++live;
+    }
+    ASSERT_TRUE(ch.submit(batch.commit()).success);
   }
-}
+  addDoc(deletes, R"({"id":"present","sv":{}})");
+  ASSERT_TRUE(ch.submit(deletes.commit()).success);
+  ASSERT_EQ(4u, ch.durableSegmentCount());
 
-TEST_F(SparseVectorTest, queryErrorOnNonSparseField) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "tag_s": "hello"})");
-  b.commit();
-  helper.submit(b);
+  auto check = [&] {
+    std::mt19937 queryRng(2026);
+    std::array<uint32_t, dims> ids;
+    std::iota(ids.begin(), ids.end(), 0u);
+    for (size_t queryOrd = 0; queryOrd <= 36; ++queryOrd) {
+      size_t width = queryOrd == 36 ? dims : 1 + queryOrd % 30;
+      std::ranges::shuffle(ids, queryRng);
+      auto indices = std::span(ids).first(width);
+      std::array<float, dims> weights;
+      std::array<float, dims> byDimension{};
+      for (size_t i = 0; i < width; ++i) {
+        byDimension[indices[i]] = weights[i] = (float)(1 + queryRng() % 31);
+      }
+      // Each product and every sum, including the boost, is exactly representable.
+      std::array<std::vector<Hit>, 2> expected;
+      for (size_t doc = 0; doc < vectors.size(); ++doc) {
+        if (doc % 103 == 0) continue;
+        float dot = 0;
+        for (auto [dim, weight] : vectors[doc]) dot += byDimension[dim] * weight;
+        if (dot == 0) continue;
+        expected[0].emplace_back(std::to_string(doc), 2 * dot);
+        if (doc % 3 != 0) expected[1].push_back(expected[0].back());
+      }
+      for (int filtered : {0, 1}) {
+        auto& hits = expected[filtered];
+        std::ranges::sort(hits, std::greater{}, &Hit::second);
+        for (int k : {1, 10, 100}) {
+          SCOPED_TRACE(std::format("query={} filter={} k={}", queryOrd, filtered, k));
+          auto req = localReq(ch.getSearchEngine());
+          auto& cur = req->topDocs().fields({"id"}).getScores().limit(k).countLimit(1);
+          auto query = qb::sparseArrays(cur.mr(), "sv", indices, std::span(weights).first(width));
+          cur.rawQuery() = qb::boost(cur.mr(), query, 2.0f);
+          if (filtered) cur.filter(qb::match(cur.mr(), "tag_s", "keep"));
+          expectHits(*req, hits, "q", (size_t)k);
+        }
+      }
+    }
+  };
+  check();
 
-  auto err = queryError(helper.getSearchEngine(), "tag_s", {{"hello", 1.0f}});
-  EXPECT_NE(std::string::npos, err.find("non-sparse_vector"));
-}
-
-TEST_F(SparseVectorTest, queryErrorNegativeWeight) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": 1.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto err = queryError(helper.getSearchEngine(), "sv", {{"apple", -1.0f}});
-  EXPECT_FALSE(err.empty());
-}
-
-TEST_F(SparseVectorTest, queryErrorInfWeight) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": 1.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto err = queryError(helper.getSearchEngine(), "sv",
-      {{"apple", std::numeric_limits<float>::infinity()}});
-  EXPECT_FALSE(err.empty());
-}
-
-TEST_F(SparseVectorTest, queryZeroWeightOmitted) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": 1.0, "banana": 2.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv",
-      {{"apple", 0.0f}, {"banana", 1.0f}});
-  ASSERT_EQ(1u, results.size());
-  EXPECT_NEAR(decodeF16(encodeF16(2.0f)), results[0].score, 0.01f);
-}
-
-TEST_F(SparseVectorTest, multiSegmentSearch) {
-  CollectionHelper helper;
-
+  Batch merge;
+  ASSERT_TRUE(ch.submit(merge.commit(true, 1)).success);
+  ASSERT_EQ(1u, ch.durableSegmentCount());
+  auto reader = writer->snapshots.readers.getReader();
+  const auto* field = reader->field("sv").at(0);
+  ASSERT_NE(nullptr, field);
+  ASSERT_NE(nullptr, field->terms());
+  ASSERT_GT(field->terms()->runs.size(), 1u);
+  EXPECT_EQ(FieldType::SPARSE_VECTOR, field->type);
+  EXPECT_EQ(FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS, field->flags);
+  check();
+  // Competitive hits on either side of the cold middle group.
   {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "1", "sv": {"cat": 2.0, "dog": 1.0}})");
-    b.commit();
-    helper.submit(b);
+    SkipStatsScope stats;
+    auto req = localReq(ch.getSearchEngine());
+    auto& cur = req->topDocs().fields({"id"}).getScores().limit(1).countLimit(1);
+    cur.rawQuery() = qb::sparse(cur.mr(), "sv", {{"peak", 1}, {"base", 1}});
+    expectHits(*req, std::array<Hit, 1>{{{std::to_string(3 * perSegment - 1), 102}}});
+    EXPECT_GT(SkipStats::maxScoreDeadOuterJumps, 0);
   }
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "2", "sv": {"cat": 1.0, "fish": 3.0}})");
-    b.commit();
-    helper.submit(b);
-  }
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "3", "sv": {"dog": 4.0}})");
-    b.commit();
-    helper.submit(b);
-  }
-
-  auto results = querySparse(helper.getSearchEngine(), "sv",
-      {{"cat", 1.0f}, {"dog", 1.0f}});
-  ASSERT_EQ(3u, results.size());
-  EXPECT_EQ("3", results[0].id);
-  EXPECT_EQ("1", results[1].id);
-  EXPECT_EQ("2", results[2].id);
-}
-
-TEST_F(SparseVectorTest, afterMerge) {
-  CollectionHelper helper;
-
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "1", "sv": {"x": 1.0}})");
-    b.commit();
-    helper.submit(b);
-  }
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "2", "sv": {"x": 2.0}})");
-    b.commit();
-    helper.submit(b);
-  }
-
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "3", "sv": {"x": 3.0}})");
-    b.commit(false, 1);
-    helper.submit(b);
-  }
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"x", 1.0f}});
-  ASSERT_EQ(3u, results.size());
-  EXPECT_EQ("3", results[0].id);
-  EXPECT_EQ("2", results[1].id);
-  EXPECT_EQ("1", results[2].id);
-}
-
-TEST_F(SparseVectorTest, withDeletions) {
-  CollectionHelper helper;
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "1", "sv": {"term": 10.0}})");
-    addJsonDoc(b, R"({"id": "2", "sv": {"term": 5.0}})");
-    addJsonDoc(b, R"({"id": "3", "sv": {"term": 1.0}})");
-    b.commit();
-    helper.submit(b);
-  }
-
-  helper.deleteById("1");
-  helper.commit();
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"term", 1.0f}});
-  ASSERT_EQ(2u, results.size());
-  EXPECT_EQ("2", results[0].id);
-  EXPECT_EQ("3", results[1].id);
-}
-
-TEST_F(SparseVectorTest, withFilter) {
-  CollectionHelper helper;
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "1", "sv": {"word": 10.0}, "tag_s": "A"})");
-    addJsonDoc(b, R"({"id": "2", "sv": {"word": 5.0}, "tag_s": "B"})");
-    addJsonDoc(b, R"({"id": "3", "sv": {"word": 1.0}, "tag_s": "A"})");
-    b.commit();
-    helper.submit(b);
-  }
-
-  auto req = localReq(helper.getSearchEngine());
-  auto& cur = req->collection("main").topDocs("q");
-  auto& mr = cur.mr();
-
-  cur.rawQuery() = qb::sparse(mr, "sv", {{"word", 1.0f}});
-  cur.filter(qb::match(mr, "tag_s", "A"));
-  cur.getScores().fields({"id"}).limit(10);
-  req->execute();
+  auto req = localReq(ch.getSearchEngine());
+  req->topDocs().existsQuery("sv").countLimit().limit(0);
+  req->execute(1);
   ASSERT_TRUE(req->ok()) << req->errorMsg();
-
-  const auto* dl = req->docList("q");
-  ASSERT_NE(nullptr, dl);
-  ASSERT_EQ(2, dl->row_count);
-  const auto& ids = std::get<api::ColStr>(dl->columns.at("id").kind).v;
-  EXPECT_EQ("1", ids[0]);
-  EXPECT_EQ("3", ids[1]);
+  EXPECT_EQ(live + 1, (size_t)req->getMatchCount());
 }
 
-TEST_F(SparseVectorTest, overwriteDoc) {
-  CollectionHelper helper;
-  {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, R"({"id": "1", "sv": {"term": 1.0}})");
-    b.commit();
-    helper.submit(b);
+TEST_F(SparseVectorTest, sharedDimensionsAndLongKeys) {
+  CollectionHelper ch;
+  ch.getIndexWriter()->termPartitionMinBytes = INT64_MAX;
+  ch.getIndexWriter()->setMergeFactor(1000);
+  Batch map, arrays, empty, zeros;
+  std::string longKeys;
+  for (int len = 250; len <= 255; ++len) {
+    longKeys += std::format(R"(,"{}":{})", std::string(len, 'x'), len);
   }
+  addDoc(map, R"({"id":"map","sv":{"104":2,"0104":7,"0":4,"4294967295":8,"indices":3,"values":1)" + longKeys + "}}");
+  addDoc(arrays, R"({"id":"ids","sv":{"indices":[104,0,4294967295],"values":[1,2,4]}})");
+  addDoc(empty, R"({"id":"empty","sv":{}})");
+  addDoc(empty, R"({"id":"arrays","sv":{"indices":[],"values":[]}})");
+  addDoc(zeros, R"({"id":"zeros","sv":{"x":0}})");
+  addDoc(zeros, R"({"id":"null","sv":null})");
+  ASSERT_TRUE(ch.submit(empty.commit()).success);
+  search(ch, R"({"exists":{"field":"sv"}})", {{"empty", 1}, {"arrays", 1}});
+  search(ch, R"({"match":{"sv":"x"}})", {});
+  ASSERT_TRUE(ch.submit(zeros.commit(true, 1)).success);
+  ASSERT_EQ(1u, ch.durableSegmentCount());
+  search(ch, R"({"exists":{"field":"sv"}})", {{"empty", 1}, {"arrays", 1}, {"zeros", 1}});
+  search(ch, R"({"match":{"sv":"x"}})", {});
+  for (auto* batch : {&map, &arrays}) ASSERT_TRUE(ch.submit(batch->commit()).success);
 
-  {
-    CollectionHelper::UpdateBuilder b;
-    b.overwrite();
-    addJsonDoc(b, R"({"id": "1", "sv": {"term": 10.0}})");
-    b.commit();
-    helper.submit(b);
-  }
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"term", 1.0f}});
-  ASSERT_EQ(1u, results.size());
-  EXPECT_EQ("1", results[0].id);
-  EXPECT_NEAR(decodeF16(encodeF16(10.0f)), results[0].score, 0.1f);
-}
-
-TEST_F(SparseVectorTest, manyTermsPerDoc) {
-  CollectionHelper helper;
-  std::string json = R"({"id": "1", "sv": {)";
-  for (int i = 0; i < 100; i++) {
-    if (i > 0) json += ", ";
-    json += "\"t" + std::to_string(i) + "\": " + std::to_string(1.0f + i * 0.1f);
-  }
-  json += "}}";
-
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, json);
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv",
-      {{"t0", 1.0f}, {"t50", 1.0f}, {"t99", 1.0f}});
-  ASSERT_EQ(1u, results.size());
-  EXPECT_EQ("1", results[0].id);
-  EXPECT_GT(results[0].score, 0.0f);
-}
-
-TEST_F(SparseVectorTest, manyDocsTopK) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  for (int i = 0; i < 50; i++) {
-    std::string json = R"({"id": ")" + std::to_string(i) +
-        R"(", "sv": {"common": )" + std::to_string(0.1f + i * 0.2f) + "}}";
-    addJsonDoc(b, json);
-  }
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv",
-      {{"common", 1.0f}}, 5);
-  ASSERT_EQ(5u, results.size());
-  for (size_t i = 1; i < results.size(); i++) {
-    EXPECT_GE(results[i-1].score, results[i].score);
-  }
-  EXPECT_EQ("49", results[0].id);
-}
-
-TEST_F(SparseVectorTest, parallelArrayAndStringMapSameField) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"apple": 2.0, "banana": 1.0}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"indices": [100], "values": [3.0]}})");
-  b.commit();
-  helper.submit(b);
-
-  auto r1 = querySparse(helper.getSearchEngine(), "sv", {{"apple", 1.0f}});
-  ASSERT_EQ(1u, r1.size());
-  EXPECT_EQ("1", r1[0].id);
-
-  int32_t idx[] = {100};
-  float val[] = {1.0f};
-  auto r2 = querySparsePar(helper.getSearchEngine(), "sv",
-      std::span(idx), std::span(val));
-  ASSERT_EQ(1u, r2.size());
-  EXPECT_EQ("2", r2[0].id);
-}
-
-TEST_F(SparseVectorTest, stringMapKeysNamedValuesIndices) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"values": 1.2, "ethics": 0.9}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"indices": 2.5, "other": 0.5}})");
-  b.commit();
-  auto result = helper.submit(b);
-  EXPECT_TRUE(result.success) << "Should index docs with 'values'/'indices' string keys";
-
-  auto r1 = querySparse(helper.getSearchEngine(), "sv", {{"values", 1.0f}});
-  ASSERT_EQ(1u, r1.size());
-  EXPECT_EQ("1", r1[0].id);
-
-  auto r2 = querySparse(helper.getSearchEngine(), "sv", {{"indices", 1.0f}});
-  ASSERT_EQ(1u, r2.size());
-  EXPECT_EQ("2", r2[0].id);
-}
-
-TEST_F(SparseVectorTest, queryViaJson) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"term_a": 2.0}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"term_a": 1.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto req = localReq(helper.getSearchEngine());
-  auto& cur = req->collection("main").topDocs("q");
-  std::pmr::memory_resource& mr = cur.mr();
-
-  std::string_view queryJson = R"({"sparse": {"field": "sv", "vector": {"term_a": 1.5}}})";
-  api::Query parsed;
-  std::string error;
-  if (!api::read_json(parsed, queryJson, mr, &error)) {
-    FAIL() << "Failed to parse query JSON: " << error;
-  }
-  cur.rawQuery() = parsed;
-  cur.getScores().fields({"id"}).limit(10);
-  req->execute();
-  ASSERT_TRUE(req->ok()) << req->errorMsg();
-
-  const auto* dl = req->docList("q");
-  ASSERT_NE(nullptr, dl);
-  ASSERT_EQ(2, dl->row_count);
-  const auto& ids = std::get<api::ColStr>(dl->columns.at("id").kind).v;
-  const auto& scores = std::get<api::ColFloat>(dl->columns.at("_score_").kind).v;
-  EXPECT_EQ("1", ids[0]);
-  EXPECT_EQ("2", ids[1]);
-  EXPECT_NEAR(1.5f * decodeF16(encodeF16(2.0f)), scores[0], 0.05f);
-  EXPECT_NEAR(1.5f * decodeF16(encodeF16(1.0f)), scores[1], 0.05f);
-}
-
-TEST_F(SparseVectorTest, blockMaxWandPruningMedium) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-
-  // 200 docs (> 128 = DOCS_BLOCK_SIZE) to ensure impact blocks are written
-  for (int i = 0; i < 200; i++) {
-    std::string json = R"({"id": "lo)" + std::to_string(i) +
-        R"(", "sv": {"common": 0.1, "rare": 0.01}})";
-    addJsonDoc(b, json);
-  }
-  addJsonDoc(b, R"({"id": "hi", "sv": {"common": 0.1, "rare": 50.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv",
-      {{"common", 0.1f}, {"rare", 1.0f}}, 1);
-  ASSERT_GE(results.size(), 1u);
-  EXPECT_EQ("hi", results[0].id);
-}
-
-TEST_F(SparseVectorTest, blockMaxWandPruningLarge) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-
-  // 5000 docs (> 4096 = L1 group boundary) to exercise L1 group impacts.
-  // Each doc gets a distinct weight so the top-K ranking is unambiguous.
-  for (int i = 0; i < 5000; i++) {
-    float w = 0.01f + (float)i * 0.01f;
-    std::string json = R"({"id": "d)" + std::to_string(i) +
-        R"(", "sv": {"term": )" + std::to_string(w) + "}}";
-    addJsonDoc(b, json);
-  }
-  // One high-scoring doc
-  addJsonDoc(b, R"({"id": "best", "sv": {"term": 500.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv",
-      {{"term", 1.0f}}, 5);
-  ASSERT_GE(results.size(), 1u);
-  EXPECT_EQ("best", results[0].id);
-  EXPECT_NEAR(decodeF16(encodeF16(500.0f)), results[0].score, 1.0f);
-
-  // Verify descending order (ties allowed from f16 rounding)
-  for (size_t i = 1; i < results.size(); i++) {
-    EXPECT_GE(results[i-1].score, results[i].score);
+  for (bool merged : {false, true}) {
+    if (merged) {
+      Batch merge;
+      ASSERT_TRUE(ch.submit(merge.commit(true, 1)).success);
+      ASSERT_EQ(1u, ch.durableSegmentCount());
+    }
+    search(ch, R"({"sparse":{"field":"sv","indices":[104,0,4294967295],"values":[1,1,1]}})",
+           {{"map", 14}, {"ids", 7}});
+    search(ch, R"({"sparse":{"field":"sv","query":{"104":1,"0":1,"4294967295":1,"0104":1,"indices":1,"values":1}}})",
+           {{"map", 25}, {"ids", 7}});
+    search(ch, R"({"sparse":{"field":"sv","query":{"104":1}}})", {{"map", 2}, {"ids", 1}});
+    search(ch, R"({"match":{"sv":104}})", {{"map", 2}, {"ids", 1}});
+    search(ch, R"({"multi_match":{"fields":["sv^2"],"text":"104","mode":"combined"}})",
+           {{"map", 4}, {"ids", 2}});
+    search(ch, R"({"boolean":{"optional":[{"sparse":{"field":"sv","query":{"104":2,"0104":1}}},
+                                          {"match":{"sv":104}}]}})", {{"map", 13}, {"ids", 3}});
+    search(ch, R"({"any_of":{"field":"sv","values":[104,"0104"]}})", {{"map", 1}, {"ids", 1}});
+    search(ch, R"({"exists":{"field":"sv"}})",
+           {{"map", 1}, {"ids", 1}, {"empty", 1}, {"arrays", 1}, {"zeros", 1}});
+    search(ch, R"({"sparse":{"field":"sv","query":{"104":0}}})", {});
+    for (int len = 250; len <= 255; ++len) {
+      search(ch, std::format(R"({{"sparse":{{"field":"sv","query":{{"{}":1}}}}}})", std::string(len, 'x')),
+             {{"map", (float)len}});
+    }
   }
 }
 
-TEST_F(SparseVectorTest, f16PrecisionInScoring) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"t": 1.0002}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"t": 1.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"t", 1.0f}});
-  ASSERT_EQ(2u, results.size());
-  EXPECT_EQ(results[0].score, results[1].score);
-}
-
-TEST_F(SparseVectorTest, largeWeightClampsToF16Max) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"t": 100000.0}})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"t": 65504.0}})");
-  b.commit();
-  helper.submit(b);
-
-  auto results = querySparse(helper.getSearchEngine(), "sv", {{"t", 1.0f}});
-  ASSERT_EQ(2u, results.size());
-  EXPECT_EQ(results[0].score, results[1].score);
-  EXPECT_NEAR(65504.0f, results[0].score, 1.0f);
-}
-
-TEST_F(SparseVectorTest, sparseInBooleanWithTerm) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"term": 2.0}, "body_w": "hello world"})");
-  addJsonDoc(b, R"({"id": "2", "sv": {"term": 1.0}, "body_w": "hello"})");
-  addJsonDoc(b, R"({"id": "3", "body_w": "hello world foo"})");
-  b.commit();
-  helper.submit(b);
-
-  auto req = localReq(helper.getSearchEngine());
-  auto& cur = req->collection("main").topDocs("q");
-  auto& mr = cur.mr();
-
-  cur.rawQuery() = qb::boolean(mr,
-      {},
-      {qb::sparse(mr, "sv", {{"term", 1.0f}}),
-       qb::match(mr, "body_w", "hello")});
-  cur.getScores().fields({"id"}).limit(10);
-  req->execute();
-  ASSERT_TRUE(req->ok()) << req->errorMsg();
-
-  const auto* dl = req->docList("q");
-  ASSERT_NE(nullptr, dl);
-  EXPECT_GE(dl->row_count, 1);
-}
-
-TEST_F(SparseVectorTest, sparseWithSelectiveFilter) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  for (int i = 0; i < 50; i++) {
-    std::string tag = (i % 10 == 0) ? "rare" : "common";
-    std::string json = R"({"id": ")" + std::to_string(i) +
-        R"(", "sv": {"t": )" + std::to_string(1.0f + i * 0.1f) +
-        R"(}, "tag_s": ")" + tag + R"("})";
-    addJsonDoc(b, json);
+TEST_F(SparseVectorTest, simpleQueryUsesExactDimensionsAndWarnsOnUnsupportedSyntax) {
+  CollectionHelper ch;
+  Batch batch;
+  addDoc(batch, R"({"id":"a","sv":{"x":2,"two words":3},"body_w":"unrelated"})");
+  ASSERT_TRUE(ch.submit(batch.commit()).success);
+  search(ch, R"({"simple_query":{"q":"sv:x","fields":["body_w"]}})", {{"a", 2}});
+  search(ch, R"({"simple_query":{"q":"sv:\"two words\"","fields":["body_w"]}})", {{"a", 3}});
+  for (auto q : {"sv:x*", "sv:x~"}) {
+    auto req = localReq(ch.getSearchEngine());
+    req->topDocs().simpleQuery(q, {"body_w"}).fields({"id"}).getScores();
+    expectHits(*req, {});
+    EXPECT_TRUE(req->hasWarning("numeric_field_syntax")) << q;
   }
-  b.commit();
-  helper.submit(b);
-
-  auto req = localReq(helper.getSearchEngine());
-  auto& cur = req->collection("main").topDocs("q");
-  auto& mr = cur.mr();
-
-  cur.rawQuery() = qb::sparse(mr, "sv", {{"t", 1.0f}});
-  cur.filter(qb::match(mr, "tag_s", "rare"));
-  cur.getScores().fields({"id"}).limit(10);
-  req->execute();
-  ASSERT_TRUE(req->ok()) << req->errorMsg();
-
-  const auto* dl = req->docList("q");
-  ASSERT_NE(nullptr, dl);
-  EXPECT_EQ(5, dl->row_count);
 }
 
-TEST_F(SparseVectorTest, indexDuplicateTermRejected) {
-  CollectionHelper helper;
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id": "1", "sv": {"indices": [5, 5], "values": [1.0, 2.0]}})");
-  b.commit();
-  auto result = helper.submit(b);
-  EXPECT_FALSE(result.success);
+TEST_F(SparseVectorTest, mapAndArrayQueriesHaveTheSameIdentity) {
+  CollectionHelper ch;
+  auto schema = ch.collection().getSchema();
+  MemPool pool;
+  google::protobuf::Arena arena;
+  ParseContext context{pool, *schema, arena, CoerceContext{}, "q"};
+  ProtobufQueryParser parser(context);
+  std::pmr::monotonic_buffer_resource mr;
+  uint32_t indices[] = {2, 10};
+  float weights[] = {2.0f, 3.0f};
+  auto* map = parser.parse(qb::sparse(mr, "sv", {{"2", 2}, {"10", 3}}));
+  auto* arrays = parser.parse(qb::sparseArrays(mr, "sv", indices, weights));
+  EXPECT_TRUE(map->equals(*arrays));
+  EXPECT_EQ(map->hash(), arrays->hash());
 }
 
-TEST_F(SparseVectorTest, presenceSurvivesMerge) {
-  CollectionHelper helper;
-  for (int segment = 0; segment < 2; segment++) {
-    CollectionHelper::UpdateBuilder b;
-    addJsonDoc(b, segment == 0 ? R"({"id":"a","sv":{"x":2}})" : R"({"id":"b","sv":{"y":3}})");
-    addJsonDoc(b, segment == 0 ? R"({"id":"empty","sv":{}})" : R"({"id":"zero","sv":{"x":0}})");
-    b.commit(true, segment == 0 ? 0 : 1);
-    ASSERT_TRUE(helper.submit(b).success);
-    auto req = localReq(helper.getSearchEngine());
-    auto& op = req->collection("main").topDocs("q").fields({"id"}).limit(10);
-    op.rawQuery() = qb::exists(req->mr, "sv");
-    req->execute();
+TEST_F(SparseVectorTest, genericArraysRequireNumericElements) {
+  CollectionHelper ch;
+  for (auto invalid : {std::string_view{}, "index_string"sv, "index_float"sv, "weight_bool"sv,
+                       "weight_string"sv}) {
+    SCOPED_TRACE(invalid);
+    api::Val ids[] = {coerce::scalarVal((int64_t) 2), coerce::scalarVal((int64_t) 10)};
+    api::Val weights[] = {coerce::scalarVal((int64_t) 3), coerce::scalarVal(1.5f)};
+    if (invalid == "index_string") ids[1].kind = "10"sv;
+    if (invalid == "index_float") ids[1].kind = 10.0;
+    if (invalid == "weight_bool") weights[1].kind = true;
+    if (invalid == "weight_string") weights[1].kind = "1.5"sv;
+    Batch batch;
+    batch.addRaw([&](api::Map& doc, auto& mr) {
+      auto& sv = api::build::mapSlot<api::Val>(doc.fields, 2, "sv", mr)->kind.template emplace<api::Map>();
+      api::build::mapSlot<api::Val>(doc.fields, 2, "id", mr)->kind = "a"sv;
+      api::build::mapSlot<api::Val>(sv.fields, 2, "indices", mr)->kind = api::ArrVal{.v = ids};
+      api::build::mapSlot<api::Val>(sv.fields, 2, "values", mr)->kind = api::ArrVal{.v = weights};
+    });
+    auto result = ch.submit(batch.commit());
+    EXPECT_EQ(invalid.empty() ? 0u : 1u, result.errors.size()) << result.error_message;
+  }
+  search(ch, R"({"sparse":{"field":"sv","indices":[2,10],"values":[1,2]}})", {{"a", 6}});
+}
+
+TEST_F(SparseVectorTest, documentErrorsAndBinary16Clamps) {
+  CollectionHelper ch;
+  int i = 0;
+  for (auto value : {R"({"indices":[-2],"values":[0]})", R"({"indices":[4294967296],"values":[0]})",
+                     R"({"indices":[4,4],"values":[1,1]})", R"({"":0})", R"({"x":1,"x":1})",
+                     R"({"indices":[],"values":[1]})", R"({"indices":[2.5],"values":[0]})",
+                     R"({"indices":[1],"values":["a"]})", R"({"x":"NaN"})", R"({"x":-1e-100})", "[]"}) {
+    Batch batch;
+    addDoc(batch, std::format(R"({{"id":"bad{}","sv":{}}})", i++, value));
+    auto result = ch.submit(batch.commit());
+    ASSERT_EQ(1u, result.errors.size()) << value << " " << result.error_message;
+  }
+  for (int mb : {4, 16}) {
+    Batch batch;
+    addDoc(batch, R"({"id":"prior","sv":{"shared":3}})");
+    addDoc(batch, std::format(R"({{"id":"bad","sv":{{"shared":5,"{}":0}}}})", std::string(mb << 20, 'x')));
+    addDoc(batch, R"({"id":"good","sv":{"zero":0,"zero":1,"shared":2,"tiny":1e-40,"large":1e40,"verbatim Key":2}})");
+    auto result = ch.submit(batch.commit());
+    ASSERT_EQ(1u, result.errors.size()) << result.error_message;
+    EXPECT_EQ("bad", result.errors[0].id);
+    EXPECT_NE(std::string::npos, result.errors[0].error_message.find("maximum is 255"));
+    search(ch, R"({"match":{"sv":"shared"}})", {{"prior", 3}, {"good", 2}});
+    search(ch, R"({"sparse":{"field":"sv","query":{"tiny":1}}})", {{"good", 0x1p-24f}});
+    search(ch, R"({"sparse":{"field":"sv","query":{"large":1}}})", {{"good", 65504}});
+    search(ch, R"({"match":{"sv":"verbatim Key"}})", {{"good", 2}});
+    search(ch, R"({"match":{"sv":"verbatim key"}})", {});
+  }
+}
+
+TEST_F(SparseVectorTest, queryErrors) {
+  CollectionHelper ch;
+  Batch batch;
+  addDoc(batch, R"({"id":"a","sv":{"x":1},"body_w":"x"})");
+  ASSERT_TRUE(ch.submit(batch.commit()).success);
+  for (auto json : {
+      R"({"sparse":{"field":"sv","query":{"x":0,"x":1}}})",
+      R"({"sparse":{"field":"sv","indices":[4,4],"values":[0,1]}})",
+      R"({"sparse":{"field":"sv","indices":[4],"values":[]}})",
+      R"({"sparse":{"field":"sv","query":{"":0}}})",
+      R"({"sparse":{"field":"sv","query":{"x":-2}}})",
+      R"({"sparse":{"field":"sv"}})", R"({"sparse":{"field":"sv","query":{}}})",
+      R"({"sparse":{"field":"sv","query":{"x":1},"indices":[4],"values":[1]}})",
+      R"({"sparse":{"field":"body_w","query":{"x":1}}})",
+      R"({"prefix":{"field":"sv","prefix":"x"}})", R"({"regex":{"field":"sv","pattern":"x"}})",
+      R"({"wildcard":{"field":"sv","pattern":"x*"}})", R"({"fuzzy":{"field":"sv","term":"x"}})",
+      R"({"phrase":{"field":"sv","words":["x"]}})", R"({"phrase":{"field":"sv"}})",
+      R"({"range":{"field":"sv","gte":"x"}})",
+      R"({"match":{"field":"sv","val":"x","case_insensitive":true}})",
+      R"({"simple_query":{"q":"x","fields":["sv"]}})",
+      R"({"boost":{"query":{"sparse":{"field":"sv","query":{"x":1}}},"boost":-1}})"}) {
+    SCOPED_TRACE(json);
+    auto req = localReq(ch.getSearchEngine());
+    auto& cur = req->topDocs();
+    std::string error;
+    ASSERT_TRUE(api::read_json(cur.rawQuery(), json, cur.mr(), &error)) << error;
+    req->execute(1);
+    EXPECT_EQ(ErrorKind::INVALID_REQUEST, req->errorKind()) << req->errorMsg();
+  }
+  for (auto json : {R"({"query":{"all":true},"sort":"sv asc"})",
+                    R"({"query":{"all":true},"collapse":{"field":"sv"}})",
+                    R"({"query":{"all":true},"fields":["sv"]})",
+                    R"({"ops":{"f":{"field_facet":{"field":"sv"}}}})",
+                    R"JSON({"ops":{"f":"min(sv)"}})JSON"}) {
+    auto req = localReq(ch.getSearchEngine());
+    std::string error;
+    ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr, &error)) << error;
+    req->execute(1);
+    EXPECT_EQ(ErrorKind::INVALID_REQUEST, req->errorKind()) << json << " " << req->errorMsg();
+  }
+  for (auto json : {R"({"sparse":{"field":"sv","indices":[-2],"values":[0]}})",
+                    R"({"sparse":{"field":"sv","indices":[4294967296],"values":[0]}})"}) {
+    auto req = localReq(ch.getSearchEngine());
+    auto& cur = req->topDocs();
+    EXPECT_FALSE(api::read_json(cur.rawQuery(), json, cur.mr())) << json;
+  }
+  for (float weight : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+    auto req = localReq(ch.getSearchEngine());
+    auto& cur = req->topDocs();
+    cur.rawQuery() = qb::sparse(cur.mr(), "sv", {{"x", weight}});
+    req->execute(1);
+    EXPECT_EQ(ErrorKind::INVALID_REQUEST, req->errorKind());
+  }
+}
+
+TEST_F(SparseVectorTest, multiMatchSkipsInvalidSparseDimension) {
+  CollectionHelper ch;
+  ASSERT_TRUE(ch.index(flatdoc("id", "a", "body_w", "match"), UpdateMessage::COMMIT).success);
+  std::string query = "match " + std::string(250, 'x');
+  for (auto mode : {"per_field", "combined"}) {
+    auto req = localReq(ch.getSearchEngine());
+    auto& cur = req->topDocs().fields({"id"});
+    auto json = std::format(R"({{"multi_match":{{"fields":["body_w","sv"],"text":"{}","mode":"{}"}}}})",
+                            query, mode);
+    ASSERT_TRUE(api::read_json(cur.rawQuery(), json, cur.mr()));
+    req->execute(1);
     ASSERT_TRUE(req->ok()) << req->errorMsg();
     ASSERT_NE(nullptr, req->docList("q"));
-    EXPECT_EQ(segment + 1, req->docList("q")->row_count);
+    EXPECT_EQ(1, req->docList("q")->row_count);
   }
 }
 
-TEST_F(SparseVectorTest, nestedSparseQuery) {
-  CollectionHelper helper;
+TEST_F(SparseVectorTest, schemaErrors) {
+  for (auto option : {R"("stored":true)", R"("multi":false)", R"("column":true)",
+                      R"("index":"none")", R"("index":"range")", R"("norms":false)",
+                      R"("index_options":"freqs")", R"("long_terms":"reject")",
+                      R"("analyzer":{"tokenizer":"keyword"})", R"("variants":{"text":"text"})"}) {
+    SCOPED_TRACE(option);
+    std::pmr::monotonic_buffer_resource mr;
+    api::SchemaDef def;
+    auto json = std::format(R"({{"fields":{{"sv":{{"type":"sparse_vector",{}}}}}}})", option);
+    std::string error;
+    ASSERT_TRUE(api::read_json(def, json, mr, &error)) << error;
+    EXPECT_THROW(Schema::fromProto(def), SchemaError);
+  }
   SchemaBuilder schema;
-  schema.field("items").type = api::FieldDef::FieldClass::NESTED;
-  schema.field("items.sv").type = api::FieldDef::FieldClass::SPARSE_VECTOR;
-  schema.set(helper.collection());
-  CollectionHelper::UpdateBuilder b;
-  addJsonDoc(b, R"({"id":"a","items":[{"sv":{"x":2}},{"sv":{"x":5}}]})");
-  addJsonDoc(b, R"({"id":"b","items":[{"sv":{"y":3}},{"sv":{"x":1}}]})");
-  b.commit();
-  ASSERT_TRUE(helper.submit(b).success);
-  auto results = querySparse(helper.getSearchEngine(), "items.sv", {{"x", 1.0f}});
-  ASSERT_EQ(2u, results.size());
-  EXPECT_EQ("a", results[0].id);
-  EXPECT_FLOAT_EQ(5.0f, results[0].score);
-  EXPECT_EQ("b", results[1].id);
-  EXPECT_FLOAT_EQ(1.0f, results[1].score);
+  auto& text = schema.field("body_w");
+  text.type = FC::TEXT;
+  schema.variant(text, "sv").type = FC::SPARSE_VECTOR;
+  EXPECT_THROW(schema.build(), SchemaError);
 }
+
+TEST_F(SparseVectorTest, nestedBooleanAndFusion) {
+  CollectionHelper ch;
+  Batch batch;
+  addDoc(batch, R"({"id":"a","tag_s":"yes","items":[{"sv":{"x":2}},{"sv":{"x":4,"y":1}}]})");
+  addDoc(batch, R"({"id":"b","tag_s":"no","items":[{"sv":{"x":1}}]})");
+  ASSERT_TRUE(ch.submit(batch.commit()).success);
+  search(ch, R"({"boolean":{"required":[{"sparse":{"field":"items.sv","query":{"x":2,"y":3}},"boost":2}],
+                           "filter":[{"match":{"tag_s":"yes"}}]}})", {{"a", 22}});
+  for (int first : {2, 3}) {
+    search(ch, std::format(R"({{"boolean":{{"optional":[
+      {{"sparse":{{"field":"items.sv","query":{{"x":{}}}}}}},
+      {{"sparse":{{"field":"items.sv","query":{{"x":{}}}}}}}]}}}})", first, 5 - first),
+      {{"a", 20}, {"b", 5}});
+  }
+
+  auto req = localReq(ch.getSearchEngine());
+  std::string error;
+  ASSERT_TRUE(api::read_json(req->rawRequest(), R"({"ops":{"f":{"fusion":{
+    "rrf":{"k":0},"get_scores":true,"fields":["id"],"sources":{
+    "s":{"query":{"sparse":{"field":"items.sv","query":{"x":1}}},"limit":2},
+    "t":{"query":{"match":{"tag_s":"yes"}},"limit":2}}}}}})", req->mr, &error)) << error;
+  expectHits(*req, std::array<Hit, 2>{{{"a", 2}, {"b", 0.5f}}}, "f");
+}
+
+} // namespace

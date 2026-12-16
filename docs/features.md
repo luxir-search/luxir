@@ -379,12 +379,9 @@ Anywhere a query goes, it can be a structured object or an expression string.
   semantics: below-threshold neighbors leave results, counts, and facets.
 - Deterministic: parallel vector search returns bit-identical results to a
   serial run.
-- Sparse vector fields (`sparse_vector`) for learned sparse representations
-  (SPLADE, BGE-M3, BM42): positive weights are quantized to IEEE 754 f16 and
-  stored in postings frequency slots, accepting string-keyed maps or
-  integer-indexed parallel arrays in separate term namespaces. `sparse`
-  queries score matching terms by dot product with exact f16 block-max WAND
-  pruning. See [Sparse vector](guide/query-reference.md#sparse-vector).
+- Sparse vector fields (`sparse_vector`) accept string keys and uint32 ids
+  in one vocabulary. Document weights use binary16 precision. The `sparse`
+  query scores by dot product. See [Sparse vector](guide/query-reference.md#sparse-vector).
 
 ## Geo
 

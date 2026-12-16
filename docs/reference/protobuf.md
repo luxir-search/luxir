@@ -1094,7 +1094,7 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 |---|---|---|---|---|
 | <a id="field-luxir.fielddef.parent"></a>[`parent`](#field-luxir.fielddef.parent) | 1 | `string` | singular | inherit properties from this field or template |
 | <a id="field-luxir.fielddef.type"></a>[`type`](#field-luxir.fielddef.type) | 2 | [`FieldDef.FieldClass`](#enum-luxir.fielddef.fieldclass) | optional | required unless inherited from parent |
-| <a id="field-luxir.fielddef.index"></a>[`index`](#field-luxir.fielddef.index) | 3 | [`FieldDef.IndexMode`](#enum-luxir.fielddef.indexmode) | optional | Unset inherits, falling back to MATCH for STRING/TEXT/ID and NONE for other types. Other type/mode combinations are rejected. |
+| <a id="field-luxir.fielddef.index"></a>[`index`](#field-luxir.fielddef.index) | 3 | [`FieldDef.IndexMode`](#enum-luxir.fielddef.indexmode) | optional | Unset inherits, falling back to MATCH for STRING/TEXT/ID/IP and SPARSE\_VECTOR, and NONE for other types. |
 | <a id="field-luxir.fielddef.column"></a>[`column`](#field-luxir.fielddef.column) | 4 | `bool` | optional | store values in a per-field column |
 | <a id="field-luxir.fielddef.multi"></a>[`multi`](#field-luxir.fielddef.multi) | 5 | [`FieldDef.MultiMode`](#enum-luxir.fielddef.multimode) | optional | unset inherits, falling back to SINGLE |
 | <a id="field-luxir.fielddef.analyzer"></a>[`analyzer`](#field-luxir.fielddef.analyzer) | 6 | [`AnalyzerDef`](#message-luxir.analyzerdef) | singular | TEXT only. Unset or empty inherits; a nonempty definition replaces the entire analyzer. Without an inherited analyzer, defaults to whitespace. |
@@ -1951,7 +1951,7 @@ An unset kind selects all documents, same as \`all\`.
 | <a id="field-luxir.query.dis_max"></a>[`dis_max`](#field-luxir.query.dis_max) | 25 | [`DisMaxQuery`](#message-luxir.dismaxquery) | oneof [`kind`](#oneof-luxir.query.kind) | best query score plus tie times the other scores |
 | <a id="field-luxir.query.plugin"></a>[`plugin`](#field-luxir.query.plugin) | 26 | [`PluginQuery`](#message-luxir.pluginquery) | oneof [`kind`](#oneof-luxir.query.kind) | a query type registered by a compiled-in plugin |
 | <a id="field-luxir.query.to_parent"></a>[`to_parent`](#field-luxir.query.to_parent) | 27 | [`ToParentQuery`](#message-luxir.toparentquery) | oneof [`kind`](#oneof-luxir.query.kind) | reduces child matches onto their owners |
-| <a id="field-luxir.query.sparse"></a>[`sparse`](#field-luxir.query.sparse) | 29 | [`SparseQuery`](#message-luxir.sparsequery) | oneof [`kind`](#oneof-luxir.query.kind) | sparse dot-product query over f16 postings |
+| <a id="field-luxir.query.sparse"></a>[`sparse`](#field-luxir.query.sparse) | 29 | [`SparseQuery`](#message-luxir.sparsequery) | oneof [`kind`](#oneof-luxir.query.kind) | sparse dot-product query |
 
 <a id="message-luxir.querybucket"></a>
 
@@ -2608,16 +2608,16 @@ One source's normalization in LinearFusion.per\_source; the fields mean what the
 
 ### luxir.SparseQuery
 
-Sparse dot-product query over a sparse\_vector field. Each term's weight is f16-encoded in the postings freq slot; the scorer computes sum(q\_w \* decode\_f16(doc\_freq)). Accepts either a string-keyed map ({"field": "splade", "vector": {"apple": 1.42}}) or integer-indexed parallel arrays ({"field": "splade", "indices": \[104\], "values": \[1.42\]}).
+Dot product over a sparse\_vector field. Supply either a nonempty query map or nonempty parallel arrays. Weights are finite and nonnegative. Dimensions must be unique, including dimensions with zero weight.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.sparsequery.field"></a>[`field`](#field-luxir.sparsequery.field) | 1 | `string` | singular |  |
-| <a id="field-luxir.sparsequery.vector"></a>[`vector`](#field-luxir.sparsequery.vector) | 2 | map&lt;`string`, `float`&gt; | map |  |
-| <a id="field-luxir.sparsequery.indices"></a>[`indices`](#field-luxir.sparsequery.indices) | 3 | `int32` | repeated |  |
-| <a id="field-luxir.sparsequery.values"></a>[`values`](#field-luxir.sparsequery.values) | 4 | `float` | repeated |  |
+| <a id="field-luxir.sparsequery.field"></a>[`field`](#field-luxir.sparsequery.field) | 1 | `string` | singular | The sparse\_vector field to search. |
+| <a id="field-luxir.sparsequery.query"></a>[`query`](#field-luxir.sparsequery.query) | 2 | map&lt;`string`, `float`&gt; | map | Dimension names and their query weights. |
+| <a id="field-luxir.sparsequery.indices"></a>[`indices`](#field-luxir.sparsequery.indices) | 3 | `uint32` | repeated | Dimension ids, equivalent to their shortest decimal names. |
+| <a id="field-luxir.sparsequery.values"></a>[`values`](#field-luxir.sparsequery.values) | 4 | `float` | repeated | Query weights in the same order as indices. |
 
 <a id="message-luxir.statsrequest"></a>
 
@@ -3160,14 +3160,14 @@ DATE only: unit of numeric ingest and stored epoch values. ISO-8601 text is conv
 
 ### luxir.FieldDef.IndexMode
 
-Index acceleration. Numeric Match/Range and geographic predicates can scan a column with NONE. Term queries on STRING/TEXT/ID/IP require MATCH; STRING columns alone do not provide term-query support.
+Index acceleration. Numeric Match/Range and geographic predicates can scan a column with NONE. Term queries on STRING/TEXT/ID/IP and SPARSE\_VECTOR require MATCH.
 
 [Source](../../protos/luxir_types.proto)
 
 | Value | Number | Description |
 |---|---|---|
 | <a id="value-luxir.fielddef.indexmode.none"></a>[`NONE`](#value-luxir.fielddef.indexmode.none) | 0 | no index |
-| <a id="value-luxir.fielddef.indexmode.match"></a>[`MATCH`](#value-luxir.fielddef.indexmode.match) | 1 | term index for STRING/TEXT/ID, including term ranges |
+| <a id="value-luxir.fielddef.indexmode.match"></a>[`MATCH`](#value-luxir.fielddef.indexmode.match) | 1 | term or dimension index |
 | <a id="value-luxir.fielddef.indexmode.range"></a>[`RANGE`](#value-luxir.fielddef.indexmode.range) | 2 | numeric Match/Range, GEO\_POINT or range-field predicates; requires column=true |
 
 <a id="enum-luxir.fielddef.indexoptions"></a>

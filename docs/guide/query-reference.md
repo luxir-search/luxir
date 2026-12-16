@@ -883,106 +883,76 @@ grammar and the function-call subset.
 ## Sparse vector
 
 The `sparse` arm ([`SparseQuery`](../reference/protobuf.md#message-luxir.sparsequery))
-computes a dot product over a `sparse_vector` field, for learned sparse
+computes a dot product over a `sparse_vector` field. It can search learned sparse
 representations such as SPLADE, BGE-M3, and BM42.
 
-### Schema declaration
+### Schema and document values
 
-Declare a `sparse_vector` field explicitly (there is no built-in suffix
-template):
+Declare the field with `{"fields":{"splade":"sparse_vector"}}` or use the field
+definition object `{"type":"sparse_vector"}`. The field uses `index: "match"`.
+The schema rejects other index modes, `stored: true`, `multi`, `column: true`,
+`norms`, `index_options`, `long_terms`, analyzers, normalizers, and variants
+on or of a sparse field.
 
-```http
-POST /collections/main/_schema
-
-{"fields": {"splade": "sparse_vector"}}
-```
-
-The object form `{"type": "sparse_vector"}` is equivalent. `sparse_vector`
-defaults to `index: "match"` (postings with document IDs and frequency slots),
-`column: false`, and `stored: false`. It rejects `column: true`, `index: "none"`,
-`index: "range"`, and `long_terms`.
-
-### Indexing format
-
-In HTTP JSON and Protobuf (`Val.map`), each document supplies a map in either
-of two formats:
-
-- **String-keyed map:** non-empty token strings mapped to numeric weights
-  (`int`, `float`, or `double`).
-- **Integer-indexed parallel arrays:** an object with exactly two keys,
-  `indices` (array of non-negative 32-bit integers in `[0, 2147483647]`) and
-  `values` (array of `float`, `double`, or `int` weights of equal length).
+Each document supplies an object mapping dimension names to weights, or an
+object with exactly two arrays, `indices` and `values`:
 
 ```json
-{"id": "1", "splade": {"apple": 1.42, "orchard": 0.85}}
-{"id": "2", "splade": {"indices": [104, 2050], "values": [1.42, 0.85]}}
+{"id":"1", "splade":{"104":1.42, "2050":0.85}}
+{"id":"2", "splade":{"indices":[104,2050], "values":[1.42,0.85]}}
 ```
 
-String keys and integer indices live in separate internal term namespaces, so
-both formats can coexist in the same field without colliding. Parallel-array
-mode is selected only when the map has the two array-valued keys `indices` and
-`values`; a string-keyed map containing scalar keys literally named `"indices"`
-or `"values"` is still indexed as string keys.
+Documents and queries must use the same vocabulary. A string key is used
+verbatim. An integer id uses its shortest decimal text, so id `104` and
+token `"104"` are the same dimension. Token `"0104"` is a distinct dimension.
+Ids must fit `uint32` (0 through 4294967295). Scalar weights named `"indices"`
+or `"values"` are ordinary map entries.
 
-Weight and quantization rules at index time:
+Weights must be finite and nonnegative. Empty keys, keys longer than 255
+bytes, out-of-range indices, and unequal array lengths are errors even when an
+associated weight is zero. Valid zero weights are omitted, and a dimension
+with more than one nonzero weight is an error. An empty object, empty parallel arrays, and an all-zero vector
+are present for `exists`. A `null` value is absent.
 
-- Weights must be finite numbers `>= 0`. Negative weights, `NaN`, and infinity
-  fail the document.
-- Zero weights (`0` or `0.0`) are silently skipped. Empty maps (`{}`), empty
-  parallel arrays, and `null` values are accepted and index no terms.
-- Empty string keys, mismatched `indices`/`values` lengths, out-of-range
-  indices, and duplicate terms or indices within the same document fail the
-  document.
-- Positive document weights are quantized to IEEE 754 half-precision (`f16`,
-  round to nearest, ties to even) and stored in the postings frequency slot.
-  Tiny positive weights that would round to f16 zero clamp to the smallest
-  positive subnormal (`0x0001`, `2^-24`); weights above `65504` clamp to
-  `65504` (`0x7BFF`).
+Positive document weights round to IEEE 754 binary16 (nearest, ties to even).
+Values that would round to zero clamp to the smallest positive binary16 value
+(`2^-24`). Values above 65504 clamp to 65504.
 
 ### Query syntax and scoring
 
-Query with either `vector` (string-keyed map) or `indices` and `values`
-(parallel arrays):
+Supply a nonempty `query` map or parallel `indices` and `values` arrays:
 
 ```json
-{
-  "sparse": {
-    "field": "splade",
-    "vector": {"apple": 1.5, "orchard": 0.5}
-  }
-}
+{"sparse":{"field":"splade", "query":{"104":1.5,"2050":0.5}}}
 ```
 
 ```json
-{
-  "sparse": {
-    "field": "splade",
-    "indices": [104, 2050],
-    "values": [1.5, 0.5]
-  }
-}
+{"sparse":{"field":"splade", "indices":[104,2050], "values":[1.5,0.5]}}
 ```
 
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `field` | string | required | Target `sparse_vector` field. Querying any other field type is an error. |
-| `vector` | `map<string, float>` | unset | String-keyed query weights. Mutually exclusive with `indices`/`values`. |
-| `indices` | `int32[]` | unset | Non-negative, unique integer term indices. Must match `values` length. |
-| `values` | `float[]` | unset | Query weights corresponding to `indices`. |
+The same dimension and weight validation applies to queries, except that a
+repeated dimension is an error whatever its weights. Protobuf represents
+explicitly empty maps and arrays the same way as omitted ones. A request without
+either form containing entries is an error. A valid query with all weights zero
+matches no documents. The target field must have type `sparse_vector`.
 
-Provide either `vector` or `indices`/`values`, not both and not neither. Query
-weights must be finite and `>= 0`; zero weights are skipped (a query with only
-zero weights matches no documents), and negative, `NaN`, or infinite weights
-are rejected. Empty string keys and duplicate or negative indices are rejected.
-String-keyed queries match only string-keyed postings, and integer-indexed
-queries match only integer-indexed postings.
+The score sums query weight times document weight over shared dimensions.
+Query weights are float32, and document weights use the binary16 precision
+described above. Block and group maxima give exact per-dimension score bounds,
+which the MaxScore and WAND routes use to prune.
 
-Each matching document is scored by the dot product over shared terms:
-`sum(query_weight * decode_f16(doc_weight))`, using full `float32` query
-weights against the `f16`-decoded document weights. Because positive `f16` bit
-patterns preserve numeric order, block-max frequency bounds provide exact upper
-bounds for WAND and MaxScore pruning. `sparse` composes like any other query
-node under `boolean`, `filter`, `boost`, `rescore`, and `fusion`.
+A `match` query searches one exact dimension and scores it the same as a
+`sparse` query with weight 1. `any_of` tests dimension membership with a constant
+score. Both take keys verbatim and render JSON integer values as decimal text.
+`exists` tests whether the document supplied a vector. Explicit `multi_match`
+fields and field-qualified exact values in `simple_query` use the same
+one-dimension match. When `simple_query` sees prefix or fuzzy syntax on a
+sparse field, it treats the input as text over the default fields and warns.
+
+Sparse fields support these queries in boolean clauses and filters. `sparse`
+also composes with `boost`, nested child fields, and fusion. Sparse fields do
+not support prefix, pattern, fuzzy, phrase, free-text, or range queries,
+sorting, faceting, collapse, or value expressions.
 
 ## Vector and geo
 

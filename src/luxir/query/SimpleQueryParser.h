@@ -438,14 +438,15 @@ private:
     return fieldType.indexed() || fieldType.hasColumn();
   }
 
-  static std::string_view numericTypeName(FieldType::Type t) {
+  static std::string_view literalTypeName(FieldType::Type t) {
     switch (t) {
       case FieldType::Type::INT: return "integer";
       case FieldType::Type::DATE: return "date";
       case FieldType::Type::BOOLEAN: return "boolean";
       case FieldType::Type::DECIMAL: return "decimal";
       case FieldType::Type::IP: return "IP address";
-      default: return "number";  // FLOAT / DOUBLE
+      case FieldType::Type::FLOAT: case FieldType::Type::DOUBLE: return "number";
+      default: return FieldType::typeName(t);
     }
   }
 
@@ -947,8 +948,8 @@ private:
                 // the head stays literal text and the quoted value is a
                 // phrase over the default fields (declared).
                 warn("numeric_field_value",
-                     fmt::format("'{}' is not a valid {} for field '{}'; treated as text",
-                                 phrase->text, numericTypeName(fieldType->type()), field));
+                     fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
+                                 phrase->text, literalTypeName(fieldType->type()), field));
                 addUnit(st, makeDefault({}, nullptr, tokenText));
                 addUnit(st, makePhrase({}, nullptr, phrase->text, phrase->slop,
                                        phrase->suffixPresent));
@@ -1038,8 +1039,8 @@ private:
                                "apply - use {}:value for an exact match", head, head));
             } else if (!literalCoercible(*ft, tail)) {
               warn("numeric_field_value",
-                   fmt::format("'{}' is not a valid {} for field '{}'; treated as text",
-                               tail, numericTypeName(ft->type()), head));
+                   fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
+                               tail, literalTypeName(ft->type()), head));
             } else {
               field = head;
               fieldType = ft;

@@ -7,6 +7,7 @@
 
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/schema/RangeBounds.h"
+#include "luxir/schema/SparseDimensions.h"
 
 #include "luxir/schema/FieldType.h"
 #include <array>
@@ -490,6 +491,11 @@ std::optional<FieldType::IntWindow> DateFieldType::tryCoerceIntWindow(
 std::string_view TextFieldType::coerceTerm(const api::Val& val, std::string_view fieldName,
                                            std::span<char> buf) const {
   return coerce::toText(val, fieldName, buf);
+}
+
+std::string_view SparseVectorFieldType::coerceTerm(const api::Val& val, std::string_view fieldName,
+                                                   std::span<char> buf) const {
+  return sparse::checkTerm<RequestError>(coerce::toText(val, fieldName, buf), fieldName);
 }
 
 std::string_view StrFieldType::coerceTerm(const api::Val& val, std::string_view fieldName,

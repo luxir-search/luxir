@@ -17,7 +17,7 @@ using namespace luxir;
 namespace luxir::handler {
 
 // Indexes a text field. TermPostings is DocFreqPosStream when the field
-// records positions and DocFreqStream otherwise, so positionless fields never
+// records positions and DocFreqPositionStream otherwise, so positionless fields never
 // buffer positions.
 template <class TermPostings>
 class FullTextHandlerT : public Inverter::IndexHandler {
@@ -188,6 +188,6 @@ public:
 };
 
 using FullTextHandler = FullTextHandlerT<DocFreqPosStream>;
-using PositionlessTextHandler = FullTextHandlerT<DocFreqStream>;
+using PositionlessTextHandler = FullTextHandlerT<DocFreqPositionStream>;
 
 }
