@@ -326,6 +326,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     } else {
       auto& collector = *mergeableCollector->scoreCollector;
       auto scoreDocs = collector.sort();
+      if (SkipStats::enabled) Signal::emit("topDocsSorted", &scoreDocs);
       // Opening the threshold alone does not invalidate an exhaustive count.
       int64_t found = collector.totalHits();
       bool foundGte = qr.boundedCount && collector.countIncomplete;

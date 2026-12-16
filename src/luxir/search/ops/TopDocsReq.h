@@ -2681,11 +2681,18 @@ public:
                       *scoreCollector);
                 }
               } else if ((bulk = buildDeclaredBulk()) != nullptr) {
+                DocSetBuilder* observedCountBuilder = nullptr;
+                if (SkipStats::enabled) {
+                  SkipStats::CollectorSelection selected{seg.ord, seg.maxDoc(), scoreCollector->topCount == 0
+                      ? SkipStats::Collector::COUNT_WINDOWS : SkipStats::Collector::SCORE_WINDOWS};
+                  observedCountBuilder = static_cast<DocSetBuilder*>(Signal::emit("topDocsCollector", &selected, bulk));
+                }
                 if (scoreCollector->topCount == 0) {
                   (void)checkedRankingBound(nullptr);
                   // limit 0: the collector keeps nothing but the total, so count
                   // windows without materializing docs or scores.
-                  collectCountWindowed(bulk, collectorFilter, builderPtr, *scoreCollector,
+                  auto* countBuilder = builderPtr ? builderPtr : observedCountBuilder;
+                  collectCountWindowed(bulk, collectorFilter, countBuilder, *scoreCollector,
                                        seg.maxDoc());
                 } else if (!Collapsed && op.weight->isConstantScoring()
                            && !disableConstantWindowCaptureForTests) {
@@ -2736,13 +2743,22 @@ public:
                       seg.maxDoc(), allowPruning);
                 }
               } else {
+                if (SkipStats::enabled) SkipStats::collectingSegment = seg.ord;
                 auto* scorer = constantRoute
                         == ConstantScoreDisposition::LIMIT_ONLY
                     ? buildBoundedConstantScorer(
                           poolGuard.pool(), *supplier, collectorFilter,
                           Collapsed ? supplier->cost() : scoreCollector->topCount)
                     : buildPullScorer(poolGuard.pool(), *supplier);
+                if (SkipStats::enabled) SkipStats::collectingSegment = -1;
                 if (scorer != nullptr) {
+                  DocSetBuilder* observedCountBuilder = nullptr;
+                  if (SkipStats::enabled) {
+                    SkipStats::CollectorSelection selected{seg.ord, seg.maxDoc(), SkipStats::Collector::PULL};
+                    bool countOnly = scoreCollector->topCount == 0;
+                    observedCountBuilder = static_cast<DocSetBuilder*>(Signal::emit("topDocsCollector", &selected, scorer,
+                                                                                  &countOnly));
+                  }
                   if (constantRoute
                           == ConstantScoreDisposition::LIMIT_ONLY
                       || (!Collapsed && op.boundedCount
@@ -2753,8 +2769,9 @@ public:
                         scoreCollector->topCount,
                         checkedRankingBound(op.boundedCount ? &scoreAccumulator : nullptr));
                   } else {
+                    auto* pullBuilder = builderPtr ? builderPtr : observedCountBuilder;
                     collectTopK(
-                        segnum, scorer, collectorFilter, builderPtr,
+                        segnum, scorer, collectorFilter, pullBuilder,
                         *scoreCollector, allowPruning,
                         checkedRankingBound(&scoreAccumulator),
                         captureSharedRaw
@@ -2766,6 +2783,7 @@ public:
               }
             }
           }
+          if (SkipStats::enabled) Signal::emit("topDocsCollectorDone", &segnum);
           if (recordCount) {
             op.wholeMembershipPlan.recordCount(seg, scoreCollector->totalHits() - hitsBeforeSegment);
           }

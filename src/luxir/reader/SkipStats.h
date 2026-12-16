@@ -23,6 +23,32 @@ struct SkipStats {
 
   static inline bool enabled = false;
 
+  enum class Collector { COUNT_WINDOWS, SCORE_WINDOWS, PULL };
+  struct CollectorSelection {
+    int32_t segment;
+    int32_t maxDoc;
+    Collector collector;
+  };
+  struct ConjunctionSelection {
+    int32_t segment;
+    int64_t leadCost;
+    size_t clauses;
+    int route; // A negative route denotes the pull conjunction.
+  };
+  static inline int32_t collectingSegment = -1;
+  static inline bool trackAdvanceDfs = false;
+  static inline std::array<int32_t, 16> advanceDfs{};
+  static inline size_t advanceDfCount = 0;
+
+  static void countAdvance(int32_t df) {
+    ++advanceCalls;
+    if (!trackAdvanceDfs || advanceDfCount == advanceDfs.size()) return;
+    for (size_t i = 0; i < advanceDfCount; ++i) {
+      if (advanceDfs[i] == df) return;
+    }
+    advanceDfs[advanceDfCount++] = df;
+  }
+
   // Catalog probes and words allocated for segment membership in weight planning.
   static inline int64_t catalogVisits = 0;
   static inline int64_t segmentMaskWords = 0;

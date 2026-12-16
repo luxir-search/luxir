@@ -16,6 +16,7 @@
 #include "PhraseQuery.h"
 #include "ScoreCompact.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/screaming.h"
 
 namespace luxir {
@@ -1809,6 +1810,11 @@ public:
         exactApproxKinds = kinds;
         skipCount(SkipStats::conjExactDirectApproxEngagements);
       }
+    }
+    if (SkipStats::enabled && !approximations.empty()) {
+      SkipStats::ConjunctionSelection selected{SkipStats::collectingSegment, approximations.front().cost,
+                                                approximations.size(), -1};
+      Signal::emit("conjunctionSelection", &selected, static_cast<Query::Scorer*>(this));
     }
   }
 
@@ -11072,6 +11078,13 @@ class BooleanQuery::Weight final : public Query::Weight {
       for (const PlannedSupplier& filter : plan.candidateFilters) {
         assertBuildDemand(filter.buildContext.demand);
       }
+      auto selected = [&](BulkScorer* bulk) {
+        if (SkipStats::enabled) {
+          SkipStats::ConjunctionSelection event{segment.ord, plan.leadCost, plan.entries.size(), (int)plan.route};
+          Signal::emit("conjunctionSelection", &event, bulk);
+        }
+        return ConjunctionBulkResult{bulk, plan.route, plan.enclosingFilters};
+      };
       if (plan.route == ConjunctionRoute::COUNT_EXACT_DOCS_ONLY) {
         auto countTermEnums =
             targetPool.make_span<DocsOnlyEnum*>(plan.entries.size());
@@ -11085,11 +11098,8 @@ class BooleanQuery::Weight final : public Query::Weight {
             return {};
           }
         }
-        return ConjunctionBulkResult{
-          targetPool.make<ExactDocsOnlyTermConjunctionBulkScorer>(
-              targetPool, countTermEnums, segment.maxDoc()),
-          plan.route, plan.enclosingFilters
-        };
+        return selected(targetPool.make<ExactDocsOnlyTermConjunctionBulkScorer>(
+            targetPool, countTermEnums, segment.maxDoc()));
       }
 
       auto* arr =
@@ -11395,9 +11405,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       }
       assert(builtRoute == plan.route);
 #endif
-      return ConjunctionBulkResult{
-        bulk, plan.route, plan.enclosingFilters
-      };
+      return selected(bulk);
     }
 
     void recordConjunctionPlanCommitment(

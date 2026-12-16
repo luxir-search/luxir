@@ -6,6 +6,7 @@
 #include "StorageReadError.h"
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
+#include "luxir/util/Signal.h"
 
 namespace luxir {
 
@@ -48,13 +49,21 @@ const char* ReadScope::protection() const {
   return state ? state->protection() : "none";
 }
 
+// Reports a typed probe after either pin path returns.
+static void observeProbe(const ReadRange& range, bool hit) {
+  if (Signal::observed()) [[unlikely]] Signal::emit("typedReadProbe", const_cast<ReadRange*>(&range), &hit);
+}
+
 std::optional<ReadView> ReadScope::tryPin(ReadRange range) {
   auto extent = range.extent();
   if (!extent.length()) return ReadView();
   auto& file = range.file();
   if (file.directImage) return file.directView(extent.offset(), extent.length());
-  try { return ReadScopeAccess::tryPin(*this, file, extent, range.kind()); }
-  catch (...) { rethrowStorageReadError(); }
+  try {
+    auto view = ReadScopeAccess::tryPin(*this, file, extent, range.kind());
+    observeProbe(range, view.has_value());
+    return view;
+  } catch (...) { rethrowStorageReadError(); }
 }
 
 std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
@@ -64,7 +73,9 @@ std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
   if (file.directImage) return file.directView(extent.offset(), extent.length());
   try {
     check(file, extent, range.kind());
-    return tryChecked(owner(file), file, extent, range.kind());
+    auto view = tryChecked(owner(file), file, extent, range.kind());
+    observeProbe(range, view.has_value());
+    return view;
   } catch (...) { rethrowStorageReadError(); }
 }
 

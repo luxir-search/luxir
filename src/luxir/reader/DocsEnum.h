@@ -2806,7 +2806,7 @@ private:
     } else if (scoredProbeActive) {
       materializeScoredProbeBlock();
     }
-    skipCount(SkipStats::advanceCalls);
+    if (SkipStats::enabled) SkipStats::countAdvance(docfreq);
     if constexpr (DOCS_ONLY) {
       assert(!positionTrackingEnabled);
       docsOnlyConsumed = true;
@@ -3953,7 +3953,7 @@ public:
 
   int32_t advance(int32_t target) {
     assert(docid < target);
-    skipCount(SkipStats::advanceCalls);
+    if (SkipStats::enabled) SkipStats::countAdvance(docfreq);
     if (docBlockResident && advanceResident(target)) {
       return docid;
     }

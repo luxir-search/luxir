@@ -10,6 +10,8 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/search/Collector.h"
 #include "luxir/store/CacheRound.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/FSReadHandle.h"
@@ -34,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -916,7 +919,7 @@ void buildBaseline(CollectionHelper& helper, const BaselineCell& cell, int docs)
 class RoundCountingCore final : public cache::CacheCore {
   std::shared_ptr<cache::RangeCache> core;
   std::shared_ptr<SourceDispatch> dispatch;
-  const MeasuredDirectory* measured; // Present only for the ordinal byte trace.
+  const MeasuredDirectory* measured; // Names source files for the submitted intervals.
   std::map<cache::FileState*, std::string_view> names; // Stable source names for submitted slots.
 
 public:
@@ -924,7 +927,7 @@ public:
     std::string_view file;
     ReadExtent extent;
     PartKind kind;
-    bool guarded = false; // Successful cache round result.
+    bool guarded = false; // Successful round result.
   };
 private:
   struct TracedSubmission final : cache::CacheSubmission {
@@ -939,7 +942,7 @@ private:
     void discard() noexcept override { delete this; }
   };
 public:
-  std::vector<std::shared_ptr<std::vector<Demand>>> demands;
+  std::vector<std::shared_ptr<std::vector<Demand>>> demands; // Per-round storage also owned by completion.
   uint64_t rounds = 0;
   uint64_t sourceRounds = 0;
   uint64_t accountedCalls = 0;
@@ -947,6 +950,7 @@ public:
   RoundCountingCore(std::shared_ptr<cache::RangeCache> core, std::shared_ptr<SourceDispatch> dispatch,
                     const MeasuredDirectory* measured = nullptr)
       : core(std::move(core)), dispatch(std::move(dispatch)), measured(measured) {}
+
   cache::ScopeOwner* admit(const std::shared_ptr<cache::CacheCore>& self, ReadRole role,
                            const std::shared_ptr<PinAccount>& account) override {
     return core->admit(self, role, account);
@@ -2434,7 +2438,17 @@ void checkIntersectionIds(LocalReq& request, const std::set<std::string>& expect
 using IntersectionRange = std::tuple<std::string, PartKind, uint64_t, uint64_t>;
 using IntersectionRanges = std::set<IntersectionRange>;
 
+enum class IntersectionRole { DRIVER, FOLLOWER, PHRASE, DISJUNCT, SCORING_FIELD };
+
+struct IntersectionAlternatives {
+  IntersectionRanges whole;
+  IntersectionRanges window;
+  size_t landings = 0;
+};
+
 struct IntersectionOracle {
+  using Use = std::tuple<int32_t, std::string_view, std::string, IntersectionRole>;
+  std::map<Use, IntersectionAlternatives> uses;
   IntersectionRanges whole;
   IntersectionRanges window;
   uint64_t wholeBytes = 0;
@@ -2449,7 +2463,7 @@ bool intersectionProduct(PartKind kind) {
 
 // The first posting at or after a target determines the landing group, even
 // in a gap. The ranks come from the fixture writer and never from a query cursor.
-void intersectionGroups(IntersectionOracle& oracle, const IntersectionRange& whole, const TermsEnum::PostingsState& state,
+void intersectionGroups(IntersectionAlternatives& alternatives, const IntersectionRange& whole, const TermsEnum::PostingsState& state,
                         std::span<const int32_t> written, std::span<const int32_t> targets, bool spread) {
   require((size_t)state.docFreq == written.size(), "common term changed df");
   int groups = PostingsGroupTable::groupCount(state.docFreq);
@@ -2468,7 +2482,7 @@ void intersectionGroups(IntersectionOracle& oracle, const IntersectionRange& who
   auto offset = [&](int group) {
     return group == groups ? size - entries - frontier : PostingsGroupTable::read<5>(table + group * width + 4);
   };
-  oracle.window.emplace(file, kind, start + size - entries, entries);
+  alternatives.window.emplace(file, kind, start + size - entries, entries);
   int prevGroup = -1;
   uint64_t prevEndChunk = 0;
   const int32_t* rank = written.data();
@@ -2483,13 +2497,13 @@ void intersectionGroups(IntersectionOracle& oracle, const IntersectionRange& who
     require(begin < end && end <= start + size - entries - frontier, "group outside term body");
     require(prevGroup < 0 || begin / intersectionChunk > prevEndChunk + 1,
             "spread groups need at least one intervening cache chunk");
-    oracle.window.emplace(file, kind, begin, end - begin);
+    alternatives.window.emplace(file, kind, begin, end - begin);
     prevGroup = group;
     prevEndChunk = (end + 15) / intersectionChunk;
     ++landings;
   }
   require(landings == (spread ? 4 : 1), "wrong number of distinct lead landing groups");
-  oracle.landings += landings;
+  alternatives.landings += landings;
 }
 
 IntersectionOracle intersectionOracle(IndexReader& reader, const IntersectionCell& cell, bool large) {
@@ -2513,11 +2527,11 @@ IntersectionOracle intersectionOracle(IndexReader& reader, const IntersectionCel
       return IntersectionRange{Postings::getIndexFileName(core.segmentName(), slice.location.filenum()),
                                kind, slice.location.offset(), slice.bytes};
     };
-    auto add = [&](PartKind kind, field_parts::Slice slice) {
+    auto add = [&](IntersectionAlternatives& alternatives, PartKind kind, field_parts::Slice slice) {
       if (!slice.bytes) return;
       auto extent = range(kind, slice);
-      oracle.whole.insert(extent);
-      oracle.window.insert(std::move(extent));
+      alternatives.whole.insert(extent);
+      alternatives.window.insert(std::move(extent));
     };
     for (auto name : {intersectionBody, intersectionLead}) {
       const auto* field = postings.fieldInfo(name);
@@ -2526,7 +2540,11 @@ IntersectionOracle intersectionOracle(IndexReader& reader, const IntersectionCel
               "intersection dictionary took the wrong routing branch");
       MemPool pool;
       TermsEnum terms(pool, postings, *field);
-      auto term = [&](std::string_view word, bool positions, bool landings = false) {
+      auto use = [&](std::string_view word, IntersectionRole role) -> IntersectionAlternatives& {
+        return oracle.uses[{segment.ord, name, std::string(word), role}];
+      };
+      auto term = [&](std::string_view word, IntersectionRole role) {
+        auto& alternatives = use(word, role);
         if (!terms.seek(word)) {
           require(word == missingPhrase, "required intersection term missing");
           return false;
@@ -2535,34 +2553,36 @@ IntersectionOracle intersectionOracle(IndexReader& reader, const IntersectionCel
         const auto& run = field->terms()->runs.front();
         auto docs = run.docs.subSlice(state.docsStart, state.docsEnd - state.docsStart);
         if (word == lead) require(state.docFreq == cell.df, "lead df changed");
-        if (docs.bytes && landings) {
+        if (docs.bytes && role == IntersectionRole::FOLLOWER) {
           auto whole = range(PartKind::DOCS, docs);
-          oracle.whole.insert(whole);
-          intersectionGroups(oracle, whole, state, word == commonA ? writtenA : writtenB, leads, cell.spread);
-        } else add(PartKind::DOCS, docs);
-        if (positions) {
+          alternatives.whole.insert(whole);
+          intersectionGroups(alternatives, whole, state, word == commonA ? writtenA : writtenB, leads, cell.spread);
+        } else add(alternatives, PartKind::DOCS, docs);
+        if (role == IntersectionRole::PHRASE) {
           auto [start, end] = terms.positionsExtent();
-          add(PartKind::POSITIONS, run.positions.subSlice(start, end - start));
+          add(alternatives, PartKind::POSITIONS, run.positions.subSlice(start, end - start));
         }
         return true;
       };
       if (name == intersectionBody && hasA) {
         if (cell.shape == IntersectionShape::DEAD_OR && !terms.seek(missingPhrase)) continue;
-        term(commonA, phrase, !cell.scores());
-        if (cell.shape == IntersectionShape::AND3) term(commonB, false, true);
+        term(commonA, phrase ? IntersectionRole::PHRASE : IntersectionRole::FOLLOWER);
+        if (cell.shape == IntersectionShape::AND3) term(commonB, IntersectionRole::FOLLOWER);
         if (phrase) {
-          bool found = term(cell.shape == IntersectionShape::DEAD_OR ? missingPhrase : presentPhrase, true);
+          bool found = term(cell.shape == IntersectionShape::DEAD_OR ? missingPhrase : presentPhrase, IntersectionRole::PHRASE);
           phraseSegments += found;
-          add(PartKind::NORMS, field->normsValues(segment.maxDoc()));
-          if (field->docsWithField != segment.maxDoc()) add(PartKind::DOCS_BITMAP, field->docsBitmap());
+          auto& lengths = use({}, IntersectionRole::SCORING_FIELD);
+          add(lengths, PartKind::NORMS, field->normsValues(segment.maxDoc()));
+          if (field->docsWithField != segment.maxDoc()) add(lengths, PartKind::DOCS_BITMAP, field->docsBitmap());
         }
       }
       if (name == intersectionLead && cell.shape != IntersectionShape::PHRASE) {
-        term(lead, false);
-        if (cell.shape == IntersectionShape::OR) term("lead_4_clustered", false);
+        term(lead, cell.shape >= IntersectionShape::OR ? IntersectionRole::DISJUNCT : IntersectionRole::DRIVER);
+        if (cell.shape == IntersectionShape::OR) term("lead_4_clustered", IntersectionRole::DISJUNCT);
         if (cell.scores()) {
-          add(PartKind::NORMS, field->normsValues(segment.maxDoc()));
-          if (field->docsWithField != segment.maxDoc()) add(PartKind::DOCS_BITMAP, field->docsBitmap());
+          auto& lengths = use({}, IntersectionRole::SCORING_FIELD);
+          add(lengths, PartKind::NORMS, field->normsValues(segment.maxDoc()));
+          if (field->docsWithField != segment.maxDoc()) add(lengths, PartKind::DOCS_BITMAP, field->docsBitmap());
         }
       }
     }
@@ -2570,6 +2590,11 @@ IntersectionOracle intersectionOracle(IndexReader& reader, const IntersectionCel
   if (phrase) {
     size_t expected = cell.shape == IntersectionShape::DEAD_OR ? reader.segments().size() > 1 : reader.segments().size();
     require(phraseSegments == expected, "missing/present phrase witness changed");
+  }
+  for (const auto& [use, alternatives] : oracle.uses) {
+    oracle.whole.insert(alternatives.whole.begin(), alternatives.whole.end());
+    oracle.window.insert(alternatives.window.begin(), alternatives.window.end());
+    oracle.landings += alternatives.landings;
   }
   for (const auto& extent : oracle.whole) oracle.wholeBytes += std::get<3>(extent);
   for (const auto& extent : oracle.window) oracle.windowBytes += std::get<3>(extent);
@@ -2582,13 +2607,131 @@ void intersectionGeometry(benchmark::State& state, const IntersectionOracle& ora
   state.counters["landing_groups"] = oracle.landings;
 }
 
-void checkIntersectionRoute(const LocalReq& request, const IntersectionCell& cell, int segments) {
-  require(request.ok(), request.errorMsg());
-  require(SkipStats::docBlocksDecoded || SkipStats::groupTableConsults ||
-          (cell.shape == IntersectionShape::OR || cell.shape == IntersectionShape::PHRASE ||
-           (cell.shape == IntersectionShape::DEAD_OR && segments == 1)),
-          "intersection skipped the postings reader");
-}
+struct IntersectionRoute {
+  struct Selection {
+    SkipStats::CollectorSelection collector;
+    std::optional<SkipStats::ConjunctionSelection> plan;
+    std::vector<int32_t> probes;
+    int64_t groupConsults = 0;
+    int64_t phraseVerifies = 0;
+    int64_t maxScoreWindows = 0;
+    int64_t termLeadWindows = 0;
+  };
+  std::map<int32_t, std::unique_ptr<DocSetBuilder>> domains;
+  std::map<int32_t, Selection> selections;
+  std::vector<std::pair<void*, SkipStats::ConjunctionSelection>> plans;
+  std::vector<std::pair<std::string, float>> ranked;
+  bool previous = std::exchange(SkipStats::trackAdvanceDfs, true);
+
+  explicit IntersectionRoute(bool captureCount = false) {
+    Signal::listen("conjunctionSelection", [&](void* payload, void* scorer, void*) -> void* {
+      plans.emplace_back(scorer, *static_cast<SkipStats::ConjunctionSelection*>(payload));
+      return nullptr;
+    });
+    Signal::listen("topDocsCollector", [&, captureCount](void* payload, void* scorer, void* pullCount) -> void* {
+      auto selected = *static_cast<SkipStats::CollectorSelection*>(payload);
+      auto [pos, inserted] = selections.try_emplace(selected.segment);
+      pos->second.collector = selected;
+      require(inserted, "intersection collected a segment twice");
+      for (const auto& [candidate, plan] : plans) {
+        if (candidate == scorer && plan.segment == selected.segment) pos->second.plan = plan;
+      }
+      plans.clear();
+      SkipStats::advanceDfCount = 0;
+      pos->second.groupConsults = SkipStats::groupTableConsults;
+      pos->second.phraseVerifies = SkipStats::phraseVerifies;
+      pos->second.maxScoreWindows = SkipStats::maxScoreOuterWindows;
+      pos->second.termLeadWindows = SkipStats::termPostingsLeadWindows;
+      if (!captureCount || !(selected.collector == SkipStats::Collector::COUNT_WINDOWS ||
+                            (pullCount && *static_cast<bool*>(pullCount)))) return nullptr;
+      return domains.try_emplace(selected.segment, std::make_unique<DocSetBuilder>(selected.maxDoc)).first->second.get();
+    });
+    Signal::listen("topDocsCollectorDone", [&](void* payload, void*, void*) -> void* {
+      if (auto pos = selections.find(*static_cast<int32_t*>(payload)); pos != selections.end()) {
+        auto& selection = pos->second;
+        auto probes = std::span(SkipStats::advanceDfs).first(SkipStats::advanceDfCount);
+        selection.probes.assign(probes.begin(), probes.end());
+        selection.groupConsults = SkipStats::groupTableConsults - selection.groupConsults;
+        selection.phraseVerifies = SkipStats::phraseVerifies - selection.phraseVerifies;
+        selection.maxScoreWindows = SkipStats::maxScoreOuterWindows - selection.maxScoreWindows;
+        selection.termLeadWindows = SkipStats::termPostingsLeadWindows - selection.termLeadWindows;
+      }
+      return nullptr;
+    });
+    Signal::listen("topDocsSorted", [&](void* payload, void*, void*) -> void* {
+      for (auto [score, doc] : *static_cast<std::span<ScoreCollector<>::DocScore>*>(payload))
+        ranked.emplace_back(docId(doc.segment(), doc.docId()), (float)score);
+      return nullptr;
+    });
+  }
+
+  ~IntersectionRoute() {
+    Signal::unlisten("topDocsSorted");
+    Signal::unlisten("topDocsCollectorDone");
+    Signal::unlisten("topDocsCollector");
+    Signal::unlisten("conjunctionSelection");
+    SkipStats::trackAdvanceDfs = previous;
+  }
+
+  void checkCountIds(const std::set<std::string>& expected, int segments) {
+    require(domains.size() == (size_t)segments, "count consumer did not capture every segment");
+    std::set<std::string> ids;
+    for (auto& [segment, builder] : domains) {
+      auto docs = builder->build();
+      docs->forEach([&](int32_t doc) { ids.insert(docId(segment, doc)); });
+    }
+    require(ids == expected, "count windows emitted different ids from the writer");
+  }
+
+  void checkRankedIds(const Answer& expected) const {
+    require(std::ranges::equal(ranked, std::span(expected.hits).first(std::min((size_t)10, expected.hits.size()))),
+            "ranked rows differ from the direct id page");
+  }
+
+  void check(const LocalReq& request, const IntersectionCell& cell, int segments) const {
+    require(request.ok(), request.errorMsg());
+    require(selections.size() == (size_t)segments, "intersection escaped collector");
+    using Collector = SkipStats::Collector;
+    using Route = BooleanQuery::ConjunctionRoute;
+    bool filteredPull = cell.shape == IntersectionShape::FILTER || cell.shape == IntersectionShape::FAR_DOCS;
+    for (const auto& [ord, selection] : selections) {
+      const auto& plan = selection.plan;
+      auto details = std::format("{} segment {} collector {} route {}", cell.name, ord,
+                                (int)selection.collector.collector, plan ? plan->route : -2);
+      if (env("LUXIR_BENCH_INTERSECTION_TRACE") == "1") std::cerr << details << '\n';
+      if (cell.shape <= IntersectionShape::FAR) {
+        size_t clauses = cell.shape == IntersectionShape::AND3 ? 3 : 2;
+        require(plan && plan->leadCost == cell.df && plan->clauses == clauses,
+                "intersection selected the wrong lead: " + details);
+        if (filteredPull) {
+          require(selection.collector.collector == Collector::PULL && plan->route == -1 &&
+                  cell.df < Postings::DOCS_BLOCK_SIZE && selection.groupConsults > 0,
+                  "filtered pull never sought its common follower: " + details);
+        } else {
+          auto collector = cell.shape == IntersectionShape::FAR ? Collector::SCORE_WINDOWS : Collector::COUNT_WINDOWS;
+          auto expected = cell.shape == IntersectionShape::FAR ? Route::CANDIDATE_SCORING_TERM : Route::GENERIC;
+          require(selection.collector.collector == collector && plan->route == (int)expected,
+                  "intersection used a different conjunction route: " + details);
+          require(std::ranges::find(selection.probes, intersectionDocs * 3 / 4) != selection.probes.end(),
+                  "intersection never probed common_a: " + details);
+          if (cell.shape == IntersectionShape::AND3)
+            require(std::ranges::find(selection.probes, intersectionDocs / 2) != selection.probes.end(),
+                    "intersection never probed common_b: " + details);
+        }
+      } else if (cell.shape == IntersectionShape::PHRASE) {
+        require(selection.collector.collector == Collector::PULL && selection.phraseVerifies > 0,
+                "intersection used a different phrase route: " + details);
+      } else {
+        bool dead = cell.shape == IntersectionShape::DEAD_OR && (segments == 1 || ord != segments - 1);
+        bool phrase = cell.shape != IntersectionShape::OR && !dead;
+        require(selection.collector.collector == Collector::SCORE_WINDOWS &&
+                    (selection.phraseVerifies > 0) == phrase &&
+                    (dead ? selection.termLeadWindows > 0 : selection.maxScoreWindows > 0),
+                "intersection used a different disjunction route: " + details);
+      }
+    }
+  }
+};
 
 void warmIntersection(benchmark::State& state, IntersectionCell cell) {
   CollectionHelper helper("bench_docs_intersection_v2_s1_small");
@@ -2602,6 +2745,7 @@ void warmIntersection(benchmark::State& state, IntersectionCell cell) {
   BenchmarkReadIndex measured(writer, mode, intersectionChunk);
   auto expected = intersectionIds(cell, 1);
   auto& engine = helper.getSearchEngine();
+  Answer ranked;
   {
     auto reference = intersectionRequest(engine, direct.reader(), cell, true);
     reference->execute(-2);
@@ -2609,13 +2753,18 @@ void warmIntersection(benchmark::State& state, IntersectionCell cell) {
     auto ids = intersectionRequest(engine, measured.reader(), cell, true);
     ids->execute(-2);
     checkIntersectionIds(*ids, expected);
-    if (cell.scores()) require(answer(*ids, "q", true) == answer(*reference, "q", true), "ordered scores differ");
+    if (cell.scores()) {
+      ranked = answer(*reference, "q", true);
+      require(answer(*ids, "q", true) == ranked, "ordered scores differ");
+    }
   }
   {
     SkipStatsScope stats;
+    IntersectionRoute route;
     auto probe = intersectionRequest(engine, measured.reader(), cell);
     probe->execute(-2);
-    checkIntersectionRoute(*probe, cell, 1);
+    route.check(*probe, cell, 1);
+    if (cell.scores()) route.checkRankedIds(ranked);
     require(probe->getMatchCount("q") == (int64_t)expected.size(), "wrong measured count");
     auto protection = !measured.engine() ? "none" : env("LUXIR_BENCH_HEADROOM") == "0" ? "recorded" : "headroom";
     require(std::string_view(probe->readScope.protection()) == protection, "wrong warm read protection");
@@ -2626,9 +2775,11 @@ void warmIntersection(benchmark::State& state, IntersectionCell cell) {
   PerfCounts perf;
   bool counting = perf.start();
 #endif
+  bool failed = false;
   for (auto _ : state) {
     auto req = intersectionRequest(engine, measured.reader(), cell);
     req->execute(-2);
+    failed |= !req->ok();
     benchmark::DoNotOptimize(req->docList());
   }
 #ifdef __linux__
@@ -2637,6 +2788,7 @@ void warmIntersection(benchmark::State& state, IntersectionCell cell) {
     if (sample.running) state.counters["instructions/request"] = sample.instructions * sample.scale() / state.iterations();
   }
 #endif
+  require(!failed, "timed intersection request failed");
   require(measured.stayedWarm(), "measured reader fetched from source");
 }
 
@@ -2673,6 +2825,26 @@ void collectIntersectionSourceKinds(const IntersectionRanges& submitted,
     totals[prefix + "calls"] += calls.size();
   }
 }
+
+struct ColdIntersectionReader {
+  std::shared_ptr<MeasuredDirectory> source;
+  std::shared_ptr<StorageMemory> memory = std::make_shared<StorageMemory>();
+  std::shared_ptr<CacheStorage> storage;
+  std::shared_ptr<RoundCountingCore> core;
+  std::shared_ptr<LogicalTrace> trace = std::make_shared<LogicalTrace>(true);
+  TracedCacheDirectory directory;
+  std::shared_ptr<IndexReader> reader;
+
+  ColdIntersectionReader(const std::shared_ptr<Directory>& below, const CommitSnapshot& snapshot,
+                         const ReadDelay& delay, const cache::CacheOptions& options)
+      : source(std::make_shared<MeasuredDirectory>(below, snapshot.files, delay)),
+        storage(std::make_shared<CacheStorage>(options, memory)),
+        core(std::make_shared<RoundCountingCore>(storage->engine(), source->dispatch, source.get())),
+        directory(source, trace, core, memory), reader(std::make_shared<IndexReader>(directory, snapshot)) {
+    TestReadScope liveScope;
+    for (const auto& segment : reader->segments()) require(segment.liveDocs() != nullptr, "missing fixture delete");
+  }
+};
 
 void coldIntersection(benchmark::State& state, IntersectionCell cell, int segments, bool large) {
   CollectionHelper helper(std::format("bench_docs_intersection_v2_s{}_{}", segments, large ? "large" : "small"));
@@ -2718,19 +2890,48 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
   options.chunkBytes = intersectionChunk;
   options.headroom = false;
   options.reclaimReserveBytes = 0;
+  {
+    ColdIntersectionReader twin(below, snapshot, delay, options);
+    auto openedCalls = twin.source->dispatch->calls.load();
+    SkipStatsScope stats;
+    IntersectionRoute route(!cell.scores());
+    struct Probe { IntersectionRange range; bool hit; };
+    std::vector<Probe> probes;
+    Signal::listen("typedReadProbe", [&](void* payload, void* hit, void*) -> void* {
+      const auto& range = *static_cast<const ReadRange*>(payload);
+      if (!intersectionProduct(range.kind())) return nullptr;
+      require(!twin.trace->entries().empty(), "probe outcome without a typed check");
+      const auto& ask = twin.trace->entries().back();
+      require(ask.input == &range.file() && ask.kind == range.kind() &&
+                  ask.extent.offset() == range.extent().offset() && ask.extent.length() == range.extent().length(),
+              "probe outcome differs from its typed check");
+      probes.push_back({{std::string(ask.file), ask.kind, ask.extent.offset(), ask.extent.length()},
+                        *static_cast<const bool*>(hit)});
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("typedReadProbe"); });
+    auto req = intersectionRequest(engine, twin.reader, cell);
+    req->execute(-2);
+    check(*req);
+    route.check(*req, cell, segments);
+    if (cell.scores()) route.checkRankedIds(answer(*identity, "q", true));
+    else route.checkCountIds(ids, segments);
+    require(twin.source->dispatch->calls.load() > openedCalls, "intersection twin did not read cold source");
+    require(std::string_view(req->readScope.protection()) == "recorded", "cold request escaped recording");
+    for (const auto& probe : probes) {
+      require(oracle.whole.contains(probe.range), "unexpected typed product probe");
+      auto prefix = std::string(logicalKindNames[(size_t)std::get<1>(probe.range)]);
+      state.counters[prefix + "_probes"] += 1;
+      if (probe.hit) state.counters[prefix + "_resident_probes"] += 1;
+    }
+  }
   std::map<std::string, double> totals;
   for (auto _ : state) {
-    auto counted = std::make_shared<MeasuredDirectory>(below, snapshot.files, delay);
-    auto memory = std::make_shared<StorageMemory>();
-    auto storage = std::make_shared<CacheStorage>(options, memory);
-    auto core = std::make_shared<RoundCountingCore>(storage->engine(), counted->dispatch, counted.get());
-    auto trace = std::make_shared<LogicalTrace>();
-    TracedCacheDirectory directory(counted, trace, core, memory);
-    auto reader = std::make_shared<IndexReader>(directory, snapshot);
-    {
-      TestReadScope liveScope;
-      for (const auto& segment : reader->segments()) require(segment.liveDocs() != nullptr, "missing fixture delete");
-    }
+    ColdIntersectionReader measured(below, snapshot, delay, options);
+    const auto& counted = measured.source;
+    const auto& core = measured.core;
+    const auto& trace = measured.trace;
+    const auto& reader = measured.reader;
     auto open = counted->mark();
     core->demands.clear();
     core->rounds = core->sourceRounds = core->accountedCalls = 0;
@@ -2750,14 +2951,12 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     TermReadResolver::Observer observer(onWave);
     {
       auto req = intersectionRequest(engine, reader, cell);
-      SkipStatsScope stats;
       auto* old = TermReadResolver::setObserverForTests(&observer);
       auto restore = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
       auto start = std::chrono::steady_clock::now();
       req->execute(-2);
       state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
       check(*req);
-      checkIntersectionRoute(*req, cell, segments);
       require(std::string_view(req->readScope.protection()) == "recorded", "cold request escaped recording");
     }
     auto cold = counted->mark();

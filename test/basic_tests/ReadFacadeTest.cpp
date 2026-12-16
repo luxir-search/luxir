@@ -7,9 +7,12 @@
 #include <latch>
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/RowReadAhead.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeAccess.h"
+#include "luxir/util/Signal.h"
 #include "luxir/store/VerifiedDirectory.h"
 #include "luxir/store/cache/RangeCache.h"
 #include "test/LuxirTest.h"
@@ -172,6 +175,52 @@ TEST(ReadFacadeTest, TransparentCoreAdmissionKeepsHeadroomAndTheOutermostOwner) 
     EXPECT_EQ('a', view[0]);
   }
   EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(ReadFacadeTest, TypedProbeReportsResidentHeldAndPartlyColdRanges) {
+  for (bool headroom : {false, true}) {
+    SCOPED_TRACE(headroom);
+    cache::CacheOptions options;
+    options.headroom = headroom;
+    options.capacityBytes = 16ULL << 20;
+    options.chunkBytes = CHUNK;
+    options.reclaimReserveBytes = 0;
+    auto engine = std::make_shared<cache::RangeCache>(options);
+    auto source = std::make_shared<CountingReadSource>(testSource());
+    InputFile image(engine, source, nullptr);
+    auto part = ReadPart::wholeFile(image, PartKind::DOCS);
+    auto resident = part.subrange(CHUNK - 128, 32);
+    auto neighbour = part.subrange(CHUNK - 64, 128);
+    { ReadScope prime(ReadRole::OPERATION, {}); prime.pin(resident); }
+    auto before = source->snapshot().submissions.size();
+    ReadScope scope(ReadRole::REQUEST, std::make_shared<Pins>());
+    ReadScopeAccess pins(scope);
+    std::vector<std::tuple<uint64_t, uint64_t, bool>> events;
+    SkipStatsScope stats;
+    Signal::listen("typedReadProbe", [&](void* payload, void* hit, void*) -> void* {
+      const auto& range = *static_cast<const ReadRange*>(payload);
+      EXPECT_EQ(PartKind::DOCS, range.kind());
+      EXPECT_EQ(before, source->snapshot().submissions.size());
+      events.emplace_back(range.extent().offset(), range.extent().length(), *static_cast<bool*>(hit));
+      return nullptr;
+    });
+    auto restore = scope_guard([] { Signal::unlisten("typedReadProbe"); });
+    ASSERT_TRUE(pins.tryPin(resident));
+    ASSERT_TRUE(pins.tryPin(resident));
+    EXPECT_STREQ(headroom ? "headroom" : "recorded", scope.protection());
+    EXPECT_FALSE(pins.tryPin(neighbour));
+    const decltype(events) expected = {{CHUNK - 128, 32, true}, {CHUNK - 128, 32, true}, {CHUNK - 64, 128, false}};
+    EXPECT_EQ(expected, events);
+    ReadRound round(scope);
+    round.require(neighbour);
+    round.submit();
+    round.wait();
+    ASSERT_TRUE(round.ok(0));
+    auto submissions = source->snapshot().submissions;
+    ASSERT_EQ(before + 1, submissions.size());
+    EXPECT_EQ(CHUNK, submissions.back().offset);
+    EXPECT_EQ(expected, events);
+  }
 }
 
 TEST(ReadFacadeTest, ProductionInlineAndVirtualFacadesReturnTheSameViewsAndCharges) {
