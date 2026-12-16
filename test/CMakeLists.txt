@@ -27,10 +27,12 @@ list(FILTER Test_SOURCES EXCLUDE REGEX "/cache/standalone/")
 list(FILTER Test_SOURCES EXCLUDE REGEX "/blas_lapack_test\\.cpp$")
 if(NOT LUXIR_TEST_BENCHMARKS)
   list(FILTER Test_SOURCES EXCLUDE REGEX "/bench/[^/]*\\.cpp$")
+  # The object request harness also exercises a generated FS index in the ordinary suite.
+  list(APPEND Test_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/bench/ObjectStoreBM.cpp")
 endif()
 
 add_executable(luxir_test ${Test_SOURCES})
-set_source_files_properties(test/LuxirTest.cpp PROPERTIES
+set_source_files_properties(test/LuxirTest.cpp bench/ObjectStoreBM.cpp PROPERTIES
   COMPILE_DEFINITIONS "LUXIR_TEST_BENCHMARKS=$<BOOL:${LUXIR_TEST_BENCHMARKS}>")
 target_include_directories(luxir_test PRIVATE .)
 target_compile_options(luxir_test PRIVATE ${LUXIR_TEST_WARNING_OPTIONS})
@@ -155,6 +157,7 @@ set_property(SOURCE test/TestData.cpp APPEND PROPERTY COMPILE_DEFINITIONS
 # In-repo fixtures are copied too, so tests do not depend on __FILE__, which
 # LUXIR_CCACHE_RELATIVE_PATHS makes relative.
 configure_file(basic_tests/data/kstem_examples.txt "${LUXIR_TEST_DATA_DIR}/kstem_examples.txt" COPYONLY)
+configure_file(bench/object-store-requests.json "${LUXIR_TEST_DATA_DIR}/object-store-requests.json" COPYONLY)
 download("${LUXIR_TEST_DATA_DIR}/book.txt" https://www.gutenberg.org/files/2600/2600-0.txt e4bcf9042609b62c7de72a6f1b311f54c412943a9d641b7efcf79a464b5f31c8)
 
 # Unicode 15.1.0 conformance files for AnalysisTest (must match uni-algo's
