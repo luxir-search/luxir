@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <thread>
 #include <latch>
 #include <oneapi/tbb/info.h>
@@ -78,6 +79,7 @@ private:
   int serverPort = 0;
   int requestedPort = 0;
   int64_t streamBufferBytes_;
+  std::atomic<int64_t> calls = 0;  // Live CallData objects, waiting acceptors included.
 
 
   // this is run for each thread

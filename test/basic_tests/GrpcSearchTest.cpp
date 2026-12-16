@@ -498,6 +498,39 @@ TEST_F(GrpcSearchTest, endedCallStopsItsSearch) {
   }
 }
 
+// A search can outlive its client's call. The server still has that call's reply to send while it stops.
+TEST_F(GrpcSearchTest, shutdownWaitsForTheSearchOfAnEndedCall) {
+  CollectionHelper ch("grpc_stop_ended");
+  ch.index(flatdoc("id", "1"), UpdateMessage::COMMIT);
+  auto lreq = localReq(luxirNode->getSearchEngine());
+  lreq->collection("grpc_stop_ended").topDocs("q").allQuery();
+
+  GRPCServer server(*luxirNode, 1, 0);
+  std::thread serverThread([&] { server.run(); });
+  ASSERT_TRUE(server.waitForStart());
+  std::promise<void> started, release;
+  Signal::listen("searchPrepare", [&](void*, void*, void*) -> void* {
+    started.set_value();
+    release.get_future().wait();
+    return nullptr;
+  });
+  grpc::ClientContext context;
+  std::thread client([&] {
+    auto channel = grpc::CreateChannel("localhost:" + std::to_string(server.getPort()),
+                                       grpc::InsecureChannelCredentials());
+    searchToCompletion(*channel, lreq->proto, context);
+  });
+  started.get_future().wait();
+  context.TryCancel();
+  client.join();
+  auto stopped = std::async(std::launch::async, [&] { server.shutdown(); });
+  EXPECT_EQ(std::future_status::timeout, stopped.wait_for(std::chrono::milliseconds(300)));
+  release.set_value();
+  stopped.get();
+  serverThread.join();
+  Signal::unlisten("searchPrepare");
+}
+
 TEST_F(GrpcSearchTest, collectionRenameSwapUnary) {
   auto a = luxirNode->createCollection("grpc_rename_a"), b = luxirNode->createCollection("grpc_rename_b");
   api::RenameCollectionRequest rename{"grpc_rename_a", "grpc_renamed", {}};

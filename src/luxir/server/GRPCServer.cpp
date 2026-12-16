@@ -144,9 +144,12 @@ public:
   }
 
   CallData(GRPCServer& server, GRPCServer::ThreadInfo& threadInfo) : server(server), threadInfo(threadInfo) {
+    server.calls.fetch_add(1, std::memory_order_relaxed);
   }
 
-  virtual ~CallData() = default;
+  virtual ~CallData() {
+    if (server.calls.fetch_sub(1, std::memory_order_acq_rel) == 1) server.calls.notify_all();
+  }
 
   // The GRPC "tag" is a tagged pointer to this.  The pointer is unwrapped and proceed is called,
   // also passing the tag on "this".
@@ -1210,6 +1213,10 @@ void luxir::GRPCServer::shutdown() {
   server->Shutdown();
 
   GRPC_DEBUG("server->Shutdown() returned.");
+
+  // A call whose client has gone does not hold up the server's Shutdown, but its request can still be running
+  // and then replies on the completion queue. Each queue stays open until every call is done with it.
+  for (int64_t left; (left = calls.load(std::memory_order_acquire)) != 0;) calls.wait(left);
 
   // calling Shutdown on the completion queue will cause cq->Next() to return false
   // rather than block.
