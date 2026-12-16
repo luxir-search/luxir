@@ -4,6 +4,7 @@
 #include <array>
 #include <mutex>
 #include <barrier>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -155,6 +156,8 @@ struct ReclaimPressure {
   uint64_t bytesPerSecond; // Offered byte rate before scanner and reserve limits.
   uint64_t capacity = 0; // Nonzero selects rotation through a bounded index cache.
   unsigned pages = 1; // Rotation repeats each page eight times before moving on.
+  uint64_t arrivals = 0; // Offered requests per second, or zero for closed loop.
+  bool dedicatedCore = false; // Reserve the scanner's SMT siblings as well.
 };
 
 static bool pinBenchmarkThread(int cpu) {
@@ -200,6 +203,23 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   }
   int reclaimerCpu = cpus.back();
   cpus.pop_back();
+  if (pressure.dedicatedCore) {
+    auto physical = [](int cpu) {
+      auto dir = std::format("/sys/devices/system/cpu/cpu{}/topology/", cpu);
+      int package = -1, core = -1;
+      std::ifstream(dir + "physical_package_id") >> package;
+      std::ifstream(dir + "core_id") >> core;
+      return std::pair(package, core);
+    };
+    auto scannerCore = physical(reclaimerCpu);
+    if (scannerCore.first >= 0 && scannerCore.second >= 0) {
+      std::erase_if(cpus, [&](int cpu) { return physical(cpu) == scannerCore; });
+    }
+    if (cpus.empty()) {
+      state.SkipWithError("reclaim pressure needs a second physical core");
+      return;
+    }
+  }
 
   ReadScope hot(ReadRole::OPERATION, {});
   std::shared_ptr<CountingReadSource> source;
@@ -217,8 +237,9 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   using Outcomes = std::array<uint64_t, outcomeCount>;
   struct alignas(64) Worker {
     std::vector<uint64_t> nanos; // Execute latency for successful, verified requests.
+    std::vector<uint64_t> scheduled;
     std::vector<Outcomes> pages;
-    uint64_t pinPeak = 0;
+    uint64_t pinPeak = 0, heapPeak = 0, late = 0, backlog = 0;
     bool placed = false;
   };
   struct Reclaimer {
@@ -231,6 +252,7 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   std::vector<Worker> samples(threads);
   for (auto& sample : samples) {
     sample.nanos.reserve(work);
+    if (pressure.arrivals) sample.scheduled.reserve(work);
     sample.pages.resize(pressure.pages);
   }
   std::atomic<bool> done = false;
@@ -288,11 +310,24 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
         unsigned page = pressure.pages == 1 ? 0 : (unsigned)((thread * pressure.pages / threads + i / 8) % pressure.pages);
         auto& counts = sample.pages[page];
         try {
+          auto due = begin;
+          if (pressure.arrivals) {
+            due += std::chrono::nanoseconds((i * threads + thread) * 1'000'000'000 / pressure.arrivals);
+            if (due > Clock::now()) std::this_thread::sleep_until(due);
+          }
           auto started = Clock::now();
+          if (pressure.arrivals) {
+            auto lag = std::chrono::duration_cast<std::chrono::nanoseconds>(started - due).count();
+            uint64_t behind = (uint64_t)std::max<int64_t>(0, lag) * pressure.arrivals / (threads * 1'000'000'000ULL);
+            sample.late += behind > 0;
+            sample.backlog = std::max(sample.backlog, behind);
+          }
           auto req = request(index.reader(), thread, page, pinLimit);
-          auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
+          auto finished = Clock::now();
+          auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count();
           auto* docs = req->docList();
           sample.pinPeak = std::max(sample.pinPeak, req->readPinnedPeak());
+          sample.heapPeak = std::max(sample.heapPeak, (uint64_t)req->memoryTracker.peak());
           if (!req->ok()) {
             auto code = req->errorCode();
             if (code == "cache_memory_limit") ++counts[cacheError];
@@ -303,6 +338,9 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
           } else {
             ++counts[success];
             sample.nanos.push_back(nanos);
+            if (pressure.arrivals) {
+              sample.scheduled.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - due).count());
+            }
           }
           benchmark::DoNotOptimize(req->docList());
         } catch (const CacheMemoryLimitError&) {
@@ -329,14 +367,19 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   uint64_t churnReads = source ? source->snapshot().ops : 0;
   uint64_t passes = after.passes - before.passes;
   uint64_t scanned = after.scannedRecords - before.scannedRecords;
-  uint64_t pinPeak = 0;
+  uint64_t pinPeak = 0, heapPeak = 0, late = 0, backlog = 0;
   Outcomes totals = {};
   std::vector<Outcomes> pages(pressure.pages);
-  std::vector<uint64_t> latency;
+  std::vector<uint64_t> latency, scheduled;
   latency.reserve(work * threads);
+  if (pressure.arrivals) scheduled.reserve(work * threads);
   for (auto& sample : samples) {
     latency.append_range(sample.nanos);
+    scheduled.append_range(sample.scheduled);
     pinPeak = std::max(pinPeak, sample.pinPeak);
+    heapPeak = std::max(heapPeak, sample.heapPeak);
+    late += sample.late;
+    backlog = std::max(backlog, sample.backlog);
     for (unsigned page = 0; page < pressure.pages; ++page) {
       for (size_t outcome = 0; outcome < outcomeCount; ++outcome) {
         auto count = sample.pages[page][outcome];
@@ -355,10 +398,10 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
     report.close();
     ASSERT_TRUE(report);
   }
-  auto percentile = [&](size_t pct) {
-    if (latency.empty()) return 0ULL;
-    auto at = latency.begin() + (latency.size() * pct + 99) / 100 - 1;
-    std::nth_element(latency.begin(), at, latency.end());
+  auto percentile = [](std::vector<uint64_t>& values, size_t perThousand) {
+    if (values.empty()) return 0ULL;
+    auto at = values.begin() + (values.size() * perThousand + 999) / 1000 - 1;
+    std::nth_element(values.begin(), at, values.end());
     return (unsigned long long)*at;
   };
   for (auto _ : state) state.SetIterationTime(elapsed / work);
@@ -391,8 +434,18 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   state.counters["cache_peak_bytes"] = after.peakChargedBytes;
   state.counters["loading_bytes_after"] = after.loadingBytes;
   state.counters["wrong_results"] = totals[wrongResult];
-  state.counters["request_p50_ns"] = percentile(50);
-  state.counters["request_p99_ns"] = percentile(99);
+  state.counters["request_p50_ns"] = percentile(latency, 500);
+  state.counters["request_p99_ns"] = percentile(latency, 990);
+  state.counters["request_p999_ns"] = percentile(latency, 999);
+  state.counters["request_heap_peak_bytes"] = heapPeak;
+  if (pressure.arrivals) {
+    state.counters["offered_requests_per_second"] = pressure.arrivals;
+    state.counters["schedule_p50_ns"] = percentile(scheduled, 500);
+    state.counters["schedule_p99_ns"] = percentile(scheduled, 990);
+    state.counters["schedule_p999_ns"] = percentile(scheduled, 999);
+    state.counters["late_requests"] = late;
+    state.counters["peak_worker_backlog"] = backlog;
+  }
   EXPECT_EQ(0u, totals[wrongResult]);
   EXPECT_EQ(0u, after.loadingBytes);
 #ifndef NDEBUG
@@ -1084,12 +1137,16 @@ LUXIR_BENCHMARK_CAPTURE(BM_ColdRankPage, predicted_wide_mixed,
 
 static constexpr int32_t directArrayDocsPerSegment = 196608;
 static constexpr int32_t directArrayColdHit = 17884;
+static constexpr int32_t predictedArraySparseColdHit = directArrayColdHit + (int32_t)screaming::BitSet::BUCKET_SIZE;
 static constexpr std::array directArrayFieldNames{"dense0", "dense1", "dense2", "sparse0", "sparse1", "sparse2"};
 
-static void prepareColdDirectArrays(CollectionHelper& helper, int tier, std::span<const int32_t> shape) {
+enum class ColdArrayEncoding { DIRECT, ZERO, RESIDUAL };
+
+static void prepareColdDirectArrays(CollectionHelper& helper, int tier, std::span<const int32_t> shape,
+                                    ColdArrayEncoding encoding = ColdArrayEncoding::DIRECT) {
+  helper.getIndexWriter()->setMergeFactor(32);
   if (helper.indexMatchesShape(shape)) return;
   constexpr auto docsPerSegment = directArrayDocsPerSegment;
-  constexpr auto selectedDoc = directArrayColdHit;
   constexpr auto names = directArrayFieldNames;
   auto vocabulary = std::array{257, 16381, 100003}[tier];
   helper.clear();
@@ -1104,7 +1161,8 @@ static void prepareColdDirectArrays(CollectionHelper& helper, int tier, std::spa
     field.column = true;
   }
   schema.set(helper.collection());
-  auto saved = OrdColWriter::setFormatOverrideForTests(OrdFixtureFormat::DIRECT);
+  auto format = encoding == ColdArrayEncoding::DIRECT ? OrdFixtureFormat::DIRECT : OrdFixtureFormat::PREDICTED;
+  auto saved = OrdColWriter::setFormatOverrideForTests(format);
   auto restore = scope_guard([&] { OrdColWriter::setFormatOverrideForTests(saved); });
   std::vector<std::string> terms;
   for (int32_t key = 0; key < vocabulary; ++key) {
@@ -1113,18 +1171,38 @@ static void prepareColdDirectArrays(CollectionHelper& helper, int tier, std::spa
   }
   std::vector<Doc> docs;
   docs.reserve(docsPerSegment);
+  std::array<uint64_t, names.size()> written{};
   for (int32_t doc = 0; doc < docsPerSegment; ++doc) {
     auto row = flatdoc("id", std::to_string(doc));
     for (size_t i = 0; i < names.size(); ++i) {
       int32_t stride = i < 3 ? 1 : 4;
       if (doc % stride) continue;
+      int32_t selectedDoc = encoding != ColdArrayEncoding::DIRECT && stride == 4
+          ? predictedArraySparseColdHit : directArrayColdHit;
       auto rank = doc / stride;
       SplitMix64 random(rank + i * 51);
       bool terminal = rank >= docsPerSegment / stride - 4096;
       auto size = terminal ? 2 : 2 + random() % 4;
       if (tier == 2 && stride == 4 && doc != selectedDoc && !terminal) size += 4;
+      if (encoding != ColdArrayEncoding::DIRECT && doc == selectedDoc) size = 4;
+      // Move selected zero-width records away from the adjacent end table.
+      if (encoding == ColdArrayEncoding::ZERO && doc < 4096 && i % 3 == 0) size += stride * 160;
       std::vector<std::string> values;
-      for (size_t j = 0; j < size; ++j) values.push_back(terms[(rank * 2399 + j * 2137) % vocabulary]);
+      for (size_t j = 0; j < size; ++j) {
+        uint64_t key = (rank * 2399 + j * 2137) % vocabulary;
+        if (encoding == ColdArrayEncoding::ZERO) {
+          auto at = written[i]++;
+          auto block = at / OrdColReader::BLOCK_SIZE;
+          if ((uint32_t)vocabulary <= OrdColReader::BLOCK_SIZE) {
+            key = block % vocabulary;
+          } else {
+            auto base = std::min(block * OrdColReader::BLOCK_SIZE % vocabulary,
+                                 (uint64_t)vocabulary - OrdColReader::BLOCK_SIZE);
+            key = base + at % OrdColReader::BLOCK_SIZE;
+          }
+        }
+        values.push_back(terms[key]);
+      }
       row.emplace_back(names[i], std::move(values));
     }
     docs.push_back(std::move(row));
@@ -1135,19 +1213,26 @@ static void prepareColdDirectArrays(CollectionHelper& helper, int tier, std::spa
   }
 }
 
-static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse) {
+static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse,
+                               ColdArrayEncoding encoding = ColdArrayEncoding::DIRECT) {
   if (luxir::unit_tests) {
     state.SkipWithMessage("cold physical array matrix runs in benchmark mode");
     return;
   }
+  const char* chunkSetting = std::getenv("LUXIR_ARRAY_COLD_CHUNK");
+  uint64_t chunk = chunkSetting ? std::stoull(chunkSetting) : 4096;
   int32_t fields = (int32_t)state.range(0);
   int32_t segments = (int32_t)state.range(1);
-  constexpr auto selectedDoc = directArrayColdHit;
+  // The middle sparse container is separated from the end table and the bitmap tail.
+  int32_t selectedDoc = encoding != ColdArrayEncoding::DIRECT && sparse ? predictedArraySparseColdHit : directArrayColdHit;
   constexpr auto names = directArrayFieldNames;
-  CollectionHelper helper(tier == 2 ? "cold_direct_array_2_wide" : std::format("cold_direct_array_{}", tier));
+  std::string name = encoding == ColdArrayEncoding::DIRECT
+      ? (tier == 2 ? "cold_direct_array_2_wide" : std::format("cold_direct_array_{}", tier))
+      : std::format("cold_physical_predicted_array_{}_{}", (int)encoding, tier);
+  CollectionHelper helper(name);
   std::array<int32_t, 10> shape;
   shape.fill(directArrayDocsPerSegment);
-  prepareColdDirectArrays(helper, tier, shape);
+  prepareColdDirectArrays(helper, tier, shape, encoding);
   auto writer = helper.getIndexWriter();
   auto snapshot = *writer->snapshots.snapshot();
   snapshot.openCores.clear();
@@ -1156,14 +1241,27 @@ static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse) 
   ASSERT_EQ(shape.size(), direct->segments().size());
   std::vector<segdoc> hits;
   std::vector<RowIndex> rows;
+  std::vector<ReadExtent> predictionTables;
   for (int32_t segment = 0; segment < segments; ++segment) {
     hits.emplace_back(segment, selectedDoc);
     rows.push_back((RowIndex)segment);
     for (int32_t f = 0; f < fields; ++f) {
       auto& reader = direct->segments()[segment].postingsReader();
       const auto& field = *reader.fieldInfo(names[(sparse ? 3 : 0) + f]);
-      ASSERT_EQ(field_parts::OrdMode::DIRECT, field.ordColumn()->mode);
+      bool predicted = encoding != ColdArrayEncoding::DIRECT;
+      ASSERT_EQ(predicted ? field_parts::OrdMode::PREDICTED : field_parts::OrdMode::DIRECT, field.ordColumn()->mode);
       ASSERT_TRUE(field.endValueRanks());
+      if (predicted) {
+        OrdColReader::Points points(field, reader.core(), reader.maxDoc());
+        predictionTables.push_back(reader.core().part(points.metadataSlice(), PartKind::COLUMN_INDEX).whole().extent());
+        auto records = points.bindMetadata(reader.core().slice(points.metadataSlice(), PartKind::COLUMN_INDEX));
+        DocsReader present(reader, field);
+        auto ends = MonoReader::openEndValueRanks(reader, field);
+        auto [first, end] = ends.valuesAt(present.rankOf(selectedDoc));
+        for (uint64_t block = first / OrdColReader::BLOCK_SIZE; block <= (uint64_t)(end - 1) / OrdColReader::BLOCK_SIZE; ++block) {
+          ASSERT_EQ(encoding == ColdArrayEncoding::ZERO, records.blockAt(block).record().bits == 0);
+        }
+      }
       ASSERT_EQ(sparse, (bool)field.docsBitmap());
       ASSERT_EQ(tier == 0, retrieval::demandWholeDictionary(field.terms()->dictionaryBlocks(), field.termBlockOffsets()));
       ASSERT_EQ(tier < 2, field.termBlockOffsets().bytes <= retrieval::WHOLE_OFFSETS_BYTES);
@@ -1196,6 +1294,18 @@ static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse) 
     for (const auto& field : values) for (const auto& hit : field) output.emplace_back(hit.v.begin(), hit.v.end());
     return output;
   };
+  class DelayedDirectory : public DelegatingDirectory {
+  public:
+    using DelegatingDirectory::DelegatingDirectory;
+    std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options) override {
+      auto read = delegate->openSource(name, options);
+      if (!read) return {};
+      return std::make_shared<DelayingReadSource>(std::move(read),
+          ReadDelay{.latency = std::chrono::microseconds(75), .concurrency = 4});
+    }
+  };
+  auto cachedSource = source;
+  if (std::getenv("LUXIR_ARRAY_COLD_DELAY")) cachedSource = std::make_shared<DelayedDirectory>(source);
   auto expected = project(direct, false);
   size_t selectedValues = 0;
   for (const auto& hit : expected) selectedValues += hit.size();
@@ -1204,12 +1314,18 @@ static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse) 
   uint64_t waits = 0, calls = 0, ops = 0, bytes = 0;
   auto* ticket = std::getenv("LUXIR_BENCH_HEADROOM");
   bool headroom = ticket && std::string_view(ticket) == "1";
+  bool trace = std::getenv("LUXIR_ARRAY_COLD_TRACE");
   for (auto _ : state) {
     state.PauseTiming();
     auto old = std::exchange(StrictStorageCounters::productionEngine, true);
-    auto counts = std::make_shared<StrictStorageCounters>(4096, 1., headroom);
+    auto counts = std::make_shared<StrictStorageCounters>(chunk, 1., headroom);
     StrictStorageCounters::productionEngine = old;
-    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    std::vector<uint64_t> submissions;
+    if (trace) counts->observeChecks([&](std::string_view file, ReadExtent extent, PartKind kind) {
+      std::fprintf(stderr, "check %zu %u %.*s %llu+%llu\n", submissions.size(), (unsigned)kind,
+          (int)file.size(), file.data(), (unsigned long long)extent.offset(), (unsigned long long)extent.length());
+    });
+    StrictDirectory directory(cachedSource, counts, StrictWholeFiles::DENY);
     auto index = std::make_shared<IndexReader>(directory, snapshot);
     bool joins = headroom && tier < 2;
     if (joins) for (const auto& segment : std::span(index->segments()).first(segments)) {
@@ -1224,7 +1340,23 @@ static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse) 
       }
     }
     const std::array start{counts->sourceCalls(), counts->sourceReads(), counts->sourceBytes()};
-    std::vector<uint64_t> submissions;
+    size_t lastPrediction = 0;
+    size_t firstPayload = 0;
+    counts->observeRounds([&](std::span<const cache::CacheRead> reads) {
+      for (const auto& read : reads) {
+        if (trace) std::fprintf(stderr, "submit %zu %u %llu+%llu\n", submissions.size(), (unsigned)read.kind,
+            (unsigned long long)read.extent.offset(), (unsigned long long)read.extent.length());
+        if (read.kind == PartKind::COLUMN_INDEX && std::ranges::any_of(predictionTables, [&](ReadExtent table) {
+          return table.fileSize() == read.extent.fileSize() && table.offset() <= read.extent.offset() &&
+                 table.end() >= read.extent.end();
+        })) lastPrediction = submissions.size();
+        if (read.kind == PartKind::COLUMN && !firstPayload) firstPayload = submissions.size();
+      }
+    });
+    auto clear = scope_guard([&] {
+      counts->observeChecks({});
+      counts->observeRounds({});
+    });
     Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
       submissions.push_back(counts->sourceReads());
       return nullptr;
@@ -1239,7 +1371,17 @@ static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse) 
       return std::get<0>(pair) != std::get<1>(pair);
     });
     int extra = !joins && tier < 2 ? 1 : 0;
-    EXPECT_EQ(3 + tier + extra + (sparse ? 2 : 0), active);
+    int residual = encoding == ColdArrayEncoding::RESIDUAL ? 1 : 0;
+    // The 4 KiB layout separates the bitmap, ends, ordinals and dictionary dependencies.
+    if (chunk == 4096) {
+      EXPECT_EQ(3 + tier + extra + residual + (sparse ? 2 : 0), active);
+    }
+    if (encoding == ColdArrayEncoding::ZERO) {
+      EXPECT_EQ(0u, firstPayload);
+    }
+    if (encoding == ColdArrayEncoding::RESIDUAL && lastPrediction && firstPayload) {
+      EXPECT_LT(lastPrediction, firstPayload);
+    }
     waits += active;
     calls += counts->sourceCalls() - start[0];
     ops += counts->sourceReads() - start[1];
@@ -1255,14 +1397,26 @@ static void BM_ColdDirectArrays(benchmark::State& state, int tier, bool sparse) 
   state.counters["source_bytes"] = (double)bytes / state.iterations();
 }
 
-#define COLD_ARRAY(Name, Tier, Sparse) \
-  LUXIR_BENCHMARK_CAPTURE(BM_ColdDirectArrays, Name, Tier, Sparse)->ArgsProduct({{1, 3}, {1, 2, 10}})
+#define COLD_ARRAY(Name, Tier, Sparse, ...) \
+  LUXIR_BENCHMARK_CAPTURE(BM_ColdDirectArrays, Name, Tier, Sparse __VA_OPT__(,) __VA_ARGS__)->ArgsProduct({{1, 3}, {1, 2, 10}})
 COLD_ARRAY(dense_small, 0, false);
 COLD_ARRAY(dense_offsets, 1, false);
 COLD_ARRAY(dense_wide, 2, false);
 COLD_ARRAY(sparse_small, 0, true);
 COLD_ARRAY(sparse_offsets, 1, true);
 COLD_ARRAY(sparse_wide, 2, true);
+COLD_ARRAY(dense_small_zero, 0, false, ColdArrayEncoding::ZERO);
+COLD_ARRAY(dense_offsets_zero, 1, false, ColdArrayEncoding::ZERO);
+COLD_ARRAY(dense_wide_zero, 2, false, ColdArrayEncoding::ZERO);
+COLD_ARRAY(sparse_small_zero, 0, true, ColdArrayEncoding::ZERO);
+COLD_ARRAY(sparse_offsets_zero, 1, true, ColdArrayEncoding::ZERO);
+COLD_ARRAY(sparse_wide_zero, 2, true, ColdArrayEncoding::ZERO);
+COLD_ARRAY(dense_small_residual, 0, false, ColdArrayEncoding::RESIDUAL);
+COLD_ARRAY(dense_offsets_residual, 1, false, ColdArrayEncoding::RESIDUAL);
+COLD_ARRAY(dense_wide_residual, 2, false, ColdArrayEncoding::RESIDUAL);
+COLD_ARRAY(sparse_small_residual, 0, true, ColdArrayEncoding::RESIDUAL);
+COLD_ARRAY(sparse_offsets_residual, 1, true, ColdArrayEncoding::RESIDUAL);
+COLD_ARRAY(sparse_wide_residual, 2, true, ColdArrayEncoding::RESIDUAL);
 #undef COLD_ARRAY
 
 static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool clustered = false, bool directColumn = false,
@@ -1876,6 +2030,122 @@ static void BM_OrdinalWholePath(benchmark::State& state, bool array) {
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalWholePath, rank_scalar, false);
 LUXIR_BENCHMARK_CAPTURE(BM_OrdinalWholePath, physical_array, true);
 
+static void BM_PredictedResident(benchmark::State& state, bool array, bool scattered, bool half,
+                                 int32_t valuesPerRow, int32_t vocabulary) {
+  int32_t docsCount = valuesPerRow >= 1024 ? 512 : 4096;
+  int32_t hits = valuesPerRow >= 1024 ? 8 : 100;
+  int32_t stride = valuesPerRow >= 1024 ? 59 : 31;
+  CollectionHelper helper(std::format("retrieval_predicted_resident_{}_{}_{}_{}", valuesPerRow, half, hits, vocabulary));
+  std::vector<std::string> words;
+  for (int32_t i = 0; i < vocabulary; ++i) words.push_back(std::format("term-{:03}", i));
+  if (vocabulary > 251) {
+    SplitMix64 random(73);
+    for (int32_t i = vocabulary; i > 1; --i) std::swap(words[i - 1], words[random.rint(i)]);
+  }
+  auto valuesFor = [&](int32_t doc) {
+    std::vector<std::string> values;
+    if (!half || !(doc & 1)) {
+      for (int32_t i = 0; i < valuesPerRow; ++i) values.push_back(words[(doc * 37 + i * 53) % words.size()]);
+    }
+    return values;
+  };
+  if (!helper.indexMatchesShape(std::array{docsCount})) {
+    helper.clear();
+    SchemaBuilder schema;
+    auto& tags = schema.field("tags_ss");
+    tags.type = api::FieldDef::FieldClass::STRING;
+    tags.multi = api::FieldDef::MultiMode::ARRAY;
+    tags.column = true;
+    schema.set(helper.collection());
+    std::vector<Doc> docs;
+    for (int32_t doc = 0; doc < docsCount; ++doc) {
+      auto row = flatdoc("id", std::to_string(doc), "cluster_s", doc < hits ? "yes" : "no",
+                         "scatter_s", doc % stride == 0 && doc / stride < hits ? "yes" : "no");
+      auto values = valuesFor(doc);
+      if (!values.empty()) row.emplace_back("tags_ss", std::move(values));
+      docs.push_back(std::move(row));
+    }
+    auto saved = OrdColWriter::setFormatOverrideForTests(OrdFixtureFormat::PREDICTED);
+    auto restore = scope_guard([&] { OrdColWriter::setFormatOverrideForTests(saved); });
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  std::vector<std::vector<std::string>> expected;
+  for (int32_t hit = 0; hit < hits; ++hit) expected.push_back(valuesFor(scattered ? hit * stride : hit));
+  auto writer = helper.getIndexWriter();
+  BenchmarkReadIndex index(*writer);
+  ASSERT_EQ(1u, index.reader()->segments().size());
+  auto& reader = index.reader()->segments().front().postingsReader();
+  const auto& field = *reader.fieldInfo("tags_ss");
+  ASSERT_EQ(vocabulary, field.indexedTotals().numTerms);
+  ASSERT_EQ(field_parts::OrdMode::PREDICTED, field.ordColumn()->mode);
+  ASSERT_EQ(array, (bool)field.endValueRanks());
+  ASSERT_EQ(array ? field_parts::OrdIndexing::RANK : field_parts::OrdIndexing::DOC_ID, field.ordColumn()->indexing);
+  ASSERT_EQ(half ? docsCount / 2 : docsCount, field.docsWithField);
+  ASSERT_TRUE(field.ordColumn()->valuesBytes);
+  auto request = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery(scattered ? "scatter_s" : "cluster_s", "yes").fields({"tags_ss"}).limit(hits).documentFormat(api::DocFormat::COLUMNS);
+    req->execute(-2);
+    return req;
+  };
+  {
+    auto req = request(index.reader());
+    ASSERT_OK(req);
+    ASSERT_EQ((size_t)hits, req->docList()->row_count);
+    auto result = std::get<api::ArrArrStr>(req->docList()->columns.at("tags_ss").kind).v;
+    ASSERT_EQ(expected.size(), result.size());
+    for (size_t row = 0; row < expected.size(); ++row) {
+      ASSERT_TRUE(std::ranges::equal(expected[row], result[row].v));
+    }
+  }
+  if (vocabulary > 251) {
+    TestReadScope scope;
+    MemPool pool;
+    TermsEnum terms(pool, reader, field, TermsEnum::Exact());
+    OrdColReader column(reader, field);
+    OrdColReader::BulkOrds ordinals(column);
+    // Replay the selected block sequence outside the measured request.
+    constexpr size_t slotCount = std::tuple_size_v<decltype(TermsEnum::BoundedOrdinals::blocks)>;
+    std::array<int32_t, slotCount> slots;
+    slots.fill(-1);
+    int32_t previous = -1;
+    int32_t switches = 0, replacements = 0;
+    for (int32_t hit = 0; hit < hits; ++hit) {
+      auto [first, end] = column.getStartEndValueRank(scattered ? hit * stride : hit);
+      for (auto rank = first; rank < end; ++rank) {
+        int32_t block = terms.blockForOrd(ordinals.valueAt(rank) - 1).ordinal;
+        if (block == previous) continue;
+        previous = block;
+        ++switches;
+        auto& slot = slots[(uint32_t)block % slots.size()];
+        replacements += slot >= 0 && slot != block;
+        slot = block;
+      }
+    }
+    ASSERT_GT(replacements, switches * 3 / 4);
+    state.counters["dict_blocks"] = terms.blockForOrd(vocabulary - 1).ordinal + 1;
+    state.counters["block_switches"] = switches;
+    state.counters["slot_replacements"] = replacements;
+  }
+  state.counters["rows"] = hits;
+  state.counters["values_per_row"] = valuesPerRow;
+  measurePage(state, index, request);
+}
+
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, dense_clustered, false, false, false, 1, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, dense_scattered, false, true, false, 1, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, half_clustered, false, false, true, 1, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, half_scattered, false, true, true, 1, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, array_clustered, true, false, false, 8, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, array_scattered, true, true, false, 8, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, long_clustered, true, false, false, 1024, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, long_scattered, true, true, false, 1024, 251)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, wide_array_clustered, true, false, false, 8, 4096)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, wide_array_scattered, true, true, false, 8, 4096)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, wide_long_clustered, true, false, false, 1024, 4096)->UseRealTime();
+TUNING_BENCHMARK_CAPTURE(BM_PredictedResident, wide_long_scattered, true, true, false, 1024, 4096)->UseRealTime();
+
 static bool indexLargeOrdinals(CollectionHelper& helper, bool predicted, int hits, bool clustered) {
   constexpr int docsCount = 270'000;
   using Settings = OrdColWriterSettings;
@@ -2328,9 +2598,15 @@ static bool recordingPressure(benchmark::State& state) {
 static void BM_DirectArrayPressure(benchmark::State& state) {
   if (!recordingPressure(state)) return;
   constexpr uint64_t capacity = 32ULL << 20;
-  CollectionHelper helper("cold_direct_array_2_wide");
+  const char* collection = std::getenv("LUXIR_BENCH_ARRAY_PRESSURE_COLLECTION");
+  CollectionHelper helper(collection ? collection : "cold_direct_array_2_wide");
   std::array<int32_t, 10> shape;
   shape.fill(directArrayDocsPerSegment);
+  helper.getIndexWriter()->setMergeFactor(32);
+  if (collection && !helper.indexMatchesShape(shape)) {
+    state.SkipWithError("pressure comparison requires the prebuilt array index");
+    return;
+  }
   prepareColdDirectArrays(helper, 2, shape);
   auto writer = helper.getIndexWriter();
   BenchmarkReadIndex index(*writer, benchmarkReadMode(), 64 * 1024, capacity);
@@ -2363,11 +2639,15 @@ static void BM_DirectArrayPressure(benchmark::State& state) {
     const auto& result = std::get<api::ArrArrStr>(docs.columns.at("dense0").kind);
     return result.v.size() == 1 && std::ranges::equal(result.v[0].v, expected[cursors[worker].at]);
   };
+  ReclaimPressure pressure{2ULL << 30, capacity};
+  if (const char* rate = std::getenv("LUXIR_BENCH_ARRAY_ARRIVAL_RATE")) pressure.arrivals = std::stoull(rate);
+  if (const char* scan = std::getenv("LUXIR_BENCH_ARRAY_SCANNER_MIB")) pressure.bytesPerSecond = std::stoull(scan) << 20;
+  pressure.dedicatedCore = true;
   runThreadedPressure(state, index, [&](const auto& reader, unsigned worker, unsigned, uint64_t pinLimit) {
     auto& cursor = cursors[worker];
     cursor.at = slot(worker, cursor.iteration++);
     return request(reader, cursor.at, pinLimit);
-  }, valid, (unsigned)state.range(0), ReclaimPressure{2ULL << 30, capacity});
+  }, valid, (unsigned)state.range(0), pressure);
 }
 
 TUNING_BENCHMARK(BM_DirectArrayPressure)->Arg(1)->Arg(8)->Arg(32)->Iterations(6'000)->UseManualTime();
