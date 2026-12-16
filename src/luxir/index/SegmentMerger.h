@@ -1200,7 +1200,7 @@ private:
     // The field or lexical range adds its posting workspace to this codec cost.
     int64_t reorderBytes = 0;
     if (reorder) {
-      if (type == FieldType::TEXT) reorderBytes = root.maxDoc * MergeCostModel::REORDER_NORM_BYTES;
+      if (storage == FieldType::Storage::TEXT) reorderBytes = root.maxDoc * MergeCostModel::REORDER_NORM_BYTES;
       else if (fields.front().record->numberColumn() || fields.front().record->bytesColumn() || (ordColumn && replay)) {
         for (const auto& field : fields) {
           auto maxDoc = field.seg->postingsReader->maxDoc();
@@ -1776,12 +1776,7 @@ private:
     };
     for (size_t idx = 0; idx < compactFields.size(); idx++) {
       auto* field = compactFields[idx];
-      // A source where the text field was not indexed (index: none) supplies
-      // no postings to an indexed output.
-      if (field->record->type == FieldType::TEXT
-          && !(field->record->flags & FieldType::INDEX_DOCS)) {
-        continue;
-      }
+      if (!field->record->terms()) continue;
       auto bounds = field->record->dictionaryBounds();
       if (bounds && boundsExcludeTermRange(*bounds, lower, true, upper, false)) continue;
       auto open = [&] {
@@ -2195,6 +2190,7 @@ private:
     MergeAdmissionDriver::BatchAdmission parent;
     MergeAdmissionDriver::SerialLane lane;
     std::vector<MergeFieldInfo> fields;
+    const DecodedFieldRecord& sourceField;
     std::vector<MergeFieldInfo*> compactFields;
     std::vector<TermRangePlan> plans;
     MemPool pool;
@@ -2211,7 +2207,8 @@ private:
     PartitionCoordinator(SegmentMerger& merger, Space& space, MergeAdmissionDriver& driver,
                          std::vector<MergeFieldInfo>&& fields,
                          std::vector<TermRangePlan>&& plans, int32_t flags, int64_t postingBytes, int64_t rangeBytes)
-      : merger(merger), space(space), driver(driver), lane{rangeBytes, MergeCostModel::TERM_RANGE_STREAMS}, fields(std::move(fields)), plans(std::move(plans)),
+      : merger(merger), space(space), driver(driver), lane{rangeBytes, MergeCostModel::TERM_RANGE_STREAMS},
+        fields(std::move(fields)), sourceField(*this->fields.front().record), plans(std::move(plans)),
         normDocs(pool), flags(flags), postingBytes(postingBytes) {
       std::vector<MergeFieldInfo*> bySegment(space.segs.size());
       for (auto& field : this->fields) bySegment[(size_t) field.seg->ord] = &field;
@@ -2224,12 +2221,12 @@ private:
     void start(const std::shared_ptr<PartitionCoordinator>& self,
                MergeAdmissionDriver::BatchAdmission& admission, int64_t fieldWork) {
       int32_t docsWithNorms = 0;
+      bool hasNorms = FieldType::hasNorms(sourceField.type, flags);
       merger.buildMergedNorms(compactFields, normBytes, normDocs,
-                              docsWithNorms, pool, FieldType::hasNorms(FieldType::TEXT, flags));
+                              docsWithNorms, pool, hasNorms);
 
       preparedNorms = NormsWriter::prepare(pool, merger.postingsWriter, space.ordinal,
-                                           normBytes, normDocs,
-                                           docsWithNorms, FieldType::hasNorms(FieldType::TEXT, flags));
+                                           normBytes, normDocs, docsWithNorms, hasNorms);
       // Terms are stitched into one shared stream because TermsEnum reuses a
       // single termsIS across range rows.  docsBase and posBase encode their
       // own file numbers, so range postings need no equivalent coordinator file.
@@ -2269,8 +2266,7 @@ private:
         batch.work = planBytes == 0 ? fieldWork / (int64_t) outputs.size()
             : (int64_t) ((__int128) fieldWork * outputs[i]->plan.bytes / planBytes);
         batch.streams = MergeCostModel::TERM_RANGE_STREAMS;
-        batch.name = std::string(std::string_view(compactFields[0]->record->name))
-            + "#" + std::to_string(i);
+        batch.name = std::string(std::string_view(sourceField.name)) + "#" + std::to_string(i);
         batch.body = [self, i](MergeAdmissionDriver&, MergeAdmissionDriver::Batch& current,
                                MergeAdmissionDriver::BatchAdmission&) {
           self->mergeRange(i, current.postingBytes);
@@ -2291,8 +2287,8 @@ private:
       OutputStream& docsOut = *rangeStreams[0];
       OutputStream& posOut = *rangeStreams[1];
       TextWriter writer(merger.postingsWriter, termsOut, docsOut, posOut);
-      writer.startField(space.ordinal, compactFields[0]->record->name, flags);
-      if (FieldType::hasNorms(FieldType::TEXT, flags)) {
+      writer.startField(space.ordinal, sourceField.name, flags, sourceField.type);
+      if (FieldType::hasNorms(sourceField.type, flags)) {
         writer.setNorms(preparedNorms.textView());
       }
       merger.mergeTerms(writer, compactFields, flags, rangePostingBytes, nullptr,
@@ -2369,16 +2365,17 @@ private:
                 result = {};
               }
             });
-        TextWriter::finishTermRuns(merger.postingsWriter, written, runs, FieldType::TEXT, flags,
+        TextWriter::finishTermRuns(merger.postingsWriter, written, runs, sourceField.type, flags,
                                    firstTerm, previousLastTerm);
 
         Signal::emit("termRoutingWritten", &written.terms, &termOrd);
       }
 
       auto norms = NormsWriter::writeValues(pool, merger.postingsWriter, preparedNorms, normDocs);
-      auto& field = merger.postingsWriter.addField(space.ordinal, compactFields[0]->record->name);
-      field.header.type = FieldType::TEXT;
+      auto& field = merger.postingsWriter.addField(space.ordinal, sourceField.name);
+      field.header.type = sourceField.type;
       field.header.flags = flags;
+      field.header.typeParameters = sourceField.typeParameters;
       field.setPostings(std::move(written));
       field.setPresence(preparedNorms.presence);
       if (norms) field.setNorms(*norms);
@@ -2386,21 +2383,21 @@ private:
     }
   };
 
-  // Output flags for a text field. A level above DOCS (freqs, positions) and
+  // Output flags for TEXT storage. A level above DOCS (freqs, positions) and
   // norms survive only when every indexed source has them: a source cannot
   // supply positions or lengths it never recorded. indexedFlags and
   // commonFlags are the union and intersection over indexed sources. The
   // current schema can lower the result further, so merges downgrade
   // segments written under an older definition.
-  int32_t textMergeFlags(std::string_view name, int32_t allFlags, int32_t indexedFlags,
+  int32_t textMergeFlags(const DecodedFieldRecord& source, int32_t allFlags, int32_t indexedFlags,
                          int32_t commonFlags) const {
     constexpr int32_t upperLevels = FieldType::INDEX_DOCS_FREQS_POSITIONS & ~FieldType::INDEX_DOCS;
     // With no indexed source the output has no postings at all.
     int32_t levels = (indexedFlags & FieldType::INDEX_DOCS)
         ? FieldType::INDEX_DOCS | (commonFlags & upperLevels) : 0;
     bool norms = (indexedFlags & FieldType::OMIT_NORMS) == 0;
-    FieldType* current = schema.getFieldTypePtr(name);
-    if (current != nullptr && current->type() == FieldType::TEXT && current->indexed()) {
+    FieldType* current = schema.getFieldTypePtr((std::string_view) source.name);
+    if (current != nullptr && current->type() == source.type && current->indexed()) {
       levels &= current->flags_ | ~upperLevels;
       norms = norms && current->hasNorms();
     }
@@ -2459,17 +2456,16 @@ private:
       }
     }
     auto storage = FieldType::storage(type);
-    bool isText = storage == FieldType::Storage::TEXT;
-    if (isText) {
-      allFlags = textMergeFlags((std::string_view) compactFields[0]->record->name,
-                                allFlags, indexedFlags, commonFlags);
+    bool textStorage = storage == FieldType::Storage::TEXT;
+    if (textStorage) {
+      allFlags = textMergeFlags(firstInfo, allFlags, indexedFlags, commonFlags);
     }
     bool isIndexedTerms = storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS);
     bool isOrdCol = isIndexedTerms
         && std::ranges::all_of(compactFields, [](auto* f) { return mergesOrdColumn(*f->record); });
     if (isIndexedTerms && !isOrdCol) allFlags &= ~FieldType::COLUMN_STORED;
     bool hasImpactNorms = FieldType::hasNorms(type, allFlags);
-    if (isText && (allFlags & FieldType::INDEX_DOCS) != 0) {
+    if (textStorage && (allFlags & FieldType::INDEX_DOCS) != 0) {
       int64_t serialCost = batch.cost;
       int64_t coordinatorCost = partitionCoordinatorCost(compactFields);
       if (admission.repriceRam(std::max(serialCost, coordinatorCost + termPlanCost(compactFields)))) {
@@ -2492,16 +2488,16 @@ private:
     Stream normBytes;
     DocStream normDocs(pool);
     int32_t docsWithNorms = 0;
-    if (isText) {
+    if (textStorage) {
       buildMergedNorms(compactFields, normBytes, normDocs, docsWithNorms, pool, hasImpactNorms);
     }
 
-    PostingsWriter::IndexFieldInfo& outputFieldInfo = postingsWriter.addField(space.ordinal, compactFields[0]->record->name);
+    PostingsWriter::IndexFieldInfo& outputFieldInfo = postingsWriter.addField(space.ordinal, firstInfo.name);
     outputFieldInfo.header.type = type;
     outputFieldInfo.header.flags = allFlags;
     outputFieldInfo.header.typeParameters = firstInfo.typeParameters;
     NormsWriter::PreparedNorms preparedNorms;
-    if (isText) {
+    if (textStorage) {
       preparedNorms = NormsWriter::prepare(pool, postingsWriter, space.ordinal, normBytes,
                                            normDocs, docsWithNorms, hasImpactNorms);
     }
@@ -2540,7 +2536,7 @@ private:
       outputFieldInfo.setColumn(column);
     } else if (isIndexedTerms) {
       outputFieldInfo.setPresence(mergeDocsWithField(compactFields, space.ordinal, pool));
-    } else if (isText) {
+    } else if (textStorage) {
       outputFieldInfo.setPresence(preparedNorms.presence);
       if (auto norms = NormsWriter::writeValues(pool, postingsWriter, preparedNorms, normDocs)) {
         outputFieldInfo.setNorms(*norms);

@@ -1523,7 +1523,7 @@ public:
     startField(rowSpace, field.header.name, field.header.flags, field.header.type);
   }
 
-  void startField(SpaceOrdinal rowSpace, PackedTerm fieldName, int32_t flags, FieldType::Type fieldType = FieldType::TEXT) {
+  void startField(SpaceOrdinal rowSpace, PackedTerm fieldName, int32_t flags, FieldType::Type fieldType) {
     if (!name.isNull()) throw std::runtime_error("startField called twice!");
     assert(!fieldName.isNull());
     space = rowSpace;
