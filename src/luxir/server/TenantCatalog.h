@@ -66,6 +66,9 @@ public:
 
   std::unique_lock<std::recursive_mutex> transition() { return std::unique_lock(lifecycle); }
   State read();
+  std::pair<State, Directory::PublicationVersion> readVersioned();
+  // On whole-object stores an exact probe confirms a stable CATALOG without fetching its body again.
+  std::optional<State> rereadIfChanged(const Directory::PublicationVersion& version);
   bool hasPendingRetirements() const { return pendingRetirements.load(std::memory_order_relaxed) != 0; }
   void recover(bool follower);
   void adopt();

@@ -9,6 +9,7 @@
 #include "luxir/store/SourceFiles.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/util/Signal.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -73,17 +74,9 @@ TEST_P(ObjectStoreQueryTest, ColdCountsQueryParityAndRefresh) {
   store->import(writer.collections().storage(), "export");
   LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
   auto requests = store->takeRequests();
-  auto scan = [](const Request& r) { return r.operation == Op::LIST && r.key == "export/t/"; };
-  auto firstScan = std::ranges::find_if(requests, scan);
-  ASSERT_NE(requests.end(), firstScan);
-  ASSERT_GT(requests.end() - firstScan, 2);
-  auto open = firstScan + 2; // Discovery's CATALOG is immediately after its LIST.
-  auto refresh = std::find_if(open, requests.end(), scan);
-  ASSERT_NE(requests.end(), refresh);
-  EXPECT_EQ((Counts{2, 0, 1, 0}), counts(std::span(requests.begin(), open)));
-  EXPECT_EQ((Counts{6, 0, 1, 1 + (size_t)GetParam()}), counts(std::span(open, refresh)));
-  EXPECT_EQ((Counts{4, 0, 1, 0}), counts(std::span(refresh, requests.end())));
-  EXPECT_EQ((Counts{12, 0, 3, 1 + (size_t)GetParam()}), counts(requests));
+  // LAYOUT, CATALOG, STATE, manifest, a CATALOG probe and tenant discovery,
+  // plus the schema and one cache chunk per segment in this fixture.
+  EXPECT_EQ((Counts{4, 1, 1, 1 + (size_t)GetParam()}), counts(requests));
 
   auto hits = objectQueryIds(reader);
   EXPECT_EQ((Counts{0, 0, 0, 0}), counts(store->takeRequests()));
@@ -102,6 +95,57 @@ TEST_P(ObjectStoreQueryTest, ColdCountsQueryParityAndRefresh) {
 
 INSTANTIATE_TEST_SUITE_P(Segments, ObjectStoreQueryTest, ::testing::Values(1, 10));
 
+TEST(ObjectStoreTest, ChangedCatalogAfterStateDoesNotRenewTheOldReader) {
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  CollectionHelper old(writer);
+  ASSERT_TRUE(old.index(flatdoc("id", "old", "text_w", "needle"), UpdateMessage::COMMIT).success);
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
+  auto previous = reader.getCollection("main");
+  auto& registry = previous->getShard()->getSnapshots();
+  auto before = registry.readers.freshnessStats().observations;
+  {
+    Signal::listen("sharedSnapshotConfirming", [&](void* source, void*, void*) -> void* {
+      if (source == &registry) {
+        writer.deleteCollection("main");
+        CollectionHelper replacement(writer);
+        EXPECT_TRUE(replacement.index(flatdoc("id", "new", "text_w", "needle"), UpdateMessage::COMMIT).success);
+        store->import(writer.collections().storage(), "export");
+      }
+      return nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("sharedSnapshotConfirming"); });
+    reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  }
+  EXPECT_EQ(previous, reader.getCollection("main"));
+  EXPECT_EQ(before, registry.readers.freshnessStats().observations);
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  EXPECT_NE(previous, reader.getCollection("main"));
+  EXPECT_EQ((std::vector<std::string>{"new"}), objectQueryIds(reader));
+}
+
+TEST(ObjectStoreTest, StartupRetriesACatalogRemapAfterState) {
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  CollectionHelper old(writer);
+  ASSERT_TRUE(old.index(flatdoc("id", "old", "text_w", "needle"), UpdateMessage::COMMIT).success);
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  bool moved = false;
+  Signal::listen("sharedSnapshotConfirming", [&](void*, void*, void*) -> void* {
+    if (!std::exchange(moved, true)) {
+      writer.deleteCollection("main");
+      CollectionHelper replacement(writer);
+      EXPECT_TRUE(replacement.index(flatdoc("id", "new", "text_w", "needle"), UpdateMessage::COMMIT).success);
+      store->import(writer.collections().storage(), "export");
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("sharedSnapshotConfirming"); });
+  LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
+  EXPECT_EQ((std::vector<std::string>{"new"}), objectQueryIds(reader));
+}
+
 TEST(ObjectStoreTest, BoundSourceDataCanDisappearBeforeItIsRead) {
   LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
   CollectionHelper collection(writer);
@@ -115,6 +159,7 @@ TEST(ObjectStoreTest, BoundSourceDataCanDisappearBeforeItIsRead) {
   auto store = std::make_shared<RamObjectStore>();
   store->import(writer.collections().storage(), "export");
   LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
+  store->takeRequests(); // Startup includes the CATALOG confirmation probe.
   auto shard = reader.getCollection("main")->getShard();
   ASSERT_NE(nullptr, shard);
   auto dir = shard->getDirectory();

@@ -178,7 +178,11 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
                                  + "): run 'luxir promote' on it to make it a writer");
       }
     }
-    collections_->open(this->config.read_only ? Collections::Role::READ_ONLY : Collections::Role::WRITER);
+    if (this->config.read_only && collections_->storage().sharedReads()) {
+      collections_->refreshSharedStorage(*control, true).get();
+    } else {
+      collections_->open(this->config.read_only ? Collections::Role::READ_ONLY : Collections::Role::WRITER);
+    }
   }
   searchEngine = std::make_unique<SearchEngine>(*this);
   scrubber = std::make_unique<Scrubber>(*this);

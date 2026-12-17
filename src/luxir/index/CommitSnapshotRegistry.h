@@ -124,6 +124,16 @@ public:
   // Only opening failures retry against a newer root, never hash failures.
   // Returns the marker names read by the attempt that published the reader.
   std::vector<std::string> openLocalSnapshot(bool verify = false);
+  struct SharedObservation {
+    std::shared_ptr<const CommitSnapshot> snapshot;
+    std::shared_ptr<IndexReader> reader; // Empty when the installed tip still matches STATE.
+    Clock::time_point started;
+  };
+  // A reader observation can be prepared concurrently with other collections.
+  std::string readSharedTip();
+  SharedObservation prepareShared(Clock::time_point started, std::string_view incarnation, std::string_view tip,
+                                  bool localWriter = false, bool verify = false);
+  bool publishShared(SharedObservation observation);
   // Control executor only: follow the exact STATE tip and confirm catalog selection before publication.
   bool refreshShared(Clock::time_point started, const std::function<bool()>& selected, bool localWriter);
   void sweepOrphans(Manifest& manifest, uint64_t writerEpoch);

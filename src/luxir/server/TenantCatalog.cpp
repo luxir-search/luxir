@@ -112,6 +112,23 @@ TenantCatalog::Snapshot TenantCatalog::snapshot() {
 
 TenantCatalog::State TenantCatalog::read() { return snapshot().state; }
 
+std::pair<TenantCatalog::State, Directory::PublicationVersion> TenantCatalog::readVersioned() {
+  auto current = snapshot();
+  auto version = current.publication ? std::move(current.publication->version) : Directory::PublicationVersion();
+  return {std::move(current.state), std::move(version)};
+}
+
+std::optional<TenantCatalog::State> TenantCatalog::rereadIfChanged(const Directory::PublicationVersion& version) {
+  auto dir = factory.directory(authoritative, path, {tenantAccount});
+  if (dir->capabilities() & Directory::WHOLE_GET) {
+    auto source = dir->openSource("CATALOG");
+    if (source && !version.empty() && source->identity().version == version) return {};
+  }
+  auto current = snapshot();
+  if (!current.publication && !version.empty()) throw std::runtime_error("tenant CATALOG disappeared");
+  return std::move(current.state);
+}
+
 bool TenantCatalog::hasRetirements(const State& state) const {
   auto current = state.nodes.find(node);
   if (current != state.nodes.end() && current->second != lifetime) return false;

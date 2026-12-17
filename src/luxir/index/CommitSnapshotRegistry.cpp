@@ -141,30 +141,52 @@ std::vector<std::string> CommitSnapshotRegistry::openLocalSnapshot(bool verify) 
   }
 }
 
-bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std::function<bool()>& selected,
-                                           bool localWriter) {
+std::string CommitSnapshotRegistry::readSharedTip() {
   auto state = IncarnationState::read(dir);
   if (!state || state->value.tip.empty()) throw std::runtime_error("shared snapshot has no STATE tip");
+  return std::move(state->value.tip);
+}
+
+CommitSnapshotRegistry::SharedObservation CommitSnapshotRegistry::prepareShared(
+    Clock::time_point started, std::string_view incarnation, std::string_view tip, bool localWriter, bool verify) {
   auto current = snapshot();
   auto next = current;
   std::shared_ptr<IndexReader> reader;
-  auto name = std::string(Manifest::kPrefix) + state->value.tip;
+  auto name = std::string(Manifest::kPrefix) + std::string(tip);
   if (!current || current->manifestName() != name) {
     // The local publisher owns writer serialization. A poll never rolls it back or takes over publication.
-    if (localWriter) return false;
+    if (localWriter) return {nullptr, nullptr, started};
     auto [gen, epoch] = Manifest::candidate(name);
     if (!gen) throw std::runtime_error("invalid shared STATE tip");
     if (current && gen <= current->id.index_gen) throw std::runtime_error("shared STATE tip regressed");
     auto bytes = Manifest::read(dir, gen, epoch);
     if (!bytes) throw std::runtime_error("shared STATE tip is missing or invalid: " + name);
-    next = resolve(std::move(bytes));
-    if (current && next->id.incarnation != current->id.incarnation) throw std::runtime_error("shared snapshot incarnation changed");
-    reader = readers.prepare(*next);
+    auto checkIncarnation = [&](const CommitSnapshot& fixed) {
+      if (fixed.id.incarnation != incarnation) throw std::runtime_error("shared snapshot incarnation changed");
+    };
+    // Local layouts can carry persisted scrub markers. Whole-object stores
+    // do not support scrub or full verification.
+    if (!current && (verify || !(dir.capabilities() & Directory::WHOLE_GET))) {
+      auto fixed = CommitSnapshot::fromBytes(bytes);
+      checkIncarnation(*fixed);
+      auto markers = CorruptionMarker::read(dir);
+      FileVerification verification;
+      verification.open(dir, fixed->files, verify, markers.suspects);
+      verification.run();
+      VerifiedDirectory source(dir, verification);
+      next = resolve(std::move(bytes), source);
+      reader = readers.prepare(*next, source);
+    } else {
+      next = resolve(std::move(bytes));
+      checkIncarnation(*next);
+      reader = readers.prepare(*next);
+    }
   }
-  Signal::emit("sharedSnapshotConfirming", this);
-  // Requiring an unchanged tip across reader construction can starve a busy writer's readers.
-  // This tip was authoritative at started; only a superseded catalog selection invalidates it.
-  if (!selected()) return false;
+  return {std::move(next), std::move(reader), started};
+}
+
+bool CommitSnapshotRegistry::publishShared(SharedObservation observation) {
+  auto& [next, reader, started] = observation;
   Signal::emit("sharedSnapshotObserved", this);
   if (reader) {
     // Observers own no remote retirement holds; the writer's retention governs these files.
@@ -172,6 +194,17 @@ bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std:
     notifyChange();
   }
   return readers.observed(next, started);
+}
+
+bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std::function<bool()>& selected,
+                                           bool localWriter) {
+  auto current = snapshot();
+  auto observation = prepareShared(started, current ? current->id.incarnation : std::string_view(), readSharedTip(), localWriter);
+  // Requiring an unchanged tip across reader construction can starve a busy writer's readers.
+  // The tip was authoritative at started and needs confirmation of its catalog binding.
+  if (!observation.snapshot) return false;
+  Signal::emit("sharedSnapshotConfirming", this);
+  return selected() && publishShared(std::move(observation));
 }
 
 void CommitSnapshotRegistry::sweepOrphans(Manifest& manifest, uint64_t writerEpoch) {

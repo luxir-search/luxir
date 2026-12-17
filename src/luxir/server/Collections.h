@@ -118,10 +118,14 @@ private:
 
   CommitSnapshotRegistry::Now now;
   std::mutex refreshMutex; // Serializes control passes, including explicit refreshes.
+  std::optional<std::vector<std::string>> initialTenants; // Discovered alongside LAYOUT at startup.
   std::mutex refreshWaitMutex;
   std::condition_variable_any refreshWake;
   std::jthread refreshThread; // Only schedules work; storage I/O runs on the control executor.
-  void refreshShared();
+  void refreshShared(bool startup);
+  using Bindings = std::map<std::string, std::shared_ptr<Collection>>;
+  void refreshReadOnly(bool startup);
+  void refreshTenant(const std::string& tenant, Bindings& bindings, bool startup, size_t width);
   std::shared_ptr<SchemaCache> schemas = std::make_shared<SchemaCache>();
   std::shared_ptr<Metrics> metrics;
   const LuxirConfig& config;
@@ -156,6 +160,7 @@ private:
   // under a new incarnation. Updates opened to match the returned incarnation.
   std::string recoverWriter(const CollectionId& id, TenantCatalog& storage, const std::string& selected, WriterOpen& opened);
   void observe(const CollectionId& id, Collection& collection);
+  void watch(Collection& collection);
   // The policy helpers require cachePolicyMutex. Listing locks nest inside it.
   size_t cacheBytes(const CollectionId& id) const;
   void applyCachePolicy(const CollectionId& id, const std::shared_ptr<Collection>& collection);
@@ -164,7 +169,7 @@ private:
   void registered(const CollectionId& id, const std::shared_ptr<Collection>& collection);
   void removed(const CollectionId& id);
   uint64_t revision(std::string_view tenant);
-  void publishMapping(std::string_view tenant, const std::map<std::string, std::shared_ptr<Collection>>& next,
+  void publishMapping(std::string_view tenant, const Bindings& next,
                       const std::function<uint64_t()>& publish);
   void changeNames(const CollectionId& from, const CollectionId& to, bool exchange);
   bool reclaimStorage();
@@ -180,7 +185,7 @@ public:
   ~Collections();
   void startRefresh(ControlExecutor& control, bool background);
   void stopRefresh();
-  std::future<void> refreshSharedStorage(ControlExecutor& control);
+  std::future<void> refreshSharedStorage(ControlExecutor& control, bool startup = false);
 
   // A tenant or collection name: [a-z][a-z0-9_]*, at most 255 bytes.
   static void validateName(std::string_view name, std::string_view kind = "collection");

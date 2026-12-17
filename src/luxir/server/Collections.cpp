@@ -26,6 +26,35 @@ namespace luxir {
 
 static constexpr std::string_view DELETING_REASON = "being deleted";
 
+namespace {
+void parallelOpens(size_t size, size_t limit, auto&& open) {
+  auto width = std::min(size, std::max<size_t>(1, limit));
+  // Join all started workers before propagating a failure.
+  std::atomic<size_t> next = 0;
+  std::mutex failedMutex;
+  std::exception_ptr failed;
+  auto run = [&]() noexcept {
+    try {
+      for (size_t i; (i = next.fetch_add(1)) < size;) {
+        open(i);
+      }
+    } catch (...) {
+      next.store(size);
+      std::lock_guard lock(failedMutex);
+      if (!failed) failed = std::current_exception();
+    }
+  };
+  std::vector<std::thread> threads;
+  try {
+    threads.reserve(width);
+    for (size_t t = 1; t < width; t++) threads.emplace_back(run);
+  } catch (...) {} // No thread (or memory) to spare: fewer at a time.
+  run();
+  for (auto& thread : threads) thread.join();
+  if (failed) std::rethrow_exception(failed);
+}
+} // namespace
+
 std::shared_ptr<Collection> Collection::placeholder(CollectionId id, std::string reason) {
   auto collection = std::make_shared<Collection>();
   collection->id = std::move(id);
@@ -172,14 +201,19 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
   } else if (config.store.refresh_poll_ms != -1 || config.store.refresh_margin_ms != -1) {
     throw std::invalid_argument("store.refresh-poll-ms and store.refresh-margin-ms require shared storage");
   }
-  TenantCatalog::initialize(*factory, !config.read_only);
+  if (config.read_only && factory->sharedReads() && config.store.open_threads > 1) {
+    parallelOpens(2, 2, [&](size_t i) {
+      if (i == 0) TenantCatalog::initialize(*factory, false);
+      else initialTenants = TenantCatalog::tenants(*factory);
+    });
+  } else TenantCatalog::initialize(*factory, !config.read_only);
   LOG_INFO("storage: {}", factory->describe());
 }
 
 Collections::~Collections() { stopRefresh(); }
 
-std::future<void> Collections::refreshSharedStorage(ControlExecutor& control) {
-  auto task = std::packaged_task<void()>([this] { refreshShared(); });
+std::future<void> Collections::refreshSharedStorage(ControlExecutor& control, bool startup) {
+  auto task = std::packaged_task<void()>([this, startup] { refreshShared(startup); });
   auto result = task.get_future();
   control.enqueue([task = std::move(task)]() mutable { task(); });
   return result;
@@ -187,7 +221,7 @@ std::future<void> Collections::refreshSharedStorage(ControlExecutor& control) {
 
 void Collections::startRefresh(ControlExecutor& control, bool background) {
   if (!factory->freshness.enabled()) return;
-  refreshSharedStorage(control).get();
+  if (!config.read_only) refreshSharedStorage(control).get();
   if (!background || refreshThread.joinable()) return;
   refreshThread = std::jthread([this, &control](std::stop_token stop) {
     nameThisThread("luxir_refresh");
@@ -210,15 +244,15 @@ void Collections::stopRefresh() {
   refreshThread.join();
 }
 
-void Collections::refreshShared() {
+void Collections::refreshShared(bool startup) {
   if (!factory->freshness.enabled()) return;
   std::lock_guard pass(refreshMutex);
+  if (config.read_only) {
+    refreshReadOnly(startup);
+    return;
+  }
   std::set<CollectionId> names;
   for (const auto& entry : entries()) names.insert(entry.id);
-  // Read-only nodes also discover new names. Writers still require explicit assignment/attach.
-  if (config.read_only) try {
-    for (const auto& name : TenantCatalog::collections(*factory)) names.insert(name);
-  } catch (const std::exception& e) { LOG_WARN("Shared-store catalog discovery failed: {}", e.what()); }
   for (const auto& name : names) {
     auto current = map.get(name);
     try {
@@ -228,42 +262,183 @@ void Collections::refreshShared() {
       current = map.get(name);
       auto selection = storage.find(name.name);
       auto shard = current ? current->getShard() : nullptr;
-      if (!selection || selection->state != "active" || (!config.read_only && selection->node != config.node.id)) {
+      if (!selection || selection->state != "active" || selection->node != config.node.id) {
         if (shard) shard->getReaderManager().close();
         continue;
       }
       auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
-      bool replace = !previous || previous->id.incarnation != selection->id
-          || (config.read_only && shard->getReaderManager().isClosed());
-      if (replace && shard) shard->getReaderManager().close();
-      if (!config.read_only && replace) continue;
-      if (current && current->isFailed() && !replace) continue;
-      // The local transition lock serializes map changes, never authoritative remote writers.
-      auto next = replace ? openCollection(name, Role::READ_ONLY, selection) : current;
-      auto& registry = next->getShard()->getSnapshots();
+      if (!previous || previous->id.incarnation != selection->id) {
+        if (shard) shard->getReaderManager().close();
+        continue;
+      }
+      if (current->isFailed()) continue;
+      auto& registry = shard->getSnapshots();
       auto selected = [&] {
         auto confirmed = storage.find(name.name);
         return confirmed && confirmed->state == "active" && confirmed->id == selection->id
-            && (config.read_only || confirmed->node == config.node.id) && map.get(name) == current;
+            && confirmed->node == config.node.id && map.get(name) == current;
       };
-      if (!registry.refreshShared(started, selected, !config.read_only)) {
-        registry.readers.observationFailed();
-        continue;
-      }
-      if (replace) {
-        {
-          std::lock_guard policy(cachePolicyMutex);
-          applyCachePolicy(name, next);
-          bool installed = current ? map.replace(name, current, next) : map.insert(name, next);
-          if (!installed) continue;
-          listCollection(name, next);
-        }
-        events.registered(name, next, revision(name.tenant));
-      }
+      if (!registry.refreshShared(started, selected, true)) registry.readers.observationFailed();
     } catch (const std::exception& e) {
       if (current && current->getShard()) current->getReaderManager().observationFailed();
       LOG_WARN("Shared-store observation of '{}' failed: {}", name.label(), e.what());
     }
+  }
+}
+
+void Collections::refreshReadOnly(bool startup) {
+  std::map<std::string, Bindings> tenants;
+  for (const auto& entry : entries()) tenants[entry.id.tenant].emplace(entry.id.name, entry.collection);
+  try {
+    auto discovered = initialTenants ? std::move(*initialTenants) : TenantCatalog::tenants(*factory);
+    initialTenants.reset();
+    for (auto& name : discovered) tenants.try_emplace(std::move(name));
+  } catch (const std::exception& e) {
+    if (startup) throw;
+    LOG_WARN("Shared-store tenant discovery failed: {}", e.what());
+  }
+
+  std::vector<decltype(tenants)::value_type*> work;
+  for (auto& tenant : tenants) work.push_back(&tenant);
+  size_t limit = verifyOnOpen ? 1 : std::max<size_t>(1, config.store.open_threads);
+  size_t tenantWidth = std::clamp(work.size(), size_t(1), limit);
+  parallelOpens(work.size(), tenantWidth, [&](size_t i) {
+    auto& [name, bindings] = *work[i];
+    refreshTenant(name, bindings, startup, limit / tenantWidth);
+  });
+}
+
+void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, bool startup, size_t width) {
+  auto& storage = catalog(tenant);
+  auto activeNames = [](const TenantCatalog::State& catalog) {
+    std::map<std::string_view, std::string_view> active;
+    for (const auto& entry : catalog.entries) if (entry.name && entry.state == "active") {
+      active.emplace(*entry.name, entry.id);
+    }
+    return active;
+  };
+  auto missedCatalog = [&] {
+    for (const auto& [name, collection] : bindings) {
+      if (auto shard = collection->getShard()) shard->getReaderManager().observationFailed();
+    }
+  };
+
+  // Retry a new binding once if its incarnation moved during observation.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    TenantCatalog::State selected;
+    Directory::PublicationVersion version;
+    try {
+      std::tie(selected, version) = storage.readVersioned();
+      if (version.empty() && !bindings.empty()) throw std::runtime_error("tenant CATALOG disappeared");
+    } catch (const std::exception& e) {
+      if (startup) throw;
+      missedCatalog();
+      LOG_WARN("Shared-store catalog observation for '{}' failed: {}", tenant, e.what());
+      return;
+    }
+    auto active = activeNames(selected);
+    if (active.empty() && bindings.empty()) return;
+
+    struct Open {
+      CollectionId id;
+      std::string_view incarnation;
+      std::shared_ptr<Collection> current = nullptr;
+      std::shared_ptr<Collection> next = nullptr;
+      CommitSnapshotRegistry::Clock::time_point started = {};
+      std::string tip = "";
+      CommitSnapshotRegistry::SharedObservation observation = {};
+      std::string failure = "";
+    };
+    std::vector<Open> work;
+    for (auto [name, incarnation] : active) {
+      auto it = bindings.find(std::string(name));
+      work.push_back({{tenant, std::string(name)}, incarnation, it == bindings.end() ? nullptr : it->second});
+    }
+    parallelOpens(work.size(), width, [&](size_t i) {
+      auto& row = work[i];
+      try {
+        row.started = now();
+        auto shard = row.current ? row.current->getShard() : nullptr;
+        auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
+        if (previous && previous->id.incarnation == row.incarnation && !shard->getReaderManager().isClosed()) {
+          if (row.current->isFailed()) return;
+          row.next = row.current;
+        } else {
+          row.next = makeCollection(row.id, storage.directory(row.incarnation));
+        }
+        auto& registry = row.next->getShard()->getSnapshots();
+        row.tip = registry.readSharedTip();
+        Signal::emit("sharedSnapshotConfirming", &registry);
+      } catch (const std::exception& e) { row.failure = e.what(); }
+    });
+
+    // Confirm the CATALOG around STATE while the immutable manifests and segments open.
+    std::optional<TenantCatalog::State> confirmed;
+    bool confirmationRead = false;
+    parallelOpens(work.size() + 1, width, [&](size_t i) {
+      if (i == 0) {
+        try {
+          confirmed = storage.rereadIfChanged(version);
+          confirmationRead = true;
+        } catch (const std::exception& e) {
+          if (startup) throw;
+          LOG_WARN("Shared-store catalog confirmation for '{}' failed: {}", tenant, e.what());
+        }
+        return;
+      }
+      auto& row = work[i - 1];
+      if (row.tip.empty()) return;
+      try {
+        row.observation = row.next->getShard()->getSnapshots().prepareShared(row.started, row.incarnation,
+                                                                             row.tip, false, verifyOnOpen);
+      } catch (const std::exception& e) { row.failure = e.what(); }
+    });
+    if (!confirmationRead) {
+      missedCatalog();
+      return;
+    }
+    auto revision = confirmed ? confirmed->rev : selected.rev;
+    if (confirmed) active = activeNames(*confirmed);
+
+    auto next = bindings;
+    std::erase_if(next, [&](const auto& binding) { return !active.contains(binding.first); });
+    bool retry = false;
+    for (auto& row : work) {
+      auto observed = active.find(row.id.name);
+      if (observed == active.end()) continue;
+      auto old = row.current ? row.current->getShard() : nullptr;
+      auto failObservation = [&] { if (old) old->getReaderManager().observationFailed(); };
+      // Equal incarnation before and after STATE is accepted.
+      if (observed->second != row.incarnation) {
+        retry |= !row.current;
+        failObservation();
+        continue;
+      }
+      if (row.next && row.failure.empty() &&
+          !row.next->getShard()->getSnapshots().publishShared(std::move(row.observation))) {
+        if (row.next != row.current) row.failure = "shared snapshot was not admitted";
+        else failObservation();
+      }
+      if (!row.failure.empty()) {
+        failObservation();
+        LOG_WARN("Shared-store observation of '{}' failed: {}", row.id.label(), row.failure);
+        if (row.next == row.current && old) continue;
+        auto reason = "failed to load: " + row.failure;
+        if (row.current && !old && reason == row.current->getUnavailableReason()) continue;
+        row.next = Collection::placeholder(row.id, std::move(reason));
+      }
+      if (!row.next || row.next == row.current) continue;
+      if (row.next->getShard()) watch(*row.next);
+      next.insert_or_assign(row.id.name, std::move(row.next));
+    }
+    if (confirmed) for (auto [name, incarnation] : active) {
+      if (!next.contains(std::string(name))) retry = true;
+    }
+    if (next != bindings) {
+      publishMapping(tenant, next, [revision] { return revision; });
+      bindings.swap(next);
+    }
+    if (!retry) return;
   }
 }
 
@@ -474,11 +649,15 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
   return col;
 }
 
-void Collections::observe(const CollectionId& name, Collection& collection) {
+void Collections::watch(Collection& collection) {
   // The registry belongs to this collection, so the hook never outlives it.
   collection.getShard()->getSnapshots().onChange = [&events = events, &collection]() noexcept {
     events.updated(collection.getId(), collection);
   };
+}
+
+void Collections::observe(const CollectionId& name, Collection& collection) {
+  watch(collection);
   if (factory->freshness.enabled()) {
     auto started = now();
     auto& registry = collection.getShard()->getSnapshots();
@@ -685,34 +864,10 @@ std::vector<Collections::Opened> Collections::open(Role role) {
   // name, map slot and incarnation; catalog changes are conditional). Full
   // verification stays one collection at a time, which bounds the checksum
   // descriptors it holds. A follower seeds its downloads one at a time.
-  size_t width = role == Role::FOLLOWER || verifyOnOpen ? 1 : std::max<size_t>(1, config.store.open_threads);
-  width = std::min(width, rows.size());
-  // Every thread started is joined whatever happens; anything but a failed
-  // open (which is registered and kept in the result) stops further opens
-  // and is rethrown here, as the one-at-a-time loop let it escape.
-  std::atomic<size_t> next{0};
-  std::mutex failedMutex;
-  std::exception_ptr failed;
-  auto run = [&]() noexcept {
-    try {
-      for (size_t i; (i = next.fetch_add(1)) < rows.size();) {
-        try { openOne(rows[i], role); }
-        catch (const std::exception&) {} // The failed row is registered and kept in the result.
-      }
-    } catch (...) {
-      next.store(rows.size());
-      std::lock_guard lock(failedMutex);
-      if (!failed) failed = std::current_exception();
-    }
-  };
-  std::vector<std::thread> threads;
-  try {
-    threads.reserve(width);
-    for (size_t t = 1; t < width; t++) threads.emplace_back(run);
-  } catch (...) {} // No thread (or memory) to spare: fewer at a time.
-  run();
-  for (auto& thread : threads) thread.join();
-  if (failed) std::rethrow_exception(failed);
+  parallelOpens(rows.size(), role == Role::FOLLOWER || verifyOnOpen ? 1 : config.store.open_threads, [&](size_t i) {
+    try { openOne(rows[i], role); }
+    catch (const std::exception&) {} // The failed row is registered and kept in the result.
+  });
   return rows;
 }
 
@@ -956,7 +1111,7 @@ uint64_t Collections::storageBytes(const Collection& collection) {
 }
 
 void Collections::publishMapping(std::string_view tenant,
-    const std::map<std::string, std::shared_ptr<Collection>>& next, const std::function<uint64_t()>& publish) {
+    const Bindings& next, const std::function<uint64_t()>& publish) {
   struct Change { CollectionId key; std::shared_ptr<Collection> expected, replacement; };
   std::vector<Change> changes;
   std::vector<CollectionEvents::Binding> bindings;
@@ -983,11 +1138,10 @@ void Collections::publishMapping(std::string_view tenant,
   {
     std::lock_guard policyLock(cachePolicyMutex);
     std::lock_guard lock(listingMutex);
-    for (const auto& [name, collection] : next) {
-      CollectionId id{std::string(tenant), name};
-      collection->setId(id);
-      applyCachePolicy(id, collection);
-      if (std::ranges::any_of(changes, [&](const auto& change) { return change.key == id; })) Signal::emit("collectionPublishing", collection.get());
+    for (const auto& change : changes) if (auto& collection = change.replacement) {
+      if (collection->getId() != change.key) collection->setId(change.key);
+      applyCachePolicy(change.key, collection);
+      Signal::emit("collectionPublishing", collection.get());
     }
     // Transitions own all affected names. Each lookup sees its old or new
     // binding; two names may briefly resolve to the same collection during a swap.
@@ -1004,7 +1158,10 @@ void Collections::publishMapping(std::string_view tenant,
   events.remapped(tenant, rev, bindings);
   for (const auto& change : changes) if (auto shard = change.expected->getShard()) {
     bool reused = std::ranges::any_of(next, [&](const auto& e) { return e.second == change.expected; });
-    if (!reused) shard->snapshots->detach();
+    if (!reused) {
+      if (config.read_only) shard->getReaderManager().close();
+      shard->snapshots->detach();
+    }
   }
 }
 

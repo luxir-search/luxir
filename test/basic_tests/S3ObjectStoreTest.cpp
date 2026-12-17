@@ -184,9 +184,9 @@ TEST_P(S3NodeTest, ColdCountsQueryParityAndRefresh) {
   readerConfig.store.options["s3"] = {{"endpoint", proxy.endpoint()}, {"region", options.region},
       {"bucket", options.bucket}, {"prefix", prefix}, {"path-style", "true"}};
   LuxirNode reader(readerConfig, LuxirNode::Mode::PULL);
-  EXPECT_EQ(16u + GetParam(), proxy.requests());
+  EXPECT_EQ(7u + GetParam(), proxy.requests());
   auto hits = objectQueryIds(reader);
-  EXPECT_EQ(16u + GetParam(), proxy.requests());
+  EXPECT_EQ(7u + GetParam(), proxy.requests());
   EXPECT_EQ((size_t)GetParam(), hits.size());
   EXPECT_EQ(objectQueryIds(writer), hits);
   EXPECT_EQ(objectQueryIds(writer, true), objectQueryIds(reader, true));
