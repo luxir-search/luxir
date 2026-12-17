@@ -431,6 +431,8 @@ publication advances the schema generation.
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
 | `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
 | `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
+| `k1` | `text`, `string`, and `id`: BM25 term frequency saturation, finite and at least `0`, default `1.2`; see [BM25 parameters](#bm25-parameters) |
+| `b` | `text` only: BM25 length normalization, `0` to `1`, default `0.75`; see [BM25 parameters](#bm25-parameters) |
 | `stored_phrases` | `text` only: verify phrases against the logical field's stored source in segments without positions. Inherits from the parent, defaulting to `false` |
 | `unit` | `date` only: `ms` (default) or `ns`. Inherits from the parent and is part of the field signature. An existing date definition cannot change its resolved unit. |
 | `variants` | Map from label to another field definition receiving the same input value; bare type strings work here too; see [Field variants](#field-variants) |
@@ -881,6 +883,20 @@ and multi-valued position rules as the indexed matcher. Verified hits score as
 the conjunction of their distinct terms. Indexed hits use phrase frequency,
 so scores can differ across segments. Verification reads and re-analyzes
 candidates, so selective filters can reduce its cost.
+
+### BM25 parameters
+
+A larger `k1` lets repeated terms keep adding score; `0` scores presence only.
+`b` scales how strongly a value's length counts against it: `0` ignores length,
+`1` normalizes fully by length relative to the field average. `b` has no effect
+where there are no length norms (`norms: false` or `index_options: "docs"`).
+
+```json
+{"fields": {"title": {"type": "text", "k1": 0.9, "b": 0.3}}}
+```
+
+Both are inherited like other properties and are read at query time, so a
+change applies to existing segments without reindexing.
 
 ### Choosing a level
 
@@ -1345,6 +1361,7 @@ GET /collections/authors/_schema?view=resolved
           "coverage_complete": false,
           "index": "match",
           "introduced_generation": 1,
+          "k1": 1.2,
           "long_terms": "hash128",
           "multi": false,
           "name": "inherited__s",
@@ -1358,11 +1375,13 @@ GET /collections/authors/_schema?view=resolved
             "filters": ["nfkc_cf", "fold"],
             "tokenizer": "unicode_word"
           },
+          "b": 0.75,
           "column": false,
           "coverage_complete": false,
           "index": "match",
           "index_options": "positions",
           "introduced_generation": 1,
+          "k1": 1.2,
           "long_terms": "hash128",
           "multi": false,
           "name": "inherited",
@@ -1388,7 +1407,7 @@ field.) The resolved view is diagnostic, not a schema write body. It contains:
 | `fields` | Declared concrete fields and their variants; suffix-template instances are not listed. |
 | `fields.<f>.bindings` | `search` and `value`, each naming the effective physical field. |
 | `fields.<f>.representations` | Definitions keyed by `self` or variant label. |
-| Representation settings | `name`, `type`, `multi`, `index`, `column`, `stored`, `analyzer` (always the expanded definition; `analyzer_preset` adds the registered name when one was used), `normalizer`, effective `long_terms` for term-backed representations, plus `stored_resource` and vector settings when applicable. These describe the structures available to operations. |
+| Representation settings | `name`, `type`, `multi`, `index`, `column`, `stored`, `analyzer` (always the expanded definition; `analyzer_preset` adds the registered name when one was used), `normalizer`, effective `long_terms` for term-backed representations, `k1` for `text`, `string`, and `id`, `b` for `text`, plus `stored_resource` and vector settings when applicable. These describe the structures available to operations. |
 | `ann` (vector representations) | Effective ANN settings in the authored vocabulary, including defaults and inherited values. Contains `codec`, `nlist`, and only the selected codec's `pq` or `rabitq` object. Zero `nlist`, `pq.m` and `rabitq.bits` retain their automatic policies. ANN-only changes preserve introduction and coverage generations. |
 | `introduced_generation` | Start of this representation's current continuous availability. Redefining a representation or removing and re-adding its label starts a new introduction. |
 | `oldest_generation` | Minimum schema generation across all committed live segments, even those lacking this field; `null` for an empty index. |
