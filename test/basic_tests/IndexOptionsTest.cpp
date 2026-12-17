@@ -320,13 +320,14 @@ TEST_F(IndexOptionsTest, normsFalseIgnoresLengthButKeepsFreqsAndPhrases) {
   put(R"({"fields":{"pos":{"type":"text","norms":false},
                     "freq":{"type":"text","index_options":"freqs","norms":false}}})");
   for (auto field : {"pos", "freq"}) {
-    ASSERT_TRUE(helper.indexAll({flatdoc("id", "short", field, "disk full"),
-                                 flatdoc("id", "long", field, "disk full after a very long write of many words"),
-                                 flatdoc("id", "twice", field, "disk disk full")}, UpdateMessage::COMMIT).success);
+    const std::string k = std::string(field) == "pos" ? "" : "f";  // ids are unique per field
+    ASSERT_TRUE(helper.indexAll({flatdoc("id", k + "short", field, "disk full"),
+                                 flatdoc("id", k + "long", field, "disk full after a very long write of many words"),
+                                 flatdoc("id", k + "twice", field, "disk disk full")}, UpdateMessage::COMMIT).success);
     auto hits = scores(std::string(field) + ":disk");
     ASSERT_EQ(3u, hits.size()) << field;
-    EXPECT_EQ(hits["short"], hits["long"]) << field;
-    EXPECT_GT(hits["twice"], hits["short"]) << field;
+    EXPECT_EQ(hits[k + "short"], hits[k + "long"]) << field;
+    EXPECT_GT(hits[k + "twice"], hits[k + "short"]) << field;
   }
   auto phrase = scores("pos:\"disk full\"");
   ASSERT_EQ(3u, phrase.size());

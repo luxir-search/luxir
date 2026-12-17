@@ -288,7 +288,7 @@ TEST_F(MergeSelectionTest, coldInspectionRefusalCanRetryWithoutAWrite) {
   CollectionHelper h(*node, "inspect_budget");
   sorted(h);
   ASSERT_TRUE(h.indexAll({flatdoc("id","missing"), flatdoc("id","present","ts_i",1), flatdoc("id","dead")},
-                         UpdateMessage::COMMIT, true).success);
+                         UpdateMessage::COMMIT).success);
   ASSERT_TRUE(h.deleteById("dead", UpdateMessage::COMMIT).success);
   auto old = h.getIndexWriter();
   old->close();
@@ -356,7 +356,7 @@ TEST_F(MergeSelectionTest, ordinaryPairRetriesInspectionAndExpiresItsOrderViolat
   CollectionHelper h(*node, "pair_retry");
   sorted(h);
   ASSERT_TRUE(h.indexAll({flatdoc("id","a","ts_i",3,"note_s","x"), flatdoc("id","b","ts_i",2),
-                          flatdoc("id","dead","ts_i",7)}, UpdateMessage::COMMIT, true).success);
+                          flatdoc("id","dead","ts_i",7)}, UpdateMessage::COMMIT).success);
   ASSERT_TRUE(batch(h, "c", {1,4}, true).success);
   ASSERT_TRUE(h.deleteById("dead", UpdateMessage::COMMIT).success);
   auto w = h.getIndexWriter();

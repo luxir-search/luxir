@@ -72,37 +72,26 @@ static void validateFieldMap(const luxir::api::UpdateRequest& req) {
 }
 
 
-// The value of the doc's unique id field as the index sees it, or empty if not
-// present. "id" is the schema-defined name for the unique id field. A numeric
-// id renders canonically into `buf`, the same text IdHandler indexes, so
-// {"id": 123} names the document "123" here too.
-static std::string_view docId(const luxir::api::Map& doc, const FieldNameMap& fieldMap, const FieldType& idType,
-                              std::span<char> buf) {
-  std::string_view result;
+// The doc's value for the unique id field after field mapping, or null if the
+// doc has none. "id" is the schema-defined name for the unique id field.
+static const IndexVal* idValue(const luxir::api::Map& doc, const FieldNameMap& fieldMap) {
+  const IndexVal* result = nullptr;
   for (const auto& [name, valView] : doc.fields) {
-    if (fieldMap.resolve(name) != std::string_view("id")) {
-      continue;
-    }
-    const IndexVal& val = *valView;
-    if (const auto* s = std::get_if<std::string_view>(&val.kind)) {
-      result = *s;
-    } else if (const auto* bin = std::get_if<BytesView>(&val.kind)) {
-      result = std::string_view((const char*)bin->data(), bin->size());
-    } else if (coerce::isNull(val)) {
-      result = {};
-    } else {
-      // Error reporting calls this too, so a value that is no id (a list or a
-      // map) yields an empty id here; indexing rejects it on its own.
-      try {
-        result = idType.coerceTerm(val, "id", buf);
-      } catch (const std::exception&) {
-        result = {};
-      }
-    }
+    if (fieldMap.resolve(name) == std::string_view("id")) result = &*valView;
   }
   return result;  // last "id" wins (protobuf map dedup semantics)
 }
 
+// The id as indexed (numbers in canonical text), or empty if absent, null, or
+// not a scalar. Valid while buf lives.
+static std::string_view docId(const IndexVal* val, std::span<char> buf) {
+  if (val == nullptr) return {};
+  try {
+    return coerce::idText(*val, buf).value_or(std::string_view());
+  } catch (const RequestError&) {
+    return {};
+  }
+}
 
 class SourceCapture {
   const source::SourceFilter* filter;
@@ -149,15 +138,16 @@ public:
 };
 
 static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::UndoMark& requestMark,
-                   const std::optional<source::SourceFilter>& requestFilter) {
+                   IdGenerator& idGenerator, const std::optional<source::SourceFilter>& requestFilter) {
   auto& request = *msg.req;
   const bool allOrNone = request.all_or_none;
   const bool returnIds = request.return_ids;
   const FieldNameMap fieldMap(request);
-  const FieldType& idType = *inverter.schema->getFieldTypeEx("id");
-  char idBuf[coerce::TEXT_BUF_SIZE];
-  auto idOf = [&](const luxir::api::Map& doc) { return docId(doc, fieldMap, idType, idBuf); };
   ObjectFields objectFields;
+  using IdMode = api::SchemaDef::IdMode;
+  const IdMode idMode = inverter.schema->idMode;
+  char idBuf[coerce::TEXT_BUF_SIZE];
+  char generatedBuf[IdGenerator::ENCODED_LEN];
 
   // first docid this request's adds will use; needed for all_or_none rollback.
   const int32_t firstDoc = inverter.getMaxDoc();
@@ -167,7 +157,6 @@ static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::
   std::span<const std::string_view> rawDocs;
   if (inverter.schema->source.enabled) {
     capture.emplace(requestFilter ? *requestFilter : inverter.schema->source.filter);
-    if (request.allow_dups) sourceFlags |= source::kFlagAllowDups;
     if (!fieldMap.identity()) sourceFlags |= source::kFlagMapped;
     if (msg.rawDocs.size() == request.docs.size()) rawDocs = msg.rawDocs;
   }
@@ -179,14 +168,24 @@ static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::
 
     auto docMark = inverter.undoMark();
     inverter.startDoc();
+    const IndexVal* id = idValue(doc, fieldMap);
+    bool missingId = true;
+    std::string_view generatedId;
 
     try {
+      // An array or map id throws its coercion error here.
+      missingId = id == nullptr || !coerce::idText(*id, idBuf);
+      if (missingId && idMode == IdMode::REQUIRE) {
+        throw DocumentError("Document has no id; the collection's id_mode is REQUIRE", "missing_id");
+      }
+      if (missingId && idMode == IdMode::GENERATE) generatedId = IdGenerator::encode(idGenerator.next(), generatedBuf);
       if (capture) {
         std::optional<std::string_view> raw;
         if (!rawDocs.empty()) raw = rawDocs[(size_t)docIndex];
-        capture->add(inverter, doc, raw, idOf(doc), msg.updateVersion, sourceFlags);
+        capture->add(inverter, doc, raw, missingId ? generatedId : docId(id, idBuf), msg.updateVersion, sourceFlags);
       }
       objectFields.index(inverter, doc, fieldMap);
+      if (!generatedId.empty()) inverter.indexGeneratedId(generatedId);
 
       inverter.finishDoc();
     } catch (const FileIOException&) {
@@ -205,11 +204,12 @@ static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::
       failed++;
       ErrorInfo info = currentExceptionInfo(ErrorKind::INTERNAL);
       if (info.kind == ErrorKind::INTERNAL) {
-        LOG_ERROR("document {} (id '{}') failed to index: {}", docIndex, idOf(doc), info.message);
+        LOG_ERROR("document {} (id '{}') failed to index: {}", docIndex, docId(id, idBuf),
+                  info.message);
       }
       auto* response = msg.getResponse();
       auto& err = msg.addError();
-      err.id = luxir::api::build::arenaStr(msg.responseArena(), idOf(doc));
+      err.id = luxir::api::build::arenaStr(msg.responseArena(), docId(id, idBuf));
       err.index = docIndex;
       err.error = luxir::api::build::arenaError(msg.responseArena(), info);
 
@@ -234,7 +234,7 @@ static void update(ProtoUpdateMessage& msg, Inverter& inverter, const Inverter::
     }
 
     if (returnIds) {
-      msg.addId(idOf(doc));
+      msg.addId(missingId ? generatedId : docId(id, idBuf));
     }
   }
 
@@ -302,7 +302,9 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
   }
 
   Inverter& inverter = iw.obtainInverter(this->updateVersion, this->schema);
-  inverter.overwrite = !req->allow_dups;
+  // A document with an id replaces the live document with that id. Generated
+  // ids skip this (Inverter::indexGeneratedId): they are new by construction.
+  inverter.overwrite = true;
   inverter.coerceContext.dateMathNowEpochMillis = dateMathNowEpochMillis;
 
   // Captured before deletes are queued so an all_or_none failure rolls them back too.
@@ -356,7 +358,7 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
   try {
     // Process document additions
     if (!req->docs.empty()) {
-      update(*this, inverter, requestMark, requestFilter);
+      update(*this, inverter, requestMark, iw.idGenerator, requestFilter);
     }
 
     // Size-based auto-flush is checked ONCE here, at the end of the batch - never

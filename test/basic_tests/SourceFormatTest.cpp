@@ -333,7 +333,7 @@ TEST(SourceJson, MinifyKeepsStringsAndSpelling) {
 }
 
 TEST(SourceJson, FindsTheDocElementsOfAnUpdateBody) {
-  std::string body = R"({"commit":{"x":1}, "docs" : [ {"id":"1","t":"a,]"}, {"id":"2","n":[1,2]} , 3 ], "allow_dups":true})";
+  std::string body = R"({"commit":{"x":1}, "docs" : [ {"id":"1","t":"a,]"}, {"id":"2","n":[1,2]} , 3 ]})";
   std::vector<std::string_view> spans;
   ASSERT_TRUE(findUpdateDocSpans(body, spans));
   ASSERT_EQ(spans.size(), 3u);

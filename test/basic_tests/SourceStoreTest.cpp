@@ -482,7 +482,7 @@ TEST_F(SourceStoreTest, overwriteThenMergeKeepsTheLiveDocsSources) {
   enableSource(helper);
   ASSERT_TRUE(helper.index(flatdoc("id", "a", "n_i", 1), UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.index(flatdoc("id", "b", "n_i", 5), UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(helper.index(flatdoc("id", "a", "n_i", 2), UpdateMessage::COMMIT, true).success);  // overwrites a
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "n_i", 2), UpdateMessage::COMMIT).success);  // overwrites a
   ASSERT_TRUE(helper.deleteById("b", UpdateMessage::COMMIT).success);
   ASSERT_TRUE(forceMerge(helper).success);
   EXPECT_EQ((std::vector<std::string>{R"({"id":"a","n_i":2})"}), sources(helper));
