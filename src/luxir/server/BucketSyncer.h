@@ -4,18 +4,24 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <thread>
 
-#include "luxir/server/CollectionEvents.h"
+#include "luxir/store/CollectionId.h"
 #include "luxir/store/object/S3ObjectStore.h"
 
 namespace luxir {
 
 struct BucketSyncConfig;
+class CommitSnapshotRegistry;
+class Collections;
 
 class BucketSyncer {
 public:
+  static constexpr std::string_view holdFile = "BUCKET_SYNC_HOLD";
+  static constexpr std::string_view predecessorsFile = "BUCKET_SYNC_PREDECESSORS";
+
   struct Status {
     uint64_t local = 0;
     uint64_t remote = 0;
@@ -27,33 +33,36 @@ public:
 
 private:
   using Clock = std::chrono::steady_clock;
+  struct Target;
+  struct Tenant;
+  struct Replica;
+
+  Collections& collections;
   S3Options options;
   std::string prefix;
   std::chrono::milliseconds interval;
   std::shared_ptr<ObjectStore> client; // Optional fixture transport.
   std::mutex mutex;
   std::condition_variable_any wake;
-  std::weak_ptr<Collection> binding;
-  uint64_t bindingRevision = 0; // Advances only when a binding is registered.
-  uint64_t revision = 0; // Advances when the feed changes, even during a transfer.
-  Status progress;
-  std::optional<Clock::time_point> lastInSync;
+  std::map<std::string, std::unique_ptr<Tenant>, std::less<>> tenants;
+  uint64_t changes = 0; // Wakeup counter shared by all due-job workers.
+  unsigned copying = 0;
+  unsigned copyingBulk = 0; // Leave a replica coordinator for small snapshots.
+  Status targetStatus;
   std::jthread thread;
 
-  struct Target;
-  struct Replica;
   void run(std::stop_token stop);
-  void report(std::string_view state, std::string error = {});
-  void advance(uint64_t generation, uint64_t bytes);
-  void completeBytes(uint64_t bytes);
+  void work(Target& target, std::stop_token stop);
+  Status collectionStatus(const CollectionId& id, std::string_view incarnation, uint64_t generation);
 public:
-  BucketSyncer(const BucketSyncConfig& config, std::shared_ptr<ObjectStore> client = {});
+  BucketSyncer(Collections& collections, const BucketSyncConfig& config, std::shared_ptr<ObjectStore> client = {});
   ~BucketSyncer();
   void start();
   void stop() noexcept;
-  void registered(const std::shared_ptr<Collection>& collection) noexcept;
-  void updated() noexcept;
+  void changed(std::string_view tenant) noexcept; // Names or collections of a tenant changed.
+  void updated(const CollectionId& id, const CommitSnapshotRegistry* registry) noexcept;
   Status status();
+  Status status(const CollectionId& id);
 };
 
 } // namespace luxir

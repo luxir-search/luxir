@@ -52,6 +52,9 @@ public:
   struct Condition {
     // No version means create only. A replacement requires a nonempty validator.
     std::optional<std::string_view> version;
+    // Control files and small files have admission separate from bulk data.
+    enum Admission { CONTROL, BULK, SMALL_UPLOAD, ADMISSION_COUNT };
+    Admission admission = BULK;
     static Condition createOnly() { return {}; }
     static Condition match(std::string_view version) {
       if (version.empty()) throw std::invalid_argument("object replacement needs a version");

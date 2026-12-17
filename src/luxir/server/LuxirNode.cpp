@@ -127,20 +127,23 @@ public:
   void registered(const CollectionId& id, const std::shared_ptr<Collection>& collection, uint64_t revision) noexcept override {
     waits->registered(id, collection, revision);
     source->registered(id, collection, revision);
-    if (bucket) bucket->registered(collection);
+    if (bucket) bucket->changed(id.tenant);
   }
   void remapped(std::string_view tenant, uint64_t revision, std::span<const Binding> changes) noexcept override {
     source->remapped(tenant, revision, changes);
     waits->remapped(tenant, revision, changes);
+    if (bucket) bucket->changed(tenant);
   }
-  void updated(const CollectionId& id, const Collection& collection) noexcept override {
+  void updated(const CollectionId& id, const Collection& collection,
+               const CommitSnapshotRegistry* registry) noexcept override {
     waits->updated(id, collection);
     source->updated(id, collection);
-    if (bucket) bucket->updated();
+    if (bucket) bucket->updated(id, registry);
   }
   void removed(const CollectionId& id, uint64_t revision) noexcept override {
     waits->removed(id, revision);
     source->removed(id, revision);
+    if (bucket) bucket->changed(id.tenant);
   }
 };
 }  // namespace
@@ -185,7 +188,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
     if (!storage.exclusive() || storage.diskPath().empty()) {
       throw std::invalid_argument("bucket sync requires an exclusive on-disk writer");
     }
-    bucketSyncer = std::make_unique<BucketSyncer>(this->config.bucket_sync, std::move(bucketTransport));
+    bucketSyncer = std::make_unique<BucketSyncer>(*collections_, this->config.bucket_sync, std::move(bucketTransport));
     nodeEvents->setBucket(*bucketSyncer);
   }
 

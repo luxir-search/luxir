@@ -84,9 +84,9 @@ were created after the data pass. Keep the captured catalogs stable against
 collection deletion or replacement as well. A coherent filesystem snapshot can
 provide the frozen source; otherwise use `luxir pull`, which pins snapshots.
 Plain recursive copying of a running writer provides none of those protections.
-For an online copy, omit the incarnation's `bucket-sync-*.json` journal or
-capture it before its local STATE. A stopped, intact copy carrying the journal
-can compete for the original writer's bucket claim.
+For an online copy, omit the `bucket-sync-*.json` journals or capture each
+before its local CATALOG or STATE. A stopped copy carrying these journals and
+the prefix reservation beside local LAYOUT can compete for a bucket claim.
 
 Readers ignore publication lock files, node-private temps and
 unrelated names, even if a raw copy included them. These are
@@ -134,18 +134,26 @@ Full verification and scrub are unavailable for this backend.
 
 ### Bucket sync (experimental)
 
-An exclusive FS writer can publish snapshots of one collection to a fresh bucket
-prefix. On an empty writer, the first collection created or indexed selects the
-name. Configure the target separately with repeated
+An exclusive FS writer can publish its collections to a fresh bucket prefix.
+Configure the target separately with repeated
 `--bucket-sync.option bucket=BUCKET`, `--bucket-sync.option prefix=PREFIX`, and
 the same endpoint, region and path-style options as the S3 reader. Open the
 published prefix using the read-only S3 backend above.
 
 Local commits return without waiting for the bucket. The default minimum interval
 between published snapshots is 10 seconds (`--bucket-sync.interval-ms`). Node
-stats include `bucket_sync`. Keep the journal beside the writer's local STATE
-for restart. Bucket sync never deletes objects, and nodes configured for sync
-refuse collection rename, swap, attach, and removal.
+and collection stats include `bucket_sync`. Keep the journals beside the
+writer's local CATALOG and STATE for restart. Renames, swaps, and removals
+publish through CATALOG. Bucket sync keeps files from removed collections and
+superseded snapshots. Writers configured for sync refuse attach, detach, and
+staged restore.
+
+If the local writer recovers an older snapshot into a new incarnation, the
+bucket keeps serving the last published incarnation under the collection's
+current name. That binding follows renames and swaps. The replica reports the
+recovered generation and the path to its `BUCKET_SYNC_HOLD` file. Remove that
+file to accept the rollback. The predecessor stays bound until the replacement
+has a confirmed bucket tip.
 
 To rebuild a lost writer, start a read-only node over the bucket, copy it with
 `luxir pull`, then promote the copy:

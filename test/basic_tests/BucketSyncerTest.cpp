@@ -180,9 +180,6 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   EXPECT_EQ("in sync", stats.bucket_sync->state);
   EXPECT_EQ(stats.bucket_sync->local_generation, stats.bucket_sync->bucket_generation);
   EXPECT_NE(renderPrometheus(stats).find("luxir_bucket_sync"), std::string::npos);
-  EXPECT_THROW(writer.createCollection(CollectionId::of("second")), ApiError);
-  EXPECT_THROW(writer.renameCollection(CollectionId::of("main"), CollectionId::of("to")), ReadOnlyError);
-  EXPECT_THROW(writer.deleteCollection("main"), ReadOnlyError);
   EXPECT_THROW(writer.attachCollection(CollectionId::of("main"), true), ReadOnlyError);
   if (s3) {
     std::cout << "Bucket sync keys after merge\n";
@@ -370,7 +367,7 @@ TEST(BucketSyncerRecovery, StaleCopyStopsAndOnlyOneCurrentCopyCanClaim) {
   staleConfig.store.data_dir = stale.path;
   LuxirNode old(staleConfig, Mode::PULL, LuxirNode::Clock::now, ram->client());
   ASSERT_TRUE(poll([&] { return old.getBucketSyncer()->status().state == "stopped"; }));
-  EXPECT_NE(old.getBucketSyncer()->status().error.find("STATE differs"), std::string::npos);
+  EXPECT_NE(old.getBucketSyncer()->status().error.find("differs"), std::string::npos);
   EXPECT_TRUE(add(old, "writes stay local"));
   EXPECT_EQ(tip, writer->getBucketSyncer()->status().remote);
 
@@ -379,12 +376,12 @@ TEST(BucketSyncerRecovery, StaleCopyStopsAndOnlyOneCurrentCopyCanClaim) {
   auto twinConfig = config;
   twinConfig.store.data_dir = twin.path;
   std::latch ready(2), race(1);
-  Signal::listen("bucketStateBeforeSwap", [&](void*, void*, void*) -> void* {
+  Signal::listen("bucketCatalogBeforeSwap", [&](void*, void*, void*) -> void* {
     ready.count_down();
     race.wait();
     return nullptr;
   });
-  auto unlisten = scope_guard([] { Signal::unlisten("bucketStateBeforeSwap"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("bucketCatalogBeforeSwap"); });
   LuxirNode left(config, Mode::PULL, LuxirNode::Clock::now, ram->client());
   LuxirNode right(twinConfig, Mode::PULL, LuxirNode::Clock::now, ram->client());
   auto release = scope_guard([&] { if (!race.try_wait()) race.count_down(); });
@@ -412,6 +409,8 @@ TEST(BucketSyncerRecovery, RestoringOnlyTenantsCannotReplaceNewerBucketHistory) 
   writer = open();
   ASSERT_TRUE(add(*writer, "new"));
   ASSERT_TRUE(inSync(*writer));
+  writer->renameCollection(CollectionId::of("main"), CollectionId::of("renamed"));
+  ASSERT_TRUE(inSync(*writer));
   auto generation = writer->getBucketSyncer()->status().remote;
   writer.reset();
   auto contents = [&] {
@@ -427,13 +426,13 @@ TEST(BucketSyncerRecovery, RestoringOnlyTenantsCannotReplaceNewerBucketHistory) 
   };
   writer = open();
   ASSERT_TRUE(stopped());
-  EXPECT_NE(std::string::npos, writer->getBucketSyncer()->status().error.find("STATE differs"));
+  EXPECT_NE(std::string::npos, writer->getBucketSyncer()->status().error.find("differs"));
   for (int i = 0; i < 3; ++i) ASSERT_TRUE(add(*writer, "after-restore-" + std::to_string(i)));
   EXPECT_GT(writer->getBucketSyncer()->status().local, generation);
   writer.reset();
   writer = open();
   ASSERT_TRUE(stopped());
-  EXPECT_NE(std::string::npos, writer->getBucketSyncer()->status().error.find("STATE differs"));
+  EXPECT_NE(std::string::npos, writer->getBucketSyncer()->status().error.find("differs"));
   EXPECT_EQ(saved, contents());
 }
 
@@ -482,7 +481,471 @@ TEST(BucketSyncerRecovery, FailedCreateReleasesTheCollectionName) {
   EXPECT_THROW(writer.createCollection(CollectionId::of("failed")), FileIOException);
   Signal::unlisten("publishOpened");
   EXPECT_NO_THROW(writer.createCollection(CollectionId::of("main")));
-  EXPECT_THROW(writer.createCollection(CollectionId::of("second")), ApiError);
+  EXPECT_NO_THROW(writer.createCollection(CollectionId::of("second")));
+}
+
+class BucketCatalogTest : public testing::Test {
+protected:
+  Temp dir;
+  std::shared_ptr<RamObjectStore> ram = std::make_shared<RamObjectStore>();
+  LuxirConfig config = writerConfig(dir.path, "", false);
+  std::unique_ptr<LuxirNode> writer;
+
+  void open() { writer = std::make_unique<LuxirNode>(config, Mode::PULL, LuxirNode::Clock::now, ram->client()); }
+  bool index(std::string_view name, std::string_view id = "one") {
+    return CollectionHelper(*writer, name).index(flatdoc("id", std::string(id), "text_w", "needle"), UpdateMessage::COMMIT).success;
+  }
+  std::shared_ptr<const CommitSnapshot> snapshot(std::string_view name) {
+    return writer->getCollection(name)->getShard()->getSnapshots().snapshot();
+  }
+  TenantCatalog::Names names() {
+    auto catalog = ram->getWhole("t/t0/CATALOG", 64 << 20);
+    return catalog ? TenantCatalog::activeNames(TenantCatalog::decode(catalog->bytes)) : TenantCatalog::Names();
+  }
+};
+
+TEST_F(BucketCatalogTest, TwinsReplayAnInheritedCatalogIntentThenOnlyOneClaims) {
+  Temp twin;
+  open();
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(index("other"));
+  ASSERT_TRUE(inSync(*writer));
+  std::string inherited;
+  std::atomic<bool> saved = false;
+  Signal::listen("bucketCatalogIntent", [&](void*, void* value, void*) -> void* {
+    inherited = TenantCatalog::decode(*(std::string*)value).op;
+    saved = true;
+    return nullptr;
+  });
+  Signal::listen("ramObjectBeforePut", [&](void*, void* value, void*) -> void* {
+    auto& attempt = *(RamObjectStore::PutAttempt*)value;
+    return attempt.key == "t/t0/CATALOG" ? &saved : nullptr;
+  });
+  auto cleanSignals = scope_guard([&] {
+    writer.reset();
+    Signal::unlisten("bucketCatalogIntent");
+    Signal::unlisten("ramObjectBeforePut");
+  });
+  writer->swapCollections(CollectionId::of("main"), CollectionId::of("other"));
+  ASSERT_TRUE(poll([&] { return saved.load(); }));
+  writer.reset();
+  Signal::unlisten("bucketCatalogIntent");
+  Signal::unlisten("ramObjectBeforePut");
+  auto clone = config;
+  clone.store.data_dir = twin.path;
+  std::filesystem::copy(dir.path, twin.path, std::filesystem::copy_options::recursive);
+
+  std::latch racing(2), release(1);
+  Signal::listen("bucketCatalogBeforeSwap", [&](void*, void* value, void*) -> void* {
+    if (TenantCatalog::decode(*(std::string*)value).op != inherited) {
+      racing.count_down();
+      release.wait();
+    }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([&] { Signal::unlisten("bucketCatalogBeforeSwap"); });
+  open();
+  LuxirNode other(clone, Mode::PULL, LuxirNode::Clock::now, ram->client());
+  auto finish = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+  });
+  ASSERT_TRUE(poll([&] { return racing.try_wait(); }));
+  release.count_down();
+  ASSERT_TRUE(poll([&] {
+    auto a = writer->getBucketSyncer()->status().state;
+    auto b = other.getBucketSyncer()->status().state;
+    return (a == "in sync" && b == "stopped") || (a == "stopped" && b == "in sync");
+  }));
+  EXPECT_EQ(2u, names().size());
+  auto& winner = writer->getBucketSyncer()->status().state == "in sync" ? *writer : other;
+  for (auto name : {"main", "other"}) {
+    EXPECT_EQ(winner.getCollection(name)->getShard()->getSnapshots().snapshot()->id.incarnation, names().at(name));
+  }
+}
+
+TEST_F(BucketCatalogTest, CommitBesideRenameWakesABusyReplicaByIncarnation) {
+  open();
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(inSync(*writer));
+  auto incarnation = snapshot("main")->id.incarnation;
+  writer.reset();
+
+  std::atomic<bool> claimed = false;
+  std::latch release(1);
+  Signal::listen("bucketClaimed", [&](void*, void*, void*) -> void* {
+    if (!claimed.exchange(true)) release.wait();
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+    Signal::unlisten("bucketClaimed");
+  });
+  open();
+  ASSERT_TRUE(poll([&] { return claimed.load(); }));
+  {
+    auto guard = writer->collections().catalog().transition();
+    writer->renameCollection(CollectionId::of("main"), CollectionId::of("renamed"));
+    ASSERT_TRUE(index("renamed", "after rename"));
+  }
+  auto tip = snapshot("renamed")->id.index_gen;
+  ASSERT_TRUE(poll([&] { return names() == TenantCatalog::Names{{"renamed", incarnation}}; }));
+  release.count_down();
+  ASSERT_TRUE(inSync(*writer));
+  EXPECT_EQ(tip, writer->getBucketSyncer()->status(CollectionId::of("renamed")).remote);
+}
+
+TEST_F(BucketCatalogTest, ReplayedTipStartsANewPublishInterval) {
+  config.bucket_sync.interval_ms = 500;
+  open();
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(inSync(*writer));
+  std::atomic<unsigned> intents = 0, confirmations = 0;
+  std::atomic<bool> lose = true;
+  std::atomic<std::chrono::steady_clock::duration::rep> confirmedAt = 0;
+  std::latch release(1);
+  Signal::listen("bucketStateIntent", [&](void*, void*, void*) -> void* {
+    if (intents.fetch_add(1) == 0) release.wait();
+    else {
+      auto confirmed = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(confirmedAt.load()));
+      EXPECT_GE(std::chrono::steady_clock::now() - confirmed, 500ms);
+    }
+    return nullptr;
+  });
+  Signal::listen("ramObjectBeforePut", [&](void*, void* value, void*) -> void* {
+    auto& attempt = *(RamObjectStore::PutAttempt*)value;
+    return attempt.key.ends_with("/STATE") && lose.exchange(false) ? &lose : nullptr;
+  });
+  Signal::listen("bucketStateConfirmed", [&](void*, void* value, void*) -> void* {
+    if (*(bool*)value && confirmations.fetch_add(1) == 0) {
+      confirmedAt = std::chrono::steady_clock::now().time_since_epoch().count();
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+    Signal::unlisten("bucketStateIntent");
+    Signal::unlisten("ramObjectBeforePut");
+    Signal::unlisten("bucketStateConfirmed");
+  });
+  ASSERT_TRUE(index("main", "two"));
+  ASSERT_TRUE(poll([&] { return intents.load() == 1; }));
+  ASSERT_TRUE(index("main", "three"));
+  release.count_down();
+  ASSERT_TRUE(inSync(*writer));
+  EXPECT_EQ(2u, confirmations.load());
+  EXPECT_FALSE(lose.load());
+}
+
+TEST_F(BucketCatalogTest, RemovingAReplicaBeforeItReportsReadyDoesNotRescheduleIt) {
+  open();
+  std::atomic<bool> confirmed = false, ready = false;
+  std::latch release(1);
+  Signal::listen("bucketStateConfirmed", [&](void*, void* value, void*) -> void* {
+    if (*(bool*)value && !confirmed.exchange(true)) release.wait();
+    return nullptr;
+  });
+  Signal::listen("bucketReplicaReady", [&](void*, void*, void*) -> void* {
+    ready = true;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+    Signal::unlisten("bucketStateConfirmed");
+    Signal::unlisten("bucketReplicaReady");
+  });
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(poll([&] { return confirmed.load(); }));
+  writer->deleteCollection("main");
+  ASSERT_TRUE(inSync(*writer)); // The tenant has removed the replica from its scheduler.
+  release.count_down();
+  writer.reset();
+  EXPECT_FALSE(ready.load());
+  EXPECT_TRUE(names().empty());
+}
+
+TEST_F(BucketCatalogTest, SmallCollectionsPublishWhileMultipartFileLanesAreStalled) {
+  auto local = config;
+  local.bucket_sync.options.clear();
+  local.index.merge_factor = 100;
+  writer = std::make_unique<LuxirNode>(local, Mode::PULL);
+  {
+    CollectionHelper bulk(*writer, "bulk");
+    std::string payload(9 << 20, ' ');
+    uint32_t state = 314159;
+    for (auto& c : payload) {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      c = (char)(' ' + state % 95);
+    }
+    for (int i = 0; i < 8; ++i) {
+      ASSERT_TRUE(bulk.index(flatdoc("id", std::to_string(i), "body_t", payload), UpdateMessage::COMMIT).success);
+    }
+  }
+  ASSERT_GE(std::ranges::count_if(snapshot("bulk")->files, [](const auto& f) { return f.size > (8 << 20); }), 8);
+  writer->deleteCollection("main");
+  writer.reset();
+
+  std::atomic<int> stalled = 0;
+  std::latch release(1);
+  Signal::listen("bucketFileUploading", [&](void*, void* value, void*) -> void* {
+    if (((FileDescriptor*)value)->size > (8 << 20)) {
+      ++stalled;
+      release.wait();
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    release.count_down();
+    writer.reset();
+    Signal::unlisten("bucketFileUploading");
+  });
+  open();
+  ASSERT_TRUE(poll([&] { return stalled.load() >= 7; }));
+  for (int i = 0; i < 12; ++i) ASSERT_TRUE(index("small_" + std::to_string(i)));
+  ASSERT_TRUE(poll([&] { return names().size() == 12 && !names().contains("bulk"); }));
+}
+
+TEST_F(BucketCatalogTest, SwapProjectsTheReadyIncarnationOnlyOnce) {
+  open();
+  ASSERT_TRUE(index("a"));
+  ASSERT_TRUE(inSync(*writer));
+  auto a = snapshot("a")->id.incarnation;
+  std::latch release(1);
+  std::atomic<bool> blocked = false;
+  Signal::listen("bucketFileUploading", [&](void*, void*, void*) -> void* {
+    if (!blocked.exchange(true)) release.wait();
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+    Signal::unlisten("bucketFileUploading");
+  });
+  ASSERT_TRUE(index("b"));
+  auto b = snapshot("b")->id.incarnation;
+  ASSERT_TRUE(poll([&] { return blocked.load(); }));
+  writer->swapCollections(CollectionId::of("a"), CollectionId::of("b"));
+  ASSERT_TRUE(poll([&] { return names() == TenantCatalog::Names{{"b", a}}; }));
+  release.count_down();
+  ASSERT_TRUE(inSync(*writer));
+  EXPECT_EQ((TenantCatalog::Names{{"a", b}, {"b", a}}), names());
+
+  std::pmr::monotonic_buffer_resource arena;
+  api::StatsResponse stats;
+  api::StatsRequest request;
+  request.collections = true;
+  gatherStats(*writer, request, stats, arena);
+  ASSERT_EQ(2u, stats.collections.size());
+  EXPECT_TRUE(stats.collections[0].bucket_sync);
+  EXPECT_NE(std::string::npos, renderPrometheus(stats).find("tenant=\"t0\",collection=\"a\""));
+}
+
+TEST_F(BucketCatalogTest, CommitsDoNotTouchTheCatalog) {
+  open();
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(index("other"));
+  ASSERT_TRUE(inSync(*writer));
+  ram->takeRequests();
+  ASSERT_TRUE(index("main", "two"));
+  ASSERT_TRUE(inSync(*writer));
+  auto requests = ram->takeRequests();
+  auto touches = [&](std::string_view name) {
+    return std::ranges::any_of(requests, [&](const auto& request) { return request.key.ends_with(name); });
+  };
+  EXPECT_TRUE(touches("/STATE"));
+  EXPECT_FALSE(touches("/CATALOG"));
+  EXPECT_FALSE(touches(snapshot("other")->id.incarnation + "/STATE"));
+}
+
+TEST_F(BucketCatalogTest, PendingRemovalResolvesBeforeTheRecreatedName) {
+  open();
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(inSync(*writer));
+  auto old = names();
+  std::latch release(1);
+  std::mutex mutex;
+  std::vector<TenantCatalog::Names> applied;
+  std::atomic<bool> removing = false;
+  Signal::listen("bucketCatalogIntent", [&](void*, void* data, void*) -> void* {
+    if (TenantCatalog::decode(*(std::string*)data).entries.empty() && !removing.exchange(true)) release.wait();
+    return nullptr;
+  });
+  Signal::listen("ramObjectAfterPut", [&](void*, void* value, void*) -> void* {
+    auto& attempt = *(RamObjectStore::PutAttempt*)value;
+    if (attempt.key == "t/t0/CATALOG") {
+      std::lock_guard lock(mutex);
+      applied.push_back(TenantCatalog::activeNames(TenantCatalog::decode(
+          std::string_view((const char*)attempt.bytes.data(), attempt.bytes.size()))));
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+    Signal::unlisten("bucketCatalogIntent");
+    Signal::unlisten("ramObjectAfterPut");
+  });
+  writer->deleteCollection("main");
+  ASSERT_TRUE(poll([&] { return removing.load(); }));
+  ASSERT_TRUE(index("main"));
+  auto replacement = snapshot("main")->id.incarnation;
+  EXPECT_EQ(old, names());
+  release.count_down();
+  ASSERT_TRUE(inSync(*writer));
+  EXPECT_EQ((TenantCatalog::Names{{"main", replacement}}), names());
+  std::lock_guard lock(mutex);
+  ASSERT_GE(applied.size(), 2u);
+  EXPECT_TRUE(applied.front().empty());
+  EXPECT_EQ(names(), applied.back());
+}
+
+TEST_F(BucketCatalogTest, DeletingAfterStateAppliedDoesNotRecreateTheDirectory) {
+  open();
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(inSync(*writer));
+  auto path = dir.path / "t/t0/i" / snapshot("main")->id.incarnation;
+  std::latch release(1);
+  std::atomic<bool> applied = false;
+  Signal::listen("bucketStateApplied", [&](void*, void* value, void*) -> void* {
+    if (*(bool*)value && !applied.exchange(true)) release.wait();
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+    Signal::unlisten("bucketStateApplied");
+  });
+  ASSERT_TRUE(index("main", "two"));
+  ASSERT_TRUE(poll([&] { return applied.load(); }));
+  writer->deleteCollection("main");
+  EXPECT_FALSE(std::filesystem::exists(path));
+  release.count_down();
+  ASSERT_TRUE(inSync(*writer));
+  EXPECT_TRUE(names().empty());
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(BucketCatalogTest, MissingTenantJournalCannotClaimAnOccupiedCatalog) {
+  open();
+  ASSERT_TRUE(index("main"));
+  CollectionId independent("other", "docs");
+  auto indexOther = [&](std::string_view id) {
+    return CollectionHelper(*writer, independent).index(flatdoc("id", std::string(id)), UpdateMessage::COMMIT).success;
+  };
+  ASSERT_TRUE(indexOther("before"));
+  ASSERT_TRUE(inSync(*writer));
+  writer.reset();
+  auto original = ram->getWhole("t/t0/CATALOG", 64 << 20);
+  int removed = 0;
+  for (const auto& file : std::filesystem::directory_iterator(dir.path / "t/t0")) {
+    if (file.path().filename().string().starts_with("bucket-sync-")) removed += std::filesystem::remove(file.path());
+  }
+  ASSERT_EQ(1, removed);
+  open();
+  ASSERT_TRUE(poll([&] { return writer->getBucketSyncer()->status().state == "stopped"; }));
+  ASSERT_TRUE(indexOther("after"));
+  EXPECT_TRUE(poll([&] { return writer->getBucketSyncer()->status(independent).state == "in sync"; }));
+  EXPECT_EQ(original->bytes, ram->getWhole("t/t0/CATALOG", 64 << 20)->bytes);
+}
+
+TEST_F(BucketCatalogTest, MissingReplicaJournalCannotClaimAnOccupiedState) {
+  open();
+  ASSERT_TRUE(index("main"));
+  ASSERT_TRUE(inSync(*writer));
+  auto relative = "t/t0/i/" + snapshot("main")->id.incarnation;
+  writer.reset();
+  auto original = ram->getWhole(relative + "/STATE", 64 << 20);
+  int removed = 0;
+  for (const auto& file : std::filesystem::directory_iterator(dir.path / relative)) {
+    if (file.path().filename().string().starts_with("bucket-sync-")) removed += std::filesystem::remove(file.path());
+  }
+  ASSERT_EQ(1, removed);
+  open();
+  ASSERT_TRUE(poll([&] { return writer->getBucketSyncer()->status().state == "stopped"; }));
+  EXPECT_EQ(original->bytes, ram->getWhole(relative + "/STATE", 64 << 20)->bytes);
+  EXPECT_EQ(names().at("main"), relative.substr(relative.rfind('/') + 1));
+}
+
+TEST_F(BucketCatalogTest, RecoveryHoldFollowsRenamesSwapsAndRepeatedRecovery) {
+  config.store.retention_ms = 60'000;
+  open();
+  ASSERT_TRUE(index("other"));
+  ASSERT_TRUE(index("main"));
+  auto oldTip = snapshot("main");
+  ASSERT_TRUE(index("main", "two"));
+  auto latest = snapshot("main");
+  ASSERT_TRUE(inSync(*writer));
+  auto oldBinding = names();
+  auto corrupt = [&](const CommitSnapshot& commit) {
+    std::filesystem::resize_file(dir.path / "t/t0/i" / commit.id.incarnation / commit.manifestName(), 1);
+  };
+  writer.reset();
+  ASSERT_TRUE(std::filesystem::exists(dir.path / "t/t0/i" / oldTip->id.incarnation / oldTip->manifestName()));
+  corrupt(*latest);
+  open();
+  ASSERT_TRUE(poll([&] { return writer->getBucketSyncer()->status().state == "stopped"; }));
+  auto state = writer->getBucketSyncer()->status(CollectionId::of("main"));
+  EXPECT_NE(std::string::npos, state.error.find("recovered at generation " + std::to_string(oldTip->id.index_gen)));
+  EXPECT_NE(std::string::npos, state.error.find("BUCKET_SYNC_HOLD"));
+  EXPECT_EQ(oldBinding, names());
+
+  ASSERT_TRUE(index("main", "local only"));
+  auto firstRecovery = snapshot("main");
+  writer.reset();
+  corrupt(*firstRecovery);
+  open();
+  ASSERT_TRUE(poll([&] { return writer->getBucketSyncer()->status().state == "stopped"; }));
+  auto held = snapshot("main")->id.incarnation;
+  EXPECT_NE(firstRecovery->id.incarnation, held);
+  writer->renameCollection(CollectionId::of("main"), CollectionId::of("renamed"));
+  ASSERT_TRUE(poll([&] { return names().contains("renamed"); }));
+  EXPECT_EQ(oldBinding.at("main"), names().at("renamed"));
+  writer->swapCollections(CollectionId::of("renamed"), CollectionId::of("other"));
+  ASSERT_TRUE(poll([&] { return names().at("other") == oldBinding.at("main"); }));
+  EXPECT_EQ(oldBinding.at("other"), names().at("renamed"));
+  ASSERT_TRUE(std::filesystem::remove(dir.path / "t/t0/i" / held / "BUCKET_SYNC_HOLD"));
+  ASSERT_TRUE(inSync(*writer));
+  EXPECT_EQ(held, names().at("other"));
+}
+
+TEST_F(BucketCatalogTest, CatalogProgressesWhileFourFileUploadsStall) {
+  auto local = config;
+  local.bucket_sync.options.clear();
+  local.index.merge_factor = 100;
+  writer = std::make_unique<LuxirNode>(local, Mode::PULL);
+  ASSERT_TRUE(index("main"));
+  for (int i = 0; i < 5; ++i) ASSERT_TRUE(index("busy", std::to_string(i)));
+  auto busy = "/" + snapshot("busy")->id.incarnation + "/s";
+  auto main = snapshot("main")->id.incarnation;
+  writer.reset();
+
+  std::latch release(1), waiting(4);
+  std::atomic<unsigned> blocked = 0;
+  Signal::listen("ramObjectBeforePut", [&](void*, void* data, void*) -> void* {
+    auto& attempt = *(RamObjectStore::PutAttempt*)data;
+    if (attempt.key.find(busy) != std::string_view::npos && blocked.fetch_add(1) < 4) {
+      waiting.count_down();
+      release.wait();
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    if (!release.try_wait()) release.count_down();
+    writer.reset();
+    Signal::unlisten("ramObjectBeforePut");
+  });
+  open();
+  ASSERT_TRUE(poll([&] { return waiting.try_wait(); }));
+  ASSERT_TRUE(poll([&] { return names() == TenantCatalog::Names{{"main", main}}; }));
+  writer->renameCollection(CollectionId::of("main"), CollectionId::of("renamed"));
+  ASSERT_TRUE(poll([&] { return names() == TenantCatalog::Names{{"renamed", main}}; }));
+  release.count_down();
+  ASSERT_TRUE(inSync(*writer));
 }
 
 TEST(BucketSyncerRecovery, NodeShutdownDrainsCurrentWriterCommit) {
@@ -528,13 +991,24 @@ TEST(BucketSyncerRecovery, NodeShutdownDrainsCurrentWriterCommit) {
 TEST(BucketSyncCrashWorker, RunToCheckpoint) {
   auto hook = env("LUXIR_BUCKET_CRASH_HOOK");
   if (hook.empty()) GTEST_SKIP() << "subprocess worker";
-  Signal::listen(hook, [&](void*, void* value, void*) -> void* {
+  bool remove = hook == "bucketCatalogRemoval";
+  std::atomic<bool> armed = false;
+  std::string_view signal = hook;
+  if (remove) signal = "bucketCatalogIntent";
+  if (hook == "bucketInitialStateMissingJournal") signal = "bucketInitialState";
+  Signal::listen(signal, [&](void*, void* value, void*) -> void* {
+    if (remove && (!armed.load() || !TenantCatalog::decode(*(std::string*)value).entries.empty())) return nullptr;
     if (hook == "bucketStateIntent" && ((IncarnationState::Value*)value)->tip.empty()) return nullptr;
     if ((hook == "bucketStateApplied" || hook == "bucketStateConfirmed") && !*(bool*)value) return nullptr;
     std::_Exit(71);
   });
   LuxirNode writer(writerConfig(env("LUXIR_BUCKET_CRASH_PATH"), env("LUXIR_BUCKET_CRASH_PREFIX"), true), Mode::PULL);
   ASSERT_TRUE(inSync(writer));
+  if (remove) {
+    armed = true;
+    writer.deleteCollection("main");
+    ASSERT_TRUE(inSync(writer));
+  }
 }
 
 TEST(BucketSyncerRecovery, VersityRestartsFromDurableCheckpoints) {
@@ -544,7 +1018,9 @@ TEST(BucketSyncerRecovery, VersityRestartsFromDurableCheckpoints) {
   std::string filter = "--gtest_filter=BucketSyncCrashWorker.RunToCheckpoint";
   for (auto hook : {"bucketReservationIntent", "bucketReserved", "bucketCatalogReserved", "bucketInitialState",
                     "bucketClaimed", "bucketFileUploaded", "bucketManifest", "bucketStateIntent",
-                    "bucketStateApplied", "bucketStateConfirmed", "bucketActivated"}) {
+                    "bucketStateApplied", "bucketStateConfirmed", "bucketActivated",
+                    "bucketCatalogIntent", "bucketCatalogApplied", "bucketCatalogConfirmed", "bucketCatalogClaimed",
+                    "bucketCatalogRemoval", "bucketInitialStateMissingJournal"}) {
     SCOPED_TRACE(hook);
     Temp dir;
     auto prefix = "luxir-sync-crash-" + newUuid() + '/';
@@ -555,6 +1031,11 @@ TEST(BucketSyncerRecovery, VersityRestartsFromDurableCheckpoints) {
       local.bucket_sync.options.clear();
       LuxirNode writer(local, Mode::PULL);
       ASSERT_TRUE(add(writer, "survives"));
+    }
+    bool removing = std::string_view(hook) == "bucketCatalogRemoval";
+    if (removing) {
+      LuxirNode seed(configured, Mode::PULL);
+      ASSERT_TRUE(inSync(seed));
     }
     std::vector<std::string> vars;
     for (char** value = environ; *value; ++value) vars.emplace_back(*value);
@@ -576,6 +1057,25 @@ TEST(BucketSyncerRecovery, VersityRestartsFromDurableCheckpoints) {
     ASSERT_TRUE(exited);
     ASSERT_TRUE(WIFEXITED(status));
     ASSERT_EQ(71, WEXITSTATUS(status));
+    if (std::string_view(hook) == "bucketInitialStateMissingJournal") {
+      auto incarnations = std::filesystem::directory_iterator(dir.path / "t/t0/i");
+      ASSERT_NE(incarnations, std::filesystem::directory_iterator());
+      auto path = incarnations->path();
+      auto key = prefix + "t/t0/i/" + path.filename().string() + "/STATE";
+      auto observed = backend->getWhole(key, 1 << 20);
+      ASSERT_TRUE(observed);
+      EXPECT_EQ(0u, IncarnationState::decode({observed->bytes, observed->version}).value.epoch);
+      int removed = 0;
+      for (const auto& file : std::filesystem::directory_iterator(path)) {
+        if (file.path().filename().string().starts_with("bucket-sync-")) removed += std::filesystem::remove(file.path());
+      }
+      ASSERT_EQ(1, removed);
+      LuxirNode writer(configured, Mode::PULL);
+      ASSERT_TRUE(poll([&] { return writer.getBucketSyncer()->status().state == "stopped"; }));
+      EXPECT_NE(std::string::npos, writer.getBucketSyncer()->status().error.find("STATE differs"));
+      EXPECT_EQ(observed->bytes, backend->getWhole(key, 1 << 20)->bytes);
+      continue;
+    }
     auto readConfig = readerConfig(configured, true);
     std::unique_ptr<LuxirNode> reader;
     if (std::string_view(hook) == "bucketReservationIntent") {
@@ -590,6 +1090,13 @@ TEST(BucketSyncerRecovery, VersityRestartsFromDurableCheckpoints) {
     ASSERT_TRUE(inSync(writer)) << writer.getBucketSyncer()->status().error;
     if (reader) reader->collections().refreshSharedStorage(reader->getControlExecutor()).get();
     else reader = std::make_unique<LuxirNode>(readConfig, Mode::PULL);
+    if (removing) {
+      EXPECT_TRUE(reader->collections().entries().empty());
+      auto catalog = backend->getWhole(prefix + "t/t0/CATALOG", 64 << 20);
+      ASSERT_TRUE(catalog);
+      EXPECT_TRUE(TenantCatalog::decode(catalog->bytes).entries.empty());
+      continue;
+    }
     EXPECT_EQ(searchRows(writer), searchRows(*reader));
     EXPECT_EQ(1u, searchRows(*reader).size());
   }

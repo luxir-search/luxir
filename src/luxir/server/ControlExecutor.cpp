@@ -12,8 +12,9 @@
 
 namespace luxir {
 
-ControlExecutor::ControlExecutor(int n) {
+ControlExecutor::ControlExecutor(int n, int reserved) {
   n = std::max(1, n);
+  this->reserved = std::clamp(reserved, 0, n - 1);
   width = n;
   live = n;
   threads.reserve((size_t)n);
@@ -25,28 +26,32 @@ ControlExecutor::ControlExecutor(int n) {
   }
 }
 
-void ControlExecutor::push(std::move_only_function<void()> run) {
+void ControlExecutor::push(std::move_only_function<void()> run, bool urgent) {
   {
     std::lock_guard lock(mutex);
     if (live == 0) throw std::runtime_error("control executor is stopped");
-    tasks.push_back(std::move(run));
+    (urgent ? priority : tasks).push_back(std::move(run));
   }
-  wake.notify_one();
+  if (reserved) wake.notify_all();
+  else wake.notify_one();
 }
 
 void ControlExecutor::runThread(int index) {
   char name[16];
   snprintf(name, sizeof(name), "luxir_ctl_%d", index);
   nameThisThread(name);
+  bool priorityOnly = index < reserved;
   std::unique_lock lock(mutex);
+  auto runnable = [&] { return !priority.empty() || ((!priorityOnly || stopping) && !tasks.empty()); };
   for (;;) {
-    wake.wait(lock, [&] { return stopping || !tasks.empty(); });
-    if (tasks.empty()) {  // stopping, and the queue is drained
+    wake.wait(lock, [&] { return stopping || runnable(); });
+    if (!runnable()) {
       live--;
       return;
     }
-    auto task = std::move(tasks.front());
-    tasks.pop_front();
+    auto& queue = priority.empty() ? tasks : priority;
+    auto task = std::move(queue.front());
+    queue.pop_front();
     busy.fetch_add(1, std::memory_order_relaxed);
     lock.unlock();
     try {
@@ -71,9 +76,8 @@ void ControlExecutor::stop() {
     stopping = true;
   }
   wake.notify_all();
-  // A thread exits only on an empty queue, and enqueue refuses only once
-  // none is left, so a task queued meanwhile (by a running task or a writer's
-  // completion) always runs.
+  // All workers drain both queues at shutdown. Enqueue succeeds while any
+  // worker remains, including from a running task or a writer completion.
   for (auto& thread : threads) thread.join();
 }
 
@@ -82,7 +86,7 @@ ControlExecutor::Stats ControlExecutor::stats() const {
   out.threads = (uint64_t)width;
   {
     std::lock_guard lock(mutex);
-    out.queued = tasks.size();
+    out.queued = tasks.size() + priority.size();
   }
   out.busy = busy.load(std::memory_order_relaxed);
   out.completed = completed.load(std::memory_order_relaxed);

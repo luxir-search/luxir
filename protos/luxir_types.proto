@@ -2283,6 +2283,7 @@ message CollectionStats {
   uint64 storage_ram_bytes = 6;
   // Set for a serving collection.
   CollectionActivityStats activity = 8;
+  BucketSyncStatus bucket_sync = 9;
 }
 
 // Engine work that reached this collection since it was opened. The node's

@@ -620,6 +620,55 @@ TEST_F(S3IntegrationTest, ReadsHaveSlotsWhileAnUploadIsActiveAndCancelable) {
   EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, sending.get().outcome);
 }
 
+TEST_F(S3IntegrationTest, ControlPublicationCanPassAStalledDataUpload) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  S3FaultProxy proxy(options.endpoint);
+  auto configured = via(proxy);
+  configured.uploadTransfers = 1;
+  auto store = std::make_shared<S3ObjectStore>(configured);
+  std::stop_source stop;
+  proxy.next(S3FaultProxy::DELAY, 1, 5s);
+  auto upload = std::async(std::launch::async, [&] {
+    auto data = std::as_bytes(std::span(payload));
+    return store->put(prefix + "data", data, ObjectStore::Condition::createOnly(), stop.get_token());
+  });
+  auto cancel = scope_guard([&] { stop.request_stop(); });
+  ASSERT_TRUE(waitForCache([&] { return proxy.requests() == 1; }));
+  ObjectDirFactory factory(store, "s3", "test", prefix, 64 << 20, ObjectAccess::PUBLISH);
+  auto dir = factory.directory(StorageRoot::AUTHORITATIVE, "");
+  EXPECT_TRUE(dir->publishFile("CATALOG", std::as_bytes(std::span(payload)), Directory::PublishMode::CREATE_ONLY));
+  EXPECT_EQ(std::future_status::timeout, upload.wait_for(0s));
+}
+
+TEST_F(S3IntegrationTest, SmallUploadAndCatalogHaveSlotsDuringABulkUpload) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  S3FaultProxy proxy(options.endpoint);
+  auto configured = via(proxy);
+  configured.activeTransfers = 1;
+  configured.uploadTransfers = 1;
+  auto store = std::make_shared<S3ObjectStore>(configured);
+  std::stop_source stop;
+  std::future<ObjectStore::Mutation> bulk, small;
+  auto cancel = scope_guard([&] { stop.request_stop(); });
+  auto put = [&](std::string_view name, ObjectStore::Condition condition) {
+    return std::async(std::launch::async, [&, name, condition] {
+      return store->put(prefix + std::string(name), std::as_bytes(std::span(payload)), condition, stop.get_token());
+    });
+  };
+  proxy.next(S3FaultProxy::DELAY, 2, 5s);
+  bulk = put("bulk", ObjectStore::Condition::createOnly());
+  ASSERT_TRUE(waitForCache([&] { return proxy.requests() == 1; }));
+  auto condition = ObjectStore::Condition::createOnly();
+  condition.admission = ObjectStore::Condition::SMALL_UPLOAD;
+  small = put("small", condition);
+  ASSERT_TRUE(waitForCache([&] { return proxy.requests() == 2; }));
+  ObjectDirFactory factory(store, "s3", "test", prefix, 64 << 20, ObjectAccess::PUBLISH);
+  auto dir = factory.directory(StorageRoot::AUTHORITATIVE, "");
+  EXPECT_TRUE(dir->publishFile("CATALOG", std::as_bytes(std::span(payload)), Directory::PublishMode::CREATE_ONLY));
+  EXPECT_EQ(std::future_status::timeout, bulk.wait_for(0s));
+  EXPECT_EQ(std::future_status::timeout, small.wait_for(0s));
+}
+
 TEST_F(S3IntegrationTest, CancellingMultipartUploadSendsAbort) {
   if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);

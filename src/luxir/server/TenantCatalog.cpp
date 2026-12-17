@@ -90,15 +90,24 @@ TenantCatalog::Snapshot TenantCatalog::snapshot() {
   Snapshot result;
   result.publication = dir->readPublished("CATALOG");
   if (!result.publication) return result;
-  if (glz::read_json(result.state, result.publication->bytes)) throw std::runtime_error("invalid tenant CATALOG: " + tenant);
-  if (result.state.high > 0xfffffffffffULL) throw std::runtime_error("invalid catalog high-water");
-  for (const auto& [id, lifetime] : result.state.nodes) {
+  result.state = decode(result.publication->bytes);
+  observe(result.state);
+  return result;
+}
+
+std::string TenantCatalog::encode(const State& state) { return glz::write_json(state).value(); }
+
+TenantCatalog::State TenantCatalog::decode(std::string_view bytes) {
+  State state;
+  if (glz::read_json(state, bytes)) throw std::runtime_error("invalid tenant CATALOG");
+  if (state.high > 0xfffffffffffULL) throw std::runtime_error("invalid catalog high-water");
+  for (const auto& [id, lifetime] : state.nodes) {
     NodeConfig{id}.validate();
     if (!isUuid(lifetime)) throw std::runtime_error("invalid catalog node lifetime");
   }
   std::set<std::string> ids, active;
-  for (const auto& entry : result.state.entries) {
-    if (incarnationNumber(entry.id) > result.state.high || !ids.insert(entry.id).second) throw std::runtime_error("invalid catalog incarnation");
+  for (const auto& entry : state.entries) {
+    if (incarnationNumber(entry.id) > state.high || !ids.insert(entry.id).second) throw std::runtime_error("invalid catalog incarnation");
     if (entry.state != "reserved" && entry.state != "active" && entry.state != "retiring") throw std::runtime_error("invalid catalog entry state");
     if (entry.retired_ms && *entry.retired_ms < 0) throw std::runtime_error("invalid catalog retirement time");
     if (entry.name) Collections::validateName(*entry.name);
@@ -106,8 +115,7 @@ TenantCatalog::Snapshot TenantCatalog::snapshot() {
     if (!entry.node.empty()) NodeConfig{entry.node}.validate();
     if (entry.state == "active" && !active.insert(*entry.name).second) throw std::runtime_error("duplicate active catalog name");
   }
-  observe(result.state);
-  return result;
+  return state;
 }
 
 TenantCatalog::Names TenantCatalog::activeNames(const State& state) {
@@ -296,7 +304,7 @@ TenantCatalog::State TenantCatalog::update(const std::function<bool(State&)>& mu
     next.rev++;
     next.op = newUuid();
     std::ranges::sort(next.entries, {}, &Entry::id);
-    auto bytes = glz::write_json(next).value();
+    auto bytes = encode(next);
     auto condition = before.publication ? Directory::PublishCondition::match(before.publication->version)
                                         : Directory::PublishCondition(Directory::PublishMode::CREATE_ONLY);
     try {
@@ -355,13 +363,6 @@ std::vector<std::string> TenantCatalog::incarnations(std::string_view name) {
 
 std::string TenantCatalog::reserve(std::string_view name, std::string_view sourceId, bool exclusive) {
   auto lock = transition();
-  auto reserved = reserveEntry(name, sourceId, exclusive);
-  IncarnationState::create(*directory(reserved));
-  return reserved;
-}
-
-std::string TenantCatalog::reserveEntry(std::string_view name, std::string_view sourceId, bool exclusive) {
-  auto lock = transition();
   Collections::validateName(name);
   if (!sourceId.empty()) incarnationNumber(sourceId);
   std::string reserved;
@@ -384,6 +385,7 @@ std::string TenantCatalog::reserveEntry(std::string_view name, std::string_view 
     state.entries.push_back({reserved, std::string(name), "reserved", node});
     return true;
   });
+  IncarnationState::create(*directory(reserved));
   return reserved;
 }
 

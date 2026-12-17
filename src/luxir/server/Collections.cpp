@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Collections.h"
+#include "BucketSyncer.h"
 #include "luxir/reader/Postings.h"
 #include "Promotion.h"
 #include "ControlExecutor.h"
@@ -660,8 +661,9 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
 
 void Collections::watch(Collection& collection) {
   // The registry belongs to this collection, so the hook never outlives it.
-  collection.getShard()->getSnapshots().onChange = [&events = events, &collection]() noexcept {
-    events.updated(collection.getId(), collection);
+  auto& registry = collection.getShard()->getSnapshots();
+  registry.onChange = [&events = events, &collection, &registry]() noexcept {
+    events.updated(collection.getId(), collection, &registry);
   };
 }
 
@@ -688,6 +690,15 @@ std::string Collections::recoverWriter(const CollectionId& name, TenantCatalog& 
   if (!manifest.bytes || manifest.generation == manifest.highestGeneration) return selected;
   IncarnationState claimed;
   auto recovered = copySnapshot(storage, name.name, selected, manifest, false, &claimed);
+  if (config.bucket_sync.enabled()) {
+    auto prior = storage.directory(selected)->readPublished(BucketSyncer::predecessorsFile);
+    auto predecessors = prior ? selected + '\n' + prior->bytes : selected;
+    auto next = storage.directory(recovered);
+    next->publishFile(BucketSyncer::predecessorsFile, std::as_bytes(std::span(predecessors)),
+                      Directory::PublishMode::CREATE_ONLY);
+    auto generation = std::to_string(manifest.generation);
+    next->publishFile(BucketSyncer::holdFile, std::as_bytes(std::span(generation)), Directory::PublishMode::CREATE_ONLY);
+  }
   LOG_ERROR("Recovered collection '{}' from snapshot {} below {}; using new incarnation {}",
             name.label(), manifest.generation, manifest.highestGeneration, recovered);
   storage.activate(name.name, recovered, selected);
@@ -864,13 +875,7 @@ std::vector<Collections::Opened> Collections::open(Role role) {
     for (const auto& tenant : TenantCatalog::tenants(*factory)) catalog(tenant).recover(role == Role::FOLLOWER);
   }
   auto names = TenantCatalog::collections(*factory);
-  if (config.bucket_sync.enabled()) {
-    if (names.size() > 1) throw std::invalid_argument("bucket sync supports one collection");
-    if (!names.empty()) {
-      std::lock_guard lock(bucketBindingMutex);
-      bucketBinding = names.front();
-    }
-  } else if (names.empty() && role != Role::FOLLOWER) {
+  if (!config.bucket_sync.enabled() && names.empty() && role != Role::FOLLOWER) {
     names.push_back(CollectionId::of(kDefaultCollectionName));
   }
   std::vector<Opened> rows;
@@ -926,24 +931,6 @@ void Collections::unload(const Transition& transition, const std::shared_ptr<Col
   if (shard) shard->snapshots->detach();
 }
 
-auto Collections::checkBucketCreate(const CollectionId& id, const bool& installed) {
-  bool claimed = false;
-  if (config.bucket_sync.enabled()) {
-    std::lock_guard lock(bucketBindingMutex);
-    if (bucketBinding && *bucketBinding != id) throw CollectionUnavailableError("bucket sync supports one collection");
-    if (!bucketBinding) {
-      bucketBinding = id;
-      claimed = true;
-    }
-  }
-  return scope_guard([this, claimed, &installed] {
-    if (claimed && !installed) {
-      std::lock_guard lock(bucketBindingMutex);
-      bucketBinding.reset();
-    }
-  });
-}
-
 std::shared_ptr<Collection> Collections::getOrCreate(const CollectionId& key, bool autoCreate) {
   validate(key);
   if (auto existing = map.get(key)) return existing;
@@ -952,8 +939,6 @@ std::shared_ptr<Collection> Collections::getOrCreate(const CollectionId& key, bo
   // help run work rather than block. The builder owns the name's transition and
   // announces the collection before the map publishes it.
   auto collection = map.getOrCreate(key, [&] {
-    bool installed = false;
-    auto bucketCreation = checkBucketCreate(key, installed);
     Transition transition(*this, key);
     std::shared_ptr<Collection> col;
     try {
@@ -961,7 +946,6 @@ std::shared_ptr<Collection> Collections::getOrCreate(const CollectionId& key, bo
       LOG_INFO("Created collection: {}", key.label());
     } catch (const CollectionServedByError& e) { col = Collection::placeholder(key, e.what()); }
     registered(key, col);
-    installed = true;
     return col;
   });
   // A removal can follow the creation before this caller re-reads the entry.
@@ -975,8 +959,6 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
   std::shared_ptr<Collection> created;
   std::exception_ptr createFailure;
   map.getOrCreate(key, [&]() {
-    bool installed = false;
-    auto bucketCreation = checkBucketCreate(key, installed);
     createdHere = true;
     Transition transition(*this, key);
     std::string reserved;
@@ -986,7 +968,6 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
       created = initWriter(key, std::move(initialSchema), false, catalog(key.tenant).owned(reserved));
       LOG_INFO("Created collection: {}", key.label());
       registered(key, created);
-      installed = true;
       return created;
     } catch (...) {
       createFailure = std::current_exception();
@@ -1005,7 +986,6 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
       }
       if (!failed) std::rethrow_exception(createFailure);
       registered(key, failed);
-      installed = true;
       return failed;
     }
   });
@@ -1016,7 +996,6 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
 }
 
 void Collections::remove(const CollectionId& key, bool mustExist) {
-  if (config.bucket_sync.enabled()) throw ReadOnlyError("collection removal is unavailable while bucket sync is configured");
   // Empty means the request never named a collection - a malformed request,
   // not a missing collection.
   if (key.name.empty()) throw InvalidCollectionNameError("collection name is empty");
@@ -1211,7 +1190,6 @@ void Collections::publishMapping(std::string_view tenant,
 }
 
 void Collections::changeNames(const CollectionId& from, const CollectionId& to, bool exchange) {
-  if (config.bucket_sync.enabled()) throw ReadOnlyError("rename and swap is unavailable while bucket sync is configured");
   validate(from); validate(to);
   if (from.tenant != to.tenant || from == to) throw InvalidCollectionNameError("names must differ and belong to one tenant");
   Transition first(*this, std::min(from, to)), second(*this, std::max(from, to));

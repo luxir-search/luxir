@@ -541,6 +541,14 @@ struct CollectionActivityStats {
   uint64_t documents_rejected = 0;
   uint64_t delete_ids_accepted = 0;
 };
+struct BucketSyncStatus {
+  uint64_t local_generation = 0;
+  uint64_t bucket_generation = 0;
+  uint64_t bytes_pending = 0;
+  std::optional<double> seconds_since_in_sync;
+  std::string_view state;
+  std::string_view last_error;
+};
 struct CollectionStats {
   std::optional<CollectionActivityStats> activity;
   uint64_t storage_ram_bytes = 0;
@@ -550,6 +558,7 @@ struct CollectionStats {
   uint64_t schema_gen = 0;
   std::span<const ShardStats> shards;
   std::optional<Error> error;
+  std::optional<BucketSyncStatus> bucket_sync;
 };
 struct StatsRequest {
   std::string_view collection;
@@ -852,14 +861,6 @@ struct ScrubStats {
   uint64_t mismatches = 0;
   uint64_t errors = 0;
   uint64_t last_pass_end = 0;
-};
-struct BucketSyncStatus {
-  uint64_t local_generation = 0;
-  uint64_t bucket_generation = 0;
-  uint64_t bytes_pending = 0;
-  std::optional<double> seconds_since_in_sync;
-  std::string_view state;
-  std::string_view last_error;
 };
 struct StatsResponse {
   std::optional<StatsTotals> totals;

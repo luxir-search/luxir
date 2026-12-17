@@ -17,8 +17,6 @@
 namespace luxir {
 namespace {
 
-constexpr uint64_t preferredPartBytes = 8ULL << 20;
-
 void checkStop(std::stop_token stop) {
   if (stop.stop_requested()) throw ObjectStoreError(ObjectStoreError::Kind::CANCELLED, "object upload cancelled");
 }
@@ -56,7 +54,7 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
     if (actual->size == expected.size && actual->crc64nvme == expected.crc64nvme) return;
     throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object already contains different bytes: " + std::string(key));
   }
-  if (expected.size <= preferredPartBytes) {
+  if (expected.size <= objectSinglePutBytes) {
     if (auto found = observe([&] { return store.probe(key, stop); })) {
       if (found->size != expected.size) {
         throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object already has a different size: " + std::string(key));
@@ -79,17 +77,23 @@ void UploadBudget::Release::operator()(std::byte* storage) const noexcept {
   delete[] storage;
   std::lock_guard lock(budget->mutex);
   budget->used -= bytes;
+  if (!priority) budget->bulkUsed -= bytes;
   budget->released.notify_all();
 }
 
-UploadBudget::Buffer UploadBudget::allocate(uint64_t bytes, std::stop_token stop) {
+UploadBudget::Buffer UploadBudget::allocate(uint64_t bytes, std::stop_token stop, bool priority) {
   {
     std::unique_lock lock(mutex);
-    released.wait(lock, stop, [&] { return used == 0 || (used <= limit && bytes <= limit - used); });
+    auto bulkLimit = limit - reserve;
+    released.wait(lock, stop, [&] {
+      return used == 0 || (used <= limit && bytes <= limit - used &&
+                           (priority || (bulkUsed <= bulkLimit && bytes <= bulkLimit - bulkUsed)));
+    });
     checkStop(stop);
     used += bytes;
+    if (!priority) bulkUsed += bytes;
   }
-  Buffer buffer(nullptr, Release{this, bytes});
+  Buffer buffer(nullptr, Release{this, bytes, priority});
   try { buffer.reset(new std::byte[bytes]); }
   catch (...) {
     buffer.get_deleter()(nullptr);
@@ -99,8 +103,8 @@ UploadBudget::Buffer UploadBudget::allocate(uint64_t bytes, std::stop_token stop
 }
 
 uint64_t objectUploadPartBytes(uint64_t size) {
-  return size <= preferredPartBytes ? size :
-      std::max(preferredPartBytes, (size + ObjectStore::maxParts - 1) / ObjectStore::maxParts);
+  return size <= objectSinglePutBytes ? size :
+      std::max(objectSinglePutBytes, (size + ObjectStore::maxParts - 1) / ObjectStore::maxParts);
 }
 
 void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, std::stop_token stop,
@@ -118,12 +122,14 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
   };
   UploadBudget own(64ULL << 20);
   auto& budget = check.budget ? *check.budget : own;
-  if (size <= preferredPartBytes) {
-    auto storage = budget.allocate(size, stop);
+  if (size <= objectSinglePutBytes) {
+    auto storage = budget.allocate(size, stop, check.priority);
     auto bytes = std::span(storage.get(), (size_t)size);
     readBytes(source, 0, bytes, stop, check, hash);
     verify();
-    auto result = store.put(key, bytes, ObjectStore::Condition::createOnly(), stop);
+    auto condition = ObjectStore::Condition::createOnly();
+    if (check.priority) condition.admission = ObjectStore::Condition::SMALL_UPLOAD;
+    auto result = store.put(key, bytes, condition, stop);
     if (result.outcome != ObjectStore::Outcome::APPLIED) {
       verifyTaken(store, key, result, {size, Crc64Nvme::digest(bytes)}, stop, bytes);
     }

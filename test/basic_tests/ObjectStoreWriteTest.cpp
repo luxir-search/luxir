@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <future>
 
 namespace luxir::test {
 namespace {
@@ -196,6 +197,16 @@ TEST_P(ObjectStoreWriteTest, DirectoryPublishesControlFilesOnlyWhenEnabled) {
   auto applied = ro->readPublished("STATE");
   ASSERT_TRUE(applied);
   EXPECT_EQ("three", applied->bytes);
+}
+
+TEST(ObjectUploadTest, SmallPutCanAllocateWhileBulkHoldsItsFullBudget) {
+  UploadBudget budget(64, 8);
+  auto multipart = budget.allocate(56, {});
+  std::stop_source stop;
+  auto small = std::async(std::launch::async, [&] { return budget.allocate(8, stop.get_token(), true); });
+  auto cancel = scope_guard([&] { stop.request_stop(); });
+  ASSERT_EQ(std::future_status::ready, small.wait_for(std::chrono::seconds(2)));
+  EXPECT_TRUE(small.get());
 }
 
 TEST(ObjectUploadTest, CompletedMultipartIsVerifiedWithoutResendingParts) {

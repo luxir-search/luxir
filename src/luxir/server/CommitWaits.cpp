@@ -165,7 +165,8 @@ void CommitWaits::remapped(std::string_view tenant, uint64_t revision, std::span
   } catch (...) { LOG_ERROR("Commit wait mapping notification failed"); }
 }
 
-void CommitWaits::updated(const CollectionId& name, const Collection& collection) noexcept {
+void CommitWaits::updated(const CollectionId& name, const Collection& collection,
+                          const CommitSnapshotRegistry*) noexcept {
   try {
     Pending ready;
     {

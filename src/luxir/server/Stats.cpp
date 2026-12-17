@@ -335,6 +335,11 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
 
 } // namespace
 
+static api::BucketSyncStatus bucketStatus(BucketSyncer::Status status, std::pmr::memory_resource& resource) {
+  return {status.local, status.remote, status.pending, status.secondsBehind,
+          api::build::arenaStr(resource, status.state), api::build::arenaStr(resource, status.error)};
+}
+
 void gatherStats(LuxirNode& node, const api::StatsRequest& request,
                  api::StatsResponse& response, std::pmr::memory_resource& resource) {
   auto start = std::chrono::steady_clock::now();
@@ -347,11 +352,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     // Atomics and allocator statistics only: cheap enough to poll.
     fillServiceStats(node, response.service.emplace(), resource);
     fillMemoryStats(node, response.memory.emplace());
-    if (auto syncer = node.getBucketSyncer()) {
-      auto status = syncer->status();
-      response.bucket_sync = api::BucketSyncStatus{status.local, status.remote, status.pending, status.secondsBehind,
-                              api::build::arenaStr(resource, status.state), api::build::arenaStr(resource, status.error)};
-    }
+    if (auto syncer = node.getBucketSyncer()) response.bucket_sync = bucketStatus(syncer->status(), resource);
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,
                         request.host ? &response.host.emplace() : nullptr,
@@ -378,6 +379,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
       auto& collectionStats = collections[i];
       collectionStats.name = api::build::arenaStr(resource, entry.id.name);
       collectionStats.tenant = api::build::arenaStr(resource, entry.id.tenant);
+      if (auto syncer = node.getBucketSyncer()) collectionStats.bucket_sync = bucketStatus(syncer->status(entry.id), resource);
       collectionStats.storage_ram_bytes = node.collections().storageBytes(*entry.collection);
       auto unavailable = [&](const ErrorInfo& info) {
         collectionStats.schema_gen = 0;

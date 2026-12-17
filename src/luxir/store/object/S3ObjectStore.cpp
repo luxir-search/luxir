@@ -287,6 +287,10 @@ struct S3ObjectStore::State {
 
     bool ranged() const { return waiter == nullptr; }
     bool writing() const { return control.op >= Operation::PUT; }
+    Condition::Admission admission() const {
+      if (control.condition) return control.condition->admission;
+      return writing() ? Condition::BULK : Condition::CONTROL;
+    }
     bool conditional() const { return control.condition.has_value(); }
     bool head() const { return control.op == Operation::HEAD || control.op == Operation::CHECKSUM; }
     std::string_view key() const { return ranged() ? range.key : control.key; }
@@ -467,10 +471,10 @@ struct S3ObjectStore::State {
   std::thread io;
   std::thread callbacks;
   std::thread::id callbackId;
-  Queue ready[2];                      // Separate reactor queues for reads and writes.
+  Queue ready[Condition::ADMISSION_COUNT]; // Control and small PUTs can proceed during bulk writes.
   std::atomic<bool> cancelPending = false;  // A stop callback asks the reactor to scan timers.
   Timers timers;                       // One wakeup per queued, delayed or active transfer.
-  uint32_t active[2] = {};
+  uint32_t active[Condition::ADMISSION_COUNT] = {};
   std::minstd_rand random = std::minstd_rand(std::random_device()());
   std::atomic<uint64_t> requests = 0;
   std::atomic<uint64_t> attempts = 0;
@@ -483,7 +487,7 @@ struct S3ObjectStore::State {
         baseUrl(bucketUrl(this->options)),
         signature("aws:amz:" + this->options.region + ":s3") {
     if (!multi) throw std::bad_alloc();
-    auto cap = (long)(this->options.activeTransfers + this->options.uploadTransfers);
+    auto cap = (long)(this->options.activeTransfers + this->options.uploadTransfers + 1);
     if (curl_multi_setopt(multi.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, cap) != CURLM_OK ||
         curl_multi_setopt(multi.get(), CURLMOPT_MAX_HOST_CONNECTIONS, cap) != CURLM_OK ||
         curl_multi_setopt(multi.get(), CURLMOPT_MAXCONNECTS, cap) != CURLM_OK ||
@@ -631,7 +635,7 @@ struct S3ObjectStore::State {
       throw failure(Kind::CONFIGURATION, request, "cannot start curl transfer");
     }
     countAttempt(request);
-    ++active[request.writing()];
+    ++active[request.admission()];
     request.attempt = std::move(attempt);
   }
 
@@ -639,14 +643,14 @@ struct S3ObjectStore::State {
     auto attempt = std::move(request.attempt);
     if (attempt) {
       curl_multi_remove_handle(multi.get(), attempt->easy.get());
-      --active[request.writing()];
+      --active[request.admission()];
     }
     return attempt;
   }
 
   void finish(Request& request, std::exception_ptr error, std::optional<Reply> reply = {}) noexcept {
     if (request.timer.is_linked()) timers.erase(timers.iterator_to(request));
-    auto& queue = ready[request.writing()];
+    auto& queue = ready[request.admission()];
     if (request.is_linked()) queue.erase(queue.iterator_to(request));
     // Deadline, shutdown and cancellation can interrupt an applying transfer.
     if (error && request.conditional() && (request.firstAmbiguous || request.attempt)) {
@@ -897,7 +901,7 @@ struct S3ObjectStore::State {
     while (!accepted.empty()) {
       auto& request = accepted.front();
       accepted.pop_front();
-      ready[request.writing()].push_back(request);
+      ready[request.admission()].push_back(request);
       if (request.control.stop.stop_requested()) cancelPending.store(true, std::memory_order_relaxed);
     }
     return true;
@@ -913,7 +917,7 @@ struct S3ObjectStore::State {
         timers.erase(timers.begin());
         request.wake = request.deadline;
         timers.insert(request);
-        ready[request.writing()].push_back(request);
+        ready[request.admission()].push_back(request);
       }
     }
   }
@@ -928,8 +932,12 @@ struct S3ObjectStore::State {
     }
   }
 
-  bool canStart(bool writing) const {
-    return !ready[writing].empty() && active[writing] < (writing ? options.uploadTransfers : options.activeTransfers);
+  bool canStart(Condition::Admission lane) const {
+    if (ready[lane].empty()) return false;
+    if (lane == Condition::CONTROL) return active[lane] < options.activeTransfers;
+    if (lane == Condition::SMALL_UPLOAD && !active[lane]) return true; // One slot is reserved.
+    auto shared = active[Condition::BULK] + active[Condition::SMALL_UPLOAD];
+    return shared < options.uploadTransfers + (active[Condition::SMALL_UPLOAD] != 0);
   }
 
   void eventLoop() {
@@ -937,9 +945,9 @@ struct S3ObjectStore::State {
       auto now = Clock::now();
       cancelRequests();
       expireOrPromote(now);
-      for (bool writing : {false, true}) while (canStart(writing)) {
-        auto& request = ready[writing].front();
-        ready[writing].pop_front();
+      for (auto lane : {Condition::CONTROL, Condition::SMALL_UPLOAD, Condition::BULK}) while (canStart(lane)) {
+        auto& request = ready[lane].front();
+        ready[lane].pop_front();
         try { begin(request, now); }
         catch (...) { finish(request, std::current_exception()); }
       }
@@ -952,7 +960,7 @@ struct S3ObjectStore::State {
         curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &value);
         transferDone(*(Request*)value, message->data.result);
       }
-      if (canStart(false) || canStart(true)) continue;
+      if (canStart(Condition::CONTROL) || canStart(Condition::SMALL_UPLOAD) || canStart(Condition::BULK)) continue;
       auto wait = Millis(1000);
       if (!timers.empty()) wait = std::clamp(std::chrono::ceil<Millis>(timers.begin()->wake - Clock::now()), Millis(0), wait);
       if (curl_multi_poll(multi.get(), nullptr, 0, (int)wait.count(), nullptr) != CURLM_OK) {
