@@ -289,7 +289,8 @@ struct S3ObjectStore::State {
     bool writing() const { return control.op >= Operation::PUT; }
     Condition::Admission admission() const {
       if (control.condition) return control.condition->admission;
-      return writing() ? Condition::BULK : Condition::CONTROL;
+      if (control.op == Operation::REMOVE) return Condition::CLEANUP;
+      return writing() ? Condition::BULK : control.lane;
     }
     bool conditional() const { return control.condition.has_value(); }
     bool head() const { return control.op == Operation::HEAD || control.op == Operation::CHECKSUM; }
@@ -487,7 +488,7 @@ struct S3ObjectStore::State {
         baseUrl(bucketUrl(this->options)),
         signature("aws:amz:" + this->options.region + ":s3") {
     if (!multi) throw std::bad_alloc();
-    auto cap = (long)(this->options.activeTransfers + this->options.uploadTransfers + 1);
+    auto cap = (long)(this->options.activeTransfers + this->options.uploadTransfers + 2);
     if (curl_multi_setopt(multi.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, cap) != CURLM_OK ||
         curl_multi_setopt(multi.get(), CURLMOPT_MAX_HOST_CONNECTIONS, cap) != CURLM_OK ||
         curl_multi_setopt(multi.get(), CURLMOPT_MAXCONNECTS, cap) != CURLM_OK ||
@@ -935,6 +936,7 @@ struct S3ObjectStore::State {
   bool canStart(Condition::Admission lane) const {
     if (ready[lane].empty()) return false;
     if (lane == Condition::CONTROL) return active[lane] < options.activeTransfers;
+    if (lane == Condition::CLEANUP) return active[lane] == 0;
     if (lane == Condition::SMALL_UPLOAD && !active[lane]) return true; // One slot is reserved.
     auto shared = active[Condition::BULK] + active[Condition::SMALL_UPLOAD];
     return shared < options.uploadTransfers + (active[Condition::SMALL_UPLOAD] != 0);
@@ -945,7 +947,7 @@ struct S3ObjectStore::State {
       auto now = Clock::now();
       cancelRequests();
       expireOrPromote(now);
-      for (auto lane : {Condition::CONTROL, Condition::SMALL_UPLOAD, Condition::BULK}) while (canStart(lane)) {
+      for (auto lane : {Condition::CONTROL, Condition::SMALL_UPLOAD, Condition::BULK, Condition::CLEANUP}) while (canStart(lane)) {
         auto& request = ready[lane].front();
         ready[lane].pop_front();
         try { begin(request, now); }
@@ -960,7 +962,8 @@ struct S3ObjectStore::State {
         curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &value);
         transferDone(*(Request*)value, message->data.result);
       }
-      if (canStart(Condition::CONTROL) || canStart(Condition::SMALL_UPLOAD) || canStart(Condition::BULK)) continue;
+      if (canStart(Condition::CONTROL) || canStart(Condition::SMALL_UPLOAD) || canStart(Condition::BULK) ||
+          canStart(Condition::CLEANUP)) continue;
       auto wait = Millis(1000);
       if (!timers.empty()) wait = std::clamp(std::chrono::ceil<Millis>(timers.begin()->wake - Clock::now()), Millis(0), wait);
       if (curl_multi_poll(multi.get(), nullptr, 0, (int)wait.count(), nullptr) != CURLM_OK) {
@@ -1138,11 +1141,11 @@ void S3ObjectStore::remove(std::string_view key, std::stop_token stop) {
 }
 
 ObjectStore::Page S3ObjectStore::listPage(std::string_view prefix, char delimiter, std::optional<std::string_view> token,
-                                        uint32_t maxKeys, std::stop_token stop) {
+                                        uint32_t maxKeys, std::stop_token stop, Condition::Admission lane) {
   auto query = "?encoding-type=url&list-type=2&max-keys=" + std::to_string(maxKeys) + "&prefix=" + s3::encode(prefix);
   if (delimiter) query += "&delimiter=" + s3::encode(std::string_view(&delimiter, 1));
   if (token) query += "&continuation-token=" + s3::encode(*token);
-  auto reply = control({.op = Operation::LIST, .key = "", .limit = 16 << 20, .query = query, .stop = stop});
+  auto reply = control({.op = Operation::LIST, .key = "", .limit = 16 << 20, .query = query, .stop = stop, .lane = lane});
   if (!reply) throw ObjectStoreError(Kind::MISSING, "S3 bucket " + state->options.bucket + " missing during listing");
   auto page = s3::parseList(reply->bytes);
   for (const auto& entry : page.objects) {
@@ -1159,8 +1162,8 @@ ObjectStore::Page S3ObjectStore::listPage(std::string_view prefix, char delimite
   return page;
 }
 
-ObjectStore::Page S3ObjectStore::list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop) {
-  return listPage(prefix, delimiter, token, 1000, stop);
+ObjectStore::Page S3ObjectStore::list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop, Condition::Admission lane) {
+  return listPage(prefix, delimiter, token, 1000, stop, lane);
 }
 
 } // namespace luxir

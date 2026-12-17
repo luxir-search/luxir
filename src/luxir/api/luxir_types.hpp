@@ -554,6 +554,11 @@ struct BucketSyncStatus {
   std::string_view state;
   std::string_view last_error;
 };
+struct BucketCleanupStatus {
+  uint64_t keys_removed = 0;
+  uint64_t bytes_removed = 0;
+  std::string_view last_error;
+};
 struct CollectionStats {
   std::optional<CollectionActivityStats> activity;
   uint64_t storage_ram_bytes = 0;
@@ -886,6 +891,7 @@ struct StatsResponse {
   double duration_seconds = 0;
   std::optional<ScrubStats> scrub;
   std::optional<BucketSyncStatus> bucket_sync;
+  std::optional<BucketCleanupStatus> bucket_cleanup;
 };
 struct CacheControlRequest {
   std::string_view collection;

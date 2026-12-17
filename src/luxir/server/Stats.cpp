@@ -360,7 +360,12 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     // Atomics and allocator statistics only: cheap enough to poll.
     fillServiceStats(node, response.service.emplace(), resource);
     fillMemoryStats(node, response.memory.emplace());
-    if (auto syncer = node.getBucketSyncer()) response.bucket_sync = bucketStatus(syncer->status(), resource);
+    if (auto syncer = node.getBucketSyncer()) {
+      response.bucket_sync = bucketStatus(syncer->status(), resource);
+      auto cleanup = syncer->cleanupStatus();
+      response.bucket_cleanup = api::BucketCleanupStatus{
+          cleanup.removed, cleanup.bytes, api::build::arenaStr(resource, cleanup.error)};
+    }
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,
                         request.host ? &response.host.emplace() : nullptr,

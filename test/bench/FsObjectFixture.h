@@ -194,7 +194,7 @@ public:
     });
   }
 
-  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) override {
+  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}, Condition::Admission lane = Condition::CONTROL) override {
     if (stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "object request cancelled");
     return sync(LIST, prefix, [&](Event&) {
       constexpr auto root = StorageRoot::AUTHORITATIVE;

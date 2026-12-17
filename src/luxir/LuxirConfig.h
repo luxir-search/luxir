@@ -269,6 +269,7 @@ struct ReplicationConfig {
 struct BucketSyncConfig {
   std::map<std::string, std::string> options; // S3 target options, separate from local storage.
   int64_t interval_ms = 10'000;
+  int64_t retention_ms = 300'000;
   bool enabled() const { return !options.empty(); }
 };
 

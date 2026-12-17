@@ -479,6 +479,10 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.host) hostStats(r, *stats.host);
   if (stats.scrub) scrub(r, *stats.scrub);
   if (stats.bucket_sync) bucketSync(r, *stats.bucket_sync, "luxir_bucket_sync");
+  if (const auto& cleanup = stats.bucket_cleanup) {
+    r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);
+    r.counter("luxir_bucket_cleanup_bytes_removed_total", "Bucket bytes removed by cleanup.", (double)cleanup->bytes_removed);
+  }
   r.counter("luxir_multiterm_expansion_refills_total", "Process-wide multi-term expansion refills.", (double)stats.multiterm_expansion_refills);
   r.gauge("luxir_stats_duration_seconds", "Time gathering this response, excluding serialization and transmission.", stats.duration_seconds);
   return out.str();

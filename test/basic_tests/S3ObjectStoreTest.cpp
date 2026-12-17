@@ -669,6 +669,35 @@ TEST_F(S3IntegrationTest, SmallUploadAndCatalogHaveSlotsDuringABulkUpload) {
   EXPECT_EQ(std::future_status::timeout, small.wait_for(0s));
 }
 
+TEST_F(S3IntegrationTest, CleanupDoesNotOccupyThePublicationOrUploadSlot) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  for (bool listing : {true, false}) {
+    S3FaultProxy proxy(options.endpoint);
+    auto configured = via(proxy);
+    configured.activeTransfers = 1;
+    configured.uploadTransfers = 1;
+    S3ObjectStore store(configured);
+    std::stop_source stop;
+    proxy.next(S3FaultProxy::DELAY, 1, 5s);
+    auto cleanup = std::async(std::launch::async, [&] {
+      try {
+        if (listing) store.list(prefix, '/', {}, stop.get_token(), ObjectStore::Condition::CLEANUP);
+        else store.remove(prefix + "old", stop.get_token());
+      } catch (const ObjectStoreError& error) {
+        EXPECT_EQ(Kind::CANCELLED, error.kind());
+      }
+    });
+    auto cancel = scope_guard([&] { stop.request_stop(); });
+    ASSERT_TRUE(waitForCache([&] { return proxy.requests() == 1; }));
+    auto data = std::as_bytes(std::span(payload));
+    auto condition = ObjectStore::Condition::createOnly();
+    EXPECT_EQ(ObjectStore::Outcome::APPLIED, store.put(prefix + newUuid(), data, condition).outcome);
+    condition.admission = ObjectStore::Condition::CONTROL;
+    EXPECT_EQ(ObjectStore::Outcome::APPLIED, store.put(prefix + newUuid(), data, condition).outcome);
+    EXPECT_EQ(std::future_status::timeout, cleanup.wait_for(0ms));
+  }
+}
+
 TEST_F(S3IntegrationTest, CancellingMultipartUploadSendsAbort) {
   if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);

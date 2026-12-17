@@ -60,6 +60,7 @@ private:
     std::optional<Condition> condition = {};
     std::optional<Checksum> checksum = {};
     std::stop_token stop = {};
+    Condition::Admission lane = Condition::CONTROL; // Of a read. Writes have their own.
   };
   struct State;
   struct Reply {
@@ -75,7 +76,7 @@ private:
 
   friend class test::S3TestAccess;
   std::optional<Reply> control(Control control);
-  Page listPage(std::string_view prefix, char delimiter, std::optional<std::string_view> token, uint32_t maxKeys, std::stop_token stop = {});
+  Page listPage(std::string_view prefix, char delimiter, std::optional<std::string_view> token, uint32_t maxKeys, std::stop_token stop = {}, Condition::Admission lane = Condition::CONTROL);
 
 public:
   explicit S3ObjectStore(S3Options options,
@@ -90,7 +91,7 @@ public:
 
   std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) override;
   std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) override;
-  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) override;
+  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}, Condition::Admission lane = Condition::CONTROL) override;
   bool supportsWrites() const noexcept override { return true; }
   Mutation put(std::string_view key, std::span<const std::byte> bytes, Condition condition, std::stop_token stop = {}) override;
   Upload beginUpload(std::string_view key, std::stop_token stop = {}) override;

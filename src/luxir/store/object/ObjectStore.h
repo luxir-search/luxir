@@ -53,7 +53,7 @@ public:
     // No version means create only. A replacement requires a nonempty validator.
     std::optional<std::string_view> version;
     // Control files and small files have admission separate from bulk data.
-    enum Admission { CONTROL, BULK, SMALL_UPLOAD, ADMISSION_COUNT };
+    enum Admission { CONTROL, BULK, SMALL_UPLOAD, CLEANUP, ADMISSION_COUNT };
     Admission admission = BULK;
     static Condition createOnly() { return {}; }
     static Condition match(std::string_view version) {
@@ -114,7 +114,7 @@ public:
   // Whole and probe return nullopt only for confirmed absence. Enforce maxBytes before allocating the body.
   virtual std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) = 0;
   virtual std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) = 0;
-  virtual Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) = 0;
+  virtual Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}, Condition::Admission lane = Condition::CONTROL) = 0;
 
   virtual void shutdown() noexcept {}
   virtual bool supportsWrites() const noexcept { return false; }

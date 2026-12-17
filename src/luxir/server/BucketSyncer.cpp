@@ -283,6 +283,9 @@ struct BucketSyncer::Tenant {
   std::map<std::string, std::shared_ptr<Replica>, std::less<>> replicas;
   TenantCatalog::Names desired;
   TenantCatalog::Names served;
+  std::set<std::string, std::less<>> draining; // Removed replicas still using their incarnation.
+  std::optional<uint64_t> scannedRevision; // Local catalog at the latest scan request.
+  TenantCatalog::Names scannedNames; // The bucket's names then.
   std::set<std::string> ready; // Confirmed tips, including ones not bound to a name yet.
   Job job;
   std::optional<Journal> journal; // Set while this process knows the bucket's exact CATALOG.
@@ -311,7 +314,8 @@ struct BucketSyncer::Replica {
   bool claimed = false;
   std::optional<Clock::time_point> nextPublish;
   int64_t publishedMs = 0; // The journal timestamp reflected in nextPublish.
-  std::string baseTip;
+  std::shared_ptr<const CommitSnapshot> confirmedTip;
+  std::shared_ptr<const CommitSnapshot> scannedTip; // The tip of the latest scan request.
   std::map<std::string, FileDescriptor, std::less<>> proven;
   std::shared_ptr<const CommitSnapshot> uncertainManifest;
 
@@ -385,13 +389,13 @@ struct BucketSyncer::Replica {
           (generation == latest.id.index_gen && Manifest::name(generation, epoch) != latest.manifestName())) {
         throw Fenced("local snapshot does not contain the confirmed bucket tip, found generation " + std::to_string(generation));
       }
-      if (baseTip != base.tip) {
+      if (!confirmedTip || confirmedTip->manifestName() != Manifest::name(generation, epoch)) {
         auto manifest = Manifest::read(state.remote, generation, epoch);
         if (!manifest) throw Fenced("confirmed bucket manifest is missing or invalid");
         auto snapshot = CommitSnapshot::fromBytes(std::move(manifest));
         if (snapshot->id.incarnation != incarnation) throw Fenced("confirmed bucket manifest has a different incarnation");
         for (const auto& file : snapshot->files) remember(file);
-        baseTip = base.tip;
+        confirmedTip = std::move(snapshot);
       }
     }
     if (claimed || (claiming && base.owner == *claiming)) {
@@ -513,6 +517,53 @@ struct BucketSyncer::Replica {
     uncertainManifest.reset();
   }
 
+  // Once for each confirmed tip, also one that a replay confirmed.
+  void scanFiles() {
+    if (scannedTip == confirmedTip) return;
+    scannedTip = confirmedTip;
+    std::lock_guard lock(syncer.mutex);
+    auto it = tenant.replicas.find(incarnation);
+    if (it != tenant.replicas.end() && it->second.get() == this) syncer.cleanup.scan(path + '/', confirmedTip);
+  }
+
+  // A file that the writer has deleted is never used again, but a copy of the writer made
+  // before that could publish it. The swap fences such a copy. It is separate from the next
+  // publication, so that one which keeps failing does not keep cleanup from making room.
+  void authorizeCleanup(GuardedFile& state, IncarnationState::Value& base, const CommitSnapshot& latest,
+                        CommitSnapshotRegistry& registry) {
+    auto key = path + '/';
+    auto batch = syncer.cleanup.take(key);
+    if (!batch) return;
+    bool revisit = true; // The writer still has some of them, or checking failed.
+    auto finish = scope_guard([&] { syncer.cleanup.finish(key, std::move(*batch), revisit); });
+    try {
+      registry.expire();
+      std::set<std::string, std::less<>> referenced;
+      for (auto snapshot : {confirmedTip.get(), &latest}) if (snapshot) {
+        referenced.insert(snapshot->manifestName());
+        for (const auto& file : snapshot->files) referenced.insert(file.name);
+      }
+      std::erase_if(*batch, [&](const auto& item) { return referenced.contains(item.name); });
+      revisit = std::erase_if(*batch, [&](const auto& item) { return bool(registry.dir.openSource(item.name)); }) > 0;
+    } catch (const std::exception& e) {
+      syncer.cleanup.error(key, e.what());
+      batch->clear();
+      return;
+    }
+    if (batch->empty()) return;
+    try {
+      if (base.rev == UINT64_MAX) throw Fenced("bucket STATE revision exhausted");
+      ++base.rev;
+      Signal::emit("bucketCleanupAuthorizing", &syncer, &key);
+      state.swap(IncarnationState::encode(base));
+    } catch (...) {
+      batch->clear();
+      revisit = true;
+      throw;
+    }
+    for (const auto& item : *batch) proven.erase(item.name);
+  }
+
   Clock::time_point step(Target& target, const std::shared_ptr<Collection>& selected,
                          std::stop_token shutdown, bool& bulkSlot) {
     if (!selected) throw SnapshotExpiredError();
@@ -549,6 +600,9 @@ struct BucketSyncer::Replica {
     auto generation = tipOf(base.tip).first;
     publishReady(generation);
     if (uncertainManifest) publishManifest(*remote, uncertainManifest);
+
+    scanFiles();
+    authorizeCleanup(state, base, *latest, registry);
     if (generation == latest->id.index_gen) {
       setInSync();
       return Clock::time_point::max();
@@ -606,7 +660,8 @@ struct BucketSyncer::Replica {
     state.swap(IncarnationState::encode(base), true);
     publishedMs = state.journal.publishedMs;
     nextPublish = Clock::now() + syncer.interval;
-    baseTip = base.tip;
+    confirmedTip = latest;
+    scanFiles();
     proven.clear();
     for (const auto& file : latest->files) remember(file);
     publishReady(latest->id.index_gen);
@@ -647,22 +702,34 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
   };
   std::map<std::string, Local, std::less<>> handles;
   std::set<std::string_view, std::less<>> desiredIds;
+  auto cleanupPath = path + "/i/";
+  auto batch = syncer.cleanup.take(cleanupPath);
+  bool revisit = false;
+  auto retryCleanup = scope_guard([&] {
+    if (batch) syncer.cleanup.finish(cleanupPath, {}, true);
+  });
+  std::set<std::string, std::less<>> ancestors; // Protect all recovery predecessors until the successor is bound.
+  std::set<std::string_view, std::less<>> localIds;
   std::map<std::string_view, std::string_view> predecessors; // Recovery ID -> last ancestor bound in the bucket.
   {
     auto& catalog = syncer.collections.catalog(name);
     auto guard = catalog.transition();
     selected = catalog.read();
     names = TenantCatalog::activeNames(selected);
+    for (const auto& entry : selected.entries) localIds.insert(entry.id);
     for (const auto& [key, id] : names) desiredIds.insert(id);
     for (auto id : desiredIds) {
       if (boundIds.contains(id)) continue;
       auto record = catalog.directory(id)->readPublished(predecessorsFile);
       if (!record) continue;
+      bool nearest = true;
       for (auto ancestor : std::views::split(record->bytes, '\n')) {
-        auto found = boundIds.find(std::string_view(ancestor));
-        if (found == boundIds.end()) continue;
-        if (!desiredIds.contains(*found)) predecessors.emplace(id, *found);
-        break;
+        auto value = std::string_view(ancestor);
+        auto found = boundIds.find(value);
+        if (found != boundIds.end() && std::exchange(nearest, false) && !desiredIds.contains(*found)) {
+          predecessors.emplace(id, *found);
+        }
+        if (batch) ancestors.emplace(value);
       }
     }
     for (const auto& entry : syncer.collections.entries(name)) {
@@ -694,8 +761,22 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
     std::erase_if(replicas, [&](const auto& item) {
       if (desiredIds.contains(item.first)) return false;
       item.second->cancelled.request_stop();
+      if (item.second->job.busy) draining.insert(item.first);
+      syncer.cleanup.forget(item.second->path + '/');
       return true;
     });
+    if (batch) {
+      std::erase_if(*batch, [&](const auto& item) {
+        auto id = std::string_view(item.name);
+        if (boundIds.contains(id) || ancestors.contains(id) || draining.contains(id) ||
+            TenantCatalog::incarnationNumber(id) > selected.high) return true;
+        if (localIds.contains(id)) {
+          revisit = true;
+          return true;
+        }
+        return replicas.contains(id);
+      });
+    }
     for (const auto& [id, handle] : handles) {
       auto& replica = replicas[id];
       if (!replica) replica = std::make_shared<Replica>(syncer, *this, id);
@@ -707,7 +788,7 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
   bool claim = !claimed && (claiming.empty() || previous.op != claiming);
   uint64_t high = std::max(previous.high, selected.high);
   bool changedMap = current != next;
-  if (claim || changedMap || high != previous.high) {
+  if (claim || changedMap || high != previous.high || (batch && !batch->empty())) {
     if (previous.rev == UINT64_MAX) throw Fenced("bucket CATALOG revision exhausted");
     TenantCatalog::State candidate;
     candidate.rev = previous.rev + 1;
@@ -716,9 +797,19 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
     for (const auto& [key, id] : next) if (!id.empty()) candidate.entries.push_back({id, key, "active", ""});
     std::ranges::sort(candidate.entries, {}, &TenantCatalog::Entry::id);
     if (claim) claiming = candidate.op;
+    if (batch && !batch->empty()) Signal::emit("bucketCleanupAuthorizing", &syncer, &cleanupPath);
     file.swap(TenantCatalog::encode(candidate));
     // An applying response can arrive after another process has claimed.
     if (claim) file.verify();
+  }
+  if (batch) {
+    syncer.cleanup.finish(cleanupPath, std::move(*batch), revisit);
+    batch.reset();
+  }
+  if (scannedRevision != selected.rev || scannedNames != next) {
+    syncer.cleanup.scan(cleanupPath);
+    scannedRevision = selected.rev;
+    scannedNames = next;
   }
   journal = std::move(file.journal);
   bool first = !claimed;
@@ -740,8 +831,14 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
   if (changedMap && !served.empty()) Signal::emit("bucketActivated", &syncer);
 }
 
-BucketSyncer::BucketSyncer(Collections& collections, const BucketSyncConfig& config, std::shared_ptr<ObjectStore> client)
-    : collections(collections), interval(config.interval_ms), client(std::move(client)) {
+BucketSyncer::BucketSyncer(Collections& collections, const BucketSyncConfig& config, BucketCleanup::Now now,
+                           std::shared_ptr<ObjectStore> client)
+    : collections(collections), interval(config.interval_ms), client(std::move(client)),
+      cleanup(std::chrono::milliseconds(config.retention_ms), std::move(now)) {
+  auto maxRetention = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::duration::max() / 2);
+  if (config.retention_ms <= 0 || config.retention_ms > maxRetention.count()) {
+    throw std::invalid_argument("bucket sync retention must be positive and fit the steady clock");
+  }
   StorageOptions settings(ComponentOptions{{"s3", config.options}});
   auto params = settings.reader("s3", "bucket-sync");
   prefix = params.getString("prefix");
@@ -841,6 +938,28 @@ BucketSyncer::Status BucketSyncer::status() {
   return result;
 }
 
+void BucketSyncer::cleanupReady(std::string_view path) {
+  path.remove_prefix(2); // t/
+  auto slash = path.find('/');
+  auto name = path.substr(0, slash);
+  auto incarnation = path.substr(slash + 3); // /i/
+  if (incarnation.empty()) {
+    changed(name);
+    return;
+  }
+  incarnation.remove_suffix(1);
+  std::lock_guard lock(mutex);
+  auto tenant = tenants.find(name);
+  if (tenant == tenants.end()) return;
+  auto replica = tenant->second->replicas.find(incarnation);
+  if (replica == tenant->second->replicas.end()) return;
+  auto& entry = *replica->second;
+  if (entry.job.busy) entry.dirty = true;
+  else entry.job.due = Clock::now();
+  ++changes;
+  wake.notify_all();
+}
+
 void BucketSyncer::run(std::stop_token stop) {
   try {
     for (const auto& name : TenantCatalog::tenants(collections.storage())) changed(name);
@@ -869,6 +988,8 @@ void BucketSyncer::run(std::stop_token stop) {
       targetStatus.state = "in sync";
       targetStatus.error.clear();
     }
+    cleanup.start(*target->store, prefix, [this](std::string_view path) { cleanupReady(path); });
+    auto stopCleanup = scope_guard([&] { cleanup.stop(); });
     std::vector<std::jthread> workers;
     for (unsigned i = 0; i < 4; ++i) {
       workers.emplace_back([&, stop](std::stop_token closing) {
@@ -933,7 +1054,8 @@ void BucketSyncer::work(Target& target, std::stop_token stop) {
         bulk = replica->bulk;
         copyingBulk += bulk;
         replica->dirty = false;
-        replica->progress.state = "syncing";
+        auto& progress = replica->progress; // A step that only authorizes cleanup stays in sync.
+        if (progress.local > progress.remote) progress.state = "syncing";
       } else tenant->dirty = false;
     }
 
@@ -965,6 +1087,7 @@ void BucketSyncer::work(Target& target, std::stop_token stop) {
       if (replica) {
         --copying;
         copyingBulk -= bulk;
+        if (tenant->draining.erase(replica->incarnation)) cleanup.scan("t/" + tenant->name + "/i/");
       }
       if (retry) {
         next = Clock::now() + job.backoff;

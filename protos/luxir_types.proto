@@ -1804,6 +1804,13 @@ message BucketSyncStatus {
   string last_error = 6;
 }
 
+// Removal of superseded files and deleted collections from the bucket, since start.
+message BucketCleanupStatus {
+  uint64 keys_removed = 1;
+  uint64 bytes_removed = 2;
+  string last_error = 3; // kept after a later success
+}
+
 message StatsResponse {
   reserved 3, 6, 7;
   reserved "indexing_ram", "storage_ram", "big_buffer_ram";
@@ -1824,6 +1831,7 @@ message StatsResponse {
   // Node-wide checksum scrub counters; set when store.scrub-interval-s is.
   ScrubStats scrub = 14;
   BucketSyncStatus bucket_sync = 16;
+  BucketCleanupStatus bucket_cleanup = 17;
 }
 
 // Cumulative duration histogram. counts[i] is the number of observations at or

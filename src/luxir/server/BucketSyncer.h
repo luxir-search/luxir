@@ -8,6 +8,7 @@
 #include <mutex>
 #include <thread>
 
+#include "BucketCleanup.h"
 #include "luxir/store/CollectionId.h"
 #include "luxir/store/object/S3ObjectStore.h"
 
@@ -49,18 +50,22 @@ private:
   unsigned copying = 0;
   unsigned copyingBulk = 0; // Leave a replica coordinator for small snapshots.
   Status targetStatus;
+  BucketCleanup cleanup;
   std::jthread thread;
 
   void run(std::stop_token stop);
   void work(Target& target, std::stop_token stop);
+  void cleanupReady(std::string_view path);
   Status collectionStatus(const CollectionId& id, std::string_view incarnation, uint64_t generation);
 public:
-  BucketSyncer(Collections& collections, const BucketSyncConfig& config, std::shared_ptr<ObjectStore> client = {});
+  BucketSyncer(Collections& collections, const BucketSyncConfig& config, BucketCleanup::Now now,
+               std::shared_ptr<ObjectStore> client = {});
   ~BucketSyncer();
   void start();
   void stop() noexcept;
   void changed(std::string_view tenant) noexcept; // Names or collections of a tenant changed.
   void updated(const CollectionId& id, const CommitSnapshotRegistry* registry) noexcept;
+  BucketCleanup::Status cleanupStatus() { return cleanup.status(); }
   Status status();
   Status status(const CollectionId& id);
 };

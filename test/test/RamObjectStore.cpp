@@ -145,6 +145,7 @@ void RamObjectStore::shutdown() noexcept {
 
 std::optional<ObjectStore::Whole> RamObjectStore::getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop) {
   checkStop(stop);
+  if (Signal::emit("ramObjectBeforeWhole", this, &key)) throw ObjectStoreError(Kind::RETRY_EXHAUSTED, "RAM whole fault");
   std::unique_lock lock(state->mutex);
   state->request(lock, *closing, WHOLE, key);
   auto it = state->keys.find(key);
@@ -162,8 +163,10 @@ std::optional<ObjectStore::Probe> RamObjectStore::probe(std::string_view key, st
   return Probe{it->second.bytes.size(), it->second.version};
 }
 
-ObjectStore::Page RamObjectStore::list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop) {
+ObjectStore::Page RamObjectStore::list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop, Condition::Admission lane) {
   checkStop(stop);
+  ListAttempt attempt{prefix, token, lane == Condition::CLEANUP};
+  if (Signal::emit("ramObjectBeforeList", this, &attempt)) throw ObjectStoreError(Kind::RETRY_EXHAUSTED, "RAM listing fault");
   std::unique_lock lock(state->mutex);
   state->request(lock, *closing, LIST, prefix);
   Page page;
@@ -282,6 +285,7 @@ std::optional<ObjectStore::Checksum> RamObjectStore::checksum(std::string_view k
 
 void RamObjectStore::remove(std::string_view key, std::stop_token stop) {
   checkStop(stop);
+  if (Signal::emit("ramObjectBeforeRemove", this, &key)) throw ObjectStoreError(Kind::RETRY_EXHAUSTED, "RAM delete fault");
   std::unique_lock lock(state->mutex);
   state->request(lock, *closing, REMOVE, key);
   state->keys.erase(key);

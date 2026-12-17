@@ -39,6 +39,11 @@ public:
     std::span<const std::byte> bytes;
     Condition condition;
   };
+  struct ListAttempt {
+    std::string_view prefix;
+    std::optional<std::string_view> token;
+    bool cleanup;
+  };
   void import(DirectoryFactory& source, std::string_view prefix = {});
   void erase(std::string_view key);
   std::vector<Request> takeRequests();
@@ -46,7 +51,7 @@ public:
 
   std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) override;
   std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) override;
-  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) override;
+  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}, Condition::Admission lane = Condition::CONTROL) override;
   bool supportsWrites() const noexcept override { return true; }
   Mutation put(std::string_view key, std::span<const std::byte> bytes, Condition condition, std::stop_token stop = {}) override;
   Upload beginUpload(std::string_view key, std::stop_token stop = {}) override;

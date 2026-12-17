@@ -188,7 +188,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
     if (!storage.exclusive() || storage.diskPath().empty()) {
       throw std::invalid_argument("bucket sync requires an exclusive on-disk writer");
     }
-    bucketSyncer = std::make_unique<BucketSyncer>(*collections_, this->config.bucket_sync, std::move(bucketTransport));
+    bucketSyncer = std::make_unique<BucketSyncer>(*collections_, this->config.bucket_sync, this->clock, std::move(bucketTransport));
     nodeEvents->setBucket(*bucketSyncer);
   }
 

@@ -131,6 +131,8 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--replication.downloads", replication.downloads, "Concurrent collection downloads per follower")->check(CLI::Range(1, 64));
   app.add_option("--bucket-sync.interval-ms", bucket_sync.interval_ms, "Minimum interval between bucket snapshots")
       ->check(CLI::NonNegativeNumber)->default_val(bucket_sync.interval_ms);
+  app.add_option("--bucket-sync.retention-ms", bucket_sync.retention_ms, "Keep retired bucket data for this many milliseconds")
+      ->check(CLI::PositiveNumber)->default_val(bucket_sync.retention_ms);
   app.add_option_function<std::vector<std::string>>("--bucket-sync.option",
       [&options = bucket_sync.options](const std::vector<std::string>& pairs) {
         for (const auto& pair : pairs) {

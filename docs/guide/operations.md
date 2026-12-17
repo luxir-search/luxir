@@ -144,9 +144,14 @@ Local commits return without waiting for the bucket. The default minimum interva
 between published snapshots is 10 seconds (`--bucket-sync.interval-ms`). Node
 and collection stats include `bucket_sync`. Keep the journals beside the
 writer's local CATALOG and STATE for restart. Renames, swaps, and removals
-publish through CATALOG. Bucket sync keeps files from removed collections and
-superseded snapshots. Writers configured for sync refuse attach, detach, and
-staged restore.
+publish through CATALOG. Once the authorizing STATE or CATALOG swap confirms,
+bucket sync waits `--bucket-sync.retention-ms` (300000 by default) before
+deleting retired index files and collection trees. Set it at least as high as
+the largest `store.retention-ms` of any reader. A pull through a bucket reader
+must finish within this window, or pause bucket syncing on the writer until
+the pull finishes. The sync credentials need list and delete permissions.
+The node's `bucket_cleanup` stats show removed keys, bytes, and the last error.
+Cleanup retries independently and leaves unknown keys alone.
 
 If the local writer recovers an older snapshot into a new incarnation, the
 bucket keeps serving the last published incarnation under the collection's

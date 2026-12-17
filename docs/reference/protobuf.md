@@ -79,6 +79,7 @@ defaults and constraints are described in the comments and guides.
 - [`AuxStats`](#message-luxir.auxstats)
 - [`BooleanQuery`](#message-luxir.booleanquery)
 - [`BoostQuery`](#message-luxir.boostquery)
+- [`BucketCleanupStatus`](#message-luxir.bucketcleanupstatus)
 - [`BucketSyncStatus`](#message-luxir.bucketsyncstatus)
 - [`CacheControlRequest`](#message-luxir.cachecontrolrequest)
 - [`CacheControlResponse`](#message-luxir.cachecontrolresponse)
@@ -467,6 +468,20 @@ A list of vectors, used as a per-doc cell for multi-valued vector fields.
 |---|---|---|---|---|
 | <a id="field-luxir.boostquery.query"></a>[`query`](#field-luxir.boostquery.query) | 1 | [`Query`](#message-luxir.query) | singular |  |
 | <a id="field-luxir.boostquery.boost"></a>[`boost`](#field-luxir.boostquery.boost) | 2 | `float` | optional | Score multiplier. Unset = 1.0; 0 preserves matches with zero scores. Must be finite and &gt;= 0. |
+
+<a id="message-luxir.bucketcleanupstatus"></a>
+
+### luxir.BucketCleanupStatus
+
+Removal of superseded files and deleted collections from the bucket, since start.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.bucketcleanupstatus.keys_removed"></a>[`keys_removed`](#field-luxir.bucketcleanupstatus.keys_removed) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.bucketcleanupstatus.bytes_removed"></a>[`bytes_removed`](#field-luxir.bucketcleanupstatus.bytes_removed) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.bucketcleanupstatus.last_error"></a>[`last_error`](#field-luxir.bucketcleanupstatus.last_error) | 3 | `string` | singular | kept after a later success |
 
 <a id="message-luxir.bucketsyncstatus"></a>
 
@@ -2712,6 +2727,7 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.duration_seconds"></a>[`duration_seconds`](#field-luxir.statsresponse.duration_seconds) | 13 | `double` | singular | Time spent gathering this response, excluding serialization. |
 | <a id="field-luxir.statsresponse.scrub"></a>[`scrub`](#field-luxir.statsresponse.scrub) | 14 | [`ScrubStats`](#message-luxir.scrubstats) | singular | Node-wide checksum scrub counters; set when store.scrub-interval-s is. |
 | <a id="field-luxir.statsresponse.bucket_sync"></a>[`bucket_sync`](#field-luxir.statsresponse.bucket_sync) | 16 | [`BucketSyncStatus`](#message-luxir.bucketsyncstatus) | singular |  |
+| <a id="field-luxir.statsresponse.bucket_cleanup"></a>[`bucket_cleanup`](#field-luxir.statsresponse.bucket_cleanup) | 17 | [`BucketCleanupStatus`](#message-luxir.bucketcleanupstatus) | singular |  |
 
 <a id="message-luxir.statstotals"></a>
 
