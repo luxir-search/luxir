@@ -84,6 +84,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   # bytes would occur. Index-data hot paths that keep one opt out with
   # LUXIR_NO_STACK_PROTECTOR.
   add_compile_options(-fstack-protector)
+  # Hand the assembly to the assembler through a pipe instead of a temporary
+  # file. A test TU with full debug info emits about 40 MB of assembly text, so
+  # a clean build otherwise writes and rereads some 20 GB under /tmp.
+  add_compile_options(-pipe)
 endif()
 
 # A program the build itself runs (code generator, dependency check) must run
