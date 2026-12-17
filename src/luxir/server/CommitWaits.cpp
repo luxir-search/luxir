@@ -1,13 +1,22 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CommitWaits.h"
+#include "BucketSyncer.h"
 #include "luxir/util/Signal.h"
 
 namespace luxir {
-CommitWaits::Clock::time_point CommitWaits::deadlineAfter(uint64_t timeoutMs) const {
-  auto time = now();
+namespace {
+using Clock = CommitWaits::Clock;
+
+Clock::time_point deadline(Clock::time_point time, uint64_t timeoutMs) {
   auto maximum = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - time).count();
   return time + std::chrono::milliseconds((int64_t)std::min(timeoutMs, (uint64_t)maximum));
+}
+
+} // namespace
+
+CommitWaits::Clock::time_point CommitWaits::deadlineAfter(uint64_t timeoutMs) const {
+  return deadline(now(), timeoutMs);
 }
 
 bool CommitWaits::evaluate(Wait& wait, bool cancelled, bool removed) {
@@ -35,6 +44,31 @@ bool CommitWaits::evaluate(Wait& wait, bool cancelled, bool removed) {
     if (expired) return fail(ErrorKind::UNAVAILABLE, "stale_replica", "min_commit was not available before min_commit_timeout_ms");
     return false;
   }
+  if (auto* waiting = std::get_if<Bucket>(&wait.kind)) {
+    auto& result = waiting->result;
+    result = bucket->publication(wait.name.tenant, wait.commit);
+    using Outcome = api::BucketResult::Outcome;
+    if (closed || cancelled) {
+      result.outcome = Outcome::CANCELLED;
+      result.reason = closed || result.reason == "shutting down" ? "shutting down" : "";
+      return true;
+    }
+    bool present = current && current->commit && !mismatch;
+    if (!present) {
+      auto member = collections.lower_bound({wait.name.tenant, {}});
+      for (; member != collections.end() && member->first.tenant == wait.name.tenant; ++member) {
+        if (member->second.commit && member->second.commit->incarnation == wait.commit.incarnation) {
+          present = true;
+          break;
+        }
+      }
+    }
+    if (!present) {
+      result.outcome = Outcome::CANCELLED;
+      result.reason = "removed";
+    } else if (!result.outcome && expired) result.outcome = Outcome::TIMED_OUT;
+    return result.outcome.has_value();
+  }
   auto& replicas = std::get<Replicas>(wait.kind);
   replicas.result = source.progress(replicas.barrier, wait.name, wait.commit);
   using Outcome = api::ReplicaResult::Outcome;
@@ -48,10 +82,13 @@ bool CommitWaits::evaluate(Wait& wait, bool cancelled, bool removed) {
 void CommitWaits::finish(Pending& ready) {
   for (auto& wait : ready) try {
     if (auto* local = std::get_if<Local>(&wait->kind)) local->complete(std::move(local->result));
-    else {
-      auto& replicas = std::get<Replicas>(wait->kind);
-      Signal::emit("replicaWaitCompleted", &replicas.result);
-      replicas.complete(replicas.result);
+    else if (auto* replicas = std::get_if<Replicas>(&wait->kind)) {
+      Signal::emit("replicaWaitCompleted", &replicas->result);
+      replicas->complete(replicas->result);
+    } else {
+      auto& bucket = std::get<Bucket>(wait->kind);
+      Signal::emit("bucketWaitCompleted", &bucket.result);
+      bucket.complete(bucket.result);
     }
   } catch (const std::exception& e) { LOG_WARN("Commit wait completion failed: {}", e.what()); }
     catch (...) { LOG_WARN("Commit wait completion failed"); }
@@ -72,13 +109,15 @@ void CommitWaits::armLocked() {
 
 void CommitWaits::retireLocked(const Wait& wait) {
   deadlines.erase({wait.deadline, wait.id});
+  if (std::holds_alternative<Bucket>(wait.kind)) bucket->unwant(wait.name.tenant, wait.commit);
   if (auto replicas = std::get_if<Replicas>(&wait.kind); replicas && replicas->barrier.all) allWaits--;
 }
 
-void CommitWaits::checkLocked(const CollectionId& name, Pending& ready, bool removed) {
+void CommitWaits::checkLocked(const CollectionId& name, Pending& ready, bool removed, bool bucketOnly) {
   auto it = waits.find(name);
   if (it == waits.end()) return;
   std::erase_if(it->second, [&](const auto& wait) {
+    if (bucketOnly && !std::holds_alternative<Bucket>(wait->kind)) return false;
     if (!evaluate(*wait, false, removed)) return false;
     retireLocked(*wait);
     ready.push_back(wait);
@@ -93,6 +132,7 @@ void CommitWaits::admit(std::shared_ptr<Wait> wait, std::stop_token stop) {
     std::lock_guard lock(mutex);
     if (evaluate(*wait, stop.stop_requested())) ready.push_back(wait);
     else {
+      if (std::holds_alternative<Bucket>(wait->kind)) bucket->want(wait->name.tenant, wait->commit);
       wait->id = ++nextWait;
       waits[wait->name].push_back(wait);
       if (auto replicas = std::get_if<Replicas>(&wait->kind); replicas && replicas->barrier.all) allWaits++;
@@ -102,7 +142,7 @@ void CommitWaits::admit(std::shared_ptr<Wait> wait, std::stop_token stop) {
   }
   if (!ready.empty()) { finish(ready); return; }
   wait->cancellation.emplace(stop, [this, name = wait->name, id = wait->id] { cancel(name, id); });
-  Signal::emit("replicationWaitParked");
+  Signal::emit(std::holds_alternative<Bucket>(wait->kind) ? "bucketWaitParked" : "replicationWaitParked");
 }
 
 void CommitWaits::awaitCommit(CollectionId name, CommitId floor, Clock::time_point deadline,
@@ -131,6 +171,85 @@ void CommitWaits::awaitReplicas(ReplicaWait spec, std::stop_token stop, std::fun
   admit(std::move(wait), stop);
 }
 
+void CommitWaits::validate(const Options& options) const {
+  if (options.bucket && !bucket) throw RequestError("wait_for_bucket requires bucket sync", "bucket_sync_disabled");
+  if (options.replicas) ReplicationSource::validate(*options.replicas);
+}
+
+CommitWaits::Publication CommitWaits::preparePublication(CollectionId name, CommitId commit,
+    const Options& options, ReplicationSource::Members members) {
+  auto completed = now();
+  Publication wait;
+  if (options.replicas) {
+    wait.replicasDeadline = deadline(completed, options.replicasTimeout.value_or(30000));
+    wait.replicas = source.capture(*options.replicas, name, commit, members);
+  }
+  if (options.bucket) wait.bucketDeadline = deadline(completed, options.bucketTimeout.value_or(30000));
+  wait.name = std::move(name);
+  wait.commit = std::move(commit);
+  return wait;
+}
+
+void CommitWaits::awaitBucket(CollectionId name, CommitId commit, Clock::time_point deadline, std::stop_token stop,
+                              std::function<void(api::BucketResult)> complete) {
+  auto wait = std::make_shared<Wait>();
+  wait->kind = Bucket{std::move(complete), {}};
+  wait->name = std::move(name);
+  wait->commit = std::move(commit);
+  wait->deadline = deadline;
+  admit(std::move(wait), stop);
+}
+
+void CommitWaits::awaitPublication(Publication spec, std::stop_token stop, std::function<void(PublicationResult)> complete) {
+  struct Join {
+    std::mutex mutex;
+    PublicationResult result;
+    size_t remaining = 0;
+    std::function<void(PublicationResult)> complete;
+  };
+  auto count = (size_t)spec.replicas.has_value() + spec.bucketDeadline.has_value();
+  if (!count) { complete({}); return; }
+  auto join = std::make_shared<Join>();
+  join->remaining = count;
+  join->complete = std::move(complete);
+  auto ended = [join](auto member, auto outcome) {
+    {
+      std::lock_guard lock(join->mutex);
+      join->result.*member = outcome;
+      if (--join->remaining) return;
+    }
+    join->complete(std::move(join->result));
+  };
+  if (spec.replicas) {
+    awaitReplicas({spec.name, spec.commit, spec.replicasDeadline, std::move(*spec.replicas)}, stop,
+                  [ended](api::ReplicaResult result) { ended(&PublicationResult::replicas, result); });
+  }
+  if (spec.bucketDeadline) {
+    awaitBucket(std::move(spec.name), std::move(spec.commit), *spec.bucketDeadline, stop,
+                [ended](api::BucketResult result) { ended(&PublicationResult::bucket, result); });
+  }
+}
+
+void CommitWaits::checkBucketLocked(std::string_view tenant, Pending& ready) {
+  for (auto it = waits.lower_bound({std::string(tenant), {}}); it != waits.end() && it->first.tenant == tenant;) {
+    auto name = (it++)->first;
+    checkLocked(name, ready, false, true);
+  }
+}
+
+void CommitWaits::bucketChanged(std::optional<std::string_view> tenant) {
+  Pending ready;
+  {
+    std::lock_guard lock(mutex);
+    if (tenant) checkBucketLocked(*tenant, ready);
+    else for (auto it = waits.begin(); it != waits.end();) {
+      auto name = (it++)->first;
+      checkLocked(name, ready, false, true);
+    }
+  }
+  finish(ready);
+}
+
 void CommitWaits::registered(const CollectionId& name, const std::shared_ptr<Collection>& collection, uint64_t revision) noexcept {
   unused(revision);
   try {
@@ -141,13 +260,14 @@ void CommitWaits::registered(const CollectionId& name, const std::shared_ptr<Col
       if (state.collection.lock() != collection) state = {collection, {}, 0, {}};
       state.refresh();
       checkLocked(name, ready);
+      if (bucket) checkBucketLocked(name.tenant, ready);
     }
     finish(ready);
   } catch (...) { LOG_ERROR("Commit wait registration notification failed"); }
 }
 
 void CommitWaits::remapped(std::string_view tenant, uint64_t revision, std::span<const Binding> changes) noexcept {
-  unused(tenant, revision);
+  unused(revision);
   try {
     Pending ready;
     {
@@ -160,6 +280,7 @@ void CommitWaits::remapped(std::string_view tenant, uint64_t revision, std::span
         } else collections.erase(change.id);
       }
       for (const auto& change : changes) checkLocked(change.id, ready, !change.collection);
+      if (bucket) checkBucketLocked(tenant, ready);
     }
     finish(ready);
   } catch (...) { LOG_ERROR("Commit wait mapping notification failed"); }
@@ -188,6 +309,7 @@ void CommitWaits::removed(const CollectionId& name, uint64_t revision) noexcept 
       std::lock_guard lock(mutex);
       collections.erase(name);
       checkLocked(name, ready, true);
+      if (bucket) checkBucketLocked(name.tenant, ready);
     }
     finish(ready);
   } catch (...) { LOG_ERROR("Commit wait deletion notification failed"); }
@@ -240,7 +362,9 @@ void CommitWaits::close() {
     std::lock_guard lock(mutex);
     closed = true;
     for (auto& [name, pending] : waits) for (auto& wait : pending) {
-      evaluate(*wait, true); ready.push_back(wait);
+      evaluate(*wait, true);
+      retireLocked(*wait);
+      ready.push_back(wait);
     }
     waits.clear(); deadlines.clear(); allWaits = 0;
   }

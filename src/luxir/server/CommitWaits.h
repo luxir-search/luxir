@@ -7,6 +7,7 @@
 #include "luxir/util/DeadlineScheduler.h"
 
 namespace luxir {
+class BucketSyncer;
 // Node-local publication floors and replica visibility barriers. Callbacks run
 // after unlocking and must only dispatch work, never block the publication feed.
 class CommitWaits : public CollectionEvents {
@@ -18,6 +19,34 @@ public:
     CommitId commit;
     Clock::time_point deadline;
     ReplicationSource::Barrier barrier;
+  };
+  struct Options {
+    std::optional<api::ReplicaRequirement> replicas;
+    std::optional<uint64_t> replicasTimeout;
+    bool bucket = false;
+    std::optional<uint64_t> bucketTimeout;
+
+    explicit operator bool() const { return replicas || bucket; }
+    template<class Params> static Options from(const Params& params) {
+      return {params.wait_for_replicas, params.wait_for_replicas_timeout_ms,
+              params.wait_for_bucket, params.wait_for_bucket_timeout_ms};
+    }
+  };
+  struct Publication {
+    std::optional<ReplicationSource::Barrier> replicas;
+    Clock::time_point replicasDeadline;
+    std::optional<Clock::time_point> bucketDeadline;
+    CollectionId name;
+    CommitId commit;
+  };
+  struct PublicationResult {
+    std::optional<api::ReplicaResult> replicas;
+    std::optional<api::BucketResult> bucket;
+
+    template<class Response> void apply(Response& response) const {
+      response.replicas = replicas;
+      response.bucket = bucket;
+    }
   };
   struct CommitResult {
     std::shared_ptr<Collection> collection;
@@ -33,12 +62,16 @@ private:
     std::function<void(api::ReplicaResult)> complete;
     api::ReplicaResult result;
   };
+  struct Bucket {
+    std::function<void(api::BucketResult)> complete;
+    api::BucketResult result;
+  };
   struct Wait {
     uint64_t id = 0;
     CollectionId name;
     CommitId commit;
     Clock::time_point deadline;
-    std::variant<Local, Replicas> kind;
+    std::variant<Local, Replicas, Bucket> kind;
     std::optional<std::stop_callback<std::function<void()>>> cancellation;
   };
   using Pending = std::vector<std::shared_ptr<Wait>>;
@@ -47,6 +80,7 @@ private:
   std::map<CollectionId, Pending> waits;
   std::map<std::pair<Clock::time_point, uint64_t>, CollectionId> deadlines;
   ReplicationSource& source;
+  BucketSyncer* bucket = nullptr;
   bool following;
   Now now;
   bool closed = false;
@@ -55,7 +89,10 @@ private:
   DeadlineScheduler::Slot timer{[this] { poll(); }};
   bool evaluate(Wait& wait, bool cancelled = false, bool removed = false);
   void retireLocked(const Wait& wait);
-  void checkLocked(const CollectionId& name, Pending& ready, bool removed = false);
+  void checkLocked(const CollectionId& name, Pending& ready, bool removed = false, bool bucketOnly = false);
+  void checkBucketLocked(std::string_view tenant, Pending& ready);
+  void awaitBucket(CollectionId name, CommitId commit, Clock::time_point deadline, std::stop_token stop,
+                   std::function<void(api::BucketResult)> complete);
   void admit(std::shared_ptr<Wait> wait, std::stop_token stop);
   void cancel(const CollectionId& name, uint64_t id);
   void armLocked();
@@ -64,6 +101,12 @@ public:
   CommitWaits(ReplicationSource& source, bool following, Now now = Clock::now)
       : source(source), following(following), now(std::move(now)) {}
   ~CommitWaits();
+  void setBucket(BucketSyncer& syncer) { bucket = &syncer; }
+  void validate(const Options& options) const;
+  Publication preparePublication(CollectionId name, CommitId commit, const Options& options,
+                                 ReplicationSource::Members members = ReplicationSource::Members::SERVING);
+  void awaitPublication(Publication spec, std::stop_token stop, std::function<void(PublicationResult)> complete);
+  void bucketChanged(std::optional<std::string_view> tenant);
   Clock::time_point deadlineAfter(uint64_t timeoutMs) const;
   void awaitCommit(CollectionId name, CommitId floor, Clock::time_point deadline,
                    std::stop_token stop, std::function<void(CommitResult)> complete);

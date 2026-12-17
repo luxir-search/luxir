@@ -875,11 +875,16 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
   };
 
   try {
+    auto& node = call.server.getLuxirNode();
+    if (const auto& commit = request->proto.commit) {
+      auto options = CommitWaits::Options::from(*commit);
+      node.getCommitWaits().validate(options);
+      if (options) call.enableWaitCancellation();
+    }
     auto collection = resolveUpdateCollection(call.server, request->proto);
     auto shard = collection->getShard();
     auto iw = shard->requireIndexWriter();
 
-    if (request->proto.commit && request->proto.commit->wait_for_replicas.has_value()) call.enableWaitCancellation();
     Update* updateMessage = new Update(std::move(request), &call, startTime);
     updateMessage->keepAlive = std::move(keepAlive);
     updateMessage->target = collection->getId();
@@ -926,20 +931,17 @@ static void handleDelete(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 }
 
 // Responds with state->response once the publication `commit` satisfies the
-// requested replica wait, or at once without one. `state` owns the response
+// requested publication waits, or at once without them. `state` owns the response
 // and the bytes it borrows.
 template<class State>
-static void respondPublished(GenericCallData& call, std::shared_ptr<State> state, CollectionId name,
-    const CommitId& commit, const std::optional<api::ReplicaRequirement>& requirement,
-    std::optional<uint64_t> timeoutMs, ReplicationSource::Members members, std::stop_token stop) {
-  if (!requirement) { call.respondRaw(serializeToByteBuffer(state->response), 1); return; }
-  auto& waits = call.server.getLuxirNode().getCommitWaits();
-  waits.awaitReplicas(waits.prepareReplicas(std::move(name), commit, *requirement,
-                                            waits.deadlineAfter(timeoutMs.value_or(30000)), members),
-      stop, [&call, state](api::ReplicaResult replicas) {
-        call.server.getLuxirNode().getControlExecutor().enqueue([&call, state, replicas] {
+static void respondPublished(GenericCallData& call, std::shared_ptr<State> state,
+                             CommitWaits::Publication wait, std::stop_token stop) {
+  if (!wait.replicas && !wait.bucketDeadline) { call.respondRaw(serializeToByteBuffer(state->response), 1); return; }
+  call.server.getLuxirNode().getCommitWaits().awaitPublication(std::move(wait), stop,
+      [&call, state](CommitWaits::PublicationResult result) {
+        call.server.getLuxirNode().getControlExecutor().enqueue([&call, state, result] {
           try {
-            state->response.replicas = replicas;
+            result.apply(state->response);
             call.respondRaw(serializeToByteBuffer(state->response), 1);
           } catch (const std::exception& e) { finishWithException(call, e); }
         });
@@ -955,12 +957,11 @@ static void handleCreateCollection(GenericCallData& call, grpc::ByteBuffer& read
   }
 
   try {
-    if (request->proto.wait_for_replicas) {
-      ReplicationSource::validate(*request->proto.wait_for_replicas);
-      call.enableWaitCancellation();
-    }
+    auto options = CommitWaits::Options::from(request->proto);
+    call.server.getLuxirNode().getCommitWaits().validate(options);
+    if (options) call.enableWaitCancellation();
     { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call, stop = call.waitCancellation.get_token()] {
+    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call, options, stop = call.waitCancellation.get_token()] {
       try {
         auto id = LuxirNode::adminTarget(request->proto.tenant, request->proto.name);
         auto created = call.server.getLuxirNode().createCollection(id,
@@ -968,11 +969,12 @@ static void handleCreateCollection(GenericCallData& call, grpc::ByteBuffer& read
         struct State { std::shared_ptr<HppRequestState<CreateCollectionReqProto>> request; std::string token;
                        CreateCollectionRespProto response; };
         auto commit = created->getShard()->requireIndexWriter()->initialCommit();
+        auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(
+            std::move(id), commit, options, ReplicationSource::Members::SUBSCRIBED);
         auto state = std::make_shared<State>(State{request, commit.token(), {}});
         state->response.name = request->proto.name;
         state->response.commit = state->token;
-        respondPublished(call, state, std::move(id), commit, request->proto.wait_for_replicas,
-                         request->proto.wait_for_replicas_timeout_ms, ReplicationSource::Members::SUBSCRIBED, stop);
+        respondPublished(call, state, std::move(wait), stop);
       } catch (const std::exception& e) {
         finishWithException(call, e);
       }
@@ -1051,12 +1053,11 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
     return;
   }
   try {
-    if (request->proto.wait_for_replicas) {
-      ReplicationSource::validate(*request->proto.wait_for_replicas);
-      call.enableWaitCancellation();
-    }
+    auto options = CommitWaits::Options::from(request->proto);
+    call.server.getLuxirNode().getCommitWaits().validate(options);
+    if (options) call.enableWaitCancellation();
     { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call, stop = call.waitCancellation.get_token()] {
+    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call, options, stop = call.waitCancellation.get_token()] {
       try {
         struct State {
           std::pmr::monotonic_buffer_resource arena;  // backs the non-owning response SchemaDef
@@ -1066,11 +1067,11 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         auto& proto = request->proto;
         auto collection = call.server.getLuxirNode().getOrCreateCollection(LuxirNode::target(proto.tenant, proto.collection));
         auto newSchema = collection->updateSchema(*proto.schema, proto.mode);
+        auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(collection->getId(), newSchema->id, options);
         newSchema->schema->toProto(&state->response.schema.emplace(), state->arena);
         state->response.commit = api::build::arenaStr(state->arena, newSchema->id.token());
         state->response.warnings = newSchema->schema->responseWarnings(state->arena);
-        respondPublished(call, state, collection->getId(), newSchema->id, proto.wait_for_replicas,
-                         proto.wait_for_replicas_timeout_ms, ReplicationSource::Members::SERVING, stop);
+        respondPublished(call, state, std::move(wait), stop);
       } catch (const std::exception& e) {
         finishWithException(call, e);
       }

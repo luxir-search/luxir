@@ -42,6 +42,13 @@ struct Job {
   std::chrono::milliseconds backoff = 100ms;
   bool busy = false;
   bool fenced = false;
+  bool retrying = false;
+  std::string_view stopReason;
+
+  // Runs now, or keeps its place if it is due already. Backoff and holds stay.
+  void expedite() {
+    if (!busy && !fenced && !retrying && stopReason.empty()) due = std::min(due, Clock::now());
+  }
 };
 
 void checkStop(std::stop_token stop) {
@@ -281,6 +288,15 @@ struct BucketSyncer::Target {
 struct BucketSyncer::Tenant {
   std::string name;
   std::map<std::string, std::shared_ptr<Replica>, std::less<>> replicas;
+  struct Demand {
+    std::multiset<uint64_t> floors;
+    uint64_t proven = 0;
+    uint64_t wanted() const { return floors.empty() ? 0 : *floors.rbegin(); }
+    bool needsProof(uint64_t generation) const {
+      return !floors.empty() && generation > proven && generation >= *floors.begin();
+    }
+  };
+  std::map<std::string, Demand, std::less<>> demands; // Includes wants received before a replica exists.
   TenantCatalog::Names desired;
   TenantCatalog::Names served;
   std::set<std::string, std::less<>> draining; // Removed replicas still using their incarnation.
@@ -295,6 +311,10 @@ struct BucketSyncer::Tenant {
   Status progress;
 
   explicit Tenant(std::string name) : name(std::move(name)) {}
+  void schedule() {
+    dirty = true;
+    if (!job.busy && job.due == Clock::time_point::max()) job.due = Clock::now();
+  }
   void step(BucketSyncer& syncer, Target& target, std::stop_token stop);
 };
 
@@ -330,6 +350,18 @@ struct BucketSyncer::Replica {
         })) throw Removed();
   }
 
+  // The scheduler mutex guards both the confirmed generation and the wants.
+  bool wanted() const {
+    auto it = tenant.demands.find(incarnation);
+    return it != tenant.demands.end() && it->second.wanted() > progress.remote;
+  }
+
+  bool intervalDelays() {
+    if (!nextPublish || Clock::now() >= *nextPublish) return false;
+    std::lock_guard lock(syncer.mutex);
+    return !wanted();
+  }
+
   // The scheduler mutex is held by both publication events and the tenant pass.
   void schedule(uint64_t generation, bool multipart) {
     if (generation >= progress.local) {
@@ -338,8 +370,8 @@ struct BucketSyncer::Replica {
     }
     if (job.fenced || progress.local <= progress.remote) return;
     if (job.busy) dirty = true;
-    else if (job.due == Clock::time_point::max()) {
-      job.due = Clock::now();
+    else if (job.due == Clock::time_point::max() || wanted()) {
+      job.expedite();
       ++syncer.changes;
       syncer.wake.notify_all();
     }
@@ -354,9 +386,9 @@ struct BucketSyncer::Replica {
       progress.remote = generation;
       progress.pending = 0;
       added = generation && tenant.ready.insert(incarnation).second;
-      if (added) {
-        tenant.dirty = true;
-        if (tenant.job.due == Clock::time_point::max()) tenant.job.due = Clock::now();
+      auto demand = tenant.demands.find(incarnation);
+      if (added || (demand != tenant.demands.end() && demand->second.needsProof(generation))) {
+        tenant.schedule();
         ++syncer.changes;
         syncer.wake.notify_all();
       }
@@ -576,6 +608,10 @@ struct BucketSyncer::Replica {
       throw Held(std::format("local snapshot recovered at generation {}; remove {}/{} to accept rollback",
                              hold->bytes, path, holdFile));
     }
+    {
+      std::lock_guard lock(syncer.mutex);
+      job.stopReason = {};
+    }
     std::stop_callback stopping(shutdown, [&] { cancelled.request_stop(); });
     auto stop = cancelled.get_token();
     ObjectDirFactory bucket(target.store, "s3", target.identity, syncer.prefix, 64ULL << 20, ObjectAccess::PUBLISH, stop);
@@ -607,7 +643,7 @@ struct BucketSyncer::Replica {
       setInSync();
       return Clock::time_point::max();
     }
-    if (nextPublish && Clock::now() < *nextPublish) return *nextPublish;
+    if (intervalDelays()) return *nextPublish;
     checkStop(stop);
 
     std::stop_token pin;
@@ -748,6 +784,7 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
 
   auto projected = names;
   TenantCatalog::Names next;
+  std::map<std::string, uint64_t, std::less<>> sampled;
   {
     std::lock_guard lock(syncer.mutex);
     desired = names;
@@ -783,6 +820,18 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
       replica->collection = handle.collection;
       replica->schedule(handle.generation, handle.bulk);
     }
+    std::erase_if(demands, [&](const auto& item) {
+      return item.second.floors.empty() && !desiredIds.contains(item.first);
+    });
+    if (!demands.empty()) for (const auto& [name, id] : next) {
+      auto demand = demands.find(id);
+      auto replica = replicas.find(id);
+      if (demand == demands.end() || replica == replicas.end()) continue;
+      auto& entry = *replica->second;
+      if (entry.job.stopReason.empty() && demand->second.needsProof(entry.progress.remote)) {
+        sampled.emplace(id, entry.progress.remote);
+      }
+    }
   }
 
   bool claim = !claimed && (claiming.empty() || previous.op != claiming);
@@ -801,7 +850,7 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
     file.swap(TenantCatalog::encode(candidate));
     // An applying response can arrive after another process has claimed.
     if (claim) file.verify();
-  }
+  } else if (!sampled.empty()) file.verify();
   if (batch) {
     syncer.cleanup.finish(cleanupPath, std::move(*batch), revisit);
     batch.reset();
@@ -817,6 +866,10 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
     std::lock_guard lock(syncer.mutex);
     claimed = true;
     served = std::move(next);
+    // The CATALOG observation covers only the tips sampled before it.
+    for (const auto& [id, generation] : sampled) {
+      if (auto it = demands.find(id); it != demands.end()) it->second.proven = std::max(it->second.proven, generation);
+    }
     progress.state = served == desired ? "in sync" : "syncing";
     progress.error.clear();
     // Local changes during the CAS and arrivals concurrent with it are observed again.
@@ -824,6 +877,7 @@ void BucketSyncer::Tenant::step(BucketSyncer& syncer, Target& target, std::stop_
     ++syncer.changes;
     syncer.wake.notify_all();
   }
+  if (!sampled.empty()) syncer.notifyPublication(name);
   if (first) {
     Signal::emit("bucketCatalogClaimed", &syncer);
     Signal::emit("bucketCatalogReserved", &syncer);
@@ -856,8 +910,68 @@ BucketSyncer::~BucketSyncer() { stop(); }
 void BucketSyncer::start() { thread = std::jthread([this](std::stop_token stop) { run(stop); }); }
 
 void BucketSyncer::stop() noexcept {
+  bool notify;
+  {
+    std::lock_guard lock(mutex);
+    notify = !std::exchange(closing, true);
+  }
+  if (notify) notifyPublication();
   thread.request_stop();
   if (thread.joinable()) thread.join();
+}
+
+void BucketSyncer::notifyPublication(std::optional<std::string_view> tenant) {
+  if (publicationChanged) try { publicationChanged(tenant); }
+  catch (...) { LOG_ERROR("Bucket publication notification failed"); }
+}
+
+api::BucketResult BucketSyncer::publication(std::string_view name, const CommitId& commit) {
+  using Outcome = api::BucketResult::Outcome;
+  std::lock_guard lock(mutex);
+  api::BucketResult result;
+  auto tenant = tenants.find(name);
+  if (tenant != tenants.end()) {
+    if (auto it = tenant->second->demands.find(commit.incarnation);
+        it != tenant->second->demands.end() && it->second.proven) result.generation = it->second.proven;
+  }
+  if (closing) result.reason = "shutting down";
+  else if (targetStatus.state == "stopped") result.reason = "stopped";
+  else if (tenant != tenants.end()) {
+    if (tenant->second->job.fenced) result.reason = "stopped";
+    else if (auto it = tenant->second->replicas.find(commit.incarnation);
+             it != tenant->second->replicas.end()) result.reason = it->second->job.stopReason;
+  }
+  if (!result.reason.empty()) result.outcome = Outcome::CANCELLED;
+  else if (result.generation && *result.generation >= commit.index_gen) result.outcome = Outcome::SATISFIED;
+  return result;
+}
+
+void BucketSyncer::want(std::string_view name, const CommitId& commit) {
+  std::lock_guard lock(mutex);
+  auto& slot = tenants[std::string(name)];
+  if (!slot) slot = std::make_unique<Tenant>(std::string(name));
+  auto& tenant = *slot;
+  auto& demand = tenant.demands[commit.incarnation];
+  demand.floors.insert(commit.index_gen);
+  auto it = tenant.replicas.find(commit.incarnation);
+  if (it == tenant.replicas.end()) tenant.schedule();
+  else {
+    auto& replica = *it->second;
+    if (demand.needsProof(replica.progress.remote)) tenant.schedule();
+    if (replica.wanted()) replica.job.expedite();
+  }
+  ++changes;
+  wake.notify_all();
+}
+
+void BucketSyncer::unwant(std::string_view name, const CommitId& commit) {
+  std::lock_guard lock(mutex);
+  auto tenant = tenants.find(name);
+  if (tenant == tenants.end()) return;
+  auto it = tenant->second->demands.find(commit.incarnation);
+  if (it == tenant->second->demands.end()) return;
+  auto& floors = it->second.floors;
+  if (auto floor = floors.find(commit.index_gen); floor != floors.end()) floors.erase(floor);
 }
 
 void BucketSyncer::changed(std::string_view name) noexcept {
@@ -865,8 +979,7 @@ void BucketSyncer::changed(std::string_view name) noexcept {
     std::lock_guard lock(mutex);
     auto& tenant = tenants[std::string(name)];
     if (!tenant) tenant = std::make_unique<Tenant>(std::string(name));
-    tenant->dirty = true;
-    if (tenant->job.due == Clock::time_point::max()) tenant->job.due = Clock::now();
+    tenant->schedule();
     ++changes;
     wake.notify_all();
   } catch (const std::exception& e) { LOG_ERROR("Unable to wake bucket sync: {}", e.what()); }
@@ -955,7 +1068,7 @@ void BucketSyncer::cleanupReady(std::string_view path) {
   if (replica == tenant->second->replicas.end()) return;
   auto& entry = *replica->second;
   if (entry.job.busy) entry.dirty = true;
-  else entry.job.due = Clock::now();
+  else entry.job.expedite();
   ++changes;
   wake.notify_all();
 }
@@ -1004,9 +1117,12 @@ void BucketSyncer::run(std::stop_token stop) {
     wake.wait(lock, stop, [] { return false; });
   } catch (const std::exception& e) {
     if (stop.stop_requested()) return;
-    std::lock_guard lock(mutex);
-    targetStatus.state = "stopped";
-    targetStatus.error = e.what();
+    {
+      std::lock_guard lock(mutex);
+      targetStatus.state = "stopped";
+      targetStatus.error = e.what();
+    }
+    notifyPublication();
     LOG_ERROR("Bucket synchronization stopped: {}", e.what());
   }
 }
@@ -1062,17 +1178,21 @@ void BucketSyncer::work(Target& target, std::stop_token stop) {
     auto next = Clock::time_point::max();
     bool stopped = false;
     bool retry = false;
+    std::string_view stopReason;
     std::string error;
     try {
       if (replica) next = replica->step(target, selected, stop, bulk);
       else tenant->step(*this, target, stop);
     } catch (const Removed&) {
       stopped = true;
+      stopReason = "removed";
     } catch (const Held& e) {
+      stopReason = "on hold";
       next = Clock::now() + 1s;
       error = e.what();
     } catch (const Fenced& e) {
       stopped = true;
+      stopReason = "stopped";
       error = e.what();
     } catch (const std::exception& e) {
       retry = true;
@@ -1084,6 +1204,8 @@ void BucketSyncer::work(Target& target, std::stop_token stop) {
       auto& progress = replica ? replica->progress : tenant->progress;
       job.busy = false;
       job.fenced = stopped;
+      job.retrying = retry;
+      job.stopReason = stopReason;
       if (replica) {
         --copying;
         copyingBulk -= bulk;
@@ -1102,12 +1224,17 @@ void BucketSyncer::work(Target& target, std::stop_token stop) {
       }
       if (!stopped && !retry) {
         if (!replica && tenant->dirty) next = Clock::now();
-        if (replica && replica->dirty && next == Clock::time_point::max()) next = Clock::now();
+        if (replica && stopReason.empty()) {
+          bool expedite = replica->progress.local > replica->progress.remote && replica->wanted();
+          if (expedite || (replica->dirty && next == Clock::time_point::max())) next = Clock::now();
+        }
       }
       job.due = next;
       ++changes;
       wake.notify_all();
     }
+    if (retry) Signal::emit("bucketSyncRetryScheduled", this, &next);
+    if (!stopReason.empty()) notifyPublication(tenant->name);
     if (!error.empty() && (retry || stopped)) LOG_WARN("Bucket sync for '{}': {}", replica ? replica->path : tenant->name, error);
   }
 }

@@ -189,6 +189,10 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
       throw std::invalid_argument("bucket sync requires an exclusive on-disk writer");
     }
     bucketSyncer = std::make_unique<BucketSyncer>(*collections_, this->config.bucket_sync, this->clock, std::move(bucketTransport));
+    commitWaits->setBucket(*bucketSyncer);
+    bucketSyncer->onPublication([weak = std::weak_ptr(commitWaits)](std::optional<std::string_view> tenant) {
+      if (auto waits = weak.lock()) waits->bucketChanged(tenant);
+    });
     nodeEvents->setBucket(*bucketSyncer);
   }
 

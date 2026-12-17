@@ -183,12 +183,12 @@ incarnation is an 11-digit hexadecimal millisecond timestamp). The
 incarnation is part of the identity: deleting and recreating a collection changes its incarnation. Updates acknowledged before publication
 (including deferred commits) omit it. A forced merge returns the final merged
 snapshot's id. An NDJSON URL EOF commit always returns
-`commits: {name: {commit?, replicas?, error?}}`, including for one collection.
-`replicas` appears only when requested. Each entry retains its durable token
-if a subsequent replica wait times out or is cancelled. The wait reports
-`replicas.outcome` independently of local commit success. All admitted outcomes
-are collected; a local collection commit failure sets `status: "error"` and a top-level `error`, with HTTP 200.
-Unary updates and explicit group commits keep `commit`/`replicas`.
+`commits: {name: {commit?, replicas?, bucket?, error?}}`, including for one collection.
+The wait results appear only when requested. They report their outcomes independently
+of local commit success and preserve the commit token on timeout or cancellation.
+Unary updates and explicit group commits return the same fields at the top level.
+All admitted outcomes are collected. A local collection commit failure sets
+`status: "error"` and a top-level `error`, with HTTP 200.
 
 The request's `commit` object may contain:
 
@@ -199,12 +199,15 @@ The request's `commit` object may contain:
 | `wait_for_merges` | Wait for in-flight merges before publishing. |
 | `wait_for_replicas` | Typed requirement: `{"count": N}` or `{"all": {}}`. Forces an immediate commit; see [Replication](replication.md#2-commit-and-wait-for-followers). |
 | `wait_for_replicas_timeout_ms` | Visibility wait deadline; absent = 30000, zero checks immediately. Does not undo the local commit. |
+| `wait_for_bucket` | Forces an immediate commit and waits for the bucket to serve it. Requires [bucket sync](operations.md#bucket-sync-experimental). |
+| `wait_for_bucket_timeout_ms` | Absent defaults to 30000. Zero checks existing proof without requesting publication. |
 | `max_segments` | Force the committed data down to at most this many segments before returning. `0` means no forced merge. |
 
 On the HTTP path, `?commit=true` guarantees the request is published before
 it completes: a JSON body commits immediately (`commit_within_ms` is forced
 to `0`; its other commit options still apply), and an NDJSON stream commits
-at the end of the stream.
+at the end of the stream. `?wait_for_bucket=true` also implies this commit.
+When both waits are requested, the response contains both results after each has ended.
 
 Commits are crash-safe: segments are immutable and a commit point is
 published atomically, so a crash reopens the previous commit rather than a

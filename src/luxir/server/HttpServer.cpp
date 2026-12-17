@@ -278,7 +278,7 @@ struct HttpStreamBatchResult {
   luxir::api::UpdateResponse_::Status status = luxir::api::UpdateResponse_::Status::OK;
   std::uint64_t updateVersion = 0;
   std::optional<CommitId> commit;
-  std::optional<api::ReplicaResult> replicas;
+  CommitWaits::PublicationResult publication;
   std::size_t docCount = 0;
   std::size_t deleteCount = 0;
   std::size_t firstDocIndex = 0;
@@ -287,7 +287,7 @@ struct HttpStreamBatchResult {
 
 struct CollectionCommit {
   std::string commit;
-  std::optional<api::ReplicaResult> replicas;
+  CommitWaits::PublicationResult publication;
   std::optional<ErrorInfo> error;
 };
 
@@ -297,7 +297,7 @@ struct HttpStreamInterval {
   std::vector<HttpStreamAccumError> errors;
   std::uint64_t lastUpdateVersion = 0;
   std::optional<CommitId> commit;
-  std::optional<api::ReplicaResult> replicas;
+  CommitWaits::PublicationResult publication;
   std::size_t firstDocIndex = 0;
   std::size_t docCount = 0;
   std::size_t docsIndexed = 0;
@@ -334,6 +334,8 @@ struct UpdateUrlParams {
   bool commit = false;
   std::string waitForReplicas;
   std::optional<uint64_t> waitForReplicasTimeoutMs;
+  std::optional<bool> waitForBucket;
+  std::optional<uint64_t> waitForBucketTimeoutMs;
   // ?source_includes / ?source_excludes: the source paths kept for docs whose
   // body or request sets neither.
   std::vector<std::string> sourceIncludes;
@@ -946,7 +948,7 @@ private:
                 try {
                   result.status = resp.status;
                   result.updateVersion = resp.update_version;
-                  result.replicas = resp.replicas;
+                  result.publication = {resp.replicas, resp.bucket};
                   result.commit = response->commit;
                   if (resp.error) result.error = api::build::errorInfo(*resp.error);
                   for (auto id : resp.ids) result.ids.emplace_back(id);
@@ -1160,6 +1162,13 @@ private:
       if (deleteIds && (!updateUrl_.fieldMap.empty() || findParam(params, "drop_unmapped"))) {
         respondBeforeBodyError(ErrorInfo::of(ErrorKind::INVALID_REQUEST,
                                              "field_map and drop_unmapped do not apply to deletes"));
+        return;
+      }
+      CommitWaits::Options waits;
+      waits.bucket = updateUrl_.waitForBucket.value_or(false);
+      try { node_.getCommitWaits().validate(waits); }
+      catch (const std::exception& e) {
+        respondBeforeBodyError(classifyException(e, ErrorKind::INVALID_REQUEST));
         return;
       }
     }
@@ -2332,7 +2341,12 @@ private:
       if (!state.proto.commit) state.proto.commit.emplace();
       state.proto.commit->commit_within_ms = 0;
       if (!url.waitForReplicas.empty()) state.proto.commit->wait_for_replicas = replicaRequirement(url.waitForReplicas);
-      if (url.waitForReplicasTimeoutMs) state.proto.commit->wait_for_replicas_timeout_ms = url.waitForReplicasTimeoutMs;
+    }
+    // These also modify a commit that only the body asks for.
+    if (auto& commit = state.proto.commit) {
+      if (url.waitForReplicasTimeoutMs) commit->wait_for_replicas_timeout_ms = url.waitForReplicasTimeoutMs;
+      if (url.waitForBucket) commit->wait_for_bucket = *url.waitForBucket;
+      if (url.waitForBucketTimeoutMs) commit->wait_for_bucket_timeout_ms = url.waitForBucketTimeoutMs;
     }
   }
 
@@ -2393,6 +2407,7 @@ private:
     BufferedUpdate* msg = nullptr;
     ErrorKind fallback = ErrorKind::INVALID_REQUEST;  // the message validates its commit params
     try {
+      if (const auto& commit = state->proto.commit) self->node_.getCommitWaits().validate(CommitWaits::Options::from(*commit));
       auto admission = std::make_unique<BufferedUpdate>(self, std::move(state), shardPin, startTime);
       fallback = ErrorKind::INTERNAL;
       auto collection = self->node_.getOrCreateCollection(LuxirNode::target(tenant, admission->req->collection));
@@ -2513,7 +2528,7 @@ private:
     std::optional<PublicationWait> wait;
     try {
       id = adminTarget(state->request.tenant, state->request.name);
-      wait = publicationWait(state->request.wait_for_replicas, state->request.wait_for_replicas_timeout_ms);
+      wait = publicationWait(CommitWaits::Options::from(state->request));
     } catch (const std::exception& e) { respondException(e, ErrorKind::INVALID_REQUEST); return; }
 
     auto shardPin = makeShardPin();
@@ -2523,8 +2538,8 @@ private:
             state->request.schema ? &*state->request.schema : nullptr);
         auto commit = created->getShard()->requireIndexWriter()->initialCommit();
         self->respondPublished(shardPin, id, commit, wait, ReplicationSource::Members::SUBSCRIBED,
-            [state, token = commit.token()](const std::optional<api::ReplicaResult>& replicas) {
-              luxir::api::CreateCollectionResponse response{token, state->request.name, replicas};
+            [state, token = commit.token()](const CommitWaits::PublicationResult& result) {
+              luxir::api::CreateCollectionResponse response{token, state->request.name, result.replicas, result.bucket};
               std::string out;
               if (!luxir::api::write_json(response, out)) throw std::runtime_error("failed to serialize create collection response");
               return out;
@@ -2535,41 +2550,38 @@ private:
     });
   }
 
-  // A publication's requested replica wait; URL parameters override the body.
-  // Runs on the io thread before the publication, arming disconnect detection.
+  // URL parameters override the body. Arm disconnect detection on the I/O thread.
   struct PublicationWait {
-    api::ReplicaRequirement requirement;
-    uint64_t timeoutMs;
+    CommitWaits::Options options;
     std::stop_token stop;
   };
-  std::optional<PublicationWait> publicationWait(std::optional<api::ReplicaRequirement> requirement,
-                                                 std::optional<uint64_t> timeoutMs) {
-    if (auto text = findParam(urlParams_, "wait_for_replicas")) requirement = replicaRequirement(*text);
-    if (auto text = findParam(urlParams_, "wait_for_replicas_timeout_ms")) timeoutMs = replicationNumber(*text);
-    if (!requirement) return std::nullopt;
-    ReplicationSource::validate(*requirement);
+  std::optional<PublicationWait> publicationWait(CommitWaits::Options options) {
+    if (auto text = findParam(urlParams_, "wait_for_replicas")) options.replicas = replicaRequirement(*text);
+    if (auto text = findParam(urlParams_, "wait_for_replicas_timeout_ms")) options.replicasTimeout = replicationNumber(*text);
+    std::string error;
+    if (!parseBoolParam(urlParams_, "wait_for_bucket", options.bucket, error)) throw RequestError(error);
+    if (auto text = findParam(urlParams_, "wait_for_bucket_timeout_ms")) options.bucketTimeout = replicationNumber(*text);
+    node_.getCommitWaits().validate(options);
+    if (!options) return std::nullopt;
     watchWaitDisconnect();
-    return PublicationWait{*requirement, timeoutMs.value_or(30000), waitCancellation.get_token()};
+    return PublicationWait{std::move(options), waitCancellation.get_token()};
   }
 
-  // Off the io thread, after `commit` was published: responds with
-  // render(replicas), once the requested followers serve it.
   void respondPublished(std::shared_ptr<ShardPin> pin, CollectionId id, const CommitId& commit,
                         const std::optional<PublicationWait>& wait, ReplicationSource::Members members,
-                        std::function<std::string(const std::optional<api::ReplicaResult>&)> render) {
+                        std::function<std::string(const CommitWaits::PublicationResult&)> render) {
     auto respond = [self = shared_from_this(), pin, render = std::move(render), waiting = wait.has_value()]
-                   (std::optional<api::ReplicaResult> replicas) {
+                   (CommitWaits::PublicationResult publication) {
       std::variant<std::string, ErrorInfo> result;
-      try { result = render(replicas); }
+      try { result = render(publication); }
       catch (const std::exception& e) { result = classifyException(e, ErrorKind::INTERNAL); }
       self->finishPublication(pin, waiting, std::move(result));
     };
-    if (!wait) { respond(std::nullopt); return; }
+    if (!wait) { respond({}); return; }
     auto& waits = node_.getCommitWaits();
-    waits.awaitReplicas(waits.prepareReplicas(std::move(id), commit, wait->requirement,
-                                              waits.deadlineAfter(wait->timeoutMs), members),
-        wait->stop, [self = shared_from_this(), respond = std::move(respond)](api::ReplicaResult replicas) {
-          self->node_.getControlExecutor().enqueue([respond, replicas] { respond(replicas); });
+    waits.awaitPublication(waits.preparePublication(std::move(id), commit, wait->options, members),
+        wait->stop, [self = shared_from_this(), respond = std::move(respond)](CommitWaits::PublicationResult result) {
+          self->node_.getControlExecutor().enqueue([respond, result] { respond(result); });
         });
   }
 
@@ -3078,7 +3090,7 @@ private:
       if (!luxir::api::read_json(state->def, state->body, state->resource, &err)) {
         throw RequestError(err.empty() ? "malformed schema" : err, "invalid_json");
       }
-      wait = publicationWait({}, {});
+      wait = publicationWait({});
     } catch (const std::exception& e) {
       respondException(e, ErrorKind::INVALID_REQUEST);
       return;
@@ -3092,12 +3104,12 @@ private:
         auto collection = self->node_.getOrCreateCollection(target);
         auto newSchema = collection->updateSchema(state->def, mode);
         self->respondPublished(shardPin, collection->getId(), newSchema->id, wait, ReplicationSource::Members::SERVING,
-            [newSchema](const std::optional<api::ReplicaResult>& replicas) {
+            [newSchema](const CommitWaits::PublicationResult& result) {
               std::pmr::monotonic_buffer_resource arena;
               api::SchemaResponse response;
               newSchema->schema->toProto(&response.schema.emplace(), arena);
               response.commit = api::build::arenaStr(arena, newSchema->id.token());
-              response.replicas = replicas;
+              result.apply(response);
               response.warnings = newSchema->schema->responseWarnings(arena);
               std::string out;
               if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize schema response");
@@ -3142,12 +3154,7 @@ private:
   static void copyCommitParams(std::optional<luxir::api::CommitParams>& out,
                                const luxir::api::CommitParams& src,
                                std::pmr::memory_resource& resource) {
-    auto& params = out.emplace();
-    params.commit_within_ms = src.commit_within_ms;
-    params.wait_for_merges = src.wait_for_merges;
-    params.max_segments = src.max_segments;
-    params.wait_for_replicas = src.wait_for_replicas;
-    params.wait_for_replicas_timeout_ms = src.wait_for_replicas_timeout_ms;
+    auto& params = out.emplace(src);
     std::string_view* names =
         luxir::api::build::allocArray(params.build_aux_indexes, src.build_aux_indexes.size(), resource);
     for (std::size_t i = 0; i < src.build_aux_indexes.size(); i++) {
@@ -3250,7 +3257,20 @@ private:
       if (error != std::errc() || end != value->data() + value->size()) { err = "invalid wait_for_replicas_timeout_ms"; return false; }
       out.waitForReplicasTimeoutMs = timeout;
     }
-    if (!out.waitForReplicas.empty() && !findParam(params, "commit")) { err = "wait_for_replicas requires commit=true"; return false; }
+    bool bucket = false;
+    if (!parseBoolParam(params, "wait_for_bucket", bucket, err)) return false;
+    if (findParam(params, "wait_for_bucket")) out.waitForBucket = bucket;
+    if (auto* value = findParam(params, "wait_for_bucket_timeout_ms")) {
+      uint64_t timeout = 0;
+      auto [end, error] = std::from_chars(value->data(), value->data() + value->size(), timeout);
+      if (error != std::errc() || end != value->data() + value->size()) { err = "invalid wait_for_bucket_timeout_ms"; return false; }
+      out.waitForBucketTimeoutMs = timeout;
+    }
+    if (!out.waitForReplicas.empty() && !bucket && !findParam(params, "commit")) {
+      err = "wait_for_replicas requires commit=true";
+      return false;
+    }
+    out.commit = bucket;
     return parseCommitParam(params, out.commit, err) &&
            parseFieldMapParams(params, out.fieldMap, err) &&
            parseSourceFilterParams(params, out, err) &&
@@ -3499,7 +3519,7 @@ private:
     luxir::api::UpdateResponse resp;
     resp.request_id = luxir::api::build::arenaStr(responseResource, requestId);
     resp.update_version = interval.lastUpdateVersion;
-    resp.replicas = interval.replicas;
+    interval.publication.apply(resp);
     if (interval.commit) resp.commit = api::build::arenaStr(responseResource, interval.commit->token());
 
     luxir::api::build::SpanBuilder<std::string_view> ids(responseResource);
@@ -3539,7 +3559,7 @@ private:
     for (const auto& [name, result] : interval.commits) {
       auto& dst = commits.emplace_back(name, api::CollectionCommit{}).second;
       dst.commit = result.commit;
-      dst.replicas = result.replicas;
+      result.publication.apply(dst);
       if (result.error) dst.error = api::build::arenaError(responseResource, *result.error);
     }
     resp.commits = commits.finish();
@@ -4026,6 +4046,13 @@ private:
         return true;
       }
       if (isControl) {
+        if (control.request && control.request->proto.commit) {
+          try { node_.getCommitWaits().validate(CommitWaits::Options::from(*control.request->proto.commit)); }
+          catch (const std::exception& e) {
+            failStreamingInput(classifyException(e, ErrorKind::INVALID_REQUEST));
+            return false;
+          }
+        }
         captureInlineDocs(record, control);
         return beginStreamControlBarrier(std::move(control));
       }
@@ -4137,7 +4164,7 @@ private:
     }
     auto& interval = state->interval;
     interval.lastUpdateVersion = result.updateVersion;
-    if (result.commit) { interval.commit = result.commit; interval.replicas = result.replicas; }
+    if (result.commit) { interval.commit = result.commit; interval.publication = result.publication; }
 
     std::size_t indexedDocs = 0;
     if (result.status != luxir::api::UpdateResponse_::Status::ERROR) {
@@ -4243,11 +4270,11 @@ private:
   using UrlWriters = std::vector<std::pair<std::string, HttpStreamWriterTarget>>;
 
   void onUrlCommitDone(const std::shared_ptr<HttpStreamUpdateState>& state, const std::string& name,
-                       const std::optional<CommitId>& id, std::optional<api::ReplicaResult> replicas,
+                       const std::optional<CommitId>& id, CommitWaits::PublicationResult publication,
                        std::optional<ErrorInfo> error) {
     if (streamUpdate_ != state || state->failed) return;
     if (error) metricError(error->kind);  // the commit covers the whole request
-    state->interval.commits[name] = {id ? id->token() : "", replicas, std::move(error)};
+    state->interval.commits[name] = {id ? id->token() : "", publication, std::move(error)};
     if (--state->urlCommitsPending == 0) {
       stopWaitDisconnect();
       state->urlCommitInFlight = false;
@@ -4267,6 +4294,8 @@ private:
       auto& params = request->proto.commit.emplace();
       params.wait_for_replicas = state->url.waitForReplicas.empty() ? std::nullopt : std::optional(replicaRequirement(state->url.waitForReplicas));
       params.wait_for_replicas_timeout_ms = state->url.waitForReplicasTimeoutMs;
+      params.wait_for_bucket = state->url.waitForBucket.value_or(false);
+      params.wait_for_bucket_timeout_ms = state->url.waitForBucketTimeoutMs;
       class Commit final : public ProtoUpdateMessage {
         std::shared_ptr<HttpUpdateState> request;
         std::shared_ptr<HttpSession> session;
@@ -4287,7 +4316,7 @@ private:
           completed->await(target->node_, [target, streamState, collectionName](auto result) {
             auto error = result->response.error ? std::optional(api::build::errorInfo(*result->response.error)) : std::nullopt;
             net::post(target->stream_.get_executor(), [target, streamState, collectionName, result, error]() mutable {
-              target->onUrlCommitDone(streamState, collectionName, result->commit, result->response.replicas, std::move(error));
+              target->onUrlCommitDone(streamState, collectionName, result->commit, {result->response.replicas, result->response.bucket}, std::move(error));
             });
           }, target->waitCancellation.get_token());
         }
@@ -4309,14 +4338,14 @@ private:
   }
 
   void submitUrlCommits() {
-    if (!streamUpdate_->url.waitForReplicas.empty()) watchWaitDisconnect();
+    if (!streamUpdate_->url.waitForReplicas.empty() || streamUpdate_->url.waitForBucket.value_or(false)) watchWaitDisconnect();
     auto state = streamUpdate_;
     assert(state != nullptr && !state->urlCommitInFlight);
     auto writers = std::make_shared<UrlWriters>();
     for (const auto& [name, target] : state->writerCache) writers->emplace_back(name, target);
     state->url.commit = false;
     state->interval.commit.reset();
-    state->interval.replicas.reset();
+    state->interval.publication = {};
     state->urlCommitInFlight = true;
     state->urlCommitsPending = writers->size();
     for (size_t i = 0; i < writers->size(); i++) submitUrlCommit(state, writers, i);

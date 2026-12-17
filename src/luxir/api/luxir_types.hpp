@@ -230,6 +230,8 @@ struct CommitParams {
   uint32_t max_segments = 0;
   std::optional<ReplicaRequirement> wait_for_replicas;
   std::optional<uint64_t> wait_for_replicas_timeout_ms;
+  bool wait_for_bucket = false;
+  std::optional<uint64_t> wait_for_bucket_timeout_ms = {};
 };
 
 struct Error {
@@ -251,10 +253,19 @@ struct ReplicaResult {
   std::optional<Outcome> outcome;
 };
 
+namespace BucketResult_ { enum class Outcome { SATISFIED = 0, TIMED_OUT = 1, CANCELLED = 2 }; }
+struct BucketResult {
+  using Outcome = BucketResult_::Outcome;
+  std::optional<uint64_t> generation;
+  std::optional<Outcome> outcome;
+  std::string_view reason;
+};
+
 struct CollectionCommit {
   std::string_view commit;
   std::optional<ReplicaResult> replicas;
   std::optional<Error> error;
+  std::optional<BucketResult> bucket = {};
 };
 
 struct UpdateResponse {
@@ -262,6 +273,7 @@ struct UpdateResponse {
   using DocError = luxir::api::UpdateResponse_::DocError;
   std::string_view commit;
   std::optional<ReplicaResult> replicas;
+  std::optional<BucketResult> bucket = {};
   map_view<std::string_view, CollectionCommit> commits;
   std::string_view request_id;
   uint64_t update_version = 0;
@@ -1030,7 +1042,8 @@ struct ColVector { std::span<const Vector> v; };
 struct ArrVector { std::span<const Vector> v; };
 struct SchemaResponse {
   std::string_view commit; std::optional<SchemaDef> schema; std::optional<ReplicaResult> replicas;
-  std::span<const Warning> warnings; };  // needs SchemaDef
+  std::span<const Warning> warnings;
+  std::optional<BucketResult> bucket = {}; };  // needs SchemaDef
 struct SchemaRequest {                                           // needs SchemaDef
   using Mode = luxir::api::SchemaRequest_::Mode;
   std::string_view collection;
@@ -1038,13 +1051,16 @@ struct SchemaRequest {                                           // needs Schema
   std::optional<SchemaDef> schema;
   std::optional<ReplicaRequirement> wait_for_replicas;
   std::optional<uint64_t> wait_for_replicas_timeout_ms;
+  bool wait_for_bucket = false;
+  std::optional<uint64_t> wait_for_bucket_timeout_ms = {};
   Mode mode = Mode::SET;                                      // align 4 (enum)
 };
 struct CreateCollectionRequest {
   std::string_view name; std::optional<SchemaDef> schema; std::string_view tenant;
-  std::optional<ReplicaRequirement> wait_for_replicas; std::optional<uint64_t> wait_for_replicas_timeout_ms; };
+  std::optional<ReplicaRequirement> wait_for_replicas; std::optional<uint64_t> wait_for_replicas_timeout_ms;
+  bool wait_for_bucket = false; std::optional<uint64_t> wait_for_bucket_timeout_ms = {}; };
 struct CreateCollectionResponse {
-  std::string_view commit; std::string_view name; std::optional<ReplicaResult> replicas; };
+  std::string_view commit; std::string_view name; std::optional<ReplicaResult> replicas; std::optional<BucketResult> bucket = {}; };
 struct RenameCollectionRequest { std::string_view from; std::string_view to; std::string_view tenant; };
 struct RenameCollectionResponse { std::string_view from; std::string_view to; };
 struct SwapCollectionsRequest { std::string_view a; std::string_view b; std::string_view tenant; };
@@ -1467,7 +1483,7 @@ LUXIR_TD(Warning) LUXIR_TD(Error) LUXIR_TD(ExecutionProfile) LUXIR_TD(ExecutionP
 LUXIR_TD(ExecutionProfilePiece) LUXIR_TD(TermFilter) LUXIR_TD(FieldFacet) LUXIR_TD(CalendarGap) LUXIR_TD(RangeFacet)
 LUXIR_TD(QueryBucket) LUXIR_TD(QueryFacet)
 LUXIR_TD(Domain) LUXIR_TD(SearchResponse) LUXIR_TD(DocList) LUXIR_TD(FacetResult)
-LUXIR_TD(CollectionCommit) LUXIR_TD(ReplicaResult) LUXIR_TD(CommitParams) LUXIR_TD(UpdateRequest) LUXIR_TD(GetRequest) LUXIR_TD(DeleteRequest) LUXIR_TD(UpdateResponse) LUXIR_TD(Map)
+LUXIR_TD(CollectionCommit) LUXIR_TD(ReplicaResult) LUXIR_TD(BucketResult) LUXIR_TD(CommitParams) LUXIR_TD(UpdateRequest) LUXIR_TD(GetRequest) LUXIR_TD(DeleteRequest) LUXIR_TD(UpdateResponse) LUXIR_TD(Map)
 LUXIR_TD(Val) LUXIR_TD(ArrVal) LUXIR_TD(ArrStr) LUXIR_TD(ArrInt) LUXIR_TD(ArrFloat)
 LUXIR_TD(ArrDouble) LUXIR_TD(ArrBin) LUXIR_TD(ArrArrStr) LUXIR_TD(ArrArrInt) LUXIR_TD(ArrArrFloat)
 LUXIR_TD(ArrArrDouble) LUXIR_TD(Vector) LUXIR_TD(ArrVector)
@@ -1516,7 +1532,7 @@ LUXIR_ENTRY(Warning) LUXIR_ENTRY(Error) LUXIR_ENTRY(ExecutionProfile) LUXIR_ENTR
 LUXIR_ENTRY(ExecutionProfilePiece) LUXIR_ENTRY(TermFilter) LUXIR_ENTRY(FieldFacet)
 LUXIR_ENTRY(CalendarGap) LUXIR_ENTRY(RangeFacet) LUXIR_ENTRY(QueryBucket) LUXIR_ENTRY(QueryFacet)
 LUXIR_ENTRY(Domain) LUXIR_ENTRY(SearchResponse) LUXIR_ENTRY(DocList)
-LUXIR_ENTRY(FacetResult) LUXIR_ENTRY(CollectionCommit) LUXIR_ENTRY(ReplicaResult) LUXIR_ENTRY(CommitParams) LUXIR_ENTRY(UpdateRequest) LUXIR_ENTRY(GetRequest) LUXIR_ENTRY(DeleteRequest)
+LUXIR_ENTRY(FacetResult) LUXIR_ENTRY(CollectionCommit) LUXIR_ENTRY(ReplicaResult) LUXIR_ENTRY(BucketResult) LUXIR_ENTRY(CommitParams) LUXIR_ENTRY(UpdateRequest) LUXIR_ENTRY(GetRequest) LUXIR_ENTRY(DeleteRequest)
 LUXIR_ENTRY(UpdateResponse) LUXIR_ENTRY(Map)
 LUXIR_ENTRY(Val) LUXIR_ENTRY(ArrVal) LUXIR_ENTRY(ArrStr) LUXIR_ENTRY(ArrInt) LUXIR_ENTRY(ArrFloat)
 LUXIR_ENTRY(ArrDouble) LUXIR_ENTRY(ArrBin) LUXIR_ENTRY(ArrArrStr) LUXIR_ENTRY(ArrArrInt)

@@ -385,6 +385,13 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
 
 std::shared_ptr<ProtoUpdateMessage::Completion> ProtoUpdateMessage::takeCompletion(LuxirNode& node) {
   auto completed = std::make_shared<Completion>();
+  if (resultingCommit && req->commit && !result.errored()) {
+    auto options = CommitWaits::Options::from(*req->commit);
+    if (options) {
+      auto collection = target.name.empty() ? LuxirNode::target({}, req->collection) : target;
+      completed->wait = node.getCommitWaits().preparePublication(std::move(collection), *resultingCommit, options);
+    }
+  }
   completed->response = *finishResponse();
   auto errors = completed->response.errors;
   auto* copiedErrors = api::build::allocArray(completed->response.errors, errors.size(), *mr_);
@@ -393,12 +400,6 @@ std::shared_ptr<ProtoUpdateMessage::Completion> ProtoUpdateMessage::takeCompleti
   auto* copiedIds = api::build::allocArray(completed->response.ids, ids.size(), *mr_);
   std::copy(ids.begin(), ids.end(), copiedIds);
   completed->commit = resultingCommit;
-  if (resultingCommit && req->commit && req->commit->wait_for_replicas && !result.errored()) {
-    auto& waits = node.getCommitWaits();
-    auto collection = target.name.empty() ? LuxirNode::target({}, req->collection) : target;
-    completed->wait = waits.prepareReplicas(std::move(collection), *resultingCommit, *req->commit->wait_for_replicas,
-        waits.deadlineAfter(req->commit->wait_for_replicas_timeout_ms.value_or(30000)));
-  }
   completed->arena = std::move(mr_);
   req = nullptr;
   return completed;
@@ -409,9 +410,9 @@ void ProtoUpdateMessage::Completion::await(LuxirNode& node,
   auto self = shared_from_this();
   if (!wait) { delivery(std::move(self)); return; }
   auto& waits = node.getCommitWaits();
-  waits.awaitReplicas(std::move(*wait), stop,
-      [self, delivery = std::move(delivery)](api::ReplicaResult replicas) {
-        self->response.replicas = replicas;
+  waits.awaitPublication(std::move(*wait), stop,
+      [self, delivery = std::move(delivery)](CommitWaits::PublicationResult result) {
+        result.apply(self->response);
         delivery(self);
       });
 }

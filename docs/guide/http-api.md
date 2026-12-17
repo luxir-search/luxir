@@ -23,9 +23,9 @@ credentials. Administration and snapshot routes may name another tenant under
 | `POST /collections/{collection}/_delete` | Delete documents by ID (`{"ids":[...]}`). See [Delete by ID](indexing.md#delete-by-id). |
 | `GET /collections/{collection}/_schema` | Read the authored schema. |
 | `GET /collections/{collection}/_schema?view=resolved` | Read physical representations, bindings, and conservative schema coverage; HTTP only. |
-| `POST /collections/{collection}/_schema` | Set definitions or replace the schema; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers). |
+| `POST /collections/{collection}/_schema` | Set definitions or replace the schema; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers), `wait_for_bucket` for the [bucket](operations.md#bucket-sync-experimental). |
 | `GET /collections/_list` (or `POST`) | List collection names; `GET /collections` is a synonym. |
-| `POST /collections/_create` (or `PUT`) | Create a collection; body `{"name": "...", "schema": {...}}`; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers). |
+| `POST /collections/_create` (or `PUT`) | Create a collection; body `{"name": "...", "schema": {...}}`; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers), `wait_for_bucket` for the [bucket](operations.md#bucket-sync-experimental). |
 | `POST /collections/_rename` | Rename one collection; body `{"from":"old","to":"new"}`. The destination must be free. |
 | `POST /collections/_swap` | Exchange two collection names in one catalog update; body `{"a":"live","b":"staging"}`. |
 | `POST /collections/_delete` | Delete a collection and its stored data; body `{"name": "..."}`. |

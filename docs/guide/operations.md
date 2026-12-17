@@ -140,7 +140,18 @@ Configure the target separately with repeated
 the same endpoint, region and path-style options as the S3 reader. Open the
 published prefix using the read-only S3 backend above.
 
-Local commits return without waiting for the bucket. The default minimum interval
+Local commits return without waiting for the bucket by default. Set
+`commit.wait_for_bucket: true` or pass `?wait_for_bucket=true` on HTTP to wait
+for a bucket publication. Collection creation and gRPC schema updates put
+`wait_for_bucket` directly on the request. HTTP schema updates use the URL
+flag. The writer skips the snapshot interval for the requested generation,
+then verifies that CATALOG binds its incarnation. Use the returned
+commit token as `min_commit` on a reader under the collection's current name.
+The wait has its own deadline, `wait_for_bucket_timeout_ms` (30000 by default).
+Timeout or cancellation leaves the local commit intact and reports an outcome
+in `bucket`. A later rename or removal can change what the reader finds.
+
+The default minimum interval
 between published snapshots is 10 seconds (`--bucket-sync.interval-ms`). Node
 and collection stats include `bucket_sync`. Keep the journals beside the
 writer's local CATALOG and STATE for restart. Renames, swaps, and removals

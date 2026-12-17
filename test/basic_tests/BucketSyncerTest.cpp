@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "luxir/luxir_main.h"
 #include "luxir/server/BucketSyncer.h"
+#include "luxir/server/CommitWaits.h"
 #include "luxir/server/HttpServer.h"
+#include "luxir/server/GRPCServer.h"
 #include "luxir/server/Prometheus.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/Manifest.h"
@@ -13,6 +15,8 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 #include "test/CollectionHelper.h"
+#include "test/HttpReq.h"
+#include "test/GrpcClient.h"
 #include "test/LocalReq.h"
 #include "test/RamObjectStore.h"
 
@@ -548,6 +552,551 @@ protected:
     return catalog ? TenantCatalog::activeNames(TenantCatalog::decode(catalog->bytes)) : TenantCatalog::Names();
   }
 };
+
+using BucketOutcome = api::BucketResult::Outcome;
+
+struct WaitGate {
+  std::promise<void> entered;
+  std::future<void> ready = entered.get_future();
+  std::latch release{1};
+  std::atomic<bool> seen = false;
+
+  void hit(bool block = true) {
+    if (seen.exchange(true)) return;
+    entered.set_value();
+    if (block) release.wait();
+  }
+  void open() { if (!release.try_wait()) release.count_down(); }
+};
+
+class BucketWaitTest : public BucketCatalogTest {
+protected:
+  using Result = CommitWaits::PublicationResult;
+  CleanupTime time;
+  std::unique_ptr<HttpServer> httpServer;
+
+  void SetUp() override {
+    clock = time.clock();
+    config.bucket_sync.interval_ms = 600'000;
+  }
+
+  void serve() {
+    httpServer = std::make_unique<HttpServer>(*writer, 1, 0);
+    httpServer->start();
+  }
+
+  http::response<http::string_body> post(std::string_view url, std::string body,
+                                       std::string_view type = "application/json") {
+    return httpRequest(httpServer->getPort(), http::verb::post, url, std::move(body), type, 6s);
+  }
+
+  CommitId tip(CollectionId id = CollectionId::of("main")) {
+    return writer->getCollection(id)->getShard()->getSnapshots().snapshot()->id;
+  }
+
+  std::future<Result> wait(CommitId id, CollectionId name = CollectionId::of("main"), uint64_t timeout = 30000,
+                           std::optional<uint64_t> replicasTimeout = {}, std::stop_token stop = {}) {
+    auto result = std::make_shared<std::promise<Result>>();
+    auto& waits = writer->getCommitWaits();
+    CommitWaits::Options options;
+    options.bucket = true;
+    options.bucketTimeout = timeout;
+    if (replicasTimeout) {
+      options.replicas = api::ReplicaRequirement{uint32_t(1)};
+      options.replicasTimeout = replicasTimeout;
+    }
+    waits.awaitPublication(waits.preparePublication(std::move(name), std::move(id), options), stop,
+                           [result](auto outcome) { result->set_value(outcome); });
+    return result->get_future();
+  }
+
+  void seed() {
+    ASSERT_TRUE(index("main"));
+    auto reply = wait(tip());
+    ASSERT_EQ(std::future_status::ready, reply.wait_for(6s));
+    ASSERT_EQ(BucketOutcome::SATISFIED, reply.get().bucket->outcome);
+  }
+};
+
+TEST_F(BucketWaitTest, WaitBypassesIntervalAndReturnsAReadableCommitInJson) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  serve();
+  fixtureReader = ram->client();
+  auto clean = scope_guard([] { fixtureReader.reset(); });
+  LuxirNode reader(readerConfig(config, false), Mode::PULL);
+  auto remote = writer->getBucketSyncer()->status().remote;
+
+  ram->takeRequests();
+  auto plain = post("/collections/main/_update", R"({"docs":[{"id":"ordinary","text_w":"needle"}],"commit":{}})");
+  ASSERT_EQ(200, plain.result_int());
+  EXPECT_EQ(std::string::npos, plain.body().find("\"bucket\""));
+  EXPECT_EQ(remote, writer->getBucketSyncer()->status().remote);
+  for (const auto& request : ram->takeRequests()) EXPECT_FALSE(request.key.ends_with("/CATALOG"));
+  ASSERT_GT(tip().index_gen, remote);
+  auto zero = wait(tip(), CollectionId::of("main"), 0).get();
+  EXPECT_EQ(BucketOutcome::TIMED_OUT, zero.bucket->outcome);
+  EXPECT_EQ(remote, zero.bucket->generation);
+
+  // URL parameters also change a commit that only the body asks for.
+  std::string asks = R"({"docs":[],"commit":{"wait_for_bucket":true}})";
+  auto brief = post("/collections/main/_update?wait_for_bucket_timeout_ms=0", asks);
+  EXPECT_NE(std::string::npos, brief.body().find("\"outcome\":\"timed_out\"")) << brief.body();
+  auto declined = post("/collections/main/_update?wait_for_bucket=false", asks);
+  EXPECT_EQ(200, declined.result_int());
+  EXPECT_EQ(std::string::npos, declined.body().find("\"bucket\"")) << declined.body();
+
+  auto response = post("/collections/main/_update?wait_for_bucket=true",
+                       R"({"docs":[{"id":"waited","text_w":"needle"}],"commit":{"commit_within_ms":600000}})");
+  ASSERT_EQ(200, response.result_int()) << response.body();
+  std::pmr::monotonic_buffer_resource arena;
+  api::UpdateResponse result;
+  ASSERT_TRUE(api::read_json(result, response.body(), arena));
+  ASSERT_TRUE(result.bucket);
+  EXPECT_EQ(BucketOutcome::SATISFIED, result.bucket->outcome);
+  EXPECT_EQ(CommitId::parse(result.commit).index_gen, result.bucket->generation);
+  EXPECT_NE(std::string::npos, response.body().find("\"outcome\":\"satisfied\""));
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  HttpServer readServer(reader, 1, 0);
+  readServer.start();
+  auto read = httpRequest(readServer.getPort(), http::verb::get,
+      "/collections/main/_search?min_commit=" + std::string(result.commit) + "&min_commit_timeout_ms=0");
+  ASSERT_EQ(200, read.result_int()) << read.body();
+
+  for (bool inlineCommit : {false, true}) {
+    auto ndjson = inlineCommit
+        ? post("/collections/main/_update",
+               "{\"_update_\":{\"docs\":[{\"id\":\"inline\"}],\"commit\":{\"wait_for_bucket\":true}}}\n", "application/x-ndjson")
+        : post("/collections/main/_update?wait_for_bucket=true", "{\"id\":\"eof\"}\n", "application/x-ndjson");
+    ASSERT_EQ(200, ndjson.result_int());
+    EXPECT_NE(std::string::npos, ndjson.body().find("\"bucket\":{")) << ndjson.body();
+    EXPECT_NE(std::string::npos, ndjson.body().find("\"outcome\":\"satisfied\"")) << ndjson.body();
+    if (!inlineCommit) {
+      EXPECT_NE(std::string::npos, ndjson.body().find("\"commits\":{\"main\":"));
+    }
+  }
+  auto removed = post("/collections/main/_delete?wait_for_bucket=true", R"({"ids":["waited"]})");
+  EXPECT_EQ(200, removed.result_int());
+  EXPECT_NE(std::string::npos, removed.body().find("\"outcome\":\"satisfied\"")) << removed.body();
+  auto schema = post("/collections/main/_schema?wait_for_bucket=true", R"({"fields":{"n_i":{"type":"int"}}})");
+  EXPECT_EQ(200, schema.result_int()) << schema.body();
+  api::SchemaResponse schemaResult;
+  ASSERT_TRUE(api::read_json(schemaResult, schema.body(), arena));
+  ASSERT_TRUE(schemaResult.bucket);
+  EXPECT_EQ(BucketOutcome::SATISFIED, schemaResult.bucket->outcome);
+}
+
+TEST(BucketWaitVersity, ColdReaderAdmitsTheConfirmedCommit) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Temp dir;
+  auto prefix = "luxir-bucket-wait-" + newUuid() + '/';
+  auto config = writerConfig(dir.path, prefix, true, 600'000);
+  S3ObjectStore backend(testS3Options());
+  auto cleanup = scope_guard([&] { clean(backend, prefix); });
+  LuxirNode writer(config, Mode::PULL);
+  HttpServer server(writer, 1, 0);
+  server.start();
+  auto response = httpRequest(server.getPort(), http::verb::post, "/collections/main/_update?wait_for_bucket=true",
+                              R"({"docs":[{"id":"cold","text_w":"needle","title_s":"cold"}]})", "application/json", 6s);
+  ASSERT_EQ(200, response.result_int()) << response.body();
+  std::pmr::monotonic_buffer_resource arena;
+  api::UpdateResponse result;
+  ASSERT_TRUE(api::read_json(result, response.body(), arena));
+  ASSERT_TRUE(result.bucket);
+  EXPECT_EQ(BucketOutcome::SATISFIED, result.bucket->outcome);
+  LuxirNode reader(readerConfig(config, true), Mode::PULL);
+  HttpServer readServer(reader, 1, 0);
+  readServer.start();
+  auto read = httpRequest(readServer.getPort(), http::verb::get,
+      "/collections/main/_search?min_commit=" + std::string(result.commit) + "&min_commit_timeout_ms=0");
+  EXPECT_EQ(200, read.result_int()) << read.body();
+  EXPECT_EQ((std::vector<std::pair<std::string, std::string>>{{"cold", "cold"}}), searchRows(reader));
+}
+
+TEST_F(BucketWaitTest, GrpcRoundTripsBucketOptionsAndResults) {
+  open();
+  GRPCServer server(*writer, 1, 0);
+  std::thread serverThread([&] { server.run(); });
+  auto shutdown = scope_guard([&] { server.shutdown(); serverThread.join(); });
+  ASSERT_TRUE(server.waitForStart());
+  auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.getPort()), grpc::InsecureChannelCredentials());
+  auto call = [&](auto method, const auto& request, auto& reply) {
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + 6s);
+    return hppUnaryCall(channel.get(), method, &context, request, &reply);
+  };
+
+  api::CreateCollectionRequest request;
+  request.name = "rpc";
+  request.wait_for_bucket = true;
+  Reply<api::CreateCollectionResponse> created;
+  auto status = call(rpc::CreateCollection, request, created);
+  ASSERT_TRUE(status.ok()) << status.error_message();
+  ASSERT_TRUE(created.msg.bucket);
+  EXPECT_EQ(BucketOutcome::SATISFIED, created.msg.bucket->outcome);
+
+  api::UpdateRequest update;
+  update.collection = "rpc";
+  update.commit.emplace().wait_for_bucket = true;
+  Reply<api::UpdateResponse> updated;
+  status = call(rpc::Update, update, updated);
+  ASSERT_TRUE(status.ok()) << status.error_message();
+  ASSERT_TRUE(updated.msg.bucket);
+  EXPECT_EQ(BucketOutcome::SATISFIED, updated.msg.bucket->outcome);
+  EXPECT_EQ(CommitId::parse(updated.msg.commit).index_gen, updated.msg.bucket->generation);
+
+  api::SchemaRequest schema;
+  schema.collection = "rpc";
+  schema.schema.emplace();
+  schema.wait_for_bucket = true;
+  Reply<api::SchemaResponse> changed;
+  status = call(rpc::SetSchema, schema, changed);
+  ASSERT_TRUE(status.ok()) << status.error_message();
+  ASSERT_TRUE(changed.msg.bucket);
+  EXPECT_EQ(BucketOutcome::SATISFIED, changed.msg.bucket->outcome);
+}
+
+TEST_F(BucketWaitTest, FirstCommitWaitsForBindingAfterState) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  serve();
+  auto binding = std::make_shared<WaitGate>();
+  auto parked = std::make_shared<WaitGate>();
+  Signal::listen("bucketCatalogBeforeSwap", [binding](void*, void* value, void*) -> void* {
+    auto state = TenantCatalog::decode(*(std::string*)value);
+    if (TenantCatalog::activeNames(state).contains("new")) binding->hit();
+    return nullptr;
+  });
+  Signal::listen("bucketWaitParked", [parked](void*, void*, void*) -> void* { parked->hit(false); return nullptr; });
+  auto response = std::async(std::launch::async, [&] {
+    return post("/collections/_create", R"({"name":"new","wait_for_bucket":true})");
+  });
+  auto release = scope_guard([&] {
+    binding->open();
+    Signal::unlisten("bucketCatalogBeforeSwap");
+    Signal::unlisten("bucketWaitParked");
+  });
+  ASSERT_EQ(std::future_status::ready, binding->ready.wait_for(5s));
+  ASSERT_EQ(std::future_status::ready, parked->ready.wait_for(5s));
+  auto state = ram->getWhole("t/t0/i/" + tip(CollectionId::of("new")).incarnation + "/STATE", 4096);
+  ASSERT_TRUE(state);
+  EXPECT_FALSE(IncarnationState::decode({state->bytes, state->version}).value.tip.empty());
+  EXPECT_FALSE(names().contains("new"));
+  EXPECT_EQ(std::future_status::timeout, response.wait_for(0s));
+  binding->open();
+  auto read = response.get();
+  EXPECT_EQ(200, read.result_int()) << read.body();
+  EXPECT_NE(std::string::npos, read.body().find("\"outcome\":\"satisfied\""));
+  EXPECT_TRUE(names().contains("new"));
+}
+
+TEST_F(BucketWaitTest, ACloneThatTookTheCatalogFencesTheOriginalWait) {
+  Temp backup;
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  std::filesystem::copy(dir.path, backup.path, std::filesystem::copy_options::recursive);
+  auto clone = config;
+  clone.store.data_dir = backup.path;
+  auto offline = clone;
+  offline.bucket_sync.options.clear();
+  {
+    LuxirNode copy(offline, Mode::PULL);
+    copy.deleteCollection("main");
+  }
+  auto claim = std::make_shared<WaitGate>();
+  Signal::listen("bucketCatalogClaimed", [claim](void*, void*, void*) -> void* { claim->hit(false); return nullptr; });
+  auto unlisten = scope_guard([] { Signal::unlisten("bucketCatalogClaimed"); });
+  LuxirNode copy(clone, Mode::PULL, time.clock(), ram->client());
+  ASSERT_EQ(std::future_status::ready, claim->ready.wait_for(6s));
+  ASSERT_FALSE(names().contains("main"));
+  ASSERT_TRUE(index("main", "bytes without binding"));
+  auto reply = wait(tip());
+  ASSERT_EQ(std::future_status::ready, reply.wait_for(6s));
+  auto bucket = reply.get().bucket;
+  ASSERT_TRUE(bucket);
+  EXPECT_EQ(BucketOutcome::CANCELLED, bucket->outcome);
+  EXPECT_EQ("stopped", bucket->reason);
+  ASSERT_TRUE(bucket->generation);
+  EXPECT_LT(*bucket->generation, tip().index_gen);
+}
+
+TEST_F(BucketWaitTest, EqualIncarnationsUseSeparateTenantProofs) {
+  auto local = config;
+  local.bucket_sync.options.clear();
+  const CollectionId other{"other", "main"};
+  {
+    LuxirNode preparation(local, Mode::PULL);
+    ASSERT_TRUE(add(preparation, "seed"));
+    auto id = preparation.getCollection("main")->getShard()->getSnapshots().snapshot()->id.incarnation;
+    auto& catalog = preparation.collections().catalog(other.tenant);
+    catalog.reserve(other.name, id);
+    std::filesystem::copy(dir.path / "t/t0/i" / id, dir.path / "t/other/i" / id,
+                          std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
+    catalog.activate(other.name, id);
+  }
+  open();
+  ASSERT_EQ(tip().incarnation, tip(other).incarnation);
+  auto first = wait(tip());
+  ASSERT_EQ(std::future_status::ready, first.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::SATISFIED, first.get().bucket->outcome);
+
+  auto zero = wait(tip(other), other, 0).get();
+  EXPECT_EQ(BucketOutcome::TIMED_OUT, zero.bucket->outcome);
+  EXPECT_FALSE(zero.bucket->generation);
+  auto second = wait(tip(other), other);
+  ASSERT_EQ(std::future_status::ready, second.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::SATISFIED, second.get().bucket->outcome);
+}
+
+TEST_F(BucketWaitTest, WantsDuringUploadCoverNewerCommitsAndFollowMoves) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  writer->createCollection("peer");
+  auto peer = wait(tip(CollectionId::of("peer")), CollectionId::of("peer"));
+  ASSERT_EQ(std::future_status::ready, peer.wait_for(6s));
+  ASSERT_EQ(BucketOutcome::SATISFIED, peer.get().bucket->outcome);
+  auto paused = std::make_shared<WaitGate>();
+  Signal::listen("bucketFileUploading", [paused](void*, void*, void*) -> void* { paused->hit(); return nullptr; });
+  auto cleanup = scope_guard([&] { paused->open(); Signal::unlisten("bucketFileUploading"); });
+  ASSERT_TRUE(index("main", "first"));
+  auto first = wait(tip());
+  ASSERT_EQ(std::future_status::ready, paused->ready.wait_for(6s));
+  ASSERT_TRUE(index("main", "second"));
+  auto second = wait(tip());
+  writer->renameCollection(CollectionId::of("main"), CollectionId::of("moved"));
+  writer->swapCollections(CollectionId::of("moved"), CollectionId::of("peer"));
+  EXPECT_EQ(std::future_status::timeout, first.wait_for(0s));
+  EXPECT_EQ(std::future_status::timeout, second.wait_for(0s));
+  paused->open();
+  ASSERT_EQ(std::future_status::ready, second.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::SATISFIED, second.get().bucket->outcome);
+  ASSERT_EQ(std::future_status::ready, first.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::SATISFIED, first.get().bucket->outcome);
+
+  auto impossible = tip(CollectionId::of("peer"));
+  ++impossible.index_gen;
+  auto removed = wait(impossible, CollectionId::of("peer"));
+  writer->deleteCollection("peer");
+  ASSERT_EQ(std::future_status::ready, removed.wait_for(6s));
+  auto result = removed.get().bucket;
+  EXPECT_EQ(BucketOutcome::CANCELLED, result->outcome);
+  EXPECT_EQ("removed", result->reason);
+}
+
+TEST_F(BucketWaitTest, WantDuringBackoffKeepsTheRetryDeadline) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  auto key = "t/t0/i/" + tip().incarnation + "/STATE";
+  auto schedule = std::make_shared<std::promise<LuxirNode::Clock::time_point>>();
+  auto due = schedule->get_future();
+  std::atomic<bool> fail = true;
+  std::atomic<LuxirNode::Clock::duration::rep> secondAttempt = 0;
+  Signal::listen("ramObjectBeforePut", [&](void*, void* data, void*) -> void* {
+    auto& put = *(RamObjectStore::PutAttempt*)data;
+    if (put.key != key) return nullptr;
+    if (fail.exchange(false)) return &fail;
+    auto zero = LuxirNode::Clock::duration::rep(0);
+    secondAttempt.compare_exchange_strong(zero, LuxirNode::Clock::now().time_since_epoch().count());
+    return nullptr;
+  });
+  std::atomic<bool> retryScheduled = false;
+  Signal::listen("bucketSyncRetryScheduled", [&, schedule](void*, void* data, void*) -> void* {
+    if (!retryScheduled.exchange(true)) schedule->set_value(*(LuxirNode::Clock::time_point*)data);
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    writer.reset();
+    Signal::unlisten("ramObjectBeforePut");
+    Signal::unlisten("bucketSyncRetryScheduled");
+  });
+
+  ASSERT_TRUE(index("main", "retry"));
+  auto first = wait(tip());
+  ASSERT_EQ(std::future_status::ready, due.wait_for(6s));
+  auto scheduled = due.get();
+  ASSERT_TRUE(index("main", "during backoff"));
+  auto second = wait(tip());
+  ASSERT_EQ(std::future_status::ready, second.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::SATISFIED, second.get().bucket->outcome);
+  EXPECT_GE(secondAttempt.load(), scheduled.time_since_epoch().count());
+  ASSERT_EQ(std::future_status::ready, first.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::SATISFIED, first.get().bucket->outcome);
+}
+
+class BucketWaitReplayTest : public BucketWaitTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(BucketWaitReplayTest, LostReplyDoesNotProvePublicationUntilRestartResolvesIt) {
+  bool catalog = GetParam();
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  std::string key = catalog ? "t/t0/CATALOG" : "t/t0/i/" + tip().incarnation + "/STATE";
+  auto lost = std::make_shared<WaitGate>();
+  Signal::listen("ramObjectAfterPut", [&, lost](void*, void* value, void*) -> void* {
+    auto& attempt = *(RamObjectStore::PutAttempt*)value;
+    if (attempt.key != key) return nullptr;
+    if (catalog) {
+      auto text = std::string_view((const char*)attempt.bytes.data(), attempt.bytes.size());
+      if (!TenantCatalog::activeNames(TenantCatalog::decode(text)).contains("pending")) return nullptr;
+    }
+    lost->hit(false);
+    return lost.get();
+  });
+  Signal::listen("ramObjectBeforeWhole", [&, lost](void*, void* value, void*) -> void* {
+    return *(std::string_view*)value == key && lost->seen.load() ? lost.get() : nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    writer.reset();
+    Signal::unlisten("ramObjectAfterPut");
+    Signal::unlisten("ramObjectBeforeWhole");
+  });
+  auto name = CollectionId::of(catalog ? "pending" : "main");
+  ASSERT_TRUE(index(name.name, "lost"));
+  auto id = tip(name);
+  auto pending = wait(id, name);
+  ASSERT_EQ(std::future_status::ready, lost->ready.wait_for(6s));
+  EXPECT_EQ(std::future_status::timeout, pending.wait_for(0s));
+  writer.reset();
+  auto cancelled = pending.get().bucket;
+  EXPECT_EQ(BucketOutcome::CANCELLED, cancelled->outcome);
+  EXPECT_EQ("shutting down", cancelled->reason);
+
+  Signal::unlisten("ramObjectAfterPut");
+  Signal::unlisten("ramObjectBeforeWhole");
+  open();
+  auto replay = wait(id, name);
+  ASSERT_EQ(std::future_status::ready, replay.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::SATISFIED, replay.get().bucket->outcome);
+}
+INSTANTIATE_TEST_SUITE_P(Control, BucketWaitReplayTest, testing::Bool(),
+                         [](const auto& param) { return param.param ? "Catalog" : "State"; });
+
+TEST_F(BucketWaitTest, BothHttpWaitsFinishIndependentlyInEitherOrder) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  serve();
+  for (bool bucketFirst : {false, true}) {
+    auto blocked = std::make_shared<WaitGate>();
+    auto parked = std::make_shared<WaitGate>();
+    Signal::listen("bucketManifest", [blocked](void*, void*, void*) -> void* { blocked->hit(); return nullptr; });
+    Signal::listen("bucketWaitParked", [parked](void*, void*, void*) -> void* { parked->hit(false); return nullptr; });
+    auto request = std::async(std::launch::async, [&] {
+      auto body = std::format(R"({{"commit":{{"wait_for_replicas":{{"count":1}},"wait_for_replicas_timeout_ms":{},"wait_for_bucket":true,"wait_for_bucket_timeout_ms":{}}}}})",
+                              bucketFirst ? 5000 : 1000, bucketFirst ? 1000 : 5000);
+      return post("/collections/main/_update", body);
+    });
+    auto release = scope_guard([&] {
+      blocked->open();
+      Signal::unlisten("bucketManifest");
+      Signal::unlisten("bucketWaitParked");
+    });
+    ASSERT_EQ(std::future_status::ready, parked->ready.wait_for(6s));
+    ASSERT_EQ(std::future_status::ready, blocked->ready.wait_for(6s));
+    time.advance(1000);
+    writer->getCommitWaits().poll();
+    EXPECT_EQ(std::future_status::timeout, request.wait_for(0s));
+    if (bucketFirst) writer->getReplication().installed({"follower", "t0", "main", tip().token()});
+    else blocked->open();
+    auto response = request.get();
+    ASSERT_EQ(200, response.result_int()) << response.body();
+    std::pmr::monotonic_buffer_resource arena;
+    api::UpdateResponse result;
+    ASSERT_TRUE(api::read_json(result, response.body(), arena));
+    ASSERT_TRUE(result.replicas);
+    ASSERT_TRUE(result.bucket);
+    using ReplicaOutcome = api::ReplicaResult::Outcome;
+    EXPECT_EQ(bucketFirst ? ReplicaOutcome::SATISFIED : ReplicaOutcome::TIMED_OUT, result.replicas->outcome);
+    EXPECT_EQ(bucketFirst ? BucketOutcome::TIMED_OUT : BucketOutcome::SATISFIED, result.bucket->outcome);
+  }
+}
+
+TEST_F(BucketWaitTest, DisconnectCancelsBothWaits) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  serve();
+  auto blocked = std::make_shared<WaitGate>();
+  auto parked = std::make_shared<WaitGate>();
+  auto replicas = std::make_shared<std::promise<api::ReplicaResult>>();
+  auto bucket = std::make_shared<std::promise<api::BucketResult>>();
+  Signal::listen("bucketManifest", [blocked](void*, void*, void*) -> void* { blocked->hit(); return nullptr; });
+  Signal::listen("bucketWaitParked", [parked](void*, void*, void*) -> void* { parked->hit(false); return nullptr; });
+  Signal::listen("replicaWaitCompleted", [replicas](void* value, void*, void*) -> void* {
+    replicas->set_value(*(api::ReplicaResult*)value); return nullptr;
+  });
+  Signal::listen("bucketWaitCompleted", [bucket](void* value, void*, void*) -> void* {
+    bucket->set_value(*(api::BucketResult*)value); return nullptr;
+  });
+  auto release = scope_guard([&] {
+    blocked->open();
+    for (auto name : {"bucketManifest", "bucketWaitParked", "replicaWaitCompleted", "bucketWaitCompleted"}) {
+      Signal::unlisten(name);
+    }
+  });
+  net::io_context io;
+  tcp::socket socket(io);
+  socket.connect({net::ip::make_address("127.0.0.1"), (unsigned short)httpServer->getPort()});
+  http::request<http::string_body> request(http::verb::post, "/collections/main/_update", 11);
+  request.body() = R"({"commit":{"wait_for_bucket":true,"wait_for_replicas":{"count":1}}})";
+  request.prepare_payload();
+  http::write(socket, request);
+  ASSERT_EQ(std::future_status::ready, parked->ready.wait_for(6s));
+  socket.set_option(net::socket_base::linger(true, 0));
+  socket.close();
+  auto bucketResult = bucket->get_future();
+  auto replicaResult = replicas->get_future();
+  ASSERT_EQ(std::future_status::ready, bucketResult.wait_for(6s));
+  ASSERT_EQ(std::future_status::ready, replicaResult.wait_for(6s));
+  EXPECT_EQ(BucketOutcome::CANCELLED, bucketResult.get().outcome);
+  EXPECT_EQ(api::ReplicaResult::Outcome::CANCELLED, replicaResult.get().outcome);
+}
+
+TEST_F(BucketWaitTest, ShutdownFinishesBothWaitsOnce) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  auto future = tip();
+  ++future.index_gen;
+  auto result = wait(future, CollectionId::of("main"), 30000, 30000);
+  ASSERT_EQ(std::future_status::timeout, result.wait_for(0s));
+  writer.reset();
+  ASSERT_EQ(std::future_status::ready, result.wait_for(6s));
+  auto outcome = result.get();
+  EXPECT_EQ(BucketOutcome::CANCELLED, outcome.bucket->outcome);
+  EXPECT_EQ("shutting down", outcome.bucket->reason);
+  EXPECT_EQ(api::ReplicaResult::Outcome::CANCELLED, outcome.replicas->outcome);
+}
+
+TEST_F(BucketWaitTest, RefusedWithoutSyncBeforeCreationOrReadingAnNdjsonBody) {
+  config.bucket_sync.options.clear();
+  open();
+  serve();
+  auto update = post("/collections/missing/_update",
+                     R"({"docs":[{"id":"not_created"}],"commit":{"wait_for_bucket":true}})");
+  EXPECT_EQ(400, update.result_int()) << update.body();
+  EXPECT_THROW(writer->getCollection("missing"), CollectionNotFoundError);
+  auto create = post("/collections/_create", R"({"name":"not_created","wait_for_bucket":true})");
+  EXPECT_EQ(400, create.result_int()) << create.body();
+  EXPECT_THROW(writer->getCollection("not_created"), CollectionNotFoundError);
+  auto schema = post("/collections/also_missing/_schema?wait_for_bucket=true", R"({"fields":{"n_i":{"type":"int"}}})");
+  EXPECT_EQ(400, schema.result_int()) << schema.body();
+  EXPECT_THROW(writer->getCollection("also_missing"), CollectionNotFoundError);
+
+  net::io_context io;
+  beast::tcp_stream stream(io);
+  stream.connect({net::ip::make_address("127.0.0.1"), (unsigned short)httpServer->getPort()});
+  std::string_view headers = "POST /collections/stream/_update?wait_for_bucket=true HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: application/x-ndjson\r\nContent-Length: 4000\r\n"
+      "Expect: 100-continue\r\n\r\n";
+  net::write(stream, net::buffer(headers));
+  stream.expires_after(6s);
+  beast::flat_buffer buffer;
+  http::response<http::string_body> response;
+  beast::error_code error;
+  http::async_read(stream, buffer, response, [&](beast::error_code ec, size_t) { error = ec; });
+  io.run();
+  ASSERT_FALSE(error) << error.message();
+  EXPECT_EQ(400, response.result_int()) << response.body();
+  EXPECT_NE(std::string::npos, response.body().find("bucket_sync_disabled"));
+  EXPECT_THROW(writer->getCollection("stream"), CollectionNotFoundError);
+}
 
 class BucketCleanupFaults : public BucketCatalogTest, public testing::WithParamInterface<bool> {};
 

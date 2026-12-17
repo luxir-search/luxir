@@ -1366,6 +1366,10 @@ message CommitParams {
   ReplicaRequirement wait_for_replicas = 5;
   // Visibility wait deadline. Absent defaults to 30000; timeout never undoes commit.
   optional uint64 wait_for_replicas_timeout_ms = 6;
+  // Forces an immediate commit and waits for its incarnation to be visible in the bucket.
+  bool wait_for_bucket = 7;
+  // Absent defaults to 30000. Zero checks existing proof without requesting publication.
+  optional uint64 wait_for_bucket_timeout_ms = 8;
 }
 
 // Exactly one requirement is required, including an explicit count of zero.
@@ -1389,12 +1393,25 @@ message ReplicaResult {
   optional Outcome outcome = 3; // independent of local commit success
 }
 
+message BucketResult {
+  enum Outcome {
+    SATISFIED = 0;
+    TIMED_OUT = 1;
+    CANCELLED = 2;
+  }
+  // Latest generation proven visible for the incarnation, if any.
+  optional uint64 generation = 1;
+  optional Outcome outcome = 2; // independent of local commit success
+  string reason = 3; // on cancellation: removed, stopped, on hold, or shutting down
+}
+
 message CollectionCommit {
   // Durable snapshot identity, retained even if the replica wait fails.
   string commit = 1;
   ReplicaResult replicas = 2;
   // Local commit failure for this collection.
   Error error = 3;
+  BucketResult bucket = 4;
 }
 
 // Index or delete documents, with an optional commit.
@@ -1550,6 +1567,7 @@ message UpdateResponse {
   // commit and replica wait. Excludes serializing, queueing, and sending the
   // response. HTTP NDJSON stream acknowledgments do not carry this field.
   uint64 took_us = 11;
+  BucketResult bucket = 12;
 }
 
 
@@ -1722,12 +1740,16 @@ message CreateCollectionRequest {
   // collection, since none serves the new one yet.
   ReplicaRequirement wait_for_replicas = 4;
   optional uint64 wait_for_replicas_timeout_ms = 5; // absent = 30000
+  // As CommitParams.wait_for_bucket.
+  bool wait_for_bucket = 6;
+  optional uint64 wait_for_bucket_timeout_ms = 7; // absent = 30000
 }
 
 message CreateCollectionResponse {
   string commit = 2; // exact snapshot published by creation
   string name = 1;
   ReplicaResult replicas = 3;
+  BucketResult bucket = 4;
 }
 
 message DeleteCollectionRequest {
@@ -3212,6 +3234,9 @@ message SchemaRequest {
   // Updates only: as CommitParams.wait_for_replicas.
   ReplicaRequirement wait_for_replicas = 5;
   optional uint64 wait_for_replicas_timeout_ms = 6; // absent = 30000
+  // Updates only: as CommitParams.wait_for_bucket.
+  bool wait_for_bucket = 7;
+  optional uint64 wait_for_bucket_timeout_ms = 8; // absent = 30000
 }
 
 message SchemaResponse {
@@ -3221,4 +3246,5 @@ message SchemaResponse {
   // Settings a schema update dropped without naming them, e.g.
   // "index_sort_cleared" when a REPLACE_ALL omits the current index_sort.
   repeated Warning warnings = 4;
+  BucketResult bucket = 5;
 }

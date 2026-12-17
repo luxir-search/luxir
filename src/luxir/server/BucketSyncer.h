@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -14,7 +15,9 @@
 
 namespace luxir {
 
+namespace api { struct BucketResult; }
 struct BucketSyncConfig;
+struct CommitId;
 class CommitSnapshotRegistry;
 class Collections;
 
@@ -50,18 +53,27 @@ private:
   unsigned copying = 0;
   unsigned copyingBulk = 0; // Leave a replica coordinator for small snapshots.
   Status targetStatus;
+  bool closing = false;
+  std::function<void(std::optional<std::string_view>)> publicationChanged; // Called outside the scheduler mutex.
   BucketCleanup cleanup;
   std::jthread thread;
 
   void run(std::stop_token stop);
   void work(Target& target, std::stop_token stop);
   void cleanupReady(std::string_view path);
+  void notifyPublication(std::optional<std::string_view> tenant = {});
   Status collectionStatus(const CollectionId& id, std::string_view incarnation, uint64_t generation);
 public:
   BucketSyncer(Collections& collections, const BucketSyncConfig& config, BucketCleanup::Now now,
                std::shared_ptr<ObjectStore> client = {});
   ~BucketSyncer();
   void start();
+  void onPublication(std::function<void(std::optional<std::string_view>)> changed) {
+    publicationChanged = std::move(changed);
+  }
+  api::BucketResult publication(std::string_view tenant, const CommitId& commit);
+  void want(std::string_view tenant, const CommitId& commit);
+  void unwant(std::string_view tenant, const CommitId& commit);
   void stop() noexcept;
   void changed(std::string_view tenant) noexcept; // Names or collections of a tenant changed.
   void updated(const CollectionId& id, const CommitSnapshotRegistry* registry) noexcept;

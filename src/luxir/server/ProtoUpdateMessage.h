@@ -66,10 +66,8 @@ public:
       const auto& params = *req->commit;
       commit_within_ms = (int64_t)std::min<uint64_t>(
           params.commit_within_ms, (uint64_t)std::numeric_limits<int64_t>::max());
-      if (params.wait_for_replicas.has_value()) {
-        ReplicationSource::validate(*params.wait_for_replicas);
-        commit_within_ms = 0;
-      }
+      if (params.wait_for_replicas) ReplicationSource::validate(*params.wait_for_replicas);
+      if (params.wait_for_replicas || params.wait_for_bucket) commit_within_ms = 0;
       waitForMerges = params.wait_for_merges;
       constexpr uint32_t maxInt32 = (uint32_t)std::numeric_limits<int32_t>::max();
       maxSegments = params.max_segments > maxInt32
@@ -125,12 +123,12 @@ public:
   bool metricFailed() const { return response && response->status == ResponseStatus::ERROR; }
 
   // This owns only response data and a copied wait specification. The transport
-  // releases its request and message before starting the replica wait.
+  // releases its request and message before starting publication waits.
   struct Completion : std::enable_shared_from_this<Completion> {
     std::unique_ptr<std::pmr::monotonic_buffer_resource> arena;
     ResponseProto response;
     std::optional<CommitId> commit;
-    std::optional<CommitWaits::ReplicaWait> wait;
+    std::optional<CommitWaits::Publication> wait;
     void await(LuxirNode& node, std::function<void(std::shared_ptr<Completion>)> delivery, std::stop_token stop = {});
   };
   std::shared_ptr<Completion> takeCompletion(LuxirNode& node);

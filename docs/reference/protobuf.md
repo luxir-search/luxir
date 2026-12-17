@@ -80,6 +80,7 @@ defaults and constraints are described in the comments and guides.
 - [`BooleanQuery`](#message-luxir.booleanquery)
 - [`BoostQuery`](#message-luxir.boostquery)
 - [`BucketCleanupStatus`](#message-luxir.bucketcleanupstatus)
+- [`BucketResult`](#message-luxir.bucketresult)
 - [`BucketSyncStatus`](#message-luxir.bucketsyncstatus)
 - [`CacheControlRequest`](#message-luxir.cachecontrolrequest)
 - [`CacheControlResponse`](#message-luxir.cachecontrolresponse)
@@ -483,6 +484,18 @@ Removal of superseded files and deleted collections from the bucket, since start
 | <a id="field-luxir.bucketcleanupstatus.bytes_removed"></a>[`bytes_removed`](#field-luxir.bucketcleanupstatus.bytes_removed) | 2 | `uint64` | singular |  |
 | <a id="field-luxir.bucketcleanupstatus.last_error"></a>[`last_error`](#field-luxir.bucketcleanupstatus.last_error) | 3 | `string` | singular | kept after a later success |
 
+<a id="message-luxir.bucketresult"></a>
+
+### luxir.BucketResult
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.bucketresult.generation"></a>[`generation`](#field-luxir.bucketresult.generation) | 1 | `uint64` | optional | Latest generation proven visible for the incarnation, if any. |
+| <a id="field-luxir.bucketresult.outcome"></a>[`outcome`](#field-luxir.bucketresult.outcome) | 2 | [`BucketResult.Outcome`](#enum-luxir.bucketresult.outcome) | optional | independent of local commit success |
+| <a id="field-luxir.bucketresult.reason"></a>[`reason`](#field-luxir.bucketresult.reason) | 3 | `string` | singular | on cancellation: removed, stopped, on hold, or shutting down |
+
 <a id="message-luxir.bucketsyncstatus"></a>
 
 ### luxir.BucketSyncStatus
@@ -775,6 +788,7 @@ Engine work that reached this collection since it was opened. The node's Service
 | <a id="field-luxir.collectioncommit.commit"></a>[`commit`](#field-luxir.collectioncommit.commit) | 1 | `string` | singular | Durable snapshot identity, retained even if the replica wait fails. |
 | <a id="field-luxir.collectioncommit.replicas"></a>[`replicas`](#field-luxir.collectioncommit.replicas) | 2 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
 | <a id="field-luxir.collectioncommit.error"></a>[`error`](#field-luxir.collectioncommit.error) | 3 | [`Error`](#message-luxir.error) | singular | Local commit failure for this collection. |
+| <a id="field-luxir.collectioncommit.bucket"></a>[`bucket`](#field-luxir.collectioncommit.bucket) | 4 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.collectionstats"></a>
 
@@ -836,6 +850,8 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.commitparams.max_segments"></a>[`max_segments`](#field-luxir.commitparams.max_segments) | 4 | `uint32` | singular | Merge down so the data visible at this commit resides in at most this many segments. 0 (default) = no forced merging. The response is not sent until the merged index is durably published: at return, everything this commit made visible lives in &lt;= max\_segments segments (concurrent ingestion after this commit may add new segments; they are not covered by the promise). The response waits for the merged layout even when commit\_within\_ms is positive. |
 | <a id="field-luxir.commitparams.wait_for_replicas"></a>[`wait_for_replicas`](#field-luxir.commitparams.wait_for_replicas) | 5 | [`ReplicaRequirement`](#message-luxir.replicarequirement) | singular | Forces an immediate commit. All captures live followers at commit completion; members that go non-live stop counting. |
 | <a id="field-luxir.commitparams.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.commitparams.wait_for_replicas_timeout_ms) | 6 | `uint64` | optional | Visibility wait deadline. Absent defaults to 30000; timeout never undoes commit. |
+| <a id="field-luxir.commitparams.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.commitparams.wait_for_bucket) | 7 | `bool` | singular | Forces an immediate commit and waits for its incarnation to be visible in the bucket. |
+| <a id="field-luxir.commitparams.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.commitparams.wait_for_bucket_timeout_ms) | 8 | `uint64` | optional | Absent defaults to 30000. Zero checks existing proof without requesting publication. |
 
 <a id="message-luxir.constantscorequery"></a>
 
@@ -879,6 +895,8 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.createcollectionrequest.tenant"></a>[`tenant`](#field-luxir.createcollectionrequest.tenant) | 3 | `string` | singular | Administration only: the owning tenant. Empty is the caller's tenant (the default tenant until credentials carry one). |
 | <a id="field-luxir.createcollectionrequest.wait_for_replicas"></a>[`wait_for_replicas`](#field-luxir.createcollectionrequest.wait_for_replicas) | 4 | [`ReplicaRequirement`](#message-luxir.replicarequirement) | singular | All counts live followers subscribed to the tenant that serve any collection, since none serves the new one yet. |
 | <a id="field-luxir.createcollectionrequest.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.createcollectionrequest.wait_for_replicas_timeout_ms) | 5 | `uint64` | optional | absent = 30000 |
+| <a id="field-luxir.createcollectionrequest.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.createcollectionrequest.wait_for_bucket) | 6 | `bool` | singular | As CommitParams.wait\_for\_bucket. |
+| <a id="field-luxir.createcollectionrequest.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.createcollectionrequest.wait_for_bucket_timeout_ms) | 7 | `uint64` | optional | absent = 30000 |
 
 <a id="message-luxir.createcollectionresponse"></a>
 
@@ -891,6 +909,7 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.createcollectionresponse.commit"></a>[`commit`](#field-luxir.createcollectionresponse.commit) | 2 | `string` | singular | exact snapshot published by creation |
 | <a id="field-luxir.createcollectionresponse.name"></a>[`name`](#field-luxir.createcollectionresponse.name) | 1 | `string` | singular |  |
 | <a id="field-luxir.createcollectionresponse.replicas"></a>[`replicas`](#field-luxir.createcollectionresponse.replicas) | 3 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
+| <a id="field-luxir.createcollectionresponse.bucket"></a>[`bucket`](#field-luxir.createcollectionresponse.bucket) | 4 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.deletecollectionrequest"></a>
 
@@ -2398,6 +2417,8 @@ A merge writes its documents sorted by these keys, first key most significant: p
 | <a id="field-luxir.schemarequest.schema"></a>[`schema`](#field-luxir.schemarequest.schema) | 3 | [`SchemaDef`](#message-luxir.schemadef) | singular |  |
 | <a id="field-luxir.schemarequest.wait_for_replicas"></a>[`wait_for_replicas`](#field-luxir.schemarequest.wait_for_replicas) | 5 | [`ReplicaRequirement`](#message-luxir.replicarequirement) | singular | Updates only: as CommitParams.wait\_for\_replicas. |
 | <a id="field-luxir.schemarequest.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.schemarequest.wait_for_replicas_timeout_ms) | 6 | `uint64` | optional | absent = 30000 |
+| <a id="field-luxir.schemarequest.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.schemarequest.wait_for_bucket) | 7 | `bool` | singular | Updates only: as CommitParams.wait\_for\_bucket. |
+| <a id="field-luxir.schemarequest.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.schemarequest.wait_for_bucket_timeout_ms) | 8 | `uint64` | optional | absent = 30000 |
 
 <a id="message-luxir.schemaresponse"></a>
 
@@ -2411,6 +2432,7 @@ A merge writes its documents sorted by these keys, first key most significant: p
 | <a id="field-luxir.schemaresponse.schema"></a>[`schema`](#field-luxir.schemaresponse.schema) | 1 | [`SchemaDef`](#message-luxir.schemadef) | singular | the resulting schema after the operation |
 | <a id="field-luxir.schemaresponse.replicas"></a>[`replicas`](#field-luxir.schemaresponse.replicas) | 3 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
 | <a id="field-luxir.schemaresponse.warnings"></a>[`warnings`](#field-luxir.schemaresponse.warnings) | 4 | [`Warning`](#message-luxir.warning) | repeated | Settings a schema update dropped without naming them, e.g. "index\_sort\_cleared" when a REPLACE\_ALL omits the current index\_sort. |
+| <a id="field-luxir.schemaresponse.bucket"></a>[`bucket`](#field-luxir.schemaresponse.bucket) | 5 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.scrubstats"></a>
 
@@ -2966,6 +2988,7 @@ The response to an update request. In streaming mode the server sends exactly on
 | <a id="field-luxir.updateresponse.replicas"></a>[`replicas`](#field-luxir.updateresponse.replicas) | 9 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
 | <a id="field-luxir.updateresponse.commits"></a>[`commits`](#field-luxir.updateresponse.commits) | 10 | map&lt;`string`, [`CollectionCommit`](#message-luxir.collectioncommit)&gt; | map | NDJSON URL EOF commit outcomes, including for a single collection. Any collection error sets the response status to ERROR and a top-level error; every admitted collection outcome is retained. HTTP status remains 200. |
 | <a id="field-luxir.updateresponse.took_us"></a>[`took_us`](#field-luxir.updateresponse.took_us) | 11 | `uint64` | singular | Server-side wall time in microseconds from receipt of the complete request message until its response is ready to serialize, including parsing and any commit and replica wait. Excludes serializing, queueing, and sending the response. HTTP NDJSON stream acknowledgments do not carry this field. |
+| <a id="field-luxir.updateresponse.bucket"></a>[`bucket`](#field-luxir.updateresponse.bucket) | 12 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.updateresponse.docerror"></a>
 
@@ -3105,6 +3128,7 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 
 ## Enums
 
+- [`BucketResult.Outcome`](#enum-luxir.bucketresult.outcome)
 - [`CalendarGap.Unit`](#enum-luxir.calendargap.unit)
 - [`Collapse.MissingPolicy`](#enum-luxir.collapse.missingpolicy)
 - [`DocFormat`](#enum-luxir.docformat)
@@ -3138,6 +3162,18 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`VectorAnnDef.Codec`](#enum-luxir.vectoranndef.codec)
 - [`VectorEncoding`](#enum-luxir.vectorencoding)
 - [`VectorMetric`](#enum-luxir.vectormetric)
+
+<a id="enum-luxir.bucketresult.outcome"></a>
+
+### luxir.BucketResult.Outcome
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.bucketresult.outcome.satisfied"></a>[`SATISFIED`](#value-luxir.bucketresult.outcome.satisfied) | 0 |  |
+| <a id="value-luxir.bucketresult.outcome.timed_out"></a>[`TIMED_OUT`](#value-luxir.bucketresult.outcome.timed_out) | 1 |  |
+| <a id="value-luxir.bucketresult.outcome.cancelled"></a>[`CANCELLED`](#value-luxir.bucketresult.outcome.cancelled) | 2 |  |
 
 <a id="enum-luxir.calendargap.unit"></a>
 
