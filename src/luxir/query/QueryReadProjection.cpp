@@ -8,7 +8,9 @@
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/DisMaxQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
+#include "luxir/query/FuzzyQuery.h"
 #include "luxir/query/MinScoreQuery.h"
+#include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/ToParentQuery.h"
@@ -23,6 +25,17 @@ void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, i
   uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
   for (auto term : getTerms()) reads.term(planning, getField(), term, products);
   if (storedSource) reads.child(storedSource->conjunction, planning, flags, multiplier);
+}
+
+// A scan reads the field's dictionary whole. The terms it finds, and their
+// postings, are known only after the scan, so they are read on demand.
+void MultiTermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  if (scansDictionary()) reads.field(planning, field, TERM_DICTIONARY);
+  else reads.undeclared(*this);
+}
+
+void FuzzyQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  reads.field(planning, field, TERM_DICTIONARY);
 }
 
 void BoostQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
