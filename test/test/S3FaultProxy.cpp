@@ -6,6 +6,7 @@
 #include <boost/asio.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
+#include <charconv>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -95,11 +96,11 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
       self->request.resize(bytes);
       net::buffer_copy(net::buffer(self->request), self->header.data(), bytes);
       self->header.consume(bytes);
-      self->dispatch();
+      self->readRequestBody();
     });
   }
 
-  void dispatch() {
+  void readRequestBody() {
     {
       std::lock_guard lock(proxy.mutex);
       rule.reset();
@@ -111,6 +112,38 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
     active = true;
     ++proxy.active;
     ++proxy.seen;
+    size_t length = 0;
+    std::string_view lines(request);
+    auto eol = lines.find("\r\n");
+    while (eol != lines.npos) {
+      lines.remove_prefix(eol + 2);
+      eol = lines.find("\r\n");
+      auto line = lines.substr(0, eol);
+      auto colon = line.find(':');
+      if (colon == line.npos || !boost::beast::iequals(line.substr(0, colon), "Content-Length")) continue;
+      auto value = line.substr(colon + 1);
+      auto first = value.find_first_not_of(" \t");
+      if (first == value.npos) return;
+      value.remove_prefix(first);
+      auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), length);
+      if (error != std::errc() || end != value.data() + value.size() || length > (32 << 20)) return;
+      break;
+    }
+    if (rule && rule->fault == CLOSE_IN_REQUEST_BODY) length /= 2;
+    auto headerSize = request.size();
+    auto buffered = std::min(length, header.size());
+    request.resize(headerSize + length);
+    net::buffer_copy(net::buffer(request.data() + headerSize, buffered), header.data(), buffered);
+    header.consume(buffered);
+    if (buffered == length) {
+      dispatch();
+    } else {
+      net::async_read(client, net::buffer(request.data() + headerSize + buffered, length - buffered),
+          [self = shared_from_this()](Error error, size_t) { if (!error) self->dispatch(); });
+    }
+  }
+
+  void dispatch() {
     if (rule && rule->fault == CLOSE_BEFORE_REPLY) return;
     auto status = http::status::unknown;
     if (rule) {
@@ -155,7 +188,7 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   void writeUpstream() {
     // Forward the original bytes, including Host and all SigV4 headers.
     net::async_write(server, net::buffer(request), [self = shared_from_this()](Error error, size_t) {
-      if (error) return;
+      if (error || (self->rule && self->rule->fault == CLOSE_IN_REQUEST_BODY)) return;
       self->parser.emplace();
       self->parser->body_limit(16 << 20);
       self->parser->skip(self->request.starts_with("HEAD "));
@@ -166,6 +199,16 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   }
 
   void received() {
+    if (rule && rule->fault == LOSE_REPLY) return;
+    if (rule && rule->fault == RESPOND_AFTER_APPLY) {
+      reply = http::response<http::string_body>((http::status)rule->status, 11);
+      if (auto tag = parser->get()[http::field::etag]; !tag.empty()) reply.set(http::field::etag, tag);
+      reply.body() = std::move(rule->body);
+      reply.prepare_payload();
+      reply.keep_alive(false);
+      send();
+      return;
+    }
     reply = parser->release();
     // Persistence is hop by hop. A gateway that closes its socket can still
     // sit behind a persistent client connection, including the stale-socket test.
@@ -230,6 +273,11 @@ void S3FaultProxy::respond(unsigned status, std::string body, std::string region
   std::lock_guard lock(impl->mutex);
   impl->rules.push_back({RESPONSE, {}, status, std::move(body), std::move(region), truncated});
 }
+void S3FaultProxy::respondAfterApply(unsigned status, std::string body) {
+  std::lock_guard lock(impl->mutex);
+  impl->rules.push_back({RESPOND_AFTER_APPLY, {}, status, std::move(body)});
+}
+
 void S3FaultProxy::releaseDelayed() {
   net::post(impl->io, [proxy = impl.get()] {
     for (auto& delayed : std::exchange(proxy->delayed, {})) {

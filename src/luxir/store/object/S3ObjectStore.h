@@ -27,8 +27,10 @@ struct S3Options {
   std::string bucket;
   bool pathStyle = false;
   uint32_t activeTransfers = 64;
+  uint32_t uploadTransfers = 4;  // Additional slots reserved for upload traffic.
   uint32_t maxAttempts = 5;
   std::chrono::milliseconds timeout = std::chrono::seconds(60); // Includes queues and retries.
+  std::chrono::milliseconds uploadTimeout = std::chrono::minutes(15); // Multipart completion can take minutes.
   std::chrono::seconds stallTimeout = std::chrono::seconds(5);
   std::chrono::milliseconds connectTimeout = std::chrono::seconds(2);
   std::chrono::milliseconds retryBase = std::chrono::milliseconds(50);
@@ -45,19 +47,32 @@ public:
     uint64_t backoffs;  // Delays scheduled, including ones cancelled before the next attempt.
   };
 private:
+  enum class Operation { GET, HEAD, CHECKSUM, LIST, PUT, BEGIN, PART, COMPLETE, ABORT, REMOVE };
+  struct Control {
+    Operation op;
+    std::string_view key;
+    uint64_t limit = 0;
+    std::string_view query = {};
+    std::span<const std::byte> data = {};
+    std::optional<Condition> condition = {};
+    std::optional<Checksum> checksum = {};
+    std::stop_token stop = {};
+  };
   struct State;
   struct Reply {
     std::string bytes;
     std::string version;
     uint64_t size = 0;
+    std::optional<uint64_t> checksum = {};
+    Outcome outcome = Outcome::APPLIED;
+    std::optional<Failure> firstAmbiguous = {};
+    std::optional<Failure> lastFailure = {};
   };
   std::shared_ptr<State> state;
 
-  // Test fixtures use the same signed transport for setup and cleanup.
   friend class test::S3TestAccess;
-  std::optional<Reply> control(std::string_view method, std::string_view key, uint64_t maxBytes,
-                               std::string_view query = {}, std::string_view body = {}, bool object = true);
-  Page listPage(std::string_view prefix, char delimiter, std::optional<std::string_view> token, uint32_t maxKeys);
+  std::optional<Reply> control(Control control);
+  Page listPage(std::string_view prefix, char delimiter, std::optional<std::string_view> token, uint32_t maxKeys, std::stop_token stop = {});
 
 public:
   explicit S3ObjectStore(S3Options options,
@@ -68,11 +83,20 @@ public:
 
   std::string nameSpace() const;
   Stats stats() const;
-  void shutdown() noexcept;
+  void shutdown() noexcept override;
 
-  std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes) override;
-  std::optional<Probe> probe(std::string_view key) override;
-  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token) override;
+  std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) override;
+  std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) override;
+  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) override;
+  bool supportsWrites() const noexcept override { return true; }
+  Mutation put(std::string_view key, std::span<const std::byte> bytes, Condition condition, std::stop_token stop = {}) override;
+  Upload beginUpload(std::string_view key, std::stop_token stop = {}) override;
+  Part putPart(const Upload& upload, uint32_t number, std::span<const std::byte> bytes, std::stop_token stop = {}) override;
+  Mutation completeUpload(const Upload& upload, std::span<const Part> parts, Checksum checksum,
+                          std::stop_token stop = {}) override;
+  void abortUpload(const Upload& upload, std::stop_token stop = {}) override;
+  std::optional<Checksum> checksum(std::string_view key, std::stop_token stop = {}) override;
+  void remove(std::string_view key, std::stop_token stop = {}) override;
   ReadSource::Shape rangeShape() const override;
   // A completion must not wait for another read.
   void getRange(Range range, std::unique_ptr<Completion> done) noexcept override;

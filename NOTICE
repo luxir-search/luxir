@@ -31,6 +31,11 @@ under its own license as noted. Their license texts are kept alongside them.
     curl license with ISC and BSD-3-Clause notices
     License: curl/copyright in the vcpkg package notices
 
+  OpenSSL libcrypto (vcpkg)
+    https://www.openssl.org/
+    Apache License 2.0
+    License: openssl/copyright in the vcpkg package notices
+
   Boost.Intrusive (vcpkg)
     https://www.boost.org/libs/intrusive/
     Boost Software License 1.0

@@ -29,7 +29,7 @@ cleanup() {
 trap cleanup EXIT
 docker run --rm --detach --cidfile "$cid" --user "$(id -u):$(id -g)" \
   -p '127.0.0.1::7070' -e ROOT_ACCESS_KEY -e ROOT_SECRET_KEY \
-  -v "$state/data:/data" "$image" --port ':7070' --keep-alive posix /data >/dev/null
+  -v "$state/data:/data" "$image" --port ':7070' --keep-alive posix --fsync /data >/dev/null
 endpoint="http://$(docker port "$(cat "$cid")" 7070/tcp)"
 for ((i=0; i<40; ++i)); do
   code=$(curl --silent --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' \

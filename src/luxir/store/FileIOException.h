@@ -37,6 +37,12 @@ public:
       : FileIOException(cause.kind, std::move(cause.code), cause.message) {}
 };
 
+class PublicationOutcomeUnknown : public FileIOException {
+public:
+  explicit PublicationOutcomeUnknown(const std::string& message)
+      : FileIOException(ErrorKind::INTERNAL, "publication_unknown", message) {}
+};
+
 class PublicationNotDurable : public FileIOException {
 public:
   explicit PublicationNotDurable(ErrorInfo cause)

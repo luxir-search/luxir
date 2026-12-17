@@ -7,16 +7,21 @@
 
 namespace luxir {
 
+enum class ObjectAccess { READ_ONLY, PUBLISH };
+
 class ObjectDirectory final : public Directory {
   std::shared_ptr<ObjectStore> store;
   std::string prefix;  // Full directory prefix, with a trailing slash when nonempty.
   ReadIdentity identity;  // Backend and store namespace shared by the directory's files.
   uint64_t maxWholeBytes;
+  ObjectAccess access;  // Controls publication only.
+  std::stop_token stop; // Lifetime cancellation for this object client view.
 
   std::string key(std::string_view name) const;
   [[noreturn]] static void reject();
 public:
-  ObjectDirectory(std::shared_ptr<ObjectStore> store, std::string prefix, ReadIdentity identity, uint64_t maxWholeBytes);
+  ObjectDirectory(std::shared_ptr<ObjectStore> store, std::string prefix, ReadIdentity identity, uint64_t maxWholeBytes,
+                  ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {});
 
   Capabilities capabilities() const override { return REMOTE | WHOLE_GET; }
   void listFiles(std::vector<FileInfo>& target) override;
@@ -31,8 +36,8 @@ public:
   void deleteDurably(std::span<const std::string>) override { reject(); }
   void finishFile(File&) override { reject(); }
   std::optional<PublicationVersion> publishFile(std::string_view, std::span<const std::byte>,
-                                                PublishCondition) override { reject(); }
-  void sync(std::span<const std::string>) override { reject(); }
+                                                PublishCondition) override;
+  void sync(std::span<const std::string>) override;
   void clear() override { reject(); }
   void linkFile(Directory&, std::string_view) override { reject(); }
 };
@@ -42,11 +47,14 @@ class ObjectDirFactory final : public DirectoryFactory {
   std::string prefix;  // Root prefix, with a trailing slash when nonempty.
   ReadIdentity identity;
   uint64_t maxWholeBytes;
+  ObjectAccess access;  // Controls publication only.
+  std::stop_token stop; // Lifetime cancellation for this object client view.
 
   std::string directoryPrefix(StorageRoot root, std::string_view path) const;
 public:
   ObjectDirFactory(std::shared_ptr<ObjectStore> store, std::string backend, std::string nameSpace,
-                   std::string prefix = {}, uint64_t maxWholeBytes = 64ULL << 20);
+                   std::string prefix = {}, uint64_t maxWholeBytes = 64ULL << 20,
+                   ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {});
   bool sharedReads() override { return true; }
   std::string describe() const override { return identity.backend + "(" + identity.nameSpace + "/" + prefix + ")"; }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override;

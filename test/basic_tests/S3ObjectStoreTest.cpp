@@ -5,6 +5,8 @@
 #include "test/ObjectQuery.h"
 #include "test/S3FaultProxy.h"
 #include "luxir/store/object/S3ObjectStore.h"
+#include "luxir/store/object/Crc64Nvme.h"
+#include "luxir/store/object/ObjectDirectory.h"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -14,12 +16,6 @@ namespace luxir::test {
 
 class S3TestAccess {
 public:
-  static void put(S3ObjectStore& store, std::string_view key, std::string_view bytes) {
-    store.control("PUT", key, 1024, "", bytes, false);
-  }
-  static void remove(S3ObjectStore& store, std::string_view key) {
-    store.control("DELETE", key, 1024, "", "", false);
-  }
   static ObjectStore::Page list(S3ObjectStore& store, std::string_view prefix, char delimiter,
                                  std::optional<std::string_view> token, uint32_t max) {
     return store.listPage(prefix, delimiter, token, max);
@@ -131,12 +127,15 @@ protected:
         for (auto& item : page.objects) keys.push_back(std::move(item.key));
         token = std::move(page.next);
       } while (token);
-      for (const auto& key : keys) S3TestAccess::remove(*fixture, key);
+      for (const auto& key : keys) fixture->remove(key);
     } catch (const std::exception& e) { ADD_FAILURE() << "S3 fixture cleanup: " << e.what(); }
   }
 
   void put(std::string_view key, std::string_view bytes = payload) {
-    S3TestAccess::put(*fixture, prefix + std::string(key), bytes);
+    auto object = prefix + std::string(key);
+    auto current = fixture->probe(object);
+    auto condition = current ? ObjectStore::Condition::match(current->version) : ObjectStore::Condition::createOnly();
+    ASSERT_EQ(ObjectStore::Outcome::APPLIED, fixture->put(object, std::as_bytes(std::span(bytes)), condition).outcome);
   }
 
   void upload(DirectoryFactory& writer, const std::string& path = "") {
@@ -478,6 +477,159 @@ TEST(S3ObjectStoreTest, ShutdownDuringBackoffAndTransferCompletesQueuedAndReject
     checkError(queued.get(), Kind::CANCELLED);
     checkError(get(store, sample, bytes.data()).get(), Kind::CANCELLED);
     EXPECT_EQ(3u, store.stats().requests);
+  }
+}
+
+TEST_F(S3IntegrationTest, WriteLosingTheAppliedReplyStaysUnknownAfterRefusal) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  auto key = prefix + "unknown";
+  S3FaultProxy proxy(options.endpoint);
+  auto store = std::make_shared<S3ObjectStore>(via(proxy));
+  auto bytes = std::as_bytes(std::span(payload));
+  proxy.next(S3FaultProxy::LOSE_REPLY);
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, store->put(key, bytes, ObjectStore::Condition::createOnly()).outcome);
+  auto installed = fixture->getWhole(key, 100);
+  ASSERT_TRUE(installed);
+  EXPECT_EQ(payload, installed->bytes);
+  proxy.next(S3FaultProxy::LOSE_REPLY);
+  ObjectDirectory dir(store, prefix, {"test", "test", "", ""}, 100, ObjectAccess::PUBLISH);
+  EXPECT_THROW(dir.publishFile("unknown", std::as_bytes(std::span("next", 4)),
+                               Directory::PublishCondition::match(installed->version)), PublicationOutcomeUnknown);
+  EXPECT_EQ("next", dir.readPublished("unknown")->bytes);
+}
+
+TEST_F(S3IntegrationTest, AppliedPutFollowedByMisleading502RemainsUnknown) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  auto key = prefix + "applied-502";
+  S3FaultProxy proxy(options.endpoint);
+  S3ObjectStore store(via(proxy));
+  proxy.respondAfterApply(502, "<Error><Code>NoSuchBucket</Code></Error>");
+  auto result = store.put(key, std::as_bytes(std::span(payload)), ObjectStore::Condition::createOnly());
+  ASSERT_EQ(ObjectStore::Outcome::UNKNOWN, result.outcome);
+  ASSERT_TRUE(result.firstAmbiguous);
+  ASSERT_TRUE(result.lastFailure);
+  EXPECT_EQ(502u, result.firstAmbiguous->status);
+  EXPECT_EQ("NoSuchBucket", result.lastFailure->code);
+  EXPECT_EQ(payload, fixture->getWhole(key, 100)->bytes);
+}
+
+TEST_F(S3IntegrationTest, AppliedPutWithUnexpectedSuccessBodyRemainsUnknown) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  auto key = prefix + "applied-invalid-200";
+  S3FaultProxy proxy(options.endpoint);
+  S3ObjectStore store(via(proxy));
+  proxy.respondAfterApply(200, "<Error><Code>InternalError</Code></Error>");
+  auto result = store.put(key, std::as_bytes(std::span(payload)), ObjectStore::Condition::createOnly());
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, result.outcome);
+  EXPECT_EQ(payload, fixture->getWhole(key, 100)->bytes);
+}
+
+TEST(S3ObjectStoreTest, InvalidConditionalSuccessResponses) {
+  S3FaultProxy proxy;
+  auto options = protocolOptions(proxy.endpoint());
+  S3ObjectStore store(options, std::make_shared<TestCredentials>());
+  ObjectStore::Upload upload{"sample", "upload-id"};
+  std::array parts{ObjectStore::Part{1, "\"tag\"", 0}};
+  proxy.respond(200, "<Error><Code>PreconditionFailed</Code></Error>");
+  EXPECT_EQ(ObjectStore::Outcome::REFUSED, store.completeUpload(upload, parts, {1, 0}).outcome);
+  proxy.respond(409, "<Error><Code>ConditionalRequestConflict</Code></Error>");
+  EXPECT_THROW(store.completeUpload(upload, parts, {1, 0}), ObjectStoreError);
+}
+
+TEST_F(S3IntegrationTest, WriteReplaysTheWholeBodyAfterCutAndRetriesConflict) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  auto key = prefix + "cut";
+  S3FaultProxy proxy(options.endpoint);
+  S3ObjectStore store(via(proxy));
+  std::string source(1 << 20, 'x');
+  source.back() = 'y';
+  auto bytes = std::as_bytes(std::span(source));
+  proxy.next(S3FaultProxy::CLOSE_IN_REQUEST_BODY);
+  proxy.respond(409, "<Error><Code>ConditionalRequestConflict</Code></Error>");
+  EXPECT_EQ(ObjectStore::Outcome::APPLIED, store.put(key, bytes, ObjectStore::Condition::createOnly()).outcome);
+  EXPECT_EQ(3u, store.stats().attempts);
+  EXPECT_EQ(source, fixture->getWhole(key, source.size())->bytes);
+  EXPECT_EQ(ObjectStore::Outcome::REFUSED, store.put(key, bytes, ObjectStore::Condition::createOnly()).outcome);
+}
+
+TEST_F(S3IntegrationTest, MultipartReplaysPartsAndChecksTheCompletionBody) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  auto key = prefix + "multipart";
+  S3FaultProxy proxy(options.endpoint);
+  S3ObjectStore store(via(proxy));
+  auto bytes = std::as_bytes(std::span(payload));
+  auto upload = store.beginUpload(key);
+  auto abort = scope_guard([&] { fixture->abortUpload(upload); });
+  proxy.next(S3FaultProxy::UNAVAILABLE, 2);
+  std::array parts{store.putPart(upload, 1, bytes)};
+  EXPECT_EQ(4u, store.stats().attempts);
+  ObjectStore::Checksum checksum{bytes.size(), Crc64Nvme::digest(bytes)};
+  proxy.respond(409, "<Error><Code>ConditionalRequestConflict</Code></Error>");
+  EXPECT_THROW(store.completeUpload(upload, parts, checksum), ObjectStoreError);
+  EXPECT_EQ(5u, store.stats().attempts);
+  proxy.respond(200, "<Error><Code>InvalidPart</Code><Message>private-body</Message></Error>");
+  EXPECT_THROW(store.completeUpload(upload, parts, checksum), ObjectStoreError);
+  EXPECT_FALSE(fixture->probe(key));
+  proxy.respond(200, std::string(70 << 10, ' ') + "<Error><Code>InternalError</Code></Error>");
+  EXPECT_EQ(ObjectStore::Outcome::APPLIED, store.completeUpload(upload, parts, checksum).outcome);
+  EXPECT_EQ(8u, store.stats().attempts);
+  EXPECT_EQ(payload, fixture->getWhole(key, 100)->bytes);
+}
+
+TEST_F(S3IntegrationTest, AbortingAfterUnknownCompleteLeavesTheObject) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  auto key = prefix + "unknown-complete";
+  S3FaultProxy proxy(options.endpoint);
+  S3ObjectStore store(via(proxy));
+  auto bytes = std::as_bytes(std::span(payload));
+  auto upload = store.beginUpload(key);
+  auto abort = scope_guard([&] { fixture->abortUpload(upload); });
+  proxy.next(S3FaultProxy::LOSE_REPLY);
+  std::array parts{store.putPart(upload, 1, bytes)};
+  EXPECT_EQ(3u, proxy.requests()); // Initiation, the applied part, and its replay.
+  proxy.next(S3FaultProxy::LOSE_REPLY);
+  // A retry can find that the upload ID has already been consumed.
+  proxy.respond(404, "<Error><Code>NoSuchUpload</Code></Error>");
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, store.completeUpload(upload, parts, {bytes.size(), parts[0].checksum}).outcome);
+  store.abortUpload(upload);
+  auto installed = fixture->getWhole(key, 100);
+  ASSERT_TRUE(installed);
+  EXPECT_EQ(payload, installed->bytes);
+}
+
+TEST_F(S3IntegrationTest, ReadsHaveSlotsWhileAnUploadIsActiveAndCancelable) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  put(sample);
+  S3FaultProxy proxy(options.endpoint);
+  auto configured = via(proxy);
+  configured.activeTransfers = 1;
+  configured.uploadTransfers = 1;
+  S3ObjectStore store(configured);
+  std::stop_source stop;
+  auto key = prefix + "cancelled";
+  proxy.next(S3FaultProxy::DELAY, 1, 5s);
+  auto sending = std::async(std::launch::async, [&] {
+    return store.put(key, std::as_bytes(std::span(payload)), ObjectStore::Condition::createOnly(), stop.get_token());
+  });
+  auto cancel = scope_guard([&] { stop.request_stop(); });
+  ASSERT_TRUE(waitForCache([&] { return proxy.requests() == 1; }));
+  EXPECT_EQ(payload, store.getWhole(prefix + std::string(sample), 100)->bytes);
+  EXPECT_EQ(std::future_status::timeout, sending.wait_for(0s));
+  stop.request_stop();
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, sending.get().outcome);
+}
+
+TEST(S3ObjectStoreTest, WriteErrorsKeepCredentialsAndPayloadOutOfDiagnostics) {
+  S3FaultProxy proxy;
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());
+  proxy.respond(403, "<Error><Code>AccessDenied</Code><Message>test-access-marker test-secret-marker "
+                     "test-session-marker private-payload</Message></Error>");
+  try {
+    store.put(sample, std::as_bytes(std::span("private-payload", 15)), ObjectStore::Condition::createOnly());
+    ADD_FAILURE() << "expected an S3 write error";
+  } catch (const ObjectStoreError& error) {
+    EXPECT_EQ(Kind::CONFIGURATION, error.kind());
+    EXPECT_EQ("S3 403 AccessDenied (bucket example-bucket, key sample)", std::string_view(error.what()));
   }
 }
 

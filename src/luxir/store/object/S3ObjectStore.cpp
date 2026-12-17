@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "S3ObjectStore.h"
 #include "S3List.h"
+#include "Crc64Nvme.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/intrusive/list.hpp>
 #include <boost/intrusive/set.hpp>
@@ -14,6 +16,7 @@
 #include <curl/curl.h>
 #include <limits>
 #include <mutex>
+#include <openssl/evp.h>
 #include <random>
 #include <thread>
 
@@ -95,10 +98,11 @@ void validateOptions(const S3Options& options) {
   if (!dnsName(options.bucket, true) || !dnsName(options.region, false)) {
     throw ObjectStoreError(Kind::CONFIGURATION, "invalid S3 bucket or region");
   }
-  if (!options.activeTransfers || options.activeTransfers > 4096 || !options.maxAttempts || options.maxAttempts > 32) {
+  if (!options.activeTransfers || options.activeTransfers > 4096 || !options.uploadTransfers ||
+      options.uploadTransfers > 4096 || !options.maxAttempts || options.maxAttempts > 32) {
     throw ObjectStoreError(Kind::CONFIGURATION, "invalid S3 transfer or attempt limit");
   }
-  for (auto duration : {options.timeout, options.connectTimeout, options.retryBase}) {
+  for (auto duration : {options.timeout, options.uploadTimeout, options.connectTimeout, options.retryBase}) {
     if (duration <= Millis(0) || duration > Millis(INT32_MAX)) {
       throw ObjectStoreError(Kind::CONFIGURATION, "S3 timeouts and backoff must be positive 32-bit milliseconds");
     }
@@ -183,6 +187,50 @@ std::string tlsTrust(CURL* easy) {
   return detail;
 }
 
+std::string encodeChecksum(uint64_t checksum) {
+  std::array<unsigned char, 8> bytes;
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (unsigned char)(checksum >> (56 - 8 * i));
+  std::array<unsigned char, 13> encoded;
+  EVP_EncodeBlock(encoded.data(), bytes.data(), (int)bytes.size());
+  return std::string((const char*)encoded.data(), 12);
+}
+
+std::optional<uint64_t> decodeChecksum(std::string_view value) {
+  if (value.size() != 12 || !value.ends_with('=')) return {};
+  std::array<unsigned char, 9> bytes;
+  if (EVP_DecodeBlock(bytes.data(), (const unsigned char*)value.data(), (int)value.size()) != 9) return {};
+  uint64_t checksum = 0;
+  for (size_t i = 0; i < 8; ++i) checksum = (checksum << 8) | bytes[i];
+  return encodeChecksum(checksum) == value ? std::optional(checksum) : std::nullopt;
+}
+
+std::string payloadHash(std::span<const std::byte> data) {
+  std::array<unsigned char, 32> digest;
+  if (!EVP_Digest(data.data(), data.size(), digest.data(), nullptr, EVP_sha256(), nullptr)) {
+    throw std::runtime_error("cannot hash the S3 payload");
+  }
+  constexpr std::string_view hex = "0123456789abcdef";
+  std::string result;
+  result.reserve(64);
+  for (auto byte : digest) {
+    result += hex[byte >> 4];
+    result += hex[byte & 15];
+  }
+  return result;
+}
+
+bool validValidator(std::string_view value) {
+  return value.size() > 2 && value.starts_with('"') && value.ends_with('"') &&
+      std::ranges::all_of(value.substr(1, value.size() - 2), [](unsigned char c) {
+        return c > 32 && c < 127 && c != '"' && c != ',';
+      });
+}
+
+bool beforeSend(CURLcode code) {
+  return code == CURLE_COULDNT_RESOLVE_HOST || code == CURLE_COULDNT_CONNECT ||
+      code == CURLE_SSL_CONNECT_ERROR || code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE;
+}
+
 bool retryNetwork(CURLcode code) {
   switch (code) {
   case CURLE_COULDNT_RESOLVE_HOST:
@@ -217,11 +265,10 @@ struct S3ObjectStore::State {
   struct Request : boost::intrusive::list_base_hook<> {
     boost::intrusive::set_member_hook<> timer;
     Range range = {};                       // Borrowed key, validator and destination for an async range.
-    std::string_view method = "GET";
-    std::string_view query;
-    std::string_view body;              // Borrowed from a synchronous caller.
-    uint64_t limit = 0;
-    bool object = true;                // Require an ETag for successful whole GET and HEAD.
+    Control control = {Operation::GET, {}};
+    std::string hash;                  // Computed by the caller before admission.
+    std::optional<Failure> firstAmbiguous; // Set before interpreting an ambiguous reply.
+    std::optional<Failure> lastFailure;
     Waiter* waiter = nullptr;           // Sync caller waits until the reactor publishes its result.
     std::unique_ptr<Completion> completion;
     std::exception_ptr error;
@@ -229,8 +276,33 @@ struct S3ObjectStore::State {
     Time deadline;
     Time wake;                         // Retry due time or deadline, whichever should fire first.
     uint32_t attempts = 0;
+    uint32_t ambiguousAttempt = 0; // Attempt that set firstAmbiguous.
+
+    void markAmbiguous(Kind kind, uint16_t status = 0) noexcept {
+      if (conditional() && !firstAmbiguous) {
+        firstAmbiguous.emplace(Failure{kind, status});
+        ambiguousAttempt = attempts;
+      }
+    }
 
     bool ranged() const { return waiter == nullptr; }
+    bool writing() const { return control.op >= Operation::PUT; }
+    bool conditional() const { return control.condition.has_value(); }
+    bool head() const { return control.op == Operation::HEAD || control.op == Operation::CHECKSUM; }
+    std::string_view key() const { return ranged() ? range.key : control.key; }
+    const char* method() const {
+      switch (control.op) {
+      case Operation::HEAD:
+      case Operation::CHECKSUM: return "HEAD";
+      case Operation::PUT:
+      case Operation::PART: return "PUT";
+      case Operation::BEGIN:
+      case Operation::COMPLETE: return "POST";
+      case Operation::ABORT:
+      case Operation::REMOVE: return "DELETE";
+      default: return "GET";
+      }
+    }
   };
   using Queue = boost::intrusive::list<Request>;
   struct Earlier {
@@ -248,6 +320,7 @@ struct S3ObjectStore::State {
         std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>(nullptr, curl_slist_free_all);
     Reply reply;
     std::string contentRange;
+    std::string checksumType;
     std::string errorBody;              // Only the first kErrorBodyBytes from an HTTP error.
     std::string bucketRegion;           // Retained only when safe to include in a redirect diagnostic.
     std::optional<uint64_t> length;
@@ -281,10 +354,14 @@ struct S3ObjectStore::State {
         uint64_t code = 0;
         if (space == line.npos || !number(line.substr(space + 1, 3), code)) return 0;
         status = (long)code;
+        if (status == 408 || (status >= 500 && status <= 599)) {
+          request.markAmbiguous(Kind::RETRY_EXHAUSTED, (uint16_t)status);
+        }
         finalHeaders = false;
         invalid = nullptr;
         length.reset();
         contentRange.clear();
+        checksumType.clear();
         errorBody.clear();
         bucketRegion.clear();
         reply = Reply();
@@ -296,7 +373,8 @@ struct S3ObjectStore::State {
           if (!exactRange(contentRange, request.range)) invalid = "unexpected Content-Range interval or total size";
           else if (length && *length > request.range.op.length) invalid = "oversized range response";
           else if (!request.range.version.empty() && request.range.version != reply.version) invalid = "unexpected range validator";
-        } else if (acceptsBody() && request.method != "HEAD" && length && *length > request.limit) {
+        } else if (acceptsBody() && !request.head() && request.control.op != Operation::COMPLETE &&
+                   length && *length > request.control.limit) {
           invalid = "response exceeds whole-get limit";
         }
         if (invalid) return 0;
@@ -315,6 +393,10 @@ struct S3ObjectStore::State {
         } else if (headerIs(name, "etag")) {
           if (!reply.version.empty()) invalid = "duplicate ETag";
           else reply.version = value;
+        } else if (request.control.op == Operation::CHECKSUM && headerIs(name, "x-amz-checksum-crc64nvme")) {
+          if (reply.checksum || !(reply.checksum = decodeChecksum(value))) invalid = "invalid CRC64NVME checksum";
+        } else if (request.control.op == Operation::CHECKSUM && headerIs(name, "x-amz-checksum-type")) {
+          checksumType = value;
         } else if (headerIs(name, "content-length")) {
           uint64_t count = 0;
           if (length || !number(value, count)) invalid = "invalid Content-Length";
@@ -332,7 +414,8 @@ struct S3ObjectStore::State {
 
     static size_t writeCallback(char* data, size_t unit, size_t count, void* ctx) noexcept {
       auto& self = *(Attempt*)ctx;
-      size_t length = unit * count;
+      auto delivered = unit * count;
+      size_t length = delivered;
       if (!self.acceptsBody()) {
         if (self.finalHeaders && self.status >= 300) {
           auto copy = std::min(length, kErrorBodyBytes - self.errorBody.size());
@@ -343,7 +426,16 @@ struct S3ObjectStore::State {
       }
       if (!self.finalHeaders || self.invalid) return 0;
       auto& request = self.request;
-      auto limit = request.ranged() ? request.range.op.length : request.limit;
+      if (request.control.op == Operation::COMPLETE && self.reply.bytes.empty()) {
+        // AWS sends leading whitespace while assembling parts. Bound the XML,
+        // without counting the heartbeat as part of the response document.
+        auto body = std::string_view(data, length);
+        auto first = body.find_first_not_of(" \t\r\n");
+        if (first == body.npos) return delivered;
+        data += first;
+        length -= first;
+      }
+      auto limit = request.ranged() ? request.range.op.length : request.control.limit;
       if (length > limit - self.bytes) {
         self.invalid = "oversized response body";
         return 0;
@@ -355,7 +447,7 @@ struct S3ObjectStore::State {
         catch (...) { self.callbackError = std::current_exception(); return 0; }
       }
       self.bytes += length;
-      return length;
+      return delivered;
     }
   };
 
@@ -375,9 +467,10 @@ struct S3ObjectStore::State {
   std::thread io;
   std::thread callbacks;
   std::thread::id callbackId;
-  Queue ready;                         // Reactor-owned, ordered by admission.
+  Queue ready[2];                      // Separate reactor queues for reads and writes.
+  std::atomic<bool> cancelPending = false;  // A stop callback asks the reactor to scan timers.
   Timers timers;                       // One wakeup per queued, delayed or active transfer.
-  uint32_t active = 0;
+  uint32_t active[2] = {};
   std::minstd_rand random = std::minstd_rand(std::random_device()());
   std::atomic<uint64_t> requests = 0;
   std::atomic<uint64_t> attempts = 0;
@@ -390,7 +483,7 @@ struct S3ObjectStore::State {
         baseUrl(bucketUrl(this->options)),
         signature("aws:amz:" + this->options.region + ":s3") {
     if (!multi) throw std::bad_alloc();
-    auto cap = (long)this->options.activeTransfers;
+    auto cap = (long)(this->options.activeTransfers + this->options.uploadTransfers);
     if (curl_multi_setopt(multi.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, cap) != CURLM_OK ||
         curl_multi_setopt(multi.get(), CURLMOPT_MAX_HOST_CONNECTIONS, cap) != CURLM_OK ||
         curl_multi_setopt(multi.get(), CURLMOPT_MAXCONNECTS, cap) != CURLM_OK ||
@@ -437,7 +530,7 @@ struct S3ObjectStore::State {
 
   bool submit(std::unique_ptr<Request>& request) {
     requests.fetch_add(1, std::memory_order_relaxed);
-    request->deadline = Clock::now() + options.timeout;
+    request->deadline = Clock::now() + (request->writing() ? options.uploadTimeout : options.timeout);
     std::lock_guard lock(mutex);
     if (stopping) return false;
     auto notify = incoming.empty();
@@ -448,7 +541,7 @@ struct S3ObjectStore::State {
 
   ObjectStoreError failure(Kind kind, const Request& request, std::string_view detail) const {
     return ObjectStoreError(kind, "S3 " + std::string(detail) + " (bucket " + options.bucket +
-                                  ", key " + std::string(request.range.key) + ")");
+                                  ", key " + std::string(request.key()) + ")");
   }
 
   void countAttempt(Request& request) noexcept {
@@ -459,7 +552,7 @@ struct S3ObjectStore::State {
   void begin(Request& request, Time now) {
     auto attempt = std::make_unique<Attempt>(*this, request);
     auto auth = readCredentials(*credentials);
-    auto url = baseUrl + s3::encode(request.range.key, true) + std::string(request.query);
+    auto url = baseUrl + s3::encode(request.key(), true) + std::string(request.control.query);
     // Parse the object path verbatim before giving it to curl's S3 signer. The
     // signer rejects CURLOPT_PATH_AS_IS on an easy handle in current curl.
     if (curl_url_set(attempt->url.get(), CURLUPART_URL, url.c_str(), CURLU_PATH_AS_IS | CURLU_DISALLOW_USER) != CURLUE_OK) {
@@ -484,13 +577,36 @@ struct S3ObjectStore::State {
       auto interval = std::to_string(op.offset) + '-' + std::to_string(op.offset + op.length - 1);
       attempt->option(CURLOPT_RANGE, interval.c_str());
       if (!request.range.version.empty()) attempt->header("If-Match: " + std::string(request.range.version));
-    } else if (request.method == "HEAD") {
+    } else if (request.head()) {
       attempt->option(CURLOPT_NOBODY, 1L);
-    } else if (request.method != "GET") {
-      attempt->option(CURLOPT_CUSTOMREQUEST, std::string(request.method).c_str());
-      if (request.method == "PUT") {
-        attempt->option(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)request.body.size());
-        attempt->option(CURLOPT_POSTFIELDS, request.body.empty() ? "" : request.body.data());
+      if (request.control.op == Operation::CHECKSUM) attempt->header("x-amz-checksum-mode: ENABLED");
+    } else if (request.writing()) {
+      const auto& command = request.control;
+      attempt->option(CURLOPT_CUSTOMREQUEST, request.method());
+      // Curl can silently replay a stale pooled request. Use a fresh connection
+      // when replay would hide a lost conditional reply or create another upload.
+      if (request.conditional() || command.op == Operation::BEGIN) attempt->option(CURLOPT_FRESH_CONNECT, 1L);
+      if (!request.hash.empty()) {
+        attempt->header("x-amz-content-sha256: " + request.hash);
+        attempt->header("Expect:");
+        attempt->header(command.op == Operation::COMPLETE ? "Content-Type: application/xml"
+                                                            : "Content-Type: application/octet-stream");
+        attempt->option(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)command.data.size());
+        attempt->option(CURLOPT_POSTFIELDS, command.data.empty() ? "" : (const char*)command.data.data());
+      }
+      if (command.condition) {
+        if (command.condition->version) attempt->header("If-Match: " + std::string(*command.condition->version));
+        else attempt->header("If-None-Match: *");
+      }
+      if (command.op == Operation::BEGIN) attempt->header("x-amz-checksum-algorithm: CRC64NVME");
+      if (command.op == Operation::BEGIN || command.op == Operation::COMPLETE) {
+        attempt->header("x-amz-checksum-type: FULL_OBJECT");
+      }
+      if (command.op == Operation::COMPLETE) {
+        attempt->header("x-amz-mp-object-size: " + std::to_string(command.checksum->size));
+      }
+      if (command.checksum) {
+        attempt->header("x-amz-checksum-crc64nvme: " + encodeChecksum(command.checksum->crc64nvme));
       }
     }
     attempt->option(CURLOPT_HTTPHEADER, attempt->headers.get());
@@ -504,13 +620,16 @@ struct S3ObjectStore::State {
     if (remaining <= Millis(0)) throw failure(Kind::RETRY_EXHAUSTED, request, "request deadline expired");
     attempt->option(CURLOPT_TIMEOUT_MS, (long)remaining.count());
     attempt->option(CURLOPT_CONNECTTIMEOUT_MS, (long)std::min(options.connectTimeout, remaining).count());
-    attempt->option(CURLOPT_LOW_SPEED_LIMIT, 1L);
-    attempt->option(CURLOPT_LOW_SPEED_TIME, (long)options.stallTimeout.count());
+    // A completion can legitimately make no payload progress until assembly ends.
+    if (request.control.op != Operation::COMPLETE) {
+      attempt->option(CURLOPT_LOW_SPEED_LIMIT, 1L);
+      attempt->option(CURLOPT_LOW_SPEED_TIME, (long)options.stallTimeout.count());
+    }
     if (curl_multi_add_handle(multi.get(), attempt->easy.get()) != CURLM_OK) {
       throw failure(Kind::CONFIGURATION, request, "cannot start curl transfer");
     }
     countAttempt(request);
-    ++active;
+    ++active[request.writing()];
     request.attempt = std::move(attempt);
   }
 
@@ -518,14 +637,29 @@ struct S3ObjectStore::State {
     auto attempt = std::move(request.attempt);
     if (attempt) {
       curl_multi_remove_handle(multi.get(), attempt->easy.get());
-      --active;
+      --active[request.writing()];
     }
     return attempt;
   }
 
   void finish(Request& request, std::exception_ptr error, std::optional<Reply> reply = {}) noexcept {
     if (request.timer.is_linked()) timers.erase(timers.iterator_to(request));
-    if (request.is_linked()) ready.erase(ready.iterator_to(request));
+    auto& queue = ready[request.writing()];
+    if (request.is_linked()) queue.erase(queue.iterator_to(request));
+    // Deadline, shutdown and cancellation can interrupt an applying transfer.
+    if (error && request.conditional() && (request.firstAmbiguous || request.attempt)) {
+      if (request.attempt) request.markAmbiguous(Kind::CANCELLED);
+      if (!request.lastFailure) request.lastFailure.emplace(Failure{Kind::DAMAGED});
+      try { std::rethrow_exception(error); }
+      catch (const ObjectStoreError& e) { request.lastFailure->kind = e.kind(); }
+      catch (...) {}
+
+      reply.emplace();
+      reply->outcome = Outcome::UNKNOWN;
+      reply->firstAmbiguous = std::move(request.firstAmbiguous);
+      reply->lastFailure = std::move(request.lastFailure);
+      error = {};
+    }
     detach(request);
     if (request.waiter) {
       std::unique_ptr<Request> owner(&request);
@@ -545,8 +679,12 @@ struct S3ObjectStore::State {
     }
   }
 
+  bool canRetry(const Request& request, Time now) const {
+    return request.attempts < options.maxAttempts && now < request.deadline;
+  }
+
   void retry(Request& request, Time now, std::string_view detail) {
-    if (request.attempts >= options.maxAttempts || now >= request.deadline) {
+    if (!canRetry(request, now)) {
       throw failure(Kind::RETRY_EXHAUSTED, request, std::string(detail) + ": retry budget exhausted");
     }
     auto shift = std::min(request.attempts - 1, 5u);
@@ -563,12 +701,31 @@ struct S3ObjectStore::State {
       auto attempt = detach(request);
       auto status = attempt->status;
       auto headers = attempt->finalHeaders;
+      auto op = request.control.op;
+      auto now = Clock::now();
+      bool hadAmbiguity = request.firstAmbiguous.has_value();
+      if (request.conditional() && (!headers || retryNetwork(code)) && !beforeSend(code)) {
+        request.markAmbiguous(Kind::RETRY_EXHAUSTED, (uint16_t)status);
+      }
+      if (request.conditional()) request.lastFailure.emplace(Failure{Kind::DAMAGED, (uint16_t)status});
+      if (request.conditional() && code != CURLE_OK) {
+        auto curlCode = "Curl" + std::to_string(code);
+        request.lastFailure->code = curlCode;
+        if (request.firstAmbiguous && request.ambiguousAttempt == request.attempts) {
+          request.firstAmbiguous->code = std::move(curlCode);
+        }
+      }
+      // Keep a provisional reason until a complete 2xx body proves the outcome.
+      if (status >= 200 && status < 300) request.markAmbiguous(Kind::DAMAGED, (uint16_t)status);
       if (attempt->callbackError) std::rethrow_exception(attempt->callbackError);
       if (attempt->invalid) throw failure(Kind::DAMAGED, request, attempt->invalid);
 
       // Error bodies must be complete before their status or S3 code is trusted.
       if (retryNetwork(code)) {
-        retry(request, Clock::now(), curl_easy_strerror(code));
+        if (op == Operation::BEGIN && !beforeSend(code)) {
+          throw failure(Kind::RETRY_EXHAUSTED, request, "multipart initiation outcome unknown");
+        }
+        retry(request, now, curl_easy_strerror(code));
         return;
       }
 
@@ -577,27 +734,93 @@ struct S3ObjectStore::State {
       }
       if (code != CURLE_OK) throw failure(Kind::DAMAGED, request, curl_easy_strerror(code));
 
-      auto s3Code = s3::errorCode(attempt->errorBody);
+      bool embeddedError = op == Operation::COMPLETE && status == 200 && s3::isError(attempt->reply.bytes);
+      auto s3Code = s3::errorCode(embeddedError ? attempt->reply.bytes : attempt->errorBody);
       if (!diagnosticToken(s3Code)) s3Code = {};
+      if (request.lastFailure && request.conditional()) request.lastFailure->code = s3Code;
+      if (request.firstAmbiguous && request.ambiguousAttempt == request.attempts) {
+        request.firstAmbiguous->code = s3Code;
+      }
+      if (embeddedError && s3Code == "PreconditionFailed") {
+        s3::scalar(attempt->reply.bytes, "Error", "Code");
+        status = 412;
+        if (!hadAmbiguity) request.firstAmbiguous.reset();
+        request.lastFailure.emplace(Failure{Kind::VERSION_CHANGED, 412, "PreconditionFailed"});
+      }
       auto statusDetail = [&] {
         auto result = std::to_string(status);
         if (!s3Code.empty()) result += ' ' + std::string(s3Code);
         if (!attempt->bucketRegion.empty()) result += " (region " + attempt->bucketRegion + ')';
         return result;
       };
-      if (headers && (s3Code == "RequestTimeout" || s3Code == "SlowDown")) {
-        retry(request, Clock::now(), statusDetail());
+      if (headers && op == Operation::CHECKSUM && status == 501) {
+        attempt.reset();
+        finish(request, {});
         return;
       }
       if (headers && s3Code == "NoSuchBucket") throw failure(Kind::CONFIGURATION, request, statusDetail());
-      if (headers && (status == 408 || status == 429 || (status >= 500 && status <= 599))) {
-        retry(request, Clock::now(), statusDetail());
+      if (headers && (s3Code == "RequestTimeout" || s3Code == "SlowDown" ||
+          (embeddedError && (s3Code == "InternalError" || s3Code == "ServiceUnavailable")) ||
+          status == 408 || status == 429 || (status >= 500 && status <= 599))) {
+        if (status != 429) request.markAmbiguous(Kind::RETRY_EXHAUSTED, (uint16_t)status);
+        if (op == Operation::BEGIN && status != 429 && s3Code != "SlowDown") {
+          throw failure(Kind::RETRY_EXHAUSTED, request, "multipart initiation outcome unknown");
+        }
+        retry(request, now, statusDetail());
+        return;
+      }
+
+      bool missing = headers && status == 404 && !request.key().empty() &&
+          (s3Code.empty() || s3Code == "NoSuchKey" || s3Code == "NoSuchVersion" || s3Code == "NotFound");
+      if (request.writing()) {
+        if (headers && request.conditional() && status == 409) {
+          if (op == Operation::PUT) retry(request, now, statusDetail());
+          else throw failure(Kind::RETRY_EXHAUSTED, request, "multipart conflict requires a fresh upload");
+          return;
+        }
+        if (headers && request.conditional() &&
+            (status == 412 || (missing && op == Operation::PUT && request.control.condition->version))) {
+          if (request.firstAmbiguous) throw failure(Kind::VERSION_CHANGED, request, statusDetail());
+          Reply reply;
+          reply.outcome = Outcome::REFUSED;
+          attempt.reset();
+          finish(request, {}, std::move(reply));
+          return;
+        }
+        if (embeddedError) {
+          // A well-formed S3 error in a 200 is a refusal of this attempt.
+          // Preserve ambiguity from earlier unanswered attempts.
+          auto completeCode = s3::scalar(attempt->reply.bytes, "Error", "Code");
+          if (!hadAmbiguity && diagnosticToken(completeCode)) request.firstAmbiguous.reset();
+          throw failure(Kind::CONFIGURATION, request, statusDetail());
+        }
+        if (headers && ((op == Operation::ABORT && status == 404 && s3Code == "NoSuchUpload") ||
+                        (op == Operation::REMOVE && missing))) {
+          attempt.reset();
+          finish(request, {}, Reply());
+          return;
+        }
+        if (!headers || (status != 200 && !(status == 204 && (op == Operation::REMOVE || op == Operation::ABORT)))) {
+          throw failure(status >= 400 && status < 500 ? Kind::CONFIGURATION : Kind::DAMAGED, request, statusDetail());
+        }
+        auto& reply = attempt->reply;
+        if (op == Operation::PUT && !reply.bytes.empty()) {
+          throw failure(Kind::DAMAGED, request, "unexpected PUT response body");
+        }
+        if (op == Operation::BEGIN) {
+          reply.version = s3::scalar(reply.bytes, "InitiateMultipartUploadResult", "UploadId");
+        } else if (op == Operation::COMPLETE) {
+          reply.version = s3::scalar(reply.bytes, "CompleteMultipartUploadResult", "ETag");
+        }
+        if ((op == Operation::PUT || op == Operation::PART || op == Operation::COMPLETE) &&
+            !validValidator(reply.version)) throw failure(Kind::DAMAGED, request, "missing or invalid write ETag");
+        Reply result = std::move(reply);
+        attempt.reset();
+        finish(request, {}, std::move(result));
         return;
       }
 
       std::optional<Reply> reply;
-      bool missing = headers && status == 404 && !request.range.key.empty() &&
-          (s3Code.empty() || s3Code == "NoSuchKey" || s3Code == "NoSuchVersion" || s3Code == "NotFound");
       if (missing) {
         if (request.ranged()) throw failure(Kind::MISSING, request, statusDetail());
       } else {
@@ -610,7 +833,7 @@ struct S3ObjectStore::State {
         }
         // Validate the interval and total first. A short body with valid headers is retryable.
         bool shortBody = request.ranged() ? headers && status == 206 && attempt->bytes < request.range.op.length
-            : headers && attempt->acceptsBody() && request.method != "HEAD" && attempt->length &&
+            : headers && attempt->acceptsBody() && !request.head() && attempt->length &&
               attempt->bytes < *attempt->length;
         if (headers && request.ranged() && status != 206) {
           throw failure(Kind::DAMAGED, request, "expected HTTP 206, received " + std::to_string(status));
@@ -620,16 +843,17 @@ struct S3ObjectStore::State {
           return;
         }
         if (!headers || !attempt->acceptsBody() ||
-            (!request.ranged() && (request.method == "GET" || request.method == "HEAD") && status != 200)) {
+            (!request.ranged() && status != 200)) {
           throw failure(Kind::DAMAGED, request, "unexpected response, HTTP " + std::to_string(status));
         }
-        if (request.object && !request.ranged() && attempt->reply.version.empty()) {
+        if (op != Operation::LIST && !request.ranged() && attempt->reply.version.empty()) {
           throw failure(Kind::DAMAGED, request, "missing ETag");
         }
-        if (request.method == "HEAD" && !attempt->length) {
+        if (request.head() && !attempt->length) {
           throw failure(Kind::DAMAGED, request, "missing object size");
         }
         attempt->reply.size = attempt->length.value_or(attempt->bytes);
+        if (!attempt->checksumType.empty() && attempt->checksumType != "FULL_OBJECT") attempt->reply.checksum.reset();
         if (!request.ranged()) reply = std::move(attempt->reply);
       }
       if (Clock::now() >= request.deadline) throw failure(Kind::RETRY_EXHAUSTED, request, "request deadline expired");
@@ -668,7 +892,12 @@ struct S3ObjectStore::State {
       request.wake = request.deadline;
       timers.insert(request);
     }
-    ready.splice(ready.end(), accepted);
+    while (!accepted.empty()) {
+      auto& request = accepted.front();
+      accepted.pop_front();
+      ready[request.writing()].push_back(request);
+      if (request.control.stop.stop_requested()) cancelPending.store(true, std::memory_order_relaxed);
+    }
     return true;
   }
 
@@ -682,18 +911,33 @@ struct S3ObjectStore::State {
         timers.erase(timers.begin());
         request.wake = request.deadline;
         timers.insert(request);
-        ready.push_back(request);
+        ready[request.writing()].push_back(request);
       }
     }
+  }
+
+  void cancelRequests() noexcept {
+    if (!cancelPending.exchange(false, std::memory_order_relaxed)) return;
+    for (auto it = timers.begin(); it != timers.end();) {
+      auto& request = *it++;
+      if (!request.control.stop.stop_requested()) continue;
+      try { throw failure(Kind::CANCELLED, request, "request cancelled"); }
+      catch (...) { finish(request, std::current_exception()); }
+    }
+  }
+
+  bool canStart(bool writing) const {
+    return !ready[writing].empty() && active[writing] < (writing ? options.uploadTransfers : options.activeTransfers);
   }
 
   void eventLoop() {
     while (admitIncoming()) {
       auto now = Clock::now();
+      cancelRequests();
       expireOrPromote(now);
-      while (active < options.activeTransfers && !ready.empty()) {
-        auto& request = ready.front();
-        ready.pop_front();
+      for (bool writing : {false, true}) while (canStart(writing)) {
+        auto& request = ready[writing].front();
+        ready[writing].pop_front();
         try { begin(request, now); }
         catch (...) { finish(request, std::current_exception()); }
       }
@@ -706,7 +950,7 @@ struct S3ObjectStore::State {
         curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &value);
         transferDone(*(Request*)value, message->data.result);
       }
-      if (!ready.empty() && active < options.activeTransfers) continue;
+      if (canStart(false) || canStart(true)) continue;
       auto wait = Millis(1000);
       if (!timers.empty()) wait = std::clamp(std::chrono::ceil<Millis>(timers.begin()->wake - Clock::now()), Millis(0), wait);
       if (curl_multi_poll(multi.get(), nullptr, 0, (int)wait.count(), nullptr) != CURLM_OK) {
@@ -786,17 +1030,20 @@ void S3ObjectStore::getRange(Range range, std::unique_ptr<Completion> done) noex
   }
 }
 
-std::optional<S3ObjectStore::Reply> S3ObjectStore::control(std::string_view method, std::string_view key, uint64_t maxBytes,
-                                                         std::string_view query, std::string_view body, bool object) {
+std::optional<S3ObjectStore::Reply> S3ObjectStore::control(Control command) {
+  if (command.stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "S3 request cancelled");
   State::Waiter waiter;
   auto request = std::make_unique<State::Request>();
-  request->range.key = key;
-  request->method = method;
-  request->query = query;
-  request->body = body;
-  request->object = object;
-  request->limit = maxBytes;
+  request->control = command;
   request->waiter = &waiter;
+  if (command.op >= Operation::PUT && command.op <= Operation::COMPLETE) {
+    request->hash = payloadHash(command.data);
+  }
+  if (command.stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "S3 request cancelled");
+  std::stop_callback wake(command.stop, [&] {
+    state->cancelPending.store(true, std::memory_order_relaxed);
+    curl_multi_wakeup(state->multi.get());
+  });
   if (!state->submit(request)) throw ObjectStoreError(Kind::CANCELLED, "S3 store is stopping");
   std::unique_lock lock(waiter.mutex);
   waiter.ready.wait(lock, [&] { return waiter.done; });
@@ -804,24 +1051,88 @@ std::optional<S3ObjectStore::Reply> S3ObjectStore::control(std::string_view meth
   return std::move(waiter.reply);
 }
 
-std::optional<ObjectStore::Whole> S3ObjectStore::getWhole(std::string_view key, uint64_t maxBytes) {
-  auto reply = control("GET", key, maxBytes);
+std::optional<ObjectStore::Whole> S3ObjectStore::getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop) {
+  auto reply = control({.op = Operation::GET, .key = key, .limit = maxBytes, .stop = stop});
   if (!reply) return {};
   return Whole{std::move(reply->bytes), std::move(reply->version)};
 }
 
-std::optional<ObjectStore::Probe> S3ObjectStore::probe(std::string_view key) {
-  auto reply = control("HEAD", key, 0);
+std::optional<ObjectStore::Probe> S3ObjectStore::probe(std::string_view key, std::stop_token stop) {
+  auto reply = control({.op = Operation::HEAD, .key = key, .stop = stop});
   if (!reply) return {};
   return Probe{reply->size, std::move(reply->version)};
 }
 
+ObjectStore::Mutation S3ObjectStore::put(std::string_view key, std::span<const std::byte> bytes,
+                                         Condition condition, std::stop_token stop) {
+  if (key.empty() || bytes.size() > maxPartBytes || (condition.version && !validValidator(*condition.version))) {
+    throw std::invalid_argument("invalid S3 conditional PUT arguments");
+  }
+  if (stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "S3 request cancelled");
+  auto reply = control({Operation::PUT, key, 4096, {}, bytes, condition, Checksum{bytes.size(), Crc64Nvme::digest(bytes)}, stop});
+  return {reply->outcome, std::move(reply->version), std::move(reply->firstAmbiguous), std::move(reply->lastFailure)};
+}
+
+ObjectStore::Upload S3ObjectStore::beginUpload(std::string_view key, std::stop_token stop) {
+  if (key.empty()) throw std::invalid_argument("multipart upload needs an object key");
+  auto reply = control({.op = Operation::BEGIN, .key = key, .limit = 64 << 10, .query = "?uploads=", .stop = stop});
+  return {std::string(key), std::move(reply->version)};
+}
+
+ObjectStore::Part S3ObjectStore::putPart(const Upload& upload, uint32_t number, std::span<const std::byte> bytes,
+                                        std::stop_token stop) {
+  if (upload.key.empty() || upload.id.empty() || !number || number > maxParts || bytes.empty() || bytes.size() > maxPartBytes) {
+    throw std::invalid_argument("invalid S3 multipart part");
+  }
+  if (stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "S3 request cancelled");
+  auto crc = Crc64Nvme::digest(bytes);
+  auto query = "?partNumber=" + std::to_string(number) + "&uploadId=" + s3::encode(upload.id);
+  auto reply = control({.op = Operation::PART, .key = upload.key, .limit = 4096, .query = query,
+                        .data = bytes, .checksum = Checksum{bytes.size(), crc}, .stop = stop});
+  return {number, std::move(reply->version), crc};
+}
+
+ObjectStore::Mutation S3ObjectStore::completeUpload(const Upload& upload, std::span<const Part> parts,
+                                                   Checksum checksum, std::stop_token stop) {
+  if (upload.key.empty() || upload.id.empty() || parts.empty() || parts.size() > maxParts ||
+      !checksum.size || checksum.size > maxObjectBytes) throw std::invalid_argument("invalid S3 multipart completion");
+  std::string xml = "<CompleteMultipartUpload>";
+  uint32_t number = 0;
+  for (const auto& part : parts) {
+    if (part.number != ++number || !validValidator(part.tag)) throw std::invalid_argument("invalid S3 multipart parts list");
+    xml += "<Part><PartNumber>" + std::to_string(number) + "</PartNumber><ETag>" + s3::xmlText(part.tag)
+        + "</ETag><ChecksumCRC64NVME>" + encodeChecksum(part.checksum) + "</ChecksumCRC64NVME></Part>";
+  }
+  xml += "</CompleteMultipartUpload>";
+  auto query = "?uploadId=" + s3::encode(upload.id);
+  auto reply = control({Operation::COMPLETE, upload.key, 64 << 10, query, std::as_bytes(std::span(xml)),
+                        Condition::createOnly(), checksum, stop});
+  return {reply->outcome, std::move(reply->version), std::move(reply->firstAmbiguous), std::move(reply->lastFailure)};
+}
+
+void S3ObjectStore::abortUpload(const Upload& upload, std::stop_token stop) {
+  if (upload.key.empty() || upload.id.empty()) throw std::invalid_argument("invalid S3 multipart upload");
+  auto query = "?uploadId=" + s3::encode(upload.id);
+  control({.op = Operation::ABORT, .key = upload.key, .limit = 4096, .query = query, .stop = stop});
+}
+
+std::optional<ObjectStore::Checksum> S3ObjectStore::checksum(std::string_view key, std::stop_token stop) {
+  auto reply = control({.op = Operation::CHECKSUM, .key = key, .stop = stop});
+  if (!reply || !reply->checksum) return {};
+  return Checksum{reply->size, *reply->checksum};
+}
+
+void S3ObjectStore::remove(std::string_view key, std::stop_token stop) {
+  if (key.empty()) throw std::invalid_argument("S3 delete needs an object key");
+  control({.op = Operation::REMOVE, .key = key, .limit = 4096, .stop = stop});
+}
+
 ObjectStore::Page S3ObjectStore::listPage(std::string_view prefix, char delimiter, std::optional<std::string_view> token,
-                                        uint32_t maxKeys) {
+                                        uint32_t maxKeys, std::stop_token stop) {
   auto query = "?encoding-type=url&list-type=2&max-keys=" + std::to_string(maxKeys) + "&prefix=" + s3::encode(prefix);
   if (delimiter) query += "&delimiter=" + s3::encode(std::string_view(&delimiter, 1));
   if (token) query += "&continuation-token=" + s3::encode(*token);
-  auto reply = control("GET", "", 16 << 20, query, "", false);
+  auto reply = control({.op = Operation::LIST, .key = "", .limit = 16 << 20, .query = query, .stop = stop});
   if (!reply) throw ObjectStoreError(Kind::MISSING, "S3 bucket " + state->options.bucket + " missing during listing");
   auto page = s3::parseList(reply->bytes);
   for (const auto& entry : page.objects) {
@@ -838,8 +1149,8 @@ ObjectStore::Page S3ObjectStore::listPage(std::string_view prefix, char delimite
   return page;
 }
 
-ObjectStore::Page S3ObjectStore::list(std::string_view prefix, char delimiter, std::optional<std::string_view> token) {
-  return listPage(prefix, delimiter, token, 1000);
+ObjectStore::Page S3ObjectStore::list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop) {
+  return listPage(prefix, delimiter, token, 1000, stop);
 }
 
 } // namespace luxir

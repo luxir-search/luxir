@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string_view>
 #include <vector>
 
@@ -28,7 +29,7 @@ public:
   Kind kind() const noexcept { return reason; }
 };
 
-// Thread-safe read transport. Retryable failures are handled here, within one request budget.
+// Thread-safe object transport. Retries stay within the budget of one call.
 class ObjectStore {
 public:
   struct Probe {
@@ -48,6 +49,48 @@ public:
     std::vector<std::string> prefixes;  // Full common prefixes, including the delimiter.
     std::optional<std::string> next;    // Opaque continuation token.
   };
+  struct Condition {
+    // No version means create only. A replacement requires a nonempty validator.
+    std::optional<std::string_view> version;
+    static Condition createOnly() { return {}; }
+    static Condition match(std::string_view version) {
+      if (version.empty()) throw std::invalid_argument("object replacement needs a version");
+      return {version};
+    }
+  };
+  enum class Outcome { APPLIED, REFUSED, UNKNOWN };
+  struct Failure {
+    ObjectStoreError::Kind kind;
+    uint16_t status = 0; // HTTP status, or zero for a transport failure.
+    std::string code = {}; // Bounded diagnostic token, never raw response text.
+    std::string describe() const;
+  };
+  struct Mutation {
+    Outcome outcome;
+    std::string version;  // Validator from the applying response, if APPLIED.
+    std::optional<Failure> firstAmbiguous = {};
+    std::optional<Failure> lastFailure = {};
+    std::string diagnostic() const;
+  };
+  struct Upload {
+    std::string key;
+    std::string id;  // Opaque upload identifier, usable only with this key.
+  };
+  struct Part {
+    uint32_t number;
+    std::string tag;  // Opaque part validator from the upload response.
+    uint64_t checksum;  // CRC64NVME of the part's bytes.
+  };
+  struct Checksum {
+    uint64_t size;
+    uint64_t crc64nvme;
+  };
+
+  static constexpr uint64_t maxObjectBytes = 5ULL << 40;
+  static constexpr uint64_t minPartBytes = 5ULL << 20;
+  static constexpr uint64_t maxPartBytes = 5ULL << 30;
+  static constexpr uint32_t maxParts = 10'000;
+
   struct Range {
     std::string_view key;
     std::string_view version;  // Require this version when nonempty.
@@ -66,9 +109,25 @@ public:
 
   virtual ~ObjectStore() = default;
   // Whole and probe return nullopt only for confirmed absence. Enforce maxBytes before allocating the body.
-  virtual std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes) = 0;
-  virtual std::optional<Probe> probe(std::string_view key) = 0;
-  virtual Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token) = 0;
+  virtual std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) = 0;
+  virtual std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) = 0;
+  virtual Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) = 0;
+
+  virtual void shutdown() noexcept {}
+  virtual bool supportsWrites() const noexcept { return false; }
+  // An unanswered attempt that may have applied makes a later refusal UNKNOWN.
+  // Other failures throw only when this call cannot apply. Bytes are borrowed until return.
+  virtual Mutation put(std::string_view, std::span<const std::byte>, Condition, std::stop_token = {}) { writesUnavailable(); }
+  virtual Upload beginUpload(std::string_view, std::stop_token = {}) { writesUnavailable(); }
+  // Replays borrow the same span. Reusing a part number replaces that part.
+  virtual Part putPart(const Upload&, uint32_t, std::span<const std::byte>, std::stop_token = {}) { writesUnavailable(); }
+  // Ordered parts, create only. A failed abort cannot revoke an applied completion.
+  virtual Mutation completeUpload(const Upload&, std::span<const Part>, Checksum, std::stop_token = {}) { writesUnavailable(); }
+  virtual void abortUpload(const Upload&, std::stop_token = {}) { writesUnavailable(); }
+  // From one observation of stored bytes. Empty means absent or checksum unavailable.
+  virtual std::optional<Checksum> checksum(std::string_view, std::stop_token = {}) { return {}; }
+  // Idempotent, including a missing key.
+  virtual void remove(std::string_view, std::stop_token = {}) { writesUnavailable(); }
 
   // Range shape includes the store's retained work per request, including retry/completion queues.
   // The caller's completion and any persistent instrumentation are accounted for separately.
@@ -77,6 +136,10 @@ public:
   // for a slot. Finish once, including after shutdown, with no EAGAIN or further buffer access.
   // Release request locks, slots and queuedBytes storage first. Only an exact range can succeed.
   virtual void getRange(Range range, std::unique_ptr<Completion> done) noexcept = 0;
+private:
+  [[noreturn]] static void writesUnavailable() {
+    throw ObjectStoreError(ObjectStoreError::Kind::CONFIGURATION, "object transport does not support writes");
+  }
 };
 
 } // namespace luxir

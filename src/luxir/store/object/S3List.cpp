@@ -8,7 +8,7 @@ namespace luxir::s3 {
 namespace {
 
 [[noreturn]] void badList() {
-  throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "invalid S3 ListObjectsV2 response");
+  throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "invalid S3 XML response");
 }
 
 std::string_view trim(std::string_view s) {
@@ -122,6 +122,33 @@ std::string encode(std::string_view bytes, bool keepSlash) {
   return result;
 }
 
+std::string xmlText(std::string_view text) {
+  std::string encoded;
+  for (char c : text) {
+    switch (c) {
+    case '&': encoded += "&amp;"; break;
+    case '<': encoded += "&lt;"; break;
+    case '>': encoded += "&gt;"; break;
+    default: encoded += c; break;
+    }
+  }
+  return encoded;
+}
+
+std::string scalar(std::string_view xml, std::string_view envelope, std::string_view name) {
+  xml = skipDeclaration(xml);
+  auto root = take(xml);
+  if (root.name != envelope || !trim(xml).empty()) badList();
+  auto value = field(root.text, name);
+  if (!value || trim(*value).empty()) badList();
+  return textOf(trim(*value));
+}
+
+bool isError(std::string_view xml) {
+  xml = skipDeclaration(xml);
+  return xml.starts_with("<Error>") || xml.starts_with("<Error ");
+}
+
 ObjectStore::Page parseList(std::string_view xml) {
   xml = skipDeclaration(xml);
   auto root = take(xml);
@@ -161,7 +188,7 @@ std::string_view errorCode(std::string_view xml) {
   // Code is an immediate child. Text inside Message and other fields is never used.
   try {
     if (xml.starts_with("<Code>")) return take(xml).text;
-    if (!xml.starts_with("<Error>") && !xml.starts_with("<Error ")) return {};
+    if (!isError(xml)) return {};
     auto header = xml.find('>');
     if (header == xml.npos) return {};
     xml.remove_prefix(header + 1);

@@ -171,7 +171,8 @@ public:
   // Installs a complete immutable file; an existing name is an error.
   virtual void finishFile(File &file) = 0;
 
-  // Installs bytes atomically and durably, returning a fresh version even for identical bytes.
+  // Installs bytes atomically and durably, returning the installed version.
+  // A content-based validator may repeat for identical bytes.
   // An empty result means the condition failed and nothing changed.
   // PublicationNotApplied certifies that this call installed nothing and no
   // request from it can install later. PublicationNotDurable reports a failed

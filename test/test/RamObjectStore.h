@@ -14,7 +14,7 @@ namespace luxir::test {
 
 class RamObjectStore final : public ObjectStore {
 public:
-  enum Operation { WHOLE, PROBE, LIST, RANGE, NUM_OPERATIONS };
+  enum Operation { WHOLE, PROBE, LIST, RANGE, PUT, BEGIN_UPLOAD, PUT_PART, COMPLETE_UPLOAD, ABORT_UPLOAD, CHECKSUM, REMOVE, NUM_OPERATIONS };
   struct Request {
     Operation operation;
     std::string key;
@@ -26,18 +26,31 @@ private:
   struct State;
   struct RangeTask;
   std::shared_ptr<State> state;
+  std::shared_ptr<std::atomic<bool>> closing = std::make_shared<std::atomic<bool>>(false);
+  explicit RamObjectStore(std::shared_ptr<State> state);
   ReadIOPool workers;  // Delayed RAM work, with no separate I/O slots.
 
 public:
-  explicit RamObjectStore(std::chrono::milliseconds delay = {}, size_t pageSize = 1000);
+  explicit RamObjectStore(std::chrono::milliseconds delay = {}, size_t pageSize = 1000, bool reportChecksum = true);
+  // A dedicated client over the same durable fixture objects.
+  std::shared_ptr<RamObjectStore> client() const;
   void import(DirectoryFactory& source, std::string_view prefix = {});
   void erase(std::string_view key);
   std::vector<Request> takeRequests();
-  void shutdown();
+  void shutdown() noexcept override;
 
-  std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes) override;
-  std::optional<Probe> probe(std::string_view key) override;
-  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token) override;
+  std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) override;
+  std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) override;
+  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) override;
+  bool supportsWrites() const noexcept override { return true; }
+  Mutation put(std::string_view key, std::span<const std::byte> bytes, Condition condition, std::stop_token stop = {}) override;
+  Upload beginUpload(std::string_view key, std::stop_token stop = {}) override;
+  Part putPart(const Upload& upload, uint32_t number, std::span<const std::byte> bytes, std::stop_token stop = {}) override;
+  Mutation completeUpload(const Upload& upload, std::span<const Part> parts, Checksum checksum,
+                          std::stop_token stop = {}) override;
+  void abortUpload(const Upload& upload, std::stop_token stop = {}) override;
+  std::optional<Checksum> checksum(std::string_view key, std::stop_token stop = {}) override;
+  void remove(std::string_view key, std::stop_token stop = {}) override;
   ReadSource::Shape rangeShape() const override;
   void getRange(Range range, std::unique_ptr<Completion> done) noexcept override;
 };

@@ -172,7 +172,8 @@ public:
     return std::exchange(events, {});
   }
 
-  std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes) override {
+  std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) override {
+    if (stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "object request cancelled");
     return sync(WHOLE, key, [&](Event& event) -> std::optional<Whole> {
       auto file = open(key);
       if (!file) return {};
@@ -184,7 +185,8 @@ public:
     });
   }
 
-  std::optional<Probe> probe(std::string_view key) override {
+  std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) override {
+    if (stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "object request cancelled");
     return sync(PROBE, key, [&](Event&) -> std::optional<Probe> {
       auto file = open(key);
       if (!file) return {};
@@ -192,7 +194,8 @@ public:
     });
   }
 
-  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token) override {
+  Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}) override {
+    if (stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "object request cancelled");
     return sync(LIST, prefix, [&](Event&) {
       constexpr auto root = StorageRoot::AUTHORITATIVE;
       if (delimiter != '/' || (!prefix.empty() && !prefix.ends_with('/'))) {

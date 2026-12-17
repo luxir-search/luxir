@@ -222,7 +222,7 @@ public:
     std::array<std::string, 1> root{name(gen, epoch)};
     auto contents = withFooter(bytes);
     if (dir.publishFile(root[0], contents, Directory::PublishMode::CREATE_ONLY)) return;
-    auto existing = dir.readAll(root[0]);
+    auto existing = dir.readControl(root[0]);
     if (!existing || existing->size() != contents.size() || memcmp(existing->data(), contents.data(), contents.size())) {
       throw std::runtime_error("manifest candidate name already contains different bytes");
     }
