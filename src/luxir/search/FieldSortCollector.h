@@ -779,7 +779,9 @@ public:
     }
     if (blockSize == 0) {
       if (topCount > 0 && clauses[0].comparator != nullptr && !disableKeyGatherForTests) {
-        if (auto range = clauses[0].comparator->competitiveBlocks(heapFull() ? pq.top().slot : -1, from)) {
+        bool full = heapFull();
+        if (auto range = clauses[0].comparator->competitiveBlocks(
+                full ? pq.top().slot : -1, full ? pq.top().doc : segdoc(segment, 0), segment, from, clauses.size() == 1)) {
           return {range->begin, range->end};
         }
       }

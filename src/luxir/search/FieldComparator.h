@@ -369,14 +369,16 @@ public:
   // that the column's block bounds cannot prove loses to
   // slot `bottomSlot` (-1 while the heap fills: no bound). begin ==
   // PostingsReader::END: no later doc can compete. The end is a re-consult
-  // hint. nullopt: no bounds for this segment. Equal-to-bottom blocks are
-  // kept, so any sort clause list stays exact.
+  // hint. nullopt: no bounds for this segment. A block whose best value ties
+  // with the bottom is skipped only for a sole-clause sort, and only when its
+  // first unseen doc loses the segdoc tie-break (see nextCompetitiveRange).
   struct DocRange {
     int32_t begin;
     int32_t end;
   };
-  virtual std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, int32_t from) {
-    unused(bottomSlot, from);
+  virtual std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, segdoc bottomDoc,
+                                                    int32_t segment, int32_t from, bool soleSort) {
+    unused(bottomSlot, bottomDoc, segment, from, soleSort);
     return std::nullopt;
   }
 
@@ -1314,10 +1316,11 @@ public:
 
   // Dense single-valued dictionary segments: a value rank is a doc, so an
   // ordinal block's entry bounds bound 4096 docs.
-  std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, int32_t from) override {
+  std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, segdoc bottomDoc,
+                                            int32_t segment, int32_t from, bool soleSort) override {
+    assert(segment == currentSegment);
     if (!dictionarySegment || multiValued || !reader->docsReader().allRows()) return std::nullopt;
     uint64_t blocks = reader->ordBlockCount();
-    if (blocks == 0) return std::nullopt;
     constexpr int64_t SIZE = OrdColumnFormat::BLOCK_SIZE;
     int64_t docs = reader->numValues();
     if (from >= docs) return DocRange{PostingsReader::END, PostingsReader::END};
@@ -1331,8 +1334,15 @@ public:
     }
     for (; block < (int64_t)blocks; block++) {
       auto [lo, hi] = reader->ordBlockBounds((uint64_t)block);
-      bool competitive = sortMultiplier > 0 ? lo < place.entry + (place.exact ? 1 : 0) : hi >= place.entry;
-      if (competitive) return DocRange{std::max<int32_t>(from, (int32_t)(block * SIZE)), blockEnd(block)};
+      int32_t first = std::max<int32_t>(from, (int32_t)(block * SIZE));
+      // place.entry is the bottom's own entry, or the first one above its value.
+      int64_t best = sortMultiplier > 0 ? lo : hi;
+      bool beats = sortMultiplier > 0 ? best < place.entry : best >= place.entry + (place.exact ? 1 : 0);
+      bool ties = place.exact && best == place.entry;
+      if (beats || (ties && !(soleSort && segdoc(segment, first) >= bottomDoc))) {
+        return DocRange{first, blockEnd(block)};
+      }
+      skipCount(SkipStats::fieldSortBlocksSkipped);
     }
     return DocRange{PostingsReader::END, PostingsReader::END};
   }

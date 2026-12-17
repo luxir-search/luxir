@@ -164,9 +164,9 @@ public:
     return entry;
   }
 
-  /// Number of ordinal blocks of a dictionary column, 0 when it keeps none.
+  /// Number of ordinal blocks of a dictionary column, 0 for a plain one.
   uint64_t ordBlockCount() const {
-    if (!dictionary || !ordMeta) return 0;
+    if (!dictionary) return 0;
     return ((uint64_t)values + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE;
   }
 
@@ -175,6 +175,7 @@ public:
   /// largest residual.
   std::pair<int64_t, int64_t> ordBlockBounds(uint64_t block) const {
     assert(block < ordBlockCount());
+    if (!ordMeta) return {0, 0};  // A single entry.
     OrdColumnFormat::PredictedBlockInfo info;
     memcpy(&info, ordMeta + block * sizeof(info), sizeof(info));
     auto count = std::min<uint64_t>(OrdColumnFormat::BLOCK_SIZE, (uint64_t)values - block * OrdColumnFormat::BLOCK_SIZE);
