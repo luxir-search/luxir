@@ -1605,6 +1605,8 @@ RangeCache::RangeCache(CacheOptions options, std::shared_ptr<AllocationAccount> 
 
 RangeCache::~RangeCache() { engine->stop(); }
 
+uint64_t RangeCache::dataCapacity() const noexcept { return engine->dataCapacity(); }
+
 std::shared_ptr<FileState> RangeCache::open(const ReadIdentity& identity, uint64_t size,
     std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) {
   return engine->open(engine, identity, size, std::move(source), std::move(account));

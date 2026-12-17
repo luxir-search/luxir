@@ -7,6 +7,9 @@
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
 #include <immintrin.h>
 #endif
+#include "luxir/store/ReadAdvice.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -192,6 +195,130 @@ void TermsEnum::bindRouting(ReadView offsets, ReadView trie) {
 void TermsEnum::bindBlockOffsets(ReadView offsets) {
   checkView(offsets, termData ? termData->blockOffsets(numTermBlocks).bytes : 0);
   blockOffsets = offsets.data();
+}
+
+TermsEnum::Scan::Scan(const TermsEnum& terms, uint64_t blockWindow)
+    : offsets(terms.segmentCore.part(terms.termData->blockOffsets(terms.numTermBlocks), PartKind::TERM_OFFSETS)),
+      blocks(terms.segmentCore.part(terms.termData->dictionaryBlocks(), PartKind::TERM_BLOCKS)),
+      width(blockWindow),
+      direct(ReadAdvice::isDirect(offsets.part.whole().file()) && ReadAdvice::isDirect(blocks.part.whole().file())) {}
+
+void TermsEnum::Scan::Window::reset() {
+  view = {};
+  owner.reset();
+}
+
+void TermsEnum::Scan::Window::pin(uint64_t offset, uint64_t count) {
+  reset();
+  view = owner.emplace().scope.pin(part.subrange(offset, count));
+  start = offset;
+}
+
+bool TermsEnum::Scan::Window::covers(uint64_t offset, uint64_t count) const {
+  return offset >= start && offset - start <= view.size() && count <= view.size() - (offset - start);
+}
+
+void TermsEnum::Scan::Window::advise(ReadRound& round, uint64_t offset, uint64_t count) {
+  if (!count || offset >= size) return;
+  auto end = offset + std::min(count, size - offset);
+  auto first = std::max(offset, advised);
+  if (first >= end) return;
+  round.advise(part.subrange(first, end - first));
+  advised = end;
+}
+
+uint64_t TermsEnum::Scan::offsetWidth() const {
+  return width ? std::clamp<uint64_t>(width / 16, 64, 64 << 10) : 0;
+}
+
+void TermsEnum::Scan::adviseFirst(ReadRound& round) {
+  if (direct) return;
+  offsets.advise(round, 0, offsetWidth());
+  blocks.advise(round, 0, width);
+}
+
+TermsEnum::BlockExtent TermsEnum::Scan::refill(TermsEnum& terms, int32_t ordinal, uint64_t offset, uint64_t count) {
+  blocks.reset();
+  for (;;) {
+    try {
+      if (!offsets.covers(offset, count)) {
+        offsets.pin(offset, std::min(offsets.size - offset, std::max(count, offsetWidth())));
+      }
+
+      auto bit = terms.offsetBit(ordinal) - offsets.start * 8;
+      auto extent = terms.blockExtent(ordinal, offsets.view.data(), bit);
+      pastBlock = ordinal + 1;
+      auto end = extent.start + extent.bytes;
+      if (width && terms.blockOffsetBits && pastBlock < terms.numTermBlocks) {
+        auto readable = (int64_t)((offsets.start + offsets.view.size()) * 8 / terms.blockOffsetBits);
+        // The last sentinel is the dictionary length, so it needs no packed entry.
+        int64_t last = readable >= terms.numTermBlocks ? terms.numTermBlocks : readable - 1;
+        auto startAt = [&](int64_t block) {
+          if (block == terms.numTermBlocks) return blocks.size;
+          return LinearPack::select64AtBit(offsets.view.data(), terms.offsetBit(block) - offsets.start * 8,
+                                           terms.blockOffsetMask);
+        };
+        auto limit = extent.start + std::min(width, blocks.size - extent.start);
+        if (end <= limit && last > pastBlock) {
+          pastBlock = (int32_t)(screaming::gallopLowerBound((int64_t)pastBlock + 1, last + 1, limit + 1, startAt) - 1);
+          end = startAt(pastBlock);
+          if (end < extent.start + extent.bytes || end > limit) terms.invalidBlockOffsets();
+        }
+      }
+      if (!width) offsets.reset();
+      blocks.pin(extent.start, end - extent.start);
+      return extent;
+    } catch (const CacheMemoryLimitError&) {
+      if (!width) throw;
+      // Other scans can claim the space after this build planned its windows.
+      width = 0;
+      offsets.reset();
+    }
+  }
+}
+
+void TermsEnum::Scan::adviseNext(const TermsEnum& terms) {
+  auto end = blocks.start + blocks.view.size();
+  auto [offset, bytes] = terms.offsetWindow(pastBlock, terms.offsetBit(pastBlock));
+  if (blocks.advised >= end + std::min(width, blocks.size - end) &&
+      offsets.advised >= offset + std::min(offsetWidth(), offsets.size - offset)) return;
+  try {
+    OperationReadScope reads;
+    ReadRound round(reads.scope);
+    if (!offsets.covers(offset, bytes) || offsets.start + offsets.view.size() < offsets.size) {
+      offsets.advise(round, offset, offsetWidth());
+    }
+    blocks.advise(round, end, width);
+    round.submit();
+  } catch (const std::bad_alloc&) { /* Advice is optional. */ }
+}
+
+void TermsEnum::Scan::load(TermsEnum& terms, int32_t ordinal) {
+  if (direct) {
+    if (!pastBlock) {
+      offsets.pin(0, offsets.size);
+      blocks.pin(0, blocks.size);
+      terms.blockOffsets = offsets.view.data();
+      terms.termsIS = InputStream(blocks.view.data(), blocks.view.data() + blocks.view.size());
+      pastBlock = terms.numTermBlocks;
+    }
+    terms.termBlockIndex = ordinal;
+    terms.readTermBlock();
+    return;
+  }
+  auto bit = terms.offsetBit(ordinal);
+  auto extent = [&] {
+    if (ordinal < pastBlock) return terms.blockExtent(ordinal, offsets.view.data(), bit - offsets.start * 8);
+    auto [offset, count] = terms.offsetWindow(ordinal, bit);
+    return refill(terms, ordinal, offset, count);
+  }();
+  if (!blocks.covers(extent.start, extent.bytes)) terms.invalidBlockOffsets();
+  auto relative = extent.start - blocks.start;
+  if (width && pastBlock < terms.numTermBlocks && relative + extent.bytes >= blocks.view.size() / 2) {
+    adviseNext(terms);
+  }
+  auto part = terms.termData->dictionaryBlocks().subSlice(extent.start, extent.bytes);
+  terms.bindBlock({ordinal, part}, ReadView(blocks.view.data() + relative, (size_t)extent.bytes));
 }
 
 void TermsEnum::bindTrie(ReadView trie) {

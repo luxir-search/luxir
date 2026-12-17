@@ -782,7 +782,11 @@ TEST_F(StorageExampleTest, unknownBackendAndLayerNamesListRegistered) {
     LuxirNode node(config);
     FAIL() << "expected an unknown layer error";
   } catch (const std::invalid_argument& e) {
-    EXPECT_NE(std::string(e.what()).find("valid layers: cache, counting"), std::string::npos) << e.what();
+    std::string_view error(e.what());
+    auto layers = error.find("valid layers: ");
+    ASSERT_NE(layers, error.npos) << e.what();
+    EXPECT_NE(error.find("cache", layers), error.npos) << e.what();
+    EXPECT_NE(error.find("counting", layers), error.npos) << e.what();
   }
 }
 

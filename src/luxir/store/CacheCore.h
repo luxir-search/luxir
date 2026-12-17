@@ -73,6 +73,8 @@ struct SubmitResult {
 class CacheCore {
 public:
   virtual ~CacheCore() = default;
+  // Capacity available to shared read planners. An opaque cache can decline speculation.
+  virtual uint64_t dataCapacity() const noexcept { return 0; }
   // Construct the selected root ownership once. The caller owns it through joined destruction.
   // The default uses a recorded ledger; cores with another protection mode may specialize it.
   // Transparent decorators forward admission with self retaining the outermost decorator.

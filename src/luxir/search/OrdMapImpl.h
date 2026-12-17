@@ -13,6 +13,8 @@
 #include "OrdMap.h"
 #include "luxir/index/IntColWriter.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/store/ReadAdvice.h"
+#include "luxir/store/ReadRound.h"
 #include "luxir/util/heap.h"
 #include "luxir/util/log.h"
 
@@ -300,14 +302,17 @@ class OrdMapBuilder {
     OrdMap::DeltaEncoding encoding;
     std::variant<PackedDeltaRuns, PredictedDeltaBlocks> deltas;
     std::optional<OrdColumnFormat::PredictedBlockInfo> singleFitPlan;
+    std::optional<TermsEnum::Scan> scan; // Releases the pinned windows when the cursor is exhausted.
 
     TermsEnumIdx(size_t idx, MemPool& pool, PostingsReader& postingsReader,
                  const DecodedFieldRecord& finfo, OrdMap::DeltaEncoding encoding)
-        : idx(idx), tenum(pool, postingsReader, finfo), encoding(encoding) {
+        : idx(idx), tenum(pool, postingsReader, finfo, TermsEnum::Exact()), encoding(encoding) {
       if (encoding == OrdMap::DeltaEncoding::PREDICTED) {
         deltas.emplace<PredictedDeltaBlocks>();
       }
     }
+
+    bool nextTerm() { return tenum.nextTerm(*scan); }
 
     void addDelta(int64_t delta) {
       std::visit([&](auto& values) { values.add(delta); }, deltas);
@@ -363,25 +368,39 @@ public:
     // This will "own" the TermsEnumIdx instances and call destructors.
     std::vector<u_ptr<TermsEnumIdx>> allTermsEnums;
     allTermsEnums.reserve(nsegs);
-
-    int segsWithValue = 0;
-    for (auto i=0u; i<nsegs; i++) {
-      auto& seg = segs[i];
+    size_t cached = 0;
+    uint64_t capacity = UINT64_MAX;
+    for (size_t i = 0; i < nsegs; ++i) {
       auto* fieldInfo = fields.at(i);
-      if (fieldInfo == nullptr) {
+      if (!fieldInfo || !fieldInfo->terms() || !fieldInfo->indexedTotals().numTerms) {
         allTermsEnums.emplace_back(nullptr);
         continue;
       }
-
-      allTermsEnums.emplace_back(pool.make_unique<TermsEnumIdx>(
-          i, pool, seg.postingsReader(), *fieldInfo, deltaEncoding));
-      // position the TermsEnum on the first term
-      if (!allTermsEnums.back()->tenum.nextTerm()) {
-        // defensive coding, every field should have at least one term.
-        allTermsEnums.back().reset();
-        continue;
+      auto& postings = segs[i].postingsReader();
+      allTermsEnums.emplace_back(pool.make_unique<TermsEnumIdx>(i, pool, postings, *fieldInfo, deltaEncoding));
+      auto& file = postings.core().part(fieldInfo->terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole().file();
+      if (!ReadAdvice::isDirect(file)) {
+        ++cached;
+        capacity = std::min(capacity, ReadAdvice::dataCapacity(file));
       }
-      segsWithValue++;
+    }
+    // Each build uses a fraction of the cache, leaving room for prefetched
+    // windows, concurrent builds, point reads and physical chunk rounding.
+    auto width = cached ? std::min<uint64_t>(4 << 20, std::bit_floor(capacity / 8 / cached)) : 0;
+    for (auto& entry : allTermsEnums) if (entry) entry->scan.emplace(entry->tenum, width);
+    if (width) {
+      try {
+        OperationReadScope reads;
+        ReadRound round(reads.scope);
+        for (auto& entry : allTermsEnums) if (entry) entry->scan->adviseFirst(round);
+        round.submit();
+      } catch (const std::bad_alloc&) { /* Advice is optional. */ }
+    }
+
+    int segsWithValue = 0;
+    for (auto& item : allTermsEnums) if (item) {
+      if (item->nextTerm()) ++segsWithValue;
+      else item.reset();
     }
 
     if (segsWithValue == 0) {
@@ -400,12 +419,9 @@ public:
           this->numTerms = allTermsEnums[i]->tenum.numTerms();  // Get directly from fieldInfo
           this->isSingleSegment = true;
           segmentStats[i] = {"identity", 0};
-          // This leaves the enum on its final term, and this fast path returns
-          // without using it again.
-          allTermsEnums[i]->tenum.forEachDocFreq(
-              [&](int64_t ord, int32_t df) {
-                topTermsBuilder.add(ord, df);
-              });
+          auto& item = *allTermsEnums[i];
+          item.tenum.forEachDocFreq(*item.scan, [&](int64_t ord, int32_t df) { topTermsBuilder.add(ord, df); });
+          item.scan.reset();
           break;
         }
       }
@@ -456,12 +472,11 @@ public:
     OutputStream globDeltasOut(&globDeltasFile);
     IntColWriter globDeltas(globDeltasOut);
 
-    // iterate through the terms in sorted order
     int64_t globalOrd = -1;
     while (termPQ.size() > 0) {
       globalOrd++;
       TermsEnumIdx& first = termPQ.top();
-      
+
       // There is a tradeoff here.  We need to find other TermsEnumIdx that are positioned on the same term.
       // We could: 1) make a copy of the term and then advance it with updateTop()
       //           2) remove to from the PQ, then after processing all matching segments, advance and reinsert it.
@@ -484,10 +499,11 @@ public:
         entry.addDelta(delta);
 
         // advance this entry to the next term, removing from pq if exhausted.
-        if (entry.tenum.nextTerm()) {
+        if (entry.nextTerm()) {
           termPQ.updateTop();
         } else {
           termPQ.removeTop();
+          entry.scan.reset();
         }
         // continue while more enums are positioned on the same term
         // FUTURE OPT: we could special case when we are down to a single segment.  All deltas

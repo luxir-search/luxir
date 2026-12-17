@@ -500,6 +500,7 @@ class Engine {
 
 public:
   Engine(CacheOptions options, std::shared_ptr<AllocationAccount> metaAccount);
+  uint64_t dataCapacity() const noexcept { return opts.capacityBytes; }
   bool headroomOpen() const noexcept { return !(headroomGate.load() & 1); }
   bool enterHeadroom(HeadroomTicket& ticket); // Cold enrollment after the open-gate check.
   const NodeTable* pinNodes() const noexcept { return &nodes; }

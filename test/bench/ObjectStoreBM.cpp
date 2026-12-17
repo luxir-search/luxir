@@ -3,6 +3,8 @@
 
 #include "bench/ColdReadTrace.h"
 #include "bench/FsObjectFixture.h"
+#include "luxir/reader/TermsEnum.h"
+#include "luxir/search/OrdMap.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/store/object/ObjectDirectory.h"
@@ -15,9 +17,11 @@
 #include "bench/luxir_bench.h"
 #endif
 
+#include <barrier>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <glaze/glaze.hpp>
 
@@ -387,6 +391,140 @@ TEST(ObjectStoreCounts, GeneratedIndex) {
   EXPECT_GT(measurements.opens, 0u);
   EXPECT_GT(measurements.coldRanges, 0u);
   EXPECT_EQ(measurements.warmRequests, 0u);
+}
+
+void generateDictionaries(const std::filesystem::path& path, int segments, int terms, bool secondField = false) {
+  LuxirConfig config;
+  config.store.backend = "fs";
+  config.store.data_dir = path.string();
+  config.index.merge_factor = 1000;
+  LuxirNode writer(config, LuxirNode::Mode::PULL);
+  CollectionHelper collection(writer);
+  auto index = collection.getIndexWriter();
+  SplitMix64 words(0);
+  for (int seg = 0; seg < segments; ++seg) {
+    auto& inverter = index->obtainInverter();
+    auto& id = inverter.getIndexHandler("id");
+    auto& name = inverter.getIndexHandler("name_s");
+    auto& other = inverter.getIndexHandler("other_s");
+    for (int i = 0; i < terms; ++i) {
+      auto value = std::format("{:05x}", i * segments + seg);
+      for (int word = 0; word < 7; ++word) std::format_to(std::back_inserter(value), "{:016x}", words());
+      inverter.startDoc();
+      id.index(inverter, std::to_string(i * segments + seg));
+      name.index(inverter, value);
+      if (secondField) {
+        std::ranges::reverse(value);
+        other.index(inverter, value);
+      }
+      inverter.finishDoc();
+    }
+    index->releaseInverter(inverter, true);
+    collection.commit();
+  }
+}
+
+void readDictionaries(const std::filesystem::path& path, Millis delay, uint64_t cacheBytes, auto&& read) {
+  Context state = {std::make_shared<FsObjectFixture>(path, delay), std::make_shared<LogicalTrace>()};
+  auto* saved = std::exchange(context, &state);
+  auto restore = scope_guard([&] { context = saved; });
+  LuxirConfig config;
+  config.read_only = true;
+  config.store.backend = "bench_object_fs";
+  config.store.layers = {"cache", "bench_object_trace"};
+  config.store.options["cache"]["bytes"] = std::to_string(cacheBytes);
+  LuxirNode node(config, LuxirNode::Mode::PULL);
+  auto reader = node.getCollection("main")->getReaderManager().getReader();
+  state.store->takeEvents();
+  state.trace->clear();
+  read(state, node, *reader);
+}
+
+TEST(ObjectStoreCounts, FiveDictionariesShareTheInitialRound) {
+  constexpr int segments = 5;
+  constexpr int terms = 2'000;
+  auto path = std::filesystem::temp_directory_path() / ("luxir-object-dictionary-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  generateDictionaries(path, segments, terms);
+  Millis delay(5);
+  readDictionaries(path, delay, 32 << 20, [&](Context& state, LuxirNode&, IndexReader& reader) {
+    ASSERT_EQ(segments, reader.segments().size());
+    auto start = Clock::now();
+    EXPECT_EQ(segments * terms, reader.getOrdMap("name_s")->numOrds());
+    Measurements measurements(delay, {});
+    auto result = measurements.capture(state, "dictionary", "small", start, Clock::now());
+    std::cout << std::format("Five dictionaries: {} range requests, chain {}\n", result.requests[Operation::RANGE], result.chain);
+    EXPECT_GE(result.requests[Operation::RANGE], segments);
+    EXPECT_LE(result.requests[Operation::RANGE], 2 * segments);
+    EXPECT_LE(result.chain, 2u);
+  });
+}
+
+TEST(ObjectStoreCounts, LargeDictionaryReadsAheadWithConcurrentPointRead) {
+  constexpr int terms = 28'000;
+  constexpr uint64_t cacheBytes = 8 << 20;
+  auto path = std::filesystem::temp_directory_path() / ("luxir-object-dictionary-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  generateDictionaries(path, 1, terms, true);
+
+  auto count = [&](bool windowed) {
+    Millis delay(1);
+    Summary result;
+    readDictionaries(path, delay, cacheBytes, [&](Context& state, LuxirNode&, IndexReader& reader) {
+      ASSERT_EQ(1u, reader.segments().size());
+      auto& postings = reader.segments().front().postingsReader();
+      auto* field = postings.fieldInfo("name_s");
+      ASSERT_TRUE(field && field->terms());
+      EXPECT_GT(field->terms()->dictionaryBytes, cacheBytes / 4);
+      auto start = Clock::now();
+      if (windowed) {
+        EXPECT_EQ(terms, reader.getOrdMap("name_s")->numOrds());
+      } else {
+        // A zero-window cursor exercises one block at a time.
+        MemPool pool;
+        TermsEnum cursor(pool, postings, *field, TermsEnum::Exact());
+        TermsEnum::Scan scan(cursor, 0);
+        int count = 0;
+        while (cursor.nextTerm(scan)) {
+          EXPECT_EQ(1, cursor.docFreq());
+          ++count;
+        }
+        EXPECT_EQ(terms, count);
+      }
+      Measurements measurements(delay, {});
+      result = measurements.capture(state, "dictionary", windowed ? "windowed" : "unwindowed", start, Clock::now());
+    });
+    return result;
+  };
+  auto before = count(false);
+  auto after = count(true);
+  std::cout << std::format("Large dictionary range requests / chain: {} / {} before, {} / {} after\n",
+      before.requests[Operation::RANGE], before.chain, after.requests[Operation::RANGE], after.chain);
+  EXPECT_LT(after.requests[Operation::RANGE] * 3, before.requests[Operation::RANGE]);
+  EXPECT_LT(after.chain * 3, before.chain);
+
+  readDictionaries(path, Millis(3), cacheBytes, [&](Context&, LuxirNode& node, IndexReader& reader) {
+    std::barrier start(3);
+    auto build = [&](std::string_view field) {
+      return std::async(std::launch::async, [&, field] {
+        start.arrive_and_wait();
+        return reader.getOrdMap(field)->numOrds();
+      });
+    };
+    auto names = build("name_s");
+    auto others = build("other_s");
+    start.arrive_and_wait();
+    auto req = localReq(node.getSearchEngine());
+    req->topDocs("hits").matchQuery("id", "10").fields({"id"}).limit(1);
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    auto docs = req->getDocs("hits");
+    ASSERT_EQ(1u, docs.size());
+    ASSERT_NE(nullptr, find(docs.front(), "id"));
+    EXPECT_EQ("10", std::get<std::string>(*find(docs.front(), "id")));
+    EXPECT_EQ(terms, names.get());
+    EXPECT_EQ(terms, others.get());
+  });
 }
 
 TEST(ObjectStoreCounts, FilesystemIndex) {

@@ -186,8 +186,14 @@ TEST_P(RetrievalBatchTest, ColdOrdMapUsesOperationPinsUnderARequestLimit) {
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(100);
-  ASSERT_TRUE(helper.indexAll({flatdoc("id", "one", "name_s", "apple")}, UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(helper.indexAll({flatdoc("id", "two", "name_s", "pear")}, UpdateMessage::COMMIT).success);
+  for (int seg = 0; seg < 2; ++seg) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 80; ++i) {
+      auto term = std::format("{:03}", i * 2 + seg);
+      docs.push_back(flatdoc("id", term, "name_s", term));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
   auto counts = cache();
   StrictDirectory dir(sourceDirectory(writer), counts, StrictWholeFiles::DENY);
   auto req = localReq(helper.getSearchEngine());
@@ -208,12 +214,12 @@ TEST_P(RetrievalBatchTest, ColdOrdMapUsesOperationPinsUnderARequestLimit) {
     return nullptr;
   });
   counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
-    // Navigation is checked after this segment's dictionary has been pinned.
-    if (kind != PartKind::TERM_TRIE || !extent.length()) return;
+    if (kind != PartKind::TERM_BLOCKS || !extent.length()) return;
     EXPECT_EQ(operation, currentReadScope());
     EXPECT_EQ(nullptr, currentReadFrame.caller);
     ASSERT_NE(nullptr, currentReadScope());
-    EXPECT_STREQ("recorded", currentReadScope()->protection());
+    // The bounded scan borrows individual blocks outside the ambient scope.
+    EXPECT_STREQ("none", currentReadScope()->protection());
     ++dictionaryPins;
   });
   auto clear = scope_guard([&] {
@@ -222,9 +228,11 @@ TEST_P(RetrievalBatchTest, ColdOrdMapUsesOperationPinsUnderARequestLimit) {
   });
   auto map = req->reader->getOrdMap("name_s");
   ASSERT_NE(nullptr, map);
-  EXPECT_EQ(2, map->numOrds());
+  EXPECT_EQ(160, map->numOrds());
   EXPECT_EQ(0, map->getSegToGlobal(0).globalOrd(0));
   EXPECT_EQ(1, map->getSegToGlobal(1).globalOrd(0));
+  EXPECT_EQ(158, map->getSegToGlobal(0).globalOrd(79));
+  EXPECT_EQ(159, map->getSegToGlobal(1).globalOrd(79));
   EXPECT_EQ(map, req->reader->getOrdMap("name_s"));
   EXPECT_EQ(1, builds);
   EXPECT_GE(dictionaryPins, 2);

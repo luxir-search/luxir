@@ -26,6 +26,8 @@
 #include <vector>
 
 namespace luxir {
+class ReadRound;
+
 // Seeks and enumerates the terms of one field, loading postings metadata on demand.
 class TermsEnum {
   friend class DocsEnum;
@@ -1049,13 +1051,12 @@ protected:
 
 private:
   // The scan loop steps repeatedly on rejection.
-  LUXIR_INLINE bool nextTermInScan() {
+  LUXIR_INLINE bool nextTermInScan(auto&& loadBlock) {
     if (ordInBlock == maxOrdInBlock) [[unlikely]] {
       if (termBlockIndex + 1 >= numTermBlocks) {
         return false;
       }
-      termBlockIndex++;
-      readTermBlock();
+      loadBlock(termBlockIndex + 1);
       return true;
     }
 
@@ -1063,10 +1064,59 @@ private:
     return true;
   }
 
+  LUXIR_INLINE bool nextTermInScan() {
+    return nextTermInScan([this](int32_t block) { termBlockIndex = block; readTermBlock(); });
+  }
 
 public:
   /// Advances to the next term, or returns false and leaves the ordinal alone.
   bool nextTerm() { return nextTermInScan(); }
+  // Each cursor owns the current windows and advises the next before crossing into it.
+  class Scan {
+    friend class TermsEnum;
+    struct Window {
+      ReadPart part;
+      uint64_t size;
+      uint64_t start = 0;
+      uint64_t advised = 0; // End of the latest advisory extent.
+      ReadView view = {};
+      std::optional<OperationReadScope> owner; // Protects a cached view until the next pin.
+
+      explicit Window(ReadPart part) : part(part), size(part.whole().extent().length()) {}
+      void reset();
+      void pin(uint64_t offset, uint64_t count);
+      bool covers(uint64_t offset, uint64_t count) const;
+      void advise(ReadRound& round, uint64_t offset, uint64_t count);
+    };
+    Window offsets;
+    Window blocks;
+    uint64_t width; // Zero keeps just one block pinned.
+    bool direct;
+    int32_t pastBlock = 0; // First block outside the current body window.
+
+    uint64_t offsetWidth() const;
+    void load(TermsEnum& terms, int32_t ordinal);
+    BlockExtent refill(TermsEnum& terms, int32_t ordinal, uint64_t offset, uint64_t count);
+    void adviseNext(const TermsEnum& terms);
+  public:
+    Scan(const TermsEnum& terms, uint64_t blockWindow);
+    void adviseFirst(ReadRound& round);
+  };
+
+  LUXIR_INLINE bool nextTerm(Scan& scan) {
+    return nextTermInScan([&](int32_t ordinal) { scan.load(*this, ordinal); });
+  }
+
+  template<class F>
+  void forEachDocFreq(Scan& scan, F&& callback) {
+    for (int32_t block = 0; block < numTermBlocks; ++block) {
+      scan.load(*this, block);
+      decodeStats();
+      for (int32_t i = 0; i <= maxOrdInBlock; ++i) {
+        callback(startingOrd + i, (int32_t)docFreqs[(size_t)i]);
+      }
+    }
+  }
 
 protected:
   // reads the next term in the block with no checking if one runs off the end of the block.
