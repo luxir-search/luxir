@@ -63,6 +63,7 @@ public:
   // A publisher opens the reader of a new snapshot only when a search ran
   // this recently; otherwise the first search after it reopens. Tests lower it.
   uint64_t idleAfterUs = 60'000'000;
+  std::string logName = "-";  // the collection's label in log lines
   std::shared_ptr<FilterCache> filterCache;
   alignas(64) std::atomic<std::shared_ptr<IndexReader>> indexReader;
 private:
