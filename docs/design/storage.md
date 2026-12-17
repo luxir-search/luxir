@@ -1,8 +1,12 @@
 # Storage and Object Stores
 
-Status: design direction. Steps 1 and 2 below are built; steps 3 and 4 are
-not. This page records the plan and the contract that work on either step has
-to keep, so that contributions can be checked against it.
+Status: steps 1 and 2 below are built. Steps 3 and 4 work and are
+experimental: a writer copies its commits to a bucket, and read-only nodes
+serve from it through a cache ([operations
+guide](../guide/operations.md#bucket-sync-experimental)). Followers do not
+replicate from a bucket yet, and a writer needs all of its files locally. This
+page records the plan and the contract that further work has to keep, so that
+contributions can be checked against it.
 
 ## Roadmap
 
@@ -23,24 +27,47 @@ steps use the publication contract below.
 
 Steps 3 and 4 share one layout in the store:
 
-- Files are immutable and named by file name plus content digest (xxh3).
-  A file that exists in the store never changes.
-- Commit manifests are immutable objects.
-- Each collection has one HEAD that names its current manifest. HEAD is the
-  only object that is ever overwritten. Updates are conditional writes that
-  carry the writer's epoch, so a stale writer cannot publish over a newer one.
+- The store has the layout of a data directory: `t/<tenant>/CATALOG`, and
+  `t/<tenant>/i/<incarnation>/` with the files of one collection.
+- Data files and commit manifests are immutable and keep the names they have on
+  the writer's disk. An incarnation never uses a name for two contents, and an
+  upload only creates: it never replaces an object.
+- Two control objects are overwritten, always by a conditional write against
+  the version last read. `STATE` names the current manifest of an incarnation
+  and carries a revision. `CATALOG` maps collection names to incarnations.
 
 Writes stay local. The writer indexes, flushes, merges and commits to its
-local storage as it does today. A syncer per collection publishes finished
-snapshots in order: the files the store does not have yet, then the
-manifest, then a conditional update of HEAD. While a snapshot is being
-published it is pinned, the same way a follower's fetch pins it. If the
-syncer falls behind, it finishes the snapshot it is on and then moves to the
-newest one, so snapshots that were superseded in between are never uploaded.
+local storage as it does without a bucket. A background syncer publishes
+finished snapshots in order: the files the store does not have yet, then the
+manifest, then `STATE`. While a snapshot is being published it is pinned, the
+same way a follower's fetch pins it. If the syncer falls behind, it finishes
+the snapshot it is on and then moves to the newest one, so snapshots that were
+superseded in between are never uploaded. A new collection appears in the
+bucket's `CATALOG` once its first snapshot is there, so a name never leads to
+missing files. A rename or swap is one `CATALOG` write.
+
+One writer owns a prefix. It claims the `CATALOG` at startup, and each control
+write is recorded on local disk before it is sent. When a reply is lost, the
+writer reads the object back: it finds its own write, or it repeats it against
+the same version. If it finds another writer's, it stops syncing and keeps
+serving and accepting local writes.
 
 Remote durability is reported separately from local visibility. Flushes and
-commits do not wait for the store. A commit request can ask to wait until
-HEAD covers it.
+commits do not wait for the store. A commit request can ask to wait until the
+bucket serves it. That is answered only after a check, later than the publication
+of the commit, that this writer still owns the names.
+
+### Deleting from the bucket
+
+The syncer deletes objects that no commit uses, and the trees of collections
+that are gone. An object is a candidate if it is in the listing, but not in the
+confirmed commit, the newest local one or the writer's own directory. Before
+anything is deleted the writer rewrites the control object that covers the
+candidates, `STATE` for files and `CATALOG` for trees. The rewrite fails if
+another writer took over, and it makes every older conditional write fail, also
+one from a restored copy of this writer. Deletion starts a retention window
+later, which gives readers time to leave the old commit. Nothing about this is
+stored: after a restart, the next listing finds the same objects.
 
 ## Catalog ownership
 
@@ -298,13 +325,11 @@ end offset when frequencies are indexed. The dictionary stores the total
 group-frontier byte count for ranged reads of the group metadata. DOCS fields
 have implicit frequency 1 and no impact data.
 
-The first step-4 work is a prototype of range reads against MinIO or S3. It
-should show that eviction stays bounded with more data than the cache holds
-and that fetch failures propagate correctly. Its measurements set chunk
-sizes, prefetching and cache policy. They should count both the requests a
-query makes and the rounds of requests it waits on in sequence, since each
-read today depends on the one before it: the catalog, the term index, term
-blocks, then postings.
+Over an object store the rounds of requests that a query waits on in sequence
+decide its latency, so work on reads counts both requests and rounds. Each read
+depends on the one before it: the catalog, the term index, term blocks, then
+postings. What grows with the index and not with the query, such as a whole term
+index or norms column, decides the cost of a single query on a large index.
 
 Merging requests reduces their number but not the rounds, so the index
 format can change too. A later layout could let a reader know, from
@@ -499,8 +524,8 @@ prune.
 
 ## Open questions
 
-- Range-read chunk sizes, cache policy and writer layout, after the step-4
-  prototype.
+- Cache policy, and a layout that keeps a single cold query on a very large
+  index from reading whole term indexes and columns.
 - One very large collection over a long time span, as an alternative to
   rolling over to new collections. This needs cheap retention (deleting
   whole segments when a time predicate covers all of their documents, which
@@ -511,11 +536,10 @@ prune.
 - Shards within a collection. Today a collection is stored as one shard
   holding one index, and the shard level is a placeholder that appears in the
   stats and cache-control APIs. Splitting a collection into several shards
-  would need an atomic commit across them, a HEAD, syncer and lease per
+  would need an atomic commit across them, a STATE, syncer and lease per
   shard, routing of updates by id, and per-shard scoring statistics. The
   alternative is several collections behind one name: writes routed by a key
   such as time, searches over the group as above, retention by dropping a
   member, and later placement of members on different nodes.
   It may be better to just drop the shard concept...
-- The S3 client: an SDK, or a small client on the existing HTTP stack.
 - Whether RAM-backed writers wait for remote durability by default.
