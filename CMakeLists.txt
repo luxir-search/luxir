@@ -411,13 +411,6 @@ add_library(fastpfor STATIC
   deps/FastPFOR/src/streamvbyte.c)
 target_include_directories(fastpfor PUBLIC deps/FastPFOR/headers)
 
-#Print out all env vars... useful while build system is in development
-get_cmake_property(_variableNames VARIABLES)
-list (SORT _variableNames)
-foreach (_variableName ${_variableNames})
-    message(STATUS "${_variableName}=${${_variableName}}")
-endforeach()
-
 # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-omit-frame-pointer")   #for profiling release
 # sanitizer settings.. can leave this first one on while developing for linux
 #set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++2b -g -O1 -fno-omit-frame-pointer -fsanitize=address")
