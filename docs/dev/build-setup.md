@@ -217,14 +217,16 @@ Shared state lives outside the checkout, so a new worktree reuses it:
   `deps/make_deps.sh` run, so a branch that changes dependencies affects every
   native worktree once it is installed.
 - ccache uses its normal cache directory. Objects are shared between worktrees
-  at different paths only when every checkout involved, including the main one,
-  is configured with `-DLUXIR_CCACHE_RELATIVE_PATHS=ON`. That sets
+  at different paths because `LUXIR_CCACHE_RELATIVE_PATHS` is on by default
+  (every checkout involved, including the main one, needs it). It sets
   `CCACHE_BASEDIR` to the checkout and maps the checkout to `.` in debug
   information, with two costs: compiler diagnostics and `__FILE__` name sources
   relative to the build directory (`../../src/...`), and debuggers resolve
   sources from the checkout root, so start GDB there or add it with
-  `directory`. Size the cache for several builds (one debug build is over
-  4 GB of objects), e.g. `ccache -M 20G`.
+  `directory`. Configure with `-DLUXIR_CCACHE_RELATIVE_PATHS=OFF` for absolute
+  paths in a checkout that never shares. Size the cache for several builds,
+  e.g. `ccache -M 40G`: a cache that is too small evicts objects before
+  another worktree can reuse them.
 - `LUXIR_CACHE_DIR` (default `~/.cache/luxir`, or `$XDG_CACHE_HOME/luxir`) holds
   the build slots, the [ARM64](arm64-build.md) toolchain, vcpkg checkout,
   downloads, and binary packages, and the development container's ccache.
@@ -233,7 +235,7 @@ Shared state lives outside the checkout, so a new worktree reuses it:
   corrupt it.
 
 Build directories and per-build installs (such as `build/arm64-deps`) stay in
-each worktree. With `-DLUXIR_CCACHE_RELATIVE_PATHS=ON` they must physically be
+each worktree. With `LUXIR_CCACHE_RELATIVE_PATHS` on they must physically be
 there: ccache rewrites paths relative to the real working directory, so a build
 directory outside the worktree (through `-B` or a `build/` symlink) puts the
 worktree's name in every hashed path and never hits another worktree's objects.

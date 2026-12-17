@@ -241,10 +241,11 @@ endif()
 # build directory as configured (Ninja runs every compile there, and ccache ignores a PWD
 # naming another directory), so the prefix map still applies to a checkout reached through
 # a symlink. Relative paths only match between checkouts when the build directory is
-# physically inside its checkout. It is off by default because compiler diagnostics and
-# __FILE__ then name sources relative to the build directory, and debuggers resolve
-# sources from the checkout root.
-option(LUXIR_CCACHE_RELATIVE_PATHS "Use checkout-relative paths so ccache shares objects across checkouts" OFF)
+# physically inside its checkout. It is on by default because worktrees (one per agent
+# or task) otherwise each recompile the whole tree. The costs: compiler diagnostics and
+# __FILE__ name sources relative to the build directory, and debuggers resolve sources
+# from the checkout root.
+option(LUXIR_CCACHE_RELATIVE_PATHS "Use checkout-relative paths so ccache shares objects across checkouts" ON)
 find_program(CCACHE_PROGRAM ccache)
 if(CCACHE_PROGRAM)
   list(APPEND _luxir_compile_launcher "${CMAKE_SOURCE_DIR}/tools/ccache-launch" CCACHE_SLOPPINESS=pch_defines,time_macros)
