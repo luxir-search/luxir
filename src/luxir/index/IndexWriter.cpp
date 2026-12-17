@@ -527,6 +527,7 @@ void IndexWriter::fail(std::string reason) {
 }
 
 void IndexWriter::close() {
+  Signal::emit("writerClosing", this);
   // No delete-pass retry fires once this returns; detach waits out a running one.
   DeadlineScheduler::global().detach(deletePassRetrySlot);
   DeadlineScheduler::global().detach(sortPassSlot);

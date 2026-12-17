@@ -211,7 +211,14 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
   LOG_INFO("storage: {}", factory->describe());
 }
 
-Collections::~Collections() { stopRefresh(); }
+Collections::~Collections() {
+  stopRefresh();
+  // Publication callbacks hold a collection briefly. Drain the writers while the
+  // map still owns them, so that no writer task drops the last reference.
+  for (const auto& entry : entries()) {
+    if (auto shard = entry.collection->getShard(); shard && shard->iw) shard->iw->close();
+  }
+}
 
 std::future<void> Collections::refreshSharedStorage(ControlExecutor& control, bool startup) {
   auto task = std::packaged_task<void()>([this, startup] { refreshShared(startup); });

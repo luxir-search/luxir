@@ -2006,6 +2006,31 @@ TEST(BucketSyncerRecovery, NodeShutdownDrainsCurrentWriterCommit) {
   EXPECT_TRUE(lifetime.expired());
 }
 
+// The publishing task must never hold the last reference: closing the writer from it waits for itself.
+TEST(BucketSyncerRecovery, NodeShutdownClosesTheWriterBeforeDroppingIt) {
+  Temp dir;
+  auto writer = std::make_unique<LuxirNode>(writerConfig(dir.path, "", false), Mode::PULL, LuxirNode::Clock::now,
+                                            std::make_shared<RamObjectStore>()->client());
+  ASSERT_TRUE(add(*writer, "initial"));
+  std::atomic<bool> publishing = false, closing = false, waited = false;
+  std::atomic<int> refreshes = 0;
+  Signal::listen("writerClosing", [&](void*, void*, void*) -> void* { closing = true; return nullptr; });
+  Signal::listen("publicationRefresh", [&](void*, void*, void*) -> void* {
+    if (refreshes++ != 1) return nullptr; // The commit waits refresh first. Shutdown takes their lock.
+    publishing = true;
+    waited = poll([&] { return closing.load(); });
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("publicationRefresh");
+    Signal::unlisten("writerClosing");
+  });
+  writer->getCollection("main")->getShard()->getIndexWriter()->commit([] {}, UpdateMessage::COMMIT);
+  ASSERT_TRUE(poll([&] { return publishing.load(); }));
+  writer.reset();
+  EXPECT_TRUE(waited);
+}
+
 #if defined(__linux__)
 TEST(BucketSyncCrashWorker, RunToCheckpoint) {
   auto hook = env("LUXIR_BUCKET_CRASH_HOOK");
