@@ -90,6 +90,23 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-pipe)
 endif()
 
+# Debug info for tests and generated code. Test TUs instantiate the engine's
+# templates, and with full -g their debug info was over 90% of a 3.2 GB
+# luxir_test that every link rewrote: a debug build held 8.6 GB of objects and
+# linking luxir_test took 15.8 GB of memory. Line tables (-g1) cut the objects
+# to 3.4 GB and the link to 9 GB, trim a test TU's peak memory by a fifth, and
+# keep functions, inlined frames, and source lines, which backtraces and
+# breakpoints need. Turn this on to inspect a test's local variables in a debugger. Engine
+# code (luxir_lib) keeps the preset's level.
+option(LUXIR_FULL_TEST_DEBUG_INFO "Give tests and generated proto code the build type's full debug info" OFF)
+function(luxir_line_tables_only target)
+  if(NOT LUXIR_FULL_TEST_DEBUG_INFO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # A later -g level wins. Only configurations that carry debug info get it.
+    target_compile_options(${target} PRIVATE
+      "$<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:-g1>")
+  endif()
+endfunction()
+
 # A program the build itself runs (code generator, dependency check) must run
 # on the build machine, which need not support a named LUXIR_CPU_TARGET tier:
 # an x86-64-v4 build on a CPU without AVX-512 would otherwise die generating
