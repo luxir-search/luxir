@@ -66,6 +66,14 @@ public:
   // Names the query in limit errors, e.g. "prefix query 'ab' on field 'f'".
   virtual std::string describe() const = 0;
 
+  // True when the filtered enum scans the dictionary rather than seeking
+  // terms the request names. A staged dictionary is then declared and held
+  // whole in every segment before the per-segment scans start.
+  virtual bool scansDictionary() const { return false; }
+
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
+
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
 
@@ -278,6 +286,7 @@ public:
             ? budget.maxExpansions() : std::numeric_limits<int32_t>::max()) {
       traits |= IS_CONSTANT_SCORING;  // every match scores the same
       cachedFieldInfo = context.getCachedFieldInfo(query.getField());
+      if (cachedFieldInfo != nullptr && query.scansDictionary()) context.bindDictionaries(*cachedFieldInfo);
       // A disjoint count can supply completeness separately from bounded
       // first-K ranking, including when whole-membership caching is bypassed.
       if (needsScores() && !allowsPruning() && cachedFieldInfo != nullptr) {
@@ -353,7 +362,7 @@ public:
         FilteredTermsEnum& fenum, size_t limit, std::pmr::vector<TopTerm>& heap) {
       size_t ord = 0;
       while (fenum.next()) {
-        TopTerm candidate{fenum.terms().postingsState(), ord++};
+        TopTerm candidate{fenum.terms().docsState(), ord++};
         if (heap.size() < limit) {
           if (heap.size() == heap.capacity()) {
             heap.reserve(std::min(limit, std::max((size_t) 1, heap.capacity() * 2)));
@@ -439,7 +448,7 @@ public:
               return true;
             }
             if (!fenum->next()) return false;
-            out = fenum->terms().postingsState();
+            out = fenum->terms().docsState();
             return true;
           };
           TermsEnum::PostingsState state;

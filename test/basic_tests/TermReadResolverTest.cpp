@@ -2256,6 +2256,56 @@ TEST_P(TermReadResolverTest, TwoChunksAdmitTenDictionariesWithoutRepeatedFetches
   }
 }
 
+// Under a pin limit a scanned dictionary fetched beside an exact term's
+// routing waits for the term's blocks, and is then held as a dictionary.
+TEST_P(TermReadResolverTest, BoundedWaveDefersADeclaredDictionary) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  Corpus corpus(2);
+  auto counts = counters();
+  auto sources = std::make_shared<TrackedSources>(corpus.ram);
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  counts->discardUnpinned();
+  LuxirNode node;
+  auto req = localReq(node.getSearchEngine());
+  req->setReadPinLimit(256 * CHUNK);
+  auto scope = req->makeReadScope();
+  ReadFrameBinding binding(ReadFrame::independent(&scope));
+  // Whole dictionary blocks asked per sealed wave.
+  std::vector<size_t> asked;
+  auto observe = [&](const Event& event) {
+    if (event.phase != Event::Phase::SEALED) return;
+    asked.push_back(std::ranges::count_if(event.frontier, [](const auto& entry) {
+      return entry.range.kind() == PartKind::TERM_BLOCKS && !entry.transient;
+    }));
+  };
+  TermReadResolver::Observer observer(observe);
+  auto* old = TermReadResolver::setObserverForTests(&observer);
+  auto restore = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
+  MemPool pool;
+  TermFactsCache cache(pool, reader);
+  auto& term = cache.declareTerm("large_w", corpus.large[80].name, TERM_STATS);
+  auto& field = cache.declareField("small_w", TERM_DICTIONARY);
+  TermFactsCache* caches[] = {&cache};
+  TermReadResolver::resolveDeclared(scope, caches);
+  EXPECT_EQ(64 * 2, term.termStats.docFreq);
+  // Fetched beside the routing data, then asked again behind the term's blocks.
+  ASSERT_GE(asked.size(), 2u);
+  EXPECT_EQ(2u, asked[0]);
+  EXPECT_EQ(2u, asked[1]);
+  EXPECT_TRUE(field.cold->requestedReady);
+  EXPECT_TRUE(field.cold->normsReady.empty());
+  ASSERT_EQ(2u, field.cold->dictionaryReady.size());
+  for (auto ready : field.cold->dictionaryReady) EXPECT_EQ(7, ready);
+  EXPECT_GT(counts->discardUnpinned(), 0u);
+  for (auto& segment : reader.segments()) {
+    auto& postings = segment.postingsReader();
+    auto* record = postings.fieldInfo("small_w");
+    auto blocks = postings.core().part(record->terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS).whole();
+    EXPECT_TRUE(scope.tryPin(blocks));
+  }
+}
+
 TEST_P(TermReadResolverTest, InterruptedDictionaryWaveReleasesUnpublishedPins) {
   SKIP_UNLESS_4K_CACHE_CHUNKS();
   for (bool retry : {false, true}) {

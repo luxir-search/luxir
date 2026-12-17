@@ -200,6 +200,8 @@ public:
                               float multiplier = 1.0f) override;
 
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
 };
 
 } // namespace luxir
