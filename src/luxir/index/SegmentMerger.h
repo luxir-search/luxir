@@ -35,6 +35,7 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/geo.h"
 #include "luxir/util/heap.h"
 #include "luxir/store/ScratchBytes.h"
@@ -934,7 +935,7 @@ private:
         // mixed sources would lose the values of the column-only ones.
         if (FieldType::storage(field.record->type) == FieldType::Storage::TERMS
             && !field.record->bytesColumn() != !batch.fields.front().record->bytesColumn()) {
-          throw std::runtime_error(std::format(
+          throw ApiError(ErrorKind::FAILED_PRECONDITION, "mixed_string_storage", std::format(
               "Cannot merge segments that index the string field '{}' with segments that hold it column-only", batch.name));
         }
       }
