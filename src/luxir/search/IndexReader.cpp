@@ -855,6 +855,12 @@ const IndexReader::FieldNameEntry* IndexReader::FieldCache::insert(std::unique_p
   return kept;
 }
 
+Bm25Params IndexReader::bm25(std::string_view name) const {
+  if (!snapshot->schema) return {};
+  auto* type = snapshot->schema->getFieldTypePtr(name);
+  return type ? type->bm25 : Bm25Params{};
+}
+
 IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
   size_t hash = PackedTermHash{}(name);
   const FieldNameEntry* entry = space->fields->find(name, hash);
