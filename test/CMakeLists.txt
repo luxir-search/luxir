@@ -62,12 +62,23 @@ if(NOT APPLE)
   endif()
 endif()
 
-# gtest/benchmark are the dominant parse cost across the ~40 test TUs; add them
-# to the shared heavy-header set (LUXIR_PCH_COMMON comes from the root CMake).
+# gtest/benchmark and the shared test helpers join the heavy-header set
+# (LUXIR_PCH_COMMON comes from the root CMake). The helpers pull in most of the
+# engine's headers, which were nearly all of a test TU's compile: about 190 of
+# the ~290 test TUs include them, and an engine header edit rebuilds those
+# anyway; the other test TUs now rebuild with them. Precompiling them cut a
+# test-only rebuild from 3,900 to 2,800 CPU seconds and halved the compile of
+# a typical test file. A helper header in the PCH must include what it uses.
+# Name the helpers through the include path: an absolute path would put the
+# checkout's location in the PCH and stop worktrees sharing ccache objects.
 target_precompile_headers(luxir_test PRIVATE
   ${LUXIR_PCH_COMMON}
   <gtest/gtest.h>
   <benchmark/benchmark.h>
+  <test/LuxirTest.h>
+  <test/TestUtils.h>
+  <test/LocalReq.h>
+  <test/CollectionHelper.h>
 )
 
 # Isolate allocation failure injection from the main tests and benchmarks. GNU
