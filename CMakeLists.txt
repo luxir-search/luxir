@@ -181,8 +181,8 @@ option(LUXIR_PROBE_WRAPPER_TRIMS
 # ---- Build parallelism: compile limit sized from this machine ----
 # hpp-proto template instantiation makes each heavy TU expensive to compile, so the build
 # tool's default -j (logical cores) can exhaust memory. tools/build-jobs sizes the limit
-# from physical cores and memory (cgroup limits included): at most one compile per core,
-# never above 16 (hyperthreads add little compile throughput). Measured peak RSS of the
+# from physical cores and memory (cgroup limits included): at most one compile per physical
+# core (hyperthreads add little compile throughput). Measured peak RSS of the
 # heaviest single compile: 2.7G at -O0, 3.1G at -Og, 3.9G at -Og with ASan. Links need no
 # limit: mold links luxir_test in under 2s with about 1.4G of anonymous memory. Override
 # with -DLUXIR_COMPILE_JOBS=N. It is a cap, not a forced -j: a smaller -j still wins.
@@ -198,9 +198,6 @@ if(NOT DEFINED LUXIR_COMPILE_JOBS)
   if(NOT _luxir_jobs_result EQUAL 0 OR NOT LUXIR_COMPILE_JOBS MATCHES "^[0-9]+$")
     message(WARNING "tools/build-jobs failed; assuming 4 compile jobs")
     set(LUXIR_COMPILE_JOBS 4)
-  endif()
-  if(LUXIR_COMPILE_JOBS GREATER 16)
-    set(LUXIR_COMPILE_JOBS 16)
   endif()
 endif()
 message(STATUS "Luxir compile-job cap: ${LUXIR_COMPILE_JOBS}")

@@ -197,8 +197,8 @@ with those dependencies first, then adding the preset back.
 
 Configure sizes `LUXIR_COMPILE_JOBS` from the machine with `tools/build-jobs`,
 which counts physical cores and memory, honoring cgroup CPU and memory limits:
-one compile per physical core, at most 16, and at most one per 3 GB of memory
-(4 GB with ASan).
+at most one compile per physical core and at most one per 3 GB of memory (4 GB
+with ASan).
 
 The limit is a Ninja pool, so a plain `cmake --build` needs no `-j`. Compiles
 also take one of that many machine-wide slots (lock files under
