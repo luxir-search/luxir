@@ -77,12 +77,22 @@ inline Error arenaError(std::pmr::memory_resource& mr, const ErrorInfo& info) {
   e.kind = (Error::Kind)info.kind;
   e.code = arenaStr(mr, info.code);
   e.message = arenaStr(mr, info.message);
+  if (!info.fields.empty()) {
+    using Pair = std::pair<std::string_view, std::string_view>;
+    Pair* fields = (Pair*)mr.allocate(sizeof(Pair) * info.fields.size(), alignof(Pair));
+    for (size_t i = 0; i < info.fields.size(); i++) {
+      fields[i] = {arenaStr(mr, info.fields[i].first), arenaStr(mr, info.fields[i].second)};
+    }
+    e.fields = map_view<std::string_view, std::string_view>(std::span<const Pair>(fields, info.fields.size()));
+  }
   return e;
 }
 
 // Read a wire Error back into an owning ErrorInfo.
 inline ErrorInfo errorInfo(const Error& e) {
-  return {(ErrorKind)e.kind, std::string(e.code), std::string(e.message)};
+  ErrorInfo info{(ErrorKind)e.kind, std::string(e.code), std::string(e.message)};
+  for (const auto& [name, value] : e.fields) info.fields.emplace_back(name, value);
+  return info;
 }
 
 // --- indirect_view<T> map: map_view<string_view, indirect_view<T>> ---
