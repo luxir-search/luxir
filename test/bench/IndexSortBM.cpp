@@ -136,7 +136,7 @@ BuildCost build(CollectionHelper& helper, Corpus corpus, bool sorted, int64_t nD
   for (int64_t i = 0; i < nDocs; i++) {
     batch.push_back(makeDoc(corpus, i, slots[(size_t)i], rng));
     if ((int64_t)batch.size() == BATCH_DOCS || i + 1 == nDocs) {
-      if (!helper.indexAll(batch, UpdateMessage::COMMIT, false).success) throw std::runtime_error("indexing failed");
+      if (!helper.indexAll(batch, UpdateMessage::COMMIT).success) throw std::runtime_error("indexing failed");
       batch.clear();
     }
   }
@@ -286,7 +286,7 @@ void BM_IndexSortMergeSorted(benchmark::State& state, MergeShape shape, int64_t 
         if (shape == MergeShape::STRING)
           batch.back().push_back({"group_s", std::format("tenant-{:08}", i / (SOURCES * 8))});
       }
-      if (!helper.indexAll(batch, UpdateMessage::COMMIT, false).success) state.SkipWithError("indexing failed");
+      if (!helper.indexAll(batch, UpdateMessage::COMMIT).success) state.SkipWithError("indexing failed");
     }
     auto writer = helper.getIndexWriter();
     writer->testDrain();

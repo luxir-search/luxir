@@ -77,7 +77,6 @@ enum class Codec : uint8_t { NONE = 0, ZSTD = 1, LZ4 = 2 };
 inline constexpr uint8_t kFlagMinifiedJson = 1;  // body is raw JSON, whitespace outside strings dropped
 inline constexpr uint8_t kFlagProtoMap = 2;      // body is a serialized luxir.Map
 inline constexpr uint8_t kFlagTombstone = 4;     // id only, no body
-inline constexpr uint8_t kFlagAllowDups = 8;     // indexed with allow_dups: scan never deduplicates
 inline constexpr uint8_t kFlagMissing = 16;      // placeholder: this doc was indexed without a source
 inline constexpr uint8_t kFlagFiltered = 32;     // includes/excludes narrowed the body: not the whole document
 inline constexpr uint8_t kFlagMapped = 64;       // a field_map renamed keys at ingest: the body's keys are not field names

@@ -304,7 +304,7 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
       before[name] = index.counters.fileStats(name);
       versions[name] = seg.segmentCore().versionRunsPart();
     }
-    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT).success);
     EXPECT_EQ(2 * count + 1, index.writer->snapshots.readers.getReader()->liveDocs());
     for (const auto& seg : reader->segments()) {
       const auto* field = seg.postingsReader().fieldInfo("id");
@@ -335,7 +335,7 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
     }
     updates.clear();
     for (int i = 0; i < targets; ++i) updates.push_back(flatdoc("id", std::to_string(i) + "z"));
-    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT).success);
     for (const auto& [name, was] : before) EXPECT_EQ(was.parts, index.counters.fileStats(name).parts);
     EXPECT_EQ(2 * count + 1, index.writer->snapshots.readers.getReader()->liveDocs());
   }
@@ -385,27 +385,6 @@ TEST_F(StorageExampleTest, idLookupPrefetchFailedBatchRetriesOnUse) {
     for (const auto& [name, was] : before) EXPECT_GT(index.counters.fileStats(name).checks, was.checks);
     EXPECT_EQ((std::vector<std::string>{"0z", "1z"}), allIds(index.h));
   }
-}
-
-TEST_F(StorageExampleTest, idLookupPrefetchMergedDuplicatePostings) {
-  DeleteCostIndex index;
-  ASSERT_TRUE(index.h.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(index.h.indexAll({flatdoc("id", "dup"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
-  index.writer->mergeSegments();
-  auto reader = index.writer->snapshots.readers.getReader();
-  ASSERT_EQ(1u, reader->segments().size());
-  const auto& seg = reader->segments().front();
-  auto docs = seg.postingsReader().fieldInfo("id")->terms()->runs.front().docs;
-  ASSERT_TRUE(docs);
-  auto name = Postings::getIndexFileName(seg.segmentCore().segmentName(), docs.location.filenum());
-  auto before = index.counters.fileStats(name);
-  auto range = std::pair(docs.location.offset(), docs.bytes);
-  ASSERT_FALSE(before.parts.contains(range));
-  ASSERT_TRUE(index.h.index(flatdoc("id", "dup"), UpdateMessage::COMMIT, true).success);
-  auto after = index.counters.fileStats(name);
-  EXPECT_TRUE(after.parts.contains(range));
-  EXPECT_FALSE(after.metadataParts.contains(range));
-  EXPECT_EQ((std::vector<std::string>{"dup", "keep"}), allIds(index.h));
 }
 
 TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {

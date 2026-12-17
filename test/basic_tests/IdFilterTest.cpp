@@ -218,7 +218,7 @@ TEST_P(IdFilterKindTest, deletesLookUpOnlyCandidateSegments) {
 
   // An update by id is a delete of the earlier document.
   lookups = 0;
-  ASSERT_TRUE(helper.index(flatdoc("id", "id00006"), UpdateMessage::COMMIT, true).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "id00006"), UpdateMessage::COMMIT).success);
   EXPECT_EQ(800 - 10, iw->snapshots.readers.getReader()->liveDocs());
   EXPECT_GE(lookups.load(), 1);
   EXPECT_LE(lookups.load(), 3);

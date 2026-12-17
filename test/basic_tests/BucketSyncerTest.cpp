@@ -167,7 +167,7 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   EXPECT_EQ(searchRows(writer), searchRows(reader));
   ASSERT_EQ(1u, searchRows(reader).size());
   ASSERT_TRUE(add(writer, "two"));
-  ASSERT_TRUE(CollectionHelper(writer).indexAll({}, UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(CollectionHelper(writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
   ASSERT_TRUE(inSync(writer)) << writer.getBucketSyncer()->status().error;
   reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
   EXPECT_EQ(searchRows(writer), searchRows(reader));

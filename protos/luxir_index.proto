@@ -28,6 +28,9 @@ message IndexInfo {
   // SegmentInfo.overlays.
   repeated AuxIndexInfo aux_indexes = 16;
 
+  // Generated-id clock high-water mark (milliseconds since 2026-01-01): a
+  // reopened writer never generates an id timestamp below it.
+  uint64 id_clock_ms = 19;
   // Allocation high-water mark for source file names ("v<seq>.<epoch>"), including files
   // that are no longer referenced. Durable only at commit: the writer epoch in
   // the name keeps a sequence number reused after a crash from naming the same file.

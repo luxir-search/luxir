@@ -80,6 +80,8 @@ public:
   IndexSortPtr indexSort;
   // Introduction generations for declared concrete and template representations.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
+  // SchemaDef.id_mode: what a document without an id does.
+  api::SchemaDef::IdMode idMode = api::SchemaDef::IdMode::ALLOW_MISSING;
   // The authored merge_policy selection. Null selects the default policy.
   // The writer builds its policy from this spec.
   std::shared_ptr<const MergePolicySpec> mergePolicy;

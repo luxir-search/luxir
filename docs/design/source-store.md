@@ -120,7 +120,7 @@ kinds; a reader skips block kinds it does not know. The parser refuses a block
 whose claimed record count its payload cannot hold before allocating for it.
 
 Record flags: minified JSON body, serialized `luxir.Map` body (gRPC and any
-transport that kept no bytes), tombstone, `allow_dups`, "missing" (a
+transport that kept no bytes), tombstone, "missing" (a
 placeholder for a doc indexed without a source, which keeps ordinal == doc ID),
 "filtered" (includes/excludes narrowed the body, so it is not the whole
 document and a rebuild from it would be narrower than the original), and
@@ -189,9 +189,9 @@ value. `_search?format=docs&source=true` with either field spelling emits one
 stored body per hit and fails if any hit has no readable source. Bodies that
 NDJSON ingest would treat as a control are emitted in an inline `_update_`
 document list, using the ingest classifier. Export preserves the returned
-bodies, including multiple hits with the same ID. Replay depends on the
-destination schema, ingest options, and which paths were captured. Re-ingest
-may coalesce rows with the same ID, including with `allow_dups: true`.
+bodies. Replay depends on the destination schema, ingest options, and which
+paths were captured. The body of a document with a generated ID (`id_mode`
+`generate`) is as submitted and has no `id`, so replaying it assigns a new ID.
 
 A fetch does not read a source file whole: a merged segment references up to
 `max_files + 1` files, so a few hits on remote or cached storage could
