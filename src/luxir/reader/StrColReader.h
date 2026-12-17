@@ -61,10 +61,8 @@ public:
     strings = bytes->storedStrings(values);
     dictionary = bytes->dictionary();
     if (bytes->ords) {
-      auto metadata = OrdColumnFormat::metadataBytes((uint64_t)values);
-      assert(bytes->ords.bytes >= metadata);
-      auto payload = bytes->ords.subSlice(0, bytes->ords.bytes - metadata);
-      ordMeta = reader.core().slice(bytes->ords.subSlice(payload.bytes, metadata), PartKind::COLUMN_INDEX).data();
+      auto payload = bytes->ordValues(values);
+      ordMeta = reader.core().slice(field_parts::ordBlockMetadata(*bytes, values), PartKind::COLUMN_INDEX).data();
       if (input) {
         // The descriptors follow the payload in the same file, so packed
         // reads of the last block may run into them, on a managed pin too.

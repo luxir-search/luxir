@@ -27,7 +27,8 @@ protected:
       SplitMix64 rng(seg);
       for (int i = 0; i < 1024; ++i) {
         auto text = std::format("alpha beta gamma t{:016x} t{:016x} t{:016x}", rng(), rng(), rng());
-        docs.push_back(flatdoc("id", std::format("{}-{}", seg, i), "body_w", text, "n_i", (int64_t)i));
+        docs.push_back(flatdoc("id", std::format("{}-{}", seg, i), "body_w", text, "n_i", (int64_t)i,
+                               "host_sc", std::format("host-{}", rng() % 50)));
       }
       ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
     }
@@ -79,6 +80,25 @@ TEST_F(ListPartsTest, listsPartsWithoutReadingStorage) {
   for (const auto& part : all) {
     EXPECT_GT(part.length, 0u) << part.file;
     EXPECT_NE(std::string::npos, part.file.find(".")) << part.file;
+  }
+}
+
+TEST_F(ListPartsTest, listsTheOrdinalsOfAStringDictionary) {
+  std::string_view fields[] = {"host_sc"};
+  auto metadata = cached->listParts();
+  auto parts = cached->listParts(fields);
+  auto count = [](const auto& parts, field_parts::Slice slice, PartKind kind) {
+    return std::ranges::count_if(parts, [&](const auto& part) {
+      return part.field == "host_sc" && part.kind == kind && part.offset == slice.location.offset() && part.length == slice.bytes;
+    });
+  };
+  for (auto& segment : cached->segments()) {
+    const auto& info = *segment.postingsReader().fieldInfo("host_sc");
+    ASSERT_TRUE(info.bytesColumn()->dictionary());
+    auto descriptors = info.ordBlockMetadata(segment.maxDoc());
+    EXPECT_GT(count(parts, info.bytesColumn()->ordValues(info.numValues), PartKind::COLUMN), 0);
+    EXPECT_GT(count(parts, descriptors, PartKind::COLUMN_INDEX), 0);
+    EXPECT_GT(count(metadata, descriptors, PartKind::COLUMN_INDEX), 0);
   }
 }
 

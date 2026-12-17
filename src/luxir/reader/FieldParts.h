@@ -152,10 +152,16 @@ struct BytesColumn {
   bool dictionary() const noexcept { return entries != 0; }
   // Number of byte strings in `values`.
   int64_t storedStrings(int64_t numValues) const noexcept { return entries ? (int64_t)entries : numValues; }
+  // The packed ordinals of a dictionary column, without their descriptors
+  // (ordBlockMetadata). Null for a single entry.
+  Slice ordValues(int64_t numValues) const;
   // Bytes of all values as a plain column holds them.
   uint64_t plainBytes() const noexcept { return entries ? valueBytes : values.bytes; }
   bool operator==(const BytesColumn&) const = default;
 };
+
+// Null for a plain column or a single dictionary entry.
+Slice ordBlockMetadata(const BytesColumn& column, int64_t numValues);
 
 // Fixed stride in bytes of the stored strings, or -1 for variable offsets or
 // an invalid fixed size.
