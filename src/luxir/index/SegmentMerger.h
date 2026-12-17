@@ -930,6 +930,13 @@ private:
       // Check before route selection, cost estimation, or dispatching field work.
       for (const auto& field : batch.fields) {
         requireCompatibleType(*batch.fields.front().record, *field.record);
+        // A merged string field keeps either its terms or its bytes column, so
+        // mixed sources would lose the values of the column-only ones.
+        if (FieldType::storage(field.record->type) == FieldType::Storage::TERMS
+            && !field.record->bytesColumn() != !batch.fields.front().record->bytesColumn()) {
+          throw std::runtime_error(std::format(
+              "Cannot merge segments that index the string field '{}' with segments that hold it column-only", batch.name));
+        }
       }
 
       // If merging would break any of the segment max constraints (i.e. number of unique terms in a field)

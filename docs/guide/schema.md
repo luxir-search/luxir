@@ -1445,6 +1445,11 @@ documents too. An in-place reindex can therefore need repeating until all
 segments have positions. With `stored_phrases: true` and stored source
 values, phrases keep matching throughout an upgrade or downgrade.
 
+A merge refuses to combine segments that index a `string` field with segments
+that hold it column-only (`index: "none"`), since it would lose the older
+values. The segments stay searchable and other merges proceed. Reindex the
+older documents after changing `index` on such a field.
+
 Schema edits are not checked for compatibility with existing data. To change
 a field's type or analysis, use a new field or variant label and reindex.
 Removing and reusing a name does not erase its old indexed values.

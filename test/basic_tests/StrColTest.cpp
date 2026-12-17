@@ -1537,6 +1537,32 @@ TEST_F(StrColTest, mergeFoldsSmallPlainInputsIntoADictionary) {
   EXPECT_EQ(vecs("gamma"), values["1"]);
 }
 
+TEST_F(StrColTest, mergeRefusesToMixIndexedAndColumnOnlySegments) {
+  for (bool indexedFirst : {false, true}) {
+    CollectionHelper helper;
+    helper.clear();
+    SchemaBuilder schema;
+    auto& field = schema.field("value");
+    field.type = api::FieldDef::FieldClass::STRING;
+    field.column = true;
+    for (bool indexed : {indexedFirst, !indexedFirst}) {
+      field.index = indexed ? api::FieldDef::IndexMode::MATCH : api::FieldDef::IndexMode::NONE;
+      schema.set(helper.collection());
+      // Only column-only segments have "a", which shifts the field's ordinal.
+      auto doc = indexed ? flatdoc("id", "indexed", "value", "y") : flatdoc("id", "plain", "a_i", 1, "value", "x");
+      ASSERT_TRUE(helper.index(doc, UpdateMessage::COMMIT).success);
+    }
+    ExpectLog quiet("Cannot merge segments that index the string field 'value'");
+    CollectionHelper::UpdateBuilder merge;
+    auto refused = helper.submit(merge.commit(true, 1));
+    EXPECT_FALSE(refused.success);
+    EXPECT_TRUE(refused.error_message.contains("'value'")) << refused.error_message;
+    auto values = fetchValues(helper, "value");
+    EXPECT_EQ(vecs("x"), values["plain"]);
+    EXPECT_EQ(vecs("y"), values["indexed"]);
+  }
+}
+
 TEST_F(StrColTest, mergeTriesInputsThatStayedPlain) {
   CollectionHelper helper;
   // Each flush holds 100 distinct values, which no dictionary of its own pays for.
