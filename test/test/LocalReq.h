@@ -5,6 +5,7 @@
 
 #include "TestUtils.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/search/SearchEngine.h"
 
 #include <cassert>
 #include <deque>
