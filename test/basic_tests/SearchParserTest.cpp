@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/LuxirConfig.h"
 #include "luxir/query/AllQuery.h"
 #include "luxir/query/BooleanQuery.h"
@@ -423,6 +424,7 @@ TEST_F(SearchParserTest, normalizationScoreModesAndStringComparator) {
     auto* parsed = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     ASSERT_NE(parsed, nullptr);
     EXPECT_EQ(nullptr, parsed->weightContext);
+    ReadFrameBinding requestReads(ReadFrame::independent(&request->readScope));
     request->materialize();
     verify(*parsed);
   };
@@ -481,6 +483,7 @@ TEST_F(SearchParserTest, normalizationScoreModesAndStringComparator) {
   auto* root = static_cast<RootOp*>(parser.parse());
   auto* parsed = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(parsed, nullptr);
+  ReadFrameBinding canonicalReads(ReadFrame::independent(&canonical->readScope));
   canonical->materialize();
   EXPECT_FALSE(parsed->sortPlan.useFieldSort);
   EXPECT_TRUE(parsed->weight->allowsPruning());
@@ -508,6 +511,7 @@ TEST_F(SearchParserTest, getNumberControlsPruningWeightFlag) {
     if (it == root->subOps.end()) return std::nullopt;
     auto* parsed = dynamic_cast<TopDocsReq*>(it->second);
     if (parsed == nullptr) return std::nullopt;
+    ReadFrameBinding requestReads(ReadFrame::independent(&request->readScope));
     request->materialize();
     return parsed->weight->allowsPruning();
   };

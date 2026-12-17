@@ -308,7 +308,8 @@ void TermsEnum::Scan::load(TermsEnum& terms, int32_t ordinal) {
   }
   auto bit = terms.offsetBit(ordinal);
   auto extent = [&] {
-    if (ordinal < pastBlock) return terms.blockExtent(ordinal, offsets.view.data(), bit - offsets.start * 8);
+    // Without a window refill releases the offsets, so a reload reads them again.
+    if (width && ordinal < pastBlock) return terms.blockExtent(ordinal, offsets.view.data(), bit - offsets.start * 8);
     auto [offset, count] = terms.offsetWindow(ordinal, bit);
     return refill(terms, ordinal, offset, count);
   }();
