@@ -6702,6 +6702,8 @@ constexpr int denseNumericSegments = 2;
 
 bool indexDenseNumericFixture(CollectionHelper& helper) {
   helper.getIndexWriter()->setMergeFactor(denseNumericSegments + 2);
+  // A filter would move the number's block table into a chunk that opening the reader loads.
+  helper.getIndexWriter()->idFilterOptions.kind = IdFilter::Kind::NONE;
   SplitMix64 rng(18);
   for (int seg = 0; seg < denseNumericSegments; ++seg) {
     std::vector<Doc> docs;

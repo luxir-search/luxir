@@ -185,11 +185,14 @@ public:
                                 ReadExtent extent, PartKind kind) override {
     return core->tryPin(ledger, file, extent, kind);
   }
-  void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-              std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+  uint64_t dataCapacity() const noexcept override { return core->dataCapacity(); }
+  cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results,
+      RequestControl* caller) noexcept override {
     uint64_t before = dispatch->calls.load();
-    core->submit(ledger, required, advisory, std::move(done));
+    auto result = core->submit(ledger, required, advisory, results, caller);
     sourceRounds += dispatch->calls.load() != before;
+    return result;
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { core->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { core->release(ledger); }

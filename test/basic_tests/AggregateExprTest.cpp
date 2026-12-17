@@ -21,6 +21,7 @@
 #include "luxir/server/JsonRequest.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/value/ValueExprParser.h"
+#include "test/CanonicalJson.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -3596,7 +3597,7 @@ TEST_F(AggregateExprTest, singleValueSegmentsBindReducersToTheColumn) {
     req->collection("main").execute(false);
     BoundValueProgram::disableSingleValueColumnsForTests = false;
     EXPECT_TRUE(req->ok()) << req->errorMsg();
-    return req->ok() ? renderSearchResponseBody(req->responses[0]->proto) : std::string();
+    return req->ok() ? canonicalJsonText(renderSearchResponseBody(req->responses[0]->proto)) : std::string();
   };
   using Mode = FacetSubOpInlineMode;
   using Feed = FacetFeedStrategy;

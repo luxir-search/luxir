@@ -4,26 +4,13 @@
 #include <glaze/glaze.hpp>
 #include "luxir/server/JsonResponse.h"
 #include "luxir/search/SearchOverrides.h"
+#include "test/CanonicalJson.h"
 #include "test/LuxirTest.h"
 #include "test/NestedTestData.h"
 #include "test/QueryBuild.h"
 
 namespace luxir::test {
 namespace {
-
-std::string canonical(const glz::generic_i64& value) {
-  if (value.is_object()) {
-    std::map<std::string, std::string> fields;
-    for (const auto& [key, child] : value.get_object()) fields[key] = canonical(child);
-    return glz::write_json(fields).value();
-  }
-  if (value.is_array()) {
-    std::vector<std::string> rows;
-    for (const auto& child : value.get_array()) rows.push_back(canonical(child));
-    return glz::write_json(rows).value();
-  }
-  return glz::write_json(value).value();
-}
 
 class NestedRetrievalTest : public LuxirTest {
 protected:
@@ -102,7 +89,7 @@ TEST_F(NestedRetrievalTest, selectionsStayAlignedAcrossDeletesAndMergeInEveryFor
       EXPECT_TRUE(holes[0]["parts"][0].get_object().empty());
       EXPECT_EQ("tin", holes[0]["parts"][1]["material"].get_string());
       auto unioned = query({"id", "items.color", "items", "items.parts.material"}, "id:a", {}, format);
-      EXPECT_EQ(canonical(full), canonical(unioned));
+      EXPECT_EQ(canonicalJson(full), canonicalJson(unioned));
     }
   }
 }
@@ -186,9 +173,9 @@ TEST_F(NestedRetrievalTest, repeatedOwnersUseNativeColumnsAndStoredReaders) {
       return result["ops"]["q"]["docs"];
     };
     auto expected = body(roots), actual = body(children);
-    EXPECT_EQ(canonical(expected[0]), canonical(actual[0]));
-    EXPECT_EQ(canonical(expected[0]), canonical(actual[1]));
-    EXPECT_EQ(canonical(expected[1]), canonical(actual[2]));
+    EXPECT_EQ(canonicalJson(expected[0]), canonicalJson(actual[0]));
+    EXPECT_EQ(canonicalJson(expected[0]), canonicalJson(actual[1]));
+    EXPECT_EQ(canonicalJson(expected[1]), canonicalJson(actual[2]));
     auto mixed = query({"note_w", "/note_w", "/notes_w"}, "*:*", "items", format);
     EXPECT_EQ("child one", mixed[0]["note_w"].get_string());
     EXPECT_EQ("child two", mixed[1]["note_w"].get_string());

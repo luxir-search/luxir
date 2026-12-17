@@ -640,6 +640,7 @@ TEST_F(CommitSnapshotTest, storagePressureDropsOldestPin) {
     h->collection().getShard()->getSnapshots().acquire();
     ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
     h->collection().getReaderManager().getReader();
+    h->getIndexWriter()->close(); // Its tasks can still release files after the reply.
   }
   auto& snapshots = first.collection().getShard()->getSnapshots();
   ASSERT_GT(snapshots.stats().retainedBytes, 0);
@@ -665,6 +666,7 @@ TEST_F(CommitSnapshotTest, storagePressureSkipsOpenTransfersAndCurrent) {
     if (h == &first) transfer = snapshots.openFile(old->id, old->files.front().name);
     ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
     h->collection().getReaderManager().getReader();
+    h->getIndexWriter()->close(); // Its tasks can still release files after the reply.
   }
   auto& snapshots = first.collection().getShard()->getSnapshots();
   snapshots.acquire(); // The current pin must also survive allocation failure.
