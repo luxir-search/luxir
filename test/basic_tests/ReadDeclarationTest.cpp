@@ -7,6 +7,7 @@
 #include "test/QueryBuild.h"
 #include "test/TestUtils.h"
 #include "test/SchemaBuilder.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/CombinedFieldQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
@@ -329,6 +330,7 @@ TEST_F(ReadDeclarationTest, ResidentCountOmitsItsDeclarationAndContext) {
                                        qb::match(req->mr, "body_w", "beta")});
   auto* root = ProtobufSearchParser(*req).parse();
   auto* op = static_cast<TopDocsReq*>(root->subOps.at("q"));
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   EXPECT_EQ(nullptr, op->weight);
   EXPECT_EQ(nullptr, op->weightContext);
@@ -345,6 +347,7 @@ TEST_F(ReadDeclarationTest, CountAndRankingProjectSeparateModes) {
   auto* root = ProtobufSearchParser(*req).parse();
   auto* op = static_cast<TopDocsReq*>(root->subOps.at("q"));
   ReadVerification reads(false);
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   EXPECT_EQ(TERM_STATS | TERM_DOCS, products(reads, *op->query, op->planning, 0, "alpha"));
   EXPECT_EQ(0, products(reads, *op->query, op->planning, 0, "beta"));
