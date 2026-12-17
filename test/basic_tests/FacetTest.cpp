@@ -7868,7 +7868,12 @@ TEST_F(FacetTest, dataNumericParentUsesOwnExtentAfterFiltering) {
 }
 
 TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
-  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes, forcedFacetBucketBlockBuckets, facetBucketBlockCounter);
+  FacetBucketFanoutStats fanouts;
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes, forcedFacetBucketBlockBuckets, facetBucketBlockCounter,
+      forcedFacetBucketTaskWork, facetBucketFanoutStatsForTests);
+  // Parallel runs fan the histogram children out by segment.
+  forcedFacetBucketTaskWork = 1;
+  facetBucketFanoutStatsForTests = &fanouts;
   CollectionHelper helper;
   for (int segment = 0; segment < 2; segment++) {
     std::vector<Doc> docs;
@@ -7889,8 +7894,11 @@ TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
       auto& child = parent.rangeFacet("h", "n_i").rangeData(1).mincount(1);
       if (metric) child.avg("avg", "n_i");
       req->execute(parallel);
-      EXPECT_EQ(adaptive, req->ok()) << req->toString();
-      if (!adaptive) { EXPECT_NE(std::string::npos, req->errorMsg().find("request memory breaker")); }
+      // A serial block holds every binding's first-segment state at once.
+      // Parallel segment tasks complete each binding as soon as both
+      // segments reached it, so a forced block may fit there.
+      if (parallel == 1 || !req->ok()) { EXPECT_EQ(adaptive, req->ok()) << req->toString(); }
+      if (!req->ok()) { EXPECT_NE(std::string::npos, req->errorMsg().find("request memory breaker")); }
       else {
         const auto& p = rootFacetResult(*req, "p");
         auto histograms = metricValues(p, "h");
@@ -7905,12 +7913,13 @@ TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
             EXPECT_DOUBLE_EQ(8759, means[2].asDouble());
           }
         }
-        EXPECT_GT(blocks, 1u);
+        if (adaptive) { EXPECT_GT(blocks, 1u); }
         EXPECT_LT(req->memoryTracker.peak(), (size_t)(1 << 20));
       }
       EXPECT_EQ(0u, req->memoryTracker.bytes());
     }
   }
+  EXPECT_GT(fanouts.segments.load(), 0u);
 }
 
 TEST_F(FacetTest, piecewiseLayoutsFeedBucketDomains) {

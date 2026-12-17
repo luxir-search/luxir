@@ -155,6 +155,33 @@ public:
   void materialize();
 };
 
+// How a parallel facet bucket executor (FacetBucketBlockExecutor) may feed
+// result-stage bucket bindings, or call a parent's bucket domain producer.
+// The flags combine with &: a block runs the route every child and the
+// producer allow.
+enum class FacetBucketConcurrency : uint8_t {
+  // One binding at a time, segments in order.
+  SERIAL = 0,
+  // A binding may be fed distinct segments from concurrent tasks, one binding
+  // of the op per segment at a time (the top-level calcAll contract), and
+  // its merged result does not depend on which task fed which segment. A
+  // producer may be called for distinct segments at once.
+  SEGMENTS = 1,
+  // Distinct bindings of the op may run on the same segment at once, each
+  // fed its segments in order by one task. A producer may be called for
+  // disjoint buckets of the same segment at once.
+  BUCKETS = 2,
+  ANY = 3
+};
+
+constexpr FacetBucketConcurrency operator&(FacetBucketConcurrency a, FacetBucketConcurrency b) {
+  return (FacetBucketConcurrency)((uint8_t)a & (uint8_t)b);
+}
+
+constexpr bool allows(FacetBucketConcurrency set, FacetBucketConcurrency flag) {
+  return (set & flag) == flag && flag != FacetBucketConcurrency::SERIAL;
+}
+
 struct InputDomainPlan {
 private:
   // Request arena that owns the execution context.
@@ -218,8 +245,10 @@ public:
     }
   }
 
-  // Bucket blocks execute synchronously. Segment tasks otherwise own distinct
-  // slots; a retained ancestor also covers Fusion sources and nested children.
+  // Segment tasks own distinct slots. A parallel bucket block changes a
+  // segment's slot only from the coordinator around its fan-out, or from the
+  // one task that feeds that segment. A retained ancestor also covers Fusion
+  // sources and nested children.
   bool segmentStateRetained(IndexReader::Segment& segment) const noexcept {
     for (auto* owner = this; owner != nullptr; owner = owner->parent) {
       if (owner->segmentStateRetentions[(size_t)segment.ord] != 0) return true;
@@ -300,6 +329,25 @@ public:
     return std::ranges::any_of(subOps, [](const auto& entry) {
       return entry.second->facetBucketSharesSegmentState();
     });
+  }
+
+  // How bindings of this op tolerate parallel result-stage delivery. SERIAL
+  // is the safe default. An op with result children of its own runs nested
+  // bindings over every segment when a binding completes, so it stays
+  // SERIAL; so does one that gathers complete inputs. SEGMENTS needs the
+  // op's shared state (query weights, multiterm expansions, filter uses) to
+  // be safe for distinct segments at once, as at the top level, and a merge
+  // that is exact in any order. BUCKETS needs bindings to touch only their
+  // own state and immutable op state on a segment another binding reads.
+  virtual FacetBucketConcurrency facetBucketConcurrency() const {
+    return FacetBucketConcurrency::SERIAL;
+  }
+
+  // Whether a binding completes from its own segment feeds alone: no result
+  // children, no gathered complete input, no structural scope.
+  bool facetBucketSegmentLocal() const {
+    return subOps.empty() && bucketDomain == nullptr && !needsStructuralScope
+        && !needsCompleteBucketInput();
   }
 
   // A descendant that gathers segment inputs may ask for earlier structural

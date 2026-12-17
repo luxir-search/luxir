@@ -47,6 +47,15 @@ public:
     return (needsStructuralScope && !subOps.empty()) || SearchOp::needsCompleteBucketInput();
   }
 
+  // A leaf facet counts each segment into its own merged state, as at the
+  // top level, and its counts merge exactly in any order. Its segment pass
+  // may run query state (bucket weights, group keys) that only one task may
+  // use per segment, so bindings never share a segment.
+  FacetBucketConcurrency facetBucketConcurrency() const override {
+    return facetBucketSegmentLocal() ? FacetBucketConcurrency::SEGMENTS
+                                     : FacetBucketConcurrency::SERIAL;
+  }
+
   const CollapsePlan* countDistinct = nullptr;
   std::shared_ptr<const FacetGroupPlan> groupPlan;
   // RUN requires every group's matching docs to form one run in exactly one
@@ -545,8 +554,11 @@ public:
       std::vector<SearchOp*> children;
       children.reserve(fieldOp().subOps.size());
       for (auto& [name, child] : fieldOp().subOps) children.push_back(child);
+      // Term postings and column passes read immutable segment data into
+      // call-local builders, so any calls may run at once.
       FacetBucketBlockExecutor::execute<Key>(
-          *this, children, buckets, fieldOp().reader, producer, source,
+          *this, children, buckets, fieldOp().reader,
+          {producer, FacetBucketConcurrency::ANY}, source,
           FacetBucketBlockExecutor::BINDING_BYTES,
           input, [this, &ordMap](size_t segnum, auto block, DomainHandle eligibility,
                                FacetBucketFeed feed) {
@@ -1647,6 +1659,11 @@ public:
     return FacetBucketBlockExecutor::BINDING_BYTES;
   }
   virtual FacetBucketProducer bucketProducer() const = 0;
+  // How a parallel block may call feedBucketDomains. A range pass reads the
+  // immutable column into call-local builders, so any calls may run at once.
+  virtual FacetBucketConcurrency bucketProducerConcurrency() const {
+    return FacetBucketConcurrency::ANY;
+  }
 
   virtual bool requiresWholeReaderDomain() const { return false; }
 
@@ -1806,7 +1823,7 @@ public:
 
       FacetBucketBlockExecutor::execute<size_t>(
           *this, children, buckets, fixedOp().reader,
-          fixedOp().bucketProducer(),
+          {fixedOp().bucketProducer(), fixedOp().bucketProducerConcurrency()},
           [this](size_t segnum, auto block, FacetBucketFeed feed) {
             feedBucketDomains(segnum, block, feed);
           },
@@ -2371,6 +2388,21 @@ public:
 
   FacetBucketProducer bucketProducer() const override {
     return FacetBucketProducer::INDEPENDENT;
+  }
+
+  // Each bucket materializes from its own weight and filter-cache use.
+  // Weights with releasable segment state may share it (one multiterm memo
+  // per query and segment), prepared sources span segments, and a use keeps
+  // per-segment state: buckets sharing one need distinct segments.
+  FacetBucketConcurrency bucketProducerConcurrency() const override {
+    bool shared = preparedBuckets || std::ranges::any_of(bucketWeights, [](const auto* weight) {
+      return weight->hasReleasableSegmentState();
+    });
+    std::vector<const FilterCache::Use*> uses;
+    for (const auto* use : bucketUses) if (use != nullptr) uses.push_back(use);
+    std::ranges::sort(uses);
+    shared = shared || std::ranges::adjacent_find(uses) != uses.end();
+    return shared ? FacetBucketConcurrency::SEGMENTS : FacetBucketConcurrency::ANY;
   }
 
   bool needsCompleteBucketInput() const override {
