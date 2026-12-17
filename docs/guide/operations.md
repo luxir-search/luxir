@@ -84,6 +84,9 @@ were created after the data pass. Keep the captured catalogs stable against
 collection deletion or replacement as well. A coherent filesystem snapshot can
 provide the frozen source; otherwise use `luxir pull`, which pins snapshots.
 Plain recursive copying of a running writer provides none of those protections.
+For an online copy, omit the incarnation's `bucket-sync-*.json` journal or
+capture it before its local STATE. A stopped, intact copy carrying the journal
+can compete for the original writer's bucket claim.
 
 Readers ignore publication lock files, node-private temps and
 unrelated names, even if a raw copy included them. These are
@@ -128,6 +131,26 @@ Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
 `s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
+
+### Bucket sync (experimental)
+
+An exclusive FS writer can publish snapshots of one collection to a fresh bucket
+prefix. On an empty writer, the first collection created or indexed selects the
+name. Configure the target separately with repeated
+`--bucket-sync.option bucket=BUCKET`, `--bucket-sync.option prefix=PREFIX`, and
+the same endpoint, region and path-style options as the S3 reader. Open the
+published prefix using the read-only S3 backend above.
+
+Local commits return without waiting for the bucket. The default minimum interval
+between published snapshots is 10 seconds (`--bucket-sync.interval-ms`). Node
+stats include `bucket_sync`. Keep the journal beside the writer's local STATE
+for restart. Bucket sync has no restore or delete operation, and nodes configured
+for sync refuse collection rename, swap, attach, and removal.
+
+Set an S3 lifecycle rule with `AbortIncompleteMultipartUpload` for the sync
+prefix, for example after seven days. A process crash can leave incomplete parts
+that consume storage until the rule aborts the upload. Set the age longer than
+a normal upload of the largest expected file.
 
 ### Opt-in range cache
 

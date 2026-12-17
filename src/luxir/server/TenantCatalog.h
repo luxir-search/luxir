@@ -88,6 +88,8 @@ public:
   std::vector<std::string> incarnations(std::string_view name);
   // A supplied source id resumes a follower candidate or its active incarnation.
   std::string reserve(std::string_view name, std::string_view sourceId = {}, bool exclusive = false);
+  // Reserves the name without installing STATE, for publishers that journal its exact initial bytes.
+  std::string reserveEntry(std::string_view name, std::string_view sourceId, bool exclusive);
   void activate(std::string_view name, std::string_view id, std::string_view replacing = {});
   void retire(std::string_view name, std::string_view id = {});
   void remove(std::string_view name);

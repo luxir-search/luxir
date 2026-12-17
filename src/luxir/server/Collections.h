@@ -138,6 +138,9 @@ private:
   std::mutex catalogsMutex;
   std::map<std::string, std::unique_ptr<TenantCatalog>, std::less<>> catalogs;
   SharedLazyMap<CollectionId, Collection> map;
+  std::mutex bucketBindingMutex; // Guards admission of the first collection.
+  std::optional<CollectionId> bucketBinding;
+  auto checkBucketCreate(const CollectionId& id, const bool& installed);
   std::mutex slotsMutex;
   std::map<CollectionId, Slot> slots;
   // Policy setters and final publication serialize independently of searches.

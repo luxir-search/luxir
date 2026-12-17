@@ -94,6 +94,7 @@ private:
   void retain(const CommitSnapshot& snapshot, Clock::time_point until);
   void retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current);
   void requireHeld(const FileDescriptor& descriptor);
+  auto openPinned(const CommitId& id, std::string_view name, std::stop_token* cancellation, auto&& open);
 public:
   explicit CommitSnapshotRegistry(Directory& dir, FilterCacheConfig config = {}, Now now = Clock::now,
                                   std::shared_ptr<SchemaCache> schemas = {}, std::string schemaScope = "t0",
@@ -145,6 +146,7 @@ public:
   // never re-enter the registry or perform I/O from a callback.
   std::shared_ptr<const CommitSnapshot> acquire(std::stop_token* cancellation = nullptr);
   std::shared_ptr<InputFile> openFile(const CommitId& id, std::string_view name, std::stop_token* cancellation = nullptr);
+  std::shared_ptr<ReadSource> openSource(const CommitId& id, std::string_view name, std::stop_token* cancellation = nullptr);
   // A file by identity (name, size and digest) from the current or any pinned
   // snapshot, without pinning: peers serve verified copies this way.
   std::shared_ptr<InputFile> openFile(const FileDescriptor& descriptor);
@@ -152,7 +154,8 @@ public:
   // outlives a retirement, so a file retired mid-pass still hashes. Null when
   // the file is held but missing on disk (expected on a read-only node).
   std::shared_ptr<ChecksumReader> openChecksum(const FileDescriptor& descriptor, bool direct);
-  bool touch(const CommitId& id, uint64_t bytes);
+  bool touch(const CommitId& id, bool activity = true);
+  std::chrono::milliseconds pinIdleTimeout();
   // Storage pressure skips current snapshots and open transfers. Retention
   // budget eviction can still revoke any pin to enforce its bound.
   std::optional<Clock::time_point> oldestReclaimablePin();

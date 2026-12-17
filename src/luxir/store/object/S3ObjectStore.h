@@ -27,7 +27,7 @@ struct S3Options {
   std::string bucket;
   bool pathStyle = false;
   uint32_t activeTransfers = 64;
-  uint32_t uploadTransfers = 4;  // Additional slots reserved for upload traffic.
+  uint32_t uploadTransfers = 8;  // Additional slots reserved for upload traffic.
   uint32_t maxAttempts = 5;
   std::chrono::milliseconds timeout = std::chrono::seconds(60); // Includes queues and retries.
   std::chrono::milliseconds uploadTimeout = std::chrono::minutes(15); // Multipart completion can take minutes.
@@ -35,6 +35,9 @@ struct S3Options {
   std::chrono::milliseconds connectTimeout = std::chrono::seconds(2);
   std::chrono::milliseconds retryBase = std::chrono::milliseconds(50);
 };
+
+class ParamReader;
+S3Options readS3Options(const ParamReader& params);
 
 namespace test { class S3TestAccess; }
 

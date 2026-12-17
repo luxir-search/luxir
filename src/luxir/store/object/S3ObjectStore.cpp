@@ -530,7 +530,9 @@ struct S3ObjectStore::State {
 
   bool submit(std::unique_ptr<Request>& request) {
     requests.fetch_add(1, std::memory_order_relaxed);
-    request->deadline = Clock::now() + (request->writing() ? options.uploadTimeout : options.timeout);
+    auto timeout = request->writing() ? options.uploadTimeout : options.timeout;
+    if (request->control.op == Operation::ABORT) timeout = std::min(timeout, Millis(2000));
+    request->deadline = Clock::now() + timeout;
     std::lock_guard lock(mutex);
     if (stopping) return false;
     auto notify = incoming.empty();

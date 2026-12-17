@@ -1746,6 +1746,15 @@ message StatsRequest {
   bool host = 8;
 }
 
+message BucketSyncStatus {
+  uint64 local_generation = 1;
+  uint64 bucket_generation = 2;
+  uint64 bytes_pending = 3;
+  optional double seconds_since_in_sync = 4;
+  string state = 5;
+  string last_error = 6;
+}
+
 message StatsResponse {
   reserved 3, 6, 7;
   reserved "indexing_ram", "storage_ram", "big_buffer_ram";
@@ -1765,6 +1774,7 @@ message StatsResponse {
   double duration_seconds = 13;
   // Node-wide checksum scrub counters; set when store.scrub-interval-s is.
   ScrubStats scrub = 14;
+  BucketSyncStatus bucket_sync = 16;
 }
 
 // Cumulative duration histogram. counts[i] is the number of observations at or

@@ -11,18 +11,20 @@
 #include <future>
 #include <mutex>
 #include <thread>
+#define XXH_STATIC_LINKING_ONLY
+#include <xxhash.h>
 
 namespace luxir {
 namespace {
 
 constexpr uint64_t preferredPartBytes = 8ULL << 20;
-constexpr uint64_t workingBytes = 64ULL << 20;
 
 void checkStop(std::stop_token stop) {
   if (stop.stop_requested()) throw ObjectStoreError(ObjectStoreError::Kind::CANCELLED, "object upload cancelled");
 }
 
-void readBytes(ReadSource& source, uint64_t offset, std::span<std::byte> dest, std::stop_token stop) {
+void readBytes(ReadSource& source, uint64_t offset, std::span<std::byte> dest, std::stop_token stop,
+               const UploadCheck& check, XXH3_state_t& hash) {
   auto limit = source.shape().maxBytes;
   while (!dest.empty()) {
     checkStop(stop);
@@ -32,6 +34,7 @@ void readBytes(ReadSource& source, uint64_t offset, std::span<std::byte> dest, s
     auto result = done->get_future();
     source.read(std::span(&op, 1), [done](size_t, std::exception_ptr error) { done->set_value(std::move(error)); });
     if (auto error = result.get()) std::rethrow_exception(error);
+    if (check.xxh3) XXH3_64bits_update(&hash, dest.data(), count);
     offset += count;
     dest = dest.subspan(count);
   }
@@ -72,30 +75,88 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
 
 } // namespace
 
-void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, std::stop_token stop) {
+void UploadBudget::Release::operator()(std::byte* storage) const noexcept {
+  delete[] storage;
+  std::lock_guard lock(budget->mutex);
+  budget->used -= bytes;
+  budget->released.notify_all();
+}
+
+UploadBudget::Buffer UploadBudget::allocate(uint64_t bytes, std::stop_token stop) {
+  {
+    std::unique_lock lock(mutex);
+    released.wait(lock, stop, [&] { return used == 0 || (used <= limit && bytes <= limit - used); });
+    checkStop(stop);
+    used += bytes;
+  }
+  Buffer buffer(nullptr, Release{this, bytes});
+  try { buffer.reset(new std::byte[bytes]); }
+  catch (...) {
+    buffer.get_deleter()(nullptr);
+    throw;
+  }
+  return buffer;
+}
+
+uint64_t objectUploadPartBytes(uint64_t size) {
+  return size <= preferredPartBytes ? size :
+      std::max(preferredPartBytes, (size + ObjectStore::maxParts - 1) / ObjectStore::maxParts);
+}
+
+void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, std::stop_token stop,
+                  const UploadCheck& check) {
   auto size = source.size();
   if (key.empty() || size > ObjectStore::maxObjectBytes) throw std::invalid_argument("invalid object upload size or key");
   checkStop(stop);
+  alignas(64) XXH3_state_t hash;
+  if (check.xxh3) XXH3_64bits_reset(&hash);
+  auto confirmed = [&](uint64_t count) { if (check.confirmed) check.confirmed(count); };
+  auto verify = [&] {
+    if (check.xxh3 && *check.xxh3 != XXH3_64bits_digest(&hash)) {
+      throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "local file checksum differs from manifest: " + std::string(key));
+    }
+  };
+  UploadBudget own(64ULL << 20);
+  auto& budget = check.budget ? *check.budget : own;
   if (size <= preferredPartBytes) {
-    auto storage = std::make_unique_for_overwrite<std::byte[]>(size);
+    auto storage = budget.allocate(size, stop);
     auto bytes = std::span(storage.get(), (size_t)size);
-    readBytes(source, 0, bytes, stop);
+    readBytes(source, 0, bytes, stop, check, hash);
+    verify();
     auto result = store.put(key, bytes, ObjectStore::Condition::createOnly(), stop);
     if (result.outcome != ObjectStore::Outcome::APPLIED) {
       verifyTaken(store, key, result, {size, Crc64Nvme::digest(bytes)}, stop, bytes);
     }
+    confirmed(size);
     return;
   }
 
-  auto width = std::max(preferredPartBytes, (size + ObjectStore::maxParts - 1) / ObjectStore::maxParts);
+  auto width = objectUploadPartBytes(size);
   auto count = (uint32_t)((size + width - 1) / width);
-  // Large files may need a single part larger than the normal working budget.
-  auto lanes = std::min<uint64_t>({count, 4, std::max<uint64_t>(1, workingBytes / width)});
+  auto lanes = std::min<uint32_t>(count, 4);
+  if (auto existing = store.checksum(key, stop)) {
+    if (existing->size != size) {
+      throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object already has a different size: " + std::string(key));
+    }
+    auto storage = budget.allocate(width, stop);
+    Crc64Nvme crc;
+    for (uint64_t offset = 0; offset < size; offset += width) {
+      auto bytes = std::span(storage.get(), (size_t)std::min(width, size - offset));
+      readBytes(source, offset, bytes, stop, check, hash);
+      crc.update(bytes);
+    }
+    verify();
+    if (crc.value() != existing->crc64nvme) {
+      throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object already contains different bytes: " + std::string(key));
+    }
+    confirmed(size);
+    return;
+  }
   auto upload = store.beginUpload(key, stop);
   bool applied = false;
   auto abort = scope_guard([&] {
     if (applied) return;
-    try { store.abortUpload(upload, stop); }
+    try { store.abortUpload(upload); }
     catch (...) { /* Preserve the original outcome and leave cleanup to the store. */ }
   });
   std::vector<ObjectStore::Part> parts(count);
@@ -109,8 +170,13 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
   auto token = cancel.get_token();
   auto worker = [&] {
     try {
-      auto storage = std::make_unique_for_overwrite<std::byte[]>(width);
       for (;;) {
+        {
+          std::lock_guard lock(input);
+          if (next == count) return;
+        }
+        // Waits before taking the input lock, so a waiting lane never blocks one that has a buffer.
+        auto storage = budget.allocate(width, token);
         uint32_t part;
         std::span<std::byte> bytes;
         {
@@ -121,10 +187,11 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
           part = next++;
           auto offset = part * width;
           bytes = std::span(storage.get(), (size_t)std::min(width, size - offset));
-          readBytes(source, offset, bytes, token);
+          readBytes(source, offset, bytes, token, check, hash);
           crc.update(bytes);
         }
         parts[part] = store.putPart(upload, part + 1, bytes, token);
+        confirmed(bytes.size());
       }
     } catch (...) {
       {
@@ -147,6 +214,7 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
   }
   if (failure) std::rethrow_exception(failure);
   checkStop(stop);
+  verify();
   ObjectStore::Checksum checksum{size, crc.value()};
   auto result = store.completeUpload(upload, parts, checksum, stop);
   applied = result.outcome == ObjectStore::Outcome::APPLIED;

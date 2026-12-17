@@ -292,9 +292,10 @@ std::shared_ptr<const CommitSnapshot> CommitSnapshotRegistry::acquire(std::stop_
   return commit;
 }
 
-std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, std::string_view name, std::stop_token* cancellation) {
+auto CommitSnapshotRegistry::openPinned(const CommitId& id, std::string_view name, std::stop_token* cancellation, auto&& open) {
+  using Handle = decltype(open(OpenOptions{}));
   struct PinnedFile {
-    std::shared_ptr<InputFile> file;
+    Handle file;
     std::shared_ptr<Pin::OpenFiles> lease;
   };
   auto owner = std::make_shared<PinnedFile>();
@@ -317,10 +318,19 @@ std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, 
     if (cancellation) *cancellation = it->second.cancellation.get_token();
     owner->lease = it->second.openFiles;
   }
-  auto file = dir.openFile(name, {.expectSynced = true, .allowDeferredMissing = true, .size = size});
+  auto file = open({.expectSynced = true, .allowDeferredMissing = true, .size = size});
   if (!file) throw std::runtime_error("pinned snapshot file is missing");
   owner->file = file;
-  return std::shared_ptr<InputFile>(std::move(owner), file.get());
+  return Handle(std::move(owner), file.get());
+}
+
+std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, std::string_view name, std::stop_token* cancellation) {
+  return openPinned(id, name, cancellation, [&](OpenOptions options) { return dir.openFile(name, options); });
+}
+
+std::shared_ptr<ReadSource> CommitSnapshotRegistry::openSource(const CommitId& id, std::string_view name,
+                                                               std::stop_token* cancellation) {
+  return openPinned(id, name, cancellation, [&](OpenOptions options) { return dir.openSource(name, options); });
 }
 
 void CommitSnapshotRegistry::requireHeld(const FileDescriptor& descriptor) {
@@ -355,14 +365,19 @@ std::shared_ptr<ChecksumReader> CommitSnapshotRegistry::openChecksum(const FileD
   return dir.openChecksum(descriptor.name, direct);
 }
 
-bool CommitSnapshotRegistry::touch(const CommitId& id, uint64_t bytes) {
+bool CommitSnapshotRegistry::touch(const CommitId& id, bool activity) {
   std::lock_guard lock(mutex);
   auto it = pins.find(id);
   if (closed || it == pins.end()) return false;
   auto time = now();
   if (time - it->second.lastRead >= policy.idleTimeout) return false;
-  if (bytes != 0) it->second.lastRead = time;
+  if (activity) it->second.lastRead = time;
   return true;
+}
+
+std::chrono::milliseconds CommitSnapshotRegistry::pinIdleTimeout() {
+  std::lock_guard lock(mutex);
+  return policy.idleTimeout;
 }
 
 void CommitSnapshotRegistry::releaseLocked(const CommitId& id, std::vector<std::string>& retired) {

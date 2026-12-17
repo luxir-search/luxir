@@ -51,8 +51,8 @@ std::string joined(const std::vector<std::string>& list) {
 
 }  // namespace
 
-StorageOptions::StorageOptions(const StoreConfig& config) {
-  for (const auto& [component, options] : config.options) {
+StorageOptions::StorageOptions(const ComponentOptions& settings) {
+  for (const auto& [component, options] : settings) {
     auto& map = components[component];
     for (const auto& [key, text] : options) {
       auto* val = api::build::mapSlot(map.fields, options.size(), api::build::arenaStr(arena, key), arena);
@@ -101,6 +101,27 @@ std::unique_ptr<DirectoryFactory> StorageRegistry::makeLayer(std::string_view na
   return it->second(std::move(inner), ctx);
 }
 
+S3Options readS3Options(const ParamReader& params) {
+  S3Options options;
+  options.endpoint = params.getString("endpoint");
+  options.region = params.getString("region", options.region);
+  options.bucket = params.getString("bucket");
+  options.pathStyle = params.getBool("path-style", options.pathStyle);
+  auto positive = [&](std::string_view key, int64_t fallback) {
+    auto value = params.getInt(key, fallback);
+    if (value <= 0 || value > INT32_MAX) params.fail(key, "must be a positive 32-bit integer");
+    return value;
+  };
+  options.activeTransfers = (uint32_t)positive("active-transfers", options.activeTransfers);
+  options.uploadTransfers = (uint32_t)positive("upload-transfers", options.uploadTransfers);
+  options.uploadTimeout = std::chrono::milliseconds(positive("upload-timeout-ms", options.uploadTimeout.count()));
+  options.maxAttempts = (uint32_t)positive("max-attempts", options.maxAttempts);
+  options.timeout = std::chrono::milliseconds(positive("timeout-ms", options.timeout.count()));
+  options.stallTimeout = std::chrono::seconds(positive("stall-timeout-s", options.stallTimeout.count()));
+  options.connectTimeout = std::chrono::milliseconds(positive("connect-timeout-ms", options.connectTimeout.count()));
+  return options;
+}
+
 void registerBuiltinStorage(StorageRegistry& registry) {
   registry.addLayer("cache", [](std::unique_ptr<DirectoryFactory> inner, const StorageContext& ctx) {
     auto bytes = ctx.params.getBytes("bytes", 0);
@@ -122,21 +143,7 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     return std::make_unique<FSDirFactory>(ctx.config.store.data_dir, ctx.config.read_only);
   });
   registry.addBackend("s3", [](const StorageContext& ctx) {
-    S3Options options;
-    options.endpoint = ctx.params.getString("endpoint");
-    options.region = ctx.params.getString("region", options.region);
-    options.bucket = ctx.params.getString("bucket");
-    options.pathStyle = ctx.params.getBool("path-style", options.pathStyle);
-    auto positive = [&](std::string_view key, int64_t fallback) {
-      auto value = ctx.params.getInt(key, fallback);
-      if (value <= 0 || value > INT32_MAX) ctx.params.fail(key, "must be a positive 32-bit integer");
-      return value;
-    };
-    options.activeTransfers = (uint32_t)positive("active-transfers", options.activeTransfers);
-    options.maxAttempts = (uint32_t)positive("max-attempts", options.maxAttempts);
-    options.timeout = std::chrono::milliseconds(positive("timeout-ms", options.timeout.count()));
-    options.stallTimeout = std::chrono::seconds(positive("stall-timeout-s", options.stallTimeout.count()));
-    options.connectTimeout = std::chrono::milliseconds(positive("connect-timeout-ms", options.connectTimeout.count()));
+    auto options = readS3Options(ctx.params);
     auto store = std::make_shared<S3ObjectStore>(std::move(options));
     return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::string(ctx.params.getString("prefix")));
   });

@@ -34,6 +34,8 @@ class LuxirNode;
 class ReplicationSource;
 class CommitWaits;
 class ReplicationFollower;
+class BucketSyncer;
+class ObjectStore;
 class Scrubber;
 
 class LuxirNode {
@@ -49,7 +51,8 @@ public:
   LuxirNode() : LuxirNode(LuxirConfig{}) {}
   enum class Mode { SERVE, PULL };
   // `clock` times replication waits/retries and authoritative shared-store observation age.
-  explicit LuxirNode(LuxirConfig config, Mode mode = Mode::SERVE, Now clock = Clock::now);
+  explicit LuxirNode(LuxirConfig config, Mode mode = Mode::SERVE, Now clock = Clock::now,
+                     std::shared_ptr<ObjectStore> bucketTransport = {});
   ~LuxirNode();
 
   const LuxirConfig& getConfig() const { return config; }
@@ -62,6 +65,7 @@ public:
     return dynamic_cast<T*>(pluginStates.find(pluginName));
   }
   Clock::time_point now() const { return clock(); }
+  BucketSyncer* getBucketSyncer() const { return bucketSyncer.get(); }
   ReplicationFollower* getFollower() { return follower.get(); }
   // Checksum scrub of published snapshots; runs periodically only when
   // store.scrub-interval-s is set, but scrub() works on demand regardless.
@@ -218,6 +222,7 @@ private:
   IndexRamBudget indexRamBudget;
   std::shared_ptr<ReplicationSource> replication;
   std::shared_ptr<CommitWaits> commitWaits;
+  std::unique_ptr<BucketSyncer> bucketSyncer;
   std::shared_ptr<CollectionEvents> events; // ordered feed of the collection map
   std::unique_ptr<Collections> collections_;
   std::unique_ptr<ReplicationFollower> follower;

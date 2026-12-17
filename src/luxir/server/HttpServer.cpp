@@ -2566,7 +2566,7 @@ private:
           transfer->offset += bytes;
           auto time = std::chrono::steady_clock::now();
           if (transfer->pinned && transfer->file && bytes && time >= transfer->nextTouch) {
-            if (!transfer->collection->getShard()->getSnapshots().touch(transfer->id, bytes)) {
+            if (!transfer->collection->getShard()->getSnapshots().touch(transfer->id, bytes != 0)) {
               self->abortReplicationTransfer(self->replicationTransferEpoch_);
               return;
             }

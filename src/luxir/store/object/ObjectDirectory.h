@@ -17,6 +17,7 @@ class ObjectDirectory final : public Directory {
   ObjectAccess access;  // Controls publication only.
   std::stop_token stop; // Lifetime cancellation for this object client view.
 
+  friend class ObjectDirFactory;
   std::string key(std::string_view name) const;
   [[noreturn]] static void reject();
 public:
@@ -59,6 +60,7 @@ public:
   std::string describe() const override { return identity.backend + "(" + identity.nameSpace + "/" + prefix + ")"; }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override;
   std::vector<Child> children(StorageRoot root, std::string_view path) override;
+  std::string objectKey(std::string_view path, std::string_view name) const;
   void removeTree(StorageRoot, std::string_view) override { throw ReadOnlyError("object store is read-only"); }
 };
 

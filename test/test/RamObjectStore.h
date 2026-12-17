@@ -34,6 +34,11 @@ public:
   explicit RamObjectStore(std::chrono::milliseconds delay = {}, size_t pageSize = 1000, bool reportChecksum = true);
   // A dedicated client over the same durable fixture objects.
   std::shared_ptr<RamObjectStore> client() const;
+  struct PutAttempt {
+    std::string_view key;
+    std::span<const std::byte> bytes;
+    Condition condition;
+  };
   void import(DirectoryFactory& source, std::string_view prefix = {});
   void erase(std::string_view key);
   std::vector<Request> takeRequests();

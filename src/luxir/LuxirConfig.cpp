@@ -129,6 +129,25 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--replication.max-acknowledgments", replication.max_acknowledgments,
       "Node-wide follower/collection acknowledgment row budget")->default_val(replication.max_acknowledgments);
   app.add_option("--replication.downloads", replication.downloads, "Concurrent collection downloads per follower")->check(CLI::Range(1, 64));
+  app.add_option("--bucket-sync.interval-ms", bucket_sync.interval_ms, "Minimum interval between bucket snapshots")
+      ->check(CLI::NonNegativeNumber)->default_val(bucket_sync.interval_ms);
+  app.add_option_function<std::vector<std::string>>("--bucket-sync.option",
+      [&options = bucket_sync.options](const std::vector<std::string>& pairs) {
+        for (const auto& pair : pairs) {
+          auto eq = pair.find('=');
+          if (!eq || eq == std::string::npos) {
+            throw CLI::ValidationError("--bucket-sync.option", "expected KEY=VALUE");
+          }
+          auto key = pair.substr(0, eq);
+          if (key != "endpoint" && key != "region" && key != "bucket" && key != "prefix" && key != "path-style" &&
+              key != "active-transfers" && key != "upload-transfers" && key != "max-attempts" && key != "timeout-ms" &&
+              key != "upload-timeout-ms" && key != "stall-timeout-s" && key != "connect-timeout-ms") {
+            throw CLI::ValidationError("--bucket-sync.option", "unknown S3 target option");
+          }
+          options[key] = pair.substr(eq + 1);
+        }
+      }, "S3 target KEY=VALUE (repeatable, AWS credentials come from the environment)")
+      ->expected(1)->multi_option_policy(CLI::MultiOptionPolicy::TakeAll);
   app.add_flag("--read-only", read_only,
                "Serve an existing data directory without the write lock; rejects all updates");
   app.add_option("--log-level", log_level, "Log level (trace, debug, info, warn, error, critical)")

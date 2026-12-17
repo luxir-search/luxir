@@ -24,6 +24,8 @@ struct IncarnationState {
   Value value;
   Directory::PublicationVersion version;
 
+  static std::string encode(const Value& value);
+  static IncarnationState decode(Directory::Publication publication);
   static std::optional<IncarnationState> read(Directory& dir);
   static IncarnationState claim(Directory& dir);
   // One attempt against a version read before confirming catalog assignment.

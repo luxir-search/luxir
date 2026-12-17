@@ -159,6 +159,25 @@ TEST_P(ObjectStoreWriteTest, FileUploadVerifiesTakenNames) {
   }
 }
 
+TEST_P(ObjectStoreWriteTest, InvalidSourceHashNeverTakesTheName) {
+  RAMDir dir;
+  for (auto size : {64, (8 << 20) + 17}) {
+    auto name = std::to_string(size);
+    auto key = prefix + name;
+    std::string data(size, 'x');
+    auto hash = XXH3_64bits(data.data(), data.size());
+    dir.publishFile(name, bytes(data), Directory::PublishMode::CREATE_ONLY);
+    auto source = dir.openSource(name);
+    UploadCheck check;
+    check.xxh3 = hash ^ 1;
+    EXPECT_THROW(uploadObject(*store, key, *source, {}, check), ObjectStoreError);
+    ASSERT_FALSE(store->probe(key));
+    check.xxh3 = hash;
+    EXPECT_NO_THROW(uploadObject(*store, key, *source, {}, check));
+    EXPECT_EQ(data.size(), store->probe(key)->size);
+  }
+}
+
 TEST_P(ObjectStoreWriteTest, DirectoryPublishesControlFilesOnlyWhenEnabled) {
   ObjectDirFactory reader(store, "test-object", prefix, prefix);
   ObjectDirFactory writer(store, "test-object", prefix, prefix, 64 << 20, ObjectAccess::PUBLISH);
@@ -177,6 +196,28 @@ TEST_P(ObjectStoreWriteTest, DirectoryPublishesControlFilesOnlyWhenEnabled) {
   auto applied = ro->readPublished("STATE");
   ASSERT_TRUE(applied);
   EXPECT_EQ("three", applied->bytes);
+}
+
+TEST(ObjectUploadTest, CompletedMultipartIsVerifiedWithoutResendingParts) {
+  RamObjectStore store;
+  RAMDir dir;
+  std::string data((8 << 20) + 5, 'a');
+  dir.publishFile("source", bytes(data), Directory::PublishMode::CREATE_ONLY);
+  auto source = dir.openSource("source");
+  UploadBudget onePart(objectUploadPartBytes(data.size())); // Serializes the parts.
+  UploadCheck check;
+  check.budget = &onePart;
+  std::vector<uint64_t> confirmed;
+  check.confirmed = [&](uint64_t size) { confirmed.push_back(size); };
+  uploadObject(store, "file", *source, {}, check);
+  EXPECT_EQ((std::vector<uint64_t>{8 << 20, 5}), confirmed);
+  store.takeRequests();
+  confirmed.clear();
+  uploadObject(store, "file", *source, {}, check);
+  const auto requests = store.takeRequests();
+  ASSERT_EQ(1u, requests.size());
+  EXPECT_EQ(RamObjectStore::CHECKSUM, requests.front().operation);
+  EXPECT_EQ((std::vector<uint64_t>{data.size()}), confirmed);
 }
 
 TEST(ObjectUploadTest, ReadsBackOnlySmallObjectsWithoutAChecksum) {

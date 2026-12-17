@@ -334,6 +334,13 @@ std::vector<std::string> TenantCatalog::incarnations(std::string_view name) {
 
 std::string TenantCatalog::reserve(std::string_view name, std::string_view sourceId, bool exclusive) {
   auto lock = transition();
+  auto reserved = reserveEntry(name, sourceId, exclusive);
+  IncarnationState::create(*directory(reserved));
+  return reserved;
+}
+
+std::string TenantCatalog::reserveEntry(std::string_view name, std::string_view sourceId, bool exclusive) {
+  auto lock = transition();
   Collections::validateName(name);
   if (!sourceId.empty()) incarnationNumber(sourceId);
   std::string reserved;
@@ -356,7 +363,6 @@ std::string TenantCatalog::reserve(std::string_view name, std::string_view sourc
     state.entries.push_back({reserved, std::string(name), "reserved", node});
     return true;
   });
-  IncarnationState::create(*directory(reserved));
   return reserved;
 }
 

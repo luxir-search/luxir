@@ -4,6 +4,7 @@
 
 #include "luxir/store/DirectoryFactory.h"
 #include "luxir/store/object/Crc64Nvme.h"
+#include "luxir/util/Signal.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -191,7 +192,15 @@ ObjectStore::Mutation RamObjectStore::put(std::string_view key, std::span<const 
   checkStop(stop);
   state->request(lock, *closing, PUT, key, 0, bytes.size());
   checkStop(stop);
-  return state->install(key, std::string((const char*)bytes.data(), bytes.size()), condition);
+  PutAttempt attempt{key, bytes, condition};
+  lock.unlock();
+  if (Signal::emit("ramObjectBeforePut", this, &attempt)) return {Outcome::UNKNOWN, {}};
+  lock.lock();
+  checkStop(stop);
+  auto result = state->install(key, std::string((const char*)bytes.data(), bytes.size()), condition);
+  lock.unlock();
+  if (result.outcome == Outcome::APPLIED && Signal::emit("ramObjectAfterPut", this, &attempt)) return {Outcome::UNKNOWN, {}};
+  return result;
 }
 
 ObjectStore::Upload RamObjectStore::beginUpload(std::string_view key, std::stop_token stop) {

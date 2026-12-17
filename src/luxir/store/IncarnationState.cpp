@@ -18,7 +18,7 @@ void durable(Directory& dir) {
 
 std::optional<IncarnationState> writeOnce(Directory& dir, IncarnationState::Value value,
                                          const Directory::PublishCondition& condition) {
-  auto bytes = glz::write_json(value).value();
+  auto bytes = IncarnationState::encode(value);
   std::optional<Directory::PublicationVersion> version;
   try {
     version = dir.publishFile("STATE", std::as_bytes(std::span(bytes)), condition);
@@ -39,18 +39,20 @@ void increment(uint64_t& value) {
   value++;
 }
 
-IncarnationState decode(Directory::Publication publication) {
-  IncarnationState::Value value;
-  if (glz::read_json(value, publication.bytes) || !value.rev || value.owner.empty()) {
-    throw std::runtime_error("invalid incarnation STATE");
-  }
-  return {std::move(value), std::move(publication.version)};
-}
-
 std::string failureMessage(const std::exception_ptr& failure) {
   try { std::rethrow_exception(failure); }
   catch (...) { return currentExceptionInfo(ErrorKind::INTERNAL).message; }
 }
+}
+
+std::string IncarnationState::encode(const Value& value) { return glz::write_json(value).value(); }
+
+IncarnationState IncarnationState::decode(Directory::Publication publication) {
+  Value value;
+  if (glz::read_json(value, publication.bytes) || !value.rev || value.owner.empty()) {
+    throw std::runtime_error("invalid incarnation STATE");
+  }
+  return {std::move(value), std::move(publication.version)};
 }
 
 std::optional<IncarnationState> IncarnationState::read(Directory& dir) {
@@ -79,7 +81,7 @@ std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view ti
   auto next = value;
   increment(next.rev);
   next.tip = tip;
-  const auto bytes = glz::write_json(next).value();
+  const auto bytes = encode(next);
   const auto payload = std::as_bytes(std::span(bytes));
   const auto condition = Directory::PublishCondition::match(version);
   bool refused = false;

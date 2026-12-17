@@ -7,6 +7,7 @@
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/store/object/Crc64Nvme.h"
 #include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/store/object/ObjectUpload.h"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -617,6 +618,27 @@ TEST_F(S3IntegrationTest, ReadsHaveSlotsWhileAnUploadIsActiveAndCancelable) {
   EXPECT_EQ(std::future_status::timeout, sending.wait_for(0s));
   stop.request_stop();
   EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, sending.get().outcome);
+}
+
+TEST_F(S3IntegrationTest, CancellingMultipartUploadSendsAbort) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  S3FaultProxy proxy(options.endpoint);
+  S3ObjectStore store(via(proxy));
+  RAMDir dir;
+  std::string data((8 << 20) + 5, 'a');
+  dir.publishFile("source", std::as_bytes(std::span(data)), Directory::PublishMode::CREATE_ONLY);
+  std::stop_source stop;
+  UploadBudget onePart(objectUploadPartBytes(data.size())); // Serializes the parts.
+  UploadCheck check;
+  check.budget = &onePart;
+  check.confirmed = [&](uint64_t size) {
+    EXPECT_EQ(8u << 20, size);
+    stop.request_stop();
+  };
+  auto key = prefix + "cancelled-parts";
+  EXPECT_THROW(uploadObject(store, key, *dir.openSource("source"), stop.get_token(), check), ObjectStoreError);
+  EXPECT_EQ(4u, proxy.requests()); // HEAD, begin, first part, and abort.
+  EXPECT_FALSE(fixture->probe(key));
 }
 
 TEST(S3ObjectStoreTest, WriteErrorsKeepCredentialsAndPayloadOutOfDiagnostics) {

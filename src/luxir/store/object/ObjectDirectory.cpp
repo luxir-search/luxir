@@ -133,6 +133,10 @@ std::string ObjectDirFactory::directoryPrefix(StorageRoot root, std::string_view
   return relative.empty() ? prefix : prefix + relative + '/';
 }
 
+std::string ObjectDirFactory::objectKey(std::string_view path, std::string_view name) const {
+  return ObjectDirectory(store, directoryPrefix(StorageRoot::AUTHORITATIVE, path), identity, maxWholeBytes, access, stop).key(name);
+}
+
 std::shared_ptr<Directory> ObjectDirFactory::directory(StorageRoot root, std::string_view path, ViewOptions) {
   if (root == StorageRoot::NODE_PRIVATE) throw ReadOnlyError("object storage has no node-private directory");
   return std::make_shared<ObjectDirectory>(store, directoryPrefix(root, path), identity, maxWholeBytes, access, stop);

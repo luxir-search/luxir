@@ -452,6 +452,18 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.system) systemStats(r, *stats.system);
   if (stats.host) hostStats(r, *stats.host);
   if (stats.scrub) scrub(r, *stats.scrub);
+  if (stats.bucket_sync) {
+    const auto& sync = *stats.bucket_sync;
+    auto gauge = [&](std::string_view measure, double value, std::string_view labels = {}) {
+      r.gauge("luxir_bucket_sync", "Bucket snapshot synchronization status.", value,
+              join(PrometheusText::label("measure", measure), labels));
+    };
+    gauge("local_generation", (double)sync.local_generation);
+    gauge("bucket_generation", (double)sync.bucket_generation);
+    gauge("bytes_pending", (double)sync.bytes_pending);
+    if (sync.seconds_since_in_sync) gauge("seconds_since_in_sync", *sync.seconds_since_in_sync);
+    gauge("state", 1, PrometheusText::label("state", sync.state));
+  }
   r.counter("luxir_multiterm_expansion_refills_total", "Process-wide multi-term expansion refills.", (double)stats.multiterm_expansion_refills);
   r.gauge("luxir_stats_duration_seconds", "Time gathering this response, excluding serialization and transmission.", stats.duration_seconds);
   return out.str();

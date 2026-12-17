@@ -853,6 +853,14 @@ struct ScrubStats {
   uint64_t errors = 0;
   uint64_t last_pass_end = 0;
 };
+struct BucketSyncStatus {
+  uint64_t local_generation = 0;
+  uint64_t bucket_generation = 0;
+  uint64_t bytes_pending = 0;
+  std::optional<double> seconds_since_in_sync;
+  std::string_view state;
+  std::string_view last_error;
+};
 struct StatsResponse {
   std::optional<StatsTotals> totals;
   std::span<const CollectionStats> collections;
@@ -863,6 +871,7 @@ struct StatsResponse {
   std::optional<HostStats> host;
   double duration_seconds = 0;
   std::optional<ScrubStats> scrub;
+  std::optional<BucketSyncStatus> bucket_sync;
 };
 struct CacheControlRequest {
   std::string_view collection;

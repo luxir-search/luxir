@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Stats.h"
+#include "BucketSyncer.h"
 #include "luxir/query/QueryStats.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/ProcessAllocator.h"
@@ -346,6 +347,11 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     // Atomics and allocator statistics only: cheap enough to poll.
     fillServiceStats(node, response.service.emplace(), resource);
     fillMemoryStats(node, response.memory.emplace());
+    if (auto syncer = node.getBucketSyncer()) {
+      auto status = syncer->status();
+      response.bucket_sync = api::BucketSyncStatus{status.local, status.remote, status.pending, status.secondsBehind,
+                              api::build::arenaStr(resource, status.state), api::build::arenaStr(resource, status.error)};
+    }
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,
                         request.host ? &response.host.emplace() : nullptr,

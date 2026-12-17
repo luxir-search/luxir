@@ -240,9 +240,16 @@ struct ReplicationConfig {
   void validate() const;
 };
 
+struct BucketSyncConfig {
+  std::map<std::string, std::string> options; // S3 target options, separate from local storage.
+  int64_t interval_ms = 10'000;
+  bool enabled() const { return !options.empty(); }
+};
+
 struct LuxirConfig {
   NodeConfig node;
   ReplicationConfig replication;
+  BucketSyncConfig bucket_sync;
   // Serve an existing data directory without owning it: the write lock is not taken,
   // nothing is written, and every mutating request is rejected.  Lets a second process
   // query a directory another instance is writing.  The view is the commit that was
