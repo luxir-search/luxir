@@ -46,6 +46,8 @@ class ExprStatsOp : public SearchOp {
   // True after this op has received its final producer field span.
   bool fieldsBound = false;
   const DenseFacetStateOps* denseFacetState = nullptr;
+  // Some state merges to a result that depends on the merge order: fold a state
+  // per segment in segment order (Calc<true>), so that no schedule shows.
   bool orderSensitive = false;
   // Followers use the producer set and bound fields of this leader.
   ExprStatsOp* producerLeader = nullptr;
@@ -273,6 +275,16 @@ public:
     }
   }
 
+  // Whether per-segment states of the producer merge to the same result in
+  // any order: extremes, cardinality, and integer (or decimal)
+  // sums and averages. A floating sum rounds by the order of its merges.
+  static bool mergesExactly(const AggregateProducer& producer) {
+    if (producer.function == nullptr) return false;
+    std::string_view name = producer.function->name;
+    if (name == "min" || name == "max" || name == "cardinality") return true;
+    return (name == "sum" || name == "avg") && producer.input->root().type != ValueType::DOUBLE;
+  }
+
   bool shareProducersFrom(ExprStatsOp& leader) {
     assert(!producerLeader && members.empty() && !leader.producerLeader && &leader != this);
     if (view != leader.view || inputDomain != leader.inputDomain) return false;
@@ -292,7 +304,7 @@ public:
     SearchOp::init();
     denseFacetState = resolveDenseFacetState();
     orderSensitive = std::ranges::any_of(aggregate.producers, [](const AggregateProducer& producer) {
-      return producer.resolved.state.orderSensitive;
+      return producer.resolved.state.orderSensitive || !mergesExactly(producer);
     });
     planColumnWalks();
   }
@@ -335,6 +347,17 @@ public:
     int32_t tail = maxDoc % NumColumnFormat::LEAF_ZONE_SIZE;
     return tail != 0 && docs.size() >= (size_t)tail
         && docs[docs.size() - tail] == maxDoc - tail && docs.back() == maxDoc - 1;
+  }
+
+  // A binding owns its accumulators and binds immutable columns per call, so
+  // bindings may run side by side, and one binding may take its segments at
+  // once: its states merge exactly in any order, or the merge driver folds a
+  // state per segment in segment order, as a serial pass does too
+  // (orderSensitive).
+  // Input-domain variants hold per-segment query state, so they stay serial.
+  FacetBucketConcurrency facetBucketConcurrency() const override {
+    return facetBucketSegmentLocal() && inputDomain == nullptr
+        ? FacetBucketConcurrency::ANY : FacetBucketConcurrency::SERIAL;
   }
 
   // Try the field record first, then the column index. Only a contributing
