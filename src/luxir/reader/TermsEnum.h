@@ -345,7 +345,7 @@ public:
   /// sumTotalTermFreq is a field-level stat:
   /// termFreq is the number of times the term appears in a single document.
   /// totalTermFreq is the number of times the term appears across all documents in this segment.
-  /// sumTotalTermFreq is the sum of totalTermFreq for all terms in this field (i.e. number of tokens indexed)
+  /// Sum of totalTermFreq for all terms: token counts for text, posting codes for sparse vectors.
   int64_t sumTotalTermFreq() const {
     return totals.sumTotalTermFreq;
   }

@@ -955,7 +955,7 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
       fresh->stats.sumDocFreq += header.indexedTotals.sumDocFreq;
       fresh->stats.sumTotalTermFreq += header.indexedTotals.sumTotalTermFreq;
       fresh->segFlags |= header.segFlags;
-      fresh->normFreeText |= FieldType::storage(header.type) == FieldType::Storage::TEXT
+      fresh->normFreeText |= header.type == FieldType::TEXT
           && (header.flags & FieldType::INDEX_DOCS) && !header.parts.has(FieldPart::NORMS);
     }
     if (entry->totals.compare_exchange_strong(totals, fresh.get(),
@@ -970,6 +970,10 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
 
 const Similarity::FieldStats& IndexReader::FieldSegments::stats() const {
   return totals().stats;
+}
+
+FieldType::Type IndexReader::FieldSegments::type() const {
+  return totals().type;
 }
 
 uint8_t IndexReader::FieldSegments::segFlags() const {

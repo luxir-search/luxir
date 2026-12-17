@@ -220,6 +220,9 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
   if (auto* reason = FieldType::typeParametersError(type, header.typeParameters)) errors.invalid(reason);
   if (flags & FieldType::SCHEMA_ROLES) errors.invalid("schema role in field flags");
   if (flags & ~FieldType::KNOWN_FLAGS) errors.invalid("unknown flags");
+  if (type == FieldType::SPARSE_VECTOR && flags != SparseVectorFieldType::FLAGS) {
+    errors.invalid("invalid sparse vector flags");
+  }
   auto level = flags & FieldType::INDEX_DOCS_FREQS_POSITIONS;
   if (level && level != FieldType::INDEX_DOCS && level != FieldType::INDEX_DOCS_FREQS
       && level != FieldType::INDEX_DOCS_FREQS_POSITIONS) errors.invalid("invalid postings level");

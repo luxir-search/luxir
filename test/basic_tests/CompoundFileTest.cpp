@@ -131,7 +131,7 @@ TEST_F(CompoundFileTest, TermIndexChargedUntilEndField) {
     return true;
   });
   TextWriter writer(postings);
-  writer.startField(SpaceOrdinal::ROOT, postings.copyTerm("body"), FieldType::INDEX_DOCS);
+  writer.startField(SpaceOrdinal::ROOT, postings.copyTerm("body"), FieldType::INDEX_DOCS, FieldType::TEXT);
   constexpr int count = 100'000;
   char buffer[129] = {};
   PackedTerm term(buffer, sizeof(buffer) - 1);

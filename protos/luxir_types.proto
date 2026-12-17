@@ -420,6 +420,7 @@ message Query {
     DisMaxQuery dis_max = 25;       // best query score plus tie times the other scores
     PluginQuery plugin = 26;        // a query type registered by a compiled-in plugin
     ToParentQuery to_parent = 27;   // reduces child matches onto their owners
+    SparseQuery sparse = 29;        // sparse dot-product query
   }
 }
 
@@ -663,6 +664,16 @@ message AnyOfQuery {
 message PluginQuery {
   string name = 1;
   map<string, Val> params = 2;
+}
+
+// Dot product over a sparse_vector field. Supply either a nonempty query map
+// or nonempty parallel arrays. Weights are finite and nonnegative. Dimensions
+// must be unique, including dimensions with zero weight.
+message SparseQuery {
+  string field = 1; // The sparse_vector field to search.
+  map<string, float> query = 2; // Dimension names and their query weights.
+  repeated uint32 indices = 3; // Dimension ids, equivalent to their shortest decimal names.
+  repeated float values = 4; // Query weights in the same order as indices.
 }
 
 // Matches documents whose field value falls in the given range.  All bounds
@@ -2777,20 +2788,21 @@ message FieldDef {
     LONG_RANGE = 18;   // int64 endpoints
     DOUBLE_RANGE = 19; // double endpoints
     DATE_RANGE = 20;   // DATE endpoints (epoch millis, ISO-8601 or date math)
+    SPARSE_VECTOR = 10; // learned sparse weights (SPLADE, BGE-M3)
   }
   optional FieldClass type = 2; // required unless inherited from parent
 
   // Index acceleration. Numeric Match/Range and geographic predicates can
-  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP require MATCH;
-  // STRING columns alone do not provide term-query support.
+  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR require MATCH.
   enum IndexMode {
     NONE = 0;    // no index
-    MATCH = 1;   // term index for STRING/TEXT/ID, including term ranges
+    MATCH = 1;   // term or dimension index
     RANGE = 2;   // numeric Match/Range, GEO_POINT or range-field predicates; requires column=true
   }
 
-  // Unset inherits, falling back to MATCH for STRING/TEXT/ID and NONE
-  // for other types. Other type/mode combinations are rejected.
+  // Unset inherits, falling back to MATCH for STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR, and NONE for other types.
   optional IndexMode index = 3;
 
   optional bool column = 4;      // store values in a per-field column

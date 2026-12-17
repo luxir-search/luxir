@@ -880,6 +880,80 @@ A bare JSON string is sugar for `expr.q`. Variables are substituted as values,
 not parsed as query syntax. See [Query language](query-language.md) for the full
 grammar and the function-call subset.
 
+## Sparse vector
+
+The `sparse` arm ([`SparseQuery`](../reference/protobuf.md#message-luxir.sparsequery))
+computes a dot product over a `sparse_vector` field. It can search learned sparse
+representations such as SPLADE, BGE-M3, and BM42.
+
+### Schema and document values
+
+Declare the field with `{"fields":{"splade":"sparse_vector"}}` or use the field
+definition object `{"type":"sparse_vector"}`. The field uses `index: "match"`.
+The schema rejects other index modes, `stored: true`, `multi`, `column: true`,
+`norms`, `index_options`, `long_terms`, analyzers, normalizers, and variants
+on or of a sparse field.
+
+Each document supplies an object mapping dimension names to weights, or an
+object with exactly two arrays, `indices` and `values`:
+
+```json
+{"id":"1", "splade":{"104":1.42, "2050":0.85}}
+{"id":"2", "splade":{"indices":[104,2050], "values":[1.42,0.85]}}
+```
+
+Documents and queries must use the same vocabulary. A string key is used
+verbatim. An integer id uses its shortest decimal text, so id `104` and
+token `"104"` are the same dimension. Token `"0104"` is a distinct dimension.
+Ids must fit `uint32` (0 through 4294967295). Scalar weights named `"indices"`
+or `"values"` are ordinary map entries.
+
+Weights must be finite and nonnegative. Empty keys, keys longer than 255
+bytes, out-of-range indices, and unequal array lengths are errors even when an
+associated weight is zero. Valid zero weights are omitted, and a dimension
+with more than one nonzero weight is an error. An empty object, empty parallel arrays, and an all-zero vector
+are present for `exists`. A `null` value is absent.
+
+Positive document weights round to IEEE 754 binary16 (nearest, ties to even).
+Values that would round to zero clamp to the smallest positive binary16 value
+(`2^-24`). Values above 65504 clamp to 65504.
+
+### Query syntax and scoring
+
+Supply a nonempty `query` map or parallel `indices` and `values` arrays:
+
+```json
+{"sparse":{"field":"splade", "query":{"104":1.5,"2050":0.5}}}
+```
+
+```json
+{"sparse":{"field":"splade", "indices":[104,2050], "values":[1.5,0.5]}}
+```
+
+The same dimension and weight validation applies to queries, except that a
+repeated dimension is an error whatever its weights. Protobuf represents
+explicitly empty maps and arrays the same way as omitted ones. A request without
+either form containing entries is an error. A valid query with all weights zero
+matches no documents. The target field must have type `sparse_vector`.
+
+The score sums query weight times document weight over shared dimensions.
+Query weights are float32, and document weights use the binary16 precision
+described above. Block and group maxima give exact per-dimension score bounds,
+which the MaxScore and WAND routes use to prune.
+
+A `match` query searches one exact dimension and scores it the same as a
+`sparse` query with weight 1. `any_of` tests dimension membership with a constant
+score. Both take keys verbatim and render JSON integer values as decimal text.
+`exists` tests whether the document supplied a vector. Explicit `multi_match`
+fields and field-qualified exact values in `simple_query` use the same
+one-dimension match. When `simple_query` sees prefix or fuzzy syntax on a
+sparse field, it treats the input as text over the default fields and warns.
+
+Sparse fields support these queries in boolean clauses and filters. `sparse`
+also composes with `boost`, nested child fields, and fusion. Sparse fields do
+not support prefix, pattern, fuzzy, phrase, free-text, or range queries,
+sorting, faceting, collapse, or value expressions.
+
 ## Vector and geo
 
 Vector and geographic queries use the same `Query` node and are documented
@@ -896,9 +970,9 @@ in their own guides:
 
 ## Limits
 
-- `knn`, `geo_box`, `geo_distance`, and `geo_polygon` are structured-only:
-  expression functions cannot currently represent vector or coordinate-list
-  arguments, so use the objects shown in the vector and geo guides.
+- `knn`, `sparse`, `geo_box`, `geo_distance`, and `geo_polygon` are structured-only:
+  expression functions cannot currently represent vector, sparse-map, or
+  coordinate-list arguments, so use the structured query objects.
 - New structured arms are not automatically callable from the query language
   until their expression behavior is declared.
 - `except_ops` routing is not accepted on Fusion filters or Fusion source

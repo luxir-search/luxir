@@ -628,6 +628,16 @@ struct FieldCompiler {
     IndexMode index = r.index;
     if (name == "_version_") return std::make_shared<IntFieldType>(name, 0);
     bool column = r.column;
+    if (r.type == FieldClass::SPARSE_VECTOR) {
+      auto reject = [&](std::string_view option) {
+        throw SchemaError(std::format("{} is not supported for sparse_vector fields (field: {})", option, name));
+      };
+      if (column) reject("column=true");
+      if (logical.stored) reject("stored=true");
+      if (logical.hasMulti) reject("multi");
+      if (r.hasIndex && index != IndexMode::MATCH) reject("index other than match");
+      if (logical.variants) reject("variants");
+    }
     using MultiMode = api::FieldDef::MultiMode;
     MultiMode mode = resolveMultiMode(logical.multi, r.type, !derived, name);
     bool stored = logical.stored;
@@ -836,6 +846,9 @@ struct FieldCompiler {
       case FieldClass::DATE_RANGE:
         ft = std::make_shared<RangeFieldType>(name, FieldType::DATE, flags);
         break;
+      case FieldClass::SPARSE_VECTOR:
+        ft = std::make_shared<SparseVectorFieldType>(name);
+        break;
       case FieldClass::VECTOR: {
         // VECTOR is always fixed-size (every value in a segment must share dims).
         // dims may be 0, meaning "infer from first indexed value".
@@ -905,7 +918,7 @@ struct FieldCompiler {
         throw SchemaError("Unsupported type for field: " + std::string(name));
     }
 
-    switch (r.longTerms.value_or(LongTerms::HASH128)) {
+    if (r.longTerms) switch (*r.longTerms) {
       case LongTerms::HASH128: ft->longTerms = TermPolicy::HASH128; break;
       case LongTerms::TRUNCATE: ft->longTerms = TermPolicy::TRUNCATE; break;
       case LongTerms::REJECT: ft->longTerms = TermPolicy::REJECT; break;
@@ -1337,6 +1350,9 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         }
         auto branch = physicalSettings(name, def, parent, analyzers);
         validateDirectProps({name, def, false}, branch);
+        if (branch.type == FieldClass::SPARSE_VECTOR) {
+          throw SchemaError("variants cannot have type sparse_vector: " + name);
+        }
         if (branch.type == FieldClass::ID) throw SchemaError("variant cannot have type id: " + name);
         if (shapeFamily(branch.type) != logical->shape) {
           throw SchemaError("variant must have the primary's shape family: " + name);
@@ -1604,7 +1620,7 @@ std::vector<std::string> Schema::searchableFields(
   auto termTarget = [](FieldType& type) {
     auto storage = FieldType::storage(type.type());
     return type.indexed() && type.supports(FieldType::MATCH)
-        && (storage == FieldType::Storage::TERMS || storage == FieldType::Storage::TEXT);
+        && (storage == FieldType::Storage::TERMS || type.type() == FieldType::TEXT);
   };
   std::vector<std::string> names;
   for (auto root : roots) {

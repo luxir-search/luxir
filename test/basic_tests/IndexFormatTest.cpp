@@ -44,8 +44,8 @@ namespace {
 // The digest of the reference index written by IndexFormat::VERSION. A byte
 // change requires reviewing the format version. Writer choices among layouts
 // already supported by that version can change the digest within the version.
-constexpr uint64_t kReferenceVersion = 27;
-constexpr uint64_t kReferenceDigest = 0x502be0786e5143f1;
+constexpr uint64_t kReferenceVersion = 28;
+constexpr uint64_t kReferenceDigest = 0xca0cb979c75f7ca6;
 
 constexpr IdFilter::Options REFERENCE_ID_FILTER = {.kind = IdFilter::Kind::BLOOM};
 
@@ -71,6 +71,7 @@ void buildReferenceIndex(CollectionHelper& ch) {
   auto& quantized = schema.field("vector_sq8");
   quantized.type = api::FieldDef::FieldClass::VECTOR;
   quantized.encoding = api::VectorEncoding::SQ8;
+  schema.field("sv").type = api::FieldDef::FieldClass::SPARSE_VECTOR;
   schema.set(ch.collection());
   // Writers leave the id filter out by default; the reference covers it.
   ch.getIndexWriter()->idFilterOptions = REFERENCE_ID_FILTER;
@@ -90,8 +91,8 @@ void buildReferenceIndex(CollectionHelper& ch) {
   }, UpdateMessage::COMMIT).success);
   CollectionHelper::UpdateBuilder range;
   for (std::string_view json : {
-      R"({"id":"range","interval_value":{"gte":-9223372036854775808,"lte":9223372036854775807}})",
-      R"({"id":"range_point","interval_value":{"gte":0,"lte":0}})"}) {
+      R"({"id":"range","interval_value":{"gte":-9223372036854775808,"lte":9223372036854775807},"sv":{"indices":[2,10],"values":[0.25,1.625]}})",
+      R"({"id":"range_point","interval_value":{"gte":0,"lte":0},"sv":{}})"}) {
     range.addRaw([json](api::Map& doc, std::pmr::memory_resource& mr) {
       ASSERT_TRUE(api::read_json(doc, json, mr));
     });
@@ -260,7 +261,7 @@ TEST_F(IndexFormatTest, referenceIndexBytesMatchFormatVersion) {
 TEST_F(IndexFormatTest, serialRootMergeBytesMatchReference) {
   auto digest = buildMergedReferenceDigest();
   ASSERT_EQ(digest, buildMergedReferenceDigest()) << "the serial merge is not deterministic";
-  EXPECT_EQ(0xeaa142bc9b906475ULL, digest) << std::format("merged digest {:#x}", digest);
+  EXPECT_EQ(0x9b2536bde4e4f4f7ULL, digest) << std::format("merged digest {:#x}", digest);
 }
 
 TEST_F(IndexFormatTest, otherFormatVersionFailsToLoad) {
@@ -381,6 +382,13 @@ TEST_F(IndexFormatTest, catalogSurvivesPublicationDeleteAndMerge) {
   const auto* number = output.postingsReader().fieldInfo("n_i");
   ASSERT_NE(nullptr, number);
   EXPECT_EQ(22, number->scalarBounds()->min);
+}
+
+TEST_F(IndexFormatTest, sparsePresenceRequiresFixedFlags) {
+  // Name, type, flags, parts, segment flags, docs with field.
+  const char record[] = {2, 's', 'v', (char) FieldType::SPARSE_VECTOR, 0, 0, 0, 1};
+  expectCorrupt([&] { FieldRecordCodec::fieldHeader(record, 1); },
+                "invalid field record", "invalid sparse vector flags");
 }
 
 TEST_F(IndexFormatTest, malformedSegmentMetadataThrows) {

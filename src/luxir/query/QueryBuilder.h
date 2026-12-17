@@ -270,7 +270,7 @@ private:
     const auto& field = target.physicalName;
     FieldType& fieldType = *target.fieldType;
     if (fieldType.type() != FieldType::Type::TEXT) {
-      throw std::runtime_error(std::format("Phrase query on non-text field: {}", field));
+      throw RequestError(std::format("Phrase query on non-text field: {}", field));
     }
     return (TextFieldType&)fieldType;
   }
@@ -315,7 +315,7 @@ private:
   }
 
   void requireTextForAnalyzer(const ResolvedFieldHandle& target) {
-    if (analyzer && FieldType::storage(target.fieldType->type()) != FieldType::Storage::TEXT) {
+    if (analyzer && target.fieldType->type() != FieldType::TEXT) {
       throw RequestError(std::format(
           "Match 'analyzer' applies only to text fields; field '{}' is not text",
           target.physicalName), "invalid_analyzer");
@@ -474,12 +474,9 @@ public:
       const ResolvedFieldHandle& target, ValueSequence values,
       bool preserveInputOrder = false) {
     auto field = poolCopy(target.physicalName);
-    if (values.empty()) {
-      return CanonicalValueSet(target);
-    }
-
     FieldType& fieldType = *target.fieldType;
     fieldType.requireCapability(FieldType::ANY_OF, "any_of", field);
+    if (values.empty()) return CanonicalValueSet(target);
     if (FieldType::isNumericColumn(fieldType.type())) {
       std::vector<int64_t> encoded;
       encoded.reserve(values.size());
@@ -926,8 +923,8 @@ private:
       return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
     }
     auto value = window.lo;
-    switch (FieldType::storage(fieldType.type())) {
-      case FieldType::Storage::TEXT: {
+    switch (fieldType.type()) {
+      case FieldType::TEXT: {
         auto terms = caseInsensitive ? analyzeText<false>(target, value) : analyzeText(target, value);
         if (terms.empty()) return matchNoDocs();
         if (!caseInsensitive) {
@@ -956,7 +953,11 @@ private:
         for (size_t i = 0; i < terms.size(); i++) clauses[i] = makeTerm(terms[i]);
         return combineAnalyzedClauses(clauses, op, minMatch);
       }
-      case FieldType::Storage::TERMS:
+      case FieldType::SPARSE_VECTOR:
+        return pool.make<TermQuery>(field, value, boost);
+      case FieldType::STRING:
+      case FieldType::ID:
+      case FieldType::IP:
         if (caseInsensitive) {
           checkIndexedField("Match", target);
           return makeCaseInsensitiveTerm(AutomatonQuery::Kind::MATCH, target, field,
@@ -964,7 +965,7 @@ private:
         }
         return pool.make<TermQuery>(field, normalizeLiteral(target, value, true), boost);
       default:
-        throw std::logic_error("Unhandled match storage");
+        throw std::logic_error("Unhandled match field type");
     }
   }
 

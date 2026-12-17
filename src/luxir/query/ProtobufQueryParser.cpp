@@ -36,6 +36,7 @@
 #include "luxir/query/PluginQueryBase.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/RescoreQuery.h"
+#include "luxir/schema/SparseDimensions.h"
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/SimpleQueryParser.h"
 #include "luxir/query/TermQuery.h"
@@ -189,7 +190,7 @@ luxir::Query* ProtobufQueryParser::parsePhrase(const luxir::api::PhraseQuery& ph
   if (!positions.empty()) {
     throw std::runtime_error("Phrase query has 'positions' but no terms");
   }
-  return builder.matchNoDocs();
+  return builder.createPhraseFromTerms(target, {}, {}, phraseQuery.slop);
 }
 
 luxir::Query* ProtobufQueryParser::parsePrefix(const luxir::api::PrefixQuery& prefixQuery, const ResolvedFieldHandle& target) {
@@ -516,7 +517,7 @@ Query* ProtobufQueryParser::parseLeaf(const Leaf& leaf, Lower&& lower) {
   constexpr auto op = [] {
     if constexpr (std::is_same_v<Leaf, api::RangeQuery> || std::is_same_v<Leaf, api::AnyOfQuery>) return OpClass::VALUE;
     else if constexpr (std::is_same_v<Leaf, api::ExistsQuery>) return OpClass::EXISTS;
-    else if constexpr (std::is_same_v<Leaf, api::KnnQuery>
+    else if constexpr (std::is_same_v<Leaf, api::KnnQuery> || std::is_same_v<Leaf, api::SparseQuery>
         || std::is_same_v<Leaf, api::GeoBoxQuery> || std::is_same_v<Leaf, api::GeoDistanceQuery>
         || std::is_same_v<Leaf, api::GeoPolygonQuery>) return OpClass::PRIMARY;
     else return OpClass::SEARCH;
@@ -733,6 +734,51 @@ luxir::Query* ProtobufQueryParser::parseDisMax(const luxir::api::DisMaxQuery& qu
   return luxir::DisMaxQuery::make(pool, parseQueryList(query.queries), tie);
 }
 
+luxir::Query* ProtobufQueryParser::parseSparse(const api::SparseQuery& query, const ResolvedFieldHandle& target) {
+  if (target.fieldType->type() != FieldType::SPARSE_VECTOR) {
+    throw RequestError(std::format("sparse requires a sparse_vector field: {}", target.physicalName));
+  }
+  auto field = api::build::arenaStr(pool, target.physicalName);
+  const bool hasMap = !query.query.empty();
+  const bool hasArrays = !query.indices.empty() || !query.values.empty();
+  if (hasMap == hasArrays) {
+    throw RequestError("sparse requires either a nonempty query map or nonempty indices and values arrays");
+  }
+  if (query.indices.size() != query.values.size()) {
+    throw RequestError("sparse indices and values must have equal length");
+  }
+
+  std::vector<std::pair<std::string_view, float>> entries;
+  entries.reserve(hasMap ? query.query.size() : query.indices.size());
+  auto add = [&](std::string_view term, float weight) {
+    term = sparse::checkTerm<RequestError>(term, field);
+    weight = sparse::checkWeight<RequestError>(weight, field);
+    entries.emplace_back(api::build::arenaStr(pool, term), weight);
+  };
+  if (hasMap) {
+    for (const auto& [key, weight] : query.query) add(key, weight);
+  } else {
+    char buf[coerce::TEXT_BUF_SIZE];
+    for (size_t i = 0; i < query.indices.size(); ++i) {
+      add(sparse::term(query.indices[i], buf), query.values[i]);
+    }
+  }
+  auto dimension = &std::pair<std::string_view, float>::first;
+  std::ranges::sort(entries, {}, dimension);
+  if (std::ranges::adjacent_find(entries, {}, dimension) != entries.end()) {
+    throw RequestError(std::format("Field '{}': duplicate sparse vector dimension", field));
+  }
+  std::vector<Query*> clauses;
+  clauses.reserve(entries.size());
+  for (auto [term, weight] : entries) {
+    if (weight != 0.0f) clauses.push_back(pool.make<TermQuery>(field, term, weight));
+  }
+  if (clauses.empty()) return pool.make<MatchNoDocsQuery>();
+  if (clauses.size() == 1) return clauses.front();
+  std::span<Query*> none;
+  return pool.make<BooleanQuery>(none, pool.copy_span(std::span(clauses)), none, none);
+}
+
 luxir::Query* ProtobufQueryParser::parsePlugin(const luxir::api::PluginQuery& query) {
   const auto& [name, def] = QueryRegistry::global().require(query.name);
   PluginQueryContext ctx(context, name, ParamReader(name, query.params),
@@ -789,6 +835,7 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery) {
     },
     [&](const luxir::api::MultiMatchQuery& m) -> luxir::Query* { return parseMultiMatch(m); },
     [&](const luxir::api::DisMaxQuery& d) -> luxir::Query* { return parseDisMax(d); },
+    [&](const luxir::api::SparseQuery& s) -> luxir::Query* { return parseLeaf(s, [&](const auto& target) { return parseSparse(s, target); }); },
     [&](const luxir::api::PluginQuery& p) -> luxir::Query* { return parsePlugin(p); },
     // Unset oneof selects all documents, same as the explicit `all` arm.
     [&](std::monostate) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },
