@@ -283,6 +283,15 @@ cmake --build --preset gcc-release
 ./build/gcc-release/bin/luxir
 ```
 
+In every preset, luxir_test and the generated proto code get line tables
+(`-g1`) rather than full debug info, which keeps test objects and the
+luxir_test link small. To inspect a test's local variables in a debugger,
+configure with `-DLUXIR_FULL_TEST_DEBUG_INFO=ON`.
+
+To build and run only the tests relevant to the current change while
+iterating, use `tools/affected-tests --run` (see its header for how it picks
+tests); run the whole suite before committing.
+
 Before committing memory-sensitive work, run the ASan build:
 
 The ASan presets use the instrumented dependencies in
