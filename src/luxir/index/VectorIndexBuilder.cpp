@@ -4,6 +4,7 @@
 #include "VectorIndexBuilder.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "EMeans.h"
 #include "MergeReservations.h"
 #include "MergeCostModel.h"
 #include "luxir/util/thread.h"
@@ -323,10 +324,19 @@ int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 1'000'000;
 std::atomic<int64_t> VectorIndexBuilder::ivfBuildCountForTests{0};
 std::atomic<int64_t> VectorIndexBuilder::ivfMergeBuildCountForTests{0};
 int64_t VectorIndexBuilder::ivfTrainingPointsPerCentroid = 100;
+VectorIndexBuilder::Trainer VectorIndexBuilder::ivfTrainer = VectorIndexBuilder::Trainer::EMEANS;
+double VectorIndexBuilder::ivfEMeansEpochs = 7;
+int32_t VectorIndexBuilder::ivfTrainingIterations = 10;
+int32_t VectorIndexBuilder::ivfTrainingSeed = 1234;
 size_t VectorIndexBuilder::ivfTrainingSampleMaxBytes = (size_t)2560 * 1024 * 1024;
 std::atomic<int64_t> VectorIndexBuilder::ivfLastTrainingVectorsForTests{0};
 size_t VectorIndexBuilder::ivfAddChunkBytes = 16 * 1024 * 1024;
 int64_t VectorIndexBuilder::ivfBuildMinRowsPerTask = 0;
+
+std::unique_ptr<faiss::IndexFlat> VectorIndexBuilder::newCoarseQuantizer(
+    int32_t dims, faiss::MetricType metric) {
+  return std::make_unique<PartitionedFlatQuantizer>(dims, metric, buildMinRowsPerTask(dims));
+}
 
 float VectorIndexBuilder::finishRaBitQCode(const float* x, const float* centroid, uint8_t* code,
                                            int32_t dims, int32_t bits, faiss::MetricType metric) {
@@ -597,7 +607,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   // stay unit) are preserved and centroid distances stay comparable across
   // segments of either codec.
   std::unique_ptr<VectorRotation> rotation;
-  auto quantizer = std::make_unique<PartitionedFlatQuantizer>(dims, metric, minRows);
+  auto quantizer = newCoarseQuantizer(dims, metric);
   std::unique_ptr<faiss::IndexIVF> index;
   if (rabitq) {
     rotation = std::make_unique<VectorRotation>(VectorRotation::FHT_KAC, dims, RABITQ_ROTATION_SEED);
@@ -640,10 +650,31 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   // controls that warning (not the clustering itself), so drop it to 1 on
   // the coarse quantizer (and the PQ, above) to keep that policy decision ours.
   index->cp.min_points_per_centroid = 1;
+  index->cp.niter = ivfTrainingIterations;
+  index->cp.seed = ivfTrainingSeed;
   if (rabitq) {
     // RaBitQuantizer::train is a no-op. IndexIVF::train would first assign
     // every sample row and allocate an equally large, unused residual copy.
-    index->train_q1(ntrain, training.data(), index->verbose, metric);
+    if (ivfTrainer != Trainer::LLOYD) {
+      // e-means lists, spherical for inner product as IndexIVF's k-means is
+      // (its constructor sets cp.spherical).  Its workspace is charged with
+      // the sample.
+      auto& lists = dynamic_cast<faiss::IndexFlat&>(*index->quantizer);
+      EMeans::Params params{.epochs = ivfEMeansEpochs, .seed = (uint64_t)ivfTrainingSeed,
+                            .spherical = metric == faiss::METRIC_INNER_PRODUCT,
+                            .revival = ivfTrainer == Trainer::EMEANS_MASS ? EMeans::Revival::MASS
+                                                                          : EMeans::Revival::REMOVAL_COST};
+      if (trainingRam) {
+        trainingRam.forceResize(trainingRam.size() + EMeans::workspaceBytes(ntrain, nlist, dims, params));
+      }
+      [[maybe_unused]] auto trained = EMeans::train(ntrain, training.data(), nlist, params, lists);
+      lists.is_trained = true;
+      LOG_TRACE("VectorIndexBuilder: e-means batch={} alpha0={} splits={} handed over={} reassigned={}",
+                trained.recipe.batchSize, trained.recipe.alpha0, trained.splits,
+                trained.handedOver, trained.reassigned);
+    } else {
+      index->train_q1(ntrain, training.data(), index->verbose, metric);
+    }
     index->is_trained = true;
   } else {
     // PQ bounds residual training at 256 * ksub rows, but at high dimensions

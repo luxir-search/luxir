@@ -246,6 +246,7 @@ TEST_F(OwnerKnnTest, approximateChannelsAndMixedReverseMapsUseOwnerUnits) {
       for (const auto& hit : ordinary) recalled += std::ranges::find(expected, hit) != expected.end();
       EXPECT_GE(recalled, (int)std::ceil(expected.size() * 0.8));
       for (auto extra : {R"(,"ivf":{"min_scan_fraction":1})", R"(,"refine_candidates":100000,"ivf":{"min_scan_fraction":1})"}) {
+        SCOPED_TRACE(std::format("view '{}' maps {} eligibility {} {}", view, maps, eligibility, extra));
         KnnQuery::Stats stats;
         SearchOverridesGuard guard(KnnQuery::statsForTests); KnnQuery::statsForTests = &stats;
         auto actual = search(view, field, 7, false, eligibility, extra);

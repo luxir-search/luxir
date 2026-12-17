@@ -17,6 +17,10 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/reader/PostingsReader.h"
 
+namespace faiss {
+struct IndexFlat;
+}
+
 namespace luxir {
 
 class IndexRamBudget;
@@ -69,6 +73,17 @@ public:
   // by the memory ceiling for the sample's in-memory copy. The codec training
   // floor still applies.
   static int64_t ivfTrainingPointsPerCentroid;
+  // How RaBitQ overlays train their lists: EMEANS (EMeans.h) with removal-cost
+  // revival, EMEANS_MASS with mass revival, or LLOYD, IndexIVF's own k-means.
+  // The last two are benchmark controls.  PQ overlays always train their lists
+  // and codebooks with IndexIVF::train.
+  enum class Trainer { LLOYD, EMEANS, EMEANS_MASS };
+  static Trainer ivfTrainer;
+  // Passes of e-means over the sample, Lloyd iterations of IndexIVF's list
+  // training (PQ, and RaBitQ under LLOYD), and the clustering seed of either.
+  static double ivfEMeansEpochs;
+  static int32_t ivfTrainingIterations;
+  static int32_t ivfTrainingSeed;
   static size_t ivfTrainingSampleMaxBytes;
   static std::atomic<int64_t> ivfLastTrainingVectorsForTests;
   // Add chunk input-byte target. Chunks also hold at least four row tasks
@@ -85,6 +100,11 @@ public:
   // amplitude stored beside the code. x and centroid are in the rotated space.
   static float finishRaBitQCode(const float* x, const float* centroid, uint8_t* code,
                                 int32_t dims, int32_t bits, faiss::MetricType metric);
+
+  // An empty coarse quantizer whose batch searches split rows across TBB
+  // tasks of the calling arena, as overlay builds train with.
+  static std::unique_ptr<faiss::IndexFlat> newCoarseQuantizer(int32_t dims,
+                                                              faiss::MetricType metric);
 
   // Seed of the RaBitQ random rotation.  Fixed so every overlay of a given
   // dims shares one transform (deduplicated in RAM by internVectorRotation).
