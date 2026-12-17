@@ -4844,6 +4844,144 @@ TEST_F(SortCollectorTest, stringCandidatePruningTwoSegments) {
   runStringCandidatePruning(2);
 }
 
+// A string sort whose bottom is a missing value: once the heap is full of
+// missing docs, only docs with a value can still enter, and segments without
+// the field are done at once. Segments 0 and 2 lack the field, segment 1
+// holds it on every 50th doc and only on "alpha" docs, so "other" matches
+// are all missing. Results must match exhaustive collection.
+TEST_F(SortCollectorTest, stringSortPrunesMissingBottom) {
+  WholeMembershipPlanGuard wholeGuard(true);
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(10);
+  constexpr int32_t kDocsPerSeg = 3000;
+  std::vector<std::string> deleted;
+  int32_t docId = 0;
+  for (int32_t seg = 0; seg < 3; seg++) {
+    CollectionHelper::UpdateBuilder batch;
+    for (int32_t i = 0; i < kDocsPerSeg; i++, docId++) {
+      std::string id = std::to_string(docId);
+      bool alpha = (docId & 1) == 0;
+      std::string body = alpha ? "alpha" : "other";
+      if (seg == 1 && alpha && docId % 50 == 0) {
+        batch.add(flatdoc("id_s", id, "body_w", body, "c_s",
+                          "c" + std::to_string(docId % 7)));
+      } else {
+        batch.add(flatdoc("id_s", id, "body_w", body));
+      }
+      if (docId % 97 == 0) deleted.push_back(id);
+    }
+    ASSERT_TRUE(helper.submit(batch.commit()).success);
+  }
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(3u, helper.getIndexWriter()->snapshots.readers.getReader()
+                    ->segments().size());
+
+  struct Result {
+    std::vector<std::string> ids;
+    int64_t terminations = 0;
+  };
+  auto run = [&](bool disablePruning, bool forcePull, const char* query,
+                 qb::SortDir dir, int32_t limit) {
+    SortPruningGuard pruningGuard(disablePruning);
+    FieldSortBulkGuard bulkGuard(forcePull);
+    SortSkipStatsGuard statsGuard;
+    auto req = localReq(luxirNode->getSearchEngine());
+    req->collection("main");
+    auto& cur = req->topDocs("q").limit(limit).fields({"id_s"});
+    if (query == nullptr) {
+      cur.allQuery();
+    } else {
+      cur.rawQuery() = qb::match(cur.mr(), "body_w", query);
+    }
+    qb::sort(cur, "c_s", dir);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return Result{resultIds(*req), SkipStats::fieldSortCandidateTerminations};
+  };
+
+  for (const char* query : {(const char*)nullptr, "alpha", "other"}) {
+    for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+      for (int32_t limit : {1, 10, 100}) {
+        for (bool forcePull : {false, true}) {
+          auto exhaustive = run(true, forcePull, query, dir, limit);
+          auto pruned = run(false, forcePull, query, dir, limit);
+          EXPECT_EQ(exhaustive.ids, pruned.ids)
+              << "query=" << (query ? query : "*") << " dir=" << (int)dir
+              << " limit=" << limit << " forcePull=" << forcePull;
+          ASSERT_EQ((size_t)limit, pruned.ids.size());
+        }
+      }
+    }
+  }
+  // Every "other" match is missing: the segments without the field end once
+  // the heap is full.
+  EXPECT_GE(run(false, true, "other", qb::ASC, 10).terminations, 2);
+  EXPECT_GE(run(false, false, "other", qb::DESC, 10).terminations, 2);
+}
+
+// The ord comparators' intervals for a missing bottom and for a segment
+// without the field, in both missing placements: none is left once the
+// cursor is past the bottom, except that missing-last docs with a value
+// still beat a missing bottom, and missing-first ones beat a real bottom.
+TEST_F(SortCollectorTest, missingBottomCandidateIntervals) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(10);
+  helper.index(flatdoc("id_s", "d0"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id_s", "d1", "s_s", "b"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id_s", "d2", "s_s", "a"), UpdateMessage::COMMIT);
+  helper.index(flatdoc("id_s", "d3"), UpdateMessage::COMMIT);
+
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  auto& valued = reader->segments()[0];
+  auto& valueless = reader->segments()[1];
+  using Status = FieldComparator::OrdIntervalStatus;
+  for (bool reversed : {false, true}) {
+    for (bool missingFirst : {false, true}) {
+      auto missing = missingFirst ? FieldComparator::MISSING_FIRST
+                                  : FieldComparator::MISSING_LAST;
+      std::string context = "reversed=" + std::to_string(reversed)
+          + " missingFirst=" + std::to_string(missingFirst);
+      SegmentOrdComparator seg(reversed, missing, reader->field("s_s"));
+      GlobalOrdComparator glob(nullptr, reversed, missing, reader->field("s_s"));
+      for (FieldComparator* cmp : {(FieldComparator*)&seg, (FieldComparator*)&glob}) {
+        // Slot 0 holds d0 (missing), slot 1 d1 ("b"); the bottom is slot 0,
+        // tied at segdoc (0, 2).
+        cmp->growSlots(2);
+        cmp->setSegment(valued);
+        cmp->copy(0, segdoc(0, 0));
+        cmp->copy(1, segdoc(0, 1));
+        cmp->setBottom(0);
+        FieldComparator::CompetitiveOrdState state;
+        // Before the bottom's doc, missing docs may still win the tie.
+        EXPECT_EQ(Status::PENDING, cmp->competitiveOrdInterval(
+            state, 0, segdoc(0, 2), 0, 1, true)) << context;
+        // A later clause may break the tie: missing docs stay competitive.
+        EXPECT_EQ(Status::PENDING, cmp->competitiveOrdInterval(
+            state, 0, segdoc(0, 2), 0, 2, false)) << context;
+        ASSERT_EQ(Status::READY, cmp->competitiveOrdInterval(
+            state, 0, segdoc(0, 2), 0, 2, true)) << context;
+        EXPECT_EQ(1, state.lo) << context;
+        EXPECT_EQ(missingFirst ? 0 : 2, state.hi) << context;
+      }
+      // A segment without the field: every doc is missing.
+      for (int32_t bottomSlot : {0, 1}) {
+        Status expected = Status::READY;
+        if (bottomSlot == 1 && missingFirst) expected = Status::UNSUPPORTED;
+        seg.setSegment(valueless);
+        seg.setBottom(bottomSlot);
+        FieldComparator::CompetitiveOrdState state;
+        EXPECT_EQ(expected, seg.competitiveOrdInterval(
+            state, bottomSlot, segdoc(0, bottomSlot), 1, 0, true))
+            << context << " bottomSlot=" << bottomSlot;
+        if (expected == Status::READY) {
+          EXPECT_GT(state.lo, state.hi) << context;
+        }
+      }
+    }
+  }
+}
+
 // The candidate gate reads each docFreq at most once per segment, however
 // many probes consult it. The first domain docs carry the ten best values in
 // either direction, so the bottom settles at once and every later probe sees
