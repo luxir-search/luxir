@@ -108,6 +108,7 @@ struct CachedFieldInfo {
   };
   IndexReader::FieldSegments segInfos;
   Similarity::FieldStats fieldStats = {};
+  Bm25Params bm25;  // from the reader's schema; defaults for fields it does not list
   // Mutable dictionary cursors used only by serial lookup.
   std::span<TermsEnum*> termsEnums = {};
   boost::unordered_node_map<std::string_view, CachedTermInfo, PackedTermHash, PackedTermEqual, MemPool::allocator<std::pair<const std::string_view, CachedTermInfo>>> termInfos;
@@ -347,6 +348,7 @@ private:
     result.segInfos = reader.field(field);
     if (result.segInfos.exists()) {
       result.fieldStats = result.segInfos.stats();
+      result.bm25 = reader.bm25(field);
       if (hasCachedParts(result)) result.coldState(pool).staged = true;
       else result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
     }

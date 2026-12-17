@@ -15,6 +15,7 @@
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include <algorithm>
 #include <array>
 #include <format>
@@ -1592,7 +1593,7 @@ TEST_F(StrColTest, windowedReaderMatchesAWholeReader) {
     const auto& info = *segment.postingsReader().fieldInfo(field);
     EXPECT_EQ(std::string_view(field) != "unique_sc", info.bytesColumn()->dictionary()) << field;
     OperationReadScope pins;
-    ReadScopeBinding binding(&pins.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&pins.scope));
     StrColReader whole(segment.postingsReader(), info);
     ColumnRange window;
     StrColReader windowed(segment.postingsReader(), info, &window);

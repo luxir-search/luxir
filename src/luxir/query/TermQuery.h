@@ -148,14 +148,14 @@ public:
           // Segments decide norms, as in the supplier; the schema may no longer
           // list a field that older segments still hold.
           simScorer = context.pool.make<luxir::Similarity::BM25Scorer>(
-              luxir::Similarity().getScorer(
+              luxir::Similarity(cachedFieldInfo->bm25).getScorer(
                   1.0f, cachedFieldInfo->fieldStats, query.scoringTermStats(*cachedTermInfo),
                   type == FieldType::TEXT));
           if (!query.hasInjectedStats()) cachedTermInfo->simScorer = simScorer;
         }
         // Only while some segment holds the field as text without norms.
         if (cachedFieldInfo->segInfos.hasNormFreeText()) {
-          luxir::Similarity similarity;
+          luxir::Similarity similarity(cachedFieldInfo->bm25);
           normFreeScorer = context.pool.make<luxir::Similarity::BM25Scorer>(
               similarity.getNormFreeScorer(1.0f, similarity.idf(
                   cachedFieldInfo->fieldStats, query.scoringTermStats(*cachedTermInfo))));
