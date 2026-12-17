@@ -361,7 +361,7 @@ TEST_F(MergeSelectionTest, ordinaryPairRetriesInspectionAndExpiresItsOrderViolat
   ASSERT_TRUE(h.deleteById("dead", UpdateMessage::COMMIT).success);
   auto w = h.getIndexWriter();
   auto before = readDurableIndexInfo(w->dir);
-  SignalGate retry("sortWake", 1), swapped("mergeSwap");
+  SignalGate retry("sortWake", 1, 0, w.get()), swapped("mergeSwap");
   int intersections = 0;
   Signal::listen("inspectFieldPresence", [&](void*, void* value, void*) -> void* {
     auto& record = *(const DecodedFieldRecord*)value;
