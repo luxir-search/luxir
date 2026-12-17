@@ -1282,7 +1282,8 @@ private:
       auto blocks = ceilDiv(terms, (uint64_t)Postings::TERMS_BLOCK_SIZE);
       bool filesystem = !postingsWriter.getDirectory().privateTemps.empty();
       auto length = refine && !filesystem ? longestDictionaryTerm(fields) : PackedTerm::MAX_LEN;
-      routing = 3 * blocks * sizeof(uint64_t) + TrieBuilder::encodedWorkspace(blocks, filesystem, length);
+      routing = 3 * blocks * sizeof(uint64_t) + TrieBuilder::encodedWorkspace(blocks, filesystem, length)
+          + TextWriter::DictionaryRouting::guideWorkspace(blocks, filesystem, length);
     }
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) && ordColumn) {
       auto slots = std::max<int64_t>(space.maxDoc, numValues);
@@ -1611,13 +1612,15 @@ private:
   // Each term can expand to its fitted bytes plus postings metadata when the
   // output block boundaries differ. Include RAMFile growth, separator strings,
   // routing vectors and the trie being built while all range results are live.
-  static int64_t retainedTermBytes(std::span<MergeFieldInfo*> fields, size_t ranges) {
+  int64_t retainedTermBytes(std::span<MergeFieldInfo*> fields, size_t ranges) const {
     int64_t terms = 0;
     for (const auto* field : fields) terms += field->record->indexedTotals().numTerms;
     int64_t blocks = terms / Postings::TERMS_BLOCK_SIZE + (int64_t)ranges;
+    bool filesystem = !postingsWriter.getDirectory().privateTemps.empty();
     return 2 * terms * (PackedTerm::MAX_BYTES + 64)
         + blocks * (PackedTerm::MAX_BYTES * 32 + 512)
-        + (int64_t)ranges * (RAMFile::START_BUFFER_SIZE + 2048);
+        + (int64_t)ranges * (RAMFile::START_BUFFER_SIZE + 2048)
+        + TextWriter::DictionaryRouting::guideWorkspace(blocks, filesystem, PackedTerm::MAX_LEN);
   }
 
   static int64_t sourceTermBlocks(std::span<MergeFieldInfo*> fields) {
@@ -2418,7 +2421,7 @@ private:
       OutputStream& termsOut = *termsStream;
       std::vector<field_parts::TermRun> runs;
       std::string firstTerm;
-      TextWriter::DictionaryTrie trieBuilder(merger.postingsWriter);
+      TextWriter::DictionaryRouting routing(merger.postingsWriter);
       std::string previousLastTerm;
       int64_t termOrd = 0;
       int32_t blockOrd = 0;
@@ -2437,16 +2440,18 @@ private:
         if (!Postings::fitsTermBlocks(blockOrd, result.nBlocks)) {
           throw std::length_error(Postings::TERM_BLOCK_LIMIT_ERROR);
         }
+        auto start = termsOut.size();
         if (blockOrd != 0) {
-          trieBuilder.add(TextWriter::separatorKey(previousLastTerm, result.firstTerm),
-                          (uint32_t) blockOrd);
+          routing.add(TextWriter::separatorKey(previousLastTerm, result.firstTerm), (uint32_t)blockOrd, start);
         } else {
+          routing.add({}, 0, start);
           firstTerm = std::move(result.firstTerm);
         }
         assert((uint32_t)result.nBlocks == Postings::termBlockCount(result.nTerms));
         assert(result.separatorKeys.size() == (size_t) result.nBlocks - 1);
         for (size_t i = 0; i < result.separatorKeys.size(); i++) {
-          trieBuilder.add(result.separatorKeys[i], (uint32_t) blockOrd + (uint32_t) i + 1);
+          routing.add(result.separatorKeys[i], (uint32_t)blockOrd + (uint32_t)i + 1,
+                      start + result.termBlockOffsets[i + 1]);
         }
 
         assert(result.dictionaryBytes == output.termsFile.size());
@@ -2464,8 +2469,8 @@ private:
       if (termOrd == 0) {
         merger.postingsWriter.finishNonemptyStream(std::move(termsStream));
       } else {
-        assert(blockOrd == (int32_t) trieBuilder.blockCount());
-        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0, trieBuilder,
+        assert(blockOrd == (int32_t) routing.blockCount());
+        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0, routing,
             [&](LinearPack::Writer& offsets) {
               uint64_t start = 0;
               for (const auto& output : outputs) {

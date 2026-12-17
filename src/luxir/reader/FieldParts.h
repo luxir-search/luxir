@@ -67,13 +67,15 @@ struct TermRun {
   bool operator==(const TermRun&) const = default;
 };
 
-// Dictionary blocks, packed field-relative block starts, then the trie, contiguous in one file.
+// Dictionary blocks, packed field-relative starts, padded trie and optional guide.
 struct Terms {
   seg_location location;          // First dictionary block.
   uint64_t dictionaryBytes = 0;   // Byte length of the dictionary blocks.
   uint64_t trieBytes = 0;         // Trie extent including decoder slack.
   uint64_t trieRootOffset = 0;    // Root offset relative to the start of the trie.
   std::span<const TermRun> runs;  // Run starts in term order.
+  uint32_t guideBytes = 0;        // Unaligned directory for cold exact lookups.
+  mutable uint32_t guidedBytes = 0;  // Not stored: dictionary bytes that lookups chose through the directory.
 
   Slice dictionaryBlocks() const { return {location, dictionaryBytes}; }
 
@@ -88,9 +90,12 @@ struct Terms {
     return {dictionaryBlocks().end(), LinearPack::packedByteSize(blocks, width)};
   }
 
+  Slice guide(Slice trie) const { return {trie.end(), guideBytes}; }
+
   bool operator==(const Terms& other) const {
     return location == other.location && dictionaryBytes == other.dictionaryBytes && trieBytes == other.trieBytes
-        && trieRootOffset == other.trieRootOffset && std::ranges::equal(runs, other.runs);
+        && trieRootOffset == other.trieRootOffset && guideBytes == other.guideBytes
+        && std::ranges::equal(runs, other.runs);
   }
 };
 

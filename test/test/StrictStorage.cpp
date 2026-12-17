@@ -264,7 +264,7 @@ class StrictInputFile : public InputFile {
     bool metadata = false;
     switch (kind) {
       case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL:
-      case PartKind::TERM_OFFSETS: case PartKind::TERM_TRIE: case PartKind::COLUMN_INDEX:
+      case PartKind::TERM_OFFSETS: case PartKind::TERM_TRIE: case PartKind::TERM_GUIDE: case PartKind::COLUMN_INDEX:
       case PartKind::POINTS_INDEX: case PartKind::STORED_INDEX: case PartKind::ID_FILTER:
       case PartKind::VERSIONS: metadata = true; break;
       default: break;

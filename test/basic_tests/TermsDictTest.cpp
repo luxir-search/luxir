@@ -334,7 +334,8 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   const std::array runsOnWrite{
       TermRun{0, 0, {{1, 8}, firstDocsBytes}, {}},
       TermRun{(int32_t)firstTerm, (int32_t)blocks - 1, {{1, 8 + firstDocsBytes}, 64}, {}}};
-  Terms terms{{0, 8}, dictionaryBytes, trieBytes, trieBytes - 16, runsOnWrite};
+  constexpr uint32_t guideBytes = 1u << 20;
+  Terms terms{{0, 8}, dictionaryBytes, trieBytes, trieBytes - 16, runsOnWrite, guideBytes};
   MemPool pool;
   FieldRecordHeader header{.name = PackedTerm(pool, "f"), .type = FieldType::TEXT,
                            .flags = FieldType::INDEX_DOCS, .parts = {}, .docsWithField = 64,
@@ -348,7 +349,7 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   out.close();
   std::vector<char> bytes(file.size());
   file.copyTo(bytes.data());
-  std::array<uint64_t, 2> sizes{endOfOffsets + trieBytes, 8 + firstDocsBytes + 64};
+  std::array<uint64_t, 2> sizes{endOfOffsets + trieBytes + guideBytes, 8 + firstDocsBytes + 64};
   auto field = FieldRecordCodec::decode(bytes, header.docsWithField, sizes, -1);
   EXPECT_EQ(header.docsWithField, field->docsWithField);
   EXPECT_EQ(0, field->numValues);
@@ -363,6 +364,9 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   EXPECT_EQ(endOfOffsets, field->termTrie().location.offset());
   EXPECT_EQ(endOfDictionary, field->terms()->dictionaryBlocks().end().offset());
   EXPECT_EQ(trieBytes - 16, field->terms()->trieRootOffset);
+  EXPECT_EQ(guideBytes, field->terms()->guideBytes);
+  --sizes[0];
+  EXPECT_THROW(FieldRecordCodec::decode(bytes, header.docsWithField, sizes, -1), SegmentCorruptError);
   ASSERT_TRUE(runs[1].docs);
   EXPECT_EQ(8 + firstDocsBytes, runs[1].docs.location.offset());
 }

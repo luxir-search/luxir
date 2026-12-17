@@ -1,6 +1,7 @@
 [
   {"name":"term-frequent","request":{"query":"body_w:common","limit":10,"fields":["id"]},"different":{"query":"body_w:alpha","limit":10,"fields":["id"]}},
   {"name":"term-rare","request":{"query":"body_w:needle","limit":10,"fields":["id"]},"different":{"query":"body_w:pin","limit":10,"fields":["id"]}},
+  {"name":"term-absent-in-bounds","request":{"query":"body_w:neverindexed","limit":10,"fields":["id"]},"different":{"query":"body_w:notindexed","limit":10,"fields":["id"]}},
   {"name":"phrase-frequent","request":{"query":"body_w:\"common alpha\"","limit":10,"fields":["id"]},"different":{"query":"body_w:\"alpha beta\"","limit":10,"fields":["id"]}},
   {"name":"phrase-rare","request":{"query":"body_w:\"gamma needle\"","limit":10,"fields":["id"]},"different":{"query":"body_w:\"gamma pin\"","limit":10,"fields":["id"]}},
   {"name":"and-2","request":{"query":"body_w:common AND body_w:alpha","limit":10,"fields":["id"]},"different":{"query":"body_w:common AND body_w:beta","limit":10,"fields":["id"]}},

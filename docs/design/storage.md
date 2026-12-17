@@ -325,6 +325,25 @@ end offset when frequencies are indexed. The dictionary stores the total
 group-frontier byte count for ranged reads of the group metadata. DOCS fields
 have implicit frequency 1 and no impact data.
 
+The term dictionary stores consecutive blocks, packed field-relative block
+starts, and the trie with its decoder padding. When the starts and padded
+trie exceed 65,520 bytes, an unaligned term directory follows them. The
+Terms catalog record stores its byte length as an unsigned vlong, with
+zero for a dictionary without a directory.
+
+The directory greedily groups whole dictionary blocks into spans of at most
+65,520 bytes. Each entry encodes the same packed separator key as the trie,
+the span byte length as a little-endian u16, and the number of blocks as an
+unsigned vint. The first key is empty. The summed lengths and block counts
+cover the dictionary exactly. On a cold exact lookup, the reader batches
+directories across segments, then batches the spans selected by separator
+floor. A span is walked using the term block headers. Resident exact lookups
+keep using the trie and packed starts. Cold lookups read those whole in two
+cases: when both together take at most 1 MiB, about one request, and once the
+field's lookups have chosen as many bytes through the directory as the trie and
+starts take. A node that stays up thus gets resident routing back. Small
+dictionaries can still co-read their routing and blocks.
+
 Over an object store the rounds of requests that a query waits on in sequence
 decide its latency, so work on reads counts both requests and rounds. Each read
 depends on the one before it: the catalog, the term index, term blocks, then
