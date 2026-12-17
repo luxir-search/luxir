@@ -550,7 +550,12 @@ TEST_F(S3IntegrationTest, WriteReplaysTheWholeBodyAfterCutAndRetriesConflict) {
   EXPECT_EQ(ObjectStore::Outcome::APPLIED, store.put(key, bytes, ObjectStore::Condition::createOnly()).outcome);
   EXPECT_EQ(3u, store.stats().attempts);
   EXPECT_EQ(source, fixture->getWhole(key, source.size())->bytes);
-  EXPECT_EQ(ObjectStore::Outcome::REFUSED, store.put(key, bytes, ObjectStore::Condition::createOnly()).outcome);
+  auto taken = store.put(key, bytes, ObjectStore::Condition::createOnly());
+  // The gateway can refuse before it has read the body, and cut the connection before the reply arrives.
+  if (taken.firstAmbiguous) {
+    EXPECT_EQ(0u, taken.firstAmbiguous->status);
+    EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, taken.outcome);
+  } else EXPECT_EQ(ObjectStore::Outcome::REFUSED, taken.outcome);
 }
 
 TEST_F(S3IntegrationTest, MultipartReplaysPartsAndChecksTheCompletionBody) {
