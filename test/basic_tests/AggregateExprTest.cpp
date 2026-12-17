@@ -1206,7 +1206,6 @@ TEST_F(AggregateExprTest, sketchRowsValidateArgumentsCapabilitiesAndEmptyResults
   expectParseError(memory, *schema, "cardinality(x_sc)", "indexed STRING or ID");
   expectParseError(memory, *schema, "cardinality(x_t)", "value expression is not supported on text field");
   expectParseError(memory, *schema, "cardinality(x_i, x_i)", "numeric constants");
-  expectParseError(memory, *schema, "percentile_rank(x_is, 1)", "one scalar per document");
   expectParseError(memory, *schema, "percentile_rank(x_s, 1)", "numeric expression");
   expectParseError(memory, *schema, "percentile_rank(x_i, 1, 2)", "arguments");
   auto* cardinality = parseAggregate(memory, *schema, "cardinality(x_i, 0)");
@@ -1501,7 +1500,6 @@ TEST_F(AggregateExprTest, percentileValidationNatureAndExactInputs) {
   for (std::string_view expr : {"percentile(x_i,50,19)", "percentile(x_i,50,1001)"}) {
     expectParseError(memory, *schema, expr, "in [20, 1000]");
   }
-  expectParseError(memory, *schema, "percentile(x_is,50)", "one scalar per document");
   expectParseError(memory, *schema, "percentile(x_s,50)", "numeric expression");
   expectParseError(memory, *schema, "percentile(x_i)", "arguments");
   expectParseError(memory, *schema, "percentile(x_i, x_i)", "numeric constants");

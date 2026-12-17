@@ -250,6 +250,10 @@ public:
                        (index - weightSoFar) / (c[n - 1].weight / 2.0));
   }
 
+  // Folds centroids sorted by mean, with the buffered raw values, in one
+  // pass: merging many digests at once without per-digest compression.
+  void mergeSorted(std::span<const Centroid> sorted) { compress(sorted); }
+
 private:
   void sortBuffer() {
     if (sortedBuffer) return;

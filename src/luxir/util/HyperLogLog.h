@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory_resource>
+#include <stdexcept>
 #include <vector>
 
 #include <boost/unordered/unordered_flat_set.hpp>
@@ -80,7 +81,11 @@ public:
   }
 
   void merge(const HyperLogLog& other) {
-    assert(precision == other.precision);
+    // Registers index by precision: merging different ones would read or
+    // write out of bounds. sketch_state::DistinctMerger folds them instead.
+    if (precision != other.precision) {
+      throw std::invalid_argument("cannot merge HyperLogLog sketches of different precisions");
+    }
     if (other.dense()) {
       if (!dense()) toDense();
       for (size_t i = 0; i < registers.size(); i++) {
