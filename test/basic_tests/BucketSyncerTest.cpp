@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "luxir/luxir_main.h"
 #include "luxir/server/BucketSyncer.h"
+#include "luxir/server/HttpServer.h"
 #include "luxir/server/Prometheus.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/Manifest.h"
@@ -119,6 +121,14 @@ std::vector<std::pair<std::string, std::string>> searchRows(LuxirNode& node) {
 bool add(LuxirNode& node, std::string id) {
   return CollectionHelper(node).index(flatdoc("id", id, "text_w", "needle thread", "title_s", "stored " + id),
                                       UpdateMessage::COMMIT).success;
+}
+
+int run(std::vector<std::string> args) {
+  std::vector<char*> argv;
+  for (auto& arg : args) argv.push_back(arg.data());
+  auto level = spdlog::get_level();
+  auto restore = scope_guard([&] { spdlog::set_level(level); });
+  return luxir_main((int)argv.size(), argv.data(), addConfiguredPlugins);
 }
 
 std::vector<std::string> objects(ObjectStore& store, std::string_view prefix) {
@@ -425,6 +435,40 @@ TEST(BucketSyncerRecovery, RestoringOnlyTenantsCannotReplaceNewerBucketHistory) 
   ASSERT_TRUE(stopped());
   EXPECT_NE(std::string::npos, writer->getBucketSyncer()->status().error.find("STATE differs"));
   EXPECT_EQ(saved, contents());
+}
+
+TEST(BucketSyncerRecovery, PullFromABucketReaderRestoresAWriter) {
+  Temp original, restored;
+  auto ram = std::make_shared<RamObjectStore>();
+  fixtureReader = ram->client();
+  auto cleanup = scope_guard([] { fixtureReader.reset(); });
+  auto config = writerConfig(original.path, "old", false);
+  {
+    LuxirNode writer(config, Mode::PULL, LuxirNode::Clock::now, ram->client());
+    ASSERT_TRUE(add(writer, "kept"));
+    ASSERT_TRUE(inSync(writer));
+  }
+  {
+    LuxirNode reader(readerConfig(config, false), Mode::PULL);
+    HttpServer server(reader, 1, 0);
+    server.start();
+    ASSERT_EQ(0, run({"luxir", "pull", "http://127.0.0.1:" + std::to_string(server.getPort()), restored.path}));
+  }
+  ASSERT_EQ(0, run({"luxir", "promote", restored.path}));
+  auto old = objects(*ram, "old/");
+  config.store.data_dir = restored.path;
+  {
+    LuxirNode same(config, Mode::PULL, LuxirNode::Clock::now, ram->client());
+    EXPECT_TRUE(poll([&] { return same.getBucketSyncer()->status().state == "stopped"; }));
+    EXPECT_EQ(old, objects(*ram, "old/"));
+  }
+  config.bucket_sync.options["prefix"] = "new";
+  LuxirNode writer(config, Mode::PULL, LuxirNode::Clock::now, ram->client());
+  ASSERT_TRUE(add(writer, "after"));
+  ASSERT_TRUE(inSync(writer)) << writer.getBucketSyncer()->status().error;
+  LuxirNode reader(readerConfig(config, false), Mode::PULL);
+  EXPECT_EQ(2u, searchRows(reader).size());
+  EXPECT_EQ(searchRows(writer), searchRows(reader));
 }
 
 TEST(BucketSyncerRecovery, FailedCreateReleasesTheCollectionName) {

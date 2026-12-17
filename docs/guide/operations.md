@@ -144,8 +144,20 @@ published prefix using the read-only S3 backend above.
 Local commits return without waiting for the bucket. The default minimum interval
 between published snapshots is 10 seconds (`--bucket-sync.interval-ms`). Node
 stats include `bucket_sync`. Keep the journal beside the writer's local STATE
-for restart. Bucket sync has no restore or delete operation, and nodes configured
-for sync refuse collection rename, swap, attach, and removal.
+for restart. Bucket sync never deletes objects, and nodes configured for sync
+refuse collection rename, swap, attach, and removal.
+
+To rebuild a lost writer, start a read-only node over the bucket, copy it with
+`luxir pull`, then promote the copy:
+
+```sh
+luxir pull http://reader:9400 /data/restored
+luxir promote /data/restored
+```
+
+The restored writer holds the last commit that reached the bucket. Later commits
+on the lost writer are gone. Give it a new, empty bucket prefix: syncing stops on
+a prefix that another writer has used.
 
 Set an S3 lifecycle rule with `AbortIncompleteMultipartUpload` for the sync
 prefix, for example after seven days. A process crash can leave incomplete parts
