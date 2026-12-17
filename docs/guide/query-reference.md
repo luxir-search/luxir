@@ -646,8 +646,8 @@ allowed. Fields resolve through their `search` bindings, like `match`.
 Duplicate physical targets keep the larger weight, and field order does not
 affect the query.
 
-In `combined` mode, TEXT fields with the same expanded analyzer definition
-and `long_terms` policy form a group scored as one field with BM25F, whether
+In `combined` mode, TEXT fields with the same expanded analyzer definition,
+`long_terms` policy, `k1` and `b` form a group scored as one field with BM25F, whether
 the analyzer is inherited from a common parent or declared inline on each
 field.
 Group membership is determined by the schema, independently of the query text.

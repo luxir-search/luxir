@@ -4,6 +4,7 @@
 #include "luxir/search/ReaderManager.h"
 #include "luxir/store/Manifest.h"
 #include <glaze/glaze.hpp>
+#include <format>
 
 namespace luxir {
 
@@ -47,6 +48,14 @@ std::string ReaderManager::resolvedSchema() {
     auto* type = schema->physical(name);
     rep["stored"] = type->isStored();
     if (type->isStored()) rep["stored_resource"] = type->storedResource_;
+    // Query-time scoring options, kept out of the signature for the same
+    // reason as the ingest-time options below. Written as the shortest decimal
+    // of the float, so 1.2 does not read back as 1.2000000476837158.
+    auto number = [](float value) { return std::stod(std::format("{}", value)); };
+    if (type->type() == FieldType::TEXT || type->type() == FieldType::STRING || type->type() == FieldType::ID) {
+      rep["k1"] = number(type->bm25.k1);
+    }
+    if (type->type() == FieldType::TEXT) rep["b"] = number(type->bm25.b);
     // Ingest-time options: kept out of the signature, since changing them does
     // not change what existing segments hold.
     if (auto* geo = dynamic_cast<const GeoPointFieldType*>(type)) {
