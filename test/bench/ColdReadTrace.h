@@ -145,7 +145,7 @@ public:
 inline constexpr std::array logicalKindNames = {
     "HEADER", "CATALOG", "CONTROL", "TERM_BLOCKS", "TERM_OFFSETS", "TERM_TRIE", "DOCS",
     "POSITIONS", "NORMS", "DOCS_BITMAP", "COLUMN", "COLUMN_INDEX", "POINTS", "POINTS_INDEX",
-    "STORED", "STORED_INDEX", "VECTORS", "VECTOR_LISTS", "ID_FILTER", "VERSIONS", "LIVE_DOCS", "TERM_GUIDE"};
-static_assert(logicalKindNames.size() == (size_t)PartKind::TERM_GUIDE + 1);
+    "STORED", "STORED_INDEX", "VECTORS", "VECTOR_LISTS", "ID_FILTER", "VERSIONS", "LIVE_DOCS", "TERM_GUIDE", "OVERLAY"};
+static_assert(logicalKindNames.size() == (size_t)PartKind::OVERLAY + 1);
 
 } // namespace luxir::test

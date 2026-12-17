@@ -57,6 +57,7 @@ struct AuxIndexInfo {
   std::span<const FileDescriptor> files;
   ::hpp_proto::bytes_view opaque_meta;
   uint64_t built_core_gen = 0;
+  std::string_view definition_hash;
 };
 
 struct CatalogRange {
