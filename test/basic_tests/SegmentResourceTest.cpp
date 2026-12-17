@@ -151,8 +151,9 @@ public:
     if (options.size && it->second.file->size() != options.size) throw FileIOException("wrong test file size");
     return it->second.file;
   }
-  bool pendingEverywhere() const {
-    return std::ranges::all_of(entries, [](const auto& pair) { return !pair.second.gate->pending().empty(); });
+  bool catalogPending(uint64_t id) const {
+    auto name = Postings::getIndexFileName(Postings::segmentKey(id, 1), 0u);
+    return !entries.at(name).gate->pending().empty();
   }
   bool pending() const {
     return std::ranges::any_of(entries, [](const auto& pair) { return pair.second.gate && !pair.second.gate->pending().empty(); });
@@ -201,7 +202,7 @@ void addCoverage(Coverage& result, SourceDirectory& dir, const Bundle& bundle,
 }
 field_parts::Slice catalogPart(const Bundle& bundle) { return {{0, bundle.catalog.offset}, bundle.catalog.length}; }
 
-TEST(SegmentResourceTest, OpenFrontierSpansFilesAndSegmentsAndKeepsOnlyCatalogPins) {
+TEST(SegmentResourceTest, OpenFrontierSpansCatalogsAndKeepsOnlyCatalogPins) {
   auto ram = std::make_shared<RAMDir>();
   auto first = writeBundle(*ram, 1, true), second = writeBundle(*ram, 2, true);
   SourceDirectory dir(ram, true);
@@ -210,7 +211,13 @@ TEST(SegmentResourceTest, OpenFrontierSpansFilesAndSegmentsAndKeepsOnlyCatalogPi
   std::array<std::shared_ptr<SegmentCore>, 2> cores;
   auto task = std::async(std::launch::async, [&] { SegmentCore::open(dir, infos, cores); });
   auto cleanup = scope_guard([&] { dir.drain(task); });
-  ASSERT_TRUE(waitFor([&] { return dir.pendingEverywhere(); }));
+  ASSERT_TRUE(waitFor([&] { return dir.catalogPending(first.id) && dir.catalogPending(second.id); }));
+  auto firstCatalog = Postings::getIndexFileName(Postings::segmentKey(first.id, 1), 0u);
+  auto secondCatalog = Postings::getIndexFileName(Postings::segmentKey(second.id, 1), 0u);
+  for (const auto& [name, entry] : dir.entries) {
+    if (name == firstCatalog || name == secondCatalog) continue;
+    EXPECT_TRUE(entry.gate->pending().empty()) << name;
+  }
   EXPECT_EQ(std::future_status::timeout, task.wait_for(0ms));
   dir.drain(task);
   task.get();
@@ -218,7 +225,6 @@ TEST(SegmentResourceTest, OpenFrontierSpansFilesAndSegmentsAndKeepsOnlyCatalogPi
   addCoverage(expected, dir, first, {catalogPart(first)});
   addCoverage(expected, dir, second, {catalogPart(second)});
   EXPECT_EQ(expected, pins(dir));
-  EXPECT_GT(discardReferenceUnpinned(*dir.core), 0u); // Headers are unpinned even while both catalogs remain usable.
   EXPECT_EQ("items.deep", cores[1]->spaces()[2].path);
   cores = {};
   EXPECT_TRUE(pins(dir).empty());
@@ -236,7 +242,7 @@ TEST(SegmentResourceTest, LowestSegmentErrorWinsAndAllStartedReadsDrain) {
     std::array<std::shared_ptr<SegmentCore>, 2> cores;
     auto task = std::async(std::launch::async, [&] { SegmentCore::open(dir, infos, cores, missingOK); });
     auto cleanup = scope_guard([&] { dir.drain(task); });
-    ASSERT_TRUE(waitFor([&] { return missing ? dir.pending() : dir.pendingEverywhere(); }));
+    ASSERT_TRUE(waitFor([&] { return dir.catalogPending(first.id) && (missing || dir.catalogPending(second.id)); }));
     if (!missing) dir.complete(secondName, std::make_exception_ptr(std::runtime_error("later failure")));
     EXPECT_EQ(std::future_status::timeout, task.wait_for(0ms));
     ASSERT_TRUE(waitFor([&] { return !dir.entries.at(firstName).gate->pending().empty(); }));

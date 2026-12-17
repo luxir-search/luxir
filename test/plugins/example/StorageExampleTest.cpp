@@ -202,11 +202,7 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
       EXPECT_EQ(metadata[number], stats.metadataParts) << name;
     });
   };
-  postings.core().forEachBaseFile([&](uint32_t number, uint64_t) {
-    expected[number].emplace(0, Postings::LUXIR_HEADER.size());
-    metadata[number].emplace(0, Postings::LUXIR_HEADER.size());
-  });
-  // The open acquires the headers and the catalog, nothing it can build later.
+  // A hashed, cached open acquires only the catalog.
   expectPart({{0, range.offset}, range.length}, true);
   check();
   auto asks = [&] { return counters->totalChecks(); };
@@ -439,9 +435,9 @@ TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {
   EXPECT_EQ((std::vector<std::string>{"keep"}), allIds(index.h));
 }
 
-// Open checks only headers and catalogs; first use checks the version runs.
+// Hashed cached opens check the catalogs. First use checks the version runs.
 // SegmentResourceTest gates real source fills to check the shared open frontier and failure draining.
-TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
+TEST_F(StorageExampleTest, snapshotOpenChecksOnlyCatalogs) {
   LuxirConfig config;
   LuxirNode node(config);
   CollectionHelper h(node, "main");
@@ -471,7 +467,7 @@ TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
   ASSERT_EQ(3u, reader->segments().size());
   for (const auto& name : dataFiles) {
     auto stats = counters->fileStats(name);
-    EXPECT_TRUE(stats.metadataParts.contains({0, Postings::LUXIR_HEADER.size()})) << name;
+    EXPECT_FALSE(stats.metadataParts.contains({0, Postings::LUXIR_HEADER.size()})) << name;
   }
   for (const auto& segment : info->segments) {
     auto name = Postings::getIndexFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch), 0);
@@ -479,7 +475,7 @@ TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
     EXPECT_TRUE(counters->fileStats(name).metadataParts.contains({range.offset, range.length})) << name;
   }
   // Each catalog is checked in the transient round and again for its persistent owner.
-  auto checks = dataFiles.size() + 2 * info->segments.size();
+  auto checks = 2 * info->segments.size();
   EXPECT_EQ(checks, counters->totalChecks());
   reader->segments().front().segmentCore().versionRuns();
   EXPECT_EQ(checks + 1, counters->totalChecks());

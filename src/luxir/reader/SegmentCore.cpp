@@ -314,7 +314,7 @@ bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_
   return true;
 }
 
-// Name every file's header and file 0's catalog before submitting the shared frontier.
+// Name the eager headers and file 0's catalog before submitting the shared frontier.
 bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, OpenOptions options,
                             OpenRound& round) {
   constexpr uint32_t primary = Postings::PRIMARY_FILE;
@@ -338,7 +338,9 @@ bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFi
     primaryContext.invalid("catalog starts inside file header", "invalid segment catalog");
   }
   for (uint32_t number = 0; number < files.size(); ++number) {
-    if (files[number].file) round.require(*this, headerOf(number), PartKind::HEADER);
+    const auto& file = files[number].file;
+    // The hashed catalog and manifest sizes identify the layout for cached files.
+    if (file && (file->directImage || !range.xxh3)) round.require(*this, headerOf(number), PartKind::HEADER);
   }
   round.require(*this, {{primary, range.offset}, range.length}, PartKind::CATALOG);
   return true;
@@ -348,7 +350,8 @@ void SegmentCore::finishOpen(const PendingOpen& pending, OpenRound& round) {
   constexpr uint32_t primary = Postings::PRIMARY_FILE;
   size_t slot = pending.firstSlot;
   for (uint32_t number = 0; number < files.size(); ++number) {
-    if (!files[number].file) continue;
+    const auto& file = files[number].file;
+    if (!file || (!file->directImage && range.xxh3)) continue;
     validateSegmentFileHeader(round.view(*this, headerOf(number), slot), pending.name, number);
   }
   SegmentReadContext primaryContext{this, PackedTerm(nullptr), primary};
