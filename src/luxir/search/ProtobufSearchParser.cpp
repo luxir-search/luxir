@@ -1796,7 +1796,9 @@ public:
     if (list.row_ops.empty()) return;
     if (list.collapse || list.diversify) throw RequestError("row_ops on collapsed or diversified lists are not supported yet");
     if (depth >= maxOpDepth) throw RequestError("row_ops exceeds the operation nesting limit");
-    auto returned = resolveReturnFields(req, *view(), list.fields);
+    // Explicit names can be validated now. The emitter checks discovered fields
+    // against the row operation's extra column when there are rows to return.
+    auto returned = resolveReturnFields(req, *view(), list.fields, {}, false);
     for (auto& [name, wire] : lastWins(list.row_ops)) {
       validateName(name, "row operation");
       if (name.starts_with('_')) throw RequestError("reserved row operation name '" + std::string(name) + "'");
@@ -1854,8 +1856,7 @@ public:
       }
       auto* row = parseTopDocs(name, *copy, TopDocsPlacement::ROW_OP, selectedRows);
       req.addMaterializationStep<&TopDocsReq::validateRowExecution>(*row);
-      row->rowFields = resolveReturnFields(req, *row->view, top->fields);
-      resolveReturnFieldMetadata(*row->view, row->rowFields);
+      row->emptyRowFields = resolveReturnFields(req, *row->view, top->fields, {}, false);
       row->parent = &owner;
       owner.rowOps.push_back(row);
     }

@@ -15,7 +15,6 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
             std::span<api::Val> values, RequestMemResource& memory) {
       auto& op = *operation;
       auto& target = *op.view;
-      auto fields = op.rowFields;
       DocBatchScratch scratch;
       ScoreCollector<> scores(op.topCount);
       std::unique_ptr<FieldSortCollector> sorted;
@@ -112,6 +111,15 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
         if (sorted) select(sorted->sort());
         else select(scores.sort());
         result.row_count = (int32_t)selected.size();
+        auto fields = op.emptyRowFields;
+        if (!selected.empty()) {
+          callOnce(op.rowFieldsOnce, [&] {
+            auto full = resolveReturnFields(op.req, target, op.topDocsProto.fields);
+            resolveReturnFieldMetadata(target, full);
+            op.rowFields = full;
+          });
+          fields = op.rowFields;
+        }
         auto placement = op.topDocsProto.document_format;
         if (placement == api::DocFormat::DEFAULT) placement = op.req.docFormatDefault;
         loadDocuments(response, target, selected, fields, result, memory,

@@ -487,6 +487,7 @@ private:
     std::string path;
     std::vector<Segment> segs;
     OnceFlag fieldNamesOnce;
+    OnceFlag physicalNamesOnce;
     std::vector<std::string_view> physicalNames;
     std::vector<ProjectableField> projectable;
     std::shared_ptr<FieldCache> fields;
@@ -500,9 +501,10 @@ private:
       return projectable;
     }
     std::span<const std::string_view> physicalFieldNames() {
-      buildFieldNameLists();
+      buildPhysicalNames();
       return physicalNames;
     }
+    void buildPhysicalNames();
   };
 
   struct PhysicalCore {

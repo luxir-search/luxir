@@ -30,6 +30,7 @@
 #include <cstring>
 #include <map>
 #include <memory_resource>
+#include <set>
 #include <span>
 
 #include "OrdMapImpl.h"
@@ -986,6 +987,20 @@ void IndexReader::SpaceState::buildFieldNameLists() {
     // segment core's space reader: the field table and the stored
     // resource's cached metadata. No copies needed.
     std::map<std::string_view, ProjectableField> sources;
+    auto addStored = [&](std::string_view physicalName, const StoredFieldsMetadata& metadata) {
+      for (auto term : metadata.fieldNames()) {
+        auto& resources = sources[std::string_view(term)].storedResources;
+        if (std::ranges::find(resources, physicalName) == resources.end()) resources.push_back(physicalName);
+      }
+    };
+    struct MissingNames {
+      PostingsReader* reader;
+      const DecodedFieldRecord* field;
+      std::string_view physicalName;
+    };
+    std::vector<MissingNames> missing;
+    std::optional<ResourceReadScope> staging;
+    std::optional<ReadRound> round;
     for (auto& seg : segs) {
       if (!seg.hasSpace()) continue;
       auto& postingsReader = seg.postingsReader();
@@ -994,31 +1009,55 @@ void IndexReader::SpaceState::buildFieldNameLists() {
         auto physicalName = std::string_view(header.name);
         if (header.parts.has(FieldPart::STORED)) {
           const auto* field = postingsReader.fieldInfo(ordinal);
-          for (auto term : postingsReader.openStoredMetadata(*field)->fieldNames()) {
-            auto name = std::string_view(term);
-            auto& resources = sources[name].storedResources;
-            if (std::ranges::find(resources, physicalName) == resources.end()) {
-              resources.push_back(physicalName);
+          if (auto* metadata = postingsReader.openStoredMetadata(*field, postingsReader.core().hasCachedBaseImages())) {
+            addStored(physicalName, *metadata);
+          } else {
+            if (!round) {
+              staging.emplace(ReadRole::PERSISTENT);
+              round.emplace(staging->scope);
             }
+            round->require(postingsReader.core().part(field->stored()->names(), PartKind::STORED_INDEX).whole());
+            missing.push_back({&postingsReader, field, physicalName});
           }
         } else if (FieldType::storage(header.type) != FieldType::Storage::BIN) {
           sources[physicalName].column |= (header.flags & FieldType::COLUMN_STORED) != 0;
         }
       }
     }
+    if (round) {
+      round->submit();
+      round->wait();
+      for (size_t i = 0; i < missing.size(); ++i) {
+        if (!round->ok(i)) std::rethrow_exception(round->error(i));
+        const auto& item = missing[i];
+        addStored(item.physicalName, *item.reader->openStoredMetadata(*item.field));
+      }
+    }
     std::vector<ProjectableField> fields;
-    std::vector<std::string_view> names;
     fields.reserve(sources.size());
-    names.reserve(sources.size());
     for (auto& [name, source] : sources) {
-      names.push_back(name);
       if (source.column || !source.storedResources.empty()) {
         source.name = name;
         fields.push_back(std::move(source));
       }
     }
     projectable = std::move(fields);
-    physicalNames = std::move(names);
+  });
+}
+
+void IndexReader::SpaceState::buildPhysicalNames() {
+  callOnce(physicalNamesOnce, [this] {
+    std::set<std::string_view> names;
+    for (auto& seg : segs) if (seg.hasSpace()) {
+      auto& postings = seg.postingsReader();
+      for (int32_t i = 0; i < postings.numFields(); ++i) {
+        auto field = postings.fieldHeader(i);
+        if (!field.parts.has(FieldPart::STORED) && FieldType::storage(field.type) != FieldType::Storage::BIN) {
+          names.insert(std::string_view(field.name));
+        }
+      }
+    }
+    physicalNames.assign(names.begin(), names.end());
   });
 }
 

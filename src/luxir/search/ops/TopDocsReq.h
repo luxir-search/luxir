@@ -10,6 +10,7 @@
 #include <limits>
 #include <functional>
 #include "SearchOp.h"
+#include "luxir/util/Once.h"
 #include "luxir/util/Signal.h"
 #include "FacetExecution.h"
 #include "MetricGroup.h"
@@ -182,7 +183,9 @@ public:
 
   class CalcBase;
   std::vector<TopDocsReq*> rowOps;
-  std::span<ReturnField> rowFields;
+  std::span<ReturnField> emptyRowFields; // Explicit selectors validated without field discovery.
+  OnceFlag rowFieldsOnce;
+  std::span<ReturnField> rowFields; // Resolved by the first row operation with results.
   MetricGroupPlan* metricOrder = nullptr;
   boost::unordered_flat_map<std::string_view, SearchOp*> groupOps;
 

@@ -73,7 +73,7 @@ void loadMappedFields(SearchResponse& response, const ReturnField& field,
 }
 
 bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_view selector,
-                          std::vector<ReturnField>& picked) {
+                          std::vector<ReturnField>& picked, bool discover) {
   ArenaResource mr(&req.arena);
   std::string_view name = selector, path = reader.path();
   if (name.starts_with('/') || name.starts_with("..")) {
@@ -95,7 +95,7 @@ bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_v
     auto& target = *req.pinView(path);
     std::vector<ReturnField> inner;
     std::string_view selectors[]{name};
-    appendReturnFields(req, target, selectors, inner);
+    appendReturnFields(req, target, selectors, inner, {}, discover);
     AncestorRows* mapping = nullptr;
     for (const auto& field : picked) {
       if (field.rows && &field.rows->reader == &target) mapping = field.rows;
@@ -137,9 +137,9 @@ bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_v
     if (inner == "_score_") selectorError(selector, "a child row has no score in this result");
     std::string_view selectors[]{inner};
     std::vector<ReturnField> additions;
-    appendReturnFields(req, child, selectors, additions);
+    appendReturnFields(req, child, selectors, additions, {}, discover);
     mergeFields(mapping->fields, additions);
-  } else {
+  } else if (discover) {
     std::string_view own[]{"*"};
     std::vector<ReturnField> additions;
     appendReturnFields(req, child, own, additions);

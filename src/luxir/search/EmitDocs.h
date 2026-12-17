@@ -1136,7 +1136,7 @@ void loadMappedFields(SearchResponse& response, const ReturnField& field,
                       std::span<const segdoc> docs, std::span<RowIndex> rows,
                       api::DocList& output, uint64_t flags, RequestMemResource& mr);
 bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_view selector,
-                          std::vector<ReturnField>& picked);
+                          std::vector<ReturnField>& picked, bool discover);
 
 
 inline void resolveReturnFieldMetadata(IndexReader& reader, std::span<ReturnField> fields) {
@@ -1903,7 +1903,7 @@ SearchResponse* DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatch() {
 inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
                                std::span<const std::string_view> fields,
                                std::vector<ReturnField>& picked,
-                               std::span<const ExtraColumn> extraColumns = {}) {
+                               std::span<const ExtraColumn> extraColumns = {}, bool discover = true) {
   boost::unordered_flat_set<std::string_view, PackedTermHash, PackedTermEqual> extraNames;
   for (const auto& extra : extraColumns) {
     if (!extraNames.insert(extra.name).second) {
@@ -1933,7 +1933,7 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     picked.push_back({output, field.name, field.type, ReturnField::Kind::PHYSICAL, true});
   };
   auto pushMapped = [&](std::string_view f) {
-    if (!appendMappedSelector(req, reader, f, picked)) return false;
+    if (!appendMappedSelector(req, reader, f, picked, discover)) return false;
     for (const auto& field : picked) {
       if (extraNames.contains(field.outputKey)) {
         throw RequestError("Extra column '" + std::string(field.outputKey) + "' conflicts with a returned field");
@@ -2001,7 +2001,7 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
       throw;
     }
   };
-  if (fields.empty()) {
+  if (fields.empty() && discover) {
     auto catalog = reader.retrievableFields();
     picked.reserve(catalog.size());
     for (const auto& field : catalog) {
@@ -2013,7 +2013,6 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     picked.reserve(fields.size());
     for (std::string_view f : fields) pushExplicit(f);
   } else {
-    auto catalog = reader.retrievableFields();
     boost::unordered_flat_set<std::string_view, PackedTermHash, PackedTermEqual> taken;
     for (std::string_view f : fields) {
       if (!isPattern(f)) taken.insert(f);
@@ -2031,7 +2030,8 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
         if (req.schema->isNestedPath(qualified)) { pushMapped(f); continue; }
       }
       resolver.requireLocalPattern(f);
-      forEachFieldPattern(catalog, f, [&](const auto& field) { return relative(field.name); },
+      if (!discover) continue;
+      forEachFieldPattern(reader.retrievableFields(), f, [&](const auto& field) { return relative(field.name); },
           [](const auto& field) { return field.derived; }, [&](const auto& field) {
             if (taken.insert(relative(field.name)).second) pushDiscovered(field);
           });
@@ -2052,9 +2052,9 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
 
 inline std::span<ReturnField> resolveReturnFields(SearchRequest& req, IndexReader& reader,
                                                 std::span<const std::string_view> fields,
-                                                std::span<const ExtraColumn> extraColumns = {}) {
+                                                std::span<const ExtraColumn> extraColumns = {}, bool discover = true) {
   std::vector<ReturnField> picked;
-  appendReturnFields(req, reader, fields, picked, extraColumns);
+  appendReturnFields(req, reader, fields, picked, extraColumns, discover);
   if (picked.empty()) return {};
   auto* out = (ReturnField*)req.arena.AllocateAligned(sizeof(ReturnField) * picked.size(),
                                                       alignof(ReturnField));
@@ -2111,7 +2111,7 @@ void emitDocsResponse(SearchRequest& req, IndexReader& reader, uint64_t flags,
           decorator->decorate(docs, rows, values, mr);
         }});
   }
-  std::span<ReturnField> rfields = resolveReturnFields(req, reader, fields, decoratedColumns);
+  std::span<ReturnField> rfields = resolveReturnFields(req, reader, fields, decoratedColumns, numCollected > offset);
 
   // DEFAULT resolves to the transport's preference (HTTP -> ROWS, gRPC ->
   // COLUMNS); an out-of-range wire value falls back to the default too.
