@@ -1237,13 +1237,15 @@ private:
       reorderBytes += MonoWriter::workspaceBytes(numValues);
       // Strings may build a dictionary (mergeStrDictionary).
       if (storage == FieldType::Storage::TERMS) {
-        uint64_t plainBytes = 0, entries = 0;
+        uint64_t plainBytes = 0, entries = 0, inputEntries = 0;
         for (const auto& field : fields) {
           const auto& column = *field.record->bytesColumn();
           plainBytes += column.plainBytes();
           entries += column.dictionary() ? column.entries : (uint64_t)field.record->numValues;
+          inputEntries += column.entries;
         }
-        reorderBytes += (int64_t)StringDictionary::buildBytesBound(plainBytes, entries);
+        // Each input dictionary also maps its entries to insertion ids.
+        reorderBytes += (int64_t)(StringDictionary::buildBytesBound(plainBytes, entries) + inputEntries * sizeof(uint32_t));
       }
       if (allFlags & FieldType::MULTI_VALUED) {
         reorderBytes += MonoWriter::workspaceBytes(docsWithField);

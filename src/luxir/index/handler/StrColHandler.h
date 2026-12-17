@@ -333,6 +333,8 @@ private:
       if (id) ids.push_back(*id);
       stopped = !id || dictionary.nearUnique(ids.size(), (uint64_t)numValues);
     });
+    // Ids are reserved for every value, but a build that stops early touches few.
+    inverter.noteFlushWorkspace(ids.size() * sizeof(uint32_t) + dictionary.buildBytes() + spanning.capacity());
     if (stopped ||
         !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)numValues, plainBytes)) {
       return std::nullopt;

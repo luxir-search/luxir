@@ -34,18 +34,22 @@ public:
   // A dictionary never holds more entries, or entry bytes, than this while it is built.
   static constexpr uint64_t MAX_ENTRY_BYTES = 16ull << 20;
   static constexpr uint64_t MAX_ENTRIES = 1ull << 20;
-  // Build memory per entry beside its bytes: the hash slot, the entry views
-  // and the sort's order and ordinal arrays.
-  static constexpr uint64_t ENTRY_OVERHEAD_BYTES = 72;
+  // Build memory per entry beside its bytes, at its peak: the hash slots just
+  // after they double (58), the entry views with vector slack (32), and the
+  // order, ordinals and sorted views of finish() (24).
+  static constexpr uint64_t ENTRY_OVERHEAD_BYTES = 114;
 
 private:
   static constexpr size_t CHUNK_BYTES = 64 << 10;
   boost::unordered_flat_map<std::string_view, uint32_t> ids;
   std::vector<std::unique_ptr<char[]>> chunks;
+  char* chunk = nullptr;  // The chunk shared by short entries.
   size_t chunkUsed = 0;
   size_t chunkSize = 0;
+  uint64_t chunkBytes = 0;  // Allocated for entries so far, kept after an overflow.
   std::vector<std::string_view> entries;  // First-seen order, then sorted.
   std::vector<uint32_t> ords;             // Insertion id -> entry ordinal.
+  uint64_t distinct = 0;
   uint64_t entryBytes = 0;
   uint64_t limit;
   bool overflowed = false;
@@ -53,15 +57,27 @@ private:
 
   std::string_view copy(std::string_view value) {
     if (value.empty()) return {};
-    if (chunkSize - chunkUsed < value.size()) {
-      chunkSize = std::max(CHUNK_BYTES, value.size());
-      chunks.push_back(std::make_unique<char[]>(chunkSize));
-      chunkUsed = 0;
+    char* target;
+    if (value.size() > CHUNK_BYTES / 4) {
+      // A chunk of its own, so a shared chunk never wastes more than a quarter.
+      target = allocate(value.size());
+    } else {
+      if (chunkSize - chunkUsed < value.size()) {
+        chunk = allocate(CHUNK_BYTES);
+        chunkSize = CHUNK_BYTES;
+        chunkUsed = 0;
+      }
+      target = chunk + chunkUsed;
+      chunkUsed += value.size();
     }
-    char* target = chunks.back().get() + chunkUsed;
     memcpy(target, value.data(), value.size());
-    chunkUsed += value.size();
     return {target, value.size()};
+  }
+
+  char* allocate(size_t bytes) {
+    chunks.push_back(std::make_unique<char[]>(bytes));
+    chunkBytes += bytes;
+    return chunks.back().get();
   }
 
 public:
@@ -80,6 +96,7 @@ public:
       return std::nullopt;
     }
     entryBytes += value.size();
+    distinct++;
     auto id = (uint32_t)entries.size();
     auto stored = copy(value);
     entries.push_back(stored);
@@ -95,8 +112,10 @@ public:
   }
 
   bool full() const noexcept { return overflowed; }
-  uint64_t size() const noexcept { return entries.size(); }
+  uint64_t size() const noexcept { return distinct; }
   uint64_t bytes() const noexcept { return entryBytes; }
+  // The most memory the build has taken, also after it overflowed.
+  uint64_t buildBytes() const noexcept { return chunkBytes + distinct * ENTRY_OVERHEAD_BYTES; }
 
   // Sorts the entries; entry ordinals are valid afterwards.
   void finish() {
@@ -141,8 +160,8 @@ public:
   // Memory a dictionary over values of `plainBytes` bytes, with at most
   // `entries` distinct ones, can take while it is built.
   static uint64_t buildBytesBound(uint64_t plainBytes, uint64_t entries) {
-    return std::min(budget(plainBytes), MAX_ENTRY_BYTES)
-        + std::min(entries, MAX_ENTRIES) * ENTRY_OVERHEAD_BYTES;
+    auto entryBytes = std::min(budget(plainBytes), MAX_ENTRY_BYTES);
+    return entryBytes + entryBytes / 3 + CHUNK_BYTES + std::min(entries, MAX_ENTRIES) * ENTRY_OVERHEAD_BYTES;
   }
 
   // Bytes of the ordinals for `values` values over `entries` entries, at most.

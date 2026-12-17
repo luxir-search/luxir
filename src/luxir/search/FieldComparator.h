@@ -1226,6 +1226,9 @@ class StrColComparator : public FieldComparator {
   bool dictionarySegment = false;
 
 public:
+  // Fixed memory per slot: one cell of values, missing and entries.
+  static constexpr size_t SLOT_BYTES = sizeof(std::string) + sizeof(uint8_t) + sizeof(SlotEntry);
+
   StrColComparator(bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields)
     : FieldComparator(fields),
       sortMultiplier(reversed ? -1 : 1),
