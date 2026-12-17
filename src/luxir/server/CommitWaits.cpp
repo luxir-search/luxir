@@ -142,6 +142,7 @@ void CommitWaits::admit(std::shared_ptr<Wait> wait, std::stop_token stop) {
   }
   if (!ready.empty()) { finish(ready); return; }
   wait->cancellation.emplace(stop, [this, name = wait->name, id = wait->id] { cancel(name, id); });
+  if (floorParked && std::holds_alternative<Local>(wait->kind)) floorParked();
   Signal::emit(std::holds_alternative<Bucket>(wait->kind) ? "bucketWaitParked" : "replicationWaitParked");
 }
 

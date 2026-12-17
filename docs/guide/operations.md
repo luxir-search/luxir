@@ -307,6 +307,8 @@ Shared stores poll catalog selection and the selected `STATE` on the control
 executor. `--store.refresh-poll-ms` defaults to `min(1000, retention/4)`;
 `--store.refresh-margin-ms` defaults to `retention/2`. Values must satisfy
 `0 < poll < margin < retention`; shared storage cannot disable retention.
+A search with a `min_commit` that the node has not observed brings the next poll
+forward, to at most one every 100 ms.
 Use the same retention setting on all nodes sharing a store; readers do not
 negotiate the writer's retention window.
 A successful unchanged observation renews freshness. Observations are dated

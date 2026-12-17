@@ -121,6 +121,7 @@ private:
   std::optional<std::vector<std::string>> initialTenants; // Discovered alongside LAYOUT at startup.
   std::mutex refreshWaitMutex;
   std::condition_variable_any refreshWake;
+  bool refreshWanted = false; // A request waits for a commit that this node has not observed.
   std::jthread refreshThread; // Only schedules work; storage I/O runs on the control executor.
   void refreshShared(bool startup);
   using Bindings = std::map<std::string, std::shared_ptr<Collection>>;
@@ -186,6 +187,7 @@ public:
   void startRefresh(ControlExecutor& control, bool background);
   void stopRefresh();
   std::future<void> refreshSharedStorage(ControlExecutor& control, bool startup = false);
+  void refreshSoon(); // Brings the next background pass forward.
 
   // A tenant or collection name: [a-z][a-z0-9_]*, at most 255 bytes.
   static void validateName(std::string_view name, std::string_view kind = "collection");

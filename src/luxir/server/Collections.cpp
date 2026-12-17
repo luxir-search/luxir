@@ -229,13 +229,25 @@ void Collections::startRefresh(ControlExecutor& control, bool background) {
     while (!stop.stop_requested()) {
       {
         std::unique_lock lock(refreshWaitMutex);
-        refreshWake.wait_for(lock, stop, factory->freshness.poll, [] { return false; });
+        auto poll = factory->freshness.poll;
+        auto spacing = std::min(poll, std::chrono::milliseconds(100)); // Of passes that requests bring forward.
+        refreshWake.wait_for(lock, stop, spacing, [] { return false; });
+        refreshWake.wait_for(lock, stop, poll - spacing, [&] { return refreshWanted; });
+        refreshWanted = false;
       }
       if (stop.stop_requested()) break;
       try { refreshSharedStorage(control).get(); }
       catch (const std::exception& e) { LOG_WARN("Shared-store refresh failed: {}", e.what()); }
     }
   });
+}
+
+void Collections::refreshSoon() {
+  {
+    std::lock_guard lock(refreshWaitMutex);
+    refreshWanted = true;
+  }
+  refreshWake.notify_one();
 }
 
 void Collections::stopRefresh() {

@@ -686,6 +686,26 @@ TEST_F(BucketWaitTest, WaitBypassesIntervalAndReturnsAReadableCommitInJson) {
   EXPECT_EQ(BucketOutcome::SATISFIED, schemaResult.bucket->outcome);
 }
 
+TEST_F(BucketWaitTest, ReaderLooksForAFloorBeforeItsNextPoll) {
+  open();
+  ASSERT_NO_FATAL_FAILURE(seed());
+  fixtureReader = ram->client();
+  auto clean = scope_guard([] { fixtureReader.reset(); });
+  auto shared = readerConfig(config, false);
+  shared.store.refresh_poll_ms = 60'000;
+  LuxirNode reader(shared, Mode::SERVE);
+  for (auto id : {"one", "two"}) {
+    ASSERT_TRUE(index("main", id));
+    ASSERT_EQ(BucketOutcome::SATISFIED, wait(tip()).get().bucket->outcome);
+    std::promise<CommitWaits::CommitResult> found;
+    auto& waits = reader.getCommitWaits();
+    waits.awaitCommit(CollectionId::of("main"), tip(), waits.deadlineAfter(10'000), {},
+                      [&](auto result) { found.set_value(std::move(result)); });
+    auto result = found.get_future().get();
+    EXPECT_FALSE(result.error) << result.error->message;
+  }
+}
+
 TEST(BucketWaitVersity, ColdReaderAdmitsTheConfirmedCommit) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   Temp dir;

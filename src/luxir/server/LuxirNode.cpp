@@ -183,6 +183,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   preWarmTimeZoneDatabase();
   collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
 
+  if (collections_->storage().freshness.enabled()) commitWaits->onFloorParked([this] { collections_->refreshSoon(); });
   if (hasBucket) {
     auto& storage = collections_->storage();
     if (!storage.exclusive() || storage.diskPath().empty()) {

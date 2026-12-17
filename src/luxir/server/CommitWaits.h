@@ -81,6 +81,7 @@ private:
   std::map<std::pair<Clock::time_point, uint64_t>, CollectionId> deadlines;
   ReplicationSource& source;
   BucketSyncer* bucket = nullptr;
+  std::function<void()> floorParked; // A request waits for a commit that this node has not observed.
   bool following;
   Now now;
   bool closed = false;
@@ -102,6 +103,7 @@ public:
       : source(source), following(following), now(std::move(now)) {}
   ~CommitWaits();
   void setBucket(BucketSyncer& syncer) { bucket = &syncer; }
+  void onFloorParked(std::function<void()> callback) { floorParked = std::move(callback); }
   void validate(const Options& options) const;
   Publication preparePublication(CollectionId name, CommitId commit, const Options& options,
                                  ReplicationSource::Members members = ReplicationSource::Members::SERVING);
