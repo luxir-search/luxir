@@ -224,10 +224,10 @@ TEST_F(SnapshotFreshnessTest, ConfirmedRenameRemovesTheSourceBinding) {
   ASSERT_EQ(1u, entries.size());
   EXPECT_EQ("renamed", entries.front().id.name);
   EXPECT_EQ(incarnation, reader->getCollection("renamed")->getReaderManager().getReader()->incarnation());
-  EXPECT_TRUE(old->getReaderManager().isClosed());
+  EXPECT_EQ(old, reader->getCollection("renamed"));
 }
 
-TEST_F(SnapshotFreshnessTest, FailedConfirmedReplacementDisplacesTheReader) {
+TEST_F(SnapshotFreshnessTest, FailedConfirmedReplacementKeepsAnUnclaimedReader) {
   auto old = reader->getCollection("main");
   writer->deleteCollection("main");
   CollectionHelper replacement(*writer);
@@ -235,12 +235,8 @@ TEST_F(SnapshotFreshnessTest, FailedConfirmedReplacementDisplacesTheReader) {
   auto dir = replacement.collection().getShard()->getDirectory();
   dir->publishFile("STATE", std::as_bytes(std::span("{", 1)), Directory::PublishMode::REPLACE);
   refresh();
-  EXPECT_THROW(reader->getCollection("main"), CollectionUnavailableError);
-  EXPECT_TRUE(old->getReaderManager().isClosed());
-  auto entries = reader->collections().entries();
-  ASSERT_EQ(1u, entries.size());
-  EXPECT_FALSE(entries.front().error.empty());
-  EXPECT_NE(old, entries.front().collection);
+  EXPECT_EQ(old, reader->getCollection("main"));
+  EXPECT_FALSE(old->getReaderManager().isClosed());
 }
 
 TEST_F(SnapshotFreshnessTest, StalledTenantDoesNotDelayAnotherTenant) {
@@ -301,9 +297,6 @@ TEST_F(SnapshotFreshnessTest, SupersededObservationDoesNotRenewTheOldManager) {
   resume.set_value(); released = true;
   pending.get();
   EXPECT_EQ(count, old->getReaderManager().freshnessStats().observations);
-  expectStale();
-  Signal::unlisten("sharedSnapshotConfirming");
-  refresh();
   EXPECT_TRUE(old->getReaderManager().isClosed());
   EXPECT_TRUE(manager().freshnessStats().admissible);
 }

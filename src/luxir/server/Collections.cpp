@@ -310,20 +310,13 @@ void Collections::refreshReadOnly(bool startup) {
 
 void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, bool startup, size_t width) {
   auto& storage = catalog(tenant);
-  auto activeNames = [](const TenantCatalog::State& catalog) {
-    std::map<std::string_view, std::string_view> active;
-    for (const auto& entry : catalog.entries) if (entry.name && entry.state == "active") {
-      active.emplace(*entry.name, entry.id);
-    }
-    return active;
-  };
   auto missedCatalog = [&] {
     for (const auto& [name, collection] : bindings) {
       if (auto shard = collection->getShard()) shard->getReaderManager().observationFailed();
     }
   };
 
-  // Retry a new binding once if its incarnation moved during observation.
+  // Advance known incarnations even if new ones keep appearing in the catalog.
   for (int attempt = 0; attempt < 2; ++attempt) {
     TenantCatalog::State selected;
     Directory::PublicationVersion version;
@@ -336,37 +329,40 @@ void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, b
       LOG_WARN("Shared-store catalog observation for '{}' failed: {}", tenant, e.what());
       return;
     }
-    auto active = activeNames(selected);
+    auto active = TenantCatalog::activeNames(selected);
     if (active.empty() && bindings.empty()) return;
 
+    TenantCatalog::Names current;
+    std::map<std::string, std::shared_ptr<Collection>, std::less<>> opened; // Readers keyed by incarnation.
+    for (const auto& [name, collection] : bindings) {
+      auto shard = collection->getShard();
+      auto fixed = shard ? shard->getSnapshots().snapshot() : nullptr;
+      if (fixed && !shard->getReaderManager().isClosed() && !collection->isFailed()) {
+        current.emplace(name, fixed->id.incarnation);
+        opened.emplace(fixed->id.incarnation, collection);
+      }
+    }
     struct Open {
       CollectionId id;
       std::string_view incarnation;
-      std::shared_ptr<Collection> current = nullptr;
-      std::shared_ptr<Collection> next = nullptr;
+      std::shared_ptr<Collection> collection;
+      bool served;
       CommitSnapshotRegistry::Clock::time_point started = {};
       std::string tip = "";
       CommitSnapshotRegistry::SharedObservation observation = {};
       std::string failure = "";
     };
     std::vector<Open> work;
-    for (auto [name, incarnation] : active) {
-      auto it = bindings.find(std::string(name));
-      work.push_back({{tenant, std::string(name)}, incarnation, it == bindings.end() ? nullptr : it->second});
+    for (const auto& [name, incarnation] : active) {
+      auto it = opened.find(incarnation);
+      work.push_back({{tenant, name}, incarnation, it == opened.end() ? nullptr : it->second, it != opened.end()});
     }
     parallelOpens(work.size(), width, [&](size_t i) {
       auto& row = work[i];
       try {
         row.started = now();
-        auto shard = row.current ? row.current->getShard() : nullptr;
-        auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
-        if (previous && previous->id.incarnation == row.incarnation && !shard->getReaderManager().isClosed()) {
-          if (row.current->isFailed()) return;
-          row.next = row.current;
-        } else {
-          row.next = makeCollection(row.id, storage.directory(row.incarnation));
-        }
-        auto& registry = row.next->getShard()->getSnapshots();
+        if (!row.collection) row.collection = makeCollection(row.id, storage.directory(row.incarnation));
+        auto& registry = row.collection->getShard()->getSnapshots();
         row.tip = registry.readSharedTip();
         Signal::emit("sharedSnapshotConfirming", &registry);
       } catch (const std::exception& e) { row.failure = e.what(); }
@@ -389,7 +385,7 @@ void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, b
       auto& row = work[i - 1];
       if (row.tip.empty()) return;
       try {
-        row.observation = row.next->getShard()->getSnapshots().prepareShared(row.started, row.incarnation,
+        row.observation = row.collection->getShard()->getSnapshots().prepareShared(row.started, row.incarnation,
                                                                              row.tip, false, verifyOnOpen);
       } catch (const std::exception& e) { row.failure = e.what(); }
     });
@@ -398,46 +394,59 @@ void Collections::refreshTenant(const std::string& tenant, Bindings& bindings, b
       return;
     }
     auto revision = confirmed ? confirmed->rev : selected.rev;
-    if (confirmed) active = activeNames(*confirmed);
-
-    auto next = bindings;
-    std::erase_if(next, [&](const auto& binding) { return !active.contains(binding.first); });
-    bool retry = false;
+    auto finalNames = confirmed ? TenantCatalog::activeNames(*confirmed) : active;
+    std::map<std::string_view, std::string_view> finalRoutes; // Incarnation -> confirmed name.
+    for (const auto& [name, incarnation] : finalNames) finalRoutes.emplace(incarnation, name);
+    std::map<std::string_view, std::string> failed;
+    std::vector<Open*> moving;
+    auto publish = [&](Open& row) {
+      auto& registry = row.collection->getShard()->getSnapshots();
+      if (registry.publishShared(std::move(row.observation))) return true;
+      if (row.served) registry.readers.observationFailed();
+      return false;
+    };
     for (auto& row : work) {
-      auto observed = active.find(row.id.name);
-      if (observed == active.end()) continue;
-      auto old = row.current ? row.current->getShard() : nullptr;
-      auto failObservation = [&] { if (old) old->getReaderManager().observationFailed(); };
-      // Equal incarnation before and after STATE is accepted.
-      if (observed->second != row.incarnation) {
-        retry |= !row.current;
-        failObservation();
-        continue;
+      if (auto route = finalRoutes.find(row.incarnation); route != finalRoutes.end()) {
+        if (row.collection && row.failure.empty()) {
+          if (row.served && row.collection->getId().name != route->second) {
+            moving.push_back(&row);
+            continue;
+          }
+          if (publish(row)) {
+            if (!row.served) {
+              watch(*row.collection);
+              opened.emplace(row.incarnation, std::move(row.collection));
+            }
+            continue;
+          }
+          if (row.served) continue;
+        }
+        if (!row.failure.empty()) LOG_WARN("Shared-store observation of '{}' failed: {}", row.id.label(), row.failure);
+        if (!row.served) failed.emplace(row.incarnation, row.failure.empty() ? "shared snapshot was not admitted" : row.failure);
       }
-      if (row.next && row.failure.empty() &&
-          !row.next->getShard()->getSnapshots().publishShared(std::move(row.observation))) {
-        if (row.next != row.current) row.failure = "shared snapshot was not admitted";
-        else failObservation();
-      }
-      if (!row.failure.empty()) {
-        failObservation();
-        LOG_WARN("Shared-store observation of '{}' failed: {}", row.id.label(), row.failure);
-        if (row.next == row.current && old) continue;
-        auto reason = "failed to load: " + row.failure;
-        if (row.current && !old && reason == row.current->getUnavailableReason()) continue;
-        row.next = Collection::placeholder(row.id, std::move(reason));
-      }
-      if (!row.next || row.next == row.current) continue;
-      if (row.next->getShard()) watch(*row.next);
-      next.insert_or_assign(row.id.name, std::move(row.next));
+      if (row.served) row.collection->getReaderManager().observationFailed();
     }
-    if (confirmed) for (auto [name, incarnation] : active) {
-      if (!next.contains(std::string(name))) retry = true;
+
+    auto names = TenantCatalog::projectNames(finalNames, current, [&](const std::string& id) { return opened.contains(id); });
+    Bindings next;
+    for (const auto& [name, id] : names) next.emplace(name, opened.at(id));
+    for (const auto& [name, id] : finalNames) {
+      if (next.contains(name)) continue;
+      auto failure = failed.find(id);
+      auto reason = failure == failed.end() ? "confirmed incarnation has no reader" : "failed to load: " + failure->second;
+      auto old = bindings.find(name);
+      bool same = old != bindings.end() && old->second->getUnavailableReason() == reason;
+      next.emplace(name, same ? old->second : Collection::placeholder({tenant, name}, std::move(reason)));
     }
+    bool retry = std::ranges::any_of(finalRoutes, [&](const auto& route) {
+      return !opened.contains(route.first) && !failed.contains(route.first);
+    });
     if (next != bindings) {
       publishMapping(tenant, next, [revision] { return revision; });
       bindings.swap(next);
     }
+    // Publication invokes the commit feed. A moving reader now has its new name.
+    for (auto* row : moving) publish(*row);
     if (!retry) return;
   }
 }

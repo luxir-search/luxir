@@ -110,6 +110,27 @@ TenantCatalog::Snapshot TenantCatalog::snapshot() {
   return result;
 }
 
+TenantCatalog::Names TenantCatalog::activeNames(const State& state) {
+  Names names;
+  for (const auto& entry : state.entries) if (entry.name && entry.state == "active") names.emplace(*entry.name, entry.id);
+  return names;
+}
+
+TenantCatalog::Names TenantCatalog::projectNames(const Names& desired, const Names& current,
+                                                  const std::function<bool(const std::string&)>& ready) {
+  std::map<std::string_view, std::string_view> owners;
+  for (const auto& [name, id] : desired) if (!id.empty()) owners.emplace(id, name);
+  Names names;
+  for (const auto& [name, id] : desired) {
+    if (!id.empty() && ready(id)) names.emplace(name, id);
+    else if (auto old = current.find(name); old != current.end()) {
+      auto owner = owners.find(old->second);
+      if (owner == owners.end() || owner->second == name) names.emplace(name, old->second);
+    }
+  }
+  return names;
+}
+
 TenantCatalog::State TenantCatalog::read() { return snapshot().state; }
 
 std::pair<TenantCatalog::State, Directory::PublicationVersion> TenantCatalog::readVersioned() {

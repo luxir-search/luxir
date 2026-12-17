@@ -5,6 +5,7 @@
 #include "test/RamObjectStore.h"
 #include "test/SchemaBuilder.h"
 #include "luxir/reader/SourceReader.h"
+#include "luxir/server/CommitWaits.h"
 #include "luxir/server/Scrubber.h"
 #include "luxir/store/SourceFiles.h"
 #include "luxir/store/StorageRegistry.h"
@@ -118,9 +119,7 @@ TEST(ObjectStoreTest, ChangedCatalogAfterStateDoesNotRenewTheOldReader) {
     auto cleanup = scope_guard([] { Signal::unlisten("sharedSnapshotConfirming"); });
     reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
   }
-  EXPECT_EQ(previous, reader.getCollection("main"));
   EXPECT_EQ(before, registry.readers.freshnessStats().observations);
-  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
   EXPECT_NE(previous, reader.getCollection("main"));
   EXPECT_EQ((std::vector<std::string>{"new"}), objectQueryIds(reader));
 }
@@ -144,6 +143,116 @@ TEST(ObjectStoreTest, StartupRetriesACatalogRemapAfterState) {
   auto cleanup = scope_guard([] { Signal::unlisten("sharedSnapshotConfirming"); });
   LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
   EXPECT_EQ((std::vector<std::string>{"new"}), objectQueryIds(reader));
+}
+
+TEST(ObjectStoreTest, TwoSwapsUseOnlyTheConfirmedBindings) {
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  for (auto name : {"a", "b", "c"}) {
+    ASSERT_TRUE(CollectionHelper(writer, name).index(flatdoc("id", name), UpdateMessage::COMMIT).success);
+  }
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  auto config = objectConfig(store);
+  config.store.open_threads = 1;
+  LuxirNode reader(config, LuxirNode::Mode::PULL);
+  auto a = reader.getCollection("a"), b = reader.getCollection("b"), c = reader.getCollection("c");
+  writer.swapCollections(CollectionId::of("a"), CollectionId::of("b"));
+  store->import(writer.collections().storage(), "export");
+  bool swapped = false;
+  Signal::listen("sharedSnapshotConfirming", [&](void*, void*, void*) -> void* {
+    if (!std::exchange(swapped, true)) {
+      writer.swapCollections(CollectionId::of("b"), CollectionId::of("c"));
+      store->import(writer.collections().storage(), "export");
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("sharedSnapshotConfirming"); });
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  EXPECT_EQ(b, reader.getCollection("a"));
+  EXPECT_EQ(c, reader.getCollection("b"));
+  EXPECT_EQ(a, reader.getCollection("c"));
+}
+
+TEST(ObjectStoreTest, RenameDuringConfirmationReusesTheReader) {
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  ASSERT_TRUE(CollectionHelper(writer).index(flatdoc("id", "old"), UpdateMessage::COMMIT).success);
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
+  auto old = reader.getCollection("main");
+  bool renamed = false;
+  Signal::listen("sharedSnapshotConfirming", [&](void*, void*, void*) -> void* {
+    if (!std::exchange(renamed, true)) {
+      writer.renameCollection(CollectionId::of("main"), CollectionId::of("renamed"));
+      store->import(writer.collections().storage(), "export");
+      store->takeRequests();
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("sharedSnapshotConfirming"); });
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  EXPECT_EQ(old, reader.getCollection("renamed"));
+  EXPECT_THROW(reader.getCollection("main"), CollectionNotFoundError);
+  EXPECT_EQ(0u, counts(store->takeRequests())[Op::RANGE]);
+}
+
+TEST(ObjectStoreTest, MovingReadersPublishCommitsUnderTheNewName) {
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  ASSERT_TRUE(CollectionHelper(writer).index(flatdoc("id", "old"), UpdateMessage::COMMIT).success);
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  std::optional<CommitWaits::CommitResult> onOldName;
+  LuxirNode reader(objectConfig(store), LuxirNode::Mode::PULL);
+  auto reused = reader.getCollection("main");
+  auto floor = reused->getShard()->getSnapshots().snapshot()->id;
+  ++floor.index_gen;
+  auto& waits = reader.getCommitWaits();
+  waits.awaitCommit(CollectionId::of("main"), floor, waits.deadlineAfter(30000), {},
+                    [&](auto result) { onOldName = std::move(result); });
+  writer.renameCollection(CollectionId::of("main"), CollectionId::of("renamed"));
+  ASSERT_TRUE(CollectionHelper(writer, "renamed").index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
+  store->import(writer.collections().storage(), "export");
+  Signal::listen("collectionMappingPublished", [&](void* source, void*, void*) -> void* {
+    if (source == &reader.collections()) {
+      EXPECT_FALSE(onOldName);
+      EXPECT_LT(reused->getShard()->getSnapshots().snapshot()->id.index_gen, floor.index_gen);
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("collectionMappingPublished"); });
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  ASSERT_TRUE(onOldName);
+  EXPECT_TRUE(onOldName->error);
+  EXPECT_EQ(reused, reader.getCollection("renamed"));
+  EXPECT_EQ(floor, reused->getShard()->getSnapshots().snapshot()->id);
+}
+
+TEST(ObjectStoreTest, UnseenConfirmedNamesHavePlaceholdersOnBothPasses) {
+  LuxirNode writer(LuxirConfig(), LuxirNode::Mode::PULL);
+  ASSERT_TRUE(CollectionHelper(writer).index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+  auto store = std::make_shared<RamObjectStore>();
+  store->import(writer.collections().storage(), "export");
+  auto config = objectConfig(store);
+  config.store.open_threads = 1;
+  LuxirNode reader(config, LuxirNode::Mode::PULL);
+  int remaps = 0;
+  Signal::listen("sharedSnapshotConfirming", [&](void*, void*, void*) -> void* {
+    if (remaps == 0 || (remaps == 1 && reader.collections().get(CollectionId::of("first")))) {
+      if (remaps == 1) {
+        EXPECT_THROW(reader.getCollection("main"), CollectionUnavailableError);
+      }
+      ++remaps;
+      writer.renameCollection(CollectionId::of("main"), CollectionId::of(remaps == 1 ? "first" : "second"));
+      EXPECT_TRUE(CollectionHelper(writer).index(flatdoc("id", "replacement"), UpdateMessage::COMMIT).success);
+      store->import(writer.collections().storage(), "export");
+    }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("sharedSnapshotConfirming"); });
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  EXPECT_EQ(2, remaps);
+  EXPECT_THROW(reader.getCollection("main"), CollectionUnavailableError);
+  EXPECT_TRUE(reader.getCollection("second")->getShard());
 }
 
 TEST(ObjectStoreTest, BoundSourceDataCanDisappearBeforeItIsRead) {

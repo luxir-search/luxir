@@ -57,6 +57,12 @@ private:
 public:
   TenantCatalog(DirectoryFactory& factory, std::string_view tenant = CollectionId::kDefaultTenant,
                 std::string_view node = {}, std::string_view lifetime = {}, Now now = Clock::now);
+  using Names = std::map<std::string, std::string>;
+  static Names activeNames(const State& state);
+  // Ready IDs take their desired names. A lagging name can keep an ID that
+  // the desired map has not assigned elsewhere.
+  static Names projectNames(const Names& desired, const Names& current,
+                            const std::function<bool(const std::string&)>& ready);
   static void initialize(DirectoryFactory& factory, bool writable);
   static std::vector<CollectionId> collections(DirectoryFactory& factory);
   static void recover(DirectoryFactory& factory, bool follower, std::string_view node, std::string_view lifetime);

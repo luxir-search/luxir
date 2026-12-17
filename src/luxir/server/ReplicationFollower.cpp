@@ -585,17 +585,14 @@ struct ReplicationFollower::Impl {
         auto activates = [](const State& state) { return state.prepared && !state.busy; };
         for (const auto& entry : node.collections().entries(tenant)) current[entry.id.name] = {};
         for (const auto& [key, state] : states) if (key.tenant == tenant && state.selectedName) current[*state.selectedName] = key.incarnation;
-        for (const auto& [name, id] : mapping.names) if (!id.empty()) owners[id] = name;
-        for (const auto& [name, id] : mapping.names) {
+        names = TenantCatalog::projectNames(desired, current, [&](const std::string& id) {
           auto it = states.find({tenant, id});
-          bool ready = it != states.end() && (activates(it->second) ||
+          return it != states.end() && (activates(it->second) ||
               (it->second.local && !it->second.local->isFailed() && it->second.serving));
-          if (ready) names[name] = id;
-          else {
-            auto old = current.find(name);
-            if (old != current.end() && (!owners.contains(old->second) || owners.at(old->second) == name)) names[name] = old->second;
-            else names[name] = {}; // Never serve data now assigned to another name.
-          }
+        });
+        for (const auto& [name, id] : desired) {
+          names.try_emplace(name); // Keep unavailable routes in the follower catalog.
+          if (!id.empty()) owners[id] = name;
         }
         for (const auto& [key, state] : states) if (key.tenant == tenant && state.selectedName && !state.advertised && !state.remove
             && !names.contains(*state.selectedName) && !owners.contains(key.incarnation))
