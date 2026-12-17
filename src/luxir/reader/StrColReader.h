@@ -150,10 +150,12 @@ public:
     memcpy(&info, ordMeta + block * sizeof(info), sizeof(info));
     uint32_t residual = 0;
     if (info.bits != 0) {
-      const char* packed = ordBlocks + info.payloadOffset;
+      const char* packed;
       if (window) {
         auto count = std::min<uint64_t>(OrdColumnFormat::BLOCK_SIZE, (uint64_t)values - block * OrdColumnFormat::BLOCK_SIZE);
         packed = window->read(info.payloadOffset, LinearPack::packedByteSize(count, info.bits) + LinearPack::TAIL_PAD).data();
+      } else {
+        packed = ordBlocks + info.payloadOffset;
       }
       residual = LinearPack::select32(packed, rankInBlock, info.bits, LinearPack::mask32(info.bits));
     }
@@ -186,7 +188,7 @@ public:
   /// Works on a windowed reader too, where the view lasts until its next read.
   std::string_view stringAt(int64_t index) const {
     auto [start, end] = stringOffsets(index);
-    if (!valuesData) {
+    if (window && !dictionary) {
       auto view = window->read((uint64_t)start, (uint64_t)(end - start));
       return {view.data(), view.size()};
     }

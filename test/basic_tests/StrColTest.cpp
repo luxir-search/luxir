@@ -1409,7 +1409,7 @@ TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
       std::vector<std::string> set{tags[(size_t)i % 10], tags[(size_t)(i / 10) % 10]};
       std::ranges::sort(set);
       set.erase(std::unique(set.begin(), set.end()), set.end());
-      auto doc = flatdoc("id", id, "path_sc", path, "flag_sc", flag, "same_sc", "same",
+      auto doc = flatdoc("id", id, "path_sc", path, "flag_sc", flag, "same_sc", "same", "empty_sc", "",
                          "unique_sc", unique, "tags_ssc", set, "path_s", path, "tags_ss", set);
       if (i % 4) {
         auto optional = std::to_string(i % 3);
@@ -1419,6 +1419,7 @@ TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
       expected["path_sc"][id] = {path};
       expected["flag_sc"][id] = {flag};
       expected["same_sc"][id] = {"same"};
+      expected["empty_sc"][id] = {""};
       expected["unique_sc"][id] = {unique};
       expected["tags_ssc"][id] = set;
     }

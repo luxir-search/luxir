@@ -5,6 +5,7 @@
 #include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/QueryBuild.h"
 #include "test/StrictStorage.h"
 #include "test/TestUtils.h"
 
@@ -28,7 +29,7 @@ protected:
       for (int i = 0; i < 1024; ++i) {
         auto text = std::format("alpha beta gamma t{:016x} t{:016x} t{:016x}", rng(), rng(), rng());
         docs.push_back(flatdoc("id", std::format("{}-{}", seg, i), "body_w", text, "n_i", (int64_t)i,
-                               "host_sc", std::format("host-{}", rng() % 50)));
+                               "host_sc", std::format("host-{}", rng() % 50), "empty_sc", ""));
       }
       ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
     }
@@ -100,6 +101,15 @@ TEST_F(ListPartsTest, listsTheOrdinalsOfAStringDictionary) {
     EXPECT_GT(count(parts, descriptors, PartKind::COLUMN_INDEX), 0);
     EXPECT_GT(count(metadata, descriptors, PartKind::COLUMN_INDEX), 0);
   }
+}
+
+// The single entry of a column of empty strings takes no bytes to read.
+TEST_F(ListPartsTest, emptyStringDictionarySortsFromCachedStorage) {
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = cached;
+  qb::sort(req->topDocs().limit(5).allQuery().fields({"empty_sc"}), "empty_sc", qb::ASC);
+  req->execute(-2);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
 }
 
 TEST_F(ListPartsTest, warmingBeforeASearchLeavesNothingCold) {
