@@ -291,6 +291,9 @@ static grpc::Status grpcStatus(const ErrorInfo& info) {
   wire.kind = (luxir::api::Error::Kind)info.kind;
   wire.code = info.code;
   wire.message = info.message;
+  std::vector<std::pair<std::string_view, std::string_view>> fields(info.fields.begin(), info.fields.end());
+  wire.fields = luxir::api::map_view<std::string_view, std::string_view>(
+      std::span<const std::pair<std::string_view, std::string_view>>(fields));
   return grpc::Status(code, info.message, encodeRpcStatusDetails((int32_t)code, info.message, wire));
 }
 
@@ -935,6 +938,12 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
   };
 
   try {
+    // The update gate first: a collection its writer failed on (superseded)
+    // answers the gate's refusal rather than unavailable. Then the writer
+    // precondition, also before resolution: a refused request creates nothing.
+    auto requested = LuxirNode::target(kCallerTenant, request->proto.collection);
+    call.server.getLuxirNode().collections().checkUpdateGate(requested);
+    call.server.getLuxirNode().checkWriterPrecondition(requested, request->proto.writer_precondition);
     auto& node = call.server.getLuxirNode();
     if (const auto& commit = request->proto.commit) {
       auto options = CommitWaits::Options::from(*commit);
@@ -944,6 +953,9 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
     auto collection = resolveUpdateCollection(call.server, request->proto);
     auto shard = collection->getShard();
     auto iw = shard->requireIndexWriter();
+    // Again with the writer in hand: one opened since the check above must not
+    // take a request meant for its predecessor.
+    call.server.getLuxirNode().checkWriterPrecondition(requested, request->proto.writer_precondition);
 
     Update* updateMessage = new Update(std::move(request), &call, startTime);
     updateMessage->keepAlive = std::move(keepAlive);
@@ -1139,7 +1151,11 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         };
         auto state = std::make_shared<State>();
         auto& proto = request->proto;
-        auto collection = call.server.getLuxirNode().getOrCreateCollection(LuxirNode::target(proto.tenant, proto.collection));
+        auto target = LuxirNode::target(proto.tenant, proto.collection);
+        // A schema change is an update: the gate refuses it before the
+        // collection is resolved (or created), as it refuses an update.
+        call.server.getLuxirNode().collections().checkUpdateGate(target);
+        auto collection = call.server.getLuxirNode().getOrCreateCollection(target);
         auto newSchema = collection->updateSchema(*proto.schema, proto.mode);
         auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(collection->getId(), newSchema->id, options);
         newSchema->schema->toProto(&state->response.schema.emplace(), state->arena);

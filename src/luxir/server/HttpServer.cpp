@@ -118,6 +118,10 @@ struct ShardPin {
 // for conditions with an HTTP idiom of their own.
 static http::status httpStatusFor(const ErrorInfo& info) {
   if (info.code == "commit_incarnation_mismatch") return http::status::conflict;
+  // A storage plugin's refusal of an update for the collection's writer
+  // (an update gate, or a writer precondition): another node, or another
+  // generation of this node's writer, writes the collection now.
+  if (info.code == "not_writer" || info.code == "epoch_stale") return http::status::conflict;
   if (info.code == "method_not_allowed") return http::status::method_not_allowed;
   if (info.code == "request_too_large") return http::status::payload_too_large;
   if (info.code == "request_timeout") return http::status::request_timeout;
@@ -164,6 +168,14 @@ struct HttpUpdateState {
 struct HttpStreamWriterTarget {
   std::shared_ptr<Collection> collection;
   std::shared_ptr<IndexWriter> indexWriter;
+  // The writer preconditions the stream's groups set for this collection: the
+  // ?commit=true commit at EOF is checked against each of them again.
+  std::vector<std::string> preconditions;
+
+  void notePrecondition(std::string_view precondition) {
+    if (precondition.empty() || std::ranges::find(preconditions, precondition) != preconditions.end()) return;
+    preconditions.emplace_back(precondition);
+  }
 };
 
 struct HttpStreamControlRequest {
@@ -314,6 +326,7 @@ struct HttpStreamGroup {
   std::string requestId;
   std::optional<std::string> closeRequestId;
   bool open = false;
+  bool submitted = false;  // a batch of the group was handed to submission
 
   bool allOrNone() const { return request && request->proto.all_or_none; }
   bool returnIds() const { return request && request->proto.return_ids; }
@@ -2502,10 +2515,18 @@ private:
       if (const auto& commit = state->proto.commit) self->node_.getCommitWaits().validate(CommitWaits::Options::from(*commit));
       auto admission = std::make_unique<BufferedUpdate>(self, std::move(state), shardPin, startTime);
       fallback = ErrorKind::INTERNAL;
-      auto collection = self->node_.getOrCreateCollection(LuxirNode::target(tenant, admission->req->collection));
+      // The update gate first: a collection its writer failed on (superseded)
+      // answers the gate's refusal rather than unavailable.
+      auto requested = LuxirNode::target(tenant, admission->req->collection);
+      self->node_.collections().checkUpdateGate(requested);
+      self->node_.checkWriterPrecondition(requested, admission->req->writer_precondition);
+      auto collection = self->node_.getOrCreateCollection(requested);
       admission->target = collection->getId();
       admission->track(self->node_, InflightTransport::HTTP);
       auto iw = collection->getShard()->requireIndexWriter();
+      // Again with the writer in hand: one opened since the check above must
+      // not take a request meant for its predecessor.
+      self->node_.checkWriterPrecondition(requested, admission->req->writer_precondition);
       admission->captureRawDocs(iw->getSchema()->source.enabled);
       msg = admission.release();
       if (!iw->submitUpdate(msg)) throw std::runtime_error("update was not admitted");
@@ -3194,6 +3215,9 @@ private:
     auto shardPin = makeShardPin();
     node_.getControlExecutor().enqueue([self = shared_from_this(), state, shardPin, mode, wait, target = LuxirNode::target(tenant_, coll)] {
       try {
+        // A schema change is an update: the gate refuses it before the
+        // collection is resolved (or created), as it refuses an update.
+        self->node_.collections().checkUpdateGate(target);
         auto collection = self->node_.getOrCreateCollection(target);
         auto newSchema = collection->updateSchema(state->def, mode);
         self->respondPublished(shardPin, collection->getId(), newSchema->id, wait, ReplicationSource::Members::SERVING,
@@ -3390,7 +3414,7 @@ private:
       if (name == "collection" || name == "all_or_none" ||
           name == "return_ids" || name == "docs" || name == "delete_ids" ||
           name == "field_map" || name == "drop_unmapped" || name == "source_includes" ||
-          name == "source_excludes") {
+          name == "source_excludes" || name == "writer_precondition") {
         err = "_end_ control cannot carry submit-time field '" + std::string(name) + "'";
         return false;
       }
@@ -3406,7 +3430,8 @@ private:
       if (name == "collection" || name == "all_or_none" ||
           name == "return_ids" || name == "request_id" || name == "commit" ||
           name == "docs" || name == "delete_ids" || name == "field_map" ||
-          name == "drop_unmapped" || name == "source_includes" || name == "source_excludes") {
+          name == "drop_unmapped" || name == "source_includes" || name == "source_excludes" ||
+          name == "writer_precondition") {
         continue;
       }
       err = "unsupported _update_ control field '" + std::string(name) + "'";
@@ -3751,14 +3776,20 @@ private:
     state->group.open = true;
   }
 
-  HttpStreamWriterTarget* streamWriterTarget(const std::string& collectionName, ErrorInfo& err) {
+  // A first use resolves (and may create) the collection, so the update gate
+  // and the batch's writer precondition are checked before it.
+  HttpStreamWriterTarget* streamWriterTarget(const std::string& collectionName,
+                                             std::string_view writerPrecondition, ErrorInfo& err) {
     auto state = streamUpdate_;
     assert(state != nullptr);
     auto [it, inserted] = state->writerCache.try_emplace(collectionName);
     if (!inserted) return &it->second;
 
     try {
-      it->second.collection = node_.getOrCreateCollection(LuxirNode::target(state->tenant, collectionName));
+      auto requested = LuxirNode::target(state->tenant, collectionName);
+      node_.collections().checkUpdateGate(requested);
+      node_.checkWriterPrecondition(requested, writerPrecondition);
+      it->second.collection = node_.getOrCreateCollection(requested);
       it->second.indexWriter = it->second.collection->getShard()->requireIndexWriter();
     } catch (...) {
       err = currentExceptionInfo(ErrorKind::INTERNAL);
@@ -3788,7 +3819,8 @@ private:
     assert(state->indexing < state->maxIndexing);
 
     ErrorInfo err;
-    HttpStreamWriterTarget* target = streamWriterTarget(state->batch->collectionName, err);
+    HttpStreamWriterTarget* target = streamWriterTarget(state->batch->collectionName,
+                                                        state->batch->proto.writer_precondition, err);
     if (target == nullptr) {
       failStreamingUpdate(std::move(err));
       return false;
@@ -3796,12 +3828,27 @@ private:
     // The stream holds a cached writer, so a collection deleted mid-stream is only
     // visible here.  A batch that races the close is instead rejected inside the
     // graph and folded as a batch error; the batch after it ends the stream here.
+    // The update gate and a stopped admission are checked per batch for the same
+    // reason: the batches admitted before them stand, the stream ends here.
+    try {
+      target->indexWriter->checkAdmission();
+    } catch (...) {
+      failStreamingUpdate(currentExceptionInfo(ErrorKind::INTERNAL));
+      return false;
+    }
     if (target->indexWriter->isClosed()) {
       failStreamingUpdate({ErrorKind::UNAVAILABLE, "writer_closed",
                            "NDJSON batch rejected: index writer for collection '" +
                                state->batch->collectionName + "' is closed"});
       return false;
     }
+    try {
+      node_.checkWriterPrecondition(target->collection->getId(), state->batch->proto.writer_precondition);
+    } catch (...) {
+      failStreamingUpdate(currentExceptionInfo(ErrorKind::INTERNAL));
+      return false;
+    }
+    target->notePrecondition(state->batch->proto.writer_precondition);
 
     std::shared_ptr<HttpStreamBatchState> batch(std::move(state->batch));
     state->batch = std::make_unique<HttpStreamBatchState>(state->batchMaxDocs);
@@ -3863,6 +3910,7 @@ private:
     state->docsSeen += batch.docCount;
     state->interval.docCount += batch.docCount;
     state->interval.submitted = true;
+    state->group.submitted = true;
   }
 
   // The (field_map, drop_unmapped) pair travels as a unit: a group that sets either
@@ -3891,6 +3939,7 @@ private:
     if (state->group.request) {  // views into the group's arena, kept alive by requestOwner
       state->batch->proto.source_includes = state->group.request->proto.source_includes;
       state->batch->proto.source_excludes = state->group.request->proto.source_excludes;
+      state->batch->proto.writer_precondition = state->group.request->proto.writer_precondition;
     }
     applyUrlSourceFilter(state->batch->proto, state->url, state->batch->resource);
     state->batch->proto.request_id =
@@ -3964,6 +4013,36 @@ private:
     return false;
   }
 
+  // The precondition of a group that closes having submitted nothing: no
+  // batch carried it, so it is checked here, and under ?commit=true the
+  // group's collection takes the EOF commit, conditioned the same way.
+  bool checkEmptyStreamGroup() {
+    auto state = streamUpdate_;
+    assert(state != nullptr);
+    if (state->group.submitted || !state->group.request) return true;
+    std::string_view precondition = state->group.request->proto.writer_precondition;
+    if (precondition.empty()) return true;
+    ErrorInfo err;
+    try {
+      auto requested = LuxirNode::target(state->tenant, state->group.collectionName);
+      node_.collections().checkUpdateGate(requested);
+      HttpStreamWriterTarget* target = nullptr;
+      if (state->url.commit) {
+        target = streamWriterTarget(state->group.collectionName, precondition, err);
+        if (target == nullptr) {
+          failStreamingUpdate(std::move(err));
+          return false;
+        }
+      }
+      node_.checkWriterPrecondition(requested, precondition);
+      if (target != nullptr) target->notePrecondition(precondition);
+    } catch (...) {
+      failStreamingUpdate(currentExceptionInfo(ErrorKind::INTERNAL));
+      return false;
+    }
+    return true;
+  }
+
   bool closeCurrentStreamGroup(const std::shared_ptr<HttpStreamControlRequest>& closeRequest,
                                bool forceEmit) {
     auto state = streamUpdate_;
@@ -3991,6 +4070,7 @@ private:
       return false;
     }
 
+    if (!checkEmptyStreamGroup()) return false;
     if ((forceEmit || streamIntervalHasActivity(*state)) &&
         !emitCurrentStreamInterval(false, true)) {
       return false;
@@ -4344,7 +4424,7 @@ private:
 
     if (state->url.commit) {
       ErrorInfo err;
-      if (state->writerCache.empty() && streamWriterTarget(state->defaultCollectionName, err) == nullptr) {
+      if (state->writerCache.empty() && streamWriterTarget(state->defaultCollectionName, {}, err) == nullptr) {
         failStreamingUpdate(std::move(err));
         return;
       }
@@ -4416,6 +4496,9 @@ private:
           }, target->waitCancellation.get_token());
         }
       };
+      for (const auto& precondition : (*writers)[index].second.preconditions) {
+        node_.checkWriterPrecondition((*writers)[index].second.collection->getId(), precondition);
+      }
       auto message = std::make_unique<Commit>(std::move(request), shared_from_this(), state, writers, index);
       message->target = (*writers)[index].second.collection->getId();
       auto* msg = message.release();
