@@ -189,9 +189,9 @@ public:
   uint64_t dataCapacity() const noexcept override { return core->dataCapacity(); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results,
-      RequestControl* caller) noexcept override {
+      RequestControl* caller, const ReadContextPtr& context) noexcept override {
     uint64_t before = dispatch->calls.load();
-    auto result = core->submit(ledger, required, advisory, results, caller);
+    auto result = core->submit(ledger, required, advisory, results, caller, context);
     sourceRounds += dispatch->calls.load() != before;
     return result;
   }
