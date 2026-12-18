@@ -10,6 +10,7 @@
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/IndexReader.h"
+#include "luxir/codec/NumColumnFormat.h"
 #include "luxir/server/LuxirNode.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -73,6 +74,38 @@ struct Reads {
 
 Reads readsOf(const StrictStorageCounters& counts) {
   return {counts.readCounts().rounds, counts.sourceReads()};
+}
+
+// Segment s holds the values [s * 3000, s * 3000 + 3000) in docid order; with
+// `sparse`, every third document has none.
+void buildBands(CollectionHelper& collection, int segments, api::FieldDef::IndexMode mode, bool sparse) {
+  SchemaBuilder schema;
+  auto& text = schema.field(body);
+  text.type = api::FieldDef::FieldClass::TEXT;
+  text.stored = false;
+  schema.analyzer(text, "whitespace");
+  auto& numeric = schema.field(number);
+  numeric.type = api::FieldDef::FieldClass::INT;
+  numeric.index = mode;
+  numeric.column = true;
+  schema.set(collection.collection());
+  collection.getIndexWriter()->setMergeFactor(segments + 2);
+  for (int segment = 0; segment < segments; ++segment) {
+    std::vector<Doc> batch;
+    for (int doc = 0; doc < 3000; ++doc) {
+      auto id = std::format("s{}d{}", segment, doc);
+      if (sparse && doc % 3 == 0) batch.push_back(flatdoc("id", id, body, "alpha"));
+      else batch.push_back(flatdoc("id", id, body, "alpha", number, (int64_t)(segment * 3000 + doc)));
+    }
+    ASSERT_TRUE(collection.indexAll(batch).success);
+    collection.commit();
+  }
+}
+
+// Whether a cached read asked for exactly this part of a segment.
+bool asked(const StrictStorageCounters& counts, IndexReader::Segment& segment, const auto& part) {
+  auto file = Postings::getIndexFileName(segment.segmentCore().segmentName(), part.location.filenum());
+  return counts.fileStats(file).parts.contains({part.location.offset(), part.bytes});
 }
 
 } // namespace
@@ -184,6 +217,78 @@ TEST(NumericRangeReadTest, PrunedSegmentsReadNoRangeParts) {
   EXPECT_EQ(control->getMatchCount(), unrestricted->getMatchCount());
   EXPECT_EQ(2, SkipStats::numericPartRounds);
   for (auto& segment : cached->segments()) EXPECT_TRUE(asked(segment)) << segment.ord;
+}
+
+// A column-only count settled by the leaf zones reads the column index and
+// none of its value blocks; a segment outside the range reads neither.
+TEST(NumericRangeReadTest, ColumnOnlyZoneCountReadsNoValues) {
+  constexpr int64_t L = NumColumnFormat::LEAF_ZONE_SIZE;
+  LuxirNode node;
+  CollectionHelper collection(node);
+  ASSERT_NO_FATAL_FAILURE(buildBands(collection, 2, api::FieldDef::IndexMode::NONE, false));
+  auto writer = collection.getIndexWriter();
+  auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
+  auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+  StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir);
+  auto req = localReq(collection.getSearchEngine());
+  req->reader = cached;
+  auto& top = req->topDocs().limit(0).countLimit();
+  auto& mr = top.mr();
+  top.rawQuery() = qb::range(mr, number, qb::valI64(mr, L), nullptr, qb::valI64(mr, 3 * L - 1), nullptr);
+  req->execute(-2);
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  EXPECT_EQ(2 * L, req->getMatchCount());
+  for (auto& segment : cached->segments()) {
+    const auto* column = segment.postingsReader().fieldInfo(number)->numberColumn();
+    EXPECT_EQ(segment.ord == 0, asked(*counts, segment, column->index())) << segment.ord;
+    EXPECT_FALSE(asked(*counts, segment, column->blocks())) << segment.ord;
+  }
+}
+
+// A segment the range covers reads only its documents with a value, and one it
+// misses reads nothing; only the segment it crosses reads the column.
+TEST(NumericRangeReadTest, CoveredSegmentsReadOnlyTheirDocs) {
+  for (auto mode : {api::FieldDef::IndexMode::RANGE, api::FieldDef::IndexMode::NONE}) {
+    SCOPED_TRACE((int)mode);
+    LuxirNode node;
+    CollectionHelper collection(node);
+    ASSERT_NO_FATAL_FAILURE(buildBands(collection, 3, mode, true));
+    auto writer = collection.getIndexWriter();
+    auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
+    auto search = [&](std::shared_ptr<IndexReader> reader) {
+      auto req = localReq(collection.getSearchEngine());
+      req->reader = std::move(reader);
+      auto& top = req->topDocs().limit(5).countLimit().getScores().fields({"_score_"});
+      auto& mr = top.mr();
+      top.matchQuery(body, "alpha").filter(
+          qb::range(mr, number, qb::valI64(mr, 3000), nullptr, qb::valI64(mr, 7000), nullptr));
+      req->execute(-2);
+      return req;
+    };
+    auto expected = search(std::make_shared<IndexReader>(*shared));
+    ASSERT_TRUE(expected->ok()) << expected->errorMsg();
+    ASSERT_EQ(2000 + 1001 - 334, expected->getMatchCount());
+
+    auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+    StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir);
+    SkipStatsScope stats;
+    auto cold = search(cached);
+    ASSERT_TRUE(cold->ok()) << cold->errorMsg();
+    EXPECT_EQ(expected->getMatchCount(), cold->getMatchCount());
+    EXPECT_EQ(1, SkipStats::numericPartRounds);
+    for (auto& segment : cached->segments()) {
+      SCOPED_TRACE(segment.ord);
+      const auto* info = segment.postingsReader().fieldInfo(number);
+      EXPECT_EQ(segment.ord != 0, asked(*counts, segment, info->docsBitmap()));
+      EXPECT_EQ(segment.ord == 2, asked(*counts, segment, info->numberColumn()->index()));
+      EXPECT_EQ(segment.ord == 2, asked(*counts, segment, info->numberColumn()->blocks()));
+      if (info->points()) {
+        EXPECT_EQ(segment.ord == 2, asked(*counts, segment, info->points()->leaves()));
+      }
+    }
+  }
 }
 
 } // namespace luxir::test

@@ -806,7 +806,7 @@ TEST_F(NumericRangePointsTest, allSelectionArmsAreReachable) {
              ExpectedScorerKind::SCAN, Query::MatchState::UNKNOWN);
 
   using Consumption = Query::MembershipConsumption;
-  for (int64_t hi : {4095, 26'000, N - 1}) {
+  for (int64_t hi : {4095, 26'000, N - 2}) {
     expectShapeAndScorer(*reader, "arm_sorted", 0, hi, 0,
                         ExpectedScorerKind::SPARSE_VERIFY);
     // The aligned short prefix uses zones. Complements emit the remaining
@@ -824,6 +824,15 @@ TEST_F(NumericRangePointsTest, allSelectionArmsAreReachable) {
         consumption == Consumption::EITHER ? ExpectedScorerKind::ZONE_MAP
                                           : ExpectedScorerKind::POINTS_BIT,
         Query::MatchState::NONEMPTY, consumption);
+  }
+  // A range covering the column matches its documents with a value.
+  for (auto field : {"arm_sorted", "arm_sparse"}) {
+    MemPool pool;
+    QueryState state(pool, *reader, field, 0, N);
+    auto* supplier = state.weight->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    EXPECT_EQ(fieldInfo(segment, field).docsWithField, supplier->cost());
+    EXPECT_EQ(fullScan(*reader, field, 0, N), collect(buildScorerForTests(pool, *supplier, 0)));
   }
   // Sparse INSIDE runs map values to docs; multivalued runs visit documents.
   // Neither has the dense single-valued word-mask production price.
