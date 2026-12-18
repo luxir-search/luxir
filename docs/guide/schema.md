@@ -286,7 +286,8 @@ range and exact-match queries still work by quickly scanning the column. Define 
 concrete field with `index: "range"` when those operations need a points index,
 or `index: "match"` for a term dictionary that serves exact matches and lets
 field facets on low- and medium-cardinality values count without scanning the
-column (see [Faceting](faceting.md)).
+column (see [Faceting](faceting.md)). For timestamps, see
+[Range index for timestamps](dates.md#range-index-for-timestamps).
 The geo suffixes `_p` and `_ps` build one by default, because geo queries are
 their only use.
 
