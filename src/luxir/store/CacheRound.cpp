@@ -68,6 +68,7 @@ void Round::finish(size_t slot) try {
   if (!pending) return;
   assert(phase == Phase::SUBMITTED && slot == nextSlot);
   pending->finish(slot, results[slot], caller);
+  reread(slot);
   if (++nextSlot == results.size()) pending.reset();
 } catch (const RequestInterrupted& stop) {
   interrupt(stop.reason);
@@ -84,6 +85,23 @@ void Round::wait() try {
 } catch (const RequestInterrupted& stop) {
   interrupt(stop.reason);
   throw;
+}
+
+// A slot that joined a fill whose source gave up on another reader's expired context failed for that
+// reader, not this one: while this round's own context holds, read it again in a new fill. A fill this
+// round starts carries its own context, so this ends once that expires.
+void Round::reread(size_t slot) {
+  auto& result = results[slot];
+  while (result.error && !(context && context->expired())) {
+    try { std::rethrow_exception(result.error); }
+    catch (const ReadAbandonedError&) {}
+    catch (...) { return; }
+    result = {};
+    auto again = core->submit(*ledger, {&required[slot], 1}, {}, {&result, 1}, caller, context);
+    if (again.interruption != RequestControl::StopReason::NONE) throw RequestInterrupted(again.interruption);
+    if (again.error) result.error = again.error;
+    else if (again.pending) again.pending->finish(0, result, caller);
+  }
 }
 
 void Round::checkSettled() const {

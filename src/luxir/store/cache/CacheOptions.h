@@ -132,7 +132,7 @@ struct CacheStats {
   uint64_t fetchRetries = 0;
   uint64_t joins = 0;             // Required asks that waited on a fetch another ask started.
   uint64_t gapBytes = 0;          // Bytes read only because a merge crossed them.
-  uint64_t advisoryDropped = 0;
+  uint64_t advisoryDropped = 0;   // Advice not read: no room, or its context expired while queued.
   uint64_t admissionAttempts = 0; // Reclaim attempts run for a required ask.
   uint64_t admissionFailures = 0;
   uint64_t rescues = 0;           // Retired chunks an asker took back.

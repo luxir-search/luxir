@@ -1943,7 +1943,7 @@ public:
           std::exception_ptr error;
           try { file->read(op, PreadOptions{}); } catch (...) { error = std::current_exception(); }
           done(i, error);
-        })) continue;
+        }, &op)) continue;
         throw std::runtime_error("probe enqueue refused");
       } catch (...) { done(i, std::current_exception()); }
     }
@@ -2017,8 +2017,9 @@ void BM_LateColdRead(benchmark::State& state, bool usePread, bool late) {
       auto cache = std::make_shared<cache::RangeCache>(options);
       auto smallLedger = cache->createLedger(ReadRole::REQUEST, {});
       auto largeLedger = cache->createLedger(ReadRole::REQUEST, {});
-      cache::Round small(cache, smallLedger, ReadRole::REQUEST, {});
-      cache::Round large(cache, largeLedger, ReadRole::REQUEST, {});
+      // Two requests, so each has its own context: sources serve their reads by turns.
+      cache::Round small(cache, smallLedger, ReadRole::REQUEST, {}, nullptr, std::make_shared<ReadContext>());
+      cache::Round large(cache, largeLedger, ReadRole::REQUEST, {}, nullptr, std::make_shared<ReadContext>());
       auto open = [&](const auto& source) { return cache->open(source->identity(), source->size(), source, {}); };
       small.require({open(sources.front()), ReadExtent(bytes, 0, 1), PartKind::DOCS});
       for (size_t i = 1; i < sources.size(); ++i) {

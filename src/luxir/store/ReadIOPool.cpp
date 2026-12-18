@@ -12,8 +12,7 @@ namespace luxir {
 struct ReadIOPool::State {
   std::mutex mutex;
   std::condition_variable ready;
-  Work* head = nullptr;
-  Work* tail = nullptr;
+  ReadServiceQueue queue;
   bool stopping = false;
 };
 
@@ -27,11 +26,11 @@ ReadIOPool::ReadIOPool(uint32_t threads) : state(std::make_shared<State>()) {
           Work* work;
           {
             std::unique_lock lock(state->mutex);
-            state->ready.wait(lock, [&] { return state->stopping || state->head; });
-            work = state->head;
-            if (!work) return;
-            state->head = work->next;
-            if (!state->head) state->tail = nullptr;
+            state->ready.wait(lock, [&] { return state->stopping || !state->queue.empty(); });
+            ReadQueueLink* next = state->queue.popExpired(false);
+            if (!next) next = state->queue.pop();
+            if (!next) return;
+            work = static_cast<Work*>(next);
           }
           work->run();
         }
@@ -55,17 +54,17 @@ void ReadIOPool::stop() noexcept {
 
 ReadIOPool::~ReadIOPool() { stop(); }
 
-bool ReadIOPool::enqueue(std::function<void()> task) {
+bool ReadIOPool::enqueue(std::function<void()> task, const ReadOp* op) {
   if (!task) throw std::invalid_argument("empty read pool task");
-  return tryEnqueue(task);
+  return tryEnqueue(task, op);
 }
 
-bool ReadIOPool::publish(Work* work) {
+bool ReadIOPool::publish(Work* work, ReadClass cls, const ReadContext* context) {
   std::lock_guard lock(state->mutex);
   if (state->stopping) return false;
-  if (state->tail) state->tail->next = work;
-  else state->head = work;
-  state->tail = work;
+  work->cls = cls;
+  work->laneContext = context;
+  state->queue.push(work);
   // A worker may destroy the pool as soon as we unlock.
   state->ready.notify_one();
   return true;
