@@ -362,8 +362,9 @@ source-backed values into stored fields first.
 
 ## Limits
 
-- Nested objects and nested documents are not a field type. Model
-  relationships with IDs or flatten the fields in the producer.
+- An object value needs a [`nested`](nested.md) path or a
+  [`flattened`](schema.md#flattened-objects) field, which indexes its leaves
+  as strings under their key paths. Any other field rejects an object.
 - Binary is reserved in the wire/schema enum but is not a usable engine field
   type in the current release.
 

@@ -1225,6 +1225,8 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 | <a id="field-luxir.fielddef.stored_phrases"></a>[`stored_phrases`](#field-luxir.fielddef.stored_phrases) | 32 | `bool` | optional | TEXT only: allow phrase verification against the logical field's stored source in segments without positions. Requires a stored source. Absent: inherit from parent, else false. Off skips those segments. A multi-slot phrase is an error if the current definition has no positions and this option is off. Zero or one analyzed slots still yield match-none or a term query. Verified hits score as the conjunction of their distinct terms. Changes take effect at query time and need no reindex. |
 | <a id="field-luxir.fielddef.k1"></a>[`k1`](#field-luxir.fielddef.k1) | 33 | `float` | optional | TEXT, STRING and ID fields. BM25 term frequency saturation: a larger k1 lets repeated terms keep adding score, 0 scores presence only. Must be finite and &gt;= 0. Unset inherits, else 1.2. Read at query time, so a change applies to existing segments without reindexing. |
 | <a id="field-luxir.fielddef.b"></a>[`b`](#field-luxir.fielddef.b) | 34 | `float` | optional | TEXT only. BM25 length normalization: 0 ignores field length, 1 scales fully by length relative to the field average. Must be in \[0, 1\]. Unset inherits, else 0.75. Read at query time like k1. Fields that are combined by a multi\_match in combined mode must share k1 and b to share a group. |
+| <a id="field-luxir.fielddef.depth_limit"></a>[`depth_limit`](#field-luxir.fielddef.depth_limit) | 35 | `int32` | optional | FLATTENED only. The deepest object nesting accepted in one value; a deeper document is rejected. Must be &gt;= 1. Unset inherits, else 20. |
+| <a id="field-luxir.fielddef.ignore_above"></a>[`ignore_above`](#field-luxir.fielddef.ignore_above) | 36 | `int32` | optional | FLATTENED only. Leaf values longer than this many bytes are not indexed (a stored copy keeps them). Must be &gt;= 0. Unset inherits, else 0 (no limit). |
 
 <a id="message-luxir.fielddefaults"></a>
 
@@ -3517,6 +3519,7 @@ DATE only: unit of numeric ingest and stored epoch values. ISO-8601 text is conv
 | <a id="value-luxir.fielddef.fieldclass.date_range"></a>[`DATE_RANGE`](#value-luxir.fielddef.fieldclass.date_range) | 20 | DATE endpoints (epoch millis, ISO-8601 or date math) |
 | <a id="value-luxir.fielddef.fieldclass.sparse_vector"></a>[`SPARSE_VECTOR`](#value-luxir.fielddef.fieldclass.sparse_vector) | 10 | learned sparse weights (SPLADE, BGE-M3) |
 | <a id="value-luxir.fielddef.fieldclass.local_date"></a>[`LOCAL_DATE`](#value-luxir.fielddef.fieldclass.local_date) | 21 | calendar date with no time of day (birthday, invoice date), stored like DATE as the epoch millis of UTC midnight. Ingest rejects any other instant; query literals, date math and range facets resolve in UTC and ignore time\_zone, so a date never shifts into a neighbouring day. |
+| <a id="value-luxir.fielddef.fieldclass.flattened"></a>[`FLATTENED`](#value-luxir.fielddef.fieldclass.flattened) | 17 | JSON object with open-ended keys, indexed into one string field as key-path and bare leaf terms. Query and facet a leaf as field.key.path. |
 
 <a id="enum-luxir.fielddef.indexmode"></a>
 

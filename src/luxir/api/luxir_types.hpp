@@ -147,7 +147,7 @@ enum class FuzzyRewrite { TOP_TERMS_BLENDED_FREQS = 0, TOP_TERMS = 1, TOP_TERMS_
 BOOST_DESCRIBE_ENUM(FuzzyRewrite, TOP_TERMS_BLENDED_FREQS, TOP_TERMS, TOP_TERMS_BOOST, CONSTANT_SCORE)
 namespace FieldDef_ {
 enum class FieldClass { STRING = 0, TEXT = 1, INT = 2, FLOAT = 3, DOUBLE = 4, ID = 6, VECTOR = 7, DATE = 8, GEO_POINT = 9, SPARSE_VECTOR = 10, BOOLEAN = 11, IP = 12, DECIMAL = 13, NESTED = 14,
-                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20, LOCAL_DATE = 21 };
+                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20, LOCAL_DATE = 21, FLATTENED = 17 };
 enum class MultiMode { SINGLE = 0, DEFAULT = 1, SET = 2, ARRAY = 3 };
 enum class IndexMode { NONE = 0, MATCH = 1, RANGE = 2 };
 enum class LongTerms { TRUNCATE = 0, REJECT = 1, HASH128 = 2 };
@@ -369,6 +369,8 @@ struct FieldDef {
   std::optional<float> b;                                       // align 4
   std::optional<std::int32_t> dims;                             // align 4
   std::optional<std::int32_t> truncate_dims;                    // align 4
+  std::optional<std::int32_t> depth_limit;                      // align 4
+  std::optional<std::int32_t> ignore_above;                     // align 4
   std::optional<Metric> metric;                                 // align 4 (enum)
   std::optional<Encoding> encoding;                             // align 4 (enum)
   std::optional<MultiMode> multi;

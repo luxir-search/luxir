@@ -338,6 +338,7 @@ public:
     void store(Inverter& inverter, const IndexVal& val);
     void checkShape(const IndexVal& val) const;
     void indexPoints(Inverter& inverter, std::span<const GeoPoint> points);
+    void indexFlattened(Inverter& inverter, const IndexVal& val, const FlattenedFieldType& type);
 
     template<typename F>
     void forEachBranch(F&& index) {
