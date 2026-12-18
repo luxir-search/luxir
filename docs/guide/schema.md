@@ -21,6 +21,7 @@ Choose a type based on how you want to search and use the values:
 | `ip` | IPv4 or IPv6 address, stored as a 16-byte term. See [IP addresses](#ip-addresses). |
 | `boolean` | `true` or `false`: flags and on/off attributes. |
 | `date` | Timestamp with `ms` (default) or `ns` storage precision. Ingest accepts ISO-8601 text or numeric epoch values in the field's unit. See [Dates](dates.md). |
+| `local_date` | Calendar date with no time of day (birthday, invoice date), supplied as `2024-06-25` or epoch milliseconds at UTC midnight. Queries and calendar facets ignore `time_zone`. See [Calendar dates](dates.md#calendar-dates-local_date). |
 | `vector` | Dense vector of floating-point values, such as an embedding. Set a similarity metric to enable nearest-neighbor search. See [Vector search](vector-search.md). |
 | `sparse_vector` | Learned sparse weights with binary16 precision for dot-product `sparse` queries. String keys and uint32 ids share one vocabulary. See [Sparse vector](query-reference.md#sparse-vector). |
 | `geo_point` | Geographic location supplied as `[longitude, latitude]`, an object, a string, or a geohash, for distance and bounding-box queries. See [Geo search](geo-search.md). |
@@ -270,6 +271,7 @@ The built-in templates are:
 | `_f`, `_fs` | Float column, single- or multi-valued. |
 | `_d`, `_ds` | Double column, single- or multi-valued. |
 | `_dt`, `_dts` | Date column with a points index (`index: "range"`), single- or multi-valued. |
+| `_ld`, `_lds` | Calendar-date (`local_date`) column with a points index (`index: "range"`), single- or multi-valued. |
 | `_p`, `_ps` | Geo point column with a points index (`index: "range"`), single- or multi-valued. |
 | `_t` | Unicode-word text with NFKC case folding, accent folding, English possessive removal, and KStem English stemming. The general-purpose text field. |
 | `_u` | Unicode-word text, case- and accent-sensitive. |
@@ -418,7 +420,7 @@ publication advances the schema generation.
 
 | Key | Meaning |
 |---|---|
-| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `vector`, `sparse_vector`, `geo_point`, `long_range`, `double_range`, `date_range`, `id` |
+| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`, `vector`, `sparse_vector`, `geo_point`, `long_range`, `double_range`, `date_range`, `id` |
 | `scale` | `decimal` only, required from 0 to 18; inherited from `parent`. |
 | `index` | `match`, `range`, or `none`; absent = the type's default (`text`/`string`/`sparse_vector` index for match, numerics don't) |
 | `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for types other than `text` and `sparse_vector` |
@@ -990,7 +992,7 @@ The primary and every variant must use types from the same group:
 
 | Group | Allowed types |
 |---|---|
-| Scalar | `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`. |
+| Scalar | `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`. |
 | Vector | `vector`; every branch must resolve to the same positive `dims`. |
 | Geo | `geo_point`. |
 | Range | `long_range`, `double_range`, `date_range`. |

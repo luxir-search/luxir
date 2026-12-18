@@ -56,6 +56,7 @@ void IdFieldType::signatureProps(SignatureProps& out) const {
 void DateFieldType::signatureProps(SignatureProps& out) const {
   FieldType::signatureProps(out);
   out["unit"] = "\"" + std::string(dateUnitName(unit)) + "\"";
+  if (local) out["type"] = "\"local_date\"";
 }
 
 void DecimalFieldType::signatureProps(SignatureProps& out) const {
