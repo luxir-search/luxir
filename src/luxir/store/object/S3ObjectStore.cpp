@@ -1022,7 +1022,11 @@ S3ObjectStore::Stats S3ObjectStore::stats() const {
 }
 
 // A MiB takes about as long to transfer as a request waits for its first byte, so larger reads split into parallel ones.
-ReadSource::Shape S3ObjectStore::rangeShape() const { return {1 << 20, 8 << 20, 16, sizeof(State::Request)}; }
+// One file may fill every read slot: a cold column then takes as few waves as the transport allows, and other
+// files' reads still interleave with its fetches in the queue.
+ReadSource::Shape S3ObjectStore::rangeShape() const {
+  return {1 << 20, 8 << 20, state->options.activeTransfers, sizeof(State::Request)};
+}
 
 void S3ObjectStore::getRange(Range range, std::unique_ptr<Completion> done) noexcept {
   std::unique_ptr<State::Request> request;

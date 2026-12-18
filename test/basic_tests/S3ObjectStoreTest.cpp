@@ -4,6 +4,9 @@
 #include "test/CollectionHelper.h"
 #include "test/ObjectQuery.h"
 #include "test/S3FaultProxy.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScope.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/store/object/Crc64Nvme.h"
 #include "luxir/store/object/ObjectDirectory.h"
@@ -314,6 +317,33 @@ TEST_F(S3IntegrationTest, QueuesExcessWorkAndRunsManyTransfersConcurrently) {
   }
 }
 
+TEST_F(S3IntegrationTest, OneColdFileFillsEveryReadSlot) {
+  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  constexpr uint32_t slots = 20;  // Above the 16 per file this used to be.
+  std::string bytes((slots + 4) << 20, 'x');
+  for (size_t at = 0; at < bytes.size(); at += 4096) bytes[at] = (char)('a' + at / 4096 % 26);
+  put("column", bytes);
+  S3FaultProxy proxy(options.endpoint);
+  auto limited = via(proxy);
+  limited.activeTransfers = slots;
+  auto store = std::make_shared<S3ObjectStore>(limited);
+  EXPECT_EQ(slots, store->rangeShape().concurrency);
+  CacheDirFactory cache(std::make_unique<ObjectDirFactory>(store, "s3", "test", prefix), 64 << 20);
+  auto file = cache.directory(StorageRoot::AUTHORITATIVE, "")->openFile("column");
+  proxy.next(S3FaultProxy::DELAY, slots, 5s);
+  ReadScope scope(ReadRole::OPERATION, {});
+  ReadRound round(scope);
+  auto slot = round.require(ReadPart::wholeFile(*file, PartKind::DOCS).whole());
+  round.submit();
+  EXPECT_TRUE(waitForCache([&] { return proxy.inFlight() >= slots; }));
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(slots, proxy.inFlight());
+  proxy.releaseDelayed();
+  round.wait();
+  ASSERT_TRUE(round.ok(slot));
+  EXPECT_TRUE(bytes == std::string_view(scope.pin(ReadPart::wholeFile(*file, PartKind::DOCS).whole())));
+}
+
 TEST_F(S3IntegrationTest, AuthenticationFailureRedactsCredentials) {
   S3ObjectStore bad(options, std::make_shared<TestCredentials>(false));
   auto key = prefix + "secret-check";
@@ -523,6 +553,13 @@ TEST_F(S3IntegrationTest, AppliedPutWithUnexpectedSuccessBodyRemainsUnknown) {
   auto result = store.put(key, std::as_bytes(std::span(payload)), ObjectStore::Condition::createOnly());
   EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, result.outcome);
   EXPECT_EQ(payload, fixture->getWhole(key, 100)->bytes);
+}
+
+TEST(S3ObjectStoreTest, OneFileMayUseEveryReadSlot) {
+  S3FaultProxy proxy;
+  auto options = protocolOptions(proxy.endpoint());
+  options.activeTransfers = 24;
+  EXPECT_EQ(24u, S3ObjectStore(options, std::make_shared<TestCredentials>()).rangeShape().concurrency);
 }
 
 TEST(S3ObjectStoreTest, InvalidConditionalSuccessResponses) {

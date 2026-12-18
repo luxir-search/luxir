@@ -177,7 +177,11 @@ bytes.
 The cache issues up to the advertised concurrency per file, with at most one
 operation outstanding per fetch. The shared FS pread pool uses four workers
 and queues ordinary bursts without waiting for a worker slot. It drains
-accepted reads and reports stopping as ECANCELED.
+accepted reads and reports stopping as ECANCELED. The S3 source advertises its
+whole read limit (`s3.active-transfers`, 64 by default) per file, so a cold
+column of 100 one-MiB fetches takes two waves rather than seven. The transport
+queues reads in arrival order, so other files' reads interleave with a large
+file's fetches instead of waiting for all of them.
 
 Within a round, the cache merges each file's missing runs into one fetch, up
 to 4 MiB or the source's smaller preference, across gaps of missing chunks. A

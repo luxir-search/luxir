@@ -128,7 +128,8 @@ over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
 Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
 `AWS_SESSION_TOKEN`. The transport options are `s3.active-transfers`,
 `s3.max-attempts`, `s3.timeout-ms`, `s3.stall-timeout-s` and
-`s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
+`s3.connect-timeout-ms`. `s3.active-transfers` (64 by default) bounds the
+reads in flight, and one file can use all of them. The 60-second default request timeout includes queueing
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
 
