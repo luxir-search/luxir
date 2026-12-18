@@ -436,9 +436,12 @@ rank in 4096-value predicted blocks (the ordinal column's layout), followed by
 one 32-byte block descriptor each. A single entry stores no ordinals. The record
 keeps the entry count and the values' plain size. Flush and merge write a
 dictionary when its entries and ordinals take at most half the plain bytes, and
-stop building one past that budget, 2^20 entries or 16 MiB of entry bytes. Both
-also stop when nearly all (more than 63/64) of the first max(4096, n/16) values
-are distinct, the shape of ids and UUIDs. A merge tries plain inputs as well,
+stop building one past that budget, 2^20 entries or 16 MiB of entry bytes. Before
+building, both sample 1/16 of the values as 16-value tiles spread over the whole
+column (merges sample their inputs, deleted values included) and keep the column
+plain when at most 1/64 of the sampled values, by count and by bytes, repeat one
+sampled before: the shape of ids and UUIDs. Columns under 8192 values are not
+sampled. A merge tries plain inputs as well,
 so values that repeat only across small flushes still become a dictionary.
 Vector columns are always plain. A merge input holds the dictionary entries
 whole and a 64 KiB window of the ordinals, or of the values of a plain column.

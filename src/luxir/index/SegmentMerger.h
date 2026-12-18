@@ -3077,14 +3077,40 @@ private:
       postingsWriter.addStoredField(space.ordinal, name, space.maxDoc, *stored);
   }
 
+  // Whether a sample of the input values (DictionarySample) rejects a merged
+  // dictionary, before one is built. Inputs are sampled one at a time in
+  // input order, deleted values included: they seldom change the verdict, and
+  // skipping them would cost a liveness check per sampled value.
+  template <typename Open>
+  static bool sampleRejectsDictionary(std::span<MergeFieldInfo*> sortedFields, uint64_t inputValues,
+                                      uint64_t inputBytes, Open&& open) {
+    DictionarySample sample(inputValues, inputBytes);
+    if (!sample.active()) return false;
+    uint64_t base = 0;
+    bool sampling = true;
+    for (auto* f : sortedFields) {
+      if (!sampling) break;
+      if (!f || !f->record->bytesColumn()) continue;
+      auto count = (uint64_t)f->record->numValues;
+      auto input = open(*f);
+      sample.forEachRun(base, base + count, [&](uint64_t begin, uint64_t end) {
+        for (auto r = begin; sampling && r < end; r++) {
+          sampling = sample.add(input->column.stringAt(input->column.entryOf((int64_t)(r - base))));
+        }
+      });
+      base += count;
+    }
+    return sample.rejects();
+  }
+
   // Merges string columns into a sorted dictionary when that pays
   // (StringDictionary::pays). A first pass over the merged rows collects the
   // live values' distinct entries and their plain size, reading each input
   // dictionary entry once; a second writes the entries, ordinals and rank
   // indexes. Inputs that stayed plain are tried too: values repeated across
   // small flushes may pay only once merged. Returns nothing, having written
-  // nothing, when the dictionary would not pay, outgrows its limit or looks
-  // near-unique early (StringDictionary::nearUnique): the caller then writes
+  // nothing, when the dictionary would not pay, outgrows its limit or a sample
+  // of the inputs rejects it first (DictionarySample): the caller then writes
   // a plain column.
   std::optional<WrittenColumn<field_parts::BytesColumn>> mergeStrDictionary(
       const Space& space, std::span<MergeFieldInfo*> sortedFields, bool multiValued) {
@@ -3108,6 +3134,9 @@ private:
         return column.multiValued() ? column.getStartEndValueRank(rank) : std::pair{rank, rank + 1};
       }
     };
+    if (sampleRejectsDictionary(sortedFields, inputValues, inputBytes, [](MergeFieldInfo& f) { return std::make_unique<Input>(f); })) {
+      return {};
+    }
     std::vector<std::unique_ptr<Input>> inputs(space.segs.size());
     // An input dictionary entry's insertion id, filled when the entry is first seen.
     constexpr uint32_t UNSEEN = UINT32_MAX;
@@ -3147,7 +3176,6 @@ private:
         } else if (!dictionary.add(input.column.stringAt(entry))) {
           return {};
         }
-        if (dictionary.nearUnique((uint64_t)totalValues, inputValues)) return {};
       }
     }
     if (!totalValues || !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)totalValues, plainBytes)) {
