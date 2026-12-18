@@ -40,6 +40,7 @@ bool versityConfigured();
 bool inSync(LuxirNode& node);
 LuxirConfig writerConfig(const std::filesystem::path& path, std::string prefix, bool s3, int64_t interval = 0);
 LuxirConfig readerConfig(const LuxirConfig& writer, bool s3);
+LuxirConfig directWriterConfig(const std::filesystem::path& scratch, std::string prefix, std::string endpoint);
 std::vector<std::pair<std::string, std::string>> searchRows(LuxirNode& node);
 bool add(LuxirNode& node, std::string id);
 std::vector<std::string> objects(ObjectStore& store, std::string_view prefix);
