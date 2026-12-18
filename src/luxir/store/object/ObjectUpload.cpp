@@ -17,12 +17,13 @@
 namespace luxir {
 namespace {
 
+enum class UploadIntent { CREATE, UPLOAD_OR_REUSE };
+
 void checkStop(std::stop_token stop) {
   if (stop.stop_requested()) throw ObjectStoreError(ObjectStoreError::Kind::CANCELLED, "object upload cancelled");
 }
 
-void readBytes(ReadSource& source, uint64_t offset, std::span<std::byte> dest, std::stop_token stop,
-               const UploadCheck& check, XXH3_state_t& hash) {
+void readBytes(ReadSource& source, uint64_t offset, std::span<std::byte> dest, std::stop_token stop) {
   auto limit = source.shape().maxBytes;
   while (!dest.empty()) {
     checkStop(stop);
@@ -32,14 +33,17 @@ void readBytes(ReadSource& source, uint64_t offset, std::span<std::byte> dest, s
     auto result = done->get_future();
     source.read(std::span(&op, 1), [done](size_t, std::exception_ptr error) { done->set_value(std::move(error)); });
     if (auto error = result.get()) std::rethrow_exception(error);
-    if (check.xxh3) XXH3_64bits_update(&hash, dest.data(), count);
     offset += count;
     dest = dest.subspan(count);
   }
 }
 
 void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mutation& result,
-                 ObjectStore::Checksum expected, std::stop_token stop, std::span<const std::byte> small = {}) {
+                 ObjectStore::Checksum expected, UploadIntent intent, std::stop_token stop,
+                 std::span<const std::byte> small = {}) {
+  if (intent == UploadIntent::CREATE && result.outcome == ObjectStore::Outcome::REFUSED) {
+    throw ObjectStoreError(ObjectStoreError::Kind::VERSION_CHANGED, "object already exists: " + std::string(key));
+  }
   auto unresolved = [&] {
     return PublicationOutcomeUnknown("cannot confirm object upload: " + std::string(key) + result.diagnostic());
   };
@@ -132,17 +136,25 @@ UploadBudget::Buffer UploadBudget::allocate(uint64_t bytes, std::stop_token stop
 }
 
 uint64_t objectUploadPartBytes(uint64_t size) {
+  if (size > ObjectStore::maxObjectBytes) throw std::invalid_argument("object exceeds multipart size limit");
   return size <= objectSinglePutBytes ? size :
       std::max(objectSinglePutBytes, (size + ObjectStore::maxParts - 1) / ObjectStore::maxParts);
 }
 
-void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, std::stop_token stop,
-                  const UploadCheck& check) {
-  auto size = source.size();
-  if (key.empty() || size > ObjectStore::maxObjectBytes) throw std::invalid_argument("invalid object upload size or key");
+namespace {
+void upload(ObjectStore& store, std::string_view key, uint64_t size, const ObjectFill& fill, UploadIntent intent,
+            std::stop_token stop, const UploadCheck& check) {
+  auto width = objectUploadPartBytes(size);
+  if (key.empty()) throw std::invalid_argument("object upload needs a key");
   checkStop(stop);
   alignas(64) XXH3_state_t hash;
   if (check.xxh3) XXH3_64bits_reset(&hash);
+  auto read = [&](uint64_t offset, std::span<std::byte> bytes, std::stop_token token) {
+    checkStop(token);
+    if (bytes.empty()) return;
+    fill(offset, bytes, token);
+    if (check.xxh3) XXH3_64bits_update(&hash, bytes.data(), bytes.size());
+  };
   auto confirmed = [&](uint64_t count) { if (check.confirmed) check.confirmed(count); };
   auto verify = [&] {
     if (check.xxh3 && *check.xxh3 != XXH3_64bits_digest(&hash)) {
@@ -154,22 +166,22 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
   if (size <= objectSinglePutBytes) {
     auto storage = budget.allocate(size, stop, check.priority);
     auto bytes = std::span(storage.get(), (size_t)size);
-    readBytes(source, 0, bytes, stop, check, hash);
+    read(0, bytes, stop);
     verify();
+    checkStop(stop);
     auto condition = ObjectStore::Condition::createOnly();
     if (check.priority) condition.admission = ObjectStore::Condition::SMALL_UPLOAD;
     auto result = store.put(key, bytes, condition, stop);
     if (result.outcome != ObjectStore::Outcome::APPLIED) {
-      verifyTaken(store, key, result, {size, Crc64Nvme::digest(bytes)}, stop, bytes);
+      verifyTaken(store, key, result, {size, Crc64Nvme::digest(bytes)}, intent, stop, bytes);
     }
     confirmed(size);
     return;
   }
 
-  auto width = objectUploadPartBytes(size);
   auto count = (uint32_t)((size + width - 1) / width);
   auto lanes = std::min<uint32_t>(count, 4);
-  if (auto existing = store.checksum(key, stop)) {
+  if (auto existing = intent == UploadIntent::UPLOAD_OR_REUSE ? store.checksum(key, stop) : std::nullopt) {
     if (existing->size != size) {
       throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object already has a different size: " + std::string(key));
     }
@@ -177,7 +189,7 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
     Crc64Nvme crc;
     for (uint64_t offset = 0; offset < size; offset += width) {
       auto bytes = std::span(storage.get(), (size_t)std::min(width, size - offset));
-      readBytes(source, offset, bytes, stop, check, hash);
+      read(offset, bytes, stop);
       crc.update(bytes);
     }
     verify();
@@ -187,11 +199,11 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
     confirmed(size);
     return;
   }
-  auto upload = store.beginUpload(key, stop);
+  auto session = store.beginUpload(key, stop);
   bool applied = false;
   auto abort = scope_guard([&] {
     if (applied) return;
-    try { store.abortUpload(upload); }
+    try { store.abortUpload(session); }
     catch (...) { /* Preserve the original outcome and leave cleanup to the store. */ }
   });
   std::vector<ObjectStore::Part> parts(count);
@@ -222,10 +234,10 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
           part = next++;
           auto offset = part * width;
           bytes = std::span(storage.get(), (size_t)std::min(width, size - offset));
-          readBytes(source, offset, bytes, token, check, hash);
+          read(offset, bytes, token);
           crc.update(bytes);
         }
-        parts[part] = store.putPart(upload, part + 1, bytes, token);
+        parts[part] = store.putPart(session, part + 1, bytes, token);
         confirmed(bytes.size());
       }
     } catch (...) {
@@ -251,9 +263,23 @@ void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source, 
   checkStop(stop);
   verify();
   ObjectStore::Checksum checksum{size, crc.value()};
-  auto result = store.completeUpload(upload, parts, checksum, stop);
+  auto result = store.completeUpload(session, parts, checksum, stop);
   applied = result.outcome == ObjectStore::Outcome::APPLIED;
-  if (!applied) verifyTaken(store, key, result, checksum, stop);
+  // A matching object checksum does not identify the upload session that installed it.
+  if (!applied) verifyTaken(store, key, result, checksum, intent, stop);
+}
+} // namespace
+
+void createObject(ObjectStore& store, std::string_view key, uint64_t size, const ObjectFill& fill,
+                  uint64_t xxh3, std::stop_token stop, UploadBudget* budget) {
+  upload(store, key, size, fill, UploadIntent::CREATE, stop, {.budget = budget, .xxh3 = xxh3, .priority = true});
+}
+
+void uploadOrReuseObject(ObjectStore& store, std::string_view key, ReadSource& source, std::stop_token stop,
+                         const UploadCheck& check) {
+  upload(store, key, source.size(), [&](uint64_t offset, std::span<std::byte> bytes, std::stop_token token) {
+    readBytes(source, offset, bytes, token);
+  }, UploadIntent::UPLOAD_OR_REUSE, stop, check);
 }
 
 } // namespace luxir

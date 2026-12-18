@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 
 namespace luxir::test {
@@ -145,14 +146,14 @@ TEST_P(ObjectStoreWriteTest, FileUploadVerifiesTakenNames) {
   auto source = dir.openSource("one");
   std::stop_source stop;
   stop.request_stop();
-  EXPECT_THROW(uploadObject(*store, key, *source, stop.get_token()), ObjectStoreError);
+  EXPECT_THROW(uploadOrReuseObject(*store, key, *source, stop.get_token()), ObjectStoreError);
   EXPECT_FALSE(store->probe(key));
-  uploadObject(*store, key, *source);
-  uploadObject(*store, key, *source);
+  uploadOrReuseObject(*store, key, *source);
+  uploadOrReuseObject(*store, key, *source);
   data.back() = 'y';
   dir.publishFile("two", bytes(data), Directory::PublishMode::CREATE_ONLY);
   try {
-    uploadObject(*store, key, *dir.openSource("two"));
+    uploadOrReuseObject(*store, key, *dir.openSource("two"));
     ADD_FAILURE() << "expected a taken-name error";
   } catch (const ObjectStoreError& e) {
     EXPECT_EQ(ObjectStoreError::Kind::DAMAGED, e.kind());
@@ -171,10 +172,10 @@ TEST_P(ObjectStoreWriteTest, InvalidSourceHashNeverTakesTheName) {
     auto source = dir.openSource(name);
     UploadCheck check;
     check.xxh3 = hash ^ 1;
-    EXPECT_THROW(uploadObject(*store, key, *source, {}, check), ObjectStoreError);
+    EXPECT_THROW(uploadOrReuseObject(*store, key, *source, {}, check), ObjectStoreError);
     ASSERT_FALSE(store->probe(key));
     check.xxh3 = hash;
-    EXPECT_NO_THROW(uploadObject(*store, key, *source, {}, check));
+    EXPECT_NO_THROW(uploadOrReuseObject(*store, key, *source, {}, check));
     EXPECT_EQ(data.size(), store->probe(key)->size);
   }
 }
@@ -220,11 +221,11 @@ TEST(ObjectUploadTest, CompletedMultipartIsVerifiedWithoutResendingParts) {
   check.budget = &onePart;
   std::vector<uint64_t> confirmed;
   check.confirmed = [&](uint64_t size) { confirmed.push_back(size); };
-  uploadObject(store, "file", *source, {}, check);
+  uploadOrReuseObject(store, "file", *source, {}, check);
   EXPECT_EQ((std::vector<uint64_t>{8 << 20, 5}), confirmed);
   store.takeRequests();
   confirmed.clear();
-  uploadObject(store, "file", *source, {}, check);
+  uploadOrReuseObject(store, "file", *source, {}, check);
   const auto requests = store.takeRequests();
   ASSERT_EQ(1u, requests.size());
   EXPECT_EQ(RamObjectStore::CHECKSUM, requests.front().operation);
@@ -236,21 +237,127 @@ TEST(ObjectUploadTest, ReadsBackOnlySmallObjectsWithoutAChecksum) {
   RAMDir dir;
   dir.publishFile("small", bytes("small"), Directory::PublishMode::CREATE_ONLY);
   auto small = dir.openSource("small");
-  uploadObject(store, "small", *small);
+  uploadOrReuseObject(store, "small", *small);
   store.takeRequests();
-  uploadObject(store, "small", *small);
+  uploadOrReuseObject(store, "small", *small);
   EXPECT_TRUE(std::ranges::any_of(store.takeRequests(), [](const auto& request) {
     return request.operation == RamObjectStore::WHOLE;
   }));
 
   dir.publishFile("large", bytes(std::string((8 << 20) + 1, 'x')), Directory::PublishMode::CREATE_ONLY);
   auto large = dir.openSource("large");
-  uploadObject(store, "large", *large);
+  uploadOrReuseObject(store, "large", *large);
   store.takeRequests();
-  EXPECT_THROW(uploadObject(store, "large", *large), ObjectStoreError);
+  EXPECT_THROW(uploadOrReuseObject(store, "large", *large), ObjectStoreError);
   EXPECT_FALSE(std::ranges::any_of(store.takeRequests(), [](const auto& request) {
     return request.operation == RamObjectStore::WHOLE;
   }));
+}
+
+TEST(ObjectUploadTest, FreshPositionalSourceUsesExactPartExtentsAndNoPreflight) {
+  RamObjectStore store;
+  for (uint64_t size : {(uint64_t)0, objectSinglePutBytes - 1, objectSinglePutBytes, objectSinglePutBytes + 1,
+                      2 * objectSinglePutBytes, 3 * objectSinglePutBytes}) {
+    SCOPED_TRACE(size);
+    auto key = std::to_string(size);
+    std::string data(size, 'x');
+    for (size_t i = 0; i < size; i += objectSinglePutBytes) data[i] = (char)('a' + i / objectSinglePutBytes);
+    auto hash = XXH3_64bits(data.data(), size);
+    std::vector<std::pair<uint64_t, size_t>> reads;
+    auto fill = [&](uint64_t offset, std::span<std::byte> dest, std::stop_token) {
+      reads.emplace_back(offset, dest.size());
+      std::memcpy(dest.data(), data.data() + offset, dest.size());
+    };
+    createObject(store, key, size, fill, hash);
+    auto requests = store.takeRequests();
+    EXPECT_TRUE(std::ranges::none_of(requests, [](const auto& request) {
+      return request.operation == RamObjectStore::CHECKSUM || request.operation == RamObjectStore::PROBE;
+    }));
+    if (size <= objectSinglePutBytes) {
+      ASSERT_EQ(1u, requests.size());
+      EXPECT_EQ(RamObjectStore::PUT, requests[0].operation);
+      EXPECT_EQ(size, requests[0].length);
+      EXPECT_EQ(size == 0 ? 0u : 1u, reads.size());
+    } else {
+      auto count = (size + objectSinglePutBytes - 1) / objectSinglePutBytes;
+      ASSERT_EQ(count, reads.size());
+      ASSERT_EQ(count + 2, requests.size());
+      EXPECT_EQ(RamObjectStore::BEGIN_UPLOAD, requests.front().operation);
+      EXPECT_EQ(RamObjectStore::COMPLETE_UPLOAD, requests.back().operation);
+      auto parts = std::span(requests).subspan(1, count);
+      std::ranges::sort(parts, {}, &RamObjectStore::Request::offset);
+      for (size_t i = 0; i < count; ++i) {
+        auto offset = i * objectSinglePutBytes;
+        auto length = std::min<uint64_t>(size - offset, objectSinglePutBytes);
+        EXPECT_EQ(std::pair(offset, length), reads[i]);
+        EXPECT_EQ(RamObjectStore::PUT_PART, parts[i].operation);
+        EXPECT_EQ(i + 1, parts[i].offset);
+        EXPECT_EQ(length, parts[i].length);
+      }
+    }
+    auto object = store.getWhole(key, size);
+    ASSERT_TRUE(object);
+    EXPECT_TRUE(data == object->bytes);
+    store.takeRequests();
+  }
+}
+
+TEST(ObjectUploadTest, PartWidthAndObjectLimits) {
+  constexpr uint64_t knee = objectSinglePutBytes * ObjectStore::maxParts;
+  for (uint64_t size : {knee - 1, knee, knee + 1, knee + ObjectStore::maxParts, knee + ObjectStore::maxParts + 1,
+                        ObjectStore::maxObjectBytes}) {
+    SCOPED_TRACE(size);
+    auto width = objectUploadPartBytes(size);
+    auto count = (size + width - 1) / width;
+    EXPECT_LE(count, ObjectStore::maxParts);
+    EXPECT_EQ(ObjectStore::maxParts, count);
+    EXPECT_GT(size - (count - 1) * width, 0u);
+    if (size > knee) {
+      EXPECT_GT(size, (width - 1) * ObjectStore::maxParts);
+    } else {
+      EXPECT_EQ(objectSinglePutBytes, width);
+    }
+  }
+  EXPECT_EQ(549755814u, objectUploadPartBytes(ObjectStore::maxObjectBytes));
+  EXPECT_THROW(objectUploadPartBytes(ObjectStore::maxObjectBytes + 1), std::invalid_argument);
+  RamObjectStore store;
+  EXPECT_THROW(createObject(store, "oversize", ObjectStore::maxObjectBytes + 1, {}, 0), std::invalid_argument);
+  EXPECT_TRUE(store.takeRequests().empty());
+}
+
+TEST(ObjectUploadTest, FreshUploadRejectsEqualAndUnequalCollisionsAndBadSources) {
+  RamObjectStore store;
+  for (uint64_t size : {objectSinglePutBytes, objectSinglePutBytes + 1}) {
+    SCOPED_TRACE(size);
+    auto key = std::to_string(size);
+    std::string data(size, 'a');
+    auto fill = [&](uint64_t offset, std::span<std::byte> dest, std::stop_token) {
+      std::memcpy(dest.data(), data.data() + offset, dest.size());
+    };
+    auto hash = XXH3_64bits(data.data(), data.size());
+    EXPECT_THROW(createObject(store, key, size, fill, hash ^ 1), ObjectStoreError);
+    auto requests = store.takeRequests();
+    EXPECT_TRUE(std::ranges::none_of(requests, [](const auto& request) {
+      return request.operation == RamObjectStore::PUT || request.operation == RamObjectStore::COMPLETE_UPLOAD;
+    }));
+    EXPECT_FALSE(store.probe(key));
+    ASSERT_NO_THROW(createObject(store, key, size, fill, hash));
+    for (bool equal : {true, false}) {
+      SCOPED_TRACE(equal);
+      if (!equal) data.back() = 'b';
+      store.takeRequests();
+      try {
+        createObject(store, key, size, fill, XXH3_64bits(data.data(), data.size()));
+        ADD_FAILURE() << "expected a definite name conflict";
+      } catch (const ObjectStoreError& e) { EXPECT_EQ(ObjectStoreError::Kind::VERSION_CHANGED, e.kind()); }
+      EXPECT_TRUE(std::ranges::none_of(store.takeRequests(), [](const auto& request) {
+        return request.operation == RamObjectStore::CHECKSUM || request.operation == RamObjectStore::WHOLE;
+      }));
+      auto stored = store.getWhole(key, size);
+      ASSERT_TRUE(stored);
+      EXPECT_EQ('a', stored->bytes.back());
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Transport, ObjectStoreWriteTest,

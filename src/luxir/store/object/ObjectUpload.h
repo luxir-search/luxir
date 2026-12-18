@@ -3,6 +3,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 
 #include "ObjectStore.h"
@@ -45,7 +46,13 @@ struct UploadCheck {
 };
 uint64_t objectUploadPartBytes(uint64_t size);
 
-void uploadObject(ObjectStore& store, std::string_view key, ReadSource& source,
-                  std::stop_token stop = {}, const UploadCheck& check = {});
+// Fills the entire span at the given offset, or throws. Calls run in source order.
+using ObjectFill = std::function<void(uint64_t, std::span<std::byte>, std::stop_token)>;
+// Creates a new immutable name. An already-taken name is a conflict.
+void createObject(ObjectStore& store, std::string_view key, uint64_t size, const ObjectFill& fill,
+                  uint64_t xxh3, std::stop_token stop = {}, UploadBudget* budget = nullptr);
+// The syncer may reuse a name whose existing bytes match the source.
+void uploadOrReuseObject(ObjectStore& store, std::string_view key, ReadSource& source,
+                         std::stop_token stop = {}, const UploadCheck& check = {});
 
 } // namespace luxir

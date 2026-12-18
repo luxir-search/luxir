@@ -453,14 +453,14 @@ struct BucketSyncer::Replica {
           auto source = registry.openSource(snapshot.id, file->name);
           if (source->size() != file->size) throw std::runtime_error("local file size differs from manifest: " + file->name);
           Signal::emit("bucketFileUploading", &syncer, (void*)file, this);
-          uploadObject(*target.store, target.bucket.objectKey(path, file->name), *source, token,
-                       {&target.buffers, file->xxh3, [&](uint64_t count) {
-                         {
-                           std::lock_guard lock(syncer.mutex);
-                           progress.pending -= count;
-                         }
-                         if (!registry.touch(snapshot.id)) cancel.request_stop();
-                       }, priority});
+          uploadOrReuseObject(*target.store, target.bucket.objectKey(path, file->name), *source, token,
+              {&target.buffers, file->xxh3, [&](uint64_t count) {
+                {
+                  std::lock_guard lock(syncer.mutex);
+                  progress.pending -= count;
+                }
+                if (!registry.touch(snapshot.id)) cancel.request_stop();
+              }, priority});
           {
             std::lock_guard lock(mutex);
             remember(*file);

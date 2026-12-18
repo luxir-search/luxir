@@ -756,7 +756,7 @@ TEST_F(S3IntegrationTest, CancellingMultipartUploadSendsAbort) {
     stop.request_stop();
   };
   auto key = prefix + "cancelled-parts";
-  EXPECT_THROW(uploadObject(store, key, *dir.openSource("source"), stop.get_token(), check), ObjectStoreError);
+  EXPECT_THROW(uploadOrReuseObject(store, key, *dir.openSource("source"), stop.get_token(), check), ObjectStoreError);
   EXPECT_EQ(4u, proxy.requests()); // HEAD, begin, first part, and abort.
   EXPECT_FALSE(fixture->probe(key));
 }

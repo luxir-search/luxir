@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "S3FaultProxy.h"
+#include "luxir/store/object/Crc64Nvme.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <boost/beast/core/flat_buffer.hpp>
 #include <charconv>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -20,6 +22,36 @@ namespace http = boost::beast::http;
 using tcp = net::ip::tcp;
 using Error = boost::system::error_code;
 
+namespace {
+constexpr size_t bodyCap = 32 << 20;
+constexpr size_t relayBytes = 64 << 10;
+
+std::optional<std::string_view> queryField(std::string_view query, std::string_view name) {
+  while (!query.empty()) {
+    auto amp = query.find('&');
+    auto item = query.substr(0, amp);
+    auto equal = item.find('=');
+    if (item.substr(0, equal) == name) return equal == item.npos ? std::string_view() : item.substr(equal + 1);
+    if (amp == query.npos) break;
+    query.remove_prefix(amp + 1);
+  }
+  return {};
+}
+
+std::string_view field(std::string_view headers, std::string_view name) {
+  for (auto eol = headers.find("\r\n"); eol != headers.npos; eol = headers.find("\r\n")) {
+    auto line = headers.substr(0, eol);
+    headers.remove_prefix(eol + 2);
+    auto colon = line.find(':');
+    if (colon == line.npos || !boost::beast::iequals(line.substr(0, colon), name)) continue;
+    auto value = line.substr(colon + 1);
+    auto first = value.find_first_not_of(" \t");
+    return first == value.npos ? std::string_view() : value.substr(first);
+  }
+  return {};
+}
+} // namespace
+
 struct S3FaultProxy::Impl {
   struct Rule {
     Fault fault;
@@ -28,8 +60,8 @@ struct S3FaultProxy::Impl {
     std::string body = "";
     std::string region = "";
     bool truncated = false;
-    std::string_view method = ""; // Empty matches every method.
-    std::string keyPrefix = "";
+    Match match = {};
+    std::string keyPrefix = ""; // Used by the basename selectors.
   };
   struct Connection;
   std::atomic<size_t> active = 0;           // Remains alive until queued connections are destroyed.
@@ -41,11 +73,14 @@ struct S3FaultProxy::Impl {
   std::deque<Rule> rules;
   std::vector<std::string> putKeys;
   std::vector<unsigned> faultReplies;
+  std::vector<Request> trace;
+  std::map<std::pair<std::string, std::string>, size_t> attempts;
   size_t drops = 0;                        // Connections closed without reading a header.
   std::atomic<size_t> seen = 0;
   std::atomic<size_t> paused = 0;
   std::atomic<size_t> faultedPuts = 0;
   std::atomic<size_t> puts = 0, gets = 0, heads = 0, lists = 0;
+  std::atomic<size_t> posts = 0, proofHeads = 0, aborts = 0, removes = 0;
   std::atomic<size_t> connected = 0;
   std::vector<std::weak_ptr<Connection>> delayed;
   std::thread thread;
@@ -82,8 +117,17 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   std::string request;
   std::string rawReply;                     // A deliberately truncated HTTP message.
   std::optional<Rule> rule;
+  std::optional<http::response_parser<http::empty_body>> responseHeader;
   std::optional<http::response_parser<http::string_body>> parser;
+  std::optional<http::response_serializer<http::empty_body>> relayHeader;
   http::response<http::string_body> reply;
+  size_t traceIndex = 0;
+  std::unique_ptr<char[]> relayBuffer;
+  size_t remaining = 0;
+  Crc64Nvme requestCrc;
+  bool largeRequest = false;
+  bool largeReply = false;
+  bool truncatedReply = false;
   bool active = false;
 
   Connection(Impl& proxy, tcp::socket client)
@@ -101,6 +145,8 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   void read() {
     net::async_read_until(client, header, "\r\n\r\n", [self = shared_from_this()](Error error, size_t bytes) {
       if (error) return;
+      self->largeReply = false;
+      self->truncatedReply = false;
       self->request.resize(bytes);
       net::buffer_copy(net::buffer(self->request), self->header.data(), bytes);
       self->header.consume(bytes);
@@ -110,61 +156,95 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
 
   void readRequestBody() {
     auto requestLine = std::string_view(request).substr(0, request.find("\r\n"));
+    auto space = requestLine.find(' ');
+    if (space == requestLine.npos) return;
+    auto method = requestLine.substr(0, space);
+    auto target = requestLine.substr(space + 1);
+    target = target.substr(0, target.find(' '));
+    auto question = target.find('?');
+    auto path = target.substr(0, question);
+    auto key = path.substr(path.rfind('/') + 1);
+    auto query = question == target.npos ? std::string_view() : target.substr(question + 1);
+    Request observed{std::string(method), std::string(path), std::string(queryField(query, "uploadId").value_or(""))};
+    observed.uploads = queryField(query, "uploads").has_value();
+    if (auto part = queryField(query, "partNumber")) {
+      auto [end, error] = std::from_chars(part->data(), part->data() + part->size(), observed.partNumber);
+      if (error != std::errc() || end != part->data() + part->size()) return;
+    }
+    observed.checksumHead = method == "HEAD" && boost::beast::iequals(field(request, "x-amz-checksum-mode"), "ENABLED");
+    if (auto value = field(request, "Content-Length"); !value.empty()) {
+      auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), observed.length);
+      if (error != std::errc() || end != value.data() + value.size()) return;
+    }
+    auto length = observed.length;
     {
       std::lock_guard lock(proxy.mutex);
       rule.reset();
-      auto method = requestLine.substr(0, requestLine.find(' '));
-      auto target = requestLine.substr(method.size() + 1);
-      target = target.substr(0, target.find(' '));
-      auto basename = target.substr(target.rfind('/') + 1);
       if (method == "PUT") proxy.putKeys.emplace_back(target);
+      observed.attempt = ++proxy.attempts[{std::string(method), std::string(target)}];
       auto match = std::ranges::find_if(proxy.rules, [&](const auto& candidate) {
-        return candidate.method.empty() || (method == candidate.method && basename.starts_with(candidate.keyPrefix));
+        auto& selector = candidate.match;
+        return (selector.method.empty() || method == selector.method) &&
+            (selector.path.empty() || path == selector.path) && key.starts_with(candidate.keyPrefix) &&
+            (!selector.uploads || observed.uploads == *selector.uploads) &&
+            (!selector.uploadId || observed.uploadId == *selector.uploadId) &&
+            (!selector.partNumber || observed.partNumber == *selector.partNumber) &&
+            (!selector.attempt || observed.attempt == selector.attempt);
       });
       if (match != proxy.rules.end()) {
-        if (match->method == "PUT") ++proxy.faultedPuts;
+        if (match->match.method == "PUT") ++proxy.faultedPuts;
         rule = std::move(*match);
         proxy.rules.erase(match);
       }
+      traceIndex = proxy.trace.size();
+      proxy.trace.push_back(observed);
     }
     active = true;
     ++proxy.active;
     ++proxy.seen;
-    if (requestLine.starts_with("PUT ")) ++proxy.puts;
-    if (requestLine.starts_with("GET ")) {
-      if (requestLine.find("list-type=2") != requestLine.npos) ++proxy.lists;
+    if (method == "PUT") ++proxy.puts;
+    if (method == "POST") ++proxy.posts;
+    if (method == "GET") {
+      if (queryField(query, "list-type") == "2") ++proxy.lists;
       else ++proxy.gets;
     }
-    if (requestLine.starts_with("HEAD ")) ++proxy.heads;
-    size_t length = 0;
-    std::string_view lines(request);
-    auto eol = lines.find("\r\n");
-    while (eol != lines.npos) {
-      lines.remove_prefix(eol + 2);
-      eol = lines.find("\r\n");
-      auto line = lines.substr(0, eol);
-      auto colon = line.find(':');
-      if (colon == line.npos || !boost::beast::iequals(line.substr(0, colon), "Content-Length")) continue;
-      auto value = line.substr(colon + 1);
-      auto first = value.find_first_not_of(" \t");
-      if (first == value.npos) return;
-      value.remove_prefix(first);
-      auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), length);
-      if (error != std::errc() || end != value.data() + value.size() || length > (32 << 20)) return;
-      break;
+    if (method == "HEAD") ++proxy.heads;
+    if (observed.checksumHead) ++proxy.proofHeads;
+    if (method == "DELETE") {
+      if (observed.uploadId.empty()) ++proxy.removes;
+      else ++proxy.aborts;
     }
+    largeRequest = length > bodyCap;
     if (rule && rule->fault == CLOSE_IN_REQUEST_BODY) length /= 2;
+    if (largeRequest) {
+      // Forward large bodies with backpressure. A late-send fault needs a retained request.
+      if (rule && rule->fault == CLOSE_AND_DELAY) return;
+      requestCrc = Crc64Nvme();
+      remaining = length;
+      dispatch();
+      return;
+    }
     auto headerSize = request.size();
     auto buffered = std::min(length, header.size());
     request.resize(headerSize + length);
     net::buffer_copy(net::buffer(request.data() + headerSize, buffered), header.data(), buffered);
     header.consume(buffered);
     if (buffered == length) {
-      dispatch();
+      bufferedBody(headerSize);
     } else {
       net::async_read(client, net::buffer(request.data() + headerSize + buffered, length - buffered),
-          [self = shared_from_this()](Error error, size_t) { if (!error) self->dispatch(); });
+          [self = shared_from_this(), headerSize](Error error, size_t) { if (!error) self->bufferedBody(headerSize); });
     }
+  }
+
+  void bufferedBody(size_t headerSize) {
+    recordBody(Crc64Nvme::digest(std::as_bytes(std::span(request).subspan(headerSize))));
+    dispatch();
+  }
+
+  void recordBody(uint64_t crc) {
+    std::lock_guard lock(proxy.mutex);
+    proxy.trace[traceIndex].bodyCrc = crc;
   }
 
   void dispatch() {
@@ -211,10 +291,16 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   }
 
   void resume() {
-    if (rule->fault == DELAY_REPLY) send();
+    if (rule->fault == DELAY_REPLY) {
+      if (largeReply) sendLargeReply();
+      else send();
+    }
     else if (rule->fault == DELAY_AND_DROP) {
       Error ignored;
       client.close(ignored);
+    } else if (rule->fault == DELAY && rule->status) {
+      rule->fault = RESPONSE;
+      dispatch();
     } else forward();
   }
 
@@ -229,22 +315,110 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   void writeUpstream() {
     // Forward the original bytes, including Host and all SigV4 headers.
     net::async_write(server, net::buffer(request), [self = shared_from_this()](Error error, size_t) {
-      if (error || (self->rule && self->rule->fault == CLOSE_IN_REQUEST_BODY)) return;
-      self->parser.emplace();
-      self->parser->body_limit(16 << 20);
-      self->parser->skip(self->request.starts_with("HEAD "));
-      http::async_read(self->server, self->buffer, *self->parser, [self](Error error, size_t) {
-        if (!error) self->received();
-      });
+      if (error) return;
+      if (self->largeRequest) self->relay(true);
+      else self->readUpstream();
     });
   }
 
-  void received() {
-    if (rule && !rule->method.empty()) {
-      std::lock_guard lock(proxy.mutex);
-      proxy.faultReplies.push_back(parser->get().result_int());
+  void relay(bool upload) {
+    if (!remaining) {
+      if (upload) {
+        recordBody(requestCrc.value());
+        readUpstream();
+      } else {
+        finishRequest();
+        if (!truncatedReply && responseHeader->get().keep_alive()) read();
+      }
+      return;
     }
-    if (rule && rule->fault == LOSE_REPLY) return;
+    if (!relayBuffer) relayBuffer = std::make_unique_for_overwrite<char[]>(relayBytes);
+    auto size = std::min(remaining, relayBytes);
+    auto takeBuffered = [&](auto& buffered) {
+      auto copied = net::buffer_copy(net::buffer(relayBuffer.get(), size), buffered.data());
+      buffered.consume(copied);
+      return copied;
+    };
+    auto copied = upload ? takeBuffered(header) : takeBuffered(buffer);
+    if (copied) {
+      relayWrite(upload, copied);
+      return;
+    }
+    auto& from = upload ? client : server;
+    from.async_read_some(net::buffer(relayBuffer.get(), size), [self = shared_from_this(), upload](Error error, size_t bytes) {
+      if (!error) self->relayWrite(upload, bytes);
+    });
+  }
+
+  void relayWrite(bool upload, size_t bytes) {
+    auto chunk = std::span(relayBuffer.get(), bytes);
+    if (upload) requestCrc.update(std::as_bytes(chunk));
+    auto& to = upload ? server : client;
+    net::async_write(to, net::buffer(chunk.data(), chunk.size()), [self = shared_from_this(), upload](Error error, size_t sent) {
+      if (error) return;
+      self->remaining -= sent;
+      self->relay(upload);
+    });
+  }
+
+  void readUpstream() {
+    if (rule && rule->fault == CLOSE_IN_REQUEST_BODY) return;
+    relayHeader.reset();
+    responseHeader.emplace();
+    responseHeader->body_limit(boost::none);
+    responseHeader->skip(request.starts_with("HEAD "));
+    http::async_read_header(server, buffer, *responseHeader, [self = shared_from_this()](Error error, size_t) {
+      if (!error) self->receivedHeader();
+    });
+  }
+
+  void receivedHeader() {
+    auto length = responseHeader->content_length().value_or(0);
+    if (!request.starts_with("HEAD ") && length > bodyCap) {
+      largeReply = true;
+      if (recordReply(responseHeader->get().result_int(), {})) return;
+      remaining = (size_t)length;
+      if (rule && (rule->fault == CLOSE_BEFORE_BODY || rule->fault == CLOSE_IN_BODY)) {
+        truncatedReply = true;
+        remaining = rule->fault == CLOSE_BEFORE_BODY ? 0 : remaining / 2;
+      }
+      if (rule && rule->fault == DELAY_REPLY) pause();
+      else sendLargeReply();
+      return;
+    }
+    parser.emplace(std::move(*responseHeader));
+    parser->body_limit(bodyCap);
+    http::async_read(server, buffer, *parser, [self = shared_from_this()](Error error, size_t) {
+      if (!error) self->received();
+    });
+  }
+
+  void sendLargeReply() {
+    auto& header = responseHeader->get();
+    if (truncatedReply) header.keep_alive(false);
+    relayHeader.emplace(header);
+    http::async_write_header(client, *relayHeader, [self = shared_from_this()](Error error, size_t) {
+      if (!error) self->relay(false);
+    });
+  }
+
+  bool recordReply(unsigned status, std::string_view body) {
+    std::lock_guard lock(proxy.mutex);
+    auto& observed = proxy.trace[traceIndex];
+    observed.upstreamStatus = status;
+    if (observed.uploads && observed.method == "POST" && status == 200) {
+      constexpr std::string_view start = "<UploadId>";
+      if (auto from = body.find(start); from != body.npos) {
+        body.remove_prefix(from + start.size());
+        observed.initiatedId = body.substr(0, body.find("</UploadId>"));
+      }
+    }
+    if (rule && !rule->match.method.empty()) proxy.faultReplies.push_back(status);
+    return rule && rule->fault == LOSE_REPLY;
+  }
+
+  void received() {
+    if (recordReply(parser->get().result_int(), parser->get().body())) return;
     if (rule && rule->fault == RESPOND_AFTER_APPLY) {
       reply = http::response<http::string_body>((http::status)rule->status, 11);
       if (auto tag = parser->get()[http::field::etag]; !tag.empty()) reply.set(http::field::etag, tag);
@@ -254,7 +428,12 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
       send();
       return;
     }
+    auto length = parser->content_length().value_or(0);
     reply = parser->release();
+    if (rule && rule->fault == OMIT_CHECKSUM) reply.erase("x-amz-checksum-crc64nvme");
+    if (rule && rule->fault == COMPOSITE_CHECKSUM) reply.set("x-amz-checksum-type", "COMPOSITE");
+    if (rule && rule->fault == WRONG_CHECKSUM) reply.set("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=");
+    if (rule && rule->fault == WRONG_LENGTH) reply.content_length(length + 1);
     // Persistence is hop by hop. A gateway that closes its socket can still
     // sit behind a persistent client connection, including the stale-socket test.
     if (!reply.keep_alive()) {
@@ -315,14 +494,20 @@ void S3FaultProxy::next(Fault fault, size_t count, std::chrono::milliseconds del
   std::lock_guard lock(impl->mutex);
   for (size_t i = 0; i < count; ++i) impl->rules.push_back({fault, delay});
 }
+void S3FaultProxy::next(Match match, Fault fault, unsigned status, std::string body) {
+  std::lock_guard lock(impl->mutex);
+  impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1), .status = status,
+                         .body = std::move(body), .match = std::move(match)});
+}
 void S3FaultProxy::nextPut(std::string_view prefix, Fault fault, unsigned status) {
   std::lock_guard lock(impl->mutex);
   impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1), .status = status,
-                         .method = "PUT", .keyPrefix = std::string(prefix)});
+                         .match = {.method = "PUT"}, .keyPrefix = std::string(prefix)});
 }
 void S3FaultProxy::nextDelete(std::string_view prefix, Fault fault) {
   std::lock_guard lock(impl->mutex);
-  impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1), .method = "DELETE", .keyPrefix = std::string(prefix)});
+  impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1),
+                         .match = {.method = "DELETE", .uploadId = ""}, .keyPrefix = std::string(prefix)});
 }
 std::vector<std::string> S3FaultProxy::putKeys() const {
   std::lock_guard lock(impl->mutex);
@@ -331,6 +516,10 @@ std::vector<std::string> S3FaultProxy::putKeys() const {
 std::vector<unsigned> S3FaultProxy::faultReplies() const {
   std::lock_guard lock(impl->mutex);
   return impl->faultReplies;
+}
+std::vector<S3FaultProxy::Request> S3FaultProxy::trace() const {
+  std::lock_guard lock(impl->mutex);
+  return impl->trace;
 }
 size_t S3FaultProxy::pausedRequests() const { return impl->paused.load(); }
 size_t S3FaultProxy::faultedPuts() const { return impl->faultedPuts.load(); }
@@ -343,10 +532,16 @@ void S3FaultProxy::respondAfterApply(unsigned status, std::string body) {
   impl->rules.push_back({RESPOND_AFTER_APPLY, {}, status, std::move(body)});
 }
 
-void S3FaultProxy::releaseDelayed() {
-  net::post(impl->io, [proxy = impl.get()] {
+void S3FaultProxy::releaseDelayed(size_t count) {
+  net::post(impl->io, [proxy = impl.get(), count]() mutable {
     for (auto& delayed : std::exchange(proxy->delayed, {})) {
-      if (auto conn = delayed.lock(); conn && conn->timer.cancel()) conn->resume();
+      if (auto conn = delayed.lock()) {
+        if (!count) proxy->delayed.push_back(delayed);
+        else if (conn->timer.cancel()) {
+          --count;
+          conn->resume();
+        }
+      }
     }
   });
 }
@@ -355,7 +550,8 @@ void S3FaultProxy::dropConnections(size_t count) {
   impl->drops += count;
 }
 S3FaultProxy::Counts S3FaultProxy::counts() const {
-  return {impl->puts.load(), impl->gets.load(), impl->heads.load(), impl->lists.load()};
+  return {impl->puts.load(), impl->gets.load(), impl->heads.load(), impl->lists.load(), impl->posts.load(),
+          impl->proofHeads.load(), impl->aborts.load(), impl->removes.load()};
 }
 size_t S3FaultProxy::requests() const { return impl->seen.load(); }
 size_t S3FaultProxy::connections() const { return impl->connected.load(); }
