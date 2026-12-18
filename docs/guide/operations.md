@@ -776,8 +776,32 @@ curl http://localhost:9400/health
 {"status":"ok"}
 ```
 
-gRPC registers the standard health service. The current HTTP check is process
-liveness, not a deep read/write check of every collection or storage device.
+gRPC registers the standard health service. `/health` is process liveness, not
+a deep read/write check of every collection or storage device.
+
+### Readiness and load balancers
+
+`GET /ready` says whether a load balancer should send this node traffic: 200
+when ready, 503 with a `reason` when not. Point load balancers and Kubernetes
+readiness probes at it, and keep liveness probes on `/health`: restarting a
+follower that is catching up only delays it.
+
+A writer opens its collections before it listens, so it is ready as soon as it
+answers. A [follower](replication.md) is ready once it has read its source's
+catalog and installed, for every collection listed there, at least the commit
+the catalog announced. It does not wait for a collection the source reports
+unavailable or one whose sync failed three times. A follower restarted while
+its source is unreachable is ready on its installed copies. Once ready, a node
+stays ready until it exits: replication lag and failed collections are visible
+in [replication status](replication.md#diagnose-status) and statistics, and do
+not take the node out of rotation.
+
+```yaml
+livenessProbe:
+  httpGet: {path: /health, port: 9400}
+readinessProbe:
+  httpGet: {path: /ready, port: 9400}
+```
 
 Operational statistics and Prometheus metrics are described in
 [Stats and monitoring](#stats-and-monitoring).
