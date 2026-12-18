@@ -2363,6 +2363,8 @@ public:
         return selector.withProbe(ivf.ntotal, scan);
       }
 
+      static constexpr size_t LIST_PROBE_INTERVAL = 8;
+
       template <bool Interval, class Probe>
       LUXIR_NOINLINE VectorSearchWork scanListsWithProbe(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
@@ -2406,6 +2408,18 @@ public:
           if (pqScanner) pqCodes.resize(RaBitQScorer::BLOCK_ROWS * ivf.code_size);
         int64_t scanned = 0, extra = 0, rejected = 0, visited = 0, passes = 0;
         bool keepMax = metric != (int32_t)api::VectorMetric::L2;
+        // Cold lists of a mapped overlay fault page by page, each a blocking
+        // device read, so a round reads its lists ahead. A round is shorter
+        // than the gate's fault checks, so a sampled page of the codes turns
+        // advice on. Each list is contiguous: one range per list.
+        InputFile* adviseFile = lists.adviseFile();
+        RowReadAhead::Gate gate;
+        RowReadAhead ahead(gate, adviseFile, 0, 1, adviseFile ? (int64_t)adviseFile->size() : 0);
+        auto queueList = [&](int64_t k) {
+          auto l = listIds[(size_t)k];
+          if (l < 0) return;
+          ahead.queueRows((int64_t)lists.offsetOf((size_t)l), (int64_t)lists.offsetOf((size_t)l + 1));
+        };
         const float* listAmplitudes = nullptr;
         double selectionScale = 0;
         const uint32_t* rowIds = nullptr;
@@ -2427,6 +2441,12 @@ public:
           if (id < 0) continue;
           // An empty list scores nothing; a cached image did not read it.
           if (lists.list_size((size_t)id) == 0) continue;
+          if (adviseFile) {
+            if (list % LIST_PROBE_INTERVAL == 0 && !ahead.active()) {
+              ahead.probe({(int64_t)lists.middleCodeOffset((size_t)id)});
+            }
+            ahead.sparseAt((int64_t)list, (int64_t)listIds.size(), queueList);
+          }
           const char* bytes = lists.direct() ? lists.directBytes((size_t)id) : listBytes[(size_t)id];
           assert(bytes != nullptr);
           auto listView = lists.list((size_t)id, bytes);
