@@ -41,6 +41,7 @@
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
 #include "luxir/util/VectorRotation.h"
+#include "luxir/query/RaBitQScorer.h"
 
 namespace luxir {
 
@@ -51,7 +52,7 @@ namespace luxir {
 /// segments they describe, never shipped between hosts.
 LUXIR_UNALIGNED_START
 struct VectorAuxMeta {
-  static constexpr int32_t VERSION = 5;
+  static constexpr int32_t VERSION = 6;
   int32_t version = VERSION;
   int32_t dims = 0;
   int32_t metric = 0;       // raw luxir::api::VectorMetric value
@@ -68,6 +69,13 @@ struct VectorAuxMeta {
   // file size the manifest records, it places the open's reads (the blob, the
   // list sizes and the footer) before anything is read.
   int64_t faissHeaderBytes = 0;
+  int32_t listLayout = LIST_ROWS;
+
+  // List codes row by row, the FAISS layout.
+  static constexpr int32_t LIST_ROWS = 0;
+  // 1-bit RaBitQ only: the row codes, and each list's rows again in
+  // RaBitQBlockLayout for the block kernel.
+  static constexpr int32_t LIST_ROWS_AND_BLOCKS = 1;
 
   // IVF + product quantization; the FAISS header is a bare IndexIVFPQ.
   static constexpr int32_t ENGINE_IVFPQ = 1;
@@ -104,6 +112,13 @@ struct VectorAuxMeta {
         "VectorAuxMeta: aux '{}' has an invalid layout (nlist={} faissHeaderBytes={})",
         auxName, (int32_t)meta.nlist, (int64_t)meta.faissHeaderBytes));
     }
+    // The reader checks the code bits against the index header.
+    if (meta.listLayout != LIST_ROWS && (meta.listLayout != LIST_ROWS_AND_BLOCKS
+        || meta.engine != ENGINE_IVFRABITQ || !RaBitQBlockLayout::supports(meta.dims))) {
+      throw std::runtime_error(std::format(
+        "VectorAuxMeta: aux '{}' has unsupported list layout {}",
+        auxName, (int32_t)meta.listLayout));
+    }
     return meta;
   }
 } LUXIR_UNALIGNED_END;
@@ -122,7 +137,7 @@ inline int32_t defaultIvfNList(int64_t n) {
   return (int32_t)std::min<int64_t>(derived, n);
 }
 
-static_assert(sizeof(VectorAuxMeta) == 10 * sizeof(int32_t) + sizeof(uint64_t) + sizeof(int64_t),
+static_assert(sizeof(VectorAuxMeta) == 11 * sizeof(int32_t) + sizeof(uint64_t) + sizeof(int64_t),
               "VectorAuxMeta layout is an on-disk contract");
 
 // Intern by the disk parameters so each query rotates once per transform.
@@ -154,11 +169,16 @@ internVectorRotation(int32_t kind, int32_t dims, uint64_t seed) {
 ///   [H8, L)   per-list sizes, int64[nlist]           (H8 = H padded to 8)
 ///   [L, F)    the lists in list order; list i of n vectors is
 ///               ids uint32[n] | pad8 | codes uint8[n * codeSize] | pad8 |
-///               amplitudes float[n * amplitudeCount] | pad8
+///               amplitudes float[n * amplitudeCount] | pad8 |
+///               [pad64 | blocks (blocks(n) * blockBytes) | pad8]
 ///   [F, end)  this footer (8-aligned)
 ///
+/// The blocks are the list's 1-bit codes again in RaBitQBlockLayout
+/// (VectorAuxMeta::LIST_ROWS_AND_BLOCKS; blockBytes 0 otherwise), from a
+/// 64-byte aligned file offset.
+///
 /// A list's offset is L plus the bytes of the lists before it (prefix sums of
-/// listBytes over the sizes); there is no offset table. The metadata records H
+/// listEnd over the sizes); there is no offset table. The metadata records H
 /// and nlist, so the open reads [0, L) and the footer in one round.
 ///
 /// Ids are segment-local value ranks (the builder assigns them 0..ntotal-1),
@@ -172,15 +192,18 @@ struct VectorAuxListsFooter {
   int64_t nlist = 0;
   int64_t codeSize = 0;
   int64_t ntotal = 0;
+  int64_t blockBytes = 0;      // one RaBitQBlockLayout block; 0: no blocks
   int32_t amplitudeCount = 0;  // PQ: 0; RaBitQ 1-bit: sigma1; multi-bit: sigmaB
   int32_t reserved = 0;
   int32_t version = 0;
   int32_t magic = 0;
 
   static constexpr int32_t MAGIC = 0x4C495853;  // "SXIL"
-  static constexpr int32_t VERSION = 5;
+  static constexpr int32_t VERSION = 6;
+  static constexpr uint64_t BLOCK_ALIGN = 64;
 
   static constexpr uint64_t align8(uint64_t n) noexcept { return (n + 7) & ~(uint64_t)7; }
+  static constexpr uint64_t align64(uint64_t n) noexcept { return (n + 63) & ~(uint64_t)63; }
 
   /// Where the open's reads end: the FAISS blob and the list sizes.
   static constexpr uint64_t headBytes(uint64_t faissHeaderBytes, uint64_t nlist) noexcept {
@@ -188,12 +211,21 @@ struct VectorAuxListsFooter {
   }
   uint64_t sizesOffset() const noexcept { return align8((uint64_t)faissHeaderBytes); }
   uint64_t listsOffset() const noexcept { return headBytes((uint64_t)faissHeaderBytes, (uint64_t)nlist); }
-  /// Within a list of n vectors: where its codes and amplitudes start, and its
-  /// length. Callers keep n <= ntotal, which the footer bounds by the file.
+  /// Within a list of n vectors: where its codes, amplitudes and blocks
+  /// start. Callers keep n <= ntotal, which the footer bounds by the file.
   uint64_t codesOffsetIn(uint64_t n) const noexcept { return align8(n * sizeof(uint32_t)); }
   uint64_t amplitudesOffsetIn(uint64_t n) const noexcept { return align8(codesOffsetIn(n) + n * (uint64_t)codeSize); }
-  uint64_t listBytes(uint64_t n) const noexcept {
+  uint64_t amplitudesEndIn(uint64_t n) const noexcept {
     return align8(amplitudesOffsetIn(n) + n * (uint32_t)amplitudeCount * sizeof(float));
+  }
+  /// Blocks start on a 64-byte file offset, so they depend on the list's.
+  uint64_t blocksOffsetIn(uint64_t start, uint64_t n) const noexcept {
+    return align64(start + amplitudesEndIn(n)) - start;
+  }
+  /// The file offset where a list of n vectors starting at `start` ends.
+  uint64_t listEnd(uint64_t start, uint64_t n) const noexcept {
+    if (blockBytes == 0 || n == 0) return start + amplitudesEndIn(n);
+    return align8(start + blocksOffsetIn(start, n) + RaBitQBlockLayout::blocks(n) * (uint64_t)blockBytes);
   }
 
   /// Decode + validate the footer, given its bytes and the file's size. The
@@ -226,10 +258,11 @@ struct VectorAuxListsFooter {
     // Consume the available bytes before multiplying or adding file-controlled
     // values. The lists need at least their unpadded sections.
     if (f.faissHeaderBytes <= 0 || f.nlist <= 0 || f.codeSize <= 0 || f.ntotal < 0
-        || f.amplitudeCount < 0 || f.amplitudeCount > 1 || f.reserved != 0
+        || f.amplitudeCount < 0 || f.amplitudeCount > 1 || f.reserved != 0 || f.blockBytes < 0
         || !section((uint64_t)f.faissHeaderBytes, 1) || !align() || !section((uint64_t)f.nlist, 8)
         || !section((uint64_t)f.ntotal, sizeof(uint32_t)) || !section((uint64_t)f.ntotal, (uint64_t)f.codeSize)
-        || !section((uint64_t)f.ntotal, (uint32_t)f.amplitudeCount * sizeof(float))) {
+        || !section((uint64_t)f.ntotal, (uint32_t)f.amplitudeCount * sizeof(float))
+        || !section(RaBitQBlockLayout::blocks((uint64_t)f.ntotal), (uint64_t)f.blockBytes)) {
       throw std::runtime_error(std::format(
         "VectorAuxReader: aux '{}' lists footer does not match file size {}",
         auxName, fileBytes));
@@ -244,7 +277,7 @@ struct VectorAuxListsFooter {
   }
 } LUXIR_UNALIGNED_END;
 
-static_assert(sizeof(VectorAuxListsFooter) == 4 * sizeof(int64_t) + 4 * sizeof(int32_t),
+static_assert(sizeof(VectorAuxListsFooter) == 5 * sizeof(int64_t) + 4 * sizeof(int32_t),
               "VectorAuxListsFooter layout is an on-disk contract");
 
 // Relative to the factors following the sign bytes. The derived FAISS type
@@ -278,6 +311,7 @@ public:
     const uint32_t* ids = nullptr;
     const uint8_t* codes = nullptr;
     const float* amplitudes = nullptr;  // null without amplitudes
+    const uint8_t* blocks = nullptr;    // RaBitQBlockLayout blocks; null without
     size_t count = 0;
   };
 
@@ -298,7 +332,7 @@ public:
       remaining -= listSizes[i];
       sizes[i] = (uint32_t)listSizes[i];
       offsets[i] = end;
-      end += layout.listBytes(sizes[i]);
+      end = layout.listEnd(end, sizes[i]);
     }
     offsets[nlist] = end;
     if (remaining != 0) {
@@ -313,6 +347,8 @@ public:
 
   bool direct() const noexcept { return base != nullptr; }
   bool hasAmplitudes() const noexcept { return layout.amplitudeCount != 0; }
+  /// Bytes of one RaBitQBlockLayout block, or 0 when the lists have none.
+  size_t blockBytes() const noexcept { return (size_t)layout.blockBytes; }
   /// The bytes of lists [first, last), contiguous in the file.
   uint64_t bytesOf(size_t first, size_t last) const noexcept { return offsets[last] - offsets[first]; }
   ReadRange range(size_t first, size_t last) const { return part.subrange(offsets[first], bytesOf(first, last)); }
@@ -322,7 +358,9 @@ public:
   List list(size_t listNo, const char* bytes) const noexcept {
     uint64_t n = sizes[listNo];
     return {(const uint32_t*)bytes, (const uint8_t*)(bytes + layout.codesOffsetIn(n)),
-            layout.amplitudeCount ? (const float*)(bytes + layout.amplitudesOffsetIn(n)) : nullptr, (size_t)n};
+            layout.amplitudeCount ? (const float*)(bytes + layout.amplitudesOffsetIn(n)) : nullptr,
+            layout.blockBytes && n ? (const uint8_t*)(bytes + layout.blocksOffsetIn(offsets[listNo], n)) : nullptr,
+            (size_t)n};
   }
 
   /// Runs f(List) over a list: in place on a direct image, else over a
@@ -442,6 +480,13 @@ class VectorAuxReader : public AuxReader {
         throw std::runtime_error(std::format(
           "VectorAuxReader: aux '{}' amplitude layout does not match codec", name));
       }
+      if (meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS
+          ? (size_t)footer.blockBytes != RaBitQBlockLayout((size_t)meta.dims).bytes
+            || (size_t)footer.codeSize != RaBitQBlockLayout((size_t)meta.dims).codeBytes + 2 * sizeof(float)
+          : footer.blockBytes != 0) {
+        throw std::runtime_error(std::format(
+          "VectorAuxReader: aux '{}' list blocks do not match its list layout", name));
+      }
       const int64_t* sizes = (const int64_t*)(head + footer.sizesOffset());
       assert(((uintptr_t)sizes % 8) == 0);
       auto newLists = std::make_unique<OverlayInvertedLists>(footer, sizes, *file, directBase, name);
@@ -468,6 +513,10 @@ class VectorAuxReader : public AuxReader {
           throw std::runtime_error(std::format(
             "VectorAuxReader: RaBitQ bits mismatch for aux '{}': index has {}, opaque_meta says {}",
             name, rq->rabitq.nb_bits, (int32_t)meta.rabitqBits));
+        }
+        if (footer.blockBytes != 0 && rq->rabitq.nb_bits != 1) {
+          throw std::runtime_error(std::format(
+            "VectorAuxReader: aux '{}' has list blocks for {}-bit codes", name, rq->rabitq.nb_bits));
         }
         if (meta.rotationKind != VectorRotation::FHT_KAC) {
           throw std::runtime_error(std::format(
@@ -617,6 +666,8 @@ public:
   }
   int32_t getEngine() const noexcept { return meta.engine; }
   bool isRaBitQ() const noexcept { return meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ; }
+  /// The overlay's lists also hold their rows in RaBitQBlockLayout.
+  bool hasBlockLists() const noexcept { return meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS; }
   int32_t getNList() const noexcept { return meta.nlist; }
   int32_t getPqM() const noexcept { return meta.pqM; }
   int32_t getPqBits() const noexcept { return meta.pqBits; }

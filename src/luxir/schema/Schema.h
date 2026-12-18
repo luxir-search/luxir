@@ -89,6 +89,10 @@ public:
   // response (code, message); not persisted.
   std::vector<std::pair<std::string, std::string>> updateWarnings;
   std::span<const api::Warning> responseWarnings(std::pmr::memory_resource& arena) const;
+  // SchemaDef.append_only: update requests carry no delete_ids, and documents
+  // no ids (rejected or dropped, per appendOnlyDropIds).
+  bool appendOnly = false;
+  bool appendOnlyDropIds = false;
 
 private:
   using logical_map = boost::unordered_flat_map<std::string, std::shared_ptr<const LogicalField>,

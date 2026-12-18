@@ -71,6 +71,8 @@ struct PrefixQuery; struct WildcardQuery; struct RegexQuery; struct FuzzyQuery; 
 struct GeoBoxQuery; struct GeoDistanceQuery; struct GeoLatLon; struct GeoRing; struct GeoPolygon; struct GeoPolygonQuery; struct ExprQuery; struct WeightedField; struct PhraseOptions; struct MultiMatchQuery;
 struct DisMaxQuery; struct PluginQuery; struct PluginOp;
 struct SparseQuery;
+struct RankFeatureQuery;
+struct MatchPhrasePrefixQuery;
 struct Warning; struct Error;
 struct ExecutionProfile; struct ExecutionProfileOp; struct ExecutionProfilePiece;
 struct TermFilter; struct FieldFacet; struct CalendarGap; struct RangeFacet; struct QueryBucket; struct QueryFacet;
@@ -89,7 +91,7 @@ struct DeleteCollectionRequest; struct DeleteCollectionResponse; struct ListColl
 struct StatsRequest; struct StatsResponse; struct StatsTotals; struct CollectionStats;
 struct ShardStats; struct IndexStats; struct SegmentStats; struct RowSpaceStats; struct AuxStats;
 struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
-struct HistogramStats; struct ActivityStats; struct TransportStats; struct ServiceStats; struct SystemStats;
+struct HistogramStats; struct ActivityStats; struct TransportStats; struct UpdateAdmissionStats; struct ServiceStats; struct SystemStats;
 struct HostStats; struct SearchFanoutStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
 struct ProcessStats; struct CpuTimes; struct HostCpuStats; struct HostMemoryStats; struct NetworkInterfaceStats;
 struct TcpStats; struct DiskStats; struct FilesystemStats; struct PressureStats; struct CgroupStats;
@@ -99,6 +101,7 @@ struct ShardCacheControl; struct CollectionCacheControl;
 namespace UpdateResponse_ { struct DocError; }
 namespace KnnQuery_ { struct Ivf; }
 namespace SchemaDef_ { struct IndexSort; namespace IndexSort_ { struct Key; } }
+namespace SchemaDef_ { struct AppendOnly; }
 namespace VectorAnnDef_ { struct RaBitQ; struct Pq; }
 
 // ---- nested enums (Foo_ namespace; matches generated metadata refs) ----
@@ -140,9 +143,11 @@ enum class DocFormat { DEFAULT = 0, ROWS = 1, COLUMNS = 2, ADAPTIVE = 3 };
 enum class RequestFlagBit { DATE_MODE_LOW_BIT = 0, DATE_MODE_HIGH_BIT = 1, INT64_STR_BIT = 2, ESTIMATE_COUNT_BIT = 3, DECIMAL_SCALED_BIT = 4 };
 enum class ResponseFormat { ENVELOPE = 0, DOCS = 1 };
 enum class SelectionMode { ANY = 0, ALL = 1 };
+enum class FuzzyRewrite { TOP_TERMS_BLENDED_FREQS = 0, TOP_TERMS = 1, TOP_TERMS_BOOST = 2, CONSTANT_SCORE = 3 };
+BOOST_DESCRIBE_ENUM(FuzzyRewrite, TOP_TERMS_BLENDED_FREQS, TOP_TERMS, TOP_TERMS_BOOST, CONSTANT_SCORE)
 namespace FieldDef_ {
 enum class FieldClass { STRING = 0, TEXT = 1, INT = 2, FLOAT = 3, DOUBLE = 4, ID = 6, VECTOR = 7, DATE = 8, GEO_POINT = 9, SPARSE_VECTOR = 10, BOOLEAN = 11, IP = 12, DECIMAL = 13, NESTED = 14,
-                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20 };
+                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20, LOCAL_DATE = 21 };
 enum class MultiMode { SINGLE = 0, DEFAULT = 1, SET = 2, ARRAY = 3 };
 enum class IndexMode { NONE = 0, MATCH = 1, RANGE = 2 };
 enum class LongTerms { TRUNCATE = 0, REJECT = 1, HASH128 = 2 };
@@ -207,9 +212,13 @@ struct RegexQuery {
 struct FuzzyQuery {
   std::string_view field;
   std::string_view term;
+  std::optional<std::string_view> fuzziness;
   std::optional<std::int32_t> max_edits;
   std::optional<std::int32_t> prefix_length;
   int32_t max_expansions = 0;
+  FuzzyRewrite rewrite = FuzzyRewrite::TOP_TERMS_BLENDED_FREQS;
+  int32_t rewrite_size = 0;
+  std::optional<bool> transpositions;
 };
 struct PhraseQuery {
   std::string_view field;
@@ -220,6 +229,12 @@ struct PhraseQuery {
   int32_t slop = 0;
   std::span<const std::int32_t> positions;
   std::string_view analyzer;
+};
+struct MatchPhrasePrefixQuery {
+  std::string_view field;
+  std::string_view text;
+  int32_t slop = 0;
+  int32_t max_expansions = 0;
 };
 struct AllReplicas {};
 struct ReplicaRequirement { std::variant<std::monostate, uint32_t, AllReplicas> kind; };
@@ -506,6 +521,7 @@ struct SegmentStats {
   uint32_t merge_level = 0;
   bool committed = false;
   bool merging = false;
+  bool terminal = false;
 };
 struct SnapshotFreshnessStats {
   uint64_t poll_interval_ms = 0;
@@ -537,6 +553,7 @@ struct IndexStats {
   uint64_t inverters_flushing = 0;
   uint64_t commits = 0;
   uint64_t retained_delete_bytes = 0;
+  uint64_t reclaim_merges = 0;
   std::span<const AuxStats> aux_indexes;
   QueryCacheStats query_cache;
   std::span<const SegmentStats> segments;
@@ -668,6 +685,14 @@ struct TransportStats {
   uint64_t buffered_body_bytes = 0;
   uint64_t buffered_body_rejections = 0;
 };
+struct UpdateAdmissionStats {
+  int64_t in_flight = 0;
+  int64_t in_flight_bytes = 0;
+  int64_t max_in_flight = 0;
+  int64_t max_bytes = 0;
+  uint64_t rejected = 0;
+  uint64_t paused = 0;
+};
 struct SearchFanoutStats {
   uint64_t parallel_searches = 0;
   uint64_t published = 0;
@@ -687,6 +712,7 @@ struct ServiceStats {
   std::span<const double> background_duration_bounds;
   TransportStats http;
   TransportStats grpc;
+  UpdateAdmissionStats update_admission;
   ActivityStats search;
   map_view<std::string_view, uint64_t> document_errors;
   HistogramStats search_execution;
@@ -1016,6 +1042,12 @@ struct KnnQuery {                                                // needs Vector
   std::string_view unit;
 };
 namespace SchemaDef_ {
+namespace AppendOnly_ { enum class IdPolicy { REJECT_IDS = 0, DROP_IDS = 1 }; }
+struct AppendOnly {
+  using IdPolicy = luxir::api::SchemaDef_::AppendOnly_::IdPolicy;
+  IdPolicy ids = IdPolicy::REJECT_IDS;
+  bool enabled = false;
+};
 namespace IndexSort_ {
 enum class Order { ASC = 0, DESC = 1, HILBERT = 2 };
 enum class Missing { LAST = 0, FIRST = 1 };
@@ -1053,16 +1085,21 @@ struct StoredResourceDef {
 struct MergePolicyDef {
   std::string_view name;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> params;
+  std::optional<uint64_t> max_merged_segment_bytes;
+  std::optional<uint64_t> max_merged_segment_docs;
+  std::optional<uint32_t> deletes_pct_allowed;
 };
 struct SchemaDef {                                                // needs StoredResourceDef, MergePolicyDef
   using IdMode = luxir::api::SchemaDef_::IdMode;
   using IndexSort = luxir::api::SchemaDef_::IndexSort;
+  using AppendOnly = luxir::api::SchemaDef_::AppendOnly;
   map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> fields;
   map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> templates;
   std::optional<IndexSort> index_sort;
   map_view<std::string_view, StoredResourceDef> stored_resources;
   std::optional<IdMode> id_mode;                                // align 4 (enum)
   std::optional<MergePolicyDef> merge_policy;
+  std::optional<AppendOnly> append_only;
 };
 struct ColVal { std::span<const Val> v; };                        // span<incomplete Val> OK
 struct ColVector { std::span<const Vector> v; };
@@ -1092,6 +1129,10 @@ struct RenameCollectionRequest { std::string_view from; std::string_view to; std
 struct RenameCollectionResponse { std::string_view from; std::string_view to; };
 struct SwapCollectionsRequest { std::string_view a; std::string_view b; std::string_view tenant; };
 struct SwapCollectionsResponse { std::string_view a; std::string_view b; };
+struct SplitCollectionRequest {
+  std::string_view from; std::span<const std::string_view> to; std::string_view tenant; uint32_t parts = 0; };
+struct SplitCollectionPart { uint64_t docs = 0; std::string_view name; uint32_t segments = 0; };
+struct SplitCollectionResponse { std::string_view from; std::span<const SplitCollectionPart> parts; };
 struct DeleteCollectionRequest { std::string_view name; std::string_view tenant; };
 struct DeleteCollectionResponse { std::string_view name; };
 struct ListCollectionsResponse { std::span<const std::string_view> collections; };
@@ -1123,11 +1164,13 @@ struct Collapse {
   std::span<const SortSpec> sort;
   bool get_count = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
+  std::string_view owner;
 };
 struct Diversify {
   std::span<const std::string_view> field;
   Collapse_::MissingPolicy missing = Collapse_::MissingPolicy::EXPAND;
   std::optional<int64_t> max_per_key;
+  std::string_view owner;
 };
 struct TopDocs {                                                 // all indirect/span/opt-scalar
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
@@ -1146,8 +1189,11 @@ struct TopDocs {                                                 // all indirect
   DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
+  bool get_matched_queries = false;
+  bool include_named_queries_score = false;
 };
 struct Fusion {                                                  // needs TopDocs, RrfFusion, LinearFusion
+  map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
   map_view<std::string_view, TopDocs> sources;
   std::span<const Filter> filter;
   std::optional<std::int64_t> limit;
@@ -1162,6 +1208,8 @@ struct Fusion {                                                  // needs TopDoc
   DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
+  bool get_matched_queries = false;
+  bool include_named_queries_score = false;
 };
 struct Domain {
   std::optional<std::string_view> from_match;
@@ -1183,8 +1231,17 @@ struct TermFilter {
   uint32_t partition = 0;
   uint32_t num_partitions = 0;
 };
+struct CompositeSource {
+  using SortDir = luxir::api::SortSpec_::SortDir;
+  std::string_view field;
+  double interval = 0;
+  double offset = 0;
+  SortDir order = SortDir::UNKNOWN;
+  bool missing_bucket = false;
+};
 struct FieldFacet {
   std::optional<FieldFacet_::CountUnit> count_unit;
+  std::span<const CompositeSource> sources;
   ::hpp_proto::optional_indirect_view<Collapse> count_distinct;
   std::string_view field;
   std::optional<std::int64_t> limit;
@@ -1193,8 +1250,10 @@ struct FieldFacet {
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
   ::hpp_proto::optional_indirect_view<Val> selected;
   std::optional<TermFilter> term_filter;
+  ::hpp_proto::optional_indirect_view<Val> after;
   SelectionMode selection_mode = SelectionMode::ANY;
   bool missing = false;
+  bool other_count = false;
 };
 struct QueryBucket {
   std::string_view name;
@@ -1263,6 +1322,7 @@ struct FacetResult {                                           // needs Column (
   std::optional<std::int64_t> missing;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> ops;
   int64_t offset = 0;
+  std::optional<std::int64_t> other_count;
 };
 struct Val {                                                   // needs Map,ArrVal,Arr*,Vector,ArrVector,DocList,FacetResult
   std::variant<std::monostate, google::protobuf::NullValue, std::string_view, std::int64_t,
@@ -1349,9 +1409,14 @@ struct Match {
   std::string_view field;
   std::string_view analyzer;
   ::hpp_proto::optional_indirect_view<Val> val;
+  std::optional<std::string_view> fuzziness;
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
   int32_t min_match = 0;
   bool case_insensitive = false;
+  std::optional<std::int32_t> prefix_length;
+  std::optional<std::int32_t> max_expansions;
+  std::optional<FuzzyRewrite> fuzzy_rewrite;
+  std::optional<bool> transpositions;
 };
 struct AnyOfQuery {
   std::string_view field;
@@ -1366,6 +1431,21 @@ struct SparseQuery {
   map_view<std::string_view, float> query;
   std::span<const uint32_t> indices;
   std::span<const float> values;
+};
+struct RankFeatureSaturation {
+  std::optional<float> pivot;
+};
+struct RankFeatureLog {
+  float scaling_factor = 0;
+};
+struct RankFeatureSigmoid {
+  float pivot = 0;
+  float exponent = 0;
+};
+struct RankFeatureQuery {
+  std::string_view field;
+  std::string_view dimension;
+  std::variant<std::monostate, RankFeatureSaturation, RankFeatureLog, RankFeatureSigmoid> function;
 };
 struct ConstantScoreQuery {
   ::hpp_proto::optional_indirect_view<Query> query;
@@ -1463,7 +1543,8 @@ struct Query {                                                 // needs Match,An
   std::variant<std::monostate, Match, BooleanQuery, bool, ExistsQuery, PhraseQuery, KnnQuery,
                ConstantScoreQuery, PrefixQuery, FuzzyQuery, SimpleQuery, RangeQuery, ExprQuery,
                GeoBoxQuery, GeoDistanceQuery, BoostQuery, RescoreQuery, WildcardQuery, RegexQuery,
-               AnyOfQuery, MultiMatchQuery, GeoPolygonQuery, DisMaxQuery, PluginQuery, ToParentQuery, SparseQuery>
+               AnyOfQuery, MultiMatchQuery, GeoPolygonQuery, DisMaxQuery, PluginQuery, ToParentQuery, SparseQuery,
+               RankFeatureQuery, MatchPhrasePrefixQuery>
       kind;
 };
 struct UpdateRequest {                                         // needs CommitParams
@@ -1505,7 +1586,9 @@ LUXIR_TD(ExistsQuery)
 LUXIR_TD(ToParentQuery) LUXIR_TD(ConstantScoreQuery) LUXIR_TD(BoostQuery) LUXIR_TD(RescoreQuery) LUXIR_TD(KnnQuery) LUXIR_TD(Match) LUXIR_TD(AnyOfQuery) LUXIR_TD(Filter) LUXIR_TD(BooleanQuery)
 LUXIR_TD(PrefixQuery) LUXIR_TD(WildcardQuery) LUXIR_TD(RegexQuery) LUXIR_TD(FuzzyQuery) LUXIR_TD(PhraseQuery) LUXIR_TD(SimpleQuery) LUXIR_TD(RangeQuery)
 LUXIR_TD(GeoBoxQuery) LUXIR_TD(GeoDistanceQuery) LUXIR_TD(GeoLatLon) LUXIR_TD(GeoRing) LUXIR_TD(GeoPolygon) LUXIR_TD(GeoPolygonQuery) LUXIR_TD(ExprQuery) LUXIR_TD(WeightedField) LUXIR_TD(PhraseOptions) LUXIR_TD(MultiMatchQuery) LUXIR_TD(DisMaxQuery) LUXIR_TD(PluginQuery) LUXIR_TD(PluginOp)
-LUXIR_TD(SparseQuery)
+LUXIR_TD(SparseQuery) LUXIR_TD(RankFeatureQuery) LUXIR_TD(RankFeatureSaturation)
+LUXIR_TD(RankFeatureLog) LUXIR_TD(RankFeatureSigmoid)
+LUXIR_TD(MatchPhrasePrefixQuery)
 LUXIR_TD(Warning) LUXIR_TD(Error) LUXIR_TD(ExecutionProfile) LUXIR_TD(ExecutionProfileOp)
 LUXIR_TD(ExecutionProfilePiece) LUXIR_TD(TermFilter) LUXIR_TD(FieldFacet) LUXIR_TD(CalendarGap) LUXIR_TD(RangeFacet)
 LUXIR_TD(QueryBucket) LUXIR_TD(QueryFacet)
@@ -1520,15 +1603,16 @@ LUXIR_TD(AnalyzerComponent) LUXIR_TD(AnalyzerDef) LUXIR_TD(FieldDef) LUXIR_TD(Me
 LUXIR_TD(FieldVariants) LUXIR_TD(FieldDefaults) LUXIR_TD(NormalizerDef) LUXIR_TD(StoredResourceDef)
 LUXIR_TD(VectorAnnDef) LUXIR_TD(VectorAnnDef_::RaBitQ) LUXIR_TD(VectorAnnDef_::Pq)
 LUXIR_TD(SchemaRequest) LUXIR_TD(SchemaResponse) LUXIR_TD(UpdateResponse_::DocError)
-LUXIR_TD(KnnQuery_::Ivf) LUXIR_TD(SchemaDef_::IndexSort) LUXIR_TD(SchemaDef_::IndexSort_::Key)
+LUXIR_TD(KnnQuery_::Ivf) LUXIR_TD(SchemaDef_::IndexSort) LUXIR_TD(SchemaDef_::IndexSort_::Key) LUXIR_TD(SchemaDef_::AppendOnly)
 LUXIR_TD(CreateCollectionRequest) LUXIR_TD(CreateCollectionResponse)
 LUXIR_TD(RenameCollectionRequest) LUXIR_TD(RenameCollectionResponse) LUXIR_TD(SwapCollectionsRequest) LUXIR_TD(SwapCollectionsResponse)
+LUXIR_TD(SplitCollectionRequest) LUXIR_TD(SplitCollectionPart) LUXIR_TD(SplitCollectionResponse)
 LUXIR_TD(DeleteCollectionRequest) LUXIR_TD(DeleteCollectionResponse) LUXIR_TD(ListCollectionsResponse)
 LUXIR_TD(ReplicationStatus) LUXIR_TD(ReplicationCollectionStatus) LUXIR_TD(FollowerStatus) LUXIR_TD(StatsRequest) LUXIR_TD(StatsResponse) LUXIR_TD(OutcomeStats) LUXIR_TD(CollectionActivityStats) LUXIR_TD(StatsTotals) LUXIR_TD(CollectionStats)
 LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
 LUXIR_TD(RangeCacheStats) LUXIR_TD(QueryCacheStats) LUXIR_TD(StorageRamStats) LUXIR_TD(IndexRamStats) LUXIR_TD(ArenaStats)
 LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
-LUXIR_TD(HistogramStats) LUXIR_TD(ActivityStats) LUXIR_TD(TransportStats) LUXIR_TD(ServiceStats) LUXIR_TD(HostStats) LUXIR_TD(SystemStats) LUXIR_TD(ProcessIoStats) LUXIR_TD(ProcessStats) LUXIR_TD(CpuTimes) LUXIR_TD(HostCpuStats) LUXIR_TD(HostMemoryStats) LUXIR_TD(NetworkInterfaceStats) LUXIR_TD(TcpStats) LUXIR_TD(DiskStats) LUXIR_TD(FilesystemStats) LUXIR_TD(PressureStats) LUXIR_TD(CgroupStats) LUXIR_TD(CgroupMemoryStats) LUXIR_TD(CgroupCpuStats) LUXIR_TD(CgroupTaskStats)
+LUXIR_TD(HistogramStats) LUXIR_TD(ActivityStats) LUXIR_TD(TransportStats) LUXIR_TD(UpdateAdmissionStats) LUXIR_TD(ServiceStats) LUXIR_TD(HostStats) LUXIR_TD(SystemStats) LUXIR_TD(ProcessIoStats) LUXIR_TD(ProcessStats) LUXIR_TD(CpuTimes) LUXIR_TD(HostCpuStats) LUXIR_TD(HostMemoryStats) LUXIR_TD(NetworkInterfaceStats) LUXIR_TD(TcpStats) LUXIR_TD(DiskStats) LUXIR_TD(FilesystemStats) LUXIR_TD(PressureStats) LUXIR_TD(CgroupStats) LUXIR_TD(CgroupMemoryStats) LUXIR_TD(CgroupCpuStats) LUXIR_TD(CgroupTaskStats)
 LUXIR_TD(CacheControlRequest) LUXIR_TD(CacheControlResponse) LUXIR_TD(CacheEntryDump) LUXIR_TD(CacheValueDump)
 LUXIR_TD(ShardCacheControl) LUXIR_TD(CollectionCacheControl)
 LUXIR_TD(AllReplicas) LUXIR_TD(ReplicaRequirement) LUXIR_TD(ReplicationCatalog) LUXIR_TD(ReplicationCatalogEntry) LUXIR_TD(ReplicationTenant) LUXIR_TD(ReplicationInstalled)
@@ -1554,7 +1638,9 @@ LUXIR_ENTRY(KnnQuery) LUXIR_ENTRY(Match) LUXIR_ENTRY(AnyOfQuery) LUXIR_ENTRY(Fil
 LUXIR_ENTRY(PrefixQuery) LUXIR_ENTRY(WildcardQuery) LUXIR_ENTRY(RegexQuery) LUXIR_ENTRY(FuzzyQuery) LUXIR_ENTRY(PhraseQuery) LUXIR_ENTRY(SimpleQuery)
 LUXIR_ENTRY(RangeQuery) LUXIR_ENTRY(GeoBoxQuery) LUXIR_ENTRY(GeoDistanceQuery) LUXIR_ENTRY(GeoPolygonQuery) LUXIR_ENTRY(ExprQuery)
 LUXIR_ENTRY(WeightedField) LUXIR_ENTRY(PhraseOptions) LUXIR_ENTRY(MultiMatchQuery) LUXIR_ENTRY(DisMaxQuery) LUXIR_ENTRY(PluginQuery) LUXIR_ENTRY(PluginOp)
-LUXIR_ENTRY(SparseQuery)
+LUXIR_ENTRY(SparseQuery) LUXIR_ENTRY(RankFeatureQuery) LUXIR_ENTRY(RankFeatureSaturation)
+LUXIR_ENTRY(RankFeatureLog) LUXIR_ENTRY(RankFeatureSigmoid)
+LUXIR_ENTRY(MatchPhrasePrefixQuery)
 LUXIR_ENTRY(Warning) LUXIR_ENTRY(Error) LUXIR_ENTRY(ExecutionProfile) LUXIR_ENTRY(ExecutionProfileOp)
 LUXIR_ENTRY(ExecutionProfilePiece) LUXIR_ENTRY(TermFilter) LUXIR_ENTRY(FieldFacet)
 LUXIR_ENTRY(CalendarGap) LUXIR_ENTRY(RangeFacet) LUXIR_ENTRY(QueryBucket) LUXIR_ENTRY(QueryFacet)
@@ -1572,6 +1658,7 @@ LUXIR_ENTRY(VectorAnnDef)
 LUXIR_ENTRY(MergePolicyDef) LUXIR_ENTRY(SchemaDef) LUXIR_ENTRY(SchemaRequest) LUXIR_ENTRY(SchemaResponse)
 LUXIR_ENTRY(CreateCollectionRequest) LUXIR_ENTRY(CreateCollectionResponse)
 LUXIR_ENTRY(RenameCollectionRequest) LUXIR_ENTRY(RenameCollectionResponse) LUXIR_ENTRY(SwapCollectionsRequest) LUXIR_ENTRY(SwapCollectionsResponse)
+LUXIR_ENTRY(SplitCollectionRequest) LUXIR_ENTRY(SplitCollectionPart) LUXIR_ENTRY(SplitCollectionResponse)
 LUXIR_ENTRY(DeleteCollectionRequest) LUXIR_ENTRY(DeleteCollectionResponse)
 LUXIR_ENTRY(ListCollectionsResponse)
 LUXIR_ENTRY(ListTenantsResponse)
@@ -1580,7 +1667,7 @@ LUXIR_ENTRY(CollectionStats) LUXIR_ENTRY(ShardStats) LUXIR_ENTRY(IndexStats) LUX
 LUXIR_ENTRY(SegmentStats) LUXIR_ENTRY(RowSpaceStats) LUXIR_ENTRY(AuxStats) LUXIR_ENTRY(RangeCacheStats) LUXIR_ENTRY(QueryCacheStats)
 LUXIR_ENTRY(StorageRamStats) LUXIR_ENTRY(IndexRamStats) LUXIR_ENTRY(ArenaStats)
 LUXIR_ENTRY(JemallocStats) LUXIR_ENTRY(FieldMetadataStats) LUXIR_ENTRY(MemoryStats) LUXIR_ENTRY(ScrubStats) LUXIR_ENTRY(InflightRequestStats) LUXIR_ENTRY(UncleanExitStats)
-LUXIR_ENTRY(HistogramStats) LUXIR_ENTRY(ActivityStats) LUXIR_ENTRY(TransportStats) LUXIR_ENTRY(ServiceStats) LUXIR_ENTRY(HostStats) LUXIR_ENTRY(SystemStats) LUXIR_ENTRY(ProcessIoStats) LUXIR_ENTRY(ProcessStats) LUXIR_ENTRY(CpuTimes) LUXIR_ENTRY(HostCpuStats) LUXIR_ENTRY(HostMemoryStats) LUXIR_ENTRY(NetworkInterfaceStats) LUXIR_ENTRY(TcpStats) LUXIR_ENTRY(DiskStats) LUXIR_ENTRY(FilesystemStats) LUXIR_ENTRY(PressureStats) LUXIR_ENTRY(CgroupStats) LUXIR_ENTRY(CgroupMemoryStats) LUXIR_ENTRY(CgroupCpuStats) LUXIR_ENTRY(CgroupTaskStats)
+LUXIR_ENTRY(HistogramStats) LUXIR_ENTRY(ActivityStats) LUXIR_ENTRY(TransportStats) LUXIR_ENTRY(UpdateAdmissionStats) LUXIR_ENTRY(ServiceStats) LUXIR_ENTRY(HostStats) LUXIR_ENTRY(SystemStats) LUXIR_ENTRY(ProcessIoStats) LUXIR_ENTRY(ProcessStats) LUXIR_ENTRY(CpuTimes) LUXIR_ENTRY(HostCpuStats) LUXIR_ENTRY(HostMemoryStats) LUXIR_ENTRY(NetworkInterfaceStats) LUXIR_ENTRY(TcpStats) LUXIR_ENTRY(DiskStats) LUXIR_ENTRY(FilesystemStats) LUXIR_ENTRY(PressureStats) LUXIR_ENTRY(CgroupStats) LUXIR_ENTRY(CgroupMemoryStats) LUXIR_ENTRY(CgroupCpuStats) LUXIR_ENTRY(CgroupTaskStats)
 LUXIR_ENTRY(CacheControlRequest) LUXIR_ENTRY(CacheControlResponse) LUXIR_ENTRY(CacheEntryDump) LUXIR_ENTRY(CacheValueDump)
 LUXIR_ENTRY(ShardCacheControl) LUXIR_ENTRY(CollectionCacheControl)
 LUXIR_ENTRY(AllReplicas) LUXIR_ENTRY(ReplicaRequirement) LUXIR_ENTRY(ReplicationCatalog) LUXIR_ENTRY(ReplicationCatalogEntry) LUXIR_ENTRY(ReplicationTenant) LUXIR_ENTRY(ReplicationInstalled)

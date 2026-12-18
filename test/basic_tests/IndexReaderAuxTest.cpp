@@ -284,7 +284,7 @@ TEST_F(IndexReaderAuxTest, invalidAmplitudesFailOnFirstListUse) {
     const int64_t* sizes = (const int64_t*)(payload.data() + footer.sizesOffset());
     size_t corrupt = 0;
     uint64_t offset = footer.listsOffset();
-    while (sizes[corrupt] == 0) offset += footer.listBytes((uint64_t)sizes[corrupt++]);
+    while (sizes[corrupt] == 0) offset = footer.listEnd(offset, (uint64_t)sizes[corrupt++]);
     offset += footer.amplitudesOffsetIn((uint64_t)sizes[corrupt]);
     auto copied = info.files[0];
     copied.name = "invalid-amplitude";
@@ -389,12 +389,15 @@ TEST_F(IndexReaderAuxTest, vectorHeaderMustMatchCopiedMetadata) {
     auto payload = dir.readAll(original.files[0].name, {.expectSynced = true}).value();
     auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), original.name);
     EXPECT_EQ(footer.faissHeaderBytes, meta.faissHeaderBytes);
-    for (int corrupt = 0; corrupt < 4; corrupt++) {
+    EXPECT_EQ(footer.blockBytes > 0, meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS);
+    EXPECT_EQ(meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS, meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ && meta.rabitqBits == 1);
+    for (int corrupt = 0; corrupt < 5; corrupt++) {
       auto bad = footer;
       if (corrupt == 0) bad.version--;
       if (corrupt == 1) bad.amplitudeCount = 3;
       if (corrupt == 2) bad.ntotal = INT64_MAX;
       if (corrupt == 3) bad.codeSize = INT64_MAX;
+      if (corrupt == 4) bad.blockBytes = INT64_MAX;
       auto damaged = payload;
       std::memcpy(damaged.data() + damaged.size() - sizeof(bad), &bad, sizeof(bad));
       EXPECT_THROW(VectorAuxListsFooter::fromFileTail(damaged.data(), damaged.size(), original.name), std::runtime_error);
@@ -513,10 +516,10 @@ TEST_F(IndexReaderAuxTest, ivfListsAreServedFromFileView) {
   EXPECT_EQ(footer.ntotal, N);
   EXPECT_EQ(footer.codeSize, 1);
   EXPECT_EQ(footer.codesOffsetIn(81), 81 * sizeof(uint32_t) + 4);
-  EXPECT_EQ(footer.listBytes(81), 81 * sizeof(uint32_t) + 4 + 88);
+  EXPECT_EQ(footer.listEnd(8, 81), 8 + 81 * sizeof(uint32_t) + 4 + 88);
   const int64_t* sizes = (const int64_t*)(hold.data() + footer.sizesOffset());
   uint64_t end = footer.listsOffset();
-  for (int64_t l = 0; l < footer.nlist; l++) end += footer.listBytes((uint64_t)sizes[l]);
+  for (int64_t l = 0; l < footer.nlist; l++) end = footer.listEnd(end, (uint64_t)sizes[l]);
   EXPECT_EQ(end, hold.size() - sizeof(VectorAuxListsFooter));
 }
 

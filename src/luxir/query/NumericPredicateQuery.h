@@ -1672,9 +1672,19 @@ public:
       });
     }
 
+    // A single-valued column-only count may decode this many crossing values
+    // at supplier level: points decode up to two 512-value boundary leaves per
+    // interval there, and two blocks leave room for a few jittered leaves
+    // around each bound.
+    static constexpr int64_t SUPPLIER_CROSSING_VALUES =
+        2 * (int64_t)IntColReader::BLOCK_SIZE;
+
     // Bounds answer covering and disjoint ranges without opening points.
-    // Partial single-valued indexed counts resolve at supplier construction;
-    // other counts walk the column only at execution.
+    // Partial single-valued indexed counts resolve at supplier construction.
+    // A single-valued column without points or postings bounds its crossing
+    // values from the leaf zones: with none the count is exact, else the
+    // supplier decodes the crossing leaves, at supplier level while they are
+    // few. Other counts walk the column only at execution.
     CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
       if (query.forcedArm) return countBound(segment, domain, segment.maxDoc());
       if (query.getHi() < query.getLo()) return {0, CountHow::METADATA};
@@ -1693,8 +1703,20 @@ public:
           ? CountHow::METADATA
           : (info->points() || (info->flags & FieldType::INDEX_DOCS)) && !info->endValueRanks()
               ? CountHow::SUPPLIER : CountHow::ITERATE;
-      auto shortcut = countBound(segment, domain, info->docsWithField, how);
-      if (shortcut.how == CountHow::SUPPLIER) shortcut.resolver = this;
+      int64_t docs = info->docsWithField;
+      if (how == CountHow::ITERATE && !info->endValueRanks() && !query.isExactSet()) {
+        // Single-valued, so a value is a document.
+        IntColReader reader(segment.postingsReader(), *info);
+        auto summary = reader.leafMeta().summarizeRange(query.getLo(), query.getHi());
+        docs = reader.numValues() - summary.outside;
+        int64_t crossing = docs - summary.insideLower;
+        how = crossing == 0 ? CountHow::METADATA
+            : crossing <= SUPPLIER_CROSSING_VALUES ? CountHow::SUPPLIER : CountHow::INDEX_WALK;
+      }
+      auto shortcut = countBound(segment, domain, docs, how);
+      if (shortcut.how == CountHow::SUPPLIER || shortcut.how == CountHow::INDEX_WALK) {
+        shortcut.resolver = this;
+      }
       return shortcut;
     }
 

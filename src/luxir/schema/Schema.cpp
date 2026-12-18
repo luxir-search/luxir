@@ -713,7 +713,8 @@ struct FieldCompiler {
     // ranges and 2-D GEO_POINT boxes; both require a column in this phase.
     bool numericClass = r.type == FieldClass::INT || r.type == FieldClass::FLOAT ||
                         r.type == FieldClass::DOUBLE || r.type == FieldClass::DATE ||
-                        r.type == FieldClass::BOOLEAN || r.type == FieldClass::DECIMAL;
+                        r.type == FieldClass::BOOLEAN || r.type == FieldClass::DECIMAL ||
+                        r.type == FieldClass::LOCAL_DATE;
     bool geoClass = r.type == FieldClass::GEO_POINT;
     bool rangeClass = r.type == FieldClass::LONG_RANGE || r.type == FieldClass::DOUBLE_RANGE ||
                       r.type == FieldClass::DATE_RANGE;
@@ -851,6 +852,9 @@ struct FieldCompiler {
       case FieldClass::DATE:
         ft = std::make_shared<DateFieldType>(name, flags,
             r.dateUnit.value_or(ApiDateUnit::MS) == ApiDateUnit::NS ? DateUnit::NANOS : DateUnit::MILLIS);
+        break;
+      case FieldClass::LOCAL_DATE:
+        ft = std::make_shared<DateFieldType>(name, flags, DateUnit::MILLIS, true);
         break;
       case FieldClass::GEO_POINT:
         ft = std::make_shared<GeoPointFieldType>(name, flags, r.geoIgnoreMalformed.value_or(false),
@@ -1193,6 +1197,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   if (def.merge_policy) {
     const auto& mergePolicy = *def.merge_policy;
     try {
+      validateMergeLimits(mergePolicy);
       MergePolicyRegistry::global().validate(mergePolicy.name, mergePolicy.params);
     } catch (const std::invalid_argument& e) {
       if (invalidStopWords == InvalidStopWords::REJECT) throw SchemaError(std::string("merge_policy: ") + e.what());
@@ -1270,6 +1275,16 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     }
     schema->idMode = src.id_mode.value_or(api::SchemaDef::IdMode::ALLOW_MISSING);
     src.merge_policy = def.merge_policy ? def.merge_policy : baseSrc.merge_policy;
+    // A SET without append_only keeps the base setting; enabled=false clears it.
+    auto appendOnly = def.append_only ? def.append_only : baseSrc.append_only;
+    if (appendOnly && appendOnly->enabled) {
+      src.append_only = appendOnly;
+      schema->appendOnly = true;
+      schema->appendOnlyDropIds = appendOnly->ids == api::SchemaDef::AppendOnly::IdPolicy::DROP_IDS;
+      if (schema->idMode == api::SchemaDef::IdMode::REQUIRE) {
+        throw SchemaError("append_only takes no ids, so it cannot be combined with id_mode REQUIRE");
+      }
+    }
     schema->sourceDef_ = serializeSchemaDef(src);
   }
 
@@ -1734,6 +1749,13 @@ std::shared_ptr<Schema> Schema::createDefaultSchema() {
   add(templates, "_dt", FieldClass::DATE).index = IndexMode::RANGE;
   {
     auto& f = add(templates, "_dts", FieldClass::DATE);
+    f.index = IndexMode::RANGE;
+    f.multi = api::FieldDef::MultiMode::DEFAULT;
+  }
+  // Local dates build it for the same reason as dates.
+  add(templates, "_ld", FieldClass::LOCAL_DATE).index = IndexMode::RANGE;
+  {
+    auto& f = add(templates, "_lds", FieldClass::LOCAL_DATE);
     f.index = IndexMode::RANGE;
     f.multi = api::FieldDef::MultiMode::DEFAULT;
   }

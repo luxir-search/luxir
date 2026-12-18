@@ -21,6 +21,7 @@ Choose a type based on how you want to search and use the values:
 | `ip` | IPv4 or IPv6 address, stored as a 16-byte term. See [IP addresses](#ip-addresses). |
 | `boolean` | `true` or `false`: flags and on/off attributes. |
 | `date` | Timestamp with `ms` (default) or `ns` storage precision. Ingest accepts ISO-8601 text or numeric epoch values in the field's unit. See [Dates](dates.md). |
+| `local_date` | Calendar date with no time of day (birthday, invoice date), supplied as `2024-06-25` or epoch milliseconds at UTC midnight. Queries and calendar facets ignore `time_zone`. See [Calendar dates](dates.md#calendar-dates-local_date). |
 | `vector` | Dense vector of floating-point values, such as an embedding. Set a similarity metric to enable nearest-neighbor search. See [Vector search](vector-search.md). |
 | `sparse_vector` | Learned sparse weights with binary16 precision for dot-product `sparse` queries. String keys and uint32 ids share one vocabulary. See [Sparse vector](query-reference.md#sparse-vector). |
 | `geo_point` | Geographic location supplied as `[longitude, latitude]`, an object, a string, or a geohash, for distance and bounding-box queries. See [Geo search](geo-search.md). |
@@ -270,6 +271,7 @@ The built-in templates are:
 | `_f`, `_fs` | Float column, single- or multi-valued. |
 | `_d`, `_ds` | Double column, single- or multi-valued. |
 | `_dt`, `_dts` | Date column with a points index (`index: "range"`), single- or multi-valued. |
+| `_ld`, `_lds` | Calendar-date (`local_date`) column with a points index (`index: "range"`), single- or multi-valued. |
 | `_p`, `_ps` | Geo point column with a points index (`index: "range"`), single- or multi-valued. |
 | `_t` | Unicode-word text with NFKC case folding, accent folding, English possessive removal, and KStem English stemming. The general-purpose text field. |
 | `_u` | Unicode-word text, case- and accent-sensitive. |
@@ -286,7 +288,8 @@ range and exact-match queries still work by quickly scanning the column. Define 
 concrete field with `index: "range"` when those operations need a points index,
 or `index: "match"` for a term dictionary that serves exact matches and lets
 field facets on low- and medium-cardinality values count without scanning the
-column (see [Faceting](faceting.md)).
+column (see [Faceting](faceting.md)). For timestamps, see
+[Range index for timestamps](dates.md#range-index-for-timestamps).
 The geo suffixes `_p` and `_ps` build one by default, because geo queries are
 their only use.
 
@@ -418,7 +421,7 @@ publication advances the schema generation.
 
 | Key | Meaning |
 |---|---|
-| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `vector`, `sparse_vector`, `geo_point`, `long_range`, `double_range`, `date_range`, `id` |
+| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`, `vector`, `sparse_vector`, `geo_point`, `long_range`, `double_range`, `date_range`, `id` |
 | `scale` | `decimal` only, required from 0 to 18; inherited from `parent`. |
 | `index` | `match`, `range`, or `none`; absent = the type's default (`text`/`string`/`sparse_vector` index for match, numerics don't) |
 | `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for types other than `text` and `sparse_vector` |
@@ -620,30 +623,93 @@ meant to freeze, but carries no compatibility promise yet.
 ### Merge policy
 
 Segments written by flushes are merged in the background. The top-level
-`merge_policy` chooses how: `name` selects a registered policy and `params`
-configures it. Without one, the collection uses `log` with the node's
-`--indexing.merge-factor` (default 10).
+`merge_policy` chooses how: `name` selects a registered policy (empty or
+absent selects `log`) and `params` configures it. Without one, the
+collection uses `log` with the node's `--indexing.merge-factor`
+(default 10). Three more fields bound the segments any policy's background
+merges build:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_merged_segment_bytes` | 5 GiB; 32 GiB with a vector field; 1 GiB on remote storage | Live bytes a merge may produce. `0` is unlimited |
+| `max_merged_segment_docs` | 50,000,000; 8,000,000 with a vector field; 10,000,000 on remote storage | Live docs a merge may produce, at most 2147483647. `0` is unlimited |
+| `deletes_pct_allowed` | 20 | Deleted share (percent, 1 to 100) past which a segment that no longer merges is rewritten; `100` never rewrites |
+
+The two size defaults can be changed per node with the
+[`--indexing.merge-max-*` flags](operations.md).
+
+A segment's bytes are its data files without its live docs file, prorated by
+its live docs. A merge takes its sources in segment order and stops before the
+first that would carry it past a cap. A segment over half of either cap is
+terminal: `log` no longer selects it, and stats report it as `terminal`.
+Once more than `deletes_pct_allowed` of a terminal segment is deleted, the
+writer rewrites it, joined by adjacent such segments while the result fits,
+when no other merge can run. Other segments drop their deletes as they merge. These
+rewrites are not done on remote storage yet. A force merge (`max_segments`)
+ignores the caps and logs a warning when it passes one.
+
+The defaults suit collections up to a few hundred GB. A multi-TB collection
+would otherwise hold thousands of 5 GiB segments, and every segment adds
+per-query cost: raise `max_merged_segment_bytes` to about the collection's
+live bytes / 128, rounded to a power of two, between 5 and 64 GiB (16 GiB at
+2 TB, 64 GiB at 10 TB). Larger segments make each terminal merge longer, and
+a collection runs one merge at a time.
 
 ```http
 POST /collections/logs/_schema
 
 {
-  "merge_policy": {"name": "log", "params": {"merge_factor": 4}}
+  "merge_policy": {"name": "log", "params": {"merge_factor": 4},
+                   "max_merged_segment_bytes": 17179869184}
 }
 ```
 
 | Policy | Params | Behavior |
 |---|---|---|
-| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its row count (its documents, or a nested field's child rows when there are more). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first |
+| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its live row count (its documents, or a nested field's child rows when there are more, prorated by its live documents). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first. A level also merges with fewer segments once their live size reaches a cap, building a terminal segment. Terminal segments take no part |
 
 Plugins can register other policies, for example one that merges only
 segments with overlapping ranges on a timestamp or tenant field, so each
 segment covers a narrow range. A request that supplies an unknown name or an
-invalid param fails and lists what is valid. A `mode=set` update that omits
-`merge_policy` keeps the collection's policy without re-checking it. Changes
-apply to subsequent merge decisions. If the binary no longer has a policy
-named in the stored schema, the collection loads with a warning and merges
-with the default policy.
+invalid param fails and lists what is valid, as does a limit out of range. A
+`mode=set` update that omits `merge_policy` keeps the collection's policy
+without re-checking it. Changes apply to subsequent merge decisions. If the
+binary no longer has a policy named in the stored schema, the collection loads
+with a warning and merges with the default policy.
+
+### Append-only collections
+
+The top-level `append_only` makes a collection take only new documents:
+documents bring no `id`, and update requests carry no `delete_ids` (the
+request fails). Nothing is ever overwritten, so a write never looks up older
+documents. A document that has an `id` is rejected with a document error,
+or, with `"ids": "drop_ids"`, indexed without it. With `"id_mode": "generate"`
+the engine still assigns ids; `"id_mode": "require"` cannot be combined with
+`append_only`.
+
+```http
+POST /collections/logs/_schema
+
+{
+  "append_only": {"enabled": true, "ids": "drop_ids"}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `true` makes the collection append-only; `false` clears the setting |
+| `ids` | `reject_ids` (default): a document with an id is rejected. `drop_ids`: its id is dropped |
+
+`mode=set` replaces `append_only` only when the request names it. Documents
+indexed before it was enabled keep their ids. Documents indexed without an
+id cannot be fetched, overwritten or deleted by id later, also after the
+setting is cleared.
+
+Without the setting, a request whose documents all lack an id and that has
+no `delete_ids` looks nothing up either; the option enforces that shape.
+A source stored with `_source_` keeps the document as sent, including a
+dropped `id`.
+
 
 ## Text analysis
 
@@ -964,7 +1030,7 @@ The primary and every variant must use types from the same group:
 
 | Group | Allowed types |
 |---|---|
-| Scalar | `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`. |
+| Scalar | `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`. |
 | Vector | `vector`; every branch must resolve to the same positive `dims`. |
 | Geo | `geo_point`. |
 | Range | `long_range`, `double_range`, `date_range`. |

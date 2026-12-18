@@ -3,11 +3,16 @@
 
 #include "luxir/server/ReplicationSource.h"
 #include "CommitWaits.h"
+#include "luxir/util/BackgroundGate.h"
 #include "LuxirNode.h"
 #include "BucketSyncer.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
 #include "Stats.h"
+#include "UpdateSubmission.h"
+#include "luxir/api/build.h"
+#include "luxir/api/luxir_types.hpp"
+#include <format>
 #include "luxir/plugin/Plugin.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/Uuid.h"
@@ -152,15 +157,20 @@ public:
 LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<ObjectStore> bucketTransport)
   : config(std::move(config)), mode(mode), clock(std::move(clock)), workers(std::max(1, this->config.server.resolveWorkers())),
     controlThreads(std::max(1, this->config.server.control_threads)),
+    pluginControlThreads(std::max(1, this->config.server.plugin_control_threads)),
     reservedSlots(reservedArenaSlots(this->config)),
     taskArena(workers + reservedSlots, reservedSlots,
               oneapi::tbb::task_arena::priority::normal, oneapi::tbb::task_arena::leave_policy::fast),
-    indexArena(workers + 1 + controlThreads, 1 + controlThreads, oneapi::tbb::task_arena::priority::low) {
+    indexArena(workers + 1 + controlThreads + pluginControlThreads, 1 + controlThreads + pluginControlThreads,
+               oneapi::tbb::task_arena::priority::low) {
   if (this->config.node.id.empty()) this->config.node.id = defaultNodeId(this->config.server, this->config.node.random);
   this->config.node.validate();
   if (!this->config.read_only) lifetime = newUuid();
   ensureWorkerPool(workers + 1);
+  // Process-wide, like the worker pool: the last node constructed sets it.
+  BackgroundGate::configure(this->config.index.resolveBackgroundThreads(workers));
   control = std::make_unique<ControlExecutor>(controlThreads);
+  pluginControl = std::make_unique<ControlExecutor>(pluginControlThreads, 0, "luxir_pctl_");
   if (following() && this->config.read_only) throw std::invalid_argument("replication.source cannot be combined with read-only");
   // A config assembled in code (tests, embedding) has not been through
   // normalize(), so resolve the RAM sentinels here too - before the writers
@@ -181,6 +191,8 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   auto nodeEvents = std::make_shared<NodeCollectionEvents>(replication, commitWaits);
   events = nodeEvents;
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
+  updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
+  submissionGate = std::make_shared<UpdateSubmissionGate>(this);
   preWarmTimeZoneDatabase();
   collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
   {
@@ -245,9 +257,15 @@ LuxirNode::~LuxirNode() {
   // task registering a wait during the drain gets an immediate cancellation.
   commitWaits->close();
   // Drain before tearing down the node state used by queued control work.
+  // Plugin routes first: one may still queue engine control work.
+  pluginControl->stop();
   collections_->stopRefresh();
   control->stop();
   pluginStates.clear();
+  {
+    const std::unique_lock lock(submissionGate->mutex);
+    submissionGate->node = nullptr;
+  }
   scrubber->stop();
   if (follower) follower->stop();
   // The data directory lock goes with the members below.
@@ -306,6 +324,28 @@ void LuxirNode::renameCollection(const CollectionId& from, const CollectionId& t
 void LuxirNode::swapCollections(const CollectionId& a, const CollectionId& b) {
   if (following() || config.read_only) throw ReadOnlyError("cannot swap collections on a read-only node or follower");
   collections_->swap(a, b);
+}
+std::vector<Collections::SplitPart> LuxirNode::splitCollection(const CollectionId& from, std::span<const CollectionId> to) {
+  if (following() || config.read_only) throw ReadOnlyError("cannot split collections on a read-only node or follower");
+  return collections_->split(from, to);
+}
+
+api::SplitCollectionResponse LuxirNode::splitCollection(const api::SplitCollectionRequest& request, std::pmr::memory_resource& mr) {
+  auto from = adminTarget(request.tenant, request.from);
+  if (!request.to.empty() && request.parts != 0) throw RequestError("split takes either `to` or `parts`, not both");
+  std::vector<CollectionId> to;
+  for (auto name : request.to) to.push_back(adminTarget(request.tenant, name));
+  if (request.to.empty()) {
+    if (request.parts > Collections::kMaxSplitParts) throw RequestError(std::format("a split needs 2 to {} parts", Collections::kMaxSplitParts));
+    for (uint32_t i = 0; i < request.parts; i++) to.push_back(adminTarget(request.tenant, std::format("{}_{}", request.from, i)));
+  }
+  auto parts = splitCollection(from, to);
+  api::SplitCollectionResponse response{request.from, {}};
+  auto* out = api::build::allocArray(response.parts, parts.size(), mr);
+  for (size_t i = 0; i < parts.size(); i++) {
+    out[i] = {parts[i].docs, api::build::arenaStr(mr, parts[i].id.name), parts[i].segments};
+  }
+  return response;
 }
 
 void LuxirNode::deleteCollection(const CollectionId& id) {

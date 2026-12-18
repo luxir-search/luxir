@@ -591,6 +591,8 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   if (shape.preferredBytes && shape.preferredBytes < readBytes) readBytes = shape.preferredBytes;
   if (shape.maxBytes && shape.maxBytes < readBytes) readBytes = shape.maxBytes;
   file->readChunks = (uint32_t)std::max<uint64_t>(1, readBytes >> shift);
+  uint64_t gapBytes = opts.mergeGapBytes ? opts.mergeGapBytes : shape.gapBytes;
+  file->gapChunks = (uint32_t)std::min<uint64_t>(file->readChunks, gapBytes >> shift);
   // A preference may be rounded up to a chunk. The source's maximum may not: a chunk is then read
   // with several ops and published when the last has completed.
   if (shape.maxBytes && shape.maxBytes < opts.chunkBytes) file->maxOpBytes = shape.maxBytes;
@@ -1579,8 +1581,9 @@ public:
     if (extent.fileSize() != file.pin.size) Engine::throwSizeMismatch();
     return tryPinHeadroom(engine->pinNodes(), file.pin, extent);
   }
-  void advise(std::span<const CacheRead> reads, RequestControl* caller) noexcept override {
-    engine->submit(nullptr, {}, reads, {}, caller);
+  void advise(std::span<const CacheRead> reads, RequestControl* caller,
+              const ReadContextPtr& context) noexcept override {
+    engine->submit(nullptr, {}, reads, {}, caller, context);
   }
 };
 // Enrollment, ticket construction and its unwind state are absent from the closed-gate path.
@@ -1627,8 +1630,9 @@ std::optional<ReadView> RangeCache::tryPin(Ledger& ledger, FileState& file, Read
 }
 
 SubmitResult RangeCache::submit(Ledger& round, std::span<const CacheRead> required,
-    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller) noexcept {
-  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results, caller);
+    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller,
+    const ReadContextPtr& context) noexcept {
+  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results, caller, context);
 }
 
 void RangeCache::adopt(Ledger& parent, Ledger& round) noexcept {

@@ -198,7 +198,7 @@ public:
 
   void build(MemPool& pool_, DocsEnumMeta& docsEnum_, const Similarity::TermScorer& simScorer_,
              float boost_, bool useFrontierBound_ = true) {
-    assert(!simScorer_.isLinear() || boost_ >= 0.0f);
+    assert(!simScorer_.isFeature() || boost_ >= 0.0f);
     pool = &pool_;
     docsEnum = &docsEnum_;
     simScorer = &simScorer_;

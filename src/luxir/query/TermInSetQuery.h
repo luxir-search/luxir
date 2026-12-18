@@ -50,6 +50,16 @@ public:
 
   bool capsExpansions() const override { return false; }
 
+  // Past this many terms a set reads its dictionary on demand: binding each
+  // term keeps per-segment facts, which a large set would not repay.
+  static constexpr size_t MAX_DECLARED_TERMS = 1024;
+
+  std::span<const std::string_view> declaredTerms() const override {
+    return terms.size() <= MAX_DECLARED_TERMS ? terms : std::span<const std::string_view>();
+  }
+
+  void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
+
   std::string describe() const override {
     return std::format("terms query of {} terms on field '{}'",
                        terms.size(), field);

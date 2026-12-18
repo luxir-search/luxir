@@ -806,7 +806,7 @@ TEST(KnnScanWindowTest, ivfOverlayReadsProbedListsInSharedRounds) {
         auto bytes = readFile(findFile(path, file.name));
         auto footer = VectorAuxListsFooter::fromFileTail(bytes.data(), bytes.size(), file.name);
         bound += (footer.listsOffset() / kChunkBytes + 2) * kChunkBytes;
-        entryBytes = footer.listBytes(1);
+        entryBytes = footer.listEnd(0, 1);
       }
       bound += (uint64_t)stats.codesVisited.load() * entryBytes + (uint64_t)stats.lists.load() * 2 * kChunkBytes;
       EXPECT_LE(read, bound);
@@ -919,7 +919,7 @@ TEST(KnnScanWindowTest, corruptAmplitudeFailsOnlySearchesReachingItsList) {
     const uint32_t* ids = (const uint32_t*)(bytes.data() + offset);
     if (std::find(ids, ids + n, 123u) != ids + n) corrupt = offset + footer.amplitudesOffsetIn(n);
     else if (n > 0 && other < 0) other = (int)ids[0];
-    offset += footer.listBytes(n);
+    offset = footer.listEnd(offset, n);
   }
   ASSERT_NE(0u, corrupt);
   ASSERT_GE(other, 0);

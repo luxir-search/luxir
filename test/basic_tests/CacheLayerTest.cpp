@@ -179,6 +179,25 @@ TEST(CacheLayerConfigurationTest, HeadroomOptionsExposeTheEffectiveGapAndForcedR
   }
 }
 
+TEST(CacheLayerConfigurationTest, MergeGapOptionReachesTheCacheAndLocalSourcesDeclareNoGap) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-gap-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  {
+    auto config = cachedConfig("fs", path.string());
+    CLI::App app; config.addOptions(app);
+    app.parse("--store.option cache.merge-gap-bytes=1MiB");
+    LuxirNode node(config, LuxirNode::Mode::PULL);
+    populate(node);
+    query(node, CollectionId::of("main"));
+    EXPECT_NE(std::string::npos, node.collections().storage().describe().find("merge-gap-bytes=1048576]"));
+    auto dir = node.getCollection("main")->getShard()->getDirectory();
+    EXPECT_EQ(0u, dir->openSource("STATE")->shape().gapBytes);  // Local reads keep the ratio alone.
+  }
+  auto config = cachedConfig();
+  config.store.options["cache"]["merge-gap-bytes"] = "2GiB";
+  EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+}
+
 TEST(CacheLayerConfigurationTest, PinLimitIsConfiguredSeparatelyFromHeapAndStorageLimits) {
   auto config = cachedConfig();
   CLI::App app; config.addOptions(app);

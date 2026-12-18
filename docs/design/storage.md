@@ -137,7 +137,16 @@ mapping, or an image backed by a cache and a positional `ReadSource`.
 `Directory::openSource` opens the immutable source, with its size and identity;
 RAM sources retain the allocation and pread sources retain the opened file.
 Source operations fill caller-owned destinations and complete independently.
-The cache handles residency, concurrent fill sharing and eviction.
+The cache handles residency, concurrent fill sharing and eviction. Each
+operation tells its source whether it is advisory and whether it includes
+metadata, so a remote source can schedule demand and metadata first. A fill
+becomes required when a required read joins it before the cache issues the
+next operation. A scope can carry a `ReadContext`: a deadline, a stop token and
+counters for the requests and bytes sources spend. A fill passes the context of
+the read that started it (or of the first demand to join it as unissued advice)
+to its operations and keeps it alive until they complete. The cache enforces
+neither the deadline nor the stop token; they tell a remote source when to stop
+waiting for connections, admission or retries on a reader's behalf.
 
 The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
 `--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range
@@ -160,6 +169,17 @@ The cache issues up to the advertised concurrency per file, with at most one
 operation outstanding per fetch. The shared FS pread pool uses four workers
 and queues ordinary bursts without waiting for a worker slot. It drains
 accepted reads and reports stopping as ECANCELED.
+
+Within a round, the cache merges each file's missing runs into one fetch, up
+to 4 MiB or the source's smaller preference, across gaps of missing chunks. A
+gap is read through when the merged fetch stays within 1.25 times the bytes it
+was asked for, or when the gap is no wider than the source's declared
+`ReadSource::Shape::gapBytes` (overridden by `cache.merge-gap-bytes`). A ratio
+fits a local disk, whose cost is per byte; a remote source pays per request,
+so a scattered ask set (every other chunk, say) should be one request rather
+than one per run. Gap chunks become resident but unpinned, a gap through a
+resident or loading chunk is never read through, and the bytes read through
+count in the `gapBytes` stat. The built-in sources declare no gap.
 
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
@@ -379,7 +399,10 @@ That is needed only for one very large collection that keeps taking writes
 needs:
 
 - a merge policy that leaves old, large segments alone, or merges that fetch
-  their inputs through the cache;
+  their inputs through the cache. A collection on remote storage defaults to
+  1 GiB / 10M-doc merge caps (`merge_policy.max_merged_segment_bytes` and
+  `max_merged_segment_docs`, set per collection), and its delete-reclaim
+  rewrites are off until the writer can tell which segments are local;
 - id lookups for updates and deletes that skip cold segments without
   fetching them. Append-only collections need no lookups. Otherwise the
   exact id bounds in each segment's catalog do the skipping, and the id
@@ -428,9 +451,12 @@ rank in 4096-value predicted blocks (the ordinal column's layout), followed by
 one 32-byte block descriptor each. A single entry stores no ordinals. The record
 keeps the entry count and the values' plain size. Flush and merge write a
 dictionary when its entries and ordinals take at most half the plain bytes, and
-stop building one past that budget, 2^20 entries or 16 MiB of entry bytes. Both
-also stop when nearly all (more than 63/64) of the first max(4096, n/16) values
-are distinct, the shape of ids and UUIDs. A merge tries plain inputs as well,
+stop building one past that budget, 2^20 entries or 16 MiB of entry bytes. Before
+building, both sample 1/16 of the values as 16-value tiles spread over the whole
+column (merges sample their inputs, deleted values included) and keep the column
+plain when at most 1/64 of the sampled values, by count and by bytes, repeat one
+sampled before: the shape of ids and UUIDs. Columns under 8192 values are not
+sampled. A merge tries plain inputs as well,
 so values that repeat only across small flushes still become a dictionary.
 Vector columns are always plain. A merge input holds the dictionary entries
 whole and a 64 KiB window of the ordinals, or of the values of a plain column.

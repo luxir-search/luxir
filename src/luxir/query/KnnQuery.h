@@ -246,6 +246,16 @@ public:
     // much, each released before the next, which bounds what it pins.
     // Set from knn.rescore-round-bytes; it does not change results.
     int64_t rescoreRoundBytes = 64 << 20;
+    // Default effort only: an IVF segment with fewer than
+    // segmentMinListMaxVectors live vectors probes at least
+    // ceil(segmentMinListScale * dimFactor * sqrt(nlist)) of its best lists,
+    // outside the shared budget. A small segment has few, coarse lists, so
+    // the shared fraction alone loses recall on it. 0 is off.
+    double segmentMinListScale = 0.5;
+    int64_t segmentMinListMaxVectors = 8192;
+    // Under AUTO routing a field with fewer live vectors than this is scanned
+    // exactly: the whole scan is cheap and exact recall is kept.
+    int64_t exactBelowVectors = 8192;
     // An IVF round on cached overlays reads the lists it scans, of every
     // segment, in one round. A round whose lists cover more than
     // listRoundBytes (counted in LIST_ROUND_CHUNK chunks, at least one scan
@@ -336,6 +346,9 @@ public:
   // Scores 1-bit RaBitQ through FAISS's distance computer instead of
   // RaBitQScorer; tests compare the two.
   static inline bool forceFaissRaBitQ = false;
+  // Scores 1-bit RaBitQ lists with the row kernel only, ignoring the block
+  // layout; tests and benchmarks compare the two.
+  static inline bool rowRaBitQKernel = false;
 
   static constexpr float RABITQ_GATE_EPSILON = 1.9f;
   static constexpr float RABITQ_SELECTION_EPSILON = 1.9f;
@@ -1237,6 +1250,7 @@ public:
               input.rabitqBits = vaux->getRaBitQBits();
               input.rabitqQueryBits = query.getFieldType().ann().rabitqQueryBits;
               input.forceFaissRaBitQ = forceFaissRaBitQ;
+              input.rabitqBlocks = !rowRaBitQKernel && vaux->hasBlockLists();
               input.pqPerListTable = input.codec == KnnPlanner::Codec::PQ && input.l2
                   && !VectorAuxReader::usePrecomputedTable(faiss::METRIC_L2, true,
                       input.nlist, input.pqM, 1 << input.pqBits, segCount, dims);
@@ -1285,8 +1299,9 @@ public:
         .nprobe = query.getNProbe(), .referenceBreadth = defaultIvfNList(liveNTotal),
         .minScanFraction = query.getMinScanFraction(), .dimFactor = defaultAnnBreadthDimFactor(dims),
         .alpha = tuning.filteredCoverageAlpha, .flatDensity = tuning.flatDomainDensityThreshold, .selector = tuning.selector};
+      bool smallField = tuning.routing == Routing::AUTO && liveNTotal < tuning.exactBelowVectors;
       auto plan = KnnPlanner::choose(planSegments, planRequest, tuning.plannerCosts,
-                                    query.getExact() ? Routing::FORCE_EXACT : tuning.routing);
+                                    query.getExact() || smallField ? Routing::FORCE_EXACT : tuning.routing);
       ExecutionProfileRun* profile = context.planningContext().profiles
           ? context.planningContext().profiles->addQueryProfile(std::format("knn({})", query.getField())) : nullptr;
 
@@ -1413,7 +1428,7 @@ public:
             .ivfEngine = std::make_unique<SegmentIvfScanner<Groups, Owned>>(
                 *ivf, (int32_t)i, v2dPerSeg[i], input.unfiltered ? nullptr : domain, rankLivePerSeg[i],
                 metric, query.groups, PreparedQuery{indexQuery, (uint8_t)rabitqQueryBits},
-                *vaux, interval ? &intervals : nullptr),
+                *vaux, rowRaBitQKernel ? 0 : vaux->getLists().blockBytes(), interval ? &intervals : nullptr),
           });
         } else {
           slots.push_back({
@@ -1431,6 +1446,7 @@ public:
         if (ivf != nullptr && input.bounded) boundedEligibleDocs += docs;
         if (reasons[i] == nullptr) {
           reasons[i] = query.getExact() ? "exact request" : vaux == nullptr ? "no overlay"
+              : smallField ? "small field"
               : tuning.routing == Routing::FORCE_EXACT ? "forced exact" : tuning.routing == Routing::FORCE_IVF ? "forced IVF"
               : plan.ivf[i] ? "lowest modeled configuration" : "cheaper exact configuration";
         }
@@ -1566,7 +1582,8 @@ public:
       int64_t eligibleExamined = 0;
       VectorSearchRound round = VectorSearchRound::BREADTH;
       auto baseEngine = std::make_unique<CompositeVectorEngine<Groups, Owned>>(std::move(slots), ivfLiveTotal, kDocs,
-            metric, ctx.fanout, query.groups, v2dSpan, intervals, workBySeg);
+            metric, ctx.fanout, query.groups, v2dSpan, intervals, workBySeg,
+            query.getNProbe() > 0 ? 0 : tuning.segmentMinListScale * executionEffort.dimFactor);
       VectorEngine* engine = baseEngine.get();
       std::unique_ptr<VectorEngine> wrapperEngine;
       if (engineWrapperForTests) {
@@ -1650,6 +1667,11 @@ public:
           if (input.codec == KnnPlanner::Codec::PQ) w.pqScores = w.selectorPasses;
           else {
             w.oneBitScores = w.selectorPasses;
+            if (KnnPlanner::usesBlocks(input)) {
+              auto share = KnnPlanner::blockShare(input.dims, rate);
+              w.blockRows = (int64_t)std::ceil(w.physicalEntries * share.rows);
+              w.blockScores = std::min(w.oneBitScores, (int64_t)std::ceil(w.physicalEntries * share.scores));
+            }
             double survival = spent.oneBitScores ? (double)spent.extraBitScores / spent.oneBitScores : tuning.plannerCosts.extraBitSurvival(input.dims);
             if (input.rabitqBits > 1) w.extraBitScores = (int64_t)std::ceil(w.oneBitScores * survival);
           }
@@ -2061,6 +2083,7 @@ public:
       const CollapsePlan* groupPlan;
       // The overlay, which validates a list's amplitudes on its first scan.
       const VectorAuxReader& overlay;
+      size_t blockBytes;  // 0: score rows only
       KnnIntervalCollector<Groups>* intervals;
 
       // Before folding a filtered domain, resolve each list rank to its doc.
@@ -2255,8 +2278,9 @@ public:
                         const Binding<Owned>& v2d, DocSet* restrictedDomain,
                         std::shared_ptr<const RankLiveBitmap> rankLive, int32_t metric,
                         const CollapsePlan* groupPlan, PreparedQuery preparedQuery,
-                        const VectorAuxReader& overlay, KnnIntervalCollector<Groups>* intervals)
-          : groupPlan(groupPlan), overlay(overlay), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
+                        const VectorAuxReader& overlay, size_t blockBytes, KnnIntervalCollector<Groups>* intervals)
+          : groupPlan(groupPlan), overlay(overlay), blockBytes(blockBytes), intervals(intervals), ivf(ivf),
+            rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
             lists(overlay.getLists()), segOrd(segOrd), v2d(v2d), rankLive(std::move(rankLive)), restrictedDomain(restrictedDomain),
             metric(metric), preparedQuery(preparedQuery) {
         assert(preparedQuery.query != nullptr);
@@ -2354,14 +2378,24 @@ public:
         std::unique_ptr<faiss::InvertedListScanner> pqScanner;
         std::vector<float> centroid;
         std::optional<RaBitQScorer> oneBitScorer;
+        bool blocked = false;
+        constexpr bool unfiltered = std::is_same_v<Probe, std::nullptr_t>;
+        int kernels = RaBitQScorer::ROW_KERNEL;
+        int64_t blockRows = 0, blockScores = 0;
         bool multiBit = rabitq != nullptr && rabitq->rabitq.nb_bits > 1;
         if (rabitq != nullptr) {
           centroid.resize((size_t)ivf.d);
           // FAISS's distance computer remains for extended codes and for the
           // unquantized query (query bits 0).
-          if (KnnPlanner::usesScorer((int32_t)rabitq->rabitq.nb_bits, preparedQuery.queryBits, forceFaissRaBitQ))
+          if (KnnPlanner::usesScorer((int32_t)rabitq->rabitq.nb_bits, preparedQuery.queryBits, forceFaissRaBitQ)) {
+            blocked = blockBytes != 0 && RaBitQScorer::blockKernel(preparedQuery.queryBits);
             oneBitScorer.emplace(ivf.d, preparedQuery.queryBits,
-                                 rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query);
+                                 rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query,
+                                 RaBitQScorer::Level::BEST, blocked);
+            // Unfiltered lists need no row kernel tables. A filtered list
+            // builds the tables of the kernels its selected rows reach.
+            if (blocked) kernels = unfiltered ? RaBitQScorer::BLOCK_KERNEL : RaBitQScorer::LAZY;
+          }
         } else {
           // The scan loop selects rows and marks non-members in dense blocks.
           pqScanner.reset(ivf.get_InvertedListScanner(false, nullptr));
@@ -2407,7 +2441,7 @@ public:
           if (rabitq != nullptr) {
             ivf.quantizer->reconstruct(id, centroid.data());
             if (oneBitScorer) {
-              oneBitScorer->setList(centroid.data());
+              oneBitScorer->setList(centroid.data(), kernels);
               gError = oneBitScorer->queryToCentroid();
             } else {
               distanceComputer.reset(rabitq->rabitq.get_distance_computer(
@@ -2419,6 +2453,7 @@ public:
             }
           } else pqScanner->set_list(id, centroidDists[list]);
           if constexpr (Interval) listAmplitudes = overlay.amplitudes((size_t)id, listView);
+          const uint8_t* listBlocks = blocked ? listView.blocks : nullptr;
           double gateScale = (double)gError * (RABITQ_GATE_EPSILON / 1.9f);
           selectionScale = (double)gError * RABITQ_SELECTION_EPSILON;
 
@@ -2431,19 +2466,54 @@ public:
             if (oneBitScorer) {
               alignas(64) float distances[RaBitQScorer::BLOCK_ROWS];
               const uint8_t* block = codes + begin * ivf.code_size;
-              if constexpr (std::is_same_v<Probe, std::nullptr_t>) {
+              // begin is a multiple of the block rows.
+              const uint8_t* blocks = blocked
+                  ? listBlocks + begin / RaBitQBlockLayout::ROWS * blockBytes : nullptr;
+              if constexpr (unfiltered) {
                 size_t rows = end - begin;
-                oneBitScorer->score(block, ivf.code_size, rows, distances);
+                if (blocked) {
+                  oneBitScorer->scoreBlocks(blocks, rows, distances);
+                  blockRows += (int64_t)(RaBitQBlockLayout::blocks(rows) * RaBitQBlockLayout::ROWS);
+                  blockScores += (int64_t)rows;
+                } else oneBitScorer->score(block, ivf.code_size, rows, distances);
                 scanned += (int64_t)rows;
                 for (size_t k = 0; k < rows; k++) admit(distances[k], begin + k);
               } else {
                 uint16_t selected[RaBitQScorer::BLOCK_ROWS];
                 size_t rows = 0;
-                for (size_t k = 0; k < end - begin; k++) {
-                  selected[rows] = (uint16_t)k;
-                  rows += probe(ids[begin + k]) ? 1 : 0;
+                if (blocked) {
+                  // Note where each block's selected rows start, so the scorer
+                  // finds dense blocks without another pass over the rows.
+                  constexpr size_t ROWS = RaBitQBlockLayout::ROWS;
+                  uint16_t starts[RaBitQScorer::BLOCK_ROWS / ROWS + 1];
+                  size_t n = end - begin, blockCount = RaBitQBlockLayout::blocks(n);
+                  for (size_t b = 0; b < blockCount; b++) {
+                    starts[b] = (uint16_t)rows;
+                    size_t first = b * ROWS;
+                    if (first + ROWS <= n) {
+#pragma GCC unroll 32
+                      for (size_t j = 0; j < ROWS; j++) {
+                        selected[rows] = (uint16_t)(first + j);
+                        rows += probe(ids[begin + first + j]) ? 1 : 0;
+                      }
+                    } else {
+                      for (size_t k = first; k < n; k++) {
+                        selected[rows] = (uint16_t)k;
+                        rows += probe(ids[begin + k]) ? 1 : 0;
+                      }
+                    }
+                  }
+                  starts[blockCount] = (uint16_t)rows;
+                  auto blockWork = oneBitScorer->score(block, ivf.code_size, blocks, selected, starts, blockCount, distances);
+                  blockRows += (int64_t)(blockWork.blocks * RaBitQBlockLayout::ROWS);
+                  blockScores += (int64_t)blockWork.rows;
+                } else {
+                  for (size_t k = 0; k < end - begin; k++) {
+                    selected[rows] = (uint16_t)k;
+                    rows += probe(ids[begin + k]) ? 1 : 0;
+                  }
+                  oneBitScorer->score(block, ivf.code_size, selected, rows, distances);
                 }
-                oneBitScorer->score(block, ivf.code_size, selected, rows, distances);
                 scanned += (int64_t)rows;
                 for (size_t k = 0; k < rows; k++) admit(distances[k], begin + selected[k]);
               }
@@ -2527,10 +2597,13 @@ public:
         } else work.depthEntries = visited;
         work.pqScores = pqScores;
         work.oneBitScores = rabitq != nullptr ? scanned : 0;
+        work.blockRows = blockRows;
+        work.blockScores = blockScores;
         work.extraBitScores = extra;
         work.gateRejections = rejected;
         int64_t scoredCodes = work.pqScores + (multiBit ? extra : work.oneBitScores);
-        work.scoreBytes = scoredCodes * (int64_t)ivf.code_size;
+        work.scoreBytes = (scoredCodes - blockScores) * (int64_t)ivf.code_size
+            + (blocked ? blockRows / (int64_t)RaBitQBlockLayout::ROWS * (int64_t)blockBytes : 0);
         return work;
       }
     };
@@ -3003,6 +3076,7 @@ public:
       int64_t kDocs;
       int32_t metric;
       FanoutScope* fanout;
+      double minListScale = 0; // Lists per sqrt(nlist) each slot probes first; 0 is off.
 
       struct CoarseRun {
         std::vector<faiss::idx_t> listIds;
@@ -3099,6 +3173,19 @@ public:
           workBySeg[(size_t)slots[i].segOrd].coarseDims += (int64_t)ivf->getNList() * request.dims;
           while (allocation.cursors[i] < runs[i].listIds.size() && runs[i].listIds[allocation.cursors[i]] < 0)
             allocation.cursors[i]++;
+          if (minListScale > 0 && slots[i].liveVectorCount < tuning.segmentMinListMaxVectors) {
+            auto minLists = (size_t)std::ceil(minListScale * std::sqrt((double)ivf->getNList()));
+            auto& pos = allocation.cursors[i];
+            while (selectedListIds[i].size() < minLists && pos < runs[i].listIds.size()) {
+              int64_t live = liveSize(i, pos);
+              selectedListIds[i].push_back(runs[i].listIds[pos]);
+              selectedCentroidDists[i].push_back(runs[i].centroidDists[pos]);
+              selectedListLiveSizes[i].push_back(live);
+              // Outside the shared budget: charging it would starve the
+              // large slots of the fraction they get today.
+              do { pos++; } while (pos < runs[i].listIds.size() && runs[i].listIds[pos] < 0);
+            }
+          }
           if (allocation.cursors[i] >= runs[i].listIds.size()) continue;
           allocation.heads[i] = makeHead((int32_t)i, allocation);
           allocation.heapIndexes.push_back((int32_t)i);
@@ -3392,9 +3479,10 @@ public:
                             int64_t ivfLiveTotal, int64_t kDocs, int32_t metric,
                             FanoutScope* fanout, const CollapsePlan* groupPlan,
                             std::span<const Binding<Owned>> groupV2d, KnnIntervalCollector<Groups>& intervals,
-                            std::span<VectorSearchWork> workBySeg)
+                            std::span<VectorSearchWork> workBySeg, double minListScale = 0)
         : intervals(intervals), groupPlan(groupPlan), groupV2d(groupV2d), slots(std::move(slots)),
-          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout) {
+          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout),
+          minListScale(minListScale) {
         heldBytes.resize(this->slots.size());
         for (size_t i = 0; i < this->slots.size(); i++) {
           const auto* ivf = this->slots[i].ivfEngine.get();
@@ -4234,6 +4322,7 @@ private:
     return VectorScorer::finiteScore(score);
   }
 
+ private:
   static void sortCandidatesByScore(std::vector<VectorEngineHit>& candidates) {
     std::stable_sort(candidates.begin(), candidates.end(),
         [](const VectorEngineHit& a, const VectorEngineHit& b) {

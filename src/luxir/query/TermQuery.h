@@ -25,6 +25,8 @@ protected:
   std::string_view field;
   std::string_view term;
   Similarity::TermStats injectedTermStats = {};
+  // Scores a sparse_vector dimension; ignored by other fields.
+  Similarity::FeatureFunction feature;
   float boost;
   bool useFrontierBound;
   bool hasInjectedTermStats = false;
@@ -37,8 +39,8 @@ public:
   static inline bool disableCandidateLeapfrogForTests = false;
 
   TermQuery(std::string_view field, std::string_view term, float boost = 1.0f,
-            bool useFrontierBound = true)
-      : Query(QueryKind::TERM), field(field), term(term), boost(boost),
+            bool useFrontierBound = true, const Similarity::FeatureFunction& feature = {})
+      : Query(QueryKind::TERM), field(field), term(term), feature(feature), boost(boost),
         useFrontierBound(useFrontierBound) {}
 
   TermQuery(std::string_view field, std::string_view term,
@@ -52,12 +54,13 @@ public:
     const auto& rhs = static_cast<const TermQuery&>(other);
     return !hasInjectedTermStats && !rhs.hasInjectedTermStats
         && field == rhs.field && term == rhs.term
-        && useFrontierBound == rhs.useFrontierBound;
+        && useFrontierBound == rhs.useFrontierBound && feature == rhs.feature;
   }
 
   uint64_t hashImpl() const override {
     uint64_t value = mixHash(Query::hashImpl(), field);
     value = mixHash(value, term);
+    value = mixHash(value, (uint8_t) feature.kind);
     value = mixHash(value, useFrontierBound);
     return mixHash(value, hasInjectedTermStats);
   }
@@ -76,6 +79,10 @@ public:
 
   bool shouldUseFrontierBound() const {
     return useFrontierBound;
+  }
+
+  const Similarity::FeatureFunction& getFeature() const {
+    return feature;
   }
 
   bool hasInjectedStats() const {
@@ -122,8 +129,9 @@ public:
     luxir::CachedTermInfo* cachedTermInfo = nullptr;
     luxir::Similarity::BM25Scorer* simScorer = nullptr;
     luxir::Similarity::BM25Scorer* normFreeScorer = nullptr;  // segments without norms
+    const luxir::Similarity::FeatureScorer* featureScorer = nullptr; // sparse_vector fields
     float boost;
-    bool linear = false;
+    bool sparse = false;
   public:
     Weight(Context& context, TermQuery& query, int32_t flags, float multiplier)
             : Query::Weight(context, query, flags), query(query),
@@ -135,14 +143,15 @@ public:
       auto type = FieldType::NONE;
       if (cachedFieldInfo != nullptr) {
         type = cachedFieldInfo->segInfos.type();
-        linear = type == FieldType::SPARSE_VECTOR;
+        sparse = type == FieldType::SPARSE_VECTOR;
         cachedTermInfo = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerm(),
-            TERM_STATS | TERM_DOCS | ((needScores && !linear) ? FIELD_NORMS : 0));
+            TERM_STATS | TERM_DOCS | ((needScores && !sparse) ? FIELD_NORMS : 0));
       }
+      if (needScores && sparse && cachedTermInfo != nullptr) featureScorer = makeFeatureScorer(context);
       // Only set up the BM25 sim scorer when this clause's score is actually
       // read. FuzzyQuery injects blended stats per clause, so those scorers are
       // weight-local; normal term queries keep sharing the cached scorer.
-      if (needScores && !linear && cachedTermInfo != nullptr) {
+      if (needScores && !sparse && cachedTermInfo != nullptr) {
         if (!query.hasInjectedStats()) simScorer = cachedTermInfo->simScorer;
         if (simScorer == nullptr) {
           // Segments decide norms, as in the supplier; the schema may no longer
@@ -163,6 +172,22 @@ public:
       }
     }
 
+    // The default saturation pivot is the weight whose code is the term's mean
+    // code over the reader's segments, as Lucene's computePivotFeatureValue.
+    const luxir::Similarity::FeatureScorer* makeFeatureScorer(Context& context) {
+      using Fn = luxir::Similarity::FeatureFunction::Kind;
+      auto fn = query.getFeature();
+      if (fn.kind == Fn::LINEAR) {
+        static const luxir::Similarity::FeatureScorer linear;
+        return &linear;
+      }
+      if (fn.kind == Fn::SATURATION && fn.pivot == 0.0f) {
+        const auto& stats = query.scoringTermStats(*cachedTermInfo);
+        int64_t code = stats.docFreq > 0 ? stats.totalTermFreq / stats.docFreq : 1;
+        fn.pivot = decodeBinary16((uint16_t) std::clamp<int64_t>(code, 1, 0x7bff));
+      }
+      return context.pool.make<luxir::Similarity::FeatureScorer>(fn);
+    }
 
     Query::Scorer* createScorerImpl(luxir::MemPool& targetPool, luxir::IndexReader::Segment& segment) override {
       if (cachedTermInfo == nullptr) {
@@ -182,9 +207,8 @@ public:
             *docsEnum, nullptr, nullptr, boost);
       }
 
-      if (linear) {
-        static const luxir::Similarity::LinearScorer scorer;
-        return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, nullptr, &scorer, boost,
+      if (sparse) {
+        return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, nullptr, featureScorer, boost,
                                                   query.shouldUseFrontierBound());
       }
 
@@ -580,7 +604,7 @@ public:
     }
 
     float LUXIR_NOINLINE scoreWithoutFlatNorms(int32_t doc, int32_t tf) {
-      if (simScorer->isLinear()) return simScorer->score(tf, 0, boost);
+      if (simScorer->isFeature()) return simScorer->feature().score(tf, boost);
       return boost * simScorer->bm25().score((float) tf, lookupNorm(doc));
     }
 
@@ -769,8 +793,8 @@ public:
         simScorer->bm25().scoreBlock(freqs, normBuf, boost, scores, count);
         return;
       }
-      if (simScorer->isLinear()) {
-        Similarity::LinearScorer::scoreBlock(freqs, boost, scores, count);
+      if (simScorer->isFeature()) {
+        simScorer->feature().scoreBlock(freqs, boost, scores, count);
         return;
       }
       for (int32_t i = 0; i < count; i++) {
