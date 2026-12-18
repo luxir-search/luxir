@@ -3742,6 +3742,10 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   manifestNames.push_back(Manifest::name(info.index_gen, info.writer_epoch));
   auto failure = std::make_shared<const std::string>("snapshot publication failed");
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
+  auto failSuperseded = [&] {
+    failLocked(superseded);
+    try { if (onSuperseded) onSuperseded(); } catch (...) {}
+  };
   bool retainCandidate = false;
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
@@ -3801,8 +3805,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       }
     }
     if (!advance.ownsState) {
-      snapshots.fail();
-      try { if (onSuperseded) onSuperseded(); } catch (...) {}
+      failSuperseded();
       return;
     }
     // Open the reader on the publishing thread (the commit node or the schema
@@ -3825,8 +3828,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   } catch (...) {
     if (retainCandidate) {
       try { throw; } catch (const WriterSupersededError&) {
-        failLocked(superseded);
-        try { if (onSuperseded) onSuperseded(); } catch (...) {}
+        failSuperseded();
         throw;
       } catch (...) {}
       failLocked(failure);
@@ -3836,7 +3838,12 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       // its generation; a later successful publication also cleans its names.
       try {
         auto state = IncarnationState::read(dir);
-        if (state && state->value.tip != tip) dir.abandonFile(Manifest::name(info.index_gen, info.writer_epoch));
+        if (!state || state->value.epoch != writerState.value.epoch || state->value.owner != writerState.value.owner) {
+          failSuperseded();
+        }
+        if (state && state->value.tip != tip) {
+          dir.abandonFile(Manifest::name(info.index_gen, info.writer_epoch));
+        }
       } catch (const std::exception& e) {
         LOG_WARN("Failed snapshot cleanup: {}", e.what());
       } catch (...) {

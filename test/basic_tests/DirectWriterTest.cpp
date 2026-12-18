@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "luxir/store/CheckedDirFactory.h"
+#include "luxir/store/Manifest.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/server/BucketSyncer.h"
@@ -81,7 +82,7 @@ TEST(DirectWriterTest, FinishedFilesAndSizeLimit) {
   EXPECT_EQ(data, store->getWhole("direct/full", limit)->bytes);
 }
 
-TEST(DirectWriterTest, RetirementWaitsForTheWindowAndAnOpenFile) {
+TEST(DirectWriterTest, RetirementWaitsForTheWindowAndAnOldReader) {
   auto store = std::make_shared<RamObjectStore>();
   fixtureReader = store->client();
   auto clear = scope_guard([] { fixtureReader.reset(); });
@@ -95,14 +96,14 @@ TEST(DirectWriterTest, RetirementWaitsForTheWindowAndAnOpenFile) {
   auto& registry = shard->getSnapshots();
   auto old = registry.snapshot();
   ASSERT_EQ(2u, old->files.size()); // One physical segment file and the schema.
-  auto file = shard->getDirectory()->openFile(old->files.front().name,
-      OpenOptions{.allowDeferredMissing = true, .size = old->files.front().size});
-  ASSERT_TRUE(file);
+  auto reader = shard->getReaderManager().getReader();
+  ASSERT_TRUE(reader);
   auto prefix = "t/t0/i/" + old->id.incarnation + '/';
   auto dataKey = prefix + old->files.front().name;
   auto manifestKey = prefix + old->manifestName();
 
   ASSERT_TRUE(add(writer, "two"));
+  ASSERT_TRUE(add(writer, "three"));
   ASSERT_TRUE(CollectionHelper(writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
   ASSERT_EQ(2u, registry.snapshot()->files.size());
   ASSERT_NE(old->files.front().name, registry.snapshot()->files.front().name);
@@ -115,10 +116,17 @@ TEST(DirectWriterTest, RetirementWaitsForTheWindowAndAnOpenFile) {
   registry.expire();
   ASSERT_TRUE(poll([&] { return !store->probe(manifestKey); }));
   EXPECT_TRUE(store->probe(dataKey));
-  file.reset();
+  EXPECT_EQ(1, reader->liveDocs());
+  std::atomic<int> attempts = 0;
+  Signal::listen("ramObjectBeforeRemove", [&](void*, void* data, void*) -> void* {
+    return *(std::string_view*)data == dataKey && ++attempts == 1 ? data : nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("ramObjectBeforeRemove"); });
+  reader.reset();
   EXPECT_TRUE(poll([&] { return !store->probe(dataKey); }));
+  EXPECT_EQ(2, attempts.load());
   writer.collections().refreshSharedStorage(writer.getControlExecutor()).get();
-  EXPECT_EQ(2u, searchRows(writer).size());
+  EXPECT_EQ(3u, searchRows(writer).size());
 }
 
 TEST(DirectWriterTest, SharedReservationFencesBothBootstrapOrders) {
@@ -218,6 +226,49 @@ TEST(DirectWriterTest, SameIdTakeoverFencesOnRefreshWithUnchangedTip) {
   EXPECT_THROW((void)CollectionHelper(writer), CollectionUnavailableError);
 }
 
+TEST(DirectWriterTest, FailedManifestDistinguishesMissingStateFromReadError) {
+  for (bool missing : {false, true}) {
+    SCOPED_TRACE(missing);
+    auto store = std::make_shared<RamObjectStore>();
+    fixtureReader = store->client();
+    auto clear = scope_guard([] { fixtureReader.reset(); });
+    Temp scratch;
+    LuxirNode writer(ramWriterConfig(scratch.path), Mode::PULL);
+    ASSERT_TRUE(add(writer, "first"));
+    CollectionHelper helper(writer);
+    auto index = helper.getIndexWriter();
+    auto root = index->snapshots.snapshot();
+    auto tree = "t/t0/i/" + root->id.incarnation + '/';
+    auto stateKey = tree + "STATE";
+    auto manifestPrefix = tree + std::string(Manifest::kPrefix);
+    std::atomic<int> stateReads = 0;
+    {
+      Signal::listen("ramObjectBeforePut", [&](void* client, void* data, void*) -> void* {
+        auto& attempt = *(RamObjectStore::PutAttempt*)data;
+        if (client != fixtureReader.get() || !attempt.key.starts_with(manifestPrefix)) return nullptr;
+        if (missing) store->remove(stateKey);
+        return data;
+      });
+      Signal::listen("ramObjectBeforeWhole", [&](void* client, void* data, void*) -> void* {
+        if (client != fixtureReader.get() || *(std::string_view*)data != stateKey) return nullptr;
+        ++stateReads;
+        return missing ? nullptr : data;
+      });
+      auto unlisten = scope_guard([] { Signal::unlisten("ramObjectBeforePut"); Signal::unlisten("ramObjectBeforeWhole"); });
+      auto result = helper.index(flatdoc("id", "second"), UpdateMessage::COMMIT);
+      EXPECT_FALSE(result.success);
+      EXPECT_FALSE(result.commit);
+    }
+    EXPECT_EQ(1, stateReads.load());
+    EXPECT_EQ(missing, index->isClosed());
+    if (missing) {
+      EXPECT_FALSE(helper.index(flatdoc("id", "third")).success);
+    } else {
+      ASSERT_TRUE(add(writer, "third"));
+    }
+  }
+}
+
 TEST(DirectWriterTest, TreeRetirementWaitsForColdRangeAndRetriesFailedDelete) {
   auto store = std::make_shared<RamObjectStore>();
   fixtureReader = store->client();
@@ -315,6 +366,94 @@ TEST(DirectWriterTest, RetirementKeepsHintReplacingCancelledDelete) {
   EXPECT_TRUE(poll([&] { return !store->probe("file"); }));
 }
 
+TEST(DirectWriterTest, RetirementRetriesUnderNewWork) {
+  auto store = std::make_shared<RamObjectStore>(1ms);
+  ASSERT_EQ(ObjectStore::Outcome::APPLIED, store->put("retry", {}, ObjectStore::Condition::createOnly()).outcome);
+  size_t fresh = 0;
+  int attempts = 0;
+  ObjectRetirement retirement(store);
+  Signal::listen("ramObjectBeforeRemove", [&](void* client, void* data, void*) -> void* {
+    if (client != store.get()) return nullptr;
+    auto key = *(std::string_view*)data;
+    if (key == "retry" && ++attempts == 2) return nullptr;
+    if (attempts < 2) retirement.retire("fresh/" + std::to_string(++fresh), std::stop_token());
+    return key == "retry" ? data : nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("ramObjectBeforeRemove"); });
+  retirement.retire("retry", std::stop_token());
+  EXPECT_TRUE(poll([&] { return !store->probe("retry"); }, 4s));
+}
+
+TEST(DirectWriterTest, RetirementNewWorkRunsUnderPersistentRetries) {
+  auto store = std::make_shared<RamObjectStore>();
+  ASSERT_EQ(ObjectStore::Outcome::APPLIED, store->put("fresh", {}, ObjectStore::Condition::createOnly()).outcome);
+  int failed = 0;
+  ObjectRetirement retirement(store);
+  Signal::listen("ramObjectBeforeRemove", [&](void* client, void* data, void*) -> void* {
+    if (client != store.get() || *(std::string_view*)data == "fresh") return nullptr;
+    if (++failed == 4) retirement.retire("fresh", std::stop_token());
+    // Four failing transfers keep a retry due by the time the next can run.
+    std::this_thread::sleep_for(400ms);
+    return data;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("ramObjectBeforeRemove"); });
+  for (int i = 0; i < 4; ++i) retirement.retire(std::to_string(i), std::stop_token());
+  EXPECT_TRUE(poll([&] { return !store->probe("fresh"); }, 5s));
+}
+
+TEST(DirectWriterTest, RetirementRefusesLeasesDuringDeleteAndRetryDelay) {
+  auto store = std::make_shared<RamObjectStore>();
+  SignalGate remove("ramObjectBeforeRemove", 1, 2, store.get(), true);
+  ObjectRetirement retirement(store);
+  auto unblock = scope_guard([&] { remove.open(); });
+  retirement.retire("retry", std::stop_token());
+  ASSERT_TRUE(remove.wait());
+  EXPECT_FALSE(retirement.hold("retry"));
+  auto held = retirement.hold("held");
+  ASSERT_TRUE(held);
+  retirement.retire("held", std::stop_token());
+  retirement.retire("next", std::stop_token());
+  held.reset();
+  remove.open(1);
+  ASSERT_TRUE(remove.wait(2)); // The other key is running while the failed key waits.
+  EXPECT_EQ("next", *(const std::string_view*)remove.calls()[1][1]);
+  EXPECT_FALSE(retirement.hold("retry"));
+}
+
+TEST(DirectWriterTest, VersityRetirementRetriesLostDeleteReply) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  auto options = testS3Options();
+  S3ObjectStore origin(options);
+  auto key = "direct-retired-" + newUuid();
+  auto cleanup = scope_guard([&] { clean(origin, key); });
+  ASSERT_EQ(ObjectStore::Outcome::APPLIED, origin.put(key, {}, ObjectStore::Condition::createOnly()).outcome);
+  S3FaultProxy proxy(options.endpoint);
+  options.endpoint = proxy.endpoint();
+  options.maxAttempts = 1;
+  auto store = std::make_shared<S3ObjectStore>(options);
+  ObjectRetirement retirement(store);
+  proxy.nextDelete(key, S3FaultProxy::LOSE_REPLY);
+  proxy.nextDelete(key, S3FaultProxy::DELAY_REPLY);
+  retirement.retire(key, std::stop_token());
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 1; }));
+  EXPECT_EQ((std::vector<unsigned>{204, 204}), proxy.faultReplies());
+  EXPECT_FALSE(origin.probe(key));
+  EXPECT_FALSE(retirement.hold(key));
+  proxy.releaseDelayed();
+  EXPECT_TRUE(poll([&] { return bool(retirement.hold(key)); }));
+}
+
+TEST(DirectWriterTest, RetirementCountsDroppedHints) {
+  auto store = std::make_shared<RamObjectStore>();
+  SignalGate remove("ramObjectBeforeRemove", 1, 1, store.get());
+  ObjectRetirement retirement(store);
+  auto unblock = scope_guard([&] { remove.open(); });
+  retirement.retire("blocked", std::stop_token());
+  ASSERT_TRUE(remove.wait());
+  for (size_t i = 1; i <= 65'536; ++i) retirement.retire(std::to_string(i), std::stop_token());
+  EXPECT_EQ(1u, retirement.droppedHints());
+}
+
 TEST(DirectWriterTest, VersityCommitRestartAndFence) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   auto options = testS3Options();
@@ -323,14 +462,9 @@ TEST(DirectWriterTest, VersityCommitRestartAndFence) {
   auto cleanup = scope_guard([&] { clean(store, prefix); });
   Temp firstScratch, nextScratch, replacementScratch;
   S3FaultProxy writerProxy(options.endpoint), readerProxy(options.endpoint);
-  auto config = readerConfig(writerConfig(firstScratch.path, prefix, true), true);
-  config.store.options["s3"]["endpoint"] = writerProxy.endpoint();
-  auto readConfig = config;
+  auto config = directWriterConfig(firstScratch.path, prefix, writerProxy.endpoint());
+  auto readConfig = readerConfig(writerConfig({}, prefix, true), true);
   readConfig.store.options["s3"]["endpoint"] = readerProxy.endpoint();
-  config.read_only = false;
-  config.node.id = "direct-fixture";
-  config.store.data_dir = firstScratch.path;
-  config.store.options["s3"]["write"] = "true";
   S3FaultProxy::Counts writerCounts, readerCounts;
   auto count = [](const S3FaultProxy& proxy, S3FaultProxy::Counts& previous, std::string_view phase) {
     auto current = proxy.counts();
