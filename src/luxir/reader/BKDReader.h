@@ -20,6 +20,7 @@
 #include "PostingsReader.h"
 #include "luxir/codec/Codec.h"
 #include "luxir/index/BKDWriter.h"
+#include "luxir/store/RequestCheckpoint.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/geo.h"
 
@@ -981,6 +982,7 @@ public:
       if (relationToCell == BKDRelation::OUTSIDE) return;
       if (relationToCell == BKDRelation::INSIDE) {
         for (uint32_t leaf = firstLeaf; leaf < firstLeaf + leaves; leaf++) {
+          pollRequest();
           LeafInfo info = leafInfo(leaf);
           emitLeafDocids(leaf, info, scratch.docs, emitDoc, emitRun, emitWord);
         }
@@ -1005,6 +1007,7 @@ public:
         return;
       }
 
+      pollRequest();
       LeafInfo info = leafInfo(firstLeaf);
       BKDRelation tight = relation.compare(
           leafMin0(firstLeaf), leafMax0(firstLeaf),

@@ -15,6 +15,7 @@
 #include "Query.h"
 #include "DocSetBulkScorer.h"
 #include "luxir/search/DocSet.h"
+#include "luxir/store/RequestCheckpoint.h"
 
 namespace luxir::QueryPrep {
 
@@ -599,6 +600,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
         int64_t count = 0;
         for (int32_t cursor = 0;
              cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
+          pollRequest();
           int32_t next = bulk->countNextWindow(
               count, &builder, domain, cursor, segment.maxDoc());
           if (next == PostingsReader::END) break;
@@ -621,8 +623,11 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
     if (scorer == nullptr) {
       return builder.build();
     }
+    // A throw from a checkpoint drops the builder: nothing partial is returned.
+    RequestPoll poll;
     if (domain == nullptr) {
       for (;;) {
+        poll.tick();
         auto doc = scorer->next();
         if (doc == PostingsReader::END) break;
         builder.add(doc);
@@ -631,6 +636,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
                && materializeMode == MaterializeMode::ORDINARY) {
       const FixedBitSet& bits = ((BitDocSet*) domain)->bits();
       for (;;) {
+        poll.tick();
         auto doc = scorer->next();
         if (doc == PostingsReader::END) break;
         if (bits.get(doc)) {
@@ -642,6 +648,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
       // lead for either representation. The ordinary ARRAY path is already
       // filter-driven and shares this implementation.
       auto consume = [&](int32_t target) {
+        poll.tick();
         if (scorer->docId() < target && scorer->advance(target) == PostingsReader::END) {
           return false;
         }

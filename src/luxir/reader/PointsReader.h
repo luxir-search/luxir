@@ -16,6 +16,7 @@
 #include "PostingsReader.h"
 #include "luxir/codec/ForCodec.h"
 #include "luxir/index/PointsWriter.h"
+#include "luxir/store/RequestCheckpoint.h"
 #include "luxir/util/screaming.h"
 
 namespace luxir {
@@ -301,6 +302,7 @@ public:
     auto fence = fenceRange(lo, hi);
     if (fence.empty) return;
     for (uint32_t leaf = fence.firstLeaf; leaf <= fence.lastLeaf; leaf++) {
+      pollRequest();
       for (const auto& point : decodeLeaf(leaf)) {
         if (point.value >= lo && point.value <= hi) visit(point.docid);
       }
@@ -409,6 +411,7 @@ public:
 
     int64_t rangeCursor = 0;
     for (uint32_t leaf = fence.firstLeaf; leaf <= fence.lastLeaf; leaf++) {
+      pollRequest();
       int64_t leafLo = leafMin(leaf);
       int64_t leafHi = leafMax(leaf);
       rangeCursor = screaming::gallopLowerBound(

@@ -63,8 +63,8 @@ public:
     return postings.load(std::memory_order_relaxed);
   }
 
-  // Work can pass the limit by at most one slice per concurrent scan.
-  // A future deadline/cancel poll gets a ~50 us interval.
+  // Work can pass the limit by at most one slice per concurrent scan. Each
+  // slice is also a request checkpoint (FilteredTermsEnum).
   static constexpr int64_t SCAN_SLICE = 4096;
 
   ScanAllowance* scanAllowance() { return limits.maxTermsExamined > 0 ? this : nullptr; }

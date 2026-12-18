@@ -12,6 +12,7 @@
 #include <vector>
 #include "TaskWork.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/RequestCheckpoint.h"
 #include "luxir/store/RequestControl.h"
 #include "LoadSignal.h"
 #include "luxir_util.h"
@@ -181,10 +182,11 @@ auto makeFanoutTask(ReadFrame frame, MakeTask& makeTask, size_t i) {
   return withReadFrame(frame, [&] { return makeTask(i); });
 }
 
+// Every child starts at a checkpoint: a stopped request runs no further segment.
 template<class MakeTask>
 void runFanoutTask(ReadFrame frame, MakeTask& makeTask, size_t i) {
   auto task = makeFanoutTask(frame, makeTask, i);
-  withReadFrame(frame, task);
+  withReadFrame(frame, [&] { checkRequest(); task(); });
 }
 
 // Construct owned children on the caller before handing the share to TBB.
@@ -199,6 +201,7 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       FanoutShareTiming timing(publishedNs, publisher, estimatedNs);
       LoadScope load(LoadKind::SHARE);
       FanoutCreditScope credit;
+      checkRequest();
       task();
     });
   };
@@ -212,7 +215,7 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       auto frame = currentReadFrame;
       for (size_t i = tasks.size(); i-- > 0;) {
         if (tg->canceled()) break;
-        withReadFrame(frame, tasks[i]);
+        withReadFrame(frame, [&] { if (i + 1 < tasks.size()) checkRequest(); tasks[i](); });
       }
     });
   }

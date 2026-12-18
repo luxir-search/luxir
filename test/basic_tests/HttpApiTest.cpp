@@ -34,6 +34,7 @@
 #include "luxir/BuildInfo.h"
 #include "luxir/KernelInfo.h"
 #include "luxir/util/Signal.h"
+#include <unistd.h>
 
 namespace luxir::test {
 
@@ -517,14 +518,21 @@ TEST_F(HttpApiTest, connectionsStayPinnedToIoShards) {
     connections.push_back(std::move(connection));
   }
 
-  auto requestThreadId = [](Connection& connection) -> std::optional<int64_t> {
+  // Searches run on the task arena; the shard that received one reports itself.
+  std::atomic<int64_t> receivedOn = 0;
+  Signal::listen("httpSearchReceived", [&](void*, void*, void*) -> void* {
+    receivedOn = (int64_t)gettid();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("httpSearchReceived"); });
+  auto requestThreadId = [&](Connection& connection) -> std::optional<int64_t> {
+    receivedOn = 0;
     http::request<http::string_body> request(
         http::verb::post, "/collections/main/_search", 11);
     request.set(http::field::host, "127.0.0.1");
     request.set(http::field::content_type, "application/json");
     request.keep_alive(true);
-    request.body() =
-        R"({"profile":true,"max_parallel":-2,"ops":{"affinity":{"field_facet":{"field":"affinity_s","limit":-1}}}})";
+    request.body() = R"({"query":"affinity_s:shard-affinity"})";
     request.prepare_payload();
     http::write(connection.stream, request);
 
@@ -534,26 +542,9 @@ TEST_F(HttpApiTest, connectionsStayPinnedToIoShards) {
       ADD_FAILURE() << response;
       return std::nullopt;
     }
-
-    glz::generic_i64 root;
-    if (glz::read_json(root, response.body()) || !root.is_object() ||
-        !root.contains("profile")) {
-      ADD_FAILURE() << response.body();
-      return std::nullopt;
-    }
-    auto* ops = root["profile"]["ops"].get_if<glz::generic_i64::array_t>();
-    if (ops == nullptr || ops->empty()) {
-      ADD_FAILURE() << response.body();
-      return std::nullopt;
-    }
-    auto* pieces = (*ops)[0]["pieces"].get_if<glz::generic_i64::array_t>();
-    if (pieces == nullptr || pieces->empty()) {
-      ADD_FAILURE() << response.body();
-      return std::nullopt;
-    }
-    auto* threadId = (*pieces)[0]["thread_id"].get_if<int64_t>();
-    if (threadId == nullptr) ADD_FAILURE() << response.body();
-    return threadId == nullptr ? std::nullopt : std::optional<int64_t>(*threadId);
+    int64_t threadId = receivedOn.load();
+    if (threadId == 0) ADD_FAILURE() << "no search received";
+    return threadId == 0 ? std::nullopt : std::optional<int64_t>(threadId);
   };
 
   std::set<int64_t> shardThreads;

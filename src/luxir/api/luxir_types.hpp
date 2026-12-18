@@ -1280,6 +1280,7 @@ struct SearchRequest {
   std::optional<uint64_t> min_commit_timeout_ms;
   uint64_t flags = 0;
   uint64_t flags_set = 0;
+  std::optional<uint64_t> timeout_ms;
   // JSON parsing metadata, absent from the wire schema and canonical JSON.
   // Only a root TopDocs shorthand creates this implicit q; an explicit op
   // named q (including one modified by a URL overlay) keeps its wrapper.

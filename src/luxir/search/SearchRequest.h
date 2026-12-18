@@ -132,6 +132,10 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
 
 public:
   RequestControl control;  // Outlives the read scope and all request tasks.
+  // Adds timeout_ms (else search.default-timeout-ms), counted from startTime,
+  // to the deadline the transport bound. Once, before any work is published.
+  void armTimeout();
+  bool timeoutArmed = false;
   // The request's tenant, owned for asynchronous resolution; empty is the
   // default tenant.
   std::string tenant;

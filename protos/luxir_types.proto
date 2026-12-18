@@ -56,10 +56,9 @@ message SearchRequest {
   // Return execution details for instrumented operations; see ExecutionProfile.
   bool profile = 7;
 
-  // Intra-request parallelism: 0 (default) starts on the receiving thread and
-  // adaptively uses idle cores after earning work credit. 1 runs serially on
-  // an arena worker; -1 publishes every sibling regardless of credit and load;
-  // -2 runs serially inline. gRPC and min_commit continuations start on arena
+  // Intra-request parallelism: 0 (default) adaptively uses idle cores after
+  // earning work credit; 1 and -2 run serially; -1 publishes every sibling
+  // regardless of credit and load. HTTP and gRPC searches start on arena
   // workers for every value. search.fanout-grain-us defaults to 50 us;
   // -1 disables adaptive publication. search.fanout-sibling-grain-us defaults
   // to 1000 us when only SMT siblings are idle; -1 disables that tier.
@@ -83,6 +82,14 @@ message SearchRequest {
   // range, +/- (2^53 - 1). Unknown bits are rejected in either word.
   // Binary gRPC responses retain their integer types.
   uint64 flags_set = 12;
+
+  // Time limit in milliseconds for the whole request, counted from receipt:
+  // queueing, a min_commit wait, execution and response streaming. Past it
+  // the search fails with UNAVAILABLE / deadline_exceeded; no partial result
+  // is returned. Absent uses the node's search.default-timeout-ms (0 = none);
+  // 0 disables the node default for this request. A gRPC call deadline also
+  // applies; the earlier of the two wins.
+  optional uint64 timeout_ms = 13;
 }
 
 enum ResponseFormat {

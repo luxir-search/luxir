@@ -9,6 +9,7 @@
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/OrdMap.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/store/RequestCheckpoint.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/luxir_util.h"
 #include <optional>
@@ -82,25 +83,44 @@ struct DomainView {
   }
 };
 
+// Run body(begin, end) over [0, n) in request-poll chunks, so a tight
+// per-document loop keeps its shape between checkpoints.
+template <class Body>
+LUXIR_INLINE inline void forEachDocChunk(int32_t n, Body&& body) {
+  for (int32_t begin = 0; begin < n;) {
+    pollRequest();
+    int32_t end = n - begin > (int32_t)kRequestPollDocs ? begin + (int32_t)kRequestPollDocs : n;
+    body(begin, end);
+    begin = end;
+  }
+}
+
 // Walk every document in a null (all docs), array, or bitset domain. The
 // bitset arm mirrors the established column-domain loop: never ask
 // nextSetBit() to start at maxDoc when the last document is set.
 template <class F>
 void forEachDomainDoc(DocSet* domain, int32_t maxDoc, F&& callback) {
   if (domain == nullptr) {
-    for (int32_t doc = 0; doc < maxDoc; doc++) callback(doc);
+    forEachDocChunk(maxDoc, [&](int32_t begin, int32_t end) {
+      for (int32_t doc = begin; doc < end; doc++) callback(doc);
+    });
     return;
   }
   if (domain->type == DocSet::Type::ARRAY) {
-    for (int32_t doc : ((ArrDocSet*)domain)->docs()) callback(doc);
+    std::span<int32_t> docs = ((ArrDocSet*)domain)->docs();
+    forEachDocChunk((int32_t)docs.size(), [&](int32_t begin, int32_t end) {
+      for (int32_t i = begin; i < end; i++) callback(docs[(size_t)i]);
+    });
     return;
   }
 
   const FixedBitSet& bits = ((BitDocSet*)domain)->bits();
+  RequestPoll poll;
   int32_t doc = -1;
   while (doc + 1 < maxDoc) {
     doc = bits.nextSetBit(doc + 1);
     if (doc >= maxDoc) break;
+    poll.tick();
     callback(doc);
   }
 }
@@ -119,6 +139,7 @@ void forEachDomainDoc(DocSet* domain, int32_t maxDoc, F&& callback) {
 // maxDoc / 32, putting the crossover past maxDoc).
 inline int32_t countTermInDomain(const DomainView& view, DocsOnlyEnum& postings,
                                  int32_t docFreq) {
+  pollRequest();
   // RootOp only uses a null domain when the segment has no deletions. Thus an
   // empty complement means the domain is all [0,maxDoc), and deletion-unaware
   // docFreq is already the exact answer without advancing postings.
@@ -258,8 +279,10 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
     // the value-decoding SparseIterator.
     ArrDocSet* arrDocs = (ArrDocSet*) domain;
     IntColReader::SparseIterator iter(intColReader);
+    RequestPoll poll;
     if (!intColReader.multiValued()) {
       for (auto docid : arrDocs->docs()) {
+        poll.tick();
         if (iter.docId() < docid) {
           iter.advance(docid);
         }
@@ -271,6 +294,7 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
       }
     } else {
       for (auto docid : arrDocs->docs()) {
+        poll.tick();
         if (iter.docId() < docid) {
           iter.advance(docid);
         }
@@ -314,8 +338,10 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
       }
     };
     if constexpr (Bits) {
+      RequestPoll poll(kRequestPollDocs / 64);
       int32_t docid = bits->nextSetBit(0, maxDoc);
       while (docid < maxDoc) {
+        poll.tick();
         int32_t base = docid & ~63;
         uint64_t word = bits->words[(uint32_t) docid >> 6] & (~0ULL << (docid & 63));
         if (maxDoc - base < 64) {
@@ -328,9 +354,9 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
         docid = bits->nextSetBit(base + 64, maxDoc);
       }
     } else {
-      for (int32_t docid = 0; docid < maxDoc; docid++) {
-        visit(docid);
-      }
+      forEachDocChunk(maxDoc, [&](int32_t begin, int32_t end) LUXIR_INLINE {
+        for (int32_t docid = begin; docid < end; docid++) visit(docid);
+      });
     }
   };
   bool multi = intColReader.multiValued();
@@ -475,6 +501,7 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
 
   int64_t numValues = leaves.numValues();
   for (int64_t block = 0; block < NumColumnFormat::blockCount(numValues); block++) {
+    pollRequest();
     int64_t begin = block * BLOCK;
     int64_t end = std::min(begin + BLOCK, numValues);
     // An array domain with no doc in the block skips it unread.
