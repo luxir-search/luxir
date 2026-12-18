@@ -1016,6 +1016,7 @@ private:
   };
 
   void doRead() {
+    stopWaitDisconnect();  // a search's watch ends with its response
     requestId_.clear();
     pretty_ = false;
     docsSource_ = false;
@@ -2346,13 +2347,14 @@ private:
     sreq->tenant = tenant_;
     sreq->transport = InflightTransport::HTTP;
 
-    // Route by max_parallel: the default (0) starts the query here on the
-    // shard thread and publishes segment shares to the task arena only once
-    // it has run inline for a grain.  -1 also starts here and publishes every
-    // sibling; -2 stays serial here.  1 moves the synchronous engine.submit()
-    // onto the task arena so this io thread is not occupied for the query's
-    // duration; reply() then posts results back here.
-    engine.dispatch(*sreq, sreq->proto.max_parallel, SearchEngine::Receiver::MAY_EXECUTE);
+    // Every search leaves this shard for the task arena, as gRPC searches do:
+    // the shard stays free to run timers and to notice this client going away
+    // (the watch below stops the search), and its other connections are not
+    // held behind a long query. max_parallel then chooses serial or parallel
+    // execution there; reply() posts results back here.
+    Signal::emit("httpSearchReceived");
+    watchWaitDisconnect(true);
+    engine.dispatch(*sreq, sreq->proto.max_parallel, SearchEngine::Receiver::OFFLOAD);
   }
 
   // GET _doc/{id} (pathId set; ?fields=a,b, ?min_commit) or POST _mget (a GetRequest body):
@@ -2956,12 +2958,14 @@ private:
 
   // Observe socket failure while parked without consuming pipelined bytes.
   // FIN alone is a valid write-half-close, not proof the peer abandoned its
-  // response. The cancellation slot belongs only to this readiness wait.
-  void watchWaitDisconnect() {
+  // response, unless cleanCloseStops: a running search treats a client that
+  // closed its side as gone. The cancellation slot belongs only to this
+  // readiness wait.
+  void watchWaitDisconnect(bool cleanCloseStops = false) {
     auto epoch = ++waitDisconnectEpoch_;
     waitDisconnect_.emit(net::cancellation_type::terminal);
     stream_.socket().async_wait(tcp::socket::wait_read,
-        net::bind_cancellation_slot(waitDisconnect_.slot(), [weak = weak_from_this(), epoch](beast::error_code ec) {
+        net::bind_cancellation_slot(waitDisconnect_.slot(), [weak = weak_from_this(), epoch, cleanCloseStops](beast::error_code ec) {
           auto self = weak.lock();
           if (!self || epoch != self->waitDisconnectEpoch_ || ec == net::error::operation_aborted) return;
           beast::error_code availableError;
@@ -2971,7 +2975,7 @@ private:
             char byte;
             beast::error_code readError;
             self->stream_.socket().receive(net::buffer(&byte, 1), tcp::socket::message_peek, readError);
-            if (readError && readError != net::error::eof) self->waitCancellation.request_stop();
+            if (readError && (cleanCloseStops || readError != net::error::eof)) self->waitCancellation.request_stop();
           }
         }));
   }

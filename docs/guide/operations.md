@@ -1115,13 +1115,12 @@ build time for search latency.
 ./luxir --indexing.background-threads=2
 ```
 
-HTTP searches with `max_parallel: 0` (the default) start on the receiving
-connection thread and adaptively use idle cores after earning work credit.
-`1` runs serially on an arena worker, keeping an expensive query off its
-connection thread. `-1` publishes every sibling regardless of credit and load.
-`-2` runs serially inline on the receiving thread. Other values are rejected.
-The receiving thread stays occupied for the duration of requests with `0`,
-`-1`, or `-2`.
+Searches over HTTP and gRPC run on arena workers, never on the receiving
+connection thread, which stays free for its other connections and to notice
+a client that goes away (that stops the search). With `max_parallel: 0` (the
+default) a search adaptively uses idle cores after earning work credit. `1`
+and `-2` run serially. `-1` publishes every sibling regardless of credit and
+load. Other values are rejected.
 
 `--search.fanout-grain-us` sets adaptive work credit and the minimum share in
 microseconds (default 50). It accepts `-1` or values from 1 through 60000000.

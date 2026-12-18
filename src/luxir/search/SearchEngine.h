@@ -39,7 +39,9 @@ public:
   std::vector<std::string> explain(const ReqProto& proto, std::string tenant);
 
   // Whether dispatch() may execute the query on the calling (transport)
-  // thread.  An HTTP io shard may: it owns its connections, and the inline
+  // thread.  HTTP and gRPC both OFFLOAD: an HTTP io shard that ran a query
+  // could not notice its client going away, and would hold its other
+  // connections behind it.  An embedder thread may execute, and the inline
   // lane saves a scheduler hop.  A gRPC completion-queue thread may not: gRPC
   // offers a connection's new calls to its preferred queue first, so a query
   // run there would serialize the concurrent calls multiplexed on that

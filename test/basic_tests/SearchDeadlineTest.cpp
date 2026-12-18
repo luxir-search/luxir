@@ -11,10 +11,12 @@
 
 #include <gtest/gtest.h>
 
+#include "luxir/server/HttpServer.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/util/Signal.h"
 #include "test/CanonicalJson.h"
 #include "test/CollectionHelper.h"
+#include "test/HttpReq.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/SchemaBuilder.h"
@@ -240,4 +242,64 @@ TEST_F(SearchDeadlineTest, nodeDefaultAppliesUnlessTheRequestOverrides) {
   EXPECT_EQ("deadline_exceeded", search(""));
   EXPECT_EQ("ok", search(R"j(,"timeout_ms":0)j"));
   EXPECT_EQ("ok", search(R"j(,"timeout_ms":60000)j"));
+}
+
+// Over HTTP a timeout is an error response, and a client that goes away
+// while its search runs stops it: an abort, or a clean close of its side.
+TEST_F(SearchDeadlineTest, httpTimeoutAndDisconnect) {
+  CollectionHelper h("main");
+  indexCorpus(h);
+  HttpServer server(*LuxirTest::luxirNode, 2, 0);
+  server.start();
+  auto stopServer = scope_guard([&] { server.shutdown(); });
+  {
+    SlowFirstCheckpoint slow;
+    auto res = httpRequest(server.getPort(), http::verb::get,
+                           "/collections/main/_search?query=body_w:alpha&count_limit=-1&timeout_ms=1");
+    EXPECT_EQ(503, res.result_int()) << res.body();
+    EXPECT_NE(std::string::npos, res.body().find("deadline_exceeded")) << res.body();
+  }
+  for (bool abort : {true, false}) {
+    std::atomic<bool> stopped = false, done = false;
+    std::latch entered(1);
+    std::atomic<bool> first = true;
+    Signal::listen("requestCheckpoint", [&](void* a, void*, void*) -> void* {
+      if (!first.exchange(false)) return nullptr;
+      entered.count_down();
+      auto* control = (RequestControl*)a;
+      for (int i = 0; i < 5000 && !control->stopRequested(); i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      stopped = control->stopRequested();
+      done = true;
+      return nullptr;
+    });
+    net::io_context ioc;
+    beast::tcp_stream stream(ioc);
+    tcp::resolver resolver(ioc);
+    stream.connect(resolver.resolve("127.0.0.1", std::to_string(server.getPort())));
+    http::request<http::string_body> req(http::verb::get, "/collections/main/_search?query=body_w:alpha&timeout_ms=600000", 11);
+    req.set(http::field::host, "127.0.0.1");
+    http::write(stream, req);
+    entered.wait();
+    beast::error_code ec;
+    if (abort) {
+      stream.socket().set_option(net::socket_base::linger(true, 0), ec);
+      stream.socket().close(ec);
+    } else {
+      stream.socket().shutdown(tcp::socket::shutdown_send, ec);
+    }
+    // The listener returns once the search saw its stop, or after 5 s.
+    while (!done.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(stopped.load()) << (abort ? "abort" : "clean close");
+    if (!abort) {
+      // The server ends the response or the connection; nothing is left hanging.
+      beast::flat_buffer buffer;
+      http::response<http::string_body> res;
+      stream.expires_after(std::chrono::seconds(10));
+      http::read(stream, buffer, res, ec);
+      EXPECT_NE(beast::error::timeout, ec);
+    }
+    Signal::unlisten("requestCheckpoint");
+  }
 }
