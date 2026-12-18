@@ -3799,7 +3799,8 @@ private:
   void failStreamingInput(ErrorInfo failure) {
     auto state = streamUpdate_;
     if (!state || state->failed || state->inputFailurePending) return;
-    if (state->inFlight == 0 && !state->barrierPending) {
+    // The last callback can be folding an early batch with later results still buffered.
+    if (state->nextFoldOrdinal == state->nextSubmitOrdinal && !state->barrierPending) {
       failStreamingUpdate(std::move(failure));
       return;
     }

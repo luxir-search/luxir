@@ -25,6 +25,7 @@
 #include "test/TaskSpawnCounter.h"
 #include "test/HttpReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "luxir/api/build.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/schema/Schema.h"
@@ -1876,7 +1877,50 @@ TEST_F(HttpApiTest, ndjsonPipelinedInputFailureDrainsSubmittedPrefix) {
   localServer.shutdown();
 }
 
-// Batches complete in stream order, but a batch frees its admission slot once
+TEST_F(HttpApiTest, ndjsonMalformedBatchReportsLaterBatchesThatFinishedFirst) {
+  LuxirConfig config;
+  config.server.workers = 4;
+  config.ingest.stream_batch_docs = 1;
+  config.ingest.max_inflight_batches = 2;
+  LuxirNode node(config);
+  CollectionHelper docs(node);
+  HttpServer localServer(node, 2, 0);
+  localServer.start();
+
+  // Keep the body open. EOF would install a barrier that already drains all results.
+  net::io_context ioc;
+  beast::tcp_stream stream(ioc);
+  stream.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)localServer.getPort()));
+  std::string header =
+      "POST /collections/main/_update HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\n"
+      "Content-Type: application/x-ndjson\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n";
+  net::write(stream, net::buffer(header));
+
+  SignalGate first("httpBatchIndexing", 1);
+  writeRawHttpChunk(stream, R"({"id":"bad","title_w":})" "\n");
+  ASSERT_TRUE(first.wait());
+  // The shard releases the second batch's body when it receives its completion.
+  SignalGate second("httpBatchBodyDestroyed");
+  writeRawHttpChunk(stream, R"({"id":"good"})" "\n");
+  ASSERT_TRUE(second.wait());
+  first.open();
+
+  beast::flat_buffer buffer;
+  http::response<http::string_body> response;
+  beast::error_code readError;
+  stream.expires_after(std::chrono::seconds(10));
+  http::async_read(stream, buffer, response, [&](beast::error_code ec, std::size_t) { readError = ec; });
+  ioc.run();
+  ASSERT_FALSE(readError) << readError.message();
+  ASSERT_EQ(400, response.result_int()) << response.body();
+  EXPECT_NE(std::string::npos, response.body().find("docs_indexed_so_far=1")) << response.body();
+  docs.commit();
+  EXPECT_EQ(1, docs.getIndexWriter()->snapshots.readers.getReader()->liveDocs());
+}
+
+// Results are folded in stream order, but a batch frees its admission slot once
 // it is indexed: a stalled batch must not hold back the batches behind it.
 TEST_F(HttpApiTest, ndjsonStalledBatchDoesNotHoldBackLaterBatches) {
   LuxirConfig config;
