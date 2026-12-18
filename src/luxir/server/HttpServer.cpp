@@ -383,12 +383,12 @@ struct HttpStreamUpdateState {
   std::size_t docsSeen = 0;
   std::size_t docsIndexedSoFar = 0;
   // Batches are admitted while fewer than maxIndexing are decoding or being
-  // indexed, which bounds staging memory and inverter concurrency.  The graph
-  // completes batches in stream order, so if a batch held its slot until it
-  // completed, one slow batch would hold every slot behind it and idle the
-  // workers.  An indexed batch frees its slot and keeps only its envelope and
-  // result, and the stream runs at most kCompletionLag windows ahead of its
-  // oldest incomplete batch.
+  // indexed, which bounds staging memory and inverter concurrency.  Results
+  // are folded in stream order, so if a batch held its slot until then, one
+  // slow batch would hold every slot behind it and idle the workers.  An
+  // indexed batch frees its slot and keeps only its envelope and result, and
+  // the stream runs at most kCompletionLag windows ahead of its oldest
+  // unfolded batch.
   static constexpr std::size_t kCompletionLag = 16;
   std::size_t inFlight = 0;   // submitted, not yet completed
   std::size_t indexing = 0;   // submitted, not yet indexed
@@ -431,8 +431,8 @@ struct HttpStreamUpdateState {
   }
 
   bool canAdmit() const {
-    return indexing < maxIndexing && inFlight < maxInFlight && !barrierPending &&
-           !admissionHalted;
+    return indexing < maxIndexing && nextSubmitOrdinal - nextFoldOrdinal < maxInFlight &&
+           !barrierPending && !admissionHalted;
   }
 };
 
@@ -690,7 +690,7 @@ private:
   // Known paths answer a wrong method with 405 and an Allow header; only an
   // unknown path is 404.  A read-only node then refuses mutations with 403.
   enum class Route {
-    NONE, BUILD_INFO, HEALTH, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
+    NONE, BUILD_INFO, HEALTH, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, COLLECTION_SPLIT, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
     DOC, MGET, DELETE_IDS,
     REPLICATION_STATUS, REPLICATION_WATCH, REPLICATION_SNAPSHOT, REPLICATION_FILE, REPLICATION_INSTALLED,
     PLUGIN
@@ -812,6 +812,7 @@ private:
       case Route::COLLECTION_CREATE: operation = "create_collection"; break;
       case Route::COLLECTION_DELETE: operation = "delete_collection"; break;
       case Route::COLLECTION_RENAME: operation = "rename_collection"; break;
+      case Route::COLLECTION_SPLIT: operation = "split_collection"; break;
       case Route::COLLECTION_SWAP: operation = "swap_collections"; break;
       case Route::SCHEMA: operation = "schema"; break;
       case Route::STATS: case Route::METRICS: operation = "stats"; break;
@@ -838,6 +839,7 @@ private:
       case Route::HEALTH: operation = MetricOperation::HEALTH; break;
       case Route::TENANT_LIST: case Route::COLLECTION_LIST:
       case Route::COLLECTION_CREATE: case Route::COLLECTION_DELETE: case Route::COLLECTION_RENAME: case Route::COLLECTION_SWAP:
+      case Route::COLLECTION_SPLIT:
         operation = MetricOperation::COLLECTIONS; break;
       case Route::REPLICATION_STATUS: case Route::REPLICATION_WATCH:
       case Route::REPLICATION_SNAPSHOT: case Route::REPLICATION_FILE:
@@ -954,7 +956,7 @@ private:
     }
 
     // Hands the batch's admission slot back as soon as it is indexed; done()
-    // follows in stream order.  If the handoff fails, completion frees the slot.
+    // follows.  If the handoff fails, completion frees the slot.
     void indexed(bool ok) noexcept {
       try {
         net::post(session_->stream_.get_executor(),
@@ -1345,7 +1347,8 @@ private:
       auto slash = target.find('/', 9);
       target = slash == std::string_view::npos ? std::string_view{} : target.substr(slash);
     }
-    if (target == "/collections/_create" || target == "/collections/_delete" || target == "/collections/_rename" || target == "/collections/_swap") return true;
+    if (target == "/collections/_create" || target == "/collections/_delete" || target == "/collections/_rename" || target == "/collections/_swap" ||
+        target == "/collections/_split") return true;
     std::string coll, id;
     if (method == http::verb::delete_) return parseDocPath(target, coll, id);
     if (method != http::verb::post) return false;
@@ -1756,6 +1759,7 @@ private:
   // update and replica waits always act in the caller's own tenant.
   static bool tenantRoute(Route route) {
     return route == Route::COLLECTION_LIST || route == Route::COLLECTION_CREATE || route == Route::COLLECTION_DELETE || route == Route::COLLECTION_RENAME || route == Route::COLLECTION_SWAP ||
+           route == Route::COLLECTION_SPLIT ||
            route == Route::STATS || route == Route::SCHEMA || route == Route::REPLICATION_SNAPSHOT ||
            route == Route::REPLICATION_FILE;
   }
@@ -1799,6 +1803,8 @@ private:
       m.route = Route::COLLECTION_RENAME; m.allow = "POST";
     } else if (target == "/collections/_swap") {
       m.route = Route::COLLECTION_SWAP; m.allow = "POST";
+    } else if (target == "/collections/_split") {
+      m.route = Route::COLLECTION_SPLIT; m.allow = "POST";
     } else if (target == "/collections/_delete") {
       m.route = Route::COLLECTION_DELETE; m.allow = "POST";
     } else if (parseDocPath(target, m.coll, m.file)) {
@@ -1991,6 +1997,7 @@ private:
         break;
       case Route::COLLECTION_RENAME: handleCollectionNames<false>(std::move(req.body())); break;
       case Route::COLLECTION_SWAP: handleCollectionNames<true>(std::move(req.body())); break;
+      case Route::COLLECTION_SPLIT: handleCollectionSplit(std::move(req.body())); break;
       case Route::COLLECTION_DELETE:
         handleCollectionDelete(req.body());
         break;
@@ -2756,6 +2763,37 @@ private:
         else self->node_.renameCollection(first, second);
         Response response{first.name, second.name};
         if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize collection mapping response");
+      } catch (const std::exception& e) { failure = classifyException(e, ErrorKind::INTERNAL); }
+      net::post(self->stream_.get_executor(), [self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
+        if (failure) self->respondError(*failure);
+        else self->respondJson(http::status::ok, std::move(body));
+      });
+    });
+  }
+
+  void handleCollectionSplit(std::string body) {
+    struct State {
+      std::string body;
+      std::string tenant;
+      std::pmr::monotonic_buffer_resource resource;
+      api::SplitCollectionRequest request;
+    };
+    auto state = std::make_shared<State>();
+    state->body = std::move(body);
+    try {
+      std::string error;
+      if (!api::read_json(state->request, state->body, state->resource, &error)) throw RequestError(error, "invalid_json");
+      state->tenant = adminTarget(state->request.tenant, state->request.from).tenant;
+      state->request.tenant = state->tenant;
+    } catch (const std::exception& e) { respondException(e, ErrorKind::INVALID_REQUEST); return; }
+    auto pin = makeShardPin();
+    node_.getControlExecutor().enqueue([self = shared_from_this(), state, pin] {
+      std::string out;
+      std::optional<ErrorInfo> failure;
+      try {
+        std::pmr::monotonic_buffer_resource arena;
+        auto response = self->node_.splitCollection(state->request, arena);
+        if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize split response");
       } catch (const std::exception& e) { failure = classifyException(e, ErrorKind::INTERNAL); }
       net::post(self->stream_.get_executor(), [self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
         if (failure) self->respondError(*failure);
@@ -4171,7 +4209,7 @@ private:
     return true;
   }
 
-  // A batch is indexed: its slot admits the next one while its completion
+  // A batch is indexed: its slot admits the next one while its result
   // waits for the batches before it.  A failed batch keeps its slot and halts
   // admission; its completion ends the stream.
   void onStreamBatchIndexed(const std::shared_ptr<HttpStreamUpdateState>& state,

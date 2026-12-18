@@ -48,6 +48,7 @@ inline bool logicalConsumesDomain(const Query& query, DomainConsumer match) {
       return match == DomainConsumer::ANY && static_cast<const PluginQueryBase&>(query).logicalConsumesDomain();
     case QueryKind::TERM:
     case QueryKind::PHRASE:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::FUZZY:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::AUTOMATON:
@@ -117,6 +118,7 @@ inline Query::ScoreProfile scoreProfile(const Query& query) {
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FUZZY:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::KNN:
     case QueryKind::NONE:
     case QueryKind::MIN_SCORE:
@@ -153,6 +155,7 @@ inline bool canOmitWeightForCacheFirstMembership(const Query& query) {
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FUZZY:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
@@ -200,6 +203,7 @@ inline bool exactDomainIdentity(const Query& query) {
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::DIS_MAX:
     case QueryKind::FUZZY:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
@@ -252,6 +256,7 @@ inline bool directCountAvailable(const Query& query, IndexReader& reader) {
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FORCE_PREPARE:
     case QueryKind::FUZZY:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
@@ -313,6 +318,7 @@ inline Query::VerificationWork membershipVerificationWork(const Query& query) {
           *static_cast<const DisMaxQuery&>(query).getMembership());
     case QueryKind::FORCE_PREPARE:
     case QueryKind::FUZZY:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:

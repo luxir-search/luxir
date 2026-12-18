@@ -72,6 +72,7 @@ struct GeoBoxQuery; struct GeoDistanceQuery; struct GeoLatLon; struct GeoRing; s
 struct DisMaxQuery; struct PluginQuery; struct PluginOp;
 struct SparseQuery;
 struct RankFeatureQuery;
+struct MatchPhrasePrefixQuery;
 struct Warning; struct Error;
 struct ExecutionProfile; struct ExecutionProfileOp; struct ExecutionProfilePiece;
 struct TermFilter; struct FieldFacet; struct CalendarGap; struct RangeFacet; struct QueryBucket; struct QueryFacet;
@@ -141,9 +142,11 @@ enum class DocFormat { DEFAULT = 0, ROWS = 1, COLUMNS = 2, ADAPTIVE = 3 };
 enum class RequestFlagBit { DATE_MODE_LOW_BIT = 0, DATE_MODE_HIGH_BIT = 1, INT64_STR_BIT = 2, ESTIMATE_COUNT_BIT = 3, DECIMAL_SCALED_BIT = 4 };
 enum class ResponseFormat { ENVELOPE = 0, DOCS = 1 };
 enum class SelectionMode { ANY = 0, ALL = 1 };
+enum class FuzzyRewrite { TOP_TERMS_BLENDED_FREQS = 0, TOP_TERMS = 1, TOP_TERMS_BOOST = 2, CONSTANT_SCORE = 3 };
+BOOST_DESCRIBE_ENUM(FuzzyRewrite, TOP_TERMS_BLENDED_FREQS, TOP_TERMS, TOP_TERMS_BOOST, CONSTANT_SCORE)
 namespace FieldDef_ {
 enum class FieldClass { STRING = 0, TEXT = 1, INT = 2, FLOAT = 3, DOUBLE = 4, ID = 6, VECTOR = 7, DATE = 8, GEO_POINT = 9, SPARSE_VECTOR = 10, BOOLEAN = 11, IP = 12, DECIMAL = 13, NESTED = 14,
-                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20 };
+                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20, LOCAL_DATE = 21 };
 enum class MultiMode { SINGLE = 0, DEFAULT = 1, SET = 2, ARRAY = 3 };
 enum class IndexMode { NONE = 0, MATCH = 1, RANGE = 2 };
 enum class LongTerms { TRUNCATE = 0, REJECT = 1, HASH128 = 2 };
@@ -208,9 +211,13 @@ struct RegexQuery {
 struct FuzzyQuery {
   std::string_view field;
   std::string_view term;
+  std::optional<std::string_view> fuzziness;
   std::optional<std::int32_t> max_edits;
   std::optional<std::int32_t> prefix_length;
   int32_t max_expansions = 0;
+  FuzzyRewrite rewrite = FuzzyRewrite::TOP_TERMS_BLENDED_FREQS;
+  int32_t rewrite_size = 0;
+  std::optional<bool> transpositions;
 };
 struct PhraseQuery {
   std::string_view field;
@@ -221,6 +228,12 @@ struct PhraseQuery {
   int32_t slop = 0;
   std::span<const std::int32_t> positions;
   std::string_view analyzer;
+};
+struct MatchPhrasePrefixQuery {
+  std::string_view field;
+  std::string_view text;
+  int32_t slop = 0;
+  int32_t max_expansions = 0;
 };
 struct AllReplicas {};
 struct ReplicaRequirement { std::variant<std::monostate, uint32_t, AllReplicas> kind; };
@@ -1098,6 +1111,10 @@ struct RenameCollectionRequest { std::string_view from; std::string_view to; std
 struct RenameCollectionResponse { std::string_view from; std::string_view to; };
 struct SwapCollectionsRequest { std::string_view a; std::string_view b; std::string_view tenant; };
 struct SwapCollectionsResponse { std::string_view a; std::string_view b; };
+struct SplitCollectionRequest {
+  std::string_view from; std::span<const std::string_view> to; std::string_view tenant; uint32_t parts = 0; };
+struct SplitCollectionPart { uint64_t docs = 0; std::string_view name; uint32_t segments = 0; };
+struct SplitCollectionResponse { std::string_view from; std::span<const SplitCollectionPart> parts; };
 struct DeleteCollectionRequest { std::string_view name; std::string_view tenant; };
 struct DeleteCollectionResponse { std::string_view name; };
 struct ListCollectionsResponse { std::span<const std::string_view> collections; };
@@ -1129,11 +1146,13 @@ struct Collapse {
   std::span<const SortSpec> sort;
   bool get_count = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
+  std::string_view owner;
 };
 struct Diversify {
   std::span<const std::string_view> field;
   Collapse_::MissingPolicy missing = Collapse_::MissingPolicy::EXPAND;
   std::optional<int64_t> max_per_key;
+  std::string_view owner;
 };
 struct TopDocs {                                                 // all indirect/span/opt-scalar
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
@@ -1152,8 +1171,11 @@ struct TopDocs {                                                 // all indirect
   DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
+  bool get_matched_queries = false;
+  bool include_named_queries_score = false;
 };
 struct Fusion {                                                  // needs TopDocs, RrfFusion, LinearFusion
+  map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
   map_view<std::string_view, TopDocs> sources;
   std::span<const Filter> filter;
   std::optional<std::int64_t> limit;
@@ -1168,6 +1190,8 @@ struct Fusion {                                                  // needs TopDoc
   DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
+  bool get_matched_queries = false;
+  bool include_named_queries_score = false;
 };
 struct Domain {
   std::optional<std::string_view> from_match;
@@ -1189,8 +1213,17 @@ struct TermFilter {
   uint32_t partition = 0;
   uint32_t num_partitions = 0;
 };
+struct CompositeSource {
+  using SortDir = luxir::api::SortSpec_::SortDir;
+  std::string_view field;
+  double interval = 0;
+  double offset = 0;
+  SortDir order = SortDir::UNKNOWN;
+  bool missing_bucket = false;
+};
 struct FieldFacet {
   std::optional<FieldFacet_::CountUnit> count_unit;
+  std::span<const CompositeSource> sources;
   ::hpp_proto::optional_indirect_view<Collapse> count_distinct;
   std::string_view field;
   std::optional<std::int64_t> limit;
@@ -1199,8 +1232,10 @@ struct FieldFacet {
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
   ::hpp_proto::optional_indirect_view<Val> selected;
   std::optional<TermFilter> term_filter;
+  ::hpp_proto::optional_indirect_view<Val> after;
   SelectionMode selection_mode = SelectionMode::ANY;
   bool missing = false;
+  bool other_count = false;
 };
 struct QueryBucket {
   std::string_view name;
@@ -1269,6 +1304,7 @@ struct FacetResult {                                           // needs Column (
   std::optional<std::int64_t> missing;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> ops;
   int64_t offset = 0;
+  std::optional<std::int64_t> other_count;
 };
 struct Val {                                                   // needs Map,ArrVal,Arr*,Vector,ArrVector,DocList,FacetResult
   std::variant<std::monostate, google::protobuf::NullValue, std::string_view, std::int64_t,
@@ -1355,9 +1391,14 @@ struct Match {
   std::string_view field;
   std::string_view analyzer;
   ::hpp_proto::optional_indirect_view<Val> val;
+  std::optional<std::string_view> fuzziness;
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
   int32_t min_match = 0;
   bool case_insensitive = false;
+  std::optional<std::int32_t> prefix_length;
+  std::optional<std::int32_t> max_expansions;
+  std::optional<FuzzyRewrite> fuzzy_rewrite;
+  std::optional<bool> transpositions;
 };
 struct AnyOfQuery {
   std::string_view field;
@@ -1485,7 +1526,7 @@ struct Query {                                                 // needs Match,An
                ConstantScoreQuery, PrefixQuery, FuzzyQuery, SimpleQuery, RangeQuery, ExprQuery,
                GeoBoxQuery, GeoDistanceQuery, BoostQuery, RescoreQuery, WildcardQuery, RegexQuery,
                AnyOfQuery, MultiMatchQuery, GeoPolygonQuery, DisMaxQuery, PluginQuery, ToParentQuery, SparseQuery,
-               RankFeatureQuery>
+               RankFeatureQuery, MatchPhrasePrefixQuery>
       kind;
 };
 struct UpdateRequest {                                         // needs CommitParams
@@ -1529,6 +1570,7 @@ LUXIR_TD(PrefixQuery) LUXIR_TD(WildcardQuery) LUXIR_TD(RegexQuery) LUXIR_TD(Fuzz
 LUXIR_TD(GeoBoxQuery) LUXIR_TD(GeoDistanceQuery) LUXIR_TD(GeoLatLon) LUXIR_TD(GeoRing) LUXIR_TD(GeoPolygon) LUXIR_TD(GeoPolygonQuery) LUXIR_TD(ExprQuery) LUXIR_TD(WeightedField) LUXIR_TD(PhraseOptions) LUXIR_TD(MultiMatchQuery) LUXIR_TD(DisMaxQuery) LUXIR_TD(PluginQuery) LUXIR_TD(PluginOp)
 LUXIR_TD(SparseQuery) LUXIR_TD(RankFeatureQuery) LUXIR_TD(RankFeatureSaturation)
 LUXIR_TD(RankFeatureLog) LUXIR_TD(RankFeatureSigmoid)
+LUXIR_TD(MatchPhrasePrefixQuery)
 LUXIR_TD(Warning) LUXIR_TD(Error) LUXIR_TD(ExecutionProfile) LUXIR_TD(ExecutionProfileOp)
 LUXIR_TD(ExecutionProfilePiece) LUXIR_TD(TermFilter) LUXIR_TD(FieldFacet) LUXIR_TD(CalendarGap) LUXIR_TD(RangeFacet)
 LUXIR_TD(QueryBucket) LUXIR_TD(QueryFacet)
@@ -1546,6 +1588,7 @@ LUXIR_TD(SchemaRequest) LUXIR_TD(SchemaResponse) LUXIR_TD(UpdateResponse_::DocEr
 LUXIR_TD(KnnQuery_::Ivf) LUXIR_TD(SchemaDef_::IndexSort) LUXIR_TD(SchemaDef_::IndexSort_::Key)
 LUXIR_TD(CreateCollectionRequest) LUXIR_TD(CreateCollectionResponse)
 LUXIR_TD(RenameCollectionRequest) LUXIR_TD(RenameCollectionResponse) LUXIR_TD(SwapCollectionsRequest) LUXIR_TD(SwapCollectionsResponse)
+LUXIR_TD(SplitCollectionRequest) LUXIR_TD(SplitCollectionPart) LUXIR_TD(SplitCollectionResponse)
 LUXIR_TD(DeleteCollectionRequest) LUXIR_TD(DeleteCollectionResponse) LUXIR_TD(ListCollectionsResponse)
 LUXIR_TD(ReplicationStatus) LUXIR_TD(ReplicationCollectionStatus) LUXIR_TD(FollowerStatus) LUXIR_TD(StatsRequest) LUXIR_TD(StatsResponse) LUXIR_TD(OutcomeStats) LUXIR_TD(CollectionActivityStats) LUXIR_TD(StatsTotals) LUXIR_TD(CollectionStats)
 LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
@@ -1579,6 +1622,7 @@ LUXIR_ENTRY(RangeQuery) LUXIR_ENTRY(GeoBoxQuery) LUXIR_ENTRY(GeoDistanceQuery) L
 LUXIR_ENTRY(WeightedField) LUXIR_ENTRY(PhraseOptions) LUXIR_ENTRY(MultiMatchQuery) LUXIR_ENTRY(DisMaxQuery) LUXIR_ENTRY(PluginQuery) LUXIR_ENTRY(PluginOp)
 LUXIR_ENTRY(SparseQuery) LUXIR_ENTRY(RankFeatureQuery) LUXIR_ENTRY(RankFeatureSaturation)
 LUXIR_ENTRY(RankFeatureLog) LUXIR_ENTRY(RankFeatureSigmoid)
+LUXIR_ENTRY(MatchPhrasePrefixQuery)
 LUXIR_ENTRY(Warning) LUXIR_ENTRY(Error) LUXIR_ENTRY(ExecutionProfile) LUXIR_ENTRY(ExecutionProfileOp)
 LUXIR_ENTRY(ExecutionProfilePiece) LUXIR_ENTRY(TermFilter) LUXIR_ENTRY(FieldFacet)
 LUXIR_ENTRY(CalendarGap) LUXIR_ENTRY(RangeFacet) LUXIR_ENTRY(QueryBucket) LUXIR_ENTRY(QueryFacet)
@@ -1596,6 +1640,7 @@ LUXIR_ENTRY(VectorAnnDef)
 LUXIR_ENTRY(MergePolicyDef) LUXIR_ENTRY(SchemaDef) LUXIR_ENTRY(SchemaRequest) LUXIR_ENTRY(SchemaResponse)
 LUXIR_ENTRY(CreateCollectionRequest) LUXIR_ENTRY(CreateCollectionResponse)
 LUXIR_ENTRY(RenameCollectionRequest) LUXIR_ENTRY(RenameCollectionResponse) LUXIR_ENTRY(SwapCollectionsRequest) LUXIR_ENTRY(SwapCollectionsResponse)
+LUXIR_ENTRY(SplitCollectionRequest) LUXIR_ENTRY(SplitCollectionPart) LUXIR_ENTRY(SplitCollectionResponse)
 LUXIR_ENTRY(DeleteCollectionRequest) LUXIR_ENTRY(DeleteCollectionResponse)
 LUXIR_ENTRY(ListCollectionsResponse)
 LUXIR_ENTRY(ListTenantsResponse)

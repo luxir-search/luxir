@@ -294,6 +294,29 @@ remote store an open is a series of round trips, so this keeps a restart from
 growing with the number of collections times the store's latency. With
 `--store.verify-on-open=full` they open one at a time.
 
+On cached storage (the `cache` storage layer), an exact (flat) kNN scan never
+pins a vector column whole. A scan that reads most of the vectors pins windows
+of `--knn.scan-window-bytes` (default `8MB`, rounded down to whole vectors) in
+turn and advises the windows of the next `--knn.scan-ahead-bytes` (default
+`64MB`) while it scores, so their fills run together. A window is released when
+the next one loads, so a scanning thread pins one window per segment. A filtered
+scan that reads fewer than half of the vectors advises and pins only the vectors
+it reads. This bounds what a request pins and what a selective search fills;
+how long filled bytes stay resident is up to the cache. Mapped and RAM files
+are scanned in place.
+
+The exact rescoring of approximate (IVF) candidates on cached storage reads its
+candidates' vectors of every segment together: each of its two stages waits on
+one read round whatever the number of segments, and the first stage also asks
+for the vectors the second most likely needs, so that the second usually finds
+them resident. A stage whose vectors span more than
+`--knn.rescore-round-bytes` of cache chunks (default `64MB`), or than the
+request's pin limit, reads them in consecutive rounds of at most that much,
+releasing each before the next, which bounds what the rescore pins. Where a
+segment's candidates cover at least half of its column's chunks, the rescore
+reads them window by window, as a scan does, instead of vector by vector.
+These settings never change results.
+
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older
 commit gets a full window. It defaults to 0 on exclusive stores and 300000
@@ -478,6 +501,41 @@ error), the name stays unavailable
 with the recorded error and the delete can simply be retried. Deleting a
 collection that failed to load at startup is also the supported way to clear
 its broken on-disk state.
+
+### Splitting a collection
+
+`POST /collections/_split` (gRPC `luxir.Admin/SplitCollection`) divides a
+collection's documents among new collections of the same tenant, so a
+collection that keeps growing can be served, merged and retired in parts, or
+handed to other nodes:
+
+```sh
+curl -s localhost:9400/collections/_split -d '{"from":"logs","parts":2}'
+```
+
+```json
+{"from":"logs","parts":[{"name":"logs_0","docs":5120344,"segments":7},{"name":"logs_1","docs":5098771,"segments":8}]}
+```
+
+`parts` names the new collections `<from>_0`, `<from>_1`, and so on; `to`
+names them explicitly instead. Every name must be free. Either all parts are
+created or none is.
+
+- The source commits first, and the parts hold exactly that commit. The source
+  is not changed: delete it, or keep it, when the parts are in place. Updates
+  it accepts after the split began are in no part, so stop writing to it first.
+- Each part receives whole segments, largest first, each to the part with the
+  fewest documents so far. The collection needs at least as many segments with
+  documents as there are parts. Segment files are linked, not copied, on
+  backends that support hard links, so a split takes about as long as a commit
+  and needs no extra space until the parts merge.
+- A part keeps the source's schema and continues its update versions; it is
+  an ordinary collection and accepts updates, schema changes and merges of its
+  own.
+- Which part holds a document depends on the segment it landed in, not on its
+  ID. Use a segment split for data that is no longer updated (logs, events,
+  closed periods), or send each later update or delete to every part.
+- A follower downloads each part in full, since it is a new collection.
 
 ## Visibility policy
 
@@ -840,7 +898,9 @@ the response correlates directly with a directory listing: each segment's
 are the sortable strings embedded in filenames (segment `s0a` with `live_gen`
 `01` has its deletes in `s0a__L01`). These strings sort in generation order,
 and an absent field means none. `schema_gen`, `index_gen`, `core_gen`, and
-`update_version` are numeric. The `commit_<index_gen>.<epoch>` manifest selected
+`update_version` are numeric. `update_version` is a high-water mark: the
+highest update version the commit reflects, which does not imply that every
+lower-versioned update is in it. The `commit_<index_gen>.<epoch>` manifest selected
 by `STATE` references an immutable `schema_0.0.<local>.<epoch>` file in the
 incarnation. Schema files contain the authored definition and field introduction
 history, with the same length/xxh3 footer as manifests. They participate in the
@@ -1036,6 +1096,23 @@ workers.
 ./luxir --server.workers=2
 ```
 
+Searches run ahead of indexing for idle workers, but a vector index build
+(IVF training and encoding) or a merge spreads over every worker, and its tasks
+keep their threads until they finish. While searches are running,
+`--indexing.background-threads` caps the threads such a job uses, its own
+included; helpers past the cap leave at their next unit of work (a slice of
+rows, a merge batch) and hand their workers back to the searches. Once no
+search has run for 250 ms the job widens to every worker again, so an
+ingest-only node builds and merges at full speed. The default (`0`) is half of
+`--server.workers`, at least one; `-1` never narrows. Every job always keeps
+its own thread, so concurrent jobs in several collections can together exceed
+the cap by one thread each. A narrowed build or merge takes longer: it trades
+build time for search latency.
+
+```bash
+./luxir --indexing.background-threads=2
+```
+
 HTTP searches with `max_parallel: 0` (the default) start on the receiving
 connection thread and adaptively use idle cores after earning work credit.
 `1` runs serially on an arena worker, keeping an expensive query off its
@@ -1160,6 +1237,13 @@ the node unlimited. The resolved values are logged at startup.
 - Lower `indexing.max-inverter-ram-mb` to trade merge work for flush latency and
   peak RSS: smaller flushes land sooner and cost less at once, at the price of
   more segments to merge.
+- `indexing.parallel-update-chunk-docs` (default 250) and
+  `indexing.parallel-update-max-chunks` (default 8) let one large update
+  request use several cores: a request that is not `all_or_none` and has at
+  least twice the chunk size is split into up to that many chunks, each indexed
+  into its own inverter in parallel. Every copy of an id stays in one chunk, so
+  results are the same as indexing the request whole. Each chunk flushes to its
+  own segment, so splitting adds merge work; `0` chunk docs turns it off.
 - A merge that cannot reserve its memory waits and asks indexing to give some
   back, but never more than half of `indexing.max-ram-mb`: idle inverters are
   flushed for it only while indexing holds more than that half, and only an

@@ -32,6 +32,7 @@ private:
   const char* valuesData;                     // Pointer to concatenated string data
   InputFile* valuesInput;                     // File holding valuesData (for read-ahead)
   size_t valuesFileOffset;                    // Offset of valuesData in valuesInput
+  std::optional<ReadPart> valuesRead;         // Set when the values are deferred: valuesData is null
   MonoReader endValueRanks;    // per-doc -> end value rank (multi-valued only)
   MonoReader endOffsetReader;  // per-value -> end byte offset (variable-size only)
   MonoReader owners;           // per-value rank -> owning docId (multi-valued reverse map; vectors only)
@@ -51,7 +52,12 @@ private:
   ColumnRange* window = nullptr;
 
 public:
-  StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr)
+  /// deferValues leaves the value bytes of a fixed-stride column on a cached
+  /// image unpinned (deferredValues()), where pinning the part would fill the
+  /// whole column: the caller pins subranges of valuesPart() itself. It does
+  /// nothing on a direct image (RAM, a mapping).
+  StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr,
+               bool deferValues = false)
       : docs(reader, fieldInfo),
         valueKind(fieldInfo.type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0),
@@ -76,6 +82,10 @@ public:
     if (input && !dictionary) {
       window = input;
       window->bind(reader.core().part(bytes->values, valueKind));
+      valuesData = nullptr;
+    } else if (deferValues && !dictionary && !bytes->endOffsets && fieldInfo.bytesStride() > 0
+               && reader.core().isCached(bytes->values)) {
+      valuesRead.emplace(reader.core().part(bytes->values, valueKind));
       valuesData = nullptr;
     } else {
       valuesData = reader.core().slice(bytes->values, valueKind).data();
@@ -260,6 +270,11 @@ public:
   MonoReader* ownerIndex() {
     return owners ? &owners : nullptr;
   }
+
+  /// True when the value bytes were not pinned (see the constructor).
+  bool deferredValues() const { return valuesRead.has_value(); }
+  /// Deferred columns: the values part, whose subranges the caller pins.
+  const ReadPart& valuesPart() const { return *valuesRead; }
 
   /// The file holding the value bytes and their offset in it, for read-ahead.
   InputFile* valuesFile() const { return valuesInput; }

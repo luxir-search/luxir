@@ -8,6 +8,7 @@
 #include <memory_resource>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "luxir/index/UpdateMessage.h"
@@ -32,8 +33,9 @@ private:
   std::unique_ptr<ResponseProto> ownedResponse;
   ResponseProto* response = nullptr;
   // The response is NON-OWNING; its message data (request_id, error strings, ids) and the
-  // variable-count errors/ids arrays are backed by this monotonic arena. Update processing
-  // for one message is single-threaded, so a plain monotonic resource suffices.
+  // variable-count errors/ids arrays are backed by this monotonic arena. Only the thread
+  // handling the message writes it (a split message's chunks buffer their outcomes and
+  // merge them afterwards), so a plain monotonic resource suffices.
   std::unique_ptr<std::pmr::monotonic_buffer_resource> mr_ = std::make_unique<std::pmr::monotonic_buffer_resource>();
   luxir::api::build::SpanBuilder<DocError> errors_{*mr_};
   luxir::api::build::SpanBuilder<std::string_view> ids_{*mr_};
@@ -62,9 +64,12 @@ public:
   // The update's slot in the node's in-flight table, from admission until
   // takeCompletion() (or the message's destruction).
   InflightRegistry::Entry inflight;
+  // The clock NOW-relative date values resolve against; the current time
+  // unless the caller supplies one.
   const int64_t dateMathNowEpochMillis;
-  explicit ProtoUpdateMessage(const RequestProto* req)
-    : req(req), dateMathNowEpochMillis(currentEpochMillis()) {
+  explicit ProtoUpdateMessage(const RequestProto* req,
+                              std::optional<int64_t> forcedDateMathNowEpochMillis = std::nullopt)
+    : req(req), dateMathNowEpochMillis(forcedDateMathNowEpochMillis.value_or(currentEpochMillis())) {
     if (req->commit.has_value()) {
       commit = COMMIT;
       const auto& params = *req->commit;

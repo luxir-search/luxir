@@ -217,7 +217,22 @@ struct IndexConfig {
   // Resolved by LuxirConfig::resolveRamBudgets().
   int64_t max_ram_mb = -1;
   int64_t pressure_flush_floor_mb = 4;           // min idle-inverter size to shed when over the shared cap
+  // Intra-request parallelism: a large update message is split into chunks of at
+  // least this many docs indexed in parallel, at most parallel_update_max_chunks.
+  // See IndexWriter::parallelUpdateChunkDocs.  0 disables splitting.
+  int64_t parallel_update_chunk_docs = 250;
+  int parallel_update_max_chunks = 8;
   int merge_factor = 10;
+  // Threads a vector index build or a merge may use while searches are
+  // running (its own thread included); with no search in the last 250 ms it
+  // uses every worker. 0 = auto: half of server.workers, at least 1. -1 =
+  // never narrowed. See BackgroundGate.
+  int background_threads = 0;
+  int resolveBackgroundThreads(int workers) const {
+    if (background_threads < 0) return 0;
+    if (background_threads > 0) return background_threads;
+    return std::max(1, workers / 2);
+  }
   // The membership filter flushes and merges write over each segment's ids
   // (reader/IdFilter.h): none, bloom, fuse8 or fuse16. Each segment records its
   // own choice, so changing it needs no reindex and merges move segments to it.
@@ -306,6 +321,22 @@ struct SearchConfig {
   int32_t multiterm_min_prefix_length = 0;
 };
 
+struct KnnConfig {
+  // A flat (exact) kNN scan that reads most of a vector column on cached
+  // storage reads it in windows of scan_window_bytes, rounded down to whole
+  // vectors, and advises the windows of the next scan_ahead_bytes while it
+  // scores. Mapped and RAM files are scanned in place. Applied to
+  // KnnQuery::tuning.scanWindowBytes and scanAheadBytes; they never change results.
+  int64_t scan_window_bytes = 8 * 1024 * 1024;
+  int64_t scan_ahead_bytes = 64 * 1024 * 1024;
+  // The exact rescoring of approximate (IVF) candidates on cached storage
+  // reads a stage's candidate vectors of every segment in one round, in
+  // rounds of at most this many bytes of cache chunks (at least one read),
+  // each released before the next. Applied to
+  // KnnQuery::tuning.rescoreRoundBytes; it never changes results.
+  int64_t rescore_round_bytes = 64 * 1024 * 1024;
+};
+
 struct ReplicationConfig {
   int64_t pin_idle_timeout_ms = 60'000;
   uint64_t pin_retained_bytes = 1024ULL * 1024 * 1024;
@@ -375,6 +406,7 @@ struct LuxirConfig {
   IndexConfig index;
   IngestConfig ingest;
   SearchConfig search;
+  KnnConfig knn;
 
   /// Register common CLI options on an app, bound to this config's fields.
   void addOptions(CLI::App& app);
@@ -388,7 +420,8 @@ struct LuxirConfig {
   /// Normalize and validate config after parsing.
   void normalize();
 
-  /// Apply non-node settings (spdlog level and format, logs::settings()). Call after parse.
+  /// Apply non-node settings (spdlog level and format, logs::settings(), process-wide
+  /// kNN tuning). Call after parse.
   void apply() const;
 };
 

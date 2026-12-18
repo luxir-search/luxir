@@ -7,6 +7,7 @@
 #include "luxir/util/TaskWork.h"
 #include "luxir/util/LoadSignal.h"
 #include "luxir/server/Collections.h"
+#include "luxir/query/KnnTuning.h"
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -379,6 +380,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->default_val(index.merge_factor)
       ->check(CLI::PositiveNumber)
       ->check(CLI::Range(2, (std::numeric_limits<int>::max)()));
+  app.add_option("--indexing.background-threads", index.background_threads,
+                 "Threads a vector index build or a merge may use while searches are running, "
+                 "its own included; every worker when no search ran in the last 250 ms "
+                 "(0 = half of --server.workers, at least 1; -1 = never narrowed)")
+      ->default_val(index.background_threads)
+      ->check(CLI::Range(-1, (std::numeric_limits<int>::max)()));
   app.add_flag("--indexing.source-default,!--no-indexing.source-default", index.source_default,
                "Keep every document as submitted (the _source_ stored resource) in new collections "
                "whose schema does not declare _source_; existing collections are unaffected")
@@ -390,6 +397,15 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--indexing.pressure-flush-floor-mb", index.pressure_flush_floor_mb,
                  "Min idle-inverter size (MiB) to flush when over the shared indexing RAM cap")
       ->default_val(index.pressure_flush_floor_mb)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--indexing.parallel-update-chunk-docs", index.parallel_update_chunk_docs,
+                 "Split an update request of at least twice this many docs into chunks indexed in "
+                 "parallel (0 = never split)")
+      ->default_val(index.parallel_update_chunk_docs)
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--indexing.parallel-update-max-chunks", index.parallel_update_max_chunks,
+                 "Max chunks one update request is split into")
+      ->default_val(index.parallel_update_max_chunks)
       ->check(CLI::PositiveNumber);
 
   app.add_option("--indexing.id-filter", index.id_filter,
@@ -476,6 +492,24 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "type-ahead keystrokes shorter than N are rejected (0 = off, default)")
       ->default_val(search.multiterm_min_prefix_length)
       ->check(CLI::NonNegativeNumber);
+  app.add_option("--knn.scan-window-bytes", knn.scan_window_bytes,
+                 "Flat kNN scans read a vector column on cached storage in windows of this size, "
+                 "whole vectors")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("8MB");
+  app.add_option("--knn.scan-ahead-bytes", knn.scan_ahead_bytes,
+                 "Flat kNN scans advise this many bytes of a vector column on cached storage "
+                 "ahead of the window they score")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("64MB");
+  app.add_option("--knn.rescore-round-bytes", knn.rescore_round_bytes,
+                 "The exact rescore of approximate kNN candidates on cached storage reads their "
+                 "vectors in rounds of at most this many bytes")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("64MB");
 }
 
 void LuxirConfig::resolveRamBudgets() {
@@ -570,6 +604,8 @@ void LuxirConfig::apply() const {
   settings.slowIndexMs = log.slow_index_ms;
   settings.slowStorageMs = log.slow_storage_ms;
   settings.rateLimitMs = log.rate_limit_ms;
+  setKnnScanWindows(knn.scan_window_bytes, knn.scan_ahead_bytes);
+  setKnnRescoreRoundBytes(knn.rescore_round_bytes);
 }
 
 } // namespace luxir

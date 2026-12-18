@@ -98,6 +98,8 @@ one.
 | `count_limit` | Match count: unset or `0` omits `found`; `-1` counts exactly; `-2` permits an estimate; positive `N` permits a lower bound at `N`. |
 | `get_scores` | Add `_score_` to every returned document. |
 | `min_score` | Minimum relevance score. Documents scoring below it do not match; see [Minimum score](#minimum-score). |
+| `get_matched_queries` | Add `_matched_queries_`, the names of the `_name`d clauses each document matches; see [Named queries](query-reference.md#named-queries). |
+| `include_named_queries_score` | With `get_matched_queries`, make `_matched_queries_` a map from name to that clause's score. |
 | `fields` | Fields to retrieve. Omitted: every retrievable field. |
 | `sort` | One sort clause or a list of them. Absent means relevance order. |
 | `batch_size` | Maximum documents in one streaming response batch. |
@@ -641,7 +643,7 @@ clauses, filters, fusion sources, or another query wrapper.
 | Phrase | `{"phrase":{"field":"title_t","text":"way of kings","slop":0}}` | Position-aware; see the [query language](query-language.md#terms-and-phrases) for slop semantics. |
 | Range | `{"range":{"field":"year_i","gte":1960,"lt":1970}}` | Numeric, date, string, ID, or text term ranges. |
 | Prefix | `{"prefix":{"field":"title_t","prefix":"king"}}` | Term prefix, not a general wildcard. |
-| Fuzzy | `{"fuzzy":{"field":"author_s","term":"Sandersen","max_edits":1}}` | Closest-term rewrite; `max_expansions` defaults to `50`. |
+| Fuzzy | `{"fuzzy":{"field":"author_s","term":"Sandersen","fuzziness":"AUTO"}}` | Closest-term rewrite in code points with transpositions; `max_expansions` defaults to `50`. |
 | Boolean | `{"boolean":{"required":[...],"filter":[...],"optional":[...],"prohibited":[...],"min_match":1}}` | Uniform composition of scoring and non-scoring clauses. |
 | Constant score | `{"constant_score":{"query":...,"score":1.0}}` | Replaces child scores without changing its match set. |
 | Boost | `{"boost":{"query":...,"boost":2.0}}` | Multiplies child scores. A numeric `boost` sibling is input sugar. |
@@ -837,8 +839,13 @@ to its following value. The function spellings remain available:
   one or zero for a present or missing scalar). `count` also takes STRING, ID
   and GEO_POINT fields; for STRING and ID, indexed or column-only, it counts a
   document's stored values without reading them. It is the only function that
-  takes a STRING or ID field inside an expression. `sum(count(tags_ss))`
-  counts every value in a bucket, like Elasticsearch `value_count`. Integers
+  takes a STRING or ID field inside an expression. The aggregate
+  `value_count(tags_ss)` counts the values in a bucket like Elasticsearch
+  `value_count`, without evaluating `count` per document; unlike `count`, it
+  counts a value repeated in one document's STRING, ID or IP array once (see
+  [expression metrics](faceting.md#expression-metrics)). `sum(count(tags_ss))`
+  over a bare field counts every stored value, repeats included, on the same
+  native value-count path. Integers
   add exactly. A `sum` that overflows makes that document's value missing,
   and a floating `avg` that overflows double is an evaluation error; `sum`
   rejects DATE arrays. A composed array-valued root must use an explicit
@@ -981,6 +988,10 @@ of that batch, while a named column is always present. A field both named
 and matched by a pattern is returned once, so `"fields": ["id", "*"]` returns
 `id` and everything else. `_score_` is requested explicitly (`get_scores`)
 and is a column except under `rows`.
+`_matched_queries_` ([named queries](query-reference.md#named-queries)) is
+requested with `get_matched_queries`: a list of clause names (with
+`include_named_queries_score`, a name-to-score map), placed like any other
+field and without a value for a document matching no named clause.
 
 With [field variants](schema.md#field-variants): bare names return the
 primary's stored source or its own column, independently of the search and
@@ -1373,7 +1384,9 @@ See [Nested documents](nested.md).
 `top_docs.row_ops` maps output names to ordinary operations. Each runs over
 one returned row, after ranking, offset and limit, and its result sits beside
 that row's fields. HTTP root shorthand accepts `row_ops` too. In `columns` or
-`adaptive` format these results are row-aligned value columns.
+`adaptive` format these results are row-aligned value columns. A collapsed
+list runs them for each returned group's head, a diversified list for each
+returned row, and `fusion.row_ops` for each fused row (or group head).
 
 ```json
 {
@@ -1397,21 +1410,32 @@ fields expanded by `*`), decorators or reserved keys such as `_score_`.
 
 A structured query may carry a request-unique `name`. In a row operation,
 `domain.from_match` references a named descendant clause of the list's query
-or filters. It selects that clause's matching rows in the clause's own view.
-Names do not change query equality, scores, plans or filter-cache identity.
+or filters, or under `fusion.row_ops` of any source's query or filters. It
+selects that clause's matching rows in the clause's own view. Names do not
+change query equality, scores, plans or filter-cache identity.
 See [Matched children per hit](nested.md#matched-children-per-hit).
 
 With `from_match` and no query, the named clause supplies the score and
 ranking. With an explicit `top_docs.query`, the named clause only restricts
 the domain; the explicit query supplies the score and ranking. In both cases
 `domain.filter` may narrow the eligible rows further. `from_match` cannot be
-combined with `to`. Unknown names, non-descendant clauses, prohibited clauses
-and clauses containing kNN are rejected.
+combined with `to`. Unknown names, non-descendant clauses and prohibited
+clauses are rejected.
+
+A named kNN clause selects rows across the whole index, which one row's
+operation cannot repeat. Its replay instead scores every row of the family
+exactly against the clause's query vector: the rows with a vector, above the
+clause's `similarity` threshold, ranked by the score the kNN gives a row it
+selects (times any boost on the named clause). `k`, candidate budgets and
+approximate search do not apply, so the family's best row always leads. Name
+the kNN clause itself: a kNN inside a compound clause (a Boolean, for
+example) is rejected, and the clause's siblings do not restrict its replay;
+restate them in `domain.filter`.
 
 A row operation is a `top_docs`, which includes count-only lists (`limit` 0
 with a count). Not supported yet: per-row facets and metrics, row operations
 inside a row operation, decorators, domain resets (`domain.query`), row
-queries that need a prepare pass (kNN), and `row_ops` on fusion sources or on
-collapsed or diversified lists. Group operations on collapsed lists are
-unaffected. Row results count against the request's memory limit; their size
+queries that need a prepare pass (a kNN in `top_docs.query`; replaying a named
+kNN is supported), and `row_ops` on individual fusion sources (use
+`fusion.row_ops`). Group operations on collapsed lists are unaffected. Row results count against the request's memory limit; their size
 grows with page size times the inner limit.

@@ -190,6 +190,14 @@ inline std::string format_as(const SegInfo& seg) {
 
 
 
+// What a handled update leaves for IndexWriter's in-order stage.
+struct HandledUpdate {
+  uint64_t ordinal = 0;
+  uint64_t version = 0;
+  // Null once the message has completed; it must not be touched again.
+  UpdateMessage* message = nullptr;
+};
+
 /// The IndexWriter is a level above Inverter & PostingsWriter that coordinates
 /// indexing activity for a single index / directory.
 class IndexWriter {
@@ -369,6 +377,9 @@ public:
 
   // Next session-local tag for updateSequencerNode.
   uint64_t updateOrdinal = 0;
+  // Updates updateFinishNode has retired. A handled message with a later
+  // ordinal would wait in the sequencer behind one still being handled.
+  std::atomic<uint64_t> finishedUpdates = 0;
 
   // Used for sequencing update messages containing commits.
   // Not used for index_gen since not every commit will end up changing the index.
@@ -525,7 +536,8 @@ public:
   DeadlineScheduler::Slot sortPassSlot{[this] { postDeadlineWake(WriterWake::SORT, sortPassSlot); }};
 
   // TBB flow graph nodes for processing updates.
-  using UpdateMessageFunc = tbb::flow::function_node<UpdateMessage*, UpdateMessage*>;
+  using UpdateMessageFunc = tbb::flow::function_node<UpdateMessage*, HandledUpdate>;
+  using UpdateFinishFunc = tbb::flow::multifunction_node<HandledUpdate, std::tuple<UpdateMessage*>>;
   using UpdateMessageMultiFunc = tbb::flow::multifunction_node<UpdateMessage*, std::tuple<UpdateMessage*>>;
   // use a multfunction node when there is no downstream consumer (i.e. the output is dropped or can be dropped)
   // using a normal function node would cause buffering.
@@ -539,8 +551,8 @@ public:
   std::optional<tbb::flow::graph> updateGraph;
   std::unique_ptr<UpdateMessageMultiFunc> startUpdateNode;
   std::unique_ptr<UpdateMessageFunc> processUpdateNode;
-  std::unique_ptr<tbb::flow::sequencer_node<UpdateMessage*> > updateSequencerNode;
-  std::unique_ptr<UpdateMessageMultiFunc> updateFinishNode;
+  std::unique_ptr<tbb::flow::sequencer_node<HandledUpdate>> updateSequencerNode;
+  std::unique_ptr<UpdateFinishFunc> updateFinishNode;
 
   // Graph node priorities (higher runs first; update batches stay at
   // tbb::flow::no_priority).  See the node construction in the ctor.
@@ -617,6 +629,23 @@ public:
   // Small indexes still batch delete-only buffers: per-id cost was about 2x the
   // knee at 100K ids and 4.9x at 10K.
   uint64_t deleteOnlyFlushFloor = 64 * 1024;
+
+  // Intra-request parallelism (ProtoUpdateMessage::handle): an update message
+  // that is not all_or_none and has at least 2x parallelUpdateChunkDocs docs is
+  // split into chunks of at least that many docs, each indexed into its own
+  // inverter in parallel, so a client that sends one large request at a time is
+  // not held to one core.  The chunk count is capped by parallelUpdateMaxChunks
+  // and by the task arena width shared among the messages being handled at once
+  // (updatesInHandle), so concurrent clients do not multiply busy inverters.
+  // Every chunk is a separate inverter and so a separate segment at flush; past
+  // ~8 chunks the single-request gain flattens (the request parse is serial)
+  // while CPU spent on idle workers and merges keeps growing (measured on 1.3KB
+  // text docs).  Servers set both from LuxirConfig (250 docs, 8 chunks); a
+  // directly constructed writer keeps each message in one inverter, as 0
+  // disables splitting.
+  size_t parallelUpdateChunkDocs = 0;
+  int32_t parallelUpdateMaxChunks = 8;
+  std::atomic<int32_t> updatesInHandle = 0;
 
   // Minimum memSize() for an idle inverter to be flushed under global RAM budget
   // pressure (releaseInverter). Shedding smaller inverters spams tiny segments
@@ -767,7 +796,24 @@ private:
                 (void*)&msg, msg.updateVersion, msg.updateOrdinal, msg.commitNum);
   }
 
-  void processUpdateBody(UpdateMessage& msg) {
+  // Completes a message that has no commit to initiate.
+  void completeUpdate(UpdateMessage& msg) {
+    try {
+      msg.done(*this);
+    } catch (const std::exception& e) {
+      try {
+        LOG_ERROR("update completion threw: msg={} exception={}", (void*)&msg, e.what());
+      } catch (...) {
+      }
+    } catch (...) {
+      try {
+        LOG_ERROR("update completion threw: msg={} unknown exception", (void*)&msg);
+      } catch (...) {
+      }
+    }
+  }
+
+  HandledUpdate processUpdateBody(UpdateMessage& msg) {
     INDEX_DEBUG("processUpdateBody: msg={}", (void*)&msg);
     try {
       msg.handle(*this);
@@ -781,47 +827,43 @@ private:
       std::runtime_error error("Unknown non-standard exception while handling update");
       msg.result.setException(error);
     }
+    HandledUpdate handled{msg.updateOrdinal, msg.updateVersion, &msg};
+    // Commits are initiated in update order, so a commit stays with the
+    // sequencer. Any other message owes its caller nothing that depends on
+    // earlier updates: rather than make it wait for a slow one, complete it
+    // here. A commit sent after this reply has a later version and covers it.
+    // One that is next in line completes after the writer records it.
+    if ((msg.commit == UpdateMessage::NO_COMMIT || !msg.result.ok()) &&
+        msg.updateOrdinal != finishedUpdates.load(std::memory_order_acquire)) {
+      handled.message = nullptr;
+      completeUpdate(msg);
+    }
+    return handled;
   }
 
-  void finishUpdateBody(UpdateMessage& msg) {
-    INDEX_DEBUG("finishUpdateBody: msg={}", (void*)&msg);
+  void finishUpdateBody(const HandledUpdate& handled) {
+    INDEX_DEBUG("finishUpdateBody: msg={}", (void*)handled.message);
     {
       const std::lock_guard<std::mutex> lock(indexMutex);
-      completedUpdateVersion = msg.updateVersion;
+      completedUpdateVersion = handled.version;
       markRetirableLocked();
       requestDeletePassLocked();
     }
-    bool doneWithMessage = true;
+    finishedUpdates.store(handled.ordinal + 1, std::memory_order_release);
+    if (!handled.message) return;
+    auto& msg = *handled.message;
     // A failed request has no effects, including its commit.  Commit numbers are
     // taken in initiateCommit, so skipping it leaves the commit sequencer dense.
     if (msg.commit != UpdateMessage::NO_COMMIT && msg.result.ok()) {
-      doneWithMessage = false;
       try {
         initiateCommit(msg);
+        return;
       } catch (std::exception& e) {
         LOG_ERROR("finishUpdateBody Exception Caught: msg={} exception={}", (void*)&msg, e.what());
         msg.result.setException(e);
-        doneWithMessage = true;
       }
     }
-
-    if (doneWithMessage) {
-      try {
-        msg.done(*this);
-      } catch (const std::exception& e) {
-        try {
-          LOG_ERROR("finishUpdateBody completion threw: msg={} exception={}",
-                    (void*)&msg, e.what());
-        } catch (...) {
-        }
-      } catch (...) {
-        try {
-          LOG_ERROR("finishUpdateBody completion threw: msg={} unknown exception",
-                    (void*)&msg);
-        } catch (...) {
-        }
-      }
-    }
+    completeUpdate(msg);
   }
 
   void initiateCommit(UpdateMessage& msg);

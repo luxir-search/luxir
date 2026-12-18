@@ -164,12 +164,17 @@ message Collapse {
   // Exhaustive group order by metrics in ops; missing/failed values last.
   // Ties use the best member under the list sort, then document order.
   repeated SortSpec sort = 6;
+  // In a nested child view (domain.to), "root" adds each row's owning root
+  // document as a structural key component. No field is named or decoded;
+  // field may then be empty.
+  string owner = 7;
 }
 
 // A document cap, applied before paging in the list's ordinary rank order.
 message Diversify {
   repeated string field = 1; // One field or an exact tuple, as in Collapse.
   Collapse.MissingPolicy missing = 3;
+  string owner = 4;          // "root": cap child rows per root document, as in Collapse.owner.
   oneof kind {
     int64 max_per_key = 2; // Positive cap; keeps each key's best documents.
   }
@@ -229,6 +234,14 @@ message TopDocs {
   optional float min_score = 14;
 
   map<string, SearchOp> ops = 15;  // sub-facets or search operations performed over docs that match this query.
+
+  // Return, for each document, the pseudo-field _matched_queries_ listing the
+  // names (Query.name) of the named clauses in query and filter that the
+  // document matches, ordered by name. A document matching none has no value.
+  bool get_matched_queries = 16;
+  // With get_matched_queries, return _matched_queries_ as a map of name to
+  // that clause's own score instead of a list of names.
+  bool include_named_queries_score = 17;
 }
 
 // Hybrid-search fusion: run several source queries (each a full TopDocs spec)
@@ -245,6 +258,9 @@ message TopDocs {
 //
 // The fusion-level `filter` is ANDed with each source's own filters.
 message Fusion {
+  // Operations evaluated on each returned fused row, as TopDocs.row_ops.
+  // domain.from_match may name a clause of any source.
+  map<string, SearchOp> row_ops = 28;
   // Plugin result decorators, executed only for emitted rows.
   map<string, Val> decorate = 27;
   // Named source queries. At least one source is required.
@@ -296,6 +312,12 @@ message Fusion {
   // not executed and its documents do not enter the fused list, found, or the
   // ops domain.
   map<string, double> weights = 16;
+
+  // As TopDocs.get_matched_queries, over the named clauses of every source
+  // (and fusion filters): a fused document lists the names it matches in any
+  // source. Per-source get_matched_queries is ignored.
+  bool get_matched_queries = 18;
+  bool include_named_queries_score = 19; // as TopDocs.include_named_queries_score
 }
 
 // Reciprocal Rank Fusion: fused_score(d) = sum over sources s of
@@ -397,6 +419,7 @@ message SortSpec {
 
 message Query {
   // A request-unique reference to this clause; does not affect query identity.
+  // get_matched_queries reports it per returned document.
   optional string name = 28;
   // An unset kind selects all documents, same as `all`.
   oneof kind {
@@ -426,6 +449,7 @@ message Query {
     ToParentQuery to_parent = 27;   // reduces child matches onto their owners
     SparseQuery sparse = 29;        // sparse dot-product query
     RankFeatureQuery rank_feature = 30; // a function of one sparse_vector dimension
+    MatchPhrasePrefixQuery match_phrase_prefix = 31; // phrase whose last word is a prefix
   }
 }
 
@@ -554,6 +578,22 @@ message Match {
   // analyzed tokens; case-preserving stemmers can be asymmetric (KStem stems
   // lowercase only). Numeric and DATE fields ignore it.
   bool case_insensitive = 10;
+
+  // Fuzzy matching: when set, each analyzed term (the single term of a string
+  // or id field) matches like a FuzzyQuery on that term, with
+  // FuzzyQuery.fuzziness syntax ("AUTO", "AUTO:3,6", "0", "1", "2").
+  // operator and min_match combine the fuzzy terms as usual. Numeric and date
+  // fields reject it.
+  optional string fuzziness = 5;
+
+  // FuzzyQuery.prefix_length for each term. Only with fuzziness.
+  optional int32 prefix_length = 7;
+  // FuzzyQuery.max_expansions for each term. Only with fuzziness.
+  optional int32 max_expansions = 8;
+  // FuzzyQuery.transpositions for each term. Only with fuzziness.
+  optional bool transpositions = 9;
+  // FuzzyQuery.rewrite for each term. Only with fuzziness.
+  optional FuzzyRewrite fuzzy_rewrite = 11;
 
   enum Operator {
     OPERATOR_UNSPECIFIED = 0;  // treated as OR
@@ -899,17 +939,53 @@ message FuzzyQuery {
   string field = 1;
   string term = 2;
 
-  // Maximum edit distance, 0..2. Unset = AUTO by term length:
-  // 0 for <=2 bytes, 1 for <=5, else 2.
+  // Maximum edit distance, 0..2, counted in code points. Unset = AUTO by
+  // term length: 0 for <=2 code points, 1 for <=5, else 2.
   optional int32 max_edits = 3;
 
-  // Leading bytes that must match exactly. Unset = 1; 0 = no required prefix.
+  // Leading code points that must match exactly. Unset = 1; 0 = no required
+  // prefix.
   optional int32 prefix_length = 4;
 
   // Max term expansions, closest terms first. Unset/0 = default 50. A
   // positive value is honored as given, with no upper bound. Negative values
   // are rejected.
+  // Ignored by the CONSTANT_SCORE rewrite.
   int32 max_expansions = 5;
+
+  // Count an adjacent transposition ("ab" <-> "ba") as one edit (Damerau /
+  // optimal string alignment). Unset = true.
+  optional bool transpositions = 6;
+
+  // Elasticsearch-style fuzziness, instead of max_edits: "AUTO" (= AUTO:3,6),
+  // "AUTO:low,high" (0 edits below low code points, 1 below high, else 2), or
+  // "0", "1", "2". AUTO is case-insensitive. Setting both is an error.
+  optional string fuzziness = 7;
+
+  // How expanded terms become the query; see FuzzyRewrite.
+  FuzzyRewrite rewrite = 8;
+
+  // Top-terms rewrites: keep at most this many closest terms (Lucene
+  // top_terms_N). Unset/0 = max_expansions decides. Negative is rejected.
+  int32 rewrite_size = 9;
+}
+
+// How a fuzzy query turns its expanded terms into the query that runs. Edit
+// distance is counted in code points; terms are kept closest first.
+enum FuzzyRewrite {
+  // Disjunction of the closest terms, scored with one blended (max) document
+  // frequency so a rare misspelling does not outscore the common spelling;
+  // each term's score is scaled by its similarity.
+  TOP_TERMS_BLENDED_FREQS = 0;
+  // Disjunction of the closest terms, each scored with its own statistics
+  // and scaled by its similarity.
+  TOP_TERMS = 1;
+  // Disjunction of the closest terms, each contributing a constant of boost
+  // times its similarity.
+  TOP_TERMS_BOOST = 2;
+  // Every term within the distance, as one constant-score union: no closest-N
+  // selection (the operator's multi-term limits still apply).
+  CONSTANT_SCORE = 3;
 }
 
 message PhraseQuery {
@@ -930,6 +1006,23 @@ message PhraseQuery {
   // Analyzes text or words with this named analyzer instead of the field's;
   // the same names as Match.analyzer. Not valid with terms or terms_bin.
   string analyzer = 7;
+}
+
+// A phrase whose last analyzed word is a prefix (search-as-you-type):
+// "quick bro" matches "quick brown" and "quick brother". The prefix expands
+// to the first max_expansions indexed terms in term order, and the phrase
+// matches with any of them in the last position. One analyzed word matches
+// documents containing any expansion.
+message MatchPhrasePrefixQuery {
+  string field = 1;
+  string text = 2;  // un-analyzed text; its last analyzed word is the prefix
+
+  // Same as PhraseQuery.slop. Must be nonnegative.
+  int32 slop = 3;
+
+  // Max terms the prefix expands to. Unset/0 = default 50. Negative values
+  // are rejected.
+  int32 max_expansions = 4;
 }
 
 // An expression in the Luxir query language, with strict syntax and precise
@@ -1014,6 +1107,8 @@ enum SelectionMode {
 // it is not the same as adding a filter to the search. Terms are tested as
 // indexed: prefix, regex, include, and exclude values are normalized the way
 // the field normalizes query text, and ID fields use them verbatim.
+// INT/DATE/FLOAT/DOUBLE fields accept only include and exclude, whose values
+// are coerced as the field's query values (a DATE value may be a date string).
 message TermFilter {
   // Keeps terms starting with this prefix. Empty = unset.
   string prefix = 1;
@@ -1042,7 +1137,7 @@ message TermFilter {
 
 // Buckets of distinct field values, using the field's value binding.
 // STRING/ID, INT/DATE/FLOAT/DOUBLE, and TEXT support counts, limits, mincount,
-// missing, selections, sub-operations, and metric sorts. Distinct counts are
+// missing, selections, sub-operations, and sorts. Distinct counts are
 // supported except on TEXT; metric sorts with distinct counts are unsupported.
 message FieldFacet {
   enum CountUnit {
@@ -1061,8 +1156,12 @@ message FieldFacet {
   optional int64 mincount = 3;
   bool missing = 4; // Return the count without a value, in the chosen count unit.
 
-  // One metric sub-operation name. Unset sorts by count
-  // descending, then bucket value ascending.
+  // Order of the ordinary buckets. Each key's expr is `_count` (the bucket
+  // count), `_key` (the bucket value), or the name of a metric sub-operation;
+  // dir DESC sorts descending, otherwise ascending. Later keys break ties, and
+  // the bucket value ascending breaks any tie left. A key may appear once.
+  // Unset sorts by count descending, then bucket value ascending. Strings
+  // order by indexed bytes; numbers, dates, and booleans by value.
   repeated SortSpec sort = 5;
   map<string, SearchOp> ops = 6;  // sub-facets or search operations performed per bucket
 
@@ -1086,6 +1185,39 @@ message FieldFacet {
   // without a value, and selected buckets are returned whether or not they
   // pass the filter.
   TermFilter term_filter = 11;
+
+  // Starts the ordinary page after this bucket value, for paging in value
+  // order: requires sort to begin with `_key`, and keeps only values after it
+  // in that key's direction. Coerced as a selected value; the value need not
+  // exist.
+  Val after = 12;
+
+  // Return FacetResult.other_count.
+  bool other_count = 13;
+
+  // A composite facet when set, and `field` must then be empty: each bucket
+  // is a tuple of the sources' keys, one per source, and bucket_ids holds one
+  // array per bucket. Buckets order by the first source, then the next, each
+  // in its own direction; `after` is a whole tuple (an array, null for a
+  // missing component) and the page holds the tuples after it. limit,
+  // mincount (positive), and ops apply to the tuple buckets; sort, missing,
+  // selected, term_filter, other_count, and distinct counts are unsupported.
+  repeated CompositeSource sources = 14;
+}
+
+// One key of a composite field facet's tuple. The field must be single-valued
+// with a column, as a collapse key.
+message CompositeSource {
+  string field = 1;  // the key's field
+  SortSpec.SortDir order = 2;  // DESC sorts this key descending; otherwise ascending
+  // Documents without a value get a null key, ordered first ascending and
+  // last descending. Otherwise they are left out of every bucket.
+  bool missing_bucket = 3;
+  // Positive: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field.
+  // The key is offset + k * interval, the lower bound of the bucket holding
+  // the value. INT and DATE take whole field units (DATE ticks, UTC).
+  double interval = 4;
+  double offset = 5;  // histogram origin, in the interval's units; default 0
 }
 
 message CalendarGap {
@@ -1123,7 +1255,7 @@ message RangeFacet {
   optional int64 mincount = 5; // minimum bucket count; unset = 0; must be >= 0
   bool missing = 6; // Return the count without a value, in the chosen count unit.
   map<string, SearchOp> ops = 8;  // sub-facets or search operations performed per bucket
-  string time_zone = 9; // empty inherits SearchRequest.time_zone; DATE fields only
+  string time_zone = 9; // empty inherits SearchRequest.time_zone; DATE fields only; LOCAL_DATE ignores it
 
   // Scalar or array naming generated bucket lower bounds. Selected buckets
   // are returned even below mincount. Null, nongenerated bounds, and duplicate
@@ -1358,6 +1490,10 @@ message FacetResult {
   optional int64 missing = 4; // the number of documents that do not have this field
   map<string, Val> ops = 22;  // sub-operation results performed per bucket, like a sub-facet or statistics.
   int64 offset = 6;
+  // With FieldFacet.other_count: the summed counts of the values that could be
+  // ordinary buckets (passing term_filter and after, at any count) but are not
+  // on the ordinary page. Selected buckets appended after the page count here.
+  optional int64 other_count = 7;
 }
 
 //
@@ -1807,6 +1943,27 @@ message SwapCollectionsRequest {
   string tenant = 3;
 }
 message SwapCollectionsResponse { string a = 1; string b = 2; }
+
+// Divides a collection's committed documents among new collections of its
+// tenant. The source commits first and is not changed; updates it accepts
+// later are in no part. Each part receives whole segments, balanced by live
+// documents, linked rather than copied, so a part has the source's schema and
+// update versions. Either every part is created or none is.
+message SplitCollectionRequest {
+  string from = 1;
+  repeated string to = 2; // part names, each free; or
+  uint32 parts = 3;       // with no `to`: this many parts named <from>_0, <from>_1, ...
+  string tenant = 4;
+}
+message SplitCollectionPart {
+  string name = 1;
+  uint64 docs = 2;     // live documents
+  uint32 segments = 3;
+}
+message SplitCollectionResponse {
+  string from = 1;
+  repeated SplitCollectionPart parts = 2;
+}
 
 // Names of every collection of one tenant, sorted. HTTP-only: GET or POST
 // /collections/_list (also GET /collections) for the caller's tenant, or
@@ -2922,6 +3079,11 @@ message FieldDef {
     DOUBLE_RANGE = 19; // double endpoints
     DATE_RANGE = 20;   // DATE endpoints (epoch millis, ISO-8601 or date math)
     SPARSE_VECTOR = 10; // learned sparse weights (SPLADE, BGE-M3)
+    // calendar date with no time of day (birthday, invoice date), stored like
+    // DATE as the epoch millis of UTC midnight. Ingest rejects any other
+    // instant; query literals, date math and range facets resolve in UTC and
+    // ignore time_zone, so a date never shifts into a neighbouring day.
+    LOCAL_DATE = 21;
   }
   optional FieldClass type = 2; // required unless inherited from parent
 

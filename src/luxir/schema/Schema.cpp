@@ -713,7 +713,8 @@ struct FieldCompiler {
     // ranges and 2-D GEO_POINT boxes; both require a column in this phase.
     bool numericClass = r.type == FieldClass::INT || r.type == FieldClass::FLOAT ||
                         r.type == FieldClass::DOUBLE || r.type == FieldClass::DATE ||
-                        r.type == FieldClass::BOOLEAN || r.type == FieldClass::DECIMAL;
+                        r.type == FieldClass::BOOLEAN || r.type == FieldClass::DECIMAL ||
+                        r.type == FieldClass::LOCAL_DATE;
     bool geoClass = r.type == FieldClass::GEO_POINT;
     bool rangeClass = r.type == FieldClass::LONG_RANGE || r.type == FieldClass::DOUBLE_RANGE ||
                       r.type == FieldClass::DATE_RANGE;
@@ -851,6 +852,9 @@ struct FieldCompiler {
       case FieldClass::DATE:
         ft = std::make_shared<DateFieldType>(name, flags,
             r.dateUnit.value_or(ApiDateUnit::MS) == ApiDateUnit::NS ? DateUnit::NANOS : DateUnit::MILLIS);
+        break;
+      case FieldClass::LOCAL_DATE:
+        ft = std::make_shared<DateFieldType>(name, flags, DateUnit::MILLIS, true);
         break;
       case FieldClass::GEO_POINT:
         ft = std::make_shared<GeoPointFieldType>(name, flags, r.geoIgnoreMalformed.value_or(false),
@@ -1735,6 +1739,13 @@ std::shared_ptr<Schema> Schema::createDefaultSchema() {
   add(templates, "_dt", FieldClass::DATE).index = IndexMode::RANGE;
   {
     auto& f = add(templates, "_dts", FieldClass::DATE);
+    f.index = IndexMode::RANGE;
+    f.multi = api::FieldDef::MultiMode::DEFAULT;
+  }
+  // Local dates build it for the same reason as dates.
+  add(templates, "_ld", FieldClass::LOCAL_DATE).index = IndexMode::RANGE;
+  {
+    auto& f = add(templates, "_lds", FieldClass::LOCAL_DATE);
     f.index = IndexMode::RANGE;
     f.multi = api::FieldDef::MultiMode::DEFAULT;
   }
