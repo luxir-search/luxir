@@ -1875,6 +1875,36 @@ TEST_F(HttpApiTest, ndjsonStreamFlushesMultipleBatches) {
   EXPECT_EQ((std::size_t)kDocCount, hreq.ids().size()) << hreq.rawResponse();
 }
 
+TEST_F(HttpApiTest, ndjsonRecordBatchesSkipIntraRequestSplitting) {
+  LuxirConfig config;
+  config.server.workers = 4;
+  config.ingest.stream_batch_docs = 4;
+  config.index.parallel_update_chunk_docs = 1;
+  config.index.parallel_update_max_chunks = 2;
+  LuxirNode node(config);
+  auto writer = node.getCollection("main")->getShard()->getIndexWriter();
+  writer->setMergeFactor(100);
+  HttpServer localServer(node, 2, 0);
+  localServer.start();
+
+  // Each commit flushes one segment per inverter used by this request.
+  auto check = [&](std::string body, size_t segments, int liveDocs) {
+    auto update = httpRequest(localServer.getPort(), http::verb::post, "/collections/main/_update",
+                              std::move(body), "application/x-ndjson");
+    ASSERT_EQ(200, update.result_int()) << update.body();
+    auto reader = writer->snapshots.readers.getReader();
+    EXPECT_EQ(segments, reader->segments().size());
+    EXPECT_EQ(liveDocs, reader->liveDocs());
+  };
+
+  check(R"({"id":"a"})" "\n" R"({"id":"b"})" "\n"
+        R"({"id":"c"})" "\n" R"({"id":"d"})" "\n"
+        R"({"_end_":{"commit":{}}})" "\n", 1, 4);
+  check(R"({"id":"e"})" "\n" R"({"id":"f"})" "\n"
+        R"({"_end_":{"commit":{}}})" "\n", 2, 6);
+  check(R"({"_update_":{"docs":[{"id":"g"},{"id":"h"}],"commit":{}}})" "\n", 4, 8);
+}
+
 // A single group spanning multiple internal batches retains exactly kMaxRetainedIds
 // (100) ids: once the interval fills, later slices set return_ids=false, but the cap
 // and every doc's indexing must be unaffected.

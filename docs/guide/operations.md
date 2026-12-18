@@ -1968,7 +1968,10 @@ sits at soft pressure while idle, the cause is not request load: look at
   least twice the chunk size is split into up to that many chunks, each indexed
   into its own inverter in parallel. Every copy of an id stays in one chunk, so
   results are the same as indexing the request whole. Each chunk flushes to its
-  own segment, so splitting adds merge work; `0` chunk docs turns it off.
+  own segment, so splitting adds merge work. Set the chunk size to `0` to turn
+  splitting off. The server already processes batches of streamed NDJSON
+  records in parallel and keeps each batch in one inverter. An inline
+  `_update_` with its own `docs` array remains eligible for splitting.
   A storage failure in one chunk while indexing rolls the other chunks back,
   so the failed request leaves nothing behind. One while flushing the
   request's own commit fails the writer instead, as when a flush loses

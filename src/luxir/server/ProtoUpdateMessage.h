@@ -75,6 +75,8 @@ public:
   // with the message, so whichever path ends it - done(), or deleting it
   // after a failed submission - releases the slot exactly once.
   UpdateAdmission::Ticket admission;
+  // The transport has already partitioned a record stream into update messages.
+  bool preBatched : 1 = false;
   explicit ProtoUpdateMessage(const RequestProto* req,
                               std::optional<int64_t> forcedDateMathNowEpochMillis = std::nullopt)
     : req(req), dateMathNowEpochMillis(forcedDateMathNowEpochMillis.value_or(currentEpochMillis())) {

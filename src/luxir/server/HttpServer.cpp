@@ -1062,6 +1062,7 @@ private:
         state_(std::move(state)),
         batch_(batch),
         ordinal_(ordinal) {
+      preBatched = batch->recordCount() != 0;
       result_.docCount = batch->docCount;
       result_.deleteCount = batch->deleteCount;
       result_.firstDocIndex = batch->firstDocIndex;

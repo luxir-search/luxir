@@ -546,9 +546,10 @@ static void updateSplit(ProtoUpdateMessage& msg, IndexWriter& iw, const std::sha
 
 
 // Chunks to split this message into; 1 keeps it in a single inverter.
-static int32_t splitChunks(const IndexWriter& iw, const api::UpdateRequest& request, int32_t inHandle) {
+static int32_t splitChunks(const IndexWriter& iw, const ProtoUpdateMessage& msg, int32_t inHandle) {
+  const auto& request = *msg.req;
   // all_or_none needs one undo scope to roll the whole request back.
-  if (request.all_or_none || iw.parallelUpdateChunkDocs == 0) return 1;
+  if (msg.preBatched || request.all_or_none || iw.parallelUpdateChunkDocs == 0) return 1;
   size_t byDocs = request.docs.size() / iw.parallelUpdateChunkDocs;
   if (byDocs < 2) return 1;
   int32_t width = oneapi::tbb::this_task_arena::max_concurrency();
@@ -644,7 +645,7 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
   }
 
   InHandle inHandle(iw.updatesInHandle);
-  if (int32_t nChunks = splitChunks(iw, *req, inHandle.value); nChunks > 1) {
+  if (int32_t nChunks = splitChunks(iw, *this, inHandle.value); nChunks > 1) {
     // One schema for every chunk's inverter.
     updateSplit(*this, iw, this->schema ? this->schema : iw.getSchema(), requestFilter, nChunks);
     return;
