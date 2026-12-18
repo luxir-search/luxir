@@ -161,7 +161,8 @@ locations, browse `src/luxir/<area>/`.
      creation and rewrites to such a phrase
    - `NumericRangeQuery` executes through the points index when present
      (direct materialization or complement), else zone-map pruned or full
-     column scans. `BKDQueryWeight<QueryType, Relation>` serves geo box,
+     column scans (single-valued counts come from block and leaf zones,
+     decoding only crossing leaves). `BKDQueryWeight<QueryType, Relation>` serves geo box,
      distance, polygon, and range-field queries through the shared BKD reader.
      `GeoPointSource` and `RangePointSource`, selected by the query, own point
      cardinality, column decoding, reader traits, pricing, and skip counters.
