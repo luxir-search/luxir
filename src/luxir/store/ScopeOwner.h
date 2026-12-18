@@ -33,7 +33,8 @@ public:
   virtual const NodeTable* pinNodes() const noexcept { return nullptr; }
   virtual const std::shared_ptr<Ledger>& getLedger(ReadRole, const std::shared_ptr<PinAccount>&) { return ledger; }
   virtual std::optional<ReadView> tryPin(FileState& file, ReadExtent extent, PartKind kind);
-  virtual void advise(std::span<const CacheRead> reads, RequestControl* caller = nullptr) noexcept;
+  virtual void advise(std::span<const CacheRead> reads, RequestControl* caller = nullptr,
+      const ReadContextPtr& context = {}) noexcept;
   const char* protection();
   ScopeOwner* find(const std::shared_ptr<CacheCore>& target);
   ScopeOwner& get(ReadRole role, const std::shared_ptr<PinAccount>& account,

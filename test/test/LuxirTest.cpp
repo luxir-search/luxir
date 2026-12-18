@@ -287,6 +287,9 @@ int main(int argc, char **argv) {
   config.search.fanout_grain_us = -1;  // Gate tests opt in with FanoutGrainGuard.
   config.server.grpc.port = 0;  // dynamic port for test server
   config.store.checked_dir.sync = "throw";  // catch missing fsyncs in tests
+  // Tests build segment layouts one update message per segment; ParallelUpdateTest
+  // turns request splitting on where it is under test.
+  config.index.parallel_update_chunk_docs = 0;
   config.addOptions(app);
 
   bool help = false;

@@ -4,8 +4,16 @@
 #include "Collections.h"
 #include "BucketSyncer.h"
 #include "luxir/reader/Postings.h"
+#include <format>
+#include <thread>
 #include "Promotion.h"
 #include "ControlExecutor.h"
+#include <xxhash.h>
+#include "luxir/api/index_files.h"
+#include "luxir/index/LiveDocsWriter.h"
+#include "luxir/reader/DocsEnum.h"
+#include "luxir/reader/TermsEnum.h"
+#include "luxir/search/IndexReader.h"
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/IdFilter.h"
 #include "luxir/schema/Schema.h"
@@ -188,9 +196,10 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
     factory = storage.makeLayer(layer, std::move(factory), {config, readers.back(), [this] { return reclaimStorage(); }});
   }
   for (const auto& reader : readers) reader.rejectUnknown();
-  if (factory->find<ObjectDirFactory>()) {
-    if (!config.read_only || !factory->find<CacheDirFactory>()) {
-      throw std::invalid_argument("object storage requires read-only mode and the cache storage layer");
+  auto* objectStore = factory->find<ObjectDirFactory>();
+  if (objectStore) {
+    if ((!config.read_only && !objectStore->writesIndex()) || !factory->find<CacheDirFactory>()) {
+      throw std::invalid_argument("object storage requires the cache layer and read-only mode or s3.write=true");
     }
     if (verifyOnOpen || config.store.scrub_interval_s) {
       throw std::invalid_argument("full verification and scrub are unavailable on object storage");
@@ -222,6 +231,10 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
       if (i == 0) TenantCatalog::initialize(*factory, false);
       else initialTenants = TenantCatalog::tenants(*factory);
     });
+  } else if (objectStore && objectStore->writesIndex()) {
+    objectStore->reservePrefix("direct:" + config.node.id);
+    TenantCatalog::initialize(*factory, true, ObjectDirFactory::writerReservation);
+    objectStore->proveWriterConditions();
   } else TenantCatalog::initialize(*factory, !config.read_only);
   LOG_INFO("storage: {}", factory->describe());
 }
@@ -295,25 +308,23 @@ void Collections::refreshShared(bool startup) {
       auto& storage = catalog(name.tenant);
       auto transition = storage.transition();
       current = map.get(name);
-      auto selection = storage.find(name.name);
       auto shard = current ? current->getShard() : nullptr;
-      if (!selection || selection->state != "active" || selection->node != config.node.id) {
-        if (shard) shard->getReaderManager().close();
-        continue;
-      }
-      auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
-      if (!previous || previous->id.incarnation != selection->id) {
-        if (shard) shard->getReaderManager().close();
-        continue;
-      }
-      if (current->isFailed()) continue;
+      if (!shard || current->isFailed()) continue;
       auto& registry = shard->getSnapshots();
+      auto previous = registry.snapshot();
       auto selected = [&] {
-        auto confirmed = storage.find(name.name);
-        return confirmed && confirmed->state == "active" && confirmed->id == selection->id
-            && confirmed->node == config.node.id && map.get(name) == current;
+        auto confirmed = storage.findForWriter(name.name);
+        if (map.get(name) != current) return false;
+        if (previous && confirmed && confirmed->state == "active" && confirmed->id == previous->id.incarnation
+            && confirmed->node == config.node.id) return true;
+        current->fail("collection binding no longer belongs to this writer");
+        registry.readers.close();
+        return false;
       };
+      if (!selected()) continue;
       if (!registry.refreshShared(started, selected, true)) registry.readers.observationFailed();
+    } catch (const NodeSupersededError& e) {
+      if (current) current->fail(e.what());
     } catch (const std::exception& e) {
       if (current && current->getShard()) current->getReaderManager().observationFailed();
       LOG_WARN("Shared-store observation of '{}' failed: {}", name.label(), e.what());
@@ -695,8 +706,7 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
     bytes = cacheBytes(name);
   }
   col->shard->snapshots = std::make_unique<CommitSnapshotRegistry>(*col->shard->dir,
-      FilterCacheConfig{.maxBytes = bytes}, CommitSnapshotRegistry::Clock::now, schemas, name.tenant,
-      factory->retention);
+      FilterCacheConfig{.maxBytes = bytes}, now, schemas, name.tenant, factory->retention);
   col->shard->getReaderManager().metrics = metrics;
   col->shard->getReaderManager().logName = name.label();
   if (factory->freshness.enabled()) col->shard->getReaderManager().enableFreshness(factory->freshness, now);
@@ -719,12 +729,17 @@ void Collections::observe(const CollectionId& name, Collection& collection) {
     auto started = now();
     auto& registry = collection.getShard()->getSnapshots();
     auto snapshot = registry.snapshot();
+    bool writer = collection.getShard()->getIndexWriter() != nullptr;
     auto selected = [&] {
-      auto entry = catalog(name.tenant).find(name.name);
-      return entry && entry->state == "active" && entry->id == snapshot->id.incarnation
-          && (config.read_only || entry->node == config.node.id);
+      auto& storage = catalog(name.tenant);
+      auto entry = writer ? storage.findForWriter(name.name) : storage.find(name.name);
+      bool match = entry && entry->state == "active" && entry->id == snapshot->id.incarnation
+          && (!writer || entry->node == config.node.id);
+      if (writer && !match) throw WriterSupersededError();
+      return match;
     };
-    if (!registry.refreshShared(started, selected, collection.getShard()->getIndexWriter() != nullptr)) {
+    if (writer) selected();
+    if (!registry.refreshShared(started, selected, writer)) {
       registry.readers.observationFailed();
     }
   }
@@ -795,7 +810,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
                                                    std::optional<TenantCatalog::Entry> entry) {
   auto& storage = catalog(name.tenant);
   bool reserved = entry && entry->state == "reserved";
-  if (!entry) entry = storage.find(name.name);
+  if (!entry) entry = storage.findForWriter(name.name);
   while (!entry) {
     try {
       auto id = storage.reserve(name.name, {}, true);
@@ -803,7 +818,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
       reserved = true;
     } catch (const CollectionExistsError&) {
       // Another node can win the default collection or first-use create.
-      entry = storage.find(name.name);
+      entry = storage.findForWriter(name.name);
       continue;
     }
   }
@@ -816,7 +831,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   // snapshot requires additional listings of the source and destination.
   WriterOpen opened(*storage.directory(selected), storage.claim(name.name, selected, creating ? "reserved" : "active"));
   if (!creating) selected = recoverWriter(name, storage, selected, opened);
-  auto col = makeCollection(name, storage.directory(selected));
+  auto col = makeCollection(name, storage.directory(selected, factory->find<ObjectDirFactory>() != nullptr));
   CorruptionMarker::Observation observed;
   if (!creating) {
     auto& manifest = opened.manifest;
@@ -836,7 +851,11 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   col->shard->iw->logName = name.label();
   col->shard->iw->perInverterRamBytes = (size_t)config.index.max_inverter_ram_mb * 1024 * 1024;
   col->shard->iw->pressureFlushFloorBytes = (size_t)config.index.pressure_flush_floor_mb * 1024 * 1024;
+  col->shard->iw->parallelUpdateChunkDocs = (size_t)config.index.parallel_update_chunk_docs;
+  col->shard->iw->parallelUpdateMaxChunks = config.index.parallel_update_max_chunks;
   col->shard->iw->idFilterOptions = idFilterOptions(config.index);
+  col->shard->iw->maxMergeWorkingSetBytes = config.index.max_merge_working_set_mb * 1024 * 1024;
+  col->shard->iw->setMergeLimitDefaults(config.index.mergeLimitDefaults());
   if (col->shard->snapshots->snapshot()->id.incarnation != selected) throw std::runtime_error("Snapshot incarnation does not match catalog selection");
   if (creating) storage.activate(name.name, selected);
   retire(name, selected);
@@ -1044,6 +1063,250 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
   return created;
 }
 
+namespace {
+// What each part of a split keeps: whole segments, and segments shared by
+// several parts, of which it keeps the documents it owns.
+struct SplitPlan {
+  static constexpr uint16_t NONE = UINT16_MAX;
+  struct Shared {
+    std::vector<uint16_t> owner;  // per document: its part, NONE when deleted
+    std::vector<int32_t> live;    // per part: documents owned
+  };
+  std::vector<std::set<uint64_t>> whole;
+  std::map<uint64_t, Shared> shared;
+  std::vector<uint64_t> docs;
+  std::vector<uint32_t> segments;
+  explicit SplitPlan(size_t parts) : whole(parts), docs(parts), segments(parts) {}
+};
+
+// Whole segments, largest first, each to the part with the fewest documents.
+SplitPlan planBySegments(const api::IndexInfo& info, size_t parts) {
+  std::vector<const api::SegmentInfo*> segments;
+  for (const auto& seg : info.segments) if (seg.live_docs > 0) segments.push_back(&seg);
+  if (segments.size() < parts) {
+    throw RequestError(std::format("a split into {} collections needs at least {} segments with documents; the collection has {}",
+                                   parts, parts, segments.size()));
+  }
+  std::ranges::sort(segments, [](const auto* a, const auto* b) {
+    return a->live_docs != b->live_docs ? a->live_docs > b->live_docs : a->seg_id < b->seg_id;
+  });
+  SplitPlan plan(parts);
+  for (const auto* seg : segments) {
+    auto part = (size_t)(std::ranges::min_element(plan.docs) - plan.docs.begin());
+    plan.whole[part].insert(seg->seg_id);
+    plan.docs[part] += (uint64_t)seg->live_docs;
+    plan.segments[part]++;
+  }
+  return plan;
+}
+
+// Each document goes to the part xxh3-64 (seed 0) of its key value selects,
+// modulo the number of parts, so a client can route later updates the same way.
+// Terms ascend, so a document with several values goes with its least one;
+// a document without the key goes to the first part.
+SplitPlan planByKey(IndexReader& reader, std::string_view key, size_t parts, const std::function<void()>& progress) {
+  SplitPlan plan(parts);
+  for (auto& seg : reader.segments()) {
+    progress();
+    if (seg.numLive() == 0) continue;
+    int32_t maxDoc = seg.maxDoc();
+    std::vector<uint16_t> owner((size_t)maxDoc, SplitPlan::NONE);
+    auto& postings = seg.postingsReader();
+    if (const auto* info = postings.fieldInfo(key); info && info->terms()) {
+      // A segment written before the field's current definition.
+      if (info->type != FieldType::ID && info->type != FieldType::STRING) {
+        throw RequestError("split key '" + std::string(key) + "' is not a string field in every segment");
+      }
+      auto guard = MemPool::threadLocalPoolGuard();
+      TermsEnum terms(guard.pool(), postings, *info);
+      while (terms.nextTerm()) {
+        auto term = (std::string_view)terms.term();
+        auto part = (uint16_t)(XXH3_64bits(term.data(), term.size()) % parts);
+        DocsOnlyEnum docs(terms);
+        for (int32_t doc = docs.next(); doc != DocsEnumMeta::END; doc = docs.next()) {
+          if (owner[(size_t)doc] == SplitPlan::NONE) owner[(size_t)doc] = part;
+        }
+      }
+    }
+    const auto* live = seg.liveDocs();
+    std::vector<int32_t> counts(parts);
+    for (int32_t doc = 0; doc < maxDoc; doc++) {
+      auto& part = owner[(size_t)doc];
+      if (live && !live->bitset().get(doc)) part = SplitPlan::NONE;
+      else counts[part == SplitPlan::NONE ? (part = 0) : part]++;
+    }
+    size_t holders = 0, holder = 0;
+    for (size_t part = 0; part < parts; part++) {
+      if (counts[part] == 0) continue;
+      plan.docs[part] += (uint64_t)counts[part];
+      plan.segments[part]++;
+      holders++;
+      holder = part;
+    }
+    if (holders == 1) plan.whole[holder].insert(seg.segInfo.seg_id);
+    else plan.shared.emplace(seg.segInfo.seg_id, SplitPlan::Shared{std::move(owner), std::move(counts)});
+  }
+  return plan;
+}
+
+// Keeps a part's segments, writing a live docs generation of the new lifetime
+// for each shared one. The composition changed, so index-scope aux indexes,
+// which cover the whole source, are dropped.
+SnapshotEdit keepSegments(const SplitPlan& plan, size_t part) {
+  return [&plan, part](api::IndexInfo& info, Directory& dir, uint64_t writerEpoch, std::pmr::memory_resource& mr) {
+    std::span<const api::SegmentInfo> kept;
+    auto* out = api::build::allocArray(kept, plan.segments[part], mr);
+    size_t n = 0;
+    for (const auto& seg : info.segments) {
+      if (plan.whole[part].contains(seg.seg_id)) { out[n++] = seg; continue; }
+      auto shared = plan.shared.find(seg.seg_id);
+      if (shared == plan.shared.end() || shared->second.live[part] == 0) continue;
+      auto& copy = out[n++] = seg;
+      int32_t live = shared->second.live[part];
+      screaming::RAMFixedBitSet bits(seg.max_doc);
+      for (int32_t doc = 0; doc < seg.max_doc; doc++) if (shared->second.owner[(size_t)doc] == part) bits.set(doc);
+      std::vector<FileDescriptor> written;
+      LiveDocsWriter::writeLiveDocs(dir, seg.seg_id, seg.creator_epoch, seg.live_gen + 1, writerEpoch, bits,
+                                    seg.max_doc, live, &written);
+      auto previous = seg.live_gen == 0 ? std::string{}
+          : Postings::getLiveDocsFileName(Postings::segmentKey(seg.seg_id, seg.creator_epoch), seg.live_gen, seg.live_epoch);
+      std::span<const api::FileDescriptor> files;
+      auto* file = api::build::allocArray(files, seg.files.size() + 1, mr);
+      size_t f = 0;
+      for (const auto& existing : seg.files) if (existing.name != previous) file[f++] = existing;
+      file[f++] = {api::build::arenaStr(mr, written[0].name), written[0].size, written[0].xxh3};
+      copy.files = files.first(f);
+      copy.live_gen = seg.live_gen + 1;
+      copy.live_epoch = writerEpoch;
+      copy.live_docs = live;
+    }
+    assert(n == plan.segments[part]);
+    info.segments = kept;
+    info.aux_indexes = {};
+    info.core_gen++;
+  };
+}
+
+// A routing key must be a root-level id or indexed string field: a key under
+// a nested path holds the values of child rows, not of the document.
+void requireSplitKey(const Schema* schema, std::string_view key) {
+  auto* type = schema ? schema->getFieldTypePtr(key) : nullptr;
+  bool nested = false;
+  for (auto dot = key.find('.'); schema && dot != std::string_view::npos; dot = key.find('.', dot + 1)) {
+    nested = nested || schema->isNestedPath(key.substr(0, dot));
+  }
+  if (!type || nested || (type->type() != FieldType::ID && type->type() != FieldType::STRING) || !type->indexed()) {
+    throw RequestError("split key '" + std::string(key) + "' must be the id or an indexed string field of the document");
+  }
+}
+}
+
+std::vector<Collections::SplitPart> Collections::split(const CollectionId& from, std::span<const CollectionId> to,
+                                                       std::string_view key) {
+  validate(from);
+  if (to.size() < 2 || to.size() > kMaxSplitParts) {
+    throw RequestError(std::format("a split needs 2 to {} target collections", kMaxSplitParts));
+  }
+  std::set<std::string_view> names;
+  for (const auto& id : to) {
+    validate(id);
+    if (id.tenant != from.tenant) throw RequestError("split targets must be in the tenant of the split collection");
+    if (id.name == from.name || !names.insert(id.name).second) {
+      throw RequestError("split targets must be distinct and differ from the split collection");
+    }
+  }
+  auto source = map.get(from);
+  if (!source) throw CollectionNotFoundError("collection '" + from.label() + "' does not exist");
+  auto shard = source->getShard();
+  if (!shard || source->isFailed()) throw CollectionUnavailableError("collection '" + from.label() + "' is unavailable");
+  if (!shard->iw) throw ReadOnlyError("collection '" + from.label() + "' is not written by this node");
+
+  // Every acknowledged update is in the snapshot. Its pin keeps the files
+  // linkable while the parts are made; each step refreshes it.
+  shard->iw->commit();
+  auto snapshot = shard->snapshots->acquire();
+  if (!snapshot) throw CollectionUnavailableError("collection '" + from.label() + "' has no snapshot");
+  auto refreshPin = [&] {
+    if (!shard->snapshots->touch(snapshot->id, 1)) {
+      throw CollectionUnavailableError("the snapshot of '" + from.label() + "' being split expired; retry the split");
+    }
+  };
+  std::pmr::monotonic_buffer_resource arena;
+  auto info = Manifest::decode(snapshot->bytes, arena);
+  if (!key.empty()) requireSplitKey(snapshot->schema.get(), key);
+  auto plan = key.empty() ? planBySegments(info, to.size())
+                          : planByKey(*std::make_shared<IndexReader>(shard->snapshots->dir, *snapshot), key, to.size(), refreshPin);
+  Manifest manifest;
+  manifest.bytes = snapshot->bytes;
+  manifest.generation = manifest.highestGeneration = snapshot->id.index_gen;
+  for (const auto& target : to) {
+    if (map.get(target)) throw CollectionExistsError("collection '" + target.label() + "' already exists");
+  }
+
+  // Copy every part outside the catalog lock. A reserved incarnation is
+  // discarded at writer startup, so a crash here leaves nothing behind.
+  auto& storage = catalog(from.tenant);
+  std::vector<std::pair<std::string, std::string>> reserved;
+  // Returns the parts whose removal failed.
+  auto discard = [&]() noexcept {
+    std::vector<size_t> failed;
+    for (size_t i = 0; i < reserved.size(); i++) {
+      try {
+        storage.retire(reserved[i].first, reserved[i].second);
+        storage.removeIncarnation(reserved[i].second);
+      } catch (const std::exception& e) {
+        LOG_WARN("Cannot remove split part '{}': {}", reserved[i].first, e.what());
+        failed.push_back(i);
+      }
+    }
+    return failed;
+  };
+  try {
+    for (size_t i = 0; i < to.size(); i++) {
+      refreshPin();
+      reserved.emplace_back(to[i].name, copySnapshotAs(storage, to[i].name, snapshot->id.incarnation, manifest, keepSegments(plan, i)));
+    }
+    refreshPin();
+  } catch (...) {
+    discard();
+    throw;
+  }
+
+  // One catalog update activates every part, so a restart finds all or none.
+  // Parts are registered only once every one of them is open.
+  std::vector<std::unique_ptr<Transition>> transitions;
+  std::vector<std::shared_ptr<Collection>> created;
+  try {
+    for (const auto& target : to) {
+      transitions.push_back(std::make_unique<Transition>(*this, target));
+      if (map.get(target)) throw CollectionExistsError("collection '" + target.label() + "' already exists");
+    }
+    storage.activate(reserved);
+    for (size_t i = 0; i < to.size(); i++) created.push_back(initWriter(to[i], {}, false, storage.owned(reserved[i].second)));
+  } catch (...) {
+    for (const auto& collection : created) {
+      try { collection->shard->iw->close(); }
+      catch (const std::exception& e) { LOG_WARN("Cannot close split part '{}': {}", collection->getId().label(), e.what()); }
+    }
+    // As a failed create: a part that could not be removed stays unavailable
+    // until deleted, rather than reappearing at the next start.
+    for (size_t i : discard()) unavailable(to[i], "split failed and its cleanup failed");
+    throw;
+  }
+  std::vector<SplitPart> parts;
+  for (size_t i = 0; i < to.size(); i++) {
+    // The transitions turn away other creators; one may still be leaving.
+    while (!map.insert(to[i], created[i])) {
+      if (map.get(to[i])) throw std::logic_error("collection '" + to[i].label() + "' registered during its split");
+      std::this_thread::yield();
+    }
+    registered(to[i], created[i]);
+    LOG_INFO("Created collection {} from {} segments of {}", to[i].label(), plan.segments[i], from.label());
+    parts.push_back({to[i], created[i], plan.docs[i], plan.segments[i]});
+  }
+  return parts;
+}
+
 void Collections::remove(const CollectionId& key, bool mustExist) {
   // Empty means the request never named a collection - a malformed request,
   // not a missing collection.
@@ -1107,6 +1370,7 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
 
 void Collections::detach(const CollectionId& key, std::string_view target) {
   if (config.bucket_sync.enabled()) throw ReadOnlyError("collection detach is unavailable while bucket sync is configured");
+  if (factory->find<ObjectDirFactory>()) throw ReadOnlyError("collection detach is unavailable on a direct bucket writer");
   if (config.read_only || !config.replication.source.empty()) throw ReadOnlyError("cannot detach collections on a read-only node or follower");
   validate(key);
   NodeConfig{std::string(target)}.validate();

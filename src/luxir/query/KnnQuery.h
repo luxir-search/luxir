@@ -40,6 +40,8 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/ShortReadScope.h"
 #include "luxir/reader/ColumnShape.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/search/OwnershipRelation.h"
@@ -229,6 +231,38 @@ public:
     // 4-6% slower than compaction at 87.5-90%, equal at 96%, 2-4% faster from
     // 98%). 33 always compacts.
     int pqInPlace32nds = 31;
+    // A flat scan that reads most of a cached (non-mapped) vector column reads
+    // it in windows of scanWindowBytes, rounded down to whole vectors (at least
+    // one), and advises the windows of the next scanAheadBytes before it needs
+    // them, so their fills run together while it scores. Mapped and RAM files
+    // scan their image. Set from knn.scan-window-bytes and
+    // knn.scan-ahead-bytes; they do not change results.
+    int64_t scanWindowBytes = 8 << 20;
+    int64_t scanAheadBytes = 64 << 20;
+    // The exact rescoring of approximate candidates on cached columns reads
+    // each stage's rows of every segment in one round. A stage whose reads
+    // cover more than rescoreRoundBytes of cache chunks (or than the request's
+    // pin limit; at least one read) takes consecutive rounds of at most that
+    // much, each released before the next, which bounds what it pins.
+    // Set from knn.rescore-round-bytes; it does not change results.
+    int64_t rescoreRoundBytes = 64 << 20;
+    // Default effort only: an IVF segment with fewer than
+    // segmentMinListMaxVectors live vectors probes at least
+    // ceil(segmentMinListScale * dimFactor * sqrt(nlist)) of its best lists,
+    // outside the shared budget. A small segment has few, coarse lists, so
+    // the shared fraction alone loses recall on it. 0 is off.
+    double segmentMinListScale = 0.5;
+    int64_t segmentMinListMaxVectors = 8192;
+    // Under AUTO routing a field with fewer live vectors than this is scanned
+    // exactly: the whole scan is cheap and exact recall is kept.
+    int64_t exactBelowVectors = 8192;
+    // An IVF round on cached overlays reads the lists it scans, of every
+    // segment, in one round. A round whose lists cover more than
+    // listRoundBytes (counted in LIST_ROUND_CHUNK chunks, at least one scan
+    // unit) reads them in consecutive rounds of at most that much, each
+    // released once its lists are scanned. Set from knn.list-round-bytes; it
+    // does not change results.
+    int64_t listRoundBytes = 64 << 20;
   };
   static Tuning tuning;
   static constexpr double FLAT_RANGE_POINT_DENSITY = 1.0 / 128.0;
@@ -312,6 +346,9 @@ public:
   // Scores 1-bit RaBitQ through FAISS's distance computer instead of
   // RaBitQScorer; tests compare the two.
   static inline bool forceFaissRaBitQ = false;
+  // Scores 1-bit RaBitQ lists with the row kernel only, ignoring the block
+  // layout; tests and benchmarks compare the two.
+  static inline bool rowRaBitQKernel = false;
 
   static constexpr float RABITQ_GATE_EPSILON = 1.9f;
   static constexpr float RABITQ_SELECTION_EPSILON = 1.9f;
@@ -320,6 +357,17 @@ public:
   // own task only at or above this many pooled candidates; smaller buckets
   // fold inline on the calling thread.  Mutable for tests.
   static inline int64_t rescoreTaskGrainCandidates = 256;
+  // Cached columns: the seed stage advises the max(k, this many) rows the
+  // next stage most likely reads.  Mutable for tests.
+  static inline int64_t rescoreAdviceRows = 64;
+  // Rounds the terminal rescore submitted on cached columns.
+  static inline std::atomic<int64_t> rescoreRoundsForTests{0};
+  // Cached overlays: listRoundBytes is counted in chunks of this size (the
+  // cache's default chunk). Rounds of list reads submitted, and the most
+  // chunks of lists one engine held at once.
+  static constexpr uint64_t LIST_ROUND_CHUNK = 64 << 10;
+  static inline std::atomic<int64_t> listRoundsForTests{0};
+  static inline std::atomic<uint64_t> listRoundPeakChunksForTests{0};
 
   // Cover the vectors whose estimate error can swap them with the k-th
   // neighbor; that band holds sublinearly more vectors as k grows. Constants
@@ -1131,7 +1179,7 @@ public:
         if (const auto* info = segInfos.at(i); info && info->bytesColumn()) {
           // Fixed-stride vector column. numVectors == #docs-with-field for
           // single-valued, or the total vector count for multi-valued.
-          VectorReader vr(reader.segments()[i].postingsReader(), *info);
+          VectorReader vr(reader.segments()[i].postingsReader(), *info, VectorReader::Values::DEFERRED);
           segCount = vr.numVectors();
           if (segCount > 0) {
             if (!VectorScorer::isScorable(vr.encoding(), metric)) {
@@ -1202,6 +1250,7 @@ public:
               input.rabitqBits = vaux->getRaBitQBits();
               input.rabitqQueryBits = query.getFieldType().ann().rabitqQueryBits;
               input.forceFaissRaBitQ = forceFaissRaBitQ;
+              input.rabitqBlocks = !rowRaBitQKernel && vaux->hasBlockLists();
               input.pqPerListTable = input.codec == KnnPlanner::Codec::PQ && input.l2
                   && !VectorAuxReader::usePrecomputedTable(faiss::METRIC_L2, true,
                       input.nlist, input.pqM, 1 << input.pqBits, segCount, dims);
@@ -1250,8 +1299,9 @@ public:
         .nprobe = query.getNProbe(), .referenceBreadth = defaultIvfNList(liveNTotal),
         .minScanFraction = query.getMinScanFraction(), .dimFactor = defaultAnnBreadthDimFactor(dims),
         .alpha = tuning.filteredCoverageAlpha, .flatDensity = tuning.flatDomainDensityThreshold, .selector = tuning.selector};
+      bool smallField = tuning.routing == Routing::AUTO && liveNTotal < tuning.exactBelowVectors;
       auto plan = KnnPlanner::choose(planSegments, planRequest, tuning.plannerCosts,
-                                    query.getExact() ? Routing::FORCE_EXACT : tuning.routing);
+                                    query.getExact() || smallField ? Routing::FORCE_EXACT : tuning.routing);
       ExecutionProfileRun* profile = context.planningContext().profiles
           ? context.planningContext().profiles->addQueryProfile(std::format("knn({})", query.getField())) : nullptr;
 
@@ -1292,6 +1342,18 @@ public:
       // RaBitQ query quantization is a search-time knob: the current
       // schema's value applies to every overlay.
       int32_t rabitqQueryBits = query.getFieldType().ann().rabitqQueryBits;
+      // Every overlay the plan scans loads together: on cached images, one
+      // read round over all of them (header, list sizes and footer each).
+      {
+        std::vector<const VectorAuxReader*> overlays;
+        for (size_t i = 0; i < numSegs; i++) {
+          const auto& input = planSegments[i];
+          if (plan.ivf[i] && input.vectors > 0 && input.liveVectors != 0 && input.eligibleDocs != 0) {
+            overlays.push_back(vauxPerSeg[i]);
+          }
+        }
+        VectorAuxReader::load(overlays);
+      }
       for (size_t i = 0; i < numSegs; i++) {
         auto& input = planSegments[i];
         int64_t segCount = input.vectors;
@@ -1332,7 +1394,7 @@ public:
               const auto& bitmap = live->rankLiveBitmap(query.getField(), [&]() {
                 ReadFrameBinding binding(ReadFrame::independent(currentReadScope()));
                 const auto& info = *segInfos.at(i);
-                VectorReader vr(seg.postingsReader(), info);
+                VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
                 return buildRankLiveBitmap(seg, vr, segCount);
               });
               rankLivePerSeg[i] = std::shared_ptr<const RankLiveBitmap>(std::move(live), &bitmap);
@@ -1366,8 +1428,7 @@ public:
             .ivfEngine = std::make_unique<SegmentIvfScanner<Groups, Owned>>(
                 *ivf, (int32_t)i, v2dPerSeg[i], input.unfiltered ? nullptr : domain, rankLivePerSeg[i],
                 metric, query.groups, PreparedQuery{indexQuery, (uint8_t)rabitqQueryBits},
-                vaux->getLists(), vaux->getAmplitudes(), vaux->getListLayout(),
-                interval ? &intervals : nullptr),
+                *vaux, rowRaBitQKernel ? 0 : vaux->getLists().blockBytes(), interval ? &intervals : nullptr),
           });
         } else {
           slots.push_back({
@@ -1385,6 +1446,7 @@ public:
         if (ivf != nullptr && input.bounded) boundedEligibleDocs += docs;
         if (reasons[i] == nullptr) {
           reasons[i] = query.getExact() ? "exact request" : vaux == nullptr ? "no overlay"
+              : smallField ? "small field"
               : tuning.routing == Routing::FORCE_EXACT ? "forced exact" : tuning.routing == Routing::FORCE_IVF ? "forced IVF"
               : plan.ivf[i] ? "lowest modeled configuration" : "cheaper exact configuration";
         }
@@ -1474,7 +1536,7 @@ public:
         auto& seg = reader.segments()[i];
         DocSet* domain = sourceDomain[i];
         const auto& info = *segInfos.at(i);
-        VectorReader vr(seg.postingsReader(), info);
+        VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
         if (KnnPlanner::borrowDomain(planSegments[i])) {
           static_assert(std::endian::native == std::endian::little);
           ranks.bits = {(const uint8_t*)((BitDocSet*)domain)->bits().words,
@@ -1520,7 +1582,8 @@ public:
       int64_t eligibleExamined = 0;
       VectorSearchRound round = VectorSearchRound::BREADTH;
       auto baseEngine = std::make_unique<CompositeVectorEngine<Groups, Owned>>(std::move(slots), ivfLiveTotal, kDocs,
-            metric, ctx.fanout, query.groups, v2dSpan, intervals, workBySeg);
+            metric, ctx.fanout, query.groups, v2dSpan, intervals, workBySeg,
+            query.getNProbe() > 0 ? 0 : tuning.segmentMinListScale * executionEffort.dimFactor);
       VectorEngine* engine = baseEngine.get();
       std::unique_ptr<VectorEngine> wrapperEngine;
       if (engineWrapperForTests) {
@@ -1604,6 +1667,11 @@ public:
           if (input.codec == KnnPlanner::Codec::PQ) w.pqScores = w.selectorPasses;
           else {
             w.oneBitScores = w.selectorPasses;
+            if (KnnPlanner::usesBlocks(input)) {
+              auto share = KnnPlanner::blockShare(input.dims, rate);
+              w.blockRows = (int64_t)std::ceil(w.physicalEntries * share.rows);
+              w.blockScores = std::min(w.oneBitScores, (int64_t)std::ceil(w.physicalEntries * share.scores));
+            }
             double survival = spent.oneBitScores ? (double)spent.extraBitScores / spent.oneBitScores : tuning.plannerCosts.extraBitSurvival(input.dims);
             if (input.rabitqBits > 1) w.extraBitScores = (int64_t)std::ceil(w.oneBitScores * survival);
           }
@@ -2013,8 +2081,9 @@ public:
     // task-local, while the bounded cut spans every chunk and segment.
     template <bool Groups, bool Owned> class SegmentIvfScanner {
       const CollapsePlan* groupPlan;
-      RaBitQAmplitudes amplitudes;
-      IvfListLayout listLayout;
+      // The overlay, which validates a list's amplitudes on its first scan.
+      const VectorAuxReader& overlay;
+      size_t blockBytes;  // 0: score rows only
       KnnIntervalCollector<Groups>* intervals;
 
       // Before folding a filtered domain, resolve each list rank to its doc.
@@ -2041,9 +2110,11 @@ public:
 
       faiss::IndexIVF& ivf;
       faiss::IndexIVFRaBitQ* rabitq;
-      // The overlay's file-backed lists (VectorAuxReader::getLists); ids are
-      // read as uint32 through ids32(), never through the widening get_ids().
-      const MmapInvertedLists& lists;
+      // The overlay's file-backed lists (VectorAuxReader::getLists). A direct
+      // image's lists are read in place; a cached image's from the bytes the
+      // engine's round pinned. Ids are read as uint32, never through the
+      // widening get_ids().
+      const OverlayInvertedLists& lists;
       int32_t segOrd;
       const Binding<Owned>& v2d;
       // LiveDocs caches this view per field and delete generation. The list
@@ -2207,10 +2278,10 @@ public:
                         const Binding<Owned>& v2d, DocSet* restrictedDomain,
                         std::shared_ptr<const RankLiveBitmap> rankLive, int32_t metric,
                         const CollapsePlan* groupPlan, PreparedQuery preparedQuery,
-                        const MmapInvertedLists& lists, RaBitQAmplitudes amplitudes,
-                        IvfListLayout listLayout, KnnIntervalCollector<Groups>* intervals)
-          : groupPlan(groupPlan), amplitudes(amplitudes), listLayout(listLayout), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
-            lists(lists), segOrd(segOrd), v2d(v2d), rankLive(std::move(rankLive)), restrictedDomain(restrictedDomain),
+                        const VectorAuxReader& overlay, size_t blockBytes, KnnIntervalCollector<Groups>* intervals)
+          : groupPlan(groupPlan), overlay(overlay), blockBytes(blockBytes), intervals(intervals), ivf(ivf),
+            rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
+            lists(overlay.getLists()), segOrd(segOrd), v2d(v2d), rankLive(std::move(rankLive)), restrictedDomain(restrictedDomain),
             metric(metric), preparedQuery(preparedQuery) {
         assert(preparedQuery.query != nullptr);
         assert(ivf.invlists == &lists);
@@ -2219,6 +2290,11 @@ public:
       bool usesIntervals() const { return intervals != nullptr; }
       int32_t getNList() const noexcept { return (int32_t)ivf.nlist; }
       int64_t physicalListSize(faiss::idx_t id) const { return (int64_t)lists.list_size((size_t)id); }
+      const OverlayInvertedLists& overlayLists() const noexcept { return lists; }
+      /// The lists are on a cached image: the engine reads a round's lists.
+      bool cachedLists() const noexcept { return !lists.direct(); }
+      /// Live list sizes read the lists' ids (under deletes).
+      bool readsLiveSizes() const noexcept { return rankLive != nullptr; }
 
       void coarseRun(int32_t dims,
                      std::vector<faiss::idx_t>& listIds,
@@ -2238,26 +2314,38 @@ public:
       /// (full selection always sums to ~N).  Under deletes this reads the
       /// cached rank-space liveness bitmap per id (no rank -> doc resolve);
       /// liveness only (not the query domain), matching the live-N
-      /// denominator.
-      int64_t liveListSize(faiss::idx_t listId, VectorSearchWork& work) const {
+      /// denominator. On a cached image `bytes` is the list's pinned bytes;
+      /// without them the list is read on its own (a blocking read, which the
+      /// engine's projection avoids).
+      int64_t liveListSize(faiss::idx_t listId, VectorSearchWork& work, const char* bytes) const {
         if (listId < 0 || (size_t)listId >= ivf.nlist) return 0;
-        auto listIds = lists.ids32((size_t)listId);
-        if (listIds.empty()) return 0;
-        if (!rankLive) return (int64_t)listIds.size();
+        size_t size = lists.list_size((size_t)listId);
+        if (size == 0) return 0;
+        if (!rankLive) return (int64_t)size;
 
-        work.allocatorEntries += (int64_t)listIds.size();
-        const uint8_t* bits = rankLive->bits;
-        int64_t liveSize = 0;
-        for (uint32_t r : listIds) liveSize += (bits[r >> 3] >> (r & 7)) & 1;
-        return liveSize;
+        work.allocatorEntries += (int64_t)size;
+        auto count = [bits = rankLive->bits](const OverlayInvertedLists::List& list) {
+          int64_t liveSize = 0;
+          for (size_t i = 0; i < list.count; i++) {
+            uint32_t r = list.ids[i];
+            liveSize += (bits[r >> 3] >> (r & 7)) & 1;
+          }
+          return liveSize;
+        };
+        if (lists.direct()) return count(lists.list((size_t)listId, lists.directBytes((size_t)listId)));
+        if (bytes) return count(lists.list((size_t)listId, bytes));
+        return lists.withList((size_t)listId, count);
       }
 
+      /// Scans lists listIds. On a cached image, listBytes holds each list's
+      /// pinned bytes by list id; a direct image's are read in place.
       VectorSearchWork searchSelectedLists(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
                                std::span<const float> centroidDists,
+                               std::span<const char* const> listBytes,
                                int64_t rangeLiveVectors, BoundedScanCut<Groups, Owned>& cut) const {
-        if (intervals) return scanLists<true>(request, listIds, centroidDists, rangeLiveVectors, cut);
-        return scanLists<false>(request, listIds, centroidDists, rangeLiveVectors, cut);
+        if (intervals) return scanLists<true>(request, listIds, centroidDists, listBytes, rangeLiveVectors, cut);
+        return scanLists<false>(request, listIds, centroidDists, listBytes, rangeLiveVectors, cut);
       }
 
     private:
@@ -2265,11 +2353,12 @@ public:
       VectorSearchWork scanLists(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
                                std::span<const float> centroidDists,
+                               std::span<const char* const> listBytes,
                                int64_t rangeLiveVectors, BoundedScanCut<Groups, Owned>& cut) const {
         assert(request.query != nullptr && request.dims == ivf.d);
         RoundSelector selector(*this, request);
         auto scan = [&](auto probe) {
-          return scanListsWithProbe<Interval>(request, listIds, centroidDists, rangeLiveVectors, cut, selector, probe);
+          return scanListsWithProbe<Interval>(request, listIds, centroidDists, listBytes, rangeLiveVectors, cut, selector, probe);
         };
         return selector.withProbe(ivf.ntotal, scan);
       }
@@ -2280,6 +2369,7 @@ public:
       LUXIR_NOINLINE VectorSearchWork scanListsWithProbe(const VectorSearchRequest& request,
                                std::span<const faiss::idx_t> listIds,
                                std::span<const float> centroidDists,
+                               std::span<const char* const> listBytes,
                                int64_t rangeLiveVectors, BoundedScanCut<Groups, Owned>& cut,
                                const RoundSelector& selector, Probe probe) const {
         auto handler = [&]() {
@@ -2290,14 +2380,24 @@ public:
         std::unique_ptr<faiss::InvertedListScanner> pqScanner;
         std::vector<float> centroid;
         std::optional<RaBitQScorer> oneBitScorer;
+        bool blocked = false;
+        constexpr bool unfiltered = std::is_same_v<Probe, std::nullptr_t>;
+        int kernels = RaBitQScorer::ROW_KERNEL;
+        int64_t blockRows = 0, blockScores = 0;
         bool multiBit = rabitq != nullptr && rabitq->rabitq.nb_bits > 1;
         if (rabitq != nullptr) {
           centroid.resize((size_t)ivf.d);
           // FAISS's distance computer remains for extended codes and for the
           // unquantized query (query bits 0).
-          if (KnnPlanner::usesScorer((int32_t)rabitq->rabitq.nb_bits, preparedQuery.queryBits, forceFaissRaBitQ))
+          if (KnnPlanner::usesScorer((int32_t)rabitq->rabitq.nb_bits, preparedQuery.queryBits, forceFaissRaBitQ)) {
+            blocked = blockBytes != 0 && RaBitQScorer::blockKernel(preparedQuery.queryBits);
             oneBitScorer.emplace(ivf.d, preparedQuery.queryBits,
-                                 rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query);
+                                 rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query,
+                                 RaBitQScorer::Level::BEST, blocked);
+            // Unfiltered lists need no row kernel tables. A filtered list
+            // builds the tables of the kernels its selected rows reach.
+            if (blocked) kernels = unfiltered ? RaBitQScorer::BLOCK_KERNEL : RaBitQScorer::LAZY;
+          }
         } else {
           // The scan loop selects rows and marks non-members in dense blocks.
           pqScanner.reset(ivf.get_InvertedListScanner(false, nullptr));
@@ -2308,21 +2408,17 @@ public:
           if (pqScanner) pqCodes.resize(RaBitQScorer::BLOCK_ROWS * ivf.code_size);
         int64_t scanned = 0, extra = 0, rejected = 0, visited = 0, passes = 0;
         bool keepMax = metric != (int32_t)api::VectorMetric::L2;
-        // Cold lists fault page by page, each a blocking device read, so a
-        // round reads its lists ahead.  A round is shorter than the gate's
-        // fault checks, so a sampled page of the codes turns advice on.
+        // Cold lists of a mapped overlay fault page by page, each a blocking
+        // device read, so a round reads its lists ahead. A round is shorter
+        // than the gate's fault checks, so a sampled page of the codes turns
+        // advice on. Each list is contiguous: one range per list.
+        InputFile* adviseFile = lists.adviseFile();
         RowReadAhead::Gate gate;
-        RowReadAhead ahead(gate, listLayout.file, 0, 1, (int64_t)listLayout.fileSize);
+        RowReadAhead ahead(gate, adviseFile, 0, 1, adviseFile ? (int64_t)adviseFile->size() : 0);
         auto queueList = [&](int64_t k) {
-          if (listIds[(size_t)k] < 0) return;
-          auto section = [&](size_t base, size_t stride) {
-            size_t row = listLayout.offsets[(size_t)listIds[(size_t)k]];
-            size_t end = listLayout.offsets[(size_t)listIds[(size_t)k] + 1];
-            ahead.queueRows((int64_t)(base + row * stride), (int64_t)(base + end * stride));
-          };
-          section(listLayout.ids, sizeof(uint32_t));
-          section(listLayout.codes, listLayout.codeSize);
-          if constexpr (Interval) section(listLayout.amplitudes, sizeof(float));
+          auto l = listIds[(size_t)k];
+          if (l < 0) return;
+          ahead.queueRows((int64_t)lists.offsetOf((size_t)l), (int64_t)lists.offsetOf((size_t)l + 1));
         };
         const float* listAmplitudes = nullptr;
         double selectionScale = 0;
@@ -2343,15 +2439,20 @@ public:
         for (size_t list = 0; list < listIds.size(); list++) {
           auto id = listIds[list];
           if (id < 0) continue;
-          if (list % LIST_PROBE_INTERVAL == 0 && !ahead.active() && listLayout.offsets[(size_t)id + 1] > listLayout.offsets[(size_t)id]) {
-            size_t middle = (listLayout.offsets[(size_t)id] + listLayout.offsets[(size_t)id + 1]) / 2;
-            ahead.probe({(int64_t)(listLayout.codes + middle * listLayout.codeSize)});
+          // An empty list scores nothing; a cached image did not read it.
+          if (lists.list_size((size_t)id) == 0) continue;
+          if (adviseFile) {
+            if (list % LIST_PROBE_INTERVAL == 0 && !ahead.active()) {
+              ahead.probe({(int64_t)lists.middleCodeOffset((size_t)id)});
+            }
+            ahead.sparseAt((int64_t)list, (int64_t)listIds.size(), queueList);
           }
-          ahead.sparseAt((int64_t)list, (int64_t)listIds.size(), queueList);
-          auto listRows = lists.ids32((size_t)id);
-          const uint32_t* ids = listRows.data();
-          const uint8_t* codes = lists.get_codes((size_t)id);
-          size_t count = listRows.size();
+          const char* bytes = lists.direct() ? lists.directBytes((size_t)id) : listBytes[(size_t)id];
+          assert(bytes != nullptr);
+          auto listView = lists.list((size_t)id, bytes);
+          const uint32_t* ids = listView.ids;
+          const uint8_t* codes = listView.codes;
+          size_t count = listView.count;
           visited += (int64_t)count;
           rowIds = ids;
           std::unique_ptr<faiss::FlatCodesDistanceComputer> distanceComputer;
@@ -2360,7 +2461,7 @@ public:
           if (rabitq != nullptr) {
             ivf.quantizer->reconstruct(id, centroid.data());
             if (oneBitScorer) {
-              oneBitScorer->setList(centroid.data());
+              oneBitScorer->setList(centroid.data(), kernels);
               gError = oneBitScorer->queryToCentroid();
             } else {
               distanceComputer.reset(rabitq->rabitq.get_distance_computer(
@@ -2371,7 +2472,8 @@ public:
               gError = dc->g_error;
             }
           } else pqScanner->set_list(id, centroidDists[list]);
-          if constexpr (Interval) listAmplitudes = amplitudes.list((size_t)id).data();
+          if constexpr (Interval) listAmplitudes = overlay.amplitudes((size_t)id, listView);
+          const uint8_t* listBlocks = blocked ? listView.blocks : nullptr;
           double gateScale = (double)gError * (RABITQ_GATE_EPSILON / 1.9f);
           selectionScale = (double)gError * RABITQ_SELECTION_EPSILON;
 
@@ -2384,19 +2486,54 @@ public:
             if (oneBitScorer) {
               alignas(64) float distances[RaBitQScorer::BLOCK_ROWS];
               const uint8_t* block = codes + begin * ivf.code_size;
-              if constexpr (std::is_same_v<Probe, std::nullptr_t>) {
+              // begin is a multiple of the block rows.
+              const uint8_t* blocks = blocked
+                  ? listBlocks + begin / RaBitQBlockLayout::ROWS * blockBytes : nullptr;
+              if constexpr (unfiltered) {
                 size_t rows = end - begin;
-                oneBitScorer->score(block, ivf.code_size, rows, distances);
+                if (blocked) {
+                  oneBitScorer->scoreBlocks(blocks, rows, distances);
+                  blockRows += (int64_t)(RaBitQBlockLayout::blocks(rows) * RaBitQBlockLayout::ROWS);
+                  blockScores += (int64_t)rows;
+                } else oneBitScorer->score(block, ivf.code_size, rows, distances);
                 scanned += (int64_t)rows;
                 for (size_t k = 0; k < rows; k++) admit(distances[k], begin + k);
               } else {
                 uint16_t selected[RaBitQScorer::BLOCK_ROWS];
                 size_t rows = 0;
-                for (size_t k = 0; k < end - begin; k++) {
-                  selected[rows] = (uint16_t)k;
-                  rows += probe(ids[begin + k]) ? 1 : 0;
+                if (blocked) {
+                  // Note where each block's selected rows start, so the scorer
+                  // finds dense blocks without another pass over the rows.
+                  constexpr size_t ROWS = RaBitQBlockLayout::ROWS;
+                  uint16_t starts[RaBitQScorer::BLOCK_ROWS / ROWS + 1];
+                  size_t n = end - begin, blockCount = RaBitQBlockLayout::blocks(n);
+                  for (size_t b = 0; b < blockCount; b++) {
+                    starts[b] = (uint16_t)rows;
+                    size_t first = b * ROWS;
+                    if (first + ROWS <= n) {
+#pragma GCC unroll 32
+                      for (size_t j = 0; j < ROWS; j++) {
+                        selected[rows] = (uint16_t)(first + j);
+                        rows += probe(ids[begin + first + j]) ? 1 : 0;
+                      }
+                    } else {
+                      for (size_t k = first; k < n; k++) {
+                        selected[rows] = (uint16_t)k;
+                        rows += probe(ids[begin + k]) ? 1 : 0;
+                      }
+                    }
+                  }
+                  starts[blockCount] = (uint16_t)rows;
+                  auto blockWork = oneBitScorer->score(block, ivf.code_size, blocks, selected, starts, blockCount, distances);
+                  blockRows += (int64_t)(blockWork.blocks * RaBitQBlockLayout::ROWS);
+                  blockScores += (int64_t)blockWork.rows;
+                } else {
+                  for (size_t k = 0; k < end - begin; k++) {
+                    selected[rows] = (uint16_t)k;
+                    rows += probe(ids[begin + k]) ? 1 : 0;
+                  }
+                  oneBitScorer->score(block, ivf.code_size, selected, rows, distances);
                 }
-                oneBitScorer->score(block, ivf.code_size, selected, rows, distances);
                 scanned += (int64_t)rows;
                 for (size_t k = 0; k < rows; k++) admit(distances[k], begin + selected[k]);
               }
@@ -2480,10 +2617,13 @@ public:
         } else work.depthEntries = visited;
         work.pqScores = pqScores;
         work.oneBitScores = rabitq != nullptr ? scanned : 0;
+        work.blockRows = blockRows;
+        work.blockScores = blockScores;
         work.extraBitScores = extra;
         work.gateRejections = rejected;
         int64_t scoredCodes = work.pqScores + (multiBit ? extra : work.oneBitScores);
-        work.scoreBytes = scoredCodes * (int64_t)ivf.code_size;
+        work.scoreBytes = (scoredCodes - blockScores) * (int64_t)ivf.code_size
+            + (blocked ? blockRows / (int64_t)RaBitQBlockLayout::ROWS * (int64_t)blockBytes : 0);
         return work;
       }
     };
@@ -2501,6 +2641,97 @@ public:
       int32_t metric;
       bool normalizeColumnOnCosineRescore;
 
+      // The vectors as a scan reads them. A direct column (RAM, a mapping) is
+      // one window over its image (RowReadAhead advises its pages ahead). A
+      // deferred column (a cached image) is read one of two ways. A scan that
+      // expects to read at least half of the vectors reads windows of
+      // tuning.scanWindowBytes, whole vectors, aligned to multiples of the
+      // window: loading a window pins it in its own operation scope, which the
+      // next window replaces, and advises the windows of the next
+      // tuning.scanAheadBytes, so their fills run together and overlap
+      // scoring. Ranks may move anywhere; an ascending scan loads each window
+      // once. A sparser walk reads vector by vector, and RowReadAhead advises
+      // the vectors of each batch ahead, so it fills only what it reads rather
+      // than windows it mostly skips.
+      class ScanWindows {
+        VectorReader& vr;
+        int64_t stride;
+        int64_t numVals;
+        int64_t rows;
+        int64_t aheadWindows;
+        bool perVector;
+        int64_t begin = 0, end = 0, advised = -1;
+        const char* base = nullptr;
+        std::unique_ptr<ShortReadScope> pins;  // the loaded window
+
+        ReadRange windowRange(int64_t window) const {
+          int64_t from = window * rows;
+          return vr.rowRange(from, std::min(numVals, from + rows));
+        }
+
+        LUXIR_NOINLINE void load(int64_t rank) {
+          while (true) {
+            int64_t window = rank / rows, last = (numVals - 1) / rows;
+            // A backward move starts the advice again: what it advised may be gone.
+            if (window * rows < begin) advised = window;
+            base = nullptr;
+            begin = end = 0;
+            pins.reset();
+            try {
+              pins = std::make_unique<ShortReadScope>();
+              ReadRound round(pins->scope());
+              size_t slot = round.require(windowRange(window));
+              for (int64_t w = std::max(advised, window) + 1; w <= std::min(last, window + aheadWindows); w++) {
+                round.advise(windowRange(w));
+                advised = w;
+              }
+              round.submit();
+              round.wait();
+              if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
+              base = round.view(slot).data();
+              round.adopt();
+              begin = window * rows;
+              end = std::min(numVals, begin + rows);
+              return;
+            } catch (const ResourceExhaustedError& e) {
+              // The request's pin limit refuses this window: take smaller ones.
+              if (e.code != "request_pin_limit_exceeded" || rows == 1) throw;
+              rows /= 2;
+              advised = -1;
+            }
+          }
+        }
+
+      public:
+        // expectedVectors: how many vectors the scan reads, at most numVectors().
+        ScanWindows(VectorReader& vr, int64_t expectedVectors)
+          : vr(vr), stride(std::max<int64_t>(1, vr.valueBytes())), numVals(vr.numVectors()),
+            rows(std::max<int64_t>(1, tuning.scanWindowBytes / stride)),
+            aheadWindows(std::max<int64_t>(1, tuning.scanAheadBytes / (rows * stride))),
+            perVector(vr.deferred() && expectedVectors * 2 < numVals) {
+          if (!vr.deferred()) {
+            rows = numVals;
+            end = numVals;
+            if (numVals > 0) base = vr.rowAtRank(0).data();
+          }
+        }
+
+        // How the scan's RowReadAhead works with these reads: unchanged on a
+        // direct column and for vector-by-vector reads (it advises each
+        // batch's vectors on a cached image), and off for windows (load()
+        // advises them).
+        void readAhead(RowReadAhead& ahead) {
+          if (vr.deferred() && !perVector) ahead.disable();
+        }
+
+        // The view is valid until the next call (a deferred reader's rule).
+        LUXIR_INLINE std::string_view at(int64_t rank) {
+          if (perVector) return vr.rowAtRank(rank);
+          if ((uint64_t)(rank - begin) >= (uint64_t)(end - begin)) [[unlikely]] load(rank);
+          return std::string_view(base + (size_t)(rank - begin) * (size_t)stride, (size_t)stride);
+        }
+      };
+
       // Keep each shape/arm in its own function so read-ahead and domain
       // dispatch cannot consume the sequential loop's inlining budget.
       static LUXIR_INLINE bool pooledInRun(std::span<const uint8_t> elig, int64_t begin, int64_t end) {
@@ -2510,16 +2741,16 @@ public:
         return false;
       }
       template <bool Multi, class Emit>
-      LUXIR_INLINE void scoreRun(VectorReader& vr, const VectorScorer& scorer, Emit& emit,
+      LUXIR_INLINE void scoreRun(ScanWindows& vectors, const VectorScorer& scorer, Emit& emit,
                                 int64_t& scored, int32_t doc, int64_t begin, int64_t end) {
         emit(doc, [&]() LUXIR_INLINE {
           scored += end - begin;
           if constexpr (Multi) {
             auto [rank, score] = bestInRun(begin, end, [&](int64_t r) LUXIR_INLINE {
-              return scorer.score(vr.rowAtRank(r), 0.0f);
+              return scorer.score(vectors.at(r), 0.0f);
             });
             return VectorEngineHit{score, segOrd, rank};
-          } else return VectorEngineHit{scorer.score(vr.rowAtRank(begin), 0.0f), segOrd, begin};
+          } else return VectorEngineHit{scorer.score(vectors.at(begin), 0.0f), segOrd, begin};
         });
       }
       template <bool Multi, bool Sparse, class Emit>
@@ -2529,6 +2760,9 @@ public:
         RowReadAhead::Gate gate;
         int64_t count = domain->card(), vectorsScored = 0, sparseMaps = 0, multiMaps = 0;
         if (!count) return {};
+        // Domain docs with this field hold about this many vectors.
+        ScanWindows vectors(vr, (int64_t)((double)std::min<int64_t>(count, vr.docsWithField())
+            * ((double)vr.numVectors() / std::max(1, vr.docsWithField()))));
         const auto* bits = domain->type == DocSet::BITSET ? &((const BitDocSet*)domain)->bits() : nullptr;
         std::span<const int32_t> docs = domain->type == DocSet::ARRAY
             ? ((const ArrDocSet*)domain)->docs() : std::span<const int32_t>{};
@@ -2559,6 +2793,7 @@ public:
         // its ranges so the end-rank stream is decoded once, in order.
         std::optional<std::deque<QueuedRange>> queuedRanges;
         RowReadAhead ahead(gate, col);
+        vectors.readAhead(ahead);
         // Probe at most two domain members once, then let the gate
         // observe faults. Probing must not move the read-ahead cursor.
         auto probeFieldDocs = col.docsReader().bitmapIterator();
@@ -2618,7 +2853,7 @@ public:
               multiMaps++;
               auto run = queuedRanges->front();
               queuedRanges->pop_front();
-              if (!pooledInRun(elig, run.begin, run.end)) scoreRun<true>(vr, scorer, emit, vectorsScored, doc, run.begin, run.end);
+              if (!pooledInRun(elig, run.begin, run.end)) scoreRun<true>(vectors, scorer, emit, vectorsScored, doc, run.begin, run.end);
               return;
             }
           }
@@ -2626,7 +2861,7 @@ public:
           if (rank < 0) return;
           if constexpr (Multi) multiMaps++;
           auto [begin, end] = valueRange(rank);
-          if (!pooledInRun(elig, begin, end)) scoreRun<Multi>(vr, scorer, emit, vectorsScored, doc, begin, end);
+          if (!pooledInRun(elig, begin, end)) scoreRun<Multi>(vectors, scorer, emit, vectorsScored, doc, begin, end);
         });
         VectorSearchWork work;
         work.domainDocs = count; work.exactVectors = vectorsScored;
@@ -2638,11 +2873,13 @@ public:
                                                     std::span<const uint8_t> elig, Emit emit) {
         auto& col = vr.strColReader();
         int64_t numVectors = vr.numVectors(), vectorsScored = 0, domainProbes = 0, sparseMaps = 0, multiMaps = 0;
+        ScanWindows vectors(vr, numVectors);
         RowReadAhead::Gate gate;
         // The dense arm walks ranks sequentially. Independent forward
         // probes keep array domains linear for both scoring and read-ahead.
         DocSetProbe probe(domain), aheadProbe(domain);
         RowReadAhead ahead(gate, col);
+        vectors.readAhead(ahead);
         std::optional<MonoReader::BulkValues> aheadOwners;
         if (Filtered && Multi) aheadOwners.emplace(*v2d.mono);
         int32_t aheadDoc = -1;
@@ -2676,7 +2913,7 @@ public:
               owners.next();
             } while (end < numVectors && (int32_t)owners.value() == doc);
             readAhead(rank);
-            if (eligibleDoc(doc) && !pooledInRun(elig, rank, end)) scoreRun<true>(vr, scorer, emit, vectorsScored, doc, rank, end);
+            if (eligibleDoc(doc) && !pooledInRun(elig, rank, end)) scoreRun<true>(vectors, scorer, emit, vectorsScored, doc, rank, end);
             rank = end;
           }
         } else {
@@ -2687,7 +2924,7 @@ public:
             if (pooledInRun(elig, rank, rank + 1)) continue;
             if constexpr (Sparse) sparseMaps++;
             int32_t doc = Sparse ? v2d.resolve(rank) : (int32_t)rank;
-            if (eligibleDoc(doc)) scoreRun<false>(vr, scorer, emit, vectorsScored, doc, rank, rank + 1);
+            if (eligibleDoc(doc)) scoreRun<false>(vectors, scorer, emit, vectorsScored, doc, rank, rank + 1);
           }
         }
         VectorSearchWork work;
@@ -2705,6 +2942,11 @@ public:
           OwnershipMapper::Cursor families(*v2d.owners, guard.pool());
           RowReadAhead::Gate gate;
           RowReadAhead ahead(gate, vr.strColReader());
+          // A selective walk of families reads few of the vectors: estimate from the unit domain.
+          int64_t expected = v2d.unitDomain && v2d.units > 0
+              ? (int64_t)((double)v2d.unitDomain->card() * ((double)vr.numVectors() / v2d.units)) : vr.numVectors();
+          ScanWindows vectors(vr, expected);
+          vectors.readAhead(ahead);
           int64_t scored = 0, visits = 0;
           auto visit = [&](int32_t unit) {
             visits++;
@@ -2712,7 +2954,7 @@ public:
             auto [begin, end] = values.range(family.first, family.end);
             if (begin == end || pooledInRun(elig, begin, end)) return;
             ahead.scanAt(begin);
-            scoreRun<true>(vr, scorer, emit, scored, unit, begin, end);
+            scoreRun<true>(vectors, scorer, emit, scored, unit, begin, end);
           };
           if (v2d.unitDomain) v2d.unitDomain->forEach(visit);
           else for (int32_t unit = 0; unit < v2d.units; unit++) visit(unit);
@@ -2764,7 +3006,7 @@ public:
           result.boundedSelection = VectorSelection::COMPLETE;
           return result;
         }
-        VectorReader vr(seg.postingsReader(), *segInfo);
+        VectorReader vr(seg.postingsReader(), *segInfo, VectorReader::Values::DEFERRED);
         int64_t numVectors = vr.numVectors();
         if (numVectors == 0) {
           result.boundedSelection = VectorSelection::COMPLETE;
@@ -2854,6 +3096,7 @@ public:
       int64_t kDocs;
       int32_t metric;
       FanoutScope* fanout;
+      double minListScale = 0; // Lists per sqrt(nlist) each slot probes first; 0 is off.
 
       struct CoarseRun {
         std::vector<faiss::idx_t> listIds;
@@ -2906,6 +3149,18 @@ public:
       std::vector<size_t> scannedListCount;
       bool coarseReady = false;
       bool coarseScanned = false;
+      // Overlays on cached images. A round reads the lists it scans (and,
+      // under deletes, the lists whose live size the allocation needs) in one
+      // ReadRound, coalescing adjacent lists, on an operation scope of its own.
+      // heldBytes[slot][list] is a pinned list's first byte, else null; the
+      // pins are released when the round's scan joins (release()). Slots on
+      // direct images read in place and take no part.
+      std::vector<std::vector<const char*>> heldBytes;
+      std::vector<std::pair<size_t, faiss::idx_t>> heldLists;
+      std::vector<std::unique_ptr<OperationReadScope>> heldScopes;
+      uint64_t heldChunks = 0;  // LIST_ROUND_CHUNK chunks pinned, slack included
+      bool anyCached = false;
+      bool cachedLiveSizes = false;  // a cached slot's live sizes read its ids
 
       CoarseHead makeHead(int32_t slotOrd, const Allocation& state) const {
         const auto& run = runs[(size_t)slotOrd];
@@ -2938,6 +3193,19 @@ public:
           workBySeg[(size_t)slots[i].segOrd].coarseDims += (int64_t)ivf->getNList() * request.dims;
           while (allocation.cursors[i] < runs[i].listIds.size() && runs[i].listIds[allocation.cursors[i]] < 0)
             allocation.cursors[i]++;
+          if (minListScale > 0 && slots[i].liveVectorCount < tuning.segmentMinListMaxVectors) {
+            auto minLists = (size_t)std::ceil(minListScale * std::sqrt((double)ivf->getNList()));
+            auto& pos = allocation.cursors[i];
+            while (selectedListIds[i].size() < minLists && pos < runs[i].listIds.size()) {
+              int64_t live = liveSize(i, pos);
+              selectedListIds[i].push_back(runs[i].listIds[pos]);
+              selectedCentroidDists[i].push_back(runs[i].centroidDists[pos]);
+              selectedListLiveSizes[i].push_back(live);
+              // Outside the shared budget: charging it would starve the
+              // large slots of the fraction they get today.
+              do { pos++; } while (pos < runs[i].listIds.size() && runs[i].listIds[pos] < 0);
+            }
+          }
           if (allocation.cursors[i] >= runs[i].listIds.size()) continue;
           allocation.heads[i] = makeHead((int32_t)i, allocation);
           allocation.heapIndexes.push_back((int32_t)i);
@@ -2947,8 +3215,11 @@ public:
 
       int64_t liveSize(size_t slot, size_t cursor) {
         auto& size = runs[slot].liveSizes[cursor];
-        if (size < 0) size = slots[slot].ivfEngine->liveListSize(runs[slot].listIds[cursor],
-            workBySeg[(size_t)slots[slot].segOrd]);
+        if (size < 0) {
+          faiss::idx_t list = runs[slot].listIds[cursor];
+          const char* bytes = heldBytes[slot].empty() || list < 0 ? nullptr : heldBytes[slot][(size_t)list];
+          size = slots[slot].ivfEngine->liveListSize(list, workBySeg[(size_t)slots[slot].segOrd], bytes);
+        }
         return size;
       }
 
@@ -2958,6 +3229,12 @@ public:
       // dispatch visit those physical ids again. Their work is charged now.
       template <typename Append>
       void allocate(Allocation& state, const VectorSearchRequest& request, Append&& append) {
+        allocate(state, request, [&](size_t slot, size_t cursor) { return liveSize(slot, cursor); },
+                 std::forward<Append>(append));
+      }
+
+      template <typename Size, typename Append>
+      void allocate(Allocation& state, const VectorSearchRequest& request, Size&& sizeOf, Append&& append) {
         if (request.round != VectorSearchRound::BREADTH || state.heapSize <= 0) return;
         bool advance = coarseScanned;
         if (!advance && state.cost + 1.0e-15 >= request.scanFraction) return;
@@ -2966,7 +3243,7 @@ public:
           advance = false;
           int32_t slot = pq.indexOfTop();
           size_t cursor = state.cursors[(size_t)slot];
-          int64_t live = liveSize((size_t)slot, cursor);
+          int64_t live = sizeOf((size_t)slot, cursor);
           append((size_t)slot, cursor, live);
           if (ivfLiveTotal > 0) state.cost += (double)live / ivfLiveTotal;
           auto& pos = state.cursors[(size_t)slot];
@@ -2979,8 +3256,175 @@ public:
         state.heapSize = (int32_t)pq.size();
       }
 
+      static uint64_t chunksOf(const ReadRange& range) {
+        const auto& extent = range.extent();
+        uint64_t from = extent.offset() / LIST_ROUND_CHUNK;
+        uint64_t to = (extent.offset() + extent.protectedLength() - 1) / LIST_ROUND_CHUNK + 1;
+        return to - from;
+      }
+      uint64_t listRoundChunks() const {
+        return std::max<uint64_t>(1, (uint64_t)std::max<int64_t>(tuning.listRoundBytes, 0) / LIST_ROUND_CHUNK);
+      }
+      // The lists of `sorted` (ascending ids of one slot) that are neither
+      // held nor empty, as runs of lists contiguous in the file: f(first,
+      // last). Lists between two of a run are empty.
+      template <class F>
+      void forUnheldRuns(size_t slot, std::span<const faiss::idx_t> sorted, F&& f) const {
+        const auto& lists = slots[slot].ivfEngine->overlayLists();
+        const auto& held = heldBytes[slot];
+        auto wanted = [&](size_t list) { return held[list] == nullptr && lists.list_size(list) != 0; };
+        for (size_t i = 0; i < sorted.size();) {
+          size_t first = (size_t)sorted[i++];
+          if (!wanted(first)) continue;
+          size_t last = first + 1;
+          for (; i < sorted.size(); i++) {
+            size_t next = (size_t)sorted[i];
+            if (!wanted(next)) continue;
+            if (lists.bytesOf(last, next) != 0) break;
+            last = next + 1;
+          }
+          f(first, last);
+        }
+      }
+
+      // Reads the lists `wanted` (slot, list id) of cached slots that are not
+      // held yet in one ReadRound, and holds them until release(). Adjacent
+      // lists of a slot are one range. Rethrows the first failed read; the
+      // lists it read are then released with it.
+      void readLists(std::vector<std::pair<size_t, faiss::idx_t>>& wanted) {
+        std::sort(wanted.begin(), wanted.end());
+        wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+        struct Run { size_t slot, first, last; };
+        std::vector<Run> runs;
+        std::vector<faiss::idx_t> ids;
+        for (size_t b = 0; b < wanted.size();) {
+          size_t slot = wanted[b].first, e = b;
+          ids.clear();
+          while (e < wanted.size() && wanted[e].first == slot) {
+            if (wanted[e].second >= 0) ids.push_back(wanted[e].second);
+            e++;
+          }
+          if (slots[slot].ivfEngine && slots[slot].ivfEngine->cachedLists()) {
+            forUnheldRuns(slot, ids, [&](size_t first, size_t last) { runs.push_back({slot, first, last}); });
+          }
+          b = e;
+        }
+        if (runs.empty()) return;
+        auto scope = std::make_unique<OperationReadScope>();
+        std::vector<const char*> views(runs.size());
+        {
+          ReadRound round(scope->scope);
+          std::vector<size_t> slotsOf;
+          slotsOf.reserve(runs.size());
+          for (const auto& run : runs) {
+            slotsOf.push_back(round.require(slots[run.slot].ivfEngine->overlayLists().range(run.first, run.last)));
+          }
+          round.submit();
+          round.wait();
+          for (size_t i = 0; i < runs.size(); i++) {
+            if (!round.ok(slotsOf[i])) std::rethrow_exception(round.error(slotsOf[i]));
+            views[i] = round.view(slotsOf[i]).data();
+          }
+          round.adopt();
+          listRoundsForTests.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (size_t i = 0; i < runs.size(); i++) {
+          const auto& run = runs[i];
+          const auto& lists = slots[run.slot].ivfEngine->overlayLists();
+          heldChunks += chunksOf(lists.range(run.first, run.last));
+          for (size_t list = run.first; list < run.last; list++) {
+            heldBytes[run.slot][list] = views[i] + lists.bytesOf(run.first, list);
+            heldLists.emplace_back(run.slot, (faiss::idx_t)list);
+          }
+        }
+        heldScopes.push_back(std::move(scope));
+        uint64_t peak = listRoundPeakChunksForTests.load(std::memory_order_relaxed);
+        while (heldChunks > peak && !listRoundPeakChunksForTests.compare_exchange_weak(peak, heldChunks, std::memory_order_relaxed)) {}
+      }
+
+      // Releases every held list.
+      void release() noexcept {
+        for (auto [slot, list] : heldLists) heldBytes[slot][(size_t)list] = nullptr;
+        heldLists.clear();
+        heldScopes.clear();
+        heldChunks = 0;
+      }
+
+      // Under deletes the allocator prices a cached slot's list by its live
+      // ids, which would read lists one at a time. Instead, project the
+      // allocation with physical sizes standing in for unknown live sizes.
+      // They are never smaller, so the projection is a prefix of the real
+      // allocation (the order is by centroid score alone). Read every cached
+      // list of the projection and the next head in one round, count the live
+      // ids of those of unknown size, and repeat until the projection needs no
+      // unknown size; each pass learns at least one size, so this ends. A pass
+      // after the first reads only the lists the projection grew by. The
+      // allocation (and nextFraction()) then read nothing, and the round's
+      // scan finds its lists held unless holding them would pass the round's
+      // cap, in which case they are released and read again with the scan.
+      void resolveLiveSizes(const Allocation& state, const VectorSearchRequest& request) {
+        if (!cachedLiveSizes || request.round != VectorSearchRound::BREADTH) return;
+        std::vector<std::pair<size_t, size_t>> unknown;
+        std::vector<std::pair<size_t, faiss::idx_t>> others, batch;
+        uint64_t cap = listRoundChunks();
+        auto chunksOfList = [&](size_t slot, faiss::idx_t list) {
+          return chunksOf(slots[slot].ivfEngine->overlayLists().range((size_t)list, (size_t)list + 1));
+        };
+        for (;;) {
+          unknown.clear();
+          others.clear();
+          auto sizeOf = [&](size_t slot, size_t cursor) {
+            const auto& ivf = *slots[slot].ivfEngine;
+            faiss::idx_t list = runs[slot].listIds[cursor];
+            bool held = ivf.cachedLists() && heldBytes[slot][(size_t)list] != nullptr;
+            int64_t live = runs[slot].liveSizes[cursor];
+            if (live < 0 && ivf.cachedLists() && ivf.readsLiveSizes() && !held) {
+              unknown.emplace_back(slot, cursor);
+              return ivf.physicalListSize(list);
+            }
+            if (ivf.cachedLists() && !held) others.emplace_back(slot, list);
+            return live >= 0 ? live : liveSize(slot, cursor);
+          };
+          Allocation projected = state;
+          allocate(projected, request, sizeOf, [](size_t, size_t, int64_t) {});
+          if (projected.heapSize > 0) {
+            IndexedPQ<CoarseHead, CoarseHeadLess, int32_t> pq(projected.heads, projected.heapIndexes, projected.heapSize);
+            size_t slot = (size_t)pq.indexOfTop();
+            sizeOf(slot, projected.cursors[slot]);
+          }
+          if (unknown.empty()) return;
+          // The lists of unknown size in batches within the round's cap (at
+          // least one list each); the last batch also takes the projection's
+          // other lists while they fit, so the scan finds them held.
+          for (size_t next = 0; next < unknown.size();) {
+            batch.clear();
+            size_t first = next;
+            uint64_t chunks = heldChunks;
+            for (; next < unknown.size(); next++) {
+              auto [slot, cursor] = unknown[next];
+              uint64_t added = chunksOfList(slot, runs[slot].listIds[cursor]);
+              if (next > first && chunks + added > cap) break;
+              batch.emplace_back(slot, runs[slot].listIds[cursor]);
+              chunks += added;
+            }
+            if (next == unknown.size()) {
+              for (auto [slot, list] : others) {
+                uint64_t added = chunksOfList(slot, list);
+                if (chunks + added > cap) continue;
+                batch.emplace_back(slot, list);
+                chunks += added;
+              }
+            }
+            readLists(batch);
+            for (size_t i = first; i < next; i++) liveSize(unknown[i].first, unknown[i].second);
+            if (heldChunks > cap) release();
+          }
+        }
+      }
+
       void allocateToBudget(const VectorSearchRequest& request) {
         ensureCoarseReady(request);
+        resolveLiveSizes(allocation, request);
         allocate(allocation, request, [&](size_t slot, size_t cursor, int64_t live) {
           selectedListIds[slot].push_back(runs[slot].listIds[cursor]);
           selectedCentroidDists[slot].push_back(runs[slot].centroidDists[cursor]);
@@ -3026,7 +3470,28 @@ public:
             unit.listEnd - unit.listBegin),
           std::span<const float>(
             selectedCentroidDists[(size_t)unit.slotOrd].data() + unit.listBegin,
-            unit.listEnd - unit.listBegin), unit.live, cut);
+            unit.listEnd - unit.listBegin),
+          heldBytes[(size_t)unit.slotOrd], unit.live, cut);
+      }
+
+      // The unit's lists that a cached slot reads, and the chunks they span
+      // (adjacent lists counted once).
+      uint64_t unitLists(const ScanUnit& unit, std::vector<std::pair<size_t, faiss::idx_t>>& wanted,
+                         std::vector<faiss::idx_t>& sorted) const {
+        size_t slot = (size_t)unit.slotOrd;
+        const auto* ivf = slots[slot].ivfEngine.get();
+        if (ivf == nullptr || !ivf->cachedLists() || unit.listBegin == unit.listEnd) return 0;
+        const auto& selected = selectedListIds[slot];
+        sorted.assign(selected.begin() + (ptrdiff_t)unit.listBegin, selected.begin() + (ptrdiff_t)unit.listEnd);
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        std::erase_if(sorted, [](faiss::idx_t list) { return list < 0; });
+        uint64_t chunks = 0;
+        forUnheldRuns(slot, sorted, [&](size_t first, size_t last) {
+          chunks += chunksOf(ivf->overlayLists().range(first, last));
+          for (size_t list = first; list < last; list++) wanted.emplace_back(slot, (faiss::idx_t)list);
+        });
+        return chunks;
       }
 
     public:
@@ -3034,9 +3499,19 @@ public:
                             int64_t ivfLiveTotal, int64_t kDocs, int32_t metric,
                             FanoutScope* fanout, const CollapsePlan* groupPlan,
                             std::span<const Binding<Owned>> groupV2d, KnnIntervalCollector<Groups>& intervals,
-                            std::span<VectorSearchWork> workBySeg) noexcept
+                            std::span<VectorSearchWork> workBySeg, double minListScale = 0)
         : intervals(intervals), groupPlan(groupPlan), groupV2d(groupV2d), slots(std::move(slots)),
-          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout) {}
+          workBySeg(workBySeg), ivfLiveTotal(ivfLiveTotal), kDocs(kDocs), metric(metric), fanout(fanout),
+          minListScale(minListScale) {
+        heldBytes.resize(this->slots.size());
+        for (size_t i = 0; i < this->slots.size(); i++) {
+          const auto* ivf = this->slots[i].ivfEngine.get();
+          if (ivf == nullptr || !ivf->cachedLists()) continue;
+          heldBytes[i].assign((size_t)ivf->getNList(), nullptr);
+          anyCached = true;
+          cachedLiveSizes |= ivf->readsLiveSizes();
+        }
+      }
 
       double coveredFraction() const { return std::min(1.0, allocation.cost); }
       std::vector<size_t> listsProbedBySegment() const {
@@ -3071,6 +3546,8 @@ public:
           for (size_t i = 0; i < slots.size(); i++) if (slots[i].ivfEngine && !slots[i].ivfEngine->usesIntervals())
             for (auto list : selectedListIds[i]) add(i, list);
         } else {
+          // The lists this reads stay held for the round that follows.
+          resolveLiveSizes(allocation, request);
           Allocation projected = allocation;
           allocate(projected, request, [&](size_t slot, size_t cursor, int64_t) { add(slot, runs[slot].listIds[cursor]); });
         }
@@ -3103,6 +3580,9 @@ public:
         merged.boundedSelection = VectorSelection::COMPLETE;
         merged.breadthExhausted = true;
         if (request.candidates <= 0) return merged;
+        // Lists this round holds (read for live sizes, by preview() before it,
+        // or for its scan) are released when it returns or throws.
+        auto releaseHeld = scope_guard([&] { release(); });
 
         // Every allocated list is scanned before the host checks fill.
         allocateToBudget(request);
@@ -3155,11 +3635,38 @@ public:
           bool spawnTasks = fanout && fanout->publishesEvery() && units.size() > 1;
           if (spawnTasks) parallelScanRoundsForTests.fetch_add(1, std::memory_order_relaxed);
           std::vector<VectorSearchWork> work(units.size());
-          FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-          task_group_fanout(spawnTasks ? &runner : nullptr, units.size(), [&](size_t i) {
-            return [&, i]() { work[i] = scanUnit(units[i], request, cut); };
-          });
-          runner.join();
+          // Cached slots: the lists of units [u, e) are read in one round,
+          // at most listRoundBytes of them beyond those already held (at least
+          // one unit), and released once the units are scanned, before the
+          // next units' lists are read. Without cached slots this is one pass
+          // that reads nothing.
+          std::vector<std::pair<size_t, faiss::idx_t>> wanted;
+          std::vector<faiss::idx_t> sorted;
+          uint64_t cap = listRoundChunks();
+          for (size_t u = 0; u < units.size();) {
+            size_t e = units.size();
+            if (anyCached) {
+              wanted.clear();
+              uint64_t chunks = heldChunks;
+              for (e = u; e < units.size(); e++) {
+                size_t mark = wanted.size();
+                uint64_t added = unitLists(units[e], wanted, sorted);
+                if (e > u && chunks + added > cap) {
+                  wanted.resize(mark);
+                  break;
+                }
+                chunks += added;
+              }
+              readLists(wanted);
+            }
+            FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
+            task_group_fanout(spawnTasks && e - u > 1 ? &runner : nullptr, e - u, [&](size_t i) {
+              return [&, i = u + i]() { work[i] = scanUnit(units[i], request, cut); };
+            });
+            runner.join();
+            if (e < units.size()) release();
+            u = e;
+          }
           merged = cut.take();
           for (size_t i = 0; i < units.size(); i++) {
             if (i == 0 || units[i].slotOrd != units[i - 1].slotOrd) {
@@ -3437,7 +3944,7 @@ private:
       std::optional<VectorReader::Iterator> docs;
       if constexpr (Groups) if (!exact) {
         const auto& info = *segInfos.at((size_t)segOrd);
-        column.emplace(reader.segments()[(size_t)segOrd].postingsReader(), info);
+        column.emplace(reader.segments()[(size_t)segOrd].postingsReader(), info, VectorReader::Values::DEFERRED);
         if (column->multiValued()) docs.emplace(column->strColReader());
       }
       auto guard = MemPool::threadLocalPoolGuard();
@@ -3492,6 +3999,63 @@ private:
     for (size_t i : seeds) records[i].selected = true;
     float pessimisticFloor = collector.floorScore();
 
+    // Cached segments read their candidates in shared rounds: a stage requires
+    // every bucket's reads in one ReadRound, so it waits on one round over any
+    // number of segments (or one per tuning.rescoreRoundBytes). The pins are
+    // the request's and are released once their rows are scored. Direct images
+    // (RAM, mappings) read in place. Looked up lazily, by segment.
+    struct CachedRows {
+      std::optional<ReadPart> part;  // nullopt: a direct image
+      uint64_t stride = 0;
+      bool known = false;
+      // Set when the rows either stage can select cover at least half of the
+      // column's chunks: per scan window that holds some of them, the ranks
+      // [first, second) from the first to the last. Both stages then read
+      // whole windows, as a flat scan does, so neighbouring rows share a source
+      // read. Empty: read row by row.
+      std::vector<std::pair<int64_t, int64_t>> windows;
+    };
+    std::pmr::vector<CachedRows> cachedRows(v2dPerSeg.size(), resource);
+    auto rowsOf = [&](int32_t segOrd) -> const CachedRows& {
+      auto& rows = cachedRows[(size_t)segOrd];
+      if (!rows.known) {
+        const auto& info = *segInfos.at((size_t)segOrd);
+        rows.part = VectorReader::deferredValues(reader.segments()[(size_t)segOrd].postingsReader(), info);
+        rows.stride = (uint64_t)info.bytesStride();
+        rows.known = true;
+        if (rows.part) {
+          auto inSegment = std::ranges::equal_range(records, segOrd, {}, [](const auto& r) { return r.hit.segOrd; });
+          auto possible = [&](const auto& r) { return r.selected || r.upper >= pessimisticFloor; };
+          uint64_t covered = 0, past = 0;  // bytes of the cache chunks the rows touch
+          for (const auto& record : inSegment) {
+            if (!possible(record)) continue;
+            auto chunks = ReadScopeAccess::protectedRange(
+                rows.part->subrange((uint64_t)record.hit.valueRank * rows.stride, rows.stride));
+            if (!chunks || chunks->past <= past) continue;
+            covered += chunks->past - std::max(past, chunks->first);
+            past = chunks->past;
+          }
+          if (covered >= rows.part->whole().extent().length() / 2) {
+            int64_t windowRows = std::max<int64_t>(1,
+                std::min(tuning.scanWindowBytes, tuning.rescoreRoundBytes) / (int64_t)rows.stride);
+            for (const auto& record : inSegment) {
+              if (!possible(record)) continue;
+              int64_t rank = record.hit.valueRank;
+              if (rows.windows.empty() || rows.windows.back().first / windowRows != rank / windowRows) {
+                rows.windows.emplace_back(rank, rank + 1);
+              } else {
+                rows.windows.back().second = rank + 1;
+              }
+            }
+          }
+        }
+      }
+      return rows;
+    };
+    auto rowRange = [](const CachedRows& rows, int64_t rank) {
+      return rows.part->subrange((uint64_t)rank * rows.stride, rows.stride);
+    };
+
     auto readStage = [&](bool seed, float floor) {
       std::pmr::vector<size_t> selected(resource);
       for (size_t i = 0; i < records.size(); i++) {
@@ -3501,63 +4065,230 @@ private:
           selected.push_back(i);
         }
       }
-      std::pmr::vector<std::pair<size_t, size_t>> buckets(resource);
+      // Other values of a unit, including values in another segment, may
+      // already have established a better exact member. Members only improve,
+      // so a record skipped once stays skipped.
+      auto wanted = [&](const auto& record) {
+        return seed || record.upper >= record.unit->exact.load(std::memory_order_relaxed);
+      };
+      // Scores selected[b, e), all of one segment, through `column`.
+      auto scoreRun = [&](VectorReader& column, size_t b, size_t e, RowReadAhead* ahead) {
+        if (column.dims() != dims) {
+          throw RequestError(std::format(
+            "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));
+        }
+        VectorScorer scorer(queryPtr, dims, metric, normalizeColumnOnCosineRescore, column.encoding());
+        auto rankAt = [&](int64_t i) { return records[selected[b + (size_t)i]].hit.valueRank; };
+        int64_t count = (int64_t)(e - b), reads = 0;
+        if (ahead) ahead->probe({rankAt(count / 4), rankAt(count / 2 + count / 4)});
+        for (size_t i = b; i < e; i++) {
+          auto& record = records[selected[i]];
+          if (!wanted(record)) continue;
+          if (ahead) ahead->sparseAt((int64_t)(i - b), count, [&](int64_t pos) { auto rank = rankAt(pos); ahead->queueRows(rank, rank + 1); });
+          float score = scorer.score(column.rowAtRank(record.hit.valueRank), record.hit.score);
+          record.hit.score = score;
+          record.exact = true;
+          float best = record.unit->exact.load(std::memory_order_relaxed);
+          while (score > best && !record.unit->exact.compare_exchange_weak(best, score, std::memory_order_relaxed)) {}
+          reads++;
+        }
+        return reads;
+      };
+      // A run scores selected[b, e) of one segment; on a cached column it reads
+      // through views [first, last) of its round.
+      struct Run { size_t b, e, first, last; };
+      std::pmr::vector<Run> runs(resource);
+      std::pmr::vector<int64_t> readsByRun(resource);
+      // Runs body(i) for every run (large ones as tasks), then accounts their reads.
+      auto fan = [&](auto&& body) {
+        readsByRun.assign(runs.size(), 0);
+        std::pmr::vector<size_t> tasks(resource), local(resource);
+        for (size_t i = 0; i < runs.size(); i++) {
+          if (fanout && fanout->publishesEvery() && ((int64_t)(runs[i].e - runs[i].b) >= rescoreTaskGrainCandidates
+                           || i + 1 == runs.size())) tasks.push_back(i);
+          else local.push_back(i);
+        }
+        FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
+        task_group_fanout(tasks.size() > 1 ? &runner : nullptr, tasks.size(),
+                         [&](size_t i) { return [&, run = tasks[i]]() { readsByRun[run] = body(run); }; });
+        for (size_t i : local) readsByRun[i] = body(i);
+        runner.join();
+        for (size_t i = 0; i < runs.size(); i++) {
+          int32_t segOrd = records[selected[runs[i].b]].hit.segOrd;
+          auto& work = workBySeg[(size_t)segOrd];
+          (seed ? work.seedReads : work.remainingReads) += readsByRun[i];
+          work.scoreBytes += readsByRun[i] * (int64_t)segInfos.at((size_t)segOrd)->bytesStride();
+        }
+      };
+
+      // One bucket per segment. A direct image's bucket reads in place.
+      std::pmr::vector<std::pair<size_t, size_t>> cachedBuckets(resource);
       for (size_t b = 0; b < selected.size();) {
+        int32_t segOrd = records[selected[b]].hit.segOrd;
         size_t e = b + 1;
-        while (e < selected.size() && records[selected[e]].hit.segOrd == records[selected[b]].hit.segOrd) e++;
-        buckets.emplace_back(b, e);
+        while (e < selected.size() && records[selected[e]].hit.segOrd == segOrd) e++;
+        if (rowsOf(segOrd).part) cachedBuckets.emplace_back(b, e);
+        else runs.push_back({b, e, 0, 0});
         b = e;
       }
-      std::vector<int64_t> readsByBucket(buckets.size()), bytesByBucket(buckets.size());
-      auto readBucket = [&](size_t bucket) {
-        return [&, bucket]() {
-          auto [b, e] = buckets[bucket];
+      if (!runs.empty()) {
+        fan([&](size_t run) {
+          auto [b, e, first, last] = runs[run];
           int32_t segOrd = records[selected[b]].hit.segOrd;
-          const auto& info = *segInfos.at((size_t)segOrd);
-          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), info);
-          if (column.dims() != dims) {
-            throw RequestError(std::format(
-              "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));
-          }
-          VectorScorer scorer(queryPtr, dims, metric, normalizeColumnOnCosineRescore, column.encoding());
+          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), *segInfos.at((size_t)segOrd),
+                              VectorReader::Values::DEFERRED);
           RowReadAhead::Gate gate;
           RowReadAhead ahead(gate, column.strColReader());
-          auto rankAt = [&](int64_t i) { return records[selected[b + (size_t)i]].hit.valueRank; };
-          int64_t count = (int64_t)(e - b), reads = 0;
-          ahead.probe({rankAt(count / 4), rankAt(count / 2 + count / 4)});
-          for (size_t i = b; i < e; i++) {
-            auto& record = records[selected[i]];
-            // Other values of this unit, including values in another segment,
-            // may already have established a better exact member.
-            if (!seed && record.upper < record.unit->exact.load(std::memory_order_relaxed)) continue;
-            ahead.sparseAt((int64_t)(i - b), count, [&](int64_t pos) { auto rank = rankAt(pos); ahead.queueRows(rank, rank + 1); });
-            float score = scorer.score(column.rowAtRank(record.hit.valueRank), record.hit.score);
-            record.hit.score = score;
-            record.exact = true;
-            float best = record.unit->exact.load(std::memory_order_relaxed);
-            while (score > best && !record.unit->exact.compare_exchange_weak(best, score, std::memory_order_relaxed)) {}
-            reads++;
-          }
-          readsByBucket[bucket] = reads;
-          bytesByBucket[bucket] = reads * (int64_t)column.valueBytes();
-        };
-      };
-      std::pmr::vector<size_t> tasks(resource), local(resource);
-      for (size_t i = 0; i < buckets.size(); i++) {
-        if (fanout && fanout->publishesEvery() && ((int64_t)(buckets[i].second - buckets[i].first) >= rescoreTaskGrainCandidates
-                         || i + 1 == buckets.size())) tasks.push_back(i);
-        else local.push_back(i);
+          return scoreRun(column, b, e, &ahead);
+        });
+        runs.clear();
       }
-      FanoutScope runner = fanout ? fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
-      task_group_fanout(tasks.size() > 1 ? &runner : nullptr, tasks.size(),
-                       [&](size_t i) { return readBucket(tasks[i]); });
-      task_group_fanout(nullptr, local.size(), [&](size_t i) { return readBucket(local[i]); });
-      runner.join();
-      for (size_t i = 0; i < buckets.size(); i++) {
-        int32_t segOrd = records[selected[buckets[i].first]].hit.segOrd;
-        auto& work = workBySeg[(size_t)segOrd];
-        (seed ? work.seedReads : work.remainingReads) += readsByBucket[i];
-        work.scoreBytes += bytesByBucket[i];
+
+      // The seed stage also advises the rows the next stage most likely reads:
+      // the highest upper bounds the seeds leave unread that reach the seeds'
+      // floor. Their fills join the seeds' round; when they cover what the next
+      // stage selects, its round finds them resident and waits on nothing.
+      // Only a seed stage that reads cached rows advises, so direct images
+      // skip this pass.
+      std::pmr::vector<ReadRange> advice(resource);
+      if (seed && !cachedBuckets.empty()) {
+        std::pmr::vector<size_t> likely(resource);
+        for (size_t i = 0; i < records.size(); i++) {
+          const auto& record = records[i];
+          if (record.exact || record.selected || record.upper < pessimisticFloor) continue;
+          const auto& rows = rowsOf(record.hit.segOrd);
+          if (rows.part && rows.windows.empty()) likely.push_back(i);
+        }
+        size_t n = std::min(likely.size(), (size_t)std::max<int64_t>(kDocs, rescoreAdviceRows));
+        std::partial_sort(likely.begin(), likely.begin() + (ptrdiff_t)n, likely.end(),
+                          [&](size_t a, size_t b) { return records[a].upper > records[b].upper; });
+        likely.resize(n);
+        std::sort(likely.begin(), likely.end());  // records are in segment and rank order
+        for (size_t i : likely) advice.push_back(rowRange(rowsOf(records[i].hit.segOrd), records[i].hit.valueRank));
+        // A segment read by windows is asked for whole in this round, so that
+        // its rows do not arrive scattered and split the windows' reads.
+        for (size_t i = 0; i < records.size(); i++) {
+          int32_t segOrd = records[i].hit.segOrd;
+          if (i > 0 && records[i - 1].hit.segOrd == segOrd) continue;
+          const auto& rows = rowsOf(segOrd);
+          for (auto [from, to] : rows.windows) {
+            advice.push_back(rows.part->subrange((uint64_t)from * rows.stride, (uint64_t)(to - from) * rows.stride));
+          }
+        }
+      }
+
+      // Cached buckets. A piece is one read, serving the records selected[b, e):
+      // a candidate's row, or its segment's scan window (see CachedRows).
+      struct Piece { size_t b, e; ReadRange range; int32_t segOrd; };
+      std::pmr::vector<Piece> pieces(resource);
+      auto addRows = [&](std::pmr::vector<Piece>& out, size_t b, size_t e) {
+        int32_t segOrd = records[selected[b]].hit.segOrd;
+        const auto& rows = rowsOf(segOrd);
+        for (size_t i = b; i < e; i++) {
+          const auto& record = records[selected[i]];
+          if (wanted(record)) out.push_back({i, i + 1, rowRange(rows, record.hit.valueRank), segOrd});
+        }
+      };
+      for (auto [b, e] : cachedBuckets) {
+        int32_t segOrd = records[selected[b]].hit.segOrd;
+        const auto& rows = rowsOf(segOrd);
+        if (rows.windows.empty()) {
+          addRows(pieces, b, e);
+          continue;
+        }
+        size_t window = 0, taken = SIZE_MAX;  // the window of the last piece
+        for (size_t i = b; i < e; i++) {
+          const auto& record = records[selected[i]];
+          if (!wanted(record)) continue;
+          int64_t rank = record.hit.valueRank;
+          while (window + 1 < rows.windows.size() && rows.windows[window].second <= rank) window++;
+          auto [from, to] = rows.windows[window];
+          if (rank < from || rank >= to) {
+            pieces.push_back({i, i + 1, rowRange(rows, rank), segOrd});
+            taken = SIZE_MAX;
+          } else if (taken == window) {
+            pieces.back().e = i + 1;
+          } else {
+            pieces.push_back({i, i + 1,
+                rows.part->subrange((uint64_t)from * rows.stride, (uint64_t)(to - from) * rows.stride), segOrd});
+            taken = window;
+          }
+        }
+      }
+
+      // Reads pieces [at, end) in one round and scores them. Returns the
+      // refusal, with nothing scored, when the request's pin limit refuses it.
+      std::pmr::vector<std::pair<uint64_t, ReadView>> views(resource);
+      auto readTile = [&](size_t at, size_t end) -> std::exception_ptr {
+        ShortReadScope pins;
+        views.clear();
+        if (at < end || !advice.empty()) {
+          try {
+            ReadRound round(pins.scope());
+            std::pmr::vector<size_t> slots(resource);
+            slots.reserve(end - at);
+            for (size_t i = at; i < end; i++) slots.push_back(round.require(pieces[i].range));
+            for (const auto& range : advice) round.advise(range);
+            advice.clear();
+            round.submit();
+            round.wait();
+            for (size_t i = at; i < end; i++) {
+              if (!round.ok(slots[i - at])) std::rethrow_exception(round.error(slots[i - at]));
+              views.emplace_back(pieces[i].range.extent().offset(), round.view(slots[i - at]));
+            }
+            round.adopt();
+          } catch (const ResourceExhaustedError& e) {
+            if (e.code != "request_pin_limit_exceeded") throw;
+            return std::current_exception();
+          }
+          rescoreRoundsForTests.fetch_add(1, std::memory_order_relaxed);
+        }
+        runs.clear();
+        for (size_t i = at; i < end;) {
+          size_t j = i + 1;
+          while (j < end && pieces[j].segOrd == pieces[i].segOrd) j++;
+          runs.push_back({pieces[i].b, pieces[j - 1].e, i - at, j - at});
+          i = j;
+        }
+        fan([&](size_t run) {
+          auto [b, e, first, last] = runs[run];
+          int32_t segOrd = records[selected[b]].hit.segOrd;
+          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), *segInfos.at((size_t)segOrd),
+                              VectorReader::Values::DEFERRED);
+          column.bind(std::vector<std::pair<uint64_t, ReadView>>(views.begin() + (ptrdiff_t)first,
+                                                                 views.begin() + (ptrdiff_t)last));
+          return scoreRun(column, b, e, nullptr);
+        });
+        return {};
+      };
+
+      uint64_t cap = (uint64_t)std::max<int64_t>(tuning.rescoreRoundBytes, 0);
+      if (auto* request = currentReadScope()) cap = std::min(cap, ReadScopeAccess(*request).pinCeiling());
+      size_t tileLimit = SIZE_MAX;  // pieces per tile, once one was refused
+      for (size_t at = 0; at < pieces.size() || !advice.empty();) {
+        ReadScopeAccess::PinAdmission admission(cap, resource);
+        size_t end = at;
+        while (end < pieces.size() && end - at < tileLimit) {
+          if (!admission.add(pieces[end].range)) {
+            if (end == at) end++;  // one read is taken whatever its size
+            break;
+          }
+          end++;
+        }
+        auto refusal = readTile(at, end);
+        if (!refusal) {
+          at = end;
+        } else if (end - at > 1) {
+          tileLimit = (end - at) / 2;
+        } else if (end > at && pieces[at].range.extent().length() > rowsOf(pieces[at].segOrd).stride) {
+          // A window that does not fit: read its rows one by one.
+          std::pmr::vector<Piece> rowPieces(resource);
+          addRows(rowPieces, pieces[at].b, pieces[at].e);
+          auto next = pieces.erase(pieces.begin() + (ptrdiff_t)at);
+          pieces.insert(next, rowPieces.begin(), rowPieces.end());
+        } else {
+          std::rethrow_exception(refusal);
+        }
       }
     };
     readStage(true, KnnIntervalCollector<Groups>::NO_FLOOR);
@@ -3611,6 +4342,7 @@ private:
     return VectorScorer::finiteScore(score);
   }
 
+ private:
   static void sortCandidatesByScore(std::vector<VectorEngineHit>& candidates) {
     std::stable_sort(candidates.begin(), candidates.end(),
         [](const VectorEngineHit& a, const VectorEngineHit& b) {

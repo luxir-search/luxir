@@ -210,6 +210,9 @@ public:
 
   bool active() const { return gate.on; }
 
+  /// No advice from here on (the caller reads ahead by other means).
+  void disable() { due = NEVER; }
+
   /// Queues rows [first, end) for advice (clamped to the column).  Ranges in
   /// ascending order within mergeGap bytes coalesce into one prefetch.
   void queueRows(int64_t first, int64_t end, size_t mergeGap = 0) {

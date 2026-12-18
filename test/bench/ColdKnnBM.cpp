@@ -13,7 +13,8 @@
 // open_bytes and open_vcol_bytes are what opening the reader fetched.
 // LUXIR_BENCH_KNN_DOCS / _DIMS size each segment (50000 x 128; unit tests use
 // 1200 x 16), LUXIR_BENCH_KNN_CAP caps the cache (default ample) and
-// LUXIR_BENCH_KNN_CHUNK sets its chunk size (default 64 KiB).
+// LUXIR_BENCH_KNN_CHUNK sets its chunk size (default 64 KiB). LUXIR_BENCH_KNN_GAP
+// sets the cache's merge gap in bytes (cache.merge-gap-bytes, default 0).
 
 #include "bench/luxir_bench.h"
 #include "luxir/index/VectorIndexBuilder.h"
@@ -188,9 +189,9 @@ public:
   uint64_t dataCapacity() const noexcept override { return core->dataCapacity(); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results,
-      RequestControl* caller) noexcept override {
+      RequestControl* caller, const ReadContextPtr& context) noexcept override {
     uint64_t before = dispatch->calls.load();
-    auto result = core->submit(ledger, required, advisory, results, caller);
+    auto result = core->submit(ledger, required, advisory, results, caller, context);
     sourceRounds += dispatch->calls.load() != before;
     return result;
   }
@@ -389,6 +390,7 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
   options.capacityBytes = env("LUXIR_BENCH_KNN_CAP").empty() ? 2 * indexBytes + (64ULL << 20)
                                                               : envNumber("LUXIR_BENCH_KNN_CAP", "");
   options.chunkBytes = envNumber("LUXIR_BENCH_KNN_CHUNK", "65536");
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_KNN_GAP", "0");
   options.headroom = false; // Record pins, so pinned_peak is the request's own.
   options.reclaimReserveBytes = 0;
   // -2 runs inline; -1 fans segments out as the server does (source_rounds then counts per thread).

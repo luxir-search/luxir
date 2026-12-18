@@ -117,7 +117,7 @@ outside the layers. The effective stack is logged at startup as
 positional `ReadSource` operations; the image and scope layer supplies reader
 views and pinning. See [reading files in a storage plugin](../dev/plugins.md#reading-files).
 
-### S3 (experimental, read-only)
+### S3 readers (experimental)
 
 Use `--read-only --store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
 over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
@@ -131,6 +131,20 @@ Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
 `s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
+
+### Direct S3 writer (experimental)
+
+Use `--store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
+with `--store.option s3.write=true` and a stable `--node.id`. Use a fresh bucket
+prefix and the same node id when reopening it. Keep bucket sync and followers
+on separate storage. `--store.data-dir` holds disposable node-private scratch.
+The index and its authoritative metadata live in the bucket.
+
+An ordinary commit returns after the conditional STATE update. Search the
+prefix from an independent read-only node after it refreshes. Set
+`store.retention-ms` on the writer at least as high as the readers' retention.
+This slice limits each physical segment file to 8 MiB. The credentials need
+conditional writes and delete permissions in addition to read and list.
 
 ### Bucket sync (experimental)
 
@@ -237,6 +251,15 @@ Choose a cap large enough for those owners plus simultaneous requests and fill
 bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot. A whole part
 larger than available capacity fails rather than bypassing the cache.
 
+`--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
+gap of chunks nobody asked for to reach the next missing run, whatever it
+amplifies, within the largest read (4 MiB, or the source's smaller preferred
+size). The default `0` uses the gap the source
+declares: zero for the built-in sources, so their reads merge only within 1.25
+times the bytes asked. Over a remote backend, such as S3, set it to roughly the
+per-request latency times the throughput, trading bytes for requests.
+At most `1GiB`.
+
 `--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
 union of retained physical chunks, including readable slack. The default is
 `0` (unlimited). It applies to recording requests only; a headroom request is
@@ -293,6 +316,40 @@ At startup the node opens its collections `--store.open-threads` at a time
 remote store an open is a series of round trips, so this keeps a restart from
 growing with the number of collections times the store's latency. With
 `--store.verify-on-open=full` they open one at a time.
+
+On cached storage (the `cache` storage layer), an exact (flat) kNN scan never
+pins a vector column whole. A scan that reads most of the vectors pins windows
+of `--knn.scan-window-bytes` (default `8MB`, rounded down to whole vectors) in
+turn and advises the windows of the next `--knn.scan-ahead-bytes` (default
+`64MB`) while it scores, so their fills run together. A window is released when
+the next one loads, so a scanning thread pins one window per segment. A filtered
+scan that reads fewer than half of the vectors advises and pins only the vectors
+it reads. This bounds what a request pins and what a selective search fills;
+how long filled bytes stay resident is up to the cache. Mapped and RAM files
+are scanned in place.
+
+The exact rescoring of approximate (IVF) candidates on cached storage reads its
+candidates' vectors of every segment together: each of its two stages waits on
+one read round whatever the number of segments, and the first stage also asks
+for the vectors the second most likely needs, so that the second usually finds
+them resident. A stage whose vectors span more than
+`--knn.rescore-round-bytes` of cache chunks (default `64MB`), or than the
+request's pin limit, reads them in consecutive rounds of at most that much,
+releasing each before the next, which bounds what the rescore pins. Where a
+segment's candidates cover at least half of its column's chunks, the rescore
+reads them window by window, as a scan does, instead of vector by vector.
+These settings never change results.
+
+IVF vector overlays on cached storage are never pinned whole and hold no pins
+between queries, so the cache can be smaller than the overlays. A kNN query
+reads the FAISS headers and list sizes of all the overlays it searches in one
+read round, then each search round reads the inverted lists it probes, of every
+segment, in one read round, released once they are scanned. A round whose lists
+span more than `--knn.list-round-bytes` (default `64MB`, counted in whole 64 KiB
+cache chunks, at least one scan unit) reads them in consecutive rounds of at
+most that much, releasing each before the next. The setting never changes
+results. The FAISS header (centroids and codebooks) of each searched overlay is
+still decoded onto the heap and kept with the segment.
 
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older
@@ -478,6 +535,61 @@ error), the name stays unavailable
 with the recorded error and the delete can simply be retried. Deleting a
 collection that failed to load at startup is also the supported way to clear
 its broken on-disk state.
+
+### Splitting a collection
+
+`POST /collections/_split` (gRPC `luxir.Admin/SplitCollection`) divides a
+collection's documents among new collections of the same tenant, so a
+collection that keeps growing can be served, merged and retired in parts, or
+handed to other nodes:
+
+```sh
+curl -s localhost:9400/collections/_split -d '{"from":"logs","parts":2}'
+```
+
+```json
+{"from":"logs","parts":[{"name":"logs_0","docs":5120344,"segments":7},{"name":"logs_1","docs":5098771,"segments":8}]}
+```
+
+`parts` names the new collections `<from>_0`, `<from>_1`, and so on; `to`
+names them explicitly instead. Every name must be free. Either all parts are
+created or none is.
+
+- The source commits first, and the parts hold exactly that commit. The source
+  is not changed: delete it, or keep it, when the parts are in place. Updates
+  it accepts after the split began are in no part, so stop writing to it first.
+- Without a `key`, each part receives whole segments, largest first, each to
+  the part with the fewest documents so far. The collection needs at least as many segments with
+  documents as there are parts. Segment files are linked, not copied, on
+  backends that support hard links, so a split takes about as long as a commit
+  and needs no extra space until the parts merge.
+- A part keeps the source's schema and continues its update versions; it is
+  an ordinary collection and accepts updates, schema changes and merges of its
+  own.
+- Which part holds a document depends on the segment it landed in, not on its
+  ID. Use a segment split for data that is no longer updated (logs, events,
+  closed periods), or send each later update or delete to every part.
+- A follower downloads each part in full, since it is a new collection.
+
+With a `key`, each document goes to the part its key value selects, so later
+updates and deletes can be routed to the one part that holds the document:
+
+```sh
+curl -s localhost:9400/collections/_split -d '{"from":"users","parts":4,"key":"id"}'
+```
+
+- The part of a value is `xxh3_64(value) % parts`, with seed 0 over the value's
+  UTF-8 bytes as indexed. Numeric IDs use their canonical string form. Send each
+  later update to `<from>_<part>` (or the `to` name at that position).
+- The key is `id` or a string field. A document with several values goes with
+  its least one; a document without the key goes to the first part.
+- Every segment holding documents of several parts is linked into each of
+  them, with a live-documents file that hides the documents of the other parts.
+  The split itself writes only those files, but until a part rewrites its
+  segments it searches and stores the hidden rows too, and term statistics
+  still count them. Merges skip the largest segments, so reclaim that space
+  with a forced merge of each part once it is in place: an update request with
+  `"commit": {"max_segments": 1}` (see [Visibility and commits](indexing.md#visibility-and-commits)).
 
 ## Visibility policy
 
@@ -840,7 +952,9 @@ the response correlates directly with a directory listing: each segment's
 are the sortable strings embedded in filenames (segment `s0a` with `live_gen`
 `01` has its deletes in `s0a__L01`). These strings sort in generation order,
 and an absent field means none. `schema_gen`, `index_gen`, `core_gen`, and
-`update_version` are numeric. The `commit_<index_gen>.<epoch>` manifest selected
+`update_version` are numeric. `update_version` is a high-water mark: the
+highest update version the commit reflects, which does not imply that every
+lower-versioned update is in it. The `commit_<index_gen>.<epoch>` manifest selected
 by `STATE` references an immutable `schema_0.0.<local>.<epoch>` file in the
 incarnation. Schema files contain the authored definition and field introduction
 history, with the same length/xxh3 footer as manifests. They participate in the
@@ -900,6 +1014,8 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_ingest_documents_total`, `luxir_ingest_delete_ids_total` | Documents accepted into indexing or rejected/rolled back, and accepted delete IDs. Acceptance does not mean durability; commits can still fail. Deletes count submitted IDs, not matched documents. |
 | `luxir_ingest_document_errors_total` | Documents rejected with an error of their own, by `kind`: `invalid_request` is bad input, `internal` an engine fault on that document. Documents rolled back with a failed batch have no error of their own. |
 | `luxir_stream_pauses_total` | Response backpressure events by transport. |
+| `luxir_update_admission_in_flight`, `luxir_update_admission_in_flight_bytes`, `luxir_update_admission_max_in_flight`, `luxir_update_admission_max_bytes` | Updates admitted node-wide and not yet complete, their raw request bytes, and the two limits (`0` is unlimited). See [Update admission](#update-admission). |
+| `luxir_update_admission_rejected_total`, `luxir_update_admission_paused_total` | Unary gRPC and buffered HTTP updates refused by update admission, and times an update stream (gRPC `UpdateStream`, NDJSON) stopped reading for want of room. |
 | `luxir_http_connections`, `luxir_http_io_threads` | Live HTTP sessions and running connection-shard threads; the thread gauge excludes the accept thread. gRPC active calls are in `luxir_requests_in_flight`. |
 | `luxir_http_rejected_connections_total`, `luxir_http_accept_errors_total` | HTTP connections closed on accept past `--server.http.max-connections`, and failed accepts (each followed by a backoff). See [HTTP connection limits](#http-connection-limits). |
 | `luxir_http_timeouts_total` | HTTP connections closed waiting on the client, by `kind`: `header` (a new connection's first bytes or a request's headers), `body`, `idle` (between keep-alive requests). |
@@ -926,6 +1042,7 @@ With `collections=true`:
 | `luxir_index_committed_bytes`, `luxir_index_last_commit_timestamp_seconds` | Current snapshot descriptor bytes and publication timestamp. An old timestamp alone does not indicate a problem on an idle collection. |
 | `luxir_index_directory_bytes` | Directory-listing bytes; only with `files=true`. See the two byte counts above. |
 | `luxir_index_commits_total` | Commits since the writer opened. |
+| `luxir_merge_reclaims_total` | Merges started to reclaim deletes of segments the merge policy no longer merges. |
 | `luxir_index_retained_delete_bytes` | Delete packets the writer retains for its pending set and merge catch-up, counted once per packet; part of `luxir_index_ram_reserved_bytes`. |
 | `luxir_collection_searches_total`, `luxir_collection_search_seconds_total` | Searches that reached the collection, by `outcome`, and their summed duration from submission to the final response. The mean is the ratio of the two rates. |
 | `luxir_collection_index_batches_total`, `luxir_collection_index_batch_seconds_total` | The collection's index batches by `outcome`, and their summed processing time. |
@@ -1035,6 +1152,23 @@ workers.
 ./luxir --server.workers=2
 ```
 
+Searches run ahead of indexing for idle workers, but a vector index build
+(IVF training and encoding) or a merge spreads over every worker, and its tasks
+keep their threads until they finish. While searches are running,
+`--indexing.background-threads` caps the threads such a job uses, its own
+included; helpers past the cap leave at their next unit of work (a slice of
+rows, a merge batch) and hand their workers back to the searches. Once no
+search has run for 250 ms the job widens to every worker again, so an
+ingest-only node builds and merges at full speed. The default (`0`) is half of
+`--server.workers`, at least one; `-1` never narrows. Every job always keeps
+its own thread, so concurrent jobs in several collections can together exceed
+the cap by one thread each. A narrowed build or merge takes longer: it trades
+build time for search latency.
+
+```bash
+./luxir --indexing.background-threads=2
+```
+
 HTTP searches with `max_parallel: 0` (the default) start on the receiving
 connection thread and adaptively use idle cores after earning work credit.
 `1` runs serially on an arena worker, keeping an expensive query off its
@@ -1113,6 +1247,12 @@ lock still wait for the drain.
 ./luxir --server.control-threads=4
 ```
 
+Plugin HTTP routes that wait on storage or locks (registered as control
+routes) run on a separate pool, `--server.plugin-control-threads` (default `4`,
+minimum `1`), so a plugin route blocked on slow storage never holds a thread
+the engine's control work needs. Raise it when a plugin's control routes queue
+behind each other, for instance many concurrent detaches during a storage stall.
+
 `--server.stream_buffer_bytes` sets the per-HTTP-connection and per-gRPC-call
 high-water mark for serialized responses (default 1 MiB). Producers pause above
 it and resume after the buffer drains below half. Increase it only when more
@@ -1159,12 +1299,34 @@ the node unlimited. The resolved values are logged at startup.
 - Lower `indexing.max-inverter-ram-mb` to trade merge work for flush latency and
   peak RSS: smaller flushes land sooner and cost less at once, at the price of
   more segments to merge.
+- `indexing.parallel-update-chunk-docs` (default 250) and
+  `indexing.parallel-update-max-chunks` (default 8) let one large update
+  request use several cores: a request that is not `all_or_none` and has at
+  least twice the chunk size is split into up to that many chunks, each indexed
+  into its own inverter in parallel. Every copy of an id stays in one chunk, so
+  results are the same as indexing the request whole. Each chunk flushes to its
+  own segment, so splitting adds merge work; `0` chunk docs turns it off.
 - A merge that cannot reserve its memory waits and asks indexing to give some
   back, but never more than half of `indexing.max-ram-mb`: idle inverters are
   flushed for it only while indexing holds more than that half, and only an
   inverter holding at least its share of the half (and at least
   `indexing.pressure-flush-floor-mb`, default 4). Without a waiting merge,
   inverters are flushed only once the whole budget is in use.
+- `indexing.max-merge-working-set-mb` (default `0`, meaning `indexing.max-ram-mb`)
+  bounds the estimated working set of a background merge's most expensive
+  field (ord column uninversion, term ord maps, geo and range point
+  rebuilds); sources that would push it past the limit wait for a later
+  merge. A force merge over the limit still runs, with a warning. The size of
+  the segments merges build is set per collection, in the schema's
+  `merge_policy` (see [Merge policy](schema.md#merge-policy)).
+- `indexing.merge-max-bytes` and `indexing.merge-max-docs` set this node's
+  default caps on merged segments; the `-vector` forms (for example
+  `indexing.merge-max-bytes-vector`) apply to schemas with a vector field and
+  the `-remote` forms to remote storage, which takes precedence. `0` is
+  unlimited. The defaults are those in [Merge policy](schema.md#merge-policy),
+  and a collection's `merge_policy` fields override them. The default schema
+  declares vector suffixes (`_v`, `_vs`), so its collections take the
+  `-vector` caps.
 
 `--indexing.source-default` (default off) keeps every document as submitted
 (the `_source_` stored resource) in each new collection whose schema does not
@@ -1232,6 +1394,68 @@ The HTTP request limits distinguish bounded material from streams:
   (`--server.workers`) plus two; `1` indexes one batch at a time. Reads pause
   when the limit is reached and resume as batches are indexed, without waiting
   for earlier batches to complete. A larger limit uses more staging memory.
+  The same window bounds the updates one gRPC `UpdateStream` call has
+  admitted and not yet answered.
+
+### Update admission
+
+Every update request, on either transport and for every collection, is
+admitted node-wide before it reaches a writer, and holds its slot until it
+completes. Indexing runs at lower priority than search, so without a bound a
+client could queue updates faster than a busy node indexes them until memory
+ran out.
+
+```bash
+./luxir \
+  --indexing.max-inflight-updates=1024 \
+  --indexing.max-inflight-update-bytes=512MB
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `indexing.max-inflight-updates` | 32 per `--server.workers`, at least 256 | Updates admitted and not yet complete. `0` is unlimited. |
+| `indexing.max-inflight-update-bytes` | 25% of `--indexing.max-ram-mb` (12.5% of `--max-ram-mb` when that is unlimited), at least twice `--indexing.max-request-body` | Raw request bytes those updates hold. `0` is unlimited, as is the default when every RAM budget is. |
+
+An update counts its raw body: a buffered HTTP request, one gRPC message, or
+one internal NDJSON batch. A single update larger than the whole byte limit is
+admitted when nothing else is in flight, so the limit never makes a valid
+request impossible. The slot is released when the writer finishes with the
+update, whatever its outcome, before any replica wait.
+
+Past either limit:
+
+- a unary gRPC `Update` fails with `RESOURCE_EXHAUSTED` (code
+  `too_many_updates`);
+- a buffered HTTP `_update` gets `429 Too Many Requests` with `Retry-After: 1`
+  and the same code, before its body is decoded;
+- a gRPC `UpdateStream` call and an NDJSON stream stop reading and resume when
+  updates complete. Nothing is refused mid-stream: the client's writes back up
+  through TCP or HTTP/2 flow control. A message a stream has already read, and
+  an NDJSON group close or commit, still go ahead, so each stream can overshoot
+  by one update.
+
+No thread waits for room; a paused stream is resumed by the release that makes
+it. Refusing or pausing happens before the writer sees the update, so it never
+fails a writer or a shared inverter. Admitted bytes are also charged to the
+indexing RAM budget as draining reservations (`luxir_index_ram_draining_bytes`):
+merges wait for that RAM, but inverters are not flushed for it, since flushing
+would not free it.
+
+`_stats` reports the current state under `service.update_admission`.
+
+gRPC also bounds its transport:
+
+```bash
+./luxir --server.grpc.max-concurrent-streams=1024 --server.grpc.resource-quota-mb=4096
+```
+
+- `server.grpc.max-concurrent-streams` (default 1024) caps the calls one client
+  connection may have open at once (HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS`);
+  `0` uses gRPC's own default, unlimited.
+- `server.grpc.resource-quota-mb` caps the memory gRPC's own buffers may use
+  across connections; under it gRPC shrinks flow-control windows and refuses
+  new calls. It defaults to 25% of `--max-ram-mb`, at least 64, and is
+  unlimited when `--max-ram-mb` is. `0` is unlimited.
 
 gRPC has one request limit, on the size of each received message (a unary
 request or one message of a stream):

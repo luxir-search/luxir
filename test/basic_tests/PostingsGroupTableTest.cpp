@@ -373,7 +373,7 @@ TEST_F(PostingsGroupTableTest, linearScoresAndImpacts) {
   ASSERT_TRUE(terms.seek("weighted"));
   DocsFreqEnum scalarDocs(terms), blockDocs(terms);
   ASSERT_TRUE(scalarDocs.hasTermImpacts());
-  Similarity::LinearScorer linear;
+  Similarity::FeatureScorer linear;
   TermQuery::Scorer scalar(pool, scalarDocs, nullptr, &linear, boost);
   TermQuery::Scorer bulk(blockDocs, nullptr, &linear, boost);
 
@@ -412,7 +412,7 @@ TEST_F(PostingsGroupTableTest, linearScoresAndImpacts) {
 
 TEST_F(PostingsGroupTableTest, positiveBinary16Codes) {
   EXPECT_EQ(0x0001, encodePositiveBinary16(0x1p-40));
-  EXPECT_EQ(0x7bff, encodePositiveBinary16(1e100));
+  EXPECT_EQ(0x7bff, encodePositiveBinary16(MAX_BINARY16));
   EXPECT_EQ(1.0009765625f, decodeBinary16(encodePositiveBinary16(1.000488281251)));
   float previous = 0.0f;
   for (uint16_t code = 1; code <= 0x7bff; code++) {

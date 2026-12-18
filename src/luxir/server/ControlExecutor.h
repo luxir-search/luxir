@@ -44,6 +44,7 @@ private:
   int width = 0;
   int reserved = 0; // Workers that only run priority tasks.
   int live = 0;  // threads not yet exited
+  const char* prefix;
   std::atomic<uint64_t> busy{0};
   std::atomic<uint64_t> completed{0};
   std::vector<std::thread> threads;
@@ -52,7 +53,9 @@ private:
   void runThread(int index);
 
 public:
-  explicit ControlExecutor(int n, int reserved = 0);  // At least one ordinary worker.
+  // At least one ordinary worker. Threads are named <prefix><index> (the prefix
+  // at most 10 characters, to fit the 15 a thread name allows).
+  explicit ControlExecutor(int n, int reserved = 0, const char* prefix = "luxir_ctl_");
   ~ControlExecutor() { stop(); }
   ControlExecutor(const ControlExecutor&) = delete;
   ControlExecutor& operator=(const ControlExecutor&) = delete;

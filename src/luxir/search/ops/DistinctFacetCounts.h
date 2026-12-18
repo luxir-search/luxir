@@ -6,11 +6,13 @@
 #include <bit>
 #include <cstring>
 #include <type_traits>
+#include <mutex>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include "FacetGroupKeys.h"
 #include "FacetCountResource.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/util/AtomicMerger.h"
+#include "luxir/util/RadixDistinctSet.h"
 #include "luxir/search/RangeFacetCellWindow.h"
 
 namespace luxir {
@@ -57,7 +59,7 @@ class DistinctFacetCounts : public MergeableData {
   uint64_t pagesPerValue;
   std::pmr::vector<uint64_t**> rows;
   uint64_t** missingRow = nullptr;
-  Set<FacetPair, FacetPairHash> pairs;
+  RadixDistinctSet<FacetPair, FacetPairHash> pairs;
   Set<int64_t> nullValues;
   Set<int64_t> missingGroups;
   bool missingNull = false;
@@ -307,14 +309,14 @@ public:
     } else if (a->mode == DistinctFacetMode::HASH) {
       if (!a->tuples.empty() || !b->tuples.empty()) {
         if (a->tuples.size() < b->tuples.size()) std::swap(a, b);
-      } else if (a->pairs.size() < b->pairs.size()) std::swap(a, b);
+      } else if (a->pairs.entries() < b->pairs.entries()) std::swap(a, b);
       if (a->tuples.empty() && b->tuples.empty()) {
-        a->pairs.insert(b->pairs.begin(), b->pairs.end());
+        a->pairs.merge(b->pairs);
         a->missingGroups.insert(b->missingGroups.begin(), b->missingGroups.end());
       } else {
         std::pmr::vector<int64_t> remap(b->tuples.size(), 0, &a->resource);
         for (const auto& [key, id] : b->tuples) remap[(size_t)id] = a->intern(key);
-        for (auto pair : b->pairs) a->pairs.insert({pair.value, remap[(size_t)pair.group]});
+        b->pairs.forEachEntry([&](FacetPair pair) { a->pairs.insert({pair.value, remap[(size_t)pair.group]}); });
         for (auto group : b->missingGroups) a->missingGroups.insert(remap[(size_t)group]);
       }
     } else {
@@ -336,7 +338,18 @@ public:
       });
       missingCount += rowCount(missingRow);
     } else if (mode == DistinctFacetMode::HASH) {
-      for (auto pair : pairs) counts[pair.value]++;
+      if (!pairs.partitioned()) {
+        pairs.forEachDistinct([&](const auto& distinct) { for (auto pair : distinct) counts[pair.value]++; });
+      } else {
+        // Partitions hold disjoint pairs; each tallies its values locally.
+        std::mutex mutex;
+        pairs.forEachDistinct([&](const auto& distinct) {
+          Map<int64_t, int64_t> local(&resource);
+          for (auto pair : distinct) local[pair.value]++;
+          std::lock_guard lock(mutex);
+          for (auto [value, count] : local) counts[value] += count;
+        });
+      }
       missingCount += (int64_t)missingGroups.size();
     }
     for (auto value : nullValues) counts[value]++;

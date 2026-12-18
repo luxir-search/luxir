@@ -19,6 +19,9 @@ public:
     uint64_t round;
     uint64_t offset;
     uint64_t length;
+    bool advisory;
+    bool metadata;
+    const ReadContext* context;
   };
   struct Counts {
     uint64_t calls = 0;

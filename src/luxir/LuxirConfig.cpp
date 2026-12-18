@@ -7,6 +7,7 @@
 #include "luxir/util/TaskWork.h"
 #include "luxir/util/LoadSignal.h"
 #include "luxir/server/Collections.h"
+#include "luxir/query/KnnTuning.h"
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -208,6 +209,15 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::NonNegativeNumber)
       ->default_str("--indexing.max-request-body");
+  app.add_option("--server.grpc.max-concurrent-streams", server.grpc.max_concurrent_streams,
+                 "Max concurrent gRPC calls per client connection (0 = unlimited)")
+      ->default_val(server.grpc.max_concurrent_streams)
+      ->check(CLI::Range((int64_t)0, (int64_t)(std::numeric_limits<int>::max)()));
+  // No default_val: the -1 sentinel is resolved by resolveRamBudgets().
+  app.add_option("--server.grpc.resource-quota-mb", server.grpc.resource_quota_mb,
+                 "Memory gRPC may use for transport buffers (MiB, 0 = unlimited)")
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("25% of --max-ram-mb, at least 64");
 
   app.add_flag("--server.grpc.reflection", server.grpc.reflection,
                "Serve the gRPC reflection service on the data and admin listeners");
@@ -284,6 +294,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Control-plane threads for administration, schema changes, replication transfers "
                  "and detailed stats, outside the search and indexing workers")
       ->default_val(server.control_threads)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--server.plugin-control-threads", server.plugin_control_threads,
+                 "Threads for plugin HTTP routes that wait on storage or locks (control routes), "
+                 "separate from --server.control-threads")
+      ->default_val(server.plugin_control_threads)
       ->check(CLI::PositiveNumber);
   app.add_option("--server.stream_buffer_bytes", server.stream_buffer_bytes,
                  "Per-connection buffered response bytes before streaming producers pause")
@@ -369,11 +384,46 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->check(CLI::PositiveNumber)
       ->default_str("--indexing.max-ram-mb, capped at " +
                     std::to_string(IndexConfig::MAX_INVERTER_RAM_CAP_MB));
+  app.add_option("--indexing.max-merge-working-set-mb", index.max_merge_working_set_mb,
+                 "Estimated per-field merge working set (MiB) a background merge may reach "
+                 "(0 = the indexing RAM budget)")
+      ->default_val(index.max_merge_working_set_mb)
+      ->check(CLI::NonNegativeNumber);
   app.add_option("--indexing.merge-factor", index.merge_factor,
                  "Same-level segments required to trigger a merge (the log merge policy's merge_factor when a collection sets none)")
       ->default_val(index.merge_factor)
       ->check(CLI::PositiveNumber)
       ->check(CLI::Range(2, (std::numeric_limits<int>::max)()));
+  app.add_option("--indexing.merge-max-bytes", index.merge_max_bytes,
+                 "Largest merged segment, bytes, on local disk (0 = unlimited; a collection's merge_policy overrides)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("5GiB");
+  app.add_option("--indexing.merge-max-docs", index.merge_max_docs,
+                 "Largest merged segment, docs, on local disk (0 = unlimited; a collection's merge_policy overrides)")
+      ->default_val(index.merge_max_docs)
+      ->check(CLI::Range((int64_t)0, (int64_t)INT32_MAX));
+  app.add_option("--indexing.merge-max-bytes-vector", index.merge_max_bytes_vector,
+                 "Largest merged segment, bytes, with a vector field (0 = unlimited; a collection's merge_policy overrides)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("32GiB");
+  app.add_option("--indexing.merge-max-docs-vector", index.merge_max_docs_vector,
+                 "Largest merged segment, docs, with a vector field (0 = unlimited; a collection's merge_policy overrides)")
+      ->default_val(index.merge_max_docs_vector)
+      ->check(CLI::Range((int64_t)0, (int64_t)INT32_MAX));
+  app.add_option("--indexing.merge-max-bytes-remote", index.merge_max_bytes_remote,
+                 "Largest merged segment, bytes, on a remote (S3) directory (0 = unlimited; a collection's merge_policy overrides)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("1GiB");
+  app.add_option("--indexing.merge-max-docs-remote", index.merge_max_docs_remote,
+                 "Largest merged segment, docs, on a remote (S3) directory (0 = unlimited; a collection's merge_policy overrides)")
+      ->default_val(index.merge_max_docs_remote)
+      ->check(CLI::Range((int64_t)0, (int64_t)INT32_MAX));
+  app.add_option("--indexing.background-threads", index.background_threads,
+                 "Threads a vector index build or a merge may use while searches are running, "
+                 "its own included; every worker when no search ran in the last 250 ms "
+                 "(0 = half of --server.workers, at least 1; -1 = never narrowed)")
+      ->default_val(index.background_threads)
+      ->check(CLI::Range(-1, (std::numeric_limits<int>::max)()));
   app.add_flag("--indexing.source-default,!--no-indexing.source-default", index.source_default,
                "Keep every document as submitted (the _source_ stored resource) in new collections "
                "whose schema does not declare _source_; existing collections are unaffected")
@@ -385,6 +435,15 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--indexing.pressure-flush-floor-mb", index.pressure_flush_floor_mb,
                  "Min idle-inverter size (MiB) to flush when over the shared indexing RAM cap")
       ->default_val(index.pressure_flush_floor_mb)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--indexing.parallel-update-chunk-docs", index.parallel_update_chunk_docs,
+                 "Split an update request of at least twice this many docs into chunks indexed in "
+                 "parallel (0 = never split)")
+      ->default_val(index.parallel_update_chunk_docs)
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--indexing.parallel-update-max-chunks", index.parallel_update_max_chunks,
+                 "Max chunks one update request is split into")
+      ->default_val(index.parallel_update_max_chunks)
       ->check(CLI::PositiveNumber);
 
   app.add_option("--indexing.id-filter", index.id_filter,
@@ -421,9 +480,19 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->default_val(ingest.stream_batch_docs)
       ->check(CLI::PositiveNumber);
   app.add_option("--indexing.max-inflight-batches", ingest.max_inflight_batches,
-                 "Streaming NDJSON: batches decoding or indexing at once per connection (0 = server.workers + 2)")
+                 "Streaming NDJSON batches per connection, and gRPC UpdateStream updates per call, in flight at once (0 = server.workers + 2)")
       ->default_val(ingest.max_inflight_batches)
       ->check(CLI::NonNegativeNumber);
+  // No default_val: the -1 sentinels are resolved by resolveRamBudgets().
+  app.add_option("--indexing.max-inflight-updates", ingest.max_inflight_updates,
+                 "Node-wide updates admitted and not yet complete; past it updates are "
+                 "refused or streams pause (0 = unlimited)")
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("32 per server.workers, at least 256");
+  app.add_option("--indexing.max-inflight-update-bytes", ingest.max_inflight_update_bytes,
+                 "Node-wide raw request bytes of admitted updates (e.g. 512MB, 0 = unlimited)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("25% of --indexing.max-ram-mb, at least 2x --indexing.max-request-body");
   app.add_flag("--indexing.auto-create-collection,!--no-indexing.auto-create-collection",
                ingest.auto_create_collection, "Create missing collections on first use")
       ->default_val(ingest.auto_create_collection);
@@ -471,6 +540,30 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "type-ahead keystrokes shorter than N are rejected (0 = off, default)")
       ->default_val(search.multiterm_min_prefix_length)
       ->check(CLI::NonNegativeNumber);
+  app.add_option("--knn.scan-window-bytes", knn.scan_window_bytes,
+                 "Flat kNN scans read a vector column on cached storage in windows of this size, "
+                 "whole vectors")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("8MB");
+  app.add_option("--knn.scan-ahead-bytes", knn.scan_ahead_bytes,
+                 "Flat kNN scans advise this many bytes of a vector column on cached storage "
+                 "ahead of the window they score")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("64MB");
+  app.add_option("--knn.rescore-round-bytes", knn.rescore_round_bytes,
+                 "The exact rescore of approximate kNN candidates on cached storage reads their "
+                 "vectors in rounds of at most this many bytes")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("64MB");
+  app.add_option("--knn.list-round-bytes", knn.list_round_bytes,
+                 "An IVF kNN round on cached storage reads the inverted lists it scans in rounds "
+                 "of at most this many bytes")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::PositiveNumber)
+      ->default_str("64MB");
 }
 
 void LuxirConfig::resolveRamBudgets() {
@@ -498,6 +591,24 @@ void LuxirConfig::resolveRamBudgets() {
     index.max_inverter_ram_mb =
         index.max_ram_mb > 0 ? (std::min)(index.max_ram_mb, IndexConfig::MAX_INVERTER_RAM_CAP_MB)
                              : IndexConfig::MAX_INVERTER_RAM_CAP_MB;
+  }
+
+  constexpr int64_t MiB = 1024 * 1024;
+  if (ingest.max_inflight_updates < 0) {
+    // Enough to keep every worker fed by many small pipelined updates; the
+    // byte limit is what bounds memory.
+    ingest.max_inflight_updates = (std::max)((int64_t)256, (int64_t)32 * server.resolveWorkers());
+  }
+  if (ingest.max_inflight_update_bytes < 0) {
+    // Queued request bytes compete with the inverters they feed for the same
+    // indexing RAM, so they take a minority share.  Two whole buffered
+    // requests always fit, so one maximal request never waits on the limit
+    // for long.
+    int64_t share = index.max_ram_mb > 0 ? index.max_ram_mb * MiB / 4 : max_ram_mb * MiB / 8;
+    ingest.max_inflight_update_bytes = share > 0 ? (std::max)(share, 2 * ingest.max_request_body) : 0;
+  }
+  if (server.grpc.resource_quota_mb < 0) {
+    server.grpc.resource_quota_mb = max_ram_mb > 0 ? (std::max)((int64_t)64, max_ram_mb / 4) : 0;
   }
 }
 
@@ -565,6 +676,9 @@ void LuxirConfig::apply() const {
   settings.slowIndexMs = log.slow_index_ms;
   settings.slowStorageMs = log.slow_storage_ms;
   settings.rateLimitMs = log.rate_limit_ms;
+  setKnnScanWindows(knn.scan_window_bytes, knn.scan_ahead_bytes);
+  setKnnRescoreRoundBytes(knn.rescore_round_bytes);
+  setKnnListRoundBytes(knn.list_round_bytes);
 }
 
 } // namespace luxir

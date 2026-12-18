@@ -177,6 +177,9 @@ public:
         result.names.push_back(name(gen, epoch));
         return result;
       }
+      if (dir.manifestRecovery() == Directory::ManifestRecovery::TIP_ONLY) {
+        throw std::runtime_error("STATE selects a missing or invalid whole-object manifest");
+      }
       const auto& listing = result.listingOf(dir);
       // STATE may have advanced or disappeared while the listing was collected.
       auto latest = IncarnationState::read(dir);

@@ -6,12 +6,21 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <format>
+#include <future>
+#include <mutex>
+#include <thread>
+
 #include "ExampleQuery.h"
 #include "ExampleNodeState.h"
+#include "ExampleSearch.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/TermQuery.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
@@ -46,6 +55,10 @@ protected:
   http::response<http::string_body> post(std::string_view target, std::string body) {
     return httpRequest(server->getPort(), http::verb::post, target, std::move(body));
   }
+  // Bounded, so a route that never answers fails the test instead of hanging it.
+  http::response<http::string_body> get(std::string_view target) {
+    return httpRequest(server->getPort(), http::verb::get, target, {}, "application/json", std::chrono::seconds(5));
+  }
   http::response<http::string_body> search(std::string body) {
     return post("/collections/main/_search", std::move(body));
   }
@@ -69,6 +82,34 @@ protected:
 };
 
 void noop(HttpPluginRequest&, HttpPluginResponse&) {}
+
+// Holds n threads of an executor (each runs a task that waits) until
+// release() or destruction.
+class HeldThreads {
+  std::shared_ptr<std::atomic<int>> held = std::make_shared<std::atomic<int>>(0);
+  std::promise<void> released;
+  std::shared_future<void> wait = released.get_future().share();
+  std::once_flag once;
+  int n;
+
+public:
+  template <class Enqueue>
+  HeldThreads(int n, Enqueue enqueue) : n(n) {
+    for (int i = 0; i < n; i++) {
+      enqueue([held = held, wait = wait] {
+        (*held)++;
+        wait.wait();
+      });
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!all() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  ~HeldThreads() { release(); }
+  bool all() const { return held->load() == n; }
+  void release() { std::call_once(once, [this] { released.set_value(); }); }
+};
 
 }  // namespace
 
@@ -306,6 +347,39 @@ TEST_F(PluginExtensionTest, queryCountUsesMaterializedWeightAndInputDomain) {
   EXPECT_EQ(1, req->docList("q")->ops.at("n")->asInt());
 }
 
+// A numeric field facet's result child that binds to the facet's value
+// column counts what it counts over bucket domains: single- and
+// multi-valued fields (a repeated value counts a document once), deletes,
+// fewer buckets returned than values, and a filtered domain.
+TEST_F(PluginExtensionTest, numericFacetChildReplaysTheColumn) {
+  helper.indexAll({flatdoc("id", "n1", "v_i", 1, "vs_is", std::vector<int64_t>{1, 2, 2}),
+                   flatdoc("id", "n2", "v_i", 2, "vs_is", std::vector<int64_t>{3}),
+                   flatdoc("id", "n3", "v_i", 1, "vs_is", std::vector<int64_t>{1, 3}),
+                   flatdoc("id", "n4", "cat_s", "x")}, UpdateMessage::COMMIT);
+  helper.indexAll({flatdoc("id", "n5", "v_i", 3, "vs_is", std::vector<int64_t>{2, 1}),
+                   flatdoc("id", "n6", "v_i", 1, "vs_is", std::vector<int64_t>{4})}, UpdateMessage::COMMIT);
+  helper.deleteById("n3", UpdateMessage::COMMIT);
+  for (std::string_view field : {"v_i", "vs_is"}) {
+    for (std::string_view query : {R"({"all":true})", R"("-id:n6")"}) {
+      std::string body = std::format(R"({{"query":{},"limit":0,"ops":{{"f":{{"field_facet":{{"field":"{}","limit":2,)"
+                                     R"("ops":{{"n":{{"domain_count":{{}}}}}}}}}}}}}})",
+                                     query, field);
+      SearchOverridesGuard guard(forcedFacetFeedStrategy);
+      forcedFacetFeedStrategy = FacetFeedStrategy::BUCKET_DOMAINS;
+      auto domains = search(body);
+      ASSERT_EQ(200, domains.result_int()) << domains.body();
+      int64_t before = example::DomainCountOp::replays.load();
+      forcedFacetFeedStrategy = FacetFeedStrategy::AUTO;
+      auto replayed = search(body);
+      ASSERT_EQ(200, replayed.result_int()) << replayed.body();
+      EXPECT_EQ(before + 1, example::DomainCountOp::replays.load()) << body;
+      auto facet = [](const std::string& text) { return text.substr(std::min(text.size(), text.find(R"("f":)"))); };
+      EXPECT_EQ(facet(domains.body()), facet(replayed.body())) << body;
+      EXPECT_NE(std::string::npos, replayed.body().find(R"("n":)")) << replayed.body();
+    }
+  }
+}
+
 TEST_F(PluginExtensionTest, hitDecoratorAddsColumnToEmittedHits) {
   for (std::string_view decorate : {R"("decorate":{"label":{"text":"hi"}})", R"("label":{"text":"hi"})"}) {
     SCOPED_TRACE(decorate);
@@ -407,6 +481,81 @@ TEST_F(PluginExtensionTest, httpRoutes) {
   auto badSample = post("/collections/main/_sample", R"({"idz":["d2"]})");
   EXPECT_EQ(400, badSample.result_int()) << badSample.body();
   EXPECT_NE(std::string::npos, badSample.body().find("unknown parameter 'idz'")) << badSample.body();
+}
+
+// The example's write route submits through the in-process update path,
+// which refuses it over the node's admission limit.
+TEST_F(PluginExtensionTest, writeRouteSubmitsThroughUpdatePath) {
+  auto written = post("/collections/main/_example_index", R"({"docs":[{"id":"w1","cat_s":"w"}],"commit":{}})");
+  EXPECT_EQ(200, written.result_int()) << written.body();
+  EXPECT_NE(std::string::npos, written.body().find(R"("status":"ok")")) << written.body();
+  EXPECT_EQ("1", found(R"({"match":{"cat_s":"w"}})"));
+
+  auto rejected = post("/collections/main/_example_index", R"({"docs":[{"id":"w2","_version_":1}]})");
+  EXPECT_EQ(200, rejected.result_int()) << rejected.body();
+  EXPECT_NE(std::string::npos, rejected.body().find(R"("status":"error")")) << rejected.body();
+  EXPECT_NE(std::string::npos, rejected.body().find(R"("total_errors":1)")) << rejected.body();
+
+  auto& admission = luxirNode->getUpdateAdmission();
+  admission.setLimits(1, 0);
+  auto restore = scope_guard([&]() {
+    admission.setLimits(luxirNode->getConfig().ingest.max_inflight_updates,
+                        luxirNode->getConfig().ingest.max_inflight_update_bytes);
+  });
+  auto held = admission.tryAdmit(1);
+  auto refused = post("/collections/main/_example_index", R"({"docs":[{"id":"w3"}]})");
+  EXPECT_EQ(429, refused.result_int()) << refused.body();
+  EXPECT_NE(std::string::npos, refused.body().find("too_many_updates")) << refused.body();
+}
+
+TEST_F(PluginExtensionTest, httpRoutesOffTheArenaAnswerWhileItsWorkersAreHeld) {
+  HeldThreads held(luxirNode->getWorkers(), [&](auto task) { luxirNode->getTaskArena().enqueue(std::move(task)); });
+  ASSERT_TRUE(held.all());
+  auto onArena = std::async(std::launch::async, [port = server->getPort()] {
+    // Bounded, so an early return (which releases the workers after this
+    // future is destroyed) cannot hang the test.
+    return httpRequest(port, http::verb::get, "/_plugins/example/ping", {}, "application/json",
+                       std::chrono::seconds(20));
+  });
+  EXPECT_EQ(std::future_status::timeout, onArena.wait_for(std::chrono::milliseconds(300)));
+  for (std::string_view path : {"/_plugins/example/io_ping", "/_plugins/example/control_ping"}) {
+    auto res = get(path);
+    EXPECT_EQ(200, res.result_int()) << path << ": " << res.body();
+    EXPECT_EQ(R"({"pong":""})", res.body()) << path;
+  }
+  held.release();
+  ASSERT_EQ(std::future_status::ready, onArena.wait_for(std::chrono::seconds(10)));
+  EXPECT_EQ(200, onArena.get().result_int());
+}
+
+// Plugin control routes and the engine's own control work have separate
+// threads: either answers while every thread of the other is held.
+TEST_F(PluginExtensionTest, pluginControlRoutesDoNotShareTheEngineControlThreads) {
+  {
+    auto& control = luxirNode->getControlExecutor();
+    HeldThreads held((int)control.stats().threads, [&](auto task) { control.enqueue(std::move(task)); });
+    ASSERT_TRUE(held.all());
+    auto res = get("/_plugins/example/control_ping");
+    EXPECT_EQ(200, res.result_int()) << res.body();
+  }
+  auto& pluginControl = luxirNode->getPluginControlExecutor();
+  HeldThreads held((int)pluginControl.stats().threads, [&](auto task) { pluginControl.enqueue(std::move(task)); });
+  ASSERT_TRUE(held.all());
+  auto created = httpRequest(server->getPort(), http::verb::post, "/collections/_create", R"({"name":"plugin_ctl"})",
+                             "application/json", std::chrono::seconds(5));
+  EXPECT_EQ(200, created.result_int()) << created.body();
+  auto deleted = httpRequest(server->getPort(), http::verb::post, "/collections/_delete", R"({"name":"plugin_ctl"})",
+                             "application/json", std::chrono::seconds(5));
+  EXPECT_EQ(200, deleted.result_int()) << deleted.body();
+}
+
+// Whatever a handler throws, on any executor, the request gets an answer.
+TEST_F(PluginExtensionTest, httpRouteHandlerThrowingANonStdExceptionAnswers500) {
+  for (std::string_view path : {"/_plugins/example/ping", "/_plugins/example/control_ping", "/_plugins/example/io_ping"}) {
+    auto res = get(std::string(path) + "?throw=1");
+    EXPECT_EQ(500, res.result_int()) << path << ": " << res.body();
+    EXPECT_NE(std::string::npos, res.body().find("unknown exception")) << path << ": " << res.body();
+  }
 }
 
 TEST(PluginQueryTest, makersReachTheirOwnNodeState) {

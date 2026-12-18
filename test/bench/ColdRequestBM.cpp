@@ -851,7 +851,8 @@ public:
     return core->tryPin(ledger, file, extent, kind);
   }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller) noexcept override {
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller,
+      const ReadContextPtr& context) noexcept override {
     std::unique_ptr<TracedSubmission> traced;
     try {
       if (measured && !required.empty()) {
@@ -863,7 +864,7 @@ public:
       }
     } catch (...) { return {{}, std::current_exception()}; }
     uint64_t before = dispatch->calls.load();
-    auto submitted = core->submit(ledger, required, advisory, results, caller);
+    auto submitted = core->submit(ledger, required, advisory, results, caller, context);
     uint64_t calls = dispatch->calls.load() - before;
     ++rounds;
     sourceRounds += calls != 0;

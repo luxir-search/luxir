@@ -5,8 +5,9 @@
 namespace luxir {
 
 CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes,
-    bool headroom, uint64_t reserve)
-    : DelegatingDirFactory(std::move(inner)), pinLimit(requestPinBytes), capacity(bytes), headroom(headroom), reserve(reserve) {
+    bool headroom, uint64_t reserve, uint64_t mergeGapBytes)
+    : DelegatingDirFactory(std::move(inner)), pinLimit(requestPinBytes), capacity(bytes), headroom(headroom), reserve(reserve),
+      mergeGap(mergeGapBytes) {
   if (!delegate) throw std::invalid_argument("cache needs a storage backend");
   if (delegate->find<CacheDirFactory>()) throw std::invalid_argument("cache storage layer cannot be repeated");
   if (!bytes || bytes > INT64_MAX) throw std::invalid_argument("store layer 'cache': 'bytes' must be between 1 and INT64_MAX");
@@ -17,19 +18,21 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   options.headroom = headroom;
   options.headroomReserveBytes = reserve;
   options.reclaimReserveBytes = std::min(options.reclaimReserveBytes, bytes / 16);
+  options.mergeGapBytes = mergeGapBytes;
   storage = std::make_shared<CacheStorage>(options, std::move(account));
 }
 
 std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::string_view path, ViewOptions options) {
   auto account = options.account ? options.account : storage->memory();
-  auto dir = delegate->directory(root, path, {account});
+  options.account = account;
+  auto dir = delegate->directory(root, path, std::move(options));
   return std::make_shared<CacheDirectory>(std::move(dir), storage, std::move(account));
 }
 
 std::string CacheDirFactory::describe() const {
   return "cache[bytes=" + std::to_string(capacity) + ",request-pin-bytes=" + std::to_string(pinLimit)
       + ",headroom=" + (headroom ? "true" : "false") + ",headroom-reserve-bytes=" + std::to_string(reserve)
-      + "](" + delegate->describe() + ")";
+      + ",merge-gap-bytes=" + std::to_string(mergeGap) + "](" + delegate->describe() + ")";
 }
 
 } // namespace luxir

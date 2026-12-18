@@ -76,6 +76,39 @@ inline std::size_t forcedFacetBucketBlockBuckets = [] {
   return e != nullptr ? (std::size_t)std::strtoull(e, nullptr, 10) : 0;
 }();
 
+// Result-stage facet bucket children fan out over the request's task group
+// when it has one (AUTO). SERIAL (LUXIR_FACET_BUCKET_FANOUT=serial) keeps the
+// serial segment loop, as with max_parallel=1. BUCKETS (tests) keeps a joint
+// producer's blocks on bucket ranges, the route of blocks with heavy state.
+enum class FacetBucketFanout { AUTO, SERIAL, BUCKETS };
+inline FacetBucketFanout forcedFacetBucketFanout = [] {
+  const char* e = std::getenv("LUXIR_FACET_BUCKET_FANOUT");
+  return e != nullptr && std::string_view(e) == "serial"
+      ? FacetBucketFanout::SERIAL : FacetBucketFanout::AUTO;
+}();
+
+// Test observation of result-stage bucket blocks: fanned out by bucket
+// ranges or by segments, or kept serial because the memory budget had no
+// room for a second task, the domain bytes fan-outs charged, and the column
+// passes joint producers made (serial blocks included).
+struct FacetBucketFanoutStats {
+  std::atomic<size_t> buckets{0};
+  std::atomic<size_t> segments{0};
+  std::atomic<size_t> overBudget{0};
+  std::atomic<size_t> reservedBytes{0};
+  std::atomic<size_t> columnPasses{0};
+};
+inline FacetBucketFanoutStats* facetBucketFanoutStatsForTests = nullptr;
+
+// Test override for the estimated child work (document visits) a parallel
+// bucket task must have. Zero uses FacetBucketBlockExecutor::TASK_WORK.
+inline std::size_t forcedFacetBucketTaskWork = 0;
+
+// Test override for the in-flight domain bytes a parallel bucket block's
+// tasks share. Zero uses FACET_BUCKET_DOMAIN_BYTES, or for a joint producer
+// fed by bucket ranges FACET_BUCKET_PARALLEL_DOMAIN_BYTES.
+inline std::size_t forcedFacetBucketParallelBytes = 0;
+
 // Test override for the per-request query-memory breaker ceiling. Zero uses
 // LuxirConfig.
 inline std::size_t forcedRequestMemoryMaxBytes = 0;
@@ -223,8 +256,20 @@ enum class FieldFacetStrategy {
   AUTO, TOP_TERMS, COLUMN_DOMAIN, COLUMN_COMPLEMENT, TERM_DRIVEN
 };
 
+// How a field facet feeds its result children (LUXIR_FACET_FEED).
+// STRING_COLUMN_REPLAY binds them to the facet's column wherever they bind
+// (FacetChildExecutor): the string facets' ord column, and the numeric
+// facets' value column as well.
 enum class FacetFeedStrategy {
   AUTO, BUCKET_DOMAINS, STRING_COLUMN_REPLAY
+};
+
+// Whether a field facet page in key order walks the term dictionaries from its
+// start key (FacetKeyWalk) instead of counting the domain
+// (LUXIR_FACET_KEY_WALK=always|never). AUTO walks within the cost of the
+// ordinary count and falls back past it; ALWAYS walks without that bound.
+enum class FacetKeyWalkMode {
+  AUTO, ALWAYS, NEVER
 };
 
 // How the bucket-domain feed builds the one domain per returned bucket that it
@@ -293,6 +338,13 @@ inline FieldFacetStrategy parseFieldFacetStrategyEnv() {
     }
   }
   return FieldFacetStrategy::AUTO;
+}
+
+inline FacetKeyWalkMode parseFacetKeyWalkEnv() {
+  const char* e = std::getenv("LUXIR_FACET_KEY_WALK");
+  if (e != nullptr && std::string_view(e) == "always") return FacetKeyWalkMode::ALWAYS;
+  if (e != nullptr && std::string_view(e) == "never") return FacetKeyWalkMode::NEVER;
+  return FacetKeyWalkMode::AUTO;
 }
 
 inline FacetFeedStrategy parseFacetFeedStrategyEnv() {
@@ -405,6 +457,7 @@ inline FacetCounterMode parseFacetCounterModeEnv() {
 inline FacetCounterMode forcedFacetCounterMode = parseFacetCounterModeEnv();
 inline FieldFacetStrategy forcedFieldFacetStrategy = parseFieldFacetStrategyEnv();
 inline FacetFeedStrategy forcedFacetFeedStrategy = parseFacetFeedStrategyEnv();
+inline FacetKeyWalkMode forcedFacetKeyWalk = parseFacetKeyWalkEnv();
 inline FacetBucketDomainSource forcedFacetBucketDomainSource =
     parseFacetBucketDomainSourceEnv();
 inline FacetSubOpInlineMode forcedFacetSubOpInline = parseFacetSubOpInlineEnv();

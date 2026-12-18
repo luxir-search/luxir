@@ -62,6 +62,7 @@ class ProtobufQueryParser {
   std::span<std::string_view> binToSpan(std::span<const ::hpp_proto::bytes_view> vals);
 
   Query* parsePhrase(const luxir::api::PhraseQuery& phraseQuery, const ResolvedFieldHandle& target);
+  Query* parseMatchPhrasePrefix(const luxir::api::MatchPhrasePrefixQuery& query, const ResolvedFieldHandle& target);
   Query* parsePrefix(const luxir::api::PrefixQuery& prefixQuery, const ResolvedFieldHandle& target);
   Query* parseWildcard(const luxir::api::WildcardQuery& wildcardQuery, const ResolvedFieldHandle& target);
   Query* parseRegex(const luxir::api::RegexQuery& regexQuery, const ResolvedFieldHandle& target);
@@ -83,6 +84,7 @@ class ProtobufQueryParser {
   Query* parseMultiMatch(const luxir::api::MultiMatchQuery& query);
   Query* parseDisMax(const luxir::api::DisMaxQuery& query);
   Query* parseSparse(const luxir::api::SparseQuery& query, const ResolvedFieldHandle& target);
+  Query* parseRankFeature(const luxir::api::RankFeatureQuery& query, const ResolvedFieldHandle& target);
   Query* parsePlugin(const luxir::api::PluginQuery& query);
 
   template <class Lower> Query* inPath(std::string_view path, RowReduction reduction, Lower&& lower);

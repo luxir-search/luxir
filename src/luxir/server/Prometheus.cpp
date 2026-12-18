@@ -71,6 +71,13 @@ void service(Renderer& r, const api::ServiceStats& s) {
     r.counter("luxir_response_body_bytes_total", "Application payload bytes submitted for sending, including failed deliveries.", (double)transport->sent_bytes, t);
     r.counter("luxir_stream_pauses_total", "Response producers paused by flow control.", (double)transport->stream_pauses, t);
   }
+  const auto& admission = s.update_admission;
+  r.gauge("luxir_update_admission_in_flight", "Updates admitted node-wide and not yet complete.", (double)admission.in_flight);
+  r.gauge("luxir_update_admission_in_flight_bytes", "Raw request bytes of admitted, incomplete updates.", (double)admission.in_flight_bytes);
+  r.gauge("luxir_update_admission_max_in_flight", "Node-wide limit on admitted updates; zero means unlimited.", (double)admission.max_in_flight);
+  r.gauge("luxir_update_admission_max_bytes", "Node-wide limit on admitted update bytes; zero means unlimited.", (double)admission.max_bytes);
+  r.counter("luxir_update_admission_rejected_total", "Unary gRPC and buffered HTTP updates refused by node-wide admission.", (double)admission.rejected);
+  r.counter("luxir_update_admission_paused_total", "Times an update stream stopped reading for want of node-wide admission room.", (double)admission.paused);
   r.gauge("luxir_http_connections", "Live HTTP sessions, including idle keep-alive connections.", (double)s.http.connections);
   r.gauge("luxir_http_io_threads", "Running HTTP connection shard threads (excludes the accept thread).", (double)s.http.io_threads);
   r.counter("luxir_http_rejected_connections_total", "HTTP connections closed on accept past server.http.max-connections.",
@@ -292,6 +299,7 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_idle, labels + ",state=\"idle\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_flushing, labels + ",state=\"flushing\"");
     r.counter("luxir_index_commits_total", "Commits since the writer opened.", (double)index.commits, labels);
+    r.counter("luxir_merge_reclaims_total", "Merges started to reclaim deletes of segments the merge policy no longer merges.", (double)index.reclaim_merges, labels);
     r.gauge("luxir_index_retained_delete_bytes", "Delete packets retained by the writer, counted once per packet.", (double)index.retained_delete_bytes, labels);
     if (c.activity) collectionActivity(r, *c.activity, labels);
     cache(r, index.query_cache, labels);
@@ -499,6 +507,10 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.host) hostStats(r, *stats.host);
   if (stats.scrub) scrub(r, *stats.scrub);
   if (stats.bucket_sync) bucketSync(r, *stats.bucket_sync, "luxir_bucket_sync");
+  if (stats.object_retirement_dropped) {
+    r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
+              (double)*stats.object_retirement_dropped);
+  }
   if (const auto& cleanup = stats.bucket_cleanup) {
     r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);
     r.counter("luxir_bucket_cleanup_bytes_removed_total", "Bucket bytes removed by cleanup.", (double)cleanup->bytes_removed);

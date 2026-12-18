@@ -6,6 +6,7 @@
 #include <barrier>
 #include <latch>
 #include <semaphore>
+#include <thread>
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/RowReadAhead.h"
 #include "luxir/reader/SkipStats.h"
@@ -13,6 +14,7 @@
 #include "luxir/search/RetrievalFrontier.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/FetchOutcome.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -127,8 +129,9 @@ public:
   std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent,
       PartKind kind) override { ++calls; return inner->tryPin(unwrap(ledger), file, extent, kind); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller) noexcept override {
-    return inner->submit(unwrap(ledger), required, advisory, results, caller);
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller,
+      const ReadContextPtr& context) noexcept override {
+    return inner->submit(unwrap(ledger), required, advisory, results, caller, context);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(unwrap(parent), unwrap(round)); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(unwrap(ledger)); }
@@ -585,6 +588,40 @@ TEST(ReadFacadeTest, RequestPinCeilingNamesThePinLimit) {
   EXPECT_EQ(0, req->readPinnedBytes());
   EXPECT_EQ(0, req->readPinnedPeak());
   EXPECT_EQ(0, req->memoryTracker.bytes());
+}
+
+TEST(ReadFacadeTest, ScopesHandTheirContextToTheSourcesOfTheirFills) {
+  Cached h;
+  auto context = std::make_shared<ReadContext>();
+  auto ops = [&](size_t expected) {
+    for (int i = 0; i < 5000 && h.counted->snapshot().submissions.size() < expected; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return h.counted->snapshot().submissions;
+  };
+  {
+    ReadScope scope(ReadRole::REQUEST, h.pins, context);
+    EXPECT_EQ(context, scope.context());
+    scope.pin(h.range(0, 1));
+    {
+      ReadRound round(scope);
+      round.require(h.range(CHUNK, 1));
+      round.submit(); round.wait(); round.adopt();
+    }
+    {
+      ReadRound round(scope);  // Advice alone takes the scope owner's path, not a round's.
+      round.advise(h.range(2 * CHUNK, 1));
+      round.submit();
+    }
+    ASSERT_EQ(3u, ops(3).size());
+  }
+  OperationReadScope operation(context);
+  operation.scope.pin(h.range(3 * CHUNK, 1));
+  auto seen = ops(4);
+  ASSERT_EQ(4u, seen.size());
+  for (const auto& op : seen) EXPECT_EQ(context.get(), op.context) << "op at " << op.offset;
+  ReadScope plain(ReadRole::OPERATION, h.pins);
+  EXPECT_EQ(nullptr, plain.context());
 }
 
 TEST(ReadFacadeTest, EmptyCachedExtentsDoNotConstructALedger) {

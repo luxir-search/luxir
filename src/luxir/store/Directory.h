@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <stop_token>
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -112,6 +114,8 @@ public:
   static constexpr Capabilities REMOTE = 1u << 4;          // bytes may be fetched over a network
   static constexpr Capabilities CACHED = 1u << 5;          // openFile returns images requiring scoped pins
   static constexpr Capabilities WHOLE_GET = 1u << 6;       // readPublished is a bounded whole-object get
+  enum class ManifestRecovery { LIST, TIP_ONLY };
+  virtual ManifestRecovery manifestRecovery() const { return ManifestRecovery::LIST; }
 
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }
@@ -157,8 +161,14 @@ public:
     return createFile(name);
   }
 
-  // Returns true if file was found and deleted, false if not found.
+  // Removes a name. Returns false if the backend reports it was already absent.
+  // A backend whose deletion acknowledges both outcomes can always return true.
   virtual bool deleteFile(const std::string_view name) = 0;
+  // The snapshot registry has released an immutable file. An owner can cancel queued work when fenced.
+  virtual void retireFile(std::string_view name, std::stop_token) { deleteFile(name); }
+  // An unused name may have been installed. Listing recovery requires durable disposal.
+  virtual void abandonFile(const std::string& name) { deleteDurably(std::span(&name, 1)); }
+  virtual void abandonPrefix(std::string_view prefix) { deletePrefix(prefix); }
 
   // Removes the named files durably. Missing names are allowed.
   virtual void deleteDurably(std::span<const std::string> names) = 0;
@@ -170,6 +180,8 @@ public:
   // owning Directory.
   // Installs a complete immutable file; an existing name is an error.
   virtual void finishFile(File &file) = 0;
+  // Cancel outstanding file writes when a writer fails.
+  virtual void stopWrites() noexcept {}
 
   // Installs bytes atomically and durably, returning the installed version.
   // A content-based validator may repeat for identical bytes.

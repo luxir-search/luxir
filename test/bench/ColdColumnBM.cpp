@@ -306,11 +306,11 @@ std::vector<std::pair<char*, size_t>> listSpans(ColdIndex& index, std::vector<st
     auto* vaux = dynamic_cast<const VectorAuxReader*>(aux.get());
     if (vaux == nullptr) continue;
     held.push_back(aux);
-    auto layout = vaux->getListLayout();
-    // List 0's codes start the codes section of the mapping.
-    auto* mapped = (char*)vaux->getLists().get_codes(0) - layout.codes;
-    auto begin = (uintptr_t)mapped + layout.ids;
-    auto end = (uintptr_t)mapped + layout.amplitudes + layout.offsets.back() * sizeof(float);
+    const auto& lists = vaux->getLists();
+    if (!lists.direct() || lists.nlist == 0) continue;
+    // The lists are contiguous, from list 0 to the footer.
+    auto begin = (uintptr_t)lists.directBytes(0);
+    auto end = begin + (lists.offsetOf(lists.nlist) - lists.offsetOf(0));
     begin = (begin + page - 1) & ~(uintptr_t)(page - 1);
     end &= ~(uintptr_t)(page - 1);
     if (end > begin) spans.emplace_back((char*)begin, (size_t)(end - begin));

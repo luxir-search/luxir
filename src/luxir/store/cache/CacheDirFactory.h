@@ -12,9 +12,10 @@ class CacheDirFactory final : public DelegatingDirFactory {
   uint64_t capacity;
   bool headroom;
   uint64_t reserve;
+  uint64_t mergeGap;  // Zero: each source's own gap.
 public:
   CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes = 0,
-      bool headroom = true, uint64_t reserve = 0);
+      bool headroom = true, uint64_t reserve = 0, uint64_t mergeGapBytes = 0);
   bool exclusive() const override { return delegate->exclusive(); }
   std::shared_ptr<StorageMemory> memory() override { return storage->memory(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override;

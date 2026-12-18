@@ -105,6 +105,10 @@ is empty. With the default `unit: "docs"`, `k` still selects documents before
 list collapse, so repeated keys can leave fewer than `k` groups. `groups`
 without an enclosing collapse is a request error.
 
+In a nested child view, `collapse: {"owner": "root"}` makes each chunk's
+document its group, so `k` counts documents while the list returns their best
+chunks; see [chunks capped per document](nested.md#chunks-capped-per-document).
+
 `exact: true` finds the exact nearest groups and their best members. ANN
 uses group-aware admission while scanning and refining candidates, but
 both group recall and the choice of representative can be approximate.
@@ -902,19 +906,24 @@ carry it forward and delete-only commits keep it (deleted documents are
 filtered out at query time).
 
 Whether a segment gets an overlay is size based. An overlay is built only
-when the segment has enough vectors (8192 for RaBitQ, about 10,000 for PQ,
-which must train its codebooks) and enough scan cost to justify it; smaller
-segments stay on the exact column scan, which is faster than an index at that
-size and exact. A single query routinely uses
-the index for large segments and exact scan for small ones, with the same
-results contract either way. A merged segment gets fresh
+when the segment has enough vectors to train it (1024 for RaBitQ, about
+10,000 for PQ, which must train its codebooks); smaller segments stay on the
+exact column scan. A field with fewer than 8192 live vectors in total is
+always scanned exactly, so small collections keep exact results. In a larger
+collection the planner chooses per segment, and a single query routinely
+uses the index for some segments and exact scan for others, with the same
+results contract either way. At default effort a segment under 8192 vectors
+probes a minimum number of its lists, because its few coarse lists would
+otherwise lose recall. A merged segment gets fresh
 overlays for the fields being built, when it passes the same
 thresholds. If a merge-time build fails, the merged segment is published
 without the overlay and that field is served by exact scan until a later
 explicit build succeeds.
 
 Builds run as indexing tasks, so their parallelism is bounded by the indexing
-arena, sized by `--server.workers` (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
+arena, sized by `--server.workers`. While searches are running a build narrows
+to `--indexing.background-threads` threads (default half the workers) and
+widens again once they stop (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
 
 ### Index settings
 
@@ -957,7 +966,9 @@ positive `m` requires dimensions pinned in the schema.
 
 **RaBitQ** (default) stores sign bits of randomly rotated residuals from IVF
 centroids, plus correction factors. A 768-dimension 1-bit vector uses 104 code
-bytes plus a 4-byte error amplitude (108 bytes). Multi-bit codes use
+bytes plus a 4-byte error amplitude (108 bytes). 1-bit overlays also store
+their lists a second time in 32-row blocks for the SIMD scan, another
+`D/8 + 10` bytes per vector (106 at 768 dimensions). Multi-bit codes use
 `ceil(D/8) + 12 + ceil(D*(bits-1)/8) + 8` bytes, plus one float32 amplitude
 (4 bytes), stored in list order. Every overlay vector, for either codec, also
 stores a 4-byte list id. Only the IVF centroids are trained.
@@ -974,7 +985,7 @@ intended corpus when changed.
 **PQ** (explicit) splits each vector into `m` sub-vectors and stores one learned
 codebook entry per sub-vector. PQ's automatic `m` scales with stored
 dimensions above 256: for example, 768 dimensions selects `m=96`, or 96 code
-bytes at 8 bits, close to 1-bit RaBitQ's 108 including its amplitude. This improves high-dimensional recall
+bytes at 8 bits, close to 1-bit RaBitQ's 108 including its amplitude (before its block copy). This improves high-dimensional recall
 over `m=32` at the cost of larger codes and more scan work; see the
 [codec measurements](../design/vector-search.md#codec-measurements).
 For L2, the reader retains the `nlist * m * 2^bits`-float precomputed table

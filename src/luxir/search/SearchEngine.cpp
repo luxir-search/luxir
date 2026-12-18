@@ -13,6 +13,7 @@
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/server/CommitWaits.h"
+#include "luxir/util/BackgroundGate.h"
 #include "ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/reader/SkipStats.h"
@@ -99,6 +100,7 @@ void SearchEngine::submitBody(SearchRequest& req) {
   req.inflight.phase(InflightPhase::RUNNING);
   MetricScope execution(*node.metrics, metricActivity(MetricStage::SEARCH_EXECUTION));
   LoadScope load(LoadKind::REQUEST);
+  SearchActivity::Scope searching;  // narrows background work (BackgroundGate)
   std::optional<FanoutCreditScope> credit;
   {
     ReadFrameBinding binding({&req.readScope, &req.control});
@@ -296,6 +298,9 @@ void SearchEngine::getResources(SearchRequest& req) {
     constexpr uint64_t maxUs = std::numeric_limits<uint64_t>::max();
     uint64_t freshnessUs = request.freshness_ms > maxUs / 1000
         ? maxUs : request.freshness_ms * 1000;
+    // No request deadline reaches this yet, so a search waits out a reopen.
+    // Once one does, it bounds this wait only: the min_commit retry below
+    // needs the new view and waits for it.
     req.reader = collection->getReaderManager().getReader(freshnessUs);
     if (!request.min_commit.empty()) {
       auto floor = CommitId::parse(request.min_commit);
