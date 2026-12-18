@@ -122,6 +122,8 @@ public:
   // Type support only; callers validate indexing and column configuration.
   virtual uint32_t capabilities() const;
   virtual std::string_view capabilityRemedy(uint32_t required) const { return {}; }
+  // The schema type name in errors; a class sharing a physical type can differ.
+  virtual std::string_view typeLabel() const { return typeName(type_); }
   bool supports(uint32_t required) const { return (capabilities() & required) == required; }
   void requireCapability(uint32_t required, std::string_view operation,
                          std::string_view fieldName) const;
@@ -372,6 +374,8 @@ public:
 class StrFieldType : public FieldType {
 public:
   std::shared_ptr<const Analyzer> normalizer;
+  // Set only by FlattenedFieldType; see flattenedType().
+  const bool flattened = false;
 
   KeyProjection keyProjection() const override {
     return hasColumn() && (segmentFlags() & INDEX_DOCS) ? KeyProjection::TERM : KeyProjection::NONE;
@@ -387,7 +391,53 @@ public:
 
   std::string_view coerceTerm(const api::Val& val, std::string_view fieldName,
                               std::span<char> buf) const override;
+
+protected:
+  StrFieldType(std::string_view name, int flags, bool flattened)
+    : FieldType(name, FieldType::STRING, flags, true), flattened(flattened) {}
 };
+
+// The FLATTENED schema class. Each value is a JSON object whose leaves are
+// indexed into this one multi-valued STRING field (schema/Flattened.h):
+//
+//   "<key path>\0<leaf>"   one per leaf, the key path joining keys with '.'
+//   "\0<leaf>"             the same leaf without its key (bare-value terms)
+//
+// Segments record a plain STRING with an ord column, so writers, merges and
+// readers are unchanged and the index format does not move. A query or facet
+// on "field.key.path" resolves to the root with that path's term prefix
+// (ResolvedFieldHandle::flatPrefix), so only term-dictionary operations apply.
+class FlattenedFieldType final : public StrFieldType {
+public:
+  static constexpr int32_t DEFAULT_DEPTH_LIMIT = 20;
+  // Ingest-time options: kept out of the signature, since changing them does
+  // not change what existing segments hold.
+  int32_t depthLimit;
+  int32_t ignoreAbove;  // leaves longer than this are not indexed; 0 = no limit
+
+  FlattenedFieldType(std::string_view name, int flags, int32_t depthLimit = DEFAULT_DEPTH_LIMIT,
+                     int32_t ignoreAbove = 0)
+    : StrFieldType(name, flags, true), depthLimit(depthLimit), ignoreAbove(ignoreAbove) {}
+
+  void signatureProps(SignatureProps& out) const override;
+  // Term-dictionary operations only: values have no per-key column, and an
+  // automaton would have to skip the key path inside each term.
+  uint32_t capabilities() const override {
+    return MATCH | ANY_OF | PREFIX | RANGE | FIELD_FACET | TERM_FILTER;
+  }
+  std::string_view capabilityRemedy(uint32_t) const override {
+    return "flattened fields support match, any_of, prefix, range and exists queries and field facets";
+  }
+  std::string_view typeLabel() const override { return "flattened"; }
+  // Terms mix key paths, so no term orders a document.
+  KeyProjection keyProjection() const override { return KeyProjection::NONE; }
+};
+
+// The field as a FLATTENED field, or null.
+inline const FlattenedFieldType* flattenedType(const FieldType* type) {
+  if (type == nullptr || type->type_ != FieldType::STRING) return nullptr;
+  return static_cast<const StrFieldType*>(type)->flattened ? static_cast<const FlattenedFieldType*>(type) : nullptr;
+}
 
 class IpFieldType : public FieldType {
 public:

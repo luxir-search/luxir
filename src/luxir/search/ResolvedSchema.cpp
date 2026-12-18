@@ -62,6 +62,10 @@ std::string ReaderManager::resolvedSchema() {
       rep["ignore_malformed"] = geo->ignoreMalformed;
       rep["ignore_z_value"] = geo->ignoreZValue;
     }
+    if (auto* flat = flattenedType(type)) {
+      rep["depth_limit"] = flat->depthLimit;
+      rep["ignore_above"] = flat->ignoreAbove;
+    }
     // The analyzer property is always the expanded definition; a named analyzer
     // additionally reports the name it came from.
     if (auto* text = dynamic_cast<const TextFieldType*>(type); text && !text->analyzer_->presetName.empty()) {
