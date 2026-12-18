@@ -281,15 +281,17 @@ TEST_F(VectorAnnCodecTest, amplitudesFollowListOffsetsAcrossListsAndMerge) {
           ASSERT_NE(aux[seg], nullptr);
           auto* ivf = dynamic_cast<faiss::IndexIVFRaBitQ*>(aux[seg]->getFaissIndex());
           ASSERT_NE(ivf, nullptr);
-          const auto& amplitudes = aux[seg]->getAmplitudes();
-          EXPECT_EQ(amplitudes.offsets.back(), (size_t)ivf->ntotal);
+          const auto& lists = aux[seg]->getLists();
+          EXPECT_EQ(lists.compute_ntotal(), (size_t)ivf->ntotal);
           auto& segment = reader->segments()[seg];
           const auto& columnInfo = *segment.postingsReader().fieldInfo("emb_v");
           VectorReader column(segment.postingsReader(), columnInfo);
           std::vector<float> x((size_t)dims), rotated((size_t)dims), centroid((size_t)dims);
           for (size_t list = 0; list < ivf->nlist; list++) {
             ivf->quantizer->reconstruct((faiss::idx_t)list, centroid.data());
-            auto span = amplitudes.list(list);
+            auto span = lists.withList(list, [](const OverlayInvertedLists::List& l) {
+              return std::vector<float>(l.amplitudes, l.amplitudes + l.count);
+            });
             ASSERT_EQ(span.size(), ivf->invlists->list_size(list));
             std::unique_ptr<faiss::FlatCodesDistanceComputer> computer(
                 ivf->rabitq.get_distance_computer(0, centroid.data()));
@@ -450,19 +452,21 @@ TEST_F(VectorAnnCodecTest, oneBitListBlocksFollowMerges) {
     for (const auto* overlay : aux) {
       ASSERT_NE(overlay, nullptr);
       auto* ivf = dynamic_cast<faiss::IndexIVF*>(overlay->getFaissIndex());
-      const auto* blocks = overlay->getBlockLists();
-      ASSERT_NE(blocks, nullptr);
-      ASSERT_EQ(blocks->blockBytes, layout.bytes);
+      ASSERT_TRUE(overlay->hasBlockLists());
+      const auto& lists = overlay->getLists();
+      ASSERT_EQ(lists.blockBytes(), layout.bytes);
       for (size_t list = 0; list < ivf->nlist; list++) {
         size_t size = ivf->invlists->list_size(list);
-        ASSERT_EQ(blocks->offsets[list + 1] - blocks->offsets[list], RaBitQBlockLayout::blocks(size));
         faiss::InvertedLists::ScopedCodes codes(ivf->invlists, list);
-        for (size_t off = 0; off < size; off += RaBitQBlockLayout::ROWS) {
-          layout.pack(codes.get() + off * ivf->code_size, ivf->code_size,
-                      std::min(RaBitQBlockLayout::ROWS, size - off), expected.data());
-          ASSERT_EQ(0, std::memcmp(expected.data(), blocks->list(list) + off / RaBitQBlockLayout::ROWS * layout.bytes,
-                                   layout.bytes));
-        }
+        lists.withList(list, [&](const OverlayInvertedLists::List& l) {
+          ASSERT_EQ(l.blocks == nullptr, size == 0);
+          for (size_t off = 0; off < size; off += RaBitQBlockLayout::ROWS) {
+            layout.pack(codes.get() + off * ivf->code_size, ivf->code_size,
+                        std::min(RaBitQBlockLayout::ROWS, size - off), expected.data());
+            ASSERT_EQ(0, std::memcmp(expected.data(), l.blocks + off / RaBitQBlockLayout::ROWS * layout.bytes,
+                                     layout.bytes));
+          }
+        });
       }
     }
     SearchOverridesGuard saved(KnnQuery::rowRaBitQKernel);

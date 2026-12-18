@@ -226,7 +226,7 @@ public:
 
   ReadSource::Shape rangeShape() const override {
     // Covers the node, range and callback captures, and the copied FS layout key.
-    return {1 << 20, 8 << 20, 16, (uint32_t)(sizeof(Job) + sizeof(Range) + 1024)};
+    return {1 << 20, 8 << 20, slots, (uint32_t)(sizeof(Job) + sizeof(Range) + 1024)};
   }
 
   void getRange(Range range, std::unique_ptr<Completion> done) noexcept override {

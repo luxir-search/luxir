@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "S3FaultProxy.h"
 
+#include <algorithm>
 #include <atomic>
 #include <boost/asio.hpp>
 #include <boost/beast/http.hpp>
@@ -27,6 +28,8 @@ struct S3FaultProxy::Impl {
     std::string body = "";
     std::string region = "";
     bool truncated = false;
+    std::string_view method = ""; // Empty matches every method.
+    std::string keyPrefix = "";
   };
   struct Connection;
   std::atomic<size_t> active = 0;           // Remains alive until queued connections are destroyed.
@@ -36,8 +39,13 @@ struct S3FaultProxy::Impl {
   const unsigned short port = listener.local_endpoint().port();
   std::mutex mutex;
   std::deque<Rule> rules;
+  std::vector<std::string> putKeys;
+  std::vector<unsigned> faultReplies;
   size_t drops = 0;                        // Connections closed without reading a header.
   std::atomic<size_t> seen = 0;
+  std::atomic<size_t> paused = 0;
+  std::atomic<size_t> faultedPuts = 0;
+  std::atomic<size_t> puts = 0, gets = 0, heads = 0, lists = 0;
   std::atomic<size_t> connected = 0;
   std::vector<std::weak_ptr<Connection>> delayed;
   std::thread thread;
@@ -101,17 +109,33 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   }
 
   void readRequestBody() {
+    auto requestLine = std::string_view(request).substr(0, request.find("\r\n"));
     {
       std::lock_guard lock(proxy.mutex);
       rule.reset();
-      if (!proxy.rules.empty()) {
-        rule = proxy.rules.front();
-        proxy.rules.pop_front();
+      auto method = requestLine.substr(0, requestLine.find(' '));
+      auto target = requestLine.substr(method.size() + 1);
+      target = target.substr(0, target.find(' '));
+      auto basename = target.substr(target.rfind('/') + 1);
+      if (method == "PUT") proxy.putKeys.emplace_back(target);
+      auto match = std::ranges::find_if(proxy.rules, [&](const auto& candidate) {
+        return candidate.method.empty() || (method == candidate.method && basename.starts_with(candidate.keyPrefix));
+      });
+      if (match != proxy.rules.end()) {
+        if (match->method == "PUT") ++proxy.faultedPuts;
+        rule = std::move(*match);
+        proxy.rules.erase(match);
       }
     }
     active = true;
     ++proxy.active;
     ++proxy.seen;
+    if (requestLine.starts_with("PUT ")) ++proxy.puts;
+    if (requestLine.starts_with("GET ")) {
+      if (requestLine.find("list-type=2") != requestLine.npos) ++proxy.lists;
+      else ++proxy.gets;
+    }
+    if (requestLine.starts_with("HEAD ")) ++proxy.heads;
     size_t length = 0;
     std::string_view lines(request);
     auto eol = lines.find("\r\n");
@@ -168,13 +192,30 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
         reply.keep_alive(false);
       }
       send();
-    } else if (rule && rule->fault == DELAY) {
-      proxy.delayed.push_back(shared_from_this());
-      timer.expires_after(rule->delay);
-      timer.async_wait([self = shared_from_this()](Error error) { if (!error) self->forward(); });
+    } else if (rule && (rule->fault == DELAY || rule->fault == CLOSE_AND_DELAY || rule->fault == DELAY_AND_DROP)) {
+      if (rule->fault == CLOSE_AND_DELAY) {
+        Error ignored;
+        client.close(ignored);
+      }
+      pause();
     } else {
       forward();
     }
+  }
+
+  void pause() {
+    proxy.delayed.push_back(shared_from_this());
+    timer.expires_after(rule->delay);
+    timer.async_wait([self = shared_from_this()](Error error) { if (!error) self->resume(); });
+    ++proxy.paused;
+  }
+
+  void resume() {
+    if (rule->fault == DELAY_REPLY) send();
+    else if (rule->fault == DELAY_AND_DROP) {
+      Error ignored;
+      client.close(ignored);
+    } else forward();
   }
 
   void forward() {
@@ -199,6 +240,10 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
   }
 
   void received() {
+    if (rule && !rule->method.empty()) {
+      std::lock_guard lock(proxy.mutex);
+      proxy.faultReplies.push_back(parser->get().result_int());
+    }
     if (rule && rule->fault == LOSE_REPLY) return;
     if (rule && rule->fault == RESPOND_AFTER_APPLY) {
       reply = http::response<http::string_body>((http::status)rule->status, 11);
@@ -237,7 +282,8 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
         return;
       }
     }
-    send();
+    if (rule && rule->fault == DELAY_REPLY) pause();
+    else send();
   }
 
   void send() {
@@ -269,6 +315,25 @@ void S3FaultProxy::next(Fault fault, size_t count, std::chrono::milliseconds del
   std::lock_guard lock(impl->mutex);
   for (size_t i = 0; i < count; ++i) impl->rules.push_back({fault, delay});
 }
+void S3FaultProxy::nextPut(std::string_view prefix, Fault fault, unsigned status) {
+  std::lock_guard lock(impl->mutex);
+  impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1), .status = status,
+                         .method = "PUT", .keyPrefix = std::string(prefix)});
+}
+void S3FaultProxy::nextDelete(std::string_view prefix, Fault fault) {
+  std::lock_guard lock(impl->mutex);
+  impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1), .method = "DELETE", .keyPrefix = std::string(prefix)});
+}
+std::vector<std::string> S3FaultProxy::putKeys() const {
+  std::lock_guard lock(impl->mutex);
+  return impl->putKeys;
+}
+std::vector<unsigned> S3FaultProxy::faultReplies() const {
+  std::lock_guard lock(impl->mutex);
+  return impl->faultReplies;
+}
+size_t S3FaultProxy::pausedRequests() const { return impl->paused.load(); }
+size_t S3FaultProxy::faultedPuts() const { return impl->faultedPuts.load(); }
 void S3FaultProxy::respond(unsigned status, std::string body, std::string region, bool truncated) {
   std::lock_guard lock(impl->mutex);
   impl->rules.push_back({RESPONSE, {}, status, std::move(body), std::move(region), truncated});
@@ -281,13 +346,16 @@ void S3FaultProxy::respondAfterApply(unsigned status, std::string body) {
 void S3FaultProxy::releaseDelayed() {
   net::post(impl->io, [proxy = impl.get()] {
     for (auto& delayed : std::exchange(proxy->delayed, {})) {
-      if (auto conn = delayed.lock(); conn && conn->timer.cancel()) conn->forward();
+      if (auto conn = delayed.lock(); conn && conn->timer.cancel()) conn->resume();
     }
   });
 }
 void S3FaultProxy::dropConnections(size_t count) {
   std::lock_guard lock(impl->mutex);
   impl->drops += count;
+}
+S3FaultProxy::Counts S3FaultProxy::counts() const {
+  return {impl->puts.load(), impl->gets.load(), impl->heads.load(), impl->lists.load()};
 }
 size_t S3FaultProxy::requests() const { return impl->seen.load(); }
 size_t S3FaultProxy::connections() const { return impl->connected.load(); }

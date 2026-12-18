@@ -76,6 +76,7 @@ public:
     int32_t liveDocs = 0;      // number of live documents in latest liveGen.
     int32_t mergeRows;         // largest physical row space, for merge sizing
     uint64_t liveGen = 0;  // the latest version of the deletes that this segment contains, or 0 if no deletes.
+    uint64_t lastLiveAttempt = 0; // The high-water mark even if no bitmap was installed.
     uint64_t sourceGen = 0;  // generation of the segment's source map, or 0 if its documents keep no source.
     int64_t mergedLiveGen = -1;  // source generation covered by the merge
     int64_t mergeDiffLiveGen = -1; // generation pinned while loading a swap diff, protected by indexMutex
@@ -146,6 +147,13 @@ public:
     // participate.
     std::vector<AuxInfo> auxOverlays;
     uint64_t nextOverlayGen = 0; // high-water mark survives separately published drops
+
+    uint64_t allocateLiveGeneration() {
+      auto last = std::max(liveGen, lastLiveAttempt);
+      if (last == UINT64_MAX) throw FileIOException("live-doc generations exhausted");
+      lastLiveAttempt = last + 1;
+      return lastLiveAttempt;
+    }
 
     uint64_t liveEpochFor(uint64_t gen, uint64_t writerEpoch) const { return gen == initialLiveGen ? initialLiveEpoch : writerEpoch; }
 
@@ -998,6 +1006,8 @@ private:
   void finishLayoutPublication(bool idleOnly, bool published);
   void segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std::pmr::memory_resource& arena);
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
+  void latchFailureLocked(const std::shared_ptr<const std::string>& reason) noexcept;
+  void failLocked(const std::shared_ptr<const std::string>& reason) noexcept;
   void segmentFlushBody(Inverter& inverter);
   void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);
   bool finishCommitBody(UpdateMessage& msg);

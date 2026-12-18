@@ -73,6 +73,35 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
 
 } // namespace
 
+void proveObjectConditions(ObjectStore& store, std::string_view key, std::stop_token stop) {
+  using Outcome = ObjectStore::Outcome;
+  auto bytes = [](std::string_view value) { return std::as_bytes(std::span(value)); };
+  auto cleanup = scope_guard([&] {
+    try { store.remove(key, stop); } catch (...) {}
+  });
+  auto expect = [&](const ObjectStore::Mutation& result, Outcome wanted) {
+    if (result.outcome == Outcome::UNKNOWN) {
+      throw ObjectStoreError(ObjectStoreError::Kind::RETRY_EXHAUSTED, "bucket capability probe has an unknown outcome");
+    }
+    if (result.outcome != wanted) throw ObjectConditionsUnsupported("bucket does not honor conditional publication");
+  };
+  auto create = ObjectStore::Condition::createOnly();
+  auto first = store.put(key, bytes("one"), create, stop);
+  expect(first, Outcome::APPLIED);
+  expect(store.put(key, bytes("two"), create, stop), Outcome::REFUSED);
+  auto second = store.put(key, bytes("two"), ObjectStore::Condition::match(first.version), stop);
+  expect(second, Outcome::APPLIED);
+  expect(store.put(key, bytes("three"), ObjectStore::Condition::match(first.version), stop), Outcome::REFUSED);
+  auto upload = store.beginUpload(key, stop);
+  auto abort = scope_guard([&] { try { store.abortUpload(upload); } catch (...) {} });
+  auto part = store.putPart(upload, 1, bytes("three"), stop);
+  expect(store.completeUpload(upload, std::span(&part, 1), {5, part.checksum}, stop), Outcome::REFUSED);
+  auto observed = store.getWhole(key, 32, stop);
+  if (!observed || observed->bytes != "two" || observed->version != second.version) {
+    throw ObjectConditionsUnsupported("bucket capability probe changed the protected object");
+  }
+}
+
 void UploadBudget::Release::operator()(std::byte* storage) const noexcept {
   delete[] storage;
   std::lock_guard lock(budget->mutex);

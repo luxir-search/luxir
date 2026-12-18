@@ -559,8 +559,18 @@ IndexWriter::~IndexWriter() {
 void IndexWriter::fail(std::string reason) {
   std::lock_guard publicationLock(publicationMutex);
   if (failed.load(std::memory_order_acquire)) return;
-  failureReason = std::make_shared<const std::string>(std::move(reason));
+  failLocked(std::make_shared<const std::string>(std::move(reason)));
+}
+
+void IndexWriter::latchFailureLocked(const std::shared_ptr<const std::string>& reason) noexcept {
+  if (failed.load(std::memory_order_acquire)) return;
+  failureReason = reason;
   failed.store(true, std::memory_order_release);
+  dir.stopWrites();
+}
+
+void IndexWriter::failLocked(const std::shared_ptr<const std::string>& reason) noexcept {
+  latchFailureLocked(reason);
   snapshots.fail();
 }
 
@@ -2505,9 +2515,7 @@ void IndexWriter::deletePassFinished(bool succeeded) {
 void IndexWriter::segmentFlushBody(Inverter& inverter) {
   MetricWork metric(*metrics, MetricStage::FLUSH);
   auto flushStarted = std::chrono::steady_clock::now();
-  INDEX_DEBUG("segmentFlushBody: inverter={} commitInfo={} msg.leftToFlush={}", inverter,
-              (void*)inverter.commitInfo,
-              inverter.commitInfo == nullptr ? -1 : inverter.commitInfo->leftToFlush);
+  INDEX_DEBUG("segmentFlushBody: inverter={}", inverter);
   // Test seam; emitted before any lock so a blocking listener can hold flushes
   // in flight without stalling releaseInverter.
   Signal::emit("segmentFlushBody", &inverter);
@@ -2551,18 +2559,22 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
   // acquired (each acquisition records its unique version) loses nothing that
   // was acknowledged, and its own error reports the loss. Fail before the
   // commit below is released so it cannot publish either.
+  bool reportFlushError = false;
   if (aborted) {
-    // Only the request that triggered the flush (a failed one, or the commit
-    // waiting on it) is on the inverter, or it holds no versioned updates.
-    bool oneVersion = inverter.minVersion == inverter.maxVersion;
-    bool ownVersion = requestFailed ? inverter.currVersion != 0
-                                    : inverter.commitInfo != nullptr
-                                          && inverter.commitInfo->updateMessage->updateVersion == inverter.maxVersion;
-    bool soleRequest = inverter.maxVersion == 0 || (oneVersion && ownVersion);
+    bool soleRequest = false;
+    {
+      // Commit admission can attach or disown this still-registered inverter.
+      const std::lock_guard lock(indexMutex);
+      bool ownVersion = requestFailed ? inverter.currVersion != 0
+          : inverter.commitInfo && inverter.commitInfo->updateMessage->updateVersion == inverter.maxVersion;
+      soleRequest = inverter.maxVersion == 0 || (inverter.minVersion == inverter.maxVersion && ownVersion);
+    }
+    // An adopting commit only waits for cleanup when the sole request already failed.
+    reportFlushError = !requestFailed || !soleRequest;
     if (!soleRequest) {
-      fail(std::format("segment s{} was aborted with acknowledged updates: {}",
-                       Postings::segmentKey(inverter.getPostingsWriter().segId, writerEpoch),
-                       failureMessage(inverter.failure())));
+      LOG_ERROR("Aborted segment s{} with acknowledged updates: {}",
+                Postings::segmentKey(inverter.getPostingsWriter().segId, writerEpoch), failureMessage(inverter.failure()));
+      fail("a flush lost acknowledged updates");
     }
   }
 
@@ -2686,7 +2698,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     // Release inside the same lock block so a concurrent _requestMergeCheckLocked
     // can't bump leftToFlush back up between our 0-check and the try_put.
     if (inverter.commitInfo != nullptr) {
-      if (aborted) {
+      if (reportFlushError) {
         setException(inverter.commitInfo->updateMessage->result, inverter.failure());
       }
       if (--inverter.commitInfo->leftToFlush == 0) {
@@ -2701,7 +2713,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
   inverterPtr.reset();
   if (aborted) {
     try {
-      dir.deletePrefix(Postings::getIndexFileNamePrefix(segId, writerEpoch));
+      dir.abandonPrefix(Postings::getIndexFileNamePrefix(segId, writerEpoch));
     } catch (const std::exception& e) {
       LOG_ERROR("Failed to clean files for aborted segment s{}: {}", Postings::segmentKey(segId, writerEpoch), e.what());
     }
@@ -2836,6 +2848,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     completedCommitVersion = std::max(completedCommitVersion, version);
     requestDeletePassLocked();
   });
+  if (msg.result.errored()) return true;
   if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
   // TODO: if nothing actually changed, we could skip writing a new commit at this point.
   // Not for a commit that waits for replicas: that wait relies on a generation
@@ -3729,15 +3742,20 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   manifestNames.push_back(Manifest::name(info.index_gen, info.writer_epoch));
   auto failure = std::make_shared<const std::string>("snapshot publication failed");
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
+  auto failSuperseded = [&] {
+    failLocked(superseded);
+    try { if (onSuperseded) onSuperseded(); } catch (...) {}
+  };
   bool retainCandidate = false;
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
     retainCandidate = true;
-    if (auto cause = writerState.advance(dir, tip)) {
+    auto advance = writerState.advance(dir, tip, [&] { latchFailureLocked(superseded); });
+    if (advance.notApplied) {
       retainCandidate = false;
-      std::rethrow_exception(cause);
+      std::rethrow_exception(advance.notApplied);
     }
-    Signal::emit("manifestDurable", this);
+    if (advance.ownsState) Signal::emit("manifestDurable", this);
     // Update dictionary formats before making the new schema visible.
     if (dictionarySlots) storedDictionaries.setSchema(std::move(*dictionarySlots));
     {
@@ -3781,10 +3799,14 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
         std::erase_if(stalledMerges, [](const StalledMerge& stalled) { return stalled.order || stalled.scratch; });
       }
       lastSnapshot.store(snapshot);
-      if (policyChanged || oldPolicy != schema->mergePolicy.get() || sortChanged) {
+      if (advance.ownsState && (policyChanged || oldPolicy != schema->mergePolicy.get() || sortChanged)) {
         ++policyInputsGeneration;
         _requestMergeCheckLocked();
       }
+    }
+    if (!advance.ownsState) {
+      failSuperseded();
+      return;
     }
     // Open the reader on the publishing thread (the commit node or the schema
     // caller), once durable so a failed publication does not pay for it, and
@@ -3806,20 +3828,22 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   } catch (...) {
     if (retainCandidate) {
       try { throw; } catch (const WriterSupersededError&) {
-        failure = std::move(superseded);
-        try { if (onSuperseded) onSuperseded(); } catch (...) {}
+        failSuperseded();
+        throw;
       } catch (...) {}
-      failureReason = std::move(failure);
-      failed.store(true, std::memory_order_release);
-      snapshots.fail();
+      failLocked(failure);
     } else {
       // A failed candidate can be complete but unacknowledged. Its dependencies
       // are durable, so even a crash during cleanup is recoverable. Never reuse
       // its generation; a later successful publication also cleans its names.
       try {
-        std::array<std::string, 1> names{Manifest::name(info.index_gen, info.writer_epoch)};
         auto state = IncarnationState::read(dir);
-        if (state && state->value.tip != tip) dir.deleteDurably(names);
+        if (!state || state->value.epoch != writerState.value.epoch || state->value.owner != writerState.value.owner) {
+          failSuperseded();
+        }
+        if (state && state->value.tip != tip) {
+          dir.abandonFile(Manifest::name(info.index_gen, info.writer_epoch));
+        }
       } catch (const std::exception& e) {
         LOG_WARN("Failed snapshot cleanup: {}", e.what());
       } catch (...) {
@@ -4437,12 +4461,13 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           auto name = Postings::getLiveDocsFileName(Postings::segmentKey(outputSegId, writerEpoch), newSegInfo->liveGen, writerEpoch);
           if (newSegInfo->liveGen) dir.deleteFile(name);
           std::erase(newSegInfo->unsyncedFiles, name);
+          auto newLiveGen = newSegInfo->allocateLiveGeneration();
           std::vector<FileDescriptor> descriptors;
           liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(dir, outputSegId, writerEpoch,
-              newSegInfo->liveGen + 1, writerEpoch, *outputLiveBits, newSegInfo->maxDoc, newSegInfo->liveDocs,
+              newLiveGen, writerEpoch, *outputLiveBits, newSegInfo->maxDoc, newSegInfo->liveDocs,
               newSegInfo->unsyncedFiles, &descriptors);
           newSegInfo->liveFile = std::move(descriptors.front());
-          newSegInfo->liveGen++;
+          newSegInfo->liveGen = newLiveGen;
         }
         Signal::emit("mergeLiveDocsDiff", newSegInfo.get());
         phase = "publish_swap_prepare";
@@ -5285,7 +5310,7 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
 
   // If we found any new documents to delete, write a new delete generation
   if (int32_t deleted = newDeletesCount.load(std::memory_order_relaxed); deleted > 0) {
-    auto newLiveGen = seg.liveGen + 1;
+    auto newLiveGen = seg.allocateLiveGeneration();
     numLiveDocs -= deleted;
 
     auto newLiveFile = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), newLiveGen, writerEpoch);
@@ -5299,7 +5324,7 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
                   deleted, seg.name(), newLiveGen, numLiveDocs);
 
       const std::lock_guard<std::mutex> lock(indexMutex);
-      assert(seg.liveGen + 1 == newLiveGen);
+      assert(seg.liveGen < newLiveGen);
       if (seg.liveGen > 0) seg.obsoleteLiveGens.push_back(seg.liveGen);
       oldLiveFile = std::exchange(seg.liveFile, std::move(descriptors.front()));
       seg.liveDocs = numLiveDocs;
@@ -5307,8 +5332,7 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
       ++policyInputsGeneration;
       if (getSchema()->indexSort) _requestMergeCheckLocked();
     } catch (...) {
-      // A retry uses the same generation and must be able to create its file.
-      try { dir.deleteFile(newLiveFile); } catch (...) {}
+      try { dir.abandonFile(newLiveFile); } catch (...) {}
       std::erase(seg.unsyncedFiles, newLiveFile);
       throw;
     }

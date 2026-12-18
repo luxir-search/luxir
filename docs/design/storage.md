@@ -25,7 +25,7 @@ steps use the publication contract below.
 
 ## Publication contract
 
-Steps 3 and 4 share one layout in the store:
+Bucket sync and direct S3 writing use the same layout in the store.
 
 - The store has the layout of a data directory: `t/<tenant>/CATALOG`, and
   `t/<tenant>/i/<incarnation>/` with the files of one collection.
@@ -35,9 +35,11 @@ Steps 3 and 4 share one layout in the store:
 - Two control objects are overwritten, always by a conditional write against
   the version last read. `STATE` names the current manifest of an incarnation
   and carries a revision. `CATALOG` maps collection names to incarnations.
+- A create-only `BUCKET_OWNER` reservation binds the prefix to one writer
+  mode and identity before the writer initializes the layout.
 
-Writes stay local. The writer indexes, flushes, merges and commits to its
-local storage as it does without a bucket. A background syncer publishes
+With bucket sync, the writer indexes, flushes, merges and commits to local
+storage. The background syncer publishes
 finished snapshots in order: the files the store does not have yet, then the
 manifest, then `STATE`. While a snapshot is being published it is pinned, the
 same way a follower's fetch pins it. If the syncer falls behind, it finishes
@@ -56,6 +58,13 @@ Remote durability is reported separately from local visibility. Flushes and
 commits do not wait for the store. A commit request can ask to wait until the
 bucket serves it. That is answered only after a check, later than the publication
 of the commit, that this writer still owns the names.
+
+A direct S3 writer claims CATALOG and STATE in the bucket. It creates each
+finished index file under its final key. The writer and readers fetch file
+ranges from those keys through their caches. Local scratch is disposable.
+Commit publishes the manifest and then conditionally advances STATE. A
+superseded writer stops accepting writes. The direct writer uses the snapshot
+retention window and local file handles to defer deletion of retired files.
 
 ### Deleting from the bucket
 
@@ -89,8 +98,8 @@ generation if that write cannot apply. An unknown outcome can be observed and
 replayed with the same predecessor and bytes within the backend's budget. Only
 one conditional write can apply, and a refused condition leaves read-only
 recovery. The writer can confirm a visible candidate by syncing it. If a new
-owner retained the tip, confirmation leaves the old version fenced. A
-durability barrier failure after possible installation, or during confirmation,
+owner retained the tip, confirmation succeeds and the displaced writer stops
+admitting updates. A durability barrier failure after possible installation, or during confirmation,
 fails the writer and retains the candidate and its dependencies. An unresolved
 outcome also fails the writer and retains those files.
 
@@ -168,7 +177,11 @@ bytes.
 The cache issues up to the advertised concurrency per file, with at most one
 operation outstanding per fetch. The shared FS pread pool uses four workers
 and queues ordinary bursts without waiting for a worker slot. It drains
-accepted reads and reports stopping as ECANCELED.
+accepted reads and reports stopping as ECANCELED. The S3 source advertises its
+whole read limit (`s3.active-transfers`, 64 by default) per file, so a cold
+column of 100 one-MiB fetches takes two waves rather than seven. The transport
+queues reads in arrival order, so other files' reads interleave with a large
+file's fetches instead of waiting for all of them.
 
 Within a round, the cache merges each file's missing runs into one fetch, up
 to 4 MiB or the source's smaller preference, across gaps of missing chunks. A
@@ -253,9 +266,13 @@ Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
 Each core pins only its validated catalog into a dedicated persistent scope;
 headers are released with the round. Lazy resources own separate persistent
-scopes: versions, ownership columns, stored names and metadata, dictionaries,
-dense live docs and vector overlays. Sparse live docs release their operation
-pins after decoding. Failed builders publish nothing, and published objects
+scopes: versions, ownership columns, stored names and metadata, dictionaries
+and dense live docs. Sparse live docs release their operation pins after
+decoding. Vector overlays pin nothing for their life on cached storage: a kNN
+query loads the FAISS headers and list sizes of all its overlays in one
+operation round released after decoding, and each IVF round reads the lists it
+scans, of every segment, in one operation round released when the scan joins
+(at most `knn.list-round-bytes` at a time). Failed builders publish nothing, and published objects
 never borrow the constructing request's pins.
 
 Allocation accounts charge cache data and bookkeeping through `StorageMemory`
