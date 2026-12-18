@@ -36,6 +36,7 @@
 #include "luxir/store/Directory.h"
 #include "luxir/store/InputStream.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ResourceReadScope.h"
 #include "luxir/util/log.h"
@@ -304,6 +305,7 @@ class OverlayInvertedLists final : public faiss::ReadOnlyInvertedLists {
   std::vector<uint32_t> sizes;
   ReadPart part;                  // the whole file, as VECTOR_LISTS
   const char* base;               // a direct image's bytes; null on a cached image
+  InputFile* advisable;           // the file when its image is read by page faults, else null
 
 public:
   /// One list's sections, from a pointer to its first byte.
@@ -320,7 +322,8 @@ public:
   OverlayInvertedLists(const VectorAuxListsFooter& layout, const int64_t* listSizes,
                        InputFile& file, const char* base, std::string_view auxName)
     : faiss::ReadOnlyInvertedLists((size_t)layout.nlist, (size_t)layout.codeSize), layout(layout),
-      part(ReadPart::wholeFile(file, PartKind::VECTOR_LISTS)), base(base) {
+      part(ReadPart::wholeFile(file, PartKind::VECTOR_LISTS)), base(base),
+      advisable(base && ReadAdvice::isDirect(file) ? &file : nullptr) {
     offsets.resize(nlist + 1);
     sizes.resize(nlist);
     uint64_t end = layout.listsOffset();
@@ -349,6 +352,15 @@ public:
   bool hasAmplitudes() const noexcept { return layout.amplitudeCount != 0; }
   /// Bytes of one RaBitQBlockLayout block, or 0 when the lists have none.
   size_t blockBytes() const noexcept { return (size_t)layout.blockBytes; }
+  /// The file where read-ahead advice helps (a direct image read by page
+  /// faults), else null. Its lists are at offsetOf(l) to offsetOf(l + 1).
+  InputFile* adviseFile() const noexcept { return advisable; }
+  uint64_t offsetOf(size_t listNo) const noexcept { return offsets[listNo]; }
+  /// The file offset of the middle row's code of a non-empty list.
+  uint64_t middleCodeOffset(size_t listNo) const noexcept {
+    uint64_t n = sizes[listNo];
+    return offsets[listNo] + layout.codesOffsetIn(n) + n / 2 * (uint64_t)layout.codeSize;
+  }
   /// The bytes of lists [first, last), contiguous in the file.
   uint64_t bytesOf(size_t first, size_t last) const noexcept { return offsets[last] - offsets[first]; }
   ReadRange range(size_t first, size_t last) const { return part.subrange(offsets[first], bytesOf(first, last)); }
