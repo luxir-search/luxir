@@ -310,13 +310,14 @@ TEST_F(SparseVectorTest, genericArraysRequireNumericElements) {
   search(ch, R"({"sparse":{"field":"sv","indices":[2,10],"values":[1,2]}})", {{"a", 6}});
 }
 
-TEST_F(SparseVectorTest, documentErrorsAndBinary16Clamps) {
+TEST_F(SparseVectorTest, documentErrorsAndBinary16Rounding) {
   CollectionHelper ch;
   int i = 0;
   for (auto value : {R"({"indices":[-2],"values":[0]})", R"({"indices":[4294967296],"values":[0]})",
                      R"({"indices":[4,4],"values":[1,1]})", R"({"":0})", R"({"x":1,"x":1})",
                      R"({"indices":[],"values":[1]})", R"({"indices":[2.5],"values":[0]})",
-                     R"({"indices":[1],"values":["a"]})", R"({"x":"NaN"})", R"({"x":-1e-100})", "[]"}) {
+                     R"({"indices":[1],"values":["a"]})", R"({"x":"NaN"})", R"({"x":-1e-100})", "[]", R"({"x":65504.01})",
+                     R"({"indices":[1],"values":[1e9]})"}) {
     Batch batch;
     addDoc(batch, std::format(R"({{"id":"bad{}","sv":{}}})", i++, value));
     auto result = ch.submit(batch.commit());
@@ -326,7 +327,7 @@ TEST_F(SparseVectorTest, documentErrorsAndBinary16Clamps) {
     Batch batch;
     addDoc(batch, R"({"id":"prior","sv":{"shared":3}})");
     addDoc(batch, std::format(R"({{"id":"bad","sv":{{"shared":5,"{}":0}}}})", std::string(mb << 20, 'x')));
-    addDoc(batch, R"({"id":"good","sv":{"zero":0,"zero":1,"shared":2,"tiny":1e-40,"large":1e40,"verbatim Key":2}})");
+    addDoc(batch, R"({"id":"good","sv":{"zero":0,"zero":1,"shared":2,"tiny":1e-40,"large":65504,"verbatim Key":2}})");
     auto result = ch.submit(batch.commit());
     ASSERT_EQ(1u, result.errors.size()) << result.error_message;
     EXPECT_EQ("bad", result.errors[0].id);

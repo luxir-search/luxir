@@ -908,7 +908,8 @@ token `"104"` are the same dimension. Token `"0104"` is a distinct dimension.
 Ids must fit `uint32` (0 through 4294967295). Scalar weights named `"indices"`
 or `"values"` are ordinary map entries.
 
-Weights must be finite and nonnegative. Empty keys, keys longer than 255
+Document weights must be finite, nonnegative and at most 65504, the largest
+binary16 value; scale larger signals before indexing. Empty keys, keys longer than 255
 bytes, out-of-range indices, and unequal array lengths are errors even when an
 associated weight is zero. Valid zero weights are omitted, and a dimension
 with more than one nonzero weight is an error. An empty object, empty parallel arrays, and an all-zero vector
@@ -916,7 +917,7 @@ are present for `exists`. A `null` value is absent.
 
 Positive document weights round to IEEE 754 binary16 (nearest, ties to even).
 Values that would round to zero clamp to the smallest positive binary16 value
-(`2^-24`). Values above 65504 clamp to 65504.
+(`2^-24`), so a nonzero weight never makes its dimension absent.
 
 ### Query syntax and scoring
 
