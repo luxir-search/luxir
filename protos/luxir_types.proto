@@ -83,6 +83,14 @@ message SearchRequest {
   // range, +/- (2^53 - 1). Unknown bits are rejected in either word.
   // Binary gRPC responses retain their integer types.
   uint64 flags_set = 12;
+
+  // Time limit in milliseconds for the whole request, counted from receipt:
+  // queueing, a min_commit wait, execution and response streaming. Past it
+  // the search fails with UNAVAILABLE / deadline_exceeded; no partial result
+  // is returned. Absent uses the node's search.default-timeout-ms (0 = none);
+  // 0 disables the node default for this request. A gRPC call deadline also
+  // applies; the earlier of the two wins.
+  optional uint64 timeout_ms = 13;
 }
 
 enum ResponseFormat {

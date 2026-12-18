@@ -245,6 +245,18 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
   if (!timeZone) timeZoneError = timeZoneResolutionError(proto.time_zone);
 }
 
+void SearchRequest::armTimeout() {
+  if (std::exchange(timeoutArmed, true)) return;
+  uint64_t ms = proto.timeout_ms.value_or((uint64_t)std::max<int64_t>(0, searchConfig.default_timeout_ms));
+  if (ms == 0) return;
+  using Clock = RequestControl::Clock;
+  // Saturate: a limit past the clock's range is no limit.
+  auto room = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - startTime);
+  if (ms >= (uint64_t)room.count()) return;
+  auto until = std::min(control.stopDeadline(), startTime + std::chrono::milliseconds(ms));
+  control.bindCancellation(control.stopToken(), until);
+}
+
 // A dispatched search that never sent its final response was abandoned.
 SearchRequest::~SearchRequest() {
   settleFilterUses(false);

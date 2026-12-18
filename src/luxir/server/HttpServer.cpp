@@ -1727,6 +1727,8 @@ private:
     appendStringParam(params, "min_commit", false, json, overlay);
     if (!appendIntegerParam<std::uint64_t>(params, "min_commit_timeout_ms", "unsigned 64-bit decimal integer",
                                           false, json, overlay, err)) return false;
+    if (!appendIntegerParam<std::uint64_t>(params, "timeout_ms", "unsigned 64-bit decimal integer",
+                                          false, json, overlay, err)) return false;
     if (!appendBoolParam(params, "profile", false, json, overlay, err)) return false;
     if (!appendIntegerParam<std::int32_t>(params, "max_parallel",
                                          "signed 32-bit decimal integer", false,

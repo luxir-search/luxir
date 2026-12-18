@@ -189,3 +189,55 @@ TEST_F(SearchDeadlineTest, stoppedBuilderDoesNotFailWaiter) {
   ASSERT_OK(waiter);
   EXPECT_EQ(run(engine, json, 1), output(*waiter));
 }
+
+// Sleeps at the first checkpoint of every bound request, so a 1 ms limit has
+// passed by the next one.
+struct SlowFirstCheckpoint {
+  std::atomic<bool> slept = false;
+  SlowFirstCheckpoint() {
+    Signal::listen("requestCheckpoint", [this](void*, void*, void*) -> void* {
+      if (!slept.exchange(true)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      return nullptr;
+    });
+  }
+  ~SlowFirstCheckpoint() { Signal::unlisten("requestCheckpoint"); }
+};
+
+TEST_F(SearchDeadlineTest, timeoutFailsWithDeadlineExceeded) {
+  CollectionHelper h("main");
+  indexCorpus(h);
+  auto& engine = h.getSearchEngine();
+  for (int32_t lane : {1, -2, 0, -1}) {
+    SlowFirstCheckpoint slow;
+    auto req = localReq(engine);
+    parseQueryRequest(R"j({"query":"body_w:alpha","limit":3,"count_limit":-1,"timeout_ms":1})j",
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(lane);
+    EXPECT_EQ("deadline_exceeded", req->errorCode()) << lane;
+    EXPECT_EQ(ErrorKind::UNAVAILABLE, req->errorKind());
+    EXPECT_TRUE(req->responses.front()->proto.ops.empty());
+  }
+  // A generous limit changes nothing.
+  std::string unbounded = run(engine, R"j({"query":"body_w:alpha","limit":3,"count_limit":-1})j", 1);
+  EXPECT_EQ(unbounded, run(engine, R"j({"query":"body_w:alpha","limit":3,"count_limit":-1,"timeout_ms":60000})j", 1));
+}
+
+TEST_F(SearchDeadlineTest, nodeDefaultAppliesUnlessTheRequestOverrides) {
+  LuxirConfig config;
+  config.search.default_timeout_ms = 1;
+  LuxirNode node(config);
+  CollectionHelper h(node);
+  ASSERT_TRUE(h.indexAll({flatdoc("id", "a", "body_w", "alpha")}, UpdateMessage::COMMIT).success);
+  auto& engine = h.getSearchEngine();
+  auto search = [&](std::string_view extra) {
+    SlowFirstCheckpoint slow;
+    auto req = localReq(engine);
+    parseQueryRequest(std::string(R"j({"query":"body_w:alpha","count_limit":-1)j") + std::string(extra) + "}",
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(1);
+    return req->ok() ? std::string("ok") : req->errorCode();
+  };
+  EXPECT_EQ("deadline_exceeded", search(""));
+  EXPECT_EQ("ok", search(R"j(,"timeout_ms":0)j"));
+  EXPECT_EQ("ok", search(R"j(,"timeout_ms":60000)j"));
+}

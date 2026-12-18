@@ -1413,6 +1413,10 @@ Search has its own limits:
 - `search.request-memory-max-bytes` is a per-request breaker for query memory
   such as facet aggregate state and prefix top-term selection; `0` (the default) is unlimited.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
+- `search.default-timeout-ms` limits a search that sets no `timeout_ms`, from
+  receipt through its last response. Past it the search fails with
+  `deadline_exceeded`. `0` (the default) sets no limit. See
+  [request-level controls](searching.md#request-level-controls).
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators
   exposing public endpoints can bound this work using the following options.

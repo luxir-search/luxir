@@ -222,6 +222,8 @@ void SearchEngine::enqueueSubmit(SearchRequest& req, int32_t maxParallel) {
 }
 
 void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver receiver) {
+  // Armed on receipt: queueing and a min_commit wait count against the timeout.
+  req.armTimeout();
   req.counting = true;
   req.submitted = std::chrono::steady_clock::now();
   metrics().start(metricActivity(MetricStage::SEARCH));
@@ -240,12 +242,17 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
       auto collection = LuxirNode::target(req.tenant, req.proto.collection);
       auto& waits = node.getCommitWaits();
       waits.awaitCommit(std::move(collection), std::move(floor),
-          waits.deadlineAfter(req.proto.min_commit_timeout_ms.value_or(30000)), req.control.stopToken(),
+          std::min(waits.deadlineAfter(req.proto.min_commit_timeout_ms.value_or(30000)), req.control.stopDeadline()),
+          req.control.stopToken(),
           [this, &req, maxParallel](CommitWaits::CommitResult result) {
             if (!result.error) {
               req.floorCollection = result.collection;
               enqueueSubmit(req, maxParallel);
               return;
+            }
+            // The request's own deadline cut the wait short: report that, not the floor.
+            if (req.control.observe() == RequestControl::StopReason::DEADLINE) {
+              result.error = ErrorInfo{ErrorKind::UNAVAILABLE, "deadline_exceeded", "request deadline exceeded"};
             }
             // CommitWaits swallows a throw from here, which would strand the
             // request: if the enqueue fails, fail the request on this thread.
@@ -273,7 +280,7 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
 }
 
 void SearchEngine::submit(SearchRequest& req, int32_t maxParallel) {
-  // Ideas: we could keep track of executing requests here, and provide ways to list / cancel them?
+  req.armTimeout();  // Embedders may submit without dispatch.
   req.maxParallel = maxParallel;
   std::optional<FanoutScope> stackTg;
   // SkipStats counters are single-threaded; adaptive instrumented runs stay serial.

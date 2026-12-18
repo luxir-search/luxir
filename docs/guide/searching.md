@@ -1101,6 +1101,7 @@ The recognized request-level parameters are:
 | `time_zone` | String; validated by the search engine like the body field. |
 | `profile` | Exactly `true` or `false`. |
 | `max_parallel` | Signed 32-bit decimal integer; supported modes are validated by the search engine. |
+| `timeout_ms` | Unsigned 64-bit decimal integer. |
 
 The recognized top-document parameters are:
 
@@ -1181,6 +1182,14 @@ beside `ops` in the full form:
   are idle. See [execution settings](operations.md#threads-and-streaming-backpressure).
   The path collection overrides any collection target in the HTTP body.
 - `profile: true` returns an execution profile on the final response.
+- `timeout_ms` limits the whole request, counted from receipt: queueing, any
+  `min_commit` wait, execution and streamed batches. Past it the search fails
+  with `UNAVAILABLE` / `deadline_exceeded` and returns no partial result. A
+  request without it uses `--search.default-timeout-ms` (default `0`, none);
+  `0` turns the node default off for that request. A gRPC call deadline also
+  applies, and the earlier of the two wins. The limit is checked at loop
+  checkpoints (match windows, segments, facet batches, vector chunks,
+  dictionary slices), so a search stops within one such unit, not instantly.
 
 Every final response carries `took_us`: the server-side wall time, in
 microseconds, from receipt of the complete request message until its final

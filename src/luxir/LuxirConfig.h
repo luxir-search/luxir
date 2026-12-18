@@ -348,6 +348,8 @@ struct SearchConfig {
   int64_t multiterm_max_postings = 0;
   // Pattern-only minimum literal prefix for unbounded prefix/wildcard/regex.
   int32_t multiterm_min_prefix_length = 0;
+  // Time limit for a search without timeout_ms, from receipt; 0 is none.
+  int64_t default_timeout_ms = 0;
 };
 
 struct KnnConfig {
