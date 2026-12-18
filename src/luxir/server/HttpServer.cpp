@@ -699,7 +699,7 @@ private:
   // Known paths answer a wrong method with 405 and an Allow header; only an
   // unknown path is 404.  A read-only node then refuses mutations with 403.
   enum class Route {
-    NONE, BUILD_INFO, HEALTH, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, COLLECTION_SPLIT, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
+    NONE, BUILD_INFO, HEALTH, READY, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, COLLECTION_SPLIT, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
     DOC, MGET, DELETE_IDS,
     REPLICATION_STATUS, REPLICATION_WATCH, REPLICATION_SNAPSHOT, REPLICATION_FILE, REPLICATION_INSTALLED,
     PLUGIN
@@ -845,7 +845,7 @@ private:
         break;
       case Route::SCHEMA: operation = MetricOperation::SCHEMA; break;
       case Route::STATS: case Route::METRICS: operation = MetricOperation::STATS; break;
-      case Route::HEALTH: operation = MetricOperation::HEALTH; break;
+      case Route::HEALTH: case Route::READY: operation = MetricOperation::HEALTH; break;
       case Route::TENANT_LIST: case Route::COLLECTION_LIST:
       case Route::COLLECTION_CREATE: case Route::COLLECTION_DELETE: case Route::COLLECTION_RENAME: case Route::COLLECTION_SWAP:
       case Route::COLLECTION_SPLIT:
@@ -1802,6 +1802,8 @@ private:
       m.route = Route::BUILD_INFO; m.allow = "GET"; m.prettyDefault = true;
     } else if (target == "/health") {
       m.route = Route::HEALTH; m.allow = "GET";
+    } else if (target == "/ready") {
+      m.route = Route::READY; m.allow = "GET";
     } else if (target == "/metrics") {
       m.route = Route::METRICS; m.allow = "GET";
     } else if (target == "/collections/_list") {
@@ -1872,12 +1874,12 @@ private:
   // Whether this connection's listener serves the matched route for `method`.
   // Lifecycle, schema writes, stats, metrics, replication and snapshots are
   // admin routes; search and update are data routes; the read-only listings
-  // and health are on both.
+  // health and readiness are on both.
   bool listenerServes(const RouteMatch& m, http::verb method) const {
     if (role_ == ListenerRole::ALL) return true;
     bool admin = true;
     switch (m.route) {
-      case Route::NONE: case Route::BUILD_INFO: case Route::HEALTH:
+      case Route::NONE: case Route::BUILD_INFO: case Route::HEALTH: case Route::READY:
       case Route::TENANT_LIST: case Route::COLLECTION_LIST:
         return true;
       case Route::SEARCH: case Route::UPDATE: case Route::DOC: case Route::MGET: case Route::DELETE_IDS:
@@ -2002,6 +2004,19 @@ private:
       case Route::HEALTH:
         respondJson(http::status::ok, R"({"status":"ok"})");
         break;
+      case Route::READY: {
+        // A writer opens its collections before it listens.
+        std::string pending;
+        if (auto follower = node_.getFollower(); follower && !follower->ready(pending)) {
+          OverlayJsonBuilder json;
+          json.string("status", "not ready");
+          json.string("reason", pending);
+          respondJson(http::status::service_unavailable, json.finish());
+        } else {
+          respondJson(http::status::ok, R"({"status":"ready"})");
+        }
+        break;
+      }
       case Route::COLLECTION_LIST:
         handleCollectionList();
         break;
