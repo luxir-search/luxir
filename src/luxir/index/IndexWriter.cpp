@@ -2515,9 +2515,7 @@ void IndexWriter::deletePassFinished(bool succeeded) {
 void IndexWriter::segmentFlushBody(Inverter& inverter) {
   MetricWork metric(*metrics, MetricStage::FLUSH);
   auto flushStarted = std::chrono::steady_clock::now();
-  INDEX_DEBUG("segmentFlushBody: inverter={} commitInfo={} msg.leftToFlush={}", inverter,
-              (void*)inverter.commitInfo,
-              inverter.commitInfo == nullptr ? -1 : inverter.commitInfo->leftToFlush);
+  INDEX_DEBUG("segmentFlushBody: inverter={}", inverter);
   // Test seam; emitted before any lock so a blocking listener can hold flushes
   // in flight without stalling releaseInverter.
   Signal::emit("segmentFlushBody", &inverter);
@@ -2561,18 +2559,22 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
   // acquired (each acquisition records its unique version) loses nothing that
   // was acknowledged, and its own error reports the loss. Fail before the
   // commit below is released so it cannot publish either.
+  bool reportFlushError = false;
   if (aborted) {
-    // Only the request that triggered the flush (a failed one, or the commit
-    // waiting on it) is on the inverter, or it holds no versioned updates.
-    bool oneVersion = inverter.minVersion == inverter.maxVersion;
-    bool ownVersion = requestFailed ? inverter.currVersion != 0
-                                    : inverter.commitInfo != nullptr
-                                          && inverter.commitInfo->updateMessage->updateVersion == inverter.maxVersion;
-    bool soleRequest = inverter.maxVersion == 0 || (oneVersion && ownVersion);
+    bool soleRequest = false;
+    {
+      // Commit admission can attach or disown this still-registered inverter.
+      const std::lock_guard lock(indexMutex);
+      bool ownVersion = requestFailed ? inverter.currVersion != 0
+          : inverter.commitInfo && inverter.commitInfo->updateMessage->updateVersion == inverter.maxVersion;
+      soleRequest = inverter.maxVersion == 0 || (inverter.minVersion == inverter.maxVersion && ownVersion);
+    }
+    // An adopting commit only waits for cleanup when the sole request already failed.
+    reportFlushError = !requestFailed || !soleRequest;
     if (!soleRequest) {
-      fail(std::format("segment s{} was aborted with acknowledged updates: {}",
-                       Postings::segmentKey(inverter.getPostingsWriter().segId, writerEpoch),
-                       failureMessage(inverter.failure())));
+      LOG_ERROR("Aborted segment s{} with acknowledged updates: {}",
+                Postings::segmentKey(inverter.getPostingsWriter().segId, writerEpoch), failureMessage(inverter.failure()));
+      fail("a flush lost acknowledged updates");
     }
   }
 
@@ -2696,7 +2698,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     // Release inside the same lock block so a concurrent _requestMergeCheckLocked
     // can't bump leftToFlush back up between our 0-check and the try_put.
     if (inverter.commitInfo != nullptr) {
-      if (aborted) {
+      if (reportFlushError) {
         setException(inverter.commitInfo->updateMessage->result, inverter.failure());
       }
       if (--inverter.commitInfo->leftToFlush == 0) {
@@ -2846,6 +2848,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     completedCommitVersion = std::max(completedCommitVersion, version);
     requestDeletePassLocked();
   });
+  if (msg.result.errored()) return true;
   if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
   // TODO: if nothing actually changed, we could skip writing a new commit at this point.
   // Not for a commit that waits for replicas: that wait relies on a generation
@@ -3739,6 +3742,10 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   manifestNames.push_back(Manifest::name(info.index_gen, info.writer_epoch));
   auto failure = std::make_shared<const std::string>("snapshot publication failed");
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
+  auto failSuperseded = [&] {
+    failLocked(superseded);
+    try { if (onSuperseded) onSuperseded(); } catch (...) {}
+  };
   bool retainCandidate = false;
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
@@ -3798,8 +3805,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       }
     }
     if (!advance.ownsState) {
-      snapshots.fail();
-      try { if (onSuperseded) onSuperseded(); } catch (...) {}
+      failSuperseded();
       return;
     }
     // Open the reader on the publishing thread (the commit node or the schema
@@ -3822,8 +3828,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   } catch (...) {
     if (retainCandidate) {
       try { throw; } catch (const WriterSupersededError&) {
-        failLocked(superseded);
-        try { if (onSuperseded) onSuperseded(); } catch (...) {}
+        failSuperseded();
         throw;
       } catch (...) {}
       failLocked(failure);
@@ -3833,7 +3838,12 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       // its generation; a later successful publication also cleans its names.
       try {
         auto state = IncarnationState::read(dir);
-        if (state && state->value.tip != tip) dir.abandonFile(Manifest::name(info.index_gen, info.writer_epoch));
+        if (!state || state->value.epoch != writerState.value.epoch || state->value.owner != writerState.value.owner) {
+          failSuperseded();
+        }
+        if (state && state->value.tip != tip) {
+          dir.abandonFile(Manifest::name(info.index_gen, info.writer_epoch));
+        }
       } catch (const std::exception& e) {
         LOG_WARN("Failed snapshot cleanup: {}", e.what());
       } catch (...) {

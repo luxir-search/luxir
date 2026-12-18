@@ -58,6 +58,16 @@ LuxirConfig readerConfig(const LuxirConfig& writer, bool s3) {
   return config;
 }
 
+LuxirConfig directWriterConfig(const std::filesystem::path& scratch, std::string prefix, std::string endpoint) {
+  auto config = readerConfig(writerConfig(scratch, std::move(prefix), true), true);
+  config.read_only = false;
+  config.node.id = "direct-fixture";
+  config.store.data_dir = scratch;
+  config.store.options["s3"]["endpoint"] = std::move(endpoint);
+  config.store.options["s3"]["write"] = "true";
+  return config;
+}
+
 std::vector<std::pair<std::string, std::string>> searchRows(LuxirNode& node) {
   auto req = localReq(node.getSearchEngine());
   req->collection("main").topDocs("q").matchQuery("text_w", "needle").fields({"id", "title_s"}).limit(-1);

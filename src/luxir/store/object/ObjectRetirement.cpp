@@ -31,7 +31,8 @@ struct ObjectRetirement::State {
   std::set<std::string, std::less<>> removingTrees;
   std::atomic<uint64_t> dropped = 0;
   Queue held; // Retired keys with leases.
-  Queue ready; // New work first, then retries by deadline.
+  Queue ready;
+  Queue retries; // Ordered by deadline.
 };
 
 struct ObjectRetirement::Lease {
@@ -49,7 +50,7 @@ struct ObjectRetirement::Lease {
       state->keys.erase(entry);
       return;
     }
-    state->ready.splice(state->ready.begin(), state->held, retirement->position);
+    state->ready.splice(state->ready.end(), state->held, retirement->position);
     state->wake.notify_one();
   }
 };
@@ -87,7 +88,7 @@ void ObjectRetirement::retire(std::string key, std::stop_token owner) {
     return;
   }
   // Dropped hints are rediscovered by the next writer claim's older-epoch sweep.
-  if (state->held.size() + state->ready.size() >= 65'536) {
+  if (state->held.size() + state->ready.size() + state->retries.size() >= 65'536) {
     state->dropped.fetch_add(1, std::memory_order_relaxed);
     return;
   }
@@ -96,7 +97,7 @@ void ObjectRetirement::retire(std::string key, std::stop_token owner) {
   auto& value = entry->second;
   auto& queue = value.leases ? state->held : state->ready;
   try {
-    auto position = queue.insert(queue.begin(), entry->first);
+    auto position = queue.insert(queue.end(), entry->first);
     value.retirement.emplace(State::Retirement{owner, position});
   } catch (...) {
     if (inserted) state->keys.erase(entry);
@@ -127,21 +128,28 @@ void ObjectRetirement::run(ObjectStore& store, std::stop_token stop) {
   using namespace std::chrono_literals;
   std::unique_lock lock(state->mutex);
   auto& ready = state->ready;
-  while (state->wake.wait(lock, stop, [&] { return !ready.empty(); }) && !stop.stop_requested()) {
-    auto entry = state->keys.find(ready.front());
+  auto& retries = state->retries;
+  auto hasNewWork = [&] { return !ready.empty(); };
+  bool preferRetry = true;
+  while (!stop.stop_requested()) {
+    auto retryAt = retries.empty() ? State::Clock::time_point::max()
+                                   : state->keys.find(retries.front())->second.retirement->retryAfter;
+    bool takeRetry = retryAt <= State::Clock::now() && (preferRetry || ready.empty());
+    auto& queue = takeRetry ? retries : ready;
+    if (queue.empty()) {
+      if (retries.empty()) state->wake.wait(lock, stop, hasNewWork);
+      else state->wake.wait_until(lock, stop, retryAt, hasNewWork);
+      continue;
+    }
+    auto entry = state->keys.find(queue.front());
     auto& retirement = *entry->second.retirement;
     if (retirement.owner.stop_requested()) {
-      ready.pop_front();
+      queue.pop_front();
       state->keys.erase(entry);
       continue;
     }
-    if (retirement.retryAfter > State::Clock::now()) {
-      state->wake.wait_until(lock, stop, retirement.retryAfter, [&] {
-        return ready.empty() || ready.front() != entry->first;
-      });
-      continue;
-    }
 
+    preferRetry = !takeRetry;
     retirement.started = true;
     auto owner = retirement.owner;
     lock.unlock();
@@ -157,11 +165,13 @@ void ObjectRetirement::run(ObjectStore& store, std::stop_token stop) {
 
     lock.lock();
     // A cancelled attempt may have been superseded by a fresh retirement hint.
-    if (retry || (owner.stop_requested() && !retirement.owner.stop_requested())) {
-      retirement.retryAfter = State::Clock::now() + (retry ? 1s : 0s);
-      ready.splice(retry ? ready.end() : ready.begin(), ready, retirement.position);
+    if (owner.stop_requested() && !retirement.owner.stop_requested()) {
+      ready.splice(ready.end(), queue, retirement.position);
+    } else if (retry) {
+      retirement.retryAfter = State::Clock::now() + 1s;
+      retries.splice(retries.end(), queue, retirement.position);
     } else {
-      ready.erase(retirement.position);
+      queue.erase(retirement.position);
       state->keys.erase(entry);
     }
   }
