@@ -130,6 +130,7 @@ class OutputStream {
 
   friend class RAMFile;
   friend class SizedRAMFile;
+  friend class ObjectFile;
   friend class FSFile;
 
   // the associated File object controls the lifetime of the buffer

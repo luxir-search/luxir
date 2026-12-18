@@ -110,9 +110,9 @@ TEST_F(CommitSnapshotTest, laterSweepsDoNotRenewHistory) {
 
 namespace {
 struct ManifestDeletesFail : DelegatingDirectory {
-  bool deleteFile(std::string_view name) override {
+  void retireFile(std::string_view name, std::stop_token owner) override {
     if (name.starts_with(Manifest::kPrefix)) throw FileIOException("injected manifest delete failure");
-    return delegate->deleteFile(name);
+    delegate->retireFile(name, owner);
   }
   using DelegatingDirectory::DelegatingDirectory;
 };
@@ -724,9 +724,9 @@ namespace {
 struct ManifestDeletesFailWhile : DelegatingDirectory {
   bool failing = false;
   using DelegatingDirectory::DelegatingDirectory;
-  bool deleteFile(std::string_view name) override {
+  void retireFile(std::string_view name, std::stop_token owner) override {
     if (failing && name.starts_with(Manifest::kPrefix)) throw FileIOException("injected delete failure");
-    return delegate->deleteFile(name);
+    delegate->retireFile(name, owner);
   }
 };
 }

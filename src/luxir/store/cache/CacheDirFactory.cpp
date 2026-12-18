@@ -24,7 +24,8 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
 
 std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::string_view path, ViewOptions options) {
   auto account = options.account ? options.account : storage->memory();
-  auto dir = delegate->directory(root, path, {account});
+  options.account = account;
+  auto dir = delegate->directory(root, path, std::move(options));
   return std::make_shared<CacheDirectory>(std::move(dir), storage, std::move(account));
 }
 

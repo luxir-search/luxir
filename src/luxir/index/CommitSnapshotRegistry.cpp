@@ -567,31 +567,8 @@ void CommitSnapshotRegistry::testReset() {
   std::lock_guard lock(mutex);
   closed = false;
   counters = {};
+  retirementOwner = std::stop_source();
   readers.testReset();
-}
-
-void CommitSnapshotRegistry::retirePrefix(std::string_view prefix) {
-  expire();
-  std::vector<std::string> names;
-  {
-    std::lock_guard retirementLock(retirementMutex);
-    bool unpinned;
-    {
-      std::lock_guard lock(mutex);
-      if (closed) return;
-      unpinned = pins.empty() && files.empty();
-    }
-    // New pins can only acquire current, which cannot contain this dead
-    // segment. Preserve the backend's cheap prefix erase with no pins.
-    if (unpinned) {
-      dir.deletePrefix(prefix);
-      return;
-    }
-    std::vector<Directory::FileInfo> listing;
-    dir.listFiles(listing);
-    for (auto& file : listing) if (file.name.starts_with(prefix)) names.push_back(std::move(file.name));
-  }
-  retire(names);
 }
 
 void CommitSnapshotRegistry::unlink(std::span<const std::string> names) noexcept {
@@ -607,7 +584,7 @@ void CommitSnapshotRegistry::unlink(std::span<const std::string> names) noexcept
 void CommitSnapshotRegistry::unlinkFiles(std::span<const std::string> names, bool recordFailures) noexcept {
   for (const auto& name : names) {
     try {
-      dir.deleteFile(name);
+      dir.retireFile(name, retirementOwner.get_token());
     } catch (const std::exception& e) {
       LOG_WARN("Snapshot file cleanup failed for {}: {}", name, e.what());
       // The next retire() tries once more; a writer's next open sweep also
@@ -627,6 +604,7 @@ void CommitSnapshotRegistry::close() noexcept {
 }
 
 void CommitSnapshotRegistry::detach() noexcept {
+  retirementOwner.request_stop();
   {
     std::lock_guard lock(mutex);
     closed = true;

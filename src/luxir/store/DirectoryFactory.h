@@ -13,6 +13,10 @@
 namespace luxir {
 
 enum class StorageRoot { AUTHORITATIVE, NODE_PRIVATE };
+struct DirectoryViewOptions {
+  std::shared_ptr<StorageMemory> account;
+  bool writer = false; // Give a new claim its own write cancellation.
+};
 
 class DirectoryFactory {
 public:
@@ -21,7 +25,7 @@ public:
   SnapshotFreshnessPolicy freshness;
   // Layers preserve the backend policy; a read-only local filesystem is still local.
   virtual bool sharedReads() { auto* wrapped = inner(); return wrapped && wrapped->sharedReads(); }
-  struct ViewOptions { std::shared_ptr<StorageMemory> account; };
+  using ViewOptions = DirectoryViewOptions;
   struct Child { std::string name; bool directory; };
   virtual ~DirectoryFactory() = default;
   // True only when this process owns the whole authoritative store.
@@ -29,8 +33,8 @@ public:
   // Opening a view creates no namespace entries. Paths are relative to the root.
   virtual std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) = 0;
   virtual std::vector<Child> children(StorageRoot root, std::string_view path) = 0;
-  // Removes a subtree durably. Missing subtrees are allowed; roots cannot be removed.
-  virtual void removeTree(StorageRoot root, std::string_view path) = 0;
+  // Removes a subtree durably. False means retirement must retry later.
+  virtual bool removeTree(StorageRoot root, std::string_view path) = 0;
   virtual std::shared_ptr<StorageMemory> memory() { return {}; }
   virtual std::string describe() const = 0;
   // Local path for disk statistics, or empty for a backend without one.
@@ -104,7 +108,7 @@ public:
     for (const auto& [name, directory] : found) result.push_back({name, directory});
     return result;
   }
-  void removeTree(StorageRoot root, std::string_view path) override {
+  bool removeTree(StorageRoot root, std::string_view path) override {
     auto key = checkedPath(root, path);
     if (key.empty()) throw std::invalid_argument("cannot remove a storage root");
     std::lock_guard lock(mutex);
@@ -113,6 +117,7 @@ public:
       view.second->clear();
       return true;
     });
+    return true;
   }
 };
 
@@ -217,7 +222,7 @@ public:
     std::ranges::sort(result, {}, &Child::name);
     return result;
   }
-  void removeTree(StorageRoot root, std::string_view relative) override {
+  bool removeTree(StorageRoot root, std::string_view relative) override {
     if (relative.empty()) throw std::invalid_argument("cannot remove a storage root");
     auto path = pathOf(root, relative);
     std::vector<std::shared_ptr<FSDirectory::ParentSync>> forgotten;
@@ -240,6 +245,7 @@ public:
     auto parent = path.parent_path();
     while (!std::filesystem::is_directory(parent)) parent = parent.parent_path();
     FSDirectory(parent).sync({});
+    return true;
   }
 };
 
