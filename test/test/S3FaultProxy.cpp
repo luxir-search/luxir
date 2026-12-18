@@ -38,6 +38,7 @@ struct S3FaultProxy::Impl {
   std::deque<Rule> rules;
   size_t drops = 0;                        // Connections closed without reading a header.
   std::atomic<size_t> seen = 0;
+  std::atomic<size_t> puts = 0, gets = 0, heads = 0, lists = 0;
   std::atomic<size_t> connected = 0;
   std::vector<std::weak_ptr<Connection>> delayed;
   std::thread thread;
@@ -112,6 +113,13 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
     active = true;
     ++proxy.active;
     ++proxy.seen;
+    auto requestLine = std::string_view(request).substr(0, request.find("\r\n"));
+    if (requestLine.starts_with("PUT ")) ++proxy.puts;
+    if (requestLine.starts_with("GET ")) {
+      if (requestLine.find("list-type=2") != requestLine.npos) ++proxy.lists;
+      else ++proxy.gets;
+    }
+    if (requestLine.starts_with("HEAD ")) ++proxy.heads;
     size_t length = 0;
     std::string_view lines(request);
     auto eol = lines.find("\r\n");
@@ -288,6 +296,9 @@ void S3FaultProxy::releaseDelayed() {
 void S3FaultProxy::dropConnections(size_t count) {
   std::lock_guard lock(impl->mutex);
   impl->drops += count;
+}
+S3FaultProxy::Counts S3FaultProxy::counts() const {
+  return {impl->puts.load(), impl->gets.load(), impl->heads.load(), impl->lists.load()};
 }
 size_t S3FaultProxy::requests() const { return impl->seen.load(); }
 size_t S3FaultProxy::connections() const { return impl->connected.load(); }

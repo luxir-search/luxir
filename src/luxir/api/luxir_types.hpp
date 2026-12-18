@@ -956,6 +956,7 @@ struct StatsResponse {
   std::optional<ScrubStats> scrub;
   std::optional<BucketSyncStatus> bucket_sync;
   std::optional<BucketCleanupStatus> bucket_cleanup;
+  std::optional<uint64_t> object_retirement_dropped;
   std::optional<UncleanExitStats> unclean_exit;
 };
 struct CacheControlRequest {

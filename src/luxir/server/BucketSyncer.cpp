@@ -26,9 +26,7 @@ namespace {
 using namespace std::chrono_literals;
 using Mode = Directory::PublishMode;
 using Condition = Directory::PublishCondition;
-using Outcome = ObjectStore::Outcome;
 constexpr auto root = StorageRoot::AUTHORITATIVE;
-constexpr std::string_view reservationName = "BUCKET_SYNC";
 constexpr std::string_view probePrefix = ".luxir-sync-probe-";
 
 struct Fenced : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -83,34 +81,6 @@ void mergeStatus(BucketSyncer::Status& into, const BucketSyncer::Status& from) {
   into.remote = std::max(into.remote, from.remote);
   into.pending += from.pending;
   into.secondsBehind = std::max(into.secondsBehind, from.secondsBehind);
-}
-
-void proveConditions(ObjectStore& store, std::string_view prefix, std::stop_token stop) {
-  auto key = std::string(prefix) + std::string(probePrefix) + newUuid();
-  auto cleanup = scope_guard([&] {
-    try { store.remove(key, stop); } catch (...) {}
-  });
-  auto expect = [&](const ObjectStore::Mutation& result, Outcome wanted) {
-    if (result.outcome == Outcome::UNKNOWN) {
-      throw ObjectStoreError(ObjectStoreError::Kind::RETRY_EXHAUSTED, "bucket capability probe has an unknown outcome");
-    }
-    if (result.outcome != wanted) throw Fenced("bucket does not honor conditional publication");
-  };
-  auto create = ObjectStore::Condition::createOnly();
-  auto first = store.put(key, bytes("one"), create, stop);
-  expect(first, Outcome::APPLIED);
-  expect(store.put(key, bytes("two"), create, stop), Outcome::REFUSED);
-  auto second = store.put(key, bytes("two"), ObjectStore::Condition::match(first.version), stop);
-  expect(second, Outcome::APPLIED);
-  expect(store.put(key, bytes("three"), ObjectStore::Condition::match(first.version), stop), Outcome::REFUSED);
-  auto upload = store.beginUpload(key, stop);
-  auto abort = scope_guard([&] { try { store.abortUpload(upload); } catch (...) {} });
-  auto part = store.putPart(upload, 1, bytes("three"), stop);
-  expect(store.completeUpload(upload, std::span(&part, 1), {5, part.checksum}, stop), Outcome::REFUSED);
-  auto observed = store.getWhole(key, 32, stop);
-  if (!observed || observed->bytes != "two" || observed->version != second.version) {
-    throw Fenced("bucket capability probe changed the protected object");
-  }
 }
 
 struct Journal {
@@ -253,7 +223,6 @@ struct BucketSyncer::Target {
 
   void prepare(BucketSyncer& syncer, std::stop_token stop) {
     auto local = syncer.collections.storage().directory(root, "");
-    auto remote = bucket.directory(root, "");
     auto journal = local->readPublished(journalName);
     if (!journal) {
       auto existing = store->list(syncer.prefix, 0, {}, stop);
@@ -265,22 +234,11 @@ struct BucketSyncer::Target {
     }
     if (!journal || !isUuid(journal->bytes)) throw Fenced("invalid bucket prefix reservation");
     local->sync(std::span(&journalName, 1));
-    auto observed = remote->readPublished(reservationName);
-    if (observed && observed->bytes != journal->bytes) throw Fenced("bucket has a different reservation");
-    if (!observed) {
-      auto page = store->list(syncer.prefix, 0, {}, stop);
-      if (page.next || std::ranges::any_of(page.objects, [&](const auto& object) {
-            auto name = std::string_view(object.key).substr(syncer.prefix.size());
-            return name != "LAYOUT" && !name.starts_with(probePrefix);
-          })) throw Fenced("bucket reservation disappeared");
-    }
-    TenantCatalog::initialize(bucket, true);
-    proveConditions(*store, syncer.prefix, stop);
-    if (!observed) {
-      remote->publishFile(reservationName, bytes(journal->bytes), Mode::CREATE_ONLY);
-      observed = remote->readPublished(reservationName);
-    }
-    if (!observed || observed->bytes != journal->bytes) throw Fenced("bucket has a different reservation");
+    try { bucket.reservePrefix("sync:" + journal->bytes); }
+    catch (const ObjectReservationConflict& e) { throw Fenced(e.what()); }
+    TenantCatalog::initialize(bucket, true, ObjectDirFactory::writerReservation);
+    try { proveObjectConditions(*store, syncer.prefix + std::string(probePrefix) + newUuid(), stop); }
+    catch (const ObjectConditionsUnsupported& e) { throw Fenced(e.what()); }
     Signal::emit("bucketReserved", &syncer);
   }
 };

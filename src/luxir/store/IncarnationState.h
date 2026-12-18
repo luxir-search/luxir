@@ -34,14 +34,13 @@ struct IncarnationState {
   static void create(Directory& dir);
   // Follower ownership is local; source epochs occur only in the tip's name.
   static void install(Directory& dir, std::string_view tip);
-  // Advance against this version, resolving an unknown outcome by observation
-  // and an identical conditional replay within the directory's retry budget.
-  // Once the condition is refused, recovery only reads. A confirmed tip retained
-  // by a new owner succeeds and leaves this version fenced. Returns null on
-  // success or the first publishFile call's PublicationNotApplied exception
-  // if it certifies that the swap cannot apply. A durability barrier failure
-  // after possible installation, or during confirmation, throws and requires
-  // retaining the candidate, as does any other unrecovered failure.
-  [[nodiscard]] std::exception_ptr advance(Directory& dir, std::string_view tip);
+  struct Advance {
+    std::exception_ptr notApplied; // Set only when the first attempt proves the swap cannot apply.
+    bool ownsState = true; // A successor can retain the confirmed tip.
+  };
+  // Resolve an uncertain swap by reading and replaying identical bytes against
+  // the same version. After a refusal only read. An unresolved outcome throws
+  // and the candidate and its files must be retained.
+  [[nodiscard]] Advance advance(Directory& dir, std::string_view tip, const std::function<void()>& lostOwner = {});
 };
 }

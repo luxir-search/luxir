@@ -7,35 +7,52 @@
 
 namespace luxir {
 
-enum class ObjectAccess { READ_ONLY, PUBLISH };
+enum class ObjectAccess { READ_ONLY, PUBLISH, WRITE };
+struct ObjectReservationConflict : std::runtime_error { using std::runtime_error::runtime_error; };
+class ObjectRetirement;
 
 class ObjectDirectory final : public Directory {
   std::shared_ptr<ObjectStore> store;
   std::string prefix;  // Full directory prefix, with a trailing slash when nonempty.
   ReadIdentity identity;  // Backend and store namespace shared by the directory's files.
   uint64_t maxWholeBytes;
-  ObjectAccess access;  // Controls publication only.
+  ObjectAccess access;
+  std::shared_ptr<ObjectRetirement> retirement;
+  std::shared_ptr<StorageMemory> memory;
   std::stop_token stop; // Lifetime cancellation for this object client view.
+  std::optional<std::stop_source> fileWrites; // Cancels buffered output PUTs on writer failure.
 
   friend class ObjectDirFactory;
   std::string key(std::string_view name) const;
   [[noreturn]] static void reject();
+  void requireWriter() const;
 public:
   ObjectDirectory(std::shared_ptr<ObjectStore> store, std::string prefix, ReadIdentity identity, uint64_t maxWholeBytes,
-                  ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {});
+                  ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {},
+                  std::shared_ptr<ObjectRetirement> retirement = {}, std::shared_ptr<StorageMemory> memory = {},
+                  std::filesystem::path temps = {});
 
-  Capabilities capabilities() const override { return REMOTE | WHOLE_GET; }
+  Capabilities capabilities() const override {
+    return REMOTE | WHOLE_GET | (access == ObjectAccess::WRITE ? DURABLE_SYNC : 0);
+  }
+  ManifestRecovery manifestRecovery() const override { return ManifestRecovery::TIP_ONLY; }
+  // A late PUT can still create an abandoned name. The next claim sweeps older epochs.
+  void abandonFile(const std::string&) override { requireWriter(); }
+  void abandonPrefix(std::string_view) override { requireWriter(); }
   void listFiles(std::vector<FileInfo>& target) override;
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override;
   std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override;
   std::optional<Publication> readPublished(std::string_view name) override;
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override;
 
-  std::unique_ptr<File> createFile(std::string_view) override { reject(); }
-  bool deleteFile(std::string_view) override { reject(); }
-  void deletePrefix(std::string_view) override { reject(); }
-  void deleteDurably(std::span<const std::string>) override { reject(); }
-  void finishFile(File&) override { reject(); }
+  std::unique_ptr<File> createFile(std::string_view name) override;
+  std::unique_ptr<File> createFile(std::string_view name, FileCreateOptions options) override;
+  bool deleteFile(std::string_view name) override;
+  void retireFile(std::string_view name, std::stop_token owner) override;
+  void deletePrefix(std::string_view prefix) override;
+  void deleteDurably(std::span<const std::string> names) override;
+  void finishFile(File& file) override;
+  void stopWrites() noexcept override { if (fileWrites) fileWrites->request_stop(); }
   std::optional<PublicationVersion> publishFile(std::string_view, std::span<const std::byte>,
                                                 PublishCondition) override;
   void sync(std::span<const std::string>) override;
@@ -48,20 +65,32 @@ class ObjectDirFactory final : public DirectoryFactory {
   std::string prefix;  // Root prefix, with a trailing slash when nonempty.
   ReadIdentity identity;
   uint64_t maxWholeBytes;
-  ObjectAccess access;  // Controls publication only.
+  ObjectAccess access;
+  std::unique_ptr<FSDirFactory> privateStore; // Writes only the node-private root.
+  std::filesystem::path temps;
+  std::shared_ptr<ObjectRetirement> retirement;
   std::stop_token stop; // Lifetime cancellation for this object client view.
 
   std::string directoryPrefix(StorageRoot root, std::string_view path) const;
 public:
+  static constexpr uint64_t defaultMaxWholeBytes = 64ULL << 20;
+
   ObjectDirFactory(std::shared_ptr<ObjectStore> store, std::string backend, std::string nameSpace,
-                   std::string prefix = {}, uint64_t maxWholeBytes = 64ULL << 20,
-                   ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {});
+                   std::string prefix = {}, uint64_t maxWholeBytes = defaultMaxWholeBytes,
+                   ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {},
+                   std::filesystem::path privateRoot = {});
+  static constexpr std::string_view writerReservation = "BUCKET_OWNER";
+  bool writesIndex() const { return access == ObjectAccess::WRITE; }
+  void reservePrefix(std::string_view owner);
+  uint64_t droppedRetirementHints() const;
+  void proveWriterConditions();
+  ObjectStore& transport() const { return *store; }
   bool sharedReads() override { return true; }
   std::string describe() const override { return identity.backend + "(" + identity.nameSpace + "/" + prefix + ")"; }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override;
   std::vector<Child> children(StorageRoot root, std::string_view path) override;
   std::string objectKey(std::string_view path, std::string_view name) const;
-  void removeTree(StorageRoot, std::string_view) override { throw ReadOnlyError("object store is read-only"); }
+  bool removeTree(StorageRoot root, std::string_view path) override;
 };
 
 } // namespace luxir
