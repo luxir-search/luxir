@@ -33,6 +33,7 @@
 #include "luxir/util/log.h"
 #include "luxir/util/InflightRegistry.h"
 #include "luxir/util/proto.h"
+#include "SearchAdmission.h"
 
 namespace luxir {
 
@@ -198,6 +199,15 @@ public:
   FanoutScope* tg = nullptr; // optional top-level fan-out scope for this request.
   // Resolved parallelism for this submission (see SearchEngine::submit).
   int32_t maxParallel = 0;
+  // The request left its receiving transport thread for the task arena
+  // (SearchEngine::enqueueRun), in any max_parallel lane: it had to queue for
+  // admission, waited for a commit, reads remote storage, or asked for 1.  Its
+  // resumed production stays off that thread too.
+  bool offloaded = false;
+  // The request's admission slot (SearchAdmission), held while its body runs
+  // and released before the final response (see SearchEngine::submitBody), or
+  // at teardown on any path that skips the body.
+  SearchAdmission::Slot admissionSlot;
   SearchResponse* lastResponse = nullptr;
   std::mutex mutex;
   // Declared degradations accumulated during parse/build (see ParseContext);
@@ -325,10 +335,16 @@ public:
   /// transport must invoke `resume` exactly once when the connection drains
   /// below its low-water mark (or immediately on error - the producer's next
   /// reply() then observes CANCEL).  Which thread fires it is the transport's
-  /// placement choice (HTTP uses its connection shard except for value 1;
-  /// gRPC uses an arena worker); producers must not assume one.
+  /// placement choice (HTTP uses its connection shard unless the request was
+  /// offloaded; gRPC uses an arena worker); producers must not assume one.
   /// The default is for transports without flow control: resume immediately.
   virtual void resumeWhenDrained(std::function<void()> resume) { resume(); }
+
+  /// What producers call after reply() returned PAUSE: resumeWhenDrained(),
+  /// with the resumed burst re-admitted through the admission priority lane
+  /// (SearchEngine::admitResume).  It is never refused; it runs once a slot
+  /// is free, ahead of every queued search.
+  void pauseUntilDrained(std::function<void()> resume);
 
   /// This is called when the reply has completed (e.g. it has been written to a socket and not just buffered)
   /// This may be called from a gRPC server thread (and with a mutex locked), so it should be fast.

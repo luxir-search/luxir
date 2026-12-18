@@ -1172,8 +1172,11 @@ beside `ops` in the full form:
   starts on the receiving HTTP thread and adaptively uses idle cores after
   earning work credit. `1` runs serially on an arena worker, so an expensive
   query does not occupy its connection thread. `-1` publishes every sibling
-  regardless of work credit and load. `-2` runs serially inline. Values `0`,
-  `-1`, and `-2` occupy the receiving HTTP thread for the request's duration.
+  regardless of work credit and load (adaptively, like `0`, while the node is
+  crowded). `-2` runs serially inline. Values `0`, `-1`, and `-2` occupy the
+  receiving HTTP thread for the request's duration when a
+  [search admission](operations.md#search-admission) slot is free and nothing
+  queues; otherwise the request waits for one and runs on an arena worker.
   gRPC and requests continuing after a `min_commit` wait start on arena workers
   for every value. The server-wide serial pin is `--search.fanout-grain-us=-1`;
   it disables adaptive publication for `0`. The default grain is 50 us, and

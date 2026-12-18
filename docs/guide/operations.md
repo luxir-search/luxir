@@ -962,6 +962,12 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_stream_pauses_total` | Response backpressure events by transport. |
 | `luxir_update_admission_in_flight`, `luxir_update_admission_in_flight_bytes`, `luxir_update_admission_max_in_flight`, `luxir_update_admission_max_bytes` | Updates admitted node-wide and not yet complete, their raw request bytes, and the two limits (`0` is unlimited). See [Update admission](#update-admission). |
 | `luxir_update_admission_rejected_total`, `luxir_update_admission_paused_total` | Unary gRPC and buffered HTTP updates refused by update admission, and times an update stream (gRPC `UpdateStream`, NDJSON) stopped reading for want of room. |
+| `luxir_searches_running`, `luxir_searches_running_remote`, `luxir_searches_queued`, `luxir_search_resumes_queued` | Search admission load: searches (and resumed stream bursts) holding a slot, those of remote-storage collections, searches waiting for a slot, and resumed bursts waiting. JSON: `service.search_admission`. |
+| `luxir_collection_searches_running`, `luxir_collection_searches_queued` | The same per `tenant` and `collection`, for collections with a search running or queued now. |
+| `luxir_search_admission_max_running`, `..._max_running_per_collection`, `..._max_running_remote`, `..._max_queued`, `..._max_queue_seconds` | The resolved admission limits (see [Search admission](#search-admission)). |
+| `luxir_searches_admitted_total`, `luxir_searches_waited_total`, `luxir_search_queue_wait_seconds_total` | Searches started, those that queued first, and their summed queue time (queue time only, not execution). |
+| `luxir_search_admission_rejected_total`, `luxir_search_admission_cancelled_total`, `luxir_search_admission_deadline_exceeded_total` | Searches refused by admission, by `reason` (`queue_full`, `queue_timeout`); searches whose request was stopped while queued; and searches whose request deadline passed while queued. Refusals also count as `outcome="rejected"` in `luxir_searches_total` and `luxir_collection_searches_total`. |
+| `luxir_search_resumes_total`, `luxir_search_resumes_waited_total`, `luxir_search_parallel_downgraded_total` | Resumed stream bursts started and those that waited for a slot, and `max_parallel: -1` searches that fanned out adaptively because the node was crowded. |
 | `luxir_http_connections`, `luxir_http_io_threads` | Live HTTP sessions and running connection-shard threads; the thread gauge excludes the accept thread. gRPC active calls are in `luxir_requests_in_flight`. |
 | `luxir_http_rejected_connections_total`, `luxir_http_accept_errors_total` | HTTP connections closed on accept past `--server.http.max-connections`, and failed accepts (each followed by a backoff). See [HTTP connection limits](#http-connection-limits). |
 | `luxir_http_timeouts_total` | HTTP connections closed waiting on the client, by `kind`: `header` (a new connection's first bytes or a request's headers), `body`, `idle` (between keep-alive requests). |
@@ -1174,6 +1180,11 @@ ends, whatever the setting. gRPC searches always start on arena workers, so
 gRPC keeps searches off completion-queue threads so calls multiplexed on one
 HTTP/2 connection can execute concurrently.
 
+A search of a collection on a remote storage backend (one whose directory
+reports `Directory::REMOTE`) leaves the shard in every lane, because its reads
+can wait on the network: `0`, `1` and `-2` run on a worker, and `-1` fans out
+from one. Its resumed streaming batches run on the workers too.
+
 The node's control executor is a dedicated thread pool for collection create,
 delete, rename and swap requests, schema changes, detailed stats, cache
 control, replication snapshot and file setup, periodic pin expiry, and admin
@@ -1198,6 +1209,49 @@ high-water mark for serialized responses (default 1 MiB). Producers pause above
 it and resume after the buffer drains below half. Increase it only when more
 per-connection buffering is a measured win; total memory scales with the number
 of simultaneously slow streams.
+
+### Search admission
+
+Every search the engine dispatches takes an admission slot before it runs,
+whatever its transport or lane, so a few long searches cannot occupy every
+worker and stall the rest of the node:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--search.max-running` | `0` = `server.workers` | Searches running at once on the node, inline on an HTTP shard or on a worker. |
+| `--search.max-running-per-collection` | `0` = `max-running` less one, at least one | Searches of one collection running at once, so long searches on one collection leave a slot for the others. The default holds only while another collection has a search running or queued, so a node serving one collection still runs `max-running` of its searches; a value set here always holds. |
+| `--search.max-running-remote` | `0` = half of `max-running`, at least one | Searches of collections on remote storage running at once; they hold a worker while their reads wait on the network. |
+| `--search.max-queued` | `-1` = 8 x `server.workers` | Searches waiting for a slot, node-wide. `0` refuses whenever no slot is free. |
+| `--search.max-queue-ms` | `5000` | How long a search may wait for a slot. Queue time only, never execution; `0` is unbounded. |
+
+A search that finds no slot waits without holding a thread, in a per-collection
+FIFO; freed slots go to the waiting collections in round-robin order, so one
+collection's backlog delays another's searches by at most one turn. A search
+arriving at a full queue, or still waiting after `--search.max-queue-ms`, is
+refused with `RESOURCE_EXHAUSTED` (HTTP 429 with `Retry-After: 1`, codes
+`search_queue_full` and `search_queue_timeout`); refusals are answered from the
+thread that decides them, never by queueing behind the busy workers. A queued
+search ends as a running one would when its request is stopped (the HTTP
+connection closes, the gRPC call is cancelled) or reaches its deadline (the
+gRPC call deadline): `request_cancelled` or `deadline_exceeded`, both
+`UNAVAILABLE`. A `min_commit` search is admitted after its commit
+wait, so it never holds a slot through it. The slot is released when the search
+body finishes, on success or failure and before its final response.
+
+An HTTP search in a lane that runs on the shard (`0`, `-1`, `-2`) runs there
+only when a slot is free right now and nothing queues; otherwise it waits like
+any other search and then runs on a worker, and so do its resumed streaming
+batches. A streamed response paused by backpressure does not keep its slot:
+each resumed batch re-admits through a priority lane that is never refused and
+is served before any queued search, holding a slot for that batch only.
+
+`max_parallel: -1` publishes every sibling regardless of load. While the node
+is crowded (searches queue, or other searches hold slots so that its fan-out
+would pass `--search.max-running`), an admitted `-1` search fans out adaptively
+like `0` instead (`luxir_search_parallel_downgraded_total`).
+
+Admission bounds how many searches run and how long one waits to start. It
+does not bound a running search: deadlines and cancellation do (issue #280).
 
 ## Memory budgets
 

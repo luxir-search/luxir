@@ -274,7 +274,7 @@ when supplied in the body or as a URL parameter.
 | `not_found` | 404 | The route or the collection does not exist. |
 | `already_exists` | 409 | Creating a collection that already exists. |
 | `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`) | The node's state forbids the operation, such as `--read-only`. |
-| `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded. |
+| `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded, or search admission refused the search (`search_queue_full`, `search_queue_timeout`, with `Retry-After`). |
 | `unavailable` | 503 | The collection exists but cannot serve: it is being deleted or failed to load, or the node is buffering too many request bodies (`buffered_body_limit`, with `Retry-After`). |
 | `internal` | 500 | A server-side failure the request did not cause. |
 
@@ -286,6 +286,14 @@ flight returns `429` with `Retry-After: 1` and code `too_many_updates`; nothing
 in it was applied, so retry it after the delay. An NDJSON `_update` stream is
 never refused for load: it stops reading until there is room. See
 [Update admission](operations.md#update-admission).
+
+A search refused by admission (every slot busy and the queue full, or a wait
+past `--search.max-queue-ms`; see
+[Search admission](operations.md#search-admission)) returns `429` with
+`Retry-After: 1` and code `search_queue_full` or `search_queue_timeout`. It did
+no work, so retrying after a short backoff is safe. A search whose connection closes while it
+is queued ends with `unavailable` / `request_cancelled`, as a running one
+would.
 
 Once a chunked response has begun, its HTTP status cannot change, so a search
 that fails after output starts arrives with HTTP 200 as the final NDJSON line in

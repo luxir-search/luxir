@@ -1790,7 +1790,7 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
       auto status = req.reply(*response);
       if (status == SearchRequest::ReplyStatus::PAUSE) {
         streamPauseCount++;
-        req.resumeWhenDrained([this] { produce(); });
+        req.pauseUntilDrained([this] { produce(); });
         return;  // An inline resume may have ended the stream and deleted the request.
       }
       if (status == SearchRequest::ReplyStatus::CANCEL) break;
