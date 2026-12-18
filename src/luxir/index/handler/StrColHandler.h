@@ -296,7 +296,6 @@ private:
     }
     bufferedValuesOut.flush(true);
     uint64_t plainBytes = valuesFile.size();
-    StringDictionary dictionary(StringDictionary::budget(plainBytes));
     std::vector<std::string_view> buffers;
     valuesFile.forEachBuffer([&](std::string_view buffer) { buffers.push_back(buffer); });
     size_t buffer = 0;
@@ -324,6 +323,39 @@ private:
       }
       return spanning;
     };
+    auto rewind = [&] {
+      buffer = 0;
+      pos = 0;
+    };
+    // Skips a value without reading it.
+    auto skip = [&](size_t size) {
+      while (size > 0) {
+        if (pos == buffers[buffer].size()) {
+          buffer++;
+          pos = 0;
+        }
+        size_t take = std::min(size, buffers[buffer].size() - pos);
+        pos += take;
+        size -= take;
+      }
+    };
+    DictionarySample sample((uint64_t)numValues, plainBytes);
+    if (sample.active()) {
+      uint64_t rank = 0;
+      bool sampling = true;
+      valSizeStream.visitValues(inverter.pool, [&](auto size) {
+        if (!sampling) return;
+        if (sample.sampled(rank++)) {
+          sampling = sample.add(next((size_t)size));
+        } else {
+          skip((size_t)size);
+        }
+      });
+      inverter.noteFlushWorkspace(sample.buildBytes() + spanning.capacity());
+      if (sample.rejects()) return std::nullopt;
+      rewind();
+    }
+    StringDictionary dictionary(StringDictionary::budget(plainBytes));
     bool stopped = false;
     std::vector<uint32_t> ids;
     ids.reserve((size_t)numValues);
@@ -331,9 +363,9 @@ private:
       if (stopped) return;
       auto id = dictionary.add(next((size_t)size));
       if (id) ids.push_back(*id);
-      stopped = !id || dictionary.nearUnique(ids.size(), (uint64_t)numValues);
+      stopped = !id;
     });
-    // Ids are reserved for every value, but a build that stops early touches few.
+    // Ids are reserved for every value, but a build that overflows early touches few.
     inverter.noteFlushWorkspace(ids.size() * sizeof(uint32_t) + dictionary.buildBytes() + spanning.capacity());
     if (stopped ||
         !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)numValues, plainBytes)) {
