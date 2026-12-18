@@ -28,7 +28,8 @@
 //   backward), matching protobuf's map semantics on the binary wire.
 // - Vector is a bare number array (null when no encoding is set).
 // - Match reads accept sugar: {"<field>": <value>} - a single unknown key acts as
-//   field+val and composes with operator/min_match/analyzer; combining it with an explicit
+//   field+val and composes with the option keys (operator, min_match, analyzer,
+//   case_insensitive, fuzziness and its options); combining it with an explicit
 //   "field"/"val" (or a second unknown key) is an error. A schema field literally
 //   named like a canonical key needs the canonical form. Writes are always canonical.
 // - Query reads accept a bare STRING anywhere a query object goes: it is sugar for
@@ -291,6 +292,16 @@ struct from<JSON, luxir::api::Match> {
             util::from_json<O>(value.case_insensitive, ctx, vit, vend);
           } else if (key == "analyzer") {
             util::from_json<O>(value.analyzer, ctx, vit, vend);
+          } else if (key == "fuzziness") {
+            util::from_json<O>(value.fuzziness, ctx, vit, vend);
+          } else if (key == "prefix_length") {
+            util::from_json<O>(value.prefix_length, ctx, vit, vend);
+          } else if (key == "max_expansions") {
+            util::from_json<O>(value.max_expansions, ctx, vit, vend);
+          } else if (key == "transpositions") {
+            util::from_json<O>(value.transpositions, ctx, vit, vend);
+          } else if (key == "fuzzy_rewrite") {
+            util::from_json<O>(value.fuzzy_rewrite, ctx, vit, vend);
           } else {
             // Sugar: one unknown key acts as field+val. Transfer its arena
             // storage so the next option key cannot overwrite the field name.
@@ -1113,8 +1124,13 @@ struct from<JSON, luxir::api::Query> {
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
           // "boost" is type-directed: a JSON object is the oneof arm, while a
-          // number wraps the arm. Clause names are independent metadata.
-          if (key == "name") {
+          // number wraps the arm. Clause names are independent metadata, under
+          // the canonical "name" or Elasticsearch's "_name".
+          if (key == "name" || key == "_name") {
+            if (value.name) {
+              ctx.error = error_code::unknown_key;
+              return true;
+            }
             util::from_json<V>(value.name, ctx, vit, vend);
             return bool(ctx.error);
           }
@@ -1164,6 +1180,8 @@ struct from<JSON, luxir::api::Query> {
             arm(std::in_place_type<api::ExistsQuery>);
           } else if (key == "phrase") {
             arm(std::in_place_type<api::PhraseQuery>);
+          } else if (key == "match_phrase_prefix") {
+            arm(std::in_place_type<api::MatchPhrasePrefixQuery>);
           } else if (key == "knn") {
             arm(std::in_place_type<api::KnnQuery>);
           } else if (key == "constant_score") {
@@ -1500,6 +1518,10 @@ struct from<JSON, luxir::api::TopDocs> {
             util::from_json<O>(value.count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(value.get_scores, ctx, vit, vend);
+          } else if (key == "get_matched_queries") {
+            util::from_json<O>(value.get_matched_queries, ctx, vit, vend);
+          } else if (key == "include_named_queries_score") {
+            util::from_json<O>(value.include_named_queries_score, ctx, vit, vend);
           } else if (key == "min_score") {
             util::from_json<O>(value.min_score, ctx, vit, vend);
           } else if (key == "fields") {
@@ -1563,6 +1585,10 @@ struct from<JSON, luxir::api::Fusion> {
             util::from_json<O>(value.count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(value.get_scores, ctx, vit, vend);
+          } else if (key == "get_matched_queries") {
+            util::from_json<O>(value.get_matched_queries, ctx, vit, vend);
+          } else if (key == "include_named_queries_score") {
+            util::from_json<O>(value.include_named_queries_score, ctx, vit, vend);
           } else if (key == "fields") {
             decltype(auto) fields = ::hpp_proto::detail::as_modifiable(ctx, value.fields);
             glz::util::parse_repeated<O>(false, fields, ctx, vit, vend);
@@ -1830,6 +1856,10 @@ struct from<JSON, luxir::api::SearchRequest> {
             util::from_json<O>(shorthand().count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(shorthand().get_scores, ctx, vit, vend);
+          } else if (key == "get_matched_queries") {
+            util::from_json<O>(shorthand().get_matched_queries, ctx, vit, vend);
+          } else if (key == "include_named_queries_score") {
+            util::from_json<O>(shorthand().include_named_queries_score, ctx, vit, vend);
           } else if (key == "min_score") {
             util::from_json<O>(shorthand().min_score, ctx, vit, vend);
           } else if (key == "row_ops") {

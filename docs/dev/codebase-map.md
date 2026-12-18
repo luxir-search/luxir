@@ -147,6 +147,12 @@ locations, browse `src/luxir/<area>/`.
      the list and its routed variants after preparation. Explain reports
      planned exclusions and the pruning profile records actual segment skips.
      See [storage design](../design/storage.md#query-time-pruning).
+   - `PhraseQuery` slots may each hold a term set (MultiPhrase-style); such a
+     phrase reads every slot through `UnionDocsPosEnum`/`UnionPosEnum`
+     (`reader/UnionPosEnum.h`), heap merges of the terms' doc and position
+     streams, so the exact and sloppy matchers run unchanged.
+     `PhrasePrefixQuery` (match_phrase_prefix) expands its prefix at weight
+     creation and rewrites to such a phrase
    - `NumericRangeQuery` executes through the points index when present
      (direct materialization or complement), else zone-map pruned or full
      column scans. `BKDQueryWeight<QueryType, Relation>` serves geo box,
