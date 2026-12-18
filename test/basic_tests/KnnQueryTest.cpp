@@ -5201,10 +5201,11 @@ TEST_F(KnnQueryTest, rabitqBlockKernelMatchesRowKernel) {
       ASSERT_NE(nullptr, aux);
       auto* index = dynamic_cast<faiss::IndexIVFRaBitQ*>(aux->getFaissIndex());
       ASSERT_NE(nullptr, index);
-      const RaBitQBlockLists* blocks = aux->getBlockLists();
-      ASSERT_NE(nullptr, blocks);
+      ASSERT_TRUE(aux->hasBlockLists());
+      const auto& lists = aux->getLists();
+      ASSERT_TRUE(lists.direct());
       RaBitQBlockLayout layout((size_t)dims);
-      ASSERT_EQ(layout.bytes, blocks->blockBytes);
+      ASSERT_EQ(layout.bytes, lists.blockBytes());
       bool ip = metric == api::VectorMetric::IP;
       auto query = rabitqTestVector(rng, dims, 0.5f);
       std::vector<float> centroid((size_t)dims);
@@ -5220,7 +5221,8 @@ TEST_F(KnnQueryTest, rabitqBlockKernelMatchesRowKernel) {
           rowScorer.setList(centroid.data());
           blockScorer.setList(centroid.data());
           faiss::InvertedLists::ScopedCodes codes(index->invlists, list);
-          const uint8_t* listBlocks = blocks->list(list);
+          const uint8_t* listBlocks = lists.list(list, lists.directBytes(list)).blocks;
+          ASSERT_EQ(0u, (uintptr_t)listBlocks % VectorAuxListsFooter::BLOCK_ALIGN);
           auto block = [&](size_t row) { return listBlocks + row / RaBitQBlockLayout::ROWS * layout.bytes; };
           for (size_t row = 0; row < count; row++) {
             const uint8_t* code = codes.get() + row * codeSize;
