@@ -43,13 +43,23 @@ private:
   bool dictionary = false;
   // Dictionary state follows the plain fields so their placement is unchanged.
   int64_t strings = 0;  // Number of byte strings stored: values, or dictionary entries.
-  const char* ordBlocks = nullptr;  // Dictionary: packed entry ordinals by value rank, unless windowed.
+  const char* ordBlocks = nullptr;  // Dictionary: the ord column's packed blocks, unless windowed.
   const char* ordMeta = nullptr;    // Dictionary: their predicted block descriptors.
   // A windowed reader holds only a window of its largest stream: the values
   // of a plain column, the ordinals of a dictionary. A dictionary's entries
   // are bounded (StringDictionary::MAX_ENTRY_BYTES) and read in any order, so
   // they stay whole.
   ColumnRange* window = nullptr;
+
+  OrdColumnFormat::PredictedBlockInfo blockInfo(uint64_t block) const {
+    OrdColumnFormat::PredictedBlockInfo info;
+    memcpy(&info, ordMeta + block * sizeof(info), sizeof(info));
+    return info;
+  }
+
+  uint64_t blockValues(uint64_t block) const {
+    return std::min<uint64_t>(OrdColumnFormat::BLOCK_SIZE, (uint64_t)values - block * OrdColumnFormat::BLOCK_SIZE);
+  }
 
 public:
   /// deferValues leaves the value bytes of a fixed-stride column on a cached
@@ -66,10 +76,12 @@ public:
     if (!bytes) missingColumn(fieldInfo, "bytes");
     strings = bytes->storedStrings(values);
     dictionary = bytes->dictionary();
-    if (bytes->ords) {
-      auto payload = bytes->ordValues(values);
+    if (dictionary) {
+      auto payload = bytes->ordValues();
       ordMeta = reader.core().slice(field_parts::ordBlockMetadata(*bytes, values), PartKind::COLUMN_INDEX).data();
-      if (input) {
+      if (!payload.bytes) {
+        // Every block is constant (0-bit): only descriptors are read.
+      } else if (input) {
         // The descriptors follow the payload in the same file, so packed
         // reads of the last block may run into them, on a managed pin too.
         window = input;
@@ -153,23 +165,18 @@ public:
   int64_t entryOf(int64_t valueRank) const {
     assert(valueRank >= 0 && valueRank < values);
     if (!dictionary) return valueRank;
-    if (!ordMeta) return 0;
     uint64_t block = (uint64_t)valueRank / OrdColumnFormat::BLOCK_SIZE;
     uint32_t rankInBlock = (uint32_t)((uint64_t)valueRank % OrdColumnFormat::BLOCK_SIZE);
-    OrdColumnFormat::PredictedBlockInfo info;
-    memcpy(&info, ordMeta + block * sizeof(info), sizeof(info));
-    uint32_t residual = 0;
-    if (info.bits != 0) {
-      const char* packed;
-      if (window) {
-        auto count = std::min<uint64_t>(OrdColumnFormat::BLOCK_SIZE, (uint64_t)values - block * OrdColumnFormat::BLOCK_SIZE);
-        packed = window->read(info.payloadOffset, LinearPack::packedByteSize(count, info.bits) + LinearPack::TAIL_PAD).data();
-      } else {
-        packed = ordBlocks + info.payloadOffset;
-      }
-      residual = LinearPack::select32(packed, rankInBlock, info.bits, LinearPack::mask32(info.bits));
+    auto info = blockInfo(block);
+    const char* packed = nullptr;
+    if (info.bits == 0) {
+    } else if (window) {
+      packed = window->read(info.payloadOffset, LinearPack::packedByteSize(blockValues(block), info.bits) + LinearPack::TAIL_PAD).data();
+    } else {
+      packed = ordBlocks + info.payloadOffset;
     }
-    int64_t entry = OrdColumnFormat::predict(info, rankInBlock) + residual;
+    // Ordinals are stored from 1, as in an ord column.
+    int64_t entry = OrdColumnFormat::predictedValue(info, packed, rankInBlock) - 1;
     assert(entry >= 0 && entry < strings);
     return entry;
   }
@@ -181,18 +188,11 @@ public:
   }
 
   /// Bounds [lo, hi] on the entries of ordinal block `block`, from its
-  /// descriptor alone: the prediction's endpoints, the top one plus the
-  /// largest residual.
+  /// descriptor alone (OrdColumnFormat::blockBounds).
   std::pair<int64_t, int64_t> ordBlockBounds(uint64_t block) const {
     assert(block < ordBlockCount());
-    if (!ordMeta) return {0, 0};  // A single entry.
-    OrdColumnFormat::PredictedBlockInfo info;
-    memcpy(&info, ordMeta + block * sizeof(info), sizeof(info));
-    auto count = std::min<uint64_t>(OrdColumnFormat::BLOCK_SIZE, (uint64_t)values - block * OrdColumnFormat::BLOCK_SIZE);
-    int64_t first = OrdColumnFormat::predict(info, 0), last = OrdColumnFormat::predict(info, count - 1);
-    int64_t lo = std::max<int64_t>(0, std::min(first, last));
-    int64_t hi = std::min<int64_t>(strings - 1, std::max(first, last) + (int64_t)LinearPack::mask32(info.bits));
-    return {lo, hi};
+    auto [lo, hi] = OrdColumnFormat::blockBounds(blockInfo(block), blockValues(block));
+    return {std::max<int64_t>(0, lo - 1), std::min<int64_t>(strings - 1, hi - 1)};
   }
 
   /// A stored string: a value of a plain column, an entry of a dictionary.

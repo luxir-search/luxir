@@ -456,8 +456,10 @@ A column-only string column is plain or a dictionary, chosen per segment. A
 plain column concatenates the values in rank order, with monotonic end offsets
 unless every value has one size. A dictionary column stores each distinct value
 once, sorted, with end offsets of its own, and the entry ordinal of every value
-rank in 4096-value predicted blocks (the ordinal column's layout), followed by
-one 32-byte block descriptor each. A single entry stores no ordinals. The record
+rank as an ord column, the layout an indexed string keeps for its term
+ordinals: ordinals counted from 1, indexed by value rank, in 4096-value
+PREDICTED blocks followed by one 32-byte block descriptor each, written by the
+same block writer. Constant blocks, as a single entry gives, store no payload. The record
 keeps the entry count and the values' plain size. Flush and merge write a
 dictionary when its entries and ordinals take at most half the plain bytes, and
 stop building one past that budget, 2^20 entries or 16 MiB of entry bytes. Before

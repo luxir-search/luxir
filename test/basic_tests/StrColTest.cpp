@@ -1430,7 +1430,7 @@ TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
     for (const auto& column : bytesColumns(helper, "path_sc")) {
       EXPECT_EQ(7u, column.entries);
       EXPECT_TRUE(column.endOffsets);  // Entries of different sizes.
-      EXPECT_TRUE(column.ords);
+      EXPECT_GT(column.ords.valuesBytes, 0u);
     }
     for (const auto& column : bytesColumns(helper, "flag_sc")) {
       EXPECT_EQ(3u, column.entries);
@@ -1438,7 +1438,7 @@ TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
     }
     for (const auto& column : bytesColumns(helper, "same_sc")) {
       EXPECT_EQ(1u, column.entries);
-      EXPECT_FALSE(column.ords);  // A single entry needs no ordinals.
+      EXPECT_EQ(0u, column.ords.valuesBytes);  // A single entry stores constant blocks: no payload.
     }
     for (const auto& column : bytesColumns(helper, "unique_sc")) EXPECT_FALSE(column.dictionary());
     for (const auto& column : bytesColumns(helper, "tags_ssc")) EXPECT_EQ(10u, column.entries);

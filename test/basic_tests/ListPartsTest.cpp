@@ -97,7 +97,7 @@ TEST_F(ListPartsTest, listsTheOrdinalsOfAStringDictionary) {
     const auto& info = *segment.postingsReader().fieldInfo("host_sc");
     ASSERT_TRUE(info.bytesColumn()->dictionary());
     auto descriptors = info.ordBlockMetadata(segment.maxDoc());
-    EXPECT_GT(count(parts, info.bytesColumn()->ordValues(info.numValues), PartKind::COLUMN), 0);
+    EXPECT_GT(count(parts, info.bytesColumn()->ordValues(), PartKind::COLUMN), 0);
     EXPECT_GT(count(parts, descriptors, PartKind::COLUMN_INDEX), 0);
     EXPECT_GT(count(metadata, descriptors, PartKind::COLUMN_INDEX), 0);
   }

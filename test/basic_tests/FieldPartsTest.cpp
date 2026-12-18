@@ -224,10 +224,10 @@ TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
   field.header.type = FieldType::STRING;
   field.header.flags = FieldType::COLUMN_STORED;
   auto offset = Postings::LUXIR_HEADER.size();
-  // Two 3-byte entries, then the ordinals: one descriptor after at most one payload byte.
+  // Two 3-byte entries, then the ordinals: at most one payload byte, then one descriptor.
   field_parts::BytesColumn column;
   column.values = {{0, offset}, 6};
-  column.ords = {{0, offset + 6}, OrdColumnFormat::metadataBytes(2) + 1};
+  column.ords = {{0, offset + 6}, 1, field_parts::OrdMode::PREDICTED, field_parts::OrdIndexing::RANK};
   column.entries = 2;
   column.valueBytes = 6;
   std::array<uint64_t, 1> files{offset + 64};
@@ -243,7 +243,8 @@ TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
 
   auto single = column;
   single.entries = 1;
-  single.ords = {};
+  single.ords.location = {0, offset + 3};
+  single.ords.valuesBytes = 0;
   single.values.bytes = 3;
   EXPECT_EQ(single, *decode(single)->bytesColumn());
 
@@ -252,8 +253,14 @@ TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
   tooMany.values.bytes = 9;
   EXPECT_ANY_THROW(decode(tooMany));
   auto oversized = column;
-  oversized.ords.bytes += 1;
+  oversized.ords.valuesBytes += 1;
   EXPECT_ANY_THROW(decode(oversized));
+  auto direct = column;
+  direct.ords.mode = field_parts::OrdMode::DIRECT;
+  EXPECT_ANY_THROW(decode(direct));
+  auto docIndexed = column;
+  docIndexed.ords.indexing = field_parts::OrdIndexing::DOC_ID;
+  EXPECT_ANY_THROW(decode(docIndexed));
 }
 
 TEST(FieldRecordCodecTest, zeroDocRecordIsRejectedAndOmitted) {

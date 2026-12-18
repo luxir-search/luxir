@@ -143,14 +143,16 @@ Slice ordBlockMetadata(const OrdColumn& column, uint64_t count);
 
 // Column of concatenated byte strings, opened by StrColReader and VectorReader.
 // A plain column stores every value in rank order. A dictionary column stores
-// its distinct values once, sorted, and the entry ordinal of each value rank.
+// its distinct values once, sorted, and the entry ordinal of each value rank
+// as an ord column, as an indexed string column stores its term ordinals.
 struct BytesColumn {
   Slice values;      // Plain: all values in rank order. Dictionary: the sorted entries.
   Slice endOffsets;  // Monotonic end byte offsets of `values`, null for fixed stride.
   uint8_t vectorEncoding = 0;  // VECTOR only: the values' VectorEncoding, as written for this segment.
-  // Dictionary only: the entry ordinal of each value rank, in OrdColumnFormat
-  // predicted blocks followed by their descriptors. Null for a single entry.
-  Slice ords{};
+  // Dictionary only: 1 + the entry ordinal of each value rank, so ordinals
+  // follow the ord column's convention (0 reserved, `entries` the highest).
+  // PREDICTED and indexed by value rank.
+  OrdColumn ords{};
   uint64_t entries = 0;     // Dictionary entries, 0 for a plain column.
   uint64_t valueBytes = 0;  // Dictionary only: the bytes of all values, as a plain column holds them.
 
@@ -158,24 +160,19 @@ struct BytesColumn {
   // Number of byte strings in `values`.
   int64_t storedStrings(int64_t numValues) const noexcept { return entries ? (int64_t)entries : numValues; }
   // The packed ordinals of a dictionary column, without their descriptors
-  // (ordBlockMetadata). Null for a single entry.
-  Slice ordValues(int64_t numValues) const;
+  // (ordBlockMetadata). Null for a plain column.
+  Slice ordValues() const { return entries ? ords.values() : Slice{}; }
   // Bytes of all values as a plain column holds them.
   uint64_t plainBytes() const noexcept { return entries ? valueBytes : values.bytes; }
   bool operator==(const BytesColumn&) const = default;
 };
 
-// Null for a plain column or a single dictionary entry.
+// Null for a plain column.
 Slice ordBlockMetadata(const BytesColumn& column, int64_t numValues);
 
 // Fixed stride in bytes of the stored strings, or -1 for variable offsets or
 // an invalid fixed size.
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept;
-
-// Width of a dictionary column's entry ordinals.
-inline uint8_t dictionaryOrdWidth(uint64_t entries) noexcept {
-  return entries > 1 ? (uint8_t)std::bit_width(entries - 1) : 0;
-}
 
 // The kinds of column. A field has at most one column.
 enum class ColumnKind : uint8_t { NONE, NUMBER, ORD, BYTES };
