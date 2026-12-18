@@ -1,7 +1,9 @@
 // Copyright 2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "luxir/store/FileIOException.h"
+#include "luxir/store/FSDirectory.h"
 #include "luxir/store/object/Crc64Nvme.h"
+#include "luxir/store/object/ObjectReadSource.h"
 #include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3List.h"
 #include "test/BucketTestUtils.h"
@@ -10,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <fstream>
 #include <future>
+#include <oneapi/tbb/task_arena.h>
 #include <set>
 #include <xxhash.h>
 
@@ -30,7 +34,6 @@ protected:
   std::unique_ptr<Proxy> proxy;
   std::string prefix = "multipart-test-" + newUuid() + '/';
   std::string data = std::string(objectSinglePutBytes, 'a') + "second part";
-  uint64_t xxh3 = XXH3_64bits(data.data(), data.size());
 
   void SetUp() override {
     if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
@@ -72,15 +75,17 @@ protected:
   }
 
   void upload(S3ObjectStore& store, std::string_view key, std::stop_token stop = {}) {
-    createObject(store, key, data.size(), [&](uint64_t offset, std::span<std::byte> target, std::stop_token) {
-      std::memcpy(target.data(), data.data() + offset, target.size());
-    }, xxh3, stop);
+    auto session = createObject(store, key, UploadLane::BULK, stop);
+    appendUpload(session, data);
+    EXPECT_EQ(XXH3_64bits(data.data(), data.size()), session.seal());
+    session.finish();
   }
 
   void uploadSmall(S3ObjectStore& store, std::string_view key, std::string_view payload) {
-    createObject(store, key, payload.size(), [&](uint64_t offset, std::span<std::byte> dest, std::stop_token) {
-      std::memcpy(dest.data(), payload.data() + offset, dest.size());
-    }, XXH3_64bits(payload.data(), payload.size()));
+    auto session = createObject(store, key, UploadLane::FOREGROUND);
+    appendUpload(session, payload);
+    session.seal();
+    session.finish();
   }
 
   void expectStored(std::string_view key) {
@@ -201,7 +206,9 @@ TEST_F(S3MultipartUploadTest, ReuseProofAbortsItsOwnStillOpenUpload) {
   ASSERT_TRUE(dir.publishFile("source", bytes(data), Directory::PublishMode::CREATE_ONLY));
   auto source = dir.openSource("source");
   proxy->next(post(key, false), Proxy::DELAY_AND_DROP);
-  auto result = std::async(std::launch::async, [&] { uploadOrReuseObject(store, key, *source, {}, {.xxh3 = xxh3}); });
+  auto result = std::async(std::launch::async, [&] {
+    uploadOrReuseObject(store, key, *source, {}, {.xxh3 = XXH3_64bits(data.data(), data.size())});
+  });
   auto release = scope_guard([&] { proxy->releaseDelayed(); });
   ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
   ASSERT_EQ(1u, proxy->counts().proofHeads);
@@ -322,12 +329,15 @@ TEST_F(S3MultipartUploadTest, PartExhaustionDrainsAStalledSiblingBeforeAbort) {
   proxy->next(part, Proxy::UNAVAILABLE);
   proxy->next(part, Proxy::UNAVAILABLE);
   auto result = std::async(std::launch::async, [&] {
-    createObject(store, key, data.size(), [&](uint64_t offset, std::span<std::byte> dest, std::stop_token) {
-      if (offset && !poll([&] { return proxy->pausedRequests() == 1; }, 5s)) {
-        throw std::runtime_error("first part did not reach the proxy gate");
-      }
-      std::memcpy(dest.data(), data.data() + offset, dest.size());
-    }, xxh3);
+    auto session = createObject(store, key, UploadLane::BULK);
+    auto source = std::string_view(data);
+    appendUpload(session, source.substr(0, objectSinglePutBytes + 1));
+    if (!poll([&] { return proxy->pausedRequests() == 1; }, 5s)) {
+      throw std::runtime_error("first part did not reach the proxy gate");
+    }
+    appendUpload(session, source.substr(objectSinglePutBytes + 1));
+    session.seal();
+    session.finish();
   });
   auto release = scope_guard([&] { proxy->releaseDelayed(); });
   ASSERT_EQ(std::future_status::ready, result.wait_for(8s));
@@ -441,7 +451,6 @@ TEST_F(S3MultipartUploadTest, FreshCreatesRefuseDefiniteConflictsWithoutProof) {
   for (bool equal : {true, false}) {
     SCOPED_TRACE(equal);
     if (!equal) data.back() = 'x';
-    xxh3 = XXH3_64bits(data.data(), data.size());
     try { upload(store, key); ADD_FAILURE() << "expected a definite name conflict"; }
     catch (const ObjectStoreError& e) { EXPECT_EQ(Kind::VERSION_CHANGED, e.kind()); }
   }
@@ -480,6 +489,10 @@ TEST_F(S3MultipartUploadTest, FreshSinglePutUsesBoundedReadbackWithoutAChecksum)
     auto release = scope_guard([&] { proxy->releaseDelayed(); });
     if (grows) {
       ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == paused + 1; }));
+      auto held = store.uploadWorkers().stats();
+      EXPECT_GT(held.allocatedBytes, 0u);
+      EXPECT_EQ(held.allocatedBytes, held.flightBytes);
+      EXPECT_EQ(0u, held.tailBytes);
       auto original = origin->probe(key);
       ASSERT_TRUE(original);
       ASSERT_EQ(Outcome::APPLIED, origin->put(key, bytes("larger"), ObjectStore::Condition::match(original->version)).outcome);
@@ -496,7 +509,51 @@ TEST_F(S3MultipartUploadTest, FreshSinglePutUsesBoundedReadbackWithoutAChecksum)
     EXPECT_EQ(2u, after.heads - before.heads);
     EXPECT_EQ(1u, after.proofHeads - before.proofHeads);
     EXPECT_EQ(1u, after.gets - before.gets);
+    EXPECT_EQ(0u, store.uploadWorkers().stats().flightBytes);
+    EXPECT_EQ(0u, store.uploadWorkers().stats().allocatedBytes);
   }
+}
+
+TEST_F(S3MultipartUploadTest, SmallPutsRunOnTheirFinishingThreads) {
+  S3ObjectStore store(options);
+  auto firstKey = prefix + "first";
+  auto secondKey = prefix + "second";
+  proxy->next(match("PUT", firstKey), Proxy::DELAY);
+  proxy->next(match("PUT", secondKey), Proxy::DELAY);
+  auto first = std::async(std::launch::async, [&] { uploadSmall(store, firstKey, "first"); });
+  auto second = std::async(std::launch::async, [&] { uploadSmall(store, secondKey, "second"); });
+  auto release = scope_guard([&] { proxy->releaseDelayed(); });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 2; }));
+  auto held = store.uploadWorkers().stats();
+  EXPECT_GT(held.flightBytes, 0u);
+  EXPECT_EQ(held.allocatedBytes, held.flightBytes);
+  EXPECT_EQ(0u, held.tailBytes);
+  proxy->releaseDelayed();
+  ASSERT_NO_THROW(first.get());
+  ASSERT_NO_THROW(second.get());
+  EXPECT_EQ(0u, store.uploadWorkers().stats().allocatedBytes);
+}
+
+TEST_F(S3MultipartUploadTest, CancellingAnAppliedSinglePutWithNoReplyKeepsItUnknown) {
+  S3ObjectStore store(options);
+  auto key = prefix + "cancelled";
+  std::stop_source stop;
+  proxy->next(match("PUT", key), Proxy::DELAY_REPLY);
+  auto result = std::async(std::launch::async, [&] {
+    auto output = createObject(store, key, UploadLane::FOREGROUND, stop.get_token());
+    appendUpload(output, "small");
+    output.seal();
+    output.finish();
+  });
+  auto release = scope_guard([&] { proxy->releaseDelayed(); });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
+  ASSERT_EQ(200u, proxy->trace().back().upstreamStatus);
+  stop.request_stop();
+  EXPECT_THROW(result.get(), PublicationOutcomeUnknown);
+  auto observed = origin->getWhole(key, 5);
+  ASSERT_TRUE(observed);
+  EXPECT_EQ("small", observed->bytes);
+  EXPECT_EQ(0u, store.uploadWorkers().stats().allocatedBytes);
 }
 
 TEST_F(S3MultipartUploadTest, ProxyStreamsLargeBodies) {
@@ -524,6 +581,261 @@ TEST_F(S3MultipartUploadTest, StartupProbeRejectsAnUnsupportedCompleteCondition)
               "<CompleteMultipartUploadResult><ETag>\"tag\"</ETag></CompleteMultipartUploadResult>");
   EXPECT_THROW(proveObjectConditions(store, key), ObjectConditionsUnsupported);
   EXPECT_EQ(1u, proxy->counts().aborts);
+}
+
+TEST_F(S3MultipartUploadTest, ForegroundFinishesSmallAndMultipartWhileBulkIsStalled) {
+  options.uploadTransfers = 1;
+  options.uploadTimeout = 15s;
+  options.stallTimeout = 15s;
+  S3ObjectStore store(options);
+  UploadWorkers workers(store, {.bulkBytes = objectSinglePutBytes, .bulkWorkers = 1});
+  auto bulkKey = prefix + "bulk";
+  auto foregroundKey = prefix + "foreground";
+  auto part = match("PUT", bulkKey);
+  part.partNumber = 1;
+  proxy->next(part, Proxy::DELAY);
+  auto send = [&](std::string_view key, UploadLane lane, std::string_view body) {
+    auto output = createObject(workers, key, lane);
+    appendUpload(output, body);
+    output.seal();
+    output.finish();
+  };
+  auto bulk = std::async(std::launch::async, [&] { send(bulkKey, UploadLane::BULK, data); });
+  std::future<void> foreground;
+  auto release = scope_guard([&] { proxy->releaseDelayed(); });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
+  foreground = std::async(std::launch::async, [&] {
+    send(prefix + "small", UploadLane::FOREGROUND, "small");
+    send(foregroundKey, UploadLane::FOREGROUND, data);
+  });
+  ASSERT_EQ(std::future_status::ready, foreground.wait_for(8s));
+  ASSERT_NO_THROW(foreground.get());
+  auto small = origin->getWhole(prefix + "small", 5);
+  ASSERT_TRUE(small);
+  EXPECT_EQ("small", small->bytes);
+  expectStored(foregroundKey);
+  EXPECT_FALSE(origin->probe(bulkKey));
+  proxy->releaseDelayed();
+  ASSERT_NO_THROW(bulk.get());
+  expectStored(bulkKey);
+}
+
+TEST_F(S3MultipartUploadTest, OneWorkerArenaResumesWhenFlightCreditReturns) {
+  S3ObjectStore store(options);
+  UploadWorkers workers(store, {.bulkBytes = objectSinglePutBytes, .bulkWorkers = 1});
+  auto key = prefix + "one-worker";
+  auto part = match("PUT", key);
+  part.partNumber = 1;
+  proxy->next(part, Proxy::DELAY);
+  oneapi::tbb::task_arena arena(1);
+  auto result = std::async(std::launch::async, [&] {
+    arena.execute([&] {
+      auto output = createObject(workers, key, UploadLane::BULK);
+      appendUpload(output, data);
+      output.seal();
+      output.finish();
+    });
+  });
+  auto release = scope_guard([&] { proxy->releaseDelayed(); });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
+  EXPECT_EQ(objectSinglePutBytes, workers.stats().flightBytes);
+  EXPECT_EQ(std::future_status::timeout, result.wait_for(0s));
+  proxy->releaseDelayed();
+  ASSERT_EQ(std::future_status::ready, result.wait_for(8s));
+  ASSERT_NO_THROW(result.get());
+  expectStored(key);
+  EXPECT_EQ(0u, workers.stats().flightBytes);
+}
+
+TEST_F(S3MultipartUploadTest, FlightCreditReturnsOnCancelAndFailure) {
+  S3ObjectStore store(options);
+  UploadWorkers workers(store, {.bulkBytes = objectSinglePutBytes, .bulkWorkers = 1});
+  for (bool cancel : {true, false}) {
+    SCOPED_TRACE(cancel);
+    auto key = prefix + std::to_string(cancel);
+    auto part = match("PUT", key);
+    part.partNumber = 1;
+    auto paused = proxy->pausedRequests();
+    proxy->next(part, cancel ? Proxy::DELAY_AND_DROP : Proxy::DELAY, cancel ? 0 : 503);
+    auto output = createObject(workers, key, UploadLane::BULK);
+    auto release = scope_guard([&] { output.cancel(); proxy->releaseDelayed(); });
+    appendUpload(output, data);
+    ASSERT_TRUE(poll([&] { return proxy->pausedRequests() > paused; }));
+    EXPECT_EQ(objectSinglePutBytes, workers.stats().flightBytes);
+    if (cancel) output.cancel();
+    else proxy->releaseDelayed();
+    ASSERT_TRUE(poll([&] { return workers.stats().flightBytes == 0; }));
+    auto expectFailure = [&](auto call) {
+      try { call(); ADD_FAILURE() << "upload should fail"; }
+      catch (const ObjectStoreError& e) {
+        EXPECT_EQ(cancel ? Kind::CANCELLED : Kind::RETRY_EXHAUSTED, e.kind());
+        if (!cancel) {
+          EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find("503"));
+        }
+      }
+    };
+    expectFailure([&] { output.checkFailure(); });
+    expectFailure([&] { output.writable(); });
+    expectFailure([&] { output.finish(); });
+    EXPECT_EQ(0u, workers.stats().tailBytes);
+    EXPECT_EQ(0u, workers.stats().allocatedBytes);
+    EXPECT_EQ(objectSinglePutBytes, workers.stats().peakFlightBytes);
+    EXPECT_FALSE(origin->probe(key));
+  }
+  EXPECT_EQ(2u, proxy->counts().aborts);
+}
+
+TEST_F(S3MultipartUploadTest, KnownWideSourcesAllocateOnlyAfterAdmission) {
+  auto size = objectSinglePutBytes * ObjectStore::maxParts + 1;
+  auto width = objectUploadPartBytes(size);
+  ASSERT_EQ(objectSinglePutBytes + 1, width);
+  Temp scratch;
+  std::filesystem::create_directories(scratch.path);
+  for (auto name : {"first", "second"}) {
+    auto path = scratch.path / name;
+    { std::ofstream out(path); ASSERT_TRUE(out); }
+    std::filesystem::resize_file(path, size);
+  }
+  FSDirectory dir(scratch.path);
+  auto firstSource = dir.openSource("first");
+  auto secondSource = dir.openSource("second");
+  ASSERT_TRUE(firstSource);
+  ASSERT_TRUE(secondSource);
+
+  S3ObjectStore store(options);
+  UploadWorkers workers(store, {.bulkBytes = width - 1, .bulkWorkers = 1});
+  auto firstKey = prefix + "first";
+  auto secondKey = prefix + "second";
+  auto part = match("PUT", firstKey);
+  part.partNumber = 1;
+  proxy->next(part, Proxy::DELAY_AND_DROP);
+  std::stop_source firstStop, secondStop;
+  auto first = std::async(std::launch::async, [&] {
+    uploadOrReuseObject(workers, firstKey, *firstSource, firstStop.get_token());
+  });
+  std::future<void> second;
+  auto release = scope_guard([&] {
+    firstStop.request_stop();
+    secondStop.request_stop();
+    proxy->releaseDelayed();
+  });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
+  ASSERT_TRUE(poll([&] { return workers.stats().waitingForFlight == 1; }));
+  second = std::async(std::launch::async, [&] {
+    uploadOrReuseObject(workers, secondKey, *secondSource, secondStop.get_token());
+  });
+  ASSERT_TRUE(poll([&] { return workers.stats().waitingForFlight == 2; }));
+  auto held = workers.stats();
+  EXPECT_EQ(width, held.allocatedBytes);
+  EXPECT_EQ(width, held.flightBytes);
+  EXPECT_EQ(0u, held.tailBytes);
+  EXPECT_FALSE(std::ranges::any_of(requestsFor(secondKey), &Proxy::Request::uploads));
+  auto firstRequests = requestsFor(firstKey);
+  auto firstPart = std::ranges::find(firstRequests, 1u, &Proxy::Request::partNumber);
+  ASSERT_NE(firstRequests.end(), firstPart);
+  EXPECT_EQ(width, firstPart->length);
+
+  secondStop.request_stop();
+  ASSERT_EQ(std::future_status::ready, second.wait_for(3s));
+  EXPECT_THROW(second.get(), ObjectStoreError);
+  EXPECT_EQ(width, workers.stats().allocatedBytes);
+  firstStop.request_stop();
+  EXPECT_THROW(first.get(), ObjectStoreError);
+  auto recovered = workers.stats();
+  EXPECT_EQ(width, recovered.peakFlightBytes);
+  EXPECT_EQ(0u, recovered.flightBytes);
+  EXPECT_EQ(0u, recovered.tailBytes);
+  EXPECT_EQ(0u, recovered.allocatedBytes);
+  EXPECT_EQ(0u, recovered.waitingForFlight);
+  EXPECT_EQ(1u, proxy->counts().aborts);
+  EXPECT_EQ(1u, proxy->counts().posts);
+}
+
+TEST_F(S3MultipartUploadTest, CancelsAnAdmissionWaitAndUnwindsAnActivePart) {
+  S3ObjectStore store(options);
+  UploadWorkers workers(store, {.bulkBytes = objectSinglePutBytes, .bulkWorkers = 1});
+  auto firstKey = prefix + "active";
+  auto part = match("PUT", firstKey);
+  part.partNumber = 1;
+  proxy->next(part, Proxy::DELAY_AND_DROP);
+  std::optional<ObjectUpload> first(createObject(workers, firstKey, UploadLane::BULK));
+  auto second = createObject(workers, prefix + "waiting", UploadLane::BULK);
+  std::future<void> producer;
+  auto release = scope_guard([&] { second.cancel(); proxy->releaseDelayed(); });
+  appendUpload(*first, data);
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
+  producer = std::async(std::launch::async, [&] { appendUpload(second, data); });
+  ASSERT_TRUE(poll([&] { return workers.stats().waitingForFlight == 1; }));
+  second.cancel();
+  ASSERT_EQ(std::future_status::ready, producer.wait_for(3s));
+  EXPECT_THROW(producer.get(), ObjectStoreError);
+  EXPECT_EQ(objectSinglePutBytes, workers.stats().flightBytes);
+  auto aborts = proxy->counts().aborts;
+  first.reset();
+  EXPECT_EQ(aborts + 1, proxy->counts().aborts);
+  EXPECT_EQ(0u, workers.stats().flightBytes);
+  EXPECT_THROW(second.finish(), ObjectStoreError);
+  EXPECT_EQ(2u, proxy->counts().aborts);
+  EXPECT_EQ(2u, proxy->counts().posts);
+  EXPECT_EQ(0u, workers.stats().allocatedBytes);
+  EXPECT_EQ(0u, workers.stats().tailBytes);
+}
+
+TEST_F(S3MultipartUploadTest, TakenMultipartNameChecksTheSourceWithABoundedBuffer) {
+  auto key = prefix + "taken-source";
+  auto installed = origin->put(key, bytes(data), ObjectStore::Condition::createOnly());
+  ASSERT_EQ(Outcome::APPLIED, installed.outcome);
+  auto store = std::make_shared<S3ObjectStore>(options);
+  ObjectReadSource source(store, {"s3", options.bucket, key, installed.version}, data.size());
+  proxy->next(match("GET", key), Proxy::DELAY);
+  auto copy = std::async(std::launch::async, [&] { uploadOrReuseObject(*store, key, source); });
+  auto release = scope_guard([&] { proxy->releaseDelayed(); });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
+  auto held = store->uploadWorkers().stats();
+  EXPECT_GT(held.allocatedBytes, 0u);
+  EXPECT_LE(held.allocatedBytes, 1u << 20);
+  EXPECT_EQ(held.allocatedBytes, held.flightBytes);
+  EXPECT_EQ(0u, held.tailBytes);
+  proxy->releaseDelayed();
+  ASSERT_NO_THROW(copy.get());
+  EXPECT_EQ(1u, proxy->counts().proofHeads);
+  EXPECT_EQ(0u, proxy->counts().puts);
+  EXPECT_EQ(0u, proxy->counts().posts);
+  EXPECT_EQ(0u, store->uploadWorkers().stats().allocatedBytes);
+}
+
+TEST_F(S3MultipartUploadTest, SourceReadErrorKeepsTheEarlierPartFailure) {
+  auto sourceKey = prefix + "source";
+  auto targetKey = prefix + "target";
+  auto installed = origin->put(sourceKey, bytes(data), ObjectStore::Condition::createOnly());
+  ASSERT_EQ(Outcome::APPLIED, installed.outcome);
+  Proxy sourceProxy(testS3Options().endpoint);
+  auto sourceOptions = options;
+  sourceOptions.endpoint = sourceProxy.endpoint();
+  auto sourceStore = std::make_shared<S3ObjectStore>(sourceOptions);
+  ObjectReadSource source(sourceStore, {"s3", options.bucket, sourceKey, installed.version}, data.size());
+  S3ObjectStore store(options);
+  auto part = match("PUT", targetKey);
+  part.partNumber = 1;
+  proxy->next(part, Proxy::DELAY, 503);
+  auto secondRead = match("GET", sourceKey);
+  secondRead.attempt = 2;
+  sourceProxy.next(secondRead, Proxy::DELAY, 403);
+  auto copy = std::async(std::launch::async, [&] { uploadOrReuseObject(store, targetKey, source); });
+  auto release = scope_guard([&] { proxy->releaseDelayed(); sourceProxy.releaseDelayed(); });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1 && sourceProxy.pausedRequests() == 1; }));
+  EXPECT_EQ(data.size(), store.uploadWorkers().stats().flightBytes);
+  proxy->releaseDelayed();
+  ASSERT_TRUE(poll([&] { return store.uploadWorkers().stats().flightBytes == data.size() - objectSinglePutBytes; }));
+  sourceProxy.releaseDelayed();
+  try { copy.get(); ADD_FAILURE() << "upload should fail"; }
+  catch (const ObjectStoreError& e) {
+    EXPECT_EQ(Kind::RETRY_EXHAUSTED, e.kind());
+    EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find("503"));
+  }
+  EXPECT_EQ(1u, proxy->counts().aborts);
+  EXPECT_EQ(1u, proxy->counts().posts);
+  EXPECT_EQ(0u, store.uploadWorkers().stats().allocatedBytes);
 }
 
 } // namespace

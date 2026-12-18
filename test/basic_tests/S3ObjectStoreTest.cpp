@@ -748,15 +748,14 @@ TEST_F(S3IntegrationTest, CancellingMultipartUploadSendsAbort) {
   std::string data((8 << 20) + 5, 'a');
   dir.publishFile("source", std::as_bytes(std::span(data)), Directory::PublishMode::CREATE_ONLY);
   std::stop_source stop;
-  UploadBudget onePart(objectUploadPartBytes(data.size())); // Serializes the parts.
+  UploadWorkers onePart(store, {.bulkBytes = objectUploadPartBytes(data.size())});
   UploadCheck check;
-  check.budget = &onePart;
   check.confirmed = [&](uint64_t size) {
     EXPECT_EQ(8u << 20, size);
     stop.request_stop();
   };
   auto key = prefix + "cancelled-parts";
-  EXPECT_THROW(uploadOrReuseObject(store, key, *dir.openSource("source"), stop.get_token(), check), ObjectStoreError);
+  EXPECT_THROW(uploadOrReuseObject(onePart, key, *dir.openSource("source"), stop.get_token(), check), ObjectStoreError);
   EXPECT_EQ(4u, proxy.requests()); // HEAD, begin, first part, and abort.
   EXPECT_FALSE(fixture->probe(key));
 }

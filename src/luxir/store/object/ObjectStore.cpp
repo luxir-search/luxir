@@ -1,8 +1,18 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "ObjectStore.h"
+#include "ObjectUpload.h"
 
 namespace luxir {
+ObjectStore::ObjectStore() = default;
+ObjectStore::~ObjectStore() = default;
+
+UploadWorkers& ObjectStore::uploadWorkers() {
+  std::lock_guard lock(uploadMutex);
+  if (!uploads) uploads = std::make_unique<UploadWorkers>(*this);
+  return *uploads;
+}
+
 std::string ObjectStore::Failure::describe() const {
   std::string text;
   switch (kind) {

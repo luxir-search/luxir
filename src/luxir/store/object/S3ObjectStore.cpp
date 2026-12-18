@@ -290,7 +290,7 @@ struct S3ObjectStore::State {
     Condition::Admission admission() const {
       if (control.condition) return control.condition->admission;
       if (control.op == Operation::REMOVE) return Condition::CLEANUP;
-      return writing() ? Condition::BULK : control.lane;
+      return control.lane;
     }
     bool conditional() const { return control.condition.has_value(); }
     bool head() const { return control.op == Operation::HEAD || control.op == Operation::CHECKSUM; }
@@ -1086,14 +1086,15 @@ ObjectStore::Mutation S3ObjectStore::put(std::string_view key, std::span<const s
     throw std::invalid_argument("invalid S3 conditional PUT arguments");
   }
   if (stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "S3 request cancelled");
-  auto reply = control({Operation::PUT, key, 4096, {}, bytes, condition, Checksum{bytes.size(), Crc64Nvme::digest(bytes)}, stop});
+  auto crc = condition.crc64nvme ? *condition.crc64nvme : Crc64Nvme::digest(bytes);
+  auto reply = control({Operation::PUT, key, 4096, {}, bytes, condition, Checksum{bytes.size(), crc}, stop});
   return {reply->outcome, std::move(reply->version), std::move(reply->firstAmbiguous), std::move(reply->lastFailure)};
 }
 
-ObjectStore::Upload S3ObjectStore::beginUpload(std::string_view key, std::stop_token stop) {
+ObjectStore::Upload S3ObjectStore::beginUpload(std::string_view key, std::stop_token stop, Condition::Admission lane) {
   if (key.empty()) throw std::invalid_argument("multipart upload needs an object key");
-  auto reply = control({.op = Operation::BEGIN, .key = key, .limit = 64 << 10, .query = "?uploads=", .stop = stop});
-  return {std::string(key), std::move(reply->version)};
+  auto reply = control({.op = Operation::BEGIN, .key = key, .limit = 64 << 10, .query = "?uploads=", .stop = stop, .lane = lane});
+  return {std::string(key), std::move(reply->version), lane};
 }
 
 ObjectStore::Part S3ObjectStore::putPart(const Upload& upload, uint32_t number, std::span<const std::byte> bytes,
@@ -1105,7 +1106,7 @@ ObjectStore::Part S3ObjectStore::putPart(const Upload& upload, uint32_t number, 
   auto crc = Crc64Nvme::digest(bytes);
   auto query = "?partNumber=" + std::to_string(number) + "&uploadId=" + s3::encode(upload.id);
   auto reply = control({.op = Operation::PART, .key = upload.key, .limit = 4096, .query = query,
-                        .data = bytes, .checksum = Checksum{bytes.size(), crc}, .stop = stop});
+                        .data = bytes, .checksum = Checksum{bytes.size(), crc}, .stop = stop, .lane = upload.admission});
   return {number, std::move(reply->version), crc};
 }
 
@@ -1122,15 +1123,18 @@ ObjectStore::Mutation S3ObjectStore::completeUpload(const Upload& upload, std::s
   }
   xml += "</CompleteMultipartUpload>";
   auto query = "?uploadId=" + s3::encode(upload.id);
+  auto condition = Condition::createOnly();
+  condition.admission = upload.admission;
   auto reply = control({Operation::COMPLETE, upload.key, 64 << 10, query, std::as_bytes(std::span(xml)),
-                        Condition::createOnly(), checksum, stop});
+                        condition, checksum, stop});
   return {reply->outcome, std::move(reply->version), std::move(reply->firstAmbiguous), std::move(reply->lastFailure)};
 }
 
 void S3ObjectStore::abortUpload(const Upload& upload, std::stop_token stop) {
   if (upload.key.empty() || upload.id.empty()) throw std::invalid_argument("invalid S3 multipart upload");
   auto query = "?uploadId=" + s3::encode(upload.id);
-  control({.op = Operation::ABORT, .key = upload.key, .limit = 4096, .query = query, .stop = stop});
+  control({.op = Operation::ABORT, .key = upload.key, .limit = 4096, .query = query, .stop = stop,
+           .lane = upload.admission});
 }
 
 std::optional<ObjectStore::Checksum> S3ObjectStore::checksum(std::string_view key, std::stop_token stop) {

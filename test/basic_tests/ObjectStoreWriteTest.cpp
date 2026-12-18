@@ -8,6 +8,7 @@
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
 #include "test/RamObjectStore.h"
+#include "test/BucketTestUtils.h"
 #include "test/TestUtils.h"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 namespace luxir::test {
 namespace {
 
+using bucket_test::appendUpload;
 using Condition = ObjectStore::Condition;
 using Outcome = ObjectStore::Outcome;
 
@@ -200,32 +202,21 @@ TEST_P(ObjectStoreWriteTest, DirectoryPublishesControlFilesOnlyWhenEnabled) {
   EXPECT_EQ("three", applied->bytes);
 }
 
-TEST(ObjectUploadTest, SmallPutCanAllocateWhileBulkHoldsItsFullBudget) {
-  UploadBudget budget(64, 8);
-  auto multipart = budget.allocate(56, {});
-  std::stop_source stop;
-  auto small = std::async(std::launch::async, [&] { return budget.allocate(8, stop.get_token(), true); });
-  auto cancel = scope_guard([&] { stop.request_stop(); });
-  ASSERT_EQ(std::future_status::ready, small.wait_for(std::chrono::seconds(2)));
-  EXPECT_TRUE(small.get());
-}
-
 TEST(ObjectUploadTest, CompletedMultipartIsVerifiedWithoutResendingParts) {
   RamObjectStore store;
   RAMDir dir;
   std::string data((8 << 20) + 5, 'a');
   dir.publishFile("source", bytes(data), Directory::PublishMode::CREATE_ONLY);
   auto source = dir.openSource("source");
-  UploadBudget onePart(objectUploadPartBytes(data.size())); // Serializes the parts.
+  UploadWorkers onePart(store, {.bulkBytes = objectUploadPartBytes(data.size())});
   UploadCheck check;
-  check.budget = &onePart;
   std::vector<uint64_t> confirmed;
   check.confirmed = [&](uint64_t size) { confirmed.push_back(size); };
-  uploadOrReuseObject(store, "file", *source, {}, check);
+  uploadOrReuseObject(onePart, "file", *source, {}, check);
   EXPECT_EQ((std::vector<uint64_t>{8 << 20, 5}), confirmed);
   store.takeRequests();
   confirmed.clear();
-  uploadOrReuseObject(store, "file", *source, {}, check);
+  uploadOrReuseObject(onePart, "file", *source, {}, check);
   const auto requests = store.takeRequests();
   ASSERT_EQ(1u, requests.size());
   EXPECT_EQ(RamObjectStore::CHECKSUM, requests.front().operation);
@@ -254,7 +245,29 @@ TEST(ObjectUploadTest, ReadsBackOnlySmallObjectsWithoutAChecksum) {
   }));
 }
 
-TEST(ObjectUploadTest, FreshPositionalSourceUsesExactPartExtentsAndNoPreflight) {
+TEST(ObjectUploadTest, AppliedSinglePutSurvivesCancellationAtConfirmation) {
+  RamObjectStore store;
+  RAMDir dir;
+  dir.publishFile("source", bytes("small"), Directory::PublishMode::CREATE_ONLY);
+  auto source = dir.openSource("source");
+  ASSERT_TRUE(source);
+  std::stop_source stop;
+  auto owner = std::this_thread::get_id();
+  UploadCheck check;
+  check.confirmed = [&](uint64_t count) {
+    EXPECT_EQ(owner, std::this_thread::get_id());
+    EXPECT_EQ(count, store.uploadWorkers().stats().flightBytes);
+    stop.request_stop();
+  };
+  ASSERT_NO_THROW(uploadOrReuseObject(store, "file", *source, stop.get_token(), check));
+  EXPECT_TRUE(stop.stop_requested());
+  auto result = store.getWhole("file", 5);
+  ASSERT_TRUE(result);
+  EXPECT_EQ("small", result->bytes);
+  EXPECT_EQ(0u, store.uploadWorkers().stats().allocatedBytes);
+}
+
+TEST(ObjectUploadTest, FreshSessionUsesExactPartExtentsAndNoPreflight) {
   RamObjectStore store;
   for (uint64_t size : {(uint64_t)0, objectSinglePutBytes - 1, objectSinglePutBytes, objectSinglePutBytes + 1,
                       2 * objectSinglePutBytes, 3 * objectSinglePutBytes}) {
@@ -262,13 +275,14 @@ TEST(ObjectUploadTest, FreshPositionalSourceUsesExactPartExtentsAndNoPreflight) 
     auto key = std::to_string(size);
     std::string data(size, 'x');
     for (size_t i = 0; i < size; i += objectSinglePutBytes) data[i] = (char)('a' + i / objectSinglePutBytes);
-    auto hash = XXH3_64bits(data.data(), size);
-    std::vector<std::pair<uint64_t, size_t>> reads;
-    auto fill = [&](uint64_t offset, std::span<std::byte> dest, std::stop_token) {
-      reads.emplace_back(offset, dest.size());
-      std::memcpy(dest.data(), data.data() + offset, dest.size());
-    };
-    createObject(store, key, size, fill, hash);
+    auto upload = createObject(store, key, UploadLane::BULK);
+    appendUpload(upload, data);
+    EXPECT_EQ(XXH3_64bits(data.data(), size), upload.seal());
+    if (size <= objectSinglePutBytes) {
+      EXPECT_TRUE(store.takeRequests().empty());
+    }
+    upload.finish();
+    EXPECT_THROW(upload.finish(), std::logic_error);
     auto requests = store.takeRequests();
     EXPECT_TRUE(std::ranges::none_of(requests, [](const auto& request) {
       return request.operation == RamObjectStore::CHECKSUM || request.operation == RamObjectStore::PROBE;
@@ -277,10 +291,8 @@ TEST(ObjectUploadTest, FreshPositionalSourceUsesExactPartExtentsAndNoPreflight) 
       ASSERT_EQ(1u, requests.size());
       EXPECT_EQ(RamObjectStore::PUT, requests[0].operation);
       EXPECT_EQ(size, requests[0].length);
-      EXPECT_EQ(size == 0 ? 0u : 1u, reads.size());
     } else {
       auto count = (size + objectSinglePutBytes - 1) / objectSinglePutBytes;
-      ASSERT_EQ(count, reads.size());
       ASSERT_EQ(count + 2, requests.size());
       EXPECT_EQ(RamObjectStore::BEGIN_UPLOAD, requests.front().operation);
       EXPECT_EQ(RamObjectStore::COMPLETE_UPLOAD, requests.back().operation);
@@ -289,7 +301,6 @@ TEST(ObjectUploadTest, FreshPositionalSourceUsesExactPartExtentsAndNoPreflight) 
       for (size_t i = 0; i < count; ++i) {
         auto offset = i * objectSinglePutBytes;
         auto length = std::min<uint64_t>(size - offset, objectSinglePutBytes);
-        EXPECT_EQ(std::pair(offset, length), reads[i]);
         EXPECT_EQ(RamObjectStore::PUT_PART, parts[i].operation);
         EXPECT_EQ(i + 1, parts[i].offset);
         EXPECT_EQ(length, parts[i].length);
@@ -320,34 +331,45 @@ TEST(ObjectUploadTest, PartWidthAndObjectLimits) {
   }
   EXPECT_EQ(549755814u, objectUploadPartBytes(ObjectStore::maxObjectBytes));
   EXPECT_THROW(objectUploadPartBytes(ObjectStore::maxObjectBytes + 1), std::invalid_argument);
+  constexpr uint64_t widths[] = {8ULL << 20, 32ULL << 20, 128ULL << 20, 512ULL << 20, 768ULL << 20};
+  for (uint32_t tier = 0; tier < 5; ++tier) {
+    EXPECT_EQ(widths[tier], objectStreamingPartBytes(tier * 1000 + 1));
+    EXPECT_EQ(widths[tier], objectStreamingPartBytes(tier < 4 ? (tier + 1) * 1000 : ObjectStore::maxParts));
+  }
+  uint64_t remaining = ObjectStore::maxObjectBytes;
+  uint32_t count = 0;
+  while (remaining) remaining -= std::min(remaining, objectStreamingPartBytes(++count));
+  EXPECT_EQ(9942u, count);
+  EXPECT_EQ(768ULL << 20, objectStreamingPartBytes(count));
+  EXPECT_THROW(objectStreamingPartBytes(0), std::invalid_argument);
+  EXPECT_THROW(objectStreamingPartBytes(ObjectStore::maxParts + 1), std::invalid_argument);
   RamObjectStore store;
-  EXPECT_THROW(createObject(store, "oversize", ObjectStore::maxObjectBytes + 1, {}, 0), std::invalid_argument);
+  auto output = createObject(store, "oversize", UploadLane::BULK);
+  EXPECT_THROW(output.accept((size_t)(ObjectStore::maxObjectBytes + 1)), std::length_error);
+  EXPECT_THROW(output.writable(), std::length_error);
+  EXPECT_THROW(output.finish(), std::length_error);
   EXPECT_TRUE(store.takeRequests().empty());
 }
 
-TEST(ObjectUploadTest, FreshUploadRejectsEqualAndUnequalCollisionsAndBadSources) {
+TEST(ObjectUploadTest, FreshSessionRejectsEqualAndUnequalCollisions) {
   RamObjectStore store;
   for (uint64_t size : {objectSinglePutBytes, objectSinglePutBytes + 1}) {
     SCOPED_TRACE(size);
     auto key = std::to_string(size);
     std::string data(size, 'a');
-    auto fill = [&](uint64_t offset, std::span<std::byte> dest, std::stop_token) {
-      std::memcpy(dest.data(), data.data() + offset, dest.size());
+    auto write = [&] {
+      auto upload = createObject(store, key, UploadLane::BULK);
+      appendUpload(upload, data);
+      upload.seal();
+      upload.finish();
     };
-    auto hash = XXH3_64bits(data.data(), data.size());
-    EXPECT_THROW(createObject(store, key, size, fill, hash ^ 1), ObjectStoreError);
-    auto requests = store.takeRequests();
-    EXPECT_TRUE(std::ranges::none_of(requests, [](const auto& request) {
-      return request.operation == RamObjectStore::PUT || request.operation == RamObjectStore::COMPLETE_UPLOAD;
-    }));
-    EXPECT_FALSE(store.probe(key));
-    ASSERT_NO_THROW(createObject(store, key, size, fill, hash));
+    ASSERT_NO_THROW(write());
     for (bool equal : {true, false}) {
       SCOPED_TRACE(equal);
       if (!equal) data.back() = 'b';
       store.takeRequests();
       try {
-        createObject(store, key, size, fill, XXH3_64bits(data.data(), data.size()));
+        write();
         ADD_FAILURE() << "expected a definite name conflict";
       } catch (const ObjectStoreError& e) { EXPECT_EQ(ObjectStoreError::Kind::VERSION_CHANGED, e.kind()); }
       EXPECT_TRUE(std::ranges::none_of(store.takeRequests(), [](const auto& request) {
@@ -358,6 +380,71 @@ TEST(ObjectUploadTest, FreshUploadRejectsEqualAndUnequalCollisionsAndBadSources)
       EXPECT_EQ('a', stored->bytes.back());
     }
   }
+}
+
+TEST(ObjectUploadTest, LazyTailsCanOutnumberAOnePartWindow) {
+  RamObjectStore store;
+  UploadWorkers workers(store, {.bulkBytes = objectSinglePutBytes, .bulkWorkers = 1});
+  std::vector<ObjectUpload> outputs;
+  for (size_t i = 0; i < 129; ++i) outputs.push_back(createObject(workers, std::to_string(i), UploadLane::BULK));
+  EXPECT_EQ(0u, workers.stats().tailBytes);
+  for (auto& output : outputs) appendUpload(output, "a");
+  EXPECT_GT(workers.stats().tailBytes, objectSinglePutBytes);
+  EXPECT_EQ(0u, workers.stats().flightBytes);
+  EXPECT_TRUE(store.takeRequests().empty());
+
+  std::string remainder(objectSinglePutBytes, 'b');
+  std::vector<std::future<void>> writers;
+  for (size_t i = 0; i < 4; ++i) {
+    writers.push_back(std::async(std::launch::async, [&, i] {
+      appendUpload(outputs[i], remainder);
+      outputs[i].seal();
+      outputs[i].finish();
+    }));
+  }
+  for (auto& writer : writers) writer.get();
+  for (size_t i = 4; i < outputs.size(); ++i) outputs[i].cancel();
+  outputs.clear();
+  auto stats = workers.stats();
+  EXPECT_EQ(0u, stats.tailBytes);
+  EXPECT_EQ(0u, stats.flightBytes);
+  EXPECT_EQ(objectSinglePutBytes, stats.peakFlightBytes);
+  for (size_t i = 0; i < 4; ++i) {
+    auto object = store.getWhole(std::to_string(i), remainder.size() + 1);
+    ASSERT_TRUE(object);
+    EXPECT_TRUE(object->bytes == "a" + remainder);
+  }
+}
+
+TEST(ObjectUploadTest, FirstPartWaitsForAnAcceptedByteBeyondEightMiB) {
+  RamObjectStore store;
+  auto output = createObject(store, "streaming", UploadLane::BULK);
+  EXPECT_EQ(0u, output.tailCapacity());
+  EXPECT_FALSE(output.firstBegin());
+  std::string data(objectSinglePutBytes, 'a');
+  appendUpload(output, data);
+  EXPECT_EQ(objectSinglePutBytes, output.tailCapacity());
+  EXPECT_EQ(1u, output.writable().size());
+  output.accept(0);
+  EXPECT_FALSE(output.firstBegin());
+  EXPECT_TRUE(store.takeRequests().empty());
+  appendUpload(output, "b");
+  auto began = output.firstBegin();
+  ASSERT_TRUE(began);
+  auto expected = bytes(data);
+  EXPECT_TRUE(bucket_test::poll([&] {
+    return std::ranges::any_of(store.takeRequests(), [&](const auto& request) {
+      return request.operation == RamObjectStore::PUT_PART && request.length == expected.size();
+    });
+  }));
+  EXPECT_FALSE(store.probe("streaming"));
+  output.seal();
+  output.finish();
+  EXPECT_EQ(0u, output.tailCapacity());
+  EXPECT_EQ(began, output.firstBegin());
+  auto result = store.getWhole("streaming", data.size() + 1);
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(data + 'b' == result->bytes);
 }
 
 INSTANTIATE_TEST_SUITE_P(Transport, ObjectStoreWriteTest,

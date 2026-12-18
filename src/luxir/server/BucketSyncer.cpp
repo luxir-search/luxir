@@ -205,7 +205,6 @@ struct GuardedFile {
 struct BucketSyncer::Target {
   std::shared_ptr<ObjectStore> store;
   ObjectDirFactory bucket;
-  UploadBudget buffers;
   ControlExecutor uploads;
   std::string identity; // Bucket and prefix, independent of the endpoint.
   std::string journalName;
@@ -213,7 +212,7 @@ struct BucketSyncer::Target {
   Target(BucketSyncer& syncer, std::stop_token stop)
       : store(syncer.client ? syncer.client : std::make_shared<S3ObjectStore>(syncer.options)),
         bucket(store, "s3", syncer.options.bucket, syncer.prefix, 64ULL << 20, ObjectAccess::PUBLISH, stop),
-        buffers(64ULL << 20, objectSinglePutBytes), uploads(8, 1), identity(syncer.options.bucket + '/' + syncer.prefix),
+        uploads(8, 1), identity(syncer.options.bucket + '/' + syncer.prefix),
         journalName(std::format("bucket-sync-{:016x}.json", XXH3_64bits(identity.data(), identity.size()))) {}
 
   ~Target() {
@@ -454,13 +453,13 @@ struct BucketSyncer::Replica {
           if (source->size() != file->size) throw std::runtime_error("local file size differs from manifest: " + file->name);
           Signal::emit("bucketFileUploading", &syncer, (void*)file, this);
           uploadOrReuseObject(*target.store, target.bucket.objectKey(path, file->name), *source, token,
-              {&target.buffers, file->xxh3, [&](uint64_t count) {
+              {file->xxh3, [&](uint64_t count) {
                 {
                   std::lock_guard lock(syncer.mutex);
                   progress.pending -= count;
                 }
                 if (!registry.touch(snapshot.id)) cancel.request_stop();
-              }, priority});
+              }, priority ? UploadLane::FOREGROUND : UploadLane::BULK});
           {
             std::lock_guard lock(mutex);
             remember(*file);
