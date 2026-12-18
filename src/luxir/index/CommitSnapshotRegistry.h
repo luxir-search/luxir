@@ -67,9 +67,15 @@ private:
   // One deadline for all history imported from disk, set by the first sweep.
   std::optional<Clock::time_point> historyDeadline;
   std::optional<Clock::time_point> nextExpiry; // Lower bound on outstanding holds.
-  // Names whose unlink failed, retried once by the next retire().
+  // Names whose unlink failed, guarded by retirementMutex, each with the
+  // order it was last tried in. A name stays until its unlink succeeds; each
+  // retire() first retries the kUnlinkRetriesPerRetire least recently tried.
+  // Bounded so a dead store cannot grow it; a writer's open sweep finds what
+  // did not fit.
   static constexpr size_t kMaxUnlinkRetries = 4096;
-  std::vector<std::string> unlinkFailures;
+  static constexpr size_t kUnlinkRetriesPerRetire = 64;
+  boost::unordered_flat_map<std::string, uint64_t> unlinkFailures;
+  uint64_t unlinkTries = 0;
   bool closed = false;
   std::map<CommitId, Pin> pins;
   // The current snapshot's descriptors by name, rebuilt once per publication
@@ -91,9 +97,12 @@ private:
   void enforceBudgetLocked(std::vector<std::string>& retired);
   decltype(pins)::iterator oldestReclaimableLocked();
   void unlink(std::span<const std::string> names) noexcept;
-  // recordFailures: remember a failed unlink for the next retire() (only for
-  // callers that hold no registry lock).
-  void unlinkFiles(std::span<const std::string> names, bool recordFailures = false) noexcept;
+  // The current snapshot's files by name. Caller holds mutex.
+  auto currentFilesLocked() -> const decltype(indexedFiles)&;
+  // A retirement's unlinks, after a bounded share of the recorded failures.
+  void unlinkRetired(std::vector<std::string>& retired) noexcept;
+  // Records failures for later retirements. Callers hold retirementMutex.
+  void unlinkFiles(std::span<const std::string> names) noexcept;
   void notifyChange() noexcept;
   void retireUnreferenced(std::span<const Directory::FileInfo> listing);
   Clock::time_point retentionDeadline();
