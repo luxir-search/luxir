@@ -41,6 +41,9 @@
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
+#include "test/GrpcClient.h"
+#include "luxir/server/GRPCServer.h"
+#include <grpcpp/grpcpp.h>
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
 #include "test/SignalGate.h"
@@ -3245,6 +3248,130 @@ TEST_F(IndexWriterTest, abortedFlushFailsWriter) {
   CollectionHelper::UpdateBuilder commit;
   commit.commit();
   EXPECT_FALSE(helper.submit(commit).success);
+}
+
+TEST_F(IndexWriterTest, soleFailedFlushRunsNoCommit) {
+  using namespace luxir::test;
+  for (bool ambiguous : {false, true}) {
+    SCOPED_TRACE(ambiguous);
+    LuxirNode node;
+    CollectionHelper helper(node);
+    auto iw = helper.getIndexWriter();
+    auto before = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(before);
+    {
+      Signal::listen("postingsBeforeCollapse", [=](void*, void*, void*) -> void* {
+        if (ambiguous) throw PublicationOutcomeUnknown("injected file PUT outcome");
+        throw FileIOException("injected file write failure");
+      });
+      auto unlisten = scope_guard([] { Signal::unlisten("postingsBeforeCollapse"); });
+      auto rejected = helper.indexAll({flatdoc("id", "failed")}, UpdateMessage::COMMIT, 1);
+      EXPECT_FALSE(rejected.success);
+      EXPECT_FALSE(rejected.commit);
+      EXPECT_EQ(ambiguous ? "publication_unknown" : "internal", rejected.error_code);
+    }
+    auto after = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(after);
+    EXPECT_EQ(before->bytes, after->bytes);
+    EXPECT_FALSE(iw->isClosed());
+    auto next = helper.index(flatdoc("id", "next"), UpdateMessage::COMMIT);
+    ASSERT_TRUE(next.success);
+    EXPECT_TRUE(next.commit);
+    EXPECT_EQ(std::multiset<std::string>{"next"}, publishedIds(helper));
+  }
+}
+
+TEST_F(IndexWriterTest, failingFlushDuringCommitAdoption) {
+  using namespace luxir::test;
+  for (bool disown : {false, true}) {
+    SCOPED_TRACE(disown);
+    LuxirNode node;
+    CollectionHelper helper(node);
+    auto iw = helper.getIndexWriter();
+    ASSERT_TRUE(helper.index(flatdoc("id", "acked")).success);
+    SignalGate flush("postingsBeforeCollapse", 1, 1, nullptr, true);
+    SignalGate adopting("commitWaitingForMerges", 1, 1, nullptr, disown);
+    iw->releaseInverter(iw->obtainInverter(), true);
+    auto commit = std::async(std::launch::async, [&] {
+      CollectionHelper::UpdateBuilder empty;
+      return helper.submit(empty.commit(true));
+    });
+    auto unblock = scope_guard([&] { flush.open(); adopting.open(); });
+    ASSERT_TRUE(flush.wait());
+    ASSERT_TRUE(adopting.wait());
+    flush.open();
+    adopting.open();
+    auto rejected = commit.get();
+    EXPECT_FALSE(rejected.success);
+    EXPECT_FALSE(rejected.commit);
+    iw->testDrain();
+    EXPECT_TRUE(iw->isClosed());
+  }
+}
+
+TEST_F(IndexWriterTest, failedFlushCauseIsPrivateOnLaterRpc) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.index(flatdoc("id", "acked")).success);
+  Signal::listen("postingsBeforeCollapse", [](void*, void*, void*) -> void* {
+    throw PublicationOutcomeUnknown("injected PUT of private/prefix/file");
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("postingsBeforeCollapse"); });
+  auto rejected = helper.indexAll({}, UpdateMessage::COMMIT);
+  ASSERT_FALSE(rejected.success);
+  EXPECT_FALSE(rejected.commit);
+  EXPECT_EQ("publication_unknown", rejected.error_code);
+  EXPECT_FALSE(rejected.error_message.contains("private/prefix/file"));
+
+  GRPCServer server(node, 2);
+  std::thread serving([&] { server.run(); });
+  auto shutdown = scope_guard([&] { server.shutdown(); serving.join(); });
+  ASSERT_TRUE(server.waitForStart());
+  auto channel = grpc::CreateChannel("localhost:" + std::to_string(server.getPort()), grpc::InsecureChannelCredentials());
+  grpc::ClientContext context;
+  Reply<api::UpdateResponse> reply;
+  CollectionHelper::UpdateBuilder next;
+  auto status = hppUnaryCall(channel.get(), rpc::Update, &context, next.add(flatdoc("id", "next")).finish(), &reply);
+  EXPECT_FALSE(status.ok());
+  EXPECT_TRUE(status.error_message().contains("a flush lost acknowledged updates"));
+  EXPECT_FALSE(status.error_message().contains("private/prefix/file"));
+}
+
+TEST_F(IndexWriterTest, commitAdoptsCleanupOfRejectedRequest) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  SignalGate cleanup("beforeFlushInstall", 1, 1);
+  ProbeUpdate rejected;
+  rejected.commit = UpdateMessage::COMMIT;
+  rejected.body = [&] {
+    auto& inverter = iw->obtainInverter(rejected.updateVersion);
+    auto failure = std::make_exception_ptr(FileIOException("injected failed update"));
+    inverter.fail(failure);
+    iw->releaseInverter(inverter, true);
+    std::rethrow_exception(failure);
+  };
+  ASSERT_TRUE(completes(rejected, *iw));
+  ASSERT_TRUE(rejected.result.errored());
+  EXPECT_FALSE(rejected.resultingCommit);
+  ASSERT_TRUE(cleanup.wait());
+
+  SignalGate adopted("commitWaitingForMerges");
+  auto commit = std::async(std::launch::async, [&] {
+    CollectionHelper::UpdateBuilder next;
+    return helper.submit(next.add(flatdoc("id", "next")).commit(true));
+  });
+  auto unblock = scope_guard([&] { cleanup.open(); });
+  ASSERT_TRUE(adopted.wait());
+  EXPECT_EQ(std::future_status::timeout, commit.wait_for(std::chrono::seconds::zero()));
+  cleanup.open();
+  auto result = commit.get();
+  EXPECT_TRUE(result.success);
+  EXPECT_TRUE(result.commit);
+  EXPECT_FALSE(iw->isClosed());
+  EXPECT_EQ(std::multiset<std::string>{"next"}, publishedIds(helper));
 }
 
 // A request failing on an inverter only it used loses no acknowledged work.

@@ -341,6 +341,17 @@ segment's candidates cover at least half of its column's chunks, the rescore
 reads them window by window, as a scan does, instead of vector by vector.
 These settings never change results.
 
+IVF vector overlays on cached storage are never pinned whole and hold no pins
+between queries, so the cache can be smaller than the overlays. A kNN query
+reads the FAISS headers and list sizes of all the overlays it searches in one
+read round, then each search round reads the inverted lists it probes, of every
+segment, in one read round, released once they are scanned. A round whose lists
+span more than `--knn.list-round-bytes` (default `64MB`, counted in whole 64 KiB
+cache chunks, at least one scan unit) reads them in consecutive rounds of at
+most that much, releasing each before the next. The setting never changes
+results. The FAISS header (centroids and codebooks) of each searched overlay is
+still decoded onto the heap and kept with the segment.
+
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older
 commit gets a full window. It defaults to 0 on exclusive stores and 300000
