@@ -146,8 +146,18 @@ void registerBuiltinStorage(StorageRegistry& registry) {
   });
   registry.addBackend("s3", [](const StorageContext& ctx) {
     auto options = readS3Options(ctx.params);
+    bool write = ctx.params.getBool("write", false);
+    if (write && (ctx.config.read_only || !ctx.config.replication.source.empty() || ctx.config.bucket_sync.enabled())) {
+      throw std::invalid_argument("direct object writing cannot be combined with read-only, following, or bucket sync");
+    }
+    if (write && (ctx.config.node.id.empty() || ctx.config.node.random)) {
+      throw std::invalid_argument("direct object writing requires a stable node.id");
+    }
     auto store = std::make_shared<S3ObjectStore>(std::move(options));
-    return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::string(ctx.params.getString("prefix")));
+    auto prefix = std::string(ctx.params.getString("prefix"));
+    if (!write) return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix));
+    return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix),
+        ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir);
   });
   registry.addBackend("shared_fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (!ctx.config.replication.source.empty()) throw std::invalid_argument("shared_fs cannot run as a follower");

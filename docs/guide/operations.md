@@ -117,7 +117,7 @@ outside the layers. The effective stack is logged at startup as
 positional `ReadSource` operations; the image and scope layer supplies reader
 views and pinning. See [reading files in a storage plugin](../dev/plugins.md#reading-files).
 
-### S3 (experimental, read-only)
+### S3 readers (experimental)
 
 Use `--read-only --store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
 over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
@@ -131,6 +131,20 @@ Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
 `s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
+
+### Direct S3 writer (experimental)
+
+Use `--store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
+with `--store.option s3.write=true` and a stable `--node.id`. Use a fresh bucket
+prefix and the same node id when reopening it. Keep bucket sync and followers
+on separate storage. `--store.data-dir` holds disposable node-private scratch.
+The index and its authoritative metadata live in the bucket.
+
+An ordinary commit returns after the conditional STATE update. Search the
+prefix from an independent read-only node after it refreshes. Set
+`store.retention-ms` on the writer at least as high as the readers' retention.
+This slice limits each physical segment file to 8 MiB. The credentials need
+conditional writes and delete permissions in addition to read and list.
 
 ### Bucket sync (experimental)
 

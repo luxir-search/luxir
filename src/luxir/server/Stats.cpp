@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/object/ObjectDirectory.h"
 #include "Stats.h"
 #include "BucketSyncer.h"
 #include "luxir/query/QueryStats.h"
@@ -370,6 +371,9 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
       auto cleanup = syncer->cleanupStatus();
       response.bucket_cleanup = api::BucketCleanupStatus{
           cleanup.removed, cleanup.bytes, api::build::arenaStr(resource, cleanup.error)};
+    }
+    if (auto* object = node.collections().storage().find<ObjectDirFactory>(); object && object->writesIndex()) {
+      response.object_retirement_dropped = object->droppedRetirementHints();
     }
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,

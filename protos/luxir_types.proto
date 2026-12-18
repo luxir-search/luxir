@@ -2050,6 +2050,8 @@ message StatsResponse {
   ScrubStats scrub = 14;
   BucketSyncStatus bucket_sync = 16;
   BucketCleanupStatus bucket_cleanup = 17;
+  // Node-wide dropped retirement hints on a direct bucket writer.
+  optional uint64 object_retirement_dropped = 18;
   // Node scope only. Set when the previous process on this data directory did
   // not shut down cleanly, until a later start follows a clean shutdown.
   UncleanExitStats unclean_exit = 30;

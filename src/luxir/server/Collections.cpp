@@ -196,9 +196,10 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
     factory = storage.makeLayer(layer, std::move(factory), {config, readers.back(), [this] { return reclaimStorage(); }});
   }
   for (const auto& reader : readers) reader.rejectUnknown();
-  if (factory->find<ObjectDirFactory>()) {
-    if (!config.read_only || !factory->find<CacheDirFactory>()) {
-      throw std::invalid_argument("object storage requires read-only mode and the cache storage layer");
+  auto* objectStore = factory->find<ObjectDirFactory>();
+  if (objectStore) {
+    if ((!config.read_only && !objectStore->writesIndex()) || !factory->find<CacheDirFactory>()) {
+      throw std::invalid_argument("object storage requires the cache layer and read-only mode or s3.write=true");
     }
     if (verifyOnOpen || config.store.scrub_interval_s) {
       throw std::invalid_argument("full verification and scrub are unavailable on object storage");
@@ -230,6 +231,10 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
       if (i == 0) TenantCatalog::initialize(*factory, false);
       else initialTenants = TenantCatalog::tenants(*factory);
     });
+  } else if (objectStore && objectStore->writesIndex()) {
+    objectStore->reservePrefix("direct:" + config.node.id);
+    TenantCatalog::initialize(*factory, true, ObjectDirFactory::writerReservation);
+    objectStore->proveWriterConditions();
   } else TenantCatalog::initialize(*factory, !config.read_only);
   LOG_INFO("storage: {}", factory->describe());
 }
@@ -303,25 +308,23 @@ void Collections::refreshShared(bool startup) {
       auto& storage = catalog(name.tenant);
       auto transition = storage.transition();
       current = map.get(name);
-      auto selection = storage.find(name.name);
       auto shard = current ? current->getShard() : nullptr;
-      if (!selection || selection->state != "active" || selection->node != config.node.id) {
-        if (shard) shard->getReaderManager().close();
-        continue;
-      }
-      auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
-      if (!previous || previous->id.incarnation != selection->id) {
-        if (shard) shard->getReaderManager().close();
-        continue;
-      }
-      if (current->isFailed()) continue;
+      if (!shard || current->isFailed()) continue;
       auto& registry = shard->getSnapshots();
+      auto previous = registry.snapshot();
       auto selected = [&] {
-        auto confirmed = storage.find(name.name);
-        return confirmed && confirmed->state == "active" && confirmed->id == selection->id
-            && confirmed->node == config.node.id && map.get(name) == current;
+        auto confirmed = storage.findForWriter(name.name);
+        if (map.get(name) != current) return false;
+        if (previous && confirmed && confirmed->state == "active" && confirmed->id == previous->id.incarnation
+            && confirmed->node == config.node.id) return true;
+        current->fail("collection binding no longer belongs to this writer");
+        registry.readers.close();
+        return false;
       };
+      if (!selected()) continue;
       if (!registry.refreshShared(started, selected, true)) registry.readers.observationFailed();
+    } catch (const NodeSupersededError& e) {
+      if (current) current->fail(e.what());
     } catch (const std::exception& e) {
       if (current && current->getShard()) current->getReaderManager().observationFailed();
       LOG_WARN("Shared-store observation of '{}' failed: {}", name.label(), e.what());
@@ -703,8 +706,7 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
     bytes = cacheBytes(name);
   }
   col->shard->snapshots = std::make_unique<CommitSnapshotRegistry>(*col->shard->dir,
-      FilterCacheConfig{.maxBytes = bytes}, CommitSnapshotRegistry::Clock::now, schemas, name.tenant,
-      factory->retention);
+      FilterCacheConfig{.maxBytes = bytes}, now, schemas, name.tenant, factory->retention);
   col->shard->getReaderManager().metrics = metrics;
   col->shard->getReaderManager().logName = name.label();
   if (factory->freshness.enabled()) col->shard->getReaderManager().enableFreshness(factory->freshness, now);
@@ -727,12 +729,17 @@ void Collections::observe(const CollectionId& name, Collection& collection) {
     auto started = now();
     auto& registry = collection.getShard()->getSnapshots();
     auto snapshot = registry.snapshot();
+    bool writer = collection.getShard()->getIndexWriter() != nullptr;
     auto selected = [&] {
-      auto entry = catalog(name.tenant).find(name.name);
-      return entry && entry->state == "active" && entry->id == snapshot->id.incarnation
-          && (config.read_only || entry->node == config.node.id);
+      auto& storage = catalog(name.tenant);
+      auto entry = writer ? storage.findForWriter(name.name) : storage.find(name.name);
+      bool match = entry && entry->state == "active" && entry->id == snapshot->id.incarnation
+          && (!writer || entry->node == config.node.id);
+      if (writer && !match) throw WriterSupersededError();
+      return match;
     };
-    if (!registry.refreshShared(started, selected, collection.getShard()->getIndexWriter() != nullptr)) {
+    if (writer) selected();
+    if (!registry.refreshShared(started, selected, writer)) {
       registry.readers.observationFailed();
     }
   }
@@ -803,7 +810,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
                                                    std::optional<TenantCatalog::Entry> entry) {
   auto& storage = catalog(name.tenant);
   bool reserved = entry && entry->state == "reserved";
-  if (!entry) entry = storage.find(name.name);
+  if (!entry) entry = storage.findForWriter(name.name);
   while (!entry) {
     try {
       auto id = storage.reserve(name.name, {}, true);
@@ -811,7 +818,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
       reserved = true;
     } catch (const CollectionExistsError&) {
       // Another node can win the default collection or first-use create.
-      entry = storage.find(name.name);
+      entry = storage.findForWriter(name.name);
       continue;
     }
   }
@@ -824,7 +831,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   // snapshot requires additional listings of the source and destination.
   WriterOpen opened(*storage.directory(selected), storage.claim(name.name, selected, creating ? "reserved" : "active"));
   if (!creating) selected = recoverWriter(name, storage, selected, opened);
-  auto col = makeCollection(name, storage.directory(selected));
+  auto col = makeCollection(name, storage.directory(selected, factory->find<ObjectDirFactory>() != nullptr));
   CorruptionMarker::Observation observed;
   if (!creating) {
     auto& manifest = opened.manifest;
@@ -1363,6 +1370,7 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
 
 void Collections::detach(const CollectionId& key, std::string_view target) {
   if (config.bucket_sync.enabled()) throw ReadOnlyError("collection detach is unavailable while bucket sync is configured");
+  if (factory->find<ObjectDirFactory>()) throw ReadOnlyError("collection detach is unavailable on a direct bucket writer");
   if (config.read_only || !config.replication.source.empty()) throw ReadOnlyError("cannot detach collections on a read-only node or follower");
   validate(key);
   NodeConfig{std::string(target)}.validate();

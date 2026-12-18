@@ -507,6 +507,10 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.host) hostStats(r, *stats.host);
   if (stats.scrub) scrub(r, *stats.scrub);
   if (stats.bucket_sync) bucketSync(r, *stats.bucket_sync, "luxir_bucket_sync");
+  if (stats.object_retirement_dropped) {
+    r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
+              (double)*stats.object_retirement_dropped);
+  }
   if (const auto& cleanup = stats.bucket_cleanup) {
     r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);
     r.counter("luxir_bucket_cleanup_bytes_removed_total", "Bucket bytes removed by cleanup.", (double)cleanup->bytes_removed);

@@ -9,6 +9,9 @@
 
 namespace luxir {
 
+struct ObjectConditionsUnsupported : std::runtime_error { using std::runtime_error::runtime_error; };
+void proveObjectConditions(ObjectStore& store, std::string_view scratchKey, std::stop_token stop = {});
+
 constexpr uint64_t objectSinglePutBytes = 8ULL << 20;
 
 // Bounds the bytes that concurrent uploads hold. A buffer larger than the limit is
