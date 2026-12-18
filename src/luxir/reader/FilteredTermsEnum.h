@@ -11,6 +11,7 @@
 
 #include "ScanAllowance.h"
 #include "TermsEnum.h"
+#include "luxir/store/RequestCheckpoint.h"
 #include "luxir/util/screaming.h"
 
 namespace luxir {
@@ -33,10 +34,19 @@ protected:
   // Dictionary terms classified so far, accepted or not.
   int64_t visitedTerms = 0;
   int64_t reported = 0;
-  int64_t sliceEnd = std::numeric_limits<int64_t>::max();
+  // Terms between request checkpoints when no allowance sets the slice.
+  static constexpr int64_t kPollTerms = 4096;
+  int64_t sliceEnd = kPollTerms;
   ScanAllowance* allowance = nullptr;
 
+  // Every slice of visited terms is a request checkpoint, and a charge to the
+  // allowance when there is one.
   bool extendSlice() {
+    checkRequest();
+    if (allowance == nullptr) {
+      sliceEnd = visitedTerms + kPollTerms;
+      return true;
+    }
     int64_t next = allowance->charge(visitedTerms - reported);
     reported = visitedTerms;
     sliceEnd = visitedTerms + next;
@@ -66,7 +76,7 @@ public:
   // Install before the first next(); a null source leaves the scan unlimited.
   void setAllowance(ScanAllowance* source) {
     allowance = source;
-    sliceEnd = source ? 0 : std::numeric_limits<int64_t>::max();
+    sliceEnd = source ? 0 : kPollTerms;
   }
   bool stoppedAtVisitLimit() const { return stoppedAtLimit; }
   int64_t termsVisited() const { return visitedTerms; }

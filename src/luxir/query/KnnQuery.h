@@ -34,6 +34,7 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include "Query.h"
+#include "luxir/store/RequestCheckpoint.h"
 #include "KnnIntervalCollector.h"
 #include "KnnPlanner.h"
 #include "RaBitQScorer.h"
@@ -2365,6 +2366,7 @@ public:
           }
         };
         for (size_t list = 0; list < listIds.size(); list++) {
+          pollRequest();
           auto id = listIds[list];
           if (id < 0) continue;
           auto listRows = lists.ids32((size_t)id);
@@ -2740,7 +2742,9 @@ public:
         int64_t first = probeRank(1), second = probeRank(3);
         ahead.probe({first, second});
         int64_t pos = 0;
+        RequestPoll poll;
         domain->forEach([&](int32_t doc) LUXIR_INLINE {
+          poll.tick();
           if constexpr (Sparse) sparseMaps++;
           ahead.sparseAt(pos, count, [&](int64_t p) {
             int32_t aheadDoc;
@@ -2822,7 +2826,9 @@ public:
           MonoReader::BulkValues owners(*v2d.mono);
           owners.next();
           int64_t rank = 0;
+          RequestPoll poll;
           while (rank < numVectors) {
+            poll.tick();
             int32_t doc = (int32_t)owners.value();
             int64_t end = rank;
             do {
@@ -2837,7 +2843,9 @@ public:
         } else {
           // Single-valued ranks are one-vector runs. Exclude pooled ranks
           // before paying for the sparse rank-to-doc select.
+          RequestPoll poll;
           for (int64_t rank = 0; rank < numVectors; rank++) {
+            poll.tick();
             readAhead(rank);
             if (pooledInRun(elig, rank, rank + 1)) continue;
             if constexpr (Sparse) sparseMaps++;
@@ -2866,7 +2874,9 @@ public:
           ScanWindows vectors(vr, expected);
           vectors.readAhead(ahead);
           int64_t scored = 0, visits = 0;
+          RequestPoll poll;
           auto visit = [&](int32_t unit) {
+            poll.tick();
             visits++;
             auto family = families.seek(unit);
             auto [begin, end] = values.range(family.first, family.end);

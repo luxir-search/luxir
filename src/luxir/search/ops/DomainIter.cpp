@@ -62,6 +62,7 @@ OrdValueBatches::OrdValueBatches(DocSet* domain, const OrdColReader& column,
 }
 
 bool OrdValueBatches::next(Batch& batch) {
+  pollRequest();
   batch.size = 0;
   switch (walk) {
     case Walk::DOCID_ARRAY: fillDocIdArray(batch); break;
