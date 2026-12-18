@@ -6,6 +6,10 @@
 
 #include <gtest/gtest.h>
 
+#include <xxhash.h>
+
+#include "luxir/reader/Postings.h"
+#include "luxir/store/OutputStream.h"
 #include "luxir/source/SourceFormat.h"
 #include "luxir/source/SourceMap.h"
 #include "luxir/store/Manifest.h"
@@ -101,6 +105,27 @@ TEST(SourceFormatHardening, pendingBytesFollowTheBuffers) {
   EXPECT_GE(writer.pendingBytes(), empty + 4000);
 }
 
+// A file name longer than the bytes left once its length varint is read must
+// be refused, though the checksum is valid.
+TEST(SourceMapRead, fileNameLengthPastTheBodyIsRefused) {
+  RAMDir dir;
+  std::string out(Postings::LUXIR_HEADER);
+  uint64_t format = 3;
+  out.append((const char*)&format, sizeof(format));
+  out += varint(1) + varint(0) + varint(1);  // one file, no runs, a name of one byte that is not there
+  uint64_t sum = XXH3_64bits(out.data(), out.size());
+  out.append((const char*)&sum, sizeof(sum));
+  Directory::FileCreateOptions options;
+  options.expectedSize = out.size();
+  auto file = dir.createFile("s01.1__S01", options);
+  ASSERT_TRUE(file);
+  OutputStream stream(file.get());
+  stream.write(out.data(), out.size());
+  stream.close();
+  dir.finishFile(*file);
+  EXPECT_THROW(SourceMap::read(dir, "s01.1__S01", 4), std::runtime_error);
+}
+
 TEST(SourceMapRead, rejectsARunPastItsFilesRecords) {
   RAMDir dir;
   SourceMap ok, past;
@@ -110,6 +135,84 @@ TEST(SourceMapRead, rejectsARunPastItsFilesRecords) {
   past.write(dir, "s02.1__S01", nullptr, nullptr);
   EXPECT_EQ(1u, SourceMap::read(dir, "s01.1__S01", 4).runs.size());
   EXPECT_THROW(SourceMap::read(dir, "s02.1__S01", 4), std::runtime_error);
+}
+
+TEST(SourceMapRead, replaceSplitsRunsAndKeepsVersions) {
+  RAMDir dir;
+  SourceMap map;
+  uint32_t base = map.fileIndex({"v01.1", 5, 100});
+  map.addRun(0, 5, base, 0);
+  uint32_t patch = map.fileIndex({"v02.1", 2, 100});
+  map.replace(2, patch, 1, 9);
+  map.replace(4, patch, 0, 8);
+  map.replace(2, patch, 0, 10);  // again: the newest record and version win
+  ASSERT_EQ(4u, map.runs.size());
+  uint32_t file = 0, ordinal = 0;
+  ASSERT_TRUE(map.locate(1, file, ordinal));
+  EXPECT_EQ(base, file);
+  EXPECT_EQ(1u, ordinal);
+  ASSERT_TRUE(map.locate(3, file, ordinal));
+  EXPECT_EQ(3u, ordinal);
+  ASSERT_TRUE(map.locate(2, file, ordinal));
+  EXPECT_EQ(patch, file);
+  EXPECT_EQ(0u, ordinal);
+  map.write(dir, "s01.1__S02", nullptr, nullptr);
+  auto read = SourceMap::read(dir, "s01.1__S02", 5);
+  EXPECT_EQ(10u, read.version(2));
+  EXPECT_EQ(8u, read.version(4));
+  EXPECT_EQ(0u, read.version(3));
+  // Replacing every doc of the first file leaves it unreferenced.
+  for (int32_t doc : {0, 1, 3}) read.replace(doc, 1, 0, 11);
+  read.dropUnreferencedFiles();
+  ASSERT_EQ(1u, read.files.size());
+  EXPECT_EQ("v02.1", read.files[0].name);
+  EXPECT_THROW(SourceMap::read(dir, "s01.1__S02", 2), std::runtime_error);  // a version past maxDoc
+}
+
+// Every other doc of a 10,000-doc segment patched once, across five commit
+// files: the map round-trips, and its runs and versions take a few bytes each.
+TEST(SourceMapRead, scatteredPatchesRoundTripCompactly) {
+  RAMDir dir;
+  constexpr int32_t kDocs = 10000;
+  SourceMap map;
+  map.addRun(0, kDocs, map.fileIndex({"v01.1", (uint32_t)kDocs, 1 << 20}), 0);
+  std::vector<SourceReplacement> replaced;
+  for (int32_t doc = 0, n = 0; doc < kDocs; doc += 2, n++) {
+    uint32_t commit = (uint32_t)(n % 5);
+    uint32_t file = map.fileIndex({"v0" + std::to_string(2 + commit) + ".1", kDocs / 10, 1 << 16});
+    replaced.push_back({doc, file, (uint32_t)(n / 5), 1000 + commit});
+  }
+  map.replace(replaced);
+  std::vector<FileDescriptor> descriptors;
+  map.write(dir, "s01.1__S02", nullptr, &descriptors);
+  // Under a quarter of fixed-width entries (16 bytes a run, 12 a version).
+  EXPECT_LT(descriptors.front().size, (map.runs.size() * 16 + map.versions.size() * 12) / 4);
+  auto read = SourceMap::read(dir, "s01.1__S02", kDocs);
+  ASSERT_EQ(map.files.size(), read.files.size());
+  ASSERT_EQ(map.runs.size(), read.runs.size());
+  for (size_t i = 0; i < map.runs.size(); i++) {
+    EXPECT_EQ(map.runs[i].docStart, read.runs[i].docStart);
+    EXPECT_EQ(map.runs[i].count, read.runs[i].count);
+    EXPECT_EQ(map.runs[i].file, read.runs[i].file);
+    EXPECT_EQ(map.runs[i].ordinal, read.runs[i].ordinal);
+  }
+  EXPECT_EQ(map.versions, read.versions);
+  EXPECT_EQ(1003u, read.version(6));
+  EXPECT_EQ(0u, read.version(7));
+}
+
+TEST(SourceMapRead, replaceKeepsRunsOrderedAcrossGaps) {
+  SourceMap map;
+  uint32_t base = map.fileIndex({"v01.1", 6, 100});
+  map.addRun(0, 2, base, 0);
+  map.addRun(4, 2, base, 4);
+  uint32_t patch = map.fileIndex({"v02.1", 3, 100});
+  SourceReplacement replaced[] = {{1, patch, 0, 5}, {3, patch, 1, 5}, {7, patch, 2, 5}};
+  map.replace(replaced);
+  std::vector<int32_t> starts;
+  for (const auto& run : map.runs) starts.push_back(run.docStart);
+  EXPECT_EQ((std::vector<int32_t>{0, 1, 3, 4, 7}), starts);
+  EXPECT_EQ(1, map.runs[1].count);  // docs 1 and 3 hold consecutive ordinals but are not adjacent
 }
 
 TEST(SourceFiles, namesAreStrict) {

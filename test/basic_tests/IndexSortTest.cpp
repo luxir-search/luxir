@@ -1429,7 +1429,7 @@ TEST_F(IndexSortTest, ordinaryCompactionChargesOnlyOneSourceMapWireView) {
   auto& h = *fs.helper;
   auto w = h.getIndexWriter();
   setSchema(h, R"({"stored_resources":{"_source_":{"min_file_bytes":0}}})");
-  // Three times the combined wire size must also admit the ordinary field lane.
+  // Three times the combined map size must also admit the ordinary field lane.
   constexpr int rows = 32768;
   CollectionHelper::UpdateBuilder deletes;
   for (auto prefix : {"a", "b"}) {
@@ -1450,7 +1450,7 @@ TEST_F(IndexSortTest, ordinaryCompactionChargesOnlyOneSourceMapWireView) {
   ASSERT_TRUE(h.submit(deletes.commit(true)).success);
   auto info = readDurableIndexInfo(w->dir);
   ASSERT_EQ(2u, info->segments.size());
-  int64_t wire = 0;
+  int64_t wire = 0, decoded = 0;
   for (const auto& seg : info->segments) {
     auto name = Postings::getSourceMapFileName(Postings::segmentKey(seg.seg_id, seg.creator_epoch), seg.source_gen);
     auto file = w->dir.openFile(name);
@@ -1458,8 +1458,10 @@ TEST_F(IndexSortTest, ordinaryCompactionChargesOnlyOneSourceMapWireView) {
     ASSERT_EQ(rows, SourceMap::read(*file, name, seg.max_doc).runs.size());
     ASSERT_EQ(1, seg.live_docs);
     wire += file->size();
+    decoded += rows * (int64_t)sizeof(SourceRun);
   }
-  auto cap = 3 * wire;
+  // The delta-coded wire is smaller than the decoded runs, so size by both.
+  auto cap = 3 * std::max(wire, decoded);
   h.getNode().getIndexRamBudget().setTotalBytes(cap);
   CollectionHelper::UpdateBuilder request;
   auto result = h.submit(request.commit(true, 1));
