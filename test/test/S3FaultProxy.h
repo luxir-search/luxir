@@ -24,6 +24,13 @@ public:
   void respondAfterApply(unsigned status, std::string body);
   void releaseDelayed();
   void dropConnections(size_t count);
+  struct Counts {
+    size_t puts = 0;
+    size_t gets = 0;
+    size_t heads = 0;
+    size_t lists = 0;
+  };
+  Counts counts() const;
   size_t requests() const;
   size_t connections() const;
   size_t inFlight() const;

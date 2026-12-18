@@ -117,7 +117,7 @@ outside the layers. The effective stack is logged at startup as
 positional `ReadSource` operations; the image and scope layer supplies reader
 views and pinning. See [reading files in a storage plugin](../dev/plugins.md#reading-files).
 
-### S3 (experimental, read-only)
+### S3 readers (experimental)
 
 Use `--read-only --store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
 over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
@@ -131,6 +131,20 @@ Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
 `s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
+
+### Direct S3 writer (experimental)
+
+Use `--store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
+with `--store.option s3.write=true` and a stable `--node.id`. Use a fresh bucket
+prefix and the same node id when reopening it. Keep bucket sync and followers
+on separate storage. `--store.data-dir` holds disposable node-private scratch.
+The index and its authoritative metadata live in the bucket.
+
+An ordinary commit returns after the conditional STATE update. Search the
+prefix from an independent read-only node after it refreshes. Set
+`store.retention-ms` on the writer at least as high as the readers' retention.
+This slice limits each physical segment file to 8 MiB. The credentials need
+conditional writes and delete permissions in addition to read and list.
 
 ### Bucket sync (experimental)
 
@@ -328,6 +342,17 @@ releasing each before the next, which bounds what the rescore pins. Where a
 segment's candidates cover at least half of its column's chunks, the rescore
 reads them window by window, as a scan does, instead of vector by vector.
 These settings never change results.
+
+IVF vector overlays on cached storage are never pinned whole and hold no pins
+between queries, so the cache can be smaller than the overlays. A kNN query
+reads the FAISS headers and list sizes of all the overlays it searches in one
+read round, then each search round reads the inverted lists it probes, of every
+segment, in one read round, released once they are scanned. A round whose lists
+span more than `--knn.list-round-bytes` (default `64MB`, counted in whole 64 KiB
+cache chunks, at least one scan unit) reads them in consecutive rounds of at
+most that much, releasing each before the next. The setting never changes
+results. The FAISS header (centroids and codebooks) of each searched overlay is
+still decoded onto the heap and kept with the segment.
 
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older
@@ -536,8 +561,8 @@ created or none is.
 - The source commits first, and the parts hold exactly that commit. The source
   is not changed: delete it, or keep it, when the parts are in place. Updates
   it accepts after the split began are in no part, so stop writing to it first.
-- Each part receives whole segments, largest first, each to the part with the
-  fewest documents so far. The collection needs at least as many segments with
+- Without a `key`, each part receives whole segments, largest first, each to
+  the part with the fewest documents so far. The collection needs at least as many segments with
   documents as there are parts. Segment files are linked, not copied, on
   backends that support hard links, so a split takes about as long as a commit
   and needs no extra space until the parts merge.
@@ -548,6 +573,26 @@ created or none is.
   ID. Use a segment split for data that is no longer updated (logs, events,
   closed periods), or send each later update or delete to every part.
 - A follower downloads each part in full, since it is a new collection.
+
+With a `key`, each document goes to the part its key value selects, so later
+updates and deletes can be routed to the one part that holds the document:
+
+```sh
+curl -s localhost:9400/collections/_split -d '{"from":"users","parts":4,"key":"id"}'
+```
+
+- The part of a value is `xxh3_64(value) % parts`, with seed 0 over the value's
+  UTF-8 bytes as indexed. Numeric IDs use their canonical string form. Send each
+  later update to `<from>_<part>` (or the `to` name at that position).
+- The key is `id` or a string field. A document with several values goes with
+  its least one; a document without the key goes to the first part.
+- Every segment holding documents of several parts is linked into each of
+  them, with a live-documents file that hides the documents of the other parts.
+  The split itself writes only those files, but until a part rewrites its
+  segments it searches and stores the hidden rows too, and term statistics
+  still count them. Merges skip the largest segments, so reclaim that space
+  with a forced merge of each part once it is in place: an update request with
+  `"commit": {"max_segments": 1}` (see [Visibility and commits](indexing.md#visibility-and-commits)).
 
 ## Visibility policy
 
