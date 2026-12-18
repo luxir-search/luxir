@@ -70,7 +70,7 @@ void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
     try {
       checkPreadOp(task.op, task.file->size());
       if (task.op.length) {
-        if (pool->tryEnqueue(task)) return;
+        if (pool->tryEnqueue(task, &task.op)) return;
         throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
       }
     } catch (...) { error = std::current_exception(); }
@@ -94,7 +94,7 @@ void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
       if (op.length) {
         if (!pool->enqueue([file = file, options = options, op, completion, i]() noexcept {
           (*completion)(i, preadOp(*file, options, op));
-        })) throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
+        }, &op)) throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
         continue;
       }
     } catch (...) { error = std::current_exception(); }

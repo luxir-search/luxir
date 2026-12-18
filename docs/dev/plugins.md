@@ -710,7 +710,8 @@ A source implements:
   readahead). `metadata` means the bytes include structures that readers navigate
   before data, as `isMetadata(PartKind)` classifies them. Use them to order
   or throttle work, for example to send metadata ahead of data and to queue
-  advice behind demand. They never change what must be delivered. A required
+  advice behind demand; `ReadServiceQueue` is the order the built-in pread
+  pool uses. They never change what must be delivered. A required
   read can join advice already in flight, so complete advisory operations like
   any other rather than dropping or parking them.
 - `context`, when not null, is the `ReadContext` of the scope whose read

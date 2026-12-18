@@ -256,7 +256,7 @@ void DelayingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
           --state->active;
         }
         (*completion)(i, failure);
-      })) throw std::system_error(ECANCELED, std::generic_category(), "delaying source is stopping");
+      }, &op)) throw std::system_error(ECANCELED, std::generic_category(), "delaying source is stopping");
       continue;
     } catch (...) { error = std::current_exception(); }
     (*completion)(i, error);

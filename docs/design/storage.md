@@ -174,6 +174,19 @@ operation outstanding per fetch. The shared FS pread pool uses four workers
 and queues ordinary bursts without waiting for a worker slot. It drains
 accepted reads and reports stopping as ECANCELED.
 
+Both queues, the file's queue of fetches in the cache and the pread pool's
+queue of operations (`ReadServiceQueue`), serve required metadata first, then
+required data, then advice. Within a class each `ReadContext` has a lane and
+lanes take turns, so a small read of one request is not queued behind the
+hundreds another request has queued: on a 25 ms source with four workers it
+waits about one operation instead of about 1.6 s. Advice still takes every
+fourth turn while required reads wait, because a required read may join an
+advisory operation already issued. A fetch still queued moves up when a
+required or metadata read joins it. Advice still queued once its context has
+expired is given back unread, since no reader waits on it; the pread pool
+runs any operation whose context has expired first, because it gives the
+operation up without reading.
+
 Within a round, the cache merges each file's missing runs into one fetch, up
 to 4 MiB or the source's smaller preference, across gaps of missing chunks. A
 gap is read through when the merged fetch stays within 1.25 times the bytes it

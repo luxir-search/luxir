@@ -10,13 +10,15 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "ReadServiceQueue.h"
 
 namespace luxir {
 
 // Backend-owned blocking I/O executor. The worker count bounds active I/O; callers budget pending work.
+// Workers take queued work in ReadServiceQueue order. Work with an expired context goes first: a task
+// given a context must give its op up without I/O once that context has expired (ReadContext::check).
 class ReadIOPool {
-  struct Work {
-    Work* next = nullptr;  // Queue link, under State::mutex.
+  struct Work : ReadQueueLink {  // Links under State::mutex.
     virtual ~Work() = default;
     virtual void run() noexcept = 0;  // Takes ownership from the worker.
   };
@@ -35,7 +37,7 @@ class ReadIOPool {
   std::shared_ptr<State> state;
   std::vector<std::thread> workers;
   void stop() noexcept;
-  bool publish(Work* work);  // Takes ownership only on acceptance.
+  bool publish(Work* work, ReadClass cls, const ReadContext* context);  // Takes ownership only on acceptance.
 public:
   explicit ReadIOPool(uint32_t threads);
   ~ReadIOPool();  // Drains accepted work.
@@ -46,15 +48,18 @@ public:
 
   // Consumes task on acceptance. False means the pool is stopping.
   // A refusal or exception leaves task intact. Accepted tasks must not throw.
-  template <class F> bool tryEnqueue(F& task) {
+  // A task for an op takes its place in order of service from the op; others count as required data.
+  template <class F> bool tryEnqueue(F& task, const ReadOp* op = nullptr) {
     static_assert(std::is_nothrow_move_constructible_v<F> && std::is_nothrow_move_assignable_v<F>);
+    ReadClass cls = op ? readClass(*op) : ReadClass::DATA;  // Before the move: op may be in task.
+    const ReadContext* context = op ? op->context : nullptr;
     auto* work = new Task<F>(std::move(task));
     auto restore = [&]() noexcept {
       task = std::move(work->call);
       delete work;
     };
     try {
-      if (publish(work)) return true;
+      if (publish(work, cls, context)) return true;
     } catch (...) {
       restore();
       throw;
@@ -63,7 +68,7 @@ public:
     return false;
   }
 
-  bool enqueue(std::function<void()> task);
+  bool enqueue(std::function<void()> task, const ReadOp* op = nullptr);
 };
 
 } // namespace luxir
