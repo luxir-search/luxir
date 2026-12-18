@@ -113,6 +113,7 @@ void checkCorruptRecord(const EncodedFieldRecord& record, std::vector<uint64_t> 
   }
 
   terms.checkedVlong();  // Trie root.
+  terms.checkedVlong();  // Term directory length.
   terms.checkedVint();  // Dictionary file.
   terms.checkedVlong();  // Dictionary start.
   auto docsStart = record.headerBytes + terms.offset();

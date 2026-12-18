@@ -347,7 +347,8 @@ void bindAggregateOrdinals(const AggregateProgram& program, IndexReader& reader,
   assert(fields.size() == program.producers.size());
   for (size_t i = 0; i < fields.size(); i++) {
     const ValueProgram& input = *program.producers[i].input;
-    if (input.root().type == ValueType::COLUMN_ONLY) {
+    // A value count reads only the column shape, never an ordinal.
+    if (input.root().type == ValueType::COLUMN_ONLY && !program.producers[i].countsColumnValues()) {
       fields[i].ords = (input.root().source ? *input.root().source : reader).getOrdMap(input.root().text).get();
     }
   }
@@ -408,13 +409,21 @@ BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32
     columnType = producer.input->nodes[columnNode].columnType;
     columnScan = bareColumn = true;
   }
+
+  BoundValueCounts* valueCounts = nullptr;
+  if (producer.countsColumnValues()) {
+    valueCounts = bindValueCounts(pool, *producer.input, *values, segment, fields.values,
+                                 producer.resolved.state.distinctTerms, strings);
+    bareColumn = true;
+  }
   BoundValueNode& columnBinding = values->nodes[columnNode];
   return {
       .values = values,
       .producer = &producer,
       .ordMapping = ordMapping,
-      .columnIterator = bareColumn && columnBinding.bulkIterator
+      .columnIterator = bareColumn && !valueCounts && columnBinding.bulkIterator
           ? &*columnBinding.bulkIterator : nullptr,
+      .valueCounts = valueCounts,
       .accumulateRawPoint = producer.resolved.state.accumulateRawPoint,
       .arguments = producer.arguments,
       .producerStateOffset = (uint32_t)sizeof(AggregateFailure)

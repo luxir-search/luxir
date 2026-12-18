@@ -35,9 +35,11 @@
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/geo.h"
 #include "luxir/util/heap.h"
 #include "luxir/store/ScratchBytes.h"
+#include "luxir/util/BackgroundGate.h"
 
 #include <algorithm>
 #include <array>
@@ -268,22 +270,25 @@ class SegmentMerger {
       SerialLane* borrowed = nullptr;
       int64_t logicalBytes = 0;
       int32_t streams = 0;
+      bool helper = false;  // holds a BackgroundGate permit
 
       friend class MergeAdmissionDriver;
 
     public:
       BatchAdmission() = default;
       BatchAdmission(MergeAdmissionDriver& driver, IndexRamBudget::Guard&& guard, SerialLane* borrowed,
-                     int64_t cost, int32_t streams)
-        : driver(&driver), ramGuard(std::move(guard)), borrowed(borrowed), logicalBytes(cost), streams(streams) {}
+                     int64_t cost, int32_t streams, bool helper = false)
+        : driver(&driver), ramGuard(std::move(guard)), borrowed(borrowed), logicalBytes(cost), streams(streams),
+          helper(helper) {}
       BatchAdmission(const BatchAdmission&) = delete;
       BatchAdmission& operator=(const BatchAdmission&) = delete;
 
       BatchAdmission(BatchAdmission&& other) noexcept
         : driver(other.driver), ramGuard(std::move(other.ramGuard)), borrowed(other.borrowed),
-          logicalBytes(other.logicalBytes), streams(other.streams) {
+          logicalBytes(other.logicalBytes), streams(other.streams), helper(other.helper) {
         other.driver = nullptr;
         other.streams = 0;
+        other.helper = false;
       }
 
       BatchAdmission& operator=(BatchAdmission&& other) noexcept {
@@ -294,8 +299,10 @@ class SegmentMerger {
           borrowed = other.borrowed;
           logicalBytes = other.logicalBytes;
           streams = other.streams;
+          helper = other.helper;
           other.driver = nullptr;
           other.streams = 0;
+          other.helper = false;
         }
         return *this;
       }
@@ -326,6 +333,7 @@ class SegmentMerger {
         int32_t releasedStreams = streams;
         driver = nullptr;
         streams = 0;
+        if (std::exchange(helper, false)) BackgroundGate::release();
 
         ramGuard.release();
 
@@ -507,9 +515,16 @@ class SegmentMerger {
             hypotheticalStreams += streams;
             hypotheticalBatches++;
 
+            // A batch beyond the first in flight is a helper: while searches
+            // run it needs a BackgroundGate permit. Refused, admission stops
+            // until a running batch completes and admits again; with none in
+            // flight the next batch needs no permit, so the merge progresses.
+            bool helper = inFlight > 0;
+            if (helper && !BackgroundGate::tryAcquire()) break;
             auto guard = borrow ? std::optional<IndexRamBudget::Guard>(std::in_place, budget, 0)
                                 : budget.tryAcquireGuard(candidate.cost);
             if (!guard) {
+              if (helper) BackgroundGate::release();
               // Pending is longest-work-first.  A RAM-starved candidate consumes
               // virtual stream slots just as if it had admitted, so a cheaper
               // later batch cannot steal the slots being reclaimed for the head
@@ -528,7 +543,8 @@ class SegmentMerger {
             inFlight++;
             inFlightStreams += streams;
             if (borrow) batch.lane->busy = true;
-            admission = BatchAdmission(*this, std::move(*guard), borrow ? batch.lane : nullptr, batch.cost, streams);
+            admission = BatchAdmission(*this, std::move(*guard), borrow ? batch.lane : nullptr, batch.cost, streams,
+                                    helper);
             haveBatch = true;
             admittedAny = true;
             break;
@@ -934,7 +950,7 @@ private:
         // mixed sources would lose the values of the column-only ones.
         if (FieldType::storage(field.record->type) == FieldType::Storage::TERMS
             && !field.record->bytesColumn() != !batch.fields.front().record->bytesColumn()) {
-          throw std::runtime_error(std::format(
+          throw ApiError(ErrorKind::FAILED_PRECONDITION, "mixed_string_storage", std::format(
               "Cannot merge segments that index the string field '{}' with segments that hold it column-only", batch.name));
         }
       }
@@ -993,7 +1009,9 @@ private:
                                     [&](int32_t row) { return seg.isLive(row); });
   }
 
-  static void batchTypeAndFlags(std::span<const MergeFieldInfo> fields, FieldType::Type& type, int32_t& allFlags) {
+  // Over MergeFieldInfo or FieldCostSource: both name the record `record`.
+  template <class Fields>
+  static void batchTypeAndFlags(const Fields& fields, FieldType::Type& type, int32_t& allFlags) {
     type = FieldType::Type::NONE;
     allFlags = 0;
     bool allIndexed = true;
@@ -1190,6 +1208,56 @@ private:
     FieldType::Type type;
     int32_t allFlags;
     batchTypeAndFlags(fields, type, allFlags);
+    bool points = hasOneDimensionalPoints(type, allFlags);
+    std::vector<FieldCostSource> sources;
+    sources.reserve(fields.size());
+    for (const auto& field : fields) {
+      sources.push_back({field.record.get(),
+                         points ? (refine ? survivingPointBound(field) : pointValueBound(field)) : field.record->numValues,
+                         field.seg->postingsReader->maxDoc(), field.seg->arbitrary()});
+    }
+    FieldCostContext context;
+    context.mergedMaxDoc = space.maxDoc;
+    context.rootSpace = space.ordinal == SpaceOrdinal::ROOT;
+    context.rootMaxDoc = root.maxDoc;
+    context.reorder = reorder;
+    context.filesystemTemps = !postingsWriter.getDirectory().privateTemps.empty();
+    if (refine && !context.filesystemTemps && pricesTermDictionary(type, allFlags))
+      context.longestTerm = longestDictionaryTerm(fields);
+    context.ordMapSpillMinBytes = ordMapSpillMinBytes;
+    context.idFilter = postingsWriter.idFilterOptions;
+    return estimateFieldCost(sources, context);
+  }
+
+public:
+  // One source of a field's merge, as its cost estimate sees it.
+  struct FieldCostSource {
+    const DecodedFieldRecord* record;
+    int64_t pointValues;  // point values the merge may emit; numValues bounds them
+    int32_t maxDoc;       // the source's rows in this space
+    bool arbitrary = false;  // its rows land out of source order (an index sort)
+  };
+
+  // Merge-wide inputs to a field's cost.
+  struct FieldCostContext {
+    int64_t mergedMaxDoc = 0;  // the merged row space
+    bool rootSpace = false;
+    int64_t rootMaxDoc = 0;  // merged root rows: a reordered text field's norms
+    bool reorder = false;    // the merge writes rows in a planned order
+    bool filesystemTemps = false;
+    size_t longestTerm = PackedTerm::MAX_LEN;  // bounds the term dictionary trie
+    int64_t ordMapSpillMinBytes = MergeCostModel::ORD_MAP_SPILL_MIN_BYTES;
+    IdFilter::Options idFilter;
+  };
+
+  // RAM a non-stored field's merge holds at its peak, from its sources'
+  // field infos. estimateCost prices a merger's batches with it; merge
+  // selection prices candidates with it before a merger exists.
+  static int64_t estimateFieldCost(std::span<const FieldCostSource> fields, const FieldCostContext& context) {
+    assert(!fields.empty());
+    FieldType::Type type;
+    int32_t allFlags;
+    batchTypeAndFlags(fields, type, allFlags);
     auto storage = FieldType::storage(type);
 
     int64_t numValues = 0;
@@ -1202,27 +1270,25 @@ private:
       ordColumn = ordColumn && mergesOrdColumn(*field.record);
       replay = replay || replaysOrdColumn(*field.record);
       docsWithField += field.record->docsWithField;
-      auto values = field.record->numValues;
-      if (hasOneDimensionalPoints(type, allFlags))
-        values = refine ? survivingPointBound(field) : pointValueBound(field);
+      auto values = hasOneDimensionalPoints(type, allFlags) ? field.pointValues : field.record->numValues;
       numValues += values;
       if (!field.record->points()) {
         synthesizedPointValues += values;
-      } else if (field.seg->arbitrary()) {
+      } else if (field.arbitrary) {
         arbitraryPointValues += values;
       }
     }
     // The field or lexical range adds its posting workspace to this codec cost.
     int64_t reorderBytes = 0;
-    if (reorder) {
-      if (storage == FieldType::Storage::TEXT) reorderBytes = root.maxDoc * MergeCostModel::REORDER_NORM_BYTES;
+    if (context.reorder) {
+      if (storage == FieldType::Storage::TEXT) reorderBytes = context.rootMaxDoc * MergeCostModel::REORDER_NORM_BYTES;
       else if (fields.front().record->numberColumn() || fields.front().record->bytesColumn() || (ordColumn && replay)) {
         for (const auto& field : fields) {
-          auto maxDoc = field.seg->postingsReader->maxDoc();
-          if (field.seg->arbitrary() && field.record->docsWithField < maxDoc)
+          auto maxDoc = field.maxDoc;
+          if (field.arbitrary && field.record->docsWithField < maxDoc)
             reorderBytes += sizeof(int32_t) * (1 + ceilDiv((uint32_t)maxDoc, screaming::BitSet::BUCKET_SIZE));
         }
-      } else reorderBytes = (int64_t)space.maxDoc * MergeCostModel::REORDER_RANK_BYTES;
+      } else reorderBytes = context.mergedMaxDoc * MergeCostModel::REORDER_RANK_BYTES;
     }
     if (fields.front().record->numberColumn()) {
       auto blocks = ceilDiv((uint64_t)numValues, (uint64_t)NumColumnFormat::BLOCK_SIZE);
@@ -1239,6 +1305,9 @@ private:
       if (storage == FieldType::Storage::TERMS) {
         uint64_t plainBytes = 0, entries = 0, inputEntries = 0;
         for (const auto& field : fields) {
+          // Merge selection prices sources the merge may still refuse, among
+          // them indexed strings without the column the others have.
+          if (!field.record->bytesColumn()) continue;
           const auto& column = *field.record->bytesColumn();
           plainBytes += column.plainBytes();
           entries += column.dictionary() ? column.entries : (uint64_t)field.record->numValues;
@@ -1270,8 +1339,8 @@ private:
     }
     int64_t rebuiltBytes = hasGeoPoints(type, allFlags) ? MergeCostModel::geoPointsBytes(numValues)
         : hasRangePoints(type, allFlags) ? MergeCostModel::rangePointsBytes(numValues) : 0;
-    if (type == FieldType::ID && space.ordinal == SpaceOrdinal::ROOT) {
-      rebuiltBytes += (int64_t)IdFilter::buildBytes(postingsWriter.idFilterOptions, (uint64_t)space.maxDoc);
+    if (type == FieldType::ID && context.rootSpace) {
+      rebuiltBytes += (int64_t)IdFilter::buildBytes(context.idFilter, (uint64_t)context.mergedMaxDoc);
     }
 
     int64_t routing = 0;
@@ -1279,12 +1348,12 @@ private:
       uint64_t terms = 0;
       for (const auto& field : fields) terms += field.record->indexedTotals().numTerms;
       auto blocks = ceilDiv(terms, (uint64_t)Postings::TERMS_BLOCK_SIZE);
-      bool filesystem = !postingsWriter.getDirectory().privateTemps.empty();
-      auto length = refine && !filesystem ? longestDictionaryTerm(fields) : PackedTerm::MAX_LEN;
-      routing = 3 * blocks * sizeof(uint64_t) + TrieBuilder::encodedWorkspace(blocks, filesystem, length);
+      routing = 3 * blocks * sizeof(uint64_t)
+          + TrieBuilder::encodedWorkspace(blocks, context.filesystemTemps, context.longestTerm)
+          + TextWriter::DictionaryRouting::guideWorkspace(blocks, context.filesystemTemps, context.longestTerm);
     }
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) && ordColumn) {
-      auto slots = std::max<int64_t>(space.maxDoc, numValues);
+      auto slots = std::max<int64_t>(context.mergedMaxDoc, numValues);
       auto ordPlans = 3 * ((slots + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE)
           * (int64_t)sizeof(OrdColumnFormat::PredictedBlockPlan);
       // Multi-valued columns are replayed from the source columns and hold
@@ -1293,7 +1362,7 @@ private:
         int64_t mapBytes = 0;
         for (const auto& field : fields) mapBytes += (field.record->indexedTotals().numTerms + 1) * sizeof(uint32_t);
         // Spilled maps are mapped page cache; the heap keeps a write buffer each.
-        if (spillsOrdMaps(mapBytes)) {
+        if (context.filesystemTemps && mapBytes >= context.ordMapSpillMinBytes) {
           mapBytes = (int64_t)fields.size() * (int64_t)ScratchFile::DEFAULT_BUFFER_BYTES;
         }
         // Mapped source runs stream directly; only maps and codec plans grow.
@@ -1305,7 +1374,7 @@ private:
       // Single-valued columns hold the term-order -> doc-order transposition
       // in RAM until the postings pass finishes: OrdCollector's
       // ords[mergedMaxDoc] (int32).
-      return (int64_t)space.maxDoc * sizeof(uint32_t) + std::max(routing, ordPlans)
+      return context.mergedMaxDoc * (int64_t)sizeof(uint32_t) + std::max(routing, ordPlans)
           + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
     if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
@@ -1326,6 +1395,7 @@ private:
     return routing + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
   }
 
+private:
   // In postings and values processed. A merged term is a heap step over the
   // sources plus per-term encoding, worth many postings.
   static int64_t estimateWork(std::span<const MergeFieldInfo> fields) {
@@ -1610,13 +1680,15 @@ private:
   // Each term can expand to its fitted bytes plus postings metadata when the
   // output block boundaries differ. Include RAMFile growth, separator strings,
   // routing vectors and the trie being built while all range results are live.
-  static int64_t retainedTermBytes(std::span<MergeFieldInfo*> fields, size_t ranges) {
+  int64_t retainedTermBytes(std::span<MergeFieldInfo*> fields, size_t ranges) const {
     int64_t terms = 0;
     for (const auto* field : fields) terms += field->record->indexedTotals().numTerms;
     int64_t blocks = terms / Postings::TERMS_BLOCK_SIZE + (int64_t)ranges;
+    bool filesystem = !postingsWriter.getDirectory().privateTemps.empty();
     return 2 * terms * (PackedTerm::MAX_BYTES + 64)
         + blocks * (PackedTerm::MAX_BYTES * 32 + 512)
-        + (int64_t)ranges * (RAMFile::START_BUFFER_SIZE + 2048);
+        + (int64_t)ranges * (RAMFile::START_BUFFER_SIZE + 2048)
+        + TextWriter::DictionaryRouting::guideWorkspace(blocks, filesystem, PackedTerm::MAX_LEN);
   }
 
   static int64_t sourceTermBlocks(std::span<MergeFieldInfo*> fields) {
@@ -2417,7 +2489,7 @@ private:
       OutputStream& termsOut = *termsStream;
       std::vector<field_parts::TermRun> runs;
       std::string firstTerm;
-      TextWriter::DictionaryTrie trieBuilder(merger.postingsWriter);
+      TextWriter::DictionaryRouting routing(merger.postingsWriter);
       std::string previousLastTerm;
       int64_t termOrd = 0;
       int32_t blockOrd = 0;
@@ -2436,16 +2508,18 @@ private:
         if (!Postings::fitsTermBlocks(blockOrd, result.nBlocks)) {
           throw std::length_error(Postings::TERM_BLOCK_LIMIT_ERROR);
         }
+        auto start = termsOut.size();
         if (blockOrd != 0) {
-          trieBuilder.add(TextWriter::separatorKey(previousLastTerm, result.firstTerm),
-                          (uint32_t) blockOrd);
+          routing.add(TextWriter::separatorKey(previousLastTerm, result.firstTerm), (uint32_t)blockOrd, start);
         } else {
+          routing.add({}, 0, start);
           firstTerm = std::move(result.firstTerm);
         }
         assert((uint32_t)result.nBlocks == Postings::termBlockCount(result.nTerms));
         assert(result.separatorKeys.size() == (size_t) result.nBlocks - 1);
         for (size_t i = 0; i < result.separatorKeys.size(); i++) {
-          trieBuilder.add(result.separatorKeys[i], (uint32_t) blockOrd + (uint32_t) i + 1);
+          routing.add(result.separatorKeys[i], (uint32_t)blockOrd + (uint32_t)i + 1,
+                      start + result.termBlockOffsets[i + 1]);
         }
 
         assert(result.dictionaryBytes == output.termsFile.size());
@@ -2463,8 +2537,8 @@ private:
       if (termOrd == 0) {
         merger.postingsWriter.finishNonemptyStream(std::move(termsStream));
       } else {
-        assert(blockOrd == (int32_t) trieBuilder.blockCount());
-        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0, trieBuilder,
+        assert(blockOrd == (int32_t) routing.blockCount());
+        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0, routing,
             [&](LinearPack::Writer& offsets) {
               uint64_t start = 0;
               for (const auto& output : outputs) {
@@ -3018,14 +3092,40 @@ private:
       postingsWriter.addStoredField(space.ordinal, name, space.maxDoc, *stored);
   }
 
+  // Whether a sample of the input values (DictionarySample) rejects a merged
+  // dictionary, before one is built. Inputs are sampled one at a time in
+  // input order, deleted values included: they seldom change the verdict, and
+  // skipping them would cost a liveness check per sampled value.
+  template <typename Open>
+  static bool sampleRejectsDictionary(std::span<MergeFieldInfo*> sortedFields, uint64_t inputValues,
+                                      uint64_t inputBytes, Open&& open) {
+    DictionarySample sample(inputValues, inputBytes);
+    if (!sample.active()) return false;
+    uint64_t base = 0;
+    bool sampling = true;
+    for (auto* f : sortedFields) {
+      if (!sampling) break;
+      if (!f || !f->record->bytesColumn()) continue;
+      auto count = (uint64_t)f->record->numValues;
+      auto input = open(*f);
+      sample.forEachRun(base, base + count, [&](uint64_t begin, uint64_t end) {
+        for (auto r = begin; sampling && r < end; r++) {
+          sampling = sample.add(input->column.stringAt(input->column.entryOf((int64_t)(r - base))));
+        }
+      });
+      base += count;
+    }
+    return sample.rejects();
+  }
+
   // Merges string columns into a sorted dictionary when that pays
   // (StringDictionary::pays). A first pass over the merged rows collects the
   // live values' distinct entries and their plain size, reading each input
   // dictionary entry once; a second writes the entries, ordinals and rank
   // indexes. Inputs that stayed plain are tried too: values repeated across
   // small flushes may pay only once merged. Returns nothing, having written
-  // nothing, when the dictionary would not pay, outgrows its limit or looks
-  // near-unique early (StringDictionary::nearUnique): the caller then writes
+  // nothing, when the dictionary would not pay, outgrows its limit or a sample
+  // of the inputs rejects it first (DictionarySample): the caller then writes
   // a plain column.
   std::optional<WrittenColumn<field_parts::BytesColumn>> mergeStrDictionary(
       const Space& space, std::span<MergeFieldInfo*> sortedFields, bool multiValued) {
@@ -3049,6 +3149,9 @@ private:
         return column.multiValued() ? column.getStartEndValueRank(rank) : std::pair{rank, rank + 1};
       }
     };
+    if (sampleRejectsDictionary(sortedFields, inputValues, inputBytes, [](MergeFieldInfo& f) { return std::make_unique<Input>(f); })) {
+      return {};
+    }
     std::vector<std::unique_ptr<Input>> inputs(space.segs.size());
     // An input dictionary entry's insertion id, filled when the entry is first seen.
     constexpr uint32_t UNSEEN = UINT32_MAX;
@@ -3088,7 +3191,6 @@ private:
         } else if (!dictionary.add(input.column.stringAt(entry))) {
           return {};
         }
-        if (dictionary.nearUnique((uint64_t)totalValues, inputValues)) return {};
       }
     }
     if (!totalValues || !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)totalValues, plainBytes)) {

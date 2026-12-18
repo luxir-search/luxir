@@ -1585,8 +1585,8 @@ TEST_F(StrColTest, mergeTriesInputsThatStayedPlain) {
 }
 
 TEST_F(StrColTest, aQuarterDistinctColumnStillWritesADictionary) {
-  // Uniform draws from n/4 values: most of the first values are new, yet the
-  // dictionary pays. Only a near-unique start ends the build early.
+  // Uniform draws from n/4 values: most sampled values are new, yet the
+  // dictionary pays. Only a near-unique sample skips the build.
   CollectionHelper helper;
   constexpr int DOCS = 65536;
   std::mt19937 random(7);
@@ -1601,6 +1601,28 @@ TEST_F(StrColTest, aQuarterDistinctColumnStillWritesADictionary) {
   ASSERT_EQ(1u, drawn.size());
   EXPECT_TRUE(drawn[0].dictionary());
   for (const auto& column : bytesColumns(helper, "unique_sc")) EXPECT_FALSE(column.dictionary());
+}
+
+TEST_F(StrColTest, repeatsFarApartStillWriteADictionary) {
+  // Hosts in round-robin order: the first 4096 values are all distinct, yet
+  // every host repeats 7 times further on and the dictionary pays.
+  CollectionHelper helper;
+  constexpr int DOCS = 60000, HOSTS = 8000;
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < DOCS / 2; i++) {
+      int row = segment * DOCS / 2 + i;
+      docs.push_back(flatdoc("id", std::to_string(row), "host_sc", std::format("host-{:05}.example.com", row % HOSTS)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  for (const auto& column : bytesColumns(helper, "host_sc")) EXPECT_TRUE(column.dictionary());
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  auto columns = bytesColumns(helper, "host_sc");
+  ASSERT_EQ(1u, columns.size());
+  EXPECT_EQ((uint64_t)HOSTS, columns[0].entries);
+  EXPECT_EQ(vecs("host-01234.example.com"), fetchValues(helper, "host_sc")["9234"]);
 }
 
 TEST_F(StrColTest, windowedReaderMatchesAWholeReader) {

@@ -385,7 +385,14 @@ public:
     if (offsets.bytes < SVB_OVERREAD_PAD && trie.bytes < SVB_OVERREAD_PAD - offsets.bytes) {
       io.invalid("insufficient term dictionary decoder padding");
     }
-    extents.add(io, dictionary, trie);
+    extents.check(io, trie);
+    bool needsGuide = offsets.bytes + trie.bytes > Postings::TERM_GUIDE_SPAN_BYTES;
+    if ((terms.guideBytes != 0) != needsGuide) io.invalid("term directory presence");
+    if (needsGuide && (terms.guideBytes < 4 || terms.guideBytes >
+        (uint64_t)blocks * (PackedTerm::MAX_BYTES + sizeof(uint16_t) + MAX_VINT_SIZE))) {
+      io.invalid("term directory size outside bounds");
+    }
+    extents.add(io, dictionary, needsGuide ? terms.guide(trie) : trie);
   }
 
   void streams(const Errors& io, const TermRun& run) {
@@ -595,6 +602,7 @@ void writeTerms(Writer& out, const Terms& terms, int64_t numTerms) {
   out.writeVarUInt(terms.dictionaryBytes);
   out.writeVarUInt(terms.trieBytes);
   out.writeVarUInt(terms.trieRootOffset);
+  out.writeVarUInt(terms.guideBytes);
   for (int32_t i = 0; i + 1 < runCount; ++i) {
     out.writeVarUInt(runTermCount(terms, numTerms, i));
   }
@@ -617,6 +625,7 @@ void readTerms(Reader& in, PartChecks& checks, Terms& terms, uint64_t tag, std::
   terms.dictionaryBytes = in.readVarUInt(seg_location::maxOffset());
   terms.trieBytes = in.readVarUInt(seg_location::maxOffset());
   terms.trieRootOffset = in.readVarUInt();
+  terms.guideBytes = (uint32_t)in.readVarUInt(UINT32_MAX);
   terms.runs = runs;
   TermRunCoverage coverage(numTerms);
   for (int32_t i = 0; i < runCount; ++i) {

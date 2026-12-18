@@ -677,8 +677,17 @@ protected:
 
   // Byte length of a metadata run. Its alternate encoding flag goes to
   // `alternate`; runs without one never set it.
+  template<bool Checked>
   uint32_t readMetadataRunLen(const char*& p, const char* end, bool* alternate = nullptr) {
-    uint32_t code = InputStream::readVint(p, end);
+    uint32_t code;
+    if constexpr (Checked) {
+      InputStream input(p, end);
+      code = input.checkedVint();
+      p = input.ptr();
+      if (!alternate && (code & 1u)) throw SegmentCorruptError("invalid term metadata run flag");
+    } else {
+      code = InputStream::readVint(p, end);
+    }
     if (alternate) {
       *alternate = (code & 1u) != 0;
     } else {
@@ -701,6 +710,7 @@ protected:
   }
 
   // These lengths are at most three bytes on valid dictionary blocks.
+  template<bool Checked = false>
 #if defined(__GNUC__) && !defined(__clang__)
   [[gnu::optimize("no-tree-loop-vectorize")]]
 #endif
@@ -713,14 +723,14 @@ protected:
     // zero length only for the existing empty-payload case.
     const char* end = blockLimit;
     const char* p = metadataRuns;
-    docsSizeRunLen = readMetadataRunLen(p, end);
-    packedBlocksRunLen = readMetadataRunLen(p, end);
-    groupFrontierRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
-    dfRunLen = readMetadataRunLen(p, end);
-    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
-    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
-    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, end) : 0;
-    pulsedRunLen = readMetadataRunLen(p, end, &pulsedHasBase);
+    docsSizeRunLen = readMetadataRunLen<Checked>(p, end);
+    packedBlocksRunLen = readMetadataRunLen<Checked>(p, end);
+    groupFrontierRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    dfRunLen = readMetadataRunLen<Checked>(p, end);
+    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen<Checked>(p, end) : 0;
+    pulsedRunLen = readMetadataRunLen<Checked>(p, end, &pulsedHasBase);
 
     uint64_t packedBlocksOffset = docsSizeRunLen;
     uint64_t groupFrontierOffset = packedBlocksOffset + packedBlocksRunLen;
@@ -939,6 +949,7 @@ protected:
   }
 
   void checkBlockOrdinal(int32_t blockOrdinal) const;
+  size_t bindGuideBlock(int32_t blockOrdinal, ReadView remaining);
   BlockPart checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const;
   const field_parts::TermRun* checkedRunForOrd(int32_t targetOrd) const;
   [[noreturn]] static void invalidBlockOffsets();
@@ -1009,6 +1020,11 @@ protected:
     if constexpr (Bounded) input.require(2);
     blockPrefixLen = (uint8_t) input.readByte();
     uint8_t pulsedMaskCode = (uint8_t) input.readByte();
+    if constexpr (Bounded) {
+      if (pulsedMaskCode > Postings::PULSED_MASK_EXPLICIT) {
+        throw SegmentCorruptError("invalid term block pulse mask code");
+      }
+    }
     if (pulsedMaskCode == Postings::PULSED_MASK_EXPLICIT) {
       if constexpr (Bounded) input.require(sizeof(pulsedMask));
       memcpy(&pulsedMask, input.ptr(), sizeof(pulsedMask));

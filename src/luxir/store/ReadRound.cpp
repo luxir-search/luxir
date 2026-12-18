@@ -56,7 +56,7 @@ struct ReadRound::Impl {
     if (!batch.round) {
       auto& owner = *batch.owner;
       batch.round = std::make_unique<cache::Round>(owner.core, owner.getLedger(scope.scopeRole, scope.account),
-                                                   scope.scopeRole, scope.account, caller);
+                                                   scope.scopeRole, scope.account, caller, scope.readContext);
     }
     return *batch.round;
   }
@@ -131,7 +131,7 @@ void ReadRound::submit() noexcept {
       group.round->submit();
     } else {
       auto& owner = *group.owner;
-      owner.advise(group.advice, impl->caller);
+      owner.advise(group.advice, impl->caller, impl->scope.readContext);
     }
     if (stopped()) return;
   }

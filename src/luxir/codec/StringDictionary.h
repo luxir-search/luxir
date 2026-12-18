@@ -27,8 +27,8 @@ namespace luxir {
 // finish() sorts the entries and maps each insertion id to its entry ordinal.
 // Entries are copied, so values need only live for the call that adds them.
 // Adding stops once the entries pass a byte limit, which bounds the memory a
-// column that should stay plain can take; builders also stop early on a
-// near-unique column (nearUnique).
+// column that should stay plain can take; builders skip a near-unique column
+// before building (DictionarySample).
 class StringDictionary {
 public:
   // A dictionary never holds more entries, or entry bytes, than this while it is built.
@@ -143,15 +143,6 @@ public:
     return entries;
   }
 
-  // Whether the values seen so far look near-unique (ids, UUIDs), which ends a
-  // build early. It checks once, after the first max(4096, values / 16) of
-  // `values` values, and stops only when nearly all of them were distinct. A
-  // looser rule misfires: values drawn uniformly from n/4 distinct ones pay,
-  // yet more than 7/8 of the first n/16 are distinct.
-  bool nearUnique(uint64_t seen, uint64_t values) const noexcept {
-    return seen == std::max<uint64_t>(4096, values / 16) && size() * 64 > seen * 63;
-  }
-
   // The most bytes a dictionary over values of `plainBytes` plain bytes may
   // take, entries and ordinals together, to be written (pays). Building one
   // stops past it too. The one place to tune the threshold.
@@ -179,6 +170,89 @@ public:
   static bool pays(uint64_t entryBytes, uint64_t entries, uint64_t values, uint64_t plainBytes) {
     return entryBytes + ordBytesBound(values, entries) <= budget(plainBytes);
   }
+};
+
+// Judges, before a dictionary is built, whether a column is near-unique (ids,
+// UUIDs), from a sample spread over the whole column: one 16-value tile in
+// every 16, at a position that varies from group to group, so 1/16 of the
+// values. A sample of the column's start misjudged columns whose repeats are
+// far apart (values cycling through more of them than the start holds). The
+// column is near-unique when repeats are rare among the sampled values both
+// by count and by bytes (at most 1/64 each). Small columns sample a larger
+// share, about MIN_SAMPLE values, and columns of at most 2 * MIN_SAMPLE values
+// are not sampled: building their dictionary costs about as much.
+class DictionarySample {
+public:
+  static constexpr uint64_t TILE_VALUES = 16;
+  static constexpr uint64_t GROUP_TILES = 16;
+  static constexpr uint64_t MIN_SAMPLE = 4096;
+
+private:
+  StringDictionary seen;
+  uint64_t groupTiles;  // Tiles per group, one of them sampled.
+  uint64_t values = 0;
+  uint64_t bytes = 0;
+  uint64_t repeats = 0;
+  uint64_t repeatBytes = 0;
+
+  // The sampled tile of group `group`: fixed per group, so a column samples the same values on every run.
+  uint64_t sampledTile(uint64_t group) const noexcept {
+    uint64_t x = group + 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return (x ^ (x >> 31)) % groupTiles;
+  }
+
+public:
+  // A sample of a column of `columnValues` values and `plainBytes` plain bytes.
+  // Sampled distinct bytes past the dictionary budget mean the dictionary
+  // cannot pay either, which also ends the sample.
+  DictionarySample(uint64_t columnValues, uint64_t plainBytes)
+      : seen(StringDictionary::budget(plainBytes)),
+        groupTiles(std::clamp<uint64_t>(columnValues / MIN_SAMPLE, 1, GROUP_TILES)) {}
+
+  // Whether the column is sampled at all.
+  bool active() const noexcept { return groupTiles > 1; }
+
+  // Whether value rank `rank` falls in a sampled tile.
+  bool sampled(uint64_t rank) const noexcept {
+    uint64_t tile = rank / TILE_VALUES;
+    return tile % groupTiles == sampledTile(tile / groupTiles);
+  }
+
+  // Calls fn(begin, end) for every run of sampled value ranks within [from, to), in order.
+  template <typename Fn>
+  void forEachRun(uint64_t from, uint64_t to, Fn&& fn) const {
+    for (uint64_t tile = from / TILE_VALUES; tile * TILE_VALUES < to; tile++) {
+      if (tile % groupTiles != sampledTile(tile / groupTiles)) continue;
+      uint64_t begin = std::max(from, tile * TILE_VALUES), end = std::min(to, (tile + 1) * TILE_VALUES);
+      if (begin < end) fn(begin, end);
+    }
+  }
+
+  // Adds a sampled value. Returns false once the sample has rejected the
+  // column (rejects); later values may then be skipped.
+  bool add(std::string_view value) {
+    if (seen.full()) return false;
+    auto before = seen.size();
+    if (!seen.add(value)) return false;
+    values++;
+    bytes += value.size();
+    if (seen.size() == before) {
+      repeats++;
+      repeatBytes += value.size();
+    }
+    return true;
+  }
+
+  // Whether the column should stay plain, without building its dictionary:
+  // it is near-unique, or the sample alone passed the dictionary budget.
+  bool rejects() const noexcept {
+    return seen.full() || (repeats * 64 < values && repeatBytes * 64 <= bytes);
+  }
+
+  // The most memory the sample has taken.
+  uint64_t buildBytes() const noexcept { return seen.buildBytes(); }
 };
 
 // Streams entry ordinals in value-rank order as OrdColumnFormat predicted

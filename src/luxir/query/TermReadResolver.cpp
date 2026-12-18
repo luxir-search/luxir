@@ -30,6 +30,7 @@ namespace luxir {
 namespace {
 
 std::atomic<uint64_t> smallDictionaryBytes = TermReadResolver::SMALL_DICTIONARY_BYTES;
+std::atomic<uint64_t> smallRoutingBytes = TermReadResolver::SMALL_ROUTING_BYTES;
 thread_local const TermReadResolver::Observer* waveObserver = nullptr;
 
 constexpr size_t NO_SLOT = SIZE_MAX;
@@ -105,6 +106,7 @@ struct RouteJob {
   std::array<size_t, 2> slots = {NO_SLOT, NO_SLOT};
   size_t whole = NO_SLOT;
   bool done = false;
+  bool guide = false;
   std::pmr::vector<int32_t> ordinals; // Only materialized when the trie and offsets settle separately.
 
   RouteJob(Targets targets, std::pmr::memory_resource* memory)
@@ -116,10 +118,16 @@ struct RoutedBlock {
   std::span<const Lookup> lookups;
 };
 
+struct GuideSpan {
+  int32_t blocks;
+  std::pmr::string lower, upper;
+};
+
 struct BlockJob {
   Targets targets;
   TermsEnum::BlockPart part;
   size_t slot;
+  std::optional<GuideSpan> guide = {};
 };
 
 struct Install {
@@ -767,34 +775,166 @@ class TermReadResolver::Driver {
     }
   }
 
-  bool wholeFits(const Wave& wave, const RouteJob& route, ReadRange whole) {
+  bool wholeFits(SegmentCore& core, const RoutingParts& parts, ReadRange whole) {
     if (!probe.bounded(whole)) return true;
     ReadScopeAccess::PinAdmission admission(probe.pinCeiling(), memory());
-    for (auto slot : route.slots) {
-      if (slot != NO_SLOT && !admission.add(wave.frontier[slot].range)) return false;
+    for (auto part : parts) {
+      if (part.slice.bytes && !admission.add(core.part(part.slice, part.kind).whole())) return false;
     }
     return admission.add(whole);
+  }
+
+  void queueRouting(std::span<const Lookup> lookups, const RoutingParts& parts,
+                    std::optional<ReadRange> whole = {}) {
+    auto& core = lookups.front().field.reader->core();
+    auto& wave = schedule().pending();
+    auto& job = wave.routes.emplace_back(own(lookups), memory());
+    for (size_t i : {1u, 0u}) {
+      auto part = parts[i];
+      if (part.slice.bytes) job.slots[i] = wave.ask(core.part(part.slice, part.kind).whole(), true);
+    }
+    if (whole) job.whole = wave.ask(*whole, true);
   }
 
   void openMissing(std::span<const Lookup> lookups, const RoutingParts& parts) {
     const auto& field = lookups.front().field;
     auto& core = field.reader->core();
     auto& state = schedule();
-    auto& wave = state.pending();
-    auto& job = wave.routes.emplace_back(own(lookups), memory());
-    for (size_t i : {1u, 0u}) {
-      auto part = parts[i];
-      if (part.slice.bytes) job.slots[i] = wave.ask(core.part(part.slice, part.kind).whole(), true);
-    }
-    auto dictionary = field.info->terms()->dictionaryBlocks();
+    const auto& terms = *field.info->terms();
+    auto dictionary = terms.dictionaryBlocks();
+    std::optional<ReadRange> whole;
     auto exactOnly = field.seed->field->cold->exactBlockOnly;
     if ((exactOnly.empty() || !exactOnly[field.segment])
         && dictionary.bytes <= smallDictionaryBytes.load(std::memory_order_relaxed)) {
       auto range = core.part(dictionary, PartKind::TERM_BLOCKS).whole();
-      if (!state.failed.contains(Wave::key(range)) && wholeFits(wave, job, range)) {
-        job.whole = wave.ask(range, true);
-      }
+      if (!state.failed.contains(Wave::key(range)) && wholeFits(core, parts, range)) whole = range;
     }
+    // The directory serves the first lookups. Once they have chosen as many bytes as
+    // the routing takes, the field is in use and its routing is worth keeping.
+    auto routing = parts[0].slice.bytes + parts[1].slice.bytes;
+    // A scan of this dictionary reads its routing too.
+    auto* requested = field.seed->field->cold->requested;
+    bool scanned = requested && requested->dictionary.test(field.segment);
+    if (!whole && !scanned && terms.guideBytes && routing > smallRoutingBytes.load(std::memory_order_relaxed)
+        && std::atomic_ref(terms.guidedBytes).load(std::memory_order_relaxed) < routing) {
+      auto& wave = state.pending();
+      auto& job = wave.routes.emplace_back(own(lookups), memory());
+      job.guide = true;
+      job.slots[1] = wave.ask(core.part(terms.guide(parts[1].slice), PartKind::TERM_GUIDE).whole(), true);
+      return;
+    }
+    queueRouting(lookups, parts, whole);
+  }
+
+  void routeGuide(const RouteJob& job, ReadView view) {
+    auto lookups = job.targets.values();
+    const auto& field = lookups.front().field;
+    const auto& terms = *field.info->terms();
+    auto dictionary = terms.dictionaryBlocks();
+    auto blocks = (uint32_t)field.info->termBlockCount();
+    struct Group {
+      uint64_t start;
+      uint32_t ordinal, bytes, blocks;
+      std::string_view separator;
+    };
+    struct Selected {
+      Group group;
+      std::string_view upper;
+      std::span<const Lookup> lookups;
+    };
+    if (view.size() != terms.guideBytes) throw SegmentCorruptError("incomplete term directory read");
+    std::pmr::vector<Selected> selected(memory());
+    size_t first = 0;
+    auto select = [&](Group group, std::string_view upper, size_t last) {
+      if (last != first) selected.push_back({group, upper, lookups.subspan(first, last - first)});
+      first = last;
+    };
+    auto key = [&](int64_t i) { return lookups[(size_t)i].target->key; };
+    InputStream input(view.data(), view.data() + view.size());
+    uint64_t start = 0;
+    uint32_t ordinal = 0;
+    Group previous{};
+    while (input.left()) {
+      auto separator = (std::string_view)input.checkedPackedTerm();
+      input.require(sizeof(uint16_t));
+      auto bytes = loadUnaligned<uint16_t>(input.ptr());
+      input.skip(sizeof(uint16_t));
+      auto count = input.checkedVint();
+      if ((!ordinal ? !separator.empty() : separator <= previous.separator)
+          || !bytes || bytes > Postings::TERM_GUIDE_SPAN_BYTES || bytes > dictionary.bytes - start
+          || !count || count > blocks - ordinal || count > bytes) {
+        throw SegmentCorruptError("invalid term directory entry");
+      }
+      if (ordinal && first < lookups.size()) {
+        auto last = (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)lookups.size(), separator, key);
+        select(previous, separator, last);
+      }
+      previous = {start, ordinal, bytes, count, separator};
+      start += bytes;
+      ordinal += count;
+    }
+    if (start != dictionary.bytes || ordinal != blocks) throw SegmentCorruptError("invalid term directory coverage");
+    select(previous, {}, lookups.size());
+    auto& wave = schedule().pending();
+    uint64_t bytes = 0;
+    for (const auto& match : selected) bytes += match.group.bytes;
+    std::atomic_ref spent(terms.guidedBytes);
+    auto before = spent.load(std::memory_order_relaxed);
+    spent.store((uint32_t)std::min<uint64_t>(before + bytes, UINT32_MAX), std::memory_order_relaxed); // Approximate.
+    for (const auto& match : selected) {
+      const auto& group = match.group;
+      auto slice = dictionary.subSlice(group.start, group.bytes);
+      auto range = field.reader->core().part(slice, PartKind::TERM_BLOCKS).whole();
+      auto slot = wave.ask(range, true);
+      wave.blocks.push_back({own(match.lookups), {(int32_t)group.ordinal, slice}, slot,
+          GuideSpan{(int32_t)group.blocks, std::pmr::string(group.separator, memory()),
+                   std::pmr::string(match.upper, memory())}});
+    }
+  }
+
+  size_t decodeGuideSpan(TermsEnum& cursor, const BlockJob& job, ReadView view, std::span<const Lookup> lookups) {
+    const auto& guide = *job.guide;
+    std::pmr::vector<RoutedBlock> candidates(memory());
+    auto key = [&](int64_t i) { return lookups[(size_t)i].target->key; };
+    auto lowerBound = [&](size_t first, std::string_view term) {
+      return (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)lookups.size(), term, key);
+    };
+    if (view.size() != job.part.slice.bytes) throw SegmentCorruptError("incomplete term directory span read");
+    uint64_t start = 0;
+    size_t first = 0, below = 0;
+    for (int32_t i = 0; i < guide.blocks; ++i) {
+      auto ordinal = job.part.ordinal + i;
+      auto bytes = cursor.bindGuideBlock(ordinal, view.subspan(start));
+      auto end = start + bytes;
+      bool lastBlock = i + 1 == guide.blocks;
+      if ((end == view.size()) != lastBlock) throw SegmentCorruptError("invalid term directory span coverage");
+      auto current = (std::string_view)cursor.term();
+      std::string_view next = guide.upper;
+      if (!lastBlock) {
+        InputStream input(view.data() + end, view.data() + view.size());
+        next = (std::string_view)input.checkedPackedTerm();
+      }
+      bool hasUpper = !lastBlock || !next.empty();
+      if ((hasUpper && current >= next) || (i == 0 && current < guide.lower)
+          || (!guide.upper.empty() && current >= guide.upper)) {
+        throw SegmentCorruptError("invalid term directory span order");
+      }
+      if (i == 0) first = below = lowerBound(0, current);
+      auto last = lastBlock || first == lookups.size() ? lookups.size() : lowerBound(first, next);
+      if (first != last) candidates.push_back({{ordinal, job.part.slice.subSlice(start, bytes)},
+                                              lookups.subspan(first, last - first)});
+      first = last;
+      start = end;
+    }
+    // Check coverage before accepting misses, even when the last probe landed early.
+    for (const auto& lookup : lookups.first(below)) Probe::commit(lookup, Status::ABSENT);
+    size_t decoded = 0;
+    for (const auto& candidate : candidates) {
+      auto slice = candidate.part.slice;
+      auto block = view.subspan(slice.location.offset() - job.part.slice.location.offset(), slice.bytes);
+      decoded += decode(cursor, candidate.part, block, true, candidate.lookups);
+    }
+    return decoded;
   }
 
   static void blockOnly(std::span<const Lookup> lookups) {
@@ -980,6 +1120,19 @@ class TermReadResolver::Driver {
                      std::pmr::vector<std::span<const Lookup>>& found) {
     static const Result absent{{}, true};
     const auto& trie = job.slots[1] == NO_SLOT ? absent : results[job.slots[1]];
+    if (job.guide) {
+      if (!trie.ready) return 0;
+      job.done = true;
+      requireSuccess(trie.error);
+      try {
+        routeGuide(job, trie.view);
+      } catch (const InputStream::DataError& error) {
+        fail(std::make_exception_ptr(SegmentCorruptError(error.what())));
+      } catch (...) {
+        fail(std::current_exception());
+      }
+      return 0;
+    }
     const auto& offsets = job.slots[0] == NO_SLOT ? absent : results[job.slots[0]];
     auto lookups = job.targets.values();
     ReadView whole;
@@ -1176,7 +1329,17 @@ class TermReadResolver::Driver {
           auto lookups = job.targets.values();
           const auto& field = lookups.front().field;
           TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
-          decoded += decode(cursor, job.part, result.view, true, lookups);
+          if (job.guide) {
+            try {
+              decoded += decodeGuideSpan(cursor, job, result.view, lookups);
+            } catch (const InputStream::DataError& error) {
+              fail(std::make_exception_ptr(SegmentCorruptError(error.what())));
+            } catch (...) {
+              fail(std::current_exception());
+            }
+          } else {
+            decoded += decode(cursor, job.part, result.view, true, lookups);
+          }
           found.push_back(lookups);
         }
       }
@@ -1556,6 +1719,10 @@ size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, Te
 
 uint64_t TermReadResolver::setSmallDictionaryBytesForTests(uint64_t bytes) {
   return smallDictionaryBytes.exchange(bytes, std::memory_order_relaxed);
+}
+
+uint64_t TermReadResolver::setSmallRoutingBytesForTests(uint64_t bytes) {
+  return smallRoutingBytes.exchange(bytes, std::memory_order_relaxed);
 }
 
 const TermReadResolver::Observer* TermReadResolver::setObserverForTests(const Observer* observer) {

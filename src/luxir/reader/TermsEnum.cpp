@@ -374,6 +374,21 @@ void TermsEnum::bindBlock(const BlockPart& part, ReadView view) {
   decodeTermBlock(input, view.data() + view.size());
 }
 
+size_t TermsEnum::bindGuideBlock(int32_t blockOrdinal, ReadView remaining) {
+  if (remaining.empty() || blockOrdinal < 0 || blockOrdinal >= numTermBlocks) {
+    throw SegmentCorruptError("term directory block outside dictionary");
+  }
+  termBlockIndex = blockOrdinal;
+  InputStream input(remaining.data(), remaining.data() + remaining.size());
+  decodeTermBlock<true>(input, remaining.data() + remaining.size());
+  if (blockPrefixLen > startingTerm.size() || (pulsedMask & ~validPulsedMask())) {
+    throw SegmentCorruptError("invalid term dictionary block header");
+  }
+  parseMetadataRunsSlow<true>();
+  blockLimit = pulsedRun + pulsedRunLen;
+  return (size_t)(blockLimit - remaining.data());
+}
+
 void TermsEnum::postingsFacts(PostingsFacts& result) {
   assert(ordInBlock >= 0);
   decodePostings();

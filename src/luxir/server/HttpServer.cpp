@@ -8,6 +8,7 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include "luxir/server/ReplicationFollower.h"
 #include "HttpServer.h"
+#include "UpdateSubmission.h"
 #include "luxir/BuildInfo.h"
 #include "luxir/KernelInfo.h"
 #include "Prometheus.h"
@@ -114,6 +115,9 @@ struct ShardPin {
     : shard(std::move(shard)), guard(this->shard->ioc.get_executor()) {}
 };
 
+// The error code of an update refused by the node's UpdateAdmission.
+static constexpr const char* kTooManyUpdates = "too_many_updates";
+
 // The HTTP status for a classified failure: the error's kind decides, except
 // for conditions with an HTTP idiom of their own.
 static http::status httpStatusFor(const ErrorInfo& info) {
@@ -159,6 +163,8 @@ struct HttpUpdateState {
   // Where each doc of proto.docs starts and ends in `body`, which is then kept
   // until the update completes. Set only for a collection that stores its source.
   std::vector<std::string_view> rawDocs;
+  // Taken on the shard before decoding; handed to the update message.
+  UpdateAdmission::Ticket admission;
 };
 
 struct HttpStreamWriterTarget {
@@ -383,12 +389,12 @@ struct HttpStreamUpdateState {
   std::size_t docsSeen = 0;
   std::size_t docsIndexedSoFar = 0;
   // Batches are admitted while fewer than maxIndexing are decoding or being
-  // indexed, which bounds staging memory and inverter concurrency.  The graph
-  // completes batches in stream order, so if a batch held its slot until it
-  // completed, one slow batch would hold every slot behind it and idle the
-  // workers.  An indexed batch frees its slot and keeps only its envelope and
-  // result, and the stream runs at most kCompletionLag windows ahead of its
-  // oldest incomplete batch.
+  // indexed, which bounds staging memory and inverter concurrency.  Results
+  // are folded in stream order, so if a batch held its slot until then, one
+  // slow batch would hold every slot behind it and idle the workers.  An
+  // indexed batch frees its slot and keeps only its envelope and result, and
+  // the stream runs at most kCompletionLag windows ahead of its oldest
+  // unfolded batch.
   static constexpr std::size_t kCompletionLag = 16;
   std::size_t inFlight = 0;   // submitted, not yet completed
   std::size_t indexing = 0;   // submitted, not yet indexed
@@ -396,6 +402,9 @@ struct HttpStreamUpdateState {
   std::size_t maxInFlight;
   // A batch failed while indexing; its completion ends the stream.
   bool admissionHalted = false;
+  // A ready batch waits for room in the node's UpdateAdmission; a resume
+  // parked there drains the stream again.  Reading stops meanwhile.
+  bool nodeAdmissionWaiting = false;
   std::uint64_t nextSubmitOrdinal = 0;
   std::uint64_t nextFoldOrdinal = 0;
   // url.commit is cleared once the EOF commit is submitted.
@@ -431,8 +440,8 @@ struct HttpStreamUpdateState {
   }
 
   bool canAdmit() const {
-    return indexing < maxIndexing && inFlight < maxInFlight && !barrierPending &&
-           !admissionHalted;
+    return indexing < maxIndexing && nextSubmitOrdinal - nextFoldOrdinal < maxInFlight &&
+           !barrierPending && !admissionHalted;
   }
 };
 
@@ -690,7 +699,7 @@ private:
   // Known paths answer a wrong method with 405 and an Allow header; only an
   // unknown path is 404.  A read-only node then refuses mutations with 403.
   enum class Route {
-    NONE, BUILD_INFO, HEALTH, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
+    NONE, BUILD_INFO, HEALTH, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, COLLECTION_SPLIT, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
     DOC, MGET, DELETE_IDS,
     REPLICATION_STATUS, REPLICATION_WATCH, REPLICATION_SNAPSHOT, REPLICATION_FILE, REPLICATION_INSTALLED,
     PLUGIN
@@ -812,6 +821,7 @@ private:
       case Route::COLLECTION_CREATE: operation = "create_collection"; break;
       case Route::COLLECTION_DELETE: operation = "delete_collection"; break;
       case Route::COLLECTION_RENAME: operation = "rename_collection"; break;
+      case Route::COLLECTION_SPLIT: operation = "split_collection"; break;
       case Route::COLLECTION_SWAP: operation = "swap_collections"; break;
       case Route::SCHEMA: operation = "schema"; break;
       case Route::STATS: case Route::METRICS: operation = "stats"; break;
@@ -838,6 +848,7 @@ private:
       case Route::HEALTH: operation = MetricOperation::HEALTH; break;
       case Route::TENANT_LIST: case Route::COLLECTION_LIST:
       case Route::COLLECTION_CREATE: case Route::COLLECTION_DELETE: case Route::COLLECTION_RENAME: case Route::COLLECTION_SWAP:
+      case Route::COLLECTION_SPLIT:
         operation = MetricOperation::COLLECTIONS; break;
       case Route::REPLICATION_STATUS: case Route::REPLICATION_WATCH:
       case Route::REPLICATION_SNAPSHOT: case Route::REPLICATION_FILE:
@@ -954,8 +965,11 @@ private:
     }
 
     // Hands the batch's admission slot back as soon as it is indexed; done()
-    // follows in stream order.  If the handoff fails, completion frees the slot.
+    // follows.  If the handoff fails, completion frees the slot.
     void indexed(bool ok) noexcept {
+      // The batch's raw records are gone (or never will be read): its node
+      // admission goes with its slot.
+      admission.release();
       try {
         net::post(session_->stream_.get_executor(),
             [session = session_, state = state_, ordinal = ordinal_, ok] {
@@ -966,6 +980,7 @@ private:
 
     void done(IndexWriter& iw) noexcept override {
       unused(iw);
+      admission.release();  // a message rejected in the graph never indexed
       try {
         auto completed = takeCompletion(session_->node_);
         net::post(session_->stream_.get_executor(),
@@ -1345,7 +1360,8 @@ private:
       auto slash = target.find('/', 9);
       target = slash == std::string_view::npos ? std::string_view{} : target.substr(slash);
     }
-    if (target == "/collections/_create" || target == "/collections/_delete" || target == "/collections/_rename" || target == "/collections/_swap") return true;
+    if (target == "/collections/_create" || target == "/collections/_delete" || target == "/collections/_rename" || target == "/collections/_swap" ||
+        target == "/collections/_split") return true;
     std::string coll, id;
     if (method == http::verb::delete_) return parseDocPath(target, coll, id);
     if (method != http::verb::post) return false;
@@ -1756,6 +1772,7 @@ private:
   // update and replica waits always act in the caller's own tenant.
   static bool tenantRoute(Route route) {
     return route == Route::COLLECTION_LIST || route == Route::COLLECTION_CREATE || route == Route::COLLECTION_DELETE || route == Route::COLLECTION_RENAME || route == Route::COLLECTION_SWAP ||
+           route == Route::COLLECTION_SPLIT ||
            route == Route::STATS || route == Route::SCHEMA || route == Route::REPLICATION_SNAPSHOT ||
            route == Route::REPLICATION_FILE;
   }
@@ -1799,6 +1816,8 @@ private:
       m.route = Route::COLLECTION_RENAME; m.allow = "POST";
     } else if (target == "/collections/_swap") {
       m.route = Route::COLLECTION_SWAP; m.allow = "POST";
+    } else if (target == "/collections/_split") {
+      m.route = Route::COLLECTION_SPLIT; m.allow = "POST";
     } else if (target == "/collections/_delete") {
       m.route = Route::COLLECTION_DELETE; m.allow = "POST";
     } else if (parseDocPath(target, m.coll, m.file)) {
@@ -1991,6 +2010,7 @@ private:
         break;
       case Route::COLLECTION_RENAME: handleCollectionNames<false>(std::move(req.body())); break;
       case Route::COLLECTION_SWAP: handleCollectionNames<true>(std::move(req.body())); break;
+      case Route::COLLECTION_SPLIT: handleCollectionSplit(std::move(req.body())); break;
       case Route::COLLECTION_DELETE:
         handleCollectionDelete(req.body());
         break;
@@ -2117,9 +2137,9 @@ private:
     }
   }
 
-  // A plugin route runs its handler on the search arena, then answers on
-  // the connection's executor: the handler's body, or the search it asked for
-  // (which runs where any search does).
+  // A plugin route runs its handler where the route asks (HttpRouteExecutor),
+  // then answers on the connection's executor: the handler's body, or the
+  // search it asked for (which runs where any search does).
   void handlePluginRoute(const HttpRoute& route, http::request<http::string_body>& req, std::string_view target) {
     struct Call {
       std::string method;
@@ -2127,6 +2147,8 @@ private:
       std::string body;
       std::vector<std::pair<std::string, std::string>> pathParams;
       std::vector<std::pair<std::string, std::string>> queryParams;
+      HttpPluginResponse response;
+      std::optional<ErrorInfo> failure;
     };
     auto call = std::make_shared<Call>();
     call->method = std::string(http::to_string(req.method()));
@@ -2134,32 +2156,44 @@ private:
     call->body = std::move(req.body());
     call->pathParams = route_.plugin->params;
     for (const auto& param : urlParams_) call->queryParams.emplace_back(param.key, param.value);
-    auto shardPin = makeShardPin();
-    node_.getTaskArena().enqueue([self = shared_from_this(), &route, call, tenant = tenant_, shardPin] {
-      HttpPluginResponse response;
-      std::optional<ErrorInfo> failure;
+    auto run = [&node = node_, &route, call, tenant = tenant_] {
       try {
-        HttpPluginRequest request{self->node_, call->method, call->path, tenant, call->body,
+        HttpPluginRequest request{node, call->method, call->path, tenant, call->body,
                                   call->pathParams, call->queryParams};
-        route.handler(request, response);
+        route.handler(request, call->response);
       } catch (const std::exception& e) {
-        failure = classifyException(e, ErrorKind::INTERNAL);
+        call->failure = classifyException(e, ErrorKind::INTERNAL);
+      } catch (...) {
+        call->failure = ErrorInfo::of(ErrorKind::INTERNAL, "plugin route handler failed: unknown exception");
       }
-      net::post(self->stream_.get_executor(),
-                [self, shardPin, failure = std::move(failure), response = std::move(response)]() mutable {
-                  if (failure) {
-                    self->respondError(*failure);
-                  } else if (response.searchBody) {
-                    // A search with default URL options: the request's own URL
-                    // parameters belong to the plugin, not to the search.
-                    self->handleSearch(*response.searchBody, response.searchCollection,
-                                       HttpSearchFormat::ENVELOPE, SearchUrlOverlay{});
-                  } else {
-                    self->respondSimple((http::status)response.status, response.contentType,
-                                        std::move(response.body));
-                  }
-                });
-    });
+    };
+    auto answer = [self = shared_from_this(), call] {
+      if (call->failure) {
+        self->respondError(*call->failure);
+      } else if (call->response.searchBody) {
+        // A search with default URL options: the request's own URL
+        // parameters belong to the plugin, not to the search.
+        self->handleSearch(*call->response.searchBody, call->response.searchCollection,
+                           HttpSearchFormat::ENVELOPE, SearchUrlOverlay{});
+      } else {
+        self->respondSimple((http::status)call->response.status, call->response.contentType,
+                            std::move(call->response.body));
+      }
+    };
+    if (route.executor == HttpRouteExecutor::IO) {
+      run();
+      answer();
+      return;
+    }
+    auto offIo = [self = shared_from_this(), shardPin = makeShardPin(), run, answer] {
+      run();
+      net::post(self->stream_.get_executor(), [shardPin, answer] { answer(); });
+    };
+    if (route.executor == HttpRouteExecutor::CONTROL) {
+      node_.getPluginControlExecutor().enqueue(std::move(offIo));
+    } else {
+      node_.getTaskArena().enqueue(std::move(offIo));
+    }
   }
 
   static void setCollectionTarget(std::string_view& collection,
@@ -2454,6 +2488,8 @@ private:
           startTime(startTime) {
     }
 
+    void prepare(IndexWriter& iw) override { captureRawDocs(iw.getSchema()->source.enabled); }
+
     void captureRawDocs(bool keepSource) {
       // Decoded values live in the arena. Keep the body only when we have
       // one original JSON span for every decoded document.
@@ -2496,21 +2532,15 @@ private:
   static void submitBufferedUpdate(const std::shared_ptr<HttpSession>& self, std::shared_ptr<HttpUpdateState> state,
                                    const std::string& tenant, const std::shared_ptr<ShardPin>& shardPin,
                                    std::chrono::steady_clock::time_point startTime) {
-    BufferedUpdate* msg = nullptr;
     ErrorKind fallback = ErrorKind::INVALID_REQUEST;  // the message validates its commit params
     try {
       if (const auto& commit = state->proto.commit) self->node_.getCommitWaits().validate(CommitWaits::Options::from(*commit));
-      auto admission = std::make_unique<BufferedUpdate>(self, std::move(state), shardPin, startTime);
+      auto ticket = std::move(state->admission);
+      auto message = std::make_unique<BufferedUpdate>(self, std::move(state), shardPin, startTime);
+      message->admission = std::move(ticket);
       fallback = ErrorKind::INTERNAL;
-      auto collection = self->node_.getOrCreateCollection(LuxirNode::target(tenant, admission->req->collection));
-      admission->target = collection->getId();
-      admission->track(self->node_, InflightTransport::HTTP);
-      auto iw = collection->getShard()->requireIndexWriter();
-      admission->captureRawDocs(iw->getSchema()->source.enabled);
-      msg = admission.release();
-      if (!iw->submitUpdate(msg)) throw std::runtime_error("update was not admitted");
+      submitUpdateMessage(self->node_, tenant, std::move(message), InflightTransport::HTTP);
     } catch (...) {
-      delete msg;
       auto failure = currentExceptionInfo(fallback);
       net::post(self->stream_.get_executor(), [self, shardPin, failure] { self->respondError(failure); });
     }
@@ -2524,7 +2554,16 @@ private:
 
   void handleUpdate(std::string body, const std::string& coll,
                     const UpdateUrlParams& url) {
+    // Node-wide admission before anything is decoded: past it the client
+    // gets 429 with Retry-After, and the body is dropped here.
+    auto ticket = node_.getUpdateAdmission().tryAdmit((int64_t)body.size());
+    if (!ticket) {
+      respondError({ErrorKind::RESOURCE_EXHAUSTED, kTooManyUpdates,
+                    "the node has too many updates in flight; retry later"});
+      return;
+    }
     auto state = std::make_shared<HttpUpdateState>();
+    state->admission = std::move(*ticket);
     state->body = std::move(body);
     auto shardPin = makeShardPin();
     try {
@@ -2756,6 +2795,37 @@ private:
         else self->node_.renameCollection(first, second);
         Response response{first.name, second.name};
         if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize collection mapping response");
+      } catch (const std::exception& e) { failure = classifyException(e, ErrorKind::INTERNAL); }
+      net::post(self->stream_.get_executor(), [self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
+        if (failure) self->respondError(*failure);
+        else self->respondJson(http::status::ok, std::move(body));
+      });
+    });
+  }
+
+  void handleCollectionSplit(std::string body) {
+    struct State {
+      std::string body;
+      std::string tenant;
+      std::pmr::monotonic_buffer_resource resource;
+      api::SplitCollectionRequest request;
+    };
+    auto state = std::make_shared<State>();
+    state->body = std::move(body);
+    try {
+      std::string error;
+      if (!api::read_json(state->request, state->body, state->resource, &error)) throw RequestError(error, "invalid_json");
+      state->tenant = adminTarget(state->request.tenant, state->request.from).tenant;
+      state->request.tenant = state->tenant;
+    } catch (const std::exception& e) { respondException(e, ErrorKind::INVALID_REQUEST); return; }
+    auto pin = makeShardPin();
+    node_.getControlExecutor().enqueue([self = shared_from_this(), state, pin] {
+      std::string out;
+      std::optional<ErrorInfo> failure;
+      try {
+        std::pmr::monotonic_buffer_resource arena;
+        auto response = self->node_.splitCollection(state->request, arena);
+        if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize split response");
       } catch (const std::exception& e) { failure = classifyException(e, ErrorKind::INTERNAL); }
       net::post(self->stream_.get_executor(), [self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
         if (failure) self->respondError(*failure);
@@ -3491,9 +3561,7 @@ private:
 
   void startStreamingUpdate(std::string coll, UpdateUrlParams url) {
     const auto& ingest = node_.getConfig().ingest;
-    std::size_t maxInFlight = ingest.max_inflight_batches == 0
-        ? (std::size_t)node_.getWorkers() + 2
-        : (std::size_t)ingest.max_inflight_batches;
+    std::size_t maxInFlight = (std::size_t)ingest.inflightBatches(node_.getWorkers());
     auto state = std::make_shared<HttpStreamUpdateState>(
         (std::size_t)ingest.stream_batch_size,
         (std::size_t)ingest.stream_batch_docs,
@@ -3786,6 +3854,12 @@ private:
     assert(state->batchReady);
     if (!barrierSubmission && !state->canAdmit()) return false;
     assert(state->indexing < state->maxIndexing);
+    // Node-wide admission: an ordinary batch waits for room, pausing the
+    // stream's reads; a barrier batch (group close, inline _update_,
+    // commit) goes ahead, so a stream overshoots by at most one batch.
+    auto& nodeAdmission = node_.getUpdateAdmission();
+    if (!barrierSubmission && !nodeAdmissionAvailable(state)) return false;
+    UpdateAdmission::Ticket ticket = nodeAdmission.admit((int64_t)state->batch->sourceBytes);
 
     ErrorInfo err;
     HttpStreamWriterTarget* target = streamWriterTarget(state->batch->collectionName, err);
@@ -3812,6 +3886,7 @@ private:
         &batch->proto, shared_from_this(), state, ordinal, batch);
     message->target = target->collection->getId();
     message->track(node_, InflightTransport::HTTP);
+    message->admission = std::move(ticket);
     batch->message = message;
     auto [entry, inserted] =
         state->inFlightBatches.emplace(ordinal, HttpStreamUpdateState::InFlightBatch{batch});
@@ -3851,6 +3926,21 @@ private:
       return false;
     }
     return true;
+  }
+
+  // Whether the node's UpdateAdmission has room for the stream's next batch;
+  // otherwise parks a resume that drains the stream once it does.
+  bool nodeAdmissionAvailable(const std::shared_ptr<HttpStreamUpdateState>& state) {
+    if (state->nodeAdmissionWaiting) return false;
+    auto resume = [self = shared_from_this(), state] {
+      net::post(self->stream_.get_executor(), [self, state] {
+        state->nodeAdmissionWaiting = false;
+        if (self->streamUpdate_ == state && !state->failed) self->drainStreamRecords();
+      });
+    };
+    if (node_.getUpdateAdmission().whenAvailable(std::move(resume))) return true;
+    state->nodeAdmissionWaiting = true;
+    return false;
   }
 
   void accountStreamSubmission(HttpStreamBatchState& batch, std::size_t docCount,
@@ -4171,7 +4261,7 @@ private:
     return true;
   }
 
-  // A batch is indexed: its slot admits the next one while its completion
+  // A batch is indexed: its slot admits the next one while its result
   // waits for the batches before it.  A failed batch keeps its slot and halts
   // admission; its completion ends the stream.
   void onStreamBatchIndexed(const std::shared_ptr<HttpStreamUpdateState>& state,
@@ -4647,6 +4737,8 @@ private:
   void respondError(const ErrorInfo& info) { respondError(info, requestId_); }
   void respondError(const ErrorInfo& info, std::string_view requestId, bool head = false) {
     metricError(info.kind);
+    // Update admission is transient load: say when to come back.
+    if (info.code == kTooManyUpdates) retryAfter_ = true;
     respondSimple(httpStatusFor(info), "application/json", finishJson(renderErrorBody(info, requestId)), head);
   }
   // An unread body cannot be reused as the next request. Answer, then close.

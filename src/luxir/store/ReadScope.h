@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include "ReadAccounts.h"
+#include "ReadSource.h"
 #include "ReadTypes.h"
 
 namespace luxir {
@@ -18,13 +19,15 @@ class ReadScope {
   std::atomic<Impl*> impl = nullptr;  // Published on the first cached pin; owned until joined destruction.
   ReadRole scopeRole;
   std::shared_ptr<PinAccount> account;
+  ReadContextPtr readContext;  // Handed to the sources of fills this scope starts; may be null.
   AdviceBudget* adviceBudget = nullptr;  // Non-owning; the request outlives its scopes.
   friend class ReadRound;
   friend class ReadScopeAccess;
   friend struct ScopedReadPin;
 public:
   using Role = ReadRole;
-  ReadScope(Role role, std::shared_ptr<PinAccount> account, AdviceBudget* adviceBudget = nullptr);
+  ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context = {},
+            AdviceBudget* adviceBudget = nullptr);
   ~ReadScope() noexcept;  // All users and pending operations must have joined.
   ReadScope(const ReadScope&) = delete;
   ReadScope& operator=(const ReadScope&) = delete;
@@ -33,6 +36,7 @@ public:
   std::optional<ReadView> tryPin(ReadRange range);
   ReadView pin(ReadRange range);
   const char* protection() const; // Profile-only: none, headroom, recorded or mixed across cached engines.
+  const ReadContextPtr& context() const noexcept { return readContext; }
 };
 
 } // namespace luxir

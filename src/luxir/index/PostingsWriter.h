@@ -496,6 +496,7 @@ public:
     for (const auto& file : spillFiles) {
       if (!file || !file->available) throw std::logic_error("unfinished spilled checkout");
     }
+    Signal::emit("postingsBeforeCollapse", this);
     primaryFile();
     writeCatalog();
 
@@ -781,7 +782,7 @@ class TextWriterSettings {
       + TERMS * (2 + NormSurface::NUM_NORMS * (1 + MAX_VINT_SIZE));
   static_assert(NormSurface::NUM_NORMS >= 128 && NormSurface::NUM_NORMS < (1u << 14));
   static_assert(TERMS == std::numeric_limits<uint32_t>::digits);
-  static_assert(MAX_BLOCK_BYTES == 59192 && MAX_BLOCK_BYTES < Postings::MAX_TERM_BLOCK_BYTES);
+  static_assert(MAX_BLOCK_BYTES == 59192 && MAX_BLOCK_BYTES <= Postings::TERM_GUIDE_SPAN_BYTES);
 
 protected:
   // A serial writer starts a new run once the current one passes this many
@@ -799,26 +800,95 @@ public:
 class TextWriter : public TextWriterSettings {
 public:
   // Shared by a serial field writer and the coordinator stitching range dictionaries.
-  class DictionaryTrie : private TrieBuilder {
-    PostingsWriter::StagedRam ram;
+  class DictionaryRouting : private TrieBuilder {
+    static constexpr size_t GUIDE_RAM_BYTES = 64 << 10;
+    static constexpr size_t GUIDE_BUFFER_BYTES = 4 << 10;
+    PostingsWriter::StagedRam trieRam, guideRam;
+    std::optional<ScratchBytes> guide;
+    std::string groupKey, pendingKey;
+    std::vector<char> entry;
+    uint64_t pendingStart = 0;
+    uint32_t groupBytes = 0, groupBlocks = 0;
+
+    void writeGroup() {
+      entry.clear();
+      entry.push_back((char)groupKey.size());
+      entry.insert(entry.end(), groupKey.begin(), groupKey.end());
+      appendShortLE(entry, (uint16_t)groupBytes);
+      appendVint(entry, groupBlocks);
+      guide->append({entry.data(), entry.size()}, [&](size_t peak) {
+        guideRam.resize((int64_t)peak);
+        return true;
+      });
+      guideRam.resize((int64_t)guide->ramBytes());
+      groupBytes = groupBlocks = 0;
+    }
+
+    void closeBlock(uint64_t end) {
+      auto bytes = end - pendingStart;
+      assert(end > pendingStart && bytes <= Postings::TERM_GUIDE_SPAN_BYTES);
+      if (bytes > Postings::TERM_GUIDE_SPAN_BYTES - groupBytes) {
+        writeGroup();
+        groupKey = pendingKey;
+      }
+      groupBytes += (uint32_t)bytes;
+      ++groupBlocks;
+    }
 
   public:
-    explicit DictionaryTrie(PostingsWriter& writer) : ram(writer) {}
+    explicit DictionaryRouting(PostingsWriter& writer)
+        : trieRam(writer), guideRam(writer), guide(std::in_place, writer.getDirectory().privateTemps,
+            writer.getDirectory().privateTemps.empty() ? SIZE_MAX : GUIDE_RAM_BYTES, GUIDE_BUFFER_BYTES) {}
     using TrieBuilder::blockCount;
     using TrieBuilder::useScratch;
 
-    void add(std::string_view key, uint32_t ord) {
-      TrieBuilder::add(key, ord);
-      ram.resize((int64_t)bytes().capacity());
+    static size_t guideWorkspace(size_t blocks, bool filesystem, size_t maxLength) {
+      size_t worst = blocks * (1 + maxLength + sizeof(uint16_t) + MAX_VINT_SIZE);
+      return 3 * (filesystem ? std::min(worst, GUIDE_RAM_BYTES) + GUIDE_BUFFER_BYTES : worst);
     }
 
-    std::pair<uint64_t, size_t> write(OutputStream& out) {
+    // Block zero is implicit in the trie and starts the first guide group.
+    void add(std::string_view key, uint32_t ord, uint64_t start) {
+      if (!ord) {
+        assert(key.empty() && start == 0);
+        return;
+      }
+      TrieBuilder::add(key, ord);
+      trieRam.resize((int64_t)bytes().capacity());
+      closeBlock(start);
+      pendingStart = start;
+      pendingKey = key;
+    }
+
+    std::pair<uint64_t, size_t> writeTrie(OutputStream& out) {
       auto root = finish();
-      ram.resize((int64_t)bytes().capacity());
+      trieRam.resize((int64_t)bytes().capacity());
       auto size = writeTo(out);
       releaseBuffer();
-      ram.resize(0);
+      trieRam.resize(0);
       return {root, size};
+    }
+
+    uint64_t finishGuide(OutputStream& out, uint64_t dictionaryBytes, uint64_t routingBytes) {
+      uint64_t size = 0;
+      if (routingBytes > Postings::TERM_GUIDE_SPAN_BYTES) {
+        closeBlock(dictionaryBytes);
+        writeGroup();
+        guide->finish();
+        guideRam.resize((int64_t)guide->ramBytes());
+        size = guide->size();
+        if (size > UINT32_MAX) throw std::length_error("term directory is too large");
+        std::array<char, GUIDE_BUFFER_BYTES> buffer;
+        for (uint64_t offset = 0; offset < size;) {
+          auto window = std::span(buffer).first(std::min<uint64_t>(buffer.size(), size - offset));
+          guide->read(offset, window);
+          out.write(window.data(), window.size());
+          offset += window.size();
+        }
+      }
+      guide.reset();
+      guideRam.resize(0);
+      return size;
     }
   };
 
@@ -1026,7 +1096,7 @@ private:
   RangeResult result;
   PostingsWriter::StagedRam blockIndexRam{postingsWriter};
   const uint64_t runSplitBytes = splitBytes.load(std::memory_order_relaxed);
-  DictionaryTrie trieBuilder{postingsWriter};
+  DictionaryRouting routing{postingsWriter};
   bool buildTrie = true;
   std::array<char, PackedTerm::MAX_BYTES> lastTermOfPrevBlock{};
   uint32_t lastTermOfPrevBlockLen = 0;
@@ -1349,8 +1419,9 @@ private:  // some internal utility methods... not for use by indexers
     return true;
   }
 
-  void addTrieSeparatorForCurrentBlock(uint32_t blockOrd) {
+  void addBlockRouting(uint32_t blockOrd, uint64_t start) {
     if (blockOrd == 0) {
+      if (buildTrie) routing.add({}, 0, start);
       return;
     }
 
@@ -1365,7 +1436,7 @@ private:  // some internal utility methods... not for use by indexers
         std::string_view(lastTermOfPrevBlock.data(), lastTermOfPrevBlockLen),
         std::string_view(firstData, firstLen));
     if (buildTrie) {
-      trieBuilder.add(key, blockOrd);
+      routing.add(key, blockOrd, start);
     } else {
       result.separatorKeys.push_back(std::move(key));
       result.separatorBytes += (int64_t)result.separatorKeys.back().capacity();
@@ -1511,7 +1582,7 @@ public:
   TextWriter(const TextWriter&) = delete;
   int64_t positionBlocksCopied() const { return copiedPositionBlocks; }
   void boundMergeTrie() {
-    trieBuilder.useScratch(postingsWriter.getDirectory().privateTemps,
+    routing.useScratch(postingsWriter.getDirectory().privateTemps,
         [&writer = postingsWriter](int64_t delta) { return writer.stageBytes(delta); });
   }
 
@@ -1809,7 +1880,7 @@ public:
     }
     const auto& run = runs.back();
     termBlockOffsets.push_back(dictionaryStart);
-    addTrieSeparatorForCurrentBlock(blockOrd);
+    addBlockRouting(blockOrd, dictionaryStart);
     // A range adds a string every block. Batch those charges until hand-off.
     int64_t indexBytes = result.indexBytes();
     if (buildTrie || indexBytes - blockIndexRam.size() >= 4096) blockIndexRam.resize(indexBytes);
@@ -2182,22 +2253,23 @@ public:
   // read slack, and both together supply the last dictionary block's SVB slack.
   static field_parts::Terms finishDictionary(
       PostingsWriter& writer, OutputStreamPtr&& stream, uint64_t start,
-      DictionaryTrie& trie, auto&& appendOffsets) {
+      DictionaryRouting& routing, auto&& appendOffsets) {
     auto& out = *stream;
     auto dictionaryBytes = out.size() - start;
-    auto bits = field_parts::Terms::blockOffsetWidth(dictionaryBytes, trie.blockCount());
+    auto bits = field_parts::Terms::blockOffsetWidth(dictionaryBytes, routing.blockCount());
     LinearPack::Writer offsets(out, bits);
     appendOffsets(offsets);
     auto tableBytes = offsets.finish(false);
-    assert(tableBytes == LinearPack::packedByteSize(trie.blockCount(), bits));
-    auto [root, trieBytes] = trie.write(out);
+    assert(tableBytes == LinearPack::packedByteSize(routing.blockCount(), bits));
+    auto [root, trieBytes] = routing.writeTrie(out);
     uint64_t suffixBytes = tableBytes + trieBytes;
     size_t pad = suffixBytes < SVB_OVERREAD_PAD ? SVB_OVERREAD_PAD - suffixBytes : 0;
     static constexpr char zeros[SVB_OVERREAD_PAD] = {};
     if (pad) out.write(zeros, pad);
     assert(suffixBytes + pad >= SVB_OVERREAD_PAD);
+    auto guideBytes = routing.finishGuide(out, dictionaryBytes, suffixBytes + pad);
     auto slice = writer.finishStream(std::move(stream));
-    return {slice.location.addOffset(start), dictionaryBytes, trieBytes + pad, root, {}};
+    return {slice.location.addOffset(start), dictionaryBytes, trieBytes + pad, root, {}, (uint32_t)guideBytes};
   }
 
   // Stores the runs and dictionary bounds after the associated streams have locations.
@@ -2227,7 +2299,7 @@ public:
       return written;
     }
 
-    written.terms = finishDictionary(postingsWriter, std::move(streams[0]), termsLoc, trieBuilder,
+    written.terms = finishDictionary(postingsWriter, std::move(streams[0]), termsLoc, routing,
         [&](LinearPack::Writer& offsets) {
           for (auto offset : result.termBlockOffsets) offsets.append(offset);
           std::vector<uint64_t>().swap(result.termBlockOffsets);

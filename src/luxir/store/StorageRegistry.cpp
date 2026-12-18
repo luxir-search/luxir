@@ -127,8 +127,10 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     auto bytes = ctx.params.getBytes("bytes", 0);
     auto pins = ctx.params.getBytes("request-pin-bytes", 0);
     if (!bytes) ctx.params.fail("bytes", "must be positive (required when the cache layer is enabled)");
+    auto gap = ctx.params.getBytes("merge-gap-bytes", 0);
+    if (gap > (1ULL << 30)) ctx.params.fail("merge-gap-bytes", "must be at most 1GiB");
     return std::make_unique<CacheDirFactory>(std::move(inner), bytes, pins,
-        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0));
+        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), gap);
   });
   registry.addBackend("ram", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (ctx.config.read_only) {

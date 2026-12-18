@@ -87,6 +87,7 @@ enum class QueryKind : uint8_t {
   // get the conservative answers, as for TEST.
   PLUGIN,
   TO_PARENT,
+  PHRASE_PREFIX,
   TEST,
 };
 
