@@ -796,7 +796,8 @@ add the completion round, reason and costs; work counters include the
 abandoned IVF work and the exact pass.
 
 Internally, an `ivf.nprobe` request becomes a scan fraction
-`nprobe / sqrt(live_vector_count)` applied across the current per-segment
+`nprobe / floor(sqrt(live_vector_count))` (not capped at the builder's 4096
+lists, so it means about `nprobe * sqrt(N)` examined codes at any N) applied across the current per-segment
 indexes; that is what makes the knob merge-stable. Engine-specific knobs are
 grouped under a per-engine sub-message on the wire (`ivf` today) so a second
 engine adds a sibling with its own units instead of overloading these; the
@@ -818,7 +819,27 @@ allocation denominator uses exact live counts.
 With default probes, the initial fraction expands by `s^(-1/4)`, where
 `s` is the eligible-vector fraction over the searched IVF slots. Default effort
 scans about `N^(-1/4)` of an index (`sqrt(N)` lists, `sqrt` of them probed), and
-the same rule applied to the `sN` eligible vectors gives the exponent. On SIFT
+the same rule applied to the `sN` eligible vectors gives the exponent.
+
+The default reference index has at most `tuning.referenceCap` (4096) lists,
+the builder's cap, so the fraction rule holds up to 4096^2 (16.7M) live
+vectors. Above it the rule would fix the fraction at `dimFactor / 64` and scan
+a constant share of the index, so default effort switches to an examined-code
+target, `KnnPlanner::defaultExamined`:
+`dimFactor * cap^1.5 * (N / cap^2)^e * (1 + h * log2(max(1, k / 10)))`
+with `e = tuning.examinedExponent` (0.75) and `h = tuning.examinedKGrowth`
+(0.11). It equals the rule's count at the cap, so smaller collections are
+unchanged and the transition is continuous; above it the count keeps the
+sub-cap growth, `N^0.75`, instead of growing like `N`. That fraction (target / N)
+expands by `s^(-1/4)` as before. There it is only the round-one fraction and
+the ceiling of the initial request: the stop no longer requires reaching it as
+coverage, only the examined-code obligation below (plus bounded fill, units
+and `min_scan_fraction`). Recall followed the examined count on Deep 100M (96
+dimensions, 25 segments), so a logarithmic target (431K codes at k=10) gave
+recall@10 0.93 where 1.56M gave 0.99. The exponent is not fitted and nothing
+above 100M has been measured; `h` is fitted on the same data.
+Profiles report the rule as `effort=fraction|examined|nprobe` with
+`target_examined`. On SIFT
 1M and miracl 1M it keeps independent-filter recall at or above unfiltered
 recall at default effort; `s^(-1/2)` bought recall above that at about twice
 the latency for 10-30% filters. The fraction is floored by `min_scan_fraction` and capped
