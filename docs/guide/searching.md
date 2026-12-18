@@ -651,6 +651,7 @@ clauses, filters, fusion sources, or another query wrapper.
 | Expression | `"title_t:dune AND year_i:>=1965"` | Strict developer syntax with exact parse errors and safe `$vars`. |
 | kNN | `{"knn":{"field":"embedding_v","query":[...],"k":20}}` | Exact or ANN vector search; see [Vector Search](vector-search.md). |
 | Sparse | `{"sparse":{"field":"splade","query":{"apple":1.42}}}` | Dot-product search over a `sparse_vector` field (`query` map or `indices`/`values` arrays); see [Sparse vector](query-reference.md#sparse-vector). |
+| Rank feature | `{"rank_feature":{"field":"signals","dimension":"pagerank"}}` | A saturation, log, or sigmoid function of one `sparse_vector` dimension's weight; see [Rank feature](query-reference.md#rank-feature). |
 | Geo box | `{"geo_box":{"field":"location","min_lat":40,"max_lat":42,"min_lon":-75,"max_lon":-72}}` | Inclusive box, including dateline-crossing boxes. |
 | Geo distance | `{"geo_distance":{"field":"location","lat":40.71,"lon":-74.01,"radius_meters":5000}}` | Inclusive great-circle radius. |
 | Geo polygon | `{"geo_polygon":{"field":"location","polygons":[{"points":[{"lat":40,"lon":-75},{"lat":42,"lon":-75},{"lat":42,"lon":-72}]}]}}` | Union of polygons, each with optional `holes`; no dateline crossing. |
@@ -949,6 +950,7 @@ Elasticsearch's `function_score` maps onto value expressions as follows:
 |---|---|
 | `gauss`, `exp`, `linear` decay | `gauss_decay(...)`, `exp_decay(...)`, `linear_decay(...)`; `geo_distance(...)` for geo fields |
 | `field_value_factor` | `def(field, missing) * factor` inside the modifier: `sqrt(...)`, `pow(..., 2)`, or `log(...) / log(10)` for the base-10 `log` |
+| `rank_feature` query | the [`rank_feature`](query-reference.md#rank-feature) query on a `sparse_vector` dimension, or the same function of a numeric column in an expression |
 | `random_score` with `seed` and `field` | `random(seed, key)` with a scalar numeric column key |
 | `script_score` | the expression itself, with `?:`, comparisons, `exp`, and `pow` |
 | `weight`, `boost_mode`, `score_mode` | arithmetic over `score` and the function terms, `min`, `max` |

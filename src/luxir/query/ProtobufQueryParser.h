@@ -83,6 +83,7 @@ class ProtobufQueryParser {
   Query* parseMultiMatch(const luxir::api::MultiMatchQuery& query);
   Query* parseDisMax(const luxir::api::DisMaxQuery& query);
   Query* parseSparse(const luxir::api::SparseQuery& query, const ResolvedFieldHandle& target);
+  Query* parseRankFeature(const luxir::api::RankFeatureQuery& query, const ResolvedFieldHandle& target);
   Query* parsePlugin(const luxir::api::PluginQuery& query);
 
   template <class Lower> Query* inPath(std::string_view path, RowReduction reduction, Lower&& lower);

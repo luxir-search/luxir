@@ -1202,6 +1202,8 @@ struct from<JSON, luxir::api::Query> {
             arm(std::in_place_type<api::DisMaxQuery>);
           } else if (key == "sparse") {
             arm(std::in_place_type<api::SparseQuery>);
+          } else if (key == "rank_feature") {
+            arm(std::in_place_type<api::RankFeatureQuery>);
           } else if (key == "plugin") {
             arm(std::in_place_type<api::PluginQuery>);
           } else if (api::isPluginQueryArm(key)) {
