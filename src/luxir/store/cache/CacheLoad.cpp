@@ -194,10 +194,13 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
   // What the ask brings to a fetch it starts, grows or joins: ops the fetch has yet to issue say so.
   // The first demand to reach advice that has issued no op takes it over, context included; an op in
   // flight keeps the context it was issued with alive.
+  // A queued fetch moves to its new place in the file's queue, before its old context can go.
   auto serve = [&](Fetch& fetch, bool started) noexcept {
-    if (started || (demand && fetch.advisory && !fetch.issued)) fetch.context = context;
+    bool takeOver = started || (demand && fetch.advisory && !fetch.issued);
     if (demand) fetch.advisory = false;
     if (metadata) fetch.metadata = true;
+    file.queue.reclass(&fetch, readClass(fetch.advisory, fetch.metadata), takeOver ? context.get() : fetch.context.get());
+    if (takeOver) fetch.context = context;
   };
   const uint64_t fetchMetaBytes = kFetchBytes + file.queuedBytes;
   const uint64_t estimatedFetchBytes = fetchMetaBytes + kOutcomeEstimate;
@@ -383,7 +386,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
       continue;
     }
     if (!extend) {
-      if (plan.tail) plan.tail->next = fetch;
+      if (plan.tail) plan.tail->planNext = fetch;
       else plan.head = fetch;
       plan.tail = fetch;
     }
@@ -528,10 +531,10 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
           if (demand) demand->error = std::current_exception();
         }
       }
-      if (plan.head) {
-        if (file.queueTail) file.queueTail->next = plan.head;
-        else file.queueHead = plan.head;
-        file.queueTail = plan.tail;
+      for (Fetch* fetch = plan.head; fetch;) {
+        Fetch* next = std::exchange(fetch->planNext, nullptr);
+        file.queue.push(fetch);
+        fetch = next;
       }
     }
     pump(file);
@@ -560,24 +563,35 @@ void Engine::pump(FileImpl& file) noexcept {
   pumpingFile = &file;
   {
     std::unique_lock<std::mutex> lock(file.loadMu);
-    while (file.queueHead) {
+    while (!file.queue.empty()) {
       if (file.expired) {
-        Fetch* cancelled = file.queueHead;
-        file.queueHead = file.queueTail = nullptr;
+        Fetch* cancelled = nullptr;
+        while (auto* queued = static_cast<Fetch*>(file.queue.pop())) {
+          queued->planNext = cancelled;
+          cancelled = queued;
+        }
         std::exception_ptr error = file.expired;
         lock.unlock();
         while (cancelled) {
           Fetch* queued = cancelled;
-          cancelled = queued->next;
+          cancelled = std::exchange(queued->planNext, nullptr);
           failFetch(file, queued, false, error);
         }
         break;
       }
+      // Advice that is still advisory has no reader waiting on it; once its context has expired,
+      // none will. Give it back unread.
+      if (auto* stale = static_cast<Fetch*>(file.queue.popExpired(true))) {
+        std::exception_ptr error;
+        try { stale->context->check(); } catch (...) { error = std::current_exception(); }
+        lock.unlock();
+        counters.advisoryDropped.fetch_add(1, std::memory_order_relaxed);
+        failFetch(file, stale, false, error);
+        lock.lock();
+        continue;
+      }
       if (file.hold || file.inflight >= file.concurrency) break;
-      Fetch* fetch = file.queueHead;
-      file.queueHead = fetch->next;
-      if (!file.queueHead) file.queueTail = nullptr;
-      fetch->next = nullptr;
+      auto* fetch = static_cast<Fetch*>(file.queue.pop());
       ++file.inflight;
       // One op for the whole run, unless the source's limit is under a chunk: then the next piece.
       uint64_t offset = ((uint64_t)fetch->first << shift) + fetch->done;
@@ -623,10 +637,8 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
       more = fetch->done < fetchBytes(file, *fetch);
       --file.inflight;
       file.hold = false;
-      if (more) {  // The source takes less than a chunk at a time: the rest goes first in the queue.
-        fetch->next = file.queueHead;
-        file.queueHead = fetch;
-        if (!file.queueTail) file.queueTail = fetch;
+      if (more) {  // The source takes less than a chunk at a time: the rest goes first in its lane and class.
+        file.queue.pushFront(fetch);
       } else {
         hook(HookPoint::FILL_PUBLISHING);
         publish(file, first, first + count);
@@ -659,9 +671,7 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
       ++fetch->retries;
       counters.fetchRetries.fetch_add(1, std::memory_order_relaxed);
       --file.inflight;
-      fetch->next = file.queueHead;
-      file.queueHead = fetch;
-      if (!file.queueTail) file.queueTail = fetch;
+      file.queue.pushFront(fetch);
       bool alone = file.inflight == 0;
       file.hold = !alone;  // With ops in flight, the next completion reissues it.
       lock.unlock();

@@ -128,7 +128,8 @@ over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
 Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
 `AWS_SESSION_TOKEN`. The transport options are `s3.active-transfers`,
 `s3.max-attempts`, `s3.timeout-ms`, `s3.stall-timeout-s` and
-`s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
+`s3.connect-timeout-ms`. `s3.active-transfers` (64 by default) bounds the
+reads in flight, and one file can use all of them. The 60-second default request timeout includes queueing
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
 
@@ -307,7 +308,10 @@ read-only and checked wrappers remain outside the configured layers.
   `NOT_FOUND` / `snapshot_expired`.
 - `UNAVAILABLE` / `deadline_exceeded`: the gRPC call deadline passed before the
   search finished. A cancelled call, a connection the server has closed or a
-  stopping server ends the search as `request_cancelled`.
+  stopping server ends the search as `request_cancelled`. With the range cache
+  layer, the storage source also gives up reads it has not started for such a
+  search; a transfer already under way finishes. Another search that shares an
+  abandoned fill reads the range again.
 
 ### Retention and freshness
 

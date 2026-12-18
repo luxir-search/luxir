@@ -155,7 +155,11 @@ counters for the requests and bytes sources spend. A fill passes the context of
 the read that started it (or of the first demand to join it as unissued advice)
 to its operations and keeps it alive until they complete. The cache enforces
 neither the deadline nor the stop token; they tell a remote source when to stop
-waiting for connections, admission or retries on a reader's behalf.
+waiting for connections, admission or retries on a reader's behalf. A source
+gives such an op up with `ReadAbandonedError` (the pread source does so for ops
+still queued), and a round whose own context still holds reads the slots that
+joined that fill again. A search's scopes carry its gRPC call deadline and its
+transport's stop token.
 
 The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
 `--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range
@@ -177,7 +181,24 @@ bytes.
 The cache issues up to the advertised concurrency per file, with at most one
 operation outstanding per fetch. The shared FS pread pool uses four workers
 and queues ordinary bursts without waiting for a worker slot. It drains
-accepted reads and reports stopping as ECANCELED.
+accepted reads and reports stopping as ECANCELED. The S3 source advertises its
+whole read limit (`s3.active-transfers`, 64 by default) per file, so a cold
+column of 100 one-MiB fetches takes two waves rather than seven. The transport
+queues reads in arrival order, so other files' reads interleave with a large
+file's fetches instead of waiting for all of them.
+
+Both queues, the file's queue of fetches in the cache and the pread pool's
+queue of operations (`ReadServiceQueue`), serve required metadata first, then
+required data, then advice. Within a class each `ReadContext` has a lane and
+lanes take turns, so a small read of one request is not queued behind the
+hundreds another request has queued: on a 25 ms source with four workers it
+waits about one operation instead of about 1.6 s. Advice still takes every
+fourth turn while required reads wait, because a required read may join an
+advisory operation already issued. A fetch still queued moves up when a
+required or metadata read joins it. Advice still queued once its context has
+expired is given back unread, since no reader waits on it; the pread pool
+runs any operation whose context has expired first, because it gives the
+operation up without reading.
 
 Within a round, the cache merges each file's missing runs into one fetch, up
 to 4 MiB or the source's smaller preference, across gaps of missing chunks. A
