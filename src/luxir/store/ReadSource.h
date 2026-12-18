@@ -74,6 +74,9 @@ public:
     uint32_t concurrency;  // At least one per file. The source bounds active work across files.
     // Upper bound on additional retained bytes per cache op. Zero if inline or budgeted by the source.
     uint32_t queuedBytes = 0;
+    // The widest run of unasked bytes the source would rather read through than pay a second request
+    // for: roughly its per-request latency times its throughput. Zero never reads through for it.
+    uint64_t gapBytes = 0;
   };
   virtual ~ReadSource() = default;
   virtual uint64_t size() const = 0;
