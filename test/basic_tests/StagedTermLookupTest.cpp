@@ -950,7 +950,7 @@ TEST_P(StagedTermLookupTest, TermNormsIntersectFoundSegmentsAndDoNotReadAbsentFi
   EXPECT_EQ(checks, counts->totalChecks());
 }
 
-TEST_P(StagedTermLookupTest, NormsRetainWholeValuesAndPresenceForFlatAndSparseFields) {
+TEST_P(StagedTermLookupTest, NormsRetainWholeValuesAndPresenceForDenseAndSparseFields) {
   for (int present : {10, 5, 4}) {
     CollectionHelper collection;
     collection.clear();
@@ -971,7 +971,7 @@ TEST_P(StagedTermLookupTest, NormsRetainWholeValuesAndPresenceForFlatAndSparseFi
     ASSERT_EQ(1u, index.reader.segments().size());
     ASSERT_EQ(10, postings.maxDoc());
     ASSERT_EQ(present, record->docsWithField);
-    EXPECT_EQ(present >= 5 ? field_parts::NormsMode::FLAT : field_parts::NormsMode::SPARSE, record->norms()->mode);
+    EXPECT_EQ(present == 5 ? field_parts::NormsMode::PACKED : field_parts::NormsMode::CONSTANT, record->norms()->mode);
     auto* term = cache.getCachedTerminfo(*field, "alpha", TERM_STATS | TERM_DOCS);
     ASSERT_NE(nullptr, term);
     EXPECT_FALSE(asked(*counts, postings.core(), record->normsValues(10)));
